@@ -5,7 +5,7 @@ import { worktreeDirtyPaths } from "@wollipog/protocol";
 import { homedir } from "node:os";
 import { performance } from "node:perf_hooks";
 import { basename, dirname, join, posix, resolve, sep, win32 } from "node:path";
-import { mkdir, rm, rmdir, statfs } from "node:fs/promises";
+import { lstat, mkdir, open, readdir, rm, rmdir, statfs } from "node:fs/promises";
 import {
   closeSync,
   constants,
@@ -141,6 +141,8 @@ export interface RequestedWorktreeOptions extends WorktreeOptions {
    * and no one else holds it (#4209). Only then may a registration whose directory has gone be dropped
    * and the worktree made again: a slot's path alone says nothing about who made what is there. */
   ownsMissingRegistration?: (path: string, branch: string) => boolean;
+  /** Pre-resolved session requested-worktree boundary to avoid duplicate `statfs`/`mkdir` preflight. */
+  boundary?: string;
 }
 
 export interface WorktreeCleanupRecord {
@@ -977,20 +979,31 @@ export async function createRequestedWorktree(
   const context = options.context ?? nativeContext;
   options.onProgress?.("validating");
   const baseRef = safeGitArgument(request.baseRef, "worktree base ref");
-  const branch = await validateBranch(context, repoPath, request.branch);
-  options.onProgress?.("validating");
-  const baseCommit = (await command(
-    context,
-    repoPath,
-    ["rev-parse", "--verify", "--end-of-options", `${baseRef}^{commit}`],
-  )).trim();
+  const rawBranch = safeGitArgument(request.branch, "worktree branch");
+  const candidateBranchRef = `refs/heads/${rawBranch}`;
+  // Run the independent read-only Git and storage preflight probes in parallel, while surfacing
+  // any error in the exact deterministic order of the sequential checks.
+  const [branchResult, baseCommitResult, boundaryResult, listedResult, existingBranchResult] = await Promise.allSettled([
+    validateBranch(context, repoPath, rawBranch),
+    command(context, repoPath, ["rev-parse", "--verify", "--end-of-options", `${baseRef}^{commit}`]),
+    options.boundary ? Promise.resolve(options.boundary) : requestedWorktreeBoundary(repoPath, sessionId, options),
+    command(context, repoPath, ["worktree", "list", "--porcelain", "-z"]),
+    request.releaseBranch
+      ? Promise.resolve("")
+      : command(context, repoPath, ["for-each-ref", "--format=%(refname)", candidateBranchRef]),
+  ]);
+  if (branchResult.status === "rejected") throw branchResult.reason;
+  const branch = branchResult.value;
+  if (baseCommitResult.status === "rejected") throw baseCommitResult.reason;
+  const baseCommit = baseCommitResult.value.trim();
   if (!/^[a-f0-9]{40,64}$/u.test(baseCommit)) throw new Error("worktree base did not resolve to a commit");
-  const boundary = await requestedWorktreeBoundary(repoPath, sessionId, options);
+  if (boundaryResult.status === "rejected") throw boundaryResult.reason;
+  const boundary = boundaryResult.value;
   const path = context.kind === "wsl"
     ? `${boundary}/${requestedSlot(branch)}`
     : join(boundary, requestedSlot(branch));
-  options.onProgress?.("validating");
-  let listed = await command(context, repoPath, ["worktree", "list", "--porcelain", "-z"]);
+  if (listedResult.status === "rejected") throw listedResult.reason;
+  let listed = listedResult.value;
   let matching = parseWorktreePorcelain(listed).find((entry) => sameWorktreePath(context, entry.path, path));
   if (request.releaseBranch) {
     if (matching || !await worktreePathAbsent(path, options)) {
@@ -1058,12 +1071,8 @@ export async function createRequestedWorktree(
     throw new Error("requested worktree branch is already registered at a different path; move that worktree back or remove it, then try again");
   }
   const branchRef = `refs/heads/${branch}`;
-  options.onProgress?.("validating");
-  const existingBranch = (await command(
-    context,
-    repoPath,
-    ["for-each-ref", "--format=%(refname)", branchRef],
-  )).trim();
+  if (existingBranchResult.status === "rejected") throw existingBranchResult.reason;
+  const existingBranch = existingBranchResult.value.trim();
   if (existingBranch === branchRef) {
     throw new Error(`requested worktree branch already exists with no worktree here: ${branch}. It may hold commits, so it was left as it is. ` +
       "Continue on it by naming it as the branch to recover in a Location switch, or delete the branch if nothing needs it, then try again");
@@ -1088,7 +1097,7 @@ async function materializeWorktree(
 ): Promise<void> {
   await command(context, repoPath, ["worktree", "add", "--no-checkout", ...addArguments], 120_000);
   await options.materializedWorktree?.(path);
-  await command(context, path, ["checkout", "--force", "HEAD"], 120_000);
+  await command(context, path, ["-c", "checkout.workers=0", "checkout", "--force", "HEAD"], 120_000);
 }
 
 /** Who on this runner still has a claim on a worktree path (#4138): a session that records it as
@@ -1365,17 +1374,37 @@ export async function fetchRemoteDefaultBase(
       }
     }
   }
-  const headRef = await retryStep("resolving_remote", "resolving the remote default branch", async (timeoutMs) => {
+  const advertisedHead = await retryStep("resolving_remote", "resolving the remote default branch", async (timeoutMs) => {
     const advertised = await command(context, repoPath, ["ls-remote", "--symref", remote, "HEAD"], timeoutMs);
-    const ref = advertised.split("\n")
+    const lines = advertised.split(/\r?\n/u);
+    const ref = lines
       .map((line) => /^ref:\s+(refs\/heads\/[^\s]+)\s+HEAD$/u.exec(line)?.[1])
       .find((value): value is string => !!value);
     if (!ref) throw new Error(`remote ${remote} did not advertise a default branch`);
-    return ref;
+    const oid = lines
+      .map((line) => /^([a-f0-9]{40,64})\s+HEAD$/u.exec(line)?.[1])
+      .find((value): value is string => !!value);
+    return { ref, oid };
   });
+  const headRef = advertisedHead.ref;
   const branch = headRef.slice("refs/heads/".length);
   safeGitArgument(branch, "remote default branch");
   const trackingRef = `refs/remotes/${remote}/${branch}`;
+  // `ls-remote --symref` already queried the remote in real time for both its default branch name
+  // and its exact tip commit OID. When our local tracking ref already resolves to that exact commit
+  // object, a second remote round trip via `git fetch` would be a no-op and can be skipped without
+  // relaxing freshness guarantees.
+  if (advertisedHead.oid) {
+    const localTip = await command(
+      context,
+      repoPath,
+      ["rev-parse", "--verify", "--quiet", "--end-of-options", `${trackingRef}^{commit}`],
+    ).then((value) => value.trim(), () => "");
+    if (localTip === advertisedHead.oid) {
+      options.onProgress?.("fetching_remote");
+      return { ref: `${remote}/${branch}`, branch };
+    }
+  }
   await retryStep("fetching_remote", "fetching the remote default branch", (timeoutMs) =>
     command(context, repoPath, ["fetch", "--no-tags", remote, `+${headRef}:${trackingRef}`], timeoutMs));
   // The branch is returned alongside the ref because this call just asked the remote itself, which
@@ -1406,24 +1435,38 @@ export async function readRepositoryDefaultBranch(
 ): Promise<string | undefined> {
   const context = options.context ?? nativeContext;
   safeGitArgument(remote, "Git remote");
-  let head: string;
+  // Single read-only Git query: `for-each-ref` resolves the symbolic ref AND omits dangling symrefs
+  // whose target tracking ref no longer exists.
+  let entry: string;
   try {
-    head = (await command(context, repoPath, ["symbolic-ref", "--short", `refs/remotes/${remote}/HEAD`])).trim();
+    entry = (await command(
+      context,
+      repoPath,
+      ["for-each-ref", "--format=%(symref)%09%(objectname)", `refs/remotes/${remote}/HEAD`],
+    )).trim();
   } catch {
-    // `symbolic-ref` exits non-zero when the remote HEAD has never been recorded. That is an
-    // ordinary state for a repository added by path rather than cloned, not a failure worth
-    // propagating into worktree creation.
     return undefined;
   }
-  if (!head) return undefined;
+  if (!entry) return undefined;
+  const tab = entry.indexOf("\t");
+  if (tab <= 0) return undefined;
+  const symref = entry.slice(0, tab).trim();
+  const objectname = entry.slice(tab + 1).trim();
+  if (!symref || !/^[a-f0-9]{40,64}$/u.test(objectname)) return undefined;
+  const remotePrefix = `refs/remotes/${remote}/`;
+  if (symref.startsWith(remotePrefix)) {
+    const branch = symref.slice(remotePrefix.length);
+    return branch || undefined;
+  }
+  // Unusual symref pointing outside `refs/remotes/<remote>/`: preserve the legacy verification
+  // against `refs/remotes/<remote>/<branch>` before accepting it.
+  const shortBranch = symref.replace(/^refs\/(?:heads|remotes)\//u, "");
   const prefix = `${remote}/`;
-  const branch = head.startsWith(prefix) ? head.slice(prefix.length) : head;
+  const branch = shortBranch.startsWith(prefix) ? shortBranch.slice(prefix.length) : shortBranch;
   if (!branch) return undefined;
   try {
     await command(context, repoPath, ["rev-parse", "--verify", "--quiet", "--end-of-options", `refs/remotes/${remote}/${branch}`]);
   } catch {
-    // The symbolic ref outlived the branch it names — a pruned or renamed default. Reporting it
-    // would have the Inbox hide a base ref on the strength of a branch that no longer exists.
     return undefined;
   }
   return branch;
@@ -3490,27 +3533,164 @@ export function digestAdminListing(listing: string): string {
   return createHash("sha256").update(lines.join("\n")).digest("hex");
 }
 
+const ADMIN_DIGEST_HASH_CONCURRENCY = 8;
+
+async function hashFileStreaming(full: string): Promise<string> {
+  const flags = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
+  const handle = await open(full, flags);
+  try {
+    const st = await handle.stat();
+    if (!st.isFile()) {
+      throw new Error("the admin directory holds something that cannot be read as a file");
+    }
+    const fileHash = createHash("sha256");
+    await new Promise<void>((resolveHash, rejectHash) => {
+      const stream = handle.createReadStream({ highWaterMark: 64 * 1024, autoClose: false });
+      stream.on("data", (chunk) => {
+        fileHash.update(chunk);
+      });
+      stream.on("end", () => resolveHash());
+      stream.on("error", (error) => rejectHash(error));
+    });
+    return fileHash.digest("hex");
+  } finally {
+    await handle.close().catch(() => {});
+  }
+}
+
 /** A digest of everything in a worktree's own Git admin directory: each file's path and its own hash,
  * so one file's bytes cannot stand in for another's name. Throws if any of it cannot be read, or is
  * anything but a file or directory, like a link. Git puts none there, and describing one exactly is
  * more rule than it is worth: part of a directory proves nothing about the whole, so that worktree is
- * kept. */
+ * kept. Uses asynchronous directory traversal and streaming SHA-256 so large `.git/index` files do
+ * not stall the Node event loop. */
 async function adminDirectoryDigest(context: AgentContext, gitDir: string): Promise<string> {
   if (context.kind === "wsl") {
     return digestAdminListing((await runContextCommand(context, "sh", ["-c", ADMIN_DIGEST_LISTING, "sh", gitDir], { cwd: "/", timeoutMs: 30_000 })).stdout);
   }
-  const hash = createHash("sha256");
-  const walk = (directory: string, prefix: string): void => {
-    for (const entry of readdirSync(directory, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))) {
+  const files: Array<{ relative: string; full: string }> = [];
+  const walk = async (directory: string, prefix: string): Promise<void> => {
+    const entries = (await readdir(directory, { withFileTypes: true }))
+      .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+    for (const entry of entries) {
       const relative = `${prefix}${entry.name}`;
       const full = join(directory, entry.name);
-      if (entry.isDirectory()) walk(full, `${relative}/`);
-      else if (entry.isFile()) hash.update(`${relative}\0${createHash("sha256").update(readFileSync(full)).digest("hex")}\0`);
-      else throw new Error("the admin directory holds something that cannot be read as a file");
+      if (entry.isDirectory()) {
+        await walk(full, `${relative}/`);
+      } else if (entry.isFile()) {
+        files.push({ relative, full });
+      } else if (!entry.isSymbolicLink() && !entry.isFIFO() && !entry.isSocket() &&
+          !entry.isCharacterDevice() && !entry.isBlockDevice()) {
+        // Filesystems returning DT_UNKNOWN need lstat to distinguish regular files/dirs from links.
+        const st = await lstat(full);
+        if (st.isDirectory()) await walk(full, `${relative}/`);
+        else if (st.isFile()) files.push({ relative, full });
+        else throw new Error("the admin directory holds something that cannot be read as a file");
+      } else {
+        throw new Error("the admin directory holds something that cannot be read as a file");
+      }
     }
   };
-  walk(gitDir, "");
+  await walk(gitDir, "");
+
+  const digests = new Array<string>(files.length);
+  let nextIndex = 0;
+  let firstError: unknown;
+  let failed = false;
+  const workerCount = Math.min(ADMIN_DIGEST_HASH_CONCURRENCY, files.length);
+  await Promise.all(Array.from({ length: workerCount }, async () => {
+    while (!failed) {
+      const index = nextIndex++;
+      if (index >= files.length) return;
+      try {
+        digests[index] = await hashFileStreaming(files[index]!.full);
+      } catch (error) {
+        if (!failed) {
+          failed = true;
+          firstError = error;
+        }
+        return;
+      }
+    }
+  }));
+  if (failed) throw firstError;
+
+  const hash = createHash("sha256");
+  for (let i = 0; i < files.length; i++) {
+    hash.update(`${files[i]!.relative}\0${digests[i]!}\0`);
+  }
   return hash.digest("hex");
+}
+
+function parseRevParseGitDirHeadTree(raw: string): { gitDir: string; head: string; headTree: string } {
+  const lines = raw.replace(/\r?\n$/u, "").split(/\r?\n/u);
+  if (lines.length < 3) throw new Error("git rev-parse did not return gitDir, HEAD, and HEAD^{tree}");
+  const headTree = lines.pop()!.trim();
+  const head = lines.pop()!.trim();
+  const gitDir = lines.join("\n").trim();
+  if (!gitDir || !/^[a-f0-9]{40,64}$/u.test(head) || !/^[a-f0-9]{40,64}$/u.test(headTree)) {
+    throw new Error("git rev-parse returned invalid rollback snapshot coordinates");
+  }
+  return { gitDir, head, headTree };
+}
+
+export interface RollbackSnapshotDetails {
+  snapshot: string;
+  head: string;
+  tree: string;
+}
+
+/** Capture both the full rollback proof snapshot and the captured worktree tree OID in one pass so
+ * callers activating the worktree immediately afterward can reuse `tree` without a duplicate
+ * `captureWorktreeTree()` invocation. */
+export async function captureRollbackSnapshotDetails(
+  path: string,
+  options: WorktreeOptions = {},
+): Promise<RollbackSnapshotDetails | null> {
+  const context = options.context ?? nativeContext;
+  // Launch the three independent read-only Git queries in parallel and overlap async admin-dir
+  // hashing with `ls-files -v` and `status`. All promises are awaited before returning or throwing
+  // so no background file handles or subprocesses outlive this call.
+  const flaggedPromise = command(context, path, ["ls-files", "-v"]);
+  const revParsePromise = command(context, path, ["rev-parse", "--absolute-git-dir", "HEAD", "HEAD^{tree}"]);
+  const statusPromise = command(
+    context,
+    path,
+    ["--no-optional-locks", "status", "--porcelain=v1", "--untracked-files=normal", "--ignore-submodules=none", "--no-renames"],
+    120_000,
+  ).then((stdout) => ({ ok: true as const, stdout }), () => ({ ok: false as const, stdout: "" }));
+  const adminDigestPromise = revParsePromise.then(
+    async (raw) => {
+      const parsed = parseRevParseGitDirHeadTree(raw);
+      return { ok: true as const, parsed, digest: await adminDirectoryDigest(context, parsed.gitDir) };
+    },
+    (error: unknown) => ({ ok: false as const, error }),
+  );
+
+  let flaggedOutput: string;
+  try {
+    flaggedOutput = await flaggedPromise;
+  } catch (error) {
+    await Promise.allSettled([adminDigestPromise, statusPromise]);
+    throw error;
+  }
+  if (flaggedOutput.split("\n").some((line) => /^[a-zS]/u.test(line))) {
+    await Promise.allSettled([adminDigestPromise, statusPromise]);
+    return null;
+  }
+  const [adminResult, statusResult] = await Promise.all([adminDigestPromise, statusPromise]);
+  if (!adminResult.ok) throw adminResult.error;
+  const { gitDir, head, headTree } = adminResult.parsed;
+  // Clean worktrees match HEAD^{tree} directly with zero index copies or temp-index writes.
+  // Dirty worktrees reuse the already-resolved gitDir and skip re-running status.
+  const tree = statusResult.ok && statusResult.stdout === ""
+    ? headTree
+    : await withGitExecutionContext(context, () => captureWorktreeTree(path, { gitDir, skipCleanFastPath: true }));
+  return {
+    snapshot: `${head}:${tree}:${adminResult.digest}`,
+    head,
+    tree,
+  };
 }
 
 /** One value for everything in a worktree that a forced removal would destroy, apart from what Git
@@ -3524,14 +3704,7 @@ async function adminDirectoryDigest(context: AgentContext, gitDir: string): Prom
  * Null when contents cannot be proved at all: an index flag makes Git take a file's contents on trust,
  * so the tree below would not see an edit to it. */
 export async function captureRollbackSnapshot(path: string, options: WorktreeOptions = {}): Promise<string | null> {
-  const context = options.context ?? nativeContext;
-  const flagged = (await command(context, path, ["ls-files", "-v"])).split("\n").some((line) => /^[a-zS]/u.test(line));
-  if (flagged) return null;
-  const head = (await command(context, path, ["rev-parse", "HEAD"])).trim();
-  const gitDir = (await command(context, path, ["rev-parse", "--absolute-git-dir"])).trim();
-  // Reads the working files through a temporary index, so it writes nothing to the admin directory.
-  const tree = await withGitExecutionContext(context, () => captureWorktreeTree(path));
-  return `${head}:${tree}:${await adminDirectoryDigest(context, gitDir)}`;
+  return (await captureRollbackSnapshotDetails(path, options))?.snapshot ?? null;
 }
 
 /** Whether a worktree may hold work that exists nowhere else: anything Git sees as changed or

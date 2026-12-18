@@ -12,8 +12,8 @@ import { safeHttpUrl } from "@wollipog/protocol";
 import { execFile } from "node:child_process";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomUUID } from "node:crypto";
-import { copyFileSync, openSync, readSync, closeSync, rmSync, statSync, utimesSync } from "node:fs";
-import { readdir, stat } from "node:fs/promises";
+import { openSync, readSync, closeSync, rmSync } from "node:fs";
+import { copyFile, readdir, rm, stat, utimes } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { isAbsolute, join, resolve, sep } from "node:path";
 import type {
@@ -353,55 +353,134 @@ export function setRemoteRefsMetadataReaderForTests(reader?: RemoteRefsMetadataR
  * longer than the default guard — a big repo's first add -A re-hash can take a while. */
 const SNAPSHOT_TIMEOUT_MS = 120_000;
 
+const GIT_OID_RE = /^[a-f0-9]{40,64}$/u;
+
+export interface CaptureWorktreeTreeOptions {
+  /** Pre-resolved absolute git-dir to avoid a duplicate `rev-parse --absolute-git-dir`. */
+  gitDir?: string;
+  /** Skip the clean-worktree `HEAD^{tree}` fast path (e.g., caller already proved the worktree is dirty). */
+  skipCleanFastPath?: boolean;
+}
+
+function parseGitDirAndHeadTree(raw: string): { gitDir: string; headTree: string } | null {
+  const trimmed = raw.replace(/\r?\n$/u, "");
+  const splitAt = trimmed.lastIndexOf("\n");
+  if (splitAt <= 0) return null;
+  const gitDir = trimmed.slice(0, splitAt).replace(/\r$/u, "").trim();
+  const headTree = trimmed.slice(splitAt + 1).trim();
+  if (!gitDir || !GIT_OID_RE.test(headTree)) return null;
+  return { gitDir, headTree };
+}
+
 /**
  * Snapshot the ENTIRE current worktree state (tracked changes + non-ignored untracked files) as a
  * dangling TREE object via a throwaway index. The REAL index is never touched; no refs are created.
  * Trees are content-addressed, so identical states re-use the same object, and dangling ones are
  * exactly what `git gc` prunes — consumers must treat a missing tree as "snapshot expired".
+ *
+ * Fast path: when a read-only `--no-optional-locks status --porcelain=v1` confirms zero staged,
+ * unstaged, submodule, or non-ignored untracked changes against a valid `HEAD^{tree}`, return
+ * `HEAD^{tree}` directly without copying `.git/index` or running `add -A` / `write-tree`.
  */
-export async function captureWorktreeTree(cwd: string): Promise<string> {
+export async function captureWorktreeTree(
+  cwd: string,
+  options?: CaptureWorktreeTreeOptions,
+): Promise<string> {
   const context = executionContext.getStore() ?? { kind: "native" as const };
+  let gitDir = options?.gitDir?.trim() ?? "";
+
+  if (!options?.skipCleanFastPath) {
+    const statusPromise = git(
+      cwd,
+      ["--no-optional-locks", "status", "--porcelain=v1", "--untracked-files=normal", "--ignore-submodules=none", "--no-renames"],
+      { timeoutMs: SNAPSHOT_TIMEOUT_MS },
+    ).then((stdout) => ({ ok: true as const, stdout }), () => ({ ok: false as const, stdout: "" }));
+
+    if (gitDir) {
+      const [headTreeRaw, status] = await Promise.all([
+        gitSoft(cwd, ["rev-parse", "--verify", "--quiet", "HEAD^{tree}"]),
+        statusPromise,
+      ]);
+      const headTree = headTreeRaw.trim();
+      if (status.ok && status.stdout === "" && GIT_OID_RE.test(headTree)) {
+        return headTree;
+      }
+    } else {
+      const [revParseRaw, status] = await Promise.all([
+        gitSoft(cwd, ["rev-parse", "--absolute-git-dir", "HEAD^{tree}"]),
+        statusPromise,
+      ]);
+      const parsed = parseGitDirAndHeadTree(revParseRaw);
+      if (parsed) {
+        gitDir = parsed.gitDir;
+        if (status.ok && status.stdout === "") {
+          return parsed.headTree;
+        }
+      } else {
+        // Unborn HEAD or a test stub that only answers plain `rev-parse --absolute-git-dir`.
+        gitDir = (await gitSoft(cwd, ["rev-parse", "--absolute-git-dir"])).trim();
+      }
+    }
+  } else if (!gitDir) {
+    gitDir = (await gitSoft(cwd, ["rev-parse", "--absolute-git-dir"])).trim();
+  }
+
   // OUTSIDE the worktree — an in-worktree temp file would itself be snapshotted by add -A.
   const indexFile = context.kind === "wsl" ? `/tmp/wollipog-idx-${randomUUID()}` : join(tmpdir(), `wollipog-idx-${randomUUID()}`);
-  const indexMtimeReference = `${indexFile}.mtime`;
   const opts: GitRunOpts = { env: { GIT_INDEX_FILE: indexFile }, timeoutMs: SNAPSHOT_TIMEOUT_MS };
   try {
     // Seed the temp index from a COPY of the real index when possible: it carries the stat cache
     // (so `add -A` re-hashes only what changed, not the whole tree on every turn) and keeps
     // force-added ignored files tracked (a HEAD seed would treat them as ignored-untracked and
-    // silently drop them from the snapshot). Fall back to read-tree HEAD when the copy fails
-    // (missing index, unusual layouts) — load-bearing vs an empty seed, which would false-delete
-    // every tracked-but-ignored file.
+    // silently drop them from the snapshot). Restoring the real index's mtime onto the temp copy
+    // BEFORE `add -A` preserves Git's racy-clean detection in one pass without renormalizing
+    // non-racy untouched files or running a second full tracked-file pass. Fall back to
+    // `read-tree HEAD` when the copy fails (missing index, unusual layouts).
     let seeded = false;
-    let copiedIndexMtime: number | null = null;
-    let copiedIndexMtimeReference = false;
-    const gitDir = (await gitSoft(cwd, ["rev-parse", "--absolute-git-dir"])).trim();
+    let restoredIndexMtimeBeforeAdd = false;
     if (gitDir) {
       const realIndex = context.kind === "wsl" ? `${gitDir}/index` : join(gitDir, "index");
       try {
         if (context.kind === "wsl") {
-          try {
-            await runContextCommand(context, "touch", ["-r", realIndex, "--", indexMtimeReference], {
-              cwd,
-              timeoutMs: SNAPSHOT_TIMEOUT_MS,
-            });
-            copiedIndexMtimeReference = true;
-          } catch {
-            /* timestamp correction is best-effort; the copied index is still a complete seed */
-          }
-          await runContextCommand(context, "cp", ["--", realIndex, indexFile], { cwd, timeoutMs: SNAPSHOT_TIMEOUT_MS });
+          const copied = await runContextCommand(
+            context,
+            "sh",
+            [
+              "-c",
+              'if cp --preserve=timestamps -- "$1" "$2" 2>/dev/null; then printf preserved; ' +
+                'else cp -- "$1" "$2" && { touch -r "$1" -- "$2" 2>/dev/null && printf preserved || printf copied; }; fi',
+              "sh",
+              realIndex,
+              indexFile,
+            ],
+            { cwd, timeoutMs: SNAPSHOT_TIMEOUT_MS },
+          );
+          seeded = true;
+          restoredIndexMtimeBeforeAdd = copied.stdout.trim() === "preserved";
         } else {
+          let copiedIndexMtime: number | null = null;
           try {
-            const mtimeSeconds = statSync(realIndex).mtimeMs / 1_000;
-            if (Number.isFinite(mtimeSeconds) && mtimeSeconds > 0) {
-              copiedIndexMtime = mtimeSeconds;
+            const mtimeMs = (await stat(realIndex)).mtimeMs;
+            // Floor to whole milliseconds so sub-ms rounding can never make the temp index newer
+            // than the real index and mask a racy-clean same-size rewrite.
+            const floored = Math.floor(mtimeMs) / 1_000;
+            if (Number.isFinite(floored) && floored > 0) {
+              copiedIndexMtime = floored;
             }
           } catch {
             /* timestamp correction is best-effort; the copied index is still a complete seed */
           }
-          copyFileSync(realIndex, indexFile);
+          await copyFile(realIndex, indexFile);
+          seeded = true;
+          if (copiedIndexMtime !== null) {
+            try {
+              await utimes(indexFile, copiedIndexMtime, copiedIndexMtime);
+              restoredIndexMtimeBeforeAdd = true;
+            } catch {
+              /* fallback corrective pass below handles timestamp restoration failure */
+            }
+          }
         }
-        seeded = true;
       } catch {
         // A failed copy can leave a partial destination. Remove it so read-tree starts from a
         // genuinely absent index and cannot mistake corrupt bytes for a usable fallback seed.
@@ -409,62 +488,32 @@ export async function captureWorktreeTree(cwd: string): Promise<string> {
           await runContextCommand(context, "rm", ["-f", "--", indexFile], { cwd, timeoutMs: SNAPSHOT_TIMEOUT_MS })
             .catch(() => {});
         } else {
-          try {
-            rmSync(indexFile, { force: true });
-          } catch { /* read-tree below will fail closed if the partial index remains */ }
+          await rm(indexFile, { force: true }).catch(() => {});
         }
       }
     }
     if (!seeded) await git(cwd, ["read-tree", "HEAD"], opts);
-    // A copied index gets a new filesystem timestamp, so Git can trust a same-size rewrite as clean
-    // even when it was racy against the REAL index. First capture a complete tree, then restore the
-    // copied index's original timestamp and repeat the normal tracked-file update. This makes Git
-    // re-check only entries that were already racily clean. Those ambiguous entries still pass
-    // through current clean filters, while non-racy untouched entries retain their indexed blobs;
-    // unlike `--renormalize`, this does not re-filter every tracked entry. Both timestamp restoration
-    // and the corrective pass are best-effort: add -A remains a usable complete snapshot if either fails.
     await git(cwd, ["add", "-A"], opts); // stages into the TEMP index only; .gitignore respected
-    if (seeded && (copiedIndexMtime !== null || copiedIndexMtimeReference)) {
-      if (context.kind === "wsl") {
-        await runContextCommand(context, "touch", ["-r", indexMtimeReference, "--", indexFile], {
-          cwd,
-          timeoutMs: SNAPSHOT_TIMEOUT_MS,
-        }).catch(() => {});
-      } else {
-        try {
-          utimesSync(indexFile, copiedIndexMtime as number, copiedIndexMtime as number);
-        } catch {
-          /* timestamp restoration is best-effort; add -A already produced a complete snapshot */
-        }
-      }
+    if (!restoredIndexMtimeBeforeAdd) {
+      await gitSoft(cwd, ["add", "-u"], opts);
     }
-    await gitSoft(cwd, ["add", "-u"], opts);
     if (context.kind === "wsl") {
       await runContextCommand(context, "rm", ["-f", "--", `${indexFile}.lock`], { cwd, timeoutMs: SNAPSHOT_TIMEOUT_MS })
         .catch(() => {});
     } else {
-      try {
-        rmSync(`${indexFile}.lock`, { force: true });
-      } catch {
-        /* stale lock removal is best-effort */
-      }
+      await rm(`${indexFile}.lock`, { force: true }).catch(() => {});
     }
     return (await git(cwd, ["write-tree"], opts)).trim();
   } finally {
     if (context.kind === "wsl") {
-      await runContextCommand(context, "rm", ["-f", "--", indexFile, `${indexFile}.lock`, indexMtimeReference], {
+      await runContextCommand(context, "rm", ["-f", "--", indexFile, `${indexFile}.lock`], {
         cwd, timeoutMs: SNAPSHOT_TIMEOUT_MS,
       }).catch(() => {});
     } else {
-      try {
-        rmSync(indexFile, { force: true });
-      } finally {
-        try {
-          rmSync(`${indexFile}.lock`, { force: true });
-        } catch {
-          /* stale lock removal is best-effort */
-        }
-      }
+      await Promise.all([
+        rm(indexFile, { force: true }).catch(() => {}),
+        rm(`${indexFile}.lock`, { force: true }).catch(() => {}),
+      ]);
     }
   }
 }
