@@ -8,7 +8,6 @@ import { SessionStore, type SessionMeta } from "./session-store.js";
 import { buildCodexTurnParams } from "./drivers/codex-app-server.js";
 import { buildBwrapArgs, bwrapPathWritable } from "./spawn.js";
 import { resolveExecutionIsolation } from "./execution-isolation.js";
-import { privateRuntimeEnvironment } from "./runtime-environment.js";
 import type { DriverOptions } from "./drivers/driver.js";
 
 function row(sessionId: string, repoPath: string): SessionMeta {
@@ -112,6 +111,10 @@ for (const driver of ["claude-code", "acp", "pi"] as const) {
   test(`${driver} bwrap launch receives only its private runtime leaf`, {
     skip: process.platform !== "linux",
   }, async () => {
+    const inheritedRuntime = process.env.XDG_RUNTIME_DIR;
+    const inheritedBus = process.env.DBUS_SESSION_BUS_ADDRESS;
+    process.env.XDG_RUNTIME_DIR = "/run/user/runtime-fixture";
+    delete process.env.DBUS_SESSION_BUS_ADDRESS;
     const root = mkdtempSync(join(tmpdir(), "native-runtime-"));
     const store = new SessionStore(root);
     const repository = join(root, "repo");
@@ -139,10 +142,7 @@ for (const driver of ["claude-code", "acp", "pi"] as const) {
       assert.ok(captured);
       const directory = join(store.sessionPath("session"), "runtime");
       assert.equal(captured.env.XDG_RUNTIME_DIR, directory);
-      // Configured env is deliberately not persisted in SessionStore. This launch starts with
-      // the runner's inherited runtime, whose UID/path need not match the fixture's original env.
-      assert.equal(captured.env.DBUS_SESSION_BUS_ADDRESS,
-        privateRuntimeEnvironment(directory, store.readMeta("session")!.env).DBUS_SESSION_BUS_ADDRESS);
+      assert.equal(captured.env.DBUS_SESSION_BUS_ADDRESS, "unix:path=/run/user/runtime-fixture/bus");
       assert.equal(captured.codexRuntimeDirectory, undefined);
       assert.equal(lstatSync(directory).mode & 0o7777, 0o700);
       assert.equal(lstatSync(directory).uid, process.getuid!());
@@ -162,7 +162,13 @@ for (const driver of ["claude-code", "acp", "pi"] as const) {
       manager.shutdownAll();
       store.remove("session");
       assert.equal(existsSync(directory), false);
-    } finally { manager.shutdownAll(); rmSync(root, { recursive: true, force: true }); }
+    } finally {
+      manager.shutdownAll(); rmSync(root, { recursive: true, force: true });
+      if (inheritedRuntime === undefined) delete process.env.XDG_RUNTIME_DIR;
+      else process.env.XDG_RUNTIME_DIR = inheritedRuntime;
+      if (inheritedBus === undefined) delete process.env.DBUS_SESSION_BUS_ADDRESS;
+      else process.env.DBUS_SESSION_BUS_ADDRESS = inheritedBus;
+    }
   });
 }
 
