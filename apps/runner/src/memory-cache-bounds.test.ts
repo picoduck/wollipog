@@ -586,6 +586,44 @@ test("SessionStore bounds lock-guard retry work per eviction and maintenance pas
   for (const id of failedIds) rmSync(join(root, id, "lock.guard"), { force: true });
 });
 
+test("SessionStore exponential per-session backoff prevents an older busy guard from starving a recovered release (CR-5.4)", (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: 1_000_000 });
+  const root = mkdtempSync(join(tmpdir(), "wollipog-store-guard-fairness-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  const storeA = new SessionStore(root, undefined, undefined, false, { meta: 2 });
+  const storeB = new SessionStore(root, undefined, undefined, false, { meta: 2 });
+  for (const id of ["s0", "s1", "s2", "s3", "s4"]) {
+    storeA.create(makeMeta(id, { status: "stopped" }));
+  }
+  for (const id of ["s0", "s1"]) {
+    assert.equal(storeA.acquireLock(id, "runner-a"), true);
+    storeA.readMeta(id);
+    writeFileSync(
+      join(root, id, "lock.guard"),
+      JSON.stringify({ pid: process.pid, start: "foreign", token: `busy-${id}` }),
+    );
+    storeA.releaseLock(id, "runner-a");
+  }
+  assert.equal(storeA.cacheStats().pinnedSessions, 2);
+
+  // Keep older s0's guard busy while clearing newer s1's guard.
+  rmSync(join(root, "s1", "lock.guard"), { force: true });
+
+  // Trigger over-limit evictions across 1-second advances without calling maintainHistories.
+  storeA.readMeta("s2"); // retries s0 (busy -> backoff 1s)
+  t.mock.timers.tick(1_000);
+  storeA.readMeta("s3"); // retries s0 (busy -> backoff 2s)
+  t.mock.timers.tick(1_000);
+  storeA.readMeta("s4"); // s0 is still backed off for 1s more -> reconciles and releases s1!
+
+  assert.equal(storeA.cacheStats().pinnedSessions, 1, "recovered s1 unpinned while chronically busy s0 stays pinned");
+  assert.equal(storeB.acquireLock("s1", "runner-b"), true, "s1 abandoned lock was released without waiting for maintenance");
+  storeB.releaseLock("s1", "runner-b");
+
+  rmSync(join(root, "s0", "lock.guard"), { force: true });
+});
+
 test("5,000-session runner process-level forced-GC retained-byte reduction and sustained RSS envelope (CR-1.6, CR-2.6, CR-3.4)", (t) => {
   const dir = dirname(fileURLToPath(import.meta.url));
   const root = mkdtempSync(join(tmpdir(), "wollipog-runner-gc-5k-"));

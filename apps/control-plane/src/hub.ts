@@ -355,6 +355,8 @@ interface UiClientInfo {
    * a scope change can resend only the sessions whose verdict or advice it changed. */
   sentCommandPermissions?: Map<string, string>;
   sentCommandPermissionsOverflowed?: boolean;
+  /** Resumable command-permission refresh queue for async sockets after visibility/permission overflow (#5224). */
+  pendingPermissionRefresh?: { ids: string[]; index: number; draining?: boolean };
   /** Only dispatched frames are inventory bases. A queued frame can still be coalesced away. */
   sentSessionUpserts?: Map<string, SessionUpsertIdentity>;
   backgroundObservationWindowStartedAt?: number;
@@ -543,6 +545,7 @@ export class Hub {
   private readonly maxUiSubscribedSessionIds: number;
   /** Streaming upsert pacing per session, oldest send first so expired entries prune from the head. */
   private readonly sessionUpsertPacing = new Map<string, SessionUpsertPacing>();
+  private sessionUpsertPacingSweepTimer?: ReturnType<typeof setTimeout>;
 
   constructor(private readonly db: ControlPlaneDb, options: HubOptions = {}) {
     this.skillRequestNow = options.skillRequestNow ?? (() => performance.now());
@@ -1349,8 +1352,10 @@ export class Hub {
     info.hiddenIndefiniteReminderOverflowed = false;
     info.sentCommandPermissions?.clear();
     info.sentCommandPermissionsOverflowed = false;
+    info.pendingPermissionRefresh = undefined;
     info.sentSessionUpserts?.clear();
     info.sessionAccess = undefined;
+    if (this.uiClients.size === 0) this.clearAllSessionUpsertPacing();
   }
 
   /** Replace the high-volume live stream selection. Undefined means a pre-subscription dashboard
@@ -1552,33 +1557,76 @@ export class Hub {
     this.refreshSessionCommandPermissions();
   }
 
+  private isHiddenIndefiniteReminderSession(info: UiClientInfo, sessionId: string): boolean {
+    if (this.supportsIndefiniteReminders(info)) return false;
+    return Boolean(info.hiddenIndefiniteReminderSessionIds?.has(sessionId)) ||
+      this.hasPendingSomedayReminder(info, sessionId);
+  }
+
   private refreshSessionCommandPermissions(): void {
+    let unarchivedIds: string[] | undefined;
     for (const [client, info] of this.uiClients) {
       const principal = info.principal;
       if (!principal || !info.sentCommandPermissions) continue;
       if (info.sentCommandPermissionsOverflowed || info.visibleSessionIdsOverflowed) {
-        for (const session of this.db.listSessions({ includeArchived: true })) {
-          if (!this.db.canAccessSession(principal, session.id)) continue;
-          const view = withSessionCommandPermissions(this.db, principal, this.withQueue(session));
-          const key = permissionsKey(view);
-          if (info.sentCommandPermissions.get(session.id) === key) continue;
-          if (this.setBoundedMap(info.sentCommandPermissions, session.id, key, this.maxUiSentCommandPermissions)) {
-            info.sentCommandPermissionsOverflowed = true;
-          }
-          this.safeSend(client, { type: "session_upsert", session: view });
+        if (unarchivedIds === undefined) {
+          unarchivedIds = typeof this.db.listSessionHubStates === "function"
+            ? this.db.listSessionHubStates(false).map((row) => row.id)
+            : this.db.listSessions({ includeArchived: false }).map((session) => session.id);
         }
+        const candidates = new Set<string>(unarchivedIds);
+        for (const id of info.visibleSessionIds ?? []) candidates.add(id);
+        for (const id of info.sentCommandPermissions.keys()) candidates.add(id);
+        info.pendingPermissionRefresh = { ids: [...candidates], index: 0 };
+        this.drainPermissionRefresh(client, info);
         continue;
       }
-      for (const [sessionId, sent] of info.sentCommandPermissions) {
-        if (!info.visibleSessionIds?.has(sessionId) || !this.db.canAccessSession(principal, sessionId)) continue;
+      const candidates: string[] = [];
+      for (const sessionId of info.sentCommandPermissions.keys()) {
+        if (!info.visibleSessionIds?.has(sessionId)) continue;
+        candidates.push(sessionId);
+      }
+      if (candidates.length === 0) continue;
+      info.pendingPermissionRefresh = { ids: candidates, index: 0 };
+      this.drainPermissionRefresh(client, info);
+    }
+  }
+
+  /** Drain queued command-permission refreshes in bounded chunks so async sockets never overflow
+   * MAX_UI_QUEUED_MESSAGES during large admin refreshes (#5224). */
+  private drainPermissionRefresh(client: Socket, info: UiClientInfo): void {
+    const pending = info.pendingPermissionRefresh;
+    const principal = info.principal;
+    if (!pending || pending.draining || !principal || !info.sentCommandPermissions || this.uiClients.get(client) !== info) {
+      return;
+    }
+    const MAX_REFRESH_QUEUED = 32;
+    const MAX_REFRESH_BYTES = Math.floor(MAX_UI_BUFFERED_BYTES / 4);
+    pending.draining = true;
+    try {
+      while (pending.index < pending.ids.length) {
+        if (this.uiClients.get(client) !== info || info.pendingPermissionRefresh !== pending) return;
+        if ((info.outbound?.length ?? 0) >= MAX_REFRESH_QUEUED || (info.queuedBytes ?? 0) >= MAX_REFRESH_BYTES) {
+          return;
+        }
+        const sessionId = pending.ids[pending.index++]!;
+        if (!this.db.canAccessSession(principal, sessionId)) continue;
+        if (this.isHiddenIndefiniteReminderSession(info, sessionId)) continue;
         const session = this.db.getSession(sessionId);
         if (!session) continue;
         const view = withSessionCommandPermissions(this.db, principal, this.withQueue(session));
         const key = permissionsKey(view);
-        if (key === sent) continue;
-        info.sentCommandPermissions.set(sessionId, key);
+        if (info.sentCommandPermissions.get(sessionId) === key) continue;
+        if (this.setBoundedMap(info.sentCommandPermissions, sessionId, key, this.maxUiSentCommandPermissions)) {
+          info.sentCommandPermissionsOverflowed = true;
+        }
         this.safeSend(client, { type: "session_upsert", session: view });
       }
+      if (info.pendingPermissionRefresh === pending) {
+        info.pendingPermissionRefresh = undefined;
+      }
+    } finally {
+      pending.draining = false;
     }
   }
 
@@ -1759,7 +1807,46 @@ export class Hub {
     // The newest view supersedes any pending flush, and re-insertion keeps send order for pruning.
     this.forgetSessionUpsertPacing(view.id);
     this.sessionUpsertPacing.set(view.id, { sent: keys, sentAt: now });
+    this.scheduleSessionUpsertPacingSweep(now);
     this.broadcastSessionUpsert(view);
+  }
+
+  private scheduleSessionUpsertPacingSweep(now: number): void {
+    if (this.sessionUpsertPacingSweepTimer || this.sessionUpsertPacing.size === 0) return;
+    let earliestSentAt: number | undefined;
+    for (const pacing of this.sessionUpsertPacing.values()) {
+      if (!pacing.timer) {
+        earliestSentAt = pacing.sentAt;
+        break;
+      }
+    }
+    if (earliestSentAt === undefined) return;
+    const wait = Math.max(
+      0,
+      Math.min(earliestSentAt + SESSION_STREAMING_UPSERT_INTERVAL_MS - now, SESSION_STREAMING_UPSERT_INTERVAL_MS),
+    );
+    this.sessionUpsertPacingSweepTimer = setTimeout(() => {
+      this.sessionUpsertPacingSweepTimer = undefined;
+      if (this.uiClients.size === 0) {
+        this.clearAllSessionUpsertPacing();
+        return;
+      }
+      const tickNow = Date.now();
+      this.pruneSessionUpsertPacing(tickNow);
+      this.scheduleSessionUpsertPacingSweep(tickNow);
+    }, wait);
+    this.sessionUpsertPacingSweepTimer.unref?.();
+  }
+
+  private clearAllSessionUpsertPacing(): void {
+    if (this.sessionUpsertPacingSweepTimer) {
+      clearTimeout(this.sessionUpsertPacingSweepTimer);
+      this.sessionUpsertPacingSweepTimer = undefined;
+    }
+    for (const pacing of this.sessionUpsertPacing.values()) {
+      if (pacing.timer) clearTimeout(pacing.timer);
+    }
+    this.sessionUpsertPacing.clear();
   }
 
   private broadcastSessionUpsert(view: SessionView): void {
@@ -2515,6 +2602,9 @@ export class Hub {
         }
         info.snapshotAccessRevision = revision;
       }
+    }
+    if (initial === undefined && (info.outbound?.length ?? 0) === 0 && info.pendingPermissionRefresh) {
+      this.drainPermissionRefresh(client, info);
     }
     const frame: OutboundFrame | undefined = initial === undefined ? info.outbound?.shift() : { data: initial, bytes: Buffer.byteLength(initial) };
     if (!frame) return;

@@ -1186,3 +1186,116 @@ test("ownership change refreshes admin command permissions for an unassigned ses
   assert.ok(updated, "admin socket immediately received refreshed session_upsert for unassigned target");
   assert.deepEqual(updated.session.commandPermissions, ALL_ALLOWED);
 });
+
+test("async admin socket stays connected during overflowed permission refresh and never reveals hidden Someday sessions (CR-5.1, CR-5.2)", (t) => {
+  const db = ControlPlaneDb.open(":memory:");
+  t.after(() => db.close());
+  const local = db.localIdentityContext();
+  db.registerRunner({
+    runnerId: "runner-1", hostname: "host", os: "linux", version: "1", agents: [],
+    workspaces: [{ id: "ws-1", name: "Repo", path: "/repo" }],
+  }, 1, 55);
+  db.createIdentityMember({ userId: "usr_owner", displayName: "Owner", organizationId: local.organizationId, role: "operator", now: 2 });
+  db.createIdentityMember({ userId: "usr_admin", displayName: "Admin", organizationId: local.organizationId, role: "admin", now: 2 });
+
+  const raw = db.raw();
+  const ins = raw.prepare(
+    "INSERT INTO sessions (id, runner_id, workspace_id, project_id, agent_id, title, use_worktree, driver, status, archived, archived_at, created_at, updated_at) VALUES (?, 'runner-1', 'ws-1', NULL, NULL, ?, 0, 'claude-code', 'idle', ?, ?, ?, ?)",
+  );
+  const own = raw.prepare(
+    "INSERT INTO session_ownership (session_id, organization_id, owner_kind, owner_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+  );
+  raw.exec("BEGIN");
+  // Target personal session + 512 other visible unarchived sessions (513 total > 512 cap) + 600 archived sessions + 1 Someday-hidden session.
+  ins.run("s_async_target", "Async Target", 0, null, 5, 5);
+  own.run("s_async_target", local.organizationId, "user", "usr_owner", 5, 5);
+  ins.run("s_someday_hidden", "Someday Hidden", 0, null, 6, 6);
+  own.run("s_someday_hidden", local.organizationId, "organization", local.organizationId, 6, 6);
+  for (let i = 0; i < 513; i++) {
+    const id = `s_vis_${String(i).padStart(4, "0")}`;
+    ins.run(id, `Visible ${i}`, 0, null, 10 + i, 10 + i);
+    own.run(id, local.organizationId, "organization", local.organizationId, 10 + i, 10 + i);
+  }
+  for (let i = 0; i < 600; i++) {
+    const id = `s_arch_${String(i).padStart(4, "0")}`;
+    ins.run(id, `Archived ${i}`, 1, 1000 + i, 1000 + i, 1000 + i);
+    own.run(id, local.organizationId, "organization", local.organizationId, 1000 + i, 1000 + i);
+  }
+  raw.exec("COMMIT");
+
+  // Pending Someday reminder for admin on s_someday_hidden.
+  db.setSessionReminder({
+    sessionId: "s_someday_hidden",
+    userId: "usr_admin",
+    scheduleKind: "someday",
+    originalExpression: "someday",
+    wakePolicy: "until_activity",
+    now: 2_000,
+  });
+
+  const hub = new Hub(db);
+  const adminPrincipal: HumanPrincipal = {
+    ...human("admin", "usr_admin"), organizationId: local.organizationId, organizationName: local.organizationName,
+  };
+
+  // Case 1 (CR-5.1): asyncDelivery socket completes snapshot then holds send callbacks during permission refresh.
+  let closedCode: number | undefined;
+  let holdCallbacks = false;
+  const received: ControlPlaneToUi[] = [];
+  const heldCallbacks: Array<() => void> = [];
+  const asyncSocket = {
+    asyncDelivery: true,
+    send(data: string, complete?: (error?: Error) => void) {
+      received.push(JSON.parse(data) as ControlPlaneToUi);
+      if (holdCallbacks && complete) heldCallbacks.push(() => complete());
+      else complete?.();
+    },
+  };
+  hub.addUiClient(asyncSocket, {
+    deviceId: null,
+    principal: adminPrincipal,
+    uiProtocolVersion: 170,
+    close: (code?: number) => { closedCode = code ?? 1000; },
+  });
+
+  // Verify snapshot omitted the Someday session for the v170 admin.
+  const snap = received.find((m): m is Extract<ControlPlaneToUi, { type: "snapshot" }> => m.type === "snapshot");
+  assert.ok(snap);
+  assert.equal(snap.sessions.some((s) => s.id === "s_someday_hidden"), false, "snapshot hides Someday session");
+
+  // Transfer s_async_target from personal to org ownership while holding async send callbacks.
+  received.length = 0;
+  holdCallbacks = true;
+  assert.equal(db.setResourceScope({
+    resource: "session", resourceId: "s_async_target", now: 5_000,
+    scope: { organizationId: local.organizationId, owner: { kind: "organization", organizationId: local.organizationId } },
+  }), true);
+  hub.closeScopedUiClients();
+  assert.equal(closedCode, undefined, "healthy async admin socket must not be closed with 1013 during refresh");
+
+  // Drain all held callbacks cleanly until resumable refresh completes.
+  while (heldCallbacks.length > 0) {
+    const next = heldCallbacks.shift()!;
+    next();
+  }
+  assert.equal(closedCode, undefined, "socket stays connected through entire resumable refresh");
+  const targetUpsert = [...received].reverse().find(
+    (m): m is Extract<ControlPlaneToUi, { type: "session_upsert" }> =>
+      m.type === "session_upsert" && m.session.id === "s_async_target",
+  );
+  assert.ok(targetUpsert, "async admin socket received updated verdict for s_async_target");
+  assert.deepEqual(targetUpsert.session.commandPermissions, ALL_ALLOWED);
+
+  // Case 2 (CR-5.2): hidden Someday session must NOT be revealed by permission refresh on v170 admin.
+  assert.equal(
+    received.some((m) => m.type === "session_upsert" && m.session.id === "s_someday_hidden"),
+    false,
+    "permission refresh must never reveal a session hidden by a pending Someday reminder",
+  );
+  // Cold archived sessions omitted from the snapshot are not pushed during refresh either.
+  assert.equal(
+    received.some((m) => m.type === "session_upsert" && m.session.id.startsWith("s_arch_")),
+    false,
+    "archived sessions omitted from the snapshot are not pushed during permission refresh",
+  );
+});

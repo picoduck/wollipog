@@ -1121,13 +1121,12 @@ test("synchronizeProjectSessionState does not amplify unchanged Project bindings
   db.close();
 });
 
-test("5,000-session control-plane process-level forced-GC retained-byte reduction and sustained RSS envelope (CR-1.6, CR-2.6, CR-3.4, CR-4.5)", () => {
+test("5,000-session control-plane process-level forced-GC retained-byte reduction and sustained RSS envelope (CR-1.6, CR-2.6, CR-3.4, CR-4.5, CR-5.5)", () => {
   const dir = dirname(fileURLToPath(import.meta.url));
   const runSubprocess = (bounded: boolean) => {
     const script = `
       import { ControlPlaneDb } from ${JSON.stringify(join(dir, "db.ts"))};
       import { Hub } from ${JSON.stringify(join(dir, "hub.ts"))};
-      import { MAX_SESSION_SERVICE_COLD_MAP_ENTRIES, SessionsService } from ${JSON.stringify(join(dir, "sessions.ts"))};
       const bounded = ${JSON.stringify(bounded)};
       const N = 5000, ACTIVE = 20;
       const db = ControlPlaneDb.open(":memory:");
@@ -1163,7 +1162,6 @@ test("5,000-session control-plane process-level forced-GC retained-byte reductio
               maxUiSubscribedSessionIds: 100000,
             },
       );
-      const svc = new SessionsService(db, hub, { info: () => {}, warn: () => {}, error: () => {} });
       const principal = {
         kind: "human",
         actorId: local.userId,
@@ -1177,7 +1175,6 @@ test("5,000-session control-plane process-level forced-GC retained-byte reductio
       };
       const uiSocket = { send: () => {} };
       hub.addUiClient(uiSocket, { deviceId: null, principal, close: () => {} });
-      const svcColdLimit = bounded ? MAX_SESSION_SERVICE_COLD_MAP_ENTRIES : 100000;
 
       // Warm up one-time DB prepared statements & JIT ICs before measuring pure 5,000-session cold-cache growth.
       for (let w = 0; w < 20; w++) hub.sessionChangedById("s_00000", false);
@@ -1185,17 +1182,14 @@ test("5,000-session control-plane process-level forced-GC retained-byte reductio
       const baselineRss = process.memoryUsage().rss;
       const h0 = process.memoryUsage().heapUsed;
 
-      // Pure 5,000-session cold-cache workload (no synthetic SQL statement pressure, no direct Hub map writes):
-      // exercises Hub per-session state + connected UI client visibility/permissions + SessionsService cold maps.
+      // Pure public 5,000-session production workload (no synthetic SQL, no direct private map writes):
+      // drives every session solely through hub.sessionChangedById(id, false) with a connected dashboard.
       const batchHeaps = [];
       for (let batch = 0; batch < 5; batch++) {
         for (let i = 0; i < 1000; i++) {
           const idx = batch * 1000 + i;
           const id = "s_" + String(idx).padStart(5, "0");
           hub.sessionChangedById(id, false);
-          svc.setBoundedMap(svc.campaignChildWaitsCheckedAt, id, 1000 + idx, svcColdLimit);
-          svc.setBoundedMap(svc.campaignRepairCheckedAt, id, 1000 + idx, svcColdLimit);
-          svc.setBoundedMap(svc.refusedWorktreeRecheckedAt, id, 1000 + idx, svcColdLimit);
         }
         global.gc();
         batchHeaps.push(process.memoryUsage().heapUsed);
@@ -1206,7 +1200,6 @@ test("5,000-session control-plane process-level forced-GC retained-byte reductio
         batchPlateauDelta: Math.max(0, batchHeaps[4] - batchHeaps[2]),
         rssDeltaBytes: Math.max(0, afterMem.rss - baselineRss),
         hubStats: hub.cacheStats(),
-        svcStats: svc.ephemeralCacheStats(),
       }));
       db.close();
     `;
@@ -1225,33 +1218,22 @@ test("5,000-session control-plane process-level forced-GC retained-byte reductio
         maxClientVisibleSessionIds: number;
         maxClientSentCommandPermissions: number;
       };
-      svcStats: {
-        campaignChildWaitsCheckedAt: number;
-        campaignRepairCheckedAt: number;
-        refusedWorktreeRecheckedAt: number;
-      };
     };
   };
 
   const unb = runSubprocess(false);
   const bnd = runSubprocess(true);
 
-  // Confirm unbounded configuration actually populated all targeted per-session caches across 5,000 sessions.
+  // Confirm unbounded configuration populated per-session client caches across all 5,000 sessions via production paths.
   assert.equal(unb.hubStats.maxClientVisibleSessionIds, 5_000);
   assert.equal(unb.hubStats.maxClientSentCommandPermissions, 5_000);
-  assert.equal(unb.svcStats.campaignChildWaitsCheckedAt, 5_000);
-  assert.equal(unb.svcStats.campaignRepairCheckedAt, 5_000);
-  assert.equal(unb.svcStats.refusedWorktreeRecheckedAt, 5_000);
 
-  // Confirm bounded configuration populated and capped every targeted cache under the identical workload.
+  // Confirm bounded configuration enforced limits under the identical 5,000-session production workload.
   assert.ok(bnd.hubStats.sessionProjectState <= MAX_SESSION_PROJECT_STATE_ENTRIES);
   assert.equal(bnd.hubStats.sessionParentCapacityState, 20);
   assert.equal(bnd.hubStats.sessionUpsertPacing, 20, "archived/terminal sessions never enter streaming pacing cache");
   assert.equal(bnd.hubStats.maxClientVisibleSessionIds, MAX_UI_VISIBLE_SESSION_IDS);
   assert.equal(bnd.hubStats.maxClientSentCommandPermissions, MAX_UI_SENT_COMMAND_PERMISSIONS);
-  assert.equal(bnd.svcStats.campaignChildWaitsCheckedAt, MAX_SESSION_SERVICE_COLD_MAP_ENTRIES);
-  assert.equal(bnd.svcStats.campaignRepairCheckedAt, MAX_SESSION_SERVICE_COLD_MAP_ENTRIES);
-  assert.equal(bnd.svcStats.refusedWorktreeRecheckedAt, MAX_SESSION_SERVICE_COLD_MAP_ENTRIES);
 
   const ratio = unb.coldBytes / bnd.coldBytes;
   assert.ok(

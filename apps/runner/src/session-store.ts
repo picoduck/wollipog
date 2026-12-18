@@ -1029,12 +1029,11 @@ export class SessionStore {
   /** Sessions whose releaseLock attempt failed transiently (e.g. EIO or busy guard) and remained
    * fail-closed in activeLocks until lock ownership can be reconciled once I/O recovers (#5224). */
   private readonly unverifiedLockReleases = new Set<string>();
-  private readonly unverifiedLockRetryAfter = new Map<string, number>();
-  private unverifiedLockGuardCooldownUntil = 0;
+  private readonly unverifiedLockRetryAfter = new Map<string, { until: number; backoffMs: number }>();
   private reconcilingUnverifiedLock = false;
   private reconcilePassActive = false;
   private reconcileGuardBudget = 0;
-  private reconcileBypassGlobalCooldown = false;
+  private maintenanceReconcileRemaining: number | null = null;
   private readonly reconcileAttemptedThisPass = new Set<string>();
   /** Sessions currently running an async history-trim copy pass in this store instance. */
   private readonly historyTrimSessions = new Set<string>();
@@ -1071,18 +1070,16 @@ export class SessionStore {
     mkdirSync(this.deletedRoot(), { recursive: true });
   }
 
-  private withReconcilePass<T>(guardBudget: number, run: () => T, bypassGlobalCooldown = false): T {
+  private withReconcilePass<T>(guardBudget: number, run: () => T): T {
     if (this.reconcilePassActive) return run();
     this.reconcilePassActive = true;
     this.reconcileGuardBudget = Math.max(0, guardBudget);
-    this.reconcileBypassGlobalCooldown = bypassGlobalCooldown;
     this.reconcileAttemptedThisPass.clear();
     try {
       return run();
     } finally {
       this.reconcilePassActive = false;
       this.reconcileGuardBudget = 0;
-      this.reconcileBypassGlobalCooldown = false;
       this.reconcileAttemptedThisPass.clear();
     }
   }
@@ -1094,7 +1091,8 @@ export class SessionStore {
 
   /** Reconcile a session whose releaseLock failed transiently once I/O recovers or another store
    * takes over and releases the stale lock. No-op on healthy active locks (zero syscalls).
-   * Lock-guard retries are non-blocking (0 ms wait), budgeted per pass, and cooled down when busy. */
+   * Lock-guard retries are non-blocking (0 ms wait), budgeted per pass, and exponentially backed off
+   * per session so one chronically busy guard cannot starve unrelated recovered releases. */
   private reconcileUnverifiedLock(id: string): void {
     if (this.reconcilingUnverifiedLock || !this.unverifiedLockReleases.has(id)) return;
     const owner = this.activeLocks.get(id);
@@ -1111,11 +1109,15 @@ export class SessionStore {
       }
       if (this.reconcileAttemptedThisPass.has(id)) return;
       const now = Date.now();
-      if ((this.unverifiedLockRetryAfter.get(id) ?? 0) > now) return;
-      if (!this.reconcileBypassGlobalCooldown && this.unverifiedLockGuardCooldownUntil > now) return;
+      const backoff = this.unverifiedLockRetryAfter.get(id);
+      if (backoff && backoff.until > now) return;
+      if (this.maintenanceReconcileRemaining !== null && this.maintenanceReconcileRemaining <= 0) return;
       if (this.reconcilePassActive) {
         if (this.reconcileGuardBudget <= 0) return;
         this.reconcileGuardBudget -= 1;
+      }
+      if (this.maintenanceReconcileRemaining !== null) {
+        this.maintenanceReconcileRemaining -= 1;
       }
       this.reconcileAttemptedThisPass.add(id);
       const p = this.lockPath(id);
@@ -1138,11 +1140,12 @@ export class SessionStore {
         this.clearUnverifiedLockRelease(id);
         if (released) this.forgetLockedHistoryState(id);
       } else if (this.unverifiedLockReleases.has(id)) {
-        // Rotate unresolved candidates to the tail; cool down per-session and back off globally on busy guards.
+        // Rotate unresolved candidates to the tail and apply per-session exponential backoff (1s -> 30s)
+        // so one busy guard cannot starve unrelated recovered sessions on subsequent eviction passes.
         this.unverifiedLockReleases.delete(id);
         this.unverifiedLockReleases.add(id);
-        this.unverifiedLockRetryAfter.set(id, now + 1_000);
-        if (released === undefined) this.unverifiedLockGuardCooldownUntil = now + 1_000;
+        const nextBackoffMs = backoff ? Math.min(backoff.backoffMs * 2, 30_000) : 1_000;
+        this.unverifiedLockRetryAfter.set(id, { until: now + nextBackoffMs, backoffMs: nextBackoffMs });
       }
     } finally {
       this.reconcilingUnverifiedLock = false;
@@ -4025,45 +4028,51 @@ export class SessionStore {
       orphansRemoved: 0,
       errors: 0,
     };
-    const sessions = this.withReconcilePass(Math.max(1, limit), () => {
-      if (this.unverifiedLockReleases.size > 0) {
-        const before = this.activeLocks.size;
-        const budget = Math.max(1, limit);
-        const candidates = [...this.unverifiedLockReleases].slice(0, budget);
-        for (const sessionId of candidates) {
-          this.reconcileUnverifiedLock(sessionId);
+    const prevMaintenanceBudget = this.maintenanceReconcileRemaining;
+    this.maintenanceReconcileRemaining = Math.max(1, limit);
+    try {
+      const sessions = this.withReconcilePass(Math.max(1, limit), () => {
+        if (this.unverifiedLockReleases.size > 0) {
+          const before = this.activeLocks.size;
+          const budget = Math.max(1, limit);
+          const candidates = [...this.unverifiedLockReleases].slice(0, budget);
+          for (const sessionId of candidates) {
+            this.reconcileUnverifiedLock(sessionId);
+          }
+          if (this.activeLocks.size < before) this.evictOverLimitCaches();
         }
-        if (this.activeLocks.size < before) this.evictOverLimitCaches();
+        return this.listSessions().sort((a, b) => a.sessionId.localeCompare(b.sessionId));
+      });
+      if (!sessions.length) return result;
+      let start = 0;
+      if (this.historyMaintenanceCursor) {
+        const next = sessions.findIndex((meta) => meta.sessionId > this.historyMaintenanceCursor!);
+        start = next >= 0 ? next : 0;
       }
-      return this.listSessions().sort((a, b) => a.sessionId.localeCompare(b.sessionId));
-    }, true);
-    if (!sessions.length) return result;
-    let start = 0;
-    if (this.historyMaintenanceCursor) {
-      const next = sessions.findIndex((meta) => meta.sessionId > this.historyMaintenanceCursor!);
-      start = next >= 0 ? next : 0;
-    }
-    for (let visited = 0; visited < sessions.length; visited += 1) {
-      if (result.inspected >= limit) break;
-      const meta = sessions[(start + visited) % sessions.length]!;
-      this.historyMaintenanceCursor = meta.sessionId;
-      if (!this.acquireLock(meta.sessionId, owner)) continue;
-      result.inspected += 1;
-      try {
-        const compacted = await this.runHistoryCompaction(meta.sessionId, owner, false, true);
-        if (compacted.compacted) result.compacted += 1;
-        result.bytesArchived += compacted.bytesArchived;
-        if (this.ownsLock(meta.sessionId, owner)) {
-          result.orphansRemoved += this.cleanupHistoryOrphans(meta.sessionId);
-          result.orphansRemoved += this.cleanupWriterTemps(meta.sessionId);
+      for (let visited = 0; visited < sessions.length; visited += 1) {
+        if (result.inspected >= limit) break;
+        const meta = sessions[(start + visited) % sessions.length]!;
+        this.historyMaintenanceCursor = meta.sessionId;
+        if (!this.acquireLock(meta.sessionId, owner)) continue;
+        result.inspected += 1;
+        try {
+          const compacted = await this.runHistoryCompaction(meta.sessionId, owner, false, true);
+          if (compacted.compacted) result.compacted += 1;
+          result.bytesArchived += compacted.bytesArchived;
+          if (this.ownsLock(meta.sessionId, owner)) {
+            result.orphansRemoved += this.cleanupHistoryOrphans(meta.sessionId);
+            result.orphansRemoved += this.cleanupWriterTemps(meta.sessionId);
+          }
+        } catch {
+          result.errors += 1;
+        } finally {
+          this.releaseLock(meta.sessionId, owner);
         }
-      } catch {
-        result.errors += 1;
-      } finally {
-        this.releaseLock(meta.sessionId, owner);
       }
+      return result;
+    } finally {
+      this.maintenanceReconcileRemaining = prevMaintenanceBudget;
     }
-    return result;
   }
 
   /** Truncate the event log and reset the seq high-water + preview, so the caller can re-backfill

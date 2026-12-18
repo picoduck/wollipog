@@ -462,3 +462,65 @@ test("alternating streaming-only updates across concurrent sessions preserve per
     assert.equal(upserts.at(-1)?.messageCount, finalSeq, `${id} delivered its exact final view`);
   }
 });
+
+test("expired pacing entries are reclaimed after quiet bursts and on last dashboard disconnect (CR-5.3)", (t) => {
+  const h = harness(t);
+  const dashboard = new Dashboard();
+  h.hub.addUiClient(dashboard);
+  h.hub.attachRunner(RUNNER_ID, { send() {} });
+
+  // Publish 600 nonterminal sessions within one fake-clock pacing interval.
+  const now = Date.now();
+  const raw = h.db.raw();
+  const local = h.db.localIdentityContext();
+  const ins = raw.prepare(
+    "INSERT INTO sessions (id, runner_id, workspace_id, agent_id, title, use_worktree, driver, status, archived, created_at, updated_at) VALUES (?, ?, 'ws', 'agent', ?, 0, 'claude-code', 'running', 0, ?, ?)",
+  );
+  const own = raw.prepare(
+    "INSERT INTO session_ownership (session_id, organization_id, owner_kind, owner_id, created_at, updated_at) VALUES (?, ?, 'organization', ?, ?, ?)",
+  );
+  raw.exec("BEGIN");
+  for (let i = 0; i < 600; i++) {
+    const id = `s_burst_${String(i).padStart(4, "0")}`;
+    ins.run(id, RUNNER_ID, `Burst ${i}`, now, now);
+    own.run(id, local.organizationId, local.organizationId, now, now);
+  }
+  raw.exec("COMMIT");
+
+  for (let i = 0; i < 600; i++) {
+    h.hub.sessionChangedById(`s_burst_${String(i).padStart(4, "0")}`, false);
+  }
+  assert.equal(h.hub.cacheStats().sessionUpsertPacing, 600);
+
+  // Streaming updates on session 0 still pace under the 600-session burst load.
+  const beforeStreamCount = dashboard.upserts("s_burst_0000").length;
+  h.svc.onSessionEvent("s_burst_0000", { kind: "agent_message", text: "a" }, 1, Date.now());
+  h.svc.onSessionEvent("s_burst_0000", { kind: "agent_message", text: "b" }, 2, Date.now());
+  assert.equal(
+    dashboard.upserts("s_burst_0000").length,
+    beforeStreamCount,
+    "streaming updates within the open pacing window remain paced under >512 active sessions",
+  );
+
+  // Advance clock past two pacing intervals with zero new traffic: trailing flush runs, then all expired entries reclaim.
+  t.mock.timers.tick(SESSION_STREAMING_UPSERT_INTERVAL_MS);
+  assert.equal(dashboard.upserts("s_burst_0000").at(-1)?.messageCount, 2, "trailing flush delivered latest view");
+  t.mock.timers.tick(SESSION_STREAMING_UPSERT_INTERVAL_MS);
+  assert.equal(
+    h.hub.cacheStats().sessionUpsertPacing,
+    0,
+    "all expired pacing entries are reclaimed automatically without new traffic",
+  );
+
+  // Repopulate a burst and remove the last UI client: pacing entries clear immediately.
+  for (let i = 0; i < 50; i++) {
+    h.hub.sessionChangedById(`s_burst_${String(i).padStart(4, "0")}`, false);
+  }
+  assert.equal(h.hub.cacheStats().sessionUpsertPacing, 50);
+  h.hub.removeUiClient(dashboard);
+  assert.equal(
+    h.hub.cacheStats().sessionUpsertPacing,
+    0,
+    "disconnecting the last UI client clears all remaining pacing state immediately",
+  );
+});
