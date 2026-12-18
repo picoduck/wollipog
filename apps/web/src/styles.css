@@ -11939,7 +11939,6 @@ button.chip[aria-pressed="true"] { background: var(--surface-selected); }
   overflow-wrap: anywhere;
   grid-template-columns: minmax(0, 1fr);
   grid-auto-rows: max-content;
-  reading-flow: grid-rows;
 }
 /* A long list of working reports must not bury a failure below the fold. */
 .inbox-list-notices > .inline-error { order: -1; }
