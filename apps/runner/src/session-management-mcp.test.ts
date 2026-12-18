@@ -642,6 +642,29 @@ test("descendant decision resolution and child verification return a compact chi
   assert.equal(verified.child.backgroundJobs, undefined);
 });
 
+test("historical evidence requests refuse old peers and retry only the unchanged pending read", async () => {
+  const args = { target: { kind: "session", sessionId: "source" }, access: { requestId: "verify", purpose: "Audit" } };
+  const name = "read_historical_ui_evidence";
+  let pending = true;
+  const { deps, calls } = makeDeps(() => pending ? { status: 202, body: { kind: "pending" } }
+    : { status: 200, body: { kind: "summary", revisions: [] } });
+  deps.controlPlaneProtocolVersion = RUNNER_CAPABILITY_MIN_PROTOCOL.historicalEvidenceAccess - 1;
+  assert.equal((await callTool(deps, name, args)).isError, true);
+  deps.controlPlaneProtocolVersion = PROTOCOL_VERSION;
+  for (const access of [null, { requestId: "id" }, { ...args.access, purpose: " " }, { ...args.access, owner: "me" }]) {
+    assert.equal((await callTool(deps, name, { ...args, access })).isError, true);
+  }
+  assert.equal(calls.length, 0);
+  let now = 0;
+  deps.now = () => now;
+  deps.sleep = async () => { now += 23_000; };
+  assert.equal(resultJson(await callTool(deps, name, args)).kind, "pending");
+  pending = false;
+  assert.equal(resultJson(await callTool(deps, name, args)).kind, "summary");
+  assert.equal(calls.length, 4);
+  for (const call of calls) assert.deepEqual(call.body, args);
+});
+
 test("historical evidence binds the caller, checks peers and only releases a selected digest-verified screenshot", async () => {
   const name = "read_historical_ui_evidence";
   const target = { kind: "issue", repository: "test/project", number: 5199 };

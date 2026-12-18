@@ -45,6 +45,8 @@ export interface HistoricalEvidenceRevision {
 
 export interface HistoricalEvidenceSummary {
   kind: "summary";
+  /** Only records within the standing scope contributed. */
+  scoped?: true;
   /** Ambiguous links contribute no evidence or approval. */
   linkage: "recorded" | "ambiguous" | "missing_record";
   revisions: HistoricalEvidenceRevision[];
@@ -87,4 +89,84 @@ export function parseHistoricalEvidenceRequest(value: unknown): HistoricalEviden
   if (!coordinate(occurrenceId) || !coordinate(evidenceId) || !coordinate(artifactId) ||
       typeof sha256 !== "string" || !/^[a-f0-9]{64}$/u.test(sha256)) return null;
   return { target, image: { occurrenceId, evidenceId, artifactId, sha256 } };
+}
+
+export interface HistoricalEvidenceAccess {
+  requestId: string;
+  purpose: string;
+}
+
+/** An explicit prompt is distinct from a silent read. An invalid prompt cannot fall
+ * through to a broader grant or downgrade an image request to verification. */
+export function parseHistoricalEvidenceRead(value: unknown) {
+  if (!record(value)) return null;
+  const { access, ...coordinates } = value;
+  const request = parseHistoricalEvidenceRequest(coordinates);
+  if (!request) return null;
+  if (!("access" in value)) return { request };
+  if (!record(access) || Object.keys(access).length !== 2 || typeof access.requestId !== "string" ||
+      !/^[A-Za-z0-9_-]{1,128}$/u.test(access.requestId) || typeof access.purpose !== "string" ||
+      !access.purpose.trim() || access.purpose.length > 512 || /[\p{Cc}\p{Cf}]/u.test(access.purpose)) return null;
+  return { request, access: { requestId: access.requestId, purpose: access.purpose } };
+}
+
+export type HistoricalEvidenceChoice = "once" | "session" | "deny" | "never" | "revoke";
+
+export interface HistoricalEvidenceEntry {
+  id: string;
+  state: "pending" | "once" | "session";
+  requesterId: string;
+  expiresAt: number;
+}
+
+/** Returned only to the current human owner. No URLs, accounts, or image data. */
+export interface HistoricalEvidencePreview extends HistoricalEvidenceEntry {
+  decisionDigest: string;
+  purpose: string;
+  request: HistoricalEvidenceRequest;
+  sessionExpiresAt: number;
+  scope: {
+    campaignId?: string;
+    audience: string;
+    driver: string;
+    model: string;
+    runnerId: string;
+    ambiguous: boolean;
+    records: Array<{
+      sourceSessionId: string;
+      archived: boolean;
+      occurrenceId: string;
+      evidence: Omit<HistoricalEvidenceItem, "integrity">[];
+    }>;
+  } | null;
+}
+
+/** A single exact source scope. Only verification is eligible for unattended access.
+ * The recipient is the server's preview, never supplied in the change request. */
+export type HistoricalPolicy =
+  | { mode: "ask" | "never" }
+  | { mode: "allow"; projectId: string | null; repository: string; archived: boolean;
+      evidence: "screenshots" | "all"; children: boolean; requests: boolean };
+
+export type HistoricalSubject = "session" | "automation";
+export interface HistoricalSettings {
+  digest: string;
+  policy: HistoricalPolicy;
+  effective: HistoricalPolicy;
+  inherited: boolean;
+  blocked: boolean;
+  recipient: { driver: string; model: string; runnerId: string; agentId: string; audience: string } | null;
+  /** Recorded on the original scheduled execution. Never used as current authority. */
+  scheduled?: HistoricalPolicy;
+  scheduledRecipient?: NonNullable<HistoricalSettings["recipient"]>;
+}
+
+export function parseHistoricalPolicy(value: unknown): HistoricalPolicy | null {
+  if (!record(value)) return null;
+  const { mode, projectId, repository, archived, evidence, children, requests } = value;
+  if (mode === "ask" || mode === "never") return Object.keys(value).length === 1 ? { mode } : null;
+  if (mode !== "allow" || Object.keys(value).length !== 7 || typeof requests !== "boolean" || (projectId !== null && !coordinate(projectId)) ||
+      typeof repository !== "string" || !campaignRepositoryLocation(repository) || typeof archived !== "boolean" ||
+      (evidence !== "screenshots" && evidence !== "all") || typeof children !== "boolean") return null;
+  return { mode, projectId, repository: repository.toLowerCase(), archived, evidence, children, requests };
 }

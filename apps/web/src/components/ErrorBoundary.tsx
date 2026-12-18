@@ -35,6 +35,8 @@ type ErrorBoundaryProps = {
     /** The destination as a person names it, the subject of the title "{name} Couldn't Be Shown":
      * "Automations", or "This Session" inside a session. */
     name: string;
+    /** Inline notice failure: keep the recovery action beside the title and copying in Details. */
+    compact?: boolean;
     /** A more specific sentence than the default body, for a view that knows what failed. */
     body?: string;
     /** The route's page header, redrawn above the notice because the crashed route drew its own. */
@@ -119,11 +121,14 @@ export class ErrorBoundary extends Component<
       );
     }
 
+    const compact = this.props.compact;
     const notice = (
       <Notice
         tone="danger"
         role="alert"
-        className="view-error"
+        compact={compact}
+        className={compact ? "inline-error" : "view-error"}
+        ariaLabel={compact ? this.props.name : undefined}
         title={`${this.props.name} Couldn't Be Shown`}
         actions={
           <>
@@ -131,12 +136,12 @@ export class ErrorBoundary extends Component<
               <RefreshIcon size={14} />
               Reload Page
             </button>
-            {copy("btn sm")}
+            {!compact && copy("btn sm")}
           </>
         }
-        details={well}
+        details={compact ? <>{copy("btn sm")}{well}</> : well}
       >
-        {this.props.body ?? "Part of this page failed to display. Nothing was changed."}
+        {this.props.body ?? (compact ? null : "Part of this page failed to display. Nothing was changed.")}
       </Notice>
     );
     if (this.props.wrapError) return this.props.wrapError(notice);

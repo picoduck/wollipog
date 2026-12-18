@@ -86,6 +86,31 @@ checks the reference; it does not prove that code meets the criterion. A helper'
 cannot override a missing criterion, an uninvestigated criterion or unsupported evidence. Such an
 entry stays pending until the coordinator validates full criterion coverage and support.
 
+**Verify historical UI evidence from the coordinator.** For each relevant criterion, call
+`read_historical_ui_evidence` once per distinct target with
+`{"target":{"kind":"issue","repository":"picoduck/wollipog","number":5199}}`, substituting the
+actual repository and issue. Use `pull_request` for a known delivering PR. Cache summaries only
+within this run. Do this in the authorized coordinator, without `access` or `image`. Never prompt
+on a scheduled run, send the results to helpers or try a broader selection to evade a refusal.
+An older tool, refusal, denial or failed read is unavailable. Do not carry an earlier success
+forward as current verification.
+
+In the run's scratch checkpoint writer, import `appendEvidenceCheck` from the pinned checkout's
+`scripts/tracker-evidence.mjs`. Replace the criterion with
+`appendEvidenceCheck(criterion, target, summary ?? null)` and atomically persist the entry as
+above. Carry its entire `historicalEvidence` array through subsequent reviews and backlog moves.
+Use the exact tool summary or null on failure. This records the target, scope flag, time, linkage,
+per-revision approval and per-reference byte integrity. It records independent inspection as
+`not_performed`. Only after separately authorized delivery **and** actual visual assessment may
+an auditor append another check with a fourth argument containing the selected occurrenceId,
+evidenceId, artifactId, sha256 and a criterion-specific finding. Never store bytes, URLs or prompts.
+
+Report prior approval, integrity and independent inspection separately. Scoped matches cover
+only the permitted subset. Missing or ambiguous linkage, unsupported or unavailable bytes and
+digest mismatches leave the affected proof unverified. A repeated filename, approval, verified
+hash or delivered image cannot establish visual compliance or a Git revision. Do not mark a
+criterion delivered solely from these checks. Keep unfinished assessments pending.
+
 Completed assessment and delivered behavior are different: a fully investigated issue may have
 unmet criteria. Record verified approved deviations with their decision evidence, and deliberate
 later replacements with the merged change and explicit intent evidence from its PR, issue or

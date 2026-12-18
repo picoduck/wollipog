@@ -231,6 +231,8 @@ export interface DriverCallbacks {
 }
 
 export interface DriverOptions {
+  /** Runner-owned private runtime leaf, writable only for sandboxed native Codex sessions. */
+  codexRuntimeDirectory?: string;
   processOwnership?: import("../provider-process-ownership.js").ProviderProcessOwner;
   /** Durable parent for every process owned by one unprotected writer. */
   reviewWriterCgroup?: import("../linux-cgroup.js").LinuxCgroupGroup;
