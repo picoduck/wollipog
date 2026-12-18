@@ -198,7 +198,7 @@ test("attention fences survive timestamp ties, acknowledgments, reprocessing, an
   // These newer Assistant triggers reference revision; they were absent in the legacy
   // projection schema being reconstructed. Keep the old-schema fixture internally valid.
   db.raw().exec(`DROP TRIGGER assistant_work_attention; DROP TRIGGER assistant_work_attention_initial;
-    ALTER TABLE session_attention DROP COLUMN revision; ALTER TABLE session_result_acknowledgments DROP COLUMN revision`);
+    ALTER TABLE session_attention DROP COLUMN result_superseded; ALTER TABLE session_attention DROP COLUMN revision; ALTER TABLE session_result_acknowledgments DROP COLUMN revision`);
   db.close();
   const migrated = ControlPlaneDb.open(path);
   try {
@@ -296,4 +296,101 @@ test("policy approval sort time comes from its durable occurrence rather than se
     db.touchPolicyHookApproval("s", "policy", 70);
     assert.equal(db.getSession("s")!.attention!.humanActions[0]!.requestedAt, 50);
   } finally { db.close(); }
+});
+
+test("unfinished review continuations preserve unread history but supersede the result across drivers", () => {
+  for (const driver of ["acp", "claude-code", "codex", "codex-app-server", "pi"]) {
+    const db = fixture();
+    try {
+      db.raw().prepare("UPDATE sessions SET driver=? WHERE id='s'").run(driver);
+      completeResult(db, "Waiting for review", 20);
+      const prior = db.getSession("s")!.attention!;
+      const first = prior.result!;
+      db.updateSessionStatus("s", "running", 20);
+      db.appendEvent("s", { kind: "user_message", campaignContinuation: true, text: "Review returned findings" }, 20);
+      db.appendEvent("s", { kind: "tool_call", toolCallId: "check", title: "Check", status: "in_progress" }, 20);
+      db.appendEvent("s", { kind: "tool_call_update", toolCallId: "check", status: "failed" }, 20);
+      db.updateSessionStatus("s", "idle", 20);
+      const read = () => db.sessionAttentionForUser(db.getSession("s")!, LOCAL_OWNER_USER_ID).attention!;
+      const stale = { ...first, superseded: true };
+      assert.deepEqual(read().result, stale, driver);
+      assert.deepEqual(db.listSessionSummaries()[0]!.attention!.result, stale);
+      assert.equal(read().acknowledgedRevision, null);
+      assert.ok(read().revision! > prior.revision!);
+      assert.deepEqual(db.listEvents("s")[0]!.payload, { kind: "agent_message", text: "Waiting for review", final: true });
+      assert.equal(db.acknowledgeSessionResult("s", LOCAL_OWNER_USER_ID, first.revision), true);
+      completeResult(db, "Findings resolved", 20);
+      assert.notEqual(read().result!.revision, first.revision);
+      assert.equal(read().result!.superseded, undefined);
+      assert.equal(read().acknowledgedRevision, first.revision);
+      assert.equal(db.acknowledgeSessionResult("s", LOCAL_OWNER_USER_ID, first.revision), false);
+    } finally { db.close(); }
+  }
+});
+
+test("interrupted and failed turns cannot lend partial output to a later empty completion", () => {
+  const db = fixture();
+  try {
+    completeResult(db, "Original", 10);
+    const stale = { ...db.getSession("s")!.attention!.result!, superseded: true };
+    db.appendEvent("s", { kind: "agent_message", text: "Partial" }, 20);
+    db.appendEvent("s", { kind: "turn_interrupted" }, 21);
+    db.appendEvent("s", { kind: "agent_response_completed" }, 22);
+    assert.deepEqual(db.getSession("s")!.attention!.result, stale);
+    db.appendEvent("s", { kind: "agent_message", text: "Retrying" }, 23);
+    db.updateSessionStatus("s", "failed", 24);
+    assert.deepEqual(db.getSession("s")!.attention!.result, stale);
+    db.appendEvent("s", { kind: "user_message", text: "Continue" }, 25);
+    db.appendEvent("s", { kind: "agent_response_completed" }, 26);
+    assert.deepEqual(db.getSession("s")!.attention!.result, stale);
+    db.appendEvent("s", { kind: "agent_message", text: "Answer" }, 27);
+    db.appendEvent("s", { kind: "user_message", text: "Also check", deliveryIntent: "steer" }, 28);
+    db.appendEvent("s", { kind: "agent_response_completed" }, 29);
+    assert.equal(db.getSession("s")!.attention!.result!.at, 29);
+  } finally { db.close(); }
+});
+
+test("live top-level work supersedes once even without a visible user prompt", () => {
+  const db = fixture();
+  try {
+    completeResult(db, "Original", 10);
+    const first = db.getSession("s")!.attention!;
+    const tool = { kind: "tool_call", title: "Inspect", toolCallId: "one", status: "in_progress" } as const;
+    db.appendEvent("s", { ...tool, parentToolUseId: "worker" }, 11);
+    db.appendEvent("s", tool, 12, { runnerSeq: 1, historyEpoch: 1 });
+    db.appendEvent("s", { kind: "stderr", text: "Heartbeat" }, 13);
+    assert.deepEqual(db.getSession("s")!.attention, first);
+    db.observeSessionAttentionEvent("s", tool, 14, "runner:1:2");
+    const next = db.getSession("s")!.attention!;
+    assert.deepEqual(next.result, { ...first.result, superseded: true });
+    assert.ok(next.revision! > first.revision!);
+    completeResult(db, "Next", 15);
+    const latest = db.getSession("s")!.attention!;
+    db.observeSessionAttentionEvent("s", tool, 16, "runner:1:2");
+    assert.deepEqual(db.getSession("s")!.attention, latest);
+    db.appendEvent("s", { kind: "stderr", text: "Resumed",
+      backgroundPrompt: { origin: { kind: "background_result" }, text: "Job finished" } }, 17);
+    assert.deepEqual(db.getSession("s")!.attention!.result, { ...latest.result, superseded: true });
+  } finally { db.close(); }
+});
+
+test("a blocked automatic prompt alone supersedes durably, unlike an informational restart notice", () => {
+  const dir = mkdtempSync(join(tmpdir(), "superseded-result-"));
+  const path = join(dir, "state.db");
+  const db = fixture(path);
+  completeResult(db, "Waiting", 10);
+  const first = db.getSession("s")!.attention!.result!;
+  db.raw().prepare("INSERT INTO session_system_notice_commands(command_id,session_id) VALUES ('notice','s')").run();
+  db.appendEvent("s", { kind: "user_message", commandId: "notice", text: "Restart" }, 11);
+  assert.deepEqual(db.getSession("s")!.attention!.result, first);
+  db.appendEvent("s", { kind: "user_message", campaignContinuation: true, commandId: "review", text: "Continue" }, 12);
+  db.updateSessionStatus("s", "failed", 13);
+  db.close();
+  const reopened = ControlPlaneDb.open(path);
+  try {
+    assert.deepEqual(reopened.getSession("s")!.attention!.result, { ...first, superseded: true });
+    reopened.clearSessionEvents("s");
+    completeResult(reopened, "Fresh", 14);
+    assert.equal(reopened.getSession("s")!.attention!.result!.superseded, undefined);
+  } finally { reopened.close(); rmSync(dir, { recursive: true, force: true }); }
 });

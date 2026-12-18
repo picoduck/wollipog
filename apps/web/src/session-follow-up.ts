@@ -84,7 +84,7 @@ export function sessionBoardColumn(session: Pick<SessionView, "column" | "status
 
 export function outstandingSessionResult(session: Pick<SessionView, "attention"> & CampaignFacts) {
   const facts = session.attention;
-  return facts?.result?.owner === "human" && facts.result.revision !== facts.acknowledgedRevision &&
+  return facts?.result?.owner === "human" && !facts.result.superseded && facts.result.revision !== facts.acknowledgedRevision &&
     (facts.result.revision === FIRED_REMINDER_RESULT_REVISION ||
       !completedFullControlCampaign(session) && !activeFullControlCampaign(session))
     ? facts.result : null;

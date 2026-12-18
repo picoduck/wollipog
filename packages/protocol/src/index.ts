@@ -8737,6 +8737,8 @@ export interface SessionAttentionSummary {
     revision: string;
     at: number;
     owner: "human" | "orchestrator";
+    /** Later live work overtook this response. Its exact revision remains acknowledgeable. */
+    superseded?: true;
   } | null;
   /** The receiving user's acknowledgment. Omitted on unscoped mutation responses; null means
    * this viewer has none. Agent views never carry a human's acknowledgment. */
