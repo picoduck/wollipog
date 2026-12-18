@@ -312,10 +312,11 @@ receipt. Older peers retain their previous behavior.
 Codex observations refresh after a turn, on resume and on owned lifecycle signals.
 A three-second deadline bounds a sample, with at most two concurrent thread checks plus
 the root terminal lookup. While activity is confirmed or there are still threads to check,
-a five-second timer requests another sample, starting with any threads the deadline left
-unchecked. The timer never supplies evidence. Empty, malformed, unsupported or failed reads clear the corresponding
-claim. Cancellation rechecks what survived. An interrupted foreground turn alone cannot
-prove that a separate task ended.
+a five-second timer requests another sample, starting with any checks the deadline left
+unfinished. A skipped or timed-out child terminal lookup gets one fresh deadline without
+repeating the thread read. The timer never supplies evidence. Empty, malformed, unsupported
+or failed reads clear the corresponding claim. Cancellation rechecks what survived.
+An interrupted foreground turn alone cannot prove that a separate task ended.
 
 Observations belong to the live driver. Disconnect and control-plane startup clear cached
 activity. Reconnect republishes the live runner's aggregate. After driver replacement or runner

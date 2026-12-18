@@ -1,4 +1,4 @@
-import type { JsonRpcPeer } from "../jsonrpc.js";
+import type { JsonRpcPeer, RpcError } from "../jsonrpc.js";
 
 /** A turn, status change or collaboration schedules a read. Only the current
  * peer's answer proves liveness. No command, id or process details leave here. */
@@ -9,7 +9,7 @@ export class CodexBackgroundActivity {
   private closed = false;
   private running = false;
   private readonly children = new Set<string>();
-  private candidates = new Set<string>();
+  private readonly candidates = new Map<string, "thread" | "terminal">();
 
   constructor(
     private readonly peer: Pick<JsonRpcPeer, "requestWithDeadline">,
@@ -33,7 +33,7 @@ export class CodexBackgroundActivity {
 
   hint(threadId: string): void {
     if (!this.owns(threadId) || this.closed) return;
-    if (threadId !== this.root || !this.foreground()) this.candidates.add(threadId);
+    if (threadId !== this.root || !this.foreground()) this.candidates.set(threadId, "thread");
     if (!this.foreground()) this.refresh();
   }
 
@@ -62,30 +62,40 @@ export class CodexBackgroundActivity {
 
   private async sample(): Promise<void> {
     const deadline = Date.now() + 3_000;
-    const hasTerminal = async (threadId: string) => {
-      const result = await this.peer.requestWithDeadline<{ data?: { processId?: unknown }[] }>(
-        "thread/backgroundTerminals/list", { threadId, limit: 1 }, deadline,
-      ).catch(() => undefined);
-      const id = Array.isArray(result?.data) && result.data[0]?.processId;
-      return typeof id === "string" && id.trim() !== "";
+    const hasTerminal = async (threadId: string): Promise<boolean | "timeout"> => {
+      if (Date.now() >= deadline) return "timeout";
+      try {
+        const result = await this.peer.requestWithDeadline<{ data?: { processId?: unknown }[] }>(
+          "thread/backgroundTerminals/list", { threadId, limit: 1 }, deadline,
+        );
+        const id = Array.isArray(result?.data) && result.data[0]?.processId;
+        return typeof id === "string" && id.trim() !== "";
+      } catch (error) {
+        return (error as RpcError)?.requestTimeout === true ? "timeout" : false;
+      }
     };
     const threads = [...this.candidates];
     // Bound concurrent work and the total time spent on one observation, including on
     // older providers. thread/read excludes the transcript and does not subscribe.
     const active = new Set<string>();
+    const deferred: string[] = [];
     const check = async () => {
       while (threads.length && !this.closed && !this.dirty && Date.now() < deadline) {
-        const threadId = threads.pop()!;
-        const result = await this.peer.requestWithDeadline<{ thread?: { id?: string; status?: { type?: string } } }>(
-          "thread/read", { threadId, includeTurns: false }, deadline,
-        ).catch(() => undefined);
-        if (result?.thread?.id === threadId && result.thread.status?.type === "active") {
-          active.add(threadId);
-        } else if (threadId !== this.root && !this.closed && !this.dirty && Date.now() < deadline &&
-                   await hasTerminal(threadId)) {
-          // A child can finish its turn while a terminal it launched keeps running.
-          active.add(threadId);
+        const [threadId, stage] = threads.pop()!;
+        if (stage === "thread") {
+          const result = await this.peer.requestWithDeadline<{ thread?: { id?: string; status?: { type?: string } } }>(
+            "thread/read", { threadId, includeTurns: false }, deadline,
+          ).catch(() => undefined);
+          if (result?.thread?.id === threadId && result.thread.status?.type === "active") {
+            active.add(threadId);
+            continue;
+          }
         }
+        // A child can finish its turn while a terminal it launched keeps running.
+        if (threadId === this.root || this.closed || this.dirty) continue;
+        const terminal = await hasTerminal(threadId);
+        if (terminal === true) active.add(threadId);
+        else if (terminal === "timeout" && stage === "thread") deferred.push(threadId);
       }
     };
     const [terminal] = await Promise.all([hasTerminal(this.root), check(), check()]);
@@ -93,10 +103,15 @@ export class CodexBackgroundActivity {
     // During a prompt, hints accumulate for settlement. A read already in flight
     // cannot consume them, and the busy root is not itself background work.
     if (this.foreground()) active.delete(this.root);
-    // pop() takes the last id first. Give children the deadline prevented us
-    // from sampling priority next time, without reporting them as active.
-    else this.candidates = new Set([...active, ...threads]);
-    this.publish(terminal || active.size > 0);
+    else {
+      // pop() takes the last entry first. Resume an incomplete terminal check
+      // once, ahead of other work, without repeating the slow thread read.
+      this.candidates.clear();
+      for (const id of active) this.candidates.set(id, "thread");
+      for (const [id, stage] of threads) this.candidates.set(id, stage);
+      for (const id of deferred) this.candidates.set(id, "terminal");
+    }
+    this.publish(terminal === true || active.size > 0);
   }
 
   private publish(value: boolean): void {

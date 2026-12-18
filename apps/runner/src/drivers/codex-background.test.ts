@@ -71,6 +71,7 @@ test("Codex rejects mismatched reads and stale replies after teardown (#5291)", 
 test("a deadline defers unsampled children without claiming liveness, then stops after a full pass (#5291)", async t => {
   t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
   const reads: string[] = [];
+  const terminals: string[] = [];
   let busy = true;
   let alive = true;
   const { activity, changes } = observe(async (method, params) => {
@@ -83,7 +84,8 @@ test("a deadline defers unsampled children without claiming liveness, then stops
       }
       return { thread: { id: threadId, status: { type: "idle" } } };
     }
-    return { data: threadId === "oldest" && alive ? [{ processId: "1" }] : [] };
+    if (threadId !== "root") terminals.push(threadId);
+    return { data: threadId === "last" && alive ? [{ processId: "1" }] : [] };
   }, () => busy);
   for (const id of ["oldest", "next", "last"]) activity.bind("root", id);
   busy = false;
@@ -91,9 +93,11 @@ test("a deadline defers unsampled children without claiming liveness, then stops
   await setImmediate();
   assert.deepEqual(changes, []);
   assert.equal(reads.length, 2);
+  assert.deepEqual(terminals, []);
   t.mock.timers.tick(5_000);
   await setImmediate();
   assert.deepEqual(changes, [true]);
+  assert.deepEqual(terminals.sort(), ["last", "next", "oldest"]);
   alive = false;
   t.mock.timers.tick(5_000);
   await setImmediate();
@@ -101,7 +105,32 @@ test("a deadline defers unsampled children without claiming liveness, then stops
   t.mock.timers.tick(5_000);
   await setImmediate();
   assert.equal(reads.length, 4);
+  assert.equal(terminals.length, 4);
   activity.close();
+});
+
+test("a child terminal lookup gets one fresh deadline after a timeout, without polling indefinitely (#5291)", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  for (const recovered of [true, false]) {
+    let calls = 0;
+    const { activity, changes } = observe(async (method, params) => {
+      const { threadId } = params as { threadId: string };
+      if (threadId === "root") return { data: [] };
+      if (method === "thread/read") return { thread: { id: threadId, status: { type: "idle" } } };
+      if (++calls === 2 && recovered) return { data: [{ processId: "1" }] };
+      throw { requestTimeout: true };
+    });
+    activity.bind("root", "child");
+    await setImmediate();
+    assert.deepEqual(changes, []);
+    for (let i = 0; i < 5; i++) {
+      t.mock.timers.tick(5_000);
+      await setImmediate();
+    }
+    assert.deepEqual(changes, recovered ? [true, false] : []);
+    assert.equal(calls, recovered ? 4 : 2);
+    activity.close();
+  }
 });
 
 test("an idle bound child can still own a terminal, but unrelated or excess receivers never authorize probes (#5291)", async () => {
