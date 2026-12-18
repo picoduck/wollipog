@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import type { AutomationExecution, AutomationSpec } from "@wollipog/protocol";
+import { HistoricalRunScope } from "./HistoricalSettings.js";
 import {
   attemptsLabel,
   deliveredLabel,
@@ -209,6 +210,8 @@ export function RunDetailsDialog({ execution, now, policy, machineLabel, onOpen,
         <div><dt>Finished</dt><dd>{finished}</dd></div>
         <div><dt>Took</dt><dd className="num">{took ?? "—"}</dd></div>
         <div><dt>Started By</dt><dd>{runStartedBy(execution)}</dd></div>
+        {execution.sessionId && execution.actionKind === "create_session" && !signed &&
+          <HistoricalRunScope key={execution.sessionId} id={execution.sessionId} />}
         {execution.runnerId && (
           <div><dt>Machine</dt><dd>{machineLabel(execution.runnerId) ?? "A machine that isn't connected"}</dd></div>
         )}

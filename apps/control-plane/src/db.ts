@@ -2694,6 +2694,36 @@ CREATE INDEX IF NOT EXISTS idx_historical_requests_owner
 CREATE INDEX IF NOT EXISTS idx_historical_requests_target
   ON historical_evidence_requests(requester_id, state, request_digest);
 
+-- Only an owner settings write creates a revision. A run pins its revision at claim,
+-- a direct child at creation. Neither can acquire a later, broader revision by retry.
+CREATE TABLE IF NOT EXISTS historical_policies (
+  kind TEXT NOT NULL CHECK(kind IN ('session','automation')),
+  subject TEXT NOT NULL,
+  generation TEXT NOT NULL UNIQUE,
+  owner_id TEXT NOT NULL REFERENCES identity_users(user_id) ON DELETE CASCADE,
+  organization_id TEXT NOT NULL,
+  policy TEXT NOT NULL,
+  recipient_digest TEXT,
+  recipient TEXT,
+  automation_revision INTEGER,
+  PRIMARY KEY(kind,subject)
+);
+CREATE TABLE IF NOT EXISTS historical_run_policies (
+  execution_id TEXT PRIMARY KEY REFERENCES automation_executions(execution_id) ON DELETE CASCADE,
+  owner_id TEXT NOT NULL REFERENCES identity_users(user_id) ON DELETE CASCADE,
+  organization_id TEXT NOT NULL,
+  generation TEXT NOT NULL,
+  recipient TEXT,
+  policy TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS historical_bindings (
+  session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+  generation TEXT NOT NULL,
+  root_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  retired INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_historical_root ON historical_bindings(root_id);
+
 -- No implicit grants on upgrade.
 CREATE TABLE IF NOT EXISTS historical_evidence_grants (
   id TEXT PRIMARY KEY,
@@ -9071,16 +9101,23 @@ export class ControlPlaneDb {
     );
     // Session ids survive a restart. Retire live requests and grants at the event itself,
     // even when no read occurs between stop and restart or a recipient changes back.
-    for (const [name, event, id] of [
-      ["ended", `UPDATE OF status,archived,provider_account_id,model,resolved_model,agent_id,driver,runner_id ON sessions
+    const recipientChanged = (modelChange: string) =>
+      `UPDATE OF status,archived,provider_account_id,model,resolved_model,agent_id,driver,runner_id ON sessions
         WHEN NEW.status IN ('completed','failed','stopped') OR NEW.archived=1 OR
           NEW.provider_account_id IS NOT OLD.provider_account_id OR NEW.model IS NOT OLD.model OR
-          NEW.resolved_model IS NOT OLD.resolved_model OR NEW.agent_id IS NOT OLD.agent_id OR
-          NEW.driver IS NOT OLD.driver OR NEW.runner_id IS NOT OLD.runner_id`, "NEW.id"],
+          ${modelChange} OR NEW.agent_id IS NOT OLD.agent_id OR
+          NEW.driver IS NOT OLD.driver OR NEW.runner_id IS NOT OLD.runner_id`;
+    for (const [name, event, id, standingEvent = event] of [
+      // The first provider confirmation of the exact requested model isn't a recipient change.
+      ["ended", recipientChanged("NEW.resolved_model IS NOT OLD.resolved_model"), "NEW.id",
+        recipientChanged("COALESCE(NEW.resolved_model,NEW.model) IS NOT COALESCE(OLD.resolved_model,OLD.model)")],
       ["stopping", "INSERT ON session_stop_intents", "NEW.session_id"],
       ["replaced", "UPDATE OF token_hash ON agent_control_credentials WHEN OLD.token_hash<>NEW.token_hash", "NEW.session_id"],
       ["retired", "DELETE ON agent_control_credentials", "OLD.session_id"],
     ]) {
+      db.exec(`CREATE TRIGGER IF NOT EXISTS historical_standing_${name} AFTER ${standingEvent} BEGIN
+        UPDATE historical_bindings SET retired=1 WHERE session_id=${id} OR root_id=${id};
+      END`);
       db.exec(`CREATE TRIGGER IF NOT EXISTS historical_evidence_${name} AFTER ${event} BEGIN
         UPDATE historical_evidence_grants SET revoked_at=unixepoch()*1000
           WHERE requester_id=${id} AND revoked_at IS NULL AND consumed_at IS NULL
@@ -9089,6 +9126,25 @@ export class ControlPlaneDb {
           WHERE requester_id=${id} AND state IN ('pending','once','session');
       END`);
     }
+    db.exec(`CREATE TRIGGER IF NOT EXISTS historical_policy_run AFTER INSERT ON automation_executions
+      WHEN NEW.action_kind='create_session' AND NEW.trigger_delivery_json IS NULL BEGIN
+        INSERT INTO historical_run_policies(execution_id,owner_id,organization_id,generation,recipient,policy)
+          SELECT NEW.execution_id,owner_id,organization_id,generation,recipient,policy FROM historical_policies
+          WHERE kind='automation' AND subject=NEW.automation_id AND
+            (automation_revision=NEW.automation_revision OR json_extract(policy,'$.mode')='never');
+      END;
+      CREATE TRIGGER IF NOT EXISTS historical_policy_delete AFTER DELETE ON sessions BEGIN
+        DELETE FROM historical_policies WHERE kind='session' AND subject=OLD.id;
+      END;
+      CREATE TRIGGER IF NOT EXISTS historical_policy_ownership AFTER UPDATE OF owner_id,owner_kind,organization_id ON session_ownership
+        WHEN NEW.owner_id IS NOT OLD.owner_id OR NEW.owner_kind IS NOT OLD.owner_kind OR NEW.organization_id IS NOT OLD.organization_id BEGIN
+          UPDATE historical_bindings SET retired=1 WHERE session_id=NEW.session_id OR root_id=NEW.session_id;
+      END;
+      CREATE TRIGGER IF NOT EXISTS historical_policy_placement AFTER UPDATE OF project_id,project_location_id,workspace_id,parent_session_id,session_role ON sessions
+        WHEN NEW.project_id IS NOT OLD.project_id OR NEW.project_location_id IS NOT OLD.project_location_id OR
+          NEW.workspace_id IS NOT OLD.workspace_id OR NEW.parent_session_id IS NOT OLD.parent_session_id OR NEW.session_role IS NOT OLD.session_role BEGIN
+          UPDATE historical_bindings SET retired=1 WHERE session_id=NEW.id OR root_id=NEW.id;
+      END`);
     // A runner-typed reason the session's last launch failed (#3843), for campaign recovery to read.
     // It lives only while that failure is the session's state: any later status clears it.
     db.exec(
@@ -20622,6 +20678,17 @@ export class ControlPlaneDb {
            VALUES (?,?,?,?,?,?,?)`,
         ).run(input.id, input.automationOrigin.automationId, input.automationOrigin.executionId,
           triggerId, invocationId, parametersJson, input.now);
+      }
+      if (input.automationOrigin && !input.automationOrigin.invocationId) {
+        this.stmt(`INSERT INTO historical_bindings(session_id,generation,root_id)
+          SELECT ?,generation,? FROM historical_run_policies WHERE execution_id=?`)
+          .run(input.id, input.id, input.automationOrigin.executionId);
+      } else if (input.parentSessionId) {
+        this.stmt(`INSERT INTO historical_bindings(session_id,generation,root_id)
+          SELECT ?,b.generation,b.root_id FROM historical_bindings b
+          JOIN historical_policies p ON p.generation=b.generation
+          WHERE b.session_id=? AND b.session_id=b.root_id AND b.retired=0 AND json_extract(p.policy,'$.children')=1`)
+          .run(input.id, input.parentSessionId);
       }
       const reviewUserId = input.reviewSettingsUserId ?? (input.parentSessionId ? this.reviewSettings.sessionUser(input.parentSessionId) : null)
         ?? (scope.owner.kind === "user" ? scope.owner.userId : null);

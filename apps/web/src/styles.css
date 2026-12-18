@@ -11968,6 +11968,24 @@ button.chip[aria-pressed="true"] { background: var(--surface-selected); }
 }
 .history-access-actions .btn { padding-inline: var(--space-2); }
 .history-access .modal-foot { padding-inline: var(--space-5); }
+.history-settings .field,
+.history-settings .ui-select,
+.history-run dd { min-width: 0; overflow-wrap: anywhere; }
+.history-settings input[type="text"],
+.history-settings .ui-select-trigger {
+  min-height: var(--queue-action-h);
+  border-color: var(--control-outline);
+}
+.history-settings input::placeholder { color: var(--text-dim); }
+.history-settings .ui-select-value { white-space: normal; overflow-wrap: anywhere; }
+.history-settings .modal-body { gap: var(--space-3); }
+.history-settings .ui-select-option-desc { font-size: var(--text-sm); }
+.history-settings-grid {
+  display: grid;
+  gap: var(--space-3);
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 14rem), 1fr));
+}
+.history-settings-grid .ui-select-trigger { height: auto; }
 .inbox-list-head > .inbox-list-status { padding: 0; }
 /* Late library recommendations take space from the bottom, preserving the phone's top rows.
    Cap and scroll the slot so the list/Board/state keeps room even with a short visual viewport. */

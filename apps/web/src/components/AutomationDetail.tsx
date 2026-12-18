@@ -1,4 +1,5 @@
 import { RETIRED_WORKFLOW_AUTOMATION_REASON } from "@wollipog/protocol";
+import { HistoricalSettingsButton } from "./HistoricalSettings.js";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type {
   AutomationExecution,
@@ -499,6 +500,8 @@ export function AutomationDetail({ automationId }: { automationId: string }) {
             <div><dt>Tool Call Limit</dt><dd>{policyCopy.toolCalls(automation.limits)}</dd></div>
             <div><dt>Notifications</dt><dd>{policyCopy.notifications(automation.notifications)}</dd></div>
           </dl>
+          {automation.action.kind === "create_session" &&
+            <HistoricalSettingsButton key={automation.revision} kind="automation" id={automationId} />}
         </section>
 
         <AutomationTriggers

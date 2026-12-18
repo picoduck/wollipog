@@ -242,6 +242,7 @@ import { CampaignRepositoryAdditions, registerCampaignRepositoryAdditionRoutes }
 import { hostingEvidenceAuthorityDisclosures } from "./hosting-evidence-disclosures.js";
 import { parseHistoricalEvidenceRead } from "@wollipog/protocol";
 import { readHistoricalEvidence } from "./historical-evidence.js";
+import { changeHistoricalSettings, historicalSettings } from "./historical-settings.js";
 import { decideHistoricalAccess, historicalAccessInbox, historicalAccessPreview, requestHistoricalAccess } from "./historical-evidence-access.js";
 import { composeHostingVideoEvidence, registerHostingVideoEvidenceRoutes } from "./hosting-video-evidence.js";
 import { registerRunnerAttestationRoute } from "./runner-attestation-route.js";
@@ -4573,6 +4574,24 @@ for (const operation of ["verify", "image"] as const) {
       return !req.raw.aborted && !reply.raw.destroyed && current?.kind === "agent" && current.credentialSessionId === id;
     }, permission?.resume);
     return result ?? refused();
+  });
+}
+
+for (const kind of ["session", "automation"] as const) {
+  app.route({
+    method: ["GET", "POST"], url: `/api/historical-evidence-settings/${kind}/:id`,
+    handler(req, reply) {
+      reply.header("cache-control", "no-store");
+      const human = requestHuman(req);
+      const version = Number(req.headers["x-wollipog-ui-protocol"]);
+      if (!human || !Number.isSafeInteger(version) || !runnerSupportsProtocol(version, "historicalEvidenceStanding")) {
+        return reply.code(403).send({ error: "a current owner client is required" });
+      }
+      const { id } = req.params as { id: string };
+      const result = req.method === "POST" ? changeHistoricalSettings(db, svc, human, kind, id, req.body)
+        : historicalSettings(db, svc, human, kind, id);
+      return result ?? reply.code(409).send({ error: "settings unavailable or changed" });
+    },
   });
 }
 
