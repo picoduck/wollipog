@@ -5,7 +5,7 @@ import { worktreeDirtyPaths } from "@wollipog/protocol";
 import { homedir } from "node:os";
 import { performance } from "node:perf_hooks";
 import { basename, dirname, join, posix, resolve, sep, win32 } from "node:path";
-import { lstat, mkdir, open, readdir, readFile, rm, rmdir, stat, statfs } from "node:fs/promises";
+import { lstat, mkdir, open, readdir, readFile, rm, rmdir, statfs } from "node:fs/promises";
 import {
   closeSync,
   constants,
@@ -3668,9 +3668,40 @@ export interface ExpectedWorktreeCheckout {
   rollbackProof?: string;
 }
 
+async function verifyWorktreeCheckoutWithGit(
+  context: AgentContext,
+  path: string,
+  expected: ExpectedWorktreeCheckout,
+  expectedBranchRef: string,
+  proofRef: string | undefined,
+): Promise<void> {
+  // Always settle both read-only probes before returning or throwing so a failing probe never
+  // leaves its sibling subprocess running into activation rollback.
+  const [symbolicResult, oidsResult] = await Promise.allSettled([
+    command(context, path, ["rev-parse", "--path-format=absolute", "--show-toplevel", "--absolute-git-dir", "--symbolic-full-name", "HEAD"]),
+    command(context, path, proofRef ? ["rev-parse", "HEAD", proofRef] : ["rev-parse", "HEAD"]),
+  ]);
+  if (symbolicResult.status === "rejected") throw symbolicResult.reason;
+  if (oidsResult.status === "rejected") throw oidsResult.reason;
+  const symbolicLines = symbolicResult.value.replace(/\r?\n$/u, "").split(/\r?\n/u);
+  const oidLines = oidsResult.value.replace(/\r?\n$/u, "").split(/\r?\n/u).map((line) => line.trim());
+  const toplevel = symbolicLines[0]?.trim() ?? "";
+  const actualGitDir = symbolicLines[1]?.trim() ?? "";
+  const headRef = symbolicLines[2]?.trim() ?? "";
+  const headOid = oidLines[0] ?? "";
+  const proofOid = proofRef ? oidLines[1] ?? "" : undefined;
+  if (!toplevel || !sameWorktreePath(context, toplevel, path) ||
+      !actualGitDir || !sameWorktreePath(context, actualGitDir, expected.gitDir) ||
+      headRef !== expectedBranchRef || headOid !== expected.head ||
+      (proofRef && !/^[a-f0-9]{40,64}$/u.test(proofOid ?? ""))) {
+    throw new Error(`worktree checkout at ${path} changed before activation`);
+  }
+}
+
 /** Verify that the exact linked worktree checkout and Git admin registration that produced a
  * pre-captured tree OID are still intact at `path` before activation commits it. Avoids spawning a
- * git subprocess on native hosts with the standard files ref backend. */
+ * git subprocess on native hosts with the standard files ref backend, while falling back to Git
+ * verification for reftable, packed refs, and Direct WSL. */
 export async function verifyWorktreeCheckoutPresent(
   path: string,
   expected: ExpectedWorktreeCheckout,
@@ -3680,23 +3711,7 @@ export async function verifyWorktreeCheckoutPresent(
   const expectedBranchRef = `refs/heads/${expected.branch}`;
   const proofRef = expected.rollbackProof ? `${ROLLBACK_PROOF_REF_PREFIX}/${expected.rollbackProof}` : undefined;
   if (context.kind === "wsl") {
-    const [symbolicRaw, oidsRaw] = await Promise.all([
-      command(context, path, ["rev-parse", "--path-format=absolute", "--show-toplevel", "--absolute-git-dir", "--symbolic-full-name", "HEAD"]),
-      command(context, path, proofRef ? ["rev-parse", "HEAD", proofRef] : ["rev-parse", "HEAD"]),
-    ]);
-    const symbolicLines = symbolicRaw.replace(/\r?\n$/u, "").split(/\r?\n/u);
-    const oidLines = oidsRaw.replace(/\r?\n$/u, "").split(/\r?\n/u).map((line) => line.trim());
-    const toplevel = symbolicLines[0]?.trim() ?? "";
-    const actualGitDir = symbolicLines[1]?.trim() ?? "";
-    const headRef = symbolicLines[2]?.trim() ?? "";
-    const headOid = oidLines[0] ?? "";
-    const proofOid = proofRef ? oidLines[1] ?? "" : undefined;
-    if (!toplevel || !sameWorktreePath(context, toplevel, path) ||
-        !actualGitDir || !sameWorktreePath(context, actualGitDir, expected.gitDir) ||
-        headRef !== expectedBranchRef || headOid !== expected.head ||
-        (proofRef && !/^[a-f0-9]{40,64}$/u.test(proofOid ?? ""))) {
-      throw new Error(`worktree checkout at ${path} changed before activation`);
-    }
+    await verifyWorktreeCheckoutWithGit(context, path, expected, expectedBranchRef, proofRef);
     return;
   }
   const markerPath = join(path, ".git");
@@ -3717,21 +3732,51 @@ export async function verifyWorktreeCheckoutPresent(
     throw new Error(`worktree admin directory for ${path} no longer points back to this checkout`);
   }
   const headContents = (await readFile(join(gitDir, "HEAD"), "utf8")).trim();
+  // Git's reftable backend writes a placeholder HEAD file (`ref: refs/heads/.invalid`) and stores
+  // the real symbolic HEAD and refs in binary tables; verify through Git directly in that case.
+  if (headContents === "ref: refs/heads/.invalid") {
+    await verifyWorktreeCheckoutWithGit(context, path, expected, expectedBranchRef, proofRef);
+    return;
+  }
   if (headContents !== `ref: ${expectedBranchRef}`) {
     throw new Error(`worktree checkout at ${path} moved off branch ${expected.branch} before activation`);
   }
+  // Verify the branch tip still equals `expected.head` via the loose ref file on the files backend,
+  // falling back to Git when the ref is packed or symbolic.
+  const commonDirRaw = await readFile(join(gitDir, "commondir"), "utf8").then((value) => value.trim(), () => "");
+  if (!commonDirRaw) {
+    await verifyWorktreeCheckoutWithGit(context, path, expected, expectedBranchRef, proofRef);
+    return;
+  }
+  const commonDir = resolve(gitDir, commonDirRaw);
+  const looseBranchOid = await readFile(join(commonDir, ...expectedBranchRef.split("/")), "utf8")
+    .then((value) => value.trim(), () => null);
+  if (looseBranchOid === null || !/^[a-f0-9]{40,64}$/u.test(looseBranchOid)) {
+    await verifyWorktreeCheckoutWithGit(context, path, expected, expectedBranchRef, proofRef);
+    return;
+  }
+  if (looseBranchOid !== expected.head) {
+    throw new Error(`worktree checkout at ${path} moved HEAD before activation`);
+  }
   if (proofRef) {
-    // Fast path for the standard files ref backend: the per-worktree proof ref is a loose file
-    // directly under `<gitDir>/refs/worktree/wollipog-rollback/<proof>`. Fall back to Git only
-    // when absent (e.g., reftable ref storage) so replacement checkouts without the proof fail.
-    const looseProofPath = join(gitDir, ...proofRef.split("/"));
-    const looseExists = await stat(looseProofPath).then((st) => st.isFile(), () => false);
-    if (!looseExists) {
-      const found = (await command(context, path, ["for-each-ref", "--format=%(refname)", proofRef])).trim();
-      if (found !== proofRef) {
-        throw new Error(`worktree checkout at ${path} no longer carries its creation rollback proof`);
-      }
+    const looseProofOid = await readFile(join(gitDir, ...proofRef.split("/")), "utf8")
+      .then((value) => value.trim(), () => null);
+    if (looseProofOid === null || !/^[a-f0-9]{40,64}$/u.test(looseProofOid)) {
+      await verifyWorktreeCheckoutWithGit(context, path, expected, expectedBranchRef, proofRef);
     }
+  }
+}
+
+async function resolveNativeGitDirFast(path: string): Promise<string | null> {
+  const dotGit = join(path, ".git");
+  try {
+    const st = await lstat(dotGit);
+    if (st.isDirectory()) return dotGit;
+    if (!st.isFile()) return null;
+    const match = /^gitdir:\s*(.+)\s*$/mu.exec(await readFile(dotGit, "utf8"));
+    return match ? resolve(path, match[1]!) : null;
+  } catch {
+    return null;
   }
 }
 
@@ -3743,6 +3788,21 @@ export async function captureRollbackSnapshotDetails(
   options: WorktreeOptions = {},
 ): Promise<RollbackSnapshotDetails | null> {
   const context = options.context ?? nativeContext;
+  // Bracket the entire read-only observation (`ls-files -v`, `status`, and any dirty
+  // `captureWorktreeTree`) with before/after admin-directory digests so a staged-only index or
+  // admin-dir edit landing at any point during capture causes fail-closed (`null`) rather than
+  // being absorbed into a baseline or missed during rollback verification.
+  const fastGitDir = context.kind === "native" ? await resolveNativeGitDirFast(path) : null;
+  let bracketedGitDir = fastGitDir;
+  if (!bracketedGitDir) {
+    // WSL, subdirectory, or non-standard `.git` layout: ask Git for the admin directory first so
+    // `digestBefore` still precedes `status` and tree capture.
+    bracketedGitDir = (await command(context, path, ["rev-parse", "--absolute-git-dir"])).trim();
+  }
+  const digestBeforeResult = await adminDirectoryDigest(context, bracketedGitDir).then(
+    (digest) => ({ ok: true as const, digest }),
+    (error: unknown) => ({ ok: false as const, error }),
+  );
   // Launch the three independent read-only Git queries in parallel via `Promise.allSettled` so
   // every rejection is handled cleanly and no subprocess outlives this call.
   const [flaggedResult, revParseResult, statusResult] = await Promise.allSettled([
@@ -3761,27 +3821,19 @@ export async function captureRollbackSnapshotDetails(
   }
   if (revParseResult.status === "rejected") throw revParseResult.reason;
   const { gitDir, head, headTree } = parseRevParseGitDirHeadTree(revParseResult.value);
-  let tree: string;
-  let digest: string;
-  if (statusResult.status === "fulfilled" && statusResult.value === "") {
-    // Clean worktrees match HEAD^{tree} directly with zero index copies or temp-index writes.
-    tree = headTree;
-    digest = await adminDirectoryDigest(context, gitDir);
-  } else {
-    // On dirty worktrees, bracket temporary tree capture with before/after admin-dir digests:
-    // if the real index or any admin file changed while `add -A` ran (for example a staged-only
-    // user edit), fail closed (`null`) so neither baseline capture nor rollback comparison can
-    // silently absorb or miss that change.
-    const digestBefore = await adminDirectoryDigest(context, gitDir);
-    tree = await withGitExecutionContext(context, () => captureWorktreeTree(path, { gitDir, skipCleanFastPath: true }));
-    const digestAfter = await adminDirectoryDigest(context, gitDir);
-    if (digestBefore !== digestAfter) {
-      return null;
-    }
-    digest = digestAfter;
+  if (!digestBeforeResult.ok) throw digestBeforeResult.error;
+  if (!sameWorktreePath(context, bracketedGitDir, gitDir)) {
+    return null;
+  }
+  const tree = statusResult.status === "fulfilled" && statusResult.value === ""
+    ? headTree
+    : await withGitExecutionContext(context, () => captureWorktreeTree(path, { gitDir, skipCleanFastPath: true }));
+  const digestAfter = await adminDirectoryDigest(context, gitDir);
+  if (digestBeforeResult.digest !== digestAfter) {
+    return null;
   }
   return {
-    snapshot: `${head}:${tree}:${digest}`,
+    snapshot: `${head}:${tree}:${digestAfter}`,
     head,
     tree,
     gitDir,

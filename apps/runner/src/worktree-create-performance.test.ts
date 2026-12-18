@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import childProcess, { execFileSync, type ExecFileOptions } from "node:child_process";
+import childProcess, { type ChildProcess, type ExecFileOptions } from "node:child_process";
 import { syncBuiltinESMExports } from "node:module";
 import { mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -15,35 +15,43 @@ import {
   captureRollbackSnapshotDetails,
   fetchRemoteDefaultBase,
   readRepositoryDefaultBranch,
+  verifyWorktreeCheckoutPresent,
   worktreeRollbackWork,
 } from "./worktree.js";
 
-function haveGit(): boolean {
-  try {
-    execFileSync("git", ["--version"], { stdio: "ignore" });
-    return true;
-  } catch {
-    return false;
-  }
+const realExecFile = childProcess.execFile;
+
+function execGit(args: string[], options: { cwd?: string; input?: string } = {}): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const child = realExecFile("git", args, { cwd: options.cwd, encoding: "utf8", timeout: 30_000 }, (error, stdout) => {
+      if (error) reject(error);
+      else resolve(stdout);
+    });
+    if (child.stdin) {
+      child.stdin.on("error", () => {});
+      child.stdin.end(options.input ?? "");
+    }
+  });
 }
 
-function git(cwd: string, ...args: string[]): string {
-  return execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8" });
+const HAVE_GIT = await execGit(["--version"]).then(() => true, () => false);
+
+function git(cwd: string, ...args: string[]): Promise<string> {
+  return execGit(["-C", cwd, ...args]);
 }
 
-function initRepo(dir: string): void {
-  execFileSync("git", ["init", "-q", "--initial-branch=main", dir]);
-  git(dir, "config", "user.email", "test@example.invalid");
-  git(dir, "config", "user.name", "Wollipog Test");
+async function initRepo(dir: string): Promise<void> {
+  await execGit(["init", "-q", "--initial-branch=main", dir]);
+  await git(dir, "config", "user.email", "test@example.invalid");
+  await git(dir, "config", "user.name", "Wollipog Test");
   writeFileSync(join(dir, "tracked.txt"), "baseline\n");
   writeFileSync(join(dir, ".gitignore"), "ignored.log\n");
-  git(dir, "add", "tracked.txt", ".gitignore");
-  git(dir, "commit", "-qm", "initial commit");
+  await git(dir, "add", "tracked.txt", ".gitignore");
+  await git(dir, "commit", "-qm", "initial commit");
 }
 
 function spyGitExecFile(t: TestContext): string[][] {
   const calls: string[][] = [];
-  const original = childProcess.execFile;
   const wrapped = ((
     file: string,
     args?: readonly string[] | ExecFileOptions | ((...cbArgs: unknown[]) => void),
@@ -54,11 +62,11 @@ function spyGitExecFile(t: TestContext): string[][] {
       calls.push([...args]);
     }
     if (Array.isArray(args)) {
-      if (typeof options === "function") return original(file, args, options as never);
-      return original(file, args, options as ExecFileOptions, callback as never);
+      if (typeof options === "function") return realExecFile(file, args, options as never);
+      return realExecFile(file, args, options as ExecFileOptions, callback as never);
     }
-    if (typeof args === "function") return original(file, args as never);
-    return original(file, args as ExecFileOptions, options as never);
+    if (typeof args === "function") return realExecFile(file, args as never);
+    return realExecFile(file, args as ExecFileOptions, options as never);
   }) as typeof childProcess.execFile;
   t.mock.method(childProcess, "execFile", wrapped);
   syncBuiltinESMExports();
@@ -101,18 +109,18 @@ function createSessionHarness(root: string, repoPath: string) {
   return { dataDir, store, sessionId, manager };
 }
 
-test("requestWorktree fast-paths clean trees and avoids duplicate tree capture during activation", { skip: !haveGit() }, async (t) => {
+test("requestWorktree fast-paths clean trees and avoids duplicate tree capture during activation", { skip: !HAVE_GIT }, async (t) => {
   const root = mkdtempSync(join(tmpdir(), "wollipog-5226-clean-"));
   const repo = join(root, "repo");
   let manager: SessionManager | undefined;
   try {
-    initRepo(repo);
+    await initRepo(repo);
     const harness = createSessionHarness(root, repo);
     manager = harness.manager;
     const calls = spyGitExecFile(t);
 
     const created = await manager.requestWorktree(harness.sessionId, { baseRef: "HEAD", branch: "fix/clean-fast-path" });
-    const expectedTree = git(created.worktree.path, "rev-parse", "HEAD^{tree}").trim();
+    const expectedTree = (await git(created.worktree.path, "rev-parse", "HEAD^{tree}")).trim();
 
     assert.equal(harness.store.readMeta(harness.sessionId)?.lastTurnBaseTree, expectedTree);
     assert.equal(calls.filter((args) => args[0] === "add").length, 0, "clean post-checkout tree must not run git add");
@@ -129,12 +137,12 @@ test("requestWorktree fast-paths clean trees and avoids duplicate tree capture d
   }
 });
 
-test("requestWorktree reuses post-setup dirty tree in activation with a single add/write-tree pass", { skip: !haveGit() }, async (t) => {
+test("requestWorktree reuses post-setup dirty tree in activation with a single add/write-tree pass", { skip: !HAVE_GIT }, async (t) => {
   const root = mkdtempSync(join(tmpdir(), "wollipog-5226-dirty-setup-"));
   const repo = join(root, "repo");
   let manager: SessionManager | undefined;
   try {
-    initRepo(repo);
+    await initRepo(repo);
     writeFileSync(
       join(repo, ".wollipog.json"),
       JSON.stringify({
@@ -146,9 +154,9 @@ test("requestWorktree reuses post-setup dirty tree in activation with a single a
         }],
       }),
     );
-    git(repo, "add", ".wollipog.json");
-    git(repo, "commit", "-qm", "add setup config");
-    const headCommit = git(repo, "rev-parse", "HEAD").trim();
+    await git(repo, "add", ".wollipog.json");
+    await git(repo, "commit", "-qm", "add setup config");
+    const headCommit = (await git(repo, "rev-parse", "HEAD")).trim();
 
     const harness = createSessionHarness(root, repo);
     manager = harness.manager;
@@ -160,11 +168,11 @@ test("requestWorktree reuses post-setup dirty tree in activation with a single a
     const calls = spyGitExecFile(t);
     const created = await manager.requestWorktree(harness.sessionId, { baseRef: "HEAD", branch: "fix/dirty-setup" });
     const baseTree = harness.store.readMeta(harness.sessionId)?.lastTurnBaseTree;
-    const headTree = git(created.worktree.path, "rev-parse", "HEAD^{tree}").trim();
+    const headTree = (await git(created.worktree.path, "rev-parse", "HEAD^{tree}")).trim();
 
     assert.ok(baseTree);
     assert.notEqual(baseTree, headTree, "dirty setup output must produce a distinct snapshot tree");
-    assert.equal(git(created.worktree.path, "show", `${baseTree}:setup-output.txt`), "generated\n");
+    assert.equal(await git(created.worktree.path, "show", `${baseTree}:setup-output.txt`), "generated\n");
     assert.equal(calls.filter((args) => args[0] === "write-tree").length, 1, "dirty setup tree must be written once and reused during activation");
     assert.equal(calls.filter((args) => args[0] === "add" && args[1] === "-A").length, 1, "dirty setup tree must run one add -A pass");
     assert.equal(calls.filter((args) => args[0] === "add" && args[1] === "-u").length, 0, "seeded index with restored mtime skips redundant add -u pass");
@@ -174,13 +182,13 @@ test("requestWorktree reuses post-setup dirty tree in activation with a single a
   }
 });
 
-test("captureWorktreeTree fast-paths clean trees while preserving racy-clean, untracked-config, and force-added-ignored accuracy", { skip: !haveGit() }, async (t) => {
+test("captureWorktreeTree fast-paths clean trees while preserving racy-clean, untracked-config, and force-added-ignored accuracy", { skip: !HAVE_GIT }, async (t) => {
   const root = mkdtempSync(join(tmpdir(), "wollipog-5226-tree-"));
   const repo = join(root, "repo");
   try {
-    initRepo(repo);
-    git(repo, "config", "core.trustctime", "false");
-    const headTree = git(repo, "rev-parse", "HEAD^{tree}").trim();
+    await initRepo(repo);
+    await git(repo, "config", "core.trustctime", "false");
+    const headTree = (await git(repo, "rev-parse", "HEAD^{tree}")).trim();
     const indexBefore = readFileSync(join(repo, ".git", "index"));
 
     const calls = spyGitExecFile(t);
@@ -193,47 +201,47 @@ test("captureWorktreeTree fast-paths clean trees while preserving racy-clean, un
     const racyTime = new Date(1_700_000_000_000);
     const trackedPath = join(repo, "tracked.txt");
     utimesSync(trackedPath, racyTime, racyTime);
-    git(repo, "update-index", "--refresh");
+    await git(repo, "update-index", "--refresh");
     utimesSync(join(repo, ".git", "index"), racyTime, racyTime);
     writeFileSync(trackedPath, "MODIFIED\n"); // exact same 9-byte length as "baseline\n"
     utimesSync(trackedPath, racyTime, racyTime);
 
     const racyTree = await captureWorktreeTree(repo);
     assert.notEqual(racyTree, headTree);
-    assert.equal(git(repo, "show", `${racyTree}:tracked.txt`), "MODIFIED\n");
-    git(repo, "checkout", "--", "tracked.txt");
+    assert.equal(await git(repo, "show", `${racyTree}:tracked.txt`), "MODIFIED\n");
+    await git(repo, "checkout", "--", "tracked.txt");
 
     // User config `status.showUntrackedFiles=no` must not hide untracked files from captureWorktreeTree.
-    git(repo, "config", "status.showUntrackedFiles", "no");
+    await git(repo, "config", "status.showUntrackedFiles", "no");
     writeFileSync(join(repo, "untracked.txt"), "hello\n");
     const untrackedTree = await captureWorktreeTree(repo);
     assert.notEqual(untrackedTree, headTree);
-    assert.equal(git(repo, "show", `${untrackedTree}:untracked.txt`), "hello\n");
+    assert.equal(await git(repo, "show", `${untrackedTree}:untracked.txt`), "hello\n");
     rmSync(join(repo, "untracked.txt"));
-    git(repo, "config", "--unset", "status.showUntrackedFiles");
+    await git(repo, "config", "--unset", "status.showUntrackedFiles");
 
     // Force-added ignored file staged in index must stay in the snapshot.
     writeFileSync(join(repo, "ignored.log"), "secret\n");
-    git(repo, "add", "-f", "ignored.log");
+    await git(repo, "add", "-f", "ignored.log");
     const ignoredStagedTree = await captureWorktreeTree(repo);
     assert.notEqual(ignoredStagedTree, headTree);
-    assert.equal(git(repo, "show", `${ignoredStagedTree}:ignored.log`), "secret\n");
+    assert.equal(await git(repo, "show", `${ignoredStagedTree}:ignored.log`), "secret\n");
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
 });
 
-test("fetchRemoteDefaultBase skips redundant git fetch when tracking ref matches advertised OID and fetches on updates", { skip: !haveGit() }, async (t) => {
+test("fetchRemoteDefaultBase skips redundant git fetch when tracking ref matches advertised OID and fetches on updates", { skip: !HAVE_GIT }, async (t) => {
   const root = mkdtempSync(join(tmpdir(), "wollipog-5226-fetch-skip-"));
   const origin = join(root, "origin.git");
   const seed = join(root, "seed");
   const clone = join(root, "clone");
   try {
-    execFileSync("git", ["init", "--bare", "-q", "--initial-branch=main", origin]);
-    initRepo(seed);
-    git(seed, "remote", "add", "origin", origin);
-    git(seed, "push", "-q", "origin", "main");
-    execFileSync("git", ["clone", "-q", origin, clone]);
+    await execGit(["init", "--bare", "-q", "--initial-branch=main", origin]);
+    await initRepo(seed);
+    await git(seed, "remote", "add", "origin", origin);
+    await git(seed, "push", "-q", "origin", "main");
+    await execGit(["clone", "-q", origin, clone]);
 
     assert.equal(await readRepositoryDefaultBranch(clone), "main");
 
@@ -248,42 +256,42 @@ test("fetchRemoteDefaultBase skips redundant git fetch when tracking ref matches
 
     // Remote advances on main: must run `git fetch` and advance refs/remotes/origin/main.
     writeFileSync(join(seed, "tracked.txt"), "upstream commit\n");
-    git(seed, "add", "tracked.txt");
-    git(seed, "commit", "-qm", "upstream advance");
-    git(seed, "push", "-q", "origin", "main");
-    const newMainOid = git(seed, "rev-parse", "HEAD").trim();
+    await git(seed, "add", "tracked.txt");
+    await git(seed, "commit", "-qm", "upstream advance");
+    await git(seed, "push", "-q", "origin", "main");
+    const newMainOid = (await git(seed, "rev-parse", "HEAD")).trim();
 
     calls.length = 0;
     const updated = await fetchRemoteDefaultBase(clone);
     assert.deepEqual(updated, { ref: "origin/main", branch: "main" });
     assert.equal(calls.filter((args) => args[0] === "fetch").length, 1, "must fetch when remote tip advanced");
-    assert.equal(git(clone, "rev-parse", "refs/remotes/origin/main").trim(), newMainOid);
+    assert.equal((await git(clone, "rev-parse", "refs/remotes/origin/main")).trim(), newMainOid);
 
     // Remote switches default branch to a branch without a local tracking ref: must fetch it.
-    git(seed, "checkout", "-qb", "release");
+    await git(seed, "checkout", "-qb", "release");
     writeFileSync(join(seed, "tracked.txt"), "release commit\n");
-    git(seed, "add", "tracked.txt");
-    git(seed, "commit", "-qm", "release branch");
-    git(seed, "push", "-q", "origin", "release");
-    execFileSync("git", ["-C", origin, "symbolic-ref", "HEAD", "refs/heads/release"]);
-    const releaseOid = git(seed, "rev-parse", "HEAD").trim();
+    await git(seed, "add", "tracked.txt");
+    await git(seed, "commit", "-qm", "release branch");
+    await git(seed, "push", "-q", "origin", "release");
+    await execGit(["-C", origin, "symbolic-ref", "HEAD", "refs/heads/release"]);
+    const releaseOid = (await git(seed, "rev-parse", "HEAD")).trim();
 
     calls.length = 0;
     const switched = await fetchRemoteDefaultBase(clone);
     assert.deepEqual(switched, { ref: "origin/release", branch: "release" });
     assert.equal(calls.filter((args) => args[0] === "fetch").length, 1, "must fetch when default branch has no local tracking ref");
-    assert.equal(git(clone, "rev-parse", "refs/remotes/origin/release").trim(), releaseOid);
+    assert.equal((await git(clone, "rev-parse", "refs/remotes/origin/release")).trim(), releaseOid);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
 });
 
-test("captureRollbackSnapshotDetails streams multi-chunk admin files asynchronously and detects edits", { skip: !haveGit() }, async () => {
+test("captureRollbackSnapshotDetails streams multi-chunk admin files asynchronously and detects edits", { skip: !HAVE_GIT }, async () => {
   const root = mkdtempSync(join(tmpdir(), "wollipog-5226-admin-stream-"));
   const repo = join(root, "repo");
   try {
-    initRepo(repo);
-    const gitDir = git(repo, "rev-parse", "--absolute-git-dir").trim();
+    await initRepo(repo);
+    const gitDir = (await git(repo, "rev-parse", "--absolute-git-dir")).trim();
     const largeAdminFile = join(gitDir, "large-rollback-fixture");
     // > 192 KiB forces multiple 64 KiB streaming chunks in adminDirectoryDigest.
     const payload = Buffer.alloc(200 * 1024, 0x41);
@@ -304,20 +312,15 @@ test("captureRollbackSnapshotDetails streams multi-chunk admin files asynchronou
   }
 });
 
-test("worktreeRollbackWork detects staged-only index edits made while dirty tree capture runs", { skip: !haveGit() }, async (t) => {
+test("worktreeRollbackWork detects staged-only index edits made while dirty tree capture runs", { skip: !HAVE_GIT }, async (t) => {
   const root = mkdtempSync(join(tmpdir(), "wollipog-5226-rollback-race-"));
   const repo = join(root, "repo");
   const wt = join(root, "linked");
-  const original = childProcess.execFile;
   try {
-    initRepo(repo);
-    git(repo, "worktree", "add", "-qb", "linked", wt);
+    await initRepo(repo);
+    await git(repo, "worktree", "add", "-qb", "linked", wt);
     writeFileSync(join(wt, "setup-output.txt"), "created by setup\n");
-    const stagedOid = execFileSync("git", ["hash-object", "-w", "--stdin"], {
-      cwd: wt,
-      input: "staged only content\n",
-      encoding: "utf8",
-    }).trim();
+    const stagedOid = (await execGit(["hash-object", "-w", "--stdin"], { cwd: wt, input: "staged only content\n" })).trim();
     const recorded = await captureRollbackSnapshot(wt);
     assert.ok(recorded);
 
@@ -329,15 +332,21 @@ test("worktreeRollbackWork detects staged-only index edits made while dirty tree
       callback?: (...cbArgs: unknown[]) => void,
     ) => {
       if (file === "git" && Array.isArray(args) && args[0] === "add" && args[1] === "-A" && !stagedDuringAdd) {
-        git(wt, "update-index", "--cacheinfo", `100644,${stagedOid},tracked.txt`);
         stagedDuringAdd = true;
+        const cb = (typeof callback === "function" ? callback : typeof options === "function" ? options : undefined) as ((...cbArgs: unknown[]) => void) | undefined;
+        const opts = (typeof options === "object" ? options : {}) as ExecFileOptions;
+        void git(wt, "update-index", "--cacheinfo", `100644,${stagedOid},tracked.txt`).then(
+          () => realExecFile(file, args, opts, cb as never),
+          (err) => cb?.(err, "", ""),
+        );
+        return { stdin: null } as ChildProcess;
       }
       if (Array.isArray(args)) {
-        if (typeof options === "function") return original(file, args, options as never);
-        return original(file, args, options as ExecFileOptions, callback as never);
+        if (typeof options === "function") return realExecFile(file, args, options as never);
+        return realExecFile(file, args, options as ExecFileOptions, callback as never);
       }
-      if (typeof args === "function") return original(file, args as never);
-      return original(file, args as ExecFileOptions, options as never);
+      if (typeof args === "function") return realExecFile(file, args as never);
+      return realExecFile(file, args as ExecFileOptions, options as never);
     }) as typeof childProcess.execFile;
     t.mock.method(childProcess, "execFile", wrapped);
     syncBuiltinESMExports();
@@ -354,25 +363,33 @@ test("worktreeRollbackWork detects staged-only index edits made while dirty tree
   }
 });
 
-test("requestWorktree rejects activation when the newly created checkout disappears before commit", { skip: !haveGit() }, async () => {
+test("requestWorktree rejects activation when the newly created checkout disappears before commit", { skip: !HAVE_GIT }, async (t) => {
   const root = mkdtempSync(join(tmpdir(), "wollipog-5226-vanished-wt-"));
   const repo = join(root, "repo");
   let manager: SessionManager | undefined;
   try {
-    initRepo(repo);
+    await initRepo(repo);
     const harness = createSessionHarness(root, repo);
     manager = harness.manager;
 
     let removed = false;
-    await assert.rejects(
-      manager.requestWorktree(harness.sessionId, { baseRef: "HEAD", branch: "fix/vanished-during-activate" }, (phase) => {
-        if (phase !== "activating" || removed) return;
-        const listed = git(repo, "worktree", "list", "--porcelain");
-        const wtPath = [...listed.matchAll(/^worktree (.+)$/gmu)].at(-1)?.[1]?.trim();
-        assert.ok(wtPath && wtPath !== repo);
-        git(repo, "worktree", "remove", "--force", wtPath);
+    const origActivate = (manager as unknown as {
+      activateWorktreeWithNotice: (...args: unknown[]) => Promise<unknown>;
+    }).activateWorktreeWithNotice.bind(manager);
+    (manager as unknown as {
+      activateWorktreeWithNotice: (...args: unknown[]) => Promise<unknown>;
+    }).activateWorktreeWithNotice = async (...args: unknown[]) => {
+      if (!removed) {
+        const worktree = args[1] as { path: string };
+        await git(repo, "worktree", "remove", "--force", worktree.path);
         removed = true;
-      }),
+      }
+      return origActivate(...args);
+    };
+    t.after(() => { manager?.shutdownAll(); });
+
+    await assert.rejects(
+      manager.requestWorktree(harness.sessionId, { baseRef: "HEAD", branch: "fix/vanished-during-activate" }),
     );
     assert.equal(removed, true);
     assert.equal(harness.store.readMeta(harness.sessionId)?.worktreePath, null);
@@ -402,7 +419,7 @@ test("fetchRemoteDefaultBase shares the fetching_remote deadline across tracking
       elapsed += args.includes("rev-parse") ? Math.min(40, timeout) : timeout;
       callback(new Error("Git command timed out"), "", "");
     });
-    return { stdin: null } as childProcess.ChildProcess;
+    return { stdin: null } as ChildProcess;
   }) as typeof childProcess.execFile;
   t.mock.method(childProcess, "execFile", mocked);
   syncBuiltinESMExports();
@@ -415,13 +432,13 @@ test("fetchRemoteDefaultBase shares the fetching_remote deadline across tracking
   assert.ok(elapsed <= 200, `combined lookup + probe + fetch deadline exceeded at ${elapsed} ms`);
 });
 
-test("readRepositoryDefaultBranch ignores symbolic descendants of refs/remotes/<remote>/HEAD", { skip: !haveGit() }, async () => {
+test("readRepositoryDefaultBranch ignores symbolic descendants of refs/remotes/<remote>/HEAD", { skip: !HAVE_GIT }, async () => {
   const root = mkdtempSync(join(tmpdir(), "wollipog-5226-head-descendant-"));
   const repo = join(root, "repo");
   try {
-    initRepo(repo);
-    git(repo, "update-ref", "refs/remotes/origin/main", "HEAD");
-    git(repo, "symbolic-ref", "refs/remotes/origin/HEAD/alias", "refs/remotes/origin/main");
+    await initRepo(repo);
+    await git(repo, "update-ref", "refs/remotes/origin/main", "HEAD");
+    await git(repo, "symbolic-ref", "refs/remotes/origin/HEAD/alias", "refs/remotes/origin/main");
     assert.equal(await readRepositoryDefaultBranch(repo), undefined);
   } finally {
     rmSync(root, { recursive: true, force: true });
@@ -450,11 +467,15 @@ test("captureRollbackSnapshot does not emit unhandledRejection when rev-parse/ad
     if (args[0] === "ls-files") {
       setTimeout(() => callback(null, "H tracked.txt\n", ""), 80);
     } else if (args[0] === "rev-parse") {
-      queueMicrotask(() => callback(null, `${join(root, "missing-git-dir")}\n${oid}\n${oid}\n`, ""));
+      queueMicrotask(() => callback(
+        null,
+        args.includes("HEAD^{tree}") ? `${join(root, "missing-git-dir")}\n${oid}\n${oid}\n` : `${join(root, "missing-git-dir")}\n`,
+        "",
+      ));
     } else {
       queueMicrotask(() => callback(null, "", ""));
     }
-    return { stdin: null } as childProcess.ChildProcess;
+    return { stdin: null } as ChildProcess;
   }) as typeof childProcess.execFile;
   t.mock.method(childProcess, "execFile", mocked);
   syncBuiltinESMExports();
@@ -463,13 +484,12 @@ test("captureRollbackSnapshot does not emit unhandledRejection when rev-parse/ad
   assert.deepEqual(unhandled, [], "snapshot failures must not escape as unhandled rejections");
 });
 
-test("failed activation rollback preserves a worktree when a staged-only edit lands during initial post-setup capture", { skip: !haveGit() }, async (t) => {
+test("failed activation rollback preserves a worktree when a staged-only edit lands during initial dirty post-setup capture", { skip: !HAVE_GIT }, async (t) => {
   const root = mkdtempSync(join(tmpdir(), "wollipog-5226-baseline-race-"));
   const repo = join(root, "repo");
-  const original = childProcess.execFile;
   let manager: SessionManager | undefined;
   try {
-    initRepo(repo);
+    await initRepo(repo);
     writeFileSync(
       join(repo, ".wollipog.json"),
       JSON.stringify({
@@ -481,9 +501,9 @@ test("failed activation rollback preserves a worktree when a staged-only edit la
         }],
       }),
     );
-    git(repo, "add", ".wollipog.json");
-    git(repo, "commit", "-qm", "add setup config");
-    const headCommit = git(repo, "rev-parse", "HEAD").trim();
+    await git(repo, "add", ".wollipog.json");
+    await git(repo, "commit", "-qm", "add setup config");
+    const headCommit = (await git(repo, "rev-parse", "HEAD")).trim();
 
     const harness = createSessionHarness(root, repo);
     manager = harness.manager;
@@ -492,11 +512,7 @@ test("failed activation rollback preserves a worktree when a staged-only edit la
     await (manager as unknown as { worktreeSetupTrust: { approve: (repoPath: string, hash: string) => Promise<void> } })
       .worktreeSetupTrust.approve(repo, loaded.hash);
 
-    const stagedOid = execFileSync("git", ["hash-object", "-w", "--stdin"], {
-      cwd: repo,
-      input: "staged after setup\n",
-      encoding: "utf8",
-    }).trim();
+    const stagedOid = (await execGit(["hash-object", "-w", "--stdin"], { cwd: repo, input: "staged after setup\n" })).trim();
 
     let createdPath: string | undefined;
     let injected = false;
@@ -509,15 +525,21 @@ test("failed activation rollback preserves a worktree when a staged-only edit la
       const cwd = Array.isArray(args) && typeof options === "object" && options ? String(options.cwd ?? "") : "";
       if (file === "git" && Array.isArray(args) && args[0] === "add" && args[1] === "-A" && cwd && cwd !== repo && !injected) {
         createdPath = cwd;
-        git(cwd, "update-index", "--cacheinfo", `100644,${stagedOid},tracked.txt`);
         injected = true;
+        const cb = (typeof callback === "function" ? callback : typeof options === "function" ? options : undefined) as ((...cbArgs: unknown[]) => void) | undefined;
+        const opts = (typeof options === "object" ? options : {}) as ExecFileOptions;
+        void git(cwd, "update-index", "--cacheinfo", `100644,${stagedOid},tracked.txt`).then(
+          () => realExecFile(file, args, opts, cb as never),
+          (err) => cb?.(err, "", ""),
+        );
+        return { stdin: null } as ChildProcess;
       }
       if (Array.isArray(args)) {
-        if (typeof options === "function") return original(file, args, options as never);
-        return original(file, args, options as ExecFileOptions, callback as never);
+        if (typeof options === "function") return realExecFile(file, args, options as never);
+        return realExecFile(file, args, options as ExecFileOptions, callback as never);
       }
-      if (typeof args === "function") return original(file, args as never);
-      return original(file, args as ExecFileOptions, options as never);
+      if (typeof args === "function") return realExecFile(file, args as never);
+      return realExecFile(file, args as ExecFileOptions, options as never);
     }) as typeof childProcess.execFile;
     t.mock.method(childProcess, "execFile", wrapped);
     syncBuiltinESMExports();
@@ -526,7 +548,6 @@ test("failed activation rollback preserves a worktree when a staged-only edit la
       syncBuiltinESMExports();
     });
 
-    // Quarantine the session at the activating phase so activation fails and triggers rollback.
     await assert.rejects(
       manager.requestWorktree(harness.sessionId, { baseRef: "HEAD", branch: "fix/baseline-stage-race" }, (phase) => {
         if (phase !== "activating") return;
@@ -544,7 +565,7 @@ test("failed activation rollback preserves a worktree when a staged-only edit la
 
     assert.equal(injected, true);
     assert.ok(createdPath, "worktree path was captured during post-setup add -A");
-    const stagedLine = git(createdPath, "ls-files", "--stage", "tracked.txt").trim();
+    const stagedLine = (await git(createdPath, "ls-files", "--stage", "tracked.txt")).trim();
     assert.ok(stagedLine.includes(stagedOid), `worktree must survive rollback with staged blob intact, got: ${stagedLine}`);
   } finally {
     manager?.shutdownAll();
@@ -552,38 +573,254 @@ test("failed activation rollback preserves a worktree when a staged-only edit la
   }
 });
 
-test("requestWorktree rejects activation of a replacement checkout at the same path and leaves it intact", { skip: !haveGit() }, async () => {
+test("failed activation rollback preserves a worktree when a staged-only edit lands right after clean status completes", { skip: !HAVE_GIT }, async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "wollipog-5226-clean-stage-race-"));
+  const repo = join(root, "repo");
+  let manager: SessionManager | undefined;
+  try {
+    await initRepo(repo);
+    const harness = createSessionHarness(root, repo);
+    manager = harness.manager;
+    const stagedOid = (await execGit(["hash-object", "-w", "--stdin"], { cwd: repo, input: "staged after clean status\n" })).trim();
+
+    let createdPath: string | undefined;
+    let injected = false;
+    const wrapped = ((
+      file: string,
+      args?: readonly string[] | ExecFileOptions | ((...cbArgs: unknown[]) => void),
+      options?: ExecFileOptions | ((...cbArgs: unknown[]) => void),
+      callback?: (...cbArgs: unknown[]) => void,
+    ) => {
+      const cwd = Array.isArray(args) && typeof options === "object" && options ? String(options.cwd ?? "") : "";
+      if (file === "git" && Array.isArray(args) && args.includes("status") && cwd && cwd !== repo && !injected) {
+        createdPath = cwd;
+        injected = true;
+        const cb = (typeof callback === "function" ? callback : typeof options === "function" ? options : undefined) as ((...cbArgs: unknown[]) => void) | undefined;
+        const opts = (typeof options === "object" ? options : {}) as ExecFileOptions;
+        return realExecFile(file, args, opts, (error, stdout, stderr) => {
+          if (error) {
+            cb?.(error, stdout, stderr);
+            return;
+          }
+          // Inject the staged-only edit AFTER clean `git status` finishes and BEFORE delivering its callback.
+          void git(cwd, "update-index", "--cacheinfo", `100644,${stagedOid},tracked.txt`).then(
+            () => cb?.(null, stdout, stderr),
+            (stageErr) => cb?.(stageErr, stdout, stderr),
+          );
+        });
+      }
+      if (Array.isArray(args)) {
+        if (typeof options === "function") return realExecFile(file, args, options as never);
+        return realExecFile(file, args, options as ExecFileOptions, callback as never);
+      }
+      if (typeof args === "function") return realExecFile(file, args as never);
+      return realExecFile(file, args as ExecFileOptions, options as never);
+    }) as typeof childProcess.execFile;
+    t.mock.method(childProcess, "execFile", wrapped);
+    syncBuiltinESMExports();
+    t.after(() => {
+      t.mock.restoreAll();
+      syncBuiltinESMExports();
+    });
+
+    await assert.rejects(
+      manager.requestWorktree(harness.sessionId, { baseRef: "HEAD", branch: "fix/clean-stage-race" }, (phase) => {
+        if (phase !== "activating") return;
+        harness.store.patchMeta(harness.sessionId, {
+          providerHistoryBlock: {
+            version: 1,
+            reason: "oversized_tool_call",
+            detectedAt: Date.now(),
+            detail: { field: "arguments" },
+          },
+        });
+      }),
+      /quarantined/u,
+    );
+
+    assert.equal(injected, true);
+    assert.ok(createdPath);
+    const stagedLine = (await git(createdPath, "ls-files", "--stage", "tracked.txt")).trim();
+    assert.ok(stagedLine.includes(stagedOid), `worktree must survive rollback with staged blob intact, got: ${stagedLine}`);
+  } finally {
+    manager?.shutdownAll();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("requestWorktree rejects activation of a replacement checkout at the same path and leaves it intact", { skip: !HAVE_GIT }, async () => {
   const root = mkdtempSync(join(tmpdir(), "wollipog-5226-replaced-wt-"));
   const repo = join(root, "repo");
   const movedAside = join(root, "moved-original");
   let manager: SessionManager | undefined;
   try {
-    initRepo(repo);
+    await initRepo(repo);
     const harness = createSessionHarness(root, repo);
     manager = harness.manager;
 
     let replacedPath: string | undefined;
+    const origActivate = (manager as unknown as {
+      activateWorktreeWithNotice: (...args: unknown[]) => Promise<unknown>;
+    }).activateWorktreeWithNotice.bind(manager);
+    (manager as unknown as {
+      activateWorktreeWithNotice: (...args: unknown[]) => Promise<unknown>;
+    }).activateWorktreeWithNotice = async (...args: unknown[]) => {
+      if (!replacedPath) {
+        const worktree = args[1] as { path: string };
+        await git(repo, "worktree", "move", worktree.path, movedAside);
+        await git(repo, "worktree", "add", "-qb", "fix/replacement-branch", worktree.path, "HEAD");
+        writeFileSync(join(worktree.path, "replacement-marker.txt"), "keep me\n");
+        replacedPath = worktree.path;
+      }
+      return origActivate(...args);
+    };
+
     await assert.rejects(
-      manager.requestWorktree(harness.sessionId, { baseRef: "HEAD", branch: "fix/original-branch" }, (phase) => {
-        if (phase !== "activating" || replacedPath) return;
-        const listed = git(repo, "worktree", "list", "--porcelain");
-        const wtPath = [...listed.matchAll(/^worktree (.+)$/gmu)].at(-1)?.[1]?.trim();
-        assert.ok(wtPath && wtPath !== repo);
-        git(repo, "worktree", "move", wtPath, movedAside);
-        git(repo, "worktree", "add", "-qb", "fix/replacement-branch", wtPath, "HEAD");
-        writeFileSync(join(wtPath, "replacement-marker.txt"), "keep me\n");
-        replacedPath = wtPath;
-      }),
+      manager.requestWorktree(harness.sessionId, { baseRef: "HEAD", branch: "fix/original-branch" }),
     );
 
     assert.ok(replacedPath);
     assert.equal(harness.store.readMeta(harness.sessionId)?.worktreePath, null, "session must not commit replacement checkout");
-    assert.equal(git(replacedPath, "rev-parse", "--abbrev-ref", "HEAD").trim(), "fix/replacement-branch");
+    assert.equal((await git(replacedPath, "rev-parse", "--abbrev-ref", "HEAD")).trim(), "fix/replacement-branch");
     assert.equal(readFileSync(join(replacedPath, "replacement-marker.txt"), "utf8"), "keep me\n");
   } finally {
     manager?.shutdownAll();
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("requestWorktree rejects native activation when HEAD advances on the requested branch before commit", { skip: !HAVE_GIT }, async () => {
+  const root = mkdtempSync(join(tmpdir(), "wollipog-5226-head-moved-"));
+  const repo = join(root, "repo");
+  let manager: SessionManager | undefined;
+  try {
+    await initRepo(repo);
+    const harness = createSessionHarness(root, repo);
+    manager = harness.manager;
+
+    let committedPath: string | undefined;
+    let newCommitOid: string | undefined;
+    const origActivate = (manager as unknown as {
+      activateWorktreeWithNotice: (...args: unknown[]) => Promise<unknown>;
+    }).activateWorktreeWithNotice.bind(manager);
+    (manager as unknown as {
+      activateWorktreeWithNotice: (...args: unknown[]) => Promise<unknown>;
+    }).activateWorktreeWithNotice = async (...args: unknown[]) => {
+      if (!committedPath) {
+        const worktree = args[1] as { path: string };
+        writeFileSync(join(worktree.path, "tracked.txt"), "user commit before activate\n");
+        await git(worktree.path, "add", "tracked.txt");
+        await git(worktree.path, "commit", "-qm", "intervening user commit");
+        newCommitOid = (await git(worktree.path, "rev-parse", "HEAD")).trim();
+        committedPath = worktree.path;
+      }
+      return origActivate(...args);
+    };
+
+    await assert.rejects(
+      manager.requestWorktree(harness.sessionId, { baseRef: "HEAD", branch: "fix/head-moved" }),
+      /moved HEAD before activation/u,
+    );
+    assert.ok(committedPath);
+    assert.equal(harness.store.readMeta(harness.sessionId)?.worktreePath, null, "stale cached tree must not be committed");
+    assert.equal((await git(committedPath, "rev-parse", "HEAD")).trim(), newCommitOid, "intervening commit must survive rollback");
+  } finally {
+    manager?.shutdownAll();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("verifyWorktreeCheckoutPresent falls back to Git when HEAD uses the reftable placeholder", { skip: !HAVE_GIT }, async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "wollipog-5226-reftable-"));
+  const repo = join(root, "repo");
+  const wt = join(root, "linked");
+  try {
+    await initRepo(repo);
+    await git(repo, "worktree", "add", "-qb", "fix/reftable-sim", wt);
+    const gitDir = (await git(wt, "rev-parse", "--absolute-git-dir")).trim();
+    const head = (await git(wt, "rev-parse", "HEAD")).trim();
+    const proof = "proof-reftable";
+    await git(wt, "update-ref", `refs/worktree/wollipog-rollback/${proof}`, "HEAD");
+
+    // Simulate reftable's on-disk placeholder HEAD while mocking Git's rev-parse answers so the
+    // test runs identically on Git builds both with and without native reftable support.
+    writeFileSync(join(gitDir, "HEAD"), "ref: refs/heads/.invalid\n");
+    const mocked = ((
+      _file: string,
+      args: readonly string[],
+      _options: ExecFileOptions,
+      callback: (error: Error | null, stdout: string, stderr: string) => void,
+    ) => {
+      queueMicrotask(() => {
+        if (args.includes("--symbolic-full-name")) {
+          callback(null, `${wt}\n${gitDir}\nrefs/heads/fix/reftable-sim\n`, "");
+        } else {
+          callback(null, `${head}\n${head}\n`, "");
+        }
+      });
+      return { stdin: null } as ChildProcess;
+    }) as typeof childProcess.execFile;
+    t.mock.method(childProcess, "execFile", mocked);
+    syncBuiltinESMExports();
+    t.after(() => {
+      t.mock.restoreAll();
+      syncBuiltinESMExports();
+    });
+
+    await verifyWorktreeCheckoutPresent(wt, {
+      gitDir,
+      head,
+      branch: "fix/reftable-sim",
+      rollbackProof: proof,
+    });
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("verifyWorktreeCheckoutPresent waits for sibling WSL probe to settle before rejecting", async (t) => {
+  let releaseSibling!: () => void;
+  const siblingGate = new Promise<void>((resolve) => { releaseSibling = resolve; });
+  let siblingSettled = false;
+
+  const mocked = ((
+    _file: string,
+    args: readonly string[],
+    _options: ExecFileOptions,
+    callback: (error: Error | null, stdout: string, stderr: string) => void,
+  ) => {
+    if (args.includes("--symbolic-full-name")) {
+      void siblingGate.then(() => {
+        siblingSettled = true;
+        callback(null, "/wt\n/repo/.git/worktrees/wt\nrefs/heads/fix/wsl\n", "");
+      });
+    } else {
+      queueMicrotask(() => callback(new Error("proof ref missing"), "", ""));
+    }
+    return { stdin: null } as ChildProcess;
+  }) as typeof childProcess.execFile;
+  t.mock.method(childProcess, "execFile", mocked);
+  syncBuiltinESMExports();
+  t.after(() => {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  });
+
+  let rejected = false;
+  const pending = verifyWorktreeCheckoutPresent(
+    "/wt",
+    { gitDir: "/repo/.git/worktrees/wt", head: "a".repeat(40), branch: "fix/wsl", rollbackProof: "p1" },
+    { context: { kind: "wsl", distro: "Ubuntu" } },
+  ).catch(() => { rejected = true; });
+
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  assert.equal(rejected, false, "must not reject before sibling WSL probe settles");
+  assert.equal(siblingSettled, false);
+
+  releaseSibling();
+  await pending;
+  assert.equal(siblingSettled, true);
+  assert.equal(rejected, true);
 });
 
 test("fetchRemoteDefaultBase caps a timed-out tracking-ref probe so fallback git fetch still runs within budget", async (t) => {
@@ -616,7 +853,7 @@ test("fetchRemoteDefaultBase caps a timed-out tracking-ref probe so fallback git
       }
       callback(new Error(`unexpected git call: ${args.join(" ")}`), "", "");
     });
-    return { stdin: null } as childProcess.ChildProcess;
+    return { stdin: null } as ChildProcess;
   }) as typeof childProcess.execFile;
   t.mock.method(childProcess, "execFile", mocked);
   syncBuiltinESMExports();
