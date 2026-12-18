@@ -303,6 +303,8 @@ CREATE TABLE IF NOT EXISTS campaign_work_pr_history (
   repository TEXT NOT NULL, number INTEGER NOT NULL CHECK (number > 0),
   PRIMARY KEY (campaign_session_id, work_item_id, repository, number)
 );
+CREATE INDEX IF NOT EXISTS idx_campaign_work_pr_lookup ON campaign_work_pr_history(repository,number,work_item_id);
+CREATE INDEX IF NOT EXISTS idx_campaign_work_pr_item ON campaign_work_pr_history(work_item_id);
 CREATE TABLE IF NOT EXISTS campaign_work_delivery_activity (
   work_item_id TEXT PRIMARY KEY REFERENCES campaign_work_items(id) ON DELETE CASCADE
 );

@@ -87,6 +87,7 @@ import {
   FileArtifactBlobStore,
   MemoryArtifactBlobStore,
   artifactBlobSha256,
+  ArtifactContentMismatchError,
   assertArtifactBlobKey,
   defaultArtifactBlobRoot,
   type ArtifactBlobStore,
@@ -2671,6 +2672,21 @@ CREATE TABLE IF NOT EXISTS session_launchers (
 );
 CREATE INDEX IF NOT EXISTS idx_session_launchers_user ON session_launchers(user_id, session_id);
 
+-- Exact historical reads only. No HTTP/agent grant writer or implicit grants on upgrade.
+CREATE TABLE IF NOT EXISTS historical_evidence_grants (
+  id TEXT PRIMARY KEY,
+  requester_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  owner_id TEXT NOT NULL REFERENCES identity_users(user_id) ON DELETE CASCADE,
+  request_digest TEXT NOT NULL,
+  scope_digest TEXT NOT NULL,
+  expires_at INTEGER NOT NULL CHECK(typeof(expires_at)='integer'),
+  once_only INTEGER NOT NULL CHECK(once_only IN (0,1)),
+  consumed_at INTEGER,
+  revoked_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_historical_evidence_scope
+  ON historical_evidence_grants(requester_id,request_digest,expires_at);
+
 -- Immutable, least-data transcript snapshots addressed by hashed bearer capabilities. Revocation
 -- and expiry erase projection_json while retaining small management/audit metadata. title is the
 -- redacted session title a sharer opted into (#2189); it can exist only beside the projection, so
@@ -4467,7 +4483,7 @@ function artifactBytes(input: {
     throw new Error("artifact encoding is invalid");
   }
   if (bytes.byteLength !== input.sizeBytes || artifactBlobSha256(bytes) !== input.sha256) {
-    throw new Error("artifact bytes do not match metadata");
+    throw new ArtifactContentMismatchError("artifact bytes do not match metadata");
   }
   return bytes;
 }
@@ -34436,7 +34452,7 @@ export class ControlPlaneDb {
     ).get(artifactId) as unknown as (ArtifactRow & { stored_data_bytes: number }) | undefined;
     if (row?.blob_key) {
       assertArtifactBlobKey(row.blob_key);
-      if (row.blob_key !== row.sha256) throw new Error("artifact blob key does not match metadata");
+      if (row.blob_key !== row.sha256) throw new ArtifactContentMismatchError("artifact blob key does not match metadata");
     }
     return row
       ? { artifact: this.artifact(row, false), storedDataBytes: Number(row.stored_data_bytes) }

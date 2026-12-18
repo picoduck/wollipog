@@ -182,6 +182,7 @@ export * from "./campaign-repository-addition.js";
 export { PROMPT_TITLE_MAX, titleFromPrompt } from "./session-title.js";
 export { plainTextPreview } from "./plain-text-preview.js";
 export * from "./campaign-work-ledger.js";
+export * from "./historical-evidence.js";
 export {
   SLASH_COMMAND_NAME_CHARACTERS,
   isSlashCommandName,
@@ -292,6 +293,7 @@ export interface RunnerControlPlaneAttestation {
  * Keep this table aligned with the version history in ./protocol-version.ts. Missing protocol metadata means the
  * runner predates v15, so support cannot be proven and callers must fail closed. */
 export const RUNNER_CAPABILITY_MIN_PROTOCOL = {
+  historicalEvidence: 432,
   /** v279 runner unregisters a configured Workspace and keeps it removed across restarts (#4123).
    * Workspaces added in Wollipog are removed by the control plane on any runner. */
   workspaceRemoval: 279,

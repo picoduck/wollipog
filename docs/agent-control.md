@@ -2353,6 +2353,9 @@ takes one byte more than the size it checked, so a file that grows after the che
 allocate without bound, and a file whose size changes either way during the read is refused. Against a pre-v169 control plane the tool refuses with the
 version to upgrade to instead of falling back to a base64 argument.
 
+For a later audit, see [Historical UI Evidence](historical-evidence.md). That read requires
+separate access and cannot satisfy the live approval gate below.
+
 The Orchestrator inspects evidence with `review_descendant_ui_evidence` (`sessionId`,
 `occurrenceId`, `evidenceId`). Delivery re-runs every gate that guards resolution — root campaign
 controller, ancestry, audience, pending status, policy revision, and current authority — then reads
