@@ -314,6 +314,9 @@ import {
   restoreWorktreeBranch,
   createRecoveredBranchWorktree,
   captureRollbackSnapshot,
+  captureRollbackSnapshotDetails,
+  verifyWorktreeCheckoutPresent,
+  type ExpectedWorktreeCheckout,
   clearWorktreeRollbackProof,
   releaseUnchangedBranch,
   stampWorktreeRollbackProof,
@@ -4115,9 +4118,10 @@ export class SessionManager {
     meta: SessionMeta,
     worktree: SessionWorktreeView,
     requester?: RequestingTurn,
+    preCapturedTree?: { tree: string; checkout: ExpectedWorktreeCheckout },
   ): Promise<{ snapshot: SessionSnapshot; isolation: SessionWorktreeIsolationNotice }> {
     const isolation = await this.worktreeIsolationNotice(meta, worktree.path);
-    const snapshot = await this.activateWorktree(meta, worktree, requester, isolation.writableNow);
+    const snapshot = await this.activateWorktree(meta, worktree, requester, isolation.writableNow, preCapturedTree);
     const continuation = this.active.get(meta.sessionId)?.worktreeRebindContinuation;
     return {
       snapshot,
@@ -4132,6 +4136,7 @@ export class SessionManager {
     worktree: SessionWorktreeView,
     continuationRequester?: RequestingTurn,
     writableNow = true,
+    preCapturedTree?: { tree: string; checkout: ExpectedWorktreeCheckout },
   ): Promise<SessionSnapshot> {
     // Every worktree switch funnels through here — select, create, and attach alike — so the
     // quarantine guard belongs at this choke point rather than on one entry. The recovery
@@ -4148,7 +4153,16 @@ export class SessionManager {
     if (rollback) throw new Error(this.pendingRemovalRefusal(rollback, worktree.branch));
     // A request can arrive during the current provider turn. Anchor that turn's remaining diff at
     // the newly selected tree so capture/checkpoint logic never compares two different worktrees.
-    const baseTree = await withGitExecutionContext(meta.context, () => captureWorktreeTree(worktree.path));
+    // Reuse a freshly captured post-setup tree when supplied by `requestWorktree` to avoid a
+    // duplicate full tree snapshot, while proving the exact checkout registration did not disappear
+    // or get replaced before commit.
+    let baseTree: string;
+    if (preCapturedTree) {
+      await verifyWorktreeCheckoutPresent(worktree.path, preCapturedTree.checkout, { context: meta.context });
+      baseTree = preCapturedTree.tree;
+    } else {
+      baseTree = await withGitExecutionContext(meta.context, () => captureWorktreeTree(worktree.path));
+    }
     const latest = this.store.readMeta(meta.sessionId);
     if (!latest || !this.sessionCanOpen(meta.sessionId)) {
       throw new Error("session disappeared while its requested worktree was activating");
@@ -4399,20 +4413,28 @@ export class SessionManager {
       const advertised = request.baseRef ? null : await fetchRemoteDefaultBase(meta.repoPath, options);
       const baseRef = request.baseRef ?? advertised!.ref;
       // Whatever an earlier worktree at this slot started stops before Git makes anything there (#4209).
+      let nativeBoundary: string | undefined;
       if (meta.context.kind === "native") {
+        nativeBoundary = await requestedWorktreeBoundary(meta.repoPath, sessionId, options);
         await this.stopEarlierWorktreeProcessesAt(sessionId, meta.context,
-          join(await requestedWorktreeBoundary(meta.repoPath, sessionId, options), requestedSlot(request.branch)));
+          join(nativeBoundary, requestedSlot(request.branch)));
       }
       // On record only until Git has finished making it, so a failure or crash in between leaves an
       // ordinary rollback rather than a tree no one owns. Its proof goes on to the rollback below,
       // and is written before setup, so that rollback can prove what setup ran in.
       const materializing: { record?: WorktreeCleanupRecord } = {};
+      // Overlap the local tracked default-branch read with worktree creation when no remote
+      // default was advertised. Settled before returning or throwing so no Git child outlives this call.
+      const defaultBranchPromise = advertised
+        ? Promise.resolve<string | undefined>(advertised.branch)
+        : readRepositoryDefaultBranch(meta.repoPath, options).catch(() => undefined);
       const created = await createRequestedWorktree(meta.repoPath, sessionId, {
         baseRef,
         branch: request.branch,
         releaseBranch: switchBack,
       }, {
         ...options,
+        boundary: nativeBoundary,
         // A slot whose directory went is this session's to make again only while its own row names that
         // worktree, made by it on that branch, and nothing of another session's claims the path (#4209).
         // The slot's path proves nothing on its own: a person, or another session's attach, can be there.
@@ -4448,6 +4470,7 @@ export class SessionManager {
           this.cleanupJournal.add(materializing.record!);
         },
       }).catch(async (error: unknown) => {
+        await defaultBranchPromise;
         if (materializing.record) {
           await this.reapCreationRollback(materializing.record, meta).catch((rollbackError) => {
             this.log(`requested worktree rollback for ${boundedSessionIdForLog(sessionId)} needs retry: ${errText(rollbackError)}`);
@@ -4458,6 +4481,7 @@ export class SessionManager {
       if (materializing.record) this.removeWorktreeCleanupRecord(materializing.record);
       const requestProof = materializing.record?.rollbackProof;
       if (!created.created) {
+        await defaultBranchPromise;
         const existing = this.attributedWorktrees(meta).find((item) =>
           item.source === "created" && sameWorktreePath(meta.context, item.path, created.path) &&
           item.branch === created.branch);
@@ -4484,7 +4508,7 @@ export class SessionManager {
       // synchronously and must never reach for Git to do it. The advertised branch wins when we
       // have one; the local read is the fallback for a caller-chosen base, which never contacts
       // the remote and so can only offer the possibly stale tracked HEAD.
-      const defaultBranch = advertised?.branch ?? await readRepositoryDefaultBranch(meta.repoPath, options);
+      const defaultBranch = advertised?.branch ?? await defaultBranchPromise;
       const spendRequestProof = async (): Promise<void> => {
         if (!requestProof) return;
         // Keep the Git writer inside this worktree operation's lifetime, including shutdown.
@@ -4509,11 +4533,14 @@ export class SessionManager {
       // What the runner left in the worktree, read the moment setup ends, however it ended, as a switch
       // reads it (#4209). A rollback after that proves against this, never against a read taken when the
       // activation failed: that would adopt whatever was written meanwhile as the runner's own.
-      let setupEnded: { snapshot?: string } | undefined;
+      let setupEnded: { snapshot?: string; tree?: string; gitDir?: string; head?: string } | undefined;
       try {
         const setup = await this.prepareWorktreeSetup(meta, worktree, report, meta.sessionId, true);
         try {
-          setupEnded = { snapshot: await captureRollbackSnapshot(created.path, options) ?? undefined };
+          const details = await captureRollbackSnapshotDetails(created.path, options);
+          setupEnded = details
+            ? { snapshot: details.snapshot, tree: details.tree, gitDir: details.gitDir, head: details.head }
+            : {};
         } catch (error) {
           // Nothing recorded means keep: a failed read only ever costs a directory.
           setupEnded = {};
@@ -4547,7 +4574,18 @@ export class SessionManager {
             });
           }
         }
-        const activated = await this.activateWorktreeWithNotice(meta, worktree, requester);
+        const preCapturedTree = setupEnded?.tree && setupEnded.gitDir && setupEnded.head
+          ? {
+            tree: setupEnded.tree,
+            checkout: {
+              gitDir: setupEnded.gitDir,
+              head: setupEnded.head,
+              branch: worktree.branch,
+              ...(requestProof ? { rollbackProof: requestProof } : {}),
+            },
+          }
+          : undefined;
+        const activated = await this.activateWorktreeWithNotice(meta, worktree, requester, preCapturedTree);
         await spendRequestProof();
         return { worktree, ...activated };
       } catch (error) {
