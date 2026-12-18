@@ -14,6 +14,10 @@ import {
   type WorkflowDecisionResourceSnapshot,
 } from "@wollipog/protocol";
 import { ControlPlaneDb } from "./db.js";
+import { AutomationsService } from "./automations.js";
+import { SessionsService } from "./sessions.js";
+import type { Hub } from "./hub.js";
+import { changeHistoricalSettings, historicalSettings } from "./historical-settings.js";
 import { resolveOrchestratorCampaignPolicy } from "./orchestrator-settings.js";
 import { decideHistoricalAccess, historicalAccessInbox, historicalAccessPreview, requestHistoricalAccess } from "./historical-evidence-access.js";
 import { planHistoricalEvidence, readHistoricalEvidence } from "./historical-evidence.js";
@@ -39,7 +43,7 @@ function fixture(t: TestContext, rounds = 1, db = ControlPlaneDb.open(":memory:"
       supportsImages: true, supportsApprovals: true, imageToolResults: true } };
   const now = Date.now();
   db.registerRunner({ runnerId: "runner", hostname: "test", os: "linux", version: "test",
-    agents: [agent], workspaces: [] }, now, PROTOCOL_VERSION);
+    agents: [agent], workspaces: [{ id: "ws", name: "Fixture", path: "/repo" }] }, now, PROTOCOL_VERSION);
   for (const id of ["campaign", "archived", "audit", "other"]) {
     db.createSession({ id, runnerId: "runner", workspaceId: null, title: id, driver: "codex-app-server",
       agentId: agent.id, scope, useWorktree: false, config: { model: "vision" }, now: 1,
@@ -158,6 +162,21 @@ test("isolated runner to control plane: a summary cannot deliver images or issue
   assert.equal(JSON.parse(resumed.content[0].text).kind, "summary");
   assert.equal(waits, 1, "the pending MCP invocation resumed in place");
   assert.equal((await ask()).isError, true);
+
+  const settings = url.replace("access", "settings/session/audit");
+  const current = await fetch(settings, { headers: owner });
+  assert.equal(current.status, 200);
+  const { digest } = await current.json() as { digest: string };
+  const body = JSON.stringify({ digest, policy: allow });
+  for (const headers of [agent, { ...owner, "x-wollipog-ui-protocol": "433" }]) {
+    assert.equal((await fetch(settings, { headers })).ok, false);
+    assert.equal((await fetch(settings, { headers, method: "POST", body })).ok, false);
+  }
+  assert.equal((await fetch(settings, { headers: owner, method: "POST", body })).status, 200);
+  assert.equal((await fetch(settings, { headers: owner, method: "POST", body })).status, 409);
+  assert.equal((await ask()).isError, true, "explicit retry cannot silently use a standing grant");
+  const missing = await call({ target: { ...issue.target, number: 9 } });
+  assert.equal(JSON.parse(missing.content[0].text).linkage, "missing_record");
 });
 
 test("archived #5199 pattern: every approval round and screenshot survives repeated names and evidence ids", async t => {
@@ -453,4 +472,208 @@ test("a campaign member can request a selected image, with no implicit sibling a
   assert.ok(choose("revoke"));
   assert.equal(await read(image), null);
   assert.equal(await resume(image), null);
+});
+
+const allow = { mode: "allow", projectId: null, repository: "example/project", evidence: "screenshots",
+  archived: true, children: false, requests: true } as const;
+
+function settingsFixture(t: TestContext) {
+  const f = permissionFixture(t);
+  const { db, human } = f;
+  const log = { info() {}, warn() {}, error() {} };
+  const hub = { isRunnerOnline: () => true, sendToRunner: () => true, sessionChangedById() {} } as unknown as Hub;
+  const sessions = new SessionsService(db, hub, log);
+  const automations = new AutomationsService(db, hub, sessions, log);
+  const get = (id = "audit", schedule = false) => historicalSettings(db, sessions, human, schedule ? "automation" : "session", id)!;
+  const change = (policy: unknown, id = "audit", schedule = false, digest = get(id, schedule).digest) =>
+    changeHistoricalSettings(db, sessions, human, schedule ? "automation" : "session", id, { digest, policy });
+  const caller = (id: string) => ({ ...f.principal, delegatedScope: db.sessionScope(id)!, actorId: id, credentialSessionId: id });
+  return { ...f, sessions, automations, get, change, caller };
+}
+
+test("standing access is explicit, scoped before ambiguity and checked again after yielding", async t => {
+  const { change, get, read, images, ask, sql, db, sessions, human, caller } = settingsFixture(t);
+  assert.equal(get().effective.mode, "ask");
+  assert.equal(historicalSettings(db, sessions, { ...human, userId: "elsewhere" }, "session", "audit"), null);
+  assert.equal(change({ ...allow, projectId: "hidden" }), null);
+  assert.equal(change({ ...allow, recipient: "other" }), null);
+  assert.equal(change({ ...allow, repository: "*" }), null);
+  const stale = get().digest;
+  assert.deepEqual(change(allow)?.effective, allow);
+  assert.equal(change({ mode: "never" }, "audit", false, stale), null);
+  assert.equal(await read(issue, caller("other")), null);
+  assert.equal(await read({ ...issue, image: images[0]! }), null);
+  assert.equal(await read(source), null);
+  assert.equal(await read({ target: { ...issue.target, repository: "other/repo" } }), null);
+  const first = await read(issue);
+  assert.ok(first?.kind === "summary" && first.scoped && first.revisions[0]?.priorApproval);
+  const pending = read(pr);
+  assert.equal(change({ mode: "ask" })?.effective.mode, "ask");
+  assert.equal(await pending, null);
+  assert.equal(await read(issue), null);
+  change({ ...allow, archived: false, requests: false });
+  assert.equal(ask(source), null);
+  sql.exec("UPDATE campaign_work_items SET issue_number=100");
+  assert.equal((await read(issue) as typeof first)?.linkage, "missing_record");
+  change(allow);
+  assert.equal((await read(issue) as typeof first)?.linkage, "ambiguous");
+  sql.exec("UPDATE session_ownership SET owner_id='elsewhere' WHERE session_id='archived'");
+  assert.equal((await read(issue) as typeof first)?.linkage, "missing_record");
+  sql.exec("UPDATE runners SET protocol_version=433");
+  assert.equal(await read(issue), null);
+  assert.equal(change(allow), null);
+  assert.equal(change({ mode: "never" })?.effective.mode, "never");
+  assert.equal(ask(pr), null);
+});
+
+test("explicit permissions and pending previews survive unrelated standing revisions", async t => {
+  const { change, ask, choose, read, resume, preview } = settingsFixture(t);
+  assert.ok(ask());
+  assert.ok(choose("session"));
+  assert.equal((await read(issue))?.kind, "summary");
+  assert.ok(ask(pr, "pending"));
+  const pending = preview();
+  assert.ok(pending.scope);
+  change(allow);
+  const explicit = await read(issue);
+  assert.ok(explicit?.kind === "summary" && !explicit.scoped);
+  assert.deepEqual(preview().scope, pending.scope);
+  assert.equal(await read(pr), null, "a pending request cannot use standing permission");
+  assert.ok(choose("once", pending));
+  change({ mode: "ask" });
+  assert.equal((await resume(pr, "pending"))?.kind, "summary");
+  assert.equal(await resume(pr, "pending"), null);
+  assert.equal((await read(issue))?.kind, "summary");
+  change({ mode: "never" });
+  assert.equal(await read(issue), null);
+});
+
+test("explicit denial, revocation and retry identity survive a new standing revision", async t => {
+  const { change, ask, choose, resume, read, preview, images, sql } = settingsFixture(t);
+  ask();
+  assert.ok(choose("deny"));
+  ask(pr, "once");
+  assert.ok(choose("once"));
+  assert.equal((await resume(pr, "once"))?.kind, "summary");
+  change(allow);
+  assert.equal(await resume(pr, "once"), null);
+  sql.exec("UPDATE historical_evidence_requests SET expires_at=1 WHERE request_id='once'");
+  assert.equal(await read(pr), null, "consumption still prevents substitution after the retry window");
+  assert.equal(await read(issue), null);
+  assert.equal(ask(issue, "another"), null);
+  const image = { ...pr, image: images[1]! };
+  ask(image, "image");
+  assert.ok(choose("session"));
+  assert.equal((await resume(image, "image"))?.kind, "image");
+  assert.ok(choose("never", preview()));
+  assert.equal(change(allow), null);
+  assert.equal(await read(pr), null);
+});
+
+test("only new direct matching children inherit and recipient drift retires them", async t => {
+  const { db, read, change, caller, sql } = settingsFixture(t);
+  function child(id: string, parentSessionId = "audit") {
+    db.createSession({ id, runnerId: "runner", workspaceId: null, title: id, driver: "codex-app-server",
+      parentSessionId, agentId: "native", scope: db.sessionScope("audit")!, useWorktree: false,
+      config: { model: "vision" }, now: 12 });
+    db.updateSessionStatus(id, "running", 13);
+    return caller(id);
+  }
+  change(allow);
+  const before = child("earlier");
+  change({ ...allow, children: true });
+  const direct = child("direct");
+  assert.equal(await read(issue, before), null);
+  assert.equal((await read(issue, direct))?.kind, "summary");
+  assert.equal(await read(issue, child("nested", "direct")), null);
+  sql.exec("UPDATE sessions SET provider_account_id='replacement' WHERE id='direct'");
+  sql.exec("UPDATE sessions SET provider_account_id=NULL WHERE id='direct'");
+  assert.equal(await read(issue, direct), null);
+  const later = child("later");
+  assert.equal((await read(issue, later))?.kind, "summary");
+  change({ mode: "ask" });
+  assert.equal(await read(issue, later), null);
+});
+
+test("scheduled runs pin independent bindings across ticks, revision changes and revocation", async t => {
+  const { db, automations, change, get, read, caller, human, sql, inbox } = settingsFixture(t);
+  const actor = { kind: "human", id: human.userId } as const;
+  const spec: import("@wollipog/protocol").AutomationSpec = { name: "Tracker", cron: "* * * * *", timezone: "UTC", enabled: true,
+    misfirePolicy: { kind: "fire_once" }, runnerPolicy: { kind: "wait" }, concurrencyPolicy: "parallel",
+    limits: { maxCostUsd: 1, maxToolCalls: 20 }, notifications: { pushEvents: [] },
+    action: { kind: "create_session", request: { runnerId: "runner", agentId: "native", workspaceId: "ws",
+      title: "Audit", prompt: "Reconcile", config: { model: "vision" } } } };
+  const saved = automations.create(spec, actor, 0);
+  assert.ok(saved.data, saved.error);
+  const id = saved.data.automationId;
+  assert.equal(get(id, true).effective.mode, "ask");
+  const run = (minute: number) => {
+    assert.equal(automations.tick(minute * 60_000), 1);
+    const execution = db.listAutomationExecutions(id)[0]!;
+    assert.ok(execution.sessionId, execution.error);
+    db.updateSessionStatus(execution.sessionId, "running", minute * 60_000 + 1);
+    return caller(execution.sessionId);
+  };
+  const untrusted = run(1);
+  assert.equal(await read(issue, untrusted), null);
+  assert.deepEqual(change(allow, id, true)?.effective, allow);
+  assert.equal(await read(issue, untrusted), null);
+  const a = run(2), b = run(3);
+  const privateRead = await read(issue, a);
+  assert.ok(privateRead?.kind === "summary" && privateRead.linkage === "missing_record");
+  sql.exec("UPDATE session_ownership SET owner_kind='organization',owner_id=organization_id WHERE session_id IN ('archived','campaign')");
+  for (const principal of [a, b]) {
+    assert.deepEqual(get(principal.credentialSessionId).scheduled, allow);
+    const result = await read(issue, principal);
+    assert.ok(result?.kind === "summary");
+    assert.equal(result.revisions[0]?.evidence[0]?.integrity, "verified");
+    assert.equal(result.freshInspection, "not_performed");
+  }
+  assert.deepEqual(inbox(), []);
+  const pending = read(issue, b);
+  change({ mode: "ask" }, id, true);
+  assert.equal(await pending, null);
+  assert.equal(await read(issue, a), null);
+  assert.deepEqual(get(a.credentialSessionId).scheduled, allow, "history survives revocation");
+  change(allow, id, true);
+  assert.equal(await read(issue, b), null);
+  const c = run(4);
+  assert.equal((await read(issue, c))?.kind, "summary");
+  sql.exec("UPDATE automations SET revision=revision+1");
+  assert.equal(await read(issue, c), null);
+  assert.equal(get(id, true).effective.mode, "ask");
+});
+
+test("the campaign root grants verification to matching workers only, with project and media filters", async t => {
+  const { db, human, change, get, sql, read, caller } = settingsFixture(t);
+  const scope = db.sessionScope("audit")!;
+  const project = db.createProject({ name: "Source", scope });
+  db.createSession({ id: "reviewer-root", runnerId: "runner", workspaceId: null, title: "Root", driver: "codex-app-server",
+    agentId: "native", scope, useWorktree: false, config: { model: "vision" }, now: 80,
+    role: "orchestrator", orchestratorPolicy: resolveOrchestratorCampaignPolicy(DEFAULT_ORCHESTRATOR_DEFAULTS, "system_default") });
+  db.updateSessionStatus("reviewer-root", "running", 81);
+  const policy = { ...allow, projectId: project.id, children: true };
+  assert.ok(db.canAccessProject(human, project.id));
+  assert.deepEqual(change(policy, "reviewer-root")?.effective, policy);
+  db.createSession({ id: "worker", runnerId: "runner", workspaceId: null, title: "Worker", driver: "codex-app-server",
+    parentSessionId: "reviewer-root", agentId: "native", scope, useWorktree: false, config: { model: "vision" }, now: 82 });
+  db.updateSessionStatus("worker", "running", 83);
+  const worker = caller("worker");
+  assert.ok(get("worker").inherited);
+  const outside = await read(issue, worker);
+  assert.ok(outside?.kind === "summary" && !outside.revisions.length);
+  sql.prepare("UPDATE sessions SET project_id=? WHERE id IN ('archived','campaign')").run(project.id);
+  const inside = await read(issue, worker);
+  assert.ok(inside?.kind === "summary" && inside.revisions[0]?.priorApproval);
+  const snapshot = { category: "ui_evidence_approval", evidence: [
+    { evidenceId: "clip", mediaType: "video/mp4", sha256: "0".repeat(64), uri: "https://example.invalid/clip" }] };
+  sql.prepare("UPDATE workflow_decisions SET resource_snapshot=?, resource_digest=? WHERE occurrence_id='approval-0'")
+    .run(JSON.stringify(snapshot), sha(JSON.stringify(snapshot)));
+  const skipped = await read(issue, worker);
+  assert.ok(skipped?.kind === "summary" && !skipped.revisions.length);
+  change({ ...policy, evidence: "all" }, "reviewer-root");
+  assert.equal(await read(issue, worker), null);
+  const videos = await read(issue, caller("reviewer-root"));
+  assert.ok(videos?.kind === "summary" && videos.revisions[0]?.evidence[0]?.integrity === "unsupported");
+  assert.doesNotMatch(JSON.stringify(videos), /https/);
 });

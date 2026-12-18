@@ -87,6 +87,7 @@ export function humanGlobalResourceAuthorizationError(method: string, routePath:
     routePath === "/api/projects" || routePath.startsWith("/api/projects/") ||
     routePath === "/api/sessions" || routePath.startsWith("/api/sessions/") ||
     routePath === "/api/historical-evidence-access" || routePath === "/api/historical-evidence-access/:id" ||
+    routePath === "/api/historical-evidence-settings/session/:id" ||
     routePath === "/api/search" || routePath === "/api/usage" || routePath === "/api/usage/retention" ||
     routePath === "/api/usage/daily-budget" || routePath === "/api/usage/users" ||
     routePath === "/api/usage/pricing/refresh" || routePath === "/api/usage/subscriptions" ||

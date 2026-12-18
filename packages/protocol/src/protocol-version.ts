@@ -1638,6 +1638,8 @@ const PROTOCOL_VERSION_HISTORY: readonly number[] = [
   // 433: Owner-only on-demand historical evidence access and exact read resumption (#5302).
   433,
   // v434 slot
+  // 434: Owner-scoped standing verification for historical UI evidence (#5303).
+  434,
   // v435 slot
   // v436 slot
   // v437 slot

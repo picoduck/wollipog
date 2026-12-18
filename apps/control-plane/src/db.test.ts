@@ -10631,8 +10631,9 @@ test("session role is persisted explicitly and backfilled for existing Orchestra
     initial.close();
 
     const legacy = new DatabaseSync(path);
-    // Drop partial index referencing session_role before simulating a pre-column database.
+    // Drop schema objects referencing session_role before simulating a pre-column database.
     legacy.exec("DROP INDEX IF EXISTS idx_sessions_live_orchestrator_campaigns;");
+    legacy.exec("DROP TRIGGER IF EXISTS historical_policy_placement;");
     legacy.exec("ALTER TABLE sessions DROP COLUMN session_role");
     legacy.close();
 

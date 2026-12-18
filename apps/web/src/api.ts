@@ -4,6 +4,9 @@ import { assistantThreadRoutes } from "./assistant-threads.js";
 import type { OrchestratorCampaignBehaviorView, UpdateOrchestratorCampaignBehaviorRequest } from "@wollipog/protocol";
 import type {
   HistoricalEvidenceChoice,
+  HistoricalSettings,
+  HistoricalSubject,
+  HistoricalPolicy,
   HistoricalEvidenceEntry,
   HistoricalEvidencePreview,
   CampaignForgeRefreshResponse,
@@ -300,6 +303,9 @@ export function createApiClient(transport: ApiTransport) {
   const req = <T>(path: string, init?: RequestInit) => requestJson<T>(transport, path, init);
   const client = {
   historicalAccessInbox: () => req<{ entries: HistoricalEvidenceEntry[] }>("/api/historical-evidence-access"),
+  historicalSettings: (kind: HistoricalSubject, id: string, change?: { digest: string; policy: HistoricalPolicy }) =>
+    req<HistoricalSettings>(`/api/historical-evidence-settings/${kind}/${encodeURIComponent(id)}`,
+      change ? { method: "POST", body: JSON.stringify(change) } : {}),
   historicalAccessPreview: (id: string) => req<HistoricalEvidencePreview>(`/api/historical-evidence-access/${encodeURIComponent(id)}`),
   decideHistoricalAccess: (id: string, decisionDigest: string, choice: HistoricalEvidenceChoice) =>
     req<{ ok: true }>(`/api/historical-evidence-access/${encodeURIComponent(id)}`, {

@@ -5,6 +5,46 @@ participant. The original silent read needs protocol 432. On-demand access needs
 433 or later on the control plane, requesting runner and owner's web client. Upgrading
 creates no access. Ordinary sessions default to **Ask Every Time**.
 
+## Opting In After Deployment
+
+Standing verification requires version 434 or later on the control plane, owner's web client
+and receiving runner. Existing schedules and new sessions start with **Ask Every Time**.
+No upgrade, campaign role, old approval or scheduled launch creates permission.
+
+1. For an ordinary session or a campaign, check **Options** before launch. Start the session,
+   then open **Attach and Settings → Guardrails → Historical Evidence Access** before sending
+   the audit prompt. This lets the owner review the actual recipient. Configure the campaign
+   on its root. For a recurring audit, save a create-session or campaign automation with a
+   specific supported model, then open **Rules and Limits → Historical Evidence Access**
+   on its details page before the first scheduled run. Only the human author can set this.
+2. Choose **Allow Within Scope**. Check the provider, exact model, machine, agent and audience.
+   Select one source project (**No Project** means only unassigned sources) and enter an exact
+   repository such as `example/project`. **Screenshots Only** includes whole revisions consisting
+   of attached screenshot references. **All UI Evidence** also reports unsupported records.
+   Neither sends images. Include archives explicitly if either the source or its controller
+   was archived. Both must belong to the selected project and be visible to the recipient.
+3. Leave **Child Access** at **No Children** unless new matching direct children should also
+   verify evidence. The same owner, audience, placement, installation, model and account must
+   match. Existing children, grandchildren and alternate targets receive no automatic access.
+   Choose **Block Requests** to prevent separate on-demand requests under this grant. Otherwise
+   the owner can still authorize individual out-of-scope selections or exact images in Inbox.
+4. Choose **Save Access**. On a schedule, reopen the settings to check the next run. In
+   **Run History → Run Details** compare the scheduled scope with current access. A snapshot
+   states what was configured, not proof of a read. Only new scheduled runs can inherit.
+   Edits, including pause and resume, require a fresh grant. Signed triggers and automations
+   that prompt an existing session do not inherit schedule grants.
+5. Use **Revoke Standing Access** to return to asking, or **Never Allow** to block reads and
+   requests. Already delivered results cannot be recalled. The Inbox's session-wide **Never
+   Allow** veto survives settings changes. A session or schedule change cannot replay a used,
+   denied or revoked request. A stopped or replaced recipient needs new authority.
+
+Use a silent issue or pull request read for unattended verification. A response with
+`scoped: true` covers only the eligible subset. Session-id lookups cannot prove the repository
+and need separate permission. No policy includes transcripts, arbitrary files, approval or
+write access. Tracker reconciliation records the decision history, byte checks and a separate
+inspection result in each criterion's `historicalEvidence` history. A scheduled audit never
+prompts or requests images. See [Tracker Reconciliation](../.agents/skills/codebase-maintenance/jobs/tracker-reconciliation.md).
+
 ## Asking the Owner
 
 First try a silent read with the target below. When a task needs owner permission, add an
@@ -98,13 +138,12 @@ any bytes. Owner credentials cannot act as the receiving runtime.
    server rebuilds the plan before granting access and compares the preview digest inside
    the transaction. Only the original session's exact retry can use a one-time grant.
    Stop, archive, termination and recipient or credential replacement retire live access.
-3. For #5303, join the effective standing policy to `historicalEvidenceBlocked` and the
-   request and read admission paths. Keep the explicit session veto. Evaluate standing
-   policy again before delivery in `readHistoricalEvidence`. Restrict eligible sources before
-   resolving ambiguity and building the plan. Recheck effective policy on every read. Never
-   infer permission from ancestry, an automation run, a past approval or Full Control.
-   Preserve the pending read's grant ID across retries. Never let a standing permission
-   substitute for a consumed or denied request.
+3. Only human GET and POST routes under `/api/historical-evidence-settings/{session|automation}/:id`
+   preview and replace a policy. Save compares the preview digest under the write lock.
+   The scheduler pins the generation at claim time and the control plane records direct
+   inheritance during session creation. `readHistoricalEvidence` checks the live generation,
+   recipient, owner and scope at admission and again at delivery. Only eligible sources enter
+   the ambiguity and size checks. Explicit requests resume by the original grant ID only.
 4. The server rebuilds the plan before delivery and consumes a one-time grant with a conditional
    update. A lost response after consumption does not authorize replay. A refusal cannot tell
    an agent whether a private source exists. Keep prior approval, integrity and independent

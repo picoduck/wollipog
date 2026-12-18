@@ -22,7 +22,8 @@ const columns = "r.id,r.requester_id AS requesterId,r.state,r.expires_at AS expi
 
 function requesterForAccess(db: ControlPlaneDb, disclosures: EvidenceAuthorityDisclosures, id: string, request: HistoricalEvidenceRequest) {
   const requester = historicalRequester(db, disclosures, id, request);
-  return requester && runnerSupportsProtocol(db.getRunner(requester.session.runnerId)?.protocolVersion, "historicalEvidenceAccess")
+  return requester && requester.access?.policy.requests !== false &&
+    runnerSupportsProtocol(db.getRunner(requester.session.runnerId)?.protocolVersion, "historicalEvidenceAccess")
     ? requester : null;
 }
 

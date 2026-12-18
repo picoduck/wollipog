@@ -295,6 +295,7 @@ export interface RunnerControlPlaneAttestation {
 export const RUNNER_CAPABILITY_MIN_PROTOCOL = {
   historicalEvidence: 432,
   historicalEvidenceAccess: 433,
+  historicalEvidenceStanding: 434,
   /** v279 runner unregisters a configured Workspace and keeps it removed across restarts (#4123).
    * Workspaces added in Wollipog are removed by the control plane on any runner. */
   workspaceRemoval: 279,

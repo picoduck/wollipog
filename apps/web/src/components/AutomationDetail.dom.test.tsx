@@ -1284,7 +1284,7 @@ test("Run Details lists a failed run's facts, one step per command with its atte
     assert.equal(dialog.querySelector(".modal-title")?.textContent, "Yesterday, 2:00 AM", "titled with its start time");
     assert.deepEqual(factsOf(dialog), {
       Result: "Failed", "Scheduled For": "Yesterday, 2:00 AM", Started: "Yesterday, 2:00 AM", Finished: "Yesterday, 2:12 AM",
-      Took: "12m 0s", "Started By": "Schedule", Machine: "Build Server",
+      Took: "12m 0s", "Started By": "Schedule", "Historical Evidence Access": "Scope unavailable.", Machine: "Build Server",
     });
     const notice = dialog.querySelector<HTMLElement>(".notice.t-danger")!;
     assert.equal(notice.querySelector(".notice-body")?.textContent, "The agent exited before it finished the report.");
