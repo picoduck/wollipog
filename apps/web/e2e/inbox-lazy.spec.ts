@@ -1,17 +1,119 @@
 import { expect, test } from "@playwright/test";
 import { installInboxFixture } from "./inbox-production-fixture.js";
 import { encodeResourceId } from "../src/navigation.js";
+import { expectFullyInViewport, expectNoHorizontalOverflow, expectPageNoHorizontalOverflow } from "./layout-invariants.js";
 
-test("a failed owner notice download keeps the Sessions list usable @production", async ({ page }) => {
-  await page.setViewportSize({ width: 1440, height: 900 });
-  await installInboxFixture(page);
-  await page.route("**/assets/HistoricalEvidenceAccess-*.js", route => route.abort("internetdisconnected"));
-  await page.goto("/index.html");
-  await expect(page.getByText("Historical Evidence Couldn't Be Shown")).toBeVisible();
-  await page.getByRole("button", { name: /Synthetic Session 10\b/ }).click();
-  await expect(page.getByRole("grid", { name: "Sessions" })).toHaveAttribute("aria-activedescendant",
-    `inbox-session-${encodeResourceId("synthetic-10")}`);
-});
+const ownerNotices = [
+  { name: "Campaign Closure Reports", chunk: "**/assets/CampaignClosureReports-*.js" },
+  { name: "Historical Evidence", chunk: "**/assets/HistoricalEvidenceAccess-*.js" },
+] as const;
+
+for (const [width, height] of [[1440, 900], [390, 844], [360, 640]] as const) {
+  test.describe(`owner notices at ${width}px`, () => {
+    test.use({ viewport: { width, height }, hasTouch: width < 760 });
+    for (const failed of [[ownerNotices[0]], [ownerNotices[1]], ownerNotices]) {
+      test(`Sessions stays usable and reload recovers ${failed.map(item => item.name).join(" and ")} @production`, async ({ page }) => {
+        const fixture = await installInboxFixture(page);
+        for (let i = 1; i <= 8; i++) {
+          fixture.updateSession(`synthetic-${i}`, { title: `Synthetic Session ${i} ${"Long project name ".repeat(8)}` });
+        }
+        const grid = page.getByRole("grid", { name: "Sessions", exact: true });
+        const measure = () => grid.evaluate(list => {
+          const bounds = list.getBoundingClientRect();
+          const rows = [...list.querySelectorAll(".inbox-row")].filter(row => {
+            const box = row.getBoundingClientRect();
+            return box.top >= bounds.top && box.bottom <= bounds.bottom;
+          });
+          return { height: bounds.height, complete: rows.length };
+        });
+        await page.goto("/index.html");
+        await expect(grid).toHaveAttribute("aria-rowcount", "20");
+        await expectFullyInViewport(grid);
+        const baseline = await measure();
+        expect(baseline.complete).toBeGreaterThanOrEqual(5);
+
+        for (const { chunk } of failed) await page.route(chunk, route => route.abort("internetdisconnected"));
+        await page.reload();
+        const alerts = page.getByRole("alert");
+        await expect(alerts).toHaveCount(failed.length);
+        for (const { name } of failed) {
+          const alert = alerts.filter({ hasText: name });
+          await expectFullyInViewport(alert, name);
+          await expectFullyInViewport(alert.getByRole("button", { name: "Reload Page" }));
+        }
+        await expectFullyInViewport(grid);
+        const remaining = await measure();
+        expect(remaining.height).toBeGreaterThanOrEqual(baseline.height / 2);
+        expect(remaining.complete).toBeGreaterThanOrEqual(3);
+        await expectPageNoHorizontalOverflow(page);
+        await expectNoHorizontalOverflow(page.locator(".inbox-list-pane"));
+        await grid.focus();
+        await expect(grid).toBeFocused();
+        if (width === 1440) {
+          const second = page.getByRole("button", { name: /Synthetic Session 10\b/ });
+          await second.click();
+          await expect(grid).toHaveAttribute("aria-activedescendant", `inbox-session-${encodeResourceId("synthetic-10")}`);
+          await grid.focus();
+          await page.keyboard.press("ArrowDown");
+          await expect(grid).toBeFocused();
+          await expect(grid).toHaveAttribute("aria-activedescendant", `inbox-session-${encodeResourceId("synthetic-11")}`);
+        } else {
+          await page.keyboard.press("Shift+Tab");
+          await expect(alerts.last().getByRole("button", { name: "Show Details" })).toBeFocused();
+        }
+
+        // A new document must load and display both modules, not just clear the alerts.
+        for (const { chunk } of failed) await page.unroute(chunk);
+        await page.route("**/api/historical-evidence-access", route => route.fulfill({ json: {
+          entries: [{ id: "request", state: "pending", requesterId: "synthetic-1" }],
+        } }));
+        await page.route("**/api/campaign-closure-reports", route => route.fulfill({ json: {
+          reports: [{ occurrenceId: "report", kind: "unverified", campaignTitle: "Synthetic Campaign", issues: [] }],
+        } }));
+        const reload = alerts.last().getByRole("button", { name: "Reload Page" });
+        await reload.focus();
+        await page.keyboard.press("Tab");
+        await expect(alerts.last().getByRole("button", { name: "Show Details" })).toBeFocused();
+        await page.keyboard.press("Enter");
+        await page.keyboard.press("Tab");
+        const copy = alerts.last().getByRole("button", { name: "Copy Error Details" });
+        await expect(copy).toBeFocused();
+        await expectFullyInViewport(copy);
+        await expectFullyInViewport(grid);
+        await expectNoHorizontalOverflow(page.locator(".inbox-list-pane"));
+        await page.keyboard.press("Shift+Tab");
+        await page.keyboard.press("Enter");
+        await page.keyboard.press("Shift+Tab");
+        await expect(reload).toBeFocused();
+        await page.keyboard.press("Enter");
+        await expect(page.getByRole("button", { name: "Historical Evidence 1 Pending" })).toBeVisible();
+        await expect(page.getByRole("button", { name: "Merge Could Not Be Verified" })).toBeVisible();
+        await expect(alerts).toHaveCount(0);
+        await expectFullyInViewport(grid);
+      });
+    }
+
+    test("a working report list cannot bury a failed Historical Evidence notice @production", async ({ page }) => {
+      await installInboxFixture(page);
+      await page.route(ownerNotices[1].chunk, route => route.abort("internetdisconnected"));
+      const reports = Array.from({ length: 8 }, (_, i) => ({
+        occurrenceId: `report-${i}`, kind: "unverified", issues: [], campaignTitle: "LongCampaign".repeat(12),
+      }));
+      await page.route("**/api/campaign-closure-reports", route => route.fulfill({ json: { reports } }));
+      await page.goto("/index.html");
+      const buttons = page.getByRole("button", { name: "Merge Could Not Be Verified" });
+      await expect(buttons).toHaveCount(reports.length);
+      const reload = page.getByRole("button", { name: "Reload Page" });
+      await expectFullyInViewport(reload);
+      await buttons.last().focus();
+      await expectFullyInViewport(buttons.last());
+      await reload.focus();
+      await expectFullyInViewport(reload);
+      await expectFullyInViewport(page.getByRole("grid", { name: "Sessions", exact: true }));
+      await expectNoHorizontalOverflow(page.locator(".inbox-list-pane"));
+    });
+  });
+}
 
 test("a failed lazy reader keeps the desktop Sessions grid and navigation operable @production", async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 });

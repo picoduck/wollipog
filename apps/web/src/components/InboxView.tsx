@@ -1970,11 +1970,11 @@ export function InboxView({
   const listHeadRows = stacked && listHeadHeight > 0 && splitGeometry.rowHeight > 0
     ? Math.ceil(listHeadHeight / splitGeometry.rowHeight - 1e-6)
     : 0;
-  // A phone keyboard/rotation can shrink a notice that already holds focus. Keep that control
+  // A resize or expanded error details can shrink a notice that already holds focus. Keep that control
   // inside the notice's own scroller without moving the list or taking focus elsewhere.
   useLayoutEffect(() => {
     const notices = listNoticesRef.current;
-    if (expanded || !isMobile || !notices || typeof ResizeObserver === "undefined") return;
+    if (expanded || !notices || typeof ResizeObserver === "undefined") return;
     const revealFocusedControl = () => {
       const focused = notices.ownerDocument.activeElement;
       if (!(focused instanceof HTMLElement) || !notices.contains(focused)) return;
@@ -1993,7 +1993,7 @@ export function InboxView({
       observer.disconnect();
       notices.removeEventListener("focusin", revealFocusedControl);
     };
-  }, [expanded, isMobile]);
+  }, [expanded]);
   // A list notice that held focus and went (Dismiss All took the last skill) leaves focus in the list.
   const focusListZone = useCallback(() => {
     const target = listRef.current ?? stateRef.current ?? document.getElementById("page-title");
@@ -2249,10 +2249,10 @@ export function InboxView({
                 asynchronously loaded recommendations cannot move the already rendered top rows. */}
             <div className="inbox-list-notices" ref={listNoticesRef}>
               <AssistantConfirmationsNotice waiting={assistantConfirmations} />
-              <ErrorBoundary name="Campaign Closure Reports">
+              <ErrorBoundary compact name="Campaign Closure Reports">
                 <Suspense fallback={null}><CampaignClosureReports /></Suspense>
               </ErrorBoundary>
-              <ErrorBoundary name="Historical Evidence">
+              <ErrorBoundary compact name="Historical Evidence">
                 <Suspense fallback={null}><HistoricalEvidenceAccess onFocusLost={focusListZone} /></Suspense>
               </ErrorBoundary>
               <SessionsListNotices
