@@ -6022,7 +6022,7 @@ export class OccupiedUnreadLocationError extends Error {
   }
 }
 
-export const MAX_PREPARED_STATEMENTS = 512;
+export const MAX_PREPARED_STATEMENTS = 1_024;
 export const MAX_PREPARED_ARRAY_STATEMENTS = 128;
 
 export class ControlPlaneDb {
@@ -6196,16 +6196,24 @@ export class ControlPlaneDb {
   private readonly pendingProjectMembershipChanges = new Set<string>();
   private pendingProjectMembershipOverflowed = false;
   private readonly pendingProjectMembershipProjectIds = new Set<string>();
+  private pendingProjectMembershipProjectsOverflowed = false;
 
   /** Drain session IDs whose project membership changed via DB ownership containment. */
-  consumeProjectMembershipChanges(): { sessionIds: string[]; overflowed: boolean; projectIds: string[] } {
+  consumeProjectMembershipChanges(): {
+    sessionIds: string[];
+    overflowed: boolean;
+    projectIds: string[];
+    projectsOverflowed: boolean;
+  } {
     const overflowed = this.pendingProjectMembershipOverflowed;
     this.pendingProjectMembershipOverflowed = false;
+    const projectsOverflowed = this.pendingProjectMembershipProjectsOverflowed;
+    this.pendingProjectMembershipProjectsOverflowed = false;
     const sessionIds = [...this.pendingProjectMembershipChanges];
     this.pendingProjectMembershipChanges.clear();
     const projectIds = [...this.pendingProjectMembershipProjectIds];
     this.pendingProjectMembershipProjectIds.clear();
-    return { sessionIds, overflowed, projectIds };
+    return { sessionIds, overflowed, projectIds, projectsOverflowed };
   }
 
   private notePendingProjectMembershipChange(sessionId: string, projectId?: string | null): void {
@@ -6224,6 +6232,7 @@ export class ControlPlaneDb {
         const oldest = this.pendingProjectMembershipProjectIds.values().next().value;
         if (oldest === undefined) break;
         this.pendingProjectMembershipProjectIds.delete(oldest);
+        this.pendingProjectMembershipProjectsOverflowed = true;
       }
     }
   }
@@ -36773,6 +36782,7 @@ export class ControlPlaneDb {
     this.pendingProjectMembershipChanges.clear();
     this.pendingProjectMembershipOverflowed = false;
     this.pendingProjectMembershipProjectIds.clear();
+    this.pendingProjectMembershipProjectsOverflowed = false;
     this.sessionSummaryReads.clear();
     this.sessionSummaryReadBytes = 0;
     this.db.close();

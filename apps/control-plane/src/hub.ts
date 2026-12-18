@@ -225,11 +225,10 @@ export const MAX_UI_BACKGROUND_OBSERVATIONS_PER_WINDOW = 128;
 export const UI_BACKGROUND_OBSERVATION_RATE_WINDOW_MS = 10_000;
 /** Upper bounds for Hub's per-session tracking maps and per-UI-client tracking sets (#5224). */
 export const MAX_SESSION_PROJECT_STATE_ENTRIES = 1_024;
-export const MAX_UI_VISIBLE_SESSION_IDS = 1_024;
-export const MAX_UI_SENT_COMMAND_PERMISSIONS = 1_024;
-export const MAX_UI_HIDDEN_REMINDER_SESSION_IDS = 1_024;
+export const MAX_UI_VISIBLE_SESSION_IDS = 512;
+export const MAX_UI_SENT_COMMAND_PERMISSIONS = 512;
+export const MAX_UI_HIDDEN_REMINDER_SESSION_IDS = 512;
 export const MAX_UI_SUBSCRIBED_SESSION_IDS = 4_096;
-export const MAX_SESSION_UPSERT_PACING_ENTRIES = 512;
 export const INDEFINITE_SESSION_REMINDER_UI_PROTOCOL = 174;
 /** The refusal a client older than that protocol receives when it reads a Someday reminder. The
  * versions travel beside it as `requiredClientProtocolVersion` and `clientProtocolVersion` (#3254). */
@@ -270,7 +269,10 @@ function sessionPacingKeys(session: SessionView): SessionPacingKeys {
     streaming.push(rest[field]);
     delete rest[field];
   }
-  return { transition: JSON.stringify(rest), streaming: JSON.stringify(streaming) };
+  return {
+    transition: frameDigest(JSON.stringify(rest)),
+    streaming: frameDigest(JSON.stringify(streaming)),
+  };
 }
 
 interface SessionUpsertPacing {
@@ -295,7 +297,7 @@ interface SessionUpsertIdentity {
   inventoryDigest?: string;
 }
 
-const MAX_SENT_SESSION_UPSERTS = 1024;
+const MAX_SENT_SESSION_UPSERTS = 512;
 
 function frameDigest(data: string): string {
   return createHash("sha256").update(data).digest("base64url");
@@ -352,6 +354,7 @@ interface UiClientInfo {
   /** The command-permission verdict and hold advice last sent for each session (#1843, #1875), so
    * a scope change can resend only the sessions whose verdict or advice it changed. */
   sentCommandPermissions?: Map<string, string>;
+  sentCommandPermissionsOverflowed?: boolean;
   /** Only dispatched frames are inventory bases. A queued frame can still be coalesced away. */
   sentSessionUpserts?: Map<string, SessionUpsertIdentity>;
   backgroundObservationWindowStartedAt?: number;
@@ -362,7 +365,7 @@ interface UiClientInfo {
 }
 
 /** Bound on one client's cached session access decisions; past it the cache starts over. */
-const MAX_CACHED_SESSION_ACCESS_DECISIONS = 1_024;
+const MAX_CACHED_SESSION_ACCESS_DECISIONS = 512;
 
 interface UiSubscriptionAdmission {
   windowStartedAt: number;
@@ -386,7 +389,6 @@ export interface HubOptions {
   maxUiSentCommandPermissions?: number;
   maxUiHiddenReminderSessionIds?: number;
   maxUiSubscribedSessionIds?: number;
-  maxSessionUpsertPacingEntries?: number;
 }
 
 export type UiSubscriptionApplyResult =
@@ -539,7 +541,6 @@ export class Hub {
   private readonly maxUiSentCommandPermissions: number;
   private readonly maxUiHiddenReminderSessionIds: number;
   private readonly maxUiSubscribedSessionIds: number;
-  private readonly maxSessionUpsertPacingEntries: number;
   /** Streaming upsert pacing per session, oldest send first so expired entries prune from the head. */
   private readonly sessionUpsertPacing = new Map<string, SessionUpsertPacing>();
 
@@ -581,10 +582,6 @@ export class Hub {
     this.maxUiSubscribedSessionIds = Math.max(
       1,
       Math.floor(options.maxUiSubscribedSessionIds ?? MAX_UI_SUBSCRIBED_SESSION_IDS),
-    );
-    this.maxSessionUpsertPacingEntries = Math.max(
-      1,
-      Math.floor(options.maxSessionUpsertPacingEntries ?? MAX_SESSION_UPSERT_PACING_ENTRIES),
     );
     // A held-back background result is not blocked while its parent turn runs (#3073). The queue
     // overlay is the only record of that turn; a disconnect clears it (`clearRunnerQueues`).
@@ -689,14 +686,17 @@ export class Hub {
     return false;
   }
 
-  private setBoundedMap<V>(map: Map<string, V>, key: string, value: V, maxEntries: number): void {
+  private setBoundedMap<V>(map: Map<string, V>, key: string, value: V, maxEntries: number): boolean {
     map.delete(key);
     map.set(key, value);
+    let evicted = false;
     while (map.size > maxEntries) {
       const oldest = map.keys().next().value;
       if (oldest === undefined) break;
       map.delete(oldest);
+      evicted = true;
     }
+    return evicted;
   }
 
   /** Entry counts of bounded Hub state and per-client tracking sets (for diagnostics and tests). */
@@ -1281,13 +1281,19 @@ export class Hub {
     if (info.principal) {
       const priorPermissions = info.sentCommandPermissions;
       const nextPermissions = new Map<string, string>();
+      let overflowed = info.sentCommandPermissionsOverflowed === true;
       for (const session of snapshot.sessions) {
-        this.setBoundedMap(nextPermissions, session.id, permissionsKey(session), this.maxUiSentCommandPermissions);
+        if (this.setBoundedMap(nextPermissions, session.id, permissionsKey(session), this.maxUiSentCommandPermissions)) {
+          overflowed = true;
+        }
       }
       for (const [id, key] of priorPermissions ?? []) {
-        this.setBoundedMap(nextPermissions, id, key, this.maxUiSentCommandPermissions);
+        if (this.setBoundedMap(nextPermissions, id, key, this.maxUiSentCommandPermissions)) {
+          overflowed = true;
+        }
       }
       info.sentCommandPermissions = nextPermissions;
+      info.sentCommandPermissionsOverflowed = overflowed;
     }
     for (const [changes, visible, limit, isSession] of [
       [info.snapshotVisibilityChanges?.sessions, info.visibleSessionIds, this.maxUiVisibleSessionIds, true],
@@ -1342,6 +1348,7 @@ export class Hub {
     info.hiddenIndefiniteReminderSessionIds?.clear();
     info.hiddenIndefiniteReminderOverflowed = false;
     info.sentCommandPermissions?.clear();
+    info.sentCommandPermissionsOverflowed = false;
     info.sentSessionUpserts?.clear();
     info.sessionAccess = undefined;
   }
@@ -1549,6 +1556,19 @@ export class Hub {
     for (const [client, info] of this.uiClients) {
       const principal = info.principal;
       if (!principal || !info.sentCommandPermissions) continue;
+      if (info.sentCommandPermissionsOverflowed || info.visibleSessionIdsOverflowed) {
+        for (const session of this.db.listSessions({ includeArchived: true })) {
+          if (!this.db.canAccessSession(principal, session.id)) continue;
+          const view = withSessionCommandPermissions(this.db, principal, this.withQueue(session));
+          const key = permissionsKey(view);
+          if (info.sentCommandPermissions.get(session.id) === key) continue;
+          if (this.setBoundedMap(info.sentCommandPermissions, session.id, key, this.maxUiSentCommandPermissions)) {
+            info.sentCommandPermissionsOverflowed = true;
+          }
+          this.safeSend(client, { type: "session_upsert", session: view });
+        }
+        continue;
+      }
       for (const [sessionId, sent] of info.sentCommandPermissions) {
         if (!info.visibleSessionIds?.has(sessionId) || !this.db.canAccessSession(principal, sessionId)) continue;
         const session = this.db.getSession(sessionId);
@@ -1683,7 +1703,7 @@ export class Hub {
       return;
     }
     const view = this.withQueue(session);
-    if (view.archived) {
+    if (view.archived || isTerminal(view.status)) {
       this.forgetSessionUpsertPacing(view.id);
       this.broadcastSessionUpsert(view);
       return;
@@ -1739,12 +1759,6 @@ export class Hub {
     // The newest view supersedes any pending flush, and re-insertion keeps send order for pruning.
     this.forgetSessionUpsertPacing(view.id);
     this.sessionUpsertPacing.set(view.id, { sent: keys, sentAt: now });
-    if (this.sessionUpsertPacing.size > this.maxSessionUpsertPacingEntries) {
-      for (const [sessionId, pacing] of this.sessionUpsertPacing) {
-        if (this.sessionUpsertPacing.size <= this.maxSessionUpsertPacingEntries) break;
-        if (!pacing.timer) this.sessionUpsertPacing.delete(sessionId);
-      }
-    }
     this.broadcastSessionUpsert(view);
   }
 
@@ -1934,6 +1948,7 @@ export class Hub {
       sessionIds: [],
       overflowed: false,
       projectIds: [],
+      projectsOverflowed: false,
     };
     const dbUnboundSessionIds = new Set(pendingChanges.sessionIds);
     const memoryCaches = new Map<string, ProjectMemorySharing>();
@@ -1978,8 +1993,16 @@ export class Hub {
         processRow(session, session);
       }
     }
-    for (const projectId of pendingChanges.projectIds) {
-      this.projectChangedById(projectId);
+    if (pendingChanges.projectsOverflowed) {
+      if (this.uiClients.size > 0) {
+        for (const project of this.db.listProjects(true)) {
+          this.projectChanged(project);
+        }
+      }
+    } else {
+      for (const projectId of pendingChanges.projectIds) {
+        this.projectChangedById(projectId);
+      }
     }
     for (const sessionId of this.sessionProjectState.keys()) {
       if (!liveSessionIds.has(sessionId)) {
@@ -2285,12 +2308,16 @@ export class Hub {
           const prepared = shared ?? prepareSessionUpsert({ ...projected, session }, reuseInventory);
           if (projected === msg && !shared) preparedUpserts.set(key, prepared);
           if (info.principal !== undefined) {
-            this.setBoundedMap(
-              info.sentCommandPermissions ??= new Map(),
-              session.id,
-              permissions,
-              this.maxUiSentCommandPermissions,
-            );
+            if (
+              this.setBoundedMap(
+                info.sentCommandPermissions ??= new Map(),
+                session.id,
+                permissions,
+                this.maxUiSentCommandPermissions,
+              )
+            ) {
+              info.sentCommandPermissionsOverflowed = true;
+            }
           }
           if (info.visibleSessionIds) {
             if (this.addBoundedSet(info.visibleSessionIds, session.id, this.maxUiVisibleSessionIds)) {

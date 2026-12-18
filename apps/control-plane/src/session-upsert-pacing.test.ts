@@ -433,3 +433,32 @@ test("a paced flush that finds the database closing neither throws nor sends", (
   assert.doesNotThrow(() => t.mock.timers.tick(SESSION_STREAMING_UPSERT_INTERVAL_MS));
   assert.equal(dashboard.frames.length, frames);
 });
+
+test("alternating streaming-only updates across concurrent sessions preserve per-session pacing, ordering, and final views (CR-4.4)", (t) => {
+  const h = harness(t);
+  const dashboard = new Dashboard();
+  h.hub.addUiClient(dashboard);
+  const sessionIds = ["s_rr_0", "s_rr_1", "s_rr_2"];
+  for (const id of sessionIds) startSession(h, id);
+
+  // Alternate 12 streaming-only updates across all 3 sessions within ~400 ms under fake clock.
+  const startedAt = Date.now();
+  for (let round = 0; round < 12; round++) {
+    t.mock.timers.tick(11);
+    const id = sessionIds[round % sessionIds.length]!;
+    const seq = h.db.getHydratedSeq(id) + 1;
+    h.svc.onSessionEvent(id, { kind: "agent_message", text: `chunk ${round}` }, seq, Date.now());
+  }
+  t.mock.timers.tick(SESSION_STREAMING_UPSERT_INTERVAL_MS);
+
+  assert.deepEqual(dashboard.violations, [], "no upsert ever precedes its causing event");
+  for (const id of sessionIds) {
+    const upserts = dashboard.upserts(id);
+    const times = dashboard.upsertTimes(id);
+    const finalSeq = h.db.getHydratedSeq(id);
+    // Streaming pacing bounds rate (initial + at most 1-2 paced sends across ~400 ms, never 4 unpaced sends).
+    const streamingTimes = times.filter((ts) => ts > startedAt);
+    assert.ok(streamingTimes.length <= 3, `${id} streaming upserts stayed paced (got ${streamingTimes.length})`);
+    assert.equal(upserts.at(-1)?.messageCount, finalSeq, `${id} delivered its exact final view`);
+  }
+});

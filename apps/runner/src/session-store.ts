@@ -1029,7 +1029,13 @@ export class SessionStore {
   /** Sessions whose releaseLock attempt failed transiently (e.g. EIO or busy guard) and remained
    * fail-closed in activeLocks until lock ownership can be reconciled once I/O recovers (#5224). */
   private readonly unverifiedLockReleases = new Set<string>();
+  private readonly unverifiedLockRetryAfter = new Map<string, number>();
+  private unverifiedLockGuardCooldownUntil = 0;
   private reconcilingUnverifiedLock = false;
+  private reconcilePassActive = false;
+  private reconcileGuardBudget = 0;
+  private reconcileBypassGlobalCooldown = false;
+  private readonly reconcileAttemptedThisPass = new Set<string>();
   /** Sessions currently running an async history-trim copy pass in this store instance. */
   private readonly historyTrimSessions = new Set<string>();
   private readonly cacheLimits: SessionStoreCacheLimits;
@@ -1065,22 +1071,53 @@ export class SessionStore {
     mkdirSync(this.deletedRoot(), { recursive: true });
   }
 
+  private withReconcilePass<T>(guardBudget: number, run: () => T, bypassGlobalCooldown = false): T {
+    if (this.reconcilePassActive) return run();
+    this.reconcilePassActive = true;
+    this.reconcileGuardBudget = Math.max(0, guardBudget);
+    this.reconcileBypassGlobalCooldown = bypassGlobalCooldown;
+    this.reconcileAttemptedThisPass.clear();
+    try {
+      return run();
+    } finally {
+      this.reconcilePassActive = false;
+      this.reconcileGuardBudget = 0;
+      this.reconcileBypassGlobalCooldown = false;
+      this.reconcileAttemptedThisPass.clear();
+    }
+  }
+
+  private clearUnverifiedLockRelease(id: string): void {
+    this.unverifiedLockReleases.delete(id);
+    this.unverifiedLockRetryAfter.delete(id);
+  }
+
   /** Reconcile a session whose releaseLock failed transiently once I/O recovers or another store
-   * takes over and releases the stale lock. No-op on healthy active locks (zero syscalls). */
+   * takes over and releases the stale lock. No-op on healthy active locks (zero syscalls).
+   * Lock-guard retries are non-blocking (0 ms wait), budgeted per pass, and cooled down when busy. */
   private reconcileUnverifiedLock(id: string): void {
     if (this.reconcilingUnverifiedLock || !this.unverifiedLockReleases.has(id)) return;
     const owner = this.activeLocks.get(id);
     if (owner === undefined) {
-      this.unverifiedLockReleases.delete(id);
+      this.clearUnverifiedLockRelease(id);
       return;
     }
     this.reconcilingUnverifiedLock = true;
     try {
       if (this.lockDefinitivelyLost(id, owner)) {
         this.activeLocks.delete(id);
-        this.unverifiedLockReleases.delete(id);
+        this.clearUnverifiedLockRelease(id);
         return;
       }
+      if (this.reconcileAttemptedThisPass.has(id)) return;
+      const now = Date.now();
+      if ((this.unverifiedLockRetryAfter.get(id) ?? 0) > now) return;
+      if (!this.reconcileBypassGlobalCooldown && this.unverifiedLockGuardCooldownUntil > now) return;
+      if (this.reconcilePassActive) {
+        if (this.reconcileGuardBudget <= 0) return;
+        this.reconcileGuardBudget -= 1;
+      }
+      this.reconcileAttemptedThisPass.add(id);
       const p = this.lockPath(id);
       let released: boolean | undefined;
       try {
@@ -1092,14 +1129,20 @@ export class SessionStore {
           } catch {
             return false;
           }
-        });
+        }, 0);
       } catch {
         released = undefined;
       }
       if (this.activeLocks.get(id) === owner && (released || this.lockDefinitivelyLost(id, owner))) {
         this.activeLocks.delete(id);
-        this.unverifiedLockReleases.delete(id);
+        this.clearUnverifiedLockRelease(id);
         if (released) this.forgetLockedHistoryState(id);
+      } else if (this.unverifiedLockReleases.has(id)) {
+        // Rotate unresolved candidates to the tail; cool down per-session and back off globally on busy guards.
+        this.unverifiedLockReleases.delete(id);
+        this.unverifiedLockReleases.add(id);
+        this.unverifiedLockRetryAfter.set(id, now + 1_000);
+        if (released === undefined) this.unverifiedLockGuardCooldownUntil = now + 1_000;
       }
     } finally {
       this.reconcilingUnverifiedLock = false;
@@ -1153,18 +1196,20 @@ export class SessionStore {
     isSoftPreferred?: (entryKey: string, entryValue: V) => boolean,
   ): void {
     if (map.size <= maxEntries) return;
-    for (const [entryKey, entryValue] of map) {
-      if (map.size <= maxEntries) return;
-      if (isPinned(entryKey)) continue;
-      if (isSoftPreferred?.(entryKey, entryValue)) continue;
-      map.delete(entryKey);
-    }
-    if (map.size <= maxEntries || !isSoftPreferred) return;
-    for (const entryKey of map.keys()) {
-      if (map.size <= maxEntries) return;
-      if (isPinned(entryKey)) continue;
-      map.delete(entryKey);
-    }
+    this.withReconcilePass(1, () => {
+      for (const [entryKey, entryValue] of map) {
+        if (map.size <= maxEntries) return;
+        if (isPinned(entryKey)) continue;
+        if (isSoftPreferred?.(entryKey, entryValue)) continue;
+        map.delete(entryKey);
+      }
+      if (map.size <= maxEntries || !isSoftPreferred) return;
+      for (const entryKey of map.keys()) {
+        if (map.size <= maxEntries) return;
+        if (isPinned(entryKey)) continue;
+        map.delete(entryKey);
+      }
+    });
   }
 
   private lruSet<V>(
@@ -1229,51 +1274,53 @@ export class SessionStore {
   }
 
   private evictOverLimitCaches(): void {
-    if (this.cache.size > this.cacheLimits.meta) {
-      this.evictLru(
-        this.cache,
-        this.cacheLimits.meta,
-        (sessionId) => this.isPinnedSession(sessionId),
-        (_sessionId, cached) => this.isSoftPreferredMeta(cached.meta),
-      );
-    }
-    if (this.checkpointCache.size > this.cacheLimits.checkpoint) {
-      this.evictLru(this.checkpointCache, this.cacheLimits.checkpoint, (sessionId) => this.isPinnedSession(sessionId));
-    }
-    if (this.historyIndexInfoCache.size > this.cacheLimits.historyIndexInfo) {
-      this.evictLru(this.historyIndexInfoCache, this.cacheLimits.historyIndexInfo, (sessionId) => this.isPinnedSession(sessionId));
-    }
-    if (this.historyBoundaryCache.size > this.cacheLimits.historyBoundary) {
-      this.evictLru(this.historyBoundaryCache, this.cacheLimits.historyBoundary, (sessionId) => this.isPinnedSession(sessionId));
-    }
-    if (this.eventProjectionIndexes.size > this.cacheLimits.eventProjectionIndex) {
-      this.evictLru(this.eventProjectionIndexes, this.cacheLimits.eventProjectionIndex, (sessionId) => this.isPinnedSession(sessionId));
-    }
-    if (this.verifiedHistorySegments.size > this.cacheLimits.verifiedHistorySegments) {
-      this.evictLru(
-        this.verifiedHistorySegments,
-        this.cacheLimits.verifiedHistorySegments,
-        (path) => this.isPinnedSession(this.sessionIdFromSegmentPath(path)),
-      );
-    }
-    if (this.historyLayoutCache.size > this.cacheLimits.historyLayout) {
-      this.evictLru(this.historyLayoutCache, this.cacheLimits.historyLayout, (sessionId) => this.isPinnedSession(sessionId));
-    }
-    if (this.historyIndexFiles.size > this.cacheLimits.historyIndexFiles) {
-      this.evictLru(this.historyIndexFiles, this.cacheLimits.historyIndexFiles, (sessionId) => this.isPinnedSession(sessionId));
-    }
-    if (this.seqReconciled.size > this.cacheLimits.meta) {
-      for (const sessionId of this.seqReconciled) {
-        if (this.seqReconciled.size <= this.cacheLimits.meta) break;
-        if (this.isPinnedSession(sessionId)) continue;
-        this.seqReconciled.delete(sessionId);
+    this.withReconcilePass(1, () => {
+      if (this.cache.size > this.cacheLimits.meta) {
+        this.evictLru(
+          this.cache,
+          this.cacheLimits.meta,
+          (sessionId) => this.isPinnedSession(sessionId),
+          (_sessionId, cached) => this.isSoftPreferredMeta(cached.meta),
+        );
       }
-    }
+      if (this.checkpointCache.size > this.cacheLimits.checkpoint) {
+        this.evictLru(this.checkpointCache, this.cacheLimits.checkpoint, (sessionId) => this.isPinnedSession(sessionId));
+      }
+      if (this.historyIndexInfoCache.size > this.cacheLimits.historyIndexInfo) {
+        this.evictLru(this.historyIndexInfoCache, this.cacheLimits.historyIndexInfo, (sessionId) => this.isPinnedSession(sessionId));
+      }
+      if (this.historyBoundaryCache.size > this.cacheLimits.historyBoundary) {
+        this.evictLru(this.historyBoundaryCache, this.cacheLimits.historyBoundary, (sessionId) => this.isPinnedSession(sessionId));
+      }
+      if (this.eventProjectionIndexes.size > this.cacheLimits.eventProjectionIndex) {
+        this.evictLru(this.eventProjectionIndexes, this.cacheLimits.eventProjectionIndex, (sessionId) => this.isPinnedSession(sessionId));
+      }
+      if (this.verifiedHistorySegments.size > this.cacheLimits.verifiedHistorySegments) {
+        this.evictLru(
+          this.verifiedHistorySegments,
+          this.cacheLimits.verifiedHistorySegments,
+          (path) => this.isPinnedSession(this.sessionIdFromSegmentPath(path)),
+        );
+      }
+      if (this.historyLayoutCache.size > this.cacheLimits.historyLayout) {
+        this.evictLru(this.historyLayoutCache, this.cacheLimits.historyLayout, (sessionId) => this.isPinnedSession(sessionId));
+      }
+      if (this.historyIndexFiles.size > this.cacheLimits.historyIndexFiles) {
+        this.evictLru(this.historyIndexFiles, this.cacheLimits.historyIndexFiles, (sessionId) => this.isPinnedSession(sessionId));
+      }
+      if (this.seqReconciled.size > this.cacheLimits.meta) {
+        for (const sessionId of this.seqReconciled) {
+          if (this.seqReconciled.size <= this.cacheLimits.meta) break;
+          if (this.isPinnedSession(sessionId)) continue;
+          this.seqReconciled.delete(sessionId);
+        }
+      }
+    });
   }
 
   /** Drop read-through caches for a cold unpinned session. Never evicts locked or dirty sessions. */
   evictColdSession(id: string): boolean {
-    if (this.isPinnedSession(id)) return false;
+    if (this.withReconcilePass(1, () => this.isPinnedSession(id))) return false;
     let evicted = false;
     if (this.cache.delete(id)) evicted = true;
     if (this.checkpointCache.delete(id)) evicted = true;
@@ -3978,14 +4025,18 @@ export class SessionStore {
       orphansRemoved: 0,
       errors: 0,
     };
-    if (this.unverifiedLockReleases.size > 0) {
-      const before = this.activeLocks.size;
-      for (const sessionId of [...this.unverifiedLockReleases]) {
-        this.reconcileUnverifiedLock(sessionId);
+    const sessions = this.withReconcilePass(Math.max(1, limit), () => {
+      if (this.unverifiedLockReleases.size > 0) {
+        const before = this.activeLocks.size;
+        const budget = Math.max(1, limit);
+        const candidates = [...this.unverifiedLockReleases].slice(0, budget);
+        for (const sessionId of candidates) {
+          this.reconcileUnverifiedLock(sessionId);
+        }
+        if (this.activeLocks.size < before) this.evictOverLimitCaches();
       }
-      if (this.activeLocks.size < before) this.evictOverLimitCaches();
-    }
-    const sessions = this.listSessions().sort((a, b) => a.sessionId.localeCompare(b.sessionId));
+      return this.listSessions().sort((a, b) => a.sessionId.localeCompare(b.sessionId));
+    }, true);
     if (!sessions.length) return result;
     let start = 0;
     if (this.historyMaintenanceCursor) {
@@ -4650,10 +4701,12 @@ export class SessionStore {
 
   /** Stream every persisted session's metadata without holding the full dataset in one array. */
   forEachSessionMeta(visit: (meta: SessionMeta) => void): void {
-    for (const id of this.sessionDirectoryIds()) {
-      const m = this.readMeta(id);
-      if (m) visit(m);
-    }
+    this.withReconcilePass(1, () => {
+      for (const id of this.sessionDirectoryIds()) {
+        const m = this.readMeta(id);
+        if (m) visit(m);
+      }
+    });
   }
 
   listSessions(): SessionMeta[] {
@@ -4770,7 +4823,7 @@ export class SessionStore {
     this.dirtyEventLogGen.delete(id);
     this.seqReconciled.delete(id);
     this.activeLocks.delete(id);
-    this.unverifiedLockReleases.delete(id);
+    this.clearUnverifiedLockRelease(id);
     this.historyTrimSessions.delete(id);
     this.checkpointCache.delete(id);
     this.historyLayoutCache.delete(id);
@@ -4830,7 +4883,7 @@ export class SessionStore {
       const confirmed = this.confirmPublishedLock(id, owner);
       if (confirmed) {
         this.activeLocks.set(id, owner);
-        this.unverifiedLockReleases.delete(id);
+        this.clearUnverifiedLockRelease(id);
       }
       return confirmed;
     }
@@ -4845,7 +4898,7 @@ export class SessionStore {
     const acquired = outcome === "taken" || outcome === "mine";
     if (acquired) {
       this.activeLocks.set(id, owner);
-      this.unverifiedLockReleases.delete(id);
+      this.clearUnverifiedLockRelease(id);
     }
     return acquired;
   }
@@ -4926,11 +4979,11 @@ export class SessionStore {
   }
 
   /** Run `section` while holding the session's lock guard, or return undefined when it stays busy. */
-  private withLockGuard<T>(id: string, section: () => T): T | undefined {
+  private withLockGuard<T>(id: string, section: () => T, waitMs = LOCK_GUARD_WAIT_MS): T | undefined {
     const path = this.lockGuardPath(id);
     const token = randomUUID();
     const record = JSON.stringify({ pid: process.pid, start: OWN_PROCESS_START, token });
-    const deadline = performance.now() + LOCK_GUARD_WAIT_MS;
+    const deadline = waitMs > 0 ? performance.now() + waitMs : 0;
     for (;;) {
       // Without hard links the guard is created then written. A guard seen empty is never broken
       // (see lockGuardHolderGone), so that window cannot admit a second holder.
@@ -4938,7 +4991,7 @@ export class SessionStore {
       if (created === "created") break;
       if (created === "failed") return undefined;
       if (this.reclaimAbandonedLockGuard(path)) continue;
-      if (performance.now() >= deadline) return undefined;
+      if (waitMs <= 0 || performance.now() >= deadline) return undefined;
       sleepSync(1);
     }
     activeLockGuards.add(token);
@@ -5064,7 +5117,7 @@ export class SessionStore {
       const confirmed = this.confirmPublishedLock(id, owner);
       if (confirmed) {
         this.activeLocks.set(id, owner);
-        this.unverifiedLockReleases.delete(id);
+        this.clearUnverifiedLockRelease(id);
       }
       return confirmed;
     }
@@ -5086,7 +5139,7 @@ export class SessionStore {
     if (taken) {
       this.forgetLockedHistoryState(id);
       this.activeLocks.set(id, owner);
-      this.unverifiedLockReleases.delete(id);
+      this.clearUnverifiedLockRelease(id);
     }
     return taken === true;
   }
@@ -5123,10 +5176,10 @@ export class SessionStore {
       }) ?? false;
       if (refreshed) {
         this.activeLocks.set(id, owner);
-        this.unverifiedLockReleases.delete(id);
+        this.clearUnverifiedLockRelease(id);
       } else if (this.activeLocks.get(id) === owner && this.lockDefinitivelyLost(id, owner)) {
         this.activeLocks.delete(id);
-        this.unverifiedLockReleases.delete(id);
+        this.clearUnverifiedLockRelease(id);
         this.evictOverLimitCaches();
       }
       return refreshed;
@@ -5156,13 +5209,14 @@ export class SessionStore {
     if (this.activeLocks.get(id) === owner) {
       if (released || this.lockDefinitivelyLost(id, owner)) {
         this.activeLocks.delete(id);
-        this.unverifiedLockReleases.delete(id);
+        this.clearUnverifiedLockRelease(id);
       } else {
         this.unverifiedLockReleases.add(id);
+        this.unverifiedLockRetryAfter.delete(id);
       }
     }
     if (released) this.forgetLockedHistoryState(id);
-    this.evictOverLimitCaches();
+    this.withReconcilePass(0, () => this.evictOverLimitCaches());
   }
 
   /** Cross-process lease for a provider cwd or a cleanup operation. Unlike the turn lock, this is

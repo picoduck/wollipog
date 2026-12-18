@@ -1114,3 +1114,75 @@ test("each live client receives its own command permissions for one session chan
   hub.closeScopedUiClients();
   assert.equal(clients.admin.length, before.admin + 1, "an unchanged verdict is not resent");
 });
+
+test("ownership change refreshes admin command permissions for an unassigned session after 1,100 intervening upserts (CR-4.1)", (t) => {
+  const db = ControlPlaneDb.open(":memory:");
+  t.after(() => db.close());
+  const local = db.localIdentityContext();
+  db.registerRunner({
+    runnerId: "runner-1", hostname: "host", os: "linux", version: "1", agents: [],
+    workspaces: [{ id: "ws-1", name: "Repo", path: "/repo" }],
+  }, 1, 55);
+  db.createIdentityMember({ userId: "usr_owner", displayName: "Owner", organizationId: local.organizationId, role: "operator", now: 2 });
+  db.createIdentityMember({ userId: "usr_admin", displayName: "Admin", organizationId: local.organizationId, role: "admin", now: 2 });
+
+  // Target session is unassigned (projectId: null) and owned personally by usr_owner.
+  db.createSession({
+    id: "s_target_unassigned", runnerId: "runner-1", workspaceId: "ws-1", projectId: null, agentId: null,
+    title: "Unassigned Target", useWorktree: false, driver: "claude-code", config: {},
+    scope: { organizationId: local.organizationId, owner: { kind: "user", userId: "usr_owner" } }, now: 3,
+  });
+
+  const hub = new Hub(db);
+  const adminMessages: ControlPlaneToUi[] = [];
+  const adminPrincipal: HumanPrincipal = {
+    ...human("admin", "usr_admin"), organizationId: local.organizationId, organizationName: local.organizationName,
+  };
+  hub.addUiClient({ send: (data: string) => adminMessages.push(JSON.parse(data) as ControlPlaneToUi) }, {
+    deviceId: null, principal: adminPrincipal, close: () => {},
+  });
+
+  const initialSnapshot = adminMessages[0];
+  assert.equal(initialSnapshot?.type, "snapshot");
+  if (initialSnapshot?.type === "snapshot") {
+    assert.deepEqual(
+      initialSnapshot.sessions.find((s) => s.id === "s_target_unassigned")?.commandPermissions,
+      NON_OWNER,
+    );
+  }
+
+  // Push 1,100 distinct intervening session upserts past the per-client visibility & permissions caps.
+  const raw = db.raw();
+  const ins = raw.prepare(
+    "INSERT INTO sessions (id, runner_id, workspace_id, project_id, agent_id, title, use_worktree, driver, status, archived, created_at, updated_at) VALUES (?, 'runner-1', 'ws-1', NULL, NULL, ?, 0, 'claude-code', 'idle', 0, ?, ?)",
+  );
+  const own = raw.prepare(
+    "INSERT INTO session_ownership (session_id, organization_id, owner_kind, owner_id, created_at, updated_at) VALUES (?, ?, 'organization', ?, ?, ?)",
+  );
+  raw.exec("BEGIN");
+  for (let i = 0; i < 1_100; i++) {
+    const id = `s_inter_${String(i).padStart(4, "0")}`;
+    ins.run(id, `Intervening ${i}`, 10 + i, 10 + i);
+    own.run(id, local.organizationId, local.organizationId, 10 + i, 10 + i);
+  }
+  raw.exec("COMMIT");
+  for (let i = 0; i < 1_100; i++) {
+    hub.sessionChangedById(`s_inter_${String(i).padStart(4, "0")}`, false);
+  }
+
+  // Transfer unassigned target session from personal to organization ownership; admin stays connected.
+  adminMessages.length = 0;
+  assert.equal(db.setResourceScope({
+    resource: "session", resourceId: "s_target_unassigned", now: 5_000,
+    scope: { organizationId: local.organizationId, owner: { kind: "organization", organizationId: local.organizationId } },
+  }), true);
+  hub.closeScopedUiClients();
+  hub.synchronizeProjectSessionState();
+
+  const updated = [...adminMessages].reverse().find(
+    (m): m is Extract<ControlPlaneToUi, { type: "session_upsert" }> =>
+      m.type === "session_upsert" && m.session.id === "s_target_unassigned",
+  );
+  assert.ok(updated, "admin socket immediately received refreshed session_upsert for unassigned target");
+  assert.deepEqual(updated.session.commandPermissions, ALL_ALLOWED);
+});

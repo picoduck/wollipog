@@ -528,6 +528,64 @@ test("SessionStore unpins cold sessions after transient releaseLock EIO once I/O
   storeB.releaseLock("s2", "runner-b");
 });
 
+test("SessionStore bounds lock-guard retry work per eviction and maintenance pass when guards stay busy (CR-4.3)", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "wollipog-store-guard-budget-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  const store = new SessionStore(root, undefined, undefined, false, { meta: 2 });
+  const failedIds = ["s0", "s1", "s2", "s3", "s4"];
+  for (const id of [...failedIds, "s5", "s6"]) {
+    store.create(makeMeta(id, { status: "stopped" }));
+  }
+  for (const id of failedIds) {
+    assert.equal(store.acquireLock(id, "runner-a"), true);
+    store.readMeta(id);
+  }
+
+  // Install live foreign guards on all 5 failed-release sessions so releaseLock fails and guards stay busy.
+  for (const id of failedIds) {
+    writeFileSync(
+      join(root, id, "lock.guard"),
+      JSON.stringify({ pid: process.pid, start: "foreign", token: `live-${id}` }),
+    );
+    store.releaseLock(id, "runner-a");
+  }
+  assert.equal(store.cacheStats().pinnedSessions, 5);
+
+  let guardAttempts = 0;
+  let nonBlockingGuardAttempts = 0;
+  const internals = store as unknown as {
+    withLockGuard<T>(id: string, section: () => T, waitMs?: number): T | undefined;
+  };
+  const origWithLockGuard = internals.withLockGuard.bind(store);
+  internals.withLockGuard = ((id: string, section: () => unknown, waitMs?: number) => {
+    guardAttempts += 1;
+    if (waitMs === 0) nonBlockingGuardAttempts += 1;
+    return origWithLockGuard(id, section, waitMs);
+  }) as typeof internals.withLockGuard;
+
+  // One over-limit cold read must make at most 1 non-blocking guard attempt and return promptly.
+  const t0 = performance.now();
+  store.readMeta("s5");
+  const elapsedMs = performance.now() - t0;
+  assert.ok(guardAttempts <= 1, `expected <= 1 guard attempt on over-limit read, got ${guardAttempts}`);
+  assert.equal(nonBlockingGuardAttempts, guardAttempts, "eviction retry uses non-blocking guard");
+  assert.ok(elapsedMs < 20, `expected non-blocking guard check (< 20ms), took ${elapsedMs.toFixed(1)}ms`);
+  assert.equal(store.cacheStats().pinnedSessions, 5, "all busy-guard sessions remain pinned");
+
+  // One maintenance pass with limit=2 must cap failed-release guard retries to <= 2 across the prepass + inventory scan.
+  guardAttempts = 0;
+  nonBlockingGuardAttempts = 0;
+  await store.maintainHistories("runner-maint", 2);
+  assert.ok(
+    nonBlockingGuardAttempts <= 2,
+    `expected <= 2 failed-release guard retries in maintainHistories(limit=2), got ${nonBlockingGuardAttempts}`,
+  );
+  assert.equal(store.cacheStats().pinnedSessions, 5, "affected entries remain pinned while guards are busy");
+
+  for (const id of failedIds) rmSync(join(root, id, "lock.guard"), { force: true });
+});
+
 test("5,000-session runner process-level forced-GC retained-byte reduction and sustained RSS envelope (CR-1.6, CR-2.6, CR-3.4)", (t) => {
   const dir = dirname(fileURLToPath(import.meta.url));
   const root = mkdtempSync(join(tmpdir(), "wollipog-runner-gc-5k-"));
