@@ -223,6 +223,12 @@ export const UI_CONNECTION_RATE_WINDOW_MS = 10_000;
 export const MAX_UI_BACKGROUND_OBSERVATIONS_PER_CONNECTION = 1_024;
 export const MAX_UI_BACKGROUND_OBSERVATIONS_PER_WINDOW = 128;
 export const UI_BACKGROUND_OBSERVATION_RATE_WINDOW_MS = 10_000;
+/** Upper bounds for Hub's per-session tracking maps and per-UI-client tracking sets (#5224). */
+export const MAX_SESSION_PROJECT_STATE_ENTRIES = 1_024;
+export const MAX_UI_VISIBLE_SESSION_IDS = 4_096;
+export const MAX_UI_SENT_COMMAND_PERMISSIONS = 2_048;
+export const MAX_UI_HIDDEN_REMINDER_SESSION_IDS = 4_096;
+export const MAX_UI_SUBSCRIBED_SESSION_IDS = 4_096;
 export const INDEFINITE_SESSION_REMINDER_UI_PROTOCOL = 174;
 /** The refusal a client older than that protocol receives when it reads a Someday reminder. The
  * versions travel beside it as `requiredClientProtocolVersion` and `clientProtocolVersion` (#3254). */
@@ -371,6 +377,12 @@ export interface HubOptions {
   maxUiClientsPerAdmissionKey?: number;
   maxUiConnectionStartsPerWindow?: number;
   maxUiConnectionStartsGlobalPerWindow?: number;
+  /** Per-session and per-UI-client tracking bounds; configurable for deterministic LRU tests. */
+  maxSessionProjectStateEntries?: number;
+  maxUiVisibleSessionIds?: number;
+  maxUiSentCommandPermissions?: number;
+  maxUiHiddenReminderSessionIds?: number;
+  maxUiSubscribedSessionIds?: number;
 }
 
 export type UiSubscriptionApplyResult =
@@ -512,10 +524,16 @@ export class Hub {
     held: boolean;
     activeTurnId?: string;
   }>();
-  /** O(1) projection of the only Session fields that affect Project/Location counts or membership. */
+  /** O(1) bounded LRU projection of the Session fields that affect Project/Location counts or
+   * membership (#5224). Archived sessions are never preloaded and evict before unarchived ones. */
   private readonly sessionProjectState = new Map<string, string>();
-  /** O(1) projection of whether each Session currently occupies a live slot in its parent. */
-  private readonly sessionParentCapacityState = new Map<string, boolean>();
+  /** Live non-archived, non-terminal sessions currently occupying a parent capacity slot (#5224). */
+  private readonly sessionParentCapacityState = new Set<string>();
+  private readonly maxSessionProjectStateEntries: number;
+  private readonly maxUiVisibleSessionIds: number;
+  private readonly maxUiSentCommandPermissions: number;
+  private readonly maxUiHiddenReminderSessionIds: number;
+  private readonly maxUiSubscribedSessionIds: number;
   /** Streaming upsert pacing per session, oldest send first so expired entries prune from the head. */
   private readonly sessionUpsertPacing = new Map<string, SessionUpsertPacing>();
 
@@ -538,17 +556,112 @@ export class Hub {
       1,
       Math.floor(options.maxUiConnectionStartsGlobalPerWindow ?? MAX_UI_CONNECTION_STARTS_GLOBAL_PER_WINDOW),
     );
+    this.maxSessionProjectStateEntries = Math.max(
+      1,
+      Math.floor(options.maxSessionProjectStateEntries ?? MAX_SESSION_PROJECT_STATE_ENTRIES),
+    );
+    this.maxUiVisibleSessionIds = Math.max(
+      1,
+      Math.floor(options.maxUiVisibleSessionIds ?? MAX_UI_VISIBLE_SESSION_IDS),
+    );
+    this.maxUiSentCommandPermissions = Math.max(
+      1,
+      Math.floor(options.maxUiSentCommandPermissions ?? MAX_UI_SENT_COMMAND_PERMISSIONS),
+    );
+    this.maxUiHiddenReminderSessionIds = Math.max(
+      1,
+      Math.floor(options.maxUiHiddenReminderSessionIds ?? MAX_UI_HIDDEN_REMINDER_SESSION_IDS),
+    );
+    this.maxUiSubscribedSessionIds = Math.max(
+      1,
+      Math.floor(options.maxUiSubscribedSessionIds ?? MAX_UI_SUBSCRIBED_SESSION_IDS),
+    );
     // A held-back background result is not blocked while its parent turn runs (#3073). The queue
     // overlay is the only record of that turn; a disconnect clears it (`clearRunnerQueues`).
     this.db.setLiveTurnSource?.((sessionId) => this.queuedBySession.get(sessionId)?.activeTurnId);
     try {
-      for (const session of this.db.listSessions({ includeArchived: true })) {
-        this.sessionProjectState.set(session.id, this.projectStateKey(session));
-        this.sessionParentCapacityState.set(session.id, this.occupiesParentCapacity(session));
+      const initialSessions = typeof this.db.listSessionHubStates === "function"
+        ? this.db.listSessionHubStates(false)
+        : this.db.listSessions({ includeArchived: false });
+      for (const session of initialSessions) {
+        if (session.archived) continue;
+        this.setSessionProjectState(session.id, this.projectStateKey(session));
+        if (this.occupiesParentCapacity(session)) this.sessionParentCapacityState.add(session.id);
       }
     } catch {
       // Narrow test doubles that exercise runner-only behavior intentionally omit session reads.
     }
+  }
+
+  private setSessionProjectState(sessionId: string, state: string): void {
+    this.sessionProjectState.delete(sessionId);
+    this.sessionProjectState.set(sessionId, state);
+    if (this.sessionProjectState.size <= this.maxSessionProjectStateEntries) return;
+    // Evict cold archived entries first before evicting unarchived entries.
+    for (const [candidateId, candidateState] of this.sessionProjectState) {
+      if (this.sessionProjectState.size <= this.maxSessionProjectStateEntries) return;
+      if (candidateState.split("\u0000", 2)[1] !== "1") continue;
+      this.sessionProjectState.delete(candidateId);
+    }
+    while (this.sessionProjectState.size > this.maxSessionProjectStateEntries) {
+      const oldest = this.sessionProjectState.keys().next().value;
+      if (oldest === undefined) break;
+      this.sessionProjectState.delete(oldest);
+    }
+  }
+
+  private addBoundedSet(set: Set<string>, value: string, maxEntries: number): void {
+    set.delete(value);
+    set.add(value);
+    while (set.size > maxEntries) {
+      const oldest = set.values().next().value;
+      if (oldest === undefined) break;
+      set.delete(oldest);
+    }
+  }
+
+  private setBoundedMap<V>(map: Map<string, V>, key: string, value: V, maxEntries: number): void {
+    map.delete(key);
+    map.set(key, value);
+    while (map.size > maxEntries) {
+      const oldest = map.keys().next().value;
+      if (oldest === undefined) break;
+      map.delete(oldest);
+    }
+  }
+
+  /** Entry counts of bounded Hub state and per-client tracking sets (for diagnostics and tests). */
+  cacheStats(): {
+    sessionProjectState: number;
+    sessionParentCapacityState: number;
+    uiClients: number;
+    maxClientVisibleSessionIds: number;
+    maxClientSentCommandPermissions: number;
+    maxClientHiddenReminderSessionIds: number;
+    maxClientSubscribedSessionIds: number;
+  } {
+    let maxClientVisibleSessionIds = 0;
+    let maxClientSentCommandPermissions = 0;
+    let maxClientHiddenReminderSessionIds = 0;
+    let maxClientSubscribedSessionIds = 0;
+    for (const info of this.uiClients.values()) {
+      maxClientVisibleSessionIds = Math.max(maxClientVisibleSessionIds, info.visibleSessionIds?.size ?? 0);
+      maxClientSentCommandPermissions = Math.max(maxClientSentCommandPermissions, info.sentCommandPermissions?.size ?? 0);
+      maxClientHiddenReminderSessionIds = Math.max(
+        maxClientHiddenReminderSessionIds,
+        info.hiddenIndefiniteReminderSessionIds?.size ?? 0,
+      );
+      maxClientSubscribedSessionIds = Math.max(maxClientSubscribedSessionIds, info.subscribedSessionIds?.size ?? 0);
+    }
+    return {
+      sessionProjectState: this.sessionProjectState.size,
+      sessionParentCapacityState: this.sessionParentCapacityState.size,
+      uiClients: this.uiClients.size,
+      maxClientVisibleSessionIds,
+      maxClientSentCommandPermissions,
+      maxClientHiddenReminderSessionIds,
+      maxClientSubscribedSessionIds,
+    };
   }
 
   /* ----------------------------- Runners --------------------------------- */
@@ -682,7 +795,10 @@ export class Hub {
 
   syncArtifactUploads(userId?: string, runnerId?: string): void {
     const cache = new Map<string | undefined, ArtifactUploadPreference>();
-    for (const session of this.db.listSessions({ includeArchived: true })) {
+    const sessions = typeof this.db.listSessionRouting === "function"
+      ? this.db.listSessionRouting(runnerId)
+      : this.db.listSessions({ includeArchived: true });
+    for (const session of sessions) {
       if (runnerId && session.runnerId !== runnerId) continue;
       this.syncSessionArtifactUploads(session, userId, cache);
     }
@@ -715,7 +831,10 @@ export class Hub {
   /** After a user saves Agent Questions: their sessions keep their running block and take the new
    * preference at their next launch or resume. */
   syncAgentQuestions(userId: string): void {
-    for (const session of this.db.listSessions({ includeArchived: true })) this.syncSessionAgentQuestions(session, userId);
+    const sessions = typeof this.db.listSessionRouting === "function"
+      ? this.db.listSessionRouting()
+      : this.db.listSessions({ includeArchived: true });
+    for (const session of sessions) this.syncSessionAgentQuestions(session, userId);
   }
 
   sendToRunner(runnerId: string, msg: ControlPlaneToRunner): boolean {
@@ -1073,21 +1192,38 @@ export class Hub {
   private installUiSnapshot(client: Socket, info: UiClientInfo, snapshot: UiSnapshotMessage,
     frames: readonly string[], hiddenIds: Set<string>): void {
     info.visibleRunnerIds = new Set(snapshot.runners.map((runner) => runner.runnerId));
-    info.visibleSessionIds = new Set(snapshot.sessions.map((session) => session.id));
+    info.visibleSessionIds = new Set<string>();
+    for (const session of snapshot.sessions) {
+      this.addBoundedSet(info.visibleSessionIds, session.id, this.maxUiVisibleSessionIds);
+    }
     info.visibleProjectIds = new Set((snapshot.projects ?? []).map((project) => project.id));
-    info.hiddenIndefiniteReminderSessionIds = new Set(hiddenIds);
-    if (info.principal) info.sentCommandPermissions = new Map([
-      ...snapshot.sessions.map((session) => [session.id,permissionsKey(session)] as const),
-      ...(info.sentCommandPermissions ?? []),
-    ]);
-    for (const [changes,visible] of [
-      [info.snapshotVisibilityChanges?.sessions,info.visibleSessionIds],
-      [info.snapshotVisibilityChanges?.runners,info.visibleRunnerIds],
-      [info.snapshotVisibilityChanges?.projects,info.visibleProjectIds],
+    info.hiddenIndefiniteReminderSessionIds = new Set<string>();
+    for (const hiddenId of hiddenIds) {
+      this.addBoundedSet(info.hiddenIndefiniteReminderSessionIds, hiddenId, this.maxUiHiddenReminderSessionIds);
+    }
+    if (info.principal) {
+      const priorPermissions = info.sentCommandPermissions;
+      const nextPermissions = new Map<string, string>();
+      for (const session of snapshot.sessions) {
+        this.setBoundedMap(nextPermissions, session.id, permissionsKey(session), this.maxUiSentCommandPermissions);
+      }
+      for (const [id, key] of priorPermissions ?? []) {
+        this.setBoundedMap(nextPermissions, id, key, this.maxUiSentCommandPermissions);
+      }
+      info.sentCommandPermissions = nextPermissions;
+    }
+    for (const [changes, visible, limit] of [
+      [info.snapshotVisibilityChanges?.sessions, info.visibleSessionIds, this.maxUiVisibleSessionIds],
+      [info.snapshotVisibilityChanges?.runners, info.visibleRunnerIds, Number.POSITIVE_INFINITY],
+      [info.snapshotVisibilityChanges?.projects, info.visibleProjectIds, Number.POSITIVE_INFINITY],
     ] as const) {
-      for (const [id,present] of changes ?? []) {
-        if (present) visible.add(id);
-        else visible.delete(id);
+      for (const [id, present] of changes ?? []) {
+        if (present) {
+          if (Number.isFinite(limit)) this.addBoundedSet(visible, id, limit);
+          else visible.add(id);
+        } else {
+          visible.delete(id);
+        }
       }
     }
     for (const [id,present] of info.snapshotVisibilityChanges?.sessions ?? []) {
@@ -1121,7 +1257,9 @@ export class Hub {
     info.subscribedSessionIds?.clear();
     info.observedBackgroundDeliveryKeys?.clear();
     info.hiddenIndefiniteReminderSessionIds?.clear();
+    info.sentCommandPermissions?.clear();
     info.sentSessionUpserts?.clear();
+    info.sessionAccess = undefined;
   }
 
   /** Replace the high-volume live stream selection. Undefined means a pre-subscription dashboard
@@ -1144,7 +1282,10 @@ export class Hub {
 
     const acceptedSessionIds = [...new Set(info.principal
       ? sessionIds.filter((sessionId) => this.db.canAccessSession(info.principal!, sessionId))
-      : sessionIds)].filter((sessionId) => !info.hiddenIndefiniteReminderSessionIds?.has(sessionId)).sort();
+      : sessionIds)]
+      .filter((sessionId) => !info.hiddenIndefiniteReminderSessionIds?.has(sessionId))
+      .slice(0, this.maxUiSubscribedSessionIds)
+      .sort();
     info.subscribedSessionIds = new Set(acceptedSessionIds);
     info.lastSubscriptionRevision = revision;
     this.safeSend(client, {
@@ -1413,17 +1554,18 @@ export class Hub {
     for (const observer of this.sessionObservers) observer.changed(session.id);
     const previousState = this.sessionProjectState.get(session.id);
     const nextState = this.projectStateKey(session);
-    this.sessionProjectState.set(session.id, nextState);
-    const previousParentCapacityState = this.sessionParentCapacityState.get(session.id);
-    const nextParentCapacityState = this.occupiesParentCapacity(session);
-    this.sessionParentCapacityState.set(session.id, nextParentCapacityState);
+    this.setSessionProjectState(session.id, nextState);
+    const wasOccupyingParentCapacity = this.sessionParentCapacityState.has(session.id);
+    const nowOccupyingParentCapacity = this.occupiesParentCapacity(session);
+    if (nowOccupyingParentCapacity) this.sessionParentCapacityState.add(session.id);
+    else this.sessionParentCapacityState.delete(session.id);
     this.publishSessionUpsert(session);
     // A child's creation, restart, terminal state, or archive transition can change its parent's
     // live-capacity projection. Broadcast the direct parent only for those transitions and only
     // when a dashboard can receive it; the cache still advances while no dashboard is connected.
     if (
       session.parentSessionId &&
-      previousParentCapacityState !== nextParentCapacityState &&
+      wasOccupyingParentCapacity !== nowOccupyingParentCapacity &&
       this.uiClients.size > 0
     ) {
       const parent = this.db.getSession(session.parentSessionId);
@@ -1431,7 +1573,9 @@ export class Hub {
     }
     if (!refreshProject || previousState === nextState) return;
     const previousProjectId = previousState?.split("\u0000", 1)[0] || null;
-    if (previousProjectId !== session.projectId) this.syncSessionProjectMemory(session);
+    if ((previousState !== undefined || !session.archived) && previousProjectId !== session.projectId) {
+      this.syncSessionProjectMemory(session);
+    }
     if (previousProjectId && previousProjectId !== session.projectId) this.projectChangedById(previousProjectId);
     if (session.projectId) this.projectChangedById(session.projectId);
   }
@@ -1529,13 +1673,15 @@ export class Hub {
     }
   }
 
-  private projectStateKey(session: SessionView): string {
+  private projectStateKey(
+    session: Pick<SessionView, "projectId" | "archived" | "status" | "projectLocationId">,
+  ): string {
     const active = !session.archived && ["queued", "starting", "running", "input_required"].includes(session.status);
     return `${session.projectId ?? ""}\u0000${session.archived ? 1 : 0}\u0000${active ? 1 : 0}` +
       `\u0000${session.projectLocationId ?? ""}`;
   }
 
-  private occupiesParentCapacity(session: SessionView): boolean {
+  private occupiesParentCapacity(session: Pick<SessionView, "archived" | "status">): boolean {
     return !session.archived && !isTerminal(session.status);
   }
 
@@ -1582,7 +1728,11 @@ export class Hub {
     // Reconnect runs this before credential handshakes can be answered: read only this runner's
     // routing fields, never a full view of every retained session (#2601). Artifact metadata
     // shares the same pass instead of adding another inventory, and so does Agent Questions.
-    const sessions = runnerId ? this.db.runnerSessionInventory(runnerId) : this.db.listSessions({ includeArchived: true });
+    const sessions = runnerId
+      ? this.db.runnerSessionInventory(runnerId)
+      : typeof this.db.listSessionRouting === "function"
+        ? this.db.listSessionRouting()
+        : this.db.listSessions({ includeArchived: true });
     const caches = {
       artifactUploads: new Map<string | undefined, ArtifactUploadPreference>(),
       projectMemory: new Map<string, ProjectMemorySharing>(),
@@ -1677,15 +1827,34 @@ export class Hub {
    * the transport layer. The state map is updated even with no connected dashboards. */
   synchronizeProjectSessionState(): void {
     const liveSessionIds = new Set<string>();
-    for (const session of this.db.listSessions({ includeArchived: true })) {
-      liveSessionIds.add(session.id);
-      if (this.sessionProjectState.get(session.id) !== this.projectStateKey(session)) {
-        this.sessionChanged(session);
+    if (typeof this.db.listSessionHubStates === "function") {
+      for (const row of this.db.listSessionHubStates(true)) {
+        liveSessionIds.add(row.id);
+        const tracked = this.sessionProjectState.get(row.id);
+        const nextKey = this.projectStateKey(row);
+        if (tracked !== undefined ? tracked !== nextKey : !row.archived) {
+          const full = this.db.getSession(row.id);
+          if (full) this.sessionChanged(full);
+        }
+      }
+    } else {
+      for (const session of this.db.listSessions({ includeArchived: true })) {
+        liveSessionIds.add(session.id);
+        const tracked = this.sessionProjectState.get(session.id);
+        const nextKey = this.projectStateKey(session);
+        if (tracked !== undefined ? tracked !== nextKey : !session.archived) {
+          this.sessionChanged(session);
+        }
       }
     }
     for (const sessionId of this.sessionProjectState.keys()) {
       if (!liveSessionIds.has(sessionId)) {
         this.sessionProjectState.delete(sessionId);
+        this.sessionParentCapacityState.delete(sessionId);
+      }
+    }
+    for (const sessionId of this.sessionParentCapacityState) {
+      if (!liveSessionIds.has(sessionId)) {
         this.sessionParentCapacityState.delete(sessionId);
       }
     }
@@ -1748,7 +1917,7 @@ export class Hub {
     }
   }
 
-  sessionRemoved(sessionId: string, refreshProject = true): void {
+  sessionRemoved(sessionId: string, refreshProject = true, knownProjectId?: string | null): void {
     for (const observer of this.sessionObservers) observer.removed(sessionId);
     const previousState = this.sessionProjectState.get(sessionId);
     this.sessionProjectState.delete(sessionId);
@@ -1767,7 +1936,7 @@ export class Hub {
       return visible;
     });
     if (refreshProject) {
-      const previousProjectId = previousState?.split("\u0000", 1)[0] || null;
+      const previousProjectId = knownProjectId ?? (previousState?.split("\u0000", 1)[0] || null);
       if (previousProjectId) this.projectChangedById(previousProjectId);
     }
   }
@@ -1966,8 +2135,17 @@ export class Hub {
           const shared = projected === msg ? preparedUpserts.get(key) : undefined;
           const prepared = shared ?? prepareSessionUpsert({ ...projected, session }, reuseInventory);
           if (projected === msg && !shared) preparedUpserts.set(key, prepared);
-          if (info.principal !== undefined) (info.sentCommandPermissions ??= new Map()).set(session.id, permissions);
-          info.visibleSessionIds?.add(session.id);
+          if (info.principal !== undefined) {
+            this.setBoundedMap(
+              info.sentCommandPermissions ??= new Map(),
+              session.id,
+              permissions,
+              this.maxUiSentCommandPermissions,
+            );
+          }
+          if (info.visibleSessionIds) {
+            this.addBoundedSet(info.visibleSessionIds, session.id, this.maxUiVisibleSessionIds);
+          }
           info.snapshotVisibilityChanges?.sessions.set(session.id, true);
           this.sendSessionUpsertFrame(client, info, prepared);
           continue;
@@ -2017,7 +2195,7 @@ export class Hub {
       if (reminder.scheduleKind === "someday") {
         if (reminder.state === "pending") {
           const wasVisible = info.visibleSessionIds?.delete(reminder.sessionId) ?? false;
-          hidden.add(reminder.sessionId);
+          this.addBoundedSet(hidden, reminder.sessionId, this.maxUiHiddenReminderSessionIds);
           return wasVisible ? [{ type: "session_removed", sessionId: reminder.sessionId }] : [];
         }
         const wasHidden = hidden.delete(reminder.sessionId);

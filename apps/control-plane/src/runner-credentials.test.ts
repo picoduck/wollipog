@@ -185,6 +185,14 @@ test("legacy credential warnings are exact, value-free, and deduplicated per run
   assert.equal(markLegacyRunnerCredentialWarning(`wollipogr_${"a".repeat(43)}`, "runner-3", warned), false);
   assert.equal(markLegacyRunnerCredentialWarning("mamr_invalid", "runner-4", warned), false);
   assert.deepEqual([...warned], ["runner-1", "runner-2"]);
+
+  // LRU eviction when warned set reaches its cap.
+  const bounded = new Set<string>();
+  assert.equal(markLegacyRunnerCredentialWarning(legacyToken, "r-a", bounded, 2), true);
+  assert.equal(markLegacyRunnerCredentialWarning(legacyToken, "r-b", bounded, 2), true);
+  assert.equal(markLegacyRunnerCredentialWarning(legacyToken, "r-a", bounded, 2), false);
+  assert.equal(markLegacyRunnerCredentialWarning(legacyToken, "r-c", bounded, 2), true);
+  assert.deepEqual([...bounded], ["r-a", "r-c"]);
 });
 
 test("reissuing a same-runner credential immediately revokes the prior pending token", () => {

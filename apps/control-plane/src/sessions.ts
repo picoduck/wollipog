@@ -2529,6 +2529,10 @@ const PREPARED_MEDIA_CAPTURE = Symbol("private prepared media Session capture");
 type ExcludedRepositoryDetail = { sentence: string; unread: string | null; unreadOld?: string; unreadMissing?: string; entryBelow?: string };
 type PreparedMediaCapture = { identity: PreparedMediaIdentity; subject: PreparedMediaSubject; decision: WorkflowDecisionView; operatorValidation?: OperatorVideoValidationPurpose; command: Extract<DurableSessionCommand, { type: "start_session" }> | null };
 
+/** Upper bounds for SessionsService per-session and per-runner ephemeral bookkeeping maps (#5224). */
+export const MAX_SESSION_SERVICE_COLD_MAP_ENTRIES = 1_024;
+export const MAX_SESSION_SERVICE_SWEEP_CURSORS = 512;
+
 export class SessionsService {
   readonly mediaSessionPurposes: MediaSessionPurposes;
   private readonly preparedMediaCaptures = new WeakSet<PreparedMediaCapture>();
@@ -5843,10 +5847,11 @@ export class SessionsService {
         // terminal instead of reporting that a launch was accepted when no runner owns it.
         if (cleanupUndelivered) {
           this.db.deleteSession(id);
+          this.pruneSessionEphemeralState(id, "delete");
           // An undelivered review never ran: it settles, so it no longer holds its requester's one
           // active review, and stays on record.
           if (creationContext?.review) this.db.reviewSessions.abandon(id, "the review session could not be launched", Date.now(), false);
-          this.hub.sessionRemoved(id);
+          this.hub.sessionRemoved(id, true, session.projectId);
           if (session.parentSessionId) this.hub.sessionChangedById(session.parentSessionId);
           return fail("runner disconnected while launching the session", 409);
         }
@@ -7401,7 +7406,12 @@ export class SessionsService {
         if (this.db.campaignChildWaitsExpired(campaignSessionId, waitsCheckedAt, now)) {
           this.db.recordCampaignContinuationEvents(this.campaignChildReadyEvents(campaignSessionId, now));
         }
-        this.campaignChildWaitsCheckedAt.set(campaignSessionId, now);
+        this.setBoundedMap(
+          this.campaignChildWaitsCheckedAt,
+          campaignSessionId,
+          now,
+          MAX_SESSION_SERVICE_COLD_MAP_ENTRIES,
+        );
       }
       const latest = this.db.latestCampaignContinuation(campaignSessionId);
       if (latest) this.reconcileCampaignContinuationCommand(latest.commandId, now);
@@ -7604,10 +7614,17 @@ export class SessionsService {
   private maybeRepairCampaign(campaignId: string, now: number): void {
     if (this.campaignRepairsInFlight.has(campaignId)) return;
     if (now - (this.campaignRepairCheckedAt.get(campaignId) ?? -Infinity) < CAMPAIGN_REPAIR_CHECK_INTERVAL_MS) return;
-    this.campaignRepairCheckedAt.set(campaignId, now);
-    if (this.campaignRepairCheckedAt.size > 4_096) {
-      for (const [id, at] of this.campaignRepairCheckedAt) if (now - at > CAMPAIGN_REPAIR_CHECK_INTERVAL_MS) this.campaignRepairCheckedAt.delete(id);
+    if (this.campaignRepairCheckedAt.size >= MAX_SESSION_SERVICE_COLD_MAP_ENTRIES) {
+      for (const [id, at] of this.campaignRepairCheckedAt) {
+        if (now - at > CAMPAIGN_REPAIR_CHECK_INTERVAL_MS) this.campaignRepairCheckedAt.delete(id);
+      }
     }
+    this.setBoundedMap(
+      this.campaignRepairCheckedAt,
+      campaignId,
+      now,
+      MAX_SESSION_SERVICE_COLD_MAP_ENTRIES,
+    );
     // Starting the repair only claims it; nothing about it may hold up the rest of this tick.
     void this.repairCampaign(campaignId, now);
   }
@@ -9034,7 +9051,10 @@ export class SessionsService {
           !new PreparedMediaReservationRelease(this.db.raw(), this.db.campaignBudgets).cancelLocallyUnsent(session.id)) return session;
       } catch { return session; }
       this.revokeUnconsumedWorkflowDecisionsForSession(session.id, "session-stopped");
-      if (archiveAfterStop) this.db.setSessionArchived(session.id, true, now);
+      if (archiveAfterStop) {
+        this.db.setSessionArchived(session.id, true, now);
+        this.pruneSessionEphemeralState(session.id, "archive");
+      }
       const stopped = this.db.getSession(session.id)!;
       this.hub.sessionChanged(stopped, refreshProject);
       return stopped;
@@ -9130,6 +9150,7 @@ export class SessionsService {
     this.revokeUnconsumedWorkflowDecisionsForSession(sessionId, "session-stopped");
     const projectId = this.db.getSession(sessionId)?.projectId;
     const settled = this.db.settleSessionStopIntent(sessionId, now, confirmation);
+    if (settled.archived) this.pruneSessionEphemeralState(sessionId, "archive");
     this.hub.sessionChangedById(sessionId);
     if (settled.archived && projectId) this.hub.projectChangedById(projectId);
     if (settled.archived) this.queueCampaignWorktreeRetirement(sessionId);
@@ -19917,7 +19938,12 @@ export class SessionsService {
   maintainImageReviewerRetirement(now: number, runnerId?: string): void {
     const key = runnerId ?? "*";
     const reviews = this.db.delegatedImageReviews.unsettled(runnerId, this.imageReviewerSweepCursors.get(key));
-    this.imageReviewerSweepCursors.set(key, reviews.length === 64 ? reviews.at(-1)!.reviewId : "");
+    this.setBoundedMap(
+      this.imageReviewerSweepCursors,
+      key,
+      reviews.length === 64 ? reviews.at(-1)!.reviewId : "",
+      MAX_SESSION_SERVICE_SWEEP_CURSORS,
+    );
     for (const review of reviews) {
       const current = this.settleDelegatedImageReview(review, now);
       if (current.state !== "consumed" && current.state !== "ended") continue;
@@ -22379,6 +22405,61 @@ export class SessionsService {
     return ok(updated);
   }
 
+  private setBoundedMap<V>(map: Map<string, V>, key: string, value: V, maxEntries: number): void {
+    map.delete(key);
+    map.set(key, value);
+    while (map.size > maxEntries) {
+      const oldest = map.keys().next().value;
+      if (oldest === undefined) break;
+      map.delete(oldest);
+    }
+  }
+
+  /** Drop cold per-session ephemeral bookkeeping when a session is archived, deleted, or
+   * disconnected (#5224). Active in-flight title generations keep their own controller/epoch until
+   * settled or explicitly cancelled on delete. */
+  private pruneSessionEphemeralState(sessionId: string, mode: "archive" | "delete" | "disconnect"): void {
+    this.automaticQuestions.delete(sessionId);
+    this.estimateInterruptedTurns.delete(sessionId);
+    if (mode === "archive" || mode === "delete") {
+      this.campaignChildWaitsCheckedAt.delete(sessionId);
+      this.campaignRepairCheckedAt.delete(sessionId);
+      if (!this.titleGenerationControllers.has(sessionId)) {
+        this.titleGenerationEpochs.delete(sessionId);
+        this.titleGenerationOwnership.delete(sessionId);
+      }
+    }
+    if (mode === "delete") {
+      this.refusedWorktreeRecheckedAt.delete(sessionId);
+      this.archiveWorktreeRetries.delete(sessionId);
+      this.registrationNotificationViews.delete(sessionId);
+      this.registrationNotifiedHumanTokens.delete(sessionId);
+    }
+  }
+
+  /** Entry counts of bounded per-session/per-runner ephemeral maps (for diagnostics and tests). */
+  ephemeralCacheStats(): {
+    automaticQuestions: number;
+    estimateInterruptedTurns: number;
+    campaignChildWaitsCheckedAt: number;
+    campaignRepairCheckedAt: number;
+    refusedWorktreeRecheckedAt: number;
+    refusedWorktreeSweep: number;
+    imageReviewerSweepCursors: number;
+    titleGenerationEpochs: number;
+  } {
+    return {
+      automaticQuestions: this.automaticQuestions.size,
+      estimateInterruptedTurns: this.estimateInterruptedTurns.size,
+      campaignChildWaitsCheckedAt: this.campaignChildWaitsCheckedAt.size,
+      campaignRepairCheckedAt: this.campaignRepairCheckedAt.size,
+      refusedWorktreeRecheckedAt: this.refusedWorktreeRecheckedAt.size,
+      refusedWorktreeSweep: this.refusedWorktreeSweep.size,
+      imageReviewerSweepCursors: this.imageReviewerSweepCursors.size,
+      titleGenerationEpochs: this.titleGenerationEpochs.size,
+    };
+  }
+
   private cancelTitleGeneration(sessionId: string): void {
     this.titleGenerationControllers.get(sessionId)?.abort();
     this.titleGenerationControllers.delete(sessionId);
@@ -22681,6 +22762,8 @@ export class SessionsService {
     }
     if (!archived) {
       this.db.cancelSessionArchiveAfterStop(sessionId);
+      this.refusedWorktreeRecheckedAt.delete(sessionId);
+      this.archiveWorktreeRetries.delete(sessionId);
       if (session.archived) this.db.setSessionArchived(sessionId, false, now);
       const restored = this.db.getSession(sessionId)!;
       this.hub.sessionChanged(restored, refreshProject);
@@ -22727,6 +22810,7 @@ export class SessionsService {
     // provisionally stopped can answer nothing and is owed no resume from here on (#1759).
     this.revokeUnconsumedWorkflowDecisionsForSession(sessionId, "session-archived");
     this.db.setSessionArchived(sessionId, true, now);
+    this.pruneSessionEphemeralState(sessionId, "archive");
     this.archiveSessionDependents(sessionId, now, refreshProject);
     const updated = this.db.getSession(sessionId)!;
     this.hub.sessionChanged(updated, refreshProject);
@@ -22760,7 +22844,12 @@ export class SessionsService {
     const previous = this.refusedWorktreeSweep.get(key);
     if (previous && now - previous.at < 30_000) return;
     const children = this.db.archivedChildrenWithRefusedWorktrees(previous?.after ?? "", runnerId);
-    this.refusedWorktreeSweep.set(key, { at: now, after: children.length === 64 ? children.at(-1)! : "" });
+    this.setBoundedMap(
+      this.refusedWorktreeSweep,
+      key,
+      { at: now, after: children.length === 64 ? children.at(-1)! : "" },
+      MAX_SESSION_SERVICE_SWEEP_CURSORS,
+    );
     const rootPolicies = new Map<string, OrchestratorCampaignPolicy | null>();
     for (const childId of children) this.queueCampaignWorktreeRetirement(childId, false, now, rootPolicies);
   }
@@ -22791,7 +22880,19 @@ export class SessionsService {
       item.status === "refused" ? reconcileRefused
         : discard && (item.status === "pending" || (retryDeferred && item.status === "deferred")));
     if (!pending.length) return;
-    if (pending.some(item => item.status === "refused")) this.refusedWorktreeRecheckedAt.set(sessionId, recheckAt);
+    if (pending.some(item => item.status === "refused")) {
+      if (this.refusedWorktreeRecheckedAt.size >= MAX_SESSION_SERVICE_COLD_MAP_ENTRIES) {
+        for (const [id, at] of this.refusedWorktreeRecheckedAt) {
+          if (recheckAt - at >= 30_000) this.refusedWorktreeRecheckedAt.delete(id);
+        }
+      }
+      this.setBoundedMap(
+        this.refusedWorktreeRecheckedAt,
+        sessionId,
+        recheckAt,
+        MAX_SESSION_SERVICE_COLD_MAP_ENTRIES,
+      );
+    }
     this.archiveWorktreeRetirements.add(sessionId);
     void (async () => {
       let retry = false;
@@ -23069,7 +23170,8 @@ export class SessionsService {
       this.hub.sendToRunner(session.runnerId, { type: "delete_session", sessionId: session.id });
     }
     this.db.deleteSession(session.id);
-    this.hub.sessionRemoved(session.id);
+    this.pruneSessionEphemeralState(session.id, "delete");
+    this.hub.sessionRemoved(session.id, true, session.projectId);
     this.publishCampaignAttentionTransition(campaignBefore);
     if (session.parentSessionId && session.parentSessionId !== campaignBefore?.id) {
       this.hub.sessionChangedById(session.parentSessionId);
@@ -24032,7 +24134,12 @@ export class SessionsService {
       // the runner's next queue report names the turn, and the unanswered card stops it then.
       const turnId = this.hub.activeTurnIdForSession(session.id);
       if (!turnId || this.estimateInterruptedTurns.get(session.id) === turnId) return;
-      this.estimateInterruptedTurns.set(session.id, turnId);
+      this.setBoundedMap(
+        this.estimateInterruptedTurns,
+        session.id,
+        turnId,
+        MAX_SESSION_SERVICE_COLD_MAP_ENTRIES,
+      );
       // An interruption that did not take effect is retried at the runner's next report of the
       // same turn, such as after a reconnect; an already-requested one did take effect.
       const retry = (reason: string) => {
@@ -24974,11 +25081,16 @@ export class SessionsService {
   /** A runner went offline — interrupt its still-active sessions. */
   failRunnerSessions(runnerId: string): void {
     const now = Date.now();
-    for (const s of this.db.listSessions({ includeArchived: true })) {
+    const candidates: SessionView[] = typeof this.db.listNonTerminalRunnerSessionIds === "function"
+      ? this.db.listNonTerminalRunnerSessionIds(runnerId)
+        .map((id) => this.db.getSession(id))
+        .filter((s): s is SessionView => s !== null)
+      : this.db.listSessions({ includeArchived: true });
+    for (const s of candidates) {
       if (this.dedicatedMediaLifecycle(s)) continue;
       if (s.runnerId === runnerId && !isTerminal(s.status)) {
         const campaignBefore = this.campaignAttentionController(s);
-        this.automaticQuestions.delete(s.id);
+        this.pruneSessionEphemeralState(s.id, "disconnect");
         this.abortPolicyHookApprovals(s, now, "runner-disconnected");
         // A disconnect stop is provisional — reconnect hydration can restore this exact run, and
         // an armed delivery-settlement marker must survive to suppress its trailing Ready.

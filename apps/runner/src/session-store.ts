@@ -37,7 +37,7 @@ import {
 } from "node:fs";
 import { open, rename, opendir, unlink, type FileHandle } from "node:fs/promises";
 import { homedir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { setImmediate as yieldToEventLoop } from "node:timers/promises";
 import { TextDecoder } from "node:util";
@@ -894,6 +894,52 @@ const HISTORY_LAYOUT_REVALIDATE_MS = META_FLUSH_MS;
  * kept rare: at 30 events/s a 5 s bound put full reads on 1.4% of appends, which is the p99 tail. */
 const HISTORY_LAYOUT_FULL_REVALIDATE_MS = 30_000;
 
+/** Documented upper bounds for SessionStore's read-through in-memory caches (#5224).
+ * Active/locked sessions and sessions with pending or in-flight flushes remain pinned and are
+ * never evicted; cold stopped/archived entries evict LRU once a cache exceeds its cap. */
+export const SESSION_META_CACHE_MAX_ENTRIES = 512;
+export const HISTORY_CHECKPOINT_CACHE_MAX_ENTRIES = 256;
+export const HISTORY_INDEX_INFO_CACHE_MAX_ENTRIES = 256;
+export const HISTORY_BOUNDARY_CACHE_MAX_ENTRIES = 256;
+export const EVENT_PROJECTION_INDEX_CACHE_MAX_ENTRIES = 128;
+export const VERIFIED_HISTORY_SEGMENTS_MAX_ENTRIES = 1_024;
+export const HISTORY_LAYOUT_CACHE_MAX_ENTRIES = 256;
+export const HISTORY_INDEX_FILES_CACHE_MAX_ENTRIES = 512;
+
+export interface SessionStoreCacheLimits {
+  meta: number;
+  checkpoint: number;
+  historyIndexInfo: number;
+  historyBoundary: number;
+  eventProjectionIndex: number;
+  verifiedHistorySegments: number;
+  historyLayout: number;
+  historyIndexFiles: number;
+}
+
+export const DEFAULT_SESSION_STORE_CACHE_LIMITS: SessionStoreCacheLimits = {
+  meta: SESSION_META_CACHE_MAX_ENTRIES,
+  checkpoint: HISTORY_CHECKPOINT_CACHE_MAX_ENTRIES,
+  historyIndexInfo: HISTORY_INDEX_INFO_CACHE_MAX_ENTRIES,
+  historyBoundary: HISTORY_BOUNDARY_CACHE_MAX_ENTRIES,
+  eventProjectionIndex: EVENT_PROJECTION_INDEX_CACHE_MAX_ENTRIES,
+  verifiedHistorySegments: VERIFIED_HISTORY_SEGMENTS_MAX_ENTRIES,
+  historyLayout: HISTORY_LAYOUT_CACHE_MAX_ENTRIES,
+  historyIndexFiles: HISTORY_INDEX_FILES_CACHE_MAX_ENTRIES,
+};
+
+export interface SessionStoreCacheStats {
+  meta: number;
+  checkpoint: number;
+  historyIndexInfo: number;
+  historyBoundary: number;
+  eventProjectionIndex: number;
+  verifiedHistorySegments: number;
+  historyLayout: number;
+  historyIndexFiles: number;
+  pinnedSessions: number;
+}
+
 export class SessionStore {
   /**
    * In-memory meta caching. The on-disk store is SHARED across runner processes on the box,
@@ -977,6 +1023,12 @@ export class SessionStore {
    * so orphan collection must leave them alone even with a zero grace period. */
   private readonly compactionsInFlight = new Set<string>();
   private readonly historyIndexFiles = new Map<string, { manifestKey: string; file: string }>();
+  /** Writer locks currently held by this store instance, keyed by sessionId -> owner. Used to pin
+   * active sessions against cold-cache LRU eviction without extra filesystem stat calls. */
+  private readonly activeLocks = new Map<string, string>();
+  /** Sessions currently running an async history-trim copy pass in this store instance. */
+  private readonly historyTrimSessions = new Set<string>();
+  private readonly cacheLimits: SessionStoreCacheLimits;
   constructor(
     private readonly root: string = join(homedir(), ".agent-manager", "sessions"),
     private readonly historyScanObserver?: (startOffset: number, endOffset: number) => void,
@@ -984,6 +1036,7 @@ export class SessionStore {
     /** Only the runner, which holds the data-directory lease, passes true: it is then the one process
      * that may remove an abandoned writer-lock guard (see acquireLock). Every other store fails closed. */
     private readonly breakAbandonedLockGuards = false,
+    cacheLimits?: Partial<SessionStoreCacheLimits>,
   ) {
     const policyValues = [
       historyCompactionPolicy.triggerActiveBytes,
@@ -998,8 +1051,225 @@ export class SessionStore {
       historyCompactionPolicy.retainActiveEvents < 1 ||
       historyCompactionPolicy.maxSegmentBytes < 1
     ) throw new Error("invalid session history compaction policy");
+    this.cacheLimits = { ...DEFAULT_SESSION_STORE_CACHE_LIMITS, ...cacheLimits };
+    for (const limit of Object.values(this.cacheLimits)) {
+      if (!Number.isSafeInteger(limit) || limit < 1) {
+        throw new Error("invalid session store cache limits");
+      }
+    }
     mkdirSync(this.root, { recursive: true });
     mkdirSync(this.deletedRoot(), { recursive: true });
+  }
+
+  /** Sessions with pending or in-flight flushes, unsynced event appends, active writer locks,
+   * or an active trim job are pinned and never evicted from in-memory caches (#5224). */
+  private isPinnedSession(id: string): boolean {
+    return (
+      this.pending.has(id) ||
+      this.flushTimers.has(id) ||
+      this.backgroundFlushes.has(id) ||
+      this.backgroundFlushQueue.has(id) ||
+      this.dirtyEventLogGen.has(id) ||
+      this.activeLocks.has(id) ||
+      this.historyTrimSessions.has(id)
+    );
+  }
+
+  private sessionIdFromSegmentPath(segmentPath: string): string {
+    return basename(dirname(segmentPath));
+  }
+
+  private isSoftPreferredMeta(meta: SessionMeta): boolean {
+    if (!meta.status || meta.status === "stopped") return false;
+    if (meta.status !== "completed" && meta.status !== "failed") return true;
+    if (meta.orphanedWork || meta.backgroundWorkState !== undefined) return true;
+    if (meta.pendingBackgroundTaskIds && meta.pendingBackgroundTaskIds.length > 0) return true;
+    if (meta.backgroundJobs?.some((job) =>
+      job.continuationQueuedAt && !job.continuationSubmittedAt &&
+      !job.assistantResultPersistedAt && !job.continuationRetryExhaustedAt &&
+      job.continuationLaunchHeldAt === undefined,
+    )) return true;
+    return meta.driver === "claude-code" && Boolean(meta.agentSessionId);
+  }
+
+  private lruGet<V>(map: Map<string, V>, key: string): V | undefined {
+    const value = map.get(key);
+    if (value === undefined) return undefined;
+    map.delete(key);
+    map.set(key, value);
+    return value;
+  }
+
+  private evictLru<V>(
+    map: Map<string, V>,
+    maxEntries: number,
+    isPinned: (entryKey: string) => boolean,
+    isSoftPreferred?: (entryKey: string, entryValue: V) => boolean,
+  ): void {
+    if (map.size <= maxEntries) return;
+    for (const [entryKey, entryValue] of map) {
+      if (map.size <= maxEntries) return;
+      if (isPinned(entryKey)) continue;
+      if (isSoftPreferred?.(entryKey, entryValue)) continue;
+      map.delete(entryKey);
+    }
+    if (map.size <= maxEntries || !isSoftPreferred) return;
+    for (const entryKey of map.keys()) {
+      if (map.size <= maxEntries) return;
+      if (isPinned(entryKey)) continue;
+      map.delete(entryKey);
+    }
+  }
+
+  private lruSet<V>(
+    map: Map<string, V>,
+    key: string,
+    value: V,
+    maxEntries: number,
+    isPinned: (entryKey: string) => boolean,
+    isSoftPreferred?: (entryKey: string, entryValue: V) => boolean,
+  ): void {
+    map.delete(key);
+    map.set(key, value);
+    this.evictLru(map, maxEntries, isPinned, isSoftPreferred);
+  }
+
+  private setMetaCache(id: string, entry: { meta: SessionMeta; key: string }): void {
+    this.lruSet(
+      this.cache,
+      id,
+      entry,
+      this.cacheLimits.meta,
+      (sessionId) => this.isPinnedSession(sessionId),
+      (_sessionId, cached) => this.isSoftPreferredMeta(cached.meta),
+    );
+  }
+
+  private setCheckpointCache(id: string, entry: { epoch: number; last: HistoryCheckpoint | null }): void {
+    this.lruSet(this.checkpointCache, id, entry, this.cacheLimits.checkpoint, (sessionId) => this.isPinnedSession(sessionId));
+  }
+
+  private setHistoryIndexInfoCache(id: string, entry: { epoch: number; indexKey: string; info: HistoryIndexInfo }): void {
+    this.lruSet(this.historyIndexInfoCache, id, entry, this.cacheLimits.historyIndexInfo, (sessionId) => this.isPinnedSession(sessionId));
+  }
+
+  private setHistoryBoundaryCache(id: string, entry: { epoch: number; throughSeq: number; completeBytes: number }): void {
+    this.lruSet(this.historyBoundaryCache, id, entry, this.cacheLimits.historyBoundary, (sessionId) => this.isPinnedSession(sessionId));
+  }
+
+  private setEventProjectionIndex(id: string, index: SessionEventProjectionIndex): void {
+    this.lruSet(this.eventProjectionIndexes, id, index, this.cacheLimits.eventProjectionIndex, (sessionId) => this.isPinnedSession(sessionId));
+  }
+
+  private setVerifiedHistorySegment(segmentPath: string, key: string): void {
+    this.lruSet(
+      this.verifiedHistorySegments,
+      segmentPath,
+      key,
+      this.cacheLimits.verifiedHistorySegments,
+      (path) => this.isPinnedSession(this.sessionIdFromSegmentPath(path)),
+    );
+  }
+
+  private setHistoryLayoutCache(
+    id: string,
+    entry: { epoch: number; manifestKey: string | null; layout: HistoryLayout; validatedAt: number; fullyValidatedAt: number },
+  ): void {
+    this.lruSet(this.historyLayoutCache, id, entry, this.cacheLimits.historyLayout, (sessionId) => this.isPinnedSession(sessionId));
+  }
+
+  private setHistoryIndexFile(id: string, entry: { manifestKey: string; file: string }): void {
+    this.lruSet(this.historyIndexFiles, id, entry, this.cacheLimits.historyIndexFiles, (sessionId) => this.isPinnedSession(sessionId));
+  }
+
+  private evictOverLimitCaches(): void {
+    if (this.cache.size > this.cacheLimits.meta) {
+      this.evictLru(
+        this.cache,
+        this.cacheLimits.meta,
+        (sessionId) => this.isPinnedSession(sessionId),
+        (_sessionId, cached) => this.isSoftPreferredMeta(cached.meta),
+      );
+    }
+    if (this.checkpointCache.size > this.cacheLimits.checkpoint) {
+      this.evictLru(this.checkpointCache, this.cacheLimits.checkpoint, (sessionId) => this.isPinnedSession(sessionId));
+    }
+    if (this.historyIndexInfoCache.size > this.cacheLimits.historyIndexInfo) {
+      this.evictLru(this.historyIndexInfoCache, this.cacheLimits.historyIndexInfo, (sessionId) => this.isPinnedSession(sessionId));
+    }
+    if (this.historyBoundaryCache.size > this.cacheLimits.historyBoundary) {
+      this.evictLru(this.historyBoundaryCache, this.cacheLimits.historyBoundary, (sessionId) => this.isPinnedSession(sessionId));
+    }
+    if (this.eventProjectionIndexes.size > this.cacheLimits.eventProjectionIndex) {
+      this.evictLru(this.eventProjectionIndexes, this.cacheLimits.eventProjectionIndex, (sessionId) => this.isPinnedSession(sessionId));
+    }
+    if (this.verifiedHistorySegments.size > this.cacheLimits.verifiedHistorySegments) {
+      this.evictLru(
+        this.verifiedHistorySegments,
+        this.cacheLimits.verifiedHistorySegments,
+        (path) => this.isPinnedSession(this.sessionIdFromSegmentPath(path)),
+      );
+    }
+    if (this.historyLayoutCache.size > this.cacheLimits.historyLayout) {
+      this.evictLru(this.historyLayoutCache, this.cacheLimits.historyLayout, (sessionId) => this.isPinnedSession(sessionId));
+    }
+    if (this.historyIndexFiles.size > this.cacheLimits.historyIndexFiles) {
+      this.evictLru(this.historyIndexFiles, this.cacheLimits.historyIndexFiles, (sessionId) => this.isPinnedSession(sessionId));
+    }
+    if (this.seqReconciled.size > this.cacheLimits.meta) {
+      for (const sessionId of this.seqReconciled) {
+        if (this.seqReconciled.size <= this.cacheLimits.meta) break;
+        if (this.isPinnedSession(sessionId)) continue;
+        this.seqReconciled.delete(sessionId);
+      }
+    }
+  }
+
+  /** Drop read-through caches for a cold unpinned session. Never evicts locked or dirty sessions. */
+  evictColdSession(id: string): boolean {
+    if (this.isPinnedSession(id)) return false;
+    let evicted = false;
+    if (this.cache.delete(id)) evicted = true;
+    if (this.checkpointCache.delete(id)) evicted = true;
+    if (this.historyIndexInfoCache.delete(id)) evicted = true;
+    if (this.historyBoundaryCache.delete(id)) evicted = true;
+    if (this.eventProjectionIndexes.delete(id)) evicted = true;
+    if (this.historyLayoutCache.delete(id)) evicted = true;
+    if (this.historyIndexFiles.delete(id)) evicted = true;
+    if (this.seqReconciled.delete(id)) evicted = true;
+    const prefixSlash = `${this.dir(id)}/`;
+    const prefixBackslash = `${this.dir(id)}\\`;
+    for (const path of this.verifiedHistorySegments.keys()) {
+      if (path.startsWith(prefixSlash) || path.startsWith(prefixBackslash)) {
+        this.verifiedHistorySegments.delete(path);
+        evicted = true;
+      }
+    }
+    return evicted;
+  }
+
+  /** Current entry counts across all bounded SessionStore caches (for diagnostics and regression tests). */
+  cacheStats(): SessionStoreCacheStats {
+    const pinned = new Set<string>([
+      ...this.pending.keys(),
+      ...this.flushTimers.keys(),
+      ...this.backgroundFlushes.keys(),
+      ...this.backgroundFlushQueue,
+      ...this.dirtyEventLogGen.keys(),
+      ...this.activeLocks.keys(),
+      ...this.historyTrimSessions,
+    ]);
+    return {
+      meta: this.cache.size,
+      checkpoint: this.checkpointCache.size,
+      historyIndexInfo: this.historyIndexInfoCache.size,
+      historyBoundary: this.historyBoundaryCache.size,
+      eventProjectionIndex: this.eventProjectionIndexes.size,
+      verifiedHistorySegments: this.verifiedHistorySegments.size,
+      historyLayout: this.historyLayoutCache.size,
+      historyIndexFiles: this.historyIndexFiles.size,
+      pinnedSessions: pinned.size,
+    };
   }
 
   rootPath(): string { return this.root; }
@@ -1035,10 +1305,10 @@ export class SessionStore {
       this.historyIndexFiles.delete(id);
       return join(this.dir(id), "events.idx");
     }
-    const cached = this.historyIndexFiles.get(id);
+    const cached = this.lruGet(this.historyIndexFiles, id);
     if (cached?.manifestKey === manifestKey) return join(this.dir(id), cached.file);
     const file = this.readHistoryManifest(id)?.indexFile ?? "events.idx";
-    if (this.historyManifestKey(id) === manifestKey) this.historyIndexFiles.set(id, { manifestKey, file });
+    if (this.historyManifestKey(id) === manifestKey) this.setHistoryIndexFile(id, { manifestKey, file });
     return join(this.dir(id), file);
   }
   private historyResetPath(id: string): string {
@@ -1145,11 +1415,11 @@ export class SessionStore {
     ) {
       throw new HistoryStoreError("history_corrupt", `session history segment ${source.file} is missing or truncated`);
     }
-    if (this.verifiedHistorySegments.get(source.path) === key) return;
+    if (this.lruGet(this.verifiedHistorySegments, source.path) === key) return;
     if (this.hashFile(source.path) !== source.segment.sha256) {
       throw new HistoryStoreError("history_corrupt", `session history segment ${source.file} failed integrity verification`);
     }
-    this.verifiedHistorySegments.set(source.path, key);
+    this.setVerifiedHistorySegment(source.path, key);
   }
 
   private historyLayout(id: string, epoch?: number): HistoryLayout {
@@ -1213,7 +1483,7 @@ export class SessionStore {
     if (existsSync(this.historyLegacyFencePath(id))) this.historyLayoutCache.delete(id);
     else {
       const now = performance.now();
-      this.historyLayoutCache.set(id, { epoch, manifestKey, layout, validatedAt: now, fullyValidatedAt: now });
+      this.setHistoryLayoutCache(id, { epoch, manifestKey, layout, validatedAt: now, fullyValidatedAt: now });
     }
   }
 
@@ -1221,7 +1491,7 @@ export class SessionStore {
    * stat'ed before any refetch, so a switch racing the read leaves an older key that misses next time. */
   private appendHistoryLayout(id: string, epoch: number): HistoryLayout {
     const manifestKey = this.historyManifestKey(id);
-    const cached = this.historyLayoutCache.get(id);
+    const cached = this.lruGet(this.historyLayoutCache, id);
     if (
       !cached || cached.epoch !== epoch || cached.manifestKey !== manifestKey ||
       !this.coldSegmentsStillValid(id, cached)
@@ -1312,9 +1582,10 @@ export class SessionStore {
     if (!Number.isSafeInteger(retentionMs) || retentionMs < 0 || !Number.isFinite(now)) {
       throw new Error("invalid deleted-session marker retention policy");
     }
-    const protectedNames = new Set(
-      this.listSessions().map((meta) => basename(this.deletedPath(meta.sessionId))),
-    );
+    const protectedNames = new Set<string>();
+    this.forEachSessionMeta((meta) => {
+      protectedNames.add(basename(this.deletedPath(meta.sessionId)));
+    });
     let removed = 0;
     let entries: Dirent[];
     try {
@@ -1392,11 +1663,11 @@ export class SessionStore {
       this.cache.delete(id);
       return null;
     }
-    const cached = this.cache.get(id);
+    const cached = this.lruGet(this.cache, id);
     if (cached && cached.key === key) return cached.meta;
     try {
       const meta = JSON.parse(readFileSync(p, "utf8")) as SessionMeta;
-      this.cache.set(id, { meta, key });
+      this.setMetaCache(id, { meta, key });
       return meta;
     } catch {
       this.cache.delete(id);
@@ -1486,7 +1757,8 @@ export class SessionStore {
       }
       try { this.writeHistoryIndex(id, intent.nextEpoch, []); } catch { /* derived; rebuild later */ }
       this.seqReconciled.add(id);
-      this.checkpointCache.set(id, { epoch: intent.nextEpoch, last: null });
+      this.setCheckpointCache(id, { epoch: intent.nextEpoch, last: null });
+      this.evictOverLimitCaches();
     }
     rmSync(marker, { force: true });
     this.fsyncDirectory(this.dir(id));
@@ -1578,7 +1850,8 @@ export class SessionStore {
     this.pending.delete(meta.sessionId);
     this.backgroundFlushQueue.delete(meta.sessionId);
     this.backgroundFlushPreferences.delete(meta.sessionId);
-    this.cache.set(meta.sessionId, { meta, key: this.statKey(p) ?? "" });
+    this.setMetaCache(meta.sessionId, { meta, key: this.statKey(p) ?? "" });
+    this.evictOverLimitCaches();
     return meta;
   }
 
@@ -1707,7 +1980,7 @@ export class SessionStore {
       const p = this.historyIndexPath(id);
       const indexKey = this.statKey(p);
       if (indexKey == null) return null;
-      const cached = this.historyIndexInfoCache.get(id);
+      const cached = this.lruGet(this.historyIndexInfoCache, id);
       if (cached && cached.epoch === epoch && cached.indexKey === indexKey) return cached.info;
       const size = statSync(p).size;
       if (
@@ -1729,7 +2002,7 @@ export class SessionStore {
         if (count && !last) return null;
         if (this.statKey(p) !== indexKey) return null;
         const info = { count, last };
-        this.historyIndexInfoCache.set(id, { epoch, indexKey, info });
+        this.setHistoryIndexInfoCache(id, { epoch, indexKey, info });
         return info;
       } finally {
         closeSync(indexFd);
@@ -2051,7 +2324,7 @@ export class SessionStore {
   }
 
   private appendHistoryCheckpoint(id: string, epoch: number, checkpoint: HistoryCheckpoint): void {
-    let cached = this.checkpointCache.get(id);
+    let cached = this.lruGet(this.checkpointCache, id);
     if (!cached || cached.epoch !== epoch) {
       let info = this.readHistoryIndexInfo(id, epoch);
       if (!info) {
@@ -2060,7 +2333,7 @@ export class SessionStore {
       }
       if (!info) return;
       cached = { epoch, last: info.last };
-      this.checkpointCache.set(id, cached);
+      this.setCheckpointCache(id, cached);
     }
     const prior = cached.last;
     if (
@@ -2418,6 +2691,7 @@ export class SessionStore {
       if (this.pending.has(id) && !this.flushTimers.has(id)) {
         this.backgroundFlushQueue.add(id);
       }
+      this.evictOverLimitCaches();
       this.scheduleBackgroundDrain();
     };
     const run = this.flushInBackground(id).then(
@@ -2502,7 +2776,7 @@ export class SessionStore {
       }
       // Deltas recorded during the write are a superset of this snapshot and stay pending.
       if (this.pending.get(id) === entry) this.pending.delete(id);
-      this.cache.set(id, { meta: next, key: this.statKey(p) ?? "" });
+      this.setMetaCache(id, { meta: next, key: this.statKey(p) ?? "" });
       await this.fsyncDirectoryAsync(this.dir(id));
       return;
     }
@@ -2513,7 +2787,7 @@ export class SessionStore {
   /** The active file the debounced flush makes durable. The append path keeps its layout current
    * for every event it writes, so the cached path is the file those events went to. */
   private flushTarget(id: string, epoch: number): string | null {
-    const cached = this.historyLayoutCache.get(id);
+    const cached = this.lruGet(this.historyLayoutCache, id);
     if (cached && cached.epoch === epoch) return cached.layout.active.path;
     try { return this.historyLayout(id).active.path; } catch { return null; }
   }
@@ -2578,6 +2852,7 @@ export class SessionStore {
       const disk = this.readDiskMeta(id);
       if (!disk) {
         this.pending.delete(id);
+        this.evictOverLimitCaches();
         return;
       }
       const delta = entry.epoch === (disk.logEpoch ?? 0) ? entry.delta : entry.durableDelta;
@@ -2585,6 +2860,7 @@ export class SessionStore {
         // Session's log was reset since these log-generation deltas were recorded (a stale
         // pre-reset seq/preview must never be written over the new generation).
         this.pending.delete(id);
+        this.evictOverLimitCaches();
         return;
       }
       this.writeMeta(this.mergeDelta(disk, delta));
@@ -2593,6 +2869,7 @@ export class SessionStore {
       // durable sequence. The next append must first reconcile the actual log again.
       this.pending.delete(id);
       this.forgetLockedHistoryState(id);
+      this.evictOverLimitCaches();
     }
   }
 
@@ -2749,7 +3026,7 @@ export class SessionStore {
             info = this.readHistoryIndexInfo(id, epoch);
           }
         }
-        this.checkpointCache.set(id, { epoch, last: info?.last ?? null });
+        this.setCheckpointCache(id, { epoch, last: info?.last ?? null });
       } catch (error) {
         // The index is derived and must never make a valid authoritative append fail. Structural
         // log errors still fail closed; index I/O is retried by the next paged read.
@@ -3067,7 +3344,12 @@ export class SessionStore {
     if (running) return running;
     // A timed-out CP request can leave its copy running. Never accumulate concurrent copies.
     if (this.historyTrimJobs.size > 0) return Promise.resolve({ trimmed: false, bytesRemoved: 0 });
-    const job = this.trimHistoryPass(id, request, owner, inactive).finally(() => this.historyTrimJobs.delete(key));
+    this.historyTrimSessions.add(id);
+    const job = this.trimHistoryPass(id, request, owner, inactive).finally(() => {
+      this.historyTrimJobs.delete(key);
+      this.historyTrimSessions.delete(id);
+      this.evictOverLimitCaches();
+    });
     this.historyTrimJobs.set(key, job);
     return job;
   }
@@ -3212,7 +3494,7 @@ export class SessionStore {
         // The immutable retained segment was just hashed and fsynced by this copy.
         for (const segment of segments) {
           const path = join(this.dir(id), segment.file);
-          this.verifiedHistorySegments.set(path, this.statKey(path)!);
+          this.setVerifiedHistorySegment(path, this.statKey(path)!);
         }
       } finally { this.releaseLock(id, owner); }
       this.recoverLegacyFence(id, manifest);
@@ -3730,7 +4012,7 @@ export class SessionStore {
     const peerProtocolVersion = Number.isInteger(protocolVersion) ? protocolVersion! : null;
     const logEpoch = meta.logEpoch ?? 0;
     const tail = this.historyTail(id);
-    let index = this.eventProjectionIndexes.get(id);
+    let index = this.lruGet(this.eventProjectionIndexes, id);
     if (!index || index.protocolVersion !== peerProtocolVersion || index.logEpoch !== logEpoch ||
         index.localTail > tail.seq || index.completeBytes > tail.completeBytes) {
       index = {
@@ -3770,7 +4052,7 @@ export class SessionStore {
         omittedSeqs,
       };
     }
-    this.eventProjectionIndexes.set(id, index);
+    this.setEventProjectionIndex(id, index);
     return index;
   }
 
@@ -4146,7 +4428,7 @@ export class SessionStore {
         frozenThrough = tail.seq;
         info = this.readHistoryIndexInfo(id, currentEpoch);
         if (!info) throw new HistoryStoreError("history_corrupt", "session history index is unavailable");
-        this.historyBoundaryCache.set(id, {
+        this.setHistoryBoundaryCache(id, {
           epoch: currentEpoch,
           throughSeq: frozenThrough,
           completeBytes: tail.completeBytes,
@@ -4161,7 +4443,7 @@ export class SessionStore {
         throw new HistoryStoreError("history_cursor_invalid", "history cursor is beyond the frozen durable tail");
       }
 
-      const cachedBoundary = this.historyBoundaryCache.get(id);
+      const cachedBoundary = this.lruGet(this.historyBoundaryCache, id);
       if (frozenThrough === 0) {
         tail.completeBytes = 0;
       } else if (
@@ -4176,7 +4458,7 @@ export class SessionStore {
           : { ok: false as const, endedEarly: false };
         if (boundary.ok) {
           tail.completeBytes = boundary.completeBytes;
-          this.historyBoundaryCache.set(id, {
+          this.setHistoryBoundaryCache(id, {
             epoch: currentEpoch,
             throughSeq: frozenThrough,
             completeBytes: boundary.completeBytes,
@@ -4313,12 +4595,17 @@ export class SessionStore {
     }
   }
 
-  listSessions(): SessionMeta[] {
-    const out: SessionMeta[] = [];
+  /** Stream every persisted session's metadata without holding the full dataset in one array. */
+  forEachSessionMeta(visit: (meta: SessionMeta) => void): void {
     for (const id of this.sessionDirectoryIds()) {
       const m = this.readMeta(id);
-      if (m) out.push(m);
+      if (m) visit(m);
     }
+  }
+
+  listSessions(): SessionMeta[] {
+    const out: SessionMeta[] = [];
+    this.forEachSessionMeta((m) => out.push(m));
     return out.sort((a, b) => a.createdAt - b.createdAt);
   }
 
@@ -4429,6 +4716,8 @@ export class SessionStore {
     this.backgroundFlushPreferences.delete(id);
     this.dirtyEventLogGen.delete(id);
     this.seqReconciled.delete(id);
+    this.activeLocks.delete(id);
+    this.historyTrimSessions.delete(id);
     this.checkpointCache.delete(id);
     this.historyLayoutCache.delete(id);
     this.historyIndexInfoCache.delete(id);
@@ -4484,7 +4773,9 @@ export class SessionStore {
     const published = this.publishExclusive(p, owner);
     if (published === "created") {
       this.forgetLockedHistoryState(id);
-      return this.confirmPublishedLock(id, owner);
+      const confirmed = this.confirmPublishedLock(id, owner);
+      if (confirmed) this.activeLocks.set(id, owner);
+      return confirmed;
     }
     if (published === "failed") return false;
     let outcome: "taken" | "mine" | "busy" | undefined;
@@ -4494,7 +4785,9 @@ export class SessionStore {
       return false;
     }
     if (outcome === "taken") this.forgetLockedHistoryState(id);
-    return outcome === "taken" || outcome === "mine";
+    const acquired = outcome === "taken" || outcome === "mine";
+    if (acquired) this.activeLocks.set(id, owner);
+    return acquired;
   }
 
   /** Inside the guard: take a free lock, refresh our own, refuse a fresh foreign one, or replace a
@@ -4708,7 +5001,9 @@ export class SessionStore {
     const published = this.publishExclusive(p, owner);
     if (published === "created") {
       this.forgetLockedHistoryState(id);
-      return this.confirmPublishedLock(id, owner);
+      const confirmed = this.confirmPublishedLock(id, owner);
+      if (confirmed) this.activeLocks.set(id, owner);
+      return confirmed;
     }
     if (published !== "unsupported") return false;
     let taken: boolean | undefined;
@@ -4725,7 +5020,10 @@ export class SessionStore {
     } catch {
       return false;
     }
-    if (taken) this.forgetLockedHistoryState(id);
+    if (taken) {
+      this.forgetLockedHistoryState(id);
+      this.activeLocks.set(id, owner);
+    }
     return taken === true;
   }
 
@@ -4742,13 +5040,19 @@ export class SessionStore {
   refreshLock(id: string, owner: string): boolean {
     const p = this.lockPath(id);
     try {
-      return this.withLockGuard(id, () => {
+      const refreshed = this.withLockGuard(id, () => {
         try {
           return readFileSync(p, "utf8") === owner && this.touchLock(p);
         } catch {
           return false;
         }
       }) ?? false;
+      if (refreshed) this.activeLocks.set(id, owner);
+      else if (this.activeLocks.get(id) === owner) {
+        this.activeLocks.delete(id);
+        this.evictOverLimitCaches();
+      }
+      return refreshed;
     } catch {
       return false;
     }
@@ -4772,7 +5076,11 @@ export class SessionStore {
     } catch {
       return; // the lock stays and goes stale
     }
+    if (this.activeLocks.get(id) === owner && (released || !this.ownsLock(id, owner))) {
+      this.activeLocks.delete(id);
+    }
     if (released) this.forgetLockedHistoryState(id);
+    this.evictOverLimitCaches();
   }
 
   /** Cross-process lease for a provider cwd or a cleanup operation. Unlike the turn lock, this is

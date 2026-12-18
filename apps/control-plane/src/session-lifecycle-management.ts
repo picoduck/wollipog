@@ -270,9 +270,10 @@ export function createSessionLifecycleManagement(deps: {
       // be adopted as an unassigned session.
       db.addTombstone(cleanupTargetSessionId, source.runnerId, Date.now(), "retain");
       hub.sendToRunner(source.runnerId, { type: "delete_session", sessionId: cleanupTargetSessionId });
-      if (db.getSession(cleanupTargetSessionId)) {
+      const existingTarget = db.getSession(cleanupTargetSessionId);
+      if (existingTarget) {
         db.deleteSession(cleanupTargetSessionId);
-        hub.sessionRemoved(cleanupTargetSessionId);
+        hub.sessionRemoved(cleanupTargetSessionId, true, existingTarget.projectId);
       }
     }
     const message = err instanceof Error ? err.message : String(err);

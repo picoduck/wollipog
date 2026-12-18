@@ -6022,6 +6022,9 @@ export class OccupiedUnreadLocationError extends Error {
   }
 }
 
+export const MAX_PREPARED_STATEMENTS = 1_024;
+export const MAX_PREPARED_ARRAY_STATEMENTS = 128;
+
 export class ControlPlaneDb {
   readonly assistantConnections: AssistantConnections;
   readonly assistantThreads: AssistantThreadStore;
@@ -6069,6 +6072,8 @@ export class ControlPlaneDb {
      * never rewrites the owner's tables or triggers, and never collects artifact blobs: only the
      * owner knows which blobs it is staging. */
     private readonly attached: boolean,
+    private readonly maxPreparedStatements = MAX_PREPARED_STATEMENTS,
+    private readonly maxPreparedArrayStatements = MAX_PREPARED_ARRAY_STATEMENTS,
   ) {
     this.db = db = runnerRetryConnection(db, () => this.walCheckpointer?.notifyWrite());
     if (!attached) {
@@ -6191,9 +6196,8 @@ export class ControlPlaneDb {
    * file must outlive every staging, so pending cleanup and blob collection skip them. */
   private readonly stagingArtifactBlobs = new Map<string, number>();
 
-  /** Compiled-statement cache. Every hot path (one appendEvent + two sessionViews per streamed
-   * delta) was re-`prepare()`ing its SQL from text on each call; SQL strings here are static
-   * (two listSessions variants), so the cache is small and lives as long as the DB. */
+  /** Bounded LRU compiled-statement cache (#5224). Hot static queries remain resident while
+   * variable-arity `IN (...)` and ad-hoc filtered queries cannot grow prepared statements unboundedly. */
   private readonly stmts = new Map<string, ReturnType<DatabaseSync["prepare"]>>();
   private lastTelemetryPrune = 0;
   private lastUsageMaintenance = 0;
@@ -6325,9 +6329,17 @@ export class ControlPlaneDb {
   private mutationAuditWritesSinceArchive = 0;
   private stmt(sql: string): ReturnType<DatabaseSync["prepare"]> {
     let s = this.stmts.get(sql);
-    if (!s) {
-      s = this.db.prepare(sql);
+    if (s) {
+      this.stmts.delete(sql);
       this.stmts.set(sql, s);
+      return s;
+    }
+    s = this.db.prepare(sql);
+    this.stmts.set(sql, s);
+    while (this.stmts.size > this.maxPreparedStatements) {
+      const oldest = this.stmts.keys().next().value;
+      if (oldest === undefined) break;
+      this.stmts.delete(oldest);
     }
     return s;
   }
@@ -6337,12 +6349,25 @@ export class ControlPlaneDb {
 
   private arrayStmt(sql: string): ReturnType<DatabaseSync["prepare"]> {
     let s = this.arrayStmts.get(sql);
-    if (!s) {
-      s = this.db.prepare(sql);
-      (s as ReturnType<DatabaseSync["prepare"]> & { setReturnArrays?(enabled: boolean): void }).setReturnArrays?.(true);
+    if (s) {
+      this.arrayStmts.delete(sql);
       this.arrayStmts.set(sql, s);
+      return s;
+    }
+    s = this.db.prepare(sql);
+    (s as ReturnType<DatabaseSync["prepare"]> & { setReturnArrays?(enabled: boolean): void }).setReturnArrays?.(true);
+    this.arrayStmts.set(sql, s);
+    while (this.arrayStmts.size > this.maxPreparedArrayStatements) {
+      const oldest = this.arrayStmts.keys().next().value;
+      if (oldest === undefined) break;
+      this.arrayStmts.delete(oldest);
     }
     return s;
+  }
+
+  /** Entry counts of the bounded prepared-statement LRU caches (for diagnostics and tests). */
+  preparedStatementCacheStats(): { stmts: number; arrayStmts: number } {
+    return { stmts: this.stmts.size, arrayStmts: this.arrayStmts.size };
   }
 
   private supportsReturnArrays(): boolean {
@@ -7083,7 +7108,22 @@ export class ControlPlaneDb {
     });
   }
 
-  static open(location: string, options: { artifactBlobDir?: string; hostBootId?: string; incrementalVacuum?: boolean } = {}): ControlPlaneDb {
+  static open(
+    location: string,
+    options: {
+      artifactBlobDir?: string;
+      hostBootId?: string;
+      incrementalVacuum?: boolean;
+      maxPreparedStatements?: number;
+      maxPreparedArrayStatements?: number;
+    } = {},
+  ): ControlPlaneDb {
+    const maxPreparedStatements = options.maxPreparedStatements === undefined
+      ? MAX_PREPARED_STATEMENTS
+      : Math.max(1, Math.floor(options.maxPreparedStatements));
+    const maxPreparedArrayStatements = options.maxPreparedArrayStatements === undefined
+      ? MAX_PREPARED_ARRAY_STATEMENTS
+      : Math.max(1, Math.floor(options.maxPreparedArrayStatements));
     if (location !== ":memory:") mkdirSync(dirname(location), { recursive: true });
     const artifactBlobs = location === ":memory:" && !options.artifactBlobDir
       ? new MemoryArtifactBlobStore()
@@ -8912,7 +8952,14 @@ export class ControlPlaneDb {
       db.exec("ALTER TABLE project_locations ADD COLUMN added_by_user_id TEXT");
     }
     const controlPlane = new ControlPlaneDb(
-      db, artifactBlobs, instanceId, journalMode === "wal" ? `${resolvePath(location)}-wal` : null, hostRebooted, false,
+      db,
+      artifactBlobs,
+      instanceId,
+      journalMode === "wal" ? `${resolvePath(location)}-wal` : null,
+      hostRebooted,
+      false,
+      maxPreparedStatements,
+      maxPreparedArrayStatements,
     );
     try {
       installMaintenanceIndexes(db);
@@ -31515,6 +31562,40 @@ export class ControlPlaneDb {
     return row ? { runnerId: row.runner_id, projectId: row.project_id } : null;
   }
 
+  /** Lightweight projection for Hub preference broadcasts without hydrating full SessionViews (#5224). */
+  listSessionRouting(runnerId?: string): Array<{ id: string; runnerId: string; projectId: string | null }> {
+    const rows = (runnerId
+      ? this.stmt("SELECT id, runner_id, project_id FROM sessions WHERE runner_id=?").all(runnerId)
+      : this.stmt("SELECT id, runner_id, project_id FROM sessions").all()
+    ) as Array<{ id: string; runner_id: string; project_id: string | null }>;
+    return rows.map((row) => ({ id: row.id, runnerId: row.runner_id, projectId: row.project_id }));
+  }
+
+  /** Lightweight projection for Hub project-membership and parent-capacity tracking (#5224). */
+  listSessionHubStates(
+    includeArchived = false,
+  ): Array<{ id: string; projectId: string | null; projectLocationId: string | null; archived: boolean; status: SessionStatus }> {
+    const rows = (includeArchived
+      ? this.stmt("SELECT id, project_id, project_location_id, archived, status FROM sessions").all()
+      : this.stmt("SELECT id, project_id, project_location_id, archived, status FROM sessions WHERE archived=0").all()
+    ) as Array<{ id: string; project_id: string | null; project_location_id: string | null; archived: number; status: SessionStatus }>;
+    return rows.map((row) => ({
+      id: row.id,
+      projectId: row.project_id,
+      projectLocationId: row.project_location_id,
+      archived: row.archived === 1,
+      status: row.status,
+    }));
+  }
+
+  /** Non-terminal session IDs on one runner for disconnect cleanup without scanning archived history (#5224). */
+  listNonTerminalRunnerSessionIds(runnerId: string): string[] {
+    const rows = this.stmt(
+      "SELECT id FROM sessions WHERE runner_id=? AND status NOT IN ('completed','failed','stopped')",
+    ).all(runnerId) as Array<{ id: string }>;
+    return rows.map((row) => row.id);
+  }
+
   listSessions(opts: { includeArchived?: boolean } = {}): SessionView[] {
     const where = opts.includeArchived ? "" : "WHERE archived=0";
     const rows = this.stmt(`SELECT * FROM sessions ${where} ORDER BY created_at DESC`)
@@ -36630,6 +36711,10 @@ export class ControlPlaneDb {
   close(): void {
     this.stopWalCheckpoints();
     this.collectArtifactBlobs();
+    this.stmts.clear();
+    this.arrayStmts.clear();
+    this.sessionSummaryReads.clear();
+    this.sessionSummaryReadBytes = 0;
     this.db.close();
   }
 }

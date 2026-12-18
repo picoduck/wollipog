@@ -1815,6 +1815,24 @@ interface WorktreeVerificationFailure {
   currentBranch?: string;
 }
 
+/** Upper bounds and cold-retention window for per-session in-memory caches in SessionManager (#5224).
+ * Sessions with active processes or any in-flight lifecycle/worktree/launch work remain pinned. */
+export const RUNNER_COLD_SESSION_MAP_MAX_ENTRIES = 512;
+export const RUNNER_WORKTREE_SETUP_ENV_MAX_ENTRIES = 128;
+export const RUNNER_VERIFIED_WORKTREE_ROOTS_MAX_ENTRIES = 256;
+export const RUNNER_RETAINED_RESUMABLE_CACHE_MAX_ENTRIES = 1_024;
+export const RUNNER_COLD_SESSION_STATE_RETENTION_MS = 15 * 60 * 1_000;
+
+export interface SessionManagerColdCacheStats {
+  worktreeSelectionRevisions: number;
+  worktreeSelectionIntentRevisions: number;
+  latestLaunchGenerations: number;
+  nextQueueOrdinalBySession: number;
+  worktreeSetupEnvironments: number;
+  verifiedWorktreeRoots: number;
+  retainedResumableKnown: number;
+}
+
 export class SessionManager {
   /** A reconnect/restart can reconstruct the same queue id and content; tokens from the previous
    * process must still fail closed instead of matching the replacement generation. */
@@ -2078,10 +2096,12 @@ export class SessionManager {
    * unconfirmed, its per-session fence remains resident without blocking another safe candidate. */
   private readonly parkingSessions = new Set<string>();
   /** Lazily reconciled durable-session inventory. The first v135 report may scan the store; hot
-   * turn-boundary reports remain O(1) in retained-session count. */
+   * turn-boundary reports remain O(1) in retained-session count while keeping retained per-session
+   * membership bounded to an LRU cache of hot/active sessions (#5224). */
   private capacityInventoryInitialized = false;
-  private readonly retainedResumableSessions = new Set<string>();
-  private readonly parkedResumableSessions = new Set<string>();
+  private retainedResumableCount = 0;
+  private retainedResumableComplete = true;
+  private readonly retainedResumableKnown = new Map<string, boolean>();
   private readonly stateDir: string;
   /** Closures at a Location waiting at their mutation fence for the control plane's commit (#4119). */
   private readonly preparedLocationClosures = new Map<string, { commit: () => void; finished: Promise<GithubIssueClosureResultMessage> }>();
@@ -2419,13 +2439,168 @@ export class SessionManager {
   private capacityRevision = 0;
   private capacityAuthority: RunnerCapacityState["authority"] = "runner_local";
 
+  private isSessionInFlight(sessionId: string): boolean {
+    if (
+      this.active.has(sessionId) ||
+      this.closing.has(sessionId) ||
+      this.launchGenerations.has(sessionId) ||
+      this.preLaunchAdmissionGenerations.has(sessionId) ||
+      this.launchingWorktreePaths.has(sessionId) ||
+      this.providerHomeWaitLaunches.has(sessionId) ||
+      this.providerHomeWaits.has(sessionId) ||
+      this.worktreeOperations.has(sessionId) ||
+      this.worktreeRebindings.has(sessionId) ||
+      this.providerAccountSwitches.has(sessionId) ||
+      this.worktreeSetupRuns.has(sessionId) ||
+      this.recoveryLaunching.has(sessionId) ||
+      this.orphanRecoveryLaunching.has(sessionId) ||
+      this.orphanRecoveryTimers.has(sessionId) ||
+      this.backgroundContinuationLaunching.has(sessionId) ||
+      this.backgroundContinuationTimers.has(sessionId) ||
+      this.orphanDiscoveryLaunching.has(sessionId) ||
+      this.recoveryQueues.has(sessionId) ||
+      this.preLaunchQueues.has(sessionId) ||
+      this.steeringLanes.has(sessionId) ||
+      this.steeringLaneRunning.has(sessionId) ||
+      this.steeringRegistry.has(sessionId) ||
+      this.activeTurnWaiters.has(sessionId) ||
+      this.rewinding.has(sessionId) ||
+      this.forking.has(sessionId) ||
+      this.deleting.has(sessionId) ||
+      this.pendingDeletions.has(sessionId) ||
+      this.loggingOut.has(sessionId) ||
+      this.parkingSessions.has(sessionId) ||
+      this.reviewsPreparing.has(sessionId) ||
+      this.reviewsEvaluating.has(sessionId) ||
+      this.resumeLockGenerations.has(sessionId) ||
+      this.lockTimers.has(sessionId) ||
+      this.rolePreparations.has(sessionId)
+    ) {
+      return true;
+    }
+    for (const queued of this.admissionQueue) {
+      if (queued.request.sessionId === sessionId) return true;
+    }
+    for (const preparingSessionId of this.worktreePreparationSessions.values()) {
+      if (preparingSessionId === sessionId) return true;
+    }
+    return false;
+  }
+
+  private setBoundedSessionMap<V>(
+    map: Map<string, V>,
+    sessionId: string,
+    value: V,
+    maxEntries: number,
+    isPinned: (id: string) => boolean = (id) => this.isSessionInFlight(id),
+  ): boolean {
+    map.delete(sessionId);
+    map.set(sessionId, value);
+    let evicted = false;
+    if (map.size > maxEntries) {
+      for (const candidate of map.keys()) {
+        if (map.size <= maxEntries) break;
+        if (isPinned(candidate)) continue;
+        map.delete(candidate);
+        evicted = true;
+      }
+    }
+    return evicted;
+  }
+
+  /** Prune cold per-session bookkeeping once sessions are stopped/idle beyond `retentionMs`,
+   * keeping active and in-flight sessions untouched (#5224). */
+  pruneColdSessionState(
+    now = Date.now(),
+    retentionMs = RUNNER_COLD_SESSION_STATE_RETENTION_MS,
+  ): number {
+    let pruned = 0;
+    const coldCheck = new Map<string, boolean>();
+    const isColdBeyondRetention = (sessionId: string): boolean => {
+      const memo = coldCheck.get(sessionId);
+      if (memo !== undefined) return memo;
+      if (this.isSessionInFlight(sessionId)) {
+        coldCheck.set(sessionId, false);
+        return false;
+      }
+      const meta = this.store.readMeta(sessionId);
+      const isCold =
+        !meta ||
+        (["completed", "failed", "stopped"].includes(meta.status) &&
+          now - meta.updatedAt >= retentionMs);
+      coldCheck.set(sessionId, isCold);
+      return isCold;
+    };
+
+    const pruneMap = <V>(map: Map<string, V>, maxEntries: number): void => {
+      for (const sessionId of map.keys()) {
+        if (isColdBeyondRetention(sessionId)) {
+          map.delete(sessionId);
+          pruned += 1;
+        }
+      }
+      if (map.size > maxEntries) {
+        for (const sessionId of map.keys()) {
+          if (map.size <= maxEntries) break;
+          if (this.isSessionInFlight(sessionId)) continue;
+          map.delete(sessionId);
+          pruned += 1;
+        }
+      }
+    };
+
+    pruneMap(this.worktreeSelectionRevisions, RUNNER_COLD_SESSION_MAP_MAX_ENTRIES);
+    pruneMap(this.worktreeSelectionIntentRevisions, RUNNER_COLD_SESSION_MAP_MAX_ENTRIES);
+    pruneMap(this.latestLaunchGenerations, RUNNER_COLD_SESSION_MAP_MAX_ENTRIES);
+    pruneMap(this.nextQueueOrdinalBySession, RUNNER_COLD_SESSION_MAP_MAX_ENTRIES);
+    pruneMap(this.worktreeSetupEnvironments, RUNNER_WORKTREE_SETUP_ENV_MAX_ENTRIES);
+
+    for (const [sessionId, entry] of this.verifiedWorktreeRoots) {
+      if (now - entry.at >= VERIFIED_WORKTREE_ROOT_MS || isColdBeyondRetention(sessionId)) {
+        this.verifiedWorktreeRoots.delete(sessionId);
+        pruned += 1;
+      }
+    }
+
+    for (const [sessionId, isCold] of coldCheck) {
+      if (isCold) this.store.evictColdSession(sessionId);
+    }
+
+    return pruned;
+  }
+
+  /** Entry counts of bounded per-session caches (for diagnostics and regression tests). */
+  coldCacheStats(): SessionManagerColdCacheStats {
+    return {
+      worktreeSelectionRevisions: this.worktreeSelectionRevisions.size,
+      worktreeSelectionIntentRevisions: this.worktreeSelectionIntentRevisions.size,
+      latestLaunchGenerations: this.latestLaunchGenerations.size,
+      nextQueueOrdinalBySession: this.nextQueueOrdinalBySession.size,
+      worktreeSetupEnvironments: this.worktreeSetupEnvironments.size,
+      verifiedWorktreeRoots: this.verifiedWorktreeRoots.size,
+      retainedResumableKnown: this.retainedResumableKnown.size,
+    };
+  }
+
   private ensureCapacityInventory(): void {
     if (this.capacityInventoryInitialized) return;
-    this.retainedResumableSessions.clear();
-    this.parkedResumableSessions.clear();
+    this.retainedResumableKnown.clear();
+    this.retainedResumableCount = 0;
+    this.retainedResumableComplete = true;
     this.capacityInventoryInitialized = true;
+    const isLiveCapacitySession = (id: string): boolean => this.active.has(id) || this.closing.has(id);
     for (const meta of this.store.listSessions()) {
-      this.refreshCapacityInventorySession(meta.sessionId);
+      const retained = !this.store.isDeleted(meta.sessionId) &&
+        !!meta.agentSessionId && canResumeSession(meta);
+      if (retained) this.retainedResumableCount += 1;
+      const evicted = this.setBoundedSessionMap(
+        this.retainedResumableKnown,
+        meta.sessionId,
+        retained,
+        RUNNER_RETAINED_RESUMABLE_CACHE_MAX_ENTRIES,
+        isLiveCapacitySession,
+      );
+      if (evicted) this.retainedResumableComplete = false;
     }
   }
 
@@ -2434,18 +2609,47 @@ export class SessionManager {
     const meta = this.store.readMeta(sessionId);
     const retained = !!meta && !this.store.isDeleted(sessionId) &&
       !!meta.agentSessionId && canResumeSession(meta);
-    if (retained) this.retainedResumableSessions.add(sessionId);
-    else this.retainedResumableSessions.delete(sessionId);
-    if (retained && !this.active.has(sessionId) && !this.closing.has(sessionId)) {
-      this.parkedResumableSessions.add(sessionId);
-    } else {
-      this.parkedResumableSessions.delete(sessionId);
+    const previous = this.retainedResumableKnown.get(sessionId);
+    const isLiveCapacitySession = (id: string): boolean => this.active.has(id) || this.closing.has(id);
+    if (previous !== undefined) {
+      const evicted = this.setBoundedSessionMap(
+        this.retainedResumableKnown,
+        sessionId,
+        retained,
+        RUNNER_RETAINED_RESUMABLE_CACHE_MAX_ENTRIES,
+        isLiveCapacitySession,
+      );
+      if (evicted) this.retainedResumableComplete = false;
+      this.retainedResumableCount = Math.max(0, this.retainedResumableCount + (retained ? 1 : 0) - (previous ? 1 : 0));
+      return;
     }
+    if (this.retainedResumableComplete) {
+      const evicted = this.setBoundedSessionMap(
+        this.retainedResumableKnown,
+        sessionId,
+        retained,
+        RUNNER_RETAINED_RESUMABLE_CACHE_MAX_ENTRIES,
+        isLiveCapacitySession,
+      );
+      if (evicted) this.retainedResumableComplete = false;
+      if (retained) this.retainedResumableCount += 1;
+      return;
+    }
+    // A cold session outside the bounded hot set changed state; recount lazily on next capacity read.
+    this.capacityInventoryInitialized = false;
   }
 
   private forgetCapacityInventorySession(sessionId: string): void {
-    this.retainedResumableSessions.delete(sessionId);
-    this.parkedResumableSessions.delete(sessionId);
+    if (!this.capacityInventoryInitialized) return;
+    const previous = this.retainedResumableKnown.get(sessionId);
+    if (previous !== undefined) {
+      this.retainedResumableKnown.delete(sessionId);
+      if (previous) this.retainedResumableCount = Math.max(0, this.retainedResumableCount - 1);
+      return;
+    }
+    if (!this.retainedResumableComplete) {
+      this.capacityInventoryInitialized = false;
+    }
   }
 
   /** Apply only a monotonic control-plane configuration. Existing leases are never released. */
@@ -2537,6 +2741,21 @@ export class SessionManager {
     }
     const blockers = this.boundCapacityBlockers([...grouped.values()], observation.usedCapacity);
     const queuedSessions = this.admissionQueue.length + this.activeTurnWaiters.size;
+    let activeOrClosingRetained = 0;
+    if (supportsDimensions) {
+      const liveIds = new Set<string>([...this.active.keys(), ...this.closing.keys()]);
+      for (const id of liveIds) {
+        const known = this.retainedResumableKnown.get(id);
+        if (known === true) {
+          activeOrClosingRetained += 1;
+        } else if (known === undefined) {
+          const meta = this.store.readMeta(id);
+          if (meta && !this.store.isDeleted(id) && meta.agentSessionId && canResumeSession(meta)) {
+            activeOrClosingRetained += 1;
+          }
+        }
+      }
+    }
     return {
       configuredUnits: this.maxConcurrentSessions,
       revision: this.capacityRevision,
@@ -2559,11 +2778,11 @@ export class SessionManager {
                 available: Math.max(0, this.maxConcurrentSessions - observation.usedCapacity),
               },
               retainedSessions: {
-                used: this.retainedResumableSessions.size,
+                used: this.retainedResumableCount,
                 limit: null,
                 available: null,
               },
-              parkedSessions: this.parkedResumableSessions.size,
+              parkedSessions: Math.max(0, this.retainedResumableCount - activeOrClosingRetained),
               idleProcessPolicy: this.idleProcessPolicy,
             },
           }
@@ -3317,7 +3536,12 @@ export class SessionManager {
     worktreePath: string,
     environment: Record<string, string>,
   ): void {
-    this.worktreeSetupEnvironments.set(sessionId, { worktreePath, environment });
+    this.setBoundedSessionMap(
+      this.worktreeSetupEnvironments,
+      sessionId,
+      { worktreePath, environment },
+      RUNNER_WORKTREE_SETUP_ENV_MAX_ENTRIES,
+    );
   }
 
   private worktreeSetupEnvironmentFor(meta: SessionMeta, worktreePath: string | null): Record<string, string> {
@@ -3779,7 +4003,12 @@ export class SessionManager {
    * `runWorktreeOperation`, superseding any earlier pending or queued continuation (#4904). */
   private claimWorktreeSelectionIntent(sessionId: string): number {
     const next = (this.worktreeSelectionIntentRevisions.get(sessionId) ?? 0) + 1;
-    this.worktreeSelectionIntentRevisions.set(sessionId, next);
+    this.setBoundedSessionMap(
+      this.worktreeSelectionIntentRevisions,
+      sessionId,
+      next,
+      RUNNER_COLD_SESSION_MAP_MAX_ENTRIES,
+    );
     const active = this.active.get(sessionId);
     if (active) {
       active.worktreeRebindContinuation = undefined;
@@ -3954,7 +4183,12 @@ export class SessionManager {
     // Every selection moves the revision, live entry or not, so a continuation captured by a
     // relaunch already under way is dropped if anyone selects again before it is queued — even back
     // to the same path.
-    this.worktreeSelectionRevisions.set(meta.sessionId, (this.worktreeSelectionRevisions.get(meta.sessionId) ?? 0) + 1);
+    this.setBoundedSessionMap(
+      this.worktreeSelectionRevisions,
+      meta.sessionId,
+      (this.worktreeSelectionRevisions.get(meta.sessionId) ?? 0) + 1,
+      RUNNER_COLD_SESSION_MAP_MAX_ENTRIES,
+    );
     this.refreshWorktreeSwitch(meta.sessionId);
     const snapshot = this.snapshot(updated);
     this.send({ type: "session_runtime_updated", snapshot });
@@ -8170,6 +8404,7 @@ export class SessionManager {
         );
       }
       if (result.errors) this.log(`history maintenance deferred ${result.errors} session(s) after validation errors`);
+      this.pruneColdSessionState();
     } catch (error) {
       this.log(`history maintenance skipped: ${errText(error)}`);
     } finally {
@@ -9889,7 +10124,12 @@ export class SessionManager {
     this.forgetIssueGrant(sessionId);
     const generation = ++this.nextLaunchGeneration;
     this.launchGenerations.set(sessionId, generation);
-    this.latestLaunchGenerations.set(sessionId, generation);
+    this.setBoundedSessionMap(
+      this.latestLaunchGenerations,
+      sessionId,
+      generation,
+      RUNNER_COLD_SESSION_MAP_MAX_ENTRIES,
+    );
     return generation;
   }
 
@@ -10766,7 +11006,14 @@ export class SessionManager {
         ownerHash: this.runnerOwnerHash,
       });
       const mismatch = this.worktreeBranchMismatch(meta, path, meta.worktreeBranch, verified.branch);
-      if (!mismatch) this.verifiedWorktreeRoots.set(meta.sessionId, { identity, at: Date.now() });
+      if (!mismatch) {
+        this.setBoundedSessionMap(
+          this.verifiedWorktreeRoots,
+          meta.sessionId,
+          { identity, at: Date.now() },
+          RUNNER_VERIFIED_WORKTREE_ROOTS_MAX_ENTRIES,
+        );
+      }
       return mismatch;
     } catch (error) {
       return errText(error);
@@ -12455,14 +12702,26 @@ export class SessionManager {
 
   private nextQueueOrdinal(sessionId: string): number {
     const ordinal = this.nextQueueOrdinalBySession.get(sessionId) ?? 1;
-    this.nextQueueOrdinalBySession.set(sessionId, ordinal + 1);
+    this.setBoundedSessionMap(
+      this.nextQueueOrdinalBySession,
+      sessionId,
+      ordinal + 1,
+      RUNNER_COLD_SESSION_MAP_MAX_ENTRIES,
+    );
     return ordinal;
   }
 
   private ensureQueueOrdinal(sessionId: string, prompt: Pick<QueuedPrompt, "ordinal">): number {
     if (typeof prompt.ordinal === "number" && Number.isSafeInteger(prompt.ordinal) && prompt.ordinal > 0) {
       const next = this.nextQueueOrdinalBySession.get(sessionId) ?? 1;
-      if (prompt.ordinal >= next) this.nextQueueOrdinalBySession.set(sessionId, prompt.ordinal + 1);
+      if (prompt.ordinal >= next) {
+        this.setBoundedSessionMap(
+          this.nextQueueOrdinalBySession,
+          sessionId,
+          prompt.ordinal + 1,
+          RUNNER_COLD_SESSION_MAP_MAX_ENTRIES,
+        );
+      }
       return prompt.ordinal;
     }
     prompt.ordinal = this.nextQueueOrdinal(sessionId);
