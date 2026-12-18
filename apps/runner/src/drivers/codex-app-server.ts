@@ -346,12 +346,14 @@ export function buildCodexTurnParams(
    * policy, because the boundary would let it write.
    */
   outerSandbox: CodexOuterSandbox | null = null,
+  runtimeDirectory?: string,
 ): Json {
   const protectManagedWorktrees = managedWorktreeProtections.length > 0;
   const selectedGitRoots = managedWorktreeGitWritableRoots(cwd, managedWorktreeProtections);
   const gitWritableRoots = selectedGitRoots.length
     ? [...selectedGitRoots, ...ownedWorktreeWritableRoots(cwd, ownedWorktrees)]
     : selectedGitRoots;
+  if (runtimeDirectory && cfg.permissionMode !== "read-only") gitWritableRoots.push(runtimeDirectory);
   const configuredMode = cfg.permissionMode || AUTO_REVIEW_MODE;
   // Full access would let the provider unlink the worktree root or its shared Git registration
   // without crossing an approval boundary. Preserve every restricted mode, but narrow this one
@@ -1300,7 +1302,7 @@ export class CodexAppServerDriver implements Driver {
     const bwrap = isolation?.backend === "bwrap" ? isolation : undefined;
     const turn = buildCodexTurnParams(this.config, null, this.cwd, [], this.opts.capabilities,
       this.opts.managedWorktreeProtections?.() ?? [], this.permissionProfileBase, this.managedWorktreeGuardActive,
-      bwrap?.protectedWorktree?.ownedWorktrees, bwrap?.projectSharedWritableRoots);
+      bwrap?.protectedWorktree?.ownedWorktrees, bwrap?.projectSharedWritableRoots, null, this.opts.codexRuntimeDirectory);
     const policy = turn.sandboxPolicy;
     // No sandbox of Codex's own to start; omitting the policy probes the profile the launch carries.
     if (policy?.type === "dangerFullAccess") return;
@@ -1770,6 +1772,7 @@ export class CodexAppServerDriver implements Driver {
         this.opts.isolation?.backend === "bwrap" ? this.opts.isolation.protectedWorktree?.ownedWorktrees : undefined,
         this.opts.isolation?.backend === "bwrap" ? this.opts.isolation.projectSharedWritableRoots : undefined,
         this.outerSandbox,
+        this.opts.codexRuntimeDirectory,
       );
       if (this.opts.review) {
         // A review turn is read-only with network access off, never asks, and must return the

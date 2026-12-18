@@ -11397,6 +11397,7 @@ export class SessionManager {
     else this.forgetLaunchingWorktreePath(sessionId, launchGeneration);
 
     let isolation: SpawnIsolation | undefined;
+    let codexRuntimeDirectory: string | undefined;
     let preparedProjectMemoryDirectory: string | undefined;
     let preparedProjectMemoryArgs: string[] | undefined;
     let launchPreparation: void | SessionLaunchPreparation;
@@ -11599,7 +11600,8 @@ export class SessionManager {
       const unavailableMemory = projectMemoryUnavailable(meta);
       if (unavailableMemory && meta.projectMemory?.sharing === "separate") this.noticeSessionLaunch(sessionId, unavailableMemory);
       const projectMemoryDirectory = meta.review ? undefined : await prepareProjectMemory(meta, this.stateDir, this.runnerOwnerHash);
-      isolation = await this.resolveLaunchIsolation(meta, cwd, launchGeneration, projectMemoryDirectory);
+      codexRuntimeDirectory = await this.prepareCodexRuntimeDirectory(meta);
+      isolation = await this.resolveLaunchIsolation(meta, cwd, launchGeneration, projectMemoryDirectory, "provider", codexRuntimeDirectory);
       if (meta.antigravityFullControlChild) await this.proveAntigravityCampaignBroker(isolation, cwd);
       preparedProjectMemoryDirectory = projectMemoryDirectory;
       if (projectMemoryDirectory) preparedProjectMemoryArgs = await prepareProjectMemoryArgs(meta);
@@ -11608,7 +11610,8 @@ export class SessionManager {
         isolation,
         setupEnvironment,
       );
-      meta.env = { ...meta.env, ...runtimeSetupEnvironment };
+      meta.env = { ...meta.env, ...runtimeSetupEnvironment,
+        ...(codexRuntimeDirectory ? { XDG_RUNTIME_DIR: codexRuntimeDirectory } : {}) };
       isolation = this.worktreeSetupIsolationEnvironment(
         isolation,
         runtimeSetupEnvironment,
@@ -11792,6 +11795,7 @@ export class SessionManager {
           args: preparedProjectMemoryArgs ?? launchPreparation?.codexLaunchArgs ?? meta.args,
           cwd,
           env: meta.env,
+          codexRuntimeDirectory,
           ...(launchPreparation?.scrubInheritedEnv?.length ? { scrubInheritedEnv: launchPreparation.scrubInheritedEnv } : {}),
           ...effectiveAcpCompatibility(launchPreparation?.acpCompatibility, isolation, meta.antigravityFullControlChild),
           config: canUseWorktreeAuto && meta.antigravityAutoFallback && (meta.config.permissionMode ?? "default") === "default"
@@ -12343,6 +12347,7 @@ export class SessionManager {
     launchGeneration?: number,
     projectMemoryDirectory?: string,
     purpose: "provider" | "approved_worktree_hook" = "provider",
+    codexRuntimeDirectory?: string,
   ): SpawnIsolation | undefined | Promise<SpawnIsolation | undefined> {
     if (meta.executionTarget?.adapter === "container") {
       if (!this.containerTargets || !meta.agentId) throw new Error("container execution target is not configured for this agent");
@@ -12444,9 +12449,10 @@ export class SessionManager {
       ...(readOnlyPaths.length ? { readOnlyPaths } : {}),
       ...(guardStateMask ? { guardStateMask } : {}),
       ...(this.strictProjectIsolation(meta) ? { orchestratorScratchOnly: true } : {}),
-      ...((additionalWritableRoots.length || projectSharedWritableRoots.length || meta.adoptedProviderState || projectMemoryDirectory)
+      ...((additionalWritableRoots.length || projectSharedWritableRoots.length || meta.adoptedProviderState || projectMemoryDirectory || codexRuntimeDirectory)
         ? { additionalWritableRoots: [
             ...additionalWritableRoots,
+            ...(codexRuntimeDirectory ? [codexRuntimeDirectory] : []),
             ...projectSharedWritableRoots,
             ...(projectMemoryDirectory ? [projectMemoryDirectory] : []),
             ...(meta.adoptedProviderState ? [meta.adoptedProviderState.sessionDir] : []),
@@ -12622,6 +12628,27 @@ export class SessionManager {
       throw new Error("session disappeared while Orchestrator scratch was being prepared");
     }
     return scratch;
+  }
+
+  /** Reuse the session row's scratch lifecycle, outside all user repositories. Only the runtime
+   * leaf is exposed to the provider; SessionStore.remove retires it with the other session state. */
+  async prepareCodexRuntimeDirectory(meta: SessionMeta): Promise<string | undefined> {
+    if (process.platform !== "linux" || meta.context.kind !== "native" || meta.review ||
+        meta.driver !== "codex-app-server" || meta.executionTarget?.adapter === "container" ||
+        meta.executionTarget?.adapter === "cloud") return undefined;
+    if (meta.config.permissionMode === "danger-full-access" && this.managedWorktreeProtections(meta).length === 0 &&
+        this.executionIsolation.mode === "provider") return undefined;
+    const directory = join(await realpath(this.store.sessionPath(meta.sessionId)), "runtime");
+    try { await mkdir(directory, { mode: 0o700 }); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
+    const info = lstatSync(directory);
+    if (!info.isDirectory() || info.isSymbolicLink() || info.uid !== process.getuid!() ||
+        (info.mode & 0o7777) !== 0o700) throw new Error("Codex runtime directory is not private");
+    if (!this.store.has(meta.sessionId)) {
+      await rm(this.store.sessionPath(meta.sessionId), { recursive: true, force: true });
+      throw new Error("session disappeared while Codex runtime was being prepared");
+    }
+    return directory;
   }
 
   private orchestratorLaunchDirectory(meta: SessionMeta): string {
