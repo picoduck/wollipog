@@ -6022,7 +6022,7 @@ export class OccupiedUnreadLocationError extends Error {
   }
 }
 
-export const MAX_PREPARED_STATEMENTS = 1_024;
+export const MAX_PREPARED_STATEMENTS = 512;
 export const MAX_PREPARED_ARRAY_STATEMENTS = 128;
 
 export class ControlPlaneDb {
@@ -6194,22 +6194,37 @@ export class ControlPlaneDb {
 
   /** Sessions whose project_id was cleared by a DB ownership-scope mutation, pending Hub sync (#5224). */
   private readonly pendingProjectMembershipChanges = new Set<string>();
+  private pendingProjectMembershipOverflowed = false;
+  private readonly pendingProjectMembershipProjectIds = new Set<string>();
 
   /** Drain session IDs whose project membership changed via DB ownership containment. */
-  consumeProjectMembershipChangedSessionIds(): string[] {
-    if (this.pendingProjectMembershipChanges.size === 0) return [];
-    const ids = [...this.pendingProjectMembershipChanges];
+  consumeProjectMembershipChanges(): { sessionIds: string[]; overflowed: boolean; projectIds: string[] } {
+    const overflowed = this.pendingProjectMembershipOverflowed;
+    this.pendingProjectMembershipOverflowed = false;
+    const sessionIds = [...this.pendingProjectMembershipChanges];
     this.pendingProjectMembershipChanges.clear();
-    return ids;
+    const projectIds = [...this.pendingProjectMembershipProjectIds];
+    this.pendingProjectMembershipProjectIds.clear();
+    return { sessionIds, overflowed, projectIds };
   }
 
-  private notePendingProjectMembershipChange(sessionId: string): void {
+  private notePendingProjectMembershipChange(sessionId: string, projectId?: string | null): void {
     this.pendingProjectMembershipChanges.delete(sessionId);
     this.pendingProjectMembershipChanges.add(sessionId);
     while (this.pendingProjectMembershipChanges.size > 4_096) {
       const oldest = this.pendingProjectMembershipChanges.values().next().value;
       if (oldest === undefined) break;
       this.pendingProjectMembershipChanges.delete(oldest);
+      this.pendingProjectMembershipOverflowed = true;
+    }
+    if (projectId) {
+      this.pendingProjectMembershipProjectIds.delete(projectId);
+      this.pendingProjectMembershipProjectIds.add(projectId);
+      while (this.pendingProjectMembershipProjectIds.size > 256) {
+        const oldest = this.pendingProjectMembershipProjectIds.values().next().value;
+        if (oldest === undefined) break;
+        this.pendingProjectMembershipProjectIds.delete(oldest);
+      }
     }
   }
 
@@ -15373,7 +15388,7 @@ export class ControlPlaneDb {
     if (input.resource === "workspace" && !input.runnerId) throw new Error("workspace scope requires a runner id");
     const args: string[] = input.resource === "workspace" ? [input.runnerId!, input.resourceId] : [input.resourceId];
     let changed = false;
-    const unboundSessionIds: string[] = [];
+    const unboundSessions: Array<{ sessionId: string; projectId: string | null }> = [];
     this.atomic(() => {
       changed = Number(this.stmt(
         `UPDATE ${table} SET organization_id=?, owner_kind=?, owner_id=?, updated_at=? WHERE ${where}`,
@@ -15388,18 +15403,20 @@ export class ControlPlaneDb {
             const cleared = Number(this.stmt(
               "UPDATE sessions SET project_id=NULL, project_location_id=NULL, updated_at=? WHERE id=?",
             ).run(input.now, sessionId).changes);
-            if (cleared > 0) unboundSessionIds.push(sessionId);
+            if (cleared > 0) unboundSessions.push({ sessionId, projectId: cascadedProjectId });
           }
         }
       }
       if (clearSessionProject) {
+        const previousProjectId = (this.stmt("SELECT project_id FROM sessions WHERE id=?").get(input.resourceId) as
+          { project_id: string | null } | undefined)?.project_id ?? null;
         const cleared = Number(this.stmt(
           "UPDATE sessions SET project_id=NULL, project_location_id=NULL, updated_at=? WHERE id=?",
         ).run(input.now, input.resourceId).changes);
-        if (cleared > 0) unboundSessionIds.push(input.resourceId);
+        if (cleared > 0) unboundSessions.push({ sessionId: input.resourceId, projectId: previousProjectId });
       }
     });
-    for (const sessionId of unboundSessionIds) this.notePendingProjectMembershipChange(sessionId);
+    for (const entry of unboundSessions) this.notePendingProjectMembershipChange(entry.sessionId, entry.projectId);
     return changed;
   }
 
@@ -31599,13 +31616,28 @@ export class ControlPlaneDb {
   /** Lightweight projection for Hub project-membership and parent-capacity tracking (#5224). */
   listSessionHubStates(
     includeArchived = false,
-  ): Array<{ id: string; projectId: string | null; projectLocationId: string | null; archived: boolean; status: SessionStatus }> {
+  ): Array<{
+    id: string;
+    runnerId: string;
+    projectId: string | null;
+    projectLocationId: string | null;
+    archived: boolean;
+    status: SessionStatus;
+  }> {
     const rows = (includeArchived
-      ? this.stmt("SELECT id, project_id, project_location_id, archived, status FROM sessions").all()
-      : this.stmt("SELECT id, project_id, project_location_id, archived, status FROM sessions WHERE archived=0").all()
-    ) as Array<{ id: string; project_id: string | null; project_location_id: string | null; archived: number; status: SessionStatus }>;
+      ? this.stmt("SELECT id, runner_id, project_id, project_location_id, archived, status FROM sessions").all()
+      : this.stmt("SELECT id, runner_id, project_id, project_location_id, archived, status FROM sessions WHERE archived=0").all()
+    ) as Array<{
+      id: string;
+      runner_id: string;
+      project_id: string | null;
+      project_location_id: string | null;
+      archived: number;
+      status: SessionStatus;
+    }>;
     return rows.map((row) => ({
       id: row.id,
+      runnerId: row.runner_id,
       projectId: row.project_id,
       projectLocationId: row.project_location_id,
       archived: row.archived === 1,
@@ -36739,6 +36771,8 @@ export class ControlPlaneDb {
     this.stmts.clear();
     this.arrayStmts.clear();
     this.pendingProjectMembershipChanges.clear();
+    this.pendingProjectMembershipOverflowed = false;
+    this.pendingProjectMembershipProjectIds.clear();
     this.sessionSummaryReads.clear();
     this.sessionSummaryReadBytes = 0;
     this.db.close();

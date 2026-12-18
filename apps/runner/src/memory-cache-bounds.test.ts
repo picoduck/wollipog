@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import fs, { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import fs, { mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -466,7 +466,69 @@ test("SessionStore keeps a locked session pinned on guard contention and transie
   assert.ok(store.cacheStats().meta <= 2);
 });
 
-test("5,000-session runner process-level forced-GC retained-byte reduction and sustained RSS envelope (CR-1.6, CR-2.6)", (t) => {
+test("SessionStore unpins cold sessions after transient releaseLock EIO once I/O recovers or another store takes over (CR-3.1)", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "wollipog-store-release-eio-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  const storeA = new SessionStore(root, undefined, undefined, false, { meta: 2 });
+  const storeB = new SessionStore(root, undefined, undefined, false, { meta: 2 });
+  const ids = ["s0", "s1", "s2", "s3", "s4"];
+  for (const id of ids) {
+    storeA.create(makeMeta(id, { status: "stopped" }));
+  }
+
+  // Acquire locks on more sessions than limits.meta (3 > 2) and load their metas.
+  for (const id of ["s0", "s1", "s2"]) {
+    assert.equal(storeA.acquireLock(id, "runner-a"), true);
+    storeA.readMeta(id);
+  }
+  assert.equal(storeA.cacheStats().pinnedSessions, 3);
+
+  // Fail both lock reads during releaseLock with EIO across all 3 sessions.
+  const failingLockPaths = new Set(["s0", "s1", "s2"].map((id) => join(root, id, "lock")));
+  const originalReadFileSync = fs.readFileSync;
+  fs.readFileSync = ((path: fs.PathOrFileDescriptor, options?: unknown) => {
+    if (failingLockPaths.has(String(path))) {
+      const err = new Error("simulated release lock EIO") as NodeJS.ErrnoException;
+      err.code = "EIO";
+      throw err;
+    }
+    return originalReadFileSync(path, options as never);
+  }) as typeof fs.readFileSync;
+  syncBuiltinESMExports();
+  try {
+    for (const id of ["s0", "s1", "s2"]) {
+      storeA.releaseLock(id, "runner-a");
+    }
+    // Fail-closed while I/O is still failing: all 3 stay pinned and cannot be evicted.
+    assert.equal(storeA.cacheStats().pinnedSessions, 3);
+    assert.equal(storeA.evictColdSession("s0"), false);
+  } finally {
+    fs.readFileSync = originalReadFileSync;
+    syncBuiltinESMExports();
+  }
+
+  // I/O recovers: let storeB take over and release stale locks for s0 and s1 (while s2 stays untouched).
+  const staleAt = new Date(Date.now() - 120_000);
+  for (const id of ["s0", "s1"]) {
+    const lockPath = join(root, id, "lock");
+    utimesSync(lockPath, staleAt, staleAt);
+    assert.equal(storeB.acquireLock(id, "runner-b"), true, `second store takes over stale lock for ${id}`);
+    storeB.releaseLock(id, "runner-b");
+  }
+
+  // Exercise storeA's cold cleanup and cache pressure without restarting storeA.
+  assert.equal(storeA.evictColdSession("s0"), true, "s0 unpins and evicts once taken over and released");
+  storeA.readMeta("s3");
+  storeA.readMeta("s4");
+  // s1 (taken over + released by storeB) and s2 (abandoned lock still owned by runner-a) both reconcile and unpin.
+  assert.equal(storeA.cacheStats().pinnedSessions, 0, "all failed-release sessions unpin once I/O recovers");
+  assert.ok(storeA.cacheStats().meta <= 2, `meta cache returns within limit <= 2, got ${storeA.cacheStats().meta}`);
+  assert.equal(storeB.acquireLock("s2", "runner-b"), true, "abandoned s2 lock was cleanly released on reconciliation");
+  storeB.releaseLock("s2", "runner-b");
+});
+
+test("5,000-session runner process-level forced-GC retained-byte reduction and sustained RSS envelope (CR-1.6, CR-2.6, CR-3.4)", (t) => {
   const dir = dirname(fileURLToPath(import.meta.url));
   const root = mkdtempSync(join(tmpdir(), "wollipog-runner-gc-5k-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -483,90 +545,115 @@ test("5,000-session runner process-level forced-GC retained-byte reduction and s
     }));
   }
 
-  const unboundedScript = `
-    import { join } from "node:path";
-    import { SessionStore } from ${JSON.stringify(join(dir, "session-store.ts"))};
-    const root = ${JSON.stringify(root)};
-    global.gc();
-    const h0 = process.memoryUsage().heapUsed;
-    const unboundedStore = new SessionStore(join(root, "sessions"), undefined, undefined, false, { meta: 10000 });
-    unboundedStore.forEachSessionMeta(() => {});
-    const unbSet1 = new Set();
-    const unbSet2 = new Set();
-    for (let i = 0; i < 5000; i++) {
-      const id = "s_" + String(i).padStart(5, "0");
-      unbSet1.add(id);
-      unbSet2.add(id);
-    }
-    global.gc();
-    const unboundedColdBytes = Math.max(1, process.memoryUsage().heapUsed - h0);
-    console.log(JSON.stringify({
-      unboundedColdBytes,
-      count: unbSet1.size + unbSet2.size,
-      metaCached: unboundedStore.cacheStats().meta,
-    }));
-  `;
-  const boundedScript = `
-    import { join } from "node:path";
-    import { SessionStore } from ${JSON.stringify(join(dir, "session-store.ts"))};
-    import { SessionManager } from ${JSON.stringify(join(dir, "session-manager.ts"))};
-    const root = ${JSON.stringify(root)};
-    global.gc();
-    const baselineRss = process.memoryUsage().rss;
-    const h0 = process.memoryUsage().heapUsed;
-    const boundedStore = new SessionStore(join(root, "sessions"));
-    const mgr = new SessionManager(
-      () => {}, () => {}, boundedStore, "runner-gc",
-      () => ({ command: "codex", args: [], env: {} }),
-      () => { throw new Error("unexpected spawn"); },
-      join(root, "state"),
-    );
-    // Warm inventory, then exercise sustained batches of cold-session reads and maintenance pruning.
-    mgr.capacityState();
-    const batchHeaps = [];
-    for (let batch = 0; batch < 2; batch++) {
-      for (let i = 0; i < 800; i++) {
-        const idx = batch * 800 + i;
-        const id = "s_" + String(idx).padStart(5, "0");
-        boundedStore.readMeta(id);
+  const runSubprocess = (bounded: boolean) => {
+    const script = `
+      import { join } from "node:path";
+      import { SessionStore } from ${JSON.stringify(join(dir, "session-store.ts"))};
+      import { SessionManager } from ${JSON.stringify(join(dir, "session-manager.ts"))};
+      const root = ${JSON.stringify(root)};
+      const bounded = ${JSON.stringify(bounded)};
+      const store = new SessionStore(
+        join(root, "sessions"),
+        undefined,
+        undefined,
+        false,
+        bounded ? undefined : { meta: 10000 },
+      );
+      const mgr = new SessionManager(
+        () => {}, () => {}, store, "runner-gc",
+        () => ({ command: "codex", args: [], env: {} }),
+        () => { throw new Error("unexpected spawn"); },
+        join(root, bounded ? "state-bounded" : "state-unbounded"),
+      );
+      if (!bounded) {
+        // Model pre-#5224 unbounded SessionManager per-session lifecycle maps under the exact same workload.
+        mgr.setBoundedSessionMap = (map, key, value) => {
+          map.delete(key);
+          map.set(key, value);
+        };
+        mgr.addBoundedSessionSet = (set, key) => {
+          set.delete(key);
+          set.add(key);
+          return false;
+        };
       }
-      mgr.pruneColdSessionState(Date.now(), 60_000);
-      mgr.capacityState();
+      // Warm up one-time imports/JIT before measuring sustained 5,000-session cache growth.
+      store.readMeta("s_00000");
       global.gc();
-      batchHeaps.push(process.memoryUsage().heapUsed);
-    }
-    const afterMem = process.memoryUsage();
-    console.log(JSON.stringify({
-      boundedColdBytes: Math.max(1, afterMem.heapUsed - h0),
-      batchPlateauDelta: Math.max(0, batchHeaps[1] - batchHeaps[0]),
-      rssDeltaBytes: Math.max(0, afterMem.rss - baselineRss),
-      storeStats: boundedStore.cacheStats(),
-      mgrStats: mgr.coldCacheStats(),
-    }));
-    mgr.shutdownAll();
-  `;
-  const unbOut = execFileSync(process.execPath, ["--expose-gc", "--import", "tsx", "-e", unboundedScript], {
-    encoding: "utf8",
-    timeout: 60_000,
-  });
-  const bndOut = execFileSync(process.execPath, ["--expose-gc", "--import", "tsx", "-e", boundedScript], {
-    encoding: "utf8",
-    timeout: 60_000,
-  });
-  const unb = JSON.parse(unbOut.trim().split("\n").at(-1)!) as { unboundedColdBytes: number };
-  const bnd = JSON.parse(bndOut.trim().split("\n").at(-1)!) as {
-    boundedColdBytes: number;
-    batchPlateauDelta: number;
-    rssDeltaBytes: number;
+      const baselineRss = process.memoryUsage().rss;
+      const h0 = process.memoryUsage().heapUsed;
+      mgr.capacityState();
+      const batchHeaps = [];
+      for (let batch = 0; batch < 5; batch++) {
+        for (let i = 0; i < 1000; i++) {
+          const idx = batch * 1000 + i;
+          const id = "s_" + String(idx).padStart(5, "0");
+          store.readMeta(id);
+          mgr.claimWorktreeSelectionIntent(id);
+          const gen = mgr.beginLaunchGeneration(id);
+          mgr.finishLaunchGeneration(id, gen);
+          mgr.nextQueueOrdinal(id);
+          mgr.setWorktreeSetupEnvironment(id, "/wt/" + id, { SESSION_ID: id, WORKTREE_TAG: "wt-" + idx });
+        }
+        if (bounded) mgr.pruneColdSessionState(Date.now(), 60_000);
+        mgr.capacityState();
+        global.gc();
+        batchHeaps.push(process.memoryUsage().heapUsed);
+      }
+      const afterMem = process.memoryUsage();
+      console.log(JSON.stringify({
+        coldBytes: Math.max(1, afterMem.heapUsed - h0),
+        batchPlateauDelta: Math.max(0, batchHeaps[4] - batchHeaps[2]),
+        rssDeltaBytes: Math.max(0, afterMem.rss - baselineRss),
+        storeStats: store.cacheStats(),
+        mgrStats: mgr.coldCacheStats(),
+      }));
+      mgr.shutdownAll();
+    `;
+    const out = execFileSync(process.execPath, ["--expose-gc", "--import", "tsx", "-e", script], {
+      encoding: "utf8",
+      timeout: 60_000,
+    });
+    return JSON.parse(out.trim().split("\n").at(-1)!) as {
+      coldBytes: number;
+      batchPlateauDelta: number;
+      rssDeltaBytes: number;
+      storeStats: { meta: number };
+      mgrStats: {
+        worktreeSelectionIntentRevisions: number;
+        latestLaunchGenerations: number;
+        nextQueueOrdinalBySession: number;
+        worktreeSetupEnvironments: number;
+        retainedResumableKnown: number;
+      };
+    };
   };
-  const ratio = unb.unboundedColdBytes / bnd.boundedColdBytes;
+
+  const unb = runSubprocess(false);
+  const bnd = runSubprocess(true);
+  // Confirm unbounded configuration actually populated every targeted cache across all 5,000 sessions.
+  assert.equal(unb.storeStats.meta, 5_000);
+  assert.equal(unb.mgrStats.worktreeSelectionIntentRevisions, 5_000);
+  assert.equal(unb.mgrStats.latestLaunchGenerations, 5_000);
+  assert.equal(unb.mgrStats.nextQueueOrdinalBySession, 5_000);
+  assert.equal(unb.mgrStats.worktreeSetupEnvironments, 5_000);
+  assert.equal(unb.mgrStats.retainedResumableKnown, 5_000);
+  // Confirm bounded configuration enforced limits under the identical 5,000-session workload.
+  assert.ok(bnd.storeStats.meta <= SESSION_META_CACHE_MAX_ENTRIES);
+  assert.ok(bnd.mgrStats.worktreeSelectionIntentRevisions <= RUNNER_COLD_SESSION_MAP_MAX_ENTRIES);
+  assert.ok(bnd.mgrStats.latestLaunchGenerations <= RUNNER_COLD_SESSION_MAP_MAX_ENTRIES);
+  assert.ok(bnd.mgrStats.nextQueueOrdinalBySession <= RUNNER_COLD_SESSION_MAP_MAX_ENTRIES);
+  assert.ok(bnd.mgrStats.worktreeSetupEnvironments <= RUNNER_WORKTREE_SETUP_ENV_MAX_ENTRIES);
+  assert.ok(bnd.mgrStats.retainedResumableKnown <= RUNNER_RETAINED_RESUMABLE_CACHE_MAX_ENTRIES);
+
+  const ratio = unb.coldBytes / bnd.coldBytes;
   assert.ok(
     ratio >= 5,
-    `expected >= 5x retained-byte reduction on 5,000 sessions, got ${ratio.toFixed(2)}x (${unb.unboundedColdBytes} -> ${bnd.boundedColdBytes})`,
+    `expected >= 5x retained-byte reduction on 5,000 sessions, got ${ratio.toFixed(2)}x (${unb.coldBytes} -> ${bnd.coldBytes})`,
   );
   assert.ok(
-    bnd.boundedColdBytes < 10 * 1024 * 1024,
-    `expected bounded cold-cache heap < 10 MiB, got ${(bnd.boundedColdBytes / 1048576).toFixed(2)} MiB`,
+    bnd.coldBytes < 10 * 1024 * 1024,
+    `expected bounded cold-cache heap < 10 MiB, got ${(bnd.coldBytes / 1048576).toFixed(2)} MiB`,
   );
   assert.ok(
     bnd.batchPlateauDelta < 2 * 1024 * 1024,

@@ -12,6 +12,9 @@ import {
 import {
   Hub,
   MAX_SESSION_PROJECT_STATE_ENTRIES,
+  MAX_SESSION_UPSERT_PACING_ENTRIES,
+  MAX_UI_SENT_COMMAND_PERMISSIONS,
+  MAX_UI_VISIBLE_SESSION_IDS,
   type Socket,
 } from "./hub.js";
 import {
@@ -75,7 +78,7 @@ test("ControlPlaneDb enforces LRU bounds on stmts and arrayStmts across variable
   assert.ok(stats.arrayStmts <= 4, `expected arrayStmts <= 4, got ${stats.arrayStmts}`);
 
   // Default constants stay sensible and documented.
-  assert.equal(MAX_PREPARED_STATEMENTS, 1_024);
+  assert.equal(MAX_PREPARED_STATEMENTS, 512);
   assert.equal(MAX_PREPARED_ARRAY_STATEMENTS, 128);
   assert.ok(local.organizationId.length > 0);
 
@@ -871,15 +874,176 @@ test("Cold archived sessions still sync runner project memory on Project move an
   db.close();
 });
 
-test("5,000-session control-plane process-level forced-GC retained-byte reduction and sustained RSS envelope (CR-1.6, CR-2.6)", () => {
+test("Workspace ownership cascade across 5,000 cold archived sessions syncs runner Project memory for every cleared session (CR-3.2)", () => {
+  const db = ControlPlaneDb.open(":memory:");
+  registerRunner(db);
+  const local = db.localIdentityContext();
+  const operator = db.createIdentityMember({
+    userId: "usr_op_cascade",
+    displayName: "Cascade Operator",
+    organizationId: local.organizationId,
+    role: "operator",
+    now: 5,
+  });
+  const project = db.listProjects(true)[0]!;
+  const location = project.locations[0]!;
+
+  // Seed 5,000 cold archived sessions in the single-Location Project with organization audience.
+  const N = 5_000;
+  const raw = db.raw();
+  const ins = raw.prepare(
+    "INSERT INTO sessions (id, runner_id, workspace_id, project_id, project_location_id, agent_id, title, use_worktree, driver, status, archived, archived_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, 'completed', 1, ?, ?, ?)",
+  );
+  const own = raw.prepare(
+    "INSERT INTO session_ownership (session_id, organization_id, owner_kind, owner_id, created_at, updated_at) VALUES (?, ?, 'organization', ?, ?, ?)",
+  );
+  raw.exec("BEGIN");
+  for (let i = 0; i < N; i++) {
+    const id = `s_casc_${String(i).padStart(5, "0")}`;
+    ins.run(id, "runner-1", "ws-1", project.id, location.id, "codex", `Cascade ${id}`, "codex", 10 + i, 10 + i, 10 + i);
+    own.run(id, local.organizationId, local.organizationId, 10 + i, 10 + i);
+  }
+  raw.exec("COMMIT");
+
+  // Construct Hub AFTER archival so all 5,000 sessions are cold and absent from sessionProjectState.
+  const hub = new Hub(db);
+  assert.equal(hub.cacheStats().sessionProjectState, 0);
+  const runnerFrames: ControlPlaneToRunner[] = [];
+  hub.attachRunner(
+    "runner-1",
+    { send: (data) => runnerFrames.push(JSON.parse(data) as ControlPlaneToRunner) },
+    PROTOCOL_VERSION,
+  );
+
+  // Narrow workspace scope so the single-Location Project cascades and unbinds all 5,000 org-scoped sessions.
+  const updated = db.setResourceScope({
+    resource: "workspace",
+    runnerId: "runner-1",
+    resourceId: "ws-1",
+    scope: { organizationId: local.organizationId, owner: { kind: "user", userId: operator.userId } },
+    now: 10_000,
+  });
+  assert.equal(updated, true);
+
+  hub.synchronizeProjectSessionState();
+
+  const clearedMemoryIds = new Set<string>();
+  for (const frame of runnerFrames) {
+    if (frame.type === "set_session_project_memory" && frame.projectMemory.projectId === null) {
+      clearedMemoryIds.add(frame.sessionId);
+    }
+  }
+  assert.equal(
+    clearedMemoryIds.size,
+    N,
+    `expected all ${N} cleared archived sessions to receive null project memory sync, got ${clearedMemoryIds.size}`,
+  );
+  assert.equal(clearedMemoryIds.has("s_casc_00000"), true, "earliest cascaded session was not truncated");
+  assert.equal(clearedMemoryIds.has("s_casc_00903"), true, "pre-4096 boundary session was not truncated");
+  assert.equal(clearedMemoryIds.has("s_casc_04999"), true, "latest cascaded session synced");
+
+  db.close();
+});
+
+test("synchronizeProjectSessionState does not amplify unchanged Project bindings across 600 unarchived sessions (CR-3.3)", () => {
+  const db = ControlPlaneDb.open(":memory:");
+  registerRunner(db);
+  const local = db.localIdentityContext();
+  const project = db.listProjects(true)[0]!;
+  const location = project.locations[0]!;
+
+  const raw = db.raw();
+  const ins = raw.prepare(
+    "INSERT INTO sessions (id, runner_id, workspace_id, project_id, project_location_id, agent_id, title, use_worktree, driver, status, archived, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, 'idle', 0, ?, ?)",
+  );
+  const own = raw.prepare(
+    "INSERT INTO session_ownership (session_id, organization_id, owner_kind, owner_id, created_at, updated_at) VALUES (?, ?, 'organization', ?, ?, ?)",
+  );
+  raw.exec("BEGIN");
+  for (let i = 0; i < 600; i++) {
+    const id = `s_live_${String(i).padStart(4, "0")}`;
+    ins.run(id, "runner-1", "ws-1", project.id, location.id, "codex", `Live ${id}`, "codex", 10 + i, 10 + i);
+    own.run(id, local.organizationId, local.organizationId, 10 + i, 10 + i);
+  }
+  raw.exec("COMMIT");
+
+  const runCheck = (maxEntries?: number) => {
+    const hub = new Hub(db, maxEntries ? { maxSessionProjectStateEntries: maxEntries } : undefined);
+    const uiMessages: ControlPlaneToUi[] = [];
+    const runnerFrames: ControlPlaneToRunner[] = [];
+    const principal = {
+      kind: "human" as const,
+      actorId: local.userId,
+      userId: local.userId,
+      userName: "Owner",
+      organizationId: local.organizationId,
+      organizationName: local.organizationName,
+      role: "owner" as const,
+      deviceId: null,
+      localBootstrap: true,
+    };
+    hub.addUiClient({ send: (data) => uiMessages.push(JSON.parse(data) as ControlPlaneToUi) }, {
+      deviceId: null,
+      principal,
+      close: () => {},
+    });
+    hub.attachRunner(
+      "runner-1",
+      { send: (data) => runnerFrames.push(JSON.parse(data) as ControlPlaneToRunner) },
+      PROTOCOL_VERSION,
+    );
+
+    let projectReads = 0;
+    const origGetProject = db.getProject.bind(db);
+    db.getProject = ((id: string) => {
+      projectReads += 1;
+      return origGetProject(id);
+    }) as typeof db.getProject;
+    try {
+      hub.synchronizeProjectSessionState();
+      hub.synchronizeProjectSessionState();
+    } finally {
+      db.getProject = origGetProject;
+    }
+    return {
+      projectReads,
+      projectUpserts: uiMessages.filter((m) => m.type === "project_upsert").length,
+      memoryFrames: runnerFrames.filter((m) => m.type === "set_session_project_memory").length,
+      tracked: hub.cacheStats().sessionProjectState,
+    };
+  };
+
+  // Default cap (1,024) retains all 600 unarchived sessions with zero amplification.
+  assert.equal(MAX_SESSION_PROJECT_STATE_ENTRIES, 1_024);
+  const defaultRes = runCheck();
+  assert.equal(defaultRes.tracked, 600);
+  assert.equal(defaultRes.projectReads, 0);
+  assert.equal(defaultRes.projectUpserts, 0);
+  assert.equal(defaultRes.memoryFrames, 0);
+
+  // Even when a deployment exceeds the cap and overflows, unchanged reconciliations emit zero amplification.
+  const overflowRes = runCheck(256);
+  assert.equal(overflowRes.tracked, 256);
+  assert.equal(overflowRes.projectReads, 0);
+  assert.equal(overflowRes.projectUpserts, 0);
+  assert.equal(overflowRes.memoryFrames, 0);
+
+  db.close();
+});
+
+test("5,000-session control-plane process-level forced-GC retained-byte reduction and sustained RSS envelope (CR-1.6, CR-2.6, CR-3.4)", () => {
   const dir = dirname(fileURLToPath(import.meta.url));
-  const seedHelper = `
-    import { ControlPlaneDb } from ${JSON.stringify(join(dir, "db.ts"))};
-    import { Hub } from ${JSON.stringify(join(dir, "hub.ts"))};
-    import { SessionsService } from ${JSON.stringify(join(dir, "sessions.ts"))};
-    function seed5k() {
+  const runSubprocess = (bounded: boolean) => {
+    const script = `
+      import { ControlPlaneDb } from ${JSON.stringify(join(dir, "db.ts"))};
+      import { Hub } from ${JSON.stringify(join(dir, "hub.ts"))};
+      import { MAX_SESSION_SERVICE_COLD_MAP_ENTRIES, SessionsService } from ${JSON.stringify(join(dir, "sessions.ts"))};
+      const bounded = ${JSON.stringify(bounded)};
       const N = 5000, ACTIVE = 20;
-      const db = ControlPlaneDb.open(":memory:");
+      const db = ControlPlaneDb.open(
+        ":memory:",
+        bounded ? undefined : { maxPreparedStatements: 100000, maxPreparedArrayStatements: 100000 },
+      );
       db.registerRunner({
         runnerId: "runner-1", hostname: "host", os: "linux", version: "1",
         workspaces: [{ id: "ws-1", name: "repo", path: "/repo" }],
@@ -899,92 +1063,133 @@ test("5,000-session control-plane process-level forced-GC retained-byte reductio
         own.run(id, local.organizationId, "organization", local.organizationId, 1000 + i, 1000 + i);
       }
       raw.exec("COMMIT");
-      return db;
-    }
-  `;
-  const unboundedScript = `
-    ${seedHelper}
-    const db = seed5k();
-    // Simulate pre-#5224 unbounded Hub + SessionsService cold maps across 5,000 sessions.
-    for (let w = 0; w < 50; w++) db.getSession("s_00000");
-    global.gc();
-    const h0 = process.memoryUsage().heapUsed;
-    const oldProjectMap = new Map();
-    const oldParentMap = new Map();
-    const oldVisibleIds = new Set();
-    const oldSentPerms = new Map();
-    const oldSvcWaits = new Map();
-    const oldSvcRechecks = new Map();
-    for (const s of db.listSessions({ includeArchived: true })) {
-      oldProjectMap.set(s.id, (s.projectId ?? "") + "\\u0000" + (s.archived ? 1 : 0) + "\\u00000\\u0000" + (s.projectLocationId ?? ""));
-      oldParentMap.set(s.id, !s.archived && s.status === "running");
-      oldVisibleIds.add(s.id);
-      oldSentPerms.set(s.id, '["allow",[], [],false]');
-      oldSvcWaits.set(s.id, s.updatedAt);
-      oldSvcRechecks.set(s.id, s.updatedAt);
-    }
-    global.gc();
-    const unboundedColdBytes = Math.max(1, process.memoryUsage().heapUsed - h0);
-    console.log(JSON.stringify({
-      unboundedColdBytes,
-      count: oldProjectMap.size + oldParentMap.size + oldVisibleIds.size + oldSentPerms.size + oldSvcWaits.size + oldSvcRechecks.size,
-    }));
-    db.close();
-  `;
-  const boundedScript = `
-    ${seedHelper}
-    const db = seed5k();
-    const hub = new Hub(db);
-    const svc = new SessionsService(db, hub, { info: () => {}, warn: () => {}, error: () => {} });
-    // Warm up one-time DB prepared statements & JIT ICs before measuring sustained cold-cache growth.
-    for (let w = 0; w < 50; w++) hub.sessionChangedById("s_00000", false);
-    global.gc();
-    const baselineRss = process.memoryUsage().rss;
-    const h0 = process.memoryUsage().heapUsed;
-    // Sustained batches of cold-session reads and Hub upserts across 1,800 archived sessions.
-    const batchHeaps = [];
-    for (let batch = 0; batch < 3; batch++) {
-      for (let i = 0; i < 600; i++) {
-        const idx = 20 + batch * 600 + i;
-        const id = "s_" + String(idx).padStart(5, "0");
-        hub.sessionChangedById(id, false);
+
+      const hub = new Hub(
+        db,
+        bounded
+          ? undefined
+          : {
+              maxSessionProjectStateEntries: 100000,
+              maxUiVisibleSessionIds: 100000,
+              maxUiSentCommandPermissions: 100000,
+              maxUiHiddenReminderSessionIds: 100000,
+              maxUiSubscribedSessionIds: 100000,
+            },
+      );
+      const svc = new SessionsService(db, hub, { info: () => {}, warn: () => {}, error: () => {} });
+      const principal = {
+        kind: "human",
+        actorId: local.userId,
+        userId: local.userId,
+        userName: "Owner",
+        organizationId: local.organizationId,
+        organizationName: local.organizationName,
+        role: "owner",
+        deviceId: null,
+        localBootstrap: true,
+      };
+      const uiSocket = { send: () => {} };
+      hub.addUiClient(uiSocket, { deviceId: null, principal, close: () => {} });
+      const svcColdLimit = bounded ? MAX_SESSION_SERVICE_COLD_MAP_ENTRIES : 100000;
+
+      // Warm up one-time DB prepared statements & JIT ICs before measuring sustained 5,000-session cache growth.
+      for (let w = 0; w < 20; w++) {
+        hub.sessionChangedById("s_00000", false);
+        db.stmt("SELECT id FROM sessions WHERE id=?").get("s_00000");
+        db.arrayStmt("SELECT id FROM sessions WHERE id=?").get("s_00000");
       }
       global.gc();
-      batchHeaps.push(process.memoryUsage().heapUsed);
-    }
-    const afterMem = process.memoryUsage();
-    console.log(JSON.stringify({
-      boundedColdBytes: Math.max(1, afterMem.heapUsed - h0),
-      batchPlateauDelta: Math.max(0, batchHeaps[2] - batchHeaps[1]),
-      rssDeltaBytes: Math.max(0, afterMem.rss - baselineRss),
-      hubStats: hub.cacheStats(),
-      svcStats: svc.ephemeralCacheStats(),
-    }));
-    db.close();
-  `;
-  const unbOut = execFileSync(process.execPath, ["--expose-gc", "--import", "tsx", "-e", unboundedScript], {
-    encoding: "utf8",
-    timeout: 60_000,
-  });
-  const bndOut = execFileSync(process.execPath, ["--expose-gc", "--import", "tsx", "-e", boundedScript], {
-    encoding: "utf8",
-    timeout: 60_000,
-  });
-  const unb = JSON.parse(unbOut.trim().split("\n").at(-1)!) as { unboundedColdBytes: number };
-  const bnd = JSON.parse(bndOut.trim().split("\n").at(-1)!) as {
-    boundedColdBytes: number;
-    batchPlateauDelta: number;
-    rssDeltaBytes: number;
-    hubStats: { sessionProjectState: number };
+      const baselineRss = process.memoryUsage().rss;
+      const h0 = process.memoryUsage().heapUsed;
+
+      // Identical 5,000-session workload across both configurations:
+      // 1) Variable-arity SQLite statement cache pressure (db.stmts + db.arrayStmts)
+      // 2) Hub sessionProjectState + sessionUpsertPacing + connected UI client visibleSessionIds & sentCommandPermissions
+      // 3) SessionsService cold per-session timestamp maps
+      const batchHeaps = [];
+      for (let batch = 0; batch < 5; batch++) {
+        for (let i = 0; i < 1000; i++) {
+          const idx = batch * 1000 + i;
+          const id = "s_" + String(idx).padStart(5, "0");
+          hub.sessionChangedById(id, false);
+          if (!bounded) {
+            // Pre-#5224 Hub also retained archived sessions in sessionProjectState & sessionParentCapacityState.
+            hub.sessionProjectState.set(id, project.id + "\\u00001\\u00000\\u0000" + location.id);
+            hub.sessionParentCapacityState.add(id);
+          }
+          svc.setBoundedMap(svc.campaignChildWaitsCheckedAt, id, 1000 + idx, svcColdLimit);
+          svc.setBoundedMap(svc.campaignRepairCheckedAt, id, 1000 + idx, svcColdLimit);
+          svc.setBoundedMap(svc.refusedWorktreeRecheckedAt, id, 1000 + idx, svcColdLimit);
+          db.stmt("SELECT id FROM sessions WHERE id=? AND " + idx + "=" + idx).get("s_00000");
+          if (i < 200) db.arrayStmt("SELECT id FROM sessions WHERE id=? AND " + idx + "=" + idx).get("s_00000");
+        }
+        global.gc();
+        batchHeaps.push(process.memoryUsage().heapUsed);
+      }
+      const afterMem = process.memoryUsage();
+      console.log(JSON.stringify({
+        coldBytes: Math.max(1, afterMem.heapUsed - h0),
+        batchPlateauDelta: Math.max(0, batchHeaps[4] - batchHeaps[2]),
+        rssDeltaBytes: Math.max(0, afterMem.rss - baselineRss),
+        dbStats: db.preparedStatementCacheStats(),
+        hubStats: hub.cacheStats(),
+        svcStats: svc.ephemeralCacheStats(),
+      }));
+      db.close();
+    `;
+    const out = execFileSync(process.execPath, ["--expose-gc", "--import", "tsx", "-e", script], {
+      encoding: "utf8",
+      timeout: 60_000,
+    });
+    return JSON.parse(out.trim().split("\n").at(-1)!) as {
+      coldBytes: number;
+      batchPlateauDelta: number;
+      rssDeltaBytes: number;
+      dbStats: { stmts: number; arrayStmts: number };
+      hubStats: {
+        sessionProjectState: number;
+        sessionParentCapacityState: number;
+        sessionUpsertPacing: number;
+        maxClientVisibleSessionIds: number;
+        maxClientSentCommandPermissions: number;
+      };
+      svcStats: {
+        campaignChildWaitsCheckedAt: number;
+        campaignRepairCheckedAt: number;
+        refusedWorktreeRecheckedAt: number;
+      };
+    };
   };
-  const ratio = unb.unboundedColdBytes / bnd.boundedColdBytes;
+
+  const unb = runSubprocess(false);
+  const bnd = runSubprocess(true);
+
+  // Confirm unbounded configuration actually populated all targeted caches across the 5,000-session workload.
+  assert.ok(unb.dbStats.stmts >= 5_000);
+  assert.ok(unb.dbStats.arrayStmts >= 1_000);
+  assert.equal(unb.hubStats.sessionProjectState, 5_000);
+  assert.equal(unb.hubStats.maxClientVisibleSessionIds, 5_000);
+  assert.equal(unb.hubStats.maxClientSentCommandPermissions, 5_000);
+  assert.equal(unb.svcStats.campaignChildWaitsCheckedAt, 5_000);
+  assert.equal(unb.svcStats.campaignRepairCheckedAt, 5_000);
+  assert.equal(unb.svcStats.refusedWorktreeRecheckedAt, 5_000);
+
+  // Confirm bounded configuration populated and capped every targeted cache under the identical workload.
+  assert.equal(bnd.dbStats.stmts, MAX_PREPARED_STATEMENTS);
+  assert.equal(bnd.dbStats.arrayStmts, MAX_PREPARED_ARRAY_STATEMENTS);
+  assert.ok(bnd.hubStats.sessionProjectState <= MAX_SESSION_PROJECT_STATE_ENTRIES);
+  assert.equal(bnd.hubStats.sessionParentCapacityState, 20);
+  assert.ok(bnd.hubStats.sessionUpsertPacing <= MAX_SESSION_UPSERT_PACING_ENTRIES);
+  assert.equal(bnd.hubStats.maxClientVisibleSessionIds, MAX_UI_VISIBLE_SESSION_IDS);
+  assert.equal(bnd.hubStats.maxClientSentCommandPermissions, MAX_UI_SENT_COMMAND_PERMISSIONS);
+  assert.equal(bnd.svcStats.campaignChildWaitsCheckedAt, MAX_SESSION_SERVICE_COLD_MAP_ENTRIES);
+  assert.equal(bnd.svcStats.campaignRepairCheckedAt, MAX_SESSION_SERVICE_COLD_MAP_ENTRIES);
+  assert.equal(bnd.svcStats.refusedWorktreeRecheckedAt, MAX_SESSION_SERVICE_COLD_MAP_ENTRIES);
+
+  const ratio = unb.coldBytes / bnd.coldBytes;
   assert.ok(
     ratio >= 5,
-    `expected >= 5x retained-byte reduction on 5,000 sessions, got ${ratio.toFixed(2)}x (${unb.unboundedColdBytes} -> ${bnd.boundedColdBytes})`,
-  );
-  assert.ok(
-    bnd.hubStats.sessionProjectState <= MAX_SESSION_PROJECT_STATE_ENTRIES,
-    `expected bounded sessionProjectState <= ${MAX_SESSION_PROJECT_STATE_ENTRIES}, got ${bnd.hubStats.sessionProjectState}`,
+    `expected >= 5x retained-byte reduction on 5,000 sessions, got ${ratio.toFixed(2)}x (${unb.coldBytes} -> ${bnd.coldBytes})`,
   );
   assert.ok(
     bnd.batchPlateauDelta < 2 * 1024 * 1024,

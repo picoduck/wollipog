@@ -1026,6 +1026,10 @@ export class SessionStore {
   /** Writer locks currently held by this store instance, keyed by sessionId -> owner. Used to pin
    * active sessions against cold-cache LRU eviction without extra filesystem stat calls. */
   private readonly activeLocks = new Map<string, string>();
+  /** Sessions whose releaseLock attempt failed transiently (e.g. EIO or busy guard) and remained
+   * fail-closed in activeLocks until lock ownership can be reconciled once I/O recovers (#5224). */
+  private readonly unverifiedLockReleases = new Set<string>();
+  private reconcilingUnverifiedLock = false;
   /** Sessions currently running an async history-trim copy pass in this store instance. */
   private readonly historyTrimSessions = new Set<string>();
   private readonly cacheLimits: SessionStoreCacheLimits;
@@ -1061,9 +1065,51 @@ export class SessionStore {
     mkdirSync(this.deletedRoot(), { recursive: true });
   }
 
+  /** Reconcile a session whose releaseLock failed transiently once I/O recovers or another store
+   * takes over and releases the stale lock. No-op on healthy active locks (zero syscalls). */
+  private reconcileUnverifiedLock(id: string): void {
+    if (this.reconcilingUnverifiedLock || !this.unverifiedLockReleases.has(id)) return;
+    const owner = this.activeLocks.get(id);
+    if (owner === undefined) {
+      this.unverifiedLockReleases.delete(id);
+      return;
+    }
+    this.reconcilingUnverifiedLock = true;
+    try {
+      if (this.lockDefinitivelyLost(id, owner)) {
+        this.activeLocks.delete(id);
+        this.unverifiedLockReleases.delete(id);
+        return;
+      }
+      const p = this.lockPath(id);
+      let released: boolean | undefined;
+      try {
+        released = this.withLockGuard(id, () => {
+          try {
+            if (readFileSync(p, "utf8") !== owner) return false;
+            rmSync(p, { force: true });
+            return true;
+          } catch {
+            return false;
+          }
+        });
+      } catch {
+        released = undefined;
+      }
+      if (this.activeLocks.get(id) === owner && (released || this.lockDefinitivelyLost(id, owner))) {
+        this.activeLocks.delete(id);
+        this.unverifiedLockReleases.delete(id);
+        if (released) this.forgetLockedHistoryState(id);
+      }
+    } finally {
+      this.reconcilingUnverifiedLock = false;
+    }
+  }
+
   /** Sessions with pending or in-flight flushes, unsynced event appends, active writer locks,
    * or an active trim job are pinned and never evicted from in-memory caches (#5224). */
   private isPinnedSession(id: string): boolean {
+    if (this.unverifiedLockReleases.has(id)) this.reconcileUnverifiedLock(id);
     return (
       this.pending.has(id) ||
       this.flushTimers.has(id) ||
@@ -3932,6 +3978,13 @@ export class SessionStore {
       orphansRemoved: 0,
       errors: 0,
     };
+    if (this.unverifiedLockReleases.size > 0) {
+      const before = this.activeLocks.size;
+      for (const sessionId of [...this.unverifiedLockReleases]) {
+        this.reconcileUnverifiedLock(sessionId);
+      }
+      if (this.activeLocks.size < before) this.evictOverLimitCaches();
+    }
     const sessions = this.listSessions().sort((a, b) => a.sessionId.localeCompare(b.sessionId));
     if (!sessions.length) return result;
     let start = 0;
@@ -4717,6 +4770,7 @@ export class SessionStore {
     this.dirtyEventLogGen.delete(id);
     this.seqReconciled.delete(id);
     this.activeLocks.delete(id);
+    this.unverifiedLockReleases.delete(id);
     this.historyTrimSessions.delete(id);
     this.checkpointCache.delete(id);
     this.historyLayoutCache.delete(id);
@@ -4774,7 +4828,10 @@ export class SessionStore {
     if (published === "created") {
       this.forgetLockedHistoryState(id);
       const confirmed = this.confirmPublishedLock(id, owner);
-      if (confirmed) this.activeLocks.set(id, owner);
+      if (confirmed) {
+        this.activeLocks.set(id, owner);
+        this.unverifiedLockReleases.delete(id);
+      }
       return confirmed;
     }
     if (published === "failed") return false;
@@ -4786,7 +4843,10 @@ export class SessionStore {
     }
     if (outcome === "taken") this.forgetLockedHistoryState(id);
     const acquired = outcome === "taken" || outcome === "mine";
-    if (acquired) this.activeLocks.set(id, owner);
+    if (acquired) {
+      this.activeLocks.set(id, owner);
+      this.unverifiedLockReleases.delete(id);
+    }
     return acquired;
   }
 
@@ -5002,7 +5062,10 @@ export class SessionStore {
     if (published === "created") {
       this.forgetLockedHistoryState(id);
       const confirmed = this.confirmPublishedLock(id, owner);
-      if (confirmed) this.activeLocks.set(id, owner);
+      if (confirmed) {
+        this.activeLocks.set(id, owner);
+        this.unverifiedLockReleases.delete(id);
+      }
       return confirmed;
     }
     if (published !== "unsupported") return false;
@@ -5023,6 +5086,7 @@ export class SessionStore {
     if (taken) {
       this.forgetLockedHistoryState(id);
       this.activeLocks.set(id, owner);
+      this.unverifiedLockReleases.delete(id);
     }
     return taken === true;
   }
@@ -5057,9 +5121,12 @@ export class SessionStore {
           return false;
         }
       }) ?? false;
-      if (refreshed) this.activeLocks.set(id, owner);
-      else if (this.activeLocks.get(id) === owner && this.lockDefinitivelyLost(id, owner)) {
+      if (refreshed) {
+        this.activeLocks.set(id, owner);
+        this.unverifiedLockReleases.delete(id);
+      } else if (this.activeLocks.get(id) === owner && this.lockDefinitivelyLost(id, owner)) {
         this.activeLocks.delete(id);
+        this.unverifiedLockReleases.delete(id);
         this.evictOverLimitCaches();
       }
       return refreshed;
@@ -5084,10 +5151,15 @@ export class SessionStore {
         }
       });
     } catch {
-      return; // the lock stays and goes stale
+      // the lock stays and goes stale; record as unverified so cache eviction can reconcile once I/O recovers
     }
-    if (this.activeLocks.get(id) === owner && (released || this.lockDefinitivelyLost(id, owner))) {
-      this.activeLocks.delete(id);
+    if (this.activeLocks.get(id) === owner) {
+      if (released || this.lockDefinitivelyLost(id, owner)) {
+        this.activeLocks.delete(id);
+        this.unverifiedLockReleases.delete(id);
+      } else {
+        this.unverifiedLockReleases.add(id);
+      }
     }
     if (released) this.forgetLockedHistoryState(id);
     this.evictOverLimitCaches();

@@ -2530,7 +2530,7 @@ type ExcludedRepositoryDetail = { sentence: string; unread: string | null; unrea
 type PreparedMediaCapture = { identity: PreparedMediaIdentity; subject: PreparedMediaSubject; decision: WorkflowDecisionView; operatorValidation?: OperatorVideoValidationPurpose; command: Extract<DurableSessionCommand, { type: "start_session" }> | null };
 
 /** Upper bounds for SessionsService per-session and per-runner ephemeral bookkeeping maps (#5224). */
-export const MAX_SESSION_SERVICE_COLD_MAP_ENTRIES = 1_024;
+export const MAX_SESSION_SERVICE_COLD_MAP_ENTRIES = 512;
 export const MAX_SESSION_SERVICE_SWEEP_CURSORS = 512;
 
 export class SessionsService {
