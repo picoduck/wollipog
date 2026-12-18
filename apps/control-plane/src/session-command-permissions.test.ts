@@ -1357,6 +1357,19 @@ test("multi-batch async permission refresh keeps at most one in-flight send and 
 
   received.length = 0;
   holdCallbacks = true;
+  // Prefill 40 small non-coalescing session_events before the scope change so outbound backlog starts > 32 (CR-7.1).
+  let nextEventSeq = 1;
+  for (let i = 0; i < 40; i++) {
+    hub.sessionEvent({
+      id: nextEventSeq,
+      sessionId: "s_batch_000",
+      seq: nextEventSeq,
+      ts: 4_000 + nextEventSeq,
+      payload: { kind: "agent_message", text: `prefill ${nextEventSeq}` },
+    });
+    nextEventSeq += 1;
+  }
+
   assert.equal(db.setResourceScope({
     resource: "session", resourceId: "s_batch_075", now: 5_000,
     scope: { organizationId: local.organizationId, owner: { kind: "organization", organizationId: local.organizationId } },
@@ -1365,34 +1378,36 @@ test("multi-batch async permission refresh keeps at most one in-flight send and 
 
   assert.equal(maxInFlight, 1, "initial refresh batch starts at most one in-flight send");
 
-  // Keep unrelated live traffic queued across completions so outbound is never empty while draining.
+  // Add one new non-coalescing event on EVERY completion so the backlog stays active until target arrives.
+  const privateHub = hub as unknown as { uiClients: Map<unknown, { outbound?: unknown[] }> };
   let liveTicks = 0;
-  let targetDelivered = false;
-  while (heldCallbacks.length > 0 && liveTicks < 400) {
+  let targetDeliveredWhileBacklogActive = false;
+  while (heldCallbacks.length > 0 && liveTicks < 250 && !targetDeliveredWhileBacklogActive) {
     assert.ok(heldCallbacks.length <= 1, `expected at most 1 in-flight send, got ${heldCallbacks.length}`);
-    if (!targetDelivered && liveTicks < 120) {
-      hub.sessionEvent({
-        id: liveTicks + 1,
-        sessionId: "s_batch_000",
-        seq: liveTicks + 1,
-        ts: 6_000 + liveTicks,
-        payload: { kind: "agent_message", text: `tick ${liveTicks}` },
-      });
-    }
     const next = heldCallbacks.shift()!;
     next();
+    hub.sessionEvent({
+      id: nextEventSeq,
+      sessionId: "s_batch_000",
+      seq: nextEventSeq,
+      ts: 6_000 + nextEventSeq,
+      payload: { kind: "agent_message", text: `tick ${nextEventSeq}` },
+    });
+    nextEventSeq += 1;
     assert.ok(heldCallbacks.length <= 1, `at most 1 in-flight send after completion, got ${heldCallbacks.length}`);
     liveTicks += 1;
+    const backlogSize = privateHub.uiClients.get(asyncSocket)?.outbound?.length ?? 0;
     if (
       received.some(
         (m) => m.type === "session_upsert" && m.session.id === "s_batch_075" && m.session.commandPermissions?.stopBackgroundJob?.allowed === true,
       )
     ) {
-      targetDelivered = true;
+      assert.ok(backlogSize >= 35, `expected backlog to remain active when verdict arrived, got ${backlogSize}`);
+      targetDeliveredWhileBacklogActive = true;
     }
   }
 
-  assert.equal(closedCode, undefined, "socket stayed connected throughout multi-batch refresh under live traffic");
+  assert.equal(closedCode, undefined, "socket stayed connected throughout multi-batch refresh under active 40+ backlog");
   assert.equal(maxInFlight, 1, "pump remained the sole dispatcher with strictly <= 1 in-flight send");
-  assert.equal(targetDelivered, true, "tail target session received updated verdict despite continuous live traffic");
+  assert.equal(targetDeliveredWhileBacklogActive, true, "tail target session received updated verdict while backlog stayed active");
 });

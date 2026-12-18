@@ -583,6 +583,33 @@ test("SessionStore bounds lock-guard retry work per eviction and maintenance pas
   );
   assert.equal(store.cacheStats().pinnedSessions, 5, "affected entries remain pinned while guards are busy");
 
+  // Case 2 (CR-7.2): when all caches are below their limits and failed releases are in backoff,
+  // flushing metadata on an unrelated session must perform zero probes of those lock files.
+  const underLimitStore = new SessionStore(root, undefined, undefined, false, { meta: 16 });
+  for (const id of failedIds) {
+    underLimitStore.acquireLock(id, "runner-b");
+    underLimitStore.releaseLock(id, "runner-b"); // fails because busy guard is still installed -> unverified
+  }
+  // Put all 5 failed releases into backoff via one reconciliation attempt each.
+  for (const id of failedIds) underLimitStore.evictColdSession(id);
+
+  const failedLockPaths = new Set(failedIds.map((id) => join(root, id, "lock")));
+  let lockFileReads = 0;
+  const originalReadFileSync = fs.readFileSync;
+  fs.readFileSync = ((path: fs.PathOrFileDescriptor, options?: unknown) => {
+    if (failedLockPaths.has(String(path))) lockFileReads += 1;
+    return originalReadFileSync(path, options as never);
+  }) as typeof fs.readFileSync;
+  syncBuiltinESMExports();
+  try {
+    underLimitStore.patchMeta("s6", { title: "Unrelated Flush" });
+    underLimitStore.flush("s6");
+  } finally {
+    fs.readFileSync = originalReadFileSync;
+    syncBuiltinESMExports();
+  }
+  assert.equal(lockFileReads, 0, "unrelated metadata flush performs zero lock probes when caches are within limits");
+
   for (const id of failedIds) rmSync(join(root, id, "lock.guard"), { force: true });
 });
 

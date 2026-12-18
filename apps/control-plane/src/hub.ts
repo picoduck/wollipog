@@ -289,6 +289,7 @@ interface OutboundFrame {
   coalesceKey?: string;
   sessionUpsert?: SessionUpsertIdentity;
   removedSessionId?: string;
+  eventSessionId?: string;
 }
 
 interface SessionUpsertIdentity {
@@ -356,7 +357,7 @@ interface UiClientInfo {
   sentCommandPermissions?: Map<string, string>;
   sentCommandPermissionsOverflowed?: boolean;
   /** Resumable command-permission refresh queue for async sockets after visibility/permission overflow (#5224). */
-  pendingPermissionRefresh?: { ids: string[]; index: number; draining?: boolean };
+  pendingPermissionRefresh?: { ids: string[]; index: number; preferNext?: boolean };
   /** Only dispatched frames are inventory bases. A queued frame can still be coalesced away. */
   sentSessionUpserts?: Map<string, SessionUpsertIdentity>;
   backgroundObservationWindowStartedAt?: number;
@@ -1577,8 +1578,8 @@ export class Hub {
         const candidates = new Set<string>(unarchivedIds);
         for (const id of info.visibleSessionIds ?? []) candidates.add(id);
         for (const id of info.sentCommandPermissions.keys()) candidates.add(id);
-        info.pendingPermissionRefresh = { ids: [...candidates], index: 0 };
-        this.drainPermissionRefresh(client, info);
+        info.pendingPermissionRefresh = { ids: [...candidates], index: 0, preferNext: true };
+        this.pumpUiClient(client, info);
         continue;
       }
       const candidates: string[] = [];
@@ -1587,51 +1588,67 @@ export class Hub {
         candidates.push(sessionId);
       }
       if (candidates.length === 0) continue;
-      info.pendingPermissionRefresh = { ids: candidates, index: 0 };
-      this.drainPermissionRefresh(client, info);
+      info.pendingPermissionRefresh = { ids: candidates, index: 0, preferNext: true };
+      this.pumpUiClient(client, info);
     }
   }
 
-  /** Drain queued command-permission refreshes in bounded chunks so async sockets never overflow
-   * MAX_UI_QUEUED_MESSAGES during large admin refreshes (#5224). When `dispatch` is false, caller
-   * (`pumpUiClient`) remains the sole dispatcher so at most one async send is ever in flight. */
-  private drainPermissionRefresh(client: Socket, info: UiClientInfo, dispatch = true): void {
+  /** Pull the next changed command-permission frame on demand so pumpUiClient can fairly interleave
+   * permission refreshes with live outbound traffic without queueing bursts onto outbound (#5224). */
+  private nextPermissionRefreshFrame(client: Socket, info: UiClientInfo): OutboundFrame | undefined {
     const pending = info.pendingPermissionRefresh;
     const principal = info.principal;
-    if (!pending || pending.draining || !principal || !info.sentCommandPermissions || this.uiClients.get(client) !== info) {
-      return;
+    if (!pending || !principal || !info.sentCommandPermissions || this.uiClients.get(client) !== info) {
+      return undefined;
     }
-    const MAX_REFRESH_QUEUED = 32;
-    const MAX_REFRESH_BYTES = Math.floor(MAX_UI_BUFFERED_BYTES / 4);
-    pending.draining = true;
-    try {
-      while (pending.index < pending.ids.length) {
-        if (this.uiClients.get(client) !== info || info.pendingPermissionRefresh !== pending) return;
-        if ((info.outbound?.length ?? 0) >= MAX_REFRESH_QUEUED || (info.queuedBytes ?? 0) >= MAX_REFRESH_BYTES) {
-          break;
-        }
-        const sessionId = pending.ids[pending.index++]!;
-        if (!this.db.canAccessSession(principal, sessionId)) continue;
-        if (this.isHiddenIndefiniteReminderSession(info, sessionId)) continue;
-        const session = this.db.getSession(sessionId);
-        if (!session) continue;
-        const view = withSessionCommandPermissions(this.db, principal, this.withQueue(session));
-        const key = permissionsKey(view);
-        if (info.sentCommandPermissions.get(sessionId) === key) continue;
-        if (this.setBoundedMap(info.sentCommandPermissions, sessionId, key, this.maxUiSentCommandPermissions)) {
-          info.sentCommandPermissionsOverflowed = true;
-        }
-        this.safeSend(client, { type: "session_upsert", session: view }, false);
+    const reuseInventory = (info.uiProtocolVersion ?? 0) >= SESSION_UPSERT_BACKGROUND_REUSE_UI_PROTOCOL;
+    while (pending.index < pending.ids.length) {
+      if (this.uiClients.get(client) !== info || info.pendingPermissionRefresh !== pending) return undefined;
+      const sessionId = pending.ids[pending.index++]!;
+      if (!this.db.canAccessSession(principal, sessionId)) continue;
+      if (this.isHiddenIndefiniteReminderSession(info, sessionId)) continue;
+      const session = this.db.getSession(sessionId);
+      if (!session) continue;
+      const view = withSessionCommandPermissions(this.db, principal, this.withQueue(session));
+      const key = permissionsKey(view);
+      if (info.sentCommandPermissions.get(sessionId) === key) continue;
+      if (this.setBoundedMap(info.sentCommandPermissions, sessionId, key, this.maxUiSentCommandPermissions)) {
+        info.sentCommandPermissionsOverflowed = true;
       }
+      // Preserve event-before-upsert ordering (#2760): if this exact session already has a queued
+      // event or removal in outbound, enqueue the refresh upsert behind it instead of jumping ahead.
+      if (info.outbound?.some((frame) => frame.eventSessionId === sessionId || frame.removedSessionId === sessionId)) {
+        this.safeSend(client, { type: "session_upsert", session: view }, false);
+        continue;
+      }
+      const upsertMsg: ControlPlaneToUi = { type: "session_upsert", session: view };
+      const projected = projectCampaignStatusForUi(
+        projectBackgroundRetryExhaustionForUi(upsertMsg, info.uiProtocolVersion),
+        info.uiProtocolVersion,
+      );
+      if (projected.type !== "session_upsert") continue;
+      const prepared = prepareSessionUpsert(projected, reuseInventory);
+      const { identity, compactData, fullData } = prepared;
+      const coalesceKey = `session:${identity.id}`;
+      const sent = info.sentSessionUpserts?.get(identity.id);
+      const outbound = info.outbound;
+      const queuedIdx = outbound ? outbound.findIndex((frame) => frame.coalesceKey === coalesceKey) : -1;
+      const queued = queuedIdx === -1 ? undefined : outbound![queuedIdx]!;
+      if ((queued?.sessionUpsert ?? sent)?.digest === identity.digest) continue;
+      if (queuedIdx !== -1 && outbound) {
+        outbound.splice(queuedIdx, 1);
+        info.queuedBytes = Math.max(0, (info.queuedBytes ?? 0) - queued!.bytes);
+      }
+      const data = compactData && sent?.inventoryDigest === identity.inventoryDigest ? compactData : fullData();
       if (pending.index >= pending.ids.length && info.pendingPermissionRefresh === pending) {
         info.pendingPermissionRefresh = undefined;
       }
-    } finally {
-      pending.draining = false;
+      return { data, bytes: Buffer.byteLength(data, "utf8"), coalesceKey, sessionUpsert: identity };
     }
-    if (dispatch && this.uiClients.get(client) === info) {
-      this.pumpUiClient(client, info);
+    if (info.pendingPermissionRefresh === pending) {
+      info.pendingPermissionRefresh = undefined;
     }
+    return undefined;
   }
 
   /** Role changes can turn a socket that connected as admin into a scoped member. Close every
@@ -2456,7 +2473,9 @@ export class Hub {
           info.snapshotVisibilityChanges?.projects.set(projected.project.id,true);
         }
         this.sendRaw(client, clientData, this.coalesceKey(projected), undefined,
-          projected.type === "session_removed" ? projected.sessionId : undefined);
+          projected.type === "session_removed" ? projected.sessionId : undefined,
+          true,
+          projected.type === "session_event" ? projected.event.sessionId : undefined);
       }
     }
   }
@@ -2587,10 +2606,17 @@ export class Hub {
   }
 
   private sendRaw(client: Socket, data: string, coalesceKey?: string, sessionUpsert?: SessionUpsertIdentity,
-    removedSessionId?: string, pump = true): void {
+    removedSessionId?: string, pump = true, eventSessionId?: string): void {
     const info = this.uiClients.get(client);
     if (!info) return;
-    const frame: OutboundFrame = { data, bytes: Buffer.byteLength(data, "utf8"), coalesceKey, sessionUpsert, removedSessionId };
+    const frame: OutboundFrame = {
+      data,
+      bytes: Buffer.byteLength(data, "utf8"),
+      coalesceKey,
+      sessionUpsert,
+      removedSessionId,
+      eventSessionId,
+    };
     const outbound = info.outbound ??= [];
     const queuedBytes = info.queuedBytes ?? 0;
     const replaceIndex = coalesceKey === undefined
@@ -2613,8 +2639,6 @@ export class Hub {
   }
 
   private pumpUiClient(client: Socket, info: UiClientInfo): void {
-    const MAX_REFRESH_QUEUED = 32;
-    const MAX_REFRESH_BYTES = Math.floor(MAX_UI_BUFFERED_BYTES / 4);
     for (;;) {
       if (info.preparingSnapshot || info.sending || this.uiClients.get(client) !== info) return;
       const initial = info.initialFrames?.[info.initialFrameIndex ?? 0];
@@ -2628,17 +2652,26 @@ export class Hub {
           info.snapshotAccessRevision = revision;
         }
       }
-      if (
-        initial === undefined &&
-        info.pendingPermissionRefresh &&
-        (info.outbound?.length ?? 0) < MAX_REFRESH_QUEUED &&
-        (info.queuedBytes ?? 0) < MAX_REFRESH_BYTES
-      ) {
-        this.drainPermissionRefresh(client, info, false);
+      let frame: OutboundFrame | undefined;
+      let fromOutbound = false;
+      if (initial !== undefined) {
+        frame = { data: initial, bytes: Buffer.byteLength(initial) };
+      } else {
+        const hasOutbound = (info.outbound?.length ?? 0) > 0;
+        const pending = info.pendingPermissionRefresh;
+        const outboundUnderPressure =
+          (info.outbound?.length ?? 0) >= MAX_UI_QUEUED_MESSAGES - 64 ||
+          (info.queuedBytes ?? 0) >= Math.floor((MAX_UI_BUFFERED_BYTES * 3) / 4);
+        if (pending && (!hasOutbound || (pending.preferNext && !outboundUnderPressure))) {
+          frame = this.nextPermissionRefreshFrame(client, info);
+          if (frame && info.pendingPermissionRefresh === pending) pending.preferNext = false;
+        }
+        if (!frame && (info.outbound?.length ?? 0) > 0) {
+          frame = info.outbound!.shift();
+          fromOutbound = true;
+          if (info.pendingPermissionRefresh) info.pendingPermissionRefresh.preferNext = true;
+        }
       }
-      const frame: OutboundFrame | undefined = initial === undefined
-        ? info.outbound?.shift()
-        : { data: initial, bytes: Buffer.byteLength(initial) };
       if (!frame) return;
       if (initial !== undefined) {
         info.initialFrameIndex = (info.initialFrameIndex ?? 0) + 1;
@@ -2646,7 +2679,9 @@ export class Hub {
           info.initialFrames = undefined;
           info.snapshotSessionIds = undefined;
         }
-      } else info.queuedBytes = Math.max(0, (info.queuedBytes ?? 0) - frame.bytes);
+      } else if (fromOutbound) {
+        info.queuedBytes = Math.max(0, (info.queuedBytes ?? 0) - frame.bytes);
+      }
       if ((client.bufferedAmount ?? 0) + frame.bytes > MAX_UI_BUFFERED_BYTES) {
         this.evictUiClient(client, info, 1013, "client is too slow; reconnect for fresh state");
         return;

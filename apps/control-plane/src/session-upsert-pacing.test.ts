@@ -525,38 +525,47 @@ test("expired pacing entries are reclaimed after quiet bursts and on last dashbo
   );
 });
 
-test("expired pacing entries are reclaimed when trailing flush views match the last send (CR-6.3)", (t) => {
+test("expired pacing entries are reclaimed when trailing flush views match the last send (CR-6.3, CR-7.3)", (t) => {
   const h = harness(t);
   const dashboard = new Dashboard();
   h.hub.addUiClient(dashboard);
   h.hub.attachRunner(RUNNER_ID, { send() {} });
 
   const ids: string[] = [];
+  const sentPreviews = new Map<string, string | null>();
   for (let i = 0; i < 8; i++) {
     const id = `s_revert_${i}`;
     ids.push(id);
     startSession(h, id);
-    h.db.raw().prepare("UPDATE sessions SET preview=? WHERE id=?").run(`orig-${i}`, id);
-    h.hub.sessionChangedById(id, false);
+    // Capture the exact preview actually delivered to the dashboard on the initial send.
+    sentPreviews.set(id, dashboard.upserts(id).at(-1)?.preview ?? null);
   }
   assert.equal(h.hub.cacheStats().sessionUpsertPacing, 8);
 
-  // Schedule trailing timers by changing only preview (a streaming field), then restore original preview before flush.
+  // Schedule trailing timers by changing only preview (a streaming field), then restore the exact last-sent preview before flush.
   t.mock.timers.tick(20);
   for (let i = 0; i < ids.length; i++) {
     h.db.raw().prepare("UPDATE sessions SET preview=? WHERE id=?").run(`temp-${i}`, ids[i]!);
     h.hub.sessionChangedById(ids[i]!, false);
   }
-  for (let i = 0; i < ids.length; i++) {
-    h.db.raw().prepare("UPDATE sessions SET preview=? WHERE id=?").run(`orig-${i}`, ids[i]!);
+  for (const id of ids) {
+    h.db.raw().prepare("UPDATE sessions SET preview=? WHERE id=?").run(sentPreviews.get(id) ?? null, id);
   }
 
-  // Keep dashboard connected and advance two pacing intervals with zero new traffic.
+  const upsertCountBeforeFlush = dashboard.frames.filter((f) => f.type === "session_upsert").length;
+
+  // Keep dashboard connected and advance ONE pacing interval with zero new traffic:
+  // the trailing flush sees the reverted view matching the last send, sends no new upsert, and reclaims all 8 entries.
   t.mock.timers.tick(SESSION_STREAMING_UPSERT_INTERVAL_MS);
-  t.mock.timers.tick(SESSION_STREAMING_UPSERT_INTERVAL_MS);
+  const upsertCountAfterFlush = dashboard.frames.filter((f) => f.type === "session_upsert").length;
+  assert.equal(
+    upsertCountAfterFlush,
+    upsertCountBeforeFlush,
+    "trailing flush sends no changed upsert when persisted view matches the last sent view",
+  );
   assert.equal(
     h.hub.cacheStats().sessionUpsertPacing,
     0,
-    "trailing flush reclaims expired pacing entries even when persisted view reverted to the last sent view",
+    "trailing flush immediately reclaims expired pacing entries when persisted view matches the last sent view",
   );
 });

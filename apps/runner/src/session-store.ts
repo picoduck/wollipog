@@ -1078,10 +1078,14 @@ export class SessionStore {
     try {
       // Allocate the pass's guard-retry budget in rotating unverifiedLockReleases order rather than
       // fixed cache LRU order so a chronically busy older entry cannot starve a recovered newer entry.
+      // Skip sessions currently in backoff without probing their lock files.
       if (preReconcileRoundRobin && this.reconcileGuardBudget > 0 && this.unverifiedLockReleases.size > 0) {
+        const now = Date.now();
         for (const sessionId of [...this.unverifiedLockReleases]) {
           if (this.reconcileGuardBudget <= 0) break;
           if (this.maintenanceReconcileRemaining !== null && this.maintenanceReconcileRemaining <= 0) break;
+          const backoff = this.unverifiedLockRetryAfter.get(sessionId);
+          if (backoff && backoff.until > now) continue;
           this.reconcileUnverifiedLock(sessionId);
         }
       }
@@ -1286,6 +1290,17 @@ export class SessionStore {
   }
 
   private evictOverLimitCaches(): void {
+    const anyOverLimit =
+      this.cache.size > this.cacheLimits.meta ||
+      this.checkpointCache.size > this.cacheLimits.checkpoint ||
+      this.historyIndexInfoCache.size > this.cacheLimits.historyIndexInfo ||
+      this.historyBoundaryCache.size > this.cacheLimits.historyBoundary ||
+      this.eventProjectionIndexes.size > this.cacheLimits.eventProjectionIndex ||
+      this.verifiedHistorySegments.size > this.cacheLimits.verifiedHistorySegments ||
+      this.historyLayoutCache.size > this.cacheLimits.historyLayout ||
+      this.historyIndexFiles.size > this.cacheLimits.historyIndexFiles ||
+      this.seqReconciled.size > this.cacheLimits.meta;
+    if (!anyOverLimit) return;
     this.withReconcilePass(1, () => {
       if (this.cache.size > this.cacheLimits.meta) {
         this.evictLru(
