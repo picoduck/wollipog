@@ -353,7 +353,9 @@ export function buildCodexTurnParams(
   const gitWritableRoots = selectedGitRoots.length
     ? [...selectedGitRoots, ...ownedWorktreeWritableRoots(cwd, ownedWorktrees)]
     : selectedGitRoots;
-  if (runtimeDirectory && cfg.permissionMode !== "read-only") gitWritableRoots.push(runtimeDirectory);
+  // A carried :workspace profile already grants TMPDIR (set to the private runtime leaf at
+  // launch). Keep it carried: a legacy policy would suppress its hook-state deny.
+  const workspaceWritableRoots = [...gitWritableRoots, ...(runtimeDirectory ? [runtimeDirectory] : [])];
   const configuredMode = cfg.permissionMode || AUTO_REVIEW_MODE;
   // Full access would let the provider unlink the worktree root or its shared Git registration
   // without crossing an approval boundary. Preserve every restricted mode, but narrow this one
@@ -369,7 +371,7 @@ export function buildCodexTurnParams(
       sandbox_approval: false,
       skill_approval: false,
     } }, approvalsReviewer: "auto_review", sandboxPolicy: outerSandbox ? externalSandboxPolicy(outerSandbox) : {
-      type: "workspaceWrite", writableRoots: [cwd, ...gitWritableRoots], networkAccess: true,
+      type: "workspaceWrite", writableRoots: [cwd, ...workspaceWritableRoots], networkAccess: true,
       excludeTmpdirEnvVar: true, excludeSlashTmp: true,
     }, cwd,
       ...(cfg.model && cfg.model !== "default" ? { model: cfg.model } : {}),
@@ -390,10 +392,10 @@ export function buildCodexTurnParams(
     codexPermissionProfileBase(mode) === activeProfileBase;
   const sandboxPolicy = {
     type: sandboxType,
-    ...(sandboxType === "workspaceWrite" && (gitWritableRoots.length > 0 || projectSharedWritableRoots.length > 0)
+    ...(sandboxType === "workspaceWrite" && (workspaceWritableRoots.length > 0 || projectSharedWritableRoots.length > 0)
       // An explicit root list is a complete workspace declaration at the App Server boundary.
       // Keep the selected worktree alongside its narrowly selected Git admin descendants.
-      ? { writableRoots: [cwd, ...gitWritableRoots, ...projectSharedWritableRoots] }
+      ? { writableRoots: [cwd, ...workspaceWritableRoots, ...projectSharedWritableRoots] }
       : {}),
   };
   // A profile carried by the launch cannot express the outer boundary, so this turn sends it.

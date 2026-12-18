@@ -44,11 +44,14 @@ test("native sandboxed Codex gets private runtime storage, narrow mounts, and se
       assert.deepEqual(params.sandboxPolicy.writableRoots, [repository, directory]);
       assert.ok(!params.sandboxPolicy.writableRoots.includes(store.sessionPath("first")));
     }
+    const workspace = buildCodexTurnParams({ permissionMode: "auto-review" }, "t", repository, [], undefined, [], ":workspace", false, [], [], null, directory);
+    assert.equal(workspace.sandboxPolicy, undefined, "the workspace deny profile stays active using its TMPDIR grant");
     const readOnly = buildCodexTurnParams({ permissionMode: "read-only" }, "t", repository, [], undefined, [], ":read-only", false, [], [], null, directory);
     assert.equal(readOnly.sandboxPolicy, undefined, "the read-only deny profile stays active");
     assert.equal(await (manager as any).acquireAdmission("first"), true);
     assert.equal(await (manager as any).launch(store.readMeta("first")), true);
     assert.equal(captured[0]!.env.XDG_RUNTIME_DIR, directory);
+    assert.equal(captured[0]!.env.TMPDIR, directory);
     assert.equal(captured[0]!.codexRuntimeDirectory, directory);
     let isolationState: any;
     const bwrapManager = new SessionManager(() => {}, () => {}, store, "runner", undefined, undefined, root, 1,
