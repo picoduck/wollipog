@@ -19370,6 +19370,10 @@ button.setting-row { cursor: pointer; }
     gap: var(--space-0-5) var(--space-2);
   }
   .session-options-access :is(.setting-row-text, .setting-row-label) { display: contents; }
+  /* Field labels and values keep both defaults on one line even in DejaVu Sans.
+     The descriptions retain the full column and longer values can still wrap. */
+  .session-options-access .setting-row-title { font: var(--type-label); }
+  .session-options-access .setting-row-value-text { font: var(--type-small); }
   .session-options-access .setting-row-control { grid-area: 1 / 2; }
   .session-options-access .setting-row-desc { grid-column: 1 / -1; }
   .session-options-body .setting-row-number .input-affix { align-self: flex-end; }
