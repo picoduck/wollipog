@@ -25,7 +25,7 @@ const openPullRequest = (number: number) => ({ number, title: "Work", url: `http
 /** Each gap's code and work item, without its derived action and summary. */
 const gapNames = (gaps: IssueClosureDeliveryGap[] | null | undefined) => gaps?.map((gap) => ({ code: gap.code, workItemId: gap.workItemId }));
 
-function harness(full = true, maximum = 5, issues = [100], databasePath = ":memory:") {
+function harness(full = true, maximum = 5, issues = [100], databasePath = ":memory:", launch = "team/repo") {
   const db = ControlPlaneDb.open(databasePath);
   const principal: HumanPrincipal = { ...db.localIdentityContext(), kind: "human", actorId: db.localIdentityContext().userId };
   const metadata: RunnerMetadata = { runnerId: "r", hostname: "test", os: "linux", version: "test",
@@ -33,7 +33,7 @@ function harness(full = true, maximum = 5, issues = [100], databasePath = ":memo
       driver: "codex-app-server", context: { kind: "native" }, available: true }] };
   db.registerRunner(metadata, 1, PROTOCOL_VERSION);
   const policy = resolveOrchestratorCampaignPolicy(DEFAULT_ORCHESTRATOR_DEFAULTS, "system_default");
-  policy.issueScope = { repository: "team/repo", issueNumbers: issues, revision: 1, authorizedByUserId: principal.userId, authorizedAt: 1 };
+  policy.issueScope = { repository: launch, issueNumbers: issues, revision: 1, authorizedByUserId: principal.userId, authorizedAt: 1 };
   policy.issueNumbers = issues;
   for (const id of ["root", "child"]) {
     db.createSession({ id, runnerId: "r", workspaceId: "w", agentId: "codex", title: id, useWorktree: false, driver: "codex-app-server", now: 1, config: {},
@@ -48,18 +48,18 @@ function harness(full = true, maximum = 5, issues = [100], databasePath = ":memo
     if (message.type === "campaign_issue_scope") {
       if (message.operation === "failed_run_inspect") throw new Error("Unexpected failure inspection");
       if (message.operation === "publication_inspect") return { type: "campaign_issue_scope_result", requestId, sessionId: message.sessionId,
-        ok: state.publicationOk, repository: "team/repo", publicationDigest: issueEvidenceDigest({ sanitizedTitle: message.sanitizedTitle, sanitizedBody: message.sanitizedBody, labels: message.labels }),
+        ok: state.publicationOk, repository: launch, publicationDigest: issueEvidenceDigest({ sanitizedTitle: message.sanitizedTitle, sanitizedBody: message.sanitizedBody, labels: message.labels }),
         ...(state.subjectSearch ? { duplicateSearch: "subject" as const } : {}) };
-      return { type: "campaign_issue_scope_result", requestId, sessionId: message.sessionId, ok: true, repository: "team/repo",
+      return { type: "campaign_issue_scope_result", requestId, sessionId: message.sessionId, ok: true, repository: launch,
         ...(message.operation === "synchronize" ? { revision: message.scope.revision } : message.operation === "grant_issue_numbers" ? { issueNumbersGrant: "applied" as const } : { candidates: (message.issues ?? [100, 101]).map((number) =>
-          ({ issue: { repository: "team/repo", number }, title: message.publication?.sanitizedTitle ?? state.publicationTitles[number] ?? `Issue ${number}`, source: "sub_issue" as const })) }) };
+          ({ issue: { repository: launch, number }, title: message.publication?.sanitizedTitle ?? state.publicationTitles[number] ?? `Issue ${number}`, source: "sub_issue" as const })) }) };
     }
     if (message.type === "github_issue_closure") {
       state.closureMessages.push(message);
       if (message.operation === "execute" && message.prepare) return { type: "github_issue_closure_result", requestId, sessionId: message.sessionId, ok: true, prepared: true };
       if (message.operation !== "inspect") { state.executes++; return { type: "github_issue_closure_result", requestId, sessionId: message.sessionId, ok: true,
         result: { outcome: "uncertain", completedAt: Date.now() } }; }
-      return { type: "github_issue_closure_result", requestId, sessionId: message.sessionId, ok: true, inspection: { repository: "team/repo", issue: message.issue,
+      return { type: "github_issue_closure_result", requestId, sessionId: message.sessionId, ok: true, inspection: { repository: launch, issue: message.issue,
         title: "Issue", url: `https://github.com/team/repo/issues/${message.issue}`, state: "OPEN", forgeDigest: "a".repeat(64),
         openPullRequests: state.openPR === false ? [] : [openPullRequest(state.openPR === true ? 10 : state.openPR)],
         ...(message.campaignPullRequests === undefined ? {} : { campaignPullRequests: message.campaignPullRequests }),
@@ -77,9 +77,9 @@ function harness(full = true, maximum = 5, issues = [100], databasePath = ":memo
     delegatablePolicyIds: [], issueAuthority: { epics: issues, relatedFollowUps: true, maxIssues: maximum, closureReasons: ["completed", "not_planned"] } }, 1, principal).ok);
   const approve = (d: WorkflowDecisionView) => svc.resolveWorkflowDecision("root", "root", d.occurrenceId, { outcome: "approve" }, d.authority,
     d.authority === "human" ? { kind: "human", id: principal.userId } : { kind: "agent", id: "root" }, () => true);
-  const proposal = (requestId: string, number = 101) => svc.proposeCampaignIssueScope("root", { requestId, expectedRevision: 1, additions: [{repository:"team/repo",number}],
+  const proposal = (requestId: string, number = 101) => svc.proposeCampaignIssueScope("root", { requestId, expectedRevision: 1, additions: [{repository:launch,number}],
     removals: [], explanation: "Verified intended member", lineage: { kind: "epic", epic: 100 } });
-  assert.ok(svc.recordCampaignPlan("root", {items:[{key:"issue:100",issue:{repository:"team/repo",number:100}}],planComplete:true}).ok);
+  assert.ok(svc.recordCampaignPlan("root", {items:[{key:"issue:100",issue:{repository:launch,number:100}}],planComplete:true}).ok);
   const page = db.campaignWorkLedger.page("root", {state:"all",limit:100},Date.now()); assert.ok(page.ok);
   const item = page.data.items[0]!;
   return { db, svc, hub, metadata, principal, state, approve, proposal, item, logs };
@@ -5436,10 +5436,10 @@ function recordPublication(h: ReturnType<typeof harness>, repository: string, ti
 
 /** team/repo (the root's), team/api on r2 and team/web on r3, with team/api#50 in the scope and the
  * work it names planned. Every runner request is recorded with who was asked. */
-function multiRepositoryCampaign() {
-  const h = harness();
-  const runner = (runnerId: string, id: string, path: string) => h.db.registerRunner({ runnerId, hostname: runnerId, os: "linux", version: "test", workspaces: [{ id, name: id, path }], agents: [],
-    runtime: { maxConcurrentSessions: 4, campaignLaunchInspection: { version: 4 } } as RunnerMetadata["runtime"] }, 1, PROTOCOL_VERSION);
+function multiRepositoryCampaign(launch = "team/repo", apiRepository = "team/api") {
+  const h = harness(true, 5, [100], ":memory:", launch);
+  const runner = (runnerId: string, id: string, path: string, version = PROTOCOL_VERSION) => h.db.registerRunner({ runnerId, hostname: runnerId, os: "linux", version: "test", workspaces: [{ id, name: id, path }], agents: [],
+    runtime: { maxConcurrentSessions: 4, campaignLaunchInspection: { version: 4 } } as RunnerMetadata["runtime"] }, 1, version);
   runner("r2", "a", "/repos/api");
   runner("r3", "b", "/repos/web");
   const project = h.db.createProject({ name: "Multi" });
@@ -5448,18 +5448,18 @@ function multiRepositoryCampaign() {
   h.db.raw().prepare("UPDATE sessions SET project_id=? WHERE id IN ('root','child')").run(project.id);
   const policy = h.db.getSession("root")!.orchestratorPolicy!;
   if (policy.control?.mode !== "full_control") throw new Error("fixture control expected");
-  policy.control.boundary.repositories = [{ repository: "team/repo", locationIds: [] }, { repository: "team/api", locationIds: [api.id] }, { repository: "team/web", locationIds: [web.id] }];
-  policy.issueScope!.issues = [{ repository: "team/api", number: 50 }, { repository: "team/repo", number: 100 }];
+  policy.control.boundary.repositories = [{ repository: launch, locationIds: [] }, { repository: apiRepository, locationIds: [api.id] }, { repository: "team/web", locationIds: [web.id] }];
+  policy.issueScope!.issues = [{ repository: apiRepository, number: 50 }, { repository: launch, number: 100 }];
   h.db.raw().prepare("UPDATE sessions SET orchestrator_policy=? WHERE id='root'").run(JSON.stringify(policy));
   assert.equal(campaignBoundaryCurrent(h.db.getSession("root")!), true);
-  const planned = h.svc.recordCampaignPlan("root", { items: [{ key: "issue:100", issue: { repository: "team/repo", number: 100 } },
-    { key: "issue:50", issue: { repository: "team/api", number: 50 } }], planComplete: true });
+  const planned = h.svc.recordCampaignPlan("root", { items: [{ key: "issue:100", issue: { repository: launch, number: 100 } },
+    { key: "issue:50", issue: { repository: apiRepository, number: 50 } }], planComplete: true });
   assert.ok(planned.ok, planned.error ?? "plan");
   const page = h.db.campaignWorkLedger.page("root", { state: "all", limit: 100 }, Date.now());
   assert.ok(page.ok);
   const origin = (repository: string) => page.data.items.find((item) => item.issue?.repository === repository)!.id;
 
-  const repositories: Record<string, string> = { r2: "team/api", r3: "team/web" };
+  const repositories: Record<string, string> = { r2: apiRepository, r3: "team/web" };
   const inspections: string[] = [];
   const actions: Array<{ runnerId: string; kind: string; location?: unknown; action: unknown }> = [];
   const control = { answer: (kind: string): Record<string, unknown> => kind === "issue_publication" ? { outcome: "published", issue: 77 } : { outcome: "uncertain" },
@@ -5496,6 +5496,53 @@ function multiRepositoryCampaign() {
   const perform = (decision: WorkflowDecisionView) => h.svc.executeWorkflowDecision("child", decision.occurrenceId, { resourceDigest: decision.resourceDigest });
   return { h, origin, inspections, actions, control, approved, perform, runner };
 }
+
+test("GitLab publication uses the authorized launch or nested project and reconciles only verified receipts (#5320)", async () => {
+  const launch = "gitlab.example.com/team/repo";
+  const api = "api.example.com/team/sub/api";
+  for (const repository of [launch, api]) {
+    const c = multiRepositoryCampaign(launch, api);
+    try {
+      const snapshot = recordPublication(c.h, repository, "Repair GitLab Workflow", c.origin(repository));
+      const outside = c.h.svc.createWorkflowDecision("child", { requestId: "foreign", resourceKey: "foreign",
+        resourceSnapshot: { ...snapshot, repository: "other.example.com/team/private" } });
+      assert.equal(outside.ok, false);
+      const decision = await c.approved("gitlab", snapshot);
+      const old = RUNNER_CAPABILITY_MIN_PROTOCOL.gitlabIssuePublication - 1;
+      const setVersion = (version: number) => repository === launch
+        ? c.h.db.registerRunner(c.h.metadata, Date.now(), version) : c.runner("r2", "a", "/repos/api", version);
+      setVersion(old);
+      const blocked = await c.perform(decision);
+      assert.match(blocked.error ?? "", /newer runner for GitLab issue publication/);
+      assert.deepEqual(blocked.capabilityRequirement, { requiredRunnerProtocolVersion: old + 1, runnerProtocolVersion: old });
+      const refused = c.h.svc.createWorkflowDecision("child", { requestId: "old", resourceKey: "old", resourceSnapshot: snapshot });
+      assert.deepEqual(refused.capabilityRequirement, blocked.capabilityRequirement);
+      assert.equal(c.actions.length, 0);
+      setVersion(PROTOCOL_VERSION);
+      const changed = await c.h.svc.executeWorkflowDecision("child", decision.occurrenceId, { resourceDigest: "0".repeat(64) });
+      assert.equal(changed.ok, false);
+      assert.equal(c.actions.length, 0);
+      const manual = await c.h.svc.consumeWorkflowDecision("child", decision.occurrenceId, { resourceSnapshot: decision.resourceSnapshot });
+      assert.equal(manual.ok, false);
+      const issueUrl = `https://${repository}/-/issues/77`;
+      c.control.answer = () => ({ outcome: "published", issue: 77, issueUrl });
+      c.control.readbackOk = false;
+      const result = await c.perform(decision);
+      assert.equal(result.data?.forgeAction?.outcome, "uncertain", result.error);
+      assert.equal(c.actions[0]?.runnerId, repository === launch ? "r" : "r2");
+      c.control.readbackOk = true;
+      c.control.answer = () => ({ outcome: "already_published", issue: 77, issueUrl: issueUrl + "1" });
+      const wrongUrl = await c.perform(decision);
+      assert.equal(wrongUrl.data?.forgeAction?.outcome, "uncertain");
+      assert.equal(wrongUrl.data?.forgeAction?.publishedIssueUrl, undefined);
+      c.control.answer = () => ({ outcome: "already_published", issue: 77, issueUrl });
+      const confirmed = await c.perform(decision);
+      assert.equal(confirmed.data?.status, "consumed", confirmed.error);
+      assert.equal(confirmed.data?.forgeAction?.publishedIssueUrl, issueUrl);
+      assert.deepEqual(c.actions.map((a) => a.kind), ["issue_publication", "issue_publication_observe", "issue_publication_observe"]);
+    } finally { c.h.db.close(); }
+  }
+});
 
 test("a same-repository managed publication requires exact forge readback and never recreates an uncertain issue (#4537)", async () => {
   const c = multiRepositoryCampaign();

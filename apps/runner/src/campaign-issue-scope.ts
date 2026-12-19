@@ -2,6 +2,7 @@ import { epicChecklistMembers, campaignPublicationSafe, campaignPublicationSubje
   CAMPAIGN_ISSUE_FACT_LIMITS, type CampaignIssueFacts, type CampaignIssueScopeView, type IssueClosureEpicMembers, type IssueClosureEpicMemberState } from "@wollipog/protocol";
 import { createHash } from "node:crypto";
 import { githubSlug } from "./git-ops.js";
+import { gitlabPublicationTitles } from "./gitlab-issue-publication.js";
 import { gitlabIssueOrigin, readGitlabIssue, readGitlabProject } from "./gitlab-issue-closure.js";
 
 type Run = (command: string, args: string[]) => Promise<string>;
@@ -85,8 +86,6 @@ export class PublishedIssueMismatch extends CampaignIssueScopeRefusal {
     super(`Published issue ${field} differs from its authorization`);
   }
 }
-
-export const GITLAB_PUBLICATION_REFUSAL = "Campaign issue publication supports GitHub repositories only";
 
 /** One requested number's facts (#4103), bounded. Every string is the forge's untrusted text.
  * Labels are never truncated, because the Human Required label floor reads every one: an issue
@@ -237,7 +236,6 @@ export async function readEpicMemberStates(run: Run, repository: string, epic: n
 async function inspectGitlabIssueScope(run: Run, origin: { host: string; project: string }, epic: number | undefined, issues: number[],
   publication: { sanitizedTitle: string; sanitizedBody: string; labels: string[] } | undefined,
   facts = false): Promise<{ repository: string; candidates: Candidates; issueFacts?: CampaignIssueFacts[] }> {
-  if (publication) throw new CampaignIssueScopeRefusal(GITLAB_PUBLICATION_REFUSAL);
   const repository = `${origin.host}/${origin.project}`.toLowerCase();
   const candidates: Candidates = [];
   const reported: CampaignIssueFacts[] = [];
@@ -252,6 +250,11 @@ async function inspectGitlabIssueScope(run: Run, origin: { host: string; project
     for (let offset = 0; offset < numbers.length; offset += 4) {
       results.push(...await Promise.all(numbers.slice(offset, offset + 4).map(async (number) => {
         const issue = await readGitlabIssue(run, project, number, fail);
+        if (publication) {
+          if (issue.title !== publication.sanitizedTitle) throw new PublishedIssueMismatch("title");
+          if (issue.description !== publication.sanitizedBody) throw new PublishedIssueMismatch("body");
+          if (JSON.stringify(issue.labels) !== JSON.stringify([...publication.labels].sort())) throw new PublishedIssueMismatch("labels");
+        }
         if (report) reported.push(issueFacts(number, "issue", issue.state === "OPEN", issue.title, issue.description, issue.labels, issue.assignees));
         return { number, title: issue.title };
       })));
@@ -274,22 +277,28 @@ async function inspectGitlabIssueScope(run: Run, origin: { host: string; project
   return { repository, candidates, ...(facts ? { issueFacts: reported } : {}) };
 }
 
-/** Search both states and the latest issue page; bounded overflow cannot prove deduplication.
- * GitHub only: a GitLab repository is refused with a fixed sentence (#3539). */
+/** Search both states and the latest issue page; bounded overflow cannot prove deduplication. */
 export async function inspectCampaignPublication(run: Run, publication: { sanitizedTitle: string; sanitizedBody: string; labels: string[] }): Promise<{ repository: string; publicationDigest: string; duplicateSearch: "subject" }> {
   if (!campaignPublicationSafe(publication.sanitizedTitle, publication.sanitizedBody, publication.labels)) throw new Error("Publication requires sanitized issue-reporting content");
   const { repository } = await inspectCampaignIssueScope(run);
-  if (campaignRepositoryLocation(repository)?.forge !== "github") throw new CampaignIssueScopeRefusal(GITLAB_PUBLICATION_REFUSAL);
-  const recent = JSON.parse(await run("gh", ["api", "--hostname", "github.com", `repos/${repository}/issues?state=all&sort=created&direction=desc&per_page=100`]));
-  const search = JSON.parse(await run("gh", ["api", "--hostname", "github.com", "search/issues", "-X", "GET", "-f",
-    // Search the subject: a type tag's terms would filter out an older untagged duplicate.
-    `q=repo:${repository} is:issue in:title ${campaignPublicationSubject(publication.sanitizedTitle)}`, "-f", "per_page=100"]));
-  if (!Array.isArray(recent) || !Array.isArray(search.items) || search.incomplete_results !== false || !Number.isSafeInteger(search.total_count) || search.total_count > 100) throw new Error("Duplicate inspection is incomplete");
-  const matches = [...recent, ...search.items].filter((row) => !row.pull_request);
-  if (matches.some((row) => typeof row.title !== "string" || !Number.isSafeInteger(row.number) || typeof row.html_url !== "string" ||
-      !row.html_url.toLowerCase().startsWith(`https://github.com/${repository}/issues/`))) throw new Error("Invalid duplicate evidence");
+  const location = campaignRepositoryLocation(repository);
+  if (!location) throw new Error("Invalid publication repository");
+  const matches = location.forge === "gitlab" ? await gitlabPublicationTitles(run, location, publication.sanitizedTitle)
+    : await githubPublicationTitles(run, repository, publication.sanitizedTitle);
   if (matches.some((row) => campaignPublicationTitle(row.title) === campaignPublicationTitle(publication.sanitizedTitle))) throw new Error("An issue already has this normalized title");
   // Bind the payload, not volatile unrelated tracker rows. Inspection is repeated at consumption.
   const payload = { sanitizedTitle: publication.sanitizedTitle, sanitizedBody: publication.sanitizedBody, labels: publication.labels };
   return { repository, publicationDigest: createHash("sha256").update(JSON.stringify(payload)).digest("hex"), duplicateSearch: "subject" };
+}
+
+async function githubPublicationTitles(run: Run, repository: string, title: string): Promise<{ title: string }[]> {
+  const recent = JSON.parse(await run("gh", ["api", "--hostname", "github.com", `repos/${repository}/issues?state=all&sort=created&direction=desc&per_page=100`]));
+  const search = JSON.parse(await run("gh", ["api", "--hostname", "github.com", "search/issues", "-X", "GET", "-f",
+    // Search the subject: a type tag's terms would filter out an older untagged duplicate.
+    `q=repo:${repository} is:issue in:title ${campaignPublicationSubject(title)}`, "-f", "per_page=100"]));
+  if (!Array.isArray(recent) || !Array.isArray(search.items) || search.incomplete_results !== false || !Number.isSafeInteger(search.total_count) || search.total_count > 100) throw new Error("Duplicate inspection is incomplete");
+  const matches = [...recent, ...search.items].filter((row) => !row.pull_request);
+  if (matches.some((row) => typeof row.title !== "string" || !Number.isSafeInteger(row.number) || typeof row.html_url !== "string" ||
+      !row.html_url.toLowerCase().startsWith(`https://github.com/${repository}/issues/`))) throw new Error("Invalid duplicate evidence");
+  return matches;
 }

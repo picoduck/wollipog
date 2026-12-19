@@ -80,6 +80,7 @@ function gitlabScope(issues: Record<number, { title: string; description?: strin
     const path = args[1]!.toLowerCase();
     const base = `projects/${encodeURIComponent("Platform/Backend/Service")}`.toLowerCase();
     if (path === base) return JSON.stringify({ id: 42, path_with_namespace: "Platform/Backend/Service", web_url: web, default_branch: "main" });
+    if (path.startsWith("projects/42/issues?")) return "[]";
     const number = Number(/\/issues\/(\d+)$/u.exec(path)?.[1]);
     const issue = issues[number];
     if (!path.startsWith(`${base}/issues/`) || !issue) throw Object.assign(new Error("glab failed"), { stderr: "HTTP 404 Not Found", code: 1 });
@@ -121,13 +122,21 @@ test("GitLab scope reads nothing for a bare origin check and refuses unverifiabl
   await assert.rejects(inspectCampaignIssueScope(gitlabScope({}).run, undefined, [2]), /GitLab has no such project, issue or merge request/);
 });
 
-test("campaign issue publication stays GitHub-only", async () => {
+test("GitLab publication searches both states and verifies the exact payload (#5320)", async () => {
   const publication = {sanitizedTitle:"Related repair",sanitizedBody:"## Problem\nFailure\n## Proposed Behavior\nRepair\n## Acceptance Criteria\n- Works\n## Security and Compatibility\nNone",labels:[]};
-  const { run, calls } = gitlabScope({ 10: { title: "Related repair" } });
-  await assert.rejects(inspectCampaignPublication(run, publication), (error: Error) =>
-    error instanceof CampaignIssueScopeRefusal && error.message === "Campaign issue publication supports GitHub repositories only");
-  await assert.rejects(inspectCampaignIssueScope(run, undefined, [10], publication), CampaignIssueScopeRefusal);
-  assert.ok(!calls.some((call) => call[0] === "glab"), "publication is refused before any GitLab read");
+  const { run, calls } = gitlabScope({ 10: { title: publication.sanitizedTitle, description: publication.sanitizedBody } });
+  assert.equal((await inspectCampaignPublication(run, publication)).duplicateSearch, "subject");
+  assert.ok(calls.some((call) => call[2]?.includes("state=all") && call[2]?.includes("search=Related%20repair")));
+  const duplicate = { iid: 4, project_id: 42, title: "[Bug]: Related repair", web_url: "https://gitlab.example.com/Platform/Backend/Service/-/issues/4" };
+  const incident = { ...duplicate, title: "Incident", web_url: "https://gitlab.example.com/Platform/Backend/Service/-/issues/incident/4" };
+  assert.ok((await inspectCampaignPublication(async (cmd, args) =>
+    args[1]?.includes("order_by=") ? JSON.stringify([incident]) : run(cmd, args), publication)).publicationDigest);
+  await assert.rejects(inspectCampaignPublication(async (cmd, args) =>
+    args[1]?.includes("search=") ? JSON.stringify([duplicate]) : run(cmd, args), publication), /normalized title/);
+  assert.equal((await inspectCampaignIssueScope(run, undefined, [10], publication)).candidates.length, 1);
+  for (const change of [{ sanitizedTitle: "Other" }, { sanitizedBody: "Other" }, { labels: ["bug"] }]) {
+    await assert.rejects(inspectCampaignIssueScope(run, undefined, [10], { ...publication, ...change }), CampaignIssueScopeRefusal);
+  }
 });
 
 test("runner resolves native and checklist members, includes the umbrella, and never expands dependencies", async () => {

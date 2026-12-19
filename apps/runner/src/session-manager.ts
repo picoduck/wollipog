@@ -26,6 +26,9 @@ import { parseCampaignCommand, parseCampaignForge, type CampaignCommandResultMes
 import { runCampaignForge } from "./campaign-forge-broker.js";
 import { githubSlug } from "./git-ops.js";
 import { proveWorktreePatchDelivery, type CampaignDeliveredPullRequest, type WorktreePatchDeliveryResult } from "./worktree-patch-delivery.js";
+import { gitlabIssueOrigin } from "./gitlab-issue-closure.js";
+import { gitlabIssuePublication } from "./gitlab-issue-publication.js";
+import type { IssuePublicationSteps } from "./forge-decision-action.js";
 import { contextGlabRunner, type GlabRunner } from "./campaign-gitlab-status.js";
 import { gitlabMergePreflight } from "./gitlab-merge-preflight.js";
 import { githubMergePreflight } from "./github-merge-preflight.js";
@@ -24135,12 +24138,12 @@ export class SessionManager {
    * agent can write is read or executed on its behalf. */
   async forgeDecisionAction(
     message: ForgeDecisionActionMessage,
-    options: { gh?: GhRunner; agentEnv?: (meta: SessionMeta) => Record<string, string> } = {},
+    options: { gh?: GhRunner; glab?: GlabRunner; agentEnv?: (meta: SessionMeta) => Record<string, string> } = {},
   ): Promise<ForgeDecisionActionResultMessage> {
     const base = { type: "forge_decision_action_result" as const, requestId: message.requestId,
       sessionId: message.sessionId, occurrenceId: message.occurrenceId };
     if (message.action?.kind === "issue_publication" || message.action?.kind === "issue_publication_observe") {
-      return { ...base, ...await this.issuePublicationAtLocation(message, options.gh) };
+      return { ...base, ...await this.issuePublicationAtLocation(message, options.gh, options.glab) };
     }
     const meta = this.store.readMeta(message.sessionId);
     if (!meta) {
@@ -24715,8 +24718,8 @@ export class SessionManager {
    * writes is the one holding that checkout. */
   private async issuePublicationAtLocation(
     message: ForgeDecisionActionMessage,
-    gh?: GhRunner,
-  ): Promise<{ outcome: ForgeDecisionActionOutcome; refusal?: { reason: ForgeDecisionActionRefusalReason; summary: string }; issue?: number }> {
+    gh?: GhRunner, glab?: GlabRunner,
+  ): Promise<{ outcome: ForgeDecisionActionOutcome; refusal?: { reason: ForgeDecisionActionRefusalReason; summary: string }; issue?: number; issueUrl?: string }> {
     const action = message.action as Extract<ForgeDecisionAction, { kind: "issue_publication" | "issue_publication_observe" }>;
     const unusable = (summary: string) => ({ outcome: "refused" as const, refusal: { reason: "repository_mismatch" as const, summary } });
     const location = message.location;
@@ -24726,10 +24729,12 @@ export class SessionManager {
         location.repository.toLowerCase() !== action.repository.toLowerCase()) {
       return unusable("A publication needs a Location of its own repository on this runner; nothing was published.");
     }
-    let cwd: string;
+    let gitlab: ReturnType<typeof gitlabIssueOrigin>;
     try {
-      cwd = await realpath(location.workspacePath);
-      const origin = githubSlug((await issueClosureRun({ kind: "native" }, cwd)("git", ["remote", "get-url", "origin"])).trim());
+      const cwd = await realpath(location.workspacePath);
+      const remote = (await issueClosureRun({ kind: "native" }, cwd)("git", ["remote", "get-url", "origin"])).trim();
+      gitlab = gitlabIssueOrigin(remote);
+      const origin = gitlab ? [gitlab.host, gitlab.project].join("/") : githubSlug(remote);
       if (origin?.toLowerCase() !== action.repository.toLowerCase()) return unusable("The Location's origin is not the approved repository; nothing was published.");
     } catch {
       return unusable("The Location's path could not be read on this runner; nothing was published.");
@@ -24739,21 +24744,24 @@ export class SessionManager {
     const directory = "location-issue-publications";
     const digest = createHash("sha256").update(JSON.stringify(action)).digest("hex");
     try {
-      const result = action.kind === "issue_publication_observe" ? await observeIssuePublication(action, forge)
-        : await executeIssuePublication(action, forge, {
-          fence: () => this.beginLocationAttempt(directory, message.occurrenceId, digest),
-          release: () => this.releaseLocationAttempt(directory, message.occurrenceId),
-          withPayloadFile: async (payload, use) => {
-            const folder = await mkdtemp(join(tmpdir(), "wollipog-publication-"));
-            try {
-              const path = join(folder, "payload.json");
-              await writeFile(path, payload, { mode: 0o600 });
-              return await use(path);
-            } finally {
-              await rm(folder, { recursive: true, force: true });
-            }
-          },
-        });
+      const steps: IssuePublicationSteps = {
+        fence: () => this.beginLocationAttempt(directory, message.occurrenceId, digest),
+        release: () => this.releaseLocationAttempt(directory, message.occurrenceId),
+        withPayloadFile: async (payload, use) => {
+          const folder = await mkdtemp(join(tmpdir(), "wollipog-publication-"));
+          try {
+            const path = join(folder, "payload.json");
+            await writeFile(path, payload, { mode: 0o600 });
+            return await use(path);
+          } finally {
+            await rm(folder, { recursive: true, force: true });
+          }
+        },
+      };
+      const result = gitlab
+        ? await gitlabIssuePublication(action, gitlab, glab ?? contextGlabRunner({ kind: "native" }, parsePath(tmpdir()).root), steps)
+        : action.kind === "issue_publication_observe" ? await observeIssuePublication(action, forge)
+        : await executeIssuePublication(action, forge, steps);
       this.log(JSON.stringify({ event: "forge_decision_action_result", sessionId: message.sessionId, workspaceId: location.workspaceId,
         occurrenceId: message.occurrenceId, kind: action.kind, outcome: result.outcome, ...(result.refusal ? { reason: result.refusal.reason } : {}) }));
       return result;

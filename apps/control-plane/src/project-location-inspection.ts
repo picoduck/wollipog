@@ -160,6 +160,8 @@ async function inspectPublicationAtLocation(
     candidate!.availability !== "runner_removed" && Boolean(root.projectId) && candidate!.projectId === root.projectId;
   const location = entry.locationIds.map((id) => db.getProjectLocation(id)).find((candidate) => inProject(candidate) &&
     hub.isRunnerOnline(candidate.runnerId) &&
+    (campaignRepositoryLocation(entry.repository)?.forge !== "gitlab" ||
+      runnerSupportsProtocol(db.getRunner(candidate.runnerId)?.protocolVersion, "gitlabIssuePublication")) &&
     (db.getRunner(candidate.runnerId)?.runtime?.campaignLaunchInspection?.version ?? 0) >= LOCATION_PUBLICATION_INSPECTION_MIN_VERSION);
   const runner = location ? db.getRunner(location.runnerId) : undefined;
   const workspacePath = location ? db.getWorkspacePath(location.runnerId, location.workspaceId) : undefined;

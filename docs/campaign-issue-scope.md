@@ -475,8 +475,16 @@ runner is older than v249.
   issue. A `not_planned` closure first posts `Closed as not planned: <explanation>`, followed by the
   comment when one was supplied, then closes the issue; the decision still records `not_planned`.
   Neither mutation is retried; a failure after either is reported as uncertain.
-- **Publication stays GitHub-only.** Follow-up issue publication refuses a GitLab repository with
-  "Campaign issue publication supports GitHub repositories only".
+- **Publication (v436).** Request `follow_up_issue_publication` with the host-qualified project,
+  exact title, description as `sanitizedBody`, and labels. Omit quick actions and commas in label names.
+  For another project, first obtain campaign authorization for its Location. After approval, call
+  `execute_workflow_decision` with the occurrence and digest, even in the launch project. The target
+  Location needs an online v436+ runner with `glab` configured for that host. It checks the origin,
+  resolves the project ID and submits the draft once. Wollipog verifies the issue IID, URL, title,
+  description and labels against GitLab before recording `decision.forgeAction.publishedIssueUrl`.
+  After an uncertain write, repeat only that execution request. It reads the recorded IID or
+  looks for a unique matching title among the latest 100 issues and checks the payload again.
+  An ambiguous or mismatching result stays uncertain.
 
 ## Bounded Full Control Issue Authority
 

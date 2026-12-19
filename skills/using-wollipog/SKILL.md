@@ -1166,14 +1166,18 @@ and labels; include `recommendationId` in the workflow request. Review the exact
 resolving. Duplicate/sanitation and lineage checks repeat before one-shot consumption. Read the
 published issue back and record it on that recommendation before proposing its scope addition.
 Missing issue-boundary authority never turns ledger acceptance or ordinary prose into a grant.
-On control plane v373+, an approved publication in your own campaign repository may also use
+For GitLab, name the host and full namespace (for example `gitlab.example.com/group/sub/project`).
+Always use `execute_workflow_decision` after approval, including in your own project. The target
+Location needs runner protocol v436+ and a configured `glab` login. Record the verified link from
+`decision.forgeAction.publishedIssueUrl`. Never consume a GitLab publication manually.
+On control plane v373+, an approved publication in your own GitHub campaign repository may also use
 `execute_workflow_decision`. It consumes the exact approval, creates the issue through that
 repository's runner, and reads the approved title, body and labels back from the forge.
 While a managed attempt is in progress, uncertain, or has a creation receipt, do not consume it
 manually or create the issue yourself, even if readback fails. Retry its managed execution to
 observe the existing issue without creating another. Only an idle attempt explicitly recorded as
 `refused`, with no `publicationCreatedIssue`, proves nothing was published and may fall back to
-ordinary manual consumption in your own repository. Other-repository routing still applies.
+ordinary manual consumption in your own GitHub repository. Other-repository routing still applies.
 Wait for `decision.forgeAction.publicationVerified: true`, with `publicationCreatedIssue` equal to its
 `publishedIssue`, before recording that issue
 on the accepted recommendation. Linking this verified publication result to the same admitted
