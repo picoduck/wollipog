@@ -144,7 +144,7 @@ test("an offline machine updates when back online; an online one has an icon Syn
 });
 
 test("agents that can't receive managed skills fold into one row that expands to them", async () => {
-  const acp = ["gemini", "goose", "amp", "cursor", "aider", "kiro"].map((id) => agent(id, `Agent ${id}`, "acp"));
+  const acp = ["qwen-code", "goose", "amp", "cursor", "aider", "kiro"].map((id) => agent(id, `Agent ${id}`, "acp"));
   const runners = [machine("a", "Build Machine", [claude, ...acp])];
   const view = await render({ runners, machineSkills: { a: told([["claude", "agent"]], [["claude", "linked"]]) } });
   try {
@@ -155,7 +155,7 @@ test("agents that can't receive managed skills fold into one row that expands to
     await act(async () => toggle.click());
     assert.equal(toggle.getAttribute("aria-expanded"), "true");
     assert.equal(view.group("Build Machine")!.querySelectorAll("tr.skill-deployment-agent").length, 7);
-    assert.deepEqual(view.cells("Build Machine", "Agent gemini"), ["Agent gemini", "—", "—", ""]);
+    assert.deepEqual(view.cells("Build Machine", "Agent qwen-code"), ["Agent qwen-code", "—", "—", ""]);
     assert.match(view.group("Build Machine")!.querySelector(".skill-deployment-machine")!.textContent ?? "", /1 of 1 Linked/,
       "the count is over the agents that can receive it");
   } finally { await view.unmount(); }

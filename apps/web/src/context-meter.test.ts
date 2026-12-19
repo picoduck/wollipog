@@ -74,5 +74,5 @@ test("compactionNotice names the agent from 75%, the next reply from 90%, and no
     { tone: "warning", text: "Over three quarters full. Codex will compact the conversation soon." });
   assert.deepEqual(compactionNotice("pi", "danger", "Pi"),
     { tone: "danger", text: "Almost full. The next long reply will trigger compaction." });
-  assert.equal(compactionNotice("acp", "danger", "Gemini"), null);
+  assert.equal(compactionNotice("acp", "danger", "Qwen Code"), null);
 });

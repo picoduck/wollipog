@@ -91,7 +91,7 @@ const cloudTargets = fixtureParams.get("cloudTargets") === "1";
 /**
  * #1360: an available ACP agent (machine-management-main.tsx's fixture shape), so the ACP-specific
  * New Session copy has browser coverage. It offers the Orchestrator preset, and its workspace grants
- * the Extra Folders an ACP agent may also use. `?savedAgent=gemini` makes it the chosen agent.
+ * the Extra Folders an ACP agent may also use. `?savedAgent=qwen-code` makes it the chosen agent.
  */
 const acpAgent = fixtureParams.get("acp") === "1";
 
@@ -106,7 +106,7 @@ const codexDiscovery = fixtureParams.get("codexDiscovery") === "1";
 const appServerCheckTimedOut = fixtureParams.get("appServerCheck") === "timeout";
 const savedAgent = fixtureParams.get("savedAgent");
 /**
- * #2953: `?agentSetup=1` adds two agents that need setup (Gemini, not installed; OpenCode, signed
+ * #2953: `?agentSetup=1` adds two agents that need setup (Qwen Code, not installed; OpenCode, signed
  * out) beside the three that can start, on a machine named Studio Workstation. `?noPreset=1` opens
  * New Session with nothing chosen, so Agent waits for a location.
  */
@@ -245,16 +245,16 @@ const runner: RunnerView = {
       },
     },
     ...(agentSetup ? [
-      { id: "gemini", name: "Gemini", command: "gemini", args: [], env: {}, driver: "acp" as const, available: false },
+      { id: "qwen-code", name: "Qwen Code", command: "qwen", args: [], env: {}, driver: "acp" as const, available: false },
       {
         id: "opencode", name: "OpenCode", command: "opencode", args: [], env: {}, driver: "acp" as const,
         available: false, authStatus: "unauthenticated" as const,
       },
     ] : []),
     ...(acpAgent ? [{
-      id: "gemini",
-      name: "Gemini",
-      command: "gemini",
+      id: "qwen-code",
+      name: "Qwen Code",
+      command: "qwen",
       args: ["--experimental-acp"],
       env: {},
       driver: "acp" as const,

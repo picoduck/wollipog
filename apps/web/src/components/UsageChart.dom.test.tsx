@@ -80,7 +80,7 @@ const amount = (costUsd: number, tokens = Math.round(costUsd * 1_000)): UsageAmo
   processedTokens: tokens,
 });
 
-/** A daily window with Claude Code usage on the given days, and ACP usage by `gemini` on the last. */
+/** A daily window with Claude Code usage on the given days, and ACP usage by `qwen-code` on the last. */
 function window30(days: Array<[number, number]>, coverageStartedAt = 0): UsageAggregationResponse {
   const lastDay = THROUGH - DAY;
   const claude = days.map(([bucketTs, cost]) => ({ bucketTs, driver: "claude-code" as const, ...amount(cost) }));
@@ -108,8 +108,8 @@ function window30(days: Array<[number, number]>, coverageStartedAt = 0): UsageAg
     // The plane's shape: one row per agent and model, keyed `<agent id> / <model>`.
     byAgent: [
       { key: "claude / claude-fable-5-1", ...claudeTotal },
-      { key: "gemini / gemini-3-pro", ...amount(0.6) },
-      { key: "gemini / gemini-3-flash", ...amount(0.4) },
+      { key: "qwen-code / qwen3-coder-plus", ...amount(0.6) },
+      { key: "qwen-code / qwen3-coder-flash", ...amount(0.4) },
     ],
     byRunner: [],
     byModel: [],
@@ -268,7 +268,7 @@ test("one ACP agent names the ACP series in the driver list, readout and table, 
     runnerId: "runner-1", hostname: "build-box", os: "linux", version: "1", status: "online",
     agents: [
       { id: "claude", name: "Claude Code", command: "claude", args: [], env: {}, driver: "claude-code" },
-      { id: "gemini", name: "Gemini CLI", command: "gemini", args: ["--acp"], env: {} },
+      { id: "qwen-code", name: "Qwen Code", command: "qwen", args: ["--acp"], env: {} },
     ],
     workspaces: [], editors: [], connectedAt: 1, lastSeen: 1, protocolVersion: 75,
   };
@@ -290,12 +290,12 @@ test("one ACP agent names the ACP series in the driver list, readout and table, 
     await Promise.resolve();
   });
   const names = [...container.querySelectorAll(".usage-driver-name")].map((node) => node.textContent);
-  assert.deepEqual(names, ["Claude Code", "Gemini CLI"]);
+  assert.deepEqual(names, ["Claude Code", "Qwen Code"]);
   const peak = hits(container).at(-1)!;
   await pointer(peak, "pointerover", "mouse");
-  assert.match(readout(container), /Gemini CLI\$1\.00/);
+  assert.match(readout(container), /Qwen Code\$1\.00/);
   const headers = [...container.querySelectorAll(".usage-tables-section thead th")].map((node) => node.textContent);
-  assert.ok(headers.includes("Gemini CLI"), `the period table names the agent: ${headers.join(", ")}`);
+  assert.ok(headers.includes("Qwen Code"), `the period table names the agent: ${headers.join(", ")}`);
   assert.doesNotMatch(container.textContent ?? "", /\bACP\b/, "the protocol's name appears nowhere");
   await cleanup();
 });

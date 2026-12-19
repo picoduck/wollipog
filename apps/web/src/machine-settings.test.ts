@@ -138,24 +138,24 @@ test("a saved target choice for an agent the target no longer lists keeps its mi
 test("agents outside the three harness families keep their own names (CR-1.4)", () => {
   const acp = (id: string, name: string): AgentDefinition => ({ id, name, command: id, args: [], env: {}, driver: "acp", available: true });
   const groups = installationGroups(runner({
-    agents: [acp("gemini", "Gemini CLI"), acp("goose", "Goose")],
+    agents: [acp("qwen-code", "Qwen Code"), acp("goose", "Goose")],
     executionTargets: [containerTarget("t1", "Alpha Image", [
-      { agentId: "gemini", id: "g1", path: "/usr/bin/gemini" },
+      { agentId: "qwen-code", id: "g1", path: "/usr/bin/qwen" },
       { agentId: "goose", id: "o1", path: "/usr/bin/goose" },
     ])],
-    targetHarnessSelections: [{ targetId: "t-old", targetName: "Old Image", agentId: "gemini", installationId: "g0",
-      path: "/opt/gemini", available: false }],
+    targetHarnessSelections: [{ targetId: "t-old", targetName: "Old Image", agentId: "qwen-code", installationId: "g0",
+      path: "/opt/qwen", available: false }],
   }));
-  assert.deepEqual(groups.map((group) => group.label), ["Gemini CLI in Alpha Image", "Goose in Alpha Image", "Gemini CLI in Old Image"]);
+  assert.deepEqual(groups.map((group) => group.label), ["Qwen Code in Alpha Image", "Goose in Alpha Image", "Qwen Code in Old Image"]);
 
   const native = installationGroups(runner({
     agents: [
-      { ...acp("gemini", "Gemini CLI"), installation: { id: "a", path: "/a/gemini", via: "path" } },
-      { ...acp("gemini-2", "Gemini CLI"), installation: { id: "b", path: "/b/gemini", via: "path" } },
+      { ...acp("qwen-code", "Qwen Code"), installation: { id: "a", path: "/a/qwen", via: "path" } },
+      { ...acp("qwen-code-2", "Qwen Code"), installation: { id: "b", path: "/b/qwen", via: "path" } },
       codex("codex", "system", "/usr/bin/codex"),
     ],
   }));
-  assert.deepEqual(native.map((group) => [group.label, group.rows.length]), [["Gemini CLI", 2]],
+  assert.deepEqual(native.map((group) => [group.label, group.rows.length]), [["Qwen Code", 2]],
     "never filed under Codex; one Codex installation is no choice");
 });
 

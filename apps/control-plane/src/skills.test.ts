@@ -171,7 +171,7 @@ const AGENTS: AgentDefinition[] = [
     id: "wsl-claude", name: "WSL Claude", command: "claude", args: [], env: {},
     driver: "claude-code", context: { kind: "wsl", distro: "Ubuntu" },
   },
-  { id: "gemini", name: "Gemini", command: "gemini", args: [], env: {}, driver: "acp" },
+  { id: "qwen-code", name: "Qwen Code", command: "qwen", args: [], env: {}, driver: "acp" },
 ];
 
 function runnerMeta(runnerId: string, agents: AgentDefinition[] = AGENTS): RunnerMetadata {

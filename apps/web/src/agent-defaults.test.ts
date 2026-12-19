@@ -63,10 +63,10 @@ test("blocked localStorage remains a best-effort preference", () => {
 test("identical runner ids retain different defaults per instance", () => {
   saveAgentDefault({}, "runner-1", "codex", "local");
   saveAgentDefault({}, "runner-1", "claude", "remote-alpha");
-  saveAgentDefault({}, "runner-1", "gemini", "remote-beta");
+  saveAgentDefault({}, "runner-1", "qwen-code", "remote-beta");
   assert.deepEqual(loadAgentDefaults("local"), { "runner-1": "codex" });
   assert.deepEqual(loadAgentDefaults("remote-alpha"), { "runner-1": "claude" });
-  assert.deepEqual(loadAgentDefaults("remote-beta"), { "runner-1": "gemini" });
+  assert.deepEqual(loadAgentDefaults("remote-beta"), { "runner-1": "qwen-code" });
 });
 
 test("legacy agent defaults migrate only into Local", () => {

@@ -247,31 +247,6 @@ test("ACP exact-adapter identity assertion follows the Orchestrator role, not th
   }
 });
 
-test("real Gemini CLI 0.50.0 initialize fixture degrades omitted stable capabilities", async () => {
-  const frame = await fixture("gemini-cli-0.50.0.initialize.json");
-  const got = negotiateAcpInitialize(frame.result);
-  assert.deepEqual(got.agentInfo, {
-    name: "gemini-cli",
-    title: "Gemini CLI",
-    version: "0.50.0",
-  });
-  assert.equal(got.stable.loadSession, true);
-  assert.equal(got.stable.promptImage, true);
-  assert.equal(got.stable.promptAudio, true);
-  assert.equal(got.stable.sessionList, false);
-  assert.equal(got.stable.sessionResume, false);
-  assert.equal(got.stable.sessionClose, false);
-  assert.equal(got.stable.logout, false);
-  assert.deepEqual(got.experimentalAdvertised, []);
-  assert.deepEqual(got.authMethods, [
-    { id: "oauth-personal", name: "Log in with Google", description: "Log in with your Google account" },
-    { id: "gemini-api-key", name: "Gemini API key", description: "Use an API key with Gemini Developer API" },
-    { id: "vertex-ai", name: "Vertex AI", description: "Use an API key with Vertex AI GenAI API" },
-    { id: "gateway", name: "AI API Gateway", description: "Use a custom AI API Gateway" },
-  ]);
-  assert.equal("_meta" in (got.authMethods[1] as unknown as Record<string, unknown>), false);
-});
-
 test("session new, resume, and load forward resolved stdio/HTTP/SSE MCP plus granted directories", async () => {
   const cwd = await mkdtemp(join(tmpdir(), "wollipog-acp-context-"));
   const extra = join(cwd, "shared");

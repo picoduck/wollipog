@@ -13,16 +13,6 @@
       "sessionNew": "auth_required"
     },
     {
-      "id": "gemini",
-      "version": "0.50.0",
-      "distribution": "npx",
-      "initialize": "success",
-      "protocolVersion": 1,
-      "authMethods": ["agent"],
-      "capabilities": ["loadSession"],
-      "sessionNew": "auth_required"
-    },
-    {
       "id": "opencode",
       "version": "1.17.18",
       "distribution": "binary",

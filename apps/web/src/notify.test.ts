@@ -107,7 +107,7 @@ test("a promoted child request re-notifies with its new exact destination", () =
 test("authentication input is distinct from tool approval", () => {
   const next = session({
     status: "input_required",
-    pendingApproval: { requestId: "auth", title: "Sign in to Gemini CLI", options: [], kind: "authentication" },
+    pendingApproval: { requestId: "auth", title: "Sign in to Qwen Code", options: [], kind: "authentication" },
   });
   assert.match(notifyDecision(session({ status: "running" }), next)!.body, /^Authentication required/);
 });

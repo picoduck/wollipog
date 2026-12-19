@@ -106,8 +106,8 @@ test("default permission modes match the transport used by each fixed driver", (
 test("session-scoped ACP controls override the shared runner-agent capability row", () => {
   const shared = { ...caps, models: [{ id: "shared" }], slashCommands: [] };
   const sessionCaps = { ...caps, models: [{ id: "session" }], slashCommands: [{ name: "review", source: "builtin" as const }] };
-  const runner = { agents: [{ id: "gemini", capabilities: shared }] } as RunnerView;
-  const session = { agentId: "gemini", driver: "acp", agentCapabilities: sessionCaps } as SessionView;
+  const runner = { agents: [{ id: "qwen-code", capabilities: shared }] } as RunnerView;
+  const session = { agentId: "qwen-code", driver: "acp", agentCapabilities: sessionCaps } as SessionView;
   assert.equal(resolveCaps(runner, session), sessionCaps);
 });
 

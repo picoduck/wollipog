@@ -21,7 +21,7 @@ const AGENTS: SearchableComboboxOption<string>[] = [
   { value: "claude", label: "Claude Code", description: "Local · Signed In", group: "Ready" },
   { value: "codex", label: "Codex", group: "Ready" },
   { value: "payments", label: "Payments Reviewer", group: "Ready" },
-  { value: "gemini", label: "Gemini CLI", group: "Needs Setup", disabled: true, disabledReason: "Not Installed" },
+  { value: "qwen-code", label: "Qwen Code", group: "Needs Setup", disabled: true, disabledReason: "Not Installed" },
 ];
 
 const PROJECTS = [

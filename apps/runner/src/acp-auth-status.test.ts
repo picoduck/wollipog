@@ -4,7 +4,7 @@ import type { AgentDefinition } from "@wollipog/protocol";
 import { overlayAcpAuthStatus } from "./acp-auth-status.js";
 
 const agents: AgentDefinition[] = [
-  { id: "gemini", name: "Gemini", command: "gemini", args: ["--acp"], driver: "acp" },
+  { id: "qwen-code", name: "Qwen Code", command: "qwen", args: ["--acp"], driver: "acp" },
   { id: "claude", name: "Claude", command: "claude", args: [], driver: "claude-code", authStatus: "authenticated" },
 ];
 const capabilities = {
@@ -18,7 +18,7 @@ const capabilities = {
 
 test("runtime ACP auth readiness survives discovery without rewriting native agents", () => {
   const got = overlayAcpAuthStatus(agents, new Map([
-    ["gemini", { status: "unauthenticated" as const, capabilities }],
+    ["qwen-code", { status: "unauthenticated" as const, capabilities }],
     ["claude", { status: "unauthenticated" as const, capabilities }],
   ]));
   assert.equal(got[0]?.authStatus, "unauthenticated");

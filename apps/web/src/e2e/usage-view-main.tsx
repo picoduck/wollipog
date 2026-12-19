@@ -84,7 +84,7 @@ const drivers: Array<{
 }> = [
   { driver: "claude-code", agentId: "claude", agentName: "Claude Code", model: "claude-fable-5-1", modelName: "Fable 5.1", runnerId: "r-build-box", weight: 1 },
   { driver: "codex-app-server", agentId: "codex", agentName: "Codex App Server", model: "gpt-5.5-codex", modelName: "GPT-5.5-Codex", runnerId: "r-studio", weight: 0.55 },
-  { driver: "acp", agentId: "gemini", agentName: "Gemini CLI", model: "gemini-3-pro", modelName: "Gemini 3 Pro", runnerId: "r-studio", weight: 0.18 },
+  { driver: "acp", agentId: "qwen-code", agentName: "Qwen Code", model: "qwen3-coder-plus", modelName: "Qwen3 Coder Plus", runnerId: "r-studio", weight: 0.18 },
 ];
 
 // A deterministic 30-day shape: weekday activity with a mid-month push, weekends quiet.

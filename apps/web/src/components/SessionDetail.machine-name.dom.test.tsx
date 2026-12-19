@@ -50,7 +50,7 @@ const RUNNER_ID = "runner-7f3a";
 const baseRunner = {
   runnerId: RUNNER_ID, hostname: "mac-studio.local", os: "macos", version: "1", status: "online",
   agents: [{
-    id: "gemini", name: "Gemini CLI", command: "gemini", args: [], env: {}, driver: "acp", available: true,
+    id: "qwen-code", name: "Qwen Code", command: "qwen", args: [], env: {}, driver: "acp", available: true,
     acp: { logout: true },
   }],
   editors: [{ id: "vscode", name: "VS Code" }],
@@ -64,7 +64,7 @@ const project = {
 
 const session = {
   id: "machine-name", runnerId: RUNNER_ID, workspaceId: null, workspaceName: null, projectId: project.id,
-  projectName: project.name, agentId: "gemini", agentName: "Gemini CLI", title: "Machine Name", status: "idle",
+  projectName: project.name, agentId: "qwen-code", agentName: "Qwen Code", title: "Machine Name", status: "idle",
   column: "review", useWorktree: false, worktreePath: null, worktrees: [],
   backgroundWorkTracking: "untracked", archived: false, createdAt: 1, updatedAt: 1,
   lastEventAt: null, messageCount: 0, eventEpoch: 0, preview: null, pendingApproval: null,

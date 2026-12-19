@@ -61,11 +61,11 @@ const missing = (id: string, name: string, context?: AgentDefinition["context"])
   ...base, id, name, command: "claude", driver: "claude-code", available: false, claudeCode: claudeCode("unavailable"),
   ...(context ? { context } : {}),
 });
-const gemini = (installStatus: "approval-required" | "approved"): AgentDefinition => ({
-  ...base, id: "gemini", name: "Gemini CLI", command: "npx", source: "registry", driver: "acp", available: installStatus === "approved",
+const qwen = (installStatus: "approval-required" | "approved"): AgentDefinition => ({
+  ...base, id: "qwen-code", name: "Qwen Code", command: "npx", source: "registry", driver: "acp", available: installStatus === "approved",
   registry: {
-    id: "gemini", schemaVersion: "1", adapterVersion: "1.2.0", description: "Google's coding agent", transport: "stdio",
-    distribution: "npx", installPreview: "npx @google/gemini-cli@1.2.0 --experimental-acp", installStatus,
+    id: "qwen-code", schemaVersion: "1", adapterVersion: "1.2.0", description: "Alibaba's open-source coding agent", transport: "stdio",
+    distribution: "npx", installPreview: "npx @qwen-code/qwen-code@1.2.0 --experimental-acp", installStatus,
     authentication: "required-live-verification",
   } as NonNullable<AgentDefinition["registry"]>,
 });
@@ -114,7 +114,7 @@ const buttonNamed = (scope: Element, name: string) =>
   [...scope.querySelectorAll<HTMLButtonElement>("button")].find((button) => button.textContent?.trim() === name) ?? null;
 
 test("every agent row has one badge and only its name and meta: no chips, dots, commands or sentences", async () => {
-  const view = await mount(runner([readyClaude, appServer("codex", "0.155.1", { authStatus: "unauthenticated" }), gemini("approval-required")]));
+  const view = await mount(runner([readyClaude, appServer("codex", "0.155.1", { authStatus: "unauthenticated" }), qwen("approval-required")]));
   try {
     const rows = [...view.body.querySelectorAll<HTMLButtonElement>("button.row")];
     assert.equal(rows.length, 3);
@@ -245,12 +245,12 @@ test("a reference-only Windows launch keeps Executable and Arguments, with nothi
 });
 
 test("the Registry fact puts the description and the capabilities on their own lines, with no middle dot", async () => {
-  const view = await mount(runner([gemini("approved")]));
+  const view = await mount(runner([qwen("approved")]));
   try {
-    await act(async () => rowNamed(view.body, "Gemini CLI")!.click());
+    await act(async () => rowNamed(view.body, "Qwen Code")!.click());
     const term = [...dialog(view.body)!.querySelectorAll("dt")].find((candidate) => candidate.textContent === "Registry")!;
     const lines = [...term.nextElementSibling!.children].map((line) => line.textContent);
-    assert.deepEqual(lines, ["Google's coding agent", "Capabilities pending live ACP handshake"]);
+    assert.deepEqual(lines, ["Alibaba's open-source coding agent", "Capabilities pending live ACP handshake"]);
     assert.ok(!(term.nextElementSibling!.textContent ?? "").includes("·"));
   } finally {
     await view.unmount();
@@ -263,30 +263,30 @@ test("Approve Launch… confirms with a primary button and the exact preview; Re
     calls.push(body.action);
     return { ok: true };
   };
-  const waiting = await mount(runner([gemini("approval-required")]), { setAcpRegistryApproval } as unknown as Partial<ApiClient>);
+  const waiting = await mount(runner([qwen("approval-required")]), { setAcpRegistryApproval } as unknown as Partial<ApiClient>);
   try {
-    await act(async () => rowNamed(waiting.body, "Gemini CLI")!.click());
+    await act(async () => rowNamed(waiting.body, "Qwen Code")!.click());
     await act(async () => buttonNamed(dialog(waiting.body)!, "Approve Launch…")!.click());
     const confirmation = [...waiting.body.querySelectorAll<HTMLElement>('[role="dialog"], [role="alertdialog"]')].at(-1)!;
     const approve = buttonNamed(confirmation, "Approve Launch")!;
     assert.ok(approve.classList.contains("primary"), "a primary button, not a danger one");
     assert.ok(!approve.classList.contains("danger"));
-    assert.equal(confirmation.querySelector(".code-well pre")?.textContent, "npx @google/gemini-cli@1.2.0 --experimental-acp");
-    assert.match(confirmation.textContent ?? "", /Gemini CLI v1\.2\.0 from the ACP Registry can run this command on Studio Mac\./u);
+    assert.equal(confirmation.querySelector(".code-well pre")?.textContent, "npx @qwen-code/qwen-code@1.2.0 --experimental-acp");
+    assert.match(confirmation.textContent ?? "", /Qwen Code v1\.2\.0 from the ACP Registry can run this command on Studio Mac\./u);
     await act(async () => approve.click());
     assert.deepEqual(calls, ["approve"]);
   } finally {
     await waiting.unmount();
   }
-  const approved = await mount(runner([gemini("approved")]), { setAcpRegistryApproval } as unknown as Partial<ApiClient>);
+  const approved = await mount(runner([qwen("approved")]), { setAcpRegistryApproval } as unknown as Partial<ApiClient>);
   try {
-    await act(async () => rowNamed(approved.body, "Gemini CLI")!.click());
+    await act(async () => rowNamed(approved.body, "Qwen Code")!.click());
     const revoke = buttonNamed(dialog(approved.body)!, "Revoke Approval…")!;
     assert.ok(revoke.classList.contains("ghost") && revoke.classList.contains("danger"));
     await act(async () => revoke.click());
     const confirmation = [...approved.body.querySelectorAll<HTMLElement>('[role="dialog"], [role="alertdialog"]')].at(-1)!;
     assert.ok(buttonNamed(confirmation, "Revoke Approval")!.classList.contains("danger"));
-    assert.match(confirmation.textContent ?? "", /Gemini CLI v1\.2\.0 can no longer launch from this Registry entry\./u);
+    assert.match(confirmation.textContent ?? "", /Qwen Code v1\.2\.0 can no longer launch from this Registry entry\./u);
   } finally {
     await approved.unmount();
   }

@@ -387,7 +387,7 @@ const statusMachines: Array<{ runner?: RunnerView; box?: BoxView }> = [
   { box: { boxId: "box-archive", runnerId: "archive-nas", displayName: "Archive NAS", sshTarget: "admin@archive", status: "failed" as const, lastError: "Permission denied (publickey).", createdAt: 1 } },
   { runner: extraRunner("studio-mac", "Studio Mac", { os: "macos", capacity: { configuredUnits: 40, usedUnits: 29, revision: 1, authority: "control_plane" } }) },
   { runner: extraRunner("media-pc", "Media PC", {
-    agents: [{ id: "gemini", name: "Gemini", command: "npx", args: [], env: {}, driver: "acp", available: true,
+    agents: [{ id: "qwen-code", name: "Qwen Code", command: "npx", args: [], env: {}, driver: "acp", available: true,
       registry: { installStatus: "approval-required" } as RunnerView["agents"][number]["registry"] }],
   }) },
   { runner: extraRunner("travel-laptop", "Travel Laptop", {
@@ -1270,9 +1270,9 @@ window.__WOLLIPOG_MACHINE_E2E__ = {
           : {}),
       });
       const registry = (id: string, adapterVersion: string, installStatus: "approval-required" | "approved") => ({
-        id, schemaVersion: "1", adapterVersion, description: `${id === "gemini" ? "Google" : "Block"}'s open-source coding agent`,
+        id, schemaVersion: "1", adapterVersion, description: `${id === "qwen-code" ? "Alibaba" : "Block"}'s open-source coding agent`,
         transport: "stdio" as const, distribution: "npx" as const,
-        installPreview: id === "gemini" ? `npx --yes @google/gemini-cli@${adapterVersion} --experimental-acp` : `npx --yes goose-acp@${adapterVersion}`,
+        installPreview: id === "qwen-code" ? `npx --yes @qwen-code/qwen-code@${adapterVersion} --experimental-acp` : `npx --yes goose-acp@${adapterVersion}`,
         installStatus, authentication: "required-live-verification" as const,
       });
       const missing: RunnerView["agents"] = [
@@ -1302,8 +1302,8 @@ window.__WOLLIPOG_MACHINE_E2E__ = {
           installation: { id: "codex-old", path: "C:\\Legacy Tools\\codex.exe", via: "path" },
           codexAppServer: { status: "unsupported", installedVersion: "0.140.0", appServerAvailable: true,
             failure: { code: "version_unverified", message: "Codex 0.140.0 is older than the supported version 0.147.0.", retryable: false } } },
-        { ...discovered, id: "gemini", name: "Gemini CLI", command: "npx", source: "registry", driver: "acp", available: false,
-          registry: registry("gemini", "1.2.0", "approval-required") },
+        { ...discovered, id: "qwen-code", name: "Qwen Code", command: "npx", source: "registry", driver: "acp", available: false,
+          registry: registry("qwen-code", "1.2.0", "approval-required") },
         { ...discovered, id: "goose", name: "Goose", command: "npx", source: "registry", driver: "acp", available: true,
           authStatus: "authenticated", registry: registry("goose", "1.8.0", "approved") },
         ...missing,

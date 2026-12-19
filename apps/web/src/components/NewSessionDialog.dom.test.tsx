@@ -1132,7 +1132,7 @@ test("Extra Folders are checkbox rows in Options without changing the request (#
   const grant = "/shared/reference";
   const acpRunner: RunnerView = {
     ...runner,
-    agents: [{ id: "gemini", name: "Gemini", command: "gemini", args: [], env: {}, driver: "acp", available: true }],
+    agents: [{ id: "qwen-code", name: "Qwen Code", command: "qwen", args: [], env: {}, driver: "acp", available: true }],
     workspaces: [{ ...runner.workspaces[0]!, additionalDirectoryGrants: [grant] }],
     executionTargets: [{
       id: "runner-1:in-place",
@@ -1330,13 +1330,13 @@ const setupRunner: RunnerView = {
         models: [], effortLevels: [], slashCommands: [], supportsImages: true, supportsApprovals: false, permissionModes: [],
       },
     },
-    { id: "gemini", name: "Gemini", command: "gemini", args: [], env: {}, driver: "acp", available: false },
+    { id: "qwen-code", name: "Qwen Code", command: "qwen", args: [], env: {}, driver: "acp", available: false },
     { id: "opencode", name: "OpenCode", command: "opencode", args: [], env: {}, driver: "acp", available: false, authStatus: "unauthenticated" },
   ],
 };
 const SETUP_GROUPS = [
   { label: "Ready on runner-1", options: ["Pi RPC", "Claude Code", "Codex App Server"] },
-  { label: "Needs Setup", options: ["Gemini", "OpenCode"] },
+  { label: "Needs Setup", options: ["OpenCode", "Qwen Code"] },
 ];
 
 test("Agent waits for a location: disabled, says so, and opens by neither click nor keyboard (#2953)", async () => {
@@ -1414,11 +1414,11 @@ test("Agent lists Ready on the machine first, led by the saved default, then Nee
       { name: "Pi RPC", description: "Your default on this machine · No approval cards" },
       { name: "Claude Code", description: null },
       { name: "Codex App Server", description: null },
-      { name: "Gemini", description: "Not installed on runner-1." },
       { name: "OpenCode", description: "Sign in before the session can start." },
+      { name: "Qwen Code", description: "Not installed on runner-1." },
     ]);
     // The reasons are visible text, not only accessible descriptions.
-    assert.match(options[3]!.textContent ?? "", /Not installed on runner-1\./);
+    assert.match(options[4]!.textContent ?? "", /Not installed on runner-1\./);
     assert.deepEqual(options.map((option) => option.getAttribute("aria-disabled")), [null, null, null, "true", "true"]);
     const footer = comboboxOptions(fixture.container, "Agent").at(-1)!;
     assert.equal(footer.textContent, "Account Setup…", "the footer action is the list's last row");
@@ -4503,7 +4503,7 @@ test("an ACP Orchestrator's permissions come from the preset, and a warning noti
     ...runner, protocolVersion: PROTOCOL_VERSION,
     runtime: { dataDir: "/runner", worktreeRoot: "/runner/worktrees", maxConcurrentSessions: 4,
       executionIsolation: { mode: "bwrap", network: "inherit" } },
-    agents: [{ id: "gemini", name: "Gemini", command: "gemini", args: [], env: {}, driver: "acp", available: true,
+    agents: [{ id: "qwen-code", name: "Qwen Code", command: "qwen", args: [], env: {}, driver: "acp", available: true,
       capabilities: { models: [], effortLevels: [], slashCommands: [], supportsImages: false, supportsApprovals: true,
         permissionModes: ["default", "orchestrator"] } }],
   };

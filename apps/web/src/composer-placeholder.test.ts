@@ -28,8 +28,8 @@ test("the composer names the agent by its product name", () => {
   assert.equal(composerAgentName("codex", "codex exec"), "Codex");
   assert.equal(composerAgentName("codex-app-server", null), "Codex");
   assert.equal(composerAgentName("pi", "Pi RPC"), "Pi");
-  assert.equal(composerAgentName("acp", "Gemini"), "Gemini");
-  assert.equal(composerAgentName("acp", null, "gemini-cli"), "gemini-cli");
+  assert.equal(composerAgentName("acp", "Qwen Code"), "Qwen Code");
+  assert.equal(composerAgentName("acp", null, "qwen-code"), "qwen-code");
   assert.equal(composerAgentName("acp", null, null), "the agent");
 });
 

@@ -558,11 +558,11 @@ test("ACP Registry discovery is feature-gated and constrained by an explicit ope
   const cfg = resolveConfig({
     runnerId: "x",
     controlPlaneUrl: "ws://x",
-    acpRegistryAgents: ["gemini", "gemini", "opencode"],
+    acpRegistryAgents: ["qwen-code", "qwen-code", "opencode"],
     features: { acpAdditionalDirectories: false, acpRegistry: true },
   });
   assert.equal(cfg.features.acpRegistry, true);
-  assert.deepEqual(cfg.acpRegistryAgents, ["gemini", "opencode"]);
+  assert.deepEqual(cfg.acpRegistryAgents, ["qwen-code", "opencode"]);
   assert.throws(() => resolveConfig({
     runnerId: "x",
     controlPlaneUrl: "ws://x",
@@ -574,7 +574,7 @@ test("ACP transport is explicitly stdio and remote-shaped config fails closed", 
   const cfg = resolveConfig({
     runnerId: "x",
     controlPlaneUrl: "ws://x",
-    agents: [{ id: "gemini", name: "Gemini", command: "gemini", transport: "stdio" }],
+    agents: [{ id: "qwen-code", name: "Qwen Code", command: "qwen", transport: "stdio" }],
   });
   assert.equal(cfg.agents[0]!.transport, "stdio");
   assert.equal(cfg.features.acpRemoteTransports, false);

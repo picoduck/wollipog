@@ -140,7 +140,7 @@ test("Antigravity pwd is decidable only with an attested working directory", () 
   })), "secrets_and_sign_in");
 });
 
-test("Gemini and Antigravity provider paths are protected even inside the worktree", () => {
+test("Antigravity's ~/.gemini provider paths are protected even inside the worktree", () => {
   for (const path of ["/repo/.gemini/antigravity-cli/state.json", "/repo/.gemini/other-provider/state.json"]) {
     const request: PendingApproval = { ...tool, context: { toolName: "view_file", operation: {
       kind: "file", path, filesystem: { containment, targets: [{ path, resolvedPath: path }] },

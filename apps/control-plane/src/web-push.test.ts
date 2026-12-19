@@ -651,7 +651,7 @@ test("pushDecision fires on the attention transitions and stays quiet otherwise"
   } as Partial<SessionView>));
   assert.match(recovery!.body, /^Recovery required/);
   const auth = pushDecision(prev("running"), view("input_required", {
-    pendingApproval: { requestId: "auth", title: "Sign in to Gemini CLI", options: [], kind: "authentication" },
+    pendingApproval: { requestId: "auth", title: "Sign in to Qwen Code", options: [], kind: "authentication" },
   } as Partial<SessionView>));
   assert.match(auth!.body, /^Authentication required/);
   // Turn settle + completion + failure.

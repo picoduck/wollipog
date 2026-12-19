@@ -66,7 +66,7 @@ const studio: RunnerView = {
   agents: [
     agent("codex", "Codex", true),
     agent("claude", "Claude Code", true),
-    agent("gemini", "Gemini CLI", false, "Gemini CLI is not installed."),
+    agent("qwen-code", "Qwen Code", false, "Qwen Code is not installed."),
   ],
   workspaces: [{ id: "workspace-1", name: "Wollipog", path: "/repos/wollipog" }],
   connectedAt: 1,
@@ -199,18 +199,18 @@ test("the Agent menu groups agents by machine and disables an unavailable one wi
   assert.deepEqual(groups.map((group) => group.querySelector(".menu-label")?.textContent), ["Studio Mac", "Build Server 02"]);
   assert.deepEqual(
     [...groups[0]!.querySelectorAll(".menu-text")].map((text) => text.textContent),
-    ["Codex", "Claude Code", "Gemini CLI"],
+    ["Codex", "Claude Code", "Qwen Code"],
   );
-  const gemini = rowNamed(groups[0]!, "Gemini CLI")!;
-  assert.equal(gemini.getAttribute("aria-disabled"), "true");
-  assert.equal(gemini.querySelector(".menu-desc")?.textContent, "Gemini CLI is not installed.");
+  const qwen = rowNamed(groups[0]!, "Qwen Code")!;
+  assert.equal(qwen.getAttribute("aria-disabled"), "true");
+  assert.equal(qwen.querySelector(".menu-desc")?.textContent, "Qwen Code is not installed.");
   const aider = rowNamed(groups[1]!, "Aider")!;
   assert.equal(aider.getAttribute("aria-disabled"), "true");
   assert.equal(aider.querySelector(".menu-desc")?.textContent, "Not available on Build Server 02.");
   assert.equal(rowNamed(groups[0]!, "Codex")?.getAttribute("aria-disabled"), null);
 
   // An unavailable row cannot be chosen.
-  await click(gemini);
+  await click(qwen);
   assert.ok(menu(), "the menu stays open");
   assert.equal(trigger("agent")?.getAttribute("aria-pressed"), "false");
   await unmount();

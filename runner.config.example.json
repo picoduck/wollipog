@@ -28,7 +28,7 @@
     "acpRegistry": false,
     "acpRemoteTransports": false
   },
-  "acpRegistryAgents": ["opencode", "cursor", "gemini"],
+  "acpRegistryAgents": ["opencode", "cursor"],
   "mcpServers": [
     {
       "type": "http",
@@ -111,14 +111,6 @@
       "env": {},
       "driver": "codex-app-server",
       "defaultProviderAccountId": "codex-work"
-    },
-    {
-      "id": "gemini-cli",
-      "name": "Gemini CLI",
-      "command": "gemini",
-      "args": ["--acp"],
-      "env": {},
-      "mcpServers": []
     },
     {
       "id": "openclaw",

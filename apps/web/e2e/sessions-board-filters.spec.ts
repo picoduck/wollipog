@@ -97,9 +97,9 @@ test.describe("at 1440×900", () => {
     await agent.click();
     const menu = page.getByRole("menu", { name: "Agent" });
     await expect(menu.getByRole("group")).toHaveText([/^Studio Mac/, /^Build Server 02/]);
-    const gemini = menu.getByRole("group", { name: "Studio Mac" }).getByRole("menuitemradio", { name: "Gemini CLI" });
-    await expect(gemini).toHaveAttribute("aria-disabled", "true");
-    await expect(gemini).toContainText("Gemini CLI is not installed on this machine.");
+    const qwenCode = menu.getByRole("group", { name: "Studio Mac" }).getByRole("menuitemradio", { name: "Qwen Code" });
+    await expect(qwenCode).toHaveAttribute("aria-disabled", "true");
+    await expect(qwenCode).toContainText("Qwen Code is not installed on this machine.");
     // A 70-character name stays inside the 320px menu instead of widening it.
     expect((await menu.boundingBox())!.width).toBeLessThanOrEqual(320);
     await menu.getByRole("group", { name: "Studio Mac" }).getByRole("menuitemradio", { name: "Claude Code" }).click();

@@ -114,7 +114,7 @@ test("each agent row keeps one whole badge, and at 390px only its integration un
     ["Claude Code (v2.1.4)", "Ready"],
     ["Codex App Server (v0.155.1)", "Sign-In Required"],
     ["Codex App Server (v0.140.0)", "Update Required"],
-    ["Gemini CLI", "Approval Required"],
+    ["Qwen Code", "Approval Required"],
     ["Goose", "Ready"],
   ];
   for (const [name, status] of badges) await expect(agentRow(page, name).locator(".status")).toHaveText(status);
@@ -145,14 +145,14 @@ test("Agent Details leads with the fix, and Approve Launch… confirms the exact
   await signIn.getByRole("button", { name: "Done" }).click();
   await expect(agentRow(page, "Codex App Server (v0.155.1)")).toBeFocused();
 
-  await agentRow(page, "Gemini CLI").click();
-  const gemini = page.getByRole("dialog", { name: "Gemini CLI" });
-  await gemini.getByRole("button", { name: "Approve Launch…" }).click();
+  await agentRow(page, "Qwen Code").click();
+  const qwenCode = page.getByRole("dialog", { name: "Qwen Code" });
+  await qwenCode.getByRole("button", { name: "Approve Launch…" }).click();
   const approve = page.getByRole("dialog", { name: "Approve Launch" });
-  await expect(approve.locator(".code-well pre")).toHaveText("npx --yes @google/gemini-cli@1.2.0 --experimental-acp");
+  await expect(approve.locator(".code-well pre")).toHaveText("npx --yes @qwen-code/qwen-code@1.2.0 --experimental-acp");
   await expect(approve.getByRole("button", { name: "Approve Launch", exact: true })).toHaveClass(/\bprimary\b/);
   await approve.getByRole("button", { name: "Cancel" }).click();
-  await gemini.getByRole("button", { name: "Done" }).click();
+  await qwenCode.getByRole("button", { name: "Done" }).click();
 
   await agentRow(page, "Goose").click();
   const goose = page.getByRole("dialog", { name: "Goose" });

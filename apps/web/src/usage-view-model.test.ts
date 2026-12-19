@@ -228,37 +228,37 @@ test("one ACP agent names the ACP series; anything less certain reads Other Agen
   });
   const agents = [
     { id: "claude", driver: "claude-code" as const, name: "Claude Code" },
-    { id: "gemini", name: "Gemini CLI" },
+    { id: "qwen-code", name: "Qwen Code" },
     { id: "goose", driver: "acp" as const, name: "Goose" },
   ];
-  const labels = usageDriverLabels(data([{ key: "gemini / gemini-3-pro", ...acp }]), agents);
-  assert.equal(labels.acp, "Gemini CLI", "the plane's `<agent id> / <model>` key resolves to its agent, and no driver is ACP");
+  const labels = usageDriverLabels(data([{ key: "qwen-code / qwen3-coder-plus", ...acp }]), agents);
+  assert.equal(labels.acp, "Qwen Code", "the plane's `<agent id> / <model>` key resolves to its agent, and no driver is ACP");
   assert.equal(labels["claude-code"], "Claude Code");
-  assert.equal(usageDriverLabels(data([{ key: "gemini", ...acp }]), agents).acp, "Gemini CLI", "a row with no model is keyed by the id alone");
+  assert.equal(usageDriverLabels(data([{ key: "qwen-code", ...acp }]), agents).acp, "Qwen Code", "a row with no model is keyed by the id alone");
   // One agent across two models is still one agent; its rows add up to the ACP total.
   const [pro, flash] = [amount({ costUsd: 1.5, inputTokens: 150 }), amount({ costUsd: 0.5, inputTokens: 50 })];
-  assert.equal(usageDriverLabels(data([{ key: "gemini / gemini-3-pro", ...pro }, { key: "gemini / gemini-3-flash", ...flash }]), agents).acp,
-    "Gemini CLI");
+  assert.equal(usageDriverLabels(data([{ key: "qwen-code / qwen3-coder-plus", ...pro }, { key: "qwen-code / qwen3-coder-flash", ...flash }]), agents).acp,
+    "Qwen Code");
   // A row two advertised ids could both claim is attributed to neither, so the named agent no
   // longer accounts for the whole ACP total.
   assert.equal(
-    usageDriverLabels(data([{ key: "gemini / gemini-3-pro", ...pro }, { key: "gemini / nightly / x", ...flash }]),
-      [...agents, { id: "gemini / nightly", name: "Gemini Nightly" }]).acp,
+    usageDriverLabels(data([{ key: "qwen-code / qwen3-coder-plus", ...pro }, { key: "qwen-code / nightly / x", ...flash }]),
+      [...agents, { id: "qwen-code / nightly", name: "Qwen Code Nightly" }]).acp,
     OTHER_AGENTS_LABEL,
   );
-  assert.equal(usageDriverLabels(data([{ key: "gemini / gemini-3-pro", ...pro }, { key: "unassigned", ...flash }]), agents).acp,
+  assert.equal(usageDriverLabels(data([{ key: "qwen-code / qwen3-coder-plus", ...pro }, { key: "unassigned", ...flash }]), agents).acp,
     OTHER_AGENTS_LABEL, "usage with no agent may be ACP usage");
   // The same agent on a second machine under the same name is still one agent.
-  assert.equal(usageDriverLabels(data([{ key: "gemini", ...acp }]), [...agents, { id: "gemini", name: "Gemini CLI" }]).acp, "Gemini CLI");
+  assert.equal(usageDriverLabels(data([{ key: "qwen-code", ...acp }]), [...agents, { id: "qwen-code", name: "Qwen Code" }]).acp, "Qwen Code");
   const half = amount({ costUsd: 1, inputTokens: 100 });
-  assert.equal(usageDriverLabels(data([{ key: "gemini", ...half }, { key: "goose", ...half }]), agents).acp, OTHER_AGENTS_LABEL);
-  assert.equal(usageDriverLabels(data([{ key: "gemini", ...half }, { key: "Other", ...half }]), agents).acp, OTHER_AGENTS_LABEL,
+  assert.equal(usageDriverLabels(data([{ key: "qwen-code", ...half }, { key: "goose", ...half }]), agents).acp, OTHER_AGENTS_LABEL);
+  assert.equal(usageDriverLabels(data([{ key: "qwen-code", ...half }, { key: "Other", ...half }]), agents).acp, OTHER_AGENTS_LABEL,
     "ACP usage folded into the remainder may be another agent's");
-  assert.equal(usageDriverLabels(data([{ key: "gemini", ...half }, { key: "retired", ...half }]), agents).acp, OTHER_AGENTS_LABEL,
+  assert.equal(usageDriverLabels(data([{ key: "qwen-code", ...half }, { key: "retired", ...half }]), agents).acp, OTHER_AGENTS_LABEL,
     "ACP usage by an agent no runner advertises may be another agent's");
-  assert.equal(usageDriverLabels(data([{ key: "gemini", ...acp }]), [...agents, { id: "gemini", name: "Gemini (Nightly)" }]).acp,
+  assert.equal(usageDriverLabels(data([{ key: "qwen-code", ...acp }]), [...agents, { id: "qwen-code", name: "Qwen Code (Nightly)" }]).acp,
     OTHER_AGENTS_LABEL, "an id two machines name differently has no one name");
-  assert.equal(usageDriverLabels(data([{ key: "gemini", ...acp }]), []).acp, OTHER_AGENTS_LABEL, "with no runners, no agent is known");
+  assert.equal(usageDriverLabels(data([{ key: "qwen-code", ...acp }]), []).acp, OTHER_AGENTS_LABEL, "with no runners, no agent is known");
 });
 
 test("the headline caption names the response's real dates, not the last clicked range", () => {

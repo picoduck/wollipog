@@ -1217,7 +1217,7 @@ test("confirmation bodies built by a helper are one or two sentences too", () =>
       ...[0, 1, 3].map((count) => stopArchivedSessionMessage(title, count)),
       deleteSessionMessage(title),
     ]),
-    ...["Studio Mac", null].map((machine) => signOutOfAgentMessage("Gemini CLI", machine)),
+    ...["Studio Mac", null].map((machine) => signOutOfAgentMessage("Qwen Code", machine)),
     STOP_JOB_OUTCOME,
     ...[1, 3].flatMap((count) => [true, false].flatMap((stops) => [true, false].map((onProjectPage) =>
       projectArchiveMessage({ projectName: "Payments Service", count, stops, onProjectPage })))),
@@ -1312,7 +1312,7 @@ test("New Session's agent and account strings name the choice, never the mechani
   assert.deepEqual(texts.filter((text) => NEW_SESSION_MECHANISM_WORDS.test(text)), []);
 
   // Every reason an agent under Needs Setup can give, and every limit a ready one can name.
-  const base: AgentDefinition = { id: "a", name: "Gemini", command: "a", args: [], env: {}, driver: "acp", available: false };
+  const base: AgentDefinition = { id: "a", name: "Qwen Code", command: "a", args: [], env: {}, driver: "acp", available: false };
   const failure = (code: NonNullable<AgentDefinition["codexAppServer"]>["failure"] extends infer F
     ? F extends { code: infer C } ? C : never : never): AgentDefinition => ({
     ...base, driver: "codex-app-server",

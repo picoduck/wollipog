@@ -79,9 +79,9 @@ const runner: RunnerView = {
       available: true,
     },
     {
-      id: "gemini",
-      name: "Gemini",
-      command: "gemini",
+      id: "qwen-code",
+      name: "Qwen Code",
+      command: "qwen",
       args: [],
       env: {},
       driver: "acp",
@@ -235,12 +235,12 @@ const matchingSession: ExternalSessionDescriptor = {
 };
 
 const unrelatedSession: ExternalSessionDescriptor = {
-  agentSessionId: "gemini-session",
-  agentId: "gemini",
+  agentSessionId: "qwen-code-session",
+  agentId: "qwen-code",
   driver: "acp",
   cwd: "/repos/other",
   context: { kind: "native" },
-  title: "Unrelated Gemini Session",
+  title: "Unrelated Qwen Code Session",
   createdAt: 1,
   updatedAt: 3,
   messageCount: 2,
@@ -292,7 +292,7 @@ test("agent session discovery waits for a selection and scopes the result list",
     );
     assert.deepEqual(calls, [["runner-1", "claude"]]);
     assert.match(container.textContent ?? "", /Matching Claude Session/);
-    assert.doesNotMatch(container.textContent ?? "", /Unrelated Gemini Session/);
+    assert.doesNotMatch(container.textContent ?? "", /Unrelated Qwen Code Session/);
     assert.match(container.textContent ?? "", /Change Agent/);
     assert.doesNotMatch(container.textContent ?? "", /Selected Agent/);
 
@@ -328,16 +328,16 @@ test("agent session discovery waits for a selection and scopes the result list",
 test("a stale scan cannot overwrite the most recently selected agent", async () => {
   const priorList = api.listExternalSessions;
   let resolveClaude!: (value: { sessions: ExternalSessionDescriptor[] }) => void;
-  let resolveGemini!: (value: { sessions: ExternalSessionDescriptor[] }) => void;
+  let resolveQwen!: (value: { sessions: ExternalSessionDescriptor[] }) => void;
   const claudeResponse = new Promise<{ sessions: ExternalSessionDescriptor[] }>((resolve) => {
     resolveClaude = resolve;
   });
-  const geminiResponse = new Promise<{ sessions: ExternalSessionDescriptor[] }>((resolve) => {
-    resolveGemini = resolve;
+  const qwenResponse = new Promise<{ sessions: ExternalSessionDescriptor[] }>((resolve) => {
+    resolveQwen = resolve;
   });
   api.listExternalSessions = async (_runnerId, agentId) => {
     if (agentId === "claude") return claudeResponse;
-    if (agentId === "gemini") return geminiResponse;
+    if (agentId === "qwen-code") return qwenResponse;
     throw new Error(`unexpected agent ${agentId}`);
   };
 
@@ -364,23 +364,23 @@ test("a stale scan cannot overwrite the most recently selected agent", async () 
       .find((button) => button.textContent?.includes("Change Agent")) as HTMLButtonElement;
     await act(async () => { chooseAnother.click(); });
     await act(async () => {
-      (container.querySelector('input[data-agent-id="gemini"]') as HTMLInputElement).click();
+      (container.querySelector('input[data-agent-id="qwen-code"]') as HTMLInputElement).click();
     });
     await act(async () => { findButton().click(); });
 
     await act(async () => {
-      resolveGemini({ sessions: [unrelatedSession] });
-      await geminiResponse;
+      resolveQwen({ sessions: [unrelatedSession] });
+      await qwenResponse;
     });
-    assert.match(container.textContent ?? "", /Unrelated Gemini Session/);
+    assert.match(container.textContent ?? "", /Unrelated Qwen Code Session/);
 
     await act(async () => {
       resolveClaude({ sessions: [matchingSession] });
       await claudeResponse;
     });
-    assert.match(container.textContent ?? "", /Unrelated Gemini Session/);
+    assert.match(container.textContent ?? "", /Unrelated Qwen Code Session/);
     assert.doesNotMatch(container.textContent ?? "", /Matching Claude Session/);
-    assert.equal(container.querySelector(".agent-session-results-agent")?.textContent, "Gemini");
+    assert.equal(container.querySelector(".agent-session-results-agent")?.textContent, "Qwen Code");
   } finally {
     await act(async () => { root.unmount(); });
     api.listExternalSessions = priorList;
@@ -436,16 +436,16 @@ test("each agent's meta line names its integration only when its name does not (
     assert.equal(meta("claude"), "Native");
     assert.equal(meta("codex-app"), "Native");
     assert.equal(meta("pi"), "Native");
-    assert.equal(meta("gemini"), "ACP · Native");
+    assert.equal(meta("qwen-code"), "ACP · Native");
   } finally {
     await view.unmount();
   }
 });
 
 test("initialAgentId selects that agent among several (#2994)", async () => {
-  const view = await renderDialog(<AgentSessionDiscoveryDialog runner={runner} initialAgentId="gemini" onClose={() => {}} />);
+  const view = await renderDialog(<AgentSessionDiscoveryDialog runner={runner} initialAgentId="qwen-code" onClose={() => {}} />);
   try {
-    assert.equal((view.container.querySelector('input[data-agent-id="gemini"]') as HTMLInputElement).checked, true);
+    assert.equal((view.container.querySelector('input[data-agent-id="qwen-code"]') as HTMLInputElement).checked, true);
     assert.equal(view.button("Find Sessions")?.disabled, false);
   } finally {
     await view.unmount();

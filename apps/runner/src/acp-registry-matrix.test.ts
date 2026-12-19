@@ -15,13 +15,13 @@ const fixture = JSON.parse(readFileSync(new URL("./fixtures/acp/registry-priorit
   }>;
 };
 
-test("official ACP matrix snapshot keeps the three prioritized Registry adapters conformance-ranked", () => {
+test("official ACP matrix snapshot keeps the two prioritized Registry adapters conformance-ranked", () => {
   assert.match(fixture.source, /^https:\/\/github\.com\/agentclientprotocol\/registry\//);
   assert.equal(fixture.generatedAt, "2026-07-12T07:37:30+00:00");
-  assert.deepEqual(fixture.agents.map((agent) => agent.id), ["cursor", "gemini", "opencode"]);
+  assert.deepEqual(fixture.agents.map((agent) => agent.id), ["cursor", "opencode"]);
   assert.ok(fixture.agents.every((agent) => agent.initialize === "success" && agent.protocolVersion === 1));
   assert.deepEqual(fixture.agents.find((agent) => agent.id === "cursor")?.capabilities, ["loadSession", "sessionList"]);
-  assert.deepEqual(fixture.agents.find((agent) => agent.id === "gemini")?.authMethods, ["agent"]);
+  assert.deepEqual(fixture.agents.find((agent) => agent.id === "cursor")?.authMethods, ["agent"]);
   assert.deepEqual(fixture.agents.find((agent) => agent.id === "opencode")?.capabilities, [
     "loadSession", "sessionList", "sessionFork", "sessionResume",
   ]);

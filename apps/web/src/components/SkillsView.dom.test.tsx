@@ -3167,7 +3167,7 @@ test("a direct rule names the agents it can't reach in amber, except under All A
     { id: "claude", name: "Claude Code", command: "claude", args: [], env: {}, driver: "claude-code" as const, available: true },
     { id: "codex", name: "Codex", command: "codex", args: [], env: {}, driver: "codex" as const, available: true },
     // ACP agents: skill deployment can't reach them.
-    { id: "gemini", name: "Gemini CLI", command: "gemini", args: [], env: {}, available: true },
+    { id: "qwen-code", name: "Qwen Code", command: "qwen", args: [], env: {}, available: true },
     { id: "goose", name: "Goose", command: "goose", args: [], env: {}, available: true },
   ];
   const machine: RunnerView = { ...runner, displayName: "Studio Workstation", agents, providerAccounts: [] };
@@ -3209,7 +3209,7 @@ test("a direct rule names the agents it can't reach in amber, except under All A
   assert.equal(view.slot()!.querySelector(".notice-title")?.textContent, "Codex Can't Run Manual-Only Skills");
   assert.deepEqual(warnings(view), [
     null,
-    "Gemini CLI and Goose on Studio Workstation can't receive managed skills.",
+    "Qwen Code and Goose on Studio Workstation can't receive managed skills.",
     null,
   ]);
   const acpRow = view.container.querySelector<HTMLElement>('[data-assignment-id="d-acp"]')!;
@@ -3224,7 +3224,7 @@ test("a direct rule names the agents it can't reach in amber, except under All A
   assertNoDomNode(view.slot());
   assert.deepEqual(warnings(view), [
     null,
-    "Gemini CLI and Goose on Studio Workstation can't receive managed skills.",
+    "Qwen Code and Goose on Studio Workstation can't receive managed skills.",
     "Codex on Studio Workstation can't run manual-only skills.",
   ]);
   await view.unmount();
@@ -3242,7 +3242,7 @@ test("a direct rule names the agents it can't reach in amber, except under All A
   await view.click(view.listItem("collect"));
   assert.deepEqual(warnings(view), [
     null,
-    "Gemini CLI and Goose on Studio Workstation can't receive managed skills.",
+    "Qwen Code and Goose on Studio Workstation can't receive managed skills.",
     "Codex on Studio Workstation can't run manual-only skills.",
   ]);
   await view.unmount();

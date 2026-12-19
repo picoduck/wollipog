@@ -146,7 +146,7 @@ A probe pass on the runner replaces/augments the static `agents[]`. See `docs/DR
 exact version/auth/capability commands; the design:
 
 1. **Candidate set.** Known agent ids: `claude-code` (bin `claude`), `codex`, plus the existing ACP
-   ids (`gemini-cli`, `openclaw`, `hermes`, `mock`). Config entries are merged in with
+   ids (`openclaw`, `hermes`, `mock`). Config entries are merged in with
    `source:"config"` and **win on conflict** for `command`/`args`/`env` (preserve user overrides like
    `OPENCLAW_GATEWAY_TOKEN`); discovery adds `source:"discovered"` entries for anything found that
    isn't configured.

@@ -1003,15 +1003,15 @@ test("review fixes: retry never discloses re-targeted schedule; suspended author
     assert.equal(savedWorktree.action.request.executionTargetId, worktreeTargetId);
 
     // 5. Finding 3 (R2): Generic ACP agent on Linux provider-isolation host worktree refuses before creating a card.
-    const geminiAgent: AgentDefinition = {
-      id: "gemini", name: "Gemini CLI", driver: "acp", context: { kind: "native" }, source: "discovered",
-      command: "gemini", args: ["--acp"], env: {}, available: true,
+    const qwenAgent: AgentDefinition = {
+      id: "qwen-code", name: "Qwen Code", driver: "acp", context: { kind: "native" }, source: "discovered",
+      command: "qwen", args: ["--acp"], env: {}, available: true,
       capabilities: { models: [], effortLevels: [], slashCommands: [], supportsImages: false, supportsApprovals: true, permissionModes: ["default"] },
     };
     h.db.registerRunner({
       runnerId: "r-provider-iso", hostname: "linux-provider", os: "linux", version: "fixture",
       workspaces: [{ id: "w-iso", name: "Iso Repo", path: "/srv/iso-repo" }],
-      agents: [geminiAgent],
+      agents: [qwenAgent],
       runtime: {
         dataDir: "/fixture", worktreeRoot: "/fixture/worktrees", maxConcurrentSessions: 4,
         executionIsolation: { mode: "provider", network: "inherit" },
@@ -1026,7 +1026,7 @@ test("review fixes: retry never discloses re-targeted schedule; suspended author
           action: {
             kind: "create_session",
             request: {
-              runnerId: "r-provider-iso", workspaceId: "w-iso", agentId: "gemini",
+              runnerId: "r-provider-iso", workspaceId: "w-iso", agentId: "qwen-code",
               executionTargetId: isoWorktreeTargetId, prompt: "Run in unsupported managed worktree.",
             },
           },

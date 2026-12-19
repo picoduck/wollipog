@@ -424,7 +424,7 @@ const WORKSPACE_PATH = "/repos/demo";
 const AGENT_ID = "claude";
 const CODEX_APP_AGENT_ID = "codex";
 const CODEX_AGENT_ID = "codex-exec";
-const ACP_AGENT_ID = "gemini-acp";
+const ACP_AGENT_ID = "qwen-code-acp";
 
 /** A recording, controllable stand-in for the real connection Hub. */
 class FakeHub {
@@ -668,8 +668,8 @@ function runnerMeta(): RunnerMetadata {
       },
       {
         id: ACP_AGENT_ID,
-        name: "Gemini ACP",
-        command: "gemini",
+        name: "Qwen Code ACP",
+        command: "qwen",
         args: ["--acp"],
         env: {},
         driver: "acp",
@@ -11876,7 +11876,7 @@ test("a generic ACP agent is refused a managed worktree on a Linux provider runn
   const { db, hub, svc } = makeHarness();
   try {
     const meta = runnerMeta();
-    const acp = { id: "gemini-cli", name: "Gemini CLI", command: "gemini", args: ["--acp"], env: {},
+    const acp = { id: "qwen-code", name: "Qwen Code", command: "qwen", args: ["--acp"], env: {},
       driver: "acp" as const, available: true, context: { kind: "native" as const } };
     // The runner's setup-derived Antigravity row says where it came from (`antigravityAgentDefinition`).
     meta.agents.push(acp, { ...acp, id: "google-antigravity", name: "Google Antigravity", command: "agy", args: ["acp"],
@@ -11888,13 +11888,13 @@ test("a generic ACP agent is refused a managed worktree on a Linux provider runn
       svc.createSession({ runnerId: RUNNER_ID, workspaceId: WORKSPACE_ID, agentId, useWorktree });
 
     const starts = hub.sentOfType("start_session").length;
-    const refused = create("gemini-cli", true);
+    const refused = create("qwen-code", true);
     assert.equal(refused.status, 409);
-    assert.match(refused.error ?? "", /^Gemini CLI can't run in a managed worktree on this machine: .* Start the session In Place instead\.$/u);
+    assert.match(refused.error ?? "", /^Qwen Code can't run in a managed worktree on this machine: .* Start the session In Place instead\.$/u);
     assert.equal(hub.sentOfType("start_session").length, starts, "the runner is never asked to create the worktree");
-    assert.equal(db.listSessions().some((session) => session.agentId === "gemini-cli"), false, "no session row is left behind");
+    assert.equal(db.listSessions().some((session) => session.agentId === "qwen-code"), false, "no session row is left behind");
 
-    assert.ok(create("gemini-cli", false).ok, "In Place stays available");
+    assert.ok(create("qwen-code", false).ok, "In Place stays available");
     assert.ok(create("google-antigravity", true).ok, "Antigravity's state is preserved in managed worktrees (#4899)");
     assert.ok(create(AGENT_ID, true).ok, "a driver with a known state directory is unaffected");
     // An operator's own agent under Antigravity's id launches without Antigravity's profile.
@@ -11904,7 +11904,7 @@ test("a generic ACP agent is refused a managed worktree on a Linux provider runn
     meta.agents.find((agent) => agent.id === "google-antigravity")!.source = "discovered";
     meta.runtime.executionIsolation = { mode: "bwrap", network: "inherit" };
     db.registerRunner(meta, Date.now(), PROTOCOL_VERSION);
-    assert.ok(create("gemini-cli", true).ok, "a runner configured for bwrap already runs every agent with HOME read-only");
+    assert.ok(create("qwen-code", true).ok, "a runner configured for bwrap already runs every agent with HOME read-only");
   } finally { db.close(); }
 });
 
@@ -21181,8 +21181,8 @@ test("a runner history reset broadcasts retained attachment rows to open dashboa
 test("a live session runtime snapshot updates only its owner and preserves session-scoped controls", () => {
   const { db, svc } = makeHarness();
   svc.hydrateRunnerSessions(RUNNER_ID, [
-    snapshot({ id: "runtime-one", driver: "acp", agentId: "gemini", titleSource: "generated" }),
-    snapshot({ id: "runtime-two", driver: "acp", agentId: "gemini" }),
+    snapshot({ id: "runtime-one", driver: "acp", agentId: "qwen-code", titleSource: "generated" }),
+    snapshot({ id: "runtime-two", driver: "acp", agentId: "qwen-code" }),
   ]);
   db.setSessionTitle("runtime-one", "My explicit title", Date.now(), "user");
   const capabilities = {
@@ -21196,7 +21196,7 @@ test("a live session runtime snapshot updates only its owner and preserves sessi
   svc.applySessionRuntimeUpdate(RUNNER_ID, snapshot({
     id: "runtime-one",
     driver: "acp",
-    agentId: "gemini",
+    agentId: "qwen-code",
     config: { model: "smart", effort: "high", permissionMode: "plan" },
     agentCapabilities: capabilities,
     title: "Provider replacement",
@@ -21320,7 +21320,7 @@ test("ACP cumulative runtime cost triggers the existing budget gate without toke
   svc.hydrateRunnerSessions(RUNNER_ID, [snapshot({
     id: "runtime-cost",
     driver: "acp",
-    agentId: "gemini",
+    agentId: "qwen-code",
     tokensIn: 0,
     tokensOut: 0,
     costUsd: 0,
@@ -21329,7 +21329,7 @@ test("ACP cumulative runtime cost triggers the existing budget gate without toke
   svc.applySessionRuntimeUpdate(RUNNER_ID, snapshot({
     id: "runtime-cost",
     driver: "acp",
-    agentId: "gemini",
+    agentId: "qwen-code",
     tokensIn: 0,
     tokensOut: 0,
     contextTokensUsed: 80_000,
@@ -21344,7 +21344,7 @@ test("ACP cumulative runtime cost triggers the existing budget gate without toke
   assert.equal(session.pendingApproval?.kind, "cost_budget");
   assert.equal(session.status, "input_required");
   svc.applySessionRuntimeUpdate(RUNNER_ID, snapshot({
-    id: "runtime-cost", driver: "acp", agentId: "gemini", costUsd: 1,
+    id: "runtime-cost", driver: "acp", agentId: "qwen-code", costUsd: 1,
   }));
   assert.equal(db.getSession("runtime-cost")!.costUsd, 6, "a stale runtime snapshot cannot roll cost back");
 });

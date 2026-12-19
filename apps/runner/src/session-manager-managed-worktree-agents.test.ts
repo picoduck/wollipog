@@ -100,7 +100,7 @@ async function fixture(agent: { driver: SessionMeta["driver"]; agentId: string }
 
 test("a generic ACP agent is refused a new or selected managed worktree before one is made or moved to (#4901)", async () => {
   if (process.platform !== "linux") return;
-  const f = await fixture({ driver: "acp", agentId: "gemini-cli" });
+  const f = await fixture({ driver: "acp", agentId: "qwen-code" });
   try {
     const before = worktreeCount(f.repoPath);
     await assert.rejects(f.manager.requestWorktree("s1", { baseRef: "HEAD", branch: "agent/second" }), REFUSAL);
@@ -127,14 +127,14 @@ test("Antigravity and drivers with a known state directory still get managed wor
 
 test("starting a generic ACP session in a managed worktree is refused, published, and creates none (#4901)", async () => {
   if (process.platform !== "linux") return;
-  const f = await fixture({ driver: "acp", agentId: "gemini-cli" });
+  const f = await fixture({ driver: "acp", agentId: "qwen-code" });
   try {
     const before = worktreeCount(f.repoPath);
     // A plain start_session frame carries no durable lifecycle: the refusal must reach the
     // dashboard as the session's own status, or it would stay Starting.
     const started = await f.manager.start({
-      sessionId: "s1", workspaceId: "repo", workspacePath: f.repoPath, agentId: "gemini-cli",
-      driver: "acp", command: "gemini", args: ["--acp"], env: {}, useWorktree: true,
+      sessionId: "s1", workspaceId: "repo", workspacePath: f.repoPath, agentId: "qwen-code",
+      driver: "acp", command: "qwen", args: ["--acp"], env: {}, useWorktree: true,
       title: "", titleSource: "generated", config: {},
     });
     assert.equal(started, false);
@@ -150,13 +150,13 @@ test("starting a generic ACP session in a managed worktree is refused, published
 
 test("restarting an ACP session whose selected worktree is attached starts there, unsandboxed", async () => {
   if (process.platform !== "linux") return;
-  const f = await fixture({ driver: "acp", agentId: "gemini-cli" }, { attached: true });
+  const f = await fixture({ driver: "acp", agentId: "qwen-code" }, { attached: true });
   try {
     f.store.patchMeta("s1", { worktreePath: f.created, worktreeBranch: "agent/s1" });
     // The control plane's restart asks for a worktree whenever one is selected.
     const started = await f.manager.start({
-      sessionId: "s1", workspaceId: "repo", workspacePath: f.repoPath, agentId: "gemini-cli",
-      driver: "acp", command: "gemini", args: ["--acp"], env: {}, useWorktree: true,
+      sessionId: "s1", workspaceId: "repo", workspacePath: f.repoPath, agentId: "qwen-code",
+      driver: "acp", command: "qwen", args: ["--acp"], env: {}, useWorktree: true,
       title: "", titleSource: "generated", config: {},
     });
     assert.equal(started, true, f.errors().join("\n"));
@@ -169,14 +169,14 @@ test("restarting an ACP session whose selected worktree is attached starts there
 });
 
 const restartSpec = (repoPath: string) => ({
-  sessionId: "s1", workspaceId: "repo", workspacePath: repoPath, agentId: "gemini-cli",
-  driver: "acp" as const, command: "gemini", args: ["--acp"], env: {}, useWorktree: true,
+  sessionId: "s1", workspaceId: "repo", workspacePath: repoPath, agentId: "qwen-code",
+  driver: "acp" as const, command: "qwen", args: ["--acp"], env: {}, useWorktree: true,
   title: "", titleSource: "generated" as const, config: {},
 });
 
 test("a refused restart keeps the session's selected runner-created worktree", async () => {
   if (process.platform !== "linux") return;
-  const f = await fixture({ driver: "acp", agentId: "gemini-cli" });
+  const f = await fixture({ driver: "acp", agentId: "qwen-code" });
   try {
     f.store.patchMeta("s1", { worktreePath: f.created, worktreeBranch: "agent/s1" });
     const before = worktreeCount(f.repoPath);
@@ -194,7 +194,7 @@ test("a refused restart keeps the session's selected runner-created worktree", a
 
 test("a restart follows a selection that moved to an attached checkout before its serialized write", async () => {
   if (process.platform !== "linux") return;
-  const f = await fixture({ driver: "acp", agentId: "gemini-cli" });
+  const f = await fixture({ driver: "acp", agentId: "qwen-code" });
   try {
     f.store.patchMeta("s1", { worktreePath: f.created, worktreeBranch: "agent/s1" });
     // An attach queued ahead of the restart's serialized write commits first: after the restart
@@ -236,7 +236,7 @@ test("an operator-configured agent that reuses Antigravity's id is refused like 
 
 test("a switch the new launch cannot run is refused before the running provider is retired (#4902)", async () => {
   if (process.platform !== "linux") return;
-  const f = await fixture({ driver: "acp", agentId: "gemini-cli" });
+  const f = await fixture({ driver: "acp", agentId: "qwen-code" });
   try {
     await f.launchInPlace();
     // What the in-place launch recorded: resume works there, which the switch must not trust.
