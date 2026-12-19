@@ -1570,14 +1570,18 @@ async function withGitMutation<T>(cwd: string, change: () => Promise<T>): Promis
 }
 
 /**
- * Whether a change to this repository ran at any point after `sequence`, or runs now. Reading the
+ * Whether a collection that started at `startedAt` and `sequence` can no longer be reused: a change
+ * to its repository ran at any point since, or runs now, or the collection aged out. Reading the
  * changes' repositories can wait on Git, and a change that starts meanwhile is not in the list
- * read, so the answer stands only once no change started or ended while it was being read.
+ * read, so the answer is no only once no change started or ended while it was being read. Age is
+ * judged on each reading, before the changes that ended outside the reuse window are forgotten, so
+ * a change forgotten while the answer waited was one a still-usable collection could not overlap.
  */
-async function repositoryChangedSince(scope: string, sequence: number): Promise<boolean> {
+async function collectionOutdated(scope: string, sequence: number, startedAt: number): Promise<boolean> {
   for (;;) {
     const listed = gitMutationSequence;
     const now = statusCollectionClock();
+    if (now - startedAt > STATUS_COLLECTION_REUSE_MS) return true;
     const overlapping: Array<Promise<string>> = [];
     for (const record of gitMutations) {
       // A change that ended before the reuse window cannot overlap any collection still usable.
@@ -1608,7 +1612,7 @@ export async function gitStatusRead(cwd: string): Promise<{ status: GitStatusInf
   const collection = randomUUID().replaceAll("-", "");
   // A collection that overlapped a change to its repository is never kept; its token then names
   // nothing, and the paired summary collects afresh.
-  if (!await repositoryChangedSince(scope, sequence)) {
+  if (!await collectionOutdated(scope, sequence, startedAt)) {
     while (keptStatusCollections.size >= STATUS_COLLECTION_LIMIT) {
       keptStatusCollections.delete(keptStatusCollections.keys().next().value!);
     }
@@ -1621,8 +1625,11 @@ async function takeStatusCollection(collection: string, cwd: string): Promise<Co
   const kept = keptStatusCollections.get(collection);
   keptStatusCollections.delete(collection);
   if (!kept || kept.cwd !== cwd || kept.context !== statusCollectionContext() ||
-      statusCollectionClock() - kept.startedAt > STATUS_COLLECTION_REUSE_MS ||
-      await repositoryChangedSince(kept.scope, kept.sequence)) return undefined;
+      statusCollectionClock() - kept.startedAt > STATUS_COLLECTION_REUSE_MS) return undefined;
+  // A checkout whose Git directory moved since the collection belongs to another repository now,
+  // whose changes the collection's scope would not match.
+  if (await repositoryScope(cwd).catch(() => ANY_REPOSITORY) !== kept.scope) return undefined;
+  if (await collectionOutdated(kept.scope, kept.sequence, kept.startedAt)) return undefined;
   return kept.collected;
 }
 

@@ -235,7 +235,8 @@ test("a change to one repository leaves another repository's pairing alone, but 
   await reset;
 });
 
-test("a change that starts while reuse waits on another repository's lookup still ends the reuse (#5222)", { skip: !GIT }, async (t) => {
+/** Resets the token's checkout while its paired summary waits on another repository's lookup. */
+async function resetDuringHeldLookup(t: TestContext, ageOut: boolean) {
   const f = fixture(t);
   git(f.repo, ["add", "a.txt"]);
   const other = mkdtempSync(join(tmpdir(), "wollipog-status-collection-lookup-"));
@@ -256,28 +257,44 @@ test("a change that starts while reuse waits on another repository's lookup stil
   await new Promise((resolve) => setTimeout(resolve, 50));
   // ...while the runner resets this repository's index.
   await resetWorktreeIndex(f.repo);
+  // The lookup may outlast the reuse window, and with it the runner's record of that reset.
+  if (ageOut) f.advance(STATUS_COLLECTION_REUSE_MS + 1);
   const reads = readsIn(f.repo);
   lookup.release();
   const summary = await pending;
   assert.equal(readsIn(f.repo), reads + 1, "the summary collected afresh");
   assert.equal(summary.stagedCount, 0, "and reports the reset index");
+}
+
+test("a change that starts while reuse waits on another repository's lookup still ends the reuse (#5222)", { skip: !GIT }, async (t) => {
+  await resetDuringHeldLookup(t, false);
+});
+
+test("a token that ages out while reuse waits on a lookup is not reused (#5222)", { skip: !GIT }, async (t) => {
+  await resetDuringHeldLookup(t, true);
 });
 
 test("a repository is read afresh, so a moved Git directory still scopes the changes made to it (#5222)", { skip: !GIT }, async (t) => {
   const f = fixture(t);
+  git(f.repo, ["add", "a.txt"]);
   const movedParent = mkdtempSync(join(tmpdir(), "wollipog-status-collection-moved-"));
   t.after(() => rmSync(movedParent, { recursive: true, force: true }));
   const readsIn = (cwd: string) => f.porcelainReads.filter((read) => read === cwd).length;
-  // The checkout's repository has been looked up before its Git directory moves.
-  await f.summary((await f.status()).collection);
+  // A token taken before the checkout's Git directory moves, and a reset of that checkout after.
+  const { collection: beforeMove } = await f.status();
   git(f.repo, ["init", "-q", "--separate-git-dir", join(movedParent, "git")]);
+  await resetWorktreeIndex(f.repo);
+  let reads = readsIn(f.repo);
+  const afterMove = await f.summary(beforeMove);
+  assert.equal(readsIn(f.repo), reads + 1, "a token from before the move answers no summary");
+  assert.equal(afterMove.stagedCount, 0, "and the summary reports the reset index");
+
   const linked = join(movedParent, "linked");
   git(f.repo, ["worktree", "add", "-q", "-b", "linked", linked]);
-
   const { collection } = await f.status();
   // A change made in a linked worktree of the moved repository shares its refs.
   await resetWorktreeIndex(linked);
-  const reads = readsIn(f.repo);
+  reads = readsIn(f.repo);
   await f.summary(collection);
   assert.equal(readsIn(f.repo), reads + 1, "the checkout's summary collected afresh");
 });
