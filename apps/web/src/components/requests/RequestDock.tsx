@@ -12,6 +12,7 @@ import { RelativeTime } from "../RelativeTime.js";
 import type { FollowTailState } from "../../useFollowTail.js";
 import { ChevronRightIcon, ChevronUpIcon } from "../Icons.js";
 import { SessionQuestionBanner } from "../SessionApproval.js";
+import { useToastChrome } from "../useToastChrome.js";
 import { useRemovedFocus } from "../useRemovedFocus.js";
 import { useIsMobileInEitherOrientation } from "../useIsMobile.js";
 import { registerRequestIntent, registerRequestRevealer } from "./request-reveal.js";
@@ -130,6 +131,7 @@ export function RequestDock({
   const [moreOpen, setMoreOpen] = useState(false);
   const listId = useId();
   const dockRef = useRef<HTMLElement>(null);
+  const toastDockRef = useToastChrome(dockRef);
   // A question card's heading is a `div` with the heading role (its text may hold lists); the dock
   // only focuses it and scrolls it into view.
   const headingRef = useRef<HTMLHeadingElement>(null);
@@ -300,7 +302,7 @@ export function RequestDock({
   if (!expanded) return null;
   return (
     <section
-      ref={dockRef}
+      ref={toastDockRef}
       className="request-dock"
       aria-label={REQUEST_CARD_COPY.pendingRequests}
       data-keyboard-open={keyboardOpen ? "" : undefined}

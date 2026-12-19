@@ -558,7 +558,7 @@ function useToastClearance(active: boolean) {
       const bottom = app.getBoundingClientRect().bottom;
       // The dock signals layout changes but does not contribute its box to toast clearance.
       const chrome = toastChromeElements(document).filter((element) =>
-        element.matches(".app-rail, .composer, .modal-foot, .assistant-dock-slot"));
+        element.matches(".app-rail, .composer, .modal-foot, .assistant-dock-slot, .request-dock"));
       const boxes = chrome
         .map((element) => element.getBoundingClientRect())
         .filter((box) => box.width > 0 && box.height > 0 && box.height <= bottom / 2)
@@ -570,9 +570,9 @@ function useToastClearance(active: boolean) {
       }
       const region = document.querySelector<HTMLElement>(".toast-region");
       const column = region?.getBoundingClientRect();
-      // The Assistant dock can have a notice between it and the composer. Clear it even when
+      // A request dock can have a notice between it and the composer. Clear it even when
       // there is a gap, so a success toast cannot cover the next request's controls.
-      for (const element of chrome.filter((element) => element.matches(".modal-foot, .assistant-dock-slot"))) {
+      for (const element of chrome.filter((element) => element.matches(".modal-foot, .assistant-dock-slot, .request-dock"))) {
         const box = element.getBoundingClientRect();
         if (box.width === 0 || box.height === 0 || element.closest("[inert]")) continue;
         if (element.classList.contains("modal-foot") && box.top < bottom / 2) continue;

@@ -17,6 +17,8 @@ import {
 } from "@wollipog/protocol";
 import { api, ApiError, type ApiClient } from "../api.js";
 import { ApiProvider } from "../api-context.js";
+import { useToastChrome } from "../components/useToastChrome.js";
+import { FeedbackProvider } from "../components/FeedbackProvider.js";
 import { CampaignContinuationNotice } from "../components/SessionDetail.js";
 import { CampaignHeldChildren } from "../components/CampaignHeldChildren.js";
 import { RightPanel, type RightPanelState } from "../components/RightPanel.js";
@@ -966,7 +968,12 @@ const DOCK_SCENARIOS: Record<string, { title: string; requests: () => PendingApp
   }] },
   "tool-calls": { title: "Tool-Limited Session", requests: () => [toolCallsRequest()] },
   "review-extension": { title: "Post-Upvote Fix", requests: () => [workflowRequest()] },
-  workflow: { title: "Campaign Merge", requests: () => [workflowRequest()] },
+  workflow: { title: "Campaign Merge", requests: () => [
+    workflowRequest(),
+    ...Array.from({ length: query.has("stress") ? 8 : 0 }, (_, i) => ({
+      ...permissionRequest(), requestId: `pending-${i}`, title: `Review pending command ${i + 1} before resuming the remaining campaign sessions`,
+    })),
+  ] },
   // Arrival order: the permission came first, the sign-in last. The dock orders them by priority.
   multiple: { title: "Three Requests at Once", requests: () => [permissionRequest(), budgetRequest(), signInRequest()] },
 };
@@ -1129,6 +1136,7 @@ function Fixture() {
     setOpen(true);
   }, []);
   const composerRef = useRef<HTMLTextAreaElement>(null);
+  const toastComposerRef = useToastChrome<HTMLDivElement>();
   const state: RightPanelState = {
     open,
     mode,
@@ -1197,6 +1205,10 @@ function Fixture() {
       const updated = { ...sessionRef.current, status: remaining ? "input_required" : "running", pendingApproval: remaining } as SessionView;
       sessionRef.current = updated;
       setSession(updated);
+      const outcome = query.get("delivery");
+      if (outcome === "refused") return { ...updated, resumeDelivery: { status: outcome,
+        reason: "The cost budget was reached. Once cleared, prompt the session to read this decision." } };
+      if (outcome === "queued") return { ...updated, resumeDelivery: { status: outcome, reason: "The runner is offline." } };
       return updated;
     },
     resolvePendingPrompt: async (_sessionId: string, commandId: string, action: "cancel" | "dismiss" | "retry") => {
@@ -1393,7 +1405,7 @@ function Fixture() {
                   <SessionNoticeSlot sessionId={session.id} entries={noticeEntries()} lead={lead} />
                 )}
               </div>
-              <div className="composer"><div className="composer-box"><textarea ref={composerRef} className="composer-input" aria-label="Composer" /></div></div>
+              <div ref={toastComposerRef} className="composer"><div className="composer-box"><textarea ref={composerRef} className="composer-input" aria-label="Composer" /></div></div>
             </div>
             <RightPanel
               state={state}
@@ -1450,4 +1462,4 @@ window.__WOLLIPOG_REQUEST_SURFACES_E2E__ = {
   addRequest: (kind) => addRequest(kind),
 };
 
-void prepareArtifacts().then(() => createRoot(document.getElementById("root")!).render(<Fixture />));
+void prepareArtifacts().then(() => createRoot(document.getElementById("root")!).render(<FeedbackProvider><Fixture /></FeedbackProvider>));

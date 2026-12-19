@@ -5563,10 +5563,21 @@ export type MergeReviewEvidence =
       reviewer: import("./session-review-job.js").SessionReviewHarness;
       epoch: number; round: number; attempt: number; completedAt: number };
 
+/** Resolution and wake-up are independent. Only a runner start receipt confirms delivery.
+ * A queued resume is already owed. Never replay a queued or uncertain wake-up. */
+export interface WorkflowDecisionResumeDelivery {
+  status: "queued" | "delivered" | "refused" | "uncertain" | "abandoned";
+  reason: string;
+}
+
+/** Response-only metadata, absent on older control planes and when no resume is due. */
+export type ApprovalResponse = SessionView & Pick<WorkflowDecisionView, "resumeDelivery">;
+
 /** One exact workflow gate. Raw rationale is never retained; only its digest reaches audit. The
  * child-facing message is the exception by design: its audience is the child, so it is retained
  * on the decision and delivered, while audit still records only its digest. */
 export interface WorkflowDecisionView {
+  resumeDelivery?: WorkflowDecisionResumeDelivery;
   /** v344 (#4242): server-derived canonical action for an approved PR merge, available before
    * consumption. Informational only: consume the unchanged snapshot with this exact action to
    * arm it. Absent on older servers and on decisions that are not currently approved merges. */
