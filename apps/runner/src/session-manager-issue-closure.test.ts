@@ -339,13 +339,15 @@ test("GitLab Location publication pins the project, fences lost responses across
   const writes: unknown[] = [];
   const calls: string[][] = [];
   let loseResponse = false;
+  let statusCode = 403;
   const glab: GhRunner = async (args) => {
     calls.push(args);
     const answer = (data: unknown) => ({ code: null, stdout: JSON.stringify(data), stderr: "", timedOut: false });
     if (args.includes("POST")) {
       writes.push(JSON.parse(readFileSync(args[args.indexOf("--input") + 1]!, "utf8")));
       if (loseResponse) throw new Error("lost response");
-      return answer(issue);
+      return { ...answer(issue), stdout: `HTTP/2.0 ${statusCode} Status\nContent-Type: application/json\r\n\r\n${JSON.stringify(issue)}`,
+        code: statusCode === 201 ? null : 1, stderr: "glab: HTTP 403" };
     }
     if (args[1]?.includes("/issues?")) return answer([issue]);
     return answer(args[1]?.endsWith("/issues/77") ? issue : project);
@@ -357,9 +359,12 @@ test("GitLab Location publication pins the project, fences lost responses across
   assert.equal((await perform("wrong-origin")).outcome, "refused");
   assert.equal(calls.length, 0);
   f.setOrigin("https://" + repository + ".git");
+  assert.equal((await perform("first")).outcome, "refused");
+  statusCode = 201;
   const first = await perform("first");
   assert.deepEqual([first.outcome, first.issue, first.issueUrl], ["published", 77, issue.web_url]);
-  assert.deepEqual(writes, [{ title: action.title, description: action.body, labels: "bug,api" }]);
+  assert.deepEqual(writes[1], { title: action.title, description: action.body, labels: "bug,api" });
+  assert.ok(calls[1]!.includes("--include"));
   assert.equal(calls[1]![1], "projects/42/issues");
   loseResponse = true;
   assert.equal((await perform("lost")).outcome, "uncertain");
@@ -368,7 +373,13 @@ test("GitLab Location publication pins the project, fences lost responses across
   assert.equal((await perform("lost", true)).outcome, "already_published");
   issue.labels = ["bug"];
   assert.equal((await perform("lost", true)).outcome, "uncertain");
-  assert.equal(writes.length, 2);
+  assert.equal(writes.length, 3);
+  statusCode = 502;
+  loseResponse = false;
+  assert.equal((await perform("bad-gateway")).outcome, "uncertain");
+  statusCode = 201;
+  assert.equal((await perform("bad-gateway")).outcome, "uncertain");
+  assert.equal(writes.length, 4);
   assert.ok(calls.every((args) => args[args.indexOf("--hostname") + 1] === "gitlab.example.com"));
 });
 

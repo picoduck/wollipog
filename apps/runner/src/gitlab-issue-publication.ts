@@ -8,11 +8,11 @@ type Publication = Extract<ForgeDecisionAction, { kind: "issue_publication" | "i
 
 const fail = (message: string) => new Error(message);
 
-function receipt(project: GitlabProject, row: Record<string, unknown>) {
+function issueNumber(project: GitlabProject, row: Record<string, unknown>) {
   const issue = row?.iid;
-  if (typeof issue !== "number" || !Number.isSafeInteger(issue) || issue < 1 || row.project_id !== project.id ||
-      row.web_url !== `${project.webUrl}/-/issues/${issue}`) throw fail("Invalid GitLab issue identity");
-  return { issue, issueUrl: row.web_url };
+  if (typeof issue !== "number" || !Number.isSafeInteger(issue) || issue < 1 ||
+      row.project_id !== project.id) throw fail("Invalid GitLab issue identity");
+  return issue;
 }
 
 /** Check the latest page as well as title search, which can lag. A full search page
@@ -24,7 +24,9 @@ async function issuePage(run: Run, project: GitlabProject, subject?: string) {
   if (!Array.isArray(rows) || rows.length > 100 || (subject !== undefined && rows.length === 100)) throw fail("Incomplete GitLab issue search");
   return rows.map((row) => {
     if (typeof row?.title !== "string") throw fail("Invalid GitLab issue title");
-    return { ...receipt(project, row), title: row.title as string };
+    // Lists can include other work item types. Only the create receipt and the individual
+    // issue read establish a published URL, never a list row.
+    return { issue: issueNumber(project, row), title: row.title as string };
   });
 }
 
@@ -36,7 +38,8 @@ export async function gitlabPublicationTitles(run: Run, origin: { host: string; 
 }
 
 /** Resolve the approved path to GitLab's numeric project ID before fencing the single POST.
- * After dispatch even a lost or malformed response can mean success. Never release that fence. */
+ * After dispatch even a lost or malformed response can mean success. Only an explicit
+ * rejection in the HTTP status line can release the fence, never text in the body or stderr. */
 export async function gitlabIssuePublication(action: Publication, origin: { host: string; project: string },
   glab: GlabRunner, steps: IssuePublicationSteps): Promise<ForgeDecisionActionResult & { issue?: number; issueUrl?: string }> {
   if (typeof action.title !== "string" || !action.title || typeof action.body !== "string" ||
@@ -71,8 +74,20 @@ export async function gitlabIssuePublication(action: Publication, origin: { host
   return steps.withPayloadFile(payload, async (path) => {
     if (!steps.fence()) return { outcome: "uncertain" };
     const result = await glab(["api", `projects/${project.id}/issues`, "--hostname", project.host,
-      "--method", "POST", "--header", "Content-Type: application/json", "--input", path]);
-    if (result.code !== null || result.timedOut) return { outcome: "uncertain" };
-    return { outcome: "published", ...receipt(project, JSON.parse(result.stdout)) };
+      "--method", "POST", "--include", "--header", "Content-Type: application/json", "--input", path]);
+    const status = /^HTTP\/\d+(?:\.\d+)? (\d{3})\b/u.exec(result.stdout)?.[1];
+    const separator = /\r?\n\r?\n/u.exec(result.stdout);
+    if (result.timedOut || !status || !separator) return { outcome: "uncertain" };
+    if (result.code !== null && ["400", "401", "403", "404", "422", "429"].includes(status)) {
+      steps.release();
+      return { outcome: "refused", refusal: { reason: "forge_refused", summary:
+        `GitLab rejected issue creation (HTTP ${status}). Check the Location's glab permissions, rate limit and issue fields before retrying.` } };
+    }
+    if (result.code !== null || status !== "201") return { outcome: "uncertain" };
+    const row = JSON.parse(result.stdout.slice(separator.index + separator[0].length));
+    const issue = issueNumber(project, row);
+    const issueUrl = `${project.webUrl}/-/issues/${issue}`;
+    if (row.web_url !== issueUrl) return { outcome: "uncertain" };
+    return { outcome: "published", issue, issueUrl };
   });
 }

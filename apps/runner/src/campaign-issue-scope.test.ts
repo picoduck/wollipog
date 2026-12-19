@@ -128,6 +128,9 @@ test("GitLab publication searches both states and verifies the exact payload (#5
   assert.equal((await inspectCampaignPublication(run, publication)).duplicateSearch, "subject");
   assert.ok(calls.some((call) => call[2]?.includes("state=all") && call[2]?.includes("search=Related%20repair")));
   const duplicate = { iid: 4, project_id: 42, title: "[Bug]: Related repair", web_url: "https://gitlab.example.com/Platform/Backend/Service/-/issues/4" };
+  const incident = { ...duplicate, title: "Incident", web_url: "https://gitlab.example.com/Platform/Backend/Service/-/issues/incident/4" };
+  assert.ok((await inspectCampaignPublication(async (cmd, args) =>
+    args[1]?.includes("order_by=") ? JSON.stringify([incident]) : run(cmd, args), publication)).publicationDigest);
   await assert.rejects(inspectCampaignPublication(async (cmd, args) =>
     args[1]?.includes("search=") ? JSON.stringify([duplicate]) : run(cmd, args), publication), /normalized title/);
   assert.equal((await inspectCampaignIssueScope(run, undefined, [10], publication)).candidates.length, 1);
