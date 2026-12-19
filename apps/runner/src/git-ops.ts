@@ -1494,7 +1494,10 @@ export async function gitStatus(cwd: string): Promise<GitStatusInfo> {
  * it succeeds, was running when the collection started or ran at any point until the token is
  * used. Which refs a write touched cannot be told from paths while repositories and worktrees can
  * move under it, so any write counts: the pairing then collects afresh, as it always did, without
- * waiting on the write. Anything else, an unknown token included, also collects afresh.
+ * waiting on the write. The checkout at that path must also still be the same one: its own Git
+ * directory, read before the collection and again when the token is used, must not have changed
+ * (another repository's worktree put at the same path has another). Anything else, an unknown
+ * token included, also collects afresh.
  */
 export const STATUS_COLLECTION_REUSE_MS = 3_000;
 const STATUS_COLLECTION_LIMIT = 32;
@@ -1502,6 +1505,8 @@ const STATUS_COLLECTION_LIMIT = 32;
 interface KeptStatusCollection {
   /** The worktree in its execution context. */
   worktree: string;
+  /** The checkout's own Git directory, read before the collection started. */
+  gitDir: string;
   startedAt: number;
   /** How many runner Git writes had ended when the collection started. */
   endedWrites: number;
@@ -1555,10 +1560,17 @@ function collectionOutdated(kept: KeptStatusCollection): boolean {
     || endedGitWrites > kept.endedWrites;
 }
 
+/** The checkout's own Git directory; empty when it cannot be read, which matches nothing. */
+async function checkoutGitDir(cwd: string): Promise<string> {
+  return (await gitSoft(cwd, ["rev-parse", "--absolute-git-dir"])).trim();
+}
+
 /** A status read whose local collection a paired summary may reuse once. */
 export async function gitStatusRead(cwd: string): Promise<{ status: GitStatusInfo; collection: string }> {
   const startedAt = statusCollectionClock();
   const endedWrites = endedGitWrites;
+  // Read first, so a checkout replaced during the collection reads differently when the token is used.
+  const gitDir = await checkoutGitDir(cwd);
   const collected = await collectGitStatus(cwd);
   const now = statusCollectionClock();
   for (const [id, kept] of keptStatusCollections) {
@@ -1569,14 +1581,17 @@ export async function gitStatusRead(cwd: string): Promise<{ status: GitStatusInf
     keptStatusCollections.delete(keptStatusCollections.keys().next().value!);
   }
   // Whether it may answer is decided when its token is used.
-  keptStatusCollections.set(collection, { worktree: worktreeIdentity(cwd), startedAt, endedWrites, collected });
+  keptStatusCollections.set(collection, { worktree: worktreeIdentity(cwd), gitDir, startedAt, endedWrites, collected });
   return { status: collected.status, collection };
 }
 
-function takeStatusCollection(collection: string, cwd: string): CollectedGitStatus | undefined {
+async function takeStatusCollection(collection: string, cwd: string): Promise<CollectedGitStatus | undefined> {
   const kept = keptStatusCollections.get(collection);
   keptStatusCollections.delete(collection);
   if (!kept || kept.worktree !== worktreeIdentity(cwd) || collectionOutdated(kept)) return undefined;
+  // Only the checkout's own Git is read. A write that starts meanwhile, or the token aging out
+  // meanwhile, is caught by checking again after it.
+  if (!kept.gitDir || await checkoutGitDir(cwd) !== kept.gitDir || collectionOutdated(kept)) return undefined;
   return kept.collected;
 }
 
@@ -2648,7 +2663,7 @@ export async function forgeSummary(
 
 /** One read powering the pinned summary card: status bits plus provider-neutral forge metadata. */
 export async function gitSummary(cwd: string, options: { reuseStatusCollection?: string } = {}): Promise<GitSummaryInfo> {
-  const reused = options.reuseStatusCollection ? takeStatusCollection(options.reuseStatusCollection, cwd) : undefined;
+  const reused = options.reuseStatusCollection ? await takeStatusCollection(options.reuseStatusCollection, cwd) : undefined;
   const { status, behindBase } = reused ?? await collectGitStatus(cwd, { hashContent: false });
   // Commits the base has that this branch lacks (0 if unknown) — same resolved base as the
   // ahead count in gitStatus, so the two can never disagree about what "the base" is. A reused

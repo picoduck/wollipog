@@ -1,8 +1,8 @@
 /**
  * #5222: opening a session reads its Git status and then its summary. The summary names the status
  * read's local collection, and the runner reuses that exact collection instead of running the same
- * repository reads again — only while it is the same worktree and execution context, recent, and no
- * Git write this runner makes, in any repository, overlapped it. These tests count the runner's
+ * repository reads again — only while it is the same checkout in the same execution context, recent,
+ * and no Git write this runner makes, in any repository, overlapped it. These tests count the runner's
  * actual `git status` invocations against real repositories and check that every refusal reads
  * fresh facts without waiting on the write.
  */
@@ -65,8 +65,16 @@ function fixture(t: TestContext) {
   let resetGate: { written: () => void; open: Promise<void> } | undefined;
   // When set, the next Git command naming this subcommand runs and then fails.
   let failAfter: string | undefined;
+  // When set, the next read of that checkout's Git directory waits until the gate opens.
+  let gitDirGate: { cwd: string; reached: () => void; open: Promise<void> } | undefined;
   setGitRunnerForTests(async (cwd, args, opts) => {
     if (args.includes("status") && args.some((arg) => arg.startsWith("--porcelain"))) porcelainReads.push(cwd);
+    if (gitDirGate && gitDirGate.cwd === cwd && args.includes("--absolute-git-dir")) {
+      const gate = gitDirGate;
+      gitDirGate = undefined;
+      gate.reached();
+      await gate.open;
+    }
     // Snapshots use a temporary index through the environment; pass it on as the real runner does.
     const out = execFileSync("git", args, {
       cwd,
@@ -108,6 +116,14 @@ function fixture(t: TestContext) {
     },
     /** Make the next Git command naming `subcommand` fail after it has run. */
     failAfterNext: (subcommand: string) => { failAfter = subcommand; },
+    /** Hold the next read of `cwd`'s Git directory until released. */
+    holdNextGitDir: (cwd: string) => {
+      let reached!: () => void;
+      let open!: () => void;
+      const waiting = new Promise<void>((resolve) => { reached = resolve; });
+      gitDirGate = { cwd, reached, open: new Promise<void>((resolve) => { open = resolve; }) };
+      return { waiting, release: () => open() };
+    },
     status: async (cwd = repo) => {
       const data = await runGitAction(cwd, { kind: "status" }, READ);
       assert.equal(typeof data.statusCollection, "string");
@@ -346,17 +362,77 @@ test("a write after a Git directory moves, and one in a linked worktree, end reu
   assert.equal(f.readsIn(f.repo), reads + 1, "the checkout's summary collected afresh");
 });
 
-test("a moved Git directory alone, with no runner write, does not end reuse (#5222)", { skip: !GIT }, async (t) => {
-  // The collection describes the same worktree's files and refs, wherever its Git directory lives.
+test("another repository's worktree put at the same path does not reuse the first one's collection (#5222)", { skip: !GIT }, async (t) => {
+  // Round 10's case: no runner write, the same path and execution context, another checkout.
+  const f = fixture(t);
+  const other = committedRepo("wollipog-status-collection-replacement-");
+  const parent = mkdtempSync(join(tmpdir(), "wollipog-status-collection-replaced-"));
+  t.after(() => {
+    rmSync(other, { recursive: true, force: true });
+    rmSync(parent, { recursive: true, force: true });
+  });
+  const checkout = join(parent, "checkout");
+  git(f.repo, ["worktree", "add", "-q", "-b", "from-first", checkout]);
+  const { status, collection } = await f.status(checkout);
+  assert.equal(status.branch, "from-first");
+  git(f.repo, ["worktree", "move", checkout, join(parent, "moved")]);
+  git(other, ["worktree", "add", "-q", "-b", "from-second", checkout]);
+  const reads = f.readsIn(checkout);
+  const paired = await f.summary(collection, checkout);
+  assert.equal(f.readsIn(checkout), reads + 1, "the summary collected afresh");
+  assert.equal(paired.branch, "from-second", "and reports the checkout now at that path");
+  assert.deepEqual(paired, await f.summary(undefined, checkout));
+});
+
+test("a checkout whose Git directory moved, with no runner write, collects afresh (#5222)", { skip: !GIT }, async (t) => {
   const f = fixture(t);
   const movedParent = mkdtempSync(join(tmpdir(), "wollipog-status-collection-moved-"));
   t.after(() => rmSync(movedParent, { recursive: true, force: true }));
   const { collection } = await f.status();
   git(f.repo, ["init", "-q", "--separate-git-dir", join(movedParent, "git")]);
   const reads = f.readsIn(f.repo);
-  const reused = await f.summary(collection);
-  assert.equal(f.readsIn(f.repo), reads, "the pairing reused its collection");
-  assert.deepEqual(reused, await f.summary(), "and it matches a fresh summary");
+  const summary = await f.summary(collection);
+  assert.equal(f.readsIn(f.repo), reads + 1, "its Git directory is another, so the summary collected afresh");
+  assert.deepEqual(summary, await f.summary());
+});
+
+test("a write that starts, or an expiry that passes, while the checkout is read ends reuse (#5222)", { skip: !GIT }, async (t) => {
+  const f = fixture(t);
+  git(f.repo, ["add", "a.txt"]);
+  const other = committedRepo("wollipog-status-collection-identity-");
+  t.after(() => rmSync(other, { recursive: true, force: true }));
+
+  // A write elsewhere starts and ends while the summary reads which checkout it is in.
+  const first = await f.status();
+  let held = f.holdNextGitDir(f.repo);
+  let pending = f.summary(first.collection);
+  await held.waiting;
+  await resetWorktreeIndex(other);
+  let reads = f.readsIn(f.repo);
+  held.release();
+  await pending;
+  assert.equal(f.readsIn(f.repo), reads + 1, "a write during that read ends reuse");
+
+  // The token ages out during that read.
+  const second = await f.status();
+  held = f.holdNextGitDir(f.repo);
+  pending = f.summary(second.collection);
+  await held.waiting;
+  f.advance(STATUS_COLLECTION_REUSE_MS + 1);
+  reads = f.readsIn(f.repo);
+  held.release();
+  await pending;
+  assert.equal(f.readsIn(f.repo), reads + 1, "so does an expiry during it");
+
+  // And with neither, the read alone keeps the pairing.
+  const third = await f.status();
+  held = f.holdNextGitDir(f.repo);
+  pending = f.summary(third.collection);
+  await held.waiting;
+  reads = f.readsIn(f.repo);
+  held.release();
+  await pending;
+  assert.equal(f.readsIn(f.repo), reads, "the same checkout, quiet and recent, is reused");
 });
 
 test("a collection answers only its own worktree and execution context (#5222)", { skip: !GIT }, async (t) => {
