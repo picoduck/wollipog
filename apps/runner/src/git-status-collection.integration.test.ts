@@ -186,6 +186,39 @@ test("no collection is reused or kept while a Git change the runner makes is sti
   assert.equal(f.porcelainReads.length, reads, "a collection taken with no change running is reused");
 });
 
+test("a change to one repository leaves another repository's pairing alone, but not a linked worktree's (#5222)", { skip: !GIT }, async (t) => {
+  const f = fixture(t);
+  git(f.repo, ["add", "a.txt"]);
+  const independent = mkdtempSync(join(tmpdir(), "wollipog-status-collection-independent-"));
+  const linkedParent = mkdtempSync(join(tmpdir(), "wollipog-status-collection-linked-"));
+  const linked = join(linkedParent, "linked");
+  t.after(() => {
+    rmSync(independent, { recursive: true, force: true });
+    rmSync(linkedParent, { recursive: true, force: true });
+  });
+  initRepo(independent);
+  writeFileSync(join(independent, "c.txt"), "one\n");
+  git(independent, ["add", "-A"]);
+  git(independent, ["commit", "-q", "-m", "baseline"]);
+  git(f.repo, ["worktree", "add", "-q", "-b", "linked", linked]);
+  const readsIn = (cwd: string) => f.porcelainReads.filter((read) => read === cwd).length;
+  const pair = async (cwd: string) => {
+    const { statusCollection } = await runGitAction(cwd, { kind: "status" }, READ);
+    assert.equal(typeof statusCollection, "string");
+    await runGitAction(cwd, { kind: "summary", reuseStatusCollection: statusCollection! }, READ);
+  };
+
+  const held = f.holdNextReset();
+  const reset = resetWorktreeIndex(f.repo);
+  await held.applied;
+  await pair(independent);
+  assert.equal(readsIn(independent), 1, "an independent repository pairs as usual while another changes");
+  await pair(linked);
+  assert.equal(readsIn(linked), 2, "a linked worktree shares the changing repository's refs, so it collects afresh");
+  held.release();
+  await reset;
+});
+
 test("a collection answers only its own worktree and execution context (#5222)", { skip: !GIT }, async (t) => {
   const f = fixture(t);
   const other = mkdtempSync(join(tmpdir(), "wollipog-status-collection-other-"));

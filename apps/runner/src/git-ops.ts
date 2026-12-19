@@ -13,7 +13,7 @@ import { execFile } from "node:child_process";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomUUID } from "node:crypto";
 import { openSync, readSync, closeSync, rmSync } from "node:fs";
-import { copyFile, readdir, rm, stat, utimes } from "node:fs/promises";
+import { copyFile, readdir, realpath, rm, stat, utimes } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { isAbsolute, join, resolve, sep } from "node:path";
 import type {
@@ -847,7 +847,7 @@ export async function deleteTurnRefs(cwd: string, sessionId: string, ownerHash?:
  * re-derives from the worktree on open.
  */
 export async function restoreWorktreeToTree(cwd: string, tree: string): Promise<void> {
-  await withGitMutation(() => restoreWorktreeToTreeStep(cwd, tree));
+  await withGitMutation(cwd, () => restoreWorktreeToTreeStep(cwd, tree));
 }
 
 async function restoreWorktreeToTreeStep(cwd: string, tree: string): Promise<void> {
@@ -1489,24 +1489,39 @@ export async function gitStatus(cwd: string): Promise<GitStatusInfo> {
  * (#5222). A status read keeps its collection briefly under a one-use token; the summary that pairs
  * with it names the token and reuses that exact snapshot, so only the forge lookup is new work.
  * A token answers only the same worktree in the same execution context, only within
- * `STATUS_COLLECTION_REUSE_MS` of the collection's start, only when no Git change made by this
- * runner (an action, an index reset or a checkpoint restore) was running during the collection,
- * and only while none is running or began since that start. Anything else, an
- * unknown token included, collects afresh, exactly as a summary always did.
+ * `STATUS_COLLECTION_REUSE_MS` of the collection's start, and only when no Git change this runner
+ * made to the same repository (an action, an index reset or a checkpoint restore) was running when
+ * the collection started or ran at any point since. A repository is its common Git directory, so
+ * linked worktrees, which share refs, share one. Anything else, an unknown token included, collects
+ * afresh, exactly as a summary always did.
  */
 export const STATUS_COLLECTION_REUSE_MS = 3_000;
 const STATUS_COLLECTION_LIMIT = 32;
+const REPOSITORY_SCOPE_LIMIT = 256;
+/** A repository whose common Git directory could not be read: it matches every other scope. */
+const ANY_REPOSITORY = "*";
 
 interface KeptStatusCollection {
   cwd: string;
   context: string;
   startedAt: number;
-  generation: number;
+  /** The mutation sequence when the collection started. */
+  sequence: number;
+  scope: string;
   collected: CollectedGitStatus;
 }
 
+interface GitMutationRecord {
+  scope: Promise<string>;
+  /** The sequence number this change took when it ended; undefined while it runs. */
+  endedSequence?: number;
+  endedAt?: number;
+}
+
 const keptStatusCollections = new Map<string, KeptStatusCollection>();
-let gitMutationGeneration = 0;
+const repositoryScopes = new Map<string, string>();
+const gitMutations = new Set<GitMutationRecord>();
+let gitMutationSequence = 0;
 let statusCollectionClock: () => number = Date.now;
 
 /** Test-only: replace the clock that ages kept status collections. */
@@ -1517,60 +1532,94 @@ export function setStatusCollectionClockForTests(clock?: () => number): void {
 /** Test-only: forget every kept status collection. */
 export function clearStatusCollectionsForTests(): void {
   keptStatusCollections.clear();
-}
-
-let activeGitMutations = 0;
-
-/**
- * Every Git change this runner makes ends the reuse of each collection taken before it, and no
- * collection is reused or kept while one runs: reads bypass the mutation queue, so a status and
- * its summary can both land inside a change that rewrites the repository between them.
- */
-async function withGitMutation<T>(change: () => Promise<T>): Promise<T> {
-  gitMutationGeneration += 1;
-  activeGitMutations += 1;
-  try {
-    return await change();
-  } finally {
-    activeGitMutations -= 1;
-    gitMutationGeneration += 1;
-  }
+  repositoryScopes.clear();
 }
 
 function statusCollectionContext(): string {
   return agentContextKey(executionContext.getStore());
 }
 
+/** The repository a worktree belongs to, in its execution context: its common Git directory. */
+async function repositoryScope(cwd: string): Promise<string> {
+  const context = statusCollectionContext();
+  const id = `${context}\0${cwd}`;
+  const known = repositoryScopes.get(id);
+  if (known) return known;
+  const commonDir = (await gitSoft(cwd, ["rev-parse", "--git-common-dir"]).catch(() => "")).trim();
+  if (!commonDir) return ANY_REPOSITORY;
+  const nativeContext = (executionContext.getStore()?.kind ?? "native") === "native";
+  const absolute = nativeContext
+    ? await realpath(resolve(cwd, commonDir)).catch(() => resolve(cwd, commonDir))
+    : isAbsolute(commonDir) ? commonDir : `${cwd.replace(/\/+$/u, "")}/${commonDir}`;
+  const scope = `${context}\0${absolute}`;
+  if (repositoryScopes.size >= REPOSITORY_SCOPE_LIMIT) repositoryScopes.delete(repositoryScopes.keys().next().value!);
+  repositoryScopes.set(id, scope);
+  return scope;
+}
+
+/**
+ * Records a Git change this runner makes so that no status collection of the same repository taken
+ * before it ends, or while it runs, answers a summary: reads bypass the mutation queue, so a status
+ * and its summary can both land inside a change that rewrites the repository between them.
+ */
+async function withGitMutation<T>(cwd: string, change: () => Promise<T>): Promise<T> {
+  gitMutationSequence += 1;
+  const record: GitMutationRecord = { scope: repositoryScope(cwd).catch(() => ANY_REPOSITORY) };
+  gitMutations.add(record);
+  try {
+    return await change();
+  } finally {
+    record.endedSequence = ++gitMutationSequence;
+    record.endedAt = statusCollectionClock();
+  }
+}
+
+/** Whether a change to this repository ran at any point after `sequence`, or runs now. */
+async function repositoryChangedSince(scope: string, sequence: number): Promise<boolean> {
+  const now = statusCollectionClock();
+  const overlapping: Array<Promise<string>> = [];
+  for (const record of gitMutations) {
+    // A change that ended before the reuse window cannot overlap any collection still usable.
+    if (record.endedAt !== undefined && now - record.endedAt > STATUS_COLLECTION_REUSE_MS) {
+      gitMutations.delete(record);
+      continue;
+    }
+    if (record.endedSequence === undefined || record.endedSequence > sequence) overlapping.push(record.scope);
+  }
+  const scopes = await Promise.all(overlapping);
+  return scopes.some((other) => other === scope || other === ANY_REPOSITORY || scope === ANY_REPOSITORY);
+}
+
 /** A status read whose local collection a paired summary may reuse once. */
 export async function gitStatusRead(cwd: string): Promise<{ status: GitStatusInfo; collection: string }> {
   const startedAt = statusCollectionClock();
-  const generation = gitMutationGeneration;
-  const quietAtStart = activeGitMutations === 0;
-  const collected = await collectGitStatus(cwd);
+  const sequence = gitMutationSequence;
+  const [collected, scope] = await Promise.all([
+    collectGitStatus(cwd),
+    repositoryScope(cwd).catch(() => ANY_REPOSITORY),
+  ]);
   const now = statusCollectionClock();
   for (const [id, kept] of keptStatusCollections) {
-    if (now - kept.startedAt > STATUS_COLLECTION_REUSE_MS || kept.generation !== gitMutationGeneration) {
-      keptStatusCollections.delete(id);
-    }
+    if (now - kept.startedAt > STATUS_COLLECTION_REUSE_MS) keptStatusCollections.delete(id);
   }
   const collection = randomUUID().replaceAll("-", "");
-  // A collection that overlapped a change is never kept; its token then names nothing, and the
-  // paired summary collects afresh.
-  if (quietAtStart && activeGitMutations === 0 && generation === gitMutationGeneration) {
+  // A collection that overlapped a change to its repository is never kept; its token then names
+  // nothing, and the paired summary collects afresh.
+  if (!await repositoryChangedSince(scope, sequence)) {
     while (keptStatusCollections.size >= STATUS_COLLECTION_LIMIT) {
       keptStatusCollections.delete(keptStatusCollections.keys().next().value!);
     }
-    keptStatusCollections.set(collection, { cwd, context: statusCollectionContext(), startedAt, generation, collected });
+    keptStatusCollections.set(collection, { cwd, context: statusCollectionContext(), startedAt, sequence, scope, collected });
   }
   return { status: collected.status, collection };
 }
 
-function takeStatusCollection(collection: string, cwd: string): CollectedGitStatus | undefined {
+async function takeStatusCollection(collection: string, cwd: string): Promise<CollectedGitStatus | undefined> {
   const kept = keptStatusCollections.get(collection);
   keptStatusCollections.delete(collection);
   if (!kept || kept.cwd !== cwd || kept.context !== statusCollectionContext() ||
-      activeGitMutations > 0 || kept.generation !== gitMutationGeneration ||
-      statusCollectionClock() - kept.startedAt > STATUS_COLLECTION_REUSE_MS) return undefined;
+      statusCollectionClock() - kept.startedAt > STATUS_COLLECTION_REUSE_MS ||
+      await repositoryChangedSince(kept.scope, kept.sequence)) return undefined;
   return kept.collected;
 }
 
@@ -2642,7 +2691,7 @@ export async function forgeSummary(
 
 /** One read powering the pinned summary card: status bits plus provider-neutral forge metadata. */
 export async function gitSummary(cwd: string, options: { reuseStatusCollection?: string } = {}): Promise<GitSummaryInfo> {
-  const reused = options.reuseStatusCollection ? takeStatusCollection(options.reuseStatusCollection, cwd) : undefined;
+  const reused = options.reuseStatusCollection ? await takeStatusCollection(options.reuseStatusCollection, cwd) : undefined;
   const { status, behindBase } = reused ?? await collectGitStatus(cwd, { hashContent: false });
   // Commits the base has that this branch lacks (0 if unknown) — same resolved base as the
   // ahead count in gitStatus, so the two can never disagree about what "the base" is. A reused
@@ -3197,7 +3246,7 @@ export async function discardFile(
 /** Best-effort mixed reset (index -> HEAD, worktree untouched). Used once per pre-existing
  * session to clear the fully-staged index residue old builds left behind after every turn. */
 export async function resetWorktreeIndex(cwd: string): Promise<void> {
-  await withGitMutation(() => gitSoft(cwd, ["reset", "-q"]));
+  await withGitMutation(cwd, () => gitSoft(cwd, ["reset", "-q"]));
 }
 
 /**
@@ -3371,7 +3420,7 @@ export function resolveGitActionExecution(
 export async function runGitAction(cwd: string, action: GitAction, ctx: GitActionContext): Promise<GitActionData> {
   if (GIT_READ_ACTIONS.has(action.kind)) return await runGitActionStep(cwd, action, ctx);
   // A change ends the reuse of every status collection taken before it or while it runs.
-  return await withGitMutation(() => runGitActionStep(cwd, action, ctx));
+  return await withGitMutation(cwd, () => runGitActionStep(cwd, action, ctx));
 }
 
 /** Actions that only read the repository; any other may change what a status read reports. */

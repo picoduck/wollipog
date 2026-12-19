@@ -135,17 +135,22 @@ function loadSessionDetailModule(): Promise<typeof import("./SessionDetail.js")>
   });
   return sessionDetailModule;
 }
-const LazySessionDetail = lazy(() => loadSessionDetailModule().then((module) => ({ default: module.SessionDetail })));
 /**
- * A lazy component suspends on its first render even when its code has already loaded, and React
- * holds a suspended surface's reveal back to pace fallbacks, which delayed a phone's first opening
- * by about 200 ms (#5222). A surface mounted after the code loaded renders it directly. Each mount
- * picks once, so a surface never changes component identity, and so never remounts, while it lives.
+ * A lazy component's first render suspends on the promise its loader returns, even when the code
+ * has already loaded, and React then holds the surface's reveal back to pace fallbacks, which
+ * delayed a phone's first opening by about 200 ms (#5222). Once the code has loaded, the loader
+ * answers with a thenable that settles at once, which React reads in that same render.
  */
-function SessionDetail(props: SessionDetailProps) {
-  const [Detail] = useState(() => loadedSessionDetail ?? LazySessionDetail);
-  return <Detail {...props} />;
-}
+const SessionDetail = lazy(() => {
+  const loaded = loadedSessionDetail;
+  if (loaded) {
+    const settled: PromiseLike<{ default: ComponentType<SessionDetailProps> }> = {
+      then: (fulfilled) => { fulfilled?.({ default: loaded }); return settled as never; },
+    };
+    return settled as Promise<{ default: ComponentType<SessionDetailProps> }>;
+  }
+  return loadSessionDetailModule().then((module) => ({ default: module.SessionDetail }));
+});
 // Opened only on demand, so it stays out of the Inbox entry budget (#5222).
 const CreateProjectDialog = lazy(() => import("./CreateProjectDialog.js").then(module => ({ default: module.CreateProjectDialog })));
 const CampaignClosureReports = lazy(() => import("./CampaignClosureReports.js").then(module => ({ default: module.CampaignClosureReports })));
