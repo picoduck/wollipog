@@ -2,7 +2,7 @@ import { LruMap } from "../lru-map.js";
 import type { AssistantThreadConfirmations } from "../assistant-confirmations.js";
 import { AssistantConfirmationsNotice } from "./AssistantConfirmationCard.js";
 import { createPortal } from "react-dom";
-import { lazy, Profiler, Suspense, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type ReactNode, memo, useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { lazy, Profiler, Suspense, type ComponentType, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type ReactNode, memo, useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { isCampaignHandoffQuestion, presentOwnerQuestionRequest, prioritizedPendingRequests, providerSupportsConversationFork, type BoardColumn, type BoxView, type ProjectView, type RunnerView, type SessionReminderView, type SessionView, type SetSessionReminderRequest, type SnoozeScheduleInput, type SourceLocation } from "@wollipog/protocol";
 import { archiveAndStopMessage, archiveResultMessage, archiveResultTone, sessionArchiveRequiresStop } from "../archive-actions.js";
 import { sessionArchiveActionRefusal, sessionCommandRefusal } from "../session-command-permissions.js";
@@ -124,14 +124,28 @@ import { hasSavedFollowTailAnchor } from "../useFollowTail.js";
 // One shared load, so the list can fetch the session surface's code while the browser is idle and
 // the first open does not wait for it (#5222). A failed load is forgotten and retried on next use.
 let sessionDetailModule: Promise<typeof import("./SessionDetail.js")> | null = null;
+let loadedSessionDetail: ComponentType<SessionDetailProps> | null = null;
 function loadSessionDetailModule(): Promise<typeof import("./SessionDetail.js")> {
-  sessionDetailModule ??= import("./SessionDetail.js").catch((error: unknown) => {
+  sessionDetailModule ??= import("./SessionDetail.js").then((module) => {
+    loadedSessionDetail = module.SessionDetail;
+    return module;
+  }, (error: unknown) => {
     sessionDetailModule = null;
     throw error;
   });
   return sessionDetailModule;
 }
-const SessionDetail = lazy(() => loadSessionDetailModule().then((module) => ({ default: module.SessionDetail })));
+const LazySessionDetail = lazy(() => loadSessionDetailModule().then((module) => ({ default: module.SessionDetail })));
+/**
+ * A lazy component suspends on its first render even when its code has already loaded, and React
+ * holds a suspended surface's reveal back to pace fallbacks, which delayed a phone's first opening
+ * by about 200 ms (#5222). A surface mounted after the code loaded renders it directly. Each mount
+ * picks once, so a surface never changes component identity, and so never remounts, while it lives.
+ */
+function SessionDetail(props: SessionDetailProps) {
+  const [Detail] = useState(() => loadedSessionDetail ?? LazySessionDetail);
+  return <Detail {...props} />;
+}
 // Opened only on demand, so it stays out of the Inbox entry budget (#5222).
 const CreateProjectDialog = lazy(() => import("./CreateProjectDialog.js").then(module => ({ default: module.CreateProjectDialog })));
 const CampaignClosureReports = lazy(() => import("./CampaignClosureReports.js").then(module => ({ default: module.CampaignClosureReports })));

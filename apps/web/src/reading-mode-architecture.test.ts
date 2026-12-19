@@ -16,6 +16,8 @@ test("Inbox and expanded sessions share one stable route subtree", () => {
 test("the session surface key follows session identity, never display mode", () => {
   assert.doesNotMatch(inbox, /SessionPreview/);
   assert.match(inbox, /const InboxSessionDetail = memo\(SessionDetail\);/);
+  // A surface picks loaded or lazy code once per mount, so its identity never changes (#5222).
+  assert.match(inbox, /const \[Detail\] = useState\(\(\) => loadedSessionDetail \?\? LazySessionDetail\);/);
   assert.match(inbox, /const surfaceProps: SessionDetailProps = \{[\s\S]*?mode: expanded \? "expanded" : "preview",/);
   assert.match(inbox, /<InboxSessionDetail key=\{surfaceSessionId\} \{\.\.\.surfaceProps\} \/>/);
   // The session's effects clean up with these registrations, so they reach it as they are.
