@@ -117,6 +117,8 @@ export interface WorkflowDecisionForgeAction {
   /** A publication's result (v327): the issue created in the snapshot's repository, and the runner
    * whose forge login created it. */
   publishedIssue?: number;
+  /** v436: GitLab web URL, recorded only after verification. */
+  publishedIssueUrl?: string;
   /** v373: the exact issue returned by this occurrence's successful create response, retained
    * across failed readback and observation. A title/body search alone cannot establish creation. */
   publicationCreatedIssue?: number;
@@ -157,6 +159,8 @@ export type ForgeDecisionAction =
    * for the same reason as `pr_merge_observe`. `already_published` means an issue with exactly this
    * title and body exists; anything else stays `uncertain`. */
   | { kind: "issue_publication_observe"; repository: string; title: string; body: string;
+      /** v436: GitLab observations also match the exact label set. */
+      labels?: string[];
       /** v373: observe this known creation receipt instead of searching for a matching copy. */
       issue?: number };
 
@@ -187,6 +191,7 @@ export interface ForgeDecisionActionResultMessage {
   refusal?: { reason: ForgeDecisionActionRefusalReason; summary: string };
   /** With `published` or `already_published`. */
   issue?: number;
+  issueUrl?: string;
   /** Only for the read-only CI inspection. */
   jobName?: string;
   /** v377: immutable default-head containment read that preceded create-only publication. */

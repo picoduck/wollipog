@@ -53,7 +53,7 @@ function fixture(t: TestContext, mode: CloseMode = "closed") {
     let stdout = "";
     let error: ExecFileException | null = null;
     if (file === "git" && args.join(" ") === "remote get-url origin") {
-      stdout = `git@github.com:${origin}.git`;
+      stdout = origin.startsWith("https://") ? origin : `git@github.com:${origin}.git`;
     } else if (file === "gh" && args[0] === "api" && args.at(-1) === `repos/${origin}/issues/${issue}`) {
       stdout = JSON.stringify({ number: issue, title: repository.issue.title, body: repository.issue.body,
         html_url: repository.issue.url });
@@ -326,6 +326,50 @@ test("forge facts at a Location are read in its path with no session here, and o
   const missing = await observe([{ repository: "example/project", number: 1 }], { ...location, workspacePath: join(f.root, "missing") }, gh);
   assert.deepEqual([missing.ok, missing.failure], [false, "forge_error"]);
   assert.equal(asked, 0);
+});
+
+test("GitLab Location publication pins the project, fences lost responses across restarts and observes without writing (#5320)", async (t) => {
+  const f = fixture(t);
+  const repository = "gitlab.example.com/group/subgroup/project";
+  const location = { workspaceId: "api", workspacePath: f.root, repository };
+  const action = { kind: "issue_publication" as const, repository, title: "Repair", body: "Exact body", labels: ["bug", "api"] };
+  const project = { id: 42, path_with_namespace: "Group/Subgroup/Project", web_url: "https://gitlab.example.com/Group/Subgroup/Project" };
+  const issue = { id: 300, iid: 77, project_id: 42, web_url: project.web_url + "/-/issues/77", title: action.title, description: action.body,
+    state: "opened", updated_at: "2026-10-01T10:00:00Z", assignees: [], labels: ["api", "bug"] };
+  const writes: unknown[] = [];
+  const calls: string[][] = [];
+  let loseResponse = false;
+  const glab: GhRunner = async (args) => {
+    calls.push(args);
+    const answer = (data: unknown) => ({ code: null, stdout: JSON.stringify(data), stderr: "", timedOut: false });
+    if (args.includes("POST")) {
+      writes.push(JSON.parse(readFileSync(args[args.indexOf("--input") + 1]!, "utf8")));
+      if (loseResponse) throw new Error("lost response");
+      return answer(issue);
+    }
+    if (args[1]?.includes("/issues?")) return answer([issue]);
+    return answer(args[1]?.endsWith("/issues/77") ? issue : project);
+  };
+  const perform = (occurrenceId: string, observe = false) => f.manager().forgeDecisionAction({
+    type: "forge_decision_action", requestId: "publish", sessionId, occurrenceId, location,
+    action: observe ? { ...action, kind: "issue_publication_observe" } : action,
+  }, { glab });
+  assert.equal((await perform("wrong-origin")).outcome, "refused");
+  assert.equal(calls.length, 0);
+  f.setOrigin("https://" + repository + ".git");
+  const first = await perform("first");
+  assert.deepEqual([first.outcome, first.issue, first.issueUrl], ["published", 77, issue.web_url]);
+  assert.deepEqual(writes, [{ title: action.title, description: action.body, labels: "bug,api" }]);
+  assert.equal(calls[1]![1], "projects/42/issues");
+  loseResponse = true;
+  assert.equal((await perform("lost")).outcome, "uncertain");
+  f.restart();
+  assert.equal((await perform("lost")).outcome, "uncertain");
+  assert.equal((await perform("lost", true)).outcome, "already_published");
+  issue.labels = ["bug"];
+  assert.equal((await perform("lost", true)).outcome, "uncertain");
+  assert.equal(writes.length, 2);
+  assert.ok(calls.every((args) => args[args.indexOf("--hostname") + 1] === "gitlab.example.com"));
 });
 
 test("a publication at a Location creates its issue in that path with no session here, once, and only in that Location's repository (#4119)", async (t) => {

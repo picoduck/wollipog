@@ -74,12 +74,14 @@ test("GitLab closure snapshots accept host-qualified projects and their exact we
   ]) assert.equal(normalizeIssueClosureSnapshot({ ...snapshot, ...patch }), null, JSON.stringify(patch));
 });
 
-test("follow-up publication stays GitHub-only while GitLab closures normalize (#3539)", async () => {
+test("follow-up publication and closure accept host-qualified GitLab projects (#5320)", async () => {
   const { normalizeWorkflowDecisionSnapshot } = await import("./sessions.js");
   const publication = { category: "follow_up_issue_publication", sanitizedTitle: "Title", sanitizedBody: "Body", labels: [] };
-  const refused = normalizeWorkflowDecisionSnapshot({ ...publication, repository: "gitlab.example.com/group/project" });
-  assert.equal(refused.ok, false);
-  assert.equal(refused.error, "Campaign issue publication supports GitHub repositories only");
+  const repository = "gitlab.example.com/group/sub/project";
+  assert.ok(normalizeWorkflowDecisionSnapshot({ ...publication, repository }).ok);
+  assert.equal(normalizeWorkflowDecisionSnapshot({ ...publication, repository: "group/sub/project" }).ok, false);
+  assert.equal(normalizeWorkflowDecisionSnapshot({ ...publication, repository, labels: ["one,two"] }).ok, false);
+  assert.equal(normalizeWorkflowDecisionSnapshot({ ...publication, repository, sanitizedBody: "Body\n/close" }).ok, false);
   assert.ok(normalizeWorkflowDecisionSnapshot({ ...publication, repository: "team/repo" }).ok);
   const web = "https://gitlab.example.com/group/project";
   assert.ok(normalizeWorkflowDecisionSnapshot(closure("gitlab.example.com/group/project", `${web}/-/issues/12`, `${web}/-/merge_requests/7`)).ok);

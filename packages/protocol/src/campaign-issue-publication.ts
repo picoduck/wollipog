@@ -1,3 +1,10 @@
+/** GitLab interprets slash commands in descriptions and splits label names on commas.
+ * A publication must not authorize additional actions or a different set of labels. */
+export function gitlabPublicationPayloadValid(body: string, labels: string[]): boolean {
+  return !/^\s*\/[a-z]/imu.test(body) && new Set(labels).size === labels.length &&
+    labels.every((label) => label.length > 0 && label === label.trim() && !/[,\r\n]/u.test(label));
+}
+
 /** Conservative screening is supplementary to the exact sanitized-payload review. Unknown
  * public content must go through human review, rather than being silently rewritten. */
 export function campaignPublicationSafe(title: string, body: string, labels: string[]): boolean {

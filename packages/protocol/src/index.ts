@@ -762,6 +762,8 @@ export const RUNNER_CAPABILITY_MIN_PROTOCOL = {
   locationForgeObservation: 326,
   /** v327 creates an approved follow-up issue in a named Location's repository (#4119). */
   locationIssuePublication: 327,
+  /** v436 creates and verifies follow-up issues through the target GitLab login (#5320). */
+  gitlabIssuePublication: 436,
   campaignFailedRunEvidence: 351,
   campaignFailedRunRequiredCheck: 378,
   /** Issue-less lineage requires server-recorded campaign-root creation (#4538). */

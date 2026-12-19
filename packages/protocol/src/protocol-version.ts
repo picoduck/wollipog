@@ -1644,6 +1644,8 @@ const PROTOCOL_VERSION_HISTORY: readonly number[] = [
   // 435: Optional runner guidance when provider resume fails after authentication (#1668).
   435,
   // v436 slot
+  // 436: GitLab follow-up publication, exact readback and issue URLs (#5320).
+  436,
   // v437 slot
   // v438 slot
   // v439 slot
