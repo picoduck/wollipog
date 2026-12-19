@@ -412,12 +412,21 @@ test("optional skips and genuine required successes pass even when another gate 
 });
 
 for (const mergeStateStatus of ["CLEAN", "HAS_HOOKS", "UNSTABLE"]) {
-  test(`a required skip can pass when GitHub confirms requirements are met (${mergeStateStatus})`, async () => {
+  test(`a verified current conditional skip passes (${mergeStateStatus})`, async () => {
     const result = await waitForPullRequest({ repository: "o/r", number: 7 },
-      { gh: fakeGh([ok(pr({ mergeStateStatus }, [run(AGGREGATOR, "SKIPPED")]))]).gh, ...clock() });
+      { gh: fakeGh([ok(pr({ ...admission(), mergeStateStatus }, [run(AGGREGATOR, "SKIPPED", provenance())]))]).gh, ...clock() });
     assert.ok(result.ok);
     assert.equal(result.summary.outcome, "checks_passed");
     assert.equal(result.summary.checks.required[0]!.state, "passed");
+    assert.deepEqual(result.summary.checks.runs, [
+      { name: AGGREGATOR, runId: 20, event: "pull_request", admission: "admitted" },
+    ]);
+  });
+  test(`merge state alone cannot prove skip admission (${mergeStateStatus})`, async () => {
+    const result = await waitForPullRequest({ repository: "o/r", number: 7, timeoutMs: 1 },
+      { gh: fakeGh([ok(pr({ mergeStateStatus }, [run(AGGREGATOR, "SKIPPED")]))]).gh, ...clock() });
+    assert.ok(result.ok);
+    assert.equal(result.summary.outcome, "timeout");
   });
 }
 
@@ -1377,6 +1386,112 @@ function freshWorkflowRuns(status = "in_progress", newer: Record<string, unknown
     status: index ? status : "completed", ...(index ? newer : {}),
   })) };
 }
+
+for (const conclusion of ["SUCCESS", "FAILURE"]) {
+  test(`CLEAN waits past the draft skip for admitted ${conclusion} and identifies the deciding run`, async () => {
+    const ready = { ...admission(RUN_AT), mergeStateStatus: "CLEAN" };
+    const skipped = suiteJob("SKIPPED", 100, 1);
+    const fake = fakeGh([
+      ok(pr(ready, [skipped, { ...suiteJob(null, 101, 2), name: "Browser" }])),
+      ok(pr(ready, [skipped, suiteJob(null, 102, 2)])),
+      ok(pr(ready, [skipped, suiteJob(conclusion, 102, 2)])),
+    ], { runs: ok(freshWorkflowRuns()) });
+    const states: string[] = [];
+    const result = await waitForPullRequest({ repository: "o/r", number: 7, headSha: HEAD }, {
+      gh: fake.gh, ...clock(), onSnapshot: (s) => states.push(s.checks.required[0]!.state),
+    });
+    assert.ok(result.ok);
+    assert.deepEqual(states, ["pending", "pending", conclusion === "SUCCESS" ? "passed" : "failed"]);
+    assert.equal(result.summary.outcome, conclusion === "SUCCESS" ? "checks_passed" : "checks_failed");
+    assert.deepEqual(result.summary.checks.runs, [
+      { name: AGGREGATOR, runId: 21, event: "pull_request", admission: "admitted" },
+    ]);
+  });
+}
+
+for (const [label, created_at, conclusion] of [
+  ["draft", "2026-10-12T08:00:00Z", "success"],
+  ["stale ready payload", RUN_AT, "skipped"],
+] as const) {
+  test(`CLEAN with only a skipped ${label} workflow stays pending`, async () => {
+    const fake = fakeGh([ok(pr({ ...admission(), mergeStateStatus: "CLEAN" }, [
+      run(AGGREGATOR, "SKIPPED", provenance()),
+    ]))], { runs: ok(actionRuns({ created_at, conclusion })) });
+    const result = await waitForPullRequest({ repository: "o/r", number: 7, timeoutMs: 1 }, { gh: fake.gh, ...clock() });
+    assert.ok(result.ok);
+    assert.equal(result.summary.outcome, "timeout");
+    assert.equal(result.summary.checks.required[0]!.state, "pending");
+    assert.deepEqual(result.summary.checks.runs, [
+      { name: AGGREGATOR, runId: 20, event: "pull_request", admission: "not_admitted" },
+    ]);
+  });
+}
+
+for (const [event, createdAt] of [["push", "2026-10-12T11:00:00Z"], ["pull_request", RUN_AT]]) {
+  test(`CLEAN preserves a current ${event} skip at or before non-draft PR creation`, async () => {
+    const ready = { createdAt, timelineItems: { nodes: [] }, mergeStateStatus: "CLEAN" };
+    const fake = fakeGh([ok(pr(ready, [run(AGGREGATOR, "SKIPPED", provenance())]))], {
+      runs: ok(actionRuns({ event, conclusion: "success" })),
+    });
+    const result = await waitForPullRequest({ repository: "o/r", number: 7, timeoutMs: 1 }, { gh: fake.gh, ...clock() });
+    assert.ok(result.ok);
+    assert.equal(result.summary.outcome, "checks_passed");
+    assert.equal(result.summary.checks.runs?.[0]?.admission, "admitted");
+  });
+}
+
+test("CLEAN preserves skips from a different CI app on a never-draft PR", async () => {
+  const ready = { createdAt: READY_AT, timelineItems: { nodes: [] }, mergeStateStatus: "CLEAN" };
+  const external = run(AGGREGATOR, "SKIPPED", { databaseId: 200, checkSuite: { databaseId: 100, app: { databaseId: 99 } } });
+  const fake = fakeGh([ok(pr(ready, [external]))], { runs: ok({ total_count: 0, workflow_runs: [] }) });
+  const result = await waitForPullRequest({ repository: "o/r", number: 7, timeoutMs: 1 }, { gh: fake.gh, ...clock() });
+  assert.ok(result.ok);
+  assert.equal(result.summary.outcome, "checks_passed");
+});
+
+test("an exact conditional skip in a successful push workflow can predate readiness", async () => {
+  const ready = { ...admission(), mergeStateStatus: "CLEAN" };
+  const fake = fakeGh([ok(pr(ready, [run(AGGREGATOR, "SKIPPED", provenance())]))], {
+    runs: ok(actionRuns({ event: "push", conclusion: "success", created_at: "2026-10-12T08:00:00Z" })),
+  });
+  const result = await waitForPullRequest({ repository: "o/r", number: 7, timeoutMs: 1 }, { gh: fake.gh, ...clock() });
+  assert.ok(result.ok);
+  assert.equal(result.summary.outcome, "checks_passed");
+  assert.equal(result.summary.checks.runs?.[0]?.admission, "admitted");
+});
+
+test("a successful push run keeps its admission while another requirement blocks the PR", async () => {
+  const ready = { createdAt: "2026-10-12T11:00:00Z", timelineItems: { nodes: [] } };
+  const push = run(AGGREGATOR, "SUCCESS", { ...provenance(), isRequired: true });
+  const fake = fakeGh([
+    ok(pr(ready, [push, run("Lint", null, { isRequired: true, checkSuite: null })])),
+    ok(pr({ ...ready, mergeStateStatus: "CLEAN" }, [push, run("Lint", "SUCCESS", { isRequired: true, checkSuite: null })])),
+  ], { runs: ok(actionRuns({ event: "push", conclusion: "success" })) });
+  const result = await waitForPullRequest({ repository: "o/r", number: 7 }, { gh: fake.gh, ...clock() });
+  assert.ok(result.ok);
+  assert.equal(result.summary.polls, 2);
+  assert.equal(result.summary.checks.runs?.[0]?.admission, "admitted");
+});
+
+test("missing run diagnostics do not repeat the same optional lookup on every poll", async () => {
+  const fake = fakeGh([ok(pr(admission(), [run(AGGREGATOR, null, { ...provenance(), isRequired: true })]))],
+    { runs: ok({ total_count: 0, workflow_runs: [] }) });
+  const result = await waitForPullRequest({ repository: "o/r", number: 7, timeoutMs: 90_000 }, { gh: fake.gh, ...clock() });
+  assert.ok(result.ok);
+  assert.equal(result.summary.polls, 3);
+  assert.ok(fake.calls.filter((args) => args.some((arg) => arg.includes("/actions/runs?"))).length <= 1);
+});
+
+test("the admitted run is identified even when the draft suite has left the rollup", async () => {
+  const ready = { ...admission(), mergeStateStatus: "CLEAN" };
+  const fake = fakeGh([ok(pr(ready, [run(AGGREGATOR, "SUCCESS", { ...provenance(), isRequired: true })]))]);
+  const result = await waitForPullRequest({ repository: "o/r", number: 7 }, { gh: fake.gh, ...clock() });
+  assert.ok(result.ok);
+  assert.equal(result.summary.outcome, "checks_passed");
+  assert.deepEqual(result.summary.checks.runs, [
+    { name: AGGREGATOR, runId: 20, event: "pull_request", admission: "admitted" },
+  ]);
+});
 
 for (const status of ["queued", "in_progress"]) {
   test(`fresh ${status} workflow before its aggregator leaves the superseded failure pending`, async () => {
