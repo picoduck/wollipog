@@ -305,6 +305,7 @@ export function RightPanel({
   onSelectedRequestKeyChange = () => undefined,
   onDescendantsUpdate = () => undefined,
   onOpenChildRequest = () => undefined,
+  retainedReview,
   onRetryDescendantRequests,
   campaignAvailability = HIDDEN_CAMPAIGN,
   onOpenSession = () => undefined,
@@ -367,6 +368,7 @@ export function RightPanel({
   onDescendantsUpdate?: () => void;
   onOpenChildRequest?: (request: DescendantRequestView) => void;
   /** Checks the child requests again after they could not be loaded. */
+  retainedReview?: DescendantRequestView;
   onRetryDescendantRequests?: () => void;
   /** Whether this session belongs to an issue campaign whose status the panel can show (#2417). */
   campaignAvailability?: CampaignStatusAvailability;
@@ -753,6 +755,7 @@ export function RightPanel({
             onSelectedKeyChange={onSelectedRequestKeyChange}
             onDescendantsUpdate={onDescendantsUpdate}
             onOpenChild={onOpenChildRequest}
+            retainedReview={retainedReview}
             onRetry={onRetryDescendantRequests}
             onOpenDecisionHistory={() => state.setMode("decisions")}
           />

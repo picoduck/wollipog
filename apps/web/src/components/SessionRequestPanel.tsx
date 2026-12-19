@@ -24,6 +24,7 @@ import { sessionCommandRefusal } from "../session-command-permissions.js";
 import { CountBadge } from "./CountBadge.js";
 import { ChevronLeftIcon, ChevronRightIcon, InboxIcon } from "./Icons.js";
 import { SessionQuestionBanner, useSessionResponseRefusal } from "./SessionApproval.js";
+import { Notice } from "./Notice.js";
 import { State } from "./State.js";
 import { useRemovedFocus } from "./useRemovedFocus.js";
 import { RequestCard } from "./requests/RequestCard.js";
@@ -62,6 +63,11 @@ export const REQUEST_PANEL_COPY = {
   decisionHistory: "Decision History",
   unavailable: "Couldn't Load Requests",
   retry: "Retry",
+  retryNow: "Retry Now",
+  interrupted: "Request refresh failed and will retry automatically.",
+  offline: "Requests will refresh when you reconnect.",
+  rechecking: "Checking this request again…",
+  paused: "Decisions are paused until this request is verified.",
   orchestratorNotice: "The Orchestrator is handling this request.",
   nothingWaitingBody: "Requests from this session and its child sessions appear here.",
   unavailableBody: "Requests from child sessions can't be checked right now.",
@@ -153,6 +159,7 @@ type PendingFocus = { kind: "row"; key: string } | { kind: "heading" } | null;
 export function SessionRequestPanel({
   session,
   descendants,
+  retainedReview,
   descendantStatus = "ready",
   selectedKey,
   onSelectedKeyChange,
@@ -163,6 +170,7 @@ export function SessionRequestPanel({
 }: {
   session: SessionView;
   descendants: readonly DescendantRequestView[];
+  retainedReview?: DescendantRequestView;
   descendantStatus?: DescendantRequestStatus;
   selectedKey: string | null;
   onSelectedKeyChange: (key: string | null) => void;
@@ -175,7 +183,11 @@ export function SessionRequestPanel({
   onOpenDecisionHistory?: () => void;
 }) {
   // Waiting for You first, then what the Orchestrator is handling, each in the order it arrived.
-  const items = useMemo<RequestPanelItem[]>(() => descendants.map((item) => ({
+  const interrupted = descendantStatus === "loading" || descendantStatus === "unavailable";
+  const review = interrupted && retainedReview &&
+    selectedKey === itemKey(retainedReview.sessionId, retainedReview.occurrenceId) ? retainedReview : null;
+  const visible = review ? [review] : interrupted ? [] : descendants;
+  const items = useMemo<RequestPanelItem[]>(() => visible.map((item) => ({
     key: itemKey(item.sessionId, item.occurrenceId),
     sessionId: item.sessionId,
     sessionTitle: item.sessionTitle,
@@ -189,7 +201,7 @@ export function SessionRequestPanel({
     descendant: item,
   })).sort((left, right) => left.responseOwner === right.responseOwner
     ? 0
-    : left.responseOwner === "human" ? -1 : 1), [descendants]);
+    : left.responseOwner === "human" ? -1 : 1), [visible]);
   const settled = descendantStatus === "ready" || descendantStatus === "idle";
 
   // The open request. One that was answered, here or elsewhere, gives way to the one now at its
@@ -212,7 +224,7 @@ export function SessionRequestPanel({
   }, [detailKey, onSelectedKeyChange, selectedKey, settled]);
   useLayoutEffect(() => {
     // A replacement keeps the answered request's place until the selection follows it.
-    if (!detail || replaced) return;
+    if (!detail || replaced || review) return;
     const owner = detail.responseOwner;
     lastShown.current = {
       key: detail.key,
@@ -353,7 +365,7 @@ export function SessionRequestPanel({
               {REQUEST_PANEL_COPY.allRequests}
             </button>
             <span className="request-panel-position" role="status" aria-atomic="true">
-              {requestPanelPositionLabel(position + 1, group.length)}
+              {!review && requestPanelPositionLabel(position + 1, group.length)}
             </span>
             <button
               type="button"
@@ -378,6 +390,14 @@ export function SessionRequestPanel({
             </button>
           </div>
           <a className="request-panel-child" href={childHref} onClick={openChild}>{detail.sessionTitle}</a>
+          {review && (
+            <Notice compact tone="warning" role="status"
+              actions={onRetry && descendantStatus !== "loading" &&
+                <button type="button" className="btn sm primary" onClick={onRetry}>{REQUEST_PANEL_COPY.retryNow}</button>}>
+              {!onRetry ? REQUEST_PANEL_COPY.offline : descendantStatus === "loading"
+                ? REQUEST_PANEL_COPY.rechecking : REQUEST_PANEL_COPY.interrupted}
+            </Notice>
+          )}
         </div>
         <div ref={detailRef} className="request-panel-detail" role="region" aria-label={requestTypeLabel(detail.request)}>
           {detail.request.campaignRecovery && <CampaignRecoveryNotice record={detail.request.campaignRecovery} />}
@@ -403,7 +423,8 @@ export function SessionRequestPanel({
             />
           ) : (
             <RequestCard
-              key={detail.key}
+              key={JSON.stringify([session.id, detail.key, detail.eventEpoch, detail.request.workflowDecision?.resourceDigest])}
+              decisionHold={review ? REQUEST_PANEL_COPY.paused : undefined}
               session={childRequestSession(session, detail.descendant)}
               accountUnknown={!detail.descendant.driver}
               request={detail.request}

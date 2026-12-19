@@ -776,8 +776,8 @@ test("the Request Card's labels and names are Title Case, and its foot-notes are
 
 test("the Requests panel's labels are Title Case, and its notice and state sentences are sentences (#2206)", () => {
   const titles = ["waitingForYou", "orchestratorHandling", "pendingRequests", "allRequests", "previousRequest",
-    "nextRequest", "childSession", "nothingWaiting", "decisionHistory", "unavailable", "retry"] as const;
-  const sentences = ["orchestratorNotice", "nothingWaitingBody", "unavailableBody", "loading"] as const;
+    "nextRequest", "childSession", "nothingWaiting", "decisionHistory", "unavailable", "retry", "retryNow"] as const;
+  const sentences = ["orchestratorNotice", "nothingWaitingBody", "unavailableBody", "loading", "interrupted", "offline", "rechecking", "paused"] as const;
   assert.deepEqual([...titles, ...sentences].sort(), Object.keys(REQUEST_PANEL_COPY).sort(), "every string is classified");
   for (const key of titles) {
     assert.ok(isTitleCase(REQUEST_PANEL_COPY[key]) && !/[.!?…]$/.test(REQUEST_PANEL_COPY[key]), `${key}: ${REQUEST_PANEL_COPY[key]}`);

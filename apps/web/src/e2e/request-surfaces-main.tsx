@@ -19,7 +19,7 @@ import { api, ApiError, type ApiClient } from "../api.js";
 import { ApiProvider } from "../api-context.js";
 import { useToastChrome } from "../components/useToastChrome.js";
 import { FeedbackProvider } from "../components/FeedbackProvider.js";
-import { CampaignContinuationNotice } from "../components/SessionDetail.js";
+import { CampaignContinuationNotice, useDescendantRequestPolling } from "../components/SessionDetail.js";
 import { CampaignHeldChildren } from "../components/CampaignHeldChildren.js";
 import { RightPanel, type RightPanelState } from "../components/RightPanel.js";
 import { Notice } from "../components/Notice.js";
@@ -54,6 +54,8 @@ declare global {
       openedChild(): DescendantRequestView | null;
       /** How often the Requests panel's Retry asked for the child requests again. */
       retries(): number;
+      evidenceChild(): DescendantRequestView;
+      setConnected(connected: boolean): void;
       submissions(): unknown[];
       artifactRequests(): string[];
       /** The fixture links an Open Link activated; the page never navigates to them. */
@@ -194,6 +196,7 @@ async function prepareArtifacts(): Promise<void> {
 let openedChild: DescendantRequestView | null = null;
 let openedHeldChild: string | null = null;
 let retries = 0;
+let setConnected: (connected: boolean) => void = () => {};
 let clearHold: (sessionId: string) => void = () => {};
 let addRequest: (kind: "sign-in" | "budget") => void = () => {};
 let setKeyboard: (open: boolean) => void = () => {};
@@ -1126,9 +1129,14 @@ function Fixture() {
   });
   // `open=<n>` opens the Requests panel on the nth child request rather than its list.
   const [selectedKey, setSelectedKey] = useState<string | null>(() => {
+    if (query.has("live")) return sessionRequestPanelKey("evidence-session", "evidence-occurrence");
     const opened = descendants[Number(query.get("open")) - 1];
     return query.has("open") && opened ? sessionRequestPanelKey(opened.sessionId, opened.occurrenceId) : null;
   });
+  const live = query.has("live");
+  const [connected, updateConnected] = useState(true);
+  setConnected = updateConnected;
+  const poll = useDescendantRequestPolling({ sessionId: "parent", enabled: live, available: connected, selectedKey });
   const [statusOpen, setStatusOpen] = useState(false);
   const statusPopover = useDismissiblePopover(statusOpen, setStatusOpen, "session-status");
   const openChildRequests = useCallback(() => {
@@ -1173,6 +1181,10 @@ function Fixture() {
     }),
     artifactExport: async (artifactId: string) => {
       artifactRequests.push(artifactId);
+      if (live && artifactId === "art_clip") {
+        return fetch(new URL("../../e2e/fixtures/session-artifact-review.webm?export", import.meta.url))
+          .then((response) => response.blob());
+      }
       if (holdArtifacts) return new Promise<Blob>(() => {});
       const bytes = artifactBytes.get(artifactId);
       if (!bytes || (artifactMode === "unavailable" && artifactId === "art_2")) {
@@ -1224,6 +1236,7 @@ function Fixture() {
       return updated;
     },
   } as ApiClient;
+  const [liveClient] = useState(client);
   const transcriptMessages = scenario === "daily-unpriced" ? [
     "Check the daily budget for this model.",
     `Model: ${session.model}`,
@@ -1308,7 +1321,7 @@ function Fixture() {
   } : undefined;
 
   return (
-    <ApiProvider client={client}>
+    <ApiProvider client={live ? liveClient : client}>
       <ReadingKeys scrollRef={scrollRef} />
       <main className="app" style={{ display: "block", height: scenario === "temporary-branch" && window.innerWidth <= 760
         ? "calc(100dvh - var(--bottom-bar-h))" : "100dvh" }}>
@@ -1431,12 +1444,13 @@ function Fixture() {
               onOpenTerminal={() => {}}
               onInsertSideChatDraft={() => {}}
               items={[]}
-              descendantRequests={descendants}
-              descendantRequestStatus={descendantRequestStatus}
+              descendantRequests={live ? poll.requests : descendants}
+              descendantRequestStatus={live ? poll.status : descendantRequestStatus}
               selectedRequestKey={selectedKey}
               onSelectedRequestKeyChange={setSelectedKey}
-              onDescendantsUpdate={() => {}}
-              onRetryDescendantRequests={() => { retries += 1; }}
+              onDescendantsUpdate={live ? poll.refreshAfterResolution : () => {}}
+              retainedReview={poll.retainedReview}
+              onRetryDescendantRequests={live ? connected ? poll.retry : undefined : () => { retries += 1; }}
               onOpenChildRequest={(request) => { openedChild = request; }}
             />
           </div>
@@ -1453,6 +1467,14 @@ window.__WOLLIPOG_REQUEST_SURFACES_E2E__ = {
   setKeyboard: (open) => setKeyboard(open),
   openedChild: () => openedChild,
   retries: () => retries,
+  setConnected: (value) => setConnected(value),
+  evidenceChild: () => ({
+    ...descendantRequests()[0]!,
+    sessionTitle: "Responsive Evidence Review Across Multiple Screen Sizes and Network Conditions",
+    request: evidenceSession().pendingApproval!,
+    sessionId: "evidence-session",
+    occurrenceId: "evidence-occurrence",
+  }),
   submissions: () => submissions,
   artifactRequests: () => [...artifactRequests],
   openedLinks: () => [...openedLinks],
