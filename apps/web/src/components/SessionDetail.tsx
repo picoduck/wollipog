@@ -244,7 +244,7 @@ import {
   type ComposerEditCopy,
 } from "../composer-edit-copy.js";
 import { SessionApprovalRegion, focusSessionRequest, useEvidenceDraftRetirement } from "./SessionApproval.js";
-import { type DescendantRequestStatus } from "./SessionRequestPanel.js";
+import { sessionRequestPanelKey, type DescendantRequestStatus } from "./SessionRequestPanel.js";
 import { RequestDock, dockRequests } from "./requests/RequestDock.js";
 import { useQuestionWhereAsked, type PendingQuestionRef } from "./requests/where-asked.js";
 import { RequestKindIcon, pendingRequestsTitle } from "./requests/request-meta.js";
@@ -901,6 +901,8 @@ type ActiveDescendantRequestPoll = {
 };
 
 type DescendantRequestSnapshot = {
+  // Only the open review can survive a transport failure. It never enters the list of pending work.
+  retainedReview?: DescendantRequestView;
   contextKey: string;
   status: DescendantRequestStatus;
   requests: readonly DescendantRequestView[];
@@ -913,17 +915,48 @@ function transitionToEmptyDescendantRequestSnapshot(
   contextKey: string,
   status: "idle" | "unavailable",
 ): DescendantRequestSnapshot {
-  return current.contextKey === contextKey && current.status === status && current.requests.length === 0 &&
+  return current.contextKey === contextKey && !current.retainedReview && current.status === status && current.requests.length === 0 &&
     current.blockedChildren.length === 0
     ? current
     : { contextKey, status, requests: EMPTY_DESCENDANT_REQUESTS, blockedChildren: EMPTY_BLOCKED_CHILDREN };
+}
+
+// A decision can only be re-enabled by a pending occurrence whose routing and ownership agree
+// with its child row. An incompatible response retires the review just like a removed row.
+function compatibleDescendantRequest(row: DescendantRequestView): boolean {
+  if (!row?.request || !Number.isSafeInteger(row.eventEpoch) || row.eventEpoch < 0 ||
+      !Number.isFinite(row.createdAt) || row.createdAt <= 0 ||
+      (row.responseOwner !== "human" && row.responseOwner !== "orchestrator")) return false;
+  const decision = row.request.workflowDecision;
+  if (decision?.category !== "ui_evidence_approval" && decision?.resourceSnapshot?.category !== "ui_evidence_approval") return true;
+  return decision.category === "ui_evidence_approval" && decision.resourceSnapshot?.category === decision.category &&
+    decision.status === "pending" && decision.authority === row.responseOwner && decision.sessionId === row.sessionId &&
+    decision.occurrenceId === row.occurrenceId && row.request.occurrenceId === row.occurrenceId &&
+    row.request.requestId === row.occurrenceId && row.request.kind === "workflow_decision";
+}
+
+function interruptedRequests(
+  current: DescendantRequestSnapshot,
+  contextKey: string,
+  selectedKey: string | null,
+): DescendantRequestSnapshot {
+  const empty = transitionToEmptyDescendantRequestSnapshot(current, contextKey, "unavailable");
+  if (current.contextKey !== contextKey || !selectedKey) return empty;
+  const review = current.retainedReview ?? current.requests.find((row) =>
+    sessionRequestPanelKey(row.sessionId, row.occurrenceId) === selectedKey);
+  if (!review || review.responseOwner !== "human" ||
+      review.request.workflowDecision?.resourceSnapshot.category !== "ui_evidence_approval" ||
+      sessionRequestPanelKey(review.sessionId, review.occurrenceId) !== selectedKey) return empty;
+  return { ...empty, retainedReview: review };
 }
 
 export function useDescendantRequestPolling({
   sessionId,
   enabled,
   available,
+  selectedKey = null,
 }: {
+  selectedKey?: string | null;
   sessionId: string;
   enabled: boolean;
   available: boolean;
@@ -931,29 +964,35 @@ export function useDescendantRequestPolling({
   requests: readonly DescendantRequestView[];
   blockedChildren: readonly DescendantBlockedChildView[];
   status: DescendantRequestStatus;
+  retainedReview?: DescendantRequestView;
+  retry: () => void;
   refreshAfterResolution: () => void;
 } {
   const api = useApi();
-  const contextKey = JSON.stringify([sessionId, enabled, available]);
+  const instance = useInstanceScope();
+  const contextKey = JSON.stringify([instance, sessionId, enabled]);
   const fallbackStatus: DescendantRequestStatus = !enabled ? "idle" : available ? "loading" : "unavailable";
   const [snapshot, setSnapshot] = useState<DescendantRequestSnapshot>(
     () => ({ contextKey, status: fallbackStatus, requests: EMPTY_DESCENDANT_REQUESTS, blockedChildren: EMPTY_BLOCKED_CHILDREN }),
   );
-  const currentSnapshot = snapshot.contextKey === contextKey
-    ? snapshot
-    : { contextKey, status: fallbackStatus, requests: EMPTY_DESCENDANT_REQUESTS, blockedChildren: EMPTY_BLOCKED_CHILDREN };
+  const currentSnapshot = snapshot.contextKey !== contextKey
+    ? { contextKey, status: fallbackStatus, requests: EMPTY_DESCENDANT_REQUESTS, blockedChildren: EMPTY_BLOCKED_CHILDREN }
+    : enabled && !available ? interruptedRequests(snapshot, contextKey, selectedKey) : snapshot;
   const generationRef = useRef(0);
   const inFlightRef = useRef<ActiveDescendantRequestPoll | null>(null);
   const enabledRef = useRef(enabled);
   const availableRef = useRef(available);
   const sessionIdRef = useRef(sessionId);
   const contextKeyRef = useRef(contextKey);
+  const selectedRef = useRef(selectedKey);
+  const backoff = useRef({ failures: 0, skip: 0 });
   useLayoutEffect(() => {
+    selectedRef.current = selectedKey;
     enabledRef.current = enabled;
     availableRef.current = available;
     sessionIdRef.current = sessionId;
     contextKeyRef.current = contextKey;
-  }, [available, contextKey, enabled, sessionId]);
+  }, [available, contextKey, enabled, selectedKey, sessionId]);
   const abortInFlight = useCallback(() => {
     const active = inFlightRef.current;
     if (!active) return;
@@ -961,7 +1000,14 @@ export function useDescendantRequestPolling({
     window.clearTimeout(active.timeout);
     active.controller.abort();
   }, []);
-  const refresh = useCallback((supersede = false) => {
+  const refresh = useCallback((reason: "poll" | "retry" | "resolved" = "poll") => {
+    const supersede = reason !== "poll";
+    const key = contextKeyRef.current;
+    if (reason === "resolved") {
+      // Never preserve an answered card, even if the immediate reconciliation fails.
+      setSnapshot({ contextKey: key, status: "loading", requests: EMPTY_DESCENDANT_REQUESTS,
+        blockedChildren: EMPTY_BLOCKED_CHILDREN });
+    }
     if (!enabledRef.current) {
       generationRef.current += 1;
       abortInFlight();
@@ -973,61 +1019,66 @@ export function useDescendantRequestPolling({
     if (!availableRef.current) {
       generationRef.current += 1;
       abortInFlight();
-      setSnapshot((current) => transitionToEmptyDescendantRequestSnapshot(
-        current, contextKeyRef.current, "unavailable",
-      ));
+      const selected = selectedRef.current;
+      setSnapshot((current) => interruptedRequests(current, key, selected));
       return;
     }
     if (!supersede && document.visibilityState === "hidden") return;
     if (inFlightRef.current && !supersede) return;
+    if (!supersede && backoff.current.skip > 0) {
+      backoff.current.skip--;
+      return;
+    }
     abortInFlight();
     const controller = new AbortController();
     const generation = ++generationRef.current;
-    const requestContextKey = contextKeyRef.current;
-    setSnapshot((current) => current.contextKey === requestContextKey
-      ? current
-      : { contextKey: requestContextKey, status: "loading", requests: EMPTY_DESCENDANT_REQUESTS,
-        blockedChildren: EMPTY_BLOCKED_CHILDREN });
+    const failed = (transient: boolean) => {
+      // Keep the visible, single-flight ticker. Retry after 1, 2, 4, then at most 8 ticks.
+      const failures = Math.min(backoff.current.failures + 1, 4);
+      backoff.current = { failures, skip: 2 ** (failures - 1) - 1 };
+      const selected = selectedRef.current;
+      setSnapshot((current) => transient
+        ? interruptedRequests(current, key, selected)
+        : transitionToEmptyDescendantRequestSnapshot(current, key, "unavailable"));
+    };
+    setSnapshot((current) => {
+      if (current.contextKey !== key) return { contextKey: key, status: "loading",
+        requests: EMPTY_DESCENDANT_REQUESTS, blockedChildren: EMPTY_BLOCKED_CHILDREN };
+      return current.status === "unavailable" ? { ...current, status: "loading" } : current;
+    });
     const timeout = window.setTimeout(() => {
       if (inFlightRef.current?.controller !== controller) return;
       inFlightRef.current = null;
-      if (generation === generationRef.current && requestContextKey === contextKeyRef.current) {
-        setSnapshot((current) => transitionToEmptyDescendantRequestSnapshot(
-          current, requestContextKey, "unavailable",
-        ));
+      if (generation === generationRef.current && key === contextKeyRef.current) {
+        failed(true);
       }
       controller.abort();
     }, DESCENDANT_REQUEST_POLL_TIMEOUT_MS);
     inFlightRef.current = { controller, timeout };
     void api.descendantRequests(sessionIdRef.current, controller.signal).then(
-      ({ requests: next, blockedChildren: nextBlocked }) => {
+      (result) => {
         if (controller.signal.aborted || generation !== generationRef.current) return;
         // A newer web client can briefly talk to an older control plane during a rolling update.
-        // Rows without exact routing/ownership metadata are not safe to render or answer.
-        const compatible = next.every((request) =>
-          Number.isSafeInteger(request.eventEpoch) && request.eventEpoch >= 0 &&
-          Number.isFinite(request.createdAt) && request.createdAt > 0 &&
-          (request.responseOwner === "human" || request.responseOwner === "orchestrator"))
-          ? next : null;
-        if (compatible === null) {
-          setSnapshot((current) => transitionToEmptyDescendantRequestSnapshot(
-            current, requestContextKey, "unavailable",
-          ));
+        const compatible = result?.requests;
+        if (!Array.isArray(compatible) || !compatible.every(compatibleDescendantRequest)) {
+          failed(false);
           return;
         }
+        backoff.current = { failures: 0, skip: 0 };
         // Older control planes omit held descendants; they only supply titles for the campaign's list.
-        const blockedChildren = Array.isArray(nextBlocked) ? nextBlocked : EMPTY_BLOCKED_CHILDREN;
-        setSnapshot((current) => current.contextKey === requestContextKey && current.status === "ready" &&
+        const blockedChildren = Array.isArray(result.blockedChildren) ? result.blockedChildren : EMPTY_BLOCKED_CHILDREN;
+        setSnapshot((current) => current.contextKey === key && current.status === "ready" &&
           JSON.stringify(current.requests) === JSON.stringify(compatible) &&
           JSON.stringify(current.blockedChildren) === JSON.stringify(blockedChildren)
           ? current
-          : { contextKey: requestContextKey, status: "ready", requests: compatible, blockedChildren });
+          : { contextKey: key, status: "ready", requests: compatible, blockedChildren });
       },
-      () => {
+      (error) => {
         if (controller.signal.aborted || generation !== generationRef.current) return;
-        setSnapshot((current) => transitionToEmptyDescendantRequestSnapshot(
-          current, requestContextKey, "unavailable",
-        ));
+        const transient = error instanceof ApiError
+          ? error.status >= 500 || error.status === 408 || error.status === 429
+          : !(error instanceof SyntaxError);
+        failed(transient);
       },
     ).finally(() => {
       if (inFlightRef.current?.controller !== controller) return;
@@ -1035,8 +1086,13 @@ export function useDescendantRequestPolling({
       window.clearTimeout(timeout);
     });
   }, [abortInFlight, api]);
-  const refreshAfterResolution = useCallback(() => refresh(true), [refresh]);
-  useEffect(() => {
+  const refreshAfterResolution = useCallback(() => {
+    // A decision can finish after navigation. Recheck without tearing down a different review.
+    if (contextKey === contextKeyRef.current) refresh(selectedKey === selectedRef.current ? "resolved" : "retry");
+  }, [contextKey, refresh, selectedKey]);
+  const retry = useCallback(() => refresh("retry"), [refresh]);
+  useLayoutEffect(() => {
+    backoff.current = { failures: 0, skip: 0 };
     if (!enabled || !available) { refresh(); return; }
     const stopPolling = startVisiblePolling(refresh, DESCENDANT_REQUEST_POLL_INTERVAL_MS);
     return () => {
@@ -1044,11 +1100,13 @@ export function useDescendantRequestPolling({
       generationRef.current += 1;
       abortInFlight();
     };
-  }, [abortInFlight, available, enabled, refresh, sessionId]);
+  }, [abortInFlight, available, contextKey, enabled, refresh]);
   return {
     requests: currentSnapshot.requests,
     blockedChildren: currentSnapshot.blockedChildren,
     status: currentSnapshot.status,
+    retainedReview: currentSnapshot.retainedReview,
+    retry,
     refreshAfterResolution,
   };
 }
@@ -1347,7 +1405,8 @@ function SessionDetailLoaded({
   const richGitSupported = runnerSupportsProtocol(runner?.protocolVersion, "gitVisibility");
   const box = useStoreSelector((s) => [...s.boxes.values()].find((candidate) => candidate.runnerId === session.runnerId));
   const conn = useStoreSelector((s) => s.conn);
-  const descendantRequestPollingEnabled = mode === "expanded" && (
+  const [selectedRequestKey, setSelectedRequestKey] = useState<string | null>(null);
+  const descendantRequestPollingEnabled = conn !== "unauthorized" && mode === "expanded" && (
     session.orchestratorCampaign != null ||
     (session.parentControl ?? "off") !== "off" ||
     Object.values(session.parentControlPolicy?.decisions ?? {}).includes("orchestrator")
@@ -1356,10 +1415,13 @@ function SessionDetailLoaded({
     requests: descendantRequests,
     blockedChildren: blockedDescendants,
     status: descendantRequestStatus,
+    retainedReview,
+    retry: retryDescendantRequests,
     refreshAfterResolution: refreshDescendantRequestsAfterResolution,
   } = useDescendantRequestPolling({
     sessionId,
     enabled: descendantRequestPollingEnabled,
+    selectedKey: selectedRequestKey,
     available: conn === "online",
   });
   // Held children come from the campaign projection, the same snapshot as its Blocked count, so the
@@ -1408,7 +1470,6 @@ function SessionDetailLoaded({
   const chatReadingRef = useRef<HTMLDivElement>(null);
   const detailChatRef = useRef<HTMLDivElement>(null);
   const softwareKeyboardOpen = useSoftwareKeyboardOpen();
-  const [selectedRequestKey, setSelectedRequestKey] = useState<string | null>(null);
   // The bar's one child-request status counts what waits for the person (#2206); the Orchestrator's
   // share is counted inside the Requests panel.
   const humanDescendantRequests = useMemo(
@@ -8464,7 +8525,8 @@ function SessionDetailLoaded({
           selectedRequestKey={selectedRequestKey}
           onSelectedRequestKeyChange={setSelectedRequestKey}
           onDescendantsUpdate={refreshDescendantRequestsAfterResolution}
-          onRetryDescendantRequests={refreshDescendantRequestsAfterResolution}
+          retainedReview={retainedReview}
+          onRetryDescendantRequests={conn === "online" ? retryDescendantRequests : undefined}
           onOpenChildRequest={(request) => {
             rightPanel.close();
             navigate({

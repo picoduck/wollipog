@@ -75,6 +75,7 @@ export interface RequestCardProps {
   createdAt?: number;
   /** Controls at the end of the head line: the notice slot's "+N More" while the dock holds it. */
   headTrailing?: ReactNode;
+  decisionHold?: string;
   onSessionUpdate?: (session: SessionView) => void;
   /** Keycaps for A and D inside their buttons. CSS still hides them on a coarse pointer (§11.5). */
   showKeyHints?: boolean;
@@ -114,6 +115,7 @@ export function RequestCard({
   owner,
   createdAt,
   headTrailing,
+  decisionHold,
   onSessionUpdate,
   showKeyHints = false,
   intentRef,
@@ -186,7 +188,8 @@ export function RequestCard({
   // answered by the runner, which must be connected to take it.
   const decisionNeedsRunner = request.kind !== "policy_hook" && request.kind !== "workflow_decision";
   const classificationReason = handoff ? HANDOFF_CLASSIFICATION_REASON : QUESTION_CLASSIFICATION_REASON;
-  const reason = classificationHeld ? classificationReason : responseRefusal ?? (decisionNeedsRunner && !runnerOnline ? REQUEST_CARD_COPY.runnerOffline : null);
+  const reason = classificationHeld ? classificationReason
+    : decisionHold ?? responseRefusal ?? (decisionNeedsRunner && !runnerOnline ? REQUEST_CARD_COPY.runnerOffline : null);
   const signInBlocked = runner?.canManage === false && request.options.some((option) => option.optionId === "auth:login");
   const optionReason = (option: PermissionOption): string | null =>
     option.optionId === "auth:login" && runner?.canManage === false ? signInReasonId
@@ -540,7 +543,7 @@ export function RequestCard({
       {body.length > 0 && <div className="request-card-body" id={bodyId} ref={bodyRef}>{body}</div>}
       {/* Inside the card, under what it asks (#4713): a sibling shared the dock's capped column with the
           card and squeezed the decision's own title, facts and footer out of view. */}
-      {!readOnly && workflowDecision?.returnableOwnerResource && <ReturnOwnerResource
+      {!readOnly && !decisionHold && workflowDecision?.returnableOwnerResource && <ReturnOwnerResource
         key={workflowDecision.occurrenceId} sessionId={workflowDecision.sessionId} occurrenceId={workflowDecision.occurrenceId}
         resourceLabel={ownerResourceLabel(workflowDecision.resourceSnapshot)} presentation="footnote"
         ownershipReason={ownerResourceKeepReason(workflowDecision, ownerResourceNoun(workflowDecision.resourceSnapshot.category))} />}

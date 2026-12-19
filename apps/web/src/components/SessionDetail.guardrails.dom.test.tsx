@@ -12,6 +12,7 @@ import type {
 import { assertNoDomNode } from "../dom-test-assertions.js";
 import { installDomTestCleanup } from "../dom-test-cleanup.js";
 import { api, type ApiClient } from "../api.js";
+import { sessionRequestPanelKey } from "./SessionRequestPanel.js";
 import { ApiProvider } from "../api-context.js";
 import { withScopedClockOverrides } from "./test-clock-overrides.js";
 import {
@@ -971,6 +972,49 @@ function descendantRequest(title: string): DescendantRequestView {
   };
 }
 
+test("a retained review is separate from pending work and cannot cross sessions or a local resolution", async () => {
+  const child = descendantRequest("review");
+  child.request = {
+    kind: "workflow_decision", title: "Review", options: [], requestId: child.occurrenceId, occurrenceId: child.occurrenceId,
+    workflowDecision: {
+      requestId: "review", occurrenceId: child.occurrenceId, sessionId: child.sessionId, controllingSessionId: "parent",
+      category: "ui_evidence_approval", resourceKey: "review", authority: "human", status: "pending",
+      resourceDigest: "a".repeat(64), resourceSnapshot: { category: "ui_evidence_approval", evidence: [] },
+      policyRevision: 1, createdAt: 1,
+    },
+  };
+  let failed = false;
+  const client = { ...api, descendantRequests: async () => {
+    if (failed) throw new Error("offline");
+    return { requests: [child] };
+  } };
+  function Harness({ sessionId, available }: { sessionId: string; available: boolean }) {
+    const poll = useDescendantRequestPolling({
+      sessionId, available, enabled: true, selectedKey: sessionRequestPanelKey(child.sessionId, child.occurrenceId),
+    });
+    return <button onClick={poll.refreshAfterResolution}>{poll.requests.length}/{poll.retainedReview?.sessionId}</button>;
+  }
+  const container = domWindow.document.createElement("div") as unknown as HTMLDivElement;
+  const root = createRoot(container);
+  const render = (sessionId: string, available: boolean) => act(async () => root.render(
+    <ApiProvider client={client}><Harness sessionId={sessionId} available={available} /></ApiProvider>,
+  ));
+  try {
+    await render("parent", true);
+    assert.equal(container.textContent, "1/");
+    await render("parent", false);
+    assert.equal(container.textContent, "0/session-review");
+    await render("other", false);
+    assert.equal(container.textContent, "0/");
+    await render("parent", true);
+    failed = true;
+    await act(async () => container.querySelector("button")!.click());
+    assert.equal(container.textContent, "0/", "failed reconciliation cannot restore an answered review");
+  } finally {
+    await act(async () => root.unmount());
+  }
+});
+
 test("descendant polling coalesces intervals and rejects superseded responses", async () => {
   const requests: Array<Deferred<{ requests: DescendantRequestView[] }> & {
     sessionId: string;
@@ -1244,10 +1288,19 @@ test("descendant polling keeps replacement deadlines when expired timer ids are 
     assert.equal(requests.length, 3,
       "a timed-out failure remains harmless before the next interval starts");
 
-    await act(async () => intervalHandler?.());
+    async function advanceTicks(count: number) {
+      const before = requests.length;
+      for (let tick = 1; tick < count; tick++) {
+        await act(async () => intervalHandler?.());
+        assert.equal(requests.length, before, "backoff skips earlier ticks");
+      }
+      await act(async () => intervalHandler?.());
+      assert.equal(requests.length, before + 1);
+    }
+    await advanceTicks(2);
     await act(async () => fireActiveTimeout());
     assert.equal(requests[3]!.signal?.aborted, true);
-    await act(async () => intervalHandler?.());
+    await advanceTicks(4);
     assert.equal(requests.length, 5);
     assert.equal(timeouts.has(reusedTimeoutId), true,
       "the replacement owns a deadline that reuses the expired request's timer id");
@@ -1261,7 +1314,7 @@ test("descendant polling keeps replacement deadlines when expired timer ids are 
     assert.equal(requests[4]!.signal?.aborted, true,
       "the replacement deadline remains active after the old request settles");
 
-    await act(async () => intervalHandler?.());
+    await advanceTicks(8);
     await act(async () => {
       requests[5]!.resolve({ requests: [descendantRequest("newer")] });
       await requests[5]!.promise;
