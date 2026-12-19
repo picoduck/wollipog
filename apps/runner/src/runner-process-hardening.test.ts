@@ -12,7 +12,8 @@ async function inspectorOpensOnSignal(hardened: boolean, port = 0): Promise<bool
   const code = hardened
     ? `const { refuseSignalInspector } = await import(${JSON.stringify(hardening)}); refuseSignalInspector(); console.log("ready"); setTimeout(() => {}, 30000);`
     : `console.log("ready"); setTimeout(() => {}, 30000);`;
-  const child = spawn(process.execPath, ["--import", "tsx", `--inspect-port=127.0.0.1:${port}`, "--input-type=module", "-e", code],
+  // Pin publication: NODE_OPTIONS can otherwise suppress the inspector's stderr announcement.
+  const child = spawn(process.execPath, ["--import", "tsx", "--inspect-publish-uid=stderr", `--inspect-port=127.0.0.1:${port}`, "--input-type=module", "-e", code],
     { stdio: ["ignore", "pipe", "pipe"], timeout: 25_000, killSignal: "SIGKILL" });
   const closed = new Promise<void>((resolve) => child.once("close", () => resolve()));
   let timer: ReturnType<typeof setTimeout> | undefined;
