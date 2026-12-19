@@ -138,3 +138,22 @@ test("an individual export can be retried without refreshing the list or its oth
   await expect(page.locator(".ev-tile").nth(2).getByRole("checkbox")).toBeVisible();
   expect(await downloads(page)).toEqual([...previous, "art_clip"]);
 });
+
+test("answering an evidence request keeps the next child focused while reconciling", async ({ page }) => {
+  const { next, child } = await start(page, 3);
+  const second = structuredClone(child);
+  second.sessionTitle = "Next Child";
+  second.request.workflowDecision!.occurrenceId = second.occurrenceId =
+    second.request.requestId = second.request.occurrenceId = "next-review";
+  await (await next()).fulfill({ json: { requests: [child, second] } });
+  await expect(page.locator(".request-panel-position")).toHaveText("Request 1 of 2");
+  const deny = requests(page).getByRole("button", { name: "Deny", exact: true });
+  await deny.focus();
+  await deny.press("Enter");
+  const refresh = await next();
+  await expect(page.locator(".request-panel-child")).toHaveText("Next Child");
+  await expect(page.locator(".request-card-title")).toBeFocused();
+  await refresh.fulfill({ json: { requests: [second] } });
+  await expect(page.locator(".request-panel-position")).toHaveText("Request 1 of 1");
+  await expect(page.locator(".request-card-title")).toBeFocused();
+});

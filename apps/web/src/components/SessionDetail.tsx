@@ -1000,14 +1000,8 @@ export function useDescendantRequestPolling({
     window.clearTimeout(active.timeout);
     active.controller.abort();
   }, []);
-  const refresh = useCallback((reason: "poll" | "retry" | "resolved" = "poll") => {
-    const supersede = reason !== "poll";
+  const refresh = useCallback((supersede = false) => {
     const key = contextKeyRef.current;
-    if (reason === "resolved") {
-      // Never preserve an answered card, even if the immediate reconciliation fails.
-      setSnapshot({ contextKey: key, status: "loading", requests: EMPTY_DESCENDANT_REQUESTS,
-        blockedChildren: EMPTY_BLOCKED_CHILDREN });
-    }
     if (!enabledRef.current) {
       generationRef.current += 1;
       abortInFlight();
@@ -1034,8 +1028,8 @@ export function useDescendantRequestPolling({
     const generation = ++generationRef.current;
     const failed = (transient: boolean) => {
       // Keep the visible, single-flight ticker. Retry after 1, 2, 4, then at most 8 ticks.
-      const failures = Math.min(backoff.current.failures + 1, 4);
-      backoff.current = { failures, skip: 2 ** (failures - 1) - 1 };
+      const failures = transient ? Math.min(backoff.current.failures + 1, 4) : 0;
+      backoff.current = { failures, skip: failures ? 2 ** (failures - 1) - 1 : 0 };
       const selected = selectedRef.current;
       setSnapshot((current) => transient
         ? interruptedRequests(current, key, selected)
@@ -1086,11 +1080,20 @@ export function useDescendantRequestPolling({
       window.clearTimeout(timeout);
     });
   }, [abortInFlight, api]);
+  const retry = useCallback(() => refresh(true), [refresh]);
   const refreshAfterResolution = useCallback(() => {
-    // A decision can finish after navigation. Recheck without tearing down a different review.
-    if (contextKey === contextKeyRef.current) refresh(selectedKey === selectedRef.current ? "resolved" : "retry");
-  }, [contextKey, refresh, selectedKey]);
-  const retry = useCallback(() => refresh("retry"), [refresh]);
+    if (contextKey !== contextKeyRef.current) return;
+    // Never retain an answered review if reconciliation fails. Leave the other cards in place so
+    // the panel can hand focus to the next request even while the read is outstanding.
+    const answered = (row: DescendantRequestView) => row.request.workflowDecision?.category === "ui_evidence_approval" &&
+      sessionRequestPanelKey(row.sessionId, row.occurrenceId) === selectedKey;
+    setSnapshot((current) => {
+      if (current.retainedReview && answered(current.retainedReview)) return { ...current, retainedReview: undefined };
+      if (!current.requests.some(answered)) return current;
+      return { ...current, requests: current.requests.filter((row) => !answered(row)) };
+    });
+    retry();
+  }, [contextKey, retry, selectedKey]);
   useLayoutEffect(() => {
     backoff.current = { failures: 0, skip: 0 };
     if (!enabled || !available) { refresh(); return; }
@@ -8512,7 +8515,7 @@ function SessionDetailLoaded({
           transcriptItemForDecision={transcriptItemForDecision}
           onShowDecisionInTranscript={revealTranscriptItemFromPanel}
           descendantRequests={descendantRequests}
-          descendantRequestStatus={descendantRequestStatus}
+          descendantRequestStatus={conn === "unauthorized" ? "unavailable" : descendantRequestStatus}
           campaignAvailability={campaignAvailability}
           onOpenSession={(id) => navigate({ name: "session", id })}
           onOpenSessionRequest={(id, requestId) => {
