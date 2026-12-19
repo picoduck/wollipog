@@ -1575,7 +1575,8 @@ async function withGitMutation<T>(cwd: string, change: () => Promise<T>): Promis
  * changes' repositories can wait on Git, and a change that starts meanwhile is not in the list
  * read, so the answer is no only once no change started or ended while it was being read. Age is
  * judged on each reading, before the changes that ended outside the reuse window are forgotten, so
- * a change forgotten while the answer waited was one a still-usable collection could not overlap.
+ * a change forgotten while the answer waited was one a still-usable collection could not overlap,
+ * and again when the answer is given, since waiting on Git can outlast the window by itself.
  */
 async function collectionOutdated(scope: string, sequence: number, startedAt: number): Promise<boolean> {
   for (;;) {
@@ -1593,7 +1594,7 @@ async function collectionOutdated(scope: string, sequence: number, startedAt: nu
     }
     const scopes = await Promise.all(overlapping);
     if (scopes.some((other) => other === scope || other === ANY_REPOSITORY || scope === ANY_REPOSITORY)) return true;
-    if (gitMutationSequence === listed) return false;
+    if (gitMutationSequence === listed) return statusCollectionClock() - startedAt > STATUS_COLLECTION_REUSE_MS;
   }
 }
 

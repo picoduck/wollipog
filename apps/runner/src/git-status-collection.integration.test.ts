@@ -235,8 +235,11 @@ test("a change to one repository leaves another repository's pairing alone, but 
   await reset;
 });
 
-/** Resets the token's checkout while its paired summary waits on another repository's lookup. */
-async function resetDuringHeldLookup(t: TestContext, ageOut: boolean) {
+/**
+ * Holds another repository's lookup while the token's paired summary waits on it, and meanwhile
+ * resets the token's checkout, lets the token age out, or both.
+ */
+async function waitOnHeldLookup(t: TestContext, { resetCheckout, ageOut }: { resetCheckout: boolean; ageOut: boolean }) {
   const f = fixture(t);
   git(f.repo, ["add", "a.txt"]);
   const other = mkdtempSync(join(tmpdir(), "wollipog-status-collection-lookup-"));
@@ -255,23 +258,27 @@ async function resetDuringHeldLookup(t: TestContext, ageOut: boolean) {
   // The paired summary reaches its reuse check and waits on that lookup...
   const pending = f.summary(collection);
   await new Promise((resolve) => setTimeout(resolve, 50));
-  // ...while the runner resets this repository's index.
-  await resetWorktreeIndex(f.repo);
-  // The lookup may outlast the reuse window, and with it the runner's record of that reset.
+  // ...while the runner resets this repository's index, or leaves it alone.
+  if (resetCheckout) await resetWorktreeIndex(f.repo);
+  // The lookup may outlast the reuse window, and with it the runner's record of any reset.
   if (ageOut) f.advance(STATUS_COLLECTION_REUSE_MS + 1);
   const reads = readsIn(f.repo);
   lookup.release();
   const summary = await pending;
   assert.equal(readsIn(f.repo), reads + 1, "the summary collected afresh");
-  assert.equal(summary.stagedCount, 0, "and reports the reset index");
+  assert.equal(summary.stagedCount, resetCheckout ? 0 : 1, "and reports the current index");
 }
 
 test("a change that starts while reuse waits on another repository's lookup still ends the reuse (#5222)", { skip: !GIT }, async (t) => {
-  await resetDuringHeldLookup(t, false);
+  await waitOnHeldLookup(t, { resetCheckout: true, ageOut: false });
 });
 
 test("a token that ages out while reuse waits on a lookup is not reused (#5222)", { skip: !GIT }, async (t) => {
-  await resetDuringHeldLookup(t, true);
+  await waitOnHeldLookup(t, { resetCheckout: true, ageOut: true });
+});
+
+test("a token that ages out while reuse waits on an unrelated lookup, with no change since, is not reused (#5222)", { skip: !GIT }, async (t) => {
+  await waitOnHeldLookup(t, { resetCheckout: false, ageOut: true });
 });
 
 test("a repository is read afresh, so a moved Git directory still scopes the changes made to it (#5222)", { skip: !GIT }, async (t) => {
