@@ -270,7 +270,7 @@ test("onboarding health keeps ACP auth guidance provider-neutral and configured 
     credentialAvailable: true,
     runnerId: "laptop",
     workspaceIds: ["repo"],
-    runner: runner({ agents: [{ id: "gemini", name: "Gemini", command: "gemini", args: [], env: {}, driver: "acp", available: false, authStatus: "unauthenticated" }] }),
+    runner: runner({ agents: [{ id: "qwen-code", name: "Qwen Code", command: "qwen", args: [], env: {}, driver: "acp", available: false, authStatus: "unauthenticated" }] }),
   });
   const issue = unauthenticated.find((check) => check.id === "agents")!;
   assert.equal(issue.command, undefined);

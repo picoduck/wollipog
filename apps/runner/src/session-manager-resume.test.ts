@@ -6202,9 +6202,9 @@ test("provider readiness callbacks are attributed to the launched agent without 
 });
 
 test("ACP persists negotiated lifecycle support and its session id before the first turn", async () => {
-  const h = harness({ driver: "acp", agentId: "gemini", agentSessionId: null });
+  const h = harness({ driver: "acp", agentId: "qwen-code", agentSessionId: null });
   try {
-    await h.manager.start({ ...launchSpec(h.root), driver: "acp", agentId: "gemini", command: "gemini" });
+    await h.manager.start({ ...launchSpec(h.root), driver: "acp", agentId: "qwen-code", command: "qwen" });
     const meta = h.store.readMeta("resume-session")!;
     assert.deepEqual(meta.acpCapabilities, ACP_LIFECYCLE);
     assert.equal(meta.agentSessionId, "thread-new");
@@ -6218,7 +6218,7 @@ test("ACP persists negotiated lifecycle support and its session id before the fi
 });
 
 test("ACP session controls persist per session and publish an authoritative runtime snapshot", async () => {
-  const h = harness({ driver: "acp", agentId: "gemini", agentSessionId: null });
+  const h = harness({ driver: "acp", agentId: "qwen-code", agentSessionId: null });
   const capabilities = {
     models: [{ id: "fast", displayName: "Fast", default: true }],
     effortLevels: ["low", "high"],
@@ -6228,7 +6228,7 @@ test("ACP session controls persist per session and publish an authoritative runt
     permissionModes: ["default", "plan"],
   };
   try {
-    await h.manager.start({ ...launchSpec(h.root), driver: "acp", agentId: "gemini", command: "gemini" });
+    await h.manager.start({ ...launchSpec(h.root), driver: "acp", agentId: "qwen-code", command: "qwen" });
     h.callbacks().onAcpSessionState?.({
       capabilities,
       config: { model: "fast", effort: "high", permissionMode: "plan" },
@@ -6272,7 +6272,7 @@ test("ACP session controls persist per session and publish an authoritative runt
 test("ACP usage is a monotonic cumulative gauge and provider titles respect user ownership", async () => {
   const h = harness({
     driver: "acp",
-    agentId: "gemini",
+    agentId: "qwen-code",
     agentSessionId: null,
     title: "Generated prompt",
     titleSource: "generated",
@@ -6282,8 +6282,8 @@ test("ACP usage is a monotonic cumulative gauge and provider titles respect user
     await h.manager.start({
       ...launchSpec(h.root),
       driver: "acp",
-      agentId: "gemini",
-      command: "gemini",
+      agentId: "qwen-code",
+      command: "qwen",
       title: "Generated prompt",
       titleSource: "generated",
     });
@@ -6322,13 +6322,13 @@ test("ACP usage is a monotonic cumulative gauge and provider titles respect user
 
 test("a rejected async ACP config change fails closed before the queued turn runs", async () => {
   const h = harness(
-    { driver: "acp", agentId: "gemini", agentSessionId: null },
+    { driver: "acp", agentId: "qwen-code", agentSessionId: null },
     Promise.resolve(),
     Promise.resolve(),
     async () => { throw new Error("ACP session configuration update failed"); },
   );
   try {
-    await h.manager.start({ ...launchSpec(h.root), driver: "acp", agentId: "gemini", command: "gemini" });
+    await h.manager.start({ ...launchSpec(h.root), driver: "acp", agentId: "qwen-code", command: "qwen" });
     h.manager.prompt("resume-session", "must not run", [], undefined, { model: "rejected" });
     await tick();
     await tick();
@@ -6346,8 +6346,8 @@ test("a rejected async ACP config change fails closed before the queued turn run
 test("ACP resume is derived from persisted capabilities, never driver name alone", async () => {
   const resumable = harness({
     driver: "acp",
-    agentId: "gemini",
-    command: "gemini",
+    agentId: "qwen-code",
+    command: "qwen",
     agentSessionId: "acp-existing",
     acpCapabilities: ACP_LIFECYCLE,
   });
@@ -6363,8 +6363,8 @@ test("ACP resume is derived from persisted capabilities, never driver name alone
 
   const readOnly = harness({
     driver: "acp",
-    agentId: "gemini",
-    command: "gemini",
+    agentId: "qwen-code",
+    command: "qwen",
     agentSessionId: "acp-existing",
     acpCapabilities: { ...ACP_LIFECYCLE, loadSession: false, sessionResume: false },
   });
@@ -6382,8 +6382,8 @@ test("ACP resume is derived from persisted capabilities, never driver name alone
 test("legacy ACP history without a provider id cannot become a replacement conversation", async () => {
   const h = harness({
     driver: "acp",
-    agentId: "gemini",
-    command: "gemini",
+    agentId: "qwen-code",
+    command: "qwen",
     agentSessionId: null,
     seq: 2,
     acpCapabilities: ACP_LIFECYCLE,
@@ -6404,9 +6404,9 @@ test("ACP stop holds prompt, restart, lock, and admission through session close"
   const closeGate = new Promise<void>((resolve) => {
     release = resolve;
   });
-  const h = harness({ driver: "acp", agentId: "gemini", agentSessionId: null }, Promise.resolve(), closeGate);
+  const h = harness({ driver: "acp", agentId: "qwen-code", agentSessionId: null }, Promise.resolve(), closeGate);
   try {
-    const spec = { ...launchSpec(h.root), driver: "acp" as const, agentId: "gemini", command: "gemini" };
+    const spec = { ...launchSpec(h.root), driver: "acp" as const, agentId: "qwen-code", command: "qwen" };
     await h.manager.start(spec);
     h.manager.stop("resume-session");
     h.manager.prompt("resume-session", "must wait for close");
@@ -6432,9 +6432,9 @@ test("ACP delete fences prompt and restart through close and removes the row", a
   const closeGate = new Promise<void>((resolve) => {
     release = resolve;
   });
-  const h = harness({ driver: "acp", agentId: "gemini", agentSessionId: null }, Promise.resolve(), closeGate);
+  const h = harness({ driver: "acp", agentId: "qwen-code", agentSessionId: null }, Promise.resolve(), closeGate);
   try {
-    const spec = { ...launchSpec(h.root), driver: "acp" as const, agentId: "gemini", command: "gemini" };
+    const spec = { ...launchSpec(h.root), driver: "acp" as const, agentId: "qwen-code", command: "qwen" };
     await h.manager.start(spec);
     const deletion = h.manager.delete("resume-session");
     h.manager.prompt("resume-session", "must not relaunch during delete");
@@ -6597,9 +6597,9 @@ test("ACP restart re-checks deletion after both awaited an earlier provider clos
   const closeGate = new Promise<void>((resolve) => {
     release = resolve;
   });
-  const h = harness({ driver: "acp", agentId: "gemini", agentSessionId: null }, Promise.resolve(), closeGate);
+  const h = harness({ driver: "acp", agentId: "qwen-code", agentSessionId: null }, Promise.resolve(), closeGate);
   try {
-    const spec = { ...launchSpec(h.root), driver: "acp" as const, agentId: "gemini", command: "gemini" };
+    const spec = { ...launchSpec(h.root), driver: "acp" as const, agentId: "qwen-code", command: "qwen" };
     await h.manager.start(spec);
     h.manager.stop("resume-session");
     const restart = h.manager.start(spec); // registers its close continuation before delete
@@ -7998,8 +7998,8 @@ test("an Agent Questions save that lands while a launch is being prepared reache
 test("an Agent Questions save that lands while Restart waits for the old provider reaches the replacement (#5197)", async () => {
   let releaseClose!: () => void;
   const closeGate = new Promise<void>((resolve) => { releaseClose = resolve; });
-  const h = harness({ driver: "acp", agentId: "gemini", agentSessionId: null, agentQuestions: "structured" }, Promise.resolve(), closeGate);
-  const spec = { ...launchSpec(h.root), driver: "acp" as const, agentId: "gemini", command: "gemini" };
+  const h = harness({ driver: "acp", agentId: "qwen-code", agentSessionId: null, agentQuestions: "structured" }, Promise.resolve(), closeGate);
+  const spec = { ...launchSpec(h.root), driver: "acp" as const, agentId: "qwen-code", command: "qwen" };
   try {
     assert.equal(await h.manager.start({ ...spec, agentQuestions: "structured" }), true);
     assert.match(h.launches[0]!.options.artifactGuidance ?? "", /Agent Questions: Structured Questions\./);

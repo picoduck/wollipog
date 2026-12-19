@@ -307,7 +307,7 @@ test("capacity blockers identify the exact weighted, provider, target, and runne
     assert.equal(gate.blocker({ sessionId: "provider-waiter", agentId: "claude", weight: 1, agentLimit: 1 })?.kind,
       "agent_quota");
     assert.equal(gate.acquire({ sessionId: "global-holder", agentId: "codex", weight: 2 }), true);
-    assert.equal(gate.blocker({ sessionId: "global-waiter", agentId: "gemini", weight: 1 })?.kind,
+    assert.equal(gate.blocker({ sessionId: "global-waiter", agentId: "qwen-code", weight: 1 })?.kind,
       "runner_capacity");
     gate.releaseAll();
   } finally {
@@ -353,7 +353,7 @@ test("one capacity observation scans each lease root once across a large waiter 
       sessionId: "target-holder", agentId: "codex", weight: 1, targetId: "cloud-a", targetLimit: 1,
     }), true);
     assert.equal(gate.acquire({
-      sessionId: "exclusive-holder", agentId: "gemini", weight: 1, exclusiveGroup: "seatbelt:gemini",
+      sessionId: "exclusive-holder", agentId: "qwen-code", weight: 1, exclusiveGroup: "seatbelt:qwen-code",
     }), true);
     assert.equal(sibling.acquire({ sessionId: "weighted-sibling", agentId: "heavy", weight: 253 }), true);
     // Count deterministic filesystem-root inspections rather than asserting a timing threshold.
@@ -374,7 +374,7 @@ test("one capacity observation scans each lease root once across a large waiter 
         sessionId: `target-${index}`, agentId: "codex", weight: 1, targetId: "cloud-a", targetLimit: 1,
       }, observation)?.kind, "target_quota");
       assert.equal(gate.blocker({
-        sessionId: `exclusive-${index}`, agentId: "gemini", weight: 1, exclusiveGroup: "seatbelt:gemini",
+        sessionId: `exclusive-${index}`, agentId: "qwen-code", weight: 1, exclusiveGroup: "seatbelt:qwen-code",
       }, observation)?.kind, "exclusive_group");
       assert.equal(gate.blocker({
         sessionId: `global-${index}`, agentId: "other", weight: 1,

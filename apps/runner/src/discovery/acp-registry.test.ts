@@ -21,12 +21,12 @@ const index = {
   version: "1.0.0",
   agents: [
     {
-      id: "gemini",
-      name: "Gemini CLI",
+      id: "qwen-code",
+      name: "Qwen Code",
       version: "0.50.0",
-      description: "Google's official CLI for Gemini",
-      repository: "https://github.com/google-gemini/gemini-cli",
-      distribution: { npx: { package: "@google/gemini-cli@0.50.0", args: ["--acp"] } },
+      description: "Alibaba's open-source coding agent",
+      repository: "https://github.com/QwenLM/qwen-code",
+      distribution: { npx: { package: "@qwen-code/qwen-code@0.50.0", args: ["--acp"] } },
     },
     {
       id: "opencode",
@@ -62,25 +62,39 @@ const index = {
   ],
 };
 
+/** A conformance-ranked adapter (it has a runner-owned PATH binary) distributed as an exact package. */
+const installedIndex = {
+  version: "1.0.0",
+  agents: [
+    {
+      id: "opencode",
+      name: "OpenCode",
+      version: "1.17.18",
+      description: "The open source coding agent",
+      distribution: { npx: { package: "opencode-ai@1.17.18", args: ["acp"] } },
+    },
+  ],
+};
+
 test("Registry v1 parser retains bounded launch metadata but no manifest capabilities/auth claims", () => {
   const parsed = parseRegistryIndex(index);
   assert.equal(parsed.version, "1.0.0");
-  assert.deepEqual(parsed.agents.map((agent) => agent.id), ["gemini", "opencode", "cursor"]);
+  assert.deepEqual(parsed.agents.map((agent) => agent.id), ["qwen-code", "opencode", "cursor"]);
   assert.equal("capabilities" in parsed.agents[0]!, false);
   assert.equal("auth" in parsed.agents[0]!, false);
   assert.throws(() => parseRegistryIndex({ ...index, version: "2.0.0" }), /supported v1/);
 });
 
 test("priority adapters are allowlisted, platform-selected, and fail closed before install approval", async () => {
-  const agents = await registryEntriesToAgents(parseRegistryIndex(index), ["gemini", "opencode", "cursor"], {
+  const agents = await registryEntriesToAgents(parseRegistryIndex(index), ["qwen-code", "opencode", "cursor"], {
     platform: "win32",
     arch: "x64",
     resolveCommand: async () => null,
   });
-  assert.deepEqual(agents.map((agent) => agent.id), ["gemini", "opencode", "cursor"]);
+  assert.deepEqual(agents.map((agent) => agent.id), ["qwen-code", "opencode", "cursor"]);
   assert.ok(agents.every((agent) => agent.available === false));
   assert.equal(agents[0]!.registry?.distribution, "npx");
-  assert.equal(agents[0]!.registry?.installPreview, "npx --yes @google/gemini-cli@0.50.0 --acp");
+  assert.equal(agents[0]!.registry?.installPreview, "npx --yes @qwen-code/qwen-code@0.50.0 --acp");
   assert.equal(agents[1]!.registry?.distribution, "binary");
   assert.match(agents[1]!.registry!.installPreview, /opencode-windows-x64\.zip/);
   assert.equal(agents[2]!.registry?.authentication, "required-live-verification");
@@ -91,11 +105,11 @@ test("priority adapters are allowlisted, platform-selected, and fail closed befo
 
 test("an already installed priority binary uses its resolved launch and remains stdio ACP", async () => {
   const resolvedArgs = ["-e", "if (process.argv.includes('--version')) console.log('9.8.7')", "--"];
-  const [agent] = await registryEntriesToAgents(parseRegistryIndex(index), ["gemini"], {
+  const [agent] = await registryEntriesToAgents(parseRegistryIndex(installedIndex), ["opencode"], {
     authorize: async () => ({ settle: async (proofs) => { await Promise.all(proofs); } }),
     platform: process.platform,
     arch: process.arch,
-    resolveCommand: async (bin) => bin === "gemini"
+    resolveCommand: async (bin) => bin === "opencode"
       ? {
           launch: {
             command: process.execPath,
@@ -106,26 +120,26 @@ test("an already installed priority binary uses its resolved launch and remains 
       : null,
   });
   assert.equal(agent!.available, true);
-  assert.equal(agent!.bin, "gemini");
+  assert.equal(agent!.bin, "opencode");
   assert.equal(agent!.version, "9.8.7");
   assert.equal(agent!.registry?.installStatus, "installed");
   assert.equal(agent!.registry?.transport, "stdio");
-  assert.deepEqual(agent!.args, [...resolvedArgs, "--acp"]);
+  assert.deepEqual(agent!.args, [...resolvedArgs, "acp"]);
   assert.equal(agent!.args.includes("--yes"), false);
-  assert.equal(agent!.args.includes("@google/gemini-cli@0.50.0"), false);
+  assert.equal(agent!.args.includes("opencode-ai@1.17.18"), false);
 });
 
 test("installed registry version probes require HOME admission and settle their tracked tree", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "wollipog-registry-home-admission-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const marker = join(root, "executed");
-  const options = { resolveCommand: async (bin: string) => bin === "gemini" ? {
+  const options = { resolveCommand: async (bin: string) => bin === "opencode" ? {
     launch: { command: process.execPath, args: ["-e", `require('node:fs').writeFileSync(${JSON.stringify(marker)}, 'ran'); console.log('9.8.7')`, "--"] },
     via: "path" as const,
   } : null };
-  const metadata = await registryEntriesToAgents(parseRegistryIndex(index), ["gemini"], options);
-  assert.equal(metadata[0]!.version, "0.50.0", "without admission only the registry metadata is available");
-  const denied = await registryEntriesToAgents(parseRegistryIndex(index), ["gemini"], {
+  const metadata = await registryEntriesToAgents(parseRegistryIndex(installedIndex), ["opencode"], options);
+  assert.equal(metadata[0]!.version, "1.17.18", "without admission only the registry metadata is available");
+  const denied = await registryEntriesToAgents(parseRegistryIndex(installedIndex), ["opencode"], {
     ...options, authorize: async () => { throw new Error("PRIVATE_REFUSAL"); },
   });
   assert.equal(denied[0]!.available, false);
@@ -133,7 +147,7 @@ test("installed registry version probes require HOME admission and settle their 
   assert.doesNotMatch(denied[0]!.unavailableReason!, /PRIVATE_REFUSAL/u);
   await assert.rejects(readFile(marker), { code: "ENOENT" });
   let admitted = false, settled = false;
-  const allowed = await registryEntriesToAgents(parseRegistryIndex(index), ["gemini"], {
+  const allowed = await registryEntriesToAgents(parseRegistryIndex(installedIndex), ["opencode"], {
     ...options, authorize: async (agent, env) => {
       assert.equal(agent.driver, "acp"); assert.deepEqual(env, {}); admitted = true;
       return { settle: async (proofs) => {
@@ -194,7 +208,7 @@ test("validated registry cache is reused when a forced refresh is offline", asyn
   try {
     const first = await discoverRegistryAgents({
       dataDir,
-      allowedAgentIds: ["gemini"],
+      allowedAgentIds: ["qwen-code"],
       fetchImpl: online,
       resolveCommand: async () => null,
     });
@@ -202,12 +216,12 @@ test("validated registry cache is reused when a forced refresh is offline", asyn
     const offline: typeof fetch = async () => { throw new Error("offline"); };
     const second = await discoverRegistryAgents({
       dataDir,
-      allowedAgentIds: ["gemini"],
+      allowedAgentIds: ["qwen-code"],
       fetchImpl: offline,
       resolveCommand: async () => null,
       refresh: true,
     });
-    assert.equal(second[0]!.id, "gemini");
+    assert.equal(second[0]!.id, "qwen-code");
     assert.equal(calls, 1);
   } finally {
     await rm(dataDir, { recursive: true, force: true });
@@ -220,7 +234,7 @@ test("an exact package launch requires explicit approval, is fingerprint-bound, 
   const online: typeof fetch = async () => registryResponse(JSON.stringify(currentIndex));
   const base = {
     dataDir,
-    allowedAgentIds: ["gemini"],
+    allowedAgentIds: ["qwen-code"],
     fetchImpl: online,
     resolveCommand: async (bin: string) => bin === "npx"
       ? { launch: { command: "npx", args: [] }, via: "path" as const }
@@ -231,7 +245,7 @@ test("an exact package launch requires explicit approval, is fingerprint-bound, 
   try {
     await updateRegistryApproval({
       ...base,
-      agentId: "gemini",
+      agentId: "qwen-code",
       schemaVersion: "1.0.0",
       adapterVersion: "0.50.0",
       action: "approve",
@@ -240,7 +254,7 @@ test("an exact package launch requires explicit approval, is fingerprint-bound, 
     assert.equal(approved!.available, true);
     assert.equal(approved!.registry?.installStatus, "approved");
     assert.equal(approved!.command, "npx");
-    assert.deepEqual(approved!.args, ["--yes", "@google/gemini-cli@0.50.0", "--acp"]);
+    assert.deepEqual(approved!.args, ["--yes", "@qwen-code/qwen-code@0.50.0", "--acp"]);
 
     const [runnerMissing] = await discoverRegistryAgents({
       ...base,
@@ -258,7 +272,7 @@ test("an exact package launch requires explicit approval, is fingerprint-bound, 
 
     await updateRegistryApproval({
       ...base,
-      agentId: "gemini",
+      agentId: "qwen-code",
       schemaVersion: "1.0.0",
       adapterVersion: "0.50.0",
       action: "revoke",
@@ -288,8 +302,8 @@ test("binary and unpinned package distributions remain manual-only", async () =>
     }), /integrity digest.*manual-only/);
     await assert.rejects(() => updateRegistryApproval({
       dataDir,
-      allowedAgentIds: ["gemini"],
-      agentId: "gemini",
+      allowedAgentIds: ["qwen-code"],
+      agentId: "qwen-code",
       schemaVersion: "1.0.0",
       adapterVersion: "0.50.0",
       action: "approve",
@@ -314,7 +328,7 @@ test("concurrent approvals serialize without losing another agent's authorizatio
   const fetchImpl: typeof fetch = async () => registryResponse(JSON.stringify(catalog));
   const base = {
     dataDir,
-    allowedAgentIds: ["gemini", "other-agent"],
+    allowedAgentIds: ["qwen-code", "other-agent"],
     fetchImpl,
     resolveCommand: async (bin: string) => bin === "npx"
       ? { launch: { command: "npx", args: [] }, via: "path" as const }
@@ -322,12 +336,12 @@ test("concurrent approvals serialize without losing another agent's authorizatio
   };
   try {
     await Promise.all([
-      updateRegistryApproval({ ...base, agentId: "gemini", schemaVersion: "1.0.0", adapterVersion: "0.50.0", action: "approve" }),
+      updateRegistryApproval({ ...base, agentId: "qwen-code", schemaVersion: "1.0.0", adapterVersion: "0.50.0", action: "approve" }),
       updateRegistryApproval({ ...base, agentId: "other-agent", schemaVersion: "1.0.0", adapterVersion: "1.2.3", action: "approve" }),
     ]);
     const agents = await discoverRegistryAgents(base);
     assert.deepEqual(agents.map((agent) => [agent.id, agent.registry?.installStatus]), [
-      ["gemini", "approved"],
+      ["qwen-code", "approved"],
       ["other-agent", "approved"],
     ]);
   } finally {
@@ -341,14 +355,14 @@ test("registry fetch rejects off-origin redirects and stops an undeclared oversi
   try {
     await assert.rejects(() => discoverRegistryAgents({
       dataDir: firstDir,
-      allowedAgentIds: ["gemini"],
+      allowedAgentIds: ["qwen-code"],
       fetchImpl: async () => registryResponse(JSON.stringify(index), {}, "https://evil.example/registry.json"),
       resolveCommand: async () => null,
     }), /outside the trusted CDN origin/);
     const oversized = "x".repeat(2 * 1024 * 1024 + 1);
     await assert.rejects(() => discoverRegistryAgents({
       dataDir: secondDir,
-      allowedAgentIds: ["gemini"],
+      allowedAgentIds: ["qwen-code"],
       fetchImpl: async () => registryResponse(oversized),
       resolveCommand: async () => null,
     }), /too large/);

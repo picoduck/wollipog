@@ -180,13 +180,13 @@ test("Sign Out of Agent names the agent and the machine", async () => {
   const { request } = await confirmationFor({
     status: "idle",
     driver: "acp",
-    agentName: "Gemini CLI",
-    agentId: "gemini",
+    agentName: "Qwen Code",
+    agentId: "qwen-code",
   }, "Sign Out of Agent…");
   assert.equal(request.title, "Sign Out");
   assert.equal(request.confirmLabel, "Sign Out");
   assert.equal(request.message,
-    "Gemini CLI signs out on Studio Mac, and new sessions with it will ask you to sign in again. "
+    "Qwen Code signs out on Studio Mac, and new sessions with it will ask you to sign in again. "
     + "Saved credentials stay on that machine.");
   assert.doesNotMatch(request.message, /runner host/);
 });

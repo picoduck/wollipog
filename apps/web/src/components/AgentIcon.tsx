@@ -12,7 +12,7 @@ export type AgentProviderHint =
 
 /** Which vendor drives a session or setting — by explicit provider or driver first, then the
  * agent name as a fallback (for the generic ACP driver, where the name carries the provider, e.g.
- * "Claude Code", "Gemini", or "Google Antigravity"). */
+ * "Claude Code" or "Google Antigravity"). */
 export function agentProvider(
   driver?: AgentDriverKind | null,
   agentName?: string | null,

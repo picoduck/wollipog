@@ -43,7 +43,7 @@ const runner: RunnerView = {
     agent("claude", "Claude", "claude-code"),
     agent("codex-review", "Codex Review", "codex"),
     agent("pi", "Pi Agent", "pi"),
-    agent("gemini", "Gemini", "acp"),
+    agent("qwen-code", "Qwen Code", "acp"),
   ],
   workspaces: [], connectedAt: 1, lastSeen: 1, protocolVersion: PROTOCOL_VERSION,
 };

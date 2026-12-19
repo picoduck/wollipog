@@ -108,7 +108,7 @@ test("By Agent and By Machine show the names the store knows, never an agent / m
   const breakdown = page.getByRole("tablist", { name: "Breakdown" });
   const names = page.locator(".usage-tables-section .usage-table tbody th");
   await breakdown.getByRole("tab", { name: "By Agent" }).click();
-  await expect(names).toHaveText(["Claude Code", "Codex App Server", "Gemini CLI"]);
+  await expect(names).toHaveText(["Claude Code", "Codex App Server", "Qwen Code"]);
   await expect(page.locator(".usage-tables-section .usage-table tbody")).not.toContainText(" / ");
   await breakdown.getByRole("tab", { name: "By Machine" }).click();
   await expect(names).toHaveText(["Build Box", "Studio Mac"]);
@@ -310,7 +310,7 @@ test("at 834px the time table folds its trailing column under the date and keeps
     // DejaVu on CI is wider than this host's face: a header needs room to spare, not just to fit.
     spare: cell.clientWidth - cell.scrollWidth,
   })));
-  expect(headers.map((header) => header.text)).toEqual(["Claude Code", "Codex", "Gemini CLI"]);
+  expect(headers.map((header) => header.text)).toEqual(["Claude Code", "Codex", "Qwen Code"]);
   for (const header of headers) expect(header.spare, header.text ?? "").toBeGreaterThanOrEqual(0);
   const widths = await table.locator("thead th.cell-extra").evaluateAll((cells) => cells.map((cell) => {
     const range = document.createRange();

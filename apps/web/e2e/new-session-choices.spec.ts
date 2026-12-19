@@ -901,12 +901,12 @@ test.describe("an ACP agent (#1360)", () => {
   for (const viewport of [{ width: 1440, height: 1000 }, { width: 390, height: 780 }]) {
     test(`an ACP Orchestrator's notice says the preset sets its permissions, at ${viewport.width}px`, async ({ page }) => {
       await page.setViewportSize(viewport);
-      await openDialog(page, "?acp=1&savedAgent=gemini");
+      await openDialog(page, "?acp=1&savedAgent=qwen-code");
       const agent = viewport.width > 760
         ? page.getByRole("combobox", { name: "Agent" })
         : page.getByRole("button", { name: /^Agent:/ });
-      if (viewport.width > 760) await expect(agent).toHaveValue("Gemini");
-      else await expect(agent).toHaveAccessibleName(/Agent: Gemini/);
+      if (viewport.width > 760) await expect(agent).toHaveValue("Qwen Code");
+      else await expect(agent).toHaveAccessibleName(/Agent: Qwen Code/);
       await openOptions(page);
       // An ACP agent offers its workspace's extra folders, one checkbox row each.
       const folders = page.getByRole("group", { name: "Extra Folders" });
@@ -1155,8 +1155,8 @@ test.describe("Agent's Ready and Needs Setup groups on a phone (#2953)", () => {
     const needsSetup = list.getByRole("group").nth(1);
     await expect(needsSetup).toHaveAccessibleName("Needs Setup");
     await expect(needsSetup.getByRole("option")).toHaveText([
-      /^Gemini.*Not installed on Studio Workstation\.$/,
       /^OpenCode.*Sign in before the session can start\.$/,
+      /^Qwen Code.*Not installed on Studio Workstation\.$/,
     ]);
     const rows = list.getByRole("option");
     await expect(rows.last()).toHaveText("Account Setup…");

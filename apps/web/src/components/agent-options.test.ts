@@ -28,7 +28,7 @@ test("driver presentation never exposes protocol ids", () => {
   assert.equal(agentDriverLabel(agent({ id: "exec", name: "Codex", driver: "codex" })), "Codex Non-Interactive");
   assert.equal(agentDriverLabel(agent({ id: "claude", name: "Claude", driver: "claude-code" })), "Claude Code Native");
   assert.equal(agentDriverLabel(agent({ id: "pi", name: "Pi", driver: "pi" })), "Pi RPC");
-  assert.equal(agentDriverLabel(agent({ id: "gemini", name: "Gemini", driver: "acp" })), "ACP Adapter");
+  assert.equal(agentDriverLabel(agent({ id: "qwen-code", name: "Qwen Code", driver: "acp" })), "ACP Adapter");
 });
 
 test("Pi RPC remains distinct in native and WSL choices", () => {
@@ -224,7 +224,7 @@ test("each runner diagnosis keeps its own fix in New Session's words (#2953)", (
   const claude = agent({ id: "claude", name: "Claude", driver: "claude-code", available: false });
   const codex = agent({ id: "codex", name: "Codex", driver: "codex-app-server", available: false });
   const pi = agent({ id: "pi", name: "Pi", driver: "pi", available: false, authStatus: "unknown" });
-  const acp = agent({ id: "gemini", name: "Gemini", driver: "acp", available: false });
+  const acp = agent({ id: "qwen-code", name: "Qwen Code", driver: "acp", available: false });
   const cases: Array<[AgentDefinition, string, string]> = [
     [{ ...claude, installation: { id: "i", path: "/a/claude", via: "path", selection: "other" } },
       "other_installation", "Another installation is selected in Machine Settings."],
@@ -371,12 +371,12 @@ test("session discovery can retain an ACP adapter beside its native provider", (
   assert.deepEqual(opts.map((option) => option.agent.id), ["claude-native", "claude-acp"]);
 });
 
-test("ACP agent with no native counterpart (e.g. Gemini) stays visible", () => {
+test("ACP agent with no native counterpart (e.g. Qwen Code) stays visible", () => {
   const out = labels([
     agent({ id: "claude-native", name: "Claude Code", driver: "claude-code" }),
-    agent({ id: "gemini", name: "Gemini CLI" }), // acp, google — no native driver
+    agent({ id: "qwen-code", name: "Qwen Code" }), // acp — no native driver
   ]);
-  assert.ok(out.includes("Gemini CLI"));
+  assert.ok(out.includes("Qwen Code"));
 });
 
 test("agentMeta describes where it runs, version, and auth", () => {
@@ -403,7 +403,7 @@ test("agentMeta names the login fix for signed-out Codex instead of a generic un
   assert.doesNotMatch(meta, /Interactive target unavailable/);
   assert.doesNotMatch(meta, /interactive target ready/);
   // A signed-out non-codex ACP agent keeps the generic note.
-  assert.match(agentMeta(agent({ id: "g", name: "Gemini", driver: "acp", authStatus: "unauthenticated" })), /not signed in/);
+  assert.match(agentMeta(agent({ id: "g", name: "Qwen Code", driver: "acp", authStatus: "unauthenticated" })), /not signed in/);
   // A WSL row's auth lives inside the distro, so the fix must point there, not at the host.
   const wsl = agentMeta(agent({
     id: "codex-wsl-Ubuntu",
@@ -419,18 +419,18 @@ test("agentMeta names the login fix for signed-out Codex instead of a generic un
 
 test("agentMeta exposes Registry transport, adapter version, and approval state", () => {
   const meta = agentMeta(agent({
-    id: "gemini",
-    name: "Gemini CLI",
+    id: "qwen-code",
+    name: "Qwen Code",
     driver: "acp",
     available: false,
     registry: {
-      id: "gemini",
+      id: "qwen-code",
       schemaVersion: "1.0.0",
       adapterVersion: "0.50.0",
-      description: "Google's official CLI for Gemini",
+      description: "Alibaba's open-source coding agent",
       transport: "stdio",
       distribution: "npx",
-      installPreview: "npx --yes @google/gemini-cli@0.50.0 --acp",
+      installPreview: "npx --yes @qwen-code/qwen-code@0.50.0 --acp",
       installStatus: "approval-required",
       authentication: "required-live-verification",
     },
@@ -504,5 +504,5 @@ test("persisted session labels audit the actual Codex driver", () => {
   assert.equal(sessionAgentLabel("Codex", "codex-app-server"), "Codex App Server");
   assert.equal(sessionAgentLabel("Codex", "codex"), "Codex — Non-Interactive (codex exec)");
   assert.equal(sessionAgentLabel("Claude Code", "claude-code"), "Claude Code");
-  assert.equal(sessionAgentLabel(null, "acp", "gemini"), "gemini");
+  assert.equal(sessionAgentLabel(null, "acp", "qwen-code"), "qwen-code");
 });

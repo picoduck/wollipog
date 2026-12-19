@@ -1541,7 +1541,7 @@ const runner: RunnerView = {
     context: { kind: "native" },
     available: true,
     ...(ACP_LOGOUT ? {
-      name: "Gemini CLI",
+      name: "Qwen Code",
       driver: "acp" as const,
       acp: { logout: true, loadSession: true, sessionList: false, sessionDelete: false, sessionResume: false, sessionClose: false },
     } : {}),
@@ -2244,7 +2244,7 @@ const noticeOlderCopy = noticesMode && FIXTURE_QUERY.get("olderCopy") === "1";
 /** `&deployment=1` (#1981): the Studio also has six ACP agents that can't receive managed skills,
  * container and cloud targets, and `deploy-bot`'s error is a long one. */
 const deploymentExtras = noticesMode && FIXTURE_QUERY.has("deployment");
-/** `&deployment=1&directRules=1` (#2287): `collect` also has a direct rule for the Studio's Gemini,
+/** `&deployment=1&directRules=1` (#2287): `collect` also has a direct rule for the Studio's Qwen Code,
  * which can't receive managed skills, and a Manual Only rule for Codex on the Travel Laptop. */
 const noticeDirectRules = deploymentExtras && FIXTURE_QUERY.has("directRules");
 const noticeAgent = (id: string, name: string, driver: "claude-code" | "codex" | "pi" | "acp") => ({
@@ -2259,7 +2259,8 @@ const noticeTarget = (id: string, name: string, adapter: "host" | "container" | 
 const noticeStudio: RunnerView = {
   ...runner, runnerId: "runner-studio", hostname: "studio", displayName: "Studio Workstation", workspaces: [],
   agents: [noticeAgent("claude", "Claude Code", "claude-code"), noticeAgent("codex", "Codex", "codex"), noticeAgent("pi", "Pi", "pi"),
-    ...(deploymentExtras ? ["Gemini", "Goose", "Amp", "Cursor", "Aider", "Kiro"].map((name) => noticeAgent(name.toLowerCase(), name, "acp")) : [])],
+    ...(deploymentExtras ? [noticeAgent("qwen-code", "Qwen Code", "acp"),
+      ...["Goose", "Amp", "Cursor", "Aider", "Kiro"].map((name) => noticeAgent(name.toLowerCase(), name, "acp"))] : [])],
   ...(deploymentExtras ? { executionTargets: [noticeTarget("studio-host", "Runner Host", "host"),
     noticeTarget("studio-container", "Offline Container", "container"), noticeTarget("studio-cloud", "Cloud Sandbox", "cloud")] } : {}),
 };
@@ -2294,7 +2295,7 @@ const noticeRules: NoticeRule[] = [
   { id: "rule-fetch", skillId: "skill-n3", scopeKind: "instance", agentSelector: { kind: "all" }, enabled: true, invocation: "agent", updatedAt: 1 },
   { id: "rule-deploy", skillId: "skill-n6", scopeKind: "runner", runnerId: "runner-studio", agentSelector: { kind: "driver", driver: "codex" }, enabled: true, invocation: "agent", updatedAt: 1 },
   ...(noticeDirectRules ? [
-    { id: "rule-collect-gemini", skillId: "skill-n1", scopeKind: "runner" as const, runnerId: "runner-studio", agentSelector: { kind: "agent", agentId: "gemini" },
+    { id: "rule-collect-qwen-code", skillId: "skill-n1", scopeKind: "runner" as const, runnerId: "runner-studio", agentSelector: { kind: "agent", agentId: "qwen-code" },
       enabled: true, invocation: "agent" as const, updatedAt: 1 },
     { id: "rule-collect-laptop", skillId: "skill-n1", scopeKind: "runner" as const, runnerId: "runner-laptop", agentSelector: { kind: "driver", driver: "codex" },
       enabled: true, invocation: "manual" as const, updatedAt: 1 },

@@ -44,7 +44,7 @@ const AGENTS: readonly SearchableComboboxOption<string>[] = [
   { value: "codex", label: "Codex", group: "Ready" },
   { value: "payments", label: "Payments Agent", description: "Remote", group: "Ready" },
   { value: "pi", label: "Pi", group: "Needs Setup", disabled: true, disabledReason: "Sign In Required" },
-  { value: "gemini", label: "Gemini", group: "Needs Setup", disabled: true, disabledReason: "Not Installed" },
+  { value: "qwen-code", label: "Qwen Code", group: "Needs Setup", disabled: true, disabledReason: "Not Installed" },
 ];
 
 function press(element: Element, key: string, init: KeyboardEventInit = {}) {

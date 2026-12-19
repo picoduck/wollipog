@@ -288,13 +288,13 @@ test("each agent has one status, and anything more specific is its reason", () =
 });
 
 test("agents that can't receive managed skills are counted apart, with why", () => {
-  const acp = { id: "gemini", name: "Gemini", driver: "acp" } as AgentDefinition;
+  const acp = { id: "qwen-code", name: "Qwen Code", driver: "acp" } as AgentDefinition;
   const wsl = { ...codex, id: "wsl", name: "WSL Codex", context: { kind: "wsl" as const, distro: "Ubuntu" } };
   const machine = { ...laptop, agents: [claude, acp, wsl] };
   const deployment = skillMachineDeployment(machine, "review", linkedTo([["claude", "linked"]], [["claude", "agent"]]));
   assert.deepEqual(deployment.rows.map((row) => row.agent.id), ["claude"]);
   assert.deepEqual(deployment.ineligible.map((row) => [row.agent.id, row.status, row.reason]), [
-    ["gemini", null, "This agent type can't load managed skills."],
+    ["qwen-code", null, "This agent type can't load managed skills."],
     ["wsl", null, "Its execution context can't load managed skills."],
   ]);
   assert.deepEqual([deployment.linked, deployment.total], [1, 1]);
@@ -359,7 +359,7 @@ test("an agent with several provider accounts is Linked only once every account 
 });
 
 test("a rule's unreachable agents: the ones it names that can't receive skills, and Manual Only's skipped agents, where it wins", () => {
-  const acp = { id: "gemini", name: "Gemini", driver: "acp" } as AgentDefinition;
+  const acp = { id: "qwen-code", name: "Qwen Code", driver: "acp" } as AgentDefinition;
   const withAcp = { ...studio, agents: [claude, codex, acp] } as RunnerView;
   const names = (result: ReturnType<typeof skillRuleUnreachableAgents>) => ({
     ineligible: result.ineligible.map((entry) => `${entry.agent.id}@${entry.runnerId}`),
@@ -371,7 +371,7 @@ test("a rule's unreachable agents: the ones it names that can't receive skills, 
     { ineligible: [], manualOnly: ["codex@studio", "codex@laptop"] });
   // A rule that names an agent deployment can't reach says so, whatever its invocation.
   const named = rule("named", { groupId: "g", invocation: "agent", agentSelector: { kind: "driver", driver: "acp" } });
-  assert.deepEqual(names(skillRuleUnreachableAgents(named, [named], [withAcp])), { ineligible: ["gemini@studio"], manualOnly: [] });
+  assert.deepEqual(names(skillRuleUnreachableAgents(named, [named], [withAcp])), { ineligible: ["qwen-code@studio"], manualOnly: [] });
   // Only the machines it covers, and only agents it wins: the skill's own Codex rule decides Codex.
   const studioOnly = rule("studio-only", { groupId: "g", scopeKind: "runner", runnerId: "studio" });
   const ownCodex = rule("own-codex", { scopeKind: "runner", runnerId: "studio", invocation: "agent", agentSelector: { kind: "agent", agentId: "codex" } });

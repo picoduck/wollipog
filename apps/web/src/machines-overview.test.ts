@@ -72,7 +72,7 @@ const FIXTURE_RUNNERS: RunnerView[] = [
   runner("bootstrapping-outdated", { protocolVersion: PROTOCOL_VERSION - 1 }),
   runner("deploying-busy", { status: "offline" }),
   runner("too-old-agent", { agents: [agent({ claudeCode: { status: "unsupported" } as AgentDefinition["claudeCode"] })] }),
-  runner("approval", { agents: [agent({ name: "Gemini CLI", registry: { installStatus: "approval-required" } as AgentDefinition["registry"] })] }),
+  runner("approval", { agents: [agent({ name: "Qwen Code", registry: { installStatus: "approval-required" } as AgentDefinition["registry"] })] }),
   runner("sign-in", { providerAccounts: [{ id: "work", label: "Work", provider: "claude", authStatus: "unauthenticated" }] }),
   runner("unknown-protocol", { protocolVersion: null }),
   runner("ssh-online"),
@@ -130,7 +130,7 @@ test("each row's reason is one sentence about its top state", () => {
   assert.equal(reason("busy-offline"), "Last seen 4m ago with 1 active session. Repair its connection to run agents there again.");
   assert.equal(reason("outdated"), "Its runner is out of date.");
   assert.equal(reason("too-old-agent"), "Codex is out of date.");
-  assert.equal(reason("approval"), "Gemini CLI from the ACP Registry is waiting for you to approve its launch.");
+  assert.equal(reason("approval"), "Qwen Code from the ACP Registry is waiting for you to approve its launch.");
   assert.equal(reason("sign-in"), "1 account needs to sign in again.");
   assert.equal(reason("ssh-unreachable"), "Wollipog couldn't reach it over SSH. Reconnect to try again.");
   assert.equal(reason("ssh-failed"), "Its SSH connection failed. Reconnect to try again.");

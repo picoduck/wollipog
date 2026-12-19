@@ -69,7 +69,7 @@ test("Antigravity Full Permissions Mode is saved and reports machine compatibili
   const dbPath = join(path, "control-plane.sqlite");
   let db = ControlPlaneDb.open(dbPath);
   try {
-    const metadata = runner("runner-a", ["gemini"], ["auto", "antigravity-full-permissions"]);
+    const metadata = runner("runner-a", ["qwen-code"], ["auto", "antigravity-full-permissions"]);
     metadata.agents[0] = { ...metadata.agents[0]!, id: "google-antigravity", name: "Google Antigravity", driver: "acp" };
     db.registerRunner(metadata, 1, PROTOCOL_VERSION);
     const settings = new AgentHarnessDefaultsSettings(db);

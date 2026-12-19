@@ -109,13 +109,13 @@ test("hovering a column replaces the resting line and recedes the others", async
 
 test("one ACP agent names the series in the driver list, readout and table", async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 1000 });
-  // The fixture's fleet advertises one ACP agent, Gemini CLI, which owns all the ACP usage.
+  // The fixture's fleet advertises one ACP agent, Qwen Code, which owns all the ACP usage.
   await page.goto("/usage-view-e2e.html");
   const names = page.getByRole("list", { name: "By Driver" }).locator(".usage-driver-name");
-  await expect(names).toHaveText(["Claude Code", "Codex", "Gemini CLI"]);
+  await expect(names).toHaveText(["Claude Code", "Codex", "Qwen Code"]);
   await page.locator(".usage-chart-hit").nth(17).hover();
-  await expect(page.locator(".usage-chart-readout")).toContainText("Gemini CLI");
-  await expect(page.locator(".usage-tables-section thead")).toContainText("Gemini CLI");
+  await expect(page.locator(".usage-chart-readout")).toContainText("Qwen Code");
+  await expect(page.locator(".usage-tables-section thead")).toContainText("Qwen Code");
   await expect(page.locator(".usage-overview")).not.toContainText(/\bACP\b|Other Agents/);
   // With no fleet to name it, the series never claims an agent, and still never says ACP.
   await page.goto("/usage-view-e2e.html?anonymous=1");

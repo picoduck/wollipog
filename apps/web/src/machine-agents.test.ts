@@ -29,17 +29,17 @@ const signedOutCodex = agent({
   codexAppServer: { status: "supported", appServerAvailable: true },
 });
 const registry = (installStatus: NonNullable<AgentDefinition["registry"]>["installStatus"]): AgentDefinition["registry"] => ({
-  id: "gemini", schemaVersion: "1", adapterVersion: "1.2.0", description: "Google's coding agent", transport: "stdio",
-  distribution: "npx", installPreview: "npx @google/gemini-cli@1.2.0 --acp", installStatus,
+  id: "qwen-code", schemaVersion: "1", adapterVersion: "1.2.0", description: "Alibaba's open-source coding agent", transport: "stdio",
+  distribution: "npx", installPreview: "npx @qwen-code/qwen-code@1.2.0 --acp", installStatus,
   authentication: "required-live-verification",
 } as NonNullable<AgentDefinition["registry"]>);
-const waitingGemini = agent({ id: "gemini", name: "Gemini CLI", driver: "acp", source: "registry", available: false, registry: registry("approval-required") });
+const waitingQwen = agent({ id: "qwen-code", name: "Qwen Code", driver: "acp", source: "registry", available: false, registry: registry("approval-required") });
 const readyClaude = agent({ id: "claude-ready", name: "Claude Code", driver: "claude-code", version: "2.1.4", authStatus: "authenticated", claudeCode: claude() });
 
 test("agentStatus names one status per agent, the most limiting first", () => {
   assert.equal(agentStatus(missingClaude), "not_installed");
   assert.equal(agentStatus(signedOutCodex), "sign_in_required");
-  assert.equal(agentStatus(waitingGemini), "approval_required");
+  assert.equal(agentStatus(waitingQwen), "approval_required");
   assert.equal(agentStatus(readyClaude), "ready");
   // A missing CLI is Not Installed whatever else it reports, never Unavailable.
   assert.equal(agentStatus({ ...missingClaude, authStatus: "unauthenticated" }), "not_installed");
@@ -123,7 +123,7 @@ test("Agent Details leads with what is wrong and its fix", () => {
   const signIn = agentNotice(signedOutCodex, { ...context, name: "Codex App Server" })!;
   assert.equal(signIn.tone, "warning");
   assert.equal(signIn.command, "codex login");
-  assert.equal(agentNotice(waitingGemini, { ...context, name: "Gemini CLI" })!.action, "approve_launch");
+  assert.equal(agentNotice(waitingQwen, { ...context, name: "Qwen Code" })!.action, "approve_launch");
   const broken = agent({ available: false, unavailableReason: "It exited at once.", installation: { id: "i", path: "/bin/x", via: "path", selection: "selected" } });
   const unavailable = agentNotice(broken, context)!;
   assert.equal(unavailable.tone, "danger");

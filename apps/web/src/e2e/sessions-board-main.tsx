@@ -295,8 +295,8 @@ if (filtersScenario) {
     { id: "claude", name: "Claude Code", command: "claude", args: [], env: {}, driver: "claude-code", available: true },
     { id: "research", name: "Research Agent With Extended Repository Context and Staging Credentials",
       command: "research", args: [], env: {}, driver: "acp", available: true },
-    { id: "gemini", name: "Gemini CLI", command: "gemini", args: [], env: {}, driver: "acp", available: false,
-      unavailableReason: "Gemini CLI is not installed on this machine." },
+    { id: "qwen-code", name: "Qwen Code", command: "qwen", args: [], env: {}, driver: "acp", available: false,
+      unavailableReason: "Qwen Code is not installed on this machine." },
   ];
   secondRunner.displayName = "Build Server 02";
   secondRunner.agents = [

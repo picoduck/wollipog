@@ -38,8 +38,8 @@ test("negotiation projects stable capabilities and retains bounded agent diagnos
   const got = negotiateAcpInitialize({
     protocolVersion: 1,
     agentInfo: {
-      name: "  gemini-cli\nagent  ",
-      title: "Gemini ACP",
+      name: "  qwen-code\nagent  ",
+      title: "Qwen Code ACP",
       version: "1.2.3",
       secretVendorMetadata: "must not survive",
     },
@@ -59,8 +59,8 @@ test("negotiation projects stable capabilities and retains bounded agent diagnos
   });
 
   assert.deepEqual(got.agentInfo, {
-    name: "gemini-cli agent",
-    title: "Gemini ACP",
+    name: "qwen-code agent",
+    title: "Qwen Code ACP",
     version: "1.2.3",
   });
   assert.deepEqual(got.authMethods, []);
@@ -84,6 +84,22 @@ test("negotiation projects stable capabilities and retains bounded agent diagnos
   });
   assert.deepEqual(got.experimentalAdvertised, []);
   assert.equal("secretVendorMetadata" in (got.agentInfo as unknown as Record<string, unknown>), false);
+});
+
+test("negotiation degrades omitted stable capabilities to unsupported", () => {
+  const got = negotiateAcpInitialize({
+    protocolVersion: 1,
+    agentInfo: { name: "minimal-agent", version: "0.1.0" },
+    agentCapabilities: { loadSession: true, promptCapabilities: { image: true, audio: true } },
+  });
+  assert.equal(got.stable.loadSession, true);
+  assert.equal(got.stable.promptImage, true);
+  assert.equal(got.stable.promptAudio, true);
+  assert.equal(got.stable.sessionList, false);
+  assert.equal(got.stable.sessionResume, false);
+  assert.equal(got.stable.sessionClose, false);
+  assert.equal(got.stable.logout, false);
+  assert.deepEqual(got.experimentalAdvertised, []);
 });
 
 test("authentication negotiation retains only bounded stable agent-managed methods", () => {

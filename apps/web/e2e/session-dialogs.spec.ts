@@ -177,7 +177,7 @@ test("Retry Stop opens with its primary, not a danger button, focused", async ({
 test("Stop, Delete and Sign Out name the session, or the agent and machine, without mechanisms", async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
   await openAlpha(page, "&acpLogout=1");
-  await patchAlpha(page, { driver: "acp", agentName: "Gemini CLI", title: LONG_TITLE });
+  await patchAlpha(page, { driver: "acp", agentName: "Qwen Code", title: LONG_TITLE });
   const bodies: Record<string, string> = {};
 
   await chooseMoreAction(page, "Sign Out of Agent…");
@@ -196,7 +196,7 @@ test("Stop, Delete and Sign Out name the session, or the agent and machine, with
   await page.keyboard.press("Escape");
 
   expect(bodies).toEqual({
-    signOut: "Gemini CLI signs out on Studio Mac, and new sessions with it will ask you to sign in again. "
+    signOut: "Qwen Code signs out on Studio Mac, and new sessions with it will ask you to sign in again. "
       + "Saved credentials stay on that machine.",
     stop: `“${FIRST_LINE}” stops now and its 1 queued message is discarded. `
       + "To interrupt only the current turn, use Stop Turn in the composer.",

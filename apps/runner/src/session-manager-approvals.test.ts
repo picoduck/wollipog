@@ -2198,7 +2198,7 @@ test("authentication requests persist as sign-in input without exposing a distin
       kind: "permission_request",
       purpose: "authentication",
       requestId: "auth_1",
-      title: "Sign in to Gemini CLI",
+      title: "Sign in to Qwen Code",
       options: [{ optionId: "auth_1_method_1", name: "Browser sign-in", kind: "allow_once" }],
     });
     const meta = store.readMeta("s_perm")!;

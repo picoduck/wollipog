@@ -389,14 +389,14 @@ for (const viewport of VIEWPORTS) test.describe(`${viewport.width}x${viewport.he
   });
 
   test(`New Session: several agents need setup, ${size}`, async ({ page }) => {
-    // Antigravity needs sign-in beside the fixture's Gemini (not installed) and OpenCode (signed out).
+    // Antigravity needs sign-in beside the fixture's Qwen Code (not installed) and OpenCode (signed out).
     // One runner advertises one Antigravity row, so its network-denied reason is not repeated here.
     await openNewSessionAgents(page, "?antigravity=signin&agentSetup=1", viewport);
     const rows = page.getByRole("group", { name: "Needs Setup" }).getByRole("option");
     await expect(rows).toHaveText([
-      /^Gemini.*Not installed on Studio Workstation\.$/,
       /^Google Antigravity.*Sign in before the session can start\.$/,
       /^OpenCode.*Sign in before the session can start\.$/,
+      /^Qwen Code.*Not installed on Studio Workstation\.$/,
     ]);
     await rows.last().scrollIntoViewIfNeeded();
     await capture(page, "new-session-needs-setup-many", size, "body");

@@ -213,7 +213,6 @@ function selectDistribution(entry: RegistryEntry, platform: NodeJS.Platform, arc
 const PRIORITY_BINARY_HINTS: Record<string, string[]> = {
   opencode: ["opencode"],
   cursor: ["cursor-agent"],
-  gemini: ["gemini"],
 };
 
 interface RegistryApproval {

@@ -12,7 +12,7 @@ mental model is:
 flowchart LR
   I["Instance<br/>Control Plane + durable state"]
   M["Machine<br/>Host represented by a Runner"]
-  A["Coding Agent<br/>Codex, Claude Code, Gemini, etc."]
+  A["Coding Agent<br/>Codex, Claude Code, Antigravity, etc."]
   W["Workspace<br/>Registered directory"]
   P["Project<br/>Logical organization"]
   L["Location<br/>Exact Machine + Workspace link"]
@@ -75,7 +75,7 @@ events back to the Control Plane.
 
 ### Coding Agent
 
-An agent target advertised by a Runner, such as Codex, Claude Code, Gemini, or an ACP-compatible
+An agent target advertised by a Runner, such as Codex, Claude Code, Google Antigravity, or an ACP-compatible
 agent. A Coding Agent includes the driver and execution context needed to launch it on that Machine.
 A Session selects one exact Coding Agent.
 

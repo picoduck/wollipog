@@ -15,7 +15,7 @@ export function agentFamily(a: AgentDefinition): string {
   if (a.driver === "claude-code") return "Claude Code";
   if (a.driver === "codex" || a.driver === "codex-app-server") return "Codex";
   if (a.driver === "pi") return "Pi";
-  return a.name; // Generic ACP agents (Gemini, OpenClaw, …) identify by their own name.
+  return a.name; // Generic ACP agents (Qwen Code, OpenClaw, …) identify by their own name.
 }
 
 /** Distinguishes entries within a family. Empty for single-variant ACP agents. */

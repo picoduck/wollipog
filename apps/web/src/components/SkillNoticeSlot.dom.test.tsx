@@ -227,12 +227,12 @@ test("a Manual Only notice names each skipped agent's own machines (#2367)", asy
   const names = new Map([["a", "Studio Workstation"], ["b", "Travel Laptop"], ["c", "Build Box"]]);
   const skip = (...pairs: Array<[string, string]>) =>
     manualOnlySkipText(pairs.map(([name, runnerId]) => ({ id: name.toLowerCase(), name, driver: "codex" as const, runnerId })), (id) => names.get(id)!);
-  assert.equal(skip(["Codex", "a"], ["Pi", "a"], ["Gemini", "a"], ["Codex", "b"]),
-    "Codex is skipped on Studio Workstation and Travel Laptop, and Pi and Gemini on Studio Workstation.");
-  assert.equal(skip(["Codex", "a"], ["Pi", "a"], ["Codex", "b"], ["Pi", "b"], ["Gemini", "b"]),
-    "Codex and Pi are skipped on Studio Workstation and Travel Laptop, and Gemini on Travel Laptop.");
-  assert.equal(skip(["Codex", "a"], ["Pi", "a"], ["Codex", "b"], ["Gemini", "c"]),
-    "Codex is skipped on Studio Workstation and Travel Laptop, Pi on Studio Workstation, and Gemini on Build Box.");
+  assert.equal(skip(["Codex", "a"], ["Pi", "a"], ["Qwen Code", "a"], ["Codex", "b"]),
+    "Codex is skipped on Studio Workstation and Travel Laptop, and Pi and Qwen Code on Studio Workstation.");
+  assert.equal(skip(["Codex", "a"], ["Pi", "a"], ["Codex", "b"], ["Pi", "b"], ["Qwen Code", "b"]),
+    "Codex and Pi are skipped on Studio Workstation and Travel Laptop, and Qwen Code on Travel Laptop.");
+  assert.equal(skip(["Codex", "a"], ["Pi", "a"], ["Codex", "b"], ["Qwen Code", "c"]),
+    "Codex is skipped on Studio Workstation and Travel Laptop, Pi on Studio Workstation, and Qwen Code on Build Box.");
   assert.equal(skip(["Pi", "b"], ["Codex", "a"], ["Codex", "b"], ["Pi", "a"]), "They're skipped on Travel Laptop and Studio Workstation.",
     "the same machines in any order the agents were found are one set, in Deployment's order");
   assert.equal(skip(["Codex", "a"], ["Codex", "b"], ["Codex", "c"]), "It's skipped on Studio Workstation, Travel Laptop and 1 more.");

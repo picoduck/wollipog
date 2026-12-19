@@ -411,14 +411,14 @@ test("New Session gets a row only for a found runtime, and only a ready setup ma
     "bwrap with network keeps sessions available; only resume is withheld");
 });
 
-test("the Antigravity row replaces its previous self, never a configured agent, and keeps Gemini CLI's identity", () => {
-  const gemini: AgentDefinition = { id: "gemini", name: "Gemini CLI", command: "gemini", args: ["--acp"], env: {}, source: "registry" };
+test("the Antigravity row replaces its previous self, never a configured agent, and keeps another agent's identity", () => {
+  const qwen: AgentDefinition = { id: "qwen-code", name: "Qwen Code", command: "qwen", args: ["--acp"], env: {}, source: "registry" };
   const row = antigravityAgentDefinition(setup({}), antigravityCredentialContext({}), PROVIDER)!;
   const stale = { ...row, available: false };
-  const merged = withAntigravityAgent([gemini, stale], row, new Set());
-  assert.deepEqual(merged.map((agent) => [agent.id, agent.available]), [["gemini", undefined], [ANTIGRAVITY_AGENT_ID, true]]);
-  assert.deepEqual(merged[0], gemini, "an existing Gemini CLI entry is untouched");
-  assert.deepEqual(withAntigravityAgent([gemini, stale], null, new Set()).map((agent) => agent.id), ["gemini"]);
+  const merged = withAntigravityAgent([qwen, stale], row, new Set());
+  assert.deepEqual(merged.map((agent) => [agent.id, agent.available]), [["qwen-code", undefined], [ANTIGRAVITY_AGENT_ID, true]]);
+  assert.deepEqual(merged[0], qwen, "an existing Qwen Code entry is untouched");
+  assert.deepEqual(withAntigravityAgent([qwen, stale], null, new Set()).map((agent) => agent.id), ["qwen-code"]);
   const configured = { ...row, name: "Operator Antigravity", command: "/usr/local/bin/agy-wrapper" };
   assert.deepEqual(withAntigravityAgent([configured], row, new Set([ANTIGRAVITY_AGENT_ID])), [configured]);
 });
@@ -1950,11 +1950,11 @@ test("a launch keeps its resolved executable only until its agent answers the ha
 });
 
 test("external session discovery and adoption never probe the setup-derived Antigravity agent", () => {
-  const gemini = { id: "gemini" };
+  const qwen = { id: "qwen-code" };
   const antigravity = { id: ANTIGRAVITY_AGENT_ID };
-  assert.deepEqual(withoutAntigravityAgent([gemini, antigravity], new Set()), [gemini]);
+  assert.deepEqual(withoutAntigravityAgent([qwen, antigravity], new Set()), [qwen]);
   assert.deepEqual(withoutAntigravityAgent([antigravity], new Set()), [], "even when it is the selected agent");
-  assert.deepEqual(withoutAntigravityAgent([gemini, antigravity], new Set([ANTIGRAVITY_AGENT_ID])), [gemini, antigravity],
+  assert.deepEqual(withoutAntigravityAgent([qwen, antigravity], new Set([ANTIGRAVITY_AGENT_ID])), [qwen, antigravity],
     "an operator-configured agent with the id keeps the existing discovery path");
 });
 

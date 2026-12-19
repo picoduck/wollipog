@@ -1378,7 +1378,7 @@ ignored.
   provider's own state directory writable (`preserveProviderHome`). The generic ACP driver has no
   state directory, so it cannot keep one. Every ACP agent except Google Antigravity, whose profile
   names `~/.gemini/antigravity-cli` (§4.3), would lose its settings and conversations there. Its
-  launch is therefore refused. This covers Claude Code (ACP), Codex (ACP), Gemini CLI, Hermes,
+  launch is therefore refused. This covers Claude Code (ACP), Codex (ACP), Hermes,
   OpenClaw and operator-configured agents. That includes an operator's own agent under
   Antigravity's id (`source: "config"`), which launches without Antigravity's profile.
 - **Where it is refused.** One rule, `managedWorktreeUnsupportedReason` in `@wollipog/protocol`,
@@ -1416,12 +1416,12 @@ Mapping remains in `acp.ts`
 `agent_thought_chunk`→`agent_thought`, `tool_call`/`tool_call_update` pass through, `plan`→`plan`,
 `diff` content → `file_edit`; `session/request_permission` → `permission_request`. `resolvePermission`
 selects the ACP option. Credential-free conformance fixtures replay the real Claude Agent 0.58.1 and
-Gemini CLI 0.50.0 initialization shapes, and a spawned mock agent covers initialize/new/prompt,
+Google Antigravity 1.5.14 initialization shapes, and a spawned mock agent covers initialize/new/prompt,
 permission resolution, streaming updates, diffs, and the complete terminal lifecycle end to end.
 
 Protocol v39 adds opt-in ACP Registry v1 discovery. The runner accepts only operator-allowlisted
 ids, validates and bounds the official index, selects the local OS/architecture distribution, and
-probes existing OpenCode, Cursor, and Gemini binaries without treating a manifest as executable
+probes existing OpenCode and Cursor binaries without treating a manifest as executable
 authorization. Uninstalled entries stay disabled and expose an install preview only. Registry
 version/transport/license metadata is safe to persist; auth and capability badges remain unknown
 until a live ACP initialize handshake establishes them.
