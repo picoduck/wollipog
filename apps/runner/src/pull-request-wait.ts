@@ -31,6 +31,8 @@ const MAX_CONTEXT_PAGES = 10;
  * Workflow identity can add one bounded list for each of the head and merge-group commits. */
 const MAX_SKIP_PROVENANCE_CHECKS = 10;
 const MAX_CACHED_SUITES = 2_000;
+/** github.com's GitHub Actions app, as returned by checkSuite.app.databaseId. */
+const ACTIONS_APP_ID = 15368;
 const MAX_LISTED_CHECKS = 30;
 const MAX_FAILED_JOBS = 20;
 const MAX_NAME = 120;
@@ -465,7 +467,7 @@ export function evaluateCommitChecks(
   requiredApps: Readonly<Record<string, readonly number[]>> = {},
   mergeStateStatus?: string | null,
   admittedSkippedRuns: ReadonlySet<number> = new Set(),
-  provenance?: ReadonlyMap<number, RunProvenance>,
+  provenance?: ReadonlyMap<number, RunProvenance | null>,
 ): { summary: CommitChecksSummary; requiredState: CheckState | "none"; complete: boolean } {
   const contexts = record(record(rollup)?.contexts);
   const rawNodes = Array.isArray(contexts?.nodes) ? contexts.nodes : [];
@@ -556,7 +558,7 @@ export function summarizeCommitChecks(
   requiredApps: Readonly<Record<string, readonly number[]>> = {},
   mergeStateStatus?: string | null,
   admittedSkippedRuns?: ReadonlySet<number>,
-  provenance?: ReadonlyMap<number, RunProvenance>,
+  provenance?: ReadonlyMap<number, RunProvenance | null>,
 ): CommitChecksSummary {
   return evaluateCommitChecks(sha, rollup, requiredNames, requiredApps, mergeStateStatus, admittedSkippedRuns, provenance).summary;
 }
@@ -578,7 +580,8 @@ interface Observation {
   rollupSha: string | null;
   /** Latest ready event, or creation for a PR with a known empty ready-event timeline. */
   admittedAfter: number | null;
-  provenance: Map<number, RunProvenance>;
+  neverDraft: boolean;
+  provenance: Map<number, RunProvenance | null>;
   admittedSkippedRuns?: ReadonlySet<number>;
   workflowRetry?: ReadonlySet<string>;
   /** The pull request's head branch, which check suites name. */
@@ -673,6 +676,7 @@ function observation(data: unknown): Observation | null {
     rollup: commit?.statusCheckRollup ?? null,
     rollupSha: typeof commit?.oid === "string" && SHA.test(commit.oid) ? commit.oid : null,
     admittedAfter,
+    neverDraft: pr.isDraft === false && Array.isArray(readyEvents) && readyEvents.length === 0 && admittedAfter !== null,
     provenance: new Map(),
     lastRemoval: lastQueueRemoval(pr.queueEvents, pr.forcePushes),
   };
@@ -689,17 +693,27 @@ async function provenanceRead(gh: GhRunner, path: string): Promise<Record<string
   }
 }
 
-/** Diagnostic only. Compare the suite's run with the current PR's admission boundary.
- * A same-second run cannot be ordered against that boundary. */
+/** A push can precede PR creation. A pull_request run can share its second.
+ * Neither exception applies across a draft-to-ready transition. */
+function runAdmission(seen: Observation, run: Record<string, unknown>): RunProvenance["admission"] {
+  if (seen.isDraft || run.conclusion === "skipped") return "not_admitted";
+  const at = timestamp(run.created_at);
+  if (at === null || seen.admittedAfter === null) return "unknown";
+  if (at > seen.admittedAfter) return "admitted";
+  if (seen.neverDraft && run.conclusion === "success" && REQUIREMENTS_MET.has(seen.mergeStateStatus ?? "") &&
+      (run.event === "push" || (run.event === "pull_request" && at === seen.admittedAfter))) return "admitted";
+  return at === seen.admittedAfter ? "unknown" : "not_admitted";
+}
+
+function cacheProvenance(seen: Observation, suiteId: number, run: RunProvenance | null): void {
+  seen.provenance.set(suiteId, run);
+  if (seen.provenance.size > MAX_CACHED_SUITES) seen.provenance.delete(seen.provenance.keys().next().value!);
+}
+
 function rememberRun(seen: Observation, run: Record<string, unknown>): void {
   if (!positiveId(run.id) || !positiveId(run.check_suite_id) || typeof run.event !== "string" ||
       run.head_sha !== seen.headSha) return;
-  const at = timestamp(run.created_at);
-  const boundary = seen.admittedAfter;
-  const admission = seen.isDraft || run.conclusion === "skipped" || (at !== null && boundary !== null && at < boundary)
-    ? "not_admitted" : at === null || boundary === null || at === boundary ? "unknown" : "admitted";
-  seen.provenance.set(run.check_suite_id, { runId: run.id, event: clip(run.event, MAX_NAME), admission });
-  if (seen.provenance.size > MAX_CACHED_SUITES) seen.provenance.delete(seen.provenance.keys().next().value!);
+  cacheProvenance(seen, run.check_suite_id, { runId: run.id, event: clip(run.event, MAX_NAME), admission: runAdmission(seen, run) });
 }
 
 /** Only conditional skips with complete, current Actions provenance can pass independently of
@@ -720,9 +734,19 @@ async function admittedSkippedRuns(
     return node.kind === "CheckRun" && (required.names.includes(node.name) || node.isRequired) &&
       (!apps || (node.appId !== undefined && apps.includes(node.appId)));
   });
-  const candidates = [...latest.values()].filter((node) => node.conclusion === "SKIPPED" && positiveId(node.id));
+  const candidates = latest.filter((node) => {
+    if (node.conclusion !== "SKIPPED" || !positiveId(node.id)) return false;
+    // A different CI app has no Actions attempts. Preserve GitHub's verdict when
+    // there is no draft event whose skipped result could still be visible.
+    if (seen.neverDraft && REQUIREMENTS_MET.has(seen.mergeStateStatus ?? "") &&
+        positiveId(node.appId) && node.appId !== ACTIONS_APP_ID) {
+      admitted.add(node.id);
+      return false;
+    }
+    return true;
+  });
   if (candidates.length === 0 || candidates.length > MAX_SKIP_PROVENANCE_CHECKS) return admitted;
-  const possible = new Set(candidates.map((check) => check.id!));
+  const possible = new Set([...admitted, ...candidates.map((check) => check.id!)]);
   const checks = evaluateCommitChecks(seen.headSha, seen.rollup, required.names, required.apps, seen.mergeStateStatus, possible);
   if (!checks.complete || checks.requiredState !== "passed") return admitted;
   // The common success/failure/missing-check/optional-skip paths never need this extra request.
@@ -744,8 +768,8 @@ async function admittedSkippedRuns(
         (check.suiteId !== undefined && check.suiteId !== suiteId)) continue;
     const matching = records.filter((run) => run!.check_suite_id === suiteId);
     const current = matching.length === 1 ? matching[0] : null;
-    if (!current || !eligibleEvents.has(current.event as string) || current.status !== "completed" || current.conclusion === "skipped" ||
-        timestamp(current.created_at)! <= seen.admittedAfter) continue;
+    if (!current || !eligibleEvents.has(current.event as string) || current.status !== "completed" ||
+        runAdmission(seen, current) !== "admitted") continue;
     if (records.some((run) => run!.workflow_id === current.workflow_id && run!.id !== current.id &&
         ((run!.id as number) > (current.id as number) || timestamp(run!.created_at)! >= timestamp(current.created_at)!))) continue;
     const key = `${current.id}:${current.run_attempt}`;
@@ -793,19 +817,22 @@ async function workflowChecks(
   // Status is mutable: re-read it each observation, even when suite identity is cached.
   const superseded = new Set<number>();
   const suites = new Map<string, Set<number>>();
+  let needProvenance = false;
   for (const raw of nodes) {
     const node = checkNode(raw);
     if (node?.suiteId === undefined) continue;
+    // Try optional diagnostics once per suite. A miss never suppresses a read
+    // needed to resolve supersession or to verify a conditional skip.
+    if (seen && !seen.queue && node.isRequired && node.conclusion !== "SKIPPED" &&
+        (node.appId === undefined || node.appId === ACTIONS_APP_ID) && !seen.provenance.has(node.suiteId)) {
+      needProvenance = true;
+      cacheProvenance(seen, node.suiteId, null);
+    }
     const key = JSON.stringify([node.appId, node.name]);
     const ids = suites.get(key) ?? new Set<number>();
     ids.add(node.suiteId);
     suites.set(key, ids);
   }
-  const needProvenance = seen && !seen.queue && nodes.some((raw) => {
-    const node = checkNode(raw);
-    return node?.isRequired && node.suiteId !== undefined && node.conclusion !== "SKIPPED" &&
-      !seen.provenance.has(node.suiteId);
-  });
   if (!sha || (!needProvenance && failures.length === 0 && ![...suites.values()].some((ids) => ids.size > 1))) return { rollup, retry: new Set() };
   const missing = [...suites.values()].some((ids) => ids.size > 1 && [...ids].some((id) => !cache.has(id)));
   if (needProvenance || missing || failures.length > 0) {

@@ -1427,6 +1427,37 @@ for (const [label, created_at, conclusion] of [
   });
 }
 
+for (const [event, createdAt] of [["push", "2026-10-12T11:00:00Z"], ["pull_request", RUN_AT]]) {
+  test(`CLEAN preserves a current ${event} skip at or before non-draft PR creation`, async () => {
+    const ready = { createdAt, timelineItems: { nodes: [] }, mergeStateStatus: "CLEAN" };
+    const fake = fakeGh([ok(pr(ready, [run(AGGREGATOR, "SKIPPED", provenance())]))], {
+      runs: ok(actionRuns({ event, conclusion: "success" })),
+    });
+    const result = await waitForPullRequest({ repository: "o/r", number: 7, timeoutMs: 1 }, { gh: fake.gh, ...clock() });
+    assert.ok(result.ok);
+    assert.equal(result.summary.outcome, "checks_passed");
+    assert.equal(result.summary.checks.runs?.[0]?.admission, "admitted");
+  });
+}
+
+test("CLEAN preserves skips from a different CI app on a never-draft PR", async () => {
+  const ready = { createdAt: READY_AT, timelineItems: { nodes: [] }, mergeStateStatus: "CLEAN" };
+  const external = run(AGGREGATOR, "SKIPPED", { databaseId: 200, checkSuite: { databaseId: 100, app: { databaseId: 99 } } });
+  const fake = fakeGh([ok(pr(ready, [external]))], { runs: ok({ total_count: 0, workflow_runs: [] }) });
+  const result = await waitForPullRequest({ repository: "o/r", number: 7, timeoutMs: 1 }, { gh: fake.gh, ...clock() });
+  assert.ok(result.ok);
+  assert.equal(result.summary.outcome, "checks_passed");
+});
+
+test("missing run diagnostics do not repeat the same optional lookup on every poll", async () => {
+  const fake = fakeGh([ok(pr(admission(), [run(AGGREGATOR, null, { ...provenance(), isRequired: true })]))],
+    { runs: ok({ total_count: 0, workflow_runs: [] }) });
+  const result = await waitForPullRequest({ repository: "o/r", number: 7, timeoutMs: 90_000 }, { gh: fake.gh, ...clock() });
+  assert.ok(result.ok);
+  assert.equal(result.summary.polls, 3);
+  assert.ok(fake.calls.filter((args) => args.some((arg) => arg.includes("/actions/runs?"))).length <= 1);
+});
+
 test("the admitted run is identified even when the draft suite has left the rollup", async () => {
   const ready = { ...admission(), mergeStateStatus: "CLEAN" };
   const fake = fakeGh([ok(pr(ready, [run(AGGREGATOR, "SUCCESS", { ...provenance(), isRequired: true })]))]);
