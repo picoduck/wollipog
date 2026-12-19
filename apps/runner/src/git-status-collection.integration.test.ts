@@ -9,7 +9,7 @@
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
 import { execFileSync } from "@wollipog/test-support/bounded-child-process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -59,15 +59,8 @@ function fixture(t: TestContext) {
   let resetGate: { written: () => void; open: Promise<void> } | undefined;
   // When set, the next lookup of that worktree's common Git directory waits until the gate opens.
   let commonDirGate: { cwd: string; reached: () => void; open: Promise<void> } | undefined;
-  // Told, without holding it, when that worktree's common Git directory is next looked up.
-  let commonDirWatch: { cwd: string; seen: () => void } | undefined;
   setGitRunnerForTests(async (cwd, args) => {
     if (args.includes("status") && args.some((arg) => arg.startsWith("--porcelain"))) porcelainReads.push(cwd);
-    if (commonDirWatch && commonDirWatch.cwd === cwd && args.includes("--git-common-dir")) {
-      const watch = commonDirWatch;
-      commonDirWatch = undefined;
-      watch.seen();
-    }
     if (commonDirGate && commonDirGate.cwd === cwd && args.includes("--git-common-dir")) {
       const gate = commonDirGate;
       commonDirGate = undefined;
@@ -109,8 +102,6 @@ function fixture(t: TestContext) {
       commonDirGate = { cwd, reached, open: new Promise<void>((resolve) => { open = resolve; }) };
       return { waiting, release: () => open() };
     },
-    /** Settles when `cwd`'s common Git directory is next looked up. */
-    nextCommonDirLookup: (cwd: string) => new Promise<void>((seen) => { commonDirWatch = { cwd, seen }; }),
     status: async () => {
       const data = await runGitAction(repo, { kind: "status" }, READ);
       assert.equal(typeof data.statusCollection, "string");
@@ -250,46 +241,39 @@ interface HeldLookupCase {
   move?: boolean;
   /** Reset an index while the summary waits: the token's checkout, or a linked worktree added after a move. */
   reset?: "checkout" | "linked";
+  /** After the reset, move the checkout's Git directory back where it was. */
+  moveBack?: boolean;
   /** Let the token age out while the summary waits. */
   ageOut?: boolean;
 }
 
 /**
- * Holds another repository's lookup while the token's paired summary is inside its check, waiting
- * on it, and meanwhile moves the checkout's Git directory, resets an index, lets the token age out,
- * or a combination. Every case must collect afresh.
+ * Holds the token's paired summary inside its check, on its read of the checkout's repository, and
+ * meanwhile moves the checkout's Git directory, resets an index, moves the directory back, lets the
+ * token age out, or a combination. Every case must collect afresh.
  */
-async function waitOnHeldLookup(t: TestContext, { move = false, reset, ageOut = false }: HeldLookupCase) {
+async function waitOnHeldLookup(t: TestContext, { move = false, reset, moveBack = false, ageOut = false }: HeldLookupCase) {
   const f = fixture(t);
   git(f.repo, ["add", "a.txt"]);
-  const other = mkdtempSync(join(tmpdir(), "wollipog-status-collection-lookup-"));
   const movedParent = mkdtempSync(join(tmpdir(), "wollipog-status-collection-moving-"));
-  t.after(() => {
-    rmSync(other, { recursive: true, force: true });
-    rmSync(movedParent, { recursive: true, force: true });
-  });
-  initRepo(other);
-  writeFileSync(join(other, "c.txt"), "one\n");
-  git(other, ["add", "-A"]);
-  git(other, ["commit", "-q", "-m", "baseline"]);
+  t.after(() => rmSync(movedParent, { recursive: true, force: true }));
   const readsIn = (cwd: string) => f.porcelainReads.filter((read) => read === cwd).length;
+  const movedGitDir = join(movedParent, "git");
 
   const { collection } = await f.status();
-  // Another repository changes, and reading which repository that was waits on Git.
-  const lookup = f.holdNextCommonDir(other);
-  await resetWorktreeIndex(other);
-  await lookup.waiting;
-  // The paired summary enters its check, which reads the checkout's repository beside the held one...
-  const inCheck = f.nextCommonDirLookup(f.repo);
+  const lookup = f.holdNextCommonDir(f.repo);
   const pending = f.summary(collection);
-  await inCheck;
-  // ...and meanwhile the checkout's Git directory moves, an index is reset, or time passes.
-  if (move) git(f.repo, ["init", "-q", "--separate-git-dir", join(movedParent, "git")]);
+  await lookup.waiting;
+  if (move) git(f.repo, ["init", "-q", "--separate-git-dir", movedGitDir]);
   if (reset === "checkout") await resetWorktreeIndex(f.repo);
   if (reset === "linked") {
     const linked = join(movedParent, "linked");
     git(f.repo, ["worktree", "add", "-q", "-b", "linked", linked]);
     await resetWorktreeIndex(linked);
+  }
+  if (moveBack) {
+    rmSync(join(f.repo, ".git"));
+    renameSync(movedGitDir, join(f.repo, ".git"));
   }
   // The lookup may outlast the reuse window, and with it the runner's record of any reset.
   if (ageOut) f.advance(STATUS_COLLECTION_REUSE_MS + 1);
@@ -300,15 +284,15 @@ async function waitOnHeldLookup(t: TestContext, { move = false, reset, ageOut = 
   assert.equal(summary.stagedCount, reset === "checkout" ? 0 : 1, "and reports the current index");
 }
 
-test("a change that starts while reuse waits on another repository's lookup still ends the reuse (#5222)", { skip: !GIT }, async (t) => {
+test("a change that starts while reuse reads the checkout's repository still ends the reuse (#5222)", { skip: !GIT }, async (t) => {
   await waitOnHeldLookup(t, { reset: "checkout" });
 });
 
-test("a token that ages out while reuse waits on a lookup is not reused (#5222)", { skip: !GIT }, async (t) => {
+test("a token that ages out while reuse reads the checkout's repository is not reused (#5222)", { skip: !GIT }, async (t) => {
   await waitOnHeldLookup(t, { reset: "checkout", ageOut: true });
 });
 
-test("a token that ages out while reuse waits on an unrelated lookup, with no change since, is not reused (#5222)", { skip: !GIT }, async (t) => {
+test("a token that ages out during that read, with no change since, is not reused (#5222)", { skip: !GIT }, async (t) => {
   await waitOnHeldLookup(t, { ageOut: true });
 });
 
@@ -316,8 +300,49 @@ test("a checkout whose Git directory moves while reuse waits, then is reset, is 
   await waitOnHeldLookup(t, { move: true, reset: "checkout" });
 });
 
+test("a checkout reset while its Git directory is moved away, then moved back, is not reused (#5222)", { skip: !GIT }, async (t) => {
+  await waitOnHeldLookup(t, { move: true, reset: "checkout", moveBack: true });
+});
+
 test("a checkout whose Git directory moves while reuse waits is not reused after a linked worktree's change (#5222)", { skip: !GIT }, async (t) => {
   await waitOnHeldLookup(t, { move: true, reset: "linked" });
+});
+
+test("reuse never waits on another repository's Git, even while a change there is held (#5222)", { skip: !GIT }, async (t) => {
+  const f = fixture(t);
+  git(f.repo, ["add", "a.txt"]);
+  const other = mkdtempSync(join(tmpdir(), "wollipog-status-collection-lookup-"));
+  const movedParent = mkdtempSync(join(tmpdir(), "wollipog-status-collection-moved-"));
+  t.after(() => {
+    rmSync(other, { recursive: true, force: true });
+    rmSync(movedParent, { recursive: true, force: true });
+  });
+  initRepo(other);
+  writeFileSync(join(other, "c.txt"), "one\n");
+  git(other, ["add", "-A"]);
+  git(other, ["commit", "-q", "-m", "baseline"]);
+  const readsIn = (cwd: string) => f.porcelainReads.filter((read) => read === cwd).length;
+
+  // Another repository's change is stuck reading which repository it is.
+  const lookup = f.holdNextCommonDir(other);
+  const otherReset = resetWorktreeIndex(other);
+  await lookup.waiting;
+  try {
+    // A pairing in the checkout proceeds and reuses its collection meanwhile...
+    const paired = await f.status();
+    let reads = readsIn(f.repo);
+    assert.equal((await f.summary(paired.collection)).stagedCount, 1);
+    assert.equal(readsIn(f.repo), reads, "the collection was reused without waiting");
+    // ...and a token whose checkout has moved since collects afresh, also without waiting.
+    const { collection } = await f.status();
+    git(f.repo, ["init", "-q", "--separate-git-dir", join(movedParent, "git")]);
+    reads = readsIn(f.repo);
+    assert.equal((await f.summary(collection)).stagedCount, 1);
+    assert.equal(readsIn(f.repo), reads + 1, "the moved checkout collected afresh");
+  } finally {
+    lookup.release();
+    await otherReset;
+  }
 });
 
 test("the runner forgets changes older than the reuse window as it makes new ones (#5222)", { skip: !GIT }, async (t) => {

@@ -1517,7 +1517,10 @@ interface KeptStatusCollection extends CollectionOrigin {
 }
 
 interface GitMutationRecord {
-  scope: Promise<string>;
+  /** The worktree the change ran in, in its execution context. */
+  worktree: string;
+  /** Its repository, read before the change began. */
+  scope: string;
   /** The sequence number this change took when it ended; undefined while it runs. */
   endedSequence?: number;
   endedAt?: number;
@@ -1580,12 +1583,16 @@ function forgetOldGitMutations(now: number): void {
 /**
  * Records a Git change this runner makes so that no status collection of the same repository taken
  * before it ends, or while it runs, answers a summary: reads bypass the mutation queue, so a status
- * and its summary can both land inside a change that rewrites the repository between them.
+ * and its summary can both land inside a change that rewrites the repository between them. The
+ * change's repository is read before it begins, so a reuse check never waits on another worktree's
+ * Git, and the record also names the worktree, which matches whatever its Git directory is then.
  */
 async function withGitMutation<T>(cwd: string, change: () => Promise<T>): Promise<T> {
+  const worktree = worktreeIdentity(cwd);
+  const scope = await repositoryScope(cwd).catch(() => ANY_REPOSITORY);
   gitMutationSequence += 1;
   forgetOldGitMutations(statusCollectionClock());
-  const record: GitMutationRecord = { scope: repositoryScope(cwd).catch(() => ANY_REPOSITORY) };
+  const record: GitMutationRecord = { worktree, scope };
   gitMutations.add(record);
   try {
     return await change();
@@ -1597,30 +1604,25 @@ async function withGitMutation<T>(cwd: string, change: () => Promise<T>): Promis
 
 /**
  * Whether a collection can no longer be reused: it aged out, its worktree now belongs to another
- * repository, or a change to its repository ran at any point since it started, or runs now. Each
- * reading takes the worktree's current repository with the changes' repositories. Reading them
- * waits on Git, and a change (which bumps the sequence) that starts meanwhile is not in the list
- * read, so the answer is no only once no change started or ended during a whole reading, and the
- * collection is still young when it is given. Changes forgotten for age ended before any young
- * collection started.
+ * repository, or a change to the worktree or its repository ran at any point since it started, or
+ * runs now. The changes are compared as they stand; only the worktree's current repository is read
+ * from Git. A change (which bumps the sequence) can start or end during that read, so the answer is
+ * no only once none did during a whole pass, and the collection is still young when it is given.
+ * Changes forgotten for age ended before any young collection started.
  */
 async function collectionOutdated(origin: CollectionOrigin): Promise<boolean> {
   const young = () => statusCollectionClock() - origin.startedAt <= STATUS_COLLECTION_REUSE_MS;
+  const affects = (record: GitMutationRecord) =>
+    (record.endedSequence === undefined || record.endedSequence > origin.sequence)
+    && (record.worktree === origin.worktree || record.scope === origin.scope
+      || record.scope === ANY_REPOSITORY || origin.scope === ANY_REPOSITORY);
   for (;;) {
     const listed = gitMutationSequence;
     forgetOldGitMutations(statusCollectionClock());
     // An early answer only; age is judged again when the answer is no.
     if (!young()) return true;
-    const overlapping = [...gitMutations].filter((record) =>
-      record.endedSequence === undefined || record.endedSequence > origin.sequence);
-    const [current, scopes] = await Promise.all([
-      repositoryScope(origin.cwd).catch(() => ANY_REPOSITORY),
-      Promise.all(overlapping.map((record) => record.scope)),
-    ]);
-    if (current !== origin.scope) return true;
-    if (scopes.some((other) => other === origin.scope || other === ANY_REPOSITORY || origin.scope === ANY_REPOSITORY)) {
-      return true;
-    }
+    for (const record of gitMutations) if (affects(record)) return true;
+    if (await repositoryScope(origin.cwd).catch(() => ANY_REPOSITORY) !== origin.scope) return true;
     if (gitMutationSequence === listed) return !young();
   }
 }
