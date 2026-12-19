@@ -197,8 +197,10 @@ export function AuthenticationRecoveryPanel({
       {SIGN_IN_COPY.checkAgain}
     </BusyButton>
   );
-  const sentence = signInSentence({
-    situation: signInSituation(approval),
+  const situation = signInSituation(approval);
+  const resumeFailure = !signingIn && situation === "read_only" && approval.context?.providerResumeFailure;
+  const sentence = resumeFailure ? null : signInSentence({
+    situation,
     provider,
     signingIn,
     loginStatus: providerLogin?.status,
@@ -207,6 +209,7 @@ export function AuthenticationRecoveryPanel({
 
   return (
     <div className="sign-in-body" role="group" aria-label={SIGN_IN_COPY.group}>
+      {resumeFailure && <p className="sign-in-sentence">{resumeFailure}</p>}
       <dl className="facts sign-in-facts">
         <div>
           <dt>{SIGN_IN_COPY.thisSessionUses}</dt>

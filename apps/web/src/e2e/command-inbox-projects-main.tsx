@@ -2558,6 +2558,36 @@ const client = {
     pushSession(value);
     return structuredClone(value);
   } } : {}),
+  ...(SWITCH_ACCOUNTS === "auth" ? {
+    authenticationCurrentIdentity: async () => ({
+      identity: { status: "authenticated" as const, emailSupported: false, email: null, observedAt: Date.now() },
+    }),
+    selectAuthenticationAccount: async (id: string) => {
+      const value = model.sessions.find((candidate) => candidate.id === id)!;
+      const capacity = FIXTURE_QUERY.get("failure") === "capacity";
+      const guidance = capacity
+        ? "This machine has no available provider process slot. Choose Retry when a slot is free."
+        : "Codex could not resume this conversation with the selected account. Choose Retry to try again.";
+      value.providerAccountId = "acct-work";
+      value.providerAccountLabel = "work.me@example.com";
+      value.queued = Array.from({ length: 6 }, (_, i) => ({
+        id: `q-${i}`, text: `Review the project documentation and summarize the remaining work for team ${i + 1}`,
+        durableDeliveryState: "queued" as const, liveQueueObserved: !capacity,
+      }));
+      value.pendingApproval = {
+        kind: "authentication", requestId: "provider-auth:switch-account", title: "Could Not Resume — Codex",
+        options: [
+          { optionId: "auth:revalidate", name: "Retry", kind: "allow_once" },
+          { optionId: "auth:dismiss", name: "Dismiss Recovery", kind: "reject_once" },
+        ],
+        context: { toolName: "Codex", providerResumeFailure: guidance,
+          input: "The account was verified, but the session could not resume.\n" + guidance },
+      };
+      value.updatedAt++;
+      pushSession(value);
+      return { accepted: true as const };
+    },
+  } : {}),
   ...(SWITCH_ACCOUNTS ? {
     sessionProviderAccounts: async () => {
       const unavailable = switchAccountUnavailable();

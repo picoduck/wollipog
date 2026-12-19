@@ -1641,6 +1641,8 @@ const PROTOCOL_VERSION_HISTORY: readonly number[] = [
   // 434: Owner-scoped standing verification for historical UI evidence (#5303).
   434,
   // v435 slot
+  // 435: Optional runner guidance when provider resume fails after authentication (#1668).
+  435,
   // v436 slot
   // v437 slot
   // v438 slot

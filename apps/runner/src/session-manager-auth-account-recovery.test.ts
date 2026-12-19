@@ -854,7 +854,10 @@ test("Switch Account keeps queued work across failed launch and Retry without re
     assert.deepEqual(await select(), { ok: true });
     await h.manager.providerAuthSelections.get(SESSION);
     assert.equal(h.store.readMeta(SESSION)?.status, "input_required");
-    assert.match(h.store.readMeta(SESSION)?.pendingApproval?.context?.input ?? "", /Retry/);
+    const failure = h.store.readMeta(SESSION)?.pendingApproval;
+    assert.match(failure?.context?.providerResumeFailure ?? "", /could not resume.*Retry/);
+    assert.match(failure?.context?.input ?? "", /delivery was uncertain/);
+    assert.doesNotMatch(failure?.context?.input ?? "", /claude auth login/);
     assert.deepEqual(h.prompts.map(p => p.text), ["interrupted"]);
     assert.deepEqual(h.manager.republishSessionQueue(SESSION)?.queue.map(p => p.text), ["queued before"]);
     assert.equal((await select()).ok, false);
@@ -908,10 +911,11 @@ test("Switch Account explains a full Machine and keeps the prompt for Retry", as
   });
   const slots = h.manager as unknown as {
     acquireAdmission(id: string, options: { wait: boolean }): Promise<boolean>;
-    releaseAdmission(id: string): void;
   };
   try {
     const requestId = await parkOnMismatch(h);
+    const describe = h.controller.describe;
+    h.controller.describe = meta => ({ ...describe(meta)!, canStartLogin: true });
     for (let i = 0; i < 4; i++) assert.ok(await slots.acquireAdmission(`busy-${i}`, { wait: false }));
     assert.deepEqual(await h.manager.selectProviderAuthenticationAccount(
       SESSION, requestId, "claude-personal", "claude-work"), { ok: true });
@@ -919,9 +923,34 @@ test("Switch Account explains a full Machine and keeps the prompt for Retry", as
     const parked = h.store.readMeta(SESSION)!;
     assert.equal(parked.providerAuthBlock?.retry?.text, "hello");
     assert.match(parked.pendingApproval?.context?.input ?? "", /Retry when a slot is free/);
-    slots.releaseAdmission("busy-0");
+    assert.match(parked.pendingApproval?.context?.providerResumeFailure ?? "", /Retry when a slot is free/);
+    assert.doesNotMatch(parked.pendingApproval?.context?.input ?? "", /claude auth login/);
+    assert.deepEqual(parked.pendingApproval?.options.map(o => o.optionId), ["auth:revalidate", "auth:dismiss"]);
+    h.restart();
+    assert.equal(h.store.readMeta(SESSION)?.pendingApproval?.context?.providerResumeFailure,
+      parked.pendingApproval?.context?.providerResumeFailure);
     h.manager.resolvePermission(SESSION, requestId, "auth:revalidate");
     await waitFor(() => h.prompts.length === 1, "Retry did not resume the prompt");
     assert.deepEqual(h.prompts, [{ home: "/claude/personal", text: "hello", resumeId: "claude-conversation" }]);
+  } finally { h.cleanup(); }
+});
+
+test("a selected account that signs out during launch still gives sign-in instructions", async () => {
+  const h = harness({
+    "/claude/work": { observations: [{ status: "authenticated", identityId: "identity-intruder" }] },
+    "/claude/personal": { observations: [
+      { status: "authenticated", identityId: "identity-personal" }, { status: "unauthenticated" },
+    ] },
+  });
+  try {
+    const requestId = await parkOnMismatch(h);
+    assert.deepEqual(await h.manager.selectProviderAuthenticationAccount(
+      SESSION, requestId, "claude-personal", "claude-work"), { ok: true });
+    await h.manager.providerAuthSelections.get(SESSION);
+    const parked = h.store.readMeta(SESSION)!;
+    assert.equal(parked.providerAuthBlock?.retry?.text, "hello");
+    assert.equal(parked.pendingApproval?.context?.providerResumeFailure, undefined);
+    assert.match(parked.pendingApproval?.context?.input ?? "", /claude auth login/);
+    assert.deepEqual(h.prompts, []);
   } finally { h.cleanup(); }
 });

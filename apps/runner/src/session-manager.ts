@@ -1047,6 +1047,8 @@ type ProviderAuthenticationInspectionResult =
   | { ok: false; error: string };
 
 interface ApprovedProviderAuthentication {
+  /** A fresh authentication failure during launch takes precedence over resume guidance. */
+  reparked?: boolean;
   recoveryId: string;
   identityId?: string;
   identityEvidence?: ProviderAuthObservation["identityEvidence"];
@@ -8185,7 +8187,10 @@ export class SessionManager {
         const projection = block.resolution
           ? this.providerAuthenticationRecoveryProjection(reconciled, block)
           : this.providerAuthenticationOwner(block.credentialScopeId)?.sessionId === m.sessionId
-            ? this.providerAuthenticationProjection(reconciled, block)
+            ? this.providerAuthenticationProjection(reconciled, block, {
+                resumeFailure: reconciled.pendingApproval?.requestId === providerAuthenticationRequestId(block)
+                  ? reconciled.pendingApproval.context?.providerResumeFailure : undefined,
+              })
             : null;
         // A retained campaign turn can coexist with several async questions. Keep all of their
         // exact occurrences when rebuilding the authentication card after a runner restart.
@@ -26404,6 +26409,7 @@ export class SessionManager {
     if (!current) return false;
     if (observation.status === "unauthenticated") {
       if (current.agentId) this.onAgentAuthUpdate?.(current.agentId, { status: "unauthenticated" });
+      if (approvedAuthentication) approvedAuthentication.reparked = true;
       this.parkProviderAuthentication(current, scope, "launch", "not_delivered");
       return false;
     }
@@ -26436,6 +26442,7 @@ export class SessionManager {
         ? "provider account identity mismatch"
         : "provider authentication identity could not be confirmed";
       this.log(`${logLabel} for ${boundedSessionIdForLog(current.sessionId)}: ${reason}`);
+      if (approvedAuthentication) approvedAuthentication.reparked = true;
       this.parkProviderAuthentication(current, scope, "launch", "not_delivered", reason);
       return false;
     }
@@ -26878,7 +26885,7 @@ export class SessionManager {
     if (block.resolution || this.providerAuthRevalidations.has(block.credentialScopeId) ||
         this.providerAuthenticationOwner(block.credentialScopeId)?.sessionId !== meta.sessionId) return;
     if (meta.agentId) this.onAgentAuthUpdate?.(meta.agentId, { status: "unauthenticated" });
-    const projection = this.providerAuthenticationProjection(meta, block, detail, inProgress);
+    const projection = this.providerAuthenticationProjection(meta, block, { detail, inProgress });
     const emitted = this.emitEvent(meta.sessionId, {
       kind: "permission_request",
       requestId: projection.requestId,
@@ -26897,11 +26904,27 @@ export class SessionManager {
   private providerAuthenticationProjection(
     meta: SessionMeta,
     block: NonNullable<SessionMeta["providerAuthBlock"]>,
-    detail?: string,
-    inProgress = false,
+    { detail, inProgress = false, resumeFailure }: {
+      detail?: string;
+      inProgress?: boolean;
+      resumeFailure?: string;
+    },
   ): NonNullable<SessionMeta["pendingApproval"]> {
     const provider = providerDisplayName(meta.driver);
     const baseline = !!(block.baselineTransitionRequired || block.baselinePreview);
+    if (resumeFailure && !baseline && !block.identityMismatch && !inProgress) {
+      return {
+        requestId: providerAuthenticationRequestId(block),
+        title: `Could Not Resume — ${provider}`,
+        kind: "authentication",
+        options: this.providerAuthenticationOptions({ ...block, canStartLogin: false }),
+        context: {
+          toolName: provider,
+          providerResumeFailure: resumeFailure,
+          input: providerAuthenticationGuidance(meta, block, resumeFailure, true),
+        },
+      };
+    }
     const negotiatedVersion = this.controlPlaneProtocolVersion();
     // Startup reconstructs cards before registration. Unknown is not an unsupported peer;
     // execution still requires negotiated support and a fresh owner authorization below.
@@ -27651,24 +27674,24 @@ export class SessionManager {
         (credentialContextChanged && (retry || block.durableRetries?.length)),
       );
       if (staleEntry || waitingForLaunch) {
+        const approvedAuthentication: ApprovedProviderAuthentication = {
+          recoveryId: block.recoveryId,
+          identityId: observation.identityId,
+          identityEvidence: observation.identityEvidence,
+        };
         const replacement = await this.replaceProviderProcess(candidateSessionId, staleEntry, {
           replacementMeta: () => this.store.readMeta(candidateSessionId) ?? undefined,
           queueFailureReason: () => credentialContextChanged
             ? "provider could not resume with the selected account"
             : "provider could not resume after authentication changed",
-          approvedAuthentication: {
-            recoveryId: block.recoveryId,
-            ...(observation.identityId ? { identityId: observation.identityId } : {}),
-            ...(observation.identityEvidence
-              ? { identityEvidence: observation.identityEvidence }
-              : {}),
-          },
+          approvedAuthentication,
         });
         if (replacement.status !== "launched") {
           const current = this.store.readMeta(candidateSessionId);
           if (replacement.status === "superseded") continue;
           if (current?.providerAuthBlock?.recoveryId === block.recoveryId && current.status !== "stopped") {
-            const preflightReparked = current.providerAuthBlock.reason !== block.reason;
+            // A fresh sign-out may have no reason string at all. Keep its real recovery card.
+            if (approvedAuthentication.reparked) continue;
             const provider = providerDisplayName(current.driver);
             const detail = replacement.status === "capacity_unavailable"
               ? "This machine has no available provider process slot. Choose Retry when a slot is free."
@@ -27677,7 +27700,7 @@ export class SessionManager {
                 ? "Another runner owns this session. Choose Retry after that runner releases it."
                 : replacement.status === "retirement_failed"
                 ? `The previous ${provider} process could not be stopped. It was not reused; choose Retry after it exits.`
-                : `${provider} could not resume the existing conversation with the selected account. Choose Retry to retry it.`
+                : `${provider} could not resume this conversation with the selected account. Choose Retry to try again.`
               : replacement.status === "not_resumable"
               ? "The existing Codex conversation has no resumable thread identifier. The stale provider was not reused."
               : replacement.status === "lock_unavailable"
@@ -27685,11 +27708,12 @@ export class SessionManager {
               : replacement.status === "retirement_failed"
               ? "The stale Codex process could not be stopped. It was not reused; retry authentication recovery after it exits."
               : "Codex could not resume the existing conversation with the accepted account. Retry authentication recovery.";
-            const pendingApproval = preflightReparked
-              ? current.pendingApproval
-              : this.providerAuthenticationProjection(current, current.providerAuthBlock, detail);
+            const pendingApproval = this.providerAuthenticationProjection(current, current.providerAuthBlock, {
+              detail,
+              resumeFailure: credentialContextChanged || waitingForLaunch ? detail : undefined,
+            });
             const updated = this.store.patchMeta(candidateSessionId, {
-              ...(pendingApproval ? { pendingApproval } : {}),
+              pendingApproval,
               status: "input_required",
             });
             this.store.flush(candidateSessionId);
@@ -27985,6 +28009,7 @@ function providerAuthenticationGuidance(
   meta: SessionMeta,
   block?: NonNullable<SessionMeta["providerAuthBlock"]>,
   detail?: string,
+  resumeFailed = false,
 ): string {
   const provider = providerDisplayName(meta.driver);
   const login = meta.driver === "claude-code"
@@ -28003,7 +28028,7 @@ function providerAuthenticationGuidance(
     `Provider: ${provider}`,
     `Machine: ${machine}`,
     `Location: ${meta.context.kind === "wsl" ? "the provider credential home inside this WSL distribution" : "the provider credential home on this runner"}`,
-    block?.configuredCredential
+    resumeFailed ? "The account was verified, but the session could not resume." : block?.configuredCredential
       ? "This session uses credentials from runner configuration. Update that configuration in this exact context, then recheck authentication."
       : block?.canStartLogin
         ? `Run \`${login}\` in that exact context, or use Start Sign-In, then recheck authentication.`

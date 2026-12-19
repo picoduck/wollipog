@@ -4,9 +4,9 @@ import { expect, test, type Page } from "@playwright/test";
 
 /** Switch Account (#2149): the session's account leads the list, usage is a meter per window, and
  * one Show Emails control in the Accounts head reveals every row. */
-async function openSwitchAccount(page: Page, accounts: "default" | "removed" | "none" | "auth" | "reasons", width = 1440, height = 900) {
+async function openSwitchAccount(page: Page, accounts: "default" | "removed" | "none" | "auth" | "reasons", width = 1440, height = 900, failure = "") {
   await page.setViewportSize({ width, height });
-  const url = `/command-inbox-projects-e2e.html?scenario=switch-account&accounts=${accounts}`;
+  const url = `/command-inbox-projects-e2e.html?scenario=switch-account&accounts=${accounts}&failure=${failure}`;
   await page.goto(url); await page.evaluate(() => { localStorage.clear(); localStorage.setItem("wollipog.hide-account-emails", "true"); }); await page.goto(url);
   await page.getByRole("button", { name: /Alpha Session/ }).click();
   const expand = page.getByRole("button", { name: "Open Session", exact: true });
@@ -82,6 +82,21 @@ test("the endpoint's reasons tell a used-up window from a missing usage reading 
 });
 
 for (const width of [390, 1440]) {
+  for (const failure of ["capacity", "launch"]) {
+    test(`a ${failure} failure explains Retry with details closed at ${width}px`, async ({ page }) => {
+      const dialog = await openSwitchAccount(page, "auth", width, width === 390 ? 844 : 900, failure);
+      await dialog.getByRole("button", { name: "Switch Account", exact: true }).click();
+      await expect(dialog).toHaveCount(0);
+      await expect(page.getByText("6 Queued Messages")).toBeVisible();
+      const recovery = page.getByRole("group", { name: "Account Recovery" });
+      const guidance = recovery.getByText(failure === "capacity" ? /Retry when a slot is free/ : /could not resume this conversation/);
+      await expect(guidance).toBeVisible();
+      await expect(recovery).not.toContainText("Sign in to Codex");
+      await expectFullyInViewport(guidance);
+      await expectFullyInViewport(page.getByRole("button", { name: "Retry", exact: true }));
+    });
+  }
+
   test(`authentication recovery explains uncertain delivery above a long account list at ${width}px`, async ({ page }) => {
     const dialog = await openSwitchAccount(page, "auth", width, width === 390 ? 844 : 900);
     await expect(dialog.getByRole("radio")).toHaveCount(10);
