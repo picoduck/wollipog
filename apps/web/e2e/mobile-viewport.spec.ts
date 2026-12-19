@@ -149,10 +149,15 @@ async function inkOf(page: Page, locator: Locator, minContrast: number): Promise
     style.setProperty("opacity", "0", "important");
     return previous;
   });
-  const restoreOpacity = () => locator.evaluate((element, previous) => {
+  const restoreOpacity = () => locator.evaluate(async (element, previous) => {
     const style = (element as HTMLElement).style;
     if (previous.value) style.setProperty("opacity", previous.value, previous.priority);
     else style.removeProperty("opacity");
+    // The write restores DOM state before Chromium has painted it. Starting the next mark's
+    // capture immediately can compare different rasters of a sibling's rounded edges, even with
+    // stable geometry and no CSS animations. Cross a paint opportunity after restoration: rAF
+    // callbacks run before paint, so the second frame observes the first frame's rendering.
+    await new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
   }, restore);
   let hidden: string;
   try {
@@ -1452,4 +1457,30 @@ test("a sub-pixel gap is not treated as a keyboard", async ({ page }) => {
   await useHarness(page);
   await applyViewport(page, () => page.evaluate(() => window.setKeyboard(4)));
   await expectInset(page, "");
+});
+
+test("consecutive paint measurements stay isolated after keyboard movement", async ({ page }) => {
+  await useHarness(page);
+  const item = page.locator(".app-rail .rail-item").first();
+  // Moving the rail invalidates its rounded selected pill. Measuring and restoring the icon then
+  // immediately measuring its sibling label exposed a second raster of the pill's lower corners
+  // (13 changed positions at 300px, 19 at 0px), with unchanged geometry and no active animations.
+  for (const occluded of [300, 0, 300, 0, 300, 0]) {
+    await applyViewport(page, () => page.evaluate((amount) => window.setKeyboard(amount), occluded));
+    await expectRailAt(page, occluded);
+    await expectPainted(page, item.locator("svg"), "Sessions icon", MARKS.icon);
+    await expectPainted(page, item.locator(".rail-tab-label"), "Sessions tab label", TAB_LABEL_MARKS.Sessions!);
+    await expectHittable(item, "Sessions");
+  }
+});
+
+test("paint isolation still detects a sibling reacting to label suppression", async ({ page }) => {
+  await useHarness(page);
+  await openKeyboard(page);
+  await expectRailAt(page, KEYBOARD);
+  await page.addStyleTag({ content: `
+    .rail-item:has(> .rail-tab-label[style*="opacity: 0"]) .rail-tab-pill { background: red !important; }
+  ` });
+  const ink = await inkOf(page, page.locator(".rail-tab-label").first(), CONTRAST.label);
+  expect(ink.outside, "the pill's suppression-dependent repaint must remain detectable").toBeGreaterThan(0);
 });
