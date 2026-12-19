@@ -569,6 +569,19 @@ test("typed workflow decision tools preserve exact request, resolution, and cons
   assert.equal(calls.at(-1)?.url, `${CP_URL}/api/sessions/${SELF_ID}/descendant-requests/resolve`);
 });
 
+test("descendant resolution reports only the server's wake-up outcome (#1736)", async () => {
+  for (const status of ["queued", "delivered", "refused", "uncertain", undefined]) {
+    const resumeDelivery = status && { status, reason: "Runner response" };
+    const { deps } = makeDeps(() => ({ status: 200, body: { id: "child", status: "running", resumeDelivery } }));
+    deps.orchestrator = true;
+    const result = resultJson(await callTool(deps, "resolve_descendant_workflow_decision", {
+      sessionId: "child", occurrenceId: "workflow_1", outcome: "deny",
+    }));
+    assert.deepEqual(result.decision.resumeDelivery, resumeDelivery);
+    assert.equal(result.session.resumeDelivery, undefined);
+  }
+});
+
 test("descendant merge resolution returns the server action before consumption (#4242)", async () => {
   const approvedAction = { kind: "pr_merge_enqueue", command:
     `glab api --method POST projects/group%2Fsubgroup%2Fproject/merge_trains/merge_requests/7 --hostname gitlab.example.com -f sha=${"c".repeat(40)} -F squash=false` };

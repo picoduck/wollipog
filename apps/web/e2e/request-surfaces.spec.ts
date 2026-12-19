@@ -342,6 +342,51 @@ test("the session's notices wait behind the card's +N More and the request comes
   await expect(card(page).getByRole("heading")).toBeFocused();
 });
 
+for (const width of [1280, 390]) {
+  test(`a wake-up notice stays readable when expanding the next decision at width ${width} (#1736)`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 844 });
+    await page.goto("/request-surfaces-e2e.html?scenario=workflow&nextDecision&delivery=refused");
+    await card(page).getByRole("button", { name: /^Approve/u }).click();
+    const toast = page.locator(".toast");
+    await expect(toast).toBeVisible();
+    await card(page).getByRole("button", { name: "Expand Decision" }).click();
+    await expect(page.locator(".request-dock")).toHaveAttribute("data-reading", "");
+    await expect.poll(() => toast.evaluate((node) => {
+      const box = node.getBoundingClientRect();
+      return box.top >= document.querySelector(".detail-bar")!.getBoundingClientRect().bottom &&
+        box.bottom <= document.querySelector(".request-card-foot")!.getBoundingClientRect().top;
+    })).toBe(true);
+    await expect(toast).toBeInViewport({ ratio: 1 });
+    if (process.env.DECISION_EVIDENCE_DIR) {
+      await page.screenshot({ path: `${process.env.DECISION_EVIDENCE_DIR}/after-${width}.png`, animations: "disabled" });
+    }
+  });
+
+  test(`decision wake-up feedback clears the next request at width ${width} (#1736)`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 844 });
+    for (const outcome of ["legacy", "queued", "refused"]) {
+      await page.goto(`/request-surfaces-e2e.html?scenario=workflow&stress&delivery=${outcome}&theme=${width === 390 ? "light" : "dark"}`);
+      await card(page).getByRole("button", { name: /^Approve/u }).click();
+      await expect(card(page)).toContainText("Review pending command 1");
+      const toast = page.locator(".toast");
+      if (outcome === "legacy") await expect(toast).toHaveCount(0);
+      else {
+        await expect(toast).toContainText(outcome === "queued"
+          ? "Wake-up queued. The runner is offline." : "Wake-up refused. The cost budget was reached.");
+        await expect.poll(async () => toast.evaluate((node) =>
+          node.getBoundingClientRect().bottom <= document.querySelector(".request-dock")!.getBoundingClientRect().top)).toBe(true);
+        await expect(toast).toBeInViewport({ ratio: 1 });
+        await assertNoHorizontalOverflow(page, ".toast");
+      }
+      await assertNoHorizontalOverflow(page, ".request-dock");
+      await expect(card(page).getByRole("button", { name: /^Allow/u })).toBeInViewport({ ratio: 1 });
+      if (process.env.DECISION_EVIDENCE_DIR) {
+        await page.screenshot({ path: `${process.env.DECISION_EVIDENCE_DIR}/${outcome}-${width}.png`, animations: "disabled" });
+      }
+    }
+  });
+}
+
 for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 844 }]) {
   test(`unpriced daily usage can be acknowledged at ${viewport.width} (#3235)`, async ({ page }) => {
     await page.setViewportSize(viewport);

@@ -1,5 +1,6 @@
 import React, { useEffect, useId, useRef, useState, type MutableRefObject, type ReactNode, type Ref } from "react";
 import type { AgentQuestion, PendingApproval, SessionView } from "@wollipog/protocol";
+import { useDecisionResponse } from "../useDecisionResponse.js";
 import { useApi } from "../../api-context.js";
 import { claimQuestionResponseOperation, clearQuestionDrafts, questionDraftIdentity } from "../../question-response.js";
 import { useInstanceScope } from "../../instance-scope.js";
@@ -46,6 +47,7 @@ export function PreviewQuestionCard({
   onSessionUpdate?: (session: SessionView) => void;
   onAnswerInSession: (requestId: string) => void;
 }) {
+  const reportDecision = useDecisionResponse();
   const api = useApi();
   const titleId = `${useId().replace(/:/g, "")}-title`;
   const first = questions[0];
@@ -69,7 +71,7 @@ export function PreviewQuestionCard({
         ...(request.occurrenceId ? { occurrenceId: request.occurrenceId } : {}),
         answers: {},
         action: "dismiss",
-      });
+      }).then(reportDecision);
       clearQuestionDrafts(sessionId, draftIdentity);
       onSessionUpdate?.(updated);
     } catch (cause) {

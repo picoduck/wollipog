@@ -556,9 +556,10 @@ function useToastClearance(active: boolean) {
     const measure = () => {
       const app = document.getElementById("root") ?? document.body;
       const bottom = app.getBoundingClientRect().bottom;
-      // The dock signals layout changes but does not contribute its box to toast clearance.
+      // The shell dock signals layout changes without contributing its own box.
+      const floating = ".modal-foot,.assistant-dock-slot,.request-dock";
       const chrome = toastChromeElements(document).filter((element) =>
-        element.matches(".app-rail, .composer, .modal-foot, .assistant-dock-slot"));
+        element.matches(".app-rail,.composer," + floating));
       const boxes = chrome
         .map((element) => element.getBoundingClientRect())
         .filter((box) => box.width > 0 && box.height > 0 && box.height <= bottom / 2)
@@ -570,14 +571,21 @@ function useToastClearance(active: boolean) {
       }
       const region = document.querySelector<HTMLElement>(".toast-region");
       const column = region?.getBoundingClientRect();
-      // The Assistant dock can have a notice between it and the composer. Clear it even when
+      // A request dock can have a notice between it and the composer. Clear it even when
       // there is a gap, so a success toast cannot cover the next request's controls.
-      for (const element of chrome.filter((element) => element.matches(".modal-foot, .assistant-dock-slot"))) {
+      for (const element of chrome) {
+        if (!element.matches(floating)) continue;
         const box = element.getBoundingClientRect();
         if (box.width === 0 || box.height === 0 || element.closest("[inert]")) continue;
-        if (element.classList.contains("modal-foot") && box.top < bottom / 2) continue;
         if (column && (box.right <= column.left || box.left >= column.right)) continue;
-        stackTop = Math.min(stackTop, box.top);
+        // An expanded request fills the reading column. Clear its action row, since
+        // clearing the entire card would leave only the app bar for the notification.
+        let top = box.top;
+        if (top < bottom / 2 && !element.matches(".assistant-dock-slot")) {
+          top = element.querySelector(".request-card-foot")?.getBoundingClientRect().top ?? 0;
+          if (top < bottom / 2) continue;
+        }
+        stackTop = Math.min(stackTop, top);
       }
       root.style.setProperty("--toast-clear", `${Math.ceil(bottom - stackTop)}px`);
       if (region) root.style.setProperty("--toast-stack-height", `${region.offsetHeight}px`);

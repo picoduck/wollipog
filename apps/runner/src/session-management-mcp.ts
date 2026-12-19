@@ -2621,7 +2621,7 @@ export const TOOLS: McpTool[] = [
   },
   {
     name: "resolve_descendant_workflow_decision",
-    description: "Resolve one exact typed descendant workflow decision. The server rechecks category authority, controlling ancestry, audience, policy revision, and evidence coverage.",
+    description: "Resolve one exact typed descendant workflow decision. Check decision.resumeDelivery separately from approval. Queued awaits a runner start. Check get_workflow_decision for updates. Missing or uncertain delivery is unconfirmed. Do not replay automatically. The server rechecks category authority, controlling ancestry, audience, policy revision, and evidence coverage.",
     inputSchema: {
       type: "object",
       properties: {
@@ -2723,6 +2723,7 @@ export const TOOLS: McpTool[] = [
           occurrenceId: args.occurrenceId,
           outcome: args.outcome,
           ...(typeof args.selectedOptionId === "string" ? { selectedOptionId: args.selectedOptionId } : {}),
+          ...(r.data?.resumeDelivery ? { resumeDelivery: r.data.resumeDelivery } : {}),
           ...(r.data?.approvedAction ? { approvedAction: r.data.approvedAction } : {}),
         },
         session: mapSession(r.data),

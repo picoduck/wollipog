@@ -12,6 +12,7 @@ import {
   type SessionReminderView,
   type SessionView,
 } from "@wollipog/protocol";
+import { useDecisionResponse } from "./useDecisionResponse.js";
 import { useApi } from "../api-context.js";
 import { sessionsEqualIgnoringStreaming, useStoreActions, useStoreSelector } from "../store.js";
 import { destination } from "../navigation.js";
@@ -681,6 +682,7 @@ function CardRequest({ session, request, runnerOnline, onOpen }: {
   runnerOnline: boolean;
   onOpen: () => void;
 }) {
+  const reportDecision = useDecisionResponse();
   const api = useApi();
   const [busy, setBusy] = useState(false);
   const { beginSessionDetailLoad } = useStoreActions();
@@ -710,7 +712,7 @@ function CardRequest({ session, request, runnerOnline, onOpen }: {
     if (unavailable) return;
     setBusy(true);
     try {
-      await api.approve(session.id, { requestId: request.requestId, optionId });
+      await api.approve(session.id, { requestId: request.requestId, optionId }).then(reportDecision);
     } finally {
       setBusy(false);
     }

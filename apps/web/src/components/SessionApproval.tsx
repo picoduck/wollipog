@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type MutableRefObject, type ReactNode, type RefObject } from "react";
 import { pendingRequests, type AgentQuestion, type PendingApproval, type SessionView } from "@wollipog/protocol";
+import { useDecisionResponse } from "./useDecisionResponse.js";
 import { useApi } from "../api-context.js";
 import { useOptionalStoreSelector } from "../store.js";
 import { sessionCommandRefusal } from "../session-command-permissions.js";
@@ -371,6 +372,7 @@ export function SessionQuestionBanner({
   /** Controlled reading mode on the full session dock, shared with its single-line strip. */
   readingExpanded?: boolean;
 }) {
+  const reportDecision = useDecisionResponse();
   const api = useApi();
   const storedRefusal = useSessionResponseRefusal(sessionId);
   const responseRefusal = responseRefusalOverride === undefined ? storedRefusal : responseRefusalOverride;
@@ -775,7 +777,7 @@ export function SessionQuestionBanner({
     try {
       const updated = await api.answerQuestion(sessionId, {
         requestId, ...(occurrenceId ? { occurrenceId } : {}), answers: resolved.answers, action: "submit",
-      });
+      }).then(reportDecision);
       if (liveRequestRef.current !== submittedRequest) return;
       clearQuestionDrafts(sessionId, answerKey);
       onSessionUpdate?.(updated);
@@ -806,7 +808,7 @@ export function SessionQuestionBanner({
     try {
       const updated = await api.answerQuestion(sessionId, {
         requestId, ...(occurrenceId ? { occurrenceId } : {}), answers: {}, action: "dismiss",
-      });
+      }).then(reportDecision);
       if (liveRequestRef.current !== submittedRequest) return;
       clearQuestionDrafts(sessionId, answerKey);
       onSessionUpdate?.(updated);

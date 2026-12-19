@@ -308,6 +308,8 @@ import { type PolicyDecision, type PolicyRule, type PolicyRuleKind, type RunnerG
   type WorkflowDecisionCategory,
   type WorkflowDecisionResourceSnapshot,
   type WorkflowDecisionView,
+  type WorkflowDecisionResumeDelivery,
+  type ApprovalResponse,
   type ProviderForgeRefusal,
   mergedBranchDeletionCommand,
   type MergeClosureWatch,
@@ -16916,7 +16918,10 @@ export class SessionsService {
   workflowDecision(sessionId: string, occurrenceId: string): ServiceResult<WorkflowDecisionView> {
     this.expireAutomationCreationDecisions(Date.now(), sessionId);
     const decision = this.db.workflowDecisionByOccurrence(occurrenceId);
-    return decision?.sessionId === sessionId ? ok(this.withMergeReviewEvidence(decision)) : fail("workflow decision not found", 404);
+    if (decision?.sessionId !== sessionId) return fail("workflow decision not found", 404);
+    const resume = decision.sessionId === decision.controllingSessionId ? undefined : this.db.workflowDecisionResume(occurrenceId);
+    if (resume) decision.resumeDelivery = this.resumeDelivery(decision, resume);
+    return ok(this.withMergeReviewEvidence(decision));
   }
 
   workflowDecisions(sessionId: string, cursorId: string | undefined, limit: number): ServiceResult<{
@@ -17537,7 +17542,10 @@ export class SessionsService {
     }
     this.db.consumeUiEvidenceReviewReceipts(occurrenceId, now);
     if (resolvedBySelf) this.settleWorkflowDecisionPause(childSessionId, occurrenceId, now);
-    else this.settleResolvedWorkflowDecision(resolved, now, oweResume ? "held" : null);
+    else {
+      const delivery = this.settleResolvedWorkflowDecision(resolved, now, oweResume ? "held" : null);
+      if (delivery) resolved.resumeDelivery = delivery;
+    }
     this.recordWorkflowDecisionAudit(
       resolved,
       normalizedResolution.outcome === "approve" ? isChildQuestionSnapshot(decision.resourceSnapshot) ? "answered" : "allowed" : "denied",
@@ -20591,6 +20599,41 @@ export class SessionsService {
     return runnerSupportsProtocol(this.db.getRunner(child.runnerId)?.protocolVersion, "worktreeRecovery");
   }
 
+  private approvalResponse(sessionId: string, decision: WorkflowDecisionView): ApprovalResponse {
+    const session = this.db.getSession(sessionId)!;
+    return decision.resumeDelivery ? { ...session, resumeDelivery: decision.resumeDelivery } : session;
+  }
+
+  /** Report the committed resume, never infer a wake-up from session status or a socket write. */
+  private resumeDelivery(
+    decision: WorkflowDecisionView,
+    resume: { state: WorkflowDecisionResumeState; commandId: string | null },
+  ): WorkflowDecisionResumeDelivery {
+    switch (resume.state) {
+      case "held": {
+        const child = this.db.getSession(decision.sessionId);
+        const reason = child && !this.hub.isRunnerOnline(child.runnerId) ? "The runner is offline."
+          : child?.worktreeRecovery ? "Worktree recovery is required."
+          : this.db.campaignPaused(decision.sessionId) ? "The campaign is paused."
+          : "Waiting for the session to accept the prompt.";
+        return { status: "queued", reason };
+      }
+      case "delivering":
+        return { status: "queued", reason: "Waiting for the runner to confirm the turn started." };
+      case "delivered":
+        // Older runners can accept a held prompt after a downgrade without a start receipt.
+        if (resume.commandId) return { status: "delivered", reason: "The runner confirmed the turn started." };
+        return { status: "uncertain", reason: "This runner cannot confirm delivery." };
+      case "uncertain":
+        return { status: "uncertain", reason: "The runner could not confirm delivery. Check the session before retrying." };
+      case "abandoned":
+        return { status: "abandoned", reason: "The wake-up is no longer owed." };
+      case "failed":
+        return { status: "refused", reason: resume.commandId ? "The runner rejected the prompt."
+          : "The session did not accept the prompt." };
+    }
+  }
+
   /**
    * Settle a resolved decision's card and deliver the resume it owes through that settlement, so
    * the child leaves the pause straight into the resumed turn (#1759). `from` is the resume state
@@ -20606,17 +20649,32 @@ export class SessionsService {
     decision: WorkflowDecisionView,
     now: number,
     from: "held" | null,
-  ): void {
+  ): WorkflowDecisionResumeDelivery | undefined {
     let attempted = false;
+    let admitted = false;
     this.settleWorkflowDecisionPause(decision.sessionId, decision.occurrenceId, now, (childIdle) => {
       attempted = true;
-      return this.deliverWorkflowDecisionResume(decision, now, from, childIdle);
+      admitted = this.deliverWorkflowDecisionResume(decision, now, from, childIdle);
+      return admitted;
     });
     if (from === "held" && !attempted) {
       this.db.setWorkflowDecisionResume(decision.occurrenceId, "failed", null, now);
       this.log.warn(`workflow decision ${decision.occurrenceId} resolution not delivered to ${decision.sessionId}: ` +
         "a guardrail card gates the child, so the outcome stays on the decision record");
     }
+    if (decision.sessionId === decision.controllingSessionId) return;
+    const resume = this.db.workflowDecisionResume(decision.occurrenceId);
+    if (resume && resume.state !== "failed") return this.resumeDelivery(decision, resume);
+    if (!resume && admitted) return { status: "uncertain", reason: "This runner cannot confirm delivery." };
+    // Only the resolver knows the blocker at admission. Never expose raw provider errors.
+    const child = this.db.getSession(decision.sessionId);
+    const reason = child?.pendingApproval?.kind === "cost_budget" ? "The cost budget was reached."
+      : child?.pendingApproval?.kind === "policy_hook" ? "A tool approval is pending."
+      : !attempted || isGuardrailApproval(child?.pendingApproval) ? "A guardrail requires attention."
+      : child && !this.hub.isRunnerOnline(child.runnerId) ? "The runner is offline."
+      : child?.historyQuarantine ? "The conversation is quarantined."
+      : "The session did not accept the prompt.";
+    return { status: "refused", reason: reason + " Once cleared, prompt the session to read this decision." };
   }
 
   /**
@@ -21542,7 +21600,7 @@ export class SessionsService {
     resolution: DescendantRequestResolution,
     canAccess: (sessionId: string) => boolean,
     limits: { readMs?: number; commitMs?: number; abandoned?: () => boolean } = {},
-  ): Promise<ServiceResult<SessionView & { approvedAction?: WorkflowDecisionView["approvedAction"] }>> {
+  ): Promise<ServiceResult<ApprovalResponse & Pick<WorkflowDecisionView, "approvedAction">>> {
     const { readMs = CARRY_OVER_FACTS_READ_MS, commitMs = CARRY_OVER_COMMIT_DEADLINE_MS, abandoned } = limits;
     const decision = this.db.workflowDecisionByOccurrence(occurrenceId);
     const snapshot = decision?.resourceSnapshot;
@@ -21579,7 +21637,7 @@ export class SessionsService {
     occurrenceId: string,
     resolution: DescendantRequestResolution,
     canAccess: (sessionId: string) => boolean,
-  ): ServiceResult<SessionView & { approvedAction?: WorkflowDecisionView["approvedAction"] }> {
+  ): ServiceResult<ApprovalResponse & Pick<WorkflowDecisionView, "approvedAction">> {
     const parent = this.db.getSession(parentSessionId);
     if (!parent) return fail("session not found", 404);
     const rootCampaign = this.orchestratorCampaignController(parent);
@@ -21639,7 +21697,7 @@ export class SessionsService {
         { kind: "agent", id: parentSessionId },
         canAccess,
       );
-      return resolved.ok ? ok({ ...this.db.getSession(childSessionId)!,
+      return resolved.ok ? ok({ ...this.approvalResponse(childSessionId, resolved.data!),
         ...(resolved.data?.approvedAction ? { approvedAction: resolved.data.approvedAction } : {}) }) : failAs(resolved);
     }
     const pending = pendingRequests(child.pendingApproval).find((request) => request.occurrenceId === occurrenceId);
@@ -21709,6 +21767,17 @@ export class SessionsService {
     return result;
   }
 
+  /** Disconnect clears the projected card before an in-flight human response can arrive.
+   * Recover only that exact server-owned child request. resolveWorkflowDecision still checks
+   * current ownership, policy, access and lifecycle before committing the answer. */
+  private disconnectedDecisionCard(session: SessionView, requestId: string, actor: GovernanceActor): PendingApproval | undefined {
+    if (actor.kind !== "human" || session.status !== "stopped" || this.workflowDecisionChildEnded(session)) return;
+    const decision = this.db.workflowDecisionByOccurrence(requestId);
+    if (decision?.sessionId === session.id && decision.controllingSessionId !== session.id &&
+        decision.authority === "human" && decision.status === "pending") return this.workflowDecisionApproval(decision);
+    return;
+  }
+
   /** Answer a structured agent question (pendingApproval.kind === "question"). Same guards as
    * approve(): only the pending request may be answered, and delivery precedes state mutation. */
   answerQuestion(
@@ -21722,7 +21791,7 @@ export class SessionsService {
     /** Only the server's own Full Control dismissal passes this (#4063). */
     automaticResponse?: FullControlAutomaticResponse,
     canAccess: (sessionId: string) => boolean = () => true,
-  ): ServiceResult<SessionView> {
+  ): ServiceResult<ApprovalResponse> {
     const session = this.db.getSession(sessionId);
     if (!session) return fail("session not found", 404);
     if (pendingRequests(session.pendingApproval).some((request) => request.kind === "runner_recovery")) {
@@ -21730,8 +21799,9 @@ export class SessionsService {
     }
     // An Owner Question (#4270) is presented as a question but is the owner's workflow decision: the
     // control plane resolves it, and no runner is asked.
-    const ownerQuestionCard = pendingRequests(session.pendingApproval)
-      .find((request) => request.requestId === requestId && isOwnerQuestionRequest(request));
+    const card = pendingRequests(session.pendingApproval).find((request) => request.requestId === requestId)
+      ?? this.disconnectedDecisionCard(session, requestId, actor);
+    const ownerQuestionCard = card && isOwnerQuestionRequest(card) ? card : undefined;
     // An omitted action must never erase an Owner Question's answer as a dismissal. Older
     // provider question clients retain their empty-map dismissal convention.
     action ??= ownerQuestionCard ? "submit" : Object.keys(answers).length > 0 ? "submit" : "dismiss";
@@ -21750,7 +21820,7 @@ export class SessionsService {
           { outcome: answer ? "approve" : "deny", ...(answer?.selectedOptionId ? { selectedOptionId: answer.selectedOptionId } : {}),
             ...(answer?.text ? { childMessage: answer.text } : {}) },
           actor.kind === "human" ? "human" : "orchestrator", actor, canAccess);
-        return resolved.ok ? ok(this.db.getSession(sessionId)!) : failAs(resolved);
+        return resolved.ok ? ok(this.approvalResponse(sessionId, resolved.data!)) : failAs(resolved);
       }
       return this.answerOwnerQuestion(sessionId, ownerQuestionCard.occurrenceId ?? requestId, answers, action, actor);
     }
@@ -21967,7 +22037,7 @@ export class SessionsService {
     evidenceReviewDigest?: string,
     /** Only the server's own Full Control decline passes this (#4063). */
     automaticResponse?: FullControlAutomaticResponse,
-  ): ServiceResult<SessionView> {
+  ): ServiceResult<ApprovalResponse> {
     const now = Date.now();
     this.reconcilePolicyHookTimeouts(now, sessionId);
     const session = this.db.getSession(sessionId);
@@ -21978,7 +22048,8 @@ export class SessionsService {
     // Only resolve the approval the session is actually waiting on. A stale click,
     // duplicate POST, or wrong id must not clear pendingApproval / unblock the column
     // while the runner ignores the unknown id and the agent stays parked.
-    const pending = pendingRequests(session.pendingApproval).find((request) => request.requestId === requestId) ?? session.pendingApproval;
+    const pending = pendingRequests(session.pendingApproval).find((request) => request.requestId === requestId)
+      ?? this.disconnectedDecisionCard(session, requestId, actor) ?? session.pendingApproval;
     // A card a newer request replaced names its replacement (#4066); a workflow card's requestId is its occurrenceId.
     if (pending?.requestId !== requestId) {
       const replaced = this.db.workflowDecisionByOccurrence(requestId);
@@ -22071,7 +22142,7 @@ export class SessionsService {
         actor,
         canAccess,
       );
-      return resolved.ok ? ok(this.db.getSession(sessionId)!) : failAs(resolved);
+      return resolved.ok ? ok(this.approvalResponse(sessionId, resolved.data!)) : failAs(resolved);
     }
 
     // A hook ask is already parked inside Claude's live PreToolUse invocation. Persist the

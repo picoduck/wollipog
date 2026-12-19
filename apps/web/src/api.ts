@@ -111,6 +111,7 @@ import type {
   SessionEvent,
   SessionFileEntry,
   SessionView,
+  ApprovalResponse,
   SessionProviderAccountOptionsResponse,
   SwitchSessionProviderAccountResponse,
   ProviderAuthenticationAccountOptionsResponse,
@@ -1084,7 +1085,7 @@ export function createApiClient(transport: ApiTransport) {
     ),
 
   approve: (id: string, body: ApproveRequest) =>
-    req<SessionView>(`/api/sessions/${id}/approve`, {
+    req<ApprovalResponse>(`/api/sessions/${id}/approve`, {
       method: "POST",
       body: JSON.stringify(body),
     }),
@@ -1137,7 +1138,7 @@ export function createApiClient(transport: ApiTransport) {
     }),
 
   answerQuestion: (id: string, body: { requestId: string; occurrenceId?: string; answers: Record<string, string | string[]>; action?: "submit" | "dismiss" }) =>
-    req<SessionView>(`/api/sessions/${id}/answer`, {
+    req<ApprovalResponse>(`/api/sessions/${id}/answer`, {
       method: "POST",
       body: JSON.stringify({ ...body, action: body.action ?? "submit" }),
     }),

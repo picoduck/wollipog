@@ -26785,6 +26785,12 @@ export class ControlPlaneDb {
       .map(workflowDecisionFromRow).filter((d): d is WorkflowDecisionView => d !== null);
   }
 
+  workflowDecisionResume(occurrenceId: string) {
+    return this.stmt(
+      "SELECT resume_state AS state, resume_command_id AS commandId FROM workflow_decisions WHERE occurrence_id=? AND resume_state IS NOT NULL",
+    ).get(occurrenceId) as { state: WorkflowDecisionResumeState; commandId: string | null } | undefined;
+  }
+
   setWorkflowDecisionResume(
     occurrenceId: string,
     state: WorkflowDecisionResumeState,

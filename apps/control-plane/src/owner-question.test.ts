@@ -161,6 +161,7 @@ test("a child clarification reaches the owner as a question and returns free tex
       { [OWNER_QUESTION_ANSWER_ID]: "Use both approaches.", [OWNER_QUESTION_NOTE_ID]: "Keep the existing API." },
       h.owner, "submit", undefined, decision.occurrenceId);
     assert.ok(answered.ok, answered.error ?? "answered");
+    assert.equal(answered.data?.resumeDelivery?.status, "queued");
     assert.equal(h.db.workflowDecisionByOccurrence(decision.occurrenceId)!.status, "consumed", "an answer leaves no consumable grant");
     const prompt = h.prompts("child").find((text) => text.includes(decision.occurrenceId))!;
     assert.match(prompt, /Use both approaches\.\n\nKeep the existing API\./u);

@@ -17,6 +17,7 @@ import React, {
   type ReactNode,
   type RefObject,
 } from "react";
+import { useDecisionResponse } from "./useDecisionResponse.js";
 import { useApi } from "../api-context.js";
 import { useInstanceScope } from "../instance-scope.js";
 import { KEYBOARD_EDITABLE, TOUCH_PHONE_MEDIA } from "../mobile-viewport.js";
@@ -212,6 +213,7 @@ export function ComposerQuestionResponse({
   revealRef,
   recovery = false,
 }: ComposerQuestionResponseProps) {
+  const reportDecision = useDecisionResponse();
   const api = useApi();
   const instanceScope = useInstanceScope();
   const operationKey = isAsync && occurrenceId ? `${requestId}:${occurrenceId}` : requestId;
@@ -473,7 +475,7 @@ export function ComposerQuestionResponse({
         ...(occurrenceId ? { occurrenceId } : {}),
         answers,
         action,
-      });
+      }).then(reportDecision);
       if (liveRequestRef.current !== submittedRequest) return;
       clearQuestionDrafts(sessionId, answerKey);
       onExit("resolved");

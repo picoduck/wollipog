@@ -27626,7 +27626,7 @@ test("file-based screenshot attach fixes the session, kind, and encoding and bou
 });
 
 /** A campaign root with one child whose typed PR merges its Orchestrator owns (#1650 fixtures). */
-function worktreeRecoveryCampaign(protocolVersion = PROTOCOL_VERSION) {
+function worktreeRecoveryCampaign(protocolVersion = PROTOCOL_VERSION, mergeOwner: "human" | "orchestrator" = "orchestrator") {
   const harness = makeHarness();
   const { db, svc } = harness;
   const meta = runnerMeta();
@@ -27653,7 +27653,7 @@ function worktreeRecoveryCampaign(protocolVersion = PROTOCOL_VERSION) {
   db.updateSessionStatus(child.id, "running", Date.now());
   assert.ok(svc.setParentControlPolicy(root.id, {
     implementation_question: "orchestrator",
-    pr_merge: "orchestrator",
+    pr_merge: mergeOwner,
     merged_branch_deletion: "orchestrator",
     follow_up_issue_publication: "orchestrator",
     ui_evidence_approval: "human",
@@ -27687,6 +27687,7 @@ function worktreeRecoveryCampaign(protocolVersion = PROTOCOL_VERSION) {
     const resolved = svc.resolveDescendantRequest(root.id, child.id, occurrenceId,
       { action: "resolve_workflow_decision", outcome: "approve" }, () => true);
     assert.ok(resolved.ok, resolved.error);
+    return resolved.data!;
   };
   /** The runner's report of the child: parked for recovery, or recovered and idle. */
   const runnerReports = (worktreeRecovery: typeof recovery | null, status: SessionStatus) =>
@@ -28097,6 +28098,7 @@ test("a resume held before its runner downgraded is sent once on the ordinary pa
       message.text.includes(`[Wollipog Workflow Decision — ${merge.occurrenceId}]`));
     f.runnerReports(null, "idle");
     assert.equal(ordinary().length, 1);
+    assert.equal(svc.workflowDecision(child.id, merge.occurrenceId).data?.resumeDelivery?.status, "uncertain");
     assert.equal(f.resumeState(merge.occurrenceId), "delivered", "the ordinary prompt settles the held resume");
     svc.retryDuePrompts(Date.now() + 5_000);
     svc.retryDuePrompts(Date.now() + 10_000);
@@ -28397,6 +28399,7 @@ test("a resume the runner refuses returns the child to idle rather than leaving 
       state: "failed", revision: 1, code: "COMMAND_CANCELLED", error: "session command queue is full",
     }), true);
     assert.equal(f.resumeState(merge.occurrenceId), "failed");
+    assert.equal(svc.workflowDecision(child.id, merge.occurrenceId).data?.resumeDelivery?.status, "refused");
     assert.equal(db.getSession(child.id)?.status, "idle", "nothing started, so the child is as idle as it was");
 
     // A child still inside its turn queues the resume behind that turn and stays running.
@@ -28414,12 +28417,79 @@ test("a resume the runner refuses returns the child to idle rather than leaving 
   try {
     const merge = legacy.requestMerge(1654);
     legacy.svc.onSessionStatus(legacy.child.id, "idle");
-    legacy.approve(merge.occurrenceId);
+    assert.equal(legacy.approve(merge.occurrenceId).resumeDelivery?.status, "uncertain");
     assert.equal(legacy.db.getSession(legacy.child.id)?.status, "running");
   } finally {
     legacy.db.close();
   }
 });
+
+for (const owner of ["human", "orchestrator"] as const) {
+  for (const scenario of ["offline", "budget", "online"] as const) {
+    test(`${owner} resolution reports the decision resume when ${scenario} (#1736)`, () => {
+      const f = worktreeRecoveryCampaign(PROTOCOL_VERSION, owner);
+      const { db, svc, child, root } = f;
+      try {
+        if (scenario === "budget") {
+          db.updateSessionCostBudget(child.id, 1, Date.now());
+          svc.applySessionRuntimeUpdate(RUNNER_ID, snapshot({
+            id: child.id, status: "idle", worktreePath: f.worktreePath, costUsd: 2,
+          }));
+        }
+        const { occurrenceId } = f.requestMerge(1736);
+        if (scenario === "offline") {
+          f.parentOnOtherRunner();
+          f.hub.online = false;
+          svc.failRunnerSessions(RUNNER_ID);
+          assert.equal(svc.approve(child.id, occurrenceId, "approve", { kind: "human", id: "local" },
+            undefined, () => false).ok, false);
+          assert.equal(db.workflowDecisionByOccurrence(occurrenceId)?.status, "pending");
+        }
+        const resolve = () => owner === "human" ? svc.approve(child.id, occurrenceId, "approve")
+          : svc.resolveDescendantRequest(root.id, child.id, occurrenceId,
+            { action: "resolve_workflow_decision", outcome: "approve" }, () => true);
+        const result = resolve();
+        assert.ok(result.ok, result.error);
+        assert.equal(result.data?.resumeDelivery?.status, scenario === "budget" ? "refused" : "queued");
+        assert.equal(resolve().ok, false);
+        const prompts = () => f.resolutionPrompts(occurrenceId);
+        if (scenario === "budget") {
+          assert.match(result.data?.resumeDelivery?.reason ?? "", /budget/i);
+          assert.equal(prompts().length, 0);
+          // The human must clear the guardrail first. A manual wake-up can then point at
+          // the committed decision without repeating the approval or racing automatic replay.
+          const retry = () => svc.prompt(child.id, `Read workflow decision ${occurrenceId} and continue.`);
+          assert.equal(retry().ok, false);
+          const budget = db.getSession(child.id)!.pendingApproval!;
+          assert.ok(svc.approve(child.id, budget.requestId, "continue").ok);
+          assert.ok(retry().ok);
+          assert.equal(svc.workflowDecision(child.id, occurrenceId).data?.status, "approved");
+          svc.retryDuePrompts(Date.now() + 30_000, RUNNER_ID);
+          assert.equal(prompts().length, 0);
+          return;
+        }
+        if (scenario === "offline") {
+          assert.match(result.data?.resumeDelivery?.reason ?? "", /offline/i);
+          assert.equal(prompts().length, 0);
+          f.hub.online = true;
+          f.runnerReports(null, "idle");
+          svc.retryDuePrompts(Date.now(), RUNNER_ID);
+        }
+        const commandId = prompts()[0]!.commandId;
+        const read = () => svc.workflowDecision(child.id, occurrenceId).data?.resumeDelivery?.status;
+        f.receipt(commandId, "accepted", 1);
+        assert.equal(read(), "queued");
+        f.receipt(commandId, "started", 2);
+        f.receipt(commandId, "started", 2);
+        assert.equal(read(), "delivered");
+        svc.retryDuePrompts(Date.now() + 30_000, RUNNER_ID);
+        assert.equal(new Set(prompts().map((prompt) => prompt.commandId)).size, 1);
+      } finally {
+        db.close();
+      }
+    });
+  }
+}
 
 test("a decision resolved while the child's runner is offline is delivered exactly once after the runner reconnects (#1759)", () => {
   const f = worktreeRecoveryCampaign();

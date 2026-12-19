@@ -6,6 +6,7 @@ import {
   prioritizedPendingRequests, validateQuestionAnswers, type AssistantOwnerConfirmation,
   type AssistantThread, type PendingApproval, type SessionView,
 } from "@wollipog/protocol";
+import { useDecisionResponse } from "./useDecisionResponse.js";
 import { useApi } from "../api-context.js";
 import { assistantConfirmationOutcome, pendingAssistantConfirmations } from "../assistant-confirmations.js";
 import type { LaunchedWork } from "../assistant-launched-work.js";
@@ -247,6 +248,7 @@ function WaitingCard({ item, now, busy, begin, finish, onConfirmationAnswered, o
   onConfirmationAnswered: (thread: AssistantThread) => void;
   onCampaignAnswered: (action: "approve" | "deny") => void;
 }) {
+  const reportDecision = useDecisionResponse();
   const api = useApi();
   const { navigate, loadSession } = useStoreActions();
   const { showToast } = useFeedback();
@@ -302,7 +304,7 @@ function WaitingCard({ item, now, busy, begin, finish, onConfirmationAnswered, o
             loadSession(await api.answerQuestion(session.id, {
               requestId: request.requestId, ...(request.occurrenceId ? { occurrenceId: request.occurrenceId } : {}),
               answers, action: "submit",
-            }));
+            }).then(reportDecision));
           } finally {
             release();
           }
