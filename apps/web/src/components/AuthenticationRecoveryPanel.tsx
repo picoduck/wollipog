@@ -20,7 +20,7 @@ type Loadable<T> =
 
 /** Only a runner-owned recovery card can act on an account. The retained-messages follow-up and
  * the dismiss-only card for contexts the runner cannot probe offer neither Recheck nor Cancel. */
-export function authenticationRecoveryPanelApplies(session: SessionView, approval: PendingApproval): boolean {
+export function authenticationRecoveryPanelApplies(session: Pick<SessionView, "driver">, approval: PendingApproval): boolean {
   return approval.kind === "authentication" && !approval.requestId.endsWith(":retained-messages") &&
     approval.context?.providerRecoveryBaseline !== true &&
     !approval.options.some(option => option.optionId.startsWith("auth:baseline:") && option.optionId !== "auth:baseline:preview") &&
@@ -31,9 +31,9 @@ export function authenticationRecoveryPanelApplies(session: SessionView, approva
 /** Both bound and Machine-default sessions can recover with a compatible account on their
  * Machine when the runner supports selection and no sign-in is in progress. */
 export function authenticationAccountChoiceApplies(
-  session: SessionView,
+  session: Pick<SessionView, "driver">,
   approval: PendingApproval,
-  runner: RunnerView | undefined,
+  runner: Pick<RunnerView, "protocolVersion"> | undefined,
 ): boolean {
   return authenticationRecoveryPanelApplies(session, approval) &&
     !approval.options.some((option) => option.optionId === "auth:cancel") &&

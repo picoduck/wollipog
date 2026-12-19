@@ -16277,6 +16277,11 @@ export class SessionManager {
     if (this.roleConversionPending(sessionId)) return { ok: false, error: "wait for the session role change to finish before switching accounts" };
     const meta = this.store.readMeta(sessionId);
     if (!meta) return { ok: false, error: "session not found" };
+    // An ordinary switch can race a newly parked incident. Its binding patch clears the
+    // recovery record, so only the card-correlated, identity-checked selection may cross it.
+    if (meta.providerAuthBlock) {
+      return { ok: false, error: "Authentication is required. Review the latest sign-in request before switching accounts." };
+    }
     if (!meta.providerAccountId || !meta.providerAccountProvider || !meta.providerCredentialHome) {
       return { ok: false, error: "this session is not bound to a configured provider account" };
     }
@@ -17214,7 +17219,12 @@ export class SessionManager {
       const ownsGeneration = this.launchGenerations.get(sessionId) === launchGeneration;
       const retirementPending = this.closing.has(sessionId);
       if (!launched && ownsGeneration && !superseded) {
-        this.rejectPreLaunchQueue(sessionId, options.queueFailureReason());
+        // An authentication replacement can be retried from the same card. Keep its
+        // unsubmitted FIFO visible and removable across failed launches and reconnects.
+        const incident = this.store.readMeta(sessionId)?.providerAuthBlock;
+        if (!options.approvedAuthentication || incident?.recoveryId !== options.approvedAuthentication.recoveryId) {
+          this.rejectPreLaunchQueue(sessionId, options.queueFailureReason());
+        }
       }
       if (this.preLaunchAdmissionGenerations.get(sessionId) === launchGeneration) {
         this.preLaunchAdmissionGenerations.delete(sessionId);
@@ -27226,6 +27236,9 @@ export class SessionManager {
       if (block?.loginOperationId) this.providerAuthRecovery?.cancel(block.credentialScopeId);
       const current = this.store.readMeta(sessionId);
       if (!current || current.pendingApproval?.requestId !== requestId) return;
+      if (block && !this.active.has(sessionId)) {
+        this.rejectPreLaunchQueue(sessionId, "authentication recovery was dismissed before these messages were sent");
+      }
       const retainedPrompt = !!current.providerAuthBlock?.retry ||
         Boolean(current.providerAuthBlock?.durableRetries?.length);
       const durableRetries = current.providerAuthBlock?.durableRetries ?? [];
@@ -27629,7 +27642,13 @@ export class SessionManager {
         (meta.driver === "codex-app-server" || credentialContextChanged);
       const candidateSessionId = meta.sessionId;
       const staleEntry = acceptedIdentityChanged ? this.active.get(candidateSessionId) : undefined;
-      if (staleEntry) {
+      // Verify the replacement before consuming retained work even when the old process
+      // is gone. Retry also owns any live FIFO parked by a failed replacement.
+      const waitingForLaunch = !this.active.has(candidateSessionId) && Boolean(
+        this.preLaunchQueues.get(candidateSessionId)?.length ||
+        (credentialContextChanged && (retry || block.durableRetries?.length)),
+      );
+      if (staleEntry || waitingForLaunch) {
         const replacement = await this.replaceProviderProcess(candidateSessionId, staleEntry, {
           replacementMeta: () => this.store.readMeta(candidateSessionId) ?? undefined,
           queueFailureReason: () => credentialContextChanged
@@ -27649,7 +27668,7 @@ export class SessionManager {
           if (current?.providerAuthBlock?.recoveryId === block.recoveryId && current.status !== "stopped") {
             const preflightReparked = current.providerAuthBlock.reason !== block.reason;
             const provider = providerDisplayName(current.driver);
-            const detail = credentialContextChanged
+            const detail = credentialContextChanged || waitingForLaunch
               ? replacement.status === "lock_unavailable"
                 ? "Another runner owns this session. Choose Retry after that runner releases it."
                 : replacement.status === "retirement_failed"

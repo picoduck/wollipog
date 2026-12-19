@@ -850,7 +850,7 @@ function initialModel(): FixtureModel {
           kind: "authentication",
           requestId: "provider-auth:switch-account",
           title: "Authentication Required — Codex",
-          options: [],
+          options: [{ optionId: "auth:revalidate", name: "Retry", kind: "allow_once" }],
         },
       } : {}),
     });
@@ -2452,6 +2452,8 @@ const switchAccountOptions: SessionProviderAccountOption[] = SWITCH_ACCOUNTS ===
 ] : [
   switchAccountOption("acct-work", "work.me@example.com", "fresh", 78, 39),
   switchAccountOption("acct-spare", "spare.me@example.org", "stale", 18, 64),
+  ...(SWITCH_ACCOUNTS === "auth" ? Array.from({ length: 6 }, (_, index) =>
+    switchAccountOption(`acct-team-${index}`, `Engineering team for the extended international project ${index + 1}`, "fresh", 83, 56)) : []),
 ];
 
 /** The accounts the endpoint will not offer in the `reasons` variant; the others predate the list. */

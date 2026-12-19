@@ -1,3 +1,4 @@
+import { expectFullyInViewport, expectNoHorizontalOverflow } from "./layout-invariants.js";
 import { waitForSessionPreview } from "./session-readiness.js";
 import { expect, test, type Page } from "@playwright/test";
 
@@ -80,10 +81,19 @@ test("the endpoint's reasons tell a used-up window from a missing usage reading 
   await expect(dialog.getByRole("button", { name: "Switch Account", exact: true })).toBeEnabled();
 });
 
-test("a session blocked on authentication is not promised that queued messages move", async ({ page }) => {
-  const dialog = await openSwitchAccount(page, "auth");
-  await expect(dialog.locator(".switch-account-rule")).toHaveText("A turn that is running finishes on the current account.");
-});
+for (const width of [390, 1440]) {
+  test(`authentication recovery explains uncertain delivery above a long account list at ${width}px`, async ({ page }) => {
+    const dialog = await openSwitchAccount(page, "auth", width, width === 390 ? 844 : 900);
+    await expect(dialog.getByRole("radio")).toHaveCount(10);
+    await expect(dialog.locator(".switch-account-rule")).toContainText("check the conversation before resending");
+    await expectNoHorizontalOverflow(dialog);
+    await expectFullyInViewport(dialog.locator(".switch-account-rule"));
+    await expectFullyInViewport(dialog.locator(".choice-row").nth(1));
+    const primary = dialog.getByRole("button", { name: "Switch Account", exact: true });
+    await expect(primary).toBeEnabled();
+    await expectFullyInViewport(primary);
+  });
+}
 
 test("with no other account, the dialog sends the person to Connections", async ({ page }) => {
   const dialog = await openSwitchAccount(page, "none");

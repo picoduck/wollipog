@@ -1,6 +1,7 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import {
   pendingRequests,
+  runnerSupportsProtocol,
   type ProviderAccountDefinition,
   type SessionProviderAccountOption,
   type SessionProviderAccountUnavailable,
@@ -12,6 +13,7 @@ import {
 import { useApi } from "../api-context.js";
 import { isPersonalIdentifier } from "../personal-identifiers.js";
 import { Modal } from "./common.js";
+import { authenticationAccountChoiceApplies } from "./AuthenticationRecoveryPanel.js";
 import { AccountRows, AccountsHead, type AccountRowAccount, type CurrentAccountRow } from "./AccountChoice.js";
 import { Notice } from "./Notice.js";
 import { useRerenderIn } from "./RelativeTime.js";
@@ -45,6 +47,7 @@ function listedAccount(option: SessionProviderAccountOption): AccountRowAccount 
  */
 export function SwitchAccountDialog({
   session,
+  runnerProtocolVersion,
   machineName,
   machineAccounts,
   onClose,
@@ -53,6 +56,7 @@ export function SwitchAccountDialog({
   returnFocusRef,
 }: {
   session: Pick<SessionView, "id" | "driver" | "providerAccountId" | "providerAccountLabel" | "pendingApproval">;
+  runnerProtocolVersion: number | null | undefined;
   /** The Machine's name, for the description and the removed-account sentence. */
   machineName?: string;
   /** The Machine's provider accounts, as the dashboard last received them. Unknown when absent, so
@@ -84,6 +88,17 @@ export function SwitchAccountDialog({
   const provider = accountProvider(session.driver);
   const providerName = provider === "claude" ? "Claude" : "Codex";
   const currentId = session.providerAccountId ?? "";
+  // A dashboard refresh must not turn a recovery choice into an ordinary switch or
+  // authorize a different incident while the dialog is open.
+  const authentication = pendingRequests(session.pendingApproval).find(request => request.kind === "authentication");
+  const [opened] = useState({ requestId: authentication?.requestId, account: currentId, sessionId: session.id });
+  const changed = opened.sessionId !== session.id || opened.requestId !== authentication?.requestId ||
+    (authentication && opened.account !== currentId);
+  const legacy = runnerProtocolVersion != null &&
+    !runnerSupportsProtocol(runnerProtocolVersion, "providerAuthenticationAccountRecovery");
+  const recovery = authentication && session.pendingApproval?.requestId === authentication.requestId &&
+    authenticationAccountChoiceApplies(session, authentication, { protocolVersion: runnerProtocolVersion ?? null });
+  const blocked = changed || (authentication && !legacy && !recovery);
 
   useEffect(() => {
     let cancelled = false;
@@ -135,14 +150,21 @@ export function SwitchAccountDialog({
   };
 
   const submit = async () => {
-    if (submittingRef.current || !selectedId || options === null || loadError !== null) return;
+    if (blocked || submittingRef.current || !selectedId || options === null || loadError !== null) return;
     submittingRef.current = true;
     setSubmitting(true);
     setError(null);
     try {
-      const result = await api.switchSessionProviderAccount(session.id, selectedId);
+      let scheduled = false;
+      if (recovery && authentication) {
+        await api.selectAuthenticationAccount(session.id, {
+          requestId: authentication.requestId, providerAccountId: selectedId, expectedProviderAccountId: currentId,
+        });
+      } else {
+        ({ scheduled } = await api.switchSessionProviderAccount(session.id, selectedId));
+      }
       onClose();
-      onSwitched(result.scheduled);
+      onSwitched(scheduled);
     } catch (cause) {
       setError((cause as Error).message);
     } finally {
@@ -192,10 +214,15 @@ export function SwitchAccountDialog({
   const shownLabels = [...(current && !current.removedFrom ? [current.label] : []), ...accounts.map((account) => account.label)];
   const [revealed, toggleReveal] = useAccountIdentifierReveal(JSON.stringify([session.id, currentId, current?.label, accounts.map((account) => [account.id, account.label])]));
 
-  // A message sent while the session waits for sign-in stays with that sign-in (#1668), so the body
-  // promises the queue moves only when nothing is waiting for authentication.
-  const authenticationBlocked = pendingRequests(session.pendingApproval)
-    .some((request) => request.kind === "authentication");
+  const rule = changed
+    ? "The sign-in request changed. Close this dialog and review the session before switching."
+    : blocked
+    ? "Review the sign-in request in this session before switching accounts."
+    : recovery
+    ? "Only unsent messages run after recovery. If delivery was uncertain, check the conversation before resending."
+    : authentication
+    ? "This runner may lose queued messages when switching. Finish signing in first or update the runner."
+    : "A turn that is running finishes on the current account. Queued messages go to the new one.";
 
   const unavailable = options !== null && !noOthers && !canChoose;
   const ready = options !== null && loadError === null;
@@ -220,7 +247,7 @@ export function SwitchAccountDialog({
               className="btn primary"
               busy={submitting}
               progress="Switching the account…"
-              disabled={!ready || !selectedId}
+              disabled={blocked || !ready || !selectedId}
               aria-describedby={unavailable ? reasonId : undefined}
               onClick={() => void submit()}
             >
@@ -244,10 +271,7 @@ export function SwitchAccountDialog({
         </State>
       ) : (
         <>
-          <p className="switch-account-rule">
-            A turn that is running finishes on the current account.
-            {!authenticationBlocked && " Queued messages go to the new one."}
-          </p>
+          <p className="switch-account-rule">{rule}</p>
           {loadError ? (
             <State variant="error" compact title="Accounts Unavailable">{loadError}</State>
           ) : options === null ? (
