@@ -11214,3 +11214,20 @@ test("provider activity is a live projection, cleared on disconnect, restart, le
     assert.equal(db.getSession("other-driver")?.backgroundWorkState, undefined);
   } finally { db.close(); }
 });
+
+test("stream coverage is certified only once the runner history cache is complete (#5222)", () => {
+  const db = withRunner();
+  try {
+    db.createSession(newSession());
+    assert.equal(db.sessionStreamCoverage("sess-1"), undefined, "an unknown runner history vouches for nothing");
+    db.reconcileRunnerHistory("sess-1", 7, 2);
+    assert.equal(db.sessionStreamCoverage("sess-1"), undefined, "a cache below the runner tail vouches for nothing");
+    const applied = db.appendHydratedPage("sess-1", { afterSeq: 0, historyEpoch: 7, eventEpoch: 0 }, [
+      { seq: 1, ts: 1, payload: { kind: "user_message", text: "first" } },
+      { seq: 2, ts: 2, payload: { kind: "agent_message", text: "second" } },
+    ]);
+    assert.equal(applied.applied, true);
+    assert.deepEqual(db.sessionStreamCoverage("sess-1"), { eventEpoch: 0, throughSeq: 2 });
+    assert.equal(db.sessionStreamCoverage("missing"), undefined);
+  } finally { db.close(); }
+});

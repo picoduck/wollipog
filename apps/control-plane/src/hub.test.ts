@@ -223,6 +223,7 @@ const snapshotDb = {
   listProjectsForPrincipal: () => [],
   listSessionReminders: () => [],
   worktreeSetupNoticeDismissals: () => [],
+  sessionStreamCoverage: () => undefined,
 } as unknown as ControlPlaneDb;
 
 test("worktree setup notice dismissals snapshot and fan out only to the owning user", () => {
@@ -1011,6 +1012,41 @@ test("subscription replacement is acknowledged in writer order and revisions are
     ok: false, reason: "stale_revision",
   });
   assert.equal(sent.length, 1, "a stale replacement is never acknowledged");
+});
+
+test("every subscription acknowledgement certifies stream coverage for each accepted session (#5222)", () => {
+  const reads: string[] = [];
+  const db = {
+    ...snapshotDb,
+    sessionStreamCoverage: (sessionId: string) => {
+      reads.push(sessionId);
+      return sessionId === "missing" ? undefined : { eventEpoch: 3, throughSeq: sessionId === "s1" ? 41 : 7 };
+    },
+  } as unknown as ControlPlaneDb;
+  const hub = new Hub(db);
+  const sent: string[] = [];
+  const socket: Socket = { send: (data) => sent.push(data) };
+  hub.addUiClient(socket);
+  sent.length = 0;
+
+  hub.setUiSessionSubscriptions(socket, 1, ["s1", "missing"], 100);
+  assert.deepEqual(JSON.parse(sent.at(-1)!), {
+    type: "session_subscriptions_applied", revision: 1, sessionIds: ["missing", "s1"],
+    coverage: [{ sessionId: "s1", eventEpoch: 3, throughSeq: 41 }],
+  });
+  reads.length = 0;
+  // A kept session is certified again: a reader that ignored the first acknowledgement as
+  // superseded still learns its coverage from this one.
+  hub.setUiSessionSubscriptions(socket, 2, ["s1", "s2"], 101);
+  assert.deepEqual(reads, ["s1", "s2"]);
+  assert.deepEqual(JSON.parse(sent.at(-1)!), {
+    type: "session_subscriptions_applied", revision: 2, sessionIds: ["s1", "s2"],
+    coverage: [{ sessionId: "s1", eventEpoch: 3, throughSeq: 41 }, { sessionId: "s2", eventEpoch: 3, throughSeq: 7 }],
+  });
+  hub.setUiSessionSubscriptions(socket, 3, ["missing"], 102);
+  assert.deepEqual(JSON.parse(sent.at(-1)!), {
+    type: "session_subscriptions_applied", revision: 3, sessionIds: ["missing"],
+  }, "a session without a certificate is acknowledged without coverage");
 });
 
 test("subscription admission bounds repeated authorization work per caller", () => {

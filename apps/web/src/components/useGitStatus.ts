@@ -62,6 +62,12 @@ export interface GitStatus {
   /** Changes for imperative status refreshes and mutation-carried status, so the richer summary
    * follows Review actions without duplicating its ordinary paired mount request. */
   mutationRevision: number;
+  /** Settles when no status read is in flight or waiting to start. A session's first summary waits
+   * on it, so opening a session never runs the same local repository read twice on the runner at
+   * once (#5222). It resolves, once, to the runner's token for the settled read's local collection,
+   * which that summary passes on so the runner reuses the collection instead of repeating it. A
+   * waiter whose `stillWanted` reports false when the read settles leaves the token to the next. */
+  whenSettled?: (stillWanted?: () => boolean) => Promise<string | undefined>;
 }
 
 export interface GitSummary {
@@ -73,6 +79,9 @@ export interface GitSummary {
   error: string | null;
   errorCode: string | null;
   refresh: () => Promise<void>;
+  /** The session's first summary while it is in flight; undefined once a summary has settled or
+   * while none is running. The paired status reader waits on it at a lifecycle boundary (#5222). */
+  whenFirstSettled?: () => Promise<void> | undefined;
 }
 
 /**
@@ -88,8 +97,17 @@ export function useGitStatus(
   runnerOnline: boolean,
   richGitSupported = false,
   reconnectRevision = 0,
+  /** The paired summary's first read while in flight; a lifecycle status read starts after it. */
+  beforeStatus?: () => Promise<void> | undefined,
 ): GitStatus {
   const api = useApi();
+  const beforeStatusRef = useRef(beforeStatus);
+  beforeStatusRef.current = beforeStatus;
+  // Counts lifecycle reads, so one waiting on the summary knows a newer boundary superseded it.
+  const issuedStatusRef = useRef(0);
+  const deferredStatusRef = useRef<Promise<void> | null>(null);
+  // The runner's token for the local collection behind the latest applied status read.
+  const collectionRef = useRef<{ sessionId: string; collection: string } | null>(null);
   const sessionId = session?.id ?? "";
   const worktreePath = session?.worktreePath ?? null;
   const readable = Boolean(session && (worktreePath || richGitSupported));
@@ -177,6 +195,8 @@ export function useGitStatus(
             activeSessionRef.current !== sessionId ||
             !enabledRef.current
           ) return;
+          collectionRef.current = typeof data.statusCollection === "string"
+            ? { sessionId, collection: data.statusCollection } : null;
           setRead({
             sessionId,
             value: data.status ?? null,
@@ -193,6 +213,7 @@ export function useGitStatus(
             activeSessionRef.current !== sessionId ||
             !enabledRef.current
           ) return;
+          collectionRef.current = null;
           const errorCode = error instanceof ApiError ? error.code ?? null : null;
           if (backgroundRead && !isGitNoRepositoryError(messageFor(error), errorCode)) return;
           setRead((current) => ({
@@ -287,7 +308,25 @@ export function useGitStatus(
     );
     if (enteredActiveWithoutAnotherBoundary) return;
     const background = read.sessionId === sessionId && read.settled;
-    void requestStatus(true, background);
+    const issued = ++issuedStatusRef.current;
+    deferredStatusRef.current = null;
+    // A boundary that lands while the session's first summary is still running would otherwise
+    // run a second local repository read beside it; start this one when that summary settles
+    // (#5222). A newer boundary, or a change of session, worktree or availability, drops it.
+    const summaryRead = beforeStatusRef.current?.();
+    if (!summaryRead) {
+      void requestStatus(true, background);
+      return;
+    }
+    const deferred: Promise<void> = summaryRead.catch(() => undefined).then(() => {
+      const latest = lifecycleRef.current;
+      if (!mountedRef.current || issuedStatusRef.current !== issued || !latest?.enabled ||
+          latest.sessionId !== sessionId || latest.worktreePath !== worktreePath) return;
+      return requestStatus(true, background);
+    }).finally(() => {
+      if (deferredStatusRef.current === deferred) deferredStatusRef.current = null;
+    });
+    deferredStatusRef.current = deferred;
   }, [enabled, reconnectRevision, requestStatus, sessionId, turnActive, worktreePath]);
 
   // A single timeout is owned only while this rich session is online, idle, and visible.
@@ -345,6 +384,7 @@ export function useGitStatus(
 
   const install = useCallback((status: GitStatusInfo) => {
     if (!sessionId || activeSessionRef.current !== sessionId) return;
+    collectionRef.current = null;
     requestRef.current += 1;
     trailingRef.current = false;
     trailingForegroundRef.current = false;
@@ -362,6 +402,16 @@ export function useGitStatus(
     resetPollWindow();
   }, [resetPollWindow, sessionId]);
 
+  const whenSettled = useCallback(
+    (stillWanted?: () => boolean) => (deferredStatusRef.current ?? inFlightRef.current ?? Promise.resolve()).then(() => {
+      if (stillWanted && !stillWanted()) return undefined;
+      const kept = collectionRef.current;
+      collectionRef.current = null;
+      return kept?.sessionId === activeSessionRef.current ? kept.collection : undefined;
+    }),
+    [],
+  );
+
   const current = read.sessionId === sessionId ? read : emptyRead<GitStatusInfo>(sessionId);
   return useMemo(
     () => ({
@@ -376,8 +426,9 @@ export function useGitStatus(
       refreshStatusOnly,
       install,
       mutationRevision,
+      whenSettled,
     }),
-    [current, install, mutationRevision, refresh, refreshStatusOnly],
+    [current, install, mutationRevision, refresh, refreshStatusOnly, whenSettled],
   );
 }
 
@@ -388,8 +439,19 @@ export function useGitSummary(
   richGitSupported = false,
   mutationRevision = 0,
   reconnectRevision = 0,
+  /** The paired status reader's settlement; a session's first summary starts after it. */
+  afterStatus?: (stillWanted?: () => boolean) => Promise<string | undefined>,
 ): GitSummary {
   const api = useApi();
+  const afterStatusRef = useRef(afterStatus);
+  afterStatusRef.current = afterStatus;
+  // Counts summaries this reader's lifecycle has issued, so a waiting one knows it was superseded.
+  const issuedSummaryRef = useRef(0);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
   const sessionId = session?.id ?? "";
   const worktreePath = session?.worktreePath ?? null;
   const readable = Boolean(session && (worktreePath || richGitSupported));
@@ -413,7 +475,7 @@ export function useGitSummary(
   activeSessionRef.current = sessionId;
   enabledRef.current = enabled;
 
-  const requestSummary = useCallback((background = false): Promise<void> => {
+  const requestSummary = useCallback((background = false, reuseStatusCollection?: string): Promise<void> => {
     if (!sessionId || !enabledRef.current || activeSessionRef.current !== sessionId) {
       return Promise.resolve();
     }
@@ -431,7 +493,7 @@ export function useGitSummary(
       return inFlightRef.current;
     }
 
-    const launch = (backgroundRead = false): Promise<void> => {
+    const launch = (backgroundRead = false, reuse?: string): Promise<void> => {
       const requestId = ++requestRef.current;
       if (!backgroundRead) {
         setRead((current) => ({
@@ -445,7 +507,7 @@ export function useGitSummary(
       let requestPromise: Promise<void>;
       requestPromise = (async () => {
         try {
-          const data = await api.gitSummary(sessionId);
+          const data = await api.gitSummary(sessionId, reuse);
           if (
             requestRef.current !== requestId ||
             activeSessionRef.current !== sessionId ||
@@ -498,12 +560,18 @@ export function useGitSummary(
       return requestPromise;
     };
 
-    return launch(background);
+    return launch(background, reuseStatusCollection);
   }, [api, sessionId, worktreePath]);
 
   const refresh = useCallback(
     () => requestSummary(false),
     [requestSummary],
+  );
+  const firstSettledRef = useRef(false);
+  firstSettledRef.current = read.sessionId === sessionId && read.settled;
+  const whenFirstSettled = useCallback(
+    () => firstSettledRef.current ? undefined : inFlightRef.current ?? undefined,
+    [],
   );
 
   useEffect(() => {
@@ -537,7 +605,27 @@ export function useGitSummary(
     );
     if (enteredActiveWithoutAnotherBoundary) return;
     const background = read.sessionId === sessionId && read.settled;
-    void requestSummary(background);
+    const issued = ++issuedSummaryRef.current;
+    // Opening a session reads its status and summary together, and both run the session's local
+    // repository status on the runner. Until this reader has a settled summary for the session,
+    // start the summary once the status read settles, naming that read's local collection so a
+    // runner that still holds it reuses it and the forge lookup is the only work the summary adds
+    // (#5222). Refreshing settled facts at later boundaries keeps both reads concurrent. A newer
+    // boundary's summary, or a change of session, worktree or availability, drops a waiting one.
+    // A superseded waiter must not consume the collection token its replacement needs.
+    const stillWanted = () => {
+      const latest = lifecycleRef.current;
+      return mountedRef.current && issuedSummaryRef.current === issued && Boolean(latest?.enabled) &&
+        latest?.sessionId === sessionId && latest?.worktreePath === worktreePath;
+    };
+    const statusRead = background ? undefined : afterStatusRef.current?.(stillWanted);
+    if (!statusRead) {
+      void requestSummary(background);
+      return;
+    }
+    void statusRead.catch(() => undefined).then((collection) => {
+      if (stillWanted()) void requestSummary(background, collection);
+    });
   }, [enabled, reconnectRevision, requestSummary, sessionId, turnActive, worktreePath]);
 
   // A mutation-carried status is already the latest local read. It refreshes only the unique
@@ -559,7 +647,8 @@ export function useGitSummary(
       error: current.error,
       errorCode: current.errorCode,
       refresh,
+      whenFirstSettled,
     }),
-    [current, refresh],
+    [current, refresh, whenFirstSettled],
   );
 }

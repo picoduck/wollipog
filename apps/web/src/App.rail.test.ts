@@ -346,7 +346,7 @@ test("Inbox unifies Session and Project creation while the shell exposes no dupl
   // #2220: the header hides it while the page's state offers New Session itself (§12.1).
   assert.match(inbox, /primary=\{stateOffersNewSession \? undefined : \{ label: "New Session", shortcut: shortcutDisplay\("new-session"\), onClick: newSession \}\}/,
     "the primary is labeled New Session and shows its keycap");
-  assert.match(inbox, /creatingProject && \([\s\S]*<CreateProjectDialog/,
+  assert.match(inbox, /creatingProject && \([\s\S]*<LazyDialogBoundary title="New Project"[\s\S]*<CreateProjectDialog/,
     "New Project opens the existing Project creation workflow");
   assert.doesNotMatch(inbox, /inbox-manage-projects|Manage Projects/,
     "Project management lives in the rail instead of the Project bar");

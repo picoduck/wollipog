@@ -46,9 +46,11 @@ test("Inbox preview selection does not issue unconsumed Git or forge-summary rea
     window.__WOLLIPOG_PROJECT_INBOX_E2E__.updateSession("session-alpha", { status: "running" }));
   await page.getByRole("button", { name: "Open Session", exact: true }).click();
   await expect(page.locator(".session-bar")).toBeVisible();
+  // Opening reads both. Until the first summary settles, a boundary re-reads status but the
+  // summary waits for it and is sent once (#5222), so summaries never outnumber status reads.
   await expect.poll(() => page.evaluate(() => {
     const counts = window.__WOLLIPOG_PROJECT_INBOX_E2E__.gitRequestCounts("session-alpha");
-    return counts.status > 0 && counts.summary > 0 && counts.status === counts.summary;
+    return counts.status > 0 && counts.summary > 0 && counts.summary <= counts.status;
   })).toBe(true);
   await showGitDetails(page);
   await expect(gitRegion(page).getByRole("button", { name: "Refresh Git Status" })).toBeEnabled();
@@ -203,11 +205,11 @@ test("linked and primary sessions never exchange facts when an old response sett
   await expect(gitRegion(page)).not.toContainText(LONG_BRANCH);
   await expect(page.getByTitle("Open Review")).toHaveCount(0);
 
-  await page.evaluate(() => {
-    const fixture = window.__WOLLIPOG_PROJECT_INBOX_E2E__;
-    fixture.settleDeferredGit("session-alpha", "status");
-    fixture.settleDeferredGit("session-alpha", "summary");
-  });
+  // Opening a session sends its summary only once its status read settles (#5222), so Alpha, left
+  // while that read was held, never sent one. Its status answer is the one that settles late.
+  expect((await page.evaluate(() =>
+    window.__WOLLIPOG_PROJECT_INBOX_E2E__.gitRequestCounts("session-alpha"))).summary).toBe(0);
+  await page.evaluate(() => window.__WOLLIPOG_PROJECT_INBOX_E2E__.settleDeferredGit("session-alpha", "status"));
   await expect(gitRegion(page)).toContainText("bbbbbbbbbbbb");
   await expect(gitRegion(page)).not.toContainText(LONG_BRANCH);
 

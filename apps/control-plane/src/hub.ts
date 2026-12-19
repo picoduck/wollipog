@@ -74,6 +74,7 @@ import type {
   SessionReminderView,
   SessionReminderWakeReason,
   SessionView,
+  UiSessionSubscriptionCoverage,
   UiSnapshotMessage,
   UiSessionUpsertMessage,
   SubscriptionUsageRefreshResultMessage,
@@ -1237,6 +1238,7 @@ export class Hub {
         boundedDelivery: true,
         paginatedSessionHistory: true,
         currentTurnOpening: true,
+        subscriptionCoverage: true,
         projects: true,
         createProjectLocations: true,
         idempotentProjectCreation: true,
@@ -1400,12 +1402,23 @@ export class Hub {
       )
       .slice(0, this.maxUiSubscribedSessionIds)
       .sort();
+    // Every accepted session streams from this point on. Persisted events are broadcast only after
+    // they are stored, and this read and the selection change share one synchronous step, so every
+    // later event of the reported epoch reaches the socket (#5222). Each acknowledgement certifies
+    // every accepted session, including ones the previous selection already held: a reader that
+    // ignores a superseded acknowledgement still receives a certificate from the current one.
+    const coverage: UiSessionSubscriptionCoverage[] = [];
+    for (const sessionId of acceptedSessionIds) {
+      const covered = this.db.sessionStreamCoverage(sessionId);
+      if (covered) coverage.push({ sessionId, ...covered });
+    }
     info.subscribedSessionIds = new Set(acceptedSessionIds);
     info.lastSubscriptionRevision = revision;
     this.safeSend(client, {
       type: "session_subscriptions_applied",
       revision,
       sessionIds: acceptedSessionIds,
+      ...(coverage.length ? { coverage } : {}),
     });
     return { ok: true, sessionIds: acceptedSessionIds };
   }

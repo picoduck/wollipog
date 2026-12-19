@@ -85,16 +85,23 @@ function Harness({
   online,
   rich,
   reconnect = 0,
+  sequenced = false,
   onState,
 }: {
   value: SessionView;
   online: boolean;
   rich: boolean;
   reconnect?: number;
+  sequenced?: boolean;
   onState: (state: HarnessState) => void;
 }) {
-  const git = useGitStatus(value, online, rich, reconnect);
-  const gitSummary = useGitSummary(value, online, rich, git.mutationRevision, reconnect);
+  // Wired as SessionDetail wires them: each waits on the other's first read.
+  const summaryFirstSettled = React.useRef<GitSummary["whenFirstSettled"]>(undefined);
+  const beforeStatus = React.useCallback(() => summaryFirstSettled.current?.(), []);
+  const git = useGitStatus(value, online, rich, reconnect, sequenced ? beforeStatus : undefined);
+  const gitSummary = useGitSummary(value, online, rich, git.mutationRevision, reconnect,
+    sequenced ? git.whenSettled : undefined);
+  summaryFirstSettled.current = gitSummary.whenFirstSettled;
   onState({ status: git, summary: gitSummary });
   return (
     <div>
@@ -839,5 +846,132 @@ test("busy status reads coalesce lifecycle and manual triggers into at most one 
     clock.restore();
     if (ownVisibilityDescriptor) Object.defineProperty(document, "visibilityState", ownVisibilityDescriptor);
     else Reflect.deleteProperty(document, "visibilityState");
+  }
+});
+
+test("opening a session starts its summary only after its paired status read settles (#5222)", async () => {
+  const log: string[] = [];
+  const pending: Array<{ kind: "status" | "summary"; settle: (ok: boolean) => void }> = [];
+  // Each status reply names its runner collection; each summary records the one it asked to reuse.
+  let collections = 0;
+  const tokens: string[] = [];
+  const reuses: Array<string | undefined> = [];
+  const client = {
+    git: () => new Promise((resolve, reject) => {
+      log.push("status start");
+      pending.push({ kind: "status", settle: (ok) => {
+        log.push("status end");
+        const statusCollection = `c${++collections}`;
+        if (ok) tokens.push(statusCollection);
+        if (ok) resolve({ status: status("status"), statusCollection });
+        else reject(new ApiError("runner busy", 503));
+      } });
+    }),
+    gitSummary: (_id: string, reuseStatusCollection?: string) => new Promise((resolve) => {
+      reuses.push(reuseStatusCollection);
+      log.push("summary start");
+      pending.push({ kind: "summary", settle: () => { log.push("summary end"); resolve({ summary: summary("summary") }); } });
+    }),
+  } as unknown as ApiClient;
+  const happyContainer = domWindow.document.createElement("div");
+  domWindow.document.body.append(happyContainer);
+  const container = happyContainer as unknown as HTMLDivElement;
+  const root = createRoot(container);
+  let state!: HarnessState;
+  const render = (reconnect: number, id = "primary") => root.render(
+    <ApiProvider client={client}>
+      <Harness value={session(id, null)} online rich sequenced reconnect={reconnect}
+        onState={(next) => { state = next; }} />
+    </ApiProvider>,
+  );
+  const settleNext = async (kind: "status" | "summary", ok = true) => {
+    const index = pending.findIndex((entry) => entry.kind === kind);
+    assert.ok(index >= 0, `a ${kind} read is in flight`);
+    const [entry] = pending.splice(index, 1);
+    await act(async () => { entry!.settle(ok); await Promise.resolve(); });
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+  };
+  try {
+    await act(async () => render(0));
+    assert.deepEqual(log, ["status start"], "the mount's summary waits for the local status read");
+    await settleNext("status");
+    assert.deepEqual(log, ["status start", "status end", "summary start"]);
+    await settleNext("summary");
+    assert.equal(state.summary.summary?.branch, "summary");
+    assert.deepEqual(reuses, [tokens[0]], "the opening's summary names its status read's collection");
+
+    // A reconnect on the open session still refreshes both reads at once, each collecting afresh.
+    log.length = 0;
+    await act(async () => render(1));
+    assert.deepEqual(log, ["status start", "summary start"]);
+    await settleNext("status");
+    await settleNext("summary");
+    assert.equal(reuses.at(-1), undefined);
+
+    // Opening another session sequences again; a failed status read still lets the summary run,
+    // with nothing to reuse.
+    log.length = 0;
+    await act(async () => render(1, "secondary"));
+    assert.deepEqual(log, ["status start"]);
+    await settleNext("status", false);
+    assert.deepEqual(log, ["status start", "status end", "summary start"]);
+    await settleNext("summary");
+    assert.equal(state.summary.settled, true);
+    assert.equal(reuses.at(-1), undefined);
+
+    // Leaving a session before its status read settles drops its waiting summary: the next
+    // session's own pair is all that runs.
+    log.length = 0;
+    await act(async () => render(1, "third"));
+    assert.deepEqual(log, ["status start"]);
+    await act(async () => render(1, "fourth"));
+    assert.deepEqual(log, ["status start", "status start"]);
+    await settleNext("status");
+    await settleNext("status");
+    assert.deepEqual(log, ["status start", "status start", "status end", "status end", "summary start"]);
+    await settleNext("summary");
+    assert.equal(pending.length, 0);
+
+    // A snapshot that lands before the first summary settles is another boundary, not a second
+    // concurrent pair: one summary still follows the status reads.
+    log.length = 0;
+    await act(async () => render(1, "fifth"));
+    await act(async () => render(2, "fifth"));
+    assert.ok(!log.includes("summary start"), "no summary while the opening's status reads are in flight");
+    while (pending.some((entry) => entry.kind === "status")) await settleNext("status");
+    assert.equal(log.filter((entry) => entry === "summary start").length, 1);
+    assert.equal(log.filter((entry) => entry === "status end").length, 2, "the snapshot queued a trailing status read");
+    assert.equal(reuses.at(-1), tokens.at(-1),
+      "the surviving summary names the trailing status read's collection, not one its superseded waiter took");
+    await settleNext("summary");
+    assert.equal(pending.length, 0);
+
+    // A boundary after the first summary started, before it settled, waits for that summary: its
+    // status read follows it, and the boundary's summary follows that status read.
+    log.length = 0;
+    await act(async () => render(2, "sixth"));
+    await settleNext("status");
+    assert.deepEqual(log, ["status start", "status end", "summary start"]);
+    await act(async () => render(3, "sixth"));
+    assert.deepEqual(log, ["status start", "status end", "summary start"],
+      "no status read beside the first summary");
+    await settleNext("summary");
+    assert.deepEqual(log.slice(3), ["summary end", "status start"]);
+    await settleNext("status");
+    assert.deepEqual(log.slice(3), ["summary end", "status start", "status end", "summary start"]);
+    assert.deepEqual(reuses.slice(-2), [tokens.at(-2), tokens.at(-1)],
+      "each summary names the status read it followed");
+    await settleNext("summary");
+    assert.equal(pending.length, 0);
+    let overlap = 0;
+    let running = 0;
+    for (const entry of log) {
+      running += entry.endsWith("start") ? 1 : -1;
+      overlap = Math.max(overlap, running);
+    }
+    assert.equal(overlap, 1, "the session's reads never ran at once");
+  } finally {
+    await act(async () => root.unmount());
+    container.remove();
   }
 });

@@ -22,8 +22,12 @@ export function parseGitAction(body: GitActionRequest): { action: GitAction } | 
   switch (body?.action) {
     case "status":
       return { action: { kind: "status" } };
-    case "summary":
-      return { action: { kind: "summary" } };
+    case "summary": {
+      // Only a well-formed token is forwarded; anything else just means "collect afresh" (#5222).
+      const reuse = asString(body.reuseStatusCollection);
+      return { action: reuse && /^[A-Za-z0-9_-]{1,64}$/u.test(reuse)
+        ? { kind: "summary", reuseStatusCollection: reuse } : { kind: "summary" } };
+    }
     case "github_review_sync":
       return { action: { kind: "github_review_sync" } };
     case "forge_review_sync":

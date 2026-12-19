@@ -43,6 +43,7 @@ import { loadComposerEditCopy, saveComposerEditCopy } from "../composer-edit-cop
 import { assertNoDomNode } from "../dom-test-assertions.js";
 import { installDomTestCleanup } from "../dom-test-cleanup.js";
 import { withCapturedAnimationFrames, withScopedClockOverrides } from "./test-clock-overrides.js";
+import { forgetViewerIdentity } from "../viewer-identity-read.js";
 import type { RightPanelMode } from "../right-panel.js";
 
 const domWindow = new Window({ url: "http://localhost/" });
@@ -202,6 +203,8 @@ interface Fixture {
   rerenderSessionWithDraftLoader: (sessionId: string, loader: ComposerDraftLoader) => Promise<void>;
   remountWithDraftLoader: (loader: ComposerDraftLoader) => Promise<HTMLTextAreaElement>;
   fullReloadWithDraftLoader: (loader: ComposerDraftLoader) => Promise<HTMLTextAreaElement>;
+  /** Drops the shared identity read, as a new connection does, so the next mount reads it again. */
+  forgetIdentity: () => void;
   sessionId: string;
   alternateSessionId: string;
   instanceScope: string;
@@ -405,6 +408,8 @@ async function mountFixture(draft: Deferred<ComposerDraft | null>, options: Fixt
   const fullReloadWithDraftLoader = async (loader: ComposerDraftLoader) => {
     await act(async () => renderWithDraftLoader(loader, currentSession.id, false));
     clearSessionDetailComposerRuntimeForInstance(LOCAL_INSTANCE_SCOPE);
+    // A reload starts a new page: nothing read for the previous one, including identity, survives.
+    forgetViewerIdentity(client as unknown as ApiClient);
     detailMount += 1;
     await act(async () => {
       renderWithDraftLoader(loader);
@@ -455,6 +460,7 @@ async function mountFixture(draft: Deferred<ComposerDraft | null>, options: Fixt
     rerenderSessionWithDraftLoader,
     remountWithDraftLoader,
     fullReloadWithDraftLoader,
+    forgetIdentity: () => forgetViewerIdentity(client as unknown as ApiClient),
     sessionId: currentSession.id,
     alternateSessionId: alternateSession.id,
     instanceScope: LOCAL_INSTANCE_SCOPE,
@@ -3305,6 +3311,7 @@ test("another tab's recovery is not taken for a watched Save that succeeded befo
 
     const identityLoaded = deferred<void>();
     identityGate = identityLoaded.promise;
+    fixture.forgetIdentity();
     await fixture.remountWithDraftLoader(loadComposerDraft);
     await flushAsyncWork();
     await act(async () => {

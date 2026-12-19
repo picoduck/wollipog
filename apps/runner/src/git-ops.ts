@@ -8,7 +8,7 @@
  * git/gh can't wedge a request.
  */
 
-import { safeHttpUrl } from "@wollipog/protocol";
+import { agentContextKey, safeHttpUrl } from "@wollipog/protocol";
 import { execFile } from "node:child_process";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomUUID } from "node:crypto";
@@ -847,6 +847,10 @@ export async function deleteTurnRefs(cwd: string, sessionId: string, ownerHash?:
  * re-derives from the worktree on open.
  */
 export async function restoreWorktreeToTree(cwd: string, tree: string): Promise<void> {
+  await withGitMutation(() => restoreWorktreeToTreeStep(cwd, tree));
+}
+
+async function restoreWorktreeToTreeStep(cwd: string, tree: string): Promise<void> {
   const context = executionContext.getStore() ?? { kind: "native" as const };
   const now = await captureWorktreeTree(cwd);
   // Files added since the checkpoint (present in `now`, absent in `tree`) → delete.
@@ -1478,6 +1482,193 @@ async function collectGitStatus(
 
 export async function gitStatus(cwd: string): Promise<GitStatusInfo> {
   return (await collectGitStatus(cwd)).status;
+}
+
+/**
+ * Opening a session reads its status, then its summary, and both need the same local collection
+ * (#5222). A status read keeps its collection briefly under a one-use token; the summary that pairs
+ * with it names the token and reuses that exact snapshot, so only the forge lookup is new work.
+ * A token answers only the same worktree in the same execution context, only within
+ * `STATUS_COLLECTION_REUSE_MS` of the collection's start, and only when no Git write this runner
+ * makes (an action, an index reset or a checkpoint restore), in any repository and whether or not
+ * it succeeds, was running when the collection started or ran at any point until the token is
+ * used. Which refs a write touched cannot be told from paths while repositories and worktrees can
+ * move under it, so any write counts: the pairing then collects afresh, as it always did, without
+ * waiting on the write. The checkout at that path must also still be the same one: its worktree
+ * root, Git directory and common Git directory, read by path and filesystem identity before the
+ * collection and again when the token is used, must not have changed (another repository's
+ * worktree put at the same path, another checkout renamed into it, or a worktree pointed at
+ * another repository has another). Edits made in place outside the runner within the token's
+ * lifetime are not detected; the next refresh reads them. Anything else, an unknown token
+ * included, also collects afresh.
+ */
+export const STATUS_COLLECTION_REUSE_MS = 3_000;
+const STATUS_COLLECTION_LIMIT = 32;
+
+interface KeptStatusCollection {
+  /** The worktree in its execution context. */
+  worktree: string;
+  /** The checkout's root, Git directory and common Git directory with their filesystem identities, read before the collection started. */
+  checkout: string;
+  startedAt: number;
+  /** How many runner Git writes had ended when the collection started. */
+  endedWrites: number;
+  collected: CollectedGitStatus;
+}
+
+const keptStatusCollections = new Map<string, KeptStatusCollection>();
+/** Runner Git writes running now. */
+let activeGitWrites = 0;
+/** Runner Git writes ended so far, failed ones included. */
+let endedGitWrites = 0;
+let statusCollectionClock: () => number = Date.now;
+
+/** Test-only: replace the clock that ages kept status collections. */
+export function setStatusCollectionClockForTests(clock?: () => number): void {
+  statusCollectionClock = clock ?? Date.now;
+}
+
+/** Test-only: forget every kept status collection. */
+export function clearStatusCollectionsForTests(): void {
+  keptStatusCollections.clear();
+}
+
+function worktreeIdentity(cwd: string): string {
+  return `${agentContextKey(executionContext.getStore())}\0${cwd}`;
+}
+
+/**
+ * Marks a Git write this runner makes, so that no status collection taken before it ends, or while
+ * it runs, answers a summary: reads bypass the mutation queue, so a status and its summary can both
+ * land inside a write that changes the repository between them. The write itself never waits.
+ */
+async function withGitMutation<T>(change: () => Promise<T>): Promise<T> {
+  activeGitWrites += 1;
+  try {
+    return await change();
+  } finally {
+    activeGitWrites -= 1;
+    endedGitWrites += 1;
+  }
+}
+
+/**
+ * Whether a collection can no longer be reused: it aged out, a runner Git write is running now, or
+ * one has ended since the collection started (so it ran during the collection or after it).
+ * Nothing here reads Git or waits.
+ */
+function collectionOutdated(kept: KeptStatusCollection): boolean {
+  return statusCollectionClock() - kept.startedAt > STATUS_COLLECTION_REUSE_MS
+    || activeGitWrites > 0
+    || endedGitWrites > kept.endedWrites;
+}
+
+/**
+ * The checkout at `cwd`: its worktree root, its own Git directory and its repository's common Git
+ * directory, each by absolute path and by filesystem identity, read in the checkout's execution
+ * context. Another checkout renamed into the same path has another root, even when it shares the
+ * Git directory; another repository has another Git or common directory, even at the same paths.
+ * Empty, which matches nothing and so means a fresh collection, when any of it is missing,
+ * malformed or ambiguous, or when Git predates `--path-format` (2.31). Never throws, so a status
+ * read never fails on it.
+ */
+async function checkoutIdentity(cwd: string): Promise<string> {
+  const context = executionContext.getStore() ?? { kind: "native" as const };
+  const out = await gitSoft(cwd, [
+    "rev-parse", "--path-format=absolute", "--show-toplevel", "--absolute-git-dir", "--git-common-dir",
+  ]);
+  // One path per line. Only Git's own line endings are removed: whitespace inside or around a path
+  // is part of it, and a path holding a line break, a carriage return or NUL is ambiguous. So is one
+  // holding U+FFFD: Git's output is decoded as UTF-8, so it may stand for bytes that are not, and
+  // its stat would then read another directory.
+  const paths = out.endsWith("\n") ? out.slice(0, -1).split("\n") : [];
+  const absolute = (path: string) => context.kind === "wsl" ? path.startsWith("/") : isAbsolute(path);
+  if (paths.length !== 3 || paths.some((path) => !absolute(path) || /[\0\r\uFFFD]/u.test(path))) return "";
+  try {
+    const identities = await gitDirIdentityReader(cwd, paths, context);
+    if (identities.length !== paths.length || identities.some((identity) => !identity)) return "";
+    return paths.map((path, index) => `${path}\0${identities[index]}`).join("\0");
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * GNU stat's `%F|%d|%i|%.9W` lines, in the C locale, for each of `count` directories: type, device,
+ * inode and birth time to the nanosecond (`0` or `-` where the filesystem keeps none). Anything
+ * else, whole-second birth times from a stat that ignores the precision or a missing line included,
+ * is not an identity: the result is then empty.
+ */
+export function parseWslDirectoryIdentities(stdout: string, count: number): string[] {
+  const lines = stdout.replace(/\r?\n$/u, "").split(/\r?\n/u);
+  if (lines.length !== count) return [];
+  const identities: string[] = [];
+  for (const line of lines) {
+    const match = /^directory\|(\d+)\|(\d+)\|(-|0|\d+\.\d{9})$/u.exec(line);
+    if (!match) return [];
+    identities.push(`${match[1]}:${match[2]}:${match[3]}`);
+  }
+  return identities;
+}
+
+/** The WSL command that reads directories' identities in the C locale, parsed by parseWslDirectoryIdentities. */
+export function wslDirectoryIdentityCommand(paths: string[]): { command: string; args: string[] } {
+  return { command: "env", args: ["LC_ALL=C", "stat", "-L", "-c", "%F|%d|%i|%.9W", "--", ...paths] };
+}
+
+/** Reads each directory's filesystem identity, in order; an empty entry, or fewer, means unknown. */
+type GitDirIdentityReader = (cwd: string, paths: string[], context: AgentContext) => Promise<string[]>;
+
+const realGitDirIdentityReader: GitDirIdentityReader = async (cwd, paths, context) => {
+  if (context.kind === "wsl") {
+    // The directories live inside WSL, so GNU stat there reads them, in the C locale so that the
+    // type and the decimal point are not translated.
+    const { command, args } = wslDirectoryIdentityCommand(paths);
+    const { stdout } = await runContextCommand(context, command, args, { cwd, timeoutMs: GIT_TIMEOUT_MS });
+    return parseWslDirectoryIdentities(stdout, paths.length);
+  }
+  // Exact device and inode numbers, and the birth time to the nanosecond where the platform keeps one.
+  return await Promise.all(paths.map(async (path) => {
+    const info = await stat(path, { bigint: true });
+    return info.isDirectory() ? `${info.dev}:${info.ino}:${info.birthtimeNs}` : "";
+  }));
+};
+
+let gitDirIdentityReader: GitDirIdentityReader = realGitDirIdentityReader;
+
+/** Test-only: replace how checkout directories' filesystem identities are read. Pass nothing to restore it. */
+export function setGitDirIdentityReaderForTests(reader?: GitDirIdentityReader): void {
+  gitDirIdentityReader = reader ?? realGitDirIdentityReader;
+}
+
+/** A status read whose local collection a paired summary may reuse once. */
+export async function gitStatusRead(cwd: string): Promise<{ status: GitStatusInfo; collection: string }> {
+  const startedAt = statusCollectionClock();
+  const endedWrites = endedGitWrites;
+  // Read first, so a checkout replaced during the collection reads differently when the token is used.
+  const checkout = await checkoutIdentity(cwd);
+  const collected = await collectGitStatus(cwd);
+  const now = statusCollectionClock();
+  for (const [id, kept] of keptStatusCollections) {
+    if (now - kept.startedAt > STATUS_COLLECTION_REUSE_MS) keptStatusCollections.delete(id);
+  }
+  const collection = randomUUID().replaceAll("-", "");
+  while (keptStatusCollections.size >= STATUS_COLLECTION_LIMIT) {
+    keptStatusCollections.delete(keptStatusCollections.keys().next().value!);
+  }
+  // Whether it may answer is decided when its token is used.
+  keptStatusCollections.set(collection, { worktree: worktreeIdentity(cwd), checkout, startedAt, endedWrites, collected });
+  return { status: collected.status, collection };
+}
+
+async function takeStatusCollection(collection: string, cwd: string): Promise<CollectedGitStatus | undefined> {
+  const kept = keptStatusCollections.get(collection);
+  keptStatusCollections.delete(collection);
+  if (!kept || kept.worktree !== worktreeIdentity(cwd) || collectionOutdated(kept)) return undefined;
+  // Only the checkout's own Git is read. A write that starts meanwhile, or the token aging out
+  // meanwhile, is caught by checking again after it.
+  if (!kept.checkout || await checkoutIdentity(cwd) !== kept.checkout || collectionOutdated(kept)) return undefined;
+  return kept.collected;
 }
 
 /* ------------------------- git summary (pinned card) ---------------------- */
@@ -2547,11 +2738,13 @@ export async function forgeSummary(
 }
 
 /** One read powering the pinned summary card: status bits plus provider-neutral forge metadata. */
-export async function gitSummary(cwd: string): Promise<GitSummaryInfo> {
-  const { status, behindBase } = await collectGitStatus(cwd, { hashContent: false });
+export async function gitSummary(cwd: string, options: { reuseStatusCollection?: string } = {}): Promise<GitSummaryInfo> {
+  const reused = options.reuseStatusCollection ? await takeStatusCollection(options.reuseStatusCollection, cwd) : undefined;
+  const { status, behindBase } = reused ?? await collectGitStatus(cwd, { hashContent: false });
   // Commits the base has that this branch lacks (0 if unknown) — same resolved base as the
-  // ahead count in gitStatus, so the two can never disagree about what "the base" is.
-  const { files: _files, ...facts } = status;
+  // ahead count in gitStatus, so the two can never disagree about what "the base" is. A reused
+  // status read's content digest is not a summary fact, so it is dropped with the file list.
+  const { files: _files, contentSignature: _contentSignature, ...facts } = status;
   const { pr, checks, forge } = await forgeSummary(cwd, status.remoteUrl, status.branch);
   return {
     ...facts,
@@ -3101,7 +3294,7 @@ export async function discardFile(
 /** Best-effort mixed reset (index -> HEAD, worktree untouched). Used once per pre-existing
  * session to clear the fully-staged index residue old builds left behind after every turn. */
 export async function resetWorktreeIndex(cwd: string): Promise<void> {
-  await gitSoft(cwd, ["reset", "-q"]);
+  await withGitMutation(() => gitSoft(cwd, ["reset", "-q"]));
 }
 
 /**
@@ -3273,6 +3466,17 @@ export function resolveGitActionExecution(
 /** Run a git action and return its typed result. `ctx` carries the session kind (worktree
  * assertion + branch-relative scopes) and the last-turn snapshot tree from the box store. */
 export async function runGitAction(cwd: string, action: GitAction, ctx: GitActionContext): Promise<GitActionData> {
+  if (GIT_READ_ACTIONS.has(action.kind)) return await runGitActionStep(cwd, action, ctx);
+  // A change ends the reuse of every status collection taken before it or while it runs.
+  return await withGitMutation(() => runGitActionStep(cwd, action, ctx));
+}
+
+/** Actions that only read the repository; any other may change what a status read reports. */
+const GIT_READ_ACTIONS: ReadonlySet<GitAction["kind"]> = new Set([
+  "status", "summary", "diff", "request_diff", "github_review_sync", "forge_review_sync", "merge_readiness",
+]);
+
+async function runGitActionStep(cwd: string, action: GitAction, ctx: GitActionContext): Promise<GitActionData> {
   // Only status/summary may inspect a primary checkout. Every diff, review, and mutation keeps the
   // existing linked-worktree boundary even if a caller reaches the runner directly.
   if (ctx.useWorktree) {
@@ -3284,10 +3488,13 @@ export async function runGitAction(cwd: string, action: GitAction, ctx: GitActio
     await assertGitRepository(cwd);
   }
   switch (action.kind) {
-    case "status":
-      return { status: await gitStatus(cwd) };
+    case "status": {
+      const { status, collection } = await gitStatusRead(cwd);
+      return { status, statusCollection: collection };
+    }
     case "summary":
-      return { summary: await gitSummary(cwd) };
+      return { summary: await gitSummary(cwd, action.reuseStatusCollection === undefined
+        ? {} : { reuseStatusCollection: action.reuseStatusCollection }) };
     case "github_review_sync":
       return { githubReview: await githubReviewSync(cwd) };
     case "forge_review_sync":

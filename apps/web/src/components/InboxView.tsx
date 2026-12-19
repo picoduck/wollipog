@@ -2,7 +2,7 @@ import { LruMap } from "../lru-map.js";
 import type { AssistantThreadConfirmations } from "../assistant-confirmations.js";
 import { AssistantConfirmationsNotice } from "./AssistantConfirmationCard.js";
 import { createPortal } from "react-dom";
-import { lazy, Profiler, Suspense, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type ReactNode, memo, useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { lazy, Profiler, Suspense, type ComponentType, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type ReactNode, memo, useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { isCampaignHandoffQuestion, presentOwnerQuestionRequest, prioritizedPendingRequests, providerSupportsConversationFork, type BoardColumn, type BoxView, type ProjectView, type RunnerView, type SessionReminderView, type SessionView, type SetSessionReminderRequest, type SnoozeScheduleInput, type SourceLocation } from "@wollipog/protocol";
 import { archiveAndStopMessage, archiveResultMessage, archiveResultTone, sessionArchiveRequiresStop } from "../archive-actions.js";
 import { sessionArchiveActionRefusal, sessionCommandRefusal } from "../session-command-permissions.js";
@@ -62,7 +62,7 @@ import { destination, encodeResourceId, type AttentionTarget, type SessionsTab }
 import { useApi } from "../api-context.js";
 import { useFeedback, type ConfirmationOptions } from "./FeedbackProvider.js";
 import { InboxList, type InboxListEntry } from "./InboxList.js";
-import { CreateProjectDialog } from "./CreateProjectDialog.js";
+import { LazyDialogBoundary } from "./LazyDialogBoundary.js";
 import { ProjectSplitMenu, type ProjectSplitActionsProps } from "./ProjectSplitMenu.js";
 import type { PreviewForkControls, SessionDetailProps } from "./SessionDetail.js";
 import { useStableCallbacks } from "./stable-callbacks.js";
@@ -118,8 +118,42 @@ import { StaleContent } from "./StaleContent.js";
 import { useRemovedFocus } from "./useRemovedFocus.js";
 import { sessionReadingTarget } from "../focus-zones.js";
 import { INBOX_VIEW_PROBE, reportRenderProbe } from "./render-probe.js";
+import { scheduleIdleWork } from "../deferred-load.js";
+import { clearPrimedSessionOpens, primeSessionOpen } from "../session-open-prefetch.js";
+import { hasSavedFollowTailAnchor } from "../useFollowTail.js";
 
-const SessionDetail = lazy(() => import("./SessionDetail.js").then((module) => ({ default: module.SessionDetail })));
+// One shared load, so the list can fetch the session surface's code while the browser is idle and
+// the first open does not wait for it (#5222). A failed load is forgotten and retried on next use.
+let sessionDetailModule: Promise<typeof import("./SessionDetail.js")> | null = null;
+let loadedSessionDetail: ComponentType<SessionDetailProps> | null = null;
+function loadSessionDetailModule(): Promise<typeof import("./SessionDetail.js")> {
+  sessionDetailModule ??= import("./SessionDetail.js").then((module) => {
+    loadedSessionDetail = module.SessionDetail;
+    return module;
+  }, (error: unknown) => {
+    sessionDetailModule = null;
+    throw error;
+  });
+  return sessionDetailModule;
+}
+/**
+ * A lazy component's first render suspends on the promise its loader returns, even when the code
+ * has already loaded, and React then holds the surface's reveal back to pace fallbacks, which
+ * delayed a phone's first opening by about 200 ms (#5222). Once the code has loaded, the loader
+ * answers with a thenable that settles at once, which React reads in that same render.
+ */
+const SessionDetail = lazy(() => {
+  const loaded = loadedSessionDetail;
+  if (loaded) {
+    const settled: PromiseLike<{ default: ComponentType<SessionDetailProps> }> = {
+      then: (fulfilled) => { fulfilled?.({ default: loaded }); return settled as never; },
+    };
+    return settled as Promise<{ default: ComponentType<SessionDetailProps> }>;
+  }
+  return loadSessionDetailModule().then((module) => ({ default: module.SessionDetail }));
+});
+// Opened only on demand, so it stays out of the Inbox entry budget (#5222).
+const CreateProjectDialog = lazy(() => import("./CreateProjectDialog.js").then(module => ({ default: module.CreateProjectDialog })));
 const CampaignClosureReports = lazy(() => import("./CampaignClosureReports.js").then(module => ({ default: module.CampaignClosureReports })));
 const HistoricalEvidenceAccess = lazy(() => import("./HistoricalEvidenceAccess.js").then(module => ({ default: module.HistoricalEvidenceAccess })));
 
@@ -1129,6 +1163,34 @@ export function InboxView({
     clearHeldOrder();
   }, [boardMode, clearHeldOrder, expanded]);
   const surfaceSessionId = expandedSessionId ?? selectedSession?.id ?? null;
+  // The session the preview pane or expanded surface renders below; null while only the list shows.
+  const detailSurfaceSessionId = !boardMode && !pageState && (!isMobile || expanded) && !listSkeleton
+    ? surfaceSessionId : null;
+
+  // Opening a session from the list must not wait on its code, then its detail, then its history
+  // (#5222). While only the list shows, fetch that code in idle time; once a surface is chosen,
+  // start its detail and opening reads alongside the subscription the selection already sends.
+  const listOnly = detailSurfaceSessionId === null;
+  useEffect(() => {
+    if (!listOnly) return;
+    return scheduleIdleWork(() => { void loadSessionDetailModule().catch(() => undefined); });
+  }, [listOnly]);
+  // A layout effect: a surface whose code is already loaded mounts in this same commit, and its
+  // reads start in passive effects, which React runs only after every layout effect.
+  useLayoutEffect(() => {
+    if (!detailSurfaceSessionId) return;
+    primeSessionOpen(detailSurfaceSessionId, {
+      api,
+      state: storeState.read(),
+      beginSessionDetailLoad,
+      hasSavedReadingPosition: hasSavedFollowTailAnchor(instanceScope, detailSurfaceSessionId),
+    });
+  }, [api, beginSessionDetailLoad, detailSurfaceSessionId, instanceScope, storeState]);
+  // A read primed before the connection dropped answers for a stream that no longer exists.
+  const connectionOnline = useStoreSelector((state) => state.conn === "online");
+  useEffect(() => {
+    if (!connectionOnline) clearPrimedSessionOpens(api);
+  }, [api, connectionOnline]);
 
   useLayoutEffect(() => {
     cancelListRevealRef.current?.();
@@ -2398,16 +2460,18 @@ export function InboxView({
         </>
       )}
       {creatingProject && (
-        <CreateProjectDialog
-          accessScopeManagementSupported={accessScopeManagementSupported}
-          retrySupported={projectCreationRetrySupported}
-          projects={allProjects}
-          onClose={() => setCreatingProject(false)}
-          onCreated={(project) => {
-            setCreatingProject(false);
-            showToast(`Created ${project.name}.`);
-          }}
-        />
+        <LazyDialogBoundary title="New Project" onClose={() => setCreatingProject(false)}>
+          <CreateProjectDialog
+            accessScopeManagementSupported={accessScopeManagementSupported}
+            retrySupported={projectCreationRetrySupported}
+            projects={allProjects}
+            onClose={() => setCreatingProject(false)}
+            onCreated={(project) => {
+              setCreatingProject(false);
+              showToast(`Created ${project.name}.`);
+            }}
+          />
+        </LazyDialogBoundary>
       )}
       {sessionMenu && menuSession && (
         <SessionContextMenu

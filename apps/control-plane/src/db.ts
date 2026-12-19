@@ -33558,6 +33558,20 @@ export class ControlPlaneDb {
     };
   }
 
+  /** The cached transcript's current epoch and latest persisted seq, read in one statement so a
+   * live subscription can certify which events its stream will carry (#5222). */
+  sessionStreamCoverage(sessionId: string): { eventEpoch: number; throughSeq: number } | undefined {
+    // Only a fully hydrated cache can vouch for its tail. While runner history is still being
+    // copied in, events below the runner's tail may be stored after this read without a broadcast,
+    // so the reader must keep its forward read, which also drives hydration (#5222).
+    const row = this.stmt(
+      `SELECT event_epoch, (SELECT MAX(seq) FROM session_events WHERE session_id=sessions.id) AS seq
+       FROM sessions WHERE id=? AND runner_history_epoch IS NOT NULL
+         AND hydrated_seq >= runner_history_tail_seq`,
+    ).get(sessionId) as { event_epoch: number; seq: number | null } | undefined;
+    return row ? { eventEpoch: Number(row.event_epoch), throughSeq: Number(row.seq ?? 0) } : undefined;
+  }
+
   /** Point-in-time boundary and preflight size for operational transcript exports. */
   sessionEventSnapshot(sessionId: string): { throughSeq: number; eventCount: number; sourceBytes: number } {
     const row = this.stmt(

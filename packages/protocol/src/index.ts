@@ -12142,7 +12142,11 @@ export interface SkillsStateMessage {
 /** A git/PR action the control plane asks a runner to run in a session worktree. */
 export type GitAction =
   | { kind: "status" }
-  | { kind: "summary" }
+  /** `reuseStatusCollection` names the `statusCollection` of the status read this summary pairs
+   * with. A runner that still holds that exact local collection, recent and with no Git change
+   * through it since, reuses it instead of collecting again; otherwise, or when the field is
+   * unknown to it, it collects as before (#5222). */
+  | { kind: "summary"; reuseStatusCollection?: string }
   | { kind: "diff"; scope: GitDiffScope }
   | { kind: "request_diff"; requestUrl: string }
   /** `all` forces the legacy commit-everything (`git add -A`) even when hunks are staged.
@@ -12946,6 +12950,8 @@ export type ForgeReviewReconciliation = GitHubReviewReconciliation;
 /** Result of a git action, keyed by which action ran. */
 export interface GitActionData {
   status?: GitStatusInfo;
+  /** Identifies the local collection behind `status`, for a paired summary to reuse (#5222). */
+  statusCollection?: string;
   summary?: GitSummaryInfo;
   diff?: GitDiffInfo;
   requestDiff?: GitRequestDiffInfo;
@@ -13108,6 +13114,8 @@ export interface UiSnapshotMessage {
     paginatedSessionHistory?: boolean;
     /** Bounded initial page at the current semantic turn's start, with explicit unread range. */
     currentTurnOpening?: boolean;
+    /** `session_subscriptions_applied` certifies newly added sessions with `coverage` (#5222). */
+    subscriptionCoverage?: boolean;
     /** The snapshot carries an authoritative durable Project inventory and live Project events. */
     projects?: boolean;
     /** The control plane can register a browsed folder as a new Project Location. */
@@ -13278,6 +13286,17 @@ export interface UiSessionSubscriptionsAppliedMessage {
   revision: number;
   /** Exact authorized selection accepted by the control plane. */
   sessionIds: string[];
+  /** For each session this replacement newly added, the latest persisted event seq at the moment
+   * the selection was applied (#5222). Every later event of that epoch reaches this socket over the
+   * stream, so a history read whose contiguous tail reaches `throughSeq` needs no forward gap read.
+   * Older control planes omit it; dashboards then keep their post-acknowledgement read. */
+  coverage?: UiSessionSubscriptionCoverage[];
+}
+
+export interface UiSessionSubscriptionCoverage {
+  sessionId: string;
+  eventEpoch: number;
+  throughSeq: number;
 }
 
 /** The organization's member directory changed without changing this viewer's access (#2606): a
@@ -13626,6 +13645,8 @@ export interface SetProjectRequest {
 export interface GitActionRequest {
   action: GitAction["kind"];
   requestUrl?: string;
+  /** For summary: the paired status read's `statusCollection` (#5222). */
+  reuseStatusCollection?: string;
   /** For diff. */
   scope?: GitDiffScope;
   /** For commit. */
