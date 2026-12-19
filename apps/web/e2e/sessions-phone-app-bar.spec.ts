@@ -163,6 +163,36 @@ test("every bar target is 44px, rows are three-line cards, and Back returns to t
   await expect(page.locator(".inbox-row-shell.selected")).toHaveCount(0);
 });
 
+test("Back before the detail's first animation frame preserves the phone list position", async ({ page }) => {
+  await openGroups(page);
+  const list = page.getByRole("grid", { name: "Sessions", exact: true });
+  await list.evaluate((element) => { element.scrollTop = 300; element.dispatchEvent(new Event("scroll")); });
+  const scrolled = await list.evaluate((element) => element.scrollTop);
+  expect(scrolled).toBe(300);
+  // Hold rendering frames across navigation, as can happen in a busy browser. Dispatching
+  // the click avoids actionability frames while the frame scheduler is held.
+  await page.evaluate(() => {
+    const original = window.requestAnimationFrame;
+    const pending = new Map<number, FrameRequestCallback>();
+    const cancel = window.cancelAnimationFrame;
+    let id = 1000000;
+    window.requestAnimationFrame = (callback) => { pending.set(++id, callback); return id; };
+    window.cancelAnimationFrame = (handle) => { pending.delete(handle); cancel(handle); };
+    Object.assign(window, { releaseFrames: () => {
+      window.requestAnimationFrame = original;
+      window.cancelAnimationFrame = cancel;
+      for (const callback of pending.values()) original(callback);
+    } });
+  });
+  await page.locator(".inbox-row-shell", { hasText: "Docs Site Session" }).first().locator(".inbox-row").dispatchEvent("click");
+  await expect(bar(page)).toHaveCount(0);
+  await page.goBack();
+  await expect(bar(page)).toBeVisible();
+  await page.evaluate(() => (window as unknown as { releaseFrames(): void }).releaseFrames());
+  await expect.poll(() => list.evaluate((element) => element.scrollTop)).toBe(scrolled);
+  await expect(page.locator(".inbox-row-shell.selected")).toHaveCount(0);
+});
+
 test("a confirmation from the ⋯ sheet replaces it with Back, which brings the sheet back (§7.5)", async ({ page }) => {
   await openGroups(page);
   await picker(page).tap();

@@ -513,6 +513,10 @@ export function InboxView({
   const displayedIdsRef = useRef<string[]>([]);
   const tabRefs = useRef(new Map<string, HTMLButtonElement>());
   const previousSurfaceRef = useRef<{ expanded: boolean; sessionId: string | null } | null>(null);
+  const pendingSurfaceEffectRef = useRef<{
+    previous: { expanded: boolean; sessionId: string | null } | null;
+    savedScrollTop: number;
+  } | null>(null);
   const listRevealFrameRef = useRef<number | null>(null);
   const cancelListRevealRef = useRef<(() => void) | null>(null);
   const expandedSessionIdRef = useRef(expandedSessionId);
@@ -1195,17 +1199,28 @@ export function InboxView({
   useLayoutEffect(() => {
     cancelListRevealRef.current?.();
     const previous = previousSurfaceRef.current;
-    if (previous?.expanded === expanded && previous.sessionId === surfaceSessionId) return;
+    const changed = previous?.expanded !== expanded || previous.sessionId !== surfaceSessionId;
+    if (!changed && !pendingSurfaceEffectRef.current) return;
+    // Remember the committed surface now: Back can arrive before the focus frame runs and
+    // cancel it. Recording the transition in that frame loses a rapid list → detail → list.
+    previousSurfaceRef.current = { expanded, sessionId: surfaceSessionId };
     // Hiding/showing the virtual list can deliver a clamped scroll event before this frame.
     // Restore the reader's saved position from the surface transition, before that delivery.
-    const savedScrollTop = inboxScrollPositions.get(instanceScope) ?? 0;
+    if (changed) pendingSurfaceEffectRef.current = {
+      previous,
+      savedScrollTop: inboxScrollPositions.get(instanceScope) ?? 0,
+    };
+    // A dependency change or StrictMode replay can cancel and reschedule the frame without
+    // changing surfaces. Keep that transition's restore target until its frame actually runs.
+    const pending = pendingSurfaceEffectRef.current!;
+    const { savedScrollTop } = pending;
     const frame = window.requestAnimationFrame(() => {
-      previousSurfaceRef.current = { expanded, sessionId: surfaceSessionId };
+      pendingSurfaceEffectRef.current = null;
       if (expanded) {
         if (focusComposerSessionId !== surfaceSessionId && !attentionTarget && viewRef.current) {
           sessionReadingTarget(viewRef.current)?.focus();
         }
-      } else if (shouldRestoreInboxScroll(previous, expanded)) {
+      } else if (shouldRestoreInboxScroll(pending.previous, expanded)) {
         // See shouldRestoreInboxScroll: restoring on every selection change overwrote the scroll
         // that moveSelection() had just performed, one animation frame earlier.
         if (listRef.current) listRef.current.scrollTop = savedScrollTop;
