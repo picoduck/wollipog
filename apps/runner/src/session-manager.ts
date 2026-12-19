@@ -1048,7 +1048,7 @@ type ProviderAuthenticationInspectionResult =
 
 interface ApprovedProviderAuthentication {
   /** A fresh authentication failure during launch takes precedence over resume guidance. */
-  reparked?: boolean;
+  reparked?: "preflight" | "provider";
   recoveryId: string;
   identityId?: string;
   identityEvidence?: ProviderAuthObservation["identityEvidence"];
@@ -11939,6 +11939,9 @@ export class SessionManager {
           const live = this.active.get(sessionId);
           if (!live || live.client !== client || live.launchGeneration !== launchGeneration) return;
           this.onProviderAuthenticationFailure(sessionId, meta);
+          if (approvedAuthentication && live.authenticationBlocked && this.launchIsCurrent(sessionId, launchGeneration)) {
+            approvedAuthentication.reparked = "provider";
+          }
         },
         onProviderHistoryUnrecoverable: (detail) => {
           const live = this.active.get(sessionId);
@@ -12212,7 +12215,9 @@ export class SessionManager {
         if (deleted) await this.cancelNewCloudHandoff(meta, hadCloudHandoffBeforeLaunch, "session was deleted during driver initialization", launchGeneration);
         return false;
       }
-      await client.newSession(cwd);
+      // A driver can signal a rejected credential without rejecting the startup promise.
+      if (!approvedAuthentication?.reparked) await client.newSession(cwd);
+      if (approvedAuthentication?.reparked) throw new Error("Provider authentication is required");
       if (this.active.get(sessionId) !== entry || !this.store.has(sessionId) ||
           !this.launchIsCurrent(sessionId, launchGeneration)) {
         const deleted = !this.store.has(sessionId);
@@ -17176,6 +17181,8 @@ export class SessionManager {
           launchGeneration,
           options.approvedAuthentication,
         );
+        // The callback can also arrive while launch settles its provider-home references.
+        if (options.approvedAuthentication?.reparked) launched = false;
       } catch (error) {
         this.log(`session ${sessionId} provider launch failed during replacement: ${errText(error)}`);
       }
@@ -26409,7 +26416,7 @@ export class SessionManager {
     if (!current) return false;
     if (observation.status === "unauthenticated") {
       if (current.agentId) this.onAgentAuthUpdate?.(current.agentId, { status: "unauthenticated" });
-      if (approvedAuthentication) approvedAuthentication.reparked = true;
+      if (approvedAuthentication) approvedAuthentication.reparked = "preflight";
       this.parkProviderAuthentication(current, scope, "launch", "not_delivered");
       return false;
     }
@@ -26442,7 +26449,7 @@ export class SessionManager {
         ? "provider account identity mismatch"
         : "provider authentication identity could not be confirmed";
       this.log(`${logLabel} for ${boundedSessionIdForLog(current.sessionId)}: ${reason}`);
-      if (approvedAuthentication) approvedAuthentication.reparked = true;
+      if (approvedAuthentication) approvedAuthentication.reparked = "preflight";
       this.parkProviderAuthentication(current, scope, "launch", "not_delivered", reason);
       return false;
     }
@@ -27690,8 +27697,14 @@ export class SessionManager {
           const current = this.store.readMeta(candidateSessionId);
           if (replacement.status === "superseded") continue;
           if (current?.providerAuthBlock?.recoveryId === block.recoveryId && current.status !== "stopped") {
-            // A fresh sign-out may have no reason string at all. Keep its real recovery card.
-            if (approvedAuthentication.reparked) continue;
+            // Preflight already emitted its card. A driver callback parks silently, so replace
+            // the old account's card with the selected account's actual sign-in options here.
+            if (approvedAuthentication.reparked) {
+              if (approvedAuthentication.reparked === "provider") {
+                this.emitProviderAuthenticationCard(current, current.providerAuthBlock);
+              }
+              continue;
+            }
             const provider = providerDisplayName(current.driver);
             const detail = replacement.status === "capacity_unavailable"
               ? "This machine has no available provider process slot. Choose Retry when a slot is free."

@@ -954,3 +954,31 @@ test("a selected account that signs out during launch still gives sign-in instru
     assert.deepEqual(h.prompts, []);
   } finally { h.cleanup(); }
 });
+
+for (const throws of [true, false]) {
+  test(`a sign-in failure during selected provider startup keeps the real card when init ${throws ? "throws" : "returns"}`, async () => {
+    const h = harness({
+      "/claude/work": { observations: [{ status: "authenticated", identityId: "identity-intruder" }] },
+      "/claude/personal": { observations: [{ status: "authenticated", identityId: "identity-personal" }] },
+    }, undefined, async home => {
+      if (home !== "/claude/personal") return;
+      h.callbacks().onAuthenticationFailure?.();
+      if (throws) throw new Error("provider rejected sign-in");
+    });
+    try {
+      const requestId = await parkOnMismatch(h);
+      const describe = h.controller.describe;
+      h.controller.describe = meta => ({ ...describe(meta)!, canStartLogin: true });
+      assert.deepEqual(await h.manager.selectProviderAuthenticationAccount(
+        SESSION, requestId, "claude-personal", "claude-work"), { ok: true });
+      await h.manager.providerAuthSelections.get(SESSION);
+      const parked = h.store.readMeta(SESSION)!;
+      assert.equal(parked.providerAuthBlock?.retry?.text, "hello");
+      assert.equal(parked.pendingApproval?.context?.providerResumeFailure, undefined);
+      assert.match(parked.pendingApproval?.context?.input ?? "", /claude auth login/);
+      assert.ok(parked.pendingApproval?.options.some(o => o.optionId === "auth:login"));
+      assert.ok(!parked.pendingApproval?.options.some(o => o.optionId === "auth:accept-current"));
+      assert.deepEqual(h.prompts, []);
+    } finally { h.cleanup(); }
+  });
+}
