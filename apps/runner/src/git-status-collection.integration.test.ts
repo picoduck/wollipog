@@ -10,7 +10,7 @@
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
 import { execFileSync } from "@wollipog/test-support/bounded-child-process";
-import { cpSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -457,6 +457,39 @@ test("a linked worktree pointed at another repository's common directory collect
   const paired = await f.summary(collection, linked);
   assert.equal(f.readsIn(linked), reads + 1, "the summary collected afresh");
   assert.equal(paired.headSha, git(other, ["rev-parse", "--short=12", "paired"]).trim(), "and reports the other repository's HEAD");
+  assert.deepEqual(paired, await f.summary(undefined, linked));
+});
+
+test("a Git path that is not UTF-8 is never matched through its lossy decoding (#5222)", { skip: !GIT || process.platform !== "linux" }, async (t) => {
+  // Round 13's case: the common directory's name ends in byte 0xFF, which decodes to U+FFFD, and a
+  // directory spelled with a literal U+FFFD sits beside it. Replacing the real one must not reuse.
+  const f = fixture(t);
+  const other = committedRepo("wollipog-status-collection-bytes-");
+  const parent = mkdtempSync(join(tmpdir(), "wollipog-status-collection-encoding-"));
+  const raw = Buffer.concat([Buffer.from(join(parent, "common-")), Buffer.from([0xff])]);
+  t.after(() => {
+    // Node removes directories by decoded names, so the byte-named one is renamed first.
+    if (existsSync(raw)) renameSync(raw, join(parent, "cleanup-common"));
+    rmSync(other, { recursive: true, force: true });
+    rmSync(parent, { recursive: true, force: true });
+  });
+  const linked = join(parent, "linked");
+  git(f.repo, ["worktree", "add", "-q", "-b", "paired", linked]);
+  writeFileSync(join(other, "a.txt"), "other\n");
+  git(other, ["commit", "-qam", "other"]);
+  git(other, ["branch", "paired"]);
+  const admin = git(linked, ["rev-parse", "--absolute-git-dir"]).trim();
+  cpSync(join(f.repo, ".git"), join(parent, "staging"), { recursive: true });
+  renameSync(join(parent, "staging"), raw);
+  mkdirSync(raw.toString("utf8"));
+  writeFileSync(join(admin, "commondir"), Buffer.concat([raw, Buffer.from("\n")]));
+  const { collection } = await f.status(linked);
+  renameSync(raw, join(parent, "old-common"));
+  renameSync(join(other, ".git"), raw);
+  const reads = f.readsIn(linked);
+  const paired = await f.summary(collection, linked);
+  assert.equal(f.readsIn(linked), reads + 1, "the summary collected afresh");
+  assert.equal(paired.headSha, git(linked, ["rev-parse", "--short=12", "HEAD"]).trim(), "and reports the replacement's HEAD");
   assert.deepEqual(paired, await f.summary(undefined, linked));
 });
 

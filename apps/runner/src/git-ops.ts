@@ -1578,10 +1578,12 @@ async function checkoutIdentity(cwd: string): Promise<string> {
     "rev-parse", "--path-format=absolute", "--show-toplevel", "--absolute-git-dir", "--git-common-dir",
   ]);
   // One path per line. Only Git's own line endings are removed: whitespace inside or around a path
-  // is part of it, and a path holding a line break, a carriage return or NUL is ambiguous.
+  // is part of it, and a path holding a line break, a carriage return or NUL is ambiguous. So is one
+  // holding U+FFFD: Git's output is decoded as UTF-8, so it may stand for bytes that are not, and
+  // its stat would then read another directory.
   const paths = out.endsWith("\n") ? out.slice(0, -1).split("\n") : [];
   const absolute = (path: string) => context.kind === "wsl" ? path.startsWith("/") : isAbsolute(path);
-  if (paths.length !== 3 || paths.some((path) => !absolute(path) || /[\0\r]/u.test(path))) return "";
+  if (paths.length !== 3 || paths.some((path) => !absolute(path) || /[\0\r\uFFFD]/u.test(path))) return "";
   try {
     const identities = await gitDirIdentityReader(cwd, paths, context);
     if (identities.length !== paths.length || identities.some((identity) => !identity)) return "";
