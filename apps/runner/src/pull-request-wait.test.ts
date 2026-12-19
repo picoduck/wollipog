@@ -1449,6 +1449,30 @@ test("CLEAN preserves skips from a different CI app on a never-draft PR", async 
   assert.equal(result.summary.outcome, "checks_passed");
 });
 
+test("an exact conditional skip in a successful push workflow can predate readiness", async () => {
+  const ready = { ...admission(), mergeStateStatus: "CLEAN" };
+  const fake = fakeGh([ok(pr(ready, [run(AGGREGATOR, "SKIPPED", provenance())]))], {
+    runs: ok(actionRuns({ event: "push", conclusion: "success", created_at: "2026-10-12T08:00:00Z" })),
+  });
+  const result = await waitForPullRequest({ repository: "o/r", number: 7, timeoutMs: 1 }, { gh: fake.gh, ...clock() });
+  assert.ok(result.ok);
+  assert.equal(result.summary.outcome, "checks_passed");
+  assert.equal(result.summary.checks.runs?.[0]?.admission, "admitted");
+});
+
+test("a successful push run keeps its admission while another requirement blocks the PR", async () => {
+  const ready = { createdAt: "2026-10-12T11:00:00Z", timelineItems: { nodes: [] } };
+  const push = run(AGGREGATOR, "SUCCESS", { ...provenance(), isRequired: true });
+  const fake = fakeGh([
+    ok(pr(ready, [push, run("Lint", null, { isRequired: true, checkSuite: null })])),
+    ok(pr({ ...ready, mergeStateStatus: "CLEAN" }, [push, run("Lint", "SUCCESS", { isRequired: true, checkSuite: null })])),
+  ], { runs: ok(actionRuns({ event: "push", conclusion: "success" })) });
+  const result = await waitForPullRequest({ repository: "o/r", number: 7 }, { gh: fake.gh, ...clock() });
+  assert.ok(result.ok);
+  assert.equal(result.summary.polls, 2);
+  assert.equal(result.summary.checks.runs?.[0]?.admission, "admitted");
+});
+
 test("missing run diagnostics do not repeat the same optional lookup on every poll", async () => {
   const fake = fakeGh([ok(pr(admission(), [run(AGGREGATOR, null, { ...provenance(), isRequired: true })]))],
     { runs: ok({ total_count: 0, workflow_runs: [] }) });

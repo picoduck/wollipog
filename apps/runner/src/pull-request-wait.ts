@@ -693,15 +693,14 @@ async function provenanceRead(gh: GhRunner, path: string): Promise<Record<string
   }
 }
 
-/** A push can precede PR creation. A pull_request run can share its second.
- * Neither exception applies across a draft-to-ready transition. */
+/** Push events are independent of PR readiness. Keep the run's admission
+ * independent of the PR's mutable merge state, too. */
 function runAdmission(seen: Observation, run: Record<string, unknown>): RunProvenance["admission"] {
   if (seen.isDraft || run.conclusion === "skipped") return "not_admitted";
   const at = timestamp(run.created_at);
   if (at === null || seen.admittedAfter === null) return "unknown";
-  if (at > seen.admittedAfter) return "admitted";
-  if (seen.neverDraft && run.conclusion === "success" && REQUIREMENTS_MET.has(seen.mergeStateStatus ?? "") &&
-      (run.event === "push" || (run.event === "pull_request" && at === seen.admittedAfter))) return "admitted";
+  if (at > seen.admittedAfter || run.event === "push") return "admitted";
+  if (seen.neverDraft && run.event === "pull_request" && at === seen.admittedAfter) return "admitted";
   return at === seen.admittedAfter ? "unknown" : "not_admitted";
 }
 
@@ -770,6 +769,10 @@ async function admittedSkippedRuns(
     const current = matching.length === 1 ? matching[0] : null;
     if (!current || !eligibleEvents.has(current.event as string) || current.status !== "completed" ||
         runAdmission(seen, current) !== "admitted") continue;
+    // For a push preceding readiness or a run in the PR creation second,
+    // require both a successful workflow and GitHub's merge confirmation.
+    if (timestamp(current.created_at)! <= seen.admittedAfter &&
+        (current.conclusion !== "success" || !REQUIREMENTS_MET.has(seen.mergeStateStatus ?? ""))) continue;
     if (records.some((run) => run!.workflow_id === current.workflow_id && run!.id !== current.id &&
         ((run!.id as number) > (current.id as number) || timestamp(run!.created_at)! >= timestamp(current.created_at)!))) continue;
     const key = `${current.id}:${current.run_attempt}`;
