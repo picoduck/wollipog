@@ -2080,7 +2080,8 @@ test("a registered background job of the root or a live descendant holds the re-
   }
 });
 
-test("a job past the stall bound or an archived descendant's job does not hold the re-wake forever (#2938)", () => {
+test("a job past the stall bound or an archived descendant's job does not hold the re-wake forever (#2938)", (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
   for (const holder of ["stalled_root_job", "archived_child_job"] as const) {
     const h = completedPrFixture();
     try {
@@ -2088,6 +2089,7 @@ test("a job past the stall bound or an archived descendant's job does not hold t
       const original = h.db.campaignRecovery.projection("root").records[0]!;
       const first = completeLatestContinuation(h, h.now + 31_000);
       if (holder === "archived_child_job") h.db.setSessionArchived("child", false, h.now + 31_000);
+      t.mock.timers.setTime(h.now + 31_000);
       registerBackgroundJob(h, holder === "stalled_root_job" ? "root" : "child", h.now + 31_000);
       if (holder === "archived_child_job") h.db.setSessionArchived("child", true, h.now + 31_000);
       // A job that never reports is reported as stalled once it passes the bound (listManagedBackgroundJobs),

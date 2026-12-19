@@ -1645,10 +1645,20 @@ test("real /ui route advertises and acknowledges targeted bounded subscriptions"
     id: `monitor-${parentTurnId}`, parentTurnId, runnerId: "runner-ui-route", workspaceId: "workspace-1",
     context: { kind: "native" as const }, launchType: "monitor" as const, registeredAt: 1_000,
   }]);
-  runner.send(JSON.stringify({ type: "session_runtime_updated", snapshot: {
+  const reportBlockedJobs = () => runner.send(JSON.stringify({ type: "session_runtime_updated", snapshot: {
     ...sessionSnapshot("session-target"), status: "idle", backgroundWorkTracking: "managed",
     backgroundWorkState: "running", backgroundJobs: blockedJobs,
   } }));
+  reportBlockedJobs();
+  for (const inbox of [uiInbox, operatorUiInbox]) {
+    await inbox.take((message) => message.type === "session_upsert" &&
+      (message.session as SessionView | undefined)?.backgroundDeliveries?.filter((delivery) =>
+        delivery.unfinishedSiblingJobs === 1 && !delivery.watchdogState).length === 2);
+  }
+  // Age the first control-plane receipts, then replay the same runner report (#3138).
+  assert.equal(publications.prepare(`UPDATE managed_background_jobs SET terminal_received_at=2000
+    WHERE session_id='session-target' AND terminal_observed_at IS NOT NULL`).run().changes, 2);
+  reportBlockedJobs();
   for (const inbox of [uiInbox, operatorUiInbox]) {
     await inbox.take((message) => message.type === "session_upsert" &&
       (message.session as SessionView | undefined)?.backgroundDeliveries?.filter((delivery) =>

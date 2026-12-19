@@ -7907,6 +7907,8 @@ body.shell-dock-dragging * {
   :is(.session-notice-slot, .campaign-notices) .notice-actions { flex-wrap: nowrap; }
   :is(.session-notice-slot, .campaign-notices) .notice-actions > .btn:first-child:not(.notice-details-toggle) { flex: 1 1 auto; max-width: none; }
   :is(.session-notice-slot, .campaign-notices) .notice-actions > .notice-details-toggle { flex: none; }
+  /* Result Blocked can offer both Acknowledge and Stop Job alongside Show Details. */
+  .panel-notice-slot [data-state="continuation_blocked"] .notice-actions { flex-wrap: wrap; }
 }
 /* Worktree Missing (#1976): the session notice slot's rank-1 danger notice. One question, Create New
    or Use Existing, answered in one row whose fields and button share the control height and line

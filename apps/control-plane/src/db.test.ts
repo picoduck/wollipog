@@ -58,6 +58,7 @@ import {
   TAIL_TURN_ALIGNMENT_MAX_PAYLOAD_BYTES,
   type NewSessionInput,
 } from "./db.js";
+import { Hub } from "./hub.js";
 import type { HumanPrincipal } from "./identity.js";
 
 /* ----------------------------- Fixtures -------------------------------- */
@@ -5365,7 +5366,8 @@ for (const parentTurnId of ["unknown", "known-parent"]) test(`historical ${paren
   } finally { db.close(); }
 });
 
-test("acknowledging blocked results persists and never acknowledges a new result or changes jobs (#3408)", () => {
+test("acknowledging blocked results persists and never acknowledges a new result or changes jobs (#3408)", (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
   const dir = mkdtempSync(join(tmpdir(), "blocked-ack-"));
   const path = join(dir, "control-plane.sqlite");
   let db = ControlPlaneDb.open(path);
@@ -5408,6 +5410,7 @@ test("acknowledging blocked results persists and never acknowledges a new result
       db.getSession("ack-blocked")!.backgroundDeliveries);
     assert.equal(db.acknowledgeBackgroundBlockedResults("ack-blocked", [{ parentTurnId: fresh.parentTurnId,
       revision: fresh.blockedResultRevision! }], Date.now()), 1);
+    t.mock.timers.tick(BACKGROUND_HANDOFF_WAIT_MAX_MS);
     // A runner drops an old finished result from its inventory. The remaining acknowledged result
     // stays quiet; changing the aggregate set must not resurrect its alert.
     db.updateSessionFromSnapshot("ack-blocked", report([monitor, { ...finished, id: "new-result" }]), Date.now());
@@ -5471,10 +5474,10 @@ test("a finished job whose sibling never finishes is a blocked delivery, and a l
       watchdogState: "continuation_blocked", unfinishedSiblingJobs: 1,
       blockedResultRevision: '[["shell-1",1000]]',
     }]);
-    const before = db.listManagedBackgroundJobs("blocked", 900 + BACKGROUND_JOB_STALL_MS - 1);
+    const before = db.listManagedBackgroundJobs("blocked", 2_000 + BACKGROUND_JOB_STALL_MS - 1);
     assert.equal(before.find((job) => job.id === "monitor-1")?.stalledSince, undefined);
-    const after = db.listManagedBackgroundJobs("blocked", 900 + BACKGROUND_JOB_STALL_MS);
-    assert.equal(after.find((job) => job.id === "monitor-1")?.stalledSince, 900 + BACKGROUND_JOB_STALL_MS,
+    const after = db.listManagedBackgroundJobs("blocked", 2_000 + BACKGROUND_JOB_STALL_MS);
+    assert.equal(after.find((job) => job.id === "monitor-1")?.stalledSince, 2_000 + BACKGROUND_JOB_STALL_MS,
       "a listed job with no terminal status past the bound is reported as stalled");
     assert.equal(after.find((job) => job.id === "shell-1")?.stalledSince, undefined, "a terminal job never stalls");
 
@@ -5485,7 +5488,7 @@ test("a finished job whose sibling never finishes is a blocked delivery, and a l
     assert.deepEqual(db.getSession("blocked")?.backgroundDeliveries, [{
       parentTurnId: "turn-1", jobCount: 1, terminalCount: 1, watchdogState: "terminal_without_continuation",
     }]);
-    assert.equal(db.listManagedBackgroundJobs("blocked", 900 + 2 * BACKGROUND_JOB_STALL_MS)
+    assert.equal(db.listManagedBackgroundJobs("blocked", 2_000 + 2 * BACKGROUND_JOB_STALL_MS)
       .find((job) => job.id === "monitor-1")?.stalledSince, undefined, "a job that is no longer listed is not stalled");
 
     // The monitor ends: the same turn is merely pending its continuation.
@@ -5501,6 +5504,86 @@ test("a finished job whose sibling never finishes is a blocked delivery, and a l
   }
 });
 
+for (const skewHours of [-2, 2]) {
+  test(`job bounds follow first receipts across replay with runner offset ${skewHours}h (#3138)`, (t) => {
+    const start = Date.now();
+    t.mock.timers.enable({ apis: ["Date"], now: start });
+    const db = ControlPlaneDb.open(":memory:");
+    t.after(() => db.close());
+    db.registerRunner(meta(), start, PROTOCOL_VERSION);
+    const hub = new Hub(db);
+    hub.attachRunner("runner-1", { send() {} });
+    const id = "skew";
+    const registeredAt = start + skewHours * 3_600_000;
+    const monitor = { id: "monitor", parentTurnId: "turn", runnerId: "runner-1", workspaceId: null,
+      launchType: "monitor" as const, registeredAt };
+    const report = (done: boolean) => snapshot({ id, driver: "claude_code", backgroundWorkState: "running",
+      backgroundJobs: [monitor, { ...monitor, id: "shell", launchType: "shell", ...(done ? {
+        terminalStatus: "completed" as const, terminalObservedAt: registeredAt + 100, continuationRequired: true,
+      } : {}) }] });
+    db.createSessionFromSnapshot(report(false), "runner-1", start);
+    db.updateSessionFromSnapshot(id, report(false), start + 50);
+    db.updateSessionFromSnapshot(id, report(true), start + 100);
+    db.updateSessionFromSnapshot(id, report(false), start + 150);
+    db.updateSessionFromSnapshot(id, report(true), start + 200);
+
+    const stall = start + 3_600_000;
+    const blocked = stall + 100;
+    const running = (now: number) => db.listManagedBackgroundJobs(id, now).find(job => job.id === "monitor")!;
+    assert.equal(running(stall).registeredAt, registeredAt);
+    assert.equal(running(stall - 1).stalledSince, undefined);
+    assert.equal(running(stall).stalledSince, stall);
+    assert.equal(db.campaignChildWait(id, stall - 1), "background_job");
+    assert.equal(db.campaignChildWait(id, stall), null);
+    const published: Array<ReturnType<typeof db.getSession>> = [];
+    hub.addUiClient({ send(data) {
+      const message = JSON.parse(data);
+      if (message.type === "session_upsert") published.push(message.session);
+    } });
+    const summary = () => db.listSessionSummaries().find(session => session.id === id)!;
+    t.mock.timers.setTime(blocked - 1);
+    assert.equal(db.getSession(id)!.backgroundDeliveries![0]!.watchdogState, undefined);
+    assert.equal(summary().backgroundDeliveries![0]!.watchdogState, undefined);
+    assert.deepEqual(db.getSession(id)!.attention?.humanActions ?? [], []);
+    assert.equal(hub.publishHeldResultsReachingBound(blocked - 5_001, blocked - 1), 0);
+    t.mock.timers.setTime(blocked);
+    assert.equal(hub.publishHeldResultsReachingBound(blocked - 1, blocked), 1);
+    assert.equal(hub.publishHeldResultsReachingBound(blocked, blocked + 5_000), 0);
+    assert.equal(published.length, 1);
+    for (const view of [db.getSession(id)!, summary(), published[0]!]) {
+      assert.equal(view.backgroundDeliveries![0]!.watchdogState, "continuation_blocked");
+      assert.deepEqual(view.attention?.humanActions.map(action => action.requestId), ["background-recovery:turn"]);
+    }
+  });
+}
+
+test("upgrading and replaying legacy jobs does not reset either bound (#3138)", () => {
+  const dir = mkdtempSync(join(tmpdir(), "legacy-jobs-"));
+  const path = join(dir, "control-plane.sqlite");
+  let db = ControlPlaneDb.open(path);
+  try {
+    db.registerRunner(meta(), 500, PROTOCOL_VERSION);
+    const job = { id: "monitor", parentTurnId: "turn", runnerId: "runner-1", workspaceId: null,
+      launchType: "monitor" as const, registeredAt: 1_000 };
+    const report = snapshot({ id: "legacy", driver: "claude_code", backgroundWorkState: "running",
+      backgroundJobs: [job, { ...job, id: "done", terminalStatus: "completed", terminalObservedAt: 1_500,
+        continuationRequired: true }] });
+    db.createSessionFromSnapshot(report, "runner-1", 2_000);
+    db.raw().exec(`DROP INDEX idx_managed_background_jobs_held_receipts;
+      ALTER TABLE managed_background_jobs DROP COLUMN registration_received_at;
+      ALTER TABLE managed_background_jobs DROP COLUMN terminal_received_at;`);
+    db.close();
+    db = ControlPlaneDb.open(path);
+    db.updateSessionFromSnapshot("legacy", report, 3_000);
+    assert.equal(db.raw().prepare(`SELECT 1 FROM managed_background_jobs
+      WHERE registration_received_at IS NOT NULL OR terminal_received_at IS NOT NULL`).get(), undefined);
+    const stall = 1_000 + BACKGROUND_JOB_STALL_MS;
+    assert.equal(db.listManagedBackgroundJobs("legacy", stall).find(row => row.id === "monitor")?.stalledSince, stall);
+    const blocked = 1_500 + BACKGROUND_HANDOFF_WAIT_MAX_MS;
+    assert.deepEqual(db.sessionsWithHeldResultsReachingBound(blocked - 1, blocked), ["legacy"]);
+  } finally { db.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
 test("a held-back result is not blocked while its parent turn runs, and is Result Blocked only past the bound (#3073)", () => {
   const db = ControlPlaneDb.open(":memory:");
   try {
@@ -5514,7 +5597,7 @@ test("a held-back result is not blocked while its parent turn runs, and is Resul
     const report = (finishedAt: number, parentTurnId = "turn-1") => db.updateSessionFromSnapshot("held", snapshot({
       id: "held", driver: "claude_code", backgroundWorkState: "running",
       backgroundJobs: [job(`shell-${parentTurnId}`, parentTurnId, finishedAt), job(`agent-${parentTurnId}`, parentTurnId)],
-    }), Date.now());
+    }), finishedAt);
     const delivery = () => db.getSession("held")?.backgroundDeliveries;
     const summary = () => db.listSessionSummaries().find((session) => session.id === "held");
     const recovery = () => db.getSession("held")?.attention?.humanActions.map((action) => action.requestId) ?? [];
@@ -5546,7 +5629,7 @@ test("a held-back result is not blocked while its parent turn runs, and is Resul
     assert.deepEqual(delivery(), waiting);
 
     // Past the bound it is Result Blocked, everywhere, and the sweep names the session when it crosses.
-    db.raw().prepare("UPDATE managed_background_jobs SET terminal_observed_at=? WHERE session_id='held' AND job_id='shell-turn-1'")
+    db.raw().prepare("UPDATE managed_background_jobs SET terminal_received_at=? WHERE session_id='held' AND job_id='shell-turn-1'")
       .run(long);
     const blocked = [{ ...waiting[0], watchdogState: "continuation_blocked", blockedResultRevision: '[["shell-turn-1",1000]]' }];
     assert.deepEqual(delivery(), blocked);
@@ -5577,6 +5660,9 @@ test("a provider task id that supersedes its launch's provisional record leaves 
       backgroundJobs: [{ ...agent, id: "a01157", replacesJobId: "tool:toolu_1" }, { ...agent, id: "a05678" }] }), 2_100);
     const jobs = () => db.listManagedBackgroundJobs("promoted").map((job) => [job.id, job.sourcePresent]);
     assert.deepEqual(jobs().sort(), [["a01157", true], ["a05678", true], ["tool:toolu_2", false]]);
+    const cutoff = 2_000 + BACKGROUND_JOB_STALL_MS;
+    assert.deepEqual(db.listManagedBackgroundJobs("promoted", cutoff).filter((job) => job.stalledSince)
+      .map((job) => job.id), ["a01157"], "a promotion keeps the launch receipt");
     // A record the snapshot still lists is never dropped this way.
     db.updateSessionFromSnapshot("promoted", snapshot({ id: "promoted", driver: "claude_code", backgroundWorkState: "running",
       backgroundJobs: [{ ...agent, id: "a01157", replacesJobId: "tool:toolu_1" },
@@ -6148,7 +6234,7 @@ test("a job the runner records under a reused task id replaces the earlier job's
     backgroundJobs: [{ ...carried, id: "task-a~restart-2000" }, reused, sibling],
   }), 3_200);
 
-  const now = 3_000 + BACKGROUND_JOB_STALL_MS;
+  const now = 3_200 + BACKGROUND_JOB_STALL_MS;
   const jobs = new Map(db.listManagedBackgroundJobs("background-reused", now).map((job) => [job.id, job]));
   assert.deepEqual(jobs.get("task-a"), {
     id: "task-a",
