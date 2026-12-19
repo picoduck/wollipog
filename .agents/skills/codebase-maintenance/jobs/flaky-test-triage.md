@@ -17,10 +17,31 @@ the shared checkout untouched.
 Run the suite three times: `pnpm test`. Compare the failure sets. Then run the Playwright suite
 three times: `pnpm test:e2e`, from the repository root (the config and baseURL live there). Every
 historical flake in this repository has been e2e/browser, so a unit-only pass is structurally
-blind to the layer that actually flakes. Before each e2e run, check that port 4174 is free —
-concurrent worktree sessions run their own e2e servers; if the port is held, wait and retry
-rather than killing the other server, and stagger subsequent runs. Budget about 6 hours of wall
-clock for the unit runs and three e2e passes: the 2026-10-27 suite collected 3,693 browser cases
+blind to the layer that actually flakes. Before each e2e run, resolve and record the effective
+browser port from `playwright.ports.ts` in the actual analysis worktree and the same environment
+that will launch the pass. From that worktree's repository root, this prints only the resolved
+development port used by `pnpm test:e2e`:
+
+```sh
+node --import tsx --input-type=module -e 'import { playwrightPort } from "./playwright.ports.ts"; console.log(playwrightPort("development"));'
+```
+
+For `pnpm test:e2e:production`, evaluate `playwrightPort("production")` instead. Managed worktrees
+use their assigned port block's first port for development and second for production; plain
+checkouts and CI without a block fall back to 4174 and 4175 respectively. An empty
+`WOLLIPOG_PORT_BLOCK_START` also selects the fallback. A malformed block is a configuration
+failure: record it rather than guessing a port or clearing the block. Never print the process
+environment (`env`, `printenv`, or `/proc/<pid>/environ`) to resolve ports.
+
+Check that the resolved port is free before launching; concurrent worktree sessions run their
+own e2e servers. If it is held, wait and retry or record a port collision with listener evidence
+and the blocked run; never stop another session's server. Stagger subsequent runs as needed.
+Retain `--strictPort` and `reuseExistingServer: false`: do not reuse an existing server or let
+Vite silently choose another port. Record the configuration, resolved port, readiness URL from
+that configuration's `webServer.url`, and this pass's server process/working-directory evidence
+alongside the run log so later probes target the same server.
+
+Budget about 6 hours of wall clock for the unit runs and three e2e passes: the 2026-10-27 suite collected 3,693 browser cases
 and each complete pass took 97–108 minutes; the complete sweep took about 5 hours 30 minutes. Record current
 collection counts and actual durations rather than treating this estimate as fixed. A window that long is also why HEAD moves under the
 sweep, so the baseline-pinning rule below matters most for the e2e passes.
@@ -128,11 +149,15 @@ surfaces only in Main Rolling Validation (see `docs/fast-gate-activation-proposa
 - Report a resource-contention failure as environmental only when you can show it — for example a
   port already bound by another process on this machine.
 - If a browser pass suddenly produces a cascade of fast connection/navigation failures, check
-  whether that pass's own configured web server is still listening and responding. In the
+  whether that pass's own configured web server is still listening on its recorded effective
+  port and responding at its recorded readiness URL. Correlate that port's listener and process
+  identity/working directory with the pass's launch evidence and logs; if ownership or visibility
+  cannot be established, record the uncertainty rather than attributing server loss. In the
   2026-10-06 sweep, hundreds of roughly 300ms failures followed the disappearance of its Vite
-  server on port 4174. Establish server loss from listener/process/readiness evidence; fast
-  failures alone do not prove it. Record the failure, discount the incomplete pass when comparing
-  test failure sets, and replace it on the same verified baseline. Preserve the logs and any
+  server; its port was 4174 for that run, not a universal diagnostic target. Establish server loss
+  only from the configured port's listener/process/readiness evidence; fast failures or connection
+  refusal on an unrelated fallback port do not prove it. Record the failure, discount the incomplete
+  pass when comparing test failure sets, and replace it on the same verified baseline. Preserve the logs and any
   genuine failures before server loss. Stop only processes verified to belong to this pass,
   never another session's server. Do not declare a server-exit cause without evidence.
 - A hung or failing run observed in the process table may belong to another session's sandbox or
