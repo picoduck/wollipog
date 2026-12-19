@@ -2410,11 +2410,14 @@ export class SessionManager {
     store.observeMetaPatch((meta, patch, previous) => {
       if (!this.refreshManagedWorktreeGuard) return;
       if (!("worktrees" in patch) && !this.patchChangesAttributedWorktrees(meta, patch, previous)) return;
-      this.refreshGuardFor(meta);
+      // Use one inventory for the whole synchronous refresh. Reading it separately for each
+      // retained Orchestrator can starve runner heartbeats on a large store.
+      const inventory = this.store.listSessions();
+      this.refreshGuardFor(meta, inventory);
       // An Orchestrator's guard covers every runner-created worktree on this runner (#1473), so a
       // change to ANY session's inventory is a change to each Orchestrator's list as well.
-      for (const other of this.store.listSessions()) {
-        if (other.sessionId !== meta.sessionId && isOrchestratorLaunch(other)) this.refreshGuardFor(other);
+      for (const other of inventory) {
+        if (other.sessionId !== meta.sessionId && isOrchestratorLaunch(other)) this.refreshGuardFor(other, inventory);
       }
     });
     this.providerHomeLeases = runnerOwnerHash ? new AsyncProviderHomeLeaseRegistry(runnerOwnerHash, {
@@ -3405,10 +3408,10 @@ export class SessionManager {
     this.onDriverStderr(sessionId, notice);
   }
 
-  private refreshGuardFor(meta: SessionMeta): void {
+  private refreshGuardFor(meta: SessionMeta, inventory: readonly SessionMeta[]): void {
     let outcome: ManagedWorktreeGuardRefreshOutcome;
     try {
-      outcome = this.refreshManagedWorktreeGuard!(meta, this.managedWorktreeGuardProtections(meta));
+      outcome = this.refreshManagedWorktreeGuard!(meta, this.managedWorktreeGuardProtections(meta, inventory));
     } catch (error) {
       // An exception here is itself a refresh failure, and a failed refresh must never leave a
       // stale protection list trusted by a running provider.
@@ -3448,7 +3451,7 @@ export class SessionManager {
    * Orchestrator retires worktrees only through the control plane, never by hand. The sandbox
    * read-only derivation keeps using the session's own set, because it is a list of mounts.
    */
-  managedWorktreeGuardProtections(meta: SessionMeta): ManagedWorktreeProtection[] {
+  managedWorktreeGuardProtections(meta: SessionMeta, inventory?: readonly SessionMeta[]): ManagedWorktreeProtection[] {
     if (!isOrchestratorLaunch(meta)) return this.managedWorktreeProtections(meta);
     const seen = new Set<string>();
     const protections: ManagedWorktreeProtection[] = [];
@@ -3461,7 +3464,7 @@ export class SessionManager {
       }
     };
     add(this.managedWorktreeProtections(meta));
-    for (const other of this.store.listSessions()) {
+    for (const other of inventory ?? this.store.listSessions()) {
       if (other.sessionId !== meta.sessionId) add(this.managedWorktreeProtections(other));
     }
     return protections;
