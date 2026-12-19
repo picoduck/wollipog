@@ -137,6 +137,26 @@ test("a GitLab merge request on a merge train is taken off it; otherwise nothing
   assert.equal((await dequeueMerge(GITLAB, { gh: noGh, glab: kept.glab })).outcome, "refused");
 });
 
+test("a GitLab cancellation with an unreadable verification is uncertain (#5330)", async () => {
+  const calls: string[][] = [];
+  const glab: GlabRunner = async (args) => {
+    calls.push([...args]);
+    return calls.length === 1
+      ? ok({ iid: 12, state: "opened", sha: HEAD, merge_when_pipeline_succeeds: true })
+      : failed;
+  };
+
+  assert.deepEqual(await dequeueMerge(GITLAB, { gh: noGh, glab }), {
+    outcome: "uncertain",
+    reason: "GitLab could not be read for the merge request.",
+  });
+  assert.deepEqual(calls, [
+    ["api", MR_PATH, "--hostname", HOST],
+    ["api", "--method", "POST", `${MR_PATH}/cancel_merge_when_pipeline_succeeds`, "--hostname", HOST],
+    ["api", MR_PATH, "--hostname", HOST],
+  ]);
+});
+
 test("a target the runner cannot name is refused before any forge call (#4323)", async () => {
   const forges = { gh: noGh, glab: noGlab };
   assert.equal((await readMergeClosures({ ...GITHUB, headSha: "short" }, forges)).ok, false);
