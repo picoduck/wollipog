@@ -18,7 +18,9 @@ export default defineConfig({
     screenshot: "only-on-failure",
   },
   webServer: {
-    command: `pnpm --filter @wollipog/web build:e2e && pnpm --filter @wollipog/web exec vite preview --mode production-e2e --host 127.0.0.1 --port ${port} --strictPort`,
+    command: `node scripts/playwright-production-server.mjs --host 127.0.0.1 --port ${port} --strictPort`,
+    // Includes pnpm stdout in the wrapper's bounded, redacted failure diagnostics.
+    stderr: "pipe",
     url: `http://127.0.0.1:${port}/timeline-reflow-e2e.html`,
     reuseExistingServer: false,
     timeout: 180_000,
