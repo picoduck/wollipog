@@ -380,6 +380,10 @@ test("GitLab Location publication pins the project, fences lost responses across
   statusCode = 201;
   assert.equal((await perform("bad-gateway")).outcome, "uncertain");
   assert.equal(writes.length, 4);
+  issue.web_url = project.web_url + "/-/issues/incident/77";
+  assert.equal((await perform("bad-receipt")).outcome, "uncertain");
+  assert.equal((await perform("bad-receipt")).outcome, "uncertain");
+  assert.equal(writes.length, 5);
   assert.ok(calls.every((args) => args[args.indexOf("--hostname") + 1] === "gitlab.example.com"));
 });
 

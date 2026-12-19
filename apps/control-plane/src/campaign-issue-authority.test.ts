@@ -5512,7 +5512,8 @@ test("GitLab publication uses the authorized launch or nested project and reconc
       if (repository === launch) {
         c.h.db.registerRunner(c.h.metadata, Date.now(), old);
         const blocked = await c.perform(decision);
-        assert.match(blocked.error ?? "", /protocol v436/);
+        assert.match(blocked.error ?? "", /newer runner for GitLab issue publication/);
+        assert.deepEqual(blocked.capabilityRequirement, { requiredRunnerProtocolVersion: old + 1, runnerProtocolVersion: old });
         assert.equal(c.actions.length, 0);
         c.h.db.registerRunner(c.h.metadata, Date.now(), PROTOCOL_VERSION);
       }

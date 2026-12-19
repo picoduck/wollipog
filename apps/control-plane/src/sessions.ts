@@ -44,7 +44,7 @@ import { ANTIGRAVITY_CROSS_FAMILY_REVIEW_REQUIRED, configuredReview, resolveConf
 import { parseSessionWaitReport } from "./session-waits.js";
 import { isSessionLaunchFailureCode, parseOrchestratorReviewPolicy, sameReviewFamily } from "@wollipog/protocol";
 import { mintCampaignEvidenceAuthority, campaignEvidenceDisclosuresCurrent, type EvidenceAuthorityProposal, type EvidenceAuthorityDisclosures } from "./evidence-authority.js";
-import { campaignIssueForgeUrl, gitlabPublicationPayloadValid, RUNNER_CAPABILITY_MIN_PROTOCOL, campaignRepositoryLocation, supportsPacedVideoReviewPeer } from "@wollipog/protocol";
+import { campaignIssueForgeUrl, gitlabPublicationPayloadValid, campaignRepositoryLocation, supportsPacedVideoReviewPeer } from "@wollipog/protocol";
 import { forgeActionBranchName, matchingTemporaryBranchReceipt, temporaryBranchDecisionKeptByPolicy, TEMPORARY_BRANCH_CREATION_RPC_TIMEOUT_MS, type TemporaryBranchReceipt } from "@wollipog/protocol";
 import { normalizeIssueClosureEpicMembers } from "@wollipog/protocol";
 import { providerProfileSessionRefusal } from "./provider-profile-route.js";
@@ -13522,8 +13522,17 @@ export class SessionsService {
     return !includeOwn && own === repository ? null : { root, entry, ...(includeOwn && own === repository ? { requester } : {}) };
   }
 
-  private gitlabPublicationUnavailable(repository: string): string {
-    return `GitLab publication requires an online Location of ${repository} with glab configured for its host and runner protocol v${RUNNER_CAPABILITY_MIN_PROTOCOL.gitlabIssuePublication} or newer.`;
+  private gitlabPublicationUnavailable(route: NonNullable<ReturnType<SessionsService["publicationRoute"]>>): ServiceResult<never> {
+    const { root, entry, requester } = route;
+    const runners = [
+      ...(entry.repository === campaignLaunchRepository(root) ? [root.runnerId] : []),
+      ...(requester ? [requester.runnerId] : campaignRepositoryPlaces(this.db, root, entry).map((place) => place.runnerId)),
+    ];
+    for (const runnerId of runners) {
+      const failure = this.capabilityFailure(runnerId, "gitlabIssuePublication", `GitLab issue publication in ${entry.repository}`);
+      if (failure) return failure;
+    }
+    return fail(`GitLab publication requires an online Location of ${entry.repository} with glab configured for its host.`, 409);
   }
 
   /** Where a routed publication runs: the first place of its repository whose runner is online and
@@ -16160,7 +16169,7 @@ export class SessionsService {
     if (normalized.data.category === "follow_up_issue_publication" && campaignRepositoryLocation(normalized.data.repository)?.forge === "gitlab") {
       const route = this.publicationRoute(child, controller.session, normalized.data, true);
       if (!route) return fail("This GitLab project is outside the campaign's verified repositories. Request owner approval to add its Project Location first.", 403);
-      if (!this.publicationPlace(route)) return fail(this.gitlabPublicationUnavailable(normalized.data.repository), 409);
+      if (!this.publicationPlace(route)) return this.gitlabPublicationUnavailable(route);
     }
     if (category === "follow_up_issue_publication" && normalized.data.category === category && normalized.data.issueAdmission && !internal?.trustedPublication) return fail("Use the inspected publication request route; admission cannot be supplied by an agent", 403);
     let evaluated = this.evaluateWorkflowDecisionAuthority(
@@ -18093,7 +18102,7 @@ export class SessionsService {
       const gitlab = campaignRepositoryLocation(snapshot.repository)?.forge === "gitlab";
       publicationPlace = this.publicationPlace(route);
       if (!publicationPlace) {
-        if (gitlab) return fail(this.gitlabPublicationUnavailable(snapshot.repository), 409);
+        if (gitlab) return this.gitlabPublicationUnavailable(route);
         return fail(`No Location of ${snapshot.repository} is online on a runner that can create its issues, and no other login stands in; nothing was published. The approval still stands: retry once one is.`, 409);
       }
       action = lookOnly
