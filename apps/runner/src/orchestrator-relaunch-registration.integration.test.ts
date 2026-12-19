@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
-import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -72,7 +72,8 @@ async function relaunchFixture(t: TestContext, scenario: "disconnect" | "invento
   const runnerId = "relaunch-registration";
   const controlPlaneUrl = `ws://127.0.0.1:${cp.port}/runner`;
   const gate = join(temp, "continue-launch");
-  const preload = join(temp, "pause-launch.mjs");
+  const preload = join(temp, "observe-launch.mjs");
+  const guardProbe = join(temp, "guard-refresh");
   const config = join(temp, "runner.json");
   // Named `claude` in the only provider directory discovery may search, so the runner verifies it
   // as the configured launch target. Without that, host authorization refuses the relaunch before
@@ -125,9 +126,26 @@ async function relaunchFixture(t: TestContext, scenario: "disconnect" | "invento
         ...original, sessionId, orchestrator: i < 120 ? original.orchestrator : undefined,
       }));
     }
-  }
-  // Hold the accepted command across a real close event, before its normal preparation runs.
-  if (scenario === "disconnect") writeFileSync(preload, `
+    // Record the first refresh without suppressing the real writer. Even a fast machine
+    // that finishes unnecessary scans between heartbeats must catch a regression.
+    writeFileSync(preload, `
+import { writeFileSync } from "node:fs";
+import { SessionManager } from ${JSON.stringify(new URL("./session-manager.ts", import.meta.url).href)};
+const install = SessionManager.prototype.setManagedWorktreeGuardRefresh;
+const probe = ${JSON.stringify(guardProbe)};
+SessionManager.prototype.setManagedWorktreeGuardRefresh = function(refresh) {
+  writeFileSync(probe, "installed");
+  let observed = false;
+  return install.call(this, (session, protections) => {
+    if (!observed) writeFileSync(probe, session.sessionId);
+    observed = true;
+    return refresh(session, protections);
+  });
+};
+`);
+  } else {
+    // Hold the accepted command across a real close event, before its normal preparation runs.
+    writeFileSync(preload, `
 import { existsSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
 import { SessionManager } from ${JSON.stringify(new URL("./session-manager.ts", import.meta.url).href)};
@@ -140,9 +158,9 @@ SessionManager.prototype.start = async function(...args) {
   return Reflect.apply(start, this, args);
 };
 `);
+  }
   let output = "";
-  const imports = scenario === "disconnect" ? ["--import", preload] : [];
-  const child = spawn(process.execPath, ["--import", "tsx", ...imports, "apps/runner/src/cli.ts", "--config", config], {
+  const child = spawn(process.execPath, ["--import", "tsx", "--import", preload, "apps/runner/src/cli.ts", "--config", config], {
     cwd: REPO_ROOT,
     env: {
       // A private HOME and data directory: discovery and provider launches never touch the
@@ -180,7 +198,7 @@ SessionManager.prototype.start = async function(...args) {
   register(first);
   await until(() => fixtureAvailable, "the configured fixture provider was not verified by discovery");
   return { first, cp, relaunch, until, registrations, register, credentialConnections, statuses,
-    gate, getOutput: () => output, heartbeats, sessionStatuses };
+    gate, getOutput: () => output, heartbeats, sessionStatuses, guardProbe };
 }
 
 // #5076: a relaunch accepted on one control-plane socket reaches Agent Control provisioning after
@@ -230,7 +248,7 @@ test("three campaign relaunches keep heartbeating on one socket with 1500 retain
   timeout: 4 * STEP_TIMEOUT_MS,
   skip: process.platform === "win32" ? "the fixture provider is a POSIX executable script" : false,
 }, async (t) => {
-  const { first, cp, relaunch, until, heartbeats, sessionStatuses } = await relaunchFixture(t, "inventory");
+  const { first, cp, relaunch, until, heartbeats, sessionStatuses, guardProbe } = await relaunchFixture(t, "inventory");
   await until(() => heartbeats.length > 0, "no initial heartbeat");
   const start = heartbeats.length - 1;
   const ids = ["retained-0", "retained-1", "retained-2"];
@@ -243,7 +261,8 @@ test("three campaign relaunches keep heartbeating on one socket with 1500 retain
   assert.equal(cp.connections.length, 1);
   assert.equal(first.readyState, first.OPEN);
   for (const id of ids) assert.deepEqual(sessionStatuses.get(id), ["starting", "idle"]);
-  // Allow ample headroom over the 250ms interval, while catching the per-Orchestrator disk scans.
+  assert.equal(readFileSync(guardProbe, "utf8"), "installed", "unchanged relaunches must never invoke the guard writer");
+  // Leave headroom over the 250ms interval for loaded CI workers.
   const gaps = heartbeats.slice(start + 1).map((beat, i) => beat - heartbeats[start + i]!);
   const longest = Math.max(...gaps);
   t.diagnostic(`Longest heartbeat gap during relaunch: ${Math.round(longest)}ms`);

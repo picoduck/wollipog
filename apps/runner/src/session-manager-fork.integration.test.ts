@@ -28,6 +28,18 @@ async function waitFor(predicate: () => boolean, message: string): Promise<void>
   assert.fail(message);
 }
 
+function recordOrchestratorGuard(manager: SessionManager, store: SessionStore, source: SessionMeta) {
+  const sessionId = "s_guard_orchestrator";
+  store.create({ ...source, sessionId, orchestrator: { strictProjectIsolation: true },
+    agentSessionId: null, worktreePath: null, worktrees: undefined, worktreeBranch: undefined });
+  const updates: string[][] = [];
+  manager.setManagedWorktreeGuardRefresh((session, protections) => {
+    if (session.sessionId === sessionId) updates.push(protections.map((entry) => entry.worktreePath));
+    return { state: "refreshed" };
+  });
+  return updates;
+}
+
 for (const needsSetupTrust of [false, true]) {
   test(`an in-place handoff preserves current files and source history (setup trust: ${needsSetupTrust})`, async () => {
     const root = mkdtempSync(join(tmpdir(), "wollipog-in-place-handoff-"));
@@ -99,9 +111,11 @@ for (const needsSetupTrust of [false, true]) {
       const busy = await manager.forkConversation(source.sessionId, "s_busy", 1, "Busy", false, request);
       assert.match(busy.error!, /busy/);
       store.patchMeta(source.sessionId, { status: "idle" });
+      const guard = recordOrchestratorGuard(manager, store, source);
       const result = await manager.forkConversation(source.sessionId, "s_current_files", 1, "Current Files", false, request);
       assert.equal(result.ok, true, result.error);
       const target = store.readMeta("s_current_files")!;
+      assert.deepEqual(guard, [[target.worktreePath]], "the handoff adds its worktree to the Orchestrator guard once");
       assert.equal(target.workspaceId, source.workspaceId);
       assert.equal(target.repoPath, repo);
       assert.notEqual(target.worktreePath, repo);
@@ -558,9 +572,12 @@ test("provider fork preserves exact post-turn files, commit base, and target cwd
         }];
       },
     );
+    const guard = recordOrchestratorGuard(manager, store, source);
     const result = await manager.forkConversation("s_source", "s_target", 1, "source (fork)", true);
     assert.equal(result.ok, true, result.error);
     const target = store.readMeta("s_target")!;
+    assert.equal(guard.length, 1);
+    assert.ok(guard[0]!.includes(target.worktreePath!), "the Orchestrator guard protects the fork");
     assert.equal(target.agentSessionId, "thread-forked");
     assert.equal(target.costReconciliationRevision, undefined, "a fork has its own accounting ledger");
     assert.equal(target.costReconciliationDeltaUsd, undefined);

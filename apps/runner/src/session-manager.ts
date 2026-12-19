@@ -2400,29 +2400,11 @@ export class SessionManager {
     controlPlaneInstanceId?: string,
   ) {
     this.lockOwner = `${runnerId}#${randomUUID()}`;
-    // Every worktree creation, activation, attach, and discard lands as a `worktrees` patch. The
-    // managed-worktree guard reads its protections from a file, so refresh it here — synchronously
-    // with the persisted change, which is what lets a worktree created mid-turn be protected from
-    // the guard's very next invocation rather than only from the next spawn. The protections are
-    // built from the attributed worktrees, which also count the legacy `worktreePath` field, so a
-    // patch that moves only that field refreshes too (#1474) — but only when it changes the set:
-    // selection re-carries the field on almost every worktree patch.
+    // Publish changes synchronously so the guard's next invocation sees even a mid-turn
+    // worktree. Forks persist their initial worktree separately in createForkTarget.
     store.observeMetaPatch((meta, patch, previous) => {
-      if (!this.refreshManagedWorktreeGuard) return;
-      if (!this.patchChangesGuardProtections(meta, patch, previous)) return;
-      // Share one snapshot for this synchronous refresh only. Build it inside refreshGuardFor's
-      // failure boundary and only if an Orchestrator needs the runner-wide list (#5335).
-      let inventory: SessionMeta[] | undefined;
-      let shared: ManagedWorktreeProtection[] | undefined;
-      const sessions = () => inventory ??= this.store.listSessions();
-      const runnerProtections = () => shared ??= this.uniqueGuardProtections(
-        sessions().flatMap((session) => this.managedWorktreeProtections(session)),
-      );
-      this.refreshGuardFor(meta, runnerProtections);
-      for (const other of sessions()) {
-        if (other.sessionId !== meta.sessionId && isOrchestratorLaunch(other)) {
-          this.refreshGuardFor(other, runnerProtections);
-        }
+      if (this.refreshManagedWorktreeGuard && this.patchChangesGuardProtections(meta, patch, previous)) {
+        this.refreshWorktreeGuards(meta);
       }
     });
     this.providerHomeLeases = runnerOwnerHash ? new AsyncProviderHomeLeaseRegistry(runnerOwnerHash, {
@@ -3415,6 +3397,24 @@ export class SessionManager {
   noticeSessionLaunch(sessionId: string, notice: string): void {
     this.log(`session launch ${boundedSessionIdForLog(sessionId)}: ${notice}`);
     this.onDriverStderr(sessionId, notice);
+  }
+
+  private refreshWorktreeGuards(meta: SessionMeta): void {
+    if (!this.refreshManagedWorktreeGuard) return;
+    // Share one snapshot for this synchronous refresh only. Build it inside refreshGuardFor's
+    // failure boundary and only if an Orchestrator needs the runner-wide list (#5335).
+    let inventory: SessionMeta[] | undefined;
+    let shared: ManagedWorktreeProtection[] | undefined;
+    const sessions = () => inventory ??= this.store.listSessions();
+    const runnerProtections = () => shared ??= this.uniqueGuardProtections(
+      sessions().flatMap((session) => this.managedWorktreeProtections(session)),
+    );
+    this.refreshGuardFor(meta, runnerProtections);
+    for (const other of sessions()) {
+      if (other.sessionId !== meta.sessionId && isOrchestratorLaunch(other)) {
+        this.refreshGuardFor(other, runnerProtections);
+      }
+    }
   }
 
   private refreshGuardFor(meta: SessionMeta, runnerProtections: () => ManagedWorktreeProtection[]): void {
@@ -19622,6 +19622,16 @@ export class SessionManager {
     }
   }
 
+  private createForkTarget(target: SessionMeta): void {
+    const existed = this.store.has(target.sessionId);
+    this.store.create(target);
+    // create bypasses the patch observer. Setup can leave the fork's path and pin unchanged,
+    // so publish them now, before setup starts or yields to another session (#5335).
+    this.refreshWorktreeGuards(target);
+    if (!existed) this.noteCreatedCapacityInventorySession(target.sessionId);
+    else this.refreshCapacityInventorySession(target.sessionId);
+  }
+
   /** Fork a provider conversation without changing the source session.
    *
    * `recovery` marks the one case where the source conversation is already unusable: its provider
@@ -19853,10 +19863,7 @@ export class SessionManager {
           source: "legacy",
         };
         target.worktrees = [targetWorktree];
-        const existed = this.store.has(targetSessionId);
-        this.store.create(target);
-        if (!existed) this.noteCreatedCapacityInventorySession(targetSessionId);
-        else this.refreshCapacityInventorySession(targetSessionId);
+        this.createForkTarget(target);
         this.store.appendEvent(targetSessionId, { kind: "conversation_forked", sourceSessionId, turn,
           handoff: { sourceAgent: source.agentId ?? source.driver, destinationAgent: handoff.agent.id, disclosure: handoffDraft.disclosure } }, now);
         const setup = await this.prepareWorktreeSetup(target, targetWorktree, undefined, sourceSessionId, true);
@@ -20270,10 +20277,7 @@ export class SessionManager {
         createdAt: now,
         updatedAt: now,
       };
-      const existed = this.store.has(targetSessionId);
-      this.store.create(target);
-      if (!existed) this.noteCreatedCapacityInventorySession(targetSessionId);
-      else this.refreshCapacityInventorySession(targetSessionId);
+      this.createForkTarget(target);
       const sourceEvents = this.store.readEvents(sourceSessionId);
       const cutoffSeq = point.eventSeq ?? sourceEvents.find(
         (event) => event.payload.kind === "conversation_checkpoint" && event.payload.turn === turn,
