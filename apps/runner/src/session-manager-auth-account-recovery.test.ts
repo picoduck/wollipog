@@ -900,3 +900,28 @@ test("Switch Account waits for reconnect redelivery and restores each retained m
     ]);
   } finally { h.cleanup(); }
 });
+
+test("Switch Account explains a full Machine and keeps the prompt for Retry", async () => {
+  const h = harness({
+    "/claude/work": { observations: [{ status: "authenticated", identityId: "identity-intruder" }] },
+    "/claude/personal": { observations: [{ status: "authenticated", identityId: "identity-personal" }] },
+  });
+  const slots = h.manager as unknown as {
+    acquireAdmission(id: string, options: { wait: boolean }): Promise<boolean>;
+    releaseAdmission(id: string): void;
+  };
+  try {
+    const requestId = await parkOnMismatch(h);
+    for (let i = 0; i < 4; i++) assert.ok(await slots.acquireAdmission(`busy-${i}`, { wait: false }));
+    assert.deepEqual(await h.manager.selectProviderAuthenticationAccount(
+      SESSION, requestId, "claude-personal", "claude-work"), { ok: true });
+    await h.manager.providerAuthSelections.get(SESSION);
+    const parked = h.store.readMeta(SESSION)!;
+    assert.equal(parked.providerAuthBlock?.retry?.text, "hello");
+    assert.match(parked.pendingApproval?.context?.input ?? "", /Retry when a slot is free/);
+    slots.releaseAdmission("busy-0");
+    h.manager.resolvePermission(SESSION, requestId, "auth:revalidate");
+    await waitFor(() => h.prompts.length === 1, "Retry did not resume the prompt");
+    assert.deepEqual(h.prompts, [{ home: "/claude/personal", text: "hello", resumeId: "claude-conversation" }]);
+  } finally { h.cleanup(); }
+});

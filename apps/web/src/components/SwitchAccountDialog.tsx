@@ -155,16 +155,18 @@ export function SwitchAccountDialog({
     setSubmitting(true);
     setError(null);
     try {
-      let scheduled = false;
       if (recovery && authentication) {
         await api.selectAuthenticationAccount(session.id, {
           requestId: authentication.requestId, providerAccountId: selectedId, expectedProviderAccountId: currentId,
         });
-      } else {
-        ({ scheduled } = await api.switchSessionProviderAccount(session.id, selectedId));
+        // Selection is durable but the replacement is still starting. Leave its status
+        // to the recovery card so a success toast cannot obscure Retry on failure.
+        onClose();
+        return;
       }
+      const result = await api.switchSessionProviderAccount(session.id, selectedId);
       onClose();
-      onSwitched(scheduled);
+      onSwitched(result.scheduled);
     } catch (cause) {
       setError((cause as Error).message);
     } finally {

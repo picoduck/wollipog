@@ -338,6 +338,7 @@ test("Switch Account uses the exact authentication card and never falls back on 
     await act(async () => { primary.click(); primary.click(); await tick(); });
     assert.equal(calls.length, 2);
     assert.equal(view.closed(), 1);
+    assert.deepEqual(view.switched, [], "accepting recovery does not confirm the replacement launched");
     assert.deepEqual(view.switches, []);
   } finally { await view.unmount(); }
 });

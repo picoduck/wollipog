@@ -17110,6 +17110,8 @@ export class SessionManager {
     try {
       // The account change is a bounded request. A dormant thread must not queue a switch that
       // could take effect after the control plane has already reported a timeout.
+      // Authentication recovery also holds both credential scopes until this settles,
+      // so return the card for Retry instead of blocking other sessions indefinitely.
       if (!entry && !await this.acquireAdmission(sessionId, { wait: false })) {
         result = { status: "capacity_unavailable" };
         return result;
@@ -27668,7 +27670,9 @@ export class SessionManager {
           if (current?.providerAuthBlock?.recoveryId === block.recoveryId && current.status !== "stopped") {
             const preflightReparked = current.providerAuthBlock.reason !== block.reason;
             const provider = providerDisplayName(current.driver);
-            const detail = credentialContextChanged || waitingForLaunch
+            const detail = replacement.status === "capacity_unavailable"
+              ? "This machine has no available provider process slot. Choose Retry when a slot is free."
+              : credentialContextChanged || waitingForLaunch
               ? replacement.status === "lock_unavailable"
                 ? "Another runner owns this session. Choose Retry after that runner releases it."
                 : replacement.status === "retirement_failed"
