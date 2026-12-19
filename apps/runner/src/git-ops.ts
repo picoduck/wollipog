@@ -12,7 +12,7 @@ import { agentContextKey, safeHttpUrl } from "@wollipog/protocol";
 import { execFile } from "node:child_process";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomUUID } from "node:crypto";
-import { openSync, readSync, closeSync, rmSync } from "node:fs";
+import { existsSync, openSync, readSync, closeSync, rmSync } from "node:fs";
 import { copyFile, readdir, realpath, rm, stat, utimes } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { isAbsolute, join, resolve, sep } from "node:path";
@@ -1519,8 +1519,12 @@ interface KeptStatusCollection extends CollectionOrigin {
 interface GitMutationRecord {
   /** The worktree the change ran in, in its execution context. */
   worktree: string;
-  /** Its repository, read before the change began. */
-  scope: string;
+  /** Every repository the worktree was found in, as the change started and as it ended. */
+  scopes: string[];
+  /** Lookups of the worktree's repository still running; until they finish the change matches every collection. */
+  unresolved: number;
+  /** The common Git directories found on this machine, for a running change's move check. */
+  localDirs: string[];
   /** The sequence number this change took when it ended; undefined while it runs. */
   endedSequence?: number;
   endedAt?: number;
@@ -1528,6 +1532,7 @@ interface GitMutationRecord {
 
 const keptStatusCollections = new Map<string, KeptStatusCollection>();
 const gitMutations = new Set<GitMutationRecord>();
+const gitMutationLookups = new Set<Promise<void>>();
 let gitMutationSequence = 0;
 let statusCollectionClock: () => number = Date.now;
 
@@ -1544,6 +1549,11 @@ export function clearStatusCollectionsForTests(): void {
 /** Test-only: how many Git changes the runner still remembers. */
 export function rememberedGitMutationsForTests(): number {
   return gitMutations.size;
+}
+
+/** Test-only: settles once every lookup of a changed worktree's repository has finished. */
+export async function gitMutationLookupsSettledForTests(): Promise<void> {
+  while (gitMutationLookups.size) await Promise.all(gitMutationLookups);
 }
 
 function statusCollectionContext(): string {
@@ -1583,39 +1593,62 @@ function forgetOldGitMutations(now: number): void {
 /**
  * Records a Git change this runner makes so that no status collection of the same repository taken
  * before it ends, or while it runs, answers a summary: reads bypass the mutation queue, so a status
- * and its summary can both land inside a change that rewrites the repository between them. The
- * change's repository is read before it begins, so a reuse check never waits on another worktree's
- * Git, and the record also names the worktree, which matches whatever its Git directory is then.
+ * and its summary can both land inside a change that rewrites the repository between them.
+ *
+ * The change starts at once: nothing it does waits on this bookkeeping. Its repository is looked up
+ * beside it as it starts and again as it ends, so a Git directory that moves while it runs is caught
+ * where the change left it (while it still runs, a Git directory gone from where it was found
+ * counts as moved), and until each lookup finishes the change matches every collection, which then
+ * collects afresh rather than wait. The record also names the worktree, which matches whatever its
+ * Git directory is.
  */
 async function withGitMutation<T>(cwd: string, change: () => Promise<T>): Promise<T> {
-  const worktree = worktreeIdentity(cwd);
-  const scope = await repositoryScope(cwd).catch(() => ANY_REPOSITORY);
   gitMutationSequence += 1;
   forgetOldGitMutations(statusCollectionClock());
-  const record: GitMutationRecord = { worktree, scope };
+  const record: GitMutationRecord = { worktree: worktreeIdentity(cwd), scopes: [], unresolved: 0, localDirs: [] };
   gitMutations.add(record);
+  observeMutationScope(record, cwd);
   try {
     return await change();
   } finally {
+    observeMutationScope(record, cwd);
     record.endedSequence = ++gitMutationSequence;
     record.endedAt = statusCollectionClock();
   }
 }
 
+function observeMutationScope(record: GitMutationRecord, cwd: string): void {
+  const native = (executionContext.getStore()?.kind ?? "native") === "native";
+  record.unresolved += 1;
+  const lookup = repositoryScope(cwd).catch(() => ANY_REPOSITORY).then((scope) => {
+    record.scopes.push(scope);
+    if (native && scope !== ANY_REPOSITORY) record.localDirs.push(scope.slice(scope.indexOf("\0") + 1));
+    record.unresolved -= 1;
+  });
+  gitMutationLookups.add(lookup);
+  void lookup.finally(() => gitMutationLookups.delete(lookup));
+}
+
 /**
  * Whether a collection can no longer be reused: it aged out, its worktree now belongs to another
  * repository, or a change to the worktree or its repository ran at any point since it started, or
- * runs now. The changes are compared as they stand; only the worktree's current repository is read
- * from Git. A change (which bumps the sequence) can start or end during that read, so the answer is
- * no only once none did during a whole pass, and the collection is still young when it is given.
+ * runs now. The changes are compared as they stand, a change whose repository is still being looked
+ * up matching every collection; only the worktree's current repository is read from Git, so the
+ * check never waits on another worktree. A change (which bumps the sequence) can start or end
+ * during that read, so the answer is no only once none did during a whole pass, and the collection
+ * is still young when it is given.
  * Changes forgotten for age ended before any young collection started.
  */
 async function collectionOutdated(origin: CollectionOrigin): Promise<boolean> {
   const young = () => statusCollectionClock() - origin.startedAt <= STATUS_COLLECTION_REUSE_MS;
+  // A running change whose Git directory is gone from where it was found has moved with it, to
+  // somewhere its end-of-change lookup has not read yet. Checking is a file test, not a Git call.
+  const moved = (dir: string) => !existsSync(join(dir, "HEAD"));
   const affects = (record: GitMutationRecord) =>
     (record.endedSequence === undefined || record.endedSequence > origin.sequence)
-    && (record.worktree === origin.worktree || record.scope === origin.scope
-      || record.scope === ANY_REPOSITORY || origin.scope === ANY_REPOSITORY);
+    && (record.unresolved > 0 || record.worktree === origin.worktree || origin.scope === ANY_REPOSITORY
+      || record.scopes.some((scope) => scope === origin.scope || scope === ANY_REPOSITORY)
+      || (record.endedSequence === undefined && record.localDirs.some(moved)));
   for (;;) {
     const listed = gitMutationSequence;
     forgetOldGitMutations(statusCollectionClock());
