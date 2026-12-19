@@ -16,6 +16,7 @@ import {
   clearGhPrCacheForTests,
   clearStatusCollectionsForTests,
   gitSummary,
+  rememberedGitMutationsForTests,
   resetWorktreeIndex,
   runGitAction,
   setGitRunnerForTests,
@@ -58,8 +59,15 @@ function fixture(t: TestContext) {
   let resetGate: { written: () => void; open: Promise<void> } | undefined;
   // When set, the next lookup of that worktree's common Git directory waits until the gate opens.
   let commonDirGate: { cwd: string; reached: () => void; open: Promise<void> } | undefined;
+  // Told, without holding it, when that worktree's common Git directory is next looked up.
+  let commonDirWatch: { cwd: string; seen: () => void } | undefined;
   setGitRunnerForTests(async (cwd, args) => {
     if (args.includes("status") && args.some((arg) => arg.startsWith("--porcelain"))) porcelainReads.push(cwd);
+    if (commonDirWatch && commonDirWatch.cwd === cwd && args.includes("--git-common-dir")) {
+      const watch = commonDirWatch;
+      commonDirWatch = undefined;
+      watch.seen();
+    }
     if (commonDirGate && commonDirGate.cwd === cwd && args.includes("--git-common-dir")) {
       const gate = commonDirGate;
       commonDirGate = undefined;
@@ -101,6 +109,8 @@ function fixture(t: TestContext) {
       commonDirGate = { cwd, reached, open: new Promise<void>((resolve) => { open = resolve; }) };
       return { waiting, release: () => open() };
     },
+    /** Settles when `cwd`'s common Git directory is next looked up. */
+    nextCommonDirLookup: (cwd: string) => new Promise<void>((seen) => { commonDirWatch = { cwd, seen }; }),
     status: async () => {
       const data = await runGitAction(repo, { kind: "status" }, READ);
       assert.equal(typeof data.statusCollection, "string");
@@ -235,15 +245,29 @@ test("a change to one repository leaves another repository's pairing alone, but 
   await reset;
 });
 
+interface HeldLookupCase {
+  /** Move the checkout's Git directory while the summary waits. */
+  move?: boolean;
+  /** Reset an index while the summary waits: the token's checkout, or a linked worktree added after a move. */
+  reset?: "checkout" | "linked";
+  /** Let the token age out while the summary waits. */
+  ageOut?: boolean;
+}
+
 /**
- * Holds another repository's lookup while the token's paired summary waits on it, and meanwhile
- * resets the token's checkout, lets the token age out, or both.
+ * Holds another repository's lookup while the token's paired summary is inside its check, waiting
+ * on it, and meanwhile moves the checkout's Git directory, resets an index, lets the token age out,
+ * or a combination. Every case must collect afresh.
  */
-async function waitOnHeldLookup(t: TestContext, { resetCheckout, ageOut }: { resetCheckout: boolean; ageOut: boolean }) {
+async function waitOnHeldLookup(t: TestContext, { move = false, reset, ageOut = false }: HeldLookupCase) {
   const f = fixture(t);
   git(f.repo, ["add", "a.txt"]);
   const other = mkdtempSync(join(tmpdir(), "wollipog-status-collection-lookup-"));
-  t.after(() => rmSync(other, { recursive: true, force: true }));
+  const movedParent = mkdtempSync(join(tmpdir(), "wollipog-status-collection-moving-"));
+  t.after(() => {
+    rmSync(other, { recursive: true, force: true });
+    rmSync(movedParent, { recursive: true, force: true });
+  });
   initRepo(other);
   writeFileSync(join(other, "c.txt"), "one\n");
   git(other, ["add", "-A"]);
@@ -255,30 +279,57 @@ async function waitOnHeldLookup(t: TestContext, { resetCheckout, ageOut }: { res
   const lookup = f.holdNextCommonDir(other);
   await resetWorktreeIndex(other);
   await lookup.waiting;
-  // The paired summary reaches its reuse check and waits on that lookup...
+  // The paired summary enters its check, which reads the checkout's repository beside the held one...
+  const inCheck = f.nextCommonDirLookup(f.repo);
   const pending = f.summary(collection);
-  await new Promise((resolve) => setTimeout(resolve, 50));
-  // ...while the runner resets this repository's index, or leaves it alone.
-  if (resetCheckout) await resetWorktreeIndex(f.repo);
+  await inCheck;
+  // ...and meanwhile the checkout's Git directory moves, an index is reset, or time passes.
+  if (move) git(f.repo, ["init", "-q", "--separate-git-dir", join(movedParent, "git")]);
+  if (reset === "checkout") await resetWorktreeIndex(f.repo);
+  if (reset === "linked") {
+    const linked = join(movedParent, "linked");
+    git(f.repo, ["worktree", "add", "-q", "-b", "linked", linked]);
+    await resetWorktreeIndex(linked);
+  }
   // The lookup may outlast the reuse window, and with it the runner's record of any reset.
   if (ageOut) f.advance(STATUS_COLLECTION_REUSE_MS + 1);
   const reads = readsIn(f.repo);
   lookup.release();
   const summary = await pending;
   assert.equal(readsIn(f.repo), reads + 1, "the summary collected afresh");
-  assert.equal(summary.stagedCount, resetCheckout ? 0 : 1, "and reports the current index");
+  assert.equal(summary.stagedCount, reset === "checkout" ? 0 : 1, "and reports the current index");
 }
 
 test("a change that starts while reuse waits on another repository's lookup still ends the reuse (#5222)", { skip: !GIT }, async (t) => {
-  await waitOnHeldLookup(t, { resetCheckout: true, ageOut: false });
+  await waitOnHeldLookup(t, { reset: "checkout" });
 });
 
 test("a token that ages out while reuse waits on a lookup is not reused (#5222)", { skip: !GIT }, async (t) => {
-  await waitOnHeldLookup(t, { resetCheckout: true, ageOut: true });
+  await waitOnHeldLookup(t, { reset: "checkout", ageOut: true });
 });
 
 test("a token that ages out while reuse waits on an unrelated lookup, with no change since, is not reused (#5222)", { skip: !GIT }, async (t) => {
-  await waitOnHeldLookup(t, { resetCheckout: false, ageOut: true });
+  await waitOnHeldLookup(t, { ageOut: true });
+});
+
+test("a checkout whose Git directory moves while reuse waits, then is reset, is not reused (#5222)", { skip: !GIT }, async (t) => {
+  await waitOnHeldLookup(t, { move: true, reset: "checkout" });
+});
+
+test("a checkout whose Git directory moves while reuse waits is not reused after a linked worktree's change (#5222)", { skip: !GIT }, async (t) => {
+  await waitOnHeldLookup(t, { move: true, reset: "linked" });
+});
+
+test("the runner forgets changes older than the reuse window as it makes new ones (#5222)", { skip: !GIT }, async (t) => {
+  const f = fixture(t);
+  // The log is shared by the module, so this counts against what it held before (a change another
+  // test left running is never forgotten).
+  const before = rememberedGitMutationsForTests();
+  for (let change = 0; change < 5; change++) {
+    await resetWorktreeIndex(f.repo);
+    f.advance(STATUS_COLLECTION_REUSE_MS + 1);
+  }
+  assert.ok(rememberedGitMutationsForTests() <= before + 1, "of these changes, only the latest is remembered");
 });
 
 test("a repository is read afresh, so a moved Git directory still scopes the changes made to it (#5222)", { skip: !GIT }, async (t) => {

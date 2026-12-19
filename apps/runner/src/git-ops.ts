@@ -1489,10 +1489,11 @@ export async function gitStatus(cwd: string): Promise<GitStatusInfo> {
  * (#5222). A status read keeps its collection briefly under a one-use token; the summary that pairs
  * with it names the token and reuses that exact snapshot, so only the forge lookup is new work.
  * A token answers only the same worktree in the same execution context, only within
- * `STATUS_COLLECTION_REUSE_MS` of the collection's start, and only when no Git change this runner
- * made to the same repository (an action, an index reset or a checkpoint restore) was running when
- * the collection started or ran at any point since. A repository is its common Git directory, so
- * linked worktrees, which share refs, share one. Anything else, an unknown token included, collects
+ * `STATUS_COLLECTION_REUSE_MS` of the collection's start, only while the worktree still belongs to
+ * the repository it belonged to then, and only when no Git change this runner made (an action, an
+ * index reset or a checkpoint restore) to that worktree or that repository was running when the
+ * collection started or ran at any point since. A repository is its common Git directory, so linked
+ * worktrees, which share refs, share one. Anything else, an unknown token included, collects
  * afresh, exactly as a summary always did.
  */
 export const STATUS_COLLECTION_REUSE_MS = 3_000;
@@ -1500,13 +1501,18 @@ const STATUS_COLLECTION_LIMIT = 32;
 /** A repository whose common Git directory could not be read: it matches every other scope. */
 const ANY_REPOSITORY = "*";
 
-interface KeptStatusCollection {
+/** What a collection is checked against: where it was taken, when, and in which repository. */
+interface CollectionOrigin {
+  /** The worktree in its execution context. */
+  worktree: string;
   cwd: string;
-  context: string;
+  scope: string;
   startedAt: number;
   /** The mutation sequence when the collection started. */
   sequence: number;
-  scope: string;
+}
+
+interface KeptStatusCollection extends CollectionOrigin {
   collected: CollectedGitStatus;
 }
 
@@ -1532,14 +1538,23 @@ export function clearStatusCollectionsForTests(): void {
   keptStatusCollections.clear();
 }
 
+/** Test-only: how many Git changes the runner still remembers. */
+export function rememberedGitMutationsForTests(): number {
+  return gitMutations.size;
+}
+
 function statusCollectionContext(): string {
   return agentContextKey(executionContext.getStore());
 }
 
+function worktreeIdentity(cwd: string): string {
+  return `${statusCollectionContext()}\0${cwd}`;
+}
+
 /**
  * The repository a worktree belongs to, in its execution context: its common Git directory. It is
- * read afresh each time, beside the collection it scopes, because a checkout's Git directory can
- * move (`git init --separate-git-dir`) while the runner stays up.
+ * read afresh each time, because a checkout's Git directory can move (`git init
+ * --separate-git-dir`) while the runner stays up.
  */
 async function repositoryScope(cwd: string): Promise<string> {
   const context = statusCollectionContext();
@@ -1553,12 +1568,23 @@ async function repositoryScope(cwd: string): Promise<string> {
 }
 
 /**
+ * Forgets changes that ended before the reuse window. A collection still usable started inside the
+ * window, so it cannot have overlapped one of them.
+ */
+function forgetOldGitMutations(now: number): void {
+  for (const record of gitMutations) {
+    if (record.endedAt !== undefined && now - record.endedAt > STATUS_COLLECTION_REUSE_MS) gitMutations.delete(record);
+  }
+}
+
+/**
  * Records a Git change this runner makes so that no status collection of the same repository taken
  * before it ends, or while it runs, answers a summary: reads bypass the mutation queue, so a status
  * and its summary can both land inside a change that rewrites the repository between them.
  */
 async function withGitMutation<T>(cwd: string, change: () => Promise<T>): Promise<T> {
   gitMutationSequence += 1;
+  forgetOldGitMutations(statusCollectionClock());
   const record: GitMutationRecord = { scope: repositoryScope(cwd).catch(() => ANY_REPOSITORY) };
   gitMutations.add(record);
   try {
@@ -1570,31 +1596,32 @@ async function withGitMutation<T>(cwd: string, change: () => Promise<T>): Promis
 }
 
 /**
- * Whether a collection that started at `startedAt` and `sequence` can no longer be reused: a change
- * to its repository ran at any point since, or runs now, or the collection aged out. Reading the
- * changes' repositories can wait on Git, and a change that starts meanwhile is not in the list
- * read, so the answer is no only once no change started or ended while it was being read. Age is
- * judged on each reading, before the changes that ended outside the reuse window are forgotten, so
- * a change forgotten while the answer waited was one a still-usable collection could not overlap,
- * and again when the answer is given, since waiting on Git can outlast the window by itself.
+ * Whether a collection can no longer be reused: it aged out, its worktree now belongs to another
+ * repository, or a change to its repository ran at any point since it started, or runs now. Each
+ * reading takes the worktree's current repository with the changes' repositories. Reading them
+ * waits on Git, and a change (which bumps the sequence) that starts meanwhile is not in the list
+ * read, so the answer is no only once no change started or ended during a whole reading, and the
+ * collection is still young when it is given. Changes forgotten for age ended before any young
+ * collection started.
  */
-async function collectionOutdated(scope: string, sequence: number, startedAt: number): Promise<boolean> {
+async function collectionOutdated(origin: CollectionOrigin): Promise<boolean> {
+  const young = () => statusCollectionClock() - origin.startedAt <= STATUS_COLLECTION_REUSE_MS;
   for (;;) {
     const listed = gitMutationSequence;
-    const now = statusCollectionClock();
-    if (now - startedAt > STATUS_COLLECTION_REUSE_MS) return true;
-    const overlapping: Array<Promise<string>> = [];
-    for (const record of gitMutations) {
-      // A change that ended before the reuse window cannot overlap any collection still usable.
-      if (record.endedAt !== undefined && now - record.endedAt > STATUS_COLLECTION_REUSE_MS) {
-        gitMutations.delete(record);
-        continue;
-      }
-      if (record.endedSequence === undefined || record.endedSequence > sequence) overlapping.push(record.scope);
+    forgetOldGitMutations(statusCollectionClock());
+    // An early answer only; age is judged again when the answer is no.
+    if (!young()) return true;
+    const overlapping = [...gitMutations].filter((record) =>
+      record.endedSequence === undefined || record.endedSequence > origin.sequence);
+    const [current, scopes] = await Promise.all([
+      repositoryScope(origin.cwd).catch(() => ANY_REPOSITORY),
+      Promise.all(overlapping.map((record) => record.scope)),
+    ]);
+    if (current !== origin.scope) return true;
+    if (scopes.some((other) => other === origin.scope || other === ANY_REPOSITORY || origin.scope === ANY_REPOSITORY)) {
+      return true;
     }
-    const scopes = await Promise.all(overlapping);
-    if (scopes.some((other) => other === scope || other === ANY_REPOSITORY || scope === ANY_REPOSITORY)) return true;
-    if (gitMutationSequence === listed) return statusCollectionClock() - startedAt > STATUS_COLLECTION_REUSE_MS;
+    if (gitMutationSequence === listed) return !young();
   }
 }
 
@@ -1611,13 +1638,14 @@ export async function gitStatusRead(cwd: string): Promise<{ status: GitStatusInf
     if (now - kept.startedAt > STATUS_COLLECTION_REUSE_MS) keptStatusCollections.delete(id);
   }
   const collection = randomUUID().replaceAll("-", "");
-  // A collection that overlapped a change to its repository is never kept; its token then names
-  // nothing, and the paired summary collects afresh.
-  if (!await collectionOutdated(scope, sequence, startedAt)) {
+  const origin: CollectionOrigin = { worktree: worktreeIdentity(cwd), cwd, scope, startedAt, sequence };
+  // A collection that overlapped a change to its worktree or repository is never kept; its token
+  // then names nothing, and the paired summary collects afresh.
+  if (!await collectionOutdated(origin)) {
     while (keptStatusCollections.size >= STATUS_COLLECTION_LIMIT) {
       keptStatusCollections.delete(keptStatusCollections.keys().next().value!);
     }
-    keptStatusCollections.set(collection, { cwd, context: statusCollectionContext(), startedAt, sequence, scope, collected });
+    keptStatusCollections.set(collection, { ...origin, collected });
   }
   return { status: collected.status, collection };
 }
@@ -1625,12 +1653,7 @@ export async function gitStatusRead(cwd: string): Promise<{ status: GitStatusInf
 async function takeStatusCollection(collection: string, cwd: string): Promise<CollectedGitStatus | undefined> {
   const kept = keptStatusCollections.get(collection);
   keptStatusCollections.delete(collection);
-  if (!kept || kept.cwd !== cwd || kept.context !== statusCollectionContext() ||
-      statusCollectionClock() - kept.startedAt > STATUS_COLLECTION_REUSE_MS) return undefined;
-  // A checkout whose Git directory moved since the collection belongs to another repository now,
-  // whose changes the collection's scope would not match.
-  if (await repositoryScope(cwd).catch(() => ANY_REPOSITORY) !== kept.scope) return undefined;
-  if (await collectionOutdated(kept.scope, kept.sequence, kept.startedAt)) return undefined;
+  if (!kept || kept.worktree !== worktreeIdentity(cwd) || await collectionOutdated(kept)) return undefined;
   return kept.collected;
 }
 
