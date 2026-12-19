@@ -5438,8 +5438,8 @@ function recordPublication(h: ReturnType<typeof harness>, repository: string, ti
  * work it names planned. Every runner request is recorded with who was asked. */
 function multiRepositoryCampaign(launch = "team/repo", apiRepository = "team/api") {
   const h = harness(true, 5, [100], ":memory:", launch);
-  const runner = (runnerId: string, id: string, path: string) => h.db.registerRunner({ runnerId, hostname: runnerId, os: "linux", version: "test", workspaces: [{ id, name: id, path }], agents: [],
-    runtime: { maxConcurrentSessions: 4, campaignLaunchInspection: { version: 4 } } as RunnerMetadata["runtime"] }, 1, PROTOCOL_VERSION);
+  const runner = (runnerId: string, id: string, path: string, version = PROTOCOL_VERSION) => h.db.registerRunner({ runnerId, hostname: runnerId, os: "linux", version: "test", workspaces: [{ id, name: id, path }], agents: [],
+    runtime: { maxConcurrentSessions: 4, campaignLaunchInspection: { version: 4 } } as RunnerMetadata["runtime"] }, 1, version);
   runner("r2", "a", "/repos/api");
   runner("r3", "b", "/repos/web");
   const project = h.db.createProject({ name: "Multi" });
@@ -5509,14 +5509,16 @@ test("GitLab publication uses the authorized launch or nested project and reconc
       assert.equal(outside.ok, false);
       const decision = await c.approved("gitlab", snapshot);
       const old = RUNNER_CAPABILITY_MIN_PROTOCOL.gitlabIssuePublication - 1;
-      if (repository === launch) {
-        c.h.db.registerRunner(c.h.metadata, Date.now(), old);
-        const blocked = await c.perform(decision);
-        assert.match(blocked.error ?? "", /newer runner for GitLab issue publication/);
-        assert.deepEqual(blocked.capabilityRequirement, { requiredRunnerProtocolVersion: old + 1, runnerProtocolVersion: old });
-        assert.equal(c.actions.length, 0);
-        c.h.db.registerRunner(c.h.metadata, Date.now(), PROTOCOL_VERSION);
-      }
+      const setVersion = (version: number) => repository === launch
+        ? c.h.db.registerRunner(c.h.metadata, Date.now(), version) : c.runner("r2", "a", "/repos/api", version);
+      setVersion(old);
+      const blocked = await c.perform(decision);
+      assert.match(blocked.error ?? "", /newer runner for GitLab issue publication/);
+      assert.deepEqual(blocked.capabilityRequirement, { requiredRunnerProtocolVersion: old + 1, runnerProtocolVersion: old });
+      const refused = c.h.svc.createWorkflowDecision("child", { requestId: "old", resourceKey: "old", resourceSnapshot: snapshot });
+      assert.deepEqual(refused.capabilityRequirement, blocked.capabilityRequirement);
+      assert.equal(c.actions.length, 0);
+      setVersion(PROTOCOL_VERSION);
       const changed = await c.h.svc.executeWorkflowDecision("child", decision.occurrenceId, { resourceDigest: "0".repeat(64) });
       assert.equal(changed.ok, false);
       assert.equal(c.actions.length, 0);

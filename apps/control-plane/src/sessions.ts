@@ -13529,7 +13529,7 @@ export class SessionsService {
       ...(requester ? [requester.runnerId] : campaignRepositoryPlaces(this.db, root, entry).map((place) => place.runnerId)),
     ];
     for (const runnerId of runners) {
-      const failure = this.capabilityFailure(runnerId, "gitlabIssuePublication", `GitLab issue publication in ${entry.repository}`);
+      const failure = this.capabilityFailure(runnerId, "gitlabIssuePublication", "GitLab issue publication");
       if (failure) return failure;
     }
     return fail(`GitLab publication requires an online Location of ${entry.repository} with glab configured for its host.`, 409);
