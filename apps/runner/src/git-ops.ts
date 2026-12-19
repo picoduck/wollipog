@@ -1494,11 +1494,13 @@ export async function gitStatus(cwd: string): Promise<GitStatusInfo> {
  * it succeeds, was running when the collection started or ran at any point until the token is
  * used. Which refs a write touched cannot be told from paths while repositories and worktrees can
  * move under it, so any write counts: the pairing then collects afresh, as it always did, without
- * waiting on the write. The checkout at that path must also still be the same one: its own Git
- * directory, read by path and filesystem identity before the collection and again when the token
- * is used, must not have changed (another repository's worktree put at the same path, or another
- * checkout renamed into it, has another). Anything else, an unknown token included, also collects
- * afresh.
+ * waiting on the write. The checkout at that path must also still be the same one: its worktree
+ * root, Git directory and common Git directory, read by path and filesystem identity before the
+ * collection and again when the token is used, must not have changed (another repository's
+ * worktree put at the same path, another checkout renamed into it, or a worktree pointed at
+ * another repository has another). Edits made in place outside the runner within the token's
+ * lifetime are not detected; the next refresh reads them. Anything else, an unknown token
+ * included, also collects afresh.
  */
 export const STATUS_COLLECTION_REUSE_MS = 3_000;
 const STATUS_COLLECTION_LIMIT = 32;
@@ -1506,7 +1508,7 @@ const STATUS_COLLECTION_LIMIT = 32;
 interface KeptStatusCollection {
   /** The worktree in its execution context. */
   worktree: string;
-  /** The checkout's own Git directory and its filesystem identity, read before the collection started. */
+  /** The checkout's root, Git directory and common Git directory with their filesystem identities, read before the collection started. */
   checkout: string;
   startedAt: number;
   /** How many runner Git writes had ended when the collection started. */
@@ -1562,56 +1564,77 @@ function collectionOutdated(kept: KeptStatusCollection): boolean {
 }
 
 /**
- * The checkout's own Git directory, by path and by filesystem identity, read in the checkout's
- * execution context: another checkout renamed into the same path has the same Git directory path
- * but another directory. Empty, which matches nothing and so means a fresh collection, when the
- * path or its identity is missing, malformed or ambiguous. Never throws, so a status read never
- * fails on it.
+ * The checkout at `cwd`: its worktree root, its own Git directory and its repository's common Git
+ * directory, each by absolute path and by filesystem identity, read in the checkout's execution
+ * context. Another checkout renamed into the same path has another root, even when it shares the
+ * Git directory; another repository has another Git or common directory, even at the same paths.
+ * Empty, which matches nothing and so means a fresh collection, when any of it is missing,
+ * malformed or ambiguous, or when Git predates `--path-format` (2.31). Never throws, so a status
+ * read never fails on it.
  */
 async function checkoutIdentity(cwd: string): Promise<string> {
   const context = executionContext.getStore() ?? { kind: "native" as const };
-  // Only Git's own line ending is removed: whitespace inside or around a path is part of it, and a
-  // path that still holds a line break or NUL is ambiguous.
-  const gitDir = (await gitSoft(cwd, ["rev-parse", "--absolute-git-dir"])).replace(/\n$/u, "");
-  const absolute = context.kind === "wsl" ? gitDir.startsWith("/") : isAbsolute(gitDir);
-  if (!absolute || /[\0\r\n]/u.test(gitDir)) return "";
+  const out = await gitSoft(cwd, [
+    "rev-parse", "--path-format=absolute", "--show-toplevel", "--absolute-git-dir", "--git-common-dir",
+  ]);
+  // One path per line. Only Git's own line endings are removed: whitespace inside or around a path
+  // is part of it, and a path holding a line break, a carriage return or NUL is ambiguous.
+  const paths = out.endsWith("\n") ? out.slice(0, -1).split("\n") : [];
+  const absolute = (path: string) => context.kind === "wsl" ? path.startsWith("/") : isAbsolute(path);
+  if (paths.length !== 3 || paths.some((path) => !absolute(path) || /[\0\r]/u.test(path))) return "";
   try {
-    const identity = await gitDirIdentityReader(cwd, gitDir, context);
-    return identity ? `${gitDir}\0${identity}` : "";
+    const identities = await gitDirIdentityReader(cwd, paths, context);
+    if (identities.length !== paths.length || identities.some((identity) => !identity)) return "";
+    return paths.map((path, index) => `${path}\0${identities[index]}`).join("\0");
   } catch {
     return "";
   }
 }
 
 /**
- * GNU stat's `%F|%d|%i|%.9W` for a Git directory: its type, device, inode and birth time to the
- * nanosecond (`0` or `-` where the filesystem keeps none). Anything else, whole-second birth times
- * from a stat that ignores the precision included, is not an identity.
+ * GNU stat's `%F|%d|%i|%.9W` lines, in the C locale, for each of `count` directories: type, device,
+ * inode and birth time to the nanosecond (`0` or `-` where the filesystem keeps none). Anything
+ * else, whole-second birth times from a stat that ignores the precision or a missing line included,
+ * is not an identity: the result is then empty.
  */
-export function parseWslGitDirIdentity(stdout: string): string {
-  const match = /^directory\|(\d+)\|(\d+)\|(-|0|\d+\.\d{9})\r?\n?$/u.exec(stdout);
-  return match ? `${match[1]}:${match[2]}:${match[3]}` : "";
+export function parseWslDirectoryIdentities(stdout: string, count: number): string[] {
+  const lines = stdout.replace(/\r?\n$/u, "").split(/\r?\n/u);
+  if (lines.length !== count) return [];
+  const identities: string[] = [];
+  for (const line of lines) {
+    const match = /^directory\|(\d+)\|(\d+)\|(-|0|\d+\.\d{9})$/u.exec(line);
+    if (!match) return [];
+    identities.push(`${match[1]}:${match[2]}:${match[3]}`);
+  }
+  return identities;
 }
 
-type GitDirIdentityReader = (cwd: string, gitDir: string, context: AgentContext) => Promise<string>;
+/** The WSL command that reads directories' identities in the C locale, parsed by parseWslDirectoryIdentities. */
+export function wslDirectoryIdentityCommand(paths: string[]): { command: string; args: string[] } {
+  return { command: "env", args: ["LC_ALL=C", "stat", "-L", "-c", "%F|%d|%i|%.9W", "--", ...paths] };
+}
 
-const realGitDirIdentityReader: GitDirIdentityReader = async (cwd, gitDir, context) => {
+/** Reads each directory's filesystem identity, in order; an empty entry, or fewer, means unknown. */
+type GitDirIdentityReader = (cwd: string, paths: string[], context: AgentContext) => Promise<string[]>;
+
+const realGitDirIdentityReader: GitDirIdentityReader = async (cwd, paths, context) => {
   if (context.kind === "wsl") {
-    // The directory lives inside WSL, so GNU stat there reads it.
-    const { stdout } = await runContextCommand(context, "stat", ["-L", "-c", "%F|%d|%i|%.9W", "--", gitDir], {
-      cwd,
-      timeoutMs: GIT_TIMEOUT_MS,
-    });
-    return parseWslGitDirIdentity(stdout);
+    // The directories live inside WSL, so GNU stat there reads them, in the C locale so that the
+    // type and the decimal point are not translated.
+    const { command, args } = wslDirectoryIdentityCommand(paths);
+    const { stdout } = await runContextCommand(context, command, args, { cwd, timeoutMs: GIT_TIMEOUT_MS });
+    return parseWslDirectoryIdentities(stdout, paths.length);
   }
   // Exact device and inode numbers, and the birth time to the nanosecond where the platform keeps one.
-  const info = await stat(gitDir, { bigint: true });
-  return info.isDirectory() ? `${info.dev}:${info.ino}:${info.birthtimeNs}` : "";
+  return await Promise.all(paths.map(async (path) => {
+    const info = await stat(path, { bigint: true });
+    return info.isDirectory() ? `${info.dev}:${info.ino}:${info.birthtimeNs}` : "";
+  }));
 };
 
 let gitDirIdentityReader: GitDirIdentityReader = realGitDirIdentityReader;
 
-/** Test-only: replace how a Git directory's filesystem identity is read. Pass nothing to restore it. */
+/** Test-only: replace how checkout directories' filesystem identities are read. Pass nothing to restore it. */
 export function setGitDirIdentityReaderForTests(reader?: GitDirIdentityReader): void {
   gitDirIdentityReader = reader ?? realGitDirIdentityReader;
 }
