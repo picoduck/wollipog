@@ -133,7 +133,7 @@ function harness(
     } as Driver;
   };
   const { controller, probes } = fakeController(homes);
-  const manager = new SessionManager(
+  const createManager = () => new SessionManager(
     (message) => sent.push(message),
     (message) => logs.push(message),
     store,
@@ -162,12 +162,17 @@ function harness(
     undefined,
     controller,
   );
-  (manager as unknown as { resolveProviderAccount: ProviderAccountResolver }).resolveProviderAccount =
-    (spec: SessionLaunchSpec) => accounts[spec.providerAccountId as keyof typeof accounts];
-  // These fake providers model identity checks and lifecycle; they do not create CLI transcripts.
   const transfers: Array<{ source: string; target: string }> = [];
-  (manager as unknown as { transferAccountTranscript: (context: unknown, id: string, source: string, target: string) => Promise<void> }).transferAccountTranscript =
-    async (_context, _id, source, target) => { transfers.push({ source, target }); };
+  const configuredManager = () => {
+    const manager = createManager();
+    (manager as unknown as { resolveProviderAccount: ProviderAccountResolver }).resolveProviderAccount =
+      (spec: SessionLaunchSpec) => accounts[spec.providerAccountId as keyof typeof accounts];
+    // These fake providers model identity checks and lifecycle; they do not create CLI transcripts.
+    (manager as unknown as { transferAccountTranscript: typeof transferClaudeAccountTranscript }).transferAccountTranscript =
+      async (_context, _id, source, target) => { transfers.push({ source, target }); };
+    return manager;
+  };
+  let manager = configuredManager();
   return {
     root,
     store,
@@ -177,7 +182,12 @@ function harness(
     disposedHomes,
     callbacks: () => latestCallbacks,
     probes,
-    manager,
+    get manager() { return manager; },
+    restart() {
+      manager.shutdownAll();
+      manager = configuredManager();
+      manager.reconcileStore();
+    },
     controller,
     homes,
     defaultLaunchEnv,
@@ -384,8 +394,7 @@ test("an identity that changes after selection re-raises the card for the chosen
       { ok: true },
     );
     await h.manager.providerAuthSelections.get(SESSION);
-    // The retained prompt's relaunch runs asynchronously after the selection settles: the card is
-    // re-raised by its preflight, and the prompt returns to the card once that launch has failed.
+    // The replacement preflight must leave the prompt on the card when identity changes.
     await waitFor(() => {
       const meta = h.store.readMeta(SESSION);
       return meta?.pendingApproval?.kind === "authentication" && meta.providerAuthBlock?.identityMismatch === true &&
@@ -806,3 +815,170 @@ test("default-sign-in recovery refuses an ambiguous original transcript home bef
     assert.deepEqual(h.prompts, []);
   } finally { h.cleanup(); }
 });
+
+test("a stale ordinary Switch Account cannot discard a newer authentication queue", async () => {
+  const h = harness({
+    "/claude/work": { observations: [{ status: "authenticated", identityId: "identity-intruder" }] },
+    "/claude/personal": { observations: [{ status: "authenticated", identityId: "identity-personal" }] },
+  });
+  try {
+    const requestId = await parkOnMismatch(h);
+    assert.equal((await h.manager.switchProviderAccount(SESSION, "claude-personal")).ok, false);
+    assert.equal(h.store.readMeta(SESSION)?.pendingProviderAccountId, undefined);
+    assert.equal(h.store.readMeta(SESSION)?.pendingApproval?.requestId, requestId);
+    assert.equal(h.store.readMeta(SESSION)?.providerAuthBlock?.retry?.text, "hello");
+  } finally { h.cleanup(); }
+});
+
+test("Switch Account keeps queued work across failed launch and Retry without replaying uncertain input", async () => {
+  let fail = true;
+  const h = harness({
+    "/claude/work": { observations: [{ status: "authenticated", identityId: "identity-work" }, { status: "unauthenticated" }] },
+    "/claude/personal": { observations: [{ status: "authenticated", identityId: "identity-personal" }] },
+  }, "interrupted", async home => {
+    if (fail && home === "/claude/personal") throw new Error("launch failed");
+  }, text => {
+    if (text === "interrupted") h.manager.prompt(SESSION, "queued before");
+  });
+  try {
+    h.manager.prompt(SESSION, "interrupted");
+    await waitFor(() => h.store.readMeta(SESSION)?.pendingApproval?.kind === "authentication", "missing card");
+    const requestId = h.store.readMeta(SESSION)!.pendingApproval!.requestId;
+    const completed: string[] = [];
+    const queued = (commandId: string) => h.manager.prompt(SESSION, commandId, [], undefined, undefined, {
+      commandId, queued() {}, started() {}, completed() { completed.push(commandId); },
+      failed: assert.fail, uncertain: assert.fail,
+    });
+    assert.ok(queued("queued after"));
+    const select = () => h.manager.selectProviderAuthenticationAccount(SESSION, requestId, "claude-personal", "claude-work");
+    assert.deepEqual(await select(), { ok: true });
+    await h.manager.providerAuthSelections.get(SESSION);
+    assert.equal(h.store.readMeta(SESSION)?.status, "input_required");
+    const failure = h.store.readMeta(SESSION)?.pendingApproval;
+    assert.match(failure?.context?.providerResumeFailure ?? "", /could not resume.*Retry/);
+    assert.match(failure?.context?.input ?? "", /delivery was uncertain/);
+    assert.doesNotMatch(failure?.context?.input ?? "", /claude auth login/);
+    assert.deepEqual(h.prompts.map(p => p.text), ["interrupted"]);
+    assert.deepEqual(h.manager.republishSessionQueue(SESSION)?.queue.map(p => p.text), ["queued before"]);
+    assert.equal((await select()).ok, false);
+    fail = false;
+    h.manager.resolvePermission(SESSION, requestId, "auth:revalidate");
+    await waitFor(() => completed.length === 1, "retained work did not resume");
+    assert.deepEqual(h.prompts.map(p => [p.home, p.text]), [
+      ["/claude/work", "interrupted"],
+      ["/claude/personal", "queued before"],
+      ["/claude/personal", "queued after"],
+    ]);
+  } finally { h.cleanup(); }
+});
+
+test("Switch Account waits for reconnect redelivery and restores each retained message once in order", async () => {
+  const h = harness({
+    "/claude/work": { observations: [{ status: "authenticated", identityId: "identity-intruder" }] },
+    "/claude/personal": { observations: [{ status: "authenticated", identityId: "identity-personal" }] },
+  });
+  const completed: string[] = [];
+  const submit = (commandId: string) => h.manager.prompt(SESSION, commandId, [], undefined, undefined, {
+    commandId, queued() {}, started() {}, completed() { completed.push(commandId); },
+    failed: assert.fail, uncertain: assert.fail,
+  });
+  try {
+    const requestId = await parkOnMismatch(h);
+    assert.ok(submit("second"));
+    assert.ok(submit("third"));
+    h.restart();
+    const select = () => h.manager.selectProviderAuthenticationAccount(SESSION, requestId, "claude-personal", "claude-work");
+    assert.deepEqual(await select(), { ok: true });
+    await h.manager.providerAuthSelections.get(SESSION);
+    assert.equal(h.store.readMeta(SESSION)?.providerAuthBlock?.resolution, "approved");
+    assert.equal((await select()).code, "recovery_changed");
+    assert.ok(submit("third"));
+    assert.ok(submit("third"));
+    assert.equal(h.prompts.length, 0);
+    assert.ok(submit("second"));
+    await waitFor(() => completed.length === 2, "the retained FIFO did not finish");
+    assert.deepEqual(completed, ["second", "third"]);
+    assert.deepEqual(h.prompts.map(p => [p.home, p.text]), [
+      ["/claude/personal", "hello"], ["/claude/personal", "second"], ["/claude/personal", "third"],
+    ]);
+  } finally { h.cleanup(); }
+});
+
+test("Switch Account explains a full Machine and keeps the prompt for Retry", async () => {
+  const h = harness({
+    "/claude/work": { observations: [{ status: "authenticated", identityId: "identity-intruder" }] },
+    "/claude/personal": { observations: [{ status: "authenticated", identityId: "identity-personal" }] },
+  });
+  const slots = h.manager as unknown as {
+    acquireAdmission(id: string, options: { wait: boolean }): Promise<boolean>;
+  };
+  try {
+    const requestId = await parkOnMismatch(h);
+    const describe = h.controller.describe;
+    h.controller.describe = meta => ({ ...describe(meta)!, canStartLogin: true });
+    for (let i = 0; i < 4; i++) assert.ok(await slots.acquireAdmission(`busy-${i}`, { wait: false }));
+    assert.deepEqual(await h.manager.selectProviderAuthenticationAccount(
+      SESSION, requestId, "claude-personal", "claude-work"), { ok: true });
+    await h.manager.providerAuthSelections.get(SESSION);
+    const parked = h.store.readMeta(SESSION)!;
+    assert.equal(parked.providerAuthBlock?.retry?.text, "hello");
+    assert.match(parked.pendingApproval?.context?.input ?? "", /Retry when a slot is free/);
+    assert.match(parked.pendingApproval?.context?.providerResumeFailure ?? "", /Retry when a slot is free/);
+    assert.doesNotMatch(parked.pendingApproval?.context?.input ?? "", /claude auth login/);
+    assert.deepEqual(parked.pendingApproval?.options.map(o => o.optionId), ["auth:revalidate", "auth:dismiss"]);
+    h.restart();
+    assert.equal(h.store.readMeta(SESSION)?.pendingApproval?.context?.providerResumeFailure,
+      parked.pendingApproval?.context?.providerResumeFailure);
+    h.manager.resolvePermission(SESSION, requestId, "auth:revalidate");
+    await waitFor(() => h.prompts.length === 1, "Retry did not resume the prompt");
+    assert.deepEqual(h.prompts, [{ home: "/claude/personal", text: "hello", resumeId: "claude-conversation" }]);
+  } finally { h.cleanup(); }
+});
+
+test("a selected account that signs out during launch still gives sign-in instructions", async () => {
+  const h = harness({
+    "/claude/work": { observations: [{ status: "authenticated", identityId: "identity-intruder" }] },
+    "/claude/personal": { observations: [
+      { status: "authenticated", identityId: "identity-personal" }, { status: "unauthenticated" },
+    ] },
+  });
+  try {
+    const requestId = await parkOnMismatch(h);
+    assert.deepEqual(await h.manager.selectProviderAuthenticationAccount(
+      SESSION, requestId, "claude-personal", "claude-work"), { ok: true });
+    await h.manager.providerAuthSelections.get(SESSION);
+    const parked = h.store.readMeta(SESSION)!;
+    assert.equal(parked.providerAuthBlock?.retry?.text, "hello");
+    assert.equal(parked.pendingApproval?.context?.providerResumeFailure, undefined);
+    assert.match(parked.pendingApproval?.context?.input ?? "", /claude auth login/);
+    assert.deepEqual(h.prompts, []);
+  } finally { h.cleanup(); }
+});
+
+for (const throws of [true, false]) {
+  test(`a sign-in failure during selected provider startup keeps the real card when init ${throws ? "throws" : "returns"}`, async () => {
+    const h = harness({
+      "/claude/work": { observations: [{ status: "authenticated", identityId: "identity-intruder" }] },
+      "/claude/personal": { observations: [{ status: "authenticated", identityId: "identity-personal" }] },
+    }, undefined, async home => {
+      if (home !== "/claude/personal") return;
+      h.callbacks().onAuthenticationFailure?.();
+      if (throws) throw new Error("provider rejected sign-in");
+    });
+    try {
+      const requestId = await parkOnMismatch(h);
+      const describe = h.controller.describe;
+      h.controller.describe = meta => ({ ...describe(meta)!, canStartLogin: true });
+      assert.deepEqual(await h.manager.selectProviderAuthenticationAccount(
+        SESSION, requestId, "claude-personal", "claude-work"), { ok: true });
+      await h.manager.providerAuthSelections.get(SESSION);
+      const parked = h.store.readMeta(SESSION)!;
+      assert.equal(parked.providerAuthBlock?.retry?.text, "hello");
+      assert.equal(parked.pendingApproval?.context?.providerResumeFailure, undefined);
+      assert.match(parked.pendingApproval?.context?.input ?? "", /claude auth login/);
+      assert.ok(parked.pendingApproval?.options.some(o => o.optionId === "auth:login"));
+      assert.ok(!parked.pendingApproval?.options.some(o => o.optionId === "auth:accept-current"));
+      assert.deepEqual(h.prompts, []);
+    } finally { h.cleanup(); }
+  });
+}

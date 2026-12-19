@@ -4246,6 +4246,9 @@ export interface ApprovalContext {
   /** v425: display the runner's recovery-baseline consent/guidance instead of account facts.
    * Presentation only; this marker grants no action or baseline authority. */
   providerRecoveryBaseline?: true;
+  /** v435: bounded runner guidance after account verification but failed provider resume.
+   * Presentation only. Never a provider error, credential or authorization to resume. */
+  providerResumeFailure?: string;
   /** Trusted bridge reports requested provider access expansion; never a delegatable code intent. */
   providerPermissionExpansion?: boolean;
   /** Concrete operation recovered by the provider bridge. Display reasons and tool input's

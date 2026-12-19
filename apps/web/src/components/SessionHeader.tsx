@@ -929,6 +929,7 @@ export function SessionHeader({
         {switchAccountDialogOpen && (
           <SwitchAccountDialog
             session={session}
+            runnerProtocolVersion={runnerProtocolVersion}
             machineName={machineName}
             machineAccounts={machineAccounts}
             onOpenConnections={onOpenConnections}

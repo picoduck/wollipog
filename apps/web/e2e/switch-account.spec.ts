@@ -1,11 +1,12 @@
+import { expectFullyInViewport, expectNoHorizontalOverflow } from "./layout-invariants.js";
 import { waitForSessionPreview } from "./session-readiness.js";
 import { expect, test, type Page } from "@playwright/test";
 
 /** Switch Account (#2149): the session's account leads the list, usage is a meter per window, and
  * one Show Emails control in the Accounts head reveals every row. */
-async function openSwitchAccount(page: Page, accounts: "default" | "removed" | "none" | "auth" | "reasons", width = 1440, height = 900) {
+async function openSwitchAccount(page: Page, accounts: "default" | "removed" | "none" | "auth" | "reasons", width = 1440, height = 900, failure = "") {
   await page.setViewportSize({ width, height });
-  const url = `/command-inbox-projects-e2e.html?scenario=switch-account&accounts=${accounts}`;
+  const url = `/command-inbox-projects-e2e.html?scenario=switch-account&accounts=${accounts}&failure=${failure}`;
   await page.goto(url); await page.evaluate(() => { localStorage.clear(); localStorage.setItem("wollipog.hide-account-emails", "true"); }); await page.goto(url);
   await page.getByRole("button", { name: /Alpha Session/ }).click();
   const expand = page.getByRole("button", { name: "Open Session", exact: true });
@@ -80,10 +81,34 @@ test("the endpoint's reasons tell a used-up window from a missing usage reading 
   await expect(dialog.getByRole("button", { name: "Switch Account", exact: true })).toBeEnabled();
 });
 
-test("a session blocked on authentication is not promised that queued messages move", async ({ page }) => {
-  const dialog = await openSwitchAccount(page, "auth");
-  await expect(dialog.locator(".switch-account-rule")).toHaveText("A turn that is running finishes on the current account.");
-});
+for (const width of [390, 1440]) {
+  for (const failure of ["capacity", "launch"]) {
+    test(`a ${failure} failure explains Retry with details closed at ${width}px`, async ({ page }) => {
+      const dialog = await openSwitchAccount(page, "auth", width, width === 390 ? 844 : 900, failure);
+      await dialog.getByRole("button", { name: "Switch Account", exact: true }).click();
+      await expect(dialog).toHaveCount(0);
+      await expect(page.getByText("6 Queued Messages")).toBeVisible();
+      const recovery = page.getByRole("group", { name: "Account Recovery" });
+      const guidance = recovery.getByText(failure === "capacity" ? /Retry when a slot is free/ : /could not resume this conversation/);
+      await expect(guidance).toBeVisible();
+      await expect(recovery).not.toContainText("Sign in to Codex");
+      await expectFullyInViewport(guidance);
+      await expectFullyInViewport(page.getByRole("button", { name: "Retry", exact: true }));
+    });
+  }
+
+  test(`authentication recovery explains uncertain delivery above a long account list at ${width}px`, async ({ page }) => {
+    const dialog = await openSwitchAccount(page, "auth", width, width === 390 ? 844 : 900);
+    await expect(dialog.getByRole("radio")).toHaveCount(10);
+    await expect(dialog.locator(".switch-account-rule")).toContainText("check the conversation before resending");
+    await expectNoHorizontalOverflow(dialog);
+    await expectFullyInViewport(dialog.locator(".switch-account-rule"));
+    await expectFullyInViewport(dialog.locator(".choice-row").nth(1));
+    const primary = dialog.getByRole("button", { name: "Switch Account", exact: true });
+    await expect(primary).toBeEnabled();
+    await expectFullyInViewport(primary);
+  });
+}
 
 test("with no other account, the dialog sends the person to Connections", async ({ page }) => {
   const dialog = await openSwitchAccount(page, "none");

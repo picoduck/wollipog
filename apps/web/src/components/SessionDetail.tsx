@@ -7916,6 +7916,7 @@ function SessionDetailLoaded({
             {switchAccountOpen && (
               <SwitchAccountDialog
                 session={session}
+                runnerProtocolVersion={runner?.protocolVersion}
                 machineName={runnerDisp.name}
                 machineAccounts={runner?.providerAccounts}
                 onOpenConnections={() => navigate({ name: "runners", section: "machines" })}

@@ -87,6 +87,8 @@ async function renderDialog({
   accounts = OTHERS,
   machineAccounts = MACHINE as readonly ProviderAccountDefinition[] | undefined,
   deferSwitch = false,
+  runnerProtocolVersion = 180,
+  selectAuthenticationAccount,
   load,
   unavailable,
 }: {
@@ -96,6 +98,8 @@ async function renderDialog({
   unavailable?: SessionProviderAccountUnavailable[];
   machineAccounts?: readonly ProviderAccountDefinition[];
   deferSwitch?: boolean;
+  runnerProtocolVersion?: number;
+  selectAuthenticationAccount?: ApiClient["selectAuthenticationAccount"];
   /** Answers the account-list request; the call number counts from 1. Defaults to `accounts`. */
   load?: (call: number) => Promise<SessionProviderAccountOption[]>;
 } = {}): Promise<Rendered> {
@@ -107,6 +111,7 @@ async function renderDialog({
   let settle: ((outcome: { ok: boolean; message?: string }) => void) | null = null;
   const client = {
     ...api,
+    selectAuthenticationAccount,
     sessionProviderAccounts: async () => ({
       accounts: load ? await load(++loads) : accounts,
       ...(unavailable ? { unavailable } : {}),
@@ -128,6 +133,7 @@ async function renderDialog({
     <ApiProvider client={client}>
       <SwitchAccountDialog
         session={current}
+        runnerProtocolVersion={runnerProtocolVersion}
         machineName="build-box"
         {...(machineAccounts ? { machineAccounts } : {})}
         onClose={() => { closes += 1; }}
@@ -306,21 +312,59 @@ test("Show Emails reveals every row's label and Hide Emails masks them again", a
   }
 });
 
-test("a session blocked on authentication is not promised that queued messages move", async () => {
-  const authentication: PendingApproval = {
-    kind: "authentication",
-    requestId: "provider-auth:1",
-    title: "Authentication Required — Claude Code",
-    options: [],
-  };
+const authentication: PendingApproval = {
+  kind: "authentication", requestId: "provider-auth:1", title: "Authentication Required — Claude Code",
+  options: [{ optionId: "auth:revalidate", name: "Retry", kind: "allow_once" }],
+};
+
+test("Switch Account uses the exact authentication card and never falls back on failure", async () => {
+  const calls: unknown[] = [];
+  const view = await renderDialog({
+    session: { ...SESSION, pendingApproval: authentication },
+    selectAuthenticationAccount: async (id, input) => {
+      calls.push([id, input]);
+      if (calls.length === 1) throw new Error("Sign in again.");
+      return { accepted: true };
+    },
+  });
+  try {
+    const primary = button(view.body, "Switch Account")!;
+    await act(async () => { primary.click(); await tick(); });
+    assert.deepEqual(calls, [[SESSION.id, {
+      providerAccountId: "work", expectedProviderAccountId: "current", requestId: authentication.requestId,
+    }]]);
+    assert.match(view.body.querySelector('[role="alert"]')!.textContent!, /Sign in again/);
+    assert.equal(view.closed(), 0);
+    await act(async () => { primary.click(); primary.click(); await tick(); });
+    assert.equal(calls.length, 2);
+    assert.equal(view.closed(), 1);
+    assert.deepEqual(view.switched, [], "accepting recovery does not confirm the replacement launched");
+    assert.deepEqual(view.switches, []);
+  } finally { await view.unmount(); }
+});
+
+test("a changed, missing or ineligible authentication card cannot authorize a switch", async () => {
   const view = await renderDialog({ session: { ...SESSION, pendingApproval: authentication } });
   try {
-    assert.equal(view.body.querySelector(".switch-account-rule")?.textContent,
-      "A turn that is running finishes on the current account.");
-    assert.equal(view.body.textContent?.includes("Queued messages go to the new one."), false);
-  } finally {
-    await view.unmount();
-  }
+    for (const pendingApproval of [
+      { ...authentication, options: [] },
+      { ...authentication, context: { providerRecoveryBaseline: true as const } },
+      { ...authentication, requestId: "provider-auth:2" },
+      null,
+    ]) {
+      await view.rerender({ ...SESSION, pendingApproval });
+      assert.equal(button(view.body, "Switch Account")?.disabled, true);
+    }
+  } finally { await view.unmount(); }
+});
+
+test("an older runner keeps the ordinary switch with a warning about queued messages", async () => {
+  const view = await renderDialog({ session: { ...SESSION, pendingApproval: authentication }, runnerProtocolVersion: 179 });
+  try {
+    assert.match(view.body.querySelector(".switch-account-rule")!.textContent!, /may lose queued messages/);
+    await act(async () => { button(view.body, "Switch Account")!.click(); await tick(); });
+    assert.deepEqual(view.switches, ["work"]);
+  } finally { await view.unmount(); }
 });
 
 test("with no other account on the machine, the dialog offers Open Connections and a single Done", async () => {
