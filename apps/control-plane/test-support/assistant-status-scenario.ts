@@ -92,7 +92,8 @@ export async function verifyStatus(app: FastifyInstance, operations: AssistantOp
       const snapshot: SessionSnapshot = {id, workspaceId: null, agentId: null, title: id, status: "idle", driver: "claude-code",
         useWorktree: false, worktreePath: null, config: {}, preview: null, pendingApproval: null, tokensIn: 0, tokensOut: 0,
         costUsd: 0, seq: 0, createdAt: 1_000, updatedAt: 2_000, backgroundWorkTracking: "managed", backgroundJobs: jobs};
-      db.createSessionFromSnapshot(snapshot, "status-runner", Date.now());
+      // The result has already waited an hour since receipt, independent of the runner clock.
+      db.createSessionFromSnapshot(snapshot, "status-runner", 2_000);
       db.setSessionProject(id, granted.id, null);
     };
     background("status-blocked", [baseJob, {id: "monitor", parentTurnId: "fixture-turn", runnerId: "status-runner", workspaceId: null, launchType: "monitor", registeredAt: 1_000}]);

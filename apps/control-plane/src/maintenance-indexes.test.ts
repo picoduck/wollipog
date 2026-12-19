@@ -16,7 +16,7 @@ const NEW_INDEXES = [
   "idx_session_command_invocations_expiry", "idx_session_prompt_commands_expiry",
   "idx_session_prompt_commands_retention", "idx_outbound_event_deliveries_lease",
   "idx_outbound_event_deliveries_retention", "idx_outbound_event_deliveries_retry",
-  "idx_managed_background_jobs_held_results",
+  "idx_managed_background_jobs_held_receipts",
   "idx_sessions_first_message_delivering",
   "idx_sessions_live_orchestrator_campaigns",
   "idx_workflow_decisions_uncertain_issue_closure",

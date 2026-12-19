@@ -1563,6 +1563,8 @@ CREATE TABLE IF NOT EXISTS managed_background_jobs (
   project_location_id        TEXT,
   launch_type                TEXT NOT NULL,
   registered_at              INTEGER NOT NULL,
+  registration_received_at   INTEGER,
+  terminal_received_at       INTEGER,
   terminal_status            TEXT,
   terminal_observed_at       INTEGER,
   continuation_required      INTEGER,
@@ -6483,7 +6485,9 @@ export class ControlPlaneDb {
     return (this.stmt(
       `SELECT DISTINCT session_id FROM managed_background_jobs
         WHERE source_present=1 AND continuation_required=1 AND continuation_id IS NULL
-          AND terminal_observed_at IS NOT NULL AND terminal_observed_at>? AND terminal_observed_at<=?`,
+          AND terminal_observed_at IS NOT NULL
+          AND COALESCE(terminal_received_at, terminal_observed_at)>?
+          AND COALESCE(terminal_received_at, terminal_observed_at)<=?`,
     ).all(from - BACKGROUND_HANDOFF_WAIT_MAX_MS, to - BACKGROUND_HANDOFF_WAIT_MAX_MS) as Array<{ session_id: string }>)
       .map((row) => row.session_id);
   }
@@ -7568,6 +7572,9 @@ export class ControlPlaneDb {
       /* column already present */
     }
     for (const column of [
+      // Leave old observations NULL so replays preserve their original fallback times.
+      "registration_received_at INTEGER",
+      "terminal_received_at INTEGER",
       "ended_by_actor TEXT CHECK (ended_by_actor IN ('runner','user','orchestrator'))",
       "ended_by_session_id TEXT",
       "ended_by_reason TEXT CHECK (ended_by_reason IN ('handoff_wait_bound','stop_request','session_restart'))",
@@ -14875,7 +14882,7 @@ export class ControlPlaneDb {
         SUM(CASE WHEN job.terminal_observed_at IS NOT NULL THEN 1 ELSE 0 END) AS terminal_count,
         (SELECT COUNT(*) FROM managed_background_jobs sibling WHERE sibling.session_id=job.session_id
           AND sibling.parent_turn_id=job.parent_turn_id AND sibling.source_present=1 AND sibling.terminal_observed_at IS NULL) AS unfinished_sibling_count,
-        MIN(job.terminal_observed_at) AS held_since,NULL AS watchdog_state,
+        MIN(COALESCE(job.terminal_received_at, job.terminal_observed_at)) AS held_since,NULL AS watchdog_state,
         json_group_array(json_array(job.job_id,job.registered_at) ORDER BY job.job_id) AS blocked_result_revision,
         CASE WHEN COUNT(*)=COUNT(ack.acknowledged_at) THEN MIN(ack.acknowledged_at) END AS blocked_result_acknowledged_at
       FROM managed_background_jobs job
@@ -21344,13 +21351,13 @@ export class ControlPlaneDb {
     const upsertJob = this.stmt(
       `INSERT INTO managed_background_jobs
         (session_id, job_id, parent_turn_id, runner_id, workspace_id, project_location_id,
-         launch_type, registered_at, terminal_status,
+         launch_type, registered_at, registration_received_at, terminal_status, terminal_received_at,
          terminal_observed_at, continuation_required, continuation_id, continuation_queued_at,
          continuation_submitted_at, continuation_accepted_at, continuation_missing_result_at,
          assistant_result_persisted_at,
          source_present, last_observed_at,
          ended_by_actor, ended_by_session_id, ended_by_reason, ended_by_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(session_id, job_id) DO UPDATE SET
          parent_turn_id=managed_background_jobs.parent_turn_id,
          runner_id=managed_background_jobs.runner_id,
@@ -21359,7 +21366,14 @@ export class ControlPlaneDb {
          launch_type=CASE WHEN managed_background_jobs.launch_type='unknown'
                           THEN excluded.launch_type ELSE managed_background_jobs.launch_type END,
          registered_at=MIN(managed_background_jobs.registered_at, excluded.registered_at),
+         -- Both ids can be listed independently before the runner ties them together.
+         -- Only merge receipts on that link. A NULL legacy receipt keeps the fallback.
+         registration_received_at=CASE WHEN ? THEN MIN(managed_background_jobs.registration_received_at, excluded.registration_received_at)
+                                       ELSE managed_background_jobs.registration_received_at END,
          terminal_status=COALESCE(managed_background_jobs.terminal_status, excluded.terminal_status),
+         -- Adopt a receipt only on the first terminal observation, even on legacy rows.
+         terminal_received_at=CASE WHEN managed_background_jobs.terminal_observed_at IS NULL
+                                   THEN excluded.terminal_received_at ELSE managed_background_jobs.terminal_received_at END,
          terminal_observed_at=COALESCE(managed_background_jobs.terminal_observed_at, excluded.terminal_observed_at),
          continuation_required=CASE
            WHEN managed_background_jobs.continuation_required=1 OR excluded.continuation_required=1 THEN 1
@@ -21396,7 +21410,8 @@ export class ControlPlaneDb {
     // second one the runner stopped listing; it goes while it holds no result evidence (#3073).
     const supersededJob = this.stmt(
       `DELETE FROM managed_background_jobs WHERE session_id=? AND job_id=? AND terminal_observed_at IS NULL
-         AND continuation_id IS NULL AND assistant_result_persisted_at IS NULL`,
+         AND continuation_id IS NULL AND assistant_result_persisted_at IS NULL
+       RETURNING registration_received_at`,
     );
     const listedIds = new Set((jobs as readonly unknown[]).flatMap((job) =>
       job && typeof job === "object" && typeof (job as { id?: unknown }).id === "string" ? [(job as { id: string }).id] : []));
@@ -21449,9 +21464,10 @@ export class ControlPlaneDb {
       // same id is a new job: a task id repeated after a Restart moved the carried record aside
       // (#1779), or one repeating a pruned job's id. None of the earlier job's facts describe it.
       replacedJob.run(sessionId, job.id, job.registeredAt);
+      let launch: { registration_received_at: number | null } | undefined;
       if (validOptionalBackgroundIdentity(job.replacesJobId) && job.replacesJobId &&
           job.replacesJobId !== job.id && !listedIds.has(job.replacesJobId)) {
-        supersededJob.run(sessionId, job.replacesJobId);
+        launch = supersededJob.get(sessionId, job.replacesJobId) as typeof launch;
       }
       upsertJob.run(
         sessionId,
@@ -21462,7 +21478,9 @@ export class ControlPlaneDb {
         placement.project_location_id,
         job.launchType,
         job.registeredAt,
+        launch ? launch.registration_received_at : now,
         job.terminalStatus ?? null,
+        job.terminalObservedAt == null ? null : now,
         job.terminalObservedAt ?? null,
         job.continuationRequired === undefined ? null : job.continuationRequired ? 1 : 0,
         job.continuationId && validBackgroundIdentity(job.continuationId) ? job.continuationId : null,
@@ -21477,6 +21495,7 @@ export class ControlPlaneDb {
         endedBy?.actor.kind === "orchestrator" ? endedBy.actor.sessionId : null,
         endedBy?.reason ?? null,
         endedBy?.endedAt ?? null,
+        launch ? 1 : 0,
       );
       if (job.continuationId && validBackgroundIdentity(job.continuationId)) {
         upsertDelivery.run(
@@ -21854,7 +21873,7 @@ export class ControlPlaneDb {
     const pending = status === "stopped" ? [] : this.stmt(
       `SELECT job.parent_turn_id, COUNT(*) AS job_count,
               SUM(CASE WHEN job.terminal_observed_at IS NOT NULL THEN 1 ELSE 0 END) AS terminal_count,
-              MIN(job.terminal_observed_at) AS held_since,
+              MIN(COALESCE(job.terminal_received_at, job.terminal_observed_at)) AS held_since,
               json_group_array(json_array(job.job_id,job.registered_at) ORDER BY job.job_id) AS blocked_result_revision,
               CASE WHEN COUNT(*)=COUNT(ack.acknowledged_at) THEN MIN(ack.acknowledged_at) END AS blocked_result_acknowledged_at,
               (SELECT COUNT(*) FROM managed_background_jobs sibling
@@ -21893,6 +21912,7 @@ export class ControlPlaneDb {
   listManagedBackgroundJobs(sessionId: string, now = Date.now()): ManagedBackgroundJobView[] {
     const rows = this.stmt(
       `SELECT job_id, parent_turn_id, launch_type, registered_at, last_observed_at,
+              COALESCE(registration_received_at, registered_at) AS stall_start,
               source_present, terminal_status, terminal_observed_at, continuation_required,
               continuation_id, continuation_queued_at, continuation_submitted_at,
               continuation_accepted_at, continuation_missing_result_at, assistant_result_persisted_at,
@@ -21911,6 +21931,7 @@ export class ControlPlaneDb {
       parent_turn_id: string;
       launch_type: ManagedBackgroundJobView["launchType"];
       registered_at: number;
+      stall_start: number;
       last_observed_at: number;
       source_present: number;
       terminal_status: ManagedBackgroundJobView["terminalStatus"] | null;
@@ -21951,8 +21972,8 @@ export class ControlPlaneDb {
       // A listed job with no terminal status past the bound is reported, not declared ended: the
       // runner cannot tell a monitor that never fires from one still waiting (#1651).
       ...(row.source_present === 1 && row.terminal_observed_at == null &&
-          row.registered_at + BACKGROUND_JOB_STALL_MS <= now
-        ? { stalledSince: row.registered_at + BACKGROUND_JOB_STALL_MS }
+          row.stall_start + BACKGROUND_JOB_STALL_MS <= now
+        ? { stalledSince: row.stall_start + BACKGROUND_JOB_STALL_MS }
         : {}),
     }));
   }
@@ -24314,7 +24335,7 @@ export class ControlPlaneDb {
     return new Set((this.stmt(
       `SELECT DISTINCT session_id FROM managed_background_jobs
        WHERE session_id IN (SELECT value FROM json_each(?)) AND source_present=1
-         AND terminal_observed_at IS NULL AND registered_at>?`,
+         AND terminal_observed_at IS NULL AND COALESCE(registration_received_at, registered_at)>?`,
     ).all(JSON.stringify(sessionIds), now - BACKGROUND_JOB_STALL_MS) as Array<{ session_id: string }>)
       .map((row) => row.session_id));
   }
@@ -24326,7 +24347,8 @@ export class ControlPlaneDb {
       `SELECT 1 FROM managed_background_jobs job JOIN sessions child ON child.id=job.session_id
        WHERE job.session_id IN (SELECT value FROM json_each(?)) AND child.status='idle'
          AND job.source_present=1 AND job.terminal_observed_at IS NULL
-         AND job.registered_at>? AND job.registered_at<=? LIMIT 1`,
+         AND COALESCE(job.registration_received_at, job.registered_at)>?
+         AND COALESCE(job.registration_received_at, job.registered_at)<=? LIMIT 1`,
     ).get(JSON.stringify(this.campaignDescendantIds(campaignSessionId)),
       after - BACKGROUND_JOB_STALL_MS, through - BACKGROUND_JOB_STALL_MS));
   }

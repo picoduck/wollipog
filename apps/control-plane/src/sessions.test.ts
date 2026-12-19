@@ -3343,19 +3343,25 @@ test("a waiting child that asks or stops still wakes the Orchestrator (#4073)", 
   }
 });
 
-test("a background job past the stall bound stops hiding a child's report (#4073)", () => {
+test("a background job past the stall bound stops hiding a child's report (#4073)", (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
   const harness = continuationCampaign("questions");
-  const { db, root, deliver } = harness;
+  const { db, root, child, deliver } = harness;
   const { job, turnEnd } = campaignChildTurns(harness);
   try {
     const start = Date.now();
     db.updateSessionStatus(root.id, "idle", start);
-    turnEnd("Done; a monitor is still running.", [job("monitor", start - BACKGROUND_JOB_STALL_MS + 60_000)]);
-    assert.equal(deliver(start + 30_000), null);
+    turnEnd("Done; a monitor is still running.", [job("monitor", start - 2 * BACKGROUND_JOB_STALL_MS)]);
+    const cutoff = start + BACKGROUND_JOB_STALL_MS;
+    assert.equal(db.campaignChildWait(child.id, cutoff - 1), "background_job");
+    assert.equal(db.campaignChildWait(child.id, cutoff), null);
+    assert.equal(db.campaignChildWaitsExpired(root.id, cutoff - 5_000, cutoff), true);
+    assert.equal(db.campaignChildWaitsExpired(root.id, cutoff, cutoff + 5_000), false);
+    assert.equal(deliver(cutoff - 1), null);
     assert.deepEqual(db.campaignContinuationEvents(root.id), []);
-    assert.equal(deliver(start + 61_000), null, "the expired wait records the report, which then coalesces");
+    assert.equal(deliver(cutoff), null, "the expired wait records the report, which then coalesces");
     assert.equal(db.campaignContinuationEvents(root.id).filter((event) => event.kind === "child_ready").length, 1);
-    const text = deliver(start + 61_000 + CAMPAIGN_CONTINUATION_COALESCE_MS + 1_000);
+    const text = deliver(cutoff + CAMPAIGN_CONTINUATION_COALESCE_MS + 1_000);
     assert.ok(text);
     assert.match(text, /"kind":"child_ready",.*"childStatus":"idle"/u);
     assert.match(text, /Action needed: yes/u);
