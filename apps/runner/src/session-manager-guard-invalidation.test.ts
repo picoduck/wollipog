@@ -1,8 +1,8 @@
 /**
  * A managed-worktree guard whose protection list cannot be kept in step is not a guard.
  *
- * SessionManager mirrors the live worktree inventory into the guard's state file on every
- * `worktrees` patch, and on a legacy `worktreePath`/`worktreeBranch` patch that changes it. When that refresh fails, the session must NOT keep running in the permission
+ * SessionManager mirrors the live worktree inventory into the guard's state file when
+ * the effective protections change. When that refresh fails, the session must NOT keep running in the permission
  * mode it was launched with while the guard trusts a stale list: the state is removed so every
  * later guard invocation fails closed, and when even that is impossible the provider is stopped
  * through the ordinary stop path (issue #1313, review round 1).
@@ -100,6 +100,41 @@ const stderrNotices = (sent: RunnerToControlPlane[]) =>
       (message as { payload: { kind: string; text?: string } }).payload.kind === "stderr"
     ? [(message as { payload: { text?: string } }).payload.text ?? ""]
     : []);
+
+test("launch finalization and selection with identical protections skip all guard work", (t) => {
+  const created = { id: "a", path: "/a", branch: "a", source: "created" as const, createdAt: 1 };
+  const attached = { ...created, id: "b", path: "/b", source: "attached" as const };
+  const h = harness({ state: "refreshed" }, {
+    orchestrator: { strictProjectIsolation: true }, worktrees: [created, attached],
+  });
+  t.after(h.cleanup);
+  const scans = t.mock.method(h.store, "listSessions");
+  h.store.patchMeta("s_guard", { worktrees: [attached, { ...created }], worktreePath: "/a", worktreePending: false });
+  h.store.patchMeta("s_guard", { worktrees: [created], worktreePath: null });
+  assert.deepEqual(h.refreshes, []);
+  assert.equal(scans.mock.callCount(), 0);
+  h.store.patchMeta("s_guard", { worktrees: [created, { ...attached, reusedInPlace: true }] });
+  assert.deepEqual(h.protected, [["/a", "/b"]]);
+});
+
+test("one scan refreshes every Orchestrator, retaining its own pin and isolating writer failures", (t) => {
+  const h = harness({ state: "refreshed" }, { orchestrator: { strictProjectIsolation: true } });
+  t.after(h.cleanup);
+  for (const sessionId of ["other", "last"]) {
+    h.store.create(meta({ sessionId, orchestrator: { strictProjectIsolation: true }, worktreePath: "/shared" }));
+  }
+  const scans = t.mock.method(h.store, "listSessions");
+  const pins = new Map<string, string | undefined>();
+  h.sm.setManagedWorktreeGuardRefresh((session, protections) => {
+    if (session.sessionId === "s_guard") throw new Error("writer failed");
+    pins.set(session.sessionId, protections.find((entry) => entry.worktreePath === "/shared")?.pinnedBranch);
+    return { state: "refreshed" };
+  });
+  h.store.patchMeta("s_guard", { worktreePath: "/shared" });
+  assert.deepEqual(h.disposals, ["disposed"]);
+  assert.deepEqual(pins, new Map([["other", "agent/other"], ["last", "agent/last"]]));
+  assert.equal(scans.mock.callCount(), 1);
+});
 
 test("a successful refresh is silent and leaves the session alone", (t) => {
   const h = harness({ state: "refreshed" });
