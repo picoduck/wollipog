@@ -56,8 +56,16 @@ function fixture(t: TestContext) {
   const porcelainReads: string[] = [];
   // When set, an index reset is applied and then held open until the gate opens.
   let resetGate: { written: () => void; open: Promise<void> } | undefined;
+  // When set, the next lookup of that worktree's common Git directory waits until the gate opens.
+  let commonDirGate: { cwd: string; reached: () => void; open: Promise<void> } | undefined;
   setGitRunnerForTests(async (cwd, args) => {
     if (args.includes("status") && args.some((arg) => arg.startsWith("--porcelain"))) porcelainReads.push(cwd);
+    if (commonDirGate && commonDirGate.cwd === cwd && args.includes("--git-common-dir")) {
+      const gate = commonDirGate;
+      commonDirGate = undefined;
+      gate.reached();
+      await gate.open;
+    }
     const out = execFileSync("git", args, { cwd, encoding: "utf8" });
     if (resetGate && args.includes("reset")) {
       const gate = resetGate;
@@ -84,6 +92,14 @@ function fixture(t: TestContext) {
       const applied = new Promise<void>((resolve) => { written = resolve; });
       resetGate = { written, open: new Promise<void>((resolve) => { open = resolve; }) };
       return { applied, release: () => open() };
+    },
+    /** Hold the next lookup of `cwd`'s common Git directory until released. */
+    holdNextCommonDir: (cwd: string) => {
+      let reached!: () => void;
+      let open!: () => void;
+      const waiting = new Promise<void>((resolve) => { reached = resolve; });
+      commonDirGate = { cwd, reached, open: new Promise<void>((resolve) => { open = resolve; }) };
+      return { waiting, release: () => open() };
     },
     status: async () => {
       const data = await runGitAction(repo, { kind: "status" }, READ);
@@ -217,6 +233,53 @@ test("a change to one repository leaves another repository's pairing alone, but 
   assert.equal(readsIn(linked), 2, "a linked worktree shares the changing repository's refs, so it collects afresh");
   held.release();
   await reset;
+});
+
+test("a change that starts while reuse waits on another repository's lookup still ends the reuse (#5222)", { skip: !GIT }, async (t) => {
+  const f = fixture(t);
+  git(f.repo, ["add", "a.txt"]);
+  const other = mkdtempSync(join(tmpdir(), "wollipog-status-collection-lookup-"));
+  t.after(() => rmSync(other, { recursive: true, force: true }));
+  initRepo(other);
+  writeFileSync(join(other, "c.txt"), "one\n");
+  git(other, ["add", "-A"]);
+  git(other, ["commit", "-q", "-m", "baseline"]);
+  const readsIn = (cwd: string) => f.porcelainReads.filter((read) => read === cwd).length;
+
+  const { collection } = await f.status();
+  // Another repository changes, and reading which repository that was waits on Git.
+  const lookup = f.holdNextCommonDir(other);
+  await resetWorktreeIndex(other);
+  await lookup.waiting;
+  // The paired summary reaches its reuse check and waits on that lookup...
+  const pending = f.summary(collection);
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  // ...while the runner resets this repository's index.
+  await resetWorktreeIndex(f.repo);
+  const reads = readsIn(f.repo);
+  lookup.release();
+  const summary = await pending;
+  assert.equal(readsIn(f.repo), reads + 1, "the summary collected afresh");
+  assert.equal(summary.stagedCount, 0, "and reports the reset index");
+});
+
+test("a repository is read afresh, so a moved Git directory still scopes the changes made to it (#5222)", { skip: !GIT }, async (t) => {
+  const f = fixture(t);
+  const movedParent = mkdtempSync(join(tmpdir(), "wollipog-status-collection-moved-"));
+  t.after(() => rmSync(movedParent, { recursive: true, force: true }));
+  const readsIn = (cwd: string) => f.porcelainReads.filter((read) => read === cwd).length;
+  // The checkout's repository has been looked up before its Git directory moves.
+  await f.summary((await f.status()).collection);
+  git(f.repo, ["init", "-q", "--separate-git-dir", join(movedParent, "git")]);
+  const linked = join(movedParent, "linked");
+  git(f.repo, ["worktree", "add", "-q", "-b", "linked", linked]);
+
+  const { collection } = await f.status();
+  // A change made in a linked worktree of the moved repository shares its refs.
+  await resetWorktreeIndex(linked);
+  const reads = readsIn(f.repo);
+  await f.summary(collection);
+  assert.equal(readsIn(f.repo), reads + 1, "the checkout's summary collected afresh");
 });
 
 test("a collection answers only its own worktree and execution context (#5222)", { skip: !GIT }, async (t) => {

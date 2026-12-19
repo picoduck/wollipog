@@ -1497,7 +1497,6 @@ export async function gitStatus(cwd: string): Promise<GitStatusInfo> {
  */
 export const STATUS_COLLECTION_REUSE_MS = 3_000;
 const STATUS_COLLECTION_LIMIT = 32;
-const REPOSITORY_SCOPE_LIMIT = 256;
 /** A repository whose common Git directory could not be read: it matches every other scope. */
 const ANY_REPOSITORY = "*";
 
@@ -1519,7 +1518,6 @@ interface GitMutationRecord {
 }
 
 const keptStatusCollections = new Map<string, KeptStatusCollection>();
-const repositoryScopes = new Map<string, string>();
 const gitMutations = new Set<GitMutationRecord>();
 let gitMutationSequence = 0;
 let statusCollectionClock: () => number = Date.now;
@@ -1532,29 +1530,26 @@ export function setStatusCollectionClockForTests(clock?: () => number): void {
 /** Test-only: forget every kept status collection. */
 export function clearStatusCollectionsForTests(): void {
   keptStatusCollections.clear();
-  repositoryScopes.clear();
 }
 
 function statusCollectionContext(): string {
   return agentContextKey(executionContext.getStore());
 }
 
-/** The repository a worktree belongs to, in its execution context: its common Git directory. */
+/**
+ * The repository a worktree belongs to, in its execution context: its common Git directory. It is
+ * read afresh each time, beside the collection it scopes, because a checkout's Git directory can
+ * move (`git init --separate-git-dir`) while the runner stays up.
+ */
 async function repositoryScope(cwd: string): Promise<string> {
   const context = statusCollectionContext();
-  const id = `${context}\0${cwd}`;
-  const known = repositoryScopes.get(id);
-  if (known) return known;
   const commonDir = (await gitSoft(cwd, ["rev-parse", "--git-common-dir"]).catch(() => "")).trim();
   if (!commonDir) return ANY_REPOSITORY;
   const nativeContext = (executionContext.getStore()?.kind ?? "native") === "native";
   const absolute = nativeContext
     ? await realpath(resolve(cwd, commonDir)).catch(() => resolve(cwd, commonDir))
     : isAbsolute(commonDir) ? commonDir : `${cwd.replace(/\/+$/u, "")}/${commonDir}`;
-  const scope = `${context}\0${absolute}`;
-  if (repositoryScopes.size >= REPOSITORY_SCOPE_LIMIT) repositoryScopes.delete(repositoryScopes.keys().next().value!);
-  repositoryScopes.set(id, scope);
-  return scope;
+  return `${context}\0${absolute}`;
 }
 
 /**
@@ -1574,20 +1569,28 @@ async function withGitMutation<T>(cwd: string, change: () => Promise<T>): Promis
   }
 }
 
-/** Whether a change to this repository ran at any point after `sequence`, or runs now. */
+/**
+ * Whether a change to this repository ran at any point after `sequence`, or runs now. Reading the
+ * changes' repositories can wait on Git, and a change that starts meanwhile is not in the list
+ * read, so the answer stands only once no change started or ended while it was being read.
+ */
 async function repositoryChangedSince(scope: string, sequence: number): Promise<boolean> {
-  const now = statusCollectionClock();
-  const overlapping: Array<Promise<string>> = [];
-  for (const record of gitMutations) {
-    // A change that ended before the reuse window cannot overlap any collection still usable.
-    if (record.endedAt !== undefined && now - record.endedAt > STATUS_COLLECTION_REUSE_MS) {
-      gitMutations.delete(record);
-      continue;
+  for (;;) {
+    const listed = gitMutationSequence;
+    const now = statusCollectionClock();
+    const overlapping: Array<Promise<string>> = [];
+    for (const record of gitMutations) {
+      // A change that ended before the reuse window cannot overlap any collection still usable.
+      if (record.endedAt !== undefined && now - record.endedAt > STATUS_COLLECTION_REUSE_MS) {
+        gitMutations.delete(record);
+        continue;
+      }
+      if (record.endedSequence === undefined || record.endedSequence > sequence) overlapping.push(record.scope);
     }
-    if (record.endedSequence === undefined || record.endedSequence > sequence) overlapping.push(record.scope);
+    const scopes = await Promise.all(overlapping);
+    if (scopes.some((other) => other === scope || other === ANY_REPOSITORY || scope === ANY_REPOSITORY)) return true;
+    if (gitMutationSequence === listed) return false;
   }
-  const scopes = await Promise.all(overlapping);
-  return scopes.some((other) => other === scope || other === ANY_REPOSITORY || scope === ANY_REPOSITORY);
 }
 
 /** A status read whose local collection a paired summary may reuse once. */
