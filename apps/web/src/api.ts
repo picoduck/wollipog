@@ -1847,9 +1847,10 @@ export function createApiClient(transport: ApiTransport) {
     }) as Promise<{ diff: GitDiffInfo }>,
 
   // Pinned summary: one read for branch/ahead-behind/line totals + the gh PR + its checks.
-  gitSummary: (id: string) => req<GitActionData>(`/api/sessions/${id}/git`, {
+  // `reuseStatusCollection` lets the runner answer from the paired status read's collection (#5222).
+  gitSummary: (id: string, reuseStatusCollection?: string) => req<GitActionData>(`/api/sessions/${id}/git`, {
     method: "POST",
-    body: JSON.stringify({ action: "summary" } satisfies GitActionRequest),
+    body: JSON.stringify({ action: "summary", ...(reuseStatusCollection ? { reuseStatusCollection } : {}) } satisfies GitActionRequest),
   }) as Promise<{ summary: GitSummaryInfo }>,
 
   // Host actions on the session's runner: open the working dir in a local editor / file manager.

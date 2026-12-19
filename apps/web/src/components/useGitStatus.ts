@@ -64,8 +64,9 @@ export interface GitStatus {
   mutationRevision: number;
   /** Settles when no status read is in flight or waiting to start. A session's first summary waits
    * on it, so opening a session never runs the same local repository read twice on the runner at
-   * once (#5222). */
-  whenSettled?: () => Promise<void>;
+   * once (#5222). It resolves, once, to the runner's token for the settled read's local collection,
+   * which that summary passes on so the runner reuses the collection instead of repeating it. */
+  whenSettled?: () => Promise<string | undefined>;
 }
 
 export interface GitSummary {
@@ -104,6 +105,8 @@ export function useGitStatus(
   // Counts lifecycle reads, so one waiting on the summary knows a newer boundary superseded it.
   const issuedStatusRef = useRef(0);
   const deferredStatusRef = useRef<Promise<void> | null>(null);
+  // The runner's token for the local collection behind the latest applied status read.
+  const collectionRef = useRef<{ sessionId: string; collection: string } | null>(null);
   const sessionId = session?.id ?? "";
   const worktreePath = session?.worktreePath ?? null;
   const readable = Boolean(session && (worktreePath || richGitSupported));
@@ -191,6 +194,8 @@ export function useGitStatus(
             activeSessionRef.current !== sessionId ||
             !enabledRef.current
           ) return;
+          collectionRef.current = typeof data.statusCollection === "string"
+            ? { sessionId, collection: data.statusCollection } : null;
           setRead({
             sessionId,
             value: data.status ?? null,
@@ -207,6 +212,7 @@ export function useGitStatus(
             activeSessionRef.current !== sessionId ||
             !enabledRef.current
           ) return;
+          collectionRef.current = null;
           const errorCode = error instanceof ApiError ? error.code ?? null : null;
           if (backgroundRead && !isGitNoRepositoryError(messageFor(error), errorCode)) return;
           setRead((current) => ({
@@ -377,6 +383,7 @@ export function useGitStatus(
 
   const install = useCallback((status: GitStatusInfo) => {
     if (!sessionId || activeSessionRef.current !== sessionId) return;
+    collectionRef.current = null;
     requestRef.current += 1;
     trailingRef.current = false;
     trailingForegroundRef.current = false;
@@ -394,7 +401,14 @@ export function useGitStatus(
     resetPollWindow();
   }, [resetPollWindow, sessionId]);
 
-  const whenSettled = useCallback(() => deferredStatusRef.current ?? inFlightRef.current ?? Promise.resolve(), []);
+  const whenSettled = useCallback(
+    () => (deferredStatusRef.current ?? inFlightRef.current ?? Promise.resolve()).then(() => {
+      const kept = collectionRef.current;
+      collectionRef.current = null;
+      return kept?.sessionId === activeSessionRef.current ? kept.collection : undefined;
+    }),
+    [],
+  );
 
   const current = read.sessionId === sessionId ? read : emptyRead<GitStatusInfo>(sessionId);
   return useMemo(
@@ -424,7 +438,7 @@ export function useGitSummary(
   mutationRevision = 0,
   reconnectRevision = 0,
   /** The paired status reader's settlement; a session's first summary starts after it. */
-  afterStatus?: () => Promise<void>,
+  afterStatus?: () => Promise<string | undefined>,
 ): GitSummary {
   const api = useApi();
   const afterStatusRef = useRef(afterStatus);
@@ -459,7 +473,7 @@ export function useGitSummary(
   activeSessionRef.current = sessionId;
   enabledRef.current = enabled;
 
-  const requestSummary = useCallback((background = false): Promise<void> => {
+  const requestSummary = useCallback((background = false, reuseStatusCollection?: string): Promise<void> => {
     if (!sessionId || !enabledRef.current || activeSessionRef.current !== sessionId) {
       return Promise.resolve();
     }
@@ -477,7 +491,7 @@ export function useGitSummary(
       return inFlightRef.current;
     }
 
-    const launch = (backgroundRead = false): Promise<void> => {
+    const launch = (backgroundRead = false, reuse?: string): Promise<void> => {
       const requestId = ++requestRef.current;
       if (!backgroundRead) {
         setRead((current) => ({
@@ -491,7 +505,7 @@ export function useGitSummary(
       let requestPromise: Promise<void>;
       requestPromise = (async () => {
         try {
-          const data = await api.gitSummary(sessionId);
+          const data = await api.gitSummary(sessionId, reuse);
           if (
             requestRef.current !== requestId ||
             activeSessionRef.current !== sessionId ||
@@ -544,7 +558,7 @@ export function useGitSummary(
       return requestPromise;
     };
 
-    return launch(background);
+    return launch(background, reuseStatusCollection);
   }, [api, sessionId, worktreePath]);
 
   const refresh = useCallback(
@@ -592,7 +606,8 @@ export function useGitSummary(
     const issued = ++issuedSummaryRef.current;
     // Opening a session reads its status and summary together, and both run the session's local
     // repository status on the runner. Until this reader has a settled summary for the session,
-    // start the summary once the status read settles, so the forge lookup is the only work it adds
+    // start the summary once the status read settles, naming that read's local collection so a
+    // runner that still holds it reuses it and the forge lookup is the only work the summary adds
     // (#5222). Refreshing settled facts at later boundaries keeps both reads concurrent. A newer
     // boundary's summary, or a change of session, worktree or availability, drops a waiting one.
     const statusRead = background ? undefined : afterStatusRef.current?.();
@@ -600,11 +615,11 @@ export function useGitSummary(
       void requestSummary(background);
       return;
     }
-    void statusRead.catch(() => undefined).then(() => {
+    void statusRead.catch(() => undefined).then((collection) => {
       const latest = lifecycleRef.current;
       if (!mountedRef.current || issuedSummaryRef.current !== issued || !latest?.enabled ||
           latest.sessionId !== sessionId || latest.worktreePath !== worktreePath) return;
-      void requestSummary(background);
+      void requestSummary(background, collection);
     });
   }, [enabled, reconnectRevision, requestSummary, sessionId, turnActive, worktreePath]);
 

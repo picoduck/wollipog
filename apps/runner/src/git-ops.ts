@@ -8,7 +8,7 @@
  * git/gh can't wedge a request.
  */
 
-import { safeHttpUrl } from "@wollipog/protocol";
+import { agentContextKey, safeHttpUrl } from "@wollipog/protocol";
 import { execFile } from "node:child_process";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomUUID } from "node:crypto";
@@ -847,6 +847,15 @@ export async function deleteTurnRefs(cwd: string, sessionId: string, ownerHash?:
  * re-derives from the worktree on open.
  */
 export async function restoreWorktreeToTree(cwd: string, tree: string): Promise<void> {
+  noteGitMutation();
+  try {
+    await restoreWorktreeToTreeStep(cwd, tree);
+  } finally {
+    noteGitMutation();
+  }
+}
+
+async function restoreWorktreeToTreeStep(cwd: string, tree: string): Promise<void> {
   const context = executionContext.getStore() ?? { kind: "native" as const };
   const now = await captureWorktreeTree(cwd);
   // Files added since the checkpoint (present in `now`, absent in `tree`) → delete.
@@ -1478,6 +1487,77 @@ async function collectGitStatus(
 
 export async function gitStatus(cwd: string): Promise<GitStatusInfo> {
   return (await collectGitStatus(cwd)).status;
+}
+
+/**
+ * Opening a session reads its status, then its summary, and both need the same local collection
+ * (#5222). A status read keeps its collection briefly under a one-use token; the summary that pairs
+ * with it names the token and reuses that exact snapshot, so only the forge lookup is new work.
+ * A token answers only the same worktree in the same execution context, only within
+ * `STATUS_COLLECTION_REUSE_MS` of the collection's start, and only while no Git change made by
+ * this runner (an action or a checkpoint restore) began since that start. Anything else, an
+ * unknown token included, collects afresh, exactly as a summary always did.
+ */
+export const STATUS_COLLECTION_REUSE_MS = 3_000;
+const STATUS_COLLECTION_LIMIT = 32;
+
+interface KeptStatusCollection {
+  cwd: string;
+  context: string;
+  startedAt: number;
+  generation: number;
+  collected: CollectedGitStatus;
+}
+
+const keptStatusCollections = new Map<string, KeptStatusCollection>();
+let gitMutationGeneration = 0;
+let statusCollectionClock: () => number = Date.now;
+
+/** Test-only: replace the clock that ages kept status collections. */
+export function setStatusCollectionClockForTests(clock?: () => number): void {
+  statusCollectionClock = clock ?? Date.now;
+}
+
+/** Test-only: forget every kept status collection. */
+export function clearStatusCollectionsForTests(): void {
+  keptStatusCollections.clear();
+}
+
+/** Every Git change this runner makes ends the reuse of each collection taken before it. */
+function noteGitMutation(): void {
+  gitMutationGeneration += 1;
+}
+
+function statusCollectionContext(): string {
+  return agentContextKey(executionContext.getStore());
+}
+
+/** A status read whose local collection a paired summary may reuse once. */
+export async function gitStatusRead(cwd: string): Promise<{ status: GitStatusInfo; collection: string }> {
+  const startedAt = statusCollectionClock();
+  const generation = gitMutationGeneration;
+  const collected = await collectGitStatus(cwd);
+  const now = statusCollectionClock();
+  for (const [id, kept] of keptStatusCollections) {
+    if (now - kept.startedAt > STATUS_COLLECTION_REUSE_MS || kept.generation !== gitMutationGeneration) {
+      keptStatusCollections.delete(id);
+    }
+  }
+  while (keptStatusCollections.size >= STATUS_COLLECTION_LIMIT) {
+    keptStatusCollections.delete(keptStatusCollections.keys().next().value!);
+  }
+  const collection = randomUUID().replaceAll("-", "");
+  keptStatusCollections.set(collection, { cwd, context: statusCollectionContext(), startedAt, generation, collected });
+  return { status: collected.status, collection };
+}
+
+function takeStatusCollection(collection: string, cwd: string): CollectedGitStatus | undefined {
+  const kept = keptStatusCollections.get(collection);
+  keptStatusCollections.delete(collection);
+  if (!kept || kept.cwd !== cwd || kept.context !== statusCollectionContext() ||
+      kept.generation !== gitMutationGeneration ||
+      statusCollectionClock() - kept.startedAt > STATUS_COLLECTION_REUSE_MS) return undefined;
+  return kept.collected;
 }
 
 /* ------------------------- git summary (pinned card) ---------------------- */
@@ -2547,11 +2627,13 @@ export async function forgeSummary(
 }
 
 /** One read powering the pinned summary card: status bits plus provider-neutral forge metadata. */
-export async function gitSummary(cwd: string): Promise<GitSummaryInfo> {
-  const { status, behindBase } = await collectGitStatus(cwd, { hashContent: false });
+export async function gitSummary(cwd: string, options: { reuseStatusCollection?: string } = {}): Promise<GitSummaryInfo> {
+  const reused = options.reuseStatusCollection ? takeStatusCollection(options.reuseStatusCollection, cwd) : undefined;
+  const { status, behindBase } = reused ?? await collectGitStatus(cwd, { hashContent: false });
   // Commits the base has that this branch lacks (0 if unknown) — same resolved base as the
-  // ahead count in gitStatus, so the two can never disagree about what "the base" is.
-  const { files: _files, ...facts } = status;
+  // ahead count in gitStatus, so the two can never disagree about what "the base" is. A reused
+  // status read's content digest is not a summary fact, so it is dropped with the file list.
+  const { files: _files, contentSignature: _contentSignature, ...facts } = status;
   const { pr, checks, forge } = await forgeSummary(cwd, status.remoteUrl, status.branch);
   return {
     ...facts,
@@ -3101,7 +3183,12 @@ export async function discardFile(
 /** Best-effort mixed reset (index -> HEAD, worktree untouched). Used once per pre-existing
  * session to clear the fully-staged index residue old builds left behind after every turn. */
 export async function resetWorktreeIndex(cwd: string): Promise<void> {
-  await gitSoft(cwd, ["reset", "-q"]);
+  noteGitMutation();
+  try {
+    await gitSoft(cwd, ["reset", "-q"]);
+  } finally {
+    noteGitMutation();
+  }
 }
 
 /**
@@ -3273,6 +3360,22 @@ export function resolveGitActionExecution(
 /** Run a git action and return its typed result. `ctx` carries the session kind (worktree
  * assertion + branch-relative scopes) and the last-turn snapshot tree from the box store. */
 export async function runGitAction(cwd: string, action: GitAction, ctx: GitActionContext): Promise<GitActionData> {
+  if (GIT_READ_ACTIONS.has(action.kind)) return await runGitActionStep(cwd, action, ctx);
+  // A change ends the reuse of every status collection taken before it or while it runs.
+  noteGitMutation();
+  try {
+    return await runGitActionStep(cwd, action, ctx);
+  } finally {
+    noteGitMutation();
+  }
+}
+
+/** Actions that only read the repository; any other may change what a status read reports. */
+const GIT_READ_ACTIONS: ReadonlySet<GitAction["kind"]> = new Set([
+  "status", "summary", "diff", "request_diff", "github_review_sync", "forge_review_sync", "merge_readiness",
+]);
+
+async function runGitActionStep(cwd: string, action: GitAction, ctx: GitActionContext): Promise<GitActionData> {
   // Only status/summary may inspect a primary checkout. Every diff, review, and mutation keeps the
   // existing linked-worktree boundary even if a caller reaches the runner directly.
   if (ctx.useWorktree) {
@@ -3284,10 +3387,13 @@ export async function runGitAction(cwd: string, action: GitAction, ctx: GitActio
     await assertGitRepository(cwd);
   }
   switch (action.kind) {
-    case "status":
-      return { status: await gitStatus(cwd) };
+    case "status": {
+      const { status, collection } = await gitStatusRead(cwd);
+      return { status, statusCollection: collection };
+    }
     case "summary":
-      return { summary: await gitSummary(cwd) };
+      return { summary: await gitSummary(cwd, action.reuseStatusCollection === undefined
+        ? {} : { reuseStatusCollection: action.reuseStatusCollection }) };
     case "github_review_sync":
       return { githubReview: await githubReviewSync(cwd) };
     case "forge_review_sync":

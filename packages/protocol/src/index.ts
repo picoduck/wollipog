@@ -12126,7 +12126,11 @@ export interface SkillsStateMessage {
 /** A git/PR action the control plane asks a runner to run in a session worktree. */
 export type GitAction =
   | { kind: "status" }
-  | { kind: "summary" }
+  /** `reuseStatusCollection` names the `statusCollection` of the status read this summary pairs
+   * with. A runner that still holds that exact local collection, recent and with no Git change
+   * through it since, reuses it instead of collecting again; otherwise, or when the field is
+   * unknown to it, it collects as before (#5222). */
+  | { kind: "summary"; reuseStatusCollection?: string }
   | { kind: "diff"; scope: GitDiffScope }
   | { kind: "request_diff"; requestUrl: string }
   /** `all` forces the legacy commit-everything (`git add -A`) even when hunks are staged.
@@ -12930,6 +12934,8 @@ export type ForgeReviewReconciliation = GitHubReviewReconciliation;
 /** Result of a git action, keyed by which action ran. */
 export interface GitActionData {
   status?: GitStatusInfo;
+  /** Identifies the local collection behind `status`, for a paired summary to reuse (#5222). */
+  statusCollection?: string;
   summary?: GitSummaryInfo;
   diff?: GitDiffInfo;
   requestDiff?: GitRequestDiffInfo;
@@ -13623,6 +13629,8 @@ export interface SetProjectRequest {
 export interface GitActionRequest {
   action: GitAction["kind"];
   requestUrl?: string;
+  /** For summary: the paired status read's `statusCollection` (#5222). */
+  reuseStatusCollection?: string;
   /** For diff. */
   scope?: GitDiffScope;
   /** For commit. */

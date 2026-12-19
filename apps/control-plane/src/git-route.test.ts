@@ -12,6 +12,16 @@ test("parseGitAction: status", () => {
   assert.deepEqual(parseGitAction({ action: "status" }), { action: { kind: "status" } });
 });
 
+test("parseGitAction: a summary forwards only a well-formed status collection token (#5222)", () => {
+  assert.deepEqual(parseGitAction({ action: "summary" }), { action: { kind: "summary" } });
+  assert.deepEqual(parseGitAction({ action: "summary", reuseStatusCollection: "0f3a9c_b-1" }),
+    { action: { kind: "summary", reuseStatusCollection: "0f3a9c_b-1" } });
+  for (const reuseStatusCollection of ["", "x".repeat(65), "../etc", 7]) {
+    assert.deepEqual(parseGitAction({ action: "summary", reuseStatusCollection } as unknown as GitActionRequest),
+      { action: { kind: "summary" } }, "anything else just collects afresh");
+  }
+});
+
 test("request diff is a capability-gated isolated read, including during a running turn", () => {
   const action = { kind: "request_diff", requestUrl: "https://github.com/owner/repo/pull/1" } as const;
   assert.deepEqual(parseGitAction({ action: "request_diff", requestUrl: action.requestUrl }), { action });

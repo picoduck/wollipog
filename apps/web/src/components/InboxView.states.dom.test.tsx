@@ -294,17 +294,23 @@ test("with zero sessions the page shows one first-run state, and the header no N
   assert.ok(domWindow.document.querySelector('[role="dialog"]'), "New Project… opens Create Project");
   // Its code loads on demand (#5222): the loaded form replaces the loading dialog, and dismissing it
   // returns focus to the opener.
-  let cancel: HTMLButtonElement | undefined;
-  for (let attempt = 0; attempt < 100 && !cancel; attempt++) {
-    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 10)); });
-    cancel = [...container.ownerDocument.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')]
-      .find((button) => button.textContent?.trim() === "Cancel");
-  }
+  // Polled with real time: a loaded machine can take seconds to import the dialog's chunk.
+  const until = async (ready: () => boolean) => {
+    for (let waited = 0; waited < 15_000 && !ready(); waited += 20) {
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 20)); });
+    }
+  };
+  const cancelButton = () => [...container.ownerDocument.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')]
+    .find((button) => button.textContent?.trim() === "Cancel");
+  await until(() => cancelButton() !== undefined);
+  const cancel = cancelButton();
   assert.ok(cancel, "the New Project form loads");
   assert.ok(domWindow.document.querySelector('[role="dialog"] input'), "with its fields");
-  await act(async () => { cancel!.click(); });
+  await act(async () => { cancel.click(); });
   assertNoDomNode(domWindow.document.querySelector('[role="dialog"]'), "Cancel closes it");
-  assert.equal(domWindow.document.activeElement, newProject, "focus returns to New Project…");
+  await until(() => domWindow.document.activeElement === (newProject as unknown));
+  // Identity only: a failed assert.equal on DOM nodes inspects the whole document.
+  assert.ok(domWindow.document.activeElement === (newProject as unknown), "focus returns to New Project…");
 });
 
 test("a Project with no sessions offers New Session Here in that Project", async () => {

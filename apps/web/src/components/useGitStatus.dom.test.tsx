@@ -852,16 +852,23 @@ test("busy status reads coalesce lifecycle and manual triggers into at most one 
 test("opening a session starts its summary only after its paired status read settles (#5222)", async () => {
   const log: string[] = [];
   const pending: Array<{ kind: "status" | "summary"; settle: (ok: boolean) => void }> = [];
+  // Each status reply names its runner collection; each summary records the one it asked to reuse.
+  let collections = 0;
+  const tokens: string[] = [];
+  const reuses: Array<string | undefined> = [];
   const client = {
     git: () => new Promise((resolve, reject) => {
       log.push("status start");
       pending.push({ kind: "status", settle: (ok) => {
         log.push("status end");
-        if (ok) resolve({ status: status("status") });
+        const statusCollection = `c${++collections}`;
+        if (ok) tokens.push(statusCollection);
+        if (ok) resolve({ status: status("status"), statusCollection });
         else reject(new ApiError("runner busy", 503));
       } });
     }),
-    gitSummary: () => new Promise((resolve) => {
+    gitSummary: (_id: string, reuseStatusCollection?: string) => new Promise((resolve) => {
+      reuses.push(reuseStatusCollection);
       log.push("summary start");
       pending.push({ kind: "summary", settle: () => { log.push("summary end"); resolve({ summary: summary("summary") }); } });
     }),
@@ -891,15 +898,18 @@ test("opening a session starts its summary only after its paired status read set
     assert.deepEqual(log, ["status start", "status end", "summary start"]);
     await settleNext("summary");
     assert.equal(state.summary.summary?.branch, "summary");
+    assert.deepEqual(reuses, [tokens[0]], "the opening's summary names its status read's collection");
 
-    // A reconnect on the open session still refreshes both reads at once.
+    // A reconnect on the open session still refreshes both reads at once, each collecting afresh.
     log.length = 0;
     await act(async () => render(1));
     assert.deepEqual(log, ["status start", "summary start"]);
     await settleNext("status");
     await settleNext("summary");
+    assert.equal(reuses.at(-1), undefined);
 
-    // Opening another session sequences again; a failed status read still lets the summary run.
+    // Opening another session sequences again; a failed status read still lets the summary run,
+    // with nothing to reuse.
     log.length = 0;
     await act(async () => render(1, "secondary"));
     assert.deepEqual(log, ["status start"]);
@@ -907,6 +917,7 @@ test("opening a session starts its summary only after its paired status read set
     assert.deepEqual(log, ["status start", "status end", "summary start"]);
     await settleNext("summary");
     assert.equal(state.summary.settled, true);
+    assert.equal(reuses.at(-1), undefined);
 
     // Leaving a session before its status read settles drops its waiting summary: the next
     // session's own pair is all that runs.
@@ -945,6 +956,8 @@ test("opening a session starts its summary only after its paired status read set
     assert.deepEqual(log.slice(3), ["summary end", "status start"]);
     await settleNext("status");
     assert.deepEqual(log.slice(3), ["summary end", "status start", "status end", "summary start"]);
+    assert.deepEqual(reuses.slice(-2), [tokens.at(-2), tokens.at(-1)],
+      "each summary names the status read it followed");
     await settleNext("summary");
     assert.equal(pending.length, 0);
     let overlap = 0;
