@@ -54,9 +54,18 @@ function fixture(t: TestContext) {
   let now = 1_000_000;
   setStatusCollectionClockForTests(() => now);
   const porcelainReads: string[] = [];
+  // When set, an index reset is applied and then held open until the gate opens.
+  let resetGate: { written: () => void; open: Promise<void> } | undefined;
   setGitRunnerForTests(async (cwd, args) => {
     if (args.includes("status") && args.some((arg) => arg.startsWith("--porcelain"))) porcelainReads.push(cwd);
-    return execFileSync("git", args, { cwd, encoding: "utf8" });
+    const out = execFileSync("git", args, { cwd, encoding: "utf8" });
+    if (resetGate && args.includes("reset")) {
+      const gate = resetGate;
+      resetGate = undefined;
+      gate.written();
+      await gate.open;
+    }
+    return out;
   });
   t.after(() => {
     setGitRunnerForTests();
@@ -68,6 +77,14 @@ function fixture(t: TestContext) {
     repo,
     porcelainReads,
     advance: (ms: number) => { now += ms; },
+    /** Hold the next index reset open after Git has applied it. */
+    holdNextReset: () => {
+      let written!: () => void;
+      let open!: () => void;
+      const applied = new Promise<void>((resolve) => { written = resolve; });
+      resetGate = { written, open: new Promise<void>((resolve) => { open = resolve; }) };
+      return { applied, release: () => open() };
+    },
     status: async () => {
       const data = await runGitAction(repo, { kind: "status" }, READ);
       assert.equal(typeof data.statusCollection, "string");
@@ -108,7 +125,7 @@ test("a collection answers one summary, only when recent, and a refusal reads cu
   f.advance(STATUS_COLLECTION_REUSE_MS + 1);
   const late = await f.summary(second.collection);
   assert.equal(f.porcelainReads.length, 4, "an expired collection is collected again");
-  assert.equal(late.changedPathCount, 2, "and the summary sees the file added since");
+  assert.equal(late.untrackedCount, 1, "and the summary sees the file added since");
 
   await f.summary("unknown-token");
   assert.equal(f.porcelainReads.length, 5, "an unknown token collects as before");
@@ -127,6 +144,46 @@ test("a Git change the runner makes ends reuse of every earlier collection (#522
   assert.equal(f.porcelainReads.length, before + 1, "the summary collected afresh");
   assert.equal(after.stagedCount, 0, "and reports the reset index");
   assert.equal(after.hasChanges, true);
+});
+
+test("no collection is reused or kept while a Git change the runner makes is still running (#5222)", { skip: !GIT }, async (t) => {
+  const f = fixture(t);
+  git(f.repo, ["add", "a.txt"]);
+  // A status collected before the change starts, then a summary that arrives after Git applied the
+  // change but while the runner still awaits the rest of it.
+  const { collection } = await f.status();
+  assert.equal((await f.summary()).stagedCount, 1);
+  const held = f.holdNextReset();
+  const reset = resetWorktreeIndex(f.repo);
+  await held.applied;
+  let reads = f.porcelainReads.length;
+  const during = await f.summary(collection);
+  assert.equal(f.porcelainReads.length, reads + 1, "the summary collected afresh");
+  assert.equal(during.stagedCount, 0, "and reports the reset index");
+  held.release();
+  await reset;
+
+  // A status collected inside the change is not kept, during the change or after it.
+  git(f.repo, ["add", "a.txt"]);
+  const heldAgain = f.holdNextReset();
+  const secondReset = resetWorktreeIndex(f.repo);
+  await heldAgain.applied;
+  const inside = await f.status();
+  reads = f.porcelainReads.length;
+  assert.equal((await f.summary(inside.collection)).stagedCount, 0);
+  assert.equal(f.porcelainReads.length, reads + 1, "a collection taken inside a change answers no summary");
+  const insideLater = await f.status();
+  heldAgain.release();
+  await secondReset;
+  reads = f.porcelainReads.length;
+  await f.summary(insideLater.collection);
+  assert.equal(f.porcelainReads.length, reads + 1, "nor one after the change ends");
+
+  // Once the runner is quiet again, pairing resumes.
+  const quiet = await f.status();
+  reads = f.porcelainReads.length;
+  await f.summary(quiet.collection);
+  assert.equal(f.porcelainReads.length, reads, "a collection taken with no change running is reused");
 });
 
 test("a collection answers only its own worktree and execution context (#5222)", { skip: !GIT }, async (t) => {

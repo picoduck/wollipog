@@ -65,8 +65,9 @@ export interface GitStatus {
   /** Settles when no status read is in flight or waiting to start. A session's first summary waits
    * on it, so opening a session never runs the same local repository read twice on the runner at
    * once (#5222). It resolves, once, to the runner's token for the settled read's local collection,
-   * which that summary passes on so the runner reuses the collection instead of repeating it. */
-  whenSettled?: () => Promise<string | undefined>;
+   * which that summary passes on so the runner reuses the collection instead of repeating it. A
+   * waiter whose `stillWanted` reports false when the read settles leaves the token to the next. */
+  whenSettled?: (stillWanted?: () => boolean) => Promise<string | undefined>;
 }
 
 export interface GitSummary {
@@ -402,7 +403,8 @@ export function useGitStatus(
   }, [resetPollWindow, sessionId]);
 
   const whenSettled = useCallback(
-    () => (deferredStatusRef.current ?? inFlightRef.current ?? Promise.resolve()).then(() => {
+    (stillWanted?: () => boolean) => (deferredStatusRef.current ?? inFlightRef.current ?? Promise.resolve()).then(() => {
+      if (stillWanted && !stillWanted()) return undefined;
       const kept = collectionRef.current;
       collectionRef.current = null;
       return kept?.sessionId === activeSessionRef.current ? kept.collection : undefined;
@@ -438,7 +440,7 @@ export function useGitSummary(
   mutationRevision = 0,
   reconnectRevision = 0,
   /** The paired status reader's settlement; a session's first summary starts after it. */
-  afterStatus?: () => Promise<string | undefined>,
+  afterStatus?: (stillWanted?: () => boolean) => Promise<string | undefined>,
 ): GitSummary {
   const api = useApi();
   const afterStatusRef = useRef(afterStatus);
@@ -610,16 +612,19 @@ export function useGitSummary(
     // runner that still holds it reuses it and the forge lookup is the only work the summary adds
     // (#5222). Refreshing settled facts at later boundaries keeps both reads concurrent. A newer
     // boundary's summary, or a change of session, worktree or availability, drops a waiting one.
-    const statusRead = background ? undefined : afterStatusRef.current?.();
+    // A superseded waiter must not consume the collection token its replacement needs.
+    const stillWanted = () => {
+      const latest = lifecycleRef.current;
+      return mountedRef.current && issuedSummaryRef.current === issued && Boolean(latest?.enabled) &&
+        latest?.sessionId === sessionId && latest?.worktreePath === worktreePath;
+    };
+    const statusRead = background ? undefined : afterStatusRef.current?.(stillWanted);
     if (!statusRead) {
       void requestSummary(background);
       return;
     }
     void statusRead.catch(() => undefined).then((collection) => {
-      const latest = lifecycleRef.current;
-      if (!mountedRef.current || issuedSummaryRef.current !== issued || !latest?.enabled ||
-          latest.sessionId !== sessionId || latest.worktreePath !== worktreePath) return;
-      void requestSummary(background, collection);
+      if (stillWanted()) void requestSummary(background, collection);
     });
   }, [enabled, reconnectRevision, requestSummary, sessionId, turnActive, worktreePath]);
 

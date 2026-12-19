@@ -940,6 +940,9 @@ test("opening a session starts its summary only after its paired status read set
     assert.ok(!log.includes("summary start"), "no summary while the opening's status reads are in flight");
     while (pending.some((entry) => entry.kind === "status")) await settleNext("status");
     assert.equal(log.filter((entry) => entry === "summary start").length, 1);
+    assert.equal(log.filter((entry) => entry === "status end").length, 2, "the snapshot queued a trailing status read");
+    assert.equal(reuses.at(-1), tokens.at(-1),
+      "the surviving summary names the trailing status read's collection, not one its superseded waiter took");
     await settleNext("summary");
     assert.equal(pending.length, 0);
 

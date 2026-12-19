@@ -847,12 +847,7 @@ export async function deleteTurnRefs(cwd: string, sessionId: string, ownerHash?:
  * re-derives from the worktree on open.
  */
 export async function restoreWorktreeToTree(cwd: string, tree: string): Promise<void> {
-  noteGitMutation();
-  try {
-    await restoreWorktreeToTreeStep(cwd, tree);
-  } finally {
-    noteGitMutation();
-  }
+  await withGitMutation(() => restoreWorktreeToTreeStep(cwd, tree));
 }
 
 async function restoreWorktreeToTreeStep(cwd: string, tree: string): Promise<void> {
@@ -1494,8 +1489,9 @@ export async function gitStatus(cwd: string): Promise<GitStatusInfo> {
  * (#5222). A status read keeps its collection briefly under a one-use token; the summary that pairs
  * with it names the token and reuses that exact snapshot, so only the forge lookup is new work.
  * A token answers only the same worktree in the same execution context, only within
- * `STATUS_COLLECTION_REUSE_MS` of the collection's start, and only while no Git change made by
- * this runner (an action or a checkpoint restore) began since that start. Anything else, an
+ * `STATUS_COLLECTION_REUSE_MS` of the collection's start, only when no Git change made by this
+ * runner (an action, an index reset or a checkpoint restore) was running during the collection,
+ * and only while none is running or began since that start. Anything else, an
  * unknown token included, collects afresh, exactly as a summary always did.
  */
 export const STATUS_COLLECTION_REUSE_MS = 3_000;
@@ -1523,9 +1519,22 @@ export function clearStatusCollectionsForTests(): void {
   keptStatusCollections.clear();
 }
 
-/** Every Git change this runner makes ends the reuse of each collection taken before it. */
-function noteGitMutation(): void {
+let activeGitMutations = 0;
+
+/**
+ * Every Git change this runner makes ends the reuse of each collection taken before it, and no
+ * collection is reused or kept while one runs: reads bypass the mutation queue, so a status and
+ * its summary can both land inside a change that rewrites the repository between them.
+ */
+async function withGitMutation<T>(change: () => Promise<T>): Promise<T> {
   gitMutationGeneration += 1;
+  activeGitMutations += 1;
+  try {
+    return await change();
+  } finally {
+    activeGitMutations -= 1;
+    gitMutationGeneration += 1;
+  }
 }
 
 function statusCollectionContext(): string {
@@ -1536,6 +1545,7 @@ function statusCollectionContext(): string {
 export async function gitStatusRead(cwd: string): Promise<{ status: GitStatusInfo; collection: string }> {
   const startedAt = statusCollectionClock();
   const generation = gitMutationGeneration;
+  const quietAtStart = activeGitMutations === 0;
   const collected = await collectGitStatus(cwd);
   const now = statusCollectionClock();
   for (const [id, kept] of keptStatusCollections) {
@@ -1543,11 +1553,15 @@ export async function gitStatusRead(cwd: string): Promise<{ status: GitStatusInf
       keptStatusCollections.delete(id);
     }
   }
-  while (keptStatusCollections.size >= STATUS_COLLECTION_LIMIT) {
-    keptStatusCollections.delete(keptStatusCollections.keys().next().value!);
-  }
   const collection = randomUUID().replaceAll("-", "");
-  keptStatusCollections.set(collection, { cwd, context: statusCollectionContext(), startedAt, generation, collected });
+  // A collection that overlapped a change is never kept; its token then names nothing, and the
+  // paired summary collects afresh.
+  if (quietAtStart && activeGitMutations === 0 && generation === gitMutationGeneration) {
+    while (keptStatusCollections.size >= STATUS_COLLECTION_LIMIT) {
+      keptStatusCollections.delete(keptStatusCollections.keys().next().value!);
+    }
+    keptStatusCollections.set(collection, { cwd, context: statusCollectionContext(), startedAt, generation, collected });
+  }
   return { status: collected.status, collection };
 }
 
@@ -1555,7 +1569,7 @@ function takeStatusCollection(collection: string, cwd: string): CollectedGitStat
   const kept = keptStatusCollections.get(collection);
   keptStatusCollections.delete(collection);
   if (!kept || kept.cwd !== cwd || kept.context !== statusCollectionContext() ||
-      kept.generation !== gitMutationGeneration ||
+      activeGitMutations > 0 || kept.generation !== gitMutationGeneration ||
       statusCollectionClock() - kept.startedAt > STATUS_COLLECTION_REUSE_MS) return undefined;
   return kept.collected;
 }
@@ -3183,12 +3197,7 @@ export async function discardFile(
 /** Best-effort mixed reset (index -> HEAD, worktree untouched). Used once per pre-existing
  * session to clear the fully-staged index residue old builds left behind after every turn. */
 export async function resetWorktreeIndex(cwd: string): Promise<void> {
-  noteGitMutation();
-  try {
-    await gitSoft(cwd, ["reset", "-q"]);
-  } finally {
-    noteGitMutation();
-  }
+  await withGitMutation(() => gitSoft(cwd, ["reset", "-q"]));
 }
 
 /**
@@ -3362,12 +3371,7 @@ export function resolveGitActionExecution(
 export async function runGitAction(cwd: string, action: GitAction, ctx: GitActionContext): Promise<GitActionData> {
   if (GIT_READ_ACTIONS.has(action.kind)) return await runGitActionStep(cwd, action, ctx);
   // A change ends the reuse of every status collection taken before it or while it runs.
-  noteGitMutation();
-  try {
-    return await runGitActionStep(cwd, action, ctx);
-  } finally {
-    noteGitMutation();
-  }
+  return await withGitMutation(() => runGitActionStep(cwd, action, ctx));
 }
 
 /** Actions that only read the repository; any other may change what a status read reports. */
