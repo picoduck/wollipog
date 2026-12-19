@@ -11,6 +11,7 @@ import React, {
 } from "react";
 import type { GovernancePolicy, PendingApproval, PermissionOption, SessionView } from "@wollipog/protocol";
 import { CAMPAIGN_HANDOFF_TITLE, isCampaignHandoffQuestion, isChildQuestionSnapshot, isOwnerQuestionSnapshot, ownerResourceKeepReason, ownerResourceLabel, ownerResourceNoun } from "@wollipog/protocol";
+import { useDecisionResponse } from "../useDecisionResponse.js";
 import { useApi } from "../../api-context.js";
 import type { ApiClient } from "../../api.js";
 import { titleCaseLabel } from "../../format.js";
@@ -123,6 +124,7 @@ export function RequestCard({
   readOnlyNotice: suppliedReadOnlyNotice,
   accountUnknown = false,
 }: RequestCardProps) {
+  const reportDecision = useDecisionResponse();
   const api = useApi();
   const runner = useOptionalStoreSelector((state) => state.runners.get(session.runnerId));
   // A person the server refuses a decision (a Viewer) reads the request with every option disabled
@@ -200,7 +202,7 @@ export function RequestCard({
     if (!release) return;
     let failure: string | undefined;
     try {
-      const updated = await send();
+      const updated = reportDecision(await send());
       onSessionUpdate?.(updated);
     } catch (cause) {
       failure = (cause as Error).message;

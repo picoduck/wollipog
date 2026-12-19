@@ -84,6 +84,7 @@ import type { NewSessionPreset } from "./NewSessionDialog.js";
 import { BoardIcon, ListIcon, PanelBottomIcon, PanelRightIcon } from "./Icons.js";
 import { PageHeader } from "./PageHeader.js";
 import { useMarkResultReviewed } from "../useMarkResultReviewed.js";
+import { useDecisionResponse } from "./useDecisionResponse.js";
 import { shortcutDisplay } from "../shortcuts.js";
 import { sessionDisplayTitle } from "../session-title.js";
 import { Board } from "./Board.js";
@@ -349,6 +350,7 @@ export function InboxView({
   onShortcutNewSessionPresetChange,
   onOpenShortcuts,
 }: InboxViewProps) {
+  const reportDecision = useDecisionResponse();
   const api = useApi();
   const { confirm, showToast, showUndo } = useFeedback();
   const markResultReviewed = useMarkResultReviewed();
@@ -1754,7 +1756,7 @@ export function InboxView({
           requestId: approval.requestId,
           ...(approval.occurrenceId ? { occurrenceId: approval.occurrenceId } : {}),
           answers: {}, action: "dismiss",
-        });
+        }).then(reportDecision);
         loadSession(updated);
         return;
       }
@@ -1763,12 +1765,12 @@ export function InboxView({
         showToast(`No safe one-key ${intent === "approve" ? "approval" : "denial"} is available for this request.`);
         return;
       }
-      const updated = await api.approve(targetSession.id, { requestId: approval.requestId, optionId: option.optionId });
+      const updated = await api.approve(targetSession.id, { requestId: approval.requestId, optionId: option.optionId }).then(reportDecision);
       loadSession(updated);
     } finally {
       endBusy(targetSession.id);
     }
-  }, [api, beginBusy, endBusy, loadSession, beginSessionDetailLoad, openRequest, showToast, storeState]);
+  }, [api, beginBusy, endBusy, loadSession, beginSessionDetailLoad, openRequest, reportDecision, showToast, storeState]);
 
   const hopExpanded = useCallback((direction: "next" | "previous") => {
     if (!expandedSessionId) return;
