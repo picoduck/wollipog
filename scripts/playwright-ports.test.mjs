@@ -62,6 +62,10 @@ for (const [file, server, page] of [
       assert.match(config.command, new RegExp(` --host 127\\.0\\.0\\.1 --port ${port} --strictPort$`, "u"));
       assert.equal(config.command.match(/--port \d+/gu).length, 1);
       assert.equal(config.reuseExistingServer, false);
+      if (server === "production") {
+        assert.match(config.command, /^node scripts\/playwright-production-server\.mjs /u);
+        assert.equal(config.stderr, "pipe");
+      }
     }
   });
 }
