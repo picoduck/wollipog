@@ -21366,6 +21366,10 @@ export class ControlPlaneDb {
          launch_type=CASE WHEN managed_background_jobs.launch_type='unknown'
                           THEN excluded.launch_type ELSE managed_background_jobs.launch_type END,
          registered_at=MIN(managed_background_jobs.registered_at, excluded.registered_at),
+         -- Both ids can be listed independently before the runner ties them together.
+         -- Only merge receipts on that link. A NULL legacy receipt keeps the fallback.
+         registration_received_at=CASE WHEN ? THEN MIN(managed_background_jobs.registration_received_at, excluded.registration_received_at)
+                                       ELSE managed_background_jobs.registration_received_at END,
          terminal_status=COALESCE(managed_background_jobs.terminal_status, excluded.terminal_status),
          -- Adopt a receipt only on the first terminal observation, even on legacy rows.
          terminal_received_at=CASE WHEN managed_background_jobs.terminal_observed_at IS NULL
@@ -21460,11 +21464,10 @@ export class ControlPlaneDb {
       // same id is a new job: a task id repeated after a Restart moved the carried record aside
       // (#1779), or one repeating a pruned job's id. None of the earlier job's facts describe it.
       replacedJob.run(sessionId, job.id, job.registeredAt);
-      let registrationReceivedAt: number | null = now;
+      let launch: { registration_received_at: number | null } | undefined;
       if (validOptionalBackgroundIdentity(job.replacesJobId) && job.replacesJobId &&
           job.replacesJobId !== job.id && !listedIds.has(job.replacesJobId)) {
-        const launch = supersededJob.get(sessionId, job.replacesJobId) as { registration_received_at: number | null } | undefined;
-        if (launch) registrationReceivedAt = launch.registration_received_at;
+        launch = supersededJob.get(sessionId, job.replacesJobId) as typeof launch;
       }
       upsertJob.run(
         sessionId,
@@ -21475,7 +21478,7 @@ export class ControlPlaneDb {
         placement.project_location_id,
         job.launchType,
         job.registeredAt,
-        registrationReceivedAt,
+        launch ? launch.registration_received_at : now,
         job.terminalStatus ?? null,
         job.terminalObservedAt == null ? null : now,
         job.terminalObservedAt ?? null,
@@ -21492,6 +21495,7 @@ export class ControlPlaneDb {
         endedBy?.actor.kind === "orchestrator" ? endedBy.actor.sessionId : null,
         endedBy?.reason ?? null,
         endedBy?.endedAt ?? null,
+        launch ? 1 : 0,
       );
       if (job.continuationId && validBackgroundIdentity(job.continuationId)) {
         upsertDelivery.run(

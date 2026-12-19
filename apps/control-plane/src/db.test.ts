@@ -5647,6 +5647,24 @@ test("a held-back result is not blocked while its parent turn runs, and is Resul
   }
 });
 
+test("linking a previously listed provider task to its launch preserves the earlier receipt (#3138)", () => {
+  const db = withRunner();
+  try {
+    const launch = { id: "tool:launch", parentTurnId: "turn", runnerId: "runner-1", workspaceId: null,
+      launchType: "agent" as const, registeredAt: 1_000 };
+    const provider = { ...launch, id: "provider", registeredAt: 1_010 };
+    const base = snapshot({ driver: "claude_code", backgroundWorkState: "running" });
+    db.createSessionFromSnapshot({ ...base, backgroundJobs: [launch] }, "runner-1", 2_000);
+    db.updateSessionFromSnapshot(base.id, { ...base, backgroundJobs: [launch, provider] }, 2_100);
+    const linked = { ...base, backgroundJobs: [{ ...provider, replacesJobId: launch.id }] };
+    db.updateSessionFromSnapshot(base.id, linked, 2_200);
+    db.updateSessionFromSnapshot(base.id, linked, 2_300);
+    const cutoff = 2_000 + BACKGROUND_JOB_STALL_MS;
+    assert.deepEqual(db.listManagedBackgroundJobs(base.id, cutoff).map(job =>
+      [job.id, job.registeredAt, job.stalledSince]), [["provider", provider.registeredAt, cutoff]]);
+  } finally { db.close(); }
+});
+
 test("a provider task id that supersedes its launch's provisional record leaves one job row (#3073)", () => {
   const db = ControlPlaneDb.open(":memory:");
   try {
