@@ -17,9 +17,11 @@ import {
   clearGhPrCacheForTests,
   clearStatusCollectionsForTests,
   gitSummary,
+  parseWslGitDirIdentity,
   resetWorktreeIndex,
   restoreWorktreeToTree,
   runGitAction,
+  setGitDirIdentityReaderForTests,
   setGitRunnerForTests,
   setStatusCollectionClockForTests,
   STATUS_COLLECTION_REUSE_MS,
@@ -384,6 +386,30 @@ test("another repository's worktree put at the same path does not reuse the firs
   assert.deepEqual(paired, await f.summary(undefined, checkout));
 });
 
+test("another checkout renamed into the same path, with the same Git directory path, collects afresh (#5222)", { skip: !GIT }, async (t) => {
+  // Round 11's case: both checkouts resolve to <path>/.git while each occupies the path.
+  const f = fixture(t);
+  const parent = mkdtempSync(join(tmpdir(), "wollipog-status-collection-swapped-"));
+  t.after(() => rmSync(parent, { recursive: true, force: true }));
+  const checkout = join(parent, "checkout");
+  const replacement = join(parent, "replacement");
+  renameSync(committedRepo("wollipog-status-collection-first-"), checkout);
+  renameSync(committedRepo("wollipog-status-collection-second-"), replacement);
+  git(checkout, ["switch", "-q", "-c", "from-first"]);
+  git(replacement, ["switch", "-q", "-c", "from-second"]);
+  const { status, collection } = await f.status(checkout);
+  assert.equal(status.branch, "from-first");
+  const gitDir = git(checkout, ["rev-parse", "--absolute-git-dir"]).trim();
+  renameSync(checkout, join(parent, "first-moved"));
+  renameSync(replacement, checkout);
+  assert.equal(git(checkout, ["rev-parse", "--absolute-git-dir"]).trim(), gitDir, "the Git directory path is unchanged");
+  const reads = f.readsIn(checkout);
+  const paired = await f.summary(collection, checkout);
+  assert.equal(f.readsIn(checkout), reads + 1, "the summary collected afresh");
+  assert.equal(paired.branch, "from-second", "and reports the checkout now at that path");
+  assert.deepEqual(paired, await f.summary(undefined, checkout));
+});
+
 test("a checkout whose Git directory moved, with no runner write, collects afresh (#5222)", { skip: !GIT }, async (t) => {
   const f = fixture(t);
   const movedParent = mkdtempSync(join(tmpdir(), "wollipog-status-collection-moved-"));
@@ -445,10 +471,69 @@ test("a collection answers only its own worktree and execution context (#5222)",
   assert.equal(elsewhere.summary!.hasChanges, false, "another worktree reports its own facts");
   assert.equal(f.porcelainReads.at(-1), other);
 
+  // The same Git directory identity in both contexts, so only the execution context tells them apart.
+  setGitDirIdentityReaderForTests(async () => "1:2:3");
+  t.after(() => setGitDirIdentityReaderForTests());
   const wsl = await withGitExecutionContext({ kind: "wsl", distro: "Ubuntu" }, () => f.status());
   const reads = f.porcelainReads.length;
   await f.summary(wsl.collection);
   assert.equal(f.porcelainReads.length, reads + 1, "a collection from another execution context is not reused");
+  const native = await f.status();
+  const before = f.porcelainReads.length;
+  await f.summary(native.collection);
+  assert.equal(f.porcelainReads.length, before, "while one from the same context still is");
+});
+
+test("an unreadable or unusable checkout identity means a fresh collection, never a failed status (#5222)", { skip: !GIT }, async (t) => {
+  const f = fixture(t);
+  t.after(() => setGitDirIdentityReaderForTests());
+  for (const reader of [async () => "", async () => { throw new Error("stat failed"); }]) {
+    setGitDirIdentityReaderForTests(reader);
+    const { status, collection } = await f.status();
+    assert.equal(status.hasChanges, true, "the status read still answers");
+    const reads = f.readsIn(f.repo);
+    const summary = await f.summary(collection);
+    assert.equal(f.readsIn(f.repo), reads + 1, "the summary collected afresh");
+    assert.deepEqual(summary, await f.summary());
+  }
+  // Each read of an identity that differs between reads also refuses.
+  let calls = 0;
+  setGitDirIdentityReaderForTests(async () => String(calls++));
+  const { collection } = await f.status();
+  const reads = f.readsIn(f.repo);
+  await f.summary(collection);
+  assert.equal(f.readsIn(f.repo), reads + 1, "a changed identity collected afresh");
+});
+
+test("a checkout path with surrounding spaces keeps its identity and pairs (#5222)", { skip: !GIT }, async (t) => {
+  const f = fixture(t);
+  const parent = mkdtempSync(join(tmpdir(), "wollipog-status-collection-spaced-"));
+  t.after(() => rmSync(parent, { recursive: true, force: true }));
+  const checkout = join(parent, " spaced checkout ");
+  renameSync(committedRepo("wollipog-status-collection-spaced-repo-"), checkout);
+  // Its Git directory ends in a space too, so trimming the path would read another directory.
+  git(checkout, ["init", "-q", "--separate-git-dir", join(parent, " git dir ")]);
+  assert.ok(git(checkout, ["rev-parse", "--absolute-git-dir"]).endsWith(" \n"));
+  const { collection } = await f.status(checkout);
+  const reads = f.readsIn(checkout);
+  const paired = await f.summary(collection, checkout);
+  assert.equal(f.readsIn(checkout), reads, "the paired summary reused the collection");
+  assert.deepEqual(paired, await f.summary(undefined, checkout));
+});
+
+test("WSL Git directory identities are read exactly or not at all (#5222)", () => {
+  assert.equal(parseWslGitDirIdentity("directory|2080|131074|1797616496.083524087\n"), "2080:131074:1797616496.083524087");
+  assert.equal(parseWslGitDirIdentity("directory|2080|131074|-\n"), "2080:131074:-", "no birth time kept");
+  assert.equal(parseWslGitDirIdentity("directory|2080|131074|0\r\n"), "2080:131074:0", "birth time unknown");
+  for (const unusable of [
+    "directory|2080|131074|1797616496\n",
+    "regular file|2080|131074|1797616496.083524087\n",
+    "symbolic link|2080|131074|1797616496.083524087\n",
+    "directory|2080||1797616496.083524087\n",
+    "directory|2080|131074|1797616496.083524087\ndirectory|1|2|-\n",
+    "stat: cannot statx: No such file or directory\n",
+    "",
+  ]) assert.equal(parseWslGitDirIdentity(unusable), "", JSON.stringify(unusable));
 });
 
 test("a status reply always carries a fresh collection token, and gitSummary without one collects (#5222)", { skip: !GIT }, async (t) => {
