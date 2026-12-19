@@ -970,6 +970,7 @@ const DOCK_SCENARIOS: Record<string, { title: string; requests: () => PendingApp
   "review-extension": { title: "Post-Upvote Fix", requests: () => [workflowRequest()] },
   workflow: { title: "Campaign Merge", requests: () => [
     workflowRequest(),
+    ...(query.has("nextDecision") ? [{ ...workflowRequest(), requestId: "second", occurrenceId: "second" }] : []),
     ...Array.from({ length: query.has("stress") ? 8 : 0 }, (_, i) => ({
       ...permissionRequest(), requestId: `pending-${i}`, title: `Review pending command ${i + 1} before resuming the remaining campaign sessions`,
     })),

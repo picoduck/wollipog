@@ -577,7 +577,14 @@ function useToastClearance(active: boolean) {
         if (box.width === 0 || box.height === 0 || element.closest("[inert]")) continue;
         if (element.classList.contains("modal-foot") && box.top < bottom / 2) continue;
         if (column && (box.right <= column.left || box.left >= column.right)) continue;
-        stackTop = Math.min(stackTop, box.top);
+        // An expanded request fills the reading column. Clear its action row, since
+        // clearing the entire card would leave only the app bar for the notification.
+        if (element.classList.contains("request-dock") && box.top < bottom / 2) {
+          const foot = element.querySelector(".request-card-foot")?.getBoundingClientRect();
+          if (foot && foot.top >= bottom / 2) stackTop = Math.min(stackTop, foot.top);
+        } else {
+          stackTop = Math.min(stackTop, box.top);
+        }
       }
       root.style.setProperty("--toast-clear", `${Math.ceil(bottom - stackTop)}px`);
       if (region) root.style.setProperty("--toast-stack-height", `${region.offsetHeight}px`);
