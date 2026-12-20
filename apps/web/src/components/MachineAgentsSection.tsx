@@ -23,6 +23,7 @@ import { agentInstallHints, harnessUpdateGuidance } from "../runners.js";
 import { statusMeta } from "../status-meta.js";
 import { providerReadinessSentence, providerReadinessLabel } from "../provider-readiness.js";
 import { BusyButton } from "./ui/BusyButton.js";
+import { InfoPopover } from "./InfoPopover.js";
 import { AgentIcon } from "./AgentIcon.js";
 import { antigravitySetupVisible } from "../antigravity-setup.js";
 import { AntigravitySetupRow } from "./AntigravitySetup.js";
@@ -38,6 +39,7 @@ import { State } from "./State.js";
 import { StatusBadge } from "./StatusBadge.js";
 
 const SKELETON_ROWS = 3;
+const WINDOWS_LAUNCH_WARNING = "This Windows launch may resolve to a batch wrapper or use an executable with legacy PowerShell argument passing, which can change quotes or expand percent signs, so there is no command to copy.";
 
 function AgentBadge({ status, label }: { status: AgentStatus; label?: string }) {
   return <StatusBadge meta={{ ...statusMeta("agent", status), ...(label ? { label } : {}) }} inline={status === "ready"} className="machine-agent-status" />;
@@ -125,10 +127,7 @@ function AgentDetailsDialog({ agent, name, machineName, runner, online, returnFo
     : !registrySupported ? runnerCapabilityRequirement(runner.protocolVersion, "acpRegistryApproval", "registry approval")
       : null;
   const transport = registry?.transport ?? agent.acpTransport;
-  // How to update this exact copy, or clear a failed check (#3523). A notice that already quotes it
-  // (a Codex that is missing or too old) keeps it, so it is said once.
   const updateGuidance = agent.update ? harnessUpdateGuidance(agent, os) : undefined;
-  const updateGuidanceShown = updateGuidance && !notice?.text.includes(updateGuidance) ? updateGuidance : undefined;
   const launchTitleId = useId();
 
   // Both confirmations wait on the request, so a failure stays in view (§7.4).
@@ -206,10 +205,16 @@ function AgentDetailsDialog({ agent, name, machineName, runner, online, returnFo
         {agent.update && (
           <div>
             <dt>Updates</dt>
-            {/* Under the label, so on a machine that is not online it reads as last reported too. */}
-            <dd>{updateGuidanceShown
-              ? <><div>{harnessUpdateLabel(agent.update, online)}</div><div className="machine-agent-update-guidance">{updateGuidanceShown}</div></>
-              : harnessUpdateLabel(agent.update, online)}</dd>
+            <dd>
+              <span className="connection-fact">
+                <span>{harnessUpdateLabel(agent.update, online)}{update && online ? ` · v${release}` : ""}</span>
+                {updateGuidance && (
+                  <InfoPopover tool="Harness Updates" size="sm" inline hoverText={updateGuidance}>
+                    <p className="machine-agent-update-guidance">{updateGuidance}</p>
+                  </InfoPopover>
+                )}
+              </span>
+            </dd>
           </div>
         )}
         {registry && (
@@ -225,7 +230,12 @@ function AgentDetailsDialog({ agent, name, machineName, runner, online, returnFo
           <h3 id={launchTitleId} className="section-title">Launch Command</h3>
           {launch.referenceOnly ? (
             <>
-              <p className="section-note">This Windows launch may resolve to a batch wrapper or use an executable with legacy PowerShell argument passing, which can change quotes or expand percent signs, so there is no command to copy.</p>
+              <div className="connection-fact">
+                <span>Reference Only</span>
+                <InfoPopover tool="Windows Launch Restrictions" size="sm" inline hoverText={WINDOWS_LAUNCH_WARNING}>
+                  {WINDOWS_LAUNCH_WARNING}
+                </InfoPopover>
+              </div>
               <dl className="facts">
                 <div><dt>Executable</dt><dd><code>{agent.command}</code></dd></div>
                 <div><dt>Arguments</dt><dd>{agent.args.length > 0 ? <code>{JSON.stringify(agent.args)}</code> : "None"}</dd></div>

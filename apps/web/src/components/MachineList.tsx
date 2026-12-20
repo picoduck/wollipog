@@ -189,13 +189,13 @@ function HarnessNotice({ entry, onSelect }: { entry: MachineListEntry; onSelect:
   const signature = JSON.stringify([...releases].sort());
   if (!releases.size || dismissed === signature) return null;
   return (
-    <Notice tone="neutral" role="note" dismissLabel="Dismiss Harness Releases"
+    <Notice compact tone="neutral" role="note" dismissLabel="Dismiss Harness Releases"
       onDismiss={() => {
         setDismissed(signature);
         try { localStorage.setItem(key, signature); } catch { /* Session-only dismissal. */ }
       }}
-      actions={<button type="button" className="btn sm ghost" onClick={() => onSelect(entry.runnerId)}>View Machine</button>}>
-      {releases.size === 1 ? "New harness release" : "New harness releases"} · {releases.size} {releases.size === 1 ? "installation" : "installations"}
+      actions={<button type="button" className="btn sm ghost" onClick={() => onSelect(entry.runnerId)}>View</button>}>
+      {releases.size === 1 ? "New Harness Release" : `Harness Releases (${releases.size})`}
     </Notice>
   );
 }

@@ -103,6 +103,9 @@ export function agentNotice(
       }
       const command = installCommand(agent, os);
       const what = failure ?? `${name} isn't installed on this machine.`;
+      if (agent.update?.guidance && !command && agent.driver === "codex-app-server") {
+        return notice(what, selected ? { action: "choose_installation" } : {});
+      }
       const fix = command ? "Install it, then rediscover."
         : agent.driver === "codex-app-server" ? codexUpgradeGuidance(agent, os)
           : "Install it on this machine, or correct its launch command, then rediscover.";
@@ -121,6 +124,7 @@ export function agentNotice(
     }
     case "update_required": {
       const what = failure ?? `${name} is too old for Wollipog.`;
+      if (agent.update?.guidance) return notice(what);
       if (agent.driver === "codex-app-server") return notice(`${what} ${codexUpgradeGuidance(agent, os)}`);
       if (agent.driver === "claude-code") return notice(`${what} Update it, then rediscover.`, { command: "claude update" });
       if (agent.driver === "pi") return notice(`${what} Update it, then rediscover.`, { command: PI_INSTALL });
