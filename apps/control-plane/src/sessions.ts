@@ -13003,9 +13003,7 @@ export class SessionsService {
       if (root?.orchestratorPolicy?.control?.mode === "full_control" && controller) {
         if (!canAccess(sessionId) || !canAccess(controller.session.id) || !canAccess(root.id)) return fail("session not found", 404);
         if (isTerminal(requesting.status)) return fail("a terminal session cannot request a workflow decision", 409);
-        const existing = this.db.workflowDecisionByRequestId(sessionId, request.requestId);
-        if (existing) publisher = existing.authorityEvaluation?.publicationRoute;
-        else {
+        if (!this.db.workflowDecisionByRequestId(sessionId, request.requestId)) {
           const inspected = await this.inspectPublicationRoute(requesting, controller.session, snapshot);
           if (!inspected.ok || !inspected.data) return failAs(inspected);
           publisher = inspected.data;
@@ -16367,7 +16365,10 @@ export class SessionsService {
         return fail("requestId was already used for different workflow decision content", 409);
       }
     }
-    if (category === "follow_up_issue_publication" && normalized.data.category === category && internal?.publisher) {
+    // A retry reads the stored approval through the database's exact-content check below.
+    // The Location can go offline after approval. Only execution needs it again on a replay.
+    const newPublication = category === "follow_up_issue_publication" && !this.db.workflowDecisionByRequestId(sessionId, request.requestId);
+    if (newPublication && normalized.data.category === "follow_up_issue_publication" && internal?.publisher) {
       const excluded = this.excludedRepositoryRefusal(child, controller.session, normalized.data);
       if (excluded) return this.unavailablePublication(normalized.data, "publication_location_excluded", excluded);
       const route = this.publicationRoute(child, controller.session, normalized.data, true);
@@ -16406,8 +16407,7 @@ export class SessionsService {
       if (parentUnsupported) return parentUnsupported;
     }
     let retired: string[] = [];
-    if (category === "follow_up_issue_publication" && normalized.data.category === category &&
-        !this.db.workflowDecisionByRequestId(sessionId, request.requestId)) {
+    if (newPublication && normalized.data.category === "follow_up_issue_publication") {
       const guarded = this.personOwnedPublicationGuard(sessionId, request.resourceKey, normalized.data,
         internal?.trustedPublication && normalized.data.issueAdmission ? internal.requestedResourceKey ?? request.resourceKey : null);
       if ("refusal" in guarded) return guarded.refusal;

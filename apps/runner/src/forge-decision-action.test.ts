@@ -402,3 +402,14 @@ test("retirement observes only an open unqueued approved head and never writes (
   assert.equal((await observePullRequestRetirement(action, async () => failed("not authenticated", 4))).outcome, "refused");
   assert.equal((await observePullRequestRetirement(action, async () => ok("malformed"))).outcome, "refused");
 });
+
+test("legacy observation keeps the first valid issue while a bound publisher needs a unique match (#5353)", async () => {
+  const action = { kind: "issue_publication_observe" as const, repository: "picoduck/wollipog", title: "Exact Title", body: "Exact Body" };
+  const user = { login: "fixture", id: 42 };
+  const rows = [77, 76].map(number => ({ number, html_url: `https://github.com/picoduck/wollipog/issues/${number}`,
+    title: action.title, body: action.body, user, labels: [] }));
+  const read = async (args: string[]) => ok(JSON.stringify(args.at(-1) === "user" ? user : rows));
+  assert.deepEqual(await observeIssuePublication(action, read), { outcome: "already_published", issue: 77 });
+  assert.deepEqual(await observeIssuePublication({ ...action, publisher: { login: user.login, accountId: user.id }, labels: [] }, read),
+    { outcome: "uncertain" });
+});

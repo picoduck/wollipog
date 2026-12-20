@@ -666,8 +666,13 @@ export async function observeIssuePublication(
   const rows = parseJsonOrNull(read.stdout);
   if (!Array.isArray(rows)) return { outcome: "uncertain" };
   const candidates = rows.map(record).filter(matches);
-  const issue = candidates.length === 1 ? publishedIssueNumber(candidates[0]!, action.repository) : null;
-  return issue === null ? { outcome: "uncertain" } : { outcome: "already_published", issue };
+  if (action.publisher && candidates.length !== 1) return { outcome: "uncertain" };
+  // Legacy decisions without a publisher keep their first valid match.
+  for (const row of candidates) {
+    const issue = publishedIssueNumber(row, action.repository);
+    if (issue !== null) return { outcome: "already_published", issue };
+  }
+  return { outcome: "uncertain" };
 }
 
 function parseJsonOrNull(text: string): unknown {

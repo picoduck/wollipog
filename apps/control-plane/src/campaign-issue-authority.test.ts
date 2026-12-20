@@ -6238,3 +6238,28 @@ test("#5353 offline and unverified publishers return only screened drafts withou
     assert.deepEqual(h.db.campaignPublicationReservations("root"), []);
   } finally { h.db.close(); }
 });
+
+test("#5353 replay after the publishing Location goes offline returns the existing approval without a draft", async () => {
+  const { h, perform, actions } = multiRepositoryCampaign();
+  try {
+    const snapshot = { category: "follow_up_issue_publication" as const, repository: "team/api",
+      sanitizedTitle: "Report the regression", sanitizedBody: body, labels: ["bug"] };
+    const request = { requestId: "offline-replay", resourceKey: "report", resourceSnapshot: snapshot };
+    const asked = await h.svc.createWorkflowDecisionWithVideo("child", request);
+    assert.ok(asked.ok && asked.data, asked.error);
+    assert.ok(personResolves(h, "child", asked.data.occurrenceId).ok);
+    h.hub.isRunnerOnline = id => id !== "r2";
+    const replay = await h.svc.createWorkflowDecisionWithVideo("child", request);
+    assert.ok(replay.ok && replay.data, replay.error);
+    assert.equal(replay.data.occurrenceId, asked.data.occurrenceId);
+    assert.equal(replay.data.status, "approved");
+    assert.deepEqual(replay.data.authorityEvaluation?.publicationRoute, asked.data.authorityEvaluation?.publicationRoute);
+    assert.equal(replay.errorDetails?.publicationDraft, undefined);
+    assert.equal((await perform(replay.data)).ok, false);
+    assert.deepEqual(actions, []);
+    const changed = await h.svc.createWorkflowDecisionWithVideo("child", { ...request,
+      resourceSnapshot: { ...snapshot, sanitizedTitle: "A different issue" } });
+    assert.equal(changed.ok, false);
+    assert.equal(changed.errorDetails?.publicationDraft, undefined);
+  } finally { h.db.close(); }
+});
