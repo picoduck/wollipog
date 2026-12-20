@@ -50,6 +50,7 @@ import "../styles.css";
 
 declare global {
   interface Window {
+    __OWNER_OPERATION_FIXTURE__?: { pending: PendingApproval[]; messages: string[] };
     __WOLLIPOG_REQUEST_SURFACES_E2E__: {
       openedChild(): DescendantRequestView | null;
       /** How often the Requests panel's Retry asked for the child requests again. */
@@ -1051,9 +1052,13 @@ function ReadingKeys({ scrollRef }: {
 }
 
 function Fixture() {
+  const operation = window.__OWNER_OPERATION_FIXTURE__;
   const [keyboard, updateKeyboard] = useState(keyboardOpen);
   setKeyboard = updateKeyboard;
-  const [session, setSession] = useState(() => scenario === "campaign-recovery" ? campaignRecoverySession()
+  const [session, setSession] = useState(() => operation ? {
+    ...evidenceSession(), title: "Host Operations", status: "running" as const,
+    pendingApproval: operation.pending.length ? { ...operation.pending[0]!, additionalRequests: operation.pending.slice(1) } : null,
+  } : scenario === "campaign-recovery" ? campaignRecoverySession()
     : scenario === "temporary-branch" ? temporaryBranchSession() : scenario === "follow-up-batch" ? followUpBatchSession() : scenario === "automation-creation" ? automationCreationSession() : scenario === "location-switch" ? locationSwitchSession() : scenario === "repository-addition" ? repositoryAdditionSession() : scenario === "issue-scope" ? issueScopeSession() : scenario === "follow-up-admission" ? followUpAdmissionSession() : scenario === "follow-up-rebinding" ? followUpAdmissionSession(true) : scenario === "issue-closure-refused" ? issueClosureSession(true) : scenario === "issue-closure" ? issueClosureSession() : scenario === "continuation"
     ? continuationSession()
     : scenario === "held" || scenario === "both"
@@ -1237,7 +1242,7 @@ function Fixture() {
     },
   } as ApiClient;
   const [liveClient] = useState(client);
-  const transcriptMessages = scenario === "daily-unpriced" ? [
+  const transcriptMessages = operation ? operation.messages : scenario === "daily-unpriced" ? [
     "Check the daily budget for this model.",
     `Model: ${session.model}`,
   ] : scenario === "follow-up-batch" ? [

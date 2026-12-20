@@ -1657,6 +1657,8 @@ const PROTOCOL_VERSION_HISTORY: readonly number[] = [
   //      Do Not Proceed; a choice among options is asked as a question.
   439,
   // v440 slot
+  // 440: Owner-only, catalog-bound host operations with one-shot managed execution (#5352).
+  440,
   // v441 slot
   // v442 slot
   // v443 slot

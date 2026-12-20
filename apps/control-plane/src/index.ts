@@ -4470,6 +4470,9 @@ app.post("/api/sessions/:id/owner-decisions", async (req, reply) => {
     return reply.code(403).send({ error: "a matching session credential is required" });
   }
   if (!db.canAccessSession(principal, id)) return reply.code(404).send({ error: "session not found" });
+  if (req.body && typeof req.body === "object" && "slot" in req.body) {
+    return respond(reply, svc.requestOwnerOperation(id, req.body, sessionId => db.canAccessSession(principal, sessionId)));
+  }
   return respond(reply, await svc.createOwnerDecision(id, req.body as CreateOwnerDecisionRequest,
     (sessionId) => db.canAccessSession(principal, sessionId)));
 });

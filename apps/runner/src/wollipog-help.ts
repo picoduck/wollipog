@@ -199,6 +199,8 @@ export function decisionHelp(): string {
     "  decision consume <occurrence-id> --snapshot <json> [--action <json>] [--json]",
     "  decision reconcile <occurrence-id> --snapshot <json> [--external-merge] [--json]",
     "  decision execute <occurrence-id> --resource-digest <sha256> [--json]",
+    "  decision owner-operation --slot <number> --nonce <number> [--reconcile] [--json]",
+    "Full Control roots on v440+ can relay an operator-configured slot to the owner. Use a fresh nonce. After approval use decision execute once. An uncertain result requires --reconcile with a fresh nonce after one minute. Reconciliation runs no command.",
     "  decision retire <occurrence-id> --reason <text> [--session <id>] [--json]",
     "  decision withdraw <occurrence-id> --reason <text> [--session <id>] [--json]",
     "  decision ask-owner --request-id <id> --resource-key <key> --question <text> [--kind question|approval] --options <json-array> [--recommended <option-id>] [--material <text>] [--json]",

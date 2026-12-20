@@ -1129,6 +1129,14 @@ CREATE TABLE IF NOT EXISTS campaign_owner_returns (
 );
 CREATE INDEX IF NOT EXISTS campaign_owner_returns_controller ON campaign_owner_returns(controller_id);
 
+-- Survives Session deletion. An interrupted dispatch must not become retryable
+-- by changing campaigns, accounts or catalog slots.
+CREATE TABLE IF NOT EXISTS owner_operation_holds (
+  target TEXT PRIMARY KEY,
+  occurrence_id TEXT NOT NULL UNIQUE,
+  operation TEXT NOT NULL,
+  started_at INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS workflow_decisions (
   request_id            TEXT NOT NULL,
   occurrence_id         TEXT PRIMARY KEY,
@@ -8200,6 +8208,7 @@ export class ControlPlaneDb {
       "human_fallback TEXT",
       "authority_evaluation TEXT",
       "issue_closure_result TEXT",
+      "owner_operation_result TEXT",
       "automation_creation_result TEXT",
       // #3713: the child runner's GitHub closing-reference read for a GitHub merge request.
       "closing_reference_check TEXT",
@@ -27904,6 +27913,48 @@ export class ControlPlaneDb {
     return Number(result.changes) === 1 ? this.workflowDecisionByOccurrence(occurrenceId) : null;
   }
 
+  ownerOperationHold(target: string) {
+    const row = this.stmt("SELECT * FROM owner_operation_holds WHERE target=?").get(target) as
+      { occurrence_id: string; operation: string; started_at: number } | undefined;
+    return row && { id: row.occurrence_id, operation: JSON.parse(row.operation) as import("@wollipog/protocol").OwnerOperation,
+      startedAt: row.started_at };
+  }
+
+  /** Claim before I/O. The crash-safe default outcome is uncertainty, never a fresh grant. */
+  claimOwnerOperation(id: string, target: string, op: import("@wollipog/protocol").OwnerOperation) {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const now = Date.now();
+      const hold = this.ownerOperationHold(target);
+      if (hold?.id !== op.reconcile || now >= op.expiresAt || !this.consumeWorkflowDecision(id, now)) {
+        this.db.exec("ROLLBACK");
+        return null;
+      }
+      if (hold) {
+        this.stmt("DELETE FROM owner_operation_holds WHERE occurrence_id=?").run(hold.id);
+        this.stmt("UPDATE workflow_decisions SET owner_operation_result=json_set(owner_operation_result,'$.reconciledBy',?) WHERE occurrence_id=?")
+          .run(id, hold.id);
+      } else {
+        this.stmt("INSERT INTO owner_operation_holds VALUES (?,?,?,?)").run(target, id, JSON.stringify(op), now);
+      }
+      this.stmt("UPDATE workflow_decisions SET owner_operation_result=? WHERE occurrence_id=?")
+        .run(JSON.stringify({ outcome: hold ? "reconciled" : "uncertain", at: now }), id);
+      this.db.exec("COMMIT");
+    } catch (e) { this.db.exec("ROLLBACK"); throw e; }
+    return this.workflowDecisionByOccurrence(id);
+  }
+
+  completeOwnerOperation(id: string) {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      if (this.stmt("DELETE FROM owner_operation_holds WHERE occurrence_id=?").run(id).changes) {
+        this.stmt("UPDATE workflow_decisions SET owner_operation_result=? WHERE occurrence_id=?")
+          .run(JSON.stringify({ outcome: "succeeded", at: Date.now() }), id);
+      }
+      this.db.exec("COMMIT");
+    } catch (e) { this.db.exec("ROLLBACK"); throw e; }
+  }
+
   consumeWorkflowDecision(occurrenceId: string, now: number): WorkflowDecisionView | null {
     const result = this.stmt(
       `UPDATE workflow_decisions SET status='consumed', consumed_at=?
@@ -37562,6 +37613,7 @@ function workflowDecisionFromRow(raw: unknown): WorkflowDecisionView | null {
     owner_handoff?: string | null;
     owner_rule?: string | null;
     issue_closure_result?: string | null;
+    owner_operation_result?: string | null;
     automation_creation_result?: string | null;
     location_switch_result?: string | null;
     campaign_repository_addition_result?: string | null;
@@ -37599,6 +37651,7 @@ function workflowDecisionFromRow(raw: unknown): WorkflowDecisionView | null {
     ...(humanFallback ? { humanFallback } : {}),
     status: row.status,
     ...(row.issue_closure_result ? { issueClosureResult: JSON.parse(row.issue_closure_result) as NonNullable<WorkflowDecisionView["issueClosureResult"]> } : {}),
+    ...(row.owner_operation_result ? { ownerOperationResult: JSON.parse(row.owner_operation_result) as WorkflowDecisionView["ownerOperationResult"] } : {}),
     ...(row.automation_creation_result ? { automationCreationResult: JSON.parse(row.automation_creation_result) as NonNullable<WorkflowDecisionView["automationCreationResult"]> } : {}),
     ...(locationSwitchResult?.sessionId ? { locationSwitchResult: locationSwitchResult as NonNullable<WorkflowDecisionView["locationSwitchResult"]> } : {}),
     ...(row.campaign_repository_addition_result ? { campaignRepositoryAdditionResult:

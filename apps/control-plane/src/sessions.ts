@@ -68,6 +68,8 @@ import { CAMPAIGN_LOCATION_GATES_MIN_PROTOCOL, type CampaignBoundaryRepository, 
 import { inspectBoundaryPublication, verifyBoundaryPublishedIssue } from "./project-location-inspection.js";
 import { campaignBoundaryRepository } from "@wollipog/protocol";
 import { genericRequestScreenData, implementationQuestionScreenData, ownerDecisionScreenData, screenCredentialRequest, type CredentialScreenSurface } from "./credential-screen.js";
+import { operationCard, ownerOperationPlan, OWNER_OPERATION_TTL } from "./owner-operations.js";
+import { isDeepStrictEqual } from "node:util";
 import { DECISION_TOTAL_BOUND_MS, DecisionRuntime, hubDecisionTransport, type DecisionOutcome } from "./decision-runtime.js";
 import { DecisionModelSettings } from "./decision-model-settings.js";
 import { validCampaignLaunchDisclosure } from "@wollipog/protocol";
@@ -1059,7 +1061,9 @@ function workflowDecisionResolutionPrompt(decision: WorkflowDecisionView): strin
       ? "Repeat the same request for that follow-up; the campaign applies it once and consumes this approval. Do not call consume_workflow_decision."
       : "Do not repeat that request for that follow-up: it stays refused."] : []),
     ...(decision.category === "owner_decision" && !decision.withdrawal ? [decision.status === "approved"
-      ? "Act on the option your owner chose; it needs no consumption."
+      ? decision.resourceSnapshot.category === "owner_decision" && decision.resourceSnapshot.operation
+        ? "Call execute_workflow_decision with this occurrenceId and resourceDigest. Report ownerOperationResult. Never run the command yourself or replay an uncertain outcome."
+        : "Act on the option your owner chose; it needs no consumption."
       : decision.status === "denied" ? "Your owner chose not to proceed with any option: do not act on this decision."
       : "Nobody answered it: ask again with request_owner_decision if you still need the owner's choice."] : []),
     ...(decision.category === "location_switch" && !decision.withdrawal ? [decision.status === "approved"
@@ -16027,6 +16031,7 @@ export class SessionsService {
       closingReferenceCheck?: PullRequestClosingReferenceCheck;
       /** A Full Control root's owner decision, checked by createOwnerDecision (#4064). */
       trustedOwnerDecision?: boolean;
+      ownerOperation?: import("@wollipog/protocol").OwnerOperation;
       trustedCampaignHandoffs?: boolean;
       /** The server's own report of a merge's closures (#4323): the only caller of its request ids. */
       trustedMergeClosureReport?: boolean;
@@ -16067,6 +16072,7 @@ export class SessionsService {
       ? { ...request.resourceSnapshot, material: undefined } : request.resourceSnapshot, internal?.trustedDerivedVideo);
     if (!normalized.ok || !normalized.data) return failAs(normalized);
     if (handoffReport !== undefined && normalized.data.category === "owner_decision") normalized.data.material = handoffReport;
+    if (internal?.ownerOperation && normalized.data.category === "owner_decision") normalized.data.operation = internal.ownerOperation;
     // An item naming an artifact is reviewed as that artifact's checked bytes, so the human review
     // card must be able to show it; its `uri` never stands in. Checked only for new requests, so an
     // occurrence approved before this rule can still be consumed with its unchanged snapshot.
@@ -16446,6 +16452,50 @@ export class SessionsService {
     const replay = normalized.ok && normalized.data && existing.category === normalized.data.category &&
       existing.resourceKey === request!.resourceKey && existing.resourceDigest === workflowDecisionResourceDigest(normalized.data);
     return replay ? null : { message: "requestId was already used for different workflow decision content", status: 409 };
+  }
+
+  private planOwnerOperation(root: SessionView, slot: number, expiresAt: number) {
+    const control = root.orchestratorPolicy?.control;
+    if (control?.mode !== "full_control" || !campaignBoundaryCurrent(root) ||
+        !this.db.campaignOwnerUser(root.id, control.boundary.authorizedByUserId)) return null;
+    const { authorizedByUserId, revision, repository } = control.boundary;
+    return ownerOperationPlan({ ownerId: authorizedByUserId, boundaryRevision: revision, repository }, slot, expiresAt);
+  }
+
+  /** The root may relay a child's slot number. No caller prose, command or credential
+   * can enter this card. Ordinary Owner Questions and Approvals still go through screening. */
+  requestOwnerOperation(sessionId: string, body: Record<string, unknown>, canAccess: (id: string) => boolean) {
+    const root = this.ownerDecisionRoot(this.db.getSession(sessionId));
+    if (!root.ok || !root.data) return failAs<WorkflowDecisionView>(root);
+    const unsupported = this.capabilityFailure(root.data.runnerId, "ownerOperations", "managed owner operations");
+    if (unsupported) return unsupported;
+    if (process.platform !== "linux") return fail<WorkflowDecisionView>("Managed owner operations require a Linux control plane.", 409);
+    const { slot, nonce, reconcile } = body;
+    if (Object.keys(body).some(k => !["slot", "nonce", "reconcile"].includes(k)) ||
+        typeof slot !== "number" || !Number.isSafeInteger(slot) || slot < 1 ||
+        typeof nonce !== "number" || !Number.isSafeInteger(nonce) || nonce < 1 ||
+        (reconcile !== undefined && reconcile !== true)) {
+      return fail<WorkflowDecisionView>("Supply a positive catalog slot and numeric request nonce only, optionally reconcile=true.", 400);
+    }
+    const requestId = `host-operation:${nonce}`;
+    const previous = this.db.workflowDecisionByRequestId(sessionId, requestId);
+    if (previous) {
+      const snapshot = previous.resourceSnapshot;
+      return snapshot.category === "owner_decision" && snapshot.operation?.slot === slot &&
+        Boolean(snapshot.operation.reconcile) === Boolean(reconcile) ? ok(previous)
+        : fail<WorkflowDecisionView>("This nonce already identifies another request.", 409);
+    }
+    const plan = this.planOwnerOperation(root.data, slot, Date.now() + OWNER_OPERATION_TTL);
+    if (!plan) return fail<WorkflowDecisionView>("Owner operation not enabled for this campaign owner and repository.", 403);
+    const hold = this.db.ownerOperationHold(plan.target);
+    if (hold && !reconcile) return fail<WorkflowDecisionView>("Outcome uncertain. Request owner reconciliation before another attempt.", 409);
+    if (reconcile && (!hold || hold.operation.ownerId !== plan.operation.ownerId || Date.now() - hold.startedAt < 60_000)) {
+      return fail<WorkflowDecisionView>("No eligible uncertain attempt. Allow one minute for the operation to finish.", 409);
+    }
+    const { operation, ...card } = operationCard(hold ? { ...hold.operation, slot, reconcile: hold.id,
+      expiresAt: plan.operation.expiresAt, boundaryRevision: plan.operation.boundaryRevision } : plan.operation);
+    return this.createWorkflowDecision(sessionId, { requestId, resourceKey: `host-operation:${plan.target}`, resourceSnapshot: card },
+      canAccess, { trustedOwnerDecision: true, ownerOperation: operation });
   }
 
   /** A Full Control root, Custom campaign root, or standalone session asks its authenticated owner
@@ -17319,6 +17369,13 @@ export class SessionsService {
     }
     // A decision the campaign's owner kept (#4064) is theirs alone: never an agent's, and not any
     // other person's who can open the session.
+    if (decision.resourceSnapshot.category === "owner_decision" && decision.resourceSnapshot.operation) {
+      const op = decision.resourceSnapshot.operation;
+      if (internal?.assistantDelegation || actor.kind !== "human" || actor.id !== op.ownerId) {
+        return fail("Only the authenticated campaign owner can decide this operation.", 403);
+      }
+      if (resolution.outcome === "approve" && Date.now() >= op.expiresAt) return fail("Owner operation expired.", 409);
+    }
     if ((decision.category === "owner_decision" || decision.ownerHandoff || decision.ownerRule || decision.authorityEvaluation?.reason === "owner_kept" ||
         this.ownerKept(decision.controllingSessionId, decision.category, decision.resourceKey, decision.resourceSnapshot)) &&
         (authority !== "human" || actor.kind !== "human" || !actor.id || !this.db.campaignOwnerUser(decision.controllingSessionId, actor.id))) {
@@ -17648,6 +17705,9 @@ export class SessionsService {
     }
     if (isChildQuestionSnapshot(decision.resourceSnapshot)) return fail("a question answer grants no authority and cannot be consumed as an approval", 403);
     if (isOwnerQuestionSnapshot(decision.resourceSnapshot)) return fail("an owner question answer grants no authority and cannot be consumed as an approval", 403);
+    if (decision.resourceSnapshot.category === "owner_decision" && decision.resourceSnapshot.operation) {
+      return fail("Only execute_workflow_decision can run a managed owner operation.", 403);
+    }
     if (decision.category === "campaign_issue_scope") return fail("Scope resolution applies and consumes the exact authorized proposal atomically", 403);
     if (decision.category === "automation_creation") return fail("use execute_automation_creation to consume and create the approved automation atomically", 403);
     if (decision.category === "location_switch") return fail("use execute_location_switch to carry out the exact Location its owner chose", 403);
@@ -18045,6 +18105,34 @@ export class SessionsService {
     const decision = this.db.workflowDecisionByOccurrence(occurrenceId);
     if (!decision || decision.sessionId !== sessionId || !canAccess(sessionId)) return fail("workflow decision not found", 404);
     const snapshot = decision.resourceSnapshot;
+    if (snapshot.category === "owner_decision" && snapshot.operation) {
+      const root = this.ownerDecisionRoot(this.db.getSession(sessionId));
+      if (!root.ok || !root.data) return failAs(root);
+      const unsupported = this.capabilityFailure(root.data.runnerId, "ownerOperations", "managed owner operations");
+      if (unsupported) return unsupported;
+      const op = snapshot.operation;
+      const policy = root.data.parentControlPolicy;
+      const plan = this.planOwnerOperation(root.data, op.slot, op.expiresAt);
+      if (process.platform !== "linux" || !plan || !policy || decision.controllingSessionId !== sessionId || decision.status !== "approved" ||
+          decision.authority !== "human" || decision.selectedOptionId !== "confirm" || decision.assistantDelegation ||
+          policy.revision !== decision.policyRevision || !this.workflowDecisionAuthorityCurrent(root.data, policy, decision) ||
+          request?.resourceDigest !== decision.resourceDigest || Object.keys(request).length !== 1 || Date.now() >= op.expiresAt) {
+        return fail("The owner operation is not approved, expired or no longer current.", 409);
+      }
+      const held = this.db.ownerOperationHold(plan.target);
+      const current = held ? { ...held.operation, slot: op.slot, reconcile: held.id,
+        expiresAt: op.expiresAt, boundaryRevision: plan.operation.boundaryRevision } : plan.operation;
+      if (current.ownerId !== plan.operation.ownerId || !isDeepStrictEqual(operationCard(current), snapshot) ||
+          workflowDecisionResourceDigest(snapshot) !== decision.resourceDigest) {
+        return fail("Operation or reconciliation state changed. Request a new decision.", 409);
+      }
+      const consumed = this.db.claimOwnerOperation(occurrenceId, plan.target, op);
+      if (!consumed) return fail("Owner operation expired, changed or already consumed.", 409);
+      this.recordWorkflowDecisionAudit(consumed, "consumed", { kind: "agent", id: sessionId }, Date.now());
+      if (!op.reconcile && await plan.execute().catch(() => false)) this.db.completeOwnerOperation(occurrenceId);
+      this.hub.sessionChangedById(sessionId);
+      return this.workflowDecision(sessionId, occurrenceId);
+    }
     if (snapshot.category !== "merged_branch_deletion" && snapshot.category !== "pr_merge" &&
         snapshot.category !== "follow_up_issue_publication" && snapshot.category !== "ci_rerun" &&
         snapshot.category !== "release_tag" && snapshot.category !== "release_publish") {
