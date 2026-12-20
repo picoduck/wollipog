@@ -690,13 +690,13 @@ class NativeProviderAuthRecovery implements ProviderAuthRecoveryController {
         }
       }
       const currentGeneration = this.scopeGeneration.get(scope.id) ?? 0;
+      if (currentGeneration !== startedGeneration) {
+        // The scope was invalidated or superseded while this probe was in flight: discard both
+        // stale positive and stale negative evidence so waiting launches neither accept an old
+        // identity nor park and invalidate a newer post-sign-in recheck.
+        return { status: "unknown" };
+      }
       if (observation.status === "authenticated") {
-        // If the scope was invalidated or superseded by a newer non-authenticated probe while this
-        // status check was in flight, never cache OR return stale authenticated evidence to either
-        // the original caller or coalesced waiters.
-        if (currentGeneration !== startedGeneration) {
-          return { status: "unknown" };
-        }
         if (cacheable) {
           this.positiveAuthCache.set(scope.id, {
             fingerprint: fingerprint!,
@@ -704,9 +704,7 @@ class NativeProviderAuthRecovery implements ProviderAuthRecoveryController {
             expiresAt: Date.now() + 30_000,
           });
         }
-      } else if (currentGeneration === startedGeneration) {
-        // Only a probe from the current generation may invalidate shared state; an obsolete
-        // pre-invalidation or pre-sign-in probe finishing late must never clobber a newer recheck.
+      } else {
         this.bumpScopeGeneration(scope.id);
       }
       return observation;
@@ -747,11 +745,10 @@ class NativeProviderAuthRecovery implements ProviderAuthRecoveryController {
     }
     const inspected = claudeInspection({ stdout, stderr: "" }, this.digestKey, this.evidenceVersion);
     const currentGeneration = this.scopeGeneration.get(scope.id) ?? 0;
-    if (inspected.observation.status === "authenticated") {
-      if (currentGeneration !== startedGeneration) {
-        return { observation: { status: "unknown" }, emailSupported: true, email: null };
-      }
-    } else if (currentGeneration === startedGeneration) {
+    if (currentGeneration !== startedGeneration) {
+      return { observation: { status: "unknown" }, emailSupported: true, email: null };
+    }
+    if (inspected.observation.status !== "authenticated") {
       this.bumpScopeGeneration(scope.id);
     }
     return { ...inspected, emailSupported: true };

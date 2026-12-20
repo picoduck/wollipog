@@ -15,6 +15,7 @@ import {
   verifyManagedWorktreeGuardSocketDirect,
 } from "./managed-worktree-guard-socket.js";
 import { createRunnerProviderAuthRecovery } from "./provider-auth-recovery.js";
+import type { ProviderLoginSupervisor } from "./provider-login.js";
 import { ProviderProcessOwnership } from "./provider-process-ownership.js";
 import { republishReconnectState } from "./reconnect-republish.js";
 import { SessionManager } from "./session-manager.js";
@@ -531,4 +532,180 @@ test("republishReconnectState and reportQueues reuse registration inventory with
   assert.deepEqual(publishedRuntimeIds, expectedOrder.slice(0, 128));
   // Live snapshots are read only for the first batch (128 sessions), far fewer than a 520-session rescan.
   assert.ok(readMetaCalls > 0 && readMetaCalls < total, `expected batch-scoped readMeta calls (1..${total - 1}), got ${readMetaCalls}`);
+});
+
+test("stale Claude launch-preflight negative reply neither parks launching session nor invalidates post-sign-in recheck", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "wollipog-stale-neg-preflight-"));
+  chmodSync(root, 0o700);
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const dataDir = join(root, "data");
+  const homeDir = join(root, "home");
+  mkdirSync(dataDir, { recursive: true });
+  mkdirSync(homeDir, { recursive: true });
+
+  const pendingProbes: Array<(result: { stdout: string; stderr: string }) => void> = [];
+  let finishLogin!: (status: "completed" | "cancelled" | "failed") => void;
+  let markLoginStarted!: () => void;
+  const loginStarted = new Promise<void>((resolve) => { markLoginStarted = resolve; });
+  const supervisor = {
+    startResolved(resolved: { accountId: string; label: string; provider: string }) {
+      const completion = new Promise<"completed" | "cancelled" | "failed">((resolve) => { finishLogin = resolve; });
+      markLoginStarted();
+      return {
+        view: {
+          operationId: "login_op_1",
+          accountId: resolved.accountId,
+          label: resolved.label,
+          provider: resolved.provider,
+          status: "starting" as const,
+          expectsCode: false,
+          startedAt: Date.now(),
+        },
+        completion,
+      };
+    },
+    cancelAccount() {
+      finishLogin?.("cancelled");
+      return true;
+    },
+  } as unknown as ProviderLoginSupervisor;
+
+  const controller = createRunnerProviderAuthRecovery(
+    { dataDir },
+    () => new Promise((resolve) => { pendingProbes.push(resolve); }),
+    supervisor,
+    () => true,
+  );
+
+  const store = new SessionStore(join(dataDir, "sessions"));
+  let driverLaunches = 0;
+  const driverFactory = () => {
+    let alive = true;
+    driverLaunches++;
+    return {
+      pid: 4242,
+      initialize: async () => {},
+      newSession: async () => {},
+      resumeSession: async () => {},
+      prompt: async () => ({ stopReason: "end_turn" as const }),
+      cancel: () => {},
+      dispose: () => { alive = false; },
+      isAlive: () => alive,
+      setConfig: () => {},
+      resolvePermission: () => false,
+      agentSessionId: () => "claude-thread-1",
+    };
+  };
+
+  const mgr = new SessionManager(
+    () => {},
+    () => {},
+    store,
+    "runner-test",
+    undefined,
+    driverFactory as never,
+    dataDir,
+    4,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    [],
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    controller,
+  );
+  t.after(() => mgr.shutdownAll());
+
+  const sharedEnv = { HOME: homeDir, CLAUDE_CONFIG_DIR: homeDir };
+
+  // Establish Session 1's baseline account identity via an initial authenticated launch, then
+  // stop and restart it while logged out so it parks on authentication recovery with that identity.
+  const recoverSpec = {
+    sessionId: "s_recover",
+    workspaceId: "ws_1",
+    workspacePath: root,
+    agentId: "claude-code",
+    command: "claude",
+    args: [],
+    env: sharedEnv,
+    useWorktree: false,
+    driver: "claude-code" as const,
+    context: { kind: "native" as const },
+  };
+  const firstLaunch = mgr.start(recoverSpec);
+  for (let i = 0; i < 100 && pendingProbes.length < 1; i++) await delay(10);
+  pendingProbes[0]!({ stdout: JSON.stringify({ loggedIn: true, email: "person@example.test" }), stderr: "" });
+  assert.equal(await firstLaunch, true);
+  assert.ok(store.readMeta("s_recover")?.providerCredentialIdentityId, "initial launch must record account identity");
+  mgr.stop("s_recover");
+  mgr.prompt("s_recover", "resume after sign-out");
+  for (let i = 0; i < 100 && pendingProbes.length < 2; i++) await delay(10);
+  assert.equal(pendingProbes.length, 2);
+  pendingProbes[1]!({ stdout: JSON.stringify({ loggedIn: false }), stderr: "" });
+  for (let i = 0; i < 100 && !store.readMeta("s_recover")?.providerAuthBlock; i++) await delay(10);
+  const parked = store.readMeta("s_recover")!;
+  assert.ok(parked.providerAuthBlock, "s_recover must be parked on authentication recovery");
+  const requestId = parked.pendingApproval!.requestId;
+
+  // Session 2 starts a Claude launch preflight on the same scope; hold its negative probe open.
+  const launchPromise = mgr.start({
+    sessionId: "s_launch",
+    workspaceId: "ws_1",
+    workspacePath: root,
+    agentId: "claude-code",
+    command: "claude",
+    args: [],
+    env: sharedEnv,
+    useWorktree: false,
+    driver: "claude-code",
+    context: { kind: "native" },
+  });
+  for (let i = 0; i < 100 && pendingProbes.length < 3; i++) await delay(10);
+  assert.equal(pendingProbes.length, 3, "launching session must have its preflight status probe in flight");
+
+  // Session 1 completes managed sign-in and begins its fresh post-sign-in recheck.
+  mgr.resolvePermission("s_recover", requestId, "auth:login", undefined, { kind: "user", userId: "usr_1" });
+  await loginStarted;
+  finishLogin("completed");
+  for (let i = 0; i < 100 && pendingProbes.length < 4; i++) await delay(10);
+  assert.equal(pendingProbes.length, 4, "recovery session must have its post-sign-in recheck in flight");
+
+  // Release Session 2's stale negative probe BEFORE releasing Session 1's fresh positive recheck.
+  pendingProbes[2]!({ stdout: JSON.stringify({ loggedIn: false }), stderr: "" });
+  const launchedOk = await launchPromise;
+  assert.equal(launchedOk, true, "stale negative preflight must not park the launching session");
+  assert.equal(store.readMeta("s_launch")?.providerAuthBlock, undefined);
+
+  // Release Session 1's fresh positive recheck (and any follow-up relaunch preflight); it must
+  // accept the authenticated result instead of failing because of Session 2's stale probe.
+  pendingProbes[3]!({ stdout: JSON.stringify({ loggedIn: true, email: "person@example.test" }), stderr: "" });
+  let nextProbe = 4;
+  for (let i = 0; i < 100; i++) {
+    while (nextProbe < pendingProbes.length) {
+      pendingProbes[nextProbe++]!({ stdout: JSON.stringify({ loggedIn: true, email: "person@example.test" }), stderr: "" });
+    }
+    const recovered = store.readMeta("s_recover");
+    if (recovered && !recovered.providerAuthBlock && recovered.status !== "input_required") break;
+    await delay(10);
+  }
+  const recovered = store.readMeta("s_recover")!;
+  assert.equal(recovered.providerAuthBlock, undefined, "post-sign-in recheck must accept the authenticated result");
+  assert.notEqual(recovered.status, "input_required");
+  const resolvedAuth = store.readEvents("s_recover")
+    .map((event) => event.payload)
+    .filter((payload) => payload.kind === "permission_resolved")
+    .at(-1);
+  assert.equal(resolvedAuth?.kind, "permission_resolved");
+  assert.equal(resolvedAuth.optionId, "auth:login");
+  assert.ok(driverLaunches >= 2, `expected s_recover and s_launch to launch drivers (>=2), got ${driverLaunches}`);
 });
