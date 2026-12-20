@@ -314,14 +314,25 @@ function followUpBatchSession(): SessionView {
     workflowDecision: { ...base.pendingApproval!.workflowDecision!, requestId: "follow-up-admission", occurrenceId: "follow-up-admission", status: "pending" as const,
       resourceSnapshot: { ...original, issue: null, title: "Show Runner Contention in Campaign Status",
         recommendationTitle: "Show Runner Contention in Campaign Status" } } };
+  const stress = query.get("stress") === "1";
   const publication: PendingApproval = { ...admission, requestId: "follow-up-publication", occurrenceId: "follow-up-publication", title: "Issue Publication Approval Required",
     workflowDecision: { ...admission.workflowDecision, requestId: "follow-up-publication", occurrenceId: "follow-up-publication", category: "follow_up_issue_publication",
+      authorityEvaluation: { owner: "human", basis: "human_required", reason: "owner_kept", operation: "follow_up_issue_publication",
+        publicationRoute: { operation: "execute_workflow_decision", external: true, runnerId: stress ? "remote-runner-for-documentation-and-issue-reports" : "reports",
+          login: stress ? "example-publishing-account-long-name" : "example-maintainer", accountId: 42, workspaceId: "repo", workspaceDigest: "a".repeat(64) } },
       resourceSnapshot: { category: "follow_up_issue_publication", repository: "picoduck/wollipog", recommendationId: "rec_accepted_merge_retry",
-        sanitizedTitle: original.title, labels: ["bug"],
+        sanitizedTitle: stress ? original.title + " After Checking All Required Jobs on the Exact Reviewed Head" : original.title,
+        labels: stress ? Array.from({ length: 8 }, (_, index) => `integration-regression-${index + 1}`) : ["bug"],
         sanitizedBody: "## Problem\n\nA merge retry can wait after main recovers.\n\n## Expected Behavior\n\nRetry the unchanged reviewed head after verifying main and the exact approval." } } };
+  if (query.get("legacy") === "1") delete publication.workflowDecision!.authorityEvaluation;
   admission.context = { input: JSON.stringify(admission.workflowDecision.resourceSnapshot) };
   publication.context = { input: JSON.stringify(publication.workflowDecision!.resourceSnapshot) };
-  return { ...base, pendingApproval: { ...admission, additionalRequests: [publication] } };
+  const additionalRequests = Array.from({ length: stress ? 7 : 1 }, (_, index) => {
+    const id = index ? `follow-up-publication-${index}` : "follow-up-publication";
+    return { ...publication, requestId: id, occurrenceId: id, workflowDecision: { ...publication.workflowDecision!, requestId: id, occurrenceId: id } };
+  });
+  if (query.get("single") === "1") return { ...base, pendingApproval: publication };
+  return { ...base, pendingApproval: { ...admission, additionalRequests } };
 }
 
 function followUpAdmissionSession(rebinding = false): SessionView {

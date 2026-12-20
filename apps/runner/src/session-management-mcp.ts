@@ -854,7 +854,7 @@ function forgeActionFallback(occurrenceId: string, resourceDigest: unknown, kind
 /** One sentence naming the decision, what Wollipog did, and what to do next. */
 function forgeActionSummary(decision: unknown): string {
   const view = decision as { occurrenceId?: string; ownerOperationResult?: { outcome: string }; status?: string; resourceSnapshot?: { repository?: string }; forgeAction?: {
-    kind?: string; outcome?: string; publishedIssue?: number; publishedIssueUrl?: string; performedByRunnerId?: string; refusal?: { reason?: string; summary?: string } } } | null;
+    kind?: string; outcome?: string; publicationVerified?: boolean; publishedIssue?: number; publishedIssueUrl?: string; performedByRunnerId?: string; refusal?: { reason?: string; summary?: string } } } | null;
   const action = view?.forgeAction;
   const name = `Decision ${view?.occurrenceId ?? "(unknown)"}`;
   if (view?.ownerOperationResult) return `${name}: owner operation ${view.ownerOperationResult.outcome}. ` +
@@ -872,9 +872,10 @@ function forgeActionSummary(decision: unknown): string {
     case "release_published": return `${name}: GitHub published the approved draft release.`;
     case "published":
     case "already_published":
-      if (action.publishedIssueUrl) return `${name}: verified GitLab issue ${action.publishedIssueUrl}. Record it on the recommendation.`;
+      if (action.publicationVerified && action.publishedIssueUrl) return `${name}: published and verified ${action.publishedIssueUrl}. Record it on the recommendation.`;
       return `${name}: a Location of ${view?.resourceSnapshot?.repository ?? "the repository"} on runner ${action.performedByRunnerId ?? "(unknown)"} ` +
       `${action.outcome === "published" ? "created" : "had already created"} issue #${action.publishedIssue ?? "(unknown)"} with that runner's login. Read it back and record it on the recommendation.`;
+    case "in_progress": return `${name}: execution is in progress. Read get_workflow_decision before taking another action.`;
     case "uncertain": return action.kind === "ci_rerun"
       ? `${name}: the CI rerun may have been requested. Inspect the GitHub Actions run before proceeding. This write cannot be replayed.`
       : action.kind === "release_tag" || action.kind === "release_publish"
@@ -888,6 +889,16 @@ function forgeActionSummary(decision: unknown): string {
       ? `${name}: refused (${action.refusal?.reason ?? "unspecified"}): ${action.refusal?.summary ?? ""} The approval was revoked; request a new decision with fresh evidence, or report the branch to your Orchestrator.`
       : `${name}: refused (${action.refusal?.reason ?? "unspecified"}): ${action.refusal?.summary ?? ""} Nothing changed and the approval still stands; fix the cause and call execute_workflow_decision again, or report it to your Orchestrator.`;
   }
+}
+
+function workflowDecisionResponse(decision: Json): ToolResult {
+  const route = decision?.authorityEvaluation?.publicationRoute;
+  if (!route || decision.resourceSnapshot?.category !== "follow_up_issue_publication") return textResult({ decision });
+  const summary = decision.forgeAction ? forgeActionSummary(decision)
+    : decision.status === "approved"
+      ? `Approved for @${route.login}. No issue has been published. Call execute_workflow_decision with occurrenceId and resourceDigest. Do not consume manually.`
+      : `Publication ${decision.status}. No issue has been published through this decision.`;
+  return textResult({ decision, summary });
 }
 
 /** The operations a scope proposal may withhold (#4282): a Full Control boundary's own. */
@@ -3085,9 +3096,11 @@ export const TOOLS: McpTool[] = [
         { requestId: args?.requestId, resourceKey: args?.resourceKey, resourceSnapshot: args?.resourceSnapshot,
           ...(args?.ownerRule !== undefined ? { ownerRule: args.ownerRule } : {}) },
         // A merge is created only after the control plane reads the pull request through this runner.
-        args?.resourceSnapshot?.category === "pr_merge" ? Math.max(deps.requestTimeoutMs ?? CP_TIMEOUT_MS, MERGE_DECISION_TIMEOUT_MS) : undefined,
+        ["pr_merge", "follow_up_issue_publication"].includes(args?.resourceSnapshot?.category)
+          ? Math.max(deps.requestTimeoutMs ?? CP_TIMEOUT_MS, MERGE_DECISION_TIMEOUT_MS) : undefined,
       );
-      return r.ok ? textResult({ decision: r.data }) : errorResult(r.message);
+      if (r.ok) return workflowDecisionResponse(r.data);
+      return errorResult(typeof r.data?.publicationDraft === "string" ? `${r.message}\nDraft for handoff only\n${r.data.publicationDraft}` : r.message);
     },
   },
   {
@@ -3114,7 +3127,7 @@ export const TOOLS: McpTool[] = [
         "GET",
         `/api/sessions/${encodeURIComponent(target)}/workflow-decisions/${encodeURIComponent(args.occurrenceId)}`,
       );
-      return r.ok ? textResult({ decision: r.data }) : errorResult(r.message);
+      return r.ok ? workflowDecisionResponse(r.data) : errorResult(r.message);
     },
   },
   {
@@ -3205,7 +3218,7 @@ export const TOOLS: McpTool[] = [
   },
   {
     name: "execute_workflow_decision",
-    description: "Have Wollipog itself perform one approved forge action, bound to its exact snapshot, through this session's own forge login: a GitHub ci_rerun (v399, exact run or job, head and attempt; execute without consume), a GitHub release_tag or release_publish (v401, exact target and payload; execute without consume), an approved merged_branch_deletion that names pullRequest and headSha (deleted by compare-and-delete only while the remote tip is still the approved merged head and no open pull request targets the branch), a protocol-377 temporary deletion with merged:false and a matching server creation receipt (exact created tip, still default-contained, no open head or base PR), or an approved and already armed GitHub pr_merge (the canonical gh pr merge --squash --match-head-commit enqueue, never --delete-branch, after GitHub's closing references are re-read). Use it when your provider refuses the approved command, or instead of running it. Every approved GitLab follow_up_issue_publication requires this tool (target runner v436+, verified URL in decision.forgeAction.publishedIssueUrl). An approved follow_up_issue_publication in another of the campaign's repositories than the one you work in must use this instead of being consumed: a Location of that repository creates the issue with that runner's login, never yours, and decision.forgeAction names the issue and runner (v327). Pass occurrenceId and resourceDigest from get_workflow_decision. Read decision.forgeAction: a success consumes the approval once; a refusal that changed nothing leaves it approved for a retry; a stale snapshot (tip moved, dependent pull request opened, head or closures changed) revokes it and needs a new decision; an uncertain CI rerun, release write, or enqueue is never replayed (reconcile an enqueue once the PR reads MERGED), and after an uncertain publication another call only looks for the issue. Never retry a refused command through another shell, wrapper or permission change. Requires control plane and runner protocol v284.",
+    description: "Have Wollipog itself perform one approved forge action, bound to its exact snapshot, through this session's own forge login: a GitHub ci_rerun (v399, exact run or job, head and attempt; execute without consume), a GitHub release_tag or release_publish (v401, exact target and payload; execute without consume), an approved merged_branch_deletion that names pullRequest and headSha (deleted by compare-and-delete only while the remote tip is still the approved merged head and no open pull request targets the branch), a protocol-377 temporary deletion with merged:false and a matching server creation receipt (exact created tip, still default-contained, no open head or base PR), or an approved and already armed GitHub pr_merge (the canonical gh pr merge --squash --match-head-commit enqueue, never --delete-branch, after GitHub's closing references are re-read). Use it when your provider refuses the approved command, or instead of running it. For GitHub follow_up_issue_publication with authorityEvaluation.publicationRoute, use this tool exclusively with the approved account. Every approved GitLab follow_up_issue_publication requires this tool (target runner v436+, verified URL in decision.forgeAction.publishedIssueUrl). An approved follow_up_issue_publication in another of the campaign's repositories than the one you work in must use this instead of being consumed: a Location of that repository creates the issue with that runner's login, never yours, and decision.forgeAction names the issue and runner (v327). Pass occurrenceId and resourceDigest from get_workflow_decision. Read decision.forgeAction: a success consumes the approval once; a refusal that changed nothing leaves it approved for a retry; a stale snapshot (tip moved, dependent pull request opened, head or closures changed) revokes it and needs a new decision; an uncertain CI rerun, release write, or enqueue is never replayed (reconcile an enqueue once the PR reads MERGED), and after an uncertain publication another call only looks for the issue. Never retry a refused command through another shell, wrapper or permission change. Requires control plane and runner protocol v284.",
     inputSchema: {
       type: "object",
       properties: {

@@ -388,6 +388,7 @@ export function RequestCard({
   ].filter(Boolean) : readOnly ? [
     // Facts only: what is being decided, never a control that would act on it.
     workflowDecision ? <WorkflowDecisionSummary key="decision" occurrenceId={workflowDecision.occurrenceId} snapshot={workflowDecision.resourceSnapshot} authority={workflowDecision.authority}
+      publicationRoute={workflowDecision.authorityEvaluation?.publicationRoute}
       authorityReason={workflowDecision.authorityEvaluation?.reason} scopeDecisionDetails={request.scopeDecisionDetails}
       nonBlocking={request.async === true}
       {...(request.scopeMaxIssuesIncrease ? { scopeMaxIssuesIncrease: request.scopeMaxIssuesIncrease } : {})}
@@ -457,6 +458,7 @@ export function RequestCard({
     locationSwitch ? <LocationSwitchSummary key="decision" snapshot={locationSwitch} chosenLocationId={chosenLocationId}
       onChoose={setChosenLocation} /> : null,
     workflowDecision && !evidence && !locationSwitch ? <WorkflowDecisionSummary key="decision" occurrenceId={workflowDecision.occurrenceId} snapshot={workflowDecision.resourceSnapshot} authority={workflowDecision.authority}
+      publicationRoute={workflowDecision.authorityEvaluation?.publicationRoute}
       authorityReason={workflowDecision.authorityEvaluation?.reason} scopeDecisionDetails={request.scopeDecisionDetails}
       nonBlocking={request.async === true}
       {...(request.scopeMaxIssuesIncrease ? { scopeMaxIssuesIncrease: request.scopeMaxIssuesIncrease } : {})}

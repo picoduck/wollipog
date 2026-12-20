@@ -1660,6 +1660,8 @@ const PROTOCOL_VERSION_HISTORY: readonly number[] = [
   // 440: Owner-only, catalog-bound host operations with one-shot managed execution (#5352).
   440,
   // v441 slot
+  // 441: Verify the GitHub campaign publisher before approval and bind managed creation to that account.
+  441,
   // v442 slot
   // v443 slot
   // v444 slot

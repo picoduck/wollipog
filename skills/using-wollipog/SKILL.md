@@ -1172,6 +1172,18 @@ For GitLab, name the host and full namespace (for example `gitlab.example.com/gr
 Always use `execute_workflow_decision` after approval, including in your own project. The target
 Location needs runner protocol v436+ and a configured `glab` login. Record the verified link from
 `decision.forgeAction.publishedIssueUrl`. Never consume a GitLab publication manually.
+For GitHub in Full Control (v441), read `authorityEvaluation.publicationRoute`. When present,
+check the account, destination and entire draft. After approval, use only
+`execute_workflow_decision` with the occurrence ID and resource digest. Approval alone publishes
+nothing. A changed payload or account needs fresh approval. Another campaign repository uses
+its own Location. Outside the campaign, only the owner may approve one issue through the
+requesting session's verified account. This leaves repository access and scope unchanged.
+If preflight refuses the route, follow its recovery step or hand the screened draft to the
+owner for independent review. Never substitute a login. After an uncertain write, retry the
+same occurrence only to observe it. Report the verified link from `forgeAction.publishedIssueUrl`
+when `publicationVerified` is true.
+
+For decisions without a publication route, the following compatibility rules apply.
 On control plane v373+, an approved publication in your own GitHub campaign repository may also use
 `execute_workflow_decision`. It consumes the exact approval, creates the issue through that
 repository's runner, and reads the approved title, body and labels back from the forge.

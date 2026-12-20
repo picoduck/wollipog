@@ -60,3 +60,24 @@ for (const [device, viewport] of [["desktop", { width: 1440, height: 1000 }], ["
     if (process.env.FOLLOW_UP_APPROVAL_EVIDENCE_DIR) await section.screenshot({ path: `${process.env.FOLLOW_UP_APPROVAL_EVIDENCE_DIR}/limit-editor-${device}.png` });
   });
 }
+
+for (const width of [360, 1440]) for (const theme of ["light", "dark"]) {
+  test(`publication identity and eight approvals fit at ${width}px in ${theme} mode (#5353)`, async ({ page }) => {
+    await page.setViewportSize({ width, height: width === 360 ? 800 : 900 });
+    await page.goto(`/request-surfaces-e2e.html?scenario=follow-up-batch&theme=${theme}&stress=1`);
+    await page.getByRole("button", { name: "Review 8 Follow-Up Approvals" }).click();
+    const dialog = page.getByRole("dialog", { name: "Owner Approval" });
+    const account = dialog.getByText("@example-publishing-account-long-name", { exact: false }).first();
+    await account.scrollIntoViewIfNeeded();
+    await expect(account).toBeInViewport({ ratio: 1 });
+    await expect(dialog).toContainText("Campaign access stays unchanged.");
+    await expect(dialog.locator("section")).toHaveCount(8);
+    const approve = dialog.getByRole("button", { name: "Approve All 8 Payloads" });
+    await expect(approve).toBeInViewport({ ratio: 1 });
+    expect(await dialog.evaluate(node => [node, ...node.querySelectorAll(".modal-body, .facts, dd, pre")].every(
+      el => el.scrollWidth <= el.clientWidth + 1))).toBe(true);
+    await dialog.locator("pre").last().scrollIntoViewIfNeeded();
+    await expect(dialog.locator("pre").last()).toBeInViewport();
+    await expect(approve).toBeInViewport({ ratio: 1 });
+  });
+}

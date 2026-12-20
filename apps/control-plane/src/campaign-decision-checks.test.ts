@@ -39,6 +39,14 @@ function harness(answer: Answer = (kind) => ({ verdict: HEALTHY_VERDICTS[kind]! 
   const hub = new Hub(db);
   hub.isRunnerOnline = () => true; hub.sessionChangedById = () => {}; hub.sendToRunner = () => true;
   hub.requestFromRunner = async (_runner, requestId, message) => {
+    if (message.type === "forge_decision_action" && message.action.kind === "issue_publication_inspect") {
+      return { type: "forge_decision_action_result", requestId, sessionId: message.sessionId, occurrenceId: message.occurrenceId,
+        outcome: "publication_inspected", publisher: { login: "fixture", accountId: 42 } };
+    }
+    if (message.type === "forge_decision_action" && message.action.kind === "issue_publication") {
+      return { type: "forge_decision_action_result", requestId, sessionId: message.sessionId, occurrenceId: message.occurrenceId,
+        outcome: "published", issue: 101 };
+    }
     if (message.type === "campaign_issue_scope") {
       if (message.operation === "failed_run_inspect") return { type: "campaign_issue_scope_result", requestId, sessionId: message.sessionId, ok: true,
         repository: "team/repo", failedRun: { ...message.evidence, checkRunId: 456, checkName: "Broken Check" } };
@@ -47,7 +55,7 @@ function harness(answer: Answer = (kind) => ({ verdict: HEALTHY_VERDICTS[kind]! 
         publicationDigest: issueEvidenceDigest({ sanitizedTitle: message.sanitizedTitle, sanitizedBody: message.sanitizedBody, labels: message.labels }) };
       return { type: "campaign_issue_scope_result", requestId, sessionId: message.sessionId, ok: true, repository: "team/repo",
         ...(message.operation === "synchronize" ? { revision: message.scope.revision } : message.operation === "grant_issue_numbers" ? { issueNumbersGrant: "applied" as const } : { candidates: (message.issues ?? [100]).map((number) =>
-          ({ issue: { repository: "team/repo", number }, title: `Issue ${number}`, source: "sub_issue" as const })) }) };
+          ({ issue: { repository: "team/repo", number }, title: message.publication?.sanitizedTitle ?? `Issue ${number}`, source: "sub_issue" as const })) }) };
     }
     if (message.type === "github_issue_closure") {
       if (message.operation !== "inspect") throw new Error("These tests never execute a closure");
@@ -166,6 +174,11 @@ for (const scenario of ["owned failure", "old direct requester", "old aggregator
             (scenario === "no evidence" ? "" : "\nhttps://github.com/team/repo/actions/runs/123" +
               (scenario === "workflow only" ? "" : "/job/321")),
           labels: [], recommendationId: recommendation.id } });
+      if (scenario === "old runner" || scenario === "old aggregator runner") {
+        assert.equal(result.errorDetails?.code, "publication_runner_unsupported");
+        assert.equal(inspections, 0);
+        return;
+      }
       if (scenario === "unsafe payload") {
         assert.equal(result.errorDetails?.code, "title_mismatch");
         assert.equal(inspections, 0);
@@ -175,8 +188,7 @@ for (const scenario of ["owned failure", "old direct requester", "old aggregator
         assert.equal(h.calls("follow_up_relatedness").length, verified ? 0 : 1);
         const snapshot = result.data!.resourceSnapshot;
         assert.ok(snapshot.category === "follow_up_issue_publication");
-        assert.equal(snapshot.issueAdmission?.relatedness?.basis, scenario === "old runner" ? undefined
-          : verified ? "failed_campaign_run" : "decision_model");
+        assert.equal(snapshot.issueAdmission?.relatedness?.basis, verified ? "failed_campaign_run" : "decision_model");
         if (scenario === "aggregator failure") assert.deepEqual(snapshot.issueAdmission?.relatedness,
           { basis: "failed_campaign_run", repository: "team/repo", pullRequest: 10, headSha: "a".repeat(40), runId: 123,
             jobId: 321, checkRunId: 456, checkName: "Broken Check", requiredCheck: { checkRunId: 789, checkName: "Required Summary" } });
@@ -185,8 +197,8 @@ for (const scenario of ["owned failure", "old direct requester", "old aggregator
         if (scenario === "old direct requester" || scenario === "old aggregator requester") return;
         assert.ok(h.svc.resolveWorkflowDecision("root", "child", result.data!.occurrenceId, { outcome: "approve" },
           "orchestrator", { kind: "agent", id: "root" }, () => true).ok);
-        const consumed = await h.svc.consumeWorkflowDecision("child", result.data!.occurrenceId, { resourceSnapshot: snapshot });
-        assert.ok(consumed.ok, consumed.error ?? "consume publication");
+        const consumed = await h.svc.executeWorkflowDecision("child", result.data!.occurrenceId, { resourceDigest: result.data!.resourceDigest });
+        assert.equal(consumed.data?.status, "consumed", consumed.error ?? "execute publication");
         if (scenario === "read timeout") assert.equal(inspections, 1, "a failed read goes straight to the ordinary check");
       }
     } finally { h.db.close(); }

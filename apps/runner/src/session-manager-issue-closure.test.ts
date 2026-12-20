@@ -1448,3 +1448,44 @@ test("forgeDecisionAction refuses old-repository merge and deletion after runner
   await runMidflightSwitch("branch_deletion");
   await runMidflightSwitch("pr_merge_enqueue");
 });
+
+test("#5353 external GitHub publication checks identity, duplicates and exact readback through the requester only", async t => {
+  const f = fixture(t);
+  const repository = "outside/project";
+  const publisher = { login: "fixture", accountId: 42 };
+  const action = { kind: "issue_publication" as const, repository, publisher, title: "[Bug]: A repair", body: "Exact body", labels: ["bug"] };
+  const issue = { number: 21, title: action.title, body: action.body, labels: [{ name: "bug" }],
+    html_url: "https://github.com/outside/project/issues/21", user: { login: "fixture", id: 42 } };
+  let changed = false, duplicate = false, mismatch = false;
+  let writes = 0;
+  const gh: GhRunner = async args => {
+    const answer = (data: unknown) => ({ code: null, timedOut: false, stdout: JSON.stringify(data), stderr: "" });
+    if (args.includes("POST")) { writes++; return answer(issue); }
+    if (args.at(-1) === "user") return answer(changed ? { login: "fixture", id: 43 } : issue.user);
+    if (args.at(-1) === "repos/outside/project") return answer({ full_name: repository, has_issues: true,
+      archived: false, disabled: false, permissions: { push: true } });
+    if (args.includes("search/issues")) return answer({ total_count: 0, incomplete_results: false, items: [] });
+    if (args.at(-1)?.includes("per_page=100")) return answer(duplicate ? [{ ...issue, title: "A repair" }] : []);
+    assert.equal(args.at(-1), "repos/outside/project/issues/21");
+    return answer(mismatch ? { ...issue, labels: [] } : issue);
+  };
+  const run = (sent: import("@wollipog/protocol").ForgeDecisionAction) => f.manager().forgeDecisionAction({
+    type: "forge_decision_action", requestId: "external", occurrenceId: "one", sessionId,
+    requesterPublicationWorkspaceId: "repo", action: sent,
+  }, { gh });
+  assert.deepEqual((await run({ kind: "issue_publication_inspect", repository, labeled: true })).publisher, publisher);
+  changed = true;
+  assert.equal((await run(action)).outcome, "refused");
+  changed = false; duplicate = true;
+  assert.equal((await run(action)).outcome, "refused");
+  assert.equal(writes, 0);
+  duplicate = false; mismatch = true;
+  const created = await run(action);
+  assert.equal(created.issue, 21);
+  assert.equal(created.publicationReadBack, undefined);
+  assert.equal((await run(action)).outcome, "uncertain");
+  mismatch = false;
+  const read = await run({ ...action, kind: "issue_publication_observe", issue: 21 });
+  assert.equal(read.publicationReadBack, true);
+  assert.equal(writes, 1);
+});

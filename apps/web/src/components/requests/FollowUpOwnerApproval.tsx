@@ -73,7 +73,8 @@ export function FollowUpOwnerApproval({ session, requests, onSessionUpdate }: {
       {refusal && <Notice tone="warning">{refusal}</Notice>}
       {review.map((request, index) => <section className="field" key={request.requestId}>
         <h3>{index + 1}. {request.workflowDecision!.category === "campaign_follow_up_admission" ? "Follow-Up Admission" : "Issue Publication"}</h3>
-        <WorkflowDecisionSummary snapshot={request.workflowDecision!.resourceSnapshot} />
+        <WorkflowDecisionSummary snapshot={request.workflowDecision!.resourceSnapshot}
+          publicationRoute={request.workflowDecision!.authorityEvaluation?.publicationRoute} />
       </section>)}
       {failure && <Notice tone="danger" role="alert" title="Approval Results Need Review">{failure}</Notice>}
     </Modal>}

@@ -22,16 +22,18 @@
  *   names that repository, then this module creates the issue behind a durable fence.
  */
 import type {
+  GitHubPublisher,
   ForgeDecisionAction,
   ForgeDecisionActionOutcome,
   ForgeDecisionActionRefusalReason,
 } from "@wollipog/protocol";
 import { createHash } from "node:crypto";
 import {
-  forgeActionBranchName, normalizeCiRerunTarget, normalizeReleaseAssets, normalizeReleaseDecision,
+  campaignPublicationTitle, forgeActionBranchName, normalizeCiRerunTarget, normalizeReleaseAssets, normalizeReleaseDecision,
   releaseDecisionPayloadBytes, releasePublishMutation, releaseTagPayload,
   type ReleaseForgeAction, type ReleasePublishDecisionSnapshot,
 } from "@wollipog/protocol";
+import { githubPublicationTitles } from "./campaign-issue-scope.js";
 import { classifyGhFailure, type GhRunner } from "./campaign-forge-status.js";
 
 const REPOSITORY = /^[A-Za-z0-9][A-Za-z0-9-]{0,38}\/[A-Za-z0-9._-]{1,100}$/u;
@@ -548,6 +550,34 @@ export interface IssuePublicationSteps {
   withPayloadFile: <T>(payload: string, use: (path: string) => Promise<T>) => Promise<T>;
 }
 
+/** Probe only the target Location's native login. GitHub may silently drop labels when
+ * the caller lacks push permission, so a labeled draft needs that permission up front. */
+export async function inspectGitHubPublisher(repository: string, labeled: boolean, gh: GhRunner): Promise<GitHubPublisher | null> {
+  if (!REPOSITORY.test(repository)) return null;
+  const read = async (endpoint: string) => {
+    const result = await gh(["api", "--hostname", "github.com", "-X", "GET", endpoint]);
+    return result.code === null && !result.timedOut ? record(parseJsonOrNull(result.stdout)) : null;
+  };
+  const repo = await read(`repos/${repository}`);
+  if (typeof repo?.full_name !== "string" || repo.full_name.toLowerCase() !== repository.toLowerCase() ||
+      repo.has_issues !== true || repo.archived !== false || repo.disabled !== false ||
+      labeled && record(repo.permissions)?.push !== true) return null;
+  const user = await read("user");
+  return typeof user?.login === "string" && /^[a-z0-9][a-z0-9-]{0,38}$/iu.test(user.login) &&
+    typeof user.id === "number" && Number.isSafeInteger(user.id) && user.id > 0
+    ? { login: user.login, accountId: user.id } : null;
+}
+
+async function sameAccount(gh: GhRunner, publisher: GitHubPublisher): Promise<boolean> {
+  const login = await gh(["api", "--hostname", "github.com", "-X", "GET", "user"]);
+  return login.code === null && !login.timedOut && matchesPublisher(parseJsonOrNull(login.stdout), publisher);
+}
+
+function matchesPublisher(value: unknown, publisher: GitHubPublisher): boolean {
+  const user = record(value);
+  return user?.id === publisher.accountId && user.login === publisher.login;
+}
+
 /** Create the approved issue once, through this runner's own `gh` login. The answer must name an
  * issue of the approved repository; anything short of that may have created one, so it is uncertain
  * and never repeated. */
@@ -560,12 +590,35 @@ export async function executeIssuePublication(
       !Array.isArray(action.labels) || action.labels.some((label) => typeof label !== "string")) {
     return refused("repository_mismatch", "The decision does not name an issue this runner can create.");
   }
+  if (action.publisher) {
+    try {
+      if (!await sameAccount(gh, action.publisher)) {
+        return refused("publication_refused", "The approved GitHub account changed. Restore it or request fresh approval.");
+      }
+      const matches = await githubPublicationTitles(async (_, args) => {
+        const result = await gh(args);
+        if (result.code !== null || result.timedOut) throw new Error("Duplicate check failed");
+        return result.stdout;
+      }, action.repository, action.title);
+      if (matches.some(row => campaignPublicationTitle(row.title) === campaignPublicationTitle(action.title))) {
+        return refused("publication_refused", "An issue with this subject already exists. Review duplicates before requesting publication again.");
+      }
+      const current = await inspectGitHubPublisher(action.repository, action.labels.length > 0, gh);
+      if (!current || current.accountId !== action.publisher.accountId || current.login !== action.publisher.login) {
+        return refused("publication_refused", "The approved GitHub account or repository is unavailable. Restore it or request fresh approval.");
+      }
+    } catch {
+      return refused("publication_refused", "GitHub publication checks failed. Retry once the repository can be read.");
+    }
+  }
   // An earlier attempt, even from before a restart, may have created it.
   if (!steps.fence()) return { outcome: "uncertain" };
   const created = await steps.withPayloadFile(JSON.stringify({ title: action.title, body: action.body, labels: action.labels }),
     (path) => gh(["api", "--hostname", "github.com", "-X", "POST", `repos/${action.repository}/issues`, "--input", path]));
   if (created.code === null) {
-    const issue = publishedIssueNumber(record(parseJsonOrNull(created.stdout)), action.repository);
+    const row = record(parseJsonOrNull(created.stdout));
+    if (action.publisher && !matchesPublisher(row?.user, action.publisher)) return { outcome: "uncertain" };
+    const issue = publishedIssueNumber(row, action.repository);
     return issue === null ? { outcome: "uncertain" } : { outcome: "published", issue };
   }
   if (created.timedOut) return { outcome: "uncertain" };
@@ -590,14 +643,21 @@ export async function observeIssuePublication(
   gh: GhRunner,
 ): Promise<ForgeDecisionActionResult & { issue?: number }> {
   if (!REPOSITORY.test(action.repository)) return { outcome: "uncertain" };
+  if (action.publisher && !await sameAccount(gh, action.publisher)) return { outcome: "uncertain" };
+  const matches = (row: Record<string, unknown> | null) => {
+    if (!row || row.pull_request || row.title !== action.title ||
+        (typeof row.body === "string" ? row.body : "").trimEnd() !== action.body.trimEnd()) return false;
+    if (!action.publisher) return true;
+    if (!matchesPublisher(row.user, action.publisher) || !Array.isArray(row.labels) || !action.labels) return false;
+    const labels = row.labels.map(label => record(label)?.name).sort();
+    return labels.length === action.labels.length && [...action.labels].sort().every((label, i) => labels[i] === label);
+  };
   if (action.issue !== undefined) {
     if (!Number.isSafeInteger(action.issue) || action.issue < 1) return { outcome: "uncertain" };
     const known = await gh(["api", "--hostname", "github.com", "-X", "GET", `repos/${action.repository}/issues/${action.issue}`]);
     if (known.code !== null) return { outcome: "uncertain" };
     const row = record(parseJsonOrNull(known.stdout));
-    const issue = row && !row.pull_request && row.title === action.title &&
-      (typeof row.body === "string" ? row.body : "").trimEnd() === action.body.trimEnd()
-      ? publishedIssueNumber(row, action.repository) : null;
+    const issue = matches(row) ? publishedIssueNumber(row, action.repository) : null;
     return issue === action.issue ? { outcome: "already_published", issue } : { outcome: "uncertain" };
   }
   const read = await gh(["api", "--hostname", "github.com", "-X", "GET",
@@ -605,9 +665,10 @@ export async function observeIssuePublication(
   if (read.code !== null) return { outcome: "uncertain" };
   const rows = parseJsonOrNull(read.stdout);
   if (!Array.isArray(rows)) return { outcome: "uncertain" };
-  for (const value of rows) {
-    const row = record(value);
-    if (!row || row.pull_request || row.title !== action.title || (typeof row.body === "string" ? row.body : "").trimEnd() !== action.body.trimEnd()) continue;
+  const candidates = rows.map(record).filter(matches);
+  if (action.publisher && candidates.length !== 1) return { outcome: "uncertain" };
+  // Legacy decisions without a publisher keep their first valid match.
+  for (const row of candidates) {
     const issue = publishedIssueNumber(row, action.repository);
     if (issue !== null) return { outcome: "already_published", issue };
   }

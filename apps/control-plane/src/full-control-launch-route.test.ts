@@ -113,6 +113,11 @@ function fixture(options: { runtime?: RunnerRuntimeInfo; protocolVersion?: numbe
   let receipts: ((message: Extract<Parameters<SessionsService["onDurablePromptReceipt"]>[1], { type: "durable_session_command_result" }>) => void) | null = null;
   hub.sendToRunner = (runnerId, message) => {
     sent.push(message);
+    if (message.type === "forge_decision_action" && message.action.kind === "issue_publication_inspect") {
+      queueMicrotask(() => hub.resolveRunnerRequest({ type: "forge_decision_action_result", requestId: message.requestId,
+        sessionId: message.sessionId, occurrenceId: message.occurrenceId, outcome: "publication_inspected",
+        publisher: { login: "fixture", accountId: 42 } }, runnerId));
+    }
     if (message.type === "start_session") starts.push(message);
     if (message.type === "campaign_launch_inspect") {
       const answer = state.inspect(message);
@@ -9311,12 +9316,25 @@ test("a follow-up in a repository excluded for its runner's version is refused b
     const again = await ask(f, child, publicationIn("below/repo"), "ask-again");
     assert.equal(again.ok, false);
     assert.match(again.error!, NAMES_THE_FLOOR);
+    assert.equal(again.errorDetails?.publicationDraft, undefined, "incomplete drafts stay private");
+    const safe = { category: "follow_up_issue_publication" as const, repository: "below/repo", labels: ["bug"],
+      sanitizedTitle: "Repair the Excluded Repository",
+      sanitizedBody: "## Problem\nFailure\n## Proposed Behavior\nRepair\n## Acceptance Criteria\n- Test recovery\n## Security and Compatibility\nNo change" };
+    const handoff = await ask(f, child, safe, "screened-handoff");
+    assert.match(handoff.error!, NAMES_THE_FLOOR);
+    assert.equal(handoff.errorDetails?.code, "publication_location_excluded");
+    assert.deepEqual(JSON.parse(String(handoff.errorDetails?.publicationDraft)), {
+      repository: safe.repository, labels: safe.labels, sanitizedTitle: safe.sanitizedTitle, sanitizedBody: safe.sanitizedBody });
+    assert.equal(f.db.workflowDecisionByRequestId(child, "screened-handoff"), null);
 
     // Once it joins, the ordinary route applies again. The join is a boundary change, which revokes
     // what was approved under the old one, so that takes a new approval.
     registerBelow(f, CAMPAIGN_LOCATION_GATES_MIN_PROTOCOL);
     await c.locations.runnerReconnected("below");
     assert.equal(f.db.workflowDecisionByOccurrence(occurrenceId)!.status, "revoked");
+    const incompatible = await ask(f, child, publicationIn("below/repo"), "old-publisher");
+    assert.equal(incompatible.errorDetails?.code, "publication_runner_unsupported");
+    registerBelow(f, PROTOCOL_VERSION);
     const fresh = await ask(f, child, publicationIn("below/repo"), "ask-after-joining");
     assert.equal(fresh.ok, true, fresh.error ?? "");
     assert.equal(personApproves(f, c.rootId, child, fresh.data!.occurrenceId).ok, true);
@@ -9340,7 +9358,9 @@ test("a repository that was never in the campaign keeps its rule: a person's app
     assert.equal(asked.data!.authority, "human");
     assert.equal(personApproves(f, c.rootId, child, asked.data!.occurrenceId).ok, true);
     const consumed = await f.sessions.consumeWorkflowDecision(child, asked.data!.occurrenceId, { resourceSnapshot: asked.data!.resourceSnapshot });
-    assert.equal(consumed.ok, true, consumed.error ?? "");
+    assert.equal(consumed.ok, false);
+    assert.match(consumed.error!, /execute_workflow_decision/u);
+    assert.equal(asked.data!.authorityEvaluation?.publicationRoute?.external, true);
   } finally { await c.server.close(); f.db.close(); }
 });
 
@@ -9450,7 +9470,7 @@ async function mergeHeldAtPreflight(f: ReturnType<typeof fixture>) {
   const actions: unknown[] = [];
   const send = f.hub.sendToRunner.bind(f.hub);
   f.hub.sendToRunner = (runnerId, message) => {
-    if (message.type === "forge_decision_action") { actions.push(message.action); return true; }
+    if (message.type === "forge_decision_action" && message.action.kind !== "issue_publication_inspect") { actions.push(message.action); return true; }
     if (message.type === "reconcile_workflow_action") {
       queueMicrotask(() => f.hub.resolveRunnerRequest({ type: "workflow_action_reconciliation_result", requestId: message.requestId, sessionId: message.sessionId,
         occurrenceId: message.occurrenceId, accepted: true, commandDigest: createHash("sha256").update(message.command, "utf8").digest("hex"), forgeHeadSha: message.expectedHeadSha }, runnerId));
@@ -10213,7 +10233,8 @@ test("while an old runner's Location holds a repository no read has named, a per
     assert.equal(f.db.workflowDecisionByOccurrence(m.occurrenceId)!.status, "approved");
     const again = await approved(publicationIn("elsewhere/repo"), "elsewhere-follow-up-again");
     const named = await f.sessions.consumeWorkflowDecision(m.child, again.occurrenceId, { resourceSnapshot: again.resourceSnapshot });
-    assert.equal(named.ok, true, named.error ?? "");
+    assert.equal(named.ok, false);
+    assert.match(named.error!, /execute_workflow_decision/u);
     assert.equal(f.db.campaignForgeObservingRunner(m.rootId, "elsewhere/repo", () => true)?.runnerId, "r");
     await stillRefused(f, m.rootId, m.child, "once named");
   } finally { await m.server.close(); f.db.close(); }
@@ -11460,6 +11481,8 @@ test("a revived Location's requester is no longer exempt for the repository an e
     const below = f.db.addProjectLocation(c.p.project.id, { runnerId: "below", workspaceId: "z", addedByUserId: f.human.userId });
     await c.locations.locationAdded(below.id, f.human);
     const inBelow = childAt(f, c.rootId, "below", "z", "child-in-below");
+    // The exemption permits the request. Publisher verification independently needs a current runner.
+    registerBelow(f, PROTOCOL_VERSION);
     const exempt = await ask(f, inBelow, publicationIn("below/repo"), "exempt-before");
     assert.equal(exempt.ok, true, "the Location's own requester acts in its own repository");
     // Detached and revived: same id, a folder that may hold another repository now, and no read since.
@@ -11510,6 +11533,8 @@ test("a Location whose folder changes in place loses its own requester's exempti
     else await c.locations.include(c.rootId, below.id, f.human);
     assert.equal(c.policy().excludedLocations!.find((item) => item.locationId === below.id)?.repository, "below/repo", `${added}: named`);
     const inBelow = childAt(f, c.rootId, "below", "z", "child-in-below");
+    // The exemption permits the request. Publisher verification independently needs a current runner.
+    registerBelow(f, PROTOCOL_VERSION);
     const exempt = await ask(f, inBelow, publicationIn("below/repo"), "exempt-before-move");
     assert.equal(exempt.ok, true, "the Location's own requester acts in its own repository");
     // The runner registers again with workspace z pointing at another folder: same Location, no revival.
@@ -11562,6 +11587,8 @@ test("an exclusion read on an old runner records its repository lower-cased, so 
     await c.locations.locationAdded(below.id, f.human);
     assert.equal(c.policy().excludedLocations!.find((item) => item.locationId === below.id)?.repository, "below/repo");
     const inBelow = childAt(f, c.rootId, "below", "z", "child-in-below");
+    // The exemption permits the request. Publisher verification independently needs a current runner.
+    registerBelow(f, PROTOCOL_VERSION);
     const own = await ask(f, inBelow, publicationIn("below/repo"), "own-mixed-case");
     assert.equal(own.ok, true, own.error ?? "");
   } finally { await c.server.close(); f.db.close(); }

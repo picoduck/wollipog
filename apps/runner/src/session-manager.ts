@@ -20,7 +20,7 @@ import type { CampaignForgeObserveMessage, CampaignForgeObserveResultMessage, Gi
 import { contextGhRunner, observeForgeStatus, type GhRunner } from "./campaign-forge-status.js";
 import { ciRerunResourceKey, releaseDecisionResourceKey, sameForgeMergeQueueFacts } from "@wollipog/protocol";
 import { githubMergeQueueFacts } from "./pull-request-queue.js";
-import { executeBranchDeletion, executeCiRerun, executeReleaseDecision, inspectCiRerunJob, executeTemporaryBranch, executeIssuePublication, executePullRequestEnqueue, observeIssuePublication, observePullRequestMerge, observePullRequestRetirement } from "./forge-decision-action.js";
+import { executeBranchDeletion, executeCiRerun, executeReleaseDecision, inspectCiRerunJob, executeTemporaryBranch, inspectGitHubPublisher, executeIssuePublication, executePullRequestEnqueue, observeIssuePublication, observePullRequestMerge, observePullRequestRetirement } from "./forge-decision-action.js";
 import { antigravityCampaignBrokerGuidance, campaignBrokerNodeSupported, campaignPackageCache, campaignPackageStore, runCampaignCommand } from "./campaign-command-broker.js";
 import { parseCampaignCommand, parseCampaignForge, type CampaignCommandResultMessage, type RunCampaignCommandMessage } from "@wollipog/protocol";
 import { runCampaignForge } from "./campaign-forge-broker.js";
@@ -24173,7 +24173,17 @@ export class SessionManager {
   ): Promise<ForgeDecisionActionResultMessage> {
     const base = { type: "forge_decision_action_result" as const, requestId: message.requestId,
       sessionId: message.sessionId, occurrenceId: message.occurrenceId };
-    if (message.action?.kind === "issue_publication" || message.action?.kind === "issue_publication_observe") {
+    if (message.action?.kind === "issue_publication_inspect" || message.action?.kind === "issue_publication" || message.action?.kind === "issue_publication_observe") {
+      if (message.requesterPublicationWorkspaceId !== undefined) {
+        const meta = this.store.readMeta(message.sessionId);
+        if (!meta || !meta.workspaceId || meta.workspaceId !== message.requesterPublicationWorkspaceId || message.location ||
+            meta.context?.kind === "wsl" || (message.action.kind !== "issue_publication_inspect" && !message.action.publisher)) {
+          return { ...base, outcome: "refused", refusal: { reason: "repository_mismatch",
+            summary: "The requester's own GitHub account could not be verified. No issue was created." } };
+        }
+        const gh = options.gh ?? contextGhRunner(meta.context, parsePath(tmpdir()).root, options.agentEnv?.(meta) ?? {});
+        return { ...base, ...await this.runIssuePublication(message, gh) };
+      }
       return { ...base, ...await this.issuePublicationAtLocation(message, options.gh, options.glab) };
     }
     const meta = this.store.readMeta(message.sessionId);
@@ -24750,8 +24760,8 @@ export class SessionManager {
   private async issuePublicationAtLocation(
     message: ForgeDecisionActionMessage,
     gh?: GhRunner, glab?: GlabRunner,
-  ): Promise<{ outcome: ForgeDecisionActionOutcome; refusal?: { reason: ForgeDecisionActionRefusalReason; summary: string }; issue?: number; issueUrl?: string }> {
-    const action = message.action as Extract<ForgeDecisionAction, { kind: "issue_publication" | "issue_publication_observe" }>;
+  ): Promise<{ outcome: ForgeDecisionActionOutcome; refusal?: { reason: ForgeDecisionActionRefusalReason; summary: string }; issue?: number; issueUrl?: string; publisher?: ForgeDecisionActionResultMessage["publisher"] }> {
+    const action = message.action as Extract<ForgeDecisionAction, { kind: "issue_publication_inspect" | "issue_publication" | "issue_publication_observe" }>;
     const unusable = (summary: string) => ({ outcome: "refused" as const, refusal: { reason: "repository_mismatch" as const, summary } });
     const location = message.location;
     // Frames are not validated on the wire.
@@ -24772,6 +24782,17 @@ export class SessionManager {
     }
     // Every `gh` call names its repository, so it runs from the filesystem root and reads nothing of the checkout.
     const forge = gh ?? contextGhRunner({ kind: "native" }, parsePath(tmpdir()).root);
+    return this.runIssuePublication(message, forge, gitlab, glab);
+  }
+
+  private async runIssuePublication(message: ForgeDecisionActionMessage, forge: GhRunner,
+    gitlab?: ReturnType<typeof gitlabIssueOrigin>, glab?: GlabRunner): Promise<Omit<ForgeDecisionActionResultMessage, "type" | "requestId" | "sessionId" | "occurrenceId">> {
+    const action = message.action as Extract<ForgeDecisionAction, { kind: "issue_publication_inspect" | "issue_publication" | "issue_publication_observe" }>;
+    if (action.kind === "issue_publication_inspect") {
+      const publisher = !gitlab && await inspectGitHubPublisher(action.repository, action.labeled, forge).catch(() => null);
+      return publisher ? { outcome: "publication_inspected", publisher }
+        : { outcome: "refused", refusal: { reason: "forge_unavailable", summary: "Verify the GitHub account, issue tracker and label permissions." } };
+    }
     const directory = "location-issue-publications";
     const digest = createHash("sha256").update(JSON.stringify(action)).digest("hex");
     try {
@@ -24793,7 +24814,15 @@ export class SessionManager {
         ? await gitlabIssuePublication(action, gitlab, glab ?? contextGlabRunner({ kind: "native" }, parsePath(tmpdir()).root), steps)
         : action.kind === "issue_publication_observe" ? await observeIssuePublication(action, forge)
         : await executeIssuePublication(action, forge, steps);
-      this.log(JSON.stringify({ event: "forge_decision_action_result", sessionId: message.sessionId, workspaceId: location.workspaceId,
+      if (message.requesterPublicationWorkspaceId && result.issue !== undefined) {
+        // No campaign Location can read this issue. Only this same session can verify it.
+        // Keep the creation receipt even if readback fails, so retries only observe that number.
+        const read = action.kind === "issue_publication_observe" ? result :
+          await observeIssuePublication({ ...action, kind: "issue_publication_observe", issue: result.issue }, forge).catch(() => null);
+        return read?.outcome === "already_published" && read.issue === result.issue
+          ? { ...result, publicationReadBack: true } : result;
+      }
+      this.log(JSON.stringify({ event: "forge_decision_action_result", sessionId: message.sessionId, workspaceId: message.location?.workspaceId,
         occurrenceId: message.occurrenceId, kind: action.kind, outcome: result.outcome, ...(result.refusal ? { reason: result.refusal.reason } : {}) }));
       return result;
     } catch {

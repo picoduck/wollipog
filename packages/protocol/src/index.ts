@@ -768,6 +768,7 @@ export const RUNNER_CAPABILITY_MIN_PROTOCOL = {
   locationForgeObservation: 326,
   /** v327 creates an approved follow-up issue in a named Location's repository (#4119). */
   locationIssuePublication: 327,
+  githubPublicationIdentity: 441,
   /** v436 creates and verifies follow-up issues through the target GitLab login (#5320). */
   gitlabIssuePublication: 436,
   antigravitySkillReads: 437,

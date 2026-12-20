@@ -42,9 +42,17 @@ function harness(full = true, maximum = 5, issues = [100], databasePath = ":memo
   }
   const hub = new Hub(db);
   hub.isRunnerOnline = () => true; hub.sessionChangedById = () => {}; hub.sendToRunner = () => true;
-  const state = { publicationOk: true, subjectSearch: true, executes: 0, openPR: false as boolean | number, delivery: [] as Array<{number:number;headSha:string;mergeCommitSha:string}>, publicationTitles: {} as Record<number,string>,
+  const state = { publishedIssue: 101, publicationOk: true, subjectSearch: true, executes: 0, openPR: false as boolean | number, delivery: [] as Array<{number:number;headSha:string;mergeCommitSha:string}>, publicationTitles: {} as Record<number,string>,
     epicMembers: undefined as IssueClosureEpicMembers | undefined, closureMessages: [] as unknown[] };
   hub.requestFromRunner = async (_runner, requestId, message) => {
+    if (message.type === "forge_decision_action" && message.action.kind === "issue_publication_inspect") {
+      return { type: "forge_decision_action_result", requestId, sessionId: message.sessionId, occurrenceId: message.occurrenceId,
+        outcome: "publication_inspected", publisher: { login: "fixture", accountId: 42 } };
+    }
+    if (message.type === "forge_decision_action" && message.action.kind === "issue_publication") {
+      return { type: "forge_decision_action_result", requestId, sessionId: message.sessionId, occurrenceId: message.occurrenceId,
+        outcome: "published", issue: state.publishedIssue };
+    }
     if (message.type === "campaign_issue_scope") {
       if (message.operation === "failed_run_inspect") throw new Error("Unexpected failure inspection");
       if (message.operation === "publication_inspect") return { type: "campaign_issue_scope_result", requestId, sessionId: message.sessionId,
@@ -1276,13 +1284,19 @@ test("Custom scope and closure stay human-owned, and old peers cannot execute th
 
 const body = "## Problem\nRelated failure\n## Proposed Behavior\nRepair it\n## Acceptance Criteria\n- Verified repair\n## Security and Compatibility\nNone";
 
+async function executePublication(h: ReturnType<typeof harness>, decision: WorkflowDecisionView, issue = 101) {
+  h.state.publishedIssue = issue;
+  const result = await h.svc.executeWorkflowDecision(decision.sessionId, decision.occurrenceId, { resourceDigest: decision.resourceDigest });
+  return { ...result, ok: result.data?.status === "consumed" };
+}
+
 async function consumedPublication(h: ReturnType<typeof harness>, title = "Lifecycle repair", issue = 101, originWorkItemIds = [h.item.id]) {
   const rec=h.svc.recordCampaignFollowUp("root",{originSessionId:"child",repository:"team/repo",title,originWorkItemIds}); assert.ok(rec.ok);
   assert.ok(h.svc.adjudicateCampaignRecommendation("root",{recommendationId:rec.data!.id,disposition:"accepted",reason:"Observed related work",publicationRequired:true}).ok);
   const result=await h.svc.createWorkflowDecisionWithVideo("root",{requestId:`publish-${title}`,resourceKey:"publication",resourceSnapshot:{category:"follow_up_issue_publication",repository:"team/repo",
     sanitizedTitle:title,sanitizedBody:body,labels:[],recommendationId:rec.data!.id}}); assert.ok(result.ok);
   const decision=result.data!; assert.equal(decision.authority,"orchestrator"); assert.ok(h.approve(decision).ok);
-  assert.ok((await h.svc.consumeWorkflowDecision("root",decision.occurrenceId,{resourceSnapshot:decision.resourceSnapshot})).ok);
+  assert.ok((await executePublication(h, decision, issue)).ok);
   h.state.publicationTitles[issue]=title;
   assert.ok(h.svc.adjudicateCampaignRecommendation("root",{recommendationId:rec.data!.id,disposition:"accepted",reason:"Published payload read back",
     resultingWorkItemKey:`followup:${rec.data!.id}`,resultingIssue:{repository:"team/repo",number:issue}}).ok);
@@ -1337,6 +1351,11 @@ test("#4538 unproven investigation provenance and older runners retain origin_ou
       assert.ok(h.svc.adjudicateCampaignRecommendation("root", { recommendationId: rec.data!.id, disposition: "accepted", reason: "Observed defect", publicationRequired: true }).ok);
       const publication = await h.svc.createWorkflowDecisionWithVideo("child", { requestId: "unproven", resourceKey: "unproven", resourceSnapshot: {
         category: "follow_up_issue_publication", repository: "team/repo", sanitizedTitle: "Related repair", sanitizedBody: body, labels: [], recommendationId: rec.data!.id } });
+      if (kind === "old-root") {
+        assert.equal(publication.errorDetails?.code, "publication_runner_unsupported");
+        assert.equal(h.db.workflowDecisionByRequestId("child", "unproven"), null);
+        continue;
+      }
       assert.ok(publication.ok, publication.error ?? "publication");
       assert.equal(publication.data!.authority, "human");
       assert.equal(publication.data!.authorityEvaluation?.admissionFailure, "origin_outside_scope");
@@ -1385,6 +1404,7 @@ test("#4538 consumption rechecks a downgraded requester while the root remains c
     assert.equal(decision.authority, "orchestrator", JSON.stringify(decision.authorityEvaluation));
     assert.ok(h.svc.resolveWorkflowDecision("root", "child", decision.occurrenceId, { outcome: "approve" },
       "orchestrator", { kind: "agent", id: "root" }, () => true).ok);
+    legacyPublication(h, decision);
     h.db.raw().prepare("UPDATE runners SET protocol_version=370 WHERE runner_id='r2'").run();
     const consumed = await h.svc.consumeWorkflowDecision("child", decision.occurrenceId, { resourceSnapshot: decision.resourceSnapshot });
     assert.equal(consumed.ok, false);
@@ -1538,9 +1558,9 @@ test("publication requires an accepted unique related recommendation, exact sani
       "an echo of server admission cannot be supplied to generic create");
     assert.equal(p.data!.authority,"orchestrator"); assert.ok(h.approve(p.data!).ok);
     h.state.publicationOk=false;
-    assert.equal((await h.svc.consumeWorkflowDecision("root",p.data!.occurrenceId,{resourceSnapshot:p.data!.resourceSnapshot})).ok,false);
+    assert.equal((await executePublication(h, p.data!)).ok,false);
     h.state.publicationOk=true;
-    assert.ok((await h.svc.consumeWorkflowDecision("root",p.data!.occurrenceId,{resourceSnapshot:p.data!.resourceSnapshot})).ok);
+    assert.ok((await executePublication(h, p.data!)).ok);
     const replay=await h.svc.createWorkflowDecisionWithVideo("root",{requestId:"replay-pub",resourceKey:"pub",resourceSnapshot:snapshot});
     assert.deepEqual([replay.ok,replay.status,replay.errorDetails?.code],[false,409,"recommendation_spent"],"spent recommendations never mint another standing grant");
     assert.equal(h.db.workflowDecisionByRequestId("root","replay-pub"),null);
@@ -1576,7 +1596,7 @@ test("a child's accepted, in-scope publication with an issue-form title prefix i
         decision.resourceSnapshot.issueAdmission, "the recommendation lineage and server admission are retained");
       if (requestId === "bug-form") {
         assert.ok(h.svc.resolveWorkflowDecision("root","child",decision.occurrenceId,{outcome:"approve"},"orchestrator",{kind:"agent",id:"root"},()=>true).ok);
-        const consumed = await h.svc.consumeWorkflowDecision("child",decision.occurrenceId,{resourceSnapshot:decision.resourceSnapshot});
+        const consumed = await executePublication(h, decision);
         assert.ok(consumed.ok,consumed.error ?? "consume");
       }
     }
@@ -1607,10 +1627,10 @@ test("every bounded publication needs a runner whose duplicate search and compar
       assert.ok(current.ok,payloadTitle); assert.equal(current.data!.authority,"orchestrator",payloadTitle);
       assert.ok(h.svc.resolveWorkflowDecision("root","child",current.data!.occurrenceId,{outcome:"approve"},"orchestrator",{kind:"agent",id:"root"},()=>true).ok);
       h.state.subjectSearch = false;
-      assert.equal((await h.svc.consumeWorkflowDecision("child",current.data!.occurrenceId,{resourceSnapshot:current.data!.resourceSnapshot})).ok,false,
+      assert.equal((await executePublication(h, current.data!)).ok,false,
         `${payloadTitle}: consumption after a runner downgrade repeats the requirement`);
       h.state.subjectSearch = true;
-      assert.ok((await h.svc.consumeWorkflowDecision("child",current.data!.occurrenceId,{resourceSnapshot:current.data!.resourceSnapshot})).ok,payloadTitle);
+      assert.ok((await executePublication(h, current.data!)).ok,payloadTitle);
     } finally { h.db.close(); }
   }
 });
@@ -1770,7 +1790,7 @@ test("#4065 each correctable failure is refused with its own condition, and the 
     const admitted = await publish("child", "admitted", recorded.data!.id);
     assert.equal(admitted.data?.authority, "orchestrator");
     assert.ok(h.svc.resolveWorkflowDecision("root", "child", admitted.data!.occurrenceId, { outcome: "approve" }, "orchestrator", { kind: "agent", id: "root" }, () => true).ok);
-    assert.ok((await h.svc.consumeWorkflowDecision("child", admitted.data!.occurrenceId, { resourceSnapshot: admitted.data!.resourceSnapshot })).ok);
+    assert.ok((await executePublication(h, admitted.data!)).ok);
     const spent = await publish("child", "spent", recorded.data!.id);
     assert.deepEqual([spent.status, spent.errorDetails?.code], [409, "recommendation_spent"]);
     for (const result of [unknown, unaccepted, spent]) {
@@ -1963,7 +1983,7 @@ test("pending and consumed publications reserve capacity against other publicati
     const second=await make("Second repair"); assert.ok(second.ok); assert.equal(second.data!.authority,"human");
     assert.equal((await h.proposal("epic-slot")).ok,false);
     assert.ok(h.approve(first.data!).ok);
-    assert.ok((await h.svc.consumeWorkflowDecision("root",first.data!.occurrenceId,{resourceSnapshot:first.data!.resourceSnapshot})).ok);
+    assert.ok((await executePublication(h, first.data!)).ok);
     assert.ok(h.svc.adjudicateCampaignRecommendation("root",{recommendationId:firstRecommendation,disposition:"accepted",reason:"Unverified tracker claim",
       resultingWorkItemKey:`followup:${firstRecommendation}`,resultingIssue:{repository:"team/repo",number:100}}).ok);
     const third=await make("Third repair"); assert.ok(third.ok); assert.equal(third.data!.authority,"human","ledger claims cannot free a standing slot");
@@ -1992,7 +2012,7 @@ test("a reservation settles only after exact inspected publication lineage is co
     assert.ok(h.svc.adjudicateCampaignRecommendation("root",{recommendationId:rec.data!.id,disposition:"accepted",reason:"Related observed work",publicationRequired:true}).ok);
     const publication=await h.svc.createWorkflowDecisionWithVideo("root",{requestId:"verified-publication",resourceKey:"pub",resourceSnapshot:{category:"follow_up_issue_publication",repository:"team/repo",
       sanitizedTitle:"Verified repair",sanitizedBody:body,labels:[],recommendationId:rec.data!.id}}); assert.ok(publication.ok);
-    const d=publication.data!; assert.ok(h.approve(d).ok); assert.ok((await h.svc.consumeWorkflowDecision("root",d.occurrenceId,{resourceSnapshot:d.resourceSnapshot})).ok);
+    const d=publication.data!; assert.ok(h.approve(d).ok); assert.ok((await executePublication(h, d)).ok);
     assert.ok(h.svc.adjudicateCampaignRecommendation("root",{recommendationId:rec.data!.id,disposition:"accepted",reason:"Read-back payload verified",resultingWorkItemKey:`followup:${rec.data!.id}`,
       resultingIssue:{repository:"team/repo",number:101}}).ok);
     assert.equal(h.db.admittedCampaignPublicationIssue("root",d.occurrenceId),null,"ledger read-back alone is still a claim");
@@ -3061,7 +3081,7 @@ async function humanApprovedPublication(h: ScopeHarness, options: { approver?: s
   const approved = h.svc.resolveWorkflowDecision("root","child",decision.occurrenceId,
     { outcome: "approve", ...options.resolution } as import("@wollipog/protocol").ResolveWorkflowDecisionRequest,"human",{kind:"human",id:approver},()=>true);
   assert.ok(approved.ok,approved.error ?? "human approval");
-  const consumed = await h.svc.consumeWorkflowDecision("child",decision.occurrenceId,{resourceSnapshot:decision.resourceSnapshot}); assert.ok(consumed.ok,consumed.error ?? "consume");
+  const consumed = await executePublication(h, decision, issue); assert.ok(consumed.ok,consumed.error ?? "consume");
   h.state.publicationTitles[issue] = `[Feature]: ${title}`;
   if (accept) assert.ok(h.svc.adjudicateCampaignRecommendation("root",{recommendationId:rec.data!.id,disposition:"accepted",reason:"Published payload read back",
     resultingWorkItemKey:`followup:${rec.data!.id}`,resultingIssue:{repository:"team/repo",number:issue}}).ok);
@@ -5217,7 +5237,7 @@ test("#4066 case A: a re-request never supersedes the person's pending or approv
     // A re-request after the person approved is refused too, and tells the requester to consume it.
     const afterApproval = await publicationRequest(h, "child", "publish-3", "publish", recommendationId, unsafe);
     assert.deepEqual([afterApproval.status, afterApproval.errorDetails?.occurrenceId], [409, personal]);
-    assert.match(afterApproval.error!, /\(approved\).*It is approved: consume it to publish, or withdraw it first/u);
+    assert.match(afterApproval.error!, /\(approved\).*It is approved. Use execute_workflow_decision .* or withdraw it first/u);
     assert.equal(h.db.workflowDecisionByRequestId("child", "publish-3"), null);
     assert.equal(h.db.workflowDecisionByOccurrence(personal)!.status, "approved", "the person's approval still stands");
 
@@ -5313,7 +5333,7 @@ test("#4066 case B: an admitted re-request retires the requester's person-owned 
 
       // The admitted one is the Orchestrator's to approve and the requester's to consume.
       assert.ok(h.svc.resolveWorkflowDecision("root", "child", admitted.data!.occurrenceId, { outcome: "approve" }, "orchestrator", { kind: "agent", id: "root" }, () => true).ok, label);
-      const consumed = await h.svc.consumeWorkflowDecision("child", admitted.data!.occurrenceId, { resourceSnapshot: admitted.data!.resourceSnapshot });
+      const consumed = await executePublication(h, admitted.data!);
       assert.ok(consumed.ok, `${label}: ${consumed.error}`);
     } finally { h.db.close(); }
   }
@@ -5389,9 +5409,9 @@ test("a follow-up from work in the same repository, when that isn't the launch o
     // Consumption inspects again through the same Location, and the root's runner is never asked.
     assert.ok(h.svc.resolveWorkflowDecision("root", "child", admitted.data!.occurrenceId, { outcome: "approve" }, "orchestrator",
       { kind: "agent", id: "root" }, () => true).ok);
-    const consumed = await h.svc.consumeWorkflowDecision("child", admitted.data!.occurrenceId, { resourceSnapshot: admitted.data!.resourceSnapshot });
+    const consumed = await executePublication(h, admitted.data!, 77);
     assert.ok(consumed.ok, consumed.error ?? "consume");
-    assert.deepEqual(inspections.map((read) => [read.runnerId, read.workspacePath]), [["r2", "/repos/api"], ["r2", "/repos/api"]]);
+    assert.deepEqual(inspections.map((read) => [read.runnerId, read.workspacePath]), [["r2", "/repos/api"], ["r2", "/repos/api"], ["r2", "/repos/api"]]);
     assert.deepEqual(rootPublicationReads, []);
 
     // Once published and read back through that Location, it joins the scope as its repository's.
@@ -5467,6 +5487,7 @@ function multiRepositoryCampaign(launch = "team/repo", apiRepository = "team/api
   const inner = h.hub.requestFromRunner;
   h.hub.requestFromRunner = async (runnerId, requestId, message, timeout) => {
     if (message.type === "forge_decision_action") {
+      if (message.action.kind === "issue_publication_inspect") return inner(runnerId, requestId, message, timeout);
       actions.push({ runnerId, kind: message.action.kind, location: message.location, action: message.action });
       return { type: "forge_decision_action_result", requestId, sessionId: message.sessionId, occurrenceId: message.occurrenceId, ...control.answer(message.action.kind) } as never;
     }
@@ -5615,10 +5636,16 @@ test("a managed own-repository publication cannot hand creation to manual consum
   }
 });
 
-test("a managed publication proven not sent can use manual consumption even after the attempt cap (#4537)", async () => {
+/** A stored pre-v441 approval has no publisher binding and retains the old manual route. */
+function legacyPublication(h: ReturnType<typeof harness>, decision: WorkflowDecisionView) {
+  h.db.raw().prepare("UPDATE workflow_decisions SET authority_evaluation=json_remove(authority_evaluation, '$.publicationRoute') WHERE occurrence_id=?").run(decision.occurrenceId);
+}
+
+test("a legacy managed publication proven not sent can use manual consumption even after the attempt cap (#4537)", async () => {
   const c = multiRepositoryCampaign();
   try {
     const decision = await c.approved("not-sent-fallback", recordPublication(c.h, "team/repo", "Publish After a Proven Refusal", c.origin("team/repo")));
+    legacyPublication(c.h, decision);
     const inner = c.h.hub.requestFromRunner;
     let writes = 0;
     c.h.hub.requestFromRunner = async (runner, id, message, timeout) => {
@@ -5665,6 +5692,7 @@ test("manual consumption rechecks managed ownership after its publication freshn
   let release!: () => void;
   try {
     const decision = await c.approved("consume-read-race", recordPublication(c.h, "team/repo", "Fence the Second Writer", c.origin("team/repo")));
+    legacyPublication(c.h, decision);
     const inner = c.h.hub.requestFromRunner;
     let reading!: () => void;
     const read = new Promise<void>((resolve) => { reading = resolve; });
@@ -5756,7 +5784,7 @@ test("a publication in another repository is created through a Location of it wi
     assert.ok(performed.ok, performed.error ?? "execute");
     assert.deepEqual(c.actions, [{ runnerId: "r2", kind: "issue_publication",
       location: { workspaceId: "a", workspacePath: "/repos/api", repository: "team/api" },
-      action: { kind: "issue_publication", repository: "team/api", title: snapshot.sanitizedTitle, body, labels: [] } }]);
+      action: { kind: "issue_publication", publisher: { login: "fixture", accountId: 42 }, repository: "team/api", title: snapshot.sanitizedTitle, body, labels: [] } }]);
     assert.deepEqual([performed.data!.status, performed.data!.forgeAction?.outcome, performed.data!.forgeAction?.publishedIssue, performed.data!.forgeAction?.performedByRunnerId],
       ["consumed", "published", 77, "r2"]);
     assert.equal((await c.perform(decision)).status, 409, "one approval, one issue");
@@ -5851,6 +5879,7 @@ test("a follow-up in another boundary repository is inspected through its Locati
     const runner = h.hub.requestFromRunner;
     h.hub.requestFromRunner = async (runnerId, requestId, message, timeout) => {
       if (message.type === "forge_decision_action") {
+        if (message.action.kind === "issue_publication_inspect") return runner(runnerId, requestId, message, timeout);
         return { type: "forge_decision_action_result" as const, requestId, sessionId: message.sessionId, occurrenceId: message.occurrenceId, outcome: "published" as const, issue: 77 };
       }
       if (message.type !== "campaign_launch_inspect") return runner(runnerId, requestId, message, timeout);
@@ -5877,11 +5906,12 @@ test("a follow-up in another boundary repository is inspected through its Locati
     const request = (key: string, snapshot: ReturnType<typeof publication>) =>
       h.svc.createWorkflowDecisionWithVideo("child", { requestId: key, resourceKey: key, resourceSnapshot: snapshot });
 
-    // Outside the boundary the publication is the person's, naming the repository-addition route.
+    // Outside the boundary only the requester’s account may publish with the owner's approval.
     const outside = await request("outside", publication("Api outside repair", record("Api outside repair")));
     assert.ok(outside.ok, outside.error ?? "request");
     assert.equal(outside.data!.authority, "human");
     assert.equal(outside.data!.authorityEvaluation?.admissionFailure, "target_outside_boundary");
+    assert.equal(outside.data!.authorityEvaluation?.publicationRoute?.external, true);
     assert.match(CAMPAIGN_PUBLICATION_ADMISSION_MESSAGES.target_outside_boundary, /request_campaign_repository_addition/u);
     assert.equal(inspections.length, 0, "nothing is inspected outside the boundary");
 
@@ -5981,9 +6011,9 @@ test("a follow-up in another boundary repository is inspected through its Locati
       const midway = await request(`midway-${label}`, publication(`Api ${label} repair`, record(`Api ${label} repair`)));
       whileInspecting = null;
       assert.ok(changed, `${label}: the runner was asked`);
-      assert.ok(midway.ok, midway.error ?? label);
-      assert.equal(midway.data!.authorityEvaluation?.admissionFailure, "inspection_failed", label);
-      assert.equal(midway.data!.authority, "human", label);
+      assert.equal(midway.ok, false, label);
+      assert.match(midway.error!, /Location changed/u);
+      assert.equal(h.db.workflowDecisionByRequestId("child", `midway-${label}`), null);
       restore();
     }
 
@@ -6130,5 +6160,106 @@ for (const full of [true, false]) test(`a human-owned root closure ${full ? "all
     }
     assert.equal(h.db.workflowDecisionByOccurrence(decision.occurrenceId)!.status, "pending");
     assert.equal(h.state.executes, 0, "a continuation grants no closure authority");
+  } finally { h.db.close(); }
+});
+
+test("#5353 a one-time publication outside the campaign binds the requester's identity without adding a repository", async () => {
+  const c = multiRepositoryCampaign();
+  const { h } = c;
+  try {
+    const snapshot = { category: "follow_up_issue_publication" as const, repository: "outside/project",
+      sanitizedTitle: "Report the regression", sanitizedBody: body, labels: ["bug"] };
+    const original = h.db.getSession("root")!.orchestratorPolicy;
+    const calls: string[] = [];
+    const inner = h.hub.requestFromRunner;
+    h.hub.requestFromRunner = async (runnerId, requestId, message, timeout) => {
+      if (message.type !== "forge_decision_action") return inner(runnerId, requestId, message, timeout);
+      assert.equal(runnerId, "r");
+      assert.equal(message.requesterPublicationWorkspaceId, "w");
+      assert.equal(message.location, undefined);
+      calls.push(message.action.kind);
+      if (message.action.kind === "issue_publication_inspect") return inner(runnerId, requestId, message, timeout);
+      assert.ok(message.action.kind === "issue_publication" || message.action.kind === "issue_publication_observe");
+      assert.deepEqual(message.action.publisher, { login: "fixture", accountId: 42 });
+      const base = { type: "forge_decision_action_result" as const, requestId, sessionId: message.sessionId, occurrenceId: message.occurrenceId };
+      if (message.action.kind === "issue_publication") throw new Error("response lost");
+      return { ...base, outcome: "already_published", issue: 21, ...(calls.length === 4 ? { publicationReadBack: true } : {}) };
+    };
+    const request = { requestId: "external", resourceKey: "report", resourceSnapshot: snapshot };
+    const asked = await h.svc.createWorkflowDecisionWithVideo("child", request);
+    assert.ok(asked.ok && asked.data, asked.error);
+    const d = asked.data;
+    assert.equal(d.authority, "human");
+    assert.equal(d.authorityEvaluation?.publicationRoute?.external, true);
+    assert.equal(d.authorityEvaluation?.publicationRoute?.login, "fixture");
+    assert.equal(h.svc.resolveWorkflowDecision("root", "child", d.occurrenceId, { outcome: "approve" },
+      "orchestrator", { kind: "agent", id: "root" }, () => true).ok, false);
+    member(h, "usr_operator", "operator");
+    assert.equal(h.svc.resolveWorkflowDecision("root", "child", d.occurrenceId, { outcome: "approve" },
+      "human", { kind: "human", id: "usr_operator" }, () => true).ok, false);
+    assert.ok(personResolves(h, "child", d.occurrenceId).ok);
+    assert.equal((await h.svc.createWorkflowDecisionWithVideo("child", { ...request,
+      resourceSnapshot: { ...snapshot, labels: ["other"] } })).ok, false);
+    assert.equal((await h.svc.consumeWorkflowDecision("child", d.occurrenceId, { resourceSnapshot: snapshot })).ok, false);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const uncertain = (await c.perform(d)).data!;
+      assert.equal(uncertain.forgeAction?.outcome, "uncertain");
+      assert.equal(uncertain.forgeAction?.publishedIssueUrl, undefined);
+    }
+    const published = (await c.perform(d)).data!;
+    assert.equal(published.status, "consumed");
+    assert.equal(published.forgeAction?.publishedIssueUrl, "https://github.com/outside/project/issues/21");
+    assert.equal((await c.perform(d)).ok, false);
+    assert.deepEqual(calls, ["issue_publication_inspect", "issue_publication", "issue_publication_observe", "issue_publication_observe"]);
+    assert.deepEqual(h.db.getSession("root")!.orchestratorPolicy, original);
+  } finally { h.db.close(); }
+});
+
+test("#5353 offline and unverified publishers return only screened drafts without approval or reservation", async () => {
+  const { h } = multiRepositoryCampaign();
+  try {
+    h.hub.isRunnerOnline = id => id !== "r2";
+    let probes = 0;
+    h.hub.requestFromRunner = async () => { probes++; throw new Error("cannot verify account"); };
+    for (const [repository, expected] of [["team/api", "publication_location_unavailable"], ["outside/project", "publication_identity_unavailable"]] as const) {
+      for (const safe of [true, false]) {
+        const requestId = repository + safe;
+        const payload = { repository, sanitizedTitle: "Repair a workflow",
+          sanitizedBody: safe ? body : body + "\napi_key=secret-value", labels: ["bug"] };
+        const result = await h.svc.createWorkflowDecisionWithVideo("child", { requestId, resourceKey: requestId,
+          resourceSnapshot: { category: "follow_up_issue_publication", ...payload } });
+        assert.equal(result.errorDetails?.code, expected);
+        if (safe) assert.deepEqual(JSON.parse(String(result.errorDetails?.publicationDraft)), payload);
+        else assert.doesNotMatch(JSON.stringify(result), /secret-value/u);
+        assert.equal(h.db.workflowDecisionByRequestId("child", requestId), null);
+      }
+    }
+    assert.equal(probes, 2, "an offline repository never asks the requester to stand in");
+    assert.deepEqual(h.db.campaignPublicationReservations("root"), []);
+  } finally { h.db.close(); }
+});
+
+test("#5353 replay after the publishing Location goes offline returns the existing approval without a draft", async () => {
+  const { h, perform, actions } = multiRepositoryCampaign();
+  try {
+    const snapshot = { category: "follow_up_issue_publication" as const, repository: "team/api",
+      sanitizedTitle: "Report the regression", sanitizedBody: body, labels: ["bug"] };
+    const request = { requestId: "offline-replay", resourceKey: "report", resourceSnapshot: snapshot };
+    const asked = await h.svc.createWorkflowDecisionWithVideo("child", request);
+    assert.ok(asked.ok && asked.data, asked.error);
+    assert.ok(personResolves(h, "child", asked.data.occurrenceId).ok);
+    h.hub.isRunnerOnline = id => id !== "r2";
+    const replay = await h.svc.createWorkflowDecisionWithVideo("child", request);
+    assert.ok(replay.ok && replay.data, replay.error);
+    assert.equal(replay.data.occurrenceId, asked.data.occurrenceId);
+    assert.equal(replay.data.status, "approved");
+    assert.deepEqual(replay.data.authorityEvaluation?.publicationRoute, asked.data.authorityEvaluation?.publicationRoute);
+    assert.equal(replay.errorDetails?.publicationDraft, undefined);
+    assert.equal((await perform(replay.data)).ok, false);
+    assert.deepEqual(actions, []);
+    const changed = await h.svc.createWorkflowDecisionWithVideo("child", { ...request,
+      resourceSnapshot: { ...snapshot, sanitizedTitle: "A different issue" } });
+    assert.equal(changed.ok, false);
+    assert.equal(changed.errorDetails?.publicationDraft, undefined);
   } finally { h.db.close(); }
 });
