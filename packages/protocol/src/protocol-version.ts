@@ -1650,6 +1650,8 @@ const PROTOCOL_VERSION_HISTORY: readonly number[] = [
   // 437: Authoritative Antigravity Worktree Auto read eligibility on assigned skill manifests.
   437,
   // v438 slot
+  // 438: Exact, operator-approved harness release activation and rediscovery (#6).
+  438,
   // v439 slot
   // v440 slot
   // v441 slot

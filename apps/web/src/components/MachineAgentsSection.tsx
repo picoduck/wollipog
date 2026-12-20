@@ -22,6 +22,8 @@ import {
 import { agentInstallHints, harnessUpdateGuidance } from "../runners.js";
 import { statusMeta } from "../status-meta.js";
 import { providerReadinessSentence, providerReadinessLabel } from "../provider-readiness.js";
+import { BusyButton } from "./ui/BusyButton.js";
+import { InfoPopover } from "./InfoPopover.js";
 import { AgentIcon } from "./AgentIcon.js";
 import { antigravitySetupVisible } from "../antigravity-setup.js";
 import { AntigravitySetupRow } from "./AntigravitySetup.js";
@@ -37,6 +39,7 @@ import { State } from "./State.js";
 import { StatusBadge } from "./StatusBadge.js";
 
 const SKELETON_ROWS = 3;
+const WINDOWS_LAUNCH_WARNING = "This Windows launch may resolve to a batch wrapper or use an executable with legacy PowerShell argument passing, which can change quotes or expand percent signs, so there is no command to copy.";
 
 function AgentBadge({ status, label }: { status: AgentStatus; label?: string }) {
   return <StatusBadge meta={{ ...statusMeta("agent", status), ...(label ? { label } : {}) }} inline={status === "ready"} className="machine-agent-status" />;
@@ -60,6 +63,7 @@ function AgentRow({ row, name, current, onOpen }: { row: MachineAgentRow; name: 
           <span className="row-sub machine-agent-meta">
             <span>{agent.providerReadiness ? `${current ? "Checked" : "Last Checked"} ${relativeTime(agent.providerReadiness.checkedAt)}` : agentDriverLabel(agent)}</span>
             <span className="machine-agent-meta-extra">{agentContextLabel(agent.context)}</span>
+            {current && agent.update?.status === "update_available" && <span>{agent.update.offerId ? "Update Available" : "New Release Published"}</span>}
             {agent.version && <span className="machine-agent-meta-extra">v{agent.version}</span>}
           </span>
         </span>
@@ -84,7 +88,34 @@ function AgentDetailsDialog({ agent, name, machineName, runner, online, returnFo
   onClose: () => void;
 }) {
   const api = useApi();
-  const { confirm } = useFeedback();
+  const { confirm, showToast } = useFeedback();
+  const [checking, setChecking] = useState(false);
+  const check = async () => {
+    setChecking(true);
+    try {
+      await api.rediscover(runner.runnerId);
+      showToast("Check requested. Last Checked will refresh when discovery finishes.", { tone: "info" });
+    } catch (error) {
+      showToast("Couldn’t check for harness updates.", { tone: "error", detail: (error as Error).message });
+    } finally { setChecking(false); }
+  };
+  const offerId = agent.update?.offerId;
+  const installation = agent.installation;
+  const release = agent.update?.latestKnownCompatibleVersion;
+  const update = offerId && installation && release && agent.source === "discovered" &&
+    agent.context?.kind === "native" && agent.update?.status === "update_available" &&
+    !agent.update.managedExternally && runnerSupportsProtocol(runner.protocolVersion, "harnessUpdates")
+    ? () => void confirm({
+      title: "Update Harness",
+      message: `Activate ${name} version ${release} on ${machineName} for new sessions? The previous file will stay on this Machine.`,
+      details: <div className="code-well"><pre>{installation.path}</pre></div>,
+      confirmLabel: "Update Harness",
+      progress: "Verifying files, activating the release and rediscovering the harness…",
+      onConfirm: async () => {
+        const result = await api.updateHarness(runner.runnerId, { agentId: agent.id, installationId: installation.id, offerId });
+        showToast(`Rediscovery verified version ${result.version} on ${machineName}.`, { tone: "success" });
+      },
+    }) : undefined;
   const os = runner.os;
   const status = agentStatus(agent, online);
   const verified = runnerSupportsProtocol(runner.protocolVersion, "verifiedAgentAvailability");
@@ -96,10 +127,7 @@ function AgentDetailsDialog({ agent, name, machineName, runner, online, returnFo
     : !registrySupported ? runnerCapabilityRequirement(runner.protocolVersion, "acpRegistryApproval", "registry approval")
       : null;
   const transport = registry?.transport ?? agent.acpTransport;
-  // How to update this exact copy, or clear a failed check (#3523). A notice that already quotes it
-  // (a Codex that is missing or too old) keeps it, so it is said once.
   const updateGuidance = agent.update ? harnessUpdateGuidance(agent, os) : undefined;
-  const updateGuidanceShown = updateGuidance && !notice?.text.includes(updateGuidance) ? updateGuidance : undefined;
   const launchTitleId = useId();
 
   // Both confirmations wait on the request, so a failure stays in view (§7.4).
@@ -177,10 +205,16 @@ function AgentDetailsDialog({ agent, name, machineName, runner, online, returnFo
         {agent.update && (
           <div>
             <dt>Updates</dt>
-            {/* Under the label, so on a machine that is not online it reads as last reported too. */}
-            <dd>{updateGuidanceShown
-              ? <><div>{harnessUpdateLabel(agent.update, online)}</div><div className="machine-agent-update-guidance">{updateGuidanceShown}</div></>
-              : harnessUpdateLabel(agent.update, online)}</dd>
+            <dd>
+              <span className="connection-fact">
+                <span>{harnessUpdateLabel(agent.update, online)}{update && online ? ` · v${release}` : ""}</span>
+                {updateGuidance && (
+                  <InfoPopover tool="Harness Updates" size="sm" inline hoverText={updateGuidance}>
+                    <p className="machine-agent-update-guidance">{updateGuidance}</p>
+                  </InfoPopover>
+                )}
+              </span>
+            </dd>
           </div>
         )}
         {registry && (
@@ -196,7 +230,12 @@ function AgentDetailsDialog({ agent, name, machineName, runner, online, returnFo
           <h3 id={launchTitleId} className="section-title">Launch Command</h3>
           {launch.referenceOnly ? (
             <>
-              <p className="section-note">This Windows launch may resolve to a batch wrapper or use an executable with legacy PowerShell argument passing, which can change quotes or expand percent signs, so there is no command to copy.</p>
+              <div className="connection-fact">
+                <span>Reference Only</span>
+                <InfoPopover tool="Windows Launch Restrictions" size="sm" inline hoverText={WINDOWS_LAUNCH_WARNING}>
+                  {WINDOWS_LAUNCH_WARNING}
+                </InfoPopover>
+              </div>
               <dl className="facts">
                 <div><dt>Executable</dt><dd><code>{agent.command}</code></dd></div>
                 <div><dt>Arguments</dt><dd>{agent.args.length > 0 ? <code>{JSON.stringify(agent.args)}</code> : "None"}</dd></div>
@@ -209,6 +248,14 @@ function AgentDetailsDialog({ agent, name, machineName, runner, online, returnFo
             </>
           )}
         </section>
+      )}
+      {online && runner.agentsRefreshed && agent.update && onChooseInstallation && (
+        <div className="actions">
+          {update && <button type="button" className="btn sm" onClick={update}>Update…</button>}
+          <BusyButton type="button" className="btn sm ghost" onClick={() => void check()}
+            busy={checking} progress="Requesting a new harness check…">Check Again</BusyButton>
+          {installation && <button type="button" className="btn sm ghost" onClick={onChooseInstallation}>View Settings</button>}
+        </div>
       )}
       {agent.update && (
         <details className="disclosure">
@@ -333,6 +380,17 @@ export function MachineAgentsSection({ runner, online, machineName, canFindSessi
           )}
         </>
       )}
+      {runner.executionTargets?.filter(target => target.adapter !== "host" && target.harnessInstallations?.length).map(target => (
+        <details key={target.id} className="disclosure">
+          <summary><ChevronRightIcon className="disclosure-chevron" />{target.name} · Managed Externally</summary>
+          <div className="disclosure-body">
+            <p className="section-note">{online ? "Reported installations." : "Last reported installations."} Release channel, check time and compatible upgrades are unknown. Finish sessions, update the {target.adapter === "container" ? "container image" : "cloud environment"} with its manager, then rediscover this Machine.</p>
+            <dl className="facts">{target.harnessInstallations?.map(item => (
+              <div key={item.id}><dt>{item.agentId}</dt><dd>{item.version ?? "Version Unknown"} · {item.path} · {item.provenance}</dd></div>
+            ))}</dl>
+          </div>
+        </details>
+      ))}
       {showsAntigravitySetup && <AntigravitySetupRow runner={runner} online={online} machineName={machineName} />}
       {openAgent && (
         <AgentDetailsDialog

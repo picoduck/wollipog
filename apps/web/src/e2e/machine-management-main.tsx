@@ -1067,6 +1067,16 @@ const client = {
     socket?.push({ type: "box_removed", boxId });
   },
   // The machine's lifecycle actions (#2988). With `busy`, each refuses first for its active sessions.
+  updateHarness: async (_id, body) => {
+    if (body.installationId !== "system" || body.agentId !== "codex" || body.offerId !== "a".repeat(64)) throw new Error("Wrong release");
+    const agent = runner?.agents.find(item => item.installation?.id === body.installationId);
+    if (!runner || !agent?.update) throw new Error("Stale installation");
+    agent.version = "0.210.0";
+    agent.update = { ...agent.update, installedVersion: agent.version, status: "up_to_date",
+      offerId: undefined, guidance: "Rediscovery confirmed the approved version." };
+    socket?.push({ type: "runner_upsert", runner: structuredClone(runner) });
+    return { version: agent.version };
+  },
   rediscover: async () => ({ ok: true as const }),
   reconnectBox: async (_boxId: string, force = false) => {
     if (busyMachine && !force) throw activeSessionsConflict();
@@ -1100,7 +1110,7 @@ declare global {
       /** status 0 is a request that never reached the server (the browser's TypeError). */
       setAddBoxOutcome(outcome: { kind: "accept" } | { kind: "refuse"; message: string; status: number } | { kind: "hold" }): void;
       setAgentAvailabilityScenario(scenario: "legacy-unverified" | "verified-unavailable" |
-        "multiple-installations" | "harness-states" | "harness-states-ssh" |
+        "multiple-installations" | "managed-update" | "harness-states" | "harness-states-ssh" |
         "target-installations" | "batch-wrapper" | "extensionless-batch-wrapper" | "dotted-batch-wrapper" |
         "explicit-interpreter" | "older-interpreter-guidance" | "agent-states" | "ownership-before" | "ownership-blocked" |
         "selected-installation-unavailable" | "ssh-installations"): void;
@@ -1183,7 +1193,7 @@ window.__WOLLIPOG_MACHINE_E2E__ = {
       runner.targetHarnessSelections = [{ targetId: runner.executionTargets[0]!.id, targetName: "Alpha Image",
         agentId: "codex", installationId: "a".repeat(24), path: "/usr/bin/codex",
         version: "1.2.3", available: true }];
-    } else if (scenario === "multiple-installations") {
+    } else if (scenario === "multiple-installations" || scenario === "managed-update") {
       runner.protocolVersion = PROTOCOL_VERSION;
       runner.agents = [
         {
@@ -1212,6 +1222,16 @@ window.__WOLLIPOG_MACHINE_E2E__ = {
             guidance: "This installation advertises its built-in `codex update` command. Run `'/home/example/.local/bin/codex' 'update'` in a POSIX shell on this Machine after stopping sessions using this executable. A bare `codex` on PATH may be another installation. Restart and Rediscover before treating the new version as ready." },
         },
       ];
+      if (scenario === "managed-update") {
+        runner.os = "linux";
+        runner.hostname = "design-workstation";
+        const managed = runner.agents[0]!;
+        managed.command = managed.installation!.path = "/opt/example/bin/codex";
+        managed.update = { status: "update_available", installedVersion: managed.version,
+          latestKnownCompatibleVersion: "0.210.0", checkedAt: Date.now(), channel: "stable",
+          evidenceSource: "Machine operator’s approved release", managedExternally: false, offerId: "a".repeat(64),
+          guidance: "Finish all sessions on this Machine. Update verifies both files and activates the approved release for new sessions, then checks the installation again." };
+      }
       runner.harnessSelections = [{ family: "codex", context: { kind: "native" },
         installationId: "system", path: "/usr/bin/codex", via: "path", version: "0.199.0", agentId: "codex" }];
     } else if (scenario === "batch-wrapper" || scenario === "extensionless-batch-wrapper" ||

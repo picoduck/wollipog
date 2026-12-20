@@ -294,11 +294,16 @@ export function claudeCapabilitiesFromProbe(
     // tool's image content to the model, which help output cannot show, so it rests on the releases
     // `pnpm probe:claude-mcp-image` verified against a real session. A property of the installed
     // CLI, so signing out does not withdraw it; a CLI that failed its core probe attests nothing.
-    imageToolResults: (probe.status === "ready" || probe.status === "unauthenticated") &&
+    imageToolResults: claudeInstallationCompatible(probe.status) &&
       probe.installedVersion !== undefined &&
       claudeVersionAtLeast(probe.installedVersion, CLAUDE_IMAGE_TOOL_RESULT_MIN_VERSION),
     ...(permissionModes.length ? { elicitation } : { elicitation: undefined }),
   };
+}
+
+export function claudeInstallationCompatible(status: ClaudeCodeCapabilities["status"] | undefined): boolean {
+  // Sign-in gates session launch separately from the installed control protocol.
+  return status === "ready" || status === "unauthenticated";
 }
 
 export async function probeClaudeCode(

@@ -147,7 +147,8 @@ export function agentDriverLabel(agent: AgentDefinition): string {
 /** Where an installation stands against its releases; on a machine that is not online, as it last
  * reported. */
 export function harnessUpdateLabel(update: NonNullable<AgentDefinition["update"]>, online: boolean): string {
-  const label = update.evidenceSource === "Machine pinned-version policy" ? "Pinned by Machine Policy"
+  const label = update.offerId && update.status === "update_available" ? "Update Available"
+    : update.evidenceSource === "Machine pinned-version policy" ? "Pinned by Machine Policy"
     : update.evidenceSource === "Machine update-check policy" ? "Checks Disabled by Machine Policy"
     : ({
     update_available: "New Release Published",

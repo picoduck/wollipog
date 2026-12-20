@@ -60,7 +60,24 @@ const agentRow = (page: import("@playwright/test").Page, name: string) =>
     has: page.locator(".row-title", { hasText: new RegExp(`^${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`) }),
   });
 
-/** Agent Details' Updates fact: the label, then the runner's release guidance (#3523). */
+/** Guidance is available by hover and by keyboard or touch, leaving the fact compact. */
+async function checkGuidance(details: import("@playwright/test").Locator, text: string | RegExp,
+  name = "About Harness Updates") {
+  const button = details.getByRole("button", { name, exact: true });
+  const panel = details.page().getByRole("dialog", { name, exact: true });
+  await expect(panel).toHaveCount(0);
+  await button.hover();
+  await expect(button).toHaveAttribute("title", typeof text === "string" ? new RegExp(text) : text);
+  await button.press("Enter");
+  await expect(panel).toContainText(text);
+  // A body portal behind the modal passes a text assertion, but cannot receive a click.
+  await panel.click({ trial: true });
+  await details.page().keyboard.press("Escape");
+  await expect(panel).toHaveCount(0);
+  await expect(button).toBeFocused();
+}
+
+
 const updatesFact = (details: import("@playwright/test").Locator) =>
   details.locator("dt", { hasText: /^Updates$/ }).locator("+ dd");
 /** Machine Settings (#2991), one form whose description is the machine's name. */
@@ -229,25 +246,25 @@ test("Machine Settings states each installation's availability, and Agent Detail
     "& 'C:\\Program Files\\Codex Tools\\codex.exe' '--profile' 'Team''s Profile'",
   );
   await expect(details.getByText("Pinned by Machine Policy", { exact: true })).toBeVisible();
-  // The release guidance Machine Settings gave before #2991 sits under each Updates label (#3523).
-  await expect(updatesFact(details)).toContainText("change the pin before planning an upgrade");
+  // Each installation keeps its own guidance behind the icon.
+  await checkGuidance(details, "change the pin before planning an upgrade");
   await details.getByRole("button", { name: "Done" }).click();
   await agentRow(page, "Policy Claude").click();
   const claude = page.getByRole("dialog", { name: "Policy Claude" });
   await expect(updatesFact(claude)).toContainText("Checks Disabled by Machine Policy");
-  await expect(updatesFact(claude)).toContainText("whether manual upgrades are permitted");
+  await checkGuidance(claude, "whether manual upgrades are permitted");
   await claude.getByRole("button", { name: "Done" }).click();
   await agentRow(page, "Failed Pi").click();
   const pi = page.getByRole("dialog", { name: "Failed Pi" });
-  await expect(updatesFact(pi)).toContainText("no current release status was established");
-  await expect(updatesFact(pi)).toContainText(
+  await checkGuidance(pi, "no current release status was established");
+  await checkGuidance(pi,
     "Select Rediscover for a native Machine, or Reconnect for an SSH Machine after active sessions finish",
   );
   await pi.getByRole("button", { name: "Done" }).click();
-  // A Codex too old to run already gives the guidance in its notice, so the fact keeps only its label.
+  // Even when the version blocks launch, long upgrade instructions stay behind the icon.
   await agentRow(page, "Codex App Server (v0.140.0)").click();
   const legacy = page.getByRole("dialog", { name: "Codex App Server (v0.140.0)" });
-  await expect(legacy.locator(".notice")).toContainText("Use the package or version manager that installed this exact copy");
+  await checkGuidance(legacy, "Use the package or version manager that installed this exact copy");
   await expect(updatesFact(legacy)).toHaveText("New Release Published");
 });
 
@@ -256,24 +273,24 @@ test("Agent Details gives a Ready installation's release guidance, and on an off
   await agentRow(page, "Codex App Server (v0.199.0)").click();
   const system = page.getByRole("dialog", { name: "Codex App Server (v0.199.0)" });
   await expect(system.locator(".notice")).toHaveCount(0);
-  await expect(updatesFact(system).locator("> div").first()).toHaveText("New Release Published");
-  await expect(updatesFact(system)).toContainText("compatibility with this Machine has not been verified");
+  await expect(updatesFact(system)).toHaveText("New Release Published");
+  await checkGuidance(system, "compatibility with this Machine has not been verified");
   await system.getByRole("button", { name: "Done" }).click();
   await agentRow(page, "Codex App Server (v0.210.0)").click();
   const local = page.getByRole("dialog", { name: "Codex App Server (v0.210.0)" });
-  await expect(updatesFact(local)).toContainText("Run `'/home/example/.local/bin/codex' 'update'` in a POSIX shell");
+  await checkGuidance(local, "Run `'/home/example/.local/bin/codex' 'update'` in a POSIX shell");
   await local.getByRole("button", { name: "Done" }).click();
   await setOffline(page);
   await agentRow(page, "Codex App Server (v0.199.0)").click();
-  await expect(updatesFact(system).locator("> div").first()).toHaveText("Last Reported: New Release Published");
-  await expect(updatesFact(system)).toContainText("compatibility with this Machine has not been verified");
+  await expect(updatesFact(system)).toHaveText("Last Reported: New Release Published");
+  await checkGuidance(system, "compatibility with this Machine has not been verified");
 });
 
 test("Agent Details treats Windows batch wrapper arguments as reference data", async ({ page }) => {
   await page.evaluate(() => window.__WOLLIPOG_MACHINE_E2E__.setAgentAvailabilityScenario("batch-wrapper"));
   await agentRow(page, "Codex App Server").click();
   const details = page.getByRole("dialog", { name: "Codex App Server" });
-  await expect(details.getByText(/so there is no command to copy/)).toBeVisible();
+  await checkGuidance(details, /so there is no command to copy/, "About Windows Launch Restrictions");
   await expect(details.locator("dt").filter({ hasText: /^Executable$/ }).locator("+ dd code"))
     .toHaveText("C:\\Program Files\\Codex Tools\\codex.cmd");
   await expect(details.locator("dt", { hasText: "Arguments" }).locator("+ dd code"))
@@ -295,7 +312,7 @@ test("Agent Details does not offer a copyable command for dotted Windows batch a
   await page.screenshot({ path: "test-results/dotted-batch-wrapper-details-desktop.png", fullPage: true });
   await page.setViewportSize({ width: 390, height: 844 });
   await page.screenshot({ path: "test-results/dotted-batch-wrapper-details-mobile.png", fullPage: true });
-  await expect(details.getByText(/so there is no command to copy/)).toBeVisible();
+  await checkGuidance(details, /so there is no command to copy/, "About Windows Launch Restrictions");
   await expect(details.locator("dt").filter({ hasText: /^Executable$/ }).locator("+ dd code"))
     .toHaveText("codex.v2");
   await expect(details.getByRole("button", { name: /Copy .* Launch Command/ })).toHaveCount(0);
@@ -305,7 +322,7 @@ test("Agent Details does not offer an extensionless Windows batch launch to copy
   await page.evaluate(() => window.__WOLLIPOG_MACHINE_E2E__.setAgentAvailabilityScenario("extensionless-batch-wrapper"));
   await agentRow(page, "Codex App Server").click();
   const details = page.getByRole("dialog", { name: "Codex App Server" });
-  await expect(details.getByText(/may resolve to a batch wrapper/)).toBeVisible();
+  await checkGuidance(details, /may resolve to a batch wrapper/, "About Windows Launch Restrictions");
   await expect(details.locator("dt").filter({ hasText: /^Executable$/ }).locator("+ dd code"))
     .toHaveText("codex");
   await expect(details.locator("dt", { hasText: "Arguments" }).locator("+ dd code"))
@@ -323,7 +340,7 @@ test("Agent Details shows explicit Windows command hosts as reference data", asy
   await page.evaluate(() => window.__WOLLIPOG_MACHINE_E2E__.setAgentAvailabilityScenario("explicit-interpreter"));
   await agentRow(page, "Codex App Server").click();
   const details = page.getByRole("dialog", { name: "Codex App Server" });
-  await expect(details.getByText(/This Windows launch may resolve to a batch wrapper or use an executable with legacy PowerShell argument passing/)).toBeVisible();
+  await checkGuidance(details, /This Windows launch may resolve to a batch wrapper or use an executable with legacy PowerShell argument passing/, "About Windows Launch Restrictions");
   await expect(details.locator("dt").filter({ hasText: /^Executable$/ }).locator("+ dd code"))
     .toHaveText("C:\\Windows\\System32\\cmd.exe");
   await expect(details.locator("dt", { hasText: "Arguments" }).locator("+ dd code"))
@@ -343,7 +360,7 @@ test("older Windows runner update instructions are suppressed in Agent Details a
   // A ready agent's details give its update guidance (#3523), but the safe replacement for the
   // command an older runner quoted for a reference-only launch, never the unsafe command.
   await expect(details.getByText("Managed Externally", { exact: true })).toBeVisible();
-  await expect(updatesFact(details)).toContainText("No copyable update command is available for this launch");
+  await checkGuidance(details, "No copyable update command is available for this launch");
   await expect(details).not.toContainText("Run `& 'C:\\Windows");
   await details.getByRole("button", { name: "Done" }).click();
   await openSettings(page);
@@ -376,8 +393,8 @@ test("an SSH machine's failed release check reads Check Failed in Agent Details 
   await page.keyboard.press("Escape");
   await agentRow(page, "Failed Pi").click();
   const updates = updatesFact(page.getByRole("dialog", { name: "Failed Pi" }));
-  await expect(updates.locator("> div").first()).toHaveText("Check Failed");
-  await expect(updates).toContainText("Reconnect for an SSH Machine after active sessions finish");
+  await expect(updates).toHaveText("Check Failed");
+  await checkGuidance(page.getByRole("dialog", { name: "Failed Pi" }), "Reconnect for an SSH Machine after active sessions finish");
 });
 
 test("Machine Settings keeps same-name container installations scoped to their targets (#2991)", async ({ page }) => {
@@ -851,6 +868,19 @@ test.describe("on a touch phone", () => {
   // Touch sizing follows the pointer, not the viewport (#1799), so the 44px target is measured
   // where a finger is: a coarse-pointer context.
   test.use({ viewport: { width: 320, height: 720 }, hasTouch: true, isMobile: true });
+
+  test("a tap opens update guidance without crowding the installation details", async ({ page }) => {
+    await page.evaluate(() => window.__WOLLIPOG_MACHINE_E2E__.setAgentAvailabilityScenario("managed-update"));
+    await machineRow(page).tap();
+    await agentRow(page, "Codex App Server (v0.199.0)").tap();
+    const dialog = page.getByRole("dialog", { name: "Codex App Server (v0.199.0)" });
+    await expect(updatesFact(dialog)).toHaveText("Update Available · v0.210.0");
+    await expect(dialog).not.toContainText("Finish all sessions");
+    await dialog.getByRole("button", { name: "About Harness Updates" }).tap();
+    const panel = dialog.getByRole("dialog", { name: "About Harness Updates" });
+    await expect(panel).toContainText("Finish all sessions");
+    await panel.tap({ trial: true });
+  });
 
   test("offline recovery stays stacked and usable on a narrow mobile viewport", async ({ page }) => {
     await setOffline(page);
@@ -1905,4 +1935,24 @@ test("keyboard default actions keep focus on the account menu after delayed save
   await page.getByRole("menuitem", { name: "Clear Default", exact: true }).press("Enter");
   await expect(row.locator(".provider-default-marker")).toHaveCount(0);
   await expect(more).toBeFocused();
+});
+
+test("a dismissed harness release keeps its exact Update action in Agent Details", async ({ page }) => {
+  const report = () => page.evaluate(() => window.__WOLLIPOG_MACHINE_E2E__.setAgentAvailabilityScenario("managed-update"));
+  await report();
+  const dismiss = page.getByRole("button", { name: "Dismiss Harness Releases" });
+  await dismiss.click();
+  await report();
+  await expect(dismiss).toHaveCount(0);
+  await agentRow(page, "Codex App Server (v0.199.0)").click();
+  await page.getByRole("button", { name: "Update…", exact: true }).click();
+  const confirmation = page.getByRole("dialog", { name: "Update Harness" });
+  await expect(confirmation).toContainText("/opt/example/bin/codex");
+  await expect(confirmation).toContainText("0.210.0");
+  await confirmation.getByRole("button", { name: "Update Harness" }).click();
+  await expect(page.getByText(/Rediscovery verified version 0.210.0/).first()).toBeVisible();
+  await checkGuidance(page.getByRole("dialog").first(), "Rediscovery confirmed the approved version.");
+  await report();
+  await setOffline(page);
+  await expect(page.getByRole("button", { name: "Update…", exact: true })).toHaveCount(0);
 });

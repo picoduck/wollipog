@@ -10,6 +10,7 @@ import { ReviewSnapshotter } from "./review-snapshot.js";
 import { ReviewerSecurity } from "./reviewer-security.js";
 import { isUserPrivateGroup } from "./review-private-group.js";
 import { defaultReviewSessionDependencies, reviewLaunchArgs, reviewSessionDiscoveryReason, ReviewSessionLauncher } from "./review-sessions.js";
+import { HarnessUpdater } from "./discovery/managed-harness.js";
 import { DiscoveryCoordinator } from "./discovery-recovery.js";
 import { PullRequestWatcher } from "./pull-request-watches.js";
 import { removeConfiguredWorkspace, WorkspaceRemovals } from "./workspace-removals.js";
@@ -2472,6 +2473,7 @@ async function authorizeDiscoveryLaunchHome(agent: AgentDefinition, env: Record<
 let discoveryDone = false;
 const DISCOVERY_REFRESH_MS = 5 * 60_000;
 let discoveryTimer: ReturnType<typeof setInterval> | null = null;
+const harnessUpdater = new HarnessUpdater();
 const discoveryCoordinator = new DiscoveryCoordinator(discoverAndPublish, log,
   (error) => log(`discovery failed: ${(error as Error).message}`));
 
@@ -3581,6 +3583,18 @@ function handleCommand(msg: ControlPlaneToRunner): void {
         type: "workspace_worktree_setup_result", requestId: msg.requestId,
         workspaceId: msg.workspaceId, operation: msg.operation, ok: false, error: errText(error),
       }));
+      break;
+    }
+    case "update_harness": {
+      if (!runnerSupportsProtocol(controlPlaneProtocolVersion, "harnessUpdates") || msg.runnerId !== config.runnerId) break;
+      const connection = ws;
+      void harnessUpdater.apply(msg, () => metadata.agents,
+        () => registered && ws === connection && ws?.readyState === WebSocket.OPEN &&
+          discoveryCoordinator.idle && sessions.liveSessionIds().length === 0,
+        async () => {
+          await runDiscovery(false, false);
+          return discoveryCoordinator.idle;
+        }).then(outcome => sendUp({ type: "harness_update_result", requestId: msg.requestId, outcome }));
       break;
     }
     case "rediscover":
