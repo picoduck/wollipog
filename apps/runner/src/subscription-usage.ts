@@ -1285,6 +1285,7 @@ export class SubscriptionUsageManager {
     } catch (error) {
       this.lastIdentityVerifiedAt.delete(source.sourceId);
       const targetChanged = error instanceof Error && error.message === "subscription identity executable changed";
+      if (targetChanged) this.lastIdentityReadAt.delete(source.sourceId);
       if (isCurrent() && !targetChanged) {
         this.options.log?.(`subscription identity read failed for ${source.agent.id}: ${errorText(error)}`);
       }
@@ -2086,10 +2087,16 @@ export class SubscriptionUsageManager {
         // Re-verify the effective provider HOME after acquiring the lane: if a symlink repointed
         // while waiting, release this lane without launching and let the loop acquire the new lane.
         if (this.providerHomeLaneKey(currentAtRun) !== laneKey) return;
+        let outcome: "done" | "lane_changed" = "done";
+        if (currentAtRun.provider === "codex") {
+          outcome = await this.refreshCodex(currentAtRun, selectionGeneration, deadlineAt, laneKey);
+        } else if (currentAtRun.provider === "antigravity") {
+          await this.refreshAntigravity(currentAtRun, selectionGeneration);
+        } else {
+          outcome = await this.refreshClaude(currentAtRun, selectionGeneration, laneKey);
+        }
+        if (outcome === "lane_changed") return;
         ranProbe = true;
-        if (currentAtRun.provider === "codex") await this.refreshCodex(currentAtRun, selectionGeneration, deadlineAt);
-        else if (currentAtRun.provider === "antigravity") await this.refreshAntigravity(currentAtRun, selectionGeneration);
-        else await this.refreshClaude(currentAtRun, selectionGeneration);
         if (!this.shuttingDown &&
             this.selectionGeneration === selectionGeneration &&
             (this.sourceGeneration.get(source.sourceId) ?? 0) === sourceGen) {
@@ -2355,18 +2362,22 @@ export class SubscriptionUsageManager {
     return true;
   }
 
-  private async refreshClaude(source: SubscriptionSource, selectionGeneration: number): Promise<void> {
+  private async refreshClaude(
+    source: SubscriptionSource,
+    selectionGeneration: number,
+    expectedLaneKey?: string,
+  ): Promise<"done" | "lane_changed"> {
     const isCurrent = () => !this.shuttingDown && selectionGeneration === this.selectionGeneration &&
       this.isCurrentSource(source);
-    if (!isCurrent()) return;
+    if (!isCurrent()) return "done";
     const initialBeforeIdentity = this.initialSnapshot(source);
     // Source sync already shows these states, and a session may still report into an unavailable one.
     if (source.agent.available !== true || initialBeforeIdentity.state === "unsupported" ||
-        initialBeforeIdentity.state === "unauthenticated" || initialBeforeIdentity.state === "not_applicable") return;
+        initialBeforeIdentity.state === "unauthenticated" || initialBeforeIdentity.state === "not_applicable") return "done";
     const nowBeforeIdentity = this.now();
-    if (nowBeforeIdentity - (this.lastProbeAt.get(source.sourceId) ?? -Infinity) < SUBSCRIPTION_USAGE_REFRESH_DEDUPE_MS) return;
+    if (nowBeforeIdentity - (this.lastProbeAt.get(source.sourceId) ?? -Infinity) < SUBSCRIPTION_USAGE_REFRESH_DEDUPE_MS) return "done";
     // Verify the discovered executable identity before launching either `claude auth status` or `get_usage`.
-    if (this.launchTargetChanged(source, initialBeforeIdentity)) return;
+    if (this.launchTargetChanged(source, initialBeforeIdentity)) return "done";
     let identityCheck: { verified: boolean; failed: boolean; targetChanged: boolean; identity?: string } = {
       verified: true,
       failed: false,
@@ -2376,13 +2387,13 @@ export class SubscriptionUsageManager {
     if (this.options.resolveSubscriptionIdentity) {
       // First, so a sign-in that changed the subscription clears the old windows before the new ones.
       identityCheck = await this.refreshIdentity(source, selectionGeneration);
-      if (!isCurrent() || identityCheck.targetChanged) return;
+      if (!isCurrent() || identityCheck.targetChanged) return "done";
     }
     const initial = this.initialSnapshot(source);
     if (source.agent.available !== true || initial.state === "unsupported" ||
-        initial.state === "unauthenticated" || initial.state === "not_applicable") return;
+        initial.state === "unauthenticated" || initial.state === "not_applicable") return "done";
     const now = this.now();
-    if (now - (this.lastProbeAt.get(source.sourceId) ?? -Infinity) < SUBSCRIPTION_USAGE_REFRESH_DEDUPE_MS) return;
+    if (now - (this.lastProbeAt.get(source.sourceId) ?? -Infinity) < SUBSCRIPTION_USAGE_REFRESH_DEDUPE_MS) return "done";
     const kill = this.options.killProbe ?? killTree;
     let authorization: SubscriptionUsageProbeAuthorization | undefined;
     const probeChildren: AgentProcess[] = [];
@@ -2401,7 +2412,8 @@ export class SubscriptionUsageManager {
       );
       authorization = await this.options.authorizeProbe?.(source.agent, env, source.sourceId);
       if (!authorization) throw new Error("subscription usage probe authorization is unavailable");
-      if (!isCurrent() || this.launchTargetChanged(source, initial)) return;
+      if (!isCurrent() || this.launchTargetChanged(source, initial)) return "done";
+      if (expectedLaneKey && this.providerHomeLaneKey(source) !== expectedLaneKey) return "lane_changed";
       const probeDeps = {
         kill,
         onSpawn: (child: AgentProcess) => {
@@ -2418,7 +2430,7 @@ export class SubscriptionUsageManager {
         probeDeps,
         SUBSCRIPTION_USAGE_PROBE_TIMEOUT_MS,
       );
-      if (!isCurrent()) return;
+      if (!isCurrent()) return "done";
       const fetchedAt = this.now();
       this.lastProbeAt.set(source.sourceId, fetchedAt);
       const reading = normalizeClaudeUsageReply(reply, fetchedAt);
@@ -2442,11 +2454,15 @@ export class SubscriptionUsageManager {
         };
         this.snapshots.set(source.sourceId, notApplicable);
         this.publish(notApplicable);
-        return;
+        return "done";
       }
       // An authoritative read is current whatever it says: it takes over each window it reports,
-      // drops each it names as empty, and leaves alone the windows only sessions report.
-      const prior = this.snapshots.get(source.sourceId);
+      // drops each it names as empty, and leaves alone the windows only sessions report. When
+      // canonical orgId identity is unavailable (incomplete status response), never carry forward
+      // prior windows that might belong to a different organization under the same email.
+      const prior = this.options.resolveSubscriptionIdentity && !identityCheck.verified
+        ? undefined
+        : this.snapshots.get(source.sourceId);
       const update = withReadingTimes({ ...base, state: "available", buckets: reading.buckets });
       const merged = mergeSnapshot(prior, update, "plain");
       const cleared = new Set(reading.cleared);
@@ -2465,15 +2481,16 @@ export class SubscriptionUsageManager {
       this.clearAutoBackoff(source.sourceId);
       this.snapshots.set(source.sourceId, current);
       this.publish(current);
+      return "done";
     } catch (error) {
-      if (!isCurrent()) return;
+      if (!isCurrent()) return "done";
       const failedAt = this.now();
       this.lastProbeAt.set(source.sourceId, failedAt);
       const prior = this.snapshots.get(source.sourceId);
       if (error instanceof ClaudeUsageUnsupportedError) {
         this.recordAutoBackoff(source.sourceId, error, failedAt);
         // What sessions reported stands; only an empty source needs the reason.
-        if (prior?.buckets.length) return;
+        if (prior?.buckets.length) return "done";
         const unsupported: SubscriptionUsageSnapshot = {
           ...initial,
           state: "unavailable",
@@ -2483,7 +2500,7 @@ export class SubscriptionUsageManager {
         };
         this.snapshots.set(source.sourceId, unsupported);
         this.publish(unsupported);
-        return;
+        return "done";
       }
       this.recordAutoBackoff(source.sourceId, error, failedAt);
       this.options.log?.(`subscription usage probe failed for ${source.agent.id}: ${errorText(error)}`);
@@ -2497,7 +2514,7 @@ export class SubscriptionUsageManager {
           };
       this.snapshots.set(source.sourceId, failed);
       this.publish(failed);
-      if (error instanceof SubscriptionRefreshTimeoutError) throw error;
+      return "done";
     } finally {
       try {
         await authorization?.settle?.(probeChildren);
@@ -2511,14 +2528,15 @@ export class SubscriptionUsageManager {
     source: SubscriptionSource,
     selectionGeneration: number,
     deadlineAt?: number,
-  ): Promise<void> {
+    expectedLaneKey?: string,
+  ): Promise<"done" | "lane_changed"> {
     if (this.shuttingDown || selectionGeneration !== this.selectionGeneration ||
         !this.sources().some((current) => current.sourceId === source.sourceId &&
-          current.agent.id === source.agent.id)) return;
+          current.agent.id === source.agent.id)) return "done";
     if (this.options.resolveSubscriptionIdentity) {
       // First, so a sign-in that changed the subscription clears the old windows before the new ones.
       await this.refreshIdentity(source, selectionGeneration);
-      if (this.shuttingDown || selectionGeneration !== this.selectionGeneration) return;
+      if (this.shuttingDown || selectionGeneration !== this.selectionGeneration) return "done";
     }
     const initial = this.initialSnapshot(source);
     if (initial.state === "unsupported" ||
@@ -2527,12 +2545,13 @@ export class SubscriptionUsageManager {
         (initial.state === "unavailable" && source.agent.available !== true)) {
       this.snapshots.set(source.sourceId, initial);
       this.publish(initial);
-      return;
+      return "done";
     }
     const now = this.now();
     const lastProbeAt = this.lastProbeAt.get(source.sourceId) ?? -Infinity;
-    if (now - lastProbeAt < SUBSCRIPTION_USAGE_REFRESH_DEDUPE_MS) return;
+    if (now - lastProbeAt < SUBSCRIPTION_USAGE_REFRESH_DEDUPE_MS) return "done";
     let authorization: SubscriptionUsageProbeAuthorization | undefined;
+    let lateAuthorizationPromise: Promise<SubscriptionUsageProbeAuthorization | undefined> | undefined;
     const probeChildren: AgentProcess[] = [];
     try {
       const env = this.options.resolveEnv(
@@ -2551,7 +2570,7 @@ export class SubscriptionUsageManager {
         };
         this.snapshots.set(source.sourceId, notApplicable);
         this.publish(notApplicable);
-        return;
+        return "done";
       }
       if (deadlineAt !== undefined && Date.now() >= deadlineAt) {
         throw new SubscriptionRefreshTimeoutError("codex subscription usage probe timed out waiting for budget");
@@ -2561,14 +2580,15 @@ export class SubscriptionUsageManager {
         : Promise.resolve(undefined);
       const authOutcome = await this.raceWithDeadline(authPromise, deadlineAt);
       if (authOutcome.timedOut) {
-        // Any late authorization grant settles once with zero spawned children.
-        void authPromise.then((late) => late?.settle?.([]).catch(() => {}), () => {});
+        // Keep the HOME lane held in finally until any late grant arrives and settles once.
+        lateAuthorizationPromise = authPromise;
         throw new SubscriptionRefreshTimeoutError("codex subscription usage probe timed out waiting for authorization");
       }
       authorization = authOutcome.value;
       if (!authorization) throw new Error("subscription usage probe authorization is unavailable");
-      if (this.shuttingDown || selectionGeneration !== this.selectionGeneration || !this.isCurrentSource(source)) return;
-      if (this.launchTargetChanged(source, initial)) return;
+      if (this.shuttingDown || selectionGeneration !== this.selectionGeneration || !this.isCurrentSource(source)) return "done";
+      if (this.launchTargetChanged(source, initial)) return "done";
+      if (expectedLaneKey && this.providerHomeLaneKey(source) !== expectedLaneKey) return "lane_changed";
       const coldTimeoutMs = deadlineAt !== undefined
         ? deadlineAt - Date.now()
         : SUBSCRIPTION_USAGE_PROBE_TIMEOUT_MS;
@@ -2590,7 +2610,7 @@ export class SubscriptionUsageManager {
         },
         authorization,
       );
-      if (this.shuttingDown || selectionGeneration !== this.selectionGeneration || !this.isCurrentSource(source)) return;
+      if (this.shuttingDown || selectionGeneration !== this.selectionGeneration || !this.isCurrentSource(source)) return "done";
       const fetchedAt = this.now();
       this.lastProbeAt.set(source.sourceId, fetchedAt);
       if (result.state === "available") {
@@ -2621,7 +2641,7 @@ export class SubscriptionUsageManager {
         this.clearAutoBackoff(source.sourceId);
         this.snapshots.set(source.sourceId, merged);
         this.publish(merged);
-        return;
+        return "done";
       }
       const unavailable: SubscriptionUsageSnapshot = {
         ...initial,
@@ -2635,8 +2655,14 @@ export class SubscriptionUsageManager {
       this.clearAutoBackoff(source.sourceId);
       this.snapshots.set(source.sourceId, unavailable);
       this.publish(unavailable);
+      return "done";
     } catch (error) {
-      if (this.shuttingDown || selectionGeneration !== this.selectionGeneration || !this.isCurrentSource(source)) return;
+      if (error instanceof SubscriptionRefreshTimeoutError) {
+        // Pre-launch targeted timeout never ran a provider probe: do not stamp lastProbeAt or
+        // backoff so a joined Refresh All with its own budget can immediately retry and succeed.
+        throw error;
+      }
+      if (this.shuttingDown || selectionGeneration !== this.selectionGeneration || !this.isCurrentSource(source)) return "done";
       const failedAt = this.now();
       this.lastProbeAt.set(source.sourceId, failedAt);
       this.recordAutoBackoff(source.sourceId, error, failedAt);
@@ -2655,8 +2681,16 @@ export class SubscriptionUsageManager {
           };
       this.snapshots.set(source.sourceId, failed);
       this.publish(failed);
-      if (error instanceof SubscriptionRefreshTimeoutError) throw error;
+      return "done";
     } finally {
+      if (lateAuthorizationPromise) {
+        try {
+          const lateAuth = await lateAuthorizationPromise.catch(() => undefined);
+          await lateAuth?.settle?.([]);
+        } catch (error) {
+          this.options.log?.(`late subscription usage probe ownership settlement failed: ${errorText(error)}`);
+        }
+      }
       try {
         await authorization?.settle?.(probeChildren);
       } catch (error) {

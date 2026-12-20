@@ -371,13 +371,25 @@ process.stdin.on("end", () => process.exit(0));
     // Run 4 (auth status succeeds but omits orgId): prior identity and windows are cleared cleanly!
     clock += SUBSCRIPTION_USAGE_REFRESH_DEDUPE_MS + 1_000;
     writeFileSync(statePath, JSON.stringify({
-      email: "alice@example.test", orgId: "org-alice-2", orgName: "Shared Org", usagePct: 45, onlyOldWindow: false, omitOrgId: true,
+      email: "alice@example.test", orgId: "org-alice-2", orgName: "Shared Org", usagePct: 45, onlyOldWindow: true, omitOrgId: true,
     }));
     const fourth = await manager.refreshAll();
     assert.equal(readAuthCount(), 4);
     assert.equal(fourth[0]?.subscriptionIdentity, undefined, "missing orgId clears prior canonical identity");
     assert.equal(fourth[0]?.buckets.find((b) => b.id === "five_hour")?.usedPercent, 45);
-    assert.equal(fourth[0]?.buckets.find((b) => b.id === "seven_day_opus"), undefined);
+    assert.equal(fourth[0]?.buckets.find((b) => b.id === "seven_day_opus")?.usedPercent, 77);
+
+    // Run 5 (second consecutive email-only status without orgId): never carry forward Opus window
+    // from Run 4 when canonical orgId is unverified (R5-F1)!
+    clock += SUBSCRIPTION_USAGE_REFRESH_DEDUPE_MS + 1_000;
+    writeFileSync(statePath, JSON.stringify({
+      email: "alice@example.test", orgId: "org-alice-3", orgName: "Shared Org", usagePct: 19, onlyOldWindow: false, omitOrgId: true,
+    }));
+    const fifth = await manager.refreshAll();
+    assert.equal(readAuthCount(), 5);
+    assert.equal(fifth[0]?.subscriptionIdentity, undefined);
+    assert.equal(fifth[0]?.buckets.find((b) => b.id === "five_hour")?.usedPercent, 19);
+    assert.equal(fifth[0]?.buckets.find((b) => b.id === "seven_day_opus"), undefined, "consecutive unverified email-only refreshes must never retain prior windows");
     manager.shutdown();
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -1187,13 +1199,16 @@ process.exit(0);
       runnerId: "runner-1",
       agents: () => [claudeAgent({
         command: fakeClaude,
-        installation: { id: "inst-claude", path: fakeClaude, via: "path", targetIdentity: originalIdentity },
+        installation: { id: "inst-claude", path: fakeClaude, via: "path", targetIdentity: currentTargetIdentity },
       })],
       providerAccounts: () => [{ id: "personal", provider: "claude", label: "Personal", authStatus: "authenticated" }],
       resolveEnv: () => ({ PATH: process.env.PATH ?? "", CLAUDE_CONFIG_DIR: dir }),
       authorizeProbe: async () => {
-        authStarted = true;
-        await new Promise<void>((resolve) => { releaseAuth = resolve; });
+        if (pauseNextAuth) {
+          pauseNextAuth = false;
+          authStarted = true;
+          await new Promise<void>((resolve) => { releaseAuth = resolve; });
+        }
         return {
           cwd: dir,
           settle: async () => { settledCount += 1; },
@@ -1202,18 +1217,64 @@ process.exit(0);
       resolveSubscriptionIdentity: readSubscriptionIdentity,
       onTargetChanged: () => { targetChangedCount += 1; },
       publish: () => {},
-      now: () => NOW,
+      now: () => clock,
     });
+    let clock = NOW;
+    let currentTargetIdentity = originalIdentity;
+    let pauseNextAuth = false;
     manager.syncSources();
 
+    // Seed a previously verified Claude source with valid v1 first!
+    writeFileSync(fakeClaude, `#!${process.execPath}
+const fs = require("node:fs");
+fs.appendFileSync(${JSON.stringify(markerPath)}, "v1:" + process.argv.slice(2).join(" ") + "\\n");
+if (process.argv[2] === "auth") {
+  process.stdout.write(JSON.stringify({ loggedIn: true, authMethod: "claude.ai", apiProvider: "firstParty", email: "a@example.test", orgId: "org-1" }) + "\\n");
+  process.exit(0);
+}
+process.stdin.on("data", (chunk) => {
+  for (const line of String(chunk).split("\\n").filter(Boolean)) {
+    const msg = JSON.parse(line);
+    if (msg.type === "control_request" && msg.request?.subtype === "get_usage") {
+      process.stdout.write(JSON.stringify({
+        type: "control_response",
+        response: { subtype: "success", request_id: msg.request_id, response: { subscription_type: "max", rate_limits_available: true, rate_limits: { five_hour: { utilization: 10 } } } },
+      }) + "\\n");
+    }
+  }
+});
+`);
+    chmodSync(fakeClaude, 0o755);
+    currentTargetIdentity = executableTargetIdentity(fakeClaude)!;
+    manager.syncSources();
+    const seeded = await manager.refreshAll();
+    assert.equal(seeded[0]?.buckets[0]?.usedPercent, 10);
+
+    clock += SUBSCRIPTION_USAGE_REFRESH_DEDUPE_MS + 1_000;
+    settledCount = 0;
+    pauseNextAuth = true;
     const pending = manager.refreshAll();
     while (!authStarted) await new Promise((resolve) => setImmediate(resolve));
 
     // Replace the Claude binary while identity authorization is waiting!
     writeFileSync(fakeClaude, `#!${process.execPath}
 const fs = require("node:fs");
-fs.appendFileSync(${JSON.stringify(markerPath)}, "v2-replaced\\n");
-process.exit(0);
+fs.appendFileSync(${JSON.stringify(markerPath)}, "v2:" + process.argv.slice(2).join(" ") + "\\n");
+if (process.argv[2] === "auth") {
+  process.stdout.write(JSON.stringify({ loggedIn: true, authMethod: "claude.ai", apiProvider: "firstParty", email: "a@example.test", orgId: "org-1" }) + "\\n");
+  process.exit(0);
+}
+process.stdin.on("data", (chunk) => {
+  for (const line of String(chunk).split("\\n").filter(Boolean)) {
+    const msg = JSON.parse(line);
+    if (msg.type === "control_request" && msg.request?.subtype === "get_usage") {
+      process.stdout.write(JSON.stringify({
+        type: "control_response",
+        response: { subtype: "success", request_id: msg.request_id, response: { subscription_type: "max", rate_limits_available: true, rate_limits: { five_hour: { utilization: 44 } } } },
+      }) + "\\n");
+    }
+  }
+});
 `);
     chmodSync(fakeClaude, 0o755);
 
@@ -1222,15 +1283,155 @@ process.exit(0);
     assert.equal(targetChangedCount, 1, "rediscovery must be requested after post-authorization recheck");
     assert.equal(settledCount, 1, "authorization grant must be settled with zero spawned children");
     assert.equal(inv[0]?.state, "unavailable");
-    assert.equal(
-      (() => { try { return readFileSync(markerPath, "utf8"); } catch { return ""; } })(),
-      "",
-      "replaced binary must receive neither auth status nor get_usage",
-    );
+    assert.ok(!readFileSync(markerPath, "utf8").includes("v2:"), "replaced binary must receive neither auth status nor get_usage");
+
+    // Rediscovery verifies v2 and user refreshes IMMEDIATELY without advancing clock (R5-F5)!
+    currentTargetIdentity = executableTargetIdentity(fakeClaude)!;
+    manager.syncSources();
+    const recovered = await manager.refreshAll();
+    assert.equal(recovered[0]?.state, "available", "immediate refresh after rediscovery must not stall on stale identity dedupe");
+    assert.equal(recovered[0]?.buckets[0]?.usedPercent, 44);
     manager.shutdown();
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("repointing symlink during async authorizeProbe revalidates lane and waits for new HOME lane (#5346)", { skip: process.platform === "win32" }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), "wollipog-auth-repoint-"));
+  const dirA = join(dir, "home-a");
+  const dirB = join(dir, "home-b");
+  const linkHome = join(dir, "moving-link");
+  mkdirSync(dirA);
+  mkdirSync(dirB);
+  symlinkSync(dirA, linkHome);
+
+  try {
+    let releaseB!: () => void;
+    const gateB = new Promise<void>((resolve) => { releaseB = resolve; });
+    let releaseMoverAuth!: () => void;
+    let moverAuthPaused = false;
+    let moverSettled = 0;
+    const events: string[] = [];
+
+    const manager = new SubscriptionUsageManager({
+      runnerId: "runner-1",
+      agents: () => [codexAgent()],
+      providerAccounts: () => [
+        { id: "holder-b", provider: "codex", label: "Holder B", authStatus: "authenticated" },
+        { id: "mover", provider: "codex", label: "Mover", authStatus: "authenticated" },
+      ],
+      resolveEnv: (_a, _d, _c, accountId) =>
+        accountId === "holder-b" ? { CODEX_HOME: dirB } : { CODEX_HOME: linkHome },
+      authorizeProbe: async (_a, env) => {
+        if (env.CODEX_HOME === linkHome && !moverAuthPaused) {
+          moverAuthPaused = true;
+          await new Promise<void>((resolve) => { releaseMoverAuth = resolve; });
+          return { cwd: dir, settle: async () => { moverSettled += 1; } };
+        }
+        return { cwd: dir, settle: async () => { if (env.CODEX_HOME === linkHome) moverSettled += 1; } };
+      },
+      publish: () => {},
+      now: () => NOW,
+      probeCodex: async (_a, env) => {
+        const label = env.CODEX_HOME === dirB ? "B" : "M";
+        events.push(`${label}:start`);
+        if (label === "B") await gateB;
+        events.push(`${label}:end`);
+        return { state: "available", plan: "pro", rateLimits: { rateLimits: { limitId: "codex", primary: { usedPercent: 25, windowDurationMins: 300 } } } };
+      },
+    });
+    manager.syncSources();
+
+    const pB = manager.refreshAccount("holder-b");
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    const pM = manager.refreshAccount("mover");
+    while (!moverAuthPaused) await new Promise((resolve) => setImmediate(resolve));
+
+    // Repoint mover's symlink from dirA -> dirB WHILE mover is inside authorizeProbe!
+    unlinkSync(linkHome);
+    symlinkSync(dirB, linkHome);
+    releaseMoverAuth();
+    await new Promise((resolve) => setTimeout(resolve, 35));
+
+    assert.equal(moverSettled, 1, "first authorization on old lane must settle cleanly without spawning");
+    assert.ok(!events.includes("M:start"), "mover must not spawn against dirB while holder-b holds lane B");
+
+    releaseB();
+    await Promise.all([pB, pM]);
+    assert.ok(events.indexOf("B:end") < events.indexOf("M:start"), "mover spawns only after holder-b finishes");
+    manager.shutdown();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("late Codex authorization holds HOME lane until settled and joined Refresh All retries without dedupe block (#5346)", async () => {
+  let releaseLateAuth!: () => void;
+  let releaseLateSettle!: () => void;
+  const lateSettleGate = new Promise<void>((resolve) => { releaseLateSettle = resolve; });
+  let authCalls = 0;
+  let lateSettled = 0;
+  const events: string[] = [];
+
+  const manager = new SubscriptionUsageManager({
+    runnerId: "runner-1",
+    agents: () => [codexAgent()],
+    providerAccounts: () => [
+      { id: "acct-1", provider: "codex", label: "Acct 1", authStatus: "authenticated" },
+      { id: "acct-2", provider: "codex", label: "Acct 2", authStatus: "authenticated" },
+    ],
+    resolveEnv: () => ({ CODEX_HOME: "/tmp/late-auth-lane-hold" }),
+    authorizeProbe: async (_a, _e, sourceId) => {
+      authCalls += 1;
+      const callNum = authCalls;
+      events.push(`auth:${callNum}:start`);
+      if (callNum === 1) {
+        await new Promise<void>((resolve) => { releaseLateAuth = resolve; });
+        return {
+          cwd: process.cwd(),
+          settle: async () => {
+            events.push("lateSettle:start");
+            await lateSettleGate;
+            lateSettled += 1;
+            events.push("lateSettle:end");
+          },
+        };
+      }
+      assert.ok(sourceId);
+      return { cwd: process.cwd() };
+    },
+    publish: () => {},
+    now: () => NOW,
+    probeCodex: async () => {
+      events.push("probe");
+      return { state: "available", plan: "pro", rateLimits: { rateLimits: { limitId: "codex", primary: { usedPercent: 73, windowDurationMins: 300 } } } };
+    },
+  });
+  manager.syncSources();
+
+  // Start targeted refresh on acct-1 (will time out inside authorizeProbe after 40ms) AND Refresh All joining it!
+  const targeted = manager.refreshAccount("acct-1", { timeoutMs: 40 });
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  const sweep = manager.refreshAll();
+
+  await assert.rejects(() => targeted, /timed out/i);
+  // Start another same-HOME refresh while late authorization has not even returned/settled yet.
+  const sibling = manager.refreshAccount("acct-2");
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  assert.equal(authCalls, 1, "HOME lane must stay held while late authorization is pending");
+
+  releaseLateAuth();
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  assert.equal(authCalls, 1, "HOME lane must stay held while late grant settle is in flight");
+  assert.equal(lateSettled, 0);
+
+  releaseLateSettle();
+  const [sweepInv] = await Promise.all([sweep, sibling]);
+  assert.equal(lateSettled, 1, "late grant settles exactly once");
+  assert.ok(events.indexOf("lateSettle:end") < events.indexOf("auth:2:start"), "subsequent same-HOME auth starts strictly after late settle finishes");
+  assert.equal(sweepInv.find((s) => s.providerAccountId === "acct-1")?.buckets[0]?.usedPercent, 73, "joined Refresh All retries acct-1 without hitting dedupe");
+  manager.shutdown();
 });
 
 test("default HOME Codex source and explicit HOME/.codex source serialize on one lane (#5346)", async () => {
