@@ -3,63 +3,78 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { preserveIntelThreadLayout } from "./inject-sea.mjs";
+import { prepareIntelSea } from "./inject-sea.mjs";
 
-// Thin x86_64 Mach-O with one LC_SEGMENT_64. Offsets and sizes mirror the
-// __DATA tail of Node 24.24.0 on the Intel release runner.
-const base = 0x105c3b000n;
-function image(shift, bssShift = shift) {
-  const bytes = Buffer.alloc(32 + 72 + 3 * 80);
+// Match the unsigned Intel Node 24.24.0 load-command sizes and 128-byte gap.
+function image(gap = 128) {
+  const end = 32 + 152 + 32 + 16 + 16 + 24;
+  const bytes = Buffer.alloc(end + gap + 16);
   bytes.writeUInt32LE(0xfeedfacf);
   bytes.writeUInt32LE(0x01000007, 4);
-  bytes.writeUInt32LE(1, 16);
-  bytes.writeUInt32LE(bytes.length - 32, 20);
-  bytes.writeUInt32LE(0x19, 32);
-  bytes.writeUInt32LE(bytes.length - 32, 36);
-  bytes.write("__DATA", 40);
-  bytes.writeBigUInt64LE(base + shift, 56);
-  bytes.writeBigUInt64LE(0x59000n, 64);
-  bytes.writeUInt32LE(3, 96);
-  function section(index, name, address, size, type) {
-    const start = 104 + index * 80;
-    bytes.write(name, start);
-    bytes.write("__DATA", start + 16);
-    bytes.writeBigUInt64LE(address, start + 32);
-    bytes.writeBigUInt64LE(size, start + 40);
-    bytes.writeUInt32LE(type, start + 64);
+  bytes.writeUInt32LE(5, 16);
+  bytes.writeUInt32LE(end - 32, 20);
+  function command(at, kind, size) {
+    bytes.writeUInt32LE(kind, at);
+    bytes.writeUInt32LE(size, at + 4);
   }
-  section(0, "__thread_data", base + shift + 0x27ec8n, 4n, 0x11);
-  section(1, "__thread_bss", base + bssShift + 0x27ed0n, 432n, 0x12);
-  section(2, "__bss", base + shift + 0x28080n, 0x2f538n, 1);
+  command(32, 0x19, 152);
+  bytes.writeUInt32LE(1, 32 + 64);
+  bytes.writeUInt32LE(end + gap, 32 + 72 + 48);
+  command(184, 0x32, 32);
+  bytes.writeUInt32LE(1, 192);
+  bytes.writeUInt32LE(0x0d0500, 196);
+  bytes.writeUInt32LE(0x0f0000, 200);
+  bytes.writeUInt32LE(1, 204);
+  bytes.writeUInt32LE(3, 208);
+  command(216, 0x2a, 16);
+  command(232, 0x29, 16);
+  bytes.writeUInt32LE(0x5e12308, 240);
+  command(248, 0x1b, 24);
+  bytes.fill(0xab, 256, 272);
+  bytes.fill(0xcc, end + gap);
   return bytes;
 }
 
-function fixture(t) {
+function fixture(t, bytes) {
   const dir = mkdtempSync(join(tmpdir(), "intel-sea-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const file = join(dir, "node");
-  writeFileSync(file, image(0n));
+  writeFileSync(file, bytes);
   return file;
 }
 
-test("restore only the address when postject leaves __thread_bss behind as __DATA moves", async (t) => {
-  const file = fixture(t);
-  await preserveIntelThreadLayout(file, () => writeFileSync(file, image(0x4000n, 0n)));
-  assert.deepEqual(readFileSync(file), image(0x4000n));
+test("make room for the SEA and signature without moving Intel Node code or changing deployment metadata", (t) => {
+  const original = image();
+  const file = fixture(t, original);
+  prepareIntelSea(file);
+  const result = readFileSync(file);
+  assert.equal(result.readUInt32LE(16), 3);
+  assert.equal(result.readUInt32LE(20), 200);
+  assert.deepEqual(result.subarray(32, 188), original.subarray(32, 188));
+  assert.equal(result.readUInt32LE(188), 24);
+  assert.deepEqual(result.subarray(192, 204), original.subarray(192, 204));
+  assert.equal(result.readUInt32LE(204), 0);
+  assert.deepEqual(result.subarray(208, 232), original.subarray(248, 272));
+  assert.deepEqual(result.subarray(232, 400), Buffer.alloc(168));
+  assert.deepEqual(result.subarray(400), original.subarray(400));
 });
 
-test("already correct Intel layouts survive injection unchanged", async (t) => {
-  for (const shift of [0n, 0x4000n]) {
-    const file = fixture(t);
-    await preserveIntelThreadLayout(file, () => writeFileSync(file, image(shift)));
-    assert.deepEqual(readFileSync(file), image(shift));
-  }
+test("an Intel image with room for both commands remains byte-identical", (t) => {
+  const original = image(168);
+  const file = fixture(t, original);
+  prepareIntelSea(file);
+  assert.deepEqual(readFileSync(file), original);
 });
 
-test("refuse unexpected relocation or truncated load commands without guessing an address", async (t) => {
-  for (const invalid of [image(0x4000n, 8n), image(0n).subarray(0, 120)]) {
-    const file = fixture(t);
-    await assert.rejects(preserveIntelThreadLayout(file, () => writeFileSync(file, invalid)), /Mach-O/);
-    assert.deepEqual(readFileSync(file), invalid);
+test("fail before writing on insufficient space, nonempty metadata, signed or malformed inputs", (t) => {
+  for (const bytes of [image(120), image().subarray(0, 200),
+    ...[[224, 1], [244, 8], [248, 0x1d], [188, 0], [204, 2], [4, 0x0100000c]].map(([at, value]) => {
+      const input = image();
+      input.writeUInt32LE(value, at);
+      return input;
+    })]) {
+    const file = fixture(t, bytes);
+    assert.throws(() => prepareIntelSea(file), /Mach-O/);
+    assert.deepEqual(readFileSync(file), bytes);
   }
 });

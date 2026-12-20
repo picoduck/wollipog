@@ -2,90 +2,81 @@ import { closeSync, openSync, readSync, writeSync } from "node:fs";
 import { inject as postject } from "postject";
 
 export async function inject(file, blob) {
-  const embed = () => postject(file, "NODE_SEA_BLOB", blob, {
+  if (process.platform === "darwin" && process.arch === "x64") prepareIntelSea(file);
+  await postject(file, "NODE_SEA_BLOB", blob, {
     sentinelFuse: "NODE_SEA_FUSE_fce680ab2cc467b6e072b8b5df1996b2",
     machoSegmentName: process.platform === "darwin" ? "NODE_SEA" : undefined,
   });
-  if (process.platform === "darwin" && process.arch === "x64") {
-    return preserveIntelThreadLayout(file, embed);
-  }
-  await embed();
 }
+
+// One segment_command_64 and section_64 for NODE_SEA, plus the linkedit_data_command
+// codesign will add after injection. Structures and constants from mach-o/loader.h.
+const requiredPadding = 72 + 80 + 16;
 
 function check(ok) {
-  if (!ok) throw new Error("Unexpected Intel Node Mach-O layout during SEA injection");
+  if (!ok) throw new Error("Unexpected unsigned Intel Node Mach-O header during SEA injection");
 }
 
-// Read only the thin Intel Node executable's header and load commands. Refuse
-// unfamiliar layouts before signing rather than searching executable data.
-function dataSegment(file) {
-  const fd = openSync(file, "r");
-  const bytes = Buffer.alloc(64 * 1024);
-  let length;
-  try {
-    length = readSync(fd, bytes);
-  } finally {
-    closeSync(fd);
-  }
-  check(length >= 32 && bytes.readUInt32LE(0) === 0xfeedfacf && bytes.readUInt32LE(4) === 0x01000007);
-  const count = bytes.readUInt32LE(16);
-  const end = 32 + bytes.readUInt32LE(20);
-  check(end <= length);
-  const name = (at) => bytes.toString("latin1", at, at + 16).replace(/\0+$/, "");
-  let segment;
-  let at = 32;
-  for (let i = 0; i < count; i++) {
-    check(at + 8 <= end);
-    const size = bytes.readUInt32LE(at + 4);
-    check(size >= 8 && at + size <= end);
-    if (bytes.readUInt32LE(at) === 0x19) { // LC_SEGMENT_64
-      check(size >= 72 && size === 72 + bytes.readUInt32LE(at + 64) * 80);
-      if (name(at + 8) === "__DATA") {
-        check(!segment);
-        const address = bytes.readBigUInt64LE(at + 24);
-        const limit = address + bytes.readBigUInt64LE(at + 32);
-        const sections = [];
-        for (let s = at + 72; s < at + size; s += 80) {
-          check(name(s + 16) === "__DATA");
-          sections.push({ name: name(s), type: bytes[s + 64], field: s + 32,
-            address: bytes.readBigUInt64LE(s + 32), size: bytes.readBigUInt64LE(s + 40) });
-        }
-        segment = { address, limit, sections };
-      }
-    }
-    at += size;
-  }
-  check(at === end && segment);
-  return segment;
-}
-
-// postject 1.0.0-alpha.6 can move __DATA to make room for load commands but
-// leave S_THREAD_LOCAL_ZEROFILL at its old address (Node 24.24.0). dyld then
-// sees a negative TLS span. Preserve the original segment-relative offsets.
-export async function preserveIntelThreadLayout(file, embed) {
-  const before = dataSegment(file);
-  await embed();
-  const after = dataSegment(file);
-  const delta = after.address - before.address;
-  check(after.sections.length === before.sections.length && after.limit === before.limit + delta);
-  let patch;
-  let end = before.address;
-  for (const [i, old] of before.sections.entries()) {
-    const current = after.sections[i];
-    check(old.address >= end && old.address + old.size <= before.limit);
-    end = old.address + old.size;
-    check(current.name === old.name && current.type === old.type && current.size === old.size);
-    if (current.address === old.address + delta) continue;
-    check(!patch && delta > 0n && current.address === old.address &&
-      old.name === "__thread_bss" && old.type === 0x12 && before.sections[i - 1]?.type === 0x11);
-    patch = current;
-  }
-  if (!patch) return;
-  const value = Buffer.alloc(8);
-  value.writeBigUInt64LE(patch.address + delta);
+// Node 24.24.0 has just 128 bytes free after codesign --remove-signature.
+// With too little header space postject moves executable sections and leaves
+// stale addresses (including __thread_bss). Keep every section in place by
+// compacting optional metadata in the unsigned copy before injection.
+export function prepareIntelSea(file) {
   const fd = openSync(file, "r+");
   try {
-    check(writeSync(fd, value, 0, value.length, patch.field) === value.length);
+    const bytes = Buffer.alloc(64 * 1024);
+    const length = readSync(fd, bytes);
+    check(length >= 32 && bytes.readUInt32LE(0) === 0xfeedfacf && bytes.readUInt32LE(4) === 0x01000007);
+    const count = bytes.readUInt32LE(16);
+    const end = 32 + bytes.readUInt32LE(20);
+    check(end <= length);
+    const commands = [];
+    let firstSection = Infinity;
+    let at = 32;
+    for (let i = 0; i < count; i++) {
+      check(at + 8 <= end);
+      const kind = bytes.readUInt32LE(at);
+      const size = bytes.readUInt32LE(at + 4);
+      check(size >= 8 && size % 8 === 0 && at + size <= end);
+      check(kind !== 0x1d); // LC_CODE_SIGNATURE must already have been removed.
+      const command = bytes.subarray(at, at + size);
+      if (kind === 0x19) { // LC_SEGMENT_64
+        check(size >= 72 && size === 72 + command.readUInt32LE(64) * 80);
+        for (let s = 72; s < size; s += 80) {
+          const offset = command.readUInt32LE(s + 48);
+          if (offset) firstSection = Math.min(firstSection, offset);
+        }
+      }
+      commands.push(command);
+      at += size;
+    }
+    check(at === end && firstSection >= end && firstSection <= length);
+    if (firstSection - end >= requiredPadding) return;
+
+    const kept = [];
+    for (const command of commands) {
+      const kind = command.readUInt32LE(0);
+      // Empty LC_SOURCE_VERSION and LC_DATA_IN_CODE have no payload to preserve.
+      if (kind === 0x2a && command.length === 16 && command.readBigUInt64LE(8) === 0n) continue;
+      if (kind === 0x29 && command.length === 16 && command.readUInt32LE(12) === 0) continue;
+      if (kind === 0x32) { // LC_BUILD_VERSION: retain platform, minimum OS and SDK, omit tool records.
+        check(command.length >= 24 && command.length === 24 + command.readUInt32LE(20) * 8);
+        command.writeUInt32LE(24, 4);
+        command.writeUInt32LE(0, 20);
+        kept.push(command.subarray(0, 24));
+      } else {
+        kept.push(command);
+      }
+    }
+    const compact = Buffer.concat(kept);
+    if (firstSection - 32 - compact.length < requiredPadding) {
+      throw new Error("Insufficient Intel Node Mach-O header space for SEA injection and signing");
+    }
+    bytes.writeUInt32LE(kept.length, 16);
+    bytes.writeUInt32LE(compact.length, 20);
+    compact.copy(bytes, 32);
+    bytes.fill(0, 32 + compact.length, end);
+    check(writeSync(fd, bytes, 0, end, 0) === end);
   } finally {
     closeSync(fd);
   }
