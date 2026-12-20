@@ -309,7 +309,7 @@ for (const status of ["pending", "approved"] as const) test(`interrupted ${statu
     const auditCount = h.db.listGovernanceAudit("self").length;
     h.notifications.length = 0;
     h.db.raw().exec("CREATE TRIGGER fail_expiration BEFORE INSERT ON governance_audit WHEN NEW.outcome='revoked' BEGIN SELECT RAISE(ABORT, 'test expiration interruption'); END");
-    assert.equal(h.sessions.expireAutomationCreationDecisions(now), 0);
+    assert.equal(h.sessions.expireWorkflowDecisions(now), 0);
     assert.match(h.warnings.at(-1)!, /test expiration interruption/);
     assert.equal(h.notifications.length, 0, "A rolled-back expiration must not notify the human");
     assert.equal(h.db.workflowDecisionByOccurrence(decision.occurrenceId)!.status, status);
@@ -318,7 +318,7 @@ for (const status of ["pending", "approved"] as const) test(`interrupted ${statu
     assert.equal(h.db.heldWorkflowDecisionResumes("self").length, status === "approved" ? 1 : 0);
     assert.equal(h.db.listGovernanceAudit("self").length, auditCount);
     h.db.raw().exec("DROP TRIGGER fail_expiration");
-    assert.equal(h.sessions.expireAutomationCreationDecisions(now), 1);
+    assert.equal(h.sessions.expireWorkflowDecisions(now), 1);
     assert.equal(h.db.workflowDecisionByOccurrence(decision.occurrenceId)!.status, "revoked");
     assert.equal(h.db.heldWorkflowDecisionResumes("self").length, 0);
     assert.equal(h.db.getSession("self")!.pendingApproval, null);
@@ -401,14 +401,14 @@ test("post-commit lifecycle recovery survives restart without replaying expirati
     const decision = h.request().data!;
     now += 24 * 60 * 60_000;
     const failingNotify = new SessionsService(h.db, h.hub, { info() {}, warn() {}, error() {} }, () => { throw new Error("test post-commit failure"); });
-    assert.equal(failingNotify.expireAutomationCreationDecisions(now), 1);
+    assert.equal(failingNotify.expireWorkflowDecisions(now), 1);
     assert.equal(h.db.workflowDecisionByOccurrence(decision.occurrenceId)!.status, "revoked");
     assert.equal(h.db.getSession("self")!.pendingApproval, null);
-    assert.equal(h.db.automationExpirationEffects().length, 1);
+    assert.equal(h.db.workflowExpirationEffects().length, 1);
     h.db.close();
     h = harness(join(root, "state.db"), false);
-    assert.equal(h.sessions.expireAutomationCreationDecisions(now), 0);
-    assert.equal(h.db.automationExpirationEffects().length, 0);
+    assert.equal(h.sessions.expireWorkflowDecisions(now), 0);
+    assert.equal(h.db.workflowExpirationEffects().length, 0);
     assert.equal(h.notifications.length, 1);
     assert.equal(h.db.listGovernanceAudit("self").filter((entry) => entry.outcome === "revoked").length, 1);
     assert.equal(h.db.listAutomations().length, 0);
@@ -432,7 +432,7 @@ test("one failed expiration neither blocks other grants nor admits an expired re
     h.db.raw().exec(`CREATE TRIGGER fail_one_expiration BEFORE INSERT ON governance_audit
       WHEN NEW.outcome='revoked' AND NEW.request_id='${blocked.occurrenceId}' BEGIN SELECT RAISE(ABORT, 'test one expiration failure'); END`);
     now += 30 * 60_000;
-    assert.equal(h.sessions.expireAutomationCreationDecisions(now), 1);
+    assert.equal(h.sessions.expireWorkflowDecisions(now), 1);
     assert.equal(h.db.workflowDecisionByOccurrence(blocked.occurrenceId)!.status, "approved");
     assert.equal(h.db.workflowDecisionByOccurrence(healthy.occurrenceId)!.status, "revoked");
     assert.equal(h.db.dueSessionPromptCommands(now).length, 0);
@@ -440,7 +440,7 @@ test("one failed expiration neither blocks other grants nor admits an expired re
       payloadSha256: "0".repeat(64), expiresAt: now + 86_400_000, now });
     assert.deepEqual(h.db.dueSessionPromptCommands(now).map((row) => row.commandId), ["unrelated"]);
     h.db.raw().exec("DROP TRIGGER fail_one_expiration");
-    assert.equal(h.sessions.expireAutomationCreationDecisions(now), 1);
+    assert.equal(h.sessions.expireWorkflowDecisions(now), 1);
   } finally { h.db.close(); }
 });
 

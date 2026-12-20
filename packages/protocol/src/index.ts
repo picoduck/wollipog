@@ -543,6 +543,7 @@ export const RUNNER_CAPABILITY_MIN_PROTOCOL = {
    * names exactly one action. Checked against the control plane by the runner, because an older
    * control plane refuses a one-option approval. */
   oneActionApprovals: 439,
+  ownerOperations: 440,
   /** v412 (#4894): Standalone sessions and Custom campaign roots request human-owned structured
    * approvals (PR merge, merged-branch deletion, issue publication, UI evidence, issue closure),
    * generic Owner Approvals, and free-text Owner Questions. */
@@ -5383,7 +5384,30 @@ export interface CampaignRuleDelegation {
   categories: ("pr_merge" | "merged_branch_deletion" | "follow_up_issue_publication" | "ui_evidence_approval")[];
 }
 
+/** Only the control plane resolves a catalog entry. No caller-supplied SSH arguments. */
+export interface OwnerOperation {
+  slot: number;
+  kind: "ssh_preflight" | "install_service" | "apply_policy";
+  host: string;
+  account: string;
+  hostPin: string;
+  identity: string;
+  command: string;
+  output: "exit_status_only";
+  ownerId: string;
+  boundaryRevision: number;
+  expiresAt: number;
+  reconcile?: string;
+}
+
+export interface OwnerOperationResult {
+  outcome: "succeeded" | "uncertain" | "reconciled";
+  at: number;
+  reconciledBy?: string;
+}
+
 export interface OwnerDecisionSnapshot {
+  operation?: OwnerOperation;
   /** Campaign-scoped, authenticated approval of an exact personal instruction exception. */
   ruleDelegation?: CampaignRuleDelegation & { boundaryRevision: number };
   category: "owner_decision";
@@ -5621,6 +5645,7 @@ export type ApprovalResponse = SessionView & Pick<WorkflowDecisionView, "resumeD
  * child-facing message is the exception by design: its audience is the child, so it is retained
  * on the decision and delivered, while audit still records only its digest. */
 export interface WorkflowDecisionView {
+  ownerOperationResult?: OwnerOperationResult;
   resumeDelivery?: WorkflowDecisionResumeDelivery;
   /** v344 (#4242): server-derived canonical action for an approved PR merge, available before
    * consumption. Informational only: consume the unchanged snapshot with this exact action to
@@ -6054,6 +6079,7 @@ export interface ReviewDecision {
  *   campaign's policy or boundary revoked it.
  * - `session_ended`, `session_restarted`: the requesting session ended or restarted.
  * - `automation_approval_expired`: an automation proposal's approval deadline passed.
+ * - `owner_operation_expired`: a managed host operation's approval deadline passed.
  */
 export const WORKFLOW_DECISION_REVOCATION_REASONS = [
   "approval_refused_stale",
@@ -6071,6 +6097,7 @@ export const WORKFLOW_DECISION_REVOCATION_REASONS = [
   "session_ended",
   "session_restarted",
   "automation_approval_expired",
+  "owner_operation_expired",
 ] as const;
 export type WorkflowDecisionRevocationReason = typeof WORKFLOW_DECISION_REVOCATION_REASONS[number];
 

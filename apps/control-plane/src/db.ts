@@ -1129,6 +1129,14 @@ CREATE TABLE IF NOT EXISTS campaign_owner_returns (
 );
 CREATE INDEX IF NOT EXISTS campaign_owner_returns_controller ON campaign_owner_returns(controller_id);
 
+-- Survives Session deletion. An interrupted dispatch must not become retryable
+-- by changing campaigns, accounts or catalog slots.
+CREATE TABLE IF NOT EXISTS owner_operation_holds (
+  target TEXT PRIMARY KEY,
+  occurrence_id TEXT NOT NULL UNIQUE,
+  operation TEXT NOT NULL,
+  started_at INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS workflow_decisions (
   request_id            TEXT NOT NULL,
   occurrence_id         TEXT PRIMARY KEY,
@@ -1183,6 +1191,8 @@ CREATE INDEX IF NOT EXISTS idx_workflow_decisions_resource
   ON workflow_decisions(session_id, category, resource_key, created_at);
 CREATE INDEX IF NOT EXISTS idx_workflow_decisions_automation_expiry
   ON workflow_decisions(category, status) WHERE category='automation_creation' AND status IN ('pending','approved');
+CREATE INDEX IF NOT EXISTS idx_workflow_decisions_operation_expiry
+  ON workflow_decisions(category, status) WHERE category='owner_decision' AND status IN ('pending','approved');
 CREATE INDEX IF NOT EXISTS idx_workflow_decisions_campaign_recovery
   ON workflow_decisions(status, created_at) WHERE category='campaign_recovery';
 -- A lifecycle revocation keeps a bounded, read-only forge observation alive after the child ends.
@@ -1194,6 +1204,7 @@ CREATE TABLE IF NOT EXISTS workflow_merge_settlement_checks (
 CREATE INDEX IF NOT EXISTS idx_workflow_merge_settlement_due ON workflow_merge_settlement_checks(next_check_at);
 CREATE INDEX IF NOT EXISTS idx_workflow_merge_settlement_expiry ON workflow_merge_settlement_checks(expires_at);
 -- Durable post-commit work: lifecycle callbacks can send prompts and open their own transactions.
+-- Retain the original table name for both automation and owner operation expirations.
 CREATE TABLE IF NOT EXISTS automation_expiration_effects (
   occurrence_id TEXT PRIMARY KEY,
   session_before TEXT NOT NULL,
@@ -5552,6 +5563,16 @@ type ConfirmedSessionNamingHarnessTargetWrite = SessionNamingHarnessTargetWrite 
 // restart re-reserves the child's unspent limits.
 const TERMINAL_STATUS_SQL = "('completed','failed','stopped')";
 
+// The sweep, atomic recheck and outbox must agree even when expiration rolls back.
+const EXPIRED_WORKFLOW_DECISION_SQL = `(
+  (decision.category='automation_creation' AND decision.status IN ('pending','approved')
+    AND (json_extract(decision.resource_snapshot, '$.expiresAt')<=?
+      OR (decision.status='approved' AND decision.resolved_at<=?)))
+  OR (decision.category='owner_decision' AND decision.status IN ('pending','approved')
+    AND json_extract(decision.resource_snapshot, '$.operation.expiresAt')<=?)
+)`;
+const expiryParameters = (now: number) => [now, now - AUTOMATION_APPROVAL_TTL_MS, now];
+
 /** Whether the ledger attempt `assignment`, opened at or after a child's report, still supersedes
  * that report (#4684). An open attempt does: work is pending for the child. An ended attempt
  * stops superseding it only while the child's history has not moved since the attempt opened: it
@@ -8200,6 +8221,7 @@ export class ControlPlaneDb {
       "human_fallback TEXT",
       "authority_evaluation TEXT",
       "issue_closure_result TEXT",
+      "owner_operation_result TEXT",
       "automation_creation_result TEXT",
       // #3713: the child runner's GitHub closing-reference read for a GitHub merge request.
       "closing_reference_check TEXT",
@@ -26321,25 +26343,21 @@ export class ControlPlaneDb {
     });
   }
 
-  /** Only outstanding grants are swept; consumed creation receipts never expire. */
-  expiredAutomationCreationDecisions(now: number, sessionId?: string): WorkflowDecisionView[] {
-    return (this.stmt(`SELECT * FROM workflow_decisions
-      WHERE category='automation_creation' AND status IN ('pending','approved')
-        ${sessionId ? "AND session_id=?" : ""}
-        AND (json_extract(resource_snapshot, '$.expiresAt')<=?
-          OR (status='approved' AND resolved_at<=?))
+  /** Only outstanding grants are swept; consumed receipts never expire. */
+  expiredWorkflowDecisions(now: number, sessionId?: string): WorkflowDecisionView[] {
+    return (this.stmt(`SELECT * FROM workflow_decisions decision
+      WHERE ${EXPIRED_WORKFLOW_DECISION_SQL} ${sessionId ? "AND session_id=?" : ""}
       ORDER BY created_at, occurrence_id`)
-      .all(...(sessionId ? [sessionId] : []), now, now - AUTOMATION_APPROVAL_TTL_MS) as unknown[])
+      .all(...expiryParameters(now), ...(sessionId ? [sessionId] : [])) as unknown[])
       .map(workflowDecisionFromRow).filter((decision): decision is WorkflowDecisionView => decision !== null);
   }
 
   /** Expiration, resume retirement, card settlement and its audit either all commit or all retry. */
-  expireAutomationCreationDecision(occurrenceId: string, now: number, settle: () => void): boolean {
+  expireWorkflowDecision(occurrenceId: string, now: number, settle: () => void): boolean {
     return this.atomic(() => {
-      const eligible = this.stmt(`SELECT 1 FROM workflow_decisions
-        WHERE occurrence_id=? AND category='automation_creation' AND status IN ('pending','approved')
-          AND (json_extract(resource_snapshot, '$.expiresAt')<=? OR (status='approved' AND resolved_at<=?))`)
-        .get(occurrenceId, now, now - AUTOMATION_APPROVAL_TTL_MS);
+      const eligible = this.stmt(`SELECT 1 FROM workflow_decisions decision
+        WHERE occurrence_id=? AND ${EXPIRED_WORKFLOW_DECISION_SQL}`)
+        .get(occurrenceId, ...expiryParameters(now));
       if (!eligible) return false;
       this.markWorkflowDecisionRevoked(occurrenceId, now, false, true);
       settle();
@@ -26347,12 +26365,12 @@ export class ControlPlaneDb {
     });
   }
 
-  queueAutomationExpirationEffect(occurrenceId: string, previous: SessionView, kind: "idle" | "active", now: number): void {
+  queueWorkflowExpirationEffect(occurrenceId: string, previous: SessionView, kind: "idle" | "active", now: number): void {
     this.stmt(`INSERT INTO automation_expiration_effects (occurrence_id,session_before,effect_kind,created_at)
       VALUES (?,?,?,?)`).run(occurrenceId, JSON.stringify(previous), kind, now);
   }
 
-  automationExpirationEffects(sessionId?: string): Array<{ occurrenceId: string; previous: SessionView; kind: "idle" | "active" }> {
+  workflowExpirationEffects(sessionId?: string): Array<{ occurrenceId: string; previous: SessionView; kind: "idle" | "active" }> {
     return (this.stmt(`SELECT effect.* FROM automation_expiration_effects effect
       JOIN workflow_decisions decision ON decision.occurrence_id=effect.occurrence_id
       ${sessionId ? "WHERE decision.session_id=?" : ""} ORDER BY effect.created_at,effect.occurrence_id`)
@@ -26360,7 +26378,7 @@ export class ControlPlaneDb {
       .map((row) => ({ occurrenceId: row.occurrence_id, previous: JSON.parse(row.session_before) as SessionView, kind: row.effect_kind }));
   }
 
-  completeAutomationExpirationEffect(occurrenceId: string): void {
+  completeWorkflowExpirationEffect(occurrenceId: string): void {
     this.stmt("DELETE FROM automation_expiration_effects WHERE occurrence_id=?").run(occurrenceId);
   }
 
@@ -27902,6 +27920,48 @@ export class ControlPlaneDb {
       WHERE occurrence_id=? AND category='issue_closure' AND status='approved'`)
       .run(now, JSON.stringify({ outcome: "uncertain", completedAt: now }), occurrenceId);
     return Number(result.changes) === 1 ? this.workflowDecisionByOccurrence(occurrenceId) : null;
+  }
+
+  ownerOperationHold(target: string) {
+    const row = this.stmt("SELECT * FROM owner_operation_holds WHERE target=?").get(target) as
+      { occurrence_id: string; operation: string; started_at: number } | undefined;
+    return row && { id: row.occurrence_id, operation: JSON.parse(row.operation) as import("@wollipog/protocol").OwnerOperation,
+      startedAt: row.started_at };
+  }
+
+  /** Claim before I/O. The crash-safe default outcome is uncertainty, never a fresh grant. */
+  claimOwnerOperation(id: string, target: string, op: import("@wollipog/protocol").OwnerOperation) {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const now = Date.now();
+      const hold = this.ownerOperationHold(target);
+      if (hold?.id !== op.reconcile || now >= op.expiresAt || !this.consumeWorkflowDecision(id, now)) {
+        this.db.exec("ROLLBACK");
+        return null;
+      }
+      if (hold) {
+        this.stmt("DELETE FROM owner_operation_holds WHERE occurrence_id=?").run(hold.id);
+        this.stmt("UPDATE workflow_decisions SET owner_operation_result=json_set(owner_operation_result,'$.reconciledBy',?) WHERE occurrence_id=?")
+          .run(id, hold.id);
+      } else {
+        this.stmt("INSERT INTO owner_operation_holds VALUES (?,?,?,?)").run(target, id, JSON.stringify(op), now);
+      }
+      this.stmt("UPDATE workflow_decisions SET owner_operation_result=? WHERE occurrence_id=?")
+        .run(JSON.stringify({ outcome: hold ? "reconciled" : "uncertain", at: now }), id);
+      this.db.exec("COMMIT");
+    } catch (e) { this.db.exec("ROLLBACK"); throw e; }
+    return this.workflowDecisionByOccurrence(id);
+  }
+
+  completeOwnerOperation(id: string) {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      if (this.stmt("DELETE FROM owner_operation_holds WHERE occurrence_id=?").run(id).changes) {
+        this.stmt("UPDATE workflow_decisions SET owner_operation_result=? WHERE occurrence_id=?")
+          .run(JSON.stringify({ outcome: "succeeded", at: Date.now() }), id);
+      }
+      this.db.exec("COMMIT");
+    } catch (e) { this.db.exec("ROLLBACK"); throw e; }
   }
 
   consumeWorkflowDecision(occurrenceId: string, now: number): WorkflowDecisionView | null {
@@ -30907,7 +30967,7 @@ export class ControlPlaneDb {
   dueSessionPromptCommands(now: number, runnerId?: string, limit = 100): SessionPromptCommandRecord[] {
     const runner = runnerId ? "AND command.runner_id=?" : "";
     const approvalNow = Math.min(now, Date.now());
-    const params = [now, now, approvalNow, approvalNow - AUTOMATION_APPROVAL_TTL_MS, ...(runnerId ? [runnerId] : []), limit];
+    const params = [now, now, ...expiryParameters(approvalNow), ...(runnerId ? [runnerId] : []), limit];
     const rows = this.stmt(
       `SELECT command.* FROM session_prompt_commands command
        JOIN sessions session ON session.id=command.session_id
@@ -30915,10 +30975,8 @@ export class ControlPlaneDb {
          AND command.next_attempt_at IS NOT NULL AND command.next_attempt_at<=? AND command.expires_at>?
          AND NOT EXISTS (SELECT 1 FROM workflow_decisions decision
            WHERE decision.resume_command_id=command.command_id AND decision.resume_state='delivering'
-             AND decision.category='automation_creation'
-             AND (decision.status IN ('revoked','superseded') OR (decision.status IN ('pending','approved')
-               AND (json_extract(decision.resource_snapshot, '$.expiresAt')<=?
-                 OR (decision.status='approved' AND decision.resolved_at<=?)))))
+             AND (${EXPIRED_WORKFLOW_DECISION_SQL} OR (decision.category='automation_creation'
+               AND decision.status IN ('revoked','superseded'))))
          AND session.status NOT IN ('completed','failed','stopped') ${runner}
        ORDER BY command.created_at,command.rowid LIMIT ?`,
     ).all(...params) as unknown as SessionPromptCommandRow[];
@@ -37562,6 +37620,7 @@ function workflowDecisionFromRow(raw: unknown): WorkflowDecisionView | null {
     owner_handoff?: string | null;
     owner_rule?: string | null;
     issue_closure_result?: string | null;
+    owner_operation_result?: string | null;
     automation_creation_result?: string | null;
     location_switch_result?: string | null;
     campaign_repository_addition_result?: string | null;
@@ -37599,6 +37658,7 @@ function workflowDecisionFromRow(raw: unknown): WorkflowDecisionView | null {
     ...(humanFallback ? { humanFallback } : {}),
     status: row.status,
     ...(row.issue_closure_result ? { issueClosureResult: JSON.parse(row.issue_closure_result) as NonNullable<WorkflowDecisionView["issueClosureResult"]> } : {}),
+    ...(row.owner_operation_result ? { ownerOperationResult: JSON.parse(row.owner_operation_result) as WorkflowDecisionView["ownerOperationResult"] } : {}),
     ...(row.automation_creation_result ? { automationCreationResult: JSON.parse(row.automation_creation_result) as NonNullable<WorkflowDecisionView["automationCreationResult"]> } : {}),
     ...(locationSwitchResult?.sessionId ? { locationSwitchResult: locationSwitchResult as NonNullable<WorkflowDecisionView["locationSwitchResult"]> } : {}),
     ...(row.campaign_repository_addition_result ? { campaignRepositoryAdditionResult:
