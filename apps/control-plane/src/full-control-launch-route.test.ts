@@ -9316,6 +9316,16 @@ test("a follow-up in a repository excluded for its runner's version is refused b
     const again = await ask(f, child, publicationIn("below/repo"), "ask-again");
     assert.equal(again.ok, false);
     assert.match(again.error!, NAMES_THE_FLOOR);
+    assert.equal(again.errorDetails?.publicationDraft, undefined, "incomplete drafts stay private");
+    const safe = { category: "follow_up_issue_publication" as const, repository: "below/repo", labels: ["bug"],
+      sanitizedTitle: "Repair the Excluded Repository",
+      sanitizedBody: "## Problem\nFailure\n## Proposed Behavior\nRepair\n## Acceptance Criteria\n- Test recovery\n## Security and Compatibility\nNo change" };
+    const handoff = await ask(f, child, safe, "screened-handoff");
+    assert.match(handoff.error!, NAMES_THE_FLOOR);
+    assert.equal(handoff.errorDetails?.code, "publication_location_excluded");
+    assert.deepEqual(JSON.parse(String(handoff.errorDetails?.publicationDraft)), {
+      repository: safe.repository, labels: safe.labels, sanitizedTitle: safe.sanitizedTitle, sanitizedBody: safe.sanitizedBody });
+    assert.equal(f.db.workflowDecisionByRequestId(child, "screened-handoff"), null);
 
     // Once it joins, the ordinary route applies again. The join is a boundary change, which revokes
     // what was approved under the old one, so that takes a new approval.

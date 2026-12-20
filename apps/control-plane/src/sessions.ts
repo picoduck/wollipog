@@ -12913,7 +12913,17 @@ export class SessionsService {
     // is refused where the decision is created, after every await (#4319 follow-on A).
     const excludedRepository = requesting && normalized.data && !this.armedMergesOf(requesting, normalized.data).length
       ? this.excludedRepositoryRefusal(requesting, null, normalized.data) : null;
-    if (excludedRepository) return fail(excludedRepository, 409);
+    if (excludedRepository) {
+      if (requesting && normalized.data?.category === "follow_up_issue_publication" &&
+          campaignRepositoryLocation(normalized.data.repository)?.forge === "github" && canAccess(sessionId) &&
+          boundedDecisionString(request.requestId, 256) && !this.db.workflowDecisionByRequestId(sessionId, request.requestId)) {
+        const rootId = this.db.campaignRootForMember(sessionId) ?? sessionId;
+        if (canAccess(rootId) && this.db.getSession(rootId)?.orchestratorPolicy?.control?.mode === "full_control") {
+          return this.unavailablePublication(normalized.data, "publication_location_excluded", excludedRepository);
+        }
+      }
+      return fail(excludedRepository, 409);
+    }
     if (normalized.ok && normalized.data && requesting && this.standaloneDirectOwnerSession(requesting)) {
       if (normalized.data.category === "follow_up_issue_publication" && normalized.data.recommendationId) {
         return fail("recommendationId is valid only inside a campaign", 400);
@@ -13569,20 +13579,26 @@ export class SessionsService {
     return !includeOwn && own === repository ? null : { root, entry, ...(includeOwn && own === repository ? { requester } : {}) };
   }
 
+  private unavailablePublication(
+    snapshot: Extract<WorkflowDecisionResourceSnapshot, { category: "follow_up_issue_publication" }>,
+    code: string, reason: string,
+  ): ServiceResult<never> {
+    const { repository, sanitizedTitle, sanitizedBody, labels } = snapshot;
+    const safe = campaignPublicationSafe(sanitizedTitle, sanitizedBody, labels) && new Set(labels).size === labels.length;
+    return {
+      ok: false, status: 409,
+      error: reason + " No approval was requested. No issue was written. " +
+        (safe ? "Hand the draft to the owner for independent review. Do not publish it yourself."
+          : "Correct and sanitize the original draft before handoff. No payload was returned."),
+      errorDetails: { code, ...(safe ? { publicationDraft: JSON.stringify({ repository, sanitizedTitle, sanitizedBody, labels }) } : {}) },
+    };
+  }
+
   private async inspectPublicationRoute(requester: SessionView, controller: SessionView,
     snapshot: Extract<WorkflowDecisionResourceSnapshot, { category: "follow_up_issue_publication" }>,
   ): Promise<ServiceResult<NonNullable<CampaignAuthorityEvaluation["publicationRoute"]>>> {
-    const { repository, sanitizedTitle, sanitizedBody, labels } = snapshot;
-    const draft = (code: string, reason: string) => {
-      const safe = campaignPublicationSafe(sanitizedTitle, sanitizedBody, labels) && new Set(labels).size === labels.length;
-      return {
-        ok: false, status: 409,
-        error: `${repository}: ${reason} No approval was requested. No issue was written. ` +
-          (safe ? "Hand the draft to the owner for independent review. Do not publish it yourself."
-            : "Correct and sanitize the original draft before handoff. No payload was returned."),
-        errorDetails: { code, ...(safe ? { publicationDraft: JSON.stringify({ repository, sanitizedTitle, sanitizedBody, labels }) } : {}) },
-      };
-    };
+    const { repository, labels } = snapshot;
+    const draft = (code: string, reason: string) => this.unavailablePublication(snapshot, code, `${repository}: ${reason}`);
     const route = this.publicationRoute(requester, controller, snapshot, true);
     if (!route) return draft("target_outside_boundary",
       "There is no authorized campaign Location for this repository. A one-time approval cannot grant repository access.");
@@ -16353,14 +16369,15 @@ export class SessionsService {
     }
     if (category === "follow_up_issue_publication" && normalized.data.category === category && internal?.publisher) {
       const excluded = this.excludedRepositoryRefusal(child, controller.session, normalized.data);
-      if (excluded) return fail(excluded, 409);
+      if (excluded) return this.unavailablePublication(normalized.data, "publication_location_excluded", excluded);
       const route = this.publicationRoute(child, controller.session, normalized.data, true);
       const place = route && this.publicationPlace(route);
       if (route?.external !== internal.publisher.external || route?.external && authority !== "human" ||
           !place || place.runnerId !== internal.publisher.runnerId || place.workspaceId !== internal.publisher.workspaceId ||
           issueEvidenceDigest(place.workspacePath) !== internal.publisher.workspaceDigest ||
           !runnerSupportsProtocol(this.db.getRunner(place.runnerId)?.protocolVersion, "githubPublicationIdentity")) {
-        return fail("The publication Location changed during inspection. Restore the Location and request approval again. Nothing was published.", 409);
+        return this.unavailablePublication(normalized.data, "publication_location_changed",
+          "The publication Location changed during inspection. Restore the Location and request approval again.");
       }
       authorityEvaluation.publicationRoute = internal.publisher;
     }
