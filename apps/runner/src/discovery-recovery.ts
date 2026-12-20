@@ -85,6 +85,9 @@ export class DiscoveryCoordinator {
     this.recovery = new DiscoveryRecovery(() => void this.execute(false, false, true), log);
   }
 
+  /** Activation needs its own pass. A coalesced run returns before publication. */
+  get idle(): boolean { return !this.running && !this.stopped; }
+
   run(refreshModels = false, refreshUsage = true): Promise<void> {
     return this.execute(refreshModels, refreshUsage, false);
   }

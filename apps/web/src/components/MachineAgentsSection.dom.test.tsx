@@ -385,9 +385,12 @@ const assessment = (status: NonNullable<AgentDefinition["update"]>["status"], gu
 });
 const updatesFact = (details: HTMLElement) =>
   [...details.querySelectorAll("dt")].find((term) => term.textContent === "Updates")!.nextElementSibling as HTMLElement;
-const updatesLines = (details: HTMLElement) => [...updatesFact(details).children].map((line) => line.textContent);
+const updatesLines = (details: HTMLElement) => {
+  const fact = updatesFact(details);
+  return [fact.textContent, fact.querySelector('button[aria-label="About Harness Updates"]')?.getAttribute("title")];
+};
 
-test("the Updates fact gives the release guidance under its label for every assessment, Ready or not (#3523)", async () => {
+test("the Updates fact gives the release guidance on its info button for every assessment, Ready or not (#3523)", async () => {
   const states: Array<[string, NonNullable<AgentDefinition["update"]>]> = [
     ["New Release Published", assessment("update_available", "A newer release is published, but compatibility with this Machine has not been verified.")],
     ["Check Failed", assessment("check_failed", "The release check could not complete. Select Rediscover for a native Machine, or Reconnect for an SSH Machine after active sessions finish.")],
@@ -418,7 +421,7 @@ test("the Updates fact gives the release guidance under its label for every asse
   }
 });
 
-test("a machine that is not online gives the guidance under its Last Reported label (#3523)", async () => {
+test("a machine that is not online gives the guidance beside its Last Reported label (#3523)", async () => {
   const update = assessment("update_available", "A newer release is published, but compatibility with this Machine has not been verified.");
   const view = await mount(runner([{ ...readyClaude, update }], { status: "offline" }));
   try {
@@ -429,7 +432,7 @@ test("a machine that is not online gives the guidance under its Last Reported la
   }
 });
 
-test("a notice that already quotes the guidance keeps it, and the Updates fact gives only its label (#3523)", async () => {
+test("a notice keeps the reason visible and leaves the guidance on the Updates info button (#3523)", async () => {
   const guidance = "Use the package or version manager that installed this exact copy. Restart and Rediscover before treating the new version as ready.";
   const old = appServer("codex", "0.140.0", {
     available: false,
@@ -441,9 +444,9 @@ test("a notice that already quotes the guidance keeps it, and the Updates fact g
   try {
     await act(async () => rowNamed(view.body, "Codex App Server")!.click());
     const details = dialog(view.body)!;
-    assert.ok((details.querySelector(".notice")!.textContent ?? "").includes(guidance), "the notice quotes the guidance");
-    assert.equal(updatesFact(details).textContent, "New Release Published");
-    assert.equal((details.textContent ?? "").split(guidance).length - 1, 1, "the guidance appears once");
+    assert.match(details.querySelector(".notice")!.textContent ?? "", /older than the supported version/);
+    assert.deepEqual(updatesLines(details), ["New Release Published", guidance]);
+    assert.ok(!details.textContent?.includes(guidance));
   } finally {
     await view.unmount();
   }

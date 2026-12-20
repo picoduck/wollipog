@@ -52,6 +52,52 @@ this repo's source. Restarting your dev stack updates the *local* runner you lau
 but every box keeps whatever binary was last `scp`'d to `~/.agent-manager/agent-manager-runner`
 — so after a protocol bump the fleet shows **outdated** badges until each box is redeployed.
 
+## Operator-Approved Harness Releases
+
+Connections lists new harness releases under each online Machine. Dismissal on this browser
+leaves the evidence in **Agents**. Open the installation for **Release Details** and **Check
+Again**. A check requests discovery on that runner, including an SSH-connected runner. Wait for
+**Last Checked** to change. An npm publication alone does not authorize installation.
+
+From protocol 438, an organization owner or admin with Machine management access can use
+**Update** for an explicitly managed Claude Code or Codex release. This is an offline,
+staged-release manager. It needs no registry credentials, shell, sudo or package-manager command.
+It does not take ownership of a vendor's installation. To opt in on a native POSIX runner,
+including a remote runner, the operator must first do the following.
+
+1. Choose a dedicated, canonical directory owned by the non-root runner user with mode 0700.
+   Keep it outside repositories and other managers' trees. Use only trusted parent directories
+   and a single runner and writer. The directory must already be discoverable on this Machine.
+2. Stage two trusted, self-contained executables as `codex-<version>` or `claude-<version>`.
+   Use regular, single-link, user-owned files with mode 0500. Verify origin and compatibility
+   on this OS and architecture independently, including the harness protocol. The operator
+   attests compatibility by supplying the exact digests. Use a relative symlink named `codex`
+   or `claude` to the current file. Leave external installations and vendor links alone.
+3. Set `WOLLIPOG_HARNESS_RELEASES` in the runner environment to a JSON array like the following,
+   substituting the real path, platform, architecture, stable versions and SHA-256 digests.
+   Each path can appear only once. Each release pair requires fresh operator approval.
+
+```json
+[{
+  "path": "/opt/example/bin/codex",
+  "platform": "linux",
+  "arch": "x64",
+  "from": "0.199.0",
+  "to": "0.210.0",
+  "currentSha256": "<64 lowercase hex digits>",
+  "nextSha256": "<64 lowercase hex digits>"
+}]
+```
+
+The runner checks the version floor and file digests before offering a release. Pinning and
+disabled checks take precedence. Finish all sessions and wait for discovery to settle before
+confirming the path and version. Activation rechecks the offer, changes only the symlink
+atomically, and runs discovery again. The old file remains available for operator recovery.
+After a disconnect or an unverified result, rediscover before retrying. If the new release
+fails its integration probe, stop sessions and have the operator restore the previous link,
+then rediscover. Windows, WSL, package and version managers, custom wrappers, container images
+and cloud environments remain with their own managers. Use the exact reported context.
+
 ## How staleness is detected
 
 - Every runner reports its `protocolVersion` when it registers. The dashboard compares it to its

@@ -1,3 +1,4 @@
+import { managedAssessment } from "./managed-harness.js";
 import { existsSync, realpathSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import type { AgentContext, HarnessUpdateAssessment } from "@wollipog/protocol";
@@ -172,6 +173,11 @@ export async function checkHarnessUpdate(
     managedExternally: true,
     guidance: "Release checks are disabled by this Machine's policy, so no current release status was established. Ask the Machine operator whether manual upgrades are permitted. " + REDISCOVER,
   };
+  if (context.kind === "native" && binary.launch.command === binary.path && !binary.launch.args.length &&
+      basename(binary.path) === harness) {
+    const managed = await managedAssessment(binary.path, installedVersion, installedCompatible);
+    if (managed) return managed;
+  }
   const selfUpdate = harness === "codex" && await codexOffersSelfUpdate(binary, context, run, observer);
   const managerGuidance = originalManagerGuidance(packageName, selfUpdate, binary, context);
   if (!packageName) return {

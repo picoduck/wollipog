@@ -19,6 +19,10 @@ interface InfoPopoverProps {
   facts?: readonly { term: string; value: ReactNode }[];
   /** `sm` beside a field's label. */
   size?: "sm";
+  /** Also expose a plain-text explanation in the native pointer tooltip. */
+  hoverText?: string;
+  /** Keep the panel in its containing dialog's accessible layer. */
+  inline?: boolean;
   /**
    * At a toolbar's trailing end (Usage and Cost's About These Numbers, #3010): a ghost button with
    * the icon and its name. The toolbar drops the name, leaving the icon, when its main column is
@@ -32,6 +36,8 @@ export function InfoPopover({
   tool,
   facts,
   size,
+  hoverText,
+  inline,
   labelled: showLabel = false,
   children,
 }: InfoPopoverProps) {
@@ -48,7 +54,7 @@ export function InfoPopover({
         ref={popover.triggerRef}
         type="button"
         className={showLabel ? "btn ghost" : size ? `icon-btn ${size}` : "icon-btn"}
-        title={showLabel ? undefined : name}
+        title={hoverText ?? (showLabel ? undefined : name)}
         aria-label={showLabel ? undefined : name}
         aria-haspopup="dialog"
         aria-expanded={open}
@@ -61,6 +67,7 @@ export function InfoPopover({
       </button>
       {open && (
         <MenuSurface
+          inline={inline}
           surfaceRef={popover.panelRef}
           anchor={{ trigger: popover.triggerRef }}
           id={popover.panelId}
