@@ -12983,6 +12983,25 @@ export class SessionsService {
         }
       }
     }
+    let publisher: CampaignAuthorityEvaluation["publicationRoute"];
+    if (normalized.ok && normalized.data?.category === "follow_up_issue_publication" && requesting &&
+        campaignRepositoryLocation(normalized.data.repository)?.forge === "github") {
+      const snapshot = normalized.data;
+      const controller = this.workflowDecisionController(requesting, snapshot.category);
+      const rootId = this.db.campaignRootForMember(sessionId);
+      const root = rootId ? this.db.getSession(rootId) : controller?.session;
+      if (root?.orchestratorPolicy?.control?.mode === "full_control" && controller) {
+        if (!canAccess(sessionId) || !canAccess(controller.session.id) || !canAccess(root.id)) return fail("session not found", 404);
+        if (isTerminal(requesting.status)) return fail("a terminal session cannot request a workflow decision", 409);
+        const existing = this.db.workflowDecisionByRequestId(sessionId, request.requestId);
+        if (existing) publisher = existing.authorityEvaluation?.publicationRoute;
+        else {
+          const inspected = await this.inspectPublicationRoute(requesting, controller.session, snapshot);
+          if (!inspected.ok || !inspected.data) return failAs(inspected);
+          publisher = inspected.data;
+        }
+      }
+    }
     if (normalized.ok && normalized.data?.category === "follow_up_issue_publication" && normalized.data.recommendationId) {
       if (normalized.data.issueAdmission) {
         return this.createWorkflowDecision(sessionId, request, canAccess,
@@ -12990,7 +13009,7 @@ export class SessionsService {
       }
       const initialCaller = this.db.getSession(sessionId);
       const initialController = initialCaller && this.workflowDecisionController(initialCaller, "follow_up_issue_publication");
-      const admitted = await this.admitCampaignPublication(sessionId, request, normalized.data, canAccess);
+      const admitted = await this.admitCampaignPublication(sessionId, request, normalized.data, canAccess, publisher);
       if (!("failure" in admitted) && admitted.ok) return admitted;
       const currentCaller = this.db.getSession(sessionId);
       const currentController = currentCaller && this.workflowDecisionController(currentCaller, "follow_up_issue_publication");
@@ -13010,11 +13029,13 @@ export class SessionsService {
       // approves and the requester consumes what it sent (#3918). Only the server's own
       // issueAdmission makes a publication bounded; a named recommendation never does.
       return this.createWorkflowDecision(sessionId, request, canAccess, {
+        publisher,
         ...("failure" in admitted ? { publicationAdmissionFailure: admitted.failure,
           ...(admitted.failure === "origin_outside_scope" ? { publicationAdmissionReason: admitted.reason } : {}) } : {}),
         ...(verifiedCustomPublicationLocationId ? { trustedForgeLocationId: verifiedCustomPublicationLocationId } : {}),
       });
     }
+    if (publisher) return this.createWorkflowDecision(sessionId, request, canAccess, { publisher });
     if (verifiedCustomPublicationLocationId) {
       return this.createWorkflowDecision(sessionId, request, canAccess, { trustedForgeLocationId: verifiedCustomPublicationLocationId });
     }
@@ -13520,7 +13541,7 @@ export class SessionsService {
    * server can prove the created issue and verify the exact payload before exempting a ledger link. */
   private publicationRoute(requester: SessionView, controller: SessionView,
     snapshot: Extract<WorkflowDecisionResourceSnapshot, { category: "follow_up_issue_publication" }>, includeOwn = false):
-    { root: SessionView; entry: CampaignBoundaryRepository; requester?: SessionView } | null {
+    { root: SessionView; entry: CampaignBoundaryRepository; requester?: SessionView; external?: true } | null {
     const rootId = this.db.campaignRootForMember(requester.id);
     const root = (rootId ? this.db.getSession(rootId) : null) ?? controller;
     if (resolvedCampaignLaunchRepository(root) === null) return null;
@@ -13528,6 +13549,13 @@ export class SessionsService {
     const repository = snapshot.repository.toLowerCase();
     const entry = entries.find((candidate) => candidate.repository === repository);
     if (!entry) {
+      // #4319 permits a person's exact approval through the requester's own login in an
+      // otherwise unknown repository. Never use this to replace an unavailable boundary entry.
+      if (includeOwn && root.orchestratorPolicy?.control?.mode === "full_control" &&
+          campaignRepositoryLocation(repository)?.forge === "github" &&
+          !this.excludedRepositoryRefusal(requester, controller, snapshot)) {
+        return { root, entry: { repository, locationIds: [] }, requester, external: true };
+      }
       if (includeOwn && !entries.length && requester.id === controller.id && this.directOwnerSelfControlled(requester, "follow_up_issue_publication")) {
         const location = this.requesterForgeDecisionLocation(requester);
         if (location) {
@@ -13539,6 +13567,51 @@ export class SessionsService {
     if (!includeOwn && entries.length < 2) return null;
     const own = requester.id === root.id ? campaignLaunchRepository(root) : this.db.campaignParticipantRepository(root, requester);
     return !includeOwn && own === repository ? null : { root, entry, ...(includeOwn && own === repository ? { requester } : {}) };
+  }
+
+  private async inspectPublicationRoute(requester: SessionView, controller: SessionView,
+    snapshot: Extract<WorkflowDecisionResourceSnapshot, { category: "follow_up_issue_publication" }>,
+  ): Promise<ServiceResult<NonNullable<CampaignAuthorityEvaluation["publicationRoute"]>>> {
+    const { repository, sanitizedTitle, sanitizedBody, labels } = snapshot;
+    const draft = (code: string, reason: string) => {
+      const safe = campaignPublicationSafe(sanitizedTitle, sanitizedBody, labels) && new Set(labels).size === labels.length;
+      return {
+        ok: false, status: 409,
+        error: `${repository}: ${reason} No approval was requested. No issue was written. ` +
+          (safe ? "Hand the draft to the owner for independent review. Do not publish it yourself."
+            : "Correct and sanitize the original draft before handoff. No payload was returned."),
+        errorDetails: { code, ...(safe ? { publicationDraft: JSON.stringify({ repository, sanitizedTitle, sanitizedBody, labels }) } : {}) },
+      };
+    };
+    const route = this.publicationRoute(requester, controller, snapshot, true);
+    if (!route) return draft("target_outside_boundary",
+      "There is no authorized campaign Location for this repository. A one-time approval cannot grant repository access.");
+    const place = this.publicationPlace(route);
+    if (!place) return draft("publication_location_unavailable",
+      route.external ? "Reconnect the requesting session's runner and request publication again."
+        : "Reconnect the target Location on a compatible runner and request publication again.");
+    const { runnerId, workspaceId, workspacePath } = place;
+    if (!runnerSupportsProtocol(this.db.getRunner(runnerId)?.protocolVersion, "githubPublicationIdentity")) {
+      return draft("publication_runner_unsupported", "Request publication again once the target runner supports GitHub publisher verification.");
+    }
+    const requestId = `publication_identity_${randomUUID()}`;
+    try {
+      const answer = await this.hub.requestFromRunner(runnerId, requestId, {
+        type: "forge_decision_action", requestId, sessionId: requester.id, occurrenceId: requestId,
+        ...(route.external ? { requesterPublicationWorkspaceId: workspaceId } : { location: { repository, workspaceId, workspacePath } }),
+        action: { kind: "issue_publication_inspect", repository, labeled: labels.length > 0 },
+      }, 30_000);
+      if (answer.type === "forge_decision_action_result" && answer.requestId === requestId &&
+          answer.occurrenceId === requestId && answer.sessionId === requester.id && answer.outcome === "publication_inspected" &&
+          typeof answer.publisher?.login === "string" && /^[a-z0-9][a-z0-9-]{0,38}$/iu.test(answer.publisher.login) &&
+          Number.isSafeInteger(answer.publisher.accountId) && answer.publisher.accountId > 0) {
+        return ok({ operation: "execute_workflow_decision", runnerId, workspaceId, workspaceDigest: issueEvidenceDigest(workspacePath),
+          login: answer.publisher.login, accountId: answer.publisher.accountId, ...(route.external ? { external: true } : {}) });
+      }
+    } catch { /* Unknown eligibility cannot support approval. */ }
+    return draft("publication_identity_unavailable",
+      route.external ? "The requester's GitHub account could not be verified for this repository. Use independent owner review outside the campaign."
+        : "Retry once the target Location can verify its GitHub account, issue tracker and label permissions.");
   }
 
   private gitlabPublicationUnavailable(route: NonNullable<ReturnType<SessionsService["publicationRoute"]>>): ServiceResult<never> {
@@ -13587,6 +13660,7 @@ export class SessionsService {
    * refusal names its condition, logged here and recorded on the human-owned fallback (#2940). */
   private async admitCampaignPublication(sessionId: string, request: CreateWorkflowDecisionRequest,
     snapshot: Extract<WorkflowDecisionResourceSnapshot, { category: "follow_up_issue_publication" }>, canAccess: (id: string) => boolean,
+    publisher?: CampaignAuthorityEvaluation["publicationRoute"],
   ): Promise<ServiceResult<WorkflowDecisionView> | { failure: CampaignPublicationAdmissionFailure; reason?: string }> {
     const caller = this.db.getSession(sessionId);
     const rootId = this.db.campaignRootForMember(sessionId);
@@ -13635,7 +13709,7 @@ export class SessionsService {
       resourceSnapshot: { ...snapshot, issueAdmission: { ...(supportsRelatedness ? { relatedness } : {}), boundaryRevision: evidence.boundaryRevision,
         evidenceDigest: issueEvidenceDigest({ evidence, publicationDigest }),
         publicationAuthority: { authorizedByUserId: boundary.authorizedByUserId, objectiveDigest: issueEvidenceDigest(boundary.objective) } } } }, canAccess,
-      { trustedPublication: true, requestedResourceKey: request.resourceKey });
+      { publisher, trustedPublication: true, requestedResourceKey: request.resourceKey });
   }
 
   /** `humanApproved`: the caller verified a person's qualifying approval of a publication that has
@@ -16017,6 +16091,7 @@ export class SessionsService {
       trustedLocationSwitch?: boolean;
       /** An Orchestrator's repository addition, inspected by CampaignLocations (#4117). */
       trustedRepositoryAddition?: boolean;
+      publisher?: CampaignAuthorityEvaluation["publicationRoute"];
       publicationAdmissionFailure?: CampaignPublicationAdmissionFailure;
       publicationAdmissionReason?: string;
       /** The resourceKey an admitted publication was requested under, before it was stored under its recommendation (#4066). */
@@ -16275,6 +16350,19 @@ export class SessionsService {
       if (prior && !sameWorkflowDecisionOwnerRule(prior.ownerRule, ownerRule.rule)) {
         return fail("requestId was already used for different workflow decision content", 409);
       }
+    }
+    if (category === "follow_up_issue_publication" && normalized.data.category === category && internal?.publisher) {
+      const excluded = this.excludedRepositoryRefusal(child, controller.session, normalized.data);
+      if (excluded) return fail(excluded, 409);
+      const route = this.publicationRoute(child, controller.session, normalized.data, true);
+      const place = route && this.publicationPlace(route);
+      if (route?.external !== internal.publisher.external || route?.external && authority !== "human" ||
+          !place || place.runnerId !== internal.publisher.runnerId || place.workspaceId !== internal.publisher.workspaceId ||
+          issueEvidenceDigest(place.workspacePath) !== internal.publisher.workspaceDigest ||
+          !runnerSupportsProtocol(this.db.getRunner(place.runnerId)?.protocolVersion, "githubPublicationIdentity")) {
+        return fail("The publication Location changed during inspection. Restore the Location and request approval again. Nothing was published.", 409);
+      }
+      authorityEvaluation.publicationRoute = internal.publisher;
     }
     if (category === "follow_up_issue_publication" && normalized.data.category === category && authority === "human") {
       // Under an issue boundary no person-owned publication is recorded without its reason (#4065):
@@ -16835,6 +16923,7 @@ export class SessionsService {
     const control = root.orchestratorPolicy?.control;
     const handed = this.db.handWorkflowDecisionToOwner(occurrenceId, { bySessionId: root.id, at: now, reason }, {
       owner: "human", basis: "human_required", reason: "owner_kept", operation: decision.category,
+      ...(decision.authorityEvaluation?.publicationRoute ? { publicationRoute: decision.authorityEvaluation.publicationRoute } : {}),
       ...(control?.mode === "full_control" ? { boundaryRevision: control.boundary.revision } : {}),
     });
     if (!handed) return fail("workflow decision changed concurrently; read it again", 409);
@@ -16968,7 +17057,9 @@ export class SessionsService {
       }
       if (held.resourceKey !== resourceKey) continue;
       const next = held.status === "approved"
-        ? "It is approved: consume it to publish,"
+        ? held.authorityEvaluation?.publicationRoute
+          ? "It is approved. Use execute_workflow_decision with the occurrenceId and resourceDigest,"
+          : "It is approved: consume it to publish,"
         : "Wait for the person's decision,";
       return { refusal: { ok: false, status: 409, errorDetails: { code: "person_owned_publication_open", occurrenceId: held.occurrenceId },
         error: `A person owns follow-up publication decision ${held.occurrenceId} (${held.status}) under resourceKey ${JSON.stringify(resourceKey)}, ` +
@@ -17319,7 +17410,8 @@ export class SessionsService {
     }
     // A decision the campaign's owner kept (#4064) is theirs alone: never an agent's, and not any
     // other person's who can open the session.
-    if ((decision.category === "owner_decision" || decision.ownerHandoff || decision.ownerRule || decision.authorityEvaluation?.reason === "owner_kept" ||
+    if ((decision.category === "owner_decision" || decision.ownerHandoff || decision.ownerRule || decision.authorityEvaluation?.publicationRoute?.external ||
+        decision.authorityEvaluation?.reason === "owner_kept" ||
         this.ownerKept(decision.controllingSessionId, decision.category, decision.resourceKey, decision.resourceSnapshot)) &&
         (authority !== "human" || actor.kind !== "human" || !actor.id || !this.db.campaignOwnerUser(decision.controllingSessionId, actor.id))) {
       return fail("Only the campaign's owner can decide a decision the owner kept", 403);
@@ -17990,6 +18082,9 @@ export class SessionsService {
     }
     const excludedWhileConsuming = this.excludedRepositoryRefusal(child, parent, normalized.data);
     if (excludedWhileConsuming) return fail(excludedWhileConsuming, 409);
+    if (decision.authorityEvaluation?.publicationRoute) {
+      return fail("Only execute_workflow_decision can publish through the approved GitHub account. Pass the occurrenceId and resourceDigest. Nothing was consumed.", 409);
+    }
     // The publication freshness read yielded; execute may have claimed the occurrence meanwhile.
     // No await separates this fence from consuming it, or managed dispatch from its own claim.
     if (managedPublication()) return fail(managedPublicationRefusal, 409);
@@ -18146,13 +18241,25 @@ export class SessionsService {
       const gitlab = campaignRepositoryLocation(snapshot.repository)?.forge === "gitlab";
       publicationPlace = this.publicationPlace(route);
       if (!publicationPlace) {
+        if (lookOnly) return fail("Publication is uncertain. Reconnect the target Location and call execute_workflow_decision to observe only. Do not recreate it.", 409);
         if (gitlab) return this.gitlabPublicationUnavailable(route);
         return fail(`No Location of ${snapshot.repository} is online on a runner that can create its issues, and no other login stands in; nothing was published. The approval still stands: retry once one is.`, 409);
       }
+      const approved = decision.authorityEvaluation?.publicationRoute;
+      if (route.external !== approved?.external || route.external && decision.authority !== "human") {
+        return fail("This decision has no matching publication route. Review the draft and request fresh approval. Nothing was performed.", 409);
+      }
+      if (approved && (publicationPlace.runnerId !== approved.runnerId || publicationPlace.workspaceId !== approved.workspaceId ||
+          issueEvidenceDigest(publicationPlace.workspacePath) !== approved.workspaceDigest ||
+          !runnerSupportsProtocol(this.db.getRunner(approved.runnerId)?.protocolVersion, "githubPublicationIdentity"))) {
+        return fail(lookOnly ? "Publication is uncertain. Restore the original Location to observe the issue. Do not recreate it."
+          : "The approved GitHub Location changed. Restore it or request fresh approval. Nothing was written.", 409);
+      }
+      const identity = approved ? { publisher: { login: approved.login, accountId: approved.accountId } } : {};
       action = lookOnly
-        ? { kind: "issue_publication_observe", repository: snapshot.repository, title: snapshot.sanitizedTitle, body: snapshot.sanitizedBody,
-            ...(gitlab ? { labels: snapshot.labels } : {}), ...(createdIssue === undefined ? {} : { issue: createdIssue }) }
-        : { kind: "issue_publication", repository: snapshot.repository, title: snapshot.sanitizedTitle, body: snapshot.sanitizedBody, labels: snapshot.labels };
+        ? { kind: "issue_publication_observe", ...identity, repository: snapshot.repository, title: snapshot.sanitizedTitle, body: snapshot.sanitizedBody,
+            ...(gitlab || approved ? { labels: snapshot.labels } : {}), ...(createdIssue === undefined ? {} : { issue: createdIssue }) }
+        : { kind: "issue_publication", ...identity, repository: snapshot.repository, title: snapshot.sanitizedTitle, body: snapshot.sanitizedBody, labels: snapshot.labels };
     } else if (snapshot.category === "merged_branch_deletion") {
       if (campaignRepositoryLocation(snapshot.repository)?.forge === "gitlab") {
         return fail("Wollipog performs branch deletions on GitHub only; nothing was deleted", 409);
@@ -18302,7 +18409,10 @@ export class SessionsService {
       if (publicationPlace) {
         const route = this.publicationRoute(this.db.getSession(sessionId)!, this.db.getSession(parent.id)!, snapshot as Extract<WorkflowDecisionResourceSnapshot, { category: "follow_up_issue_publication" }>, true);
         const current = route && this.publicationPlace(route);
-        if (!current || current.runnerId !== publicationPlace.runnerId || current.workspacePath !== publicationPlace.workspacePath) {
+        if (!current || route?.external !== decision.authorityEvaluation?.publicationRoute?.external ||
+            current.runnerId !== publicationPlace.runnerId || current.workspaceId !== publicationPlace.workspaceId ||
+            current.workspacePath !== publicationPlace.workspacePath || decision.authorityEvaluation?.publicationRoute &&
+              !runnerSupportsProtocol(this.db.getRunner(current.runnerId)?.protocolVersion, "githubPublicationIdentity")) {
           finish("refused", { reason: "runner_unavailable", summary: "The repository's Location changed while the publication was being prepared; nothing was published." });
           return this.forgeActionResult(sessionId, parent.id, occurrenceId);
         }
@@ -18333,7 +18443,9 @@ export class SessionsService {
       try {
         answer = await this.hub.requestFromRunner(publicationPlace?.runnerId ?? child.runnerId, requestId, {
           type: "forge_decision_action", requestId, sessionId, occurrenceId, action,
-          ...(dispatchLocation ? { location: dispatchLocation } : {}),
+          ...(decision.authorityEvaluation?.publicationRoute?.external
+            ? { requesterPublicationWorkspaceId: decision.authorityEvaluation.publicationRoute.workspaceId }
+            : dispatchLocation ? { location: dispatchLocation } : {}),
         }, FORGE_DECISION_ACTION_RUNNER_TIMEOUT_MS) as unknown as Partial<ForgeDecisionActionResultMessage>;
       } catch (error) {
         if (isRunnerRequestNotSentError(error)) {
@@ -18342,7 +18454,7 @@ export class SessionsService {
         }
       }
       const valid = answer?.type === "forge_decision_action_result" && answer.sessionId === sessionId &&
-        (!directForge || answer.requestId === requestId) &&
+        (!directForge && !decision.authorityEvaluation?.publicationRoute || answer.requestId === requestId) &&
         answer.occurrenceId === occurrenceId && typeof answer.outcome === "string";
       const outcome = valid ? answer!.outcome! : "uncertain";
       const allowed: ReadonlySet<string> = kind === "branch_deletion"
@@ -18385,10 +18497,12 @@ export class SessionsService {
         const rootId = this.db.campaignRootForMember(child.id);
         const publicationRoot = (rootId ? this.db.getSession(rootId) : null) ?? parent;
         const gitlab = campaignRepositoryLocation(snapshot.repository)?.forge === "gitlab";
-        if (gitlab) publishedIssueUrl = answer?.issueUrl;
+        publishedIssueUrl = gitlab ? answer?.issueUrl : `https://github.com/${snapshot.repository}/issues/${publishedIssue}`;
         if (gitlab && !campaignIssueForgeUrl(publishedIssueUrl, snapshot.repository, "issue", publishedIssue) ||
             createdIssue !== undefined && publishedIssue !== createdIssue ||
-            await this.readPublishedIssuePayload(publicationRoot, snapshot, publishedIssue) !== null) {
+            (decision.authorityEvaluation?.publicationRoute?.external
+              ? answer?.publicationReadBack !== true
+              : await this.readPublishedIssuePayload(publicationRoot, snapshot, publishedIssue) !== null)) {
           // Creation may have succeeded. Retain the fence and only observe on a later attempt;
           // an unreadable or mismatching payload never proves a ledger-link exemption.
           finish("uncertain");

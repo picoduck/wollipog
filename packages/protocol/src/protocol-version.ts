@@ -1658,6 +1658,8 @@ const PROTOCOL_VERSION_HISTORY: readonly number[] = [
   439,
   // v440 slot
   // v441 slot
+  // 441: Verify the GitHub campaign publisher before approval and bind managed creation to that account.
+  441,
   // v442 slot
   // v443 slot
   // v444 slot

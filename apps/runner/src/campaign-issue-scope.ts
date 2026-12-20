@@ -291,7 +291,7 @@ export async function inspectCampaignPublication(run: Run, publication: { saniti
   return { repository, publicationDigest: createHash("sha256").update(JSON.stringify(payload)).digest("hex"), duplicateSearch: "subject" };
 }
 
-async function githubPublicationTitles(run: Run, repository: string, title: string): Promise<{ title: string }[]> {
+export async function githubPublicationTitles(run: Run, repository: string, title: string): Promise<{ title: string }[]> {
   const recent = JSON.parse(await run("gh", ["api", "--hostname", "github.com", `repos/${repository}/issues?state=all&sort=created&direction=desc&per_page=100`]));
   const search = JSON.parse(await run("gh", ["api", "--hostname", "github.com", "search/issues", "-X", "GET", "-f",
     // Search the subject: a type tag's terms would filter out an older untagged duplicate.

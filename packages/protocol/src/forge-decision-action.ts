@@ -84,6 +84,7 @@ export type ForgeDecisionActionSuccess =
 export type ForgeDecisionActionOutcome =
   | ForgeDecisionActionSuccess
   /** Read-only admission proof. Never a successful execution or a consumable receipt. */
+  | "publication_inspected"
   | "ci_job_inspected"
   | "refused"
   /** Dispatched, but no answer proved what happened. A deletion may be retried (compare-and-delete
@@ -117,7 +118,7 @@ export interface WorkflowDecisionForgeAction {
   /** A publication's result (v327): the issue created in the snapshot's repository, and the runner
    * whose forge login created it. */
   publishedIssue?: number;
-  /** v436: GitLab web URL, recorded only after verification. */
+  /** Forge issue URL, recorded only after verification. */
   publishedIssueUrl?: string;
   /** v373: the exact issue returned by this occurrence's successful create response, retained
    * across failed readback and observation. A title/body search alone cannot establish creation. */
@@ -153,14 +154,16 @@ export type ForgeDecisionAction =
    * instead of running an enqueue. */
   | { kind: "pr_merge_retirement_observe"; repository: string; pullRequest: number; headSha: string }
   | { kind: "pr_merge_observe"; repository: string; pullRequest: number; headSha: string }
+  /** Read-only. No draft body, approval or write is needed to identify the publisher. */
+  | { kind: "issue_publication_inspect"; repository: string; labeled: boolean }
   /** Create the approved issue, once, through the Location named by the message. */
-  | { kind: "issue_publication"; repository: string; title: string; body: string; labels: string[] }
+  | { kind: "issue_publication"; repository: string; title: string; body: string; labels: string[]; publisher?: GitHubPublisher }
   /** Look for that issue only, never create it: after a publication that may have run, its own kind
    * for the same reason as `pr_merge_observe`. `already_published` means an issue with exactly this
    * title and body exists; anything else stays `uncertain`. */
   | { kind: "issue_publication_observe"; repository: string; title: string; body: string;
       /** v436: GitLab observations also match the exact label set. */
-      labels?: string[];
+      labels?: string[]; publisher?: GitHubPublisher;
       /** v373: observe this known creation receipt instead of searching for a matching copy. */
       issue?: number };
 
@@ -180,9 +183,15 @@ export interface ForgeDecisionActionMessage {
   occurrenceId: string;
   action: ForgeDecisionAction;
   location?: ForgeDecisionActionLocation;
+  /** No target Location or campaign access. Use only this requesting session's account. */
+  requesterPublicationWorkspaceId?: string;
 }
 
+export interface GitHubPublisher { login: string; accountId: number }
+
 export interface ForgeDecisionActionResultMessage {
+  publisher?: GitHubPublisher;
+  publicationReadBack?: true;
   type: "forge_decision_action_result";
   requestId: string;
   sessionId: string;

@@ -173,6 +173,17 @@ export interface CampaignAuthorityEvaluation {
   /** #4894: the registered Project Location verified at creation for a direct-owner repository-bound
    * approval, persisted so removing or switching that Location cannot bypass re-verification. */
   verifiedLocationId?: string;
+  /** Server-probed publishing account and execution route. Never supplied by a requester. */
+  publicationRoute?: {
+    operation: "execute_workflow_decision";
+    runnerId: string;
+    workspaceId: string;
+    workspaceDigest: string;
+    /** The requester's own session account, only for an owner-approved issue outside the boundary. */
+    external?: true;
+    login: string;
+    accountId: number;
+  };
 }
 
 export const FULL_CONTROL_LAUNCH_OPERATIONS: readonly CampaignAuthorityOperation[] = ["implementation_question", "pr_merge", "merged_branch_deletion",

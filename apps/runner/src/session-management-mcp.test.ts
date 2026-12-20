@@ -4259,3 +4259,25 @@ test("request_campaign_issue_scope_change sends a structured proposal only to a 
   assert.equal((await callTool(deps, "request_campaign_issue_scope_change", lineage)).isError, undefined);
   assert.deepEqual(calls.at(-1)!.body, lineage);
 });
+
+test("#5353 publication advice distinguishes a draft, approval, refusal, uncertainty and verified publication", async () => {
+  const resourceSnapshot = { category: "follow_up_issue_publication", repository: "team/repo", sanitizedTitle: "Repair",
+    sanitizedBody: "Details", labels: ["bug"] };
+  const publicationDraft = JSON.stringify(resourceSnapshot);
+  const fallback = makeDeps(() => ({ status: 409, body: { error: "Reconnect the Location.", publicationDraft } }));
+  const draft = await callTool(fallback.deps, "request_workflow_decision", { requestId: "report", resourceKey: "report", resourceSnapshot });
+  assert.equal(draft.isError, true);
+  assert.ok(draft.content[0].text.includes(publicationDraft));
+  const url = "https://github.com/team/repo/issues/42";
+  for (const [outcome, expected] of [[undefined, /Approved for @fixture.*execute_workflow_decision/u], ["refused", /Nothing changed/u],
+    ["uncertain", /only looks for it/u], ["already_published", /published and verified/u]] as const) {
+    const { deps } = makeDeps(() => ({ status: 200, body: { resourceSnapshot, occurrenceId: "report",
+      authorityEvaluation: { publicationRoute: { login: "fixture" } }, status: outcome === "already_published" ? "consumed" : "approved",
+      ...(outcome ? { forgeAction: { kind: "issue_publication", outcome,
+        ...(outcome === "already_published" ? { publicationVerified: true, publishedIssueUrl: url } : {}) } } : {}) } }));
+    const result = await callTool(deps, "get_workflow_decision", { occurrenceId: "report" });
+    const { summary } = JSON.parse(result.content[0].text);
+    assert.match(summary, expected);
+    assert.equal(summary.includes(url), outcome === "already_published");
+  }
+});

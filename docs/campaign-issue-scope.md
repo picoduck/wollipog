@@ -369,14 +369,22 @@ approval is invalidated. A legacy campaign with no saved repository stays unveri
   Locations then wait for Include in Campaign, because the approval named one Location.
 - **Admission.** Maximum Issues counts issues across all repositories. Follow-up lineage admits a
   publication in any boundary repository (#4119), and one in another repository than its origins records both.
-- **Publication.** A publication in a repository other than the one its requester works in is created by a
-  Location of that repository, with that runner's own login (#4119, v327). Consuming it is refused, because
-  consuming is what lets the requester create the issue; `execute_workflow_decision` performs it instead,
-  and records the issue and the runner. With no capable Location online nothing is published, and no other
-  login stands in. A later attempt after an uncertain answer only looks for the issue. A repository the
-  requester works in stays as it was, and so does one the campaign holds no entry for, which only a person
-  can have approved: there is no Location of it to route through. This binds Wollipog's own route. A
-  requester's shell can still run `gh`, but such an issue has no consumed grant, so it can't join the scope.
+- **GitHub publication in Full Control (#5353, v441).** Before asking for approval, Wollipog
+  checks the publishing account and repository. The requester's own repository uses its runner.
+  Another campaign repository uses its own verified Location (#4119). An unavailable Location
+  never switches to the requester's login. For a repository outside the campaign, the existing
+  exclusion rules still apply. Where they permit one issue, only the campaign owner can approve
+  the exact draft through the requesting session's GitHub account. This adds no repository,
+  Location, issue scope or implementation access. If the account or route cannot be verified,
+  the requester gets recovery instructions and a handoff draft when it passes content screening.
+  No approval is created. External publication requires a native requester context.
+- **Execution.** A decision with `authorityEvaluation.publicationRoute` requires
+  `execute_workflow_decision` with its occurrence ID and resource digest. Manual consumption
+  is refused. The runner rechecks the account, repository and duplicate search before creating.
+  A refusal leaves the issue unwritten. An uncertain outcome permits observation only with
+  that occurrence. Read `forgeAction.publicationVerified` and `publishedIssueUrl` for the
+  verified result. A matching issue found without a creation receipt grants no ledger exemption.
+  Older approvals and Custom campaigns retain their previous routes.
 - **Epics.** `issueAuthority.epics` are the launch repository's, and `issueAuthority.otherEpics` holds
   the boundary's other repositories' as qualified refs. A stored boundary has none, and its epics read as
   the launch repository's at the same revision. A person's launch authorizes them: `otherIssues` on a

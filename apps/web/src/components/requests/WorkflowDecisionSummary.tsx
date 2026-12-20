@@ -71,8 +71,9 @@ function CampaignProposal({ snapshot, occurrenceId }: {
 
 /** What a workflow decision decides, as facts (§5.4): the Request Card's body for the kinds without
  * a review of their own, and the read-only summary of a decision the Orchestrator owns. */
-export function WorkflowDecisionSummary({ snapshot, occurrenceId, closingReferenceCheck, scopeMaxIssuesIncrease, authority, authorityReason, scopeDecisionDetails, nonBlocking = true }: {
+export function WorkflowDecisionSummary({ snapshot, publicationRoute, occurrenceId, closingReferenceCheck, scopeMaxIssuesIncrease, authority, authorityReason, scopeDecisionDetails, nonBlocking = true }: {
   snapshot: WorkflowDecisionResourceSnapshot;
+  publicationRoute?: CampaignAuthorityEvaluation["publicationRoute"];
   occurrenceId?: string;
   authority?: "human" | "orchestrator";
   authorityReason?: CampaignAuthorityEvaluation["reason"];
@@ -273,6 +274,11 @@ export function WorkflowDecisionSummary({ snapshot, occurrenceId, closingReferen
       return <dl className="facts">
         <div><dt>Repository</dt><dd>{snapshot.repository}</dd></div>
         <div><dt>Issue Title</dt><dd>{snapshot.sanitizedTitle}</dd></div>
+        {publicationRoute && <div><dt>Publisher</dt><dd>
+          @{publicationRoute.login} on {publicationRoute.runnerId}
+          <br />{publicationRoute.external ? "One issue through this session. Campaign access stays unchanged."
+            : "One issue through this repository’s Location."}
+        </dd></div>}
         <div><dt>Labels</dt><dd>{snapshot.labels.join(", ") || "None"}</dd></div>
         {/* The exact body that is published: a person approving it reads it first. */}
         <div><dt>Issue Body</dt><dd><div className="code-well"><pre>{snapshot.sanitizedBody}</pre></div></dd></div>

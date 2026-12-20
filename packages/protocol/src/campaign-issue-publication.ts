@@ -78,6 +78,6 @@ export const CAMPAIGN_PUBLICATION_ADMISSION_MESSAGES: Readonly<Record<CampaignPu
   relatedness_unconfirmed: "relatedness_unconfirmed: the Decision Model could not confirm that this follow-up is related to the work the " +
     "campaign's owner asked for, so a person reviews it.",
   target_outside_boundary: "target_outside_boundary: the follow-up's repository is not one of this campaign's repositories, so a person " +
-    "reviews it. If it is a repository of the campaign's Project, the Orchestrator can ask the owner to add it with " +
+    "reviews it. A one-time publication does not add the repository. For implementation in a Project repository, ask the owner to add it with " +
     "request_campaign_repository_addition, naming this follow-up's recommendation; once added, request the publication again.",
 };
