@@ -274,6 +274,7 @@ export interface DriverOptions {
   acpSessionContext?: AcpSessionContextConfig;
   /** Name of the runner's per-launch server, separate from user-supplied ACP context. */
   acpAgentControlServerName?: string;
+  antigravitySkills?: { home: string; dataDir: string; digest(name: string): string | undefined };
   /** Sent once, ahead of the first prompt of a fresh ACP conversation that replaces a resume the
    * agent cannot make in this folder (Google Antigravity): the conversation so far. */
   acpConversationHandoff?: string;

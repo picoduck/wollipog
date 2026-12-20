@@ -2328,6 +2328,7 @@ export class SessionManager {
   /** Agent ids the operator configured, set by the host bootstrap. A configured agent that reuses
    * Antigravity's id launches without Antigravity's profile (#4901). */
   private configuredAgentIds: ReadonlySet<string> = new Set();
+  antigravitySkillDigest?: (name: string) => string | undefined;
   setConfiguredAgentIds(ids: Iterable<string>): void {
     this.configuredAgentIds = new Set(ids);
   }
@@ -11892,6 +11893,10 @@ export class SessionManager {
           })(),
           acpSessionContext,
           acpAgentControlServerName,
+          ...(canUseWorktreeAuto && meta.agentId === ANTIGRAVITY_AGENT_ID && meta.context.kind === "native" &&
+            this.antigravitySkillDigest && this.dataDir ? {
+              antigravitySkills: { home: homedir(), dataDir: this.dataDir, digest: this.antigravitySkillDigest },
+            } : {}),
           isolation,
           sessionStateDir: this.store.sessionPath(sessionId),
           initialBackgroundTaskIds: meta.orphanedWork?.pendingTaskIds ?? meta.pendingBackgroundTaskIds,

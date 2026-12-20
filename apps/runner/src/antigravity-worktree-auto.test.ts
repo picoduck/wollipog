@@ -1,10 +1,74 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { linkSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
+import { skillVersionDigest } from "@wollipog/protocol/skills-digest";
+import { assignedAntigravitySkillReader } from "./antigravity-skill-read.js";
+import { reconcileSkills } from "./skills.js";
 import { antigravityPermissionContext } from "./antigravity-tool-operation.js";
 import { antigravityWorktreeAgentControlCall, antigravityWorktreeAutoAllows } from "./antigravity-worktree-auto.js";
+
+test("Worktree Auto binds a native skill read to one current managed copy in a read-only mount", {
+  skip: process.platform !== "linux",
+}, async (t) => {
+  const base = realpathSync(mkdtempSync(join(tmpdir(), "auto-skills-")));
+  t.after(() => rmSync(base, { recursive: true, force: true }));
+  const home = join(base, "home");
+  const dataDir = join(base, "data");
+  const root = join(base, "worktrees", "selected");
+  mkdirSync(root, { recursive: true });
+  mkdirSync(home);
+  const name = "alpha";
+  const files = [{ path: "SKILL.md", encoding: "utf8" as const, content: "---\nname: alpha\ndescription: Test\n---\n" }];
+  const versionDigest = skillVersionDigest(files);
+  await reconcileSkills({ home, dataDir, agents: [], desired: [{ name, files, versionDigest, targets: [] }] });
+  const Path = join(home, ".agents", "skills", name, "SKILL.md");
+  const stored = realpathSync(Path);
+  let current: string | undefined = versionDigest;
+  const reader = (readOnlyBinds: string[]) => assignedAntigravitySkillReader({
+    home, dataDir, digest: key => key === name ? current : undefined,
+  }, { backend: "bwrap", command: "bwrap", args: [], network: "inherit", readOnlyBinds,
+    writableBinds: [home, dataDir].map(target => ({ source: target, target })),
+    protectedWorktree: { parent: dirname(root), path: root, gitWritableRoots: [] } });
+  const check = reader([home, dataDir]);
+  assert.equal(reader([home])(Path), false);
+  assert.equal(reader([dataDir])(Path), false);
+  const allows = (extra = {}) => antigravityWorktreeAutoAllows(root, {
+    name: "read_file", kind: "read", toolCallId: "1", rawInput: { Path }, ...extra,
+  }, root, check);
+  assert.equal(allows({ locations: [{ path: Path }] }), true);
+  for (const extra of [
+    { toolCallId: "" }, { args: { Path: stored } }, { locations: [{ path: stored }] },
+    { rawInput: { Path, Content: "write" } }, { rawInput: { Path, TargetFile: Path } },
+    { rawInput: { Path, ByteOffset: -1 } }, { rawInput: { Path: stored } },
+    { rawInput: { Path: Path.replace("/alpha/", "/other/../alpha/") } },
+    { rawInput: { Path: join(dirname(Path), "other.md") } },
+    { name: "run_command", kind: "execute", rawInput: { CommandLine: `cat ${Path}`, Cwd: root } },
+  ]) assert.equal(allows(extra), false, JSON.stringify(extra));
+  current = undefined;
+  assert.equal(allows(), false);
+  current = "0".repeat(64);
+  assert.equal(allows(), false);
+  current = versionDigest;
+  writeFileSync(stored, "substituted");
+  assert.equal(allows(), false);
+  writeFileSync(stored, files[0]!.content);
+  assert.equal(allows(), true);
+  const other = join(base, "other");
+  renameSync(stored, other);
+  linkSync(other, stored);
+  assert.equal(allows(), false);
+  rmSync(stored);
+  symlinkSync(other, stored);
+  assert.equal(allows(), false);
+  rmSync(stored);
+  renameSync(other, stored);
+  rmSync(dirname(Path));
+  symlinkSync(root, dirname(Path));
+  writeFileSync(join(root, "SKILL.md"), files[0]!.content);
+  assert.equal(allows(), false);
+});
 
 test("Antigravity worktree Auto allows literal local commands and keeps other requests interactive", {
   skip: process.platform !== "linux",

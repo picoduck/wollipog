@@ -1647,6 +1647,8 @@ const PROTOCOL_VERSION_HISTORY: readonly number[] = [
   // 436: GitLab follow-up publication, exact readback and issue URLs (#5320).
   436,
   // v437 slot
+  // 437: Authoritative Antigravity Worktree Auto read eligibility on assigned skill manifests.
+  437,
   // v438 slot
   // v439 slot
   // v440 slot
