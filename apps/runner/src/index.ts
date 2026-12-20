@@ -2920,7 +2920,8 @@ function handleCommand(msg: ControlPlaneToRunner): void {
           if (ws !== socket || socket.readyState !== WebSocket.OPEN || !registered) throw new Error("republish socket replaced");
           socket.send(wire);
         }, () => socket.terminate(), (details) => log(JSON.stringify({ ...details,
-          entryPoint: "runner_republish", republishId })), { durable: durableCommands, invocations: sessionCommandReceipts });
+          entryPoint: "runner_republish", republishId })), { durable: durableCommands, invocations: sessionCommandReceipts },
+        registeredSessions.map((session) => session.sessionId));
       } else {
         publishNegotiatedSessionSnapshots(sessions, sendUp);
       }
@@ -2940,7 +2941,7 @@ function handleCommand(msg: ControlPlaneToRunner): void {
       publishSubscriptionUsageInventory(true);
       // New peers share processing credits for runtime and queue inventories. Older peers retain
       // their immediate reconnect path, including authoritative empty projections.
-      if (!runnerSupportsProtocol(controlPlaneProtocolVersion, "runnerProcessingBarriers")) sessions.reportQueues();
+      if (!runnerSupportsProtocol(controlPlaneProtocolVersion, "runnerProcessingBarriers")) sessions.reportQueues(registeredSessions);
       sessions.reportCapacity(true, registeredSessions);
       sessions.reportGovernanceTrips();
       sessions.recoverAllOrphanedWork(registeredSessions);

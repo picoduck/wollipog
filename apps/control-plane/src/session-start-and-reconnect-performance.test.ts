@@ -316,7 +316,7 @@ test("projectView SQL aggregation returns exact location and project session cou
   }
 });
 
-test("failRunnerSessions atomically aborts open policy hook approvals and tolerates minimal hubs", () => {
+test("failRunnerSessions atomically aborts open policy hook approvals and tolerates minimal hubs and Node 22.13", () => {
   const dir = mkdtempSync(join(tmpdir(), "wollipog-cp-disconnect-"));
   const db = ControlPlaneDb.open(join(dir, "cp.sqlite"));
   try {
@@ -342,6 +342,18 @@ test("failRunnerSessions atomically aborts open policy hook approvals and tolera
       useWorktree: false,
       now,
     });
+    db.createSession({
+      id: "s_plain",
+      runnerId,
+      workspaceId: "ws_1",
+      workspacePath: "/tmp/repo",
+      agentId: "claude-code",
+      driver: "claude-code",
+      title: "Plain Active Session",
+      config: {},
+      useWorktree: false,
+      now,
+    });
     const begun = db.beginPolicyHookApproval({
       sessionId: "s_hook",
       requestId: "req_hook_1",
@@ -357,20 +369,37 @@ test("failRunnerSessions atomically aborts open policy hook approvals and tolera
     });
     assert.equal(begun.kind, "created");
 
-    const notifiedSessions: string[] = [];
-    const minimalHub = {
-      isRunnerOnline: () => false,
-      sessionEvent: () => {},
-      sessionChangedById: (id: string) => { notifiedSessions.push(id); },
-      sessionChanged: () => {},
-    } as unknown as Hub;
-    const svc = new SessionsService(db, minimalHub, noopLogger());
+    // Simulate Node 22.13 where DatabaseSync.prototype.isTransaction does not exist (undefined).
+    const dbHolder = db as unknown as { db: object };
+    const realRawDb = dbHolder.db;
+    dbHolder.db = new Proxy(realRawDb, {
+      get(target, prop) {
+        if (prop === "isTransaction") return undefined;
+        const value = Reflect.get(target, prop, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    try {
+      const notifiedSessions: string[] = [];
+      const minimalHub = {
+        isRunnerOnline: () => false,
+        sessionEvent: () => {},
+        sessionChangedById: (id: string) => { notifiedSessions.push(id); },
+        sessionChanged: () => {},
+      } as unknown as Hub;
+      const svc = new SessionsService(db, minimalHub, noopLogger());
 
-    svc.failRunnerSessions(runnerId);
+      svc.failRunnerSessions(runnerId);
 
-    assert.equal(db.getSession("s_hook")?.status, "stopped");
-    assert.equal(db.getPolicyHookApproval("s_hook", "req_hook_1")?.status, "denied");
-    assert.deepEqual(notifiedSessions, ["s_hook"]);
+      assert.equal(db.getSession("s_hook")?.status, "stopped");
+      assert.equal(db.getSession("s_plain")?.status, "stopped");
+      assert.equal(db.getPolicyHookApproval("s_hook", "req_hook_1")?.status, "denied");
+      assert.equal(db.listEvents("s_hook").some((ev) => ev.payload.kind === "stderr"), true);
+      assert.equal(db.listEvents("s_plain").some((ev) => ev.payload.kind === "stderr"), true);
+      assert.deepEqual(notifiedSessions.sort(), ["s_hook", "s_plain"]);
+    } finally {
+      dbHolder.db = realRawDb;
+    }
   } finally {
     db.close();
     rmSync(dir, { recursive: true, force: true });

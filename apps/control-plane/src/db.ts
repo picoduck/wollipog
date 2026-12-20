@@ -6116,6 +6116,9 @@ export class ControlPlaneDb {
   /** The wait_session and wait_pull_request calls in progress (#1280, #4249). In memory: only the
    * owning control plane receives their reports. */
   readonly sessionWaits = new SessionWaits((targetSessionId) => this.sessionStatusOnly(targetSessionId));
+  /** Explicit depth counter for re-entrant atomic() / appendEventTransaction() nesting so Node
+   * 22.13 (which predates DatabaseSync.prototype.isTransaction) never issues nested BEGINs. */
+  private transactionDepth = 0;
 
   /** A session's lifecycle status alone, without building its view; null when it does not exist. */
   sessionStatusOnly(sessionId: string): SessionStatus | null {
@@ -7260,9 +7263,15 @@ export class ControlPlaneDb {
     };
   }
 
+  private inTransaction(): boolean {
+    return this.transactionDepth > 0 ||
+      Boolean((this.db as DatabaseSync & { isTransaction?: boolean }).isTransaction);
+  }
+
   private atomic<T>(work: () => T): T {
-    if ((this.db as DatabaseSync & { isTransaction?: boolean }).isTransaction) return work();
+    if (this.inTransaction()) return work();
     this.db.exec("BEGIN IMMEDIATE");
+    this.transactionDepth++;
     try {
       const result = work();
       this.db.exec("COMMIT");
@@ -7270,6 +7279,8 @@ export class ControlPlaneDb {
     } catch (error) {
       this.db.exec("ROLLBACK");
       throw error;
+    } finally {
+      this.transactionDepth--;
     }
   }
 
@@ -32927,7 +32938,7 @@ export class ControlPlaneDb {
 
   /** Runs work's commits under synchronous=NORMAL in WAL mode; see replayableCommit. */
   private relaxedCommit<T>(work: () => T): T {
-    if (!this.walPath || (this.db as DatabaseSync & { isTransaction?: boolean }).isTransaction) {
+    if (!this.walPath || this.inTransaction()) {
       return work();
     }
     this.db.exec("PRAGMA synchronous = NORMAL;");
@@ -32981,12 +32992,15 @@ export class ControlPlaneDb {
     // write path (one call per streamed delta) and was previously 5 separate auto-commit
     // statements — 5 WAL commits per token chunk, and a torn crash could desync seq/counters.
     let appended: SessionEvent;
-    const ownsTransaction = !this.db.isTransaction;
+    const ownsTransaction = !this.inTransaction();
     // Only a control-plane notice may join its caller's transaction. Runner ingest must commit
     // before updating its in-memory cursor and history-epoch bookkeeping below.
     if (!ownsTransaction && options?.runnerSeq !== undefined) throw new Error("Runner event ingest requires its own transaction");
     const advanceEpoch = options?.runnerSeq !== undefined && this.ingestReassignsSequence(sessionId);
-    if (ownsTransaction) this.db.exec("BEGIN");
+    if (ownsTransaction) {
+      this.db.exec("BEGIN");
+      this.transactionDepth++;
+    }
     try {
       if (advanceEpoch) this.advanceEventEpochInTransaction(sessionId);
       const seq = this.sessionSeqHighWater(sessionId) + 1;
@@ -33091,6 +33105,8 @@ export class ControlPlaneDb {
     } catch (err) {
       if (ownsTransaction) this.db.exec("ROLLBACK");
       throw err;
+    } finally {
+      if (ownsTransaction) this.transactionDepth--;
     }
     return appended;
   }

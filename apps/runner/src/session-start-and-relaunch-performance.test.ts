@@ -16,6 +16,7 @@ import {
 } from "./managed-worktree-guard-socket.js";
 import { createRunnerProviderAuthRecovery } from "./provider-auth-recovery.js";
 import { ProviderProcessOwnership } from "./provider-process-ownership.js";
+import { republishReconnectState } from "./reconnect-republish.js";
 import { SessionManager } from "./session-manager.js";
 import { SessionStore, type SessionMeta } from "./session-store.js";
 import {
@@ -227,13 +228,15 @@ test("provider auth cache binds to configured credential values, fences invalida
   writeFileSync(modeFile, "ok");
 
   const fakeCodex = join(root, "fake-codex.sh");
+  // Capture mode BEFORE waiting on the gate so a held probe that started while authenticated
+  // still produces a positive exit/stdout when released after invalidation.
   writeFileSync(fakeCodex, `#!/bin/sh
 echo "call" >> "${callsFile}"
-if [ -f "${gateFile}" ]; then
+mode=$(cat "${modeFile}")
+if [ -f "${gateFile}" ] && [ "$mode" = "ok" ]; then
   echo "started" > "${startedFile}"
   while [ -f "${gateFile}" ]; do sleep 0.02; done
 fi
-mode=$(cat "${modeFile}")
 if [ "$mode" = "fail" ]; then
   echo "Not logged in" >&2
   exit 1
@@ -285,13 +288,15 @@ exit 0
   const unsupported = await auth.revalidate(codexMeta("synthetic-cred-B", ["--profile", "custom"]));
   assert.deepEqual(unsupported, { status: "unknown" });
 
-  // Finding #2: an in-flight positive probe started before invalidateScope / a newer non-authenticated
-  // probe must not publish a stale authenticated result into the cache after invalidation.
+  // Finding #2 + Round 2 Finding #2: an in-flight positive probe started before invalidateScope /
+  // a newer non-authenticated probe must NOT return stale authenticated evidence to either the
+  // original caller or coalesced waiters, nor publish it into the cache.
   const scope = auth.describe(codexMeta("synthetic-cred-C"))!;
   writeFileSync(callsFile, "");
+  writeFileSync(modeFile, "ok");
   writeFileSync(gateFile, "hold");
-  const heldPositive = auth.revalidate(codexMeta("synthetic-cred-C"));
-  // Wait until the held probe has spawned
+  const heldFirst = auth.revalidate(codexMeta("synthetic-cred-C"));
+  // Wait until the held probe has captured "ok" and entered the gate.
   for (let i = 0; i < 100; i++) {
     try {
       const { existsSync } = await import("node:fs");
@@ -299,15 +304,19 @@ exit 0
     } catch {}
     await delay(10);
   }
+  // Join the in-flight positive probe from a second concurrent launch.
+  const heldSecond = auth.revalidate(codexMeta("synthetic-cred-C"));
+  // Invalidate the scope and complete a fresh negative probe BEFORE releasing the old command.
   auth.invalidateScope?.(scope.id);
   writeFileSync(modeFile, "fail");
-  // Release gate after triggering a newer probe or run newer probe without gate:
-  rmSync(gateFile, { force: true });
   const newerUnauth = await auth.revalidate(codexMeta("synthetic-cred-C"), undefined, { fresh: true });
   assert.equal(newerUnauth.status, "unknown");
-  await heldPositive;
-  // Next recheck must NOT consume a cached positive observation from the stale held probe.
-  writeFileSync(modeFile, "fail");
+  // Now release the old probe which still exits 0 with "Logged in using API key".
+  rmSync(gateFile, { force: true });
+  const [firstResult, secondResult] = await Promise.all([heldFirst, heldSecond]);
+  assert.equal(firstResult.status, "unknown", "original waiting caller must not receive stale authenticated evidence");
+  assert.equal(secondResult.status, "unknown", "coalesced waiting caller must not receive stale authenticated evidence");
+  // Next lookup must NOT retrieve any cached positive observation from the stale held probe.
   const afterHeld = await auth.revalidate(codexMeta("synthetic-cred-C"));
   assert.equal(afterHeld.status, "unknown");
 });
@@ -432,4 +441,94 @@ test("sessionCodexMcpCache evicts expired entries and bounds total cache size", 
   const hitAfterExpiry = sessionCodexMcpCacheForTests.get("wt-150", t0 + sessionCodexMcpCacheForTests.ttlMs + 1);
   assert.equal(hitAfterExpiry, undefined);
   assert.equal(sessionCodexMcpCacheForTests.size(), 0, "all expired entries must be evicted on lookup");
+});
+
+test("republishReconnectState and reportQueues reuse registration inventory without rescanning >512 sessions", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "wollipog-republish-preloaded-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const store = new SessionStore(join(root, "sessions"));
+  const total = 520;
+  const expectedOrder: string[] = [];
+  for (let i = 0; i < total; i++) {
+    const id = `s_order_${i}`;
+    expectedOrder.push(id);
+    store.create({
+      sessionId: id,
+      agentId: "claude-code",
+      workspaceId: "ws_1",
+      repoPath: root,
+      worktreePath: null,
+      driver: "claude-code",
+      command: "claude",
+      args: [],
+      env: {},
+      context: { kind: "native" },
+      agentSessionId: null,
+      status: "completed",
+      title: `S ${i}`,
+      config: {},
+      tokensIn: 0,
+      tokensOut: 0,
+      costUsd: 0,
+      preview: null,
+      pendingApproval: null,
+      seq: 0,
+      createdAt: 10_000 + i,
+      updatedAt: 10_000 + i,
+    });
+  }
+  const sentQueues: string[] = [];
+  const mgr = new SessionManager(
+    (msg) => {
+      if (msg.type === "session_queue") sentQueues.push(msg.sessionId);
+    },
+    () => {},
+    store,
+    "runner-test",
+    undefined,
+    undefined,
+    root,
+  );
+  t.after(() => mgr.shutdownAll());
+
+  // Perform the single registration inventory scan (sorted by createdAt).
+  const registeredSessions = store.listSessions();
+  assert.deepEqual(registeredSessions.map((s) => s.sessionId), expectedOrder);
+
+  // Instrument readMeta AFTER registration scan to prove neither republishReconnectState setup nor
+  // reportQueues triggers another full-store scan; only the first paced batch reads live snapshots.
+  let readMetaCalls = 0;
+  const origReadMeta = store.readMeta.bind(store);
+  store.readMeta = ((id: string) => {
+    readMetaCalls++;
+    return origReadMeta(id);
+  }) as typeof store.readMeta;
+
+  mgr.reportQueues(registeredSessions);
+  assert.deepEqual(sentQueues, expectedOrder);
+  assert.equal(readMetaCalls, 0, "reportQueues with preloaded inventory must not re-read meta.json");
+
+  const publishedRuntimeIds: string[] = [];
+  const win = republishReconnectState(
+    mgr,
+    (msg) => msg,
+    (wire) => {
+      const parsed = JSON.parse(wire) as { type: string; snapshot?: { id: string } };
+      if (parsed.type === "session_runtime_updated" && parsed.snapshot) {
+        publishedRuntimeIds.push(parsed.snapshot.id);
+      }
+    },
+    () => { throw new Error("unexpected fail"); },
+    () => {},
+    undefined,
+    registeredSessions.map((s) => s.sessionId),
+  );
+  t.after(() => win.close());
+  // Construction itself must do zero readMeta calls (reusing preloadedSessionIds).
+  assert.equal(readMetaCalls, 0, "republishReconnectState setup must not rescan meta.json");
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(publishedRuntimeIds.length, 128, "first paced batch should publish 128 snapshots in createdAt order");
+  assert.deepEqual(publishedRuntimeIds, expectedOrder.slice(0, 128));
+  // Live snapshots are read only for the first batch (128 sessions), far fewer than a 520-session rescan.
+  assert.ok(readMetaCalls > 0 && readMetaCalls < total, `expected batch-scoped readMeta calls (1..${total - 1}), got ${readMetaCalls}`);
 });

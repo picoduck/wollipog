@@ -15068,9 +15068,9 @@ export class SessionManager {
   /** Publish exactly one authoritative queue projection for every stored, non-deleted session
    * after registration. Empty frames clear stale control-plane overlays; non-empty active queues
    * preserve in-memory work across a transport-only reconnect. */
-  reportQueues(): void {
+  reportQueues(preloaded?: readonly SessionMeta[]): void {
     const reported = new Set<string>();
-    for (const stored of this.store.listSessions()) {
+    for (const stored of preloaded ?? this.store.listSessions()) {
       const sessionId = stored.sessionId;
       if (reported.has(sessionId) || this.store.isDeleted(sessionId)) continue;
       reported.add(sessionId);

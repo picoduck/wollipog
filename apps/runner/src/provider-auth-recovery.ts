@@ -663,14 +663,16 @@ class NativeProviderAuthRecovery implements ProviderAuthRecoveryController {
       },
     };
     const run = (async (): Promise<ProviderAuthObservation> => {
+      let observation: ProviderAuthObservation;
       try {
         if (scope.provider === "claude") {
           const result = await this.runExact(meta, meta.command, providerArgs(meta, ["auth", "status"]), 15_000, 64 * 1024, fanOutObserver);
-          return claudeObservation(result, this.digestKey, this.evidenceVersion);
+          observation = claudeObservation(result, this.digestKey, this.evidenceVersion);
+        } else {
+          const status = await this.runExact(meta, meta.command, providerArgs(meta, ["login", "status"]), 15_000, 64 * 1024, fanOutObserver);
+          const identityId = codexIdentity(meta, this.digestKey);
+          observation = { status: "authenticated", billing: scope.configuredCredential ? "api" : codexBilling(status), ...(identityId ? { identityId } : {}) };
         }
-        const status = await this.runExact(meta, meta.command, providerArgs(meta, ["login", "status"]), 15_000, 64 * 1024, fanOutObserver);
-        const identityId = codexIdentity(meta, this.digestKey);
-        return { status: "authenticated", billing: scope.configuredCredential ? "api" : codexBilling(status), ...(identityId ? { identityId } : {}) };
       } catch (error) {
         // Exit status alone is not authentication evidence: old CLIs without the status subcommand,
         // transient provider failures, and a real sign-out can all be numeric non-zero exits. Claude
@@ -679,31 +681,38 @@ class NativeProviderAuthRecovery implements ProviderAuthRecoveryController {
         if (scope.provider === "claude" && error && typeof error === "object" && "stdout" in error) {
           const stdout = (error as { stdout?: unknown }).stdout;
           if (typeof stdout === "string") {
-            return claudeObservation({ stdout, stderr: "" }, this.digestKey, this.evidenceVersion);
+            observation = claudeObservation({ stdout, stderr: "" }, this.digestKey, this.evidenceVersion);
+          } else {
+            observation = { status: "unknown" };
           }
+        } else {
+          observation = { status: "unknown" };
         }
-        return { status: "unknown" };
       }
+      if (observation.status === "authenticated") {
+        // If the scope was invalidated or superseded by a newer non-authenticated probe while this
+        // status check was in flight, never cache OR return stale authenticated evidence to either
+        // the original caller or coalesced waiters.
+        if ((this.scopeGeneration.get(scope.id) ?? 0) !== startedGeneration) {
+          return { status: "unknown" };
+        }
+        if (cacheable) {
+          this.positiveAuthCache.set(scope.id, {
+            fingerprint: fingerprint!,
+            observation,
+            expiresAt: Date.now() + 30_000,
+          });
+        }
+      } else {
+        this.bumpScopeGeneration(scope.id);
+      }
+      return observation;
     })();
     if (cacheable && !options.fresh) {
       this.inFlightRevalidations.set(flightKey, { scopeId: scope.id, promise: run, proofs });
     }
     try {
-      const observation = await run;
-      if (cacheable) {
-        if (observation.status === "authenticated") {
-          if ((this.scopeGeneration.get(scope.id) ?? 0) === startedGeneration) {
-            this.positiveAuthCache.set(scope.id, {
-              fingerprint: fingerprint!,
-              observation,
-              expiresAt: Date.now() + 30_000,
-            });
-          }
-        } else {
-          this.bumpScopeGeneration(scope.id);
-        }
-      }
-      return observation;
+      return await run;
     } finally {
       if (cacheable && !options.fresh && this.inFlightRevalidations.get(flightKey)?.promise === run) {
         this.inFlightRevalidations.delete(flightKey);
@@ -716,6 +725,7 @@ class NativeProviderAuthRecovery implements ProviderAuthRecoveryController {
     if (scope?.provider !== "claude") {
       return { observation: await this.revalidate(meta, observer, { fresh: true }), emailSupported: false, email: null };
     }
+    const startedGeneration = this.scopeGeneration.get(scope.id) ?? 0;
     let stdout: string;
     try {
       stdout = (await this.runExact(meta, meta.command, providerArgs(meta, ["auth", "status"]), 15_000, 64 * 1024, observer)).stdout;
@@ -724,10 +734,20 @@ class NativeProviderAuthRecovery implements ProviderAuthRecoveryController {
       const partial = error && typeof error === "object" && "stdout" in error
         ? (error as { stdout?: unknown }).stdout
         : undefined;
-      if (typeof partial !== "string") return { observation: { status: "unknown" }, emailSupported: true, email: null };
+      if (typeof partial !== "string") {
+        this.bumpScopeGeneration(scope.id);
+        return { observation: { status: "unknown" }, emailSupported: true, email: null };
+      }
       stdout = partial;
     }
     const inspected = claudeInspection({ stdout, stderr: "" }, this.digestKey, this.evidenceVersion);
+    if (inspected.observation.status === "authenticated") {
+      if ((this.scopeGeneration.get(scope.id) ?? 0) !== startedGeneration) {
+        return { observation: { status: "unknown" }, emailSupported: true, email: null };
+      }
+    } else {
+      this.bumpScopeGeneration(scope.id);
+    }
     return { ...inspected, emailSupported: true };
   }
 
