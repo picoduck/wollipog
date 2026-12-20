@@ -11942,6 +11942,19 @@ test("only direct human Antigravity launches inherit Full Permissions Mode and b
     };
     const full = "antigravity-full-permissions";
     const parent = checkLaunch(launch(human), "auto");
+    // A selector change is next-turn configuration. Only the owner answer settles
+    // an in-flight provider request, even when switching to Full Permissions.
+    const pending = checkLaunch(launch(human), "auto");
+    db.setPendingApproval(pending.id, { requestId: "pending", title: "Run Command", kind: "permission",
+      options: [{ optionId: "deny", name: "Deny", kind: "reject_once" }] });
+    db.updateSessionStatus(pending.id, "input_required", Date.now());
+    assert.ok(svc.setConfig(pending.id, { permissionMode: full }).ok);
+    assert.equal(db.getSession(pending.id)?.pendingApproval?.requestId, "pending");
+    assert.equal(db.getSession(pending.id)?.status, "input_required");
+    assert.equal(hub.sentOfType("cancel_session").length, 0);
+    assert.equal(hub.sentOfType("resolve_permission").length, 0);
+    assert.ok(svc.approve(pending.id, "pending", "deny").ok);
+    assert.equal(hub.sentOfType("resolve_permission").at(-1)?.optionId, "deny");
     const campaign = svc.createSession({ ...base, agentId: planner.id, config: { permissionMode: "orchestrator" } });
     assert.ok(campaign.ok && campaign.data, campaign.error);
     db.updateSessionStatus(parent.id, "running", Date.now());

@@ -80,7 +80,7 @@ test("an implementation question's text, option count and each option field have
   const cases: [string, unknown, string][] = [
     ["long question", ask({ question: PRIVATE.padEnd(4001, "x") }), "implementation question text is longer than 4000 characters"],
     ["missing question", ask({ question: undefined }), "implementation question text is missing"],
-    // A stored approval reads with 1 to 12 options; a new one must name exactly one action (v437).
+    // A stored approval reads with 1 to 12 options; a new one must name exactly one action (v439).
     ["no options", ask({ options: [] }), "implementation questions require a list of 1 to 12 options; 0 given"],
     ["options not a list", ask({ options: "o1" }), "implementation questions require a list of 1 to 12 options"],
     ["thirteen suggestions", ask({ kind: "question", options: options(13) }),

@@ -236,7 +236,7 @@ test("child questions preserve delegated ownership, choices, dismissal and legac
     assert.ok(withdrawn.ok, withdrawn.error ?? "withdrawn");
     assert.match(h.prompts("child").find((text) => text.includes(withdraw.data!.occurrenceId))!, /Use the new ticket instead\./u);
     const { kind: _kind, ...legacyChoice } = snapshot;
-    // A kind-less request approves one exact action; a choice between two is refused toward a question (v437).
+    // A kind-less request approves one exact action; a choice between two is refused toward a question (v439).
     const choice = await h.svc.createWorkflowDecisionWithVideo("child", { requestId: "legacy-choice", resourceKey: "legacy-choice",
       resourceSnapshot: legacyChoice });
     assert.equal(choice.status, 400);
@@ -566,7 +566,7 @@ test("Owner Questions need a current root runner, and an approval needs its one 
   } finally { h.db.close(); }
 });
 
-test("an Owner Question suggests 0 to 12 options and refuses a 13th; an approval names exactly one action (#4270, v437)", async () => {
+test("an Owner Question suggests 0 to 12 options and refuses a 13th; an approval names exactly one action (#4270, v439)", async () => {
   const h = harness();
   try {
     const options = (count: number) => Array.from({ length: count }, (_, index) => ({ optionId: `o${index + 1}`, label: `Option ${index + 1}` }));
@@ -586,7 +586,7 @@ test("an Owner Question suggests 0 to 12 options and refuses a 13th; an approval
   } finally { h.db.close(); }
 });
 
-test("an Owner Approval names exactly one action, answered Approve or Do Not Proceed; a choice must be a question (v437)", async () => {
+test("an Owner Approval names exactly one action, answered Approve or Do Not Proceed; a choice must be a question (v439)", async () => {
   const h = harness();
   try {
     const options = (count: number) => Array.from({ length: count }, (_, index) => ({ optionId: `o${index + 1}`, label: `Option ${index + 1}` }));
@@ -610,12 +610,12 @@ test("an Owner Approval names exactly one action, answered Approve or Do Not Pro
   } finally { h.db.close(); }
 });
 
-test("an Owner Approval stored with several options before v437 can still be answered (v437)", async () => {
+test("an Owner Approval stored with several options before v439 can still be answered (v439)", async () => {
   const h = harness();
   try {
     const asked = await h.askApproval("legacy-approval");
     assert.ok(asked.ok && asked.data);
-    // Rewrite the stored row the way a pre-v437 control plane wrote a two-option approval.
+    // Rewrite the stored row the way a pre-v439 control plane wrote a two-option approval.
     const stored = h.db.workflowDecisionByOccurrence(asked.data.occurrenceId)!;
     const legacy = { ...stored.resourceSnapshot, options: [{ optionId: "merge", label: "Merge" }, { optionId: "hold", label: "Hold" }] };
     h.db.raw().prepare("UPDATE workflow_decisions SET resource_snapshot=?, resource_digest=? WHERE occurrence_id=?")
@@ -627,11 +627,11 @@ test("an Owner Approval stored with several options before v437 can still be ans
   } finally { h.db.close(); }
 });
 
-test("an exact retry of an approval stored with several options before v437 returns it, on both routes (v437 review)", async () => {
+test("an exact retry of an approval stored with several options before v439 returns it, on both routes (v439 review)", async () => {
   const h = harness();
   try {
     const count = (table: string) => (h.db.raw().prepare(`SELECT COUNT(*) AS n FROM ${table}`).get() as { n: number }).n;
-    /** Rewrite a one-option approval the way a pre-v437 control plane stored its two-option request. */
+    /** Rewrite a one-option approval the way a pre-v439 control plane stored its two-option request. */
     const rewrite = (occurrenceId: string, options: Array<{ optionId: string; label: string }>) => {
       const legacy = { ...h.db.workflowDecisionByOccurrence(occurrenceId)!.resourceSnapshot, options };
       h.db.raw().prepare("UPDATE workflow_decisions SET resource_snapshot=?, resource_digest=? WHERE occurrence_id=?")

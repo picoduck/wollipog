@@ -18,6 +18,27 @@ const manifest = (syncId = "sync-1", requestId = "request-1"): SkillsSyncManifes
   }],
 });
 
+test("only the current completed assignment authorizes an Antigravity read", () => {
+  const sync = new ChunkedSkillsSyncAssembler({
+    runnerId: "runner-1", needsContent: () => false, cacheContent: () => {},
+  });
+  const assigned = manifest();
+  assigned.skills[0]!.antigravityAutoRead = true;
+  const complete = (syncId: string) => sync.complete({ type: "skills_sync_complete", runnerId: "runner-1", syncId });
+  sync.begin(assigned);
+  assert.equal(sync.antigravitySkillDigest("alpha"), undefined);
+  complete(assigned.syncId);
+  assert.equal(sync.antigravitySkillDigest("alpha"), digest);
+  sync.begin(manifest("legacy"));
+  assert.equal(sync.antigravitySkillDigest("alpha"), undefined);
+  complete("legacy");
+  assert.equal(sync.antigravitySkillDigest("alpha"), undefined);
+  sync.begin(assigned);
+  complete(assigned.syncId);
+  sync.reset();
+  assert.equal(sync.antigravitySkillDigest("alpha"), undefined);
+});
+
 test("chunked assembly caches one frame immediately and promotes only after exact completion", () => {
   const cached: SkillSyncEntry[] = [];
   const assembler = new ChunkedSkillsSyncAssembler({

@@ -1374,7 +1374,7 @@ const WORKFLOW_DECISION_RESOURCE_SCHEMA: Json = {
       type: "object",
       properties: {
         category: { const: "implementation_question" },
-        kind: { const: "question", description: "Required for clarifications, preferences, design choices and any choice between options. A normal question with free text; its answer grants no action authority. Omit only for a legacy approval of one exact action, which takes exactly one option and is answered Approve or Do Not Proceed (v437)." },
+        kind: { const: "question", description: "Required for clarifications, preferences, design choices and any choice between options. A normal question with free text; its answer grants no action authority. Omit only for a legacy approval of one exact action, which takes exactly one option and is answered Approve or Do Not Proceed (v439)." },
         question: { type: "string" },
         options: { type: "array", minItems: 0, maxItems: 12, items: {
           type: "object",
@@ -3052,7 +3052,7 @@ export const TOOLS: McpTool[] = [
         return controlPlaneUpdateRequired("Child questions need a newer Wollipog. Update Wollipog; nothing was requested. Do not retry as an approval.",
           RUNNER_CAPABILITY_MIN_PROTOCOL.childQuestions, deps.controlPlaneProtocolVersion);
       }
-      // A kind-less implementation_question is a legacy approval of one exact action (v437); a
+      // A kind-less implementation_question is a legacy approval of one exact action (v439); a
       // choice between options is a question.
       if (args?.resourceSnapshot?.category === "implementation_question" && args.resourceSnapshot.kind === undefined) {
         const refusal = approvalChoiceRefusal(args.resourceSnapshot.options);
@@ -3345,7 +3345,7 @@ export const TOOLS: McpTool[] = [
     description: "Ask the session's human owner something only they can decide (available to root Orchestrators and standalone Normal sessions; campaign children remain routed through their Orchestrator). " +
       "Use kind \"question\" (an Owner Question) whenever the owner chooses between options, and for any design choice, clarification or preference: the owner sees it as a normal question, with your 0 to 12 suggested options (mark one with recommendedOptionId) plus a free-text answer, and can answer in their own words. It grants no action authority, cannot be consumed as an approval, and scope, boundary or policy changes never revoke it. " +
       "Use kind \"approval\" (the default, an Owner Approval) only for one exact action that has no dedicated typed category, answered Approve or Do Not Proceed: pass exactly one option, a short label naming that action; Wollipog adds Do Not Proceed. Two or more options are refused, because a choice is a question. For a gate that has a typed category (pr_merge, merged_branch_deletion, follow_up_issue_publication, ui_evidence_approval, or issue_closure) use the dedicated typed decision instead. " +
-      "Put everything the owner needs in material, as Markdown: links, exact identifiers, and what each option or the approved action does. Only the owner can answer it, never an agent. A question's answer (the option chosen, their own words, or both) comes back as a Wollipog Owner Answer prompt; an approval's outcome (approved, or Do Not Proceed) as a Wollipog Workflow Decision prompt; get_workflow_decision reads either at any time. A newer request under the same resourceKey replaces an unanswered one; withdraw_workflow_decision withdraws it. ruleDelegation is valid only for Full Control campaign roots, and its options are set by the server. Requires control plane v281 (v303 for kind \"question\") for Full Control roots, v412 for standalone Normal sessions and Custom roots, and v437 for one-action approvals.",
+      "Put everything the owner needs in material, as Markdown: links, exact identifiers, and what each option or the approved action does. Only the owner can answer it, never an agent. A question's answer (the option chosen, their own words, or both) comes back as a Wollipog Owner Answer prompt; an approval's outcome (approved, or Do Not Proceed) as a Wollipog Workflow Decision prompt; get_workflow_decision reads either at any time. A newer request under the same resourceKey replaces an unanswered one; withdraw_workflow_decision withdraws it. ruleDelegation is valid only for Full Control campaign roots, and its options are set by the server. Requires control plane v281 (v303 for kind \"question\") for Full Control roots, v412 for standalone Normal sessions and Custom roots, and v439 for one-action approvals.",
     inputSchema: {
       type: "object",
       properties: {
@@ -3388,7 +3388,7 @@ export const TOOLS: McpTool[] = [
       if (args?.sessionId !== undefined) return errorResult("an owner decision is self-scoped and does not accept sessionId");
       const { requestId, resourceKey, question, options, recommendedOptionId, material, kind, ruleDelegation } = args ?? {};
       if (kind !== undefined && kind !== "question" && kind !== "approval") return errorResult("kind must be question or approval");
-      // An approval names one action, answered Approve or Do Not Proceed (v437); a choice is a
+      // An approval names one action, answered Approve or Do Not Proceed (v439); a choice is a
       // question (#4270). The server sets a personal-rule approval's own Delegate / Keep pair.
       const oneActionApproval = kind !== "question" && ruleDelegation === undefined;
       if (oneActionApproval) {

@@ -420,8 +420,8 @@ test("public runner capability floors retain their recorded version boundaries",
   // Owner Questions need a v303 control plane and root runner (#4270).
   assert.equal(runnerSupportsProtocol(302, "ownerQuestions"), false);
   assert.equal(runnerSupportsProtocol(303, "ownerQuestions"), true);
-  // A runner sends a one-action approval only to a v437 control plane, which refuses a choice.
-  assert.equal(RUNNER_CAPABILITY_MIN_PROTOCOL.oneActionApprovals, 437);
+  // A runner sends a one-action approval only to a v439 control plane, which refuses a choice.
+  assert.equal(RUNNER_CAPABILITY_MIN_PROTOCOL.oneActionApprovals, 439);
   // Only a v302 runner takes a granted issue-number delivery to a live Orchestrator (#4269).
   assert.equal(RUNNER_CAPABILITY_MIN_PROTOCOL.campaignIssueNumberGrant, 302);
   assert.equal(runnerSupportsProtocol(301, "campaignIssueNumberGrant"), false);
@@ -2275,7 +2275,7 @@ test("reviewer executable security requires a runner that understands the human 
   assert.equal(runnerSupportsProtocol(325, "reviewerSecurityPolicy"), true);
 });
 
-test("an approval names exactly one action; a choice is refused toward a question (v437)", () => {
+test("an approval names exactly one action; a choice is refused toward a question (v439)", () => {
   const option = (n: number) => ({ optionId: `o${n}`, label: `Option ${n}` });
   assert.equal(approvalChoiceRefusal([option(1)]), null, "one action is an approval");
   for (const [options, given] of [[[], "0"], [[option(1), option(2)], "2"]] as const) {

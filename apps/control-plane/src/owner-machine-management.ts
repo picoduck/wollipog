@@ -107,6 +107,45 @@ export function createOwnerMachineManagement(db: ControlPlaneDb, hub: Hub, svc: 
     if (boxId) hub.boxChanged(boxId);
     return {ok: true};
   });
+  const updating = new Set<string>();
+  define("POST", "/api/runners/:id/harness-update", async (req, reply) => {
+    const { id } = req.params as { id: string };
+    if (req.entryPoint !== "dashboard" || !db.canManageRunner(req.principal, id)) {
+      return reply.code(403).send({ error: "A Machine operator must start the update in Connections." });
+    }
+    const { agentId, installationId, offerId } = (req.body ?? {}) as Record<string, unknown>;
+    if (typeof agentId !== "string" || typeof installationId !== "string" ||
+        typeof offerId !== "string" || !/^[a-f0-9]{64}$/.test(offerId)) {
+      return reply.code(400).send({ error: "Select an exact harness release." });
+    }
+    const runner = db.getRunner(id);
+    const agent = runner?.agents.find(a => a.id === agentId && a.installation?.id === installationId);
+    const boxId = db.boxIdForRunner(id);
+    if (!runner || !hub.isRunnerOnline(id) || (boxId && db.getBox(boxId)?.status !== "online") ||
+        !runnerSupportsProtocol(runner.protocolVersion, "harnessUpdates") ||
+        agent?.update?.offerId !== offerId || agent.update.managedExternally || agent.update.status !== "update_available") {
+      return reply.code(409).send({ error: "This offer is unavailable. Reconnect and check again." });
+    }
+    if (updating.has(id)) return reply.code(409).send({ error: "A harness update is in progress." });
+    updating.add(id);
+    const requestId = randomUUID();
+    try {
+      const result = await hub.requestFromRunner(id, requestId, {
+        type: "update_harness", runnerId: id, requestId, agentId, installationId, offerId,
+      }, 120_000);
+      if (result.type === "harness_update_result") {
+        if (result.outcome === "verified") return { version: agent.update.latestKnownCompatibleVersion };
+        if (result.outcome === "busy") return reply.code(409).send({ error: "Wait for live sessions and other updates to finish, then retry." });
+        if (result.outcome === "stale") return reply.code(409).send({ error: "The installation or release changed. Check again before updating." });
+        if (result.outcome === "failed") return reply.code(409).send({ error: "Activation failed. Check the managed directory and release, then retry." });
+      }
+    } catch {
+      // A lost acknowledgement cannot establish whether activation happened.
+    } finally {
+      updating.delete(id);
+    }
+    return reply.code(504).send({ error: "The update may have applied. Check again and verify the installed version before retrying." });
+  });
   define("POST", "/api/runners/:id/rediscover", (req, reply) => {
     const {id} = req.params as {id: string};
     if (!db.canManageRunner(req.principal, id)) return reply.code(403).send({error: "Machine owner or organization admin permission is required"});

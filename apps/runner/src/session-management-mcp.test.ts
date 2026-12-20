@@ -408,14 +408,14 @@ test("owner-decision tools are the root Orchestrator's, post to its own paths an
   const delegated = await callTool(deps, "request_owner_decision", { ...ask, options: [], ruleDelegation });
   assert.equal(delegated.isError, undefined, resultText(delegated));
   assert.deepEqual(calls.at(-1)?.body, { ...ask, options: [], ruleDelegation });
-  // A one-action approval needs a v437 control plane, which an older one would refuse as too few options.
+  // A one-action approval needs a v439 control plane, which an older one would refuse as too few options.
   const before = calls.filter((c) => c.url.endsWith("/owner-decisions")).length;
   const oldOneAction = await callTool(deps, "request_owner_decision", ask);
   assert.equal(oldOneAction.isError, true);
-  assert.match(resultText(oldOneAction), /"requiredControlPlaneProtocolVersion":437/u);
+  assert.match(resultText(oldOneAction), /"requiredControlPlaneProtocolVersion":439/u);
   assert.match(resultText(oldOneAction), /kind \\"question\\"/u, "it names the question form");
   deps.controlPlaneProtocolVersion = RUNNER_CAPABILITY_MIN_PROTOCOL.oneActionApprovals;
-  // A choice between options is a question: an approval offering one is refused before sending (v437).
+  // A choice between options is a question: an approval offering one is refused before sending (v439).
   for (const [options, kind] of [
     [[{ optionId: "lease", label: "Short-Lived Lease" }, { optionId: "broker", label: "Broker Process" }], undefined],
     [[{ optionId: "lease", label: "Short-Lived Lease" }, { optionId: "broker", label: "Broker Process" }], "approval"],
@@ -1005,7 +1005,7 @@ test("child questions never reach a control plane that would discard their quest
   assert.deepEqual((calls[0]!.body as { resourceSnapshot: unknown }).resourceSnapshot, resourceSnapshot);
 });
 
-test("a child's kind-less implementation_question approves one action; a choice must be a question (v437)", async () => {
+test("a child's kind-less implementation_question approves one action; a choice must be a question (v439)", async () => {
   const { deps, calls } = makeDeps(() => ({ status: 201, body: { status: "pending", authority: "human" } }));
   deps.controlPlaneProtocolVersion = RUNNER_CAPABILITY_MIN_PROTOCOL.oneActionApprovals;
   const approval = { category: "implementation_question", question: "May I rotate the staging key?", options: [{ optionId: "rotate", label: "Rotate the Key" }] };

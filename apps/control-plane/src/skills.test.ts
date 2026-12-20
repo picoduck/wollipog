@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
+  ANTIGRAVITY_AGENT_ID,
+  RUNNER_CAPABILITY_MIN_PROTOCOL,
   SKILL_MAX_FILES,
   skillMarkdownFromFields,
   type AgentDefinition,
@@ -209,6 +211,33 @@ function assign(
     now: options.now ?? 200,
   });
 }
+
+test("Antigravity read eligibility follows the winning assignment without changing deployment", () => {
+  const db = ControlPlaneDb.open(":memory:");
+  const runner = runnerMeta("runner-1", [...AGENTS, {
+    id: ANTIGRAVITY_AGENT_ID, driver: "acp", name: "Antigravity", command: "agy", args: [], env: {},
+    context: { kind: "native" }, source: "discovered",
+  }]);
+  const floor = RUNNER_CAPABILITY_MIN_PROTOCOL.antigravitySkillReads;
+  db.registerRunner(runner, 10, floor - 1);
+  const scope = { kind: "runner", runnerId: runner.runnerId } as const;
+  const exact = { kind: "agent", agentId: ANTIGRAVITY_AGENT_ID } as const;
+  for (const name of ["enabled", "disabled", "manual", "elsewhere", "alone"]) {
+    const skill = createSkill(db, name);
+    if (name === "alone") assign(db, skill.id, scope, exact);
+    else if (name === "elsewhere") assign(db, skill.id, scope, { kind: "agent", agentId: "codex" });
+    else assign(db, skill.id, { kind: "instance" }, { kind: "all" });
+    if (name === "disabled") assign(db, skill.id, scope, exact, { enabled: false });
+    if (name === "manual") assign(db, skill.id, scope, exact, { invocation: "manual" });
+  }
+  const old = resolveDesiredSkills(db, runner.runnerId);
+  assert.ok(old.every(entry => !entry.antigravityAutoRead));
+  db.registerRunner(runner, 20, floor);
+  const current = resolveDesiredSkills(db, runner.runnerId);
+  assert.deepEqual(current.filter(entry => entry.antigravityAutoRead).map(entry => entry.name), ["enabled"]);
+  assert.deepEqual(current.map(({ antigravityAutoRead: _, ...entry }) => entry), old);
+  db.close();
+});
 
 test("resolveDesiredSkills capability-gates WSL while targeting supported native agents", () => {
   const db = ControlPlaneDb.open(":memory:");

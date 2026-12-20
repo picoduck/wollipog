@@ -134,6 +134,7 @@ if (args[0] === "acp" && args[1] === "--login") {
     { id: "model", name: "Model", category: "model", type: "select", currentValue: config.model,
       options: modes.has("session_many_models")
         ? Array.from({ length: 40 }, (_, index) => ({ value: `fixture-model-${index + 1}`, name: `Fixture Model ${index + 1} With a Deliberately Long Display Name for Layout (Experimental Preview)` }))
+        : modes.has("neon") ? [{ value: "fixture-pro", name: "Fixture Pro" }, { value: "gemini-4-neon", name: "Gemini 4 Neon" }]
         : [{ value: "fixture-pro", name: "Fixture Pro" }, { value: "fixture-flash", name: "Fixture Flash" }] },
     ...modes.has("efforts_unavailable") ? [] : [
       { id: "thought_level", name: "Thinking Level", category: "thought_level", type: "select", currentValue: config.thought_level,

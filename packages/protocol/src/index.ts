@@ -333,6 +333,7 @@ export const RUNNER_CAPABILITY_MIN_PROTOCOL = {
    * within the server-enforced per-pull-request cap (#4075). Older peers keep it with the person. */
   fullControlReviewExtensions: 277,
   targetHarnessInstallations: 176,
+  harnessUpdates: 438,
   harnessInstallations: 175,
   harnessSelectionBackgroundConsumers: 177,
   automaticAccountSwitchHarnessSelection: 178,
@@ -538,10 +539,10 @@ export const RUNNER_CAPABILITY_MIN_PROTOCOL = {
    * the control plane by the runner, because an older control plane would ignore the field and ask
    * the question as an approval, and against the root's runner by the control plane. */
   ownerQuestions: 303,
-  /** v437: a new approval (an Owner Approval, or a child's implementation_question without kind)
+  /** v439: a new approval (an Owner Approval, or a child's implementation_question without kind)
    * names exactly one action. Checked against the control plane by the runner, because an older
    * control plane refuses a one-option approval. */
-  oneActionApprovals: 437,
+  oneActionApprovals: 439,
   /** v412 (#4894): Standalone sessions and Custom campaign roots request human-owned structured
    * approvals (PR merge, merged-branch deletion, issue publication, UI evidence, issue closure),
    * generic Owner Approvals, and free-text Owner Questions. */
@@ -768,6 +769,7 @@ export const RUNNER_CAPABILITY_MIN_PROTOCOL = {
   locationIssuePublication: 327,
   /** v436 creates and verifies follow-up issues through the target GitLab login (#5320). */
   gitlabIssuePublication: 436,
+  antigravitySkillReads: 437,
   campaignFailedRunEvidence: 351,
   campaignFailedRunRequiredCheck: 378,
   /** Issue-less lineage requires server-recorded campaign-root creation (#4538). */
@@ -1381,6 +1383,8 @@ export interface SkillSyncEntry {
   versionDigest: string;
   files: SkillFile[];
   targets: SkillSyncTarget[];
+  /** The native Antigravity agent's winning assignment permits agent invocation. No harness link. */
+  antigravityAutoRead?: true;
 }
 
 export type SkillLinkStatus = "linked" | "conflict" | "unsupported" | "error";
@@ -3128,6 +3132,21 @@ export interface AcpSessionContextConfig {
 }
 
 /** A coding agent a runner can launch (advertised in runner metadata). */
+export interface UpdateHarnessMessage {
+  type: "update_harness";
+  runnerId: string;
+  requestId: string;
+  agentId: string;
+  installationId: string;
+  offerId: string;
+}
+
+export interface HarnessUpdateResultMessage {
+  type: "harness_update_result";
+  requestId: string;
+  outcome: "verified" | "busy" | "stale" | "failed" | "unverified";
+}
+
 export interface HarnessUpdateAssessment {
   status: "update_available" | "up_to_date" | "check_failed" | "version_unknown" | "preview_channel" | "managed_externally";
   installedVersion?: string;
@@ -3136,8 +3155,9 @@ export interface HarnessUpdateAssessment {
   checkedAt: number;
   channel: "stable" | "preview" | "unknown";
   evidenceSource: string;
-  /** Wollipog only discovers these installations; their owning manager must perform upgrades. */
-  managedExternally: true;
+  managedExternally: boolean;
+  /** Opaque binding to an operator-approved release and exact current launch. */
+  offerId?: string;
   guidance: string;
 }
 
@@ -5376,17 +5396,17 @@ export interface OwnerDecisionSnapshot {
   /** v303 (#4270): an Owner Question, a design choice, clarification or preference the owner
    * answers in their own words. It grants nothing, takes 0 to 12 suggested options and is never
    * revoked by a scope, boundary or policy change. Absent: an Owner Approval of one exact action
-   * (v437; an approval stored earlier may offer up to 12 options). */
+   * (v439; an approval stored earlier may offer up to 12 options). */
   kind?: "question";
 }
 
 /** Bounds of an owner decision, shared by the runner tool and the control plane. An Owner Question
- * (#4270) takes as few as `minQuestionOptions` suggested options. A new approval (v437) names exactly
- * `approvalOptions` action; an approval stored before v437 keeps up to `maxOptions`. */
+ * (#4270) takes as few as `minQuestionOptions` suggested options. A new approval (v439) names exactly
+ * `approvalOptions` action; an approval stored before v439 keeps up to `maxOptions`. */
 export const OWNER_DECISION_LIMITS = { question: 4000, material: 8000, approvalOptions: 1, minQuestionOptions: 0, maxOptions: 12 } as const;
 
 /**
- * v437: why a new approval was refused for offering a choice, or null. An approval (an Owner
+ * v439: why a new approval was refused for offering a choice, or null. An approval (an Owner
  * Approval, or a child's implementation_question without `kind`) names exactly one action, which the
  * owner approves or declines with Do Not Proceed. Several options make it a choice, and a choice is a
  * question (`kind: "question"`), never a Workflow Decision card.
@@ -5690,7 +5710,7 @@ export interface CreateOwnerDecisionRequest {
   recommendedOptionId?: string;
   material?: string;
   /** v303 (#4270): `question` asks an Owner Question, answered in the owner's own words; `approval`
-   * (the default) asks the owner to approve one exact action, its single option (v437). */
+   * (the default) asks the owner to approve one exact action, its single option (v439). */
   kind?: "question" | "approval";
 }
 
@@ -10776,6 +10796,7 @@ export type RunnerToControlPlane =
   | ShellSnapshotMessage
   | ShellInventoryCompleteMessage
   | ProcessStatusMessage
+  | HarnessUpdateResultMessage
   | AgentsUpdatedMessage
   | ProviderLoginsUpdatedMessage
   | ProviderLoginResultMessage
@@ -13058,6 +13079,7 @@ export type ControlPlaneToRunner =
   | ForkSessionMessage
   | SessionWorktreeRequestMessage
   | WorkspaceWorktreeSetupRequestMessage
+  | UpdateHarnessMessage
   | RediscoverMessage
   | ConfigureRunnerCapacityMessage
   | ConfigureAutomaticAccountSwitchMessage

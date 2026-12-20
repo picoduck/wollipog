@@ -526,7 +526,7 @@ function command(args: string[]): { tool: string; input: Record<string, unknown>
         if (!value || value.startsWith("--")) return { error: `decision ask-owner requires ${optionName}` };
         input[key] = value;
       }
-      // An Owner Question (#4270) may suggest no options; an Owner Approval names its one action (v437).
+      // An Owner Question (#4270) may suggest no options; an Owner Approval names its one action (v439).
       if (optionPresent(args, "--kind")) {
         const kind = option(args, "--kind");
         if (kind !== "question" && kind !== "approval") return { error: "--kind requires question or approval" };

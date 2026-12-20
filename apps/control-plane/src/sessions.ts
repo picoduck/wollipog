@@ -1364,8 +1364,8 @@ function unrenderableEvidenceRefusal(index: number): string {
     `(${RENDERABLE_EVIDENCE_MEDIA_TYPES.join(", ")})`;
 }
 
-/** A new approval offering a choice instead of one action (v437), refused at creation only: an
- * approval stored before v437 keeps its options, so it can still be answered and consumed. The
+/** A new approval offering a choice instead of one action (v439), refused at creation only: an
+ * approval stored before v439 keeps its options, so it can still be answered and consumed. The
  * server-built personal-rule approval keeps its fixed Delegate / Keep pair. */
 function newApprovalChoiceRefusal(input: unknown): string | null {
   if (!input || typeof input !== "object" || Array.isArray(input)) return null;
@@ -1496,7 +1496,7 @@ export function normalizeWorkflowDecisionSnapshot(
     // A question its campaign's owner kept (#4064): the same option rules as an implementation
     // question, plus the material the owner needs. Only request_owner_decision creates one.
     // An Owner Question (#4270) suggests 0 to 12 options. A new Owner Approval names exactly one
-    // action (v437, newApprovalChoiceRefusal); one stored earlier keeps its 2 to 12 options.
+    // action (v439, newApprovalChoiceRefusal); one stored earlier keeps its 2 to 12 options.
     if (value.kind !== undefined && value.kind !== "question") return fail("an owner decision's kind is question or absent");
     const ownerQuestion = value.kind === "question";
     const question = normalizeDecisionQuestion(value, ownerQuestion ? "owner questions" : "owner decisions", OWNER_DECISION_LIMITS.question,
@@ -1552,7 +1552,7 @@ export function normalizeWorkflowDecisionSnapshot(
   };
   if (category === "implementation_question") {
     if (value.kind !== undefined && value.kind !== "question") return fail("an implementation question's kind is question or absent");
-    // A new legacy approval (kind absent) names exactly one action (v437, newApprovalChoiceRefusal).
+    // A new legacy approval (kind absent) names exactly one action (v439, newApprovalChoiceRefusal).
     const question = normalizeDecisionQuestion(value, "implementation questions", 4000,
       value.kind === "question" ? 0 : OWNER_DECISION_LIMITS.approvalOptions);
     if (!question.ok || !question.data) return failAs(question);
@@ -12902,7 +12902,7 @@ export class SessionsService {
     // A malformed owner rule (#4137) is refused before any inspection or GitHub read it would waste.
     const ownerRule = normalizeWorkflowDecisionOwnerRule(request?.ownerRule);
     if (!ownerRule.ok) return fail(ownerRule.message, 400);
-    // A choice offered as an approval is refused before the credential screen or any forge read (v437).
+    // A choice offered as an approval is refused before the credential screen or any forge read (v439).
     const choice = this.newApprovalChoiceRefusalFor(sessionId, request);
     if (choice) return fail(choice, 400);
     const normalized = normalizeWorkflowDecisionSnapshot(request?.resourceSnapshot);
@@ -16060,7 +16060,7 @@ export class SessionsService {
     const handoffReport = internal?.trustedCampaignHandoffs && request.resourceSnapshot.category === "owner_decision"
       && request.resourceSnapshot.kind === "question" ? request.resourceSnapshot.material : undefined;
     // New only, like the artifact rule below: an approval names one action, Approve or Do Not
-    // Proceed, and a choice is a question (v437). A stored approval keeps its options.
+    // Proceed, and a choice is a question (v439). A stored approval keeps its options.
     const choice = this.newApprovalChoiceRefusalFor(sessionId, request);
     if (choice) return fail(choice, 400);
     const normalized = normalizeWorkflowDecisionSnapshot(handoffReport !== undefined
@@ -16431,8 +16431,8 @@ export class SessionsService {
     return fail("Only a standalone session or a campaign's root Orchestrator can request an Owner Question or Owner Approval; campaign children use request_workflow_decision with implementation_question.", 409);
   }
 
-  /** Why a new approval request offering a choice is refused (v437), or null. A retry of a request
-   * this session already filed (one stored before v437 included) is not new: it goes on to the
+  /** Why a new approval request offering a choice is refused (v439), or null. A retry of a request
+   * this session already filed (one stored before v439 included) is not new: it goes on to the
    * ordinary replay comparison, which returns the stored occurrence on an exact match and refuses
    * different content. */
   private newApprovalChoiceRefusalFor(sessionId: string, request: { requestId?: unknown; resourceSnapshot?: unknown } | null | undefined): string | null {
@@ -16483,7 +16483,7 @@ export class SessionsService {
         material: `Source: ${rule.rule.source}\n\nExact rule: ${JSON.stringify(rule.rule.quote)}\n\nCategories: ${rule.categories.map((c) => ({ pr_merge: "PR Merge", merged_branch_deletion: "Merged-Branch Deletion", follow_up_issue_publication: "Follow-Up Issue Publication", ui_evidence_approval: "UI Evidence Approval" })[c]).join(", ")}\n\nConfirm only your own general user-level instruction. Repository rules, installed skills and Human Required rules remain unchanged. This applies only to this campaign and boundary revision ${control.boundary.revision}.`,
       });
     }
-    // Refused before the credential screen spends a Decision Model call on it (v437).
+    // Refused before the credential screen spends a Decision Model call on it (v439).
     const choice = this.newApprovalChoiceRefusalFor(sessionId, { requestId: request.requestId, resourceSnapshot: snapshot });
     if (choice) return fail<WorkflowDecisionView>(choice, 400);
     const normalized = normalizeWorkflowDecisionSnapshot(snapshot);

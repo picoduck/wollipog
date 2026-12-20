@@ -2061,6 +2061,7 @@ app.register(async (instance) => {
       case "provider_login_result":
       case "antigravity_setup_result":
       case "remove_provider_account_result":
+      case "harness_update_result":
       case "remove_workspace_result":
       case "adopt_provider_profile_result":
       case "import_provider_credential_result":

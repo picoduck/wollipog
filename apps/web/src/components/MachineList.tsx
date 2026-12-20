@@ -1,4 +1,4 @@
-import { useId, useMemo, useState, type Ref, type UIEventHandler } from "react";
+import { Fragment, useId, useMemo, useState, type Ref, type UIEventHandler } from "react";
 import {
   filterMachineList,
   groupMachineList,
@@ -49,7 +49,10 @@ export function MachineList({ entries, selectedId, onSelect, stale, bodyRef, onB
   const groups = useMemo(() => grouped ? groupMachineList(shown) : null, [grouped, shown]);
   const trimmedQuery = query.trim();
   const row = (entry: MachineListEntry) => (
-    <MachineRow key={entry.runnerId} entry={entry} selected={entry.runnerId === selectedId} onSelect={onSelect} />
+    <Fragment key={entry.runnerId}>
+      <MachineRow entry={entry} selected={entry.runnerId === selectedId} onSelect={onSelect} />
+      {!stale && entry.online && (!entry.box || entry.box.status === "online") && entry.runner?.agentsRefreshed && <HarnessNotice entry={entry} onSelect={onSelect} />}
+    </Fragment>
   );
 
   return (
@@ -121,9 +124,9 @@ export function MachineList({ entries, selectedId, onSelect, stale, bodyRef, onB
                   {group.label}
                   <span className="count">{group.entries.length}</span>
                 </h3>
-                {group.entries.map(row)}
+                {group.entries.map(entry => row(entry))}
               </div>
-            )) : shown.map(row)}
+            )) : shown.map(entry => row(entry))}
           </StaleContent>
         )}
       </div>
@@ -168,5 +171,31 @@ function MachineRow({ entry, selected, onSelect }: {
         </span>
       </span>
     </button>
+  );
+}
+
+/** One quiet notice per Machine. A new check of the same release never undoes dismissal. */
+function HarnessNotice({ entry, onSelect }: { entry: MachineListEntry; onSelect: (id: string) => void }) {
+  const key = "harness-releases:" + entry.runnerId;
+  const [dismissed, setDismissed] = useState(() => {
+    try { return localStorage.getItem(key); } catch { return null; }
+  });
+  const releases = new Set<string>();
+  for (const { update, installation } of entry.runner?.agents ?? []) {
+    if (installation && update?.status === "update_available") {
+      releases.add(JSON.stringify([installation.id, update.channel, update.latestPublishedVersion ?? update.latestKnownCompatibleVersion]));
+    }
+  }
+  const signature = JSON.stringify([...releases].sort());
+  if (!releases.size || dismissed === signature) return null;
+  return (
+    <Notice compact tone="neutral" role="note" dismissLabel="Dismiss Harness Releases"
+      onDismiss={() => {
+        setDismissed(signature);
+        try { localStorage.setItem(key, signature); } catch { /* Session-only dismissal. */ }
+      }}
+      actions={<button type="button" className="btn sm ghost" onClick={() => onSelect(entry.runnerId)}>View</button>}>
+      {releases.size === 1 ? "New Harness Release" : `Harness Releases (${releases.size})`}
+    </Notice>
   );
 }
