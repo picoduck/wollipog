@@ -261,7 +261,7 @@ test("manual Refresh All does not stall unrelated sources behind an in-flight st
   manager.shutdown();
 });
 
-test("Claude refresh verifies canonical orgId in parallel with get_usage, catches same-email orgId switches, and rejects failed status checks (#5346)", { skip: process.platform === "win32" }, async () => {
+test("Claude refresh verifies canonical orgId before get_usage, catches same-email orgId switches, rejects failed status checks, and clears prior windows when orgId is absent (#5346)", { skip: process.platform === "win32" }, async () => {
   const dir = mkdtempSync(join(tmpdir(), "wollipog-claude-parallel-id-"));
   const statePath = join(dir, "state.json");
   const counterPath = join(dir, "auth-status-count.txt");
@@ -275,21 +275,18 @@ const state = JSON.parse(fs.readFileSync(${JSON.stringify(statePath)}, "utf8"));
 if (args[0] === "auth" && args[1] === "status") {
   const count = Number(fs.readFileSync(${JSON.stringify(counterPath)}, "utf8")) + 1;
   fs.writeFileSync(${JSON.stringify(counterPath)}, String(count));
-  setTimeout(() => {
-    if (state.failAuthStatus) {
-      process.stderr.write("temporary auth status failure\\n");
-      process.exit(1);
-    }
-    process.stdout.write(JSON.stringify({
-      loggedIn: true,
-      authMethod: "claude.ai",
-      apiProvider: "firstParty",
-      email: state.email,
-      orgId: state.orgId,
-    }) + "\\n");
-    process.exit(0);
-  }, state.authDelayMs ?? 0);
-  return;
+  if (state.failAuthStatus) {
+    process.stderr.write("temporary auth status failure\\n");
+    process.exit(1);
+  }
+  process.stdout.write(JSON.stringify({
+    loggedIn: true,
+    authMethod: "claude.ai",
+    apiProvider: "firstParty",
+    email: state.email,
+    ...(state.omitOrgId ? {} : { orgId: state.orgId }),
+  }) + "\\n");
+  process.exit(0);
 }
 let buf = "";
 process.stdin.setEncoding("utf8");
@@ -302,23 +299,21 @@ process.stdin.on("data", (chunk) => {
     const msg = JSON.parse(line);
     if (msg.type !== "control_request") continue;
     if (msg.request?.subtype === "get_usage") {
-      setTimeout(() => {
-        process.stdout.write(JSON.stringify({
-          type: "control_response",
+      process.stdout.write(JSON.stringify({
+        type: "control_response",
+        response: {
+          subtype: "success",
+          request_id: msg.request_id,
           response: {
-            subtype: "success",
-            request_id: msg.request_id,
-            response: {
-              subscription_type: "max",
-              rate_limits_available: true,
-              rate_limits: {
-                five_hour: { utilization: state.usagePct, resets_at: new Date(${NOW} + 3600_000).toISOString() },
-                ...(state.onlyOldWindow ? { seven_day_opus: { utilization: 77, resets_at: new Date(${NOW} + 86400_000).toISOString() } } : {}),
-              },
+            subscription_type: "max",
+            rate_limits_available: true,
+            rate_limits: {
+              five_hour: { utilization: state.usagePct, resets_at: new Date(${NOW} + 3600_000).toISOString() },
+              ...(state.onlyOldWindow ? { seven_day_opus: { utilization: 77, resets_at: new Date(${NOW} + 86400_000).toISOString() } } : {}),
             },
           },
-        }) + "\\n");
-      }, state.usageDelayMs ?? 0);
+        },
+      }) + "\\n");
     }
   }
 });
@@ -341,18 +336,14 @@ process.stdin.on("end", () => process.exit(0));
     });
     manager.syncSources();
 
-    // Run 1: auth status (120 ms) and get_usage (140 ms) run in parallel rather than serially.
+    // Run 1: establishes canonical orgId fingerprint + windows.
     writeFileSync(statePath, JSON.stringify({
       email: "alice@example.test", orgId: "org-alice-1", orgName: "Shared Org", usagePct: 21, onlyOldWindow: true,
-      authDelayMs: 120, usageDelayMs: 140,
     }));
-    const start = performance.now();
     const first = await manager.refreshAll();
-    const elapsed = performance.now() - start;
     const firstIdentity = first[0]?.subscriptionIdentity;
     assert.ok(firstIdentity);
     assert.equal(readAuthCount(), 1);
-    assert.ok(elapsed < 450, `expected parallel auth status + get_usage, took ${elapsed.toFixed(1)}ms`);
     assert.equal(first[0]?.buckets.find((b) => b.id === "five_hour")?.usedPercent, 21);
     assert.equal(first[0]?.buckets.find((b) => b.id === "seven_day_opus")?.usedPercent, 77);
 
@@ -381,6 +372,17 @@ process.stdin.on("end", () => process.exit(0));
     assert.equal(third[0]?.buckets.find((b) => b.id === "five_hour")?.usedPercent, 14, "unverified reading must never overwrite prior org snapshot");
     assert.equal(third[0]?.buckets.find((b) => b.id === "seven_day_opus"), undefined, "unverified reading must never merge foreign windows into prior org");
     assert.match(third[0]?.detail ?? "", /latest Claude refresh failed/i);
+
+    // Run 4 (auth status succeeds but omits orgId): prior identity and windows are cleared cleanly!
+    clock += SUBSCRIPTION_USAGE_REFRESH_DEDUPE_MS + 1_000;
+    writeFileSync(statePath, JSON.stringify({
+      email: "alice@example.test", orgId: "org-alice-2", orgName: "Shared Org", usagePct: 45, onlyOldWindow: false, omitOrgId: true,
+    }));
+    const fourth = await manager.refreshAll();
+    assert.equal(readAuthCount(), 4);
+    assert.equal(fourth[0]?.subscriptionIdentity, undefined, "missing orgId clears prior canonical identity");
+    assert.equal(fourth[0]?.buckets.find((b) => b.id === "five_hour")?.usedPercent, 45);
+    assert.equal(fourth[0]?.buckets.find((b) => b.id === "seven_day_opus"), undefined);
     manager.shutdown();
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -1362,4 +1364,229 @@ test("queued Antigravity source waiting behind saturated lane workers still prob
   assert.deepEqual(probedAgyCommands, ["/opt/agy-queued-b"], "queued Antigravity must probe replacement target B");
   assert.equal(inv.find((s) => s.provider === "antigravity")?.buckets[0]?.usedPercent, 64);
   manager.shutdown();
+});
+
+test("replaced Claude executable during status authorization settles grant and receives neither auth status nor get_usage (#5346)", { skip: process.platform === "win32" }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), "wollipog-claude-auth-wait-replace-"));
+  const fakeClaude = join(dir, "fake-claude.cjs");
+  const markerPath = join(dir, "invocations.log");
+  writeFileSync(fakeClaude, `#!${process.execPath}
+const fs = require("node:fs");
+fs.appendFileSync(${JSON.stringify(markerPath)}, "v1\\n");
+process.exit(0);
+`);
+  chmodSync(fakeClaude, 0o755);
+  const originalIdentity = executableTargetIdentity(fakeClaude);
+  assert.ok(originalIdentity);
+
+  try {
+    let releaseAuth!: () => void;
+    let authStarted = false;
+    let settledCount = 0;
+    let targetChangedCount = 0;
+
+    const manager = new SubscriptionUsageManager({
+      runnerId: "runner-1",
+      agents: () => [claudeAgent({
+        command: fakeClaude,
+        installation: { id: "inst-claude", path: fakeClaude, via: "path", targetIdentity: originalIdentity },
+      })],
+      providerAccounts: () => [{ id: "personal", provider: "claude", label: "Personal", authStatus: "authenticated" }],
+      resolveEnv: () => ({ PATH: process.env.PATH ?? "", CLAUDE_CONFIG_DIR: dir }),
+      authorizeProbe: async () => {
+        authStarted = true;
+        await new Promise<void>((resolve) => { releaseAuth = resolve; });
+        return {
+          cwd: dir,
+          settle: async () => { settledCount += 1; },
+        };
+      },
+      resolveSubscriptionIdentity: readSubscriptionIdentity,
+      onTargetChanged: () => { targetChangedCount += 1; },
+      publish: () => {},
+      now: () => NOW,
+    });
+    manager.syncSources();
+
+    const pending = manager.refreshAll();
+    while (!authStarted) await new Promise((resolve) => setImmediate(resolve));
+
+    // Replace the Claude binary while identity authorization is waiting!
+    writeFileSync(fakeClaude, `#!${process.execPath}
+const fs = require("node:fs");
+fs.appendFileSync(${JSON.stringify(markerPath)}, "v2-replaced\\n");
+process.exit(0);
+`);
+    chmodSync(fakeClaude, 0o755);
+
+    releaseAuth();
+    const inv = await pending;
+    assert.equal(targetChangedCount, 1, "rediscovery must be requested after post-authorization recheck");
+    assert.equal(settledCount, 1, "authorization grant must be settled with zero spawned children");
+    assert.equal(inv[0]?.state, "unavailable");
+    assert.equal(
+      (() => { try { return readFileSync(markerPath, "utf8"); } catch { return ""; } })(),
+      "",
+      "replaced binary must receive neither auth status nor get_usage",
+    );
+    manager.shutdown();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("default HOME Codex source and explicit HOME/.codex source serialize on one lane (#5346)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "wollipog-default-dotcodex-"));
+  const userHome = join(dir, "alice");
+  const explicitCodexHome = join(userHome, ".codex");
+  mkdirSync(explicitCodexHome, { recursive: true });
+  try {
+    let active = 0;
+    let maxActive = 0;
+    const manager = new SubscriptionUsageManager({
+      runnerId: "runner-1",
+      runnerEnvironment: { PATH: process.env.PATH ?? "" },
+      agents: () => [codexAgent()],
+      providerAccounts: () => [
+        { id: "default-home", provider: "codex", label: "Default HOME", authStatus: "authenticated" },
+        { id: "explicit-dotcodex", provider: "codex", label: "Explicit .codex", authStatus: "authenticated" },
+      ],
+      resolveEnv: (_agentId, _driver, _context, accountId): Record<string, string> =>
+        accountId === "explicit-dotcodex" ? { CODEX_HOME: explicitCodexHome } : { HOME: userHome },
+      authorizeProbe: () => ({ cwd: dir }),
+      publish: () => {},
+      now: () => NOW,
+      probeCodex: async () => {
+        active += 1;
+        maxActive = Math.max(maxActive, active);
+        await new Promise((resolve) => setTimeout(resolve, 35));
+        active -= 1;
+        return {
+          state: "available",
+          plan: "pro",
+          rateLimits: { rateLimits: { limitId: "codex", primary: { usedPercent: 19, windowDurationMins: 300 } } },
+        };
+      },
+    });
+    manager.syncSources();
+    await manager.refreshAll();
+    assert.equal(maxActive, 1, "default HOME and explicit HOME/.codex must serialize on the same lane");
+    manager.shutdown();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("targeted refresh waiting behind a shared lane retries if its source generation changes and respects remaining Codex budget (#5346)", async () => {
+  let clock = NOW;
+  let releaseFirst!: () => void;
+  const firstGate = new Promise<void>((resolve) => { releaseFirst = resolve; });
+  let accountTwoLabel = "Account Two Old";
+  let observedSecondTimeout = 0;
+  let secondProbes = 0;
+
+  const manager = new SubscriptionUsageManager({
+    runnerId: "runner-1",
+    agents: () => [codexAgent()],
+    providerAccounts: () => [
+      { id: "acct-1", provider: "codex", label: "Account One", authStatus: "authenticated" },
+      { id: "acct-2", provider: "codex", label: accountTwoLabel, authStatus: "authenticated" },
+    ],
+    resolveEnv: () => ({ CODEX_HOME: "/tmp/shared-targeted-lane" }),
+    authorizeProbe: () => ({ cwd: process.cwd() }),
+    publish: () => {},
+    now: () => clock,
+    probeCodex: async (_agent, _env, timeoutMs) => {
+      if (secondProbes === 0 && observedSecondTimeout === 0 && !firstReleased) {
+        await firstGate;
+        return {
+          state: "available",
+          plan: "pro",
+          rateLimits: { rateLimits: { limitId: "codex", primary: { usedPercent: 10, windowDurationMins: 300 } } },
+        };
+      }
+      secondProbes += 1;
+      observedSecondTimeout = timeoutMs ?? 0;
+      return {
+        state: "available",
+        plan: "pro",
+        rateLimits: { rateLimits: { limitId: "codex", primary: { usedPercent: 52, windowDurationMins: 300 } } },
+      };
+    },
+  });
+  let firstReleased = false;
+  manager.syncSources();
+
+  const firstRefresh = manager.refreshAccount("acct-1");
+  await new Promise((resolve) => setTimeout(resolve, 25));
+
+  // Enqueue targeted refresh for acct-2 on the SAME shared HOME lane.
+  const secondRefresh = manager.refreshAccount("acct-2");
+  await new Promise((resolve) => setTimeout(resolve, 65));
+
+  // Bump acct-2's source generation via syncSources (account switch) while acct-2 is still queued!
+  accountTwoLabel = "Account Two New";
+  (manager as any).bumpSourceGeneration(subscriptionUsageSourceId("runner-1", "codex-app", "codex", { kind: "native" }, "acct-2"));
+
+  firstReleased = true;
+  releaseFirst();
+  const [, secondInv] = await Promise.all([firstRefresh, secondRefresh]);
+  assert.equal(secondProbes, 1, "queued targeted refresh must retry the new source generation instead of returning stale reset state");
+  assert.equal(secondInv.find((s) => s.providerAccountId === "acct-2")?.buckets[0]?.usedPercent, 52);
+  assert.ok(
+    observedSecondTimeout > 0 && observedSecondTimeout < SUBSCRIPTION_USAGE_PROBE_TIMEOUT_MS,
+    `targeted probe timeout (${observedSecondTimeout}ms) must deduct lane-wait time from ${SUBSCRIPTION_USAGE_PROBE_TIMEOUT_MS}ms`,
+  );
+  manager.shutdown();
+});
+
+test("inherited CODEX_HOME identity is used instead of default ~/.codex when resolving Codex subscription identity (#5346)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "wollipog-inherited-id-"));
+  const defaultHome = join(dir, "default-user");
+  const inheritedCodex = join(dir, "inherited-codex");
+  mkdirSync(join(defaultHome, ".codex"), { recursive: true });
+  mkdirSync(inheritedCodex, { recursive: true });
+  const makeJwt = (user: string, acct: string) => {
+    const h = Buffer.from(JSON.stringify({ alg: "none" })).toString("base64url");
+    const p = Buffer.from(JSON.stringify({
+      sub: user,
+      "https://api.openai.com/auth": { chatgpt_user_id: user, chatgpt_account_id: acct },
+    })).toString("base64url");
+    return `${h}.${p}.sig`;
+  };
+  writeFileSync(join(defaultHome, ".codex", "auth.json"), JSON.stringify({
+    auth_mode: "chatgpt",
+    tokens: { id_token: makeJwt("user-default", "acct-default") },
+  }));
+  writeFileSync(join(inheritedCodex, "auth.json"), JSON.stringify({
+    auth_mode: "chatgpt",
+    tokens: { id_token: makeJwt("user-inherited", "acct-inherited") },
+  }));
+
+  try {
+    const expectedInheritedFp = subscriptionIdentityFingerprint(
+      JSON.stringify(["codex", "user-inherited", "acct-inherited"]),
+    )!;
+    const manager = new SubscriptionUsageManager({
+      runnerId: "runner-1",
+      runnerEnvironment: { PATH: process.env.PATH ?? "", HOME: defaultHome, CODEX_HOME: inheritedCodex },
+      agents: () => [codexAgent()],
+      resolveEnv: () => ({ HOME: defaultHome }),
+      authorizeProbe: () => ({ cwd: dir }),
+      resolveSubscriptionIdentity: readSubscriptionIdentity,
+      publish: () => {},
+      now: () => NOW,
+      probeCodex: async () => ({
+        state: "available",
+        plan: "pro",
+        rateLimits: { rateLimits: { limitId: "codex", primary: { usedPercent: 28, windowDurationMins: 300 } } },
+      }),
+    });
+    manager.syncSources();
+    const inv = await manager.refreshAll();
+    assert.equal(inv[0]?.subscriptionIdentity, expectedInheritedFp, "identity must come from inherited CODEX_HOME, never default ~/.codex");
+    manager.shutdown();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

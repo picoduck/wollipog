@@ -7553,23 +7553,31 @@ export class SessionManager {
       }
       if (context.kind === "native") {
         let activeHome: ReturnType<typeof providerHomeLeaseTarget> | undefined;
+        const activeEffectiveEnv = providerHomeLeaseEnv({ context: active.context, env: active.launchEnv }, this.runnerEnvironment);
         try {
           activeHome = providerHomeLeaseTarget({
             driver: expectedDriver,
             command: meta.command,
             context: active.context,
-            env: providerHomeLeaseEnv({ context: active.context, env: active.launchEnv }, this.runnerEnvironment),
+            env: activeEffectiveEnv,
           });
         } catch {
           continue;
         }
-        const canonicalize = (home: string | undefined) => {
-          if (!home) return undefined;
-          let resolved = resolve(home);
-          try { resolved = realpathSync(home); } catch { /* keep resolved */ }
+        const expectedEffectiveEnv = providerHomeLeaseEnv({ context, env }, this.runnerEnvironment);
+        const canonicalCredentialDir = (
+          target: ReturnType<typeof providerHomeLeaseTarget> | undefined,
+          effectiveEnv: Record<string, string>,
+        ) => {
+          if (!target) return undefined;
+          const rawDir = target.provider === "codex"
+            ? (effectiveEnv.CODEX_HOME?.trim() || join(target.home, ".codex"))
+            : (effectiveEnv.CLAUDE_CONFIG_DIR?.trim() || join(target.home, ".claude"));
+          let resolved = resolve(rawDir);
+          try { resolved = realpathSync(rawDir); } catch { /* keep resolved */ }
           return process.platform === "win32" ? resolved.toLowerCase() : resolved;
         };
-        if (canonicalize(expectedHome?.home) !== canonicalize(activeHome?.home) ||
+        if (canonicalCredentialDir(expectedHome, expectedEffectiveEnv) !== canonicalCredentialDir(activeHome, activeEffectiveEnv) ||
             expectedHome?.provider !== activeHome?.provider) {
           continue;
         }
@@ -12391,7 +12399,10 @@ export class SessionManager {
         !meta.review &&
         (meta.executionTarget?.adapter ?? "host") === "host" &&
         Boolean(this.resolveLaunchSubscriptionIdentity);
-      if (shouldBindCodexIdentity) {
+      const codexIdentityEnv = shouldBindCodexIdentity
+        ? providerHomeLeaseEnv({ context: entry.context, env: entry.launchEnv }, this.runnerEnvironment)
+        : undefined;
+      if (shouldBindCodexIdentity && codexIdentityEnv) {
         codexIdentityBefore = await this.resolveLaunchSubscriptionIdentity!(
           {
             id: meta.agentId!,
@@ -12401,11 +12412,11 @@ export class SessionManager {
             context: meta.context,
           },
           "codex",
-          entry.launchEnv,
+          codexIdentityEnv,
         ).catch(() => undefined);
       }
       await client.initialize();
-      if (shouldBindCodexIdentity && codexIdentityBefore) {
+      if (shouldBindCodexIdentity && codexIdentityBefore && codexIdentityEnv) {
         const codexIdentityAfter = await this.resolveLaunchSubscriptionIdentity!(
           {
             id: meta.agentId!,
@@ -12415,10 +12426,10 @@ export class SessionManager {
             context: meta.context,
           },
           "codex",
-          entry.launchEnv,
+          codexIdentityEnv,
         ).catch(() => undefined);
-        // Bind the live process only when auth.json held the exact same canonical identity both
-        // immediately before and immediately after app-server initialization.
+        // Bind the live process only when effective auth.json held the exact same canonical identity
+        // both immediately before and immediately after app-server initialization.
         if (codexIdentityAfter === codexIdentityBefore) {
           entry.launchSubscriptionIdentity = codexIdentityBefore;
         }
