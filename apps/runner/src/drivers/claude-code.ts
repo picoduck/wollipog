@@ -62,7 +62,6 @@ import type {
   DriverBackgroundWorkEndResult,
   DriverCallbacks,
   DriverCommandInput,
-  DriverLiveSubscriptionUsage,
   DriverOptions,
   DriverSteerInput,
   DriverSteerResult,
@@ -778,45 +777,6 @@ export class ClaudeCodeDriver implements Driver {
   /** A retiring process takes no further prompt: the next one waits for it, then spawns (#3542). */
   providerProcessLive(): boolean {
     return !this.disposed && this.child != null && this.retiringPersistentTransport == null;
-  }
-
-  /** Read-only `get_usage` control query over an idle persistent Claude process. Returns null
-   * whenever the process is busy, retiring, non-persistent, or declines so callers fall back
-   * cleanly to a standalone locked-down probe without affecting the live session. */
-  async readSubscriptionUsage(timeoutMs: number): Promise<DriverLiveSubscriptionUsage | null> {
-    const child = this.child;
-    if (
-      this.disposed ||
-      !this.persistentTransport ||
-      !child ||
-      this.retiringPersistentTransport != null ||
-      this.activePersistentTurn != null ||
-      child.killed ||
-      child.exitCode !== null
-    ) {
-      return null;
-    }
-    try {
-      const requestId = `wollipog-live-usage-${randomUUID()}`;
-      const response = await this.sendControlRequest(
-        child,
-        requestId,
-        { subtype: "get_usage", skip_behaviors: true },
-        Math.max(1, timeoutMs),
-      );
-      if (
-        this.disposed ||
-        this.child !== child ||
-        response?.type !== "control_response" ||
-        response.response?.request_id !== requestId ||
-        response.response?.subtype !== "success"
-      ) {
-        return null;
-      }
-      return { provider: "claude", reply: response.response.response ?? {} };
-    } catch {
-      return null;
-    }
   }
 
   agentTurnId(): string | null {
@@ -1786,9 +1746,7 @@ export class ClaudeCodeDriver implements Driver {
       );
       this.beginUsageProcess();
       this.intentionalPersistentStop = false;
-      const nextGeneration = ++this.persistentGeneration;
-      this.attachPersistentTransport(child, nextGeneration);
-      this.cb.onPersistentTransportChanged?.(nextGeneration);
+      this.attachPersistentTransport(child, ++this.persistentGeneration);
     }
 
     const child = this.child;
@@ -1838,10 +1796,7 @@ export class ClaudeCodeDriver implements Driver {
     child.on("error", (err: Error) => {
       if (generation !== this.persistentGeneration) return;
       this.cb.onStderr(`persistent claude spawn error: ${err.message}`);
-      if (this.child === child) {
-        this.child = null;
-        this.cb.onPersistentTransportChanged?.(null);
-      }
+      if (this.child === child) this.child = null;
       const turn = this.activePersistentTurn;
       if (turn && !turn.settled) this.handlePersistentFailure(`persistent claude spawn error: ${err.message}`, turn);
     });
@@ -1849,10 +1804,7 @@ export class ClaudeCodeDriver implements Driver {
       if (generation !== this.persistentGeneration) return;
       // Mirror the one-shot ordering: a trailing, unterminated control_request belongs to a
       // process that is already dead and must not mint an approval card nobody can answer.
-      if (this.child === child) {
-        this.child = null;
-        this.cb.onPersistentTransportChanged?.(null);
-      }
+      if (this.child === child) this.child = null;
       this.pendingApprovals.clear();
       const trailing = this.persistentBuffer?.takeTrailing() ?? "";
       if (trailing.trim()) this.processPersistentLine(trailing, true);
@@ -2780,7 +2732,6 @@ export class ClaudeCodeDriver implements Driver {
     this.settleAllClaudeSteers("Claude steering transport closed before acknowledgement");
     this.unacknowledgedSteerMessages.clear();
     this.persistentGeneration += 1;
-    this.cb.onPersistentTransportChanged?.(null);
     if (cancelActive && this.activePersistentTurn && !this.activePersistentTurn.settled) {
       const turn = this.activePersistentTurn;
       this.settlePersistentTurn(turn, "cancelled");

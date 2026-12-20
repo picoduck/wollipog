@@ -163,23 +163,17 @@ export interface DriverSubscriptionUsageUpdate {
   payload?: unknown;
 }
 
-/** Read-only subscription usage reading answered directly over an already-running session
- * driver's live transport, avoiding a redundant cold subprocess spawn when eligible. */
-export type DriverLiveSubscriptionUsage =
-  | {
-      provider: "codex";
-      state: "available" | "unavailable" | "unauthenticated" | "not_applicable";
-      detail?: string;
-      plan?: string;
-      accountLabel?: string;
-      rateLimits?: unknown;
-      subscriptionIdentity?: string;
-    }
-  | {
-      provider: "claude";
-      reply: unknown;
-      subscriptionIdentity?: string;
-    };
+/** Read-only subscription usage reading answered directly over an already-running Codex
+ * app-server driver's live transport, avoiding a redundant cold subprocess spawn when eligible. */
+export interface DriverLiveSubscriptionUsage {
+  provider: "codex";
+  state: "available" | "unavailable" | "unauthenticated" | "not_applicable";
+  detail?: string;
+  plan?: string;
+  accountLabel?: string;
+  rateLimits?: unknown;
+  subscriptionIdentity?: string;
+}
 
 export interface DriverCallbacks {
   /** Negotiated control-plane capability; absence retains legacy request replacement. */
@@ -199,9 +193,6 @@ export interface DriverCallbacks {
   onProviderInitiatedTurn?: (state: "started" | "settled", turnId: string) => void;
   /** Live observation only, without a durable job, stop authority or delivery promise. */
   onProviderActivity?: (running: boolean) => void;
-  /** Persistent Claude transport lifecycle signal so SessionManager can bind live usage queries
-   * strictly to the exact spawned process generation (and clear on process exit/replacement). */
-  onPersistentTransportChanged?: (generation: number | null) => void;
   /** The provider proved that its resumable conversation coordinate exists. Drivers must not
    * emit this for a locally minted id until provider initialization confirms it. */
   onSessionEstablished?: (providerSessionId: string) => void;

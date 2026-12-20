@@ -363,6 +363,7 @@ import {
   readSubscriptionIdentity,
   shouldPublishSubscriptionUsageInventory,
   subscriptionIdentityFingerprint,
+  subscriptionUsageSourceId,
   SubscriptionUsageManager,
   type SubscriptionUsageManagerOptions,
 } from "./subscription-usage.js";
@@ -1685,6 +1686,12 @@ sessions.setLaunchSubscriptionIdentityResolver(async (agent, provider, env) => {
     source: "discovered",
     available: true,
   };
+  const safeSourceId = subscriptionUsageSourceId(
+    config.runnerId,
+    agent.id,
+    provider,
+    agent.context ?? { kind: "native" },
+  );
   let authorization: Awaited<ReturnType<typeof sessions.prepareSubscriptionUsageProbe>> | undefined;
   const children: AgentProcess[] = [];
   try {
@@ -1693,11 +1700,7 @@ sessions.setLaunchSubscriptionIdentityResolver(async (agent, provider, env) => {
       provider,
       env,
       authorize: async () => {
-        authorization = await sessions.prepareSubscriptionUsageProbe(
-          fullAgent,
-          env,
-          `live-session-identity:${agent.id}`,
-        );
+        authorization = await sessions.prepareSubscriptionUsageProbe(fullAgent, env, safeSourceId);
         return authorization;
       },
       processes: {

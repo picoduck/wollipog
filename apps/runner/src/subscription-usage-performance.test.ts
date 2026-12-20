@@ -20,13 +20,15 @@ import {
   probeAntigravitySubscriptionUsage,
 } from "./antigravity-subscription-usage.js";
 import type { AgentProcess, SpawnAgentOptions } from "./spawn.js";
-import { CLAUDE_PERSISTENT_FLAG, ClaudeCodeDriver } from "./drivers/claude-code.js";
 import { CodexAppServerDriver } from "./drivers/codex-app-server.js";
+import { executableTargetIdentity } from "./discovery/resolve.js";
 import { JsonRpcPeer } from "./jsonrpc.js";
 import { SessionManager } from "./session-manager.js";
 import { SessionStore } from "./session-store.js";
 import {
+  MAX_CONCURRENT_SUBSCRIPTION_PROBES,
   SUBSCRIPTION_USAGE_LIVE_READ_TIMEOUT_MS,
+  SUBSCRIPTION_USAGE_PROBE_TIMEOUT_MS,
   SUBSCRIPTION_USAGE_REFRESH_DEDUPE_MS,
   SubscriptionUsageManager,
   readSubscriptionIdentity,
@@ -327,7 +329,6 @@ process.stdin.on("end", () => process.exit(0));
   try {
     let clock = NOW;
     const readAuthCount = () => Number(readFileSync(counterPath, "utf8"));
-    let liveReads = 0;
     const manager = new SubscriptionUsageManager({
       runnerId: "runner-1",
       agents: () => [claudeAgent({ command: fakeClaude })],
@@ -335,18 +336,6 @@ process.stdin.on("end", () => process.exit(0));
       resolveEnv: () => ({ PATH: process.env.PATH ?? "", CLAUDE_CONFIG_DIR: dir }),
       authorizeProbe: () => ({ cwd: dir }),
       resolveSubscriptionIdentity: readSubscriptionIdentity,
-      readLiveUsage: async () => {
-        liveReads += 1;
-        return {
-          provider: "claude",
-          subscriptionIdentity: subscriptionIdentityFingerprint(JSON.stringify(["claude", "alice@example.test", "org-alice-1"])),
-          reply: {
-            subscription_type: "max",
-            rate_limits_available: true,
-            rate_limits: { five_hour: { utilization: 99, resets_at: new Date(NOW + 3600_000).toISOString() } },
-          },
-        };
-      },
       publish: () => {},
       now: () => clock,
     });
@@ -368,26 +357,30 @@ process.stdin.on("end", () => process.exit(0));
     assert.equal(first[0]?.buckets.find((b) => b.id === "seven_day_opus")?.usedPercent, 77);
 
     // Run 2 (same email + same org name, ONLY orgId switches): canonical orgId verification catches
-    // the switch, rejects the stale live driver bound to org-alice-1, and clears old-only windows!
+    // the switch and clears old-only windows before merging the new org's readings!
     clock += SUBSCRIPTION_USAGE_REFRESH_DEDUPE_MS + 1_000;
     writeFileSync(statePath, JSON.stringify({
       email: "alice@example.test", orgId: "org-alice-2", orgName: "Shared Org", usagePct: 14, onlyOldWindow: false,
     }));
     const second = await manager.refreshAll();
+    const secondIdentity = second[0]?.subscriptionIdentity;
     assert.equal(readAuthCount(), 2, "canonical claude auth status runs on every refresh");
-    assert.ok(second[0]?.subscriptionIdentity && second[0].subscriptionIdentity !== firstIdentity);
-    assert.equal(second[0]?.buckets.find((b) => b.id === "five_hour")?.usedPercent, 14, "stale live reading (99%) must be rejected");
+    assert.ok(secondIdentity && secondIdentity !== firstIdentity);
+    assert.equal(second[0]?.buckets.find((b) => b.id === "five_hour")?.usedPercent, 14);
     assert.equal(second[0]?.buckets.find((b) => b.id === "seven_day_opus"), undefined, "old org windows cleared before applying new org usage");
 
-    // Run 3 (auth status transiently fails): live reuse must NOT be accepted without fresh verification.
+    // Run 3 (auth status transiently fails while org switches): unverified cold reading MUST NOT
+    // merge into the prior organization's snapshot or alter its fingerprint/windows (R2-F2)!
     clock += SUBSCRIPTION_USAGE_REFRESH_DEDUPE_MS + 1_000;
     writeFileSync(statePath, JSON.stringify({
-      email: "alice@example.test", orgId: "org-alice-1", orgName: "Shared Org", usagePct: 33, onlyOldWindow: false, failAuthStatus: true,
+      email: "alice@example.test", orgId: "org-alice-1", orgName: "Shared Org", usagePct: 88, onlyOldWindow: true, failAuthStatus: true,
     }));
     const third = await manager.refreshAll();
     assert.equal(readAuthCount(), 3);
-    assert.equal(third[0]?.buckets.find((b) => b.id === "five_hour")?.usedPercent, 33, "failed auth status falls back to cold probe instead of stale live reading");
-    assert.ok(liveReads >= 1);
+    assert.equal(third[0]?.subscriptionIdentity, secondIdentity, "failed auth status retains previous verified identity");
+    assert.equal(third[0]?.buckets.find((b) => b.id === "five_hour")?.usedPercent, 14, "unverified reading must never overwrite prior org snapshot");
+    assert.equal(third[0]?.buckets.find((b) => b.id === "seven_day_opus"), undefined, "unverified reading must never merge foreign windows into prior org");
+    assert.match(third[0]?.detail ?? "", /latest Claude refresh failed/i);
     manager.shutdown();
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -520,50 +513,34 @@ test("Antigravity uses direct `agy usage` on >= 1.5.22, overlaps parallelCredits
   assert.equal(creditsKilled, 1, "in-flight /credits child is killed immediately when /usage reports unauthenticated");
 });
 
-test("SubscriptionUsageManager reuses live session usage readers and falls back cleanly on null or error (#5346)", async () => {
+test("SubscriptionUsageManager reuses live Codex session usage readers and falls back cleanly on null or error (#5346)", async () => {
   let clock = NOW;
   let coldCodexCalls = 0;
-  let coldClaudeCalls = 0;
   const manager = new SubscriptionUsageManager({
     runnerId: "runner-1",
-    agents: () => [codexAgent(), claudeAgent()],
+    agents: () => [codexAgent()],
     providerAccounts: () => [
       { id: "codex-1", provider: "codex", label: "Codex 1", authStatus: "authenticated" },
-      { id: "claude-1", provider: "claude", label: "Claude 1", authStatus: "authenticated" },
     ],
-    resolveEnv: (_agentId, driver, _context, accountId): Record<string, string> =>
-      driver === "codex-app-server"
-        ? { CODEX_HOME: `/tmp/live-${accountId}` }
-        : { CLAUDE_CONFIG_DIR: `/tmp/live-${accountId}` },
+    resolveEnv: (_agentId, _driver, _context, accountId): Record<string, string> =>
+      ({ CODEX_HOME: `/tmp/live-${accountId}` }),
     authorizeProbe: () => ({ cwd: process.cwd() }),
     publish: () => {},
     now: () => clock,
-    readLiveUsage: async (source) => {
-      if (source.provider === "codex") {
-        return {
-          provider: "codex",
-          state: "available",
-          plan: "pro",
-          rateLimits: { rateLimits: { limitId: "codex", primary: { usedPercent: 14, windowDurationMins: 300 } } },
-        };
-      }
-      return {
-        provider: "claude",
-        reply: {
-          subscription_type: "max",
-          rate_limits_available: true,
-          rate_limits: { five_hour: { utilization: 19, resets_at: new Date(clock + 3_600_000).toISOString() } },
-        },
-      };
-    },
+    readLiveUsage: async () => ({
+      provider: "codex",
+      state: "available",
+      plan: "pro",
+      rateLimits: { rateLimits: { limitId: "codex", primary: { usedPercent: 14, windowDurationMins: 300 } } },
+    }),
   });
 
   manager.syncSources();
   const liveInventory = await manager.refreshAll();
   assert.equal(liveInventory.find((s) => s.provider === "codex")?.buckets[0]?.usedPercent, 14);
-  assert.equal(liveInventory.find((s) => s.provider === "claude")?.buckets[0]?.usedPercent, 19);
 
-  // Verify fallback when readLiveUsage declines or throws (using a separate manager with cold mocks).
+  // Verify fallback when readLiveUsage throws and cold probe receives remaining bounded timeout.
+  let observedColdTimeout = 0;
   const fallbackManager = new SubscriptionUsageManager({
     runnerId: "runner-1",
     agents: () => [codexAgent()],
@@ -573,10 +550,12 @@ test("SubscriptionUsageManager reuses live session usage readers and falls back 
     publish: () => {},
     now: () => clock,
     readLiveUsage: async () => {
+      await new Promise((resolve) => setTimeout(resolve, 60));
       throw new Error("live channel unavailable");
     },
-    probeCodex: async () => {
+    probeCodex: async (_agent, _env, timeoutMs) => {
       coldCodexCalls += 1;
+      observedColdTimeout = timeoutMs ?? 0;
       return {
         state: "available",
         plan: "pro",
@@ -588,12 +567,16 @@ test("SubscriptionUsageManager reuses live session usage readers and falls back 
   const fallbackInv = await fallbackManager.refreshAll();
   assert.equal(coldCodexCalls, 1);
   assert.equal(fallbackInv[0]?.buckets[0]?.usedPercent, 55);
-  assert.equal(coldClaudeCalls, 0);
+  assert.ok(
+    observedColdTimeout > 0 && observedColdTimeout < SUBSCRIPTION_USAGE_PROBE_TIMEOUT_MS,
+    `cold fallback timeout (${observedColdTimeout}ms) must deduct live wait time from ${SUBSCRIPTION_USAGE_PROBE_TIMEOUT_MS}ms`,
+  );
   manager.shutdown();
   fallbackManager.shutdown();
 
-  // Verify sourceId helper still deterministic for coverage sanity.
-  assert.ok(subscriptionUsageSourceId("runner-1", "claude-native", "claude", { kind: "native" }, "claude-1"));
+  // Verify sourceId helper stays Windows-safe (no colons).
+  const safeId = subscriptionUsageSourceId("runner-1", "codex-app", "codex", { kind: "native" }, "codex-1");
+  assert.ok(safeId && !safeId.includes(":"));
 });
 
 function fakeChild(): AgentProcess & { stdin: PassThrough; stdout: PassThrough; stderr: PassThrough; exitCode: number | null; killed: boolean } {
@@ -679,78 +662,7 @@ test("CodexAppServerDriver.readSubscriptionUsage queries existing peer and retur
   assert.equal(await driver.readSubscriptionUsage(500), null);
 });
 
-test("ClaudeCodeDriver.readSubscriptionUsage queries idle persistent transport and skips active turns (#5346)", async () => {
-  const child = fakeChild();
-  const seenRequests: any[] = [];
-  let replySubtype: "success" | "error" = "success";
-  let buf = "";
-  child.stdin.setEncoding("utf8");
-  child.stdin.on("data", (chunk: string) => {
-    buf += chunk;
-    for (let i = buf.indexOf("\n"); i >= 0; i = buf.indexOf("\n")) {
-      const line = buf.slice(0, i).trim();
-      buf = buf.slice(i + 1);
-      if (!line) continue;
-      const msg = JSON.parse(line);
-      if (msg.type === "control_request") {
-        seenRequests.push(msg.request);
-        child.stdout.write(JSON.stringify({
-          type: "control_response",
-          response: replySubtype === "success"
-            ? {
-                subtype: "success",
-                request_id: msg.request_id,
-                response: {
-                  subscription_type: "max",
-                  rate_limits_available: true,
-                  rate_limits: { five_hour: { utilization: 27 } },
-                },
-              }
-            : { subtype: "error", request_id: msg.request_id, error: "unsupported" },
-        }) + "\n");
-      }
-    }
-  });
-
-  const driver = new ClaudeCodeDriver(
-    {
-      command: "claude",
-      args: [],
-      cwd: "/tmp/work",
-      env: { [CLAUDE_PERSISTENT_FLAG]: "1" },
-      config: { permissionMode: "acceptEdits" } as any,
-      context: { kind: "native" },
-      agentVersion: "2.1.346",
-    },
-    { onEvent: () => {}, onStderr: () => {}, onExit: () => {} },
-    {
-      spawn: () => child,
-      kill: () => {},
-      setTimer: (fn: () => void, ms: number) => setTimeout(fn, ms),
-      clearTimer: (t: ReturnType<typeof setTimeout>) => clearTimeout(t),
-    } as any,
-  );
-
-  // Start and complete one turn so the persistent child is live and idle.
-  const promptPromise = driver.prompt("hi");
-  await new Promise<void>((resolve) => setImmediate(resolve));
-  // While turn is active, readSubscriptionUsage must decline immediately without writing.
-  assert.equal(await driver.readSubscriptionUsage(500), null);
-  assert.equal(seenRequests.length, 0);
-
-  child.stdout.write(JSON.stringify({ type: "result", subtype: "success", session_id: "sess-1", usage: {} }) + "\n");
-  assert.equal(await promptPromise, "end_turn");
-
-  const live = await driver.readSubscriptionUsage(1_000);
-  assert.equal(live?.provider, "claude");
-  assert.deepEqual(seenRequests, [{ subtype: "get_usage", skip_behaviors: true }]);
-
-  replySubtype = "error";
-  assert.equal(await driver.readSubscriptionUsage(1_000), null);
-  driver.dispose();
-});
-
-test("SessionManager.readLiveSubscriptionUsage enforces account, HOME, profile, env, review, and busy-turn isolation (#5346)", async () => {
+test("SessionManager.readLiveSubscriptionUsage enforces Codex account, HOME, profile, identity, execution-target, env, and review isolation (#5346)", async () => {
   const root = mkdtempSync(join(tmpdir(), "wollipog-live-usage-isolation-"));
   const dataDir = join(root, "data");
   const store = new SessionStore(join(dataDir, "sessions"));
@@ -767,9 +679,9 @@ test("SessionManager.readLiveSubscriptionUsage enforces account, HOME, profile, 
   const homeA = join(root, "home-a");
   const homeB = join(root, "home-b");
   const accountA: ProviderAccountDefinition = {
-    id: "claude-a",
-    label: "Claude A",
-    provider: "claude",
+    id: "codex-a",
+    label: "Codex A",
+    provider: "codex",
     authStatus: "authenticated",
     profile: { id: "profile-a", access: "granted" },
   };
@@ -794,9 +706,9 @@ test("SessionManager.readLiveSubscriptionUsage enforces account, HOME, profile, 
       sessionId,
       workspaceId: "ws",
       workspacePath: "/repo",
-      agentId: "claude-native",
-      driver: "claude-code",
-      command: "claude",
+      agentId: "codex-app",
+      driver: "codex-app-server",
+      command: "codex",
       args: [],
       useWorktree: false,
       context: { kind: "native" },
@@ -821,12 +733,10 @@ test("SessionManager.readLiveSubscriptionUsage enforces account, HOME, profile, 
         readSubscriptionUsage: async () => {
           calls.push(sessionId);
           return {
-            provider: "claude",
-            reply: {
-              subscription_type: "max",
-              rate_limits_available: true,
-              rate_limits: { five_hour: { utilization: opts.replyPct } },
-            },
+            provider: "codex",
+            state: "available",
+            plan: "pro",
+            rateLimits: { rateLimits: { limitId: "codex", primary: { usedPercent: opts.replyPct, windowDurationMins: 300 } } },
           };
         },
       },
@@ -835,39 +745,39 @@ test("SessionManager.readLiveSubscriptionUsage enforces account, HOME, profile, 
 
   try {
     // Disqualified candidates: review session, cloud/container execution targets, wrong HOME,
-    // wrong profile, wrong subscription identity, workspace API key override, busy Claude turn.
-    register("s_review", { review: true, running: false, providerAccountId: "claude-a", providerProfileId: "profile-a", launchSubscriptionIdentity: "fp-a", launchEnv: { CLAUDE_CONFIG_DIR: homeA }, replyPct: 91 });
-    register("s_cloud", { executionTarget: { adapter: "cloud", id: "cloud-1", label: "Cloud" }, running: false, providerAccountId: "claude-a", providerProfileId: "profile-a", launchSubscriptionIdentity: "fp-a", launchEnv: { CLAUDE_CONFIG_DIR: homeA }, replyPct: 96 });
-    register("s_container", { executionTarget: { adapter: "container", id: "ctr-1", label: "Container" }, running: false, providerAccountId: "claude-a", providerProfileId: "profile-a", launchSubscriptionIdentity: "fp-a", launchEnv: { CLAUDE_CONFIG_DIR: homeA }, replyPct: 97 });
-    register("s_other_home", { running: false, providerAccountId: "claude-a", providerProfileId: "profile-a", launchSubscriptionIdentity: "fp-a", launchEnv: { CLAUDE_CONFIG_DIR: homeB }, replyPct: 92 });
-    register("s_old_profile", { running: false, providerAccountId: "claude-a", providerProfileId: "profile-old", launchSubscriptionIdentity: "fp-a", launchEnv: { CLAUDE_CONFIG_DIR: homeA }, replyPct: 93 });
-    register("s_old_identity", { running: false, providerAccountId: "claude-a", providerProfileId: "profile-a", launchSubscriptionIdentity: "fp-stale", launchEnv: { CLAUDE_CONFIG_DIR: homeA }, replyPct: 98 });
-    register("s_api_override", { running: false, providerAccountId: "claude-a", providerProfileId: "profile-a", launchSubscriptionIdentity: "fp-a", launchEnv: { CLAUDE_CONFIG_DIR: homeA, ANTHROPIC_API_KEY: "sk-override" }, replyPct: 94 });
-    register("s_busy", { running: true, providerAccountId: "claude-a", providerProfileId: "profile-a", launchSubscriptionIdentity: "fp-a", launchEnv: { CLAUDE_CONFIG_DIR: homeA }, replyPct: 95 });
+    // wrong profile, wrong subscription identity, workspace API key override.
+    register("s_review", { review: true, running: false, providerAccountId: "codex-a", providerProfileId: "profile-a", launchSubscriptionIdentity: "fp-a", launchEnv: { CODEX_HOME: homeA }, replyPct: 91 });
+    register("s_cloud", { executionTarget: { adapter: "cloud", id: "cloud-1", label: "Cloud" }, running: false, providerAccountId: "codex-a", providerProfileId: "profile-a", launchSubscriptionIdentity: "fp-a", launchEnv: { CODEX_HOME: homeA }, replyPct: 96 });
+    register("s_container", { executionTarget: { adapter: "container", id: "ctr-1", label: "Container" }, running: false, providerAccountId: "codex-a", providerProfileId: "profile-a", launchSubscriptionIdentity: "fp-a", launchEnv: { CODEX_HOME: homeA }, replyPct: 97 });
+    register("s_other_home", { running: false, providerAccountId: "codex-a", providerProfileId: "profile-a", launchSubscriptionIdentity: "fp-a", launchEnv: { CODEX_HOME: homeB }, replyPct: 92 });
+    register("s_old_profile", { running: false, providerAccountId: "codex-a", providerProfileId: "profile-old", launchSubscriptionIdentity: "fp-a", launchEnv: { CODEX_HOME: homeA }, replyPct: 93 });
+    register("s_old_identity", { running: false, providerAccountId: "codex-a", providerProfileId: "profile-a", launchSubscriptionIdentity: "fp-stale", launchEnv: { CODEX_HOME: homeA }, replyPct: 98 });
+    register("s_api_override", { running: false, providerAccountId: "codex-a", providerProfileId: "profile-a", launchSubscriptionIdentity: "fp-a", launchEnv: { CODEX_HOME: homeA, OPENAI_API_KEY: "sk-override" }, replyPct: 94 });
 
     // Only ineligible sessions present -> must return null without calling any of them.
     const none = await manager.readLiveSubscriptionUsage(
-      claudeAgent(),
-      "claude",
-      "claude-a",
-      { CLAUDE_CONFIG_DIR: homeA },
+      codexAgent(),
+      "codex",
+      "codex-a",
+      { CODEX_HOME: homeA },
       1_000,
       "fp-a",
     );
     assert.equal(none, null);
     assert.deepEqual(calls, []);
 
-    // Add an eligible idle host session matching account, HOME, profile, identity, and env -> selected cleanly.
-    register("s_good_idle", { running: false, providerAccountId: "claude-a", providerProfileId: "profile-a", launchSubscriptionIdentity: "fp-a", launchEnv: { CLAUDE_CONFIG_DIR: homeA }, replyPct: 24 });
+    // Add both a busy and an idle matching host session -> prefers the idle session first.
+    register("s_good_busy", { running: true, providerAccountId: "codex-a", providerProfileId: "profile-a", launchSubscriptionIdentity: "fp-a", launchEnv: { CODEX_HOME: homeA }, replyPct: 44 });
+    register("s_good_idle", { running: false, providerAccountId: "codex-a", providerProfileId: "profile-a", launchSubscriptionIdentity: "fp-a", launchEnv: { CODEX_HOME: homeA }, replyPct: 24 });
     const matched = await manager.readLiveSubscriptionUsage(
-      claudeAgent(),
-      "claude",
-      "claude-a",
-      { CLAUDE_CONFIG_DIR: homeA },
+      codexAgent(),
+      "codex",
+      "codex-a",
+      { CODEX_HOME: homeA },
       1_000,
       "fp-a",
     );
-    assert.equal(matched?.provider, "claude");
+    assert.equal(matched?.provider, "codex");
     assert.equal(matched?.subscriptionIdentity, "fp-a");
     assert.deepEqual(calls, ["s_good_idle"]);
   } finally {
@@ -1257,5 +1167,199 @@ test("parallel Antigravity credits stays disabled after a managed upgrade until 
     { command: "/opt/agy-v2", parallelCredits: false },
     { command: "/opt/agy-v2", parallelCredits: true },
   ]);
+  manager.shutdown();
+});
+
+test("replaced Claude executable triggers rediscovery and receives neither auth status nor get_usage (#5346)", { skip: process.platform === "win32" }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), "wollipog-claude-replaced-"));
+  const fakeClaude = join(dir, "fake-claude.cjs");
+  const markerPath = join(dir, "invocations.log");
+  writeFileSync(fakeClaude, `#!${process.execPath}
+const fs = require("node:fs");
+fs.appendFileSync(${JSON.stringify(markerPath)}, "v1:" + process.argv.slice(2).join(" ") + "\\n");
+if (process.argv[2] === "auth") {
+  process.stdout.write(JSON.stringify({ loggedIn: true, authMethod: "claude.ai", apiProvider: "firstParty", email: "a@example.test", orgId: "org-1" }) + "\\n");
+  process.exit(0);
+}
+process.stdin.on("data", (chunk) => {
+  for (const line of String(chunk).split("\\n").filter(Boolean)) {
+    const msg = JSON.parse(line);
+    if (msg.type === "control_request" && msg.request?.subtype === "get_usage") {
+      process.stdout.write(JSON.stringify({
+        type: "control_response",
+        response: { subtype: "success", request_id: msg.request_id, response: { subscription_type: "max", rate_limits_available: true, rate_limits: { five_hour: { utilization: 12 } } } },
+      }) + "\\n");
+    }
+  }
+});
+`);
+  chmodSync(fakeClaude, 0o755);
+  const originalIdentity = executableTargetIdentity(fakeClaude);
+  assert.ok(originalIdentity);
+
+  try {
+    let clock = NOW;
+    let targetChangedCount = 0;
+    const manager = new SubscriptionUsageManager({
+      runnerId: "runner-1",
+      agents: () => [claudeAgent({
+        command: fakeClaude,
+        installation: {
+          id: "inst-claude",
+          path: fakeClaude,
+          via: "path",
+          targetIdentity: originalIdentity,
+        },
+      })],
+      providerAccounts: () => [{ id: "personal", provider: "claude", label: "Personal", authStatus: "authenticated" }],
+      resolveEnv: () => ({ PATH: process.env.PATH ?? "", CLAUDE_CONFIG_DIR: dir }),
+      authorizeProbe: () => ({ cwd: dir }),
+      resolveSubscriptionIdentity: readSubscriptionIdentity,
+      onTargetChanged: () => { targetChangedCount += 1; },
+      publish: () => {},
+      now: () => clock,
+    });
+    manager.syncSources();
+
+    const first = await manager.refreshAll();
+    assert.equal(first[0]?.buckets[0]?.usedPercent, 12);
+
+    // Replace the executable at the exact same path with a different script.
+    writeFileSync(fakeClaude, `#!${process.execPath}
+const fs = require("node:fs");
+fs.appendFileSync(${JSON.stringify(markerPath)}, "v2:" + process.argv.slice(2).join(" ") + "\\n");
+process.exit(0);
+`);
+    chmodSync(fakeClaude, 0o755);
+
+    clock += SUBSCRIPTION_USAGE_REFRESH_DEDUPE_MS + 1_000;
+    const second = await manager.refreshAll();
+    assert.equal(targetChangedCount, 1, "rediscovery must be requested when executable identity changed");
+    assert.equal(second[0]?.state, "unavailable");
+    const log = readFileSync(markerPath, "utf8");
+    assert.ok(!log.includes("v2:"), `replacement executable must receive neither auth status nor get_usage, got:\n${log}`);
+    manager.shutdown();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("inherited runnerEnvironment CODEX_HOME and explicit CODEX_HOME serialize on one lane (#5346)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "wollipog-inherited-home-"));
+  const sharedHome = join(dir, "shared-codex");
+  mkdirSync(sharedHome);
+  try {
+    let active = 0;
+    let maxActive = 0;
+    const manager = new SubscriptionUsageManager({
+      runnerId: "runner-1",
+      runnerEnvironment: { ...process.env, CODEX_HOME: sharedHome },
+      agents: () => [codexAgent()],
+      providerAccounts: () => [
+        { id: "inherited", provider: "codex", label: "Inherited", authStatus: "authenticated" },
+        { id: "explicit", provider: "codex", label: "Explicit", authStatus: "authenticated" },
+      ],
+      resolveEnv: (_agentId, _driver, _context, accountId): Record<string, string> =>
+        accountId === "explicit" ? { CODEX_HOME: sharedHome } : {},
+      authorizeProbe: () => ({ cwd: dir }),
+      publish: () => {},
+      now: () => NOW,
+      probeCodex: async () => {
+        active += 1;
+        maxActive = Math.max(maxActive, active);
+        await new Promise((resolve) => setTimeout(resolve, 35));
+        active -= 1;
+        return {
+          state: "available",
+          plan: "pro",
+          rateLimits: { rateLimits: { limitId: "codex", primary: { usedPercent: 17, windowDurationMins: 300 } } },
+        };
+      },
+    });
+    manager.syncSources();
+    await manager.refreshAll();
+    assert.equal(maxActive, 1, "inherited and explicit CODEX_HOME pointing to the same directory must serialize");
+    manager.shutdown();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("queued Antigravity source waiting behind saturated lane workers still probes replacement target B (#5346)", async () => {
+  let releaseCodex!: () => void;
+  const codexGate = new Promise<void>((resolve) => { releaseCodex = resolve; });
+  let startedCodex = 0;
+  let currentAgyTarget = { command: "/opt/agy-queued-a", version: "1.6.1", managed: true };
+  const probedAgyCommands: string[] = [];
+
+  // Create MAX_CONCURRENT_SUBSCRIPTION_PROBES + 2 distinct Codex lanes plus Antigravity so
+  // even after Antigravity runs or waits behind a full worker pool, target transitions are never lost.
+  const accounts: ProviderAccountDefinition[] = Array.from(
+    { length: MAX_CONCURRENT_SUBSCRIPTION_PROBES + 2 },
+    (_, i) => ({ id: `codex-${i}`, provider: "codex", label: `Codex ${i}`, authStatus: "authenticated" }),
+  );
+  // Put all 18 Codex accounts in 17 distinct HOMEs + 1 shared multi-source lane so Antigravity
+  // (weight 3) queues behind higher-weight multi-source lanes (weight 4 each) while workers fill up!
+  const multiLaneAccounts: ProviderAccountDefinition[] = [];
+  for (let lane = 0; lane < MAX_CONCURRENT_SUBSCRIPTION_PROBES; lane++) {
+    for (let j = 0; j < 4; j++) {
+      multiLaneAccounts.push({
+        id: `lane-${lane}-acct-${j}`,
+        provider: "codex",
+        label: `Lane ${lane} Acct ${j}`,
+        authStatus: "authenticated",
+      });
+    }
+  }
+  assert.ok(accounts.length > 0);
+
+  const manager = new SubscriptionUsageManager({
+    runnerId: "runner-1",
+    agents: () => [
+      codexAgent(),
+      antigravityAgent({ command: currentAgyTarget.command, version: currentAgyTarget.version }),
+    ],
+    providerAccounts: () => multiLaneAccounts,
+    resolveEnv: (_agentId, _driver, _context, accountId) => {
+      const lane = accountId?.split("-")[1] ?? "0";
+      return { CODEX_HOME: `/tmp/saturated-lane-${lane}` };
+    },
+    authorizeProbe: () => ({ cwd: process.cwd() }),
+    antigravityLaunchTarget: () => currentAgyTarget,
+    acquireAntigravityLaunch: () => ({ ...currentAgyTarget, context: antigravityCredentialContext({}, { managed: true }), release: () => {} }),
+    publish: () => {},
+    now: () => NOW,
+    probeCodex: async () => {
+      startedCodex += 1;
+      await codexGate;
+      return {
+        state: "available",
+        plan: "pro",
+        rateLimits: { rateLimits: { limitId: "codex", primary: { usedPercent: 10, windowDurationMins: 300 } } },
+      };
+    },
+    probeAntigravity: async (opts) => {
+      probedAgyCommands.push(opts.command);
+      return {
+        state: "available",
+        buckets: [{ id: "gemini_5h", label: "Gemini 5h", usedPercent: opts.command === "/opt/agy-queued-b" ? 64 : 11 }],
+      };
+    },
+  });
+  manager.syncSources();
+
+  const refresh = manager.refreshAll();
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  assert.equal(startedCodex, MAX_CONCURRENT_SUBSCRIPTION_PROBES, "all 16 lane workers are occupied by weight-4 lanes");
+  assert.deepEqual(probedAgyCommands, [], "Antigravity (weight 3) is still queued behind the 16 occupied workers");
+
+  // Switch Antigravity target from A -> B BEFORE releasing any lane worker!
+  currentAgyTarget = { command: "/opt/agy-queued-b", version: "1.6.2", managed: true };
+  manager.syncSources();
+
+  releaseCodex();
+  const inv = await refresh;
+  assert.deepEqual(probedAgyCommands, ["/opt/agy-queued-b"], "queued Antigravity must probe replacement target B");
+  assert.equal(inv.find((s) => s.provider === "antigravity")?.buckets[0]?.usedPercent, 64);
   manager.shutdown();
 });

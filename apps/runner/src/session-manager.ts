@@ -928,11 +928,10 @@ interface ActiveSession {
   policyHookDecisionEvents?: Map<string, { payload: PolicyHookDecisionEvent; eventSeq: number }>;
   /** A runner-side threshold cancelled this turn. Queued prompts remain held until CP re-arms. */
   governanceTripped?: "cost_budget" | "max_tool_calls";
-  /** One-way canonical subscription fingerprint bound to the currently spawned provider process
-   * so live subscription usage queries never attribute an older process's allowances to a switched
-   * account in the same provider HOME (#5346). */
+  /** One-way canonical subscription fingerprint bound to a live Codex app-server process
+   * (verified both immediately before and immediately after initialization) so live subscription
+   * usage queries never attribute an older process's allowances to a switched account (#5346). */
   launchSubscriptionIdentity?: string;
-  launchSubscriptionIdentityGeneration?: number;
   /** Exact content-free crossing evidence. Pin every field in memory so a reconnect cannot report
    * a later metadata edit as though it were the threshold that actually cancelled this turn. */
   governanceTrip?: Omit<GovernanceTrippedMessage, "type" | "sessionId">;
@@ -7466,27 +7465,27 @@ export class SessionManager {
 
   private resolveLaunchSubscriptionIdentity?: (
     agent: Pick<AgentDefinition, "id" | "command" | "args" | "driver" | "context">,
-    provider: "codex" | "claude",
+    provider: "codex",
     env: Record<string, string>,
   ) => Promise<string | undefined>;
 
   setLaunchSubscriptionIdentityResolver(
     resolver?: (
       agent: Pick<AgentDefinition, "id" | "command" | "args" | "driver" | "context">,
-      provider: "codex" | "claude",
+      provider: "codex",
       env: Record<string, string>,
     ) => Promise<string | undefined>,
   ): void {
     this.resolveLaunchSubscriptionIdentity = resolver;
   }
 
-  /** Answer a read-only subscription usage probe over an already-running eligible provider
-   * driver matching the exact agent executable, context, account binding, execution target,
-   * subscription identity, and effective provider HOME. Shares a single bounded deadline across
-   * candidates so cold fallback still completes well inside the refresh RPC deadline. */
+  /** Answer a read-only subscription usage probe over an already-running eligible host Codex
+   * app-server driver matching the exact agent executable, context, account binding, execution
+   * target, subscription identity, and effective canonical provider HOME. Shares a single bounded
+   * deadline across candidates so cold fallback still completes well inside the RPC deadline. */
   async readLiveSubscriptionUsage(
     agent: AgentDefinition,
-    provider: "codex" | "claude",
+    provider: "codex",
     providerAccountId: string | undefined,
     env: Record<string, string>,
     timeoutMs: number,
@@ -7500,9 +7499,7 @@ export class SessionManager {
     const expectedProfileId = providerAccountId
       ? this.providerAccounts().find((candidate) => candidate.id === providerAccountId)?.profile?.id
       : undefined;
-    const authEnvKeys = provider === "claude"
-      ? ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL"] as const
-      : ["OPENAI_API_KEY", "OPENAI_BASE_URL"] as const;
+    const authEnvKeys = ["OPENAI_API_KEY", "OPENAI_BASE_URL"] as const;
     const expectedHome = context.kind === "native"
       ? (() => {
           try {
@@ -7587,16 +7584,15 @@ export class SessionManager {
       }
       candidates.push(active);
     }
-    // Prefer idle sessions first so Claude persistent drivers are reached without waiting on turns.
+    // Prefer idle sessions first so live usage queries minimize contention with active turns.
     candidates.sort((left, right) => Number(left.running) - Number(right.running));
-    const eligible = provider === "claude" ? candidates.filter((candidate) => !candidate.running) : candidates;
-    if (eligible.length === 0) return null;
+    if (candidates.length === 0) return null;
     const deadlineAt = Date.now() + Math.max(1, timeoutMs);
-    for (let index = 0; index < eligible.length; index++) {
-      const candidate = eligible[index]!;
+    for (let index = 0; index < candidates.length; index++) {
+      const candidate = candidates[index]!;
       const remainingMs = deadlineAt - Date.now();
       if (remainingMs <= 0) return null;
-      const remainingCount = eligible.length - index;
+      const remainingCount = candidates.length - index;
       const candidateTimeoutMs = remainingCount > 1
         ? Math.min(remainingMs, Math.max(250, Math.floor(remainingMs / remainingCount)))
         : remainingMs;
@@ -12248,37 +12244,6 @@ export class SessionManager {
           const updated = this.store.readMeta(sessionId);
           if (updated) this.send({ type: "session_runtime_updated", snapshot: this.snapshot(updated) });
         },
-        onPersistentTransportChanged: (generation) => {
-          const live = this.active.get(sessionId);
-          if (!live || live.client !== client) return;
-          live.launchSubscriptionIdentity = undefined;
-          live.launchSubscriptionIdentityGeneration = generation ?? undefined;
-          if (
-            generation === null ||
-            !meta.agentId ||
-            meta.driver !== "claude-code" ||
-            meta.review ||
-            (meta.executionTarget?.adapter ?? "host") !== "host" ||
-            !this.resolveLaunchSubscriptionIdentity
-          ) {
-            return;
-          }
-          void this.resolveLaunchSubscriptionIdentity(
-            {
-              id: meta.agentId,
-              command: meta.command,
-              args: meta.args,
-              driver: meta.driver,
-              context: meta.context,
-            },
-            "claude",
-            live.launchEnv,
-          ).then((identity) => {
-            if (this.active.get(sessionId) === live && live.launchSubscriptionIdentityGeneration === generation) {
-              live.launchSubscriptionIdentity = identity;
-            }
-          }).catch(() => {});
-        },
         onServiceTierResolved: (serviceTier) => {
           const current = this.store.readMeta(sessionId);
           if (!current || (current.config.serviceTier ?? null) === serviceTier) return;
@@ -12419,16 +12384,17 @@ export class SessionManager {
     };
 
     try {
-      if (
+      let codexIdentityBefore: string | undefined;
+      const shouldBindCodexIdentity =
         meta.driver === "codex-app-server" &&
-        meta.agentId &&
+        Boolean(meta.agentId) &&
         !meta.review &&
         (meta.executionTarget?.adapter ?? "host") === "host" &&
-        this.resolveLaunchSubscriptionIdentity
-      ) {
-        entry.launchSubscriptionIdentity = await this.resolveLaunchSubscriptionIdentity(
+        Boolean(this.resolveLaunchSubscriptionIdentity);
+      if (shouldBindCodexIdentity) {
+        codexIdentityBefore = await this.resolveLaunchSubscriptionIdentity!(
           {
-            id: meta.agentId,
+            id: meta.agentId!,
             command: meta.command,
             args: meta.args,
             driver: meta.driver,
@@ -12439,6 +12405,24 @@ export class SessionManager {
         ).catch(() => undefined);
       }
       await client.initialize();
+      if (shouldBindCodexIdentity && codexIdentityBefore) {
+        const codexIdentityAfter = await this.resolveLaunchSubscriptionIdentity!(
+          {
+            id: meta.agentId!,
+            command: meta.command,
+            args: meta.args,
+            driver: meta.driver,
+            context: meta.context,
+          },
+          "codex",
+          entry.launchEnv,
+        ).catch(() => undefined);
+        // Bind the live process only when auth.json held the exact same canonical identity both
+        // immediately before and immediately after app-server initialization.
+        if (codexIdentityAfter === codexIdentityBefore) {
+          entry.launchSubscriptionIdentity = codexIdentityBefore;
+        }
+      }
       if (this.active.get(sessionId) !== entry || !this.store.has(sessionId) ||
           !this.launchIsCurrent(sessionId, launchGeneration)) {
         const deleted = !this.store.has(sessionId);
