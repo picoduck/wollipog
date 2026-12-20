@@ -212,6 +212,85 @@ test("detects a repository-scoped advisory absent from pnpm audit", async () => 
   assert.equal(calls.filter(({ url }) => url.startsWith("https://api.github.com/")).length, 1);
 });
 
+function mermaidAdvisory(range = "8+") {
+  return {
+    ghsa_id: "GHSA-x3vm-38hw-55wf",
+    published_at: "2022-05-02T00:00:00Z",
+    withdrawn_at: null,
+    vulnerabilities: [{
+      package: { ecosystem: "npm", name: "mermaid" },
+      vulnerable_version_range: range,
+      patched_versions: "9.1.2",
+    }],
+  };
+}
+
+function mermaidFetch(globalRecord, calls = []) {
+  return async (url, options) => {
+    calls.push(url);
+    if (url.startsWith("https://registry.npmjs.org/")) {
+      assert.equal(options.headers.authorization, undefined);
+      return jsonResponse({ repository: "github:mermaid-js/mermaid" });
+    }
+    assert.equal(options.headers.authorization, "Bearer test-token");
+    if (url === "https://api.github.com/repos/mermaid-js/mermaid/security-advisories?per_page=100") {
+      return jsonResponse([mermaidAdvisory()]);
+    }
+    assert.equal(url, "https://api.github.com/advisories/GHSA-x3vm-38hw-55wf");
+    return globalRecord;
+  };
+}
+
+test("resolves free-form repository ranges through the matching global advisory once", async () => {
+  const calls = [];
+  const result = await collectRepositoryAdvisories(
+    ["12.4.1", "8.5.0", "9.1.2", "7.9.0"].map((version) => ({ name: "mermaid", version })),
+    {
+      fetchImpl: mermaidFetch(jsonResponse(mermaidAdvisory(">= 8.0.0, < 9.1.2")), calls),
+      token: "test-token",
+    },
+  );
+  assert.equal(result.repositories, 1);
+  assert.deepEqual(result.findings.map(({ version, affectedRange }) => ({ version, affectedRange })), [
+    { version: "8.5.0", affectedRange: ">= 8.0.0 < 9.1.2" },
+  ]);
+  assert.equal(calls.filter((url) => url.includes("/advisories/GHSA-")).length, 1);
+});
+
+test("fails closed when the canonical advisory cannot supply a trustworthy npm range", async () => {
+  for (const response of [
+    jsonResponse({}, 404),
+    jsonResponse(null),
+    jsonResponse({ ...mermaidAdvisory("< 9.1.2"), ghsa_id: "GHSA-other" }),
+    jsonResponse({ ...mermaidAdvisory("< 9.1.2"), withdrawn_at: "2022-05-03" }),
+    jsonResponse({ ...mermaidAdvisory(), vulnerabilities: [] }),
+    jsonResponse({ ...mermaidAdvisory(), vulnerabilities: [{
+      package: { ecosystem: "pip", name: "mermaid" }, vulnerable_version_range: "< 9.1.2",
+    }] }),
+    jsonResponse({ ...mermaidAdvisory(), vulnerabilities: [{
+      package: { ecosystem: "npm", name: "another-package" }, vulnerable_version_range: "< 9.1.2",
+    }] }),
+    ...["8+", "not a range", "", null].map((range) => jsonResponse(mermaidAdvisory(range))),
+  ]) {
+    await assert.rejects(collectRepositoryAdvisories([{ name: "mermaid", version: "12.4.1" }], {
+      fetchImpl: mermaidFetch(response), token: "test-token",
+    }), /GitHub global advisory.*(?:HTTP 404|unusable advisory|invalid npm version range)/u);
+  }
+});
+
+test("checks every matching global range without accepting a valid subset", async () => {
+  const record = mermaidAdvisory(">= 8.0.0, < 9.1.2");
+  record.vulnerabilities.push({
+    package: { ecosystem: "npm", name: "mermaid" }, vulnerable_version_range: ">= 10.0.0, < 11.0.0",
+  });
+  const scan = () => collectRepositoryAdvisories([{ name: "mermaid", version: "10.5.0" }], {
+    fetchImpl: mermaidFetch(jsonResponse(record)), token: "test-token",
+  });
+  assert.equal((await scan()).findings.length, 1);
+  record.vulnerabilities[1].vulnerable_version_range = "unknown";
+  await assert.rejects(scan(), /invalid npm version range/u);
+});
+
 test("follows GitHub's validated cursor pagination instead of repeating page one", async () => {
   const githubUrls = [];
   const firstPage = Array.from({ length: 100 }, (_, index) => ({

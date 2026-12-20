@@ -168,13 +168,18 @@ async function repositoryForDependency(dependency, fetchImpl) {
   return repository;
 }
 
-async function advisoriesForRepository(repository, { fetchImpl, token }) {
+function githubHeaders(token) {
   const headers = {
     accept: "application/vnd.github+json",
     "user-agent": "wollipog-npm-advisory-health",
     "x-github-api-version": GITHUB_API_VERSION,
   };
   if (token) headers.authorization = `Bearer ${token}`;
+  return headers;
+}
+
+async function advisoriesForRepository(repository, { fetchImpl, token }) {
+  const headers = githubHeaders(token);
   const advisories = [];
   let nextUrl = `https://api.github.com/repos/${repository}/security-advisories?per_page=100`;
   for (let page = 1; page <= 10; page += 1) {
@@ -213,6 +218,32 @@ function normalizeAdvisoryRange(range) {
   return range.replaceAll(",", " ").replace(/\s+/gu, " ").trim();
 }
 
+// Repository advisories accept free-form ranges (for example Mermaid's "8+").
+// Use the database's canonical range rather than guessing bounds from that text.
+async function globalAdvisoryRange(ghsa, packageName, { fetchImpl, token, cache }) {
+  if (!cache.has(ghsa)) {
+    cache.set(ghsa, await fetchJson(`https://api.github.com/advisories/${encodeURIComponent(ghsa)}`, {
+      fetchImpl,
+      headers: githubHeaders(token),
+      source: `GitHub global advisory ${ghsa}`,
+    }));
+  }
+  const advisory = cache.get(ghsa);
+  if (advisory?.ghsa_id !== ghsa || advisory.withdrawn_at
+    || !Array.isArray(advisory.vulnerabilities)) {
+    throw new Error(`GitHub global advisory ${ghsa} returned an unusable advisory`);
+  }
+  const ranges = advisory.vulnerabilities
+    .filter((entry) => entry.package?.ecosystem?.toLowerCase() === "npm"
+      && entry.package.name === packageName)
+    .map((entry) => entry.vulnerable_version_range);
+  if (ranges.length === 0 || ranges.some((range) => typeof range !== "string"
+    || range.trim() === "" || semver.validRange(normalizeAdvisoryRange(range), { loose: true }) === null)) {
+    throw new Error(`GitHub global advisory ${ghsa} has an invalid npm version range for ${packageName}`);
+  }
+  return ranges.map(normalizeAdvisoryRange).join(" || ");
+}
+
 export async function collectRepositoryAdvisories(
   dependencies,
   { fetchImpl = fetch, token = process.env.GH_TOKEN ?? process.env.GITHUB_TOKEN } = {},
@@ -226,6 +257,7 @@ export async function collectRepositoryAdvisories(
   }
 
   const findings = [];
+  const globalAdvisories = new Map();
   for (const [repository, repositoryDependencies] of byRepository) {
     const advisories = await advisoriesForRepository(repository, { fetchImpl, token });
     for (const advisory of advisories) {
@@ -239,17 +271,18 @@ export async function collectRepositoryAdvisories(
         if (vulnerability.package?.ecosystem?.toLowerCase() !== "npm") continue;
         for (const dependency of repositoryDependencies) {
           if (vulnerability.package.name !== dependency.name) continue;
-          const affectedRange = vulnerability.vulnerable_version_range;
+          let affectedRange = vulnerability.vulnerable_version_range;
           if (typeof affectedRange !== "string" || affectedRange.trim() === "") {
             throw new Error(
               `GitHub advisory ${advisory.ghsa_id ?? "unknown"} has no npm version range for ${dependency.name}`,
             );
           }
-          const normalizedRange = normalizeAdvisoryRange(affectedRange);
+          let normalizedRange = normalizeAdvisoryRange(affectedRange);
           if (semver.validRange(normalizedRange, { loose: true }) === null) {
-            throw new Error(
-              `GitHub advisory ${advisory.ghsa_id ?? "unknown"} has an invalid npm version range`,
-            );
+            affectedRange = await globalAdvisoryRange(advisory.ghsa_id, dependency.name, {
+              fetchImpl, token, cache: globalAdvisories,
+            });
+            normalizedRange = affectedRange;
           }
           const affected = semver.satisfies(
             dependency.version,
