@@ -153,7 +153,7 @@ test("late receipt withdraws Codex models and explains runner recovery to the pi
   assert.deepEqual(f.diagnostics, [{
     event: "provider_home_worker_unavailable", reason: "late completion receipt",
     requestId: f.port.execute().id, epoch: f.port.epoch, method: "acquire", phase: "executing",
-    queueWaitMs: 0, elapsedMs: 300_000,
+    queueWaitMs: 0, elapsedSinceEnqueueMs: 300_000,
   }]);
   assert.equal(f.starts, 1);
   assert.equal(f.port.terminated, 1);

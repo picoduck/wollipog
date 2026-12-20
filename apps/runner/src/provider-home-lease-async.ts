@@ -24,7 +24,7 @@ type Diagnostic = Parameters<NonNullable<ProviderHomeLeaseOptions["onDiagnostic"
 type WorkerDiagnostic = Diagnostic |
   { event: "provider_home_worker_unavailable"; reason: string; epoch: string;
     requestId?: string; method?: LeaseWorkerOperation["method"]; phase?: "executing" | "accepting";
-    queueWaitMs?: number; elapsedMs?: number } |
+    queueWaitMs?: number; elapsedSinceEnqueueMs?: number } |
   { event: "provider_home_worker_operation"; epoch: string; requestId: string; method: LeaseWorkerOperation["method"];
     queueWaitMs: number; operationDurationMs: number; outcome: "completed" | "cancelled" | "refused" };
 interface WorkerPort {
@@ -448,7 +448,7 @@ export class AsyncProviderHomeLeaseRegistry {
         method: active.operation.method,
         phase: active.phase,
         queueWaitMs: Math.round(active.startedAt! - active.enqueuedAt),
-        elapsedMs: this.deadlineMs + Math.round(Number(leaseWorkerNow() - active.deadline) / 1_000_000),
+        elapsedSinceEnqueueMs: this.deadlineMs + Math.round(Number(leaseWorkerNow() - active.deadline) / 1_000_000),
       } : {}) });
     for (const pending of [...this.queue, ...(active ? [active] : [])]) {
       this.remove(pending); pending.reject(new ProviderHomeLeaseWorkerUnavailableError(reason));

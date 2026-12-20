@@ -74,6 +74,8 @@ test("Codex Model Settings drops all choices on discovery failure and restores t
   await expect(menu).toContainText("Restart the runner to retry.");
   await expect(menu.getByRole("radio")).toHaveCount(0);
   await expect(menu.getByRole("button", { name: /Reasoning Effort/ })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: /^Permission Mode:/ })).toBeEnabled();
+  await expect(page.getByRole("button", { name: "Session Usage: $1.37" })).toBeVisible();
 
   await page.evaluate(() => window.setSessionUsageModelDiscovery(true));
   await expect(menu.getByRole("radio", { name: "GPT Tiered" })).toBeVisible();
