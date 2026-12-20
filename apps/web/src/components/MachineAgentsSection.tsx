@@ -22,6 +22,7 @@ import {
 import { agentInstallHints, harnessUpdateGuidance } from "../runners.js";
 import { statusMeta } from "../status-meta.js";
 import { providerReadinessSentence, providerReadinessLabel } from "../provider-readiness.js";
+import { BusyButton } from "./ui/BusyButton.js";
 import { AgentIcon } from "./AgentIcon.js";
 import { antigravitySetupVisible } from "../antigravity-setup.js";
 import { AntigravitySetupRow } from "./AntigravitySetup.js";
@@ -241,9 +242,8 @@ function AgentDetailsDialog({ agent, name, machineName, runner, online, returnFo
       {online && runner.agentsRefreshed && agent.update && onChooseInstallation && (
         <div className="actions">
           {update && <button type="button" className="btn sm" onClick={update}>Update…</button>}
-          <button type="button" className="btn sm ghost" onClick={() => void check()} disabled={checking}>
-            {checking ? "Checking…" : "Check Again"}
-          </button>
+          <BusyButton type="button" className="btn sm ghost" onClick={() => void check()}
+            busy={checking} progress="Requesting a new harness check…">Check Again</BusyButton>
           {installation && <button type="button" className="btn sm ghost" onClick={onChooseInstallation}>View Settings</button>}
         </div>
       )}

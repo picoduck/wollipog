@@ -124,9 +124,9 @@ export function MachineList({ entries, selectedId, onSelect, stale, bodyRef, onB
                   {group.label}
                   <span className="count">{group.entries.length}</span>
                 </h3>
-                {group.entries.map(row)}
+                {group.entries.map(entry => row(entry))}
               </div>
-            )) : shown.map(row)}
+            )) : shown.map(entry => row(entry))}
           </StaleContent>
         )}
       </div>
