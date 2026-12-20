@@ -1,5 +1,6 @@
 import { lstatSync, realpathSync } from "node:fs";
 import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { parse } from "shell-quote";
 import type { ApprovalContext } from "@wollipog/protocol";
 import { antigravityToolOperation, antigravityToolRecord } from "./antigravity-tool-operation.js";
@@ -230,13 +231,28 @@ function commandAllowed(root: string, { input: command, cwd }: Extract<ApprovalC
  * File targets and locations must be absolute, as Full Control attestation requires. agy sends
  * absolute paths, and nothing establishes the base its file tools would resolve a relative one
  * against, so a relative path asks. */
-export function antigravityWorktreeAutoAllows(root: string, tool: unknown, conversationCwd?: string): boolean {
+export function antigravityWorktreeAutoAllows(root: string, tool: unknown, conversationCwd?: string,
+  assignedSkillRead?: (path: string) => boolean): boolean {
   if (!antigravityToolRecord(tool)) return false;
   const operation = antigravityToolOperation(tool, conversationCwd ? { conversationCwd } : undefined);
   if (operation?.kind === "command") return commandAllowed(root, operation);
   const target = tool.kind === "edit" ? "new" : "existing";
   const contained = (path: string) => isAbsolute(path) && withinWorktree(root, root, path, target);
-  if (operation?.kind !== "file" || !contained(operation.path)) return false;
+  if (operation?.kind !== "file") return false;
+  if (!contained(operation.path)) {
+    const raw = tool.rawInput;
+    const key = tool.name === "read_file" ? "Path" : tool.name === "view_file" ? "AbsolutePath" : undefined;
+    if (!assignedSkillRead || !key || tool.kind !== "read" || !antigravityToolRecord(raw) ||
+        raw[key] !== operation.path || !isAbsolute(operation.path) ||
+        typeof tool.toolCallId !== "string" || !tool.toolCallId || tool.toolCallId.length > 256 ||
+        (tool.args !== undefined && !isDeepStrictEqual(tool.args, raw))) return false;
+    // The shared decoder also understands write fields. Admit only native read selectors here.
+    return Object.entries(raw).every(([field, value]) => field === key ||
+      (["StartLine", "EndLine", "ByteOffset"].includes(field) && Number.isSafeInteger(value) && Number(value) >= 0) ||
+      (["toolSummary", "explanation"].includes(field) && typeof value === "string")) &&
+      (tool.locations == null || (Array.isArray(tool.locations) && tool.locations.every(location =>
+        antigravityToolRecord(location) && location.path === operation.path))) && assignedSkillRead(operation.path);
+  }
   return tool.locations == null || (Array.isArray(tool.locations) &&
     tool.locations.every((location) => antigravityToolRecord(location) && typeof location.path === "string" &&
       contained(location.path) && resolve(location.path) === resolve(operation.path)));

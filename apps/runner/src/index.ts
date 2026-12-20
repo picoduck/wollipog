@@ -2144,6 +2144,9 @@ const chunkedSkillsSync = new ChunkedSkillsSyncAssembler({
       !storedSkillVersionAvailable(config.dataDir, entry.name, entry.versionDigest, true)),
   cacheContent: (entry) => cacheSkillSyncEntry(config.dataDir, metadata.agents, entry),
 });
+sessions.antigravitySkillDigest = name => registered && ws?.readyState === WebSocket.OPEN &&
+  runnerSupportsProtocol(controlPlaneProtocolVersion, "antigravitySkillReads")
+  ? chunkedSkillsSync.antigravitySkillDigest(name) : undefined;
 
 function reportChunkedSkillsSyncRejection(result: Extract<ChunkedSyncStep, { kind: "rejected" }>): void {
   skillStateReporter.report({

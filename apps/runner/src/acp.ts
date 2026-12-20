@@ -94,6 +94,7 @@ import { antigravityAppArmorFix, antigravityAppArmorRestrictsUserNamespaces } fr
 import {
   antigravityWorktreeAgentControlCall, antigravityWorktreeAutoAllows, ANTIGRAVITY_WORKTREE_AUTO_NOTICE,
 } from "./antigravity-worktree-auto.js";
+import { assignedAntigravitySkillReader } from "./antigravity-skill-read.js";
 import { AntigravityCommandCorrelation, type AntigravityPermissionCall } from "./antigravity-command-correlation.js";
 import { antigravityPermissionContext, antigravityToolOperation, antigravityToolRecord,
   isAntigravityCommandFrame } from "./antigravity-tool-operation.js";
@@ -223,6 +224,7 @@ export class AcpClient {
   private antigravityAutoFallback = false;
   private readonly antigravityWorktree?: string;
   private readonly agentControlServerName?: string;
+  private readonly assignedSkillRead?: (path: string) => boolean;
   private registeredAgentControlServer?: string;
   private sessionCwd?: string;
   /** The folder agy created the active conversation in, when the runner knows it: agy runs every
@@ -269,6 +271,7 @@ export class AcpClient {
       initialPermissionMode?: string;
       managedWorktreeProtections?: () => readonly ManagedWorktreeProtection[];
       agentControlServerName?: string;
+      antigravitySkills?: import("./drivers/driver.js").DriverOptions["antigravitySkills"];
     },
     private readonly ev: AcpEvents,
     deps: Partial<AcpClientDeps> = {},
@@ -296,6 +299,9 @@ export class AcpClient {
       catch { /* The provider's spawn reports missing executables. */ }
       if (opts.isolation.protectedWorktree?.path === opts.cwd && !opts.orchestrator && !opts.orchestratorRole) {
         this.antigravityWorktree = opts.cwd;
+        if (opts.antigravitySkills && !this.delegatesAntigravityPermissions) {
+          this.assignedSkillRead = assignedAntigravitySkillReader(opts.antigravitySkills, opts.isolation);
+        }
         // Under Ubuntu's bwrap AppArmor policy, agy can advertise Auto yet fail to fork its
         // terminal sandbox. Prefer the existing bounded Auto policy on restricted Linux hosts.
         this.antigravityWorktreeAutoAvailable = !this.delegatesAntigravityPermissions &&
@@ -1625,7 +1631,8 @@ export class AcpClient {
       this.sessionCwd === this.antigravityWorktree && this.currentPermissionMode() === "default" &&
       this.promptInFlight && !this.promptCancelling && params.sessionId === this.sessionId &&
       (antigravityWorktreeAgentControlCall(params.toolCall, this.registeredAgentControlServer) ||
-        (!correlated.refusal && antigravityWorktreeAutoAllows(this.antigravityWorktree, correlated.tool, this.antigravityConversationCwd)));
+        (!correlated.refusal && antigravityWorktreeAutoAllows(this.antigravityWorktree, correlated.tool,
+          this.antigravityConversationCwd, this.assignedSkillRead)));
     // Full Control sends provider approvals to campaign policy, which needs containment evidence an
     // MCP call cannot carry. The per-launch Agent Control server the runner registered is exempt:
     // Agent Control authorizes each of its calls for this session server-side. Every other server,

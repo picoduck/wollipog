@@ -764,6 +764,7 @@ export const RUNNER_CAPABILITY_MIN_PROTOCOL = {
   locationIssuePublication: 327,
   /** v436 creates and verifies follow-up issues through the target GitLab login (#5320). */
   gitlabIssuePublication: 436,
+  antigravitySkillReads: 437,
   campaignFailedRunEvidence: 351,
   campaignFailedRunRequiredCheck: 378,
   /** Issue-less lineage requires server-recorded campaign-root creation (#4538). */
@@ -1377,6 +1378,8 @@ export interface SkillSyncEntry {
   versionDigest: string;
   files: SkillFile[];
   targets: SkillSyncTarget[];
+  /** The native Antigravity agent's winning assignment permits agent invocation. No harness link. */
+  antigravityAutoRead?: true;
 }
 
 export type SkillLinkStatus = "linked" | "conflict" | "unsupported" | "error";
