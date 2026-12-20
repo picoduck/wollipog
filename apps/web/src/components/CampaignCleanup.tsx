@@ -124,7 +124,8 @@ export function CampaignCleanup({ campaignId, cleanup, worktrees, canAct, onOpen
   const items = cleanup.items.filter((item): item is CleanupItem => item.kind !== "handoff");
   // Merged branches first, with Delete Merged Branches right under them, then retained worktrees.
   const branches = items.filter((item) => item.kind === "merged_branch");
-  const sessions = items.filter((item) => item.kind === "worktree" || item.kind === "image_reviewer");
+  const reviewers = items.filter(item => item.kind === "image_reviewer");
+  const trees = items.filter(item => item.kind === "worktree");
   const handoffs = cleanup.items.length - items.length;
   const hidden = cleanup.total - cleanup.items.length;
   const performable = branches.some((item) => item.action.kind === "delete_merged_branches");
@@ -158,7 +159,8 @@ export function CampaignCleanup({ campaignId, cleanup, worktrees, canAct, onOpen
           Delete Merged Branches
         </BusyButton>
       </div>}
-      {sessions.length > 0 && <CleanupList items={sessions} onOpenSession={onOpenSession} campaignId={campaignId} canAct={canAct} />}
+      {reviewers.length > 0 && <CleanupList items={reviewers} onOpenSession={onOpenSession} campaignId={campaignId} canAct={canAct} />}
+      {trees.length > 0 && <CleanupList items={trees} onOpenSession={onOpenSession} campaignId={campaignId} canAct={canAct} />}
       {handoffs > 0 && <p className="section-note">
         {handoffs} handed-off item{handoffs === 1 ? " is" : "s are"} listed under Handed Off.
       </p>}

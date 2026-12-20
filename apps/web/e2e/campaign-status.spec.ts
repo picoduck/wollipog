@@ -62,6 +62,10 @@ test("active campaign refreshes a due check without another session upsert (#535
   const attempts = page.locator(".campaign-retry").first().locator("dd").first();
   await expect(attempts).toHaveText("1");
   await page.clock.fastForward(5 * 60_000);
+  await page.clock.fastForward(30_000);
+  await page.clock.fastForward(30_000);
+  await expect(attempts).toHaveText("1"); // Third fetch backs off while the deadline stays unchanged.
+  await page.clock.fastForward(30_000);
   await expect(attempts).toHaveText("2");
 });
 

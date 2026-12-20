@@ -1278,11 +1278,13 @@ if (params.get("typed") === "1") {
     ? { ...decision, promptVersion: `${decision.kind}.v2`, ...typed[decision.occurrenceId] } : decision);
 }
 
+let retryReads = 0;
 const client = {
   ...api,
   ...(params.get("retries") === "live" ? { session: async (id: string) => {
     const session = sessionsFor(revision).find(candidate => candidate.id === id)!;
     const item = session.orchestratorCampaign!.cleanupWorktrees![0]!;
+    if (++retryReads <= 2) return { session }; // Remains overdue while the runner is offline.
     item.retry!.attempts = 2;
     item.retry!.lastCheckAt = Date.now();
     item.retry!.nextCheckAt = Date.now() + 10 * MINUTE;

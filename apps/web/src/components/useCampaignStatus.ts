@@ -211,10 +211,16 @@ export function useCampaignStatus({
     if (!online || needsFetchedRoot || !Number.isFinite(nextCheck)) return;
     let cancelled = false;
     let loading = false;
+    // A disconnected child runner can leave this deadline overdue for hours. A new
+    // deadline resets the effect, so only unchanged schedules slow down.
+    let readAfter = nextCheck;
+    let delay = ROOT_SESSION_POLL_MS;
     const rootId = availability.campaignSessionId;
     const stop = startVisiblePolling(() => {
-      if (loading || Date.now() < nextCheck) return;
+      if (loading || Date.now() < readAfter) return;
       loading = true;
+      readAfter = Date.now() + delay;
+      delay = Math.min(delay * 2, 5 * 60_000);
       const load = beginSessionDetailLoad(rootId);
       api.session(rootId).then(({ session }) => {
         if (!cancelled) load.apply(session);
