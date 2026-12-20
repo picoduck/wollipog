@@ -1095,6 +1095,7 @@ export class SubscriptionUsageManager {
   private readonly identities = new Map<string, string>();
   private readonly lastIdentityReadAt = new Map<string, number>();
   private readonly lastIdentityVerifiedAt = new Map<string, number>();
+  private readonly lastIdentityLaneKey = new Map<string, string>();
   /** Per Antigravity source, the exact managed/pinned target fingerprint that has already returned
    * a verified zero-turn `/usage` reading so parallel `/credits` never runs on an unverified binary. */
   private readonly verifiedAntigravityUsageTarget = new Map<string, string>();
@@ -1134,8 +1135,23 @@ export class SubscriptionUsageManager {
     this.responded.clear();
     this.lastIdentityReadAt.clear();
     this.lastIdentityVerifiedAt.clear();
+    this.lastIdentityLaneKey.clear();
     this.verifiedAntigravityUsageTarget.clear();
     return this.syncSources();
+  }
+
+  private clearIdentityCache(sourceId: string): void {
+    this.lastIdentityReadAt.delete(sourceId);
+    this.lastIdentityVerifiedAt.delete(sourceId);
+    this.lastIdentityLaneKey.delete(sourceId);
+  }
+
+  private tryProviderHomeLaneKey(source: SubscriptionSource): string | undefined {
+    try {
+      return this.providerHomeLaneKey(source);
+    } catch {
+      return undefined;
+    }
   }
 
   private stamped(snapshot: SubscriptionUsageSnapshot): SubscriptionUsageSnapshot {
@@ -1209,28 +1225,40 @@ export class SubscriptionUsageManager {
     source: SubscriptionSource,
     selectionGeneration: number,
     force = false,
-  ): Promise<{ verified: boolean; failed: boolean; targetChanged: boolean; identity?: string }> {
+    expectedLaneKey?: string,
+  ): Promise<{ verified: boolean; failed: boolean; targetChanged: boolean; laneChanged: boolean; identity?: string }> {
     const resolve = this.options.resolveSubscriptionIdentity;
     if (!resolve || this.shuttingDown || selectionGeneration !== this.selectionGeneration) {
-      return { verified: false, failed: false, targetChanged: false, identity: this.identities.get(source.sourceId) };
+      return { verified: false, failed: false, targetChanged: false, laneChanged: false, identity: this.identities.get(source.sourceId) };
     }
     const initial = this.initialSnapshot(source);
     const state = initial.state;
     if (source.agent.available !== true || state === "unsupported" || state === "unauthenticated" || state === "not_applicable") {
       this.applyIdentity(source, undefined);
-      return { verified: false, failed: false, targetChanged: false };
+      this.clearIdentityCache(source.sourceId);
+      return { verified: false, failed: false, targetChanged: false, laneChanged: false };
     }
     if (source.provider === "claude" && this.launchTargetChanged(source, initial)) {
-      return { verified: false, failed: false, targetChanged: true, identity: this.identities.get(source.sourceId) };
+      return { verified: false, failed: false, targetChanged: true, laneChanged: false, identity: this.identities.get(source.sourceId) };
+    }
+    const currentLaneKey = this.tryProviderHomeLaneKey(source);
+    if (expectedLaneKey && currentLaneKey !== undefined && currentLaneKey !== expectedLaneKey) {
+      this.clearIdentityCache(source.sourceId);
+      return { verified: false, failed: false, targetChanged: false, laneChanged: true, identity: this.identities.get(source.sourceId) };
     }
     const now = this.now();
-    if (!force && now - (this.lastIdentityReadAt.get(source.sourceId) ?? -Infinity) < SUBSCRIPTION_USAGE_REFRESH_DEDUPE_MS) {
+    if (!force &&
+        currentLaneKey !== undefined &&
+        this.lastIdentityLaneKey.get(source.sourceId) === currentLaneKey &&
+        now - (this.lastIdentityReadAt.get(source.sourceId) ?? -Infinity) < SUBSCRIPTION_USAGE_REFRESH_DEDUPE_MS) {
       const identity = this.identities.get(source.sourceId);
       const verified = Boolean(identity) &&
         now - (this.lastIdentityVerifiedAt.get(source.sourceId) ?? -Infinity) < SUBSCRIPTION_USAGE_REFRESH_DEDUPE_MS;
-      return { verified, failed: false, targetChanged: false, identity };
+      return { verified, failed: false, targetChanged: false, laneChanged: false, identity };
     }
     this.lastIdentityReadAt.set(source.sourceId, now);
+    if (currentLaneKey !== undefined) this.lastIdentityLaneKey.set(source.sourceId, currentLaneKey);
+    else this.lastIdentityLaneKey.delete(source.sourceId);
     const kill = this.options.killProbe ?? killTree;
     let authorization: SubscriptionUsageProbeAuthorization | undefined;
     const children: AgentProcess[] = [];
@@ -1247,6 +1275,10 @@ export class SubscriptionUsageManager {
       const env = source.provider === "codex" && context.kind === "native"
         ? providerHomeLeaseEnv({ context, env: rawEnv }, this.options.runnerEnvironment ?? process.env)
         : rawEnv;
+      if (expectedLaneKey && this.providerHomeLaneKey(source) !== expectedLaneKey) {
+        this.clearIdentityCache(source.sourceId);
+        return { verified: false, failed: false, targetChanged: false, laneChanged: true, identity: this.identities.get(source.sourceId) };
+      }
       const identity = await resolve({
         agent: source.agent,
         provider: source.provider,
@@ -1262,6 +1294,11 @@ export class SubscriptionUsageManager {
           if (source.provider === "claude" && this.launchTargetChanged(source, this.initialSnapshot(source))) {
             throw new Error("subscription identity executable changed");
           }
+          // Re-verify the effective provider HOME after waiting on authorization so a symlink
+          // repoint during the wait never launches an identity probe on another HOME's lane (#5346).
+          if (expectedLaneKey && this.providerHomeLaneKey(source) !== expectedLaneKey) {
+            throw new Error("subscription identity home lane changed");
+          }
           return authorization;
         },
         processes: {
@@ -1275,21 +1312,26 @@ export class SubscriptionUsageManager {
         },
       });
       if (!isCurrent()) {
-        return { verified: false, failed: false, targetChanged: false, identity: this.identities.get(source.sourceId) };
+        return { verified: false, failed: false, targetChanged: false, laneChanged: false, identity: this.identities.get(source.sourceId) };
+      }
+      if (expectedLaneKey && this.providerHomeLaneKey(source) !== expectedLaneKey) {
+        this.clearIdentityCache(source.sourceId);
+        return { verified: false, failed: false, targetChanged: false, laneChanged: true, identity: this.identities.get(source.sourceId) };
       }
       const fingerprint = subscriptionIdentityFingerprint(identity);
       this.applyIdentity(source, fingerprint);
       if (fingerprint) this.lastIdentityVerifiedAt.set(source.sourceId, now);
       else this.lastIdentityVerifiedAt.delete(source.sourceId);
-      return { verified: Boolean(fingerprint), failed: false, targetChanged: false, identity: fingerprint };
+      return { verified: Boolean(fingerprint), failed: false, targetChanged: false, laneChanged: false, identity: fingerprint };
     } catch (error) {
       this.lastIdentityVerifiedAt.delete(source.sourceId);
       const targetChanged = error instanceof Error && error.message === "subscription identity executable changed";
-      if (targetChanged) this.lastIdentityReadAt.delete(source.sourceId);
-      if (isCurrent() && !targetChanged) {
+      const laneChanged = error instanceof Error && error.message === "subscription identity home lane changed";
+      if (targetChanged || laneChanged) this.clearIdentityCache(source.sourceId);
+      if (isCurrent() && !targetChanged && !laneChanged) {
         this.options.log?.(`subscription identity read failed for ${source.agent.id}: ${errorText(error)}`);
       }
-      return { verified: false, failed: !targetChanged, targetChanged, identity: this.identities.get(source.sourceId) };
+      return { verified: false, failed: !targetChanged && !laneChanged, targetChanged, laneChanged, identity: this.identities.get(source.sourceId) };
     } finally {
       try {
         await authorization?.settle?.(children);
@@ -1553,8 +1595,7 @@ export class SubscriptionUsageManager {
         this.snapshots.delete(sourceId);
         this.pendingDecreases.delete(sourceId);
         this.identities.delete(sourceId);
-        this.lastIdentityReadAt.delete(sourceId);
-        this.lastIdentityVerifiedAt.delete(sourceId);
+        this.clearIdentityCache(sourceId);
         this.lastAntigravityTarget.delete(sourceId);
         this.verifiedAntigravityUsageTarget.delete(sourceId);
         this.bumpSourceGeneration(sourceId);
@@ -2086,7 +2127,10 @@ export class SubscriptionUsageManager {
         if (!currentAtRun || !this.probed(currentAtRun)) return;
         // Re-verify the effective provider HOME after acquiring the lane: if a symlink repointed
         // while waiting, release this lane without launching and let the loop acquire the new lane.
-        if (this.providerHomeLaneKey(currentAtRun) !== laneKey) return;
+        if (this.providerHomeLaneKey(currentAtRun) !== laneKey) {
+          this.clearIdentityCache(source.sourceId);
+          return;
+        }
         let outcome: "done" | "lane_changed" = "done";
         if (currentAtRun.provider === "codex") {
           outcome = await this.refreshCodex(currentAtRun, selectionGeneration, deadlineAt, laneKey);
@@ -2350,6 +2394,7 @@ export class SubscriptionUsageManager {
       source.agent.context ?? { kind: "native" },
       target,
     )) return false;
+    this.clearIdentityCache(source.sourceId);
     this.options.onTargetChanged?.();
     const unavailable: SubscriptionUsageSnapshot = {
       ...initial,
@@ -2378,15 +2423,17 @@ export class SubscriptionUsageManager {
     if (nowBeforeIdentity - (this.lastProbeAt.get(source.sourceId) ?? -Infinity) < SUBSCRIPTION_USAGE_REFRESH_DEDUPE_MS) return "done";
     // Verify the discovered executable identity before launching either `claude auth status` or `get_usage`.
     if (this.launchTargetChanged(source, initialBeforeIdentity)) return "done";
-    let identityCheck: { verified: boolean; failed: boolean; targetChanged: boolean; identity?: string } = {
+    let identityCheck: { verified: boolean; failed: boolean; targetChanged: boolean; laneChanged: boolean; identity?: string } = {
       verified: true,
       failed: false,
       targetChanged: false,
+      laneChanged: false,
       identity: undefined,
     };
     if (this.options.resolveSubscriptionIdentity) {
       // First, so a sign-in that changed the subscription clears the old windows before the new ones.
-      identityCheck = await this.refreshIdentity(source, selectionGeneration);
+      identityCheck = await this.refreshIdentity(source, selectionGeneration, false, expectedLaneKey);
+      if (identityCheck.laneChanged) return "lane_changed";
       if (!isCurrent() || identityCheck.targetChanged) return "done";
     }
     const initial = this.initialSnapshot(source);
@@ -2413,7 +2460,10 @@ export class SubscriptionUsageManager {
       authorization = await this.options.authorizeProbe?.(source.agent, env, source.sourceId);
       if (!authorization) throw new Error("subscription usage probe authorization is unavailable");
       if (!isCurrent() || this.launchTargetChanged(source, initial)) return "done";
-      if (expectedLaneKey && this.providerHomeLaneKey(source) !== expectedLaneKey) return "lane_changed";
+      if (expectedLaneKey && this.providerHomeLaneKey(source) !== expectedLaneKey) {
+        this.clearIdentityCache(source.sourceId);
+        return "lane_changed";
+      }
       const probeDeps = {
         kill,
         onSpawn: (child: AgentProcess) => {
@@ -2535,7 +2585,8 @@ export class SubscriptionUsageManager {
           current.agent.id === source.agent.id)) return "done";
     if (this.options.resolveSubscriptionIdentity) {
       // First, so a sign-in that changed the subscription clears the old windows before the new ones.
-      await this.refreshIdentity(source, selectionGeneration);
+      const identityCheck = await this.refreshIdentity(source, selectionGeneration, false, expectedLaneKey);
+      if (identityCheck.laneChanged) return "lane_changed";
       if (this.shuttingDown || selectionGeneration !== this.selectionGeneration) return "done";
     }
     const initial = this.initialSnapshot(source);
@@ -2588,7 +2639,10 @@ export class SubscriptionUsageManager {
       if (!authorization) throw new Error("subscription usage probe authorization is unavailable");
       if (this.shuttingDown || selectionGeneration !== this.selectionGeneration || !this.isCurrentSource(source)) return "done";
       if (this.launchTargetChanged(source, initial)) return "done";
-      if (expectedLaneKey && this.providerHomeLaneKey(source) !== expectedLaneKey) return "lane_changed";
+      if (expectedLaneKey && this.providerHomeLaneKey(source) !== expectedLaneKey) {
+        this.clearIdentityCache(source.sourceId);
+        return "lane_changed";
+      }
       const coldTimeoutMs = deadlineAt !== undefined
         ? deadlineAt - Date.now()
         : SUBSCRIPTION_USAGE_PROBE_TIMEOUT_MS;

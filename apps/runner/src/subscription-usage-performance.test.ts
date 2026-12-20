@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { performance } from "node:perf_hooks";
@@ -1587,6 +1587,349 @@ test("inherited CODEX_HOME identity is used instead of default ~/.codex when res
     manager.syncSources();
     const inv = await manager.refreshAll();
     assert.equal(inv[0]?.subscriptionIdentity, expectedInheritedFp, "identity must come from inherited CODEX_HOME, never default ~/.codex");
+    manager.shutdown();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("repointing Claude credential symlink during auth status authorization settles obsolete grant and waits for new HOME lane (#5346)", { skip: process.platform === "win32" }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), "wollipog-claude-status-repoint-"));
+  const dirA = join(dir, "claude-a");
+  const dirB = join(dir, "claude-b");
+  const linkHome = join(dir, "claude-moving-link");
+  mkdirSync(dirA);
+  mkdirSync(dirB);
+  symlinkSync(dirA, linkHome);
+
+  try {
+    let releaseHolderB!: () => void;
+    const holderBGate = new Promise<void>((resolve) => { releaseHolderB = resolve; });
+    let releaseMoverStatusAuth!: () => void;
+    let moverStatusAuthPaused = false;
+    const settledCounts: number[] = [];
+    const events: string[] = [];
+
+    const manager = new SubscriptionUsageManager({
+      runnerId: "runner-1",
+      agents: () => [claudeAgent()],
+      providerAccounts: () => [
+        { id: "holder-b", provider: "claude", label: "Holder B", authStatus: "authenticated" },
+        { id: "mover", provider: "claude", label: "Mover", authStatus: "authenticated" },
+      ],
+      resolveEnv: (_a, _d, _c, accountId) =>
+        accountId === "holder-b" ? { CLAUDE_CONFIG_DIR: dirB } : { CLAUDE_CONFIG_DIR: linkHome },
+      authorizeProbe: async (_a, env) => {
+        if (env.CLAUDE_CONFIG_DIR === linkHome && !moverStatusAuthPaused) {
+          moverStatusAuthPaused = true;
+          await new Promise<void>((resolve) => { releaseMoverStatusAuth = resolve; });
+          return {
+            cwd: dir,
+            settle: async (children) => { settledCounts.push(children.length); },
+          };
+        }
+        return { cwd: dir, settle: async () => {} };
+      },
+      resolveSubscriptionIdentity: async ({ env, authorize }) => {
+        await authorize();
+        const label = env.CLAUDE_CONFIG_DIR === dirB ? "B" : "M";
+        events.push(`${label}:status`);
+        return JSON.stringify(["claude", label === "B" ? "org-b" : "org-m", "user@example.test"]);
+      },
+      probeClaude: async (_a, env) => {
+        const label = env.CLAUDE_CONFIG_DIR === dirB ? "B" : "M";
+        events.push(`${label}:usage:start`);
+        if (label === "B") await holderBGate;
+        events.push(`${label}:usage:end`);
+        return {
+          subscription_type: "max",
+          rate_limits_available: true,
+          rate_limits: { five_hour: { utilization: label === "B" ? 20 : 30 } },
+        };
+      },
+      publish: () => {},
+      now: () => NOW,
+    });
+    manager.syncSources();
+
+    const pB = manager.refreshAccount("holder-b");
+    while (!events.includes("B:usage:start")) await new Promise((resolve) => setImmediate(resolve));
+
+    const pM = manager.refreshAccount("mover");
+    while (!moverStatusAuthPaused) await new Promise((resolve) => setImmediate(resolve));
+
+    // Repoint mover's symlink from dirA -> dirB while mover is awaiting auth status authorization!
+    unlinkSync(linkHome);
+    symlinkSync(dirB, linkHome);
+    releaseMoverStatusAuth();
+    await new Promise((resolve) => setTimeout(resolve, 35));
+
+    assert.deepEqual(settledCounts, [0], "obsolete auth status grant must settle with zero children");
+    assert.ok(!events.includes("M:status"), "auth status must not launch against dirB while holder-b holds lane B");
+
+    releaseHolderB();
+    await Promise.all([pB, pM]);
+    assert.ok(events.indexOf("B:usage:end") < events.indexOf("M:status"), "mover auth status starts only after lane B becomes free");
+    manager.shutdown();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("repointing Claude credential symlink during get_usage authorization reverifies new HOME identity and drops old org windows (#5346)", { skip: process.platform === "win32" }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), "wollipog-claude-reverify-"));
+  const dirA = join(dir, "claude-a");
+  const dirB = join(dir, "claude-b");
+  const linkHome = join(dir, "claude-link");
+  mkdirSync(dirA);
+  mkdirSync(dirB);
+  symlinkSync(dirA, linkHome);
+
+  try {
+    let clock = NOW;
+    let repointOnNextUsageAuth = false;
+    let isUsageAuthCall = false;
+    let statusCalls = 0;
+
+    const currentDir = () => realpathSync(linkHome);
+    const manager = new SubscriptionUsageManager({
+      runnerId: "runner-1",
+      agents: () => [claudeAgent()],
+      providerAccounts: () => [
+        { id: "acct", provider: "claude", label: "Shared Email", authStatus: "authenticated" },
+      ],
+      resolveEnv: () => ({ CLAUDE_CONFIG_DIR: linkHome }),
+      authorizeProbe: async () => {
+        if (repointOnNextUsageAuth && isUsageAuthCall) {
+          repointOnNextUsageAuth = false;
+          // Repoint symlink from A -> B while get_usage authorization is pending (within identity dedupe!).
+          unlinkSync(linkHome);
+          symlinkSync(dirB, linkHome);
+        }
+        return { cwd: dir, settle: async () => {} };
+      },
+      resolveSubscriptionIdentity: async ({ authorize }) => {
+        isUsageAuthCall = false;
+        await authorize();
+        isUsageAuthCall = true;
+        statusCalls += 1;
+        const org = currentDir() === realpathSync(dirA) ? "org-A" : "org-B";
+        return JSON.stringify(["claude", org, "same@example.test"]);
+      },
+      probeClaude: async () => {
+        const onA = currentDir() === realpathSync(dirA);
+        return {
+          subscription_type: "max",
+          rate_limits_available: true,
+          rate_limits: onA
+            ? { five_hour: { utilization: 15 }, seven_day_opus: { utilization: 88 } }
+            : { five_hour: { utilization: 42 } },
+        };
+      },
+      publish: () => {},
+      now: () => clock,
+    });
+    manager.syncSources();
+
+    // Seed snapshot on HOME A (org-A) with both five_hour and seven_day_opus windows.
+    const first = await manager.refreshAll();
+    const expectedOrgA = subscriptionIdentityFingerprint(JSON.stringify(["claude", "org-A", "same@example.test"]))!;
+    const expectedOrgB = subscriptionIdentityFingerprint(JSON.stringify(["claude", "org-B", "same@example.test"]))!;
+    assert.equal(first[0]?.subscriptionIdentity, expectedOrgA);
+    assert.deepEqual(first[0]?.buckets.map((b) => b.id).sort(), ["five_hour", "seven_day_opus"]);
+
+    // Advance past dedupe, start refresh on A; auth status verifies org-A, then symlink moves to B during get_usage auth.
+    clock += SUBSCRIPTION_USAGE_REFRESH_DEDUPE_MS + 1_000;
+    statusCalls = 0;
+    repointOnNextUsageAuth = true;
+    const second = await manager.refreshAll();
+    assert.equal(statusCalls, 2, "lane retry must re-run identity verification on HOME B despite identity dedupe window");
+    assert.equal(second[0]?.subscriptionIdentity, expectedOrgB, "snapshot must carry HOME B's canonical org fingerprint");
+    assert.deepEqual(second[0]?.buckets.map((b) => b.id), ["five_hour"], "HOME A's extra seven_day_opus window must be dropped");
+    assert.equal(second[0]?.buckets[0]?.usedPercent, 42);
+    manager.shutdown();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("repointing Codex credential symlink during usage authorization reverifies new HOME identity and drops old account windows (#5346)", { skip: process.platform === "win32" }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), "wollipog-codex-reverify-"));
+  const dirA = join(dir, "codex-a");
+  const dirB = join(dir, "codex-b");
+  const linkHome = join(dir, "codex-link");
+  mkdirSync(dirA);
+  mkdirSync(dirB);
+  const makeJwt = (user: string, acct: string) => {
+    const h = Buffer.from(JSON.stringify({ alg: "none" })).toString("base64url");
+    const p = Buffer.from(JSON.stringify({
+      sub: user,
+      email: "same@example.test",
+      "https://api.openai.com/auth": { chatgpt_user_id: user, chatgpt_account_id: acct },
+    })).toString("base64url");
+    return `${h}.${p}.sig`;
+  };
+  writeFileSync(join(dirA, "auth.json"), JSON.stringify({
+    auth_mode: "chatgpt",
+    tokens: { id_token: makeJwt("user-same", "acct-A") },
+  }));
+  writeFileSync(join(dirB, "auth.json"), JSON.stringify({
+    auth_mode: "chatgpt",
+    tokens: { id_token: makeJwt("user-same", "acct-B") },
+  }));
+  symlinkSync(dirA, linkHome);
+
+  try {
+    let clock = NOW;
+    let repointOnNextUsageAuth = false;
+    const currentDir = () => realpathSync(linkHome);
+    const manager = new SubscriptionUsageManager({
+      runnerId: "runner-1",
+      agents: () => [codexAgent()],
+      providerAccounts: () => [
+        { id: "acct", provider: "codex", label: "Shared Email", authStatus: "authenticated" },
+      ],
+      resolveEnv: () => ({ CODEX_HOME: linkHome }),
+      authorizeProbe: async () => {
+        if (repointOnNextUsageAuth) {
+          repointOnNextUsageAuth = false;
+          unlinkSync(linkHome);
+          symlinkSync(dirB, linkHome);
+        }
+        return { cwd: dir, settle: async () => {} };
+      },
+      resolveSubscriptionIdentity: readSubscriptionIdentity,
+      probeCodex: async () => {
+        const onA = currentDir() === realpathSync(dirA);
+        return {
+          state: "available",
+          plan: "pro",
+          accountLabel: "Shared Email",
+          rateLimits: onA
+            ? {
+                rateLimits: {
+                  limitId: "codex",
+                  primary: { usedPercent: 18, windowDurationMins: 300 },
+                  secondary: { usedPercent: 77, windowDurationMins: 10080 },
+                },
+              }
+            : {
+                rateLimits: {
+                  limitId: "codex",
+                  primary: { usedPercent: 33, windowDurationMins: 300 },
+                },
+              },
+        };
+      },
+      publish: () => {},
+      now: () => clock,
+    });
+    manager.syncSources();
+
+    const first = await manager.refreshAll();
+    const expectedAcctA = subscriptionIdentityFingerprint(JSON.stringify(["codex", "user-same", "acct-A"]))!;
+    const expectedAcctB = subscriptionIdentityFingerprint(JSON.stringify(["codex", "user-same", "acct-B"]))!;
+    assert.equal(first[0]?.subscriptionIdentity, expectedAcctA);
+    assert.equal(first[0]?.buckets.length, 2, "HOME A has both primary and secondary windows");
+
+    clock += SUBSCRIPTION_USAGE_REFRESH_DEDUPE_MS + 1_000;
+    repointOnNextUsageAuth = true;
+    const second = await manager.refreshAll();
+    assert.equal(second[0]?.subscriptionIdentity, expectedAcctB, "lane retry must reverify HOME B's Codex identity");
+    assert.equal(second[0]?.buckets.length, 1, "HOME A's extra secondary window must be dropped on account switch");
+    assert.equal(second[0]?.buckets[0]?.usedPercent, 33);
+    manager.shutdown();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("replaced Claude executable during get_usage authorization clears identity dedupe so rediscovered v2 reverifies orgId immediately (#5346)", { skip: process.platform === "win32" }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), "wollipog-claude-usage-auth-replace-"));
+  const fakeClaude = join(dir, "fake-claude.cjs");
+  const markerPath = join(dir, "invocations.log");
+  const writeFakeClaude = (tag: string, orgId: string, utilization: number) => {
+    writeFileSync(fakeClaude, `#!${process.execPath}
+const fs = require("node:fs");
+fs.appendFileSync(${JSON.stringify(markerPath)}, ${JSON.stringify(tag)} + ":" + process.argv.slice(2).join(" ") + "\\n");
+if (process.argv[2] === "auth") {
+  process.stdout.write(JSON.stringify({ loggedIn: true, authMethod: "claude.ai", apiProvider: "firstParty", email: "same@example.test", orgId: ${JSON.stringify(orgId)} }) + "\\n");
+  process.exit(0);
+}
+process.stdin.on("data", (chunk) => {
+  for (const line of String(chunk).split("\\n").filter(Boolean)) {
+    const msg = JSON.parse(line);
+    if (msg.type === "control_request" && msg.request?.subtype === "get_usage") {
+      process.stdout.write(JSON.stringify({
+        type: "control_response",
+        response: { subtype: "success", request_id: msg.request_id, response: { subscription_type: "max", rate_limits_available: true, rate_limits: { five_hour: { utilization: ${utilization} } } } },
+      }) + "\\n");
+    }
+  }
+});
+`);
+    chmodSync(fakeClaude, 0o755);
+  };
+  writeFakeClaude("v1", "org-v1", 11);
+
+  try {
+    const clock = NOW;
+    let currentTargetIdentity = executableTargetIdentity(fakeClaude)!;
+    let authCallCount = 0;
+    let releaseUsageAuth!: () => void;
+    let usageAuthPaused = false;
+    let targetChangedCount = 0;
+
+    const manager = new SubscriptionUsageManager({
+      runnerId: "runner-1",
+      agents: () => [claudeAgent({
+        command: fakeClaude,
+        installation: { id: "inst-claude", path: fakeClaude, via: "path", targetIdentity: currentTargetIdentity },
+      })],
+      providerAccounts: () => [{ id: "personal", provider: "claude", label: "Personal", authStatus: "authenticated" }],
+      resolveEnv: () => ({ PATH: process.env.PATH ?? "", CLAUDE_CONFIG_DIR: dir }),
+      authorizeProbe: async () => {
+        authCallCount += 1;
+        // Call 1 = v1 auth status (succeeds); Call 2 = v1 get_usage (pause while executable is replaced).
+        if (authCallCount === 2) {
+          usageAuthPaused = true;
+          await new Promise<void>((resolve) => { releaseUsageAuth = resolve; });
+        }
+        return { cwd: dir, settle: async () => {} };
+      },
+      resolveSubscriptionIdentity: readSubscriptionIdentity,
+      onTargetChanged: () => { targetChangedCount += 1; },
+      publish: () => {},
+      now: () => clock,
+    });
+    manager.syncSources();
+
+    const first = manager.refreshAll();
+    while (!usageAuthPaused) await new Promise((resolve) => setImmediate(resolve));
+
+    // Replace binary on disk with v2 reporting org-v2 while get_usage authorization is pending.
+    writeFakeClaude("v2", "org-v2", 61);
+    releaseUsageAuth();
+    const blocked = await first;
+    assert.equal(targetChangedCount, 1);
+    assert.equal(blocked[0]?.state, "unavailable");
+    const logAfterBlock = readFileSync(markerPath, "utf8");
+    assert.ok(!logAfterBlock.includes("v2:"), `replaced binary must not run before rediscovery:\n${logAfterBlock}`);
+
+    // Rediscover v2 and refresh IMMEDIATELY without advancing the clock.
+    currentTargetIdentity = executableTargetIdentity(fakeClaude)!;
+    manager.syncSources();
+    const recovered = await manager.refreshAll();
+    const expectedOrgV2 = subscriptionIdentityFingerprint(JSON.stringify(["claude", "same@example.test", "org-v2"]))!;
+    assert.equal(recovered[0]?.state, "available");
+    assert.equal(recovered[0]?.subscriptionIdentity, expectedOrgV2, "rediscovered v2 must publish v2's orgId fingerprint");
+    assert.equal(recovered[0]?.buckets[0]?.usedPercent, 61);
+
+    const logLines = readFileSync(markerPath, "utf8").trim().split("\n");
+    const v2AuthIndex = logLines.findIndex((line) => line.startsWith("v2:auth "));
+    const v2UsageIndex = logLines.findIndex((line) => line.startsWith("v2:") && !line.startsWith("v2:auth "));
+    assert.ok(v2AuthIndex !== -1, `v2 must run auth status before get_usage:\n${logLines.join("\n")}`);
+    assert.ok(v2UsageIndex > v2AuthIndex, `v2 auth status must precede get_usage:\n${logLines.join("\n")}`);
     manager.shutdown();
   } finally {
     rmSync(dir, { recursive: true, force: true });
