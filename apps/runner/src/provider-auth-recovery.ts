@@ -95,6 +95,10 @@ export interface ProviderAuthRecoveryController {
   inspect?(meta: SessionMeta, observer?: ProviderProcessObserver): Promise<ProviderAuthIdentityInspection>;
   /** Optional cache invalidation hook called when a scope parks on an authentication error. */
   invalidateScope?(scopeId: string): void;
+  /** Monotonic sequence counter for probes; lets callers detect scope invalidation across awaits. */
+  probeSequence?(): number;
+  /** Highest probe sequence invalidated for `scopeId` so far. */
+  scopeInvalidationVersion?(scopeId: string): number;
   startLogin(meta: SessionMeta): Promise<"completed" | "cancelled" | "failed">;
   cancel(scopeId: string): boolean;
 }
@@ -504,6 +508,14 @@ class NativeProviderAuthRecovery implements ProviderAuthRecoveryController {
    * scope (called on sign-in, live provider auth failure, or explicit recovery). */
   invalidateScope(scopeId: string): void {
     this.invalidateScopeThrough(scopeId, this.nextProbeSeq);
+  }
+
+  probeSequence(): number {
+    return this.nextProbeSeq;
+  }
+
+  scopeInvalidationVersion(scopeId: string): number {
+    return this.invalidatedThroughSeq.get(scopeId) ?? 0;
   }
 
   private fileStatFingerprint(path: string): string {

@@ -26562,7 +26562,9 @@ export class SessionManager {
         : "provider authentication identity could not be confirmed";
       this.log(`${logLabel} for ${boundedSessionIdForLog(current.sessionId)}: ${reason}`);
       if (approvedAuthentication) approvedAuthentication.reparked = "preflight";
-      this.parkProviderAuthentication(current, scope, "launch", "not_delivered", reason);
+      // Identity mismatch means the scope IS authenticated (just as a different account); do not
+      // invalidate the shared scope and disrupt another session's matching Retry.
+      this.parkProviderAuthentication(current, scope, "launch", "not_delivered", reason, false, false);
       return false;
     }
     if (current.providerAuthBlock) {
@@ -27197,6 +27199,7 @@ export class SessionManager {
       const isCurrent = () => !timedOut && ownerIsCurrent();
       let timer: ReturnType<typeof setTimeout> | undefined;
       let observation: ProviderAuthObservation;
+      let probeSeqBefore = this.providerAuthRecovery!.probeSequence?.() ?? 0;
       try {
         observation = await Promise.race([
           (async (): Promise<ProviderAuthObservation> => {
@@ -27212,6 +27215,7 @@ export class SessionManager {
               if (!isCurrent() || this.providerAuthRecovery!.describe(owner)?.id !== scopeId) {
                 return { status: "unknown" };
               }
+              probeSeqBefore = this.providerAuthRecovery!.probeSequence?.() ?? 0;
               return await this.providerAuthRecovery!.revalidate(owner, preparationHome, { fresh: true });
             } finally {
               await preparationHome.settle();
@@ -27239,6 +27243,9 @@ export class SessionManager {
             observation,
           ).matches) return;
       if (!await this.waitForAuthenticationTurnSettlement(owner.sessionId)) return;
+      // Re-verify the scope was not invalidated (e.g. a newer confirmed sign-out) while awaiting
+      // canceled turn settlement.
+      if ((this.providerAuthRecovery?.scopeInvalidationVersion?.(scopeId) ?? 0) > probeSeqBefore) return;
       if (this.shuttingDown ||
           this.store.readMeta(owner.sessionId)?.providerAuthBlock?.recoveryId !== current.providerAuthBlock.recoveryId) return;
       await this.completeProviderAuthentication(
@@ -27247,6 +27254,9 @@ export class SessionManager {
         observation,
         false,
         "auth:automatic-retry",
+        false,
+        undefined,
+        probeSeqBefore,
       );
     }).catch((error) => {
       this.log(`automatic provider authentication revalidation failed: ${errText(error)}`);
@@ -27453,6 +27463,7 @@ export class SessionManager {
       // (#3238). A sign-in in between runs under the login supervisor's own lease.
       const preparationHome = this.launchPreparationProviderHome();
       let observation: ProviderAuthObservation;
+      let probeSeqBefore = controller.probeSequence?.() ?? 0;
       try {
         this.providerAuthPreparations.set(block.credentialScopeId, preparation);
         try {
@@ -27493,6 +27504,7 @@ export class SessionManager {
             return;
           }
         }
+        probeSeqBefore = controller.probeSequence?.() ?? 0;
         observation = await controller.revalidate(meta, preparationHome, { fresh: true });
       } finally {
         await preparationHome.settle();
@@ -27529,6 +27541,10 @@ export class SessionManager {
         this.emitProviderAuthenticationCard(meta, block, "The canceled provider turn is still settling. Recheck in a moment.");
         return;
       }
+      if ((controller.scopeInvalidationVersion?.(block.credentialScopeId) ?? 0) > probeSeqBefore) {
+        this.emitProviderAuthenticationCard(meta, block, "The provider could not prove authentication in this credential scope.");
+        return;
+      }
       await this.completeProviderAuthentication(
         sessionId,
         block,
@@ -27537,6 +27553,7 @@ export class SessionManager {
         optionId,
         false,
         decidedBy,
+        probeSeqBefore,
       );
     } finally {
       this.providerAuthOperations.delete(block.credentialScopeId);
@@ -27704,6 +27721,7 @@ export class SessionManager {
     // Who chose the target's action (#2742). Other sessions sharing the credential scope recover
     // automatically, which nobody chose, so their outcomes stay unnamed.
     targetResolvedBy?: PermissionResolver,
+    probeSeqBefore?: number,
   ): Promise<void> {
     const candidates = targetOnly
       ? this.store.listSessions().filter((meta) => meta.sessionId === targetSessionId)
@@ -27772,6 +27790,10 @@ export class SessionManager {
         }
         meta = current;
         block = current.providerAuthBlock;
+        if (probeSeqBefore !== undefined &&
+            (this.providerAuthRecovery?.scopeInvalidationVersion?.(block.credentialScopeId) ?? 0) > probeSeqBefore) {
+          return;
+        }
       }
       const retry = block.delivery === "not_delivered" && block.retry &&
         meta.providerAuthRetryAttemptedRecoveryId !== block.recoveryId

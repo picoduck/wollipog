@@ -991,3 +991,264 @@ test("older positive automatic recheck cannot clear active session recovery bloc
   assert.equal(stillBlocked.status, "input_required");
   assert.deepEqual(deliveredPrompts, [], "queued work must stay parked while the scope is signed out");
 });
+
+test("positive automatic recheck resolved while canceled turn settles cannot clear recovery after sign-out", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "wollipog-settle-signout-"));
+  chmodSync(root, 0o700);
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const dataDir = join(root, "data");
+  const homeDir = join(root, "home");
+  mkdirSync(dataDir, { recursive: true });
+  mkdirSync(homeDir, { recursive: true });
+
+  const pendingProbes: Array<(result: { stdout: string; stderr: string }) => void> = [];
+  const controller = createRunnerProviderAuthRecovery(
+    { dataDir },
+    () => new Promise((resolve) => { pendingProbes.push(resolve); }),
+    undefined,
+    () => false,
+  );
+  const store = new SessionStore(join(dataDir, "sessions"));
+  const deliveredPrompts: string[] = [];
+  let activeCallbacks: { onAuthenticationFailure?: () => void } | undefined;
+  let releaseRunningTurn!: () => void;
+  let markRunningTurnStarted!: () => void;
+  const runningTurnStarted = new Promise<void>((resolve) => { markRunningTurnStarted = resolve; });
+  const runningTurnGate = new Promise<void>((resolve) => { releaseRunningTurn = resolve; });
+  const driverFactory = (_driver: unknown, _options: unknown, callbacks: { onAuthenticationFailure?: () => void }) => {
+    let alive = true;
+    activeCallbacks = callbacks;
+    return {
+      pid: 4245,
+      initialize: async () => {},
+      newSession: async () => {},
+      resumeSession: async () => {},
+      prompt: async (text: string) => {
+        deliveredPrompts.push(text);
+        if (text === "in-flight turn") {
+          markRunningTurnStarted();
+          await runningTurnGate;
+        }
+        return { stopReason: "end_turn" as const };
+      },
+      cancel: () => {},
+      dispose: () => { alive = false; },
+      isAlive: () => alive,
+      setConfig: () => {},
+      resolvePermission: () => false,
+      agentSessionId: () => "claude-thread-settle",
+    };
+  };
+  const mgr = new SessionManager(
+    () => {},
+    () => {},
+    store,
+    "runner-test",
+    undefined,
+    driverFactory as never,
+    dataDir,
+    4,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    [],
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    controller,
+  );
+  t.after(() => {
+    releaseRunningTurn?.();
+    mgr.shutdownAll();
+  });
+
+  const sharedEnv = { HOME: homeDir, CLAUDE_CONFIG_DIR: homeDir };
+  const activeStart = mgr.start({
+    sessionId: "s_active_settle",
+    workspaceId: "ws_1",
+    workspacePath: root,
+    agentId: "claude-code",
+    command: "claude",
+    args: [],
+    env: sharedEnv,
+    useWorktree: false,
+    driver: "claude-code",
+    context: { kind: "native" },
+  });
+  for (let i = 0; i < 100 && pendingProbes.length < 1; i++) await delay(10);
+  pendingProbes[0]!({ stdout: JSON.stringify({ loggedIn: true, email: "person@example.test" }), stderr: "" });
+  assert.equal(await activeStart, true);
+
+  // Start a running turn, hold it pending, trigger auth failure, and queue a follow-up prompt.
+  mgr.prompt("s_active_settle", "in-flight turn");
+  await runningTurnStarted;
+  activeCallbacks?.onAuthenticationFailure?.();
+  mgr.prompt("s_active_settle", "queued while turn settles");
+  for (let i = 0; i < 100 && pendingProbes.length < 2; i++) await delay(10);
+  assert.equal(pendingProbes.length, 2, "silent automatic recheck must be in flight");
+
+  // Resolve the silent probe as authenticated WHILE the canceled turn is still pending.
+  pendingProbes[1]!({ stdout: JSON.stringify({ loggedIn: true, email: "person@example.test" }), stderr: "" });
+  await delay(30);
+
+  // Before the turn settles, a second same-scope launch confirms sign-out.
+  const signOutLaunch = mgr.start({
+    sessionId: "s_signout_during_settle",
+    workspaceId: "ws_1",
+    workspacePath: root,
+    agentId: "claude-code",
+    command: "claude",
+    args: [],
+    env: sharedEnv,
+    useWorktree: false,
+    driver: "claude-code",
+    context: { kind: "native" },
+  });
+  for (let i = 0; i < 100 && pendingProbes.length < 3; i++) await delay(10);
+  pendingProbes[2]!({ stdout: JSON.stringify({ loggedIn: false }), stderr: "" });
+  assert.equal(await signOutLaunch, false);
+
+  // Now let the canceled turn settle.
+  releaseRunningTurn();
+  await delay(100);
+
+  const stillBlocked = store.readMeta("s_active_settle")!;
+  assert.ok(stillBlocked.providerAuthBlock, "recovery block must remain when sign-out arrived during turn settlement");
+  assert.equal(stillBlocked.status, "input_required");
+  assert.deepEqual(deliveredPrompts, ["in-flight turn"], "queued prompt must never reach the driver after sign-out");
+});
+
+test("identity mismatch on another same-scope session does not invalidate a valid Retry", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "wollipog-mismatch-retry-"));
+  chmodSync(root, 0o700);
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const dataDir = join(root, "data");
+  const homeDir = join(root, "home");
+  mkdirSync(dataDir, { recursive: true });
+  mkdirSync(homeDir, { recursive: true });
+
+  const pendingProbes: Array<(result: { stdout: string; stderr: string }) => void> = [];
+  const controller = createRunnerProviderAuthRecovery(
+    { dataDir },
+    () => new Promise((resolve) => { pendingProbes.push(resolve); }),
+    undefined,
+    () => false,
+  );
+  const store = new SessionStore(join(dataDir, "sessions"));
+  const driverFactory = () => {
+    let alive = true;
+    return {
+      pid: 4246,
+      initialize: async () => {},
+      newSession: async () => {},
+      resumeSession: async () => {},
+      prompt: async () => ({ stopReason: "end_turn" as const }),
+      cancel: () => {},
+      dispose: () => { alive = false; },
+      isAlive: () => alive,
+      setConfig: () => {},
+      resolvePermission: () => false,
+      agentSessionId: () => "claude-thread-mismatch",
+    };
+  };
+  const mgr = new SessionManager(
+    () => {},
+    () => {},
+    store,
+    "runner-test",
+    undefined,
+    driverFactory as never,
+    dataDir,
+    4,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    [],
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    controller,
+  );
+  t.after(() => mgr.shutdownAll());
+
+  const sharedEnv = { HOME: homeDir, CLAUDE_CONFIG_DIR: homeDir };
+  const specA = {
+    sessionId: "s_acct_a",
+    workspaceId: "ws_1",
+    workspacePath: root,
+    agentId: "claude-code",
+    command: "claude",
+    args: [],
+    env: sharedEnv,
+    useWorktree: false,
+    driver: "claude-code" as const,
+    context: { kind: "native" as const },
+  };
+  const specB = { ...specA, sessionId: "s_acct_b" };
+
+  // Record account A on Session A and account B on Session B.
+  const startA = mgr.start(specA);
+  for (let i = 0; i < 100 && pendingProbes.length < 1; i++) await delay(10);
+  pendingProbes[0]!({ stdout: JSON.stringify({ loggedIn: true, email: "account-a@example.test" }), stderr: "" });
+  assert.equal(await startA, true);
+
+  const startB = mgr.start(specB);
+  for (let i = 0; i < 100 && pendingProbes.length < 2; i++) await delay(10);
+  pendingProbes[1]!({ stdout: JSON.stringify({ loggedIn: true, email: "account-b@example.test" }), stderr: "" });
+  assert.equal(await startB, true);
+
+  // Stop both and park Session A on sign-out.
+  mgr.stop("s_acct_a");
+  mgr.stop("s_acct_b");
+  mgr.prompt("s_acct_a", "park session A");
+  for (let i = 0; i < 100 && pendingProbes.length < 3; i++) await delay(10);
+  pendingProbes[2]!({ stdout: JSON.stringify({ loggedIn: false }), stderr: "" });
+  for (let i = 0; i < 100 && !store.readMeta("s_acct_a")?.providerAuthBlock; i++) await delay(10);
+  const parkedA = store.readMeta("s_acct_a")!;
+  assert.ok(parkedA.providerAuthBlock);
+
+  // User signs in as account A and clicks Retry on Session A.
+  mgr.resolvePermission("s_acct_a", parkedA.pendingApproval!.requestId, "auth:revalidate", undefined, { kind: "user", userId: "usr_1" });
+  for (let i = 0; i < 100 && pendingProbes.length < 4; i++) await delay(10);
+  assert.equal(pendingProbes.length, 4, "Session A Retry probe must be pending");
+
+  // While Session A's Retry is pending, Session B relaunches, observes account A, and parks for identity mismatch.
+  mgr.prompt("s_acct_b", "relaunch session B");
+  for (let i = 0; i < 100 && pendingProbes.length < 5; i++) await delay(10);
+  pendingProbes[4]!({ stdout: JSON.stringify({ loggedIn: true, email: "account-a@example.test" }), stderr: "" });
+  for (let i = 0; i < 100 && !store.readMeta("s_acct_b")?.providerAuthBlock?.identityMismatch; i++) await delay(10);
+  assert.equal(store.readMeta("s_acct_b")?.providerAuthBlock?.identityMismatch, true);
+
+  // Now resolve Session A's Retry with account A; Session A must clear its block while Session B stays blocked.
+  pendingProbes[3]!({ stdout: JSON.stringify({ loggedIn: true, email: "account-a@example.test" }), stderr: "" });
+  let nextProbe = 5;
+  for (let i = 0; i < 100; i++) {
+    while (nextProbe < pendingProbes.length) {
+      pendingProbes[nextProbe++]!({ stdout: JSON.stringify({ loggedIn: true, email: "account-a@example.test" }), stderr: "" });
+    }
+    const latestA = store.readMeta("s_acct_a");
+    if (latestA && !latestA.providerAuthBlock && latestA.status !== "input_required") break;
+    await delay(10);
+  }
+  assert.equal(store.readMeta("s_acct_a")?.providerAuthBlock, undefined, "Session A Retry must clear its block despite Session B's mismatch");
+  assert.notEqual(store.readMeta("s_acct_a")?.status, "input_required");
+  assert.equal(store.readMeta("s_acct_b")?.providerAuthBlock?.identityMismatch, true, "Session B must stay blocked for identity mismatch");
+});
