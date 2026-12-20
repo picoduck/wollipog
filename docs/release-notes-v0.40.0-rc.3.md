@@ -18,6 +18,7 @@ RC2 was never published because the runner failed its startup check on Intel Mac
 
 ## Runners and Recovery
 
+- **Connections** shows available Claude Code and Codex updates for online Machines. On a native POSIX runner configured for [operator-approved harness releases](https://github.com/picoduck/wollipog/blob/v0.40.0-rc.3/docs/runner-updates.md#operator-approved-harness-releases), an owner or admin with Machine management access can activate a staged version after sessions finish. Other installations continue to use their existing update tools.
 - Runners recheck the selected worktree before starting a provider and keep heartbeats responsive while campaigns relaunch. Google Antigravity can continue a task in a new conversation after a worktree switch.
 - With protocol v437 or later on both the control plane and runner, [Antigravity Worktree Auto](https://github.com/picoduck/wollipog/blob/v0.40.0-rc.3/docs/DRIVERS.md) can approve a one-time read of an assigned skill’s `SKILL.md`. The runner checks that Antigravity can invoke the skill and that the installed copy is read-only and matches the synced version. Manual-only skills, modified copies and neighboring files still require approval.
 - The runner no longer uses the `gemini` command on your PATH to detect an installed Gemini CLI for the ACP Registry. The sample runner configuration also drops Gemini CLI. This change leaves Gemini models in Google Antigravity unaffected.
@@ -32,7 +33,9 @@ Headless installations can select this candidate with `wollipog service upgrade 
 
 ## Upgrade and Rollback
 
-Before upgrading, stop writers and back up the control-plane database, separately stored artifacts, and runner configuration and data. Keep the previous binaries and dashboard bundle. Upgrade the control plane and dashboard first, then the standalone and remote runners. This candidate uses protocol v437. Standing historical evidence verification requires protocol v434 or later on the control plane, owner's web client, and receiving runner. GitLab follow-up publication requires a v436 or newer target runner.
+Before upgrading, stop writers and back up the control-plane database, separately stored artifacts, and runner configuration and data. Keep the previous binaries and dashboard bundle. Upgrade the control plane and dashboard first, then the standalone and remote runners.
+
+RC3 includes protocol v438 for operator-approved harness updates. The highest numbered entry in the [tagged protocol ledger](https://github.com/picoduck/wollipog/blob/v0.40.0-rc.3/packages/protocol/src/protocol-version.ts) gives the exact version shipped. Standing historical evidence verification requires protocol v434 or later on the control plane, owner's web client, and receiving runner. GitLab follow-up publication requires a v436 or newer target runner.
 
 If archived-history retention is enabled, capable runners trim full logs after control-plane pruning, including for previously pruned sessions. Back up runner data or disable the policy before upgrading if you need the full logs. **Reprocess** cannot restore trimmed logs. Older runners refuse manifest format 2. See [Archived-History Retention](https://github.com/picoduck/wollipog/blob/v0.40.0-rc.3/docs/archived-history-retention.md#runner-logs-and-upgrades).
 
