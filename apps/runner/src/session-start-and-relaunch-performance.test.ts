@@ -736,3 +736,138 @@ test("stale Claude launch-preflight negative reply neither parks launching sessi
   assert.equal(await launchWithInspection, false, "confirmed sign-out must still park the launch after an inconclusive inspection");
   assert.ok(store.readMeta("s_launch_signout")?.providerAuthBlock, "s_launch_signout must record an authentication block");
 });
+
+test("stale launch denial across inconclusive inspection does not invalidate first Retry after terminal sign-in", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "wollipog-terminal-retry-auth-"));
+  chmodSync(root, 0o700);
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const dataDir = join(root, "data");
+  const homeDir = join(root, "home");
+  mkdirSync(dataDir, { recursive: true });
+  mkdirSync(homeDir, { recursive: true });
+
+  const pendingProbes: Array<(result: { stdout: string; stderr: string }) => void> = [];
+  const controller = createRunnerProviderAuthRecovery(
+    { dataDir },
+    () => new Promise((resolve) => { pendingProbes.push(resolve); }),
+    undefined,
+    () => false,
+  );
+  const store = new SessionStore(join(dataDir, "sessions"));
+  const driverFactory = () => {
+    let alive = true;
+    return {
+      pid: 4243,
+      initialize: async () => {},
+      newSession: async () => {},
+      resumeSession: async () => {},
+      prompt: async () => ({ stopReason: "end_turn" as const }),
+      cancel: () => {},
+      dispose: () => { alive = false; },
+      isAlive: () => alive,
+      setConfig: () => {},
+      resolvePermission: () => false,
+      agentSessionId: () => "claude-thread-terminal",
+    };
+  };
+  const mgr = new SessionManager(
+    () => {},
+    () => {},
+    store,
+    "runner-test",
+    undefined,
+    driverFactory as never,
+    dataDir,
+    4,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    [],
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    controller,
+  );
+  t.after(() => mgr.shutdownAll());
+
+  const sharedEnv = { HOME: homeDir, CLAUDE_CONFIG_DIR: homeDir };
+  const recoverSpec = {
+    sessionId: "s_terminal_recover",
+    workspaceId: "ws_1",
+    workspacePath: root,
+    agentId: "claude-code",
+    command: "claude",
+    args: [],
+    env: sharedEnv,
+    useWorktree: false,
+    driver: "claude-code" as const,
+    context: { kind: "native" as const },
+  };
+  // Establish baseline identity, then park s_terminal_recover on authentication required.
+  const initialLaunch = mgr.start(recoverSpec);
+  for (let i = 0; i < 100 && pendingProbes.length < 1; i++) await delay(10);
+  pendingProbes[0]!({ stdout: JSON.stringify({ loggedIn: true, email: "person@example.test" }), stderr: "" });
+  assert.equal(await initialLaunch, true);
+  mgr.stop("s_terminal_recover");
+  mgr.prompt("s_terminal_recover", "park on sign-out");
+  for (let i = 0; i < 100 && pendingProbes.length < 2; i++) await delay(10);
+  pendingProbes[1]!({ stdout: JSON.stringify({ loggedIn: false }), stderr: "" });
+  for (let i = 0; i < 100 && !store.readMeta("s_terminal_recover")?.providerAuthBlock; i++) await delay(10);
+  const parked = store.readMeta("s_terminal_recover")!;
+  assert.ok(parked.providerAuthBlock);
+  const retryRequestId = parked.pendingApproval!.requestId;
+
+  // Start a second same-scope launch whose negative probe is delayed across an inconclusive inspection.
+  const heldLaunch = mgr.start({
+    sessionId: "s_launch_before_terminal_retry",
+    workspaceId: "ws_1",
+    workspacePath: root,
+    agentId: "claude-code",
+    command: "claude",
+    args: [],
+    env: sharedEnv,
+    useWorktree: false,
+    driver: "claude-code",
+    context: { kind: "native" },
+  });
+  for (let i = 0; i < 100 && pendingProbes.length < 3; i++) await delay(10);
+  assert.equal(pendingProbes.length, 3);
+
+  const inspectBeforeRetry = controller.inspect!(parked);
+  for (let i = 0; i < 100 && pendingProbes.length < 4; i++) await delay(10);
+  pendingProbes[3]!({ stdout: "{}", stderr: "" });
+  assert.equal((await inspectBeforeRetry).observation.status, "unknown");
+
+  // User completes terminal sign-in (signInGeneration unchanged) and clicks Retry (auth:revalidate).
+  mgr.resolvePermission("s_terminal_recover", retryRequestId, "auth:revalidate", undefined, { kind: "user", userId: "usr_1" });
+  for (let i = 0; i < 100 && pendingProbes.length < 5; i++) await delay(10);
+  assert.equal(pendingProbes.length, 5);
+
+  // Release the held stale launch denial WHILE Retry's fresh probe is pending.
+  pendingProbes[2]!({ stdout: JSON.stringify({ loggedIn: false }), stderr: "" });
+  assert.equal(await heldLaunch, false);
+
+  // Return loggedIn: true with expected identity to Retry; first Retry must clear the auth block.
+  pendingProbes[4]!({ stdout: JSON.stringify({ loggedIn: true, email: "person@example.test" }), stderr: "" });
+  let nextProbe = 5;
+  for (let i = 0; i < 100; i++) {
+    while (nextProbe < pendingProbes.length) {
+      pendingProbes[nextProbe++]!({ stdout: JSON.stringify({ loggedIn: true, email: "person@example.test" }), stderr: "" });
+    }
+    const afterRetry = store.readMeta("s_terminal_recover");
+    if (afterRetry && !afterRetry.providerAuthBlock && afterRetry.status !== "input_required") break;
+    await delay(10);
+  }
+  const afterRetry = store.readMeta("s_terminal_recover")!;
+  assert.equal(afterRetry.providerAuthBlock, undefined, "first Retry after terminal sign-in must clear authentication block");
+  assert.notEqual(afterRetry.status, "input_required");
+});

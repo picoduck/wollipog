@@ -702,11 +702,14 @@ class NativeProviderAuthRecovery implements ProviderAuthRecoveryController {
       }
       const currentGeneration = this.scopeGeneration.get(scope.id) ?? 0;
       if (observation.status === "authenticated") {
-        // Fence stale positive results whenever the scope was invalidated or superseded while in flight.
-        if (currentGeneration !== startedGeneration) {
+        // Fence stale cached/coalesced (!options.fresh) positive results whenever the scope was
+        // invalidated or superseded while in flight. Explicit `{ fresh: true }` checks (Retry,
+        // post-sign-in recheck, approved launches) run their own uncoalesced CLI probe and return
+        // their own observed result while still skipping cache population if the generation moved.
+        if (!options.fresh && currentGeneration !== startedGeneration) {
           return { status: "unknown" };
         }
-        if (cacheable) {
+        if (cacheable && currentGeneration === startedGeneration) {
           this.positiveAuthCache.set(scope.id, {
             fingerprint: fingerprint!,
             observation,
@@ -764,18 +767,14 @@ class NativeProviderAuthRecovery implements ProviderAuthRecoveryController {
     }
     const inspected = claudeInspection({ stdout, stderr: "" }, this.digestKey, this.evidenceVersion);
     const currentGeneration = this.scopeGeneration.get(scope.id) ?? 0;
-    if (inspected.observation.status === "authenticated") {
-      if (currentGeneration !== startedGeneration) {
+    if (inspected.observation.status !== "authenticated") {
+      if (currentGeneration === startedGeneration) {
+        this.bumpScopeGeneration(scope.id);
+      }
+      if (inspected.observation.status === "unauthenticated" &&
+          (this.signInGeneration.get(scope.id) ?? 0) !== startedSignInGeneration) {
         return { observation: { status: "unknown" }, emailSupported: true, email: null };
       }
-      return { ...inspected, emailSupported: true };
-    }
-    if (currentGeneration === startedGeneration) {
-      this.bumpScopeGeneration(scope.id);
-    }
-    if (inspected.observation.status === "unauthenticated" &&
-        (this.signInGeneration.get(scope.id) ?? 0) !== startedSignInGeneration) {
-      return { observation: { status: "unknown" }, emailSupported: true, email: null };
     }
     return { ...inspected, emailSupported: true };
   }
