@@ -12904,7 +12904,7 @@ export class SessionsService {
     if (!ownerRule.ok) return fail(ownerRule.message, 400);
     // A choice offered as an approval is refused before the credential screen or any forge read (v439).
     const choice = this.newApprovalChoiceRefusalFor(sessionId, request);
-    if (choice) return fail(choice, 400);
+    if (choice) return fail(choice.message, choice.status);
     const normalized = normalizeWorkflowDecisionSnapshot(request?.resourceSnapshot);
     // Asking anyone to approve what no login may carry out helps no one (#4319). The exception replaces
     // an armed merge left out after arming, which is how its session gets its shell back.
@@ -16062,7 +16062,7 @@ export class SessionsService {
     // New only, like the artifact rule below: an approval names one action, Approve or Do Not
     // Proceed, and a choice is a question (v439). A stored approval keeps its options.
     const choice = this.newApprovalChoiceRefusalFor(sessionId, request);
-    if (choice) return fail(choice, 400);
+    if (choice) return fail(choice.message, choice.status);
     const normalized = normalizeWorkflowDecisionSnapshot(handoffReport !== undefined
       ? { ...request.resourceSnapshot, material: undefined } : request.resourceSnapshot, internal?.trustedDerivedVideo);
     if (!normalized.ok || !normalized.data) return failAs(normalized);
@@ -16431,16 +16431,21 @@ export class SessionsService {
     return fail("Only a standalone session or a campaign's root Orchestrator can request an Owner Question or Owner Approval; campaign children use request_workflow_decision with implementation_question.", 409);
   }
 
-  /** Why a new approval request offering a choice is refused (v439), or null. A retry of a request
-   * this session already filed (one stored before v439 included) is not new: it goes on to the
-   * ordinary replay comparison, which returns the stored occurrence on an exact match and refuses
-   * different content. */
-  private newApprovalChoiceRefusalFor(sessionId: string, request: { requestId?: unknown; resourceSnapshot?: unknown } | null | undefined): string | null {
-    const refusal = newApprovalChoiceRefusal(request?.resourceSnapshot);
-    if (!refusal || typeof request?.requestId !== "string" || !request.requestId) return refusal;
-    const existing = this.db.workflowDecisionByRequestId(sessionId, request.requestId);
-    const category = (request.resourceSnapshot as { category?: unknown }).category;
-    return existing && existing.category === category ? null : refusal;
+  /** Why a new approval request offering a choice is refused (v439), or null. An exact retry of a
+   * request this session already filed (one stored before v439 included) is not new: it goes on to
+   * the ordinary replay, which returns the stored occurrence. Different content under a used
+   * requestId is refused here, before any credential screen could spend a Decision Model call. */
+  private newApprovalChoiceRefusalFor(sessionId: string,
+    request: { requestId?: unknown; resourceKey?: unknown; resourceSnapshot?: unknown } | null | undefined): { message: string; status: number } | null {
+    const message = newApprovalChoiceRefusal(request?.resourceSnapshot);
+    if (!message) return null;
+    const existing = typeof request?.requestId === "string" && request.requestId
+      ? this.db.workflowDecisionByRequestId(sessionId, request.requestId) : null;
+    if (!existing) return { message, status: 400 };
+    const normalized = normalizeWorkflowDecisionSnapshot(request!.resourceSnapshot);
+    const replay = normalized.ok && normalized.data && existing.category === normalized.data.category &&
+      existing.resourceKey === request!.resourceKey && existing.resourceDigest === workflowDecisionResourceDigest(normalized.data);
+    return replay ? null : { message: "requestId was already used for different workflow decision content", status: 409 };
   }
 
   /** A Full Control root, Custom campaign root, or standalone session asks its authenticated owner
@@ -16484,8 +16489,9 @@ export class SessionsService {
       });
     }
     // Refused before the credential screen spends a Decision Model call on it (v439).
-    const choice = this.newApprovalChoiceRefusalFor(sessionId, { requestId: request.requestId, resourceSnapshot: snapshot });
-    if (choice) return fail<WorkflowDecisionView>(choice, 400);
+    const choice = this.newApprovalChoiceRefusalFor(sessionId,
+      { requestId: request.requestId, resourceKey: request.resourceKey, resourceSnapshot: snapshot });
+    if (choice) return fail<WorkflowDecisionView>(choice.message, choice.status);
     const normalized = normalizeWorkflowDecisionSnapshot(snapshot);
     if (!normalized.ok || normalized.data?.category !== "owner_decision") return failAs(normalized);
     if (!boundedDecisionString(request.requestId, 256)) return fail<WorkflowDecisionView>("requestId and resourceKey are required bounded identifiers", 400);

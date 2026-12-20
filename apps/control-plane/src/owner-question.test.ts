@@ -666,6 +666,21 @@ test("an exact retry of an approval stored with several options before v439 retu
     assert.deepEqual({ decisions: count("workflow_decisions"), screens: count("decision_occurrences") }, beforeFresh,
       "a refused choice is never screened or stored");
     assert.equal(h.db.workflowDecisionByRequestId("child", "child-fresh"), null);
+
+    // Different content under a used requestId is a conflict, refused before any screen on both routes.
+    const childOnce = await childRequest("child-changed", [childOptions[0]!]);
+    assert.ok(childOnce.ok && childOnce.data, childOnce.error ?? "created");
+    const ownerOnce = await h.askApproval("owner-changed");
+    assert.ok(ownerOnce.ok && ownerOnce.data, ownerOnce.error ?? "created");
+    const beforeChanged = { decisions: count("workflow_decisions"), screens: count("decision_occurrences") };
+    const childChanged = await childRequest("child-changed", childOptions);
+    assert.equal(childChanged.status, 409);
+    assert.match(childChanged.error!, /requestId was already used for different workflow decision content/u);
+    const ownerChanged = await h.svc.createOwnerDecision("root", { requestId: "owner-changed", resourceKey: "owner-changed",
+      question: "May the campaign merge #7 with the acknowledged risk?", options: ownerOptions });
+    assert.equal(ownerChanged.status, 409);
+    assert.deepEqual({ decisions: count("workflow_decisions"), screens: count("decision_occurrences") }, beforeChanged,
+      "a changed choice is never screened or stored");
   } finally { h.db.close(); }
 });
 

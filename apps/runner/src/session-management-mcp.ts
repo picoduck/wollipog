@@ -3053,14 +3053,15 @@ export const TOOLS: McpTool[] = [
           RUNNER_CAPABILITY_MIN_PROTOCOL.childQuestions, deps.controlPlaneProtocolVersion);
       }
       // A kind-less implementation_question is a legacy approval of one exact action (v439); a
-      // choice between options is a question.
-      if (args?.resourceSnapshot?.category === "implementation_question" && args.resourceSnapshot.kind === undefined) {
+      // choice between options is a question. A v439 control plane decides, because only it knows
+      // whether this is an exact retry of a request it already stored. An older one would show a
+      // choice as an approval card and refuse one action, so nothing is sent to it.
+      if (args?.resourceSnapshot?.category === "implementation_question" && args.resourceSnapshot.kind === undefined &&
+          !await controlPlaneSupports(deps, RUNNER_CAPABILITY_MIN_PROTOCOL.oneActionApprovals)) {
         const refusal = approvalChoiceRefusal(args.resourceSnapshot.options);
         if (refusal) return errorResult(refusal);
-        if (!await controlPlaneSupports(deps, RUNNER_CAPABILITY_MIN_PROTOCOL.oneActionApprovals)) {
-          return controlPlaneUpdateRequired("One-action approvals need a newer Wollipog. Update Wollipog, or ask with kind \"question\"; nothing was requested.",
-            RUNNER_CAPABILITY_MIN_PROTOCOL.oneActionApprovals, deps.controlPlaneProtocolVersion);
-        }
+        return controlPlaneUpdateRequired("One-action approvals need a newer Wollipog. Update Wollipog, or ask with kind \"question\"; nothing was requested.",
+          RUNNER_CAPABILITY_MIN_PROTOCOL.oneActionApprovals, deps.controlPlaneProtocolVersion);
       }
       if (args?.ownerRule !== undefined) {
         const rule = normalizeWorkflowDecisionOwnerRule(args.ownerRule);
@@ -3391,13 +3392,15 @@ export const TOOLS: McpTool[] = [
       // An approval names one action, answered Approve or Do Not Proceed (v439); a choice is a
       // question (#4270). The server sets a personal-rule approval's own Delegate / Keep pair.
       const oneActionApproval = kind !== "question" && ruleDelegation === undefined;
-      if (oneActionApproval) {
-        const refusal = approvalChoiceRefusal(options);
-        if (refusal) return errorResult(refusal);
-      }
+      // A v439 control plane decides, because only it knows whether this is an exact retry of a
+      // request it already stored. An older one would show a choice as an approval card and refuse
+      // one action, so nothing is sent to it.
+      const oneActionSupported = !oneActionApproval || await controlPlaneSupports(deps, RUNNER_CAPABILITY_MIN_PROTOCOL.oneActionApprovals);
+      const refusal = oneActionSupported ? null : approvalChoiceRefusal(options);
+      if (refusal) return errorResult(refusal);
       const compatibilityError = await ownerDecisionCompatibilityError(deps, kind === "question", true);
       if (compatibilityError) return compatibilityError;
-      if (oneActionApproval && !await controlPlaneSupports(deps, RUNNER_CAPABILITY_MIN_PROTOCOL.oneActionApprovals)) {
+      if (!oneActionSupported) {
         return controlPlaneUpdateRequired("One-action Owner Approvals need a newer Wollipog. Update Wollipog, or ask with kind \"question\"; nothing reached the owner.",
           RUNNER_CAPABILITY_MIN_PROTOCOL.oneActionApprovals, deps.controlPlaneProtocolVersion);
       }

@@ -414,18 +414,24 @@ test("owner-decision tools are the root Orchestrator's, post to its own paths an
   assert.equal(oldOneAction.isError, true);
   assert.match(resultText(oldOneAction), /"requiredControlPlaneProtocolVersion":439/u);
   assert.match(resultText(oldOneAction), /kind \\"question\\"/u, "it names the question form");
-  deps.controlPlaneProtocolVersion = RUNNER_CAPABILITY_MIN_PROTOCOL.oneActionApprovals;
-  // A choice between options is a question: an approval offering one is refused before sending (v439).
-  for (const [options, kind] of [
+  // A choice between options is a question: an older control plane would show it as an approval
+  // card, so the runner refuses it before sending (v439).
+  const choices = [
     [[{ optionId: "lease", label: "Short-Lived Lease" }, { optionId: "broker", label: "Broker Process" }], undefined],
     [[{ optionId: "lease", label: "Short-Lived Lease" }, { optionId: "broker", label: "Broker Process" }], "approval"],
     [[], "approval"],
-  ] as const) {
+  ] as const;
+  for (const [options, kind] of choices) {
     const choice = await callTool(deps, "request_owner_decision", { ...ask, options, recommendedOptionId: undefined, ...(kind ? { kind } : {}) });
     assert.equal(choice.isError, true, `${options.length} options as ${kind ?? "the default"} kind`);
     assert.match(resultText(choice), /an approval names exactly one action/u);
   }
-  assert.equal(calls.filter((c) => c.url.endsWith("/owner-decisions")).length, before, "no choice reaches the control plane");
+  assert.equal(calls.filter((c) => c.url.endsWith("/owner-decisions")).length, before, "no choice reaches an older control plane");
+  // A v439 control plane decides, since only it knows an exact retry of a request it already stored.
+  deps.controlPlaneProtocolVersion = RUNNER_CAPABILITY_MIN_PROTOCOL.oneActionApprovals;
+  const retry = await callTool(deps, "request_owner_decision", { ...ask, options: choices[0][0], recommendedOptionId: undefined });
+  assert.equal(retry.isError, undefined, resultText(retry));
+  assert.deepEqual((calls.at(-1)?.body as { options?: unknown }).options, choices[0][0], "the control plane receives it unchanged");
   const handed = await callTool(deps, "hand_workflow_decision_to_owner", { occurrenceId: "workflow_2", reason: "The owner kept it.", sessionId: "child" });
   assert.equal(handed.isError, undefined, resultText(handed));
   assert.equal(calls.at(-1)?.url, `${CP_URL}/api/sessions/${SELF_ID}/workflow-decisions/workflow_2/hand-to-owner`);
@@ -1007,17 +1013,18 @@ test("child questions never reach a control plane that would discard their quest
 
 test("a child's kind-less implementation_question approves one action; a choice must be a question (v439)", async () => {
   const { deps, calls } = makeDeps(() => ({ status: 201, body: { status: "pending", authority: "human" } }));
-  deps.controlPlaneProtocolVersion = RUNNER_CAPABILITY_MIN_PROTOCOL.oneActionApprovals;
   const approval = { category: "implementation_question", question: "May I rotate the staging key?", options: [{ optionId: "rotate", label: "Rotate the Key" }] };
-  for (const options of [[], [{ optionId: "a", label: "A" }, { optionId: "b", label: "B" }]]) {
+  // An older control plane would show a choice as an approval card, so the runner refuses it.
+  deps.controlPlaneProtocolVersion = RUNNER_CAPABILITY_MIN_PROTOCOL.oneActionApprovals - 1;
+  const twoOptions = [{ optionId: "a", label: "A" }, { optionId: "b", label: "B" }];
+  for (const options of [[], twoOptions]) {
     const refused = await callTool(deps, "request_workflow_decision", { requestId: "c", resourceKey: "c", resourceSnapshot: { ...approval, options } });
     assert.equal(refused.isError, true, `${options.length} options`);
     assert.match(resultText(refused), /an approval names exactly one action/u);
     assert.match(resultText(refused), /kind "question"/u);
   }
-  assert.equal(calls.length, 0, "no choice reaches the control plane as an approval");
-  // An older control plane would refuse one option, so the runner says what to update instead.
-  deps.controlPlaneProtocolVersion = RUNNER_CAPABILITY_MIN_PROTOCOL.oneActionApprovals - 1;
+  assert.equal(calls.length, 0, "no choice reaches an older control plane as an approval");
+  // That control plane would refuse one option too, so the runner says what to update instead.
   const old = await callTool(deps, "request_workflow_decision", { requestId: "a", resourceKey: "a", resourceSnapshot: approval });
   assert.equal(old.isError, true);
   assert.equal(resultJson(old).requiredControlPlaneProtocolVersion, RUNNER_CAPABILITY_MIN_PROTOCOL.oneActionApprovals);
@@ -1026,6 +1033,11 @@ test("a child's kind-less implementation_question approves one action; a choice 
   const sent = await callTool(deps, "request_workflow_decision", { requestId: "a", resourceKey: "a", resourceSnapshot: approval });
   assert.equal(sent.isError, undefined, JSON.stringify(sent));
   assert.deepEqual((calls[0]!.body as { resourceSnapshot: unknown }).resourceSnapshot, approval);
+  // A v439 control plane decides a choice, since only it knows an exact retry of a stored request.
+  const retry = await callTool(deps, "request_workflow_decision", { requestId: "c", resourceKey: "c",
+    resourceSnapshot: { ...approval, options: twoOptions } });
+  assert.equal(retry.isError, undefined, JSON.stringify(retry));
+  assert.deepEqual((calls.at(-1)!.body as { resourceSnapshot: { options: unknown } }).resourceSnapshot.options, twoOptions);
   // A question still takes several suggestions.
   const choice = { category: "implementation_question", kind: "question", question: "Which key store?",
     options: [{ optionId: "a", label: "A" }, { optionId: "b", label: "B" }] };
