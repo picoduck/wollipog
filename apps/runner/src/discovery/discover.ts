@@ -27,6 +27,7 @@ import {
   applyClaudeAgentEnvironment,
   applyNativeClaudeGitBashReadiness,
   claudeCapabilitiesFromProbe,
+  claudeInstallationCompatible,
   probeNativeClaudeCode,
   parseClaudeAuthStatus,
   probeWslClaudeCode,
@@ -811,7 +812,7 @@ export async function discoverAgents(options: Pick<ConfiguredAcpProbeOptions, "a
               { ...launchObserver, timeoutMs: 5_000, trackDescendants: true }));
             authStatus = auth.status;
             if (claudeCode) {
-              const compatible = claudeCode.status === "ready" || claudeCode.status === "unauthenticated";
+              const compatible = claudeInstallationCompatible(claudeCode.status);
               claudeCode = { ...claudeCode, auth,
                 ...(compatible ? { status: auth.status === "unauthenticated" ? "unauthenticated" as const : "ready" as const,
                   failure: auth.status === "unauthenticated"
@@ -839,7 +840,7 @@ export async function discoverAgents(options: Pick<ConfiguredAcpProbeOptions, "a
       }
       const update = launchTargetStillMatches(bin.launch, { kind: "native" }, installation.targetIdentity)
         ? await checkHarnessUpdate(k.bin as "claude" | "codex" | "pi", bin, { kind: "native" }, version,
-          k.bin === "codex" ? codexAppServer?.status === "supported" : k.bin === "claude" ? claudeCode?.status === "ready" : piRpc?.available === true, observer)
+          k.bin === "codex" ? codexAppServer?.status === "supported" : k.bin === "claude" ? claudeInstallationCompatible(claudeCode?.status) : piRpc?.available === true, observer)
         : undefined;
       const slashCommands = nativeSlashCommands(k.driver, commandEnv);
       const catalogCapabilities = withSlashCommands(k.driver, slashCommands);
@@ -935,7 +936,7 @@ export async function discoverAgents(options: Pick<ConfiguredAcpProbeOptions, "a
         const codexAppServer = k.bin === "codex" ? await probeWslCodexAppServer(distro, bin.launch, version) : undefined;
         const piRpc = k.bin === "pi" ? await probePiRpc(bin.launch, { kind: "wsl", distro }) : undefined;
         const update = await checkHarnessUpdate(k.bin as "claude" | "codex" | "pi", bin, { kind: "wsl", distro }, version,
-          k.bin === "codex" ? codexAppServer?.status === "supported" : k.bin === "claude" ? claudeCode?.status === "ready" : piRpc?.available === true);
+          k.bin === "codex" ? codexAppServer?.status === "supported" : k.bin === "claude" ? claudeInstallationCompatible(claudeCode?.status) : piRpc?.available === true);
         const catalogCapabilities = withSlashCommands(k.driver, slash);
         const base: AgentDefinition = {
           id: index === 0 ? `${k.id}-wsl-${distro}` : `${k.id}-wsl-${distro}-installation-${suffix}`,

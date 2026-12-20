@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import type { AgentDefinition, UpdateHarnessMessage } from "@wollipog/protocol";
 import { resolvedLaunchIdentity } from "./resolve.js";
+import { claudeInstallationCompatible } from "./claude-code.js";
 import { HarnessUpdater } from "./managed-harness.js";
 import { checkHarnessUpdate } from "./harness-updates.js";
 
@@ -61,6 +62,12 @@ for (const harness of ["codex", "claude"]) test("activate only the exact approve
   const first = updater.apply(msg, agents, idle, harness === "claude" ? async () => false : refresh);
   assert.equal(await updater.apply(msg, agents, idle, refresh), "busy");
   assert.equal(await first, harness === "claude" ? "unverified" : "verified");
+  if (harness === "claude") {
+    const assess = (status: "unauthenticated" | "unsupported") =>
+      checkHarnessUpdate("claude", binary, { kind: "native" }, to, claudeInstallationCompatible(status));
+    assert.equal((await assess("unauthenticated")).status, "up_to_date");
+    assert.equal((await assess("unsupported")).status, "check_failed");
+  }
   assert.equal(readFileSync(path, "utf8"), to);
   assert.equal(readFileSync(path + "-" + from, "utf8"), from);
   assert.equal(await updater.apply(msg, agents, idle, refresh), "stale");
