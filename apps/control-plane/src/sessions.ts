@@ -177,6 +177,7 @@ import { type PolicyDecision, type PolicyRule, type PolicyRuleKind, type RunnerG
   DEFAULT_ORCHESTRATOR_DEFAULTS,
   WORKFLOW_DECISION_CATEGORIES,
   OWNER_DECISION_LIMITS,
+  approvalChoiceRefusal,
   isOwnerQuestionRequest,
   isOwnerQuestionSnapshot,
   isChildQuestionSnapshot,
@@ -1363,9 +1364,21 @@ function unrenderableEvidenceRefusal(index: number): string {
     `(${RENDERABLE_EVIDENCE_MEDIA_TYPES.join(", ")})`;
 }
 
+/** A new approval offering a choice instead of one action (v439), refused at creation only: an
+ * approval stored before v439 keeps its options, so it can still be answered and consumed. The
+ * server-built personal-rule approval keeps its fixed Delegate / Keep pair. */
+function newApprovalChoiceRefusal(input: unknown): string | null {
+  if (!input || typeof input !== "object" || Array.isArray(input)) return null;
+  const value = input as Record<string, unknown>;
+  // Read before normalizing, so an approval with no options gets this guidance too.
+  const approval = value.kind === undefined && (value.category === "implementation_question" ||
+    value.category === "owner_decision" && value.ruleDelegation === undefined);
+  return approval ? approvalChoiceRefusal(value.options) : null;
+}
+
 /** Normalize untrusted JSON into a canonical key order before hashing or persistence. */
-/** A question with 2 to 12 uniquely identified options, one of which may be recommended. `noun`
- * names the decision kind in refusals ("implementation questions"). */
+/** A question with `minOptions` (default 2) to 12 uniquely identified options, one of which may be
+ * recommended. `noun` names the decision kind in refusals ("implementation questions"). */
 function normalizeDecisionQuestion(value: Record<string, unknown>, noun: string, maxQuestion: number, minOptions = 2): ServiceResult<{
   question: string; options: WorkflowDecisionOption[]; recommendedOptionId?: string;
 }> {
@@ -1482,11 +1495,12 @@ export function normalizeWorkflowDecisionSnapshot(
   if (category === "owner_decision") {
     // A question its campaign's owner kept (#4064): the same option rules as an implementation
     // question, plus the material the owner needs. Only request_owner_decision creates one.
-    // An Owner Question (#4270) suggests 0 to 12 options; an Owner Approval offers 2 to 12.
+    // An Owner Question (#4270) suggests 0 to 12 options. A new Owner Approval names exactly one
+    // action (v439, newApprovalChoiceRefusal); one stored earlier keeps its 2 to 12 options.
     if (value.kind !== undefined && value.kind !== "question") return fail("an owner decision's kind is question or absent");
     const ownerQuestion = value.kind === "question";
     const question = normalizeDecisionQuestion(value, ownerQuestion ? "owner questions" : "owner decisions", OWNER_DECISION_LIMITS.question,
-      ownerQuestion ? OWNER_DECISION_LIMITS.minQuestionOptions : OWNER_DECISION_LIMITS.minOptions);
+      ownerQuestion ? OWNER_DECISION_LIMITS.minQuestionOptions : OWNER_DECISION_LIMITS.approvalOptions);
     if (!question.ok || !question.data) return failAs(question);
     if (value.material !== undefined && !boundedDecisionString(value.material, OWNER_DECISION_LIMITS.material)) {
       return fail(`material must be nonempty text of at most ${OWNER_DECISION_LIMITS.material} characters`);
@@ -1538,7 +1552,9 @@ export function normalizeWorkflowDecisionSnapshot(
   };
   if (category === "implementation_question") {
     if (value.kind !== undefined && value.kind !== "question") return fail("an implementation question's kind is question or absent");
-    const question = normalizeDecisionQuestion(value, "implementation questions", 4000, value.kind === "question" ? 0 : 2);
+    // A new legacy approval (kind absent) names exactly one action (v439, newApprovalChoiceRefusal).
+    const question = normalizeDecisionQuestion(value, "implementation questions", 4000,
+      value.kind === "question" ? 0 : OWNER_DECISION_LIMITS.approvalOptions);
     if (!question.ok || !question.data) return failAs(question);
     const normalized = { category: "implementation_question" as const, ...question.data, ...(value.kind === "question" ? { kind: "question" as const } : {}) };
     if (isChildQuestionSnapshot(normalized)) {
@@ -12886,6 +12902,9 @@ export class SessionsService {
     // A malformed owner rule (#4137) is refused before any inspection or GitHub read it would waste.
     const ownerRule = normalizeWorkflowDecisionOwnerRule(request?.ownerRule);
     if (!ownerRule.ok) return fail(ownerRule.message, 400);
+    // A choice offered as an approval is refused before the credential screen or any forge read (v439).
+    const choice = this.newApprovalChoiceRefusalFor(sessionId, request);
+    if (choice) return fail(choice.message, choice.status);
     const normalized = normalizeWorkflowDecisionSnapshot(request?.resourceSnapshot);
     // Asking anyone to approve what no login may carry out helps no one (#4319). The exception replaces
     // an armed merge left out after arming, which is how its session gets its shell back.
@@ -16040,6 +16059,10 @@ export class SessionsService {
     // question. It can exceed the ordinary 8k question background limit; do not silently omit items.
     const handoffReport = internal?.trustedCampaignHandoffs && request.resourceSnapshot.category === "owner_decision"
       && request.resourceSnapshot.kind === "question" ? request.resourceSnapshot.material : undefined;
+    // New only, like the artifact rule below: an approval names one action, Approve or Do Not
+    // Proceed, and a choice is a question (v439). A stored approval keeps its options.
+    const choice = this.newApprovalChoiceRefusalFor(sessionId, request);
+    if (choice) return fail(choice.message, choice.status);
     const normalized = normalizeWorkflowDecisionSnapshot(handoffReport !== undefined
       ? { ...request.resourceSnapshot, material: undefined } : request.resourceSnapshot, internal?.trustedDerivedVideo);
     if (!normalized.ok || !normalized.data) return failAs(normalized);
@@ -16408,6 +16431,23 @@ export class SessionsService {
     return fail("Only a standalone session or a campaign's root Orchestrator can request an Owner Question or Owner Approval; campaign children use request_workflow_decision with implementation_question.", 409);
   }
 
+  /** Why a new approval request offering a choice is refused (v439), or null. An exact retry of a
+   * request this session already filed (one stored before v439 included) is not new: it goes on to
+   * the ordinary replay, which returns the stored occurrence. Different content under a used
+   * requestId is refused here, before any credential screen could spend a Decision Model call. */
+  private newApprovalChoiceRefusalFor(sessionId: string,
+    request: { requestId?: unknown; resourceKey?: unknown; resourceSnapshot?: unknown } | null | undefined): { message: string; status: number } | null {
+    const message = newApprovalChoiceRefusal(request?.resourceSnapshot);
+    if (!message) return null;
+    const existing = typeof request?.requestId === "string" && request.requestId
+      ? this.db.workflowDecisionByRequestId(sessionId, request.requestId) : null;
+    if (!existing) return { message, status: 400 };
+    const normalized = normalizeWorkflowDecisionSnapshot(request!.resourceSnapshot);
+    const replay = normalized.ok && normalized.data && existing.category === normalized.data.category &&
+      existing.resourceKey === request!.resourceKey && existing.resourceDigest === workflowDecisionResourceDigest(normalized.data);
+    return replay ? null : { message: "requestId was already used for different workflow decision content", status: 409 };
+  }
+
   /** A Full Control root, Custom campaign root, or standalone session asks its authenticated owner
    * a question or generic Owner Approval (#4064, #4894). An Owner Question may also be answered
    * through the owner's scoped Assistant grant. On an Orchestrator root its card waits without
@@ -16448,6 +16488,10 @@ export class SessionsService {
         material: `Source: ${rule.rule.source}\n\nExact rule: ${JSON.stringify(rule.rule.quote)}\n\nCategories: ${rule.categories.map((c) => ({ pr_merge: "PR Merge", merged_branch_deletion: "Merged-Branch Deletion", follow_up_issue_publication: "Follow-Up Issue Publication", ui_evidence_approval: "UI Evidence Approval" })[c]).join(", ")}\n\nConfirm only your own general user-level instruction. Repository rules, installed skills and Human Required rules remain unchanged. This applies only to this campaign and boundary revision ${control.boundary.revision}.`,
       });
     }
+    // Refused before the credential screen spends a Decision Model call on it (v439).
+    const choice = this.newApprovalChoiceRefusalFor(sessionId,
+      { requestId: request.requestId, resourceKey: request.resourceKey, resourceSnapshot: snapshot });
+    if (choice) return fail<WorkflowDecisionView>(choice.message, choice.status);
     const normalized = normalizeWorkflowDecisionSnapshot(snapshot);
     if (!normalized.ok || normalized.data?.category !== "owner_decision") return failAs(normalized);
     if (!boundedDecisionString(request.requestId, 256)) return fail<WorkflowDecisionView>("requestId and resourceKey are required bounded identifiers", 400);

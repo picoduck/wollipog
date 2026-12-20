@@ -24,8 +24,8 @@ import { shortVideoDecoderAvailable } from "./video-frame-decode.js";
 
 const REPOSITORY = "fixture-owner/full-control-acceptance";
 const question: WorkflowDecisionResourceSnapshot = {
-  category: "implementation_question", question: "Which button placement meets the issue?",
-  options: [{ optionId: "inline", label: "Inline" }, { optionId: "footer", label: "Footer" }],
+  category: "implementation_question", question: "May the button sit inline, as the issue asks?",
+  options: [{ optionId: "inline", label: "Place the Button Inline" }],
 };
 
 const OPERATIONS = ["implementation_question", "question", "tool_approval", "pr_merge", "merged_branch_deletion",
@@ -227,7 +227,7 @@ for (const driver of ["codex-app-server", "claude-code"] as const) {
       assert.ok(boundary.mode === "full_control");
       assert.equal(boundary.boundary.authorizedByUserId, h.human.userId);
       h.svc.onSessionEvent("root", { kind: "question_request", requestId: "root-plan", occurrenceId: "root-plan",
-        requestSource: "provider_question", questions: [{ id: "placement", question: question.question,
+        requestSource: "provider_question", questions: [{ id: "placement", question: "Which button placement meets the issue?",
           options: [{ label: "Inline" }, { label: "Footer" }] }] });
       // The root's question is dismissed once its Decision Model screen settles (#4104); its parked
       // provider asks for nothing else until then.

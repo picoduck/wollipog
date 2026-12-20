@@ -44,8 +44,8 @@ function harness(options: { full?: boolean; runnerProtocol?: number; child?: boo
   }
   const owner = { kind: "human" as const, id: principal.userId };
   const ask = (requestId = "credential-design") => svc.createOwnerDecision("root", { requestId, resourceKey: requestId,
-    question: "Which credential design should the provider bridge use?", material: "PR https://github.com/team/repo/pull/7 at head abc; both designs pass CI.",
-    options: [{ optionId: "lease", label: "Short-Lived Lease" }, { optionId: "broker", label: "Broker Process", description: "Adds a helper" }],
+    question: "May the provider bridge use the short-lived lease credential design?", material: "PR https://github.com/team/repo/pull/7 at head abc; the lease design passes CI.",
+    options: [{ optionId: "lease", label: "Use the Short-Lived Lease", description: "No helper process" }],
     recommendedOptionId: "lease" });
   const merge = (requestId: string, resourceKey = "team/repo#7", sessionId = "child") => {
     const headSha = "a".repeat(40);
@@ -91,14 +91,14 @@ test("a Full Control root asks its owner a typed decision that only the owner ca
     assert.equal(h.svc.approve("root", decision.occurrenceId, "lease", { kind: "human", id: "someone-else" }).status, 403,
       "only the campaign's owner decides it");
     assert.equal(h.db.workflowDecisionByOccurrence(decision.occurrenceId)!.status, "pending");
-    // The owner chooses, and the choice is delivered back to the root.
-    const chosen = h.svc.approve("root", decision.occurrenceId, "broker", h.owner);
+    // The owner approves the one action, and the approval is delivered back to the root.
+    const chosen = h.svc.approve("root", decision.occurrenceId, "lease", h.owner);
     assert.ok(chosen.ok, chosen.error ?? "approved");
     const resolved = h.db.workflowDecisionByOccurrence(decision.occurrenceId)!;
-    assert.deepEqual([resolved.status, resolved.selectedOptionId], ["approved", "broker"]);
+    assert.deepEqual([resolved.status, resolved.selectedOptionId], ["approved", "lease"]);
     const resume = h.prompts("root").find((text) => text.includes(decision.occurrenceId));
     assert.ok(resume, "the owner's choice reaches the root");
-    assert.match(resume!, /Your campaign's owner approved your owner_decision .* with option "broker"/u);
+    assert.match(resume!, /Your campaign's owner approved your owner_decision .* with option "lease"/u);
     assert.equal(pendingRequests(h.db.getSession("root")!.pendingApproval).length, 0);
   } finally { h.db.close(); }
 });
@@ -113,7 +113,7 @@ test("an owner decision does not park the root or hold other campaign work (#406
     const card = pendingRequests(root.pendingApproval).find((request) => request.occurrenceId === asked.data!.occurrenceId)!;
     assert.equal(card.async, true, "its card does not hold the root");
     assert.equal(card.title, "Owner Decision Required");
-    assert.deepEqual(card.options.map((option) => option.optionId), ["lease", "broker", "__workflow_deny__"]);
+    assert.deepEqual(card.options.map((option) => option.optionId), ["lease", "__workflow_deny__"]);
     // Runner status reports do not park it on the card, so continuations still reach it.
     h.svc.onSessionStatus("root", "running");
     assert.equal(h.db.getSession("root")!.status, "running");
@@ -127,7 +127,7 @@ test("an owner decision does not park the root or hold other campaign work (#406
     assert.equal(projection.status, "waiting_human");
     assert.equal(projection.pendingDecisions.human, 1);
     assert.deepEqual(projection.ownerDecisions?.items.map((item) => [item.occurrenceId, item.summary, item.handedOff]),
-      [[asked.data.occurrenceId, "Which credential design should the provider bridge use?", false]]);
+      [[asked.data.occurrenceId, "May the provider bridge use the short-lived lease credential design?", false]]);
     // Unrelated work continues: a child's merge is still the Orchestrator's to decide.
     const merged = h.merge("merge-7");
     assert.ok(merged.ok && merged.data, merged.error ?? "requested");
@@ -280,8 +280,8 @@ test("a root's own handed decision stops holding the root (#4064)", async () => 
   const h = harness();
   try {
     const own = await h.svc.createWorkflowDecisionWithVideo("root", { requestId: "layout", resourceKey: "layout", resourceSnapshot: {
-      category: "implementation_question", question: "Which layout should the status page use?",
-      options: [{ optionId: "stacked", label: "Stacked" }, { optionId: "split", label: "Split" }] } });
+      category: "implementation_question", question: "May the status page use the split layout?",
+      options: [{ optionId: "split", label: "Use the Split Layout" }] } });
     assert.ok(own.ok && own.data);
     assert.equal(own.data.authority, "orchestrator");
     assert.equal(h.db.getSession("root")!.status, "input_required");
@@ -318,14 +318,14 @@ test("owner decisions enforce role, mode, runner protocol, and credential bounda
   const h = harness();
   try {
     // A child cannot ask, and nobody can create one through the generic request route.
-    assert.equal((await h.svc.createOwnerDecision("child", { requestId: "c", resourceKey: "c", question: "Q?",
-      options: [{ optionId: "a", label: "A" }, { optionId: "b", label: "B" }] })).status, 409);
+    assert.equal((await h.svc.createOwnerDecision("child", { requestId: "c", resourceKey: "c", question: "May I do A?",
+      options: [{ optionId: "a", label: "Do A" }] })).status, 409);
     assert.equal(h.svc.createWorkflowDecision("root", { requestId: "g", resourceKey: "g", resourceSnapshot: { category: "owner_decision",
-      question: "Q?", options: [{ optionId: "a", label: "A" }, { optionId: "b", label: "B" }] } }).status, 403);
+      question: "May I do A?", options: [{ optionId: "a", label: "Do A" }] } }).status, 403);
     // Full Control asks nobody for a credential value, the owner included.
     h.asking.add("Please paste your API key here");
     const secret = await h.svc.createOwnerDecision("root", { requestId: "s", resourceKey: "s", question: "Please paste your API key here",
-      options: [{ optionId: "a", label: "Done" }, { optionId: "b", label: "Skip" }] });
+      options: [{ optionId: "a", label: "Done" }] });
     assert.equal(secret.status, 403);
   } finally { h.db.close(); }
 });
@@ -333,14 +333,14 @@ test("owner decisions enforce role, mode, runner protocol, and credential bounda
 test("a handed question recreated under a new key stays the owner's (#4064 review)", async () => {
   const h = harness();
   try {
-    const snapshot = { category: "implementation_question" as const, question: "Which layout should the status page use?",
-      options: [{ optionId: "stacked", label: "Stacked" }, { optionId: "split", label: "Split" }] };
+    const snapshot = { category: "implementation_question" as const, question: "May the status page use the split layout?",
+      options: [{ optionId: "split", label: "Use the Split Layout" }] };
     const own = await h.svc.createWorkflowDecisionWithVideo("root", { requestId: "layout-1", resourceKey: "layout", resourceSnapshot: snapshot });
     assert.ok(own.ok && own.data);
     assert.ok(h.svc.handWorkflowDecisionToOwner("root", own.data.occurrenceId, { reason: "The owner kept the layout" }).ok);
     assert.ok(h.svc.withdrawWorkflowDecision("root", own.data.occurrenceId, { reason: "Ask again" }).ok);
     for (const [requestId, resourceKey, question] of [["layout-2", "another-key", snapshot.question],
-      ["layout-3", "third-key", "  which LAYOUT should the status page   use? "]] as const) {
+      ["layout-3", "third-key", "  may the STATUS page use the split   LAYOUT? "]] as const) {
       const again = await h.svc.createWorkflowDecisionWithVideo("root", { requestId, resourceKey, resourceSnapshot: { ...snapshot, question } });
       assert.ok(again.ok && again.data, again.error ?? "created");
       assert.deepEqual([again.data.authority, again.data.authorityEvaluation?.reason], ["human", "owner_kept"], resourceKey);
@@ -363,8 +363,8 @@ test("handing a root's blocking decision to the owner clears the barrier while o
     const asked = await h.ask();
     assert.ok(asked.ok);
     const own = await h.svc.createWorkflowDecisionWithVideo("root", { requestId: "layout", resourceKey: "layout", resourceSnapshot: {
-      category: "implementation_question", question: "Which layout should the status page use?",
-      options: [{ optionId: "stacked", label: "Stacked" }, { optionId: "split", label: "Split" }] } });
+      category: "implementation_question", question: "May the status page use the split layout?",
+      options: [{ optionId: "split", label: "Use the Split Layout" }] } });
     assert.ok(own.ok && own.data);
     h.svc.onSessionStatus("root", "idle");
     assert.equal(h.db.getSession("root")!.status, "input_required", "the root's own blocking card holds it");
@@ -383,8 +383,8 @@ test("a root resolving its own blocking decision leaves the pause while an owner
   try {
     assert.ok((await h.ask()).ok);
     const own = await h.svc.createWorkflowDecisionWithVideo("root", { requestId: "layout", resourceKey: "layout", resourceSnapshot: {
-      category: "implementation_question", question: "Which layout should the status page use?",
-      options: [{ optionId: "stacked", label: "Stacked" }, { optionId: "split", label: "Split" }] } });
+      category: "implementation_question", question: "May the status page use the split layout?",
+      options: [{ optionId: "split", label: "Use the Split Layout" }] } });
     assert.ok(own.ok && own.data);
     assert.equal(h.db.getSession("root")!.status, "input_required");
     assert.ok(h.svc.resolveWorkflowDecision("root", "root", own.data.occurrenceId, { outcome: "approve", selectedOptionId: "split" },
@@ -396,8 +396,10 @@ test("a root resolving its own blocking decision leaves the pause while an owner
 for (const kind of ["approval", "question"] as const) test(`pending root owner ${kind} delivers child continuations (#4536)`, async () => {
   const h = harness();
   try {
+    // An approval names one action; a question offers a choice.
     const asked = await h.svc.createOwnerDecision("root", { requestId: "owner", resourceKey: "owner", kind,
-      question: "Which design?", options: [{ optionId: "a", label: "A" }, { optionId: "b", label: "B" }] });
+      ...(kind === "approval" ? { question: "May I use design A?", options: [{ optionId: "a", label: "Use Design A" }] }
+        : { question: "Which design?", options: [{ optionId: "a", label: "A" }, { optionId: "b", label: "B" }] }) });
     assert.ok(asked.ok && asked.data, asked.error ?? "owner request created");
     const at = Date.now();
     h.svc.onSessionStatus("root", "idle");

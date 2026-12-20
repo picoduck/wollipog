@@ -156,8 +156,8 @@ test("an ordinary Stop during a pause still revokes a member's outstanding autho
   const { db, svc, owner } = fixture();
   try {
     const decision = svc.createWorkflowDecision("child", { requestId: "retained-choice", resourceKey: "retained-choice",
-      resourceSnapshot: { category: "implementation_question", question: "Which retained behavior should continue?",
-        options: [{ optionId: "keep", label: "Keep" }, { optionId: "change", label: "Change" }] } }, () => true);
+      resourceSnapshot: { category: "implementation_question", question: "May I keep the retained behavior?",
+        options: [{ optionId: "keep", label: "Keep the Retained Behavior" }] } }, () => true);
     assert.ok(decision.ok, decision.error ?? "the choice should be admitted");
     const occurrenceId = decision.data!.occurrenceId;
     assert.ok(svc.resolveWorkflowDecision("root", "child", occurrenceId, { outcome: "approve", selectedOptionId: "keep" },
@@ -176,8 +176,8 @@ for (const protocolVersion of [160, PROTOCOL_VERSION]) test(`an owner's decision
   try {
     db.updateSessionStatus("child", "idle", Date.now());
     const decision = svc.createWorkflowDecision("child", { requestId: "paused-choice", resourceKey: "paused-choice",
-      resourceSnapshot: { category: "implementation_question", question: "Which retained behavior should continue?",
-        options: [{ optionId: "keep", label: "Keep" }, { optionId: "change", label: "Change" }] } }, () => true);
+      resourceSnapshot: { category: "implementation_question", question: "May I keep the retained behavior?",
+        options: [{ optionId: "keep", label: "Keep the Retained Behavior" }] } }, () => true);
     assert.ok(decision.ok, decision.error ?? "the choice should be admitted");
     const occurrenceId = decision.data!.occurrenceId;
     assert.ok(svc.setCampaignPause("root", { action: "pause" }, owner).ok);

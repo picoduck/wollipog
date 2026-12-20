@@ -1108,7 +1108,7 @@ test("a delegated Owner Question returns an option or free text and credential c
     const uncertain = await ask("Uncertain question", options);
     assert.match((await resolve(uncertain, { selectedOptionId: "green" })).content[0].text, /direct human response/u);
     assert.equal(h.db.workflowDecisionByOccurrence(uncertain.occurrenceId)?.status, "pending");
-    const ownerApproval = await ask("Authorize the operation?", options, "approval");
+    const ownerApproval = await ask("Authorize the operation?", [{ optionId: "green", label: "Use the Green Queue" }], "approval");
     assert.match((await resolve(ownerApproval, { selectedOptionId: "green" })).content[0].text, /no supported typed Assistant resolution path/u);
     assert.equal(h.db.workflowDecisionByOccurrence(ownerApproval.occurrenceId)?.status, "pending");
     const reports = [

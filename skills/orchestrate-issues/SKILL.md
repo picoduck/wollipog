@@ -354,7 +354,8 @@ settled Full Control campaign create one Campaign Handoffs status update in the 
 includes external handoffs when there is a human handoff. The owner can acknowledge the notice,
 and the work items stay recorded in Campaign Status.
 Reserve Owner Approvals (`kind: "approval"`, or a typed decision handed over with
-`hand_workflow_decision_to_owner`) for exact actions the owner kept. Read `issueClosureResult`: `closed` and `already_closed`
+`hand_workflow_decision_to_owner`) for exact actions the owner kept. An Owner Approval names one
+action, approved or declined; a choice between options is an Owner Question. Read `issueClosureResult`: `closed` and `already_closed`
 are verified outcomes. `refused` wrote nothing and used up the approval: its `refusal.reason` and
 `refusal.summary` say why and name any pull request that changed, so address that and request a
 new closure. `uncertain` means GitHub may have accepted the action. Inspect uncertain outcomes without replaying the comment or closure.

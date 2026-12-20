@@ -351,10 +351,10 @@ test("a screen that throws is recorded as a failure the owner can classify, neve
 test("an owner decision whose screen fails is classified before anyone can choose an option (review round 1)", async () => {
   const h = harness(() => ({ verdict: "uncertain", reason: "It may ask the owner to sign in." }));
   try {
-    const options = [{ optionId: "grant", label: "Grant" }, { optionId: "skip", label: "Skip" }];
+    const options = [{ optionId: "grant", label: "Grant Access" }];
     const owner = (requestId: string, question: string) => h.svc.createOwnerDecision("root", { requestId, resourceKey: requestId, question, options });
     for (const [requestId, classification] of [["release-owner", "orchestrator"], ["decline-owner", "decline"]] as const) {
-      const asked = await owner(requestId, `Should the provider bridge grant access for ${requestId}?`);
+      const asked = await owner(requestId, `May the provider bridge grant access for ${requestId}?`);
       assert.ok(asked.ok, asked.error ?? "created");
       assert.deepEqual([asked.data!.authority, asked.data!.authorityEvaluation?.reason], ["human", "credential_screen_review"]);
       assert.equal(h.svc.approve("root", asked.data!.occurrenceId, "grant", h.owner).status, 409, "Grant cannot be chosen yet");
@@ -364,7 +364,7 @@ test("an owner decision whose screen fails is classified before anyone can choos
       if (classification === "decline") assert.equal(after.status, "denied");
       else {
         assert.deepEqual([after.authority, after.authorityEvaluation?.reason], ["human", "owner_kept"], "still the owner's, never an agent's");
-        assert.ok(h.svc.approve("root", asked.data!.occurrenceId, "skip", h.owner).ok, "the owner may now choose");
+        assert.ok(h.svc.approve("root", asked.data!.occurrenceId, "grant", h.owner).ok, "the owner may now choose");
       }
     }
   } finally { h.db.close(); }
@@ -386,9 +386,9 @@ test("owner approval screens judge the requested action with material as context
       { id: "access", proceed: "Grant Repository Access", refused: true },
       { id: "sign-in", material: "Your approval directs you to sign in to the service now.", refused: true },
     ];
-    for (const { id, material, question = "Should we enqueue this merge request?", proceed = "Enqueue", refused } of cases) {
+    for (const { id, material, question = "May I enqueue this merge request?", proceed = "Enqueue", refused } of cases) {
       const result = await h.svc.createOwnerDecision("root", { requestId: id, resourceKey: id, kind: "approval", question,
-        ...(material ? { material } : {}), options: [{ optionId: "proceed", label: proceed }, { optionId: "hold", label: "Hold" }] });
+        ...(material ? { material } : {}), options: [{ optionId: "proceed", label: proceed }] });
       if (refused) {
         assert.equal(result.status, 403, id);
         assert.equal(h.db.workflowDecisionByRequestId("root", id), null);

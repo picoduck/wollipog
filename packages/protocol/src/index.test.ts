@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
+  approvalChoiceRefusal,
   forgeActionBranchName,
   queueHoldReason,
   validProviderHomeLaunchRefusal,
@@ -419,6 +420,8 @@ test("public runner capability floors retain their recorded version boundaries",
   // Owner Questions need a v303 control plane and root runner (#4270).
   assert.equal(runnerSupportsProtocol(302, "ownerQuestions"), false);
   assert.equal(runnerSupportsProtocol(303, "ownerQuestions"), true);
+  // A runner sends a one-action approval only to a v439 control plane, which refuses a choice.
+  assert.equal(RUNNER_CAPABILITY_MIN_PROTOCOL.oneActionApprovals, 439);
   // Only a v302 runner takes a granted issue-number delivery to a live Orchestrator (#4269).
   assert.equal(RUNNER_CAPABILITY_MIN_PROTOCOL.campaignIssueNumberGrant, 302);
   assert.equal(runnerSupportsProtocol(301, "campaignIssueNumberGrant"), false);
@@ -2270,4 +2273,17 @@ test("a hold's reason says when Background Work does not list the work it waits 
 test("reviewer executable security requires a runner that understands the human policy", () => {
   assert.equal(runnerSupportsProtocol(324, "reviewerSecurityPolicy"), false);
   assert.equal(runnerSupportsProtocol(325, "reviewerSecurityPolicy"), true);
+});
+
+test("an approval names exactly one action; a choice is refused toward a question (v439)", () => {
+  const option = (n: number) => ({ optionId: `o${n}`, label: `Option ${n}` });
+  assert.equal(approvalChoiceRefusal([option(1)]), null, "one action is an approval");
+  for (const [options, given] of [[[], "0"], [[option(1), option(2)], "2"]] as const) {
+    const refusal = approvalChoiceRefusal(options);
+    assert.ok(refusal?.includes(`; ${given} options given`), `${given} options are refused`);
+    assert.match(refusal!, /kind "question"/u, "the refusal names the question form");
+    assert.match(refusal!, /Nothing was requested\.$/u);
+  }
+  assert.match(approvalChoiceRefusal(undefined)!, /^an approval names exactly one action, which the owner approves or declines with Do Not Proceed\. /u,
+    "a missing list is refused without a count");
 });

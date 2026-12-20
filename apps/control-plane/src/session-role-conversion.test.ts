@@ -193,8 +193,8 @@ test("demotion retains current decision ownership until live children and uncons
     db.updateSessionStatus("child", "running", 21);
     assert.match(conversions.preview("s", "normal", defaults, () => null).reason!, /live child/);
     const ask = svc.createWorkflowDecision("child", { requestId: "ask", resourceKey: "scope",
-      resourceSnapshot: { category: "implementation_question", question: "Which?",
-        options: [{ optionId: "a", label: "A" }, { optionId: "b", label: "B" }] } });
+      resourceSnapshot: { category: "implementation_question", question: "May I use A?",
+        options: [{ optionId: "a", label: "Use A" }] } });
     assert.ok(ask.ok);
     db.updateSessionStatus("child", "completed", 22);
     const decision = db.unconsumedWorkflowDecisionsForController("s")[0]!;

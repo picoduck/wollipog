@@ -80,8 +80,9 @@ test("an implementation question's text, option count and each option field have
   const cases: [string, unknown, string][] = [
     ["long question", ask({ question: PRIVATE.padEnd(4001, "x") }), "implementation question text is longer than 4000 characters"],
     ["missing question", ask({ question: undefined }), "implementation question text is missing"],
-    ["one option", ask({ options: options(1) }), "implementation questions require a list of 2 to 12 options; 1 given"],
-    ["options not a list", ask({ options: "o1" }), "implementation questions require a list of 2 to 12 options"],
+    // A stored approval reads with 1 to 12 options; a new one must name exactly one action (v439).
+    ["no options", ask({ options: [] }), "implementation questions require a list of 1 to 12 options; 0 given"],
+    ["options not a list", ask({ options: "o1" }), "implementation questions require a list of 1 to 12 options"],
     ["thirteen suggestions", ask({ kind: "question", options: options(13) }),
       "implementation questions require a list of 0 to 12 options; 13 given"],
     ["option not an object", withOption(null), "implementation question option 2 must be an object"],
@@ -103,7 +104,7 @@ test("an implementation question's text, option count and each option field have
     assert.ok(!message.includes(PRIVATE), `${name}: the refusal does not echo the submitted value`);
   }
   assert.equal(refusal({ category: "owner_decision", question: "Proceed?", options: [] }),
-    "owner decisions require a list of 2 to 12 options; 0 given", "an owner decision names its own kind");
+    "owner decisions require a list of 1 to 12 options; 0 given", "an owner decision names its own kind");
   const valid = normalizeWorkflowDecisionSnapshot(ask({ options: [{ label: "One", description: "First", optionId: "o1" }, options(2)[1]],
     recommendedOptionId: "o1" }));
   assert.ok(valid.ok, valid.error ?? "refused without a message");

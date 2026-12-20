@@ -974,9 +974,11 @@ request generic Owner Approvals directly through Wollipog:
     Wollipog Owner Answer prompt. It grants nothing, and scope, boundary or policy changes never
     revoke it: it ends only when the owner answers or dismisses it, you withdraw it, or a newer
     question under the same `resourceKey` replaces it.
-  - **Owner Approval** (`kind: "approval"`, the default when `kind` is omitted): an exact action the
-    owner kept that has no typed category, with 2 to 12 explicit options. The chosen option, or Do
-    Not Proceed, comes back to you as a Workflow Decision prompt. For a gate that has a typed
+  - **Owner Approval** (`kind: "approval"`, the default when `kind` is omitted): one exact action
+    the owner kept that has no typed category, answered Approve or Do Not Proceed. Pass exactly one
+    option, a short label naming that action; Wollipog adds Do Not Proceed (protocol v439). Two or
+    more options are refused: when the owner chooses between options, ask an Owner Question. The
+    outcome comes back to you as a Workflow Decision prompt. For a gate that has a typed
     category (a child's `pr_merge`, an issue closure, a publication), file that typed decision or
     hand it over with `hand_workflow_decision_to_owner` instead.
 

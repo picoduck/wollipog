@@ -307,7 +307,6 @@ test("standalone Normal session Owner Question and Owner Approval route to owner
       material: "Affects local cache only.",
       options: [
         { optionId: "run", label: "Run Migration" },
-        { optionId: "skip", label: "Skip" },
       ],
     });
     assert.equal(approval.status, 201, approval.error ?? "approval created");

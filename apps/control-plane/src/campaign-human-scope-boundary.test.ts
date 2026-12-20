@@ -271,7 +271,7 @@ test("a campaign stuck by a pre-fix Human scope approval is restored by that Hum
     assert.match(agentPrompt.error!, /campaign allowance boundary is stale or revoked/);
     // An outstanding child request is revoked with the boundary change, as any re-authorization does.
     const question = h.svc.createWorkflowDecision("child", { requestId: "question", resourceKey: "question", resourceSnapshot: {
-      category: "implementation_question", question: "Which test?", options: [{ optionId: "a", label: "A" }, { optionId: "b", label: "B" }] } });
+      category: "implementation_question", question: "May I run test A?", options: [{ optionId: "a", label: "Run Test A" }] } });
     assert.ok(question.ok, question.error ?? "question");
 
     const prompted = await h.svc.promptFromHuman(h.principal, "root", "Continue with #101");

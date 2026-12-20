@@ -1653,6 +1653,9 @@ const PROTOCOL_VERSION_HISTORY: readonly number[] = [
   // 438: Exact, operator-approved harness release activation and rediscovery (#6).
   438,
   // v439 slot
+  // 439: A new Owner Approval or legacy child approval names exactly one action, answered Approve or
+  //      Do Not Proceed; a choice among options is asked as a question.
+  439,
   // v440 slot
   // v441 slot
   // v442 slot

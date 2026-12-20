@@ -192,8 +192,8 @@ test("descendant requests ignore quiet retained event history and skip campaign 
       kind: "question", options: [], questions });
     const decision = svc.createWorkflowDecision("decision", {
       requestId: "implementation", resourceKey: "implementation",
-      resourceSnapshot: { category: "implementation_question", question: "Choose an implementation",
-        options: [{ optionId: "a", label: "Implementation A" }, { optionId: "b", label: "Implementation B" }] },
+      resourceSnapshot: { category: "implementation_question", question: "May I use implementation A?",
+        options: [{ optionId: "a", label: "Use Implementation A" }] },
     });
     assert.ok(decision.ok && decision.data, decision.error ?? "workflow decision was not created");
     // Pending durable decisions can exist without the mirrored session approval.

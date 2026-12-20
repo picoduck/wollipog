@@ -299,7 +299,7 @@ test("#5162 a live unassigned child, an outstanding request or a third campaign 
     f.db.setSessionArchived(helper, true, 302);
     // An outstanding request of the earlier root's own, which removing the issue would affect.
     const question = f.svc.createWorkflowDecision(prior, { requestId: "q", resourceKey: "q", resourceSnapshot: { category: "implementation_question",
-      question: "Dispatch the Fastify fixer now?", options: [{ optionId: "a", label: "Yes" }, { optionId: "b", label: "No" }] } });
+      question: "Dispatch the Fastify fixer now?", options: [{ optionId: "a", label: "Dispatch the Fastify Fixer" }] } });
     assert.ok(question.ok, question.error ?? "question");
     assert.equal(code(await f.propose(next, lineage)), "prior_occurrence_active");
     const withdrawn = f.svc.withdrawWorkflowDecision(prior, question.data!.occurrenceId, { reason: "No longer needed" });

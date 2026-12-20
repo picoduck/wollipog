@@ -34,6 +34,7 @@ import {
   WORKFLOW_DECISION_CHILD_MESSAGE_MAX_CHARS,
   WORKFLOW_QUESTION_ANSWER_MAX_CHARS,
   OWNER_DECISION_LIMITS,
+  approvalChoiceRefusal,
   SESSION_WAIT_PROGRESS_REPORT_MS,
   type RunnerCapacityBlocker,
   type SessionWaitKind,
@@ -1373,7 +1374,7 @@ const WORKFLOW_DECISION_RESOURCE_SCHEMA: Json = {
       type: "object",
       properties: {
         category: { const: "implementation_question" },
-        kind: { const: "question", description: "Required for clarifications, preferences and design choices. A normal question with free text; its answer grants no action authority. Omit only for legacy exact-action approvals." },
+        kind: { const: "question", description: "Required for clarifications, preferences, design choices and any choice between options. A normal question with free text; its answer grants no action authority. Omit only for a legacy approval of one exact action, which takes exactly one option and is answered Approve or Do Not Proceed (v439)." },
         question: { type: "string" },
         options: { type: "array", minItems: 0, maxItems: 12, items: {
           type: "object",
@@ -3051,6 +3052,17 @@ export const TOOLS: McpTool[] = [
         return controlPlaneUpdateRequired("Child questions need a newer Wollipog. Update Wollipog; nothing was requested. Do not retry as an approval.",
           RUNNER_CAPABILITY_MIN_PROTOCOL.childQuestions, deps.controlPlaneProtocolVersion);
       }
+      // A kind-less implementation_question is a legacy approval of one exact action (v439); a
+      // choice between options is a question. A v439 control plane decides, because only it knows
+      // whether this is an exact retry of a request it already stored. An older one would show a
+      // choice as an approval card and refuse one action, so nothing is sent to it.
+      if (args?.resourceSnapshot?.category === "implementation_question" && args.resourceSnapshot.kind === undefined &&
+          !await controlPlaneSupports(deps, RUNNER_CAPABILITY_MIN_PROTOCOL.oneActionApprovals)) {
+        const refusal = approvalChoiceRefusal(args.resourceSnapshot.options);
+        if (refusal) return errorResult(refusal);
+        return controlPlaneUpdateRequired("One-action approvals need a newer Wollipog. Update Wollipog, or ask with kind \"question\"; nothing was requested.",
+          RUNNER_CAPABILITY_MIN_PROTOCOL.oneActionApprovals, deps.controlPlaneProtocolVersion);
+      }
       if (args?.ownerRule !== undefined) {
         const rule = normalizeWorkflowDecisionOwnerRule(args.ownerRule);
         if (!rule.ok) return errorResult(rule.message);
@@ -3332,9 +3344,9 @@ export const TOOLS: McpTool[] = [
   {
     name: "request_owner_decision",
     description: "Ask the session's human owner something only they can decide (available to root Orchestrators and standalone Normal sessions; campaign children remain routed through their Orchestrator). " +
-      "Use kind \"question\" (an Owner Question) for a design choice, clarification or preference: the owner sees it as a normal question, with your 0 to 12 suggested options (mark one with recommendedOptionId) plus a free-text answer, and can answer in their own words. It grants no action authority, cannot be consumed as an approval, and scope, boundary or policy changes never revoke it. " +
-      "Use kind \"approval\" (the default, an Owner Approval) only for an exact action that has no dedicated typed category, with 2 to 12 explicit options; for a gate that has one (pr_merge, merged_branch_deletion, follow_up_issue_publication, ui_evidence_approval, or issue_closure) use the dedicated typed decision instead. " +
-      "Put everything the owner needs in material, as Markdown: links, exact identifiers, and what each option does. Only the owner can answer it, never an agent. A question's answer (the option chosen, their own words, or both) comes back as a Wollipog Owner Answer prompt; an approval's chosen option (or Do Not Proceed) as a Wollipog Workflow Decision prompt; get_workflow_decision reads either at any time. A newer request under the same resourceKey replaces an unanswered one; withdraw_workflow_decision withdraws it. ruleDelegation is valid only for Full Control campaign roots. Requires control plane v281 (v303 for kind \"question\") for Full Control roots, and v412 for standalone Normal sessions and Custom roots.",
+      "Use kind \"question\" (an Owner Question) whenever the owner chooses between options, and for any design choice, clarification or preference: the owner sees it as a normal question, with your 0 to 12 suggested options (mark one with recommendedOptionId) plus a free-text answer, and can answer in their own words. It grants no action authority, cannot be consumed as an approval, and scope, boundary or policy changes never revoke it. " +
+      "Use kind \"approval\" (the default, an Owner Approval) only for one exact action that has no dedicated typed category, answered Approve or Do Not Proceed: pass exactly one option, a short label naming that action; Wollipog adds Do Not Proceed. Two or more options are refused, because a choice is a question. For a gate that has a typed category (pr_merge, merged_branch_deletion, follow_up_issue_publication, ui_evidence_approval, or issue_closure) use the dedicated typed decision instead. " +
+      "Put everything the owner needs in material, as Markdown: links, exact identifiers, and what each option or the approved action does. Only the owner can answer it, never an agent. A question's answer (the option chosen, their own words, or both) comes back as a Wollipog Owner Answer prompt; an approval's outcome (approved, or Do Not Proceed) as a Wollipog Workflow Decision prompt; get_workflow_decision reads either at any time. A newer request under the same resourceKey replaces an unanswered one; withdraw_workflow_decision withdraws it. ruleDelegation is valid only for Full Control campaign roots, and its options are set by the server. Requires control plane v281 (v303 for kind \"question\") for Full Control roots, v412 for standalone Normal sessions and Custom roots, and v439 for one-action approvals.",
     inputSchema: {
       type: "object",
       properties: {
@@ -3377,13 +3389,21 @@ export const TOOLS: McpTool[] = [
       if (args?.sessionId !== undefined) return errorResult("an owner decision is self-scoped and does not accept sessionId");
       const { requestId, resourceKey, question, options, recommendedOptionId, material, kind, ruleDelegation } = args ?? {};
       if (kind !== undefined && kind !== "question" && kind !== "approval") return errorResult("kind must be question or approval");
-      // An approval offers the owner an exact choice; only a question (#4270) may suggest fewer than two.
-      if (kind !== "question" && (!Array.isArray(options) || options.length < OWNER_DECISION_LIMITS.minOptions)) {
-        return errorResult(`an Owner Approval needs ${OWNER_DECISION_LIMITS.minOptions} to ${OWNER_DECISION_LIMITS.maxOptions} options; ` +
-          "ask a design or clarification question with kind \"question\" instead");
-      }
+      // An approval names one action, answered Approve or Do Not Proceed (v439); a choice is a
+      // question (#4270). The server sets a personal-rule approval's own Delegate / Keep pair.
+      const oneActionApproval = kind !== "question" && ruleDelegation === undefined;
+      // A v439 control plane decides, because only it knows whether this is an exact retry of a
+      // request it already stored. An older one would show a choice as an approval card and refuse
+      // one action, so nothing is sent to it.
+      const oneActionSupported = !oneActionApproval || await controlPlaneSupports(deps, RUNNER_CAPABILITY_MIN_PROTOCOL.oneActionApprovals);
+      const refusal = oneActionSupported ? null : approvalChoiceRefusal(options);
+      if (refusal) return errorResult(refusal);
       const compatibilityError = await ownerDecisionCompatibilityError(deps, kind === "question", true);
       if (compatibilityError) return compatibilityError;
+      if (!oneActionSupported) {
+        return controlPlaneUpdateRequired("One-action Owner Approvals need a newer Wollipog. Update Wollipog, or ask with kind \"question\"; nothing reached the owner.",
+          RUNNER_CAPABILITY_MIN_PROTOCOL.oneActionApprovals, deps.controlPlaneProtocolVersion);
+      }
       const r = await cpFetch(deps, "POST", `/api/sessions/${encodeURIComponent(deps.selfSessionId)}/owner-decisions`, {
         requestId, resourceKey, question, options,
         ...(recommendedOptionId !== undefined ? { recommendedOptionId } : {}), ...(material !== undefined ? { material } : {}),
