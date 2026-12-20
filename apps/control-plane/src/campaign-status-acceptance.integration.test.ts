@@ -435,8 +435,8 @@ test("AC3: duplicate, rejected, deferred, and unadjudicated recommendations leav
     assert.ok(svc.assignCampaignWorkItem(root, { workItemId: waitingItem.id, childSessionId: asker }).ok);
     const question = svc.createWorkflowDecision(asker, {
       requestId: "which-approach", resourceKey: "which-approach",
-      resourceSnapshot: { category: "implementation_question", question: "Which approach?",
-        options: [{ optionId: "a", label: "Option A", description: "First." }, { optionId: "b", label: "Option B", description: "Second." }] },
+      resourceSnapshot: { category: "implementation_question", question: "May I take approach A?",
+        options: [{ optionId: "a", label: "Take Approach A", description: "First." }] },
     });
     assert.ok(question.ok, String(question.error));
     await stack.until("the decision moves the item to waiting", () => owner.work(root).counts.byState.waiting === 1);

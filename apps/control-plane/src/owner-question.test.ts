@@ -67,7 +67,7 @@ function harness(options: { runnerProtocol?: number; issueScope?: boolean } = {}
     ...(withOptions ? { recommendedOptionId: "lease" } : {}) });
   const askApproval = (requestId = "risk-consent") => svc.createOwnerDecision("root", { requestId, resourceKey: requestId,
     question: "May the campaign merge #7 with the acknowledged risk?",
-    options: [{ optionId: "merge", label: "Merge" }, { optionId: "hold", label: "Hold" }] });
+    options: [{ optionId: "merge", label: "Merge With the Acknowledged Risk" }] });
   const card = (decision: WorkflowDecisionView) =>
     pendingRequests(db.getSession("root")!.pendingApproval).find((request) => request.occurrenceId === decision.occurrenceId);
   /** Prompts sent to a session, directly or through the durable prompt outbox. */
@@ -235,9 +235,15 @@ test("child questions preserve delegated ownership, choices, dismissal and legac
       { sessionId: "child", reason: "Use the new ticket instead." });
     assert.ok(withdrawn.ok, withdrawn.error ?? "withdrawn");
     assert.match(h.prompts("child").find((text) => text.includes(withdraw.data!.occurrenceId))!, /Use the new ticket instead\./u);
-    const { kind: _kind, ...legacySnapshot } = snapshot;
+    const { kind: _kind, ...legacyChoice } = snapshot;
+    // A kind-less request approves one exact action; a choice between two is refused toward a question (v437).
+    const choice = await h.svc.createWorkflowDecisionWithVideo("child", { requestId: "legacy-choice", resourceKey: "legacy-choice",
+      resourceSnapshot: legacyChoice });
+    assert.equal(choice.status, 400);
+    assert.match(choice.error!, /an approval names exactly one action.*kind "question"/u);
+    const legacySnapshot = { ...legacyChoice, question: "May I use approach A?", options: [legacyChoice.options[0]!] };
     const legacy = await h.svc.createWorkflowDecisionWithVideo("child", { requestId: "legacy", resourceKey: "legacy", resourceSnapshot: legacySnapshot });
-    assert.ok(legacy.ok && legacy.data);
+    assert.ok(legacy.ok && legacy.data, legacy.error ?? "created");
     assert.equal(presentOwnerQuestionRequest(pendingRequests(h.db.getSession("child")!.pendingApproval)[0]!).kind, "workflow_decision");
     assert.equal(h.svc.resolveWorkflowDecision("root", "child", legacy.data.occurrenceId, { outcome: "approve", childMessage: "Use anything." },
       "orchestrator", { kind: "agent", id: "root" }, () => true).status, 400, "legacy approval still requires its offered option");
@@ -543,7 +549,7 @@ test("a root withdraws its Owner Question, and a newer one under the same key re
   } finally { h.db.close(); }
 });
 
-test("Owner Questions need a current root runner, and an approval keeps 2 to 12 options (#4270)", async () => {
+test("Owner Questions need a current root runner, and an approval needs its one action (#4270)", async () => {
   const older = harness({ runnerProtocol: 302 });
   try {
     const refused = await older.askQuestion();
@@ -560,7 +566,7 @@ test("Owner Questions need a current root runner, and an approval keeps 2 to 12 
   } finally { h.db.close(); }
 });
 
-test("an Owner Question suggests 0 to 12 options and refuses a 13th; an approval refuses a 13th too (#4270)", async () => {
+test("an Owner Question suggests 0 to 12 options and refuses a 13th; an approval names exactly one action (#4270, v437)", async () => {
   const h = harness();
   try {
     const options = (count: number) => Array.from({ length: count }, (_, index) => ({ optionId: `o${index + 1}`, label: `Option ${index + 1}` }));
@@ -573,13 +579,51 @@ test("an Owner Question suggests 0 to 12 options and refuses a 13th; an approval
     const twelve = await ask("twelve", 12, "question");
     assert.ok(twelve.ok && twelve.data, twelve.error ?? "twelve options");
     assert.equal(presentOwnerQuestionRequest(h.card(twelve.data)!).questions![0]!.options.length, 12);
-    for (const [requestId, kind] of [["thirteen-question", "question"], ["thirteen-approval", undefined]] as const) {
-      const refused = await ask(requestId, 13, kind);
-      assert.equal(refused.ok, false, `${requestId} is refused`);
-      assert.match(refused.error!, /to 12 options/u);
+    const refused = await ask("thirteen-question", 13, "question");
+    assert.equal(refused.ok, false, "a 13th suggestion is refused");
+    assert.match(refused.error!, /to 12 options/u);
+    assert.ok(!pendingRequests(h.db.getSession("root")!.pendingApproval).some((request) => request.requestId === "thirteen-question"), "no card is shown");
+  } finally { h.db.close(); }
+});
+
+test("an Owner Approval names exactly one action, answered Approve or Do Not Proceed; a choice must be a question (v437)", async () => {
+  const h = harness();
+  try {
+    const options = (count: number) => Array.from({ length: count }, (_, index) => ({ optionId: `o${index + 1}`, label: `Option ${index + 1}` }));
+    const ask = (requestId: string, count: number, kind?: "approval") => h.svc.createOwnerDecision("root", { requestId, resourceKey: requestId,
+      question: "Do you approve the rollout?", options: options(count), ...(kind ? { kind } : {}) });
+    const screened = h.db.raw().prepare("SELECT COUNT(*) AS n FROM workflow_decisions").get() as { n: number };
+    for (const [requestId, count, kind] of [["two", 2, undefined], ["twelve", 12, "approval"], ["none", 0, undefined]] as const) {
+      const refused = await ask(requestId, count, kind);
+      assert.equal(refused.status, 400, `${requestId} is refused`);
+      assert.match(refused.error!, /an approval names exactly one action/u);
+      assert.match(refused.error!, /kind "question"/u, "the refusal says how to ask a choice");
       assert.ok(!pendingRequests(h.db.getSession("root")!.pendingApproval).some((request) => request.requestId === requestId), "no card is shown");
     }
-    assert.ok((await ask("twelve-approval", 12)).ok, "an approval still takes 12");
+    assert.equal((h.db.raw().prepare("SELECT COUNT(*) AS n FROM workflow_decisions").get() as { n: number }).n, screened.n, "nothing was stored");
+    const one = await ask("one", 1);
+    assert.ok(one.ok && one.data, one.error ?? "one action");
+    const card = h.card(one.data)!;
+    assert.equal(card.title, "Owner Decision Required");
+    assert.deepEqual(card.options.map((option) => [option.name, option.kind]),
+      [["Option 1", "allow_once"], ["Do Not Proceed", "reject_once"]], "exactly Approve or Do Not Proceed");
+  } finally { h.db.close(); }
+});
+
+test("an Owner Approval stored with several options before v437 can still be answered (v437)", async () => {
+  const h = harness();
+  try {
+    const asked = await h.askApproval("legacy-approval");
+    assert.ok(asked.ok && asked.data);
+    // Rewrite the stored row the way a pre-v437 control plane wrote a two-option approval.
+    const stored = h.db.workflowDecisionByOccurrence(asked.data.occurrenceId)!;
+    const legacy = { ...stored.resourceSnapshot, options: [{ optionId: "merge", label: "Merge" }, { optionId: "hold", label: "Hold" }] };
+    h.db.raw().prepare("UPDATE workflow_decisions SET resource_snapshot=?, resource_digest=? WHERE occurrence_id=?")
+      .run(JSON.stringify(legacy), auditDigest(legacy)!, asked.data.occurrenceId);
+    const chosen = h.svc.approve("root", asked.data.occurrenceId, "hold", h.owner);
+    assert.ok(chosen.ok, chosen.error ?? "the owner answers the stored approval");
+    const resolved = h.db.workflowDecisionByOccurrence(asked.data.occurrenceId)!;
+    assert.deepEqual([resolved.status, resolved.selectedOptionId], ["approved", "hold"]);
   } finally { h.db.close(); }
 });
 

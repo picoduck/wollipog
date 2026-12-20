@@ -2455,8 +2455,8 @@ test("a changed scope input is named, retires the stale proposal, and permits a 
     const proposed = await c.propose([named(12)], extra);
     assert.equal(proposed.data!.authority, "orchestrator");
     const question = f.sessions.createWorkflowDecision(c.id, { requestId: "changed-input", resourceKey: "design-question",
-      resourceSnapshot: { category: "implementation_question", question: "Which design?",
-        options: [{ optionId: "a", label: "Option A" }, { optionId: "b", label: "Option B" }] } }, () => true);
+      resourceSnapshot: { category: "implementation_question", question: "May the campaign use design A?",
+        options: [{ optionId: "a", label: "Use Design A" }] } }, () => true);
     assert.equal(question.ok, true, question.error ?? "");
     const refused = c.apply(proposed.data!.occurrenceId);
     assert.equal(refused.ok, false);
@@ -3054,8 +3054,8 @@ function unrelatedCampaignChild(f: ReturnType<typeof fixture>, rootId: string) {
   assert.equal(assigned.ok, true, assigned.error ?? "");
   const ask = async (requestId: string) => {
     const asked = await f.sessions.createWorkflowDecisionWithVideo(child, { requestId, resourceKey: requestId, resourceSnapshot: {
-      category: "implementation_question", question: "Which parser should the campaign use?",
-      options: [{ optionId: "a", label: "The existing one" }, { optionId: "b", label: "A new one" }] } });
+      category: "implementation_question", question: "May the campaign keep the existing parser?",
+      options: [{ optionId: "a", label: "Keep the Existing Parser" }] } });
     assert.equal(asked.ok, true, asked.error ?? "");
     assert.equal(asked.data!.authority, "orchestrator");
     return asked.data!.occurrenceId;
@@ -3747,8 +3747,8 @@ test("Full Control never inherits Custom per-decision owners: with every toggle 
       assert.equal(f.db.campaignProjection(id)!.decisionOwners[category], "orchestrator", `${category} is the boundary's`);
     }
     const asked = await f.sessions.createWorkflowDecisionWithVideo(id, { requestId: `q-${id}`, resourceKey: `q-${id}`, resourceSnapshot: {
-      category: "implementation_question", question: "Which parser should the campaign use?",
-      options: [{ optionId: "a", label: "The existing one" }, { optionId: "b", label: "A new one" }] } });
+      category: "implementation_question", question: "May the campaign keep the existing parser?",
+      options: [{ optionId: "a", label: "Keep the Existing Parser" }] } });
     assert.equal(asked.ok, true, asked.error ?? "the decision was requested");
     assert.equal(asked.data!.authority, "orchestrator");
   };
@@ -5811,7 +5811,7 @@ test("a first message limited to two of three repositories narrows the boundary 
     assert.deepEqual(stray.errorDetails, { code: "repository_constraint_mismatch", issue: 50, repository: "other/repo" });
     assert.equal(f.decision.checkCalls.length, 0);
     const question = f.sessions.createWorkflowDecision(id, { requestId: "q-limit", resourceKey: "design-question",
-      resourceSnapshot: { category: "implementation_question", question: "Which design?", options: [{ optionId: "a", label: "Option A" }, { optionId: "b", label: "Option B" }] } }, () => true);
+      resourceSnapshot: { category: "implementation_question", question: "May the campaign use design A?", options: [{ optionId: "a", label: "Use Design A" }] } }, () => true);
     assert.equal(question.ok, true, question.error ?? "");
     const proposed = await c.propose([chosen(50), thirdChosen(50)], { repositoryNames: ["Fixture Repo", "r2 c"] });
     assert.equal(proposed.ok, true, proposed.error ?? "");
@@ -7762,8 +7762,8 @@ test("a join revokes the campaign's outstanding decisions through the boundary-c
   const c = await launchedMultiRepositoryCampaign(f);
   try {
     const pending = f.sessions.createWorkflowDecision(c.rootId, { requestId: "q-1", resourceKey: "design-question",
-      resourceSnapshot: { category: "implementation_question", question: "Which design?",
-        options: [{ optionId: "a", label: "Option A" }, { optionId: "b", label: "Option B" }] } }, () => true);
+      resourceSnapshot: { category: "implementation_question", question: "May the campaign use design A?",
+        options: [{ optionId: "a", label: "Use Design A" }] } }, () => true);
     assert.equal(pending.ok, true, pending.error ?? "");
     const third = f.db.addProjectLocation(c.p.project.id, { runnerId: "r2", workspaceId: "c", addedByUserId: f.human.userId });
     await c.locations.locationAdded(third.id, f.human);
@@ -7855,8 +7855,8 @@ test("an Orchestrator asks to add a Project repository; only the owner's approva
     assert.equal(approved.ok, true, approved.error ?? "");
     assert.equal(f.db.campaignOwnerDecisions(c.rootId), null, "an answered request no longer waits");
     const question = f.sessions.createWorkflowDecision(c.rootId, { requestId: "q-1", resourceKey: "design-question",
-      resourceSnapshot: { category: "implementation_question", question: "Which design?",
-        options: [{ optionId: "a", label: "Option A" }, { optionId: "b", label: "Option B" }] } }, () => true);
+      resourceSnapshot: { category: "implementation_question", question: "May the campaign use design A?",
+        options: [{ optionId: "a", label: "Use Design A" }] } }, () => true);
     assert.equal(question.ok, true, question.error ?? "");
     const executed = await c.additions.execute(c.rootId, decision.occurrenceId, decision.resourceDigest, c.orchestrator);
     assert.equal(executed.ok, true, executed.error ?? "");
@@ -8345,7 +8345,7 @@ test("planted child output and Orchestrator text add no boundary entry, and only
 
     // The Orchestrator's text: a generic question, a forged decision, and its own request's reason.
     const question = f.sessions.createWorkflowDecision(c.rootId, { requestId: "planted-question", resourceKey: "planted-question",
-      resourceSnapshot: { category: "implementation_question", question: planted, options: [{ optionId: "a", label: "Add It" }, { optionId: "b", label: "Leave It" }] } }, () => true);
+      resourceSnapshot: { category: "implementation_question", question: planted, options: [{ optionId: "a", label: "Add It" }] } }, () => true);
     // Whether or not the root may answer its own question, the answer can't add anything.
     if (question.ok) f.sessions.resolveWorkflowDecision(c.rootId, c.rootId, question.data!.occurrenceId, { outcome: "approve", selectedOptionId: "a" }, "orchestrator",
       { kind: "agent", id: c.rootId }, () => true);

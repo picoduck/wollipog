@@ -690,8 +690,8 @@ test("hard denied typed occurrences stay blocked without asking for an override"
   const h = fixture();
   try {
     const created = await h.svc.createWorkflowDecisionWithVideo("child", { requestId: "choice", resourceKey: "choice",
-      resourceSnapshot: { category: "implementation_question", question: "Which test fixture should we implement?",
-        options: [{ optionId: "a", label: "Fixture A" }, { optionId: "b", label: "Fixture B" }] } });
+      resourceSnapshot: { category: "implementation_question", question: "May I implement test fixture A?",
+        options: [{ optionId: "a", label: "Implement Fixture A" }] } });
     assert.ok(created.ok, created.error ?? "decision creation failed");
     const decision = created.data!;
     assert.ok(h.svc.resolveDescendantRequest("root", "child", decision.occurrenceId,
@@ -709,8 +709,8 @@ test("a settled denial retires when its child report is verified and archived", 
   const h = fixture();
   try {
     const decision = (await h.svc.createWorkflowDecisionWithVideo("child", { requestId: "denied-choice", resourceKey: "choice",
-      resourceSnapshot: { category: "implementation_question", question: "Which approach should we use?",
-        options: [{ optionId: "a", label: "A" }, { optionId: "b", label: "B" }] } })).data!;
+      resourceSnapshot: { category: "implementation_question", question: "May I use approach A?",
+        options: [{ optionId: "a", label: "Use Approach A" }] } })).data!;
     assert.ok(h.svc.resolveDescendantRequest("root", "child", decision.occurrenceId,
       { action: "resolve_workflow_decision", outcome: "deny" }, () => true).ok);
     h.recovery.maintain(100);
@@ -739,8 +739,8 @@ test("a settled denial retires when its child report is verified and archived", 
     h.recovery.maintain(209);
     assert.equal(h.db.campaignProjection("root")!.recovery!.blocked, 0, "historical denial does not reappear for new work");
     const next = (await h.svc.createWorkflowDecisionWithVideo("child", { requestId: "next-choice", resourceKey: "choice",
-      resourceSnapshot: { category: "implementation_question", question: "Which new approach should we use?",
-        options: [{ optionId: "a", label: "A" }, { optionId: "b", label: "B" }] } })).data!;
+      resourceSnapshot: { category: "implementation_question", question: "May I use new approach A?",
+        options: [{ optionId: "a", label: "Use New Approach A" }] } })).data!;
     assert.ok(h.svc.resolveDescendantRequest("root", "child", next.occurrenceId,
       { action: "resolve_workflow_decision", outcome: "deny" }, () => true).ok);
     h.recovery.maintain(210);
@@ -756,7 +756,7 @@ test("a report verified before a fresh denial cannot settle that new occurrence"
     h.db.verifyCampaignChildReport("root", "child", report.seq, 12);
     const decision = (await h.svc.createWorkflowDecisionWithVideo("child", { requestId: "fresh-denial", resourceKey: "new-choice",
       resourceSnapshot: { category: "implementation_question", question: "May I use this new approach?",
-        options: [{ optionId: "a", label: "A" }, { optionId: "b", label: "B" }] } })).data!;
+        options: [{ optionId: "a", label: "Use the New Approach" }] } })).data!;
     assert.ok(h.svc.resolveDescendantRequest("root", "child", decision.occurrenceId,
       { action: "resolve_workflow_decision", outcome: "deny" }, () => true).ok);
     h.db.updateSessionStatus("child", "idle", 20);
@@ -895,8 +895,8 @@ test("derived recovery metadata is stripped from stored and runner-originated re
 test("same-millisecond replacement decisions supersede stale denied recovery", async () => {
   const h = fixture();
   try {
-    const snapshot = { category: "implementation_question" as const, question: "Which test fixture should we implement?",
-      options: [{ optionId: "a", label: "A" }, { optionId: "b", label: "B" }] };
+    const snapshot = { category: "implementation_question" as const, question: "May I implement test fixture A?",
+      options: [{ optionId: "a", label: "Implement Fixture A" }] };
     const first = (await h.svc.createWorkflowDecisionWithVideo("child", { requestId: "old", resourceKey: "same", resourceSnapshot: snapshot })).data!;
     assert.ok(h.svc.resolveDescendantRequest("root", "child", first.occurrenceId,
       { action: "resolve_workflow_decision", outcome: "deny" }, () => true).ok);
@@ -2366,8 +2366,8 @@ test("pause, archive, revocation and denial still prevent replacing a stopped wo
       h.db.updateSessionStatus("root", "idle", 3);
       if (fence === "deny") {
         const decision = (await h.svc.createWorkflowDecisionWithVideo("child", { requestId: "stop-deny", resourceKey: "choice",
-          resourceSnapshot: { category: "implementation_question", question: "Which fixture should we implement?",
-            options: [{ optionId: "a", label: "A" }, { optionId: "b", label: "B" }] } })).data!;
+          resourceSnapshot: { category: "implementation_question", question: "May I implement fixture A?",
+            options: [{ optionId: "a", label: "Implement Fixture A" }] } })).data!;
         assert.ok(h.svc.resolveDescendantRequest("root", "child", decision.occurrenceId,
           { action: "resolve_workflow_decision", outcome: "deny" }, () => true).ok);
       }

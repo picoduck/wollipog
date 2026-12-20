@@ -354,8 +354,8 @@ for (const ownDecisionPending of [true, false]) {
       (h.svc as unknown as { hub: Hub }).hub.sendToRunner = (runnerId, message) => { toRunner.push(message); return deliver.call(null, runnerId, message); };
       if (ownDecisionPending) {
         const own = await h.svc.createWorkflowDecisionWithVideo("root", { requestId: "own-question", resourceKey: "own-question", resourceSnapshot: {
-          category: "implementation_question", question: "Which layout should the status page use?",
-          options: [{ optionId: "stacked", label: "Stacked" }, { optionId: "split", label: "Split" }] } });
+          category: "implementation_question", question: "May the status page use the stacked layout?",
+          options: [{ optionId: "stacked", label: "Use the Stacked Layout" }] } });
         assert.ok(own.ok, own.error ?? "own decision");
         assert.equal(own.data!.authority, "orchestrator");
         assert.equal(own.data!.status, "pending");

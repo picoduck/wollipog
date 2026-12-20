@@ -538,6 +538,10 @@ export const RUNNER_CAPABILITY_MIN_PROTOCOL = {
    * the control plane by the runner, because an older control plane would ignore the field and ask
    * the question as an approval, and against the root's runner by the control plane. */
   ownerQuestions: 303,
+  /** v437: a new approval (an Owner Approval, or a child's implementation_question without kind)
+   * names exactly one action. Checked against the control plane by the runner, because an older
+   * control plane refuses a one-option approval. */
+  oneActionApprovals: 437,
   /** v412 (#4894): Standalone sessions and Custom campaign roots request human-owned structured
    * approvals (PR merge, merged-branch deletion, issue publication, UI evidence, issue closure),
    * generic Owner Approvals, and free-text Owner Questions. */
@@ -5371,13 +5375,28 @@ export interface OwnerDecisionSnapshot {
   material?: string;
   /** v303 (#4270): an Owner Question, a design choice, clarification or preference the owner
    * answers in their own words. It grants nothing, takes 0 to 12 suggested options and is never
-   * revoked by a scope, boundary or policy change. Absent: an Owner Approval, as before. */
+   * revoked by a scope, boundary or policy change. Absent: an Owner Approval of one exact action
+   * (v437; an approval stored earlier may offer up to 12 options). */
   kind?: "question";
 }
 
 /** Bounds of an owner decision, shared by the runner tool and the control plane. An Owner Question
- * (#4270) takes as few as `minQuestionOptions` suggested options. */
-export const OWNER_DECISION_LIMITS = { question: 4000, material: 8000, minOptions: 2, minQuestionOptions: 0, maxOptions: 12 } as const;
+ * (#4270) takes as few as `minQuestionOptions` suggested options. A new approval (v437) names exactly
+ * `approvalOptions` action; an approval stored before v437 keeps up to `maxOptions`. */
+export const OWNER_DECISION_LIMITS = { question: 4000, material: 8000, approvalOptions: 1, minQuestionOptions: 0, maxOptions: 12 } as const;
+
+/**
+ * v437: why a new approval was refused for offering a choice, or null. An approval (an Owner
+ * Approval, or a child's implementation_question without `kind`) names exactly one action, which the
+ * owner approves or declines with Do Not Proceed. Several options make it a choice, and a choice is a
+ * question (`kind: "question"`), never a Workflow Decision card.
+ */
+export function approvalChoiceRefusal(options: unknown): string | null {
+  if (Array.isArray(options) && options.length === OWNER_DECISION_LIMITS.approvalOptions) return null;
+  return "an approval names exactly one action, which the owner approves or declines with Do Not Proceed" +
+    (Array.isArray(options) ? `; ${options.length} options given` : "") +
+    ". To offer a choice between options, or to ask a design or clarification question, use kind \"question\" instead. Nothing was requested.";
+}
 
 export type WorkflowDecisionResourceSnapshot =
   | AutomationCreationSnapshot
@@ -5671,7 +5690,7 @@ export interface CreateOwnerDecisionRequest {
   recommendedOptionId?: string;
   material?: string;
   /** v303 (#4270): `question` asks an Owner Question, answered in the owner's own words; `approval`
-   * (the default) asks for an exact choice among 2 to 12 options. */
+   * (the default) asks the owner to approve one exact action, its single option (v437). */
   kind?: "question" | "approval";
 }
 

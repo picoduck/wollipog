@@ -355,8 +355,8 @@ test("a root's own ruled decision waits for the owner without parking the root (
   const h = harness();
   try {
     const own = await h.svc.createWorkflowDecisionWithVideo("root", { requestId: "layout", resourceKey: "layout", ownerRule: RULE,
-      resourceSnapshot: { category: "implementation_question", question: "Which layout should the status page use?",
-        options: [{ optionId: "stacked", label: "Stacked" }, { optionId: "split", label: "Split" }] } });
+      resourceSnapshot: { category: "implementation_question", question: "May the status page use the split layout?",
+        options: [{ optionId: "split", label: "Use the Split Layout" }] } });
     assert.ok(own.ok && own.data, own.error ?? "requested");
     assert.deepEqual([own.data.authority, own.data.authorityEvaluation?.reason], ["human", "owner_kept"]);
     const root = h.db.getSession("root")!;

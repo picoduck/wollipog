@@ -100,8 +100,10 @@ only as prose:
 - A Full Control root hands an occurrence already filed without the rule to the owner with
   `hand_workflow_decision_to_owner`.
 - For a gate with no typed category, a Full Control root asks the owner with
-  `request_owner_decision` and `kind: "approval"`.
-- For a design choice, clarification or preference, a Full Control root asks an Owner Question:
+  `request_owner_decision` and `kind: "approval"`, naming exactly one action with one option. The
+  owner approves it or chooses Do Not Proceed (protocol v437).
+- For a choice between options, a design choice, clarification or preference, a Full Control root
+  asks an Owner Question:
   `request_owner_decision` with `kind: "question"` (protocol v303). The owner answers in their own
   words, the answer grants nothing, and no scope, boundary or policy change revokes the question.
 - Nobody, child or root, ends a turn with such a gate only in prose.
@@ -119,8 +121,9 @@ Children ask clarifications, preferences and design choices with `request_workfl
 `category: "implementation_question"`, `kind: "question"` (protocol v332). These use normal question
 forms with 0–12 suggested options and free text. The existing policy still decides who answers,
 including owner-kept rules and credential screening. Answers grant no action authority and are not
-consumed as approvals. Legacy requests without `kind` retain their original approval semantics.
-Never retry an unsupported question as a legacy approval.
+consumed as approvals. A legacy request without `kind` is an approval of one exact action: it takes
+exactly one option, answered Approve or Do Not Proceed (protocol v437), and a choice between options
+is refused. Never retry an unsupported question as a legacy approval.
 
 No campaign grants authentication/sign-in, secret disclosure, persistent grants or provider access
 expansion. Under Custom they come to the human. Under Full Control the server declines each one

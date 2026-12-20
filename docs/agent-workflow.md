@@ -95,16 +95,18 @@ only as prose (#4137):
   later requests for the same resource stay the owner's. The rule only narrows authority.
 - The root hands any occurrence already filed without the rule to the owner with
   `hand_workflow_decision_to_owner`.
-- For a gate with no typed category, the root uses `request_owner_decision` with `kind: "approval"`.
-- For a design choice, clarification or preference, the root asks an Owner Question:
+- For a gate with no typed category, the root uses `request_owner_decision` with `kind: "approval"`,
+  naming exactly one action with one option, answered Approve or Do Not Proceed (protocol v437).
+- For a choice between options, a design choice, clarification or preference, the root asks an
+  Owner Question:
   `request_owner_decision` with `kind: "question"`, answered in the owner's own words.
 - Nobody ends a turn with such a gate only in prose.
 
 Child clarifications use `implementation_question` with `kind: "question"` (protocol v332).
 They accept suggested options and free text through the ordinary question interface and preserve
 the occurrence's current owner and credential screen. Their answers grant nothing; do not consume
-them as action approvals. Missing `kind` preserves legacy approval behavior, not a compatibility
-fallback for unsupported peers.
+them as action approvals. Missing `kind` is a legacy approval of one exact action, with exactly one
+option (protocol v437), not a compatibility fallback for unsupported peers.
 
 ## Worktree Bases and Checkout Maintenance
 

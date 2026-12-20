@@ -393,18 +393,39 @@ test("owner-decision tools are the root Orchestrator's, post to its own paths an
     return { status: 201, body: { occurrenceId: "workflow_1", status: "pending", authority: "human" } };
   });
   deps.orchestrator = true;
-  deps.controlPlaneProtocolVersion = RUNNER_CAPABILITY_MIN_PROTOCOL.ownerDecisions;
-  const ask = { requestId: "kept-1", resourceKey: "credential-design", question: "Which credential design should the bridge use?",
-    options: [{ optionId: "lease", label: "Short-Lived Lease" }, { optionId: "broker", label: "Broker Process" }],
-    recommendedOptionId: "lease", material: "PR https://github.com/team/repo/pull/7 at head abc." };
+  deps.controlPlaneProtocolVersion = RUNNER_CAPABILITY_MIN_PROTOCOL.oneActionApprovals;
+  const ask = { requestId: "kept-1", resourceKey: "risk-consent", question: "May the campaign merge #7 with the acknowledged risk?",
+    options: [{ optionId: "merge", label: "Merge With the Acknowledged Risk" }],
+    recommendedOptionId: "merge", material: "PR https://github.com/team/repo/pull/7 at head abc." };
   const asked = await callTool(deps, "request_owner_decision", ask);
   assert.equal(asked.isError, undefined, resultText(asked));
   assert.equal(calls.at(-1)?.url, `${CP_URL}/api/sessions/${SELF_ID}/owner-decisions`);
   assert.deepEqual(calls.at(-1)?.body, ask);
   const ruleDelegation = { rule: { source: "~/.claude/CLAUDE.md", quote: "Ask before merging." }, categories: ["pr_merge"] };
-  const delegated = await callTool(deps, "request_owner_decision", { ...ask, ruleDelegation });
+  // The server sets a personal-rule approval's own Delegate / Keep pair, so its options pass through
+  // unchecked, and an older control plane still takes it.
+  deps.controlPlaneProtocolVersion = RUNNER_CAPABILITY_MIN_PROTOCOL.oneActionApprovals - 1;
+  const delegated = await callTool(deps, "request_owner_decision", { ...ask, options: [], ruleDelegation });
   assert.equal(delegated.isError, undefined, resultText(delegated));
-  assert.deepEqual(calls.at(-1)?.body, { ...ask, ruleDelegation });
+  assert.deepEqual(calls.at(-1)?.body, { ...ask, options: [], ruleDelegation });
+  // A one-action approval needs a v437 control plane, which an older one would refuse as too few options.
+  const before = calls.filter((c) => c.url.endsWith("/owner-decisions")).length;
+  const oldOneAction = await callTool(deps, "request_owner_decision", ask);
+  assert.equal(oldOneAction.isError, true);
+  assert.match(resultText(oldOneAction), /"requiredControlPlaneProtocolVersion":437/u);
+  assert.match(resultText(oldOneAction), /kind \\"question\\"/u, "it names the question form");
+  deps.controlPlaneProtocolVersion = RUNNER_CAPABILITY_MIN_PROTOCOL.oneActionApprovals;
+  // A choice between options is a question: an approval offering one is refused before sending (v437).
+  for (const [options, kind] of [
+    [[{ optionId: "lease", label: "Short-Lived Lease" }, { optionId: "broker", label: "Broker Process" }], undefined],
+    [[{ optionId: "lease", label: "Short-Lived Lease" }, { optionId: "broker", label: "Broker Process" }], "approval"],
+    [[], "approval"],
+  ] as const) {
+    const choice = await callTool(deps, "request_owner_decision", { ...ask, options, recommendedOptionId: undefined, ...(kind ? { kind } : {}) });
+    assert.equal(choice.isError, true, `${options.length} options as ${kind ?? "the default"} kind`);
+    assert.match(resultText(choice), /an approval names exactly one action/u);
+  }
+  assert.equal(calls.filter((c) => c.url.endsWith("/owner-decisions")).length, before, "no choice reaches the control plane");
   const handed = await callTool(deps, "hand_workflow_decision_to_owner", { occurrenceId: "workflow_2", reason: "The owner kept it.", sessionId: "child" });
   assert.equal(handed.isError, undefined, resultText(handed));
   assert.equal(calls.at(-1)?.url, `${CP_URL}/api/sessions/${SELF_ID}/workflow-decisions/workflow_2/hand-to-owner`);
@@ -924,7 +945,7 @@ test("a merge request or consume outlasts the control plane's forge preflight; o
     category: "pr_merge", repository: "picoduck/wollipog", pullRequest: 42, headSha: "a".repeat(40), reviewResult: "merge",
     requiredChecks: { headSha: "a".repeat(40), status: "passed", checkedAt: 1, checks: [{ name: "Required", state: "passed" }] },
   };
-  const question = { category: "implementation_question", question: "Which?", options: [{ optionId: "a", label: "A" }, { optionId: "b", label: "B" }] };
+  const question = { category: "implementation_question", question: "May I rotate the key?", options: [{ optionId: "rotate", label: "Rotate the Key" }] };
   const ordinary = await callTool(deps, "consume_workflow_decision", { occurrenceId: "workflow_question", resourceSnapshot: question });
   assert.equal(ordinary.isError, true, "an ordinary consume keeps its own timeout");
   const ordinaryRequest = await callTool(deps, "request_workflow_decision", { requestId: "q", resourceKey: "q", resourceSnapshot: question });
@@ -984,9 +1005,37 @@ test("child questions never reach a control plane that would discard their quest
   assert.deepEqual((calls[0]!.body as { resourceSnapshot: unknown }).resourceSnapshot, resourceSnapshot);
 });
 
+test("a child's kind-less implementation_question approves one action; a choice must be a question (v437)", async () => {
+  const { deps, calls } = makeDeps(() => ({ status: 201, body: { status: "pending", authority: "human" } }));
+  deps.controlPlaneProtocolVersion = RUNNER_CAPABILITY_MIN_PROTOCOL.oneActionApprovals;
+  const approval = { category: "implementation_question", question: "May I rotate the staging key?", options: [{ optionId: "rotate", label: "Rotate the Key" }] };
+  for (const options of [[], [{ optionId: "a", label: "A" }, { optionId: "b", label: "B" }]]) {
+    const refused = await callTool(deps, "request_workflow_decision", { requestId: "c", resourceKey: "c", resourceSnapshot: { ...approval, options } });
+    assert.equal(refused.isError, true, `${options.length} options`);
+    assert.match(resultText(refused), /an approval names exactly one action/u);
+    assert.match(resultText(refused), /kind "question"/u);
+  }
+  assert.equal(calls.length, 0, "no choice reaches the control plane as an approval");
+  // An older control plane would refuse one option, so the runner says what to update instead.
+  deps.controlPlaneProtocolVersion = RUNNER_CAPABILITY_MIN_PROTOCOL.oneActionApprovals - 1;
+  const old = await callTool(deps, "request_workflow_decision", { requestId: "a", resourceKey: "a", resourceSnapshot: approval });
+  assert.equal(old.isError, true);
+  assert.equal(resultJson(old).requiredControlPlaneProtocolVersion, RUNNER_CAPABILITY_MIN_PROTOCOL.oneActionApprovals);
+  assert.equal(calls.length, 0);
+  deps.controlPlaneProtocolVersion = RUNNER_CAPABILITY_MIN_PROTOCOL.oneActionApprovals;
+  const sent = await callTool(deps, "request_workflow_decision", { requestId: "a", resourceKey: "a", resourceSnapshot: approval });
+  assert.equal(sent.isError, undefined, JSON.stringify(sent));
+  assert.deepEqual((calls[0]!.body as { resourceSnapshot: unknown }).resourceSnapshot, approval);
+  // A question still takes several suggestions.
+  const choice = { category: "implementation_question", kind: "question", question: "Which key store?",
+    options: [{ optionId: "a", label: "A" }, { optionId: "b", label: "B" }] };
+  assert.equal((await callTool(deps, "request_workflow_decision", { requestId: "q", resourceKey: "q", resourceSnapshot: choice })).isError, undefined);
+});
+
 test("an owner rule is forwarded, and fails closed against a control plane that would drop it (#4137)", async () => {
   const rule = { source: "~/.claude/skills/issue-workflow/SKILL.md", quote: "Ask the user before merging." };
-  const snapshot = { category: "implementation_question", question: "Which?", options: [{ optionId: "a", label: "A" }, { optionId: "b", label: "B" }] };
+  const snapshot = { category: "pr_merge", repository: "picoduck/wollipog", pullRequest: 42, headSha: "a".repeat(40), reviewResult: "merge",
+    requiredChecks: { headSha: "a".repeat(40), status: "passed", checkedAt: 1, checks: [{ name: "Required", state: "passed" }] } };
   const { deps, calls } = makeDeps(() => ({ status: 201, body: { status: "pending", authority: "human" } }));
   deps.controlPlaneProtocolVersion = RUNNER_CAPABILITY_MIN_PROTOCOL.workflowDecisionOwnerRule;
   const sent = await callTool(deps, "request_workflow_decision", { requestId: "q", resourceKey: "q", resourceSnapshot: snapshot, ownerRule: rule });

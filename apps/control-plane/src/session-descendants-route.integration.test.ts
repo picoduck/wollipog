@@ -455,10 +455,9 @@ test("HTTP agent management scopes descendants and composes governance policy vi
           });
         const snapshot = {
           category: "implementation_question",
-          question: "Choose the bounded implementation",
+          question: "May I use the bounded implementation?",
           options: [
-            { optionId: "safe", label: "Safe Option" },
-            { optionId: "alternative", label: "Alternative Option" },
+            { optionId: "safe", label: "Use the Bounded Implementation" },
           ],
           recommendedOptionId: "safe",
         } as const;

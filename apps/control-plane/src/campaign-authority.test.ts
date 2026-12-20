@@ -71,13 +71,13 @@ function harness(protocol = PROTOCOL_VERSION, workspacePath = "/repos/test", dri
     sent.splice(0, sent.length, ...sent.filter((message) => (message as { type: string }).type !== "campaign_issue_scope"));
     return result;
   };
-  const snapshot: WorkflowDecisionResourceSnapshot = { category: "implementation_question", question: "Which authentication library should we implement?",
-    options: [{ optionId: "a", label: "Library A" }, { optionId: "b", label: "Library B" }] };
+  const snapshot: WorkflowDecisionResourceSnapshot = { category: "implementation_question", question: "May I implement authentication with library A?",
+    options: [{ optionId: "a", label: "Use Library A" }] };
   // The typed route's own entry point, which screens the question before it is admitted.
   const ask = (id: string, requestId: string) => svc.createWorkflowDecisionWithVideo(id, { requestId, resourceKey: requestId, resourceSnapshot: snapshot }, () => true);
   const generic = (id: string, requestId: string, source: PendingApproval["requestSource"] = "provider_question") => svc.onSessionEvent(id, {
     kind: "question_request", requestId, occurrenceId: requestId, requestSource: source,
-    questions: [{ id: "approach", question: snapshot.question, options: [{ label: "A" }, { label: "B" }] }],
+    questions: [{ id: "approach", question: "Which authentication library should we implement?", options: [{ label: "A" }, { label: "B" }] }],
   });
   return { db, hub, svc, principal, sent, enable, ask, generic, snapshot, make, asking, screen, metadata };
 }
@@ -926,9 +926,8 @@ test("a typed credential-handling design question reaches the Orchestrator; the 
   try {
     assert.ok(h.enable().ok);
     const design: WorkflowDecisionResourceSnapshot = { category: "implementation_question",
-      question: "Should importing a provider sign-in copy an API key, move an OAuth sign-in, or be unsupported?",
-      options: [{ optionId: "copy", label: "Copy the API key" }, { optionId: "move", label: "Move the OAuth sign-in" },
-        { optionId: "none", label: "Not supported" }], recommendedOptionId: "none" };
+      question: "May importing a provider sign-in stay unsupported, rather than copying an API key or moving an OAuth sign-in?",
+      options: [{ optionId: "none", label: "Leave Import Unsupported" }] };
     const ask = (requestId: string, resourceSnapshot: WorkflowDecisionResourceSnapshot, sessionId = "child") =>
       h.svc.createWorkflowDecisionWithVideo(sessionId, { requestId, resourceKey: requestId, resourceSnapshot }, () => true);
     // The root decides the same question through its own typed route, as its question notice says.
@@ -946,7 +945,7 @@ test("a typed credential-handling design question reaches the Orchestrator; the 
     assert.ok(h.svc.resolveDescendantRequest("root", "child", asked.data!.occurrenceId,
       { action: "resolve_workflow_decision", outcome: "approve", selectedOptionId: "none" }, () => true).ok);
     assert.ok((await h.svc.consumeWorkflowDecision("child", asked.data!.occurrenceId, { resourceSnapshot: design })).ok);
-    const option = (label: string): WorkflowDecisionResourceSnapshot => ({ ...design, options: [{ optionId: "none", label: "Not supported" }, { optionId: "b", label }] });
+    const option = (label: string): WorkflowDecisionResourceSnapshot => ({ ...design, options: [{ optionId: "b", label }] });
     // The floor: a credential literal or a credential store declines with no model call at all.
     const calls = h.screen.calls.length;
     for (const [requestId, snapshot] of [
@@ -983,7 +982,7 @@ test("questions that only mention credentials or permissions reach their owner; 
     assert.ok(h.enable().ok);
     const declinedRecords = () => h.db.campaignProjection("root")!.recovery?.records.filter((record) => record.reason === "request_declined") ?? [];
     const ask = (sessionId: string, requestId: string, question: string) => h.svc.createWorkflowDecisionWithVideo(sessionId, { requestId, resourceKey: requestId,
-      resourceSnapshot: { category: "implementation_question", question, options: [{ optionId: "continue", label: "Continue" }, { optionId: "stop", label: "Stop" }] } }, () => true);
+      resourceSnapshot: { category: "implementation_question", question, options: [{ optionId: "continue", label: "Continue" }] } }, () => true);
     const provider = (sessionId: string, requestId: string, question: string) => h.svc.onSessionEvent(sessionId, { kind: "question_request", requestId,
       occurrenceId: requestId, requestSource: "provider_question", questions: [{ id: "choice", question, options: [{ label: "Continue" }, { label: "Stop" }] }] });
     const dismissed = (requestId: string) => h.sent.some((m) => (m as { type: string; requestId: string; action?: string }).type === "answer_question" &&

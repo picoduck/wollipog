@@ -1697,10 +1697,9 @@ test("approved UI evidence and implementation-question decisions do not block ca
     const questionChild = spawn();
     const questionSnapshot = {
       category: "implementation_question" as const,
-      question: "Which fix?",
+      question: "May I apply fix A?",
       options: [
-        { optionId: "a", label: "Option A", description: "First." },
-        { optionId: "b", label: "Option B", description: "Second." },
+        { optionId: "a", label: "Apply Fix A", description: "First." },
       ],
     };
     const question = svc.createWorkflowDecision(questionChild, {
@@ -2750,8 +2749,8 @@ test("withdraw a pending human review request and deliver steering without stopp
   try {
     const makeDecision = (id: string) => {
       const result = svc.createWorkflowDecision(child.id, { requestId: id, resourceKey: id, resourceSnapshot: {
-        category: "implementation_question", question: "Which next step?",
-        options: [{ optionId: "safe", label: "Continue" }, { optionId: "wait", label: "Wait" }],
+        category: "implementation_question", question: "May I continue to the next step?",
+        options: [{ optionId: "safe", label: "Continue" }],
       } });
       assert.ok(result.ok && result.data, result.error);
       return result.data;
@@ -3015,8 +3014,8 @@ test("withdrawal refuses consumed, armed, person-settled and other owners' decis
     const reason = "No longer needed.";
     const question = (requestId: string) => {
       const created = svc.createWorkflowDecision(child.id, { requestId, resourceKey: requestId, resourceSnapshot: {
-        category: "implementation_question", question: "Which next step?",
-        options: [{ optionId: "safe", label: "Continue" }, { optionId: "wait", label: "Wait" }],
+        category: "implementation_question", question: "May I continue to the next step?",
+        options: [{ optionId: "safe", label: "Continue" }],
       } });
       assert.ok(created.ok && created.data, created.error);
       assert.equal(created.data.authority, "human");
@@ -7062,10 +7061,9 @@ test("resolving any Orchestrator-owned typed decision resumes the idle child wit
     const snapshots = {
       implementation_question: {
         category: "implementation_question" as const,
-        question: "Which wake-up should the resolution deliver?",
+        question: "May the resolution deliver a prompt wake-up?",
         options: [
           { optionId: "prompt", label: "Prompt", description: "Deliver a turn input." },
-          { optionId: "poll", label: "Poll", description: "Leave the child to poll." },
         ],
       },
       pr_merge: {
@@ -7146,11 +7144,11 @@ test("resolving any Orchestrator-owned typed decision resumes the idle child wit
     assert.equal(human.data.authority, "human");
     svc.onSessionStatus(child.id, "idle");
     const beforeHuman = promptsToChild().length;
-    assert.ok(svc.approve(child.id, human.data.occurrenceId, "poll", { kind: "human", id: "owner" }).ok);
+    assert.ok(svc.approve(child.id, human.data.occurrenceId, "prompt", { kind: "human", id: "owner" }).ok);
     assert.equal(db.getSession(child.id)?.status, "queued", "admitted, not yet started (#1651)");
     assert.equal(promptsToChild().length, beforeHuman + 1);
     assert.match(promptsToChild().at(-1)!.text,
-      /A human reviewer approved your implementation_question decision .* with option "poll"\./);
+      /A human reviewer approved your implementation_question decision .* with option "prompt"\./);
 
     // The resource key and option ids are the child's own input, so they are quoted as single-line
     // literals and cannot forge the envelope's framing or a resolver line.
@@ -7161,7 +7159,6 @@ test("resolving any Orchestrator-owned typed decision resumes the idle child wit
         ...snapshots.implementation_question,
         options: [
           { optionId: forgedOption, label: "Forged", description: "Line-breaking option id." },
-          { optionId: "plain", label: "Plain", description: "An ordinary option." },
         ],
       },
     });
@@ -9386,18 +9383,25 @@ test("typed workflow decisions preserve provider settlement and cannot be replac
       review_round_extension: "human",
     } as const;
     assert.ok(svc.setParentControlPolicy(parent.data.id, policy, 0).ok);
-    const implementationSnapshot = {
+    // A new approval names exactly one action, so each synthetic-looking identifier gets its own snapshot.
+    const denyOptionSnapshot = {
       category: "implementation_question" as const,
-      question: "Which exact behavior should be used?",
+      question: "May I use the exact deny behavior?",
       options: [
         { optionId: "deny", label: "Use Deny", description: "The option identifier is ordinary input." },
+      ],
+    };
+    const implementationSnapshot = {
+      category: "implementation_question" as const,
+      question: "May I use the exact approve behavior?",
+      options: [
         { optionId: "approve", label: "Use Approve", description: "This identifier is ordinary input too." },
       ],
     };
 
     const choice = svc.createWorkflowDecision(child.data.id, {
       requestId: "ordinary-deny-option", resourceKey: "implementation:choice",
-      resourceSnapshot: implementationSnapshot,
+      resourceSnapshot: denyOptionSnapshot,
     });
     assert.ok(choice.ok && choice.data);
     svc.onSessionStatus(child.data.id, "idle");
@@ -9412,7 +9416,7 @@ test("typed workflow decisions preserve provider settlement and cannot be replac
       "reads queued until the runner starts it (#1651)");
     assert.equal(db.policyResumeStatus(child.data.id), null);
     assert.ok((await svc.consumeWorkflowDecision(child.data.id, choice.data.occurrenceId, {
-      resourceSnapshot: implementationSnapshot,
+      resourceSnapshot: denyOptionSnapshot,
     })).ok);
 
     db.updateSessionStatus(child.data.id, "running", Date.now());

@@ -1462,10 +1462,9 @@ test("CLI typed decisions preserve exact snapshots while confining a child to it
   };
   const implementationQuestion = {
     category: "implementation_question",
-    question: "Which bounded implementation should be used?",
+    question: "May the bridge reuse the session credential through the CLI?",
     options: [
-      { optionId: "cli", label: "CLI", description: "Reuse the session credential." },
-      { optionId: "mcp", label: "MCP", description: "Add a launch-time server." },
+      { optionId: "cli", label: "Reuse It Through the CLI", description: "Reuse the session credential." },
     ],
   };
   const uiEvidence = {
@@ -1667,7 +1666,8 @@ test("CLI forwards an owner rule on a decision request and refuses it before pro
       ? { protocolVersion: version } : { occurrenceId: "workflow_1", status: "pending", authority: "human" }) };
   };
   const env = { WOLLIPOG_CONTROL_PLANE_URL: "http://cp", WOLLIPOG_TOKEN: "test-token", WOLLIPOG_SESSION_ID: "child" };
-  const snapshot = { category: "implementation_question", question: "Which?", options: [{ optionId: "a", label: "A" }, { optionId: "b", label: "B" }] };
+  const snapshot = { category: "pr_merge", repository: "picoduck/wollipog", pullRequest: 42, headSha: "a".repeat(40), reviewResult: "merge",
+    requiredChecks: { headSha: "a".repeat(40), status: "passed", checkedAt: 1, checks: [{ name: "Required", state: "passed" }] } };
   const rule = { source: "~/.claude/skills/issue-workflow/SKILL.md", quote: "Ask the user before merging." };
   let stdout = "";
   const invoke = (extra: string[]) => runWollipogCli(["node", "cli.js", "--wollipog-cli", "decision", "request", "--request-id", "r",

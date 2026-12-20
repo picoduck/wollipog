@@ -1051,7 +1051,7 @@ test("scope refusals preserve bounded target reasons and safely ignore unknown r
 test("bounded epic scope records lineage, preserves the authorizing human and revokes outstanding grants atomically", async () => {
   const h = harness();
   try {
-    const other = h.svc.createWorkflowDecision("child",{requestId:"question",resourceKey:"question",resourceSnapshot:{category:"implementation_question",question:"Which test?",options:[{optionId:"a",label:"A"},{optionId:"b",label:"B"}]}});
+    const other = h.svc.createWorkflowDecision("child",{requestId:"question",resourceKey:"question",resourceSnapshot:{category:"implementation_question",question:"May I run test A?",options:[{optionId:"a",label:"Run Test A"}]}});
     assert.ok(other.ok,other.error ?? "request");
     const proposed = await h.proposal("members"); assert.ok(proposed.ok, proposed.error ?? "proposal");
     assert.equal(proposed.data!.authority,"orchestrator");
@@ -1187,7 +1187,7 @@ test("#3916 decisions a person's scope approval revokes are reported as the syst
   const h = harness(false);
   try {
     const other = h.svc.createWorkflowDecision("child", { requestId: "question", resourceKey: "question",
-      resourceSnapshot: { category: "implementation_question", question: "Which test?", options: [{ optionId: "a", label: "A" }, { optionId: "b", label: "B" }] } });
+      resourceSnapshot: { category: "implementation_question", question: "May I run test A?", options: [{ optionId: "a", label: "Run Test A" }] } });
     assert.ok(other.ok, other.error ?? "question");
     assert.equal(other.data!.authority, "human");
     const proposed = await h.proposal("side-effect"); assert.ok(proposed.ok, proposed.error ?? "proposal");
@@ -1218,7 +1218,7 @@ test("#3916 decisions the Orchestrator's own scope approval revokes record it as
   const h = harness();
   try {
     const other = h.svc.createWorkflowDecision("child", { requestId: "question", resourceKey: "question",
-      resourceSnapshot: { category: "implementation_question", question: "Which test?", options: [{ optionId: "a", label: "A" }, { optionId: "b", label: "B" }] } });
+      resourceSnapshot: { category: "implementation_question", question: "May I run test A?", options: [{ optionId: "a", label: "Run Test A" }] } });
     assert.ok(other.ok, other.error ?? "question");
     const proposed = await h.proposal("orchestrator-side-effect"); assert.ok(proposed.ok, proposed.error ?? "proposal");
     assert.equal(proposed.data!.authority, "orchestrator");
@@ -1908,8 +1908,8 @@ test("bounded not-planned closure needs a recorded supported disposition and kee
     const recovery = new CampaignRecoveryService(h.db, () => {}, { info() {} });
     recovery.maintain(Date.now());
     const later = h.svc.createWorkflowDecision("root", { requestId: "later-choice", resourceKey: d.resourceKey,
-      resourceSnapshot: { category: "implementation_question", question: "Which separate repair should run?",
-        options: [{ optionId: "a", label: "A" }, { optionId: "b", label: "B" }] } });
+      resourceSnapshot: { category: "implementation_question", question: "May I run the separate repair?",
+        options: [{ optionId: "a", label: "Run the Separate Repair" }] } });
     assert.ok(later.ok, later.error ?? "later exact question refused");
     assert.ok(h.db.campaignRecoverySettledDecisions("root").some(item => item.occurrenceId === d.occurrenceId),
       "a newer same-key occurrence cannot supersede an uncertain consumed mutation");
@@ -3351,7 +3351,7 @@ test("#4267 additions without lineage become exactly one pending owner request i
   try {
     // An outstanding decision the owner's approval will revoke, as every Full Control human scope approval does (#3915).
     const question = await h.svc.createWorkflowDecisionWithVideo("child", { requestId: "question", resourceKey: "question",
-      resourceSnapshot: { category: "implementation_question", question: "Which layout?", options: [{ optionId: "a", label: "A" }, { optionId: "b", label: "B" }] } });
+      resourceSnapshot: { category: "implementation_question", question: "May I use layout A?", options: [{ optionId: "a", label: "Use Layout A" }] } });
     assert.ok(question.ok, question.error ?? "question");
     const proposed = await proposeWithoutLineage(h, "owner-asked", [101, 102]);
     assert.ok(proposed.ok, proposed.error ?? "refused");
@@ -3735,7 +3735,7 @@ function scopeImpactFixture(h: ReturnType<typeof harness>, delegateMerge = true)
   };
   const question = (sessionId: string, requestId: string) => {
     const created = h.svc.createWorkflowDecision(sessionId, { requestId, resourceKey: requestId, resourceSnapshot: { category: "implementation_question",
-      question: "Which test?", options: [{ optionId: "a", label: "A" }, { optionId: "b", label: "B" }] } });
+      question: "May I run test A?", options: [{ optionId: "a", label: "Run Test A" }] } });
     assert.ok(created.ok && created.data, created.error ?? "refused");
     return created.data.occurrenceId;
   };
@@ -4249,7 +4249,7 @@ test("#3915 a person's scope approval under Full Control re-authorizes the bound
 /** A child's question, screened as a request from its session is. */
 async function screenedQuestion(h: ReturnType<typeof harness>, sessionId: string, requestId: string) {
   const created = await h.svc.createWorkflowDecisionWithVideo(sessionId, { requestId, resourceKey: requestId, resourceSnapshot: { category: "implementation_question",
-    question: "Which test?", options: [{ optionId: "a", label: "A" }, { optionId: "b", label: "B" }] } });
+    question: "May I run test A?", options: [{ optionId: "a", label: "Run Test A" }] } });
   assert.ok(created.ok && created.data, created.error ?? "refused");
   return created.data.occurrenceId;
 }

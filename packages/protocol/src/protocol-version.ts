@@ -1647,6 +1647,9 @@ const PROTOCOL_VERSION_HISTORY: readonly number[] = [
   // 436: GitLab follow-up publication, exact readback and issue URLs (#5320).
   436,
   // v437 slot
+  // 437: A new Owner Approval or legacy child approval names exactly one action, answered Approve or
+  //      Do Not Proceed; a choice among options is asked as a question.
+  437,
   // v438 slot
   // v439 slot
   // v440 slot

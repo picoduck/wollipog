@@ -44,8 +44,8 @@ function harness() {
   const ask = (childSessionId: string, requestId: string) => svc.createWorkflowDecision(childSessionId, {
     requestId, resourceKey: `question:${requestId}`,
     resourceSnapshot: {
-      category: "implementation_question", question: "Which option?",
-      options: [{ optionId: "a", label: "A" }, { optionId: "b", label: "B" }],
+      category: "implementation_question", question: "May I take option A?",
+      options: [{ optionId: "a", label: "Take Option A" }],
     },
   });
   type Walks = {
