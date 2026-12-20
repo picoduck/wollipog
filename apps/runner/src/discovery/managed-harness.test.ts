@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import type { AgentDefinition, UpdateHarnessMessage } from "@wollipog/protocol";
 import { resolvedLaunchIdentity } from "./resolve.js";
-import { claudeInstallationCompatible } from "./claude-code.js";
+import { discoverAgents } from "./discover.js";
 import { HarnessUpdater } from "./managed-harness.js";
 import { checkHarnessUpdate } from "./harness-updates.js";
 
@@ -62,13 +62,60 @@ for (const harness of ["codex", "claude"]) test("activate only the exact approve
   const first = updater.apply(msg, agents, idle, harness === "claude" ? async () => false : refresh);
   assert.equal(await updater.apply(msg, agents, idle, refresh), "busy");
   assert.equal(await first, harness === "claude" ? "unverified" : "verified");
-  if (harness === "claude") {
-    const assess = (status: "unauthenticated" | "unsupported") =>
-      checkHarnessUpdate("claude", binary, { kind: "native" }, to, claudeInstallationCompatible(status));
-    assert.equal((await assess("unauthenticated")).status, "up_to_date");
-    assert.equal((await assess("unsupported")).status, "check_failed");
-  }
+  const unsupported = await checkHarnessUpdate(harness as "codex" | "claude", binary, { kind: "native" }, to, false);
+  assert.equal(unsupported.status, "check_failed");
   assert.equal(readFileSync(path, "utf8"), to);
   assert.equal(readFileSync(path + "-" + from, "utf8"), from);
   assert.equal(await updater.apply(msg, agents, idle, refresh), "stale");
+});
+
+test("signed-out Claude verifies through native discovery without becoming launchable", {
+  skip: !process.getuid?.(),
+}, async t => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "signed-out claude-")));
+  const path = join(dir, "claude");
+  const from = "2.9.0", to = "2.10.0";
+  const stage = (version: string) => {
+    const script = `#!/bin/sh
+case "$1" in
+  --version) echo '${version} (Claude Code)' ;;
+  --help) echo '  --input-format stream-json
+  --output-format stream-json
+  --permission-mode acceptEdits' ;;
+  auth) echo '{"loggedIn":false}' ;;
+esac
+`;
+    writeFileSync(path + "-" + version, script, { mode: 0o700 });
+    return sha(script);
+  };
+  const original = process.env;
+  t.after(() => {
+    process.env = original;
+    rmSync(dir, { recursive: true, force: true });
+  });
+  process.env = { ...original, WOLLIPOG_TEST_PROVIDER_BIN: dir,
+    WOLLIPOG_HARNESS_RELEASES: JSON.stringify([{ path, from, to, platform: process.platform, arch: process.arch,
+      currentSha256: stage(from), nextSha256: stage(to) }]) };
+  delete process.env.WOLLIPOG_HARNESS_UPDATE_PINNED;
+  delete process.env.WOLLIPOG_HARNESS_UPDATE_CHECKS;
+  symlinkSync("claude-" + from, path);
+  const authorize = async (agent: AgentDefinition) => {
+    assert.equal(agent.command, path);
+    return { env: { HOME: dir }, settle: async (proofs: Promise<boolean>[]) => { await Promise.all(proofs); } };
+  };
+  const discover = () => discoverAgents({ authorize, authorizeLaunchHome: authorize });
+  let agents = await discover();
+  const current = agents.find(a => a.command === path)!;
+  assert.equal(current.claudeCode?.status, "unauthenticated");
+  assert.ok(current.update?.offerId);
+  const result = await new HarnessUpdater().apply({
+    type: "update_harness", runnerId: "fixture", requestId: "activate", agentId: current.id,
+    installationId: current.installation!.id, offerId: current.update.offerId,
+  }, () => agents, () => true, async () => { agents = await discover(); return true; });
+  assert.equal(result, "verified");
+  const fresh = agents.find(a => a.command === path)!;
+  assert.equal(fresh.version, to);
+  assert.equal(fresh.update?.status, "up_to_date");
+  assert.equal(fresh.claudeCode?.status, "unauthenticated");
+  assert.equal(fresh.available, false);
 });
