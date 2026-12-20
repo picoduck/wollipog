@@ -769,7 +769,7 @@ function useModelSettings(
       modelEfforts: [],
       effortVal: "",
       serviceTierState: null,
-      available: true,
+      available: false,
     };
   }
   const serviceTierState = session.driver === "codex-app-server" && runnerSupportsProtocol(runner?.protocolVersion, "codexServiceTiers")
@@ -783,7 +783,7 @@ function useModelSettings(
   return { ...config, modelUnavailableReason: undefined, serviceTierState, available };
 }
 
-/** Whether the composer bar shows a Model Settings trigger for this session at all. */
+/** Whether Model Settings has controls and can host the session usage group. */
 export function useModelSettingsAvailable(
   session: SessionView,
   pendingModel?: () => string | undefined,
@@ -817,7 +817,7 @@ export function ModelEffortControl(
     caps, models, contextChoice, modelSource, modelUnavailableReason, modelVal, selectedModel,
     modelEfforts, effortVal, serviceTierState, available,
   } = useModelSettings(session, pendingModel, pendingServiceTier);
-  if (!available) return null;
+  if (!available && !modelUnavailableReason) return null;
   const pickerModel = models.find((model) => model.id === modelVal) ?? selectedModel;
   const selectedWindow = contextChoice?.options.find((option) => option.id === contextChoice.selectedId);
   const modelLabel = modelUnavailableReason ? "Models Unavailable" : modelEffortControlLabel(pickerModel, modelVal);
