@@ -1,0 +1,43 @@
+name: Intel macOS SEA
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - ".github/workflows/intel-macos-sea.yml"
+      - ".github/workflows/release.yml"
+      - "apps/runner/scripts/inject-sea.mjs"
+      - "apps/runner/scripts/build-binary.mjs"
+      - "apps/desktop/scripts/build-sidecar.mjs"
+      - "pnpm-lock.yaml"
+      - ".nvmrc"
+
+permissions:
+  contents: read
+
+jobs:
+  intel-sea:
+    if: github.event.action == 'ready_for_review' || github.event.pull_request.draft == false
+    runs-on: macos-15-intel
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@0977fd99725f1db4007ccb2928dbb4e90d06cc86 # v6.0.10
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Build and Launch Intel Sidecars
+        env:
+          TAURI_ENV_TARGET_TRIPLE: x86_64-apple-darwin
+        run: |
+          pnpm --filter @wollipog/desktop sidecar:build
+          target="$TAURI_ENV_TARGET_TRIPLE"
+          runner="apps/runner/dist-bin/wollipog-runner-$target"
+          control="apps/control-plane/dist-bin/wollipog-control-plane-$target"
+          sh scripts/verify-runner-release-version.sh apps/runner/src/version.ts "$runner"
+          sh scripts/verify-control-plane-release-version.sh apps/control-plane/src/release-version.ts "$control"
+          cmp "$runner" "apps/desktop/src-tauri/binaries/runner-$target"
+          cmp "$control" "apps/desktop/src-tauri/binaries/control-plane-$target"

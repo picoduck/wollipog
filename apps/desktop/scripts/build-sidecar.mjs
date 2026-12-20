@@ -9,7 +9,7 @@
  * Run: `node apps/desktop/scripts/build-sidecar.mjs`  (or `pnpm --filter @wollipog/desktop sidecar:build`)
  */
 import { build } from "esbuild";
-import { inject } from "postject";
+import { inject } from "../../runner/scripts/inject-sea.mjs";
 import { execFileSync } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -81,10 +81,7 @@ copyFileSync(process.execPath, out);
 // signature here and Authenticode-signs after injection (see windows-authenticode.mjs).
 if (process.platform === "darwin") tryExec("codesign", ["--remove-signature", out]);
 if (process.platform === "win32") removeWindowsSignature(out);
-await inject(out, "NODE_SEA_BLOB", readFileSync(blob), {
-  sentinelFuse: "NODE_SEA_FUSE_fce680ab2cc467b6e072b8b5df1996b2",
-  machoSegmentName: process.platform === "darwin" ? "NODE_SEA" : undefined,
-});
+await inject(out, readFileSync(blob));
 if (process.platform === "darwin") execFileSync("codesign", ["--sign", "-", out], { stdio: "inherit" });
 // Signed before the headless copy below, and Tauri skips sidecars that already verify as signed,
 // so the desktop sidecar and the standalone control-plane asset stay byte-identical.

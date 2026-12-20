@@ -45,11 +45,9 @@ test("source and an actual Node SEA retain synthetic duplicate and removed-accou
     assert.ok(unsigned.status === 0 || unsigned.stderr.includes("not signed at all"), unsigned.stderr);
   }
   const injector = join(root, "inject.cjs");
-  writeFileSync(injector, "require(" + JSON.stringify(require.resolve("postject")) + ").inject("
-    + JSON.stringify(binary) + ",'NODE_SEA_BLOB',require('node:fs').readFileSync(" + JSON.stringify(blob) + "),"
-    + JSON.stringify({ sentinelFuse: "NODE_SEA_FUSE_fce680ab2cc467b6e072b8b5df1996b2",
-      ...(process.platform === "darwin" ? { machoSegmentName: "NODE_SEA" } : {}) })
-    + ").catch(e=>{console.error(e);process.exitCode=1;});");
+  writeFileSync(injector, "require(" + JSON.stringify(require.resolve("../scripts/inject-sea.mjs")) + ").inject("
+    + JSON.stringify(binary) + ",require('node:fs').readFileSync(" + JSON.stringify(blob) + "))"
+    + ".catch(e=>{console.error(e);process.exitCode=1;});");
   run(process.execPath, [injector]);
   if (process.platform === "darwin") run("/usr/bin/codesign", ["--sign", "-", binary]);
   const packagedHome = privateHome("packaged");

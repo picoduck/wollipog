@@ -252,9 +252,6 @@ importers:
       esbuild:
         specifier: ^0.28.2
         version: 0.28.2
-      postject:
-        specifier: ^1.0.0-alpha.6
-        version: 1.0.0-alpha.6
 
   apps/mock-agent: {}
 

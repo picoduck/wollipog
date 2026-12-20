@@ -30,6 +30,12 @@ The two embedded macOS C helpers explicitly target macOS 14.0; the native build 
 Mach-O minimum OS before embedding them. This helper check does not certify the whole app on an older OS.
 GitHub [retired macOS 14 runners on November 2, 2026](https://github.com/actions/runner-images/issues/13518).
 
+On Intel macOS, both producers check the Node executable's `__DATA` layout across SEA injection.
+With Node 24.24.0, postject can move that segment while leaving `__thread_bss` at its old address.
+The shared injector restores its original offset within the segment before signing. An unexpected
+layout change stops the build. Signing and notarization can succeed even when dyld refuses to
+start the executable, so the Intel SEA pull-request check launches both binaries on a native host.
+
 These six triples are the exhaustive supported native release set, not examples. A standalone
 `pnpm --filter @wollipog/runner build:binary` invocation may set `TARGET_TRIPLE` only to one of
 these six values, and the desktop sidecar accepts the same closed set through
