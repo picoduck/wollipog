@@ -62,6 +62,24 @@ const composerOverlaps = (page: Page) =>
     return overlaps;
   });
 
+test("Codex Model Settings drops all choices on discovery failure and restores them on recovery", async ({ page }) => {
+  await page.setViewportSize({ width: 1200, height: 820 });
+  await page.goto("/session-usage-e2e.html?width=1180&height=780&tiers=1");
+  await page.getByRole("button", { name: /^Model Settings.*GPT Tiered/ }).click();
+  const menu = page.getByRole("dialog", { name: "Model Settings" });
+  await expect(menu.getByRole("radio", { name: "GPT Tiered" })).toBeVisible();
+
+  await page.evaluate(() => window.setSessionUsageModelDiscovery(false));
+  await expect(page.getByRole("button", { name: "Model Settings: Models Unavailable" })).toBeVisible();
+  await expect(menu).toContainText("Restart the runner to retry.");
+  await expect(menu.getByRole("radio")).toHaveCount(0);
+  await expect(menu.getByRole("button", { name: /Reasoning Effort/ })).toHaveCount(0);
+
+  await page.evaluate(() => window.setSessionUsageModelDiscovery(true));
+  await expect(menu.getByRole("radio", { name: "GPT Tiered" })).toBeVisible();
+  await expect(menu).not.toContainText("Restart the runner to retry.");
+});
+
 test("desktop: per-turn usage, the ring popover with totals and the per-model split", async ({ page }) => {
   await page.setViewportSize({ width: 1200, height: 820 });
   await page.goto("/session-usage-e2e.html?width=1180&height=780");

@@ -723,6 +723,16 @@ test("projection-gated model enrichment skips agents that stay unavailable or we
   assert.equal(result, projected);
 });
 
+test("Codex models are withdrawn when account projection makes an installation unavailable", async () => {
+  const ready = cfg({ driver: "codex-app-server", available: true,
+    capabilities: { ...capabilitiesFor("codex-app-server")!, models: [{ id: "verified" }], modelSource: "live" } });
+  const [unavailable] = await enrichModelsForProjectedAvailability([ready], [{ ...ready, available: false }], async () => {
+    assert.fail("Unavailable installations must not be probed");
+  });
+  assert.deepEqual(unavailable?.capabilities?.models, []);
+  assert.equal(unavailable?.capabilities?.modelSource, undefined);
+});
+
 test("Claude model metadata cannot re-enable unverified effort or image transport", () => {
   const base = cfg({
     capabilities: { models: [], effortLevels: [], slashCommands: [], supportsImages: false, supportsApprovals: false },

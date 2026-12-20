@@ -262,8 +262,9 @@ test("app-server discovery caches per version/context, refreshes, and only falls
     fallback: async () => [],
   });
   const stable = await refresh(agent);
-  assert.deepEqual(await refresh(agent, { refresh: true }), stable, "failed refresh retains the last good metadata");
-  assert.equal(refreshQueries, 2);
+  assert.deepEqual(await refresh(agent, { refresh: true }), { models: [] }, "failed refresh withdraws the last good metadata");
+  assert.deepEqual(await refresh(agent), stable, "periodic discovery retries and restores the verified list");
+  assert.equal(refreshQueries, 3);
 });
 
 test("parseClaudeModels: live metadata drives versioned labels, effort, context, and defaults", () => {

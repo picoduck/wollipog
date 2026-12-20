@@ -2539,7 +2539,7 @@ async function discoverAndPublish(refreshModels: boolean, refreshSubscriptionUsa
     if (key) freshSafeWslLaunches.add(key);
   }
   // Enrich the merged list with dynamic per-version/context models (live app-server model/list,
-  // labeled cache fallback, codex-exec cache, or Claude aliases), replacing the catalog list.
+  // labeled cache fallback, or Claude aliases), replacing the catalog list.
   const mergedAgents = mergeAgents(configAgents, discovered, [...configuredAcpAgents, ...configuredPiAgents],
     new Set(config.agents.filter((agent) => Object.keys(agent.env ?? {}).length > 0).map((agent) => agent.id)));
   const modelEnrichment = {
@@ -2590,7 +2590,7 @@ async function discoverAndPublish(refreshModels: boolean, refreshSubscriptionUsa
   metadata.agents = projectProviderAccountDiscoveryReadiness(metadata.agents, config.providerAccounts, accountStatus,
     (account) => providerProfileGrants.usable(account));
   // A row whose native launch HOME another runner holds was unavailable during enrichment above;
-  // its provider account can make it launchable here, and it must not keep the catalog models.
+  // its provider account can make it launchable here, so give that row a discovery result too.
   metadata.agents = await enrichModelsForProjectedAvailability(mergedAgents, metadata.agents,
     (agents) => enrichAgentModels(agents, modelEnrichment));
   metadata.agents = metadata.agents.map((agent) => {

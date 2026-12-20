@@ -1778,6 +1778,8 @@ export interface AgentCapabilities {
   models: AgentModel[];
   /** Where the current model metadata came from. Cached app-server fallback is labeled in the UI. */
   modelSource?: "live" | "cached";
+  /** Actionable model discovery failure, when known independently of installation readiness. */
+  modelUnavailableReason?: string;
   /** e.g. ["low","medium","high"]; empty when the agent has no effort knob. */
   effortLevels: string[];
   slashCommands: AgentSlashCommand[];

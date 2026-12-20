@@ -541,6 +541,7 @@ export function attachModelProbeLifecycle(child: AgentProcess, peer: Pick<JsonRp
 export interface AgentModelDiscovery {
   models: AgentModel[];
   source?: "live" | "cached";
+  unavailableReason?: string;
 }
 
 interface AgentModelDiscovererDeps {
@@ -614,13 +615,18 @@ export function createAgentModelDiscoverer(deps: AgentModelDiscovererDeps) {
     try {
       result = { models: await deps.queryAppServer(agent, options), source: "live" };
     } catch (error) {
-      // A working method that timed out or returned bad data must retain catalog metadata. Only an
-      // older server that truly lacks model/list may use models_cache.json as a labeled fallback.
-      if (!modelListUnavailable(error)) return previous ?? { models: [] };
+      // A failed refresh invalidates earlier results so the next periodic discovery retries.
+      // Only a server that lacks model/list may use the provider's on-disk catalog.
+      cache.delete(key);
+      if (!modelListUnavailable(error)) return { models: [] };
       result = { models: await deps.fallback("codex", context, agent.env), source: "cached" };
     }
-    cache.set(key, result);
-    return result;
+    if (result.models.some((model) => model.id !== "default" && !model.hidden)) {
+      cache.set(key, result);
+      return result;
+    }
+    cache.delete(key);
+    return { models: [] };
   };
 }
 

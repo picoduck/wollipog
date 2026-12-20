@@ -20,12 +20,8 @@ export const CAPABILITY_CATALOG: Partial<Record<AgentDriverKind, AgentCapabiliti
     permissionModes: [],
   },
   codex: {
-    models: [
-      { id: "default", displayName: "Default", default: true },
-      { id: "gpt-5-codex", displayName: "GPT-5 Codex" },
-      { id: "gpt-5.1-codex-max", displayName: "GPT-5.1 Codex Max" },
-    ],
-    effortLevels: ["minimal", "low", "medium", "high", "xhigh"],
+    models: [],
+    effortLevels: [],
     slashCommands: [],
     supportsImages: true,
     supportsApprovals: false,
@@ -39,12 +35,8 @@ export const CAPABILITY_CATALOG: Partial<Record<AgentDriverKind, AgentCapabiliti
     },
   },
   "codex-app-server": {
-    models: [
-      { id: "default", displayName: "Default", default: true },
-      { id: "gpt-5-codex", displayName: "GPT-5 Codex" },
-      { id: "gpt-5.1-codex-max", displayName: "GPT-5.1 Codex Max" },
-    ],
-    effortLevels: ["minimal", "low", "medium", "high", "xhigh"],
+    models: [],
+    effortLevels: [],
     slashCommands: [],
     supportsImages: true,
     supportsApprovals: true,
