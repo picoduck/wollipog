@@ -156,7 +156,10 @@ test("real owner HTTP and MCP share Machine/Workspace mutations, stable receipts
   h.service.registerHttp(app, () => h.owner, 403, ["POST /api/assistant-connections/installation"]);
   registerAssistantRoutes(app, {db: h.db, operations: h.operations, requestHuman: () => h.owner});
   try {
-    assert.deepEqual(h.service.keys().sort(), ASSISTANT_MACHINE_MANAGEMENT.map(([, route]) => route).sort());
+    assert.deepEqual(h.service.keys().sort(), [
+      ...ASSISTANT_MACHINE_MANAGEMENT.map(([, route]) => route),
+      "POST /api/runners/:id/harness-update", // Human dashboard only.
+    ].sort());
     assert.ok(ASSISTANT_MACHINE_MANAGEMENT.every(([name]) => name.length <= 32));
     const renamed = await app.inject({method: "PATCH", url: "/api/runners/fixture-runner", payload: {displayName: "Owner Name"}});
     assert.equal(renamed.statusCode, 200);
@@ -399,4 +402,34 @@ test("workspace dependency and old-runner refusals preserve state and send no re
     assert.ok(h.db.workspaceSource(h.metadata.runnerId, "spare"));
     assert.equal(requests, 0);
   } finally {h.db.close();}
+});
+
+test("only dashboard operators can activate a live Machine's exact release once", async () => {
+  const h = harness();
+  try {
+    const id = h.metadata.runnerId;
+    const body = { agentId: "codex", installationId: "remote", offerId: "a".repeat(64) };
+    const metadata: RunnerMetadata = { ...h.metadata, agents: [{
+      id: "codex", name: "Codex", command: "/fixture/codex", args: [], env: {}, source: "discovered",
+      installation: { id: "remote", path: "/fixture/codex", via: "path" },
+      update: { status: "update_available", managedExternally: false, offerId: body.offerId,
+        latestKnownCompatibleVersion: "1.2.3", channel: "stable", checkedAt: Date.now(), evidenceSource: "Fixture", guidance: "" },
+    }] };
+    const run = (payload = body, entryPoint: "dashboard" | "assistant" = "dashboard") =>
+      h.service.execute("POST /api/runners/:id/harness-update", { principal: h.owner, params: { id }, body: payload, query: {}, entryPoint });
+    h.db.registerRunner(metadata, Date.now(), RUNNER_CAPABILITY_MIN_PROTOCOL.harnessUpdates - 1);
+    assert.equal((await run()).status, 409);
+    h.db.registerRunner(metadata, Date.now(), PROTOCOL_VERSION);
+    assert.equal((await run(body, "assistant")).status, 403);
+    assert.equal((await run({ ...body, installationId: "other" })).status, 409);
+    assert.equal(h.sent.length, 0);
+    const first = run();
+    assert.equal((await run()).status, 409);
+    const request = h.sent[0] as { requestId: string };
+    assert.deepEqual(request, { type: "update_harness", runnerId: id, requestId: request.requestId, ...body });
+    h.hub.resolveRunnerRequest({ type: "harness_update_result", requestId: request.requestId, outcome: "verified" }, id);
+    assert.deepEqual((await first).body, { version: "1.2.3" });
+    h.offline();
+    assert.equal((await run()).status, 409);
+  } finally { h.db.close(); }
 });

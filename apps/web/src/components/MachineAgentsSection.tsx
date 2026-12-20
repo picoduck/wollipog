@@ -60,6 +60,7 @@ function AgentRow({ row, name, current, onOpen }: { row: MachineAgentRow; name: 
           <span className="row-sub machine-agent-meta">
             <span>{agent.providerReadiness ? `${current ? "Checked" : "Last Checked"} ${relativeTime(agent.providerReadiness.checkedAt)}` : agentDriverLabel(agent)}</span>
             <span className="machine-agent-meta-extra">{agentContextLabel(agent.context)}</span>
+            {current && agent.update?.status === "update_available" && <span>{agent.update.offerId ? "Update Available" : "New Release Published"}</span>}
             {agent.version && <span className="machine-agent-meta-extra">v{agent.version}</span>}
           </span>
         </span>
@@ -84,7 +85,34 @@ function AgentDetailsDialog({ agent, name, machineName, runner, online, returnFo
   onClose: () => void;
 }) {
   const api = useApi();
-  const { confirm } = useFeedback();
+  const { confirm, showToast } = useFeedback();
+  const [checking, setChecking] = useState(false);
+  const check = async () => {
+    setChecking(true);
+    try {
+      await api.rediscover(runner.runnerId);
+      showToast("Check requested. Last Checked will refresh when discovery finishes.", { tone: "info" });
+    } catch (error) {
+      showToast("Couldn’t check for harness updates.", { tone: "error", detail: (error as Error).message });
+    } finally { setChecking(false); }
+  };
+  const offerId = agent.update?.offerId;
+  const installation = agent.installation;
+  const release = agent.update?.latestKnownCompatibleVersion;
+  const update = offerId && installation && release && agent.source === "discovered" &&
+    agent.context?.kind === "native" && agent.update?.status === "update_available" &&
+    !agent.update.managedExternally && runnerSupportsProtocol(runner.protocolVersion, "harnessUpdates")
+    ? () => void confirm({
+      title: "Update Harness",
+      message: `Activate ${name} version ${release} on ${machineName} for new sessions? The previous file will stay on this Machine.`,
+      details: <div className="code-well"><pre>{installation.path}</pre></div>,
+      confirmLabel: "Update Harness",
+      progress: "Verifying files, activating the release and rediscovering the harness…",
+      onConfirm: async () => {
+        const result = await api.updateHarness(runner.runnerId, { agentId: agent.id, installationId: installation.id, offerId });
+        showToast(`Rediscovery verified version ${result.version} on ${machineName}.`, { tone: "success" });
+      },
+    }) : undefined;
   const os = runner.os;
   const status = agentStatus(agent, online);
   const verified = runnerSupportsProtocol(runner.protocolVersion, "verifiedAgentAvailability");
@@ -210,6 +238,15 @@ function AgentDetailsDialog({ agent, name, machineName, runner, online, returnFo
           )}
         </section>
       )}
+      {online && runner.agentsRefreshed && agent.update && onChooseInstallation && (
+        <div className="actions">
+          {update && <button type="button" className="btn sm" onClick={update}>Update…</button>}
+          <button type="button" className="btn sm ghost" onClick={() => void check()} disabled={checking}>
+            {checking ? "Checking…" : "Check Again"}
+          </button>
+          {installation && <button type="button" className="btn sm ghost" onClick={onChooseInstallation}>View Settings</button>}
+        </div>
+      )}
       {agent.update && (
         <details className="disclosure">
           <summary>
@@ -333,6 +370,17 @@ export function MachineAgentsSection({ runner, online, machineName, canFindSessi
           )}
         </>
       )}
+      {runner.executionTargets?.filter(target => target.adapter !== "host" && target.harnessInstallations?.length).map(target => (
+        <details key={target.id} className="disclosure">
+          <summary><ChevronRightIcon className="disclosure-chevron" />{target.name} · Managed Externally</summary>
+          <div className="disclosure-body">
+            <p className="section-note">{online ? "Reported installations." : "Last reported installations."} Release channel, check time and compatible upgrades are unknown. Finish sessions, update the {target.adapter === "container" ? "container image" : "cloud environment"} with its manager, then rediscover this Machine.</p>
+            <dl className="facts">{target.harnessInstallations?.map(item => (
+              <div key={item.id}><dt>{item.agentId}</dt><dd>{item.version ?? "Version Unknown"} · {item.path} · {item.provenance}</dd></div>
+            ))}</dl>
+          </div>
+        </details>
+      ))}
       {showsAntigravitySetup && <AntigravitySetupRow runner={runner} online={online} machineName={machineName} />}
       {openAgent && (
         <AgentDetailsDialog

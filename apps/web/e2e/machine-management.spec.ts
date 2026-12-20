@@ -1906,3 +1906,23 @@ test("keyboard default actions keep focus on the account menu after delayed save
   await expect(row.locator(".provider-default-marker")).toHaveCount(0);
   await expect(more).toBeFocused();
 });
+
+test("a dismissed harness release keeps its exact Update action in Agent Details", async ({ page }) => {
+  const report = () => page.evaluate(() => window.__WOLLIPOG_MACHINE_E2E__.setAgentAvailabilityScenario("managed-update"));
+  await report();
+  const dismiss = page.getByRole("button", { name: "Dismiss Harness Releases" });
+  await dismiss.click();
+  await report();
+  await expect(dismiss).toHaveCount(0);
+  await agentRow(page, "Codex App Server (v0.199.0)").click();
+  await page.getByRole("button", { name: "Update…", exact: true }).click();
+  const confirmation = page.getByRole("dialog", { name: "Update Harness" });
+  await expect(confirmation).toContainText("/opt/example/bin/codex");
+  await expect(confirmation).toContainText("0.210.0");
+  await confirmation.getByRole("button", { name: "Update Harness" }).click();
+  await expect(page.getByText(/Rediscovery verified version 0.210.0/).first()).toBeVisible();
+  await expect(page.getByText("Rediscovery confirmed the approved version.")).toBeVisible();
+  await report();
+  await setOffline(page);
+  await expect(page.getByRole("button", { name: "Update…", exact: true })).toHaveCount(0);
+});

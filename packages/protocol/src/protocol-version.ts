@@ -1648,6 +1648,8 @@ const PROTOCOL_VERSION_HISTORY: readonly number[] = [
   436,
   // v437 slot
   // v438 slot
+  // 438: Exact, operator-approved harness release activation and rediscovery (#6).
+  438,
   // v439 slot
   // v440 slot
   // v441 slot

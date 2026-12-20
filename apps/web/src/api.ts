@@ -1457,6 +1457,11 @@ export function createApiClient(transport: ApiTransport) {
   sessionArtifacts: (sessionId: string, cursor?: string) =>
     req<ArtifactPage>(`/api/sessions/${encodeURIComponent(sessionId)}/artifacts${cursor ? `?cursor=${encodeURIComponent(cursor)}` : ""}`),
 
+  updateHarness: (runnerId: string, body: { agentId: string; installationId: string; offerId: string }) =>
+    req<{ version: string }>(`/api/runners/${encodeURIComponent(runnerId)}/harness-update`, {
+      method: "POST", body: JSON.stringify(body),
+    }),
+
   rediscover: (runnerId: string) =>
     req<{ ok: true }>(`/api/runners/${encodeURIComponent(runnerId)}/rediscover`, { method: "POST" }),
 

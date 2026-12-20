@@ -333,6 +333,7 @@ export const RUNNER_CAPABILITY_MIN_PROTOCOL = {
    * within the server-enforced per-pull-request cap (#4075). Older peers keep it with the person. */
   fullControlReviewExtensions: 277,
   targetHarnessInstallations: 176,
+  harnessUpdates: 438,
   harnessInstallations: 175,
   harnessSelectionBackgroundConsumers: 177,
   automaticAccountSwitchHarnessSelection: 178,
@@ -3124,6 +3125,21 @@ export interface AcpSessionContextConfig {
 }
 
 /** A coding agent a runner can launch (advertised in runner metadata). */
+export interface UpdateHarnessMessage {
+  type: "update_harness";
+  runnerId: string;
+  requestId: string;
+  agentId: string;
+  installationId: string;
+  offerId: string;
+}
+
+export interface HarnessUpdateResultMessage {
+  type: "harness_update_result";
+  requestId: string;
+  outcome: "verified" | "busy" | "stale" | "failed" | "unverified";
+}
+
 export interface HarnessUpdateAssessment {
   status: "update_available" | "up_to_date" | "check_failed" | "version_unknown" | "preview_channel" | "managed_externally";
   installedVersion?: string;
@@ -3132,8 +3148,9 @@ export interface HarnessUpdateAssessment {
   checkedAt: number;
   channel: "stable" | "preview" | "unknown";
   evidenceSource: string;
-  /** Wollipog only discovers these installations; their owning manager must perform upgrades. */
-  managedExternally: true;
+  managedExternally: boolean;
+  /** Opaque binding to an operator-approved release and exact current launch. */
+  offerId?: string;
   guidance: string;
 }
 
@@ -10757,6 +10774,7 @@ export type RunnerToControlPlane =
   | ShellSnapshotMessage
   | ShellInventoryCompleteMessage
   | ProcessStatusMessage
+  | HarnessUpdateResultMessage
   | AgentsUpdatedMessage
   | ProviderLoginsUpdatedMessage
   | ProviderLoginResultMessage
@@ -13039,6 +13057,7 @@ export type ControlPlaneToRunner =
   | ForkSessionMessage
   | SessionWorktreeRequestMessage
   | WorkspaceWorktreeSetupRequestMessage
+  | UpdateHarnessMessage
   | RediscoverMessage
   | ConfigureRunnerCapacityMessage
   | ConfigureAutomaticAccountSwitchMessage
