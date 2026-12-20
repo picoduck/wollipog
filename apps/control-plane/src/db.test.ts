@@ -3910,6 +3910,38 @@ for (const payload of [
   });
 }
 
+test("upgrading archive cleanup preserves prior records and persists the next check (#5354)", () => {
+  const directory = mkdtempSync(join(tmpdir(), "wollipog-cleanup-"));
+  const path = join(directory, "cleanup.db");
+  let db = ControlPlaneDb.open(path);
+  try {
+    db.registerRunner(meta(), 500);
+    db.createSession(newSession({ id: "child" }));
+    db.setWorktreePath("child", "/tree");
+    db.recordCampaignWorktreeCleanup("child", "/tree", "", "pending", "prior reason", 1_000);
+    for (const column of ["attempts", "next_check_at", "delay_ms"]) {
+      db.raw().exec(`ALTER TABLE orchestrator_campaign_worktree_cleanup DROP COLUMN ${column}`);
+    }
+    db.close();
+    db = ControlPlaneDb.open(path);
+    const prior = db.campaignWorktreeCleanup("child")[0]!;
+    assert.equal(prior.reason, "prior reason");
+    assert.equal(prior.retry, undefined);
+    db.recordCampaignWorktreeCleanup("child", "/tree", "", "pending", "forge state unavailable", 2_000,
+      { attempts: 1, nextCheckAt: 302_000, delayMs: 300_000 });
+    db.close();
+    db = ControlPlaneDb.open(path);
+    const retry = db.campaignWorktreeCleanup("child")[0]!.retry!;
+    assert.equal(retry.attempts, 1);
+    assert.equal(retry.lastCheckAt, 2_000);
+    assert.equal(retry.nextCheckAt, 302_000);
+    assert.equal(retry.delayMs, 300_000);
+  } finally {
+    db.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
 test("live work arriving before replay invalidates durable proof and prior cleanup refusals", () => {
   const db = withRunner();
   try {

@@ -61,7 +61,7 @@ import { useCampaignStatusAvailability } from "../components/useCampaignStatus.j
 import { applyCampaignWorkFilters, type CampaignWorkFilters } from "../campaign-status.js";
 import type { RightPanelMode } from "../right-panel.js";
 import { withPresentedOwnerQuestions } from "../owner-question-presentation.js";
-import { StoreProvider } from "../store.js";
+import { StoreProvider, useStoreSelector } from "../store.js";
 import type { ViewNavigation } from "../navigation.js";
 import { UI_SOCKET_OPEN, type UiConnectionRuntime, type UiSocket } from "../ui-transport.js";
 import { MINUTE, campaignProjection, forgeObservation, itemDetail, itemSummary, knownCost, workSummary } from "./campaign-status-fixtures.js";
@@ -543,6 +543,20 @@ function activityProjection(state: "active" | "cleanup" | "complete" | "stuck"):
   const worktreeReason = params.get("retirement") === "ownership" ? "runner ownership could not be proven"
     : params.get("retirement") === "1" ? "the branch has no upstream"
       : "the worktree has uncommitted changes (2 paths): \"report.md\", \"notes.txt\"";
+  const retries = params.get("retries");
+  const pending = Array.from({ length: retries === "long" ? 8 : 2 }, (_, i) => {
+    const action = i === 0 && retries !== "long"
+      ? { kind: "automatic" as const, text: "Only automatic retry is available. Wollipog checks again when the runner is online." }
+      : { kind: "person" as const, text: "The runner owner should restore the runner’s read access to the repository and pull requests. Wollipog retries automatically." };
+    const delayMs = action.kind === "automatic" ? 5 * MINUTE : 60 * MINUTE;
+    return {
+      kind: "worktree" as const, sessionId: `s_child_${i + 1}`, path: `/worktrees/${retries === "long" ? "long-name-".repeat(6) : ""}child-${i + 1}`,
+      status: "pending" as const, reason: "Forge state is temporarily unavailable. Retirement will retry.",
+      retry: { attempts: action.kind === "automatic" ? 1 : 12 + i, lastCheckAt: NOW - MINUTE,
+        nextCheckAt: NOW - MINUTE + delayMs, delayMs, action },
+      action,
+    };
+  });
   return {
     status: status as import("@wollipog/protocol").OrchestratorCampaignStatus,
     children: state === "stuck"
@@ -572,6 +586,8 @@ function activityProjection(state: "active" | "cleanup" | "complete" | "stuck"):
         reason: worktreeReason.charAt(0).toUpperCase() + worktreeReason.slice(1) + ".",
         action: worktreeRefusalAction(worktreeReason) },
     ] } } : {}),
+    ...(retries ? { cleanupWorktrees: pending, ...(state === "cleanup"
+      ? { cleanup: { total: pending.length, items: pending } } : {}) } : {}),
     ...(state === "stuck" && !activityLegacy ? { stuck: { total: 2, items: [
       { kind: "unverified_child" as const, sessionId: "s_child", status: "idle", reason: "The child's latest report has not been verified." },
       { kind: "orchestrator_request" as const, sessionId: "s_child", occurrenceId: "workflow_merge_4234",
@@ -929,6 +945,8 @@ function sessionsFor(rev: number): SessionView[] {
     ...(scenario === "legacy" ? {} : { campaignMembership: { campaignSessionId: "s_root", currentWorkItemId: "cwi_2", currentAttemptId: "catt_2" } }),
   });
   const unrelated = baseSession({ id: "s_other", title: "Unrelated Bug Fix" });
+  if (params.get("retries") === "long") return [root, child, unrelated, ...Array.from({ length: 8 }, (_, i) =>
+    baseSession({ id: `s_child_${i + 1}`, title: `Verify the Archived Child’s Delivery and Repository Access After Reconnecting the Runner (${i + 1})` }))];
   return [root, child, unrelated];
 }
 
@@ -1260,8 +1278,18 @@ if (params.get("typed") === "1") {
     ? { ...decision, promptVersion: `${decision.kind}.v2`, ...typed[decision.occurrenceId] } : decision);
 }
 
+let retryReads = 0;
 const client = {
   ...api,
+  ...(params.get("retries") === "live" ? { session: async (id: string) => {
+    const session = sessionsFor(revision).find(candidate => candidate.id === id)!;
+    const item = session.orchestratorCampaign!.cleanupWorktrees![0]!;
+    if (++retryReads <= 2) return { session }; // Remains overdue while the runner is offline.
+    item.retry!.attempts = 2;
+    item.retry!.lastCheckAt = Date.now();
+    item.retry!.nextCheckAt = Date.now() + 10 * MINUTE;
+    return { session };
+  } } : {}),
   assistantDecisionHistory: async (filter: Parameters<typeof assistantDecisionHistoryFixture>[1] & { campaignId: string }) =>
     params.get("decision-history") === "empty" ? { entries: [], outcomeCounts: { approved: 0, denied: 0, answered: 0 } }
     : assistantDecisionHistoryFixture(filter.campaignId, {
@@ -1475,7 +1503,8 @@ function Fixture() {
   const [rev, setRev] = useState(revision);
   navigateTo = setSessionId;
   setRevision = setRev;
-  const session = sessionsFor(rev).find((candidate) => candidate.id === sessionId)!;
+  const live = useStoreSelector(state => params.get("retries") === "live" ? state.sessions.get(sessionId) : undefined);
+  const session = live ?? sessionsFor(rev).find((candidate) => candidate.id === sessionId)!;
   const [open, setOpen] = useState(true);
   const [mode, setMode] = useState<RightPanelMode>(params.get("open") === "launcher" ? "launcher" : params.get("open") === "requests" ? "requests" : "campaign");
   const [width, setWidth] = useState(420);

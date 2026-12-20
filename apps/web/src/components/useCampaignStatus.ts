@@ -42,7 +42,7 @@ export type CampaignLoadStatus = "loading" | "ready" | "error";
 export interface CampaignSummaryState {
   status: CampaignLoadStatus;
   summary: CampaignWorkSummary | null;
-  campaign: (Pick<OrchestratorCampaignProjection, "pause" | "status" | "limits" | "heldChildren" | "parkedChildren" | "handoffs" | "ownerDecisions" | "ownerReturns" | "budget" | "recovery" | "policyRevision" | "repositoryBoundary" | "cleanup" | "stuck" | "activity"> &
+  campaign: (Pick<OrchestratorCampaignProjection, "pause" | "status" | "limits" | "heldChildren" | "parkedChildren" | "handoffs" | "ownerDecisions" | "ownerReturns" | "budget" | "recovery" | "policyRevision" | "repositoryBoundary" | "cleanup" | "cleanupWorktrees" | "stuck" | "activity"> &
     Partial<CampaignAuthorityView>) | null;
   /** The root session's title, for a member's "part of" line. */
   campaignTitle: string | null;
@@ -203,6 +203,32 @@ export function useCampaignStatus({
   const root = ownView ? session : (storedRoot?.projection !== "summary" ? storedRoot : null) ??
     (fetchedRoot?.id === availability.campaignSessionId ? fetchedRoot.session : null);
   const projection = root?.orchestratorCampaign ?? null;
+  // Identical retirement failures deliberately produce no session upsert. Refresh only a
+  // visible, due schedule, using the same stale-response fence as the member view above.
+  const nextCheck = projection?.cleanupWorktrees?.reduce((at, item) =>
+    Math.min(at, item.retry?.nextCheckAt ?? Infinity), Infinity) ?? Infinity;
+  useEffect(() => {
+    if (!online || needsFetchedRoot || !Number.isFinite(nextCheck)) return;
+    let cancelled = false;
+    let loading = false;
+    // A disconnected child runner can leave this deadline overdue for hours. A new
+    // deadline resets the effect, so only unchanged schedules slow down.
+    let readAfter = nextCheck;
+    let delay = ROOT_SESSION_POLL_MS;
+    const rootId = availability.campaignSessionId;
+    const stop = startVisiblePolling(() => {
+      if (loading || Date.now() < readAfter) return;
+      loading = true;
+      readAfter = Date.now() + delay;
+      delay = Math.min(delay * 2, 5 * 60_000);
+      const load = beginSessionDetailLoad(rootId);
+      api.session(rootId).then(({ session }) => {
+        if (!cancelled) load.apply(session);
+      }).catch(() => { /* Keep the last schedule until the next visible read. */ })
+        .finally(() => { loading = false; });
+    }, ROOT_SESSION_POLL_MS);
+    return () => { cancelled = true; stop(); };
+  }, [online, needsFetchedRoot, nextCheck, availability.campaignSessionId, beginSessionDetailLoad, api]);
   // A fetched root that later fails to refresh keeps its last summary, with the failure beside it.
   const refreshError = needsFetchedRoot && fetchedRoot?.id === availability.campaignSessionId
     ? fetchedRoot.error

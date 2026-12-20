@@ -1663,6 +1663,8 @@ const PROTOCOL_VERSION_HISTORY: readonly number[] = [
   // 441: Verify the GitHub campaign publisher before approval and bind managed creation to that account.
   441,
   // v442 slot
+  // 442: Campaign cleanup can report scheduled worktree retirement retries (#5354).
+  442,
   // v443 slot
   // v444 slot
   // v445 slot

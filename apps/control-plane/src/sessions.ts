@@ -23252,8 +23252,17 @@ export class SessionsService {
     const reconcileRefused = runnerSupportsProtocol(protocol,
       "campaignWorktreeRemovalReconciliation") &&
       (retryDeferred || recheckAt - (this.refusedWorktreeRecheckedAt.get(sessionId) ?? 0) >= 30_000);
+    const cleanup = this.db.campaignWorktreeCleanup(sessionId);
+    // The child shares one serial discard queue. Restore its deadline after a control-plane
+    // restart, or its previous delay if the deadline passed while the runner was offline.
+    if (!this.archiveWorktreeRetries.has(sessionId) && !previousRetryDelayMs) {
+      const retry = cleanup.find(item => item.retry)?.retry;
+      if (retry && retry.nextCheckAt > Date.now()) {
+        this.scheduleArchiveWorktreeRetry(sessionId, retry.delayMs, retry.nextCheckAt);
+      } else if (retry) previousRetryDelayMs = retry.delayMs;
+    }
     const discard = !this.archiveWorktreeRetries.has(sessionId);
-    const pending = this.db.campaignWorktreeCleanup(sessionId).filter((item) =>
+    const pending = cleanup.filter((item) =>
       item.status === "refused" ? reconcileRefused
         : discard && (item.status === "pending" || (retryDeferred && item.status === "deferred")));
     if (!pending.length) return;
@@ -23272,7 +23281,7 @@ export class SessionsService {
     }
     this.archiveWorktreeRetirements.add(sessionId);
     void (async () => {
-      let retry = false;
+      const failures: Array<{ item: typeof pending[number]; worktreeId: string; reason: string; at: number }> = [];
       let minimumRetryDelayMs = 60_000;
       try {
         for (const item of pending) {
@@ -23309,6 +23318,7 @@ export class SessionsService {
             this.db.getRunner(child.runnerId)?.protocolVersion, "worktreePatchDelivery")
             ? this.db.campaignChildDeliveredPullRequests(sessionId) : undefined;
           let changed = false;
+          let failure = "the runner could not confirm retirement; retirement will retry";
           try {
             const result = await this.hub.requestFromRunner(child.runnerId, requestId, {
               type: "session_worktree", requestId, sessionId, operation: "discard", path: item.path,
@@ -23317,7 +23327,6 @@ export class SessionsService {
             }, campaignDeliveredPullRequests?.length ? 330_000 : 150_000);
             if (result.type !== "session_worktree_result" || result.sessionId !== sessionId ||
                 result.operation !== "discard") {
-              retry = true;
               continue;
             }
             if (result.ok && result.snapshot && result.retirement) {
@@ -23330,15 +23339,7 @@ export class SessionsService {
                   "deferred", result.retirement.reason ?? "runner cleanup is pending", Date.now());
               }
             } else if (!result.ok && result.error === "worktree retained: forge state is temporarily unavailable") {
-              const currentCleanup = this.db.campaignWorktreeCleanup(sessionId)
-                .find((candidate) => candidate.path === item.path);
-              const reason = "forge state is temporarily unavailable; retirement will retry";
-              if (currentCleanup?.status === item.status &&
-                  (currentCleanup.status !== "pending" || currentCleanup.reason !== reason)) {
-                this.db.recordCampaignWorktreeCleanup(sessionId, item.path, worktreeId, "pending", reason, Date.now());
-                changed = true;
-              }
-              retry = true;
+              failure = "forge state is temporarily unavailable; retirement will retry";
               minimumRetryDelayMs = 5 * 60_000;
             } else if (!result.ok && result.error?.startsWith("worktree retained: ") &&
                 /^(?:attached operator-owned worktrees|the worktree has a detached HEAD|the worktree is checked out on branch|runner ownership could not be proven|the worktree has uncommitted changes|the branch has no upstream|the branch has unpushed commits|the worktree head is not on the default branch|the linked pull request is not verified as merged)/u
@@ -23347,12 +23348,12 @@ export class SessionsService {
                 "refused", result.error.slice("worktree retained: ".length, 1050), Date.now());
               changed = true;
             } else {
-              retry = true;
-              this.log.warn(`archive worktree retirement for ${sessionId} needs retry: ${result.error ?? "incomplete runner reply"}`);
+              this.log.warn(JSON.stringify({ event: "archive_worktree_retirement_incomplete", sessionId, requestId }));
             }
-          } catch (error) {
-            retry = true;
-            this.log.warn(`archive worktree retirement for ${sessionId} needs retry: ${String(error)}`);
+          } catch {
+            this.log.warn(JSON.stringify({ event: "archive_worktree_retirement_unavailable", sessionId, requestId }));
+          } finally {
+            if (!changed) failures.push({ item, worktreeId, reason: failure, at: Date.now() });
           }
           if (changed) {
             this.hub.sessionChangedById(sessionId);
@@ -23361,18 +23362,41 @@ export class SessionsService {
         }
       } finally {
         this.archiveWorktreeRetirements.delete(sessionId);
-        if (retry) {
+        if (failures.length) {
           const delay = Math.min(Math.max(minimumRetryDelayMs, 2 * previousRetryDelayMs), 60 * 60_000);
-          const scheduled = { delay, due: false };
-          this.archiveWorktreeRetries.set(sessionId, scheduled);
-          setTimeout(() => {
-            scheduled.due = true;
-            this.runDueArchiveWorktreeRetry(sessionId);
-          }, delay).unref();
+          const nextCheckAt = Date.now() + delay;
+          this.scheduleArchiveWorktreeRetry(sessionId, delay, nextCheckAt);
+          // Only now is the shared deadline known. A later reply may have replaced a tree
+          // or recorded a refusal. Never let progress metadata overwrite either.
+          const current = this.db.campaignWorktreeRetirementState(sessionId);
+          const held = this.db.campaignWorktreeCleanup(sessionId);
+          let publish = false;
+          for (const { item, worktreeId, reason, at } of failures) {
+            if (!current?.archived || (current.worktrees?.find(tree => tree.path === item.path)?.id ?? "") !== worktreeId ||
+                held.find(tree => tree.path === item.path)?.status !== item.status ||
+                (item.status === "deferred" && !reason.startsWith("forge state"))) continue;
+            this.db.recordCampaignWorktreeCleanup(sessionId, item.path, worktreeId, "pending", reason, at,
+              { attempts: (item.retry?.attempts ?? 0) + 1, nextCheckAt, delayMs: delay });
+            if (!item.retry || reason !== item.reason) publish = true;
+          }
+          if (publish) {
+            this.hub.sessionChangedById(sessionId);
+            this.campaignViewsChanged(campaignId, sessionId);
+          }
         }
         this.runDueArchiveWorktreeRetry(sessionId);
       }
     })();
+  }
+
+  private scheduleArchiveWorktreeRetry(sessionId: string, delay: number, nextCheckAt: number): void {
+    const scheduled = { delay, due: false };
+    this.archiveWorktreeRetries.set(sessionId, scheduled);
+    setTimeout(() => {
+      if (this.archiveWorktreeRetries.get(sessionId) !== scheduled) return;
+      scheduled.due = true;
+      this.runDueArchiveWorktreeRetry(sessionId);
+    }, Math.max(0, Math.min(delay, nextCheckAt - Date.now()))).unref();
   }
 
   private runDueArchiveWorktreeRetry(sessionId: string): void {

@@ -83,6 +83,26 @@ test("Cleanup lists each item with its reason and exact action, and Delete Merge
   }
 });
 
+test("retry rows count only worktrees and keep the same identity while the campaign is active (#5354)", async () => {
+  const action = { kind: "person" as const, text: "The runner owner should check forge access." };
+  const tree = { kind: "worktree" as const, sessionId: "child", path: "/private/tree", status: "pending" as const,
+    reason: "forge unavailable", action, retry: { attempts: 3, lastCheckAt: 1_000, nextCheckAt: 301_000, delayMs: 300_000, action } };
+  const cleanup = { total: 2, items: [{ kind: "image_reviewer" as const, sessionId: "reviewer", reason: "Stopping", action }, tree] };
+  for (const terminal of [false, true]) {
+    const view = await render(<CampaignCleanup campaignId="root" cleanup={terminal ? cleanup : undefined}
+      worktrees={[tree]} canAct onOpenSession={id => <a href={id}>{id}</a>} />);
+    try {
+      const row = view.container.querySelector(".campaign-retry")!;
+      assert.equal(row.querySelector("strong")?.textContent, "Worktree 1");
+      assert.match(row.textContent ?? "", /runner owner/);
+      assert.doesNotMatch(row.textContent ?? "", /private/);
+      assert.equal(row.querySelector("dd")?.textContent, "3");
+      assert.deepEqual([...row.querySelectorAll("time")].map(node => node.dateTime),
+        [new Date(1_000).toISOString(), new Date(301_000).toISOString()]);
+    } finally { view.unmount(); }
+  }
+});
+
 test("a worktree item that still carries a command shows only its next step, never the command", async () => {
   const legacy: NonNullable<OrchestratorCampaignProjection["cleanup"]> = { total: 2, items: [
     { kind: "worktree", sessionId: "child-4", path: "/worktrees/child-4", status: "refused", reason: "The branch has unpushed commits.",

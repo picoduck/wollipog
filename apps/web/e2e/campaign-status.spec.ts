@@ -1,4 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
+import { expectTextContrast } from "./layout-invariants.js";
 
 /** Campaign Status (#2417) in the real right panel over the fixture ledger in campaign-status-main. */
 
@@ -11,6 +12,62 @@ async function assertNoHorizontalOverflow(page: Page, selector: string) {
 }
 
 const SCOPE_EVIDENCE_DIR = process.env.CAMPAIGN_SCOPE_EVIDENCE_DIR;
+
+for (const width of [1440, 360]) test(`retirement retries keep Campaign Status usable at ${width}px (#5354)`, async ({ page }) => {
+  await page.clock.setFixedTime(new Date("2026-11-06T12:00:00Z"));
+  await page.setViewportSize({ width, height: width === 360 ? 800 : 900 });
+  for (const theme of ["dark", "light"]) for (const retries of ["normal", "long"]) {
+    await page.goto(`/campaign-status-e2e.html?scenario=campaign&activity=cleanup&automation=complete&theme=${theme}&retries=${retries}`);
+    await page.getByRole("button", { name: "Expand All", exact: true }).click();
+    const cleanup = page.locator(".campaign-status section", { has: page.getByRole("heading", { name: "Cleanup", exact: true }) });
+    const rows = cleanup.locator("li");
+    await expect(rows).toHaveCount(retries === "normal" ? 2 : 8);
+    await cleanup.evaluate(el => {
+      const panel = el.closest(".campaign-status")!;
+      panel.scrollTop += el.getBoundingClientRect().top - panel.getBoundingClientRect().top - 54;
+    });
+    if (process.env.RETRY_EVIDENCE) await page.screenshot({ path: `${process.env.RETRY_EVIDENCE}/cleanup-${width}-${theme}-${retries}.png` });
+    await assertNoHorizontalOverflow(page, ".campaign-status");
+    await expect(rows.first().getByRole("link")).toBeInViewport({ ratio: 1 });
+    await expect(rows.last().getByRole("link")).toBeVisible();
+    await expect(rows.last()).toContainText("runner owner");
+    await expect(rows.first()).toContainText("Next Check");
+    await expect(rows.first()).toContainText("Last Check");
+    await expect(cleanup).not.toContainText("/worktrees/");
+    await expectTextContrast(cleanup.locator("ul"));
+    const measures = await rows.evaluateAll(items => items.map((row, i) => {
+      const box = row.getBoundingClientRect();
+      const link = row.querySelector("a")!.getBoundingClientRect();
+      const previous = items[i - 1]?.querySelector("a")?.getBoundingClientRect();
+      return {
+        width: link.width, height: link.height, gap: previous ? link.top - previous.bottom : link.top,
+        overflow: row.scrollWidth - row.clientWidth, inset: box.left - row.parentElement!.getBoundingClientRect().left,
+        font: Math.min(...[row, ...row.querySelectorAll("dd,time,a")].map(node => parseFloat(getComputedStyle(node).fontSize))),
+      };
+    }));
+    for (const measure of measures) {
+      expect(Math.min(measure.width, measure.height)).toBeGreaterThanOrEqual(24);
+      expect(measure.gap).toBeGreaterThanOrEqual(4);
+      expect(measure.font).toBeGreaterThanOrEqual(12);
+      expect(measure.overflow).toBe(0);
+      expect(measure.inset).toBe(0);
+    }
+  }
+});
+
+test("active campaign refreshes a due check without another session upsert (#5354)", async ({ page }) => {
+  await page.clock.install({ time: new Date("2026-11-06T12:00:00Z") });
+  await page.goto("/campaign-status-e2e.html?scenario=campaign&activity=active&retries=live");
+  await page.getByRole("button", { name: "Expand All", exact: true }).click();
+  const attempts = page.locator(".campaign-retry").first().locator("dd").first();
+  await expect(attempts).toHaveText("1");
+  await page.clock.fastForward(5 * 60_000);
+  await page.clock.fastForward(30_000);
+  await page.clock.fastForward(30_000);
+  await expect(attempts).toHaveText("1"); // Third fetch backs off while the deadline stays unchanged.
+  await page.clock.fastForward(30_000);
+  await expect(attempts).toHaveText("2");
+});
 
 for (const width of [1440, 390]) test(`queue stall is visible with the real tabs at ${width}px (#4543)`, async ({ page }) => {
   await page.setViewportSize({ width, height: width === 390 ? 844 : 1000 });

@@ -1847,7 +1847,7 @@ test("Stop and Archive retires the original worktree but retains provider-owned 
   const { db, svc, hub, parent, spawn, report, verify } = await stopAndArchiveCampaignFixture();
   // A temporary forge failure schedules a five-minute retry. Keep that timer owned by this test
   // so it cannot wake after the fixture's database has closed.
-  context.mock.timers.enable({ apis: ["setTimeout"] });
+  context.mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.now() });
   try {
     const child = spawn(parent.id, "Deliver one issue");
     const path = (name: string) => `/worktrees/${child}/${name}`;
@@ -1893,6 +1893,8 @@ test("Stop and Archive retires the original worktree but retains provider-owned 
       { sessionId: child, path: path("dirty"), status: "refused", reason: "the worktree has uncommitted changes" },
       { sessionId: child, path: path("unpushed"), status: "refused", reason: "the branch has unpushed commits" },
       { sessionId: child, path: path("forge"), status: "pending",
+        retry: { attempts: 1, lastCheckAt: Date.now(), nextCheckAt: Date.now() + 300_000, delayMs: 300_000,
+          action: { kind: "automatic", text: "Only automatic retry is available. Wollipog checks again when the runner is online." } },
         reason: "forge state is temporarily unavailable; retirement will retry" },
     ]);
     svc.onCampaignWorktreeRetirementRefused(RUNNER_ID, {
@@ -1983,8 +1985,8 @@ for (const failure of ["git", "forge"] as const) test(`archive retirement backs 
     hub.sessionChangedByIdCalls.length = 0;
     await settle();
     assert.equal(attempts, 1);
-    assert.deepEqual(hub.sessionChangedByIdCalls, failure === "forge" ? [child, parent.id] : [],
-      "only the first forge error changes the pending cleanup reason");
+    assert.deepEqual(hub.sessionChangedByIdCalls, [child, parent.id],
+      "the first retry now publishes a sanitized reason and schedule for either failure");
     hub.sessionChangedByIdCalls.length = 0;
 
     const delays = failure === "forge" ? [5, 10, 20, 40, 60, 60] : [1, 2, 4, 8, 16, 32, 60, 60];
@@ -2006,6 +2008,99 @@ for (const failure of ["git", "forge"] as const) test(`archive retirement backs 
     assert.deepEqual(db.campaignWorktreeCleanup(child), []);
     t.mock.timers.tick(60 * 60_000);
     assert.equal(attempts, delays.length + 2, "successful cleanup stops retrying");
+  } finally {
+    t.mock.timers.reset();
+    db.close();
+  }
+});
+
+for (const dirty of [false, true]) test(`two archived children resume forge checks after restart, dirty=${dirty} (#5354)`, async (t) => {
+  const { db, svc, hub, parent, spawn, report, verify } = await stopAndArchiveCampaignFixture();
+  const minute = 60_000;
+  const start = Date.now();
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: start });
+  try {
+    const ids = ["one", "two", "three"].map(name => spawn(parent.id, name));
+    const [first, second, third] = ids as [string, string, string];
+    const settle = () => new Promise<void>(resolve => setImmediate(resolve));
+    let recovered = false;
+    const removals: string[] = [];
+    const checks: string[] = [];
+    hub.requestHandler = message => {
+      assert.equal(message.type, "session_worktree");
+      const id = message.sessionId;
+      const reply = { type: "session_worktree_result", requestId: message.requestId, sessionId: id,
+        operation: "discard" } as const;
+      assert.equal(message.operation, "discard");
+      assert.equal(message.requireDelivered, true);
+      checks.push(id);
+      if (id !== third && !recovered) return { ...reply, ok: false,
+        error: "worktree retained: forge state is temporarily unavailable" };
+      if (dirty && id === second) return { ...reply, ok: false, error: "worktree retained: the worktree has uncommitted changes" };
+      removals.push(id);
+      return { ...reply, ok: true, retirement: { status: "removed" },
+        snapshot: snapshot({ id, status: "stopped", worktreePath: null, worktrees: [] }) };
+    };
+    for (const id of ids) {
+      const path = `/private/${id}`;
+      db.setWorktreePath(id, path);
+      db.raw().prepare("UPDATE sessions SET worktrees=? WHERE id=?").run(JSON.stringify([
+        { id, path, branch: `agent/${id}`, source: "created" },
+      ]), id);
+      svc.onSessionStatus(id, "idle");
+      assert.ok(verify(id, report(id, "Done")).ok);
+      svc.onSessionStatus(id, "stopped");
+    }
+    await settle();
+    db.updateSessionStatus(parent.id, "idle", start);
+    assert.deepEqual(removals, [third]);
+    // Drop the old process's timers. Re-register the runner against the saved database.
+    t.mock.timers.reset();
+    t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: start + minute });
+    const resumed = new SessionsService(db, hub as unknown as Hub, NOOP_LOG);
+    db.registerRunner(runnerMeta(), Date.now(), PROTOCOL_VERSION);
+    resumed.reconcileArchivedCampaignWorktrees(RUNNER_ID);
+    assert.equal(checks.length, 3);
+    t.mock.timers.tick(4 * minute);
+    await settle();
+    assert.equal(checks.length, 5);
+    hub.online = false;
+    db.markOffline(RUNNER_ID, Date.now());
+    assert.match(db.campaignWorktreeCleanup(first)[0]!.retry!.action.text, /reconnect the runner/);
+    t.mock.timers.tick(10 * minute);
+    await settle();
+    assert.equal(checks.length, 5);
+    hub.online = true;
+    db.registerRunner(runnerMeta(), Date.now(), PROTOCOL_VERSION);
+    resumed.reconcileArchivedCampaignWorktrees(RUNNER_ID);
+    await settle();
+    const campaign = resumed.campaignProjection(parent.id).data!;
+    assert.equal(campaign.cleanupWorktrees?.length, 2);
+    for (const item of campaign.cleanupWorktrees!) {
+      assert.equal(item.retry?.attempts, 3);
+      assert.equal(item.retry?.lastCheckAt, start + 15 * minute);
+      assert.equal(item.retry?.nextCheckAt, start + 35 * minute);
+      assert.equal(item.retry?.action.kind, "person");
+      assert.match(item.retry.action.text, /runner owner/);
+      assert.doesNotMatch(JSON.stringify(item.retry), /private/);
+      assert.deepEqual(campaign.cleanup?.items.find(row => row.kind === "worktree" && row.sessionId === item.sessionId)?.action,
+        item.retry.action);
+    }
+    recovered = true;
+    t.mock.timers.tick(20 * minute);
+    await settle();
+    assert.deepEqual(removals.sort(), (dirty ? [third, first] : ids.slice()).sort());
+    assert.deepEqual(db.campaignWorktreeCleanup(first), []);
+    if (dirty) {
+      assert.equal(db.campaignWorktreeCleanup(second)[0]?.status, "refused");
+      assert.equal(db.campaignWorktreeCleanup(second)[0]?.retry, undefined);
+    } else {
+      assert.equal(db.campaignProjection(parent.id)?.children.cleanupPending, 0);
+      assert.equal(db.campaignProjection(parent.id)?.status, "verified_complete");
+    }
+    t.mock.timers.tick(60 * minute);
+    assert.equal(checks.length, 9);
+    assert.ok(ids.every(id => db.getSession(id)?.archived));
   } finally {
     t.mock.timers.reset();
     db.close();

@@ -1,6 +1,6 @@
 import { CampaignSection } from "./CampaignSections.js";
 import React, { useState, type ReactNode } from "react";
-import { worktreeRefusalAction, worktreeRefusalAllowsInspection, type CampaignCleanupItem, type CampaignStuckItem, type OrchestratorCampaignProjection } from "@wollipog/protocol";
+import { cleanupReasonSentence, worktreeRefusalAction, worktreeRefusalAllowsInspection, type CampaignCleanupItem, type CampaignStuckItem, type OrchestratorCampaignProjection } from "@wollipog/protocol";
 import { useApi } from "../api-context.js";
 import { issueRefLabel } from "../campaign-status.js";
 import { CopyButton } from "./common.js";
@@ -42,6 +42,11 @@ function CleanupAction({ action, subject, worktree, reason }: { action: Campaign
 
 type CleanupItem = Exclude<CampaignCleanupItem, { kind: "handoff" }>;
 
+function checkTime(at: number) {
+  const iso = new Date(at).toISOString();
+  return <time dateTime={iso}>{iso.slice(0, 16).replace("T", " ")} UTC</time>;
+}
+
 function cleanupSubject(item: CleanupItem): string {
   return item.kind === "merged_branch" ? item.branch ?? `the branch of ${item.repository}#${item.pullRequest}` : item.kind === "image_reviewer" ? "the image reviewer" : item.path;
 }
@@ -50,7 +55,18 @@ function CleanupList({ items, onOpenSession, campaignId, canAct }: { items: read
   onOpenSession: (sessionId: string) => ReactNode; campaignId: string; canAct: boolean }) {
   return (
     <ul className="campaign-detail-list">
-      {items.map((item) => (
+      {items.map((item, index) => item.kind === "worktree" && item.status === "pending" && item.retry ? (
+        <li className="campaign-retry" key={`${item.sessionId}:${item.path}`}>
+          <div><strong>Worktree {index + 1}</strong> · {item.sessionId} · {onOpenSession(item.sessionId)}</div>
+          <div>{cleanupReasonSentence(item.reason)}</div>
+          <dl className="facts">
+            <div><dt>Attempts</dt><dd>{item.retry.attempts}</dd></div>
+            <div><dt>Last Check</dt><dd>{checkTime(item.retry.lastCheckAt)}</dd></div>
+            <div><dt>Next Check</dt><dd>{checkTime(item.retry.nextCheckAt)}</dd></div>
+          </dl>
+          <div>{item.retry.action.text}</div>
+        </li>
+      ) : (
         <li key={item.kind === "merged_branch" ? `${item.repository}#${item.pullRequest}` : `${item.sessionId}:${item.kind === "worktree" ? item.path : item.kind}`}>
           <dl className="facts">
             {item.kind === "merged_branch" ? (
@@ -86,9 +102,10 @@ function CleanupList({ items, onOpenSession, campaignId, canAct }: { items: read
   );
 }
 
-export function CampaignCleanup({ campaignId, cleanup, canAct, onOpenSession }: {
+export function CampaignCleanup({ campaignId, cleanup, worktrees, canAct, onOpenSession }: {
   campaignId: string;
-  cleanup: NonNullable<OrchestratorCampaignProjection["cleanup"]>;
+  cleanup: OrchestratorCampaignProjection["cleanup"];
+  worktrees?: OrchestratorCampaignProjection["cleanupWorktrees"];
   /** Whether this view may ask Wollipog to perform approved deletions: the campaign's own view. */
   canAct: boolean;
   onOpenSession: (sessionId: string) => ReactNode;
@@ -96,10 +113,19 @@ export function CampaignCleanup({ campaignId, cleanup, canAct, onOpenSession }: 
   const api = useApi();
   const [busy, setBusy] = useState(false);
   const [outcome, setOutcome] = useState<{ tone: "success" | "danger"; text: string } | null>(null);
+  // Active campaigns have no terminal cleanup list yet.
+  if (!cleanup) {
+    const pending = worktrees?.flatMap(item => item.retry
+      ? [{ ...item, kind: "worktree" as const, action: item.retry.action }] : []) ?? [];
+    return <CampaignSection title="Cleanup" count={pending.length} className="campaign-status-handoffs">
+      <CleanupList items={pending} onOpenSession={onOpenSession} campaignId={campaignId} canAct={canAct} />
+    </CampaignSection>;
+  }
   const items = cleanup.items.filter((item): item is CleanupItem => item.kind !== "handoff");
   // Merged branches first, with Delete Merged Branches right under them, then retained worktrees.
   const branches = items.filter((item) => item.kind === "merged_branch");
-  const sessions = items.filter((item) => item.kind === "worktree" || item.kind === "image_reviewer");
+  const reviewers = items.filter(item => item.kind === "image_reviewer");
+  const trees = items.filter(item => item.kind === "worktree");
   const handoffs = cleanup.items.length - items.length;
   const hidden = cleanup.total - cleanup.items.length;
   const performable = branches.some((item) => item.action.kind === "delete_merged_branches");
@@ -118,7 +144,9 @@ export function CampaignCleanup({ campaignId, cleanup, canAct, onOpenSession }: 
     }
   };
   return (
-    <CampaignSection title="Cleanup" count={cleanup.total} attention={cleanup.total ? JSON.stringify(cleanup.items) : ""} className="campaign-status-handoffs">
+    <CampaignSection title="Cleanup" count={cleanup.total}
+      attention={cleanup.total ? JSON.stringify(cleanup.items, (key, value) => key === "retry" ? undefined : value) : ""}
+      className="campaign-status-handoffs">
       <p className="section-note">
         The campaign's work is delivered. {cleanup.total === 1 ? "This item is" : "These items are"} left; each says why and
         what settles it.
@@ -131,7 +159,8 @@ export function CampaignCleanup({ campaignId, cleanup, canAct, onOpenSession }: 
           Delete Merged Branches
         </BusyButton>
       </div>}
-      {sessions.length > 0 && <CleanupList items={sessions} onOpenSession={onOpenSession} campaignId={campaignId} canAct={canAct} />}
+      {reviewers.length > 0 && <CleanupList items={reviewers} onOpenSession={onOpenSession} campaignId={campaignId} canAct={canAct} />}
+      {trees.length > 0 && <CleanupList items={trees} onOpenSession={onOpenSession} campaignId={campaignId} canAct={canAct} />}
       {handoffs > 0 && <p className="section-note">
         {handoffs} handed-off item{handoffs === 1 ? " is" : "s are"} listed under Handed Off.
       </p>}
