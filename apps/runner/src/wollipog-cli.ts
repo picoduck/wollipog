@@ -519,6 +519,12 @@ function command(args: string[]): { tool: string; input: Record<string, unknown>
     if (optionPresent(args, "--session") && verb !== "get" && verb !== "list" && verb !== "withdraw" && verb !== "retire" && verb !== "hand-to-owner") {
       return { error: "decision commands act only on the injected session and do not accept --session" };
     }
+    if (verb === "owner-operation") {
+      const slot = numeric(option(args, "--slot"));
+      const nonce = numeric(option(args, "--nonce"));
+      if (!slot || !nonce) return { error: "decision owner-operation requires --slot and --nonce" };
+      return { tool: "request_owner_operation", input: { slot, nonce, ...(flag(args, "--reconcile") ? { reconcile: true } : {}) } };
+    }
     if (verb === "ask-owner") {
       const input: Record<string, unknown> = {};
       for (const [optionName, key] of [["--request-id", "requestId"], ["--resource-key", "resourceKey"], ["--question", "question"]] as const) {
@@ -1154,6 +1160,7 @@ export async function runWollipogCli(
     ? RUNNER_CAPABILITY_MIN_PROTOCOL.workflowDecisionWithdrawal
     : parsed.tool === "execute_workflow_decision"
     ? RUNNER_CAPABILITY_MIN_PROTOCOL.forgeDecisionActions
+    : parsed.tool === "request_owner_operation" ? RUNNER_CAPABILITY_MIN_PROTOCOL.ownerOperations
     : parsed.tool === "request_owner_decision" && env.WOLLIPOG_PERMISSION_PRESET !== "orchestrator"
     ? RUNNER_CAPABILITY_MIN_PROTOCOL.standaloneOwnerDecisions
     : parsed.tool === "request_owner_decision" && parsed.input.kind === "question"

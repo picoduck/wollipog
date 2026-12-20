@@ -50,7 +50,7 @@ export function automationApprovalExpiration() {
   };
   const defaults = { defaults: structuredClone(DEFAULT_ORCHESTRATOR_DEFAULTS), source: "system_default" } as OrchestratorSettingsView;
   defaults.defaults.execution.strictProjectIsolation = false;
-  const conversions = new SessionRoleConversions(db, hub, undefined, () => sessions.expireAutomationCreationDecisions());
+  const conversions = new SessionRoleConversions(db, hub, undefined, () => sessions.expireWorkflowDecisions());
   return { db, conversions, defaults, decision,
     expire: () => db.raw().prepare("UPDATE workflow_decisions SET resolved_at=? WHERE occurrence_id=?")
       .run(Date.now() - 30 * 60_000, decision.occurrenceId),

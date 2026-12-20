@@ -385,6 +385,24 @@ test("repository-addition tools are the campaign root's, post to its own paths a
   assert.equal(calls.length, count, "nothing reaches the control plane");
 });
 
+test("only roots on supported peers can submit owner operation slots without free text", async () => {
+  const { deps, calls } = makeDeps(() => ({ status: 201, body: { occurrenceId: "workflow_1" } }));
+  const request = { slot: 1, nonce: 2 };
+  deps.orchestrator = true;
+  deps.controlPlaneProtocolVersion = RUNNER_CAPABILITY_MIN_PROTOCOL.ownerOperations - 1;
+  assert.equal((await callTool(deps, "request_owner_operation", request)).isError, true);
+  deps.controlPlaneProtocolVersion++;
+  assert.equal((await callTool(deps, "request_owner_operation", { ...request, command: "true" })).isError, true);
+  assert.equal(calls.length, 0);
+  const result = await callTool(deps, "request_owner_operation", request);
+  assert.equal(result.isError, undefined, resultText(result));
+  assert.equal(calls.at(-1)?.url, `${CP_URL}/api/sessions/${SELF_ID}/owner-decisions`);
+  assert.deepEqual(calls.at(-1)?.body, request);
+  deps.orchestrator = false;
+  assert.equal((await callTool(deps, "request_owner_operation", request)).isError, true);
+  assert.equal(calls.length, 1);
+});
+
 test("owner-decision tools are the root Orchestrator's, post to its own paths and refuse an older peer (#4064)", async () => {
   const { deps, calls } = makeDeps((call) => {
     if (call.url.endsWith(`/api/sessions/${SELF_ID}`)) {

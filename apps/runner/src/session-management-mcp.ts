@@ -853,10 +853,13 @@ function forgeActionFallback(occurrenceId: string, resourceDigest: unknown, kind
 
 /** One sentence naming the decision, what Wollipog did, and what to do next. */
 function forgeActionSummary(decision: unknown): string {
-  const view = decision as { occurrenceId?: string; status?: string; resourceSnapshot?: { repository?: string }; forgeAction?: {
+  const view = decision as { occurrenceId?: string; ownerOperationResult?: { outcome: string }; status?: string; resourceSnapshot?: { repository?: string }; forgeAction?: {
     kind?: string; outcome?: string; publicationVerified?: boolean; publishedIssue?: number; publishedIssueUrl?: string; performedByRunnerId?: string; refusal?: { reason?: string; summary?: string } } } | null;
   const action = view?.forgeAction;
   const name = `Decision ${view?.occurrenceId ?? "(unknown)"}`;
+  if (view?.ownerOperationResult) return `${name}: owner operation ${view.ownerOperationResult.outcome}. ` +
+    (view.ownerOperationResult.outcome === "uncertain" ? "Do not retry. Request owner reconciliation after one minute."
+      : "No further action is authorized.");
   if (!action) return `${name}: no forge action was recorded; read get_workflow_decision.`;
   switch (action.outcome) {
     case "deleted": return `${name}: Wollipog deleted the approved branch.`;
@@ -1591,14 +1594,14 @@ const ORCHESTRATOR_TOOLS = new Set(["list_runners", "get_agent_capabilities", "g
   "prepare_descendant_video_evidence_review", "get_descendant_video_evidence_provenance",
   "prepare_descendant_ui_evidence_review", "get_descendant_ui_evidence_review",
   "reconcile_workflow_decision", "execute_workflow_decision", "withdraw_workflow_decision", "retire_workflow_decision", "list_workflow_decisions",
-  "request_owner_decision", "hand_workflow_decision_to_owner",
+  "request_owner_decision", "request_owner_operation", "hand_workflow_decision_to_owner",
   "request_campaign_repository_addition", "get_campaign_repository_addition", "execute_campaign_repository_addition",
   "wait_session", "wait_pull_request", "list_governance_policies", "get_governance_policy", "create_session", "prompt_session",
   "list_steering_attempts", "get_steering_attempt", "resolve_steering_attempt", "handoff_session_result",
   "stop_session", "stop_background_job", "release_queue_hold", "restart_session", "archive_session", "unarchive_session", "set_guardrails", "create_worktree",
   "attach_worktree", "select_worktree", "discard_worktree", "delete_worktree_refs", "create_temporary_branch"]);
 const PARENT_CONTROL_TOOLS = new Set(["get_campaign_issue_scope", "request_campaign_issue_scope_change",
-  "hand_workflow_decision_to_owner",
+  "hand_workflow_decision_to_owner", "request_owner_operation",
   "request_campaign_repository_addition", "get_campaign_repository_addition", "execute_campaign_repository_addition",
   "allocate_campaign_budget",
   "get_campaign", "record_campaign_follow_up", "verify_campaign_child", ...CAMPAIGN_WORK_LEDGER_TOOLS,
@@ -3351,6 +3354,25 @@ export const TOOLS: McpTool[] = [
         `/api/sessions/${encodeURIComponent(deps.selfSessionId)}/workflow-decisions/${encodeURIComponent(args.occurrenceId)}/retire`,
         { reason: args.reason, ...(args?.sessionId !== undefined ? { sessionId: args.sessionId } : {}) },
       );
+      return r.ok ? textResult({ decision: r.data }) : errorResult(r.message);
+    },
+  },
+  {
+    name: "request_owner_operation",
+    description: "Full Control root only (v440). Relay a child's numeric, operator-configured slot for one pinned SSH preflight, service install or application policy. Only the authenticated owner may approve. Use a new positive nonce per request. After approval call execute_workflow_decision with the exact occurrenceId and resourceDigest. If uncertain, wait one minute and request reconcile=true with a new nonce. Reconciliation runs no command. Never provide credentials or run the command yourself.",
+    inputSchema: {
+      type: "object", additionalProperties: false, required: ["slot", "nonce"],
+      properties: { slot: { type: "integer", minimum: 1 }, nonce: { type: "integer", minimum: 1 }, reconcile: { type: "boolean", const: true } },
+    },
+    handler: async (args, deps) => {
+      if (!deps.selfSessionId || !deps.orchestrator || !args || Object.keys(args).some(k => !["slot", "nonce", "reconcile"].includes(k)) ||
+          ![args.slot, args.nonce].every(v => typeof v === "number" && Number.isSafeInteger(v) && v > 0) ||
+          (args.reconcile !== undefined && args.reconcile !== true)) return errorResult("A root Orchestrator, slot and nonce are required.");
+      if (!await controlPlaneSupports(deps, RUNNER_CAPABILITY_MIN_PROTOCOL.ownerOperations)) {
+        return controlPlaneUpdateRequired("Managed owner operations are unavailable. Nothing was requested.",
+          RUNNER_CAPABILITY_MIN_PROTOCOL.ownerOperations, deps.controlPlaneProtocolVersion);
+      }
+      const r = await cpFetch(deps, "POST", `/api/sessions/${encodeURIComponent(deps.selfSessionId)}/owner-decisions`, args);
       return r.ok ? textResult({ decision: r.data }) : errorResult(r.message);
     },
   },

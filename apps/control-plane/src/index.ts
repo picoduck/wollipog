@@ -1125,8 +1125,8 @@ videoEvidence.attach(svc, hub);
 svc.setDecisionRuntime(decisionRuntime);
 db.setCampaignVideoReviewSource((root, uiEvidenceOwner) => svc.campaignVideoReview(root, uiEvidenceOwner));
 const roleConversions = new SessionRoleConversions(db, hub, (event, fields) =>
-  app.log.info({ event, ...fields }, "session role conversion"), () => svc.expireAutomationCreationDecisions());
-svc.expireAutomationCreationDecisions();
+  app.log.info({ event, ...fields }, "session role conversion"), () => svc.expireWorkflowDecisions());
+svc.expireWorkflowDecisions();
 if (VIDEO_FRAME_VALIDATION_SESSION_ID) {
   app.log.warn({ controllingSessionId: VIDEO_FRAME_VALIDATION_SESSION_ID },
     "experimental video-frame review validation is enabled for one controlling Session");
@@ -4470,6 +4470,9 @@ app.post("/api/sessions/:id/owner-decisions", async (req, reply) => {
     return reply.code(403).send({ error: "a matching session credential is required" });
   }
   if (!db.canAccessSession(principal, id)) return reply.code(404).send({ error: "session not found" });
+  if (req.body && typeof req.body === "object" && "slot" in req.body) {
+    return respond(reply, svc.requestOwnerOperation(id, req.body, sessionId => db.canAccessSession(principal, sessionId)));
+  }
   return respond(reply, await svc.createOwnerDecision(id, req.body as CreateOwnerDecisionRequest,
     (sessionId) => db.canAccessSession(principal, sessionId)));
 });

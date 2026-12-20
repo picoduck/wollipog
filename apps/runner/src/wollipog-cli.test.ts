@@ -1757,6 +1757,25 @@ test("CLI retirement forwards the exact reason and target, and refuses a pre-v36
   assert.ok(calls.every((call) => call.url.endsWith("/api/compatibility")), "an older control plane is never sent the retirement");
 });
 
+test("owner-operation CLI sends only a slot, nonce and optional reconciliation flag to supported peers", async () => {
+  const calls: Array<{ url: string; body?: string }> = [];
+  let version = RUNNER_CAPABILITY_MIN_PROTOCOL.ownerOperations - 1;
+  const fetch: McpFetch = async (url, init) => {
+    calls.push({ url, body: init?.body });
+    return { ok: true, status: 200, text: async () => JSON.stringify({ protocolVersion: version }) };
+  };
+  const env = { WOLLIPOG_CONTROL_PLANE_URL: "http://cp", WOLLIPOG_TOKEN: "test-token",
+    WOLLIPOG_SESSION_ID: "parent", WOLLIPOG_PERMISSION_PRESET: "orchestrator" };
+  const invoke = () => runWollipogCli(["node", "cli.js", "--wollipog-cli", "decision", "owner-operation",
+    "--slot", "2", "--nonce", "8", "--reconcile", "--json"], env, { stdout() {}, stderr() {} }, fetch);
+  assert.equal(await invoke(), 1);
+  assert.ok(calls.every(call => call.url.endsWith("/api/compatibility")));
+  version++;
+  assert.equal(await invoke(), 0);
+  assert.equal(calls.at(-1)!.url, "http://cp/api/sessions/parent/owner-decisions");
+  assert.deepEqual(JSON.parse(calls.at(-1)!.body!), { slot: 2, nonce: 8, reconcile: true });
+});
+
 test("CLI issue closure preserves the exact proposal and refuses other sessions or old control planes", async () => {
   const proposal = { requestId: "close-123", issue: 123, reason: "completed", explanation: "Delivered.",
     evidence: ["Verified merged PR."], comment: "Exact\nclosing comment." };

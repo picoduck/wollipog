@@ -1,4 +1,8 @@
 import assert from "node:assert/strict";
+import childProcess from "node:child_process";
+import { EventEmitter } from "node:events";
+import { readFileSync } from "node:fs";
+import { OWNER_OPERATION_TTL } from "./owner-operations.js";
 import test from "node:test";
 import { DEFAULT_ORCHESTRATOR_DEFAULTS, HUMAN_ONLY_PARENT_CONTROL_POLICY, PROTOCOL_VERSION, pendingRequests, ownerResourceLabel, ownerResourceKeepReason,
   type ControlPlaneToRunner, type RunnerMetadata, type SessionSnapshot, type WorkflowDecisionView } from "@wollipog/protocol";
@@ -8,6 +12,140 @@ import type { HumanPrincipal } from "./identity.js";
 import { resolveOrchestratorCampaignPolicy } from "./orchestrator-settings.js";
 import { CAMPAIGN_CONTINUATION_COALESCE_MS, SessionsService } from "./sessions.js";
 import { fakeScreenRuntime } from "./credential-screen-test-fixture.js";
+
+function fixtureKey(fill: number) {
+  return Buffer.concat([Buffer.from("0000000b7373682d6564323535313900000020", "hex"), Buffer.alloc(32, fill)]).toString("base64");
+}
+
+test("owner operations bind a pinned preflight and separate persistent actions to one managed execution",
+  { skip: process.platform !== "linux" }, async t => {
+  const h = harness();
+  const previous = process.env.WOLLIPOG_OWNER_OPERATIONS;
+  t.after(() => {
+    h.db.close();
+    if (previous === undefined) delete process.env.WOLLIPOG_OWNER_OPERATIONS;
+    else process.env.WOLLIPOG_OWNER_OPERATIONS = previous;
+  });
+  const entry = { ownerId: h.owner.id, repository: "team/repo", host: "host.example.invalid", account: "worker",
+    identityKey: fixtureKey(1), hostKey: fixtureKey(2), kind: "ssh_preflight" };
+  const install = { ...entry, kind: "install_service", service: "bridge", serviceIdentity: "existing", revision: "a".repeat(64) };
+  const policy = { ...install, kind: "apply_policy" };
+  const configure = (first: unknown = entry) => {
+    process.env.WOLLIPOG_OWNER_OPERATIONS = JSON.stringify([first, install, policy]);
+  };
+  const calls: string[][] = [];
+  let exit = 0;
+  t.mock.method(childProcess, "spawn", (file: string, args: string[], options: { stdio: string }) => {
+    calls.push(args);
+    assert.equal(file, "/usr/bin/ssh");
+    assert.equal(options.stdio, "ignore");
+    assert.ok(args.includes("-oBatchMode=yes") && args.includes("-oStrictHostKeyChecking=yes"));
+    const hosts = args.find(v => v.startsWith("-oUserKnownHostsFile="))!.split("=")[1]!;
+    assert.equal(readFileSync(hosts, "utf8"), entry.host + " ssh-ed25519 " + entry.hostKey + "\n");
+    assert.equal(readFileSync(args[args.indexOf("-i") + 1]!, "utf8"), "ssh-ed25519 " + entry.identityKey + "\n");
+    const proc = new EventEmitter();
+    queueMicrotask(() => proc.emit("close", exit));
+    return proc;
+  });
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const ask = (nonce: number, slot = 1, reconcile = false) => h.svc.requestOwnerOperation("root",
+    { slot, nonce, ...(reconcile ? { reconcile } : {}) }, () => true);
+  const approve = (d: WorkflowDecisionView) => h.svc.approve("root", d.occurrenceId, "confirm", h.owner);
+  const run = (d: WorkflowDecisionView, digest = d.resourceDigest) => h.svc.executeWorkflowDecision("root", d.occurrenceId, { resourceDigest: digest });
+  delete process.env.WOLLIPOG_OWNER_OPERATIONS;
+  assert.equal(ask(1).status, 403);
+  configure();
+  assert.equal(h.svc.requestOwnerOperation("child", { slot: 1, nonce: 1 }, () => true).status, 409);
+  assert.equal(h.svc.requestOwnerOperation("root", { slot: 1, nonce: 1, password: "synthetic" }, () => true).status, 400);
+  const request = ask(1);
+  assert.ok(request.data, request.error);
+  const read = request.data;
+  assert.equal(ask(1).data?.occurrenceId, read.occurrenceId);
+  assert.equal(read.authority, "human");
+  assert.equal(h.db.getSession("root")!.status, "running");
+  const card = read.resourceSnapshot;
+  assert.ok(card.category === "owner_decision" && card.operation);
+  for (const detail of [entry.host, entry.account, card.operation.hostPin, card.operation.identity, "Read-only", "Expires"]) {
+    assert.ok(card.material!.includes(detail), detail);
+  }
+  assert.equal(h.rootResolve("root", read, "confirm").ok, false);
+  assert.equal(h.svc.approve("root", read.occurrenceId, "confirm", { kind: "human", id: "different" }).status, 403);
+  assert.equal((await run(read)).ok, false);
+  assert.ok(approve(read).ok);
+  assert.ok(h.prompts("root").some(s => s.includes("execute_workflow_decision")));
+  assert.equal((await h.svc.consumeWorkflowDecision("root", read.occurrenceId, { resourceSnapshot: card })).status, 403);
+  const changed = { resourceDigest: read.resourceDigest, output: "stdout" };
+  assert.equal((await h.svc.executeWorkflowDecision("root", read.occurrenceId, changed)).status, 409);
+  for (const change of [{ host: "other.invalid" }, { account: "other" }, { hostKey: fixtureKey(3) },
+    { identityKey: fixtureKey(4) }, { command: "enroll" }, { output: "stdout" }, { kind: "schedule" },
+    { kind: "persistent_grant" }, { hostKey: "" }, install, policy]) {
+    configure({ ...entry, ...change });
+    assert.equal((await run(read)).ok, false);
+  }
+  configure();
+  assert.equal(calls.length, 0);
+  const [one, two] = await Promise.all([run(read), run(read)]);
+  assert.ok(one.data, one.error);
+  assert.equal(one.data.ownerOperationResult?.outcome, "succeeded");
+  assert.equal(two.ok, false);
+  assert.deepEqual(calls.map(a => a.slice(-3)), [[entry.account, entry.host, "true"]]);
+  const denied = ask(2).data!;
+  assert.ok(h.svc.approve("root", denied.occurrenceId, "__workflow_deny__", h.owner).ok);
+  assert.equal((await run(denied)).ok, false);
+  const expired = ask(3).data!;
+  assert.ok(approve(expired).ok);
+  const unanswered = ask(30, 2).data!;
+  const unrelated = (await h.ask()).data!;
+  const cards = () => pendingRequests(h.db.getSession("root")!.pendingApproval).map(card => card.occurrenceId);
+  assert.ok(cards().includes(unanswered.occurrenceId));
+  now += OWNER_OPERATION_TTL;
+  h.svc.retryDuePrompts(now);
+  assert.deepEqual(cards(), [unrelated.occurrenceId]);
+  for (const d of [unanswered, expired]) assert.equal(h.db.workflowDecisionByOccurrence(d.occurrenceId)?.status, "revoked");
+  assert.equal(approve(unanswered).status, 409);
+  assert.equal((await run(expired)).ok, false);
+  const write = ask(4, 2).data!;
+  assert.ok(approve(write).ok);
+  assert.equal((await run(write, read.resourceDigest)).ok, false);
+  assert.equal(calls.length, 1);
+  exit = 255;
+  assert.equal((await run(write)).data?.ownerOperationResult?.outcome, "uncertain");
+  assert.equal((await run(write)).ok, false);
+  assert.equal(ask(5, 2).status, 409);
+  assert.equal(ask(6, 3).status, 409);
+  assert.equal(ask(7, 2, true).status, 409);
+  now += 60_001;
+  // Simulate the same durable hold under a different owner on this shared target.
+  const setHeldOwner = h.db.raw().prepare("UPDATE owner_operation_holds SET operation=json_set(operation,'$.ownerId',?) WHERE occurrence_id=?");
+  setHeldOwner.run("other-owner", write.occurrenceId);
+  for (const result of [ask(61, 3), ask(62, 2, true)]) {
+    assert.equal(result.status, 409);
+    assert.doesNotMatch(result.error!, /uncertain|reconcil|other-owner/i);
+  }
+  setHeldOwner.run(h.owner.id, write.occurrenceId);
+  const reconcile = ask(8, 2, true).data!;
+  assert.ok(approve(reconcile).ok);
+  assert.equal((await run(reconcile)).data?.ownerOperationResult?.outcome, "reconciled");
+  assert.equal(h.svc.workflowDecision("root", write.occurrenceId).data?.ownerOperationResult?.reconciledBy, reconcile.occurrenceId);
+  assert.equal(calls.length, 2);
+  exit = 0;
+  const grant = ask(9, 3).data!;
+  assert.ok(approve(grant).ok);
+  assert.equal((await run(grant, write.resourceDigest)).ok, false);
+  assert.equal((await run(grant)).data?.ownerOperationResult?.outcome, "succeeded");
+  assert.deepEqual(calls.slice(1).map(a => a.at(-1)), ["install", "apply-policy"].map(verb =>
+    `wollipog-service ${verb} bridge existing ${install.revision}`));
+});
+
+test("unsupported runners refuse the owner operation before creating a card", () => {
+  const h = harness({ runnerProtocol: 439 });
+  try {
+    const result = h.svc.requestOwnerOperation("root", { slot: 1, nonce: 1 }, () => true);
+    assert.match(result.error!, /managed owner operations/i);
+    assert.equal(pendingRequests(h.db.getSession("root")!.pendingApproval).length, 0);
+  } finally { h.db.close(); }
+});
 
 /** Owner decisions (#4064): a Full Control root hands a decision its owner kept to that owner as a
  * typed request only a person can answer, without parking the root. */
