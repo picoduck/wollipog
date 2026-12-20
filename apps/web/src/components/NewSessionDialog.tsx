@@ -197,6 +197,7 @@ export function NewSessionDialog({
     accessScopeManagementSupported,
     nativeTuiLaunchSupported,
     orchestratorRoleSupported,
+    getSession,
     loadSession,
     navigate,
   } = useStore();
@@ -1322,7 +1323,7 @@ export function NewSessionDialog({
       const session = fullControlLaunch
         ? await launchFullControlCampaign(api, request, locationReport, cachedPreflight)
         : await api.createSession(request);
-      if (session && typeof session.status === "string" && typeof session.runnerId === "string") {
+      if (session && typeof session.status === "string" && typeof session.runnerId === "string" && !getSession(session.id)) {
         loadSession(session);
       }
       navigate({ name: "session", id: session.id });

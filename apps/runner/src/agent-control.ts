@@ -1054,11 +1054,45 @@ function codexConfigNamesDirectOnlyNamespaces(
 }
 
 const SESSION_CODEX_MCP_CACHE_TTL_MS = 60_000;
-const sessionCodexMcpCache = new Map<string, {
+const MAX_SESSION_CODEX_MCP_CACHE_ENTRIES = 128;
+interface SessionCodexMcpCacheEntry {
   mode: "direct" | "entry_only" | "refused";
   refusalReason?: string;
   expiresAt: number;
-}>();
+}
+const sessionCodexMcpCache = new Map<string, SessionCodexMcpCacheEntry>();
+
+function pruneSessionCodexMcpCache(now: number): void {
+  for (const [key, entry] of sessionCodexMcpCache) {
+    if (now >= entry.expiresAt) sessionCodexMcpCache.delete(key);
+  }
+  while (sessionCodexMcpCache.size > MAX_SESSION_CODEX_MCP_CACHE_ENTRIES) {
+    const oldest = sessionCodexMcpCache.keys().next().value;
+    if (oldest === undefined) break;
+    sessionCodexMcpCache.delete(oldest);
+  }
+}
+
+function getSessionCodexMcpCache(key: string, now = Date.now()): SessionCodexMcpCacheEntry | undefined {
+  pruneSessionCodexMcpCache(now);
+  return sessionCodexMcpCache.get(key);
+}
+
+function setSessionCodexMcpCache(key: string, entry: SessionCodexMcpCacheEntry, now = Date.now()): void {
+  sessionCodexMcpCache.delete(key);
+  sessionCodexMcpCache.set(key, entry);
+  pruneSessionCodexMcpCache(now);
+}
+
+/** Testing seam for Codex MCP cache eviction and bounds. */
+export const sessionCodexMcpCacheForTests = {
+  get: getSessionCodexMcpCache,
+  set: setSessionCodexMcpCache,
+  size: () => sessionCodexMcpCache.size,
+  clear: () => sessionCodexMcpCache.clear(),
+  ttlMs: SESSION_CODEX_MCP_CACHE_TTL_MS,
+  maxEntries: MAX_SESSION_CODEX_MCP_CACHE_ENTRIES,
+};
 
 function statFingerprint(path: string): string {
   try {
@@ -1191,8 +1225,8 @@ async function provisionSessionCodexMcp(
   const canCache = read === readCodexMcpInventory && (spec.context?.kind ?? "native") === "native";
   const cacheKey = canCache ? sessionCodexMcpCacheKey(spec, cwd, mcp.command, userList) : "";
   if (canCache) {
-    const cached = sessionCodexMcpCache.get(cacheKey);
-    if (cached && Date.now() < cached.expiresAt) {
+    const cached = getSessionCodexMcpCache(cacheKey);
+    if (cached) {
       if (cached.mode === "refused") return keepCliOnly(cached.refusalReason ?? "this Codex installation did not load the entry as configured");
       spec.env = env;
       spec.args = cached.mode === "direct" && direct ? direct : withEntry;
@@ -1205,7 +1239,10 @@ async function provisionSessionCodexMcp(
   if (!existing) return keepCliOnly("the Codex MCP inventory could not be read");
   if (existing.some((server) => server.name === "wollipog")) {
     const reason = "the user's own MCP server named wollipog is kept";
-    if (canCache) sessionCodexMcpCache.set(cacheKey, { mode: "refused", refusalReason: reason, expiresAt: Date.now() + SESSION_CODEX_MCP_CACHE_TTL_MS });
+    if (canCache) {
+      const now = Date.now();
+      setSessionCodexMcpCache(cacheKey, { mode: "refused", refusalReason: reason, expiresAt: now + SESSION_CODEX_MCP_CACHE_TTL_MS }, now);
+    }
     return keepCliOnly(reason);
   }
   const loads = async (args: string[]) => {
@@ -1216,14 +1253,18 @@ async function provisionSessionCodexMcp(
   const args = direct && await loads(direct) ? direct : await loads(withEntry) ? withEntry : null;
   if (!args) {
     const reason = "this Codex installation did not load the entry as configured";
-    if (canCache) sessionCodexMcpCache.set(cacheKey, { mode: "refused", refusalReason: reason, expiresAt: Date.now() + SESSION_CODEX_MCP_CACHE_TTL_MS });
+    if (canCache) {
+      const now = Date.now();
+      setSessionCodexMcpCache(cacheKey, { mode: "refused", refusalReason: reason, expiresAt: now + SESSION_CODEX_MCP_CACHE_TTL_MS }, now);
+    }
     return keepCliOnly(reason);
   }
   if (canCache) {
-    sessionCodexMcpCache.set(cacheKey, {
+    const now = Date.now();
+    setSessionCodexMcpCache(cacheKey, {
       mode: args === direct ? "direct" : "entry_only",
-      expiresAt: Date.now() + SESSION_CODEX_MCP_CACHE_TTL_MS,
-    });
+      expiresAt: now + SESSION_CODEX_MCP_CACHE_TTL_MS,
+    }, now);
   }
   spec.env = env;
   spec.args = args;

@@ -602,11 +602,33 @@ async function providerAgentControlRelay(
  * file, exactly as before this existed. The address is never logged.
  */
 /** Once the sidecar binary has been proven end-to-end against a live abstract socket in this
- * runner process, subsequent sessions verify their own live abstract socket over direct IPC (<1ms)
- * instead of paying a fresh Node/tsx sidecar cold-start on every session launch. */
+ * runner process, subsequent unsandboxed sessions verify their own live abstract socket over
+ * direct IPC (<1ms) instead of paying a fresh Node/tsx sidecar cold-start on every launch.
+ * Keyed by resolved executable + script file identity so replacing the sidecar at the same path
+ * forces a fresh full sidecar probe. */
 let provenUnsandboxedGuardLaunchKey: string | null = null;
 let unsandboxedGuardWarmup: Promise<void> | null = null;
-const provenSandboxedGuardShapes = new Set<string>();
+
+function statFileIdentity(path: string): string | null {
+  try {
+    const resolved = realpathSync(path);
+    const s = statSync(resolved, { bigint: true });
+    return `${resolved}:${s.dev}:${s.ino}:${s.mtimeNs}:${s.size}`;
+  } catch {
+    return null;
+  }
+}
+
+function unsandboxedGuardLaunchIdentity(
+  launch: { command: string; args: readonly string[] },
+  host: { isSea: boolean; scriptPath?: string },
+): string | null {
+  const commandId = statFileIdentity(launch.command);
+  if (!commandId) return null;
+  const scriptId = !host.isSea && host.scriptPath ? statFileIdentity(host.scriptPath) : "";
+  if (scriptId === null) return null;
+  return [commandId, scriptId, ...launch.args].join("\u0000");
+}
 
 /**
  * Eagerly prove the unsandboxed guard sidecar binary once in the background after runner startup
@@ -617,8 +639,8 @@ function warmUnsandboxedGuardLaunch(): Promise<void> {
   if (sandboxHidesGuardState || process.platform !== "linux") return Promise.resolve();
   if (unsandboxedGuardWarmup) return unsandboxedGuardWarmup;
   const launch = runnerReentryCommand(claudeHookHost, MANAGED_WORKTREE_GUARD_MODE);
-  const launchKey = [launch.command, ...launch.args].join("\u0000");
-  if (provenUnsandboxedGuardLaunchKey === launchKey) return Promise.resolve();
+  const launchKey = unsandboxedGuardLaunchIdentity(launch, claudeHookHost);
+  if (!launchKey || provenUnsandboxedGuardLaunchKey === launchKey) return Promise.resolve();
   const probeSessionId = `warmup_${randomUUID().replaceAll("-", "")}`;
   unsandboxedGuardWarmup = (async () => {
     try {
@@ -656,10 +678,10 @@ async function memoryGuardSocket(
     // to exist first. It is the live one, which provisioning is about to set again anyway.
     seedManagedWorktreeGuardMemory(meta.sessionId, protections());
     const launch = runnerReentryCommand(claudeHookHost, MANAGED_WORKTREE_GUARD_MODE);
-    const launchKey = [launch.command, ...launch.args].join("\u0000");
+    const launchKey = unsandboxedGuardLaunchIdentity(launch, claudeHookHost);
     const protectionsFile = claudeHookSessionProtectionsPath(claudeHookHost.configDir, meta.sessionId);
     const cwd = meta.worktreePath ?? meta.repoPath;
-    const verdict = provenUnsandboxedGuardLaunchKey === launchKey
+    const verdict = launchKey !== null && provenUnsandboxedGuardLaunchKey === launchKey
       ? await verifyManagedWorktreeGuardSocketDirect(address, protectionsFile, cwd, 5_000)
       : await verifyManagedWorktreeGuardInSandbox({
           launch,
@@ -667,7 +689,7 @@ async function memoryGuardSocket(
           socketPath: address,
         }, "unsandboxed", cwd, 20_000);
     if (verdict.ok) {
-      provenUnsandboxedGuardLaunchKey = launchKey;
+      if (launchKey !== null) provenUnsandboxedGuardLaunchKey = launchKey;
       guardSockets.markProven(meta.sessionId, address);
       return address;
     }
@@ -1407,9 +1429,6 @@ const sessions: SessionManager = new SessionManager(() => {}, log, store, config
     // A sandboxed native host launch cannot see the protections file, so its guard asks the
     // runner. No socket means no guard for that launch (and so mediation), never a file-mode guard
     // that would refuse every matched tool call.
-    const launchManagedWorktreeProtections = meta.driver === "claude-code" || CODEX_GUARD_DRIVERS.has(meta.driver)
-      ? sessions.managedWorktreeGuardProtections(meta)
-      : undefined;
     let managedWorktreeGuardSocket: string | null | undefined;
     if (sandboxHidesGuardState && meta.driver === "claude-code" && meta.context.kind === "native" &&
         (!meta.executionTarget || meta.executionTarget.adapter === "host")) {
@@ -1420,7 +1439,7 @@ const sessions: SessionManager = new SessionManager(() => {}, log, store, config
         log(`Claude managed worktree guard ${meta.sessionId}: verdict socket unavailable (${errText(error)})`);
       }
     } else if (meta.driver === "claude-code") {
-      managedWorktreeGuardSocket = await memoryGuardSocket(meta, () => launchManagedWorktreeProtections!);
+      managedWorktreeGuardSocket = await memoryGuardSocket(meta, () => sessions.managedWorktreeGuardProtections(meta));
     }
     // An Orchestrator with independent provider permissions needs the peer's protocol to launch at
     // all (#5076). Each of its registration waits shares one deadline, and a launch that runs out of
@@ -1455,10 +1474,10 @@ const sessions: SessionManager = new SessionManager(() => {}, log, store, config
       onManagerHookUnavailable: (reason: string) => sessions.noticeSessionLaunch(meta.sessionId, reason),
       allowInsecureTransport,
       registerCredential: registerPolicyHookCredential,
-      // The live runner-owned worktree set for this session, written into the managed-worktree
-      // guard's list. The guard is provisioned even while it is empty (#1303), which is what
-      // protects a worktree created later in the same turn and lets the launch keep the user's mode.
-      managedWorktreeProtections: launchManagedWorktreeProtections ?? sessions.managedWorktreeGuardProtections(meta),
+      // The live runner-owned worktree set for this session, read immediately before installing the
+      // guard (after socket/registration awaits) so worktrees created concurrently by sibling
+      // sessions are never missed or overwritten. The guard is provisioned even while empty (#1303).
+      managedWorktreeProtections: sessions.managedWorktreeGuardProtections(meta),
       ...(managedWorktreeGuardSocket !== undefined ? { managedWorktreeGuardSocket } : {}),
     };
     provisionClaudeHooks(meta, claudeHookConfig, log, claudeHookHost);
@@ -1573,9 +1592,11 @@ const sessions: SessionManager = new SessionManager(() => {}, log, store, config
       }
       log(JSON.stringify({ event: "provider_plugin_inheritance_prepared", entryPoint: "session_launch",
         sessionId: meta.sessionId, provider: "codex" }));
-      const codexProtections = launchManagedWorktreeProtections ?? sessions.managedWorktreeGuardProtections(meta);
       const codexGuardSocket = await memoryGuardSocket(
-        meta, () => codexProtections);
+        meta, () => sessions.managedWorktreeGuardProtections(meta));
+      // Read protections fresh after awaiting socket setup so any worktree created concurrently
+      // while preparing this launch is included in the installed guard.
+      const codexProtections = sessions.managedWorktreeGuardProtections(meta);
       const codexGuard = await provisionCodexGuard(
         { ...meta, args: inheritedPluginArgs },
         {
@@ -1817,23 +1838,11 @@ sessions.setGuardStateSandbox({
     if (!socketPath) return undefined;
     const launch = runnerReentryCommand(claudeHookHost, MANAGED_WORKTREE_GUARD_MODE);
     const protectionsFile = claudeHookSessionProtectionsPath(claudeHookHost.configDir, meta.sessionId);
-    const shapeKey = [
-      launch.command, ...launch.args,
-      isolation.backend, isolation.command, isolation.network, claudeHookHost.configDir,
-    ].join("\u0000");
-    const socketDir = resolve(managedWorktreeGuardSocketDirectory(claudeHookHost.configDir, meta.sessionId));
-    const maskExposesSocket = isolation.guardStateMask?.readable.some((entry) => resolve(entry) === socketDir) ?? false;
-    if (maskExposesSocket && provenSandboxedGuardShapes.has(shapeKey)) {
-      const direct = await verifyManagedWorktreeGuardSocketDirect(socketPath, protectionsFile, cwd, 5_000);
-      if (direct.ok) return direct;
-    }
-    const verdict = await verifyManagedWorktreeGuardInSandbox({
+    return verifyManagedWorktreeGuardInSandbox({
       launch,
       protectionsFile,
       socketPath,
     }, isolation, cwd);
-    if (verdict.ok && maskExposesSocket) provenSandboxedGuardShapes.add(shapeKey);
-    return verdict;
   },
 });
 sessions.setManagedWorktreeGuardRefresh((meta, protections) => {

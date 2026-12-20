@@ -5,12 +5,17 @@ import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:f
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
+import { randomUUID } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
+import { sessionCodexMcpCacheForTests } from "./agent-control.js";
 import { resolveNative } from "./discovery/resolve.js";
 import { claudeHookSessionProtectionsPath, seedManagedWorktreeGuardMemory } from "./hook-settings.js";
 import {
   ManagedWorktreeGuardSockets,
   verifyManagedWorktreeGuardSocketDirect,
 } from "./managed-worktree-guard-socket.js";
+import { createRunnerProviderAuthRecovery } from "./provider-auth-recovery.js";
+import { ProviderProcessOwnership } from "./provider-process-ownership.js";
 import { SessionManager } from "./session-manager.js";
 import { SessionStore, type SessionMeta } from "./session-store.js";
 import {
@@ -202,4 +207,229 @@ test("verifyManagedWorktreeGuardSocketDirect proves a live socket over IPC and r
 
   const missing = await verifyManagedWorktreeGuardSocketDirect(join(root, "missing.sock"), protectionsFile, root, 1_000);
   assert.equal(missing.ok, false);
+});
+
+test("provider auth cache binds to configured credential values, fences invalidation, and keeps unsupported Codex launchers unknown", {
+  skip: process.platform === "win32" ? "POSIX shell fixture" : false,
+}, async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "wollipog-auth-cache-"));
+  chmodSync(root, 0o700);
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const dataDir = join(root, "data");
+  const homeDir = join(root, "home");
+  mkdirSync(dataDir, { recursive: true });
+  mkdirSync(homeDir, { recursive: true });
+
+  const callsFile = join(root, "calls.log");
+  const modeFile = join(root, "mode.txt");
+  const gateFile = join(root, "gate.txt");
+  const startedFile = join(root, "started.txt");
+  writeFileSync(modeFile, "ok");
+
+  const fakeCodex = join(root, "fake-codex.sh");
+  writeFileSync(fakeCodex, `#!/bin/sh
+echo "call" >> "${callsFile}"
+if [ -f "${gateFile}" ]; then
+  echo "started" > "${startedFile}"
+  while [ -f "${gateFile}" ]; do sleep 0.02; done
+fi
+mode=$(cat "${modeFile}")
+if [ "$mode" = "fail" ]; then
+  echo "Not logged in" >&2
+  exit 1
+fi
+echo "Logged in using API key"
+exit 0
+`);
+  chmodSync(fakeCodex, 0o755);
+
+  const auth = createRunnerProviderAuthRecovery({ dataDir });
+  const codexMeta = (apiKey: string, args: string[] = []): SessionMeta => ({
+    sessionId: "s_codex_auth",
+    agentId: "codex",
+    workspaceId: "ws_1",
+    command: fakeCodex,
+    args,
+    driver: "codex-app-server",
+    context: { kind: "native" },
+    env: { HOME: homeDir, CODEX_HOME: homeDir, OPENAI_API_KEY: apiKey },
+    config: {},
+    repoPath: root,
+    worktreePath: null,
+    agentSessionId: null,
+    status: "starting",
+    title: "codex",
+    tokensIn: 0,
+    tokensOut: 0,
+    costUsd: 0,
+    preview: null,
+    pendingApproval: null,
+    seq: 0,
+    createdAt: 1,
+    updatedAt: 1,
+  });
+
+  // Finding #1: rotating configured credential value under the same env var name must miss cache
+  // and return the new credential's identityId.
+  const obsA = await auth.revalidate(codexMeta("synthetic-cred-A"));
+  assert.equal(obsA.status, "authenticated");
+  assert.ok(obsA.identityId);
+  const obsB = await auth.revalidate(codexMeta("synthetic-cred-B"));
+  assert.equal(obsB.status, "authenticated");
+  assert.ok(obsB.identityId);
+  assert.notEqual(obsB.identityId, obsA.identityId, "rotated credential value must not reuse cached identity A");
+
+  // Finding #3: unsupported Codex launcher args must resolve to unknown without throwing or running status.
+  const callsBeforeUnsupported = writeFileSync(callsFile, "") ?? 0;
+  void callsBeforeUnsupported;
+  const unsupported = await auth.revalidate(codexMeta("synthetic-cred-B", ["--profile", "custom"]));
+  assert.deepEqual(unsupported, { status: "unknown" });
+
+  // Finding #2: an in-flight positive probe started before invalidateScope / a newer non-authenticated
+  // probe must not publish a stale authenticated result into the cache after invalidation.
+  const scope = auth.describe(codexMeta("synthetic-cred-C"))!;
+  writeFileSync(callsFile, "");
+  writeFileSync(gateFile, "hold");
+  const heldPositive = auth.revalidate(codexMeta("synthetic-cred-C"));
+  // Wait until the held probe has spawned
+  for (let i = 0; i < 100; i++) {
+    try {
+      const { existsSync } = await import("node:fs");
+      if (existsSync(startedFile)) break;
+    } catch {}
+    await delay(10);
+  }
+  auth.invalidateScope?.(scope.id);
+  writeFileSync(modeFile, "fail");
+  // Release gate after triggering a newer probe or run newer probe without gate:
+  rmSync(gateFile, { force: true });
+  const newerUnauth = await auth.revalidate(codexMeta("synthetic-cred-C"), undefined, { fresh: true });
+  assert.equal(newerUnauth.status, "unknown");
+  await heldPositive;
+  // Next recheck must NOT consume a cached positive observation from the stale held probe.
+  writeFileSync(modeFile, "fail");
+  const afterHeld = await auth.revalidate(codexMeta("synthetic-cred-C"));
+  assert.equal(afterHeld.status, "unknown");
+});
+
+test("restarting a legacy session whose reused worktree switched branches refuses launch and surfaces recovery", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "wollipog-reused-wt-"));
+  chmodSync(root, 0o700);
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const repo = join(root, "repo");
+  await execGit(["init", "-q", "-b", "main", repo]);
+  await execGit(["-C", repo, "config", "user.email", "test@example.invalid"]);
+  await execGit(["-C", repo, "config", "user.name", "Test"]);
+  writeFileSync(join(repo, "file.txt"), "hello\n");
+  await execGit(["-C", repo, "add", "file.txt"]);
+  await execGit(["-C", repo, "commit", "-qm", "init"]);
+
+  const dataDir = join(root, "data");
+  const store = new SessionStore(join(dataDir, "sessions"));
+  const sessionId = "s_legacy_drift";
+  // Create the worktree at its automatic path, then manually switch its branch to simulate drift.
+  const wt = await createWorktree(repo, sessionId, { dataDir });
+  await execGit(["-C", wt.path, "checkout", "-q", "-b", "drifted-branch"]);
+
+  let driverCreated = false;
+  const statuses: Array<{ status: string; detail?: string }> = [];
+  const mgr = new SessionManager(
+    (msg) => {
+      if (msg.type === "session_status" && msg.sessionId === sessionId) {
+        statuses.push({ status: msg.status, detail: msg.detail });
+      }
+    },
+    () => {},
+    store,
+    "runner-test",
+    undefined,
+    (() => {
+      driverCreated = true;
+      throw new Error("driver must not be constructed for a drifted reused worktree");
+    }) as never,
+    dataDir,
+  );
+  t.after(() => mgr.shutdownAll());
+
+  await mgr.start({
+    sessionId,
+    agentId: "claude-code",
+    workspaceId: "ws_1",
+    workspacePath: repo,
+    command: "/bin/true",
+    args: [],
+    driver: "claude-code",
+    context: { kind: "native" },
+    env: {},
+    useWorktree: true,
+    config: { permissionMode: "default" },
+  });
+
+  assert.equal(driverCreated, false, "driver must never be constructed when a reused worktree changed branches");
+  assert.ok(
+    statuses.some((s) => s.status === "input_required"),
+    `expected input_required worktree recovery status, got ${JSON.stringify(statuses)}`,
+  );
+  assert.ok(store.readMeta(sessionId)?.worktreeRecovery, "session must record worktreeRecovery");
+});
+
+test("ProviderProcessOwnership.recover bounds concurrent retirement helpers", {
+  skip: process.platform !== "linux" ? "Linux ownership recovery" : false,
+}, async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "wollipog-own-bound-"));
+  chmodSync(root, 0o700);
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const ownershipDir = join(root, "ownership");
+  const ownership = new ProviderProcessOwnership(ownershipDir, "runner-bound");
+  const priorGen = randomUUID();
+  const bootId = randomUUID();
+  for (let i = 0; i < 10; i++) {
+    writeFileSync(join(ownershipDir, `${randomUUID()}.json`), JSON.stringify({
+      version: 1,
+      runnerId: "runner-bound",
+      sessionId: `s_${i}`,
+      generation: priorGen,
+      bootId,
+      uid: process.getuid!(),
+      runnerPid: 999990 + i,
+      runnerStartTime: "12345",
+      pid: 888880 + i,
+      startTime: "12346",
+    }), { mode: 0o600 });
+  }
+  let active = 0;
+  let peak = 0;
+  let calls = 0;
+  (ownership as unknown as { retire: () => Promise<"retired"> }).retire = async () => {
+    calls++;
+    active++;
+    peak = Math.max(peak, active);
+    await delay(15);
+    active--;
+    return "retired";
+  };
+  const res = await ownership.recover();
+  assert.equal(calls, 10);
+  assert.equal(res.retired, 10);
+  assert.ok(peak <= 4, `expected peak concurrent retirement helpers <= 4, got ${peak}`);
+  assert.ok(peak >= 2, `expected concurrent retirement helpers >= 2, got ${peak}`);
+});
+
+test("sessionCodexMcpCache evicts expired entries and bounds total cache size", () => {
+  sessionCodexMcpCacheForTests.clear();
+  const t0 = 1_000_000;
+  for (let i = 0; i < sessionCodexMcpCacheForTests.maxEntries + 25; i++) {
+    sessionCodexMcpCacheForTests.set(`wt-${i}`, {
+      mode: "direct",
+      expiresAt: t0 + sessionCodexMcpCacheForTests.ttlMs,
+    }, t0);
+  }
+  assert.ok(
+    sessionCodexMcpCacheForTests.size() <= sessionCodexMcpCacheForTests.maxEntries,
+    `cache size ${sessionCodexMcpCacheForTests.size()} must stay <= ${sessionCodexMcpCacheForTests.maxEntries}`,
+  );
+  // Advance past TTL and verify subsequent lookup evicts all expired entries.
+  const hitAfterExpiry = sessionCodexMcpCacheForTests.get("wt-150", t0 + sessionCodexMcpCacheForTests.ttlMs + 1);
+  assert.equal(hitAfterExpiry, undefined);
+  assert.equal(sessionCodexMcpCacheForTests.size(), 0, "all expired entries must be evicted on lookup");
 });

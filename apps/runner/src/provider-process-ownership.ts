@@ -197,21 +197,31 @@ export class ProviderProcessOwnership {
       }
       toRetire.push({ file, bytes, record });
     }
-    // Retire stale prior-runner processes concurrently so multiple orphaned providers do not
-    // serialize startup before the runner can reconnect.
-    await Promise.all(toRetire.map(async ({ file, bytes, record }) => {
-      if (performance.now() >= deadline) { result.retained++; return; }
-      // The helper opens a pidfd FIRST, then rechecks boot, UID, root start time and prior
-      // runner liveness. It never signals a numeric PID. No record bytes enter argv or logs.
-      const retired = await this.retire(record);
-      if ((retired === "retired" || retired === "gone") && this.discard(file, [bytes])) {
-        if (retired === "retired" && record.containment) this.removeEmptyBoundary(record.containment);
-        if (retired === "gone") result.pruned++;
-        else { result.retired++; result.sessions.push(record.sessionId); }
-        return;
+    // Retire stale prior-runner processes with bounded concurrency so multiple orphaned providers
+    // do not serialize startup while capping simultaneous helper processes and file descriptors.
+    const concurrency = Math.max(1, Math.min(4, toRetire.length));
+    let nextIndex = 0;
+    const worker = async (): Promise<void> => {
+      while (nextIndex < toRetire.length) {
+        const current = toRetire[nextIndex++]!;
+        if (performance.now() >= deadline) {
+          result.retained++;
+          continue;
+        }
+        const { file, bytes, record } = current;
+        // The helper opens a pidfd FIRST, then rechecks boot, UID, root start time and prior
+        // runner liveness. It never signals a numeric PID. No record bytes enter argv or logs.
+        const retired = await this.retire(record);
+        if ((retired === "retired" || retired === "gone") && this.discard(file, [bytes])) {
+          if (retired === "retired" && record.containment) this.removeEmptyBoundary(record.containment);
+          if (retired === "gone") result.pruned++;
+          else { result.retired++; result.sessions.push(record.sessionId); }
+          continue;
+        }
+        result.retained++;
       }
-      result.retained++;
-    }));
+    };
+    await Promise.all(Array.from({ length: concurrency }, () => worker()));
     result.sessions = [...new Set(result.sessions)];
     return result;
   }

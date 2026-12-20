@@ -28927,15 +28927,10 @@ export class ControlPlaneDb {
     now: number,
     audit?: Omit<GovernanceAuditEntry, "auditId">,
   ): { changed: boolean; approval: PolicyHookApprovalRecord } | null {
-    this.db.exec("BEGIN IMMEDIATE");
-    try {
+    return this.atomic(() => {
       const existing = this.getPolicyHookApproval(sessionId, requestId);
-      if (!existing) {
-        this.db.exec("COMMIT");
-        return null;
-      }
+      if (!existing) return null;
       if (existing.status !== "pending" && existing.status !== "queued") {
-        this.db.exec("COMMIT");
         return { changed: false, approval: existing };
       }
       this.stmt(
@@ -28959,12 +28954,8 @@ export class ControlPlaneDb {
         now, sessionId, requestId);
       if (audit) this.appendGovernanceAudit(audit);
       const resolved = this.getPolicyHookApproval(sessionId, requestId)!;
-      this.db.exec("COMMIT");
       return { changed: true, approval: resolved };
-    } catch (error) {
-      this.db.exec("ROLLBACK");
-      throw error;
-    }
+    });
   }
 
   /** A native-history acknowledgement is part of the hook's safety boundary. If it cannot be

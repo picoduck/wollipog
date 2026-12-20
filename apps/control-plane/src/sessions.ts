@@ -25261,7 +25261,6 @@ export class SessionsService {
         if (campaignBefore && !campaigns.has(campaignBefore.id)) {
           campaigns.set(campaignBefore.id, campaignBefore);
         }
-        this.pruneSessionEphemeralState(s.id, "disconnect");
         this.abortPolicyHookApprovals(s, now, "runner-disconnected");
         // A disconnect stop is provisional — reconnect hydration can restore this exact run, and
         // an armed delivery-settlement marker must survive to suppress its trailing Ready.
@@ -25273,10 +25272,18 @@ export class SessionsService {
         ));
       }
     });
-    this.hub.withDeferredProjectRefreshes(() => {
+    for (const s of affected) {
+      this.pruneSessionEphemeralState(s.id, "disconnect");
+    }
+    const publish = () => {
       for (const ev of events) this.hub.sessionEvent(ev);
       for (const s of affected) this.hub.sessionChangedById(s.id);
-    });
+    };
+    if (typeof this.hub.withDeferredProjectRefreshes === "function") {
+      this.hub.withDeferredProjectRefreshes(publish);
+    } else {
+      publish();
+    }
     for (const campaignBefore of campaigns.values()) {
       this.publishCampaignAttentionTransition(campaignBefore);
     }
@@ -25480,7 +25487,9 @@ export class SessionsService {
     const steps = this.runnerSessionHydrationSteps(runnerId, snapshots, (count) => { affectedCampaigns = count; }, reconciliationId,
       (event) => diagnostic(event));
     diagnostic("runner_reconciliation_started");
-    this.hub.beginDeferredProjectRefreshes();
+    const deferProjectRefreshes = typeof this.hub.beginDeferredProjectRefreshes === "function" &&
+      typeof this.hub.endDeferredProjectRefreshes === "function";
+    if (deferProjectRefreshes) this.hub.beginDeferredProjectRefreshes();
     try {
       while (options.isCurrent()) {
         const batchStarted = performance.now();
@@ -25502,7 +25511,7 @@ export class SessionsService {
       throw error;
     } finally {
       steps.return();
-      this.hub.endDeferredProjectRefreshes();
+      if (deferProjectRefreshes) this.hub.endDeferredProjectRefreshes();
     }
   }
 
@@ -26160,7 +26169,10 @@ export class SessionsService {
       else state.background.push(entry);
       if (state.running) return;
       state.running = true;
-      void (async () => {
+      // Defer the first queued work item to a microtask so callers scheduling background
+      // hydration return before issuing runner RPCs (and synchronous interactive requests can
+      // preempt queued background drains before the first RPC starts).
+      void Promise.resolve().then(async () => {
         try {
           while (state.interactive.length > 0 || state.background.length > 0) {
             const next = state.interactive.shift() ?? state.background.shift()!;
@@ -26173,7 +26185,7 @@ export class SessionsService {
             this.runnerHydrationQueues.delete(runnerId);
           }
         }
-      })();
+      });
     });
   }
 

@@ -1446,8 +1446,10 @@ async function fetchRemoteDefaultBaseWithCommit(
     fetchDeadline,
   );
   // The branch is returned alongside the ref because this call just asked the remote itself, which
-  // makes it the only authoritative answer available without a second round trip.
-  return { ref: `${remote}/${branch}`, branch, ...(advertisedHead.oid ? { commit: advertisedHead.oid } : {}) };
+  // makes it the only authoritative answer available without a second round trip. Do not return
+  // the earlier `ls-remote` OID after `git fetch` ran: the remote branch may have advanced or been
+  // rewritten between advertisement and fetch, so callers must resolve the fetched tracking ref.
+  return { ref: `${remote}/${branch}`, branch };
   };
   if (!coalesceKey) return runFetch();
   const pending = runFetch();
@@ -1953,11 +1955,11 @@ export async function createWorktree(repoPath: string, sessionId: string, option
     await removeExternalDirectory(context, repoPath, path, options);
   }
   const branchRef = `refs/heads/${branch}`;
-  const [base, existingBranchRef] = await Promise.all([
-    staleHeadRemoteBase(repoPath, options),
-    command(context, repoPath, ["for-each-ref", "--format=%(refname)", branchRef]),
-  ]);
+  const base = await staleHeadRemoteBase(repoPath, options);
   const target = base?.kind === "remote" ? base.commit : "HEAD";
+  // Check branch existence AFTER the remote check completes so a session branch restored while
+  // waiting on a slow remote is never overwritten by `git worktree add -B` (#4209).
+  const existingBranchRef = await command(context, repoPath, ["for-each-ref", "--format=%(refname)", branchRef]);
   // `-B` moves an existing branch. That loses nothing only when the branch's commits are all in what
   // it moves to. Otherwise this session's earlier commits are on it, reachable after a reset only
   // through the reflog, so the worktree goes on that branch as it stands (#4209).

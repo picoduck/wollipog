@@ -432,14 +432,18 @@ class NativeProviderAuthRecovery implements ProviderAuthRecoveryController {
   private readonly kill: typeof killTree;
   private readonly customSpawn: boolean;
   private readonly loginAccounts = new Map<string, { accountId: string; attempt: symbol }>();
-  /** In-flight auth revalidations coalesced by scope + command so concurrent launches/relaunch
-   * campaigns share one provider CLI status check instead of spawning N duplicate processes. */
+  /** In-flight auth revalidations coalesced by scope + generation + fingerprint so concurrent
+   * launches/relaunch campaigns share one provider CLI status check instead of spawning N duplicates. */
   private readonly inFlightRevalidations = new Map<string, {
+    scopeId: string;
     promise: Promise<ProviderAuthObservation>;
     proofs: Promise<boolean>[];
   }>();
-  /** Short-TTL positive auth cache keyed by scope, binary stat, and credential-file stats so
-   * consecutive launches within 30s skip spawning `claude auth status` / `codex login status`. */
+  /** Monotonic per-scope generation counter fencing in-flight probes against invalidation or
+   * newer non-authenticated observations. */
+  private readonly scopeGeneration = new Map<string, number>();
+  /** Short-TTL positive auth cache keyed by scope, binary stat, credential-env digest, and
+   * credential-file stats so consecutive launches within 30s skip spawning status probes. */
   private readonly positiveAuthCache = new Map<string, {
     fingerprint: string;
     observation: ProviderAuthObservation;
@@ -462,10 +466,20 @@ class NativeProviderAuthRecovery implements ProviderAuthRecoveryController {
     this.customSpawn = deps.spawn !== undefined;
   }
 
-  /** Drop any cached positive auth result for a credential scope (called on sign-in, auth failure,
-   * or explicit recovery). */
-  invalidateScope(scopeId: string): void {
+  private bumpScopeGeneration(scopeId: string): number {
+    const next = (this.scopeGeneration.get(scopeId) ?? 0) + 1;
+    this.scopeGeneration.set(scopeId, next);
     this.positiveAuthCache.delete(scopeId);
+    for (const [key, entry] of this.inFlightRevalidations) {
+      if (entry.scopeId === scopeId) this.inFlightRevalidations.delete(key);
+    }
+    return next;
+  }
+
+  /** Drop any cached positive auth result and fence in-flight probes for a credential scope
+   * (called on sign-in, auth failure, or explicit recovery). */
+  invalidateScope(scopeId: string): void {
+    this.bumpScopeGeneration(scopeId);
   }
 
   private fileStatFingerprint(path: string): string {
@@ -477,7 +491,15 @@ class NativeProviderAuthRecovery implements ProviderAuthRecoveryController {
     }
   }
 
-  private authCacheFingerprint(scope: ProviderCredentialScope, meta: SessionMeta): string {
+  private authCacheFingerprint(scope: ProviderCredentialScope, meta: SessionMeta): string | null {
+    let argsJson: string;
+    try {
+      argsJson = JSON.stringify(providerArgs(meta, []));
+    } catch {
+      // Unsupported launcher arguments must stay on the protected status-probe path, which
+      // resolves cleanly to `{ status: "unknown" }` without executing a status command.
+      return null;
+    }
     const leaseEnv = providerHomeLeaseEnv(meta, this.runnerEnvironment);
     const home = meta.env.HOME ?? this.runnerEnvironment.HOME ?? homedir();
     const credPaths = scope.provider === "claude"
@@ -490,12 +512,21 @@ class NativeProviderAuthRecovery implements ProviderAuthRecoveryController {
           join(leaseEnv.CODEX_HOME ?? join(home, ".codex"), "auth.json"),
           join(leaseEnv.CODEX_HOME ?? join(home, ".codex"), "config.toml"),
         ];
+    const credEnvNames = scope.provider === "claude" ? CLAUDE_CREDENTIAL_ENV : CODEX_CREDENTIAL_ENV;
+    // Bind both cache and coalescing keys to a digest of the actual configured credential values
+    // (never storing raw secret values) so rotating a key under the same variable name misses
+    // immediately and cannot reuse a prior identity observation.
+    const credEnvDigest = digest(
+      credEnvNames.map((name) => [name, meta.env[name] ?? null]),
+      this.digestKey,
+    );
     return [
       meta.context.kind,
       meta.context.kind === "wsl" ? meta.context.distro : "",
       meta.command,
       meta.context.kind === "native" ? this.fileStatFingerprint(meta.command) : "",
-      JSON.stringify(providerArgs(meta, [])),
+      argsJson,
+      credEnvDigest,
       ...credPaths.map((p) => this.fileStatFingerprint(p)),
     ].join("\u0000");
   }
@@ -607,15 +638,17 @@ class NativeProviderAuthRecovery implements ProviderAuthRecoveryController {
     const scope = this.describe(meta);
     if (!scope) return { status: "unknown" };
     const useRealCache = !this.injectedRun && !this.customSpawn;
-    const fingerprint = useRealCache ? this.authCacheFingerprint(scope, meta) : "";
-    if (useRealCache && !options.fresh) {
+    const fingerprint = useRealCache ? this.authCacheFingerprint(scope, meta) : null;
+    const cacheable = useRealCache && fingerprint !== null;
+    const startedGeneration = this.scopeGeneration.get(scope.id) ?? 0;
+    if (cacheable && !options.fresh) {
       const cached = this.positiveAuthCache.get(scope.id);
       if (cached && cached.fingerprint === fingerprint && Date.now() < cached.expiresAt) {
         return cached.observation;
       }
     }
-    const flightKey = useRealCache ? `${scope.id}\u0000${fingerprint}` : "";
-    if (useRealCache && !options.fresh) {
+    const flightKey = cacheable ? `${scope.id}\u0000${startedGeneration}\u0000${fingerprint}` : "";
+    if (cacheable && !options.fresh) {
       const existing = this.inFlightRevalidations.get(flightKey);
       if (existing) {
         for (const proof of existing.proofs) observer?.onProcess(proof);
@@ -652,25 +685,27 @@ class NativeProviderAuthRecovery implements ProviderAuthRecoveryController {
         return { status: "unknown" };
       }
     })();
-    if (useRealCache && !options.fresh) {
-      this.inFlightRevalidations.set(flightKey, { promise: run, proofs });
+    if (cacheable && !options.fresh) {
+      this.inFlightRevalidations.set(flightKey, { scopeId: scope.id, promise: run, proofs });
     }
     try {
       const observation = await run;
-      if (useRealCache) {
+      if (cacheable) {
         if (observation.status === "authenticated") {
-          this.positiveAuthCache.set(scope.id, {
-            fingerprint,
-            observation,
-            expiresAt: Date.now() + 30_000,
-          });
+          if ((this.scopeGeneration.get(scope.id) ?? 0) === startedGeneration) {
+            this.positiveAuthCache.set(scope.id, {
+              fingerprint: fingerprint!,
+              observation,
+              expiresAt: Date.now() + 30_000,
+            });
+          }
         } else {
-          this.positiveAuthCache.delete(scope.id);
+          this.bumpScopeGeneration(scope.id);
         }
       }
       return observation;
     } finally {
-      if (useRealCache && !options.fresh && this.inFlightRevalidations.get(flightKey)?.promise === run) {
+      if (cacheable && !options.fresh && this.inFlightRevalidations.get(flightKey)?.promise === run) {
         this.inFlightRevalidations.delete(flightKey);
       }
     }
@@ -679,7 +714,7 @@ class NativeProviderAuthRecovery implements ProviderAuthRecoveryController {
   async inspect(meta: SessionMeta, observer?: ProviderProcessObserver): Promise<ProviderAuthIdentityInspection> {
     const scope = this.describe(meta);
     if (scope?.provider !== "claude") {
-      return { observation: await this.revalidate(meta, observer), emailSupported: false, email: null };
+      return { observation: await this.revalidate(meta, observer, { fresh: true }), emailSupported: false, email: null };
     }
     let stdout: string;
     try {

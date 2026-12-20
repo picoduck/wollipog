@@ -232,15 +232,21 @@ test("interactive hydrateHistory runs ahead of queued background search hydratio
     const svc = new SessionsService(db, hub, noopLogger());
 
     const order: string[] = [];
+    let markFirstStarted!: () => void;
+    const firstStarted = new Promise<void>((r) => { markFirstStarted = r; });
     let releaseFirst!: () => void;
     const firstGate = new Promise<void>((r) => { releaseFirst = r; });
     (svc as unknown as { fetchIndexedHistoryChain: (id: string) => Promise<void> }).fetchIndexedHistoryChain =
       async (id: string) => {
         order.push(id);
-        if (id === "s_bg1") await firstGate;
+        if (id === "s_bg1") {
+          markFirstStarted();
+          await firstGate;
+        }
       };
 
     const p1 = svc.hydrateHistory("s_bg1", { priority: "background" });
+    await firstStarted;
     const p2 = svc.hydrateHistory("s_bg2", { priority: "background" });
     const p3 = svc.hydrateHistory("s_bg3", { priority: "background" });
     const pInteractive = svc.hydrateHistory("s_interactive", { priority: "interactive" });
@@ -304,6 +310,67 @@ test("projectView SQL aggregation returns exact location and project session cou
     assert.equal(v2.totalSessionCount, 1);
     assert.equal(v2.unarchivedSessionCount, 0);
     assert.equal(v2.activeSessionCount, 0);
+  } finally {
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("failRunnerSessions atomically aborts open policy hook approvals and tolerates minimal hubs", () => {
+  const dir = mkdtempSync(join(tmpdir(), "wollipog-cp-disconnect-"));
+  const db = ControlPlaneDb.open(join(dir, "cp.sqlite"));
+  try {
+    const now = Date.now();
+    const runnerId = "r_disconnect";
+    db.registerRunner({
+      runnerId,
+      hostname: "disconnect-host",
+      os: "linux",
+      version: "0.40.0",
+      agents: [],
+      workspaces: [{ id: "ws_1", name: "repo", path: "/tmp/repo" }],
+    }, now, 200);
+    db.createSession({
+      id: "s_hook",
+      runnerId,
+      workspaceId: "ws_1",
+      workspacePath: "/tmp/repo",
+      agentId: "claude-code",
+      driver: "claude-code",
+      title: "Pending Policy Hook",
+      config: {},
+      useWorktree: false,
+      now,
+    });
+    const begun = db.beginPolicyHookApproval({
+      sessionId: "s_hook",
+      requestId: "req_hook_1",
+      requestFingerprint: "fp_1",
+      governancePolicyId: "pol_1",
+      approval: {
+        requestId: "req_hook_1",
+        kind: "policy_hook",
+        title: "Approve tool",
+        options: [],
+      },
+      now,
+    });
+    assert.equal(begun.kind, "created");
+
+    const notifiedSessions: string[] = [];
+    const minimalHub = {
+      isRunnerOnline: () => false,
+      sessionEvent: () => {},
+      sessionChangedById: (id: string) => { notifiedSessions.push(id); },
+      sessionChanged: () => {},
+    } as unknown as Hub;
+    const svc = new SessionsService(db, minimalHub, noopLogger());
+
+    svc.failRunnerSessions(runnerId);
+
+    assert.equal(db.getSession("s_hook")?.status, "stopped");
+    assert.equal(db.getPolicyHookApproval("s_hook", "req_hook_1")?.status, "denied");
+    assert.deepEqual(notifiedSessions, ["s_hook"]);
   } finally {
     db.close();
     rmSync(dir, { recursive: true, force: true });

@@ -6827,10 +6827,7 @@ export class SessionManager {
    * catches exactly that, so a divergence is left unrecorded and keeps failing at launch. The guard
    * is the first line, so the pass costs nothing once a row has converged and nothing at all for
    * rows whose complete identity has converged. */
-  private async recordLegacyWorktreeIdentity(
-    meta: SessionMeta,
-    proven?: { path: string; branch: string },
-  ): Promise<SessionMeta | null> {
+  private async recordLegacyWorktreeIdentity(meta: SessionMeta): Promise<SessionMeta | null> {
     if (!meta.worktreePath) return null;
     const path = meta.worktreePath;
     const recordedWorktree = meta.worktrees?.find((worktree) =>
@@ -6838,20 +6835,16 @@ export class SessionManager {
     if (meta.worktreeBranch !== undefined && recordedWorktree?.path === path &&
         recordedWorktree.branch === meta.worktreeBranch) return null;
     let actual: string;
-    if (proven && sameWorktreePath(meta.context, proven.path, path)) {
-      actual = proven.branch;
-    } else {
-      try {
-        actual = (await this.proveRegisteredWorktree(meta.repoPath, path, {
-          context: meta.context,
-          dataDir: this.dataDir,
-          ownerHash: this.runnerOwnerHash,
-        })).branch;
-      } catch {
-        // Unreachable distro, unmounted volume, pruned worktree: the row simply does not converge
-        // this pass. Leaving the field absent keeps the derivation answering for it.
-        return null;
-      }
+    try {
+      actual = (await this.proveRegisteredWorktree(meta.repoPath, path, {
+        context: meta.context,
+        dataDir: this.dataDir,
+        ownerHash: this.runnerOwnerHash,
+      })).branch;
+    } catch {
+      // Unreachable distro, unmounted volume, pruned worktree: the row simply does not converge
+      // this pass. Leaving the field absent keeps the derivation answering for it.
+      return null;
     }
     if (actual !== this.expectedWorktreeBranch(meta, path, meta.worktreeBranch)) {
       this.log(`session ${boundedSessionIdForLog(meta.sessionId)} worktree is not on the branch its layout implies; leaving its identity underived`);
@@ -7486,7 +7479,7 @@ export class SessionManager {
     const processes: Promise<boolean>[] = [];
     try {
       if (this.shuttingDown) return "unknown";
-      const observation = await controller.revalidate(meta, { onProcess: (proof) => processes.push(proof) });
+      const observation = await controller.revalidate(meta, { onProcess: (proof) => processes.push(proof) }, { fresh: true });
       observed?.(observation);
       return observation.status;
     } finally {
@@ -7730,7 +7723,7 @@ export class SessionManager {
   }
 
   republishSessionIds(): string[] {
-    return this.store.listSessionIds();
+    return this.store.listSessions().map((s) => s.sessionId);
   }
 
   republishSessionSnapshot(id: string) {
@@ -9974,10 +9967,9 @@ export class SessionManager {
       return false;
     }
     if (worktreeIdentity?.source === "legacy") {
-      const provenWorktree = worktree ? { path: worktree.path, branch: worktree.branch } : undefined;
       await this.runWorktreeOperation(spec.sessionId, async () => {
         const latest = this.store.readMeta(spec.sessionId);
-        const verified = latest ? await this.recordLegacyWorktreeIdentity(latest, provenWorktree) : null;
+        const verified = latest ? await this.recordLegacyWorktreeIdentity(latest) : null;
         if (verified && worktreeIdentity?.setupConfig) {
           const recorded = this.attributedWorktreeForPath(verified, worktreeIdentity.path);
           if (recorded) {
@@ -10037,9 +10029,7 @@ export class SessionManager {
       return false;
     }
 
-    const ok = await this.launch(meta, priorResumeId ?? undefined, launchGeneration, undefined, {
-      ...(worktree ? { verifiedWorktree: { path: worktree.path, branch: worktree.branch } } : {}),
-    });
+    const ok = await this.launch(meta, priorResumeId ?? undefined, launchGeneration);
     if (!ok) {
       // launch() can lose generation ownership while awaiting launch preparation. A replacement
       // may deliberately reuse the same durable row, admission claim, and worktree, so the stale
@@ -11231,15 +11221,8 @@ export class SessionManager {
     meta: SessionMeta,
     worktree: WorktreeHandle,
     launchGeneration: number,
-    verifiedInGeneration?: { path: string; branch: string },
   ): Promise<boolean> {
-    const alreadyVerified = verifiedInGeneration !== undefined &&
-      sameWorktreePath(meta.context, verifiedInGeneration.path, worktree.path) &&
-      verifiedInGeneration.branch === worktree.branch &&
-      this.worktreeBranchMismatch(meta, worktree.path, meta.worktreeBranch, verifiedInGeneration.branch) === null;
-    const detail = alreadyVerified
-      ? null
-      : await this.persistedWorktreeFailure(meta, worktree.path, meta.worktreeBranch);
+    const detail = await this.persistedWorktreeFailure(meta, worktree.path, meta.worktreeBranch);
     if (!detail) {
       // Every provider launch/resume crosses here, including old sessions after a runner restart.
       // Registration alone must not upgrade an arbitrary legacy selection: only the automatic
@@ -11349,7 +11332,7 @@ export class SessionManager {
     /** The relaunch after a worktree switch (#4902). Its conversation and history are intact, so a
      * failure leaves the session idle with the error, where the next message or Restart retries,
      * rather than Failed. Setup failures keep their own Retry Setup state either way. */
-    options: { worktreeRebind?: boolean; verifiedWorktree?: { path: string; branch: string } } = {},
+    options: { worktreeRebind?: boolean } = {},
   ): Promise<boolean> {
     const { sessionId } = storedMeta;
     const waitGeneration = this.providerHomeWaitLaunches.get(sessionId);
@@ -11357,7 +11340,6 @@ export class SessionManager {
       ? this.providerHomeWaiter(storedMeta, launchGeneration)
       : undefined;
     try {
-      let verifiedWorktree = options.verifiedWorktree;
       while (this.launchIsCurrent(sessionId, launchGeneration)) {
         // Each attempt needs its own copy and HOME scope. Setup environment, command discovery
         // and isolation all depend on the captured worktree and cannot follow a change of cwd.
@@ -11366,8 +11348,7 @@ export class SessionManager {
         const preparationHome = this.launchPreparationProviderHome();
         try {
           const result = await this.launchPrepared(meta, resumeId, launchGeneration, approvedAuthentication,
-            preparationHome, providerHomeWait, options.worktreeRebind === true, verifiedWorktree);
-          verifiedWorktree = undefined;
+            preparationHome, providerHomeWait, options.worktreeRebind === true);
           if (result !== "worktree_changed") return result;
           // An account transfer may have retired an unused Codex thread during preparation.
           // Do not resurrect it on retry. A folder-specific ACP handoff is recomputed instead.
@@ -11484,7 +11465,6 @@ export class SessionManager {
     preparationHome: LaunchProviderHomeScope,
     providerHomeWait?: ProviderHomeWaiter,
     worktreeRebind = false,
-    verifiedWorktree?: { path: string; branch: string },
   ): Promise<boolean | "worktree_changed"> {
     const launchStarted = Date.now();
     const sessionId = meta.sessionId;
@@ -11552,7 +11532,7 @@ export class SessionManager {
       // operator cleanup, a `git worktree move`) reached the provider spawn boundary as a missing
       // working directory.
       if (worktree &&
-          !(await this.verifySelectedWorktreeBeforeLaunch(meta, worktree, launchGeneration, verifiedWorktree))) return false;
+          !(await this.verifySelectedWorktreeBeforeLaunch(meta, worktree, launchGeneration))) return false;
       if (worktree) {
         const attributed = this.attributedWorktreeForPath(meta, worktree.path);
         if (attributed) {
@@ -15090,8 +15070,9 @@ export class SessionManager {
    * preserve in-memory work across a transport-only reconnect. */
   reportQueues(): void {
     const reported = new Set<string>();
-    for (const sessionId of this.store.listSessionIds()) {
-      if (reported.has(sessionId)) continue;
+    for (const stored of this.store.listSessions()) {
+      const sessionId = stored.sessionId;
+      if (reported.has(sessionId) || this.store.isDeleted(sessionId)) continue;
       reported.add(sessionId);
       // emitQueue reads the live entry when present (including an empty active queue); otherwise
       // it emits the explicit empty inactive projection needed to clear stale reconnect state.
@@ -16803,7 +16784,7 @@ export class SessionManager {
       }
       inspected = controller.inspect
         ? await controller.inspect(probe, preparationHome)
-        : { observation: await controller.revalidate(probe, preparationHome), emailSupported: false, email: null };
+        : { observation: await controller.revalidate(probe, preparationHome, { fresh: true }), emailSupported: false, email: null };
     } finally {
       await preparationHome.settle();
     }
@@ -16939,7 +16920,7 @@ export class SessionManager {
           observation = await controller.revalidate(probe, { onProcess: (proof) => {
             probeProcesses.push(proof);
             preparationHome.onProcess(proof);
-          } });
+          } }, { fresh: true });
         } finally {
           await this.settleProviderProcessReference(probeHome, probeProcesses);
         }
@@ -27228,7 +27209,7 @@ export class SessionManager {
               if (!isCurrent() || this.providerAuthRecovery!.describe(owner)?.id !== scopeId) {
                 return { status: "unknown" };
               }
-              return await this.providerAuthRecovery!.revalidate(owner, preparationHome);
+              return await this.providerAuthRecovery!.revalidate(owner, preparationHome, { fresh: true });
             } finally {
               await preparationHome.settle();
             }
@@ -27509,7 +27490,7 @@ export class SessionManager {
             return;
           }
         }
-        observation = await controller.revalidate(meta, preparationHome);
+        observation = await controller.revalidate(meta, preparationHome, { fresh: true });
       } finally {
         await preparationHome.settle();
       }
@@ -27650,7 +27631,7 @@ export class SessionManager {
       }
       preparedScopeId = scope.id;
       this.providerAuthOperations.add(scope.id);
-      const observation = await controller.revalidate(meta, home);
+      const observation = await controller.revalidate(meta, home, { fresh: true });
       if (!current()) return;
       if (observation.status !== "authenticated") {
         this.emitProviderAuthenticationCard(stored, block, "The selected installation could not prove authentication. No baseline was changed.");
