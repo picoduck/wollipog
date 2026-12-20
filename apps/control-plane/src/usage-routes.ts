@@ -234,9 +234,10 @@ export function registerUsageRoutes(
     const CLAUDE_PROBE_BUDGETS = 2;
     const ANTIGRAVITY_PROBE_BUDGETS = 2;
     const now = Date.now();
-    const visibleSources = targeted || staleOnly
-      ? db.subscriptionUsageForPrincipal(principal, now, SUBSCRIPTION_USAGE_STALE_AFTER_MS).sources
-      : [];
+    const visibleResponse = targeted || staleOnly
+      ? db.subscriptionUsageForPrincipal(principal, now, SUBSCRIPTION_USAGE_STALE_AFTER_MS)
+      : null;
+    const visibleSources = visibleResponse?.sources ?? [];
     let targetBudgets = 1;
     if (targeted) {
       const target = targetedAccount
@@ -247,7 +248,7 @@ export function registerUsageRoutes(
       if (!target) return reply.code(404).send({ error: "subscription account source not found" });
       if (staleOnly && !subscriptionUsageSourceNeedsRefresh(target, now, SUBSCRIPTION_USAGE_AUTO_REFRESH_MAX_AGE_MS, { targeted: true })) {
         return {
-          ...db.subscriptionUsageForPrincipal(principal, Date.now(), SUBSCRIPTION_USAGE_STALE_AFTER_MS),
+          ...visibleResponse!,
           refresh: { attempted: 0, failed: 0 },
         };
       }
@@ -291,13 +292,22 @@ export function registerUsageRoutes(
       const run = (async () => {
         if (staleOnly && !targeted && !supportsAuto) {
           // Mixed-version compatibility: older runners predate `staleOnly`, so probe only the
-          // stale/reset-elapsed sources sequentially using the existing targeted coordinates.
+          // stale/reset-elapsed sources using existing targeted coordinates, running distinct
+          // provider-account / source targets concurrently while deduplicating identical targets.
           const staleSources = staleSourcesByRunner.get(runner.runnerId) ?? [];
-          let anyFailed = false;
+          const seenTargets = new Set<string>();
+          const targets: typeof staleSources = [];
           for (const source of staleSources) {
             const useAccount = Boolean(source.providerAccountId);
             const useSource = !useAccount && runnerSupportsProtocol(runner.protocolVersion, "antigravitySubscriptionUsage");
             if (!useAccount && !useSource) continue;
+            const key = useAccount ? `account:${source.providerAccountId}` : `source:${source.sourceId}`;
+            if (seenTargets.has(key)) continue;
+            seenTargets.add(key);
+            targets.push(source);
+          }
+          const targetResults = await Promise.allSettled(targets.map(async (source) => {
+            const useAccount = Boolean(source.providerAccountId);
             const requestId = randomUUID();
             const result = await hub.requestFromRunner(
               runner.runnerId,
@@ -309,9 +319,13 @@ export function registerUsageRoutes(
               },
               subscriptionUsageRefreshTimeoutMs(budgetForSources([source])),
             );
-            if (result.type !== "subscription_usage_refresh_result" || !result.ok) anyFailed = true;
+            if (result.type !== "subscription_usage_refresh_result" || !result.ok) {
+              throw new Error("runner could not refresh subscription usage");
+            }
+          }));
+          if (targetResults.some((result) => result.status === "rejected")) {
+            throw new Error("runner could not refresh subscription usage");
           }
-          if (anyFailed) throw new Error("runner could not refresh subscription usage");
           return;
         }
         // The runner reads its sources one after another: each gets its probe budgets.

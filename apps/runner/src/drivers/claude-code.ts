@@ -62,6 +62,7 @@ import type {
   DriverBackgroundWorkEndResult,
   DriverCallbacks,
   DriverCommandInput,
+  DriverLiveSubscriptionUsage,
   DriverOptions,
   DriverSteerInput,
   DriverSteerResult,
@@ -777,6 +778,45 @@ export class ClaudeCodeDriver implements Driver {
   /** A retiring process takes no further prompt: the next one waits for it, then spawns (#3542). */
   providerProcessLive(): boolean {
     return !this.disposed && this.child != null && this.retiringPersistentTransport == null;
+  }
+
+  /** Read-only `get_usage` control query over an idle persistent Claude process. Returns null
+   * whenever the process is busy, retiring, non-persistent, or declines so callers fall back
+   * cleanly to a standalone locked-down probe without affecting the live session. */
+  async readSubscriptionUsage(timeoutMs: number): Promise<DriverLiveSubscriptionUsage | null> {
+    const child = this.child;
+    if (
+      this.disposed ||
+      !this.persistentTransport ||
+      !child ||
+      this.retiringPersistentTransport != null ||
+      this.activePersistentTurn != null ||
+      child.killed ||
+      child.exitCode !== null
+    ) {
+      return null;
+    }
+    try {
+      const requestId = `wollipog-live-usage-${randomUUID()}`;
+      const response = await this.sendControlRequest(
+        child,
+        requestId,
+        { subtype: "get_usage", skip_behaviors: true },
+        Math.max(250, timeoutMs),
+      );
+      if (
+        this.disposed ||
+        this.child !== child ||
+        response?.type !== "control_response" ||
+        response.response?.request_id !== requestId ||
+        response.response?.subtype !== "success"
+      ) {
+        return null;
+      }
+      return { provider: "claude", reply: response.response.response ?? {} };
+    } catch {
+      return null;
+    }
   }
 
   agentTurnId(): string | null {

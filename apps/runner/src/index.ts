@@ -844,6 +844,7 @@ function resolveAdoptionLaunch(driver: AgentDriverKind, context: AgentContext) {
 }
 
 let authorizeSubscriptionUsageProbe: SubscriptionUsageManagerOptions["authorizeProbe"];
+let readLiveSubscriptionUsage: SubscriptionUsageManagerOptions["readLiveUsage"];
 
 const subscriptionUsage = new SubscriptionUsageManager({
   runnerId: config.runnerId,
@@ -891,6 +892,8 @@ const subscriptionUsage = new SubscriptionUsageManager({
     }
     return authorizeSubscriptionUsageProbe(agent, env, sourceId);
   },
+  readLiveUsage: (source, timeoutMs) =>
+    readLiveSubscriptionUsage ? readLiveSubscriptionUsage(source, timeoutMs) : Promise.resolve(null),
   resolveSubscriptionIdentity: readSubscriptionIdentity,
   claudeRefreshEnabled: () => runnerSupportsProtocol(controlPlaneProtocolVersion, "claudeSubscriptionUsageRefresh"),
   antigravityEnabled: () => runnerSupportsProtocol(controlPlaneProtocolVersion, "antigravitySubscriptionUsage"),
@@ -1658,6 +1661,8 @@ const providerHomeLeaseCommands: ProviderHomeLeaseCommandDeps = {
 };
 authorizeSubscriptionUsageProbe = (agent, env, sourceId) =>
   sessions.prepareSubscriptionUsageProbe(agent, env, sourceId);
+readLiveSubscriptionUsage = (source, timeoutMs) =>
+  sessions.readLiveSubscriptionUsage(source.agent, source.provider, source.providerAccountId, source.env, timeoutMs);
 const sessionStarts = new SessionStartFence();
 const pendingShellOpenCancellations = new PendingShellOpenCancellations();
 

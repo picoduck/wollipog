@@ -180,6 +180,7 @@ import type {
   DriverBackgroundTerminalJob,
   DriverBackgroundWorkUpdate,
   DriverCallbacks,
+  DriverLiveSubscriptionUsage,
   DriverOptions,
   DriverSteerResult,
   DriverSubscriptionUsageUpdate,
@@ -7456,6 +7457,109 @@ export class SessionManager {
       settled = true;
       await this.settleProviderProcessReference(reference, proofs);
     } };
+  }
+
+  /** Answer a read-only subscription usage probe over an already-running eligible provider
+   * driver matching the exact agent executable, context, account binding, and effective provider
+   * HOME. Returns null when no eligible live driver is available or the driver declines. */
+  async readLiveSubscriptionUsage(
+    agent: AgentDefinition,
+    provider: "codex" | "claude",
+    providerAccountId: string | undefined,
+    env: Record<string, string>,
+    timeoutMs: number,
+  ): Promise<DriverLiveSubscriptionUsage | null> {
+    if (this.shuttingDown) return null;
+    const context = agent.context ?? { kind: "native" as const };
+    const expectedContextKey = context.kind === "wsl" ? `wsl:${context.distro}` : "native";
+    const expectedDriver = agent.driver ?? "acp";
+    const expectedArgs = JSON.stringify(agent.args ?? []);
+    const expectedProfileId = providerAccountId
+      ? this.providerAccounts().find((candidate) => candidate.id === providerAccountId)?.profile?.id
+      : undefined;
+    const authEnvKeys = provider === "claude"
+      ? ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL"] as const
+      : ["OPENAI_API_KEY", "OPENAI_BASE_URL"] as const;
+    const expectedHome = context.kind === "native"
+      ? (() => {
+          try {
+            return providerHomeLeaseTarget({
+              driver: expectedDriver,
+              command: agent.command,
+              context,
+              env: providerHomeLeaseEnv({ context, env }, this.runnerEnvironment),
+            });
+          } catch {
+            return undefined;
+          }
+        })()
+      : null;
+    if (context.kind === "native" && expectedHome === undefined) return null;
+    const candidates: ActiveSession[] = [];
+    for (const active of this.active.values()) {
+      if (
+        !active.providerReady ||
+        active.providerLaunchPending ||
+        active.status === "stopped" ||
+        active.status === "failed" ||
+        this.loggingOut.has(active.sessionId) ||
+        !active.client.readSubscriptionUsage ||
+        active.client.providerProcessLive?.() === false
+      ) {
+        continue;
+      }
+      const activeContextKey = active.context.kind === "wsl" ? `wsl:${active.context.distro}` : "native";
+      if (activeContextKey !== expectedContextKey) continue;
+      const meta = this.store.readMeta(active.sessionId);
+      if (
+        !meta ||
+        meta.review ||
+        meta.agentId !== agent.id ||
+        (meta.driver ?? "acp") !== expectedDriver ||
+        meta.command !== agent.command ||
+        JSON.stringify(meta.args ?? []) !== expectedArgs ||
+        (meta.providerAccountId ?? undefined) !== (providerAccountId ?? undefined) ||
+        (expectedProfileId !== undefined && meta.providerProfileId !== expectedProfileId)
+      ) {
+        continue;
+      }
+      if (authEnvKeys.some((key) => (active.launchEnv[key] ?? undefined) !== (env[key] ?? undefined))) {
+        continue;
+      }
+      if (context.kind === "native") {
+        let activeHome: ReturnType<typeof providerHomeLeaseTarget> | undefined;
+        try {
+          activeHome = providerHomeLeaseTarget({
+            driver: expectedDriver,
+            command: meta.command,
+            context: active.context,
+            env: providerHomeLeaseEnv({ context: active.context, env: active.launchEnv }, this.runnerEnvironment),
+          });
+        } catch {
+          continue;
+        }
+        if (expectedHome?.home !== activeHome?.home || expectedHome?.provider !== activeHome?.provider) {
+          continue;
+        }
+      } else {
+        if (
+          (active.launchEnv.HOME ?? undefined) !== (env.HOME ?? undefined) ||
+          (active.launchEnv.CODEX_HOME ?? undefined) !== (env.CODEX_HOME ?? undefined) ||
+          (active.launchEnv.CLAUDE_CONFIG_DIR ?? undefined) !== (env.CLAUDE_CONFIG_DIR ?? undefined)
+        ) {
+          continue;
+        }
+      }
+      candidates.push(active);
+    }
+    // Prefer idle sessions first so Claude persistent drivers are reached without waiting on turns.
+    candidates.sort((left, right) => Number(left.running) - Number(right.running));
+    for (const candidate of candidates) {
+      if (provider === "claude" && candidate.running) continue;
+      const result = await candidate.client.readSubscriptionUsage!(timeoutMs).catch(() => null);
+      if (result && result.provider === provider) return result;
+    }
+    return null;
   }
 
   async prepareSubscriptionUsageProbe(

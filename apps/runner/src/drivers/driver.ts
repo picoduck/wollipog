@@ -163,6 +163,22 @@ export interface DriverSubscriptionUsageUpdate {
   payload?: unknown;
 }
 
+/** Read-only subscription usage reading answered directly over an already-running session
+ * driver's live transport, avoiding a redundant cold subprocess spawn when eligible. */
+export type DriverLiveSubscriptionUsage =
+  | {
+      provider: "codex";
+      state: "available" | "unavailable" | "unauthenticated" | "not_applicable";
+      detail?: string;
+      plan?: string;
+      accountLabel?: string;
+      rateLimits?: unknown;
+    }
+  | {
+      provider: "claude";
+      reply: unknown;
+    };
+
 export interface DriverCallbacks {
   /** Negotiated control-plane capability; absence retains legacy request replacement. */
   supportsWorkerAttention?: () => boolean;
@@ -395,6 +411,11 @@ export interface Driver {
    * False means the next turn launches a process from this instance's stored launch settings, such
    * as its isolation bind list. Drivers that cannot tell omit it, and callers treat that as live. */
   providerProcessLive?(): boolean;
+
+  /** Optional read-only subscription usage query over an already-running provider transport.
+   * Returns null when the transport is unavailable, busy, or declines; callers fall back to a
+   * dedicated probe without affecting the live session. */
+  readSubscriptionUsage?(timeoutMs: number): Promise<DriverLiveSubscriptionUsage | null>;
 
   /** Answer a pending permission/approval request surfaced via onEvent. Returns true iff a
    * live ask was answered (the response reached the agent); false = nothing was waiting

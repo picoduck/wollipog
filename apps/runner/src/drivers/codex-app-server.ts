@@ -45,6 +45,7 @@ import type {
   Driver,
   DriverCallbacks,
   DriverCommandInput,
+  DriverLiveSubscriptionUsage,
   DriverOptions,
   DriverSteerInput,
   DriverSteerResult,
@@ -1988,6 +1989,68 @@ export class CodexAppServerDriver implements Driver {
     this.attentionOwners.delete(requestId);
     pending.resolve(pending.response(answers, action ?? (Object.keys(answers).length > 0 ? "submit" : "dismiss")));
     return true;
+  }
+
+  /** Read-only subscription rate-limit query over the already-running app-server peer.
+   * Never disrupts the live session: any error or unavailable peer returns null so callers fall
+   * back cleanly to a standalone probe. */
+  async readSubscriptionUsage(timeoutMs: number): Promise<DriverLiveSubscriptionUsage | null> {
+    const peer = this.peer;
+    const child = this.child;
+    if (this.disposed || !peer || !child || child.killed || child.exitCode !== null) return null;
+    try {
+      const deadlineAt = Date.now() + Math.max(250, timeoutMs);
+      const account = await peer.requestWithDeadline<Record<string, unknown>>(
+        "account/read",
+        { refreshToken: false },
+        deadlineAt,
+      );
+      if (this.disposed || this.peer !== peer) return null;
+      const accountValue = account && typeof account.account === "object" && account.account !== null && !Array.isArray(account.account)
+        ? account.account as Record<string, unknown>
+        : null;
+      if (!accountValue) {
+        return {
+          provider: "codex",
+          state: "unauthenticated",
+          detail: "Codex is not signed in to a subscription account on this runner.",
+        };
+      }
+      const type = typeof accountValue.type === "string"
+        ? accountValue.type.trim().replace(/[\u0000-\u001f\u007f]+/g, " ").slice(0, 40)
+        : undefined;
+      if (type !== "chatgpt") {
+        return {
+          provider: "codex",
+          state: "not_applicable",
+          detail: type === "apiKey"
+            ? "Codex is using API-key billing; subscription allowances do not apply."
+            : "This Codex authentication mode does not report subscription allowances.",
+        };
+      }
+      const rateLimits = await peer.requestWithDeadline(
+        "account/rateLimits/read",
+        undefined,
+        deadlineAt,
+      );
+      if (this.disposed || this.peer !== peer) return null;
+      const plan = typeof accountValue.planType === "string"
+        ? accountValue.planType.trim().replace(/[\u0000-\u001f\u007f]+/g, " ").slice(0, 80) || undefined
+        : undefined;
+      const rawEmail = typeof accountValue.email === "string" ? accountValue.email.trim() : "";
+      const accountLabel = rawEmail && rawEmail.length <= 160 && !/[\u0000-\u001f\u007f]/u.test(rawEmail)
+        ? rawEmail
+        : undefined;
+      return {
+        provider: "codex",
+        state: "available",
+        ...(plan ? { plan } : {}),
+        ...(accountLabel ? { accountLabel } : {}),
+        rateLimits,
+      };
+    } catch {
+      return null;
+    }
   }
 
   dispose(): void {
