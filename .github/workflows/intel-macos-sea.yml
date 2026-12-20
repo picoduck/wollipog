@@ -7,16 +7,33 @@ on:
       - ".github/workflows/release.yml"
       - "apps/runner/scripts/inject-sea.mjs"
       - "apps/runner/scripts/build-binary.mjs"
+      - "apps/runner/scripts/build-account-config-windows-helper.mjs"
+      - "apps/runner/scripts/runner-artifacts.mjs"
+      - "apps/runner/scripts/windows-authenticode.mjs"
+      - "apps/runner/native/macos-skill-snapshots.c"
+      - "apps/runner/native/provider-home-lease-io.c"
       - "apps/desktop/scripts/build-sidecar.mjs"
+      - "scripts/env-compat.mjs"
+      - "scripts/verify-runner-release-version.sh"
+      - "scripts/verify-control-plane-release-version.sh"
+      - "apps/runner/src/version.ts"
+      - "apps/control-plane/src/release-version.ts"
+      - "apps/desktop/package.json"
+      - "apps/runner/package.json"
+      - "package.json"
       - "pnpm-lock.yaml"
       - ".nvmrc"
 
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}-${{ github.event_name == 'pull_request' && github.event.pull_request.draft && github.event.action != 'ready_for_review' && 'draft' || 'active' }}
+  cancel-in-progress: true
+
 jobs:
   intel-sea:
-    if: github.event.action == 'ready_for_review' || github.event.pull_request.draft == false
+    if: github.event_name != 'pull_request' || github.event.action == 'ready_for_review' || github.event.pull_request.draft == false
     runs-on: macos-15-intel
     timeout-minutes: 15
     steps:

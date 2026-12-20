@@ -10,6 +10,7 @@ const WORKFLOWS = [
   ".github/workflows/ci.yml",
   ".github/workflows/desktop-native.yml",
   ".github/workflows/platform-isolation.yml",
+  ".github/workflows/intel-macos-sea.yml",
 ];
 const RELEASE_WORKFLOW = ".github/workflows/release.yml";
 const WIN32_BASELINES_WORKFLOW = ".github/workflows/settings-rows-win32.yml";
