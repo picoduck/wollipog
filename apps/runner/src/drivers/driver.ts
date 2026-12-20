@@ -173,10 +173,12 @@ export type DriverLiveSubscriptionUsage =
       plan?: string;
       accountLabel?: string;
       rateLimits?: unknown;
+      subscriptionIdentity?: string;
     }
   | {
       provider: "claude";
       reply: unknown;
+      subscriptionIdentity?: string;
     };
 
 export interface DriverCallbacks {
@@ -197,6 +199,9 @@ export interface DriverCallbacks {
   onProviderInitiatedTurn?: (state: "started" | "settled", turnId: string) => void;
   /** Live observation only, without a durable job, stop authority or delivery promise. */
   onProviderActivity?: (running: boolean) => void;
+  /** Persistent Claude transport lifecycle signal so SessionManager can bind live usage queries
+   * strictly to the exact spawned process generation (and clear on process exit/replacement). */
+  onPersistentTransportChanged?: (generation: number | null) => void;
   /** The provider proved that its resumable conversation coordinate exists. Drivers must not
    * emit this for a locally minted id until provider initialization confirms it. */
   onSessionEstablished?: (providerSessionId: string) => void;

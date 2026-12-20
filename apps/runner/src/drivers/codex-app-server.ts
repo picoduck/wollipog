@@ -1999,7 +1999,7 @@ export class CodexAppServerDriver implements Driver {
     const child = this.child;
     if (this.disposed || !peer || !child || child.killed || child.exitCode !== null) return null;
     try {
-      const deadlineAt = Date.now() + Math.max(250, timeoutMs);
+      const deadlineAt = Date.now() + Math.max(1, timeoutMs);
       const account = await peer.requestWithDeadline<Record<string, unknown>>(
         "account/read",
         { refreshToken: false },

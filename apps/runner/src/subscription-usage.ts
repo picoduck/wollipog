@@ -1,7 +1,8 @@
 import { createHash, randomUUID } from "node:crypto";
+import { realpathSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import type {
   AgentContext,
   AgentDefinition,
@@ -34,6 +35,9 @@ import { probeAntigravitySubscriptionUsage } from "./antigravity-subscription-us
 type JsonRecord = Record<string, unknown>;
 
 export const SUBSCRIPTION_USAGE_PROBE_TIMEOUT_MS = 8_000;
+/** Shared live-driver read budget so an unresponsive live peer still leaves ample headroom for
+ * the cold fallback probe inside the control plane's single-source refresh deadline (#5346). */
+export const SUBSCRIPTION_USAGE_LIVE_READ_TIMEOUT_MS = 2_000;
 export const SUBSCRIPTION_USAGE_REFRESH_DEDUPE_MS = 15_000;
 export const SUBSCRIPTION_USAGE_AUTO_BACKOFF_INITIAL_MS = 5 * 60_000;
 export const SUBSCRIPTION_USAGE_AUTO_BACKOFF_MAX_MS = 30 * 60_000;
@@ -889,39 +893,16 @@ export class ClaudeUsageUnsupportedError extends Error {
   }
 }
 
-/** Comparable account-identity anchor from Claude Code's `initialize` control response.
- * Used alongside an already-confirmed canonical `claude auth status` identity (`orgId`) to detect
- * sign-in changes without spawning a separate `claude auth status` subprocess on every refresh. */
-function claudeInitializeAccountAnchor(accountInput: unknown): string | undefined {
-  const account = record(accountInput);
-  if (!account) return undefined;
-  const email = typeof account.email === "string" && account.email.trim()
-    ? account.email.trim().toLocaleLowerCase()
-    : undefined;
-  if (!email) return undefined;
-  const apiProvider = typeof account.apiProvider === "string" ? account.apiProvider : undefined;
-  if (apiProvider !== undefined && apiProvider !== "firstParty") return undefined;
-  const tokenSource = typeof account.tokenSource === "string" ? account.tokenSource : undefined;
-  if (tokenSource === "none" || tokenSource === "ANTHROPIC_API_KEY") return undefined;
-  const organization = typeof account.organization === "string" && account.organization.trim()
-    ? account.organization.trim()
-    : null;
-  return JSON.stringify([email, organization, tokenSource ?? null, apiProvider ?? "firstParty"]);
-}
-
-interface ClaudeCombinedUsageProbeResult {
-  reply: unknown;
-  accountAnchor?: string;
-}
-
-async function probeClaudeSubscriptionUsageInternal(
+/** Asks a locked-down Claude Code for its plan usage with the `get_usage` control request, which it
+ * answers from claude.ai itself. No user message is sent, so no turn can start, and Wollipog never
+ * reads the credentials. Resolves to the reply body; the process is always reaped. */
+export async function probeClaudeSubscriptionUsage(
   agent: AgentDefinition,
   env: Record<string, string>,
   authorization: SubscriptionUsageProbeAuthorization,
   dependencies: Partial<Pick<CodexProbeDeps, "spawn" | "kill" | "onSpawn" | "onFinish">> = {},
   timeoutMs = SUBSCRIPTION_USAGE_PROBE_TIMEOUT_MS,
-  includeInitialize = false,
-): Promise<ClaudeCombinedUsageProbeResult> {
+): Promise<unknown> {
   const kill = dependencies.kill ?? killTree;
   const child = (dependencies.spawn ?? spawnAgent)({
     command: agent.command,
@@ -932,15 +913,13 @@ async function probeClaudeSubscriptionUsageInternal(
     isolation: authorization.isolation,
   });
   dependencies.onSpawn?.(child);
-  const initRequestId = includeInitialize ? `wollipog-init-${randomUUID()}` : undefined;
   const requestId = `wollipog-usage-${randomUUID()}`;
   let timer: NodeJS.Timeout | undefined;
   try {
     child.stderr.resume();
-    return await new Promise<ClaudeCombinedUsageProbeResult>((resolve, reject) => {
+    return await new Promise<unknown>((resolvePromise, reject) => {
       let buffer = "";
       let total = 0;
-      let accountAnchor: string | undefined;
       child.stdout.setEncoding("utf8");
       child.stdout.on("data", (chunk: string) => {
         total += chunk.length;
@@ -959,20 +938,9 @@ async function probeClaudeSubscriptionUsageInternal(
             continue;
           }
           const response = record(message?.response);
-          if (message?.type !== "control_response") continue;
-          if (initRequestId && response?.request_id === initRequestId) {
-            if (response.subtype === "success") {
-              accountAnchor = claudeInitializeAccountAnchor(record(response.response)?.account);
-            }
-            continue;
-          }
-          if (response?.request_id !== requestId) continue;
-          if (response.subtype === "success") {
-            resolve({
-              reply: response.response ?? {},
-              ...(accountAnchor !== undefined ? { accountAnchor } : {}),
-            });
-          } else {
+          if (message?.type !== "control_response" || response?.request_id !== requestId) continue;
+          if (response.subtype === "success") resolvePromise(response.response ?? {});
+          else {
             const error = stringValue(response.error, 300) ?? "get_usage failed";
             reject(/unsupported control request/i.test(error) ? new ClaudeUsageUnsupportedError() : new Error(error));
           }
@@ -984,13 +952,6 @@ async function probeClaudeSubscriptionUsageInternal(
       // which the process's own error event never carries; unheard it would crash the runner.
       child.stdin.on("error", reject);
       timer = setTimeout(() => reject(new Error("claude get_usage timed out")), timeoutMs);
-      if (initRequestId) {
-        child.stdin.write(`${JSON.stringify({
-          type: "control_request",
-          request_id: initRequestId,
-          request: { subtype: "initialize" },
-        })}\n`);
-      }
       child.stdin.write(`${JSON.stringify({
         type: "control_request",
         request_id: requestId,
@@ -1003,20 +964,6 @@ async function probeClaudeSubscriptionUsageInternal(
     kill(child);
     dependencies.onFinish?.(child);
   }
-}
-
-/** Asks a locked-down Claude Code for its plan usage with the `get_usage` control request, which it
- * answers from claude.ai itself. No user message is sent, so no turn can start, and Wollipog never
- * reads the credentials. Resolves to the reply body; the process is always reaped. */
-export async function probeClaudeSubscriptionUsage(
-  agent: AgentDefinition,
-  env: Record<string, string>,
-  authorization: SubscriptionUsageProbeAuthorization,
-  dependencies: Partial<Pick<CodexProbeDeps, "spawn" | "kill" | "onSpawn" | "onFinish">> = {},
-  timeoutMs = SUBSCRIPTION_USAGE_PROBE_TIMEOUT_MS,
-): Promise<unknown> {
-  const result = await probeClaudeSubscriptionUsageInternal(agent, env, authorization, dependencies, timeoutMs, false);
-  return result.reply;
 }
 
 export interface SubscriptionIdentityRequest {
@@ -1108,6 +1055,7 @@ export interface SubscriptionUsageManagerOptions {
       providerAccountId?: string;
       sourceId: string;
       env: Record<string, string>;
+      expectedSubscriptionIdentity?: string;
     },
     timeoutMs: number,
   ) => Promise<DriverLiveSubscriptionUsage | null>;
@@ -1149,10 +1097,15 @@ export class SubscriptionUsageManager {
   /** Per source, the fingerprint of its provider identity. Stamped onto what leaves this manager,
    * never onto stored snapshots, so no merge or replacement path can carry a stale one. */
   private readonly identities = new Map<string, string>();
-  /** Per Claude source, the `initialize.account` anchor observed alongside its confirmed canonical
-   * `claude auth status` identity. Unchanged anchors skip redundant `claude auth status` spawns. */
-  private readonly claudeIdentityAnchors = new Map<string, string>();
   private readonly lastIdentityReadAt = new Map<string, number>();
+  private readonly lastIdentityVerifiedAt = new Map<string, number>();
+  /** Per Antigravity source, the exact managed/pinned target fingerprint that has already returned
+   * a verified zero-turn `/usage` reading so parallel `/credits` never runs on an unverified binary. */
+  private readonly verifiedAntigravityUsageTarget = new Map<string, string>();
+  /** Manager-wide per-canonical-provider-HOME serialization tail so overlapping refresh requests
+   * (e.g. an in-flight staleOnly sweep and a manual Refresh All) never probe two sources sharing
+   * the same mutable provider HOME concurrently. */
+  private readonly activeHomeLanes = new Map<string, Promise<void>>();
   private identityRefresh: Promise<void> = Promise.resolve();
   private readonly activeSourceProbes = new Map<string, {
     selectionGeneration: number;
@@ -1182,8 +1135,9 @@ export class SubscriptionUsageManager {
     this.lastEvent.clear();
     this.pendingDecreases.clear();
     this.responded.clear();
-    this.claudeIdentityAnchors.clear();
     this.lastIdentityReadAt.clear();
+    this.lastIdentityVerifiedAt.clear();
+    this.verifiedAntigravityUsageTarget.clear();
     return this.syncSources();
   }
 
@@ -1235,16 +1189,23 @@ export class SubscriptionUsageManager {
     source: SubscriptionSource,
     selectionGeneration: number,
     force = false,
-  ): Promise<void> {
+  ): Promise<{ verified: boolean; identity?: string }> {
     const resolve = this.options.resolveSubscriptionIdentity;
-    if (!resolve || this.shuttingDown || selectionGeneration !== this.selectionGeneration) return;
+    if (!resolve || this.shuttingDown || selectionGeneration !== this.selectionGeneration) {
+      return { verified: false, identity: this.identities.get(source.sourceId) };
+    }
     const state = this.initialSnapshot(source).state;
     if (source.agent.available !== true || state === "unsupported" || state === "unauthenticated" || state === "not_applicable") {
       this.applyIdentity(source, undefined);
-      return;
+      return { verified: false };
     }
     const now = this.now();
-    if (!force && now - (this.lastIdentityReadAt.get(source.sourceId) ?? -Infinity) < SUBSCRIPTION_USAGE_REFRESH_DEDUPE_MS) return;
+    if (!force && now - (this.lastIdentityReadAt.get(source.sourceId) ?? -Infinity) < SUBSCRIPTION_USAGE_REFRESH_DEDUPE_MS) {
+      const identity = this.identities.get(source.sourceId);
+      const verified = Boolean(identity) &&
+        now - (this.lastIdentityVerifiedAt.get(source.sourceId) ?? -Infinity) < SUBSCRIPTION_USAGE_REFRESH_DEDUPE_MS;
+      return { verified, identity };
+    }
     this.lastIdentityReadAt.set(source.sourceId, now);
     const kill = this.options.killProbe ?? killTree;
     let authorization: SubscriptionUsageProbeAuthorization | undefined;
@@ -1280,11 +1241,18 @@ export class SubscriptionUsageManager {
           onFinish: (child) => this.activeProbeChildren.delete(child),
         },
       });
-      if (isCurrent()) this.applyIdentity(source, subscriptionIdentityFingerprint(identity));
+      if (!isCurrent()) return { verified: false, identity: this.identities.get(source.sourceId) };
+      const fingerprint = subscriptionIdentityFingerprint(identity);
+      this.applyIdentity(source, fingerprint);
+      if (fingerprint) this.lastIdentityVerifiedAt.set(source.sourceId, now);
+      else this.lastIdentityVerifiedAt.delete(source.sourceId);
+      return { verified: Boolean(fingerprint), identity: fingerprint };
     } catch (error) {
+      this.lastIdentityVerifiedAt.delete(source.sourceId);
       if (isCurrent()) {
         this.options.log?.(`subscription identity read failed for ${source.agent.id}: ${errorText(error)}`);
       }
+      return { verified: false, identity: this.identities.get(source.sourceId) };
     } finally {
       try {
         await authorization?.settle?.(children);
@@ -1299,7 +1267,6 @@ export class SubscriptionUsageManager {
     if (prior === identity) return;
     if (identity) this.identities.set(source.sourceId, identity);
     else this.identities.delete(source.sourceId);
-    this.claudeIdentityAnchors.delete(source.sourceId);
     // The windows on record belong to the identity just lost. Clearing them now, not only when the
     // next one arrives, is what stops a later sign-in from inheriting them across a gap with none.
     if (prior) {
@@ -1526,7 +1493,6 @@ export class SubscriptionUsageManager {
   }
 
   private bumpSourceGeneration(sourceId: string): void {
-    this.claudeIdentityAnchors.delete(sourceId);
     this.sourceGeneration.set(sourceId, (this.sourceGeneration.get(sourceId) ?? 0) + 1);
   }
 
@@ -1551,7 +1517,9 @@ export class SubscriptionUsageManager {
         this.pendingDecreases.delete(sourceId);
         this.identities.delete(sourceId);
         this.lastIdentityReadAt.delete(sourceId);
+        this.lastIdentityVerifiedAt.delete(sourceId);
         this.lastAntigravityTarget.delete(sourceId);
+        this.verifiedAntigravityUsageTarget.delete(sourceId);
         this.bumpSourceGeneration(sourceId);
       }
     }
@@ -1579,7 +1547,10 @@ export class SubscriptionUsageManager {
         initial.state === "unsupported" ||
         initial.state === "unauthenticated" ||
         initial.state === "not_applicable";
-      if (forced || antigravityTargetChanged) this.lastProbeAt.delete(source.sourceId);
+      if (forced || antigravityTargetChanged) {
+        this.lastProbeAt.delete(source.sourceId);
+        this.verifiedAntigravityUsageTarget.delete(source.sourceId);
+      }
       if (forced || accountChanged || antigravityTargetChanged) {
         this.pendingDecreases.delete(source.sourceId);
         this.bumpSourceGeneration(source.sourceId);
@@ -1819,7 +1790,7 @@ export class SubscriptionUsageManager {
             if (!this.probed(source)) return false;
             const currentGen = this.sourceGeneration.get(source.sourceId) ?? 0;
             const coveredGen = covered.get(source.sourceId);
-            return coveredGen !== undefined && coveredGen !== currentGen;
+            return coveredGen !== currentGen;
           });
           if (invalidated.length === 0) break;
           await this.refreshSourcesInLanes(invalidated, passSelectionGen, options, undefined, covered);
@@ -1872,32 +1843,62 @@ export class SubscriptionUsageManager {
     return this.inventory();
   }
 
+  /** Canonicalize a native provider-HOME path identically to `provider-home-lease.ts` so symlink
+   * or relative path aliases serialize on the same mutable-HOME lane. */
+  private canonicalHomeKey(home: string): string {
+    let resolved = resolve(home);
+    try { resolved = realpathSync(home); } catch { /* A fresh HOME may not exist yet. */ }
+    return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+  }
+
   /** Group sources by their effective mutable provider HOME so distinct accounts and providers
-   * probe concurrently while sources sharing one provider HOME stay strictly serialized. */
+   * probe concurrently while sources sharing one canonical provider HOME stay strictly serialized.
+   * Never throws if `resolveEnv` fails for a misconfigured source; the source's own probe catches
+   * and isolates that error. */
   private providerHomeLaneKey(source: SubscriptionSource): string {
     if (source.provider === "antigravity") return `source:${source.sourceId}`;
     const context = source.agent.context ?? { kind: "native" as const };
     if (context.kind === "wsl") {
       return `wsl:${context.distro}:${source.provider}:${source.providerAccountId ?? "default"}`;
     }
-    const env = this.options.resolveEnv(
-      source.agent.id,
-      source.agent.driver,
-      context,
-      source.providerAccountId,
-    );
     try {
+      const env = this.options.resolveEnv(
+        source.agent.id,
+        source.agent.driver,
+        context,
+        source.providerAccountId,
+      );
       const target = providerHomeLeaseTarget({
         driver: source.agent.driver ?? "acp",
         command: source.agent.command,
         context,
         env,
       });
-      if (target) return `home:${target.provider}:${target.home}`;
+      if (target) return `home:${this.canonicalHomeKey(target.home)}`;
     } catch {
-      // Fall back to conservative per-provider/context/account lane serialization.
+      // Fall back to conservative per-provider/context/account lane serialization; the source's
+      // own refresh handles and logs the environment resolution failure without aborting siblings.
     }
     return `fallback:${source.provider}:${contextKey(context)}:${source.providerAccountId ?? "default"}`;
+  }
+
+  /** Run a source probe strictly serialized on its canonical provider-HOME lane across ALL
+   * overlapping refresh requests (`staleOnly`, manual `Refresh All`, `refreshAccount`, etc.). */
+  private async runInHomeLane(laneKey: string, task: () => Promise<void>): Promise<void> {
+    const previous = this.activeHomeLanes.get(laneKey);
+    let release!: () => void;
+    const gate = new Promise<void>((resolveGate) => { release = resolveGate; });
+    const tail = previous ? previous.catch(() => {}).then(() => gate) : gate;
+    this.activeHomeLanes.set(laneKey, tail);
+    if (previous) await previous.catch(() => {});
+    try {
+      await task();
+    } finally {
+      release();
+      if (this.activeHomeLanes.get(laneKey) === tail) {
+        this.activeHomeLanes.delete(laneKey);
+      }
+    }
   }
 
   private async refreshSourcesInLanes(
@@ -1909,6 +1910,7 @@ export class SubscriptionUsageManager {
   ): Promise<void> {
     const laneMap = new Map<string, SubscriptionSource[]>();
     for (const source of sources) {
+      if (!this.probed(source) || !this.shouldProbeSource(source, options)) continue;
       const key = this.providerHomeLaneKey(source);
       const lane = laneMap.get(key) ?? [];
       lane.push(source);
@@ -1989,11 +1991,14 @@ export class SubscriptionUsageManager {
         continue;
       }
       if (!this.shouldProbeSource(source, options)) return;
-      const run = (async () => {
+      const laneKey = this.providerHomeLaneKey(source);
+      const run = this.runInHomeLane(laneKey, async () => {
+        if (this.shuttingDown || selectionGeneration !== this.selectionGeneration) return;
+        if ((this.sourceGeneration.get(source.sourceId) ?? 0) !== sourceGen) return;
         if (source.provider === "codex") await this.refreshCodex(source, selectionGeneration);
         else if (source.provider === "antigravity") await this.refreshAntigravity(source, selectionGeneration);
         else await this.refreshClaude(source, selectionGeneration);
-      })();
+      });
       const entry = { selectionGeneration, sourceGeneration: sourceGen, promise: run };
       this.activeSourceProbes.set(source.sourceId, entry);
       try {
@@ -2111,8 +2116,10 @@ export class SubscriptionUsageManager {
             return;
           }
           const priorSnapshot = this.snapshots.get(source.sourceId);
+          const antigravityTargetFingerprint = `${acquired.command}\0${acquired.version ?? ""}\0${acquired.targetIdentity ?? ""}`;
           const parallelCredits = priorSnapshot?.state === "available" &&
-            (!acquired.targetIdentity || acquired.managed === true);
+            (!acquired.targetIdentity || acquired.managed === true) &&
+            this.verifiedAntigravityUsageTarget.get(source.sourceId) === antigravityTargetFingerprint;
           const result = await (this.options.probeAntigravity ?? probeAntigravitySubscriptionUsage)({
             command: acquired.command,
             ...(acquired.version ? { version: acquired.version } : {}),
@@ -2135,6 +2142,7 @@ export class SubscriptionUsageManager {
           });
           if (!isCurrent()) return;
           if (result.state === "target_changed" || !antigravityExecutableMatches()) {
+            this.verifiedAntigravityUsageTarget.delete(source.sourceId);
             reportAntigravityTargetChanged();
             return;
           }
@@ -2142,6 +2150,7 @@ export class SubscriptionUsageManager {
           this.lastProbeAt.set(source.sourceId, fetchedAt);
           const plan = this.options.antigravityPlanTier?.();
           if (result.state === "available") {
+            this.verifiedAntigravityUsageTarget.set(source.sourceId, antigravityTargetFingerprint);
             const snapshot: SubscriptionUsageSnapshot = withReadingTimes({
               sourceId: source.sourceId,
               runnerId: this.options.runnerId,
@@ -2158,6 +2167,7 @@ export class SubscriptionUsageManager {
             this.publish(snapshot);
             return;
           }
+          this.verifiedAntigravityUsageTarget.delete(source.sourceId);
           const next: SubscriptionUsageSnapshot = {
             ...initial,
             state: result.state,
@@ -2239,77 +2249,75 @@ export class SubscriptionUsageManager {
     const isCurrent = () => !this.shuttingDown && selectionGeneration === this.selectionGeneration &&
       this.isCurrentSource(source);
     if (!isCurrent()) return;
-    const useCombinedProbe = !this.options.probeClaude;
-    const expectedAnchor = useCombinedProbe && this.identities.has(source.sourceId)
-      ? this.claudeIdentityAnchors.get(source.sourceId)
-      : undefined;
-    const canVerifyIdentityInSingleProcess = Boolean(expectedAnchor);
-    const initialBeforeIdentity = this.initialSnapshot(source);
-    // Try an already-running idle persistent Claude driver first when canonical identity is
-    // already established (or not configured), avoiding a redundant `claude auth status` spawn.
-    let liveReply: unknown = undefined;
-    let usedLiveDriver = false;
-    if (
-      useCombinedProbe &&
-      this.options.readLiveUsage &&
-      source.agent.available === true &&
-      initialBeforeIdentity.state !== "unsupported" &&
-      initialBeforeIdentity.state !== "unauthenticated" &&
-      initialBeforeIdentity.state !== "not_applicable" &&
-      this.now() - (this.lastProbeAt.get(source.sourceId) ?? -Infinity) >= SUBSCRIPTION_USAGE_REFRESH_DEDUPE_MS &&
-      (!this.options.resolveSubscriptionIdentity || this.identities.has(source.sourceId)) &&
-      !this.launchTargetChanged(source, initialBeforeIdentity)
-    ) {
-      const liveEnv = this.options.resolveEnv(
-        source.agent.id,
-        source.agent.driver,
-        source.agent.context ?? { kind: "native" },
-        source.providerAccountId,
-      );
-      const live = await this.options.readLiveUsage(
-        {
-          agent: source.agent,
-          provider: "claude",
-          ...(source.providerAccountId ? { providerAccountId: source.providerAccountId } : {}),
-          sourceId: source.sourceId,
-          env: liveEnv,
-        },
-        SUBSCRIPTION_USAGE_PROBE_TIMEOUT_MS,
-      ).catch(() => null);
-      if (!isCurrent()) return;
-      if (live?.provider === "claude") {
-        const liveReading = normalizeClaudeUsageReply(live.reply, this.now());
-        if (liveReading && liveReading.state === "available" &&
-            (liveReading.buckets.length > 0 || liveReading.cleared.length > 0)) {
-          liveReply = live.reply;
-          usedLiveDriver = true;
-        }
-      }
-    }
-    if (!usedLiveDriver && this.options.resolveSubscriptionIdentity && !canVerifyIdentityInSingleProcess) {
-      // First, so a sign-in that changed the subscription clears the old windows before the new ones.
-      await this.refreshIdentity(source, selectionGeneration);
-      if (!isCurrent()) return;
-    }
     const initial = this.initialSnapshot(source);
     // Source sync already shows these states, and a session may still report into an unavailable one.
     if (source.agent.available !== true || initial.state === "unsupported" ||
         initial.state === "unauthenticated" || initial.state === "not_applicable") return;
     const now = this.now();
     if (now - (this.lastProbeAt.get(source.sourceId) ?? -Infinity) < SUBSCRIPTION_USAGE_REFRESH_DEDUPE_MS) return;
+    const cachedIdentityBeforeRefresh = this.identities.get(source.sourceId);
+    // Start canonical `claude auth status` (`orgId`) verification immediately so it overlaps with
+    // live or cold `get_usage`, and always await it before accepting live readings or merging.
+    const identityPromise = this.options.resolveSubscriptionIdentity
+      ? this.refreshIdentity(source, selectionGeneration)
+      : Promise.resolve<{ verified: boolean; identity?: string }>({ verified: true, identity: undefined });
+    let identitySettled = false;
+    let identityCheck: { verified: boolean; identity?: string } = { verified: true, identity: undefined };
+    const ensureIdentityChecked = async () => {
+      if (!identitySettled) {
+        identityCheck = await identityPromise;
+        identitySettled = true;
+      }
+      return identityCheck;
+    };
     const kill = this.options.killProbe ?? killTree;
     let authorization: SubscriptionUsageProbeAuthorization | undefined;
     const probeChildren: AgentProcess[] = [];
     try {
-      let reply: unknown = liveReply;
-      let observedAnchor: string | undefined;
+      const env = this.options.resolveEnv(
+        source.agent.id,
+        source.agent.driver,
+        source.agent.context ?? { kind: "native" },
+        source.providerAccountId,
+      );
+      if (this.launchTargetChanged(source, initial)) return;
+      let reply: unknown = undefined;
+      let usedLiveDriver = false;
+      if (
+        !this.options.probeClaude &&
+        this.options.readLiveUsage &&
+        (!this.options.resolveSubscriptionIdentity || cachedIdentityBeforeRefresh !== undefined)
+      ) {
+        const live = await this.options.readLiveUsage(
+          {
+            agent: source.agent,
+            provider: "claude",
+            ...(source.providerAccountId ? { providerAccountId: source.providerAccountId } : {}),
+            sourceId: source.sourceId,
+            env,
+            ...(cachedIdentityBeforeRefresh !== undefined
+              ? { expectedSubscriptionIdentity: cachedIdentityBeforeRefresh }
+              : {}),
+          },
+          Math.min(SUBSCRIPTION_USAGE_LIVE_READ_TIMEOUT_MS, SUBSCRIPTION_USAGE_PROBE_TIMEOUT_MS),
+        ).catch(() => null);
+        if (!isCurrent()) return;
+        if (live?.provider === "claude") {
+          const checked = await ensureIdentityChecked();
+          if (!isCurrent()) return;
+          const identityMatches = !this.options.resolveSubscriptionIdentity ||
+            (checked.verified && Boolean(checked.identity) && live.subscriptionIdentity === checked.identity);
+          if (identityMatches) {
+            const liveReading = normalizeClaudeUsageReply(live.reply, this.now());
+            if (liveReading && liveReading.state === "available" &&
+                (liveReading.buckets.length > 0 || liveReading.cleared.length > 0)) {
+              reply = live.reply;
+              usedLiveDriver = true;
+            }
+          }
+        }
+      }
       if (!usedLiveDriver) {
-        const env = this.options.resolveEnv(
-          source.agent.id,
-          source.agent.driver,
-          source.agent.context ?? { kind: "native" },
-          source.providerAccountId,
-        );
         authorization = await this.options.authorizeProbe?.(source.agent, env, source.sourceId);
         if (!authorization) throw new Error("subscription usage probe authorization is unavailable");
         if (!isCurrent() || this.launchTargetChanged(source, initial)) return;
@@ -2322,38 +2330,15 @@ export class SubscriptionUsageManager {
           },
           onFinish: (child: AgentProcess) => this.activeProbeChildren.delete(child),
         };
-        if (useCombinedProbe) {
-          const combined = await probeClaudeSubscriptionUsageInternal(
-            source.agent,
-            env,
-            authorization,
-            probeDeps,
-            SUBSCRIPTION_USAGE_PROBE_TIMEOUT_MS,
-            Boolean(this.options.resolveSubscriptionIdentity),
-          );
-          reply = combined.reply;
-          observedAnchor = combined.accountAnchor;
-        } else {
-          reply = await this.options.probeClaude!(source.agent, env, authorization, probeDeps);
-        }
+        reply = await (this.options.probeClaude ?? probeClaudeSubscriptionUsage)(
+          source.agent,
+          env,
+          authorization,
+          probeDeps,
+          SUBSCRIPTION_USAGE_PROBE_TIMEOUT_MS,
+        );
+        await ensureIdentityChecked();
         if (!isCurrent()) return;
-        if (this.options.resolveSubscriptionIdentity) {
-          if (canVerifyIdentityInSingleProcess) {
-            if (!observedAnchor || observedAnchor !== expectedAnchor) {
-              // The account observed by `initialize` changed or was omitted: re-verify canonical
-              // `orgId` identity via `claude auth status` before merging the new windows so a
-              // switched account clears prior windows first.
-              this.claudeIdentityAnchors.delete(source.sourceId);
-              await this.refreshIdentity(source, selectionGeneration, true);
-              if (!isCurrent()) return;
-              if (this.identities.has(source.sourceId) && observedAnchor) {
-                this.claudeIdentityAnchors.set(source.sourceId, observedAnchor);
-              }
-            }
-          } else if (useCombinedProbe && this.identities.has(source.sourceId) && observedAnchor) {
-            this.claudeIdentityAnchors.set(source.sourceId, observedAnchor);
-          }
-        }
       }
       const fetchedAt = this.now();
       this.lastProbeAt.set(source.sourceId, fetchedAt);
@@ -2434,6 +2419,7 @@ export class SubscriptionUsageManager {
       this.snapshots.set(source.sourceId, failed);
       this.publish(failed);
     } finally {
+      await ensureIdentityChecked().catch(() => {});
       try {
         await authorization?.settle?.(probeChildren);
       } catch (error) {
@@ -2446,13 +2432,11 @@ export class SubscriptionUsageManager {
     if (this.shuttingDown || selectionGeneration !== this.selectionGeneration ||
         !this.sources().some((current) => current.sourceId === source.sourceId &&
           current.agent.id === source.agent.id)) return;
-    let identityChanged = false;
+    let identityCheck: { verified: boolean; identity?: string } = { verified: true, identity: undefined };
     if (this.options.resolveSubscriptionIdentity) {
-      const priorIdentity = this.identities.get(source.sourceId);
       // First, so a sign-in that changed the subscription clears the old windows before the new ones.
-      await this.refreshIdentity(source, selectionGeneration);
+      identityCheck = await this.refreshIdentity(source, selectionGeneration);
       if (this.shuttingDown || selectionGeneration !== this.selectionGeneration) return;
-      identityChanged = this.identities.get(source.sourceId) !== priorIdentity;
     }
     const initial = this.initialSnapshot(source);
     if (initial.state === "unsupported" ||
@@ -2488,8 +2472,10 @@ export class SubscriptionUsageManager {
         return;
       }
       let result: CodexSubscriptionProbeResult | null = null;
+      const canVerifyLiveIdentity = !this.options.resolveSubscriptionIdentity ||
+        (identityCheck.verified && Boolean(identityCheck.identity));
       if (
-        !identityChanged &&
+        canVerifyLiveIdentity &&
         !this.options.probeCodex &&
         this.options.readLiveUsage &&
         !this.launchTargetChanged(source, initial)
@@ -2501,13 +2487,18 @@ export class SubscriptionUsageManager {
             ...(source.providerAccountId ? { providerAccountId: source.providerAccountId } : {}),
             sourceId: source.sourceId,
             env,
+            ...(identityCheck.identity !== undefined
+              ? { expectedSubscriptionIdentity: identityCheck.identity }
+              : {}),
           },
-          SUBSCRIPTION_USAGE_PROBE_TIMEOUT_MS,
+          Math.min(SUBSCRIPTION_USAGE_LIVE_READ_TIMEOUT_MS, SUBSCRIPTION_USAGE_PROBE_TIMEOUT_MS),
         ).catch(() => null);
         if (this.shuttingDown || selectionGeneration !== this.selectionGeneration || !this.isCurrentSource(source)) return;
-        // Only accept a verified `available` reading from a live driver; any other state or
-        // malformed payload falls back to the authoritative isolated cold probe.
-        if (live?.provider === "codex" && live.state === "available" && live.rateLimits !== undefined) {
+        const liveIdentityMatches = !this.options.resolveSubscriptionIdentity ||
+          (Boolean(identityCheck.identity) && live?.subscriptionIdentity === identityCheck.identity);
+        // Only accept a verified `available` reading from an identity-matched live driver; any
+        // mismatch, non-available state, or malformed payload falls back to the isolated cold probe.
+        if (liveIdentityMatches && live?.provider === "codex" && live.state === "available" && live.rateLimits !== undefined) {
           const livePreview = normalizeCodexRateLimits(
             live.rateLimits,
             {

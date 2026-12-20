@@ -802,7 +802,7 @@ export class ClaudeCodeDriver implements Driver {
         child,
         requestId,
         { subtype: "get_usage", skip_behaviors: true },
-        Math.max(250, timeoutMs),
+        Math.max(1, timeoutMs),
       );
       if (
         this.disposed ||
@@ -1786,7 +1786,9 @@ export class ClaudeCodeDriver implements Driver {
       );
       this.beginUsageProcess();
       this.intentionalPersistentStop = false;
-      this.attachPersistentTransport(child, ++this.persistentGeneration);
+      const nextGeneration = ++this.persistentGeneration;
+      this.attachPersistentTransport(child, nextGeneration);
+      this.cb.onPersistentTransportChanged?.(nextGeneration);
     }
 
     const child = this.child;
@@ -1836,7 +1838,10 @@ export class ClaudeCodeDriver implements Driver {
     child.on("error", (err: Error) => {
       if (generation !== this.persistentGeneration) return;
       this.cb.onStderr(`persistent claude spawn error: ${err.message}`);
-      if (this.child === child) this.child = null;
+      if (this.child === child) {
+        this.child = null;
+        this.cb.onPersistentTransportChanged?.(null);
+      }
       const turn = this.activePersistentTurn;
       if (turn && !turn.settled) this.handlePersistentFailure(`persistent claude spawn error: ${err.message}`, turn);
     });
@@ -1844,7 +1849,10 @@ export class ClaudeCodeDriver implements Driver {
       if (generation !== this.persistentGeneration) return;
       // Mirror the one-shot ordering: a trailing, unterminated control_request belongs to a
       // process that is already dead and must not mint an approval card nobody can answer.
-      if (this.child === child) this.child = null;
+      if (this.child === child) {
+        this.child = null;
+        this.cb.onPersistentTransportChanged?.(null);
+      }
       this.pendingApprovals.clear();
       const trailing = this.persistentBuffer?.takeTrailing() ?? "";
       if (trailing.trim()) this.processPersistentLine(trailing, true);
@@ -2772,6 +2780,7 @@ export class ClaudeCodeDriver implements Driver {
     this.settleAllClaudeSteers("Claude steering transport closed before acknowledgement");
     this.unacknowledgedSteerMessages.clear();
     this.persistentGeneration += 1;
+    this.cb.onPersistentTransportChanged?.(null);
     if (cancelActive && this.activePersistentTurn && !this.activePersistentTurn.settled) {
       const turn = this.activePersistentTurn;
       this.settlePersistentTurn(turn, "cancelled");
