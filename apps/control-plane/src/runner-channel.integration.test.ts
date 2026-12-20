@@ -41,7 +41,7 @@ interface StrictSocket {
   terminate(): void;
   pause(): void;
   resume(): void;
-  ping(): void;
+  ping(data?: Buffer): void;
   once(event: "pong", listener: () => void): void;
   on(event: "message", listener: (data: Buffer) => void): void;
   once(event: "open", listener: () => void): void;
@@ -100,6 +100,7 @@ test("a real WebSocket closing under queue pressure completes its handshake with
 // Keep a small, numeric-only trace separately; each stream owns its partial-line buffer.
 class ReconciliationDiagnostics {
   firstWriteCredentialReady: boolean | undefined;
+  private serverSamples: Record<string, number>[] = [];
   private lifecycle: Record<string, string | number>[] = [];
   private slowUpdates: Record<string, string | number>[] = [];
 
@@ -113,6 +114,16 @@ class ReconciliationDiagnostics {
         // A later success must never hide an ordering violation at the first write.
         if (this.firstWriteCredentialReady === undefined && /^FIRST_WRITE_CREDENTIAL_READY=(true|false)$/.test(line)) {
           this.firstWriteCredentialReady = line === "FIRST_WRITE_CREDENTIAL_READY=true";
+        }
+        if (line.includes('"event":"reconciliation_server_probe"')) {
+          try {
+            const item: Record<string, number> = {};
+            for (const [key, field] of Object.entries(JSON.parse(line)))
+              if (typeof field === "number" && Number.isFinite(field)) item[key] = field;
+            this.serverSamples.push(item);
+            if (this.serverSamples.length > 12) this.serverSamples.shift();
+          } catch { /* A partial line is never evidence. */ }
+          continue;
         }
         if (!line.includes("runner_reconciliation_") && !line.includes("session_runtime_update_slow") && !line.includes("runner_credential_")) continue;
         try {
@@ -133,7 +144,7 @@ class ReconciliationDiagnostics {
     };
   }
 
-  summary(): string { return JSON.stringify({ reconciliation: this.lifecycle, slowUpdates: this.slowUpdates }); }
+  summary(): string { return JSON.stringify({ reconciliation: this.lifecycle, slowUpdates: this.slowUpdates, serverSamples: this.serverSamples }); }
 }
 
 test("reconciliation diagnostics survive noisy split logs while remaining bounded and numeric-only", () => {
@@ -187,6 +198,71 @@ test("first-write credential evidence survives split streams and raw-tail evicti
   stderr(noise);
   assert.doesNotMatch((marker + noise).slice(-128_000), /FIRST_WRITE_CREDENTIAL_READY/);
   assert.equal(trace.firstWriteCredentialReady, true);
+});
+
+test("server diagnostics remain available while the server main thread is blocked", { timeout: 20_000 }, async (t) => {
+  const trace = new ReconciliationDiagnostics();
+  const capture = trace.capture();
+  let output = "";
+  const child = spawn(process.execPath, ["--import", "tsx", "--import",
+    fileURLToPath(new URL("./test-support/reconciliation-probe.ts", import.meta.url)),
+    "--input-type=module", "--eval",
+    `
+      import { createServer } from 'node:http';
+      import { createRequire } from 'node:module';
+      import { Worker } from 'node:worker_threads';
+      // Like the production WAL checkpointer, inherit the server's preload arguments.
+      const inheritedWorker = new Worker('setInterval(() => {}, 1000)', { eval: true });
+      await new Promise(resolve => inheritedWorker.once('online', resolve));
+      const req = createRequire(${JSON.stringify(import.meta.url)});
+      const { WebSocketServer, WebSocket } = createRequire(req.resolve('@fastify/websocket'))('ws');
+      const server = createServer((req, res) => res.end('ok'));
+      const wss = new WebSocketServer({ server });
+      server.listen(0, '127.0.0.1');
+      await new Promise(resolve => server.once('listening', resolve));
+      const address = '127.0.0.1:' + server.address().port;
+      const socket = new WebSocket('ws://' + address);
+      await new Promise(resolve => socket.once('open', resolve));
+      await fetch('http://' + address + '/healthz?reconciliationProbe=7');
+      const pong = new Promise(resolve => socket.once('pong', resolve));
+      const payload = Buffer.alloc(4); payload.writeUInt32BE(7); socket.ping(payload);
+      await pong;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1100);
+      process.exit(0);
+    `],
+  { cwd: REPO_ROOT, stdio: ["ignore", "ignore", "pipe"], windowsHide: true, timeout: 15_000, killSignal: "SIGKILL" });
+  t.after(() => { if (child.exitCode === null) child.kill("SIGKILL"); });
+  child.stderr!.on("data", (chunk) => { output = (output + String(chunk)).slice(-16_384); capture(chunk); });
+  const code = await new Promise<number | null>((resolve, reject) => {
+    child.once("error", reject); child.once("close", resolve);
+  });
+  assert.equal(code, 0, output);
+  const samples = JSON.parse(trace.summary()).serverSamples as Record<string, number>[];
+  assert.ok(samples.some((s) => s.loopTickAgeMs! >= 500), output);
+  assert.ok(samples.every((s) => s.intervalMs! > 0 && s.cpuUserUs! >= 0 && s.cpuSystemUs! >= 0), output);
+  assert.ok(samples.some((s) => s.httpProbe === 7 && s.httpReceivedAt! > 0 && s.httpDispatchedAt! >= s.httpReceivedAt!), output);
+  assert.ok(samples.some((s) => s.pingProbe === 7 && s.pingReceivedAt! > 0 && s.pongDispatchedAt! >= s.pingReceivedAt!), output);
+  // An inherited worker must never contribute its own healthy ticks and zero probe IDs.
+  const firstProbe = samples.findIndex((s) => s.httpProbe === 7);
+  assert.ok(firstProbe >= 0, output);
+  assert.ok(samples.slice(firstProbe).every((s) => s.httpProbe === 7), output);
+  for (const sample of samples) {
+    if (sample.mainRuntimeNs !== undefined) assert.ok(sample.mainRuntimeNs >= 0, output);
+    if (sample.mainRunqueueWaitNs !== undefined) assert.ok(sample.mainRunqueueWaitNs >= 0, output);
+  }
+});
+
+test("server diagnostics retain only a bounded numeric sample tail across split logs", () => {
+  const trace = new ReconciliationDiagnostics();
+  const capture = trace.capture();
+  for (let at = 0; at < 40; at++) {
+    const line = JSON.stringify({ event: "reconciliation_server_probe", at, privateValue: "must not be retained" }) + "\n";
+    capture(line.slice(0, 20)); capture(line.slice(20));
+  }
+  const samples = JSON.parse(trace.summary()).serverSamples;
+  assert.equal(samples.length, 12);
+  assert.deepEqual(samples[0], { at: 28 });
+  assert.deepEqual(samples.at(-1), { at: 39 });
 });
 
 test("missing or false first-write credential evidence fails even after a later success", () => {
@@ -258,7 +334,7 @@ ControlPlaneDb.prototype.updateSessionsFromSnapshots = function(...args) {
   const clientLoopDelay = monitorEventLoopDelay({ resolution: 20 });
   clientLoopDelay.enable();
   t.after(() => clientLoopDelay.disable());
-  const child = spawn(process.execPath, ["--import", "tsx", ...(slowFirstWrite ? ["--import", preload] : []), "apps/control-plane/src/index.ts"], {
+  const child = spawn(process.execPath, ["--import", "tsx", "--import", fileURLToPath(new URL("./test-support/reconciliation-probe.ts", import.meta.url)), ...(slowFirstWrite ? ["--import", preload] : []), "apps/control-plane/src/index.ts"], {
     cwd: REPO_ROOT, env: { ...process.env, CONTROL_PLANE_HOST: "127.0.0.1",
       CONTROL_PLANE_PORT: "0", CONTROL_PLANE_DB: databasePath },
     stdio: ["ignore", "pipe", "pipe"], windowsHide: true,
@@ -284,6 +360,7 @@ ControlPlaneDb.prototype.updateSessionsFromSnapshots = function(...args) {
   let maxPongMs = 0;
   let maxHandshakeMs = 0;
   let maxConvergenceMs = 0;
+  let probeSequence = 0;
   const failureContext = (pass: number, started: number) => JSON.stringify({
     pass, elapsedMs: Math.round(performance.now() - started),
     maxHandshakeMs: Math.round(maxHandshakeMs), maxHealthMs: Math.round(maxHealthMs), maxPongMs: Math.round(maxPongMs),
@@ -350,6 +427,10 @@ ControlPlaneDb.prototype.updateSessionsFromSnapshots = function(...args) {
     socket.send(JSON.stringify({ type: "session_runtime_updated", snapshot: liveSnapshot }));
     const probe = async () => {
       const start = performance.now();
+      const sequence = ++probeSequence;
+      const sentAt = Date.now();
+      const payload = Buffer.alloc(4);
+      payload.writeUInt32BE(sequence);
       const answered: { HTTP?: number; pong?: number } = {};
       const pong = new Promise<void>((resolvePromise, reject) => {
         const timer = setTimeout(() => reject(new Error("pong exceeded 2s")), 2000);
@@ -360,9 +441,9 @@ ControlPlaneDb.prototype.updateSessionsFromSnapshots = function(...args) {
           resolvePromise();
         });
       });
-      socket.ping();
+      socket.ping(payload);
       socket.send(JSON.stringify({ type: "heartbeat" }));
-      const http = fetch(`${url}/healthz`, { signal: AbortSignal.timeout(2000) })
+      const http = fetch(`${url}/healthz?reconciliationProbe=${sequence}`, { signal: AbortSignal.timeout(2000) })
         .then((response) => { answered.HTTP = performance.now() - start; return response; });
       // Name each starved path with its own latency; a shared failure hides which one stalled.
       const [response] = await Promise.all([http, pong]).catch((error: unknown) => {
@@ -370,7 +451,7 @@ ControlPlaneDb.prototype.updateSessionsFromSnapshots = function(...args) {
         const paths = (["HTTP", "pong"] as const).map((path) => answered[path] === undefined
           ? `${path} unanswered after ${elapsed}ms` : `${path} answered in ${Math.round(answered[path])}ms`);
         const starved = (["HTTP", "pong"] as const).filter((path) => answered[path] === undefined).join(" and ");
-        throw new Error(`${starved} probe starved during inventory (${paths.join(", ")})\n${failureContext(pass, start)}\n${output}`,
+        throw new Error(`${starved} probe starved during inventory (${paths.join(", ")})\n${JSON.stringify({ sequence, sentAt })}\n${failureContext(pass, start)}\n${output}`,
           { cause: error });
       });
       assert.equal(response.status, 200);
