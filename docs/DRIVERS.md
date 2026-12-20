@@ -1865,6 +1865,15 @@ setup (§4.2), and `apps/runner/src/acp-compatibility.ts` holds the only agent-s
   control-plane authorization. Remote Git operations, command chains, redirections, config overrides, unknown
   tool inputs, and requests that only offer a lasting grant still require approval. The runner
   never retries a failed command and keeps the same filesystem and network boundary.
+
+  With protocol 437 or later on both peers, Worktree Auto can also answer a one-time native
+  `read_file` or `view_file` request for `~/.agents/skills/<name>/SKILL.md`. The current skill
+  sync must confirm that the assignment allows Antigravity to invoke the skill. The runner
+  checks the canonical link, the read-only sandbox mounts and the installed version's digest
+  on each request. Manual-only skills, changed copies, neighboring files, shell reads outside
+  the worktree and project test scripts still ask. A permission mode selection applies to the
+  next turn. It leaves a pending approval for the owner to answer or cancel.
+
   **Full Permissions Mode** is Wollipog's own live mode, listed after agy's modes for every
   non-Orchestrator session, as T3 Code runs Antigravity full access: agy stays in its `default`
   mode and the runner answers permitted `session/request_permission` calls with their allow option.

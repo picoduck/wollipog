@@ -31,6 +31,14 @@ function contentKey(name: string, versionDigest: string): string {
 /** Ephemeral v96 assembly. Content is validated and cached one frame at a time, so retained
  * transaction memory is proportional to manifest metadata rather than aggregate skill bytes. */
 export class ChunkedSkillsSyncAssembler {
+  /** A reconnect or replacement manifest immediately withdraws the old read authority,
+   * even though reconciliation retains its last desired state for safe store cleanup. */
+  private readonly autoReads = new Map<string, string>();
+
+  antigravitySkillDigest(name: string): string | undefined {
+    return this.autoReads.get(name);
+  }
+
   private pending: PendingChunkedSkillsSync | null = null;
   private readonly assemblyTtlMs: number;
   private readonly now: () => number;
@@ -53,10 +61,11 @@ export class ChunkedSkillsSyncAssembler {
 
   reset(): void {
     this.pending = null;
+    this.autoReads.clear();
   }
 
   begin(message: SkillsSyncManifestMessage): ChunkedSyncStep<{ need: SkillsSyncNeedMessage }> {
-    this.pending = null;
+    this.reset();
     const requestId = message.requestId;
     if (message.runnerId !== this.options.runnerId) {
       return this.rejected("skills sync manifest targeted a different runner", requestId);
@@ -139,6 +148,9 @@ export class ChunkedSkillsSyncAssembler {
       );
     }
     this.pending = null;
+    for (const entry of pending.skills) {
+      if (entry.antigravityAutoRead === true) this.autoReads.set(entry.name, entry.versionDigest);
+    }
     return {
       kind: "accepted",
       desired: pending.skills,

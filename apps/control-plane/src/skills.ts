@@ -5,6 +5,7 @@
 
 import { createHash } from "node:crypto";
 import {
+  ANTIGRAVITY_AGENT_ID,
   SKILL_DESCRIPTION_MAX_CHARS,
   SKILL_MAX_FILE_BYTES,
   SKILL_MAX_FILES,
@@ -237,6 +238,11 @@ export function resolveDesiredSkillSnapshot(
   const wslEnabled = runnerSupportsProtocol(runner.protocolVersion, "wslMachineSkills");
   const piEnabled = runnerSupportsProtocol(runner.protocolVersion, "piHarness");
   const eligibleAgents = runner.agents.filter((agent) => agentEligibleForSkills(agent, wslEnabled, piEnabled));
+  // Antigravity reads the canonical copy. It has no harness link and must never cause
+  // another skill to be deployed just to make it available to Auto.
+  const antigravity = runnerSupportsProtocol(runner.protocolVersion, "antigravitySkillReads") &&
+    db.nativeAntigravityProfile(runnerId, ANTIGRAVITY_AGENT_ID)
+    ? runner.agents.find(agent => agent.id === ANTIGRAVITY_AGENT_ID) : undefined;
   const bySkill = new Map<string, SkillAssignmentView[]>();
   for (const assignment of [...db.listSkillAssignmentsForRunner(runnerId), ...db.listExpandedSkillGroupAssignments(runnerId)]) {
     const list = bySkill.get(assignment.skillId) ?? [];
@@ -250,11 +256,12 @@ export function resolveDesiredSkillSnapshot(
     const skillScope = db.skillScope(skillId);
     if (!skillScope || !db.scopeAudienceContainedWithMembership(skillScope, runnerScope)) continue;
     const targets: SkillSyncTarget[] = [];
+    const winnerFor = (agent: AgentDefinition) => assignments
+      .filter((assignment) => selectorMatchesAgent(assignment.agentSelector, agent))
+      .sort((a, b) => assignmentRank(b) - assignmentRank(a) || Number(!!a.groupId) - Number(!!b.groupId) ||
+        b.updatedAt - a.updatedAt || (a.id < b.id ? 1 : -1))[0];
     for (const agent of eligibleAgents) {
-      const winner = assignments
-        .filter((assignment) => selectorMatchesAgent(assignment.agentSelector, agent))
-        .sort((a, b) => assignmentRank(b) - assignmentRank(a) || Number(!!a.groupId) - Number(!!b.groupId) ||
-          b.updatedAt - a.updatedAt || (a.id < b.id ? 1 : -1))[0];
+      const winner = winnerFor(agent);
       if (winner?.enabled) {
         targets.push({ agentId: agent.id, invocation: winner.invocation as SkillInvocationPolicy });
       }
@@ -269,11 +276,13 @@ export function resolveDesiredSkillSnapshot(
     const version = policy?.versionId ? policy.version : skill.latestVersion;
     // A broken explicit pin must never silently advance to latest.
     if (!version) continue;
+    const reader = antigravity && winnerFor(antigravity);
     entries.push({
       name: skill.name,
       versionId: version.id,
       versionDigest: version.digest,
       targets,
+      ...(reader?.enabled && reader.invocation === "agent" ? { antigravityAutoRead: true } : {}),
     });
   }
   return entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));

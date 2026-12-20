@@ -5,6 +5,9 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { after, before, beforeEach, test } from "node:test";
+import { skillVersionDigest } from "@wollipog/protocol/skills-digest";
+import { reconcileSkills } from "./skills.js";
+import { ChunkedSkillsSyncAssembler } from "./skills-sync.js";
 import type { AcpMcpStdioServer, AcpRuntimeCapabilities, AgentDefinition, AntigravitySetupView, SessionConfig, SessionEventPayload, SessionLaunchSpec } from "@wollipog/protocol";
 import { ANTIGRAVITY_FULL_PERMISSIONS_MODE, campaignContainedOperation, HUMAN_ONLY_PARENT_CONTROL_POLICY, PROTOCOL_VERSION, resolveCampaignAuthority, WOLLIPOG_AGENT_ACTOR_SESSION_HEADER } from "@wollipog/protocol";
 import { agentControlTokenPath, markAgentControlCredentialReady, provisionAgentControl, relayAgentControlRequest, removeAgentControlFiles } from "./agent-control.js";
@@ -305,6 +308,7 @@ function launchDriver(
     campaignOperationAttestation?: true; agentControlServerName?: string;
     resolveLaunch?: AcpCompatibility["resolveLaunch"]; sessionContext?: DriverOptions["acpSessionContext"];
     fixtureIsolation?: DriverOptions["isolation"];
+    antigravitySkills?: DriverOptions["antigravitySkills"];
     appArmorFix?: (executable: string | undefined) => string | undefined; handoff?: string;
     appArmorRestrictsUserNamespaces?: boolean;
     handoffRecordFails?: boolean; providerTurnSettleMs?: number; resumedConversationCwd?: string;
@@ -331,6 +335,7 @@ function launchDriver(
     ...(overrides.resumedConversationCwd ? { acpResumedConversationCwd: overrides.resumedConversationCwd } : {}),
     context: { kind: "native" },
     isolation: overrides.fixtureIsolation,
+    antigravitySkills: overrides.antigravitySkills,
     managedWorktreeProtections: overrides.managedWorktreeProtections,
     ...(resumeId ? { resumeId } : {}),
   };
@@ -1450,6 +1455,88 @@ for (const nativeMode of ["auto_unavailable", "auto_sandbox_denied", "auto_exec_
     assert.equal(await driver.prompt("fixture worktree read"), "end_turn");
   });
 }
+
+test("Gemini 4 Neon Worktree Auto keeps assigned reads separate from owner decisions", {
+  skip: process.platform !== "linux", timeout: 15_000,
+}, async () => {
+  signIn();
+  process.env.FAKE_AGY_MODE = "auto_unavailable,worktree_auto_fixture,neon";
+  const cwd = realpathSync.native(mkdtempSync(join(root, "worktree-")));
+  const home = mkdtempSync(join(dirname(cwd), "home-"));
+  const data = join(home, "data");
+  const names = ["alpha", "bravo", "charlie", "delta"];
+  const desired = names.map((name) => {
+    const files = [{ path: "SKILL.md", content: `---\nname: ${name}\ndescription: Test\n---\n`, encoding: "utf8" as const }];
+    return { name, versionDigest: skillVersionDigest(files), files, targets: [], antigravityAutoRead: true as const };
+  });
+  await reconcileSkills({ dataDir: data, home, agents: [], desired });
+  const sync = new ChunkedSkillsSyncAssembler({ runnerId: "runner", needsContent: () => false, cacheContent: () => {} });
+  sync.begin({ type: "skills_sync_manifest", runnerId: "runner", syncId: "assigned", skills: desired });
+  sync.complete({ type: "skills_sync_complete", runnerId: "runner", syncId: "assigned" });
+  const paths = names.map((name) => join(home, ".agents", "skills", name, "SKILL.md"));
+  for (const path of paths) assert.ok(existsSync(path));
+  const requests: string[] = [];
+  const { driver, seen } = launchDriver(setup({ executable: { path: agy } }), BWRAP, cwd, undefined, {
+    config: { model: "gemini-4-neon", permissionMode: "auto" },
+    antigravitySkills: { home, dataDir: data, digest: name => sync.antigravitySkillDigest(name) },
+    fixtureIsolation: { backend: "bwrap", command: "bwrap", args: [], network: "inherit",
+      readOnlyBinds: [home],
+      antigravityTerminalHelper: join(root, "bin"),
+      protectedWorktree: { parent: dirname(cwd), path: cwd, gitWritableRoots: [] } },
+    onEvent(event) {
+      if (event.kind !== "permission_request") return;
+      requests.push(event.title);
+      if (event.title !== "pending") driver.resolvePermission(event.requestId, "deny");
+    },
+  });
+  await driver.initialize();
+  await driver.newSession(cwd);
+  assert.equal(seen.state.at(-1)?.config.model, "gemini-4-neon");
+  const call = (title: string, name: string, kind: string, input: object) =>
+    driver.prompt(`Fixture permission ${JSON.stringify({ title, name, kind, input })}`);
+  const command = (title: string, CommandLine: string) =>
+    call(title, "run_command", "execute", { CommandLine, WaitMsBeforeAsync: 1000 });
+  for (const [i, Path] of paths.entries()) {
+    assert.equal(await call(names[i]!, "read_file", "read", { Path, ByteOffset: 0 }), "end_turn");
+  }
+  await command("compound", "git status && env | sort");
+  const Path = join(cwd, "source.ts");
+  writeFileSync(Path, "example");
+  await call("read", "read_file", "read", { Path });
+  await call("edit", "edit_file", "edit", { Path, Target: "example", Replacement: "ok" });
+  await command("search", "rg example . | head -n 3");
+  await command("status", "git status --short");
+  await command("test", "pnpm test");
+  await call("external edit", "write_file", "edit", { Path: paths[0], Content: "no" });
+  await command("destructive", "rm -rf .");
+  assert.deepEqual(requests, ["compound", "test", "external edit", "destructive"]);
+
+  const pending = async () => {
+    const from = seen.events.length;
+    const turn = command("pending", "git status && env | sort");
+    const request = await waitFor(() => seen.events.slice(from).find(event => event.kind === "permission_request"));
+    return { turn, request };
+  };
+  const first = await pending();
+  await driver.setConfig({ permissionMode: ANTIGRAVITY_FULL_PERMISSIONS_MODE.id });
+  assert.equal(driver.resolvePermission(first.request.requestId, "deny"), true);
+  assert.equal(await first.turn, "end_turn");
+  await command("full", "pnpm test");
+  assert.equal(requests.at(-1), "pending");
+  await driver.setConfig({ permissionMode: "default" });
+  await call("default", "read_file", "read", { Path: paths[0] });
+  assert.equal(requests.at(-1), "default");
+  await driver.setConfig({ permissionMode: "auto" });
+  const stopped = await pending();
+  driver.cancel();
+  assert.equal(await stopped.turn, "cancelled");
+  assert.equal(driver.resolvePermission(stopped.request.requestId, "allow"), false);
+  assert.equal(await call("again", "view_file", "read", { AbsolutePath: paths[0] }), "end_turn");
+  assert.equal(requests.at(-1), "pending");
+  sync.reset();
+  await call("expired", "read_file", "read", { Path: paths[0] });
+  assert.equal(requests.at(-1), "expired");
+});
 
 test("Worktree Auto approves agy 1.5.29's contained native edit and Cwd-less command without a prompt", { timeout: 15_000 }, async () => {
   signIn();

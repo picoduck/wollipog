@@ -60,6 +60,7 @@ export class AcpDriver implements Driver {
         initialCommands: opts.resumeId ? opts.capabilities?.slashCommands : undefined,
         sessionContext: opts.acpSessionContext,
         agentControlServerName: opts.acpAgentControlServerName,
+        antigravitySkills: opts.antigravitySkills,
         artifactGuidance: opts.artifactGuidance,
         ...(opts.acpConversationHandoff ? { conversationHandoff: opts.acpConversationHandoff } : {}),
         ...(opts.resumeId && opts.acpResumedConversationCwd ? { resumedConversationCwd: opts.acpResumedConversationCwd } : {}),
