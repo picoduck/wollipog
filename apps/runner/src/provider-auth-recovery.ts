@@ -689,11 +689,12 @@ class NativeProviderAuthRecovery implements ProviderAuthRecoveryController {
           observation = { status: "unknown" };
         }
       }
+      const currentGeneration = this.scopeGeneration.get(scope.id) ?? 0;
       if (observation.status === "authenticated") {
         // If the scope was invalidated or superseded by a newer non-authenticated probe while this
         // status check was in flight, never cache OR return stale authenticated evidence to either
         // the original caller or coalesced waiters.
-        if ((this.scopeGeneration.get(scope.id) ?? 0) !== startedGeneration) {
+        if (currentGeneration !== startedGeneration) {
           return { status: "unknown" };
         }
         if (cacheable) {
@@ -703,7 +704,9 @@ class NativeProviderAuthRecovery implements ProviderAuthRecoveryController {
             expiresAt: Date.now() + 30_000,
           });
         }
-      } else {
+      } else if (currentGeneration === startedGeneration) {
+        // Only a probe from the current generation may invalidate shared state; an obsolete
+        // pre-invalidation or pre-sign-in probe finishing late must never clobber a newer recheck.
         this.bumpScopeGeneration(scope.id);
       }
       return observation;
@@ -735,17 +738,20 @@ class NativeProviderAuthRecovery implements ProviderAuthRecoveryController {
         ? (error as { stdout?: unknown }).stdout
         : undefined;
       if (typeof partial !== "string") {
-        this.bumpScopeGeneration(scope.id);
+        if ((this.scopeGeneration.get(scope.id) ?? 0) === startedGeneration) {
+          this.bumpScopeGeneration(scope.id);
+        }
         return { observation: { status: "unknown" }, emailSupported: true, email: null };
       }
       stdout = partial;
     }
     const inspected = claudeInspection({ stdout, stderr: "" }, this.digestKey, this.evidenceVersion);
+    const currentGeneration = this.scopeGeneration.get(scope.id) ?? 0;
     if (inspected.observation.status === "authenticated") {
-      if ((this.scopeGeneration.get(scope.id) ?? 0) !== startedGeneration) {
+      if (currentGeneration !== startedGeneration) {
         return { observation: { status: "unknown" }, emailSupported: true, email: null };
       }
-    } else {
+    } else if (currentGeneration === startedGeneration) {
       this.bumpScopeGeneration(scope.id);
     }
     return { ...inspected, emailSupported: true };
@@ -785,6 +791,7 @@ class NativeProviderAuthRecovery implements ProviderAuthRecoveryController {
       return "failed";
     } finally {
       if (entry && this.loginAccounts.get(scope.id) === entry) this.loginAccounts.delete(scope.id);
+      this.invalidateScope(scope.id);
     }
   }
 
