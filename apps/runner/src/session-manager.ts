@@ -26527,7 +26527,9 @@ export class SessionManager {
     if (observation.status === "unauthenticated") {
       if (current.agentId) this.onAgentAuthUpdate?.(current.agentId, { status: "unauthenticated" });
       if (approvedAuthentication) approvedAuthentication.reparked = "preflight";
-      this.parkProviderAuthentication(current, scope, "launch", "not_delivered");
+      // revalidate() already invalidated the scope through this probe's exact start sequence; do
+      // not re-invalidate through newer probes (such as a post-terminal-sign-in Retry).
+      this.parkProviderAuthentication(current, scope, "launch", "not_delivered", undefined, false, false);
       return false;
     }
     if (approvedAuthentication && observation.status !== "authenticated") return false;
@@ -27119,8 +27121,9 @@ export class SessionManager {
     delivery: "not_delivered" | "uncertain",
     identityMismatchReason?: string,
     silently = false,
+    invalidateScope = true,
   ): void {
-    this.providerAuthRecovery?.invalidateScope?.(scope.id);
+    if (invalidateScope) this.providerAuthRecovery?.invalidateScope?.(scope.id);
     const prior = meta.providerAuthBlock?.credentialScopeId === scope.id ? meta.providerAuthBlock : undefined;
     const block: NonNullable<SessionMeta["providerAuthBlock"]> = {
       version: 1,

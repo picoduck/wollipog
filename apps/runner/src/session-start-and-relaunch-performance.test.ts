@@ -871,3 +871,123 @@ test("stale launch denial across inconclusive inspection does not invalidate fir
   assert.equal(afterRetry.providerAuthBlock, undefined, "first Retry after terminal sign-in must clear authentication block");
   assert.notEqual(afterRetry.status, "input_required");
 });
+
+test("older positive automatic recheck cannot clear active session recovery block after confirmed sign-out", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "wollipog-silent-recheck-signout-"));
+  chmodSync(root, 0o700);
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const dataDir = join(root, "data");
+  const homeDir = join(root, "home");
+  mkdirSync(dataDir, { recursive: true });
+  mkdirSync(homeDir, { recursive: true });
+
+  const pendingProbes: Array<(result: { stdout: string; stderr: string }) => void> = [];
+  const controller = createRunnerProviderAuthRecovery(
+    { dataDir },
+    () => new Promise((resolve) => { pendingProbes.push(resolve); }),
+    undefined,
+    () => false,
+  );
+  const store = new SessionStore(join(dataDir, "sessions"));
+  const deliveredPrompts: string[] = [];
+  let activeCallbacks: { onAuthenticationFailure?: () => void } | undefined;
+  const driverFactory = (_driver: unknown, _options: unknown, callbacks: { onAuthenticationFailure?: () => void }) => {
+    let alive = true;
+    activeCallbacks = callbacks;
+    return {
+      pid: 4244,
+      initialize: async () => {},
+      newSession: async () => {},
+      resumeSession: async () => {},
+      prompt: async (text: string) => {
+        deliveredPrompts.push(text);
+        return { stopReason: "end_turn" as const };
+      },
+      cancel: () => {},
+      dispose: () => { alive = false; },
+      isAlive: () => alive,
+      setConfig: () => {},
+      resolvePermission: () => false,
+      agentSessionId: () => "claude-thread-silent",
+    };
+  };
+  const mgr = new SessionManager(
+    () => {},
+    () => {},
+    store,
+    "runner-test",
+    undefined,
+    driverFactory as never,
+    dataDir,
+    4,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    [],
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    controller,
+  );
+  t.after(() => mgr.shutdownAll());
+
+  const sharedEnv = { HOME: homeDir, CLAUDE_CONFIG_DIR: homeDir };
+  const activeStart = mgr.start({
+    sessionId: "s_active_silent",
+    workspaceId: "ws_1",
+    workspacePath: root,
+    agentId: "claude-code",
+    command: "claude",
+    args: [],
+    env: sharedEnv,
+    useWorktree: false,
+    driver: "claude-code",
+    context: { kind: "native" },
+  });
+  for (let i = 0; i < 100 && pendingProbes.length < 1; i++) await delay(10);
+  pendingProbes[0]!({ stdout: JSON.stringify({ loggedIn: true, email: "person@example.test" }), stderr: "" });
+  assert.equal(await activeStart, true);
+
+  // Trigger an auth failure on the active session so silent automatic revalidation starts and
+  // holds probe #1 open; queue follow-up work while blocked.
+  activeCallbacks?.onAuthenticationFailure?.();
+  mgr.prompt("s_active_silent", "queued while signed out");
+  for (let i = 0; i < 100 && pendingProbes.length < 2; i++) await delay(10);
+  assert.equal(pendingProbes.length, 2, "silent automatic recheck must be in flight");
+
+  // User signs out and a second same-scope launch confirms loggedIn: false BEFORE probe #1 arrives.
+  const signOutLaunch = mgr.start({
+    sessionId: "s_signout_confirm",
+    workspaceId: "ws_1",
+    workspacePath: root,
+    agentId: "claude-code",
+    command: "claude",
+    args: [],
+    env: sharedEnv,
+    useWorktree: false,
+    driver: "claude-code",
+    context: { kind: "native" },
+  });
+  for (let i = 0; i < 100 && pendingProbes.length < 3; i++) await delay(10);
+  assert.equal(pendingProbes.length, 3);
+  pendingProbes[2]!({ stdout: JSON.stringify({ loggedIn: false }), stderr: "" });
+  assert.equal(await signOutLaunch, false);
+
+  // Now release the older matching positive probe from silent automatic recovery.
+  pendingProbes[1]!({ stdout: JSON.stringify({ loggedIn: true, email: "person@example.test" }), stderr: "" });
+  await delay(100);
+
+  const stillBlocked = store.readMeta("s_active_silent")!;
+  assert.ok(stillBlocked.providerAuthBlock, "active session must stay blocked after newer confirmed sign-out");
+  assert.equal(stillBlocked.status, "input_required");
+  assert.deepEqual(deliveredPrompts, [], "queued work must stay parked while the scope is signed out");
+});

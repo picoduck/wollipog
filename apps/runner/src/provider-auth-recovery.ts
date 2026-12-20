@@ -432,24 +432,31 @@ class NativeProviderAuthRecovery implements ProviderAuthRecoveryController {
   private readonly kill: typeof killTree;
   private readonly customSpawn: boolean;
   private readonly loginAccounts = new Map<string, { accountId: string; attempt: symbol }>();
-  /** In-flight auth revalidations coalesced by scope + generation + fingerprint so concurrent
-   * launches/relaunch campaigns share one provider CLI status check instead of spawning N duplicates. */
+  /** In-flight auth revalidations coalesced by scope + invalidation floor + fingerprint so
+   * concurrent launches/relaunch campaigns share one provider CLI status check instead of spawning
+   * N duplicates. */
   private readonly inFlightRevalidations = new Map<string, {
     scopeId: string;
+    probeSeq: number;
     promise: Promise<ProviderAuthObservation>;
     proofs: Promise<boolean>[];
   }>();
-  /** Monotonic per-scope generation counter fencing stale positive results against invalidation or
-   * newer non-authenticated observations. */
-  private readonly scopeGeneration = new Map<string, number>();
-  /** Monotonic per-scope sign-in counter bumped ONLY when managed sign-in mutates credentials, so
-   * stale pre-sign-in negative probes are discarded without letting inconclusive inspections
-   * suppress a confirmed sign-out when no sign-in occurred. */
+  /** Monotonic sequence assigned when each status probe starts so non-authenticated results only
+   * invalidate probes started at or before them, never newer probes (such as Retry after terminal
+   * sign-in). */
+  private nextProbeSeq = 0;
+  /** Highest probe sequence known to be invalid per scope. Any probe with `probeSeq <= floor`
+   * cannot return or cache a positive observation. */
+  private readonly invalidatedThroughSeq = new Map<string, number>();
+  /** Monotonic per-scope sign-in counter bumped ONLY when a managed sign-in completes, so stale
+   * pre-sign-in negative probes are discarded without letting inconclusive inspections suppress a
+   * confirmed sign-out when no sign-in occurred. */
   private readonly signInGeneration = new Map<string, number>();
   /** Short-TTL positive auth cache keyed by scope, binary stat, credential-env digest, and
    * credential-file stats so consecutive launches within 30s skip spawning status probes. */
   private readonly positiveAuthCache = new Map<string, {
     fingerprint: string;
+    probeSeq: number;
     observation: ProviderAuthObservation;
     expiresAt: number;
   }>();
@@ -470,14 +477,21 @@ class NativeProviderAuthRecovery implements ProviderAuthRecoveryController {
     this.customSpawn = deps.spawn !== undefined;
   }
 
-  private bumpScopeGeneration(scopeId: string): number {
-    const next = (this.scopeGeneration.get(scopeId) ?? 0) + 1;
-    this.scopeGeneration.set(scopeId, next);
-    this.positiveAuthCache.delete(scopeId);
-    for (const [key, entry] of this.inFlightRevalidations) {
-      if (entry.scopeId === scopeId) this.inFlightRevalidations.delete(key);
+  private invalidateScopeThrough(scopeId: string, throughSeq: number): void {
+    const prev = this.invalidatedThroughSeq.get(scopeId) ?? 0;
+    const floor = Math.max(prev, throughSeq);
+    if (floor > prev) {
+      this.invalidatedThroughSeq.set(scopeId, floor);
     }
-    return next;
+    const cached = this.positiveAuthCache.get(scopeId);
+    if (cached && cached.probeSeq <= floor) {
+      this.positiveAuthCache.delete(scopeId);
+    }
+    for (const [key, entry] of this.inFlightRevalidations) {
+      if (entry.scopeId === scopeId && entry.probeSeq <= floor) {
+        this.inFlightRevalidations.delete(key);
+      }
+    }
   }
 
   private bumpSignInGeneration(scopeId: string): number {
@@ -486,10 +500,10 @@ class NativeProviderAuthRecovery implements ProviderAuthRecoveryController {
     return next;
   }
 
-  /** Drop any cached positive auth result and fence in-flight probes for a credential scope
-   * (called on sign-in, auth failure, or explicit recovery). */
+  /** Drop any cached positive auth result and fence all probes started so far for a credential
+   * scope (called on sign-in, live provider auth failure, or explicit recovery). */
   invalidateScope(scopeId: string): void {
-    this.bumpScopeGeneration(scopeId);
+    this.invalidateScopeThrough(scopeId, this.nextProbeSeq);
   }
 
   private fileStatFingerprint(path: string): string {
@@ -650,15 +664,16 @@ class NativeProviderAuthRecovery implements ProviderAuthRecoveryController {
     const useRealCache = !this.injectedRun && !this.customSpawn;
     const fingerprint = useRealCache ? this.authCacheFingerprint(scope, meta) : null;
     const cacheable = useRealCache && fingerprint !== null;
-    const startedGeneration = this.scopeGeneration.get(scope.id) ?? 0;
+    const startedInvalidationFloor = this.invalidatedThroughSeq.get(scope.id) ?? 0;
     const startedSignInGeneration = this.signInGeneration.get(scope.id) ?? 0;
     if (cacheable && !options.fresh) {
       const cached = this.positiveAuthCache.get(scope.id);
-      if (cached && cached.fingerprint === fingerprint && Date.now() < cached.expiresAt) {
+      if (cached && cached.fingerprint === fingerprint && Date.now() < cached.expiresAt &&
+          cached.probeSeq > startedInvalidationFloor) {
         return cached.observation;
       }
     }
-    const flightKey = cacheable ? `${scope.id}\u0000${startedGeneration}\u0000${fingerprint}` : "";
+    const flightKey = cacheable ? `${scope.id}\u0000${startedInvalidationFloor}\u0000${fingerprint}` : "";
     if (cacheable && !options.fresh) {
       const existing = this.inFlightRevalidations.get(flightKey);
       if (existing) {
@@ -666,6 +681,7 @@ class NativeProviderAuthRecovery implements ProviderAuthRecoveryController {
         return existing.promise;
       }
     }
+    const probeSeq = ++this.nextProbeSeq;
     const proofs: Promise<boolean>[] = [];
     const fanOutObserver: ProviderProcessObserver = {
       onProcess: (proof) => {
@@ -700,38 +716,44 @@ class NativeProviderAuthRecovery implements ProviderAuthRecoveryController {
           observation = { status: "unknown" };
         }
       }
-      const currentGeneration = this.scopeGeneration.get(scope.id) ?? 0;
       if (observation.status === "authenticated") {
-        // Fence stale cached/coalesced (!options.fresh) positive results whenever the scope was
-        // invalidated or superseded while in flight. Explicit `{ fresh: true }` checks (Retry,
-        // post-sign-in recheck, approved launches) run their own uncoalesced CLI probe and return
-        // their own observed result while still skipping cache population if the generation moved.
-        if (!options.fresh && currentGeneration !== startedGeneration) {
+        // Any probe started at or before the scope's invalidation floor (from a newer failing
+        // probe, live provider auth failure, or sign-in) is stale and must neither cache nor
+        // return authenticated evidence. Probes started strictly AFTER that floor stay valid.
+        if (probeSeq <= (this.invalidatedThroughSeq.get(scope.id) ?? 0)) {
           return { status: "unknown" };
         }
-        if (cacheable && currentGeneration === startedGeneration) {
+        if (cacheable) {
           this.positiveAuthCache.set(scope.id, {
             fingerprint: fingerprint!,
+            probeSeq,
             observation,
             expiresAt: Date.now() + 30_000,
           });
         }
         return observation;
       }
-      if (currentGeneration === startedGeneration) {
-        // Only a probe from the current generation may invalidate shared positive cache state.
-        this.bumpScopeGeneration(scope.id);
+      // Advance the invalidation floor only through THIS probe's start sequence so newer probes
+      // (such as an explicit Retry started after terminal sign-in) are never clobbered by a
+      // delayed older denial, while older positive probes (probeSeq <= this probeSeq) are fenced.
+      // For Claude, only confirmed `unauthenticated` advances the floor; an inconclusive `unknown`
+      // only clears older cached positive entries without invalidating concurrent Retry probes.
+      if (observation.status === "unauthenticated" || scope.provider !== "claude") {
+        this.invalidateScopeThrough(scope.id, probeSeq);
+      } else {
+        const cached = this.positiveAuthCache.get(scope.id);
+        if (cached && cached.probeSeq <= probeSeq) this.positiveAuthCache.delete(scope.id);
       }
       if (observation.status === "unauthenticated" &&
           (this.signInGeneration.get(scope.id) ?? 0) !== startedSignInGeneration) {
-        // A managed sign-in occurred after this probe started; discard the stale pre-sign-in
+        // A managed sign-in completed after this probe started; discard the stale pre-sign-in
         // denial so launch preflight neither parks nor invalidates the post-sign-in recheck.
         return { status: "unknown" };
       }
       return observation;
     })();
     if (cacheable && !options.fresh) {
-      this.inFlightRevalidations.set(flightKey, { scopeId: scope.id, promise: run, proofs });
+      this.inFlightRevalidations.set(flightKey, { scopeId: scope.id, probeSeq, promise: run, proofs });
     }
     try {
       return await run;
@@ -747,7 +769,7 @@ class NativeProviderAuthRecovery implements ProviderAuthRecoveryController {
     if (scope?.provider !== "claude") {
       return { observation: await this.revalidate(meta, observer, { fresh: true }), emailSupported: false, email: null };
     }
-    const startedGeneration = this.scopeGeneration.get(scope.id) ?? 0;
+    const probeSeq = ++this.nextProbeSeq;
     const startedSignInGeneration = this.signInGeneration.get(scope.id) ?? 0;
     let stdout: string;
     try {
@@ -758,23 +780,27 @@ class NativeProviderAuthRecovery implements ProviderAuthRecoveryController {
         ? (error as { stdout?: unknown }).stdout
         : undefined;
       if (typeof partial !== "string") {
-        if ((this.scopeGeneration.get(scope.id) ?? 0) === startedGeneration) {
-          this.bumpScopeGeneration(scope.id);
-        }
+        const cached = this.positiveAuthCache.get(scope.id);
+        if (cached && cached.probeSeq <= probeSeq) this.positiveAuthCache.delete(scope.id);
         return { observation: { status: "unknown" }, emailSupported: true, email: null };
       }
       stdout = partial;
     }
     const inspected = claudeInspection({ stdout, stderr: "" }, this.digestKey, this.evidenceVersion);
-    const currentGeneration = this.scopeGeneration.get(scope.id) ?? 0;
-    if (inspected.observation.status !== "authenticated") {
-      if (currentGeneration === startedGeneration) {
-        this.bumpScopeGeneration(scope.id);
-      }
-      if (inspected.observation.status === "unauthenticated" &&
-          (this.signInGeneration.get(scope.id) ?? 0) !== startedSignInGeneration) {
+    if (inspected.observation.status === "authenticated") {
+      if (probeSeq <= (this.invalidatedThroughSeq.get(scope.id) ?? 0)) {
         return { observation: { status: "unknown" }, emailSupported: true, email: null };
       }
+      return { ...inspected, emailSupported: true };
+    }
+    if (inspected.observation.status === "unauthenticated") {
+      this.invalidateScopeThrough(scope.id, probeSeq);
+      if ((this.signInGeneration.get(scope.id) ?? 0) !== startedSignInGeneration) {
+        return { observation: { status: "unknown" }, emailSupported: true, email: null };
+      }
+    } else {
+      const cached = this.positiveAuthCache.get(scope.id);
+      if (cached && cached.probeSeq <= probeSeq) this.positiveAuthCache.delete(scope.id);
     }
     return { ...inspected, emailSupported: true };
   }
