@@ -12902,6 +12902,9 @@ export class SessionsService {
     // A malformed owner rule (#4137) is refused before any inspection or GitHub read it would waste.
     const ownerRule = normalizeWorkflowDecisionOwnerRule(request?.ownerRule);
     if (!ownerRule.ok) return fail(ownerRule.message, 400);
+    // A choice offered as an approval is refused before the credential screen or any forge read (v437).
+    const choice = this.newApprovalChoiceRefusalFor(sessionId, request);
+    if (choice) return fail(choice, 400);
     const normalized = normalizeWorkflowDecisionSnapshot(request?.resourceSnapshot);
     // Asking anyone to approve what no login may carry out helps no one (#4319). The exception replaces
     // an armed merge left out after arming, which is how its session gets its shell back.
@@ -16058,7 +16061,7 @@ export class SessionsService {
       && request.resourceSnapshot.kind === "question" ? request.resourceSnapshot.material : undefined;
     // New only, like the artifact rule below: an approval names one action, Approve or Do Not
     // Proceed, and a choice is a question (v437). A stored approval keeps its options.
-    const choice = newApprovalChoiceRefusal(request.resourceSnapshot);
+    const choice = this.newApprovalChoiceRefusalFor(sessionId, request);
     if (choice) return fail(choice, 400);
     const normalized = normalizeWorkflowDecisionSnapshot(handoffReport !== undefined
       ? { ...request.resourceSnapshot, material: undefined } : request.resourceSnapshot, internal?.trustedDerivedVideo);
@@ -16428,6 +16431,18 @@ export class SessionsService {
     return fail("Only a standalone session or a campaign's root Orchestrator can request an Owner Question or Owner Approval; campaign children use request_workflow_decision with implementation_question.", 409);
   }
 
+  /** Why a new approval request offering a choice is refused (v437), or null. A retry of a request
+   * this session already filed (one stored before v437 included) is not new: it goes on to the
+   * ordinary replay comparison, which returns the stored occurrence on an exact match and refuses
+   * different content. */
+  private newApprovalChoiceRefusalFor(sessionId: string, request: { requestId?: unknown; resourceSnapshot?: unknown } | null | undefined): string | null {
+    const refusal = newApprovalChoiceRefusal(request?.resourceSnapshot);
+    if (!refusal || typeof request?.requestId !== "string" || !request.requestId) return refusal;
+    const existing = this.db.workflowDecisionByRequestId(sessionId, request.requestId);
+    const category = (request.resourceSnapshot as { category?: unknown }).category;
+    return existing && existing.category === category ? null : refusal;
+  }
+
   /** A Full Control root, Custom campaign root, or standalone session asks its authenticated owner
    * a question or generic Owner Approval (#4064, #4894). An Owner Question may also be answered
    * through the owner's scoped Assistant grant. On an Orchestrator root its card waits without
@@ -16469,7 +16484,7 @@ export class SessionsService {
       });
     }
     // Refused before the credential screen spends a Decision Model call on it (v437).
-    const choice = newApprovalChoiceRefusal(snapshot);
+    const choice = this.newApprovalChoiceRefusalFor(sessionId, { requestId: request.requestId, resourceSnapshot: snapshot });
     if (choice) return fail<WorkflowDecisionView>(choice, 400);
     const normalized = normalizeWorkflowDecisionSnapshot(snapshot);
     if (!normalized.ok || normalized.data?.category !== "owner_decision") return failAs(normalized);

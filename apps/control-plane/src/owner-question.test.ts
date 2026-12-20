@@ -627,6 +627,48 @@ test("an Owner Approval stored with several options before v437 can still be ans
   } finally { h.db.close(); }
 });
 
+test("an exact retry of an approval stored with several options before v437 returns it, on both routes (v437 review)", async () => {
+  const h = harness();
+  try {
+    const count = (table: string) => (h.db.raw().prepare(`SELECT COUNT(*) AS n FROM ${table}`).get() as { n: number }).n;
+    /** Rewrite a one-option approval the way a pre-v437 control plane stored its two-option request. */
+    const rewrite = (occurrenceId: string, options: Array<{ optionId: string; label: string }>) => {
+      const legacy = { ...h.db.workflowDecisionByOccurrence(occurrenceId)!.resourceSnapshot, options };
+      h.db.raw().prepare("UPDATE workflow_decisions SET resource_snapshot=?, resource_digest=? WHERE occurrence_id=?")
+        .run(JSON.stringify(legacy), auditDigest(legacy)!, occurrenceId);
+    };
+    const ownerOptions = [{ optionId: "merge", label: "Merge" }, { optionId: "hold", label: "Hold" }];
+    const owner = await h.askApproval("owner-retry");
+    assert.ok(owner.ok && owner.data);
+    rewrite(owner.data.occurrenceId, ownerOptions);
+    const ownerRetry = await h.svc.createOwnerDecision("root", { requestId: "owner-retry", resourceKey: "owner-retry",
+      question: "May the campaign merge #7 with the acknowledged risk?", options: ownerOptions });
+    assert.ok(ownerRetry.ok && ownerRetry.data, ownerRetry.error ?? "the retry returns the stored approval");
+    assert.equal(ownerRetry.data.occurrenceId, owner.data.occurrenceId);
+
+    const childOptions = [{ optionId: "a", label: "Approach A" }, { optionId: "b", label: "Approach B" }];
+    const childRequest = (requestId: string, options: Array<{ optionId: string; label: string }>) => h.svc.createWorkflowDecisionWithVideo("child",
+      { requestId, resourceKey: requestId, resourceSnapshot: { category: "implementation_question", question: "Which approach?", options } });
+    const child = await childRequest("child-retry", [childOptions[0]!]);
+    assert.ok(child.ok && child.data, child.error ?? "created");
+    rewrite(child.data.occurrenceId, childOptions);
+    const before = { decisions: count("workflow_decisions"), screens: count("decision_occurrences") };
+    const childRetry = await childRequest("child-retry", childOptions);
+    assert.ok(childRetry.ok && childRetry.data, childRetry.error ?? "the retry returns the stored approval");
+    assert.equal(childRetry.data.occurrenceId, child.data.occurrenceId);
+    assert.equal(count("workflow_decisions"), before.decisions, "no second occurrence");
+
+    // A fresh choice is still refused, before any Decision Model screen or stored record.
+    const beforeFresh = { decisions: count("workflow_decisions"), screens: count("decision_occurrences") };
+    const fresh = await childRequest("child-fresh", childOptions);
+    assert.equal(fresh.status, 400);
+    assert.match(fresh.error!, /an approval names exactly one action/u);
+    assert.deepEqual({ decisions: count("workflow_decisions"), screens: count("decision_occurrences") }, beforeFresh,
+      "a refused choice is never screened or stored");
+    assert.equal(h.db.workflowDecisionByRequestId("child", "child-fresh"), null);
+  } finally { h.db.close(); }
+});
+
 test("the audit records an Owner Question's answer and its dismissal by the owner, without the owner's words (#4270)", async () => {
   const h = harness();
   try {
