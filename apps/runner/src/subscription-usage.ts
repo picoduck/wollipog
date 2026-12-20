@@ -23,7 +23,7 @@ import {
 } from "@wollipog/protocol";
 import { JsonRpcPeer } from "./jsonrpc.js";
 import { killTree, spawnAgent, type AgentProcess, type SpawnIsolation } from "./spawn.js";
-import type { DriverLiveSubscriptionUsage, DriverSubscriptionUsageUpdate } from "./drivers/driver.js";
+import type { DriverSubscriptionUsageUpdate } from "./drivers/driver.js";
 import { agentForProviderAccount, providerForDriver } from "./provider-accounts.js";
 import { harnessChoiceFor, selectedHarnessAgent } from "./harness-selection.js";
 import { launchTargetStillMatches } from "./discovery/resolve.js";
@@ -35,9 +35,6 @@ import { probeAntigravitySubscriptionUsage } from "./antigravity-subscription-us
 type JsonRecord = Record<string, unknown>;
 
 export const SUBSCRIPTION_USAGE_PROBE_TIMEOUT_MS = 8_000;
-/** Shared live-driver read budget so an unresponsive live peer still leaves ample headroom for
- * the cold fallback probe and cleanup inside the control plane's single-source deadline (#5346). */
-export const SUBSCRIPTION_USAGE_LIVE_READ_TIMEOUT_MS = 1_500;
 export const SUBSCRIPTION_USAGE_REFRESH_DEDUPE_MS = 15_000;
 export const SUBSCRIPTION_USAGE_AUTO_BACKOFF_INITIAL_MS = 5 * 60_000;
 export const SUBSCRIPTION_USAGE_AUTO_BACKOFF_MAX_MS = 30 * 60_000;
@@ -51,6 +48,9 @@ export interface SubscriptionUsageRefreshOptions {
   staleOnly?: boolean;
   /** Soft freshness ceiling in ms for staleOnly refreshes. */
   maxAgeMs?: number;
+  /** Optional caller deadline budget in ms (defaults to `SUBSCRIPTION_USAGE_PROBE_TIMEOUT_MS` for
+   * targeted single-source Codex refreshes so queued/slow operations stay within the RPC timeout). */
+  timeoutMs?: number;
 }
 const MAX_PROVIDER_BUCKETS = 64;
 const MAX_WINDOW_DURATION_MINUTES = 2 * 365 * 24 * 60;
@@ -893,6 +893,12 @@ export class ClaudeUsageUnsupportedError extends Error {
   }
 }
 
+class SubscriptionRefreshTimeoutError extends Error {
+  constructor(message = "subscription usage refresh timed out") {
+    super(message);
+  }
+}
+
 /** Asks a locked-down Claude Code for its plan usage with the `get_usage` control request, which it
  * answers from claude.ai itself. No user message is sent, so no turn can start, and Wollipog never
  * reads the credentials. Resolves to the reply body; the process is always reaped. */
@@ -1047,18 +1053,6 @@ export interface SubscriptionUsageManagerOptions {
     context: AntigravityCredentialContext;
     release: () => void;
   } | null;
-  /** Optional live-session usage reader reusing an already-running eligible host Codex driver. */
-  readLiveUsage?: (
-    source: {
-      agent: AgentDefinition;
-      provider: "codex";
-      providerAccountId?: string;
-      sourceId: string;
-      env: Record<string, string>;
-      expectedSubscriptionIdentity?: string;
-    },
-    timeoutMs: number,
-  ) => Promise<DriverLiveSubscriptionUsage | null>;
   /** Runner process environment inherited by native probe spawns (defaults to `process.env`). */
   runnerEnvironment?: NodeJS.ProcessEnv;
   /** Called when an Antigravity executable's on-disk identity changed since setup verified it. */
@@ -1112,6 +1106,7 @@ export class SubscriptionUsageManager {
   private readonly activeSourceProbes = new Map<string, {
     selectionGeneration: number;
     sourceGeneration: number;
+    completedForGen: boolean;
     promise: Promise<void>;
   }>();
   private refreshPromise: Promise<SubscriptionUsageSnapshot[]> | null = null;
@@ -1187,30 +1182,53 @@ export class SubscriptionUsageManager {
       (providerAccountId === undefined || source.providerAccountId === providerAccountId));
   }
 
+  private async raceWithDeadline<T>(
+    promise: Promise<T>,
+    deadlineAt: number | undefined,
+  ): Promise<{ timedOut: true } | { timedOut: false; value: T }> {
+    if (deadlineAt === undefined) {
+      return { timedOut: false, value: await promise };
+    }
+    const remainingMs = deadlineAt - Date.now();
+    if (remainingMs <= 0) return { timedOut: true };
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        promise.then((value) => ({ timedOut: false as const, value })),
+        new Promise<{ timedOut: true }>((resolveTimeout) => {
+          timer = setTimeout(() => resolveTimeout({ timedOut: true }), remainingMs);
+          timer.unref?.();
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   private async refreshIdentity(
     source: SubscriptionSource,
     selectionGeneration: number,
     force = false,
-  ): Promise<{ verified: boolean; failed: boolean; identity?: string }> {
+  ): Promise<{ verified: boolean; failed: boolean; targetChanged: boolean; identity?: string }> {
     const resolve = this.options.resolveSubscriptionIdentity;
     if (!resolve || this.shuttingDown || selectionGeneration !== this.selectionGeneration) {
-      return { verified: false, failed: false, identity: this.identities.get(source.sourceId) };
+      return { verified: false, failed: false, targetChanged: false, identity: this.identities.get(source.sourceId) };
     }
     const initial = this.initialSnapshot(source);
     const state = initial.state;
     if (source.agent.available !== true || state === "unsupported" || state === "unauthenticated" || state === "not_applicable") {
       this.applyIdentity(source, undefined);
-      return { verified: false, failed: false };
+      return { verified: false, failed: false, targetChanged: false };
     }
     if (source.provider === "claude" && this.launchTargetChanged(source, initial)) {
-      return { verified: false, failed: false, identity: this.identities.get(source.sourceId) };
+      return { verified: false, failed: false, targetChanged: true, identity: this.identities.get(source.sourceId) };
     }
     const now = this.now();
     if (!force && now - (this.lastIdentityReadAt.get(source.sourceId) ?? -Infinity) < SUBSCRIPTION_USAGE_REFRESH_DEDUPE_MS) {
       const identity = this.identities.get(source.sourceId);
       const verified = Boolean(identity) &&
         now - (this.lastIdentityVerifiedAt.get(source.sourceId) ?? -Infinity) < SUBSCRIPTION_USAGE_REFRESH_DEDUPE_MS;
-      return { verified, failed: false, identity };
+      return { verified, failed: false, targetChanged: false, identity };
     }
     this.lastIdentityReadAt.set(source.sourceId, now);
     const kill = this.options.killProbe ?? killTree;
@@ -1256,19 +1274,21 @@ export class SubscriptionUsageManager {
           onFinish: (child) => this.activeProbeChildren.delete(child),
         },
       });
-      if (!isCurrent()) return { verified: false, failed: false, identity: this.identities.get(source.sourceId) };
+      if (!isCurrent()) {
+        return { verified: false, failed: false, targetChanged: false, identity: this.identities.get(source.sourceId) };
+      }
       const fingerprint = subscriptionIdentityFingerprint(identity);
       this.applyIdentity(source, fingerprint);
       if (fingerprint) this.lastIdentityVerifiedAt.set(source.sourceId, now);
       else this.lastIdentityVerifiedAt.delete(source.sourceId);
-      return { verified: Boolean(fingerprint), failed: false, identity: fingerprint };
+      return { verified: Boolean(fingerprint), failed: false, targetChanged: false, identity: fingerprint };
     } catch (error) {
       this.lastIdentityVerifiedAt.delete(source.sourceId);
       const targetChanged = error instanceof Error && error.message === "subscription identity executable changed";
       if (isCurrent() && !targetChanged) {
         this.options.log?.(`subscription identity read failed for ${source.agent.id}: ${errorText(error)}`);
       }
-      return { verified: false, failed: !targetChanged, identity: this.identities.get(source.sourceId) };
+      return { verified: false, failed: !targetChanged, targetChanged, identity: this.identities.get(source.sourceId) };
     } finally {
       try {
         await authorization?.settle?.(children);
@@ -1830,8 +1850,8 @@ export class SubscriptionUsageManager {
     if (sources.length === 0) throw new Error("provider account is not configured");
     if (!options?.staleOnly) this.startClaudeIdentityRefresh(providerAccountId);
     const deadlineAt = sources.length === 1 && sources[0]?.provider === "codex"
-      ? Date.now() + SUBSCRIPTION_USAGE_PROBE_TIMEOUT_MS
-      : undefined;
+      ? Date.now() + (options?.timeoutMs ?? SUBSCRIPTION_USAGE_PROBE_TIMEOUT_MS)
+      : (options?.timeoutMs !== undefined ? Date.now() + options.timeoutMs : undefined);
     await this.refreshSourcesInLanes(sources, selectionGeneration, options, undefined, undefined, deadlineAt);
     return this.inventory();
   }
@@ -1849,8 +1869,8 @@ export class SubscriptionUsageManager {
       void this.refreshIdentities((candidate) => candidate.sourceId === sourceId);
     }
     const deadlineAt = source.provider === "codex"
-      ? Date.now() + SUBSCRIPTION_USAGE_PROBE_TIMEOUT_MS
-      : undefined;
+      ? Date.now() + (options?.timeoutMs ?? SUBSCRIPTION_USAGE_PROBE_TIMEOUT_MS)
+      : (options?.timeoutMs !== undefined ? Date.now() + options.timeoutMs : undefined);
     await this.refreshSource(source, selectionGeneration, options, undefined, deadlineAt);
     return this.inventory();
   }
@@ -2025,59 +2045,85 @@ export class SubscriptionUsageManager {
     if (!this.probed(source)) return;
     for (let attempt = 0; attempt < 4; attempt++) {
       if (this.shuttingDown || selectionGeneration !== this.selectionGeneration) return;
-      if (deadlineAt !== undefined && Date.now() >= deadlineAt) return;
+      if (deadlineAt !== undefined && Date.now() >= deadlineAt) {
+        throw new Error("subscription usage refresh timed out");
+      }
       const liveSource = this.sources().find((candidate) => candidate.sourceId === source.sourceId);
       if (!liveSource || !this.probed(liveSource)) return;
       source = liveSource;
       const sourceGen = this.sourceGeneration.get(source.sourceId) ?? 0;
       const active = this.activeSourceProbes.get(source.sourceId);
       if (active) {
-        await active.promise;
-        if (active.selectionGeneration === selectionGeneration && active.sourceGeneration === sourceGen) {
-          if (!this.shuttingDown &&
-              this.selectionGeneration === selectionGeneration &&
-              (this.sourceGeneration.get(source.sourceId) ?? 0) === sourceGen) {
+        const waited = await this.raceWithDeadline(active.promise, deadlineAt);
+        if (waited.timedOut) throw new Error("subscription usage refresh timed out");
+        if (active.completedForGen &&
+            active.selectionGeneration === selectionGeneration &&
+            active.sourceGeneration === sourceGen &&
+            (this.sourceGeneration.get(source.sourceId) ?? 0) === sourceGen) {
+          if (!this.shuttingDown && this.selectionGeneration === selectionGeneration) {
             probedOut?.set(source.sourceId, sourceGen);
           }
           return;
         }
+        // Active probe either expired before running, was superseded by a generation bump, or
+        // released a stale HOME lane; loop to probe or join the current generation.
         continue;
       }
       if (!this.shouldProbeSource(source, options)) return;
       const laneKey = this.providerHomeLaneKey(source);
-      let executedForGen = false;
-      let laneTimedOut = false;
+      const entry = {
+        selectionGeneration,
+        sourceGeneration: sourceGen,
+        completedForGen: false,
+        promise: Promise.resolve(),
+      };
+      let ranProbe = false;
       const run = this.runInHomeLane(laneKey, async () => {
         if (this.shuttingDown || selectionGeneration !== this.selectionGeneration) return;
         if ((this.sourceGeneration.get(source.sourceId) ?? 0) !== sourceGen) return;
         const currentAtRun = this.sources().find((candidate) => candidate.sourceId === source.sourceId);
         if (!currentAtRun || !this.probed(currentAtRun)) return;
-        executedForGen = true;
+        // Re-verify the effective provider HOME after acquiring the lane: if a symlink repointed
+        // while waiting, release this lane without launching and let the loop acquire the new lane.
+        if (this.providerHomeLaneKey(currentAtRun) !== laneKey) return;
+        ranProbe = true;
         if (currentAtRun.provider === "codex") await this.refreshCodex(currentAtRun, selectionGeneration, deadlineAt);
         else if (currentAtRun.provider === "antigravity") await this.refreshAntigravity(currentAtRun, selectionGeneration);
         else await this.refreshClaude(currentAtRun, selectionGeneration);
-      }, deadlineAt);
-      const entry = { selectionGeneration, sourceGeneration: sourceGen, promise: run };
-      this.activeSourceProbes.set(source.sourceId, entry);
-      try {
-        await run;
-        if (deadlineAt !== undefined && Date.now() >= deadlineAt && !executedForGen) {
-          laneTimedOut = true;
+        if (!this.shuttingDown &&
+            this.selectionGeneration === selectionGeneration &&
+            (this.sourceGeneration.get(source.sourceId) ?? 0) === sourceGen) {
+          entry.completedForGen = true;
         }
-        if (executedForGen &&
+      }, deadlineAt).finally(() => {
+        if (this.activeSourceProbes.get(source.sourceId) === entry) {
+          this.activeSourceProbes.delete(source.sourceId);
+        }
+      });
+      // Prevent unhandled rejection if a targeted caller times out via raceWithDeadline before run settles.
+      const sharedRun = run.catch(() => {});
+      entry.promise = sharedRun;
+      this.activeSourceProbes.set(source.sourceId, entry);
+      const waited = await this.raceWithDeadline(run, deadlineAt);
+      if (waited.timedOut) {
+        // The underlying probe/cleanup keeps holding activeHomeLanes until settle() completes,
+        // while the targeted caller returns promptly within its RPC budget.
+        throw new SubscriptionRefreshTimeoutError();
+      }
+      if (ranProbe) {
+        if (entry.completedForGen &&
             !this.shuttingDown &&
             this.selectionGeneration === selectionGeneration &&
             (this.sourceGeneration.get(source.sourceId) ?? 0) === sourceGen) {
           probedOut?.set(source.sourceId, sourceGen);
         }
-      } finally {
-        if (this.activeSourceProbes.get(source.sourceId) === entry) {
-          this.activeSourceProbes.delete(source.sourceId);
-        }
+        return;
       }
-      if (executedForGen || laneTimedOut) return;
-      // The source's generation changed while waiting for its HOME lane; loop to probe the current
-      // generation (important for targeted refreshes that have no outer convergence pass).
+      if (deadlineAt !== undefined && Date.now() >= deadlineAt) {
+        throw new Error("subscription usage refresh timed out");
+      }
+      // The source's generation or effective HOME symlink changed while waiting for its lane;
+      // loop to acquire the current lane and probe the current generation.
     }
   }
 
@@ -2321,19 +2367,16 @@ export class SubscriptionUsageManager {
     if (nowBeforeIdentity - (this.lastProbeAt.get(source.sourceId) ?? -Infinity) < SUBSCRIPTION_USAGE_REFRESH_DEDUPE_MS) return;
     // Verify the discovered executable identity before launching either `claude auth status` or `get_usage`.
     if (this.launchTargetChanged(source, initialBeforeIdentity)) return;
-    let identityCheck: { verified: boolean; failed: boolean; identity?: string } = {
+    let identityCheck: { verified: boolean; failed: boolean; targetChanged: boolean; identity?: string } = {
       verified: true,
       failed: false,
+      targetChanged: false,
       identity: undefined,
     };
     if (this.options.resolveSubscriptionIdentity) {
       // First, so a sign-in that changed the subscription clears the old windows before the new ones.
       identityCheck = await this.refreshIdentity(source, selectionGeneration);
-      if (!isCurrent()) return;
-      // Re-check whether the executable changed during the identity authorization wait.
-      if (this.snapshots.get(source.sourceId)?.detail === "The harness installation changed; retry after Machine rediscovery.") {
-        return;
-      }
+      if (!isCurrent() || identityCheck.targetChanged) return;
     }
     const initial = this.initialSnapshot(source);
     if (source.agent.available !== true || initial.state === "unsupported" ||
@@ -2454,6 +2497,7 @@ export class SubscriptionUsageManager {
           };
       this.snapshots.set(source.sourceId, failed);
       this.publish(failed);
+      if (error instanceof SubscriptionRefreshTimeoutError) throw error;
     } finally {
       try {
         await authorization?.settle?.(probeChildren);
@@ -2471,14 +2515,9 @@ export class SubscriptionUsageManager {
     if (this.shuttingDown || selectionGeneration !== this.selectionGeneration ||
         !this.sources().some((current) => current.sourceId === source.sourceId &&
           current.agent.id === source.agent.id)) return;
-    let identityCheck: { verified: boolean; failed: boolean; identity?: string } = {
-      verified: true,
-      failed: false,
-      identity: undefined,
-    };
     if (this.options.resolveSubscriptionIdentity) {
       // First, so a sign-in that changed the subscription clears the old windows before the new ones.
-      identityCheck = await this.refreshIdentity(source, selectionGeneration);
+      await this.refreshIdentity(source, selectionGeneration);
       if (this.shuttingDown || selectionGeneration !== this.selectionGeneration) return;
     }
     const initial = this.initialSnapshot(source);
@@ -2514,92 +2553,43 @@ export class SubscriptionUsageManager {
         this.publish(notApplicable);
         return;
       }
-      let result: CodexSubscriptionProbeResult | null = null;
-      let elapsedLiveMs = 0;
-      const canVerifyLiveIdentity = !this.options.resolveSubscriptionIdentity ||
-        (identityCheck.verified && Boolean(identityCheck.identity));
-      const remainingForLiveMs = deadlineAt !== undefined
-        ? Math.min(SUBSCRIPTION_USAGE_LIVE_READ_TIMEOUT_MS, Math.max(0, deadlineAt - Date.now()))
-        : Math.min(SUBSCRIPTION_USAGE_LIVE_READ_TIMEOUT_MS, SUBSCRIPTION_USAGE_PROBE_TIMEOUT_MS);
-      if (
-        remainingForLiveMs > 0 &&
-        canVerifyLiveIdentity &&
-        this.options.readLiveUsage &&
-        !this.launchTargetChanged(source, initial)
-      ) {
-        const liveStart = Date.now();
-        const live = await this.options.readLiveUsage(
-          {
-            agent: source.agent,
-            provider: "codex",
-            ...(source.providerAccountId ? { providerAccountId: source.providerAccountId } : {}),
-            sourceId: source.sourceId,
-            env,
-            ...(identityCheck.identity !== undefined
-              ? { expectedSubscriptionIdentity: identityCheck.identity }
-              : {}),
-          },
-          remainingForLiveMs,
-        ).catch(() => null);
-        elapsedLiveMs = Math.max(0, Date.now() - liveStart);
-        if (this.shuttingDown || selectionGeneration !== this.selectionGeneration || !this.isCurrentSource(source)) return;
-        const liveIdentityMatches = !this.options.resolveSubscriptionIdentity ||
-          (Boolean(identityCheck.identity) && live?.subscriptionIdentity === identityCheck.identity);
-        // Only accept a verified `available` reading from an identity-matched live driver; any
-        // mismatch, non-available state, or malformed payload falls back to the isolated cold probe.
-        if (liveIdentityMatches && live?.provider === "codex" && live.state === "available" && live.rateLimits !== undefined) {
-          const livePreview = normalizeCodexRateLimits(
-            live.rateLimits,
-            {
-              sourceId: source.sourceId,
-              runnerId: this.options.runnerId,
-              agentId: source.agent.id,
-              ...(source.providerAccountId ? { providerAccountId: source.providerAccountId } : {}),
-            },
-            this.now(),
-          );
-          if (livePreview) {
-            result = {
-              state: "available",
-              ...(live.plan !== undefined ? { plan: live.plan } : {}),
-              ...(live.accountLabel !== undefined ? { accountLabel: live.accountLabel } : {}),
-              rateLimits: live.rateLimits,
-            };
-          }
-        }
+      if (deadlineAt !== undefined && Date.now() >= deadlineAt) {
+        throw new SubscriptionRefreshTimeoutError("codex subscription usage probe timed out waiting for budget");
       }
-      if (!result) {
-        if (deadlineAt !== undefined && Date.now() >= deadlineAt) {
-          throw new Error("codex subscription usage probe timed out waiting for budget");
-        }
-        authorization = await this.options.authorizeProbe?.(source.agent, env, source.sourceId);
-        if (!authorization) throw new Error("subscription usage probe authorization is unavailable");
-        if (this.shuttingDown || selectionGeneration !== this.selectionGeneration || !this.isCurrentSource(source)) return;
-        if (this.launchTargetChanged(source, initial)) return;
-        // Budget lane wait, authorization, and live-read elapsed time so total probe work stays
-        // within SUBSCRIPTION_USAGE_PROBE_TIMEOUT_MS, preserving settlement margin inside RPC timeout.
-        const coldTimeoutMs = deadlineAt !== undefined
-          ? deadlineAt - Date.now()
-          : Math.max(1_000, SUBSCRIPTION_USAGE_PROBE_TIMEOUT_MS - elapsedLiveMs);
-        if (coldTimeoutMs <= 0) {
-          throw new Error("codex subscription usage probe timed out before launch");
-        }
-        result = await (this.options.probeCodex ?? probeCodexSubscriptionUsage)(
-          source.agent,
-          env,
-          coldTimeoutMs,
-          {
-            kill: this.options.killProbe ?? killTree,
-            onSpawn: (child) => {
-              probeChildren.push(child);
-              this.activeProbeChildren.add(child);
-              if (this.shuttingDown) (this.options.killProbe ?? killTree)(child);
-            },
-            onFinish: (child) => this.activeProbeChildren.delete(child),
-          },
-          authorization,
-        );
+      const authPromise = this.options.authorizeProbe
+        ? Promise.resolve(this.options.authorizeProbe(source.agent, env, source.sourceId))
+        : Promise.resolve(undefined);
+      const authOutcome = await this.raceWithDeadline(authPromise, deadlineAt);
+      if (authOutcome.timedOut) {
+        // Any late authorization grant settles once with zero spawned children.
+        void authPromise.then((late) => late?.settle?.([]).catch(() => {}), () => {});
+        throw new SubscriptionRefreshTimeoutError("codex subscription usage probe timed out waiting for authorization");
       }
+      authorization = authOutcome.value;
+      if (!authorization) throw new Error("subscription usage probe authorization is unavailable");
+      if (this.shuttingDown || selectionGeneration !== this.selectionGeneration || !this.isCurrentSource(source)) return;
+      if (this.launchTargetChanged(source, initial)) return;
+      const coldTimeoutMs = deadlineAt !== undefined
+        ? deadlineAt - Date.now()
+        : SUBSCRIPTION_USAGE_PROBE_TIMEOUT_MS;
+      if (coldTimeoutMs <= 0) {
+        throw new SubscriptionRefreshTimeoutError("codex subscription usage probe timed out before launch");
+      }
+      const result = await (this.options.probeCodex ?? probeCodexSubscriptionUsage)(
+        source.agent,
+        env,
+        coldTimeoutMs,
+        {
+          kill: this.options.killProbe ?? killTree,
+          onSpawn: (child) => {
+            probeChildren.push(child);
+            this.activeProbeChildren.add(child);
+            if (this.shuttingDown) (this.options.killProbe ?? killTree)(child);
+          },
+          onFinish: (child) => this.activeProbeChildren.delete(child),
+        },
+        authorization,
+      );
       if (this.shuttingDown || selectionGeneration !== this.selectionGeneration || !this.isCurrentSource(source)) return;
       const fetchedAt = this.now();
       this.lastProbeAt.set(source.sourceId, fetchedAt);
@@ -2665,6 +2655,7 @@ export class SubscriptionUsageManager {
           };
       this.snapshots.set(source.sourceId, failed);
       this.publish(failed);
+      if (error instanceof SubscriptionRefreshTimeoutError) throw error;
     } finally {
       try {
         await authorization?.settle?.(probeChildren);

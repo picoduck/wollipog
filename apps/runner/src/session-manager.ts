@@ -180,7 +180,6 @@ import type {
   DriverBackgroundTerminalJob,
   DriverBackgroundWorkUpdate,
   DriverCallbacks,
-  DriverLiveSubscriptionUsage,
   DriverOptions,
   DriverSteerResult,
   DriverSubscriptionUsageUpdate,
@@ -928,10 +927,6 @@ interface ActiveSession {
   policyHookDecisionEvents?: Map<string, { payload: PolicyHookDecisionEvent; eventSeq: number }>;
   /** A runner-side threshold cancelled this turn. Queued prompts remain held until CP re-arms. */
   governanceTripped?: "cost_budget" | "max_tool_calls";
-  /** One-way canonical subscription fingerprint bound to a live Codex app-server process
-   * (verified both immediately before and immediately after initialization) so live subscription
-   * usage queries never attribute an older process's allowances to a switched account (#5346). */
-  launchSubscriptionIdentity?: string;
   /** Exact content-free crossing evidence. Pin every field in memory so a reconnect cannot report
    * a later metadata edit as though it were the threshold that actually cancelled this turn. */
   governanceTrip?: Omit<GovernanceTrippedMessage, "type" | "sessionId">;
@@ -7463,161 +7458,6 @@ export class SessionManager {
     } };
   }
 
-  private resolveLaunchSubscriptionIdentity?: (
-    agent: Pick<AgentDefinition, "id" | "command" | "args" | "driver" | "context">,
-    provider: "codex",
-    env: Record<string, string>,
-  ) => Promise<string | undefined>;
-
-  setLaunchSubscriptionIdentityResolver(
-    resolver?: (
-      agent: Pick<AgentDefinition, "id" | "command" | "args" | "driver" | "context">,
-      provider: "codex",
-      env: Record<string, string>,
-    ) => Promise<string | undefined>,
-  ): void {
-    this.resolveLaunchSubscriptionIdentity = resolver;
-  }
-
-  /** Answer a read-only subscription usage probe over an already-running eligible host Codex
-   * app-server driver matching the exact agent executable, context, account binding, execution
-   * target, subscription identity, and effective canonical provider HOME. Shares a single bounded
-   * deadline across candidates so cold fallback still completes well inside the RPC deadline. */
-  async readLiveSubscriptionUsage(
-    agent: AgentDefinition,
-    provider: "codex",
-    providerAccountId: string | undefined,
-    env: Record<string, string>,
-    timeoutMs: number,
-    expectedSubscriptionIdentity?: string,
-  ): Promise<DriverLiveSubscriptionUsage | null> {
-    if (this.shuttingDown) return null;
-    const context = agent.context ?? { kind: "native" as const };
-    const expectedContextKey = context.kind === "wsl" ? `wsl:${context.distro}` : "native";
-    const expectedDriver = agent.driver ?? "acp";
-    const expectedArgs = JSON.stringify(agent.args ?? []);
-    const expectedProfileId = providerAccountId
-      ? this.providerAccounts().find((candidate) => candidate.id === providerAccountId)?.profile?.id
-      : undefined;
-    const authEnvKeys = ["OPENAI_API_KEY", "OPENAI_BASE_URL"] as const;
-    const expectedHome = context.kind === "native"
-      ? (() => {
-          try {
-            return providerHomeLeaseTarget({
-              driver: expectedDriver,
-              command: agent.command,
-              context,
-              env: providerHomeLeaseEnv({ context, env }, this.runnerEnvironment),
-            });
-          } catch {
-            return undefined;
-          }
-        })()
-      : null;
-    if (context.kind === "native" && expectedHome === undefined) return null;
-    const candidates: ActiveSession[] = [];
-    for (const active of this.active.values()) {
-      if (
-        !active.providerReady ||
-        active.providerLaunchPending ||
-        active.status === "stopped" ||
-        active.status === "failed" ||
-        this.loggingOut.has(active.sessionId) ||
-        !active.client.readSubscriptionUsage ||
-        active.client.providerProcessLive?.() === false
-      ) {
-        continue;
-      }
-      if (expectedSubscriptionIdentity !== undefined &&
-          active.launchSubscriptionIdentity !== expectedSubscriptionIdentity) {
-        continue;
-      }
-      const activeContextKey = active.context.kind === "wsl" ? `wsl:${active.context.distro}` : "native";
-      if (activeContextKey !== expectedContextKey) continue;
-      const meta = this.store.readMeta(active.sessionId);
-      if (
-        !meta ||
-        meta.review ||
-        (meta.executionTarget?.adapter ?? "host") !== "host" ||
-        meta.agentId !== agent.id ||
-        (meta.driver ?? "acp") !== expectedDriver ||
-        meta.command !== agent.command ||
-        JSON.stringify(meta.args ?? []) !== expectedArgs ||
-        (meta.providerAccountId ?? undefined) !== (providerAccountId ?? undefined) ||
-        (expectedProfileId !== undefined && meta.providerProfileId !== expectedProfileId)
-      ) {
-        continue;
-      }
-      if (authEnvKeys.some((key) => (active.launchEnv[key] ?? undefined) !== (env[key] ?? undefined))) {
-        continue;
-      }
-      if (context.kind === "native") {
-        let activeHome: ReturnType<typeof providerHomeLeaseTarget> | undefined;
-        const activeEffectiveEnv = providerHomeLeaseEnv({ context: active.context, env: active.launchEnv }, this.runnerEnvironment);
-        try {
-          activeHome = providerHomeLeaseTarget({
-            driver: expectedDriver,
-            command: meta.command,
-            context: active.context,
-            env: activeEffectiveEnv,
-          });
-        } catch {
-          continue;
-        }
-        const expectedEffectiveEnv = providerHomeLeaseEnv({ context, env }, this.runnerEnvironment);
-        const canonicalCredentialDir = (
-          target: ReturnType<typeof providerHomeLeaseTarget> | undefined,
-          effectiveEnv: Record<string, string>,
-        ) => {
-          if (!target) return undefined;
-          const rawDir = target.provider === "codex"
-            ? (effectiveEnv.CODEX_HOME?.trim() || join(target.home, ".codex"))
-            : (effectiveEnv.CLAUDE_CONFIG_DIR?.trim() || join(target.home, ".claude"));
-          let resolved = resolve(rawDir);
-          try { resolved = realpathSync(rawDir); } catch { /* keep resolved */ }
-          return process.platform === "win32" ? resolved.toLowerCase() : resolved;
-        };
-        if (canonicalCredentialDir(expectedHome, expectedEffectiveEnv) !== canonicalCredentialDir(activeHome, activeEffectiveEnv) ||
-            expectedHome?.provider !== activeHome?.provider) {
-          continue;
-        }
-      } else {
-        if (
-          (active.launchEnv.HOME ?? undefined) !== (env.HOME ?? undefined) ||
-          (active.launchEnv.CODEX_HOME ?? undefined) !== (env.CODEX_HOME ?? undefined) ||
-          (active.launchEnv.CLAUDE_CONFIG_DIR ?? undefined) !== (env.CLAUDE_CONFIG_DIR ?? undefined)
-        ) {
-          continue;
-        }
-      }
-      candidates.push(active);
-    }
-    // Prefer idle sessions first so live usage queries minimize contention with active turns.
-    candidates.sort((left, right) => Number(left.running) - Number(right.running));
-    if (candidates.length === 0) return null;
-    const deadlineAt = Date.now() + Math.max(1, timeoutMs);
-    for (let index = 0; index < candidates.length; index++) {
-      const candidate = candidates[index]!;
-      const remainingMs = deadlineAt - Date.now();
-      if (remainingMs <= 0) return null;
-      const remainingCount = candidates.length - index;
-      const candidateTimeoutMs = remainingCount > 1
-        ? Math.min(remainingMs, Math.max(250, Math.floor(remainingMs / remainingCount)))
-        : remainingMs;
-      const result = await candidate.client.readSubscriptionUsage!(candidateTimeoutMs).catch(() => null);
-      if (result && result.provider === provider) {
-        if (expectedSubscriptionIdentity !== undefined &&
-            candidate.launchSubscriptionIdentity !== expectedSubscriptionIdentity) {
-          continue;
-        }
-        return candidate.launchSubscriptionIdentity
-          ? { ...result, subscriptionIdentity: candidate.launchSubscriptionIdentity }
-          : result;
-      }
-    }
-    return null;
-  }
-
   async prepareSubscriptionUsageProbe(
     agent: AgentDefinition,
     env: Record<string, string>,
@@ -12392,48 +12232,7 @@ export class SessionManager {
     };
 
     try {
-      let codexIdentityBefore: string | undefined;
-      const shouldBindCodexIdentity =
-        meta.driver === "codex-app-server" &&
-        Boolean(meta.agentId) &&
-        !meta.review &&
-        (meta.executionTarget?.adapter ?? "host") === "host" &&
-        Boolean(this.resolveLaunchSubscriptionIdentity);
-      const codexIdentityEnv = shouldBindCodexIdentity
-        ? providerHomeLeaseEnv({ context: entry.context, env: entry.launchEnv }, this.runnerEnvironment)
-        : undefined;
-      if (shouldBindCodexIdentity && codexIdentityEnv) {
-        codexIdentityBefore = await this.resolveLaunchSubscriptionIdentity!(
-          {
-            id: meta.agentId!,
-            command: meta.command,
-            args: meta.args,
-            driver: meta.driver,
-            context: meta.context,
-          },
-          "codex",
-          codexIdentityEnv,
-        ).catch(() => undefined);
-      }
       await client.initialize();
-      if (shouldBindCodexIdentity && codexIdentityBefore && codexIdentityEnv) {
-        const codexIdentityAfter = await this.resolveLaunchSubscriptionIdentity!(
-          {
-            id: meta.agentId!,
-            command: meta.command,
-            args: meta.args,
-            driver: meta.driver,
-            context: meta.context,
-          },
-          "codex",
-          codexIdentityEnv,
-        ).catch(() => undefined);
-        // Bind the live process only when effective auth.json held the exact same canonical identity
-        // both immediately before and immediately after app-server initialization.
-        if (codexIdentityAfter === codexIdentityBefore) {
-          entry.launchSubscriptionIdentity = codexIdentityBefore;
-        }
-      }
       if (this.active.get(sessionId) !== entry || !this.store.has(sessionId) ||
           !this.launchIsCurrent(sessionId, launchGeneration)) {
         const deleted = !this.store.has(sessionId);

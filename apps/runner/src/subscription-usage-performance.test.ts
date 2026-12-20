@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { performance } from "node:perf_hooks";
@@ -20,14 +20,9 @@ import {
   probeAntigravitySubscriptionUsage,
 } from "./antigravity-subscription-usage.js";
 import type { AgentProcess, SpawnAgentOptions } from "./spawn.js";
-import { CodexAppServerDriver } from "./drivers/codex-app-server.js";
 import { executableTargetIdentity } from "./discovery/resolve.js";
-import { JsonRpcPeer } from "./jsonrpc.js";
-import { SessionManager } from "./session-manager.js";
-import { SessionStore } from "./session-store.js";
 import {
   MAX_CONCURRENT_SUBSCRIPTION_PROBES,
-  SUBSCRIPTION_USAGE_LIVE_READ_TIMEOUT_MS,
   SUBSCRIPTION_USAGE_PROBE_TIMEOUT_MS,
   SUBSCRIPTION_USAGE_REFRESH_DEDUPE_MS,
   SubscriptionUsageManager,
@@ -515,345 +510,75 @@ test("Antigravity uses direct `agy usage` on >= 1.5.22, overlaps parallelCredits
   assert.equal(creditsKilled, 1, "in-flight /credits child is killed immediately when /usage reports unauthenticated");
 });
 
-test("SubscriptionUsageManager reuses live Codex session usage readers and falls back cleanly on null or error (#5346)", async () => {
-  let clock = NOW;
-  let coldCodexCalls = 0;
-  const manager = new SubscriptionUsageManager({
-    runnerId: "runner-1",
-    agents: () => [codexAgent()],
-    providerAccounts: () => [
-      { id: "codex-1", provider: "codex", label: "Codex 1", authStatus: "authenticated" },
-    ],
-    resolveEnv: (_agentId, _driver, _context, accountId): Record<string, string> =>
-      ({ CODEX_HOME: `/tmp/live-${accountId}` }),
-    authorizeProbe: () => ({ cwd: process.cwd() }),
-    publish: () => {},
-    now: () => clock,
-    readLiveUsage: async () => ({
-      provider: "codex",
-      state: "available",
-      plan: "pro",
-      rateLimits: { rateLimits: { limitId: "codex", primary: { usedPercent: 14, windowDurationMins: 300 } } },
-    }),
-  });
-
-  manager.syncSources();
-  const liveInventory = await manager.refreshAll();
-  assert.equal(liveInventory.find((s) => s.provider === "codex")?.buckets[0]?.usedPercent, 14);
-
-  // Verify fallback when readLiveUsage throws and cold probe receives remaining bounded timeout.
-  let observedColdTimeout = 0;
-  const fallbackManager = new SubscriptionUsageManager({
-    runnerId: "runner-1",
-    agents: () => [codexAgent()],
-    providerAccounts: () => [{ id: "codex-1", provider: "codex", label: "Codex 1", authStatus: "authenticated" }],
-    resolveEnv: () => ({ CODEX_HOME: "/tmp/live-fallback" }),
-    authorizeProbe: () => ({ cwd: process.cwd() }),
-    publish: () => {},
-    now: () => clock,
-    readLiveUsage: async () => {
-      await new Promise((resolve) => setTimeout(resolve, 60));
-      throw new Error("live channel unavailable");
-    },
-    probeCodex: async (_agent, _env, timeoutMs) => {
-      coldCodexCalls += 1;
-      observedColdTimeout = timeoutMs ?? 0;
-      return {
-        state: "available",
-        plan: "pro",
-        rateLimits: { rateLimits: { limitId: "codex", primary: { usedPercent: 55, windowDurationMins: 300 } } },
-      };
-    },
-  });
-  fallbackManager.syncSources();
-  const fallbackInv = await fallbackManager.refreshAll();
-  assert.equal(coldCodexCalls, 1);
-  assert.equal(fallbackInv[0]?.buckets[0]?.usedPercent, 55);
-  assert.ok(
-    observedColdTimeout > 0 && observedColdTimeout < SUBSCRIPTION_USAGE_PROBE_TIMEOUT_MS,
-    `cold fallback timeout (${observedColdTimeout}ms) must deduct live wait time from ${SUBSCRIPTION_USAGE_PROBE_TIMEOUT_MS}ms`,
-  );
-  manager.shutdown();
-  fallbackManager.shutdown();
-
-  // Verify sourceId helper stays Windows-safe (no colons).
-  const safeId = subscriptionUsageSourceId("runner-1", "codex-app", "codex", { kind: "native" }, "codex-1");
-  assert.ok(safeId && !safeId.includes(":"));
-});
-
-function fakeChild(): AgentProcess & { stdin: PassThrough; stdout: PassThrough; stderr: PassThrough; exitCode: number | null; killed: boolean } {
-  return Object.assign(new EventEmitter(), {
-    stdin: new PassThrough(),
-    stdout: new PassThrough(),
-    stderr: new PassThrough(),
-    pid: 12345,
-    exitCode: null,
-    killed: false,
-    kill: () => true,
-  }) as unknown as AgentProcess & { stdin: PassThrough; stdout: PassThrough; stderr: PassThrough; exitCode: number | null; killed: boolean };
-}
-
-test("CodexAppServerDriver.readSubscriptionUsage queries existing peer and returns null when unavailable (#5346)", async () => {
-  const child = fakeChild();
-  const driver = new CodexAppServerDriver(
-    {
-      command: "codex",
-      args: ["app-server"],
-      cwd: "/tmp/work",
-      env: {},
-      config: { permissionMode: "on-request" } as any,
-      context: { kind: "native" },
-    },
-    { onEvent: () => {}, onStderr: () => {}, onExit: () => {} },
-  );
-
-  // Without an active peer/child, returns null cleanly.
-  assert.equal(await driver.readSubscriptionUsage(500), null);
-
-  let mode: "chatgpt" | "apiKey" | "unauthenticated" | "error" = "chatgpt";
-  const peer = new JsonRpcPeer(child.stdin, child.stdout);
-  const requests: string[] = [];
-  let buf = "";
-  child.stdin.setEncoding("utf8");
-  child.stdin.on("data", (chunk: string) => {
-    buf += chunk;
-    for (let i = buf.indexOf("\n"); i >= 0; i = buf.indexOf("\n")) {
-      const line = buf.slice(0, i).trim();
-      buf = buf.slice(i + 1);
-      if (!line) continue;
-      const msg = JSON.parse(line);
-      requests.push(msg.method);
-      if (mode === "error") {
-        child.stdout.write(JSON.stringify({ id: msg.id, error: { code: -32000, message: "boom" } }) + "\n");
-      } else if (msg.method === "account/read") {
-        const account = mode === "unauthenticated"
-          ? null
-          : mode === "apiKey"
-            ? { type: "apiKey" }
-            : { type: "chatgpt", planType: "pro", email: "user@example.test" };
-        child.stdout.write(JSON.stringify({ id: msg.id, result: { account } }) + "\n");
-      } else if (msg.method === "account/rateLimits/read") {
-        child.stdout.write(JSON.stringify({
-          id: msg.id,
-          result: { rateLimits: { limitId: "codex", primary: { usedPercent: 31, windowDurationMins: 300 } } },
-        }) + "\n");
-      }
-    }
-  });
-  (driver as any).child = child;
-  (driver as any).peer = peer;
-
-  const available = await driver.readSubscriptionUsage(1_000);
-  assert.equal(available?.provider, "codex");
-  assert.equal(available?.provider === "codex" && available.state, "available");
-  assert.equal(available?.provider === "codex" && available.plan, "pro");
-  assert.deepEqual(requests, ["account/read", "account/rateLimits/read"]);
-
-  mode = "apiKey";
-  const apiKey = await driver.readSubscriptionUsage(1_000);
-  assert.equal(apiKey?.provider === "codex" && apiKey.state, "not_applicable");
-
-  mode = "unauthenticated";
-  const unauth = await driver.readSubscriptionUsage(1_000);
-  assert.equal(unauth?.provider === "codex" && unauth.state, "unauthenticated");
-
-  mode = "error";
-  assert.equal(await driver.readSubscriptionUsage(1_000), null);
-
-  driver.dispose();
-  assert.equal(await driver.readSubscriptionUsage(500), null);
-});
-
-test("SessionManager.readLiveSubscriptionUsage enforces Codex account, HOME, profile, identity, execution-target, env, and review isolation (#5346)", async () => {
-  const root = mkdtempSync(join(tmpdir(), "wollipog-live-usage-isolation-"));
-  const dataDir = join(root, "data");
-  const store = new SessionStore(join(dataDir, "sessions"));
-  const manager = new SessionManager(
-    () => {},
-    () => {},
-    store,
-    "runner-1",
-    undefined,
-    (() => { throw new Error("nothing may spawn"); }) as never,
-    dataDir,
-    1,
-  );
-  const homeA = join(root, "home-a");
-  const homeB = join(root, "home-b");
-  const accountA: ProviderAccountDefinition = {
-    id: "codex-a",
-    label: "Codex A",
-    provider: "codex",
-    authStatus: "authenticated",
-    profile: { id: "profile-a", access: "granted" },
-  };
-  (manager as any).providerAccounts = () => [accountA];
-
-  const calls: string[] = [];
-  const register = (
-    sessionId: string,
-    opts: {
-      review?: boolean;
-      executionTarget?: { adapter: "host" | "cloud" | "container"; id: string; label: string };
-      running: boolean;
-      providerAccountId?: string;
-      providerProfileId?: string;
-      launchSubscriptionIdentity?: string;
-      launchEnv: Record<string, string>;
-      replyPct: number;
-    },
-  ) => {
-    mkdirSync(join(dataDir, "sessions", sessionId), { recursive: true });
-    (store as any).writeMeta({
-      sessionId,
-      workspaceId: "ws",
-      workspacePath: "/repo",
-      agentId: "codex-app",
-      driver: "codex-app-server",
-      command: "codex",
-      args: [],
-      useWorktree: false,
-      context: { kind: "native" },
-      ...(opts.review ? { review: { repo: "o/r", pr: 1, headSha: "a".repeat(40), round: 1 } as any } : {}),
-      ...(opts.executionTarget ? { executionTarget: opts.executionTarget } : {}),
-      ...(opts.providerAccountId ? { providerAccountId: opts.providerAccountId } : {}),
-      ...(opts.providerProfileId ? { providerProfileId: opts.providerProfileId } : {}),
-      createdAt: NOW,
-      updatedAt: NOW,
-    } as any);
-    (manager as any).active.set(sessionId, {
-      sessionId,
-      providerReady: true,
-      providerLaunchPending: false,
-      status: "idle",
-      running: opts.running,
-      context: { kind: "native" },
-      launchEnv: opts.launchEnv,
-      ...(opts.launchSubscriptionIdentity ? { launchSubscriptionIdentity: opts.launchSubscriptionIdentity } : {}),
-      client: {
-        providerProcessLive: () => true,
-        readSubscriptionUsage: async () => {
-          calls.push(sessionId);
-          return {
-            provider: "codex",
-            state: "available",
-            plan: "pro",
-            rateLimits: { rateLimits: { limitId: "codex", primary: { usedPercent: opts.replyPct, windowDurationMins: 300 } } },
-          };
-        },
-      },
-    });
-  };
+test("repointing a queued source HOME symlink from lane A to held lane B waits for lane B before launching (#5346)", { skip: process.platform === "win32" }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), "wollipog-symlink-repoint-"));
+  const dirA = join(dir, "home-a");
+  const dirB = join(dir, "home-b");
+  const linkHome = join(dir, "moving-link");
+  mkdirSync(dirA);
+  mkdirSync(dirB);
+  symlinkSync(dirA, linkHome);
 
   try {
-    // Disqualified candidates: review session, cloud/container execution targets, wrong HOME,
-    // wrong profile, wrong subscription identity, workspace API key override.
-    register("s_review", { review: true, running: false, providerAccountId: "codex-a", providerProfileId: "profile-a", launchSubscriptionIdentity: "fp-a", launchEnv: { CODEX_HOME: homeA }, replyPct: 91 });
-    register("s_cloud", { executionTarget: { adapter: "cloud", id: "cloud-1", label: "Cloud" }, running: false, providerAccountId: "codex-a", providerProfileId: "profile-a", launchSubscriptionIdentity: "fp-a", launchEnv: { CODEX_HOME: homeA }, replyPct: 96 });
-    register("s_container", { executionTarget: { adapter: "container", id: "ctr-1", label: "Container" }, running: false, providerAccountId: "codex-a", providerProfileId: "profile-a", launchSubscriptionIdentity: "fp-a", launchEnv: { CODEX_HOME: homeA }, replyPct: 97 });
-    register("s_other_home", { running: false, providerAccountId: "codex-a", providerProfileId: "profile-a", launchSubscriptionIdentity: "fp-a", launchEnv: { CODEX_HOME: homeB }, replyPct: 92 });
-    register("s_old_profile", { running: false, providerAccountId: "codex-a", providerProfileId: "profile-old", launchSubscriptionIdentity: "fp-a", launchEnv: { CODEX_HOME: homeA }, replyPct: 93 });
-    register("s_old_identity", { running: false, providerAccountId: "codex-a", providerProfileId: "profile-a", launchSubscriptionIdentity: "fp-stale", launchEnv: { CODEX_HOME: homeA }, replyPct: 98 });
-    register("s_api_override", { running: false, providerAccountId: "codex-a", providerProfileId: "profile-a", launchSubscriptionIdentity: "fp-a", launchEnv: { CODEX_HOME: homeA, OPENAI_API_KEY: "sk-override" }, replyPct: 94 });
-
-    // Only ineligible sessions present -> must return null without calling any of them.
-    const none = await manager.readLiveSubscriptionUsage(
-      codexAgent(),
-      "codex",
-      "codex-a",
-      { CODEX_HOME: homeA },
-      1_000,
-      "fp-a",
-    );
-    assert.equal(none, null);
-    assert.deepEqual(calls, []);
-
-    // Add both a busy and an idle matching host session -> prefers the idle session first.
-    register("s_good_busy", { running: true, providerAccountId: "codex-a", providerProfileId: "profile-a", launchSubscriptionIdentity: "fp-a", launchEnv: { CODEX_HOME: homeA }, replyPct: 44 });
-    register("s_good_idle", { running: false, providerAccountId: "codex-a", providerProfileId: "profile-a", launchSubscriptionIdentity: "fp-a", launchEnv: { CODEX_HOME: homeA }, replyPct: 24 });
-    const matched = await manager.readLiveSubscriptionUsage(
-      codexAgent(),
-      "codex",
-      "codex-a",
-      { CODEX_HOME: homeA },
-      1_000,
-      "fp-a",
-    );
-    assert.equal(matched?.provider, "codex");
-    assert.equal(matched?.subscriptionIdentity, "fp-a");
-    assert.deepEqual(calls, ["s_good_idle"]);
-  } finally {
-    manager.shutdownAll();
-    rmSync(root, { recursive: true, force: true });
-  }
-});
-
-test("live usage rejects stale-identity Codex and Claude peers across repeated refreshes after a HOME account switch (#5346)", { skip: process.platform === "win32" }, async () => {
-  const dir = mkdtempSync(join(tmpdir(), "wollipog-live-id-switch-"));
-  const fakeCodex = join(dir, "fake-codex.cjs");
-  writeFileSync(fakeCodex, `#!${process.execPath}
-let buf = "";
-process.stdin.setEncoding("utf8");
-process.stdin.on("data", (chunk) => {
-  buf += chunk;
-  for (let i = buf.indexOf("\\n"); i >= 0; i = buf.indexOf("\\n")) {
-    const line = buf.slice(0, i).trim();
-    buf = buf.slice(i + 1);
-    if (!line) continue;
-    const msg = JSON.parse(line);
-    if (msg.method === "initialize") process.stdout.write(JSON.stringify({ id: msg.id, result: {} }) + "\\n");
-    else if (msg.method === "account/read") process.stdout.write(JSON.stringify({ id: msg.id, result: { account: { type: "chatgpt", planType: "pro", email: "b@example.test" } } }) + "\\n");
-    else if (msg.method === "account/rateLimits/read") process.stdout.write(JSON.stringify({ id: msg.id, result: { rateLimits: { limitId: "codex", primary: { usedPercent: 18, windowDurationMins: 300 } } } }) + "\\n");
-  }
-});
-`);
-  chmodSync(fakeCodex, 0o755);
-
-  try {
-    let clock = NOW;
-    const fpA = subscriptionIdentityFingerprint(JSON.stringify(["codex", "a@example.test", "acct-a"]))!;
-    const fpB = subscriptionIdentityFingerprint(JSON.stringify(["codex", "b@example.test", "acct-b"]))!;
-    let currentRawIdentity = JSON.stringify(["codex", "a@example.test", "acct-a"]);
+    let releaseA!: () => void;
+    let releaseB!: () => void;
+    const gateA = new Promise<void>((resolve) => { releaseA = resolve; });
+    const gateB = new Promise<void>((resolve) => { releaseB = resolve; });
+    const events: string[] = [];
 
     const manager = new SubscriptionUsageManager({
       runnerId: "runner-1",
-      agents: () => [codexAgent({ command: fakeCodex })],
-      providerAccounts: () => [{ id: "codex-1", provider: "codex", label: "Codex 1", authStatus: "authenticated" }],
-      resolveEnv: () => ({ CODEX_HOME: dir }),
+      agents: () => [codexAgent()],
+      providerAccounts: () => [
+        { id: "holder-a", provider: "codex", label: "Holder A", authStatus: "authenticated" },
+        { id: "holder-b", provider: "codex", label: "Holder B", authStatus: "authenticated" },
+        { id: "mover", provider: "codex", label: "Mover", authStatus: "authenticated" },
+      ],
+      resolveEnv: (_agentId, _driver, _context, accountId) => {
+        if (accountId === "holder-a") return { CODEX_HOME: dirA };
+        if (accountId === "holder-b") return { CODEX_HOME: dirB };
+        return { CODEX_HOME: linkHome };
+      },
       authorizeProbe: () => ({ cwd: dir }),
-      resolveSubscriptionIdentity: async () => currentRawIdentity,
-      // Mock live peer stays stuck on account A (91%) even after disk switches to account B (18%).
-      readLiveUsage: async () => ({
-        provider: "codex",
-        state: "available",
-        plan: "pro",
-        subscriptionIdentity: fpA,
-        rateLimits: { rateLimits: { limitId: "codex", primary: { usedPercent: 91, windowDurationMins: 300 }, secondary: { usedPercent: 88, windowDurationMins: 10080 } } },
-      }),
       publish: () => {},
-      now: () => clock,
+      now: () => NOW,
+      probeCodex: async (_agent, env) => {
+        const home = env.CODEX_HOME!;
+        const label = home === dirA ? "A" : home === dirB ? "B" : "M";
+        events.push(`${label}:start`);
+        if (label === "A") await gateA;
+        if (label === "B") await gateB;
+        events.push(`${label}:end`);
+        return {
+          state: "available",
+          plan: "pro",
+          rateLimits: { rateLimits: { limitId: "codex", primary: { usedPercent: 15, windowDurationMins: 300 } } },
+        };
+      },
     });
     manager.syncSources();
 
-    // Refresh 0 (under account A): matching live identity A is accepted.
-    const r0 = await manager.refreshAll();
-    assert.equal(r0[0]?.subscriptionIdentity, fpA);
-    assert.equal(r0[0]?.buckets.length, 2);
-    assert.equal(r0[0]?.buckets[0]?.usedPercent, 91);
+    const pA = manager.refreshAccount("holder-a");
+    const pB = manager.refreshAccount("holder-b");
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    assert.deepEqual(events.sort(), ["A:start", "B:start"]);
 
-    // Switch HOME to account B while mock live peer stays on A. Refresh TWICE past dedupe!
-    currentRawIdentity = JSON.stringify(["codex", "b@example.test", "acct-b"]);
-    clock += SUBSCRIPTION_USAGE_REFRESH_DEDUPE_MS + 1_000;
-    const r1 = await manager.refreshAll();
-    assert.equal(r1[0]?.subscriptionIdentity, fpB);
-    assert.equal(r1[0]?.buckets.length, 1, "A's secondary window never leaks into B");
-    assert.equal(r1[0]?.buckets[0]?.usedPercent, 18, "first refresh after switch rejects stale live peer A");
+    // Queue mover while its symlink points to dirA.
+    const pM = manager.refreshAccount("mover");
+    await new Promise((resolve) => setTimeout(resolve, 15));
 
-    clock += SUBSCRIPTION_USAGE_REFRESH_DEDUPE_MS + 1_000;
-    const r2 = await manager.refreshAll();
-    assert.equal(r2[0]?.subscriptionIdentity, fpB);
-    assert.equal(r2[0]?.buckets.length, 1);
-    assert.equal(r2[0]?.buckets[0]?.usedPercent, 18, "second refresh after switch still rejects stale live peer A");
+    // Repoint mover's symlink from dirA -> dirB, then release lane A while lane B stays held!
+    unlinkSync(linkHome);
+    symlinkSync(dirB, linkHome);
+    releaseA();
+    await pA;
+    await new Promise((resolve) => setTimeout(resolve, 35));
+
+    assert.ok(!events.includes("M:start"), "mover must recheck its canonical HOME after lane A opens and wait for held lane B");
+
+    releaseB();
+    await Promise.all([pB, pM]);
+    assert.ok(events.indexOf("B:end") < events.indexOf("M:start"), "mover starts strictly after lane B completes");
     manager.shutdown();
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -989,75 +714,124 @@ test("resolveEnv failure on one source is contained without aborting healthy sou
   manager.shutdown();
 });
 
-test("multiple hung live candidates share one short budget so cold fallback completes inside deadline (#5346)", async () => {
-  const root = mkdtempSync(join(tmpdir(), "wollipog-live-budget-"));
-  const dataDir = join(root, "data");
-  const store = new SessionStore(join(dataDir, "sessions"));
-  const sessionManager = new SessionManager(
-    () => {},
-    () => {},
-    store,
-    "runner-1",
-    undefined,
-    (() => { throw new Error("nothing may spawn"); }) as never,
-    dataDir,
-    1,
+test("targeted Codex refresh bounds active-probe join, slow authorization (settling late grant once), and slow cleanup while holding the HOME lane (#5346)", async () => {
+  // Case 1: slow authorization -> times out cleanly and late grant settles exactly once.
+  let releaseAuth!: () => void;
+  let lateSettled = 0;
+  let probesSpawned = 0;
+  const authManager = new SubscriptionUsageManager({
+    runnerId: "runner-1",
+    agents: () => [codexAgent()],
+    providerAccounts: () => [{ id: "codex-1", provider: "codex", label: "Codex 1", authStatus: "authenticated" }],
+    resolveEnv: () => ({ CODEX_HOME: "/tmp/deadline-auth" }),
+    authorizeProbe: () => new Promise((resolve) => {
+      releaseAuth = () => resolve({ cwd: process.cwd(), settle: async () => { lateSettled += 1; } });
+    }),
+    publish: () => {},
+    now: () => NOW,
+    probeCodex: async () => {
+      probesSpawned += 1;
+      return { state: "available", plan: "pro", rateLimits: { rateLimits: { limitId: "codex", primary: { usedPercent: 10, windowDurationMins: 300 } } } };
+    },
+  });
+  authManager.syncSources();
+  await assert.rejects(
+    () => authManager.refreshAccount("codex-1", { timeoutMs: 40 }),
+    /timed out/i,
   );
-  const home = join(root, "codex-home");
-  const observedTimeouts: number[] = [];
+  releaseAuth();
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  assert.equal(lateSettled, 1, "late authorization grant settles exactly once");
+  assert.equal(probesSpawned, 0, "timed-out authorization never spawns probe");
+  authManager.shutdown();
 
-  for (const id of ["s_hung_1", "s_hung_2", "s_hung_3"]) {
-    mkdirSync(join(dataDir, "sessions", id), { recursive: true });
-    (store as any).writeMeta({
-      sessionId: id,
-      workspaceId: "ws",
-      workspacePath: "/repo",
-      agentId: "codex-app",
-      driver: "codex-app-server",
-      command: "codex",
-      args: [],
-      useWorktree: false,
-      context: { kind: "native" },
-      providerAccountId: "codex-1",
-      createdAt: NOW,
-      updatedAt: NOW,
-    } as any);
-    (sessionManager as any).active.set(id, {
-      sessionId: id,
-      providerReady: true,
-      providerLaunchPending: false,
-      status: "idle",
-      running: false,
-      context: { kind: "native" },
-      launchEnv: { CODEX_HOME: home },
-      client: {
-        providerProcessLive: () => true,
-        readSubscriptionUsage: (timeoutMs: number) => {
-          observedTimeouts.push(timeoutMs);
-          return new Promise<null>((resolve) => setTimeout(() => resolve(null), timeoutMs));
-        },
+  // Case 2: slow cleanup (settle) -> targeted caller returns at deadline while lane stays held until settle completes!
+  let releaseSettle!: () => void;
+  const settleGate = new Promise<void>((resolve) => { releaseSettle = resolve; });
+  const events: string[] = [];
+  const cleanupManager = new SubscriptionUsageManager({
+    runnerId: "runner-1",
+    agents: () => [codexAgent()],
+    providerAccounts: () => [
+      { id: "acct-1", provider: "codex", label: "Acct 1", authStatus: "authenticated" },
+      { id: "acct-2", provider: "codex", label: "Acct 2", authStatus: "authenticated" },
+    ],
+    resolveEnv: () => ({ CODEX_HOME: "/tmp/deadline-cleanup" }),
+    authorizeProbe: (_a, _e, sourceId) => ({
+      cwd: process.cwd(),
+      settle: async () => {
+        if (sourceId.includes(subscriptionUsageSourceId("runner-1", "codex-app", "codex", { kind: "native" }, "acct-1"))) {
+          events.push("settle1:start");
+          await settleGate;
+          events.push("settle1:end");
+        }
       },
-    });
-  }
+    }),
+    publish: () => {},
+    now: () => NOW,
+    probeCodex: async () => {
+      events.push("probe");
+      return { state: "available", plan: "pro", rateLimits: { rateLimits: { limitId: "codex", primary: { usedPercent: 10, windowDurationMins: 300 } } } };
+    },
+  });
+  cleanupManager.syncSources();
+  await assert.rejects(
+    () => cleanupManager.refreshAccount("acct-1", { timeoutMs: 50 }),
+    /timed out/i,
+  );
+  // Start acct-2 on the same HOME lane while acct-1's settle is still running!
+  const acct2Promise = cleanupManager.refreshAccount("acct-2");
+  await new Promise((resolve) => setTimeout(resolve, 35));
+  assert.equal(events.filter((e) => e === "probe").length, 1, "HOME lane remains held until acct-1 cleanup completes");
+  releaseSettle();
+  await acct2Promise;
+  assert.equal(events.filter((e) => e === "probe").length, 2, "acct-2 runs only after acct-1 settle finishes");
+  assert.ok(events.indexOf("settle1:end") < events.lastIndexOf("probe"));
+  cleanupManager.shutdown();
 
-  try {
-    const start = performance.now();
-    const res = await sessionManager.readLiveSubscriptionUsage(
-      codexAgent(),
-      "codex",
-      "codex-1",
-      { CODEX_HOME: home },
-      300,
-    );
-    const elapsed = performance.now() - start;
-    assert.equal(res, null);
-    assert.ok(observedTimeouts.length >= 1);
-    assert.ok(elapsed < 600, `3 hung live candidates must share the 300ms budget, took ${elapsed.toFixed(1)}ms`);
-    assert.ok(SUBSCRIPTION_USAGE_LIVE_READ_TIMEOUT_MS <= 2_500);
-  } finally {
-    sessionManager.shutdownAll();
-    rmSync(root, { recursive: true, force: true });
-  }
+  // Case 3: joining an already-active probe held past targeted deadline -> targeted caller rejects at deadline,
+  // and Refresh All joining an expiring targeted waiter retries the source after the lane opens (R4-F6).
+  let releaseBlocker!: () => void;
+  const blockerGate = new Promise<void>((resolve) => { releaseBlocker = resolve; });
+  let acct2ProbeCount = 0;
+  const joinManager = new SubscriptionUsageManager({
+    runnerId: "runner-1",
+    agents: () => [codexAgent()],
+    providerAccounts: () => [
+      { id: "blocker", provider: "codex", label: "Blocker", authStatus: "authenticated" },
+      { id: "victim", provider: "codex", label: "Victim", authStatus: "authenticated" },
+    ],
+    resolveEnv: () => ({ CODEX_HOME: "/tmp/deadline-join" }),
+    authorizeProbe: () => ({ cwd: process.cwd() }),
+    publish: () => {},
+    now: () => NOW,
+    probeCodex: async () => {
+      if (!blockerReleased) {
+        await blockerGate;
+        return { state: "available", plan: "pro", rateLimits: { rateLimits: { limitId: "codex", primary: { usedPercent: 11, windowDurationMins: 300 } } } };
+      }
+      acct2ProbeCount += 1;
+      return { state: "available", plan: "pro", rateLimits: { rateLimits: { limitId: "codex", primary: { usedPercent: 66, windowDurationMins: 300 } } } };
+    },
+  });
+  let blockerReleased = false;
+  joinManager.syncSources();
+
+  const blockerRefresh = joinManager.refreshAccount("blocker");
+  await new Promise((resolve) => setTimeout(resolve, 15));
+  // Targeted waiter on `victim` expires in 40ms while waiting behind `blocker`.
+  const expiringTargeted = joinManager.refreshAccount("victim", { timeoutMs: 40 });
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  // Refresh All joins the expiring targeted waiter on `victim`!
+  const sweepRefresh = joinManager.refreshAll();
+  await assert.rejects(() => expiringTargeted, /timed out/i);
+
+  blockerReleased = true;
+  releaseBlocker();
+  const [, sweepInv] = await Promise.all([blockerRefresh, sweepRefresh]);
+  assert.equal(acct2ProbeCount, 1, "Refresh All joining an expiring targeted waiter must retry once the lane opens");
+  assert.equal(sweepInv.find((s) => s.providerAccountId === "victim")?.buckets[0]?.usedPercent, 66);
+  joinManager.shutdown();
 });
 
 test("manual Refresh All retries Antigravity target B when target A is invalidated mid-flight alongside a stale sweep (#5346)", async () => {
@@ -1202,6 +976,7 @@ process.stdin.on("data", (chunk) => {
   try {
     let clock = NOW;
     let targetChangedCount = 0;
+    let currentTargetIdentity = originalIdentity;
     const manager = new SubscriptionUsageManager({
       runnerId: "runner-1",
       agents: () => [claudeAgent({
@@ -1210,7 +985,7 @@ process.stdin.on("data", (chunk) => {
           id: "inst-claude",
           path: fakeClaude,
           via: "path",
-          targetIdentity: originalIdentity,
+          targetIdentity: currentTargetIdentity,
         },
       })],
       providerAccounts: () => [{ id: "personal", provider: "claude", label: "Personal", authStatus: "authenticated" }],
@@ -1226,11 +1001,25 @@ process.stdin.on("data", (chunk) => {
     const first = await manager.refreshAll();
     assert.equal(first[0]?.buckets[0]?.usedPercent, 12);
 
-    // Replace the executable at the exact same path with a different script.
+    // Replace the executable at the exact same path with a new valid script (same org).
     writeFileSync(fakeClaude, `#!${process.execPath}
 const fs = require("node:fs");
 fs.appendFileSync(${JSON.stringify(markerPath)}, "v2:" + process.argv.slice(2).join(" ") + "\\n");
-process.exit(0);
+if (process.argv[2] === "auth") {
+  process.stdout.write(JSON.stringify({ loggedIn: true, authMethod: "claude.ai", apiProvider: "firstParty", email: "a@example.test", orgId: "org-1" }) + "\\n");
+  process.exit(0);
+}
+process.stdin.on("data", (chunk) => {
+  for (const line of String(chunk).split("\\n").filter(Boolean)) {
+    const msg = JSON.parse(line);
+    if (msg.type === "control_request" && msg.request?.subtype === "get_usage") {
+      process.stdout.write(JSON.stringify({
+        type: "control_response",
+        response: { subtype: "success", request_id: msg.request_id, response: { subscription_type: "max", rate_limits_available: true, rate_limits: { five_hour: { utilization: 37 } } } },
+      }) + "\\n");
+    }
+  }
+});
 `);
     chmodSync(fakeClaude, 0o755);
 
@@ -1240,6 +1029,15 @@ process.exit(0);
     assert.equal(second[0]?.state, "unavailable");
     const log = readFileSync(markerPath, "utf8");
     assert.ok(!log.includes("v2:"), `replacement executable must receive neither auth status nor get_usage, got:\n${log}`);
+
+    // Now rediscovery verifies the new executable under the same sourceId and same org: refresh must recover (R4-F3)!
+    currentTargetIdentity = executableTargetIdentity(fakeClaude)!;
+    assert.ok(currentTargetIdentity && currentTargetIdentity !== originalIdentity);
+    manager.syncSources();
+    clock += SUBSCRIPTION_USAGE_REFRESH_DEDUPE_MS + 1_000;
+    const third = await manager.refreshAll();
+    assert.equal(third[0]?.state, "available", "Claude source must recover to available after rediscovery verifies new executable");
+    assert.equal(third[0]?.buckets[0]?.usedPercent, 37);
     manager.shutdown();
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -1520,9 +1318,11 @@ test("targeted refresh waiting behind a shared lane retries if its source genera
   const firstRefresh = manager.refreshAccount("acct-1");
   await new Promise((resolve) => setTimeout(resolve, 25));
 
-  // Enqueue targeted refresh for acct-2 on the SAME shared HOME lane.
+  // Enqueue two targeted refreshes for acct-2 on the SAME shared HOME lane (one joins the other).
   const secondRefresh = manager.refreshAccount("acct-2");
-  await new Promise((resolve) => setTimeout(resolve, 65));
+  await new Promise((resolve) => setTimeout(resolve, 15));
+  const joinedRefresh = manager.refreshAccount("acct-2");
+  await new Promise((resolve) => setTimeout(resolve, 50));
 
   // Bump acct-2's source generation via syncSources (account switch) while acct-2 is still queued!
   accountTwoLabel = "Account Two New";
@@ -1530,9 +1330,10 @@ test("targeted refresh waiting behind a shared lane retries if its source genera
 
   firstReleased = true;
   releaseFirst();
-  const [, secondInv] = await Promise.all([firstRefresh, secondRefresh]);
-  assert.equal(secondProbes, 1, "queued targeted refresh must retry the new source generation instead of returning stale reset state");
+  const [, secondInv, joinedInv] = await Promise.all([firstRefresh, secondRefresh, joinedRefresh]);
+  assert.equal(secondProbes, 1, "queued targeted refresh must retry the new source generation once");
   assert.equal(secondInv.find((s) => s.providerAccountId === "acct-2")?.buckets[0]?.usedPercent, 52);
+  assert.equal(joinedInv.find((s) => s.providerAccountId === "acct-2")?.buckets[0]?.usedPercent, 52, "joined caller must also wait for replacement generation result");
   assert.ok(
     observedSecondTimeout > 0 && observedSecondTimeout < SUBSCRIPTION_USAGE_PROBE_TIMEOUT_MS,
     `targeted probe timeout (${observedSecondTimeout}ms) must deduct lane-wait time from ${SUBSCRIPTION_USAGE_PROBE_TIMEOUT_MS}ms`,

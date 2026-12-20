@@ -245,10 +245,8 @@ import { assistantMcpConfigPath } from "./assistant-launch.js";
 import { refuseSignalInspector } from "./runner-process-hardening.js";
 import {
   DESCENDANT_BOUNDARY_TERMINATION_BUDGET_MS,
-  killTree,
   terminateDescendantBoundariesAfterPendingKills,
   waitForPendingKills,
-  type AgentProcess,
 } from "./spawn.js";
 import { providerContainmentEmpty, providerContainmentIdentity } from "./linux-cgroup.js";
 import { watchSshLifetime } from "./ssh-supervision.js";
@@ -362,8 +360,6 @@ import { waitForRunnerControlPlaneAttestation } from "./control-plane-attestatio
 import {
   readSubscriptionIdentity,
   shouldPublishSubscriptionUsageInventory,
-  subscriptionIdentityFingerprint,
-  subscriptionUsageSourceId,
   SubscriptionUsageManager,
   type SubscriptionUsageManagerOptions,
 } from "./subscription-usage.js";
@@ -848,7 +844,6 @@ function resolveAdoptionLaunch(driver: AgentDriverKind, context: AgentContext) {
 }
 
 let authorizeSubscriptionUsageProbe: SubscriptionUsageManagerOptions["authorizeProbe"];
-let readLiveSubscriptionUsage: SubscriptionUsageManagerOptions["readLiveUsage"];
 
 const subscriptionUsage = new SubscriptionUsageManager({
   runnerId: config.runnerId,
@@ -896,8 +891,6 @@ const subscriptionUsage = new SubscriptionUsageManager({
     }
     return authorizeSubscriptionUsageProbe(agent, env, sourceId);
   },
-  readLiveUsage: (source, timeoutMs) =>
-    readLiveSubscriptionUsage ? readLiveSubscriptionUsage(source, timeoutMs) : Promise.resolve(null),
   resolveSubscriptionIdentity: readSubscriptionIdentity,
   claudeRefreshEnabled: () => runnerSupportsProtocol(controlPlaneProtocolVersion, "claudeSubscriptionUsageRefresh"),
   antigravityEnabled: () => runnerSupportsProtocol(controlPlaneProtocolVersion, "antigravitySubscriptionUsage"),
@@ -1665,55 +1658,6 @@ const providerHomeLeaseCommands: ProviderHomeLeaseCommandDeps = {
 };
 authorizeSubscriptionUsageProbe = (agent, env, sourceId) =>
   sessions.prepareSubscriptionUsageProbe(agent, env, sourceId);
-readLiveSubscriptionUsage = (source, timeoutMs) =>
-  sessions.readLiveSubscriptionUsage(
-    source.agent,
-    source.provider,
-    source.providerAccountId,
-    source.env,
-    timeoutMs,
-    source.expectedSubscriptionIdentity,
-  );
-sessions.setLaunchSubscriptionIdentityResolver(async (agent, provider, env) => {
-  const fullAgent: AgentDefinition = {
-    id: agent.id,
-    name: agent.id,
-    command: agent.command,
-    args: [...agent.args],
-    env: {},
-    driver: agent.driver,
-    context: agent.context,
-    source: "discovered",
-    available: true,
-  };
-  const safeSourceId = subscriptionUsageSourceId(
-    config.runnerId,
-    agent.id,
-    provider,
-    agent.context ?? { kind: "native" },
-  );
-  let authorization: Awaited<ReturnType<typeof sessions.prepareSubscriptionUsageProbe>> | undefined;
-  const children: AgentProcess[] = [];
-  try {
-    const raw = await readSubscriptionIdentity({
-      agent: fullAgent,
-      provider,
-      env,
-      authorize: async () => {
-        authorization = await sessions.prepareSubscriptionUsageProbe(fullAgent, env, safeSourceId);
-        return authorization;
-      },
-      processes: {
-        kill: killTree,
-        onSpawn: (child) => { children.push(child); },
-        onFinish: () => {},
-      },
-    });
-    return subscriptionIdentityFingerprint(raw);
-  } finally {
-    await authorization?.settle?.(children).catch(() => {});
-  }
-});
 const sessionStarts = new SessionStartFence();
 const pendingShellOpenCancellations = new PendingShellOpenCancellations();
 
