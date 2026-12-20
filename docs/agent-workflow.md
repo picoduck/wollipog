@@ -313,6 +313,16 @@ Wollipog; report provider-exit deferrals. Parent verification, rather than idlen
 
 ## Child Worktree Inspection Recovery
 
+During automatic archive cleanup, Campaign Status and `get_campaign.cleanupWorktrees[].retry`
+show the failed attempt count, last check, next scheduled check (Unix milliseconds in the API)
+and recovery action. Checks share the archived child's schedule. A forge outage starts at five
+minutes and other transient failures at one minute. The delay doubles up to an hour. The next
+time is the earliest retry, since a disconnected runner or another check can delay it.
+After three unsuccessful checks the runner owner should verify the runner can read the repository
+and its pull requests. Reconnect an offline runner. Only automatic retry is available for pending
+items. It repeats delivery and local safety checks without restarting the child. A safety refusal
+ends deletion retries and requires separate review.
+
 For a failed child, use `verify_campaign_child` with its exact last completed top-level report.
 The report must still stand: a newer completed report, a real later prompt or a later campaign
 assignment supersedes it. An assignment supersedes it while its attempt is open. After the

@@ -2767,6 +2767,7 @@ export interface OrchestratorCampaignProjection {
   /** Worktrees still held by verified Stop and Archive children. Pending, deferred, and
    * safety-refused entries remain cleanup-pending until the inventory shows retirement. */
   cleanupWorktrees?: Array<{
+    retry?: import("./campaign-activity.js").CampaignWorktreeRetry;
     sessionId: string;
     path: string;
     status: "pending" | "deferred" | "refused";

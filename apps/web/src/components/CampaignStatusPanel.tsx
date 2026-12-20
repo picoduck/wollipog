@@ -381,10 +381,11 @@ function AvailableCampaignStatus({
                   onOpenSession={sessionLink}
                 />
               )}
-              {data.summary.campaign?.cleanup && (
+              {(data.summary.campaign?.cleanup || data.summary.campaign?.cleanupWorktrees?.some(item => item.retry)) && (
                 <CampaignCleanup
                   campaignId={availability.campaignSessionId}
                   cleanup={data.summary.campaign.cleanup}
+                  worktrees={data.summary.campaign.cleanupWorktrees}
                   canAct={availability.role === "campaign"}
                   onOpenSession={sessionLink}
                 />

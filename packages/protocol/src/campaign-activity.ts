@@ -74,6 +74,16 @@ export type CampaignCleanupAction =
   | { kind: "automatic"; text: string }
   | { kind: "person"; text: string };
 
+/** v442: Completed unsuccessful checks of the same retained worktree. Times are Unix ms.
+ * The schedule is a lower bound. A disconnected runner resumes on reconnect. */
+export interface CampaignWorktreeRetry {
+  attempts: number;
+  lastCheckAt: number;
+  nextCheckAt: number;
+  delayMs: number;
+  action: { kind: "automatic" | "person"; text: string };
+}
+
 export type CampaignCleanupItem =
   | { kind: "image_reviewer"; sessionId: string; reason: string; action: CampaignCleanupAction }
   | {
@@ -90,6 +100,7 @@ export type CampaignCleanupItem =
   }
   | {
     kind: "worktree";
+    retry?: CampaignWorktreeRetry;
     sessionId: string;
     path: string;
     status: "pending" | "deferred" | "refused";

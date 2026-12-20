@@ -5530,6 +5530,24 @@ body.shell-dock-dragging * {
 .campaign-status .facts {
   grid-template-columns: minmax(0, 8.5rem) minmax(0, 1fr);
 }
+.campaign-retry {
+  display: grid;
+  gap: var(--space-2);
+  min-width: 0;
+  padding-block: var(--space-3);
+  border-top: 1px solid var(--border);
+  overflow-wrap: anywhere;
+  font: var(--type-body);
+}
+.campaign-retry a {
+  display: inline-flex;
+  align-items: center;
+  min-height: var(--control-h-sm);
+  max-width: 100%;
+}
+.campaign-retry .facts {
+  grid-template-columns: auto minmax(0, 1fr);
+}
 .campaign-status-summary,
 .campaign-status-handoffs,
 .campaign-work,

@@ -1659,6 +1659,8 @@ const PROTOCOL_VERSION_HISTORY: readonly number[] = [
   // v440 slot
   // v441 slot
   // v442 slot
+  // 442: Campaign cleanup can report scheduled worktree retirement retries (#5354).
+  442,
   // v443 slot
   // v444 slot
   // v445 slot

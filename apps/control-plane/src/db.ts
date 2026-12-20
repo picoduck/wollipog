@@ -1285,6 +1285,9 @@ CREATE TABLE IF NOT EXISTS orchestrator_campaign_worktree_cleanup (
   worktree_id      TEXT NOT NULL,
   status           TEXT NOT NULL CHECK (status IN ('pending','deferred','refused')),
   reason           TEXT NOT NULL,
+  attempts         INTEGER NOT NULL DEFAULT 0,
+  next_check_at    INTEGER,
+  delay_ms         INTEGER,
   updated_at       INTEGER NOT NULL,
   PRIMARY KEY (child_session_id, path),
   FOREIGN KEY (child_session_id) REFERENCES sessions(id) ON DELETE CASCADE
@@ -7361,6 +7364,12 @@ export class ControlPlaneDb {
     // with REPLACE has one.
     db.exec("PRAGMA recursive_triggers = ON;");
     db.exec(SCHEMA);
+    const cleanupColumns = db.prepare("PRAGMA table_info(orchestrator_campaign_worktree_cleanup)").all();
+    for (const column of ["attempts INTEGER NOT NULL DEFAULT 0", "next_check_at INTEGER", "delay_ms INTEGER"]) {
+      if (!cleanupColumns.some(row => row.name === column.split(" ")[0])) {
+        db.exec(`ALTER TABLE orchestrator_campaign_worktree_cleanup ADD COLUMN ${column}`);
+      }
+    }
     for (const [table, defaultValue] of [["session_attention", 0], ["session_result_acknowledgments", 1]] as const) {
       const columns = db.prepare(`PRAGMA table_info(${table})`).all() as unknown as Array<{ name: string }>;
       if (table === "session_attention" && !columns.some((column) => column.name === "result_superseded")) {
@@ -23211,15 +23220,18 @@ export class ControlPlaneDb {
   recordCampaignWorktreeCleanup(
     sessionId: string, path: string, worktreeId: string,
     status: "pending" | "deferred" | "refused", reason: string, now: number,
+    retry?: { attempts: number; nextCheckAt: number; delayMs: number },
   ): void {
     this.stmt(
       `INSERT INTO orchestrator_campaign_worktree_cleanup
-       (child_session_id, path, worktree_id, status, reason, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?)
+       (child_session_id, path, worktree_id, status, reason, updated_at, attempts, next_check_at, delay_ms)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(child_session_id, path) DO UPDATE SET
          worktree_id=excluded.worktree_id, status=excluded.status,
-         reason=excluded.reason, updated_at=excluded.updated_at`,
-    ).run(sessionId, path, worktreeId, status, reason, now);
+         reason=excluded.reason, updated_at=excluded.updated_at, attempts=excluded.attempts,
+         next_check_at=excluded.next_check_at, delay_ms=excluded.delay_ms`,
+    ).run(sessionId, path, worktreeId, status, reason, now, retry?.attempts ?? 0,
+      retry?.nextCheckAt ?? null, retry?.delayMs ?? null);
   }
 
   setWorktreePath(id: string, path: string | null): void {
@@ -24899,10 +24911,12 @@ export class ControlPlaneDb {
     } | undefined;
     if (!session) return [];
     const recorded = this.stmt(
-      `SELECT path, worktree_id, status, reason FROM orchestrator_campaign_worktree_cleanup
+      `SELECT path, worktree_id, status, reason, updated_at, attempts, next_check_at, delay_ms
+       FROM orchestrator_campaign_worktree_cleanup
        WHERE child_session_id=?`,
     ).all(sessionId) as Array<{
       path: string; worktree_id: string; status: "pending" | "deferred" | "refused"; reason: string;
+      updated_at: number; attempts: number; next_check_at: number | null; delay_ms: number | null;
     }>;
     const byPath = new Map(recorded.map((row) => [row.path, row]));
     const worktrees = [...(parseJson<SessionWorktreeView[]>(session.worktrees) ?? [])];
@@ -24912,6 +24926,21 @@ export class ControlPlaneDb {
     return worktrees.map((worktree) => {
       const record = byPath.get(worktree.path);
       if (record?.worktree_id === worktree.id) {
+        if (record.status === "pending" && record.next_check_at !== null && record.delay_ms !== null) {
+          const runner = this.getRunner(session.runner_id);
+          const action = !runnerSupportsProtocol(runner?.protocolVersion, "archiveWorktreeRetirement")
+            ? { kind: "person" as const, text: "The runner owner must reconnect a runner that supports archive cleanup." }
+            : runner?.status !== "online"
+              ? { kind: "person" as const, text: "The runner owner must reconnect the runner. Overdue checks resume on reconnect." }
+              : record.attempts < 3
+                ? { kind: "automatic" as const, text: "Only automatic retry is available. Wollipog checks again when the runner is online." }
+                : { kind: "person" as const, text: record.reason.startsWith("forge state")
+                  ? "The runner owner should restore the runner’s read access to the repository and pull requests. Wollipog retries automatically."
+                  : "The runner owner should check Git access to the repository and reconnect the runner. Wollipog retries automatically." };
+          return { sessionId, path: worktree.path, status: record.status, reason: record.reason,
+            retry: { attempts: record.attempts, lastCheckAt: record.updated_at, nextCheckAt: record.next_check_at,
+              delayMs: record.delay_ms, action } };
+        }
         return { sessionId, path: worktree.path, status: record.status, reason: record.reason };
       }
       const runner = this.getRunner(session.runner_id);
@@ -25277,7 +25306,9 @@ export class ControlPlaneDb {
       // no command is offered to run inside the agent-managed worktree.
       const reason = cleanupReasonSentence(worktree.reason);
       items.push({ kind: "worktree", sessionId: worktree.sessionId, path: worktree.path, status: worktree.status, reason,
-        action: worktree.status === "refused" ? worktreeRefusalAction(worktree.reason) : { kind: "automatic", text: reason } });
+        ...(worktree.retry ? { retry: worktree.retry } : {}),
+        action: worktree.retry?.action ?? (worktree.status === "refused"
+          ? worktreeRefusalAction(worktree.reason) : { kind: "automatic", text: reason }) });
     }
     for (const handoff of handoffs) {
       items.push({ kind: "handoff", workItemId: handoff.workItemId, title: handoff.title, issue: handoff.issue,
