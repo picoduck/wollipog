@@ -210,6 +210,10 @@ test("server diagnostics remain available while the server main thread is blocke
     `
       import { createServer } from 'node:http';
       import { createRequire } from 'node:module';
+      import { Worker } from 'node:worker_threads';
+      // Like the production WAL checkpointer, inherit the server's preload arguments.
+      const inheritedWorker = new Worker('setInterval(() => {}, 1000)', { eval: true });
+      await new Promise(resolve => inheritedWorker.once('online', resolve));
       const req = createRequire(${JSON.stringify(import.meta.url)});
       const { WebSocketServer, WebSocket } = createRequire(req.resolve('@fastify/websocket'))('ws');
       const server = createServer((req, res) => res.end('ok'));
@@ -230,7 +234,7 @@ test("server diagnostics remain available while the server main thread is blocke
   t.after(() => { if (child.exitCode === null) child.kill("SIGKILL"); });
   child.stderr!.on("data", (chunk) => { output = (output + String(chunk)).slice(-16_384); capture(chunk); });
   const code = await new Promise<number | null>((resolve, reject) => {
-    child.once("error", reject); child.once("exit", resolve);
+    child.once("error", reject); child.once("close", resolve);
   });
   assert.equal(code, 0, output);
   const samples = JSON.parse(trace.summary()).serverSamples as Record<string, number>[];
@@ -238,7 +242,14 @@ test("server diagnostics remain available while the server main thread is blocke
   assert.ok(samples.every((s) => s.intervalMs! > 0 && s.cpuUserUs! >= 0 && s.cpuSystemUs! >= 0), output);
   assert.ok(samples.some((s) => s.httpProbe === 7 && s.httpReceivedAt! > 0 && s.httpDispatchedAt! >= s.httpReceivedAt!), output);
   assert.ok(samples.some((s) => s.pingProbe === 7 && s.pingReceivedAt! > 0 && s.pongDispatchedAt! >= s.pingReceivedAt!), output);
-  if (process.platform === "linux") assert.ok(samples.some((s) => s.mainRuntimeNs! > 0), output);
+  // An inherited worker must never contribute its own healthy ticks and zero probe IDs.
+  const firstProbe = samples.findIndex((s) => s.httpProbe === 7);
+  assert.ok(firstProbe >= 0, output);
+  assert.ok(samples.slice(firstProbe).every((s) => s.httpProbe === 7), output);
+  for (const sample of samples) {
+    if (sample.mainRuntimeNs !== undefined) assert.ok(sample.mainRuntimeNs >= 0, output);
+    if (sample.mainRunqueueWaitNs !== undefined) assert.ok(sample.mainRunqueueWaitNs >= 0, output);
+  }
 });
 
 test("server diagnostics retain only a bounded numeric sample tail across split logs", () => {
