@@ -6079,6 +6079,7 @@ export interface ReviewDecision {
  *   campaign's policy or boundary revoked it.
  * - `session_ended`, `session_restarted`: the requesting session ended or restarted.
  * - `automation_approval_expired`: an automation proposal's approval deadline passed.
+ * - `owner_operation_expired`: a managed host operation's approval deadline passed.
  */
 export const WORKFLOW_DECISION_REVOCATION_REASONS = [
   "approval_refused_stale",
@@ -6096,6 +6097,7 @@ export const WORKFLOW_DECISION_REVOCATION_REASONS = [
   "session_ended",
   "session_restarted",
   "automation_approval_expired",
+  "owner_operation_expired",
 ] as const;
 export type WorkflowDecisionRevocationReason = typeof WORKFLOW_DECISION_REVOCATION_REASONS[number];
 

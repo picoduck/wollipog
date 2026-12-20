@@ -51,6 +51,7 @@ with the returned occurrence ID and `--resource-digest` within ten minutes of cr
 Never issue the displayed command yourself. Report the recorded `ownerOperationResult`
 to the proposing child. Denial authorizes nothing. The approval permits one dispatch,
 including when transport fails. No remote stdout or stderr reaches a session.
+Expired pending cards and unused approvals are revoked automatically.
 
 For uncertainty, check the decision again after one minute. If still uncertain,
 request the same slot with `--reconcile` and a new nonce. The owner must verify that
@@ -58,5 +59,8 @@ execution has stopped and independently inspect host state and logs before confi
 Execute that exact reconciliation decision to clear the hold. It runs no SSH command.
 A new attempt always requires fresh approval. Holds survive restarts and Session
 deletion and cover the host's preflight or both write types for the affected service.
+The hold applies across campaigns, accounts and owners sharing that target. Only
+the original owner can confirm reconciliation. Other owners see an unavailable
+target and should check with the operator before submitting another request.
 If a slot was disabled, its hold remains until the operator makes that target available
 to the same owner again.

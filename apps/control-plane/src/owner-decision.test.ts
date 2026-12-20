@@ -95,7 +95,15 @@ test("owner operations bind a pinned preflight and separate persistent actions t
   assert.equal((await run(denied)).ok, false);
   const expired = ask(3).data!;
   assert.ok(approve(expired).ok);
+  const unanswered = ask(30, 2).data!;
+  const unrelated = (await h.ask()).data!;
+  const cards = () => pendingRequests(h.db.getSession("root")!.pendingApproval).map(card => card.occurrenceId);
+  assert.ok(cards().includes(unanswered.occurrenceId));
   now += OWNER_OPERATION_TTL;
+  h.svc.retryDuePrompts(now);
+  assert.deepEqual(cards(), [unrelated.occurrenceId]);
+  for (const d of [unanswered, expired]) assert.equal(h.db.workflowDecisionByOccurrence(d.occurrenceId)?.status, "revoked");
+  assert.equal(approve(unanswered).status, 409);
   assert.equal((await run(expired)).ok, false);
   const write = ask(4, 2).data!;
   assert.ok(approve(write).ok);
@@ -108,6 +116,14 @@ test("owner operations bind a pinned preflight and separate persistent actions t
   assert.equal(ask(6, 3).status, 409);
   assert.equal(ask(7, 2, true).status, 409);
   now += 60_001;
+  // Simulate the same durable hold under a different owner on this shared target.
+  const setHeldOwner = h.db.raw().prepare("UPDATE owner_operation_holds SET operation=json_set(operation,'$.ownerId',?) WHERE occurrence_id=?");
+  setHeldOwner.run("other-owner", write.occurrenceId);
+  for (const result of [ask(61, 3), ask(62, 2, true)]) {
+    assert.equal(result.status, 409);
+    assert.doesNotMatch(result.error!, /uncertain|reconcil|other-owner/i);
+  }
+  setHeldOwner.run(h.owner.id, write.occurrenceId);
   const reconcile = ask(8, 2, true).data!;
   assert.ok(approve(reconcile).ok);
   assert.equal((await run(reconcile)).data?.ownerOperationResult?.outcome, "reconciled");

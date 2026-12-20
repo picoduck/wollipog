@@ -202,7 +202,7 @@ export class AutomationCreationService {
   request(sessionId: string, input: AutomationCreationRequest, principal: AgentPrincipal, now = Date.now()): ServiceResult<WorkflowDecisionView> {
     const refused = this.requester(principal, sessionId);
     if (refused) return fail(refused, 403);
-    this.sessions.expireAutomationCreationDecisions(now, sessionId);
+    this.sessions.expireWorkflowDecisions(now, sessionId);
     if (!identifier(input?.requestId, 256) || !identifier(input?.resourceKey, 512)) return fail("requestId and resourceKey are required", 400);
     const requestedSpecDigest = auditDigest(input.spec);
     const existing = this.db.workflowDecisionByRequestId(sessionId, input.requestId);
@@ -225,7 +225,7 @@ export class AutomationCreationService {
 
   get(sessionId: string, occurrenceId: string, principal: AgentPrincipal, now = Date.now()): ServiceResult<WorkflowDecisionView> {
     if (principal.credentialSessionId !== sessionId || !this.db.canAccessSession(principal, sessionId)) return fail("session not found", 404);
-    this.sessions.expireAutomationCreationDecisions(now, sessionId);
+    this.sessions.expireWorkflowDecisions(now, sessionId);
     const decision = this.db.workflowDecisionByOccurrence(occurrenceId);
     return decision?.sessionId === sessionId && decision.category === "automation_creation" ? ok(decision) : fail("Automation proposal not found", 404);
   }

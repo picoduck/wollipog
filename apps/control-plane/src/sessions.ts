@@ -2671,7 +2671,7 @@ export class SessionsService {
     this.mediaSessionPurposes = new MediaSessionPurposes(this.db.raw());
     this.decisionRuntime = new DecisionRuntime({ db, settings: new DecisionModelSettings(db), transport: hubDecisionTransport(hub) });
     this.promptOutbox = new SessionPromptOutbox(this.db, this.hub, this.log,
-      (now) => this.expireAutomationCreationDecisions(now));
+      (now) => this.expireWorkflowDecisions(now));
     this.campaignRecovery = new CampaignRecoveryService(this.db, id => this.hub.sessionChangedById(id), this.log);
     // Replayed events took new sequence numbers after a crash: the upsert's new epoch makes open
     // dashboards drop their transcript and recover it again.
@@ -7335,7 +7335,7 @@ export class SessionsService {
   }
 
   retryDuePrompts(now = Date.now(), runnerId?: string): number {
-    this.expireAutomationCreationDecisions(now);
+    this.expireWorkflowDecisions(now);
     void this.retryLifecycleMergeSettlements(now, runnerId).catch((error: unknown) =>
       this.log.warn(`lifecycle merge observation sweep deferred: ${String(error)}`));
     this.maintainImageReviewerRetirement(now, runnerId);
@@ -16488,8 +16488,11 @@ export class SessionsService {
     const plan = this.planOwnerOperation(root.data, slot, Date.now() + OWNER_OPERATION_TTL);
     if (!plan) return fail<WorkflowDecisionView>("Owner operation not enabled for this campaign owner and repository.", 403);
     const hold = this.db.ownerOperationHold(plan.target);
+    if (hold && hold.operation.ownerId !== plan.operation.ownerId) {
+      return fail<WorkflowDecisionView>("This target is unavailable. Check with the operator.", 409);
+    }
     if (hold && !reconcile) return fail<WorkflowDecisionView>("Outcome uncertain. Request owner reconciliation before another attempt.", 409);
-    if (reconcile && (!hold || hold.operation.ownerId !== plan.operation.ownerId || Date.now() - hold.startedAt < 60_000)) {
+    if (reconcile && (!hold || Date.now() - hold.startedAt < 60_000)) {
       return fail<WorkflowDecisionView>("No eligible uncertain attempt. Allow one minute for the operation to finish.", 409);
     }
     const { operation, ...card } = operationCard(hold ? { ...hold.operation, slot, reconcile: hold.id,
@@ -17038,7 +17041,7 @@ export class SessionsService {
   }
 
   workflowDecision(sessionId: string, occurrenceId: string): ServiceResult<WorkflowDecisionView> {
-    this.expireAutomationCreationDecisions(Date.now(), sessionId);
+    this.expireWorkflowDecisions(Date.now(), sessionId);
     const decision = this.db.workflowDecisionByOccurrence(occurrenceId);
     if (decision?.sessionId !== sessionId) return fail("workflow decision not found", 404);
     const resume = decision.sessionId === decision.controllingSessionId ? undefined : this.db.workflowDecisionResume(occurrenceId);
@@ -17049,7 +17052,7 @@ export class SessionsService {
   workflowDecisions(sessionId: string, cursorId: string | undefined, limit: number): ServiceResult<{
     decisions: WorkflowDecisionView[]; nextCursor?: string;
   }> {
-    this.expireAutomationCreationDecisions(Date.now(), sessionId);
+    this.expireWorkflowDecisions(Date.now(), sessionId);
     const cursor = cursorId === undefined ? undefined : this.db.workflowDecisionByOccurrence(cursorId);
     if (cursorId !== undefined && cursor?.sessionId !== sessionId) return fail("invalid workflow decision cursor", 400);
     const rows = this.db.workflowDecisionPage(sessionId, cursor ?? undefined, limit + 1);
@@ -17126,7 +17129,7 @@ export class SessionsService {
     /** #4104: the owner's Decline classification of a question the Decision Model could not screen. */
     internal?: { credentialScreenDecline?: boolean; assistantDelegation?: import("@wollipog/protocol").AssistantDecisionResolution },
   ): ServiceResult<WorkflowDecisionView> {
-    if (canAccess(childSessionId)) this.expireAutomationCreationDecisions(Date.now(), childSessionId);
+    if (canAccess(childSessionId)) this.expireWorkflowDecisions(Date.now(), childSessionId);
     const decision = this.db.workflowDecisionByOccurrence(occurrenceId);
     if (decision?.resourceSnapshot.category === "campaign_recovery") {
       const snapshot = decision.resourceSnapshot;
@@ -20627,23 +20630,27 @@ export class SessionsService {
       undefined, undefined, workflowDecisionRevocation(cause));
   }
 
-  private expiringAutomationDecisions = false;
+  private expiringWorkflowDecisions = false;
 
   /** Control-plane lifecycle, independent of runner availability and safe to replay after restart. */
-  expireAutomationCreationDecisions(now = Date.now(), sessionId?: string): number {
+  expireWorkflowDecisions(now = Date.now(), sessionId?: string): number {
     // Some callers advance outbox scheduling to bypass fan-in. That is not an approval clock.
     now = Math.min(now, Date.now());
-    if (this.expiringAutomationDecisions) return 0;
-    this.expiringAutomationDecisions = true;
+    if (this.expiringWorkflowDecisions) return 0;
+    this.expiringWorkflowDecisions = true;
     let count = 0;
     try {
-      for (const decision of this.db.expiredAutomationCreationDecisions(now, sessionId)) {
+      for (const decision of this.db.expiredWorkflowDecisions(now, sessionId)) {
         const controllerBefore = this.db.getSession(decision.controllingSessionId);
         try {
-          const changed = this.db.expireAutomationCreationDecision(decision.occurrenceId, now, () => {
+          const changed = this.db.expireWorkflowDecision(decision.occurrenceId, now, () => {
             this.settleWorkflowDecisionPause(decision.sessionId, decision.occurrenceId, now, undefined,
-              (kind, previous) => this.db.queueAutomationExpirationEffect(decision.occurrenceId, previous, kind, now));
-            this.recordWorkflowDecisionRevocation(decision,
+              (kind, previous) => this.db.queueWorkflowExpirationEffect(decision.occurrenceId, previous, kind, now));
+            if (decision.category === "owner_decision") {
+              this.recordWorkflowDecisionRevocation(decision,
+                { reason: "owner_operation_expired", systemId: "owner-operation-expiration" },
+                now, "owner operation approval deadline elapsed");
+            } else this.recordWorkflowDecisionRevocation(decision,
               { reason: "automation_approval_expired", systemId: "automation-approval-expiration" },
               now, "automation proposal or approval execution deadline elapsed");
           });
@@ -20652,10 +20659,10 @@ export class SessionsService {
           this.hub.sessionChangedById(decision.sessionId);
           this.publishCampaignAttentionTransition(controllerBefore);
         } catch (error) {
-          this.log.warn(`automation expiration ${decision.occurrenceId} deferred: ${(error as Error).message}`);
+          this.log.warn(`workflow expiration ${decision.occurrenceId} deferred: ${(error as Error).message}`);
         }
       }
-      for (const effect of this.db.automationExpirationEffects(sessionId)) {
+      for (const effect of this.db.workflowExpirationEffects(sessionId)) {
         try {
           const current = this.db.getSession(effect.previous.id);
           if (current && !isTerminal(current.status)) {
@@ -20665,13 +20672,13 @@ export class SessionsService {
               this.clearSettledPolicyResumeStatus(current.id);
             }
           }
-          this.db.completeAutomationExpirationEffect(effect.occurrenceId);
+          this.db.completeWorkflowExpirationEffect(effect.occurrenceId);
         } catch (error) {
-          this.log.warn(`automation expiration ${effect.occurrenceId} lifecycle recovery deferred: ${(error as Error).message}`);
+          this.log.warn(`workflow expiration ${effect.occurrenceId} lifecycle recovery deferred: ${(error as Error).message}`);
         }
       }
       return count;
-    } finally { this.expiringAutomationDecisions = false; }
+    } finally { this.expiringWorkflowDecisions = false; }
   }
 
   /** Settle a server-owned workflow card against the provider state it temporarily covered.
@@ -21127,7 +21134,7 @@ export class SessionsService {
    * boundary that can see the hold clear calls this; staging is conditional on the resume still
    * being held, so only the first of them delivers it. */
   private deliverHeldWorkflowDecisionResumes(sessionId: string, now = Date.now()): void {
-    this.expireAutomationCreationDecisions(now, sessionId);
+    this.expireWorkflowDecisions(now, sessionId);
     const held = this.db.heldWorkflowDecisionResumes(sessionId);
     if (!held.length) return;
     const session = this.db.getSession(sessionId);

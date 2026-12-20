@@ -53,7 +53,7 @@ function harness(role: SessionRole = "normal", protocol = PROTOCOL_VERSION) {
   const events: string[] = [];
   const svc = new SessionsService(db, hub, { info() {}, warn() {}, error() {} });
   const conversions = new SessionRoleConversions(db, hub, (event) => events.push(event),
-    () => svc.expireAutomationCreationDecisions());
+    () => svc.expireWorkflowDecisions());
   return { db, hub, conversions, defaults, commands, events, svc, metadata };
 }
 
