@@ -708,4 +708,31 @@ test("stale Claude launch-preflight negative reply neither parks launching sessi
   assert.equal(resolvedAuth?.kind, "permission_resolved");
   assert.equal(resolvedAuth.optionId, "auth:login");
   assert.ok(driverLaunches >= 2, `expected s_recover and s_launch to launch drivers (>=2), got ${driverLaunches}`);
+
+  // Contrast case (no sign-in): an inconclusive concurrent inspection returning "{}" must NOT
+  // suppress a confirmed sign-out on a launching session.
+  const launchWithInspection = mgr.start({
+    sessionId: "s_launch_signout",
+    workspaceId: "ws_1",
+    workspacePath: root,
+    agentId: "claude-code",
+    command: "claude",
+    args: [],
+    env: sharedEnv,
+    useWorktree: false,
+    driver: "claude-code",
+    context: { kind: "native" },
+  });
+  for (let i = 0; i < 100 && pendingProbes.length <= nextProbe; i++) await delay(10);
+  const launchProbeIndex = nextProbe++;
+  const concurrentInspect = controller.inspect!(store.readMeta("s_recover")!);
+  for (let i = 0; i < 100 && pendingProbes.length <= nextProbe; i++) await delay(10);
+  const inspectProbeIndex = nextProbe++;
+
+  // Inconclusive inspection completes first; confirmed sign-out completes second.
+  pendingProbes[inspectProbeIndex]!({ stdout: "{}", stderr: "" });
+  assert.equal((await concurrentInspect).observation.status, "unknown");
+  pendingProbes[launchProbeIndex]!({ stdout: JSON.stringify({ loggedIn: false }), stderr: "" });
+  assert.equal(await launchWithInspection, false, "confirmed sign-out must still park the launch after an inconclusive inspection");
+  assert.ok(store.readMeta("s_launch_signout")?.providerAuthBlock, "s_launch_signout must record an authentication block");
 });

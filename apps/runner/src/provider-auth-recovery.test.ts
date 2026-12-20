@@ -593,3 +593,23 @@ test("pre-invalidation negative inspection or revalidation does not invalidate a
     );
   }
 });
+
+test("inconclusive same-scope inspection does not suppress an explicit unauthenticated launch probe", async () => {
+  const session = meta({ driver: "claude-code", command: "claude" });
+  const pending: Array<(value: { stdout: string; stderr: string }) => void> = [];
+  const auth = createTestProviderAuthRecovery(() => new Promise((resolve) => {
+    pending.push(resolve);
+  }));
+
+  const launch = auth.revalidate(session);
+  const inspection = auth.inspect!(session);
+  assert.equal(pending.length, 2);
+
+  // Inspection finishes first with inconclusive empty JSON (no sign-in occurred).
+  pending[1]!({ stdout: "{}", stderr: "" });
+  assert.equal((await inspection).observation.status, "unknown");
+
+  // Launch probe confirms sign-out; it must still report unauthenticated so launch parks.
+  pending[0]!({ stdout: JSON.stringify({ loggedIn: false }), stderr: "" });
+  assert.equal((await launch).status, "unauthenticated");
+});

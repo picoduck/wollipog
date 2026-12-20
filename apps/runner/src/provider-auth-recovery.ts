@@ -439,9 +439,13 @@ class NativeProviderAuthRecovery implements ProviderAuthRecoveryController {
     promise: Promise<ProviderAuthObservation>;
     proofs: Promise<boolean>[];
   }>();
-  /** Monotonic per-scope generation counter fencing in-flight probes against invalidation or
+  /** Monotonic per-scope generation counter fencing stale positive results against invalidation or
    * newer non-authenticated observations. */
   private readonly scopeGeneration = new Map<string, number>();
+  /** Monotonic per-scope sign-in counter bumped ONLY when managed sign-in mutates credentials, so
+   * stale pre-sign-in negative probes are discarded without letting inconclusive inspections
+   * suppress a confirmed sign-out when no sign-in occurred. */
+  private readonly signInGeneration = new Map<string, number>();
   /** Short-TTL positive auth cache keyed by scope, binary stat, credential-env digest, and
    * credential-file stats so consecutive launches within 30s skip spawning status probes. */
   private readonly positiveAuthCache = new Map<string, {
@@ -473,6 +477,12 @@ class NativeProviderAuthRecovery implements ProviderAuthRecoveryController {
     for (const [key, entry] of this.inFlightRevalidations) {
       if (entry.scopeId === scopeId) this.inFlightRevalidations.delete(key);
     }
+    return next;
+  }
+
+  private bumpSignInGeneration(scopeId: string): number {
+    const next = (this.signInGeneration.get(scopeId) ?? 0) + 1;
+    this.signInGeneration.set(scopeId, next);
     return next;
   }
 
@@ -641,6 +651,7 @@ class NativeProviderAuthRecovery implements ProviderAuthRecoveryController {
     const fingerprint = useRealCache ? this.authCacheFingerprint(scope, meta) : null;
     const cacheable = useRealCache && fingerprint !== null;
     const startedGeneration = this.scopeGeneration.get(scope.id) ?? 0;
+    const startedSignInGeneration = this.signInGeneration.get(scope.id) ?? 0;
     if (cacheable && !options.fresh) {
       const cached = this.positiveAuthCache.get(scope.id);
       if (cached && cached.fingerprint === fingerprint && Date.now() < cached.expiresAt) {
@@ -690,13 +701,11 @@ class NativeProviderAuthRecovery implements ProviderAuthRecoveryController {
         }
       }
       const currentGeneration = this.scopeGeneration.get(scope.id) ?? 0;
-      if (currentGeneration !== startedGeneration) {
-        // The scope was invalidated or superseded while this probe was in flight: discard both
-        // stale positive and stale negative evidence so waiting launches neither accept an old
-        // identity nor park and invalidate a newer post-sign-in recheck.
-        return { status: "unknown" };
-      }
       if (observation.status === "authenticated") {
+        // Fence stale positive results whenever the scope was invalidated or superseded while in flight.
+        if (currentGeneration !== startedGeneration) {
+          return { status: "unknown" };
+        }
         if (cacheable) {
           this.positiveAuthCache.set(scope.id, {
             fingerprint: fingerprint!,
@@ -704,8 +713,17 @@ class NativeProviderAuthRecovery implements ProviderAuthRecoveryController {
             expiresAt: Date.now() + 30_000,
           });
         }
-      } else {
+        return observation;
+      }
+      if (currentGeneration === startedGeneration) {
+        // Only a probe from the current generation may invalidate shared positive cache state.
         this.bumpScopeGeneration(scope.id);
+      }
+      if (observation.status === "unauthenticated" &&
+          (this.signInGeneration.get(scope.id) ?? 0) !== startedSignInGeneration) {
+        // A managed sign-in occurred after this probe started; discard the stale pre-sign-in
+        // denial so launch preflight neither parks nor invalidates the post-sign-in recheck.
+        return { status: "unknown" };
       }
       return observation;
     })();
@@ -727,6 +745,7 @@ class NativeProviderAuthRecovery implements ProviderAuthRecoveryController {
       return { observation: await this.revalidate(meta, observer, { fresh: true }), emailSupported: false, email: null };
     }
     const startedGeneration = this.scopeGeneration.get(scope.id) ?? 0;
+    const startedSignInGeneration = this.signInGeneration.get(scope.id) ?? 0;
     let stdout: string;
     try {
       stdout = (await this.runExact(meta, meta.command, providerArgs(meta, ["auth", "status"]), 15_000, 64 * 1024, observer)).stdout;
@@ -745,11 +764,18 @@ class NativeProviderAuthRecovery implements ProviderAuthRecoveryController {
     }
     const inspected = claudeInspection({ stdout, stderr: "" }, this.digestKey, this.evidenceVersion);
     const currentGeneration = this.scopeGeneration.get(scope.id) ?? 0;
-    if (currentGeneration !== startedGeneration) {
-      return { observation: { status: "unknown" }, emailSupported: true, email: null };
+    if (inspected.observation.status === "authenticated") {
+      if (currentGeneration !== startedGeneration) {
+        return { observation: { status: "unknown" }, emailSupported: true, email: null };
+      }
+      return { ...inspected, emailSupported: true };
     }
-    if (inspected.observation.status !== "authenticated") {
+    if (currentGeneration === startedGeneration) {
       this.bumpScopeGeneration(scope.id);
+    }
+    if (inspected.observation.status === "unauthenticated" &&
+        (this.signInGeneration.get(scope.id) ?? 0) !== startedSignInGeneration) {
+      return { observation: { status: "unknown" }, emailSupported: true, email: null };
     }
     return { ...inspected, emailSupported: true };
   }
@@ -766,6 +792,7 @@ class NativeProviderAuthRecovery implements ProviderAuthRecoveryController {
       meta.env.HOME ?? homedir();
     const accountId = meta.providerAccountId ?? `default-${scope.provider}-${scope.id.slice(0, 12)}`;
     let entry: { accountId: string; attempt: symbol } | undefined;
+    let completed = false;
     try {
       entry = { accountId, attempt: Symbol("provider-login") };
       this.loginAccounts.set(scope.id, entry);
@@ -783,11 +810,14 @@ class NativeProviderAuthRecovery implements ProviderAuthRecoveryController {
         structuredCodex: scope.provider === "codex" && meta.driver === "codex-app-server" &&
           supportsStructuredCodexDeviceLogin(meta.agentVersion),
       });
-      return await operation.completion;
+      const outcome = await operation.completion;
+      completed = outcome === "completed";
+      return outcome;
     } catch {
       return "failed";
     } finally {
       if (entry && this.loginAccounts.get(scope.id) === entry) this.loginAccounts.delete(scope.id);
+      if (completed) this.bumpSignInGeneration(scope.id);
       this.invalidateScope(scope.id);
     }
   }
