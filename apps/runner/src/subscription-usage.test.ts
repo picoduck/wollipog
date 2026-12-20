@@ -17,7 +17,7 @@ import {
   subscriptionUsageSourceId,
 } from "./subscription-usage.js";
 import type { AgentProcess, SpawnAgentOptions } from "./spawn.js";
-import { agentForProviderAccount } from "./provider-accounts.js";
+import { agentForProviderAccount, providerAccountInventories } from "./provider-accounts.js";
 import { usageWindowRejection } from "./automatic-provider-account-switch.js";
 
 const base = { sourceId: "a".repeat(32), runnerId: "runner-1", agentId: "agent-1" };
@@ -2304,4 +2304,35 @@ test("a queued unsupported source cannot republish after rediscovery selects an 
   finishNative();
   await refresh;
   assert.deepEqual(manager.inventory().map((source) => source.agentId), ["native", "wsl-local"]);
+});
+
+test("live Codex usage never scans stored sessions and selection reads fresh cooldowns once per inventory", () => {
+  let scans = 0;
+  let until = Date.now() + 60_000;
+  const accounts = ["work", "personal", "blocked"].map(id => ({
+    id, label: id, provider: "codex" as const, authStatus: "authenticated" as const,
+    ...(id === "blocked" ? { profile: { id: "profile", access: "not_granted" as const } } : {}),
+  }));
+  const inventory = providerAccountInventories(() => accounts, () => {
+    scans++;
+    return [{ automaticProviderAccountCooldowns: { work: until, personal: 1 } }];
+  });
+  const manager = new SubscriptionUsageManager({
+    runnerId: "runner-1", agents: () => [{ id: "codex", name: "Codex", driver: "codex-app-server",
+      command: "codex", args: [], env: {}, available: true, context: { kind: "native" } }],
+    providerAccounts: inventory.forUsage, resolveEnv: () => ({}), publish: () => {},
+  });
+  for (let i = 0; i < 3; i++) {
+    const snapshot = manager.observe("codex", "codex-app-server", { kind: "native" }, {
+      provider: "codex", kind: "sparse", payload: { rateLimits: { primary: { usedPercent: 25, windowDurationMins: 300 } } },
+    }, "work");
+    assert.equal(snapshot?.providerAccountId, "work");
+  }
+  assert.equal(scans, 0);
+  assert.deepEqual(inventory.forUsage().map(account => account.id), ["work", "personal"]);
+  assert.deepEqual(inventory.forSelection().map(account => account.selectionCooldownUntil), [until, undefined, undefined]);
+  assert.equal(scans, 1);
+  until = 1;
+  assert.equal(inventory.forSelection()[0]?.selectionCooldownUntil, undefined);
+  assert.equal(scans, 2);
 });

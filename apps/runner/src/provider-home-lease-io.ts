@@ -22,7 +22,7 @@ export function refuseLeaseIoProbeForTest(predicate?: (path: string) => boolean)
 const DEFAULT_BUDGET = { records: 131072, bytes: 268435456 };
 const IPC_BYTES = 64 * 1024 * 1024;
 const RECORD_BYTES = 2 * 1024 * 1024;
-const HELPER_TIMEOUT_MS = 120_000;
+export const HELPER_TIMEOUT_MS = 120_000;
 const NAME = /^[a-z0-9._-]{1,255}$/u;
 const DECIMAL = /^(?:0|[1-9][0-9]{0,19})$/u;
 let executable: LeaseHelperArtifact | undefined;

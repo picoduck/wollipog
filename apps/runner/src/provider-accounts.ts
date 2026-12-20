@@ -355,3 +355,24 @@ export function agentWithDefaultProviderAccount(
     ? { ...agent, defaultProviderAccountId: configured.defaultProviderAccountId }
     : agent;
 }
+
+/** Read current grants and authentication on every call. Usage notifications can arrive in
+ * bursts and never select an account. Only selection and publication need stored cooldowns. */
+export function providerAccountInventories(
+  project: () => ProviderAccountDefinition[],
+  listSessions: () => ReadonlyArray<Pick<SessionMeta, "automaticProviderAccountCooldowns">>,
+) {
+  return {
+    forSelection(): ProviderAccountDefinition[] {
+      const accounts = project();
+      if (!accounts.length) return accounts;
+      const sessions = listSessions();
+      const now = Date.now();
+      return accounts.map(account => {
+        const until = providerAccountCooldownUntil(sessions, account.id, now);
+        return until === undefined ? account : { ...account, selectionCooldownUntil: until };
+      });
+    },
+    forUsage: () => project().filter(account => account.profile?.access !== "not_granted"),
+  };
+}

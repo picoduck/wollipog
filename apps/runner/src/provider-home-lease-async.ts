@@ -5,6 +5,7 @@ import { getAsset, isSea } from "node:sea";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { Worker } from "node:worker_threads";
 import { providerContainmentIdentity, providerContainmentStatus, providerContainmentUnitIdentity } from "./linux-cgroup.js";
+import { HELPER_TIMEOUT_MS } from "./provider-home-lease-io.js";
 import { leaseWorkerDeadline, leaseWorkerDelay, leaseWorkerNow } from "./provider-home-lease-clock.js";
 import { providerHomeLeaseTarget, type ProviderHomeLeaseOptions, type ProviderHomeLeaseRequest } from "./provider-home-lease.js";
 import { boundedLeaseWorkerFrame, isLeaseWorkerAcquisition, leaseWorkerFrameKeys, leaseWorkerOperationTakesProfile, LEASE_WORKER_ASSET, LEASE_WORKER_CLOCK, LEASE_WORKER_ERRORS, LEASE_WORKER_LIMITS, ProviderHomeLeaseError, validLeaseWorkerInspection, validLeaseWorkerOperation, validLeaseWorkerProfileAccess, validLeaseWorkerReplyProfileId, type LeaseWorkerInspection, type LeaseWorkerOperation, type LeaseWorkerProfileAccess, type LeaseWorkerReply } from "./provider-home-lease-worker-protocol.js";
@@ -319,8 +320,20 @@ export class AsyncProviderHomeLeaseRegistry {
       this.remove(pending); pending.reject(new Error("Provider-HOME lease profile context is unavailable; retry later.")); this.pump(); return;
     }
     // Dispatch-time context callbacks may consume the remaining enqueue budget.
-    if (pending.deadline <= leaseWorkerNow()) {
+    const remaining = pending.deadline - leaseWorkerNow();
+    if (remaining <= 0n) {
       this.remove(pending); pending.reject(new Error(LEASE_WORKER_ERRORS.expired)); this.pump(); return;
+    }
+    // Refuse new acquisitions while they are still side-effect free if queueing left less
+    // than one native helper timeout. Never reset the deadline or shed release/cleanup work.
+    const reserveMs = Math.min(HELPER_TIMEOUT_MS, Math.floor(this.deadlineMs / 2));
+    if (isLeaseWorkerAcquisition(operation.method) && remaining < BigInt(reserveMs) * 1_000_000n) {
+      this.remove(pending);
+      this.diagnostic({ event: "provider_home_worker_operation", epoch: this.epoch, requestId: pending.id,
+        method: operation.method, queueWaitMs: Math.round(performance.now() - pending.enqueuedAt),
+        operationDurationMs: 0, outcome: "refused" });
+      pending.reject(new Error("Provider-HOME lease queue is busy. Please retry."));
+      this.pump(); return;
     }
     this.active = pending; pending.phase = "executing";
     pending.startedAt = performance.now();

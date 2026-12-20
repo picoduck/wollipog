@@ -93,9 +93,9 @@ for (const jump of [-360_000, 360_000]) test(`wall jump ${jump} cannot expire st
   assert.equal(await close, true); assert.deepEqual(f.diagnostics.filter(d => (d as { event: string }).event === "provider_home_worker_unavailable"), []);
 });
 
-for (const offset of [-1n, 0n, 1n]) test(`startup dispatch at deadline ${offset} ns uses the original enqueue budget`, async t => {
+for (const offset of [-1n, 0n, 1n]) test(`release dispatch at deadline ${offset} ns uses the original enqueue budget`, async t => {
   const f = fixture(t);
-  const pending = f.registry.acquireHome("/private/home");
+  const pending = f.registry.releaseHome("/private/home");
   const refusal = offset < 0n ? undefined : assert.rejects(pending, /deadline/);
   f.time.monotonic = f.deadline + offset; f.port.ready();
   if (offset < 0n) {
@@ -196,4 +196,50 @@ test("cancellation compensation keeps the original deadline through its own rece
   f.time.wall += 360_000; f.port.reply("receipt", compensate);
   f.time.monotonic = f.deadline; f.port.reply("done", compensate); await refusal;
   assert.equal(f.port.terminated, 1); assert.equal(f.starts, 1); assert.equal(await f.registry.close(), false);
+});
+
+for (const waitMs of [213_162, 255_736]) test(`a ${waitMs}ms queue wait refuses only the stale reference before dispatch`, async t => {
+  const f = fixture(t);
+  const active = f.registry.acquireHome("/private/first");
+  f.port.ready();
+  const stale = f.registry.acquireHomeReference("/private/second");
+  const refused = assert.rejects(stale, /queue.*retry/i);
+  f.time.monotonic += BigInt(waitMs) * 1_000_000n;
+  const fresh = f.registry.acquireHome("/private/third");
+  const op = f.port.execute();
+  f.port.reply("receipt", op); f.port.reply("done", op);
+  assert.equal(await active, true);
+  const next = f.port.execute(1);
+  assert.equal(next.operation.method, "acquire");
+  assert.equal(next.deadline, (f.deadline + BigInt(waitMs) * 1_000_000n).toString());
+  f.time.monotonic = f.deadline + 60_000_000_000n;
+  f.port.reply("receipt", next); f.port.reply("done", next);
+  await refused;
+  assert.equal(await fresh, true);
+  assert.equal(f.port.terminated, 0);
+  assert.equal(f.starts, 1);
+  const close = f.registry.close(), shutdown = f.port.execute(2);
+  f.port.reply("receipt", shutdown); f.port.reply("done", shutdown);
+  assert.equal(await close, true);
+});
+
+for (const offset of [0n, 1n]) test(`acquisition checks the helper reserve after profile lookup at boundary +${offset}ns`, async t => {
+  const f = fixture(t, { profileAccess: () => {
+    f.time.monotonic = f.deadline - 120_000_000_000n + offset;
+    return { controlPlaneSupportsProfiles: true, activeProfileIds: [] };
+  } });
+  const pending = f.registry.acquireHome("/private/home");
+  f.port.ready();
+  if (offset === 0n) {
+    const op = f.port.execute();
+    assert.equal(op.deadline, f.deadline.toString());
+    f.port.reply("receipt", op); f.port.reply("done", op);
+    assert.equal(await pending, true);
+  } else {
+    await assert.rejects(pending, /queue.*retry/i);
+    assert.equal(f.port.sent.length, 0);
+  }
+  const close = f.registry.close(), shutdown = f.port.execute(offset === 0n ? 1 : 0);
+  f.port.reply("receipt", shutdown); f.port.reply("done", shutdown);
+  assert.equal(await close, true);
 });

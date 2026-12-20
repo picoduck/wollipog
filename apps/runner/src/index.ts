@@ -224,7 +224,7 @@ import {
   providerAccountEnvironment,
   providerForDriver,
   probeProviderAccountsForDiscovery,
-  providerAccountCooldownUntil,
+  providerAccountInventories,
   projectProviderAccountDiscoveryReadiness,
   selectProviderAccount,
   selectProviderAccountForDiscovery,
@@ -782,7 +782,7 @@ const providerAccountBilling = new Map<string, import("@wollipog/protocol").Prov
 /** Assigned once the session store opens; an inventory sent before then has no cooldowns to report. */
 let providerAccountSessionStore: Pick<SessionStore, "listSessions"> | undefined;
 
-function providerAccountsForControlPlane() {
+function projectedProviderAccounts() {
   // A v225 control plane sees each account's profile and its access; an older one never sees a
   // profile-bearing account, which it could not use (#3239).
   return providerProfileGrants.project(config.providerAccounts, (account) => ({
@@ -791,16 +791,11 @@ function providerAccountsForControlPlane() {
     // A credential marker is not an authentication check (keyrings and busy homes differ).
     authStatus: providerAccountAuthStatus.get(account.id) ?? "unknown",
     ...(providerAccountBilling.has(account.id) ? { billing: providerAccountBilling.get(account.id)! } : {}),
-    ...selectionCooldownField(account.id),
   }));
 }
 
-/** Read from the session store, which is ready before the first inventory reaches the control plane. */
-function selectionCooldownField(accountId: string): { selectionCooldownUntil?: number } {
-  if (!providerAccountSessionStore) return {};
-  const until = providerAccountCooldownUntil(providerAccountSessionStore.listSessions(), accountId, Date.now());
-  return until === undefined ? {} : { selectionCooldownUntil: until };
-}
+const { forSelection: providerAccountsForControlPlane, forUsage: providerAccountsForUsage } =
+  providerAccountInventories(projectedProviderAccounts, () => providerAccountSessionStore?.listSessions() ?? []);
 
 /** Re-send the account inventory after a profile change; before discovery completes the next
  * discovery result carries it, and an early agents_updated would read as "discovery done". */
@@ -851,7 +846,7 @@ const subscriptionUsage = new SubscriptionUsageManager({
   selectionReady: () => harnessInstallationChoices !== null,
   installationChoices: () => harnessInstallationChoices ?? [],
   // A profile this control plane is not granted cannot be probed; skip it rather than fail.
-  providerAccounts: () => providerAccountsForControlPlane().filter((account) => account.profile?.access !== "not_granted"),
+  providerAccounts: providerAccountsForUsage,
   resolveProviderAccountAgent: (account, supportedDrivers, agents) => {
     const configured = config.providerAccounts.find((candidate) => candidate.id === account.id);
     return configured

@@ -86,6 +86,12 @@ delivery, acknowledgement, cancellation unwind and any compensating request reta
 deadline. Expiry means `now >= deadline`, including at the exact boundary. Wall-clock timestamps
 in canonical records and profile grants keep their existing meaning; they are not deadline inputs.
 
+Immediately before dispatch, a new acquisition needs at least 120 seconds remaining, the
+timeout of one native helper call. A shorter remaining budget refuses just that request while
+it is still safe to retry. Releases and shutdown keep the original deadline. An acquisition
+can involve multiple calls, so the reserve cannot guarantee timely completion. An ambiguous
+active timeout still closes the worker to further operations.
+
 Both threads read the raw host coordinate. [Node's implementation](https://github.com/nodejs/node/blob/v24.18.0/src/node_process_methods.cc)
 copies `uv_hrtime()` without subtracting a process or worker startup origin. [libuv documents](https://docs.libuv.org/en/v1.x/misc.html#c.uv_hrtime)
 nanosecond units unrelated to time of day; units do not guarantee nanosecond resolution. This
