@@ -197,6 +197,7 @@ export function NewSessionDialog({
     accessScopeManagementSupported,
     nativeTuiLaunchSupported,
     orchestratorRoleSupported,
+    loadSession,
     navigate,
   } = useStore();
   const [projectOverrides, setProjectOverrides] = useState(() => new Map<string, ProjectView>());
@@ -1195,8 +1196,14 @@ export function NewSessionDialog({
     ? childCostCheck?.key === preflightKey ? childCostCheck.blocker : "Checking whether the child harness can run under this campaign’s cost limit."
     : null;
   const blockedReason = selectionBlockedReason ?? childCostReason;
+  const preflightCacheRef = useRef<{
+    key: string;
+    preflight: Awaited<ReturnType<typeof checkFullControlLaunch>>["preflight"];
+    at: number;
+  } | null>(null);
   useEffect(() => {
     setLocationReport(null);
+    preflightCacheRef.current = null;
     if (!preflightKey) {
       setChildCostCheck(null);
       return;
@@ -1205,10 +1212,11 @@ export function NewSessionDialog({
     const controller = new AbortController();
     const timer = setTimeout(() => {
       void checkFullControlLaunch(api, request, controller.signal)
-        .then(({ locations, childCostBlocker }) => {
+        .then(({ locations, childCostBlocker, preflight }) => {
           if (controller.signal.aborted) return;
           setLocationReport(locations);
           setChildCostCheck({ key: preflightKey, blocker: childCostBlocker });
+          if (preflight) preflightCacheRef.current = { key: preflightKey, preflight, at: Date.now() };
         })
         .catch(() => {
           // Submit still rechecks the server if the read-ahead fails.
@@ -1304,9 +1312,19 @@ export function NewSessionDialog({
     busyRef.current = true;
     setBusy(true);
     try {
+      const request = buildSessionRequest();
+      const cachedPreflight = fullControlLaunch &&
+        preflightKey &&
+        preflightCacheRef.current?.key === preflightKey &&
+        Date.now() - preflightCacheRef.current.at < 30_000
+        ? preflightCacheRef.current.preflight
+        : null;
       const session = fullControlLaunch
-        ? await launchFullControlCampaign(api, buildSessionRequest(), locationReport)
-        : await api.createSession(buildSessionRequest());
+        ? await launchFullControlCampaign(api, request, locationReport, cachedPreflight)
+        : await api.createSession(request);
+      if (session && typeof session.status === "string" && typeof session.runnerId === "string") {
+        loadSession(session);
+      }
       navigate({ name: "session", id: session.id });
       if (launchSurface === "native_tui") onOpenTerminal?.();
       onClose();

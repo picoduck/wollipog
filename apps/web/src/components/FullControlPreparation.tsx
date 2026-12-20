@@ -138,16 +138,24 @@ async function withOneRefresh<T>(attempt: () => Promise<T>): Promise<T> {
  * first message in it is the task and the issue scope. The server's own check is authorized as
  * the one start action, so there is nothing to fill in. It stops only to show Locations the person
  * hasn't been shown yet (#4319): `shown` is what the dialog is already showing them. */
-export function launchFullControlCampaign(api: ApiClient, request: CreateSessionRequest,
-  shown: FullControlLocationReport | null = null): Promise<SessionView> {
+export function launchFullControlCampaign(
+  api: ApiClient,
+  request: CreateSessionRequest,
+  shown: FullControlLocationReport | null = null,
+  cachedPreflight: CampaignLaunchPreflight | null = null,
+): Promise<SessionView> {
   const launch = fullControlLaunchRequest(request);
   if (!launch) {
     return Promise.reject(new FullControlBlockedError("Full Control needs a registered workspace whose origin is on GitHub; choose one instead of a browsed folder."));
   }
   // One identity for the whole action: a lost answer recovers the root it already started.
   const requestId = newRequestId();
+  let reusablePreflight = cachedPreflight;
   return withOneRefresh(async () => {
-    const { preflight } = await api.fullControlLaunchPreflight(launch);
+    const preflight = reusablePreflight ?? (await api.fullControlLaunchPreflight(launch)).preflight;
+    // Never reuse a cached preflight across a refresh retry: if facts moved on the server, the
+    // retry must fetch a fresh preflight digest.
+    reusablePreflight = null;
     const refusal = blocked(preflight);
     if (refusal) throw refusal;
     requireShown(preflight, shown);
@@ -174,7 +182,7 @@ function fullControlLaunchRequest(request: CreateSessionRequest): FullControlLau
 /** The same server check, read ahead of Start for Location disclosures and child cost conflicts. */
 export async function checkFullControlLaunch(api: ApiClient, request: CreateSessionRequest, signal: AbortSignal) {
   const launch = fullControlLaunchRequest(request);
-  if (!launch) return { locations: null, childCostBlocker: null };
+  if (!launch) return { locations: null, childCostBlocker: null, preflight: null };
   const { preflight } = await api.fullControlLaunchPreflight(launch, signal);
   const blocker = preflight.capabilities.find(item =>
     item.id === "child_cost_accounting" && item.mandatory && item.state === "unsupported");
@@ -182,7 +190,7 @@ export async function checkFullControlLaunch(api: ApiClient, request: CreateSess
   const childCostBlocker = blocker && costUsd !== null
     ? `The campaign has a $${costUsd} USD cost limit. ${blocker.reason}`
     : blocker?.reason ?? null;
-  return { locations: fullControlLocationReport(preflight), childCostBlocker };
+  return { locations: fullControlLocationReport(preflight), childCostBlocker, preflight };
 }
 
 /** Enable Full Control on a live root campaign: one action, the same server check, stopping only to

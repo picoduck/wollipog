@@ -1924,6 +1924,18 @@ export class SessionStore {
     });
   }
 
+  /** Return the cached metadata (plus pending deltas) only if already resident in the bounded
+   * in-memory cache; avoids re-reading disk for unmodified sessions evicted during a full scan. */
+  readMetaIfCached(id: string): SessionMeta | null {
+    const cached = this.cache.get(id);
+    if (!cached) return null;
+    const entry = this.pending.get(id);
+    if (!entry) return cached.meta;
+    const diskEpoch = cached.meta.logEpoch ?? 0;
+    if (entry.epoch !== diskEpoch) return cached.meta;
+    return this.mergeDelta(cached.meta, entry.delta);
+  }
+
   readMeta(id: string): SessionMeta | null {
     const disk = this.readDiskMeta(id);
     if (!disk) return null;
@@ -4728,11 +4740,16 @@ export class SessionStore {
   private sessionDirectoryIds(): string[] {
     try {
       return readdirSync(this.root, { withFileTypes: true })
-        .filter((d) => d.isDirectory())
+        .filter((d) => d.isDirectory() && !d.name.startsWith("."))
         .map((d) => d.name);
     } catch {
       return [];
     }
+  }
+
+  /** Return all non-deleted session directory ids without reading or parsing meta.json files. */
+  listSessionIds(): string[] {
+    return this.sessionDirectoryIds().filter((id) => !this.isDeleted(id));
   }
 
   /** Stream every persisted session's metadata without holding the full dataset in one array. */
@@ -4787,16 +4804,20 @@ export class SessionStore {
    * the ordered `registered` acknowledgement lets the socket publish one authoritative peer-facing
    * sequence space. This path deliberately performs no history tail or projection scan. */
   registrationSnapshots(): SessionSnapshot[] {
-    const snapshots: SessionSnapshot[] = [];
-    for (const listed of this.listSessions()) {
-      if (this.isDeleted(listed.sessionId)) continue;
-      this.recoverHistoryReset(listed.sessionId);
-      const meta = this.readMeta(listed.sessionId);
-      if (!meta) continue;
+    const metas: SessionMeta[] = [];
+    this.withReconcilePass(1, () => {
+      for (const id of this.sessionDirectoryIds()) {
+        if (this.isDeleted(id)) continue;
+        this.recoverHistoryReset(id);
+        const meta = this.readMeta(id);
+        if (meta) metas.push(meta);
+      }
+    });
+    metas.sort((a, b) => a.createdAt - b.createdAt);
+    return metas.map((meta) => {
       const snapshot = metaToSnapshot(meta, null);
-      snapshots.push({ ...snapshot, seq: 0, historyEpoch: undefined });
-    }
-    return snapshots;
+      return { ...snapshot, seq: 0, historyEpoch: undefined };
+    });
   }
 
   /** Protocol snapshots for every stored session after the peer version is known. */

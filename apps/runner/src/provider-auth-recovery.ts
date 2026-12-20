@@ -10,6 +10,7 @@ import {
   openSync,
   readFileSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
@@ -85,9 +86,15 @@ export interface ProviderProcessObserver {
 
 export interface ProviderAuthRecoveryController {
   describe(meta: SessionMeta): ProviderCredentialScope | null;
-  revalidate(meta: SessionMeta, observer?: ProviderProcessObserver): Promise<ProviderAuthObservation>;
+  revalidate(
+    meta: SessionMeta,
+    observer?: ProviderProcessObserver,
+    options?: { fresh?: boolean },
+  ): Promise<ProviderAuthObservation>;
   /** Optional so older test doubles remain valid; absent means identity cannot be displayed. */
   inspect?(meta: SessionMeta, observer?: ProviderProcessObserver): Promise<ProviderAuthIdentityInspection>;
+  /** Optional cache invalidation hook called when a scope parks on an authentication error. */
+  invalidateScope?(scopeId: string): void;
   startLogin(meta: SessionMeta): Promise<"completed" | "cancelled" | "failed">;
   cancel(scopeId: string): boolean;
 }
@@ -423,7 +430,21 @@ function codexIdentity(meta: SessionMeta, digestKey?: DigestKey): string | undef
 class NativeProviderAuthRecovery implements ProviderAuthRecoveryController {
   private readonly spawn: typeof spawnAgent;
   private readonly kill: typeof killTree;
+  private readonly customSpawn: boolean;
   private readonly loginAccounts = new Map<string, { accountId: string; attempt: symbol }>();
+  /** In-flight auth revalidations coalesced by scope + command so concurrent launches/relaunch
+   * campaigns share one provider CLI status check instead of spawning N duplicate processes. */
+  private readonly inFlightRevalidations = new Map<string, {
+    promise: Promise<ProviderAuthObservation>;
+    proofs: Promise<boolean>[];
+  }>();
+  /** Short-TTL positive auth cache keyed by scope, binary stat, and credential-file stats so
+   * consecutive launches within 30s skip spawning `claude auth status` / `codex login status`. */
+  private readonly positiveAuthCache = new Map<string, {
+    fingerprint: string;
+    observation: ProviderAuthObservation;
+    expiresAt: number;
+  }>();
   /** The runner's own environment, which a native sign-in inherits beneath the session's launch
    * environment; its lease reads it through `providerHomeLeaseEnv` (#3903). */
   private readonly runnerEnvironment: NodeJS.ProcessEnv = process.env;
@@ -438,6 +459,45 @@ class NativeProviderAuthRecovery implements ProviderAuthRecoveryController {
   ) {
     this.spawn = deps.spawn ?? spawnAgent;
     this.kill = deps.kill ?? killTree;
+    this.customSpawn = deps.spawn !== undefined;
+  }
+
+  /** Drop any cached positive auth result for a credential scope (called on sign-in, auth failure,
+   * or explicit recovery). */
+  invalidateScope(scopeId: string): void {
+    this.positiveAuthCache.delete(scopeId);
+  }
+
+  private fileStatFingerprint(path: string): string {
+    try {
+      const s = statSync(path, { bigint: true });
+      return `${s.dev}:${s.ino}:${s.mtimeNs}:${s.size}`;
+    } catch {
+      return "missing";
+    }
+  }
+
+  private authCacheFingerprint(scope: ProviderCredentialScope, meta: SessionMeta): string {
+    const leaseEnv = providerHomeLeaseEnv(meta, this.runnerEnvironment);
+    const home = meta.env.HOME ?? this.runnerEnvironment.HOME ?? homedir();
+    const credPaths = scope.provider === "claude"
+      ? [
+          join(leaseEnv.CLAUDE_CONFIG_DIR ?? join(home, ".claude"), ".credentials.json"),
+          join(leaseEnv.CLAUDE_CONFIG_DIR ?? join(home, ".claude"), "settings.json"),
+          join(home, ".claude.json"),
+        ]
+      : [
+          join(leaseEnv.CODEX_HOME ?? join(home, ".codex"), "auth.json"),
+          join(leaseEnv.CODEX_HOME ?? join(home, ".codex"), "config.toml"),
+        ];
+    return [
+      meta.context.kind,
+      meta.context.kind === "wsl" ? meta.context.distro : "",
+      meta.command,
+      meta.context.kind === "native" ? this.fileStatFingerprint(meta.command) : "",
+      JSON.stringify(providerArgs(meta, [])),
+      ...credPaths.map((p) => this.fileStatFingerprint(p)),
+    ].join("\u0000");
   }
 
   private scrubInheritedEnv(meta: SessionMeta): string[] {
@@ -539,29 +599,80 @@ class NativeProviderAuthRecovery implements ProviderAuthRecoveryController {
     );
   }
 
-  async revalidate(meta: SessionMeta, observer?: ProviderProcessObserver): Promise<ProviderAuthObservation> {
+  async revalidate(
+    meta: SessionMeta,
+    observer?: ProviderProcessObserver,
+    options: { fresh?: boolean } = {},
+  ): Promise<ProviderAuthObservation> {
     const scope = this.describe(meta);
     if (!scope) return { status: "unknown" };
-    try {
-      if (scope.provider === "claude") {
-        const result = await this.runExact(meta, meta.command, providerArgs(meta, ["auth", "status"]), 15_000, 64 * 1024, observer);
-        return claudeObservation(result, this.digestKey, this.evidenceVersion);
+    const useRealCache = !this.injectedRun && !this.customSpawn;
+    const fingerprint = useRealCache ? this.authCacheFingerprint(scope, meta) : "";
+    if (useRealCache && !options.fresh) {
+      const cached = this.positiveAuthCache.get(scope.id);
+      if (cached && cached.fingerprint === fingerprint && Date.now() < cached.expiresAt) {
+        return cached.observation;
       }
-      const status = await this.runExact(meta, meta.command, providerArgs(meta, ["login", "status"]), 15_000, 64 * 1024, observer);
-      const identityId = codexIdentity(meta, this.digestKey);
-      return { status: "authenticated", billing: scope.configuredCredential ? "api" : codexBilling(status), ...(identityId ? { identityId } : {}) };
-    } catch (error) {
-      // Exit status alone is not authentication evidence: old CLIs without the status subcommand,
-      // transient provider failures, and a real sign-out can all be numeric non-zero exits. Claude
-      // sometimes still emits its structured status payload before that exit, so accept only that
-      // positive provider-native evidence and otherwise remain unknown/fail closed.
-      if (scope.provider === "claude" && error && typeof error === "object" && "stdout" in error) {
-        const stdout = (error as { stdout?: unknown }).stdout;
-        if (typeof stdout === "string") {
-          return claudeObservation({ stdout, stderr: "" }, this.digestKey, this.evidenceVersion);
+    }
+    const flightKey = useRealCache ? `${scope.id}\u0000${fingerprint}` : "";
+    if (useRealCache && !options.fresh) {
+      const existing = this.inFlightRevalidations.get(flightKey);
+      if (existing) {
+        for (const proof of existing.proofs) observer?.onProcess(proof);
+        return existing.promise;
+      }
+    }
+    const proofs: Promise<boolean>[] = [];
+    const fanOutObserver: ProviderProcessObserver = {
+      onProcess: (proof) => {
+        proofs.push(proof);
+        observer?.onProcess(proof);
+      },
+    };
+    const run = (async (): Promise<ProviderAuthObservation> => {
+      try {
+        if (scope.provider === "claude") {
+          const result = await this.runExact(meta, meta.command, providerArgs(meta, ["auth", "status"]), 15_000, 64 * 1024, fanOutObserver);
+          return claudeObservation(result, this.digestKey, this.evidenceVersion);
+        }
+        const status = await this.runExact(meta, meta.command, providerArgs(meta, ["login", "status"]), 15_000, 64 * 1024, fanOutObserver);
+        const identityId = codexIdentity(meta, this.digestKey);
+        return { status: "authenticated", billing: scope.configuredCredential ? "api" : codexBilling(status), ...(identityId ? { identityId } : {}) };
+      } catch (error) {
+        // Exit status alone is not authentication evidence: old CLIs without the status subcommand,
+        // transient provider failures, and a real sign-out can all be numeric non-zero exits. Claude
+        // sometimes still emits its structured status payload before that exit, so accept only that
+        // positive provider-native evidence and otherwise remain unknown/fail closed.
+        if (scope.provider === "claude" && error && typeof error === "object" && "stdout" in error) {
+          const stdout = (error as { stdout?: unknown }).stdout;
+          if (typeof stdout === "string") {
+            return claudeObservation({ stdout, stderr: "" }, this.digestKey, this.evidenceVersion);
+          }
+        }
+        return { status: "unknown" };
+      }
+    })();
+    if (useRealCache && !options.fresh) {
+      this.inFlightRevalidations.set(flightKey, { promise: run, proofs });
+    }
+    try {
+      const observation = await run;
+      if (useRealCache) {
+        if (observation.status === "authenticated") {
+          this.positiveAuthCache.set(scope.id, {
+            fingerprint,
+            observation,
+            expiresAt: Date.now() + 30_000,
+          });
+        } else {
+          this.positiveAuthCache.delete(scope.id);
         }
       }
-      return { status: "unknown" };
+      return observation;
+    } finally {
+      if (useRealCache && !options.fresh && this.inFlightRevalidations.get(flightKey)?.promise === run) {
+        this.inFlightRevalidations.delete(flightKey);
+      }
     }
   }
 
@@ -587,6 +698,7 @@ class NativeProviderAuthRecovery implements ProviderAuthRecoveryController {
 
   async startLogin(meta: SessionMeta): Promise<"completed" | "cancelled" | "failed"> {
     const scope = this.describe(meta);
+    if (scope) this.invalidateScope(scope.id);
     if (!scope?.canStartLogin || !this.loginSupervisor || this.loginAccounts.has(scope.id)) return "failed";
     // The sign-in inherits the runner's `CLAUDE_CONFIG_DIR` / `CODEX_HOME` whenever the launch sets
     // none, so its lease, working directory and credential home are that home (#3903). Its own

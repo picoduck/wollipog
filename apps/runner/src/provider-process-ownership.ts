@@ -172,6 +172,7 @@ export class ProviderProcessOwnership {
     this.checkDirectory();
     const files = this.files();
     const deadline = performance.now() + 30_000;
+    const toRetire: Array<{ file: string; bytes: string; record: Ownership }> = [];
     for (const [index, name] of files.entries()) {
       if (performance.now() >= deadline) { result.retained += files.length - index; break; }
       // A complete private pending write has the same authority as its renamed publication.
@@ -194,6 +195,12 @@ export class ProviderProcessOwnership {
         if (this.discard(file, [bytes])) { result.pruned++; continue; }
         result.retained++; continue;
       }
+      toRetire.push({ file, bytes, record });
+    }
+    // Retire stale prior-runner processes concurrently so multiple orphaned providers do not
+    // serialize startup before the runner can reconnect.
+    await Promise.all(toRetire.map(async ({ file, bytes, record }) => {
+      if (performance.now() >= deadline) { result.retained++; return; }
       // The helper opens a pidfd FIRST, then rechecks boot, UID, root start time and prior
       // runner liveness. It never signals a numeric PID. No record bytes enter argv or logs.
       const retired = await this.retire(record);
@@ -201,10 +208,10 @@ export class ProviderProcessOwnership {
         if (retired === "retired" && record.containment) this.removeEmptyBoundary(record.containment);
         if (retired === "gone") result.pruned++;
         else { result.retired++; result.sessions.push(record.sessionId); }
-        continue;
+        return;
       }
       result.retained++;
-    }
+    }));
     result.sessions = [...new Set(result.sessions)];
     return result;
   }

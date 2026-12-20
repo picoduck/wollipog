@@ -98,3 +98,30 @@ test("the server's placement refusal is the inline sentence, and nothing is admi
   assert.equal(sent.preflights.length, 1, "a refusal is not retried");
   assert.equal(sent.admissions.length, 0);
 });
+
+test("a fresh cached read-ahead preflight is reused without a duplicate preflight round-trip, and refreshes on 409 conflict", async () => {
+  const cached = withSummary({ excludedLocations: [] });
+  let createCalls = 0;
+  const sent = { preflights: [] as FullControlLaunchRequest[], admissions: [] as FullControlLaunchRequest[] };
+  const conflictClient = {
+    fullControlLaunchPreflight: async (input: FullControlLaunchRequest) => {
+      sent.preflights.push(structuredClone(input));
+      return { preflight: withSummary({ excludedLocations: [] }) };
+    },
+    createFullControlCampaign: async (input: FullControlLaunchRequest) => {
+      sent.admissions.push(structuredClone(input));
+      createCalls++;
+      if (createCalls === 1) throw new ApiError("Launch facts changed; refresh and try again.", 409);
+      return { id: "s_fc" } as SessionView;
+    },
+  } as unknown as ApiClient;
+  await launchFullControlCampaign(conflictClient, request, null, cached);
+  assert.equal(sent.preflights.length, 1, "first attempt reuses cached preflight; only the 409 retry fetches fresh preflight");
+  assert.equal(sent.admissions.length, 2);
+
+  // When the first attempt succeeds, zero extra preflight calls are sent.
+  const happy = api(async () => ({ preflight: withSummary({ excludedLocations: [] }) }));
+  await launchFullControlCampaign(happy.client, request, null, cached);
+  assert.equal(happy.sent.preflights.length, 0, "happy path reuses the read-ahead preflight with zero duplicate RPCs");
+  assert.equal(happy.sent.admissions.length, 1);
+});

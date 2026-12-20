@@ -4937,10 +4937,20 @@ ownerSessionStatus.define("GET", "/api/sessions/:id/events", async (req, reply) 
     }
   }
   const indexed = runnerSupportsProtocol(db.getRunner(session.runnerId)?.protocolVersion, "indexedHistory");
-  const cacheComplete = indexed ? state.complete : state.hydratedSeq >= state.tailSeq;
+  // A freshly created non-adopted session with zero runner history and no events yet has nothing
+  // to hydrate from the box yet. Treating it as cache-complete avoids a 75ms browser polling loop
+  // and 10s-timeout runner preview RPCs while the runner is still launching the session.
+  const isFreshEmptySession =
+    state.historyEpoch === null &&
+    state.tailSeq === 0 &&
+    state.hydratedSeq === 0 &&
+    state.eventEpoch === 0 &&
+    !session.adopted &&
+    (session.status === "queued" || session.status === "starting");
+  const cacheComplete = isFreshEmptySession || (indexed ? state.complete : state.hydratedSeq >= state.tailSeq);
   if (currentTurnOpening) {
     const opening = db.listCachedCurrentTurnOpening(id, limit);
-    void svc.hydrateHistory(id);
+    if (!isFreshEmptySession) void svc.hydrateHistory(id);
     const preview = cacheComplete ? null : await historyPreviews.read(id, state.eventEpoch, { limit });
     const current = db.getRunnerHistoryState(id);
     if (!current || current.eventEpoch !== state.eventEpoch) return reply.code(409).send({

@@ -423,8 +423,52 @@ export async function resolveNativeCandidates(name: string, onlyDirectory?: stri
   return [...unique.values()];
 }
 
-/** Legacy first-choice resolution used where the caller needs one executable. */
+/** Legacy first-choice resolution used where the caller needs one executable. Fast-paths PATH,
+ * common directories, and version managers without spawning a login shell when a binary is
+ * already found, while falling back to the full candidate search on a miss. */
 export async function resolveNative(name: string): Promise<ResolvedBinary | null> {
+  if (!/^[a-z][a-z0-9-]*$/i.test(name)) return null;
+  const cwd = process.cwd();
+  const home = homedir();
+  const tryCandidate = (path: string, via: ResolvedBinary["via"]): ResolvedBinary | null => {
+    if (!isAbsolute(path)) return null;
+    try {
+      const real = realpathSync(path);
+      if (isProjectLocalExecutable(path, real, cwd, home)) return null;
+      if (!statSync(real).isFile()) return null;
+      accessSync(path, constants.X_OK);
+    } catch { return null; }
+    let launch = directLaunch(path);
+    if (!isWindows && isVersionManagerPath(path)) {
+      const node = join(dirname(path), "node");
+      try {
+        launch = launchForVersionManagerHit(path, realpathSync(path),
+          readHead(realpathSync(path)).split("\n")[0] ?? "", existsSync(node) ? realpathSync(node) : null);
+        if (launch.command === path) launch = directLaunch(path);
+      } catch { /* The executable check above still lets a native binary launch directly. */ }
+    }
+    const identity = nativeLaunchIdentity(launch);
+    return identity ? { path, via, launch, identity } : null;
+  };
+  for (const dir of (process.env.PATH ?? "").split(delimiter)) {
+    if (!isAbsolute(dir)) continue;
+    for (const candidate of candidateNames(name)) {
+      const hit = tryCandidate(join(dir, candidate), "path");
+      if (hit) return hit;
+    }
+  }
+  for (const dir of commonDirs()) {
+    for (const candidate of candidateNames(name)) {
+      const hit = tryCandidate(join(dir, candidate), "common-dir");
+      if (hit) return hit;
+    }
+  }
+  if (!isWindows) {
+    for (const binary of resolveInVersionManagers(name)) {
+      const hit = tryCandidate(binary.path, binary.via);
+      if (hit) return hit;
+    }
+  }
   return (await resolveNativeCandidates(name))[0] ?? null;
 }
 

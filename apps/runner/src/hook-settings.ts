@@ -33,6 +33,7 @@ import {
   readManagedWorktreeGuardProtections,
   sameGuardPath,
   verifyManagedWorktreeGuardLaunch,
+  verifyManagedWorktreeGuardLaunchAsync,
   writeManagedWorktreeGuardProtections,
 } from "./managed-worktree-guard.js";
 import type { ManagedWorktreeProtection } from "./managed-worktree-protection.js";
@@ -1104,6 +1105,24 @@ function verifiedGuardLaunch(
   const verdict = verify(guard.launch);
   verifiedGuardLaunches.set(key, { verdict, at: now });
   return verdict;
+}
+
+/** Asynchronously pre-warm the one-time guard sidecar self-test during runner startup so the
+ * first Claude or Codex launch never blocks the event loop on `spawnSync`. */
+export async function warmVerifiedGuardLaunch(
+  host: ClaudeHookHost = defaultClaudeHookHost(),
+): Promise<void> {
+  try {
+    const launch = runnerReentryCommand(host, MANAGED_WORKTREE_GUARD_MODE);
+    const key = [launch.command, ...launch.args].join("\u0000");
+    if (verifiedGuardLaunches.get(key)?.verdict.ok) return;
+    const verdict = await verifyManagedWorktreeGuardLaunchAsync(launch);
+    if (verdict.ok && !verifiedGuardLaunches.get(key)?.verdict.ok) {
+      verifiedGuardLaunches.set(key, { verdict, at: Date.now() });
+    }
+  } catch {
+    // Launch-time verification still runs synchronously if startup warm-up could not run.
+  }
 }
 
 /**

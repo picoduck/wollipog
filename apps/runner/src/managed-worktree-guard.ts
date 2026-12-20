@@ -27,7 +27,7 @@
  * serves from outside the sandbox (managed-worktree-guard-socket.ts) instead of reading the list.
  */
 
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -602,6 +602,77 @@ export function verifyManagedWorktreeGuardLaunch(
       return { ok: false, reason: "probe did not produce the managed worktree refusal" };
     }
     return { ok: true };
+  } catch (error) {
+    return { ok: false, reason: `probe could not be prepared: ${(error as Error).message}` };
+  } finally {
+    rmSync(probeDir, { recursive: true, force: true });
+  }
+}
+
+/** Non-blocking counterpart to `verifyManagedWorktreeGuardLaunch` used during runner startup so
+ * the one-time guard sidecar self-test never stalls heartbeats or the first session launch. */
+export async function verifyManagedWorktreeGuardLaunchAsync(
+  launch: { command: string; args: string[] },
+  timeoutMs = 20_000,
+): Promise<{ ok: true } | { ok: false; reason: string }> {
+  let probeDir: string;
+  try {
+    probeDir = mkdtempSync(join(tmpdir(), "wollipog-guard-probe-"));
+  } catch (error) {
+    return { ok: false, reason: `probe directory could not be created: ${(error as Error).message}` };
+  }
+  try {
+    const stateDir = join(probeDir, "state");
+    const protectionsFile = join(stateDir, "probe.protections.json");
+    const worktreePath = join(probeDir, "trees", "probe's worktree");
+    writeManagedWorktreeGuardProtections(protectionsFile, [{ worktreePath, repoPath: join(probeDir, "repo") }]);
+    const payload = JSON.stringify({
+      hook_event_name: "PreToolUse",
+      tool_name: "Bash",
+      cwd: probeDir,
+      tool_input: { command: quote(["git", "worktree", "remove", worktreePath]) },
+    });
+    return await new Promise<{ ok: true } | { ok: false; reason: string }>((resolvePromise) => {
+      let stdout = "";
+      let stderr = "";
+      let settled = false;
+      const done = (verdict: { ok: true } | { ok: false; reason: string }) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolvePromise(verdict);
+      };
+      let child: ReturnType<typeof spawn>;
+      try {
+        child = spawn(launch.command, [...launch.args, "--protections", protectionsFile], {
+          cwd: probeDir,
+          stdio: ["pipe", "pipe", "pipe"],
+          windowsHide: true,
+        });
+      } catch (error) {
+        done({ ok: false, reason: `probe could not be started: ${(error as Error).message}` });
+        return;
+      }
+      const timer = setTimeout(() => {
+        child.kill("SIGKILL");
+        done({ ok: false, reason: "probe timed out" });
+      }, timeoutMs);
+      timer.unref?.();
+      child.stdout?.on("data", (chunk: Buffer) => { if (stdout.length < 256 * 1024) stdout += chunk.toString("utf8"); });
+      child.stderr?.on("data", (chunk: Buffer) => { if (stderr.length < 256 * 1024) stderr += chunk.toString("utf8"); });
+      child.on("error", (error) => done({ ok: false, reason: `probe failed: ${error.message}` }));
+      child.on("close", (code) => {
+        if (code !== 0) {
+          done({ ok: false, reason: `probe exited ${String(code)}: ${stderr.trim().slice(0, 200)}` });
+        } else if (!stdout.includes('"permissionDecision":"deny"') || !stdout.includes(MANAGED_WORKTREE_REFUSAL)) {
+          done({ ok: false, reason: "probe did not produce the managed worktree refusal" });
+        } else {
+          done({ ok: true });
+        }
+      });
+      child.stdin?.on("error", () => {});
+      child.stdin?.end(payload);
+    });
   } catch (error) {
     return { ok: false, reason: `probe could not be prepared: ${(error as Error).message}` };
   } finally {

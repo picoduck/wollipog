@@ -13,6 +13,7 @@ import {
   readdirSync,
   renameSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
@@ -1021,12 +1022,11 @@ const CODEX_DIRECT_ONLY_KEY = "direct_only_tool_namespaces";
  * only ever add less. Project files are searched from the launch directory and from every directory
  * a `-C`/`--cd` argument names, because Codex reads its project configuration from the latter.
  */
-function codexConfigNamesDirectOnlyNamespaces(
+function codexConfigFiles(
   spec: CodexInventoryLaunch,
   cwd: string,
   hostEnv: NodeJS.ProcessEnv = process.env,
-): boolean {
-  if (spec.args.some((arg) => arg.includes(CODEX_DIRECT_ONLY_KEY))) return true;
+): string[] {
   const env = { ...hostEnv, ...spec.env };
   const files = [
     join(env.CODEX_HOME || join(env.HOME || homedir(), ".codex"), "config.toml"),
@@ -1039,9 +1039,55 @@ function codexConfigNamesDirectOnlyNamespaces(
       if (dirname(dir) === dir) break;
     }
   }
-  return files.some((file) => {
+  return files;
+}
+
+function codexConfigNamesDirectOnlyNamespaces(
+  spec: CodexInventoryLaunch,
+  cwd: string,
+  hostEnv: NodeJS.ProcessEnv = process.env,
+): boolean {
+  if (spec.args.some((arg) => arg.includes(CODEX_DIRECT_ONLY_KEY))) return true;
+  return codexConfigFiles(spec, cwd, hostEnv).some((file) => {
     try { return readFileSync(file, "utf8").includes(CODEX_DIRECT_ONLY_KEY); } catch { return false; }
   });
+}
+
+const SESSION_CODEX_MCP_CACHE_TTL_MS = 60_000;
+const sessionCodexMcpCache = new Map<string, {
+  mode: "direct" | "entry_only" | "refused";
+  refusalReason?: string;
+  expiresAt: number;
+}>();
+
+function statFingerprint(path: string): string {
+  try {
+    const s = statSync(path, { bigint: true });
+    return `${s.dev}:${s.ino}:${s.mtimeNs}:${s.size}`;
+  } catch {
+    return "missing";
+  }
+}
+
+function sessionCodexMcpCacheKey(
+  spec: CodexInventoryLaunch,
+  cwd: string,
+  mcpCommand: string,
+  userList: boolean,
+): string {
+  const ctx = spec.context ?? { kind: "native" as const };
+  const files = codexConfigFiles(spec, cwd);
+  return [
+    ctx.kind,
+    ctx.kind === "wsl" ? ctx.distro : "",
+    spec.command,
+    ctx.kind === "native" ? statFingerprint(spec.command) : "",
+    mcpCommand,
+    String(userList),
+    cwd,
+    JSON.stringify(spec.args),
+    ...files.map((file) => `${file}=${statFingerprint(file)}`),
+  ].join("\u0000");
 }
 
 /** Every directory a Codex `-C <dir>`, `-C<dir>`, `--cd <dir>` or `--cd=<dir>` argument names. */
@@ -1135,24 +1181,50 @@ async function provisionSessionCodexMcp(
   }
   const cwd = spec.worktreePath ?? spec.repoPath ?? spec.workspacePath;
   if (!cwd) return keepCliOnly("the launch has no working directory to read Codex configuration from");
+  const entry = sessionCodexMcpServerArg(mcp);
+  const env = { ...spec.env, [SESSION_CODEX_MCP_MARKER]: "1" };
+  const withEntry = [...spec.args, "-c", entry];
+  const userList = codexConfigNamesDirectOnlyNamespaces(spec, cwd);
+  const direct = userList ? null : withCodexDirectWollipogTools(withEntry);
+  // Only cache for the default real CLI reader (never injected test readers), keyed by the Codex
+  // binary stat and every config.toml along the lookup chain so config/CLI edits invalidate at once.
+  const canCache = read === readCodexMcpInventory && (spec.context?.kind ?? "native") === "native";
+  const cacheKey = canCache ? sessionCodexMcpCacheKey(spec, cwd, mcp.command, userList) : "";
+  if (canCache) {
+    const cached = sessionCodexMcpCache.get(cacheKey);
+    if (cached && Date.now() < cached.expiresAt) {
+      if (cached.mode === "refused") return keepCliOnly(cached.refusalReason ?? "this Codex installation did not load the entry as configured");
+      spec.env = env;
+      spec.args = cached.mode === "direct" && direct ? direct : withEntry;
+      log(`agent control ${spec.sessionId}: CLI and MCP provisioned${cached.mode === "direct" ? "" : ` (${directToolsSkipped(userList)})`}`);
+      return;
+    }
+  }
   const inventory = codexInventoryReader(spec, cwd, read, onProcess);
   const existing = await inventory(spec.args);
   if (!existing) return keepCliOnly("the Codex MCP inventory could not be read");
   if (existing.some((server) => server.name === "wollipog")) {
-    return keepCliOnly("the user's own MCP server named wollipog is kept");
+    const reason = "the user's own MCP server named wollipog is kept";
+    if (canCache) sessionCodexMcpCache.set(cacheKey, { mode: "refused", refusalReason: reason, expiresAt: Date.now() + SESSION_CODEX_MCP_CACHE_TTL_MS });
+    return keepCliOnly(reason);
   }
-  const entry = sessionCodexMcpServerArg(mcp);
-  const env = { ...spec.env, [SESSION_CODEX_MCP_MARKER]: "1" };
   const loads = async (args: string[]) => {
     const added = (await inventory(args, env))?.find((server) => server.name === "wollipog");
     return !!added?.enabled && added.command === mcp.command &&
       added.toolTimeoutSec === CODEX_WOLLIPOG_MCP_TOOL_TIMEOUT_SEC;
   };
-  const withEntry = [...spec.args, "-c", entry];
-  const userList = codexConfigNamesDirectOnlyNamespaces(spec, cwd);
-  const direct = userList ? null : withCodexDirectWollipogTools(withEntry);
   const args = direct && await loads(direct) ? direct : await loads(withEntry) ? withEntry : null;
-  if (!args) return keepCliOnly("this Codex installation did not load the entry as configured");
+  if (!args) {
+    const reason = "this Codex installation did not load the entry as configured";
+    if (canCache) sessionCodexMcpCache.set(cacheKey, { mode: "refused", refusalReason: reason, expiresAt: Date.now() + SESSION_CODEX_MCP_CACHE_TTL_MS });
+    return keepCliOnly(reason);
+  }
+  if (canCache) {
+    sessionCodexMcpCache.set(cacheKey, {
+      mode: args === direct ? "direct" : "entry_only",
+      expiresAt: Date.now() + SESSION_CODEX_MCP_CACHE_TTL_MS,
+    });
+  }
   spec.env = env;
   spec.args = args;
   log(`agent control ${spec.sessionId}: CLI and MCP provisioned${args === direct ? "" : ` (${directToolsSkipped(userList)})`}`);

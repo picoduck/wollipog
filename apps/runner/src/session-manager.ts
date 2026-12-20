@@ -318,6 +318,7 @@ import {
   restoreWorktreeBranch,
   createRecoveredBranchWorktree,
   captureRollbackSnapshot,
+  captureCleanCheckoutRollbackSnapshot,
   captureRollbackSnapshotDetails,
   verifyWorktreeCheckoutPresent,
   type ExpectedWorktreeCheckout,
@@ -2404,6 +2405,9 @@ export class SessionManager {
     // Publish changes synchronously so the guard's next invocation sees even a mid-turn
     // worktree. Forks persist their initial worktree separately in createForkTarget.
     store.observeMetaPatch((meta, patch, previous) => {
+      if (this.worktreeProtectionsIndexed) {
+        this.updateIndexedWorktreeProtections(meta);
+      }
       if (this.refreshManagedWorktreeGuard && this.patchChangesGuardProtections(meta, patch, previous)) {
         this.refreshWorktreeGuards(meta);
       }
@@ -2449,6 +2453,58 @@ export class SessionManager {
 
   private capacityRevision = 0;
   private capacityAuthority: RunnerCapacityState["authority"] = "runner_local";
+  /** Lightweight per-session index of managed worktree protections so Orchestrator launches do not
+   * scan every retained meta.json synchronously on disk when the store exceeds the 512-entry LRU cap. */
+  private worktreeProtectionsIndexed = false;
+  private readonly indexedWorktreeSessionIds = new Set<string>();
+  private readonly indexedWorktreeProtections = new Map<string, ManagedWorktreeProtection[]>();
+
+  /** Eagerly start the provider-HOME lease worker during runner startup so the first launch or
+   * discovery probe does not block on worker cold-boot. */
+  warmProviderHomeLeaseWorker(): void {
+    this.providerHomeLeases?.warm();
+  }
+
+  private updateIndexedWorktreeProtections(meta: SessionMeta): void {
+    this.indexedWorktreeSessionIds.add(meta.sessionId);
+    const own = this.managedWorktreeProtections(meta);
+    if (own.length > 0) this.indexedWorktreeProtections.set(meta.sessionId, own);
+    else this.indexedWorktreeProtections.delete(meta.sessionId);
+  }
+
+  private seedWorktreeProtectionsIndex(sessions: readonly SessionMeta[]): void {
+    this.indexedWorktreeSessionIds.clear();
+    this.indexedWorktreeProtections.clear();
+    for (const meta of sessions) this.updateIndexedWorktreeProtections(meta);
+    this.worktreeProtectionsIndexed = true;
+  }
+
+  private runnerWideIndexedProtections(excludeSessionId: string): ManagedWorktreeProtection[] {
+    if (!this.worktreeProtectionsIndexed) {
+      this.seedWorktreeProtectionsIndex(this.store.listSessions());
+    } else {
+      const currentIds = new Set(this.store.listSessionIds());
+      for (const id of this.indexedWorktreeSessionIds) {
+        if (!currentIds.has(id)) {
+          this.indexedWorktreeSessionIds.delete(id);
+          this.indexedWorktreeProtections.delete(id);
+        }
+      }
+      for (const id of currentIds) {
+        if (!this.indexedWorktreeSessionIds.has(id)) {
+          const meta = this.store.readMeta(id);
+          if (meta) this.updateIndexedWorktreeProtections(meta);
+          else this.indexedWorktreeSessionIds.add(id);
+        }
+      }
+    }
+    const collected: ManagedWorktreeProtection[] = [];
+    for (const [sid, list] of this.indexedWorktreeProtections) {
+      if (sid === excludeSessionId) continue;
+      for (const entry of list) collected.push(entry);
+    }
+    return this.uniqueGuardProtections(collected);
+  }
 
   private isSessionInFlight(sessionId: string): boolean {
     if (
@@ -2593,14 +2649,14 @@ export class SessionManager {
     };
   }
 
-  private ensureCapacityInventory(): void {
+  private ensureCapacityInventory(preloaded?: readonly SessionMeta[]): void {
     if (this.capacityInventoryInitialized) return;
     this.retainedResumableKnown.clear();
     this.retainedResumableCount = 0;
     this.retainedResumableComplete = true;
     this.capacityInventoryInitialized = true;
     const isLiveCapacitySession = (id: string): boolean => this.active.has(id) || this.closing.has(id);
-    for (const meta of this.store.listSessions()) {
+    for (const meta of preloaded ?? this.store.listSessions()) {
       const retained = !this.store.isDeleted(meta.sessionId) &&
         !!meta.agentSessionId && canResumeSession(meta);
       if (retained) this.retainedResumableCount += 1;
@@ -2823,9 +2879,12 @@ export class SessionManager {
     };
   }
 
-  reportCapacity(force = false): void {
+  reportCapacity(force = false, preloaded?: readonly SessionMeta[]): void {
     if (!runnerSupportsProtocol(this.controlPlaneProtocolVersion(), "machineRunnerCapacity")) return;
-    if (force) this.capacityInventoryInitialized = false;
+    if (force) {
+      this.capacityInventoryInitialized = false;
+      if (preloaded) this.ensureCapacityInventory(preloaded);
+    }
     const status = this.capacityState();
     const serialized = JSON.stringify(status);
     if (!force && serialized === this.lastCapacityState) return;
@@ -3071,9 +3130,9 @@ export class SessionManager {
   /** Every recorded review outcome, re-sent at registration; the control plane keeps the first.
    * That includes reviews that ended before their session was persisted, and reviews an earlier
    * process accepted and lost (recorded as failed at startup). */
-  reviewSessionUpdates(): ReviewSessionUpdate[] {
+  reviewSessionUpdates(preloaded?: readonly SessionMeta[]): ReviewSessionUpdate[] {
     return [
-      ...this.store.listSessions().flatMap((meta) => meta.review?.update ? [meta.review.update] : []),
+      ...(preloaded ?? this.store.listSessions()).flatMap((meta) => meta.review?.update ? [meta.review.update] : []),
       ...(this.reviewSessions?.outcomes() ?? []),
     ];
   }
@@ -3149,8 +3208,8 @@ export class SessionManager {
   }
 
   /** At startup no review session's provider survives: an unsettled review has failed for good. */
-  private reconcileReviewSessions(): void {
-    for (const meta of this.store.listSessions()) {
+  private reconcileReviewSessions(preloaded?: readonly SessionMeta[]): void {
+    for (const meta of preloaded ?? this.store.listSessions()) {
       if (!meta.review || this.store.isDeleted(meta.sessionId)) continue;
       if (!meta.review.update) {
         this.settleReviewSession(meta.sessionId, { state: "failed", reason: "the review session ended when its runner restarted" });
@@ -3463,10 +3522,7 @@ export class SessionManager {
    * read-only derivation keeps using the session's own set, because it is a list of mounts.
    */
   managedWorktreeGuardProtections(meta: SessionMeta): ManagedWorktreeProtection[] {
-    return this.guardProtectionsFor(meta, () => this.uniqueGuardProtections(
-      this.store.listSessions().flatMap((other) =>
-        other.sessionId === meta.sessionId ? [] : this.managedWorktreeProtections(other)),
-    ));
+    return this.guardProtectionsFor(meta, () => this.runnerWideIndexedProtections(meta.sessionId));
   }
 
   private guardProtectionsFor(
@@ -6771,7 +6827,10 @@ export class SessionManager {
    * catches exactly that, so a divergence is left unrecorded and keeps failing at launch. The guard
    * is the first line, so the pass costs nothing once a row has converged and nothing at all for
    * rows whose complete identity has converged. */
-  private async recordLegacyWorktreeIdentity(meta: SessionMeta): Promise<SessionMeta | null> {
+  private async recordLegacyWorktreeIdentity(
+    meta: SessionMeta,
+    proven?: { path: string; branch: string },
+  ): Promise<SessionMeta | null> {
     if (!meta.worktreePath) return null;
     const path = meta.worktreePath;
     const recordedWorktree = meta.worktrees?.find((worktree) =>
@@ -6779,16 +6838,20 @@ export class SessionManager {
     if (meta.worktreeBranch !== undefined && recordedWorktree?.path === path &&
         recordedWorktree.branch === meta.worktreeBranch) return null;
     let actual: string;
-    try {
-      actual = (await this.proveRegisteredWorktree(meta.repoPath, path, {
-        context: meta.context,
-        dataDir: this.dataDir,
-        ownerHash: this.runnerOwnerHash,
-      })).branch;
-    } catch {
-      // Unreachable distro, unmounted volume, pruned worktree: the row simply does not converge
-      // this pass. Leaving the field absent keeps the derivation answering for it.
-      return null;
+    if (proven && sameWorktreePath(meta.context, proven.path, path)) {
+      actual = proven.branch;
+    } else {
+      try {
+        actual = (await this.proveRegisteredWorktree(meta.repoPath, path, {
+          context: meta.context,
+          dataDir: this.dataDir,
+          ownerHash: this.runnerOwnerHash,
+        })).branch;
+      } catch {
+        // Unreachable distro, unmounted volume, pruned worktree: the row simply does not converge
+        // this pass. Leaving the field absent keeps the derivation answering for it.
+        return null;
+      }
     }
     if (actual !== this.expectedWorktreeBranch(meta, path, meta.worktreeBranch)) {
       this.log(`session ${boundedSessionIdForLog(meta.sessionId)} worktree is not on the branch its layout implies; leaving its identity underived`);
@@ -6898,13 +6961,17 @@ export class SessionManager {
     }
   }
 
-  async reconcileWorktreePullRequests(options: { replayDeferredRetirements?: boolean } = {}): Promise<void> {
+  async reconcileWorktreePullRequests(
+    options: { replayDeferredRetirements?: boolean; sessions?: readonly SessionMeta[] } = {},
+  ): Promise<void> {
     if (this.worktreePullRequestReconciling || this.shuttingDown) return;
     this.worktreePullRequestReconciling = true;
     try {
-      const candidates = this.store.listSessions();
+      const candidates = (options.sessions ?? this.store.listSessions()).filter((candidate) =>
+        candidate.worktreePath != null || (candidate.worktrees?.length ?? 0) > 0,
+      );
       const unlinked = candidates.flatMap((candidate) => {
-        const meta = this.store.readMeta(candidate.sessionId);
+        const meta = options.sessions ? candidate : this.store.readMeta(candidate.sessionId);
         if (!meta || !this.sessionCanOpen(candidate.sessionId)) return [];
         return this.attributedWorktrees(meta)
           // An attached worktree (one a person or an agent attached, or a switch reused) is linked too,
@@ -7602,7 +7669,7 @@ export class SessionManager {
   }
 
   /** Re-scan durable Claude work after each successful control-plane registration/reconnect. */
-  recoverAllOrphanedWork(): void {
+  recoverAllOrphanedWork(preloaded?: readonly SessionMeta[]): void {
     if (this.shuttingDown) return;
     const now = Date.now();
     const remaining = ORPHAN_RECOVERY_SCAN_DEBOUNCE_MS - (now - this.lastOrphanRecoveryScanAt);
@@ -7617,7 +7684,7 @@ export class SessionManager {
       return;
     }
     this.lastOrphanRecoveryScanAt = now;
-    for (const stored of this.store.listSessions()) {
+    for (const stored of preloaded ?? this.store.listSessions()) {
       this.upgradeLegacyBackgroundDeliveryEvidence(stored);
       if (stored.status === "stopped") continue;
       // A Location move interrupted before its relaunch continues once the runner is back (#4138).
@@ -7663,7 +7730,7 @@ export class SessionManager {
   }
 
   republishSessionIds(): string[] {
-    return this.store.listSessions().map((meta) => meta.sessionId);
+    return this.store.listSessionIds();
   }
 
   republishSessionSnapshot(id: string) {
@@ -8051,14 +8118,16 @@ export class SessionManager {
   reconcileStore(): void {
     const pendingWorktreeCleanup = this.cleanupJournal.list();
     const currentCheckpointOwnershipKeys = new Set<string>();
-    void this.reconcileProviderStateStorage();
+    const storedSessions = this.store.listSessions();
+    void this.reconcileProviderStateStorage(storedSessions);
     // Fences a crashed or unproven runner process left (#4256), before any relaunch can inherit one.
     try {
-      if (this.proveEarlierRunnerRetirements()) this.scheduleEarlierRunnerRetirementProof();
+      if (this.proveEarlierRunnerRetirements(false, storedSessions)) this.scheduleEarlierRunnerRetirementProof();
     } catch (error) {
       this.log(`earlier runner retirement proof failed: ${errText(error)}`);
     }
-    for (const m of this.store.listSessions()) {
+    const reconciledSessions: SessionMeta[] = [];
+    for (const m of storedSessions) {
       if (this.store.isDeleted(m.sessionId)) {
         void this.delete(m.sessionId).catch((error) => {
           this.log(`startup deletion reconciliation failed for ${m.sessionId}: ${errText(error)}`);
@@ -8332,8 +8401,12 @@ export class SessionManager {
           this.log(`failed worktree recovery reconciliation failed for ${boundedSessionIdForLog(m.sessionId)}: ${errText(error)}`);
         });
       }
-      this.scheduleHistoricalClaudeJobReconciliation(this.store.readMeta(m.sessionId) ?? reconciled, "startup");
+      const finalMeta = this.store.readMetaIfCached?.(m.sessionId) ?? reconciled;
+      reconciledSessions.push(finalMeta);
+      this.scheduleHistoricalClaudeJobReconciliation(finalMeta, "startup");
     }
+    this.seedWorktreeProtectionsIndex(reconciledSessions);
+    this.ensureCapacityInventory(reconciledSessions);
     // Register every known-session namespace synchronization before replaying cleanup records.
     // Otherwise a reaper invoked at the top of this method could capture an empty promise slot,
     // then race a synchronization scheduled later in the same startup pass.
@@ -8349,13 +8422,13 @@ export class SessionManager {
     } catch (error) {
       this.log(`checkpoint ref ownership reconciliation failed: ${errText(error)}`);
     }
-    this.reconcileReviewSessions();
+    this.reconcileReviewSessions(reconciledSessions);
     this.store.reapDeletedMarkers();
     // Startup already scheduled every pending record above, including records without a session
     // row and force cleanups. Only later periodic passes should sweep them again. Keep this at
     // the scheduling boundary: awaiting rollback/deletion callers must run their own reaper.
-    void this.reconcileWorktreePullRequests({ replayDeferredRetirements: false });
-    this.resumeProviderAuthDismissals();
+    void this.reconcileWorktreePullRequests({ replayDeferredRetirements: false, sessions: reconciledSessions });
+    this.resumeProviderAuthDismissals(reconciledSessions);
     // Keep archive/index work out of synchronous startup and provider command paths. One bounded
     // pass shortly after startup plus the periodic timer gradually drains legacy oversized logs.
     if (!this.historyMaintenanceKickoff) {
@@ -8532,11 +8605,11 @@ export class SessionManager {
     }
   }
 
-  private async reconcileProviderStateStorage(): Promise<void> {
+  private async reconcileProviderStateStorage(preloaded?: readonly SessionMeta[]): Promise<void> {
     if (this.providerStateReconciling) return;
     this.providerStateReconciling = true;
     try {
-      const stored = this.store.listSessions();
+      const stored = preloaded ? [...preloaded] : this.store.listSessions();
       const protectedSessionIds = new Set([
         ...stored.map((session) => session.sessionId),
         ...this.forkingTargets,
@@ -9631,7 +9704,10 @@ export class SessionManager {
             // against this, as a switch's and a request's do. A failed read means keep.
             if (worktreeOwnedByLaunch && worktree) {
               try {
-                launchSetupEnded = { path: worktree.path, snapshot: await captureRollbackSnapshot(worktree.path, worktreeOptions) ?? undefined };
+                const snapshot = setup === "none" && worktree.created === true
+                  ? await captureCleanCheckoutRollbackSnapshot(worktree.path, worktreeOptions)
+                  : await captureRollbackSnapshot(worktree.path, worktreeOptions);
+                launchSetupEnded = { path: worktree.path, snapshot: snapshot ?? undefined };
               } catch (error) {
                 launchSetupEnded = { path: worktree.path };
                 this.log(`launch worktree for ${boundedSessionIdForLog(spec.sessionId)} has no snapshot after setup: ${errText(error)}`);
@@ -9898,9 +9974,10 @@ export class SessionManager {
       return false;
     }
     if (worktreeIdentity?.source === "legacy") {
+      const provenWorktree = worktree ? { path: worktree.path, branch: worktree.branch } : undefined;
       await this.runWorktreeOperation(spec.sessionId, async () => {
         const latest = this.store.readMeta(spec.sessionId);
-        const verified = latest ? await this.recordLegacyWorktreeIdentity(latest) : null;
+        const verified = latest ? await this.recordLegacyWorktreeIdentity(latest, provenWorktree) : null;
         if (verified && worktreeIdentity?.setupConfig) {
           const recorded = this.attributedWorktreeForPath(verified, worktreeIdentity.path);
           if (recorded) {
@@ -9960,7 +10037,9 @@ export class SessionManager {
       return false;
     }
 
-    const ok = await this.launch(meta, priorResumeId ?? undefined, launchGeneration);
+    const ok = await this.launch(meta, priorResumeId ?? undefined, launchGeneration, undefined, {
+      ...(worktree ? { verifiedWorktree: { path: worktree.path, branch: worktree.branch } } : {}),
+    });
     if (!ok) {
       // launch() can lose generation ownership while awaiting launch preparation. A replacement
       // may deliberately reuse the same durable row, admission claim, and worktree, so the stale
@@ -11152,8 +11231,15 @@ export class SessionManager {
     meta: SessionMeta,
     worktree: WorktreeHandle,
     launchGeneration: number,
+    verifiedInGeneration?: { path: string; branch: string },
   ): Promise<boolean> {
-    const detail = await this.persistedWorktreeFailure(meta, worktree.path, meta.worktreeBranch);
+    const alreadyVerified = verifiedInGeneration !== undefined &&
+      sameWorktreePath(meta.context, verifiedInGeneration.path, worktree.path) &&
+      verifiedInGeneration.branch === worktree.branch &&
+      this.worktreeBranchMismatch(meta, worktree.path, meta.worktreeBranch, verifiedInGeneration.branch) === null;
+    const detail = alreadyVerified
+      ? null
+      : await this.persistedWorktreeFailure(meta, worktree.path, meta.worktreeBranch);
     if (!detail) {
       // Every provider launch/resume crosses here, including old sessions after a runner restart.
       // Registration alone must not upgrade an arbitrary legacy selection: only the automatic
@@ -11263,7 +11349,7 @@ export class SessionManager {
     /** The relaunch after a worktree switch (#4902). Its conversation and history are intact, so a
      * failure leaves the session idle with the error, where the next message or Restart retries,
      * rather than Failed. Setup failures keep their own Retry Setup state either way. */
-    options: { worktreeRebind?: boolean } = {},
+    options: { worktreeRebind?: boolean; verifiedWorktree?: { path: string; branch: string } } = {},
   ): Promise<boolean> {
     const { sessionId } = storedMeta;
     const waitGeneration = this.providerHomeWaitLaunches.get(sessionId);
@@ -11271,6 +11357,7 @@ export class SessionManager {
       ? this.providerHomeWaiter(storedMeta, launchGeneration)
       : undefined;
     try {
+      let verifiedWorktree = options.verifiedWorktree;
       while (this.launchIsCurrent(sessionId, launchGeneration)) {
         // Each attempt needs its own copy and HOME scope. Setup environment, command discovery
         // and isolation all depend on the captured worktree and cannot follow a change of cwd.
@@ -11279,7 +11366,8 @@ export class SessionManager {
         const preparationHome = this.launchPreparationProviderHome();
         try {
           const result = await this.launchPrepared(meta, resumeId, launchGeneration, approvedAuthentication,
-            preparationHome, providerHomeWait, options.worktreeRebind === true);
+            preparationHome, providerHomeWait, options.worktreeRebind === true, verifiedWorktree);
+          verifiedWorktree = undefined;
           if (result !== "worktree_changed") return result;
           // An account transfer may have retired an unused Codex thread during preparation.
           // Do not resurrect it on retry. A folder-specific ACP handoff is recomputed instead.
@@ -11396,6 +11484,7 @@ export class SessionManager {
     preparationHome: LaunchProviderHomeScope,
     providerHomeWait?: ProviderHomeWaiter,
     worktreeRebind = false,
+    verifiedWorktree?: { path: string; branch: string },
   ): Promise<boolean | "worktree_changed"> {
     const launchStarted = Date.now();
     const sessionId = meta.sessionId;
@@ -11463,7 +11552,7 @@ export class SessionManager {
       // operator cleanup, a `git worktree move`) reached the provider spawn boundary as a missing
       // working directory.
       if (worktree &&
-          !(await this.verifySelectedWorktreeBeforeLaunch(meta, worktree, launchGeneration))) return false;
+          !(await this.verifySelectedWorktreeBeforeLaunch(meta, worktree, launchGeneration, verifiedWorktree))) return false;
       if (worktree) {
         const attributed = this.attributedWorktreeForPath(meta, worktree.path);
         if (attributed) {
@@ -15001,9 +15090,8 @@ export class SessionManager {
    * preserve in-memory work across a transport-only reconnect. */
   reportQueues(): void {
     const reported = new Set<string>();
-    for (const stored of this.store.listSessions()) {
-      const sessionId = stored.sessionId;
-      if (reported.has(sessionId) || this.store.isDeleted(sessionId)) continue;
+    for (const sessionId of this.store.listSessionIds()) {
+      if (reported.has(sessionId)) continue;
       reported.add(sessionId);
       // emitQueue reads the live entry when present (including an empty active queue); otherwise
       // it emits the explicit empty inactive projection needed to clear stale reconnect state.
@@ -23399,7 +23487,7 @@ export class SessionManager {
    * still retiring, the fence passes to it instead. A fence without a runner list, or with any
    * earlier runner unproven, stays. Returns whether any fence with a list remains unproven.
    */
-  proveEarlierRunnerRetirements(live = false): boolean {
+  proveEarlierRunnerRetirements(live = false, preloaded?: readonly SessionMeta[]): boolean {
     if (this.shuttingDown) return false;
     const proofs = new Map<string, boolean>();
     const abandoned = (runner: RetiringProviderRunner) => {
@@ -23412,7 +23500,7 @@ export class SessionManager {
       return proven;
     };
     let unproven = false;
-    for (const meta of this.store.listSessions()) {
+    for (const meta of preloaded ?? this.store.listSessions()) {
       const generation = meta.retiringProviderGeneration;
       const runners = meta.retiringProviderRunners;
       if (generation === undefined || !runners?.length || this.store.isDeleted(meta.sessionId)) continue;
@@ -26449,7 +26537,9 @@ export class SessionManager {
     const scope = controller?.describe(meta);
     if (!controller || !scope) return true;
     this.store.patchMeta(meta.sessionId, { providerCredentialScopeId: scope.id });
-    const observation = await controller.revalidate(meta, observer);
+    const observation = await controller.revalidate(meta, observer, {
+      fresh: Boolean(approvedAuthentication || meta.providerAuthBlock),
+    });
     if (!this.launchIsCurrent(meta.sessionId, launchGeneration)) return false;
     const current = this.store.readMeta(meta.sessionId);
     if (!current) return false;
@@ -27049,6 +27139,7 @@ export class SessionManager {
     identityMismatchReason?: string,
     silently = false,
   ): void {
+    this.providerAuthRecovery?.invalidateScope?.(scope.id);
     const prior = meta.providerAuthBlock?.credentialScopeId === scope.id ? meta.providerAuthBlock : undefined;
     const block: NonNullable<SessionMeta["providerAuthBlock"]> = {
       version: 1,
@@ -27243,8 +27334,8 @@ export class SessionManager {
    * (#2940). Startup rebuilt the card from durable block metadata; the persisted intent dismisses
    * that card (matched by request id, or by recovery id when the rebuild changed it) instead of
    * leaving it for a caller whose single response was already sent. */
-  private resumeProviderAuthDismissals(): void {
-    for (const meta of this.store.listSessions()) {
+  private resumeProviderAuthDismissals(preloaded?: readonly SessionMeta[]): void {
+    for (const meta of preloaded ?? this.store.listSessions()) {
       const intent = meta.pendingProviderAuthDismissal;
       if (!intent) continue;
       const card = pendingRequests(meta.pendingApproval).find((request) => request.kind === "authentication" &&
