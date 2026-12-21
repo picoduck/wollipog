@@ -50,11 +50,17 @@ function ServerNameEditor() {
   const unconfirmed = useRef(false);
   // Nothing saves while a read is in flight: the field it would save from is about to be replaced.
   const reading = useRef(true);
+  // Escape's re-read keeps the field enabled (read-only while loading), so a focused field keeps
+  // its focus: a browser drops focus from a field that is disabled and doesn't return it.
+  const keepFieldDuringRead = useRef(false);
 
   useEffect(() => {
     const started = ++generation.current;
     reading.current = true;
-    setView(null); setLoading(true); setFailure(null); setFieldError(null); setSaved(false); setSaving(false);
+    const keepField = keepFieldDuringRead.current;
+    keepFieldDuringRead.current = false;
+    if (!keepField) setView(null);
+    setLoading(true); setFailure(null); setFieldError(null); setSaved(false); setSaving(false);
     void api.serverName().then((next) => {
       if (generation.current !== started || currentApi.current !== api) return;
       unconfirmed.current = false;
@@ -63,6 +69,8 @@ function ServerNameEditor() {
     }).catch((cause: unknown) => {
       if (generation.current !== started || currentApi.current !== api) return;
       if (unsupported(cause)) { setHidden(true); return; }
+      // Without a name it can vouch for, the field takes no edits until a read succeeds.
+      setView(null);
       setFailure({
         action: "load",
         message: cause instanceof ApiError ? "Couldn't load the Server Name. Try again." : SERVER_NAME_UNREACHABLE,
@@ -165,7 +173,7 @@ function ServerNameEditor() {
             <input
               className={readOnly ? "is-read-only" : undefined}
               // Held while a save is pending, so its answer can't replace a newer edit.
-              readOnly={readOnly || saving}
+              readOnly={readOnly || saving || loading}
               disabled={view === null}
               autoComplete="off"
               spellCheck={false}
@@ -194,7 +202,9 @@ function ServerNameEditor() {
                   setFieldError(null); dropSaveFailure();
                   // After a lost answer, the saved name may be one this tab never saw (or another tab
                   // has saved since): ask the server instead of writing back what this tab cached.
-                  if (unconfirmed.current) { reading.current = true; setRetry((value) => value + 1); }
+                  if (unconfirmed.current) {
+                    reading.current = true; keepFieldDuringRead.current = true; setRetry((value) => value + 1);
+                  }
                   else setDraft(view.serverName ?? "");
                 }
               }}

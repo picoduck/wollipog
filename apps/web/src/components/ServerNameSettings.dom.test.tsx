@@ -286,16 +286,51 @@ test("Escape after a failed save never writes this tab's cached name over anothe
     assert.deepEqual(saves, [null], "this tab's clear never reached the server");
     stored = "Attic"; // Another tab saves meanwhile.
     await press(container, "Escape");
-    await act(async () => { field(container).blur(); });
-    await settle();
-    assert.deepEqual(saves, [null], "leaving the field during the read sends nothing");
+    assert.equal(field(container).disabled, false, "the field stays enabled during the read, so it keeps focus");
+    assert.equal(field(container).readOnly, true, "but takes no edits until the read answers");
+    assert.ok(document.activeElement === field(container));
     await act(async () => release!());
     await settle();
     assert.equal(field(container).value, "Attic", "Escape shows the name the server holds");
-    await act(async () => { field(container).focus(); field(container).blur(); });
+    assert.ok(document.activeElement === field(container), "focus stayed in the field");
+    assert.equal(field(container).readOnly, false);
+    await act(async () => { field(container).blur(); });
     await settle();
-    assert.deepEqual(saves, [null], "and leaving the field after it sends nothing either");
+    assert.deepEqual(saves, [null], "leaving the field after the read sends nothing");
     assert.equal(stored, "Attic");
+  } finally { await unmount(); }
+});
+
+test("leaving the field while Escape's read is in flight sends nothing, and a failed read takes no edits", async () => {
+  let reads = 0;
+  const saves: Array<string | null> = [];
+  let answer: ((ok: boolean) => void) | undefined;
+  const { container, unmount } = await mount(
+    async () => {
+      reads += 1;
+      if (reads >= 2 && !(await new Promise<boolean>((resolve) => { answer = resolve; }))) throw new ApiError("Bad Gateway", 502);
+      return { serverName: "Studio", canConfigure: true };
+    },
+    async ({ serverName }) => { saves.push(serverName); throw new ApiError("Bad Gateway", 502); },
+  );
+  try {
+    await type(container, "Garage");
+    await press(container, "Enter");
+    await press(container, "Escape");
+    await act(async () => { field(container).blur(); });
+    await settle();
+    assert.deepEqual(saves, ["Garage"], "a blur during the read sends nothing");
+    await act(async () => answer!(false));
+    await settle();
+    assert.equal(field(container).disabled, true, "without a name it can vouch for, the field takes no edits");
+    assert.ok(retryButton(container), "the failed read offers Retry");
+    await act(async () => retryButton(container)!.click());
+    await settle();
+    await act(async () => answer!(true));
+    await settle();
+    assert.equal(field(container).value, "Studio");
+    assert.equal(field(container).disabled, false);
+    assert.deepEqual(saves, ["Garage"]);
   } finally { await unmount(); }
 });
 
