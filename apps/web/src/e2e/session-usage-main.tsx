@@ -20,6 +20,7 @@ declare global {
     resolveSessionUsageQuestion(): void;
     finishSessionUsageAnswer(): void;
     setSessionUsageRunnerOnline(online: boolean): void;
+    setSessionUsageModelDiscovery(available: boolean): void;
     publishLiveSessionUsage(): void;
   }
 }
@@ -698,6 +699,23 @@ window.finishSessionUsageAnswer = () => {
 
 window.setSessionUsageRunnerOnline = (online) => {
   runner.status = online ? "online" : "offline";
+  fixtureSocket?.onmessage?.({ data: JSON.stringify({
+    type: "runner_upsert",
+    runner: { ...runner },
+  } satisfies ControlPlaneToUi) });
+};
+
+const verifiedModelCatalog = runner.agents[0]?.capabilities;
+window.setSessionUsageModelDiscovery = (available) => {
+  const agent = runner.agents[0];
+  if (!agent || !verifiedModelCatalog) return;
+  agent.capabilities = available ? verifiedModelCatalog : {
+    ...verifiedModelCatalog,
+    models: [],
+    modelSource: undefined,
+    effortLevels: [],
+    modelUnavailableReason: "The provider-HOME lease worker timed out. Restart the runner to retry. Preserve the existing lease records.",
+  };
   fixtureSocket?.onmessage?.({ data: JSON.stringify({
     type: "runner_upsert",
     runner: { ...runner },

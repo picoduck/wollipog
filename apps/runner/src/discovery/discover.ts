@@ -41,6 +41,7 @@ import { unavailableNativeTuiAccounting } from "./native-tui-accounting.js";
 import { probePiRpc, unavailablePiCapabilities } from "./pi-rpc.js";
 import { launchTargetStillMatches, listWslDistros, resolveInWsl, resolveInWslCandidates, resolveNativeCandidates, resolvedLaunchIdentity, run, type ResolvedBinary, type ResolvedLaunch } from "./resolve.js";
 import { invalidateStaleNativeInstallation } from "./stale-installation.js";
+import { ProviderHomeLeaseWorkerUnavailableError } from "../provider-home-lease-async.js";
 import { ProviderHomeLeaseError } from "../provider-home-lease-worker-protocol.js";
 import { providerReadinessObservation } from "../provider-readiness.js";
 
@@ -416,7 +417,7 @@ function modelKey(a: AgentDefinition): string {
  * Apply DYNAMIC model discovery to a finished agent list: query each resolved version/context once
  * and override normalized capabilities on every agent sharing that launch. Covers config +
  * discovered agents alike; agents whose driver has no dynamic source keep the
- * catalog's models. Best-effort — a read failure just leaves the catalog list in place.
+ * catalog's models. Codex needs a verified model list to advertise choices.
  */
 export async function enrichAgentModels(
   agents: AgentDefinition[],
@@ -437,9 +438,10 @@ export async function enrichAgentModels(
         authorization ??= await options.authorize(agent, env);
         discoveries.set(key, await discoverAgentModels({ ...agent, env: authorization.env ?? env }, { ...options, onProcess: (proof) => processes.push(proof) }));
       } catch (error) {
-        // Discovery cannot bypass another runner's HOME lease. The catalog list stays in place, so
-        // say why: silently advertising catalog models hides which model list a picker shows.
-        options.log?.(`model discovery for ${agent.id} did not run; advertising catalog models: ${
+        if (error instanceof ProviderHomeLeaseWorkerUnavailableError) {
+          discoveries.set(key, { models: [], unavailableReason: error.message });
+        }
+        options.log?.(`model discovery for ${agent.id} did not run: ${
           error instanceof Error ? error.message : String(error)}`);
       }
       finally { await authorization?.settle(processes); }
@@ -461,8 +463,11 @@ export async function enrichModelsForProjectedAvailability(
 ): Promise<AgentDefinition[]> {
   const alreadyEligible = new Set(enrichedFrom.filter((agent) => agent.available === true).map((agent) => agent.id));
   const pending = projected.filter((agent) => agent.available === true && !alreadyEligible.has(agent.id));
-  if (!pending.length) return projected;
-  const enriched = new Map((await enrich(pending)).map((agent) => [agent.id, agent]));
+  const invalidated = projected.filter((agent) => agent.available === false &&
+    alreadyEligible.has(agent.id) && agent.driver === "codex-app-server" && agent.capabilities?.models.length);
+  if (!pending.length && !invalidated.length) return projected;
+  const enriched = new Map((pending.length ? await enrich(pending) : []).map((agent) => [agent.id, agent]));
+  for (const agent of invalidated) enriched.set(agent.id, applyAgentModelDiscovery(agent, undefined));
   return projected.map((agent) => enriched.get(agent.id) ?? agent);
 }
 
@@ -471,23 +476,37 @@ export function applyAgentModelDiscovery(
   agent: AgentDefinition,
   discovery: AgentModelDiscovery | undefined,
 ): AgentDefinition {
-  if (!discovery?.models.length || !agent.capabilities) return agent;
+  if (!agent.capabilities) return agent;
+  const codex = agent.driver === "codex" || agent.driver === "codex-app-server";
+  const discoveredModels = codex ? discovery?.models.filter((model) => model.id !== "default") : discovery?.models;
+  if (codex && (agent.available === false || !discoveredModels?.some((model) => !model.hidden))) {
+    const { modelSource: _staleSource, modelUnavailableReason: _staleReason, ...capabilities } = agent.capabilities;
+    return {
+      ...agent,
+      capabilities: {
+        ...capabilities, models: [], effortLevels: [],
+        ...(discovery?.unavailableReason ? { modelUnavailableReason: discovery.unavailableReason } : {}),
+      },
+    };
+  }
+  if (!discoveredModels?.length) return agent;
+  const { modelUnavailableReason: _staleReason, ...capabilities } = agent.capabilities;
   const models = agent.claudeCode
-    ? discovery.models.map((model) => {
+    ? discoveredModels.map((model) => {
         if (!model.efforts?.length) return model;
         const efforts = model.efforts.filter((effort) => agent.claudeCode!.effortLevels.includes(effort));
         return { ...model, efforts: efforts.length ? efforts : undefined };
       })
-    : discovery.models;
+    : discoveredModels;
   const visible = models.filter((model) => !model.hidden);
   const efforts = [...new Set(visible.flatMap((model) => model.efforts ?? []))];
   const advertisedModalities = visible.flatMap((model) => model.inputModalities ?? []);
   return {
     ...agent,
     capabilities: {
-      ...agent.capabilities,
+      ...capabilities,
       models,
-      modelSource: discovery.source,
+      modelSource: discovery?.source,
       effortLevels: agent.claudeCode
         ? agent.claudeCode.effortLevels
         : efforts.length ? efforts : agent.capabilities.effortLevels,
@@ -771,9 +790,9 @@ export async function discoverAgents(options: Pick<ConfiguredAcpProbeOptions, "a
         const unavailable = k.bin === "codex" ? unavailableCodexAgentDefinition(id, name, { kind: "native" })
           : k.bin === "claude" ? unavailableClaudeAgentDefinition(id, name, { kind: "native" })
             : unavailablePiAgentDefinition(id, name, { kind: "native" });
-        const message = error instanceof ProviderHomeLeaseError
-          ? `Provider HOME ownership blocked discovery. ${error.message}`
-          : "Provider HOME ownership could not be established for discovery. Preserve lease evidence and inspect the runner's recovery diagnostics.";
+        const message = error instanceof ProviderHomeLeaseWorkerUnavailableError ? error.message
+          : error instanceof ProviderHomeLeaseError ? `Provider HOME ownership blocked discovery. ${error.message}`
+            : "Provider HOME ownership could not be established for discovery. Preserve lease evidence and inspect the runner's recovery diagnostics.";
         const failure = { code: "probe_failed" as const, message, retryable: true };
         const blocked: AgentDefinition = { ...unavailable,
           ...(unavailable.claudeCode ? { claudeCode: { ...unavailable.claudeCode, status: "unsupported" as const, failure } } : {}),
@@ -833,9 +852,9 @@ export async function discoverAgents(options: Pick<ConfiguredAcpProbeOptions, "a
             claudeCode = { ...claudeCode, status: "ready", auth: { status: "unknown", billingSource: "unknown" }, failure: undefined };
           }
           if (piRpc) piRpc = { ...piRpc, authStatus: "unknown" };
-          launchHomeUnavailableReason = error instanceof ProviderHomeLeaseError
-            ? `The launch account could not be inspected. ${error.message}`
-            : "The launch account could not be inspected. Set up a managed profile or inspect its ownership details.";
+          launchHomeUnavailableReason = error instanceof ProviderHomeLeaseWorkerUnavailableError ? error.message
+            : error instanceof ProviderHomeLeaseError ? `The launch account could not be inspected. ${error.message}`
+              : "The launch account could not be inspected. Set up a managed profile or inspect its ownership details.";
         } finally { await launchAuthorization?.settle(launchProcesses); }
       }
       const update = launchTargetStillMatches(bin.launch, { kind: "native" }, installation.targetIdentity)

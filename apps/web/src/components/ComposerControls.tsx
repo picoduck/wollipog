@@ -575,6 +575,7 @@ export function ModelEffortMenuChoices({
   models,
   modelDriver,
   modelSource,
+  modelUnavailableReason,
   modelVal,
   selectedModel,
   contextChoice,
@@ -590,6 +591,7 @@ export function ModelEffortMenuChoices({
   models: MenuModelChoice[];
   modelDriver?: AgentDriverKind;
   modelSource?: string;
+  modelUnavailableReason?: string;
   modelVal: string;
   selectedModel?: MenuModelChoice;
   /** Present only when the provider lists two windows for the selected model's base. */
@@ -725,6 +727,7 @@ export function ModelEffortMenuChoices({
   return (
     <>
       {sessionUsage}
+      {modelUnavailableReason && <MenuNote>{modelUnavailableReason}</MenuNote>}
       {modelEfforts.length > 0 && <ModelSettingRow detail="reasoning-effort"
         value={currentEffort ? effortLabel(currentEffort) : defaultEffortLabel}
         onClick={() => detail?.open("reasoning-effort")} />}
@@ -732,7 +735,7 @@ export function ModelEffortMenuChoices({
         onClick={() => detail?.open("speed")} />}
       {modelGroup}
       {contextGroup}
-      <MenuNote>Changes apply from the next turn.</MenuNote>
+      {!modelUnavailableReason && <MenuNote>Changes apply from the next turn.</MenuNote>}
     </>
   );
 }
@@ -751,6 +754,24 @@ function useModelSettings(
   const runner = useStoreSelector((state) => state.runners.get(session.runnerId));
   const capabilities = resolveEffectiveCaps(runner, session);
   const config = useSessionConfig(session);
+  const agent = runner?.agents.find((candidate) => candidate.id === session.agentId);
+  if ((session.driver === "codex-app-server" || session.driver === "codex") &&
+      agent?.capabilities?.models.length === 0) {
+    const modelUnavailableReason = agent.capabilities.modelUnavailableReason ?? agent.unavailableReason ??
+      agent.codexAppServer?.failure?.message ?? "Rediscover Codex in Connections to check for models.";
+    return {
+      ...config,
+      modelUnavailableReason,
+      models: [],
+      contextChoice: null,
+      modelVal: "",
+      selectedModel: undefined,
+      modelEfforts: [],
+      effortVal: "",
+      serviceTierState: null,
+      available: false,
+    };
+  }
   const serviceTierState = session.driver === "codex-app-server" && runnerSupportsProtocol(runner?.protocolVersion, "codexServiceTiers")
     ? serviceTierChoices(
         capabilities,
@@ -759,10 +780,10 @@ function useModelSettings(
       )
     : null;
   const available = config.models.length > 0 || config.modelEfforts.length > 0 || serviceTierState !== null;
-  return { ...config, serviceTierState, available };
+  return { ...config, modelUnavailableReason: undefined, serviceTierState, available };
 }
 
-/** Whether the composer bar shows a Model Settings trigger for this session at all. */
+/** Whether Model Settings has controls and can host the session usage group. */
 export function useModelSettingsAvailable(
   session: SessionView,
   pendingModel?: () => string | undefined,
@@ -793,14 +814,15 @@ export function ModelEffortControl(
   },
 ) {
   const {
-    caps, models, contextChoice, modelSource, modelVal, selectedModel, modelEfforts, effortVal, serviceTierState, available,
+    caps, models, contextChoice, modelSource, modelUnavailableReason, modelVal, selectedModel,
+    modelEfforts, effortVal, serviceTierState, available,
   } = useModelSettings(session, pendingModel, pendingServiceTier);
-  if (!available) return null;
+  if (!available && !modelUnavailableReason) return null;
   const pickerModel = models.find((model) => model.id === modelVal) ?? selectedModel;
   const selectedWindow = contextChoice?.options.find((option) => option.id === contextChoice.selectedId);
-  const modelLabel = modelEffortControlLabel(pickerModel, modelVal);
+  const modelLabel = modelUnavailableReason ? "Models Unavailable" : modelEffortControlLabel(pickerModel, modelVal);
   const effortSuffix = effortVal ? effortLabel(effortVal) : "";
-  const tooltip = `${modelLabel}${effortSuffix ? ` · ${effortSuffix}` : ""}. Opens Model Settings for model${contextChoice ? ", context window" : ""}, reasoning effort${serviceTierState ? ", and speed" : ""}.`;
+  const tooltip = modelUnavailableReason ?? `${modelLabel}${effortSuffix ? ` · ${effortSuffix}` : ""}. Opens Model Settings for model${contextChoice ? ", context window" : ""}, reasoning effort${serviceTierState ? ", and speed" : ""}.`;
   // The model name is the chip's only truncating label. A phone hides the context size, and with
   // Plan on also the mark and the effort, so the accessible name is what keeps all of them (#2174).
   const label = (
@@ -817,12 +839,13 @@ export function ModelEffortControl(
       label={label}
       title={modelSource === "cached" ? `${tooltip} Model metadata is cached; Rediscover to refresh.` : tooltip}
       ariaLabel={`Model Settings: ${accessibleFacts}`}
-      disabledReason={disabledReason}
+      disabledReason={modelUnavailableReason ? null : disabledReason}
     >
       <ModelEffortMenuChoices
         models={models}
         modelDriver={session.driver}
         modelSource={modelSource}
+        modelUnavailableReason={modelUnavailableReason}
         modelVal={modelVal}
         selectedModel={selectedModel}
         contextChoice={contextChoice}

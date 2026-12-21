@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { capabilitiesFor, CAPABILITY_CATALOG } from "./catalog.js";
 
-test("capabilitiesFor keeps Claude optional flags conservative until discovery", () => {
+test("capabilitiesFor advertises only verified knobs before discovery", () => {
   const claude = capabilitiesFor("claude-code");
   assert.ok(claude, "claude-code has caps");
   assert.ok(claude!.models.length > 0);
@@ -24,11 +24,14 @@ test("capabilitiesFor keeps Claude optional flags conservative until discovery",
     "workspace-write": ["none"],
     "danger-full-access": ["none"],
   });
-  assert.ok(codex!.effortLevels.includes("high"));
+  assert.deepEqual(codex!.models, []);
+  assert.deepEqual(codex!.effortLevels, []);
   assert.equal(codex!.supportsSteering, undefined);
 
   const codexApp = capabilitiesFor("codex-app-server");
   assert.ok(codexApp, "codex app-server has caps");
+  assert.deepEqual(codexApp!.models, []);
+  assert.deepEqual(codexApp!.effortLevels, []);
   assert.deepEqual(codexApp!.permissionModes, ["read-only", "on-request", "auto-review", "danger-full-access"]);
   assert.deepEqual(codexApp!.elicitation, {
     "read-only": ["app-server"],

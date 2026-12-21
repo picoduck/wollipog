@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import { test, type TestContext } from "node:test";
-import { AsyncProviderHomeLeaseRegistry, type AsyncLeaseOptions } from "./provider-home-lease-async.js";
+import { AsyncProviderHomeLeaseRegistry, ProviderHomeLeaseWorkerUnavailableError, type AsyncLeaseOptions } from "./provider-home-lease-async.js";
+import { enrichAgentModels, unavailableCodexAgentDefinition } from "./discovery/discover.js";
 import { type LeaseWorkerAccept, type LeaseWorkerExecute } from "./provider-home-lease-worker-protocol.js";
 
 class Port extends EventEmitter {
@@ -124,6 +125,40 @@ for (const phase of ["receipt", "done"] as const) for (const offset of [-1n, 0n,
     }
   });
 }
+
+test("late receipt withdraws Codex models and explains runner recovery to the picker", async t => {
+  const f = fixture(t);
+  const acquisition = f.registry.acquireHome("/private/home");
+  const refused = assert.rejects(acquisition, ProviderHomeLeaseWorkerUnavailableError);
+  f.port.ready();
+  f.time.monotonic = f.deadline;
+  f.port.reply("receipt", f.port.execute());
+  await refused;
+
+  const initial = unavailableCodexAgentDefinition("codex", "Codex", { kind: "native" });
+  assert.deepEqual(initial.capabilities?.models, []);
+  const previouslyAvailable = {
+    ...initial, available: true,
+    capabilities: { ...initial.capabilities!, models: [{ id: "previously-verified" }], modelSource: "live" as const },
+  };
+  const [agent] = await enrichAgentModels([previouslyAvailable], {
+    authorize: async () => {
+      await f.registry.acquireHome("/private/other");
+      assert.fail("A poisoned registry must refuse all leases");
+    },
+  });
+  assert.deepEqual(agent?.capabilities?.models, []);
+  assert.equal(agent?.capabilities?.modelSource, undefined);
+  assert.match(agent?.capabilities?.modelUnavailableReason ?? "", /Restart the runner/);
+  assert.deepEqual(f.diagnostics, [{
+    event: "provider_home_worker_unavailable", reason: "late completion receipt",
+    requestId: f.port.execute().id, epoch: f.port.epoch, method: "acquire", phase: "executing",
+    queueWaitMs: 0, elapsedSinceEnqueueMs: 300_000,
+  }]);
+  assert.equal(f.starts, 1);
+  assert.equal(f.port.terminated, 1);
+  assert.equal(await f.registry.close(), false);
+});
 
 test("early timer delivery rearms the remaining budget and genuine active expiry poisons once", async t => {
   const f = fixture(t); let settled = false;

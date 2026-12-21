@@ -22,7 +22,9 @@ export interface ProviderHomeReference {
 
 type Diagnostic = Parameters<NonNullable<ProviderHomeLeaseOptions["onDiagnostic"]>>[0];
 type WorkerDiagnostic = Diagnostic |
-  { event: "provider_home_worker_unavailable"; reason: string; epoch: string; requestId?: string } |
+  { event: "provider_home_worker_unavailable"; reason: string; epoch: string;
+    requestId?: string; method?: LeaseWorkerOperation["method"]; phase?: "executing" | "accepting";
+    queueWaitMs?: number; elapsedSinceEnqueueMs?: number } |
   { event: "provider_home_worker_operation"; epoch: string; requestId: string; method: LeaseWorkerOperation["method"];
     queueWaitMs: number; operationDurationMs: number; outcome: "completed" | "cancelled" | "refused" };
 interface WorkerPort {
@@ -77,6 +79,12 @@ interface Pending {
   reject: (error: Error) => void;
 }
 const unavailable = (reason: string) => new Error(`Provider-HOME lease worker unavailable (${reason}); preserve all evidence and retry only after runner lifecycle recovery.`);
+
+export class ProviderHomeLeaseWorkerUnavailableError extends Error {
+  constructor(readonly reason: string) {
+    super(`Provider-HOME lease worker unavailable (${reason}). Restart the runner to retry. Preserve the existing lease records.`);
+  }
+}
 
 /** The runner's main event loop does only bounded control messages. Authority stays in one worker. */
 export class AsyncProviderHomeLeaseRegistry {
@@ -228,6 +236,8 @@ export class AsyncProviderHomeLeaseRegistry {
 
   /** Resolves with the operation's value and the id of the request that completed it. */
   private enqueue(operation: LeaseWorkerOperation, cancellation: LeaseCancellation = {}, profile: LeaseProfileBinding = {}): Promise<{ value: boolean; id: string; profileId?: string; inspection?: LeaseWorkerInspection }> {
+    if (this.poisonReason) return Promise.reject(new ProviderHomeLeaseWorkerUnavailableError(this.poisonReason));
+    if (this.closed) return Promise.reject(unavailable("closed"));
     const { signal, isCurrent } = cancellation;
     let expectedProfileId = profile.expectedProfileId;
     if (expectedProfileId === undefined && this.options.expectedProfileIdForHome && leaseWorkerOperationTakesProfile(operation.method)) {
@@ -242,7 +252,6 @@ export class AsyncProviderHomeLeaseRegistry {
         return Promise.reject(new Error("Provider-HOME lease profile context is unavailable; retry later."));
       }
     }
-    if (this.poisonReason || this.closed) return Promise.reject(unavailable(this.poisonReason ?? "closed"));
     if (!validLeaseWorkerOperation(operation) || !boundedLeaseWorkerFrame(operation, LEASE_WORKER_LIMITS.requestBytes - 512) ||
         (expectedProfileId !== undefined && (!leaseWorkerOperationTakesProfile(operation.method) ||
           !validLeaseWorkerProfileAccess({ expectedId: expectedProfileId, controlPlaneSupportsProfiles: false, activeProfileIds: [] })))) return Promise.reject(new Error("invalid or oversized provider-HOME lease request"));
@@ -432,10 +441,17 @@ export class AsyncProviderHomeLeaseRegistry {
   private poison(reason: string): void {
     if (this.poisonReason) return;
     this.poisonReason = reason;
+    const active = this.active;
     this.diagnostic({ event: "provider_home_worker_unavailable", reason, epoch: this.epoch,
-      ...(this.active ? { requestId: this.active.id } : {}) });
-    for (const pending of [...this.queue, ...(this.active ? [this.active] : [])]) {
-      this.remove(pending); pending.reject(unavailable(reason));
+      ...(active && active.phase !== "queued" ? {
+        requestId: active.id,
+        method: active.operation.method,
+        phase: active.phase,
+        queueWaitMs: Math.round(active.startedAt! - active.enqueuedAt),
+        elapsedSinceEnqueueMs: this.deadlineMs + Math.round(Number(leaseWorkerNow() - active.deadline) / 1_000_000),
+      } : {}) });
+    for (const pending of [...this.queue, ...(active ? [active] : [])]) {
+      this.remove(pending); pending.reject(new ProviderHomeLeaseWorkerUnavailableError(reason));
     }
     this.active = undefined;
     // Stop computation without inferring rollback, release, or canonical cleanup from termination.
