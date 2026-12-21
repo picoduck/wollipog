@@ -1252,3 +1252,275 @@ test("identity mismatch on another same-scope session does not invalidate a vali
   assert.notEqual(store.readMeta("s_acct_a")?.status, "input_required");
   assert.equal(store.readMeta("s_acct_b")?.providerAuthBlock?.identityMismatch, true, "Session B must stay blocked for identity mismatch");
 });
+
+test("skipping an unsettled older sibling during Retry does not bypass a sign-out check for the target", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "wollipog-sibling-skip-signout-"));
+  chmodSync(root, 0o700);
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const dataDir = join(root, "data");
+  const homeDir = join(root, "home");
+  mkdirSync(dataDir, { recursive: true });
+  mkdirSync(homeDir, { recursive: true });
+
+  const pendingProbes: Array<(result: { stdout: string; stderr: string }) => void> = [];
+  const controller = createRunnerProviderAuthRecovery(
+    { dataDir },
+    () => new Promise((resolve) => { pendingProbes.push(resolve); }),
+    undefined,
+    () => false,
+  );
+  const store = new SessionStore(join(dataDir, "sessions"));
+  const targetPrompts: string[] = [];
+  const callbacksByTurn = new Map<string, { onAuthenticationFailure?: () => void }>();
+  let releaseOlderTurn!: () => void;
+  let markOlderTurnStarted!: () => void;
+  const olderTurnStarted = new Promise<void>((resolve) => { markOlderTurnStarted = resolve; });
+  const olderTurnGate = new Promise<void>((resolve) => { releaseOlderTurn = resolve; });
+  let driverSeq = 0;
+  const driverFactory = (_driver: unknown, _options: unknown, callbacks: { onAuthenticationFailure?: () => void }) => {
+    const id = ++driverSeq;
+    const role = id === 1 ? "older" : "target";
+    callbacksByTurn.set(role, callbacks);
+    let alive = true;
+    return {
+      pid: 4300 + id,
+      initialize: async () => {},
+      newSession: async () => {},
+      resumeSession: async () => {},
+      prompt: async (text: string) => {
+        if (role === "older" && text === "stuck older turn") {
+          markOlderTurnStarted();
+          await olderTurnGate;
+        } else if (role === "target") {
+          targetPrompts.push(text);
+        }
+        return { stopReason: "end_turn" as const };
+      },
+      cancel: () => {},
+      dispose: () => { alive = false; },
+      isAlive: () => alive,
+      setConfig: () => {},
+      resolvePermission: () => false,
+      agentSessionId: () => `claude-thread-${role}`,
+    };
+  };
+  const mgr = new SessionManager(
+    () => {},
+    () => {},
+    store,
+    "runner-test",
+    undefined,
+    driverFactory as never,
+    dataDir,
+    4,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    [],
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    controller,
+  );
+  t.after(() => {
+    releaseOlderTurn?.();
+    mgr.shutdownAll();
+  });
+
+  const sharedEnv = { HOME: homeDir, CLAUDE_CONFIG_DIR: homeDir };
+  const baseSpec = {
+    workspaceId: "ws_1",
+    workspacePath: root,
+    agentId: "claude-code",
+    command: "claude",
+    args: [],
+    env: sharedEnv,
+    useWorktree: false,
+    driver: "claude-code" as const,
+    context: { kind: "native" as const },
+  };
+
+  // Older sibling is created FIRST so SessionStore.listSessions visits it before the newer target.
+  const startOlder = mgr.start({ ...baseSpec, sessionId: "s_older_sibling" });
+  for (let i = 0; i < 100 && pendingProbes.length < 1; i++) await delay(10);
+  pendingProbes[0]!({ stdout: JSON.stringify({ loggedIn: true, email: "account-a@example.test" }), stderr: "" });
+  assert.equal(await startOlder, true);
+  await delay(5);
+
+  const startTarget = mgr.start({ ...baseSpec, sessionId: "s_newer_target" });
+  for (let i = 0; i < 100 && pendingProbes.length < 2; i++) await delay(10);
+  pendingProbes[1]!({ stdout: JSON.stringify({ loggedIn: true, email: "account-a@example.test" }), stderr: "" });
+  assert.equal(await startTarget, true);
+
+  // Park the newer target FIRST so it legitimately owns the surfaced input_required recovery card,
+  // and queue follow-up work on it.
+  callbacksByTurn.get("target")?.onAuthenticationFailure?.();
+  mgr.prompt("s_newer_target", "queued target prompt after sign-out");
+  for (let i = 0; i < 100 && pendingProbes.length < 3; i++) await delay(10);
+  // Fail the silent recheck so the authentication card surfaces on s_newer_target.
+  pendingProbes[2]!({ stdout: JSON.stringify({ loggedIn: false }), stderr: "" });
+  for (let i = 0; i < 100 && !store.readMeta("s_newer_target")?.pendingApproval; i++) await delay(10);
+  const targetMeta = store.readMeta("s_newer_target")!;
+  assert.ok(targetMeta.providerAuthBlock, "s_newer_target must be parked");
+  assert.equal(targetMeta.status, "input_required");
+  const targetRequestId = targetMeta.pendingApproval!.requestId;
+
+  // Now park the older sibling (which sorts earlier in listSessions) with a stuck unsettled turn.
+  mgr.prompt("s_older_sibling", "stuck older turn");
+  await olderTurnStarted;
+  callbacksByTurn.get("older")?.onAuthenticationFailure?.();
+  for (let i = 0; i < 100 && !store.readMeta("s_older_sibling")?.providerAuthBlock; i++) await delay(10);
+  await delay(30);
+  let nextProbe = 3;
+  while (nextProbe < pendingProbes.length) {
+    pendingProbes[nextProbe++]!({ stdout: JSON.stringify({ loggedIn: false }), stderr: "" });
+  }
+  await delay(30);
+
+  // Trigger Retry on the newer target; resolve its probe positively so completeProviderAuthentication
+  // visits s_older_sibling first and waits on its stuck turn settlement.
+  mgr.resolvePermission("s_newer_target", targetRequestId, "auth:revalidate", undefined, { kind: "user", userId: "usr_1" });
+  for (let i = 0; i < 100 && pendingProbes.length <= nextProbe; i++) await delay(10);
+  pendingProbes[nextProbe++]!({ stdout: JSON.stringify({ loggedIn: true, email: "account-a@example.test" }), stderr: "" });
+
+  // While completeProviderAuthentication is waiting on s_older_sibling's stuck turn, a third
+  // same-scope launch confirms sign-out.
+  await delay(50);
+  const signOutLaunch = mgr.start({ ...baseSpec, sessionId: "s_third_signout" });
+  for (let i = 0; i < 100 && pendingProbes.length <= nextProbe; i++) await delay(10);
+  pendingProbes[nextProbe++]!({ stdout: JSON.stringify({ loggedIn: false }), stderr: "" });
+  assert.equal(await signOutLaunch, false);
+
+  // Wait past s_older_sibling's 2.5s settlement timeout so the loop skips s_older_sibling and
+  // reaches s_newer_target; s_newer_target must NOT clear its block or drain its queued prompt.
+  await delay(2_800);
+  const targetAfter = store.readMeta("s_newer_target")!;
+  assert.ok(targetAfter.providerAuthBlock, "target session must keep its recovery block after sign-out during skipped sibling wait");
+  assert.equal(targetAfter.status, "input_required");
+  assert.deepEqual(targetPrompts, [], "target queued prompt must never reach the driver after sign-out");
+});
+
+test("newer contradicting account mismatch fences older positive recovery proof", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "wollipog-contradicting-mismatch-"));
+  chmodSync(root, 0o700);
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const dataDir = join(root, "data");
+  const homeDir = join(root, "home");
+  mkdirSync(dataDir, { recursive: true });
+  mkdirSync(homeDir, { recursive: true });
+
+  const pendingProbes: Array<(result: { stdout: string; stderr: string }) => void> = [];
+  const controller = createRunnerProviderAuthRecovery(
+    { dataDir },
+    () => new Promise((resolve) => { pendingProbes.push(resolve); }),
+    undefined,
+    () => false,
+  );
+  const store = new SessionStore(join(dataDir, "sessions"));
+  const deliveredPrompts: string[] = [];
+  let activeCallbacks: { onAuthenticationFailure?: () => void } | undefined;
+  const driverFactory = (_driver: unknown, _options: unknown, callbacks: { onAuthenticationFailure?: () => void }) => {
+    let alive = true;
+    if (!activeCallbacks) activeCallbacks = callbacks;
+    return {
+      pid: 4310,
+      initialize: async () => {},
+      newSession: async () => {},
+      resumeSession: async () => {},
+      prompt: async (text: string) => {
+        deliveredPrompts.push(text);
+        return { stopReason: "end_turn" as const };
+      },
+      cancel: () => {},
+      dispose: () => { alive = false; },
+      isAlive: () => alive,
+      setConfig: () => {},
+      resolvePermission: () => false,
+      agentSessionId: () => "claude-thread-contradict",
+    };
+  };
+  const mgr = new SessionManager(
+    () => {},
+    () => {},
+    store,
+    "runner-test",
+    undefined,
+    driverFactory as never,
+    dataDir,
+    4,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    [],
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    controller,
+  );
+  t.after(() => mgr.shutdownAll());
+
+  const sharedEnv = { HOME: homeDir, CLAUDE_CONFIG_DIR: homeDir };
+  const baseSpec = {
+    workspaceId: "ws_1",
+    workspacePath: root,
+    agentId: "claude-code",
+    command: "claude",
+    args: [],
+    env: sharedEnv,
+    useWorktree: false,
+    driver: "claude-code" as const,
+    context: { kind: "native" as const },
+  };
+
+  // Both sessions record account A as their expected baseline identity.
+  const startActive = mgr.start({ ...baseSpec, sessionId: "s_active_expects_a" });
+  for (let i = 0; i < 100 && pendingProbes.length < 1; i++) await delay(10);
+  pendingProbes[0]!({ stdout: JSON.stringify({ loggedIn: true, email: "account-a@example.test" }), stderr: "" });
+  assert.equal(await startActive, true);
+
+  const startOther = mgr.start({ ...baseSpec, sessionId: "s_other_expects_a" });
+  for (let i = 0; i < 100 && pendingProbes.length < 2; i++) await delay(10);
+  pendingProbes[1]!({ stdout: JSON.stringify({ loggedIn: true, email: "account-a@example.test" }), stderr: "" });
+  assert.equal(await startOther, true);
+  mgr.stop("s_other_expects_a");
+
+  // Active session hits auth failure and starts silent recheck (probe #2 held open with stale A).
+  activeCallbacks?.onAuthenticationFailure?.();
+  mgr.prompt("s_active_expects_a", "queued while account switched to B");
+  for (let i = 0; i < 100 && pendingProbes.length < 3; i++) await delay(10);
+  assert.equal(pendingProbes.length, 3);
+
+  // Credential home switches to account B; s_other_expects_a relaunches, observes B, and parks on mismatch.
+  mgr.prompt("s_other_expects_a", "relaunch on account B");
+  for (let i = 0; i < 100 && pendingProbes.length < 4; i++) await delay(10);
+  pendingProbes[3]!({ stdout: JSON.stringify({ loggedIn: true, email: "account-b@example.test" }), stderr: "" });
+  for (let i = 0; i < 100 && !store.readMeta("s_other_expects_a")?.providerAuthBlock?.identityMismatch; i++) await delay(10);
+  assert.equal(store.readMeta("s_other_expects_a")?.providerAuthBlock?.identityMismatch, true);
+
+  // Release the older account A result for s_active_expects_a; it must be fenced as stale/unknown.
+  pendingProbes[2]!({ stdout: JSON.stringify({ loggedIn: true, email: "account-a@example.test" }), stderr: "" });
+  await delay(100);
+
+  const activeAfter = store.readMeta("s_active_expects_a")!;
+  assert.ok(activeAfter.providerAuthBlock, "active session must stay blocked after newer probe verified account B");
+  assert.equal(activeAfter.status, "input_required");
+  assert.deepEqual(deliveredPrompts, [], "no queued work may reach the driver after newer contradicting account B");
+});

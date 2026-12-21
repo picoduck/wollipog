@@ -97,8 +97,13 @@ export interface ProviderAuthRecoveryController {
   invalidateScope?(scopeId: string): void;
   /** Monotonic sequence counter for probes; lets callers detect scope invalidation across awaits. */
   probeSequence?(): number;
-  /** Highest probe sequence invalidated for `scopeId` so far. */
-  scopeInvalidationVersion?(scopeId: string): number;
+  /** True while `observation` (from a probe started after `probeSeqBefore`) has neither been
+   * superseded by a newer invalidation/sign-out nor contradicted by a newer authenticated identity. */
+  isObservationStillCurrent?(
+    scopeId: string,
+    probeSeqBefore: number,
+    observation: ProviderAuthObservation,
+  ): boolean;
   startLogin(meta: SessionMeta): Promise<"completed" | "cancelled" | "failed">;
   cancel(scopeId: string): boolean;
 }
@@ -431,6 +436,17 @@ function codexIdentity(meta: SessionMeta, digestKey?: DigestKey): string | undef
   return undefined;
 }
 
+function authenticatedObservationsAgree(
+  newer: ProviderAuthObservation,
+  older: ProviderAuthObservation,
+): boolean {
+  if (newer === older) return true;
+  if (!newer.identityId && !newer.identityEvidence && !older.identityId && !older.identityEvidence) {
+    return newer.billing === older.billing;
+  }
+  return compareProviderAuthIdentity(newer.identityId, newer.identityEvidence, older).matches;
+}
+
 class NativeProviderAuthRecovery implements ProviderAuthRecoveryController {
   private readonly spawn: typeof spawnAgent;
   private readonly kill: typeof killTree;
@@ -452,6 +468,13 @@ class NativeProviderAuthRecovery implements ProviderAuthRecoveryController {
   /** Highest probe sequence known to be invalid per scope. Any probe with `probeSeq <= floor`
    * cannot return or cache a positive observation. */
   private readonly invalidatedThroughSeq = new Map<string, number>();
+  /** Latest authenticated observation per scope (by highest probeSeq), so an older probe whose
+   * identity contradicts a newer authenticated observation is fenced as unknown while probes that
+   * agree on the same identity remain valid. */
+  private readonly latestAuthenticatedByScope = new Map<string, {
+    probeSeq: number;
+    observation: ProviderAuthObservation;
+  }>();
   /** Monotonic per-scope sign-in counter bumped ONLY when a managed sign-in completes, so stale
    * pre-sign-in negative probes are discarded without letting inconclusive inspections suppress a
    * confirmed sign-out when no sign-in occurred. */
@@ -491,6 +514,10 @@ class NativeProviderAuthRecovery implements ProviderAuthRecoveryController {
     if (cached && cached.probeSeq <= floor) {
       this.positiveAuthCache.delete(scopeId);
     }
+    const latestAuth = this.latestAuthenticatedByScope.get(scopeId);
+    if (latestAuth && latestAuth.probeSeq <= floor) {
+      this.latestAuthenticatedByScope.delete(scopeId);
+    }
     for (const [key, entry] of this.inFlightRevalidations) {
       if (entry.scopeId === scopeId && entry.probeSeq <= floor) {
         this.inFlightRevalidations.delete(key);
@@ -514,8 +541,43 @@ class NativeProviderAuthRecovery implements ProviderAuthRecoveryController {
     return this.nextProbeSeq;
   }
 
-  scopeInvalidationVersion(scopeId: string): number {
-    return this.invalidatedThroughSeq.get(scopeId) ?? 0;
+  isObservationStillCurrent(
+    scopeId: string,
+    probeSeqBefore: number,
+    observation: ProviderAuthObservation,
+  ): boolean {
+    if ((this.invalidatedThroughSeq.get(scopeId) ?? 0) > probeSeqBefore) {
+      return false;
+    }
+    if (observation.status === "authenticated") {
+      const latestAuth = this.latestAuthenticatedByScope.get(scopeId);
+      if (latestAuth && latestAuth.probeSeq > probeSeqBefore &&
+          !authenticatedObservationsAgree(latestAuth.observation, observation)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private recordOrFenceAuthenticatedObservation(
+    scopeId: string,
+    probeSeq: number,
+    observation: ProviderAuthObservation,
+  ): boolean {
+    if (probeSeq <= (this.invalidatedThroughSeq.get(scopeId) ?? 0)) {
+      return false;
+    }
+    const latestAuth = this.latestAuthenticatedByScope.get(scopeId);
+    if (latestAuth && latestAuth.probeSeq > probeSeq) {
+      return authenticatedObservationsAgree(latestAuth.observation, observation);
+    }
+    this.latestAuthenticatedByScope.set(scopeId, { probeSeq, observation });
+    const cached = this.positiveAuthCache.get(scopeId);
+    if (cached && cached.probeSeq < probeSeq &&
+        !authenticatedObservationsAgree(observation, cached.observation)) {
+      this.positiveAuthCache.delete(scopeId);
+    }
+    return true;
   }
 
   private fileStatFingerprint(path: string): string {
@@ -729,19 +791,22 @@ class NativeProviderAuthRecovery implements ProviderAuthRecoveryController {
         }
       }
       if (observation.status === "authenticated") {
-        // Any probe started at or before the scope's invalidation floor (from a newer failing
-        // probe, live provider auth failure, or sign-in) is stale and must neither cache nor
-        // return authenticated evidence. Probes started strictly AFTER that floor stay valid.
-        if (probeSeq <= (this.invalidatedThroughSeq.get(scope.id) ?? 0)) {
+        // Any probe started at or before the scope's invalidation floor, or contradicted by a
+        // newer authenticated observation for a different account, is stale and must neither cache
+        // nor return authenticated evidence. Probes agreeing with the latest identity stay valid.
+        if (!this.recordOrFenceAuthenticatedObservation(scope.id, probeSeq, observation)) {
           return { status: "unknown" };
         }
         if (cacheable) {
-          this.positiveAuthCache.set(scope.id, {
-            fingerprint: fingerprint!,
-            probeSeq,
-            observation,
-            expiresAt: Date.now() + 30_000,
-          });
+          const cached = this.positiveAuthCache.get(scope.id);
+          if (!cached || probeSeq >= cached.probeSeq) {
+            this.positiveAuthCache.set(scope.id, {
+              fingerprint: fingerprint!,
+              probeSeq,
+              observation,
+              expiresAt: Date.now() + 30_000,
+            });
+          }
         }
         return observation;
       }
@@ -800,7 +865,7 @@ class NativeProviderAuthRecovery implements ProviderAuthRecoveryController {
     }
     const inspected = claudeInspection({ stdout, stderr: "" }, this.digestKey, this.evidenceVersion);
     if (inspected.observation.status === "authenticated") {
-      if (probeSeq <= (this.invalidatedThroughSeq.get(scope.id) ?? 0)) {
+      if (!this.recordOrFenceAuthenticatedObservation(scope.id, probeSeq, inspected.observation)) {
         return { observation: { status: "unknown" }, emailSupported: true, email: null };
       }
       return { ...inspected, emailSupported: true };

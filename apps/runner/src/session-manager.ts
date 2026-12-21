@@ -27243,9 +27243,9 @@ export class SessionManager {
             observation,
           ).matches) return;
       if (!await this.waitForAuthenticationTurnSettlement(owner.sessionId)) return;
-      // Re-verify the scope was not invalidated (e.g. a newer confirmed sign-out) while awaiting
-      // canceled turn settlement.
-      if ((this.providerAuthRecovery?.scopeInvalidationVersion?.(scopeId) ?? 0) > probeSeqBefore) return;
+      // Re-verify the observation was neither invalidated (e.g. a newer confirmed sign-out) nor
+      // contradicted by a newer account identity while awaiting canceled turn settlement.
+      if (this.providerAuthRecovery?.isObservationStillCurrent?.(scopeId, probeSeqBefore, observation) === false) return;
       if (this.shuttingDown ||
           this.store.readMeta(owner.sessionId)?.providerAuthBlock?.recoveryId !== current.providerAuthBlock.recoveryId) return;
       await this.completeProviderAuthentication(
@@ -27541,7 +27541,7 @@ export class SessionManager {
         this.emitProviderAuthenticationCard(meta, block, "The canceled provider turn is still settling. Recheck in a moment.");
         return;
       }
-      if ((controller.scopeInvalidationVersion?.(block.credentialScopeId) ?? 0) > probeSeqBefore) {
+      if (controller.isObservationStillCurrent?.(block.credentialScopeId, probeSeqBefore, observation) === false) {
         this.emitProviderAuthenticationCard(meta, block, "The provider could not prove authentication in this credential scope.");
         return;
       }
@@ -27734,6 +27734,12 @@ export class SessionManager {
             observation,
           ).matches);
     for (const candidate of candidates) {
+      if (probeSeqBefore !== undefined &&
+          this.providerAuthRecovery?.isObservationStillCurrent?.(
+            targetBlock.credentialScopeId, probeSeqBefore, observation,
+          ) === false) {
+        return;
+      }
       const stored = this.store.readMeta(candidate.sessionId);
       if (!stored) continue;
       let meta = stored;
@@ -27790,10 +27796,6 @@ export class SessionManager {
         }
         meta = current;
         block = current.providerAuthBlock;
-        if (probeSeqBefore !== undefined &&
-            (this.providerAuthRecovery?.scopeInvalidationVersion?.(block.credentialScopeId) ?? 0) > probeSeqBefore) {
-          return;
-        }
       }
       const retry = block.delivery === "not_delivered" && block.retry &&
         meta.providerAuthRetryAttemptedRecoveryId !== block.recoveryId
@@ -27873,6 +27875,12 @@ export class SessionManager {
         }
         meta = this.store.readMeta(candidateSessionId) ?? meta;
         block = meta.providerAuthBlock ?? block;
+      }
+      if (probeSeqBefore !== undefined &&
+          this.providerAuthRecovery?.isObservationStillCurrent?.(
+            block.credentialScopeId, probeSeqBefore, observation,
+          ) === false) {
+        return;
       }
       // A persisted retry can carry an ordinal greater than this process's fresh in-memory
       // high-water. Observe it before clearing the durable block: once prompts are admitted again,
