@@ -132,7 +132,7 @@ export function createOwnerMachineManagement(db: ControlPlaneDb, hub: Hub, svc: 
     try {
       const result = await hub.requestFromRunner(id, requestId, {
         type: "update_harness", runnerId: id, requestId, agentId, installationId, offerId,
-      }, agent.update.releaseManager ? 240_000 : 120_000);
+      }, agent.update.releaseManager ? 360_000 : 120_000);
       if (result.type === "harness_update_result") {
         if (result.outcome === "verified") return { version: agent.update.releaseManager
           ? agent.update.latestPublishedVersion : agent.update.latestKnownCompatibleVersion };

@@ -88,7 +88,7 @@ export class HarnessUpdater {
   get running(): boolean { return this.busy; }
 
   async apply(msg: UpdateHarnessMessage, agents: () => readonly AgentDefinition[], idle: () => boolean,
-    rediscover: () => Promise<boolean>): Promise<HarnessUpdateResultMessage["outcome"]> {
+    rediscover: () => Promise<boolean>, supportsOrdinary = false): Promise<HarnessUpdateResultMessage["outcome"]> {
     if (this.busy || !idle()) return "busy";
     this.busy = true;
     let activated = false;
@@ -106,6 +106,7 @@ export class HarnessUpdater {
       };
       const candidate = selected();
       if (candidate?.update?.releaseManager) {
+        if (!supportsOrdinary) return "stale";
         return await applyOrdinary(candidate, () => idle() && selected() === candidate, rediscover, agents);
       }
       const resolve = () => {

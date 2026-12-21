@@ -18,6 +18,7 @@ import { executableTargetIdentity, launchTargetStillMatches, type ResolvedLaunch
 
 const CLAUDE = "https://downloads.claude.ai/claude-code-releases";
 const NPM = "https://registry.npmjs.org/@openai%2fcodex/";
+const DOWNLOAD_MS = 240_000;
 const stable = (x: unknown): x is string => typeof x === "string" && /^(?:0|[1-9]\d{0,7})(?:\.(?:0|[1-9]\d{0,7})){2}$/.test(x);
 const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 type Manager = NonNullable<HarnessUpdateAssessment["releaseManager"]>;
@@ -191,11 +192,12 @@ async function stageNpm(layout: Extract<Layout, {manager: "codex_npm"}>, release
   // A private, offline npm project with just the two exact tarballs. Never run a package
   // script or write npm configuration, the user's cache or the live global prefix.
   const dependencies: Record<string, string> = {};
+  const deadline = Date.now() + DOWNLOAD_MS;
   const packages: Record<string, unknown> = { "": { dependencies } };
   for (const [name, asset] of [["@openai/codex", release.main], [layout.alias, release.arch]] as const) {
     const filename = "codex-" + asset.version + ".tgz";
     const path = join(dir, filename);
-    await pipeline(read(rt, asset.url, 512 * 1024 * 1024, 75_000), createWriteStream(path, { flags: "wx", mode: 0o600 }));
+    await pipeline(read(rt, asset.url, 512 * 1024 * 1024, Math.max(1, deadline - Date.now())), createWriteStream(path, { flags: "wx", mode: 0o600 }));
     const sha = createHash("sha512");
     for await (const chunk of createReadStream(path)) sha.update(chunk);
     if ("sha512-" + sha.digest("base64") !== asset.integrity) throw new Error("Package changed");
@@ -247,11 +249,12 @@ export async function applyOrdinary(agent: AgentDefinition, valid: () => boolean
     catch { return false; }
   };
   let npmDigests: string[] | undefined;
+  let backup: { path: string; dev: number; ino: number } | undefined;
   try {
     if (release.manager === "claude_native" && layout.manager === "claude_native") {
       if (await fileSha(layout.target) !== release.fromDigest) return "stale";
       const staged = join(dir, "claude");
-      await pipeline(read(rt, release.url, 512 * 1024 * 1024, 75_000), createWriteStream(staged, { flags: "wx", mode: 0o700 }));
+      await pipeline(read(rt, release.url, 512 * 1024 * 1024, DOWNLOAD_MS), createWriteStream(staged, { flags: "wx", mode: 0o700 }));
       if (await fileSha(staged) !== release.digest || !unchanged()) return "stale";
       const next = join(layout.root, release.to);
       if (existsSync(next)) {
@@ -269,6 +272,8 @@ export async function applyOrdinary(agent: AgentDefinition, valid: () => boolean
       const { staged, digests } = result;
       npmDigests = digests;
       const previous = join(dirname(layout.root), ".codex-backup-" + randomUUID());
+      const { dev, ino } = owned(layout.root, true);
+      backup = { path: previous, dev, ino };
       renameSync(layout.root, previous);
       try { renameSync(staged, layout.root); }
       catch (error) { renameSync(previous, layout.root); throw error; }
@@ -284,7 +289,15 @@ export async function applyOrdinary(agent: AgentDefinition, valid: () => boolean
     }
     if (after?.manager !== "codex_npm" || !npmDigests || fresh.codexAppServer?.status !== "supported") return "unverified";
     const binary = codexBinary(rt.home, join(after.root, "node_modules", after.alias));
-    return await fileSha(after.target) === npmDigests[0] && await fileSha(binary) === npmDigests[1] ? "verified" : "unverified";
+    if (await fileSha(after.target) !== npmDigests[0] || await fileSha(binary) !== npmDigests[1]) return "unverified";
+    // Only retire the directory we moved in this operation, after verified rediscovery.
+    // Never sweep by name. Retain interrupted or unverified backups for recovery.
+    if (backup) try {
+      directories(rt.home, backup.path);
+      const stat = lstatSync(backup.path);
+      if (stat.dev === backup.dev && stat.ino === backup.ino) await rm(backup.path, { recursive: true });
+    } catch { /* A retained backup does not invalidate a verified activation. */ }
+    return "verified";
   } catch {
     return switched ? "unverified" : "failed";
   } finally {

@@ -3591,11 +3591,6 @@ function handleCommand(msg: ControlPlaneToRunner): void {
     }
     case "update_harness": {
       if (!runnerSupportsProtocol(controlPlaneProtocolVersion, "harnessUpdates") || msg.runnerId !== config.runnerId) break;
-      if (!runnerSupportsProtocol(controlPlaneProtocolVersion, "verifiedHarnessReleases") &&
-          metadata.agents.some(agent => agent.update?.releaseManager && agent.update.offerId === msg.offerId)) {
-        sendUp({ type: "harness_update_result", requestId: msg.requestId, outcome: "stale" });
-        break;
-      }
       const connection = ws;
       void harnessUpdater.apply(msg, () => metadata.agents,
         () => registered && ws === connection && ws?.readyState === WebSocket.OPEN &&
@@ -3604,7 +3599,8 @@ function handleCommand(msg: ControlPlaneToRunner): void {
         async () => {
           await runDiscovery(false, false);
           return discoveryCoordinator.idle;
-        }).then(outcome => sendUp({ type: "harness_update_result", requestId: msg.requestId, outcome }));
+        }, runnerSupportsProtocol(controlPlaneProtocolVersion, "verifiedHarnessReleases"))
+        .then(outcome => sendUp({ type: "harness_update_result", requestId: msg.requestId, outcome }));
       break;
     }
     case "rediscover":
@@ -3636,7 +3632,8 @@ function handleCommand(msg: ControlPlaneToRunner): void {
           }
           const connection = ws;
           antigravitySetup.startInstall({
-            offerId: runnerSupportsProtocol(controlPlaneProtocolVersion, "verifiedHarnessReleases") ? msg.offerId : undefined,
+            legacyControlPlane: !runnerSupportsProtocol(controlPlaneProtocolVersion, "verifiedHarnessReleases"),
+            offerId: msg.offerId,
             idle: () => registered && ws === connection && ws?.readyState === WebSocket.OPEN &&
               !harnessUpdater.running && sessions.liveSessionIds().length === 0,
           });
@@ -5139,7 +5136,11 @@ void antigravitySetup.check("if_managed");
 // Claude Code can update itself while the runner remains connected. A bounded periodic pass
 // notices the new version and refreshes its flags/auth/slash commands; model discovery is already
 // keyed by version, so a changed binary automatically bypasses the prior version's cache entry.
-discoveryTimer = setInterval(() => void runDiscovery(false, false), DISCOVERY_REFRESH_MS);
+// Activation does its own rediscovery. A periodic pass mid-download would replace
+// the selected snapshot and spuriously invalidate an otherwise unchanged offer.
+discoveryTimer = setInterval(() => {
+  if (!harnessUpdater.running) void runDiscovery(false, false);
+}, DISCOVERY_REFRESH_MS);
 discoveryTimer.unref?.();
 // Registration waits for deterministic runner-owned target checks. Missing adapters/images/checks
 // stay visible as unavailable; only an unexpected registry failure aborts startup.

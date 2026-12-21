@@ -74,14 +74,16 @@ Claude and npm activation requires a non-root runner user on native Linux or mac
 arm64, owner-controlled files and directories, matching stable versions and a supported
 platform build. The runner checks fixed HTTPS origins without forwarding registry credentials.
 Use the Machine pin for installations governed by external version policy. Finish sessions
-first, including independent processes outside Wollipog that the runner cannot see. The
+first, including independent processes outside Wollipog that the runner cannot see. The first
+managed Antigravity install also requires an idle Machine and enabled release checks because
+it can take precedence over an existing PATH copy. The
 runner checks its live sessions again before activation. Pinning and disabling release checks
 also prevent activation. Older peers must upgrade before they can confirm an ordinary update.
 
 A published version does not establish compatibility. Wait for rediscovery to verify the
 exact installation and its integration. After a timeout, disconnection or verification
 failure, check the installed version again before retrying. For npm, the old package directory
-is retained beside the new one as `.codex-backup-<id>`. A failed second rename attempts
+is kept beside the new one as `.codex-backup-<id>` until verification succeeds. A failed second rename attempts
 to restore it immediately. A process interruption between the two renames may require manual
 recovery. With sessions stopped, inspect the backup's package and version and restore the
 matching directory to the missing `@openai/codex` location or repair that prefix with npm.

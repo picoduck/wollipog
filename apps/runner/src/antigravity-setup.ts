@@ -770,7 +770,7 @@ export class AntigravitySetupSupervisor {
   /** Install Google's latest release as the managed copy, or update it. Requires a supported
    * platform with a Google release and no running check, sign-in or install. The install runs in
    * the background; its progress and outcome are published as the setup's `managedInstall`. */
-  startInstall(request?: { offerId?: string; idle: () => boolean }): AntigravitySetupView {
+  startInstall(request?: { offerId?: string; idle: () => boolean; legacyControlPlane?: boolean }): AntigravitySetupView {
     if (this.stopped) throw new Error("The runner is shutting down.");
     if (!antigravitySetupPlatformSupported(this.platform)) throw new Error("Setup from Connections supports Linux and macOS machines only.");
     const platformKey = this.releasePlatform();
@@ -787,6 +787,7 @@ export class AntigravitySetupSupervisor {
     }
     const current = this.readManaged();
     if (request) {
+      if (current && request.legacyControlPlane) throw new Error("Update the control plane before updating managed Google Antigravity.");
       if (current ? !request.offerId || !this.matchesOffer(request.offerId) : request.offerId !== undefined) {
         throw new Error("The Antigravity release or installation changed. Check again before updating.");
       }

@@ -311,6 +311,24 @@ test("a working managed copy is preferred; the PATH copy is the fallback and kee
   assert.equal(looping.setup.current().managedInstall?.pathExecutable, undefined);
 });
 
+test("a first managed install can change the selected launch and also needs an idle Machine and release access", async () => {
+  const server = new FakeReleaseServer();
+  const env: NodeJS.ProcessEnv = {};
+  const { setup } = supervisor(server, { inheritedEnv: env });
+  server.publish({ platform: PLATFORM, version: "1.5.14", archive: release("1.5.14") });
+  assert.throws(() => setup.startInstall({ idle: () => false }), /live sessions/);
+  env.WOLLIPOG_HARNESS_UPDATE_CHECKS = "off";
+  assert.throws(() => setup.startInstall({ idle: () => true }), /policy/);
+  delete env.WOLLIPOG_HARNESS_UPDATE_CHECKS;
+  assert.equal(server.requests.length, 0);
+  let idle = true;
+  setup.startInstall({ idle: () => idle });
+  idle = false;
+  const failed = await until(setup, settled);
+  assert.equal(failed.managedInstall?.operation?.status, "failed");
+  assert.equal(failed.managedInstall?.active, undefined);
+});
+
 test("periodic release checks bind updates to the idle Machine, generation and exact Google manifest", async () => {
   const server = new FakeReleaseServer();
   let now = Date.now();
@@ -331,6 +349,7 @@ test("periodic release checks bind updates to the idle Machine, generation and e
   assert.ok(validAntigravitySetupView(setup.current()));
   assert.equal(antigravitySetupForControlPlane(setup.current(), true, false).managedInstall?.latest?.offerId, undefined);
   assert.throws(() => setup.startInstall({ idle: () => true }), /changed/);
+  assert.throws(() => setup.startInstall({ idle: () => true, legacyControlPlane: true }), /Update the control plane/);
   assert.throws(() => setup.startInstall({ offerId, idle: () => false }), /live sessions/);
   env.WOLLIPOG_HARNESS_UPDATE_PINNED = "agy";
   assert.throws(() => setup.startInstall({ offerId, idle: () => true }), /policy/);
