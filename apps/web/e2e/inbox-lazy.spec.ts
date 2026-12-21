@@ -324,6 +324,28 @@ test("desktop row selection survives a delayed preview and opens the full compos
 test("phone inbox defers secondary views and shows loading while Settings arrives @production", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await installInboxFixture(page);
+  // Hold idle work until startup is checked, then force the preload-before-assertion
+  // interleaving from #5394 instead of racing Chromium's idle scheduling.
+  await page.addInitScript(() => {
+    let nextHandle = 0;
+    const callbacks = new Map<number, IdleRequestCallback>();
+    window.requestIdleCallback = (callback) => {
+      callbacks.set(++nextHandle, callback);
+      return nextHandle;
+    };
+    window.cancelIdleCallback = (handle) => { callbacks.delete(handle); };
+    Object.assign(window, {
+      inboxIdleWork: {
+        pending: () => callbacks.size,
+        flush: () => {
+          for (const [handle, callback] of [...callbacks]) {
+            if (!callbacks.delete(handle)) continue;
+            callback({ didTimeout: false, timeRemaining: () => 50 });
+          }
+        },
+      },
+    });
+  });
   const scripts: string[] = [];
   page.on("request", (request) => { if (request.resourceType() === "script") scripts.push(request.url()); });
   let release!: () => void;
@@ -331,7 +353,20 @@ test("phone inbox defers secondary views and shows loading while Settings arrive
   await page.route("**/assets/SettingsView-*.js", async (route) => { await pending; await route.continue(); });
   await page.goto("/index.html");
   await expect(page.getByText("Synthetic Session 1", { exact: true })).toBeVisible();
-  expect(scripts.some((url) => /(?:SessionDetail|ShellDock|SettingsView|RunnersView|NewSessionDialog|qrcode)-/.test(url))).toBe(false);
+  expect(scripts.filter((url) => /(?:SessionDetail|ShellDock|SettingsView|RunnersView|NewSessionDialog|qrcode)-/.test(url))).toEqual([]);
+  await expect.poll(() => page.evaluate(() =>
+    (window as Window & { inboxIdleWork: { pending(): number } }).inboxIdleWork.pending(),
+  )).toBeGreaterThan(0);
+  const detailLoaded = page.waitForResponse((response) => /\/assets\/SessionDetail-.*\.js$/.test(response.url()));
+  await page.evaluate(() =>
+    (window as Window & { inboxIdleWork: { flush(): void } }).inboxIdleWork.flush(),
+  );
+  const detailResponse = await detailLoaded;
+  expect(detailResponse.ok()).toBe(true);
+  expect(await detailResponse.finished()).toBeNull();
+  // SessionDetail is intentionally warmed in idle time (#5222); the other secondary
+  // surfaces must still wait for navigation. Keep URLs in failures to identify regressions.
+  expect(scripts.filter((url) => /(?:ShellDock|SettingsView|RunnersView|NewSessionDialog|qrcode)-/.test(url))).toEqual([]);
   await page.keyboard.press("Shift+Comma");
   await expect(page.getByRole("heading", { name: "Settings", exact: true })).toBeVisible();
   await expect(page.getByRole("status").filter({ hasText: "Loading…" })).toBeVisible();
