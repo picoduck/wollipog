@@ -266,6 +266,11 @@ export const WOLLIPOG_AUTOMATION_TRIGGER_HEADERS = {
   signature: "x-wollipog-signature",
 } as const;
 
+export {
+  SERVER_NAME_CONTROL_ERROR, SERVER_NAME_MAX_LENGTH, hasServerNameControlCharacters, normalizeServerName, serverNameError,
+  type ServerNameView, type UpdateServerNameRequest,
+} from "./server-name.js";
+
 /** Capability identifiers returned by control planes that support saved remote-instance clients. */
 export type { RemoteAccessSetup, RemoteAccessView } from "./remote-access.js";
 

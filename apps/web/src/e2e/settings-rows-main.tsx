@@ -362,6 +362,19 @@ const harnessDefaultsTransport: ApiTransport = {
     // This row-geometry harness represents a server without guided setup; the dedicated
     // remote-access suite exercises the new group against a real control plane.
     if (path === "/api/remote-access") return new Response(null, { status: 404 });
+    // Network › Installed App (#5404). Absent by default, as on a server that predates it, so every
+    // other Network capture keeps its groups; `serverName=admin|viewer` shows it for that person.
+    if (path === "/api/server-name") {
+      const role = new URLSearchParams(window.location.search).get("serverName");
+      if (role !== "admin" && role !== "viewer") return new Response(null, { status: 404 });
+      const key = "fixture-server-name";
+      if (init?.method === "PUT") {
+        const { serverName } = JSON.parse(String(init.body)) as { serverName: string | null };
+        sessionStorage.setItem(key, JSON.stringify(serverName));
+      }
+      const stored = sessionStorage.getItem(key);
+      return Response.json({ serverName: stored === null ? "Studio" : JSON.parse(stored), canConfigure: role === "admin" });
+    }
     if (path === "/api/artifact-upload-settings") {
       if (init?.method === "PUT") {
         if (new URLSearchParams(window.location.search).get("artifact") === "save-fails") throw new TypeError("Failed to fetch");

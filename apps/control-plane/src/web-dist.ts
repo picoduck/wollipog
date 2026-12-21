@@ -179,6 +179,19 @@ export function injectSameOriginMarker(html: string): string {
   return i === -1 ? tag + html : html.slice(0, i) + tag + html.slice(i);
 }
 
+/**
+ * Link the manifest from a shell whose build stripped it (#5404). The desktop build removes the
+ * link for its Tauri webview (§23.6), yet its control plane serves that same build to phones, which
+ * need the manifest to install the app under the Server Name. Only the HTTP shell passes through
+ * here, so the webview keeps the stripped file. A shell that already links a manifest is unchanged.
+ */
+export function injectManifestLink(html: string): string {
+  if (/<link\b[^>]*\brel=["']?manifest\b/i.test(html)) return html;
+  const tag = `<link rel="manifest" href="/manifest.webmanifest" />`;
+  const i = html.indexOf("</head>");
+  return i === -1 ? html : html.slice(0, i) + tag + html.slice(i);
+}
+
 /** Security headers for the browser app shell, including hashes for its intentional inline scripts. */
 export function appShellSecurityHeaders(html: string): Record<string, string> {
   const hashes = [...html.matchAll(/<script(?:\s[^>]*)?>([\s\S]*?)<\/script>/gi)]
@@ -198,7 +211,7 @@ export function readWebIndexHtml(
   read: (path: string, encoding: "utf8") => string = readFileSync,
 ): string | null {
   try {
-    return injectSameOriginMarker(read(join(webDist, "index.html"), "utf8"));
+    return injectManifestLink(injectSameOriginMarker(read(join(webDist, "index.html"), "utf8")));
   } catch {
     return lastGood;
   }
