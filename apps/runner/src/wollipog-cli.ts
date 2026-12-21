@@ -523,7 +523,12 @@ function command(args: string[]): { tool: string; input: Record<string, unknown>
       const slot = numeric(option(args, "--slot"));
       const nonce = numeric(option(args, "--nonce"));
       if (!slot || !nonce) return { error: "decision owner-operation requires --slot and --nonce" };
-      return { tool: "request_owner_operation", input: { slot, nonce, ...(flag(args, "--reconcile") ? { reconcile: true } : {}) } };
+      const plan = optionPresent(args, "--plan") ? jsonObjectOption(args, "--plan") : undefined;
+      if (plan && "error" in plan) return plan;
+      const delegate = option(args, "--delegate");
+      if (optionPresent(args, "--delegate") && (!plan || !delegate)) return { error: "--delegate needs a child ID and --plan" };
+      return { tool: "request_owner_operation", input: { slot, nonce, ...(plan ? { plan: plan.value } : {}),
+        ...(delegate ? { delegate } : {}), ...(flag(args, "--reconcile") ? { reconcile: true } : {}) } };
     }
     if (verb === "ask-owner") {
       const input: Record<string, unknown> = {};
@@ -1160,6 +1165,7 @@ export async function runWollipogCli(
     ? RUNNER_CAPABILITY_MIN_PROTOCOL.workflowDecisionWithdrawal
     : parsed.tool === "execute_workflow_decision"
     ? RUNNER_CAPABILITY_MIN_PROTOCOL.forgeDecisionActions
+    : parsed.tool === "request_owner_operation" && parsed.input.plan ? RUNNER_CAPABILITY_MIN_PROTOCOL.runnerAdministration
     : parsed.tool === "request_owner_operation" ? RUNNER_CAPABILITY_MIN_PROTOCOL.ownerOperations
     : parsed.tool === "request_owner_decision" && env.WOLLIPOG_PERMISSION_PRESET !== "orchestrator"
     ? RUNNER_CAPABILITY_MIN_PROTOCOL.standaloneOwnerDecisions

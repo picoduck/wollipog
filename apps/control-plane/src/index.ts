@@ -1695,6 +1695,7 @@ app.register(async (instance) => {
           app.log.warn(`runner ${runnerId} sent an unsolicited workflow action admission receipt`);
         }
         break;
+      case "owner_administration_result":
       case "campaign_issue_scope_result":
       case "campaign_launch_inspection_result":
       case "gitlab_merge_preflight_result":
@@ -4417,6 +4418,9 @@ app.post("/api/sessions/:id/workflow-decisions/:occurrenceId/execute", async (re
 app.post("/api/sessions/:id/workflow-decisions/:occurrenceId/withdraw", async (req, reply) => {
   const { id, occurrenceId } = req.params as { id: string; occurrenceId: string };
   const principal = requestPrincipal(req);
+  if (principal?.kind === "human" && db.canAccessSession(principal, id)) {
+    return respond(reply, svc.revokeAdministration(id, occurrenceId, principal.userId));
+  }
   if (principal?.kind !== "agent" || principal.credentialSessionId !== id) {
     return reply.code(403).send({ error: "a matching session credential is required" });
   }
@@ -4471,6 +4475,7 @@ app.post("/api/sessions/:id/owner-decisions", async (req, reply) => {
   }
   if (!db.canAccessSession(principal, id)) return reply.code(404).send({ error: "session not found" });
   if (req.body && typeof req.body === "object" && "slot" in req.body) {
+    if ("plan" in req.body) return respond(reply, await svc.requestAdministration(id, req.body, sessionId => db.canAccessSession(principal, sessionId)));
     return respond(reply, svc.requestOwnerOperation(id, req.body, sessionId => db.canAccessSession(principal, sessionId)));
   }
   return respond(reply, await svc.createOwnerDecision(id, req.body as CreateOwnerDecisionRequest,

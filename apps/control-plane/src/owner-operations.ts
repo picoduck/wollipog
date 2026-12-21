@@ -1,6 +1,7 @@
 import childProcess from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { administrationCommand, administrationPlan, sshTarget, type AdministrationPlan } from "@wollipog/protocol";
 import type { OwnerDecisionSnapshot, OwnerOperation } from "@wollipog/protocol";
 
 type Entry = {
@@ -68,7 +69,58 @@ export function ownerOperationPlan(scope: { ownerId: string; repository: string;
   return { operation, target, execute: () => runPinned(entry, operation) };
 }
 
+export function administrationOperation(scope: { ownerId: string; repository: string; boundaryRevision: number; sessionId: string; runnerId: string },
+  slot: number, expiresAt: number, plan: AdministrationPlan, delegate?: string) {
+  let catalog: unknown;
+  try { catalog = JSON.parse(process.env.WOLLIPOG_OWNER_OPERATIONS ?? ""); } catch { return null; }
+  const entry = Array.isArray(catalog) ? catalog[slot - 1] : null;
+  if (entry?.kind !== "runner_ssh" || entry.ownerId !== scope.ownerId || entry.repository !== scope.repository ||
+      Object.keys(entry).some(k => !["kind", "ownerId", "repository", "target"].includes(k))) return null;
+  const t: unknown = entry.target;
+  if (!sshTarget(t) || t.runnerId !== scope.runnerId || !administrationPlan(plan) ||
+      (plan.mode === "script" && (t.access === "inspect" || plan.sudo !== (t.access === "sudo")))) return null;
+  const operation: OwnerOperation = {
+    slot, kind: "runner_ssh", host: t.host, account: t.account, hostPin: fingerprint(t.hostKey),
+    identity: fingerprint(t.identityKey), command: administrationCommand(t, plan), output: "diagnostics",
+    ownerId: scope.ownerId, boundaryRevision: scope.boundaryRevision, expiresAt,
+    administration: { sessionId: scope.sessionId, repository: scope.repository, target: t, plan, ...(delegate ? { delegate } : {}) },
+  };
+  // Scripts have account-wide effects. Serialize even different slots and logins on the same host.
+  return { operation, target: t.host + "/administration" };
+}
+
+function administrationCard(op: OwnerOperation): OwnerDecisionSnapshot {
+  const { sessionId, target, plan, delegate } = op.administration!;
+  const { jump } = target;
+  const block = (label: string, text: string) => label + "\n\n```\n" + text + "\n```";
+  const inspect = plan.mode === "inspect";
+  return {
+    category: "owner_decision", operation: op,
+    question: op.reconcile ? `Have you verified the final state of ${op.reconcile} on ${op.host}?`
+      : inspect ? `Allow up to ${plan.uses} SSH inspections on ${op.host}?`
+      : `Allow one persistent ${plan.sudo ? "root" : op.account} script on ${op.host}?`,
+    options: [{ optionId: "confirm", label: op.reconcile ? "Confirm Reconciliation" : inspect ? "Allow Inspection" : "Run Script" }],
+    material: [
+      ...(op.reconcile ? ["Verify the prior attempt stopped and inspect the host and logs independently. This only clears the hold."] : []),
+      `Orchestrator \`${sessionId}\` · Runner \`${target.runnerId}\``,
+      op.reconcile ? "No execution is authorized." : delegate ? `Child \`${delegate}\` may also execute this approval.` : "Only the Orchestrator can execute this approval.",
+      ...(jump ? [`Via \`${jump.account}@${jump.host}:${jump.port}\` · Host pin \`${fingerprint(jump.hostKey)}\``] : []),
+      `Target \`${op.account}@${op.host}:${target.port}\` · Host pin \`${op.hostPin}\``,
+      `Existing SSH identity \`${op.identity}\``,
+      "Only exit status and recognized diagnostic labels return. They are untrusted host claims.",
+      block("Command", op.command),
+      ...(inspect ? ["Read-only OS, CPU and service inspection. The host may log connections. No privilege change."]
+        : [`Runs once with all privileges of ${plan.sudo ? "root" : op.account}. May change files, services or access permanently. A failure may leave partial changes. Check every line, including any privilege changes. The descriptions below are agent-provided.`,
+          block("Script", plan.script), ...(plan.diff ? [block("Proposed Diff", plan.diff)] : []),
+          block("Expected Effects", plan.effects), block("Risks", plan.risks),
+          block("Verification", plan.verification), block("Rollback", plan.rollback)]),
+      `Expires ${new Date(op.expiresAt).toISOString()}.`,
+    ].join("\n\n"),
+  };
+}
+
 export function operationCard(op: OwnerOperation): OwnerDecisionSnapshot {
+  if (op.administration) return administrationCard(op);
   const read = op.kind === "ssh_preflight";
   const install = op.kind === "install_service";
   const label = op.reconcile ? "Confirm Reconciliation" : read ? "Run SSH Preflight" : install ? "Install Service" : "Apply Application Policy";

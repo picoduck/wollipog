@@ -1253,6 +1253,10 @@ export function createApiClient(transport: ApiTransport) {
       { method: "POST", body: JSON.stringify(request) }),
   /** Authenticated Human-only change to a Full Control campaign's follow-up approval limit (#2940);
    * `null` clears it. Compare-and-set on the campaign's policy revision. */
+  revokeAdministration: (id: string, occurrenceId: string) =>
+    req<void>(
+      `/api/sessions/${encodeURIComponent(id)}/workflow-decisions/${encodeURIComponent(occurrenceId)}/withdraw`,
+      { method: "POST", body: "{}" }),
   returnOwnerResource: (id: string, occurrenceId: string) =>
     req<import("@wollipog/protocol").WorkflowDecisionView>(
       `/api/sessions/${encodeURIComponent(id)}/workflow-decisions/${encodeURIComponent(occurrenceId)}/return-to-orchestrator`,

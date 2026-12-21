@@ -1,3 +1,4 @@
+import { useApi } from "../api-context.js";
 import { CampaignSection, CampaignSections, forgetCampaignSections, useCampaignEntries } from "./CampaignSections.js";
 import {
   useCallback,
@@ -373,6 +374,21 @@ function AvailableCampaignStatus({
                 />
               )}
 
+              {data.summary.campaign?.activeAdministration?.length ? (
+                <CampaignSection title="SSH Approvals" count={data.summary.campaign.activeAdministration.length}>
+                  <p className="section-note">Revoking approval stops future uses. An operation already dispatched may finish.</p>
+                  <ul className="campaign-detail-list">
+                    {data.summary.campaign.activeAdministration.map(item => (
+                      <li key={item.occurrenceId}>
+                        <p>{item.summary}</p>
+                        <p>Expires {formatRecordedTimestamp(item.expiresAt)?.label}</p>
+                        <RevokeAdministration sessionId={availability.campaignSessionId} occurrenceId={item.occurrenceId}
+                          onChanged={data.retry} />
+                      </li>
+                    ))}
+                  </ul>
+                </CampaignSection>
+              ) : null}
               {checksNeedAttention && checksSection}
               {data.summary.campaign?.status === "stuck" && data.summary.campaign.stuck && (
                 <CampaignStuck
@@ -474,6 +490,25 @@ function CampaignRecoveryAutomation({ campaign }: { campaign: CampaignStatusData
 
 /** Decisions the campaign's owner kept (#4064), which wait for that person while the campaign keeps
  * working: the Orchestrator's questions for them and the decisions it handed to them. */
+function RevokeAdministration({ sessionId, occurrenceId, onChanged }: {
+  sessionId: string; occurrenceId: string; onChanged: () => void;
+}) {
+  const api = useApi();
+  const [state, setState] = useState<"idle" | "saving" | "done" | "failed">("idle");
+  async function revoke() {
+    setState("saving");
+    try {
+      await api.revokeAdministration(sessionId, occurrenceId);
+      setState("done");
+      onChanged();
+    } catch { setState("failed"); }
+  }
+  return state === "done" ? <p role="status">Approval revoked.</p> : <>
+    <button type="button" className="btn sm" disabled={state === "saving"} onClick={() => void revoke()}>Revoke Approval</button>
+    {state === "failed" && <p role="alert">Could not revoke approval. Check your access and refresh Campaign Status.</p>}
+  </>;
+}
+
 function CampaignOwnerDecisions({ sessionId, ownerDecisions, now, findRequest, onOpenRequest, onOpenSessionRequest, onChanged }: {
   sessionId: string;
   ownerDecisions: NonNullable<NonNullable<CampaignStatusData["summary"]["campaign"]>["ownerDecisions"]>;

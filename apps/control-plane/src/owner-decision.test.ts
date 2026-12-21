@@ -199,7 +199,7 @@ function harness(options: { full?: boolean; runnerProtocol?: number; child?: boo
     ...(db.raw().prepare("SELECT payload_json FROM session_prompt_commands WHERE session_id=?").all(sessionId) as Array<{ payload_json: string }>)
       .map((row) => (JSON.parse(row.payload_json) as { text: string }).text),
   ];
-  return { db, svc, principal, owner, ask, merge, rootResolve, prompts, asking, toRunner };
+  return { db, hub, svc, principal, owner, ask, merge, rootResolve, prompts, asking, toRunner };
 }
 
 test("a Full Control root asks its owner a typed decision that only the owner can answer (#4064)", async () => {
@@ -601,4 +601,133 @@ test("an Owner Question filed before any child never fences campaign dispatch (#
     assert.ok(h.db.campaignMayContinueWhileHumanWaiting("root"), "Waiting for You remains informational for delivery");
     assert.equal(h.db.workflowDecisionByOccurrence(asked.data.occurrenceId)!.status, "pending");
   } finally { h.db.close(); }
+});
+
+function administrationHarness(t: import("node:test").TestContext, runnerProtocol = PROTOCOL_VERSION) {
+  const h = harness({ runnerProtocol });
+  const old = process.env.WOLLIPOG_OWNER_OPERATIONS;
+  t.after(() => {
+    h.db.close();
+    if (old === undefined) delete process.env.WOLLIPOG_OWNER_OPERATIONS;
+    else process.env.WOLLIPOG_OWNER_OPERATIONS = old;
+  });
+  const target: import("@wollipog/protocol").SshTarget = {
+    runnerId: "r", host: "target", port: 22, account: "worker", hostKey: fixtureKey(2), identityKey: fixtureKey(1),
+    access: "script", service: "monitor", jump: { host: "127.0.0.1", account: "worker", port: 2222, hostKey: fixtureKey(3) },
+  };
+  const configure = () => {
+    process.env.WOLLIPOG_OWNER_OPERATIONS = JSON.stringify([{ kind: "runner_ssh", ownerId: h.owner.id, repository: "team/repo", target }]);
+  };
+  configure();
+  const request = (nonce: number, plan: unknown, extra: Record<string, unknown> = {}) =>
+    h.svc.requestAdministration("root", { slot: 1, nonce, plan, ...extra }, () => true);
+  const approve = async (nonce: number, plan: unknown, extra: Record<string, unknown> = {}) => {
+    const d = await request(nonce, plan, extra);
+    assert.ok(d.data, d.error);
+    const approved = h.svc.approve("root", d.data.occurrenceId, "confirm", h.owner);
+    assert.ok(approved.ok, approved.error);
+    return d.data;
+  };
+  const execute = (d: WorkflowDecisionView, actor = "root") =>
+    h.svc.executeWorkflowDecision(actor, d.occurrenceId, { resourceDigest: d.resourceDigest }, id => id === actor);
+  return { ...h, target, configure, request, approve, execute };
+}
+
+const inspection = { mode: "inspect", uses: 2 };
+const scriptPlan = { mode: "script", script: "echo verified", sudo: false, effects: "Check service health.",
+  risks: "The service may be down.", verification: "Check response.", rollback: "Stop the service." };
+
+test("runner administration screens scripts, binds authority, limits reads and drops unrecognized results", async t => {
+  const h = administrationHarness(t);
+  let calls = 0;
+  h.hub.requestFromRunner = async (runner, requestId, msg) => {
+    assert.equal(runner, "r");
+    assert.equal(msg.type, "owner_administration");
+    calls++;
+    return { type: "owner_administration_result", requestId, sessionId: "root",
+      report: { exitStatus: 0, stdout: ["os=ubuntu", "sk-abcdefghijklmnop", "active"], stderr: ["password=secret"] } };
+  };
+  for (const invalid of [{ ...inspection, uses: 11 }, { ...inspection, script: "true" },
+    { ...scriptPlan, script: "cat ~/.ssh/id_ed25519" }, { ...scriptPlan, sudo: true }, { ...scriptPlan, script: "```" }]) {
+    assert.equal((await h.request(1, invalid)).ok, false);
+  }
+  h.asking.add("supply access");
+  assert.equal((await h.request(2, { ...scriptPlan, risks: "supply access" })).status, 403);
+  const read = await h.approve(3, inspection, { delegate: "child" });
+  assert.equal((await h.request(3, scriptPlan)).status, 409);
+  assert.equal((await h.execute(read, "other")).ok, false);
+  const first = await h.execute(read, "child");
+  assert.equal(first.data?.status, "approved", first.error);
+  assert.equal(h.db.activeAdministration("root")[0]?.occurrenceId, read.occurrenceId);
+  assert.deepEqual(first.data?.ownerOperationResult?.report, { exitStatus: 0, stdout: ["os=ubuntu", "active"], stderr: [] });
+  const last = await h.execute(read);
+  assert.equal(last.data?.status, "consumed", last.error);
+  assert.deepEqual(h.db.activeAdministration("root"), []);
+  assert.equal(last.data?.ownerOperationResult?.inspections?.length, 2);
+  assert.equal((await h.execute(read)).ok, false);
+  const revoke = await h.approve(4, inspection);
+  assert.equal(h.svc.revokeAdministration("root", revoke.occurrenceId, "other").ok, false);
+  assert.ok(h.svc.revokeAdministration("root", revoke.occurrenceId, h.owner.id).ok);
+  assert.equal((await h.execute(revoke)).ok, false);
+  const script = await h.approve(5, scriptPlan);
+  assert.ok(script.resourceSnapshot.category === "owner_decision" && script.resourceSnapshot.material?.includes(scriptPlan.script));
+  assert.equal((await h.execute(script, "child")).ok, false);
+  h.target.jump!.port++;
+  h.configure();
+  assert.equal((await h.execute(script)).ok, false);
+  h.target.jump!.port--;
+  h.configure();
+  assert.equal(calls, 2);
+  h.hub.requestFromRunner = async () => { throw new Error("lost connection"); };
+  assert.equal((await h.execute(script)).data?.ownerOperationResult?.outcome, "uncertain");
+  assert.equal((await h.request(6, inspection)).status, 409);
+  const later = Date.now() + 61_000;
+  t.mock.method(Date, "now", () => later);
+  const recovery = await h.approve(7, { mode: "inspect", uses: 1 }, { reconcile: true });
+  assert.equal((await h.execute(recovery)).data?.ownerOperationResult?.outcome, "reconciled");
+});
+
+test("older peers cannot create runner SSH approvals", async t => {
+  const h = administrationHarness(t, 443);
+  assert.match((await h.request(1, inspection)).error!, /runner SSH administration/i);
+});
+
+test("disposable SSH campaign installs, breaks, repairs and removes a service via a controller",
+  { skip: !process.env.SSH_TEST_DIR }, async t => {
+  const h = administrationHarness(t);
+  const { runAdministration } = await import("../../runner/src/remote-administration.js");
+  const key = (name: string) => readFileSync(process.env.SSH_TEST_DIR + "/" + name + ".pub", "utf8").split(" ")[1]!;
+  Object.assign(h.target, { identityKey: key("identity"), hostKey: key("target") });
+  Object.assign(h.target.jump!, { port: Number(process.env.SSH_TEST_PORT), hostKey: key("jump") });
+  h.configure();
+  h.hub.requestFromRunner = async (runner, _, msg) => {
+    assert.equal(msg.type, "owner_administration");
+    return runAdministration(msg, runner, JSON.stringify({ ownerId: h.owner.id, repository: "team/repo",
+      identityKey: key("identity"), socket: process.env.SSH_AUTH_SOCK }));
+  };
+  const read = await h.approve(1, { ...inspection, uses: 1 }, { delegate: "child" });
+  assert.ok((await h.execute(read, "child")).data?.ownerOperationResult?.report?.stdout.includes("os=ubuntu"));
+  let nonce = 1;
+  async function run(script: string, actor = "child") {
+    const d = await h.approve(++nonce, { ...scriptPlan, script, effects: "Manage a disposable HTTP service." },
+      actor === "child" ? { delegate: actor } : {});
+    const result = await h.execute(d, actor);
+    assert.ok(result.data?.ownerOperationResult?.report, result.error ?? JSON.stringify(result.data?.ownerOperationResult));
+    return result.data.ownerOperationResult.report;
+  }
+  const install = await run([
+    "mkdir monitor", "echo healthy > monitor/index.html",
+    "nohup python3 -m http.server 8080 --bind 127.0.0.1 --directory monitor </dev/null >server.log 2>&1 &",
+    "echo $! > monitor.pid", "echo installed", "echo synthetic_secret=do-not-retain >&2",
+  ].join("\n"));
+  assert.deepEqual(install, { exitStatus: 0, stdout: ["installed"], stderr: [] });
+  const verify = "python3 -c 'import urllib.request as u; assert u.urlopen(\"http://127.0.0.1:8080\").read().strip()==b\"healthy\"' || { echo invalid >&2; exit 2; }; echo verified";
+  assert.deepEqual(await run("echo broken > monitor/index.html\n" + verify), { exitStatus: 2, stdout: [], stderr: ["invalid"] });
+  assert.deepEqual((await run("echo healthy > monitor/index.html\n" + verify)).stdout, ["verified"]);
+  assert.deepEqual((await run(verify, "root")).stdout, ["verified"]);
+  assert.deepEqual((await run('kill "$(cat monitor.pid)"\nrm monitor/index.html monitor.pid server.log\nrmdir monitor\necho rolled-back')).stdout, ["rolled-back"]);
+  h.target.hostKey = fixtureKey(5);
+  h.configure();
+  const mismatch = await h.approve(++nonce, inspection);
+  assert.equal((await h.execute(mismatch)).data?.ownerOperationResult?.outcome, "uncertain");
 });
