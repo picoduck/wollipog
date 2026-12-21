@@ -205,29 +205,40 @@ test("Escape during a pending save keeps the text, and Retry after a failure sen
 });
 
 test("a failed save's Retry goes once the admin keeps, edits or restores the name, so it can't undo them", async () => {
+  // Each failure here is a lost answer: the server stored the name, then the response never arrived.
   let fail = true;
+  let stored: string | null = "Studio";
   const saves: Array<string | null> = [];
   const { container, unmount } = await mount(
-    async () => ({ serverName: "Studio", canConfigure: true }),
+    async () => ({ serverName: stored, canConfigure: true }),
     async ({ serverName }) => {
       saves.push(serverName);
-      if (fail) throw new ApiError("database is locked", 500);
+      stored = serverName;
+      if (fail) throw new ApiError("Bad Gateway", 502);
       return { serverName, canConfigure: true };
     },
   );
   try {
-    // Clearing fails; the admin types the old name back and presses Enter to keep it.
+    // Clearing seems to fail; the admin types the old name back and presses Enter to keep it.
     await type(container, "");
     await press(container, "Enter");
     assert.deepEqual(saves, [null]);
     assert.ok(retryButton(container), "the failed clear offers Retry");
     await type(container, "Studio");
+    assert.equal(retryButton(container), undefined, "typing the name back retires the failed clear");
     await press(container, "Enter");
-    assert.equal(retryButton(container), undefined, "keeping the saved name retires the failed clear");
+    assert.deepEqual(saves, [null, "Studio"], "the failure left the stored name unknown, so keeping it is sent");
     fail = false;
-    assert.deepEqual(saves, [null], "and nothing is sent");
+    await act(async () => retryButton(container)!.click());
+    await settle();
+    assert.deepEqual(saves, [null, "Studio", "Studio"], "Retry now sends the name the admin kept, never the clear");
+    assert.equal(stored, "Studio");
+    assert.ok(container.querySelector(".setting-row-saved"));
+    await press(container, "Enter");
+    assert.equal(saves.length, 3, "once confirmed, an unchanged name is not sent again");
 
-    // Escape after a failure restores the saved name, and Retry goes with the discarded text.
+    // Escape after a failure restores the saved name, and Retry goes with the discarded text. The
+    // name the field shows is unconfirmed, so leaving the field sends it.
     fail = true;
     await type(container, "Garage");
     await press(container, "Enter");
@@ -235,8 +246,13 @@ test("a failed save's Retry goes once the admin keeps, edits or restores the nam
     await press(container, "Escape");
     assert.equal(field(container).value, "Studio");
     assert.equal(retryButton(container), undefined);
+    fail = false;
+    await act(async () => { field(container).blur(); });
+    await settle();
+    assert.equal(stored, "Studio", "the server holds what Settings shows");
 
     // Editing after a failure retires it too; the edit is what saves next.
+    fail = true;
     await type(container, "Garage");
     await press(container, "Enter");
     assert.ok(retryButton(container));
@@ -244,7 +260,8 @@ test("a failed save's Retry goes once the admin keeps, edits or restores the nam
     assert.equal(retryButton(container), undefined);
     fail = false;
     await press(container, "Enter");
-    assert.deepEqual(saves, [null, "Garage", "Garage", "Attic"]);
+    assert.deepEqual(saves, [null, "Studio", "Studio", "Garage", "Studio", "Garage", "Attic"]);
+    assert.equal(stored, "Attic");
     assert.equal(field(container).value, "Attic");
   } finally { await unmount(); }
 });

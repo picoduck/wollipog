@@ -44,12 +44,16 @@ function ServerNameEditor() {
   const [failure, setFailure] = useState<{ action: "load" | "save"; message: string; detail?: string; text?: string } | null>(null);
   const [saved, setSaved] = useState(false);
   const [retry, setRetry] = useState(0);
+  // A save that failed without the server's answer may still have been stored, so `view` no longer
+  // proves what the server holds: until a save or read confirms it, every save is sent.
+  const unconfirmed = useRef(false);
 
   useEffect(() => {
     const started = ++generation.current;
     setView(null); setLoading(true); setFailure(null); setFieldError(null); setSaved(false); setSaving(false);
     void api.serverName().then((next) => {
       if (generation.current !== started || currentApi.current !== api) return;
+      unconfirmed.current = false;
       setView(next);
       setDraft(next.serverName ?? "");
     }).catch((cause: unknown) => {
@@ -83,20 +87,24 @@ function ServerNameEditor() {
     const invalid = text === "" ? null : serverNameError(text);
     if (invalid) { setFieldError(invalid); return; }
     const serverName = text === "" ? null : normalizeServerName(text);
-    if (serverName === view.serverName) { setDraft(serverName ?? ""); setFieldError(null); dropSaveFailure(); return; }
+    if (serverName === view.serverName && !unconfirmed.current) {
+      setDraft(serverName ?? ""); setFieldError(null); dropSaveFailure(); return;
+    }
     const started = ++generation.current;
     setSaving(true); setSaved(false); setFailure(null); setFieldError(null);
     try {
       const next = await api.setServerName({ serverName });
       if (generation.current !== started || currentApi.current !== api) return;
+      unconfirmed.current = false;
       setView(next);
       setDraft(next.serverName ?? "");
       setSaved(true);
     } catch (cause) {
       if (generation.current !== started || currentApi.current !== api) return;
-      // The server's own sentence for a name it refused belongs under the field.
-      if (cause instanceof ApiError && cause.status === 400 && cause.message.trim()) setFieldError(cause.message.trim());
-      else setFailure({
+      // The server's own sentence for a name it refused belongs under the field; it stored nothing.
+      if (cause instanceof ApiError && cause.status === 400 && cause.message.trim()) { setFieldError(cause.message.trim()); return; }
+      unconfirmed.current = true;
+      setFailure({
         action: "save",
         text,
         message: cause instanceof ApiError ? "The Server Name wasn't saved. Try again." : SERVER_NAME_UNREACHABLE,
