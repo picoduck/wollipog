@@ -102,10 +102,17 @@ esac
   process.env.HOME = home;
   process.env.WOLLIPOG_TEST_PROVIDER_BIN = bin;
   let downloads = 0;
+  const realNow = Date.now;
+  let elapsed = 0;
+  t.mock.method(Date, "now", () => realNow() + elapsed);
   t.mock.method(globalThis, "fetch", async (url: string) => {
     assert.ok(url.startsWith("https://downloads.claude.ai/claude-code-releases/"));
     if (url.endsWith("/stable")) return response(to);
-    if (url.endsWith("/claude")) { downloads++; return response(script(to)); }
+    if (url.endsWith("/claude")) {
+      downloads++;
+      elapsed += downloads === 1 ? 331_000 : 230_000;
+      return response(script(to));
+    }
     const version = url.includes(from) ? from : to;
     return response({ version, platforms: { [claudePlatform]: { binary: "claude", checksum: sha(script(version)) } } });
   });
@@ -124,11 +131,17 @@ esac
   const run = (supported: boolean) => updater.apply(msg, () => agents, () => true,
     async () => { agents = await discover(); return true; }, supported);
   assert.equal(await run(false), "stale");
+  elapsed = 601_000;
+  assert.equal(await run(true), "stale", "reject an old offer before downloading");
   assert.equal(downloads, 0);
+  elapsed = 0;
+  assert.equal(await run(true), "stale", "a fresh offer cannot authorize an unbounded transfer");
+  assert.equal(readFileSync(path, "utf8"), script(from));
+  elapsed = 400_000;
   const first = run(true);
   assert.equal(await run(true), "busy");
   assert.equal(await first, "verified");
-  assert.equal(downloads, 1);
+  assert.equal(downloads, 2, "a fresh offer can cross its original freshness window while downloading");
   assert.equal(agents.find(a => a.command === path)?.version, to);
   assert.equal(await run(true), "stale");
 });

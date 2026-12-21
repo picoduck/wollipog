@@ -93,13 +93,17 @@ export class HarnessUpdater {
     this.busy = true;
     let activated = false;
     try {
+      // Ordinary updates re-resolve the exact release at dispatch. Admit only fresh
+      // offers, then bound the transfer separately, leaving time for rediscovery.
+      const startedAt = Date.now();
       const selected = () => {
         const agent = agents().find(a => a.id === msg.agentId && a.installation?.id === msg.installationId);
         if (!agent?.installation?.targetIdentity || agent.source !== "discovered" || agent.context?.kind !== "native" ||
             agent.bin !== basename(agent.installation.path) ||
             !agent.update?.offerId || agent.update.offerId !== msg.offerId ||
             agent.update.status !== "update_available" || agent.update.managedExternally ||
-            Date.now() - agent.update.checkedAt > 600_000 || process.env.WOLLIPOG_HARNESS_UPDATE_CHECKS === "off" ||
+            (agent.update.releaseManager ? startedAt : Date.now()) - agent.update.checkedAt > 600_000 ||
+            process.env.WOLLIPOG_HARNESS_UPDATE_CHECKS === "off" ||
             process.env.WOLLIPOG_HARNESS_UPDATE_PINNED?.split(",").some(x => x.trim() === agent.bin) ||
             !launchTargetStillMatches(agent, agent.context, agent.installation.targetIdentity)) return;
         return agent;
@@ -107,7 +111,8 @@ export class HarnessUpdater {
       const candidate = selected();
       if (candidate?.update?.releaseManager) {
         if (!supportsOrdinary) return "stale";
-        return await applyOrdinary(candidate, () => idle() && selected() === candidate, rediscover, agents);
+        return await applyOrdinary(candidate,
+          () => Date.now() - startedAt < 330_000 && idle() && selected() === candidate, rediscover, agents);
       }
       const resolve = () => {
         const agent = selected();
