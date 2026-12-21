@@ -20,7 +20,9 @@ Headless installations can select this candidate with `wollipog service upgrade 
 
 Stop writers and back up the control-plane database, separately stored artifacts, and runner configuration and data. Keep the previous binaries and dashboard bundle. Upgrade the control plane and dashboard first, then the standalone and remote runners.
 
-RC4 includes [protocol v442](https://github.com/picoduck/wollipog/blob/v0.40.0-rc.4/packages/protocol/src/protocol-version.ts). Managed owner operations require v440 or later on both the control plane and root runner. The GitHub publisher checks use v441 and cleanup retry reporting uses v442.
+RC4 includes [protocol v442](https://github.com/picoduck/wollipog/blob/v0.40.0-rc.4/packages/protocol/src/protocol-version.ts) for cleanup retry reporting. Managed owner operations require v440 or later on both the control plane and root runner.
+
+**Full Control GitHub issue publication requires a target runner on v441 or later.** If you upgrade the control plane first, requests targeting older runners stop before approval. Upgrade the target runner and submit the request again.
 
 If archived-history retention is enabled, capable runners trim full logs after control-plane pruning, including for previously pruned sessions. Back up runner data or disable the policy before upgrading if you need the full logs. **Reprocess** cannot restore trimmed logs. Older runners refuse manifest format 2. See [Archived-History Retention](https://github.com/picoduck/wollipog/blob/v0.40.0-rc.4/docs/archived-history-retention.md#runner-logs-and-upgrades).
 
