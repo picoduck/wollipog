@@ -39,6 +39,8 @@ import {
   CAMPAIGN_WORK_ITEM_PRIMARY_STATES,
   campaignIssueLimitsRequirement,
   campaignIssueScopeChangesRequirement,
+  ONE_ACTION_APPROVE_LABEL,
+  oneActionApprovalOption,
   pendingRequests,
   PROJECT_LOCATION_INSPECTION_FAILURES,
   PROTOCOL_VERSION,
@@ -788,6 +790,14 @@ const ownerSnapshot = params.get("closureRecovery") === "owner" ? {
   material: 'Source: ~/.claude/CLAUDE.md\n\nExact rule: "Ask before merging a pull request."\n\nCategories: PR Merge\n\nConfirm only your own general user-level instruction. Repository rules, installed skills and Human Required rules remain unchanged. This applies only to this campaign and boundary revision 3.',
   ruleDelegation: { rule: { source: "~/.claude/CLAUDE.md", quote: "Ask before merging a pull request." }, categories: ["pr_merge" as const], boundaryRevision: 3 },
   options: [{ optionId: "delegate", label: "Delegate for This Campaign", description: undefined }, { optionId: "keep", label: "Keep My Approval", description: undefined }],
+} : params.has("ownerApproval") ? {
+  // An Owner Approval of one long action (#5377): approved or declined, never chosen.
+  category: "owner_decision" as const,
+  question: "May the campaign roll out the heartbeat change?",
+  material: "The change is merged as picoduck/wollipog#5335 and passed the merge group.",
+  options: [{ optionId: "rollout",
+    label: "Roll the heartbeat change out to every runner now, restarting each one in turn while its sessions are idle so no turn is interrupted",
+    description: "Each runner restarts once. Sessions that are mid-turn wait for their next idle moment." }],
 } : { category: "owner_decision" as const, ...(params.has("ownerQuestion") ? { kind: "question" as const } : {}), question: "Which credential design should the provider bridge use?",
   material: "PR picoduck/wollipog#4141 at head 3f9c2e1. Both designs pass CI; the broker adds a helper process the owner would run.",
   recommendedOptionId: "lease", options: [
@@ -796,8 +806,10 @@ const ownerSnapshot = params.get("closureRecovery") === "owner" ? {
   ] };
 const ownerCard: import("@wollipog/protocol").PendingApproval | null = ownerScenario === "after" ? {
   requestId: "workflow_owner_1", occurrenceId: "workflow_owner_1", kind: "workflow_decision", title: "Owner Decision Required", async: true,
-  options: [...ownerSnapshot.options.map((option) => ({ optionId: option.optionId, name: option.label, description: option.description,
-    kind: params.has("personalRule") && option.optionId === "keep" ? "reject_once" as const : "allow_once" as const })),
+  // The buttons the control plane builds: a one-action approval's are Approve and Do Not Proceed (#5377).
+  options: [...(oneActionApprovalOption(ownerSnapshot) ? [{ optionId: oneActionApprovalOption(ownerSnapshot)!.optionId, name: ONE_ACTION_APPROVE_LABEL,
+    kind: "allow_once" as const }] : ownerSnapshot.options.map((option) => ({ optionId: option.optionId, name: option.label, description: option.description,
+    kind: params.has("personalRule") && option.optionId === "keep" ? "reject_once" as const : "allow_once" as const }))),
     ...(params.has("personalRule") ? [] : [{ optionId: "__workflow_deny__", name: "Do Not Proceed", kind: "reject_once" as const }])],
   context: { toolName: "Typed Workflow Decision", input: JSON.stringify(ownerSnapshot, null, 2) },
   workflowDecision: { requestId: "credential-design", occurrenceId: "workflow_owner_1", sessionId: "s_root", controllingSessionId: "s_root",

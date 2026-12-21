@@ -107,6 +107,24 @@ test("an owner decision shows the question, its material and its options, and sa
     "You kept this decision, so only you can make it. The Orchestrator keeps working while it waits.");
 });
 
+test("a one-action approval reads its action and details as facts, never as a list of choices (#5377)", () => {
+  const action = { optionId: "rollout", label: "Roll the heartbeat change out to every runner now, restarting each one in turn",
+    description: "Each runner restarts once." };
+  for (const snapshot of [
+    { category: "owner_decision", question: "May the campaign roll out the heartbeat change?", options: [action] },
+    { category: "implementation_question", question: "May the campaign roll out the heartbeat change?", options: [action] },
+  ] as const satisfies readonly WorkflowDecisionResourceSnapshot[]) {
+    const markup = renderToStaticMarkup(<WorkflowDecisionSummary snapshot={snapshot} />);
+    assert.doesNotMatch(markup, /<ul>/u, `${snapshot.category}: no list of choices`);
+    assert.match(markup, /<dl class="facts" aria-label="Action to Approve"><div><dt>Action<\/dt><dd>Roll the heartbeat change out to every runner now, restarting each one in turn<\/dd><\/div><div><dt>Details<\/dt><dd>Each runner restarts once\.<\/dd><\/div><\/dl>/u,
+      `${snapshot.category}: the action and its details are facts`);
+  }
+  assert.doesNotMatch(renderToStaticMarkup(<WorkflowDecisionSummary snapshot={{ category: "owner_decision", question: "Roll out?",
+    options: [{ optionId: "rollout", label: "Roll Out" }] }} />), /<dt>Details<\/dt>/u, "an action without a description has no Details");
+  assert.doesNotMatch(renderToStaticMarkup(<WorkflowDecisionSummary authorityReason="credential_screen_review" snapshot={{ category: "owner_decision",
+    question: "Roll out?", options: [action] }} />), /Action to Approve/u, "a card held for classification shows no action");
+});
+
 test("a repository addition shows the inspected Location, its repository, the work and the Orchestrator's quoted reason (#4117)", () => {
   const html = renderToStaticMarkup(<WorkflowDecisionSummary snapshot={{ category: "campaign_repository_addition", locationId: "loc_docs",
     locationName: "Docs on Laptop", repository: "picoduck/docs", reason: "The follow-up changes the docs site.",
