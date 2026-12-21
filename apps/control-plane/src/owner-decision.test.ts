@@ -688,7 +688,7 @@ test("runner administration screens scripts, binds authority, limits reads and d
 });
 
 test("older peers cannot create runner SSH approvals", async t => {
-  const h = administrationHarness(t, 443);
+  const h = administrationHarness(t, 444);
   assert.match((await h.request(1, inspection)).error!, /runner SSH administration/i);
 });
 

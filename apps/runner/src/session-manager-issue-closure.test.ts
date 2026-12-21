@@ -1449,6 +1449,101 @@ test("forgeDecisionAction refuses old-repository merge and deletion after runner
   await runMidflightSwitch("pr_merge_enqueue");
 });
 
+test("#5358 external GitLab verifies the requester and project and fences uncertain writes", async t => {
+  const f = fixture(t);
+  const host = "gitlab.example.com";
+  const repository = host + "/outside/group/project";
+  const project = { id: 73, path_with_namespace: "Outside/Group/Project", web_url: "https://gitlab.example.com/Outside/Group/Project",
+    archived: false, issues_enabled: true };
+  const user = { username: "fixture.bot", id: 42, state: "active" };
+  const publisher = { login: user.username, accountId: user.id, gitlab: { host, project: project.path_with_namespace, projectId: 73 } };
+  const action = { kind: "issue_publication" as const, repository, publisher, title: "[Bug]: Repair", body: "Exact body", labels: ["bug", "api"] };
+  const issue = { id: 300, iid: 17, project_id: 73, web_url: project.web_url + "/-/issues/17", title: action.title, description: action.body,
+    state: "opened", updated_at: "2026-10-01T10:00:00Z", assignees: [], labels: ["api", "bug"], author: { ...user }, issue_type: "issue" };
+  let configured = false, lose = false, duplicate = false, changedDuringSearch = false, visible = false;
+  let unavailableLabels = false;
+  let override: Record<string, unknown> = {};
+  let writes = 0, apiCalls = 0;
+  const glab: GhRunner = async args => {
+    const answer = (data: unknown) => ({ code: null, stdout: JSON.stringify(data), stderr: "", timedOut: false });
+    if (args[0] === "config") {
+      assert.deepEqual(args, ["config", "get", "api_protocol", "--host", host, "--global"]);
+      return { ...answer(null), stdout: configured ? "https\n" : "" };
+    }
+    apiCalls++;
+    assert.equal(args[args.indexOf("--hostname") + 1], host);
+    if (args.includes("POST")) {
+      writes++;
+      assert.equal(args[1], "projects/73/issues");
+      assert.deepEqual(JSON.parse(readFileSync(args[args.indexOf("--input") + 1]!, "utf8")),
+        { title: action.title, description: action.body, labels: "bug,api" });
+      if (lose) throw new Error("lost");
+      return { ...answer(issue), stdout: "HTTP/2 201 Created\r\n\r\n" + JSON.stringify(issue) };
+    }
+    if (args[1] === "user") return answer(user);
+    if (args[1] === "projects/outside%2Fgroup%2Fproject") return answer(project);
+    if (args[1]?.startsWith("projects/73/labels?")) {
+      if (unavailableLabels) throw new Error("rate limited");
+      return answer([{ name: "bug" }, { name: "api" }]);
+    }
+    if (args[1]?.includes("/issues?")) {
+      if (changedDuringSearch) user.id++;
+      if (duplicate && args[1].includes("search=Repair")) return answer([{ ...issue, title: "repair" }]);
+      return answer(visible ? [issue] : []);
+    }
+    assert.equal(args[1], "projects/Outside%2FGroup%2FProject/issues/17");
+    return answer({ ...issue, ...override });
+  };
+  const run = (sent: import("@wollipog/protocol").ForgeDecisionAction, occurrenceId = "external") => f.manager().forgeDecisionAction({
+    type: "forge_decision_action", requestId: "external", occurrenceId, sessionId, requesterPublicationWorkspaceId: "repo", action: sent,
+  }, { glab, gh: async () => { throw new Error("unexpected GitHub call"); } });
+  const inspect = { kind: "issue_publication_inspect" as const, repository, labeled: true, labels: action.labels };
+  assert.equal((await run(inspect)).outcome, "refused");
+  assert.equal(apiCalls, 0);
+  configured = true;
+  assert.equal((await run({ ...inspect, labels: ["unknown"] })).outcome, "refused");
+  assert.deepEqual((await run(inspect)).publisher, publisher);
+  user.state = "blocked";
+  assert.equal((await run(inspect)).outcome, "refused");
+  user.state = "active";
+  for (const change of [{ accountId: 43 }, { login: "other" }, { gitlab: { ...publisher.gitlab, projectId: 23 } },
+    { gitlab: { ...publisher.gitlab, project: "outside/group/project" } }, { gitlab: undefined }]) {
+    assert.equal((await run({ ...action, publisher: { ...publisher, ...change } })).outcome, "refused");
+  }
+  duplicate = true;
+  assert.equal((await run(action)).refusal?.reason, "publication_refused");
+  duplicate = false;
+  changedDuringSearch = true;
+  assert.equal((await run(action)).refusal?.reason, "repository_mismatch");
+  changedDuringSearch = false;
+  user.id = 42;
+  unavailableLabels = true;
+  assert.equal((await run(action)).refusal?.reason, "forge_unavailable");
+  unavailableLabels = false;
+  assert.equal(writes, 0);
+  lose = true;
+  assert.equal((await run(action)).outcome, "uncertain");
+  f.restart();
+  lose = false;
+  assert.equal((await run(action)).outcome, "uncertain");
+  visible = true;
+  const observe = { ...action, kind: "issue_publication_observe" as const };
+  for (override of [{ project_id: 74 }, { iid: 18 }, { title: "other" }, { description: "other" }, { labels: [] },
+    { author: { ...user, id: 43 } }, { web_url: "https://other.example.com" }]) {
+    assert.equal((await run(observe)).publicationReadBack, undefined);
+  }
+  override = {};
+  const verified = await run(observe);
+  assert.equal(verified.publicationReadBack, true);
+  assert.equal(verified.issueUrl, issue.web_url);
+  assert.equal(writes, 1);
+  visible = false;
+  const created = await run(action, "second");
+  assert.equal(created.publicationReadBack, true);
+  assert.equal(created.issueUrl, issue.web_url);
+  assert.equal(writes, 2);
+});
+
 test("#5353 external GitHub publication checks identity, duplicates and exact readback through the requester only", async t => {
   const f = fixture(t);
   const repository = "outside/project";

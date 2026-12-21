@@ -378,6 +378,20 @@ approval is invalidated. A legacy campaign with no saved repository stays unveri
   Location, issue scope or implementation access. If the account or route cannot be verified,
   the requester gets recovery instructions and a handoff draft when it passes content screening.
   No approval is created. External publication requires a native requester context.
+- **One-time GitLab publication in Full Control (#5358, v444).** Use a host and full project
+  path such as `gitlab.example.com/group/subgroup/project` in `follow_up_issue_publication`.
+  For an outside project allowed by policy, the native requesting runner uses its existing
+  `glab` login from outside the checkout. Self-managed hosts must have HTTPS configured in
+  global `glab` settings. Only the human owner can approve the verified host, canonical path,
+  project ID, username, account ID, title, description and labels. No target checkout, Location
+  or campaign membership is needed or granted. A changed account, project or draft needs a new
+  approval. Older runners cannot use this route. Campaign GitLab projects keep their Location
+  route (v436), including when that Location is unavailable.
+  Labels must already exist in the first 100 project and inherited labels returned by GitLab.
+  Before writing, the runner searches recent issues and matching subjects across open and
+  closed issues. After a lost response it can observe only. It checks the individual issue's
+  project, number, URL, author and entire payload. If verification fails, retain the occurrence
+  and reconcile it through the same account, never submit a second copy.
 - **Execution.** A decision with `authorityEvaluation.publicationRoute` requires
   `execute_workflow_decision` with its occurrence ID and resource digest. Manual consumption
   is refused. The runner rechecks the account, repository and duplicate search before creating.

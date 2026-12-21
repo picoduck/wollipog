@@ -1,6 +1,6 @@
 # Managed Owner Operations
 
-For dynamic plans and protected runner identities see [Runner SSH Administration](#runner-ssh-administration-protocol-444).
+For dynamic plans and protected runner identities see [Runner SSH Administration](#runner-ssh-administration-protocol-445).
 
 ## Fixed Operations
 
@@ -69,7 +69,7 @@ target and should check with the operator before submitting another request.
 If a slot was disabled, its hold remains until the operator makes that target available
 to the same owner again.
 
-## Runner SSH Administration (Protocol 444)
+## Runner SSH Administration (Protocol 445)
 
 A separate, opt-in slot runs on the campaign root's Linux runner. The control plane
 needs no SSH identity or route to either host. An operator enables a destination

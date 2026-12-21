@@ -183,6 +183,7 @@ export interface CampaignAuthorityEvaluation {
     external?: true;
     login: string;
     accountId: number;
+    gitlab?: import("./forge-decision-action.js").IssuePublisher["gitlab"];
   };
 }
 

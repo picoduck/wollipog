@@ -276,10 +276,14 @@ export function WorkflowDecisionSummary({ snapshot, publicationRoute, occurrence
       </dl>;
     case "follow_up_issue_publication":
       return <dl className="facts">
-        <div><dt>Repository</dt><dd>{snapshot.repository}</dd></div>
+        {publicationRoute?.gitlab ? <>
+          <div><dt>GitLab Host</dt><dd>{publicationRoute.gitlab.host}</dd></div>
+          <div><dt>Project Path</dt><dd>{publicationRoute.gitlab.project}</dd></div>
+          <div><dt>Project ID</dt><dd>{publicationRoute.gitlab.projectId}</dd></div>
+        </> : <div><dt>Repository</dt><dd>{snapshot.repository}</dd></div>}
         <div><dt>Issue Title</dt><dd>{snapshot.sanitizedTitle}</dd></div>
         {publicationRoute && <div><dt>Publisher</dt><dd>
-          @{publicationRoute.login} on {publicationRoute.runnerId}
+          @{publicationRoute.login}{publicationRoute.gitlab && ` (ID ${publicationRoute.accountId})`} on {publicationRoute.runnerId}
           <br />{publicationRoute.external ? "One issue through this session. Campaign access stays unchanged."
             : "One issue through this repository’s Location."}
         </dd></div>}

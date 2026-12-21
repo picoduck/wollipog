@@ -546,7 +546,7 @@ export const RUNNER_CAPABILITY_MIN_PROTOCOL = {
    * control plane refuses a one-option approval. */
   oneActionApprovals: 439,
   ownerOperations: 440,
-  runnerAdministration: 444,
+  runnerAdministration: 445,
   /** v412 (#4894): Standalone sessions and Custom campaign roots request human-owned structured
    * approvals (PR merge, merged-branch deletion, issue publication, UI evidence, issue closure),
    * generic Owner Approvals, and free-text Owner Questions. */
@@ -772,6 +772,7 @@ export const RUNNER_CAPABILITY_MIN_PROTOCOL = {
   /** v327 creates an approved follow-up issue in a named Location's repository (#4119). */
   locationIssuePublication: 327,
   githubPublicationIdentity: 441,
+  gitlabPublicationIdentity: 444,
   /** v436 creates and verifies follow-up issues through the target GitLab login (#5320). */
   gitlabIssuePublication: 436,
   antigravitySkillReads: 437,
