@@ -17,6 +17,7 @@ import {
 } from "@wollipog/protocol";
 import { hashToken } from "./auth.js";
 import { ControlPlaneDb } from "./db.js";
+import { operationCard } from "./owner-operations.js";
 import { resolveOrchestratorCampaignPolicy } from "./orchestrator-settings.js";
 
 test("HTTP agent management scopes descendants and composes governance policy visibility", { timeout: 30_000 }, async () => {
@@ -295,6 +296,32 @@ test("HTTP agent management scopes descendants and composes governance policy vi
     });
     assert.equal(device.status, 403, "withdrawal is an agent operation; a person denies the request instead");
     assert.equal(liveDb.workflowDecisionByOccurrence("inspect-pending")?.status, "pending", "no refused withdrawal changed it");
+    // Owner revocation has its own route. Even a matching Orchestrator token cannot use it.
+    const sessionId = "orchestrator";
+    const occurrenceId = "ssh-inspection";
+    const now = Date.now();
+    const resourceSnapshot = operationCard({
+      kind: "runner_ssh", slot: 1, ownerId, host: "target", account: "worker", hostPin: "pin", identity: "public",
+      command: "uname -m", output: "diagnostics", boundaryRevision: 1, expiresAt: now + 60_000,
+      administration: { sessionId, repository: "team/repo", plan: { mode: "inspect", uses: 2 },
+        target: { host: "target", account: "worker", port: 22, hostKey: "pin", identityKey: "public",
+          runnerId: "r", service: "monitor", access: "inspect" } },
+    });
+    assert.ok(liveDb.createWorkflowDecision({ sessionId, controllingSessionId: sessionId, occurrenceId,
+      requestId: occurrenceId, resourceKey: occurrenceId, category: "owner_decision", resourceSnapshot,
+      resourceDigest: "b".repeat(64), policyRevision: 1, authority: "human", createdAt: now }));
+    assert.ok(liveDb.resolveWorkflowDecision(occurrenceId, "human", "approved", now));
+    const revoke = (token: string, agent = false) => fetch(
+      `http://127.0.0.1:${port}/api/sessions/${sessionId}/workflow-decisions/${occurrenceId}/revoke-administration`, {
+        method: "POST", signal: AbortSignal.timeout(3000), body: "{}",
+        headers: { authorization: `Bearer ${token}`, "content-type": "application/json",
+          ...(agent ? { [WOLLIPOG_AGENT_ACTOR_SESSION_HEADER]: sessionId } : {}) },
+      });
+    assert.ok([401, 403].includes((await revoke("token-orchestrator", true)).status));
+    assert.equal((await revoke("device-other-user")).status, 404);
+    assert.equal(liveDb.workflowDecisionByOccurrence(occurrenceId)?.status, "approved");
+    assert.equal((await revoke(`device-${ownerId}`)).status, 200);
+    assert.equal(liveDb.workflowDecisionByOccurrence(occurrenceId)?.status, "revoked");
     liveDb.deleteSession("inspection");
     await assertPolicies(`device-${ownerId}`, [...ordinary, ...humanQuestions, "fixture-unscoped-owner-question"]);
     await assertPolicies("device-policy-admin", [...ordinary, ...humanQuestions, "fixture-unscoped-admin-question"]);
