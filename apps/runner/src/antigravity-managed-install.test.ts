@@ -311,7 +311,66 @@ test("a working managed copy is preferred; the PATH copy is the fallback and kee
   assert.equal(looping.setup.current().managedInstall?.pathExecutable, undefined);
 });
 
-test("Google's latest release is read on a person's check or at start with a managed copy, never otherwise", async () => {
+test("a first managed install can change the selected launch and also needs an idle Machine and release access", async () => {
+  const server = new FakeReleaseServer();
+  const env: NodeJS.ProcessEnv = {};
+  const { setup } = supervisor(server, { inheritedEnv: env });
+  server.publish({ platform: PLATFORM, version: "1.5.14", archive: release("1.5.14") });
+  assert.throws(() => setup.startInstall({ idle: () => false }), /live sessions/);
+  env.WOLLIPOG_HARNESS_UPDATE_CHECKS = "off";
+  assert.throws(() => setup.startInstall({ idle: () => true }), /policy/);
+  delete env.WOLLIPOG_HARNESS_UPDATE_CHECKS;
+  assert.equal(server.requests.length, 0);
+  let idle = true;
+  setup.startInstall({ idle: () => idle });
+  idle = false;
+  const failed = await until(setup, settled);
+  assert.equal(failed.managedInstall?.operation?.status, "failed");
+  assert.equal(failed.managedInstall?.active, undefined);
+});
+
+test("periodic release checks bind updates to the idle Machine, generation and exact Google manifest", async () => {
+  const server = new FakeReleaseServer();
+  let now = Date.now();
+  const env: NodeJS.ProcessEnv = {};
+  const created = supervisor(server, { now: () => now, inheritedEnv: env });
+  const { setup } = created;
+  server.publish({ platform: PLATFORM, version: "1.5.14", archive: release("1.5.14") });
+  await installInitial(created);
+  const count = server.requests.length;
+  await setup.refreshReleaseIfDue();
+  assert.equal(server.requests.length, count);
+  server.publish({ platform: PLATFORM, version: "1.6.0", archive: release("1.6.0") });
+  now += 31 * 60_000;
+  await Promise.all([setup.refreshReleaseIfDue(), setup.refreshReleaseIfDue()]);
+  assert.equal(server.requests.length, count + 2);
+  const offerId = setup.current().managedInstall?.latest?.offerId;
+  assert.ok(offerId);
+  assert.ok(validAntigravitySetupView(setup.current()));
+  assert.equal(antigravitySetupForControlPlane(setup.current(), true, false).managedInstall?.latest?.offerId, undefined);
+  assert.throws(() => setup.startInstall({ idle: () => true }), /changed/);
+  assert.throws(() => setup.startInstall({ idle: () => true, legacyControlPlane: true }), /Update the control plane/);
+  assert.throws(() => setup.startInstall({ offerId, idle: () => false }), /live sessions/);
+  env.WOLLIPOG_HARNESS_UPDATE_PINNED = "agy";
+  assert.throws(() => setup.startInstall({ offerId, idle: () => true }), /policy/);
+  delete env.WOLLIPOG_HARNESS_UPDATE_PINNED;
+  server.publish({ platform: PLATFORM, version: "1.7.0", archive: release("1.7.0") });
+  setup.startInstall({ offerId, idle: () => true });
+  const failed = await until(setup, settled);
+  assert.equal(failed.managedInstall?.operation?.status, "failed");
+  assert.equal(failed.managedInstall?.active?.version, "1.5.14");
+  const fresh = (await setup.check("always")).managedInstall?.latest?.offerId;
+  assert.ok(fresh && fresh !== offerId);
+  let idle = true;
+  setup.startInstall({ offerId: fresh, idle: () => idle });
+  idle = false;
+  assert.equal((await until(setup, settled)).managedInstall?.operation?.status, "failed");
+  setup.startInstall({ offerId: fresh, idle: () => true });
+  assert.equal((await until(setup, settled)).managedInstall?.active?.version, "1.7.0");
+  assert.throws(() => setup.startInstall({ offerId: fresh, idle: () => true }), /changed/);
+});
+
+test("Google's latest release is read on a person's check or at start with a managed copy", async () => {
   const server = new FakeReleaseServer();
   server.publish({ platform: PLATFORM, version: "1.5.14", archive: release("1.5.14") });
   const { setup } = supervisor(server, { resolveExecutable: async () => pathAgy });

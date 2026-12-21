@@ -225,7 +225,7 @@ if (runner) {
       operation: operation("update", "running", { stage: "validating", targetVersion: "1.6.0" }) }),
     "update-failed": managedReady({ latest: { version: "1.6.0", checkedAt }, previousVersion: "1.5.10",
       operation: operation("update", "failed", { failure: "validation_failed", targetVersion: "1.6.0" }) }),
-    "update-available": managedReady({ latest: { version: "1.6.0", checkedAt }, previousVersion: "1.5.10" }),
+    "update-available": managedReady({ latest: { version: "1.6.0", checkedAt, offerId: "a".repeat(64) }, previousVersion: "1.5.10" }),
     "ready-managed": managedReady({ latest: { version: "1.5.14", checkedAt } }),
     "ready-path": { ...base, status: "ready", models, executable: { ...executable, source: "path" },
       managedInstall: { available: true, pathExecutable: executable.path, latest: { version: "1.5.14", checkedAt } } },
@@ -1231,6 +1231,14 @@ window.__WOLLIPOG_MACHINE_E2E__ = {
           latestKnownCompatibleVersion: "0.210.0", checkedAt: Date.now(), channel: "stable",
           evidenceSource: "Machine operator’s approved release", managedExternally: false, offerId: "a".repeat(64),
           guidance: "Finish all sessions on this Machine. Update verifies both files and activates the approved release for new sessions, then checks the installation again." };
+        if (new URLSearchParams(location.search).has("ordinaryRelease")) {
+          const bin = "/home/example/.nvm/versions/node/v24.0.0/bin";
+          managed.command = bin + "/node";
+          managed.args = [managed.installation!.path = bin + "/codex"];
+          managed.update = { ...managed.update, releaseManager: "codex_npm", latestPublishedVersion: "0.210.0",
+            latestKnownCompatibleVersion: undefined, evidenceSource: "npm registry · @openai/codex (latest)",
+            guidance: "Finish all sessions first. Wollipog verifies the download and checks compatibility through rediscovery." };
+        }
       }
       runner.harnessSelections = [{ family: "codex", context: { kind: "native" },
         installationId: "system", path: "/usr/bin/codex", via: "path", version: "0.199.0", agentId: "codex" }];

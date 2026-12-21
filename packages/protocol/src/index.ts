@@ -334,6 +334,7 @@ export const RUNNER_CAPABILITY_MIN_PROTOCOL = {
   fullControlReviewExtensions: 277,
   targetHarnessInstallations: 176,
   harnessUpdates: 438,
+  verifiedHarnessReleases: 443,
   harnessInstallations: 175,
   harnessSelectionBackgroundConsumers: 177,
   automaticAccountSwitchHarnessSelection: 178,
@@ -3159,7 +3160,8 @@ export interface HarnessUpdateAssessment {
   channel: "stable" | "preview" | "unknown";
   evidenceSource: string;
   managedExternally: boolean;
-  /** Opaque binding to an operator-approved release and exact current launch. */
+  releaseManager?: "claude_native" | "codex_npm";
+  /** Opaque binding to the release and exact current launch. */
   offerId?: string;
   guidance: string;
 }

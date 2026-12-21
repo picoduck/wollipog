@@ -65,6 +65,8 @@ test("a runner's setup is validated, version-gated, cleared on reconnect, and sh
 });
 
 function harness(options: {
+  managed?: AntigravitySetupView["managedInstall"];
+  sshOffline?: boolean;
   canManage?: boolean | ((principal: HumanPrincipal) => boolean);
   /** The caller as its credential resolves now; null once its device is revoked. */
   caller?: () => HumanPrincipal | null;
@@ -75,7 +77,10 @@ function harness(options: {
   const db = {
     canManageRunner: (principal: HumanPrincipal) =>
       typeof options.canManage === "function" ? options.canManage(principal) : options.canManage ?? true,
-    getRunner: (id: string) => id === "runner-1" ? { runnerId: id, protocolVersion: options.protocolVersion ?? SUPPORTED } : null,
+    getRunner: (id: string) => id === "runner-1" ? { runnerId: id, protocolVersion: options.protocolVersion ?? SUPPORTED,
+      antigravitySetup: { managedInstall: options.managed ?? { available: true } } } : null,
+    boxIdForRunner: () => "fixture-ssh",
+    getBox: () => ({ status: options.sshOffline ? "offline" : "online" }),
     updateRunnerAntigravitySetup: (_id: string, setup: unknown) => { stored.push(setup); },
   } as unknown as ControlPlaneDb;
   const hub = {
@@ -151,6 +156,26 @@ test("manage access revoked while the runner answers withholds the reply and its
     } finally {
       await changed.app.close();
     }
+  }
+});
+
+test("managed updates bind an online SSH Machine and its current offer to an operator", async () => {
+  const offerId = "a".repeat(64);
+  const protocolVersion = RUNNER_CAPABILITY_MIN_PROTOCOL.verifiedHarnessReleases;
+  const managed = { available: true, active: { version: "1.0.0", activatedAt: 1, installerSha256: "b".repeat(64),
+    manifestUrl: "https://example.org/manifest", archiveUrl: "https://example.org/dist", archiveSha512: "c".repeat(128) },
+    latest: { version: "1.1.0", checkedAt: 2, offerId } };
+  for (const [options, selected, expected] of [
+    [{}, undefined, 409], [{}, "d".repeat(64), 409], [{ sshOffline: true }, offerId, 409],
+    [{ protocolVersion: protocolVersion - 1 }, offerId, 409], [{ canManage: false }, offerId, 403],
+    [{}, offerId, 200],
+  ] as const) {
+    const { app, sent } = harness({ managed, protocolVersion, ...options });
+    try {
+      const response = await app.inject({ method: "POST", url: "/api/runners/runner-1/antigravity-setup/install", payload: { offerId: selected } });
+      assert.equal(response.statusCode, expected);
+      assert.deepEqual(sent.map(msg => msg.offerId), expected === 200 ? [offerId] : []);
+    } finally { await app.close(); }
   }
 });
 

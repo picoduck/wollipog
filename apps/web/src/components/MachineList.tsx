@@ -1,3 +1,4 @@
+import { antigravityVersionNewer } from "@wollipog/protocol";
 import { Fragment, useId, useMemo, useState, type Ref, type UIEventHandler } from "react";
 import {
   filterMachineList,
@@ -177,22 +178,32 @@ function MachineRow({ entry, selected, onSelect }: {
 /** One quiet notice per Machine. A new check of the same release never undoes dismissal. */
 function HarnessNotice({ entry, onSelect }: { entry: MachineListEntry; onSelect: (id: string) => void }) {
   const key = "harness-releases:" + entry.runnerId;
-  const [dismissed, setDismissed] = useState(() => {
-    try { return localStorage.getItem(key); } catch { return null; }
+  const [dismissed, setDismissed] = useState<string[]>(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem(key) ?? "[]");
+      if (Array.isArray(saved)) return saved.filter(value => typeof value === "string").slice(-128);
+    } catch { /* Storage may be unavailable. */ }
+    return [];
   });
   const releases = new Set<string>();
+  const setup = entry.runner?.antigravitySetup;
+  const latest = setup?.managedInstall?.latest;
+  if (setup?.executable?.version && latest && antigravityVersionNewer(latest.version, setup.executable.version)) {
+    releases.add(JSON.stringify(["antigravity", setup.executable.source, latest.version]));
+  }
   for (const { update, installation } of entry.runner?.agents ?? []) {
     if (installation && update?.status === "update_available") {
       releases.add(JSON.stringify([installation.id, update.channel, update.latestPublishedVersion ?? update.latestKnownCompatibleVersion]));
     }
   }
-  const signature = JSON.stringify([...releases].sort());
-  if (!releases.size || dismissed === signature) return null;
+  for (const release of dismissed) releases.delete(release);
+  if (!releases.size) return null;
   return (
     <Notice compact tone="neutral" role="note" dismissLabel="Dismiss Harness Releases"
       onDismiss={() => {
-        setDismissed(signature);
-        try { localStorage.setItem(key, signature); } catch { /* Session-only dismissal. */ }
+        const next = [...dismissed, ...releases].slice(-128);
+        setDismissed(next);
+        try { localStorage.setItem(key, JSON.stringify(next)); } catch { /* Session-only dismissal. */ }
       }}
       actions={<button type="button" className="btn sm ghost" onClick={() => onSelect(entry.runnerId)}>View</button>}>
       {releases.size === 1 ? "New Harness Release" : `Harness Releases (${releases.size})`}

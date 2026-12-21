@@ -122,7 +122,7 @@ export function createOwnerMachineManagement(db: ControlPlaneDb, hub: Hub, svc: 
     const agent = runner?.agents.find(a => a.id === agentId && a.installation?.id === installationId);
     const boxId = db.boxIdForRunner(id);
     if (!runner || !hub.isRunnerOnline(id) || (boxId && db.getBox(boxId)?.status !== "online") ||
-        !runnerSupportsProtocol(runner.protocolVersion, "harnessUpdates") ||
+        !runnerSupportsProtocol(runner.protocolVersion, agent?.update?.releaseManager ? "verifiedHarnessReleases" : "harnessUpdates") ||
         agent?.update?.offerId !== offerId || agent.update.managedExternally || agent.update.status !== "update_available") {
       return reply.code(409).send({ error: "This offer is unavailable. Reconnect and check again." });
     }
@@ -132,12 +132,15 @@ export function createOwnerMachineManagement(db: ControlPlaneDb, hub: Hub, svc: 
     try {
       const result = await hub.requestFromRunner(id, requestId, {
         type: "update_harness", runnerId: id, requestId, agentId, installationId, offerId,
-      }, 120_000);
+      }, agent.update.releaseManager ? 360_000 : 120_000);
       if (result.type === "harness_update_result") {
-        if (result.outcome === "verified") return { version: agent.update.latestKnownCompatibleVersion };
+        if (result.outcome === "verified") return { version: agent.update.releaseManager
+          ? agent.update.latestPublishedVersion : agent.update.latestKnownCompatibleVersion };
         if (result.outcome === "busy") return reply.code(409).send({ error: "Wait for live sessions and other updates to finish, then retry." });
         if (result.outcome === "stale") return reply.code(409).send({ error: "The installation or release changed. Check again before updating." });
-        if (result.outcome === "failed") return reply.code(409).send({ error: "Activation failed. Check the managed directory and release, then retry." });
+        if (result.outcome === "failed") return reply.code(409).send({ error: agent.update.releaseManager
+          ? "Update failed. Check access to the installation and release source, then choose Check Again."
+          : "Activation failed. Check the managed directory and release, then retry." });
       }
     } catch {
       // A lost acknowledgement cannot establish whether activation happened.

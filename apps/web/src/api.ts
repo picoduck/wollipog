@@ -1542,9 +1542,10 @@ export function createApiClient(transport: ApiTransport) {
       `/api/runners/${encodeURIComponent(runnerId)}/antigravity-setup/check`, { method: "POST" }),
 
   /** Install Google's latest release as the machine's managed copy, or update it (v404). */
-  installAntigravity: (runnerId: string) =>
+  installAntigravity: (runnerId: string, offerId?: string) =>
     req<{ setup?: AntigravitySetupView }>(
-      `/api/runners/${encodeURIComponent(runnerId)}/antigravity-setup/install`, { method: "POST" }),
+      `/api/runners/${encodeURIComponent(runnerId)}/antigravity-setup/install`,
+      { method: "POST", ...(offerId ? { body: JSON.stringify({ offerId }) } : {}) }),
 
   startAntigravitySignIn: (runnerId: string) =>
     req<{ setup?: AntigravitySetupView }>(

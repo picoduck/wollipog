@@ -18,7 +18,7 @@
  * here only against credential-free fixtures, so every unrecognized outcome fails closed to
  * `sign_in_required` or `verification_failed`; nothing but a confirmed session reports `ready`. */
 
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync, realpathSync } from "node:fs";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { join, sep } from "node:path";
@@ -33,7 +33,7 @@ import type {
   AntigravitySignInFailure,
   AntigravitySignInView,
 } from "@wollipog/protocol";
-import { safeAntigravitySignInUrl } from "@wollipog/protocol";
+import { antigravityVersionNewer, safeAntigravitySignInUrl } from "@wollipog/protocol";
 import {
   ANTIGRAVITY_EXECUTABLE_NAME,
   AntigravityInstallError,
@@ -45,6 +45,7 @@ import {
   extractAntigravityBinary,
   resolveAntigravityRelease,
   type AntigravityFetch,
+  type AntigravityReleaseSource,
 } from "./antigravity-install.js";
 import { acpInitializeRequest, negotiateAcpInitialize } from "./acp-contract.js";
 import { isAgentAuthRequiredError } from "./acp.js";
@@ -528,7 +529,7 @@ export interface AntigravitySetupSupervisorOptions {
 }
 
 /** When a check also reads Google's latest release: on a person's Check Again (`always`), at runner
- * start only when a managed copy exists (`if_managed`), and never otherwise. There is no timer. */
+ * start only when a managed copy exists (`if_managed`), and during bounded metadata refreshes. */
 export type AntigravityLatestRefresh = "always" | "if_managed" | "never";
 
 /** The managed install, as the supervisor last read or changed it. */
@@ -536,15 +537,20 @@ interface ManagedState {
   active?: AntigravityManagedRelease;
   previousVersion?: string;
   activeCheckFailed?: true;
-  latest?: { version: string; checkedAt: number };
+  latest?: AntigravityManagedInstallView["latest"];
+  releaseCheck?: AntigravityManagedInstallView["releaseCheck"];
   pathExecutable?: string;
   operation?: AntigravityInstallOperationView;
 }
 
 /** The setup as a control plane older than v404 accepts it: without the managed install fields,
  * which its strict validator would refuse whole. */
-export function antigravitySetupForControlPlane(view: AntigravitySetupView, supportsManagedInstall: boolean): AntigravitySetupView {
-  if (supportsManagedInstall) return view;
+export function antigravitySetupForControlPlane(view: AntigravitySetupView, supportsManagedInstall: boolean, supportsOffers = true): AntigravitySetupView {
+  if (supportsManagedInstall) {
+    if (supportsOffers || !view.managedInstall) return view;
+    const { releaseCheck: _check, latest, ...install } = view.managedInstall;
+    return { ...view, managedInstall: { ...install, ...(latest ? { latest: { version: latest.version, checkedAt: latest.checkedAt } } : {}) } };
+  }
   const { managedInstall: _managed, ...rest } = view;
   if (!rest.executable) return rest;
   const { source: _source, ...executable } = rest.executable;
@@ -768,7 +774,7 @@ export class AntigravitySetupSupervisor {
   /** Install Google's latest release as the managed copy, or update it. Requires a supported
    * platform with a Google release and no running check, sign-in or install. The install runs in
    * the background; its progress and outcome are published as the setup's `managedInstall`. */
-  startInstall(): AntigravitySetupView {
+  startInstall(request?: { offerId?: string; idle: () => boolean; legacyControlPlane?: boolean }): AntigravitySetupView {
     if (this.stopped) throw new Error("The runner is shutting down.");
     if (!antigravitySetupPlatformSupported(this.platform)) throw new Error("Setup from Connections supports Linux and macOS machines only.");
     const platformKey = this.releasePlatform();
@@ -776,14 +782,23 @@ export class AntigravitySetupSupervisor {
     if (this.installing) throw new Error("Google Antigravity is already being installed on this machine.");
     if (this.signIn && !this.signIn.ended) throw new Error("Finish or cancel the Google sign-in before installing.");
     if (this.checking) throw new Error("Google Antigravity is being checked. Try again when the check finishes.");
+    if (request && !request.idle()) throw new Error("Wait for live sessions and other updates to finish, then retry.");
+    if (this.releasePolicy()) throw new Error("Machine policy prevents installing a release.");
     // An earlier update that was never verified (or whose rollback failed) is undone first: its
     // record names the last working version. Until it can be undone, nothing new is installed.
     if (!this.recoverPendingActivation()) {
       throw new Error("Wollipog hasn't restored the version before the last update yet. Check that the runner can write its data folder, then check again.");
     }
+    const current = this.readManaged();
+    if (request) {
+      if (current && request.legacyControlPlane) throw new Error("Update the control plane before updating managed Google Antigravity.");
+      if (current ? !request.offerId || !this.matchesOffer(request.offerId) : request.offerId !== undefined) {
+        throw new Error("The Antigravity release or installation changed. Check again before updating.");
+      }
+    }
     const operation: AntigravityInstallOperationView = {
       operationId: `agy_install_${randomUUID()}`,
-      kind: this.readManaged() ? "update" : "install",
+      kind: current ? "update" : "install",
       status: "running",
       stage: "fetching_installer",
       startedAt: this.now(),
@@ -793,7 +808,7 @@ export class AntigravitySetupSupervisor {
     this.installAbort = abort;
     // The install runs its own check after activation, and restores the version before it when
     // that check is worse. It ends its own busy state before it publishes the outcome.
-    this.installing = this.runInstall(operation, platformKey, abort.signal).then(() => undefined);
+    this.installing = this.runInstall(operation, platformKey, abort.signal, request).then(() => undefined);
     this.publish();
     return this.current();
   }
@@ -942,6 +957,7 @@ export class AntigravitySetupSupervisor {
       ...(available && managed.active && managed.activeCheckFailed ? { activeCheckFailed: true as const } : {}),
       ...(available && managed.previousVersion ? { previousVersion: managed.previousVersion } : {}),
       ...(available && managed.latest ? { latest: { ...managed.latest } } : {}),
+      ...(available && managed.releaseCheck ? { releaseCheck: managed.releaseCheck } : {}),
       ...(managed.pathExecutable ? { pathExecutable: managed.pathExecutable } : {}),
       ...(available && managed.operation ? { operation: { ...managed.operation } } : {}),
     };
@@ -968,6 +984,41 @@ export class AntigravitySetupSupervisor {
     return (await resolveNativeCandidates("agy", process.env.WOLLIPOG_TEST_PROVIDER_BIN)).map((candidate) => candidate.path);
   }
 
+  private releasePolicy(): "disabled" | "pinned" | undefined {
+    const env = this.options.inheritedEnv ?? process.env;
+    if (env.WOLLIPOG_HARNESS_UPDATE_CHECKS === "off") return "disabled";
+    if (env.WOLLIPOG_HARNESS_UPDATE_PINNED?.split(",").some(name => ["agy", "antigravity", "google-antigravity"].includes(name.trim()))) return "pinned";
+  }
+
+  private offeredRelease?: AntigravityReleaseSource;
+  private refreshing = false;
+
+  /** Discovery supplies the clock. Never start an auth, session or usage probe here. */
+  async refreshReleaseIfDue(): Promise<void> {
+    const last = this.managed.latest?.checkedAt ?? this.managed.releaseCheck?.checkedAt;
+    if (!this.view.executable || this.stopped || this.installing || this.checking || this.refreshing ||
+        (last !== undefined && this.now() - last < 30 * 60_000)) return;
+    this.refreshing = true;
+    try {
+      if (await this.refreshLatest("always", !!this.managed.active) && !this.stopped) this.publish();
+    } finally { this.refreshing = false; }
+  }
+
+  private releaseOffer(release: AntigravityReleaseSource): string | undefined {
+    const current = this.store.read("current");
+    if (!current || !antigravityVersionNewer(release.version, current.release.version)) return;
+    const identity = executableTargetIdentity(this.store.executablePath());
+    if (!identity) return;
+    return createHash("sha256").update(JSON.stringify([current.id, current.release, identity, release])).digest("hex");
+  }
+
+  private matchesOffer(id: string): boolean {
+    const latest = this.managed.latest;
+    return !!this.offeredRelease && latest?.offerId === id && this.now() - latest.checkedAt < 60 * 60_000 &&
+      this.view.executable?.source === "managed" && this.view.executable.version === this.managed.active?.version &&
+      this.releaseOffer(this.offeredRelease) === id;
+  }
+
   /** Read Google's latest release when `mode` asks for it. Resolves to whether it recorded a
    * result, which a timed-out check publishes on its own (see `runCheck`). */
   private async refreshLatest(mode: AntigravityLatestRefresh, hasManaged: boolean): Promise<boolean> {
@@ -977,18 +1028,23 @@ export class AntigravitySetupSupervisor {
     // newer one starts (or an install records what it activated): only the newest applies.
     const token = ++this.latestToken;
     let latest: ManagedState["latest"];
-    try {
-      const release = await resolveAntigravityRelease(platformKey, {
+    const policy = this.releasePolicy();
+    let release: AntigravityReleaseSource | undefined;
+    if (!policy) try {
+      release = await resolveAntigravityRelease(platformKey, {
         fetch: this.options.fetch ?? defaultFetch,
         timeoutMs: this.options.installerTimeoutMs ?? INSTALLER_TIMEOUT_MS,
         ...(this.installAbort ? { signal: this.installAbort.signal } : {}),
       });
-      latest = { version: release.version, checkedAt: this.now() };
+      const offerId = this.releaseOffer(release);
+      latest = { version: release.version, checkedAt: this.now(), ...(offerId ? { offerId } : {}) };
     } catch {
       // Without a readable release there is nothing newer to offer.
       latest = undefined;
     }
     if (token !== this.latestToken) return false;
+    this.offeredRelease = release;
+    this.managed.releaseCheck = latest ? undefined : { status: policy ?? "failed", checkedAt: this.now() };
     this.managed.latest = latest;
     return true;
   }
@@ -1105,7 +1161,8 @@ export class AntigravitySetupSupervisor {
 
   /** Fetch, verify, extract, validate and activate one release. Returns whether it was activated.
    * Any failure removes the staging folder and leaves the active version as it was. */
-  private async runInstall(operation: AntigravityInstallOperationView, platformKey: string, signal: AbortSignal): Promise<boolean> {
+  private async runInstall(operation: AntigravityInstallOperationView, platformKey: string, signal: AbortSignal,
+    request?: { offerId?: string; idle: () => boolean }): Promise<boolean> {
     const fetch = this.options.fetch ?? defaultFetch;
     const setStage = (stage: AntigravityInstallStage) => this.updateOperation(operation.operationId, { stage });
     this.rollbackCause = undefined;
@@ -1126,6 +1183,10 @@ export class AntigravitySetupSupervisor {
       const release = await resolveAntigravityRelease(platformKey, {
         fetch, signal, timeoutMs: this.options.installerTimeoutMs ?? INSTALLER_TIMEOUT_MS, onStage: setStage,
       });
+      const authorized = () => !this.stopped && (!request || (request.idle() && !this.releasePolicy() &&
+        (request.offerId ? this.matchesOffer(request.offerId) && this.releaseOffer(release) === request.offerId
+          : !this.store.read("current"))));
+      if (!authorized()) throw new AntigravityInstallError("activation_failed", "The selected release changed or this Machine is busy.");
       this.updateOperation(operation.operationId, { targetVersion: release.version });
       let staging: { id: string; directory: string; scratch: string };
       try {
@@ -1153,7 +1214,7 @@ export class AntigravitySetupSupervisor {
         versionTimeoutMs: this.options.versionTimeoutMs, helpTimeoutMs: this.options.helpTimeoutMs,
         handshakeTimeoutMs: this.options.handshakeTimeoutMs,
       });
-      if (!validated.ok) throw new AntigravityInstallError(validated.failure, "The downloaded release didn't pass validation.");
+      if (!validated.ok || validated.version !== release.version) throw new AntigravityInstallError(validated.ok ? "validation_failed" : validated.failure, "The downloaded release didn't pass validation.");
       if (this.stopped) throw new AntigravityInstallError("activation_failed", "The runner stopped before activation.");
       setStage("activating");
       await rm(staging.scratch, { recursive: true, force: true });
@@ -1169,7 +1230,7 @@ export class AntigravitySetupSupervisor {
       let activation: AntigravityActivation;
       try {
         // Asked before each pointer changes: a runner that began stopping activates nothing.
-        activation = await this.store.activate(staging, record, () => !this.stopped);
+        activation = await this.store.activate(staging, record, authorized);
       } catch (error) {
         throw error instanceof AntigravityInstallError ? error
           : new AntigravityInstallError("activation_failed", "The runner couldn't activate the new release.");
@@ -1180,7 +1241,7 @@ export class AntigravitySetupSupervisor {
       // use before; otherwise, or if the runner began stopping, what it replaced is restored.
       const verified = this.stopped ? undefined : await this.runCheck("never", { managedOnly: true });
       const passed = !!verified && !this.stopped && verified.executable?.source === "managed" &&
-        accessRank(verified.status) >= Math.max(before, 1);
+        verified.executable.version === release.version && accessRank(verified.status) >= Math.max(before, 1);
       if (!passed) {
         let restored = true;
         try {
@@ -1214,6 +1275,8 @@ export class AntigravitySetupSupervisor {
       }
       this.readManaged();
       this.latestToken += 1;
+      this.managed.releaseCheck = undefined;
+      this.offeredRelease = undefined;
       this.managed.latest = { version: release.version, checkedAt: this.now() };
       // Provenance for the runner's log and the generation's release.json: what was verified.
       this.options.log?.(`Google Antigravity ${operation.kind}: activated managed v${release.version} ` +

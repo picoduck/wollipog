@@ -5,6 +5,7 @@ import type { AgentDefinition, HarnessUpdateAssessment, HarnessUpdateResultMessa
 import { CLAUDE_CONTROL_CONTRACT_MIN_VERSION, claudeVersionAtLeast } from "./claude-code.js";
 import { versionAtLeast } from "./codex-app-server.js";
 import { launchTargetStillMatches } from "./resolve.js";
+import { applyOrdinary } from "./ordinary-releases.js";
 
 interface Release {
   path: string;
@@ -84,22 +85,38 @@ async function digest(path: string) {
 
 export class HarnessUpdater {
   private busy = false;
+  get running(): boolean { return this.busy; }
 
   async apply(msg: UpdateHarnessMessage, agents: () => readonly AgentDefinition[], idle: () => boolean,
-    rediscover: () => Promise<boolean>): Promise<HarnessUpdateResultMessage["outcome"]> {
+    rediscover: () => Promise<boolean>, supportsOrdinary = false): Promise<HarnessUpdateResultMessage["outcome"]> {
     if (this.busy || !idle()) return "busy";
     this.busy = true;
     let activated = false;
     try {
-      const resolve = () => {
+      // Ordinary updates re-resolve the exact release at dispatch. Admit only fresh
+      // offers, then bound the transfer separately, leaving time for rediscovery.
+      const startedAt = Date.now();
+      const selected = () => {
         const agent = agents().find(a => a.id === msg.agentId && a.installation?.id === msg.installationId);
         if (!agent?.installation?.targetIdentity || agent.source !== "discovered" || agent.context?.kind !== "native" ||
-            agent.command !== agent.installation.path || agent.args.length || agent.bin !== basename(agent.command) ||
+            agent.bin !== basename(agent.installation.path) ||
             !agent.update?.offerId || agent.update.offerId !== msg.offerId ||
             agent.update.status !== "update_available" || agent.update.managedExternally ||
-            Date.now() - agent.update.checkedAt > 600_000 || process.env.WOLLIPOG_HARNESS_UPDATE_CHECKS === "off" ||
+            (agent.update.releaseManager ? startedAt : Date.now()) - agent.update.checkedAt > 600_000 ||
+            process.env.WOLLIPOG_HARNESS_UPDATE_CHECKS === "off" ||
             process.env.WOLLIPOG_HARNESS_UPDATE_PINNED?.split(",").some(x => x.trim() === agent.bin) ||
             !launchTargetStillMatches(agent, agent.context, agent.installation.targetIdentity)) return;
+        return agent;
+      };
+      const candidate = selected();
+      if (candidate?.update?.releaseManager) {
+        if (!supportsOrdinary) return "stale";
+        return await applyOrdinary(candidate,
+          () => Date.now() - startedAt < 330_000 && idle() && selected() === candidate, rediscover, agents);
+      }
+      const resolve = () => {
+        const agent = selected();
+        if (!agent?.installation || agent.command !== agent.installation.path || agent.args.length || !agent.update) return;
         const plan = inspect(agent.command, agent.version);
         if (plan && plan.offerId === msg.offerId && plan.r.from === agent.version &&
             plan.r.to === agent.update.latestKnownCompatibleVersion) return plan;
