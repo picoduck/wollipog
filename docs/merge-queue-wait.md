@@ -240,12 +240,17 @@ Node test IDs hash `<fileId>:<line>:<column>:<title>`; browser test IDs hash
 `<fileId>:<JSON titlePath>`. Titles remain on the checked-out source side. These
 IDs change when source identity changes; compare only compatible suite revisions.
 
-To read projections from natural CI, select at most ten job IDs that the same
-version-2 window collects:
+To read projections from natural CI, select at most 17 job IDs that the same
+version-2 window collects. This covers four Node shards, ten Chromium shards,
+WebKit, Suite Selection Shadow and the optional Windows comparison job in one
+run (16 without Windows). Repeat `--timing-job <id>` for every selected job;
+the cap is derived from `BROWSER_SHARD_COUNT` plus those seven other jobs, and
+overflow fails loudly. For current ten-shard runs, pass `--browser-shards 10`
+explicitly; the historical default remains five:
 
 ```sh
 GITHUB_TOKEN=$(gh auth token) node scripts/merge-queue-wait-report.mjs \
-  --repo picoduck/wollipog --all-events --since <start> --until <end> \
+  --repo picoduck/wollipog --all-events --browser-shards 10 --since <start> --until <end> \
   --timing-job <node-job-id> --timing-job <browser-job-id> --json
 ```
 

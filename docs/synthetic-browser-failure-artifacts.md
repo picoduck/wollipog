@@ -36,8 +36,8 @@ attempt, shard, source head, fixed output paths, byte sizes and SHA-256 digests.
 To validate on CI, dispatch `ci.yml` on the reviewed issue branch with
 `synthetic_failure_artifacts=true`. Only that manual event selects the isolated
 mocked fixture; normal PR, main and merge-group events retain the full suite.
-Each of the five shard projects deliberately fails, exercises retries and publishes
-its own bounded sanitized captures. All five browser jobs and the required aggregate
+Each of the current ten shard projects deliberately fails, exercises retries and publishes
+its own bounded sanitized captures. All ten browser jobs and the required aggregate
 must fail. This is separate from final
 merge verification. Sanitizer and upload wiring must receive cross-model review
 before that first upload is enabled. This does not authorize real hosting-session
@@ -58,9 +58,16 @@ private-URL/error sentinels in trace fields, DOM, resources, context and metadat
 
 ## Verified CI Receipt
 
-This historical receipt predates the duration-based shard projects in #3628.
-Its single failing shard and single artifact describe that recorded run; current
-synthetic dispatches select the probe on all five projects as described above.
+This historical receipt covers the old five-shard layout and predates the
+duration-based shard projects in #3628 and the ten-shard layout in #4229.
+Its single failing shard and single artifact describe only that recorded run;
+current synthetic dispatches select the probe on all ten projects as described above.
+It is not a ten-shard receipt. A new receipt would need all ten browser job IDs
+and failing test results (including retries), successful sanitizer/upload results
+and a bounded artifact for each shard, exact run/attempt/source-head manifests
+with verified sizes and digests, inspection of every retained trace/context pair,
+and the required aggregate's failure. No new dispatch or upload is performed by
+this documentation update.
 
 The first bounded validation used reviewed source head
 `7f8514d922a3d1c4a3d0fd19190f83ad25341696` in

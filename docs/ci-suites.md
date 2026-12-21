@@ -151,10 +151,14 @@ is justified for sampling. Missing shadow output has no effect on full validatio
 
 Use the [existing attempt collector](merge-queue-wait.md) with an explicit UTC
 window and `--all-events`. Its existing `--timing-job` option also accepts the
-shadow job ID. Collect Node, five Chromium, WebKit, the shadow job and (when it
-runs) Windows comparison logs: at most nine selected jobs for one run, below the
-existing ten-job cap. The collector retains its 16 MiB/job redirect/transport
-boundary, ten timing-summary cap and 32,000-character timing-marker limit. The
+shadow job ID. Collect all four Node shards, ten Chromium shards, WebKit, the
+shadow job and (when it runs) Windows comparison logs: 16 selected jobs without
+Windows, or 17 with it. Pass every selected ID in one call with a repeated
+`--timing-job <id>` and `--browser-shards 10`. The bounded cap is 17 jobs, derived
+from `BROWSER_SHARD_COUNT` plus the four Node shards and three other jobs above;
+exceeding it fails the command rather than dropping IDs. The collector retains
+its 16 MiB/job redirect/transport boundary, ten timing-summary cap and
+32,000-character timing-marker limit. The
 additional selection marker is capped at 768,000 characters, 5,000 files and two
 records per job; duplicates cannot become an eligible comparison. Only a pending
 selection line receives the larger buffer; unrelated lines retain the existing
