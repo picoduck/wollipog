@@ -435,13 +435,20 @@ class NativeProviderAuthRecovery implements ProviderAuthRecoveryController {
   private readonly customSpawn: boolean;
   private readonly loginAccounts = new Map<string, { accountId: string; attempt: symbol }>();
   /** Monotonic per-scope generation counter gating positive-cache writes so an in-flight probe
-   * started before invalidation cannot repopulate the cache afterward. Never alters live probe
-   * return values. */
+   * started before invalidation or inspection cannot repopulate the cache afterward. Never alters
+   * live probe return values. */
   private readonly cacheGeneration = new Map<string, number>();
+  /** Monotonic probe-start sequence so an older stalled probe can never overwrite a newer probe's
+   * positive cache entry (e.g. after an out-of-band credential store change). */
+  private nextCacheWriteSeq = 0;
+  /** Highest started sequence of a completed fresh probe per scope, preventing an older stalled
+   * probe from populating the cache even if the newer entry was evicted in between. */
+  private readonly latestFreshSeqByScope = new Map<string, number>();
   /** Short-TTL positive auth cache keyed by scope + credential/binary/file fingerprint so
    * consecutive unpinned new-session launches within 30s skip spawning status probes. */
   private readonly positiveAuthCache = new Map<string, {
     scopeId: string;
+    startedSeq: number;
     observation: ProviderAuthObservation;
     expiresAt: number;
   }>();
@@ -471,7 +478,15 @@ class NativeProviderAuthRecovery implements ProviderAuthRecoveryController {
     }
   }
 
-  private writePositiveAuthCache(cacheKey: string, scopeId: string, observation: ProviderAuthObservation): void {
+  private writePositiveAuthCache(
+    cacheKey: string,
+    scopeId: string,
+    startedSeq: number,
+    observation: ProviderAuthObservation,
+  ): void {
+    const existing = this.positiveAuthCache.get(cacheKey);
+    if (existing && existing.startedSeq > startedSeq) return;
+    if (startedSeq < (this.latestFreshSeqByScope.get(scopeId) ?? 0)) return;
     const now = Date.now();
     if (this.positiveAuthCache.size >= MAX_POSITIVE_AUTH_CACHE_ENTRIES && !this.positiveAuthCache.has(cacheKey)) {
       for (const [key, entry] of this.positiveAuthCache) {
@@ -486,6 +501,7 @@ class NativeProviderAuthRecovery implements ProviderAuthRecoveryController {
     this.positiveAuthCache.delete(cacheKey);
     this.positiveAuthCache.set(cacheKey, {
       scopeId,
+      startedSeq,
       observation,
       expiresAt: now + 30_000,
     });
@@ -650,6 +666,7 @@ class NativeProviderAuthRecovery implements ProviderAuthRecoveryController {
     const cacheable = useRealCache && fingerprint !== null;
     const cacheKey = cacheable ? `${scope.id}\u0000${fingerprint}` : "";
     const startedGeneration = this.cacheGeneration.get(scope.id) ?? 0;
+    const startedSeq = ++this.nextCacheWriteSeq;
     if (cacheable && !options.fresh) {
       const cached = this.positiveAuthCache.get(cacheKey);
       if (cached) {
@@ -685,9 +702,13 @@ class NativeProviderAuthRecovery implements ProviderAuthRecoveryController {
     }
     if (cacheable) {
       if (observation.status === "authenticated") {
-        // Populate the cache only if the scope was not invalidated while this probe was in flight.
+        if (options.fresh && startedSeq > (this.latestFreshSeqByScope.get(scope.id) ?? 0)) {
+          this.latestFreshSeqByScope.set(scope.id, startedSeq);
+        }
+        // Populate the cache only if the scope was not invalidated while this probe was in flight
+        // and no newer probe has already written or superseded it.
         if ((this.cacheGeneration.get(scope.id) ?? 0) === startedGeneration) {
-          this.writePositiveAuthCache(cacheKey, scope.id, observation);
+          this.writePositiveAuthCache(cacheKey, scope.id, startedSeq, observation);
         }
       } else {
         this.invalidateScope(scope.id);
@@ -716,15 +737,10 @@ class NativeProviderAuthRecovery implements ProviderAuthRecoveryController {
       stdout = partial;
     }
     const inspected = claudeInspection({ stdout, stderr: "" }, this.digestKey, this.evidenceVersion);
-    if (inspected.observation.status !== "authenticated") {
-      this.invalidateScope(scope.id);
-    } else {
-      for (const [key, entry] of this.positiveAuthCache) {
-        if (entry.scopeId === scope.id && entry.observation.identityId !== inspected.observation.identityId) {
-          this.positiveAuthCache.delete(key);
-        }
-      }
-    }
+    // Explicit inspection may observe an out-of-band credential change (e.g. keychain switch with
+    // unchanged files). Invalidate the scope's cache generation so neither existing cached entries
+    // nor an older in-flight probe can leave stale account evidence cached afterward.
+    this.invalidateScope(scope.id);
     return { ...inspected, emailSupported: true };
   }
 

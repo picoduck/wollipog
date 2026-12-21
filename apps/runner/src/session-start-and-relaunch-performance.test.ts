@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import childProcess, { type ExecFileOptions } from "node:child_process";
 import { syncBuiltinESMExports } from "node:module";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -909,4 +909,195 @@ test("pinned relaunch bypasses positive auth cache and parks on identity mismatc
   assert.equal(pinnedAfter.providerAuthBlock?.identityMismatch, true, "pinned relaunch must park on mismatch");
   assert.equal(pinnedAfter.status, "input_required");
   assert.deepEqual(deliveredPrompts, [], "queued prompt must never reach the driver under a mismatched account");
+});
+
+test("older stalled positive probe cannot overwrite newer fresh probe or inspection in positiveAuthCache", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "wollipog-auth-cache-order-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const dataDir = join(root, "data");
+  const homeDir = join(root, "home");
+  const stateDir = join(root, "external-state");
+  mkdirSync(dataDir, { recursive: true });
+  mkdirSync(homeDir, { recursive: true });
+  mkdirSync(stateDir, { recursive: true });
+
+  const stateFile = join(stateDir, "account");
+  const gateFile = join(stateDir, "gate");
+  const startedFile = join(stateDir, "started");
+  const fakeClaude = join(root, "claude");
+  writeFileSync(
+    fakeClaude,
+    `#!/bin/sh
+account=$(cat "${stateFile}")
+if [ "$account" = "a" ]; then
+  touch "${startedFile}"
+  while [ -f "${gateFile}" ]; do sleep 0.02; done
+fi
+printf '{"loggedIn":true,"email":"%s@example.test"}\\n' "$account"
+`,
+    { mode: 0o700 },
+  );
+
+  const auth = createRunnerProviderAuthRecovery({ dataDir });
+  const meta = {
+    command: fakeClaude,
+    args: [],
+    driver: "claude-code" as const,
+    context: { kind: "native" as const },
+    env: { HOME: homeDir, CLAUDE_CONFIG_DIR: homeDir },
+  } as unknown as SessionMeta;
+
+  // Case 1: newer fresh probe finishes with B before older stalled probe finishes with A.
+  writeFileSync(stateFile, "a");
+  writeFileSync(gateFile, "");
+  const older1 = auth.revalidate(meta);
+  for (let i = 0; i < 200 && !existsSync(startedFile); i++) await delay(10);
+  assert.ok(existsSync(startedFile), "older probe must start");
+
+  writeFileSync(stateFile, "b");
+  const newer1 = await auth.revalidate(meta, undefined, { fresh: true });
+  assert.equal(newer1.status, "authenticated");
+  assert.ok(newer1.identityId);
+
+  rmSync(gateFile);
+  const olderResult1 = await older1;
+  assert.equal(olderResult1.status, "authenticated");
+  assert.notEqual(olderResult1.identityId, newer1.identityId);
+
+  const cachedAfterFresh = await auth.revalidate(meta);
+  assert.equal(cachedAfterFresh.identityId, newer1.identityId, "older probe must not overwrite newer fresh cache entry");
+
+  // Case 2: live inspection sees C while an older stalled probe for A is in flight.
+  rmSync(startedFile, { force: true });
+  auth.invalidateScope?.(auth.describe(meta)!.id);
+  writeFileSync(stateFile, "a");
+  writeFileSync(gateFile, "");
+  const older2 = auth.revalidate(meta);
+  for (let i = 0; i < 200 && !existsSync(startedFile); i++) await delay(10);
+  assert.ok(existsSync(startedFile), "second older probe must start");
+
+  writeFileSync(stateFile, "c");
+  const inspected = await auth.inspect!(meta);
+  assert.equal(inspected.observation.status, "authenticated");
+  assert.ok(inspected.observation.identityId);
+
+  rmSync(gateFile);
+  const olderResult2 = await older2;
+  assert.notEqual(olderResult2.identityId, inspected.observation.identityId);
+
+  const afterInspect = await auth.revalidate(meta);
+  assert.equal(afterInspect.identityId, inspected.observation.identityId, "older probe must not populate cache after inspection");
+});
+
+test("pinned relaunch bypasses a warm real-process positiveAuthCache entry and detects account switch", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "wollipog-auth-cache-bypass-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const dataDir = join(root, "data");
+  const homeDir = join(root, "home");
+  const stateDir = join(root, "external-state");
+  mkdirSync(dataDir, { recursive: true });
+  mkdirSync(homeDir, { recursive: true });
+  mkdirSync(stateDir, { recursive: true });
+
+  const stateFile = join(stateDir, "account");
+  const countFile = join(stateDir, "count");
+  const fakeClaude = join(root, "claude");
+  writeFileSync(stateFile, "a");
+  writeFileSync(countFile, "");
+  writeFileSync(
+    fakeClaude,
+    `#!/bin/sh
+printf '1\\n' >> "${countFile}"
+account=$(cat "${stateFile}")
+printf '{"loggedIn":true,"email":"%s@example.test"}\\n' "$account"
+`,
+    { mode: 0o700 },
+  );
+
+  // Real-process controller (no injected run/spawn) so positiveAuthCache is genuinely active.
+  const controller = createRunnerProviderAuthRecovery({ dataDir }, undefined, undefined, () => false);
+  const store = new SessionStore(join(dataDir, "sessions"));
+  const deliveredPrompts: string[] = [];
+  const driverFactory = () => {
+    let alive = true;
+    return {
+      pid: 4321,
+      initialize: async () => {},
+      newSession: async () => {},
+      resumeSession: async () => {},
+      prompt: async (text: string) => {
+        deliveredPrompts.push(text);
+        return { stopReason: "end_turn" as const };
+      },
+      cancel: () => {},
+      dispose: () => { alive = false; },
+      isAlive: () => alive,
+      setConfig: () => {},
+      resolvePermission: () => false,
+      agentSessionId: () => "claude-thread-real-cache",
+    };
+  };
+  const mgr = new SessionManager(
+    () => {},
+    () => {},
+    store,
+    "runner-test",
+    undefined,
+    driverFactory as never,
+    dataDir,
+    4,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    [],
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    controller,
+  );
+  t.after(() => mgr.shutdownAll());
+
+  const baseSpec = {
+    workspaceId: "ws_1",
+    workspacePath: root,
+    agentId: "claude-code",
+    command: fakeClaude,
+    args: [],
+    env: { HOME: homeDir, CLAUDE_CONFIG_DIR: homeDir },
+    useWorktree: false,
+    driver: "claude-code" as const,
+    context: { kind: "native" as const },
+  };
+  const probeCount = () => readFileSync(countFile, "utf8").split("\n").filter(Boolean).length;
+
+  // 1. First unpinned launch probes once and seeds positiveAuthCache with account A.
+  assert.equal(await mgr.start({ ...baseSpec, sessionId: "s_pinned_real" }), true);
+  assert.equal(probeCount(), 1, "first launch should probe once");
+  assert.ok(store.readMeta("s_pinned_real")?.providerCredentialIdentityId);
+
+  // 2. Second unpinned brand-new launch hits the warm cache without spawning another probe.
+  assert.equal(await mgr.start({ ...baseSpec, sessionId: "s_unpinned_warm" }), true);
+  assert.equal(probeCount(), 1, "unpinned new launch should reuse warm positiveAuthCache");
+
+  // 3. Switch external account state to B without modifying fingerprinted files, then relaunch
+  //    the stopped pinned session: it must bypass positiveAuthCache, run a live probe, and park.
+  mgr.stop("s_pinned_real");
+  writeFileSync(stateFile, "b");
+  mgr.prompt("s_pinned_real", "must not run under switched account");
+  for (let i = 0; i < 150 && !store.readMeta("s_pinned_real")?.providerAuthBlock?.identityMismatch; i++) {
+    await delay(20);
+  }
+  assert.equal(probeCount(), 2, "pinned relaunch must bypass warm positiveAuthCache and spawn a live probe");
+  assert.equal(store.readMeta("s_pinned_real")?.providerAuthBlock?.identityMismatch, true);
+  assert.equal(store.readMeta("s_pinned_real")?.status, "input_required");
+  assert.deepEqual(deliveredPrompts, [], "queued prompt must not reach the driver after account switch");
 });
