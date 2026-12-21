@@ -1,6 +1,7 @@
 import { Fragment, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
 import { DialogReturnFocusContext } from "./dialog-return-focus.js";
 import { useApi } from "../api-context.js";
+import { cachedPaletteCatalog, refreshPaletteCatalog } from "./palette-catalog.js";
 import { useStoreActions, useStoreSelector, type View } from "../store.js";
 import {
   paletteSections,
@@ -107,7 +108,8 @@ export function CommandPalette({ initialQuery = "", onClose, onOpenShortcuts }: 
   const sessions = useStoreSelector((s) => s.sessions);
   const view = useStoreSelector((s) => s.view);
   const railPreferences = useRailPreferences();
-  const [catalogSessions, setCatalogSessions] = useState(() => new Map(sessions));
+  // The catalog this client already read opens instantly; live sessions overlay it below.
+  const [catalogSessions, setCatalogSessions] = useState(() => cachedPaletteCatalog(api) ?? new Map(sessions));
   const [recent] = useState(() => loadRecentSessions(instanceScope));
   const [q, setQ] = useState(initialQuery);
   // The active row by key, so a section arriving above it (late transcript hits) does not move it.
@@ -144,8 +146,8 @@ export function CommandPalette({ initialQuery = "", onClose, onOpenShortcuts }: 
 
   useEffect(() => {
     let cancelled = false;
-    api.listAllSessions().then(({ sessions: allSessions }) => {
-      if (!cancelled) setCatalogSessions(new Map(allSessions.map((session) => [session.id, session])));
+    refreshPaletteCatalog(api)?.then((catalog) => {
+      if (!cancelled) setCatalogSessions(catalog);
     }).catch(() => {});
     return () => { cancelled = true; };
   }, [api]);
