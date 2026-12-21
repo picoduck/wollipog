@@ -654,6 +654,7 @@ export class AntigravitySetupSupervisor {
     command: string;
     version?: string;
     targetIdentity?: string;
+    managed: boolean;
     context: AntigravityCredentialContext;
     accessObservedAt: number;
   } | null {
@@ -663,6 +664,7 @@ export class AntigravitySetupSupervisor {
           command: verified.command,
           ...(verified.version ? { version: verified.version } : {}),
           ...(verified.targetIdentity ? { targetIdentity: verified.targetIdentity } : {}),
+          managed: verified.managed,
           context: this.credentialContext(verified.managed),
           accessObservedAt: verified.accessObservedAt,
         }
@@ -676,18 +678,20 @@ export class AntigravitySetupSupervisor {
     command: string;
     version?: string;
     targetIdentity?: string;
+    managed: boolean;
     context: AntigravityCredentialContext;
     release: () => void;
   } | null {
     const target = this.launchableTarget();
     if (!target) return null;
-    const { command, version, targetIdentity } = target;
+    const { command, version, targetIdentity, managed } = target;
     this.launchesInUse.set(command, (this.launchesInUse.get(command) ?? 0) + 1);
     let released = false;
     return {
       command,
       ...(version ? { version } : {}),
       ...(targetIdentity ? { targetIdentity } : {}),
+      managed,
       context: target.context,
       release: () => {
         if (released) return;

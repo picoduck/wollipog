@@ -387,3 +387,35 @@ test("an account's recorded profile id is the expected id of acquisitions that n
   const close = registry.close(); const shutdown = port.execute(3);
   port.reply("receipt", shutdown); port.reply("done", shutdown); assert.equal(await close, true);
 });
+
+test("only a successful acquire_reference reply may carry a valid homeDigest (#5346)", async () => {
+  const f = fixture();
+  const digest = "b".repeat(64);
+  const refPromise = f.registry.acquireHomeReference("/private/home", "claude");
+  f.port.ready();
+  const op = f.port.execute();
+  for (const kind of ["receipt", "done"] as const) f.port.reply(kind, op, { homeDigest: digest });
+  const ref = await refPromise;
+  assert.equal(ref.homeDigest, digest);
+
+  // Changing homeDigest between receipt and done poisons the worker.
+  const changed = f.registry.acquireHomeReference("/private/home", "claude");
+  const op2 = f.port.execute(1);
+  f.port.reply("receipt", op2, { homeDigest: digest });
+  f.port.reply("done", op2, { homeDigest: "c".repeat(64) });
+  await assert.rejects(changed, /changed completion receipt/);
+
+  // Missing homeDigest on acquire_reference poisons the worker.
+  const f2 = fixture();
+  const missing = f2.registry.acquireHomeReference("/private/home", "claude");
+  f2.port.ready();
+  f2.port.reply("receipt", f2.port.execute(), {});
+  await assert.rejects(missing, /unexpected home digest/);
+
+  // Smuggled homeDigest on acquire (non-reference) poisons the worker.
+  const f3 = fixture();
+  const smuggled = f3.registry.acquireHome("/private/home", "claude");
+  f3.port.ready();
+  f3.port.reply("receipt", f3.port.execute(), { homeDigest: digest });
+  await assert.rejects(smuggled, /unexpected home digest/);
+});

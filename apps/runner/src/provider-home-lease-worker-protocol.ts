@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { validProviderHomeBlockingProcess, type ProviderHomeBlockingProcess } from "@wollipog/protocol";
 /** Control frames contain no canonical snapshots or private acquisition/completion tokens. */
 export const LEASE_WORKER_LIMITS = { pending: 64, requestBytes: 64 * 1024, responseBytes: 4096, deadlineMs: 300_000, heartbeatDelayMs: 500 } as const;
@@ -120,7 +121,7 @@ export interface LeaseWorkerExecute {
 export interface LeaseWorkerAccept { kind: "accept"; epoch: string; id: string; cancel: boolean }
 export type LeaseWorkerReply =
   | { kind: "ready"; epoch: string; pid: number; clock: typeof LEASE_WORKER_CLOCK }
-  | { kind: "receipt" | "done"; epoch: string; id: string; ok: boolean; value: boolean; error?: LeaseWorkerError; profileId?: string; inspection?: LeaseWorkerInspection }
+  | { kind: "receipt" | "done"; epoch: string; id: string; ok: boolean; value: boolean; error?: LeaseWorkerError; profileId?: string; inspection?: LeaseWorkerInspection; homeDigest?: string }
   | { kind: "diagnostic"; epoch: string; event: "provider_home_checkpoint_unavailable" | "provider_home_release_unpublished" | "provider_home_boundary_recovered"; leaseId: string; message: string };
 
 const PROFILE_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
@@ -130,6 +131,15 @@ export function validLeaseWorkerReplyProfileId(value: unknown): value is string 
   return typeof value === "string" && PROFILE_ID.test(value);
 }
 const DIGEST = /^[a-f0-9]{64}$/u;
+/** One-way digest of a canonical physical provider HOME path for lease-binding verification. */
+export function providerHomeDigest(home: string): string {
+  const normalized = process.platform === "win32" ? home.toLowerCase() : home;
+  return createHash("sha256").update(normalized).digest("hex");
+}
+/** A `homeDigest` crosses back only on a successful `acquire_reference` reply. */
+export function validLeaseWorkerReplyHomeDigest(value: unknown): value is string {
+  return typeof value === "string" && DIGEST.test(value);
+}
 const TIMESTAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z$/u;
 /** An `inspection` crosses back only on a successful `lease_inspect` reply, in exactly this shape. */
 export function validLeaseWorkerInspection(value: unknown): value is LeaseWorkerInspection {

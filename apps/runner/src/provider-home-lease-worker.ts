@@ -6,7 +6,7 @@ import { isLeaseRunnerMarker } from "./provider-home-lease-evidence.js";
 import { isLeaseContainmentEvidence } from "./provider-home-lease-containment.js";
 import { LeaseIoError } from "./provider-home-lease-io.js";
 import { ProviderCredentialImportRefusal } from "./provider-credential-import.js";
-import { boundedLeaseWorkerFrame, isLeaseWorkerAcquisition, leaseWorkerFrameKeys, LEASE_WORKER_CLOCK, LEASE_WORKER_LIMITS, LEASE_WORKER_REFERENCE_LIMIT, validLeaseWorkerOperation, type LeaseWorkerExecute, type LeaseWorkerAccept, type LeaseWorkerError, type LeaseWorkerReply } from "./provider-home-lease-worker-protocol.js";
+import { boundedLeaseWorkerFrame, isLeaseWorkerAcquisition, leaseWorkerFrameKeys, LEASE_WORKER_CLOCK, LEASE_WORKER_LIMITS, LEASE_WORKER_REFERENCE_LIMIT, providerHomeDigest, validLeaseWorkerOperation, type LeaseWorkerExecute, type LeaseWorkerAccept, type LeaseWorkerError, type LeaseWorkerReply } from "./provider-home-lease-worker-protocol.js";
 
 /** Only the fixed source/SEA entry starts this worker; there is no public RPC/CLI entry. */
 export function runProviderHomeLeaseWorker(): void {
@@ -81,7 +81,9 @@ export function runProviderHomeLeaseWorker(): void {
           if (op.method === "acquire_reference" && references.size >= LEASE_WORKER_REFERENCE_LIMIT) reply.error = "busy";
           else {
             const acquisition = registry.acquireHomeWithReceipt(op.home, op.provider, op.profile);
-            reply.value = acquisition.first; prepared.cancel = acquisition.cancel;
+            reply.value = acquisition.first;
+            if (op.method === "acquire_reference") reply.homeDigest = providerHomeDigest(acquisition.home);
+            prepared.cancel = acquisition.cancel;
           }
         } else if (op.method === "profile_adopt" || op.method === "profile_revoke" || op.method === "profile_retire" || op.method === "profile_create") {
           // Grants name the attested instance this worker was started for, never a frame value.
@@ -150,6 +152,7 @@ export function runProviderHomeLeaseWorker(): void {
       if (message.cancel && reply.ok && isLeaseWorkerAcquisition(request.operation.method)) {
         const released = cancel?.() === true;
         reply.ok = false; reply.value = false; reply.error = released ? "cancelled" : "cancel_release_failed";
+        delete reply.homeDigest;
       }
       timely(deadline);
       send({ ...reply, kind: "done" });
