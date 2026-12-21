@@ -18365,6 +18365,9 @@ export class SessionsService {
       const gitlab = campaignRepositoryLocation(snapshot.repository)?.forge === "gitlab";
       publicationPlace = this.publicationPlace(route);
       if (!publicationPlace) {
+        if (route.external) return fail(lookOnly
+          ? "Publication is uncertain. Reconnect the requesting session's runner to observe only. Do not recreate it."
+          : "Reconnect the requesting session's runner and restore its workspace before retrying. Nothing was written.", 409);
         if (lookOnly) return fail("Publication is uncertain. Reconnect the target Location and call execute_workflow_decision to observe only. Do not recreate it.", 409);
         if (gitlab) return this.gitlabPublicationUnavailable(route);
         return fail(`No Location of ${snapshot.repository} is online on a runner that can create its issues, and no other login stands in; nothing was published. The approval still stands: retry once one is.`, 409);
@@ -18377,7 +18380,7 @@ export class SessionsService {
       if (approved && (publicationPlace.runnerId !== approved.runnerId || publicationPlace.workspaceId !== approved.workspaceId ||
           issueEvidenceDigest(publicationPlace.workspacePath) !== approved.workspaceDigest ||
           !runnerSupportsProtocol(this.db.getRunner(approved.runnerId)?.protocolVersion, gitlab ? "gitlabPublicationIdentity" : "githubPublicationIdentity"))) {
-        return fail(lookOnly ? "Publication is uncertain. Restore the original Location to observe the issue. Do not recreate it."
+        return fail(lookOnly ? "Publication is uncertain. Restore the original publication route to observe the issue. Do not recreate it."
           : "The approved publication route changed. Restore it or request fresh approval. Nothing was written.", 409);
       }
       const identity = approved ? { publisher: { login: approved.login, accountId: approved.accountId, ...(approved.gitlab ? { gitlab: approved.gitlab } : {}) } } : {};

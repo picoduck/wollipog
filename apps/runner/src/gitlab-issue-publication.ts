@@ -91,6 +91,8 @@ export async function gitlabIssuePublication(action: Publication, origin: { host
   const run = publicationReader(glab);
   const changed = { outcome: "refused" as const, refusal: { reason: "repository_mismatch" as const,
     summary: "The approved GitLab account or project changed. Request fresh approval." } };
+  const unavailable = { outcome: "refused" as const, refusal: { reason: "forge_unavailable" as const,
+    summary: `Check glab login and project access at ${origin.host}. GitLab could not verify the publication.` } };
   let project: GitlabProject;
   try {
     if (action.publisher) {
@@ -106,8 +108,7 @@ export async function gitlabIssuePublication(action: Publication, origin: { host
       }
     } else project = await readGitlabProject(run, origin, fail);
   } catch {
-    return { outcome: "refused", refusal: { reason: "forge_unavailable",
-      summary: `Check glab login and project access at ${origin.host}. GitLab could not verify the publication.` } };
+    return unavailable;
   }
   if (action.kind === "issue_publication_observe") {
     const candidates = action.issue === undefined
@@ -124,7 +125,8 @@ export async function gitlabIssuePublication(action: Publication, origin: { host
   return steps.withPayloadFile(payload, async (path) => {
     if (action.publisher) {
       const current = await inspectGitlabPublisher(glab, origin, action.labels).catch(() => null);
-      if (!current || !samePublisher(action.publisher, current.publisher)) return changed;
+      if (!current) return unavailable;
+      if (!samePublisher(action.publisher, current.publisher)) return changed;
     }
     if (!steps.fence()) return { outcome: "uncertain" };
     const result = await glab(["api", `projects/${project.id}/issues`, "--hostname", project.host,

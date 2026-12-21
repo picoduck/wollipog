@@ -6337,6 +6337,10 @@ test("#5358 only the owner can approve one external GitLab publication through t
     version(RUNNER_CAPABILITY_MIN_PROTOCOL.gitlabPublicationIdentity - 1);
     assert.equal((await perform(d)).ok, false);
     version(PROTOCOL_VERSION);
+    const online = h.hub.isRunnerOnline;
+    h.hub.isRunnerOnline = () => false;
+    assert.match((await perform(d)).error ?? "", /requesting session's runner/);
+    h.hub.isRunnerOnline = online;
     assert.deepEqual(calls, ["issue_publication"]);
     for (let attempt = 0; attempt < 3; attempt++) {
       const uncertain = (await perform(d)).data!;

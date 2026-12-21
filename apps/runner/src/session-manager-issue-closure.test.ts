@@ -1461,6 +1461,7 @@ test("#5358 external GitLab verifies the requester and project and fences uncert
   const issue = { id: 300, iid: 17, project_id: 73, web_url: project.web_url + "/-/issues/17", title: action.title, description: action.body,
     state: "opened", updated_at: "2026-10-01T10:00:00Z", assignees: [], labels: ["api", "bug"], author: { ...user }, issue_type: "issue" };
   let configured = false, lose = false, duplicate = false, changedDuringSearch = false, visible = false;
+  let unavailableLabels = false;
   let override: Record<string, unknown> = {};
   let writes = 0, apiCalls = 0;
   const glab: GhRunner = async args => {
@@ -1481,7 +1482,10 @@ test("#5358 external GitLab verifies the requester and project and fences uncert
     }
     if (args[1] === "user") return answer(user);
     if (args[1] === "projects/outside%2Fgroup%2Fproject") return answer(project);
-    if (args[1]?.startsWith("projects/73/labels?")) return answer([{ name: "bug" }, { name: "api" }]);
+    if (args[1]?.startsWith("projects/73/labels?")) {
+      if (unavailableLabels) throw new Error("rate limited");
+      return answer([{ name: "bug" }, { name: "api" }]);
+    }
     if (args[1]?.includes("/issues?")) {
       if (changedDuringSearch) user.id++;
       if (duplicate && args[1].includes("search=Repair")) return answer([{ ...issue, title: "repair" }]);
@@ -1513,6 +1517,9 @@ test("#5358 external GitLab verifies the requester and project and fences uncert
   assert.equal((await run(action)).refusal?.reason, "repository_mismatch");
   changedDuringSearch = false;
   user.id = 42;
+  unavailableLabels = true;
+  assert.equal((await run(action)).refusal?.reason, "forge_unavailable");
+  unavailableLabels = false;
   assert.equal(writes, 0);
   lose = true;
   assert.equal((await run(action)).outcome, "uncertain");
