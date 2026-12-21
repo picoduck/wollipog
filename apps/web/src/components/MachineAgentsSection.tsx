@@ -101,13 +101,16 @@ function AgentDetailsDialog({ agent, name, machineName, runner, online, returnFo
   };
   const offerId = agent.update?.offerId;
   const installation = agent.installation;
-  const release = agent.update?.latestKnownCompatibleVersion;
+  const manager = agent.update?.releaseManager;
+  const release = manager ? agent.update?.latestPublishedVersion : agent.update?.latestKnownCompatibleVersion;
   const update = offerId && installation && release && agent.source === "discovered" &&
     agent.context?.kind === "native" && agent.update?.status === "update_available" &&
-    !agent.update.managedExternally && runnerSupportsProtocol(runner.protocolVersion, "harnessUpdates")
+    !agent.update.managedExternally && runnerSupportsProtocol(runner.protocolVersion, manager ? "verifiedHarnessReleases" : "harnessUpdates")
     ? () => void confirm({
       title: "Update Harness",
-      message: `Activate ${name} version ${release} on ${machineName} for new sessions? The previous file will stay on this Machine.`,
+      message: manager
+        ? `Update ${agent.name} on ${machineName} from v${agent.version} to v${release} using ${agent.update?.evidenceSource}? Compatibility will be checked after activation.`
+        : `Activate ${name} version ${release} on ${machineName} for new sessions? The previous file will stay on this Machine.`,
       details: <div className="code-well"><pre>{installation.path}</pre></div>,
       confirmLabel: "Update Harness",
       progress: "Verifying files, activating the release and rediscovering the harness…",

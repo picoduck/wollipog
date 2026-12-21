@@ -1666,6 +1666,8 @@ const PROTOCOL_VERSION_HISTORY: readonly number[] = [
   // 442: Campaign cleanup can report scheduled worktree retirement retries (#5354).
   442,
   // v443 slot
+  // 443: Bind Antigravity updates and ordinary harness releases to verified offers.
+  443,
   // v444 slot
   // v445 slot
   // v446 slot

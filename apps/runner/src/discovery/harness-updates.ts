@@ -1,4 +1,5 @@
 import { managedAssessment } from "./managed-harness.js";
+import { ordinaryAssessment } from "./ordinary-releases.js";
 import { existsSync, realpathSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import type { AgentContext, HarnessUpdateAssessment } from "@wollipog/protocol";
@@ -178,8 +179,14 @@ export async function checkHarnessUpdate(
     const managed = await managedAssessment(binary.path, installedVersion, installedCompatible);
     if (managed) return managed;
   }
+  if (context.kind === "native" && installedVersion && (harness === "claude" || harness === "codex" && packageName)) {
+    const ordinary = await ordinaryAssessment({ path: binary.path, launch: binary.launch, version: installedVersion,
+      manager: harness === "claude" ? "claude_native" : "codex_npm" }, installedCompatible);
+    if (ordinary) return ordinary;
+  }
   const selfUpdate = harness === "codex" && await codexOffersSelfUpdate(binary, context, run, observer);
   const managerGuidance = originalManagerGuidance(packageName, selfUpdate, binary, context);
+  const nativeClaude = harness === "claude" && !packageName && binary.path.endsWith("/.local/bin/claude");
   if (!packageName) return {
     status: !installedVersion ? "version_unknown" : installedVersion.includes("-")
       ? "preview_channel" : "managed_externally",
@@ -189,7 +196,9 @@ export async function checkHarnessUpdate(
     channel: installedVersion?.includes("-") ? "preview" : installedVersion ? "stable" : "unknown",
     evidenceSource: "Executable installation provenance",
     managedExternally: true,
-    guidance: managerGuidance,
+    guidance: nativeClaude
+      ? "Check the launcher target and update policy. For an Anthropic native install, use the native updater for this exact copy. " + REDISCOVER
+      : managerGuidance,
   };
   const args = ["view", packageName, "dist-tags", "--json"];
   let result: ExecResult | null = null;

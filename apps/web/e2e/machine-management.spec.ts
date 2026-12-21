@@ -1937,6 +1937,22 @@ test("keyboard default actions keep focus on the account menu after delayed save
   await expect(more).toBeFocused();
 });
 
+for (const width of [1280, 390]) {
+  test(`ordinary release confirmation names the installation and source at ${width}px`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 844 });
+    await page.goto(`/machine-management-e2e.html?${DESIGN_WORKSTATION}&ordinaryRelease`);
+    await page.evaluate(() => window.__WOLLIPOG_MACHINE_E2E__.setAgentAvailabilityScenario("managed-update"));
+    await agentRow(page, "Codex App Server (v0.199.0)").click();
+    await page.getByRole("button", { name: "Update…", exact: true }).click();
+    const dialog = page.getByRole("dialog", { name: "Update Harness" });
+    for (const text of ["Design Workstation", "npm registry", "v0.210.0", "/.nvm/versions/node/v24.0.0/bin/codex"]) {
+      await expect(dialog).toContainText(text);
+    }
+    await dialog.getByRole("button", { name: "Update Harness" }).click();
+    await expect(page.getByText(/Rediscovery verified version 0.210.0/).first()).toBeVisible();
+  });
+}
+
 test("a dismissed harness release keeps its exact Update action in Agent Details", async ({ page }) => {
   const report = () => page.evaluate(() => window.__WOLLIPOG_MACHINE_E2E__.setAgentAvailabilityScenario("managed-update"));
   await report();

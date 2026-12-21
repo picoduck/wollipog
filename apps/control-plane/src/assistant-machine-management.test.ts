@@ -429,6 +429,19 @@ test("only dashboard operators can activate a live Machine's exact release once"
     assert.deepEqual(request, { type: "update_harness", runnerId: id, requestId: request.requestId, ...body });
     h.hub.resolveRunnerRequest({ type: "harness_update_result", requestId: request.requestId, outcome: "verified" }, id);
     assert.deepEqual((await first).body, { version: "1.2.3" });
+    const update = metadata.agents[0]!.update!;
+    update.releaseManager = "codex_npm";
+    update.latestPublishedVersion = "1.2.4";
+    delete update.latestKnownCompatibleVersion;
+    h.db.registerRunner(metadata, Date.now(), RUNNER_CAPABILITY_MIN_PROTOCOL.verifiedHarnessReleases - 1);
+    assert.equal((await run()).status, 409);
+    h.db.registerRunner(metadata, Date.now(), PROTOCOL_VERSION);
+    assert.equal((await run({ ...body, offerId: "b".repeat(64) })).status, 409);
+    assert.equal(h.sent.length, 1);
+    const ordinary = run();
+    const second = h.sent[1] as { requestId: string };
+    h.hub.resolveRunnerRequest({ type: "harness_update_result", requestId: second.requestId, outcome: "verified" }, id);
+    assert.deepEqual((await ordinary).body, { version: "1.2.4" });
     h.offline();
     assert.equal((await run()).status, 409);
   } finally { h.db.close(); }

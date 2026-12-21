@@ -1144,7 +1144,8 @@ function publishAntigravitySetupOnRegistration(): void {
 }
 /** A control plane before v404 refuses the managed install fields, so they are left out for it. */
 function antigravitySetupForPeer(setup: ReturnType<AntigravitySetupSupervisor["current"]>) {
-  return antigravitySetupForControlPlane(setup, runnerSupportsProtocol(controlPlaneProtocolVersion, "antigravityManagedInstall"));
+  return antigravitySetupForControlPlane(setup, runnerSupportsProtocol(controlPlaneProtocolVersion, "antigravityManagedInstall"),
+    runnerSupportsProtocol(controlPlaneProtocolVersion, "verifiedHarnessReleases"));
 }
 const providerCredentialImportSupported = providerCredentialImportHostSupported();
 /** The executable an Antigravity launch runs and its credential context (#4779): the setup's
@@ -2607,6 +2608,9 @@ function runDiscovery(refreshModels = false, refreshSubscriptionUsage = true): P
 }
 
 async function discoverAndPublish(refreshModels: boolean, refreshSubscriptionUsage: boolean): Promise<readonly AgentDefinition[]> {
+  if (registered && runnerSupportsProtocol(controlPlaneProtocolVersion, "verifiedHarnessReleases")) {
+    void antigravitySetup.refreshReleaseIfDue().catch(() => log("Antigravity release check failed."));
+  }
   // Google Antigravity's row comes from its setup, not from this pass. A setup that found no agy
   // re-checks here once one appears; its outcome publishes the row as Check Again's does.
   void antigravitySetup.recheckIfRuntimeAppeared().catch((error) =>
@@ -3696,11 +3700,13 @@ function handleCommand(msg: ControlPlaneToRunner): void {
       const connection = ws;
       void harnessUpdater.apply(msg, () => metadata.agents,
         () => registered && ws === connection && ws?.readyState === WebSocket.OPEN &&
-          discoveryCoordinator.idle && sessions.liveSessionIds().length === 0,
+          discoveryCoordinator.idle && sessions.liveSessionIds().length === 0 &&
+          antigravitySetup.current().managedInstall?.operation?.status !== "running",
         async () => {
           await runDiscovery(false, false);
           return discoveryCoordinator.idle;
-        }).then(outcome => sendUp({ type: "harness_update_result", requestId: msg.requestId, outcome }));
+        }, runnerSupportsProtocol(controlPlaneProtocolVersion, "verifiedHarnessReleases"))
+        .then(outcome => sendUp({ type: "harness_update_result", requestId: msg.requestId, outcome }));
       break;
     }
     case "rediscover":
@@ -3730,7 +3736,13 @@ function handleCommand(msg: ControlPlaneToRunner): void {
             reply({ ok: false, error: "Update the control plane to install Google Antigravity from Connections." });
             break;
           }
-          antigravitySetup.startInstall();
+          const connection = ws;
+          antigravitySetup.startInstall({
+            legacyControlPlane: !runnerSupportsProtocol(controlPlaneProtocolVersion, "verifiedHarnessReleases"),
+            offerId: msg.offerId,
+            idle: () => registered && ws === connection && ws?.readyState === WebSocket.OPEN &&
+              !harnessUpdater.running && sessions.liveSessionIds().length === 0,
+          });
         } else {
           reply({ ok: false, error: "Unknown Google Antigravity setup action." });
           break;
@@ -5235,7 +5247,11 @@ void antigravitySetup.check("if_managed");
 // Claude Code can update itself while the runner remains connected. A bounded periodic pass
 // notices the new version and refreshes its flags/auth/slash commands; model discovery is already
 // keyed by version, so a changed binary automatically bypasses the prior version's cache entry.
-discoveryTimer = setInterval(() => void runDiscovery(false, false), DISCOVERY_REFRESH_MS);
+// Activation does its own rediscovery. A periodic pass mid-download would replace
+// the selected snapshot and spuriously invalidate an otherwise unchanged offer.
+discoveryTimer = setInterval(() => {
+  if (!harnessUpdater.running) void runDiscovery(false, false);
+}, DISCOVERY_REFRESH_MS);
 discoveryTimer.unref?.();
 // Registration waits for deterministic runner-owned target checks. Missing adapters/images/checks
 // stay visible as unavailable; only an unexpected registry failure aborts startup.
