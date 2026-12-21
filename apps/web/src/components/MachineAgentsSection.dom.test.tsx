@@ -393,7 +393,7 @@ const updatesLines = (details: HTMLElement) => {
 test("the Updates fact gives the release guidance on its info button for every assessment, Ready or not (#3523)", async () => {
   const states: Array<[string, NonNullable<AgentDefinition["update"]>]> = [
     ["New Release Published", assessment("update_available", "A newer release is published, but compatibility with this Machine has not been verified.")],
-    ["Check Failed", assessment("check_failed", "The release check could not complete. Select Rediscover for a native Machine, or Reconnect for an SSH Machine after active sessions finish.")],
+    ["Check Failed", assessment("check_failed", "The release check could not complete. Select Rediscover Agents in Machine Actions.")],
     ["Pinned by Machine Policy", assessment("managed_externally", "Ask the Machine operator to change the pin before planning an upgrade.",
       { evidenceSource: "Machine pinned-version policy" })],
     ["Checks Disabled by Machine Policy", assessment("managed_externally", "Ask the Machine operator whether manual upgrades are permitted.",
