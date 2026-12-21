@@ -66,6 +66,11 @@ for (const surface of ["card", "composer", "card-to-composer"] as const) {
         }
         await card.getByRole("button", { name: "Next", exact: true }).click();
         if (answer === "both") {
+          // A phone's card hands the words-only note to the composer.
+          if (surface === "card-to-composer") {
+            await card.locator(".question-handoff").click();
+            card = page.locator(".composer-answer");
+          }
           await card.getByRole("textbox").fill("Keep the logs.");
         }
         await card.getByRole("button", { name: "Submit Answers", exact: true }).click();
@@ -132,7 +137,14 @@ for (const answer of ["option", "text", "both", "dismiss"] as const) {
         await form.getByRole("textbox").fill("Use bounded retries.");
       } else await form.getByRole("radio", { name: /^Stop and Report/ }).click();
       await form.getByRole("button", { name: "Next", exact: true }).click();
-      if (answer === "both") await form.getByRole("textbox").fill("Keep the logs.");
+      if (answer === "both") {
+        // A phone's card hands the words-only note to the composer.
+        if (viewport.width < 500 && form === card) {
+          await card.locator(".question-handoff").click();
+          form = composer;
+        }
+        await form.getByRole("textbox").fill("Keep the logs.");
+      }
       await form.getByRole("button", { name: "Submit Answers", exact: true }).click();
     }
     await expect.poll(() => bodies).toEqual([{

@@ -942,11 +942,26 @@ test("a touch phone types Something Else in a growing field, with the options be
         runner: { kind: "other", value: "I restarted it. Check again before replacing anything." },
       });
       assert.equal(storedQuestionStep("session-1", key), 1);
-      // A question without options is not Something Else: its field is the composer's line.
-      assert.equal(answerInput(container).tagName, "INPUT");
-      assert.ok(container.querySelector(".usage-probe"), "the usage triggers are back");
+      // A question that asks only for words grows the same way, named by the question alone, with
+      // Show Question in Show Options' place.
+      const wordsField = answerInput(container) as unknown as HTMLTextAreaElement;
+      assert.equal(wordsField.tagName, "TEXTAREA");
+      assert.equal(section.querySelector(".answer-kind")?.textContent, "Answering Question 2 of 2");
+      assertNoDomNode(section.querySelector(".answer-own"), "not Something Else");
+      assert.deepEqual(wordsField.getAttribute("aria-labelledby")!.split(" ").map((id) => domWindow.document.getElementById(id)?.textContent),
+        ["Anything else to pass on?"]);
+      assertNoDomNode(container.querySelector(".usage-probe"), "the usage triggers still step aside");
+      const questionToggle = buttonNamed(container, "Show Question");
+      assert.equal(questionToggle.getAttribute("aria-expanded"), "false");
+      await act(async () => questionToggle.click());
+      assert.equal(buttonNamed(container, "Hide Question").getAttribute("aria-expanded"), "true");
 
-      await act(async () => setFieldValue(answerInput(container), "Nothing else."));
+      await act(async () => setFieldValue(wordsField, "Nothing else."));
+      // Shift+Enter is a new line here too.
+      await act(async () => {
+        wordsField.dispatchEvent(new domWindow.KeyboardEvent("keydown", { key: "Enter", shiftKey: true, bubbles: true, cancelable: true }) as never);
+      });
+      assert.equal(calls.length, 0);
       await act(async () => { buttonNamed(container, "Submit Answers").click(); await tick(); });
       assert.deepEqual(calls, [{
         requestId: "ask-own-answer",
@@ -1024,7 +1039,9 @@ test("a touch phone dictates Something Else into the answer, and a step change e
 
       await act(async () => press(answerInput(container), "Enter"));
       assert.equal(recognition.aborted, true, "Next ends dictation, so no phrase lands in the next step");
-      assertNoDomNode(container.querySelector(".answer-mic"), "the next step is not Something Else");
+      // The next step asks only for words, so it has a mic of its own, idle.
+      assert.equal(buttonNamed(container, "Dictate").getAttribute("aria-pressed"), "false");
+      assert.equal((answerInput(container) as unknown as HTMLTextAreaElement).value, "", "no phrase carried over");
     } finally {
       await act(async () => root.unmount());
       container.remove();

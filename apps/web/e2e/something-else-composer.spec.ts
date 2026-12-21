@@ -79,6 +79,47 @@ test.describe("Something Else on a touch phone (#4714)", () => {
     await expect(card.locator(".question-input")).toBeVisible();
     await expect(page.locator(".composer-answer")).toHaveCount(0);
   });
+
+  test("a question that asks only for words is typed in the composer too, never in a field on the card", async ({ page }) => {
+    await page.goto("/agent-questions-e2e.html?set=words-only&composer=1");
+    await openMobileQuestion(page);
+    const card = page.locator(".request-dock .question-card");
+    await expect(card.locator(".question-input")).toHaveCount(0);
+    const handoff = card.locator(".question-handoff");
+    await expect(handoff).toHaveText("Type your answer");
+    await handoff.tap();
+
+    await expect(card).toHaveCount(0);
+    const answer = page.locator(".composer-answer");
+    await expect(answer.locator(".answer-kind")).toHaveText("Answering the Question");
+    await expect(answer.locator(".answer-own")).toHaveCount(0);
+    const field = answer.locator("textarea.composer-answer-input");
+    await expect(field).toBeFocused();
+    await expect(field).toHaveAttribute("enterkeyhint", "send");
+    await expect(answer.locator(".answer-context")).toBeHidden();
+
+    await field.fill(ANSWER);
+    expect(await field.evaluate((element) => element.scrollWidth <= element.clientWidth), "nothing scrolls sideways").toBe(true);
+    // A software keyboard leaves the page a short viewport: the field and Submit Answers stay in it.
+    await page.setViewportSize({ width: 390, height: 420 });
+    await field.focus();
+    await expect(field).toBeInViewport();
+    await expect(answer.getByRole("button", { name: "Submit Answers", exact: true })).toBeInViewport();
+
+    // Show Question opens the question whole with its context.
+    await answer.getByRole("button", { name: "Show Question", exact: true }).tap();
+    await expect(answer.locator(".answer-context")).toBeVisible();
+    await answer.getByRole("button", { name: "Hide Question", exact: true }).tap();
+    await expect(answer.locator(".answer-context")).toBeHidden();
+
+    await answer.getByRole("button", { name: "Submit Answers", exact: true }).tap();
+    await expect.poll(() => page.evaluate(() => window.agentQuestionCalls)).toEqual([{
+      sessionId: expect.any(String),
+      requestId: "ask-1",
+      answers: { evidence: ANSWER },
+      action: "submit",
+    }]);
+  });
 });
 
 test("a fine pointer keeps the card's Something Else field (#4714)", async ({ page }) => {

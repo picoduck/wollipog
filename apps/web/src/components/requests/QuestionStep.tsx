@@ -49,9 +49,11 @@ export const QUESTION_CARD_COPY = {
   exitAnswerMode: "Exit Answer Mode",
   showContext: "Show Context",
   showAnswer: "Show Answer",
-  // A touch phone types Something Else in the composer (#4714).
+  // A touch phone types Something Else in the composer (#4714), and a question that asks only for words.
   showOptions: "Show Options",
   hideOptions: "Hide Options",
+  showQuestion: "Show Question",
+  hideQuestion: "Hide Question",
   dictate: "Dictate",
   stopDictating: "Stop Dictating",
   nothingChosen: "Nothing chosen yet",
@@ -86,6 +88,13 @@ export function answeringStepLabel(step: number, count: number): string {
  * field and the keyboard that format brings. */
 export function questionTypesWords(question: AgentQuestion): boolean {
   return !question.secret && (question.inputFormat === undefined || question.inputFormat === "text");
+}
+
+/** Whether the step's answer is words that a touch phone types in the composer's growing field:
+ * Something Else chosen (#4714), or a question with no options that asks only for words. */
+export function questionAnswerTypedInWords(question: AgentQuestion, draft: QuestionResponseDraft | undefined): boolean {
+  return isAnswerableAgentQuestion(question) && questionTypesWords(question) &&
+    (question.options.length === 0 || questionOtherChosen(question, draft));
 }
 
 /** The dim line above a question: its header, then "Choose one", "Choose any" or "Optional". */
@@ -201,9 +210,10 @@ export function QuestionChoiceRows({
  * In Composer Response the docked card is compact and the question is answered in the composer
  * (#2212), so this body is the Interactive Form's alone.
  *
- * On a touch phone whose composer can answer (`onTypeInComposer`), a Something Else answer in words
- * is typed there instead (#4714): the card shows what has been typed so far, or what to type, as a
- * button that opens the composer again, never a field of its own.
+ * On a touch phone whose composer can answer (`onTypeInComposer`), an answer in words is typed there
+ * instead: Something Else (#4714), or a question with no options that asks only for words. The card
+ * shows what has been typed so far, or what to type, as a button that opens the composer, never a
+ * field of its own, which the keyboard would squeeze out of the docked card.
  */
 export function QuestionStep({
   question,
@@ -232,14 +242,13 @@ export function QuestionStep({
   showKeyHints: boolean;
   onChoose: (choice: QuestionChoice) => void;
   onText: (value: string) => void;
-  /** Opens the composer to type Something Else (#4714). Given only on a touch phone. */
+  /** Opens the composer to type an answer in words (#4714). Given only on a touch phone. */
   onTypeInComposer?: () => void;
 }) {
   const otherChosen = questionOtherChosen(question, draft);
   const choices = question.options.length > 0;
   const answerable = isAnswerableAgentQuestion(question);
-  const typedInComposer = onTypeInComposer !== undefined && choices && otherChosen && answerable &&
-    questionTypesWords(question);
+  const typedInComposer = onTypeInComposer !== undefined && questionAnswerTypedInWords(question, draft);
   const textField = answerable && (!choices || otherChosen) && !typedInComposer;
   const names = [ids.header, ids.title].filter((id): id is string => Boolean(id)).join(" ");
   const descriptions = (...extra: Array<string | null>) =>
@@ -274,12 +283,13 @@ export function QuestionStep({
           />
         )}
         {typedInComposer && (
-          // Named "Something Else" and what has been typed, as the field it stands in for would be.
+          // Named as the field it stands in for would be ("Something Else", or the question), then
+          // what has been typed.
           <button
             type="button"
             className="question-handoff"
             data-session-request-control={`question:${question.id}:input`}
-            aria-labelledby={`${ids.somethingElse} ${ids.somethingElse}-text`}
+            aria-labelledby={`${choices ? ids.somethingElse : names} ${ids.somethingElse}-text`}
             aria-describedby={descriptions(error ? ids.error : null)}
             aria-invalid={error ? true : undefined}
             disabled={inputDisabled}
