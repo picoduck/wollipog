@@ -6,6 +6,7 @@ import { CLAUDE_CONTROL_CONTRACT_MIN_VERSION, claudeVersionAtLeast } from "./cla
 import { versionAtLeast } from "./codex-app-server.js";
 import { launchTargetStillMatches } from "./resolve.js";
 import { applyOrdinary } from "./ordinary-releases.js";
+import type { NpmRecovery } from "./npm-recovery.js";
 
 interface Release {
   path: string;
@@ -84,6 +85,7 @@ async function digest(path: string) {
 }
 
 export class HarnessUpdater {
+  constructor(private readonly recovery?: NpmRecovery) {}
   private busy = false;
   get running(): boolean { return this.busy; }
 
@@ -112,7 +114,8 @@ export class HarnessUpdater {
       if (candidate?.update?.releaseManager) {
         if (!supportsOrdinary) return "stale";
         return await applyOrdinary(candidate,
-          () => Date.now() - startedAt < 330_000 && idle() && selected() === candidate, rediscover, agents);
+          () => Date.now() - startedAt < 330_000 && idle() && selected() === candidate, rediscover, agents,
+          undefined, this.recovery);
       }
       const resolve = () => {
         const agent = selected();

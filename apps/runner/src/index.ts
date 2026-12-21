@@ -11,6 +11,7 @@ import { ReviewerSecurity } from "./reviewer-security.js";
 import { isUserPrivateGroup } from "./review-private-group.js";
 import { defaultReviewSessionDependencies, reviewLaunchArgs, reviewSessionDiscoveryReason, ReviewSessionLauncher } from "./review-sessions.js";
 import { HarnessUpdater } from "./discovery/managed-harness.js";
+import { NpmRecovery } from "./discovery/npm-recovery.js";
 import { DiscoveryCoordinator } from "./discovery-recovery.js";
 import { PullRequestWatcher } from "./pull-request-watches.js";
 import { removeConfiguredWorkspace, WorkspaceRemovals } from "./workspace-removals.js";
@@ -2576,7 +2577,8 @@ async function authorizeDiscoveryLaunchHome(agent: AgentDefinition, env: Record<
 let discoveryDone = false;
 const DISCOVERY_REFRESH_MS = 5 * 60_000;
 let discoveryTimer: ReturnType<typeof setInterval> | null = null;
-const harnessUpdater = new HarnessUpdater();
+const npmRecovery = new NpmRecovery({ dataDir: config.dataDir, ownerHash: dataDirLease.ownerHash, runnerId: config.runnerId, log });
+const harnessUpdater = new HarnessUpdater(npmRecovery);
 const discoveryCoordinator = new DiscoveryCoordinator(discoverAndPublish, log,
   (error) => log(`discovery failed: ${(error as Error).message}`));
 
@@ -2608,6 +2610,13 @@ function runDiscovery(refreshModels = false, refreshSubscriptionUsage = true): P
 }
 
 async function discoverAndPublish(refreshModels: boolean, refreshSubscriptionUsage: boolean): Promise<readonly AgentDefinition[]> {
+  const connection = ws;
+  const verifyNpm = registered && !harnessUpdater.running && npmRecovery.pending
+    ? await npmRecovery.beforeDiscovery(() => registered && ws === connection && ws?.readyState === WebSocket.OPEN &&
+        runnerSupportsProtocol(controlPlaneProtocolVersion, "verifiedHarnessReleases") &&
+        !harnessUpdater.running && sessions.liveSessionIds().length === 0 &&
+        antigravitySetup.current().managedInstall?.operation?.status !== "running")
+    : undefined;
   if (registered && runnerSupportsProtocol(controlPlaneProtocolVersion, "verifiedHarnessReleases")) {
     void antigravitySetup.refreshReleaseIfDue().catch(() => log("Antigravity release check failed."));
   }
@@ -2636,6 +2645,7 @@ async function discoverAndPublish(refreshModels: boolean, refreshSubscriptionUsa
     }, { authorize: (agent, env) => sessions.prepareDiscoveryProbe(agent, env) }),
     discoverEditors(),
   ]);
+  verifyNpm?.(nativeAgents);
   const configuredPiAgents = await probeConfiguredPiAgents(configAgents, (agentId) => {
     const configured = config.agents.find((agent) => agent.id === agentId);
     if (!configured) throw new Error("configured agent is unavailable");
@@ -2894,6 +2904,7 @@ function handleCommand(msg: ControlPlaneToRunner): void {
       }
       if (reviewerSecurity.register(runnerSupportsProtocol(controlPlaneProtocolVersion, "reviewerSecurityPolicy")
         ? msg.reviewerSecurity : undefined)) void runDiscovery(true);
+      else if (npmRecovery.pending) void runDiscovery(false, false);
       if (msg.automaticAccountSwitching &&
           runnerSupportsProtocol(controlPlaneProtocolVersion, "automaticProviderAccountSwitch")) {
         automaticAccountSwitchConfigurationSynchronized =
@@ -3741,7 +3752,7 @@ function handleCommand(msg: ControlPlaneToRunner): void {
             legacyControlPlane: !runnerSupportsProtocol(controlPlaneProtocolVersion, "verifiedHarnessReleases"),
             offerId: msg.offerId,
             idle: () => registered && ws === connection && ws?.readyState === WebSocket.OPEN &&
-              !harnessUpdater.running && sessions.liveSessionIds().length === 0,
+              !harnessUpdater.running && !npmRecovery.running && sessions.liveSessionIds().length === 0,
           });
         } else {
           reply({ ok: false, error: "Unknown Google Antigravity setup action." });

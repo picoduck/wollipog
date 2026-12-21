@@ -3,7 +3,7 @@
  * runner-side layout checks and fixed vendor origins. Never run a vendor installer. */
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { createReadStream, createWriteStream, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync,
+import { createReadStream, createWriteStream, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync,
   readlinkSync, realpathSync, renameSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { homedir } from "node:os";
@@ -14,6 +14,8 @@ import type { AgentDefinition, HarnessUpdateAssessment, HarnessUpdateResultMessa
 import { CLAUDE_CONTROL_CONTRACT_MIN_VERSION, claudeVersionAtLeast } from "./claude-code.js";
 import { versionAtLeast } from "./codex-app-server.js";
 import { detectAntigravityMusl } from "../antigravity-install.js";
+import { codexBinary, directories, npmPackage, npmPrefix, owned, packageInfo } from "./npm-layout.js";
+import type { NpmRecovery } from "./npm-recovery.js";
 import { executableTargetIdentity, launchTargetStillMatches, type ResolvedLaunch } from "./resolve.js";
 
 const CLAUDE = "https://downloads.claude.ai/claude-code-releases";
@@ -25,37 +27,6 @@ type Manager = NonNullable<HarnessUpdateAssessment["releaseManager"]>;
 type Runtime = { home: string; fetch: typeof fetch };
 const runtime = (): Runtime => ({ home: homedir(), fetch: globalThis.fetch });
 type Installation = { path: string; launch: ResolvedLaunch; version: string; manager: Manager };
-
-function owned(path: string, directory = false) {
-  const stat = lstatSync(path);
-  if (stat.uid !== process.getuid?.() || (stat.mode & 0o6022) ||
-      (directory ? !stat.isDirectory() : !stat.isFile() || stat.nlink !== 1)) throw new Error("Unsafe installation");
-  return stat;
-}
-
-function directories(home: string, path: string) {
-  if (!path.startsWith(home + "/") || realpathSync(path) !== path) throw new Error("Untrusted directory");
-  for (let dir = path; ; dir = dirname(dir)) {
-    owned(dir, true);
-    if (dir === home) break;
-  }
-}
-
-function packageInfo(root: string) {
-  const path = join(root, "package.json");
-  if (owned(path).size > 256_000) throw new Error("Unexpected package");
-  return JSON.parse(readFileSync(path, "utf8"));
-}
-
-function codexBinary(home: string, native: string) {
-  const triple = (process.arch === "arm64" ? "aarch64" : "x86_64") +
-    (process.platform === "darwin" ? "-apple-darwin" : "-unknown-linux-musl");
-  const root = join(native, "vendor", triple);
-  const binary = join(root, existsSync(join(root, "bin/codex")) ? "bin" : "codex", "codex");
-  directories(home, dirname(binary));
-  if (!(owned(binary).mode & 0o100)) throw new Error("Missing Codex executable");
-  return binary;
-}
 
 function identify(input: Installation, home: string) {
   const { path, launch, version, manager } = input;
@@ -78,28 +49,13 @@ function identify(input: Installation, home: string) {
     const suffix = process.platform === "linux" && detectAntigravityMusl() ? "-musl" : "";
     return { manager, path, target, identity, platform: platform + suffix, version, root: dirname(target) } as const;
   }
-  const prefix = dirname(bin);
-  if (!/^\/(?:\.nvm\/versions\/node\/v\d+\.\d+\.\d+|\.local\/share\/fnm\/node-versions\/v\d+\.\d+\.\d+\/installation)$/.test(prefix.slice(home.length))) return;
-  const root = join(prefix, "lib/node_modules/@openai/codex");
-  const node = join(bin, "node");
-  const npm = join(prefix, "lib/node_modules/npm/bin/npm-cli.js");
-  if (path !== join(bin, "codex") || launch.command !== node || launch.args.length !== 1 || launch.args[0] !== path ||
-      target !== join(root, "bin/codex.js") || ![target, "../lib/node_modules/@openai/codex/bin/codex.js"].includes(readlinkSync(path)) ||
-      realpathSync(join(bin, "npm")) !== npm ||
-      existsSync(join(home, ".npmrc")) || existsSync(join(prefix, "etc/npmrc")) ||
-      Object.keys(process.env).some(key => /^npm_config_(registry|userconfig|globalconfig)$/i.test(key))) return;
-  directories(home, dirname(npm));
-  owned(node);
-  owned(npm);
-  const pkg = packageInfo(root);
-  const alias = "@openai/codex-" + platform;
-  const native = join(root, "node_modules", alias);
-  directories(home, native);
-  const arch = packageInfo(native);
-  if (pkg.name !== "@openai/codex" || pkg.version !== version || pkg.bin?.codex !== "bin/codex.js" ||
-      pkg.optionalDependencies?.[alias] !== "npm:@openai/codex@" + version + "-" + platform ||
-      arch.name !== pkg.name || arch.version !== version + "-" + platform) return;
-  const binary = codexBinary(home, native);
+  const prefix = npmPrefix(home, path);
+  if (!prefix || launch.command !== prefix.node || launch.args.length !== 1 || launch.args[0] !== path ||
+      target !== prefix.target) return;
+  const { root, node, npm } = prefix;
+  const contents = npmPackage(home, root, version, platform);
+  if (!contents) return;
+  const { pkg, arch, alias, binary } = contents;
   return { manager, path, target, identity, version, platform, root, node, npm, alias,
     runtime: [executableTargetIdentity(node), executableTargetIdentity(npm), executableTargetIdentity(binary), hash(pkg), hash(arch)] } as const;
 }
@@ -233,7 +189,7 @@ async function stageNpm(layout: Extract<Layout, {manager: "codex_npm"}>, release
 type Outcome = HarnessUpdateResultMessage["outcome"];
 
 export async function applyOrdinary(agent: AgentDefinition, valid: () => boolean, rediscover: () => Promise<boolean>,
-  agents: () => readonly AgentDefinition[], rt = runtime()): Promise<Outcome> {
+  agents: () => readonly AgentDefinition[], rt = runtime(), recovery?: NpmRecovery): Promise<Outcome> {
   const { installation, update, version } = agent;
   if (!installation?.targetIdentity || !update?.releaseManager || !version || !update.offerId) return "stale";
   const input = { path: installation.path, version, launch: agent, manager: update.releaseManager };
@@ -249,7 +205,7 @@ export async function applyOrdinary(agent: AgentDefinition, valid: () => boolean
     catch { return false; }
   };
   let npmDigests: string[] | undefined;
-  let backup: { path: string; dev: number; ino: number } | undefined;
+  let finishNpm: (() => string) | undefined;
   try {
     if (release.manager === "claude_native" && layout.manager === "claude_native") {
       if (await fileSha(layout.target) !== release.fromDigest) return "stale";
@@ -267,16 +223,13 @@ export async function applyOrdinary(agent: AgentDefinition, valid: () => boolean
       symlinkSync(next, link);
       try { renameSync(link, layout.path); } catch (error) { unlinkSync(link); throw error; }
     } else if (release.manager === "codex_npm" && layout.manager === "codex_npm") {
+      if (!recovery) return "stale";
       const result = await stageNpm(layout, release, dir, rt, unchanged);
       if (!result || !unchanged()) return "stale";
       const { staged, digests } = result;
       npmDigests = digests;
-      const previous = join(dirname(layout.root), ".codex-backup-" + randomUUID());
-      const { dev, ino } = owned(layout.root, true);
-      backup = { path: previous, dev, ino };
-      renameSync(layout.root, previous);
-      try { renameSync(staged, layout.root); }
-      catch (error) { renameSync(previous, layout.root); throw error; }
+      finishNpm = await recovery.activate(layout.path, installation.id, version, release.to, staged, unchanged);
+      if (!finishNpm) return "stale";
     } else return "stale";
     switched = true;
     const fresh = await rediscover() && agents().find(a => a.installation?.id === installation.id && a.installation.path === layout.path);
@@ -292,15 +245,18 @@ export async function applyOrdinary(agent: AgentDefinition, valid: () => boolean
     if (await fileSha(after.target) !== npmDigests[0] || await fileSha(binary) !== npmDigests[1]) return "unverified";
     // Only retire the directory we moved in this operation, after verified rediscovery.
     // Never sweep by name. Retain interrupted or unverified backups for recovery.
-    if (backup) try {
-      directories(rt.home, backup.path);
-      const stat = lstatSync(backup.path);
-      if (stat.dev === backup.dev && stat.ino === backup.ino) await rm(backup.path, { recursive: true });
+    if (!finishNpm) return "unverified";
+    const backup = finishNpm();
+    try {
+      await rm(backup, { recursive: true });
     } catch { /* A retained backup does not invalidate a verified activation. */ }
     return "verified";
   } catch {
     return switched ? "unverified" : "failed";
   } finally {
-    await rm(dir, { recursive: true, force: true }).catch(() => {});
+    // An interrupted switch needs the staged directory as evidence until the next pass.
+    if (switched || layout.manager !== "codex_npm" || !recovery?.holdsStage(installation.id, dir)) {
+      await rm(dir, { recursive: true, force: true }).catch(() => {});
+    }
   }
 }

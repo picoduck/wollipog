@@ -6,7 +6,6 @@
  */
 
 import { readdirSync, statSync } from "node:fs";
-import { createHash } from "node:crypto";
 import { homedir } from "node:os";
 import { withProviderCommandHomeWriteSeparation } from "../provider-command-home-write-separation.js";
 import { join } from "node:path";
@@ -39,7 +38,7 @@ import { discoverAgentModels, type AgentModelDiscovery } from "./models.js";
 import { checkHarnessUpdate } from "./harness-updates.js";
 import { unavailableNativeTuiAccounting } from "./native-tui-accounting.js";
 import { probePiRpc, unavailablePiCapabilities } from "./pi-rpc.js";
-import { launchTargetStillMatches, listWslDistros, resolveInWsl, resolveInWslCandidates, resolveNativeCandidates, resolvedLaunchIdentity, run, type ResolvedBinary, type ResolvedLaunch } from "./resolve.js";
+import { installationId, launchTargetStillMatches, listWslDistros, resolveInWsl, resolveInWslCandidates, resolveNativeCandidates, resolvedLaunchIdentity, run, type ResolvedBinary, type ResolvedLaunch } from "./resolve.js";
 import { invalidateStaleNativeInstallation } from "./stale-installation.js";
 import { ProviderHomeLeaseError } from "../provider-home-lease-worker-protocol.js";
 import { providerReadinessObservation } from "../provider-readiness.js";
@@ -517,12 +516,6 @@ const KNOWN: KnownAgent[] = [
   { id: "codex", name: "Codex", bin: "codex", driver: "codex", authFile: ".codex/auth.json" },
   { id: "pi", name: "Pi", bin: "pi", driver: "pi" },
 ];
-
-/** The logical installation entry point survives upgrades that replace its symlink target.
- * The context keeps a WSL path distinct from the same path on the native host. */
-function installationId(context: AgentContext, bin: ResolvedBinary): string {
-  return createHash("sha256").update(JSON.stringify([agentContextKey(context), bin.path])).digest("hex").slice(0, 16);
-}
 
 /** One resolved Codex launch becomes its App Server row. The `codex exec` row discovery used to
  * pair with it is retired (#3259). */
