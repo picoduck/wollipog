@@ -16576,7 +16576,7 @@ export class SessionsService {
     return replay ? null : { message: "requestId was already used for different workflow decision content", status: 409 };
   }
 
-private administrationAllowed(root: SessionView, target: SshTarget, delegate?: string) {
+  private administrationAllowed(root: SessionView, target: SshTarget, delegate?: string) {
     const actors = [root];
     if (delegate) {
       const child = this.db.getSession(delegate, { includeCampaignProjection: false });
@@ -16598,7 +16598,8 @@ private administrationAllowed(root: SessionView, target: SshTarget, delegate?: s
           }, policies).effect !== "deny"))));
   }
 
-  private planAdministration(root: SessionView, slot: number, expiresAt: number, plan: AdministrationPlan, delegate?: string) {
+  private planAdministration(root: SessionView, slot: number, expiresAt: number, plan: AdministrationPlan, delegate?: string,
+    executorId?: string) {
     const control = root.orchestratorPolicy?.control;
     if (control?.mode !== "full_control" || !campaignBoundaryCurrent(root) ||
         !this.db.campaignOwnerUser(root.id, control.boundary.authorizedByUserId)) return null;
@@ -16606,7 +16607,10 @@ private administrationAllowed(root: SessionView, target: SshTarget, delegate?: s
     if (this.db.getRunner(root.runnerId)?.os !== "linux") return null;
     const result = administrationOperation({ ownerId: authorizedByUserId, boundaryRevision: revision,
       repository, sessionId: root.id, runnerId: root.runnerId }, slot, expiresAt, plan, delegate);
-    return result && this.administrationAllowed(root, result.operation.administration!.target, delegate) ? result : null;
+    // Bind the delegate in every snapshot. Require its live authority at proposal
+    // and when it executes, independently of the root's right to execute.
+    return result && this.administrationAllowed(root, result.operation.administration!.target,
+      executorId === root.id ? undefined : delegate) ? result : null;
   }
 
   async requestAdministration(sessionId: string, body: Record<string, unknown>, canAccess: (id: string) => boolean):
@@ -16679,6 +16683,9 @@ private administrationAllowed(root: SessionView, target: SshTarget, delegate?: s
       type: "owner_administration", sessionId, requestId, ownerId: op.ownerId, repository, target, plan, expiresAt: op.expiresAt,
     }, 55_000);
     if (response.type === "owner_administration_result" && response.requestId === requestId && response.sessionId === sessionId) {
+      if (response.notStarted !== undefined) {
+        return response.notStarted === true && response.report === undefined ? "not_started" as const : undefined;
+      }
       return administrationReport(response.report);
     }
   }
@@ -18358,7 +18365,7 @@ private administrationAllowed(root: SessionView, target: SshTarget, delegate?: s
       const admin = op.administration;
       const legacy = admin ? null : this.planOwnerOperation(root.data, op.slot, op.expiresAt);
       const plan = admin ? this.planAdministration(root.data, op.slot, op.expiresAt,
-        op.reconcile ? { mode: "inspect", uses: 1 } : admin.plan, op.reconcile ? undefined : admin.delegate) : legacy;
+        op.reconcile ? { mode: "inspect", uses: 1 } : admin.plan, op.reconcile ? undefined : admin.delegate, callerId) : legacy;
       if (admin) {
         const missing = this.capabilityFailure(root.data.runnerId, "runnerAdministration", "runner SSH administration");
         if (missing) return missing;
@@ -18376,12 +18383,17 @@ private administrationAllowed(root: SessionView, target: SshTarget, delegate?: s
           workflowDecisionResourceDigest(snapshot) !== decision.resourceDigest) {
         return fail("Operation or reconciliation state changed. Request a new decision.", 409);
       }
-      const consumed = this.db.claimOwnerOperation(occurrenceId, plan.target, op);
-      if (!consumed) return fail("Owner operation expired, changed or already consumed.", 409);
-      this.recordWorkflowDecisionAudit(consumed, "consumed", { kind: "agent", id: callerId }, Date.now());
+      const claimed = this.db.claimOwnerOperation(occurrenceId, plan.target, op);
+      if (!claimed) return fail("Owner operation expired, changed or already consumed.", 409);
+      if (claimed.status === "consumed") {
+        this.recordWorkflowDecisionAudit(claimed, "consumed", { kind: "agent", id: callerId }, Date.now());
+      }
       if (!op.reconcile && admin) {
-        const report = await this.dispatchAdministration(op).catch(() => undefined);
-        if (report) this.db.completeOwnerOperation(occurrenceId, report);
+        const result = await this.dispatchAdministration(op).catch(() => undefined);
+        if (result) {
+          const retired = this.db.completeOwnerOperation(occurrenceId, result);
+          if (retired) this.recordWorkflowDecisionAudit(retired, "consumed", { kind: "agent", id: callerId }, Date.now());
+        }
       } else if (!op.reconcile && legacy && await legacy.execute().catch(() => false)) {
         this.db.completeOwnerOperation(occurrenceId);
       }

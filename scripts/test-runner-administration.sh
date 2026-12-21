@@ -11,7 +11,7 @@ cleanup() {
   rm -rf "$dir"
 }
 trap cleanup EXIT
-docker build -t "$prefix" - <<'EOF'
+BUILDX_CONFIG="$dir/buildx" docker build -t "$prefix" - <<'EOF'
 FROM ubuntu:22.04
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y openssh-server python3 && mkdir /run/sshd && useradd -m worker && passwd -d worker
 EOF
@@ -21,12 +21,16 @@ for name in jump target; do
   ssh-keygen -q -t ed25519 -N '' -f "$dir/$name"
   args=(--network "$prefix" --network-alias target)
   if [[ "$name" == jump ]]; then args=(-p 127.0.0.1::22); fi
-  docker run -d --name "$prefix-$name" "${args[@]}" \
-    -v "$dir/$name:/hostkey:ro" -v "$dir/identity.pub:/authorized:ro" "$prefix" \
+  # A managed runner can have a private /tmp invisible to the Docker daemon.
+  docker create --name "$prefix-$name" "${args[@]}" "$prefix" \
     /usr/sbin/sshd -D -e -h /hostkey -o AuthorizedKeysFile=/authorized -o PasswordAuthentication=no
+  docker cp "$dir/$name" "$prefix-$name:/hostkey"
+  docker cp "$dir/identity.pub" "$prefix-$name:/authorized"
+  docker start "$prefix-$name"
 done
 docker network connect "$prefix" "$prefix-jump"
-export SSH_TEST_PORT=$(docker port "$prefix-jump" 22/tcp | cut -d: -f2)
+SSH_TEST_PORT=$(docker port "$prefix-jump" 22/tcp | cut -d: -f2)
+export SSH_TEST_PORT
 export SSH_TEST_DIR="$dir"
 ssh-agent bash -ec '
   ssh-add "$SSH_TEST_DIR/identity"

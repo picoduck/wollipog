@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import childProcess from "node:child_process";
 import { mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { administrationCommand, administrationPlan, administrationReport, sshTarget,
   type AdministrationReply, type AdministrationRequest, type SshEndpoint } from "@wollipog/protocol";
@@ -18,7 +18,7 @@ function host(alias: string, endpoint: SshEndpoint) {
 export async function runAdministration(message: AdministrationRequest, runnerId: string,
   authorization: string | undefined): Promise<AdministrationReply> {
   const { requestId, sessionId, target, plan, expiresAt } = message;
-  const reply: AdministrationReply = { type: "owner_administration_result", requestId, sessionId };
+  const reply: AdministrationReply = { type: "owner_administration_result", requestId, sessionId, notStarted: true };
   let dir: string | undefined;
   try {
     if (!authorization || process.platform !== "linux" || !sshTarget(target) || !administrationPlan(plan) ||
@@ -42,7 +42,9 @@ export async function runAdministration(message: AdministrationRequest, runnerId
       "  ClearAllForwardings yes", "  ForwardAgent no", "  RequestTTY no", "  ConnectTimeout 10", "",
     ].join("\n"), { mode: 0o600 });
     if (Date.now() >= expiresAt) return reply;
-    const child = spawn("/usr/bin/ssh", ["-F", dir + "/config", "-T", "destination", administrationCommand(target, plan)],
+    // From this point on a missing exit status must hold the target for reconciliation.
+    delete reply.notStarted;
+    const child = childProcess.spawn("/usr/bin/ssh", ["-F", dir + "/config", "-T", "destination", administrationCommand(target, plan)],
       { cwd: dir, env: { PATH: "/usr/bin:/bin" }, stdio: "pipe", timeout: 45_000, killSignal: "SIGKILL" });
     // Keep draining after the bound. Drop the final partial line.
     function collect(stream: NodeJS.ReadableStream) {

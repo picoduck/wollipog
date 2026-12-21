@@ -658,10 +658,13 @@ test("runner administration screens scripts, binds authority, limits reads and d
   assert.equal((await h.execute(read, "other")).ok, false);
   const first = await h.execute(read, "child");
   assert.equal(first.data?.status, "approved", first.error);
+  const consumptions = () => h.svc.governanceAudit("root").filter(e => e.requestId === read.occurrenceId && e.outcome === "consumed");
+  assert.equal(consumptions().length, 0);
   assert.equal(h.db.activeAdministration("root")[0]?.occurrenceId, read.occurrenceId);
   assert.deepEqual(first.data?.ownerOperationResult?.report, { exitStatus: 0, stdout: ["os=ubuntu", "active"], stderr: [] });
   const last = await h.execute(read);
   assert.equal(last.data?.status, "consumed", last.error);
+  assert.equal(consumptions().length, 1);
   assert.deepEqual(h.db.activeAdministration("root"), []);
   assert.equal(last.data?.ownerOperationResult?.inspections?.length, 2);
   assert.equal((await h.execute(read)).ok, false);
@@ -684,7 +687,59 @@ test("runner administration screens scripts, binds authority, limits reads and d
   const later = Date.now() + 61_000;
   t.mock.method(Date, "now", () => later);
   const recovery = await h.approve(7, { mode: "inspect", uses: 1 }, { reconcile: true });
+  assert.deepEqual(h.db.activeAdministration("root"), []);
   assert.equal((await h.execute(recovery)).data?.ownerOperationResult?.outcome, "reconciled");
+});
+
+test("runner administration keeps the root's authority when its delegate ends during inspection", async t => {
+  const h = administrationHarness(t);
+  const read = await h.approve(1, inspection, { delegate: "child" });
+  let calls = 0;
+  h.hub.requestFromRunner = async (_, requestId) => {
+    if (++calls === 1) h.db.updateSessionStatus("child", "completed", Date.now());
+    return { type: "owner_administration_result", requestId, sessionId: "root",
+      report: { exitStatus: 0, stdout: ["verified"], stderr: [] } };
+  };
+  const ended = await h.execute(read, "child");
+  assert.equal(ended.status, 403);
+  assert.equal(ended.data, undefined);
+  assert.equal((await h.execute(read, "child")).ok, false);
+  const last = await h.execute(read);
+  assert.equal(last.data?.ownerOperationResult?.inspections?.length, 2, last.error);
+  assert.equal(calls, 2);
+});
+
+test("runner administration applies governance denials at request and dispatch", async t => {
+  const h = administrationHarness(t);
+  const approved = await h.approve(1, inspection);
+  let calls = 0;
+  h.hub.requestFromRunner = async () => { calls++; throw new Error("unexpected dispatch"); };
+  for (const scope of [{ network: "target" }, { network: "127.0.0.1" }, { toolName: "ssh" }]) {
+    assert.ok(h.svc.upsertGovernancePolicy({ policyId: "block-ssh", name: "Deny SSH", enabled: true, effect: "deny",
+      priority: 100, scope }).ok);
+    assert.equal((await h.request(2, inspection)).status, 403);
+    assert.equal((await h.execute(approved)).status, 409);
+  }
+  assert.equal(calls, 0);
+});
+
+test("runner administration releases a confirmed pre-launch refusal but holds an ambiguous reply", async t => {
+  const h = administrationHarness(t);
+  h.hub.requestFromRunner = async (_, requestId) => ({
+    type: "owner_administration_result", requestId, sessionId: "root", notStarted: true,
+  });
+  for (const [nonce, plan] of [inspection, scriptPlan].entries()) {
+    const approved = await h.approve(nonce + 1, plan);
+    const result = await h.execute(approved);
+    assert.equal(result.data?.ownerOperationResult?.outcome, "not_started");
+    assert.equal(result.data?.status, "consumed");
+    assert.equal((await h.execute(approved)).ok, false);
+  }
+  h.hub.requestFromRunner = async (_, requestId) => ({ type: "owner_administration_result", requestId, sessionId: "root" });
+  const read = await h.approve(3, inspection);
+  assert.equal((await h.execute(read)).data?.ownerOperationResult?.outcome, "uncertain");
+  assert.deepEqual(h.db.activeAdministration("root"), []);
+  assert.equal((await h.request(4, inspection)).status, 409);
 });
 
 test("older peers cannot create runner SSH approvals", async t => {

@@ -5416,7 +5416,7 @@ export interface OwnerOperation {
 }
 
 export interface OwnerOperationResult {
-  outcome: "succeeded" | "uncertain" | "reconciled" | "failed";
+  outcome: "succeeded" | "uncertain" | "reconciled" | "failed" | "not_started";
   report?: import("./remote-administration.js").AdministrationReport;
   inspections?: { at: number; report: import("./remote-administration.js").AdministrationReport }[];
   at: number;

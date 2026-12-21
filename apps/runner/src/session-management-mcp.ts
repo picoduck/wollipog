@@ -860,6 +860,7 @@ function forgeActionSummary(decision: unknown): string {
   const name = `Decision ${view?.occurrenceId ?? "(unknown)"}`;
   if (view?.ownerOperationResult) return `${name}: owner operation ${view.ownerOperationResult.outcome}. ` +
     (view.ownerOperationResult.outcome === "uncertain" ? "Do not retry. Request owner reconciliation after one minute."
+      : view.ownerOperationResult.outcome === "not_started" ? "SSH did not start. Check the runner grant, socket and expiry. Request fresh approval after correcting the problem."
       : view.status === "approved" ? "Only the remaining fixed inspections are authorized until expiry or revocation."
       : "No further action is authorized.");
   if (!action) return `${name}: no forge action was recorded; read get_workflow_decision.`;

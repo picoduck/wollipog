@@ -158,6 +158,11 @@ receives the outcome and either executes or passes the occurrence ID and
 digest to the named child for `execute_workflow_decision`. Both share the
 same use count. Recheck the decision before retrying any interrupted call.
 
+If the runner confirms that SSH never started, the result is `not_started`.
+Check the runner grant, socket and expiry before requesting a fresh approval.
+No reconciliation is required in this case. A child finishing ends its own
+access. The Orchestrator can still use any remaining approved inspections.
+
 The runner stops waiting after 45 seconds. A nonzero remote exit below 255
 reports failure and may leave partial changes. Reinspect before proposing a repair.
 Only exit status and up to 16 recognized complete lines per stream from the first

@@ -38,6 +38,8 @@ export interface AdministrationReply {
   type: "owner_administration_result";
   requestId: string;
   sessionId: string;
+  /** Present only when the runner can prove it never attempted to start SSH. */
+  notStarted?: true;
   report?: AdministrationReport;
 }
 

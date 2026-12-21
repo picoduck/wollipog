@@ -28036,7 +28036,10 @@ export class ControlPlaneDb {
         json_extract(resource_snapshot, '$.operation.expiresAt') AS expiresAt
       FROM workflow_decisions WHERE session_id=? AND category='owner_decision' AND status='approved'
         AND json_extract(resource_snapshot, '$.operation.kind')='runner_ssh'
-      ORDER BY created_at, occurrence_id`).all(sessionId) as unknown as
+        AND json_extract(resource_snapshot, '$.operation.reconcile') IS NULL
+        AND json_extract(resource_snapshot, '$.operation.expiresAt')>?
+        AND json_extract(owner_operation_result, '$.outcome') IS NOT 'uncertain'
+      ORDER BY created_at, occurrence_id`).all(sessionId, Date.now()) as unknown as
       NonNullable<OrchestratorCampaignProjection["activeAdministration"]>;
   }
 
@@ -28076,7 +28079,8 @@ export class ControlPlaneDb {
     return this.workflowDecisionByOccurrence(id);
   }
 
-  completeOwnerOperation(id: string, report?: import("@wollipog/protocol").AdministrationReport) {
+  completeOwnerOperation(id: string, result?: import("@wollipog/protocol").AdministrationReport | "not_started") {
+    let retired: WorkflowDecisionView | null = null;
     this.db.exec("BEGIN IMMEDIATE");
     try {
       if (this.stmt("DELETE FROM owner_operation_holds WHERE occurrence_id=?").run(id).changes) {
@@ -28084,11 +28088,17 @@ export class ControlPlaneDb {
         const inspection = d?.resourceSnapshot.category === "owner_decision" &&
           d.resourceSnapshot.operation?.administration?.plan.mode === "inspect";
         const at = Date.now();
+        const report = result === "not_started" ? undefined : result;
+        const inspections = d?.ownerOperationResult?.inspections ?? [];
+        if (inspection && report) inspections.push({ at, report });
+        // A pre-launch refusal ends a reusable grant without inventing an inspection.
+        if (result === "not_started" && d?.status === "approved") retired = this.consumeWorkflowDecision(id, at);
         this.stmt("UPDATE workflow_decisions SET owner_operation_result=? WHERE occurrence_id=?")
-          .run(JSON.stringify({ outcome: report?.exitStatus ? "failed" : "succeeded", at, report,
-            ...(inspection && report ? { inspections: [...(d?.ownerOperationResult?.inspections ?? []), { at, report }] } : {}) }), id);
+          .run(JSON.stringify({ outcome: result === "not_started" ? result : report?.exitStatus ? "failed" : "succeeded", at, report,
+            ...(inspections.length ? { inspections } : {}) }), id);
       }
       this.db.exec("COMMIT");
+      return retired;
     } catch (e) { this.db.exec("ROLLBACK"); throw e; }
   }
 
