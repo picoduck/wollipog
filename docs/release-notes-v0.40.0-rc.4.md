@@ -1,12 +1,16 @@
 # Wollipog v0.40.0-rc.4
 
-Since [RC3](https://github.com/picoduck/wollipog/releases/tag/v0.40.0-rc.3), Wollipog has added separate approvals for host operations, checks on which GitHub account will publish an issue, and a way to see when campaign cleanup will try again.
+Since [RC3](https://github.com/picoduck/wollipog/releases/tag/v0.40.0-rc.3), Wollipog has added separate approvals for host operations, checks on which GitHub account will publish an issue, and a way to see when campaign cleanup will try again. Subscription usage checks can now run in parallel.
 
 ## Campaigns and Owner Approvals
 
 - **Host operations.** Approving an SSH connection check does not authorize a service installation or policy change. Each operation needs its own one-time approval from the campaign owner. [Managed owner operations](https://github.com/picoduck/wollipog/blob/v0.40.0-rc.4/docs/owner-operations.md) are off by default and require a trusted Linux control plane with operator-configured hosts and pinned keys.
 - **GitHub issues.** In Full Control, Wollipog verifies the publishing account and repository before requesting approval and checks them again before posting. If verification fails, the requester gets recovery instructions and, when content screening allows, a draft to hand off. Only the owner can approve [one-time publication outside the campaign](https://github.com/picoduck/wollipog/blob/v0.40.0-rc.4/docs/campaign-issue-scope.md). That approval does not expand campaign access.
 - **Worktree cleanup.** When automatic cleanup stalls after a child session is archived, **Campaign Status** shows failed attempts, the last check, the next scheduled check and recovery guidance. Transient failures retry automatically. Reconnect an offline runner to let checks resume. A safety refusal stops deletion retries and requires separate review.
+
+## Subscription Usage
+
+**Refresh All** can check independent provider profiles at the same time. A slow background refresh no longer holds up unrelated profiles. Checks that share the same provider data directory still run one at a time, even when different paths point to that directory.
 
 ## Install and Update
 
@@ -22,7 +26,7 @@ Stop writers and back up the control-plane database, separately stored artifacts
 
 RC4 includes [protocol v442](https://github.com/picoduck/wollipog/blob/v0.40.0-rc.4/packages/protocol/src/protocol-version.ts) for cleanup retry reporting. Managed owner operations require v440 or later on both the control plane and root runner.
 
-**Full Control GitHub issue publication requires a target runner on v441 or later.** If you upgrade the control plane first, requests targeting older runners stop before approval. Upgrade the target runner and submit the request again.
+**Full Control GitHub issue publication requires protocol v441 or later on the runner that publishes the issue.** For another campaign repository, this is the runner at that repository’s Location. For the requester’s own repository or a one-time issue outside the campaign, it’s the requesting session’s runner. Requests stop before approval on older runners. Upgrade the publishing runner and submit the request again.
 
 If archived-history retention is enabled, capable runners trim full logs after control-plane pruning, including for previously pruned sessions. Back up runner data or disable the policy before upgrading if you need the full logs. **Reprocess** cannot restore trimmed logs. Older runners refuse manifest format 2. See [Archived-History Retention](https://github.com/picoduck/wollipog/blob/v0.40.0-rc.4/docs/archived-history-retention.md#runner-logs-and-upgrades).
 
