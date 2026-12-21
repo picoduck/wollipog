@@ -29,6 +29,7 @@ import { harnessChoiceFor, selectedHarnessAgent } from "./harness-selection.js";
 import { launchTargetStillMatches } from "./discovery/resolve.js";
 import { claudeStatusIdentity, codexCredentialIdentity } from "./provider-login.js";
 import { providerHomeLeaseEnv, providerHomeLeaseTarget } from "./provider-home-lease.js";
+import { providerHomeDigest } from "./provider-home-lease-worker-protocol.js";
 import { antigravityCredentialContext, type AntigravityCredentialContext } from "./antigravity-setup.js";
 import { probeAntigravitySubscriptionUsage } from "./antigravity-subscription-usage.js";
 
@@ -704,6 +705,8 @@ export interface SubscriptionUsageProbeAuthorization {
   isolation?: SpawnIsolation;
   /** Optional physical provider HOME covered by this authorization's lease when reported. */
   home?: string;
+  /** Optional one-way digest of the physical provider HOME locked by this authorization's lease. */
+  homeDigest?: string;
   /** Called once the probe is over, with every process it started (none when it returned early).
    * Releases the probe's provider-HOME reference only if each process tree is proven gone. */
   settle?(children: readonly AgentProcess[]): Promise<void>;
@@ -1300,7 +1303,7 @@ export class SubscriptionUsageManager {
           }
           // Re-verify both the grant's bound HOME (when reported) and the live symlink so neither
           // a symlink repoint nor an A -> B -> A rollback can run under another HOME's lease (#5346).
-          if ((boundLaneKey && this.authorizationLaneMismatch(source, authorization, boundLaneKey)) ||
+          if ((boundLaneKey && this.authorizationLaneMismatch(source, env, authorization, boundLaneKey)) ||
               (expectedLaneKey && this.providerHomeLaneKey(source) !== expectedLaneKey)) {
             throw new Error("subscription identity home lane changed");
           }
@@ -1956,7 +1959,9 @@ export class SubscriptionUsageManager {
 
   /** Pin symlinked/relative native provider HOME variables to their canonical physical directory
    * before calling `authorizeProbe` and launching the child so leasing and execution always target
-   * the same physical directory even across an A -> B -> A symlink flip (#5346). */
+   * the same physical directory even across an A -> B -> A symlink flip (#5346).
+   * Preserves exact whitespace in explicit overrides and never injects `CLAUDE_CONFIG_DIR` or
+   * `CODEX_HOME` for default-HOME layouts so production leases stay aligned with normal sessions. */
   private pinProviderHomeEnv(
     source: SubscriptionSource,
     rawEnv: Record<string, string>,
@@ -1973,31 +1978,46 @@ export class SubscriptionUsageManager {
     });
     if (!target) return rawEnv;
     const key = target.provider === "codex" ? "CODEX_HOME" : "CLAUDE_CONFIG_DIR";
-    const subdir = target.provider === "codex" ? ".codex" : ".claude";
-    const explicitDir = effectiveEnv[key]?.trim();
+    const explicitDir = effectiveEnv[key];
     if (explicitDir) {
       const canonicalDir = this.canonicalHomePath(explicitDir);
-      if (canonicalDir === resolve(explicitDir) && rawEnv[key]?.trim() === canonicalDir) return rawEnv;
+      if (canonicalDir === resolve(explicitDir) && rawEnv[key] === canonicalDir) return rawEnv;
       return { ...rawEnv, [key]: canonicalDir };
     }
     const canonicalHome = this.canonicalHomePath(target.home);
-    const credentialDir = join(canonicalHome, subdir);
-    const canonicalCredDir = this.canonicalHomePath(credentialDir);
-    if (canonicalCredDir !== resolve(credentialDir)) {
-      return { ...rawEnv, [key]: canonicalCredDir };
-    }
     if (canonicalHome !== resolve(target.home)) {
       return { ...rawEnv, HOME: canonicalHome };
     }
     return rawEnv;
   }
 
-  /** True when an authorization explicitly reports a physical HOME that does not cover `expectedLaneKey`. */
+  /** Compute the expected one-way digest of the physical directory that `providerHomeLeaseTarget`
+   * should lock for `(source, env)`. */
+  private expectedLeaseHomeDigest(source: SubscriptionSource, env: Record<string, string>): string | undefined {
+    const context = source.agent.context ?? { kind: "native" as const };
+    if (context.kind !== "native") return undefined;
+    const effectiveEnv = providerHomeLeaseEnv({ context, env }, this.options.runnerEnvironment ?? process.env);
+    const target = providerHomeLeaseTarget({
+      driver: source.agent.driver ?? "acp",
+      command: source.agent.command,
+      context,
+      env: effectiveEnv,
+    });
+    return target ? providerHomeDigest(this.canonicalHomePath(target.home)) : undefined;
+  }
+
+  /** True when an authorization reports a bound physical HOME (`homeDigest` or `home`) that does
+   * not cover this probe's scheduled lane / lease target. */
   private authorizationLaneMismatch(
     source: SubscriptionSource,
+    env: Record<string, string>,
     authorization: SubscriptionUsageProbeAuthorization,
     expectedLaneKey: string,
   ): boolean {
+    if (authorization.homeDigest) {
+      const expectedDigest = this.expectedLeaseHomeDigest(source, env);
+      if (expectedDigest && authorization.homeDigest !== expectedDigest) return true;
+    }
     if (!authorization.home || !expectedLaneKey.startsWith("home:")) return false;
     const direct = `home:${this.canonicalHomeKey(authorization.home)}`;
     if (direct === expectedLaneKey) return false;
@@ -2034,8 +2054,8 @@ export class SubscriptionUsageManager {
       });
       if (target) {
         const credentialDir = target.provider === "codex"
-          ? (effectiveEnv.CODEX_HOME?.trim() || join(target.home, ".codex"))
-          : (effectiveEnv.CLAUDE_CONFIG_DIR?.trim() || join(target.home, ".claude"));
+          ? (effectiveEnv.CODEX_HOME || join(target.home, ".codex"))
+          : (effectiveEnv.CLAUDE_CONFIG_DIR || join(target.home, ".claude"));
         return `home:${this.canonicalHomeKey(credentialDir)}`;
       }
     } catch {
@@ -2535,7 +2555,7 @@ export class SubscriptionUsageManager {
       if (!authorization) throw new Error("subscription usage probe authorization is unavailable");
       if (!isCurrent() || this.launchTargetChanged(source, initial)) return "done";
       if (expectedLaneKey &&
-          (this.authorizationLaneMismatch(source, authorization, expectedLaneKey) ||
+          (this.authorizationLaneMismatch(source, env, authorization, expectedLaneKey) ||
            this.providerHomeLaneKey(source) !== expectedLaneKey)) {
         this.clearIdentityCache(source.sourceId);
         return "lane_changed";
@@ -2730,7 +2750,7 @@ export class SubscriptionUsageManager {
       if (this.shuttingDown || selectionGeneration !== this.selectionGeneration || !this.isCurrentSource(source)) return "done";
       if (this.launchTargetChanged(source, initial)) return "done";
       if (expectedLaneKey &&
-          (this.authorizationLaneMismatch(source, authorization, expectedLaneKey) ||
+          (this.authorizationLaneMismatch(source, env, authorization, expectedLaneKey) ||
            this.providerHomeLaneKey(source) !== expectedLaneKey)) {
         this.clearIdentityCache(source.sourceId);
         return "lane_changed";

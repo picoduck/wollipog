@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { performance } from "node:perf_hooks";
@@ -21,6 +21,11 @@ import {
 } from "./antigravity-subscription-usage.js";
 import type { AgentProcess, SpawnAgentOptions } from "./spawn.js";
 import { executableTargetIdentity } from "./discovery/resolve.js";
+import { AsyncProviderHomeLeaseRegistry } from "./provider-home-lease-async.js";
+import { ensureLeaseIoAvailable } from "./provider-home-lease-io.js";
+import { LEASE_WORKER_CLOCK, providerHomeDigest, type LeaseWorkerAccept, type LeaseWorkerExecute } from "./provider-home-lease-worker-protocol.js";
+import { SessionManager } from "./session-manager.js";
+import { SessionStore } from "./session-store.js";
 import {
   MAX_CONCURRENT_SUBSCRIPTION_PROBES,
   SUBSCRIPTION_USAGE_PROBE_TIMEOUT_MS,
@@ -115,7 +120,7 @@ test("refreshAll probes distinct provider-HOME lanes concurrently while serializ
   ];
   const envFor = (accountId?: string): Record<string, string> => {
     if (accountId === "codex-shared-a" || accountId === "codex-shared-b") {
-      return { CODEX_HOME: sharedHome };
+      return { CODEX_HOME: sharedHome, TEST_SHARED: "1" };
     }
     if (accountId?.startsWith("claude-")) return { CLAUDE_CONFIG_DIR: `/tmp/wollipog-${accountId}` };
     if (accountId?.startsWith("codex-")) return { CODEX_HOME: `/tmp/wollipog-${accountId}` };
@@ -160,7 +165,7 @@ test("refreshAll probes distinct provider-HOME lanes concurrently while serializ
       };
     },
     probeCodex: async (_agent, env) => {
-      const isShared = env.CODEX_HOME === sharedHome;
+      const isShared = env.TEST_SHARED === "1";
       await track(isShared, 45);
       return {
         state: "available",
@@ -2146,6 +2151,348 @@ test("Codex HOME lane retry refuses to publish or merge B usage under A's finger
     assert.equal(codexProbesOnB, 1);
     assert.equal(recovered[0]?.subscriptionIdentity, expectedAcctB);
     assert.deepEqual(recovered[0]?.buckets.map((b) => b.usedPercent), [33]);
+    manager.shutdown();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+/** Minimal in-process lease-worker port speaking the exact LeaseWorkerExecute/Reply protocol for
+ * tests running inside user-namespace sandboxes where the rootless C lease-io helper cannot stage. */
+class TestLeaseWorkerPort extends EventEmitter {
+  private readonly heldById = new Map<string, string>();
+  readonly releasedHomes: string[] = [];
+  readonly acquiredRequestHomes: string[] = [];
+  constructor(
+    private readonly epoch: string,
+    private readonly onAcquire?: (home: string) => { ok: true; physicalHome: string } | { ok: false; error: "holder_alive" },
+  ) {
+    super();
+    queueMicrotask(() => this.emit("message", { kind: "ready", epoch: this.epoch, pid: process.pid, clock: LEASE_WORKER_CLOCK }));
+  }
+  postMessage(value: unknown): void {
+    const msg = value as LeaseWorkerExecute | LeaseWorkerAccept;
+    if (msg.kind === "execute") {
+      const op = msg.operation;
+      if (op.method === "acquire_reference") {
+        this.acquiredRequestHomes.push(op.home);
+        const decision = this.onAcquire?.(op.home) ?? { ok: true as const, physicalHome: realpathSync(op.home) };
+        if (!decision.ok) {
+          const reply = { kind: "receipt", epoch: this.epoch, id: msg.id, ok: false, value: false, error: decision.error };
+          this.pendingReply = reply;
+          queueMicrotask(() => this.emit("message", reply));
+          return;
+        }
+        this.heldById.set(msg.id, decision.physicalHome);
+        const reply = { kind: "receipt", epoch: this.epoch, id: msg.id, ok: true, value: true, homeDigest: providerHomeDigest(decision.physicalHome) };
+        this.pendingReply = reply;
+        queueMicrotask(() => this.emit("message", reply));
+        return;
+      }
+      if (op.method === "release_reference") {
+        const home = this.heldById.get(op.referenceId);
+        if (home) {
+          this.heldById.delete(op.referenceId);
+          this.releasedHomes.push(home);
+        }
+        const reply = { kind: "receipt", epoch: this.epoch, id: msg.id, ok: true, value: true };
+        this.pendingReply = reply;
+        queueMicrotask(() => this.emit("message", reply));
+        return;
+      }
+      const reply = { kind: "receipt", epoch: this.epoch, id: msg.id, ok: true, value: true };
+      this.pendingReply = reply;
+      queueMicrotask(() => this.emit("message", reply));
+    } else if (msg.kind === "accept" && this.pendingReply) {
+      const done = { ...this.pendingReply, kind: "done" };
+      this.pendingReply = undefined;
+      queueMicrotask(() => this.emit("message", done));
+    }
+  }
+  private pendingReply: Record<string, unknown> | undefined;
+  ref(): this { return this; }
+  unref(): this { return this; }
+  async terminate(): Promise<number> { return 0; }
+}
+
+const nativeLeaseHelperAvailable = (() => {
+  if (process.platform === "win32") return false;
+  try {
+    ensureLeaseIoAvailable();
+    return true;
+  } catch {
+    return false;
+  }
+})();
+
+test("production prepareSubscriptionUsageProbe returns lease homeDigest and refuses Claude auth status after A -> B -> A rollback (#5346)", { skip: process.platform === "win32" }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), "wollipog-prod-lease-rollback-"));
+  const dirA = join(dir, "claude-a");
+  const dirABak = join(dir, "claude-a.bak");
+  const dirB = join(dir, "claude-b");
+  mkdirSync(dirA);
+  mkdirSync(dirB);
+  const store = new SessionStore(join(dir, "sessions"));
+  let swappedOnce = false;
+  let port: TestLeaseWorkerPort | undefined;
+  const ownerA = nativeLeaseHelperAvailable
+    ? new AsyncProviderHomeLeaseRegistry("a".repeat(64))
+    : new AsyncProviderHomeLeaseRegistry("a".repeat(64), {
+        workerFactoryForTest: (data) => {
+          port = new TestLeaseWorkerPort(data.epoch as string, (requested) => {
+            if (!swappedOnce) {
+              swappedOnce = true;
+              // Simulate A -> B swap right as the lease worker resolves it, then B -> A rollback!
+              renameSync(dirA, dirABak);
+              symlinkSync(dirB, dirA);
+              const physicalHome = realpathSync(requested);
+              unlinkSync(dirA);
+              renameSync(dirABak, dirA);
+              return { ok: true, physicalHome };
+            }
+            return { ok: true, physicalHome: realpathSync(requested) };
+          });
+          return port;
+        },
+      });
+  const ownerB = nativeLeaseHelperAvailable ? new AsyncProviderHomeLeaseRegistry("b".repeat(64)) : undefined;
+  const sessions = new SessionManager(
+    () => {},
+    () => {},
+    store,
+    "runner-1",
+    undefined,
+    (() => { throw new Error("fixture provider must not start"); }) as never,
+  );
+  (sessions as unknown as { providerHomeLeases: AsyncProviderHomeLeaseRegistry; stateDir: string }).providerHomeLeases = ownerA;
+  (sessions as unknown as { stateDir: string }).stateDir = join(dir, "state");
+
+  try {
+    const observedDigests: Array<string | undefined> = [];
+    const statusRunCountByDigest: string[] = [];
+
+    if (nativeLeaseHelperAvailable) {
+      const origAcquire = ownerA.acquireReference.bind(ownerA);
+      ownerA.acquireReference = async (request, cancellation, profile) => {
+        if (!swappedOnce) {
+          swappedOnce = true;
+          renameSync(dirA, dirABak);
+          symlinkSync(dirB, dirA);
+          const ref = await origAcquire(request, cancellation, profile);
+          unlinkSync(dirA);
+          renameSync(dirABak, dirA);
+          return ref;
+        }
+        return origAcquire(request, cancellation, profile);
+      };
+    }
+
+    const manager = new SubscriptionUsageManager({
+      runnerId: "runner-1",
+      agents: () => [claudeAgent()],
+      providerAccounts: () => [
+        { id: "acct", provider: "claude", label: "Account", authStatus: "authenticated" },
+      ],
+      resolveEnv: () => ({ CLAUDE_CONFIG_DIR: dirA }),
+      authorizeProbe: async (agent, env, sourceId) => {
+        const auth = await sessions.prepareSubscriptionUsageProbe(agent, env, sourceId);
+        observedDigests.push(auth.homeDigest);
+        return auth;
+      },
+      resolveSubscriptionIdentity: async ({ authorize }) => {
+        const grant = await authorize();
+        statusRunCountByDigest.push(grant.homeDigest ?? "missing");
+        return JSON.stringify(["claude", "user@example.test", "org-a"]);
+      },
+      probeClaude: async () => ({
+        subscription_type: "max",
+        rate_limits_available: true,
+        rate_limits: { five_hour: { utilization: 19 } },
+      }),
+      publish: () => {},
+      now: () => NOW,
+    });
+    manager.syncSources();
+
+    const inv = await manager.refreshAll();
+    const digestA = providerHomeDigest(realpathSync(dirA));
+    const digestB = providerHomeDigest(realpathSync(dirB));
+    assert.deepEqual(
+      observedDigests,
+      [digestB, digestA, digestA],
+      "first production grant must carry B's homeDigest, followed by valid A grants on retry",
+    );
+    assert.deepEqual(
+      statusRunCountByDigest,
+      [digestA],
+      "auth status must never start under B's rolled-back lease grant",
+    );
+    assert.equal(inv[0]?.buckets[0]?.usedPercent, 19);
+
+    if (ownerB) {
+      assert.equal(await ownerB.acquireHome(dirB, "claude"), true, "obsolete B lease must be released cleanly");
+      assert.equal(await ownerB.releaseHome(dirB), true);
+    } else {
+      assert.equal(port?.releasedHomes[0], realpathSync(dirB), "obsolete B lease reference must be released cleanly");
+    }
+    manager.shutdown();
+  } finally {
+    sessions.shutdownAll();
+    await ownerA.close();
+    await ownerB?.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("default HOME with symlinked .claude preserves the shared HOME lease with normal sessions (#5346)", { skip: process.platform === "win32" }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), "wollipog-default-home-symlink-lease-"));
+  const userHome = join(dir, "user-home");
+  const externalClaude = join(dir, "external-claude");
+  mkdirSync(userHome);
+  mkdirSync(externalClaude);
+  symlinkSync(externalClaude, join(userHome, ".claude"));
+
+  let sessionHoldsUserHome = true;
+  let port: TestLeaseWorkerPort | undefined;
+  const sessionOwner = nativeLeaseHelperAvailable ? new AsyncProviderHomeLeaseRegistry("a".repeat(64)) : undefined;
+  const probeOwner = nativeLeaseHelperAvailable
+    ? new AsyncProviderHomeLeaseRegistry("b".repeat(64))
+    : new AsyncProviderHomeLeaseRegistry("b".repeat(64), {
+        workerFactoryForTest: (data) => {
+          port = new TestLeaseWorkerPort(data.epoch as string, (requested) => {
+            const physical = realpathSync(requested);
+            if (sessionHoldsUserHome && physical === realpathSync(userHome)) {
+              return { ok: false, error: "holder_alive" };
+            }
+            return { ok: true, physicalHome: physical };
+          });
+          return port;
+        },
+      });
+  const store = new SessionStore(join(dir, "sessions"));
+  const sessions = new SessionManager(
+    () => {},
+    () => {},
+    store,
+    "runner-2",
+    undefined,
+    (() => { throw new Error("fixture provider must not start"); }) as never,
+  );
+  (sessions as unknown as { providerHomeLeases: AsyncProviderHomeLeaseRegistry; stateDir: string }).providerHomeLeases = probeOwner;
+  (sessions as unknown as { stateDir: string }).stateDir = join(dir, "state");
+
+  try {
+    if (sessionOwner) {
+      // Owner 1 holds a normal session lease on default HOME (no CLAUDE_CONFIG_DIR).
+      assert.equal(await sessionOwner.acquireHome(userHome, "claude"), true);
+    }
+
+    let clock = NOW;
+    let statusCalls = 0;
+    let usageCalls = 0;
+    const manager = new SubscriptionUsageManager({
+      runnerId: "runner-2",
+      runnerEnvironment: { PATH: process.env.PATH ?? "", HOME: userHome },
+      agents: () => [claudeAgent()],
+      resolveEnv: () => ({ HOME: userHome }),
+      authorizeProbe: (agent, env, sourceId) => sessions.prepareSubscriptionUsageProbe(agent, env, sourceId),
+      resolveSubscriptionIdentity: async ({ authorize }) => {
+        await authorize();
+        statusCalls += 1;
+        return JSON.stringify(["claude", "user@example.test", "org-a"]);
+      },
+      probeClaude: async () => {
+        usageCalls += 1;
+        return {
+          subscription_type: "max",
+          rate_limits_available: true,
+          rate_limits: { five_hour: { utilization: 27 } },
+        };
+      },
+      publish: () => {},
+      now: () => clock,
+    });
+    manager.syncSources();
+
+    const blocked = await manager.refreshAll();
+    assert.equal(statusCalls, 0, "probe must contend on default HOME lease while session owner holds it");
+    assert.equal(usageCalls, 0, "usage probe must not bypass default HOME lease via injected CLAUDE_CONFIG_DIR");
+    assert.equal(blocked[0]?.state, "unavailable");
+    if (port) {
+      assert.ok(
+        port.acquiredRequestHomes.every((h) => realpathSync(h) === realpathSync(userHome)),
+        `probe must lease userHome, not symlinked .claude target: ${JSON.stringify(port.acquiredRequestHomes)}`,
+      );
+    }
+
+    // Once session owner releases default HOME, refresh succeeds cleanly.
+    if (sessionOwner) assert.equal(await sessionOwner.releaseHome(userHome), true);
+    sessionHoldsUserHome = false;
+    clock += SUBSCRIPTION_USAGE_REFRESH_DEDUPE_MS + 1_000;
+    const unblocked = await manager.refreshAll();
+    assert.equal(statusCalls, 1);
+    assert.equal(usageCalls, 1);
+    assert.equal(unblocked[0]?.state, "available");
+    assert.equal(unblocked[0]?.buckets[0]?.usedPercent, 27);
+    manager.shutdown();
+  } finally {
+    sessions.shutdownAll();
+    await sessionOwner?.close();
+    await probeOwner.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("explicit credential directory with trailing whitespace is preserved verbatim and never redirected to unspaced symlink (#5346)", { skip: process.platform === "win32" }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), "wollipog-trailing-space-dir-"));
+  const spacedDir = join(dir, "work ");
+  const unspacedLink = join(dir, "work");
+  const otherDir = join(dir, "other-account");
+  mkdirSync(spacedDir);
+  mkdirSync(otherDir);
+  symlinkSync(otherDir, unspacedLink);
+
+  try {
+    const seenAuthDirs: string[] = [];
+    const seenIdentityDirs: string[] = [];
+    const seenUsageDirs: string[] = [];
+
+    const manager = new SubscriptionUsageManager({
+      runnerId: "runner-1",
+      agents: () => [claudeAgent()],
+      providerAccounts: () => [
+        { id: "spaced", provider: "claude", label: "Spaced Account", authStatus: "authenticated" },
+      ],
+      resolveEnv: () => ({ CLAUDE_CONFIG_DIR: spacedDir }),
+      authorizeProbe: (_a, env) => {
+        seenAuthDirs.push(env.CLAUDE_CONFIG_DIR ?? "");
+        return { cwd: dir, settle: async () => {} };
+      },
+      resolveSubscriptionIdentity: async ({ env, authorize }) => {
+        await authorize();
+        seenIdentityDirs.push(env.CLAUDE_CONFIG_DIR ?? "");
+        return JSON.stringify(["claude", "spaced@example.test", "org-spaced"]);
+      },
+      probeClaude: async (_a, env) => {
+        seenUsageDirs.push(env.CLAUDE_CONFIG_DIR ?? "");
+        return {
+          subscription_type: "max",
+          rate_limits_available: true,
+          rate_limits: { five_hour: { utilization: 14 } },
+        };
+      },
+      publish: () => {},
+      now: () => NOW,
+    });
+    manager.syncSources();
+
+    const inv = await manager.refreshAll();
+    const expectedSpaced = realpathSync(spacedDir);
+    assert.ok(expectedSpaced.endsWith("work "), "trailing space must remain part of physical path");
+    assert.deepEqual(seenAuthDirs, [expectedSpaced, expectedSpaced]);
+    assert.deepEqual(seenIdentityDirs, [expectedSpaced]);
+    assert.deepEqual(seenUsageDirs, [expectedSpaced]);
+    assert.equal(inv[0]?.buckets[0]?.usedPercent, 14);
     manager.shutdown();
   } finally {
     rmSync(dir, { recursive: true, force: true });

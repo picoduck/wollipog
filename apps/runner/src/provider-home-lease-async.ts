@@ -7,7 +7,7 @@ import { Worker } from "node:worker_threads";
 import { providerContainmentIdentity, providerContainmentStatus, providerContainmentUnitIdentity } from "./linux-cgroup.js";
 import { leaseWorkerDeadline, leaseWorkerDelay, leaseWorkerNow } from "./provider-home-lease-clock.js";
 import { providerHomeLeaseTarget, type ProviderHomeLeaseOptions, type ProviderHomeLeaseRequest } from "./provider-home-lease.js";
-import { boundedLeaseWorkerFrame, isLeaseWorkerAcquisition, leaseWorkerFrameKeys, leaseWorkerOperationTakesProfile, LEASE_WORKER_ASSET, LEASE_WORKER_CLOCK, LEASE_WORKER_ERRORS, LEASE_WORKER_LIMITS, ProviderHomeLeaseError, validLeaseWorkerInspection, validLeaseWorkerOperation, validLeaseWorkerProfileAccess, validLeaseWorkerReplyProfileId, type LeaseWorkerInspection, type LeaseWorkerOperation, type LeaseWorkerProfileAccess, type LeaseWorkerReply } from "./provider-home-lease-worker-protocol.js";
+import { boundedLeaseWorkerFrame, isLeaseWorkerAcquisition, leaseWorkerFrameKeys, leaseWorkerOperationTakesProfile, LEASE_WORKER_ASSET, LEASE_WORKER_CLOCK, LEASE_WORKER_ERRORS, LEASE_WORKER_LIMITS, ProviderHomeLeaseError, validLeaseWorkerInspection, validLeaseWorkerOperation, validLeaseWorkerProfileAccess, validLeaseWorkerReplyHomeDigest, validLeaseWorkerReplyProfileId, type LeaseWorkerInspection, type LeaseWorkerOperation, type LeaseWorkerProfileAccess, type LeaseWorkerReply } from "./provider-home-lease-worker-protocol.js";
 
 /** One acquired provider-HOME reference. Settle it exactly once: `release` drops exactly this
  * reference; `retain` keeps the reference until shutdown and frees only the worker-side handle.
@@ -15,6 +15,8 @@ import { boundedLeaseWorkerFrame, isLeaseWorkerAcquisition, leaseWorkerFrameKeys
 export interface ProviderHomeReference {
   /** True when this acquisition created the registry entry. */
   first: boolean;
+  /** One-way digest of the canonical physical provider HOME covered by this reference. */
+  readonly homeDigest?: string;
   /** True when this reference was dropped (other references to the HOME may remain). */
   release(): Promise<boolean>;
   retain(): Promise<void>;
@@ -73,7 +75,7 @@ interface Pending {
   compensation: boolean;
   phase: "queued" | "executing" | "accepting";
   receipt?: Extract<LeaseWorkerReply, { kind: "receipt" | "done" }>;
-  resolve: (value: boolean, profileId?: string, inspection?: LeaseWorkerInspection) => void;
+  resolve: (value: boolean, profileId?: string, inspection?: LeaseWorkerInspection, homeDigest?: string) => void;
   reject: (error: Error) => void;
 }
 const unavailable = (reason: string) => new Error(`Provider-HOME lease worker unavailable (${reason}); preserve all evidence and retry only after runner lifecycle recovery.`);
@@ -122,7 +124,7 @@ export class AsyncProviderHomeLeaseRegistry {
    * retargeted in between could drop another HOME's reference. Release is idempotent. */
   async acquireHomeReference(home: string, provider = "skills", cancellation: LeaseCancellation = {}, profile: LeaseProfileBinding = {}): Promise<ProviderHomeReference> {
     if (this.closing) throw unavailable("shutdown admission closed");
-    const { value, id } = await this.enqueue({ method: "acquire_reference", home, provider }, cancellation, profile);
+    const { value, id, homeDigest } = await this.enqueue({ method: "acquire_reference", home, provider }, cancellation, profile);
     // The first of release() and retain() settles the handle; later calls share its outcome.
     let settled: Promise<boolean> | undefined;
     const settle = (method: "release_reference" | "retain_reference") => settled ??= this.closePromise || this.closed
@@ -130,6 +132,7 @@ export class AsyncProviderHomeLeaseRegistry {
       : this.enqueue({ method, home, referenceId: id }).then((result) => result.value);
     return {
       first: value,
+      ...(homeDigest ? { homeDigest } : {}),
       release: () => settle("release_reference"),
       retain: async () => { await settle("retain_reference"); },
     };
@@ -227,7 +230,7 @@ export class AsyncProviderHomeLeaseRegistry {
   }
 
   /** Resolves with the operation's value and the id of the request that completed it. */
-  private enqueue(operation: LeaseWorkerOperation, cancellation: LeaseCancellation = {}, profile: LeaseProfileBinding = {}): Promise<{ value: boolean; id: string; profileId?: string; inspection?: LeaseWorkerInspection }> {
+  private enqueue(operation: LeaseWorkerOperation, cancellation: LeaseCancellation = {}, profile: LeaseProfileBinding = {}): Promise<{ value: boolean; id: string; profileId?: string; inspection?: LeaseWorkerInspection; homeDigest?: string }> {
     const { signal, isCurrent } = cancellation;
     let expectedProfileId = profile.expectedProfileId;
     if (expectedProfileId === undefined && this.options.expectedProfileIdForHome && leaseWorkerOperationTakesProfile(operation.method)) {
@@ -256,7 +259,7 @@ export class AsyncProviderHomeLeaseRegistry {
         deadline: leaseWorkerDeadline(this.deadlineMs), timer: undefined!, signal, isCurrent,
         enqueuedAt: performance.now(),
         cancelled: false, acceptedCancel: false, compensation: false, phase: "queued",
-        resolve: (value, profileId, inspection) => resolve({ value, id: pending.id, ...(profileId === undefined ? {} : { profileId }), ...(inspection === undefined ? {} : { inspection }) }), reject };
+        resolve: (value, profileId, inspection, homeDigest) => resolve({ value, id: pending.id, ...(profileId === undefined ? {} : { profileId }), ...(inspection === undefined ? {} : { inspection }), ...(homeDigest === undefined ? {} : { homeDigest }) }), reject };
       this.watchDeadline(pending);
       pending.abort = () => this.cancel(pending);
       signal?.addEventListener("abort", pending.abort, { once: true });
@@ -345,7 +348,7 @@ export class AsyncProviderHomeLeaseRegistry {
     if (!value || typeof value !== "object" || !boundedLeaseWorkerFrame(value, LEASE_WORKER_LIMITS.responseBytes)) return this.poison("invalid response");
     const reply = value as LeaseWorkerReply;
     const keys = reply.kind === "ready" ? ["kind", "epoch", "pid", "clock"] : reply.kind === "diagnostic"
-      ? ["kind", "epoch", "event", "leaseId", "message"] : ["kind", "epoch", "id", "ok", "value", "error", "profileId", "inspection"];
+      ? ["kind", "epoch", "event", "leaseId", "message"] : ["kind", "epoch", "id", "ok", "value", "error", "profileId", "inspection", "homeDigest"];
     if (!leaseWorkerFrameKeys(reply, keys)) return this.poison("unexpected response fields");
     if (reply.epoch !== this.epoch) return this.poison("wrong worker epoch");
     if (reply.kind === "ready") {
@@ -366,6 +369,9 @@ export class AsyncProviderHomeLeaseRegistry {
     // Only a successful inspection carries an inspection, and only in its exact shape.
     if (Object.hasOwn(reply, "inspection") !== (reply.ok && pending.operation.method === "lease_inspect") ||
         (Object.hasOwn(reply, "inspection") && !validLeaseWorkerInspection(reply.inspection))) return this.poison("unexpected inspection");
+    // Only a successful acquire_reference carries the physical HOME digest it locked.
+    if (Object.hasOwn(reply, "homeDigest") !== (reply.ok && pending.operation.method === "acquire_reference") ||
+        (Object.hasOwn(reply, "homeDigest") && !validLeaseWorkerReplyHomeDigest(reply.homeDigest))) return this.poison("unexpected home digest");
     if (pending.deadline <= leaseWorkerNow()) return this.poison("late completion receipt");
     if (reply.kind === "receipt" && pending.phase === "executing") {
       if (!this.current(pending)) pending.cancelled = true;
@@ -379,6 +385,7 @@ export class AsyncProviderHomeLeaseRegistry {
     if (pending.acceptedCancel && receipt.ok) {
       if (reply.ok || reply.value || !["cancelled", "cancel_release_failed"].includes(reply.error ?? "")) return this.poison("unproved cancellation completion");
     } else if (reply.ok !== receipt.ok || reply.value !== receipt.value || reply.error !== receipt.error || reply.profileId !== receipt.profileId ||
+        reply.homeDigest !== receipt.homeDigest ||
         JSON.stringify(reply.inspection) !== JSON.stringify(receipt.inspection)) return this.poison("changed completion receipt");
     if (reply.error === "cancel_release_failed") return this.poison("unproved cancelled reference release");
     if (!this.current(pending)) pending.cancelled = true;
@@ -400,7 +407,7 @@ export class AsyncProviderHomeLeaseRegistry {
       outcome: pending.cancelled ? "cancelled" : reply.ok ? "completed" : "refused" });
     if (pending.cancelled) pending.reject(new Error(LEASE_WORKER_ERRORS.cancelled));
     else if (!reply.ok) pending.reject(new ProviderHomeLeaseError(reply.error!));
-    else pending.resolve(reply.value, reply.profileId, reply.inspection);
+    else pending.resolve(reply.value, reply.profileId, reply.inspection, reply.homeDigest);
     this.pump();
   }
 
