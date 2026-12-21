@@ -10,7 +10,7 @@ Since [RC3](https://github.com/picoduck/wollipog/releases/tag/v0.40.0-rc.3), Wol
 
 ## Session Start and Recovery
 
-Starting a Full Control campaign can reuse a recent preflight check. If the settings conflict, Wollipog checks again. When a runner reconnects, it reuses the session list it collected during registration, and the control plane can receive campaign results while processing that list. Opening a conversation also takes priority over queued background history searches.
+Starting a Full Control campaign can reuse a recent preflight check. If the settings conflict, Wollipog checks again. When a runner reconnects, it reuses the session list it collected during registration, and the control plane can receive campaign results while processing that list. Opening a conversation also takes priority over queued background updates to the transcript search index.
 
 ## Subscription Usage
 
