@@ -278,7 +278,14 @@ jobs:
 
       - name: Verify Native macOS npm Codex Activation and Recovery
         if: matrix.os == 'macos-latest'
-        run: node --import tsx --test apps/runner/src/discovery/npm-recovery.test.ts apps/runner/src/discovery/ordinary-releases.test.ts
+        shell: bash
+        run: |
+          set -euo pipefail
+          output=$(node --import tsx --test --test-reporter=tap apps/runner/src/discovery/npm-recovery.test.ts apps/runner/src/discovery/ordinary-releases.test.ts < /dev/null)
+          printf '%s\n' "$output"
+          if printf '%s' "$output" | grep -q '^# skipped 0$'; then exit 0; fi
+          echo "the native npm activation and recovery fixtures must run on macOS" >&2
+          exit 1
 
       - name: Verify Native macOS Skill Filesystem Adapter
         if: matrix.os == 'macos-latest'

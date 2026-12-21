@@ -262,7 +262,10 @@ export async function applyOrdinary(agent: AgentDefinition, valid: () => boolean
     // A completed switch with an unsupported new release is not a torn activation.
     // Retain its backup, but let a subsequent authorized update repair compatibility.
     if (finishNpm) {
-      try { finishNpm(); } catch { /* Ambiguous state stays journaled. */ }
+      try {
+        const retained = finishNpm();
+        recovery?.reportRetained(installation.id, retained);
+      } catch { /* Ambiguous state stays journaled. */ }
     }
     // An interrupted switch needs the staged directory as evidence until the next pass.
     if (switched || layout.manager !== "codex_npm" || !recovery?.holdsStage(installation.id, dir)) {

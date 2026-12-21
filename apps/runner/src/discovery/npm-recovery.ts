@@ -79,6 +79,11 @@ export class NpmRecovery {
 
   get pending() { return this.entries().length > 0; }
 
+  reportRetained(installation: string, backup: string) {
+    this.machine.log(`Codex recovery [${installation}] completed the switch but the installation remains unverified. ` +
+      `After verifying or repairing this prefix, inspect and archive ${basename(backup)} manually.`);
+  }
+
   blocked(installation: string, root: string) {
     return this.entries().some(name => name.split(".")[0] === installation) ||
       !absent(join(dirname(root), ".wollipog-codex-pending"));
@@ -273,7 +278,8 @@ export class NpmRecovery {
               catch { report("left recovery files for manual inspection."); }
               report("verified the installed package through rediscovery.");
             } catch {
-              report("remains unverified. Inspect the installation and choose Check Again.");
+              if (expected === r.replacement) this.reportRetained(r.installation, backup);
+              else report("remains unverified. Inspect the installation and choose Check Again.");
             }
           });
         } catch {

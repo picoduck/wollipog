@@ -104,7 +104,14 @@ never downloads a release or invokes npm. If the package is already in place, th
 leaves it alone. A restoration needs rediscovery of the exact version and supported App
 Server to clear its record. A completed switch releases its lock even when the new version
 fails verification, so you can install a compatible release later. In that case the backup
-is retained. Check the runner log for the installation ID and outcome.
+is retained. Check the runner log for the installation ID, outcome and retained backup name.
+
+**Check Again** refreshes the installed version. Once a completed switch releases its
+record, further checks cannot remove its backup. Repeated failures can leave several full
+copies. After verifying or repairing that exact installation, stop sessions and confirm
+the logged backup's prefix, ownership, package name and previous version. Archive that
+directory outside the npm prefix if you need the old release, or remove just that directory
+when you no longer need it. Leave uncertain copies in place.
 
 For a legacy backup, missing evidence, changed package or conflicting destination, stop all
 users of that prefix, including independent processes. Preserve the files and compare the

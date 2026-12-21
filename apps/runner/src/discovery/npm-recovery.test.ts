@@ -119,6 +119,10 @@ test("a completed switch that fails rediscovery preserves the backup without blo
   assert.ok(existsSync(a.backup()));
   assert.equal(readFileSync(a.path, "utf8"), to);
   assert.match(f.messages.at(-1)!, /unverified/);
+  assert.ok(f.messages.at(-1)!.includes(a.backup().slice(a.parent.length + 1)));
+  assert.doesNotMatch(f.messages.at(-1)!, /Check Again/);
+  (await f.restart().beforeDiscovery(() => true))([a.agent(to)]);
+  assert.ok(existsSync(a.backup()), "a later discovery has no authority to delete the retained backup");
 });
 
 test("a second interruption after restoring is idempotent across two prefixes and failed probes", { skip }, async t => {
