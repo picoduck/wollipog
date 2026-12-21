@@ -85,7 +85,16 @@ async function builtManifest(webDist: string): Promise<string> {
 /** Serve the manifest from the built web app with this server's name in it. */
 export function registerWebAppManifestRoute(app: FastifyInstance, webDist: string, store: ServerNameStore): void {
   app.get(`/${MANIFEST_FILE}`, async (req, reply) => {
-    const body = webAppManifest(await builtManifest(webDist), store.serverName());
+    let built: string;
+    try {
+      built = await builtManifest(webDist);
+    } catch (error) {
+      // This route needs no sign-in, so a filesystem error (which names the bundle's absolute path)
+      // goes to the log, never the response.
+      req.log.error({ code: (error as NodeJS.ErrnoException).code }, "web app manifest could not be read");
+      return reply.code(500).send({ error: "The web app manifest could not be read." });
+    }
+    const body = webAppManifest(built, store.serverName());
     const etag = weakEtag(body);
     // The same policy as every other stable-named file (web-static.ts): revalidated on each use,
     // so a renamed server reaches a browser the next time it checks.

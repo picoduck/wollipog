@@ -267,7 +267,7 @@ export const WOLLIPOG_AUTOMATION_TRIGGER_HEADERS = {
 } as const;
 
 export {
-  SERVER_NAME_MAX_LENGTH, normalizeServerName, serverNameError,
+  SERVER_NAME_CONTROL_ERROR, SERVER_NAME_MAX_LENGTH, hasServerNameControlCharacters, normalizeServerName, serverNameError,
   type ServerNameView, type UpdateServerNameRequest,
 } from "./server-name.js";
 

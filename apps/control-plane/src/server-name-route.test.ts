@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import Fastify from "fastify";
@@ -53,6 +53,20 @@ test("an unnamed server serves the built manifest unchanged, revalidated like ot
     assert.equal(again.body, "");
   }
   assert.equal((await app.inject({ method: "GET", url: "/manifest.webmanifest", headers: { "if-none-match": '"stale"' } })).statusCode, 200);
+});
+
+test("a manifest that can't be read is a 500 that never names the bundle's path", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "wollipog-server-name-unreadable-"));
+  // A directory where the file should be: readFile fails with EISDIR, not ENOENT.
+  mkdirSync(join(root, MANIFEST_FILE));
+  const db = ControlPlaneDb.open(":memory:");
+  const app = Fastify();
+  registerWebAppManifestRoute(app, root, db);
+  t.after(async () => { await app.close(); db.close(); rmSync(root, { recursive: true, force: true }); });
+  const response = await app.inject({ method: "GET", url: "/manifest.webmanifest" });
+  assert.equal(response.statusCode, 500);
+  assert.deepEqual(response.json(), { error: "The web app manifest could not be read." });
+  assert.ok(!response.body.includes(root) && !response.body.includes(tmpdir()), "no local path in the public response");
 });
 
 test("a desktop build without a manifest file still serves one, named, from the built-in copy", async (t) => {

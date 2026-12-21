@@ -136,6 +136,62 @@ test("a field of spaces is an error, not a way to clear the name", async () => {
   } finally { await unmount(); }
 });
 
+test("pasting a name with a line break is refused with the reason, not silently joined", async () => {
+  const saves: Array<string | null> = [];
+  const { container, unmount } = await mount(
+    async () => ({ serverName: "Studio", canConfigure: true }),
+    async ({ serverName }) => { saves.push(serverName); return { serverName, canConfigure: true }; },
+  );
+  const paste = async (text: string) => {
+    const data = new dom.DataTransfer();
+    data.setData("text/plain", text);
+    const event = new dom.ClipboardEvent("paste", { bubbles: true, cancelable: true, clipboardData: data });
+    await act(async () => { field(container).dispatchEvent(event as unknown as Event); });
+    return event.defaultPrevented;
+  };
+  try {
+    assert.equal(await paste("Build\nServer"), true, "the paste never reaches the field");
+    assert.equal(description(container), "Remove line breaks, tabs and other control characters.");
+    assert.equal(field(container).value, "Studio");
+    assert.deepEqual(saves, []);
+    assert.equal(await paste("Garage"), false, "an ordinary name pastes as usual");
+  } finally { await unmount(); }
+});
+
+test("Escape during a pending save keeps the text, and Retry after a failure sends it again", async () => {
+  const outcomes: Array<(view: ServerNameView | Error) => void> = [];
+  const saves: Array<string | null> = [];
+  const { container, unmount } = await mount(
+    async () => ({ serverName: "Studio", canConfigure: true }),
+    ({ serverName }) => {
+      saves.push(serverName);
+      return new Promise<ServerNameView>((resolve, reject) => {
+        outcomes.push((outcome) => outcome instanceof Error ? reject(outcome) : resolve(outcome));
+      });
+    },
+  );
+  try {
+    await type(container, "Garage");
+    await press(container, "Enter");
+    await press(container, "Escape");
+    assert.equal(field(container).value, "Garage", "Escape waits for the pending save");
+    await act(async () => outcomes[0]!(new ApiError("database is locked", 500)));
+    await settle();
+    assert.equal(field(container).value, "Garage");
+    await press(container, "Escape");
+    assert.equal(field(container).value, "Studio", "after the save ends, Escape restores the saved name");
+    const retry = [...container.querySelectorAll("button")].find((button) => button.textContent === "Retry")!;
+    await act(async () => retry.click());
+    await settle();
+    assert.deepEqual(saves, ["Garage", "Garage"], "Retry sends the text that failed");
+    assert.equal(field(container).value, "Garage");
+    await act(async () => outcomes[1]!({ serverName: "Garage", canConfigure: true }));
+    await settle();
+    assert.ok(container.querySelector(".setting-row-saved"));
+    assert.equal(container.querySelector("[role=alert]"), null);
+  } finally { await unmount(); }
+});
+
 test("the field holds still while a save is pending, so the answer can't replace a newer edit", async () => {
   let release: (view: ServerNameView) => void = () => undefined;
   const saves: Array<string | null> = [];

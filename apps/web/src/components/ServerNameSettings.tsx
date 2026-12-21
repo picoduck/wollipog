@@ -1,5 +1,7 @@
 import React, { useEffect, useId, useRef, useState } from "react";
-import { normalizeServerName, serverNameError, type ServerNameView } from "@wollipog/protocol";
+import {
+  SERVER_NAME_CONTROL_ERROR, hasServerNameControlCharacters, normalizeServerName, serverNameError, type ServerNameView,
+} from "@wollipog/protocol";
 import { ApiError } from "../api.js";
 import { useApi } from "../api-context.js";
 import { useInstanceScope } from "../instance-scope.js";
@@ -38,7 +40,8 @@ function ServerNameEditor() {
   const [saving, setSaving] = useState(false);
   const [hidden, setHidden] = useState(false);
   const [fieldError, setFieldError] = useState<string | null>(null);
-  const [failure, setFailure] = useState<{ action: "load" | "save"; message: string; detail?: string } | null>(null);
+  // A failed save keeps the exact text it sent, so Retry sends that again whatever the field shows.
+  const [failure, setFailure] = useState<{ action: "load" | "save"; message: string; detail?: string; text?: string } | null>(null);
   const [saved, setSaved] = useState(false);
   const [retry, setRetry] = useState(0);
 
@@ -69,13 +72,13 @@ function ServerNameEditor() {
     return () => window.clearTimeout(timer);
   }, [saved]);
 
-  const save = async () => {
+  const save = async (text = draft) => {
     if (!view?.canConfigure || saving) return;
     // Only an empty field clears the name. Anything typed is checked as typed, so a field of spaces
     // is an error to fix rather than a way to clear it.
-    const invalid = draft === "" ? null : serverNameError(draft);
+    const invalid = text === "" ? null : serverNameError(text);
     if (invalid) { setFieldError(invalid); return; }
-    const serverName = draft === "" ? null : normalizeServerName(draft);
+    const serverName = text === "" ? null : normalizeServerName(text);
     if (serverName === view.serverName) { setDraft(serverName ?? ""); setFieldError(null); return; }
     const started = ++generation.current;
     setSaving(true); setSaved(false); setFailure(null); setFieldError(null);
@@ -91,6 +94,7 @@ function ServerNameEditor() {
       if (cause instanceof ApiError && cause.status === 400 && cause.message.trim()) setFieldError(cause.message.trim());
       else setFailure({
         action: "save",
+        text,
         message: cause instanceof ApiError ? "The Server Name wasn't saved. Try again." : SERVER_NAME_UNREACHABLE,
         ...(cause instanceof ApiError && cause.message.trim() ? { detail: cause.message.trim() } : {}),
       });
@@ -104,7 +108,10 @@ function ServerNameEditor() {
   const groupFailure: RowFailure | null = failure ? {
     message: failure.message,
     ...(failure.detail ? { detail: failure.detail } : {}),
-    onRetry: () => { if (failure.action === "save") void save(); else setRetry((value) => value + 1); },
+    onRetry: () => {
+      if (failure.action === "save" && failure.text !== undefined) { setDraft(failure.text); void save(failure.text); }
+      else setRetry((value) => value + 1);
+    },
   } : null;
   const titleId = `${id}-title`;
   const descriptionId = `${id}-desc`;
@@ -154,9 +161,18 @@ function ServerNameEditor() {
               // An edit makes the last save's check stale; it stops speaking for what the field holds.
               onChange={(event) => { setDraft(event.currentTarget.value); setFieldError(null); setSaved(false); }}
               onBlur={() => void save()}
+              // A single-line field drops pasted line breaks before anything reads its value, so the
+              // clipboard text is checked here: a pasted name is refused, not silently joined.
+              onPaste={(event) => {
+                if (!hasServerNameControlCharacters(event.clipboardData.getData("text"))) return;
+                event.preventDefault();
+                setFieldError(SERVER_NAME_CONTROL_ERROR);
+                setSaved(false);
+              }}
               onKeyDown={(event) => {
                 if (event.key === "Enter") { event.preventDefault(); void save(); }
-                if (event.key === "Escape" && view) { setDraft(view.serverName ?? ""); setFieldError(null); }
+                // Not while saving: the pending request still speaks for the text it sent.
+                if (event.key === "Escape" && view && !saving) { setDraft(view.serverName ?? ""); setFieldError(null); }
               }}
             />
           </span>
