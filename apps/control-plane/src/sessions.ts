@@ -183,6 +183,8 @@ import { type PolicyDecision, type PolicyRule, type PolicyRuleKind, type RunnerG
   isOwnerQuestionRequest,
   isOwnerQuestionSnapshot,
   isChildQuestionSnapshot,
+  oneActionApprovalOption,
+  ONE_ACTION_APPROVE_LABEL,
   OWNER_QUESTION_ANSWER_ID,
   OWNER_QUESTION_NOTE_ID,
   WORKFLOW_QUESTION_ANSWER_MAX_CHARS,
@@ -20593,18 +20595,22 @@ export class SessionsService {
       campaign_repository_addition: "Add Repository to Campaign Approval Required",
       campaign_recovery: "Campaign Recovery Approval Required",
     };
+    const oneAction = oneActionApprovalOption(snapshot);
     const options = snapshot.category === "owner_decision" && snapshot.ruleDelegation
       ? snapshot.options.map((option) => ({ optionId: option.optionId, name: option.label,
           kind: option.optionId === "keep" ? "reject_once" as const : "allow_once" as const }))
       : snapshot.category === "implementation_question" || snapshot.category === "owner_decision" ||
         snapshot.category === "location_switch"
       ? [
-          ...snapshot.options.map((option) => ({
-            optionId: option.optionId,
-            name: option.label,
-            description: option.description,
-            kind: "allow_once" as const,
-          })),
+          // A one-action approval (#5377) is approved or declined, never chosen: its button says
+          // Approve and the agent's label and description are read in the card's body.
+          ...(oneAction ? [{ optionId: oneAction.optionId, name: ONE_ACTION_APPROVE_LABEL, kind: "allow_once" as const }]
+            : snapshot.options.map((option) => ({
+              optionId: option.optionId,
+              name: option.label,
+              description: option.description,
+              kind: "allow_once" as const,
+            }))),
           // Declining a Location switch keeps the session where it is (#4138).
           // An Owner Question (#4270) grants nothing to refuse: the owner may only dismiss it unanswered.
           { optionId: "__workflow_deny__", name: snapshot.category === "location_switch" ? "Stay Here"

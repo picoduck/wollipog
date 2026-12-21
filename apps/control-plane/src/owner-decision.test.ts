@@ -69,6 +69,9 @@ test("owner operations bind a pinned preflight and separate persistent actions t
   for (const detail of [entry.host, entry.account, card.operation.hostPin, card.operation.identity, "Read-only", "Expires"]) {
     assert.ok(card.material!.includes(detail), detail);
   }
+  // Its button is the server's own verb, not a fixed Approve (#5377).
+  const shown = pendingRequests(h.db.getSession("root")!.pendingApproval).find((request) => request.occurrenceId === read.occurrenceId)!;
+  assert.deepEqual(shown.options.map((option) => option.name), ["Run SSH Preflight", "Do Not Proceed"]);
   assert.equal(h.rootResolve("root", read, "confirm").ok, false);
   assert.equal(h.svc.approve("root", read.occurrenceId, "confirm", { kind: "human", id: "different" }).status, 403);
   assert.equal((await run(read)).ok, false);

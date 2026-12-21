@@ -1,4 +1,4 @@
-import type { AgentQuestion, OwnerDecisionSnapshot, PendingApproval, WorkflowDecisionResourceSnapshot, WorkflowDecisionView } from "./index.js";
+import type { AgentQuestion, OwnerDecisionSnapshot, PendingApproval, WorkflowDecisionOption, WorkflowDecisionResourceSnapshot, WorkflowDecisionView } from "./index.js";
 import { presentScopeProposalRequest, scopeProposalOfRequest } from "./scope-proposal.js";
 
 /**
@@ -21,6 +21,25 @@ export function isChildQuestionSnapshot(snapshot: WorkflowDecisionResourceSnapsh
 
 export function isWorkflowQuestionSnapshot(snapshot: WorkflowDecisionResourceSnapshot | null | undefined): snapshot is WorkflowQuestionSnapshot {
   return isOwnerQuestionSnapshot(snapshot) || isChildQuestionSnapshot(snapshot);
+}
+
+/** The approve button of a one-action approval (#5377). */
+export const ONE_ACTION_APPROVE_LABEL = "Approve";
+
+/**
+ * The action of a one-action approval (#5377): an Owner Approval or a child's kind-less
+ * `implementation_question` that names exactly one action (v439). Its card's buttons are always
+ * Approve and Do Not Proceed, and the agent's label and description are read in the card's body,
+ * never on a button. Approving still selects this option. Questions, the cards whose buttons the
+ * server writes (a personal-rule delegation's Delegate / Keep, an owner operation's verb such as
+ * Run SSH Preflight) and an approval stored before v439 with several options return null and keep
+ * their option buttons.
+ */
+export function oneActionApprovalOption(snapshot: WorkflowDecisionResourceSnapshot | null | undefined): WorkflowDecisionOption | null {
+  if (snapshot?.category !== "owner_decision" && snapshot?.category !== "implementation_question") return null;
+  if (snapshot.kind === "question") return null;
+  if (snapshot.category === "owner_decision" && (snapshot.ruleDelegation || snapshot.operation)) return null;
+  return snapshot.options.length === 1 ? snapshot.options[0]! : null;
 }
 
 /** The answer field's id: the owner's choice among the suggested options, or their own words. */

@@ -605,8 +605,40 @@ test("an Owner Approval names exactly one action, answered Approve or Do Not Pro
     assert.ok(one.ok && one.data, one.error ?? "one action");
     const card = h.card(one.data)!;
     assert.equal(card.title, "Owner Decision Required");
-    assert.deepEqual(card.options.map((option) => [option.name, option.kind]),
-      [["Option 1", "allow_once"], ["Do Not Proceed", "reject_once"]], "exactly Approve or Do Not Proceed");
+    assert.deepEqual(card.options.map((option) => [option.optionId, option.name, option.kind]),
+      [["o1", "Approve", "allow_once"], ["__workflow_deny__", "Do Not Proceed", "reject_once"]], "exactly Approve or Do Not Proceed");
+  } finally { h.db.close(); }
+});
+
+test("an Owner Approval's buttons say Approve and Do Not Proceed however long its action is; approving selects the action (#5377)", async () => {
+  const h = harness();
+  try {
+    const label = "Roll the heartbeat change out to every runner now, restarting each one in turn while its sessions are idle";
+    const description = "Each runner restarts once; sessions that are mid-turn wait for the next idle moment.";
+    const asked = await h.svc.createOwnerDecision("root", { requestId: "rollout", resourceKey: "rollout",
+      question: "May the campaign roll out the heartbeat change?", options: [{ optionId: "rollout", label, description }] });
+    assert.ok(asked.ok && asked.data, asked.error ?? "one action");
+    const card = h.card(asked.data)!;
+    assert.deepEqual(card.options.map((option) => [option.optionId, option.name, option.kind]),
+      [["rollout", "Approve", "allow_once"], ["__workflow_deny__", "Do Not Proceed", "reject_once"]]);
+    assert.ok(card.options.every((option) => option.name !== label && option.description === undefined),
+      "the action and its description are never on a button");
+    assert.deepEqual(card.workflowDecision?.resourceSnapshot.category === "owner_decision" && card.workflowDecision.resourceSnapshot.options,
+      [{ optionId: "rollout", label, description }], "the card still carries the action for its body");
+    const approved = h.svc.approve("root", asked.data.occurrenceId, "rollout", h.owner);
+    assert.ok(approved.ok, approved.error ?? "the owner approves");
+    const resolved = h.db.workflowDecisionByOccurrence(asked.data.occurrenceId)!;
+    assert.deepEqual([resolved.status, resolved.selectedOptionId], ["approved", "rollout"]);
+  } finally { h.db.close(); }
+});
+
+test("an Owner Question keeps its suggested options as its choices (#5377)", async () => {
+  const h = harness();
+  try {
+    const asked = await h.askQuestion();
+    assert.ok(asked.ok && asked.data);
+    const card = h.card(asked.data)!;
+    assert.deepEqual(card.options.map((option) => option.name), ["Short-Lived Lease", "Broker Process", "Dismiss Question"]);
   } finally { h.db.close(); }
 });
 
