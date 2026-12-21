@@ -361,6 +361,17 @@ export function createApiClient(transport: ApiTransport) {
   cancelRemoteAccess: () => req<import("@wollipog/protocol").RemoteAccessView>("/api/remote-access/cancel", { method: "POST" }),
   disableRemoteAccess: () => req<import("@wollipog/protocol").RemoteAccessView>("/api/remote-access", { method: "DELETE" }),
 
+  serverName: async () => {
+    const view = await req<import("@wollipog/protocol").ServerNameView>("/api/server-name");
+    // A server that predates the setting answers with something else, so this is read as "not supported".
+    if (typeof view?.canConfigure !== "boolean" || !(view.serverName === null || typeof view.serverName === "string")) {
+      throw new ApiError("Server Name is not available on this server.", 404);
+    }
+    return view;
+  },
+  setServerName: (input: import("@wollipog/protocol").UpdateServerNameRequest) =>
+    req<import("@wollipog/protocol").ServerNameView>("/api/server-name", { method: "PUT", body: JSON.stringify(input) }),
+
   artifactUploadSettings: () => req<import("@wollipog/protocol").ArtifactUploadSettingsView>("/api/artifact-upload-settings"),
 
   updateArtifactUploadSettings: (input: import("@wollipog/protocol").ArtifactUploadSettingsView) =>

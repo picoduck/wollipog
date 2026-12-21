@@ -9332,6 +9332,19 @@ export class ControlPlaneDb {
     return this.controlPlaneInstanceId;
   }
 
+  /** The Server Name the installed web app carries (#5404); `null` until an administrator sets one. */
+  serverName(): string | null {
+    const row = this.stmt("SELECT value FROM control_plane_metadata WHERE key='server_name'").get() as
+      { value: string } | undefined;
+    return row?.value ?? null;
+  }
+
+  /** Store an already validated, normalized Server Name, or clear it with `null`. */
+  setServerName(name: string | null): void {
+    if (name === null) this.stmt("DELETE FROM control_plane_metadata WHERE key='server_name'").run();
+    else this.stmt("INSERT OR REPLACE INTO control_plane_metadata (key, value) VALUES ('server_name', ?)").run(name);
+  }
+
   /* ----------------------------- Startup -------------------------------- */
 
   /** Settle connection-owned state only after the HTTP server has successfully acquired its

@@ -105,7 +105,9 @@ async function render(
   const navigated: View[] = [];
   const draw = (next: TailnetAccessSetting) => act(async () => root.render(
     <ApiProvider client={{ ...api, remoteAccess: async () => ({ canConfigure: next.desktop, phase: "not_configured", provider: null,
-      origin: null, message: "Set up a secure address on the host.", canDisable: false, verifiedAt: null }) }}>
+      origin: null, message: "Set up a secure address on the host.", canDisable: false, verifiedAt: null }),
+      // A server that predates Server Name (#5404): its group is covered by ServerNameSettings.dom.test.tsx.
+      serverName: async () => { throw new ApiError("Not Found", 404); } }}>
       <InstancesContextProvider value={instances}>
         <NetworkPanel tailnet={next} onNavigate={(view) => navigated.push(view)} />
       </InstancesContextProvider>

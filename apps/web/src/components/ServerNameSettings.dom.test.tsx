@@ -1,0 +1,161 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import React, { act } from "react";
+import { createRoot } from "react-dom/client";
+import { Window } from "happy-dom";
+import type { ServerNameView, UpdateServerNameRequest } from "@wollipog/protocol";
+import { api, ApiError } from "../api.js";
+import { installDomTestCleanup } from "../dom-test-cleanup.js";
+import { ServerNameSettings, SERVER_NAME_READ_ONLY } from "./ServerNameSettings.js";
+
+const dom = new Window({ url: "http://localhost/" });
+installDomTestCleanup(dom);
+for (const [name, value] of Object.entries({
+  window: dom, document: dom.document, navigator: dom.navigator, localStorage: dom.localStorage,
+  HTMLElement: dom.HTMLElement, HTMLButtonElement: dom.HTMLButtonElement, HTMLInputElement: dom.HTMLInputElement,
+  Event: dom.Event, MouseEvent: dom.MouseEvent, KeyboardEvent: dom.KeyboardEvent, Node: dom.Node, React, IS_REACT_ACT_ENVIRONMENT: true,
+  requestAnimationFrame: dom.requestAnimationFrame.bind(dom), cancelAnimationFrame: dom.cancelAnimationFrame.bind(dom),
+  getComputedStyle: dom.getComputedStyle.bind(dom),
+})) Object.defineProperty(globalThis, name, { configurable: true, writable: true, value });
+
+const field = (container: HTMLElement) => container.querySelector<HTMLInputElement>(".setting-row input")!;
+const description = (container: HTMLElement) => container.querySelector(".setting-row-desc:not([aria-hidden])")?.textContent;
+
+async function type(container: HTMLElement, value: string) {
+  await act(async () => {
+    const input = field(container);
+    input.focus();
+    Object.getOwnPropertyDescriptor(dom.HTMLInputElement.prototype, "value")!.set!.call(input, value);
+    input.dispatchEvent(new dom.InputEvent("input", { bubbles: true }) as unknown as Event);
+    // happy-dom's input event alone doesn't reach React's change tracking; a key event does.
+    input.dispatchEvent(new dom.KeyboardEvent("keyup", { bubbles: true }) as unknown as Event);
+  });
+}
+async function settle() {
+  for (let i = 0; i < 5; i += 1) await act(async () => { await new Promise((resolve) => dom.setTimeout(resolve, 0)); });
+}
+async function press(container: HTMLElement, key: string) {
+  await act(async () => {
+    field(container).dispatchEvent(new dom.KeyboardEvent("keydown", { key, bubbles: true }) as unknown as Event);
+  });
+  await settle();
+}
+
+async function mount(read: () => Promise<ServerNameView>, write: (input: UpdateServerNameRequest) => Promise<ServerNameView>) {
+  const get = api.serverName;
+  const put = api.setServerName;
+  api.serverName = read;
+  api.setServerName = write;
+  const container = document.createElement("div");
+  document.body.append(container);
+  const root = createRoot(container);
+  await act(async () => root.render(<ServerNameSettings />));
+  await settle();
+  assert.equal(field(container)?.disabled ?? false, false, "the read has answered");
+  return {
+    container,
+    unmount: async () => {
+      await act(async () => root.unmount()); container.remove();
+      api.serverName = get; api.setServerName = put;
+    },
+  };
+}
+
+test("an admin names the server on Enter, sees Saved, and clears it with an empty field (#5404)", async () => {
+  const saves: Array<string | null> = [];
+  let stored: string | null = null;
+  const { container, unmount } = await mount(
+    async () => ({ serverName: stored, canConfigure: true }),
+    async ({ serverName }) => { saves.push(serverName); stored = serverName; return { serverName, canConfigure: true }; },
+  );
+  try {
+    assert.equal(container.querySelector(".settings-group-title")?.textContent, "Installed App");
+    assert.equal(container.querySelector(".settings-group-scope")?.textContent, "This Server");
+    assert.equal(container.querySelector(".setting-row-title")?.textContent, "Server Name");
+    assert.equal(field(container).value, "");
+    assert.equal(field(container).placeholder, "Wollipog", "an empty field means the plain name");
+    assert.equal(saves.length, 0, "opening Settings saves nothing");
+    const about = container.querySelector(".settings-group-foot details")!;
+    assert.match(about.textContent ?? "", /Anyone who can reach this server's address can read this name/);
+
+    await type(container, "  Studio ");
+    await press(container, "Enter");
+    assert.deepEqual(saves, ["Studio"], "the trimmed name is sent once");
+    assert.equal(field(container).value, "Studio");
+    assert.ok(container.querySelector(".setting-row-saved"), "the Saved check shows");
+    assert.equal(container.querySelector("[role=status]")?.textContent, "Server Name saved");
+
+    await press(container, "Enter");
+    assert.equal(saves.length, 1, "an unchanged name is not saved again");
+
+    await type(container, "x".repeat(31));
+    assert.equal(container.querySelector(".setting-row-saved"), null, "an edit retires the last save's check");
+    await press(container, "Enter");
+    assert.equal(container.querySelector(".setting-row-saved"), null, "an invalid name never shows Saved beside its error");
+    assert.equal(saves.length, 1);
+
+    await type(container, "");
+    await act(async () => { field(container).blur(); });
+    assert.deepEqual(saves, ["Studio", null], "leaving an emptied field clears the name");
+  } finally { await unmount(); }
+});
+
+test("an invalid name shows why under the field and is never sent; Escape restores the saved name", async () => {
+  const saves: Array<string | null> = [];
+  const { container, unmount } = await mount(
+    async () => ({ serverName: "Studio", canConfigure: true }),
+    async ({ serverName }) => { saves.push(serverName); return { serverName, canConfigure: true }; },
+  );
+  try {
+    await type(container, "x".repeat(31));
+    await press(container, "Enter");
+    assert.equal(saves.length, 0);
+    assert.equal(field(container).getAttribute("aria-invalid"), "true");
+    const error = document.getElementById(field(container).getAttribute("aria-describedby")!);
+    assert.equal(error?.textContent, "Use 30 characters or fewer.");
+    await press(container, "Escape");
+    assert.equal(field(container).value, "Studio");
+    assert.equal(field(container).getAttribute("aria-invalid"), null);
+  } finally { await unmount(); }
+});
+
+test("the server's refusal of a name is shown under the field; other failures offer Retry", async () => {
+  let fail: ApiError = new ApiError("Remove line breaks, tabs and other control characters.", 400);
+  const { container, unmount } = await mount(
+    async () => ({ serverName: null, canConfigure: true }),
+    async () => { throw fail; },
+  );
+  try {
+    await type(container, "Studio");
+    await press(container, "Enter");
+    assert.equal(description(container), "Remove line breaks, tabs and other control characters.");
+    fail = new ApiError("database is locked", 500);
+    await press(container, "Enter");
+    const alert = container.querySelector("[role=alert]");
+    assert.match(alert?.textContent ?? "", /The Server Name wasn't saved/);
+    const retry = [...container.querySelectorAll("button")].find((button) => button.textContent === "Retry");
+    assert.ok(retry, "the group's failure offers Retry");
+    fail = new ApiError("still locked", 500);
+    await act(async () => retry.click());
+    await settle();
+    assert.match(container.querySelector("[role=alert]")?.textContent ?? "", /The Server Name wasn't saved/, "Retry repeats the save");
+  } finally { await unmount(); }
+});
+
+test("someone who can't change it sees the name read-only, and an older server shows nothing", async () => {
+  const saves: unknown[] = [];
+  const viewer = await mount(async () => ({ serverName: "Studio", canConfigure: false }), async (input) => { saves.push(input); throw new Error("unreachable"); });
+  try {
+    assert.equal(field(viewer.container).value, "Studio");
+    assert.equal(field(viewer.container).readOnly, true);
+    assert.equal(description(viewer.container), SERVER_NAME_READ_ONLY);
+    await press(viewer.container, "Enter");
+    assert.equal(saves.length, 0);
+  } finally { await viewer.unmount(); }
+
+  const older = await mount(async () => { throw new ApiError("Not Found", 404); }, async () => { throw new Error("unreachable"); });
+  try {
+    assert.equal(older.container.querySelector(".settings-group"), null);
+    assert.equal(older.container.textContent, "");
+  } finally { await older.unmount(); }
+});

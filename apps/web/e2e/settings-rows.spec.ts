@@ -933,6 +933,39 @@ test("Network in a browser names this window's server and where Tailnet access i
   await expect(panel).not.toContainText(/not built yet|instance menu|control plane/i);
 });
 
+for (const width of [1440, 390]) {
+  test(`Installed App names this server's installed app and fits at ${width}px (#5404)`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 900 });
+    await page.goto(`/settings-rows-e2e.html?theme=dark&state=rest&topology=full&section=network&tailnet=browser&serverName=admin`);
+    const panel = page.locator(".settings-panel");
+    await expect(panel.locator(".settings-group-title")).toHaveText(["Connection", "Installed App"]);
+    const group = panel.locator(".settings-group").filter({ has: page.locator(".settings-group-title", { hasText: "Installed App" }) });
+    await expect(group.locator(".settings-group-scope")).toHaveText("This Server");
+    const field = group.getByRole("textbox", { name: "Server Name" });
+    await expect(field).toHaveValue("Studio");
+    // The longest name the server accepts, which a home screen will cut off but the field must hold.
+    await field.fill("Build Server 02 in the Garage!");
+    await field.press("Enter");
+    await expect(group.locator(".setting-row-saved")).toBeVisible();
+    await expect(field).toHaveValue("Build Server 02 in the Garage!");
+    await field.fill("x".repeat(31));
+    await field.press("Enter");
+    await expect(field).toHaveAttribute("aria-invalid", "true");
+    await expect(group.locator(".setting-row-failure")).toHaveText("Use 30 characters or fewer.");
+    await expectNoHorizontalOverflow(panel);
+    await expectFullyInViewport(field);
+  });
+}
+
+test("Installed App is read-only for someone who can't change it", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto(`/settings-rows-e2e.html?theme=dark&state=rest&topology=full&section=network&tailnet=browser&serverName=viewer`);
+  const field = page.locator(".settings-panel").getByRole("textbox", { name: "Server Name" });
+  await expect(field).toHaveValue("Studio");
+  await expect(field).toHaveAttribute("readonly", "");
+  await expect(page.locator(".settings-panel")).toContainText("An owner or admin of this server can change it.");
+});
+
 test("Manage Instances opens Connections › Instances, and is absent on a phone", async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
   await useHarness(page, "dark", { section: "network", tailnet: "off", instances: "multi" });
