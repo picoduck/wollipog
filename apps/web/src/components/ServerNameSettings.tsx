@@ -45,11 +45,15 @@ function ServerNameEditor() {
   const [saved, setSaved] = useState(false);
   const [retry, setRetry] = useState(0);
   // A save that failed without the server's answer may still have been stored, so `view` no longer
-  // proves what the server holds: until a save or read confirms it, every save is sent.
+  // proves what the server holds: until a save or read confirms it, a save the admin makes is sent,
+  // and Escape reads the server's name again rather than restoring one it can't vouch for.
   const unconfirmed = useRef(false);
+  // Nothing saves while a read is in flight: the field it would save from is about to be replaced.
+  const reading = useRef(true);
 
   useEffect(() => {
     const started = ++generation.current;
+    reading.current = true;
     setView(null); setLoading(true); setFailure(null); setFieldError(null); setSaved(false); setSaving(false);
     void api.serverName().then((next) => {
       if (generation.current !== started || currentApi.current !== api) return;
@@ -65,7 +69,7 @@ function ServerNameEditor() {
         ...(cause instanceof ApiError && cause.message.trim() ? { detail: cause.message.trim() } : {}),
       });
     }).finally(() => {
-      if (generation.current === started && currentApi.current === api) setLoading(false);
+      if (generation.current === started && currentApi.current === api) { reading.current = false; setLoading(false); }
     });
     return () => { generation.current++; };
   }, [api, retry]);
@@ -81,7 +85,7 @@ function ServerNameEditor() {
   const dropSaveFailure = () => setFailure((current) => (current?.action === "save" ? null : current));
 
   const save = async (text = draft) => {
-    if (!view?.canConfigure || saving) return;
+    if (!view?.canConfigure || saving || reading.current) return;
     // Only an empty field clears the name. Anything typed is checked as typed, so a field of spaces
     // is an error to fix rather than a way to clear it.
     const invalid = text === "" ? null : serverNameError(text);
@@ -186,7 +190,13 @@ function ServerNameEditor() {
               onKeyDown={(event) => {
                 if (event.key === "Enter") { event.preventDefault(); if (fieldError === null) void save(); }
                 // Not while saving: the pending request still speaks for the text it sent.
-                if (event.key === "Escape" && view && !saving) { setDraft(view.serverName ?? ""); setFieldError(null); dropSaveFailure(); }
+                if (event.key === "Escape" && view && !saving) {
+                  setFieldError(null); dropSaveFailure();
+                  // After a lost answer, the saved name may be one this tab never saw (or another tab
+                  // has saved since): ask the server instead of writing back what this tab cached.
+                  if (unconfirmed.current) { reading.current = true; setRetry((value) => value + 1); }
+                  else setDraft(view.serverName ?? "");
+                }
               }}
             />
           </span>

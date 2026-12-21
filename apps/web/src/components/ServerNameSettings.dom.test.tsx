@@ -237,32 +237,65 @@ test("a failed save's Retry goes once the admin keeps, edits or restores the nam
     await press(container, "Enter");
     assert.equal(saves.length, 3, "once confirmed, an unchanged name is not sent again");
 
-    // Escape after a failure restores the saved name, and Retry goes with the discarded text. The
-    // name the field shows is unconfirmed, so leaving the field sends it.
+    // Escape after a lost answer drops Retry and reads the server's name again, so the field shows
+    // what was really stored, and leaving it writes nothing.
     fail = true;
     await type(container, "Garage");
     await press(container, "Enter");
     assert.ok(retryButton(container));
     await press(container, "Escape");
-    assert.equal(field(container).value, "Studio");
+    assert.equal(field(container).value, "Garage", "the lost save was stored, and Settings now says so");
     assert.equal(retryButton(container), undefined);
     fail = false;
     await act(async () => { field(container).blur(); });
     await settle();
-    assert.equal(stored, "Studio", "the server holds what Settings shows");
+    assert.deepEqual(saves, [null, "Studio", "Studio", "Garage"], "Escape and leaving the field send nothing");
 
     // Editing after a failure retires it too; the edit is what saves next.
     fail = true;
-    await type(container, "Garage");
+    await type(container, "Shed");
     await press(container, "Enter");
     assert.ok(retryButton(container));
     await type(container, "Attic");
     assert.equal(retryButton(container), undefined);
     fail = false;
     await press(container, "Enter");
-    assert.deepEqual(saves, [null, "Studio", "Studio", "Garage", "Studio", "Garage", "Attic"]);
+    assert.deepEqual(saves, [null, "Studio", "Studio", "Garage", "Shed", "Attic"]);
     assert.equal(stored, "Attic");
     assert.equal(field(container).value, "Attic");
+  } finally { await unmount(); }
+});
+
+test("Escape after a failed save never writes this tab's cached name over another tab's save", async () => {
+  let stored: string | null = "Studio";
+  let reads = 0;
+  const saves: Array<string | null> = [];
+  let release: (() => void) | undefined;
+  const { container, unmount } = await mount(
+    async () => {
+      reads += 1;
+      // The second read is held, so the test can leave the field while it is in flight.
+      if (reads === 2) await new Promise<void>((resolve) => { release = resolve; });
+      return { serverName: stored, canConfigure: true };
+    },
+    async ({ serverName }) => { saves.push(serverName); throw new ApiError("Bad Gateway", 502); },
+  );
+  try {
+    await type(container, "");
+    await press(container, "Enter");
+    assert.deepEqual(saves, [null], "this tab's clear never reached the server");
+    stored = "Attic"; // Another tab saves meanwhile.
+    await press(container, "Escape");
+    await act(async () => { field(container).blur(); });
+    await settle();
+    assert.deepEqual(saves, [null], "leaving the field during the read sends nothing");
+    await act(async () => release!());
+    await settle();
+    assert.equal(field(container).value, "Attic", "Escape shows the name the server holds");
+    await act(async () => { field(container).focus(); field(container).blur(); });
+    await settle();
+    assert.deepEqual(saves, [null], "and leaving the field after it sends nothing either");
+    assert.equal(stored, "Attic");
   } finally { await unmount(); }
 });
 
