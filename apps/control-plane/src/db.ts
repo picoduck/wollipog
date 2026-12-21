@@ -26035,8 +26035,9 @@ export class ControlPlaneDb {
       pendingDecisions: { human: pendingHuman.length, orchestrator: pendingOrchestrator.length },
       ...(() => {
         const ownerDecisions = resolvedCampaignId === campaignSessionId ? this.campaignOwnerDecisions(resolvedCampaignId) : null;
+        const activeAdministration = resolvedCampaignId === campaignSessionId ? this.activeAdministration(resolvedCampaignId) : [];
         const ownerReturns = resolvedCampaignId === campaignSessionId ? this.campaignOwnerReturns(resolvedCampaignId) : [];
-        return { ...(ownerDecisions ? { ownerDecisions } : {}), ...(ownerReturns.length ? { ownerReturns } : {}) };
+        return { ...(activeAdministration.length ? { activeAdministration } : {}), ...(ownerDecisions ? { ownerDecisions } : {}), ...(ownerReturns.length ? { ownerReturns } : {}) };
       })(),
       ...(resolvedCampaignId === campaignSessionId ? { pendingRequests: {
         human: pendingHuman.length + pendingGenericHuman,
@@ -28029,6 +28030,19 @@ export class ControlPlaneDb {
     return Number(result.changes) === 1 ? this.workflowDecisionByOccurrence(occurrenceId) : null;
   }
 
+  activeAdministration(sessionId: string) {
+    return this.stmt(`SELECT occurrence_id AS occurrenceId,
+        json_extract(resource_snapshot, '$.question') AS summary,
+        json_extract(resource_snapshot, '$.operation.expiresAt') AS expiresAt
+      FROM workflow_decisions WHERE session_id=? AND category='owner_decision' AND status='approved'
+        AND json_extract(resource_snapshot, '$.operation.kind')='runner_ssh'
+        AND json_extract(resource_snapshot, '$.operation.reconcile') IS NULL
+        AND json_extract(resource_snapshot, '$.operation.expiresAt')>?
+        AND json_extract(owner_operation_result, '$.outcome') IS NOT 'uncertain'
+      ORDER BY created_at, occurrence_id`).all(sessionId, Date.now()) as unknown as
+      NonNullable<OrchestratorCampaignProjection["activeAdministration"]>;
+  }
+
   ownerOperationHold(target: string) {
     const row = this.stmt("SELECT * FROM owner_operation_holds WHERE target=?").get(target) as
       { occurrence_id: string; operation: string; started_at: number } | undefined;
@@ -28042,7 +28056,12 @@ export class ControlPlaneDb {
     try {
       const now = Date.now();
       const hold = this.ownerOperationHold(target);
-      if (hold?.id !== op.reconcile || now >= op.expiresAt || !this.consumeWorkflowDecision(id, now)) {
+      const decision = this.workflowDecisionByOccurrence(id);
+      const inspections = decision?.ownerOperationResult?.inspections ?? [];
+      const plan = op.administration?.plan;
+      const reusable = !op.reconcile && plan?.mode === "inspect" && inspections.length + 1 < plan.uses;
+      if (hold?.id !== op.reconcile || now >= op.expiresAt || decision?.status !== "approved" ||
+          decision.ownerOperationResult?.outcome === "uncertain" || (!reusable && !this.consumeWorkflowDecision(id, now))) {
         this.db.exec("ROLLBACK");
         return null;
       }
@@ -28054,20 +28073,32 @@ export class ControlPlaneDb {
         this.stmt("INSERT INTO owner_operation_holds VALUES (?,?,?,?)").run(target, id, JSON.stringify(op), now);
       }
       this.stmt("UPDATE workflow_decisions SET owner_operation_result=? WHERE occurrence_id=?")
-        .run(JSON.stringify({ outcome: hold ? "reconciled" : "uncertain", at: now }), id);
+        .run(JSON.stringify({ outcome: hold ? "reconciled" : "uncertain", at: now, ...(inspections.length ? { inspections } : {}) }), id);
       this.db.exec("COMMIT");
     } catch (e) { this.db.exec("ROLLBACK"); throw e; }
     return this.workflowDecisionByOccurrence(id);
   }
 
-  completeOwnerOperation(id: string) {
+  completeOwnerOperation(id: string, result?: import("@wollipog/protocol").AdministrationReport | "not_started") {
+    let retired: WorkflowDecisionView | null = null;
     this.db.exec("BEGIN IMMEDIATE");
     try {
       if (this.stmt("DELETE FROM owner_operation_holds WHERE occurrence_id=?").run(id).changes) {
+        const d = this.workflowDecisionByOccurrence(id);
+        const inspection = d?.resourceSnapshot.category === "owner_decision" &&
+          d.resourceSnapshot.operation?.administration?.plan.mode === "inspect";
+        const at = Date.now();
+        const report = result === "not_started" ? undefined : result;
+        const inspections = d?.ownerOperationResult?.inspections ?? [];
+        if (inspection && report) inspections.push({ at, report });
+        // A pre-launch refusal ends a reusable grant without inventing an inspection.
+        if (result === "not_started" && d?.status === "approved") retired = this.consumeWorkflowDecision(id, at);
         this.stmt("UPDATE workflow_decisions SET owner_operation_result=? WHERE occurrence_id=?")
-          .run(JSON.stringify({ outcome: "succeeded", at: Date.now() }), id);
+          .run(JSON.stringify({ outcome: result === "not_started" ? result : report?.exitStatus ? "failed" : "succeeded", at, report,
+            ...(inspections.length ? { inspections } : {}) }), id);
       }
       this.db.exec("COMMIT");
+      return retired;
     } catch (e) { this.db.exec("ROLLBACK"); throw e; }
   }
 

@@ -35,6 +35,7 @@ const globals: Record<string, unknown> = {
   document: domWindow.document,
   localStorage: domWindow.localStorage,
   navigator: domWindow.navigator,
+  Element: domWindow.Element,
   HTMLElement: domWindow.HTMLElement,
   HTMLButtonElement: domWindow.HTMLButtonElement,
   Node: domWindow.Node,

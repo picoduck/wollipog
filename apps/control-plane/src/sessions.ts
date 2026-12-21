@@ -68,7 +68,8 @@ import { CAMPAIGN_LOCATION_GATES_MIN_PROTOCOL, type CampaignBoundaryRepository, 
 import { inspectBoundaryPublication, verifyBoundaryPublishedIssue } from "./project-location-inspection.js";
 import { campaignBoundaryRepository } from "@wollipog/protocol";
 import { genericRequestScreenData, implementationQuestionScreenData, ownerDecisionScreenData, screenCredentialRequest, type CredentialScreenSurface } from "./credential-screen.js";
-import { operationCard, ownerOperationPlan, OWNER_OPERATION_TTL } from "./owner-operations.js";
+import { administrationPlan, administrationReport, type AdministrationPlan, type SshTarget, type OwnerOperation } from "@wollipog/protocol";
+import { administrationOperation, operationCard, ownerOperationPlan, OWNER_OPERATION_TTL } from "./owner-operations.js";
 import { isDeepStrictEqual } from "node:util";
 import { DECISION_TOTAL_BOUND_MS, DecisionRuntime, hubDecisionTransport, type DecisionOutcome } from "./decision-runtime.js";
 import { DecisionModelSettings } from "./decision-model-settings.js";
@@ -16577,6 +16578,120 @@ export class SessionsService {
     return replay ? null : { message: "requestId was already used for different workflow decision content", status: 409 };
   }
 
+  private administrationAllowed(root: SessionView, target: SshTarget, delegate?: string) {
+    const actors = [root];
+    if (delegate) {
+      const child = this.db.getSession(delegate, { includeCampaignProjection: false });
+      if (!child || child.parentSessionId !== root.id || isTerminal(child.status) ||
+          !this.workflowDecisionRelationship(root.id, delegate) ||
+          !runnerSupportsProtocol(this.db.getRunner(child.runnerId)?.protocolVersion, "runnerAdministration")) return false;
+      actors.push(child);
+    }
+    const policies = this.governancePolicies().filter(policy => policy.enabled && policy.effect === "deny");
+    if (!policies.length) return true;
+    const counts = new Map(actors.map(actor => [actor.id, this.db.countToolCalls(actor.id)]));
+    return actors.every(actor => [target, ...(target.jump ? [target.jump] : [])].every(endpoint =>
+      [endpoint.host, "ssh://" + endpoint.host + ":" + endpoint.port].every(network =>
+        ["request_owner_operation", "execute_workflow_decision", "wollipog.request_owner_operation", "wollipog.execute_workflow_decision", "ssh"].every(toolName =>
+          evaluateApprovalPolicies({
+            scope: { ...approvalScope(actor, {}), runnerId: root.runnerId, network, toolName },
+            status: actor.status, costUsd: actor.costUsd, toolCallCount: counts.get(actor.id)!,
+            escalated: true,
+          }, policies).effect !== "deny"))));
+  }
+
+  private planAdministration(root: SessionView, slot: number, expiresAt: number, plan: AdministrationPlan, delegate?: string,
+    executorId?: string) {
+    const control = root.orchestratorPolicy?.control;
+    if (control?.mode !== "full_control" || !campaignBoundaryCurrent(root) ||
+        !this.db.campaignOwnerUser(root.id, control.boundary.authorizedByUserId)) return null;
+    const { authorizedByUserId, revision, repository } = control.boundary;
+    if (this.db.getRunner(root.runnerId)?.os !== "linux") return null;
+    const result = administrationOperation({ ownerId: authorizedByUserId, boundaryRevision: revision,
+      repository, sessionId: root.id, runnerId: root.runnerId }, slot, expiresAt, plan, delegate);
+    // Bind the delegate in every snapshot. Require its live authority at proposal
+    // and when it executes, independently of the root's right to execute.
+    return result && this.administrationAllowed(root, result.operation.administration!.target,
+      executorId === root.id ? undefined : delegate) ? result : null;
+  }
+
+  async requestAdministration(sessionId: string, body: Record<string, unknown>, canAccess: (id: string) => boolean):
+    Promise<ServiceResult<WorkflowDecisionView>> {
+    const root = this.ownerDecisionRoot(this.db.getSession(sessionId));
+    if (!root.ok || !root.data) return failAs(root);
+    const unsupported = this.capabilityFailure(root.data.runnerId, "runnerAdministration", "runner SSH administration");
+    if (unsupported) return unsupported;
+    const { slot, nonce, plan, delegate, reconcile } = body;
+    if (Object.keys(body).some(k => !["slot", "nonce", "plan", "delegate", "reconcile"].includes(k)) ||
+        typeof slot !== "number" || !Number.isSafeInteger(slot) || slot < 1 ||
+        typeof nonce !== "number" || !Number.isSafeInteger(nonce) || nonce < 1 ||
+        (delegate !== undefined && (typeof delegate !== "string" || !/^[a-zA-Z0-9_-]{1,128}$/u.test(delegate))) ||
+        !administrationPlan(plan) || (reconcile !== undefined && (reconcile !== true || delegate || plan.mode !== "inspect" || plan.uses !== 1))) {
+      return fail("Supply a slot, nonce and bounded plan. For reconciliation use one inspection without a delegate.", 400);
+    }
+    const requestId = "runner-ssh:" + nonce;
+    const previous = this.db.workflowDecisionByRequestId(sessionId, requestId);
+    if (previous) {
+      const snapshot = previous.resourceSnapshot;
+      const op = snapshot.category === "owner_decision" ? snapshot.operation : undefined;
+      return op?.slot === slot && (reconcile ? !!op.reconcile : !op.reconcile &&
+        isDeepStrictEqual(op.administration?.plan, plan) && op.administration?.delegate === delegate)
+        ? ok(previous) : fail("This nonce already identifies another request.", 409);
+    }
+    const expiresAt = Date.now() + OWNER_OPERATION_TTL;
+    const proposed = this.planAdministration(root.data, slot, expiresAt, plan, delegate);
+    if (!proposed) return fail("Runner SSH administration unavailable. Check the Linux runner, target slot, access level, delegate and governance policy.", 403);
+    let screen: CredentialScreenFact | undefined;
+    if (plan.mode === "script") {
+      // Screen all session-supplied text separately from the trusted SSH identity reference.
+      const form = { question: "Review a remote administration script for use with an existing identity.",
+        material: [plan.script, plan.diff, plan.effects, plan.risks, plan.verification, plan.rollback].join("\n"), options: [] };
+      if (credentialFormFloor(form)) return fail("Credential material is not permitted.", 403);
+      const fact = await this.screenCredentialText(root.data, sessionId, "owner_decision", requestId, ownerDecisionScreenData(form));
+      if (fact?.state !== "discusses") return fail("The credential screen did not clear the script. Nothing was requested.", 403);
+      screen = fact;
+      const current = this.ownerDecisionRoot(this.db.getSession(sessionId));
+      if (!current.data || !isDeepStrictEqual(this.planAdministration(current.data, slot, expiresAt, plan, delegate), proposed) ||
+          Date.now() >= expiresAt) return fail("Campaign or administration authority changed during screening.", 409);
+    }
+    const hold = this.db.ownerOperationHold(proposed.target);
+    if (hold && (hold.operation.ownerId !== proposed.operation.ownerId ||
+        hold.operation.administration?.repository !== proposed.operation.administration?.repository)) {
+      return fail("This target is unavailable. Check with the operator.", 409);
+    }
+    if (hold && !reconcile) return fail("Outcome uncertain. Request owner reconciliation before another attempt.", 409);
+    if (reconcile && (!hold || Date.now() - hold.startedAt < 60_000)) return fail("No eligible uncertain attempt.", 409);
+    const { operation, ...card } = operationCard(hold ? { ...hold.operation, slot, reconcile: hold.id,
+      expiresAt, boundaryRevision: proposed.operation.boundaryRevision } : proposed.operation);
+    return this.createWorkflowDecision(sessionId, { requestId, resourceKey: "host-operation:" + proposed.target,
+      resourceSnapshot: card }, canAccess, { trustedOwnerDecision: true, ownerOperation: operation, credentialScreen: screen });
+  }
+
+  revokeAdministration(sessionId: string, occurrenceId: string, userId: string) {
+    const d = this.db.workflowDecisionByOccurrence(occurrenceId);
+    if (!d || d.sessionId !== sessionId || d.resourceSnapshot.category !== "owner_decision" ||
+        !d.resourceSnapshot.operation?.administration || d.resourceSnapshot.operation.ownerId !== userId ||
+        !this.db.campaignOwnerUser(sessionId, userId)) return fail("Owner operation not found.", 404);
+    if (d.status !== "approved" && d.status !== "pending") return fail("Operation already settled.", 409);
+    this.revokeWorkflowDecision(d, { reason: "authority_superseded", triggeredBy: { kind: "human", id: userId } },
+      false, "The owner revoked runner administration.");
+    return this.workflowDecision(sessionId, occurrenceId);
+  }
+
+  private async dispatchAdministration(op: OwnerOperation) {
+    const { sessionId, target, plan, repository } = op.administration!;
+    const requestId = "admin_" + randomUUID();
+    const response = await this.hub.requestFromRunner(target.runnerId, requestId, {
+      type: "owner_administration", sessionId, requestId, ownerId: op.ownerId, repository, target, plan, expiresAt: op.expiresAt,
+    }, 55_000);
+    if (response.type === "owner_administration_result" && response.requestId === requestId && response.sessionId === sessionId) {
+      if (response.notStarted !== undefined) {
+        return response.notStarted === true && response.report === undefined ? "not_started" as const : undefined;
+      }
+      return administrationReport(response.report);
+    }
+  }
+
   private planOwnerOperation(root: SessionView, slot: number, expiresAt: number) {
     const control = root.orchestratorPolicy?.control;
     if (control?.mode !== "full_control" || !campaignBoundaryCurrent(root) ||
@@ -18236,7 +18351,11 @@ export class SessionsService {
     canAccess: (sessionId: string) => boolean = () => true,
   ): Promise<ServiceResult<WorkflowDecisionView>> {
     const decision = this.db.workflowDecisionByOccurrence(occurrenceId);
-    if (!decision || decision.sessionId !== sessionId || !canAccess(sessionId)) return fail("workflow decision not found", 404);
+    const callerId = sessionId;
+    const ownerOp = decision?.resourceSnapshot.category === "owner_decision" ? decision.resourceSnapshot.operation : undefined;
+    const delegated = ownerOp?.administration?.delegate === callerId && !ownerOp.reconcile;
+    if (delegated && decision) sessionId = decision.sessionId;
+    if (!decision || decision.sessionId !== sessionId || !canAccess(callerId)) return fail("workflow decision not found", 404);
     const snapshot = decision.resourceSnapshot;
     if (snapshot.category === "owner_decision" && snapshot.operation) {
       const root = this.ownerDecisionRoot(this.db.getSession(sessionId));
@@ -18245,8 +18364,15 @@ export class SessionsService {
       if (unsupported) return unsupported;
       const op = snapshot.operation;
       const policy = root.data.parentControlPolicy;
-      const plan = this.planOwnerOperation(root.data, op.slot, op.expiresAt);
-      if (process.platform !== "linux" || !plan || !policy || decision.controllingSessionId !== sessionId || decision.status !== "approved" ||
+      const admin = op.administration;
+      const legacy = admin ? null : this.planOwnerOperation(root.data, op.slot, op.expiresAt);
+      const plan = admin ? this.planAdministration(root.data, op.slot, op.expiresAt,
+        op.reconcile ? { mode: "inspect", uses: 1 } : admin.plan, op.reconcile ? undefined : admin.delegate, callerId) : legacy;
+      if (admin) {
+        const missing = this.capabilityFailure(root.data.runnerId, "runnerAdministration", "runner SSH administration");
+        if (missing) return missing;
+      }
+      if ((!admin && process.platform !== "linux") || !plan || !policy || decision.controllingSessionId !== sessionId || decision.status !== "approved" ||
           decision.authority !== "human" || decision.selectedOptionId !== "confirm" || decision.assistantDelegation ||
           policy.revision !== decision.policyRevision || !this.workflowDecisionAuthorityCurrent(root.data, policy, decision) ||
           request?.resourceDigest !== decision.resourceDigest || Object.keys(request).length !== 1 || Date.now() >= op.expiresAt) {
@@ -18255,16 +18381,33 @@ export class SessionsService {
       const held = this.db.ownerOperationHold(plan.target);
       const current = held ? { ...held.operation, slot: op.slot, reconcile: held.id,
         expiresAt: op.expiresAt, boundaryRevision: plan.operation.boundaryRevision } : plan.operation;
-      if (current.ownerId !== plan.operation.ownerId || !isDeepStrictEqual(operationCard(current), snapshot) ||
+      if (current.ownerId !== plan.operation.ownerId || current.administration?.repository !== plan.operation.administration?.repository || !isDeepStrictEqual(operationCard(current), snapshot) ||
           workflowDecisionResourceDigest(snapshot) !== decision.resourceDigest) {
         return fail("Operation or reconciliation state changed. Request a new decision.", 409);
       }
-      const consumed = this.db.claimOwnerOperation(occurrenceId, plan.target, op);
-      if (!consumed) return fail("Owner operation expired, changed or already consumed.", 409);
-      this.recordWorkflowDecisionAudit(consumed, "consumed", { kind: "agent", id: sessionId }, Date.now());
-      if (!op.reconcile && await plan.execute().catch(() => false)) this.db.completeOwnerOperation(occurrenceId);
+      const claimed = this.db.claimOwnerOperation(occurrenceId, plan.target, op);
+      if (!claimed) return fail("Owner operation expired, changed or already consumed.", 409);
+      if (claimed.status === "consumed") {
+        this.recordWorkflowDecisionAudit(claimed, "consumed", { kind: "agent", id: callerId }, Date.now());
+      }
+      if (!op.reconcile && admin) {
+        const result = await this.dispatchAdministration(op).catch(() => undefined);
+        if (result) {
+          const retired = this.db.completeOwnerOperation(occurrenceId, result);
+          if (retired) this.recordWorkflowDecisionAudit(retired, "consumed", { kind: "agent", id: callerId }, Date.now());
+        }
+      } else if (!op.reconcile && legacy && await legacy.execute().catch(() => false)) {
+        this.db.completeOwnerOperation(occurrenceId);
+      }
       this.hub.sessionChangedById(sessionId);
-      return this.workflowDecision(sessionId, occurrenceId);
+      const completed = this.workflowDecision(sessionId, occurrenceId);
+      if (delegated && completed.data) {
+        const child = this.db.getSession(callerId, { includeCampaignProjection: false });
+        if (!child || child.parentSessionId !== sessionId || isTerminal(child.status) || !canAccess(callerId)) {
+          return fail("Delegation ended. The Orchestrator can check the result.", 403);
+        }
+      }
+      return completed;
     }
     if (snapshot.category !== "merged_branch_deletion" && snapshot.category !== "pr_merge" &&
         snapshot.category !== "follow_up_issue_publication" && snapshot.category !== "ci_rerun" &&

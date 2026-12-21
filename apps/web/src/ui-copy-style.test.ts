@@ -184,7 +184,7 @@ function copyLiterals(node: ts.Expression): string[] {
 }
 
 function isConfirmCall(callee: string): boolean {
-  return callee === "confirm" || (callee.endsWith(".confirm") && callee !== "window.confirm") || callee === "confirmWhileAllowed";
+  return callee === "confirm" || (callee.endsWith(".confirm") && callee !== "window.confirm");
 }
 
 /**

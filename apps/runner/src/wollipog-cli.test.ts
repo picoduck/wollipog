@@ -1774,6 +1774,15 @@ test("owner-operation CLI sends only a slot, nonce and optional reconciliation f
   assert.equal(await invoke(), 0);
   assert.equal(calls.at(-1)!.url, "http://cp/api/sessions/parent/owner-decisions");
   assert.deepEqual(JSON.parse(calls.at(-1)!.body!), { slot: 2, nonce: 8, reconcile: true });
+  const plan = { mode: "inspect", uses: 2 };
+  const inspect = () => runWollipogCli(["node", "cli.js", "--wollipog-cli", "decision", "owner-operation",
+    "--slot", "1", "--nonce", "9", "--delegate", "child", "--plan", JSON.stringify(plan), "--json"],
+    env, { stdout() {}, stderr() {} }, fetch);
+  assert.equal(await inspect(), 1);
+  version = RUNNER_CAPABILITY_MIN_PROTOCOL.runnerAdministration;
+  assert.equal(await inspect(), 0);
+  assert.deepEqual(JSON.parse(calls.at(-1)!.body!), { slot: 1, nonce: 9, delegate: "child", plan });
+
 });
 
 test("CLI issue closure preserves the exact proposal and refuses other sessions or old control planes", async () => {

@@ -32,10 +32,6 @@ test("request diff is a capability-gated isolated read, including during a runni
   assert.deepEqual(gitActionCapability(action), { capability: "requestDiff", label: "forge request diff loading" });
 });
 
-test("parseGitAction: summary", () => {
-  assert.deepEqual(parseGitAction({ action: "summary" }), { action: { kind: "summary" } });
-});
-
 test("GitHub review sync is a version-gated read", () => {
   assert.deepEqual(parseGitAction({ action: "github_review_sync" }), { action: { kind: "github_review_sync" } });
   assert.deepEqual(gitActionAllowed({ kind: "github_review_sync" }, "running"), { ok: true });

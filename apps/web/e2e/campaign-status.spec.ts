@@ -851,3 +851,19 @@ for (const viewport of [{ name: "desktop", width: 1280, height: 900 }, { name: "
     if (REPOSITORIES_EVIDENCE_DIR) await page.screenshot({ path: `${REPOSITORIES_EVIDENCE_DIR}/waiting-add-repository-${viewport.name}.png` });
   });
 }
+
+for (const width of [1440, 360]) test(`revoke SSH approval at ${width}px`, async ({ page }) => {
+  await page.setViewportSize({ width, height: width === 360 ? 800 : 900 });
+  for (const theme of ["dark", "light"]) {
+    await page.goto(`/campaign-status-e2e.html?scenario=campaign&activity=active&theme=${theme}&ssh=1`);
+    await page.getByRole("button", { name: "Expand All", exact: true }).click();
+    const controls = page.getByRole("button", { name: "Revoke Approval" });
+    await expect(controls).toHaveCount(8);
+    await controls.first().evaluate(el => el.scrollIntoView({ block: "center" }));
+    await expect(controls.first()).toBeInViewport({ ratio: 1 });
+    await assertNoHorizontalOverflow(page, ".campaign-status");
+    if (process.env.SSH_EVIDENCE) await page.screenshot({ path: `${process.env.SSH_EVIDENCE}/revoke-${width}-${theme}.png` });
+    await controls.first().click();
+    await expect(page.getByText("Approval revoked.")).toBeVisible();
+  }
+});

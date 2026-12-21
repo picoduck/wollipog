@@ -744,6 +744,10 @@ const projectionFor = (rev: number) => campaignProjection(
     ...(automationHold ? { recovery: { unattendedReady: false, automation: automationHold, automatic: 0, waitingHuman: 0, blocked: 0,
       records: [], truncated: false } } : {}),
     ...ownerProjection,
+    ...(params.has("ssh") ? { activeAdministration: Array.from({ length: 8 }, (_, i) => ({
+      occurrenceId: "ssh-" + i, summary: "Allow up to 5 SSH inspections on monitoring-service-" + i + ".example.invalid?",
+      expiresAt: NOW + 600_000,
+    })) } : {}),
     ...(params.has("ownerReturned") ? { ownerReturns: [{ occurrenceId: "occ_1", sessionId: "s_child_3",
       summary: "PR #4141 in picoduck/wollipog", byUserId: "usr_sam_owner", byName: "Sam Rivera", at: NOW - MINUTE }] } : {}),
     ...ownerScopeProjection(rev),
@@ -1310,6 +1314,7 @@ const client = {
   ...(params.get("screen") === "ask" ? { session: async (id: string) => ({
     session: { ...sessionsFor(revision).find((candidate) => candidate.id === id)!, pendingApproval: classificationRequest },
   }) } : {}),
+  revokeAdministration: async () => undefined,
   returnOwnerResource: async (_id: string, occurrenceId: string) => {
     (window as unknown as { __RETURNED__: unknown }).__RETURNED__ = occurrenceId;
     return descendantRequests.find((r) => r.occurrenceId === occurrenceId)!.request.workflowDecision!;

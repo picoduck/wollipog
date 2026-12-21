@@ -151,7 +151,11 @@ export function WorkflowDecisionSummary({ snapshot, publicationRoute, occurrence
       const action = oneActionApprovalOption(snapshot);
       return <>
         <p>{snapshot.question}</p>
-        {snapshot.material && <div><StructuredQuestionText>{snapshot.material}</StructuredQuestionText></div>}
+        {snapshot.material && <div>{snapshot.operation?.administration
+          ? snapshot.material.split("```").map((part, index) => index % 2
+            ? <div key={index} className="code-well"><pre>{part.slice(1, -1)}</pre></div>
+            : <StructuredQuestionText key={index}>{part}</StructuredQuestionText>)
+          : <StructuredQuestionText>{snapshot.material}</StructuredQuestionText>}</div>}
         {authorityReason !== "credential_screen_review" && action && <ApprovalAction option={action} id={actionId} />}
         {authorityReason !== "credential_screen_review" && !action && !snapshot.ruleDelegation && snapshot.options.length > 0 && <ul>{snapshot.options.map((option) => <li key={option.optionId}>
           {option.label}{option.optionId === snapshot.recommendedOptionId ? " (Recommended)" : ""}

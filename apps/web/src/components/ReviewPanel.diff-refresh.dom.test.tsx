@@ -38,6 +38,7 @@ const globals: Record<string, unknown> = {
   document: domWindow.document,
   localStorage: domWindow.localStorage,
   navigator: domWindow.navigator,
+  Element: domWindow.Element,
   HTMLElement: domWindow.HTMLElement,
   HTMLButtonElement: domWindow.HTMLButtonElement,
   Node: domWindow.Node,
@@ -1001,8 +1002,15 @@ test("line selections do not survive a pane switch, even where the file is ident
     });
     const selectable = harness.container.querySelectorAll<HTMLButtonElement>("button.diff-num[aria-pressed]");
     assert.ok(selectable.length > 0, "Select Lines makes every line pickable");
-    await act(async () => { fireDomEvent.click(selectable[0]!); });
-    assert.ok(selectedCount(harness.container) > 0, "a line is selected");
+    const number = selectable[0]!;
+    const row = number.closest<HTMLElement>(".diff-line")!;
+    const text = field<HTMLElement>(row, ".diff-text");
+    await act(async () => { fireDomEvent.click(text); });
+    assert.equal(number.getAttribute("aria-pressed"), "true", "clicking row text selects that line");
+    assert.ok(row.classList.contains("is-selected"), "the clicked row is highlighted");
+    assert.ok(domWindow.document.activeElement === number as unknown,
+      "clicking row text focuses its line number");
+    assert.equal(selectedCount(harness.container), 1, "exactly the clicked line is selected");
 
     await chooseViewOption(harness.container, "Staged Only");
     assert.equal(selectedCount(harness.container), 0, "the other pane starts from no selection");

@@ -40,6 +40,7 @@ import { PACED_VIDEO_REVIEW_MIN_PROTOCOL, type DelegatedVideoEvidenceReference }
 
 // PROTOCOL_VERSION and its version history live in ./protocol-version.ts (#975). Claim a new
 // version there, under its own slot anchor; this file only re-exports it.
+export * from "./remote-administration.js";
 export { PROTOCOL_VERSION } from "./protocol-version.js";
 
 export * from "./campaign-authority.js";
@@ -545,6 +546,7 @@ export const RUNNER_CAPABILITY_MIN_PROTOCOL = {
    * control plane refuses a one-option approval. */
   oneActionApprovals: 439,
   ownerOperations: 440,
+  runnerAdministration: 445,
   /** v412 (#4894): Standalone sessions and Custom campaign roots request human-owned structured
    * approvals (PR merge, merged-branch deletion, issue publication, UI evidence, issue closure),
    * generic Owner Approvals, and free-text Owner Questions. */
@@ -2749,6 +2751,7 @@ export interface OrchestratorCampaignProjection {
   /** v281 (#4064): pending decisions the campaign's owner kept, oldest first: the root's owner
    * decisions and the occurrences it handed to the owner. Root view only; omitted when there are
    * none. Bounded by CAMPAIGN_OWNER_DECISIONS_LIMIT; `total` is the full count. */
+  activeAdministration?: Array<{ occurrenceId: string; summary: string; expiresAt: number }>;
   ownerDecisions?: { total: number; items: CampaignOwnerDecision[] };
   /** Owner-authenticated returns affect future requests only. */
   ownerReturns?: { occurrenceId: string; sessionId: string; summary: string; byUserId: string; byName: string; at: number }[];
@@ -5392,13 +5395,20 @@ export interface CampaignRuleDelegation {
 /** Only the control plane resolves a catalog entry. No caller-supplied SSH arguments. */
 export interface OwnerOperation {
   slot: number;
-  kind: "ssh_preflight" | "install_service" | "apply_policy";
+  kind: "ssh_preflight" | "install_service" | "apply_policy" | "runner_ssh";
+  administration?: {
+    delegate?: string;
+    target: import("./remote-administration.js").SshTarget;
+    plan: import("./remote-administration.js").AdministrationPlan;
+    sessionId: string;
+    repository: string;
+  };
   host: string;
   account: string;
   hostPin: string;
   identity: string;
   command: string;
-  output: "exit_status_only";
+  output: "exit_status_only" | "diagnostics";
   ownerId: string;
   boundaryRevision: number;
   expiresAt: number;
@@ -5406,7 +5416,9 @@ export interface OwnerOperation {
 }
 
 export interface OwnerOperationResult {
-  outcome: "succeeded" | "uncertain" | "reconciled";
+  outcome: "succeeded" | "uncertain" | "reconciled" | "failed" | "not_started";
+  report?: import("./remote-administration.js").AdministrationReport;
+  inspections?: { at: number; report: import("./remote-administration.js").AdministrationReport }[];
   at: number;
   reconciledBy?: string;
 }
@@ -10804,6 +10816,7 @@ export type RunnerToControlPlane =
   | import("./merge-closure-watch.js").MergeClosureWatchResultMessage
   | WorkflowActionReconciliationResultMessage
   | GithubIssueClosureResultMessage
+  | import("./remote-administration.js").AdministrationReply
   | CampaignIssueScopeResultMessage
   | CampaignForgeObserveResultMessage
   | AgentControlCredentialMessage
@@ -13083,6 +13096,7 @@ export type ControlPlaneToRunner =
   | import("./merge-closure-watch.js").MergeClosureWatchMessage
   | ReconcileWorkflowActionMessage
   | GithubIssueClosureMessage
+  | import("./remote-administration.js").AdministrationRequest
   | CampaignIssueScopeMessage
   | CampaignForgeObserveMessage
   | AgentControlCredentialRegisteredMessage

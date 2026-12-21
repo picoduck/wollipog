@@ -1,3 +1,4 @@
+import { runAdministration } from "./remote-administration.js";
 import { projectMemoryAgentVersion } from "./project-memory.js";
 import { assertLegacyReviewsDrained, retiredReviewReceipt } from "./retired-review-jobs.js";
 import { reviewRetirementPeerRefusal, projectProviderAccountReadinessForPeer } from "@wollipog/protocol";
@@ -408,6 +409,8 @@ if (parsed.showVersion) {
 
 // Connection/identity precedence: flags > env > config file. Lets the control plane launch a
 // runner remotely with no JSON on the box (--runner-id/--control-plane-url/--token/--workspace).
+const administrationGrant = process.env.WOLLIPOG_ADMINISTRATION;
+delete process.env.WOLLIPOG_ADMINISTRATION;
 const credentialEnvironment = parseAndConsumeRunnerEnvironment();
 const environmentOverrides = credentialEnvironment.overrides;
 const overrides: Partial<RunnerConfig> = { ...environmentOverrides, ...parsed.overrides };
@@ -3052,6 +3055,10 @@ function handleCommand(msg: ControlPlaneToRunner): void {
     }
     case "campaign_launch_inspect_cancel": {
       campaignLaunchInspections.cancel(msg.requestId);
+      break;
+    }
+    case "owner_administration": {
+      runCommandTask("owner_administration", runAdministration(msg, config.runnerId, administrationGrant).then(sendUp));
       break;
     }
     case "campaign_issue_scope": {

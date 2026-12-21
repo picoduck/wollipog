@@ -469,6 +469,7 @@ export type RunnerRequestResult =
   | import("@wollipog/protocol").CampaignCommandResultMessage
   | import("@wollipog/protocol").MergeClosureWatchResultMessage
   | WorkflowActionReconciliationResultMessage
+  | import("@wollipog/protocol").AdministrationReply
   | import("@wollipog/protocol").CampaignIssueScopeResultMessage
   | GithubIssueClosureResultMessage
   | CampaignForgeObserveResultMessage
