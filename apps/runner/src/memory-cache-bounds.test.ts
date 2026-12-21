@@ -188,6 +188,50 @@ test("SessionStore meta cache retains active/priority sessions ahead of cold sto
   assert.equal(privateStore.cache.has("active_2"), true);
 });
 
+test("SessionStore keeps a whole-store scan warm within the byte budget and shares equal catalogs", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "wollipog-store-meta-bytes-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  const catalog = Array.from({ length: 200 }, (_, i) => ({ name: `command-${i}`, description: `Runs command ${i}.` }));
+  const seed = new SessionStore(root);
+  for (let i = 0; i < 40; i++) {
+    seed.create(makeMeta(`s_${i}`, { sessionSlashCommands: catalog } as Partial<SessionMeta>));
+  }
+
+  // A cold store with the default budget: one scan populates the cache and a second reads no file.
+  const store = new SessionStore(root);
+  const first = store.listSessions();
+  const readFileSync = fs.readFileSync;
+  let metaReads = 0;
+  fs.readFileSync = ((path: fs.PathOrFileDescriptor, ...rest: unknown[]) => {
+    if (String(path).endsWith("meta.json")) metaReads += 1;
+    return (readFileSync as (...args: unknown[]) => unknown)(path, ...rest);
+  }) as typeof fs.readFileSync;
+  syncBuiltinESMExports();
+  try {
+    assert.equal(store.listSessions().length, 40);
+  } finally {
+    fs.readFileSync = readFileSync;
+    syncBuiltinESMExports();
+  }
+  assert.equal(metaReads, 0, "a warm scan revalidates by stat and never re-reads meta.json");
+
+  // Equal catalogs parse to one shared, frozen value, which is not charged to every entry.
+  const commands = (meta: SessionMeta) => (meta as unknown as { sessionSlashCommands: unknown[] }).sessionSlashCommands;
+  assert.equal(commands(first[0]!), commands(first[39]!));
+  assert.equal(Object.isFrozen(commands(first[0]!)), true);
+  assert.equal(Object.isFrozen(commands(first[0]!)[0]), true);
+  const catalogBytes = JSON.stringify(catalog).length;
+  assert.ok(store.cacheStats().metaBytes < 40 * catalogBytes / 4, "shared catalog bytes are charged once");
+
+  // A budget smaller than the store evicts down to the byte bound instead of growing.
+  const bounded = new SessionStore(root, undefined, undefined, false, { metaBytes: catalogBytes * 2 });
+  assert.equal(bounded.listSessions().length, 40);
+  const stats = bounded.cacheStats();
+  assert.ok(stats.metaBytes <= catalogBytes * 2, `expected <= ${catalogBytes * 2} bytes, got ${stats.metaBytes}`);
+  assert.ok(stats.meta < 40);
+});
+
 test("SessionManager bounds cold per-session maps, prunes stopped sessions past retention, and bounds retained-resumable cache", (t) => {
   const root = mkdtempSync(join(tmpdir(), "wollipog-mgr-bounds-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -296,7 +340,10 @@ test("5,000-session runner dataset keeps SessionStore and SessionManager caches 
   const root = mkdtempSync(join(tmpdir(), "wollipog-runner-5k-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
 
-  const store = new SessionStore(join(root, "sessions"));
+  // The metadata cache is bounded by bytes. A budget well below this dataset's size proves that a
+  // full-store scan cannot grow it past the bound; the default budget fits far larger stores.
+  const metaBytesBudget = 512 * 1024;
+  const store = new SessionStore(join(root, "sessions"), undefined, undefined, false, { metaBytes: metaBytesBudget });
   const totalSessions = 5_000;
   // Seed 5,000 cold stopped resumable sessions directly on disk (fast, realistic cold history).
   for (let i = 0; i < totalSessions; i++) {
@@ -353,6 +400,10 @@ test("5,000-session runner dataset keeps SessionStore and SessionManager caches 
   assert.ok(
     storeStats.meta <= SESSION_META_CACHE_MAX_ENTRIES,
     `expected SessionStore meta cache <= ${SESSION_META_CACHE_MAX_ENTRIES}, got ${storeStats.meta}`,
+  );
+  assert.ok(
+    storeStats.metaBytes <= metaBytesBudget,
+    `expected SessionStore meta cache <= ${metaBytesBudget} bytes, got ${storeStats.metaBytes}`,
   );
   assert.ok(
     totalSessions / Math.max(1, storeStats.meta) >= 5,
@@ -734,7 +785,9 @@ test("5,000-session runner process-level forced-GC retained-byte reduction and s
         undefined,
         undefined,
         false,
-        bounded ? undefined : { meta: 10000 },
+        // The metadata cache is byte-bounded and its default budget fits this whole dataset, so a
+        // budget far below it proves the eviction bound under the same workload.
+        bounded ? { metaBytes: 512 * 1024 } : { meta: 10000 },
       );
       const mgr = new SessionManager(
         () => {}, () => {}, store, "runner-gc",

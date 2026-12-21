@@ -896,8 +896,33 @@ const HISTORY_LAYOUT_FULL_REVALIDATE_MS = 30_000;
 
 /** Documented upper bounds for SessionStore's read-through in-memory caches (#5224).
  * Active/locked sessions and sessions with pending or in-flight flushes remain pinned and are
- * never evicted; cold stopped/archived entries evict LRU once a cache exceeds its cap. */
-export const SESSION_META_CACHE_MAX_ENTRIES = 512;
+ * never evicted; cold stopped/archived entries evict LRU once a cache exceeds its cap.
+ *
+ * The metadata cache is bounded by bytes, not entries. Whole-store scans (`listSessions`) run on
+ * registration, maintenance, discovery and many launch paths; when the cache could hold only a
+ * fraction of the store, every scan re-read and re-parsed every meta.json. A 5,772-session store
+ * spent ~590 ms of main-thread time, 165 MB of reads and ~200 MB of garbage per scan, several times
+ * every 30 seconds. Sharing the catalog fields below lets that whole store fit in ~70 MB. */
+export const SESSION_META_CACHE_MAX_ENTRIES = 65_536;
+/** Approximate serialized bytes of cached metadata, excluding catalog values shared with another entry. */
+export const SESSION_META_CACHE_MAX_BYTES = 128 * 1024 * 1024;
+/** Large catalog fields that are usually identical across sessions of the same harness. They were
+ * ~62% of meta.json bytes on a live store. Parsed copies are shared by content and frozen: cached
+ * metadata is already handed to every caller by reference and must never be mutated in place. */
+const SHARED_META_FIELDS = [
+  "sessionSlashCommands",
+  "claudeSlashCatalogInputs",
+  "capabilities",
+  "sessionUnsupportedSlashCommands",
+  "sessionSlashCommandProvenance",
+] as const;
+const SHARED_META_VALUES_MAX_ENTRIES = 4_096;
+
+function deepFreeze<T>(value: T): T {
+  if (value === null || typeof value !== "object" || Object.isFrozen(value)) return value;
+  for (const child of Object.values(value as Record<string, unknown>)) deepFreeze(child);
+  return Object.freeze(value);
+}
 export const HISTORY_CHECKPOINT_CACHE_MAX_ENTRIES = 256;
 export const HISTORY_INDEX_INFO_CACHE_MAX_ENTRIES = 256;
 export const HISTORY_BOUNDARY_CACHE_MAX_ENTRIES = 256;
@@ -908,6 +933,7 @@ export const HISTORY_INDEX_FILES_CACHE_MAX_ENTRIES = 512;
 
 export interface SessionStoreCacheLimits {
   meta: number;
+  metaBytes: number;
   checkpoint: number;
   historyIndexInfo: number;
   historyBoundary: number;
@@ -919,6 +945,7 @@ export interface SessionStoreCacheLimits {
 
 export const DEFAULT_SESSION_STORE_CACHE_LIMITS: SessionStoreCacheLimits = {
   meta: SESSION_META_CACHE_MAX_ENTRIES,
+  metaBytes: SESSION_META_CACHE_MAX_BYTES,
   checkpoint: HISTORY_CHECKPOINT_CACHE_MAX_ENTRIES,
   historyIndexInfo: HISTORY_INDEX_INFO_CACHE_MAX_ENTRIES,
   historyBoundary: HISTORY_BOUNDARY_CACHE_MAX_ENTRIES,
@@ -930,6 +957,7 @@ export const DEFAULT_SESSION_STORE_CACHE_LIMITS: SessionStoreCacheLimits = {
 
 export interface SessionStoreCacheStats {
   meta: number;
+  metaBytes: number;
   checkpoint: number;
   historyIndexInfo: number;
   historyBoundary: number;
@@ -957,7 +985,11 @@ export class SessionStore {
    * renamed TWICE per streamed delta (appendEvent seq bump + preview accrual) — hundreds of
    * temp-file+rename pairs per second per streaming session, on NTFS. Noisy keys now batch.
    */
-  private readonly cache = new Map<string, { meta: SessionMeta; key: string }>();
+  private readonly cache = new Map<string, { meta: SessionMeta; key: string; bytes: number }>();
+  /** Sum of `bytes` over `cache`; evicted against `cacheLimits.metaBytes`. */
+  private metaCacheBytes = 0;
+  /** Content hash -> frozen parsed value for SHARED_META_FIELDS, so equal catalogs share one copy. */
+  private readonly sharedMetaValues = new Map<string, unknown>();
   /** Unflushed noisy-key and preference deltas + the log epoch they were recorded under (stale-epoch
    * log deltas are dropped at overlay/flush time — see SessionMeta.logEpoch — while `durableDelta`
    * preferences survive resets). `batch` identifies one run of merged deltas: it survives later
@@ -1241,15 +1273,65 @@ export class SessionStore {
     this.evictLru(map, maxEntries, isPinned, isSoftPreferred);
   }
 
-  private setMetaCache(id: string, entry: { meta: SessionMeta; key: string }): void {
-    this.lruSet(
-      this.cache,
-      id,
-      entry,
-      this.cacheLimits.meta,
-      (sessionId) => this.isPinnedSession(sessionId),
-      (_sessionId, cached) => this.isSoftPreferredMeta(cached.meta),
-    );
+  private setMetaCache(id: string, entry: { meta: SessionMeta; key: string; bytes: number }): void {
+    this.deleteMetaCache(id);
+    this.cache.set(id, entry);
+    this.metaCacheBytes += entry.bytes;
+    this.evictMetaCache();
+  }
+
+  private deleteMetaCache(id: string): boolean {
+    const entry = this.cache.get(id);
+    if (!entry) return false;
+    this.cache.delete(id);
+    this.metaCacheBytes -= entry.bytes;
+    return true;
+  }
+
+  private metaCacheOverLimit(): boolean {
+    return this.cache.size > this.cacheLimits.meta || this.metaCacheBytes > this.cacheLimits.metaBytes;
+  }
+
+  /** LRU eviction against both the entry and byte bounds. Pinned sessions are never evicted;
+   * soft-preferred (live or recoverable) sessions go only after every other unpinned entry. */
+  private evictMetaCache(): void {
+    if (!this.metaCacheOverLimit()) return;
+    this.withReconcilePass(1, () => {
+      for (const preferSoft of [true, false]) {
+        for (const [sessionId, cached] of this.cache) {
+          if (!this.metaCacheOverLimit()) return;
+          if (this.isPinnedSession(sessionId)) continue;
+          if (preferSoft && this.isSoftPreferredMeta(cached.meta)) continue;
+          this.deleteMetaCache(sessionId);
+        }
+      }
+    });
+  }
+
+  /** Replace SHARED_META_FIELDS of freshly parsed metadata with a shared frozen copy of equal
+   * content. Returns the file bytes the entry owns; a shared hit is not charged. meta.json is
+   * written with a two-space indent, so a top-level value's span in the file is its own two-space
+   * serialization plus two more spaces on each of its lines. */
+  private shareMetaFields(meta: SessionMeta, fileBytes: number): number {
+    let ownedBytes = fileBytes;
+    const record = meta as unknown as Record<string, unknown>;
+    for (const field of SHARED_META_FIELDS) {
+      const value = record[field];
+      if (value === null || typeof value !== "object") continue;
+      const serialized = JSON.stringify(value, null, 2);
+      const key = `${field}:${createHash("sha256").update(serialized).digest("base64")}`;
+      const shared = this.sharedMetaValues.get(key);
+      if (shared === undefined) {
+        if (this.sharedMetaValues.size >= SHARED_META_VALUES_MAX_ENTRIES) this.sharedMetaValues.clear();
+        this.sharedMetaValues.set(key, deepFreeze(value));
+        continue;
+      }
+      record[field] = shared;
+      let lines = 1;
+      for (let at = serialized.indexOf("\n"); at >= 0; at = serialized.indexOf("\n", at + 1)) lines++;
+      ownedBytes -= serialized.length + 2 * (lines - 1);
+    }
+    return Math.max(0, ownedBytes);
   }
 
   private setCheckpointCache(id: string, entry: { epoch: number; last: HistoryCheckpoint | null }): void {
@@ -1291,7 +1373,7 @@ export class SessionStore {
 
   private evictOverLimitCaches(): void {
     const anyOverLimit =
-      this.cache.size > this.cacheLimits.meta ||
+      this.metaCacheOverLimit() ||
       this.checkpointCache.size > this.cacheLimits.checkpoint ||
       this.historyIndexInfoCache.size > this.cacheLimits.historyIndexInfo ||
       this.historyBoundaryCache.size > this.cacheLimits.historyBoundary ||
@@ -1302,14 +1384,7 @@ export class SessionStore {
       this.seqReconciled.size > this.cacheLimits.meta;
     if (!anyOverLimit) return;
     this.withReconcilePass(1, () => {
-      if (this.cache.size > this.cacheLimits.meta) {
-        this.evictLru(
-          this.cache,
-          this.cacheLimits.meta,
-          (sessionId) => this.isPinnedSession(sessionId),
-          (_sessionId, cached) => this.isSoftPreferredMeta(cached.meta),
-        );
-      }
+      this.evictMetaCache();
       if (this.checkpointCache.size > this.cacheLimits.checkpoint) {
         this.evictLru(this.checkpointCache, this.cacheLimits.checkpoint, (sessionId) => this.isPinnedSession(sessionId));
       }
@@ -1352,7 +1427,7 @@ export class SessionStore {
     }
     if (this.withReconcilePass(1, () => this.isPinnedSession(id), false)) return false;
     let evicted = false;
-    if (this.cache.delete(id)) evicted = true;
+    if (this.deleteMetaCache(id)) evicted = true;
     if (this.checkpointCache.delete(id)) evicted = true;
     if (this.historyIndexInfoCache.delete(id)) evicted = true;
     if (this.historyBoundaryCache.delete(id)) evicted = true;
@@ -1384,6 +1459,7 @@ export class SessionStore {
     ]);
     return {
       meta: this.cache.size,
+      metaBytes: this.metaCacheBytes,
       checkpoint: this.checkpointCache.size,
       historyIndexInfo: this.historyIndexInfoCache.size,
       historyBoundary: this.historyBoundaryCache.size,
@@ -1783,17 +1859,18 @@ export class SessionStore {
     const p = this.metaPath(id);
     const key = this.statKey(p);
     if (key == null) {
-      this.cache.delete(id);
+      this.deleteMetaCache(id);
       return null;
     }
     const cached = this.lruGet(this.cache, id);
     if (cached && cached.key === key) return cached.meta;
     try {
-      const meta = JSON.parse(readFileSync(p, "utf8")) as SessionMeta;
-      this.setMetaCache(id, { meta, key });
+      const raw = readFileSync(p, "utf8");
+      const meta = JSON.parse(raw) as SessionMeta;
+      this.setMetaCache(id, { meta, key, bytes: this.shareMetaFields(meta, raw.length) });
       return meta;
     } catch {
-      this.cache.delete(id);
+      this.deleteMetaCache(id);
       return null;
     }
   }
@@ -1969,8 +2046,9 @@ export class SessionStore {
     // Write to a temp file then rename, so a reader never sees a half-written meta.json.
     const p = this.metaPath(meta.sessionId);
     const tmp = `${p}.${process.pid}.${randomUUID()}.tmp`;
+    const serialized = JSON.stringify(meta, null, 2);
     try {
-      writeFileSync(tmp, JSON.stringify(meta, null, 2));
+      writeFileSync(tmp, serialized);
       this.fsyncFile(tmp);
       renameSync(tmp, p);
     } finally {
@@ -1985,7 +2063,7 @@ export class SessionStore {
     this.pending.delete(meta.sessionId);
     this.backgroundFlushQueue.delete(meta.sessionId);
     this.backgroundFlushPreferences.delete(meta.sessionId);
-    this.setMetaCache(meta.sessionId, { meta, key: this.statKey(p) ?? "" });
+    this.setMetaCache(meta.sessionId, { meta, key: this.statKey(p) ?? "", bytes: serialized.length });
     this.evictOverLimitCaches();
     return meta;
   }
@@ -2899,8 +2977,9 @@ export class SessionStore {
       const tmp = `${p}.${process.pid}.${randomUUID()}.tmp`;
       let renamed = false;
       writerTempsInFlight.add(basename(tmp));
+      const serialized = JSON.stringify(next, null, 2);
       try {
-        await this.writeSyncedFileInBackground(tmp, JSON.stringify(next, null, 2));
+        await this.writeSyncedFileInBackground(tmp, serialized);
         if (this.pending.get(id)?.batch !== entry.batch) return; // consumed or dropped meanwhile
         if (this.metaFileIdentity(p) !== identity) continue;
         renameSync(tmp, p);
@@ -2911,7 +2990,7 @@ export class SessionStore {
       }
       // Deltas recorded during the write are a superset of this snapshot and stay pending.
       if (this.pending.get(id) === entry) this.pending.delete(id);
-      this.setMetaCache(id, { meta: next, key: this.statKey(p) ?? "" });
+      this.setMetaCache(id, { meta: next, key: this.statKey(p) ?? "", bytes: serialized.length });
       await this.fsyncDirectoryAsync(this.dir(id));
       return;
     }
@@ -4871,7 +4950,7 @@ export class SessionStore {
     const timer = this.flushTimers.get(id);
     if (timer) clearTimeout(timer);
     this.flushTimers.delete(id);
-    this.cache.delete(id);
+    this.deleteMetaCache(id);
     this.pending.delete(id);
     this.backgroundFlushQueue.delete(id);
     this.backgroundFlushPreferenceOnly.delete(id);
