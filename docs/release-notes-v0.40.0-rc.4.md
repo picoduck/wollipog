@@ -8,6 +8,10 @@ Since [RC3](https://github.com/picoduck/wollipog/releases/tag/v0.40.0-rc.3), Wol
 - **GitHub issues.** In Full Control, Wollipog verifies the publishing account and repository before requesting approval and checks them again before posting. If verification fails, the requester gets recovery instructions and, when content screening allows, a draft to hand off. Only the owner can approve [one-time publication outside the campaign](https://github.com/picoduck/wollipog/blob/v0.40.0-rc.4/docs/campaign-issue-scope.md). That approval does not expand campaign access.
 - **Worktree cleanup.** When automatic cleanup stalls after a child session is archived, **Campaign Status** shows failed attempts, the last check, the next scheduled check and recovery guidance. Transient failures retry automatically. Reconnect an offline runner to let checks resume. A safety refusal stops deletion retries and requires separate review.
 
+## Session Start and Recovery
+
+Starting a Full Control campaign can reuse a recent preflight check. If the settings conflict, Wollipog checks again. When a runner reconnects, it reuses the session list it collected during registration, and the control plane can receive campaign results while processing that list. Opening a conversation also takes priority over queued background history searches.
+
 ## Subscription Usage
 
 **Refresh All** can check independent provider profiles at the same time. A slow background refresh no longer holds up unrelated profiles. Checks that share the same provider data directory still run one at a time, even when different paths point to that directory.
