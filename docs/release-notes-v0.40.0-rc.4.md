@@ -16,6 +16,12 @@ Starting a Full Control campaign can reuse a recent preflight check. If the sett
 
 **Refresh All** can check independent provider profiles at the same time. A slow background refresh no longer holds up unrelated profiles. Checks that share the same provider data directory still run one at a time, even when different paths point to that directory.
 
+## Agent Updates
+
+In **Connections**, select a Machine to check for new Google Antigravity, Claude Code and Codex releases. With Machine management access, you can confirm a verified update for supported installations on native Linux and macOS. These include Wollipog-managed Antigravity, native Claude Code and global npm Codex in a standard nvm or fnm installation.
+
+Finish sessions first, including processes outside Wollipog. Check the Machine, installation path, source and version before confirming. Other installations still use their original update tools. See [Ordinary Harness Releases](https://github.com/picoduck/wollipog/blob/v0.40.0-rc.4/docs/runner-updates.md#ordinary-harness-releases) for supported layouts, verification and recovery after an interrupted update.
+
 ## Install and Update
 
 Download the installer for your platform or enable **Pre-Release Updates** in **Settings → About**. The default desktop channel and one-line installers stay on the latest stable release. Debian and RPM installations link to the release page. Turning off prerelease updates does not downgrade an installed candidate.
@@ -28,7 +34,7 @@ Headless installations can select this candidate with `wollipog service upgrade 
 
 Stop writers and back up the control-plane database, separately stored artifacts, and runner configuration and data. Keep the previous binaries and dashboard bundle. Upgrade the control plane and dashboard first, then the standalone and remote runners.
 
-RC4 includes [protocol v442](https://github.com/picoduck/wollipog/blob/v0.40.0-rc.4/packages/protocol/src/protocol-version.ts) for cleanup retry reporting. Managed owner operations require v440 or later on both the control plane and root runner.
+RC4 includes [protocol v443](https://github.com/picoduck/wollipog/blob/v0.40.0-rc.4/packages/protocol/src/protocol-version.ts) for verified agent updates. Upgrade older peers before confirming these updates. Cleanup retry reporting uses v442. Managed owner operations require v440 or later on both the control plane and root runner.
 
 **Full Control GitHub issue publication requires protocol v441 or later on the runner that publishes the issue.** For another campaign repository, this is the runner at that repository’s Location. For the requester’s own repository or a one-time issue outside the campaign, it’s the requesting session’s runner. Requests stop before approval on older runners. Upgrade the publishing runner and submit the request again.
 
