@@ -34,7 +34,7 @@ test("failed release checks direct rediscovery of the same installation", () => 
     const assessment = classifyNpmHarnessUpdate("0.199.0", failedResult, "@openai/codex", 1);
     assert.equal(assessment.status, "check_failed");
     assert.match(assessment.guidance, /rediscover this installation in Connections/);
-    assert.match(assessment.guidance, /Select Rediscover for a native Machine, or Reconnect for an SSH Machine/);
+    assert.match(assessment.guidance, /Select Rediscover Agents in Machine Actions/);
     assert.match(assessment.guidance, /organization owner or admin/);
     assert.doesNotMatch(assessment.guidance, /update|upgrade/i);
   }

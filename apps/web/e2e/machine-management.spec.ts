@@ -258,7 +258,7 @@ test("Machine Settings states each installation's availability, and Agent Detail
   const pi = page.getByRole("dialog", { name: "Failed Pi" });
   await checkGuidance(pi, "no current release status was established");
   await checkGuidance(pi,
-    "Select Rediscover for a native Machine, or Reconnect for an SSH Machine after active sessions finish",
+    "Select Rediscover Agents in Machine Actions",
   );
   await pi.getByRole("button", { name: "Done" }).click();
   // Even when the version blocks launch, long upgrade instructions stay behind the icon.
@@ -384,17 +384,18 @@ test("an offline machine's settings say what saves now and what waits, and still
   await expect(settingsDialog(page).getByRole("button", { name: "Delete Machine…" })).toBeEnabled();
 });
 
-test("an SSH machine's failed release check reads Check Failed in Agent Details with Reconnect guidance, and its menu offers Reconnect", async ({ page }) => {
+test("an SSH machine's failed release check reads Check Failed in Agent Details with Rediscover Agents guidance, and its menu offers it beside Reconnect", async ({ page }) => {
   await page.evaluate(() => window.__WOLLIPOG_MACHINE_E2E__.setAgentAvailabilityScenario("harness-states-ssh"));
   const detail = page.locator('article.machine-detail[data-kind="ssh"]');
   await detail.getByRole("button", { name: "Machine Actions" }).click();
   const actions = page.getByRole("menu", { name: "Machine Actions" });
+  await expect(actions.getByRole("menuitem", { name: "Rediscover Agents", exact: true })).toBeVisible();
   await expect(actions.getByRole("menuitem", { name: "Reconnect", exact: true })).toBeVisible();
   await page.keyboard.press("Escape");
   await agentRow(page, "Failed Pi").click();
   const updates = updatesFact(page.getByRole("dialog", { name: "Failed Pi" }));
   await expect(updates).toHaveText("Check Failed");
-  await checkGuidance(page.getByRole("dialog", { name: "Failed Pi" }), "Reconnect for an SSH Machine after active sessions finish");
+  await checkGuidance(page.getByRole("dialog", { name: "Failed Pi" }), "Select Rediscover Agents in Machine Actions");
 });
 
 test("Machine Settings keeps same-name container installations scoped to their targets (#2991)", async ({ page }) => {
