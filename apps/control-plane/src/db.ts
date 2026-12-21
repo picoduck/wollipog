@@ -4413,6 +4413,9 @@ export interface RunnerHistoryState {
 
 export interface RunnerHistoryReconciliation extends RunnerHistoryState {
   reset: boolean;
+  /** True when an already-terminal session's snapshot matched the stored fingerprint with no
+   * state, stop-confirmation, or launch-failure mutation. */
+  unchanged?: boolean;
 }
 
 /** The session fields live event ingest reads before applying an event; see sessionIngestHead. */
@@ -6137,6 +6140,9 @@ export class ControlPlaneDb {
   /** The wait_session and wait_pull_request calls in progress (#1280, #4249). In memory: only the
    * owning control plane receives their reports. */
   readonly sessionWaits = new SessionWaits((targetSessionId) => this.sessionStatusOnly(targetSessionId));
+  /** Explicit depth counter for re-entrant atomic() / appendEventTransaction() nesting so Node
+   * 22.13 (which predates DatabaseSync.prototype.isTransaction) never issues nested BEGINs. */
+  private transactionDepth = 0;
 
   /** A session's lifecycle status alone, without building its view; null when it does not exist. */
   sessionStatusOnly(sessionId: string): SessionStatus | null {
@@ -7281,9 +7287,15 @@ export class ControlPlaneDb {
     };
   }
 
+  private inTransaction(): boolean {
+    return this.transactionDepth > 0 ||
+      Boolean((this.db as DatabaseSync & { isTransaction?: boolean }).isTransaction);
+  }
+
   private atomic<T>(work: () => T): T {
-    if ((this.db as DatabaseSync & { isTransaction?: boolean }).isTransaction) return work();
+    if (this.inTransaction()) return work();
     this.db.exec("BEGIN IMMEDIATE");
+    this.transactionDepth++;
     try {
       const result = work();
       this.db.exec("COMMIT");
@@ -7291,6 +7303,8 @@ export class ControlPlaneDb {
     } catch (error) {
       this.db.exec("ROLLBACK");
       throw error;
+    } finally {
+      this.transactionDepth--;
     }
   }
 
@@ -7305,6 +7319,7 @@ export class ControlPlaneDb {
 
   /** Compare the private evidence preview and persist its decision/grant atomically. */
   historicalEvidenceTransaction<T>(work: () => T): T { return this.atomic(work); }
+  runnerDisconnectTransaction<T>(work: () => T): T { return this.atomic(work); }
 
   private migrateAssistantThreadBudgets(): void {
     const key = "assistant_thread_budgets_unified";
@@ -10283,35 +10298,95 @@ export class ControlPlaneDb {
        FROM project_locations WHERE project_id=? AND removed_at IS NULL
        ORDER BY CASE WHEN id=? THEN 0 ELSE 1 END, created_at, id`,
     ).all(row.id, row.default_location_id ?? "") as unknown as ProjectLocationRow[];
-    const sessionRows = this.stmt(
-      "SELECT id, project_location_id, archived, status FROM sessions WHERE project_id=?",
-    ).all(row.id) as unknown as Array<{
-      id: string;
-      project_location_id: string | null;
-      archived: number;
-      status: SessionStatus;
-    }>;
-    const visibleSessions = principal
-      ? sessionRows.filter((session) => this.canAccessSession(principal, session.id))
-      : sessionRows;
-    const isActiveSession = (session: { archived: number; status: SessionStatus }): boolean =>
-      session.archived === 0 && ["queued", "starting", "running", "input_required"].includes(session.status);
     const locationSessionCounts = new Map<string, {
       activeSessionCount: number;
       unarchivedSessionCount: number;
       totalSessionCount: number;
     }>();
-    for (const session of visibleSessions) {
-      if (session.project_location_id === null) continue;
-      const counts = locationSessionCounts.get(session.project_location_id) ?? {
-        activeSessionCount: 0,
-        unarchivedSessionCount: 0,
-        totalSessionCount: 0,
-      };
-      counts.totalSessionCount += 1;
-      if (session.archived === 0) counts.unarchivedSessionCount += 1;
-      if (isActiveSession(session)) counts.activeSessionCount += 1;
-      locationSessionCounts.set(session.project_location_id, counts);
+    let totalActiveSessionCount = 0;
+    let totalUnarchivedSessionCount = 0;
+    let totalSessionCount = 0;
+    const canAggregateInSql = !principal || (
+      principal.kind === "human" &&
+      (principal.role === "owner" || principal.role === "admin") &&
+      projectScope?.organizationId === principal.organizationId
+    );
+    if (canAggregateInSql) {
+      // Single SQL GROUP BY aggregation instead of loading all N sessions + N per-session access queries.
+      const rows = (principal && principal.kind === "human"
+        ? this.stmt(
+            `SELECT s.project_location_id AS loc_id,
+                    COUNT(*) AS total_count,
+                    SUM(CASE WHEN s.archived=0 THEN 1 ELSE 0 END) AS unarchived_count,
+                    SUM(CASE WHEN s.archived=0 AND s.status IN ('queued','starting','running','input_required') THEN 1 ELSE 0 END) AS active_count
+               FROM sessions s
+               LEFT JOIN session_ownership so ON so.session_id=s.id
+               LEFT JOIN assistant_threads at ON at.id=s.assistant_thread_id
+              WHERE s.project_id=?
+                AND COALESCE(so.organization_id, ?) = ?
+                AND (s.assistant_thread_id IS NULL OR (at.owner_user_id=? AND at.organization_id=?))
+              GROUP BY s.project_location_id`,
+          ).all(row.id, PERSONAL_ORGANIZATION_ID, principal.organizationId, principal.userId, principal.organizationId)
+        : this.stmt(
+            `SELECT project_location_id AS loc_id,
+                    COUNT(*) AS total_count,
+                    SUM(CASE WHEN archived=0 THEN 1 ELSE 0 END) AS unarchived_count,
+                    SUM(CASE WHEN archived=0 AND status IN ('queued','starting','running','input_required') THEN 1 ELSE 0 END) AS active_count
+               FROM sessions
+              WHERE project_id=?
+              GROUP BY project_location_id`,
+          ).all(row.id)
+      ) as unknown as Array<{
+        loc_id: string | null;
+        total_count: number;
+        unarchived_count: number;
+        active_count: number;
+      }>;
+      for (const agg of rows) {
+        const total = Number(agg.total_count ?? 0);
+        const unarchived = Number(agg.unarchived_count ?? 0);
+        const active = Number(agg.active_count ?? 0);
+        totalSessionCount += total;
+        totalUnarchivedSessionCount += unarchived;
+        totalActiveSessionCount += active;
+        if (agg.loc_id !== null) {
+          locationSessionCounts.set(agg.loc_id, {
+            activeSessionCount: active,
+            unarchivedSessionCount: unarchived,
+            totalSessionCount: total,
+          });
+        }
+      }
+    } else {
+      const sessionRows = this.stmt(
+        "SELECT id, project_location_id, archived, status FROM sessions WHERE project_id=?",
+      ).all(row.id) as unknown as Array<{
+        id: string;
+        project_location_id: string | null;
+        archived: number;
+        status: SessionStatus;
+      }>;
+      const visibleSessions = principal
+        ? sessionRows.filter((session) => this.canAccessSession(principal, session.id))
+        : sessionRows;
+      const isActiveSession = (session: { archived: number; status: SessionStatus }): boolean =>
+        session.archived === 0 && ["queued", "starting", "running", "input_required"].includes(session.status);
+      for (const session of visibleSessions) {
+        totalSessionCount += 1;
+        if (session.archived === 0) totalUnarchivedSessionCount += 1;
+        const active = isActiveSession(session);
+        if (active) totalActiveSessionCount += 1;
+        if (session.project_location_id === null) continue;
+        const counts = locationSessionCounts.get(session.project_location_id) ?? {
+          activeSessionCount: 0,
+          unarchivedSessionCount: 0,
+          totalSessionCount: 0,
+        };
+        counts.totalSessionCount += 1;
+        if (session.archived === 0) counts.unarchivedSessionCount += 1;
+        if (active) counts.activeSessionCount += 1;
+        locationSessionCounts.set(session.project_location_id, counts);
+      }
     }
     return {
       id: row.id,
@@ -10346,9 +10421,9 @@ export class ControlPlaneDb {
         createdAt: location.created_at,
         updatedAt: location.updated_at,
       })),
-      activeSessionCount: visibleSessions.filter(isActiveSession).length,
-      unarchivedSessionCount: visibleSessions.filter((session) => session.archived === 0).length,
-      totalSessionCount: visibleSessions.length,
+      activeSessionCount: totalActiveSessionCount,
+      unarchivedSessionCount: totalUnarchivedSessionCount,
+      totalSessionCount,
       createdAt: row.created_at,
       updatedAt: row.updated_at,
     };
@@ -21004,12 +21079,12 @@ export class ControlPlaneDb {
   ): RunnerHistoryReconciliation | null {
     snap = normalizeReconciledSnapshot(this, snap);
     // Before any unchanged-snapshot return: a typed launch failure hydrated on reconnect (#3843).
-    this.reconcileSnapshotLaunchFailure(id, snap);
+    const launchFailureChanged = this.reconcileSnapshotLaunchFailure(id, snap);
     const snapshotFingerprint = ControlPlaneDb.sessionSnapshotFingerprint(snap);
     if (isTerminal(snap.status)) {
       // A terminal snapshot is runner evidence that no provider process remains, even when it
       // matches the last one applied and nothing else below changes (#1466).
-      this.confirmSessionStopInTransaction(id, "runner_terminal", now);
+      const stopConfirmed = this.confirmSessionStopInTransaction(id, "runner_terminal", now);
       const stored = this.stmt(
         `SELECT status, runner_snapshot_fingerprint, runner_registration_snapshot_fingerprint,
                 runner_history_epoch, runner_history_tail_seq, hydrated_seq, event_epoch,
@@ -21041,6 +21116,7 @@ export class ControlPlaneDb {
           stored.has_open_prompt_command === 0 && stored.has_pending_status_settlement === 0) {
         return {
           reset: false,
+          unchanged: !launchFailureChanged && !stopConfirmed,
           historyEpoch: stored.runner_history_epoch,
           tailSeq: stored.runner_history_tail_seq,
           hydratedSeq: stored.hydrated_seq,
@@ -28953,15 +29029,10 @@ export class ControlPlaneDb {
     now: number,
     audit?: Omit<GovernanceAuditEntry, "auditId">,
   ): { changed: boolean; approval: PolicyHookApprovalRecord } | null {
-    this.db.exec("BEGIN IMMEDIATE");
-    try {
+    return this.atomic(() => {
       const existing = this.getPolicyHookApproval(sessionId, requestId);
-      if (!existing) {
-        this.db.exec("COMMIT");
-        return null;
-      }
+      if (!existing) return null;
       if (existing.status !== "pending" && existing.status !== "queued") {
-        this.db.exec("COMMIT");
         return { changed: false, approval: existing };
       }
       this.stmt(
@@ -28985,12 +29056,8 @@ export class ControlPlaneDb {
         now, sessionId, requestId);
       if (audit) this.appendGovernanceAudit(audit);
       const resolved = this.getPolicyHookApproval(sessionId, requestId)!;
-      this.db.exec("COMMIT");
       return { changed: true, approval: resolved };
-    } catch (error) {
-      this.db.exec("ROLLBACK");
-      throw error;
-    }
+    });
   }
 
   /** A native-history acknowledgement is part of the hook's safety boundary. If it cannot be
@@ -30066,9 +30133,40 @@ export class ControlPlaneDb {
 
   /** A runner snapshot carries the typed reason while the runner holds the session failed. One
    * without it, such as an older runner's, leaves a reason a status message already delivered. */
-  private reconcileSnapshotLaunchFailure(sessionId: string, snap: SessionSnapshot): void {
-    if (snap.status !== "failed") this.setSessionLaunchFailure(sessionId, null);
-    else if (isSessionLaunchFailureCode(snap.launchFailure)) this.setSessionLaunchFailure(sessionId, snap.launchFailure);
+  private reconcileSnapshotLaunchFailure(sessionId: string, snap: SessionSnapshot): boolean {
+    if (snap.status !== "failed") {
+      return Number(this.stmt("DELETE FROM session_launch_failures WHERE session_id=?").run(sessionId).changes) > 0;
+    }
+    if (isSessionLaunchFailureCode(snap.launchFailure)) {
+      const existing = this.sessionLaunchFailure(sessionId);
+      if (existing === snap.launchFailure) return false;
+      this.setSessionLaunchFailure(sessionId, snap.launchFailure);
+      return true;
+    }
+    return false;
+  }
+
+  /** Bulk chunk lookup for registration hydration so terminal eligibility does not execute
+   * 7 separate SQLite queries per snapshot. */
+  runnerRegistrationChunkFlags(sessionIds: readonly string[]): {
+    tombstoned: Set<string>;
+    blockedTerminal: Set<string>;
+  } {
+    const tombstoned = new Set<string>();
+    const blockedTerminal = new Set<string>();
+    if (sessionIds.length === 0) return { tombstoned, blockedTerminal };
+    const placeholders = sessionIds.map(() => "?").join(",");
+    const addRows = (target: Set<string>, sql: string) => {
+      const rows = this.db.prepare(sql).all(...sessionIds) as Array<{ id: string }>;
+      for (const row of rows) target.add(row.id);
+    };
+    addRows(tombstoned, `SELECT session_id AS id FROM session_tombstones WHERE session_id IN (${placeholders})`);
+    addRows(blockedTerminal, `SELECT DISTINCT session_id AS id FROM workflow_decisions WHERE session_id IN (${placeholders}) AND (status IN ('pending','approved') OR resume_state='held')`);
+    addRows(blockedTerminal, `SELECT DISTINCT session_id AS id FROM session_restart_notices WHERE session_id IN (${placeholders}) AND state IN ('held','delivering')`);
+    addRows(blockedTerminal, `SELECT DISTINCT requester_session_id AS id FROM review_sessions WHERE requester_session_id IN (${placeholders}) AND continuation_state IN ('held','delivering')`);
+    addRows(blockedTerminal, `SELECT DISTINCT session_id AS id FROM policy_hook_approvals WHERE session_id IN (${placeholders}) AND status IN ('queued','pending')`);
+    addRows(blockedTerminal, `SELECT id FROM sessions WHERE id IN (${placeholders}) AND policy_resume_status='idle'`);
+    return { tombstoned, blockedTerminal };
   }
 
   sessionLaunchFailure(sessionId: string): SessionLaunchFailureCode | null {
@@ -31019,6 +31117,17 @@ export class ControlPlaneDb {
       `UPDATE session_prompt_commands SET next_attempt_at=?,updated_at=?
        WHERE command_id=? AND state IN ('pending','sent','accepted','queued','started')`,
     ).run(nextAttemptAt, now, commandId);
+  }
+
+  /** Immediately release hold-deferred prompt commands (attempt_count=0) when a session settles
+   * into idle, without bypassing retry backoff on commands that already failed delivery. */
+  wakeHeldSessionPromptCommands(sessionId: string, now: number): number {
+    return Number(
+      this.stmt(
+        `UPDATE session_prompt_commands SET next_attempt_at=?,updated_at=?
+         WHERE session_id=? AND state='pending' AND attempt_count=0 AND next_attempt_at>?`,
+      ).run(now, now, sessionId, now).changes,
+    );
   }
 
   markSessionPromptCommandSent(
@@ -32918,7 +33027,7 @@ export class ControlPlaneDb {
 
   /** Runs work's commits under synchronous=NORMAL in WAL mode; see replayableCommit. */
   private relaxedCommit<T>(work: () => T): T {
-    if (!this.walPath || (this.db as DatabaseSync & { isTransaction?: boolean }).isTransaction) {
+    if (!this.walPath || this.inTransaction()) {
       return work();
     }
     this.db.exec("PRAGMA synchronous = NORMAL;");
@@ -32972,12 +33081,15 @@ export class ControlPlaneDb {
     // write path (one call per streamed delta) and was previously 5 separate auto-commit
     // statements — 5 WAL commits per token chunk, and a torn crash could desync seq/counters.
     let appended: SessionEvent;
-    const ownsTransaction = !this.db.isTransaction;
+    const ownsTransaction = !this.inTransaction();
     // Only a control-plane notice may join its caller's transaction. Runner ingest must commit
     // before updating its in-memory cursor and history-epoch bookkeeping below.
     if (!ownsTransaction && options?.runnerSeq !== undefined) throw new Error("Runner event ingest requires its own transaction");
     const advanceEpoch = options?.runnerSeq !== undefined && this.ingestReassignsSequence(sessionId);
-    if (ownsTransaction) this.db.exec("BEGIN");
+    if (ownsTransaction) {
+      this.db.exec("BEGIN");
+      this.transactionDepth++;
+    }
     try {
       if (advanceEpoch) this.advanceEventEpochInTransaction(sessionId);
       const seq = this.sessionSeqHighWater(sessionId) + 1;
@@ -33082,6 +33194,8 @@ export class ControlPlaneDb {
     } catch (err) {
       if (ownsTransaction) this.db.exec("ROLLBACK");
       throw err;
+    } finally {
+      if (ownsTransaction) this.transactionDepth--;
     }
     return appended;
   }

@@ -24,6 +24,7 @@ import { claudeHookSessionProtectionsPath, managedWorktreeGuardMemoryProtections
 import {
   MANAGED_WORKTREE_GUARD_ABSTRACT_PREFIX,
   MANAGED_WORKTREE_GUARD_SOCKET_FLAG,
+  requestManagedWorktreeGuardVerdict,
 } from "./managed-worktree-guard.js";
 import {
   GUARD_STATE_REFUSAL,
@@ -358,4 +359,35 @@ export async function verifyManagedWorktreeGuardInSandbox(
     child.stdin?.on("error", () => { /* the close handler reports the outcome */ });
     child.stdin?.end(payload);
   });
+}
+
+/**
+ * Verify a live per-session verdict socket directly over IPC (<1ms) after the sidecar binary and
+ * sandbox shape have already been proven once for this runner process. Exercises the exact same
+ * `PreToolUse` guard-state refusal payload and verdict parser as the sidecar CLI.
+ */
+export async function verifyManagedWorktreeGuardSocketDirect(
+  socketPath: string,
+  protectionsFile: string,
+  cwd: string,
+  timeoutMs = 5_000,
+): Promise<{ ok: true } | { ok: false; reason: string }> {
+  const payload = JSON.stringify({
+    hook_event_name: "PreToolUse",
+    tool_name: "Bash",
+    cwd,
+    tool_input: { command: quote(["cat", protectionsFile]) },
+  });
+  try {
+    const outcome = await requestManagedWorktreeGuardVerdict(socketPath, payload, timeoutMs);
+    if (outcome.exitCode !== 0) {
+      return { ok: false, reason: `guard socket direct probe exited ${String(outcome.exitCode)}: ${outcome.stderr.trim().slice(0, 300)}` };
+    }
+    if (!outcome.stdout.includes('"permissionDecision":"deny"') || !outcome.stdout.includes(GUARD_STATE_REFUSAL)) {
+      return { ok: false, reason: "guard socket direct probe did not produce the guard-state refusal" };
+    }
+    return { ok: true };
+  } catch (error) {
+    return { ok: false, reason: `guard socket direct probe failed: ${(error as Error).message}` };
+  }
 }

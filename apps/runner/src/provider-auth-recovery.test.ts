@@ -555,3 +555,61 @@ test("the status checks classify each account's billing without keeping provider
   assert.equal(codexBilling({ stderr: "Logged in using an API key - sk-***\n" }), "api");
   assert.equal(codexBilling({ stdout: "Logged in\n" }), "unknown");
 });
+
+test("pre-invalidation negative inspection or revalidation does not invalidate a post-sign-in recheck", async () => {
+  const session = meta({ driver: "claude-code", command: "claude" });
+  for (const mode of ["inspect-unauth", "inspect-error", "revalidate-unauth"] as const) {
+    const pending: Array<{
+      resolve: (value: { stdout: string; stderr: string }) => void;
+      reject: (error: Error) => void;
+    }> = [];
+    const auth = createTestProviderAuthRecovery(() => new Promise((resolve, reject) => {
+      pending.push({ resolve, reject });
+    }));
+    const scopeId = auth.describe(session)!.id;
+
+    const beforeSignIn = mode === "revalidate-unauth"
+      ? auth.revalidate(session)
+      : auth.inspect!(session);
+    assert.equal(pending.length, 1);
+
+    auth.invalidateScope!(scopeId);
+    const afterSignIn = auth.revalidate(session, undefined, { fresh: true });
+    assert.equal(pending.length, 2);
+
+    if (mode === "inspect-error") {
+      pending[0]!.reject(new Error("pre-sign-in probe failed"));
+    } else {
+      pending[0]!.resolve({ stdout: JSON.stringify({ loggedIn: false }), stderr: "" });
+    }
+    await beforeSignIn;
+
+    pending[1]!.resolve({ stdout: JSON.stringify({ loggedIn: true, email: "person@example.test" }), stderr: "" });
+    const recheck = await afterSignIn;
+    assert.equal(
+      recheck.status,
+      "authenticated",
+      `${mode}: stale pre-invalidation probe must not clobber post-sign-in recheck`,
+    );
+  }
+});
+
+test("inconclusive same-scope inspection does not suppress an explicit unauthenticated launch probe", async () => {
+  const session = meta({ driver: "claude-code", command: "claude" });
+  const pending: Array<(value: { stdout: string; stderr: string }) => void> = [];
+  const auth = createTestProviderAuthRecovery(() => new Promise((resolve) => {
+    pending.push(resolve);
+  }));
+
+  const launch = auth.revalidate(session);
+  const inspection = auth.inspect!(session);
+  assert.equal(pending.length, 2);
+
+  // Inspection finishes first with inconclusive empty JSON (no sign-in occurred).
+  pending[1]!({ stdout: "{}", stderr: "" });
+  assert.equal((await inspection).observation.status, "unknown");
+
+  // Launch probe confirms sign-out; it must still report unauthenticated so launch parks.
+  pending[0]!({ stdout: JSON.stringify({ loggedIn: false }), stderr: "" });
+  assert.equal((await launch).status, "unauthenticated");
+});

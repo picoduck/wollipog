@@ -318,6 +318,7 @@ import {
   restoreWorktreeBranch,
   createRecoveredBranchWorktree,
   captureRollbackSnapshot,
+  captureCleanCheckoutRollbackSnapshot,
   captureRollbackSnapshotDetails,
   verifyWorktreeCheckoutPresent,
   type ExpectedWorktreeCheckout,
@@ -2404,6 +2405,9 @@ export class SessionManager {
     // Publish changes synchronously so the guard's next invocation sees even a mid-turn
     // worktree. Forks persist their initial worktree separately in createForkTarget.
     store.observeMetaPatch((meta, patch, previous) => {
+      if (this.worktreeProtectionsIndexed) {
+        this.updateIndexedWorktreeProtections(meta);
+      }
       if (this.refreshManagedWorktreeGuard && this.patchChangesGuardProtections(meta, patch, previous)) {
         this.refreshWorktreeGuards(meta);
       }
@@ -2449,6 +2453,58 @@ export class SessionManager {
 
   private capacityRevision = 0;
   private capacityAuthority: RunnerCapacityState["authority"] = "runner_local";
+  /** Lightweight per-session index of managed worktree protections so Orchestrator launches do not
+   * scan every retained meta.json synchronously on disk when the store exceeds the 512-entry LRU cap. */
+  private worktreeProtectionsIndexed = false;
+  private readonly indexedWorktreeSessionIds = new Set<string>();
+  private readonly indexedWorktreeProtections = new Map<string, ManagedWorktreeProtection[]>();
+
+  /** Eagerly start the provider-HOME lease worker during runner startup so the first launch or
+   * discovery probe does not block on worker cold-boot. */
+  warmProviderHomeLeaseWorker(): void {
+    this.providerHomeLeases?.warm();
+  }
+
+  private updateIndexedWorktreeProtections(meta: SessionMeta): void {
+    this.indexedWorktreeSessionIds.add(meta.sessionId);
+    const own = this.managedWorktreeProtections(meta);
+    if (own.length > 0) this.indexedWorktreeProtections.set(meta.sessionId, own);
+    else this.indexedWorktreeProtections.delete(meta.sessionId);
+  }
+
+  private seedWorktreeProtectionsIndex(sessions: readonly SessionMeta[]): void {
+    this.indexedWorktreeSessionIds.clear();
+    this.indexedWorktreeProtections.clear();
+    for (const meta of sessions) this.updateIndexedWorktreeProtections(meta);
+    this.worktreeProtectionsIndexed = true;
+  }
+
+  private runnerWideIndexedProtections(excludeSessionId: string): ManagedWorktreeProtection[] {
+    if (!this.worktreeProtectionsIndexed) {
+      this.seedWorktreeProtectionsIndex(this.store.listSessions());
+    } else {
+      const currentIds = new Set(this.store.listSessionIds());
+      for (const id of this.indexedWorktreeSessionIds) {
+        if (!currentIds.has(id)) {
+          this.indexedWorktreeSessionIds.delete(id);
+          this.indexedWorktreeProtections.delete(id);
+        }
+      }
+      for (const id of currentIds) {
+        if (!this.indexedWorktreeSessionIds.has(id)) {
+          const meta = this.store.readMeta(id);
+          if (meta) this.updateIndexedWorktreeProtections(meta);
+          else this.indexedWorktreeSessionIds.add(id);
+        }
+      }
+    }
+    const collected: ManagedWorktreeProtection[] = [];
+    for (const [sid, list] of this.indexedWorktreeProtections) {
+      if (sid === excludeSessionId) continue;
+      for (const entry of list) collected.push(entry);
+    }
+    return this.uniqueGuardProtections(collected);
+  }
 
   private isSessionInFlight(sessionId: string): boolean {
     if (
@@ -2593,14 +2649,14 @@ export class SessionManager {
     };
   }
 
-  private ensureCapacityInventory(): void {
+  private ensureCapacityInventory(preloaded?: readonly SessionMeta[]): void {
     if (this.capacityInventoryInitialized) return;
     this.retainedResumableKnown.clear();
     this.retainedResumableCount = 0;
     this.retainedResumableComplete = true;
     this.capacityInventoryInitialized = true;
     const isLiveCapacitySession = (id: string): boolean => this.active.has(id) || this.closing.has(id);
-    for (const meta of this.store.listSessions()) {
+    for (const meta of preloaded ?? this.store.listSessions()) {
       const retained = !this.store.isDeleted(meta.sessionId) &&
         !!meta.agentSessionId && canResumeSession(meta);
       if (retained) this.retainedResumableCount += 1;
@@ -2823,9 +2879,12 @@ export class SessionManager {
     };
   }
 
-  reportCapacity(force = false): void {
+  reportCapacity(force = false, preloaded?: readonly SessionMeta[]): void {
     if (!runnerSupportsProtocol(this.controlPlaneProtocolVersion(), "machineRunnerCapacity")) return;
-    if (force) this.capacityInventoryInitialized = false;
+    if (force) {
+      this.capacityInventoryInitialized = false;
+      if (preloaded) this.ensureCapacityInventory(preloaded);
+    }
     const status = this.capacityState();
     const serialized = JSON.stringify(status);
     if (!force && serialized === this.lastCapacityState) return;
@@ -3071,9 +3130,9 @@ export class SessionManager {
   /** Every recorded review outcome, re-sent at registration; the control plane keeps the first.
    * That includes reviews that ended before their session was persisted, and reviews an earlier
    * process accepted and lost (recorded as failed at startup). */
-  reviewSessionUpdates(): ReviewSessionUpdate[] {
+  reviewSessionUpdates(preloaded?: readonly SessionMeta[]): ReviewSessionUpdate[] {
     return [
-      ...this.store.listSessions().flatMap((meta) => meta.review?.update ? [meta.review.update] : []),
+      ...(preloaded ?? this.store.listSessions()).flatMap((meta) => meta.review?.update ? [meta.review.update] : []),
       ...(this.reviewSessions?.outcomes() ?? []),
     ];
   }
@@ -3149,8 +3208,8 @@ export class SessionManager {
   }
 
   /** At startup no review session's provider survives: an unsettled review has failed for good. */
-  private reconcileReviewSessions(): void {
-    for (const meta of this.store.listSessions()) {
+  private reconcileReviewSessions(preloaded?: readonly SessionMeta[]): void {
+    for (const meta of preloaded ?? this.store.listSessions()) {
       if (!meta.review || this.store.isDeleted(meta.sessionId)) continue;
       if (!meta.review.update) {
         this.settleReviewSession(meta.sessionId, { state: "failed", reason: "the review session ended when its runner restarted" });
@@ -3463,10 +3522,7 @@ export class SessionManager {
    * read-only derivation keeps using the session's own set, because it is a list of mounts.
    */
   managedWorktreeGuardProtections(meta: SessionMeta): ManagedWorktreeProtection[] {
-    return this.guardProtectionsFor(meta, () => this.uniqueGuardProtections(
-      this.store.listSessions().flatMap((other) =>
-        other.sessionId === meta.sessionId ? [] : this.managedWorktreeProtections(other)),
-    ));
+    return this.guardProtectionsFor(meta, () => this.runnerWideIndexedProtections(meta.sessionId));
   }
 
   private guardProtectionsFor(
@@ -6898,13 +6954,17 @@ export class SessionManager {
     }
   }
 
-  async reconcileWorktreePullRequests(options: { replayDeferredRetirements?: boolean } = {}): Promise<void> {
+  async reconcileWorktreePullRequests(
+    options: { replayDeferredRetirements?: boolean; sessions?: readonly SessionMeta[] } = {},
+  ): Promise<void> {
     if (this.worktreePullRequestReconciling || this.shuttingDown) return;
     this.worktreePullRequestReconciling = true;
     try {
-      const candidates = this.store.listSessions();
+      const candidates = (options.sessions ?? this.store.listSessions()).filter((candidate) =>
+        candidate.worktreePath != null || (candidate.worktrees?.length ?? 0) > 0,
+      );
       const unlinked = candidates.flatMap((candidate) => {
-        const meta = this.store.readMeta(candidate.sessionId);
+        const meta = options.sessions ? candidate : this.store.readMeta(candidate.sessionId);
         if (!meta || !this.sessionCanOpen(candidate.sessionId)) return [];
         return this.attributedWorktrees(meta)
           // An attached worktree (one a person or an agent attached, or a switch reused) is linked too,
@@ -7419,7 +7479,7 @@ export class SessionManager {
     const processes: Promise<boolean>[] = [];
     try {
       if (this.shuttingDown) return "unknown";
-      const observation = await controller.revalidate(meta, { onProcess: (proof) => processes.push(proof) });
+      const observation = await controller.revalidate(meta, { onProcess: (proof) => processes.push(proof) }, { fresh: true });
       observed?.(observation);
       return observation.status;
     } finally {
@@ -7603,7 +7663,7 @@ export class SessionManager {
   }
 
   /** Re-scan durable Claude work after each successful control-plane registration/reconnect. */
-  recoverAllOrphanedWork(): void {
+  recoverAllOrphanedWork(preloaded?: readonly SessionMeta[]): void {
     if (this.shuttingDown) return;
     const now = Date.now();
     const remaining = ORPHAN_RECOVERY_SCAN_DEBOUNCE_MS - (now - this.lastOrphanRecoveryScanAt);
@@ -7618,7 +7678,7 @@ export class SessionManager {
       return;
     }
     this.lastOrphanRecoveryScanAt = now;
-    for (const stored of this.store.listSessions()) {
+    for (const stored of preloaded ?? this.store.listSessions()) {
       this.upgradeLegacyBackgroundDeliveryEvidence(stored);
       if (stored.status === "stopped") continue;
       // A Location move interrupted before its relaunch continues once the runner is back (#4138).
@@ -7664,7 +7724,7 @@ export class SessionManager {
   }
 
   republishSessionIds(): string[] {
-    return this.store.listSessions().map((meta) => meta.sessionId);
+    return this.store.listSessions().map((s) => s.sessionId);
   }
 
   republishSessionSnapshot(id: string) {
@@ -8052,14 +8112,16 @@ export class SessionManager {
   reconcileStore(): void {
     const pendingWorktreeCleanup = this.cleanupJournal.list();
     const currentCheckpointOwnershipKeys = new Set<string>();
-    void this.reconcileProviderStateStorage();
+    const storedSessions = this.store.listSessions();
+    void this.reconcileProviderStateStorage(storedSessions);
     // Fences a crashed or unproven runner process left (#4256), before any relaunch can inherit one.
     try {
-      if (this.proveEarlierRunnerRetirements()) this.scheduleEarlierRunnerRetirementProof();
+      if (this.proveEarlierRunnerRetirements(false, storedSessions)) this.scheduleEarlierRunnerRetirementProof();
     } catch (error) {
       this.log(`earlier runner retirement proof failed: ${errText(error)}`);
     }
-    for (const m of this.store.listSessions()) {
+    const reconciledSessions: SessionMeta[] = [];
+    for (const m of storedSessions) {
       if (this.store.isDeleted(m.sessionId)) {
         void this.delete(m.sessionId).catch((error) => {
           this.log(`startup deletion reconciliation failed for ${m.sessionId}: ${errText(error)}`);
@@ -8333,8 +8395,12 @@ export class SessionManager {
           this.log(`failed worktree recovery reconciliation failed for ${boundedSessionIdForLog(m.sessionId)}: ${errText(error)}`);
         });
       }
-      this.scheduleHistoricalClaudeJobReconciliation(this.store.readMeta(m.sessionId) ?? reconciled, "startup");
+      const finalMeta = this.store.readMetaIfCached?.(m.sessionId) ?? reconciled;
+      reconciledSessions.push(finalMeta);
+      this.scheduleHistoricalClaudeJobReconciliation(finalMeta, "startup");
     }
+    this.seedWorktreeProtectionsIndex(reconciledSessions);
+    this.ensureCapacityInventory(reconciledSessions);
     // Register every known-session namespace synchronization before replaying cleanup records.
     // Otherwise a reaper invoked at the top of this method could capture an empty promise slot,
     // then race a synchronization scheduled later in the same startup pass.
@@ -8350,13 +8416,13 @@ export class SessionManager {
     } catch (error) {
       this.log(`checkpoint ref ownership reconciliation failed: ${errText(error)}`);
     }
-    this.reconcileReviewSessions();
+    this.reconcileReviewSessions(reconciledSessions);
     this.store.reapDeletedMarkers();
     // Startup already scheduled every pending record above, including records without a session
     // row and force cleanups. Only later periodic passes should sweep them again. Keep this at
     // the scheduling boundary: awaiting rollback/deletion callers must run their own reaper.
-    void this.reconcileWorktreePullRequests({ replayDeferredRetirements: false });
-    this.resumeProviderAuthDismissals();
+    void this.reconcileWorktreePullRequests({ replayDeferredRetirements: false, sessions: reconciledSessions });
+    this.resumeProviderAuthDismissals(reconciledSessions);
     // Keep archive/index work out of synchronous startup and provider command paths. One bounded
     // pass shortly after startup plus the periodic timer gradually drains legacy oversized logs.
     if (!this.historyMaintenanceKickoff) {
@@ -8533,11 +8599,11 @@ export class SessionManager {
     }
   }
 
-  private async reconcileProviderStateStorage(): Promise<void> {
+  private async reconcileProviderStateStorage(preloaded?: readonly SessionMeta[]): Promise<void> {
     if (this.providerStateReconciling) return;
     this.providerStateReconciling = true;
     try {
-      const stored = this.store.listSessions();
+      const stored = preloaded ? [...preloaded] : this.store.listSessions();
       const protectedSessionIds = new Set([
         ...stored.map((session) => session.sessionId),
         ...this.forkingTargets,
@@ -9632,7 +9698,10 @@ export class SessionManager {
             // against this, as a switch's and a request's do. A failed read means keep.
             if (worktreeOwnedByLaunch && worktree) {
               try {
-                launchSetupEnded = { path: worktree.path, snapshot: await captureRollbackSnapshot(worktree.path, worktreeOptions) ?? undefined };
+                const snapshot = setup === "none" && worktree.created === true
+                  ? await captureCleanCheckoutRollbackSnapshot(worktree.path, worktreeOptions)
+                  : await captureRollbackSnapshot(worktree.path, worktreeOptions);
+                launchSetupEnded = { path: worktree.path, snapshot: snapshot ?? undefined };
               } catch (error) {
                 launchSetupEnded = { path: worktree.path };
                 this.log(`launch worktree for ${boundedSessionIdForLog(spec.sessionId)} has no snapshot after setup: ${errText(error)}`);
@@ -15000,9 +15069,9 @@ export class SessionManager {
   /** Publish exactly one authoritative queue projection for every stored, non-deleted session
    * after registration. Empty frames clear stale control-plane overlays; non-empty active queues
    * preserve in-memory work across a transport-only reconnect. */
-  reportQueues(): void {
+  reportQueues(preloaded?: readonly SessionMeta[]): void {
     const reported = new Set<string>();
-    for (const stored of this.store.listSessions()) {
+    for (const stored of preloaded ?? this.store.listSessions()) {
       const sessionId = stored.sessionId;
       if (reported.has(sessionId) || this.store.isDeleted(sessionId)) continue;
       reported.add(sessionId);
@@ -16716,7 +16785,7 @@ export class SessionManager {
       }
       inspected = controller.inspect
         ? await controller.inspect(probe, preparationHome)
-        : { observation: await controller.revalidate(probe, preparationHome), emailSupported: false, email: null };
+        : { observation: await controller.revalidate(probe, preparationHome, { fresh: true }), emailSupported: false, email: null };
     } finally {
       await preparationHome.settle();
     }
@@ -16852,7 +16921,7 @@ export class SessionManager {
           observation = await controller.revalidate(probe, { onProcess: (proof) => {
             probeProcesses.push(proof);
             preparationHome.onProcess(proof);
-          } });
+          } }, { fresh: true });
         } finally {
           await this.settleProviderProcessReference(probeHome, probeProcesses);
         }
@@ -23400,7 +23469,7 @@ export class SessionManager {
    * still retiring, the fence passes to it instead. A fence without a runner list, or with any
    * earlier runner unproven, stays. Returns whether any fence with a list remains unproven.
    */
-  proveEarlierRunnerRetirements(live = false): boolean {
+  proveEarlierRunnerRetirements(live = false, preloaded?: readonly SessionMeta[]): boolean {
     if (this.shuttingDown) return false;
     const proofs = new Map<string, boolean>();
     const abandoned = (runner: RetiringProviderRunner) => {
@@ -23413,7 +23482,7 @@ export class SessionManager {
       return proven;
     };
     let unproven = false;
-    for (const meta of this.store.listSessions()) {
+    for (const meta of preloaded ?? this.store.listSessions()) {
       const generation = meta.retiringProviderGeneration;
       const runners = meta.retiringProviderRunners;
       if (generation === undefined || !runners?.length || this.store.isDeleted(meta.sessionId)) continue;
@@ -26479,7 +26548,12 @@ export class SessionManager {
     const scope = controller?.describe(meta);
     if (!controller || !scope) return true;
     this.store.patchMeta(meta.sessionId, { providerCredentialScopeId: scope.id });
-    const observation = await controller.revalidate(meta, observer);
+    const observation = await controller.revalidate(meta, observer, {
+      // Only unpinned brand-new launches may reuse the short-TTL positive cache; pinned sessions
+      // with a recorded account identity, approved launches, and blocked sessions always run a
+      // live CLI check.
+      fresh: Boolean(approvedAuthentication || meta.providerAuthBlock || meta.providerCredentialIdentityId),
+    });
     if (!this.launchIsCurrent(meta.sessionId, launchGeneration)) return false;
     const current = this.store.readMeta(meta.sessionId);
     if (!current) return false;
@@ -27079,6 +27153,7 @@ export class SessionManager {
     identityMismatchReason?: string,
     silently = false,
   ): void {
+    this.providerAuthRecovery?.invalidateScope?.(scope.id);
     const prior = meta.providerAuthBlock?.credentialScopeId === scope.id ? meta.providerAuthBlock : undefined;
     const block: NonNullable<SessionMeta["providerAuthBlock"]> = {
       version: 1,
@@ -27167,7 +27242,7 @@ export class SessionManager {
               if (!isCurrent() || this.providerAuthRecovery!.describe(owner)?.id !== scopeId) {
                 return { status: "unknown" };
               }
-              return await this.providerAuthRecovery!.revalidate(owner, preparationHome);
+              return await this.providerAuthRecovery!.revalidate(owner, preparationHome, { fresh: true });
             } finally {
               await preparationHome.settle();
             }
@@ -27273,8 +27348,8 @@ export class SessionManager {
    * (#2940). Startup rebuilt the card from durable block metadata; the persisted intent dismisses
    * that card (matched by request id, or by recovery id when the rebuild changed it) instead of
    * leaving it for a caller whose single response was already sent. */
-  private resumeProviderAuthDismissals(): void {
-    for (const meta of this.store.listSessions()) {
+  private resumeProviderAuthDismissals(preloaded?: readonly SessionMeta[]): void {
+    for (const meta of preloaded ?? this.store.listSessions()) {
       const intent = meta.pendingProviderAuthDismissal;
       if (!intent) continue;
       const card = pendingRequests(meta.pendingApproval).find((request) => request.kind === "authentication" &&
@@ -27448,7 +27523,7 @@ export class SessionManager {
             return;
           }
         }
-        observation = await controller.revalidate(meta, preparationHome);
+        observation = await controller.revalidate(meta, preparationHome, { fresh: true });
       } finally {
         await preparationHome.settle();
       }
@@ -27589,7 +27664,7 @@ export class SessionManager {
       }
       preparedScopeId = scope.id;
       this.providerAuthOperations.add(scope.id);
-      const observation = await controller.revalidate(meta, home);
+      const observation = await controller.revalidate(meta, home, { fresh: true });
       if (!current()) return;
       if (observation.status !== "authenticated") {
         this.emitProviderAuthenticationCard(stored, block, "The selected installation could not prove authentication. No baseline was changed.");

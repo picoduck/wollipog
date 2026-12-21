@@ -235,7 +235,10 @@ export class CloudTargetRegistry {
 
   async initialize(): Promise<void> {
     this.prepared.clear();
-    for (const config of this.targets) {
+    await Promise.all(this.targets.map((config) => this.initializeOne(config)));
+  }
+
+  private async initializeOne(config: RunnerCloudTarget): Promise<void> {
       const id = cloudTargetId(this.runnerId, config.id);
       const environment = {
         id: config.id,
@@ -259,14 +262,14 @@ export class CloudTargetRegistry {
       const adapter = await this.deps.resolveAdapter(config.adapterCommand);
       if (!adapter) {
         this.prepared.set(id, { config, definition: { ...base, unavailableReason: `cloud adapter '${config.adapterCommand}' is not installed` } });
-        continue;
+        return;
       }
       let adapterEnv: Record<string, string>;
       try {
         adapterEnv = safeAdapterEnvironment(config);
       } catch (error) {
         this.prepared.set(id, { config, adapter, definition: { ...base, unavailableReason: unavailableReason((error as Error).message) } });
-        continue;
+        return;
       }
       const inspected = await this.deps.runAdapter(adapter.launch.command, [
         ...adapter.launch.args, ...(config.adapterArgs ?? []), "inspect",
@@ -293,7 +296,6 @@ export class CloudTargetRegistry {
               ...(installations.size ? { harnessInstallations: [...installations.values()].map((item) => item.info) } : {}) }
           : { ...base, unavailableReason: unavailableReason(inspected.stderr || "cloud adapter readiness response did not match the target") },
       });
-    }
   }
 
   /** Adapter v2 is opt-in. A v1 adapter remains launchable, but cannot claim exact installation
