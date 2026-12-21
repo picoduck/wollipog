@@ -488,7 +488,7 @@ test("an update is offered only when Google's release is newer than the managed 
     { installAntigravity: async (_runner, offer) => { assert.equal(offer, offerId); installs += 1; return {}; } });
   try {
     const opened = await openSetup(newer.body);
-    assert.match(opened.textContent ?? "", /Managed v1\.5\.14 → v1\.6\.0/u);
+    assert.match(opened.textContent ?? "", /Managed v1\.5\.14 to v1\.6\.0/u);
     await act(async () => buttonNamed(opened, "Update to v1.6.0")!.click());
     assert.equal(installs, 0);
     await act(async () => buttonNamed(document.body, "Update Antigravity")!.click());

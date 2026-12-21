@@ -176,7 +176,7 @@ export function AntigravitySetupDialog({ runner, presentation, machineName, retu
       )}
       {install?.updateTo && !failedUpdate && (
         <Notice tone="info" title="Update Available" role="status" actions={installButton(`Update to v${install.updateTo}`)}>
-          <span>Managed v{install.activeVersion} → v{install.updateTo}</span>
+          <span>Managed v{install.activeVersion} to v{install.updateTo}</span>
           <InfoPopover tool="Antigravity Updates" size="sm" inline hoverText={installBlocked ?? "Finish live sessions first. The previous version is kept for recovery."}>
             <p>{installBlocked ?? "Finish live sessions first. The previous version is kept for recovery."}</p>
           </InfoPopover>
