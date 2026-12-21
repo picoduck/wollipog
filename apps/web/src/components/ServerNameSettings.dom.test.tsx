@@ -119,6 +119,45 @@ test("an invalid name shows why under the field and is never sent; Escape restor
   } finally { await unmount(); }
 });
 
+test("a field of spaces is an error, not a way to clear the name", async () => {
+  const saves: Array<string | null> = [];
+  const { container, unmount } = await mount(
+    async () => ({ serverName: "Studio", canConfigure: true }),
+    async ({ serverName }) => { saves.push(serverName); return { serverName, canConfigure: true }; },
+  );
+  try {
+    await type(container, "   ");
+    await press(container, "Enter");
+    assert.deepEqual(saves, [], "nothing is sent");
+    assert.equal(description(container), "Enter a name, or clear the field to use the default.");
+    await act(async () => { field(container).blur(); });
+    await settle();
+    assert.deepEqual(saves, [], "leaving the field doesn't send it either");
+  } finally { await unmount(); }
+});
+
+test("the field holds still while a save is pending, so the answer can't replace a newer edit", async () => {
+  let release: (view: ServerNameView) => void = () => undefined;
+  const saves: Array<string | null> = [];
+  const { container, unmount } = await mount(
+    async () => ({ serverName: null, canConfigure: true }),
+    ({ serverName }) => { saves.push(serverName); return new Promise<ServerNameView>((resolve) => { release = resolve; }); },
+  );
+  try {
+    await type(container, "Studio");
+    await press(container, "Enter");
+    assert.deepEqual(saves, ["Studio"]);
+    assert.equal(field(container).readOnly, true, "read-only while the save is in flight");
+    await press(container, "Enter");
+    assert.equal(saves.length, 1, "no second save while the first is pending");
+    await act(async () => release({ serverName: "Studio", canConfigure: true }));
+    await settle();
+    assert.equal(field(container).readOnly, false);
+    assert.equal(field(container).value, "Studio");
+    assert.ok(container.querySelector(".setting-row-saved"));
+  } finally { await unmount(); }
+});
+
 test("the server's refusal of a name is shown under the field; other failures offer Retry", async () => {
   let fail: ApiError = new ApiError("Remove line breaks, tabs and other control characters.", 400);
   const { container, unmount } = await mount(

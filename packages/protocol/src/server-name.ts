@@ -23,18 +23,22 @@ export interface UpdateServerNameRequest {
 
 // C0/C1 controls (line breaks and tabs included) and the bidirectional embedding, override and
 // isolate marks, which could make the label read differently from what was typed.
-const FORBIDDEN = /[\p{Cc}‪-‮⁦-⁩]/u;
+const FORBIDDEN = /[\p{Cc}\u202A-\u202E\u2066-\u2069]/u;
 
 /** The name as it is stored: trimmed and NFC-normalized. */
 export function normalizeServerName(name: string): string {
   return name.normalize("NFC").trim();
 }
 
-/** Why a typed name can't be saved, in one sentence, or `null` when it can. Checks the normalized name. */
+/**
+ * Why a typed name can't be saved, in one sentence, or `null` when it can. Controls are checked in
+ * the name as typed, so trimming can't hide a leading tab or a trailing line break; the length and
+ * emptiness checks apply to the name as it would be stored.
+ */
 export function serverNameError(name: string): string | null {
+  if (FORBIDDEN.test(name)) return "Remove line breaks, tabs and other control characters.";
   const normalized = normalizeServerName(name);
   if (!normalized) return "Enter a name, or clear the field to use the default.";
   if ([...normalized].length > SERVER_NAME_MAX_LENGTH) return `Use ${SERVER_NAME_MAX_LENGTH} characters or fewer.`;
-  if (FORBIDDEN.test(normalized)) return "Remove line breaks, tabs and other control characters.";
   return null;
 }

@@ -91,6 +91,12 @@ readable by anyone who can reach the address. Installed apps pick up a rename wh
 next checks the manifest; reinstalling applies it at once. The Vite dev server serves the static
 file, so the name shows only when the control plane serves the web app.
 
+The desktop build strips the manifest file and its link (§23.6), but the desktop app's control
+plane serves that build to phones over HTTP. For those clients the control plane adds the manifest
+link to the app shell it serves and falls back to a built-in copy of the manifest, so a phone can
+install from a desktop installation too. The Tauri webview loads its own bundled files and sees
+neither.
+
 ## Sequel
 
 Signed webhook and provider-neutral chat-ops automation triggers are now shipped; see

@@ -71,11 +71,12 @@ function ServerNameEditor() {
 
   const save = async () => {
     if (!view?.canConfigure || saving) return;
-    const typed = normalizeServerName(draft);
-    const serverName = typed === "" ? null : typed;
-    if (serverName === view.serverName) { setDraft(serverName ?? ""); setFieldError(null); return; }
-    const invalid = serverName === null ? null : serverNameError(serverName);
+    // Only an empty field clears the name. Anything typed is checked as typed, so a field of spaces
+    // is an error to fix rather than a way to clear it.
+    const invalid = draft === "" ? null : serverNameError(draft);
     if (invalid) { setFieldError(invalid); return; }
+    const serverName = draft === "" ? null : normalizeServerName(draft);
+    if (serverName === view.serverName) { setDraft(serverName ?? ""); setFieldError(null); return; }
     const started = ++generation.current;
     setSaving(true); setSaved(false); setFailure(null); setFieldError(null);
     try {
@@ -140,7 +141,8 @@ function ServerNameEditor() {
           <span className="field">
             <input
               className={readOnly ? "is-read-only" : undefined}
-              readOnly={readOnly}
+              // Held while a save is pending, so its answer can't replace a newer edit.
+              readOnly={readOnly || saving}
               disabled={view === null}
               autoComplete="off"
               spellCheck={false}
