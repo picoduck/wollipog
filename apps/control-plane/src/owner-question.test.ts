@@ -245,6 +245,10 @@ test("child questions preserve delegated ownership, choices, dismissal and legac
     const legacy = await h.svc.createWorkflowDecisionWithVideo("child", { requestId: "legacy", resourceKey: "legacy", resourceSnapshot: legacySnapshot });
     assert.ok(legacy.ok && legacy.data, legacy.error ?? "created");
     assert.equal(presentOwnerQuestionRequest(pendingRequests(h.db.getSession("child")!.pendingApproval)[0]!).kind, "workflow_decision");
+    // Its buttons are Approve and Do Not Proceed, never the action's label (#5377).
+    const legacyCard = pendingRequests(h.db.getSession("child")!.pendingApproval).find((card) => card.occurrenceId === legacy.data!.occurrenceId)!;
+    assert.deepEqual(legacyCard.options.map((option) => [option.optionId, option.name, option.kind]),
+      [["a", "Approve", "allow_once"], ["__workflow_deny__", "Do Not Proceed", "reject_once"]]);
     assert.equal(h.svc.resolveWorkflowDecision("root", "child", legacy.data.occurrenceId, { outcome: "approve", childMessage: "Use anything." },
       "orchestrator", { kind: "agent", id: "root" }, () => true).status, 400, "legacy approval still requires its offered option");
     const approved = h.svc.resolveWorkflowDecision("root", "child", legacy.data.occurrenceId, { outcome: "approve", selectedOptionId: "a" },

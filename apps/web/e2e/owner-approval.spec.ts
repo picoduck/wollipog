@@ -28,6 +28,10 @@ for (const set of ["owner-approval", "child-approval"] as const) {
       await expect(approve).toBeVisible();
       await expect(decline).toBeVisible();
       await expect(card.getByRole("button", { name: /heartbeat/u })).toHaveCount(0);
+      // Focusing Approve still says what it authorizes: its description is the action.
+      await expect(approve).toHaveAccessibleName("Approve");
+      await expect(approve).toHaveAccessibleDescription(`${ACTION} ${DETAILS}`);
+      await expect(decline).not.toHaveAccessibleDescription(/heartbeat/u);
       await expect(card.getByRole("button", { name: "More Choices" })).toHaveCount(0);
 
       const action = card.getByLabel("Action to Approve");
@@ -90,6 +94,7 @@ for (const viewport of [{ width: 1280, height: 800 }, { width: 390, height: 844 
       await expect(card.getByRole("button", { name: /heartbeat/u })).toHaveCount(0);
       await expect(card.getByRole("button", { name: "Do Not Proceed", exact: true })).toBeVisible();
       await expectNoHorizontalOverflow(card, "The approval card");
+      await expect(card.getByRole("button", { name: "Approve", exact: true })).toHaveAccessibleDescription(`${ACTION} ${DETAILS}`);
       await card.getByRole("button", { name: "Approve", exact: true }).click();
       await expect.poll(() => bodies).toEqual([expect.objectContaining({ requestId: "workflow_rollout", optionId: "rollout" })]);
     });

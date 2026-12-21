@@ -10,7 +10,7 @@ import React, {
   type Ref,
 } from "react";
 import type { GovernancePolicy, PendingApproval, PermissionOption, SessionView } from "@wollipog/protocol";
-import { CAMPAIGN_HANDOFF_TITLE, isCampaignHandoffQuestion, isChildQuestionSnapshot, isOwnerQuestionSnapshot, ownerResourceKeepReason, ownerResourceLabel, ownerResourceNoun } from "@wollipog/protocol";
+import { CAMPAIGN_HANDOFF_TITLE, isCampaignHandoffQuestion, isChildQuestionSnapshot, isOwnerQuestionSnapshot, oneActionApprovalOption, ownerResourceKeepReason, ownerResourceLabel, ownerResourceNoun } from "@wollipog/protocol";
 import { useDecisionResponse } from "../useDecisionResponse.js";
 import { useApi } from "../../api-context.js";
 import type { ApiClient } from "../../api.js";
@@ -196,8 +196,15 @@ export function RequestCard({
       : option.optionId === "approve" && evidence && !evidence.complete ? evidenceReasonId
         : null;
   const unavailable = (option: PermissionOption) => reason !== null || optionReason(option) !== null;
+  // A one-action approval's Approve (#5377) is described by the action it approves, which the body
+  // shows (unless the card is held for classification), so focusing it says what it authorizes.
+  const approvalAction = classificationHeld ? null : oneActionApprovalOption(workflowDecision?.resourceSnapshot);
+  const approvalActionId = `${idPrefix}-approval-action`;
   const describedBy = (option: PermissionOption) =>
-    [reason !== null ? reasonId : null, optionReason(option)].filter(Boolean).join(" ") || undefined;
+    [reason !== null ? reasonId : null, optionReason(option),
+      approvalAction && option.kind === "allow_once" && option.optionId === approvalAction.optionId
+        ? `${approvalActionId}${approvalAction.description ? ` ${approvalActionId}-details` : ""}` : null,
+    ].filter(Boolean).join(" ") || undefined;
 
   const sendResponse = async (actionId: string, send: () => Promise<SessionView>) => {
     // Synchronous, so a second press or a held A key cannot slip in before the busy state renders.
@@ -460,7 +467,7 @@ export function RequestCard({
     workflowDecision && !evidence && !locationSwitch ? <WorkflowDecisionSummary key="decision" occurrenceId={workflowDecision.occurrenceId} snapshot={workflowDecision.resourceSnapshot} authority={workflowDecision.authority}
       publicationRoute={workflowDecision.authorityEvaluation?.publicationRoute}
       authorityReason={workflowDecision.authorityEvaluation?.reason} scopeDecisionDetails={request.scopeDecisionDetails}
-      nonBlocking={request.async === true}
+      nonBlocking={request.async === true} actionId={approvalActionId}
       {...(request.scopeMaxIssuesIncrease ? { scopeMaxIssuesIncrease: request.scopeMaxIssuesIncrease } : {})}
       {...(workflowDecision.closingReferenceCheck ? { closingReferenceCheck: workflowDecision.closingReferenceCheck } : {})} /> : null,
     workflowDecision?.ownerRule ? <OwnerRuleSummary key="owner-rule" rule={workflowDecision.ownerRule} /> : null,
