@@ -72,6 +72,10 @@ function ServerNameEditor() {
     return () => window.clearTimeout(timer);
   }, [saved]);
 
+  // A failed save's Retry speaks for the text it sent. Once the admin edits, restores or re-keeps the
+  // name, that text is no longer what they want, so Retry goes with it.
+  const dropSaveFailure = () => setFailure((current) => (current?.action === "save" ? null : current));
+
   const save = async (text = draft) => {
     if (!view?.canConfigure || saving) return;
     // Only an empty field clears the name. Anything typed is checked as typed, so a field of spaces
@@ -79,7 +83,7 @@ function ServerNameEditor() {
     const invalid = text === "" ? null : serverNameError(text);
     if (invalid) { setFieldError(invalid); return; }
     const serverName = text === "" ? null : normalizeServerName(text);
-    if (serverName === view.serverName) { setDraft(serverName ?? ""); setFieldError(null); return; }
+    if (serverName === view.serverName) { setDraft(serverName ?? ""); setFieldError(null); dropSaveFailure(); return; }
     const started = ++generation.current;
     setSaving(true); setSaved(false); setFailure(null); setFieldError(null);
     try {
@@ -159,8 +163,10 @@ function ServerNameEditor() {
               aria-describedby={fieldError ? errorId : descriptionId}
               aria-invalid={fieldError ? true : undefined}
               // An edit makes the last save's check stale; it stops speaking for what the field holds.
-              onChange={(event) => { setDraft(event.currentTarget.value); setFieldError(null); setSaved(false); }}
-              onBlur={() => void save()}
+              onChange={(event) => { setDraft(event.currentTarget.value); setFieldError(null); setSaved(false); dropSaveFailure(); }}
+              // A reason under the field stands until the field changes: leaving it, or pressing Enter,
+              // never saves past it (a refused paste leaves the field as it was, perhaps empty).
+              onBlur={() => { if (fieldError === null) void save(); }}
               // A single-line field drops pasted line breaks before anything reads its value, so the
               // clipboard text is checked here: a pasted name is refused, not silently joined.
               onPaste={(event) => {
@@ -170,9 +176,9 @@ function ServerNameEditor() {
                 setSaved(false);
               }}
               onKeyDown={(event) => {
-                if (event.key === "Enter") { event.preventDefault(); void save(); }
+                if (event.key === "Enter") { event.preventDefault(); if (fieldError === null) void save(); }
                 // Not while saving: the pending request still speaks for the text it sent.
-                if (event.key === "Escape" && view && !saving) { setDraft(view.serverName ?? ""); setFieldError(null); }
+                if (event.key === "Escape" && view && !saving) { setDraft(view.serverName ?? ""); setFieldError(null); dropSaveFailure(); }
               }}
             />
           </span>

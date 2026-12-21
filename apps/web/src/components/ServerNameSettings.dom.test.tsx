@@ -31,6 +31,7 @@ async function type(container: HTMLElement, value: string) {
     input.dispatchEvent(new dom.KeyboardEvent("keyup", { bubbles: true }) as unknown as Event);
   });
 }
+const retryButton = (container: HTMLElement) => [...container.querySelectorAll("button")].find((button) => button.textContent === "Retry");
 async function settle() {
   for (let i = 0; i < 5; i += 1) await act(async () => { await new Promise((resolve) => dom.setTimeout(resolve, 0)); });
 }
@@ -155,6 +156,19 @@ test("pasting a name with a line break is refused with the reason, not silently 
     assert.equal(field(container).value, "Studio");
     assert.deepEqual(saves, []);
     assert.equal(await paste("Garage"), false, "an ordinary name pastes as usual");
+
+    // Replacing the name: the field is emptied, the paste is refused, then focus leaves.
+    await type(container, "");
+    assert.equal(await paste("Build\nServer"), true);
+    assert.equal(field(container).value, "");
+    await act(async () => { field(container).blur(); });
+    await settle();
+    await press(container, "Enter");
+    assert.deepEqual(saves, [], "neither leaving the field nor Enter clears the name past the refusal");
+    assert.equal(description(container), "Remove line breaks, tabs and other control characters.", "the reason stays");
+    await type(container, "Garage");
+    await press(container, "Enter");
+    assert.deepEqual(saves, ["Garage"], "an edit answers the reason, and the field saves again");
   } finally { await unmount(); }
 });
 
@@ -178,9 +192,7 @@ test("Escape during a pending save keeps the text, and Retry after a failure sen
     await act(async () => outcomes[0]!(new ApiError("database is locked", 500)));
     await settle();
     assert.equal(field(container).value, "Garage");
-    await press(container, "Escape");
-    assert.equal(field(container).value, "Studio", "after the save ends, Escape restores the saved name");
-    const retry = [...container.querySelectorAll("button")].find((button) => button.textContent === "Retry")!;
+    const retry = retryButton(container)!;
     await act(async () => retry.click());
     await settle();
     assert.deepEqual(saves, ["Garage", "Garage"], "Retry sends the text that failed");
@@ -189,6 +201,51 @@ test("Escape during a pending save keeps the text, and Retry after a failure sen
     await settle();
     assert.ok(container.querySelector(".setting-row-saved"));
     assert.equal(container.querySelector("[role=alert]"), null);
+  } finally { await unmount(); }
+});
+
+test("a failed save's Retry goes once the admin keeps, edits or restores the name, so it can't undo them", async () => {
+  let fail = true;
+  const saves: Array<string | null> = [];
+  const { container, unmount } = await mount(
+    async () => ({ serverName: "Studio", canConfigure: true }),
+    async ({ serverName }) => {
+      saves.push(serverName);
+      if (fail) throw new ApiError("database is locked", 500);
+      return { serverName, canConfigure: true };
+    },
+  );
+  try {
+    // Clearing fails; the admin types the old name back and presses Enter to keep it.
+    await type(container, "");
+    await press(container, "Enter");
+    assert.deepEqual(saves, [null]);
+    assert.ok(retryButton(container), "the failed clear offers Retry");
+    await type(container, "Studio");
+    await press(container, "Enter");
+    assert.equal(retryButton(container), undefined, "keeping the saved name retires the failed clear");
+    fail = false;
+    assert.deepEqual(saves, [null], "and nothing is sent");
+
+    // Escape after a failure restores the saved name, and Retry goes with the discarded text.
+    fail = true;
+    await type(container, "Garage");
+    await press(container, "Enter");
+    assert.ok(retryButton(container));
+    await press(container, "Escape");
+    assert.equal(field(container).value, "Studio");
+    assert.equal(retryButton(container), undefined);
+
+    // Editing after a failure retires it too; the edit is what saves next.
+    await type(container, "Garage");
+    await press(container, "Enter");
+    assert.ok(retryButton(container));
+    await type(container, "Attic");
+    assert.equal(retryButton(container), undefined);
+    fail = false;
+    await press(container, "Enter");
+    assert.deepEqual(saves, [null, "Garage", "Garage", "Attic"]);
+    assert.equal(field(container).value, "Attic");
   } finally { await unmount(); }
 });
 
@@ -225,6 +282,9 @@ test("the server's refusal of a name is shown under the field; other failures of
     await press(container, "Enter");
     assert.equal(description(container), "Remove line breaks, tabs and other control characters.");
     fail = new ApiError("database is locked", 500);
+    await press(container, "Enter");
+    assert.equal(container.querySelector("[role=alert]"), null, "the refused name isn't resent until the field changes");
+    await type(container, "Studio 2");
     await press(container, "Enter");
     const alert = container.querySelector("[role=alert]");
     assert.match(alert?.textContent ?? "", /The Server Name wasn't saved/);
