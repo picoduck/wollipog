@@ -12,9 +12,10 @@
  *   detecting that prompt terminates the child immediately and reports `unauthenticated` without
  *   logging any URL or raw output. */
 
-import type {
-  SubscriptionUsageBucket,
-  SubscriptionUsageCredits,
+import {
+  antigravityCliVersionSupportsDirectUsage,
+  type SubscriptionUsageBucket,
+  type SubscriptionUsageCredits,
 } from "@wollipog/protocol";
 import { killTree, spawnAgent, type AgentProcess, type SpawnIsolation } from "./spawn.js";
 import type { AntigravityCredentialContext } from "./antigravity-setup.js";
@@ -28,6 +29,9 @@ const MAX_RESET_AHEAD_MS = 2 * 365 * 24 * 60 * 60_000;
 
 export const ANTIGRAVITY_USAGE_PROBE_ARGS: readonly string[] = [
   "-p", "/usage", "--output-format", "stream-json",
+];
+export const ANTIGRAVITY_DIRECT_USAGE_PROBE_ARGS: readonly string[] = [
+  "usage", "--output-format", "stream-json",
 ];
 export const ANTIGRAVITY_CREDITS_PROBE_ARGS: readonly string[] = [
   "-p", "/credits", "--output-format", "stream-json",
@@ -51,13 +55,18 @@ export interface AntigravityUsageProbeDeps {
 
 export interface AntigravityUsageProbeOptions {
   command: string;
+  /** Verified CLI version for `command`; enables direct `agy usage` on >= 1.5.22. */
+  version?: string;
+  /** Safe to overlap `/usage` and `/credits` concurrently: set only after this immutable/pinned
+   * target has already been verified as authenticated and zero-turn. */
+  parallelCredits?: boolean;
   cwd: string;
   context: AntigravityCredentialContext;
   isolation?: SpawnIsolation;
   timeoutMs: number;
   now?: () => number;
-  /** Re-checked immediately before each CLI spawn (`/usage` and `/credits`) to detect in-place
-   * executable replacement before passing print-mode arguments to an unverified binary. */
+  /** Re-checked immediately before each CLI spawn (`/usage` and `/credits`) and after completion
+   * to detect in-place executable replacement before passing arguments to an unverified binary. */
   verifyExecutable?: () => boolean;
   deps?: AntigravityUsageProbeDeps;
 }
@@ -265,7 +274,11 @@ function probeAntigravityPrintCommand(
   expectedCommand: "usage" | "credits",
   args: readonly string[],
   options: AntigravityUsageProbeOptions,
+  signal?: AbortSignal,
 ): Promise<PrintCommandOutcome> {
+  if (signal?.aborted) {
+    return Promise.reject(new Error(`Google Antigravity /${expectedCommand} probe was cancelled`));
+  }
   const spawn = options.deps?.spawn ?? spawnAgent;
   const kill = options.deps?.kill ?? killTree;
   const child = spawn({
@@ -292,14 +305,27 @@ function probeAntigravityPrintCommand(
     let sawTerminalError = false;
     let errorMessage: string | undefined;
 
+    const onAbort = () => {
+      finish(() => reject(new Error(`Google Antigravity /${expectedCommand} probe was cancelled`)));
+    };
+
     const finish = (action: () => void) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
       kill(child);
       options.deps?.onFinish?.(child);
       action();
     };
+
+    if (signal) {
+      if (signal.aborted) {
+        onAbort();
+        return;
+      }
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
 
     const handleLine = (rawLine: string) => {
       const line = rawLine.trim();
@@ -428,7 +454,11 @@ function probeAntigravityPrintCommand(
   });
 }
 
-/** Probe Google Antigravity model quotas (and best-effort AI credit balance) through `agy`. */
+/** Probe Google Antigravity model quotas (and best-effort AI credit balance) through `agy`.
+ * When `parallelCredits` is true (verified immutable/pinned target), runs quota and credit reads
+ * concurrently and aborts `/credits` immediately on any terminal non-ok `/usage` outcome.
+ * Otherwise keeps `/usage` before `/credits` so unauthenticated, unsupported, or mutable PATH
+ * executables never spawn `/credits` on an unverified binary. */
 export async function probeAntigravitySubscriptionUsage(
   options: AntigravityUsageProbeOptions,
 ): Promise<AntigravityUsageProbeResult> {
@@ -439,57 +469,118 @@ export async function probeAntigravitySubscriptionUsage(
       detail: "The Google Antigravity executable changed; retry after setup re-checks it.",
     };
   }
-  const usageOutcome = await probeAntigravityPrintCommand("usage", ANTIGRAVITY_USAGE_PROBE_ARGS, options);
-  if (usageOutcome.kind === "unauthenticated") {
-    return { state: "unauthenticated", detail: "Google Antigravity is not signed in." };
+  const usageArgs = antigravityCliVersionSupportsDirectUsage(options.version)
+    ? ANTIGRAVITY_DIRECT_USAGE_PROBE_ARGS
+    : ANTIGRAVITY_USAGE_PROBE_ARGS;
+  const runParallel = options.parallelCredits === true;
+  const creditsAbort = runParallel ? new AbortController() : undefined;
+  const usagePromise = probeAntigravityPrintCommand("usage", usageArgs, options);
+  let creditsPromise: Promise<PrintCommandOutcome | null> | undefined;
+  if (runParallel) {
+    if (options.verifyExecutable && !options.verifyExecutable()) {
+      await usagePromise.catch(() => undefined);
+      return {
+        state: "target_changed",
+        detail: "The Google Antigravity executable changed; retry after setup re-checks it.",
+      };
+    }
+    creditsPromise = probeAntigravityPrintCommand(
+      "credits",
+      ANTIGRAVITY_CREDITS_PROBE_ARGS,
+      options,
+      creditsAbort!.signal,
+    ).catch(() => null);
   }
-  if (usageOutcome.kind === "not_applicable") {
-    return {
-      state: "not_applicable",
-      detail: "This Google Antigravity sign-in does not report personal subscription quotas.",
-    };
+
+  let usageOutcome: PrintCommandOutcome;
+  try {
+    usageOutcome = await usagePromise;
+  } catch (error) {
+    creditsAbort?.abort();
+    await creditsPromise;
+    throw error;
   }
-  if (usageOutcome.kind === "unsupported") {
+
+  if (usageOutcome.kind !== "ok") {
+    creditsAbort?.abort();
+    await creditsPromise;
+    if (usageOutcome.kind === "unauthenticated") {
+      return { state: "unauthenticated", detail: "Google Antigravity is not signed in." };
+    }
+    if (usageOutcome.kind === "not_applicable") {
+      return {
+        state: "not_applicable",
+        detail: "This Google Antigravity sign-in does not report personal subscription quotas.",
+      };
+    }
     return {
       state: "unsupported",
       detail: "This Google Antigravity version does not report subscription usage. Update Google Antigravity to view quotas.",
     };
   }
+
   const normalized = normalizeAntigravityUsageData(usageOutcome.data, now());
   if (!normalized) {
+    creditsAbort?.abort();
+    await creditsPromise;
     throw new Error("Google Antigravity returned no recognizable quota windows");
   }
   if (normalized.state === "not_applicable") {
+    creditsAbort?.abort();
+    await creditsPromise;
     return {
       state: "not_applicable",
       detail: "This Google Antigravity sign-in does not report personal subscription quotas.",
     };
   }
 
-  if (options.verifyExecutable && !options.verifyExecutable()) {
-    return {
-      state: "target_changed",
-      detail: "The Google Antigravity executable changed; retry after setup re-checks it.",
-    };
-  }
-
-  let credits: SubscriptionUsageCredits | undefined;
-  try {
-    const creditsOutcome = await probeAntigravityPrintCommand("credits", ANTIGRAVITY_CREDITS_PROBE_ARGS, options);
-    if (creditsOutcome.kind === "unauthenticated") {
-      return { state: "unauthenticated", detail: "Google Antigravity is not signed in." };
-    }
-    if (creditsOutcome.kind === "unsupported") {
+  let credits = normalizeAntigravityCreditsData(usageOutcome.data);
+  if (creditsPromise) {
+    const creditsOutcome = await creditsPromise;
+    if (options.verifyExecutable && !options.verifyExecutable()) {
       return {
-        state: "unsupported",
-        detail: "This Google Antigravity version does not report subscription usage. Update Google Antigravity to view quotas.",
+        state: "target_changed",
+        detail: "The Google Antigravity executable changed; retry after setup re-checks it.",
       };
     }
-    if (creditsOutcome.kind === "ok") {
-      credits = normalizeAntigravityCreditsData(creditsOutcome.data);
+    if (creditsOutcome) {
+      if (creditsOutcome.kind === "unauthenticated") {
+        return { state: "unauthenticated", detail: "Google Antigravity is not signed in." };
+      }
+      if (creditsOutcome.kind === "unsupported") {
+        return {
+          state: "unsupported",
+          detail: "This Google Antigravity version does not report subscription usage. Update Google Antigravity to view quotas.",
+        };
+      }
+      if (creditsOutcome.kind === "ok") {
+        credits = normalizeAntigravityCreditsData(creditsOutcome.data) ?? credits;
+      }
     }
-  } catch {
-    // AI credits are supplementary; a transient /credits error never hides model quotas.
+  } else if (!credits) {
+    if (options.verifyExecutable && !options.verifyExecutable()) {
+      return {
+        state: "target_changed",
+        detail: "The Google Antigravity executable changed; retry after setup re-checks it.",
+      };
+    }
+    try {
+      const creditsOutcome = await probeAntigravityPrintCommand("credits", ANTIGRAVITY_CREDITS_PROBE_ARGS, options);
+      if (creditsOutcome.kind === "unauthenticated") {
+        return { state: "unauthenticated", detail: "Google Antigravity is not signed in." };
+      }
+      if (creditsOutcome.kind === "unsupported") {
+        return {
+          state: "unsupported",
+          detail: "This Google Antigravity version does not report subscription usage. Update Google Antigravity to view quotas.",
+        };
+      }
+      if (creditsOutcome.kind === "ok") {
+        credits = normalizeAntigravityCreditsData(creditsOutcome.data);
+      }
+    } catch {
+      // AI credits are supplementary; a transient /credits error never hides model quotas.
+    }
   }
 
   return {

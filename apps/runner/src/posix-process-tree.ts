@@ -790,6 +790,7 @@ export class PosixProcessBoundary {
   private released = false;
   private rootClosed = false;
   private rootExited = false;
+  private rootExitWaiters: Array<() => void> = [];
   private terminating?: Promise<boolean>;
 
   constructor(
@@ -926,6 +927,26 @@ export class PosixProcessBoundary {
     return this.testRuntime?.sleep?.(milliseconds) ?? new Promise((resolve) => setTimeout(resolve, milliseconds));
   }
 
+  /** Wait up to `milliseconds`, waking immediately when Node observes the root process exit
+   * (so a short-lived process killed via SIGTERM does not stall for the full initial poll delay). */
+  private sleepOrRootExit(milliseconds: number): Promise<void> {
+    if (this.testRuntime?.sleep) return this.testRuntime.sleep(milliseconds);
+    if (this.rootExited) return Promise.resolve();
+    return new Promise((resolve) => {
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        const index = this.rootExitWaiters.indexOf(finish);
+        if (index >= 0) this.rootExitWaiters.splice(index, 1);
+        resolve();
+      };
+      const timer = setTimeout(finish, milliseconds);
+      this.rootExitWaiters.push(finish);
+    });
+  }
+
   private now(): number {
     return this.testRuntime?.now?.() ?? Date.now();
   }
@@ -972,6 +993,10 @@ export class PosixProcessBoundary {
   /** Node's waitpid-backed exit event permanently ends safe numeric-PGID fallback authority. */
   markRootExited(): void {
     this.rootExited = true;
+    if (this.rootExitWaiters.length > 0) {
+      const waiters = this.rootExitWaiters.splice(0);
+      for (const wake of waiters) wake();
+    }
   }
 
   /** A normally exited provider may intentionally leave background work alive until session
@@ -1120,7 +1145,18 @@ export class PosixProcessBoundary {
     try {
       // Do not make an ownership-critical stop decision from a possibly stale shared monitor read;
       // refreshFresh() reconciles any concurrent newer monitor snapshot onto the latest table.
-      table = (await this.refreshFresh()).table;
+      const fresh = await this.refreshFresh();
+      table = fresh.table;
+      // When Node has already observed the root's waitpid-backed exit and this post-exit exact
+      // marker scan proves zero live owned or inaccessible processes remain, the boundary is
+      // already proven empty without extra /proc scans or a graceful-SIGTERM sleep.
+      if (this.rootExited &&
+          !fresh.supersededWithLiveWork &&
+          !liveOwned(this.owned, table).length &&
+          !this.hasInaccessibleTrackedPid(table)) {
+        this.release();
+        return true;
+      }
       // A negative PID may have been recycled as an unrelated process group after the provider
       // exited. Signal the group only while its leader still matches the captured start stamp.
       this.signalRootGroup(table, "SIGSTOP");
@@ -1174,8 +1210,15 @@ export class PosixProcessBoundary {
 
     const gracefulDeadline = this.now() + 2_000;
     let gracefulPollMs = 40;
+    let wokeOnRootExit = false;
     while (this.now() < gracefulDeadline) {
-      await this.sleep(Math.min(gracefulPollMs, Math.max(1, gracefulDeadline - this.now())));
+      const waitMs = Math.min(gracefulPollMs, Math.max(1, gracefulDeadline - this.now()));
+      if (!wokeOnRootExit && !this.rootExited) {
+        await this.sleepOrRootExit(waitMs);
+        if (this.rootExited) wokeOnRootExit = true;
+      } else {
+        await this.sleep(waitMs);
+      }
       gracefulPollMs = Math.min(160, gracefulPollMs * 2);
       try {
         table = await this.refreshTracked();

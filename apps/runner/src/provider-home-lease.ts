@@ -981,17 +981,17 @@ export class ProviderHomeLeaseRegistry {
   }
 
   /** A worker-private reference receipt. Cancellation never re-resolves a mutable HOME alias. */
-  acquireHomeWithReceipt(requestedHome: string, provider = "skills", profile?: ProviderProfileAccess): { first: boolean; cancel: () => boolean } {
+  acquireHomeWithReceipt(requestedHome: string, provider = "skills", profile?: ProviderProfileAccess): { first: boolean; home: string; cancel: () => boolean } {
     return this.acquireReceiptFor(requestedHome, provider, profile);
   }
 
-  private acquireReceiptFor(requestedHome: string, provider: string, profile: ProfileContext, authorization?: LeaseRecoveryAuthorization, create = true): { first: boolean; cancel: () => boolean } {
+  private acquireReceiptFor(requestedHome: string, provider: string, profile: ProfileContext, authorization?: LeaseRecoveryAuthorization, create = true): { first: boolean; home: string; cancel: () => boolean } {
     const first = this.acquireHomeFor(requestedHome, provider, profile, authorization, create);
     const home = this.lastAcquisitionHome!;
     const held = this.held.get(home);
     if (!held) throw new Error("acquisition has no private reference proof");
     let cancelled = false;
-    return { first, cancel: () => {
+    return { first, home, cancel: () => {
       if (cancelled || this.held.get(home) !== held) return false;
       if (held.references > 1) { held.references--; cancelled = true; return true; }
       const released = withLeaseIoOptions({ helperDataDir: this.helperDataDir, fenceWaitMs: 10000, providerHome: home }, () => this.releaseHeld(held));

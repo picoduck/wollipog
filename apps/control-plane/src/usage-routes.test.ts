@@ -788,3 +788,81 @@ test("staleOnly subscription refresh includes unmapped legacy Codex sources with
   await app.close();
   db.close();
 });
+
+test("pre-v418 staleOnly fallback probes distinct stale provider accounts concurrently (#5346)", async () => {
+  const db = ControlPlaneDb.open(":memory:");
+  const now = Date.now();
+  const owner = { organizationId: "org_personal", owner: { kind: "organization" as const, organizationId: "org_personal" } };
+  const codexAgent = {
+    id: "codex-app",
+    name: "Codex",
+    command: "codex",
+    args: [],
+    driver: "codex-app-server" as const,
+    context: { kind: "native" as const },
+    available: true,
+    codexAppServer: { status: "supported" as const },
+  };
+  db.registerRunner({
+    runnerId: "legacy-v417",
+    hostname: "legacy-v417",
+    os: "linux",
+    version: "1",
+    agents: [codexAgent],
+    providerAccounts: [
+      { id: "acct-a", label: "A", provider: "codex", authStatus: "authenticated" },
+      { id: "acct-b", label: "B", provider: "codex", authStatus: "authenticated" },
+    ],
+    workspaces: [],
+  }, now, 417, owner);
+
+  for (const id of ["acct-a", "acct-b"]) {
+    const sourceId = createHash("sha256")
+      .update(JSON.stringify({ runnerId: "legacy-v417", provider: "codex", providerAccountId: id }))
+      .digest("hex")
+      .slice(0, 32);
+    db.upsertSubscriptionUsageSnapshot({
+      sourceId,
+      runnerId: "legacy-v417",
+      agentId: "codex-app",
+      provider: "codex",
+      providerAccountId: id,
+      accountLabel: id,
+      state: "available",
+      fetchedAt: now - 20 * 60_000,
+      buckets: [{ id: "codex:primary", label: "Five-Hour Window", usedPercent: 30, remainingPercent: 70, resetsAt: now + 3_600_000, status: "available" }],
+    }, now);
+  }
+
+  let inFlight = 0;
+  let maxInFlight = 0;
+  const accountsRequested: string[] = [];
+  const app = Fastify();
+  registerUsageRoutes(app, db, () => human("operator"), {
+    requestFromRunner: async (_runnerId, requestId, message) => {
+      if (message.type === "refresh_subscription_usage" && message.providerAccountId) {
+        accountsRequested.push(message.providerAccountId);
+      }
+      inFlight += 1;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      try {
+        await new Promise((resolve) => setTimeout(resolve, 35));
+      } finally {
+        inFlight -= 1;
+      }
+      return { type: "subscription_usage_refresh_result", requestId, ok: true, snapshots: [] };
+    },
+  });
+
+  const res = await app.inject({
+    method: "POST",
+    url: "/api/usage/subscriptions/refresh",
+    payload: { staleOnly: true },
+  });
+  assert.equal(res.statusCode, 200);
+  assert.deepEqual(accountsRequested.sort(), ["acct-a", "acct-b"]);
+  assert.equal(maxInFlight, 2, "distinct stale targets on a pre-v418 runner are probed concurrently");
+
+  await app.close();
+  db.close();
+});

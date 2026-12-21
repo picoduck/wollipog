@@ -440,10 +440,15 @@ export function validAntigravitySetupView(value: unknown): value is AntigravityS
  * natively without starting an agent turn or spending quota. */
 export const ANTIGRAVITY_MIN_USAGE_CLI_VERSION = "1.1.11";
 const MIN_USAGE_VERSION: readonly [number, number, number] = [1, 1, 11];
+/** First Antigravity CLI release with the dedicated direct `agy usage` subcommand (avoids
+ * print-mode prompt/session boot overhead while preserving structured `stream-json` output). */
+export const ANTIGRAVITY_MIN_DIRECT_USAGE_CLI_VERSION = "1.5.22";
+const MIN_DIRECT_USAGE_VERSION: readonly [number, number, number] = [1, 5, 22];
 
-/** Whether an installed `agy` CLI version is at least `ANTIGRAVITY_MIN_USAGE_CLI_VERSION`.
- * Unknown or unparseable versions fail closed to false so older CLIs never receive `/usage` as a prompt. */
-export function antigravityCliVersionSupportsUsage(version: string | undefined): boolean {
+function antigravityCliVersionAtLeast(
+  version: string | undefined,
+  minVersion: readonly [number, number, number],
+): boolean {
   if (typeof version !== "string") return false;
   const match = version.trim().match(/^v?(\d+)\.(\d+)(?:\.(\d+))?(?:(-[^+]+))?(?:\+.+)?$/u);
   if (!match) return false;
@@ -451,9 +456,20 @@ export function antigravityCliVersionSupportsUsage(version: string | undefined):
   const minor = Number(match[2]);
   const patch = match[3] === undefined ? 0 : Number(match[3]);
   const prerelease = match[4];
-  const [minMajor, minMinor, minPatch] = MIN_USAGE_VERSION;
+  const [minMajor, minMinor, minPatch] = minVersion;
   if (major !== minMajor) return major > minMajor;
   if (minor !== minMinor) return minor > minMinor;
   if (patch !== minPatch) return patch > minPatch;
   return prerelease === undefined;
+}
+
+/** Whether an installed `agy` CLI version is at least `ANTIGRAVITY_MIN_USAGE_CLI_VERSION`.
+ * Unknown or unparseable versions fail closed to false so older CLIs never receive `/usage` as a prompt. */
+export function antigravityCliVersionSupportsUsage(version: string | undefined): boolean {
+  return antigravityCliVersionAtLeast(version, MIN_USAGE_VERSION);
+}
+
+/** Whether an installed `agy` CLI version supports the direct `agy usage` subcommand. */
+export function antigravityCliVersionSupportsDirectUsage(version: string | undefined): boolean {
+  return antigravityCliVersionAtLeast(version, MIN_DIRECT_USAGE_VERSION);
 }

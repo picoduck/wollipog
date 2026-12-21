@@ -7496,6 +7496,7 @@ export class SessionManager {
     return {
       cwd,
       ...(isolation ? { isolation } : {}),
+      ...(reference?.homeDigest ? { homeDigest: reference.homeDigest } : {}),
       settle: async (children) => {
         if (settled) return;
         settled = true;

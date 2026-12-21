@@ -1058,3 +1058,35 @@ test("cgroup-contained boundaries leave the monitor idle while live and monitor 
   assert.equal(await boundary.releaseIfEmpty(), true, "empty cgroup releases the boundary");
   assert.equal(posixMonitorStateForTest().scheduled, false, "releasing the last boundary stops the monitor timer");
 });
+
+test("terminate() returns immediately after a post-exit fresh scan proves zero live processes remain (#5346)", async () => {
+  let listCalls = 0;
+  let markerCalls = 0;
+  let sleepCalls = 0;
+  const signals: Array<{ pid: number; signal: NodeJS.Signals }> = [];
+
+  const boundary = new PosixProcessBoundary(42_001, {}, "exited-probe-marker", {
+    listProcesses: async () => {
+      listCalls += 1;
+      return new Map();
+    },
+    listMarkers: async () => {
+      markerCalls += 1;
+      return new Map();
+    },
+    signal: (pid, signal) => {
+      signals.push({ pid, signal });
+    },
+    sleep: async () => {
+      sleepCalls += 1;
+    },
+    now: () => 1_000,
+  });
+
+  boundary.markRootExited();
+  assert.equal(await boundary.terminate(), true);
+  assert.equal(listCalls, 1, "only the initial post-exit process-table scan runs");
+  assert.equal(markerCalls, 1, "only the initial exact-marker scan runs");
+  assert.equal(sleepCalls, 0, "no graceful-SIGTERM sleep runs when zero live processes remain");
+  assert.deepEqual(signals, [], "no signals are sent after root exit with an empty process table");
+});
