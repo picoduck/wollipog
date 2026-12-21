@@ -44,7 +44,7 @@ import { ANTIGRAVITY_CROSS_FAMILY_REVIEW_REQUIRED, configuredReview, resolveConf
 import { parseSessionWaitReport } from "./session-waits.js";
 import { isSessionLaunchFailureCode, parseOrchestratorReviewPolicy, sameReviewFamily } from "@wollipog/protocol";
 import { mintCampaignEvidenceAuthority, campaignEvidenceDisclosuresCurrent, type EvidenceAuthorityProposal, type EvidenceAuthorityDisclosures } from "./evidence-authority.js";
-import { campaignIssueForgeUrl, gitlabPublicationPayloadValid, campaignRepositoryLocation, supportsPacedVideoReviewPeer } from "@wollipog/protocol";
+import { campaignIssueForgeUrl, gitlabPublicationPayloadValid, validGitlabPublisher, campaignRepositoryLocation, supportsPacedVideoReviewPeer } from "@wollipog/protocol";
 import { forgeActionBranchName, matchingTemporaryBranchReceipt, temporaryBranchDecisionKeptByPolicy, TEMPORARY_BRANCH_CREATION_RPC_TIMEOUT_MS, type TemporaryBranchReceipt } from "@wollipog/protocol";
 import { normalizeIssueClosureEpicMembers } from "@wollipog/protocol";
 import { providerProfileSessionRefusal } from "./provider-profile-route.js";
@@ -13002,8 +13002,7 @@ export class SessionsService {
       }
     }
     let publisher: CampaignAuthorityEvaluation["publicationRoute"];
-    if (normalized.ok && normalized.data?.category === "follow_up_issue_publication" && requesting &&
-        campaignRepositoryLocation(normalized.data.repository)?.forge === "github") {
+    if (normalized.ok && normalized.data?.category === "follow_up_issue_publication" && requesting) {
       const snapshot = normalized.data;
       const controller = this.workflowDecisionController(requesting, snapshot.category);
       const rootId = this.db.campaignRootForMember(sessionId);
@@ -13011,7 +13010,9 @@ export class SessionsService {
       if (root?.orchestratorPolicy?.control?.mode === "full_control" && controller) {
         if (!canAccess(sessionId) || !canAccess(controller.session.id) || !canAccess(root.id)) return fail("session not found", 404);
         if (isTerminal(requesting.status)) return fail("a terminal session cannot request a workflow decision", 409);
-        if (!this.db.workflowDecisionByRequestId(sessionId, request.requestId)) {
+        if (!this.db.workflowDecisionByRequestId(sessionId, request.requestId) &&
+            (campaignRepositoryLocation(snapshot.repository)?.forge === "github" ||
+              this.publicationRoute(requesting, controller.session, snapshot, true)?.external)) {
           const inspected = await this.inspectPublicationRoute(requesting, controller.session, snapshot);
           if (!inspected.ok || !inspected.data) return failAs(inspected);
           publisher = inspected.data;
@@ -13568,7 +13569,7 @@ export class SessionsService {
       // #4319 permits a person's exact approval through the requester's own login in an
       // otherwise unknown repository. Never use this to replace an unavailable boundary entry.
       if (includeOwn && root.orchestratorPolicy?.control?.mode === "full_control" &&
-          campaignRepositoryLocation(repository)?.forge === "github" &&
+          campaignRepositoryLocation(repository) &&
           !this.excludedRepositoryRefusal(requester, controller, snapshot)) {
         return { root, entry: { repository, locationIds: [] }, requester, external: true };
       }
@@ -13613,25 +13614,32 @@ export class SessionsService {
       route.external ? "Reconnect the requesting session's runner and request publication again."
         : "Reconnect the target Location on a compatible runner and request publication again.");
     const { runnerId, workspaceId, workspacePath } = place;
-    if (!runnerSupportsProtocol(this.db.getRunner(runnerId)?.protocolVersion, "githubPublicationIdentity")) {
-      return draft("publication_runner_unsupported", "Request publication again once the target runner supports GitHub publisher verification.");
+    const gitlab = campaignRepositoryLocation(repository)?.forge === "gitlab";
+    if (!runnerSupportsProtocol(this.db.getRunner(runnerId)?.protocolVersion, gitlab ? "gitlabPublicationIdentity" : "githubPublicationIdentity")) {
+      return draft("publication_runner_unsupported", gitlab
+        ? "Update the requesting runner to support GitLab publisher verification and request publication again."
+        : "Request publication again once the target runner supports GitHub publisher verification.");
     }
     const requestId = `publication_identity_${randomUUID()}`;
     try {
       const answer = await this.hub.requestFromRunner(runnerId, requestId, {
         type: "forge_decision_action", requestId, sessionId: requester.id, occurrenceId: requestId,
         ...(route.external ? { requesterPublicationWorkspaceId: workspaceId } : { location: { repository, workspaceId, workspacePath } }),
-        action: { kind: "issue_publication_inspect", repository, labeled: labels.length > 0 },
+        action: { kind: "issue_publication_inspect", repository, labeled: labels.length > 0, ...(gitlab ? { labels } : {}) },
       }, 30_000);
       if (answer.type === "forge_decision_action_result" && answer.requestId === requestId &&
           answer.occurrenceId === requestId && answer.sessionId === requester.id && answer.outcome === "publication_inspected" &&
-          typeof answer.publisher?.login === "string" && /^[a-z0-9][a-z0-9-]{0,38}$/iu.test(answer.publisher.login) &&
-          Number.isSafeInteger(answer.publisher.accountId) && answer.publisher.accountId > 0) {
+          answer.publisher && (gitlab ? validGitlabPublisher(answer.publisher, repository) :
+            !answer.publisher.gitlab && typeof answer.publisher.login === "string" && /^[a-z0-9][a-z0-9-]{0,38}$/iu.test(answer.publisher.login) &&
+            Number.isSafeInteger(answer.publisher.accountId) && answer.publisher.accountId > 0)) {
+        const target = answer.publisher.gitlab;
         return ok({ operation: "execute_workflow_decision", runnerId, workspaceId, workspaceDigest: issueEvidenceDigest(workspacePath),
+          ...(target ? { gitlab: { host: target.host, project: target.project, projectId: target.projectId } } : {}),
           login: answer.publisher.login, accountId: answer.publisher.accountId, ...(route.external ? { external: true } : {}) });
       }
     } catch { /* Unknown eligibility cannot support approval. */ }
     return draft("publication_identity_unavailable",
+      gitlab ? "Verify the requesting runner’s native glab login, HTTPS host configuration and GitLab project access." :
       route.external ? "The requester's GitHub account could not be verified for this repository. Use independent owner review outside the campaign."
         : "Retry once the target Location can verify its GitHub account, issue tracker and label permissions.");
   }
@@ -16291,7 +16299,11 @@ export class SessionsService {
     if (normalized.data.category === "follow_up_issue_publication" && campaignRepositoryLocation(normalized.data.repository)?.forge === "gitlab") {
       const route = this.publicationRoute(child, controller.session, normalized.data, true);
       if (!route) return fail("This GitLab project is outside the campaign's verified repositories. Request owner approval to add its Project Location first.", 403);
-      if (!this.publicationPlace(route)) return this.gitlabPublicationUnavailable(route);
+      if (route.external && !this.db.workflowDecisionByRequestId(sessionId, request.requestId) &&
+          (!internal?.publisher?.external || !validGitlabPublisher(internal.publisher, normalized.data.repository))) {
+        return fail("External GitLab publication requires verified publisher and project details. Request a new inspection.", 409);
+      }
+      if (!route.external && !this.publicationPlace(route)) return this.gitlabPublicationUnavailable(route);
     }
     if (category === "follow_up_issue_publication" && normalized.data.category === category && normalized.data.issueAdmission && !internal?.trustedPublication) return fail("Use the inspected publication request route; admission cannot be supplied by an agent", 403);
     let evaluated = this.evaluateWorkflowDecisionAuthority(
@@ -16386,7 +16398,7 @@ export class SessionsService {
       if (route?.external !== internal.publisher.external || route?.external && authority !== "human" ||
           !place || place.runnerId !== internal.publisher.runnerId || place.workspaceId !== internal.publisher.workspaceId ||
           issueEvidenceDigest(place.workspacePath) !== internal.publisher.workspaceDigest ||
-          !runnerSupportsProtocol(this.db.getRunner(place.runnerId)?.protocolVersion, "githubPublicationIdentity")) {
+          !runnerSupportsProtocol(this.db.getRunner(place.runnerId)?.protocolVersion, internal.publisher.gitlab ? "gitlabPublicationIdentity" : "githubPublicationIdentity")) {
         return this.unavailablePublication(normalized.data, "publication_location_changed",
           "The publication Location changed during inspection. Restore the Location and request approval again.");
       }
@@ -17963,7 +17975,7 @@ export class SessionsService {
         return fail("This campaign's recorded launch repositories disagree; inspect and restore the campaign before publishing.", 409);
       }
       if (campaignRepositoryLocation(normalized.data.repository)?.forge === "gitlab") {
-        return fail("Use execute_workflow_decision for GitLab publication so the project's Location can create and verify the approved issue.", 409);
+        return fail("Use execute_workflow_decision for GitLab publication to create and verify the approved issue.", 409);
       }
       // Consuming is what hands an issue's creation to the requester's own login, so a publication
       // in another of the campaign's repositories never gets it (#4119). The approval still stands.
@@ -18353,21 +18365,25 @@ export class SessionsService {
       const gitlab = campaignRepositoryLocation(snapshot.repository)?.forge === "gitlab";
       publicationPlace = this.publicationPlace(route);
       if (!publicationPlace) {
+        if (route.external) return fail(lookOnly
+          ? "Publication is uncertain. Reconnect the requesting session's runner to observe only. Do not recreate it."
+          : "Reconnect the requesting session's runner and restore its workspace before retrying. Nothing was written.", 409);
         if (lookOnly) return fail("Publication is uncertain. Reconnect the target Location and call execute_workflow_decision to observe only. Do not recreate it.", 409);
         if (gitlab) return this.gitlabPublicationUnavailable(route);
         return fail(`No Location of ${snapshot.repository} is online on a runner that can create its issues, and no other login stands in; nothing was published. The approval still stands: retry once one is.`, 409);
       }
       const approved = decision.authorityEvaluation?.publicationRoute;
-      if (route.external !== approved?.external || route.external && decision.authority !== "human") {
+      if (route.external !== approved?.external || route.external &&
+          (decision.authority !== "human" || gitlab && !validGitlabPublisher(approved, snapshot.repository))) {
         return fail("This decision has no matching publication route. Review the draft and request fresh approval. Nothing was performed.", 409);
       }
       if (approved && (publicationPlace.runnerId !== approved.runnerId || publicationPlace.workspaceId !== approved.workspaceId ||
           issueEvidenceDigest(publicationPlace.workspacePath) !== approved.workspaceDigest ||
-          !runnerSupportsProtocol(this.db.getRunner(approved.runnerId)?.protocolVersion, "githubPublicationIdentity"))) {
-        return fail(lookOnly ? "Publication is uncertain. Restore the original Location to observe the issue. Do not recreate it."
-          : "The approved GitHub Location changed. Restore it or request fresh approval. Nothing was written.", 409);
+          !runnerSupportsProtocol(this.db.getRunner(approved.runnerId)?.protocolVersion, gitlab ? "gitlabPublicationIdentity" : "githubPublicationIdentity"))) {
+        return fail(lookOnly ? "Publication is uncertain. Restore the original publication route to observe the issue. Do not recreate it."
+          : "The approved publication route changed. Restore it or request fresh approval. Nothing was written.", 409);
       }
-      const identity = approved ? { publisher: { login: approved.login, accountId: approved.accountId } } : {};
+      const identity = approved ? { publisher: { login: approved.login, accountId: approved.accountId, ...(approved.gitlab ? { gitlab: approved.gitlab } : {}) } } : {};
       action = lookOnly
         ? { kind: "issue_publication_observe", ...identity, repository: snapshot.repository, title: snapshot.sanitizedTitle, body: snapshot.sanitizedBody,
             ...(gitlab || approved ? { labels: snapshot.labels } : {}), ...(createdIssue === undefined ? {} : { issue: createdIssue }) }
@@ -18524,7 +18540,8 @@ export class SessionsService {
         if (!current || route?.external !== decision.authorityEvaluation?.publicationRoute?.external ||
             current.runnerId !== publicationPlace.runnerId || current.workspaceId !== publicationPlace.workspaceId ||
             current.workspacePath !== publicationPlace.workspacePath || decision.authorityEvaluation?.publicationRoute &&
-              !runnerSupportsProtocol(this.db.getRunner(current.runnerId)?.protocolVersion, "githubPublicationIdentity")) {
+              !runnerSupportsProtocol(this.db.getRunner(current.runnerId)?.protocolVersion,
+                decision.authorityEvaluation.publicationRoute.gitlab ? "gitlabPublicationIdentity" : "githubPublicationIdentity")) {
           finish("refused", { reason: "runner_unavailable", summary: "The repository's Location changed while the publication was being prepared; nothing was published." });
           return this.forgeActionResult(sessionId, parent.id, occurrenceId);
         }
@@ -18589,7 +18606,7 @@ export class SessionsService {
         finish("refused", { reason, summary: boundedForgeSummary(answer!.refusal?.summary) });
         const latest = this.db.workflowDecisionByOccurrence(occurrenceId);
         if ((FORGE_DECISION_ACTION_STALE_REFUSALS.has(reason) ||
-            (reason === "repository_mismatch" && Boolean(verifiedDirectLocation))) && latest?.status === "approved") {
+            (reason === "repository_mismatch" && (Boolean(verifiedDirectLocation) || !lookOnly && !!decision.authorityEvaluation?.publicationRoute?.gitlab))) && latest?.status === "approved") {
           this.revokeWorkflowDecision(latest, { reason: "consume_refused_stale", triggeredBy: { kind: "agent", id: sessionId } });
         }
         return this.forgeActionResult(sessionId, parent.id, occurrenceId);
@@ -18610,7 +18627,9 @@ export class SessionsService {
         const publicationRoot = (rootId ? this.db.getSession(rootId) : null) ?? parent;
         const gitlab = campaignRepositoryLocation(snapshot.repository)?.forge === "gitlab";
         publishedIssueUrl = gitlab ? answer?.issueUrl : `https://github.com/${snapshot.repository}/issues/${publishedIssue}`;
-        if (gitlab && !campaignIssueForgeUrl(publishedIssueUrl, snapshot.repository, "issue", publishedIssue) ||
+        const target = decision.authorityEvaluation?.publicationRoute?.gitlab;
+        if (target && publishedIssueUrl !== `https://${target.host}/${target.project}/-/issues/${publishedIssue}` ||
+            gitlab && !campaignIssueForgeUrl(publishedIssueUrl, snapshot.repository, "issue", publishedIssue) ||
             createdIssue !== undefined && publishedIssue !== createdIssue ||
             (decision.authorityEvaluation?.publicationRoute?.external
               ? answer?.publicationReadBack !== true

@@ -1,3 +1,17 @@
+import { campaignRepositoryLocation } from "./campaign-work-ledger.js";
+import type { IssuePublisher } from "./forge-decision-action.js";
+
+export function validGitlabPublisher(publisher: IssuePublisher | undefined, repository: string): boolean {
+  const target = campaignRepositoryLocation(repository);
+  const project = publisher?.gitlab;
+  return target?.forge === "gitlab" && !!project && project.host === target.host &&
+    typeof project.project === "string" && project.project.toLowerCase() === target.project.toLowerCase() &&
+    campaignRepositoryLocation(`${project.host}/${project.project}`)?.forge === "gitlab" &&
+    Number.isSafeInteger(project.projectId) && project.projectId > 0 &&
+    typeof publisher.login === "string" && /^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,254}$/u.test(publisher.login) &&
+    Number.isSafeInteger(publisher.accountId) && publisher.accountId > 0;
+}
+
 /** GitLab interprets slash commands in descriptions and splits label names on commas.
  * A publication must not authorize additional actions or a different set of labels. */
 export function gitlabPublicationPayloadValid(body: string, labels: string[]): boolean {

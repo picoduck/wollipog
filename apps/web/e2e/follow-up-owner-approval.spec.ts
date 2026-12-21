@@ -62,6 +62,38 @@ for (const [device, viewport] of [["desktop", { width: 1440, height: 1000 }], ["
 }
 
 for (const width of [360, 1440]) for (const theme of ["light", "dark"]) {
+  test(`GitLab owner approval shows the verified project and publisher at ${width}px in ${theme} mode (#5358)`, async ({ page }) => {
+    await page.setViewportSize({ width, height: width === 360 ? 800 : 900 });
+    for (const single of [true, false]) {
+      await page.goto(`/request-surfaces-e2e.html?scenario=follow-up-batch&theme=${theme}&stress=1&gitlab=1&single=${Number(single)}`);
+      if (!single) await page.getByRole("button", { name: "Review 8 Follow-Up Approvals" }).click();
+      const surface = single ? page.locator("body") : page.getByRole("dialog", { name: "Owner Approval" });
+      const facts = surface.locator(".facts").filter({ hasText: "GitLab Host" }).first();
+      for (const value of ["gitlab.example.com", "Engineering/Platform/Build-Systems/Continuous-Integration",
+        "5731", "@example-publishing-account-long-name (ID 42)", "integration-regression-8",
+        "After Checking All Required Jobs", "A merge retry can wait after main recovers."]) {
+        await expect(facts).toContainText(value);
+      }
+      await facts.getByText("Project ID", { exact: true }).evaluate(node => node.scrollIntoView({ block: "center" }));
+      await expect(facts.getByText("5731")).toBeInViewport();
+      expect(await facts.evaluate(node => [node, ...node.querySelectorAll("dd, pre"), document.documentElement]
+        .every(el => el.scrollWidth <= el.clientWidth + 1))).toBe(true);
+      const approve = surface.getByRole("button", { name: single ? "Approve" : "Approve All 8 Payloads", exact: true });
+      await expect(approve).toBeInViewport({ ratio: 1 });
+      if (single) {
+        await surface.getByRole("button", { name: "Expand Decision" }).click();
+        await expect(page.locator(".request-dock")).toHaveAttribute("data-reading", "");
+      }
+      const account = facts.getByText("@example-publishing-account-long-name", { exact: false });
+      await account.evaluate(node => node.scrollIntoView({ block: "center" }));
+      await expect(account).toBeInViewport({ ratio: 1 });
+      await expect(approve).toBeInViewport({ ratio: 1 });
+      if (process.env.FOLLOW_UP_APPROVAL_EVIDENCE_DIR) await page.screenshot({
+        path: `${process.env.FOLLOW_UP_APPROVAL_EVIDENCE_DIR}/gitlab-${single ? "single" : "batch"}-${width}-${theme}.png`,
+      });
+    }
+  });
+
   test(`publication identity and eight approvals fit at ${width}px in ${theme} mode (#5353)`, async ({ page }) => {
     await page.setViewportSize({ width, height: width === 360 ? 800 : 900 });
     await page.goto(`/request-surfaces-e2e.html?scenario=follow-up-batch&theme=${theme}&stress=1`);

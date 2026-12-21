@@ -1669,6 +1669,8 @@ const PROTOCOL_VERSION_HISTORY: readonly number[] = [
   // 443: Bind Antigravity updates and ordinary harness releases to verified offers.
   443,
   // v444 slot
+  // 444: Verify a one-time external GitLab publisher and project through the requester (#5358).
+  444,
   // v445 slot
   // v446 slot
   // v447 slot

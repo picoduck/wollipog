@@ -324,6 +324,12 @@ function followUpBatchSession(): SessionView {
         sanitizedTitle: stress ? original.title + " After Checking All Required Jobs on the Exact Reviewed Head" : original.title,
         labels: stress ? Array.from({ length: 8 }, (_, index) => `integration-regression-${index + 1}`) : ["bug"],
         sanitizedBody: "## Problem\n\nA merge retry can wait after main recovers.\n\n## Expected Behavior\n\nRetry the unchanged reviewed head after verifying main and the exact approval." } } };
+  if (query.get("gitlab") === "1") {
+    const gitlab = { host: "gitlab.example.com", project: stress ? "Engineering/Platform/Build-Systems/Continuous-Integration" : "Team/Sub/Project", projectId: 5731 };
+    publication.workflowDecision!.authorityEvaluation!.publicationRoute!.gitlab = gitlab;
+    const snapshot = publication.workflowDecision!.resourceSnapshot;
+    if (snapshot.category === "follow_up_issue_publication") snapshot.repository = (gitlab.host + "/" + gitlab.project).toLowerCase();
+  }
   if (query.get("legacy") === "1") delete publication.workflowDecision!.authorityEvaluation;
   admission.context = { input: JSON.stringify(admission.workflowDecision.resourceSnapshot) };
   publication.context = { input: JSON.stringify(publication.workflowDecision!.resourceSnapshot) };
@@ -1256,6 +1262,9 @@ function Fixture() {
   const transcriptMessages = operation ? operation.messages : scenario === "daily-unpriced" ? [
     "Check the daily budget for this model.",
     `Model: ${session.model}`,
+  ] : scenario === "follow-up-batch" && query.get("gitlab") === "1" ? [
+    "File a follow-up with the build team on GitLab.",
+    "The runner verified the publishing account and project. Review the draft below.",
   ] : scenario === "follow-up-batch" ? [
     "Please publish the reviewed follow-up drafts for picoduck/wollipog.",
     "The merge retry draft is sanitized and ready. Runner contention is a separate recommendation awaiting admission.",

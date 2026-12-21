@@ -112,6 +112,7 @@ export interface GitlabProject {
   id: number;
   webUrl: string;
   defaultBranch: string | null;
+  issuesAvailable?: boolean;
 }
 
 /** Read the origin's project and prove it is the same project, at the host the origin names. */
@@ -127,6 +128,7 @@ export async function readGitlabProject(run: Run, origin: { host: string; projec
   const repository = `${origin.host}/${path}`;
   if (campaignRepositoryLocation(repository)?.forge !== "gitlab") throw fail("GitLab project identity is invalid");
   return { host: origin.host, project: path, repository, encoded: encodeURIComponent(path), id: raw.id as number,
+    issuesAvailable: raw.archived === false && raw.issues_enabled === true && raw.issues_access_level !== "disabled",
     webUrl: raw.web_url as string, defaultBranch: typeof raw.default_branch === "string" ? raw.default_branch : null };
 }
 
@@ -143,9 +145,15 @@ export interface GitlabIssue {
 }
 
 /** Read one issue of `project`, proving its number, project and web address. */
-export async function readGitlabIssue(run: Run, project: GitlabProject, iid: number, fail: (message: string) => Error): Promise<GitlabIssue> {
+export async function readGitlabIssue(run: Run, project: GitlabProject, iid: number, fail: (message: string) => Error,
+  publisher?: { login: string; accountId: number }): Promise<GitlabIssue> {
   const invalid = () => fail("GitLab issue identity is invalid");
   const raw = record(await glabRead(run, project.host, `projects/${project.encoded}/issues/${iid}`, fail), invalid);
+  if (publisher) {
+    const author = record(raw.author, invalid);
+    if (author.id !== publisher.accountId || author.username !== publisher.login || raw.issue_type !== "issue" ||
+        typeof raw.description !== "string") throw invalid();
+  }
   const url = `${project.webUrl}/-/issues/${iid}`;
   const state = raw.state === "opened" ? "OPEN" : raw.state === "closed" ? "CLOSED" : null;
   if (raw.iid !== iid || !Number.isSafeInteger(raw.id) || raw.project_id !== project.id || raw.web_url !== url ||

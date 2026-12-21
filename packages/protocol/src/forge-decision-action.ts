@@ -155,15 +155,15 @@ export type ForgeDecisionAction =
   | { kind: "pr_merge_retirement_observe"; repository: string; pullRequest: number; headSha: string }
   | { kind: "pr_merge_observe"; repository: string; pullRequest: number; headSha: string }
   /** Read-only. No draft body, approval or write is needed to identify the publisher. */
-  | { kind: "issue_publication_inspect"; repository: string; labeled: boolean }
+  | { kind: "issue_publication_inspect"; repository: string; labeled: boolean; labels?: string[] }
   /** Create the approved issue, once, through the Location named by the message. */
-  | { kind: "issue_publication"; repository: string; title: string; body: string; labels: string[]; publisher?: GitHubPublisher }
+  | { kind: "issue_publication"; repository: string; title: string; body: string; labels: string[]; publisher?: IssuePublisher }
   /** Look for that issue only, never create it: after a publication that may have run, its own kind
    * for the same reason as `pr_merge_observe`. `already_published` means an issue with exactly this
    * title and body exists; anything else stays `uncertain`. */
   | { kind: "issue_publication_observe"; repository: string; title: string; body: string;
       /** v436: GitLab observations also match the exact label set. */
-      labels?: string[]; publisher?: GitHubPublisher;
+      labels?: string[]; publisher?: IssuePublisher;
       /** v373: observe this known creation receipt instead of searching for a matching copy. */
       issue?: number };
 
@@ -189,8 +189,13 @@ export interface ForgeDecisionActionMessage {
 
 export interface GitHubPublisher { login: string; accountId: number }
 
+/** v444: GitLab binds the canonical path as well as the immutable numeric project ID. */
+export interface IssuePublisher extends GitHubPublisher {
+  gitlab?: { host: string; project: string; projectId: number };
+}
+
 export interface ForgeDecisionActionResultMessage {
-  publisher?: GitHubPublisher;
+  publisher?: IssuePublisher;
   publicationReadBack?: true;
   type: "forge_decision_action_result";
   requestId: string;
