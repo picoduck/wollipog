@@ -223,11 +223,15 @@ export async function applyOrdinary(agent: AgentDefinition, valid: () => boolean
       symlinkSync(next, link);
       try { renameSync(link, layout.path); } catch (error) { unlinkSync(link); throw error; }
     } else if (release.manager === "codex_npm" && layout.manager === "codex_npm") {
-      if (!recovery) return "stale";
-      const result = await stageNpm(layout, release, dir, rt, unchanged);
+      if (!recovery || recovery.blocked(installation.id, layout.root)) return "stale";
+      // Keep the offline project and cache out of the durable recovery stage.
+      const build = mkdtempSync(join(dir, "build-"));
+      const result = await stageNpm(layout, release, build, rt, unchanged);
       if (!result || !unchanged()) return "stale";
-      const { staged, digests } = result;
-      npmDigests = digests;
+      const staged = join(dir, "codex");
+      renameSync(result.staged, staged);
+      await rm(build, { recursive: true });
+      npmDigests = result.digests;
       finishNpm = await recovery.activate(layout.path, installation.id, version, release.to, staged, unchanged);
       if (!finishNpm) return "stale";
     } else return "stale";
@@ -247,6 +251,7 @@ export async function applyOrdinary(agent: AgentDefinition, valid: () => boolean
     // Never sweep by name. Retain interrupted or unverified backups for recovery.
     if (!finishNpm) return "unverified";
     const backup = finishNpm();
+    finishNpm = undefined;
     try {
       await rm(backup, { recursive: true });
     } catch { /* A retained backup does not invalidate a verified activation. */ }
@@ -254,6 +259,11 @@ export async function applyOrdinary(agent: AgentDefinition, valid: () => boolean
   } catch {
     return switched ? "unverified" : "failed";
   } finally {
+    // A completed switch with an unsupported new release is not a torn activation.
+    // Retain its backup, but let a subsequent authorized update repair compatibility.
+    if (finishNpm) {
+      try { finishNpm(); } catch { /* Ambiguous state stays journaled. */ }
+    }
     // An interrupted switch needs the staged directory as evidence until the next pass.
     if (switched || layout.manager !== "codex_npm" || !recovery?.holdsStage(installation.id, dir)) {
       await rm(dir, { recursive: true, force: true }).catch(() => {});

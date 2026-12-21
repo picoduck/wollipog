@@ -101,16 +101,19 @@ The runner restores only the previous package into an absent destination. It che
 Machine, prefix, launcher, Node, npm, platform, ownership and identities and contents of both
 packages. The still-staged replacement proves the second move did not complete. Recovery
 never downloads a release or invokes npm. If the package is already in place, the runner
-leaves it alone. It waits for rediscovery of the exact version and supported App Server
-before clearing the record. Check the runner log for the installation ID and outcome.
+leaves it alone. A restoration needs rediscovery of the exact version and supported App
+Server to clear its record. A completed switch releases its lock even when the new version
+fails verification, so you can install a compatible release later. In that case the backup
+is retained. Check the runner log for the installation ID and outcome.
 
 For a legacy backup, missing evidence, changed package or conflicting destination, stop all
 users of that prefix, including independent processes. Preserve the files and compare the
 record, marker, prefix and package versions. Never choose a backup by filename alone. If
 ownership or contents are uncertain, repair the specific prefix with its original manager.
 After verifying the repair, stop the runner and archive any stale record and matching marker
-together before retrying updates. Interrupted staging directories and backups can remain
-for inspection. Restart and rediscover before use.
+together before retrying updates. Verified recovery removes the matching obsolete package.
+Unexpected files and interrupted cleanup can leave files for inspection. Restart and
+rediscover before use.
 
 ## Operator-Approved Harness Releases
 

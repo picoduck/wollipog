@@ -70,7 +70,7 @@ export function inventory(root: string) {
     const path = join(root, relative);
     const stat = lstatSync(path, { bigint: true });
     owned(path, stat.isDirectory());
-    entries.push([relative, identity(stat), String(stat.mtimeNs), relative ? String(stat.ctimeNs) : ""]);
+    entries.push([relative, identity(stat), relative ? String(stat.mtimeNs) : "", relative ? String(stat.ctimeNs) : ""]);
     if (stat.isDirectory()) {
       for (const name of readdirSync(path).sort()) visit(join(relative, name), depth + 1);
     } else {

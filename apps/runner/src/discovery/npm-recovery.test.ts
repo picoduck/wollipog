@@ -55,7 +55,7 @@ function fixture(t: TestContext) {
     symlinkSync(npm, join(prefix, "bin/npm"));
     symlinkSync("../lib/node_modules/@openai/codex/bin/codex.js", path);
     pkg(root, from);
-    const staged = join(mkdtempSync(join(parent, ".wollipog-release-")), "node_modules/@openai/codex");
+    const staged = join(mkdtempSync(join(parent, ".wollipog-release-")), "codex");
     pkg(staged, to);
     const agent = (version = from): AgentDefinition => {
       const launch = { command: node, args: [path] };
@@ -82,15 +82,44 @@ for (const point of ["prepared", "backed-up", "activated"]) {
     const verify = await f.restart().beforeDiscovery(() => true);
     assert.equal(readFileSync(a.path, "utf8"), current);
     if (point === "activated") assert.equal(readFileSync(join(a.backup(), "bin/codex.js"), "utf8"), from);
-    verify([]);
-    assert.equal(f.restart().pending, true);
-    (await f.restart().beforeDiscovery(() => true))([a.agent(current)]);
+    if (point === "activated") {
+      verify([a.agent(current)]);
+      assert.ok(!readdirSync(a.parent).some(name => name.startsWith(".codex-backup-")));
+    } else {
+      verify([]);
+      assert.equal(f.restart().pending, true);
+      (await f.restart().beforeDiscovery(() => true))([a.agent(current)]);
+    }
+    assert.ok(!existsSync(dirname(a.staged)));
     assert.equal(f.restart().pending, false);
     assert.match(f.messages.at(-1)!, /verified the installed package/);
     (await f.restart().beforeDiscovery(() => true))([]);
-    assert.equal(f.messages.length, 2);
+    assert.equal(f.messages.length, point === "activated" ? 1 : 2);
   });
 }
+
+test("restart during retirement finishes cleanup without moving any package twice", { skip }, async t => {
+  const f = fixture(t);
+  const a = f.installation();
+  await a.interrupt();
+  (await f.restart("unlocked").beforeDiscovery(() => true))([a.agent()]);
+  const installed = lstatSync(a.root).ino;
+  assert.ok(f.restart().pending);
+  await f.restart().beforeDiscovery(() => true);
+  assert.ok(!f.restart().pending);
+  assert.equal(lstatSync(a.root).ino, installed);
+});
+
+test("a completed switch that fails rediscovery preserves the backup without blocking a later update", { skip }, async t => {
+  const f = fixture(t);
+  const a = f.installation();
+  await a.interrupt("activated");
+  (await f.restart().beforeDiscovery(() => true))([]);
+  assert.ok(!f.restart().pending);
+  assert.ok(existsSync(a.backup()));
+  assert.equal(readFileSync(a.path, "utf8"), to);
+  assert.match(f.messages.at(-1)!, /unverified/);
+});
 
 test("a second interruption after restoring is idempotent across two prefixes and failed probes", { skip }, async t => {
   const f = fixture(t);

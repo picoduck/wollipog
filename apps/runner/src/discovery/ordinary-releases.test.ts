@@ -177,15 +177,16 @@ test("Codex uses only the selected npm prefix, locks both offline packages and n
   const launch = { command: node, args: [path] };
   const input = { path, launch, version, manager: "codex_npm" as const };
   const registry = new Map<string, () => Response>();
-  for (const data of [pkg(next), native(next)]) {
+  const offer = (release: string) => [pkg(release), native(release)].forEach(data => {
     const archive = fakeTarGz([{ name: "package/package.json", content: JSON.stringify(data) },
       { name: "package/bin/codex.js", content: "new" }, { name: "package/" + binary, content: "new binary" }]);
     const dist = { tarball: "https://registry.npmjs.org/@openai/codex/-/codex-" + data.version + ".tgz",
       integrity: "sha512-" + createHash("sha512").update(archive).digest("base64") };
-    registry.set("https://registry.npmjs.org/@openai%2fcodex/" + (data.version === next ? "latest" : data.version),
+    registry.set("https://registry.npmjs.org/@openai%2fcodex/" + (data.version === release ? "latest" : data.version),
       () => response({ ...data, dist }));
     registry.set(dist.tarball, () => new Response(new Uint8Array(archive)));
-  }
+  });
+  offer(next);
   const rt = { home, fetch: async (url: string | URL | Request) => registry.get(String(url))!() };
   const update = await ordinaryAssessment(input, true, rt);
   assert.ok(update?.offerId);
@@ -226,4 +227,20 @@ test("Codex uses only the selected npm prefix, locks both offline packages and n
   assert.equal(readFileSync(join(root, "node_modules", alias, binary), "utf8"), "new binary");
   assert.equal(readFileSync(path, "utf8"), "new");
   assert.equal(await ordinaryAssessment(input, true, rt), undefined);
+
+  offer("0.172.0");
+  const incompatible = await ordinaryAssessment({ ...input, version: next }, true, rt);
+  assert.equal(await applyOrdinary({ ...agent(), version: next, update: incompatible }, () => true, async () => true,
+    () => [{ ...agent(), version: "0.172.0", codexAppServer: { status: "unsupported" } as AgentDefinition["codexAppServer"] }],
+    rt, recovery), "unverified");
+  assert.equal(recovery.pending, false);
+  const backups = () => readdirSync(dirname(root)).filter(name => name.startsWith(".codex-backup-"));
+  const preserved = backups();
+  assert.equal(preserved.length, 2);
+  offer("0.173.0");
+  const repair = await ordinaryAssessment({ ...input, version: "0.172.0" }, false, rt);
+  assert.equal(await applyOrdinary({ ...agent(), version: "0.172.0", update: repair }, () => true, async () => true,
+    () => [{ ...agent(), version: "0.173.0", codexAppServer: { status: "supported" } as AgentDefinition["codexAppServer"] }],
+    rt, recovery), "verified");
+  assert.deepEqual(backups(), preserved);
 });

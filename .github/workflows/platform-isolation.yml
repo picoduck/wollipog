@@ -276,6 +276,10 @@ jobs:
           echo "the Seatbelt hook-state test must run rather than skip on this job" >&2
           exit 1
 
+      - name: Verify Native macOS npm Codex Activation and Recovery
+        if: matrix.os == 'macos-latest'
+        run: node --import tsx --test apps/runner/src/discovery/npm-recovery.test.ts apps/runner/src/discovery/ordinary-releases.test.ts
+
       - name: Verify Native macOS Skill Filesystem Adapter
         if: matrix.os == 'macos-latest'
         run: node --import tsx --test apps/runner/src/macos-skill-snapshots.test.ts apps/runner/src/skill-snapshots.test.ts
