@@ -911,7 +911,9 @@ test("pinned relaunch bypasses positive auth cache and parks on identity mismatc
   assert.deepEqual(deliveredPrompts, [], "queued prompt must never reach the driver under a mismatched account");
 });
 
-test("older stalled positive probe cannot overwrite newer fresh probe or inspection in positiveAuthCache", async (t) => {
+test("overlapping positive probes, eviction, and inspections never leave stale account evidence in positiveAuthCache", {
+  skip: process.platform === "win32" ? "POSIX shell fixture" : false,
+}, async (t) => {
   const root = mkdtempSync(join(tmpdir(), "wollipog-auth-cache-order-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const dataDir = join(root, "data");
@@ -923,13 +925,18 @@ test("older stalled positive probe cannot overwrite newer fresh probe or inspect
 
   const stateFile = join(stateDir, "account");
   const gateFile = join(stateDir, "gate");
+  const preGateFile = join(stateDir, "pre-gate");
   const startedFile = join(stateDir, "started");
   const fakeClaude = join(root, "claude");
   writeFileSync(
     fakeClaude,
     `#!/bin/sh
+if [ -f "${preGateFile}" ] && [ ! -f "${startedFile}" ]; then
+  touch "${startedFile}"
+  while [ -f "${preGateFile}" ]; do sleep 0.02; done
+fi
 account=$(cat "${stateFile}")
-if [ "$account" = "a" ]; then
+if [ "$account" = "a" ] && [ -f "${gateFile}" ]; then
   touch "${startedFile}"
   while [ -f "${gateFile}" ]; do sleep 0.02; done
 fi
@@ -947,7 +954,8 @@ printf '{"loggedIn":true,"email":"%s@example.test"}\\n' "$account"
     env: { HOME: homeDir, CLAUDE_CONFIG_DIR: homeDir },
   } as unknown as SessionMeta;
 
-  // Case 1: newer fresh probe finishes with B before older stalled probe finishes with A.
+  // Case 1: older probe captures A and stalls; newer ordinary cache miss caches B; 64 distinct
+  // cache writes evict B; releasing A must NOT repopulate A in the cache.
   writeFileSync(stateFile, "a");
   writeFileSync(gateFile, "");
   const older1 = auth.revalidate(meta);
@@ -955,26 +963,62 @@ printf '{"loggedIn":true,"email":"%s@example.test"}\\n' "$account"
   assert.ok(existsSync(startedFile), "older probe must start");
 
   writeFileSync(stateFile, "b");
-  const newer1 = await auth.revalidate(meta, undefined, { fresh: true });
+  const newer1 = await auth.revalidate(meta);
   assert.equal(newer1.status, "authenticated");
   assert.ok(newer1.identityId);
+
+  // Fill all 64 cache slots with distinct scopes so B is evicted before A finishes.
+  for (let batch = 0; batch < 8; batch++) {
+    await Promise.all(Array.from({ length: 8 }, (_, offset) => {
+      const idx = batch * 8 + offset;
+      const evictHome = join(root, `evict-${idx}`);
+      return auth.revalidate({
+        ...meta,
+        env: { HOME: homeDir, CLAUDE_CONFIG_DIR: evictHome },
+      } as unknown as SessionMeta);
+    }));
+  }
 
   rmSync(gateFile);
   const olderResult1 = await older1;
   assert.equal(olderResult1.status, "authenticated");
   assert.notEqual(olderResult1.identityId, newer1.identityId);
 
-  const cachedAfterFresh = await auth.revalidate(meta);
-  assert.equal(cachedAfterFresh.identityId, newer1.identityId, "older probe must not overwrite newer fresh cache entry");
+  const afterEvict = await auth.revalidate(meta);
+  assert.equal(afterEvict.identityId, newer1.identityId, "eviction must not let older stalled probe restore A");
 
-  // Case 2: live inspection sees C while an older stalled probe for A is in flight.
+  // Case 2: fresh probe starts first and stalls BEFORE reading credentials; a later ordinary probe
+  // reads and caches A; account switches to B; fresh probe reads B and finishes -> next ordinary
+  // lookup must return B, not stale cached A.
+  rmSync(startedFile, { force: true });
+  auth.invalidateScope?.(auth.describe(meta)!.id);
+  writeFileSync(stateFile, "a");
+  writeFileSync(preGateFile, "");
+  const earlyFresh = auth.revalidate(meta, undefined, { fresh: true });
+  for (let i = 0; i < 200 && !existsSync(startedFile); i++) await delay(10);
+  assert.ok(existsSync(startedFile), "fresh probe must stall before credential read");
+
+  const midOrdinary = await auth.revalidate(meta);
+  assert.equal(midOrdinary.status, "authenticated");
+  assert.ok(midOrdinary.identityId);
+
+  writeFileSync(stateFile, "b");
+  rmSync(preGateFile);
+  const freshResult = await earlyFresh;
+  assert.equal(freshResult.status, "authenticated");
+  assert.notEqual(freshResult.identityId, midOrdinary.identityId);
+
+  const afterPreReadStall = await auth.revalidate(meta);
+  assert.equal(afterPreReadStall.identityId, freshResult.identityId, "overlapping fresh probe must evict stale A");
+
+  // Case 3: live inspection sees C while an older stalled probe for A is in flight.
   rmSync(startedFile, { force: true });
   auth.invalidateScope?.(auth.describe(meta)!.id);
   writeFileSync(stateFile, "a");
   writeFileSync(gateFile, "");
-  const older2 = auth.revalidate(meta);
+  const older3 = auth.revalidate(meta);
   for (let i = 0; i < 200 && !existsSync(startedFile); i++) await delay(10);
-  assert.ok(existsSync(startedFile), "second older probe must start");
+  assert.ok(existsSync(startedFile), "third older probe must start");
 
   writeFileSync(stateFile, "c");
   const inspected = await auth.inspect!(meta);
@@ -982,14 +1026,16 @@ printf '{"loggedIn":true,"email":"%s@example.test"}\\n' "$account"
   assert.ok(inspected.observation.identityId);
 
   rmSync(gateFile);
-  const olderResult2 = await older2;
-  assert.notEqual(olderResult2.identityId, inspected.observation.identityId);
+  const olderResult3 = await older3;
+  assert.notEqual(olderResult3.identityId, inspected.observation.identityId);
 
   const afterInspect = await auth.revalidate(meta);
   assert.equal(afterInspect.identityId, inspected.observation.identityId, "older probe must not populate cache after inspection");
 });
 
-test("pinned relaunch bypasses a warm real-process positiveAuthCache entry and detects account switch", async (t) => {
+test("pinned relaunch bypasses a warm real-process positiveAuthCache entry and detects account switch", {
+  skip: process.platform === "win32" ? "POSIX shell fixture" : false,
+}, async (t) => {
   const root = mkdtempSync(join(tmpdir(), "wollipog-auth-cache-bypass-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const dataDir = join(root, "data");
