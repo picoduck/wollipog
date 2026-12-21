@@ -3658,7 +3658,10 @@ follows these rules so it never crowds out the conversation it asks about:
   field, which is labelled by the question alone with no "Something Else" line. The head's toggle is
   **Show Question** / **Hide Question**: there are no options, so it opens the clamped question
   whole with its context. Everything else (Enter and Shift+Enter, the mic, the usage triggers
-  stepping aside, and the secret and format exceptions) is as for Something Else.
+  stepping aside, and the secret and format exceptions) is as for Something Else. The handoff takes
+  the whole request to Answer Mode, whose line has no date picker or email keyboard, so a request
+  that also asks for a formatted answer (a date, an email, a number) keeps its words-only questions
+  on the card.
 
 ### 13.3 Page Banner
 
