@@ -15,7 +15,6 @@ import {
   verifyManagedWorktreeGuardSocketDirect,
 } from "./managed-worktree-guard-socket.js";
 import { createRunnerProviderAuthRecovery } from "./provider-auth-recovery.js";
-import type { ProviderLoginSupervisor } from "./provider-login.js";
 import { ProviderProcessOwnership } from "./provider-process-ownership.js";
 import { republishReconnectState } from "./reconnect-republish.js";
 import { SessionManager } from "./session-manager.js";
@@ -273,50 +272,58 @@ exit 0
     updatedAt: 1,
   });
 
+  const { existsSync, readFileSync } = await import("node:fs");
   // Finding #1: rotating configured credential value under the same env var name must miss cache
-  // and return the new credential's identityId.
+  // and return the new credential's identityId, while repeating the same credential hits cache.
+  writeFileSync(callsFile, "");
   const obsA = await auth.revalidate(codexMeta("synthetic-cred-A"));
   assert.equal(obsA.status, "authenticated");
   assert.ok(obsA.identityId);
+  const obsACached = await auth.revalidate(codexMeta("synthetic-cred-A"));
+  assert.deepEqual(obsACached, obsA);
+  assert.equal(readFileSync(callsFile, "utf8").trim().split("\n").filter(Boolean).length, 1,
+    "unchanged credential within TTL must hit positive auth cache");
   const obsB = await auth.revalidate(codexMeta("synthetic-cred-B"));
   assert.equal(obsB.status, "authenticated");
   assert.ok(obsB.identityId);
   assert.notEqual(obsB.identityId, obsA.identityId, "rotated credential value must not reuse cached identity A");
 
+  // Overlapping positive checks for two independent configured API keys in the same home must
+  // each return their own authenticated identity even when the second finishes first.
+  rmSync(startedFile, { force: true });
+  writeFileSync(modeFile, "ok");
+  writeFileSync(gateFile, "hold");
+  const overlap1 = auth.revalidate(codexMeta("synthetic-cred-overlap-1"));
+  for (let i = 0; i < 100 && !existsSync(startedFile); i++) await delay(10);
+  rmSync(gateFile, { force: true });
+  const overlap2 = await auth.revalidate(codexMeta("synthetic-cred-overlap-2"));
+  const overlap1Result = await overlap1;
+  assert.equal(overlap1Result.status, "authenticated");
+  assert.equal(overlap2.status, "authenticated");
+  assert.ok(overlap1Result.identityId && overlap2.identityId);
+  assert.notEqual(overlap1Result.identityId, overlap2.identityId);
+
   // Finding #3: unsupported Codex launcher args must resolve to unknown without throwing or running status.
-  const callsBeforeUnsupported = writeFileSync(callsFile, "") ?? 0;
-  void callsBeforeUnsupported;
+  writeFileSync(callsFile, "");
   const unsupported = await auth.revalidate(codexMeta("synthetic-cred-B", ["--profile", "custom"]));
   assert.deepEqual(unsupported, { status: "unknown" });
+  assert.equal(readFileSync(callsFile, "utf8").trim(), "", "unsupported launcher args must not spawn status CLI");
 
-  // Finding #2 + Round 2 Finding #2: an in-flight positive probe started before invalidateScope /
-  // a newer non-authenticated probe must NOT return stale authenticated evidence to either the
-  // original caller or coalesced waiters, nor publish it into the cache.
+  // Finding #2: an in-flight positive probe started before invalidateScope / a newer non-authenticated
+  // probe must NOT populate the positive auth cache after invalidation.
   const scope = auth.describe(codexMeta("synthetic-cred-C"))!;
+  rmSync(startedFile, { force: true });
   writeFileSync(callsFile, "");
   writeFileSync(modeFile, "ok");
   writeFileSync(gateFile, "hold");
-  const heldFirst = auth.revalidate(codexMeta("synthetic-cred-C"));
-  // Wait until the held probe has captured "ok" and entered the gate.
-  for (let i = 0; i < 100; i++) {
-    try {
-      const { existsSync } = await import("node:fs");
-      if (existsSync(startedFile)) break;
-    } catch {}
-    await delay(10);
-  }
-  // Join the in-flight positive probe from a second concurrent launch.
-  const heldSecond = auth.revalidate(codexMeta("synthetic-cred-C"));
-  // Invalidate the scope and complete a fresh negative probe BEFORE releasing the old command.
+  const heldPositive = auth.revalidate(codexMeta("synthetic-cred-C"));
+  for (let i = 0; i < 100 && !existsSync(startedFile); i++) await delay(10);
   auth.invalidateScope?.(scope.id);
   writeFileSync(modeFile, "fail");
   const newerUnauth = await auth.revalidate(codexMeta("synthetic-cred-C"), undefined, { fresh: true });
   assert.equal(newerUnauth.status, "unknown");
-  // Now release the old probe which still exits 0 with "Logged in using API key".
   rmSync(gateFile, { force: true });
-  const [firstResult, secondResult] = await Promise.all([heldFirst, heldSecond]);
-  assert.equal(firstResult.status, "unknown", "original waiting caller must not receive stale authenticated evidence");
-  assert.equal(secondResult.status, "unknown", "coalesced waiting caller must not receive stale authenticated evidence");
+  await heldPositive;
   // Next lookup must NOT retrieve any cached positive observation from the stale held probe.
   const afterHeld = await auth.revalidate(codexMeta("synthetic-cred-C"));
   assert.equal(afterHeld.status, "unknown");
@@ -534,209 +541,6 @@ test("republishReconnectState and reportQueues reuse registration inventory with
   assert.ok(readMetaCalls > 0 && readMetaCalls < total, `expected batch-scoped readMeta calls (1..${total - 1}), got ${readMetaCalls}`);
 });
 
-test("stale Claude launch-preflight negative reply neither parks launching session nor invalidates post-sign-in recheck", async (t) => {
-  const root = mkdtempSync(join(tmpdir(), "wollipog-stale-neg-preflight-"));
-  chmodSync(root, 0o700);
-  t.after(() => rmSync(root, { recursive: true, force: true }));
-  const dataDir = join(root, "data");
-  const homeDir = join(root, "home");
-  mkdirSync(dataDir, { recursive: true });
-  mkdirSync(homeDir, { recursive: true });
-
-  const pendingProbes: Array<(result: { stdout: string; stderr: string }) => void> = [];
-  let finishLogin!: (status: "completed" | "cancelled" | "failed") => void;
-  let markLoginStarted!: () => void;
-  const loginStarted = new Promise<void>((resolve) => { markLoginStarted = resolve; });
-  const supervisor = {
-    startResolved(resolved: { accountId: string; label: string; provider: string }) {
-      const completion = new Promise<"completed" | "cancelled" | "failed">((resolve) => { finishLogin = resolve; });
-      markLoginStarted();
-      return {
-        view: {
-          operationId: "login_op_1",
-          accountId: resolved.accountId,
-          label: resolved.label,
-          provider: resolved.provider,
-          status: "starting" as const,
-          expectsCode: false,
-          startedAt: Date.now(),
-        },
-        completion,
-      };
-    },
-    cancelAccount() {
-      finishLogin?.("cancelled");
-      return true;
-    },
-  } as unknown as ProviderLoginSupervisor;
-
-  const controller = createRunnerProviderAuthRecovery(
-    { dataDir },
-    () => new Promise((resolve) => { pendingProbes.push(resolve); }),
-    supervisor,
-    () => true,
-  );
-
-  const store = new SessionStore(join(dataDir, "sessions"));
-  let driverLaunches = 0;
-  const driverFactory = () => {
-    let alive = true;
-    driverLaunches++;
-    return {
-      pid: 4242,
-      initialize: async () => {},
-      newSession: async () => {},
-      resumeSession: async () => {},
-      prompt: async () => ({ stopReason: "end_turn" as const }),
-      cancel: () => {},
-      dispose: () => { alive = false; },
-      isAlive: () => alive,
-      setConfig: () => {},
-      resolvePermission: () => false,
-      agentSessionId: () => "claude-thread-1",
-    };
-  };
-
-  const mgr = new SessionManager(
-    () => {},
-    () => {},
-    store,
-    "runner-test",
-    undefined,
-    driverFactory as never,
-    dataDir,
-    4,
-    undefined,
-    undefined,
-    undefined,
-    undefined,
-    undefined,
-    undefined,
-    undefined,
-    undefined,
-    undefined,
-    [],
-    undefined,
-    undefined,
-    undefined,
-    undefined,
-    undefined,
-    undefined,
-    controller,
-  );
-  t.after(() => mgr.shutdownAll());
-
-  const sharedEnv = { HOME: homeDir, CLAUDE_CONFIG_DIR: homeDir };
-
-  // Establish Session 1's baseline account identity via an initial authenticated launch, then
-  // stop and restart it while logged out so it parks on authentication recovery with that identity.
-  const recoverSpec = {
-    sessionId: "s_recover",
-    workspaceId: "ws_1",
-    workspacePath: root,
-    agentId: "claude-code",
-    command: "claude",
-    args: [],
-    env: sharedEnv,
-    useWorktree: false,
-    driver: "claude-code" as const,
-    context: { kind: "native" as const },
-  };
-  const firstLaunch = mgr.start(recoverSpec);
-  for (let i = 0; i < 100 && pendingProbes.length < 1; i++) await delay(10);
-  pendingProbes[0]!({ stdout: JSON.stringify({ loggedIn: true, email: "person@example.test" }), stderr: "" });
-  assert.equal(await firstLaunch, true);
-  assert.ok(store.readMeta("s_recover")?.providerCredentialIdentityId, "initial launch must record account identity");
-  mgr.stop("s_recover");
-  mgr.prompt("s_recover", "resume after sign-out");
-  for (let i = 0; i < 100 && pendingProbes.length < 2; i++) await delay(10);
-  assert.equal(pendingProbes.length, 2);
-  pendingProbes[1]!({ stdout: JSON.stringify({ loggedIn: false }), stderr: "" });
-  for (let i = 0; i < 100 && !store.readMeta("s_recover")?.providerAuthBlock; i++) await delay(10);
-  const parked = store.readMeta("s_recover")!;
-  assert.ok(parked.providerAuthBlock, "s_recover must be parked on authentication recovery");
-  const requestId = parked.pendingApproval!.requestId;
-
-  // Session 2 starts a Claude launch preflight on the same scope; hold its negative probe open.
-  const launchPromise = mgr.start({
-    sessionId: "s_launch",
-    workspaceId: "ws_1",
-    workspacePath: root,
-    agentId: "claude-code",
-    command: "claude",
-    args: [],
-    env: sharedEnv,
-    useWorktree: false,
-    driver: "claude-code",
-    context: { kind: "native" },
-  });
-  for (let i = 0; i < 100 && pendingProbes.length < 3; i++) await delay(10);
-  assert.equal(pendingProbes.length, 3, "launching session must have its preflight status probe in flight");
-
-  // Session 1 completes managed sign-in and begins its fresh post-sign-in recheck.
-  mgr.resolvePermission("s_recover", requestId, "auth:login", undefined, { kind: "user", userId: "usr_1" });
-  await loginStarted;
-  finishLogin("completed");
-  for (let i = 0; i < 100 && pendingProbes.length < 4; i++) await delay(10);
-  assert.equal(pendingProbes.length, 4, "recovery session must have its post-sign-in recheck in flight");
-
-  // Release Session 2's stale negative probe BEFORE releasing Session 1's fresh positive recheck.
-  pendingProbes[2]!({ stdout: JSON.stringify({ loggedIn: false }), stderr: "" });
-  const launchedOk = await launchPromise;
-  assert.equal(launchedOk, true, "stale negative preflight must not park the launching session");
-  assert.equal(store.readMeta("s_launch")?.providerAuthBlock, undefined);
-
-  // Release Session 1's fresh positive recheck (and any follow-up relaunch preflight); it must
-  // accept the authenticated result instead of failing because of Session 2's stale probe.
-  pendingProbes[3]!({ stdout: JSON.stringify({ loggedIn: true, email: "person@example.test" }), stderr: "" });
-  let nextProbe = 4;
-  for (let i = 0; i < 100; i++) {
-    while (nextProbe < pendingProbes.length) {
-      pendingProbes[nextProbe++]!({ stdout: JSON.stringify({ loggedIn: true, email: "person@example.test" }), stderr: "" });
-    }
-    const recovered = store.readMeta("s_recover");
-    if (recovered && !recovered.providerAuthBlock && recovered.status !== "input_required") break;
-    await delay(10);
-  }
-  const recovered = store.readMeta("s_recover")!;
-  assert.equal(recovered.providerAuthBlock, undefined, "post-sign-in recheck must accept the authenticated result");
-  assert.notEqual(recovered.status, "input_required");
-  const resolvedAuth = store.readEvents("s_recover")
-    .map((event) => event.payload)
-    .filter((payload) => payload.kind === "permission_resolved")
-    .at(-1);
-  assert.equal(resolvedAuth?.kind, "permission_resolved");
-  assert.equal(resolvedAuth.optionId, "auth:login");
-  assert.ok(driverLaunches >= 2, `expected s_recover and s_launch to launch drivers (>=2), got ${driverLaunches}`);
-
-  // Contrast case (no sign-in): an inconclusive concurrent inspection returning "{}" must NOT
-  // suppress a confirmed sign-out on a launching session.
-  const launchWithInspection = mgr.start({
-    sessionId: "s_launch_signout",
-    workspaceId: "ws_1",
-    workspacePath: root,
-    agentId: "claude-code",
-    command: "claude",
-    args: [],
-    env: sharedEnv,
-    useWorktree: false,
-    driver: "claude-code",
-    context: { kind: "native" },
-  });
-  for (let i = 0; i < 100 && pendingProbes.length <= nextProbe; i++) await delay(10);
-  const launchProbeIndex = nextProbe++;
-  const concurrentInspect = controller.inspect!(store.readMeta("s_recover")!);
-  for (let i = 0; i < 100 && pendingProbes.length <= nextProbe; i++) await delay(10);
-  const inspectProbeIndex = nextProbe++;
-
-  // Inconclusive inspection completes first; confirmed sign-out completes second.
-  pendingProbes[inspectProbeIndex]!({ stdout: "{}", stderr: "" });
-  assert.equal((await concurrentInspect).observation.status, "unknown");
-  pendingProbes[launchProbeIndex]!({ stdout: JSON.stringify({ loggedIn: false }), stderr: "" });
-  assert.equal(await launchWithInspection, false, "confirmed sign-out must still park the launch after an inconclusive inspection");
-  assert.ok(store.readMeta("s_launch_signout")?.providerAuthBlock, "s_launch_signout must record an authentication block");
-});
-
 test("stale launch denial across inconclusive inspection does not invalidate first Retry after terminal sign-in", async (t) => {
   const root = mkdtempSync(join(tmpdir(), "wollipog-terminal-retry-auth-"));
   chmodSync(root, 0o700);
@@ -872,260 +676,6 @@ test("stale launch denial across inconclusive inspection does not invalidate fir
   assert.notEqual(afterRetry.status, "input_required");
 });
 
-test("older positive automatic recheck cannot clear active session recovery block after confirmed sign-out", async (t) => {
-  const root = mkdtempSync(join(tmpdir(), "wollipog-silent-recheck-signout-"));
-  chmodSync(root, 0o700);
-  t.after(() => rmSync(root, { recursive: true, force: true }));
-  const dataDir = join(root, "data");
-  const homeDir = join(root, "home");
-  mkdirSync(dataDir, { recursive: true });
-  mkdirSync(homeDir, { recursive: true });
-
-  const pendingProbes: Array<(result: { stdout: string; stderr: string }) => void> = [];
-  const controller = createRunnerProviderAuthRecovery(
-    { dataDir },
-    () => new Promise((resolve) => { pendingProbes.push(resolve); }),
-    undefined,
-    () => false,
-  );
-  const store = new SessionStore(join(dataDir, "sessions"));
-  const deliveredPrompts: string[] = [];
-  let activeCallbacks: { onAuthenticationFailure?: () => void } | undefined;
-  const driverFactory = (_driver: unknown, _options: unknown, callbacks: { onAuthenticationFailure?: () => void }) => {
-    let alive = true;
-    activeCallbacks = callbacks;
-    return {
-      pid: 4244,
-      initialize: async () => {},
-      newSession: async () => {},
-      resumeSession: async () => {},
-      prompt: async (text: string) => {
-        deliveredPrompts.push(text);
-        return { stopReason: "end_turn" as const };
-      },
-      cancel: () => {},
-      dispose: () => { alive = false; },
-      isAlive: () => alive,
-      setConfig: () => {},
-      resolvePermission: () => false,
-      agentSessionId: () => "claude-thread-silent",
-    };
-  };
-  const mgr = new SessionManager(
-    () => {},
-    () => {},
-    store,
-    "runner-test",
-    undefined,
-    driverFactory as never,
-    dataDir,
-    4,
-    undefined,
-    undefined,
-    undefined,
-    undefined,
-    undefined,
-    undefined,
-    undefined,
-    undefined,
-    undefined,
-    [],
-    undefined,
-    undefined,
-    undefined,
-    undefined,
-    undefined,
-    undefined,
-    controller,
-  );
-  t.after(() => mgr.shutdownAll());
-
-  const sharedEnv = { HOME: homeDir, CLAUDE_CONFIG_DIR: homeDir };
-  const activeStart = mgr.start({
-    sessionId: "s_active_silent",
-    workspaceId: "ws_1",
-    workspacePath: root,
-    agentId: "claude-code",
-    command: "claude",
-    args: [],
-    env: sharedEnv,
-    useWorktree: false,
-    driver: "claude-code",
-    context: { kind: "native" },
-  });
-  for (let i = 0; i < 100 && pendingProbes.length < 1; i++) await delay(10);
-  pendingProbes[0]!({ stdout: JSON.stringify({ loggedIn: true, email: "person@example.test" }), stderr: "" });
-  assert.equal(await activeStart, true);
-
-  // Trigger an auth failure on the active session so silent automatic revalidation starts and
-  // holds probe #1 open; queue follow-up work while blocked.
-  activeCallbacks?.onAuthenticationFailure?.();
-  mgr.prompt("s_active_silent", "queued while signed out");
-  for (let i = 0; i < 100 && pendingProbes.length < 2; i++) await delay(10);
-  assert.equal(pendingProbes.length, 2, "silent automatic recheck must be in flight");
-
-  // User signs out and a second same-scope launch confirms loggedIn: false BEFORE probe #1 arrives.
-  const signOutLaunch = mgr.start({
-    sessionId: "s_signout_confirm",
-    workspaceId: "ws_1",
-    workspacePath: root,
-    agentId: "claude-code",
-    command: "claude",
-    args: [],
-    env: sharedEnv,
-    useWorktree: false,
-    driver: "claude-code",
-    context: { kind: "native" },
-  });
-  for (let i = 0; i < 100 && pendingProbes.length < 3; i++) await delay(10);
-  assert.equal(pendingProbes.length, 3);
-  pendingProbes[2]!({ stdout: JSON.stringify({ loggedIn: false }), stderr: "" });
-  assert.equal(await signOutLaunch, false);
-
-  // Now release the older matching positive probe from silent automatic recovery.
-  pendingProbes[1]!({ stdout: JSON.stringify({ loggedIn: true, email: "person@example.test" }), stderr: "" });
-  await delay(100);
-
-  const stillBlocked = store.readMeta("s_active_silent")!;
-  assert.ok(stillBlocked.providerAuthBlock, "active session must stay blocked after newer confirmed sign-out");
-  assert.equal(stillBlocked.status, "input_required");
-  assert.deepEqual(deliveredPrompts, [], "queued work must stay parked while the scope is signed out");
-});
-
-test("positive automatic recheck resolved while canceled turn settles cannot clear recovery after sign-out", async (t) => {
-  const root = mkdtempSync(join(tmpdir(), "wollipog-settle-signout-"));
-  chmodSync(root, 0o700);
-  t.after(() => rmSync(root, { recursive: true, force: true }));
-  const dataDir = join(root, "data");
-  const homeDir = join(root, "home");
-  mkdirSync(dataDir, { recursive: true });
-  mkdirSync(homeDir, { recursive: true });
-
-  const pendingProbes: Array<(result: { stdout: string; stderr: string }) => void> = [];
-  const controller = createRunnerProviderAuthRecovery(
-    { dataDir },
-    () => new Promise((resolve) => { pendingProbes.push(resolve); }),
-    undefined,
-    () => false,
-  );
-  const store = new SessionStore(join(dataDir, "sessions"));
-  const deliveredPrompts: string[] = [];
-  let activeCallbacks: { onAuthenticationFailure?: () => void } | undefined;
-  let releaseRunningTurn!: () => void;
-  let markRunningTurnStarted!: () => void;
-  const runningTurnStarted = new Promise<void>((resolve) => { markRunningTurnStarted = resolve; });
-  const runningTurnGate = new Promise<void>((resolve) => { releaseRunningTurn = resolve; });
-  const driverFactory = (_driver: unknown, _options: unknown, callbacks: { onAuthenticationFailure?: () => void }) => {
-    let alive = true;
-    activeCallbacks = callbacks;
-    return {
-      pid: 4245,
-      initialize: async () => {},
-      newSession: async () => {},
-      resumeSession: async () => {},
-      prompt: async (text: string) => {
-        deliveredPrompts.push(text);
-        if (text === "in-flight turn") {
-          markRunningTurnStarted();
-          await runningTurnGate;
-        }
-        return { stopReason: "end_turn" as const };
-      },
-      cancel: () => {},
-      dispose: () => { alive = false; },
-      isAlive: () => alive,
-      setConfig: () => {},
-      resolvePermission: () => false,
-      agentSessionId: () => "claude-thread-settle",
-    };
-  };
-  const mgr = new SessionManager(
-    () => {},
-    () => {},
-    store,
-    "runner-test",
-    undefined,
-    driverFactory as never,
-    dataDir,
-    4,
-    undefined,
-    undefined,
-    undefined,
-    undefined,
-    undefined,
-    undefined,
-    undefined,
-    undefined,
-    undefined,
-    [],
-    undefined,
-    undefined,
-    undefined,
-    undefined,
-    undefined,
-    undefined,
-    controller,
-  );
-  t.after(() => {
-    releaseRunningTurn?.();
-    mgr.shutdownAll();
-  });
-
-  const sharedEnv = { HOME: homeDir, CLAUDE_CONFIG_DIR: homeDir };
-  const activeStart = mgr.start({
-    sessionId: "s_active_settle",
-    workspaceId: "ws_1",
-    workspacePath: root,
-    agentId: "claude-code",
-    command: "claude",
-    args: [],
-    env: sharedEnv,
-    useWorktree: false,
-    driver: "claude-code",
-    context: { kind: "native" },
-  });
-  for (let i = 0; i < 100 && pendingProbes.length < 1; i++) await delay(10);
-  pendingProbes[0]!({ stdout: JSON.stringify({ loggedIn: true, email: "person@example.test" }), stderr: "" });
-  assert.equal(await activeStart, true);
-
-  // Start a running turn, hold it pending, trigger auth failure, and queue a follow-up prompt.
-  mgr.prompt("s_active_settle", "in-flight turn");
-  await runningTurnStarted;
-  activeCallbacks?.onAuthenticationFailure?.();
-  mgr.prompt("s_active_settle", "queued while turn settles");
-  for (let i = 0; i < 100 && pendingProbes.length < 2; i++) await delay(10);
-  assert.equal(pendingProbes.length, 2, "silent automatic recheck must be in flight");
-
-  // Resolve the silent probe as authenticated WHILE the canceled turn is still pending.
-  pendingProbes[1]!({ stdout: JSON.stringify({ loggedIn: true, email: "person@example.test" }), stderr: "" });
-  await delay(30);
-
-  // Before the turn settles, a second same-scope launch confirms sign-out.
-  const signOutLaunch = mgr.start({
-    sessionId: "s_signout_during_settle",
-    workspaceId: "ws_1",
-    workspacePath: root,
-    agentId: "claude-code",
-    command: "claude",
-    args: [],
-    env: sharedEnv,
-    useWorktree: false,
-    driver: "claude-code",
-    context: { kind: "native" },
-  });
-  for (let i = 0; i < 100 && pendingProbes.length < 3; i++) await delay(10);
-  pendingProbes[2]!({ stdout: JSON.stringify({ loggedIn: false }), stderr: "" });
-  assert.equal(await signOutLaunch, false);
-
-  // Now let the canceled turn settle.
-  releaseRunningTurn();
-  await delay(100);
-
-  const stillBlocked = store.readMeta("s_active_settle")!;
-  assert.ok(stillBlocked.providerAuthBlock, "recovery block must remain when sign-out arrived during turn settlement");
-  assert.equal(stillBlocked.status, "input_required");
-  assert.deepEqual(deliveredPrompts, ["in-flight turn"], "queued prompt must never reach the driver after sign-out");
-});
 
 test("identity mismatch on another same-scope session does not invalidate a valid Retry", async (t) => {
   const root = mkdtempSync(join(tmpdir(), "wollipog-mismatch-retry-"));
@@ -1253,164 +803,8 @@ test("identity mismatch on another same-scope session does not invalidate a vali
   assert.equal(store.readMeta("s_acct_b")?.providerAuthBlock?.identityMismatch, true, "Session B must stay blocked for identity mismatch");
 });
 
-test("skipping an unsettled older sibling during Retry does not bypass a sign-out check for the target", async (t) => {
-  const root = mkdtempSync(join(tmpdir(), "wollipog-sibling-skip-signout-"));
-  chmodSync(root, 0o700);
-  t.after(() => rmSync(root, { recursive: true, force: true }));
-  const dataDir = join(root, "data");
-  const homeDir = join(root, "home");
-  mkdirSync(dataDir, { recursive: true });
-  mkdirSync(homeDir, { recursive: true });
-
-  const pendingProbes: Array<(result: { stdout: string; stderr: string }) => void> = [];
-  const controller = createRunnerProviderAuthRecovery(
-    { dataDir },
-    () => new Promise((resolve) => { pendingProbes.push(resolve); }),
-    undefined,
-    () => false,
-  );
-  const store = new SessionStore(join(dataDir, "sessions"));
-  const targetPrompts: string[] = [];
-  const callbacksByTurn = new Map<string, { onAuthenticationFailure?: () => void }>();
-  let releaseOlderTurn!: () => void;
-  let markOlderTurnStarted!: () => void;
-  const olderTurnStarted = new Promise<void>((resolve) => { markOlderTurnStarted = resolve; });
-  const olderTurnGate = new Promise<void>((resolve) => { releaseOlderTurn = resolve; });
-  let driverSeq = 0;
-  const driverFactory = (_driver: unknown, _options: unknown, callbacks: { onAuthenticationFailure?: () => void }) => {
-    const id = ++driverSeq;
-    const role = id === 1 ? "older" : "target";
-    callbacksByTurn.set(role, callbacks);
-    let alive = true;
-    return {
-      pid: 4300 + id,
-      initialize: async () => {},
-      newSession: async () => {},
-      resumeSession: async () => {},
-      prompt: async (text: string) => {
-        if (role === "older" && text === "stuck older turn") {
-          markOlderTurnStarted();
-          await olderTurnGate;
-        } else if (role === "target") {
-          targetPrompts.push(text);
-        }
-        return { stopReason: "end_turn" as const };
-      },
-      cancel: () => {},
-      dispose: () => { alive = false; },
-      isAlive: () => alive,
-      setConfig: () => {},
-      resolvePermission: () => false,
-      agentSessionId: () => `claude-thread-${role}`,
-    };
-  };
-  const mgr = new SessionManager(
-    () => {},
-    () => {},
-    store,
-    "runner-test",
-    undefined,
-    driverFactory as never,
-    dataDir,
-    4,
-    undefined,
-    undefined,
-    undefined,
-    undefined,
-    undefined,
-    undefined,
-    undefined,
-    undefined,
-    undefined,
-    [],
-    undefined,
-    undefined,
-    undefined,
-    undefined,
-    undefined,
-    undefined,
-    controller,
-  );
-  t.after(() => {
-    releaseOlderTurn?.();
-    mgr.shutdownAll();
-  });
-
-  const sharedEnv = { HOME: homeDir, CLAUDE_CONFIG_DIR: homeDir };
-  const baseSpec = {
-    workspaceId: "ws_1",
-    workspacePath: root,
-    agentId: "claude-code",
-    command: "claude",
-    args: [],
-    env: sharedEnv,
-    useWorktree: false,
-    driver: "claude-code" as const,
-    context: { kind: "native" as const },
-  };
-
-  // Older sibling is created FIRST so SessionStore.listSessions visits it before the newer target.
-  const startOlder = mgr.start({ ...baseSpec, sessionId: "s_older_sibling" });
-  for (let i = 0; i < 100 && pendingProbes.length < 1; i++) await delay(10);
-  pendingProbes[0]!({ stdout: JSON.stringify({ loggedIn: true, email: "account-a@example.test" }), stderr: "" });
-  assert.equal(await startOlder, true);
-  await delay(5);
-
-  const startTarget = mgr.start({ ...baseSpec, sessionId: "s_newer_target" });
-  for (let i = 0; i < 100 && pendingProbes.length < 2; i++) await delay(10);
-  pendingProbes[1]!({ stdout: JSON.stringify({ loggedIn: true, email: "account-a@example.test" }), stderr: "" });
-  assert.equal(await startTarget, true);
-
-  // Park the newer target FIRST so it legitimately owns the surfaced input_required recovery card,
-  // and queue follow-up work on it.
-  callbacksByTurn.get("target")?.onAuthenticationFailure?.();
-  mgr.prompt("s_newer_target", "queued target prompt after sign-out");
-  for (let i = 0; i < 100 && pendingProbes.length < 3; i++) await delay(10);
-  // Fail the silent recheck so the authentication card surfaces on s_newer_target.
-  pendingProbes[2]!({ stdout: JSON.stringify({ loggedIn: false }), stderr: "" });
-  for (let i = 0; i < 100 && !store.readMeta("s_newer_target")?.pendingApproval; i++) await delay(10);
-  const targetMeta = store.readMeta("s_newer_target")!;
-  assert.ok(targetMeta.providerAuthBlock, "s_newer_target must be parked");
-  assert.equal(targetMeta.status, "input_required");
-  const targetRequestId = targetMeta.pendingApproval!.requestId;
-
-  // Now park the older sibling (which sorts earlier in listSessions) with a stuck unsettled turn.
-  mgr.prompt("s_older_sibling", "stuck older turn");
-  await olderTurnStarted;
-  callbacksByTurn.get("older")?.onAuthenticationFailure?.();
-  for (let i = 0; i < 100 && !store.readMeta("s_older_sibling")?.providerAuthBlock; i++) await delay(10);
-  await delay(30);
-  let nextProbe = 3;
-  while (nextProbe < pendingProbes.length) {
-    pendingProbes[nextProbe++]!({ stdout: JSON.stringify({ loggedIn: false }), stderr: "" });
-  }
-  await delay(30);
-
-  // Trigger Retry on the newer target; resolve its probe positively so completeProviderAuthentication
-  // visits s_older_sibling first and waits on its stuck turn settlement.
-  mgr.resolvePermission("s_newer_target", targetRequestId, "auth:revalidate", undefined, { kind: "user", userId: "usr_1" });
-  for (let i = 0; i < 100 && pendingProbes.length <= nextProbe; i++) await delay(10);
-  pendingProbes[nextProbe++]!({ stdout: JSON.stringify({ loggedIn: true, email: "account-a@example.test" }), stderr: "" });
-
-  // While completeProviderAuthentication is waiting on s_older_sibling's stuck turn, a third
-  // same-scope launch confirms sign-out.
-  await delay(50);
-  const signOutLaunch = mgr.start({ ...baseSpec, sessionId: "s_third_signout" });
-  for (let i = 0; i < 100 && pendingProbes.length <= nextProbe; i++) await delay(10);
-  pendingProbes[nextProbe++]!({ stdout: JSON.stringify({ loggedIn: false }), stderr: "" });
-  assert.equal(await signOutLaunch, false);
-
-  // Wait past s_older_sibling's 2.5s settlement timeout so the loop skips s_older_sibling and
-  // reaches s_newer_target; s_newer_target must NOT clear its block or drain its queued prompt.
-  await delay(2_800);
-  const targetAfter = store.readMeta("s_newer_target")!;
-  assert.ok(targetAfter.providerAuthBlock, "target session must keep its recovery block after sign-out during skipped sibling wait");
-  assert.equal(targetAfter.status, "input_required");
-  assert.deepEqual(targetPrompts, [], "target queued prompt must never reach the driver after sign-out");
-});
-
-test("newer contradicting account mismatch fences older positive recovery proof", async (t) => {
-  const root = mkdtempSync(join(tmpdir(), "wollipog-contradicting-mismatch-"));
+test("pinned relaunch bypasses positive auth cache and parks on identity mismatch across overlapping account switches", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "wollipog-pinned-relaunch-"));
   chmodSync(root, 0o700);
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const dataDir = join(root, "data");
@@ -1427,12 +821,10 @@ test("newer contradicting account mismatch fences older positive recovery proof"
   );
   const store = new SessionStore(join(dataDir, "sessions"));
   const deliveredPrompts: string[] = [];
-  let activeCallbacks: { onAuthenticationFailure?: () => void } | undefined;
-  const driverFactory = (_driver: unknown, _options: unknown, callbacks: { onAuthenticationFailure?: () => void }) => {
+  const driverFactory = () => {
     let alive = true;
-    if (!activeCallbacks) activeCallbacks = callbacks;
     return {
-      pid: 4310,
+      pid: 4320,
       initialize: async () => {},
       newSession: async () => {},
       resumeSession: async () => {},
@@ -1445,7 +837,7 @@ test("newer contradicting account mismatch fences older positive recovery proof"
       isAlive: () => alive,
       setConfig: () => {},
       resolvePermission: () => false,
-      agentSessionId: () => "claude-thread-contradict",
+      agentSessionId: () => "claude-thread-pinned",
     };
   };
   const mgr = new SessionManager(
@@ -1490,37 +882,31 @@ test("newer contradicting account mismatch fences older positive recovery proof"
     context: { kind: "native" as const },
   };
 
-  // Both sessions record account A as their expected baseline identity.
-  const startActive = mgr.start({ ...baseSpec, sessionId: "s_active_expects_a" });
+  // Record account A on the pinned session, then stop it.
+  const firstStart = mgr.start({ ...baseSpec, sessionId: "s_pinned_a" });
   for (let i = 0; i < 100 && pendingProbes.length < 1; i++) await delay(10);
   pendingProbes[0]!({ stdout: JSON.stringify({ loggedIn: true, email: "account-a@example.test" }), stderr: "" });
-  assert.equal(await startActive, true);
+  assert.equal(await firstStart, true);
+  assert.ok(store.readMeta("s_pinned_a")?.providerCredentialIdentityId);
+  mgr.stop("s_pinned_a");
 
-  const startOther = mgr.start({ ...baseSpec, sessionId: "s_other_expects_a" });
+  // Relaunch s_pinned_a with a queued prompt; hold its probe (will report account B).
+  mgr.prompt("s_pinned_a", "must not run under mismatched account");
   for (let i = 0; i < 100 && pendingProbes.length < 2; i++) await delay(10);
-  pendingProbes[1]!({ stdout: JSON.stringify({ loggedIn: true, email: "account-a@example.test" }), stderr: "" });
-  assert.equal(await startOther, true);
-  mgr.stop("s_other_expects_a");
+  assert.equal(pendingProbes.length, 2, "pinned relaunch must run a live probe");
 
-  // Active session hits auth failure and starts silent recheck (probe #2 held open with stale A).
-  activeCallbacks?.onAuthenticationFailure?.();
-  mgr.prompt("s_active_expects_a", "queued while account switched to B");
+  // Before s_pinned_a's probe resolves, a newer same-home launch confirms account C.
+  const newerStart = mgr.start({ ...baseSpec, sessionId: "s_newer_c" });
   for (let i = 0; i < 100 && pendingProbes.length < 3; i++) await delay(10);
-  assert.equal(pendingProbes.length, 3);
+  pendingProbes[2]!({ stdout: JSON.stringify({ loggedIn: true, email: "account-c@example.test" }), stderr: "" });
+  assert.equal(await newerStart, true);
 
-  // Credential home switches to account B; s_other_expects_a relaunches, observes B, and parks on mismatch.
-  mgr.prompt("s_other_expects_a", "relaunch on account B");
-  for (let i = 0; i < 100 && pendingProbes.length < 4; i++) await delay(10);
-  pendingProbes[3]!({ stdout: JSON.stringify({ loggedIn: true, email: "account-b@example.test" }), stderr: "" });
-  for (let i = 0; i < 100 && !store.readMeta("s_other_expects_a")?.providerAuthBlock?.identityMismatch; i++) await delay(10);
-  assert.equal(store.readMeta("s_other_expects_a")?.providerAuthBlock?.identityMismatch, true);
-
-  // Release the older account A result for s_active_expects_a; it must be fenced as stale/unknown.
-  pendingProbes[2]!({ stdout: JSON.stringify({ loggedIn: true, email: "account-a@example.test" }), stderr: "" });
-  await delay(100);
-
-  const activeAfter = store.readMeta("s_active_expects_a")!;
-  assert.ok(activeAfter.providerAuthBlock, "active session must stay blocked after newer probe verified account B");
-  assert.equal(activeAfter.status, "input_required");
-  assert.deepEqual(deliveredPrompts, [], "no queued work may reach the driver after newer contradicting account B");
+  // Now release s_pinned_a's probe reporting account B; it must NOT be converted to unknown and
+  // bypass the identity check — it must park s_pinned_a on mismatch and never deliver the prompt.
+  pendingProbes[1]!({ stdout: JSON.stringify({ loggedIn: true, email: "account-b@example.test" }), stderr: "" });
+  for (let i = 0; i < 100 && !store.readMeta("s_pinned_a")?.providerAuthBlock?.identityMismatch; i++) await delay(10);
+  const pinnedAfter = store.readMeta("s_pinned_a")!;
+  assert.equal(pinnedAfter.providerAuthBlock?.identityMismatch, true, "pinned relaunch must park on mismatch");
+  assert.equal(pinnedAfter.status, "input_required");
+  assert.deepEqual(deliveredPrompts, [], "queued prompt must never reach the driver under a mismatched account");
 });

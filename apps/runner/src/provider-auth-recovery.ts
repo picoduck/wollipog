@@ -95,15 +95,6 @@ export interface ProviderAuthRecoveryController {
   inspect?(meta: SessionMeta, observer?: ProviderProcessObserver): Promise<ProviderAuthIdentityInspection>;
   /** Optional cache invalidation hook called when a scope parks on an authentication error. */
   invalidateScope?(scopeId: string): void;
-  /** Monotonic sequence counter for probes; lets callers detect scope invalidation across awaits. */
-  probeSequence?(): number;
-  /** True while `observation` (from a probe started after `probeSeqBefore`) has neither been
-   * superseded by a newer invalidation/sign-out nor contradicted by a newer authenticated identity. */
-  isObservationStillCurrent?(
-    scopeId: string,
-    probeSeqBefore: number,
-    observation: ProviderAuthObservation,
-  ): boolean;
   startLogin(meta: SessionMeta): Promise<"completed" | "cancelled" | "failed">;
   cancel(scopeId: string): boolean;
 }
@@ -436,54 +427,21 @@ function codexIdentity(meta: SessionMeta, digestKey?: DigestKey): string | undef
   return undefined;
 }
 
-function authenticatedObservationsAgree(
-  newer: ProviderAuthObservation,
-  older: ProviderAuthObservation,
-): boolean {
-  if (newer === older) return true;
-  if (!newer.identityId && !newer.identityEvidence && !older.identityId && !older.identityEvidence) {
-    return newer.billing === older.billing;
-  }
-  return compareProviderAuthIdentity(newer.identityId, newer.identityEvidence, older).matches;
-}
+const MAX_POSITIVE_AUTH_CACHE_ENTRIES = 64;
 
 class NativeProviderAuthRecovery implements ProviderAuthRecoveryController {
   private readonly spawn: typeof spawnAgent;
   private readonly kill: typeof killTree;
   private readonly customSpawn: boolean;
   private readonly loginAccounts = new Map<string, { accountId: string; attempt: symbol }>();
-  /** In-flight auth revalidations coalesced by scope + invalidation floor + fingerprint so
-   * concurrent launches/relaunch campaigns share one provider CLI status check instead of spawning
-   * N duplicates. */
-  private readonly inFlightRevalidations = new Map<string, {
-    scopeId: string;
-    probeSeq: number;
-    promise: Promise<ProviderAuthObservation>;
-    proofs: Promise<boolean>[];
-  }>();
-  /** Monotonic sequence assigned when each status probe starts so non-authenticated results only
-   * invalidate probes started at or before them, never newer probes (such as Retry after terminal
-   * sign-in). */
-  private nextProbeSeq = 0;
-  /** Highest probe sequence known to be invalid per scope. Any probe with `probeSeq <= floor`
-   * cannot return or cache a positive observation. */
-  private readonly invalidatedThroughSeq = new Map<string, number>();
-  /** Latest authenticated observation per scope (by highest probeSeq), so an older probe whose
-   * identity contradicts a newer authenticated observation is fenced as unknown while probes that
-   * agree on the same identity remain valid. */
-  private readonly latestAuthenticatedByScope = new Map<string, {
-    probeSeq: number;
-    observation: ProviderAuthObservation;
-  }>();
-  /** Monotonic per-scope sign-in counter bumped ONLY when a managed sign-in completes, so stale
-   * pre-sign-in negative probes are discarded without letting inconclusive inspections suppress a
-   * confirmed sign-out when no sign-in occurred. */
-  private readonly signInGeneration = new Map<string, number>();
-  /** Short-TTL positive auth cache keyed by scope, binary stat, credential-env digest, and
-   * credential-file stats so consecutive launches within 30s skip spawning status probes. */
+  /** Monotonic per-scope generation counter gating positive-cache writes so an in-flight probe
+   * started before invalidation cannot repopulate the cache afterward. Never alters live probe
+   * return values. */
+  private readonly cacheGeneration = new Map<string, number>();
+  /** Short-TTL positive auth cache keyed by scope + credential/binary/file fingerprint so
+   * consecutive unpinned new-session launches within 30s skip spawning status probes. */
   private readonly positiveAuthCache = new Map<string, {
-    fingerprint: string;
-    probeSeq: number;
+    scopeId: string;
     observation: ProviderAuthObservation;
     expiresAt: number;
   }>();
@@ -504,80 +462,33 @@ class NativeProviderAuthRecovery implements ProviderAuthRecoveryController {
     this.customSpawn = deps.spawn !== undefined;
   }
 
-  private invalidateScopeThrough(scopeId: string, throughSeq: number): void {
-    const prev = this.invalidatedThroughSeq.get(scopeId) ?? 0;
-    const floor = Math.max(prev, throughSeq);
-    if (floor > prev) {
-      this.invalidatedThroughSeq.set(scopeId, floor);
-    }
-    const cached = this.positiveAuthCache.get(scopeId);
-    if (cached && cached.probeSeq <= floor) {
-      this.positiveAuthCache.delete(scopeId);
-    }
-    const latestAuth = this.latestAuthenticatedByScope.get(scopeId);
-    if (latestAuth && latestAuth.probeSeq <= floor) {
-      this.latestAuthenticatedByScope.delete(scopeId);
-    }
-    for (const [key, entry] of this.inFlightRevalidations) {
-      if (entry.scopeId === scopeId && entry.probeSeq <= floor) {
-        this.inFlightRevalidations.delete(key);
-      }
-    }
-  }
-
-  private bumpSignInGeneration(scopeId: string): number {
-    const next = (this.signInGeneration.get(scopeId) ?? 0) + 1;
-    this.signInGeneration.set(scopeId, next);
-    return next;
-  }
-
-  /** Drop any cached positive auth result and fence all probes started so far for a credential
-   * scope (called on sign-in, live provider auth failure, or explicit recovery). */
+  /** Drop cached positive auth entries for `scopeId` and advance its cache generation so any
+   * in-flight probe from an earlier generation will not write back into the cache. */
   invalidateScope(scopeId: string): void {
-    this.invalidateScopeThrough(scopeId, this.nextProbeSeq);
-  }
-
-  probeSequence(): number {
-    return this.nextProbeSeq;
-  }
-
-  isObservationStillCurrent(
-    scopeId: string,
-    probeSeqBefore: number,
-    observation: ProviderAuthObservation,
-  ): boolean {
-    if ((this.invalidatedThroughSeq.get(scopeId) ?? 0) > probeSeqBefore) {
-      return false;
+    this.cacheGeneration.set(scopeId, (this.cacheGeneration.get(scopeId) ?? 0) + 1);
+    for (const [key, entry] of this.positiveAuthCache) {
+      if (entry.scopeId === scopeId) this.positiveAuthCache.delete(key);
     }
-    if (observation.status === "authenticated") {
-      const latestAuth = this.latestAuthenticatedByScope.get(scopeId);
-      if (latestAuth && latestAuth.probeSeq > probeSeqBefore &&
-          !authenticatedObservationsAgree(latestAuth.observation, observation)) {
-        return false;
+  }
+
+  private writePositiveAuthCache(cacheKey: string, scopeId: string, observation: ProviderAuthObservation): void {
+    const now = Date.now();
+    if (this.positiveAuthCache.size >= MAX_POSITIVE_AUTH_CACHE_ENTRIES && !this.positiveAuthCache.has(cacheKey)) {
+      for (const [key, entry] of this.positiveAuthCache) {
+        if (entry.expiresAt <= now) this.positiveAuthCache.delete(key);
+      }
+      while (this.positiveAuthCache.size >= MAX_POSITIVE_AUTH_CACHE_ENTRIES) {
+        const oldest = this.positiveAuthCache.keys().next().value;
+        if (oldest === undefined) break;
+        this.positiveAuthCache.delete(oldest);
       }
     }
-    return true;
-  }
-
-  private recordOrFenceAuthenticatedObservation(
-    scopeId: string,
-    probeSeq: number,
-    observation: ProviderAuthObservation,
-  ): boolean {
-    if (probeSeq <= (this.invalidatedThroughSeq.get(scopeId) ?? 0)) {
-      return false;
-    }
-    const latestAuth = this.latestAuthenticatedByScope.get(scopeId);
-    if (latestAuth && latestAuth.probeSeq > probeSeq) {
-      return authenticatedObservationsAgree(latestAuth.observation, observation);
-    }
-    this.latestAuthenticatedByScope.set(scopeId, { probeSeq, observation });
-    const cached = this.positiveAuthCache.get(scopeId);
-    if (cached && cached.probeSeq < probeSeq &&
-        !authenticatedObservationsAgree(observation, cached.observation)) {
-      this.positiveAuthCache.delete(scopeId);
-    }
-    return true;
+    this.positiveAuthCache.delete(cacheKey);
+    this.positiveAuthCache.set(cacheKey, {
+      scopeId,
+      observation,
+      expiresAt: now + 30_000,
+    });
   }
 
   private fileStatFingerprint(path: string): string {
@@ -590,6 +501,7 @@ class NativeProviderAuthRecovery implements ProviderAuthRecoveryController {
   }
 
   private authCacheFingerprint(scope: ProviderCredentialScope, meta: SessionMeta): string | null {
+    if (meta.context.kind !== "native") return null;
     let argsJson: string;
     try {
       argsJson = JSON.stringify(providerArgs(meta, []));
@@ -611,18 +523,16 @@ class NativeProviderAuthRecovery implements ProviderAuthRecoveryController {
           join(leaseEnv.CODEX_HOME ?? join(home, ".codex"), "config.toml"),
         ];
     const credEnvNames = scope.provider === "claude" ? CLAUDE_CREDENTIAL_ENV : CODEX_CREDENTIAL_ENV;
-    // Bind both cache and coalescing keys to a digest of the actual configured credential values
-    // (never storing raw secret values) so rotating a key under the same variable name misses
-    // immediately and cannot reuse a prior identity observation.
+    // Bind the cache key to a digest of the actual configured credential values (never storing raw
+    // secret values) so rotating a key under the same variable name misses immediately and cannot
+    // reuse a prior identity observation.
     const credEnvDigest = digest(
       credEnvNames.map((name) => [name, meta.env[name] ?? null]),
       this.digestKey,
     );
     return [
-      meta.context.kind,
-      meta.context.kind === "wsl" ? meta.context.distro : "",
       meta.command,
-      meta.context.kind === "native" ? this.fileStatFingerprint(meta.command) : "",
+      this.fileStatFingerprint(meta.command),
       argsJson,
       credEnvDigest,
       ...credPaths.map((p) => this.fileStatFingerprint(p)),
@@ -738,107 +648,52 @@ class NativeProviderAuthRecovery implements ProviderAuthRecoveryController {
     const useRealCache = !this.injectedRun && !this.customSpawn;
     const fingerprint = useRealCache ? this.authCacheFingerprint(scope, meta) : null;
     const cacheable = useRealCache && fingerprint !== null;
-    const startedInvalidationFloor = this.invalidatedThroughSeq.get(scope.id) ?? 0;
-    const startedSignInGeneration = this.signInGeneration.get(scope.id) ?? 0;
+    const cacheKey = cacheable ? `${scope.id}\u0000${fingerprint}` : "";
+    const startedGeneration = this.cacheGeneration.get(scope.id) ?? 0;
     if (cacheable && !options.fresh) {
-      const cached = this.positiveAuthCache.get(scope.id);
-      if (cached && cached.fingerprint === fingerprint && Date.now() < cached.expiresAt &&
-          cached.probeSeq > startedInvalidationFloor) {
-        return cached.observation;
+      const cached = this.positiveAuthCache.get(cacheKey);
+      if (cached) {
+        if (Date.now() < cached.expiresAt) return cached.observation;
+        this.positiveAuthCache.delete(cacheKey);
       }
     }
-    const flightKey = cacheable ? `${scope.id}\u0000${startedInvalidationFloor}\u0000${fingerprint}` : "";
-    if (cacheable && !options.fresh) {
-      const existing = this.inFlightRevalidations.get(flightKey);
-      if (existing) {
-        for (const proof of existing.proofs) observer?.onProcess(proof);
-        return existing.promise;
+    let observation: ProviderAuthObservation;
+    try {
+      if (scope.provider === "claude") {
+        const result = await this.runExact(meta, meta.command, providerArgs(meta, ["auth", "status"]), 15_000, 64 * 1024, observer);
+        observation = claudeObservation(result, this.digestKey, this.evidenceVersion);
+      } else {
+        const status = await this.runExact(meta, meta.command, providerArgs(meta, ["login", "status"]), 15_000, 64 * 1024, observer);
+        const identityId = codexIdentity(meta, this.digestKey);
+        observation = { status: "authenticated", billing: scope.configuredCredential ? "api" : codexBilling(status), ...(identityId ? { identityId } : {}) };
       }
-    }
-    const probeSeq = ++this.nextProbeSeq;
-    const proofs: Promise<boolean>[] = [];
-    const fanOutObserver: ProviderProcessObserver = {
-      onProcess: (proof) => {
-        proofs.push(proof);
-        observer?.onProcess(proof);
-      },
-    };
-    const run = (async (): Promise<ProviderAuthObservation> => {
-      let observation: ProviderAuthObservation;
-      try {
-        if (scope.provider === "claude") {
-          const result = await this.runExact(meta, meta.command, providerArgs(meta, ["auth", "status"]), 15_000, 64 * 1024, fanOutObserver);
-          observation = claudeObservation(result, this.digestKey, this.evidenceVersion);
-        } else {
-          const status = await this.runExact(meta, meta.command, providerArgs(meta, ["login", "status"]), 15_000, 64 * 1024, fanOutObserver);
-          const identityId = codexIdentity(meta, this.digestKey);
-          observation = { status: "authenticated", billing: scope.configuredCredential ? "api" : codexBilling(status), ...(identityId ? { identityId } : {}) };
-        }
-      } catch (error) {
-        // Exit status alone is not authentication evidence: old CLIs without the status subcommand,
-        // transient provider failures, and a real sign-out can all be numeric non-zero exits. Claude
-        // sometimes still emits its structured status payload before that exit, so accept only that
-        // positive provider-native evidence and otherwise remain unknown/fail closed.
-        if (scope.provider === "claude" && error && typeof error === "object" && "stdout" in error) {
-          const stdout = (error as { stdout?: unknown }).stdout;
-          if (typeof stdout === "string") {
-            observation = claudeObservation({ stdout, stderr: "" }, this.digestKey, this.evidenceVersion);
-          } else {
-            observation = { status: "unknown" };
-          }
+    } catch (error) {
+      // Exit status alone is not authentication evidence: old CLIs without the status subcommand,
+      // transient provider failures, and a real sign-out can all be numeric non-zero exits. Claude
+      // sometimes still emits its structured status payload before that exit, so accept only that
+      // positive provider-native evidence and otherwise remain unknown/fail closed.
+      if (scope.provider === "claude" && error && typeof error === "object" && "stdout" in error) {
+        const stdout = (error as { stdout?: unknown }).stdout;
+        if (typeof stdout === "string") {
+          observation = claudeObservation({ stdout, stderr: "" }, this.digestKey, this.evidenceVersion);
         } else {
           observation = { status: "unknown" };
         }
-      }
-      if (observation.status === "authenticated") {
-        // Any probe started at or before the scope's invalidation floor, or contradicted by a
-        // newer authenticated observation for a different account, is stale and must neither cache
-        // nor return authenticated evidence. Probes agreeing with the latest identity stay valid.
-        if (!this.recordOrFenceAuthenticatedObservation(scope.id, probeSeq, observation)) {
-          return { status: "unknown" };
-        }
-        if (cacheable) {
-          const cached = this.positiveAuthCache.get(scope.id);
-          if (!cached || probeSeq >= cached.probeSeq) {
-            this.positiveAuthCache.set(scope.id, {
-              fingerprint: fingerprint!,
-              probeSeq,
-              observation,
-              expiresAt: Date.now() + 30_000,
-            });
-          }
-        }
-        return observation;
-      }
-      // Advance the invalidation floor only through THIS probe's start sequence so newer probes
-      // (such as an explicit Retry started after terminal sign-in) are never clobbered by a
-      // delayed older denial, while older positive probes (probeSeq <= this probeSeq) are fenced.
-      // For Claude, only confirmed `unauthenticated` advances the floor; an inconclusive `unknown`
-      // only clears older cached positive entries without invalidating concurrent Retry probes.
-      if (observation.status === "unauthenticated" || scope.provider !== "claude") {
-        this.invalidateScopeThrough(scope.id, probeSeq);
       } else {
-        const cached = this.positiveAuthCache.get(scope.id);
-        if (cached && cached.probeSeq <= probeSeq) this.positiveAuthCache.delete(scope.id);
-      }
-      if (observation.status === "unauthenticated" &&
-          (this.signInGeneration.get(scope.id) ?? 0) !== startedSignInGeneration) {
-        // A managed sign-in completed after this probe started; discard the stale pre-sign-in
-        // denial so launch preflight neither parks nor invalidates the post-sign-in recheck.
-        return { status: "unknown" };
-      }
-      return observation;
-    })();
-    if (cacheable && !options.fresh) {
-      this.inFlightRevalidations.set(flightKey, { scopeId: scope.id, probeSeq, promise: run, proofs });
-    }
-    try {
-      return await run;
-    } finally {
-      if (cacheable && !options.fresh && this.inFlightRevalidations.get(flightKey)?.promise === run) {
-        this.inFlightRevalidations.delete(flightKey);
+        observation = { status: "unknown" };
       }
     }
+    if (cacheable) {
+      if (observation.status === "authenticated") {
+        // Populate the cache only if the scope was not invalidated while this probe was in flight.
+        if ((this.cacheGeneration.get(scope.id) ?? 0) === startedGeneration) {
+          this.writePositiveAuthCache(cacheKey, scope.id, observation);
+        }
+      } else {
+        this.invalidateScope(scope.id);
+      }
+    }
+    return observation;
   }
 
   async inspect(meta: SessionMeta, observer?: ProviderProcessObserver): Promise<ProviderAuthIdentityInspection> {
@@ -846,8 +701,6 @@ class NativeProviderAuthRecovery implements ProviderAuthRecoveryController {
     if (scope?.provider !== "claude") {
       return { observation: await this.revalidate(meta, observer, { fresh: true }), emailSupported: false, email: null };
     }
-    const probeSeq = ++this.nextProbeSeq;
-    const startedSignInGeneration = this.signInGeneration.get(scope.id) ?? 0;
     let stdout: string;
     try {
       stdout = (await this.runExact(meta, meta.command, providerArgs(meta, ["auth", "status"]), 15_000, 64 * 1024, observer)).stdout;
@@ -857,27 +710,20 @@ class NativeProviderAuthRecovery implements ProviderAuthRecoveryController {
         ? (error as { stdout?: unknown }).stdout
         : undefined;
       if (typeof partial !== "string") {
-        const cached = this.positiveAuthCache.get(scope.id);
-        if (cached && cached.probeSeq <= probeSeq) this.positiveAuthCache.delete(scope.id);
+        this.invalidateScope(scope.id);
         return { observation: { status: "unknown" }, emailSupported: true, email: null };
       }
       stdout = partial;
     }
     const inspected = claudeInspection({ stdout, stderr: "" }, this.digestKey, this.evidenceVersion);
-    if (inspected.observation.status === "authenticated") {
-      if (!this.recordOrFenceAuthenticatedObservation(scope.id, probeSeq, inspected.observation)) {
-        return { observation: { status: "unknown" }, emailSupported: true, email: null };
-      }
-      return { ...inspected, emailSupported: true };
-    }
-    if (inspected.observation.status === "unauthenticated") {
-      this.invalidateScopeThrough(scope.id, probeSeq);
-      if ((this.signInGeneration.get(scope.id) ?? 0) !== startedSignInGeneration) {
-        return { observation: { status: "unknown" }, emailSupported: true, email: null };
-      }
+    if (inspected.observation.status !== "authenticated") {
+      this.invalidateScope(scope.id);
     } else {
-      const cached = this.positiveAuthCache.get(scope.id);
-      if (cached && cached.probeSeq <= probeSeq) this.positiveAuthCache.delete(scope.id);
+      for (const [key, entry] of this.positiveAuthCache) {
+        if (entry.scopeId === scope.id && entry.observation.identityId !== inspected.observation.identityId) {
+          this.positiveAuthCache.delete(key);
+        }
+      }
     }
     return { ...inspected, emailSupported: true };
   }
@@ -894,7 +740,6 @@ class NativeProviderAuthRecovery implements ProviderAuthRecoveryController {
       meta.env.HOME ?? homedir();
     const accountId = meta.providerAccountId ?? `default-${scope.provider}-${scope.id.slice(0, 12)}`;
     let entry: { accountId: string; attempt: symbol } | undefined;
-    let completed = false;
     try {
       entry = { accountId, attempt: Symbol("provider-login") };
       this.loginAccounts.set(scope.id, entry);
@@ -912,14 +757,11 @@ class NativeProviderAuthRecovery implements ProviderAuthRecoveryController {
         structuredCodex: scope.provider === "codex" && meta.driver === "codex-app-server" &&
           supportsStructuredCodexDeviceLogin(meta.agentVersion),
       });
-      const outcome = await operation.completion;
-      completed = outcome === "completed";
-      return outcome;
+      return await operation.completion;
     } catch {
       return "failed";
     } finally {
       if (entry && this.loginAccounts.get(scope.id) === entry) this.loginAccounts.delete(scope.id);
-      if (completed) this.bumpSignInGeneration(scope.id);
       this.invalidateScope(scope.id);
     }
   }
