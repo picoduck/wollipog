@@ -128,6 +128,7 @@ import {
   requiresClaudeManagerHook,
   policyHookRegistrationsToResend,
   provisionCodexGuard,
+  warmVerifiedGuardLaunch,
   refreshClaudeGuardProtections,
   seedManagedWorktreeGuardMemory,
   removeClaudeHookFiles,
@@ -140,6 +141,7 @@ import {
   managedWorktreeGuardSocketDirectory,
   managedWorktreeGuardSocketPath,
   verifyManagedWorktreeGuardInSandbox,
+  verifyManagedWorktreeGuardSocketDirect,
 } from "./managed-worktree-guard-socket.js";
 import { MANAGED_WORKTREE_GUARD_MODE } from "./managed-worktree-guard.js";
 import type { ManagedWorktreeProtection } from "./managed-worktree-protection.js";
@@ -599,6 +601,69 @@ async function providerAgentControlRelay(
  * running the real sidecar against it. `undefined` means the guard keeps reading its protections
  * file, exactly as before this existed. The address is never logged.
  */
+/** Once the sidecar binary has been proven end-to-end against a live abstract socket in this
+ * runner process, subsequent unsandboxed sessions verify their own live abstract socket over
+ * direct IPC (<1ms) instead of paying a fresh Node/tsx sidecar cold-start on every launch.
+ * Keyed by resolved executable + script file identity so replacing the sidecar at the same path
+ * forces a fresh full sidecar probe. */
+let provenUnsandboxedGuardLaunchKey: string | null = null;
+let unsandboxedGuardWarmup: Promise<void> | null = null;
+
+function statFileIdentity(path: string): string | null {
+  try {
+    const resolved = realpathSync(path);
+    const s = statSync(resolved, { bigint: true });
+    return `${resolved}:${s.dev}:${s.ino}:${s.mtimeNs}:${s.size}`;
+  } catch {
+    return null;
+  }
+}
+
+function unsandboxedGuardLaunchIdentity(
+  launch: { command: string; args: readonly string[] },
+  host: { isSea: boolean; scriptPath?: string },
+): string | null {
+  const commandId = statFileIdentity(launch.command);
+  if (!commandId) return null;
+  const scriptId = !host.isSea && host.scriptPath ? statFileIdentity(host.scriptPath) : "";
+  if (scriptId === null) return null;
+  return [commandId, scriptId, ...launch.args].join("\u0000");
+}
+
+/**
+ * Eagerly prove the unsandboxed guard sidecar binary once in the background after runner startup
+ * so the very first session launch skips the cold sidecar spawn and uses direct IPC (<1ms) to
+ * verify its live per-session verdict socket.
+ */
+function warmUnsandboxedGuardLaunch(): Promise<void> {
+  if (sandboxHidesGuardState || process.platform !== "linux") return Promise.resolve();
+  if (unsandboxedGuardWarmup) return unsandboxedGuardWarmup;
+  const launch = runnerReentryCommand(claudeHookHost, MANAGED_WORKTREE_GUARD_MODE);
+  const launchKey = unsandboxedGuardLaunchIdentity(launch, claudeHookHost);
+  if (!launchKey || provenUnsandboxedGuardLaunchKey === launchKey) return Promise.resolve();
+  const probeSessionId = `warmup_${randomUUID().replaceAll("-", "")}`;
+  unsandboxedGuardWarmup = (async () => {
+    try {
+      const address = await guardSockets.ensure(probeSessionId, "abstract");
+      seedManagedWorktreeGuardMemory(probeSessionId, []);
+      const protectionsFile = claudeHookSessionProtectionsPath(claudeHookHost.configDir, probeSessionId);
+      const verdict = await verifyManagedWorktreeGuardInSandbox({
+        launch,
+        protectionsFile,
+        socketPath: address,
+      }, "unsandboxed", process.cwd(), 20_000);
+      if (verdict.ok) provenUnsandboxedGuardLaunchKey = launchKey;
+    } catch {
+      // Best-effort warmup only; the first live session will prove synchronously if needed.
+    } finally {
+      await guardSockets.close(probeSessionId).catch(() => {});
+      removeClaudeHookFiles(probeSessionId, claudeHookHost.configDir);
+      unsandboxedGuardWarmup = null;
+    }
+  })();
+  return unsandboxedGuardWarmup;
+}
+
 async function memoryGuardSocket(
   meta: Pick<SessionMeta, "sessionId" | "context" | "executionTarget" | "worktreePath" | "repoPath">,
   protections: () => readonly ManagedWorktreeProtection[],
@@ -606,17 +671,25 @@ async function memoryGuardSocket(
   if (sandboxHidesGuardState || process.platform !== "linux" || meta.context.kind !== "native" ||
       (meta.executionTarget && meta.executionTarget.adapter !== "host")) return undefined;
   try {
+    if (unsandboxedGuardWarmup) await unsandboxedGuardWarmup;
     const address = await guardSockets.ensure(meta.sessionId, "abstract");
     if (guardSockets.isProven(meta.sessionId, address)) return address;
     // The probe is refused only after the runner has loaded this session's list, so the list has
     // to exist first. It is the live one, which provisioning is about to set again anyway.
     seedManagedWorktreeGuardMemory(meta.sessionId, protections());
-    const verdict = await verifyManagedWorktreeGuardInSandbox({
-      launch: runnerReentryCommand(claudeHookHost, MANAGED_WORKTREE_GUARD_MODE),
-      protectionsFile: claudeHookSessionProtectionsPath(claudeHookHost.configDir, meta.sessionId),
-      socketPath: address,
-    }, "unsandboxed", meta.worktreePath ?? meta.repoPath, 20_000);
+    const launch = runnerReentryCommand(claudeHookHost, MANAGED_WORKTREE_GUARD_MODE);
+    const launchKey = unsandboxedGuardLaunchIdentity(launch, claudeHookHost);
+    const protectionsFile = claudeHookSessionProtectionsPath(claudeHookHost.configDir, meta.sessionId);
+    const cwd = meta.worktreePath ?? meta.repoPath;
+    const verdict = launchKey !== null && provenUnsandboxedGuardLaunchKey === launchKey
+      ? await verifyManagedWorktreeGuardSocketDirect(address, protectionsFile, cwd, 5_000)
+      : await verifyManagedWorktreeGuardInSandbox({
+          launch,
+          protectionsFile,
+          socketPath: address,
+        }, "unsandboxed", cwd, 20_000);
     if (verdict.ok) {
+      if (launchKey !== null) provenUnsandboxedGuardLaunchKey = launchKey;
       guardSockets.markProven(meta.sessionId, address);
       return address;
     }
@@ -783,7 +856,11 @@ const providerAccountBilling = new Map<string, import("@wollipog/protocol").Prov
 /** Assigned once the session store opens; an inventory sent before then has no cooldowns to report. */
 let providerAccountSessionStore: Pick<SessionStore, "listSessions"> | undefined;
 
-function providerAccountsForControlPlane() {
+function providerAccountsForControlPlane(preloadedSessions?: readonly SessionMeta[]) {
+  const sessions = preloadedSessions ?? (config.providerAccounts.length > 0 && providerAccountSessionStore
+    ? providerAccountSessionStore.listSessions()
+    : undefined);
+  const now = Date.now();
   // A v225 control plane sees each account's profile and its access; an older one never sees a
   // profile-bearing account, which it could not use (#3239).
   return providerProfileGrants.project(config.providerAccounts, (account) => ({
@@ -792,14 +869,19 @@ function providerAccountsForControlPlane() {
     // A credential marker is not an authentication check (keyrings and busy homes differ).
     authStatus: providerAccountAuthStatus.get(account.id) ?? "unknown",
     ...(providerAccountBilling.has(account.id) ? { billing: providerAccountBilling.get(account.id)! } : {}),
-    ...selectionCooldownField(account.id),
+    ...selectionCooldownField(account.id, sessions, now),
   }));
 }
 
 /** Read from the session store, which is ready before the first inventory reaches the control plane. */
-function selectionCooldownField(accountId: string): { selectionCooldownUntil?: number } {
-  if (!providerAccountSessionStore) return {};
-  const until = providerAccountCooldownUntil(providerAccountSessionStore.listSessions(), accountId, Date.now());
+function selectionCooldownField(
+  accountId: string,
+  preloadedSessions?: readonly SessionMeta[],
+  now = Date.now(),
+): { selectionCooldownUntil?: number } {
+  const sessions = preloadedSessions ?? providerAccountSessionStore?.listSessions();
+  if (!sessions) return {};
+  const until = providerAccountCooldownUntil(sessions, accountId, now);
   return until === undefined ? {} : { selectionCooldownUntil: until };
 }
 
@@ -1392,9 +1474,9 @@ const sessions: SessionManager = new SessionManager(() => {}, log, store, config
       onManagerHookUnavailable: (reason: string) => sessions.noticeSessionLaunch(meta.sessionId, reason),
       allowInsecureTransport,
       registerCredential: registerPolicyHookCredential,
-      // The live runner-owned worktree set for this session, written into the managed-worktree
-      // guard's list. The guard is provisioned even while it is empty (#1303), which is what
-      // protects a worktree created later in the same turn and lets the launch keep the user's mode.
+      // The live runner-owned worktree set for this session, read immediately before installing the
+      // guard (after socket/registration awaits) so worktrees created concurrently by sibling
+      // sessions are never missed or overwritten. The guard is provisioned even while empty (#1303).
       managedWorktreeProtections: sessions.managedWorktreeGuardProtections(meta),
       ...(managedWorktreeGuardSocket !== undefined ? { managedWorktreeGuardSocket } : {}),
     };
@@ -1448,6 +1530,12 @@ const sessions: SessionManager = new SessionManager(() => {}, log, store, config
       : await prepareWithNegotiatedProtocol(() => controlPlaneProtocolVersion, () => providerAgentControlRelay(meta));
     // A launch cancelled or superseded while its relay was prepared mints no credential.
     assertPreparationCurrent();
+    // Overlap Claude's read-only slash-command catalog walk with Agent Control credential
+    // registration so the filesystem scan does not serialize behind the control-plane round trip.
+    const claudeSlashCatalogPromise = meta.driver === "claude-code"
+      ? prepareClaudeSlashCommandCatalog(meta)
+      : null;
+    claudeSlashCatalogPromise?.catch(() => {});
     await provisionAgentControl(
       meta,
       {
@@ -1487,6 +1575,11 @@ const sessions: SessionManager = new SessionManager(() => {}, log, store, config
     // Provisioned LAST, after everything that rewrites `meta.args`: `provisionAgentControl` runs
     // `stripOrchestratorLaunchArgs` on the Orchestrator preset path and appends its own arguments.
     // A guard proved before it would describe a different argv than the one that launches.
+    // Overlap Codex's read-only custom-prompt catalog scan with Codex guard provisioning.
+    const codexPromptsPromise = CODEX_GUARD_DRIVERS.has(meta.driver)
+      ? prepareCodexPromptCatalog(meta)
+      : null;
+    codexPromptsPromise?.catch(() => {});
     let codexLaunchArgs: string[] | undefined;
     if (CODEX_GUARD_DRIVERS.has(meta.driver)) {
       // Prepare the exact plugin inventory before guard enumeration, without persisting default
@@ -1501,10 +1594,13 @@ const sessions: SessionManager = new SessionManager(() => {}, log, store, config
         sessionId: meta.sessionId, provider: "codex" }));
       const codexGuardSocket = await memoryGuardSocket(
         meta, () => sessions.managedWorktreeGuardProtections(meta));
+      // Read protections fresh after awaiting socket setup so any worktree created concurrently
+      // while preparing this launch is included in the installed guard.
+      const codexProtections = sessions.managedWorktreeGuardProtections(meta);
       const codexGuard = await provisionCodexGuard(
         { ...meta, args: inheritedPluginArgs },
         {
-          protections: sessions.managedWorktreeGuardProtections(meta),
+          protections: codexProtections,
           cwd: meta.worktreePath ?? meta.repoPath,
           ...(codexGuardSocket ? { guardSocket: codexGuardSocket } : {}),
           isolateForeignHooks: isOrchestratorLaunch(meta),
@@ -1519,7 +1615,9 @@ const sessions: SessionManager = new SessionManager(() => {}, log, store, config
           `(${codexGuard.reason ?? "unknown"}); escalations stay with the user`);
       }
     }
-    const commandPreparation = await prepareClaudeSlashCommandCatalog(meta);
+    const commandPreparation = claudeSlashCatalogPromise
+      ? await claudeSlashCatalogPromise
+      : await prepareClaudeSlashCommandCatalog(meta);
     if (commandPreparation.outcome === "retained") {
       log(`${commandPreparation.error}; retaining matching prior session command catalog`);
     } else if (commandPreparation.outcome === "discarded") {
@@ -1527,7 +1625,9 @@ const sessions: SessionManager = new SessionManager(() => {}, log, store, config
     }
     // Codex skills come from the live thread; only custom prompts are read before launch. The
     // persisted catalog starts from them and the driver re-adds skills once `skills/list` answers.
-    const codexPrompts = await prepareCodexPromptCatalog(meta);
+    const codexPrompts = codexPromptsPromise
+      ? await codexPromptsPromise
+      : await prepareCodexPromptCatalog(meta);
     if (codexPrompts.outcome === "failed") log(`${codexPrompts.error}; advertising no custom prompts for this launch`);
     const launchPrompts = codexPrompts.outcome === "prepared" ? codexPrompts.prompts : [];
     if (codexPrompts.outcome !== "not_applicable") meta.sessionSlashCommands = launchPrompts.map(codexPromptCommand);
@@ -1736,9 +1836,11 @@ sessions.setGuardStateSandbox({
     if (!settings) return undefined;
     const socketPath = managedSettingsGuardSocket(settings);
     if (!socketPath) return undefined;
+    const launch = runnerReentryCommand(claudeHookHost, MANAGED_WORKTREE_GUARD_MODE);
+    const protectionsFile = claudeHookSessionProtectionsPath(claudeHookHost.configDir, meta.sessionId);
     return verifyManagedWorktreeGuardInSandbox({
-      launch: runnerReentryCommand(claudeHookHost, MANAGED_WORKTREE_GUARD_MODE),
-      protectionsFile: claudeHookSessionProtectionsPath(claudeHookHost.configDir, meta.sessionId),
+      launch,
+      protectionsFile,
       socketPath,
     }, isolation, cwd);
   },
@@ -2770,9 +2872,12 @@ function handleCommand(msg: ControlPlaneToRunner): void {
         const stale = providerProfileGrants.synchronize(controlPlaneProtocolVersion, msg.providerProfileGrants);
         runCommandTask("provider_profile_grants", revokeStaleProviderProfileGrants(providerProfileCommands, stale));
       }
+      // Share one session-store scan across the synchronous registration handlers instead of
+      // re-reading every meta.json four separate times on reconnect.
+      const registeredSessions = store.listSessions();
       // Every recorded review outcome goes up again; the control plane keeps the first (#3368).
       if (runnerSupportsProtocol(controlPlaneProtocolVersion, "reviewSession")) {
-        for (const update of sessions.reviewSessionUpdates()) sendUp(update);
+        for (const update of sessions.reviewSessionUpdates(registeredSessions)) sendUp(update);
         reviewSessionLauncher.outcomesSent();
       }
       automaticAccountSwitchConfigurationSynchronized = false;
@@ -2815,7 +2920,8 @@ function handleCommand(msg: ControlPlaneToRunner): void {
           if (ws !== socket || socket.readyState !== WebSocket.OPEN || !registered) throw new Error("republish socket replaced");
           socket.send(wire);
         }, () => socket.terminate(), (details) => log(JSON.stringify({ ...details,
-          entryPoint: "runner_republish", republishId })), { durable: durableCommands, invocations: sessionCommandReceipts });
+          entryPoint: "runner_republish", republishId })), { durable: durableCommands, invocations: sessionCommandReceipts },
+        registeredSessions.map((session) => session.sessionId));
       } else {
         publishNegotiatedSessionSnapshots(sessions, sendUp);
       }
@@ -2829,16 +2935,16 @@ function handleCommand(msg: ControlPlaneToRunner): void {
       // re-push the last completed result to restore the marker. Idempotent: the CP replaces its
       // agent rows, and a duplicate next to a just-flushed agents_updated is harmless.
       if (discoveryDone) {
-        sendUp({ type: "agents_updated", runnerId: config.runnerId, agents: agentsForControlPlane(), providerAccounts: providerAccountsForControlPlane(), editors: metadata.editors });
+        sendUp({ type: "agents_updated", runnerId: config.runnerId, agents: agentsForControlPlane(), providerAccounts: providerAccountsForControlPlane(registeredSessions), editors: metadata.editors });
       }
       refreshMediaReviewers();
       publishSubscriptionUsageInventory(true);
       // New peers share processing credits for runtime and queue inventories. Older peers retain
       // their immediate reconnect path, including authoritative empty projections.
-      if (!runnerSupportsProtocol(controlPlaneProtocolVersion, "runnerProcessingBarriers")) sessions.reportQueues();
-      sessions.reportCapacity(true);
+      if (!runnerSupportsProtocol(controlPlaneProtocolVersion, "runnerProcessingBarriers")) sessions.reportQueues(registeredSessions);
+      sessions.reportCapacity(true, registeredSessions);
       sessions.reportGovernanceTrips();
-      sessions.recoverAllOrphanedWork();
+      sessions.recoverAllOrphanedWork(registeredSessions);
       if (!runnerSupportsProtocol(controlPlaneProtocolVersion, "runnerProcessingBarriers")) {
         for (const receipt of durableCommands.recentUpdates()) sendDurableUpdate(receipt);
         for (const receipt of sessionCommandReceipts.recentUpdates()) sendSessionCommandUpdate(receipt);
@@ -5116,6 +5222,11 @@ log(
     `agents=[${metadata.agents.map((a) => a.id).join(", ")}] ` +
     `workspaces=[${metadata.workspaces.map((w) => w.id).join(", ")}]`,
 );
+// Eagerly warm the provider-HOME lease worker and guard sidecar self-tests so their startup
+// overlaps with discovery/connect instead of stalling the first session launch or campaign relaunch.
+sessions.warmProviderHomeLeaseWorker();
+void warmVerifiedGuardLaunch(claudeHookHost);
+void warmUnsandboxedGuardLaunch();
 // Probe installed agents in the background; results are advertised on register or
 // pushed via agents_updated once discovery completes.
 void runDiscovery();
@@ -5133,6 +5244,13 @@ void Promise.all([containerTargets.initialize(), cloudTargets.initialize()]).the
   log(`execution targets=[${metadata.executionTargets.map((target) =>
     `${target.environment?.id}:${target.available ? "ready" : "unavailable"}`).join(", ")}]`);
   connect();
+  // Stage and probe the Linux cgroup helper off the first session-launch path (after connect()
+  // has initiated registration so runner boot stays responsive).
+  if (process.platform === "linux") {
+    setImmediate(() => {
+      try { providerContainmentIdentity(); } catch { /* first launch retries with full diagnostics */ }
+    });
+  }
 }).catch((error) => {
   console.error(`[runner] execution target checks failed unexpectedly: ${errText(error)}`);
   process.exit(1);

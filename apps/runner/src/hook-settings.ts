@@ -14,6 +14,7 @@ import {
   closeSync,
   readFileSync,
   readdirSync,
+  realpathSync,
   rmSync,
   statSync,
 } from "node:fs";
@@ -33,6 +34,7 @@ import {
   readManagedWorktreeGuardProtections,
   sameGuardPath,
   verifyManagedWorktreeGuardLaunch,
+  verifyManagedWorktreeGuardLaunchAsync,
   writeManagedWorktreeGuardProtections,
 } from "./managed-worktree-guard.js";
 import type { ManagedWorktreeProtection } from "./managed-worktree-protection.js";
@@ -1091,12 +1093,36 @@ const verifiedGuardLaunches = new Map<string, {
   at: number;
 }>();
 
+function verifiedGuardLaunchCacheKey(
+  launch: { command: string; args: readonly string[] },
+  includeFileStat: boolean,
+): string {
+  const parts = [launch.command, ...launch.args];
+  if (!includeFileStat) return parts.join("\u0000");
+  const statToken = (path: string): string => {
+    try {
+      const resolved = realpathSync(path);
+      const s = statSync(resolved, { bigint: true });
+      return `${resolved}:${s.dev}:${s.ino}:${s.mtimeNs}:${s.size}`;
+    } catch {
+      return "missing";
+    }
+  };
+  parts.push(`cmd=${statToken(launch.command)}`);
+  const modeIndex = launch.args.indexOf(MANAGED_WORKTREE_GUARD_MODE);
+  if (modeIndex > 0) {
+    const scriptCandidate = launch.args[modeIndex - 1]!;
+    if (!scriptCandidate.startsWith("-")) parts.push(`script=${statToken(scriptCandidate)}`);
+  }
+  return parts.join("\u0000");
+}
+
 function verifiedGuardLaunch(
   guard: ClaudeGuardHookOptions,
   verify: typeof verifyManagedWorktreeGuardLaunch = verifyManagedWorktreeGuardLaunch,
   now: number = Date.now(),
 ): { ok: true } | { ok: false; reason: string } {
-  const key = [guard.launch.command, ...guard.launch.args].join("\u0000");
+  const key = verifiedGuardLaunchCacheKey(guard.launch, verify === verifyManagedWorktreeGuardLaunch);
   const cached = verifiedGuardLaunches.get(key);
   if (cached && (cached.verdict.ok || now - cached.at < CLAUDE_GUARD_LAUNCH_RETRY_COOLDOWN_MS)) {
     return cached.verdict;
@@ -1104,6 +1130,24 @@ function verifiedGuardLaunch(
   const verdict = verify(guard.launch);
   verifiedGuardLaunches.set(key, { verdict, at: now });
   return verdict;
+}
+
+/** Asynchronously pre-warm the one-time guard sidecar self-test during runner startup so the
+ * first Claude or Codex launch never blocks the event loop on `spawnSync`. */
+export async function warmVerifiedGuardLaunch(
+  host: ClaudeHookHost = defaultClaudeHookHost(),
+): Promise<void> {
+  try {
+    const launch = runnerReentryCommand(host, MANAGED_WORKTREE_GUARD_MODE);
+    const key = verifiedGuardLaunchCacheKey(launch, true);
+    if (verifiedGuardLaunches.get(key)?.verdict.ok) return;
+    const verdict = await verifyManagedWorktreeGuardLaunchAsync(launch);
+    if (verdict.ok && !verifiedGuardLaunches.get(key)?.verdict.ok) {
+      verifiedGuardLaunches.set(key, { verdict, at: Date.now() });
+    }
+  } catch {
+    // Launch-time verification still runs synchronously if startup warm-up could not run.
+  }
 }
 
 /**

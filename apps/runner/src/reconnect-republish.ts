@@ -52,8 +52,9 @@ export function republishReconnectState(
   fail: () => void,
   diagnostic: ConstructorParameters<typeof ProcessingWindow>[4],
   receipts?: ReconnectReceipts,
+  preloadedSessionIds?: readonly string[],
 ): ProcessingWindow {
-  const ids = source.republishSessionIds();
+  const ids = preloadedSessionIds ?? source.republishSessionIds();
   const work: string[] = [];
   for (let offset = 0; offset < ids.length; offset += RUNNER_WINDOW_FRAMES) {
     const batch = ids.slice(offset, offset + RUNNER_WINDOW_FRAMES);

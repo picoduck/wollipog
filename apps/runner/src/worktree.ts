@@ -1343,6 +1343,8 @@ class RemoteDefaultBaseError extends Error {
   }
 }
 
+const inFlightRemoteDefaultBaseFetches = new Map<string, Promise<{ ref: string; branch: string; commit?: string }>>();
+
 /** Resolve and fetch the remote's advertised default branch. No primary-checkout HEAD or current
  * branch participates in the result. */
 export async function fetchRemoteDefaultBase(
@@ -1351,8 +1353,26 @@ export async function fetchRemoteDefaultBase(
   remote = "origin",
   budget: { attempts: number; stepMs: number } = { attempts: 3, stepMs: 120_000 },
 ): Promise<{ ref: string; branch: string }> {
+  const { ref, branch } = await fetchRemoteDefaultBaseWithCommit(repoPath, options, remote, budget);
+  return { ref, branch };
+}
+
+async function fetchRemoteDefaultBaseWithCommit(
+  repoPath: string,
+  options: WorktreeOptions = {},
+  remote = "origin",
+  budget: { attempts: number; stepMs: number } = { attempts: 3, stepMs: 120_000 },
+): Promise<{ ref: string; branch: string; commit?: string }> {
   const context = options.context ?? nativeContext;
   safeGitArgument(remote, "Git remote");
+  const coalesceKey = !options.onProgress
+    ? `${context.kind === "wsl" ? `wsl:${context.distro}` : "native"}\0${resolve(repoPath)}\0${remote}`
+    : null;
+  if (coalesceKey) {
+    const existing = inFlightRemoteDefaultBaseFetches.get(coalesceKey);
+    if (existing) return existing;
+  }
+  const runFetch = async (): Promise<{ ref: string; branch: string; commit?: string }> => {
   // Preserve each step's existing 120-second allowance, shared across up to three attempts and
   // 500/1,000 ms backoff. Both steps together stay within a 240-second configured budget.
   async function retryStep<T>(
@@ -1415,7 +1435,7 @@ export async function fetchRemoteDefaultBase(
       ).then((value) => value.trim(), () => "");
       if (localTip === advertisedHead.oid) {
         options.onProgress?.("fetching_remote");
-        return { ref: `${remote}/${branch}`, branch };
+        return { ref: `${remote}/${branch}`, branch, commit: localTip };
       }
     }
   }
@@ -1426,8 +1446,21 @@ export async function fetchRemoteDefaultBase(
     fetchDeadline,
   );
   // The branch is returned alongside the ref because this call just asked the remote itself, which
-  // makes it the only authoritative answer available without a second round trip.
+  // makes it the only authoritative answer available without a second round trip. Do not return
+  // the earlier `ls-remote` OID after `git fetch` ran: the remote branch may have advanced or been
+  // rewritten between advertisement and fetch, so callers must resolve the fetched tracking ref.
   return { ref: `${remote}/${branch}`, branch };
+  };
+  if (!coalesceKey) return runFetch();
+  const pending = runFetch();
+  inFlightRemoteDefaultBaseFetches.set(coalesceKey, pending);
+  try {
+    return await pending;
+  } finally {
+    if (inFlightRemoteDefaultBaseFetches.get(coalesceKey) === pending) {
+      inFlightRemoteDefaultBaseFetches.delete(coalesceKey);
+    }
+  }
 }
 
 /**
@@ -1569,7 +1602,7 @@ export async function attachRequestedWorktree(
       `worktree path matched none of the runner's configured Project Locations: the repository that registers it (${repository}) is outside every configured Location`,
     );
   }
-  return registeredSessionWorktree(repoPath, path, options);
+  return registeredSessionWorktree(repoPath, path, options, listed);
 }
 
 /** Prove a path is still a usable linked worktree of `repoPath`: registered, not the primary
@@ -1581,10 +1614,11 @@ export async function registeredSessionWorktree(
   repoPath: string,
   requestedPath: string,
   options: WorktreeOptions = {},
+  preloadedListed?: ListedWorktree[],
 ): Promise<SessionWorktreeHandle> {
   const context = options.context ?? nativeContext;
   const path = safeGitArgument(requestedPath, "worktree path");
-  const listed = parseWorktreePorcelain(await command(context, repoPath, ["worktree", "list", "--porcelain", "-z"]));
+  const listed = preloadedListed ?? parseWorktreePorcelain(await command(context, repoPath, ["worktree", "list", "--porcelain", "-z"]));
   const repository = listed.find((entry) => entry.primary)?.path ?? repoPath;
   const match = listed.find((entry) => sameWorktreePath(context, entry.path, path));
   if (!match) {
@@ -1594,19 +1628,18 @@ export async function registeredSessionWorktree(
     throw new Error("the repository's primary workspace cannot be attached as a session worktree");
   }
   if (!match.branch || !match.head) throw new Error("a detached worktree cannot be attached to a session");
-  const healthy = (await command(context, match.path, ["rev-parse", "--is-inside-work-tree"])).trim() === "true";
-  if (!healthy) throw new Error("registered worktree is not healthy");
   // Registration proves only that the repository once recorded this path, and the health check
-  // proves only that *some* work tree is there now. A stale or tampered record whose directory has
-  // since become — or come to symlink to — a different repository would otherwise be accepted, and
-  // bound writable at the next launch, handing the session a repository it never had. Registration
-  // is what bounds reach here, so compare the repository each side actually resolves to rather than
-  // trusting the path that named it.
-  const [attachedRepository, sessionRepository] = await Promise.all([
-    command(context, match.path, ["rev-parse", "--path-format=absolute", "--git-common-dir"]),
+  // proves only that *some* work tree is there now. Combine the work-tree check and common-dir
+  // resolution on `match.path` in parallel with `repoPath`'s common-dir lookup (2 git calls in 1
+  // hop instead of 3 across 2 sequential hops).
+  const [matchRevParse, sessionRepository] = await Promise.all([
+    command(context, match.path, ["rev-parse", "--is-inside-work-tree", "--path-format=absolute", "--git-common-dir"]),
     command(context, repoPath, ["rev-parse", "--path-format=absolute", "--git-common-dir"]),
   ]);
-  if (!sameWorktreePath(context, attachedRepository.trim(), sessionRepository.trim())) {
+  const [insideLine, ...restLines] = matchRevParse.trim().split(/\r?\n/u);
+  if (insideLine?.trim() !== "true") throw new Error("registered worktree is not healthy");
+  const attachedRepository = restLines.join("\n").trim();
+  if (!attachedRepository || !sameWorktreePath(context, attachedRepository, sessionRepository.trim())) {
     throw new Error(`registered worktree belongs to a different repository than the session (${repository})`);
   }
   return {
@@ -1921,13 +1954,16 @@ export async function createWorktree(repoPath: string, sessionId: string, option
     // exact session root, so clear it before `git worktree add` rather than failing every restart.
     await removeExternalDirectory(context, repoPath, path, options);
   }
+  const branchRef = `refs/heads/${branch}`;
   const base = await staleHeadRemoteBase(repoPath, options);
   const target = base?.kind === "remote" ? base.commit : "HEAD";
+  // Check branch existence AFTER the remote check completes so a session branch restored while
+  // waiting on a slow remote is never overwritten by `git worktree add -B` (#4209).
+  const existingBranchRef = await command(context, repoPath, ["for-each-ref", "--format=%(refname)", branchRef]);
   // `-B` moves an existing branch. That loses nothing only when the branch's commits are all in what
   // it moves to. Otherwise this session's earlier commits are on it, reachable after a reset only
   // through the reflog, so the worktree goes on that branch as it stands (#4209).
-  const branchRef = `refs/heads/${branch}`;
-  const holdsOwnCommits = (await command(context, repoPath, ["for-each-ref", "--format=%(refname)", branchRef])).trim() === branchRef &&
+  const holdsOwnCommits = existingBranchRef.trim() === branchRef &&
     !await runWorktreeHistoryGit(context, ["merge-base", "--is-ancestor", branchRef, target], { cwd: repoPath })
       .then(() => true, () => false);
   if (holdsOwnCommits) {
@@ -1984,11 +2020,16 @@ async function staleHeadRemoteBase(
     const remotes = await command(context, repoPath, ["remote"]);
     if (!remotes.trim().split(/\r?\n/u).includes("origin")) return null;
     step = "resolving the remote default branch";
-    const remote = await fetchRemoteDefaultBase(repoPath, options, "origin", { attempts: 2, stepMs: 30_000 });
+    const [remote, headRaw] = await Promise.all([
+      fetchRemoteDefaultBaseWithCommit(repoPath, options, "origin", { attempts: 2, stepMs: 30_000 }),
+      command(context, repoPath, ["rev-parse", "--verify", "HEAD^{commit}"]).catch(() => ""),
+    ]);
     step = "comparing local HEAD with the remote default branch";
-    const head = (await command(context, repoPath, ["rev-parse", "--verify", "HEAD^{commit}"])).trim();
-    const tip = (await command(context, repoPath,
-      ["rev-parse", "--verify", "--end-of-options", `refs/remotes/${remote.ref}^{commit}`])).trim();
+    const head = headRaw.trim() || (await command(context, repoPath, ["rev-parse", "--verify", "HEAD^{commit}"])).trim();
+    const tip = remote.commit && /^[a-f0-9]{40,64}$/u.test(remote.commit)
+      ? remote.commit
+      : (await command(context, repoPath,
+          ["rev-parse", "--verify", "--end-of-options", `refs/remotes/${remote.ref}^{commit}`])).trim();
     if (!/^[a-f0-9]{40,64}$/u.test(head) || !/^[a-f0-9]{40,64}$/u.test(tip)) {
       throw new Error("Git did not return a commit ID");
     }
@@ -3948,6 +3989,31 @@ export async function captureRollbackSnapshotDetails(
  * so the tree below would not see an edit to it. */
 export async function captureRollbackSnapshot(path: string, options: WorktreeOptions = {}): Promise<string | null> {
   return (await captureRollbackSnapshotDetails(path, options))?.snapshot ?? null;
+}
+
+/** Fast rollback snapshot immediately after `git worktree add` when no setup commands ran (`setup === "none"`).
+ * Computes the exact `${head}:${tree}:${adminDigest}` format using the checked-out commit tree and
+ * admin-directory digest without paying a 240ms+ racy-git full working-tree SHA-1 re-hash. If an
+ * external process modified any file in that window, `worktreeRollbackWork` compares against its
+ * full live `captureRollbackSnapshot`, observes a tree mismatch, and fails closed (keeps the tree). */
+export async function captureCleanCheckoutRollbackSnapshot(
+  path: string,
+  options: WorktreeOptions = {},
+): Promise<string | null> {
+  const context = options.context ?? nativeContext;
+  const output = await command(
+    context,
+    path,
+    ["--no-replace-objects", "rev-parse", "--absolute-git-dir", "HEAD", "HEAD^{tree}"],
+  );
+  const lines = output.trim().split(/\r?\n/u).map((line) => line.trim()).filter(Boolean);
+  if (lines.length < 3) return null;
+  const gitDir = lines[0]!;
+  const head = lines[1]!;
+  const tree = lines[2]!;
+  if (!/^[a-f0-9]{40,64}$/u.test(head) || !/^[a-f0-9]{40,64}$/u.test(tree)) return null;
+  const digest = await adminDirectoryDigest(context, gitDir);
+  return `${head}:${tree}:${digest}`;
 }
 
 /** Whether a worktree may hold work that exists nowhere else: anything Git sees as changed or

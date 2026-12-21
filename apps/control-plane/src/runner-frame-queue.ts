@@ -22,6 +22,11 @@ const INVENTORY_BYPASS_TYPES = new Set([
   "revoke_provider_profile_grant_result", "inspect_provider_home_lease_result", "recover_provider_home_lease_result",
   "session_worktree_progress",
   "campaign_forge_observe_result",
+  "campaign_issue_scope_result",
+  "campaign_launch_inspection_result",
+  "campaign_command_result",
+  "github_issue_closure_result",
+  "assistant_credential",
 ]);
 
 export function runnerFrameBypassesInventory(type: string): boolean {

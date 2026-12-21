@@ -268,6 +268,18 @@ export class AsyncProviderHomeLeaseRegistry {
     });
   }
 
+  /** Eagerly boot the lease worker in the background during runner startup so the first discovery
+   * probe or session launch does not stall waiting for worker initialization (~900ms in dev). */
+  warm(): void {
+    if (this.worker || this.closing || this.closed || this.poisonReason) return;
+    try {
+      this.startWorker();
+      (this.worker as WorkerPort | undefined)?.unref();
+    } catch {
+      this.poison("initialization failed");
+    }
+  }
+
   private startWorker(): void {
     if (this.worker) return;
     // The launch parent owns the containment instance. A worker must never initialize a separate

@@ -562,6 +562,8 @@ export class Hub {
   /** Streaming upsert pacing per session, oldest send first so expired entries prune from the head. */
   private readonly sessionUpsertPacing = new Map<string, SessionUpsertPacing>();
   private sessionUpsertPacingSweepTimer?: ReturnType<typeof setTimeout>;
+  private deferredProjectRefreshDepth = 0;
+  private readonly deferredProjectRefreshIds = new Set<string>();
 
   constructor(private readonly db: ControlPlaneDb, options: HubOptions = {}) {
     this.skillRequestNow = options.skillRequestNow ?? (() => performance.now());
@@ -2183,8 +2185,34 @@ export class Hub {
     return options.isCurrent();
   }
 
+  beginDeferredProjectRefreshes(): void {
+    this.deferredProjectRefreshDepth++;
+  }
+
+  endDeferredProjectRefreshes(): void {
+    if (this.deferredProjectRefreshDepth <= 0) return;
+    this.deferredProjectRefreshDepth--;
+    if (this.deferredProjectRefreshDepth > 0 || this.deferredProjectRefreshIds.size === 0) return;
+    const ids = [...this.deferredProjectRefreshIds];
+    this.deferredProjectRefreshIds.clear();
+    for (const projectId of ids) this.projectChangedById(projectId);
+  }
+
+  withDeferredProjectRefreshes<T>(fn: () => T): T {
+    this.beginDeferredProjectRefreshes();
+    try {
+      return fn();
+    } finally {
+      this.endDeferredProjectRefreshes();
+    }
+  }
+
   projectChangedById(projectId: string): void {
     if (this.uiClients.size === 0) return;
+    if (this.deferredProjectRefreshDepth > 0) {
+      this.deferredProjectRefreshIds.add(projectId);
+      return;
+    }
     const project = this.db.getProject(projectId);
     if (project) this.projectChanged(project);
   }

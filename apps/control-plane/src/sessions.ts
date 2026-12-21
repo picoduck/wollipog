@@ -2581,7 +2581,11 @@ export class SessionsService {
    * only deduplicates, so a restart at worst repeats a request the runner already applied. */
   private readonly estimateInterruptedTurns = new Map<string, string>();
   /** Bound v54 history/index work to one page chain per runner. */
-  private readonly runnerHydrationTails = new Map<string, Promise<void>>();
+  private readonly runnerHydrationQueues = new Map<string, {
+    running: boolean;
+    interactive: Array<() => Promise<void>>;
+    background: Array<() => Promise<void>>;
+  }>();
   /** Carry an interrupted pass's before-views into its replacement so resolved-request wakeups
    * are not lost when some snapshots committed before the old socket disappeared. */
   private readonly registrationAttention = new Map<string, Map<string, SessionView>>();
@@ -24202,6 +24206,15 @@ export class SessionsService {
     this.notifyTransition(session, sessionId);
     this.hub.sessionChangedById(sessionId);
     this.publishCampaignAttentionTransition(campaignBefore);
+    // When a campaign root or session settles into idle (for example right after relaunching),
+    // immediately release any hold-deferred prompt/continuation commands instead of waiting up
+    // to CAMPAIGN_HOLD_RECHECK_MS (10s) + sessionCommandRetryTimer (5s).
+    if (status === "idle") {
+      const wakeNow = Date.now();
+      if (this.db.wakeHeldSessionPromptCommands(sessionId, wakeNow) > 0) {
+        this.promptOutbox.flush(wakeNow, session.runnerId);
+      }
+    }
   }
 
   /** Materialize the decision for a runner-owned cancellation even when the control-plane rule
@@ -25488,24 +25501,41 @@ export class SessionsService {
         .map((id) => this.db.getSession(id))
         .filter((s): s is SessionView => s !== null)
       : this.db.listSessions({ includeArchived: true });
-    for (const s of candidates) {
-      if (this.dedicatedMediaLifecycle(s)) continue;
-      if (s.runnerId === runnerId && !isTerminal(s.status)) {
+    const affected = candidates.filter((s) => !this.dedicatedMediaLifecycle(s) && s.runnerId === runnerId && !isTerminal(s.status));
+    if (affected.length === 0) return;
+    const campaigns = new Map<string, SessionView>();
+    const events: SessionEvent[] = [];
+    this.db.runnerDisconnectTransaction(() => {
+      for (const s of affected) {
         const campaignBefore = this.campaignAttentionController(s);
-        this.pruneSessionEphemeralState(s.id, "disconnect");
+        if (campaignBefore && !campaigns.has(campaignBefore.id)) {
+          campaigns.set(campaignBefore.id, campaignBefore);
+        }
         this.abortPolicyHookApprovals(s, now, "runner-disconnected");
         // A disconnect stop is provisional — reconnect hydration can restore this exact run, and
         // an armed delivery-settlement marker must survive to suppress its trailing Ready.
         this.db.updateSessionStatus(s.id, "stopped", now, { cause: "runner_disconnect" });
-        const ev = this.db.appendEvent(
+        events.push(this.db.appendEvent(
           s.id,
           { kind: "stderr", text: "runner disconnected — session interrupted" },
           now,
-        );
-        this.hub.sessionEvent(ev);
-        this.hub.sessionChangedById(s.id);
-        this.publishCampaignAttentionTransition(campaignBefore);
+        ));
       }
+    });
+    for (const s of affected) {
+      this.pruneSessionEphemeralState(s.id, "disconnect");
+    }
+    const publish = () => {
+      for (const ev of events) this.hub.sessionEvent(ev);
+      for (const s of affected) this.hub.sessionChangedById(s.id);
+    };
+    if (typeof this.hub.withDeferredProjectRefreshes === "function") {
+      this.hub.withDeferredProjectRefreshes(publish);
+    } else {
+      publish();
+    }
+    for (const campaignBefore of campaigns.values()) {
+      this.publishCampaignAttentionTransition(campaignBefore);
     }
   }
 
@@ -25707,6 +25737,9 @@ export class SessionsService {
     const steps = this.runnerSessionHydrationSteps(runnerId, snapshots, (count) => { affectedCampaigns = count; }, reconciliationId,
       (event) => diagnostic(event));
     diagnostic("runner_reconciliation_started");
+    const deferProjectRefreshes = typeof this.hub.beginDeferredProjectRefreshes === "function" &&
+      typeof this.hub.endDeferredProjectRefreshes === "function";
+    if (deferProjectRefreshes) this.hub.beginDeferredProjectRefreshes();
     try {
       while (options.isCurrent()) {
         const batchStarted = performance.now();
@@ -25728,6 +25761,7 @@ export class SessionsService {
       throw error;
     } finally {
       steps.return();
+      if (deferProjectRefreshes) this.hub.endDeferredProjectRefreshes();
     }
   }
 
@@ -25783,17 +25817,27 @@ export class SessionsService {
     for (let offset = 0; offset < snapshots.length; offset += 32) {
       if (offset === 0) onProgress?.("runner_reconciliation_first_batch_started");
       const chunk = snapshots.slice(offset, offset + 32);
-      for(const snap of chunk) {
-        const owner=this.db.getSession(snap.id);
-        if(owner?.runnerId!==runnerId) continue;
+      const existingById = new Map<string, SessionView | null>();
+      const supportsRetirementProof = runnerSupportsProtocol(
+        this.runnerProtocolVersion(runnerId),
+        "campaignProviderRetirementProof",
+      );
+      for (const snap of chunk) {
+        let owner = existingById.get(snap.id);
+        if (owner === undefined) {
+          owner = this.db.getSession(snap.id);
+          existingById.set(snap.id, owner);
+        }
+        if (owner?.runnerId !== runnerId) continue;
         // A runner too old to prove provider retirement keeps the generation's slot held (#3788).
-        this.noteServingRunner(snap.id,runnerId);
+        if (!supportsRetirementProof) this.db.campaignBudgets.noteServingRunner(snap.id, runnerId);
         this.db.campaignBudgets.noteRetirementHold(snap.id, runnerId, snap.campaignRetirementHold);
-        if(isTerminal(snap.status) && snap.campaignBudgetCheckpoint) this.db.campaignBudgets.recordCheckpoint(snap.id,snap.campaignBudgetCheckpoint);
+        if (isTerminal(snap.status) && snap.campaignBudgetCheckpoint) this.db.campaignBudgets.recordCheckpoint(snap.id, snap.campaignBudgetCheckpoint);
       }
       const unsupportedCostSessions = new Set(chunk.filter((snap) =>
-        this.unsupportedCostReconciliation(runnerId, snap)).map((snap) => snap.id));
+        this.unsupportedCostReconciliation(runnerId, snap, existingById.get(snap.id))).map((snap) => snap.id));
       const stopIntentIds = new Set(this.db.sessionStopIntentIds(runnerId));
+      const chunkFlags = this.db.runnerRegistrationChunkFlags(chunk.map((snap) => snap.id));
       // Retained terminal sessions dominate reconnect snapshots. Their reconciliation is normally
       // read-only outside updateSessionFromSnapshot, but committing every unchanged row separately
       // can block the event loop long enough to miss the runner heartbeat on a large durable cache.
@@ -25801,31 +25845,31 @@ export class SessionsService {
       // everything with live service-level work remains on the exact per-session path below.
       const terminalBatch = chunk.flatMap((snap, snapshotIndex) => {
         if (unsupportedCostSessions.has(snap.id) || !isTerminal(snap.status) || duplicateSnapshotIds.has(snap.id) ||
-            stopIntentIds.has(snap.id) || this.db.isTombstoned(snap.id) || changedSinceInventory(snap.id)) return [];
-        const existing = this.db.getSession(snap.id);
-        if (!existing || existing.runnerId !== runnerId || !isTerminal(existing.status) || this.pendingMediaLifecycle(existing) ||
-            this.db.unconsumedWorkflowDecisionsForSession(snap.id).length > 0 ||
-            this.db.heldWorkflowDecisionResumes(snap.id).length > 0 ||
-            this.db.hasOpenRestartNotices(snap.id) ||
-            this.db.hasOpenReviewContinuations(snap.id) ||
-            this.db.listOpenPolicyHookApprovals(snap.id).length > 0 ||
-            this.db.policyResumeStatus(snap.id) !== null) return [];
+            stopIntentIds.has(snap.id) || chunkFlags.tombstoned.has(snap.id) ||
+            chunkFlags.blockedTerminal.has(snap.id) || changedSinceInventory(snap.id)) return [];
+        const existing = existingById.get(snap.id) ?? null;
+        if (!existing || existing.runnerId !== runnerId || !isTerminal(existing.status) || this.pendingMediaLifecycle(existing)) return [];
         campaignBefore(existing);
-        return [{ snap, snapshotIndex }];
+        return [{ snap, snapshotIndex, existing }];
       });
       const terminalBatchIndexes = new Set(terminalBatch.map(({ snapshotIndex }) => snapshotIndex));
       const terminalHistories = this.db.updateSessionsFromSnapshots(terminalBatch.map(({ snap }) => snap), now);
-      for (const [index, { snap }] of terminalBatch.entries()) {
+      for (const [index, { snap, existing }] of terminalBatch.entries()) {
+        const history = terminalHistories[index];
         this.synchronizeCostReconciliation(snap.id, snap.costReconciliationRevision ?? 0);
-        if (terminalHistories[index]?.reset) {
+        if (history?.reset) {
           const reset = this.db.getSession(snap.id)!;
           this.hub.sessionEventsReset(snap.id, this.db.listEvents(snap.id), reset.eventEpoch ?? 0);
           if (snap.seq > 0) this.rehydrate.add(snap.id);
         }
-        this.gateOnPolicy(snap.id, now);
-        this.restorePendingWorkflowDecisionCards(snap.id);
-        this.hub.sessionChangedById(snap.id);
-        recordAppliedVersion(snap.id);
+        const unchanged = history?.unchanged === true && !history.reset;
+        // An already-terminal session whose snapshot matched its stored fingerprint has no cost,
+        // tool-call, or status change, so guardrail re-evaluation and UI fanout are no-ops.
+        const gated = unchanged ? false : this.gateOnPolicy(snap.id, now);
+        if (!unchanged || gated) {
+          this.hub.sessionChangedById(snap.id);
+          recordAppliedVersion(snap.id);
+        }
       }
       const activeBatchIndexes = new Set<number>();
       let activeFallbackThrough = -1;
@@ -26027,7 +26071,7 @@ export class SessionsService {
         for (const id of behind) {
           if (!this.hub.isRunnerOnline(runnerId)) return; // box went away — the next register resumes
           try {
-            await this.hydrateHistory(id);
+            await this.hydrateHistory(id, { priority: "background" });
           } catch {
             /* per-session best-effort */
           }
@@ -26264,9 +26308,14 @@ export class SessionsService {
     }
   }
 
-  private unsupportedCostReconciliation(runnerId: string, snapshot: SessionSnapshot): boolean {
+  private unsupportedCostReconciliation(
+    runnerId: string,
+    snapshot: SessionSnapshot,
+    knownOwner?: SessionView | null,
+  ): boolean {
     const sessionId = snapshot.id;
-    if (this.db.getSession(sessionId)?.runnerId !== runnerId) return false;
+    const owner = knownOwner === undefined ? this.db.getSession(sessionId) : knownOwner;
+    if (owner?.runnerId !== runnerId) return false;
     const revision = reconciliationRevision(this.db, sessionId);
     const pendingRepair = latestReconciliationRepair(this.db, sessionId);
     observeReconciliationSnapshot(this.db, snapshot);
@@ -26297,7 +26346,7 @@ export class SessionsService {
 
   /** Lazy-hydrate a session's event timeline from the runner (the box owns the log). Called when a
    * dashboard opens a session whose cache may be behind the box; a no-op if already up to date. */
-  async hydrateHistory(sessionId: string, options: { force?: boolean } = {}): Promise<void> {
+  async hydrateHistory(sessionId: string, options: { force?: boolean; priority?: "interactive" | "background" } = {}): Promise<void> {
     const session = this.db.getSession(sessionId);
     if (!session || !this.hub.isRunnerOnline(session.runnerId)) return;
     const inFlight = this.hydrating.get(sessionId);
@@ -26306,18 +26355,28 @@ export class SessionsService {
       await inFlight;
       return;
     }
-    const task = this.runHistoryHydration(sessionId, session.runnerId, options.force === true);
+    const task = this.runHistoryHydration(
+      sessionId,
+      session.runnerId,
+      options.force === true,
+      options.priority ?? "interactive",
+    );
     this.hydrating.set(sessionId, task);
     await task;
   }
 
-  private async runHistoryHydration(sessionId: string, runnerId: string, force = false): Promise<void> {
+  private async runHistoryHydration(
+    sessionId: string,
+    runnerId: string,
+    force = false,
+    priority: "interactive" | "background" = "interactive",
+  ): Promise<void> {
     try {
       do {
         this.rehydrate.delete(sessionId);
         const protocolVersion = this.db.getRunner(runnerId)?.protocolVersion;
         if (runnerSupportsProtocol(protocolVersion, "indexedHistory")) {
-          await this.scheduleRunnerHistory(runnerId, () => this.fetchIndexedHistoryChain(sessionId, force));
+          await this.scheduleRunnerHistory(runnerId, () => this.fetchIndexedHistoryChain(sessionId, force), priority);
         } else {
           await this.fetchHistoryOnce(sessionId);
         }
@@ -26337,14 +26396,47 @@ export class SessionsService {
     }
   }
 
-  private scheduleRunnerHistory(runnerId: string, work: () => Promise<void>): Promise<void> {
-    const prior = this.runnerHydrationTails.get(runnerId) ?? Promise.resolve();
-    const current = prior.catch(() => undefined).then(work);
-    this.runnerHydrationTails.set(runnerId, current);
-    void current.finally(() => {
-      if (this.runnerHydrationTails.get(runnerId) === current) this.runnerHydrationTails.delete(runnerId);
-    }).catch(() => undefined);
-    return current;
+  private scheduleRunnerHistory(
+    runnerId: string,
+    work: () => Promise<void>,
+    priority: "interactive" | "background" = "interactive",
+  ): Promise<void> {
+    return new Promise<void>((resolve, reject) => {
+      let state = this.runnerHydrationQueues.get(runnerId);
+      if (!state) {
+        state = { running: false, interactive: [], background: [] };
+        this.runnerHydrationQueues.set(runnerId, state);
+      }
+      const entry = async () => {
+        try {
+          await work();
+          resolve();
+        } catch (error) {
+          reject(error);
+        }
+      };
+      if (priority === "interactive") state.interactive.push(entry);
+      else state.background.push(entry);
+      if (state.running) return;
+      state.running = true;
+      // Defer the first queued work item to a microtask so callers scheduling background
+      // hydration return before issuing runner RPCs (and synchronous interactive requests can
+      // preempt queued background drains before the first RPC starts).
+      void Promise.resolve().then(async () => {
+        try {
+          while (state.interactive.length > 0 || state.background.length > 0) {
+            const next = state.interactive.shift() ?? state.background.shift()!;
+            await next();
+          }
+        } finally {
+          state.running = false;
+          if (state.interactive.length === 0 && state.background.length === 0 &&
+              this.runnerHydrationQueues.get(runnerId) === state) {
+            this.runnerHydrationQueues.delete(runnerId);
+          }
+        }
+      });
+    });
   }
 
   private updateTrailingAsk(

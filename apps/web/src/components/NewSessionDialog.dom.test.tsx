@@ -101,7 +101,7 @@ class FakeSocket implements UiSocket {
   onerror: (() => void) | null = null;
   send() {}
   close() {}
-  push(message: UiSnapshotMessage) {
+  push(message: UiSnapshotMessage | { type: "session_upsert"; session: SessionView }) {
     this.onmessage?.({ data: JSON.stringify(message) });
   }
 }
@@ -142,6 +142,7 @@ interface Fixture {
   socket: FakeSocket;
   requests: CreateSessionRequest[];
   terminalOpens: { count: number };
+  sessions: () => Map<string, SessionView>;
 }
 
 let fixtureSequence = 0;
@@ -194,17 +195,24 @@ async function mountFixture(
     },
   } as unknown as ApiClient;
 
+  let latestSessions = new Map<string, SessionView>();
+  function SessionsObserver() {
+    latestSessions = useStoreSelector((state) => state.sessions);
+    return null;
+  }
+
   await act(async () => {
     root.render(
       <ApiProvider client={client}>
         <StoreProvider connection={connection} navigation={navigation}>
+          <SessionsObserver />
           <DialogWhenReady preset={preset} onOpenTerminal={() => { terminalOpens.count += 1; }} />
         </StoreProvider>
       </ApiProvider>,
     );
   });
   await act(async () => { socket.push(snapshot(snapshotOverrides)); });
-  return { container, mountPoint, root, socket, requests, terminalOpens };
+  return { container, mountPoint, root, socket, requests, terminalOpens, sessions: () => latestSessions };
 }
 
 async function strictOrchestratorDefaults(): Promise<OrchestratorSettingsView> {
@@ -4600,5 +4608,84 @@ test("Cloud Budget limits are never rounded into values the field refuses (#2954
       await act(async () => { fireDomEvent.change(budget, { target: { value: endpoint } }); });
       assert.equal(budget.getAttribute("aria-invalid"), null, `${endpoint} is accepted`);
     }
+  } finally { await unmountFixture(fixture); }
+});
+
+test("late createSession response does not overwrite a newer WebSocket session_upsert", async () => {
+  let resolveCreate!: (session: SessionView) => void;
+  const pendingCreate = new Promise<SessionView>((resolve) => { resolveCreate = resolve; });
+  const fixture = await mountFixture(
+    {},
+    undefined,
+    undefined,
+    undefined,
+    () => pendingCreate as never,
+    undefined,
+    { runnerSkills: async () => ({ desired: [], reported: null }) as never },
+  );
+  try {
+    await act(async () => { await selectProject(fixture.container, project.id); });
+    const submitBtn = Array.from(fixture.container.querySelectorAll("button"))
+      .find((b) => /create session/i.test(b.textContent ?? ""))!;
+    assert.ok(submitBtn, "Create Session button must be present");
+    await act(async () => { submitBtn.click(); });
+
+    const now = Date.now();
+    const liveView = {
+      id: "s_late_create",
+      title: "Live Session",
+      runnerId: runner.runnerId,
+      workspaceId: "ws-1",
+      workspaceName: "repo",
+      projectId: project.id,
+      projectName: project.name,
+      projectLocationId: project.locations[0]!.id,
+      agentId: "claude-code",
+      agentName: "Claude Code",
+      driver: "claude-code",
+      model: null,
+      effort: null,
+      permissionMode: null,
+      status: "input_required",
+      column: "review",
+      useWorktree: false,
+      worktreePath: null,
+      worktrees: [],
+      archived: false,
+      lastEventAt: null,
+      messageCount: 0,
+      eventEpoch: 0,
+      preview: null,
+      pendingApproval: {
+        requestId: "req-live-1",
+        title: "Approve live command",
+        options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }],
+      },
+      tokensIn: 0,
+      tokensOut: 0,
+      costUsd: 0,
+      adopted: false,
+      createdAt: now,
+      updatedAt: now + 50,
+    } as unknown as SessionView;
+    const staleCreateResponse: SessionView = {
+      ...liveView,
+      status: "queued",
+      pendingApproval: null,
+      updatedAt: now,
+    };
+    // Deliver live WS update BEFORE the HTTP createSession response resolves.
+    await act(async () => {
+      fixture.socket.push({ type: "session_upsert", session: liveView });
+    });
+    // Now resolve the delayed HTTP POST response with the older queued snapshot.
+    await act(async () => {
+      resolveCreate(staleCreateResponse);
+      await pendingCreate;
+    });
+    const stored = fixture.sessions().get("s_late_create");
+    assert.ok(stored, "session must remain in store");
+    assert.equal(stored.status, "input_required", "late queued POST response must not regress live WS status");
+    assert.equal(stored.pendingApproval?.requestId, "req-live-1", "live WS pendingApproval must remain intact");
   } finally { await unmountFixture(fixture); }
 });
