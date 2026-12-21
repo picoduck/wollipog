@@ -6263,3 +6263,92 @@ test("#5353 replay after the publishing Location goes offline returns the existi
     assert.equal(changed.errorDetails?.publicationDraft, undefined);
   } finally { h.db.close(); }
 });
+
+test("#5358 only the owner can approve one external GitLab publication through the verified requester", async () => {
+  const { h, perform } = multiRepositoryCampaign();
+  try {
+    const gitlab = { host: "gitlab.example.com", project: "Team/Sub/Project", projectId: 57 };
+    const publisher = { login: "example.bot", accountId: 42, gitlab };
+    const repository = "gitlab.example.com/team/sub/project";
+    const url = "https://gitlab.example.com/Team/Sub/Project/-/issues/17";
+    const snapshot = { category: "follow_up_issue_publication" as const, repository,
+      sanitizedTitle: "Regression", sanitizedBody: body, labels: ["bug"] };
+    const request = (id: string, resourceSnapshot = snapshot) => h.svc.createWorkflowDecisionWithVideo("child",
+      { requestId: id, resourceKey: id, resourceSnapshot });
+    const original = h.db.getSession("root")!.orchestratorPolicy;
+    const calls: string[] = [];
+    let changed = false;
+    let reads = 0;
+    h.hub.requestFromRunner = async (runnerId, requestId, message) => {
+      assert.equal(message.type, "forge_decision_action");
+      if (message.type !== "forge_decision_action") throw new Error("unexpected route");
+      assert.equal(runnerId, "r");
+      assert.equal(message.requesterPublicationWorkspaceId, "w");
+      assert.equal(message.location, undefined);
+      const base = { type: "forge_decision_action_result" as const, requestId, sessionId: message.sessionId, occurrenceId: message.occurrenceId };
+      const action = message.action;
+      if (action.kind === "issue_publication_inspect") return { ...base, outcome: "publication_inspected",
+        publisher: changed ? { ...publisher, gitlab: { ...gitlab, host: "other.example.com" } } : publisher };
+      calls.push(action.kind);
+      assert.ok(action.kind === "issue_publication" || action.kind === "issue_publication_observe");
+      assert.deepEqual(action.publisher, publisher);
+      assert.equal(action.repository, repository);
+      assert.deepEqual([action.title, action.body, action.labels], [snapshot.sanitizedTitle, body, ["bug"]]);
+      if (changed) return { ...base, outcome: "refused", refusal: { reason: "repository_mismatch", summary: "Account changed." } };
+      if (action.kind === "issue_publication") throw new Error("response lost");
+      reads++;
+      return { ...base, outcome: "already_published", issue: 17, issueUrl: reads === 2 ? url.toLowerCase() : url,
+        ...(reads > 1 ? { publicationReadBack: true } : {}) };
+    };
+    const version = (v: number) => h.db.registerRunner(h.metadata, Date.now(), v);
+    version(RUNNER_CAPABILITY_MIN_PROTOCOL.gitlabPublicationIdentity - 1);
+    assert.equal((await request("old")).errorDetails?.code, "publication_runner_unsupported");
+    version(PROTOCOL_VERSION);
+    changed = true;
+    assert.equal((await request("wrong")).errorDetails?.code, "publication_identity_unavailable");
+    changed = false;
+    const denied = (await request("deny")).data!;
+    assert.ok(personResolves(h, "child", denied.occurrenceId, "deny").ok);
+    assert.equal((await perform(denied)).ok, false);
+    const stale = (await request("stale")).data!;
+    assert.ok(personResolves(h, "child", stale.occurrenceId).ok);
+    changed = true;
+    assert.equal((await perform(stale)).data?.status, "revoked");
+    changed = false;
+    assert.equal((await perform(stale)).ok, false);
+    const asked = await request("publish");
+    assert.ok(asked.ok && asked.data, asked.error);
+    const d = asked.data;
+    assert.equal(d.authority, "human");
+    assert.deepEqual(d.resourceSnapshot, snapshot);
+    assert.deepEqual(d.authorityEvaluation?.publicationRoute?.gitlab, gitlab);
+    assert.equal(d.authorityEvaluation?.publicationRoute?.external, true);
+    assert.equal(h.svc.resolveWorkflowDecision("root", "child", d.occurrenceId, { outcome: "approve" },
+      "orchestrator", { kind: "agent", id: "root" }, () => true).ok, false);
+    member(h, "usr_operator", "operator");
+    assert.equal(h.svc.resolveWorkflowDecision("root", "child", d.occurrenceId, { outcome: "approve" },
+      "human", { kind: "human", id: "usr_operator" }, () => true).ok, false);
+    assert.ok(personResolves(h, "child", d.occurrenceId).ok);
+    for (const difference of [{ sanitizedBody: "changed" }, { labels: [] }, { sanitizedTitle: "changed" },
+      { repository: "gitlab.example.com/team/sub/another" }]) {
+      assert.equal((await request("publish", { ...snapshot, ...difference })).ok, false);
+    }
+    assert.equal((await h.svc.consumeWorkflowDecision("child", d.occurrenceId, { resourceSnapshot: snapshot })).ok, false);
+    version(RUNNER_CAPABILITY_MIN_PROTOCOL.gitlabPublicationIdentity - 1);
+    assert.equal((await perform(d)).ok, false);
+    version(PROTOCOL_VERSION);
+    assert.deepEqual(calls, ["issue_publication"]);
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const uncertain = (await perform(d)).data!;
+      assert.equal(uncertain.forgeAction?.outcome, "uncertain");
+      assert.equal(uncertain.forgeAction?.publishedIssueUrl, undefined);
+    }
+    const published = (await perform(d)).data!;
+    assert.equal(published.status, "consumed");
+    assert.equal(published.forgeAction?.publishedIssueUrl, url);
+    assert.equal((await perform(d)).ok, false);
+    assert.deepEqual(calls.slice(1), ["issue_publication", ...Array(3).fill("issue_publication_observe")]);
+    assert.deepEqual(h.db.getSession("root")!.orchestratorPolicy, original);
+    assert.deepEqual(h.db.campaignPublicationReservations("root"), []);
+  } finally { h.db.close(); }
+});

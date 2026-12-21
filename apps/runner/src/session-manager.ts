@@ -27,7 +27,8 @@ import { runCampaignForge } from "./campaign-forge-broker.js";
 import { githubSlug } from "./git-ops.js";
 import { proveWorktreePatchDelivery, type CampaignDeliveredPullRequest, type WorktreePatchDeliveryResult } from "./worktree-patch-delivery.js";
 import { gitlabIssueOrigin } from "./gitlab-issue-closure.js";
-import { gitlabIssuePublication } from "./gitlab-issue-publication.js";
+import { gitlabIssuePublication, inspectGitlabPublisher } from "./gitlab-issue-publication.js";
+import { validGitlabPublisher } from "@wollipog/protocol";
 import type { IssuePublicationSteps } from "./forge-decision-action.js";
 import { contextGlabRunner, type GlabRunner } from "./campaign-gitlab-status.js";
 import { gitlabMergePreflight } from "./gitlab-merge-preflight.js";
@@ -24249,9 +24250,22 @@ export class SessionManager {
         if (!meta || !meta.workspaceId || meta.workspaceId !== message.requesterPublicationWorkspaceId || message.location ||
             meta.context?.kind === "wsl" || (message.action.kind !== "issue_publication_inspect" && !message.action.publisher)) {
           return { ...base, outcome: "refused", refusal: { reason: "repository_mismatch",
-            summary: "The requester's own GitHub account could not be verified. No issue was created." } };
+            summary: "The requester's own account could not be verified. No issue was created." } };
         }
-        const gh = options.gh ?? contextGhRunner(meta.context, parsePath(tmpdir()).root, options.agentEnv?.(meta) ?? {});
+        const action = message.action;
+        const target = campaignRepositoryLocation(action.repository);
+        if (!target || (action.kind !== "issue_publication_inspect" &&
+            (target.forge === "gitlab" ? !validGitlabPublisher(action.publisher, action.repository) : !!action.publisher?.gitlab))) {
+          return { ...base, outcome: "refused", refusal: { reason: "repository_mismatch",
+            summary: "The publisher does not match the approved repository." } };
+        }
+        const env = options.agentEnv?.(meta) ?? {};
+        const neutral = parsePath(tmpdir()).root;
+        const gh = options.gh ?? contextGhRunner(meta.context, neutral, env);
+        if (target.forge === "gitlab") {
+          const glab = options.glab ?? contextGlabRunner(meta.context, neutral, env);
+          return { ...base, ...await this.runIssuePublication(message, gh, target, glab) };
+        }
         return { ...base, ...await this.runIssuePublication(message, gh) };
       }
       return { ...base, ...await this.issuePublicationAtLocation(message, options.gh, options.glab) };
@@ -24835,6 +24849,9 @@ export class SessionManager {
     const unusable = (summary: string) => ({ outcome: "refused" as const, refusal: { reason: "repository_mismatch" as const, summary } });
     const location = message.location;
     // Frames are not validated on the wire.
+    if (action.kind !== "issue_publication_inspect" && action.publisher?.gitlab) {
+      return unusable("A one-time GitLab approval requires the requesting session.");
+    }
     if (typeof location?.workspacePath !== "string" || !location.workspacePath.trim() || location.workspacePath.includes("\0") ||
         typeof location.repository !== "string" || typeof action.repository !== "string" ||
         location.repository.toLowerCase() !== action.repository.toLowerCase()) {
@@ -24859,6 +24876,12 @@ export class SessionManager {
     gitlab?: ReturnType<typeof gitlabIssueOrigin>, glab?: GlabRunner): Promise<Omit<ForgeDecisionActionResultMessage, "type" | "requestId" | "sessionId" | "occurrenceId">> {
     const action = message.action as Extract<ForgeDecisionAction, { kind: "issue_publication_inspect" | "issue_publication" | "issue_publication_observe" }>;
     if (action.kind === "issue_publication_inspect") {
+      if (gitlab && glab && message.requesterPublicationWorkspaceId) {
+        const inspected = Array.isArray(action.labels) && action.labeled === (action.labels.length > 0) &&
+          await inspectGitlabPublisher(glab, gitlab, action.labels).catch(() => null);
+        return inspected ? { outcome: "publication_inspected", publisher: inspected.publisher }
+          : { outcome: "refused", refusal: { reason: "forge_unavailable", summary: "Verify the glab account, host and project." } };
+      }
       const publisher = !gitlab && await inspectGitHubPublisher(action.repository, action.labeled, forge).catch(() => null);
       return publisher ? { outcome: "publication_inspected", publisher }
         : { outcome: "refused", refusal: { reason: "forge_unavailable", summary: "Verify the GitHub account, issue tracker and label permissions." } };
@@ -24887,10 +24910,12 @@ export class SessionManager {
       if (message.requesterPublicationWorkspaceId && result.issue !== undefined) {
         // No campaign Location can read this issue. Only this same session can verify it.
         // Keep the creation receipt even if readback fails, so retries only observe that number.
-        const read = action.kind === "issue_publication_observe" ? result :
-          await observeIssuePublication({ ...action, kind: "issue_publication_observe", issue: result.issue }, forge).catch(() => null);
+        const observe = { ...action, kind: "issue_publication_observe" as const, issue: result.issue };
+        const read = action.kind === "issue_publication_observe" ? result : gitlab && glab
+          ? await gitlabIssuePublication(observe, gitlab, glab, steps).catch(() => null)
+          : await observeIssuePublication(observe, forge).catch(() => null);
         return read?.outcome === "already_published" && read.issue === result.issue
-          ? { ...result, publicationReadBack: true } : result;
+          ? { ...result, publicationReadBack: true } : { ...result, issueUrl: undefined };
       }
       this.log(JSON.stringify({ event: "forge_decision_action_result", sessionId: message.sessionId, workspaceId: message.location?.workspaceId,
         occurrenceId: message.occurrenceId, kind: action.kind, outcome: result.outcome, ...(result.refusal ? { reason: result.refusal.reason } : {}) }));
