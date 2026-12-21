@@ -28,7 +28,7 @@ export function registerAntigravitySetupRoutes(
     req: FastifyRequest,
     reply: FastifyReply,
     action: AntigravitySetupAction,
-    extra: { operationId?: string; code?: string } = {},
+    extra: { operationId?: string; code?: string; offerId?: string } = {},
   ) => {
     const id = (req.params as { id: string }).id;
     const principal = requestHuman(req);
@@ -43,6 +43,21 @@ export function registerAntigravitySetupRoutes(
     }
     if (action === "install" && !runnerSupportsProtocol(runner.protocolVersion, "antigravityManagedInstall")) {
       return reply.code(409).send(runnerCapabilityRequirementError(runner.protocolVersion, "antigravityManagedInstall", "Google Antigravity managed install"));
+    }
+    if (action === "install") {
+      const managed = runner.antigravitySetup?.managedInstall;
+      const offer = (req.body as { offerId?: unknown } | undefined)?.offerId;
+      if (!managed?.available) return reply.code(409).send({ error: "Check Antigravity setup before installing." });
+      if (managed?.active || offer !== undefined) {
+        if (!runnerSupportsProtocol(runner.protocolVersion, "verifiedHarnessReleases") ||
+            !managed?.active || managed.operation?.status === "running" ||
+            typeof offer !== "string" || offer !== managed.latest?.offerId) {
+          return reply.code(409).send({ error: "Check again on an updated runner before updating Antigravity." });
+        }
+        const boxId = db.boxIdForRunner(id);
+        if (boxId && db.getBox(boxId)?.status !== "online") return reply.code(409).send({ error: "Machine is offline." });
+        extra.offerId = offer;
+      }
     }
     const requestId = `antigravity_setup_${randomUUID()}`;
     let result;

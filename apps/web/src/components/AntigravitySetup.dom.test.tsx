@@ -483,12 +483,15 @@ test("an update whose rollback failed claims no kept version", async () => {
 
 test("an update is offered only when Google's release is newer than the managed copy", async () => {
   let installs = 0;
-  const newer = await mount(runner(managedReady({ latest: { version: "1.6.0", checkedAt: NOW } })),
-    { installAntigravity: async () => { installs += 1; return {}; } });
+  const offerId = "a".repeat(64);
+  const newer = await mount(runner(managedReady({ latest: { version: "1.6.0", checkedAt: NOW, offerId } })),
+    { installAntigravity: async (_runner, offer) => { assert.equal(offer, offerId); installs += 1; return {}; } });
   try {
     const opened = await openSetup(newer.body);
-    assert.match(opened.textContent ?? "", /Google released v1\.6\.0\. This machine.s managed copy is v1\.5\.14/u);
+    assert.match(opened.textContent ?? "", /Managed v1\.5\.14 → v1\.6\.0/u);
     await act(async () => buttonNamed(opened, "Update to v1.6.0")!.click());
+    assert.equal(installs, 0);
+    await act(async () => buttonNamed(document.body, "Update Antigravity")!.click());
     assert.equal(installs, 1);
   } finally { await newer.unmount(); }
   const current = await mount(runner(managedReady({ latest: { version: "1.5.14", checkedAt: NOW } })));

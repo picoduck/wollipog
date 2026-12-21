@@ -1,5 +1,7 @@
 import React, { useId, useRef, useState } from "react";
-import { ANTIGRAVITY_SETUP_GUIDANCE, type AntigravitySetupView, type RunnerView } from "@wollipog/protocol";
+import { ANTIGRAVITY_SETUP_GUIDANCE, runnerSupportsProtocol, type AntigravitySetupView, type RunnerView } from "@wollipog/protocol";
+import { InfoPopover } from "./InfoPopover.js";
+import { useFeedback } from "./FeedbackProvider.js";
 import { useApi } from "../api-context.js";
 import {
   antigravityCheckFailureSentence,
@@ -84,6 +86,7 @@ export function AntigravitySetupDialog({ runner, presentation, machineName, retu
   onClose: () => void;
 }) {
   const api = useApi();
+  const { confirm } = useFeedback();
   const [running, setRunning] = useState<Running>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const { phase, setup, blocked } = presentation;
@@ -116,11 +119,29 @@ export function AntigravitySetupDialog({ runner, presentation, machineName, retu
   // Install and Update (v404): an explicit person's action. Unavailable while a sign-in runs.
   const install = presentation.install;
   const signInBusy = antigravitySignInRunning(setup) || setup?.signIn?.status === "verifying";
-  const installBlocked = blocked ?? (signInBusy ? "Finish or cancel the Google sign-in first." : null);
+  const latest = setup?.managedInstall?.latest;
+  const check = setup?.managedInstall?.releaseCheck;
+  const offerId = install?.managedActive && runnerSupportsProtocol(runner.protocolVersion, "verifiedHarnessReleases")
+    ? latest?.offerId : undefined;
+  const installBlocked = blocked ?? (signInBusy ? "Finish or cancel the Google sign-in first."
+    : check && check.status !== "failed" ? "Machine policy prevents updates."
+    : install?.activeVersion && !offerId ? "Check again on an updated runner before updating." : null);
+  const startInstall = () => {
+    if (!install?.activeVersion) return void act("install", () => api.installAntigravity(runner.runnerId));
+    if (!offerId || !latest) return;
+    void confirm({
+      title: "Update Google Antigravity",
+      message: `Update the managed copy on ${machineName} from v${install.activeVersion} to v${latest.version} using Google's release manifest?`,
+      details: <div className="code-well"><pre>{setup?.executable?.path}</pre></div>,
+      confirmLabel: "Update Antigravity",
+      progress: "Starting verified update…",
+      onConfirm: async () => { await api.installAntigravity(runner.runnerId, offerId); },
+    });
+  };
   const installButton = (label: string, primary = false) => install && !install.running ? (
     <BusyButton className={primary ? "btn sm primary" : "btn sm"} busy={running === "install"} progress="Starting…"
       disabled={installBlocked !== null || running !== null} title={installBlocked ?? undefined}
-      onClick={() => void act("install", () => api.installAntigravity(runner.runnerId))}>
+      onClick={startInstall}>
       {label}
     </BusyButton>
   ) : null;
@@ -155,7 +176,10 @@ export function AntigravitySetupDialog({ runner, presentation, machineName, retu
       )}
       {install?.updateTo && !failedUpdate && (
         <Notice tone="info" title="Update Available" role="status" actions={installButton(`Update to v${install.updateTo}`)}>
-          <p>Google released v{install.updateTo}. This machine&apos;s managed copy is v{install.activeVersion}, which stays active until the new version passes its checks.</p>
+          <span>Managed v{install.activeVersion} → v{install.updateTo}</span>
+          <InfoPopover tool="Antigravity Updates" size="sm" inline hoverText={installBlocked ?? "Finish live sessions first. The previous version is kept for recovery."}>
+            <p>{installBlocked ?? "Finish live sessions first. The previous version is kept for recovery."}</p>
+          </InfoPopover>
         </Notice>
       )}
       {phase === "signing_in" && setup?.signIn && (
@@ -164,6 +188,14 @@ export function AntigravitySetupDialog({ runner, presentation, machineName, retu
       )}
       {actionError && <p className="notice-error" role="alert">{actionError}</p>}
       <dl className="facts">
+        {(latest || check) && <div><dt>Google Release</dt><dd>
+          {latest ? `v${latest.version}` : check?.status === "failed" ? "Check Failed" : check?.status === "pinned" ? "Pinned" : "Checks Disabled"}
+          {" · "}{relativeTime((latest ?? check)!.checkedAt)}
+          {setup?.executable?.source === "path" && <InfoPopover tool="External Installation" inline size="sm"
+            hoverText="Update this copy with its original manager, then choose Check Again.">
+            <p>Stop sessions first. Update this exact copy with its original manager, then choose Check Again. Installing a managed copy leaves this one untouched.</p>
+          </InfoPopover>}
+        </dd></div>}
         {setup?.executable && (
           <div>
             <dt>Location</dt>

@@ -1062,7 +1062,8 @@ function publishAntigravitySetupOnRegistration(): void {
 }
 /** A control plane before v404 refuses the managed install fields, so they are left out for it. */
 function antigravitySetupForPeer(setup: ReturnType<AntigravitySetupSupervisor["current"]>) {
-  return antigravitySetupForControlPlane(setup, runnerSupportsProtocol(controlPlaneProtocolVersion, "antigravityManagedInstall"));
+  return antigravitySetupForControlPlane(setup, runnerSupportsProtocol(controlPlaneProtocolVersion, "antigravityManagedInstall"),
+    runnerSupportsProtocol(controlPlaneProtocolVersion, "verifiedHarnessReleases"));
 }
 const providerCredentialImportSupported = providerCredentialImportHostSupported();
 /** The executable an Antigravity launch runs and its credential context (#4779): the setup's
@@ -2505,6 +2506,9 @@ function runDiscovery(refreshModels = false, refreshSubscriptionUsage = true): P
 }
 
 async function discoverAndPublish(refreshModels: boolean, refreshSubscriptionUsage: boolean): Promise<readonly AgentDefinition[]> {
+  if (registered && runnerSupportsProtocol(controlPlaneProtocolVersion, "verifiedHarnessReleases")) {
+    void antigravitySetup.refreshReleaseIfDue().catch(() => log("Antigravity release check failed."));
+  }
   // Google Antigravity's row comes from its setup, not from this pass. A setup that found no agy
   // re-checks here once one appears; its outcome publishes the row as Check Again's does.
   void antigravitySetup.recheckIfRuntimeAppeared().catch((error) =>
@@ -3587,10 +3591,16 @@ function handleCommand(msg: ControlPlaneToRunner): void {
     }
     case "update_harness": {
       if (!runnerSupportsProtocol(controlPlaneProtocolVersion, "harnessUpdates") || msg.runnerId !== config.runnerId) break;
+      if (!runnerSupportsProtocol(controlPlaneProtocolVersion, "verifiedHarnessReleases") &&
+          metadata.agents.some(agent => agent.update?.releaseManager && agent.update.offerId === msg.offerId)) {
+        sendUp({ type: "harness_update_result", requestId: msg.requestId, outcome: "stale" });
+        break;
+      }
       const connection = ws;
       void harnessUpdater.apply(msg, () => metadata.agents,
         () => registered && ws === connection && ws?.readyState === WebSocket.OPEN &&
-          discoveryCoordinator.idle && sessions.liveSessionIds().length === 0,
+          discoveryCoordinator.idle && sessions.liveSessionIds().length === 0 &&
+          antigravitySetup.current().managedInstall?.operation?.status !== "running",
         async () => {
           await runDiscovery(false, false);
           return discoveryCoordinator.idle;
@@ -3624,7 +3634,12 @@ function handleCommand(msg: ControlPlaneToRunner): void {
             reply({ ok: false, error: "Update the control plane to install Google Antigravity from Connections." });
             break;
           }
-          antigravitySetup.startInstall();
+          const connection = ws;
+          antigravitySetup.startInstall({
+            offerId: runnerSupportsProtocol(controlPlaneProtocolVersion, "verifiedHarnessReleases") ? msg.offerId : undefined,
+            idle: () => registered && ws === connection && ws?.readyState === WebSocket.OPEN &&
+              !harnessUpdater.running && sessions.liveSessionIds().length === 0,
+          });
         } else {
           reply({ ok: false, error: "Unknown Google Antigravity setup action." });
           break;

@@ -220,8 +220,9 @@ export interface AntigravityManagedInstallView {
   activeCheckFailed?: true;
   /** The release kept from before the last update. */
   previousVersion?: string;
-  /** Google's latest release, read on a person's Check Again or at runner start, never on a timer. */
-  latest?: { version: string; checkedAt: number };
+  /** v443 binds the offer to the current generation and Google's exact release. */
+  latest?: { version: string; checkedAt: number; offerId?: string };
+  releaseCheck?: { status: "failed" | "pinned" | "disabled"; checkedAt: number };
   /** An operator-installed `agy` on the runner user's PATH, kept as the fallback. */
   pathExecutable?: string;
   /** The current or most recent install or update since the runner started. */
@@ -271,6 +272,7 @@ export interface AntigravitySetupCommandMessage {
   requestId: string;
   runnerId: string;
   action: AntigravitySetupAction;
+  offerId?: string;
   operationId?: string;
   code?: string;
 }
@@ -364,12 +366,16 @@ function validInstallOperation(value: unknown): boolean {
 }
 
 function validManagedInstall(value: unknown): boolean {
-  if (!record(value) || !onlyKeys(value, ["available", "active", "activeCheckFailed", "previousVersion", "latest", "pathExecutable", "operation"])) return false;
+  if (!record(value) || !onlyKeys(value, ["available", "active", "activeCheckFailed", "previousVersion", "latest", "releaseCheck", "pathExecutable", "operation"])) return false;
+  if (value.releaseCheck !== undefined && !(value.latest === undefined && record(value.releaseCheck) &&
+      onlyKeys(value.releaseCheck, ["status", "checkedAt"]) && timestamp(value.releaseCheck.checkedAt) &&
+      (value.releaseCheck.status === "pinned" || value.releaseCheck.status === "disabled" || value.releaseCheck.status === "failed"))) return false;
   if (typeof value.available !== "boolean") return false;
   if (value.active !== undefined && !validAntigravityManagedRelease(value.active)) return false;
   if (value.activeCheckFailed !== undefined && (value.activeCheckFailed !== true || value.active === undefined)) return false;
   if (value.previousVersion !== undefined && !releaseVersion(value.previousVersion)) return false;
-  if (value.latest !== undefined && !(record(value.latest) && onlyKeys(value.latest, ["version", "checkedAt"]) &&
+  if (value.latest !== undefined && !(record(value.latest) && onlyKeys(value.latest, ["version", "checkedAt", "offerId"]) &&
+      (value.latest.offerId === undefined || hex(value.latest.offerId, 64)) &&
       releaseVersion(value.latest.version) && timestamp(value.latest.checkedAt))) return false;
   if (value.pathExecutable !== undefined && !boundedText(value.pathExecutable, 4_096)) return false;
   if (value.operation !== undefined && !validInstallOperation(value.operation)) return false;

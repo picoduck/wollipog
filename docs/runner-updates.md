@@ -13,7 +13,7 @@ not prove whether npm, Bun, Yarn, Homebrew, or another manager owns it. Generic 
 are not offered for existing installs.
 Set `WOLLIPOG_HARNESS_UPDATE_CHECKS=off` in the runner environment when organization policy disallows
 registry checks. Set `WOLLIPOG_HARNESS_UPDATE_PINNED=claude,codex` (or another comma-separated subset
-of `claude`, `codex`, and `pi`) to mark installed versions as pinned and suppress release checks and
+of `claude`, `codex`, `agy`, and `pi`) to mark installed versions as pinned and suppress release checks and
 notifications for those harnesses. Wollipog never changes a running Agent Harness executable; after an external upgrade,
 restart idle sessions and rediscover.
 Machine settings labels a pinned installation and a policy-suppressed release check separately. A
@@ -51,6 +51,41 @@ Boxes run the runner **binary deployed to them** (a Node SEA executable copied o
 this repo's source. Restarting your dev stack updates the *local* runner you launch from source,
 but every box keeps whatever binary was last `scp`'d to `~/.agent-manager/agent-manager-runner`
 — so after a protocol bump the fleet shows **outdated** badges until each box is redeployed.
+
+## Ordinary Harness Releases
+
+From protocol 443, open **Connections** and select the Machine. One dismissible notice
+summarizes newly published releases. Dismissal applies to that browser, Machine, installation
+and release. Open **Agents** or **Google Antigravity** for details and **Check Again**.
+Discovery normally runs every five minutes. Antigravity reuses a recent Google check for
+30 minutes on automatic refresh. A manual check requests fresh metadata. Only a person with
+management access can start an update. Confirm the Machine, launcher path, source and version.
+All checks and file changes run on the selected Machine, including when connected over SSH.
+
+| Installation | Source and action |
+| --- | --- |
+| Google Antigravity managed by Wollipog on supported Linux and macOS hosts | Google's release manifest and SHA-512 archive. Checks the staged version and ACP handshake and verifies access after activation. Restores the previous generation if verification fails. |
+| Antigravity found on PATH | Google release comparison only. Stop sessions, update with the original installer on that Machine and choose **Check Again**. A separate managed install leaves the external executable alone. |
+| Native Claude Code at `~/.local/bin/claude` pointing directly to `~/.local/share/claude/versions/<version>` | Anthropic stable channel. The installed and downloaded files must match their platform manifests by SHA-256. Switches the launcher symlink and retains the old file. |
+| Global npm Codex in a standard nvm or fnm prefix | Uses the public npm latest stable tag for `@openai/codex` and its exact platform package. Verifies both SHA-512 digests and stages with the prefix's Node and npm offline, with scripts disabled. Leaves other Node prefixes alone. Custom registry settings and nonstandard layouts use external guidance. |
+| Windows, WSL guest launches, image-managed containers, system or shared prefixes, Pi, Homebrew, other package managers and ambiguous ownership | No ordinary in-app replacement. Select the exact installation in the original manager on that host or distro, or rebuild the container image. Follow the displayed self-update command only for the named copy. Rediscover after upgrading. |
+
+Claude and npm activation requires a non-root runner user on native Linux or macOS x64 or
+arm64, owner-controlled files and directories, matching stable versions and a supported
+platform build. The runner checks fixed HTTPS origins without forwarding registry credentials.
+Use the Machine pin for installations governed by external version policy. Finish sessions
+first, including independent processes outside Wollipog that the runner cannot see. The
+runner checks its live sessions again before activation. Pinning and disabling release checks
+also prevent activation. Older peers must upgrade before they can confirm an ordinary update.
+
+A published version does not establish compatibility. Wait for rediscovery to verify the
+exact installation and its integration. After a timeout, disconnection or verification
+failure, check the installed version again before retrying. For npm, the old package directory
+is retained beside the new one as `.codex-backup-<id>`. A failed second rename attempts
+to restore it immediately. A process interruption between the two renames may require manual
+recovery. With sessions stopped, inspect the backup's package and version and restore the
+matching directory to the missing `@openai/codex` location or repair that prefix with npm.
+For Claude, use the native installer to restore the desired release. Rediscover before use.
 
 ## Operator-Approved Harness Releases
 
