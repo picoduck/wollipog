@@ -10,7 +10,7 @@ import React, {
   type Ref,
 } from "react";
 import type { GovernancePolicy, PendingApproval, PermissionOption, SessionView } from "@wollipog/protocol";
-import { CAMPAIGN_HANDOFF_TITLE, isCampaignHandoffQuestion, isChildQuestionSnapshot, isOwnerQuestionSnapshot, oneActionApprovalOption, ownerResourceKeepReason, ownerResourceLabel, ownerResourceNoun } from "@wollipog/protocol";
+import { CAMPAIGN_HANDOFF_TITLE, isCampaignHandoffQuestion, isChildQuestionSnapshot, isOwnerQuestionSnapshot, ONE_ACTION_APPROVE_LABEL, oneActionApprovalOption, ownerResourceKeepReason, ownerResourceLabel, ownerResourceNoun } from "@wollipog/protocol";
 import { useDecisionResponse } from "../useDecisionResponse.js";
 import { useApi } from "../../api-context.js";
 import type { ApiClient } from "../../api.js";
@@ -148,8 +148,12 @@ export function RequestCard({
   const [chosenLocation, setChosenLocation] = useState<string | null>(null);
   const locationChoices = locationSwitch ? locationSwitchChoices(locationSwitch) : [];
   const chosenLocationId = (locationChoices.find((candidate) => candidate.locationId === chosenLocation) ?? locationChoices[0])?.locationId ?? null;
-  const cardOptions = useMemo(() => locationSwitch ? locationSwitchOptions(request.options, chosenLocationId) : request.options,
-    [locationSwitch, request.options, chosenLocationId]);
+  // A card stored before #5377 may still name its one action on the Approve button; it shows the
+  // fixed label and still submits the action's own option ID, so the body carries the action alone.
+  const storedApprovalActionId = oneActionApprovalOption(snapshot)?.optionId ?? null;
+  const cardOptions = useMemo(() => locationSwitch ? locationSwitchOptions(request.options, chosenLocationId)
+    : storedApprovalActionId !== null ? fixedApprovalOptions(request.options, storedApprovalActionId) : request.options,
+  [locationSwitch, request.options, chosenLocationId, storedApprovalActionId]);
   const meta = requestKindMeta(request);
   // The decision in flight lives outside the card, which remounts when another request is expanded
   // and this one comes back; a second decision for the same occurrence is refused until it settles.
@@ -705,6 +709,15 @@ export function RequestCard({
       )}
     </section>
   );
+}
+
+/** The approve option of a one-action approval reads the fixed Approve (#5377), however it was stored:
+ * cards persisted before the server named it that still carry the action as the option's name. */
+function fixedApprovalOptions(options: PermissionOption[], actionOptionId: string): PermissionOption[] {
+  return options.map((option) => option.kind === "allow_once" && option.optionId === actionOptionId
+    && (option.name !== ONE_ACTION_APPROVE_LABEL || option.description !== undefined)
+    ? { optionId: option.optionId, name: ONE_ACTION_APPROVE_LABEL, kind: option.kind }
+    : option);
 }
 
 /** A notice that heads the body starts in view in whatever scrolls it: the dock's card body, or the
