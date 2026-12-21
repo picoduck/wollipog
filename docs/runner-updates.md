@@ -82,12 +82,45 @@ also prevent activation. Older peers must upgrade before they can confirm an ord
 
 A published version does not establish compatibility. Wait for rediscovery to verify the
 exact installation and its integration. After a timeout, disconnection or verification
-failure, check the installed version again before retrying. For npm, the old package directory
-is kept beside the new one as `.codex-backup-<id>` until verification succeeds. A failed second rename attempts
-to restore it immediately. A process interruption between the two renames may require manual
-recovery. With sessions stopped, inspect the backup's package and version and restore the
-matching directory to the missing `@openai/codex` location or repair that prefix with npm.
-For Claude, use the native installer to restore the desired release. Rediscover before use.
+failure, check the installed version again before retrying. For Claude, use the native
+installer to restore the desired release. Rediscover before use.
+
+### Interrupted npm Codex Updates
+
+During an authorized update the runner records the operation in its private data directory
+under `codex-npm-recovery-v1/<installation-id>.json`. It creates an exclusive
+`.wollipog-codex-pending` marker beside the package, moves the old directory to
+`.codex-backup-<operation>` and activates the staged package. A failed second move attempts
+immediate restoration. Normal verification removes the backup.
+
+If the runner stops between moves, reconnect the same Machine and finish sessions. Discovery
+checks the record even if the launcher is broken. Use **Check Again** to retry. A pin, disabled
+release checks, an older control plane or another running update can defer recovery.
+
+The runner restores only the previous package into an absent destination. It checks the
+Machine, prefix, launcher, Node, npm, platform, ownership and identities and contents of both
+packages. The still-staged replacement proves the second move did not complete. Recovery
+never downloads a release or invokes npm. If the package is already in place, the runner
+leaves it alone. A restoration needs rediscovery of the exact version and supported App
+Server to clear its record. A completed switch releases its lock even when the new version
+fails verification, so you can install a compatible release later. In that case the backup
+is retained. Check the runner log for the installation ID, outcome and retained backup name.
+
+**Check Again** refreshes the installed version. Once a completed switch releases its
+record, further checks cannot remove its backup. Repeated failures can leave several full
+copies. After verifying or repairing that exact installation, stop sessions and confirm
+the logged backup's prefix, ownership, package name and previous version. Archive that
+directory outside the npm prefix if you need the old release, or remove just that directory
+when you no longer need it. Leave uncertain copies in place.
+
+For a legacy backup, missing evidence, changed package or conflicting destination, stop all
+users of that prefix, including independent processes. Preserve the files and compare the
+record, marker, prefix and package versions. Never choose a backup by filename alone. If
+ownership or contents are uncertain, repair the specific prefix with its original manager.
+After verifying the repair, stop the runner and archive any stale record and matching marker
+together before retrying updates. Verified recovery removes the matching obsolete package.
+Unexpected files and interrupted cleanup can leave files for inspection. Restart and
+rediscover before use.
 
 ## Operator-Approved Harness Releases
 

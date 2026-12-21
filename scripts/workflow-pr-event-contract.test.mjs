@@ -562,8 +562,10 @@ test("native Linux isolation CI proves the managed-worktree read-only rule again
     "the CLI must be proven from inside a network-off sandbox on the Linux leg, and all three cases must run (#3270)");
   assert.match(platform, /bash scripts\/configure-ci-bubblewrap\.sh\r?\n          output=\$\(node --import tsx --test --test-reporter=tap --test-skip-pattern='real codex sandbox' apps\/runner\/src\/bwrap-temporary-directory\.integration\.test\.ts < \/dev\/null\)\r?\n          printf '%s\\n' "\$output"\r?\n          if printf '%s' "\$output" \| grep -q '\^# skipped 0\$' && printf '%s' "\$output" \| grep -q '\^# pass 4\$'; then exit 0; fi/u,
     "all four TMPDIR and Bun storage cases must run under real bubblewrap on Linux (#4150, #5187)");
-  assert.equal(platform.match(/grep -q '\^# skipped 0\$'/gu)?.length, 8,
-    "neither sandbox's enforcement test, the provider TMPDIR and Bun storage tests, the network-off CLI test, the native adoption tests, nor the kept-aside removal tests may pass by skipping");
+  assert.match(platform, /node --import tsx --test --test-reporter=tap apps\/runner\/src\/discovery\/npm-recovery\.test\.ts apps\/runner\/src\/discovery\/ordinary-releases\.test\.ts < \/dev\/null/u,
+    "native npm activation and recovery must exercise the macOS exclusive rename helper");
+  assert.equal(platform.match(/grep -q '\^# skipped 0\$'/gu)?.length, 9,
+    "sandbox enforcement, TMPDIR and Bun storage, network-off CLI, native adoption, npm recovery and kept-aside removal tests must run without skips");
   assert.match(platform, /grep -q '\^# skipped 0\$'/u,
     "a host that cannot create a user namespace must fail the job rather than report skipped coverage");
 });

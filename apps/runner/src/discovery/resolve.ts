@@ -10,10 +10,11 @@
  */
 
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import { accessSync, closeSync, constants, existsSync, openSync, readdirSync, readSync, realpathSync, statSync } from "node:fs";
 import { homedir, platform } from "node:os";
 import { delimiter, dirname, isAbsolute, join, resolve, sep } from "node:path";
-import type { AgentContext } from "@wollipog/protocol";
+import { agentContextKey, type AgentContext } from "@wollipog/protocol";
 import { windowsCommandSpec } from "../windows-cmd.js";
 import { startCodexProbe } from "../codex-probe.js";
 import type { AgentProcess } from "../spawn.js";
@@ -21,6 +22,12 @@ import { discoveryStopped, trackDiscoveryProbe } from "./probes.js";
 import type { CodexProbeObserver } from "../codex-probe.js";
 
 const isWindows = platform() === "win32";
+
+/** The logical installation entry point survives upgrades that replace its symlink target.
+ * The context keeps a WSL path distinct from the same path on the native host. */
+export function installationId(context: AgentContext, bin: Pick<ResolvedBinary, "path">): string {
+  return createHash("sha256").update(JSON.stringify([agentContextKey(context), bin.path])).digest("hex").slice(0, 16);
+}
 
 /** How to actually exec a resolved binary. npm shims under a version manager are node
  * scripts (`#!/usr/bin/env node`) — dead on arrival in the daemon's non-login PATH, and
