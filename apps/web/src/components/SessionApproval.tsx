@@ -501,6 +501,10 @@ export function SessionQuestionBanner({
   // Mode takes the card off the dock, so a request with a secret keeps every answer on the card.
   const typeInComposer = interactive && touchPhone && onAnswer !== undefined &&
     !questions.some((candidate) => candidate.secret);
+  // A question with no options hands the whole request to Answer Mode, whose line has no date picker
+  // or email keyboard, so it does so only when every answer in the request is words. A request with
+  // a formatted answer keeps it on the card, with its own input type, as it always has.
+  const typeWordsInComposer = typeInComposer && questions.every(questionTypesWords);
   const cardStyle: typeof responseStyle = compact ? "composer" : "interactive";
   const controlsDisabled = busy !== null || !responsesAvailable || unsupportedQuestionFormat || recoveryRequiresDismiss;
   // The form can be answered here: Next checks the step and the last step submits.
@@ -1111,7 +1115,8 @@ export function SessionQuestionBanner({
             showKeyHints={keyHints && answerable}
             onChoose={(choice) => choose(question, choice)}
             onText={(value) => updateDraft(question, { kind: "other", value })}
-            onTypeInComposer={typeInComposer ? () => typeOtherInComposer(question) : undefined}
+            onTypeInComposer={(question.options.length > 0 ? typeInComposer : typeWordsInComposer)
+              ? () => typeOtherInComposer(question) : undefined}
           />
         )}
       </div>}

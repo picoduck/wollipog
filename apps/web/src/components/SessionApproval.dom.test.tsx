@@ -1715,6 +1715,39 @@ test("on a touch phone a question that asks only for words is typed in the compo
   }
 });
 
+test("on a touch phone a request with a formatted answer keeps its words-only questions on the card", async () => {
+  await asTouchPhone(async () => {
+    let answers = 0;
+    // As a runner's form elicitation can ask: a description, then a date. Answer Mode's line has no
+    // date picker, so the request stays on the card, where the date keeps its own input type.
+    const questions: AgentQuestion[] = [
+      { id: "summary", question: "Describe the change.", options: [], allowOther: true },
+      { id: "when", question: "When should it ship?", options: [], allowOther: true, inputFormat: "date" },
+    ];
+    const key = questionDraftIdentity("question-1", questions);
+    const { container, root } = mount();
+    try {
+      setQuestionResponseStyle("interactive", domWindow as never);
+      await renderComposerCard(root, questions, { onAnswer: () => { answers += 1; } });
+      assertNoDomNode(container.querySelector(".question-handoff"), "no handoff to Answer Mode");
+      const field = container.querySelector<HTMLInputElement>(".question-input")!;
+      assert.equal(field.type, "text");
+      await act(async () => {
+        field.value = "Ship the composer handoff.";
+        fireDomEvent.change(field, { target: { value: "Ship the composer handoff." } } as never);
+      });
+      await act(async () => { button(container, "next").click(); });
+      assert.equal(answers, 0, "the composer never opened");
+      assert.equal(storedQuestionStep("session-1", key), 1);
+      assert.equal(container.querySelector<HTMLInputElement>(".question-input")?.type, "date", "the date keeps its picker");
+    } finally {
+      await act(async () => root.unmount());
+      container.remove();
+      clearQuestionDrafts("session-1", key);
+    }
+  });
+});
+
 test("the form's Something Else keeps its field off a touch phone, and for a format of its own (#4714)", async () => {
   let answers = 0;
   const key = questionDraftIdentity("question-1", ownAnswerQuestions);
