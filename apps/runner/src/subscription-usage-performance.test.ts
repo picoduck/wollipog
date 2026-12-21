@@ -547,16 +547,16 @@ test("repointing a queued source HOME symlink from lane A to held lane B waits f
         { id: "mover", provider: "codex", label: "Mover", authStatus: "authenticated" },
       ],
       resolveEnv: (_agentId, _driver, _context, accountId) => {
-        if (accountId === "holder-a") return { CODEX_HOME: dirA };
-        if (accountId === "holder-b") return { CODEX_HOME: dirB };
-        return { CODEX_HOME: linkHome };
+        if (accountId === "holder-a") return { CODEX_HOME: dirA, TEST_ACCOUNT: "A" };
+        if (accountId === "holder-b") return { CODEX_HOME: dirB, TEST_ACCOUNT: "B" };
+        return { CODEX_HOME: linkHome, TEST_ACCOUNT: "M" };
       },
       authorizeProbe: () => ({ cwd: dir }),
       publish: () => {},
       now: () => NOW,
       probeCodex: async (_agent, env) => {
-        const home = env.CODEX_HOME!;
-        const label = home === dirA ? "A" : home === dirB ? "B" : "M";
+        const label = env.TEST_ACCOUNT!;
+        if (label === "M") assert.equal(env.CODEX_HOME, realpathSync(dirB), "mover must receive pinned physical dirB");
         events.push(`${label}:start`);
         if (label === "A") await gateA;
         if (label === "B") await gateB;
@@ -624,17 +624,18 @@ test("overlapping staleOnly and manual refreshes serialize shared canonical prov
         { id: "other-c", provider: "codex", label: "Other C", authStatus: "authenticated" },
       ],
       resolveEnv: (_agentId, _driver, _context, accountId) => {
-        if (accountId === "fresh-a") return { CODEX_HOME: aliasHome };
-        if (accountId === "stale-b") return { CODEX_HOME: realHome };
-        return { CODEX_HOME: otherHome };
+        if (accountId === "fresh-a") return { CODEX_HOME: aliasHome, TEST_ACCOUNT: "A" };
+        if (accountId === "stale-b") return { CODEX_HOME: realHome, TEST_ACCOUNT: "B" };
+        return { CODEX_HOME: otherHome, TEST_ACCOUNT: "C" };
       },
       authorizeProbe: () => ({ cwd: dir }),
       publish: () => {},
       now: () => clock,
       probeCodex: async (_agent, env) => {
         const home = env.CODEX_HOME!;
-        const isShared = home === realHome || home === aliasHome;
-        const label = home === realHome ? "B" : home === aliasHome ? "A" : "C";
+        const label = env.TEST_ACCOUNT!;
+        const isShared = label === "A" || label === "B";
+        if (isShared) assert.equal(home, realpathSync(realHome), "alias must be pinned to physical realHome");
         events.push(`${label}:start`);
         if (isShared) {
           sharedInFlight += 1;
@@ -1314,6 +1315,8 @@ test("repointing symlink during async authorizeProbe revalidates lane and waits 
     let moverSettled = 0;
     const events: string[] = [];
 
+    const moverAuthEnvs: string[] = [];
+    const moverSourceId = subscriptionUsageSourceId("runner-1", "codex-app", "codex", { kind: "native" }, "mover");
     const manager = new SubscriptionUsageManager({
       runnerId: "runner-1",
       agents: () => [codexAgent()],
@@ -1323,18 +1326,21 @@ test("repointing symlink during async authorizeProbe revalidates lane and waits 
       ],
       resolveEnv: (_a, _d, _c, accountId) =>
         accountId === "holder-b" ? { CODEX_HOME: dirB } : { CODEX_HOME: linkHome },
-      authorizeProbe: async (_a, env) => {
-        if (env.CODEX_HOME === linkHome && !moverAuthPaused) {
+      authorizeProbe: async (_a, env, sourceId) => {
+        const isMover = sourceId === moverSourceId;
+        if (isMover) moverAuthEnvs.push(env.CODEX_HOME ?? "");
+        if (isMover && !moverAuthPaused) {
           moverAuthPaused = true;
           await new Promise<void>((resolve) => { releaseMoverAuth = resolve; });
           return { cwd: dir, settle: async () => { moverSettled += 1; } };
         }
-        return { cwd: dir, settle: async () => { if (env.CODEX_HOME === linkHome) moverSettled += 1; } };
+        return { cwd: dir, settle: async () => { if (isMover) moverSettled += 1; } };
       },
       publish: () => {},
       now: () => NOW,
       probeCodex: async (_a, env) => {
-        const label = env.CODEX_HOME === dirB ? "B" : "M";
+        const label = events.includes("B:start") && !events.includes("B:end") ? "M" : (events.includes("B:end") ? "M" : "B");
+        assert.equal(env.CODEX_HOME, realpathSync(dirB), "probe must receive pinned physical CODEX_HOME");
         events.push(`${label}:start`);
         if (label === "B") await gateB;
         events.push(`${label}:end`);
@@ -1359,6 +1365,7 @@ test("repointing symlink during async authorizeProbe revalidates lane and waits 
 
     releaseB();
     await Promise.all([pB, pM]);
+    assert.deepEqual(moverAuthEnvs, [realpathSync(dirA), realpathSync(dirB)], "authorizeProbe must receive pinned physical CODEX_HOME on each attempt");
     assert.ok(events.indexOf("B:end") < events.indexOf("M:start"), "mover spawns only after holder-b finishes");
     manager.shutdown();
   } finally {
@@ -1610,6 +1617,10 @@ test("repointing Claude credential symlink during auth status authorization sett
     const settledCounts: number[] = [];
     const events: string[] = [];
 
+    const moverAuthEnvs: string[] = [];
+    const moverSourceId = subscriptionUsageSourceId("runner-1", "claude-native", "claude", { kind: "native" }, "mover");
+    let statusCallCount = 0;
+    let usageCallCount = 0;
     const manager = new SubscriptionUsageManager({
       runnerId: "runner-1",
       agents: () => [claudeAgent()],
@@ -1619,8 +1630,10 @@ test("repointing Claude credential symlink during auth status authorization sett
       ],
       resolveEnv: (_a, _d, _c, accountId) =>
         accountId === "holder-b" ? { CLAUDE_CONFIG_DIR: dirB } : { CLAUDE_CONFIG_DIR: linkHome },
-      authorizeProbe: async (_a, env) => {
-        if (env.CLAUDE_CONFIG_DIR === linkHome && !moverStatusAuthPaused) {
+      authorizeProbe: async (_a, env, sourceId) => {
+        const isMover = sourceId === moverSourceId;
+        if (isMover) moverAuthEnvs.push(env.CLAUDE_CONFIG_DIR ?? "");
+        if (isMover && !moverStatusAuthPaused) {
           moverStatusAuthPaused = true;
           await new Promise<void>((resolve) => { releaseMoverStatusAuth = resolve; });
           return {
@@ -1632,12 +1645,16 @@ test("repointing Claude credential symlink during auth status authorization sett
       },
       resolveSubscriptionIdentity: async ({ env, authorize }) => {
         await authorize();
-        const label = env.CLAUDE_CONFIG_DIR === dirB ? "B" : "M";
+        statusCallCount += 1;
+        const label = statusCallCount === 1 ? "B" : "M";
+        assert.equal(env.CLAUDE_CONFIG_DIR, realpathSync(dirB), "auth status must receive pinned physical CLAUDE_CONFIG_DIR");
         events.push(`${label}:status`);
-        return JSON.stringify(["claude", label === "B" ? "org-b" : "org-m", "user@example.test"]);
+        return JSON.stringify(["claude", "user@example.test", label === "B" ? "org-b" : "org-m"]);
       },
       probeClaude: async (_a, env) => {
-        const label = env.CLAUDE_CONFIG_DIR === dirB ? "B" : "M";
+        usageCallCount += 1;
+        const label = usageCallCount === 1 ? "B" : "M";
+        assert.equal(env.CLAUDE_CONFIG_DIR, realpathSync(dirB), "get_usage must receive pinned physical CLAUDE_CONFIG_DIR");
         events.push(`${label}:usage:start`);
         if (label === "B") await holderBGate;
         events.push(`${label}:usage:end`);
@@ -1669,6 +1686,11 @@ test("repointing Claude credential symlink during auth status authorization sett
 
     releaseHolderB();
     await Promise.all([pB, pM]);
+    assert.deepEqual(
+      moverAuthEnvs.slice(0, 2),
+      [realpathSync(dirA), realpathSync(dirB)],
+      "mover auth status authorization must receive pinned physical CLAUDE_CONFIG_DIR",
+    );
     assert.ok(events.indexOf("B:usage:end") < events.indexOf("M:status"), "mover auth status starts only after lane B becomes free");
     manager.shutdown();
   } finally {
@@ -1930,6 +1952,200 @@ process.stdin.on("data", (chunk) => {
     const v2UsageIndex = logLines.findIndex((line) => line.startsWith("v2:") && !line.startsWith("v2:auth "));
     assert.ok(v2AuthIndex !== -1, `v2 must run auth status before get_usage:\n${logLines.join("\n")}`);
     assert.ok(v2UsageIndex > v2AuthIndex, `v2 auth status must precede get_usage:\n${logLines.join("\n")}`);
+    manager.shutdown();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Claude auth status pins physical HOME and refuses a lease grant bound to B after A -> B -> A rollback (#5346)", { skip: process.platform === "win32" }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), "wollipog-claude-aba-lease-"));
+  const dirA = join(dir, "claude-a");
+  const dirB = join(dir, "claude-b");
+  const linkHome = join(dir, "claude-link");
+  mkdirSync(dirA);
+  mkdirSync(dirB);
+  symlinkSync(dirA, linkHome);
+
+  try {
+    let authCalls = 0;
+    const authEnvs: string[] = [];
+    const mismatchedGrantSettlements: number[] = [];
+    const launchedStatusUnderGrants: string[] = [];
+
+    const manager = new SubscriptionUsageManager({
+      runnerId: "runner-1",
+      agents: () => [claudeAgent()],
+      providerAccounts: () => [
+        { id: "acct", provider: "claude", label: "Account", authStatus: "authenticated" },
+      ],
+      resolveEnv: () => ({ CLAUDE_CONFIG_DIR: linkHome }),
+      authorizeProbe: async (_a, env) => {
+        authCalls += 1;
+        authEnvs.push(env.CLAUDE_CONFIG_DIR ?? "");
+        if (authCalls === 1) {
+          // Simulate A -> B -> A symlink flip while a grant bound to B is returned.
+          unlinkSync(linkHome);
+          symlinkSync(dirB, linkHome);
+          unlinkSync(linkHome);
+          symlinkSync(dirA, linkHome);
+          return {
+            cwd: dir,
+            home: dirB,
+            settle: async (children) => { mismatchedGrantSettlements.push(children.length); },
+          };
+        }
+        return { cwd: dir, home: dirA, settle: async () => {} };
+      },
+      resolveSubscriptionIdentity: async ({ env, authorize }) => {
+        const grant = await authorize();
+        assert.equal(env.CLAUDE_CONFIG_DIR, realpathSync(dirA), "child env must be pinned to physical dirA");
+        launchedStatusUnderGrants.push(grant.home ?? "");
+        return JSON.stringify(["claude", "user@example.test", "org-a"]);
+      },
+      probeClaude: async (_a, env) => {
+        assert.equal(env.CLAUDE_CONFIG_DIR, realpathSync(dirA));
+        return {
+          subscription_type: "max",
+          rate_limits_available: true,
+          rate_limits: { five_hour: { utilization: 21 } },
+        };
+      },
+      publish: () => {},
+      now: () => NOW,
+    });
+    manager.syncSources();
+
+    const inv = await manager.refreshAll();
+    assert.deepEqual(
+      authEnvs,
+      [realpathSync(dirA), realpathSync(dirA), realpathSync(dirA)],
+      "every authorization must receive pinned physical dirA rather than the symlink alias",
+    );
+    assert.deepEqual(mismatchedGrantSettlements, [0], "grant bound to B must settle with zero children");
+    assert.deepEqual(launchedStatusUnderGrants, [dirA], "auth status must never launch under B's grant");
+    assert.equal(inv[0]?.buckets[0]?.usedPercent, 21);
+    manager.shutdown();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Codex HOME lane retry refuses to publish or merge B usage under A's fingerprint when B's identity read transiently fails (#5346)", { skip: process.platform === "win32" }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), "wollipog-codex-id-fail-repoint-"));
+  const dirA = join(dir, "codex-a");
+  const dirB = join(dir, "codex-b");
+  const linkHome = join(dir, "codex-link");
+  mkdirSync(dirA);
+  mkdirSync(dirB);
+  const makeJwt = (user: string, acct: string) => {
+    const h = Buffer.from(JSON.stringify({ alg: "none" })).toString("base64url");
+    const p = Buffer.from(JSON.stringify({
+      sub: user,
+      email: "same@example.test",
+      "https://api.openai.com/auth": { chatgpt_user_id: user, chatgpt_account_id: acct },
+    })).toString("base64url");
+    return `${h}.${p}.sig`;
+  };
+  writeFileSync(join(dirA, "auth.json"), JSON.stringify({
+    auth_mode: "chatgpt",
+    tokens: { id_token: makeJwt("user-same", "acct-A") },
+  }));
+  writeFileSync(join(dirB, "auth.json"), JSON.stringify({
+    auth_mode: "chatgpt",
+    tokens: { id_token: makeJwt("user-same", "acct-B") },
+  }));
+  symlinkSync(dirA, linkHome);
+
+  try {
+    let clock = NOW;
+    let repointOnNextUsageAuth = false;
+    let failIdentityOnBOnce = false;
+    let codexProbesOnB = 0;
+    const published: Array<{ id?: string; buckets: Array<number | undefined>; count: number }> = [];
+
+    const manager = new SubscriptionUsageManager({
+      runnerId: "runner-1",
+      agents: () => [codexAgent()],
+      providerAccounts: () => [
+        { id: "acct", provider: "codex", label: "Shared Email", authStatus: "authenticated" },
+      ],
+      resolveEnv: () => ({ CODEX_HOME: linkHome }),
+      authorizeProbe: async () => {
+        if (repointOnNextUsageAuth) {
+          repointOnNextUsageAuth = false;
+          unlinkSync(linkHome);
+          symlinkSync(dirB, linkHome);
+        }
+        return { cwd: dir, settle: async () => {} };
+      },
+      resolveSubscriptionIdentity: async (request) => {
+        if (failIdentityOnBOnce && request.env.CODEX_HOME === realpathSync(dirB)) {
+          failIdentityOnBOnce = false;
+          throw new Error("auth.json mid-rewrite");
+        }
+        return readSubscriptionIdentity(request);
+      },
+      probeCodex: async (_a, env) => {
+        const onA = env.CODEX_HOME === realpathSync(dirA);
+        if (!onA) codexProbesOnB += 1;
+        return {
+          state: "available",
+          plan: "pro",
+          accountLabel: "Shared Email",
+          rateLimits: onA
+            ? {
+                rateLimits: {
+                  limitId: "codex",
+                  primary: { usedPercent: 18, windowDurationMins: 300 },
+                  secondary: { usedPercent: 77, windowDurationMins: 10080 },
+                },
+              }
+            : {
+                rateLimits: {
+                  limitId: "codex",
+                  primary: { usedPercent: 33, windowDurationMins: 300 },
+                },
+              },
+        };
+      },
+      publish: (snap) => {
+        published.push({
+          id: snap.subscriptionIdentity,
+          buckets: snap.buckets.map((b) => b.usedPercent),
+          count: snap.buckets.length,
+        });
+      },
+      now: () => clock,
+    });
+    manager.syncSources();
+
+    const first = await manager.refreshAll();
+    const expectedAcctA = subscriptionIdentityFingerprint(JSON.stringify(["codex", "user-same", "acct-A"]))!;
+    const expectedAcctB = subscriptionIdentityFingerprint(JSON.stringify(["codex", "user-same", "acct-B"]))!;
+    assert.equal(first[0]?.subscriptionIdentity, expectedAcctA);
+    assert.deepEqual(first[0]?.buckets.map((b) => b.usedPercent), [18, 77]);
+
+    // Repoint A -> B during usage authorization, and fail B's identity read once.
+    clock += SUBSCRIPTION_USAGE_REFRESH_DEDUPE_MS + 1_000;
+    repointOnNextUsageAuth = true;
+    failIdentityOnBOnce = true;
+    published.length = 0;
+    const failedRetry = await manager.refreshAll();
+    assert.equal(codexProbesOnB, 0, "Codex usage probe must not run on B when B's identity verification failed");
+    assert.equal(failedRetry[0]?.subscriptionIdentity, expectedAcctA);
+    assert.deepEqual(failedRetry[0]?.buckets.map((b) => b.usedPercent), [18, 77], "B's 33% reading must not merge into A's snapshot");
+    assert.ok(
+      published.every((p) => !p.buckets.includes(33)),
+      `no B reading may be published under A's fingerprint: ${JSON.stringify(published)}`,
+    );
+
+    // Once B's auth.json rewrite finishes, a subsequent refresh verifies B and drops A's secondary window.
+    clock += SUBSCRIPTION_USAGE_REFRESH_DEDUPE_MS + 1_000;
+    const recovered = await manager.refreshAll();
+    assert.equal(codexProbesOnB, 1);
+    assert.equal(recovered[0]?.subscriptionIdentity, expectedAcctB);
+    assert.deepEqual(recovered[0]?.buckets.map((b) => b.usedPercent), [33]);
     manager.shutdown();
   } finally {
     rmSync(dir, { recursive: true, force: true });

@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { realpathSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import type {
   AgentContext,
   AgentDefinition,
@@ -702,6 +702,8 @@ export interface CodexSubscriptionProbeResult {
 export interface SubscriptionUsageProbeAuthorization {
   cwd: string;
   isolation?: SpawnIsolation;
+  /** Optional physical provider HOME covered by this authorization's lease when reported. */
+  home?: string;
   /** Called once the probe is over, with every process it started (none when it returned early).
    * Releases the probe's provider-HOME reference only if each process tree is proven gone. */
   settle?(children: readonly AgentProcess[]): Promise<void>;
@@ -1272,13 +1274,15 @@ export class SubscriptionUsageManager {
         context,
         source.providerAccountId,
       );
-      const env = source.provider === "codex" && context.kind === "native"
+      const baseEnv = source.provider === "codex" && context.kind === "native"
         ? providerHomeLeaseEnv({ context, env: rawEnv }, this.options.runnerEnvironment ?? process.env)
         : rawEnv;
+      const env = this.pinProviderHomeEnv(source, baseEnv);
       if (expectedLaneKey && this.providerHomeLaneKey(source) !== expectedLaneKey) {
         this.clearIdentityCache(source.sourceId);
         return { verified: false, failed: false, targetChanged: false, laneChanged: true, identity: this.identities.get(source.sourceId) };
       }
+      const boundLaneKey = expectedLaneKey ?? currentLaneKey;
       const identity = await resolve({
         agent: source.agent,
         provider: source.provider,
@@ -1294,9 +1298,10 @@ export class SubscriptionUsageManager {
           if (source.provider === "claude" && this.launchTargetChanged(source, this.initialSnapshot(source))) {
             throw new Error("subscription identity executable changed");
           }
-          // Re-verify the effective provider HOME after waiting on authorization so a symlink
-          // repoint during the wait never launches an identity probe on another HOME's lane (#5346).
-          if (expectedLaneKey && this.providerHomeLaneKey(source) !== expectedLaneKey) {
+          // Re-verify both the grant's bound HOME (when reported) and the live symlink so neither
+          // a symlink repoint nor an A -> B -> A rollback can run under another HOME's lease (#5346).
+          if ((boundLaneKey && this.authorizationLaneMismatch(source, authorization, boundLaneKey)) ||
+              (expectedLaneKey && this.providerHomeLaneKey(source) !== expectedLaneKey)) {
             throw new Error("subscription identity home lane changed");
           }
           return authorization;
@@ -1927,12 +1932,80 @@ export class SubscriptionUsageManager {
     return this.inventory();
   }
 
+  /** Resolve a native provider-HOME path through symlinks (falling back to the parent when the
+   * leaf does not exist yet) without altering case so it can be pinned in child environments. */
+  private canonicalHomePath(home: string): string {
+    const resolved = resolve(home);
+    try {
+      return realpathSync(resolved);
+    } catch {
+      try {
+        return join(realpathSync(dirname(resolved)), basename(resolved));
+      } catch {
+        return resolved;
+      }
+    }
+  }
+
   /** Canonicalize a native provider-HOME path identically to `provider-home-lease.ts` so symlink
    * or relative path aliases serialize on the same mutable-HOME lane. */
   private canonicalHomeKey(home: string): string {
-    let resolved = resolve(home);
-    try { resolved = realpathSync(home); } catch { /* A fresh HOME may not exist yet. */ }
+    const resolved = this.canonicalHomePath(home);
     return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+  }
+
+  /** Pin symlinked/relative native provider HOME variables to their canonical physical directory
+   * before calling `authorizeProbe` and launching the child so leasing and execution always target
+   * the same physical directory even across an A -> B -> A symlink flip (#5346). */
+  private pinProviderHomeEnv(
+    source: SubscriptionSource,
+    rawEnv: Record<string, string>,
+  ): Record<string, string> {
+    if (source.provider !== "claude" && source.provider !== "codex") return rawEnv;
+    const context = source.agent.context ?? { kind: "native" as const };
+    if (context.kind !== "native") return rawEnv;
+    const effectiveEnv = providerHomeLeaseEnv({ context, env: rawEnv }, this.options.runnerEnvironment ?? process.env);
+    const target = providerHomeLeaseTarget({
+      driver: source.agent.driver ?? "acp",
+      command: source.agent.command,
+      context,
+      env: effectiveEnv,
+    });
+    if (!target) return rawEnv;
+    const key = target.provider === "codex" ? "CODEX_HOME" : "CLAUDE_CONFIG_DIR";
+    const subdir = target.provider === "codex" ? ".codex" : ".claude";
+    const explicitDir = effectiveEnv[key]?.trim();
+    if (explicitDir) {
+      const canonicalDir = this.canonicalHomePath(explicitDir);
+      if (canonicalDir === resolve(explicitDir) && rawEnv[key]?.trim() === canonicalDir) return rawEnv;
+      return { ...rawEnv, [key]: canonicalDir };
+    }
+    const canonicalHome = this.canonicalHomePath(target.home);
+    const credentialDir = join(canonicalHome, subdir);
+    const canonicalCredDir = this.canonicalHomePath(credentialDir);
+    if (canonicalCredDir !== resolve(credentialDir)) {
+      return { ...rawEnv, [key]: canonicalCredDir };
+    }
+    if (canonicalHome !== resolve(target.home)) {
+      return { ...rawEnv, HOME: canonicalHome };
+    }
+    return rawEnv;
+  }
+
+  /** True when an authorization explicitly reports a physical HOME that does not cover `expectedLaneKey`. */
+  private authorizationLaneMismatch(
+    source: SubscriptionSource,
+    authorization: SubscriptionUsageProbeAuthorization,
+    expectedLaneKey: string,
+  ): boolean {
+    if (!authorization.home || !expectedLaneKey.startsWith("home:")) return false;
+    const direct = `home:${this.canonicalHomeKey(authorization.home)}`;
+    if (direct === expectedLaneKey) return false;
+    const subdir = source.provider === "codex" ? ".codex" : source.provider === "claude" ? ".claude" : undefined;
+    if (subdir && `home:${this.canonicalHomeKey(join(authorization.home, subdir))}` === expectedLaneKey) {
+      return false;
+    }
+    return true;
   }
 
   /** Group sources by their effective mutable provider credential directory so distinct accounts
@@ -2451,16 +2524,19 @@ export class SubscriptionUsageManager {
         // `claude auth status` failed or did not produce a verified canonical orgId.
         throw new Error("Claude subscription identity could not be verified");
       }
-      const env = this.options.resolveEnv(
+      const rawEnv = this.options.resolveEnv(
         source.agent.id,
         source.agent.driver,
         source.agent.context ?? { kind: "native" },
         source.providerAccountId,
       );
+      const env = this.pinProviderHomeEnv(source, rawEnv);
       authorization = await this.options.authorizeProbe?.(source.agent, env, source.sourceId);
       if (!authorization) throw new Error("subscription usage probe authorization is unavailable");
       if (!isCurrent() || this.launchTargetChanged(source, initial)) return "done";
-      if (expectedLaneKey && this.providerHomeLaneKey(source) !== expectedLaneKey) {
+      if (expectedLaneKey &&
+          (this.authorizationLaneMismatch(source, authorization, expectedLaneKey) ||
+           this.providerHomeLaneKey(source) !== expectedLaneKey)) {
         this.clearIdentityCache(source.sourceId);
         return "lane_changed";
       }
@@ -2583,9 +2659,16 @@ export class SubscriptionUsageManager {
     if (this.shuttingDown || selectionGeneration !== this.selectionGeneration ||
         !this.sources().some((current) => current.sourceId === source.sourceId &&
           current.agent.id === source.agent.id)) return "done";
+    let identityCheck: { verified: boolean; failed: boolean; targetChanged: boolean; laneChanged: boolean; identity?: string } = {
+      verified: true,
+      failed: false,
+      targetChanged: false,
+      laneChanged: false,
+      identity: undefined,
+    };
     if (this.options.resolveSubscriptionIdentity) {
       // First, so a sign-in that changed the subscription clears the old windows before the new ones.
-      const identityCheck = await this.refreshIdentity(source, selectionGeneration, false, expectedLaneKey);
+      identityCheck = await this.refreshIdentity(source, selectionGeneration, false, expectedLaneKey);
       if (identityCheck.laneChanged) return "lane_changed";
       if (this.shuttingDown || selectionGeneration !== this.selectionGeneration) return "done";
     }
@@ -2605,13 +2688,13 @@ export class SubscriptionUsageManager {
     let lateAuthorizationPromise: Promise<SubscriptionUsageProbeAuthorization | undefined> | undefined;
     const probeChildren: AgentProcess[] = [];
     try {
-      const env = this.options.resolveEnv(
+      const rawEnv = this.options.resolveEnv(
         source.agent.id,
         source.agent.driver,
         source.agent.context ?? { kind: "native" },
         source.providerAccountId,
       );
-      if (env.OPENAI_API_KEY) {
+      if (rawEnv.OPENAI_API_KEY) {
         this.lastProbeAt.set(source.sourceId, now);
         const notApplicable: SubscriptionUsageSnapshot = {
           ...initial,
@@ -2623,6 +2706,13 @@ export class SubscriptionUsageManager {
         this.publish(notApplicable);
         return "done";
       }
+      if (this.options.resolveSubscriptionIdentity &&
+          (identityCheck.failed || (this.identities.has(source.sourceId) && !identityCheck.verified))) {
+        // Never publish or merge an unverified Codex reading under a prior account's identity
+        // when identity verification failed (for example during an auth.json rewrite after a HOME switch).
+        throw new Error("Codex subscription identity could not be verified");
+      }
+      const env = this.pinProviderHomeEnv(source, rawEnv);
       if (deadlineAt !== undefined && Date.now() >= deadlineAt) {
         throw new SubscriptionRefreshTimeoutError("codex subscription usage probe timed out waiting for budget");
       }
@@ -2639,7 +2729,9 @@ export class SubscriptionUsageManager {
       if (!authorization) throw new Error("subscription usage probe authorization is unavailable");
       if (this.shuttingDown || selectionGeneration !== this.selectionGeneration || !this.isCurrentSource(source)) return "done";
       if (this.launchTargetChanged(source, initial)) return "done";
-      if (expectedLaneKey && this.providerHomeLaneKey(source) !== expectedLaneKey) {
+      if (expectedLaneKey &&
+          (this.authorizationLaneMismatch(source, authorization, expectedLaneKey) ||
+           this.providerHomeLaneKey(source) !== expectedLaneKey)) {
         this.clearIdentityCache(source.sourceId);
         return "lane_changed";
       }
@@ -2679,7 +2771,9 @@ export class SubscriptionUsageManager {
           fetchedAt,
         );
         if (!normalized) throw new Error("Codex returned no recognizable rate-limit fields");
-        const prior = this.snapshots.get(source.sourceId);
+        const prior = this.options.resolveSubscriptionIdentity && !identityCheck.verified
+          ? undefined
+          : this.snapshots.get(source.sourceId);
         const update = {
           ...withReadingTimes(normalized),
           ...(result.plan && !normalized.plan ? { plan: result.plan } : {}),
