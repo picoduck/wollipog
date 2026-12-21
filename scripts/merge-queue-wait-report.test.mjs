@@ -4,9 +4,10 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import { browserEvidence, BROWSER_SELECTION_MARKER } from "./ci-pr-browser-route.mjs";
 import { CRITICAL_BROWSER_FILES, PR_BROWSER_POLICY } from "./ci-pr-browser-policy.mjs";
+import { BROWSER_SHARD_COUNT } from "./browser-shard-count.mjs";
 import {
   applyTimingContext, attemptRecord, reprojectAttempt, dependencyCandidates, combineReports, collectEvents, eventSummary, listJobs, outcome, queueHistory, readTimingLog,
-  AGGREGATOR, compareReports, collect, listRemovals, main, markdown, MAX_PAGES, options, pullRequestOf, quantile, runMetrics, summarize,
+  AGGREGATOR, compareReports, collect, listRemovals, main, markdown, MAX_PAGES, MAX_TIMING_JOBS, options, pullRequestOf, quantile, runMetrics, summarize,
 } from "./merge-queue-wait-report.mjs";
 
 const repository = "example/project";
@@ -18,6 +19,54 @@ const job = (name, created, started, completed, conclusion = "success") => ({
 const run = (id, n, completed = 60) => ({
   id, run_attempt: 1, event: "merge_group", path: ".github/workflows/ci.yml", status: "completed", conclusion: "success",
   head_branch: branch(n), created_at: at(0), updated_at: at(completed),
+});
+
+test("one full current run's timing jobs reach the log reader without truncation", async () => {
+  const names = [
+    ...Array.from({ length: 4 }, (_, i) => `Unit Tests (${i + 1})`),
+    ...Array.from({ length: BROWSER_SHARD_COUNT }, (_, i) => `Browser End-to-End Tests (${i + 1})`),
+    "WebKit", "Suite Selection Shadow (Advisory)", "Settings-Rows win32 Baselines / Compare",
+  ];
+  assert.equal(MAX_TIMING_JOBS, names.length);
+  const ids = names.map((_, i) => String(i + 1));
+  const args = ["--repo", repository, "--all-events", "--browser-shards", String(BROWSER_SHARD_COUNT),
+    "--since", at(-1), "--until", at(61), "--json", ...ids.flatMap((id) => ["--timing-job", id])];
+  assert.deepEqual(options(args).timingJobs, ids);
+  const requested = [], errors = [];
+  let result;
+  const fetchImpl = async (url) => {
+    const parsed = new URL(url);
+    const log = /\/jobs\/(\d+)\/logs$/.exec(parsed.pathname);
+    if (log) {
+      requested.push(log[1]);
+      return new Response(null, { status: 404 }); // Expired logs stay explicitly unmeasured.
+    }
+    if (parsed.pathname.endsWith("/workflows/ci.yml/runs")) {
+      const rows = parsed.searchParams.get("event") === "push" ? [{ ...run(1, 1), event: "push", head_branch: "main" }] : [];
+      return Response.json({ total_count: rows.length, workflow_runs: rows });
+    }
+    if (parsed.pathname.endsWith("/runs/1/attempts/1")) return Response.json({ ...run(1, 1), event: "push", head_branch: "main" });
+    if (parsed.pathname.endsWith("/runs/1/attempts/1/jobs")) return Response.json({ total_count: names.length,
+      jobs: names.map((name, i) => ({ ...job(name, 0, 1, 60), id: i + 1, status: "completed" })) });
+    throw Error("Unexpected fake API path");
+  };
+  assert.equal(await main(args, { env: { GITHUB_TOKEN: "test-token" }, fetchImpl,
+    out: (value) => { result = JSON.parse(value); }, err: (value) => errors.push(value) }), 0, errors.join("\n"));
+  assert.deepEqual(requested, ids);
+  assert.equal(result.records[0].jobs.length, names.length);
+  assert.ok(result.records[0].jobs.every((item) => item.testTiming.state === "unmeasured"));
+
+  const overflow = [...args, "--timing-job", String(names.length + 1)];
+  const message = `--timing-job requires --all-events, positive job IDs and at most ${MAX_TIMING_JOBS} jobs`;
+  assert.throws(() => options(overflow), { message });
+  errors.length = 0;
+  assert.equal(await main(overflow, { env: {}, fetchImpl: () => assert.fail("overflow must fail before fetching"),
+    out: () => assert.fail("overflow must not emit a partial report"), err: (value) => errors.push(value) }), 1);
+  assert.deepEqual(errors, [message]);
+  for (const invalid of ["0", "-1", "1.5", "invalid"]) {
+    assert.throws(() => options(["--repo", repository, "--all-events", `--timing-job=${invalid}`]), { message });
+  }
+  assert.throws(() => options(["--repo", repository, "--timing-job", "1"]), { message });
 });
 
 test("explicit shard inventories keep historical five and current ten distinct, including missing high legs", () => {

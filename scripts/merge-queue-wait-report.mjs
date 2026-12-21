@@ -7,6 +7,7 @@ import { parseSelection, SELECTION_MARKER } from "./ci-suite-selection.mjs";
 import { parseSelection as parseSelectionV11 } from "./ci-suite-selection-v1-1.mjs";
 import { parseBrowserEvidence, BROWSER_SELECTION_MARKER } from "./ci-pr-browser-route.mjs";
 import { githubApi } from "./merge-group-cleanup.mjs";
+import { BROWSER_SHARD_COUNT } from "./browser-shard-count.mjs";
 
 // Splits merge-group CI time into waiting for a runner and executing, so a queue entry that
 // expires can be attributed to one or the other (#2674). Read-only: it lists runs, jobs and
@@ -17,6 +18,9 @@ export const ADVISORY_JOBS = new Set(["Suite Selection Shadow (Advisory)", "Regr
 const QUEUE_BRANCH = /^gh-readonly-queue\/main\/pr-([1-9][0-9]*)-[a-f0-9]{40}$/;
 const REPOSITORY = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 export const MAX_PAGES = 10;
+// One full ci.yml timing set: four Node shards, Chromium shards, WebKit,
+// Suite Selection Shadow and the optional Windows comparison job.
+export const MAX_TIMING_JOBS = 4 + BROWSER_SHARD_COUNT + 1 + 1 + 1;
 const POOL = 6;
 const MINUTE = 60_000;
 // GitHub creates a job within seconds of its last dependency finishing.
@@ -711,9 +715,9 @@ export function options(argv, now = new Date()) {
   if (values.baseline && !values.input) throw new ReportError("--baseline requires offline --input post-window.json");
   if (since >= until) throw new ReportError("--since must be before --until");
   if (!Number.isFinite(timeoutMinutes) || timeoutMinutes <= 0) throw new ReportError("--timeout-minutes must be positive");
-  if (values["timing-job"] && (!values["all-events"] || values["timing-job"].length > 10 ||
+  if (values["timing-job"] && (!values["all-events"] || values["timing-job"].length > MAX_TIMING_JOBS ||
       values["timing-job"].some((id) => !/^[1-9][0-9]*$/.test(id))))
-    throw new ReportError("--timing-job requires --all-events, positive job IDs and at most 10 jobs");
+    throw new ReportError(`--timing-job requires --all-events, positive job IDs and at most ${MAX_TIMING_JOBS} jobs`);
   const assumedRate = values["assumed-usd-per-minute"] === undefined ? null : Number(values["assumed-usd-per-minute"]);
   if (assumedRate !== null && (!values["all-events"] || !Number.isFinite(assumedRate) || assumedRate < 0))
     throw new ReportError("--assumed-usd-per-minute requires --all-events and a nonnegative finite rate");
