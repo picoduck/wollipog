@@ -1695,6 +1695,7 @@ app.register(async (instance) => {
           app.log.warn(`runner ${runnerId} sent an unsolicited workflow action admission receipt`);
         }
         break;
+      case "owner_administration_result":
       case "campaign_issue_scope_result":
       case "campaign_launch_inspection_result":
       case "gitlab_merge_preflight_result":
@@ -4471,6 +4472,7 @@ app.post("/api/sessions/:id/owner-decisions", async (req, reply) => {
   }
   if (!db.canAccessSession(principal, id)) return reply.code(404).send({ error: "session not found" });
   if (req.body && typeof req.body === "object" && "slot" in req.body) {
+    if ("plan" in req.body) return respond(reply, await svc.requestAdministration(id, req.body, sessionId => db.canAccessSession(principal, sessionId)));
     return respond(reply, svc.requestOwnerOperation(id, req.body, sessionId => db.canAccessSession(principal, sessionId)));
   }
   return respond(reply, await svc.createOwnerDecision(id, req.body as CreateOwnerDecisionRequest,
@@ -4494,6 +4496,16 @@ app.post("/api/sessions/:id/workflow-decisions/:occurrenceId/hand-to-owner", asy
   return respond(reply, svc.handWorkflowDecisionToOwner(id, occurrenceId,
     { reason: body?.reason as string, ...(body?.sessionId !== undefined ? { sessionId: body.sessionId } : {}) },
     (sessionId) => db.canAccessSession(principal, sessionId)));
+});
+
+// A campaign owner can revoke SSH authority. Agent withdrawal remains a separate session protocol.
+app.post("/api/sessions/:id/workflow-decisions/:occurrenceId/revoke-administration", async (req, reply) => {
+  const { id, occurrenceId } = req.params as { id: string; occurrenceId: string };
+  const human = requestHuman(req);
+  if (!human) return reply.code(403).send({ error: "only the campaign owner can revoke SSH administration" });
+  if (!db.canAccessSession(human, id)) return reply.code(404).send({ error: "session not found" });
+  if (!validParentControlCoordinate(occurrenceId)) return reply.code(400).send({ error: "invalid occurrenceId" });
+  return respond(reply, svc.revokeAdministration(id, occurrenceId, human.userId));
 });
 
 // #4539: intentionally absent from agent route allowlists, MCP and CLI.
