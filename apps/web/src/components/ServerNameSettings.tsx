@@ -166,7 +166,7 @@ function ServerNameEditor() {
         error={fieldError}
         errorId={errorId}
         busy={loading || saving}
-        busyLabel={loading ? "Loading…" : undefined}
+        busyLabel={loading ? "Loading the server's name…" : undefined}
         saved={saved}
         control={(
           <span className="field">
@@ -198,7 +198,8 @@ function ServerNameEditor() {
               onKeyDown={(event) => {
                 if (event.key === "Enter") { event.preventDefault(); if (fieldError === null) void save(); }
                 // Not while saving: the pending request still speaks for the text it sent.
-                if (event.key === "Escape" && view && !saving) {
+                // Not while a read is in flight either: a second read would discard the first's answer.
+                if (event.key === "Escape" && view && !saving && !reading.current) {
                   setFieldError(null); dropSaveFailure();
                   // After a lost answer, the saved name may be one this tab never saw (or another tab
                   // has saved since): ask the server instead of writing back what this tab cached.

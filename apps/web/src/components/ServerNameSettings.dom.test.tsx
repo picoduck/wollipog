@@ -6,6 +6,7 @@ import { Window } from "happy-dom";
 import type { ServerNameView, UpdateServerNameRequest } from "@wollipog/protocol";
 import { api, ApiError } from "../api.js";
 import { installDomTestCleanup } from "../dom-test-cleanup.js";
+import { assertNoDomNode, assertSameDomNode } from "../dom-test-assertions.js";
 import { ServerNameSettings, SERVER_NAME_READ_ONLY } from "./ServerNameSettings.js";
 
 const dom = new Window({ url: "http://localhost/" });
@@ -90,9 +91,9 @@ test("an admin names the server on Enter, sees Saved, and clears it with an empt
     assert.equal(saves.length, 1, "an unchanged name is not saved again");
 
     await type(container, "x".repeat(31));
-    assert.equal(container.querySelector(".setting-row-saved"), null, "an edit retires the last save's check");
+    assertNoDomNode(container.querySelector(".setting-row-saved"), "an edit retires the last save's check");
     await press(container, "Enter");
-    assert.equal(container.querySelector(".setting-row-saved"), null, "an invalid name never shows Saved beside its error");
+    assertNoDomNode(container.querySelector(".setting-row-saved"), "an invalid name never shows Saved beside its error");
     assert.equal(saves.length, 1);
 
     await type(container, "");
@@ -200,7 +201,7 @@ test("Escape during a pending save keeps the text, and Retry after a failure sen
     await act(async () => outcomes[1]!({ serverName: "Garage", canConfigure: true }));
     await settle();
     assert.ok(container.querySelector(".setting-row-saved"));
-    assert.equal(container.querySelector("[role=alert]"), null);
+    assertNoDomNode(container.querySelector("[role=alert]"));
   } finally { await unmount(); }
 });
 
@@ -225,7 +226,7 @@ test("a failed save's Retry goes once the admin keeps, edits or restores the nam
     assert.deepEqual(saves, [null]);
     assert.ok(retryButton(container), "the failed clear offers Retry");
     await type(container, "Studio");
-    assert.equal(retryButton(container), undefined, "typing the name back retires the failed clear");
+    assert.ok(retryButton(container) === undefined, "typing the name back retires the failed clear");
     await press(container, "Enter");
     assert.deepEqual(saves, [null, "Studio"], "the failure left the stored name unknown, so keeping it is sent");
     fail = false;
@@ -245,7 +246,7 @@ test("a failed save's Retry goes once the admin keeps, edits or restores the nam
     assert.ok(retryButton(container));
     await press(container, "Escape");
     assert.equal(field(container).value, "Garage", "the lost save was stored, and Settings now says so");
-    assert.equal(retryButton(container), undefined);
+    assert.ok(retryButton(container) === undefined);
     fail = false;
     await act(async () => { field(container).blur(); });
     await settle();
@@ -257,7 +258,7 @@ test("a failed save's Retry goes once the admin keeps, edits or restores the nam
     await press(container, "Enter");
     assert.ok(retryButton(container));
     await type(container, "Attic");
-    assert.equal(retryButton(container), undefined);
+    assert.ok(retryButton(container) === undefined);
     fail = false;
     await press(container, "Enter");
     assert.deepEqual(saves, [null, "Studio", "Studio", "Garage", "Shed", "Attic"]);
@@ -288,11 +289,13 @@ test("Escape after a failed save never writes this tab's cached name over anothe
     await press(container, "Escape");
     assert.equal(field(container).disabled, false, "the field stays enabled during the read, so it keeps focus");
     assert.equal(field(container).readOnly, true, "but takes no edits until the read answers");
-    assert.ok(document.activeElement === field(container));
+    assertSameDomNode(document.activeElement, field(container));
+    await press(container, "Escape");
+    assert.equal(reads, 2, "a second Escape lets the pending read finish rather than starting another");
     await act(async () => release!());
     await settle();
     assert.equal(field(container).value, "Attic", "Escape shows the name the server holds");
-    assert.ok(document.activeElement === field(container), "focus stayed in the field");
+    assertSameDomNode(document.activeElement, field(container), "focus stayed in the field");
     assert.equal(field(container).readOnly, false);
     await act(async () => { field(container).blur(); });
     await settle();
@@ -368,7 +371,7 @@ test("the server's refusal of a name is shown under the field; other failures of
     assert.equal(description(container), "Remove line breaks, tabs and other control characters.");
     fail = new ApiError("database is locked", 500);
     await press(container, "Enter");
-    assert.equal(container.querySelector("[role=alert]"), null, "the refused name isn't resent until the field changes");
+    assertNoDomNode(container.querySelector("[role=alert]"), "the refused name isn't resent until the field changes");
     await type(container, "Studio 2");
     await press(container, "Enter");
     const alert = container.querySelector("[role=alert]");
@@ -395,7 +398,7 @@ test("someone who can't change it sees the name read-only, and an older server s
 
   const older = await mount(async () => { throw new ApiError("Not Found", 404); }, async () => { throw new Error("unreachable"); });
   try {
-    assert.equal(older.container.querySelector(".settings-group"), null);
+    assertNoDomNode(older.container.querySelector(".settings-group"));
     assert.equal(older.container.textContent, "");
   } finally { await older.unmount(); }
 });
