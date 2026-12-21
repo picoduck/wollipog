@@ -49,10 +49,10 @@ import {
   QUESTION_CARD_COPY,
   QuestionChoiceRows,
   answeringStepLabel,
+  questionAnswerTypedInWords,
   questionEyebrowParts,
   questionOtherChosen,
   questionStepLabel,
-  questionTypesWords,
   type QuestionChoice,
 } from "./requests/QuestionStep.js";
 
@@ -194,6 +194,8 @@ type AnswerFocus = { kind: "input" } | { kind: "control"; name: string };
  * the head reads "Answering Question 1 of 2" and "Something Else", the question keeps one line,
  * the options and context wait behind Show Options, and the field is a box that wraps and grows to
  * a few lines, with the mic beside Next. The usage triggers step aside to leave the keyboard room.
+ * A question with no options that asks for words is typed the same way: its field is named by the
+ * question alone, and Show Question opens the question whole with its context.
  */
 export function ComposerQuestionResponse({
   sessionId,
@@ -394,8 +396,10 @@ export function ComposerQuestionResponse({
   const controlsDisabled = busy || responseUnavailable;
   const lastStep = currentIndex === questions.length - 1;
   const otherChosen = questionOtherChosen(question, currentDraft);
-  // A touch phone typing Something Else in words (#4714): the field takes the room the options had.
-  const typingOwnAnswer = touchPhone && otherChosen && !unsupported && questionTypesWords(question);
+  // A touch phone typing words (#4714): Something Else, or a question with no options. The field takes
+  // the room the options and the context had.
+  const typingOwnAnswer = touchPhone && questionAnswerTypedInWords(question, currentDraft);
+  const wordsOnly = question.options.length === 0;
   const choicesShown = !typingOwnAnswer || optionsShown;
   micAvailableRef.current = typingOwnAnswer && dictation.supported && !controlsDisabled;
   // Show Context's shrunk panel gives way to the field while Something Else is typed.
@@ -573,7 +577,10 @@ export function ComposerQuestionResponse({
   };
 
   const contextLabel = collapsed ? QUESTION_CARD_COPY.showAnswer : QUESTION_CARD_COPY.showContext;
-  const optionsLabel = optionsShown ? QUESTION_CARD_COPY.hideOptions : QUESTION_CARD_COPY.showOptions;
+  // A question with no options has only itself and its context to show above the field.
+  const optionsLabel = wordsOnly
+    ? optionsShown ? QUESTION_CARD_COPY.hideQuestion : QUESTION_CARD_COPY.showQuestion
+    : optionsShown ? QUESTION_CARD_COPY.hideOptions : QUESTION_CARD_COPY.showOptions;
   const kindLabel = recovery ? QUESTION_CARD_COPY.recoveryRequired
     : isAsync ? QUESTION_CARD_COPY.asyncQuestion : QUESTION_CARD_COPY.question;
   const optionsId = `${ids}-answer-options`;
@@ -609,7 +616,7 @@ export function ComposerQuestionResponse({
             aria-label={optionsLabel}
             title={optionsLabel}
             aria-expanded={optionsShown}
-            aria-controls={`${optionsId}${question.context ? ` ${contextId}` : ""}`}
+            aria-controls={[wordsOnly ? titleId : optionsId, question.context ? contextId : null].filter(Boolean).join(" ")}
             disabled={busy}
             onClick={() => setOptionsShown((current) => !current)}
           >
@@ -707,8 +714,9 @@ export function ComposerQuestionResponse({
             }}
           />
         ) : typingOwnAnswer ? (<>
-          {/* What the field answers, named as the card's Something Else row is (#4714). */}
-          <span className="answer-own" id={`${ids}-answer-own`}>{QUESTION_CARD_COPY.somethingElseField}</span>
+          {/* What the field answers, named as the card's Something Else row is (#4714). A question
+              with no options is answered by the field alone, named by the question. */}
+          {!wordsOnly && <span className="answer-own" id={`${ids}-answer-own`}>{QUESTION_CARD_COPY.somethingElseField}</span>}
           {/* Wraps and grows to a few lines, then scrolls within itself (#4714). Enter still moves on,
               as the keyboard's Next or Send key says; Shift+Enter starts a new line. */}
           <textarea
@@ -721,8 +729,7 @@ export function ComposerQuestionResponse({
             autoComplete="off"
             maxLength={question.maxLength ?? DEFAULT_QUESTION_FREE_TEXT_MAX_LENGTH}
             value={rawValue}
-            aria-labelledby={`${titleId} ${ids}-answer-own`}
-            aria-describedby={describedBy}
+            aria-labelledby={wordsOnly ? titleId : `${titleId} ${ids}-answer-own`}            aria-describedby={describedBy}
             aria-invalid={validationError ? true : undefined}
             aria-disabled={responseUnavailable || undefined}
             disabled={busy}

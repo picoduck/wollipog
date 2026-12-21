@@ -3652,6 +3652,13 @@ follows these rules so it never crowds out the conversation it asks about:
   keeps the card's field and its keyboard. So does every question of a request with a secret: a
   secret typed on the card lives in its memory alone, and Answer Mode takes the card off the dock.
   Fine pointers are unchanged.
+- **A touch phone types a words-only question in the composer too.** A question with no options
+  that asks for words (no secret, no format of its own) has the same `.question-handoff` button on
+  the card instead of a field, named by the question. Tapping it opens Answer Mode on the growing
+  field, which is labelled by the question alone with no "Something Else" line. The head's toggle is
+  **Show Question** / **Hide Question**: there are no options, so it opens the clamped question
+  whole with its context. Everything else (Enter and Shift+Enter, the mic, the usage triggers
+  stepping aside, and the secret and format exceptions) is as for Something Else.
 
 ### 13.3 Page Banner
 

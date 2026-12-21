@@ -215,6 +215,20 @@ const somethingElseQuestions: AgentQuestion[] = [{
   options: [{ label: "Yes, Merge It" }, { label: "No, Ask Me First" }],
 }];
 
+// A question with no options that asks only for words, with a long context, as an Owner Question
+// asking for evidence does: a phone types it in the composer too.
+const wordsOnlyQuestions: AgentQuestion[] = [{
+  id: "evidence",
+  header: "Owner Question",
+  question: "What evidence is available for the recovery route, role and network isolation before granting the key?",
+  context: "Please provide a short redacted summary or the location of your policy test results. The pilot checks " +
+    "call for the intended role, an independent tested owner recovery route, confirmation that the machine is idle " +
+    "and outside hosting, private-only reachability, and denied lateral traffic from workers. If you have no policy " +
+    "results, say so and I'll identify the minimum further check. Please omit credentials.",
+  options: [],
+  allowOther: true,
+}];
+
 // Complete Markdown drafts taller than the composer viewport (#3256).
 const issueDraftQuestions: AgentQuestion[] = [{
   id: "review", header: "Review",
@@ -450,6 +464,8 @@ function Fixture() {
       ? issueDraftQuestions
       : params.get("set") === "something-else"
       ? somethingElseQuestions
+      : params.get("set") === "words-only"
+      ? wordsOnlyQuestions
       : params.get("set") === "long"
       ? longQuestions
       : params.get("set") === "long-text"

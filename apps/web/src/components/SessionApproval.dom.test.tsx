@@ -1650,14 +1650,69 @@ test("on a touch phone the form's Something Else is typed in the composer, and t
       await act(async () => { button(container, "next").click(); });
       assert.equal(storedQuestionStep("session-1", key), 1);
       assert.equal(answers, 2);
-      // A question with no options keeps the card's field.
-      assert.ok(container.querySelector(".question-input"));
+      // A question with no options is typed in the composer too: the card has no field for it.
+      assertNoDomNode(container.querySelector(".question-input"), "no field the keyboard squeezes out of the dock");
+      handoff = container.querySelector<HTMLButtonElement>(".question-handoff")!;
+      const wordsNames = handoff.getAttribute("aria-labelledby")!.split(" ").map((id) => domWindow.document.getElementById(id)?.textContent);
+      assert.deepEqual(wordsNames, ["Anything else to pass on?", "Type your answer"], "named by the question, not Something Else");
+      await act(async () => { handoff.click(); });
+      assert.equal(answers, 3);
+      assert.equal(storedQuestionStep("session-1", key), 1);
     } finally {
       await act(async () => root.unmount());
       container.remove();
       clearQuestionDrafts("session-1", key);
     }
   });
+});
+
+test("on a touch phone a question that asks only for words is typed in the composer, keeping what was typed", async () => {
+  let answers = 0;
+  await asTouchPhone(async () => {
+    const questions: AgentQuestion[] = [{
+      id: "evidence",
+      header: "Owner Question",
+      question: "What evidence is available before granting the key?",
+      context: "Please provide a short redacted summary or the location of your policy test results.",
+      options: [],
+      allowOther: true,
+    }];
+    const key = questionDraftIdentity("question-1", questions);
+    const { container, root } = mount();
+    try {
+      setQuestionResponseStyle("interactive", domWindow as never);
+      storeQuestionDrafts("session-1", key, { evidence: { kind: "other", value: "The policy tests are in the vault." } });
+      await renderComposerCard(root, questions, { onAnswer: () => { answers += 1; } });
+      assertNoDomNode(container.querySelector(".question-input"), "the card has no field of its own");
+      const handoff = container.querySelector<HTMLButtonElement>(".question-handoff")!;
+      assert.equal(handoff.textContent, "The policy tests are in the vault.");
+      const names = handoff.getAttribute("aria-labelledby")!.split(" ").map((id) => domWindow.document.getElementById(id)?.textContent);
+      assert.deepEqual(names, ["Owner Question", "What evidence is available before granting the key?", "The policy tests are in the vault."]);
+      await act(async () => { handoff.click(); });
+      assert.equal(answers, 1, "the answer so far opens the composer");
+      assert.deepEqual(storedQuestionDrafts("session-1", key), { evidence: { kind: "other", value: "The policy tests are in the vault." } },
+        "opening the composer keeps what was typed");
+    } finally {
+      await act(async () => root.unmount());
+      container.remove();
+      clearQuestionDrafts("session-1", key);
+    }
+  });
+
+  // Off a touch phone, the card keeps its field.
+  const questions: AgentQuestion[] = [{ id: "evidence", question: "What evidence is available?", options: [], allowOther: true }];
+  const key = questionDraftIdentity("question-1", questions);
+  const { container, root } = mount();
+  try {
+    await renderComposerCard(root, questions, { onAnswer: () => { answers += 1; } });
+    assert.equal(answers, 1);
+    assert.ok(container.querySelector(".question-input"));
+    assertNoDomNode(container.querySelector(".question-handoff"));
+  } finally {
+    await act(async () => root.unmount());
+    container.remove();
+    clearQuestionDrafts("session-1", key);
+  }
 });
 
 test("the form's Something Else keeps its field off a touch phone, and for a format of its own (#4714)", async () => {
