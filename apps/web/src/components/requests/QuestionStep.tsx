@@ -67,7 +67,7 @@ export const QUESTION_CARD_COPY = {
   collapseQuestion: "Collapse Question",
   findingWhereAsked: "Loading the transcript back to where the question was asked…",
   whereAskedNotLoaded: "This question's place in the transcript isn't loaded.",
-  recoveryDismiss: "The runner restarted after this question was asked, so its original answer channel is no longer available. Review the preserved question, then dismiss it and send a new prompt to continue safely. No prior tool calls will be replayed.",
+  recoveryDismiss: "The runner restarted, so the original answer channel is no longer available. Dismiss this question to let queued messages continue once other holds clear. Send a new prompt only if the queue is empty. No prior tool calls will be replayed.",
 } as const;
 
 /** The footer's foot-note while a request has several questions: "Question 2 of 3". */

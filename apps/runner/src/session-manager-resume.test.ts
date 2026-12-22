@@ -219,7 +219,8 @@ test("dismissing a recovered question wakes the waiting durable prompt and live 
     assert.equal(frame.queue[0]?.id, durable.commandId);
     assert.deepEqual(frame.queue.map((p) => p.text), ["first", "second"]);
     assert.ok(!frame.activeTurnId);
-    h.manager.answerQuestion(sessionId, question.requestId, {}, "dismiss");
+    // The control plane assigns an occurrence to legacy questions that have none on disk.
+    h.manager.answerQuestion(sessionId, question.requestId, {}, "dismiss", undefined, "request_synthesized");
     assert.equal(h.store.readMeta(sessionId)?.pendingApproval, null);
     await tick();
     assert.deepEqual(h.prompts, ["first", "second"]);
@@ -227,6 +228,30 @@ test("dismissing a recovered question wakes the waiting durable prompt and live 
     const messages = h.store.readEvents(sessionId).map((event) => event.payload)
       .filter((payload) => payload.kind === "user_message");
     assert.deepEqual(messages.map((message) => message.commandId), [durable.commandId, undefined]);
+  } finally {
+    h.manager.shutdownAll();
+    h.cleanup();
+  }
+});
+
+test("a failed recovered dismissal append keeps the failure visible and sends no prompt", async (t) => {
+  const sessionId = "resume-session";
+  const h = harness({ status: "input_required", pendingApproval: {
+    requestId: "child", ownerToolUseId: "tool", kind: "question", title: "Choose",
+    options: [], recoveryReason: "provider_restart",
+  } });
+  try {
+    assert.ok(h.manager.prompt(sessionId, "waiting"));
+    await tick();
+    const append = h.store.appendEvent.bind(h.store);
+    t.mock.method(h.store, "appendEvent", (id: string, payload: SessionEventPayload, ts?: number) => {
+      if (payload.kind === "question_resolved") throw new Error("synthetic write failure");
+      return append(id, payload, ts);
+    });
+    h.manager.answerQuestion(sessionId, "child", {}, "dismiss");
+    await tick();
+    assert.equal(h.store.readMeta(sessionId)?.status, "failed");
+    assert.deepEqual(h.prompts, []);
   } finally {
     h.manager.shutdownAll();
     h.cleanup();

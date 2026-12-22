@@ -22545,10 +22545,14 @@ export class SessionManager {
     const automatic = action === "dismiss" && !answeredByUserId ? parseFullControlAutomaticResponse(automaticResponse) : undefined;
     const pendingQuestion = pendingRequests(this.store.readMeta(sessionId)?.pendingApproval)
       .find((request) => request.requestId === requestId && request.kind === "question");
-    // A delayed dismissal can otherwise reach a new provider callback reusing the request ID.
-    if ((action === "dismiss" || pendingQuestion?.async) &&
-        occurrenceId !== undefined && occurrenceId !== pendingQuestion?.occurrenceId) return;
+    // Check before a reused request ID reaches a new driver callback. For legacy recovered
+    // questions the control plane synthesizes an occurrence the runner never stored.
+    const legacyRecovery = pendingQuestion?.recoveryReason === "provider_restart" &&
+      !pendingQuestion.async && pendingQuestion.occurrenceId === undefined;
+    if (action === "dismiss" && occurrenceId !== undefined &&
+        occurrenceId !== pendingQuestion?.occurrenceId && !legacyRecovery) return;
     if (pendingQuestion?.async) {
+      if (occurrenceId && pendingQuestion.occurrenceId !== occurrenceId) return;
       const submitted = action !== "dismiss" && (action === "submit" || Object.keys(answers).length > 0);
       if (submitted) {
         const text = pendingQuestion.questions!.map((question) =>
