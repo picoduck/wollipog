@@ -1,26 +1,12 @@
 import { expect, test, type Page } from "@playwright/test";
+import { fakeMicrophone, stubDictationServer } from "./dictation-fixture";
 import { openMobileQuestion } from "./open-mobile-question.js";
 
 const EVIDENCE = "test-results/composer-idle-capsule-evidence";
 
 test.beforeEach(async ({ page }) => {
-  await page.addInitScript(() => {
-    class FixtureSpeechRecognition {
-      continuous = false;
-      interimResults = false;
-      lang = "";
-      onresult = null;
-      onend = null;
-      onerror = null;
-      start() {}
-      stop() {}
-      abort() {}
-    }
-    Object.defineProperty(window, "SpeechRecognition", {
-      configurable: true,
-      value: FixtureSpeechRecognition,
-    });
-  });
+  await fakeMicrophone(page);
+  await stubDictationServer(page);
 });
 
 async function openComposer(page: Page, width: number, extra = "") {

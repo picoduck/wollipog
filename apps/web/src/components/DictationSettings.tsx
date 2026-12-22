@@ -87,6 +87,7 @@ function DictationSettingsEditor({ focus }: { focus?: SettingsFocus }) {
   const [dialog, setDialog] = useState<Kind | "key" | "vocabulary" | null>(null);
   const keyRef = useRef<HTMLButtonElement>(null);
   const vocabularyRef = useRef<HTMLButtonElement>(null);
+  const test = useDictationTest();
 
   /** Every answer from the server also tells the mics of this page whether there is a key. */
   const show = useCallback((next: DictationView) => {
@@ -244,8 +245,16 @@ function DictationSettingsEditor({ focus }: { focus?: SettingsFocus }) {
           disabled={!settings || saving !== null}
           onAction={() => setDialog("vocabulary")}
         />
-        <DictationTestRow disabled={!hasKey || saving !== null} />
+        <ActionRow
+          title="Test Dictation"
+          description={test.result ?? "Runs a short recorded speech through both models."}
+          actionLabel="Run Test"
+          disabled={!hasKey || saving !== null}
+          pending={{ busy: test.running, progress: "Testing dictation…" }}
+          onAction={test.run}
+        />
       </SettingsGroup>
+      <span className="sr-only" role="status">{test.result}</span>
       {dialog === "key" && view && (
         <DictationKeyDialog view={view} onView={show} onClose={() => setDialog(null)} returnFocusRef={keyRef} />
       )}
@@ -269,7 +278,7 @@ function DictationSettingsEditor({ focus }: { focus?: SettingsFocus }) {
 }
 
 /** Runs a short bundled recording through both steps, as the mic does, and says what came back. */
-function DictationTestRow({ disabled }: { disabled: boolean }) {
+function useDictationTest(): { running: boolean; result: string | null; run: () => void } {
   const api = useApi();
   const [running, setRunning] = useState(false);
   const [result, setResult] = useState<string | null>(null);
@@ -296,19 +305,7 @@ function DictationTestRow({ disabled }: { disabled: boolean }) {
     setResult(outcome);
     setRunning(false);
   };
-  return (
-    <>
-      <ActionRow
-        title="Test Dictation"
-        description={result ?? "Runs a short recorded speech through both models."}
-        actionLabel="Run Test"
-        disabled={disabled}
-        pending={{ busy: running, progress: "Testing dictation…" }}
-        onAction={() => void run()}
-      />
-      <span className="sr-only" role="status">{result}</span>
-    </>
-  );
+  return { running, result, run: () => void run() };
 }
 
 function OtherModelDialog({ title, onSave, onClose }: {

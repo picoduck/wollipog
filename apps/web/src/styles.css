@@ -8475,7 +8475,7 @@ textarea.composer-answer-input {
 }
 /* A mic that cannot record is crossed out and red, and its press says why. One that is turning a
    recording into text keeps its focus but takes no press. */
-.dictation-mic.is-unavailable:not(:disabled) { color: var(--red); }
+.composer-btn.dictation-mic.is-unavailable:not(:disabled, [aria-disabled="true"]) { color: var(--red); }
 .dictation-mic[aria-disabled="true"] {
   color: var(--text-faint);
   cursor: default;
@@ -8564,6 +8564,10 @@ textarea.composer-answer-input {
 .dictation-hint + .dictation-discard { margin-left: 0; }
 @container dictation-strip (max-width: 20rem) {
   .dictation-interim { display: none; }
+  /* The strip's gap, which its own query cannot change, goes to the hint: Discard's padding already
+     sets its icon apart. */
+  .dictation-hint + .dictation-discard { margin-left: calc(var(--space-2) * -1); }
+  .dictation-state + .dictation-timer { margin-left: calc(var(--space-1) * -1); }
   .dictation-label,
   .dictation-timer { font: var(--type-small); }
   .dictation-label { font-weight: var(--weight-medium); }

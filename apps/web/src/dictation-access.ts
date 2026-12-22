@@ -33,7 +33,7 @@ function environmentProblem(): DictationProblem | null {
  * problem yet: a recording that then fails says why and is kept.
  */
 export function dictationProblem(client: AccessClient): DictationProblem | null {
-  return environmentProblem() ?? (views.get(client)?.keys.inUse === null ? "no-key" : microphone);
+  return environmentProblem() ?? (views.get(client)?.keys?.inUse === null ? "no-key" : microphone);
 }
 
 /** Reads the person's settings once per client; `again` reads them anew, to notice a new key. */

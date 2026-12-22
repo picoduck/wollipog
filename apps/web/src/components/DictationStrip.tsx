@@ -28,7 +28,7 @@ export function DictationStrip({ dictation, onDiscard }: {
       </span>
       {startedAt !== null && <DictationTimer startedAt={startedAt} />}
       {heard && <span className="dictation-interim" aria-live="off"><bdi>{heard}</bdi></span>}
-      {!processing && <span className="dictation-hint">{held ? "Release to stop" : "Tap the mic to stop"}</span>}
+      {!processing && <span className="dictation-hint">{held ? "Release to stop" : "Tap mic to stop"}</span>}
       <button
         type="button"
         className="icon-btn sm dictation-discard"

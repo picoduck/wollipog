@@ -190,7 +190,7 @@ test("the strip counts each second, names the stop for the gesture, and says whe
   hook.mic.cleanup = new Promise((resolve) => { finish = resolve; });
   await hook.act((d) => d.toggle());
   const text = (part: string) => hook.host.querySelector(`.dictation-strip .dictation-${part}`)?.textContent;
-  assert.deepEqual([text("label"), text("timer"), text("hint")], ["Listening…", "00:00", "Tap the mic to stop"]);
+  assert.deepEqual([text("label"), text("timer"), text("hint")], ["Listening…", "00:00", "Tap mic to stop"]);
   await hook.advance(1_000);
   assert.equal(text("timer"), "00:01");
   await hook.advance(64_000);

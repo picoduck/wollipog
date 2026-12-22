@@ -1,59 +1,38 @@
+import { fileURLToPath } from "node:url";
 import { expect, test, type Locator, type Page } from "@playwright/test";
+import { fakeMicrophone, microphoneLog, speak, stubDictationServer, type DictationServer } from "./dictation-fixture";
 import { pinWidestFace } from "./font-geometry";
 
 /**
- * The mic toggles on a tap, works while held, and shows a Listening strip in place of the bar's left
- * group (#2193), against a fake SpeechRecognition the page can make "hear" words.
+ * Dictation in the composer (#2193): the mic toggles on a tap and works while held, a strip takes
+ * the place of the bar's left group, and the words join the message once they are clean. Chromium's
+ * own microphone plays the bundled test recording; most tests swap in one that speaks on cue.
  */
 
 const EVIDENCE = "test-results/composer-dictation-evidence";
 const capture = process.env.CAPTURE_ISSUE_2193 === "1";
+const RECORDING = fileURLToPath(new URL("../public/dictation-test.wav", import.meta.url));
 
-test.beforeEach(async ({ page }) => {
-  await page.addInitScript(() => {
-    type Result = { isFinal: boolean; 0: { transcript: string } };
-    const log: string[] = [];
-    const instances: Array<{ onresult: ((ev: { resultIndex: number; results: Result[] }) => void) | null }> = [];
-    class FakeRecognition {
-      continuous = false;
-      interimResults = false;
-      lang = "";
-      onresult: ((ev: { resultIndex: number; results: Result[] }) => void) | null = null;
-      onend: (() => void) | null = null;
-      onerror = null;
-      constructor() { instances.push(this); }
-      start() { log.push("start"); }
-      stop() { log.push("stop"); queueMicrotask(() => this.onend?.()); }
-      abort() { log.push("abort"); queueMicrotask(() => this.onend?.()); }
-    }
-    Object.assign(window, {
-      dictationFixture: {
-        log,
-        hear(transcript: string, isFinal: boolean) {
-          instances.at(-1)?.onresult?.({ resultIndex: 0, results: [{ isFinal, 0: { transcript } }] });
-        },
-      },
-    });
-    // Chromium ships the unprefixed constructor too, and the hook prefers it.
-    for (const name of ["SpeechRecognition", "webkitSpeechRecognition"]) {
-      Object.defineProperty(window, name, { configurable: true, value: FakeRecognition });
-    }
-  });
+test.use({
+  launchOptions: {
+    args: [
+      "--use-fake-ui-for-media-stream",
+      "--use-fake-device-for-media-stream",
+      `--use-file-for-fake-audio-capture=${RECORDING}`,
+    ],
+  },
 });
 
-type DictationFixture = { log: string[]; hear: (transcript: string, isFinal: boolean) => void };
+let server: DictationServer;
 
-function hear(page: Page, transcript: string, isFinal = false) {
-  return page.evaluate(([words, final]) =>
-    (window as unknown as { dictationFixture: DictationFixture }).dictationFixture.hear(words, final),
-  [transcript, isFinal] as const);
-}
-
-function recognizerLog(page: Page) {
-  return page.evaluate(() => (window as unknown as { dictationFixture: DictationFixture }).dictationFixture.log.slice());
-}
-
+/** Opens the composer with a key saved and a microphone that speaks on cue. */
 async function openComposer(page: Page, width: number, height: number, extra = "", expand = true) {
+  await fakeMicrophone(page);
+  server = await stubDictationServer(page);
+  await showComposer(page, width, height, extra, expand);
+}
+
+async function showComposer(page: Page, width: number, height: number, extra = "", expand = true) {
   await page.setViewportSize({ width, height });
   await page.goto(`/session-usage-e2e.html?width=${width}&height=${height - 40}&composer=codex${extra}`);
   await expect(page.locator(".composer-box")).toBeVisible();
@@ -62,6 +41,13 @@ async function openComposer(page: Page, width: number, height: number, extra = "
     await idlePreview.click();
     await expect(page.locator(".composer-input")).toBeFocused();
   }
+}
+
+/** A cleanup the test lets go of. */
+function heldCleanup(): () => void {
+  let release = () => {};
+  server.cleanup = new Promise((resolve) => { release = resolve; });
+  return () => release();
 }
 
 /**
@@ -106,6 +92,26 @@ async function mousePress(page: Page, control: Locator, ms: number) {
   return () => page.mouse.up();
 }
 
+test("the real microphone path sends 16 kHz speech and adds the cleaned text to the message", async ({ page }) => {
+  server = await stubDictationServer(page);
+  server.transcript = "um ask not what your country can do for you";
+  server.cleaned = "Ask not what your country can do for you.";
+  await showComposer(page, 1440, 900);
+  await page.getByRole("button", { name: "Dictate" }).click();
+  await expect(page.locator(".dictation-timer")).toHaveText("00:04", { timeout: 15_000 });
+  await page.getByRole("button", { name: "Stop Dictating" }).click();
+  await expect(page.locator(".composer-input")).toHaveValue("Ask not what your country can do for you.");
+  await expect(page.locator(".dictation-strip")).toHaveCount(0);
+
+  expect(server.uploads).toHaveLength(1);
+  const [wav] = server.uploads;
+  expect(wav!.toString("latin1", 0, 4)).toBe("RIFF");
+  expect([wav!.readUInt16LE(22), wav!.readUInt32LE(24), wav!.readUInt16LE(34)], "mono, 16 kHz, 16-bit").toEqual([1, 16_000, 16]);
+  const samples = new Int16Array(wav!.buffer.slice(wav!.byteOffset + 44, wav!.byteOffset + wav!.length));
+  expect(samples.length / 16_000, "silence is shortened, speech is not").toBeGreaterThan(1.5);
+  expect(Math.max(...samples.map(Math.abs)), "the speech is audible").toBeGreaterThan(3_000);
+});
+
 test("Enter and Space on the focused mic toggle dictation, and focus stays on the mic", async ({ page }) => {
   await openComposer(page, 1440, 900);
   const mic = page.getByRole("button", { name: "Dictate" });
@@ -116,35 +122,121 @@ test("Enter and Space on the focused mic toggle dictation, and focus stays on th
   await expect(stop).toHaveAttribute("aria-pressed", "true");
   await expect(stop).toBeFocused();
   const strip = page.getByRole("status").filter({ hasText: "Listening…" });
-  await expect(strip).toContainText("Tap the mic to stop");
+  await expect(strip).toContainText("Tap mic to stop");
   await expect(page.locator(".cbar-left")).toHaveCount(0);
   await expect(strip.locator(".dictation-timer")).toHaveText("00:00");
   await expect(strip.locator(".dictation-timer")).toHaveText("00:01", { timeout: 2_500 });
-  // A desktop strip has room for the unsettled words beside the stop hint.
-  await hear(page, "and keep the title on one line");
+  // A long recording is transcribed as it goes, and a desktop strip has room for the words.
+  await speak(page, 14);
   await expect(strip.locator(".dictation-interim")).toBeVisible();
-  await expect(strip.locator(".dictation-interim")).toHaveText("and keep the title on one line");
+  await expect(strip.locator(".dictation-interim")).toHaveText("fix the sidebar");
   await expect(strip.locator(".dictation-hint")).toBeVisible();
   await expect(page.locator(".composer-input")).toHaveValue("");
 
+  const release = heldCleanup();
   await page.keyboard.press("Space");
-  await expect(mic).toHaveAttribute("aria-pressed", "false");
-  await expect(mic).toBeFocused();
-  await expect(strip).toHaveCount(0);
+  const cleaning = page.getByRole("button", { name: "Cleaning Up Dictation" });
+  await expect(cleaning).toBeFocused();
+  await expect(page.locator(".dictation-strip")).toContainText("Cleaning Up…");
+  await expect.poll(() => microphoneLog(page), "the microphone closes before the text is ready").toEqual(["open", "close"]);
+  release();
+  await expect(page.locator(".composer-input")).toHaveValue("fix the sidebar");
+  await expect(page.locator(".dictation-strip")).toHaveCount(0);
   await expect(page.locator(".cbar-left")).toBeVisible();
-  expect(await recognizerLog(page)).toEqual(["start", "stop"]);
+  // Ready to send: focus follows the words from the mic to the message.
+  await expect(page.locator(".composer-input")).toBeFocused();
 });
 
-test("Escape in the composer ends dictation", async ({ page }) => {
-  await openComposer(page, 1440, 900);
+test("Escape in the composer ends dictation and keeps the words", async ({ page }) => {
+  await openComposer(page, 1440, 900, "&draft=First,");
   const composer = page.locator(".composer-input");
   await composer.focus();
   await page.getByRole("button", { name: "Dictate" }).click();
-  await expect(page.getByRole("button", { name: "Stop Dictating" })).toBeVisible();
+  await expect(page.locator(".dictation-label")).toHaveText("Listening…");
   await expect(composer).toBeFocused();
+  await speak(page);
   await page.keyboard.press("Escape");
+  await expect(composer).toHaveValue("First, fix the sidebar");
   await expect(page.getByRole("button", { name: "Dictate" })).toHaveAttribute("aria-pressed", "false");
   await expect(composer).toBeFocused();
+});
+
+test("Send ends the recording and leaves the words to be read before they go", async ({ page }) => {
+  await openComposer(page, 1440, 900);
+  const send = page.getByRole("button", { name: "Send", exact: true });
+  await expect(send).toBeDisabled();
+  await page.getByRole("button", { name: "Dictate" }).click();
+  await expect(page.locator(".dictation-label")).toHaveText("Listening…");
+  await speak(page);
+  await send.click();
+  await expect(page.locator(".composer-input")).toHaveValue("fix the sidebar");
+  await expect(send).toBeEnabled();
+});
+
+test("Discard Dictation drops the words and closes the microphone", async ({ page }) => {
+  await openComposer(page, 1440, 900, "&draft=Keep");
+  await page.getByRole("button", { name: "Dictate" }).click();
+  await expect(page.locator(".dictation-label")).toHaveText("Listening…");
+  await speak(page);
+  await page.getByRole("button", { name: "Discard Dictation" }).click();
+  await expect(page.locator(".cbar-left")).toBeVisible();
+  await expect.poll(() => microphoneLog(page)).toEqual(["open", "close"]);
+  await expect(page.locator(".composer-input")).toHaveValue("Keep");
+  expect(server.uploads).toEqual([]);
+});
+
+test("a cleanup that fails adds the words as they were transcribed and says so", async ({ page }) => {
+  await openComposer(page, 1440, 900);
+  server.failCleanup = { error: "Your OpenRouter key is out of credit or over its limit.", code: "dictation_no_credit", retryable: false };
+  await page.getByRole("button", { name: "Dictate" }).click();
+  await expect(page.locator(".dictation-label")).toHaveText("Listening…");
+  await speak(page);
+  await page.getByRole("button", { name: "Stop Dictating" }).click();
+  await expect(page.locator(".composer-input")).toHaveValue("fix the sidebar");
+  await expect(page.locator(".toast")).toContainText("Your OpenRouter key is out of credit or over its limit.");
+});
+
+test("a recording that cannot be transcribed is kept, and Try Again adds it", async ({ page }) => {
+  await openComposer(page, 1440, 900);
+  server.failTranscription = { error: "Your OpenRouter key was rejected.", code: "dictation_key_rejected", retryable: false };
+  await page.getByRole("button", { name: "Dictate" }).click();
+  await expect(page.locator(".dictation-label")).toHaveText("Listening…");
+  await speak(page);
+  await page.getByRole("button", { name: "Stop Dictating" }).click();
+  const toast = page.locator(".toast").filter({ hasText: "Your dictation couldn't be transcribed." });
+  await expect(toast).toContainText("Your OpenRouter key was rejected.");
+  await expect(page.locator(".composer-input")).toHaveValue("");
+  server.failTranscription = null;
+  await toast.getByRole("button", { name: "Try Again" }).click();
+  await expect(page.locator(".composer-input")).toHaveValue("fix the sidebar");
+  await expect(toast).toHaveCount(0);
+});
+
+test("without a key the mic is red and leads to Settings", async ({ page }) => {
+  await stubDictationServer(page, { key: false });
+  await showComposer(page, 1440, 900);
+  const mic = page.getByRole("button", { name: "Dictation Unavailable" });
+  await expect(mic).toBeVisible();
+  const isRed = () => mic.evaluate((element) => {
+    const probe = document.createElement("span");
+    probe.style.color = "var(--red)";
+    element.append(probe);
+    const matches = getComputedStyle(probe).color === getComputedStyle(element).color;
+    probe.remove();
+    return matches;
+  });
+  expect(await isRed(), "the mic is drawn in the error color").toBe(true);
+  await mic.click();
+  await expect.poll(isRed, "and stays so under the pointer").toBe(true);
+  const popover = page.getByRole("group", { name: "Dictation Unavailable" });
+  await expect(popover).toContainText("Voice dictation needs an OpenRouter API key.");
+  await expect(popover.getByRole("button", { name: "Open Settings" })).toBeVisible();
+  const box = await popover.boundingBox();
+  expect(box!.x).toBeGreaterThanOrEqual(0);
+  expect(box!.x + box!.width).toBeLessThanOrEqual(1440);
+  await page.keyboard.press("Escape");
+  await expect(popover).toHaveCount(0);
+  await expect(mic).toBeFocused();
 });
 
 test("the Listening dot pulses, and holds still with reduced motion", async ({ page }) => {
@@ -175,21 +267,23 @@ test.describe("on a phone", () => {
       await expect(strip).toContainText("Release to stop");
       await expect(page.getByRole("button", { name: "Stop Dictating" })).toHaveAttribute("aria-pressed", "true");
       await release();
+      // Nothing was said, so the bar comes straight back.
       await expect(page.getByRole("button", { name: "Dictate" })).toHaveAttribute("aria-pressed", "false");
-      expect(await recognizerLog(page)).toEqual(["start", "stop"]);
+      expect(await microphoneLog(page)).toEqual(["open", "close"]);
 
       const tap = await touch(page, mic, 100);
       await tap();
-      await expect(strip).toContainText("Tap the mic to stop");
-      await hear(page, "move the settings link under the account menu and rename it");
+      await expect(strip).toContainText("Tap mic to stop");
+      server.transcript = "move the settings link under the account menu and rename it";
+      await speak(page, 14);
       const interim = strip.locator(".dictation-interim");
       await expect(interim).toHaveText("move the settings link under the account menu and rename it");
       await expect(page.locator(".composer-input")).toHaveValue("");
       // A phone strip has no room for the hint and the words together: the stop hint stays, and the
-      // unsettled words wait for the message.
+      // words wait for the message.
       await expect(interim).toBeHidden();
       await expect(strip.locator(".dictation-hint")).toBeVisible();
-      await expect(strip.locator(".dictation-hint")).toHaveText("Tap the mic to stop");
+      await expect(strip.locator(".dictation-hint")).toHaveText("Tap mic to stop");
       await expectPinReaches(strip.locator(".dictation-hint"), face, pinned);
       const layout = await page.locator(".composer-bar").evaluate((bar) => {
         const stripBox = bar.querySelector(".dictation-strip")!.getBoundingClientRect();
@@ -216,8 +310,8 @@ test.describe("on a phone", () => {
       expect(layout.labelWidth, `"Listening…" keeps its width in ${face}`).toBeGreaterThan(0);
       expect(layout.overflow, `the page does not scroll sideways in ${face}`).toBe(false);
 
-      await hear(page, "move the settings link", true);
-      await expect(page.locator(".composer-input")).toHaveValue("move the settings link");
+      await (await touch(page, page.getByRole("button", { name: "Stop Dictating" }), 100))();
+      await expect(page.locator(".composer-input")).toHaveValue("move the settings link under the account menu and rename it");
       await expect(interim).toHaveCount(0);
     });
   }
@@ -261,7 +355,7 @@ test.describe("UI evidence (#2193)", () => {
       test.use({ hasTouch: coarse });
 
       for (const theme of ["dark", "light"] as const) {
-        test(`${theme}: idle, listening with words, held, and disabled on a stopped session`, async ({ page }) => {
+        test(`${theme}: idle, listening with words, cleaning up, held, unavailable, and disabled on a stopped session`, async ({ page }) => {
           const shot = (name: string) => page.locator(".composer").screenshot({
             path: `${EVIDENCE}/after-${width}-${theme}-${name}.png`,
             animations: "disabled",
@@ -276,21 +370,36 @@ test.describe("UI evidence (#2193)", () => {
           const press = coarse ? touch : mousePress;
           const mic = page.getByRole("button", { name: "Dictate" });
           await (await press(page, mic, 80))();
-          await hear(page, "and keep the title on one line");
+          await expect(page.locator(".dictation-label")).toHaveText("Listening…");
+          server.transcript = "and keep the title on one line";
+          await speak(page, 14);
           // Shown beside the hint on a desktop strip; a phone strip keeps the hint instead.
           await expect(page.locator(".dictation-interim")).toHaveCount(1);
           await page.waitForTimeout(2_100);
           await shot("listening");
 
+          const clean = heldCleanup();
           await (await press(page, page.getByRole("button", { name: "Stop Dictating" }), 80))();
+          await expect(page.locator(".dictation-label")).toHaveText("Cleaning Up…");
+          await shot("cleaning-up");
+          clean();
           await expect(mic).toHaveAttribute("aria-pressed", "false");
+          await shot("added");
           const release = await press(page, mic, 700);
           await expect(page.locator(".dictation-hint")).toHaveText("Release to stop");
           await shot("held");
           await release();
 
+          await stubDictationServer(page, { key: false });
+          await showComposer(page, width, height, "&draft=Fix%20the%20header%20spacing");
+          await setTheme();
+          await page.getByRole("button", { name: "Dictation Unavailable" }).click();
+          await expect(page.getByRole("group", { name: "Dictation Unavailable" })).toBeVisible();
+          await page.screenshot({ path: `${EVIDENCE}/after-${width}-${theme}-unavailable.png`, animations: "disabled" });
+
           // A stopped session's phone composer stays a capsule: it cannot take a message to expand for.
-          await openComposer(page, width, height, "&action=restart", false);
+          await stubDictationServer(page);
+          await showComposer(page, width, height, "&action=restart", false);
           await setTheme();
           await expect(page.getByRole("button", { name: "Dictate" })).toBeDisabled();
           await shot("disabled-stopped");
