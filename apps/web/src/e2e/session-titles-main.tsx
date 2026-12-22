@@ -1,6 +1,6 @@
 import React from "react";
 import { createRoot } from "react-dom/client";
-import type { SessionNamingSettingsView } from "@wollipog/protocol";
+import { DEFAULT_DICTATION_SETTINGS, type DictationView, type SessionNamingSettingsView } from "@wollipog/protocol";
 import { createApiClient } from "../api.js";
 import { ApiProvider } from "../api-context.js";
 import { FeedbackProvider } from "../components/FeedbackProvider.js";
@@ -125,6 +125,14 @@ const client = createApiClient({
     const body = typeof init?.body === "string" ? JSON.parse(init.body) as Record<string, unknown> : {};
     if (path === "/api/artifact-upload-settings") return respond({ preference: "manual" });
     if (path === "/api/agent-question-settings") return respond({ preference: "structured" });
+    if (path === "/api/dictation") {
+      const view: DictationView = {
+        settings: DEFAULT_DICTATION_SETTINGS,
+        keys: { personal: false, organization: false, inUse: null },
+        canManageOrganizationKey: true,
+      };
+      return respond(view);
+    }
     if (!path.startsWith("/api/session-naming")) return respond({ error: "Not supported in synthetic fixture" }, 404);
     if (method === "GET") {
       if (params.get("fail") === "load") throw new TypeError("Failed to fetch");

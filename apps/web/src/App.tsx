@@ -76,6 +76,7 @@ import {
   removeBrowserStorageValue,
   saveBrowserStorageValue,
 } from "./instance-storage.js";
+import { DictationNotices } from "./components/DictationNotices.js";
 import { FeedbackProvider } from "./components/FeedbackProvider.js";
 import { OfflineBanner } from "./components/OfflineBanner.js";
 import { SecureDashboardNotice } from "./components/SecureDashboardNotice.js";
@@ -180,6 +181,8 @@ function BrowserApp() {
   return (
     <FeedbackProvider>
       <DesktopExternalLinkRouter />
+      {/* Above the shell: dictation can finish after its session has left the screen. */}
+      <DictationNotices />
       <InstanceRuntimeHost runtime={runtime} disposeOnUnmount>
         <ErrorBoundary scope="app">
           <Shell />

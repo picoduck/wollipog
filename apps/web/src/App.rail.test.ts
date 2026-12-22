@@ -182,7 +182,7 @@ test("the transcript's lower edge has one floating tail control, and context and
   assert.match(detail, /className="detail-main"[\s\S]*data-active-pane=\{activePane\}[\s\S]*onFocusCapture=\{\(\) => setActivePane\("reader"\)\}/);
   assert.match(detail, /className="composer"[\s\S]*onFocusCapture=\{\(\) => setActivePane\("composer"\)\}/);
   // The trailing cluster holds context, then cost, then the mic: only while the bar has room.
-  assert.match(detail, /<div className="cbar-right">[\s\S]*\{usagePlacement === "bar" && <>[\s\S]*<ContextWindowMeter session=\{session\} resolution=\{contextWindow\} \/>\s*<SessionUsageControl session=\{session\} models=\{agentCaps\?\.models\} \/>\s*<\/>\}\s*\{dictation\.supported && \(/,
+  assert.match(detail, /<div className="cbar-right">[\s\S]*\{usagePlacement === "bar" && <>[\s\S]*<ContextWindowMeter session=\{session\} resolution=\{contextWindow\} \/>\s*<SessionUsageControl session=\{session\} models=\{agentCaps\?\.models\} \/>\s*<\/>\}\s*<DictationMic/,
     "context and cost sit just before the mic in the composer bar's trailing cluster");
   assert.match(detail, /<ModelEffortControl[\s\S]*sessionUsage=\{usagePlacement === "model-settings"\s*\? <SessionUsageMenuGroup session=\{session\} resolution=\{contextWindow\} models=\{agentCaps\?\.models\} \/>\s*: null\}/,
     "otherwise Model Settings opens with the Session Usage group, and only then");

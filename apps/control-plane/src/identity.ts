@@ -86,6 +86,9 @@ export function humanGlobalResourceAuthorizationError(method: string, routePath:
     // Every member reads the Server Name (#5404); its handler limits changes to the personal
     // organization's owners and admins, as this gate does for other global resources.
     routePath === "/api/server-name" ||
+    // Voice dictation: each person's own choices and key, and the shared key they may use. Its
+    // handler limits changes to the organization's key to owners and admins.
+    routePath === "/api/dictation" || routePath.startsWith("/api/dictation/") ||
     (routePath === "/api/session-naming" || routePath.startsWith("/api/session-naming/")) ||
     routePath === "/api/projects" || routePath.startsWith("/api/projects/") ||
     routePath === "/api/sessions" || routePath.startsWith("/api/sessions/") ||

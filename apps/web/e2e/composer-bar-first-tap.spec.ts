@@ -1,5 +1,6 @@
 import { waitForSessionPreview } from "./session-readiness.js";
 import { devices, expect, test, type Locator, type Page } from "@playwright/test";
+import { fakeMicrophone, microphoneLog, stubDictationServer } from "./dictation-fixture";
 import { DECODABLE_PNG } from "./fixtures/prompt-image.js";
 
 /**
@@ -194,26 +195,8 @@ test.describe("with the composer focused, one tap", () => {
   });
 
   test("starts dictation from a 44px hit area, keeps it on, and keeps the composer focused (#2193)", async ({ page }) => {
-    await page.addInitScript(() => {
-      const w = window as unknown as { dictationStarts: number; dictationStops: number };
-      w.dictationStarts = 0;
-      w.dictationStops = 0;
-      class FakeRecognition {
-        continuous = false;
-        interimResults = false;
-        lang = "";
-        onresult = null;
-        onend: (() => void) | null = null;
-        onerror = null;
-        start() { w.dictationStarts += 1; }
-        stop() { w.dictationStops += 1; queueMicrotask(() => this.onend?.()); }
-        abort() { queueMicrotask(() => this.onend?.()); }
-      }
-      // Chromium ships the unprefixed constructor too, and the hook prefers it.
-      for (const name of ["SpeechRecognition", "webkitSpeechRecognition"]) {
-        Object.defineProperty(window, name, { configurable: true, value: FakeRecognition });
-      }
-    });
+    await fakeMicrophone(page);
+    await stubDictationServer(page);
     await openSession(page);
     const composer = await focusComposer(page);
     const mic = page.getByRole("button", { name: "Dictate" });
@@ -237,18 +220,17 @@ test.describe("with the composer focused, one tap", () => {
     expect(hitArea.edges, "the mic has a 44px hit area").toEqual([true, true, true, true]);
 
     await tapOnce(page, mic);
-    await expect.poll(() => page.evaluate(() =>
-      (window as unknown as { dictationStarts: number }).dictationStarts)).toBe(1);
+    await expect.poll(() => microphoneLog(page)).toEqual(["open"]);
     await expect(composer).toBeFocused();
     // A tap is not a hold: dictation stays on after the finger lifts, until the next tap.
     const stopDictating = page.getByRole("button", { name: "Stop Dictating" });
     await expect(stopDictating).toHaveAttribute("aria-pressed", "true");
-    await expect(page.getByRole("status").filter({ hasText: "Listening…" })).toContainText("Tap the mic to stop");
-    expect(await page.evaluate(() => (window as unknown as { dictationStops: number }).dictationStops)).toBe(0);
+    await expect(page.getByRole("status").filter({ hasText: "Listening…" })).toContainText("Tap mic to stop");
+    expect(await microphoneLog(page)).toEqual(["open"]);
 
     await tapOnce(page, stopDictating);
     await expect(page.getByRole("button", { name: "Dictate" })).toHaveAttribute("aria-pressed", "false");
-    expect(await page.evaluate(() => (window as unknown as { dictationStops: number }).dictationStops)).toBe(1);
+    await expect.poll(() => microphoneLog(page)).toEqual(["open", "close"]);
     await expect(composer).toBeFocused();
   });
 });

@@ -108,6 +108,7 @@ import {
   MessageSquareDot as LucideMessageSquareDot,
   MessagesSquare as LucideMessagesSquare,
   Mic as LucideMic,
+  MicOff as LucideMicOff,
   Monitor as LucideMonitor,
   MonitorCog as LucideMonitorCog,
   Package as LucidePackage,
@@ -653,6 +654,10 @@ export function LocateIcon(props: IconProps) {
 
 export function MicIcon(props: IconProps) {
   return <LibraryIcon glyph={LucideMic} {...props} />;
+}
+
+export function MicOffIcon(props: IconProps) {
+  return <LibraryIcon glyph={LucideMicOff} {...props} />;
 }
 
 export function ImageIcon(props: IconProps) {

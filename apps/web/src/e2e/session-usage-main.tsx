@@ -9,6 +9,8 @@ import { ApiProvider } from "../api-context.js";
 import type { ViewNavigation } from "../navigation.js";
 import { StoreProvider, useStoreActions, useStoreSelector } from "../store.js";
 import { UI_SOCKET_OPEN, type UiConnectionRuntime, type UiSocket } from "../ui-transport.js";
+import { DictationNotices } from "../components/DictationNotices.js";
+import { FeedbackProvider } from "../components/FeedbackProvider.js";
 import { OfflineBanner } from "../components/OfflineBanner.js";
 import { SessionDetail } from "../components/SessionDetail.js";
 import { setQuestionResponseStyle } from "../question-response-style.js";
@@ -1095,6 +1097,8 @@ const frame = (
 createRoot(document.getElementById("root")!).render(
   <ApiProvider client={client}>
     <StoreProvider connection={connection} navigation={navigation}>
+      <FeedbackProvider>
+      <DictationNotices />
       <EventSeeder />
       {inShell ? (
         <div className="app">
@@ -1105,6 +1109,7 @@ createRoot(document.getElementById("root")!).render(
           </main>
         </div>
       ) : frame}
+      </FeedbackProvider>
     </StoreProvider>
   </ApiProvider>,
 );

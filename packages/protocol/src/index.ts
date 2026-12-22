@@ -23,6 +23,7 @@ import type { ForgeMergeQueueFacts } from "./forge-merge-queue.js";
 export * from "./forge-merge.js";
 import type { GitMergeReadinessInfo, GitMergeResultInfo, PullRequestMergeMode } from "./forge-merge.js";
 export * from "./review-settings.js";
+export * from "./dictation.js";
 import { PACED_VIDEO_REVIEW_MIN_PROTOCOL, type DelegatedVideoEvidenceReference } from "./paced-video-review.js";
 /**
  * Shared protocol types for Wollipog.

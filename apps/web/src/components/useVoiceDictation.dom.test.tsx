@@ -1,18 +1,22 @@
 import assert from "node:assert/strict";
 import test, { mock } from "node:test";
 import React, { act } from "react";
-import { createRoot, type Root } from "react-dom/client";
+import { createRoot } from "react-dom/client";
 import { Window } from "happy-dom";
+import { ApiError, type ApiClient } from "../api.js";
+import { ApiProvider } from "../api-context.js";
+import { forgetMicrophoneProblem } from "../dictation-access.js";
+import { dictationStore } from "../dictation-store.js";
+import { TEST_DICTATION_VIEW, TestMicrophone } from "../dictation-test-microphone.js";
 import { assertNoDomNode } from "../dom-test-assertions.js";
 import { installDomTestCleanup } from "../dom-test-cleanup.js";
+import { DictationMic } from "./DictationMic.js";
+import { DictationNotices } from "./DictationNotices.js";
 import { DictationStrip } from "./DictationStrip.js";
-import { HOLD_THRESHOLD_MS, useVoiceDictation } from "./useVoiceDictation.js";
+import { FeedbackProvider } from "./FeedbackProvider.js";
+import { HOLD_THRESHOLD_MS, useDictationTargets, useVoiceDictation, type VoiceDictation } from "./useVoiceDictation.js";
 
-/**
- * Tap-or-hold dictation (#2193) against a fake SpeechRecognition: a press shorter than the hold
- * threshold toggles, a longer one is push-to-talk, and the engine's own endings restart while the
- * person still wants to dictate.
- */
+/** Tap-or-hold dictation (#2193), its mic, strip and notices, over a fake microphone and server. */
 
 const domWindow = new Window({ url: "http://localhost/" });
 installDomTestCleanup(domWindow);
@@ -26,341 +30,357 @@ for (const [name, value] of Object.entries({
   IS_REACT_ACT_ENVIRONMENT: true,
 })) Object.defineProperty(globalThis, name, { configurable: true, writable: true, value });
 
-type Result = { isFinal: boolean; 0: { transcript: string } };
+const TAIL_MS = 150;
+const settle = async () => { for (let turn = 0; turn < 60; turn++) await Promise.resolve(); };
+let drafts = 0;
 
-class FakeRecognition {
-  static instances: FakeRecognition[] = [];
-  continuous = false;
-  interimResults = false;
-  lang = "";
-  onresult: ((ev: { resultIndex: number; results: Result[] }) => void) | null = null;
-  onend: (() => void) | null = null;
-  onerror: ((ev: { error?: string }) => void) | null = null;
-  started = 0;
-  stopped = 0;
-  aborted = 0;
-  constructor() { FakeRecognition.instances.push(this); }
-  start() { this.started += 1; }
-  stop() { this.stopped += 1; }
-  abort() { this.aborted += 1; }
-  /** The engine reports results; `results` is the whole list, as Chrome's continuous mode does. */
-  emit(results: Result[], resultIndex = 0) { this.onresult?.({ resultIndex, results }); }
-  end(error?: string) {
-    if (error) this.onerror?.({ error });
-    this.onend?.();
-  }
+interface Rendered {
+  mic: TestMicrophone;
+  texts: string[];
+  stored: string[];
+  dictation: () => VoiceDictation;
+  act: (run: (dictation: VoiceDictation) => void) => Promise<void>;
+  advance: (ms: number) => Promise<void>;
+  button: (name: string) => HTMLButtonElement;
+  showDraft: (draft: string) => Promise<void>;
+  leave: () => Promise<void>;
+  host: HTMLDivElement;
 }
 
-const speech = domWindow as unknown as { SpeechRecognition?: unknown };
-
-type Dictation = ReturnType<typeof useVoiceDictation>;
-
-async function renderHook() {
-  const phrases: string[] = [];
-  const current: { value: Dictation | null } = { value: null };
-  function Probe() {
-    current.value = useVoiceDictation((phrase) => phrases.push(phrase));
-    return null;
-  }
-  const host = domWindow.document.createElement("div") as unknown as HTMLDivElement;
-  domWindow.document.body.append(host as never);
-  const root: Root = createRoot(host);
-  await act(async () => root.render(<Probe />));
-  const dictation = () => {
-    assert.ok(current.value);
-    return current.value;
-  };
-  return {
-    phrases,
-    dictation,
-    act: async (fn: (d: Dictation) => void) => { await act(async () => fn(dictation())); },
-    unmount: async () => {
-      await act(async () => root.unmount());
-      host.remove();
-    },
-  };
-}
-
-function withFakeSpeech(body: () => Promise<void>) {
+/** Runs `body` with the hook, mic, strip and notices on screen, and time standing still. */
+function withDictation(body: (rendered: Rendered) => Promise<void>, prepare: (mic: TestMicrophone) => void = () => undefined) {
   return async () => {
-    FakeRecognition.instances = [];
-    speech.SpeechRecognition = FakeRecognition;
     mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1_000_000 });
+    const mic = new TestMicrophone().install(domWindow.navigator);
+    prepare(mic);
+    const texts: string[] = [];
+    const stored: string[] = [];
+    let current: VoiceDictation | null = null;
+    function Probe({ draft }: { draft: string }) {
+      const dictation = useVoiceDictation(draft, async (text) => { stored.push(text); return true; });
+      current = dictation;
+      useDictationTargets([draft], (_draft, text) => { texts.push(text); return "inserted"; });
+      return <>
+        <DictationMic dictation={dictation} disabled={false} />
+        {dictation.busy && <DictationStrip dictation={dictation} onDiscard={dictation.discard} />}
+      </>;
+    }
+    const host = domWindow.document.createElement("div") as unknown as HTMLDivElement;
+    domWindow.document.body.append(host as never);
+    const root = createRoot(host);
+    const show = (draft: string | null) => act(async () => {
+      root.render(<ApiProvider client={mic.client as unknown as ApiClient}>
+        <FeedbackProvider><DictationNotices />{draft !== null && <Probe draft={draft} />}</FeedbackProvider>
+      </ApiProvider>);
+      await settle();
+    });
+    const dictation = () => { assert.ok(current); return current; };
+    const first = `draft-${++drafts}`;
+    await show(first);
     try {
-      await body();
+      await body({
+        mic, texts, stored, dictation, host, showDraft: show, leave: () => show(null),
+        act: async (run) => { await act(async () => { run(dictation()); await settle(); }); },
+        advance: async (ms) => { await act(async () => { mock.timers.tick(ms); await settle(); }); },
+        button: (name) => {
+          const found = [...domWindow.document.querySelectorAll("button")]
+            .find((button) => (button.getAttribute("aria-label") ?? button.textContent) === name);
+          assert.ok(found, `${name} is on screen`);
+          return found as unknown as HTMLButtonElement;
+        },
+      });
     } finally {
+      await act(async () => { dictationStore.discard(first); root.unmount(); mock.timers.tick(TAIL_MS); await settle(); });
+      host.remove();
+      forgetMicrophoneProblem();
+      mic.remove();
       mock.timers.reset();
-      delete speech.SpeechRecognition;
     }
   };
 }
 
-async function advance(ms: number) {
-  await act(async () => { mock.timers.tick(ms); });
-}
+const NO_KEY = { ...TEST_DICTATION_VIEW, keys: { personal: false, organization: false, inUse: null } };
+const bodyText = () => domWindow.document.body.textContent ?? "";
 
-test("a tap shorter than the hold threshold starts dictation, and the next tap stops it", withFakeSpeech(async () => {
-  const hook = await renderHook();
-  try {
-    assert.equal(hook.dictation().supported, true);
-    assert.equal(hook.dictation().recording, false);
-    await hook.act((d) => d.pressStart());
-    const recognizer = FakeRecognition.instances[0]!;
-    assert.equal(recognizer.started, 1, "the press starts the recognizer");
-    assert.equal(hook.dictation().recording, true);
-    assert.equal(hook.dictation().startedAt, 1_000_000);
-    await advance(HOLD_THRESHOLD_MS - 150);
-    await hook.act((d) => d.pressEnd());
-    assert.equal(hook.dictation().recording, true, "a short press leaves it recording");
-    assert.equal(recognizer.stopped, 0);
-    assert.equal(hook.dictation().held, false);
-
-    // Well past the threshold, the hold timer of the finished tap never claims a hold.
-    await advance(2_000);
-    assert.equal(hook.dictation().held, false);
-
-    await hook.act((d) => d.pressStart());
-    assert.equal(hook.dictation().recording, false, "the second tap stops it");
-    assert.equal(recognizer.stopped, 1);
-    assert.equal(hook.dictation().startedAt, null);
-    // That tap's own release does nothing more, and neither does a stray pointerleave.
-    await hook.act((d) => d.pressEnd());
-    await hook.act((d) => d.pressEnd());
-    assert.equal(recognizer.stopped, 1);
-    assert.equal(FakeRecognition.instances.length, 1, "no recognizer starts again");
-  } finally {
-    await hook.unmount();
-  }
-}));
-
-test("a hold past the threshold says so, and its release stops dictation", withFakeSpeech(async () => {
-  const hook = await renderHook();
-  try {
-    await hook.act((d) => d.pressStart());
-    assert.equal(hook.dictation().held, false, "a press is not a hold until the threshold passes");
-    await advance(HOLD_THRESHOLD_MS);
-    assert.equal(hook.dictation().held, true);
-    assert.equal(hook.dictation().recording, true);
-    await hook.act((d) => d.pressEnd());
-    assert.equal(hook.dictation().recording, false, "releasing a hold stops");
-    assert.equal(hook.dictation().held, false);
-    assert.equal(FakeRecognition.instances[0]!.stopped, 1);
-  } finally {
-    await hook.unmount();
-  }
-}));
-
-test("a press that never completes stops dictation, short or long", withFakeSpeech(async () => {
-  const hook = await renderHook();
-  try {
-    // The browser took the touch for a scroll, or the mouse left the mic, before the threshold.
-    await hook.act((d) => d.pressStart());
-    await advance(50);
-    await hook.act((d) => d.pressCancel());
-    assert.equal(hook.dictation().recording, false);
-    assert.equal(FakeRecognition.instances[0]!.stopped, 1);
-    await act(async () => FakeRecognition.instances[0]!.end());
-
-    await hook.act((d) => d.pressStart());
-    await advance(HOLD_THRESHOLD_MS + 100);
-    await hook.act((d) => d.pressCancel());
-    assert.equal(hook.dictation().recording, false);
-    assert.equal(hook.dictation().held, false);
-
-    // After a completed tap, the pointerleave a touch fires on lifting changes nothing.
-    await act(async () => FakeRecognition.instances[1]!.end());
-    await hook.act((d) => d.pressStart());
-    await hook.act((d) => d.pressEnd());
-    await hook.act((d) => d.pressCancel());
-    assert.equal(hook.dictation().recording, true);
-  } finally {
-    await hook.unmount();
-  }
-}));
-
-test("cancel drops what the engine has not settled, and a new start begins at once", withFakeSpeech(async () => {
-  const hook = await renderHook();
-  try {
-    await hook.act((d) => d.toggle());
-    const first = FakeRecognition.instances[0]!;
-    await act(async () => first.emit([{ isFinal: false, 0: { transcript: "half a thought" } }]));
-    await hook.act((d) => d.cancel());
-    assert.equal(first.aborted, 1);
-    assert.equal(first.stopped, 0);
-    assert.equal(hook.dictation().recording, false);
-    assert.equal(hook.dictation().interim, "");
-    assert.equal(first.onresult, null, "a late phrase has nowhere to land");
-    assert.equal(first.onend, null);
-
-    await hook.act((d) => d.toggle());
-    assert.equal(FakeRecognition.instances.length, 2, "a fresh recognizer starts without waiting for the abort");
-    assert.equal(FakeRecognition.instances[1]!.started, 1);
-    assert.equal(hook.dictation().recording, true);
-    assert.deepEqual(hook.phrases, []);
-
-    // Cancelling with nothing running is harmless.
-    await hook.act((d) => d.cancel());
-    await hook.act((d) => d.cancel());
-    assert.equal(hook.dictation().recording, false);
-  } finally {
-    await hook.unmount();
-  }
-}));
-
-test("toggle starts and stops, as Enter or Space on the mic do", withFakeSpeech(async () => {
-  const hook = await renderHook();
-  try {
-    await hook.act((d) => d.toggle());
-    assert.equal(hook.dictation().recording, true);
-    assert.equal(hook.dictation().held, false, "a keyboard start is never a hold");
-    await advance(5_000);
-    assert.equal(hook.dictation().recording, true);
-    await hook.act((d) => d.toggle());
-    assert.equal(hook.dictation().recording, false);
-    assert.equal(FakeRecognition.instances[0]!.stopped, 1);
-  } finally {
-    await hook.unmount();
-  }
-}));
-
-test("interim words surface separately, and only final phrases reach the message", withFakeSpeech(async () => {
-  const hook = await renderHook();
-  try {
-    await hook.act((d) => d.toggle());
-    const recognizer = FakeRecognition.instances[0]!;
-    await act(async () => recognizer.emit([{ isFinal: false, 0: { transcript: "fix the" } }]));
-    assert.equal(hook.dictation().interim, "fix the");
-    assert.deepEqual(hook.phrases, [], "unsettled words are not added to the message");
-    await act(async () => recognizer.emit([
-      { isFinal: true, 0: { transcript: "fix the sidebar" } },
-      { isFinal: false, 0: { transcript: "and the" } },
-    ]));
-    assert.deepEqual(hook.phrases, ["fix the sidebar"]);
-    assert.equal(hook.dictation().interim, "and the");
-    // An event that changes only a later result still keeps the unsettled words before it.
-    await act(async () => recognizer.emit([
-      { isFinal: true, 0: { transcript: "fix the sidebar" } },
-      { isFinal: false, 0: { transcript: "and the" } },
-      { isFinal: false, 0: { transcript: "header" } },
-    ], 2));
-    assert.equal(hook.dictation().interim, "and the header");
-    assert.deepEqual(hook.phrases, ["fix the sidebar"]);
-
-    // Stopping clears the strip's words at once; the phrase the engine settles afterwards still lands.
-    await hook.act((d) => d.stop());
-    assert.equal(hook.dictation().interim, "");
-    await act(async () => recognizer.emit([
-      { isFinal: true, 0: { transcript: "fix the sidebar" } },
-      { isFinal: true, 0: { transcript: "and the header" } },
-    ], 1));
-    assert.deepEqual(hook.phrases, ["fix the sidebar", "and the header"]);
-    assert.equal(hook.dictation().interim, "");
-    await act(async () => recognizer.end());
-    assert.equal(FakeRecognition.instances.length, 1, "a stopped recognizer is not restarted");
-  } finally {
-    await hook.unmount();
-  }
-}));
-
-test("an engine that ends on its own restarts while dictation is wanted, keeping the start time", withFakeSpeech(async () => {
-  const hook = await renderHook();
-  try {
-    await hook.act((d) => d.toggle());
-    const startedAt = hook.dictation().startedAt;
-    await advance(8_000);
-    await act(async () => FakeRecognition.instances[0]!.end("no-speech"));
-    assert.equal(FakeRecognition.instances.length, 2, "a fresh recognizer picks up");
-    assert.equal(FakeRecognition.instances[1]!.started, 1);
-    assert.equal(hook.dictation().recording, true);
-    assert.equal(hook.dictation().startedAt, startedAt, "the timer keeps counting from the first start");
-
-    // A fatal ending (the mic was refused) does not loop; the mic reads as off.
-    await act(async () => FakeRecognition.instances[1]!.end("not-allowed"));
-    assert.equal(FakeRecognition.instances.length, 2);
-    assert.equal(hook.dictation().recording, false);
-    assert.equal(hook.dictation().startedAt, null);
-  } finally {
-    await hook.unmount();
-  }
-}));
-
-test("starting again while the last stop is still settling reuses that recognizer", withFakeSpeech(async () => {
-  const hook = await renderHook();
-  try {
-    await hook.act((d) => d.toggle());
-    await hook.act((d) => d.toggle());
-    await hook.act((d) => d.pressStart());
-    assert.equal(FakeRecognition.instances.length, 1, "no second recognizer captures alongside the first");
-    assert.equal(hook.dictation().recording, true);
-    await act(async () => FakeRecognition.instances[0]!.end());
-    assert.equal(FakeRecognition.instances.length, 2, "the settled recognizer hands over to a fresh one");
-    assert.equal(hook.dictation().recording, true);
-  } finally {
-    await hook.unmount();
-  }
-}));
-
-test("unmounting mid-dictation aborts the recognizer without restarting it", withFakeSpeech(async () => {
-  const hook = await renderHook();
+test("a tap shorter than the hold threshold starts dictation, and the next tap stops it", withDictation(async (hook) => {
+  assert.equal(hook.dictation().problem, null);
   await hook.act((d) => d.pressStart());
-  const recognizer = FakeRecognition.instances[0]!;
-  await hook.unmount();
-  assert.equal(recognizer.aborted, 1);
-  recognizer.end("aborted");
-  assert.equal(FakeRecognition.instances.length, 1);
+  assert.equal(hook.dictation().phase, "recording");
+  assert.equal(hook.dictation().startedAt, 1_000_000);
+  await hook.advance(HOLD_THRESHOLD_MS - 150);
+  await hook.act((d) => d.pressEnd());
+  assert.equal(hook.dictation().recording, true, "a short press leaves it recording");
+  // Well past the threshold, the hold timer of the finished tap never claims a hold.
+  await hook.advance(2_000);
+  assert.equal(hook.dictation().held, false);
+
+  hook.mic.speak("ship it");
+  await hook.act((d) => d.pressStart());
+  assert.equal(hook.dictation().phase, "processing", "the second tap stops it");
+  await hook.act((d) => d.pressEnd());
+  await hook.advance(TAIL_MS);
+  assert.deepEqual(hook.texts, ["ship it"]);
+  assert.equal(hook.dictation().phase, "idle");
+  assert.deepEqual(hook.mic.log, ["open", "close", "transcribe", "clean up"]);
 }));
 
-test("without SpeechRecognition the mic is unsupported and nothing starts", async () => {
-  delete speech.SpeechRecognition;
-  const hook = await renderHook();
-  try {
-    assert.equal(hook.dictation().supported, false);
+test("a hold past the threshold says so, and its release stops dictation", withDictation(async (hook) => {
+  await hook.act((d) => d.pressStart());
+  assert.equal(hook.dictation().held, false, "a press is not a hold until the threshold passes");
+  await hook.advance(HOLD_THRESHOLD_MS);
+  assert.equal(hook.dictation().held, true);
+  assert.equal(hook.host.querySelector(".dictation-hint")?.textContent, "Release to stop");
+  await hook.act((d) => d.pressEnd());
+  assert.equal(hook.dictation().recording, false, "releasing a hold stops");
+  assert.equal(hook.dictation().held, false);
+}));
+
+test("a hold released before the microphone is ready says nothing was recorded", withDictation(async (hook) => {
+  await hook.act((d) => d.pressStart());
+  assert.equal(hook.dictation().phase, "starting");
+  await hook.advance(HOLD_THRESHOLD_MS);
+  await hook.act((d) => d.pressEnd());
+  assert.equal(hook.dictation().phase, "idle");
+  assert.ok(bodyText().includes("The microphone wasn't ready yet"));
+}, (mic) => { mic.opening = new Promise(() => undefined); }));
+
+test("a press that never completes stops dictation, short or long", withDictation(async (hook) => {
+  for (const held of [50, HOLD_THRESHOLD_MS + 100]) {
     await hook.act((d) => d.pressStart());
+    await hook.advance(held);
+    await hook.act((d) => d.pressCancel());
     assert.equal(hook.dictation().recording, false);
-  } finally {
-    await hook.unmount();
+    assert.equal(hook.dictation().held, false);
+    await hook.advance(TAIL_MS);
+  }
+  // After a completed tap, the pointerleave a touch fires on lifting changes nothing.
+  await hook.act((d) => d.pressStart());
+  await hook.act((d) => d.pressEnd());
+  await hook.act((d) => d.pressCancel());
+  assert.equal(hook.dictation().recording, true);
+}));
+
+test("toggle starts and stops, as Enter or Space on the mic do", withDictation(async (hook) => {
+  await hook.act((d) => d.toggle());
+  await hook.advance(5_000);
+  assert.equal(hook.dictation().recording, true);
+  assert.equal(hook.dictation().held, false, "a keyboard start is never a hold");
+  await hook.act((d) => d.toggle());
+  assert.equal(hook.dictation().recording, false);
+}));
+
+test("Discard Dictation drops the words and closes the microphone", withDictation(async (hook) => {
+  await hook.act((d) => d.toggle());
+  hook.mic.speak("half a thought");
+  await act(async () => hook.button("Discard Dictation").click());
+  await hook.advance(TAIL_MS);
+  assert.deepEqual([hook.dictation().phase, hook.mic.live, hook.texts, hook.stored], ["idle", 0, [], []]);
+  assertNoDomNode(hook.host.querySelector(".dictation-strip"));
+}));
+
+test("leaving while recording closes the microphone and stores the words", withDictation(async (hook) => {
+  await hook.act((d) => d.toggle());
+  hook.mic.speak("keep this");
+  await hook.leave();
+  await hook.advance(TAIL_MS);
+  assert.deepEqual([hook.mic.live, hook.texts, hook.stored], [0, [], ["keep this"]]);
+}));
+
+test("moving to another draft leaves the words with the first", withDictation(async (hook) => {
+  await hook.act((d) => d.toggle());
+  hook.mic.speak("for the first");
+  await hook.showDraft(`draft-${++drafts}`);
+  assert.equal(hook.dictation().phase, "idle", "the second draft is not dictating");
+  await hook.advance(TAIL_MS);
+  assert.deepEqual([hook.texts, hook.stored], [[], ["for the first"]]);
+}));
+
+test("the strip counts each second, names the stop for the gesture, and says when it cleans up", withDictation(async (hook) => {
+  let finish = () => {};
+  hook.mic.cleanup = new Promise((resolve) => { finish = resolve; });
+  await hook.act((d) => d.toggle());
+  const text = (part: string) => hook.host.querySelector(`.dictation-strip .dictation-${part}`)?.textContent;
+  assert.deepEqual([text("label"), text("timer"), text("hint")], ["Listening…", "00:00", "Tap mic to stop"]);
+  await hook.advance(1_000);
+  assert.equal(text("timer"), "00:01");
+  await hook.advance(64_000);
+  assert.equal(text("timer"), "01:05");
+  assert.equal(hook.host.querySelector(".dictation-strip")?.getAttribute("role"), "status");
+  assert.equal(hook.host.querySelector(".dictation-timer")?.getAttribute("aria-live"), "off");
+
+  hook.mic.speak("fix the sidebar");
+  await hook.act((d) => d.toggle());
+  await hook.advance(TAIL_MS);
+  assert.deepEqual([text("label"), text("timer"), text("hint"), text("interim")],
+    ["Cleaning Up…", undefined, undefined, "fix the sidebar"]);
+  const mic = hook.button("Cleaning Up Dictation");
+  assert.equal(mic.getAttribute("aria-disabled"), "true");
+  assert.equal(mic.disabled, false, "it keeps the focus of whoever stopped it from the keyboard");
+  await act(async () => mic.click());
+  assert.equal(hook.dictation().phase, "processing", "a press does nothing until the text is in");
+  await act(async () => { finish(); await settle(); });
+  assert.deepEqual(hook.texts, ["fix the sidebar"]);
+}));
+
+test("without a key the mic is red, never records, and says where to add one", withDictation(async (hook) => {
+  assert.equal(hook.dictation().problem, "no-key");
+  await hook.act((d) => d.toggle());
+  assert.deepEqual([hook.dictation().phase, hook.mic.log], ["idle", []]);
+  const mic = hook.button("Dictation Unavailable");
+  assert.ok(mic.classList.contains("is-unavailable"));
+  assert.equal(mic.getAttribute("aria-expanded"), "false");
+  // Saved meanwhile in another tab: opening the explanation finds it.
+  await act(async () => { mic.click(); });
+  assert.ok(bodyText().includes("Voice dictation needs an OpenRouter API key."));
+  hook.mic.view = TEST_DICTATION_VIEW;
+  await act(async () => { domWindow.dispatchEvent(new domWindow.Event("focus")); await settle(); });
+  hook.button("Dictate");
+}, (mic) => { mic.view = NO_KEY; }));
+
+test("a press before the settings are read waits for them, and records only with a key", async () => {
+  for (const [answer, problem, message] of [
+    [async () => TEST_DICTATION_VIEW, null, null],
+    [async () => NO_KEY, "no-key", "Voice dictation needs an OpenRouter API key."],
+    [async () => { throw new ApiError("Not Found", 404); }, "outdated", "This Wollipog server doesn't support voice dictation."],
+    [async () => { throw new TypeError("offline"); }, null, "Nothing was recorded, because Wollipog couldn't be reached."],
+  ] as const) {
+    let settingsArrive = () => {};
+    const read = new Promise<void>((resolve) => { settingsArrive = resolve; });
+    await withDictation(async (hook) => {
+      await hook.act((d) => d.toggle());
+      assert.deepEqual([hook.dictation().phase, hook.mic.log], ["starting", []]);
+      await act(async () => { settingsArrive(); await settle(); });
+      assert.deepEqual([hook.dictation().phase, hook.mic.log], message ? ["idle", []] : ["recording", ["open"]]);
+      assert.equal(hook.dictation().problem, problem);
+      if (message) assert.ok(bodyText().includes(message));
+    }, (mic) => { mic.client.dictation = async () => { await read; return answer(); }; })();
   }
 });
 
-test("the Listening strip counts each second and names the stop for the gesture", withFakeSpeech(async () => {
-  const host = domWindow.document.createElement("div") as unknown as HTMLDivElement;
-  domWindow.document.body.append(host as never);
-  const root = createRoot(host);
-  const render = (held: boolean, interim = "") => act(async () => root.render(
-    <DictationStrip startedAt={Date.now()} held={held} interim={interim} />,
-  ));
+test("a press stopped while the settings are read never opens the microphone", async () => {
+  let settingsArrive = () => {};
+  const read = new Promise<void>((resolve) => { settingsArrive = resolve; });
+  await withDictation(async (hook) => {
+    await hook.act((d) => d.toggle());
+    await hook.act((d) => d.toggle());
+    await act(async () => { settingsArrive(); await settle(); });
+    assert.deepEqual([hook.dictation().phase, hook.mic.log], ["idle", []]);
+  }, (mic) => { mic.client.dictation = async () => { await read; return TEST_DICTATION_VIEW; }; })();
+});
+
+test("a key removed in another tab is noticed on coming back, before anything records", withDictation(async (hook) => {
+  hook.mic.view = NO_KEY;
+  await act(async () => {
+    domWindow.dispatchEvent(new domWindow.Event("focus"));
+    hook.dictation().toggle();
+    await settle();
+  });
+  assert.deepEqual([hook.dictation().problem, hook.dictation().phase, hook.mic.log], ["no-key", "idle", []]);
+}));
+
+test("a key that can't be confirmed again records nothing until the settings are read", withDictation(async (hook) => {
+  hook.mic.client.dictation = async () => { throw new TypeError("offline"); };
+  // During the failing read, then after it.
+  await act(async () => {
+    domWindow.dispatchEvent(new domWindow.Event("focus"));
+    hook.dictation().toggle();
+    await settle();
+  });
+  assert.ok(bodyText().includes("Nothing was recorded, because Wollipog couldn't be reached."));
+  await hook.act((d) => d.toggle());
+  assert.deepEqual([hook.dictation().phase, hook.mic.log], ["idle", []]);
+  hook.mic.client.dictation = async () => TEST_DICTATION_VIEW;
+  await hook.act((d) => d.toggle());
+  assert.deepEqual([hook.dictation().phase, hook.mic.log], ["recording", ["open"]]);
+}));
+
+test("an insecure page says so instead of recording", async () => {
+  Object.defineProperty(domWindow, "isSecureContext", { configurable: true, value: false });
   try {
-    const startedAt = Date.now();
-    await act(async () => root.render(<DictationStrip startedAt={startedAt} held={false} interim="" />));
-    const strip = host.querySelector(".dictation-strip");
-    assert.equal(strip?.getAttribute("role"), "status");
-    assert.equal(host.querySelector(".dictation-dot")?.getAttribute("aria-hidden"), "true");
-    assert.equal(host.querySelector(".dictation-label")?.textContent, "Listening…");
-    assert.equal(host.querySelector(".dictation-hint")?.textContent, "Tap the mic to stop");
-    const timer = () => host.querySelector(".dictation-timer");
-    assert.equal(timer()?.textContent, "00:00");
-    assert.equal(timer()?.getAttribute("aria-live"), "off", "a ticking clock is not announced");
-    await advance(999);
-    assert.equal(timer()?.textContent, "00:00");
-    await advance(1);
-    assert.equal(timer()?.textContent, "00:01");
-    await advance(1_000);
-    assert.equal(timer()?.textContent, "00:02");
-    await advance(60_000);
-    assert.equal(timer()?.textContent, "01:02");
-    assertNoDomNode(host.querySelector(".dictation-interim"), "no unsettled words, no slot for them");
-
-    await act(async () => root.render(<DictationStrip startedAt={startedAt} held interim="and the" />));
-    assert.equal(host.querySelector(".dictation-hint")?.textContent, "Release to stop");
-    const interim = host.querySelector(".dictation-interim");
-    assert.equal(interim?.textContent, "and the");
-    assert.equal(interim?.getAttribute("aria-live"), "off");
-
-    // A new start restarts the count.
-    await render(false);
-    assert.equal(timer()?.textContent, "00:00");
+    await withDictation(async (hook) => {
+      assert.equal(hook.dictation().problem, "insecure");
+      await act(async () => hook.button("Dictation Unavailable").click());
+      assert.ok(bodyText().includes("Browsers only record on a secure address."));
+    })();
   } finally {
-    await act(async () => root.unmount());
-    host.remove();
+    Reflect.deleteProperty(domWindow, "isSecureContext");
+  }
+});
+
+test("a browser that cannot record says so", withDictation(async (hook) => {
+  assert.equal(hook.dictation().problem, "unsupported");
+}, (mic) => { mic.remove(); }));
+
+test("a missing microphone turns the mic red, and Try Again records once there is one", withDictation(async (hook) => {
+  hook.mic.refusal = Object.assign(new Error("none"), { name: "NotFoundError" });
+  await hook.act((d) => d.toggle());
+  assert.equal(hook.dictation().problem, "missing");
+  assert.ok(bodyText().includes("No microphone was found."));
+  hook.mic.refusal = null;
+  await act(async () => hook.button("Dictation Unavailable").click());
+  await act(async () => { hook.button("Try Again").click(); await settle(); });
+  assert.deepEqual([hook.dictation().problem, hook.dictation().phase], [null, "recording"]);
+}));
+
+test("a blocked microphone is remembered; a busy one, or a prompt only closed, is not", withDictation(async (hook) => {
+  hook.mic.refusal = Object.assign(new Error("busy"), { name: "NotReadableError" });
+  await hook.act((d) => d.toggle());
+  assert.equal(hook.dictation().problem, null);
+  assert.ok(bodyText().includes("Another app may be using it."));
+  hook.mic.refusal = Object.assign(new Error("no"), { name: "NotAllowedError" });
+  const { permissions } = domWindow.navigator;
+  try {
+    for (const [state, problem] of [["prompt", null], ["denied", "blocked"]] as const) {
+      Object.defineProperty(domWindow.navigator, "permissions", {
+        configurable: true, value: { query: async () => ({ state, addEventListener() {} }) },
+      });
+      await hook.act((d) => d.toggle());
+      assert.equal(hook.dictation().problem, problem);
+    }
+  } finally {
+    Object.defineProperty(domWindow.navigator, "permissions", { configurable: true, value: permissions });
+  }
+}));
+
+test("silence adds nothing and says so", withDictation(async (hook) => {
+  await hook.act((d) => d.toggle());
+  await hook.act((d) => d.toggle());
+  await hook.advance(TAIL_MS);
+  assert.deepEqual([hook.texts, hook.mic.log], [[], ["open", "close"]]);
+  assert.ok(bodyText().includes("No speech was heard, so nothing was added."));
+}));
+
+test("a failed transcription keeps the recording, and Try Again delivers it", withDictation(async (hook) => {
+  const answer = hook.mic.client.dictationTranscribe;
+  hook.mic.client.dictationTranscribe = async () => { throw new TypeError("offline"); };
+  await hook.act((d) => d.toggle());
+  hook.mic.speak("do not lose me");
+  await hook.act((d) => d.toggle());
+  for (const wait of [TAIL_MS, 500, 1_500]) await hook.advance(wait);
+  assert.ok(bodyText().includes("Your dictation couldn't be transcribed."));
+  assert.ok(bodyText().includes("Wollipog couldn't be reached. Check your connection."));
+  hook.mic.client.dictationTranscribe = answer;
+  await act(async () => { hook.button("Try Again").click(); await settle(); });
+  assert.deepEqual(hook.texts, ["do not lose me"]);
+}));
+
+test("text whose draft is gone is offered to copy", withDictation(async (hook) => {
+  const copied: string[] = [];
+  Object.defineProperty(domWindow.navigator, "clipboard", {
+    configurable: true, value: { writeText: async (text: string) => { copied.push(text); } },
+  });
+  try {
+    await hook.act((d) => d.toggle());
+    hook.mic.speak("now homeless");
+    await act(async () => { dictationStore.retireTarget(`draft-${drafts}`); await settle(); });
+    await hook.advance(TAIL_MS);
+    assert.deepEqual(hook.texts, [], "never into the draft that replaced it");
+    assert.ok(bodyText().includes("Dictation Ready"));
+    assert.ok(bodyText().includes("now homeless"));
+    await act(async () => { hook.button("Copy").click(); await settle(); });
+    assert.deepEqual(copied, ["now homeless"]);
+    hook.button("Copied");
+  } finally {
+    Reflect.deleteProperty(domWindow.navigator, "clipboard");
   }
 }));

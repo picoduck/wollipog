@@ -1,6 +1,6 @@
 import React from "react";
 import { createRoot } from "react-dom/client";
-import type { SessionView } from "@wollipog/protocol";
+import { DEFAULT_DICTATION_SETTINGS, type DictationView, type SessionView } from "@wollipog/protocol";
 import { createApiClient } from "../api.js";
 import { ApiProvider } from "../api-context.js";
 import { InstanceScopeProvider } from "../instance-scope.js";
@@ -12,6 +12,11 @@ import { BehaviorPanel, SettingsView } from "../components/SettingsView.js";
 import "../styles.css";
 
 const PAGE = "/artifact-uploads-e2e.html";
+const NO_DICTATION_KEY: DictationView = {
+  settings: DEFAULT_DICTATION_SETTINGS,
+  keys: { personal: false, organization: false, inUse: null },
+  canManageOrganizationKey: true,
+};
 function current(): View {
   return new URLSearchParams(location.search).get("entry") === "settings"
     ? { name: "settings", section: "behavior" } : { name: "session", id: "synthetic-artifacts" };
@@ -41,6 +46,8 @@ const client = createApiClient({
     }
     // Behavior also shows Agent Questions (#5197); only Artifact Uploads plays an older server here.
     if (path === "/api/agent-question-settings") return Response.json({ preference: "structured" });
+    // Nor does Voice Dictation, whose own rows are in the settings fixture.
+    if (path === "/api/dictation") return Response.json(NO_DICTATION_KEY);
     if (path.includes("/artifacts")) return Response.json({ artifacts: [] });
     return Response.json({ error: "Not supported in synthetic fixture" }, { status: 404 });
   },

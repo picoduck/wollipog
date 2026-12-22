@@ -1,8 +1,14 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { appendTranscript, finalTranscripts, formatDictationElapsed, interimTranscripts } from "./dictation.js";
+import { appendDictation, appendTranscript, formatDictationElapsed } from "./dictation.js";
 
-test("appendTranscript: joins with a single space and trims recognizer padding", () => {
+test("appendDictation: text of several lines starts after a blank line", () => {
+  assert.equal(appendDictation("Two things. ", "So:\n\n1. One\n2. Two"), "Two things.\n\nSo:\n\n1. One\n2. Two");
+  assert.equal(appendDictation("", "One.\n\nTwo."), "One.\n\nTwo.");
+  assert.equal(appendDictation("Fix the bug", " in GitPanel.\n"), "Fix the bug in GitPanel.");
+});
+
+test("appendTranscript: joins with a single space and trims padding", () => {
   assert.equal(appendTranscript("", "  hello world "), "hello world");
   assert.equal(appendTranscript("fix the bug", " in GitPanel"), "fix the bug in GitPanel");
   assert.equal(appendTranscript("fix the bug   ", "in GitPanel"), "fix the bug in GitPanel");
@@ -11,29 +17,6 @@ test("appendTranscript: joins with a single space and trims recognizer padding",
 test("appendTranscript: empty/whitespace phrases are no-ops; whitespace-only drafts are replaced", () => {
   assert.equal(appendTranscript("draft", "   "), "draft");
   assert.equal(appendTranscript("   ", "hello"), "hello");
-});
-
-test("finalTranscripts: collects only final results from resultIndex onward", () => {
-  const results = [
-    { isFinal: true, 0: { transcript: "already handled" } },
-    { isFinal: true, 0: { transcript: " fix the " } },
-    { isFinal: false, 0: { transcript: "interim noise" } },
-    { isFinal: true, 0: { transcript: "sidebar " } },
-  ];
-  assert.equal(finalTranscripts(results, 1), "fix the sidebar");
-  assert.equal(finalTranscripts(results, 4), "");
-});
-
-test("interimTranscripts: collects only the unsettled results from resultIndex onward (#2193)", () => {
-  const results = [
-    { isFinal: true, 0: { transcript: "already handled" } },
-    { isFinal: true, 0: { transcript: "fix the" } },
-    { isFinal: false, 0: { transcript: " side " } },
-    { isFinal: false, 0: { transcript: "bar" } },
-  ];
-  assert.equal(interimTranscripts(results, 1), "side bar");
-  assert.equal(interimTranscripts(results, 0), "side bar");
-  assert.equal(interimTranscripts(results.slice(0, 2), 0), "");
 });
 
 test("formatDictationElapsed: mm:ss, rounding down to the whole second (#2193)", () => {

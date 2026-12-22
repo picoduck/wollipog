@@ -4,6 +4,7 @@ import { setHideAccountEmails, useAccountEmailPrivacy } from "../account-email-p
 import React, { createContext, useCallback, useContext, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { ArtifactUploadSettings } from "./ArtifactUploadSettings.js";
 import { AgentQuestionSettings } from "./AgentQuestionSettings.js";
+import { DictationSettings } from "./DictationSettings.js";
 import { Notice } from "./Notice.js";
 import { State } from "./State.js";
 import { useApi } from "../api-context.js";
@@ -677,7 +678,7 @@ export function NavigationRailPanel() {
 }
 
 /**
- * Settings › Behavior (#3023): seven groups, each naming once where its settings are kept (§11.3), so
+ * Settings › Behavior (#3023): eight groups, each naming once where its settings are kept (§11.3), so
  * no row repeats "Stored on this device." Keyboard is not a section of its own: its one row is here,
  * under Input, and `/settings/keyboard` lands on it (`focus`).
  *
@@ -766,6 +767,7 @@ export function BehaviorPanel({
       </SettingsGroup>
       {agentHarnessDefaults}
       {sessionNaming}
+      <DictationSettings focus={focus} />
       <ArtifactUploadSettings />
       <AgentQuestionSettings />
     </>
