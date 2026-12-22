@@ -54,8 +54,6 @@ export const QUESTION_CARD_COPY = {
   hideOptions: "Hide Options",
   showQuestion: "Show Question",
   hideQuestion: "Hide Question",
-  dictate: "Dictate",
-  stopDictating: "Stop Dictating",
   nothingChosen: "Nothing chosen yet",
   answerEntered: "Answer entered",
   typeAnswer: "Type your answer",

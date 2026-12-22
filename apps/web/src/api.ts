@@ -154,6 +154,12 @@ import type {
   UpdateProjectRequest,
   UpdateAutomationRequest,
   ControlPlaneInstanceInfo,
+  DictationCleanupResult,
+  DictationKeySource,
+  DictationModelsView,
+  DictationSettings,
+  DictationTranscription,
+  DictationView,
 } from "@wollipog/protocol";
 import {
   isPromptImageReference,
@@ -371,6 +377,29 @@ export function createApiClient(transport: ApiTransport) {
   },
   setServerName: (input: import("@wollipog/protocol").UpdateServerNameRequest) =>
     req<import("@wollipog/protocol").ServerNameView>("/api/server-name", { method: "PUT", body: JSON.stringify(input) }),
+
+  dictation: () => req<DictationView>("/api/dictation"),
+
+  /** Changes the settings named and leaves the rest as they are saved. */
+  updateDictation: (change: Partial<DictationSettings>) =>
+    req<DictationView>("/api/dictation", { method: "PATCH", body: JSON.stringify(change) }),
+
+  dictationModels: () => req<DictationModelsView>("/api/dictation/models"),
+
+  /** Saves an OpenRouter key. It is write-only: the answer says only which keys are saved. */
+  saveDictationKey: (owner: DictationKeySource, apiKey: string) =>
+    req<DictationView>(`/api/dictation/keys/${owner}`, { method: "PUT", body: JSON.stringify({ apiKey }) }),
+
+  deleteDictationKey: (owner: DictationKeySource) =>
+    req<DictationView>(`/api/dictation/keys/${owner}`, { method: "DELETE" }),
+
+  dictationTranscribe: (wav: Uint8Array<ArrayBuffer>, signal: AbortSignal) =>
+    req<DictationTranscription>("/api/dictation/transcriptions", {
+      method: "POST", headers: { "content-type": "audio/wav" }, body: wav, signal,
+    }),
+
+  dictationCleanUp: (transcript: string, signal: AbortSignal) =>
+    req<DictationCleanupResult>("/api/dictation/cleanups", { method: "POST", body: JSON.stringify({ transcript }), signal }),
 
   artifactUploadSettings: () => req<import("@wollipog/protocol").ArtifactUploadSettingsView>("/api/artifact-upload-settings"),
 

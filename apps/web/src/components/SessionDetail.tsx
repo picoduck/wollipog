@@ -176,9 +176,11 @@ import { PinnedSummaryDock } from "./PinnedSummaryDock.js";
 import type { PinnedSummaryState } from "./pinned-summary-state.js";
 import { deriveGitPresentation } from "../pinned-summary.js";
 import { visibleForgeFacts } from "../pinned-summary.js";
-import { useVoiceDictation } from "./useVoiceDictation.js";
+import { useDictationTargets, useVoiceDictation } from "./useVoiceDictation.js";
+import { DictationMic } from "./DictationMic.js";
 import { DictationStrip } from "./DictationStrip.js";
-import { appendTranscript } from "../dictation.js";
+import { appendDictation, appendTranscript } from "../dictation.js";
+import { dictationStore, type DictationInsert, type StoreDictation } from "../dictation-store.js";
 import { loadSeen, markSeen, saveSeen } from "../sessions-seen.js";
 import { subscriptionRecoveryRevision } from "../ui-subscriptions.js";
 import {
@@ -306,7 +308,7 @@ import {
 import { deriveSteeringReceipts, SteeringReceipts } from "./SteeringReceipts.js";
 import { SessionCommandReceipts, visibleSessionCommandReceipts, useCommandReceiptDismissals } from "./SessionCommandReceipts.js";
 import { ReceiptLine, RECEIPT_ROW_ATTRIBUTE, receiptRowId, receiptRowIds } from "./TranscriptReceipt.js";
-import { ArrowUpIcon, AtSignIcon, CheckIcon, ChevronDownIcon, EditIcon, FolderIcon, GuardrailsIcon, ImageIcon, ImageOffIcon, MicIcon, OrchestratorIcon, PlanIcon, PlusIcon, ProjectsIcon, RefreshIcon, StopTurnIcon, WarningIcon } from "./Icons.js";
+import { ArrowUpIcon, AtSignIcon, CheckIcon, ChevronDownIcon, EditIcon, FolderIcon, GuardrailsIcon, ImageIcon, ImageOffIcon, OrchestratorIcon, PlanIcon, PlusIcon, ProjectsIcon, RefreshIcon, StopTurnIcon, WarningIcon } from "./Icons.js";
 import {
   durableCommandAttachmentNote,
   buildComposerCommandRegistry,
@@ -444,6 +446,9 @@ type ComposerMutationEntry = {
   queuedEdit?: QueuedPromptEditRecovery;
   displaced?: ComposerMutationEntry;
 };
+/** The name dictated text knows a session's message by (dictation-store.ts). */
+const messageDraftKey = (instanceScope: string, sessionId: string) => `message:${instanceScope}:${sessionId}`;
+
 const composerMutationRegistry = new Map<string, ComposerMutationEntry>();
 const composerMutationRecoveries = new Map<string, { text: string; images: PromptImageInput[] }>();
 const MAX_COMPOSER_MUTATION_RECOVERIES = 20;
@@ -472,6 +477,9 @@ export function clearSessionDetailComposerRuntimeForInstance(instanceScope: stri
 function notifyComposerMutation(key: string): void {
   for (const listener of composerMutationListeners.get(key) ?? []) listener();
 }
+
+/** What a restored queued edit says when its Save never recorded how it ended: it may still be running. */
+const UNRECORDED_EDIT_OUTCOME = "The prior queued message edit outcome was not recorded. Check the current queue before retrying.";
 
 function queuedPromptEditMutationRecovery(
   mutation: ComposerMutationEntry | undefined,
@@ -2387,13 +2395,81 @@ function SessionDetailLoaded({
     pendingHydrationCaretRef.current = null;
     pendingComposerFocusRestoreRef.current = null;
   }, [mutationKey, replace, sessionId, setProgrammaticComposerText]);
-  // Tap-or-hold dictation (browser SpeechRecognition; hidden when unsupported, #2193).
-  const dictation = useVoiceDictation((phrase) => {
+  // Tap-or-hold dictation (#2193). The recording outlives this view, so its text names the draft it
+  // was started in: the message, or the queued edit that has taken the composer over.
+  const messageDraft = messageDraftKey(instanceScope, sessionId);
+  // A recovered edit is named by its Save attempt too: another tab may have dismissed it and left a
+  // recovery of a later edit of the same queued message.
+  const editDraftKey = (edit: { promptId: string; submissionId?: string }) =>
+    `${messageDraft}:edit:${edit.promptId}:${edit.submissionId ?? ""}`;
+  const editDraft = queuedEdit ? editDraftKey(queuedEdit) : null;
+  // A queued edit is opening: the message is about to be set aside, and takes no words until it is.
+  const queuedEditOpeningRef = useRef(false);
+  /**
+   * Whether the recovered queued edit on screen is still current, so dictated words may join it. This
+   * tab can show its own copy after another tab dismissed or replaced the edit, or while one saves it
+   * again: its stored copy then has no Save that failed. Words nobody typed must not write it back.
+   */
+  const recoveredEditCurrent = (edit: QueuedPromptEditState): boolean => {
+    const stored = queuedEditRecoveryScope ? loadDurableQueuedEditRecovery(queuedEditRecoveryScope) : undefined;
+    return stored?.error !== undefined && stored.error !== UNRECORDED_EDIT_OUTCOME &&
+      editDraftKey(stored.edit) === editDraftKey(edit);
+  };
+  const storeDictation: StoreDictation = async (text, claim) => {
+    // An unsaved queued edit goes with its view. One recovered after a failed Save is stored, but any
+    // tab may be saving, dismissing or showing it, so its words are offered too.
+    if (queuedEdit) return false;
+    // A message being sent is about to be deleted.
+    if (composerMutationRegistry.has(mutationKey)) return false;
+    const stored = await loadComposerDraft(sessionId, instanceScope);
+    // A recovered queued edit keeps a copy of the message it set aside, and puts that copy back.
+    // Until the account is known, there may be one.
+    const accountKey = queuedEditAccountKeyRef.current;
+    if (accountKey === null || loadRuntimeQueuedEditRecovery(mutationKey, accountKey) ||
+        loadDurableQueuedEditRecovery({ instanceScope, accountKey, sessionId })) return false;
+    if (composerMutationRegistry.has(mutationKey) || !claim()) return false;
+    return saveComposerDraft(sessionId, appendDictation(stored?.text ?? "", text), stored?.images ?? [], instanceScope);
+  };
+  const dictation = useVoiceDictation(editDraft ?? messageDraft, storeDictation);
+  useDictationTargets(editDraft === null ? [messageDraft] : [messageDraft, editDraft], (draft, text): DictationInsert => {
+    const edit = queuedEditRef.current;
+    if (draft === messageDraft && edit) {
+      // The message waits behind the edit, which puts it back from here, or from its stored copy once
+      // a Save has failed. A Save in flight has made that copy, and how it ends decides which.
+      if (composerMutationRegistry.has(mutationKey)) return "wait";
+      if (queuedEditRecovered || edit.submissionId) return "gone";
+      edit.displacedDraft.text = appendDictation(edit.displacedDraft.text, text);
+      void saveComposerDraft(sessionId, edit.displacedDraft.text, edit.displacedDraft.images, instanceScope);
+      return "inserted";
+    }
+    if (draft !== messageDraft && (!edit || editDraftKey(edit) !== draft)) return "gone";
+    // Not into a draft that is still loading, being set aside or sent, or being composed in an IME.
+    if (queuedEditOpeningRef.current || draftHydratedSessionRef.current !== sessionId ||
+        composerMutationRegistry.has(mutationKey) || composerComposingRef.current) {
+      return "wait";
+    }
+    if (edit && queuedEditRecovered && !recoveredEditCurrent(edit)) return "gone";
+    const input = inputRef.current;
+    const active = input?.ownerDocument.activeElement ?? null;
+    const { text: before } = draftState.current;
+    // Someone typing further up keeps their place; otherwise the caret follows the new words.
+    const caret = input && active === input && input.selectionEnd < before.length
+      ? { start: input.selectionStart, end: input.selectionEnd } : null;
     setHistIdx(-1);
-    revealOrdinaryComposerRef.current("always");
     markDraftDirty();
-    const next = appendTranscript(draftState.current.text, phrase);
-    setProgrammaticComposerText(next);
+    const next = appendDictation(before, text);
+    setProgrammaticComposerText(next, caret?.end ?? next.length);
+    if (input && caret) window.requestAnimationFrame(() => input.setSelectionRange(caret.start, caret.end));
+    // Ready to send, unless focus is elsewhere or would raise a phone's keyboard.
+    else if (!isTouchPhone && (active === input?.ownerDocument.body || active?.closest(".dictation-mic"))) {
+      window.requestAnimationFrame(focusComposerAtDraftEnd);
+    }
+    return "inserted";
+  }, { message: true });
+  // Whatever held the text back (a draft loading, a send, a composition) ends with a render.
+  useEffect(() => {
+    dictationStore.targetReady(messageDraft);
+    if (editDraft !== null) dictationStore.targetReady(editDraft);
   });
   // Side Chat's Insert into Draft, with Undo putting back the draft exactly as it was (#2862). Undo
   // writes only into the session the reply went into, while it is still the one on screen; anywhere
@@ -2533,7 +2609,7 @@ function SessionDetailLoaded({
       ? loadDurableQueuedEditRecovery(queuedEditRecoveryScope)
       : undefined;
     const durableQueuedEdit = storedQueuedEdit && !storedQueuedEdit.error
-      ? { ...storedQueuedEdit, error: "The prior queued message edit outcome was not recorded. Check the current queue before retrying." }
+      ? { ...storedQueuedEdit, error: UNRECORDED_EDIT_OUTCOME }
       : storedQueuedEdit;
     let queuedEditRecovery = pendingQueuedEdit ?? runtimeQueuedEdit ?? durableQueuedEdit;
     const commitOrdinaryDraftHydration = (draft: ComposerDraft | null) => {
@@ -2552,6 +2628,8 @@ function SessionDetailLoaded({
         draftHydratedSessionRef.current = sessionId;
         pendingHydrationCaretRef.current = null;
         pendingComposerFocusRestoreRef.current = null;
+        // Nothing to load renders nothing.
+        dictationStore.targetReady(messageDraftKey(instanceScope, sessionId));
       }
     };
     const reconcileOrdinaryDraftHydration = async (initialDraft: ComposerDraft | null) => {
@@ -2645,7 +2723,7 @@ function SessionDetailLoaded({
               return;
             }
             let latest = !current.error
-              ? { ...current, error: "The prior queued message edit outcome was not recorded. Check the current queue before retrying." }
+              ? { ...current, error: UNRECORDED_EDIT_OUTCOME }
               : current;
             if (latest.edit.displacedDraftStoredSeparately && ordinaryDraft !== undefined) {
               latest = recoveryWithDisplacedDraft(latest, ordinaryDraft);
@@ -5155,8 +5233,8 @@ function SessionDetailLoaded({
   }, [activeComposerMutation, instanceScope, sessionId]);
   const putComposerDraft = useCallback((draft: ComposerDraftContent) => {
     // A draft put in place of another (Edit as a New Turn, Discard Edit) ends the dictation that was
-    // writing the old one (#2193).
-    dictation.cancel();
+    // writing the old one (#2193), whose words are then offered rather than added to this one.
+    dictationStore.retireTarget(messageDraftKey(instanceScope, sessionId));
     draftDirty.current = true;
     composerDraftVersionRef.current += 1;
     draftState.current = draft;
@@ -5164,7 +5242,7 @@ function SessionDetailLoaded({
     if (draft.images.length) replace(draft.images);
     else clear();
     setHistIdx(-1);
-  }, [clear, dictation.cancel, replace, setProgrammaticComposerText]);
+  }, [clear, instanceScope, replace, sessionId, setProgrammaticComposerText]);
   const openResendAction = useCallback(async (item: Extract<TimelineItem, { kind: "user_message" }>) => {
     if (!canPromptRef.current) return;
     const held = draftState.current;
@@ -6271,7 +6349,7 @@ function SessionDetailLoaded({
   });
   const composerIdleCollapsed = composerCollapsible && !composerExpanded && !composerMultiline &&
     images.length === 0 && session.pendingApproval == null && queuedPromptControls.length === 0 &&
-    !historyQuarantine && !queuedEdit && composerErrorEntries.length === 0 && !retitleFeedback && !dictation.recording &&
+    !historyQuarantine && !queuedEdit && composerErrorEntries.length === 0 && !retitleFeedback && !dictation.busy &&
     !dragActive && !paletteOpen && !workspacePickerOpen;
   // Where focus goes when the notice slot or the queue tray removes the control that held it: the
   // composer when it can take a message, or a collapsed phone composer's own Edit Message control, so
@@ -6383,28 +6461,20 @@ function SessionDetailLoaded({
   useEffect(() => {
     if (!canPrompt && dictation.recording) stopDictation();
   }, [canPrompt, dictation.recording, stopDictation]);
-  // Dictation lives as long as the mic that shows it (#2193). Whatever removes the mic — Answer Mode
-  // replacing the bar, the Inbox collapsing the session to its preview — cancels dictation rather
-  // than leave it listening unseen, where a late phrase would rewrite a hidden draft or reopen the
-  // ordinary composer mid-answer. A new session's composer starts without it too.
-  const cancelDictation = dictation.cancel;
+  // The microphone is open only while the mic that shows it is there (#2193). Whatever removes the
+  // mic — Answer Mode replacing the bar, the Inbox collapsing the session to its preview — ends the
+  // recording, and its text still reaches the message. Leaving the session, or opening or leaving a
+  // queued edit, changes the draft the mic writes into, and the hook ends the recording for that.
   const micRef = useCallback((mic: HTMLButtonElement | null) => {
     if (!mic) return;
-    return () => cancelDictation();
-  }, [cancelDictation]);
-  useEffect(() => cancelDictation, [session.id, cancelDictation]);
-  // Opening a queued edit, or leaving one (Save, Cancel Edit, Dismiss Recovery), swaps the draft the
-  // words go into: dictation ends with the draft it was writing, so no unsettled phrase lands in the
-  // other one.
-  const queuedEditPromptId = queuedEdit?.promptId ?? null;
-  useEffect(() => cancelDictation, [queuedEditPromptId, cancelDictation]);
+    return () => stopDictation();
+  }, [stopDictation]);
   // A phone's side panel or terminal sheet hides the composer, mic included (#2843, #2866), and so does
-  // an expanded panel on desktop (#2845): each ends dictation, so no phrase lands in a draft nobody can
-  // see.
+  // an expanded panel on desktop (#2845): nothing listens without a control in view to stop it.
   const composerHidden = composerHiddenOnPhone || (mode === "expanded" && rightPanel.open && rightPanel.expanded);
   useEffect(() => {
-    if (composerHidden) cancelDictation();
-  }, [composerHidden, cancelDictation]);
+    if (composerHidden) stopDictation();
+  }, [composerHidden, stopDictation]);
   // Live context and cost sit in the composer bar's trailing cluster, or in Model Settings when the
   // bar has no room for them (#2166).
   const [composerBoxRef, composerColumnNarrow] = useNarrowerThanRem<HTMLDivElement>(COMPOSER_USAGE_MIN_COLUMN_REM);
@@ -6505,11 +6575,16 @@ function SessionDetailLoaded({
     editCopyRef.current = stored;
     setEditCopyState(stored);
   };
+  /** Sending while dictating (#2193) ends the recording and sends nothing: its words are added to the
+   * message, and the next Send sends them once the person has seen them. */
+  const finishDictationFirst = (): boolean => {
+    if (!dictation.busy) return false;
+    stopDictation();
+    return true;
+  };
   const send = async ({ asText = false }: ComposerSubmitOptions = {}) => {
+    if (finishDictationFirst()) return;
     if (composerMutationRegistry.has(mutationKey) || stopTurnPendingRef.current || retitleInFlightRef.current) return;
-    // Sending ends dictation first (#2193) and drops what the engine has not settled: a phrase
-    // landing while the request is in flight would join the sent text or be lost to restoration.
-    dictation.cancel();
     const text = composerText.text;
     const outgoing = text.trim();
     let invocation: ComposerCommandResolution = asText
@@ -6739,9 +6814,9 @@ function SessionDetailLoaded({
   };
 
   const steerDraft = async ({ asText = false }: ComposerSubmitOptions = {}) => {
+    if (finishDictationFirst()) return;
     // Direct steering posts to the same route as queued steering, so it follows that verdict (#1857).
     if (composerMutationRegistry.has(mutationKey) || stopTurnPendingRef.current || !canSend) return;
-    dictation.cancel();
     if (queueRefusal !== null) {
       setError(queueRefusal, "Message Not Sent");
       return;
@@ -6916,6 +6991,7 @@ function SessionDetailLoaded({
       text: draftState.current.text,
       images: draftState.current.images.map((image) => ({ ...image })),
     };
+    queuedEditOpeningRef.current = true;
     setQueuedEditBusy(true);
     setError(null);
     try {
@@ -6924,6 +7000,8 @@ function SessionDetailLoaded({
       await saveComposerDraft(sessionId, displacedDraft.text, displacedDraft.images, instanceScope);
       if (viewGenerationRef.current !== generation) return;
       const editState = { ...exact, displacedDraft };
+      // Words still on their way to an earlier edit of this message are not for this one.
+      dictationStore.retireTarget(editDraftKey(editState));
       queuedEditRef.current = editState;
       setQueuedEdit(editState);
       setQueuedEditRecovered(false);
@@ -6934,6 +7012,7 @@ function SessionDetailLoaded({
     } catch (cause) {
       if (viewGenerationRef.current === generation) setError((cause as Error).message);
     } finally {
+      queuedEditOpeningRef.current = false;
       if (viewGenerationRef.current === generation) setQueuedEditBusy(false);
     }
   };
@@ -7014,8 +7093,8 @@ function SessionDetailLoaded({
   };
 
   const saveQueuedPromptEdit = async () => {
+    if (finishDictationFirst()) return;
     if (!queuedEdit || queuedEditBusy || !queuedEditRetryable || composerMutationRegistry.has(mutationKey)) return;
-    dictation.cancel();
     // An edit opened before the person lost queue management is not sent (#1857).
     if (queueRefusal !== null) {
       setError(queueRefusal);
@@ -8282,6 +8361,7 @@ function SessionDetailLoaded({
                 onCompositionEnd={() => {
                   composerComposingRef.current = false;
                   snapshotComposerFocus("composition-end");
+                  dictationStore.targetReady(editDraft ?? messageDraft);
                 }}
                 onSelect={(e) => {
                   updateComposerSelection(
@@ -8341,10 +8421,13 @@ function SessionDetailLoaded({
                       : "Drop images to attach"}
                   </div>
                 )}
-                {/* While the mic listens, the left group says so (#2193); the trailing group, the mic
-                    and Send stay where they are. */}
-                {dictation.recording && dictation.startedAt !== null ? (
-                  <DictationStrip startedAt={dictation.startedAt} held={dictation.held} interim={dictation.interim} />
+                {/* During dictation the left group says what it is doing (#2193); the trailing group,
+                    the mic and Send stay where they are. */}
+                {dictation.busy ? (
+                  <DictationStrip dictation={dictation} onDiscard={() => {
+                    dictation.discard();
+                    if (!isTouchPhone) window.requestAnimationFrame(focusComposerAtDraftEnd);
+                  }} />
                 ) : (
                 <div className="cbar-left">
                   <ComposerPlusMenu
@@ -8408,7 +8491,7 @@ function SessionDetailLoaded({
                   {cancelTurnRefusal !== null && (
                     <span className="sr-only" id={`stop-turn-refusal-${session.id}`}>{cancelTurnRefusal}</span>
                   )}
-                  {dictation.supported && !canPrompt && (
+                  {!canPrompt && (
                     <span className="sr-only" id={composerUnavailableId}>{promptUnavailableReason}</span>
                   )}
                   {usagePlacement === "bar" && <>
@@ -8416,51 +8499,24 @@ function SessionDetailLoaded({
                     <ContextWindowMeter session={session} resolution={contextWindow} />
                     <SessionUsageControl session={session} models={agentCaps?.models} />
                   </>}
-                  {dictation.supported && (
-                    <ComposerButton
-                      ref={micRef}
-                      square
-                      // A composer that cannot send takes no dictation either (#2154).
-                      disabled={!canPrompt}
-                      aria-describedby={canPrompt ? undefined : composerUnavailableId}
-                      // A tap toggles and a hold is push-to-talk (#2193): the press starts or stops,
-                      // releasing a hold stops, and a press that never completes (the browser took
-                      // the touch, the mouse left) stops. Only a primary left-button press counts —
-                      // a right-click's context menu swallows the pointerup on some platforms.
-                      onPress={(e) => {
-                        if (!e.isPrimary || e.button !== 0) return;
-                        // The press keeps focus where it was, and the strip is about to replace the
-                        // left group: a control there that holds focus (the model chip after its menu
-                        // closed) would take it to the page body, where Escape no longer reaches
-                        // dictation. Focus moves to the mic, which stays: its Escape stops dictation,
-                        // and unlike the textarea it opens no phone keyboard (§16.2).
-                        const mic = e.currentTarget;
-                        const focused = mic.ownerDocument.activeElement;
-                        if (!dictation.recording && focused instanceof HTMLElement && focused.closest(".cbar-left")) {
-                          mic.focus({ preventScroll: true });
-                        }
-                        dictation.pressStart();
-                      }}
-                      onPointerUp={dictation.pressEnd}
-                      onPointerCancel={dictation.pressCancel}
-                      onPointerLeave={dictation.pressCancel}
-                      // Enter, Space and assistive technology click without a pointer (detail 0);
-                      // a pointer's own click has already been handled by its press.
-                      onClick={(e) => {
-                        if (e.detail === 0) dictation.toggle();
-                      }}
-                      onKeyDown={(e) => {
-                        if (e.key !== "Escape" || !dictation.recording) return;
-                        e.preventDefault();
-                        dictation.stop();
-                      }}
-                      title="Tap to dictate, or hold and release"
-                      aria-label={dictation.recording ? "Stop Dictating" : "Dictate"}
-                      aria-pressed={dictation.recording}
-                    >
-                      <MicIcon size={16} />
-                    </ComposerButton>
-                  )}
+                  <DictationMic
+                    ref={micRef}
+                    dictation={dictation}
+                    // A composer that cannot send takes no dictation either (#2154).
+                    disabled={!canPrompt}
+                    describedBy={canPrompt ? undefined : composerUnavailableId}
+                    // The press keeps focus where it was, and the strip is about to replace the left
+                    // group: a control there that holds focus (the model chip after its menu closed)
+                    // would take it to the page body, where Escape no longer reaches dictation. Focus
+                    // moves to the mic, which stays: its Escape stops dictation, and unlike the
+                    // textarea it opens no phone keyboard (§16.2).
+                    onBeforePress={(mic) => {
+                      const focused = mic.ownerDocument.activeElement;
+                      if (!dictation.recording && focused instanceof HTMLElement && focused.closest(".cbar-left")) {
+                        mic.focus({ preventScroll: true });
+                      }
+                    }}
+                  />
                   {/* One seat for the primary action: Send is the bar's only accent fill, Restart
                       takes its place on a stopped session, and Stop Turn is a neutral outlined
                       square during a turn, since red means "failed" (#2174). */}
@@ -8483,7 +8539,8 @@ function SessionDetailLoaded({
                       // Focus stays in the textarea, which also keeps a phone keyboard open after
                       // sending: the chat convention.
                       onClick={queuedEdit ? saveQueuedPromptEdit : () => void send()}
-                      disabled={!canSend || composerRequestBusy || (queuedEdit !== null && !queuedEditRetryable)}
+                      // While dictating, Send ends the recording, with or without a message yet.
+                      disabled={(!canSend && !dictation.recording) || composerRequestBusy || (queuedEdit !== null && !queuedEditRetryable)}
                       title={queuedEdit
                         ? !queuedEditRetryable && queuedEditRecoveryReason !== null
                           ? queuedEditRecoveryReason

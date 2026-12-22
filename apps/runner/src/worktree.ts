@@ -47,6 +47,7 @@ import {
   withGitExecutionContext,
 } from "./git-ops.js";
 import { canIgnoreRunnerDataDirDirectorySyncError } from "./runner-data-dir.js";
+import type { WorktreePool } from "./worktree-pool.js";
 
 const MIN_FREE_BYTES = 512 * 1024 * 1024;
 /** The most a per-turn diff read may buffer. A larger diff is summarized without being read. */
@@ -98,6 +99,10 @@ export interface WorktreeOptions {
   legacyWslWorktreePath?: string;
   /** Content-free progress for independently bounded worktree preparation phases. */
   onProgress?: (phase: SessionWorktreeProgressPhase) => void;
+  /** Optional runner-owned clean worktree pool for accelerating native checkouts. */
+  pool?: WorktreePool;
+  /** When false, caller schedules background pool warming only after its own activation commits. */
+  poolAutoWarm?: boolean;
 }
 
 export interface WorktreeHandle {
@@ -112,6 +117,8 @@ export interface WorktreeHandle {
   /** The ref a newly created worktree started from when it was not the primary checkout's HEAD:
    * the fetched remote default branch, because HEAD was strictly behind it (#4288). */
   baseRef?: string;
+  /** Resolved base commit OID when already established during worktree creation. */
+  baseCommit?: string;
   /** Safe explanation when the remote check failed and this worktree started at HEAD. */
   baseFallbackWarning?: string;
 }
@@ -135,8 +142,9 @@ export interface RequestedWorktreeOptions extends WorktreeOptions {
    * `createsBranchAt` is the commit a branch this very call proved absent is about to be made at. */
   reserveWorktree?: (path: string, branch: string, createsBranchAt?: string) => void;
   /** Awaited once Git has registered the worktree `reserveWorktree` announced, before it holds any
-   * file, so what the caller reserved is tied to what resulted before there is anything to lose. */
-  materializedWorktree?: (path: string) => Promise<void>;
+   * file, so what the caller reserved is tied to what resulted before there is anything to lose.
+   * When claiming a pre-warmed slot, `stampPath` is the slot's current path before atomic move. */
+  materializedWorktree?: (path: string, stampPath?: string) => Promise<void>;
   /** Whether the caller's own records prove the worktree registered at `path` on `branch` is its own,
    * and no one else holds it (#4209). Only then may a registration whose directory has gone be dropped
    * and the worktree made again: a slot's path alone says nothing about who made what is there. */
@@ -977,6 +985,11 @@ export async function createRequestedWorktree(
   options: RequestedWorktreeOptions = {},
 ): Promise<SessionWorktreeHandle> {
   const context = options.context ?? nativeContext;
+  if (context.kind === "native" && options.pool) {
+    // Reconcile any orphaned pool slots (e.g. a crash right before `git worktree move`) before
+    // inspecting `worktree list` so an abandoned pool slot never blocks a branch checkout.
+    await options.pool.reconcileOrphans();
+  }
   options.onProgress?.("validating");
   const baseRef = safeGitArgument(request.baseRef, "worktree base ref");
   const rawBranch = safeGitArgument(request.branch, "worktree branch");
@@ -1080,7 +1093,23 @@ export async function createRequestedWorktree(
   options.onProgress?.("materializing");
   options.reserveWorktree?.(path, branch, baseCommit);
   await removeExternalDirectory(context, repoPath, path, options);
-  await materializeWorktree(context, repoPath, path, ["-b", branch, path, baseCommit], options);
+  const claimed = context.kind === "native" && options.pool
+    ? await options.pool.claimForBranch({
+      repoPath,
+      targetCommit: baseCommit,
+      branch,
+      destPath: path,
+      createBranchOnly: true,
+      autoReplenish: options.poolAutoWarm !== false,
+      onBeforeMove: options.materializedWorktree
+        ? (slotPath) => options.materializedWorktree!(path, slotPath)
+        : undefined,
+    })
+    : null;
+  if (!claimed) {
+    await materializeWorktree(context, repoPath, path, ["-b", branch, path, baseCommit], options);
+    if (context.kind === "native" && options.poolAutoWarm !== false) options.pool?.scheduleWarm(repoPath, baseCommit);
+  }
   return { path, branch, baseRef, baseCommit, attached: false, created: true };
 }
 
@@ -1908,6 +1937,11 @@ export function sessionWorktreeBranch(
 
 export async function createWorktree(repoPath: string, sessionId: string, options: WorktreeOptions = {}): Promise<WorktreeHandle> {
   const context = options.context ?? nativeContext;
+  if (context.kind === "native" && options.pool) {
+    // Reconcile any orphaned pool slots (e.g. a crash right before `git worktree move`) before
+    // inspecting `worktree list` so an abandoned pool slot never blocks a branch checkout.
+    await options.pool.reconcileOrphans();
+  }
   const branch = context.kind === "wsl" && options.ownerHash
     ? `agent/${options.ownerHash.slice(0, 16)}/${sessionId}`
     : `agent/${sessionId}`;
@@ -1956,7 +1990,12 @@ export async function createWorktree(repoPath: string, sessionId: string, option
   }
   const branchRef = `refs/heads/${branch}`;
   const base = await staleHeadRemoteBase(repoPath, options);
-  const target = base?.kind === "remote" ? base.commit : "HEAD";
+  const target = base?.kind === "remote" ? base.commit : base?.kind === "head" ? base.commit : "HEAD";
+  const targetCommit = base?.kind === "remote" || base?.kind === "head"
+    ? base.commit
+    : context.kind === "native" && options.pool
+      ? (await command(context, repoPath, ["rev-parse", "--verify", "HEAD^{commit}"]).catch(() => "")).trim() || undefined
+      : undefined;
   // Check branch existence AFTER the remote check completes so a session branch restored while
   // waiting on a slow remote is never overwritten by `git worktree add -B` (#4209).
   const existingBranchRef = await command(context, repoPath, ["for-each-ref", "--format=%(refname)", branchRef]);
@@ -1967,12 +2006,28 @@ export async function createWorktree(repoPath: string, sessionId: string, option
     !await runWorktreeHistoryGit(context, ["merge-base", "--is-ancestor", branchRef, target], { cwd: repoPath })
       .then(() => true, () => false);
   if (holdsOwnCommits) {
-    await command(context, repoPath, ["worktree", "add", path, branch], 120_000);
+    await command(context, repoPath, ["-c", "checkout.workers=0", "worktree", "add", path, branch], 120_000);
     return { path, branch, created: true, branchPreexisted: true };
   }
-  await command(context, repoPath, ["worktree", "add", "-B", branch, path, target], 120_000);
+  const claimed = context.kind === "native" && options.pool && targetCommit
+    ? await options.pool.claimForBranch({
+      repoPath,
+      targetCommit,
+      branch,
+      destPath: path,
+      createBranchOnly: false,
+      autoReplenish: options.poolAutoWarm !== false,
+    })
+    : null;
+  if (!claimed) {
+    await command(context, repoPath, ["-c", "checkout.workers=0", "worktree", "add", "-B", branch, path, target], 120_000);
+    if (context.kind === "native" && targetCommit && options.poolAutoWarm !== false) {
+      options.pool?.scheduleWarm(repoPath, targetCommit);
+    }
+  }
   return {
     path, branch, created: true,
+    ...(claimed ? { baseCommit: claimed.commit } : targetCommit ? { baseCommit: targetCommit } : {}),
     ...(base?.kind === "remote" ? { baseRef: base.ref } : {}),
     ...(base?.kind === "fallback" ? { baseFallbackWarning: base.message } : {}),
   };
@@ -2012,7 +2067,12 @@ function safeBaseCheckGitError(error: unknown): string {
 async function staleHeadRemoteBase(
   repoPath: string,
   options: WorktreeOptions,
-): Promise<{ kind: "remote"; ref: string; commit: string } | { kind: "fallback"; message: string } | null> {
+): Promise<
+  | { kind: "remote"; ref: string; commit: string }
+  | { kind: "head"; commit: string }
+  | { kind: "fallback"; message: string }
+  | null
+> {
   const context = options.context ?? nativeContext;
   let step = "checking for the origin remote";
   try {
@@ -2033,12 +2093,12 @@ async function staleHeadRemoteBase(
     if (!/^[a-f0-9]{40,64}$/u.test(head) || !/^[a-f0-9]{40,64}$/u.test(tip)) {
       throw new Error("Git did not return a commit ID");
     }
-    if (head === tip) return null;
+    if (head === tip) return { kind: "head", commit: head };
     try {
       await runWorktreeHistoryGit(context, ["merge-base", "--is-ancestor", head, tip], { cwd: repoPath });
     } catch (error) {
       // Git uses exit 1 for a proven non-ancestor. Other failures leave the relation unknown.
-      if ((error as { code?: unknown }).code === 1) return null;
+      if ((error as { code?: unknown }).code === 1) return { kind: "head", commit: head };
       throw error;
     }
     return { kind: "remote", ref: remote.ref, commit: tip };

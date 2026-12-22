@@ -219,6 +219,10 @@ export {
   storeQuestionDrafts,
   storeQuestionStep,
   clearQuestionDrafts,
+  dictatedAnswerKey,
+  dictatedAnswersHeld,
+  storeDictatedAnswer,
+  subscribeDictatedAnswers,
 } from "./question-drafts.js";
 const pendingQuestionOperations = new Map<string, { token: symbol; expiresAt: number }>();
 const QUESTION_OPERATION_LEASE_MS = 60_000;

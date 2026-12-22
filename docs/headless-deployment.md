@@ -250,6 +250,8 @@ runner events, which the runner's log restores; see
 [control-plane database durability](./control-plane-database-durability.md). Configuration and credential files (`control-plane.env`,
 `runner.config.json`, `runner.token`, the `.local-device-token`) are small; back them up with the
 same care as the database, because they are what a restored host needs to rejoin without re-pairing.
+OpenRouter keys for [voice dictation](./voice-dictation.md) are in `<database file>.dictation-keys/`;
+back that folder up as a secret, or enter the keys again after a restore.
 
 Recovery commands from an SSH session:
 
