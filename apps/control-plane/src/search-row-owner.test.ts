@@ -7,6 +7,7 @@ import type { RunnerMetadata } from "@wollipog/protocol";
 import { readArchiveSessionPage } from "./archive-session-page.js";
 import { ControlPlaneDb, type NewSessionInput } from "./db.js";
 import type { HumanPrincipal } from "./identity.js";
+import { startSearchRowOwnerBackfill } from "./search-row-owner-backfill.js";
 
 const owner: HumanPrincipal = {
   kind: "human", actorId: "usr_local_owner", userId: "usr_local_owner", userName: "Local owner",
@@ -57,10 +58,13 @@ test("archive transcript search resolves sessions through search row owners, inc
   const page = readArchiveSessionPage(db, owner, { q: "quokka", scope: "all" });
   assert.ok(!("error" in page));
   assert.deepEqual(Object.keys(page.snippets).sort(), ["alpha", "beta", "delta"]);
-  assert.match(page.snippets.delta!, /⟪quokka⟫/);
+  // Each snippet is its own session's text, never another matching session's.
+  assert.equal(page.snippets.alpha, "the ⟪quokka⟫ sleeps");
+  assert.equal(page.snippets.beta, "a ⟪quokka⟫ wakes");
+  assert.equal(page.snippets.delta, "a ⟪quokka⟫ in a fallback row");
 });
 
-test("owners are rebuilt when another build indexed events without them", (t) => {
+test("rows another build indexed without owners stay searchable while a backfill records them", (t) => {
   const directory = mkdtempSync(join(tmpdir(), "wollipog-search-owner-"));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   const path = join(directory, "control-plane.db");
@@ -78,26 +82,115 @@ test("owners are rebuilt when another build indexed events without them", (t) =>
   const eventId = Number(event.lastInsertRowid);
   raw.prepare("INSERT INTO session_events_fts(rowid, text, session_id, seq) VALUES (?, 'another wombat', 'older', 1)").run(eventId);
   raw.prepare("UPDATE fts_state SET last_rowid=?, keyed_through=? WHERE id=1").run(eventId, eventId);
-  assert.deepEqual(transcriptMatches(db, "wombat"), ["kept"], "the unowned row is invisible until reconciled");
   db.close();
 
   db = open(path);
   try {
-    assert.deepEqual(transcriptMatches(db, "wombat"), ["kept", "older"]);
-    const state = db.raw().prepare("SELECT last_rowid, owned_through FROM fts_state").get() as { last_rowid: number; owned_through: number };
-    assert.equal(state.owned_through, state.last_rowid);
+    assert.equal(db.searchRowOwnersPending(), true, "opening records the work without doing it");
+    const search = () => {
+      const page = readArchiveSessionPage(db, owner, { q: "wombat", scope: "transcripts" });
+      assert.ok(!("error" in page));
+      return page.snippets;
+    };
+    const expected = { kept: "a ⟪wombat⟫ appears", older: "another ⟪wombat⟫" };
+    assert.deepEqual(search(), expected, "searches read the rows until every owner is recorded");
+    assert.equal(db.backfillSearchRowOwners(1).pending, true);
+    assert.deepEqual(search(), expected);
+    // Progress is durable, and a row indexed meanwhile records its own owner.
+    db.close();
+    db = open(path);
+    db.createSession(newSession("later", "Session later"));
+    db.appendEvent("later", { kind: "agent_message", text: "a later wombat" }, 4_000);
+    db.setSessionArchived("later", true, 5_000);
+    assert.equal(db.backfillSearchRowOwners(1_000).pending, false);
+    assert.equal(db.searchRowOwnersPending(), false);
+    assert.deepEqual(search(), { ...expected, later: "a later ⟪wombat⟫" });
+    assert.deepEqual(db.transcriptMatchSessionIds('"wombat"').sort(), ["kept", "later", "older"]);
+    db.close();
+    db = open(path);
+    assert.equal(db.searchRowOwnersPending(), false, "a finished backfill does not restart");
   } finally {
     db.close();
   }
 });
 
-test("deleting a search row deletes its owner", () => {
+test("deleting a session deletes its owners and its search identity, keyed or by scan", () => {
+  for (const scan of [false, true]) {
+    const db = open(":memory:");
+    for (const id of ["gone", "kept"]) {
+      db.createSession(newSession(id, `Session ${id}`));
+      db.appendEvent(id, { kind: "agent_message", text: "an ibex" }, 2_000);
+    }
+    const owned = () => db.raw().prepare(`SELECT session_id FROM session_search_sessions
+      JOIN session_events_fts_owner USING (ord) ORDER BY session_id`).all().map((row) => row.session_id);
+    assert.deepEqual(owned(), ["gone", "kept"]);
+    if (scan) {
+      // An unfinished mapping of older rows deletes by scanning the index instead of by key.
+      db.raw().prepare("INSERT OR REPLACE INTO control_plane_metadata (key, value) VALUES ('session_events_fts_legacy_scan', ?)")
+        .run(JSON.stringify({ cursor: 0, end: 1_000 }));
+    }
+    assert.equal(db.legacySearchRowsPending(), scan);
+    db.deleteSession("gone");
+    assert.deepEqual(owned(), ["kept"]);
+    const count = (table: string) => (db.raw().prepare(`SELECT COUNT(*) AS n FROM ${table}`).get() as { n: number }).n;
+    assert.equal(count("session_events_fts_owner"), 1);
+    assert.equal(count("session_search_sessions"), 1);
+    assert.deepEqual(db.transcriptMatchSessionIds('"ibex"'), ["kept"]);
+    db.close();
+  }
+});
+
+test("owner lookups return what reading each matching search row returned", () => {
   const db = open(":memory:");
-  db.createSession(newSession("gone", "Session gone"));
-  db.appendEvent("gone", { kind: "agent_message", text: "an ibex" }, 2_000);
-  const owners = () => (db.raw().prepare("SELECT COUNT(*) AS n FROM session_events_fts_owner").get() as { n: number }).n;
-  assert.equal(owners(), 1);
-  db.deleteSession("gone");
-  assert.equal(owners(), 0);
-  assert.deepEqual(db.transcriptMatchSessionIds('"ibex"'), []);
+  const words = ["okapi", "tapir", "heron", "vole", "newt"];
+  let state = 7;
+  const random = (n: number) => { state = (state * 1_103_515_245 + 12_345) % 2_147_483_648; return state % n; };
+  const ids = Array.from({ length: 30 }, (_, i) => `s${String(i).padStart(2, "0")}`);
+  for (const id of ids) db.createSession(newSession(id, id));
+  for (let i = 0; i < 600; i++) {
+    const text = Array.from({ length: 1 + random(12) }, () => words[random(words.length)]).join(" ");
+    db.appendEvent(ids[random(ids.length)]!, { kind: "agent_message", text }, 2_000 + i);
+  }
+  for (const id of ["s03", "s17"]) db.deleteSession(id);
+  // The statements this index replaced, kept here as the reference.
+  const members = db.raw().prepare("SELECT DISTINCT session_id FROM session_events_fts WHERE session_events_fts MATCH ?");
+  const ranked = db.raw().prepare(`SELECT session_id, seq, snippet(session_events_fts, 0, '⟪', '⟫', '…', 10) AS snippet
+    FROM session_events_fts WHERE session_events_fts MATCH ? AND session_id IN (SELECT value FROM json_each(?))
+    ORDER BY rank, rowid LIMIT ?`);
+  const asked = ids.filter((_, i) => i % 3 !== 0);
+  for (const q of [...words, "okapi tapir", "heron vole newt", "absent"]) {
+    const match = q.split(" ").map((word) => `"${word}"`).join(" ");
+    assert.deepEqual(db.transcriptMatchSessionIds(match).sort(), members.all(match).map((row) => row.session_id).sort(), q);
+    const seen = new Set<unknown>();
+    const expected = ranked.all(match, JSON.stringify(asked), asked.length * 10)
+      .filter((row) => !seen.has(row.session_id) && seen.add(row.session_id))
+      .map((row) => ({ sessionId: row.session_id, seq: row.seq, snippet: row.snippet }));
+    assert.deepEqual(db.searchEvents(q, asked.length, asked), expected, q);
+  }
+  db.close();
+});
+
+test("the background backfill runs to completion, retries a failure and stops on request", (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const logged: string[] = [];
+  const log = { info: () => logged.push("info"), warn: () => logged.push("warn") };
+  let steps = 0;
+  const db = {
+    searchRowOwnersPending: () => steps < 4,
+    backfillSearchRowOwners: () => {
+      steps += 1;
+      if (steps === 2) throw new Error("busy");
+      return { pending: steps < 4 };
+    },
+  };
+  startSearchRowOwnerBackfill(db, log);
+  assert.equal(steps, 0, "nothing runs during startup");
+  for (let i = 0; i < 10; i++) t.mock.timers.tick(60_000);
+  assert.equal(steps, 4);
+  assert.deepEqual(logged, ["warn", "info"]);
+
+  steps = 0;
+  startSearchRowOwnerBackfill(db, log)();
+  t.mock.timers.tick(600_000);
+  assert.equal(steps, 0);
 });

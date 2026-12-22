@@ -5,13 +5,12 @@ import { performance } from "node:perf_hooks";
 import { SessionStore } from "../src/session-store.js";
 
 // A whole-store metadata scan (`listSessions`) runs on registration, maintenance, discovery, PR
-// reconciliation and many launch paths. Past the metadata cache cap every scan used to re-read and
-// re-parse every meta.json. A live 5,772-session store spent ~500 ms of main-thread time and 165 MB
-// of reads per scan, several times every 30 seconds. A warm scan must stay a stat-only pass.
+// reconciliation and many launch paths (#5371). When the metadata cache cannot hold the store, every
+// scan re-reads and re-parses every meta.json on the main thread. A warm scan must stay stat-only.
 //
-// Usage: node --import tsx apps/runner/scripts/session-list-scan-benchmark.ts [--store <sessions-dir>]
-// Without --store it builds a synthetic store shaped like that live one: SESSIONS sessions whose
-// metadata carries the slash-command and capability catalogs that dominate real meta.json bytes.
+// Usage: node --import tsx apps/runner/scripts/session-list-scan-benchmark.ts [--store <copy of a sessions dir>]
+// Without --store it builds a synthetic store whose metadata carries the slash-command and
+// capability catalogs that dominate real meta.json bytes.
 const SESSIONS = 5_000;
 const WARM_SCANS = 10;
 const MAX_WARM_SCAN_MS = 120;
@@ -40,7 +39,7 @@ function buildSyntheticStore(): string {
       agentSessionId: `agent-${i}`, status: i % 50 === 0 ? "idle" : "stopped", title: `Session ${i}`, config: {},
       tokensIn: i, tokensOut: i, costUsd: 0, preview: null, pendingApproval: null, seq: i, createdAt: i, updatedAt: i,
       ...syntheticCatalog(i),
-    }));
+    }, null, 2));
   }
   return root;
 }

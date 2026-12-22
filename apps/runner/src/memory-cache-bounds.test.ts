@@ -222,7 +222,17 @@ test("SessionStore keeps a whole-store scan warm within the byte budget and shar
   assert.equal(Object.isFrozen(commands(first[0]!)), true);
   assert.equal(Object.isFrozen(commands(first[0]!)[0]), true);
   const catalogBytes = JSON.stringify(catalog).length;
-  assert.ok(store.cacheStats().metaBytes < 40 * catalogBytes / 4, "shared catalog bytes are charged once");
+  const scannedBytes = store.cacheStats().metaBytes;
+  assert.ok(scannedBytes < 40 * catalogBytes / 4, "shared catalog bytes are charged once");
+  // Updating a session keeps its shared catalog, and dropping sessions releases exactly their bytes.
+  store.patchMeta("s_0", { title: "Renamed" });
+  assert.equal(commands(store.readMeta("s_0")!), commands(first[1]!));
+  assert.ok(store.cacheStats().metaBytes < scannedBytes + 1_024, "an update does not charge the catalog again");
+  for (let i = 0; i < 39; i++) store.evictColdSession(`s_${i}`);
+  assert.equal(store.cacheStats().meta, 1);
+  assert.ok(store.cacheStats().metaBytes > catalogBytes, "the last holder still pays for the shared catalog");
+  store.evictColdSession("s_39");
+  assert.equal(store.cacheStats().metaBytes, 0, "a catalog nobody holds is released");
 
   // A budget smaller than the store evicts down to the byte bound instead of growing.
   const bounded = new SessionStore(root, undefined, undefined, false, { metaBytes: catalogBytes * 2 });

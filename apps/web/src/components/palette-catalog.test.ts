@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { SessionView } from "@wollipog/protocol";
+import { storeDeviceToken } from "../device-token.js";
 import { cachedPaletteCatalog, PALETTE_CATALOG_MAX_AGE_MS, refreshPaletteCatalog } from "./palette-catalog.js";
 
 const session = (id: string) => ({ id, title: id }) as unknown as SessionView;
@@ -50,4 +51,27 @@ test("each API client keeps its own catalog", async () => {
   const two = client([async () => ({ sessions: [session("two")] })]);
   await refreshPaletteCatalog(one);
   assert.equal(cachedPaletteCatalog(two), null);
+});
+
+test("pairing with another credential never shows the previous person's catalog", async () => {
+  storeDeviceToken("first-person-token-0001");
+  let finishLate!: (value: { sessions: SessionView[] }) => void;
+  const api = client([
+    async () => ({ sessions: [session("first")] }),
+    () => new Promise((resolve) => { finishLate = resolve; }),
+    async () => ({ sessions: [session("second")] }),
+  ]);
+  await refreshPaletteCatalog(api);
+  assert.deepEqual([...cachedPaletteCatalog(api)!.keys()], ["first"]);
+  const late = refreshPaletteCatalog(api, Date.now() + PALETTE_CATALOG_MAX_AGE_MS)!;
+
+  storeDeviceToken("second-person-token-002");
+  assert.equal(cachedPaletteCatalog(api), null);
+  const fresh = refreshPaletteCatalog(api);
+  assert.ok(fresh, "a fresh catalog of the previous credential is not reused");
+  assert.notEqual(fresh, late, "nor is its read in flight");
+  await fresh;
+  finishLate({ sessions: [session("first-late")] });
+  await late;
+  assert.deepEqual([...cachedPaletteCatalog(api)!.keys()], ["second"]);
 });

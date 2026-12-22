@@ -222,6 +222,7 @@ import { registerDecisionModelRoutes } from "./decision-model-route.js";
 import { DecisionModelSettings } from "./decision-model-settings.js";
 import { DecisionRuntime, hubDecisionTransport, sanitizeRunDecisionResult } from "./decision-runtime.js";
 import { ArchivedHistoryRetention } from "./archived-history-retention.js";
+import { startSearchRowOwnerBackfill } from "./search-row-owner-backfill.js";
 import { registerSessionArchiveRoute } from "./session-archive-route.js";
 import { MutationAuditArchiveRetention } from "./mutation-audit-archive-retention.js";
 import { IncrementalVacuum, INCREMENTAL_VACUUM_ENV, parseIncrementalVacuum } from "./incremental-vacuum.js";
@@ -6203,6 +6204,7 @@ artifactMaintenanceTimer.unref();
 archivedHistoryRetention.start();
 mutationAuditArchiveRetention.start();
 incrementalVacuum.start();
+const stopSearchRowOwnerBackfill = startSearchRowOwnerBackfill(db, app.log);
 // Half-open-socket liveness sweep. A runner whose socket silently died (sleep / Wi-Fi drop / NAT
 // rebind) stays readyState=OPEN with no FIN/RST, so onGone never fires: the runner reads 'online'
 // and its sessions 'running' forever, and prompts written to the dead socket are lost. The app-level
@@ -6266,6 +6268,7 @@ app.addHook("onClose", async () => {
   archivedHistoryRetention.stop();
   mutationAuditArchiveRetention.stop();
   incrementalVacuum.stop();
+  stopSearchRowOwnerBackfill();
   clearInterval(runnerLivenessTimer);
   try {
     await outboundEvents.close();

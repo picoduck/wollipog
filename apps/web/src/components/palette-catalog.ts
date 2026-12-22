@@ -1,11 +1,11 @@
 import type { SessionView } from "@wollipog/protocol";
 import type { ApiClient } from "../api.js";
+import { deviceToken } from "../device-token.js";
 
 /**
- * The command palette's whole-session catalog, archived sessions included, is one large read: on a
- * 5,837-session instance it is a 14 MB response that takes the control plane ~900 ms to build, and
- * any database write invalidates the server's copy. Opening the palette used to repeat it every
- * time. The catalog is now kept per API client and refreshed in the background at most once per
+ * The command palette's whole-session catalog, archived sessions included, is one large read, and
+ * any database write invalidates the server's prepared copy. Opening the palette used to repeat it
+ * every time. The catalog is kept per API client and credential and refreshed at most once per
  * PALETTE_CATALOG_MAX_AGE_MS, so archived entries may lag by up to that long. Live sessions do not
  * lag: the palette overlays the store's sessions on the catalog.
  */
@@ -15,6 +15,9 @@ type CatalogClient = Pick<ApiClient, "listAllSessions">;
 export type PaletteCatalog = ReadonlyMap<string, SessionView>;
 
 interface CatalogEntry {
+  /** The credential the catalog was read with. Pairing again swaps it without a new client, and the
+   * next person must never see what the previous one could. */
+  credential: string | null;
   catalog: PaletteCatalog | null;
   fetchedAt: number;
   inflight: Promise<PaletteCatalog> | null;
@@ -22,9 +25,14 @@ interface CatalogEntry {
 
 const catalogs = new WeakMap<CatalogClient, CatalogEntry>();
 
-/** The last catalog this client read, however old, or null before the first read completes. */
+function currentEntry(client: CatalogClient): CatalogEntry | undefined {
+  const entry = catalogs.get(client);
+  return entry?.credential === deviceToken() ? entry : undefined;
+}
+
+/** The last catalog this client read with the current credential, however old, or null. */
 export function cachedPaletteCatalog(client: CatalogClient): PaletteCatalog | null {
-  return catalogs.get(client)?.catalog ?? null;
+  return currentEntry(client)?.catalog ?? null;
 }
 
 /**
@@ -33,7 +41,9 @@ export function cachedPaletteCatalog(client: CatalogClient): PaletteCatalog | nu
  * next open retry.
  */
 export function refreshPaletteCatalog(client: CatalogClient, now = Date.now()): Promise<PaletteCatalog> | null {
-  const entry = catalogs.get(client) ?? { catalog: null, fetchedAt: 0, inflight: null };
+  // A read still in flight for a replaced credential settles into its own detached entry.
+  const entry = currentEntry(client) ??
+    { credential: deviceToken(), catalog: null, fetchedAt: 0, inflight: null };
   catalogs.set(client, entry);
   if (entry.inflight) return entry.inflight;
   if (entry.catalog && now - entry.fetchedAt < PALETTE_CATALOG_MAX_AGE_MS) return null;

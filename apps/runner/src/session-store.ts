@@ -898,17 +898,16 @@ const HISTORY_LAYOUT_FULL_REVALIDATE_MS = 30_000;
  * Active/locked sessions and sessions with pending or in-flight flushes remain pinned and are
  * never evicted; cold stopped/archived entries evict LRU once a cache exceeds its cap.
  *
- * The metadata cache is bounded by bytes, not entries. Whole-store scans (`listSessions`) run on
- * registration, maintenance, discovery and many launch paths; when the cache could hold only a
- * fraction of the store, every scan re-read and re-parsed every meta.json. A 5,772-session store
- * spent ~590 ms of main-thread time, 165 MB of reads and ~200 MB of garbage per scan, several times
- * every 30 seconds. Sharing the catalog fields below lets that whole store fit in ~70 MB. */
+ * Bytes, not the entry count, bound the metadata cache in practice. Whole-store scans
+ * (`listSessions`) run on registration, maintenance, discovery and many launch paths, and a cache
+ * that holds only part of the store makes every such scan re-read and re-parse every meta.json
+ * (#5371). Sharing the catalog fields below lets a store of several thousand sessions fit. */
 export const SESSION_META_CACHE_MAX_ENTRIES = 65_536;
-/** Approximate serialized bytes of cached metadata, excluding catalog values shared with another entry. */
+/** Approximate serialized bytes of cached metadata. A shared catalog value counts once. */
 export const SESSION_META_CACHE_MAX_BYTES = 128 * 1024 * 1024;
-/** Large catalog fields that are usually identical across sessions of the same harness. They were
- * ~62% of meta.json bytes on a live store. Parsed copies are shared by content and frozen: cached
- * metadata is already handed to every caller by reference and must never be mutated in place. */
+/** Large catalog fields that are usually identical across sessions of the same harness, and most of
+ * a typical meta.json. Values parsed from disk are shared by content and frozen: cached metadata is
+ * already handed to every caller by reference and must never be mutated in place. */
 const SHARED_META_FIELDS = [
   "sessionSlashCommands",
   "claudeSlashCatalogInputs",
@@ -916,7 +915,22 @@ const SHARED_META_FIELDS = [
   "sessionUnsupportedSlashCommands",
   "sessionSlashCommandProvenance",
 ] as const;
-const SHARED_META_VALUES_MAX_ENTRIES = 4_096;
+
+/** One catalog value shared by `refs` cached entries; released with the last of them. */
+interface SharedMetaValue {
+  key: string;
+  value: object;
+  bytes: number;
+  refs: number;
+}
+
+interface CachedMeta {
+  meta: SessionMeta;
+  key: string;
+  /** Serialized bytes that only this entry holds. */
+  ownBytes: number;
+  shared: SharedMetaValue[];
+}
 
 function deepFreeze<T>(value: T): T {
   if (value === null || typeof value !== "object" || Object.isFrozen(value)) return value;
@@ -985,11 +999,13 @@ export class SessionStore {
    * renamed TWICE per streamed delta (appendEvent seq bump + preview accrual) — hundreds of
    * temp-file+rename pairs per second per streaming session, on NTFS. Noisy keys now batch.
    */
-  private readonly cache = new Map<string, { meta: SessionMeta; key: string; bytes: number }>();
-  /** Sum of `bytes` over `cache`; evicted against `cacheLimits.metaBytes`. */
+  private readonly cache = new Map<string, CachedMeta>();
+  /** Own bytes of every entry in `cache` plus each shared value once; bounded by `cacheLimits.metaBytes`. */
   private metaCacheBytes = 0;
-  /** Content hash -> frozen parsed value for SHARED_META_FIELDS, so equal catalogs share one copy. */
-  private readonly sharedMetaValues = new Map<string, unknown>();
+  /** Values of SHARED_META_FIELDS that cached entries hold, by content hash. */
+  private readonly sharedMetaValues = new Map<string, SharedMetaValue>();
+  /** The same records by identity, so metadata derived from a cached entry keeps its sharing. */
+  private readonly sharedMetaByIdentity = new WeakMap<object, SharedMetaValue>();
   /** Unflushed noisy-key and preference deltas + the log epoch they were recorded under (stale-epoch
    * log deltas are dropped at overlay/flush time — see SessionMeta.logEpoch — while `durableDelta`
    * preferences survive resets). `batch` identifies one run of merged deltas: it survives later
@@ -1273,10 +1289,13 @@ export class SessionStore {
     this.evictLru(map, maxEntries, isPinned, isSoftPreferred);
   }
 
-  private setMetaCache(id: string, entry: { meta: SessionMeta; key: string; bytes: number }): void {
+  private setMetaCache(id: string, meta: SessionMeta, key: string, serializedBytes: number, parsed = false): void {
+    // Take the new entry's shared values before releasing the old one's, so an update keeps them.
+    const shared = this.acquireSharedMeta(meta, parsed);
+    const ownBytes = Math.max(0, serializedBytes - shared.reduce((sum, value) => sum + value.bytes, 0));
     this.deleteMetaCache(id);
-    this.cache.set(id, entry);
-    this.metaCacheBytes += entry.bytes;
+    this.cache.set(id, { meta, key, ownBytes, shared });
+    this.metaCacheBytes += ownBytes;
     this.evictMetaCache();
   }
 
@@ -1284,7 +1303,12 @@ export class SessionStore {
     const entry = this.cache.get(id);
     if (!entry) return false;
     this.cache.delete(id);
-    this.metaCacheBytes -= entry.bytes;
+    this.metaCacheBytes -= entry.ownBytes;
+    for (const value of entry.shared) {
+      if (--value.refs > 0) continue;
+      this.metaCacheBytes -= value.bytes;
+      if (this.sharedMetaValues.get(value.key) === value) this.sharedMetaValues.delete(value.key);
+    }
     return true;
   }
 
@@ -1308,30 +1332,37 @@ export class SessionStore {
     });
   }
 
-  /** Replace SHARED_META_FIELDS of freshly parsed metadata with a shared frozen copy of equal
-   * content. Returns the file bytes the entry owns; a shared hit is not charged. meta.json is
-   * written with a two-space indent, so a top-level value's span in the file is its own two-space
-   * serialization plus two more spaces on each of its lines. */
-  private shareMetaFields(meta: SessionMeta, fileBytes: number): number {
-    let ownedBytes = fileBytes;
+  /** Reference the shared copy of each SHARED_META_FIELDS value. Only freshly `parsed` metadata,
+   * which nobody else holds yet, is replaced and frozen; written metadata belongs to its caller, so
+   * it shares only the values it already carries from a cached entry. */
+  private acquireSharedMeta(meta: SessionMeta, parsed: boolean): SharedMetaValue[] {
+    const acquired: SharedMetaValue[] = [];
     const record = meta as unknown as Record<string, unknown>;
     for (const field of SHARED_META_FIELDS) {
       const value = record[field];
       if (value === null || typeof value !== "object") continue;
-      const serialized = JSON.stringify(value, null, 2);
-      const key = `${field}:${createHash("sha256").update(serialized).digest("base64")}`;
-      const shared = this.sharedMetaValues.get(key);
-      if (shared === undefined) {
-        if (this.sharedMetaValues.size >= SHARED_META_VALUES_MAX_ENTRIES) this.sharedMetaValues.clear();
-        this.sharedMetaValues.set(key, deepFreeze(value));
-        continue;
+      let shared = this.sharedMetaByIdentity.get(value);
+      if (!shared) {
+        if (!parsed) continue;
+        // meta.json is written with a two-space indent, so a top-level value's span in the file is
+        // its own two-space serialization plus two more spaces on every line after the first.
+        const serialized = JSON.stringify(value, null, 2);
+        const key = createHash("sha256").update(serialized).digest("base64");
+        shared = this.sharedMetaValues.get(key);
+        if (!shared) {
+          const bytes = serialized.length + 2 * (serialized.split("\n").length - 1);
+          shared = { key, value: deepFreeze(value), bytes, refs: 0 };
+          this.sharedMetaByIdentity.set(value, shared);
+        }
+        record[field] = shared.value;
       }
-      record[field] = shared;
-      let lines = 1;
-      for (let at = serialized.indexOf("\n"); at >= 0; at = serialized.indexOf("\n", at + 1)) lines++;
-      ownedBytes -= serialized.length + 2 * (lines - 1);
+      if (shared.refs++ === 0) {
+        this.metaCacheBytes += shared.bytes;
+        if (!this.sharedMetaValues.has(shared.key)) this.sharedMetaValues.set(shared.key, shared);
+      }
+      acquired.push(shared);
     }
-    return Math.max(0, ownedBytes);
+    return acquired;
   }
 
   private setCheckpointCache(id: string, entry: { epoch: number; last: HistoryCheckpoint | null }): void {
@@ -1867,7 +1898,7 @@ export class SessionStore {
     try {
       const raw = readFileSync(p, "utf8");
       const meta = JSON.parse(raw) as SessionMeta;
-      this.setMetaCache(id, { meta, key, bytes: this.shareMetaFields(meta, raw.length) });
+      this.setMetaCache(id, meta, key, raw.length, true);
       return meta;
     } catch {
       this.deleteMetaCache(id);
@@ -2063,7 +2094,7 @@ export class SessionStore {
     this.pending.delete(meta.sessionId);
     this.backgroundFlushQueue.delete(meta.sessionId);
     this.backgroundFlushPreferences.delete(meta.sessionId);
-    this.setMetaCache(meta.sessionId, { meta, key: this.statKey(p) ?? "", bytes: serialized.length });
+    this.setMetaCache(meta.sessionId, meta, this.statKey(p) ?? "", serialized.length);
     this.evictOverLimitCaches();
     return meta;
   }
@@ -2990,7 +3021,7 @@ export class SessionStore {
       }
       // Deltas recorded during the write are a superset of this snapshot and stay pending.
       if (this.pending.get(id) === entry) this.pending.delete(id);
-      this.setMetaCache(id, { meta: next, key: this.statKey(p) ?? "", bytes: serialized.length });
+      this.setMetaCache(id, next, this.statKey(p) ?? "", serialized.length);
       await this.fsyncDirectoryAsync(this.dir(id));
       return;
     }
