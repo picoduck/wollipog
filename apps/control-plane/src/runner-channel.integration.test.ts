@@ -505,6 +505,18 @@ ControlPlaneDb.prototype.updateSessionsFromSnapshots = function(...args) {
   }
 }
 
+// Guard the launch wiring itself: the sampler test alone cannot detect a fixture
+// that collects diagnostics but forgets to install their producer in its server.
+test("retained-children responsiveness fixtures install the server diagnostics probe", () => {
+  for (const fixture of [retainedCampaignChildren, retainedBulk]) {
+    const args = /spawn\(process\.execPath,\s*\[([\s\S]*?)\],\s*\{/.exec(fixture.toString())?.[1];
+    assert.ok(args, `${fixture.name}: real server spawn must be checked`);
+    assert.match(args, /["']--import["'],\s*["']tsx["']/);
+    assert.match(args, /["']--import["'],\s*fileURLToPath\(new URL\(["']\.\/test-support\/reconciliation-probe\.ts["']/,
+      `${fixture.name}: failure-context server samples need the test-only probe`);
+  }
+});
+
 test("2100 retained children with bidirectional bulk reconcile while real HTTP and heartbeat pongs make progress", { timeout: 180_000 }, (t) => retainedBulk(t));
 test("2444 retained children with small reconnect queue frames keep pongs and the first processing ACK responsive", { timeout: 240_000 }, (t) => retainedBulk(t, true));
 
@@ -675,7 +687,9 @@ RunnerFrameQueue.prototype.enqueue = function(message,bytes) {
   const clientLoopDelay = monitorEventLoopDelay({ resolution: 20 });
   clientLoopDelay.enable();
   t.after(() => clientLoopDelay.disable());
-  const child = spawn(process.execPath, ["--import", "tsx", "--import", preloadPath, "apps/control-plane/src/index.ts"], {
+  const child = spawn(process.execPath, ["--import", "tsx", "--import",
+    fileURLToPath(new URL("./test-support/reconciliation-probe.ts", import.meta.url)),
+    "--import", preloadPath, "apps/control-plane/src/index.ts"], {
     cwd: REPO_ROOT, env: { ...process.env, CONTROL_PLANE_HOST: "127.0.0.1",
       CONTROL_PLANE_PORT: "0", CONTROL_PLANE_DB: databasePath },
     stdio: ["ignore", "pipe", "pipe"], windowsHide: true,
