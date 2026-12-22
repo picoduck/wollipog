@@ -77,9 +77,13 @@ recovers it.
   leaving session text, credentials or decision content recoverable from free pages in the main
   database file. The extra delete I/O is an intentional privacy tradeoff; reducing maintenance
   scans does not relax it. The transcript search index also has FTS5's own `secure-delete` option
-  set, so a deleted row's terms leave the index instead of remaining as delete markers (#2777). This
-  is still not complete storage erasure: WAL/journal files, backups, and external artifact blobs
-  need their own retention handling.
+  set, so a deleted row's terms leave the index instead of remaining as delete markers (#2777).
+  This is still not complete storage erasure: WAL/journal files, backups, and external artifact
+  blobs need their own retention handling.
+  A compact table beside the search index records each search row's session, and deleting a session
+  removes its entries too. After an upgrade, a paced background task fills that table for rows an
+  older build indexed, about 10 MB per million rows. Archive search is correct but slower until it
+  finishes.
   See [SQLite's secure-delete documentation](https://sqlite.org/pragma.html#pragma_secure_delete)
   and the [index/sweep measurements](./session-event-index-and-sweep-performance.md).
 - Runner-replayable event ingest is one exception. `appendEvent` called with a runner sequence

@@ -1,8 +1,8 @@
-import { createContext, useContext, useEffect, useMemo, useReducer, type ReactNode } from "react";
+import { createContext, useContext, useEffect, useMemo, type ReactNode } from "react";
 import type { ArtifactView } from "@wollipog/protocol";
 import { useApi } from "../api-context.js";
 import { verifyArtifactPreviewBlob } from "../artifact-preview.js";
-import { DEVICE_TOKEN_CHANGED_EVENT } from "../device-token.js";
+import { useCredentialEpoch } from "../use-credential-epoch.js";
 
 const MAX_RETAINED_IMAGES = 32;
 const MAX_RETAINED_BYTES = 32 * 1024 * 1024;
@@ -79,19 +79,7 @@ const Context = createContext<TranscriptImageCache | null>(null);
 
 export function TranscriptImageCacheProvider({ children, enabled = true }: { children: ReactNode; enabled?: boolean }) {
   const api = useApi();
-  const [credentialEpoch, credentialChanged] = useReducer((value: number) => value + 1, 0);
-  useEffect(() => {
-    if (!enabled || typeof window === "undefined") return;
-    const onStorage = (event: StorageEvent) => {
-      if (event.key === "wollipog.deviceToken" || event.key === null) credentialChanged();
-    };
-    window.addEventListener(DEVICE_TOKEN_CHANGED_EVENT, credentialChanged);
-    window.addEventListener("storage", onStorage);
-    return () => {
-      window.removeEventListener(DEVICE_TOKEN_CHANGED_EVENT, credentialChanged);
-      window.removeEventListener("storage", onStorage);
-    };
-  }, [enabled]);
+  const credentialEpoch = useCredentialEpoch(enabled);
   const cache = useMemo(() => enabled ? new TranscriptImageCache() : null, [api, enabled, credentialEpoch]);
   useEffect(() => {
     cache?.retain();

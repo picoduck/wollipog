@@ -3511,6 +3511,7 @@ type PrepareStatement = (sql: string) => ReturnType<DatabaseSync["prepare"]>;
  * session_id is UNINDEXED, and deleting by it scans the whole index (#2777). A row id an older build
  * already assigned falls back to a fresh one, recorded where retention looks first. */
 function insertSearchRow(prepare: PrepareStatement, eventId: number, text: string, sessionId: string, seq: number): void {
+  let ftsRowid = eventId;
   try {
     prepare("INSERT INTO session_events_fts(rowid, text, session_id, seq) VALUES (?, ?, ?, ?)")
       .run(eventId, text, sessionId, seq);
@@ -3518,8 +3519,49 @@ function insertSearchRow(prepare: PrepareStatement, eventId: number, text: strin
     if (!isSqliteConstraintError(error)) throw error;
     const inserted = prepare("INSERT INTO session_events_fts(text, session_id, seq) VALUES (?, ?, ?)")
       .run(text, sessionId, seq);
+    ftsRowid = Number(inserted.lastInsertRowid);
     prepare("INSERT OR REPLACE INTO session_events_fts_legacy_rowids (event_id, fts_rowid) VALUES (?, ?)")
-      .run(eventId, Number(inserted.lastInsertRowid));
+      .run(eventId, ftsRowid);
+  }
+  recordSearchRowOwner(prepare, ftsRowid, sessionId);
+}
+
+/**
+ * Which session each search row belongs to, in a table a search can read without touching the row
+ * itself. The search table stores session_id after the row's text, so resolving the sessions that
+ * match a common term read that text for every hit, once per archive-search statement. A row id the
+ * search table hands out again replaces any stale owner, and ords are never reused, so an owner left
+ * behind by an older build can never name a different session.
+ */
+function recordSearchRowOwner(prepare: PrepareStatement, ftsRowid: number, sessionId: string): void {
+  prepare("INSERT OR IGNORE INTO session_search_sessions (session_id) VALUES (?)").run(sessionId);
+  prepare(`INSERT OR REPLACE INTO session_events_fts_owner (fts_rowid, ord)
+    SELECT ?, ord FROM session_search_sessions WHERE session_id=?`).run(ftsRowid, sessionId);
+}
+
+const SEARCH_ROW_OWNER_SCAN_KEY = "session_events_fts_owner_scan";
+
+/** Search rows indexed before owners existed (or by an older build since: `owned_through` then
+ * trails `last_rowid`) have none. Record the row id range backfillSearchRowOwners must cover, from
+ * the first row, because an older build can reuse a lower row id. Indexing them here would hold up
+ * startup for seconds on a large database, longer than the desktop app waits for the server. */
+function prepareSearchRowOwners(db: DatabaseSync): void {
+  // An older build deletes sessions without their entry here, which nothing else would record.
+  db.exec("DELETE FROM session_search_sessions WHERE session_id NOT IN (SELECT id FROM sessions)");
+  const state = db.prepare("SELECT last_rowid, owned_through FROM fts_state WHERE id=1").get() as
+    { last_rowid: number; owned_through: number | null };
+  if (state.owned_through === state.last_rowid) return;
+  const end = (db.prepare("SELECT rowid FROM session_events_fts ORDER BY rowid DESC LIMIT 1").get() as
+    { rowid: number } | undefined)?.rowid ?? 0;
+  db.exec("BEGIN");
+  try {
+    db.prepare("INSERT OR REPLACE INTO control_plane_metadata (key, value) VALUES (?, ?)")
+      .run(SEARCH_ROW_OWNER_SCAN_KEY, JSON.stringify({ cursor: 0, end }));
+    db.exec("UPDATE fts_state SET owned_through=last_rowid WHERE id=1");
+    db.exec("COMMIT");
+  } catch (error) {
+    db.exec("ROLLBACK");
+    throw error;
   }
 }
 
@@ -3549,8 +3591,8 @@ function prepareKeyedSearchRows(db: DatabaseSync): void {
   }
 }
 
-function readLegacySearchScan(prepare: PrepareStatement): { cursor: number; end: number } | null {
-  const row = prepare("SELECT value FROM control_plane_metadata WHERE key=?").get(LEGACY_SEARCH_SCAN_KEY) as
+function readSearchScan(prepare: PrepareStatement, key: string): { cursor: number; end: number } | null {
+  const row = prepare("SELECT value FROM control_plane_metadata WHERE key=?").get(key) as
     { value: string } | undefined;
   if (!row) return null;
   const parsed = JSON.parse(row.value) as { cursor?: unknown; end?: unknown };
@@ -9029,6 +9071,19 @@ export class ControlPlaneDb {
       // search rows without their event's row id (see prepareKeyedSearchRows).
       db.exec("ALTER TABLE fts_state ADD COLUMN keyed_through INTEGER");
     }
+    if (!(db.prepare("PRAGMA table_info(fts_state)").all() as unknown as Array<{ name: string }>)
+      .some((column) => column.name === "owned_through")) {
+      // The last_rowid this build recorded owners through (see prepareSearchRowOwners).
+      db.exec("ALTER TABLE fts_state ADD COLUMN owned_through INTEGER");
+    }
+    db.exec(`CREATE TABLE IF NOT EXISTS session_search_sessions (
+      ord        INTEGER PRIMARY KEY AUTOINCREMENT,
+      session_id TEXT NOT NULL UNIQUE
+    )`);
+    db.exec(`CREATE TABLE IF NOT EXISTS session_events_fts_owner (
+      fts_rowid INTEGER PRIMARY KEY,
+      ord       INTEGER NOT NULL
+    )`);
     {
       // First run WITH the cursor: if the FTS table already has rows (populated by a build
       // that predates fts_state), a cursor starting at 0 would re-insert every one of them as
@@ -9040,6 +9095,8 @@ export class ControlPlaneDb {
     // not only their stored text (#2777). The option is persistent; setting it again is a no-op.
     db.exec("INSERT INTO session_events_fts(session_events_fts, rank) VALUES('secure-delete', 1)");
     prepareKeyedSearchRows(db);
+    // Before the catch-up below, which records owners of the rows it indexes itself.
+    prepareSearchRowOwners(db);
     {
       const lastRowid =
         (db.prepare("SELECT last_rowid AS v FROM fts_state WHERE id=1").get() as unknown as { v: number }).v;
@@ -9065,7 +9122,7 @@ export class ControlPlaneDb {
               /* unparseable payload — skip */
             }
           }
-          db.prepare("UPDATE fts_state SET last_rowid=?, keyed_through=? WHERE id=1").run(max, max);
+          db.prepare("UPDATE fts_state SET last_rowid=?, keyed_through=?, owned_through=? WHERE id=1").run(max, max, max);
           db.exec("COMMIT");
         } catch (err) {
           db.exec("ROLLBACK");
@@ -15241,7 +15298,11 @@ export class ControlPlaneDb {
     const match = transcriptSearch
       ? q.split(/\s+/).filter(Boolean).slice(0, 16).map((term) => `"${term.replace(/"/g, '""')}"`).join(" ")
       : "";
-    const transcriptSql = "session.id IN (SELECT session_id FROM session_events_fts WHERE session_events_fts MATCH ?)";
+    // Resolve the matching sessions once: every statement below reuses them. The per-row subquery
+    // this replaces read each matching row's stored text, once per statement (see recordSearchRowOwner).
+    let transcriptIds: string | undefined;
+    const transcriptMatches = () => transcriptIds ??= JSON.stringify(this.transcriptMatchSessionIds(match));
+    const transcriptSql = "session.id IN (SELECT value FROM json_each(?))";
     const missingFullId = generatedId !== undefined && !exact;
     if (missingFullId) {
       // Full-ID lookups have the same empty result for inaccessible and nonexistent sessions,
@@ -15260,12 +15321,12 @@ export class ControlPlaneDb {
         CASE WHEN session.archived=1 THEN 'Archived' ELSE 'Not Archived' END) LIKE ? ESCAPE '!'`;
       if (scope === "transcripts") {
         where.push(transcriptSql);
-        params.push(match);
+        params.push(transcriptMatches());
       } else {
         const metadataSearch = scope === "id" ? "LOWER(session.id) LIKE ? ESCAPE '!'" : localSql;
         where.push(match ? `(${metadataSearch} OR ${transcriptSql})` : metadataSearch);
         params.push(escaped);
-        if (match) params.push(match);
+        if (match) params.push(transcriptMatches());
       }
     }
     // Count every Type under the page's authorization and filters, before applying Type
@@ -15308,7 +15369,7 @@ export class ControlPlaneDb {
        WHERE ${where.join(" AND ")}
        ORDER BY ${sortSql} DESC, session.id ASC
        LIMIT ${ARCHIVE_SESSION_PAGE_SIZE + 1}`,
-    ).all(...(includeTranscript ? [match, ...params] : params)) as unknown as Array<CandidateRow & { transcript_match: number }>;
+    ).all(...(includeTranscript ? [transcriptMatches(), ...params] : params)) as unknown as Array<CandidateRow & { transcript_match: number }>;
     const toCandidate = (row: CandidateRow): ArchiveSessionCandidate => ({
       id: row.id,
       title: row.title,
@@ -16631,7 +16692,7 @@ export class ControlPlaneDb {
       this.detachRunnerProjectLocations(row.runner_id, Date.now());
       if (this.legacySearchRowsPending()) {
         // Until mapping finishes, preserve one bulk scan rather than scanning once per session.
-        this.stmt("DELETE FROM session_events_fts WHERE session_id IN (SELECT id FROM sessions WHERE runner_id=?)").run(row.runner_id);
+        this.deleteSearchRowsByScan(sessionIds);
       } else {
         for (const sessionId of sessionIds) this.deleteSessionSearchRows(sessionId);
       }
@@ -16683,7 +16744,7 @@ export class ControlPlaneDb {
       this.detachRunnerProjectLocations(runnerId, Date.now());
       if (this.legacySearchRowsPending()) {
         // Until mapping finishes, preserve one bulk scan rather than scanning once per session.
-        this.stmt("DELETE FROM session_events_fts WHERE session_id IN (SELECT id FROM sessions WHERE runner_id=?)").run(runnerId);
+        this.deleteSearchRowsByScan(sessionIds);
       } else {
         for (const sessionId of sessionIds) this.deleteSessionSearchRows(sessionId);
       }
@@ -22565,7 +22626,7 @@ export class ControlPlaneDb {
 
   /** Whether search rows without their event's row id remain to be mapped before any prune. */
   legacySearchRowsPending(): boolean {
-    const scan = readLegacySearchScan((sql) => this.stmt(sql));
+    const scan = readSearchScan((sql) => this.stmt(sql), LEGACY_SEARCH_SCAN_KEY);
     return scan !== null && scan.cursor < scan.end;
   }
 
@@ -22573,19 +22634,18 @@ export class ControlPlaneDb {
    * gone is deleted: nothing could otherwise ever remove it. Returns whether rows remain. */
   mapLegacySearchRows(limit: number): { scanned: number; pending: boolean } {
     return this.atomic(() => {
-      const scan = readLegacySearchScan((sql) => this.stmt(sql));
+      const scan = readSearchScan((sql) => this.stmt(sql), LEGACY_SEARCH_SCAN_KEY);
       if (!scan || scan.cursor >= scan.end) return { scanned: 0, pending: false };
       const rows = this.stmt(
         `SELECT rowid, session_id, seq FROM session_events_fts
           WHERE rowid>? AND rowid<=? ORDER BY rowid LIMIT ?`,
       ).all(scan.cursor, scan.end, limit) as unknown as Array<{ rowid: number; session_id: string; seq: number }>;
-      const deleteRow = this.stmt("DELETE FROM session_events_fts WHERE rowid=?");
       for (const row of rows) {
         const event = this.stmt("SELECT id FROM session_events WHERE session_id=? AND seq=? ORDER BY id LIMIT 1")
           .get(row.session_id, row.seq) as { id: number } | undefined;
         // An orphan: its event is gone, so nothing else would ever remove it.
         if (!event) {
-          deleteRow.run(row.rowid);
+          this.deleteSearchRow(row.rowid);
           continue;
         }
         if (event.id === row.rowid) continue;
@@ -22594,7 +22654,7 @@ export class ControlPlaneDb {
         if (recorded?.fts_rowid === row.rowid) continue;
         // A second row for an event already indexed under its own id or a recorded one.
         if (recorded || this.searchRowForEvent(row.session_id, event.id, row.seq)) {
-          deleteRow.run(row.rowid);
+          this.deleteSearchRow(row.rowid);
           continue;
         }
         this.stmt("INSERT INTO session_events_fts_legacy_rowids (event_id, fts_rowid) VALUES (?, ?)")
@@ -22622,16 +22682,74 @@ export class ControlPlaneDb {
   private deleteSessionSearchRows(sessionId: string): void {
     if (this.legacySearchRowsPending()) {
       // Only the unfinished one-time mapping can leave rows whose keys we cannot yet locate.
-      this.stmt("DELETE FROM session_events_fts WHERE session_id=?").run(sessionId);
+      this.deleteSearchRowsByScan([sessionId]);
       return;
     }
     const events = this.stmt("SELECT id, seq FROM session_events WHERE session_id=?")
       .iterate(sessionId) as Iterable<{ id: number; seq: number }>;
-    const deleteRow = this.stmt("DELETE FROM session_events_fts WHERE rowid=?");
     for (const event of events) {
       const row = this.searchRowForEvent(sessionId, event.id, event.seq);
-      if (row) deleteRow.run(row.rowid);
+      if (row) this.deleteSearchRow(row.rowid);
     }
+    this.stmt("DELETE FROM session_search_sessions WHERE session_id=?").run(sessionId);
+  }
+
+  /** Delete every search row of these sessions by scanning the whole index once. */
+  private deleteSearchRowsByScan(sessionIds: readonly string[]): void {
+    const ids = JSON.stringify(sessionIds);
+    this.stmt("DELETE FROM session_events_fts WHERE session_id IN (SELECT value FROM json_each(?))").run(ids);
+    this.stmt(`DELETE FROM session_events_fts_owner WHERE ord IN (
+      SELECT ord FROM session_search_sessions WHERE session_id IN (SELECT value FROM json_each(?)))`).run(ids);
+    this.stmt("DELETE FROM session_search_sessions WHERE session_id IN (SELECT value FROM json_each(?))").run(ids);
+  }
+
+  private deleteSearchRow(rowid: number): void {
+    this.stmt("DELETE FROM session_events_fts WHERE rowid=?").run(rowid);
+    this.stmt("DELETE FROM session_events_fts_owner WHERE fts_rowid=?").run(rowid);
+  }
+
+  /** Whether some search rows still have no recorded owner, so searches must read the rows instead. */
+  searchRowOwnersPending(): boolean {
+    const scan = readSearchScan((sql) => this.stmt(sql), SEARCH_ROW_OWNER_SCAN_KEY);
+    return scan !== null && scan.cursor < scan.end;
+  }
+
+  /** Record the owners of up to `limit` search rows that lack one, in row id order. Rows indexed
+   * meanwhile record their own. Returns whether rows remain. */
+  backfillSearchRowOwners(limit: number): { pending: boolean } {
+    return this.atomic(() => {
+      const scan = readSearchScan((sql) => this.stmt(sql), SEARCH_ROW_OWNER_SCAN_KEY);
+      if (!scan || scan.cursor >= scan.end) return { pending: false };
+      // The casts matter: numbers bind as REAL, and FTS5 then scans from its first row every time.
+      const step = this.stmt(`SELECT COUNT(*) AS rows, MAX(rowid) AS last FROM (
+        SELECT rowid FROM session_events_fts
+         WHERE rowid>CAST(? AS INTEGER) AND rowid<=CAST(? AS INTEGER) ORDER BY rowid LIMIT CAST(? AS INTEGER))`)
+        .get(scan.cursor, scan.end, limit) as { rows: number; last: number | null };
+      const cursor = step.rows < limit ? scan.end : step.last!;
+      this.stmt(`INSERT OR IGNORE INTO session_search_sessions (session_id)
+        SELECT DISTINCT session_id FROM session_events_fts
+         WHERE rowid>CAST(? AS INTEGER) AND rowid<=CAST(? AS INTEGER)`).run(scan.cursor, cursor);
+      this.stmt(`INSERT OR REPLACE INTO session_events_fts_owner (fts_rowid, ord)
+        SELECT search.rowid, owner.ord FROM session_events_fts search
+          CROSS JOIN session_search_sessions owner ON owner.session_id=search.session_id
+         WHERE search.rowid>CAST(? AS INTEGER) AND search.rowid<=CAST(? AS INTEGER)`).run(scan.cursor, cursor);
+      this.stmt("INSERT OR REPLACE INTO control_plane_metadata (key, value) VALUES (?, ?)")
+        .run(SEARCH_ROW_OWNER_SCAN_KEY, JSON.stringify({ cursor, end: scan.end }));
+      return { pending: cursor < scan.end };
+    });
+  }
+
+  /** The ids of sessions with at least one search row matching an FTS5 query. */
+  transcriptMatchSessionIds(match: string): string[] {
+    const rows = this.searchRowOwnersPending()
+      ? this.stmt("SELECT DISTINCT session_id FROM session_events_fts WHERE session_events_fts MATCH ?").all(match)
+      : this.stmt(
+        `SELECT owner.session_id FROM session_search_sessions owner WHERE owner.ord IN (
+           SELECT row_owner.ord FROM session_events_fts search
+             JOIN session_events_fts_owner row_owner ON row_owner.fts_rowid=search.rowid
+            WHERE session_events_fts MATCH ?)`,
+      ).all(match);
+    return (rows as Array<{ session_id: string }>).map((row) => row.session_id);
   }
 
   /** Locate the session's final response: its last top-level agent message, grouped as the
@@ -22768,7 +22886,7 @@ export class ControlPlaneDb {
         WHERE id IN (${events.map(() => "?").join(",")}) AND kind='tool_call'
           AND json_extract(payload, '$.toolCallId') IS NOT NULL`,
     ).run(...events);
-    for (const rowid of searchRows) this.stmt("DELETE FROM session_events_fts WHERE rowid=?").run(rowid);
+    for (const rowid of searchRows) this.deleteSearchRow(rowid);
     this.stmt(`DELETE FROM session_events WHERE id IN (${events.map(() => "?").join(",")})`).run(...events);
     this.stmt(
       `UPDATE sessions SET message_count=MAX(0, COALESCE(message_count, 0)-?),
@@ -30039,6 +30157,9 @@ export class ControlPlaneDb {
       .join(" ");
     if (!match) return [];
     if (authorizedSessionIds?.length === 0) return [];
+    if (authorizedSessionIds && !this.searchRowOwnersPending()) {
+      return this.searchEventsInSessions(match, limit, authorizedSessionIds);
+    }
     const authorization = authorizedSessionIds
       ? " AND session_id IN (SELECT value FROM json_each(?))"
       : "";
@@ -30052,6 +30173,38 @@ export class ControlPlaneDb {
       if (seen.has(r.session_id)) continue;
       seen.add(r.session_id);
       out.push({ sessionId: r.session_id, seq: r.seq, snippet: r.snip });
+      if (out.length >= limit) break;
+    }
+    return out;
+  }
+
+  /** The best-ranked hit of each listed session, as `searchEvents` orders them. Filtering through
+   * the owner table and ranking only those sessions' hits avoids ranking every hit of the whole
+   * index and reading each one's stored text to learn its session; only the rows kept get a snippet. */
+  private searchEventsInSessions(
+    match: string, limit: number, sessionIds: readonly string[],
+  ): { sessionId: string; seq: number; snippet: string }[] {
+    const ranked = this.stmt(
+      `SELECT search.rowid AS rowid, owner.session_id AS session_id
+         FROM session_events_fts search
+         JOIN session_events_fts_owner row_owner ON row_owner.fts_rowid=search.rowid
+         JOIN session_search_sessions owner ON owner.ord=row_owner.ord
+        WHERE session_events_fts MATCH ? AND owner.session_id IN (SELECT value FROM json_each(?))
+        ORDER BY bm25(session_events_fts), search.rowid LIMIT ?`,
+    ).all(match, JSON.stringify(sessionIds), limit * 10) as unknown as Array<{ rowid: number; session_id: string }>;
+    // The cast is required: numbers bind as REAL, and FTS5 ignores a non-integer rowid beside MATCH,
+    // which would return the first hit of the whole index. The session check fails closed on that.
+    const snippet = this.stmt(
+      `SELECT session_id, seq, snippet(session_events_fts, 0, '⟪', '⟫', '…', 10) AS snip
+         FROM session_events_fts WHERE session_events_fts MATCH ? AND rowid=CAST(? AS INTEGER)`,
+    );
+    const out: { sessionId: string; seq: number; snippet: string }[] = [];
+    const seen = new Set<string>();
+    for (const row of ranked) {
+      if (seen.has(row.session_id)) continue;
+      seen.add(row.session_id);
+      const hit = snippet.get(match, row.rowid) as { session_id: string; seq: number; snip: string } | undefined;
+      if (hit?.session_id === row.session_id) out.push({ sessionId: row.session_id, seq: hit.seq, snippet: hit.snip });
       if (out.length >= limit) break;
     }
     return out;
@@ -33176,7 +33329,8 @@ export class ControlPlaneDb {
       // or not) so the catch-up cursor never re-processes rows this build already handled.
       const ftsText = searchTextForEvent(options?.searchPayload ?? payload);
       if (ftsText) insertSearchRow((sql) => this.stmt(sql), Number(info.lastInsertRowid), ftsText, sessionId, seq);
-      this.stmt("UPDATE fts_state SET last_rowid=?, keyed_through=? WHERE id=1 AND last_rowid<?").run(
+      this.stmt("UPDATE fts_state SET last_rowid=?, keyed_through=?, owned_through=? WHERE id=1 AND last_rowid<?").run(
+        Number(info.lastInsertRowid),
         Number(info.lastInsertRowid),
         Number(info.lastInsertRowid),
         Number(info.lastInsertRowid),
@@ -33382,8 +33536,8 @@ export class ControlPlaneDb {
           rowId,
         );
       }
-      this.stmt("UPDATE fts_state SET last_rowid=?, keyed_through=? WHERE id=1 AND last_rowid<?")
-        .run(maxRowId, maxRowId, maxRowId);
+      this.stmt("UPDATE fts_state SET last_rowid=?, keyed_through=?, owned_through=? WHERE id=1 AND last_rowid<?")
+        .run(maxRowId, maxRowId, maxRowId, maxRowId);
       const finalRunnerSeq = events[events.length - 1]!.seq;
       // Runner timestamps need not ascend with seq, so fold the page's latest, not its final, time.
       const latestTs = events.reduce((latest, event) => Math.max(latest, event.ts), events[0]!.ts);

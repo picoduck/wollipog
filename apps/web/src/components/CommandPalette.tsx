@@ -1,6 +1,9 @@
 import { Fragment, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
 import { DialogReturnFocusContext } from "./dialog-return-focus.js";
 import { useApi } from "../api-context.js";
+import { deviceToken } from "../device-token.js";
+import { useCredentialEpoch } from "../use-credential-epoch.js";
+import { cachedPaletteCatalog, usePaletteCatalog } from "../palette-catalog.js";
 import { useStoreActions, useStoreSelector, type View } from "../store.js";
 import {
   paletteSections,
@@ -107,7 +110,15 @@ export function CommandPalette({ initialQuery = "", onClose, onOpenShortcuts }: 
   const sessions = useStoreSelector((s) => s.sessions);
   const view = useStoreSelector((s) => s.view);
   const railPreferences = useRailPreferences();
-  const [catalogSessions, setCatalogSessions] = useState(() => new Map(sessions));
+  const catalog = usePaletteCatalog(api);
+  // While its socket is online with a whole inventory, the store alone says which sessions are live.
+  const storeCurrent = useStoreSelector((s) => s.conn === "online" && s.snapshotLoaded);
+  // Everything listed here was read as one person, so pairing again closes the palette.
+  useCredentialEpoch();
+  const [credential] = useState(deviceToken);
+  useLayoutEffect(() => {
+    if (deviceToken() !== credential) onClose();
+  });
   const [recent] = useState(() => loadRecentSessions(instanceScope));
   const [q, setQ] = useState(initialQuery);
   // The active row by key, so a section arriving above it (late transcript hits) does not move it.
@@ -142,13 +153,14 @@ export function CommandPalette({ initialQuery = "", onClose, onOpenShortcuts }: 
     }
   });
 
-  useEffect(() => {
-    let cancelled = false;
-    api.listAllSessions().then(({ sessions: allSessions }) => {
-      if (!cancelled) setCatalogSessions(new Map(allSessions.map((session) => [session.id, session])));
-    }).catch(() => {});
-    return () => { cancelled = true; };
-  }, [api]);
+  // Every session the palette can name: the store's, then those only the catalog has.
+  const known = useMemo(() => {
+    const merged = new Map(sessions);
+    for (const session of catalog?.sessions.values() ?? []) {
+      if (!merged.has(session.id) && (session.archived || !storeCurrent)) merged.set(session.id, session);
+    }
+    return merged;
+  }, [catalog, sessions, storeCurrent]);
 
   const query = q.trim();
   const transcriptQuery = query.length >= TRANSCRIPT_QUERY_MIN ? query : "";
@@ -240,10 +252,8 @@ export function CommandPalette({ initialQuery = "", onClose, onOpenShortcuts }: 
         keys: shortcutDisplay("shortcut-reference"),
       }]),
     ];
-    const merged = new Map(catalogSessions);
-    for (const session of sessions.values()) merged.set(session.id, session);
-    return paletteSections({ query: q, sessions: merged, recent, hits: hits.results, destinations, actions });
-  }, [catalogSessions, sessions, q, hits, railPreferences, isMobile, touchOnly, onOpenShortcuts, sessionsMode, view.name, recent]);
+    return paletteSections({ query: q, sessions: known, recent, hits: hits.results, destinations, actions });
+  }, [known, q, hits, railPreferences, isMobile, touchOnly, onOpenShortcuts, sessionsMode, view.name, recent]);
 
   const entries = useMemo(() => sections.flatMap((section) => section.entries), [sections]);
   const found = entries.findIndex((entry) => entry.key === activeKey);
@@ -271,7 +281,11 @@ export function CommandPalette({ initialQuery = "", onClose, onOpenShortcuts }: 
       return;
     }
     if (entry.view.name === "session") {
-      const session = catalogSessions.get(entry.view.id);
+      // Only a session listed from the catalog is loaded into the store: the store's own copy is
+      // live, and a transcript hit can name one the store has no word of yet. Asked for again here,
+      // because a row can still be on screen when its catalog expires or loses it.
+      const { id } = entry.view;
+      const session = !sessions.has(id) && known.has(id) ? cachedPaletteCatalog(api)?.sessions.get(id) : undefined;
       if (session) loadSession(session);
     }
     // "Sessions" is a destination pick, so it opens the persisted list/board mode.

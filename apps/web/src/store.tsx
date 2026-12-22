@@ -32,6 +32,7 @@ import { reconcileQuestionDrafts, warmQuestionDraftCache } from "./question-draf
 import { CONTROL_PLANE_WS } from "./config.js";
 import { expireFollowTailAnchor, hasSavedFollowTailAnchor } from "./useFollowTail.js";
 import { LruMap } from "./lru-map.js";
+import { supersedePaletteSessions } from "./palette-catalog.js";
 import { DEVICE_TOKEN_CHANGED_EVENT, deviceToken } from "./device-token.js";
 import {
   createBrowserUiConnection,
@@ -2046,6 +2047,8 @@ export class Store {
     let next = reducer(this.state, action);
     if (action.type === "msg") {
       const msg = action.msg;
+      // A page the reducer refused belongs to no current snapshot and settles nothing.
+      if (msg.type !== "session_snapshot_page" || next !== this.state) supersedePaletteCatalog(msg);
       // Projected questions omit schemas. Reconciliation checks their occurrence only,
       // retaining drafts until a full detail read can validate the schema.
       if (msg.type === "session_upsert") {
@@ -2995,6 +2998,20 @@ export class Store {
     type: "shell_history_loaded", sessionId, shellId, chunks, status, exitCode, truncated,
   });
   removeShellOutput = (shellId: string): void => this.dispatch({ type: "shell_output_removed", shellId });
+}
+
+/** Tell the palette's cached list which sessions this message settles, wherever it came from: a
+ * socket frame, or a local change such as deleting an archived session. */
+function supersedePaletteCatalog(msg: ControlPlaneToUi): void {
+  if (msg.type === "session_removed") {
+    supersedePaletteSessions([msg.sessionId]);
+  } else if (msg.type === "session_upsert") {
+    if (!msg.session.archived) supersedePaletteSessions([msg.session.id]);
+  } else if (msg.type === "snapshot" || msg.type === "session_snapshot_page") {
+    // A complete inventory also settles the live sessions it leaves out.
+    supersedePaletteSessions(msg.sessions.filter((session) => !session.archived).map((session) => session.id),
+      msg.type === "snapshot" ? msg.sessionsComplete !== false : msg.complete);
+  }
 }
 
 const StoreContext = createContext<Store | null>(null);
