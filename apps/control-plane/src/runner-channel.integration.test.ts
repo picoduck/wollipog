@@ -100,6 +100,7 @@ test("a real WebSocket closing under queue pressure completes its handshake with
 // Keep a small, numeric-only trace separately; each stream owns its partial-line buffer.
 class ReconciliationDiagnostics {
   firstWriteCredentialReady: boolean | undefined;
+  receiptDiagnostics = "";
   private serverSamples: Record<string, number>[] = [];
   private lifecycle: Record<string, string | number>[] = [];
   private slowUpdates: Record<string, string | number>[] = [];
@@ -110,6 +111,10 @@ class ReconciliationDiagnostics {
       const lines = (partial + String(chunk)).split("\n");
       partial = (lines.pop() ?? "").slice(-16_384);
       for (const line of lines) {
+        // Sampler output must not evict the bulk fixture's pressure/receipt evidence.
+        if (/^(BULK_PRESSURE|RECEIPT_COST|INVOCATION_RECEIPTS|FIRST_ACK_INJECTED_MS)=/.test(line)) {
+          this.receiptDiagnostics = (this.receiptDiagnostics + line + "\n").slice(-16_000);
+        }
         // Retain the first observation before the raw tail or lifecycle ring can evict it.
         // A later success must never hide an ordering violation at the first write.
         if (this.firstWriteCredentialReady === undefined && /^FIRST_WRITE_CREDENTIAL_READY=(true|false)$/.test(line)) {
@@ -263,6 +268,19 @@ test("server diagnostics retain only a bounded numeric sample tail across split 
   assert.equal(samples.length, 12);
   assert.deepEqual(samples[0], { at: 28 });
   assert.deepEqual(samples.at(-1), { at: 39 });
+});
+
+test("server samples cannot evict split bulk pressure and receipt markers", () => {
+  const trace = new ReconciliationDiagnostics();
+  const capture = trace.capture();
+  const markers = 'BULK_PRESSURE={"paused":true}\nFIRST_ACK_INJECTED_MS=350;\nRECEIPT_COST={"count":4000}\nINVOCATION_RECEIPTS=64\n';
+  for (let offset = 0; offset < markers.length; offset += 7) capture(markers.slice(offset, offset + 7));
+  for (let at = 0; at < 1000; at++) {
+    const sample = JSON.stringify({ event: "reconciliation_server_probe", at }) + "\n";
+    capture(sample.slice(0, 20)); capture(sample.slice(20));
+  }
+  assert.equal(trace.receiptDiagnostics, markers);
+  assert.equal(JSON.parse(trace.summary()).serverSamples.length, 12);
 });
 
 test("missing or false first-write credential evidence fails even after a later success", () => {
@@ -678,7 +696,6 @@ RunnerFrameQueue.prototype.enqueue = function(message,bytes) {
 `);
   let runnerOnlineAt: number | undefined;
   let output = "";
-  let receiptDiagnostics = "";
   let firstAckInjectedMs: string | undefined;
   let reconciliationCompleted = false;
   const trace = new ReconciliationDiagnostics();
@@ -703,9 +720,7 @@ RunnerFrameQueue.prototype.enqueue = function(message,bytes) {
   child.stderr?.on("data", (chunk) => {
     captureStderr(chunk);
     output = (output + String(chunk)).slice(-128_000);
-    // Keep pressure/receipt probes apart from high-volume HTTP stdout throughout the replay.
-    receiptDiagnostics = (receiptDiagnostics + String(chunk)).slice(-16_000);
-    firstAckInjectedMs ??= /FIRST_ACK_INJECTED_MS=(\d+);/.exec(receiptDiagnostics)?.[1];
+    firstAckInjectedMs ??= /FIRST_ACK_INJECTED_MS=(\d+);/.exec(trace.receiptDiagnostics)?.[1];
   });
   const sockets: StrictSocket[] = [];
   let read: DatabaseSync | undefined;
@@ -916,13 +931,13 @@ RunnerFrameQueue.prototype.enqueue = function(message,bytes) {
     assert.equal(downstreamScopeCount, 60);
     assert.ok(downstreamSkillBytes >= 65536);
     if (receiptReplay) {
-      assert.match(receiptDiagnostics, /RECEIPT_COST=\{"count":4000,/);
-      assert.match(receiptDiagnostics, /INVOCATION_RECEIPTS=64/);
+      assert.match(trace.receiptDiagnostics, /RECEIPT_COST=\{"count":4000,/);
+      assert.match(trace.receiptDiagnostics, /INVOCATION_RECEIPTS=64/);
       assert.equal(read.prepare("SELECT COUNT(*) AS n FROM session_prompt_commands WHERE state='completed' AND revision=3").get()?.n,
         4000, "duplicate receipt replay preserves all terminal command revisions");
-      t.diagnostic(receiptDiagnostics.match(/RECEIPT_COST=.*/)![0]);
+      t.diagnostic(trace.receiptDiagnostics.match(/RECEIPT_COST=.*/)![0]);
     }
-    assert.doesNotMatch(receiptReplay ? receiptDiagnostics : output, /BULK_PRESSURE=.*"paused":true/, "compatible replay must not pause receive");
+    assert.doesNotMatch(receiptReplay ? trace.receiptDiagnostics : output, /BULK_PRESSURE=.*"paused":true/, "compatible replay must not pause receive");
     assert.ok(maxHealthMs < 2000);
     assert.ok(maxPongMs < 2000);
     assert.equal(reconciliationCompleted, true);
