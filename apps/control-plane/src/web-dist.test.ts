@@ -4,6 +4,7 @@ import { test } from "node:test";
 import { join } from "node:path";
 import {
   appShellSecurityHeaders,
+  injectManifestLink,
   injectSameOriginMarker,
   isIndexHtmlPath,
   isPackagedExec,
@@ -241,6 +242,27 @@ test("readWebIndexHtml retains the last complete shell across watched-build race
   assert.match(fresh!, /__WOLLIPOG_SAME_ORIGIN__/u);
   assert.equal(readWebIndexHtml("/web", fresh, () => { throw new Error("ENOENT"); }), fresh);
   assert.equal(readWebIndexHtml("/web", null, () => { throw new Error("ENOENT"); }), null);
+});
+
+test("the HTTP shell links the manifest even when the desktop build stripped it (#5404)", () => {
+  // The desktop bundle's index.html, after stripManifestLink: the apple-touch-icon link survives.
+  const desktop = `<head><link rel="apple-touch-icon" href="/icons/apple-touch-icon.png" /><title>Wollipog</title></head><body></body>`;
+  const linked = injectManifestLink(desktop);
+  assert.equal(linked.match(/rel="manifest"/gu)?.length, 1);
+  assert.ok(linked.indexOf(`<link rel="manifest" href="/manifest.webmanifest" />`) < linked.indexOf("</head>"));
+  assert.equal(injectManifestLink(linked), linked, "idempotent");
+  // The browser build already links it, in any quoting; nothing is added.
+  for (const browser of [
+    `<head><link rel="manifest" href="/manifest.webmanifest" /></head>`,
+    `<head><link href="/manifest.webmanifest" rel='manifest'></head>`,
+    `<head><LINK REL=manifest href="/m.webmanifest"></head>`,
+  ]) assert.equal(injectManifestLink(browser), browser);
+  // A shell with no head is left alone rather than given a stray tag.
+  assert.equal(injectManifestLink("<body></body>"), "<body></body>");
+  // The served shell goes through it.
+  const served = readWebIndexHtml("/web", null, () => desktop)!;
+  assert.match(served, /<link rel="manifest" href="\/manifest\.webmanifest" \/>/u);
+  assert.match(served, /__WOLLIPOG_SAME_ORIGIN__/u);
 });
 
 test("appShellSecurityHeaders hashes inline script bodies and ignores external script tags", () => {

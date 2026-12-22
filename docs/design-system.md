@@ -1603,9 +1603,9 @@ variant by default and offers side by side as a user preference (§6.3).
   and the machine's own manager) and ⋯ **Machine Actions**; under it one §11.3 meta line, the kind
   with its icon, the host (the hostname, or the SSH target), the OS from `osLabel()` and, when
   offline, "Last seen 4m ago". It stays on one line and truncates, the host first. ⋯ holds, in
-  order, Rediscover Agents (native) or Reconnect (SSH), Find Agent Sessions… (online), Connection
-  Details…, and after a separator Delete Machine… (disabled with "Stop the runner to delete." while
-  a native runner is online); Repair Connection… replaces the first two while a native runner is
+  order, Rediscover Agents (online, native or SSH), Reconnect (SSH), Find Agent Sessions… (online),
+  Connection Details…, and after a separator Delete Machine… (disabled with "Stop the runner to
+  delete." while a native runner is online); Repair Connection… leads while a native runner is
   offline, and a viewer's ⋯ holds Connection Details… alone. On a phone the detail bar carries the
   name and the same ⋯ led by Settings…, and the body keeps the badge and the meta line. Under the
   header is at most one lifecycle notice, the first that applies (`machineNoticeKind()`): This

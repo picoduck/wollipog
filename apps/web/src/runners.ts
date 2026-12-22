@@ -341,6 +341,11 @@ export interface InstallHint {
   command?: string;
 }
 
+/** Runners before #5407 told SSH users to reconnect, which interrupts sessions. They already accept
+ * the rediscovery that Machine Actions now offers for every online machine. */
+const LEGACY_REDISCOVER_GUIDANCE =
+  "Select Rediscover for a native Machine, or Reconnect for an SSH Machine after active sessions finish.";
+
 /** An older runner can still send a PowerShell command for a launch that this client knows is
  * unsafe to copy. Protocol v179 cannot attest the guard: both sides of the runner fix use v179. */
 export function harnessUpdateGuidance(
@@ -353,7 +358,7 @@ export function harnessUpdateGuidance(
       /\brun\s+`[^`]+`\s+in\s+PowerShell\b/i.test(guidance)) {
     return "This Windows launch may resolve to a batch wrapper or use legacy PowerShell argument passing. No copyable update command is available for this launch; use the package or version manager that installed this exact copy after stopping sessions using it. Restart and Rediscover before treating the new version as ready.";
   }
-  return guidance;
+  return guidance.replace(LEGACY_REDISCOVER_GUIDANCE, "Select Rediscover Agents in Machine Actions.");
 }
 
 /** Shared neutral fallback for Codex remediation when discovery has no manager guidance. */

@@ -225,7 +225,7 @@ test("⋯ holds the actions in order; an online native runner's Delete Machine�
   }
 });
 
-test("an offline native runner leads ⋯ with Repair Connection…; an SSH machine with Reconnect; a viewer sees Connection Details… only", async () => {
+test("an offline native runner leads ⋯ with Repair Connection…; an online SSH machine with Rediscover Agents and Reconnect; a viewer sees Connection Details… only", async () => {
   const offline = runner("studio", { displayName: "Studio Mac", status: "offline" });
   const native = await mount({ runners: [offline], machineId: "studio" });
   try {
@@ -237,7 +237,7 @@ test("an offline native runner leads ⋯ with Repair Connection…; an SSH machi
   }
   const ssh = await mount({ runners: [buildRunner], boxes: [buildBox], machineId: "build-runner" });
   try {
-    assert.deepEqual(itemLabels(await openMenu(ssh.body)), ["Reconnect", "Find Agent Sessions…", "Connection Details…", "Delete Machine…"]);
+    assert.deepEqual(itemLabels(await openMenu(ssh.body)), ["Rediscover Agents", "Reconnect", "Find Agent Sessions…", "Connection Details…", "Delete Machine…"]);
   } finally {
     await ssh.unmount();
   }
@@ -247,6 +247,43 @@ test("an offline native runner leads ⋯ with Repair Connection…; an SSH machi
     assert.deepEqual(itemLabels(await openMenu(viewer.body)), ["Connection Details…"]);
   } finally {
     await viewer.unmount();
+  }
+});
+
+test("Rediscover Agents on an SSH machine checks its agents without reconnecting it", async () => {
+  const calls: string[] = [];
+  const view = await mount({
+    runners: [buildRunner], boxes: [buildBox], machineId: "build-runner",
+    client: {
+      rediscover: async (runnerId: string) => { calls.push(`rediscover ${runnerId}`); return { ok: true as const }; },
+      reconnectBox: async (boxId: string) => { calls.push(`reconnect ${boxId}`); return { ok: true as const }; },
+    } as Partial<ApiClient>,
+  });
+  try {
+    const rediscover = menuItems(await openMenu(view.body)).find((item) => item.textContent?.includes("Rediscover Agents"))!;
+    await act(async () => rediscover.click());
+    await settle();
+    assert.deepEqual(calls, ["rediscover build-runner"]);
+  } finally {
+    await view.unmount();
+  }
+});
+
+test("an SSH machine whose connection or runner is down offers Reconnect without Rediscover Agents", async () => {
+  const offlineRunner: RunnerView = { ...buildRunner, status: "offline" };
+  for (const [machine, box] of [
+    [offlineRunner, { ...buildBox, status: "offline" }],
+    [offlineRunner, buildBox],
+    [buildRunner, { ...buildBox, status: "deploying" }],
+  ] as [RunnerView, BoxView][]) {
+    const view = await mount({ runners: [machine], boxes: [box], machineId: "build-runner" });
+    try {
+      const labels = itemLabels(await openMenu(view.body));
+      assert.equal(labels[0], "Reconnect", `${box.status} box, ${machine.status} runner`);
+      assert.equal(labels.includes("Rediscover Agents"), false);
+    } finally {
+      await view.unmount();
+    }
   }
 });
 

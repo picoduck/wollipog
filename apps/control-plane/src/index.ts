@@ -319,6 +319,7 @@ import {
   shouldCacheWebIndex,
 } from "./web-dist.js";
 import { appShellHeaders, registerWebAppStatic } from "./web-static.js";
+import { registerServerNameRoutes, registerWebAppManifestRoute } from "./server-name-route.js";
 import { registerApiHttpOptimization } from "./api-http-optimization.js";
 import { normalizeDriverTelemetry, telemetryWindowDays } from "./driver-telemetry.js";
 import { registerUsageRoutes } from "./usage-routes.js";
@@ -1008,6 +1009,8 @@ app.addHook("onResponse", async (req, reply) => {
 const webDist = resolveWebDist();
 if (webDist) {
   registerWebAppStatic(app, webDist);
+  // An explicit route, so it wins over the static wildcard: the manifest carries the Server Name.
+  registerWebAppManifestRoute(app, webDist, db);
   app.log.info(`serving the web app from ${webDist}`);
 } else {
   app.log.info("no web bundle found (run `pnpm --filter @wollipog/web build`) — serving the API only");
@@ -2562,6 +2565,7 @@ registerRemoteAccessRoutes(app, remoteAccess, (req) => {
   const human = requestHuman(req);
   return trustedLoopback(req) && human !== null && (human.role === "owner" || human.role === "admin");
 });
+registerServerNameRoutes(app, db, requestHuman);
 registerInstanceRoute(app, {
   instanceId: () => db.instanceId(),
   displayName: () => db.localIdentityContext().organizationName,

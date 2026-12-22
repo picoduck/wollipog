@@ -81,6 +81,22 @@ fragment at boot — the same pattern as `#pair=`. The worker still has
 **no fetch handler** (see its header comment: caching the shell would strip the request-time
 same-origin marker).
 
+Each control plane installs as its own app, because the manifest's `"id": "/"` resolves against
+the address it was installed from. To tell several apart on one home screen, an owner or admin
+sets **Settings › Network › Installed App › Server Name** (#5404). The control plane then serves
+`/manifest.webmanifest` with `short_name` set to that name and `name` set to
+`Wollipog — <name>`, leaving every other field as built. An unset name serves the built file
+unchanged. The manifest is public (browsers fetch it without credentials), so the name is
+readable by anyone who can reach the address. Installed apps pick up a rename when the browser
+next checks the manifest; reinstalling applies it at once. The Vite dev server serves the static
+file, so the name shows only when the control plane serves the web app.
+
+The desktop build strips the manifest file and its link (§23.6), but the desktop app's control
+plane serves that build to phones over HTTP. For those clients the control plane adds the manifest
+link to the app shell it serves and falls back to a built-in copy of the manifest, so a phone can
+install from a desktop installation too. The Tauri webview loads its own bundled files and sees
+neither.
+
 ## Sequel
 
 Signed webhook and provider-neutral chat-ops automation triggers are now shipped; see
