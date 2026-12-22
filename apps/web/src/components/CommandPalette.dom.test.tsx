@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { fireDomEvent } from "./test-dom-events.js";
-import React, { act, useCallback, useState } from "react";
+import React, { act, useCallback, useLayoutEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { Window } from "happy-dom";
 import type { SessionView, UiSnapshotMessage } from "@wollipog/protocol";
@@ -18,7 +18,7 @@ import { RECENT_SESSIONS_KEY } from "../recent-sessions.js";
 import { saveInstanceStorageValue } from "../instance-storage.js";
 import { shortcutDisplay } from "../shortcuts.js";
 import { CommandPalette, useSearchShortcut } from "./CommandPalette.js";
-import { PALETTE_CATALOG_MAX_AGE_MS } from "./palette-catalog.js";
+import { PALETTE_CATALOG_MAX_AGE_MS } from "../palette-catalog.js";
 import { AppBarSearchProvider, DetailBar, PageHeader } from "./PageHeader.js";
 import { Rail } from "./Rail.js";
 import { useIsMobile } from "./useIsMobile.js";
@@ -95,6 +95,10 @@ async function mount(options: {
   view?: View;
   appBarSearchOnPhoneOnly?: boolean;
   catalog?: () => Promise<{ sessions: SessionView[] }>;
+  /** Called as the palette's first commit lands, before any passive effect runs. */
+  onOpenCommitted?: () => void;
+  /** False leaves the store without its first inventory. */
+  snapshot?: boolean;
   /** The query the palette opens with, as Sessions' Search Transcripts passes it (#2200). */
   initialQuery?: string;
   /** Given, the palette can open the Keyboard Shortcuts reference; each opening records its return target. */
@@ -128,6 +132,7 @@ async function mount(options: {
   }
   function Harness() {
     const [open, setOpen] = useState(false);
+    useLayoutEffect(() => { if (open) options.onOpenCommitted?.(); }, [open]);
     const openPalette = useCallback(() => setOpen(true), []);
     const toggle = useCallback(() => setOpen((value) => !value), []);
     useSearchShortcut(toggle);
@@ -167,7 +172,7 @@ async function mount(options: {
       </ApiProvider>,
     );
   });
-  await act(async () => {
+  if (options.snapshot !== false) await act(async () => {
     socket.push(snapshot(SESSIONS));
   });
   cleanup(async () => {
@@ -515,7 +520,7 @@ test("closing the palette after its phone opener was removed across 760px return
   }
 });
 
-test("a credential change removes the previous person's sessions from the open palette for good", async () => {
+test("a credential change closes the palette, and nothing it read is shown to the next person", async () => {
   storeDeviceToken("first-person-token-0001");
   const reads: Array<(value: { sessions: SessionView[] }) => void> = [];
   const h = await mount({ catalog: () => new Promise((resolve) => { reads.push(resolve); }) });
@@ -527,50 +532,89 @@ test("a credential change removes the previous person's sessions from the open p
     domWindow.dispatchEvent(new domWindow.Event(DEVICE_TOKEN_CHANGED_EVENT));
   });
   const text = () => h.palette()?.textContent ?? "";
+  const open = async () => {
+    await h.key(h.doc.body, "k", { ctrlKey: true });
+    await h.type("quarterly");
+  };
   await act(async () => {
     h.socket.push({ type: "session_upsert", session: session("s-private", "Private quarterly budget") } as never);
   });
-  await h.key(h.doc.body, "k", { ctrlKey: true });
-  await h.type("quarterly");
+  await open();
   await answer(0, "First quarterly plan");
-  assert.match(text(), /First quarterly plan/);
-  assert.match(text(), /Private quarterly budget/);
+  await settle(250);
+  await act(async () => { h.searches[0]!.resolve([{ sessionId: "s-x", snippet: "secret ⟪quarterly⟫", title: "Notes" }]); });
+  for (const title of [/First quarterly plan/, /Private quarterly budget/, /secret quarterly/]) assert.match(text(), title);
 
+  // At once: no snapshot for the new person has arrived.
   await pair("second-person-token-002");
-  assert.doesNotMatch(text(), /First quarterly plan/);
-  assert.equal(reads.length, 2, "the open palette reads again as the new person");
-  // The new person's snapshot omits the private live session, while their catalog is still loading.
+  assertNoDomNode(h.palette());
   await act(async () => { h.socket.push(snapshot(SESSIONS)); });
-  assert.doesNotMatch(text(), /Private quarterly budget/);
+  await open();
+  assert.equal(reads.length, 2, "the next open reads again as the new person");
+  assert.doesNotMatch(text(), /First quarterly plan|Private quarterly budget|secret/);
 
   // The credential changes again before that read answers. Its answer arrives before this tab hears.
   storeDeviceToken("third-person-token-0003");
   await answer(1, "Second quarterly plan");
   assert.doesNotMatch(text(), /Second quarterly plan/);
   await pair("third-person-token-0003");
+  assertNoDomNode(h.palette());
+  await open();
   await answer(2, "Third quarterly plan");
   assert.match(text(), /Third quarterly plan/);
 });
 
 test("a reused catalog neither rolls back nor restores live sessions", async () => {
   let reads = 0;
-  const h = await mount({ catalog: async () => { reads += 1; return { sessions: SESSIONS }; } });
+  const h = await mount({
+    catalog: async () => { reads += 1; return { sessions: [...SESSIONS,
+      session("s-old", "Old archived plan", { archived: true }),
+      session("s-listed", "Deleted while listed", { archived: true })] }; },
+  });
   const text = () => h.palette()?.textContent ?? "";
   await h.key(h.doc.body, "k", { ctrlKey: true });
+  await h.type("Old archived");
+  assert.match(text(), /repo · /);
+  await h.type("Deleted while listed");
+  assert.match(text(), /repo · /);
+  await act(async () => { h.socket.push({ type: "session_removed", sessionId: "s-listed" } as never); });
+  assert.doesNotMatch(text(), /repo · /, "a deleted archived session leaves an open palette");
   await h.key(h.input(), "Escape");
   await act(async () => {
     h.socket.push({ type: "session_upsert", session: session("s-login", "Login bug fixed", { updatedAt: 9 }) } as never);
     h.socket.push({ type: "session_removed", sessionId: "s-docs" } as never);
+    // Unarchived, then deleted while this client was disconnected: only the next snapshot says so.
+    h.socket.push({ type: "session_upsert", session: session("s-old", "Old archived plan") } as never);
+    h.socket.push(snapshot(SESSIONS.filter(({ id }) => id !== "s-docs")
+      .map((row) => row.id === "s-login" ? session("s-login", "Login bug fixed", { updatedAt: 9 }) : row)));
   });
   await h.key(h.doc.body, "k", { ctrlKey: true });
   assert.equal(reads, 1, "the second open reuses the catalog");
-  await h.type("Write the docs");
-  assert.doesNotMatch(text(), /repo · /, "the removed session is not listed");
-  assert.equal(h.stored("s-docs"), undefined);
+  for (const [id, title] of [["s-docs", "Write the docs"], ["s-old", "Old archived plan"]] as const) {
+    await h.type(title);
+    assert.doesNotMatch(text(), /repo · /, `${id} is not listed`);
+    await h.key(h.input(), "Enter");
+    assert.equal(h.stored(id), undefined);
+    if (!h.palette()) await h.key(h.doc.body, "k", { ctrlKey: true });
+  }
   await h.type("Login bug fixed");
   await h.key(h.input(), "Enter");
   assert.deepEqual(h.view(), { name: "session", id: "s-login" });
   assert.equal(h.stored("s-login")?.title, "Login bug fixed");
+});
+
+test("live sessions come from the catalog while the store has no current inventory", async () => {
+  const h = await mount({ snapshot: false });
+  const text = () => h.palette()?.textContent ?? "";
+  await h.key(h.doc.body, "k", { ctrlKey: true });
+  await h.type("Write the docs");
+  assert.match(text(), /repo · /, "before the first snapshot");
+  await act(async () => { h.socket.push(snapshot(SESSIONS.filter(({ id }) => id === "s-other"))); });
+  assert.doesNotMatch(text(), /repo · /, "the snapshot says it is gone");
+  await act(async () => { h.socket.onclose?.({ code: 1006 }); });
+  assert.match(text(), /repo · /, "after the socket closed");
+  await h.key(h.input(), "Enter");
+  assert.equal(h.stored("s-docs")?.title, "Write the docs");
 });
 
 test("archived sessions leave an open palette when their catalog expires", async (t) => {
@@ -596,19 +640,30 @@ test("archived sessions leave an open palette when their catalog expires", async
   assert.doesNotMatch(text(), /Deleted since/);
 });
 
-test("a credential change clears transcript hits and searches again as the new person", async () => {
-  storeDeviceToken("first-person-token-0001");
-  const h = await mount({ initialQuery: "zebra" });
-  const text = () => h.palette()?.textContent ?? "";
-  await h.key(h.doc.body, "k", { ctrlKey: true });
-  await settle(250);
-  await act(async () => { h.searches[0]!.resolve([{ sessionId: "s-x", snippet: "a private ⟪zebra⟫", title: "Zoo notes" }]); });
-  assert.match(text(), /private/);
-  await act(async () => {
-    storeDeviceToken("second-person-token-002");
-    domWindow.dispatchEvent(new domWindow.Event(DEVICE_TOKEN_CHANGED_EVENT));
+test("a catalog that expires between a render and its effects does not stay on screen", async (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1_000_000 });
+  let reads = 0;
+  let committed = () => {};
+  const h = await mount({
+    initialQuery: "Deleted",
+    onOpenCommitted: () => committed(),
+    catalog: async () => {
+      reads += 1;
+      if (reads > 1) throw new Error("offline");
+      return { sessions: [session("s-old", "Deleted since", { archived: true })] };
+    },
   });
-  assert.doesNotMatch(text(), /private/);
-  await settle(250);
-  assert.deepEqual(h.searches.map((search) => search.query), ["zebra", "zebra"]);
+  await h.key(h.doc.body, "k", { ctrlKey: true });
+  assert.match(h.palette()!.textContent!, /Deleted since/);
+  await h.key(h.input(), "Escape");
+  t.mock.timers.setTime(1_000_000 + PALETTE_CATALOG_MAX_AGE_MS - 1);
+  let shown = "";
+  committed = () => {
+    shown ||= h.palette()?.textContent ?? "";
+    t.mock.timers.setTime(1_000_000 + PALETTE_CATALOG_MAX_AGE_MS);
+  };
+  await h.key(h.doc.body, "k", { ctrlKey: true });
+  assert.match(shown, /Deleted since/, "the first commit listed it");
+  assert.doesNotMatch(h.palette()!.textContent!, /Deleted since/);
+  assert.equal(reads, 2);
 });

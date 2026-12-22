@@ -3546,14 +3546,13 @@ const SEARCH_ROW_OWNER_SCAN_KEY = "session_events_fts_owner_scan";
  * the first row, because an older build can reuse a lower row id. Indexing them here would hold up
  * startup for seconds on a large database, longer than the desktop app waits for the server. */
 function prepareSearchRowOwners(db: DatabaseSync): void {
+  // An older build deletes sessions without their entry here, which nothing else would record.
+  db.exec("DELETE FROM session_search_sessions WHERE session_id NOT IN (SELECT id FROM sessions)");
   const state = db.prepare("SELECT last_rowid, owned_through FROM fts_state WHERE id=1").get() as
     { last_rowid: number; owned_through: number | null };
   if (state.owned_through === state.last_rowid) return;
-  const top = (db.prepare("SELECT rowid FROM session_events_fts ORDER BY rowid DESC LIMIT 1").get() as
+  const end = (db.prepare("SELECT rowid FROM session_events_fts ORDER BY rowid DESC LIMIT 1").get() as
     { rowid: number } | undefined)?.rowid ?? 0;
-  // With no rows left, the backfill still has to drop sessions an older build deleted.
-  const leftovers = db.prepare("SELECT 1 FROM session_search_sessions LIMIT 1").get() !== undefined;
-  const end = top || (leftovers ? 1 : 0);
   db.exec("BEGIN");
   try {
     db.prepare("INSERT OR REPLACE INTO control_plane_metadata (key, value) VALUES (?, ?)")
@@ -22736,10 +22735,6 @@ export class ControlPlaneDb {
          WHERE search.rowid>CAST(? AS INTEGER) AND search.rowid<=CAST(? AS INTEGER)`).run(scan.cursor, cursor);
       this.stmt("INSERT OR REPLACE INTO control_plane_metadata (key, value) VALUES (?, ?)")
         .run(SEARCH_ROW_OWNER_SCAN_KEY, JSON.stringify({ cursor, end: scan.end }));
-      // An older build deletes sessions without their entry here.
-      if (cursor >= scan.end) {
-        this.db.exec("DELETE FROM session_search_sessions WHERE session_id NOT IN (SELECT id FROM sessions)");
-      }
       return { pending: cursor < scan.end };
     });
   }

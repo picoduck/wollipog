@@ -32,6 +32,7 @@ import { reconcileQuestionDrafts, warmQuestionDraftCache } from "./question-draf
 import { CONTROL_PLANE_WS } from "./config.js";
 import { expireFollowTailAnchor, hasSavedFollowTailAnchor } from "./useFollowTail.js";
 import { LruMap } from "./lru-map.js";
+import { supersedePaletteSessions } from "./palette-catalog.js";
 import { DEVICE_TOKEN_CHANGED_EVENT, deviceToken } from "./device-token.js";
 import {
   createBrowserUiConnection,
@@ -3181,6 +3182,7 @@ export function StoreProvider({
             }
           } else if (msg.type === "session_removed") {
             backgroundInventories.delete(msg.sessionId);
+            supersedePaletteSessions([msg.sessionId]);
           }
           store.receiveFrame(msg, Date.now());
           if (msg.type === "assistant_thread_upsert") announceAssistantThread(msg.thread);
@@ -3189,6 +3191,7 @@ export function StoreProvider({
             : msg.type === "session_upsert"
               ? [msg.session]
               : [];
+          supersedePaletteSessions(sessions.filter((session) => !session.archived).map((session) => session.id));
           const completeInventory = msg.type === "snapshot" && msg.sessionsComplete !== false ||
             msg.type === "session_snapshot_page" && msg.complete;
           sendDueBackgroundObservations(msg.type === "session_snapshot_page" && msg.complete

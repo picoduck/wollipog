@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { SessionView } from "@wollipog/protocol";
-import { storeDeviceToken } from "../device-token.js";
-import { cachedPaletteCatalog, PALETTE_CATALOG_MAX_AGE_MS, refreshPaletteCatalog } from "./palette-catalog.js";
+import { storeDeviceToken } from "./device-token.js";
+import { cachedPaletteCatalog, PALETTE_CATALOG_MAX_AGE_MS, refreshPaletteCatalog, supersedePaletteSessions } from "./palette-catalog.js";
 
 const session = (id: string) => ({ id, title: id, archived: true }) as unknown as SessionView;
 
@@ -85,9 +85,17 @@ test("a catalog read with a replaced credential is never returned, even when it 
   assert.deepEqual(ids(api, later), ["second"]);
 });
 
-test("the catalog holds archived sessions only", async () => {
-  const live = { ...session("live"), archived: false };
-  const api = client([async () => ({ sessions: [live, session("archived")] })]);
-  await refreshPaletteCatalog(api);
-  assert.deepEqual(ids(api), ["archived"]);
+test("sessions the store speaks for leave the catalog, including during a read", async () => {
+  let finish!: (value: { sessions: SessionView[] }) => void;
+  const api = client([() => new Promise((resolve) => { finish = resolve; })]);
+  const read = refreshPaletteCatalog(api);
+  supersedePaletteSessions(["a"]);
+  finish({ sessions: [session("a"), session("b"), session("c")] });
+  await read;
+  assert.deepEqual(ids(api), ["b", "c"]);
+  const before = cachedPaletteCatalog(api);
+  supersedePaletteSessions(["unknown"]);
+  assert.equal(cachedPaletteCatalog(api), before, "an unrelated session changes nothing");
+  supersedePaletteSessions(["c"]);
+  assert.deepEqual(ids(api), ["b"]);
 });
