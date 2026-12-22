@@ -2023,6 +2023,9 @@ test("review session commands map to the session's own review session tools (#33
     assert.equal(await invoke(["review", "session", "run", "--repo", "picoduck/wollipog", "--pr", "3368", "--head", head, "--brief-file", brief,
       "--full-reason", "Rebased onto main", "--json"]), 0);
     assert.equal(JSON.parse(last().body!).fullReason, "Rebased onto main");
+    assert.equal(await invoke(["review", "session", "run", "--repo", "picoduck/wollipog", "--pr", "3368", "--head", head,
+      "--brief-file", brief, "--recovery-occurrence-id", "wd_test", "--json"]), 0);
+    assert.equal(JSON.parse(last().body!).recoveryOccurrenceId, "wd_test");
     const contributor = ["review", "session", "run", "--repo", "picoduck/wollipog", "--pr", "3368", "--head", head,
       "--brief-file", brief, "--mode", "contributor", "--reviewer", "codex", "--model", "gpt-6.1-sol", "--effort", "high", "--json"];
     assert.equal(await invoke(contributor), 0);

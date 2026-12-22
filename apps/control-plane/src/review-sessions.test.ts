@@ -1474,6 +1474,167 @@ test("a runner that no longer supports review sessions settles its unfinished re
   } finally { h.db.close(); }
 });
 
+function exhaustedAttempts(h: ReturnType<typeof harness>, round = 1) {
+  let lastReviewSessionId = "";
+  for (const [index, failureClass] of ["snapshot", "tool_policy"].entries()) {
+    const attempt = h.svc.requestReviewSession("s1", request(round > 1 ? { fullReason: "Recheck" } : {}));
+    assert.ok(attempt.data, attempt.error);
+    lastReviewSessionId = attempt.data.reviewSessionId;
+    h.svc.onReviewSessionUpdate("r", { type: "review_session_update", sessionId: lastReviewSessionId, state: "failed",
+      round: { ...ROUND, round, attempt: index + 1 },
+      verdict: { valid: false, consumed: true, effectiveVote: null, failureClass, validationErrors: [] } } as never);
+  }
+  const pr = request().pullRequest;
+  assert.equal(h.db.reviewSessions.history("s1", pr).validRounds, round - 1);
+  return { requestId: "recover", resourceKey: `review_attempt_recovery:${lastReviewSessionId}`, resourceSnapshot: {
+    category: "review_attempt_recovery" as const, repository: pr.repository, pullRequest: pr.number, headSha: HEAD,
+    epoch: 1, round, lastReviewSessionId, reason: "Snapshot and reviewer configuration corrected.",
+  } };
+}
+
+for (const campaign of [false, true]) {
+  test(`owner recovery spends once without campaign recovery or valid rounds (campaign=${campaign})`, async () => {
+    const h = harness({ campaign });
+    try {
+      if (campaign) h.enableCampaign();
+      const ask = exhaustedAttempts(h);
+      if (campaign) assert.deepEqual(h.db.campaignRecovery.pullRequestRecords("root", ask.resourceSnapshot.repository, ask.resourceSnapshot.pullRequest), []);
+      assert.match(h.svc.requestReviewSession("s1", request()).error!, /both counted attempts/u);
+      assert.equal(h.svc.createWorkflowDecision("s2", ask).ok, false);
+      for (const change of [{ epoch: 2 }, { round: 2 }, { headSha: BASE }, { failures: [] }]) {
+        assert.equal(h.svc.createWorkflowDecision("s1", { ...ask, resourceSnapshot: { ...ask.resourceSnapshot, ...change } }).ok, false);
+      }
+      const created = h.svc.createWorkflowDecision("s1", ask);
+      assert.ok(created.data, created.error);
+      const { occurrenceId, resourceSnapshot, authority } = created.data;
+      assert.equal(authority, "human");
+      assert.ok(resourceSnapshot.category === "review_attempt_recovery");
+      assert.deepEqual(resourceSnapshot.failures?.map(f => f.failureClass), ["snapshot", "tool_policy"]);
+      assert.equal(h.svc.createWorkflowDecision("s1", ask).data?.occurrenceId, occurrenceId);
+      const retry = request({ recoveryOccurrenceId: occurrenceId });
+      assert.equal(h.svc.requestReviewSession("s1", retry).ok, false);
+      assert.equal(h.svc.approve("s1", occurrenceId, "approve", { kind: "human", id: "other" }).ok, false);
+      const approved = h.svc.approve("s1", occurrenceId, "approve", { kind: "human", id: h.db.localIdentityContext().userId });
+      assert.ok(approved.ok, approved.error);
+      assert.equal((await h.svc.consumeWorkflowDecision("s1", occurrenceId, { resourceSnapshot })).ok, false);
+      assert.equal(h.svc.requestReviewSession("s1", { ...retry, headSha: BASE }).ok, false);
+      assert.equal(h.svc.requestReviewSession("s2", retry).ok, false);
+      const result = h.svc.requestReviewSession("s1", retry);
+      assert.ok(result.data, result.error);
+      const id = result.data.reviewSessionId;
+      assert.equal(h.db.workflowDecisionByOccurrence(occurrenceId)?.status, "consumed");
+      h.setOnline(false);
+      assert.equal(h.svc.requestReviewSession("s1", retry).data?.reviewSessionId, id);
+      h.setOnline(true);
+      assert.equal(h.svc.createWorkflowDecision("s1", ask).data?.status, "consumed");
+      const launch = h.starts().at(-1)!.spec;
+      assert.deepEqual(launch.review?.history?.recovery, { epoch: 1, round: 1, attempt: 3, headSha: HEAD });
+      assert.equal(launch.review?.history?.attemptsPerRound, 2);
+      assert.equal(launch.config?.permissionMode, "read-only");
+      if (campaign) assert.ok(h.db.campaignBudgets.allocation(id));
+      h.svc.onReviewSessionUpdate("r", { type: "review_session_update", sessionId: id, state: "completed",
+        output: report(HEAD, { vote: "UPVOTE", findings: [] }), round: { ...ROUND, attempt: 3 },
+        verdict: { ...VALID, effectiveVote: "UPVOTE" } } as never);
+      assert.equal(h.db.reviewSessions.history("s1", retry.pullRequest).lastValid?.vote, "UPVOTE");
+      assert.equal(h.svc.requestReviewSession("s1", retry).data?.reviewSessionId, id);
+      assert.equal(h.starts().length, 3);
+    } finally { h.db.close(); }
+  });
+}
+
+test("an undelivered recovery launch spends and audits once even after reconnect", () => {
+  const h = harness();
+  try {
+    const occurrenceId = h.svc.createWorkflowDecision("s1", exhaustedAttempts(h)).data!.occurrenceId;
+    assert.ok(h.svc.approve("s1", occurrenceId, "approve", { kind: "human", id: h.db.localIdentityContext().userId }).ok);
+    const retry = request({ recoveryOccurrenceId: occurrenceId });
+    h.setDeliver(false);
+    assert.match(h.svc.requestReviewSession("s1", retry).error!, /disconnected/u);
+    h.setDeliver(true);
+    assert.equal(h.db.workflowDecisionByOccurrence(occurrenceId)?.status, "consumed");
+    assert.equal(h.svc.requestReviewSession("s1", retry).data?.state, "failed");
+    assert.equal(h.svc.governanceAudit("s1").filter(entry => entry.requestId === occurrenceId && entry.outcome === "consumed").length, 1);
+    assert.equal(h.starts().length, 2);
+  } finally { h.db.close(); }
+});
+
+test("full re-review recovery on an unchanged downvoted head needs its reason before spending", () => {
+  const h = harness();
+  try {
+    const first = requested(h);
+    h.svc.onReviewSessionUpdate("r", { type: "review_session_update", sessionId: first.reviewSessionId,
+      state: "completed", output: report(), round: ROUND, verdict: VALID } as never);
+    const occurrenceId = h.svc.createWorkflowDecision("s1", exhaustedAttempts(h, 2)).data!.occurrenceId;
+    assert.ok(h.svc.approve("s1", occurrenceId, "approve", { kind: "human", id: h.db.localIdentityContext().userId }).ok);
+    const retry = request({ recoveryOccurrenceId: occurrenceId });
+    assert.match(h.svc.requestReviewSession("s1", retry).error!, /fullReason/u);
+    assert.equal(h.db.workflowDecisionByOccurrence(occurrenceId)?.status, "approved");
+    assert.ok(h.svc.requestReviewSession("s1", { ...retry, fullReason: "Recheck" }).ok);
+    assert.equal(h.starts().at(-1)?.spec.review?.history?.recovery?.round, 2);
+  } finally { h.db.close(); }
+});
+
+test("recovery spent before preparation failure cannot mint another retry or supply merge evidence", () => {
+  const h = harness();
+  try {
+    const ask = exhaustedAttempts(h);
+    const occurrenceId = h.svc.createWorkflowDecision("s1", ask).data!.occurrenceId;
+    assert.ok(h.svc.approve("s1", occurrenceId, "approve", { kind: "human", id: h.db.localIdentityContext().userId }).ok);
+    const retry = request({ recoveryOccurrenceId: occurrenceId });
+    const id = h.svc.requestReviewSession("s1", retry).data!.reviewSessionId;
+    h.svc.onReviewSessionUpdate("r", { type: "review_session_update", sessionId: id, state: "failed" });
+    assert.equal(h.svc.createWorkflowDecision("s1", { ...ask, requestId: "again" }).ok, false);
+    assert.equal(h.svc.requestReviewSession("s1", retry).data?.reviewSessionId, id);
+    assert.equal(h.svc.requestReviewSession("s1", request()).ok, false);
+    assert.equal(h.db.reviewSessions.mergeEvidence("s1", mergeSnapshot(id))?.status, "refused");
+    assert.equal(h.starts().length, 3);
+  } finally { h.db.close(); }
+});
+
+test("an uncounted recovery failure stops the round and cannot be covered by another approval", () => {
+  const h = harness();
+  try {
+    const ask = exhaustedAttempts(h);
+    const occurrenceId = h.svc.createWorkflowDecision("s1", ask).data!.occurrenceId;
+    const second = h.svc.createWorkflowDecision("s1", { ...ask, requestId: "replacement" }).data!;
+    assert.equal(h.svc.requestReviewSession("s1", request({ recoveryOccurrenceId: occurrenceId })).ok, false);
+    assert.ok(h.svc.approve("s1", second.occurrenceId, "approve", { kind: "human", id: h.db.localIdentityContext().userId }).ok);
+    const retry = request({ recoveryOccurrenceId: second.occurrenceId });
+    const id = h.svc.requestReviewSession("s1", retry).data!.reviewSessionId;
+    h.svc.onReviewSessionUpdate("r", { type: "review_session_update", sessionId: id, state: "failed",
+      round: { ...ROUND, attempt: 3 }, verdict: { valid: false, consumed: false, effectiveVote: null, failureClass: "timeout",
+        validationErrors: [] } } as never);
+    assert.equal(h.db.reviewSessions.view(id)?.recoveryOccurrenceId, second.occurrenceId);
+    assert.equal(h.db.reviewSessions.history("s1", retry.pullRequest).consumedInLastRound, 2);
+    assert.equal(h.svc.createWorkflowDecision("s1", { ...ask, requestId: "again", resourceKey: `review_attempt_recovery:${id}`,
+      resourceSnapshot: { ...ask.resourceSnapshot, lastReviewSessionId: id } }).ok, false);
+    assert.equal(h.svc.requestReviewSession("s1", request()).ok, false);
+    assert.equal(h.starts().length, 3);
+  } finally { h.db.close(); }
+});
+
+test("old peers and a newer planned round block recovery", () => {
+  for (const protocol of [445, PROTOCOL_VERSION]) {
+    const h = harness({ protocol });
+    try {
+      const ask = exhaustedAttempts(h);
+      const result = h.svc.createWorkflowDecision("s1", ask);
+      if (protocol === 445) {
+        assert.equal(result.ok, false);
+        assert.match(result.error!, /Update and restart the runner/u);
+        assert.equal(result.capabilityRequirement?.requiredRunnerProtocolVersion, 446);
+        continue;
+      }
+      const occurrence = result.data!.occurrenceId;
+      const changed = h.svc.requestReviewSession("s1", request({ headSha: BASE })).data!;
+      h.svc.onReviewSessionUpdate("r", { type: "review_session_update", sessionId: changed.reviewSessionId,
+        state: "failed", round: { ...ROUND, epoch: 2 } } as never);
+      assert.equal(h.svc.approve("s1", occurrence, "approve", { kind: "human", id: h.db.localIdentityContext().userId }).ok, false);
+      assert.equal(h.db.workflowDecisionByOccurrence(occurrence)?.status, "revoked");
+    } finally { h.db.close(); }
+  }
+});
+
 /** Four valid DOWNVOTE rounds of epoch 1 for s1: its review run's round budget is used. */
 function exhaustRounds(h: ReturnType<typeof harness>): void {
   for (let round = 1; round <= 4; round += 1) {

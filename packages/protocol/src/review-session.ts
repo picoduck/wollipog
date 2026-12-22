@@ -64,6 +64,8 @@ export interface ReviewSessionLink {
 }
 
 export interface ReviewSessionRequest {
+  /** Explicit single-use owner decision. Repeating it returns the recorded session. */
+  recoveryOccurrenceId?: string;
   /** Review-only admission; never grants publication or merge authority. */
   mode?: "contributor";
   reviewer?: { harness: SessionReviewHarness; model: string; effort: string };
@@ -91,6 +93,8 @@ export interface ReviewSessionAdmission {
 /** A review session as its requester sees it. `output` is the reviewer's final structured output
  * exactly as returned: it is not validated against the review contract in this phase. */
 export interface ReviewSessionView {
+  /** The spent owner approval, including on a failure before planning. */
+  recoveryOccurrenceId?: string;
   admission?: ReviewSessionAdmission;
   reviewSessionId: string;
   requesterSessionId: string;

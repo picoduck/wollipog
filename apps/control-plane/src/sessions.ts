@@ -1060,6 +1060,9 @@ function workflowDecisionResolutionPrompt(decision: WorkflowDecisionView): strin
       "Pass this exact action to consume_workflow_decision with the unchanged approved resourceSnapshot before executing it. " +
         "This command is informational; it is not armed until consumption succeeds.",
     ] : []),
+    ...(decision.category === "review_attempt_recovery" ? [decision.status === "approved"
+      ? "Pass this occurrenceId as recoveryOccurrenceId to request_review_session for the original PR and head. Do not consume separately. Stop if it fails."
+      : "Do not retry the review under this decision."] : []),
     ...(decision.category === "campaign_follow_up_admission" ? [decision.status === "approved"
       ? "Repeat the same request for that follow-up; the campaign applies it once and consumes this approval. Do not call consume_workflow_decision."
       : "Do not repeat that request for that follow-up: it stays refused."] : []),
@@ -1146,6 +1149,7 @@ function ownerKeptTargets(category: WorkflowDecisionCategory, resourceKey: strin
         `:-${[...snapshot.removals].sort((a, b) => a - b).join(",")}`);
       break;
     case "pr_merge":
+    case "review_attempt_recovery":
     case "review_round_extension":
       targets.push(`${snapshot.category}:${snapshot.repository.toLowerCase()}#${snapshot.pullRequest}`);
       break;
@@ -1256,7 +1260,9 @@ function reviewContinuationOutcome(review: ReviewSessionView, role: LocationSwit
     `[Wollipog Cross-Model Review — ${review.reviewSessionId}]`,
     `${reviewer} of ${head}${round} ended with ${outcome}.`,
     ...(review.snapshotFailure ? [formatReviewSnapshotFailure(review.snapshotFailure)] : []),
-    ...(atLimit ? [
+    ...(review.recoveryOccurrenceId && !verdict?.valid ? [
+      "The owner-authorized review attempt was spent without a valid review. Stop and report the blocker. Do not retry or merge.",
+    ] : atLimit ? [
       "More rounds need a review_round_extension workflow decision (request_workflow_decision) naming this epoch, " +
         "the rounds it used, the open blocking findings of its last valid round, the head to review, 1 to 4 extra " +
         "rounds and why. Once its owner approves it, request the review again.",
@@ -1537,7 +1543,7 @@ export function normalizeWorkflowDecisionSnapshot(
     }
     return ok(normalized);
   }
-  if (!WORKFLOW_DECISION_CATEGORIES.includes(category as typeof WORKFLOW_DECISION_CATEGORIES[number])) {
+  if (category !== "review_attempt_recovery" && !WORKFLOW_DECISION_CATEGORIES.includes(category as typeof WORKFLOW_DECISION_CATEGORIES[number])) {
     return fail("unknown workflow decision category");
   }
   const repository = () => boundedDecisionString(value.repository, 256) &&
@@ -1641,7 +1647,7 @@ export function normalizeWorkflowDecisionSnapshot(
         removeSourceBranch: value.removeSourceBranch as boolean,
       } : {}) });
   }
-  if (category === "review_round_extension") {
+  if (category === "review_attempt_recovery" || category === "review_round_extension") {
     // The shape only; the requester's review run is checked against it when it is requested. A
     // GitLab merge request's run is named by host and full namespace (v244, #3539).
     const repo = repository() ?? (campaignRepositoryLocation(value.repository)?.forge === "gitlab"
@@ -1651,6 +1657,16 @@ export function normalizeWorkflowDecisionSnapshot(
       Number.isSafeInteger(candidate) && (candidate as number) >= min && (candidate as number) <= max ? candidate as number : null;
     const pullRequest = count(value.pullRequest, 1, Number.MAX_SAFE_INTEGER);
     const epoch = count(value.epoch, 1, 10_000);
+    if (category === "review_attempt_recovery") {
+      const round = count(value.round, 1, 1000);
+      if (!repo || !headSha || !pullRequest || !epoch || !round || !boundedDecisionString(value.lastReviewSessionId, 128) ||
+          !boundedDecisionString(value.reason, 1000) || Object.keys(value).some(key =>
+            !["category", "repository", "pullRequest", "epoch", "round", "headSha", "lastReviewSessionId", "reason"].includes(key))) {
+        return fail("Review attempt recovery needs the exact PR, epoch, round, head, last review session ID and what was fixed.");
+      }
+      return ok({ category, repository: repo, pullRequest, epoch, round, headSha,
+        lastReviewSessionId: value.lastReviewSessionId, reason: value.reason });
+    }
     const roundsUsed = count(value.roundsUsed, 1, 1000);
     const blockingFindings = count(value.blockingFindings, 0, 1000);
     const extraRounds = count(value.extraRounds, 1, 4);
@@ -4508,7 +4524,7 @@ export class SessionsService {
         firstMessage?: { derivedLimits: import("@wollipog/protocol").FullControlDerivedLimits };
       });
       /** Internal only (#3368): this session is a review of the requester's pull request. */
-      review?: { policy: ReviewLaunchPolicy };
+      review?: { policy: ReviewLaunchPolicy; recoveryId?: string };
       /** Internal only (#4663): this session backs a Wollipog Assistant thread, so its role is
        * `assistant`. Only the owner's thread creation passes it; request JSON cannot. */
       assistantThread?: { threadId: string; stagedSessionId?: string };
@@ -5759,6 +5775,8 @@ export class SessionsService {
         return this.db.createDelegatedImageReviewSession(sessionInput, imageReview);
       }
       return policy ? this.db.createReviewSession(sessionInput, {
+        ...(creationContext?.review?.recoveryId && policy.history?.recovery
+          ? { recovery: { occurrenceId: creationContext.review.recoveryId, plan: policy.history.recovery } } : {}),
         requesterSessionId: policy.requesterSessionId, pullRequest: policy.pullRequest,
         headSha: policy.headSha, reviewer: policy.harness,
         roundBudget: policy.history?.roundBudget ?? policy.configuration?.roundBudget,
@@ -11797,6 +11815,16 @@ export class SessionsService {
     return this.db.reviewSessions.isReviewSession(sessionId) ? `A review session ${action}.` : null;
   }
 
+  private currentReviewRecovery(session: SessionView, decision: WorkflowDecisionView): boolean {
+    const target = decision.resourceSnapshot;
+    const controller = this.workflowDecisionController(session, decision.category);
+    if (target.category !== "review_attempt_recovery" || decision.sessionId !== session.id ||
+        !controller || controller.session.id !== decision.controllingSessionId || isTerminal(controller.session.status) ||
+        !this.workflowDecisionAuthorityCurrent(controller.session, controller.policy, decision)) return false;
+    const failures = this.db.reviewSessions.recoveryFailures(session.id, target);
+    return !!failures && JSON.stringify(failures) === JSON.stringify(target.failures);
+  }
+
   /**
    * #3368: a session requests a review session of its own pull request at its pushed head. The
    * reviewer is the other model family, launched by the session's runner outside the session's
@@ -11811,7 +11839,7 @@ export class SessionsService {
     if (this.db.reviewSessions.isReviewSession(session.id)) return fail("A review session cannot request a review.", 409);
     const pullRequest = request?.pullRequest;
     if (!request || typeof request !== "object" || Array.isArray(request) ||
-        Object.keys(request).some((key) => !["pullRequest", "headSha", "brief", "fullReason", "mode", "reviewer"].includes(key)) ||
+        Object.keys(request).some((key) => !["pullRequest", "headSha", "brief", "fullReason", "mode", "reviewer", "recoveryOccurrenceId"].includes(key)) ||
         !pullRequest || typeof pullRequest !== "object" || Object.keys(pullRequest).some((key) => !["repository", "number"].includes(key)) ||
         typeof pullRequest.repository !== "string" ||
         // A GitHub `owner/name`, or (v244, #3539) a GitLab `<host>/group[/subgroup…]/project`.
@@ -11843,6 +11871,14 @@ export class SessionsService {
     }
     if (session.archived || isTerminal(session.status)) return fail("an archived or finished session cannot request a review", 409);
     // A repository a first-message limit leaves out gets no campaign work, reviews included (#4117).
+    const recoveryId = request.recoveryOccurrenceId;
+    if (recoveryId !== undefined) {
+      if (!boundedDecisionString(recoveryId, 128)) return fail("Invalid recovery occurrence ID.", 400);
+      // Lost responses are reads, even when the runner is offline or the allowance is now spent.
+      const recorded = this.db.reviewSessions.recovered(recoveryId);
+      if (recorded && recorded.requesterSessionId === session.id && recorded.headSha === request.headSha &&
+          recorded.pullRequest.repository === pullRequest.repository && recorded.pullRequest.number === pullRequest.number) return ok(recorded);
+    }
     const reviewRoot = this.db.campaignRootForMember(session.id);
     if (reviewRoot && campaignRepositoryOutsideLimit(this.db.getSession(reviewRoot)?.orchestratorPolicy, pullRequest.repository)) {
       return fail(`The owner's first message limited this campaign to other repositories, so ${pullRequest.repository} gets no campaign review.`, 409);
@@ -11887,6 +11923,33 @@ export class SessionsService {
       return fail(`The ${label} reviewer is unavailable on this session's runner${why ? `: ${why}` : ""}.`, 409);
     }
     if (!this.hub.isRunnerOnline(session.runnerId)) return fail("this session's runner is offline; request the review again once it reconnects", 409);
+    // A downgrade to pre-run peers must never turn an exhausted round into an untracked full review.
+    if (!runnerSupportsProtocol(runner?.protocolVersion, "reviewRuns")) {
+      const run = this.db.reviewSessions.history(session.id, pullRequest);
+      if (!run.lastAttempt?.valid && run.consumedInLastRound >= run.attemptsPerRound) {
+        return capabilityFail(runnerCapabilityRequirementError(runner?.protocolVersion, "reviewAttemptRecovery", "review attempt recovery"));
+      }
+    }
+    if (recoveryId !== undefined) {
+      const unsupported = this.capabilityFailure(session.runnerId, "reviewAttemptRecovery", "owner-authorized review attempt recovery");
+      if (unsupported) return unsupported;
+      const decision = this.db.workflowDecisionByOccurrence(recoveryId);
+      const target = decision?.resourceSnapshot;
+      if (!decision || decision.sessionId !== session.id || target?.category !== "review_attempt_recovery" ||
+          target.repository !== pullRequest.repository || target.pullRequest !== pullRequest.number || target.headSha !== request.headSha) {
+        return fail("Review attempt recovery does not match this requester, PR and head.", 409);
+      }
+      if (!canAccess(decision.controllingSessionId)) return fail("review recovery controller not found", 404);
+      if (decision.status === "approved" && !this.currentReviewRecovery(session, decision)) {
+        if (!this.db.reviewSessions.activeFor(session.id, pullRequest)) {
+          this.revokeWorkflowDecision(decision, { reason: "consume_refused_stale", triggeredBy: { kind: "agent", id: session.id } });
+        }
+        return fail("The review recovery is stale or another review is active.", 409);
+      }
+      if (decision.status !== "approved") {
+        return fail("Review attempt recovery needs a current, unspent owner approval.", 409);
+      }
+    }
     const concurrentReviews = runnerSupportsProtocol(runner?.protocolVersion, "parallelWorktreeReviews");
     const active = this.db.reviewSessions.activeFor(session.id, concurrentReviews ? pullRequest : undefined);
     if (active) return fail(`This session already has an active review session (${active}); wait for it, or cancel it with cancel_review_session.`, 409);
@@ -11916,6 +11979,19 @@ export class SessionsService {
     // #3369: a runner that plans review runs gets the run's history; an older one reviews in full.
     if (runnerSupportsProtocol(runner?.protocolVersion, "reviewRuns")) {
       policy.history = this.db.reviewSessions.history(session.id, policy.pullRequest, request.headSha, true, configured?.configuration.roundBudget);
+      const history = policy.history;
+      if (recoveryId && history.lastAttempt) {
+        if (history.lastValid?.headSha === request.headSha && !request.fullReason) {
+          return fail("Recovering a full review on an unchanged head requires fullReason. The approval remains unspent.", 409);
+        }
+        history.recovery = { epoch: history.epoch, round: history.lastAttempt.round,
+          headSha: request.headSha, attempt: history.lastAttempt.attempt + 1 };
+      } else if (history.lastAttempt?.headSha === request.headSha && !history.lastAttempt.valid &&
+          history.consumedInLastRound >= history.attemptsPerRound) {
+        const unsupported = this.capabilityFailure(session.runnerId, "reviewAttemptRecovery", "owner-authorized review attempt recovery");
+        if (unsupported) return unsupported;
+        return fail("This round has used both counted attempts. After fixing the cause, request review_attempt_recovery for the last counted failure. If already retried, stop.", 409);
+      }
       // #4075: a runner that proves base merges plans them outside the budget; older ones never do.
       if (runnerSupportsProtocol(runner?.protocolVersion, "reviewBaseMergeRounds")) policy.history.baseMergeRounds = true;
       if (policy.history.postUpvoteExtension && !runnerSupportsProtocol(runner?.protocolVersion, "postUpvoteReviewExtensions")) {
@@ -11958,7 +12034,13 @@ export class SessionsService {
         ...(configured?.configuration.model ? { model: configured.configuration.model } : {}),
         ...(costBudgetUsd !== undefined ? { costBudgetUsd } : {}),
       },
-    }, undefined, this.db.sessionScope(session.id) ?? undefined, true, false, true, { review: { policy } });
+    }, undefined, this.db.sessionScope(session.id) ?? undefined, true, false, true, { review: { policy, recoveryId } });
+    // Delivery can fail after the creation transaction has already spent the approval.
+    const consumed = recoveryId && this.db.workflowDecisionByOccurrence(recoveryId);
+    if (consumed && consumed.status === "consumed") {
+      this.retireResumeConsumedByRequester(consumed, Date.now());
+      this.recordWorkflowDecisionAudit(consumed, "consumed", { kind: "agent", id: session.id }, Date.now());
+    }
     if (!created.ok || !created.data) return failAs(created, "the review session could not be created");
     this.hub.sessionChangedById(session.id);
     this.log.info(JSON.stringify({ event: "review_session_requested", sessionId: session.id, reviewSessionId: created.data.id,
@@ -16277,6 +16359,20 @@ export class SessionsService {
     if (!canAccess(child.id) || !canAccess(controller.session.id)) {
       return fail("workflow decision controller is outside the current audience", 404);
     }
+    if (normalized.data.category === "review_attempt_recovery") {
+      const target = normalized.data;
+      for (const peer of [child, controller.session]) {
+        const incompatible = this.capabilityFailure(peer.runnerId, "reviewAttemptRecovery", "owner-authorized review attempt recovery");
+        if (incompatible) return incompatible;
+      }
+      const key = `review_attempt_recovery:${target.lastReviewSessionId}`;
+      if (request.resourceKey !== key) return fail(`resourceKey must be ${key}`, 400);
+      // A request replay hashes the facts as originally admitted, even after the grant was spent.
+      const prior = this.db.workflowDecisionByRequestId(sessionId, request.requestId)?.resourceSnapshot;
+      const failures = prior?.category === target.category ? prior.failures : this.db.reviewSessions.recoveryFailures(child.id, target);
+      if (!failures) return fail("Recovery requires two counted invalid attempts in the current round and no prior recovery. Stop if the retry failed.", 409);
+      target.failures = failures;
+    }
     if (isChildQuestionSnapshot(normalized.data)) {
       for (const session of [child, controller.session]) {
         const incompatible = this.capabilityFailure(session.runnerId, "childQuestions", "child clarification questions");
@@ -17649,6 +17745,14 @@ export class SessionsService {
     if (resolution?.delegatedImageReview !== undefined && authority !== "orchestrator" && !internal?.assistantDelegation) {
       return fail("Delegated image approval requires the Orchestrator or a granted Assistant thread", 403);
     }
+    if (decision.resourceSnapshot.category === "review_attempt_recovery") {
+      if (internal?.assistantDelegation || authority !== "human" || actor.kind !== "human" || !actor.id ||
+          !this.db.campaignOwnerUser(parentSessionId, actor.id)) return fail("Only the owner can decide review attempt recovery.", 403);
+      if (resolution?.outcome === "approve" && !this.currentReviewRecovery(currentChild, decision)) {
+        this.revokeWorkflowDecision(decision, { reason: "approval_refused_precondition", triggeredBy: actor });
+        return fail("The review attempt recovery is stale or spent.", 409);
+      }
+    }
     if (decision.resourceSnapshot.category === "review_round_extension" && resolution?.outcome === "approve") {
       const refused = this.reviewRoundExtensionRefusal(currentChild, decision.resourceKey, decision.resourceSnapshot);
       if (refused) {
@@ -17957,6 +18061,7 @@ export class SessionsService {
     if (decision.category === "automation_creation") return fail("use execute_automation_creation to consume and create the approved automation atomically", 403);
     if (decision.category === "location_switch") return fail("use execute_location_switch to carry out the exact Location its owner chose", 403);
     if (decision.category === "campaign_repository_addition") return fail("use execute_campaign_repository_addition to carry out the exact Location the campaign's owner approved", 403);
+    if (decision.category === "review_attempt_recovery") return fail("Only request_review_session can spend a review attempt recovery.", 403);
     if (decision.category === "campaign_recovery") return fail("Wollipog delivers and consumes the exact recovery automatically.", 403);
     if (decision.category === "issue_closure") return fail("use close_github_issue to consume and execute the exact approved closure", 403);
     if (decision.category === "campaign_follow_up_admission") {
@@ -19504,6 +19609,8 @@ export class SessionsService {
   }
 
   private directOwnerSelfControlled(session: SessionView, category: WorkflowDecisionCategory): boolean {
+    if (category === "review_attempt_recovery") return this.decisionControllerRoot(session) === "none" &&
+      !this.db.reviewSessions.isReviewSession(session.id);
     if (this.standaloneDirectOwnerSession(session)) {
       return category === "pr_merge" || category === "merged_branch_deletion" ||
         category === "follow_up_issue_publication" || category === "ui_evidence_approval" ||
@@ -19817,6 +19924,9 @@ export class SessionsService {
       decision.actionAdmission?.kind === "pr_merge_enqueue" && superseded !== undefined;
     if (superseded && !recordingSupersededMerge &&
         this.approvedPersonalRule(controller.id, decision.category, superseded.rule) !== superseded.occurrenceId) return false;
+    if (decision.category === "review_attempt_recovery") return decision.authority === "human" &&
+      decision.policyRevision === policy.revision && [controller.runnerId, this.db.getSession(decision.sessionId)?.runnerId]
+        .every(id => id && runnerSupportsProtocol(this.db.getRunner(id)?.protocolVersion, "reviewAttemptRecovery"));
     if (decision.category === "campaign_recovery") return decision.authority === "human" &&
       decision.controllingSessionId === decision.sessionId && decision.policyRevision === policy.revision;
     if (decision.category === "automation_creation" || decision.category === "location_switch" ||
@@ -20732,6 +20842,7 @@ export class SessionsService {
       campaign_issue_scope: "Campaign Issue Scope Approval Required",
       campaign_follow_up_admission: "Follow-Up Approval Required",
       ui_evidence_approval: "UI Evidence Approval Required",
+      review_attempt_recovery: "Review Attempt Recovery Approval Required",
       review_round_extension: "Review Round Extension Approval Required",
       owner_decision: "Owner Decision Required",
       location_switch: "Location Switch Approval Required",

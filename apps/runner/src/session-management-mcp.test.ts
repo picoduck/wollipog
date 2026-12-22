@@ -4140,6 +4140,19 @@ test("a version-floor refusal whose Wollipog version is unknown omits it and kee
   });
 });
 
+test("review attempt recovery refuses an older control plane before requesting or spending approval", async () => {
+  const { deps, calls } = makeDeps();
+  const required = RUNNER_CAPABILITY_MIN_PROTOCOL.reviewAttemptRecovery;
+  deps.controlPlaneProtocolVersion = required - 1;
+  const target = { repository: "o/r", headSha: "a".repeat(40) };
+  const ask = await callTool(deps, "request_workflow_decision", { requestId: "retry", resourceKey: "review_attempt_recovery:second",
+    resourceSnapshot: { ...target, category: "review_attempt_recovery", pullRequest: 1, epoch: 1, round: 1,
+      lastReviewSessionId: "second", reason: "Configuration corrected." } });
+  const run = await callTool(deps, "request_review_session", { ...target, number: 1, brief: "B", recoveryOccurrenceId: "wd_test" });
+  for (const result of [ask, run]) assert.match(resultText(result), /newer Wollipog/u);
+  assert.equal(calls.length, 0);
+});
+
 test("review session tools are self-scoped session tools behind their own floor (#3368)", async () => {
   const required = RUNNER_CAPABILITY_MIN_PROTOCOL.reviewSession;
   const old = makeDeps();

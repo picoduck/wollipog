@@ -586,7 +586,18 @@ reuse it for later requests. Preserve your workflow's reviewer, isolation and ad
   server-enforced cap of extra rounds per pull request. Consume an approval with the unchanged snapshot immediately before
   the matching review request; the next review request also consumes an approved extension.
   An extension adds rounds to that epoch; it does not raise the per-round attempt or cost limits.
-  Missing typed support or an exhausted attempt limit is a blocker, not a reason to switch routes.
+- After two counted invalid attempts, stop and fix the cause. On protocol 446+ the original
+  requester can ask the human owner for one more attempt, even with zero valid rounds and no
+  campaign recovery record. Use `request_workflow_decision` with resource key
+  `review_attempt_recovery:<lastReviewSessionId>` and snapshot `category: "review_attempt_recovery"`,
+  `repository`, `pullRequest`, `headSha`, `epoch`, `round`, `lastReviewSessionId` (the second counted
+  failure) and `reason` explaining the fix. The server supplies both failures. Only after approval,
+  pass the exact occurrence as `recoveryOccurrenceId` to `request_review_session` or
+  `--recovery-occurrence-id` to `review session run`. Never use generic consumption. Creation spends
+  the approval, including if preparation fails. After a disconnect repeat the same request to
+  read the original session. If the retry fails, stop even on an uncounted failure. Report stale
+  decisions or unsupported peers and wait for compatible clients, runner and control plane.
+  All review, cost, permission, CI and merge requirements still apply.
 - Campaign members request their own review sessions through the same interface. Campaign
   charging requires a compatible runner (protocol 232 or later): the server reserves allowance
   before launch and records actual Session usage against the campaign allowance when one exists.

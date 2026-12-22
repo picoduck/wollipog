@@ -302,7 +302,7 @@ export function reviewHelp(): string {
   return [
     "Usage: wollipog review session <command> [options]",
     "  review session run --repo <owner/name|gitlab-host/group/project> --pr <number> --head <sha> --brief-file <path>",
-    "                     [--full-reason <text>] [--json]",
+    "                     [--full-reason <text>] [--recovery-occurrence-id <id>] [--json]",
     "  review session get <review-session-id> [--json]",
     "  review session list [--limit <1-100>] [--cursor <review-session-id>] [--json]",
     "  review session cancel <review-session-id> [--json]",

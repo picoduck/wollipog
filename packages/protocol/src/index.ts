@@ -423,6 +423,7 @@ export const RUNNER_CAPABILITY_MIN_PROTOCOL = {
   sessionWorktreeRefDeletion: 227,
   /** v228 runner plans review rounds and validates review attempts (#3369). */
   reviewRuns: 228,
+  reviewAttemptRecovery: 446,
   /** Reviews of any owned worktree, with concurrent admission per pull request (#4329). */
   parallelWorktreeReviews: 335,
   contributorReviews: 363,
@@ -2259,7 +2260,7 @@ export type DelegatableWorkflowDecisionCategory = typeof WORKFLOW_DECISION_CATEG
  * server inspects that Location; always the campaign owner's, in Full Control and Custom alike, and
  * the Orchestrator carries out only the exact approved Location. */
 export type WorkflowDecisionCategory = DelegatableWorkflowDecisionCategory | "issue_closure" | "campaign_issue_scope" | "automation_creation" |
-  "campaign_follow_up_admission" | "owner_decision" | "location_switch" | "campaign_repository_addition" | "campaign_recovery" |
+  "campaign_follow_up_admission" | "owner_decision" | "location_switch" | "campaign_repository_addition" | "campaign_recovery" | "review_attempt_recovery" |
   import("./forge-decision-action.js").RequesterForgeDecisionCategory;
 export type WorkflowDecisionAuthority = "human" | "orchestrator";
 
@@ -5480,6 +5481,18 @@ export type WorkflowDecisionResourceSnapshot =
       question: string;
       options: WorkflowDecisionOption[];
       recommendedOptionId?: string;
+    }
+  | {
+      category: "review_attempt_recovery";
+      repository: string;
+      pullRequest: number;
+      headSha: string;
+      epoch: number;
+      round: number;
+      lastReviewSessionId: string;
+      reason: string;
+      /** Bound by the server before hashing, never supplied by the requester. */
+      failures?: Array<{ reviewSessionId: string; attempt: number; headSha: string; failureClass: string }>;
     }
   | OwnerDecisionSnapshot
   | import("./forge-decision-action.js").CiRerunDecisionSnapshot
