@@ -25,6 +25,7 @@ import { KEYBOARD_EDITABLE, TOUCH_PHONE_MEDIA } from "../mobile-viewport.js";
 import {
   clearQuestionDrafts,
   claimQuestionResponseOperation,
+  dictatedAnswerKey,
   dictatedAnswersHeld,
   isAnswerableAgentQuestion,
   questionDraftAnswers,
@@ -252,7 +253,7 @@ export function ComposerQuestionResponse({
   const [busy, setBusy] = useState(false);
   // Dictation writes into Something Else (#4714). Each question's answer is a draft of its own, so
   // words spoken for one step reach that step, whichever is showing when they are ready.
-  const answerDraft = (questionId: string) => `answer:${sessionId}:${answerKey}:${questionId}`;
+  const answerDraft = (questionId: string) => dictatedAnswerKey(sessionId, answerKey, questionId);
   const answerValues = draftState.requestId === answerKey ? draftState.values : {};
   const dictatedQuestionId = questions[Math.min(Math.max(questionIndex, 0), questions.length - 1)]?.id ?? "";
   const dictation = useVoiceDictation(answerDraft(dictatedQuestionId), async (text, reopened) => {
@@ -293,7 +294,7 @@ export function ComposerQuestionResponse({
     setValidationError(null);
     return "inserted";
   });
-  useEffect(() => { dictationStore.targetReady(answerDraft(dictatedQuestionId)); });
+  useEffect(() => { for (const question of questions) dictationStore.targetReady(answerDraft(question.id)); });
   // The microphone is open only while an enabled mic shows it, as in the composer bar (#2193): leaving
   // Answer Mode, choosing an offered option, going offline or sending each end the recording, so
   // nothing listens without a control to stop it. Each render sets this once it knows whether the mic

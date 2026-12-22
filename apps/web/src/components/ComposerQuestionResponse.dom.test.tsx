@@ -9,7 +9,7 @@ import { api, type ApiClient } from "../api.js";
 import { dictationStore } from "../dictation-store.js";
 import { ApiProvider } from "../api-context.js";
 import { TestMicrophone } from "../dictation-test-microphone.js";
-import { clearQuestionDrafts, holdDictatedAnswers, questionDraftIdentity, storedQuestionDrafts, storedQuestionStep, storeQuestionDrafts, storeQuestionStep } from "../question-response.js";
+import { clearQuestionDrafts, questionDraftIdentity, storedQuestionDrafts, storedQuestionStep, storeQuestionDrafts, storeQuestionStep } from "../question-response.js";
 import { TOUCH_PHONE_MEDIA } from "../mobile-viewport.js";
 import { SessionQuestionBanner, focusSessionRequest } from "./SessionApproval.js";
 import { ComposerQuestionResponse, answerSelectionSummary } from "./ComposerQuestionResponse.js";
@@ -27,6 +27,7 @@ for (const [name, value] of Object.entries({
   HTMLElement: domWindow.HTMLElement,
   HTMLButtonElement: domWindow.HTMLButtonElement,
   HTMLInputElement: domWindow.HTMLInputElement,
+  getComputedStyle: domWindow.getComputedStyle.bind(domWindow),
   Node: domWindow.Node,
   Event: domWindow.Event,
   InputEvent: domWindow.InputEvent,
@@ -1025,6 +1026,7 @@ async function withDictatedAnswer(
   value: string,
   body: (rendered: {
     voice: TestMicrophone;
+    client: ApiClient;
     container: HTMLDivElement;
     /** `card`: the request card shows the question, as it does outside Answer Mode. */
     render: (props?: { runnerOnline?: boolean; active?: boolean; card?: boolean }) => Promise<void>;
@@ -1034,6 +1036,8 @@ async function withDictatedAnswer(
     cleaned: (count?: number) => Promise<void>;
     stored: () => ReturnType<typeof storedQuestionDrafts>;
     field: () => HTMLTextAreaElement;
+    /** The question leaves the screen. */
+    unmount: () => Promise<void>;
   }) => Promise<void>,
 ) {
   await asTouchPhone(async () => {
@@ -1055,7 +1059,7 @@ async function withDictatedAnswer(
     try {
       await render();
       await body({
-        voice, container, render,
+        voice, client, container, render,
         clickMic: async (name) => {
           await act(async () => {
             buttonNamed(container, name).dispatchEvent(new domWindow.MouseEvent("click", { bubbles: true, detail: 0 }) as never);
@@ -1070,6 +1074,7 @@ async function withDictatedAnswer(
         },
         stored: () => storedQuestionDrafts("session-1", key),
         field: () => answerInput(container) as unknown as HTMLTextAreaElement,
+        unmount: async () => { await act(async () => root.unmount()); await wait(); },
       });
     } finally {
       await act(async () => root.unmount());
@@ -1227,20 +1232,58 @@ test("an answer changed on the request card after leaving Answer Mode keeps its 
   });
 });
 
-test("words that arrive after leaving Answer Mode show on the request card, and wait while it sends", async () => {
+test("words that arrive after leaving Answer Mode show on the request card", async () => {
   await withDictatedAnswer("ask-own-card-words", "Restarted it.", async ({ voice, container, render, clickMic, cleaned, stored }) => {
-    let clean = () => {};
-    voice.cleanup = new Promise((resolve) => { clean = resolve; });
     await clickMic("Dictate");
     voice.speak("twice");
     await render({ active: false, card: true });
-    const release = holdDictatedAnswers("session-1", questionDraftIdentity("ask-own-card-words", somethingElseQuestions));
-    clean();
     await cleaned();
-    assert.deepEqual(stored(), { runner: { kind: "other", value: "Restarted it." } });
-    release();
-    await render({ active: false, card: true });
     assert.deepEqual(stored(), { runner: { kind: "other", value: "Restarted it. twice" } });
     assert.ok(container.innerHTML.includes("Restarted it. twice"), "the card shows them");
   });
+});
+
+test("words that arrive while the request card sends join the answer if that fails, and are never lost with it if not", async () => {
+  for (const sent of [false, true]) {
+    const requestId = `ask-own-card-sending-${sent}`;
+    await withDictatedAnswer(requestId, "Restarted it.", async ({ voice, client, container, render, clickMic, cleaned, stored, unmount }) => {
+      const key = questionDraftIdentity(requestId, somethingElseQuestions);
+      const offered: string[] = [];
+      const leave = dictationStore.onNotice((notice) => { if (notice.kind === "ready") offered.push(notice.text); });
+      let clean = () => {};
+      voice.cleanup = new Promise((resolve) => { clean = resolve; });
+      let answer: (error?: Error) => void = () => {};
+      client.answerQuestion = () => new Promise((resolve, reject) => {
+        answer = (error) => { if (error) reject(error); else resolve({ id: "session-1" } as SessionView); };
+      });
+      try {
+        await clickMic("Dictate");
+        voice.speak("twice");
+        storeQuestionDrafts("session-1", key, { ...stored(), notes: { kind: "entry", value: "Nothing else" } });
+        storeQuestionStep("session-1", key, 1);
+        await render({ active: false, card: true });
+        await act(async () => container.querySelector<HTMLButtonElement>(`[data-session-request-control="submit"]`)!.click());
+        clean();
+        await cleaned();
+        assert.deepEqual(stored().runner, { kind: "other", value: "Restarted it." }, "not while it is sent");
+        await act(async () => {
+          answer(sent ? undefined : new Error("offline"));
+          await new Promise((resolve) => setTimeout(resolve));
+        });
+        if (sent) {
+          assert.deepEqual(stored(), {}, "nothing joins an answer already sent");
+          client.session = async () => ({ session: { id: "session-1", pendingApproval: null } }) as never;
+          await unmount();
+          assert.deepEqual(offered, ["twice"]);
+        } else {
+          assert.deepEqual(stored().runner, { kind: "other", value: "Restarted it. twice" });
+          await act(async () => buttonNamed(container, "Back").click());
+          assert.ok(container.innerHTML.includes("Restarted it. twice"), "the card shows them");
+        }
+      } finally {
+        leave();
+        clearQuestionDrafts("session-1", key);
+      }
+    });
+  }
 });

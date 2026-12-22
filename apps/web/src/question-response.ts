@@ -219,6 +219,7 @@ export {
   storeQuestionDrafts,
   storeQuestionStep,
   clearQuestionDrafts,
+  dictatedAnswerKey,
   dictatedAnswersHeld,
   holdDictatedAnswers,
   storeDictatedAnswer,

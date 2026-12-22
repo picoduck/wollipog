@@ -61,10 +61,10 @@ export function loadDictationAccess(client: AccessClient, again = false): Promis
       // Settings may have saved a key since this read began.
       if (views.get(client) === before) setDictationAccess(client, view);
     } catch (cause) {
-      if (cause instanceof ApiError && cause.status === 404) {
-        outdated.add(client);
-        changed();
-      }
+      if (cause instanceof ApiError && cause.status === 404) outdated.add(client);
+      // A key that cannot be confirmed any more is unknown, so the next press reads the settings.
+      else if (before?.keys?.inUse && views.get(client) === before) views.delete(client);
+      changed();
     }
     loading.delete(client);
   })();

@@ -7407,8 +7407,13 @@ test("words that arrive while a queued edit opens wait with the message it sets 
   });
 });
 
-test("words for a recovered queued edit that left the screen join its stored copy", async () => {
+for (const dismissed of [false, true]) test(dismissed
+  ? "words for a recovered queued edit dismissed in another tab are offered, and it stays dismissed"
+  : "words for a recovered queued edit that left the screen join its stored copy", async () => {
   await withMicrophone(async (voice) => {
+    const offered: string[] = [];
+    const leave = dictationStore.onNotice((notice) => { if (notice.kind === "ready") offered.push(notice.text); });
+    offered.length = 0;
     const fixture = await dictationFixture(voice);
     const scope = {
       instanceScope: fixture.instanceScope,
@@ -7430,10 +7435,15 @@ test("words for a recovered queued edit that left the screen join its stored cop
       voice.speak("and more");
       await fixture.rerenderSessionWithDraftLoader(fixture.sessionId, async () => null);
       await waitForSettled(() => voice.log.at(-1) === "clean up", "cleanup never ran");
+      // This tab's own copy stays, as it does when another tab dismisses the edit.
+      if (dismissed) assert.equal(clearDurableQueuedEditRecovery(scope), true);
       clean();
-      await waitForSettled(() => loadDurableQueuedEditRecovery(scope)?.draft.text !== "Recovered edit", "the words never arrived");
-      assert.equal(loadDurableQueuedEditRecovery(scope)?.draft.text, "Recovered edit and more");
+      await waitForSettled(() => offered.length > 0 || loadDurableQueuedEditRecovery(scope)?.draft.text === "Recovered edit and more",
+        "the words never arrived");
+      assert.equal(loadDurableQueuedEditRecovery(scope)?.draft.text, dismissed ? undefined : "Recovered edit and more");
+      assert.deepEqual(offered, dismissed ? ["and more"] : []);
     } finally {
+      leave();
       clean();
       await unmountFixture(fixture);
     }

@@ -278,6 +278,22 @@ test("a key removed in another tab is noticed on coming back, before anything re
   assert.deepEqual([hook.dictation().problem, hook.dictation().phase, hook.mic.log], ["no-key", "idle", []]);
 }));
 
+test("a key that can't be confirmed again records nothing until the settings are read", withDictation(async (hook) => {
+  hook.mic.client.dictation = async () => { throw new TypeError("offline"); };
+  // During the failing read, then after it.
+  await act(async () => {
+    domWindow.dispatchEvent(new domWindow.Event("focus"));
+    hook.dictation().toggle();
+    await settle();
+  });
+  assert.ok(bodyText().includes("Nothing was recorded, because Wollipog couldn't be reached."));
+  await hook.act((d) => d.toggle());
+  assert.deepEqual([hook.dictation().phase, hook.mic.log], ["idle", []]);
+  hook.mic.client.dictation = async () => TEST_DICTATION_VIEW;
+  await hook.act((d) => d.toggle());
+  assert.deepEqual([hook.dictation().phase, hook.mic.log], ["recording", ["open"]]);
+}));
+
 test("an insecure page says so instead of recording", async () => {
   Object.defineProperty(domWindow, "isSecureContext", { configurable: true, value: false });
   try {

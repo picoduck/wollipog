@@ -2403,15 +2403,15 @@ function SessionDetailLoaded({
     // A message or an edit being sent is about to be deleted.
     if (composerMutationRegistry.has(mutationKey)) return false;
     if (queuedEdit) {
-      // An unsaved queued edit goes with its view, but one recovered after a failed Save is stored.
-      const recovery = queuedEditRecovered && queuedEditRecoveryScope
-        ? loadRuntimeQueuedEditRecovery(mutationKey, queuedEditRecoveryScope.accountKey) ??
-          loadDurableQueuedEditRecovery(queuedEditRecoveryScope)
-        : undefined;
-      if (recovery?.edit.promptId !== queuedEdit.promptId || reopened()) return false;
-      return storeQueuedPromptEditRecovery(mutationKey, {
-        ...recovery, draft: { ...recovery.draft, text: appendDictation(recovery.draft.text, text) },
-      });
+      // An unsaved queued edit goes with its view, but one recovered after a failed Save is stored,
+      // until any tab saves or dismisses it.
+      if (!queuedEditRecovered || !queuedEditRecoveryScope) return false;
+      const stored = loadDurableQueuedEditRecovery(queuedEditRecoveryScope);
+      if (stored?.edit.promptId !== queuedEdit.promptId || reopened()) return false;
+      const recovery = { ...stored, draft: { ...stored.draft, text: appendDictation(stored.draft.text, text) } };
+      if (refreshDurableQueuedEditRecovery(queuedEditRecoveryScope, stored, recovery) !== "updated") return false;
+      storeRuntimeQueuedEditRecovery(mutationKey, queuedEditRecoveryScope.accountKey, recovery);
+      return true;
     }
     const stored = await loadComposerDraft(sessionId, instanceScope);
     if (reopened()) return false;

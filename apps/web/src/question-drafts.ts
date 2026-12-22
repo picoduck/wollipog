@@ -219,6 +219,9 @@ export function subscribeDictatedAnswers(listener: (sessionId: string, key: stri
   return () => { dictatedListeners.delete(listener); };
 }
 
+/** The dictation target of one question's answer. */
+export const dictatedAnswerKey = (sessionId: string, key: string, questionId: string) => `answer:${sessionId}:${key}:${questionId}`;
+
 /** A card is sending these answers, so words that arrive now would be lost with the draft. */
 export function holdDictatedAnswers(sessionId: string, key: string): () => void {
   const id = memoryKey(sessionId, key);
