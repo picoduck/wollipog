@@ -4042,16 +4042,17 @@ test("providerAccountCooldowns uses a bounded sparse index without whole-store r
 test("providerAccountCooldowns survives metadata cache eviction and enforces bounded overflow fallback (#5371)", (t) => {
   const root = mkdtempSync(join(tmpdir(), "wollipog-cooldown-bounds-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
-  // Tight byte cap forces metadata cache eviction while keeping entry limit at 2.
-  const store = new SessionStore(root, undefined, undefined, false, { meta: 2, metaBytes: 1 });
+  // Tight byte cap forces metadata cache eviction while keeping room for 2 small cooldown maps.
+  const store = new SessionStore(root, undefined, undefined, false, { meta: 2, metaBytes: 256 });
   store.create(meta({ sessionId: "s_a", automaticProviderAccountCooldowns: { work: 15_000 } }));
   store.create(meta({ sessionId: "s_b", automaticProviderAccountCooldowns: { work: 25_000 } }));
   store.create(meta({ sessionId: "s_c" }));
   store.listSessions(); // seeds index with 2 entries (at cap, not overflowed)
   const scanSpy = t.mock.method(store, "forEachSessionMeta");
 
-  // Even after reading s_c evicts s_a/s_b from the 1-byte metadata cache, cooldowns remain exact without rescanning.
+  // Even after reading s_c evicts s_a/s_b from the 256-byte metadata cache, cooldowns remain exact without rescanning.
   assert.ok(store.readMeta("s_c"));
+  assert.equal(store.cacheStats().meta, 0, "tight byte cap must evict full metadata entries");
   assert.deepEqual(store.providerAccountCooldowns(["work"], 10_000), new Map([["work", 25_000]]));
   assert.equal(scanSpy.mock.callCount(), 0);
 
@@ -4066,6 +4067,50 @@ test("providerAccountCooldowns survives metadata cache eviction and enforces bou
   assert.equal(scanSpy.mock.callCount(), 2, "recovery scan rebuilds index once back within cap");
   assert.deepEqual(store.providerAccountCooldowns(["work"], 10_000), new Map([["work", 25_000]]));
   assert.equal(scanSpy.mock.callCount(), 2, "post-recovery queries stay scan-free");
+});
+
+test("providerAccountCooldowns enforces metaBytes budget, catches external extensions, and never commits partial scans (#5371)", (t) => {
+  // 1. Transient read failure during an overflow rebuild must not commit a partial index.
+  const overflowRoot = mkdtempSync(join(tmpdir(), "wollipog-cooldown-partial-"));
+  t.after(() => rmSync(overflowRoot, { recursive: true, force: true }));
+  const overflowStore = new SessionStore(overflowRoot, undefined, undefined, false, { meta: 1 });
+  overflowStore.create(meta({ sessionId: "s_a", automaticProviderAccountCooldowns: { work: 160_000 } }));
+  overflowStore.create(meta({ sessionId: "s_b", automaticProviderAccountCooldowns: { work: 150_000 } }));
+  assert.equal(overflowStore.providerAccountCooldowns(["work"], 100_000).get("work"), 160_000);
+  const sAPath = join(overflowRoot, "s_a", "meta.json");
+  const sABody = readFileSync(sAPath, "utf8");
+  writeFileSync(sAPath, "{");
+  assert.equal(overflowStore.providerAccountCooldowns(["work"], 100_001).get("work"), 150_000);
+  writeFileSync(sAPath, sABody);
+  assert.equal(overflowStore.providerAccountCooldowns(["work"], 100_002).get("work"), 160_000,
+    "restored session after transient read error during rebuild must not be dropped");
+
+  // 2. External deadline extension on disk stays visible even after the originally indexed deadline passes.
+  const extRoot = mkdtempSync(join(tmpdir(), "wollipog-cooldown-extend-"));
+  t.after(() => rmSync(extRoot, { recursive: true, force: true }));
+  const extStore = new SessionStore(extRoot);
+  extStore.create(meta({ sessionId: "s_ext", automaticProviderAccountCooldowns: { work: 110_000 } }));
+  assert.equal(extStore.providerAccountCooldowns(["work"], 100_000).get("work"), 110_000);
+  const extPath = join(extRoot, "s_ext", "meta.json");
+  const extDisk = JSON.parse(readFileSync(extPath, "utf8")) as SessionMeta;
+  writeFileSync(extPath, JSON.stringify({ ...extDisk, automaticProviderAccountCooldowns: { work: 160_000 } }, null, 2));
+  assert.equal(extStore.providerAccountCooldowns(["work"], 110_001).get("work"), 160_000,
+    "external deadline extension must be observed even past the cached deadline");
+
+  // 3. Cooldown map byte size is bounded by cacheLimits.metaBytes.
+  const bytesRoot = mkdtempSync(join(tmpdir(), "wollipog-cooldown-bytes-"));
+  t.after(() => rmSync(bytesRoot, { recursive: true, force: true }));
+  const bytesStore = new SessionStore(bytesRoot, undefined, undefined, false, { meta: 2, metaBytes: 1024 });
+  const largeCooldowns = Object.fromEntries(Array.from({ length: 2_000 }, (_, i) => [`a${i}`, 160_000]));
+  bytesStore.create(meta({ sessionId: "s_big", automaticProviderAccountCooldowns: largeCooldowns }));
+  assert.equal(bytesStore.providerAccountCooldowns(["a0"], 100_000).get("a0"), 160_000);
+  const internals = bytesStore as unknown as {
+    indexedProviderAccountCooldowns: Map<string, Readonly<Record<string, number>>>;
+    indexedProviderAccountCooldownBytes: number;
+  };
+  assert.equal(internals.indexedProviderAccountCooldowns.size, 0,
+    "oversized cooldown map must overflow instead of bypassing metaBytes");
+  assert.equal(internals.indexedProviderAccountCooldownBytes, 0);
 });
 
 test("providerAccountCooldowns recovers from overflow once historical cooldowns expire (#5371)", (t) => {
