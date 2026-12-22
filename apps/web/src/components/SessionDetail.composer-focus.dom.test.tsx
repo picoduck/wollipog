@@ -33,6 +33,7 @@ import { StoreProvider, useStoreActions, useStoreSelector } from "../store.js";
 import {
   QUEUED_EDIT_RECOVERY_MAX_BYTES,
   clearDurableQueuedEditRecovery,
+  clearRuntimeQueuedEditRecoveriesForInstance,
   loadDurableQueuedEditRecovery,
   loadRuntimeQueuedEditRecovery,
   queuedEditRecoveryAccountKey,
@@ -7407,9 +7408,15 @@ test("words that arrive while a queued edit opens wait with the message it sets 
   });
 });
 
-for (const dismissed of [false, true]) test(dismissed
-  ? "words for a recovered queued edit dismissed in another tab are offered, and it stays dismissed"
-  : "words for a recovered queued edit that left the screen join its stored copy", async () => {
+/** What another tab does to the recovered edit while its words are on their way. */
+const recoveredEditFates = {
+  "left alone": "join its stored copy",
+  "dismissed": "are offered, and it stays dismissed",
+  "saved again": "are offered, not lost with it",
+  "replaced by a later edit of the message": "are offered, not added to the later edit",
+  "replaced by a later edit of the message, then reopened here": "are offered, not added to the later edit",
+};
+for (const [fate, outcome] of Object.entries(recoveredEditFates)) test(`words for a recovered queued edit that left the screen and is ${fate} ${outcome}`, async () => {
   await withMicrophone(async (voice) => {
     const offered: string[] = [];
     const leave = dictationStore.onNotice((notice) => { if (notice.kind === "ready") offered.push(notice.text); });
@@ -7421,12 +7428,12 @@ for (const dismissed of [false, true]) test(dismissed
       sessionId: fixture.alternateSessionId,
     };
     let clean = () => {};
+    const recovery = (submissionId: string, text: string) => ({
+      edit: { promptId: "queue-1", submissionId, text: "Original", images: [], editRevision: "qer_1", displacedDraft: { text: "", images: [] } },
+      draft: { text, images: [] },
+    });
     try {
-      assert.equal(saveDurableQueuedEditRecovery(scope, {
-        edit: { promptId: "queue-1", text: "Original", images: [], editRevision: "qer_1", displacedDraft: { text: "", images: [] } },
-        draft: { text: "Recovered edit", images: [] },
-        error: "Not confirmed",
-      }), true);
+      assert.equal(saveDurableQueuedEditRecovery(scope, { ...recovery("save-1", "Recovered edit"), error: "Not confirmed" }), true);
       await fixture.rerenderSessionWithDraftLoader(fixture.alternateSessionId, async () => null);
       await flushAsyncWork();
       assert.equal(fixture.container.querySelector<HTMLTextAreaElement>(".composer-input")?.value, "Recovered edit");
@@ -7435,13 +7442,33 @@ for (const dismissed of [false, true]) test(dismissed
       voice.speak("and more");
       await fixture.rerenderSessionWithDraftLoader(fixture.sessionId, async () => null);
       await waitForSettled(() => voice.log.at(-1) === "clean up", "cleanup never ran");
-      // This tab's own copy stays, as it does when another tab dismisses the edit.
-      if (dismissed) assert.equal(clearDurableQueuedEditRecovery(scope), true);
+      // This tab's own copy stays, as it does when another tab changes the stored one.
+      let expected: string | undefined = "Recovered edit and more";
+      if (fate === "saved again") {
+        expected = "Recovered edit";
+        assert.equal(saveDurableQueuedEditRecovery(scope, recovery("save-1", expected)), true);
+      } else if (fate !== "left alone") {
+        expected = undefined;
+        assert.equal(clearDurableQueuedEditRecovery(scope), true);
+      }
+      if (fate.startsWith("replaced")) {
+        expected = "Later edit";
+        assert.equal(saveDurableQueuedEditRecovery(scope, { ...recovery("save-2", expected), error: "Not confirmed" }), true);
+      }
+      const composer = () => fixture.container.querySelector<HTMLTextAreaElement>(".composer-input")?.value;
+      if (fate.endsWith("reopened here")) {
+        // This tab keeps only so many copies of its own.
+        clearRuntimeQueuedEditRecoveriesForInstance(fixture.instanceScope);
+        await fixture.rerenderSessionWithDraftLoader(fixture.alternateSessionId, async () => null);
+        await flushAsyncWork();
+        assert.equal(composer(), expected);
+      }
       clean();
       await waitForSettled(() => offered.length > 0 || loadDurableQueuedEditRecovery(scope)?.draft.text === "Recovered edit and more",
         "the words never arrived");
-      assert.equal(loadDurableQueuedEditRecovery(scope)?.draft.text, dismissed ? undefined : "Recovered edit and more");
-      assert.deepEqual(offered, dismissed ? ["and more"] : []);
+      assert.equal(loadDurableQueuedEditRecovery(scope)?.draft.text, expected);
+      if (fate.endsWith("reopened here")) assert.equal(composer(), expected);
+      assert.deepEqual(offered, fate === "left alone" ? [] : ["and more"]);
     } finally {
       leave();
       clean();

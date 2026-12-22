@@ -19,6 +19,7 @@ import {
   subscribeDictationAccess,
   type DictationProblem,
 } from "../dictation-access.js";
+import { dictatedAnswerKey, holdDictatedAnswers, showDictatedAnswers } from "../question-drafts.js";
 import { dictationStore, type DictationInsert, type DictationPhase, type StoreDictation } from "../dictation-store.js";
 
 /** A press on the mic this long is push-to-talk: its release stops dictation. */
@@ -133,6 +134,27 @@ export function useVoiceDictation(draft: string, store: StoreDictation): VoiceDi
   return {
     problem, phase: state.phase, recording, busy: state.phase !== "idle", startedAt: state.startedAt, heard: state.heard, held,
     stop, discard, toggle, pressStart, pressEnd, pressCancel, retryMicrophone, refresh,
+  };
+}
+
+/**
+ * Keeps dictated words out of a request's answers while they are sent. Call the result as a send
+ * starts, and what that returns with how it ended. A failed send lets the words in. After one that
+ * succeeded they are kept out until the question leaves the screen, and are offered in a notice.
+ */
+export function useDictatedAnswersHold(
+  sessionId: string,
+  answerKey: string,
+  questions: readonly { id: string }[],
+  recoveryEpoch: string | undefined,
+): () => (sent: boolean) => void {
+  useLayoutEffect(() => showDictatedAnswers(sessionId, answerKey), [answerKey, recoveryEpoch, sessionId]);
+  return () => {
+    const settle = holdDictatedAnswers(sessionId, answerKey);
+    return (sent) => {
+      settle(sent);
+      if (!sent) for (const { id } of questions) dictationStore.targetReady(dictatedAnswerKey(sessionId, answerKey, id));
+    };
   };
 }
 

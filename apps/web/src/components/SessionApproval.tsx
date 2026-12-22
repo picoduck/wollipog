@@ -7,8 +7,6 @@ import { sessionCommandRefusal } from "../session-command-permissions.js";
 import {
   clearQuestionDrafts,
   claimQuestionResponseOperation,
-  dictatedAnswerKey,
-  holdDictatedAnswers,
   isAnswerableAgentQuestion,
   questionDraftAnswers,
   questionDraftSelections,
@@ -21,7 +19,7 @@ import {
   subscribeDictatedAnswers,
   type QuestionResponseDraft,
 } from "../question-response.js";
-import { dictationStore } from "../dictation-store.js";
+import { useDictatedAnswersHold } from "./useVoiceDictation.js";
 import { useQuestionResponseStyle } from "../question-response-style.js";
 import { useInstanceScope } from "../instance-scope.js";
 import { clearEvidenceReviewDraft } from "../evidence-review-drafts.js";
@@ -487,18 +485,7 @@ export function SessionQuestionBanner({
     setDrafts((current) => current.requestId === answerKey
       ? { ...current, values: { ...current.values, ...storedQuestionDrafts(sessionId, answerKey) } } : current);
   }), [answerKey, sessionId]);
-  // They wait while the answers are sent. A failed send lets them in; a successful one takes the
-  // question away, and they are offered in a notice.
-  const releaseDictationRef = useRef<(() => void) | null>(null);
-  const holdDictation = () => {
-    releaseDictationRef.current?.();
-    releaseDictationRef.current = holdDictatedAnswers(sessionId, answerKey);
-  };
-  const resumeDictation = () => {
-    releaseDictationRef.current?.();
-    for (const { id } of questions) dictationStore.targetReady(dictatedAnswerKey(sessionId, answerKey, id));
-  };
-  useEffect(() => () => { releaseDictationRef.current?.(); }, [answerKey, recoveryEpoch, sessionId]);
+  const holdDictation = useDictatedAnswersHold(sessionId, answerKey, questions, recoveryEpoch);
 
   const ownDrafts = drafts.requestId === answerKey;
   const draftValues = ownDrafts ? drafts.values : {};
@@ -804,20 +791,21 @@ export function SessionQuestionBanner({
     const operation = {};
     operationPendingRef.current = operation;
     setBusy("submit");
-    holdDictation();
+    const settleDictation = holdDictation();
     setFailure(null);
     try {
       const updated = await api.answerQuestion(sessionId, {
         requestId, ...(occurrenceId ? { occurrenceId } : {}), answers: resolved.answers, action: "submit",
       }).then(reportDecision);
+      settleDictation(true);
       if (liveRequestRef.current !== submittedRequest) return;
       clearQuestionDrafts(sessionId, answerKey);
       onSessionUpdate?.(updated);
     } catch (cause) {
+      settleDictation(false);
       if (liveRequestRef.current === submittedRequest) {
         setFailure({ action: "submit", detail: (cause as Error).message });
         setRetrying(true);
-        resumeDictation();
       }
     } finally {
       releaseOperation();
@@ -837,19 +825,20 @@ export function SessionQuestionBanner({
     const operation = {};
     operationPendingRef.current = operation;
     setBusy("dismiss");
-    holdDictation();
+    const settleDictation = holdDictation();
     setFailure(null);
     try {
       const updated = await api.answerQuestion(sessionId, {
         requestId, ...(occurrenceId ? { occurrenceId } : {}), answers: {}, action: "dismiss",
       }).then(reportDecision);
+      settleDictation(true);
       if (liveRequestRef.current !== submittedRequest) return;
       clearQuestionDrafts(sessionId, answerKey);
       onSessionUpdate?.(updated);
     } catch (cause) {
+      settleDictation(false);
       if (liveRequestRef.current === submittedRequest) {
         setFailure({ action: "dismiss", detail: (cause as Error).message });
-        resumeDictation();
       }
     } finally {
       releaseOperation();

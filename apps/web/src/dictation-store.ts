@@ -70,6 +70,8 @@ export class DictationStore {
   private readonly targets = new Map<string, DictationTarget>();
   /** How many times each key's draft has been replaced. */
   private readonly generations = new Map<string, number>();
+  /** The last write to each key's stored copy: the next one starts from what it left. */
+  private readonly writes = new Map<string, Promise<boolean>>();
   private readonly listeners = new Set<() => void>();
   private noticeListener: ((notice: DictationNotice) => void) | null = null;
   private readonly unseen: DictationNotice[] = [];
@@ -268,7 +270,13 @@ export class DictationStore {
       } else {
         this.release(recording);
         const reopened = () => this.targets.has(recording.key);
-        if (await recording.store(text, reopened).catch(() => false)) result = "inserted";
+        const { key } = recording;
+        const write = (this.writes.get(key) ?? Promise.resolve(true))
+          .then(() => !reopened() && recording.store(text, reopened)).catch(() => false);
+        this.writes.set(key, write);
+        const written = await write;
+        if (this.writes.get(key) === write) this.writes.delete(key);
+        if (written) result = "inserted";
         else if (reopened()) return this.deliver(recording, text);
       }
     }

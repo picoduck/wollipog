@@ -207,7 +207,8 @@ export function storeQuestionDrafts(sessionId: string, key: string, values: Reco
   update(sessionId, key, { values });
 }
 const dictatedListeners = new Set<(sessionId: string, key: string) => void>();
-const sendingAnswers = new Set<string>();
+const sendingAnswers = new Set<{ id: string; sent: boolean }>();
+const shownAnswers = new Map<string, number>();
 
 /** Dictated words joined a stored answer that another surface may be showing, which reads it again. */
 export function storeDictatedAnswer(sessionId: string, key: string, values: Record<string, QuestionResponseDraft>): void {
@@ -222,14 +223,36 @@ export function subscribeDictatedAnswers(listener: (sessionId: string, key: stri
 /** The dictation target of one question's answer. */
 export const dictatedAnswerKey = (sessionId: string, key: string, questionId: string) => `answer:${sessionId}:${key}:${questionId}`;
 
-/** A card is sending these answers, so words that arrive now would be lost with the draft. */
-export function holdDictatedAnswers(sessionId: string, key: string): () => void {
+/** A surface shows these answers; returns how it says it no longer does. */
+export function showDictatedAnswers(sessionId: string, key: string): () => void {
   const id = memoryKey(sessionId, key);
-  sendingAnswers.add(id);
-  return () => { sendingAnswers.delete(id); };
+  shownAnswers.set(id, (shownAnswers.get(id) ?? 0) + 1);
+  return () => {
+    const left = shownAnswers.get(id)! - 1;
+    if (left > 0) {
+      shownAnswers.set(id, left);
+      return;
+    }
+    shownAnswers.delete(id);
+    for (const hold of [...sendingAnswers]) if (hold.id === id && hold.sent) sendingAnswers.delete(hold);
+  };
+}
+
+/**
+ * These answers are being sent, so words that arrive now would be lost with the draft. Returns how
+ * the send says it ended: once sent, the hold lasts for as long as a surface still shows them.
+ */
+export function holdDictatedAnswers(sessionId: string, key: string): (sent: boolean) => void {
+  const hold = { id: memoryKey(sessionId, key), sent: false };
+  sendingAnswers.add(hold);
+  return (sent) => {
+    if (sent && shownAnswers.has(hold.id)) hold.sent = true;
+    else sendingAnswers.delete(hold);
+  };
 }
 export function dictatedAnswersHeld(sessionId: string, key: string): boolean {
-  return sendingAnswers.has(memoryKey(sessionId, key));
+  const id = memoryKey(sessionId, key);
+  return [...sendingAnswers].some((hold) => hold.id === id);
 }
 
 export function storeQuestionStep(sessionId: string, key: string, step: number): void { update(sessionId, key, { step }); }

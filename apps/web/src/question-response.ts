@@ -221,7 +221,6 @@ export {
   clearQuestionDrafts,
   dictatedAnswerKey,
   dictatedAnswersHeld,
-  holdDictatedAnswers,
   storeDictatedAnswer,
   subscribeDictatedAnswers,
 } from "./question-drafts.js";

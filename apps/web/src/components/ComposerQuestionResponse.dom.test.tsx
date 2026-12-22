@@ -1029,7 +1029,7 @@ async function withDictatedAnswer(
     client: ApiClient;
     container: HTMLDivElement;
     /** `card`: the request card shows the question, as it does outside Answer Mode. */
-    render: (props?: { runnerOnline?: boolean; active?: boolean; card?: boolean }) => Promise<void>;
+    render: (props?: { runnerOnline?: boolean; active?: boolean; card?: boolean; shown?: boolean }) => Promise<void>;
     /** Enter, Space and assistive technology click without a pointer. */
     clickMic: (name: string) => Promise<void>;
     /** Until the server has cleaned up `count` dictations and their words have gone somewhere. */
@@ -1047,10 +1047,10 @@ async function withDictatedAnswer(
     storeQuestionDrafts("session-1", key, { runner: { kind: "other", value } });
     const wait = (ms = 0) => act(async () => { await new Promise((resolve) => setTimeout(resolve, ms)); });
     const client = { ...recordingClient([]), ...voice.client };
-    const render = async ({ runnerOnline = true, active = true, card = false } = {}) => {
+    const render = async ({ runnerOnline = true, active = true, card = false, shown = true } = {}) => {
       await act(async () => root.render(<ApiProvider client={client}>
-        <ComposerQuestionResponse sessionId="session-1" requestId={requestId} questions={somethingElseQuestions}
-          runnerOnline={runnerOnline} active={active} inputRef={{ current: null }} onExit={() => {}} />
+        {shown && <ComposerQuestionResponse sessionId="session-1" requestId={requestId} questions={somethingElseQuestions}
+          runnerOnline={runnerOnline} active={active} inputRef={{ current: null }} onExit={() => {}} />}
         {card && <SessionQuestionBanner sessionId="session-1" requestId={requestId} questions={somethingElseQuestions}
           runnerOnline={runnerOnline} responseRefusal={null} />}
       </ApiProvider>));
@@ -1227,6 +1227,115 @@ test("an answer changed on the request card after leaving Answer Mode keeps its 
       await render();
       assert.equal(row(container, "Check the runner").checked, true);
     } finally {
+      leave();
+    }
+  });
+});
+
+test("words for two answers that arrive while a failing Dismiss is pending join both", async () => {
+  const requestId = "ask-own-two-answers";
+  await withDictatedAnswer(requestId, "Restarted it.", async ({ voice, client, container, clickMic, cleaned, stored, field }) => {
+    const offered: string[] = [];
+    const leave = dictationStore.onNotice((notice) => { if (notice.kind === "ready") offered.push(notice.text); });
+    offered.length = 0;
+    let clean = () => {};
+    voice.cleanup = new Promise((resolve) => { clean = resolve; });
+    let fail = () => {};
+    client.answerQuestion = () => new Promise((_resolve, reject) => { fail = () => reject(new Error("offline")); });
+    try {
+      await act(async () => press(answerInput(container), "Enter"));
+      await clickMic("Dictate");
+      voice.speak("tell the team");
+      await clickMic("Stop Dictating");
+      await act(async () => buttonNamed(container, "Back").click());
+      await clickMic("Dictate");
+      voice.speak("twice");
+      await clickMic("Stop Dictating");
+      await act(async () => buttonNamed(container, "Dismiss").click());
+      clean();
+      await cleaned(2);
+      assert.deepEqual(stored(), { runner: { kind: "other", value: "Restarted it." } }, "not while it is dismissed");
+      await act(async () => {
+        fail();
+        await new Promise((resolve) => setTimeout(resolve));
+      });
+      assert.deepEqual(stored(), {
+        runner: { kind: "other", value: "Restarted it. twice" },
+        notes: { kind: "entry", value: "tell the team" },
+      });
+      assert.equal(field().value, "Restarted it. twice");
+      await act(async () => press(answerInput(container), "Enter"));
+      assert.equal(field().value, "tell the team");
+      assert.deepEqual(offered, []);
+    } finally {
+      leave();
+    }
+  });
+});
+
+test("words that arrive around a Dismiss that succeeds are offered, not added to the answer it ended", async () => {
+  for (const words of ["during", "after", "after coming back"]) {
+    const requestId = `ask-own-dismissed-${words}`;
+    await withDictatedAnswer(requestId, "Restarted it.", async ({ voice, client, container, render, clickMic, cleaned, stored, unmount }) => {
+      const offered: string[] = [];
+      const leave = dictationStore.onNotice((notice) => { if (notice.kind === "ready") offered.push(notice.text); });
+      offered.length = 0;
+      let clean = () => {};
+      voice.cleanup = new Promise((resolve) => { clean = resolve; });
+      let dismissed = () => {};
+      client.answerQuestion = () => new Promise((resolve) => { dismissed = () => resolve({ id: "session-1" } as SessionView); });
+      client.session = async () => ({ session: { id: "session-1", pendingApproval: null } }) as never;
+      try {
+        // A question with no options takes words even once its answer is cleared.
+        await act(async () => press(answerInput(container), "Enter"));
+        await clickMic("Dictate");
+        voice.speak("too late");
+        await clickMic("Stop Dictating");
+        await act(async () => buttonNamed(container, "Dismiss").click());
+        if (words === "during") { clean(); await cleaned(); }
+        if (words === "after coming back") {
+          await render({ shown: false });
+          await render();
+          clearQuestionDrafts("session-1", questionDraftIdentity(requestId, somethingElseQuestions));
+        }
+        await act(async () => {
+          dismissed();
+          await new Promise((resolve) => setTimeout(resolve));
+        });
+        clean();
+        await cleaned();
+        assert.deepEqual(stored(), {}, "nothing joins an answer already ended");
+        await unmount();
+        assert.deepEqual(offered, ["too late"]);
+      } finally {
+        leave();
+      }
+    });
+  }
+});
+
+test("words that arrive after leaving the screen while an answer is dismissed are offered, not added to it", async () => {
+  await withDictatedAnswer("ask-own-left-dismissing", "Restarted it.", async ({ voice, client, container, clickMic, cleaned, stored, unmount }) => {
+    const offered: string[] = [];
+    const leave = dictationStore.onNotice((notice) => { if (notice.kind === "ready") offered.push(notice.text); });
+    offered.length = 0;
+    let clean = () => {};
+    voice.cleanup = new Promise((resolve) => { clean = resolve; });
+    let fail = () => {};
+    client.answerQuestion = () => new Promise((_resolve, reject) => { fail = () => reject(new Error("offline")); });
+    try {
+      await clickMic("Dictate");
+      voice.speak("too late");
+      await clickMic("Stop Dictating");
+      await act(async () => buttonNamed(container, "Dismiss").click());
+      await unmount();
+      clean();
+      await cleaned();
+      assert.deepEqual(offered, ["too late"]);
+      assert.deepEqual(stored(), { runner: { kind: "other", value: "Restarted it." } });
+    } finally {
+      // Ends the hold, which outlasts the screen but not the request.
+      fail();
       leave();
     }
   });

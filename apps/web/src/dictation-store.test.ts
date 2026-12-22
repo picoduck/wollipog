@@ -217,6 +217,32 @@ test("a draft reopened while its stored copy is being written takes the text its
   assert.deepEqual([draft.texts, again.texts, notices], [[], ["hello."], []]);
 });
 
+test("recordings that reach a stored draft together are both kept in it", async () => {
+  const { store, server, start, speak, notices } = setup();
+  let draft = "Draft:";
+  const save: StoreDictation = async (text) => {
+    const before = draft;
+    await flush();
+    draft = `${before} ${text}`;
+    return true;
+  };
+  const retries: (() => Promise<void>)[] = [];
+  server.fail = rejected();
+  for (let count = 0; count < 2; count++) {
+    await start("a", save);
+    speak();
+    store.stop("a");
+    await flush();
+    const [failed] = notices.splice(0);
+    assert.ok(failed?.kind === "failed");
+    retries.push(failed.retry);
+  }
+  server.fail = null;
+  await Promise.all(retries.map((retry) => retry()));
+  assert.equal(draft, "Draft: hello. hello.");
+  assert.deepEqual(notices, []);
+});
+
 test("a refused microphone is reported and nothing records", async () => {
   const error = new DOMException("no", "NotAllowedError");
   const { start, phase, notices } = setup({ microphone: () => Promise.reject(error) });

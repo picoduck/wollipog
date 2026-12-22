@@ -50,7 +50,7 @@ import { BusyButton } from "./ui/BusyButton.js";
 import { secretValueRef } from "./ui/secret-input.js";
 import { useIsTouchPhone } from "./useIsMobile.js";
 import { DictationMic } from "./DictationMic.js";
-import { useDictationTargets, useVoiceDictation } from "./useVoiceDictation.js";
+import { useDictatedAnswersHold, useDictationTargets, useVoiceDictation } from "./useVoiceDictation.js";
 import {
   QUESTION_CARD_COPY,
   QuestionChoiceRows,
@@ -278,23 +278,28 @@ export function ComposerQuestionResponse({
   });
   useDictationTargets(questions.map((question) => answerDraft(question.id)), (draft, text): DictationInsert => {
     const target = questions.find((question) => answerDraft(question.id) === draft);
-    // Outside Answer Mode the request card holds the answers, which it shares through their store.
-    const values = active ? answerValues : storedQuestionDrafts(sessionId, answerKey);
+    // The stored answers are the latest: the request card shares its own through them, and words for
+    // two answers can arrive before either is rendered.
+    const values = { ...(active ? answerValues : {}), ...storedQuestionDrafts(sessionId, answerKey) };
     const current = target && Object.hasOwn(values, target.id) ? values[target.id] : undefined;
     // An offered option chosen meanwhile is the answer now.
     if (!target || target.secret || !questionAnswerTypedInWords(target, current)) return "gone";
-    if (busy || dictatedAnswersHeld(sessionId, answerKey)) return "wait";
+    if (dictatedAnswersHeld(sessionId, answerKey)) return "wait";
     const next = withDictation(values, target.id, text);
     if (!active) {
       storeDictatedAnswer(sessionId, answerKey, next);
       return "inserted";
     }
-    setDraftState({ requestId: answerKey, values: next });
+    setDraftState((shown) => ({
+      requestId: answerKey,
+      values: withDraft(shown.requestId === answerKey ? shown.values : next, target.id, next[target.id]!),
+    }));
     persistDrafts(sessionId, answerKey, questions, next);
     setValidationError(null);
     return "inserted";
   });
   useEffect(() => { for (const question of questions) dictationStore.targetReady(answerDraft(question.id)); });
+  const holdDictation = useDictatedAnswersHold(sessionId, answerKey, questions, recoveryId);
   // The microphone is open only while an enabled mic shows it, as in the composer bar (#2193): leaving
   // Answer Mode, choosing an offered option, going offline or sending each end the recording, so
   // nothing listens without a control to stop it. Each render sets this once it knows whether the mic
@@ -519,6 +524,7 @@ export function ComposerQuestionResponse({
       return;
     }
     operationPendingRef.current = answerKey;
+    const settleDictation = holdDictation();
     setBusy(true);
     setResponseAction(action);
     setValidationError(null);
@@ -530,11 +536,13 @@ export function ComposerQuestionResponse({
         answers,
         action,
       }).then(reportDecision);
+      settleDictation(true);
       if (liveRequestRef.current !== submittedRequest) return;
       clearQuestionDrafts(sessionId, answerKey);
       onExit("resolved");
       onSessionUpdate?.(updated);
     } catch (cause) {
+      settleDictation(false);
       if (liveRequestRef.current === submittedRequest) {
         setSubmissionError((cause as Error).message);
         focusSoon(inputRef);
