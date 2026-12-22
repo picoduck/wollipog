@@ -101,6 +101,7 @@ test("a real WebSocket closing under queue pressure completes its handshake with
 class ReconciliationDiagnostics {
   firstWriteCredentialReady: boolean | undefined;
   receiptDiagnostics = "";
+  private receivePaused = false;
   private serverSamples: Record<string, number>[] = [];
   private lifecycle: Record<string, string | number>[] = [];
   private slowUpdates: Record<string, string | number>[] = [];
@@ -111,6 +112,8 @@ class ReconciliationDiagnostics {
       const lines = (partial + String(chunk)).split("\n");
       partial = (lines.pop() ?? "").slice(-16_384);
       for (const line of lines) {
+        // Whole-run failure evidence must survive eviction from either diagnostic tail.
+        this.receivePaused ||= /^BULK_PRESSURE=.*"paused":true/.test(line);
         // Sampler output must not evict the bulk fixture's pressure/receipt evidence.
         if (/^(BULK_PRESSURE|RECEIPT_COST|INVOCATION_RECEIPTS|FIRST_ACK_INJECTED_MS)=/.test(line)) {
           this.receiptDiagnostics = (this.receiptDiagnostics + line + "\n").slice(-16_000);
@@ -147,6 +150,10 @@ class ReconciliationDiagnostics {
         } catch { /* Ignore malformed or truncated log lines; they remain in the raw tail. */ }
       }
     };
+  }
+
+  assertReceiveNotPaused(): void {
+    assert.equal(this.receivePaused, false, "compatible replay must not pause receive");
   }
 
   summary(): string { return JSON.stringify({ reconciliation: this.lifecycle, slowUpdates: this.slowUpdates, serverSamples: this.serverSamples }); }
@@ -281,6 +288,34 @@ test("server samples cannot evict split bulk pressure and receipt markers", () =
   }
   assert.equal(trace.receiptDiagnostics, markers);
   assert.equal(JSON.parse(trace.summary()).serverSamples.length, 12);
+});
+
+test("receive pause evidence survives raw output and pressure marker eviction", () => {
+  for (const pausedStream of ["stdout", "stderr"]) {
+    const trace = new ReconciliationDiagnostics();
+    const stdout = trace.capture();
+    const stderr = trace.capture();
+    let output = "";
+    const capture = (stream: (chunk: unknown) => void, chunk: string) => {
+      stream(chunk);
+      output = (output + chunk).slice(-128_000);
+    };
+    trace.assertReceiveNotPaused();
+    const paused = pausedStream === "stdout" ? stdout : stderr;
+    capture(paused, 'BULK_PRESSURE={"paused":');
+    capture(pausedStream === "stdout" ? stderr : stdout, "unrelated log\n");
+    capture(paused, 'true}\n');
+    assert.throws(() => trace.assertReceiveNotPaused(), /compatible replay must not pause receive/);
+    for (let i = 0; i < 6000; i++) {
+      capture(stdout, 'BULK_PRESSURE={"paused":false}\n');
+      capture(stderr, "request completed\n");
+    }
+    assert.equal(output.length, 128_000);
+    assert.equal(trace.receiptDiagnostics.length, 16_000);
+    assert.doesNotMatch(output, /"paused":true/);
+    assert.doesNotMatch(trace.receiptDiagnostics, /"paused":true/);
+    assert.throws(() => trace.assertReceiveNotPaused(), /compatible replay must not pause receive/);
+  }
 });
 
 test("missing or false first-write credential evidence fails even after a later success", () => {
@@ -937,7 +972,7 @@ RunnerFrameQueue.prototype.enqueue = function(message,bytes) {
         4000, "duplicate receipt replay preserves all terminal command revisions");
       t.diagnostic(trace.receiptDiagnostics.match(/RECEIPT_COST=.*/)![0]);
     }
-    assert.doesNotMatch(receiptReplay ? trace.receiptDiagnostics : output, /BULK_PRESSURE=.*"paused":true/, "compatible replay must not pause receive");
+    trace.assertReceiveNotPaused();
     assert.ok(maxHealthMs < 2000);
     assert.ok(maxPongMs < 2000);
     assert.equal(reconciliationCompleted, true);
