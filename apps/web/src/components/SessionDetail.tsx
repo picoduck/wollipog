@@ -2402,6 +2402,11 @@ function SessionDetailLoaded({
   const editDraft = queuedEdit ? editDraftKey(queuedEdit) : null;
   // A queued edit is opening: the message is about to be set aside, and takes no words until it is.
   const queuedEditOpeningRef = useRef(false);
+  /** The stored copy of a recovered queued edit, unless another tab has dismissed or replaced it. */
+  const storedRecoveryOf = (edit: QueuedPromptEditState): QueuedPromptEditRecovery | undefined => {
+    const stored = queuedEditRecoveryScope ? loadDurableQueuedEditRecovery(queuedEditRecoveryScope) : undefined;
+    return stored && editDraftKey(stored.edit) === editDraftKey(edit) ? stored : undefined;
+  };
   const storeDictation: StoreDictation = async (text, reopened) => {
     // A message or an edit being sent is about to be deleted.
     if (composerMutationRegistry.has(mutationKey)) return false;
@@ -2409,26 +2414,30 @@ function SessionDetailLoaded({
       // An unsaved queued edit goes with its view, but one recovered after a failed Save is stored,
       // until any tab saves or dismisses it.
       if (!queuedEditRecovered || !queuedEditRecoveryScope) return false;
-      const stored = loadDurableQueuedEditRecovery(queuedEditRecoveryScope);
-      if (!stored || editDraftKey(stored.edit) !== editDraftKey(queuedEdit) || reopened()) return false;
+      const stored = storedRecoveryOf(queuedEdit);
       // Without an error it is being saved again in another tab, and is about to be deleted.
-      if (stored.error === undefined) return false;
+      if (!stored || stored.error === undefined || reopened()) return false;
       const recovery = { ...stored, draft: { ...stored.draft, text: appendDictation(stored.draft.text, text) } };
       if (refreshDurableQueuedEditRecovery(queuedEditRecoveryScope, stored, recovery) !== "updated") return false;
       storeRuntimeQueuedEditRecovery(mutationKey, queuedEditRecoveryScope.accountKey, recovery);
       return true;
     }
     const stored = await loadComposerDraft(sessionId, instanceScope);
-    if (reopened()) return false;
+    // A recovered queued edit keeps a copy of the message it set aside, and puts that copy back.
+    const accountKey = queuedEditAccountKeyRef.current;
+    const recovered = accountKey !== null && (loadRuntimeQueuedEditRecovery(mutationKey, accountKey) ??
+      loadDurableQueuedEditRecovery({ instanceScope, accountKey, sessionId })) !== undefined;
+    if (recovered || composerMutationRegistry.has(mutationKey) || reopened()) return false;
     return saveComposerDraft(sessionId, appendDictation(stored?.text ?? "", text), stored?.images ?? [], instanceScope);
   };
   const dictation = useVoiceDictation(editDraft ?? messageDraft, storeDictation);
   useDictationTargets(editDraft === null ? [messageDraft] : [messageDraft, editDraft], (draft, text): DictationInsert => {
     const edit = queuedEditRef.current;
     if (draft === messageDraft && edit) {
-      // The message waits behind the edit, which puts it back from here or from its stored copy. It
-      // is changed in place: a Save in flight knows the edit by its identity.
-      if (queuedEditRecovered) return "gone";
+      // The message waits behind the edit, which puts it back from here, or from its stored copy once
+      // a Save has failed. A Save in flight has made that copy, and how it ends decides which.
+      if (composerMutationRegistry.has(mutationKey)) return "wait";
+      if (queuedEditRecovered || storedRecoveryOf(edit)) return "gone";
       edit.displacedDraft.text = appendDictation(edit.displacedDraft.text, text);
       void saveComposerDraft(sessionId, edit.displacedDraft.text, edit.displacedDraft.images, instanceScope);
       return "inserted";
@@ -2439,6 +2448,9 @@ function SessionDetailLoaded({
         composerMutationRegistry.has(mutationKey) || composerComposingRef.current) {
       return "wait";
     }
+    // This tab can still show its own copy of a recovery that another tab dismissed or replaced.
+    // Words that nobody typed here must not write that copy back.
+    if (edit && queuedEditRecovered && !storedRecoveryOf(edit)) return "gone";
     const input = inputRef.current;
     const active = input?.ownerDocument.activeElement ?? null;
     const { text: before } = draftState.current;

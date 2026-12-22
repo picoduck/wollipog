@@ -20,7 +20,8 @@ export interface DictationTarget {
 
 /**
  * Writes to a draft's stored copy when nothing on screen owns it; false when the draft is gone.
- * Checks `reopened` right before writing: a draft back on screen takes the text itself.
+ * Checks `reopened` right before writing: a draft back on screen takes the text itself, and one that
+ * was replaced takes none.
  */
 export type StoreDictation = (text: string, reopened: () => boolean) => Promise<boolean>;
 
@@ -269,13 +270,16 @@ export class DictationStore {
         result = target.insert(text);
       } else {
         this.release(recording);
-        const reopened = () => this.targets.has(recording.key);
         const { key } = recording;
+        // Asked again right before writing: by then the draft can be back on screen, replaced, or
+        // the words discarded.
+        const reopened = () => this.targets.has(key) || recording.generation !== this.generation(key) || recording.job.discarded;
         const write = (this.writes.get(key) ?? Promise.resolve(true))
           .then(() => !reopened() && recording.store(text, reopened)).catch(() => false);
         this.writes.set(key, write);
         const written = await write;
         if (this.writes.get(key) === write) this.writes.delete(key);
+        if (recording.job.discarded) return;
         if (written) result = "inserted";
         else if (reopened()) return this.deliver(recording, text);
       }

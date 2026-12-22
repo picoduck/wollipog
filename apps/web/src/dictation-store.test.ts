@@ -243,6 +243,33 @@ test("recordings that reach a stored draft together are both kept in it", async 
   assert.deepEqual(notices, []);
 });
 
+for (const [change, act] of [
+  ["its draft is replaced", (store: DictationStore) => store.retireTarget("a")],
+  ["its words are discarded", (store: DictationStore) => store.discard("a")],
+] as const) test(`a stored write that waits its turn is dropped once ${change}`, async () => {
+  const { store, start, speak, notices } = setup();
+  let release = () => {};
+  const written: string[] = [];
+  const stop = async (save: StoreDictation) => {
+    await start("a", save);
+    speak();
+    store.stop("a");
+    await flush();
+  };
+  // Holds the key's turn, as another recording still being written does.
+  const holding = new Promise<void>((resolve) => { release = resolve; });
+  await stop(async () => { await holding; return true; });
+  store.retireTarget("a");
+  await stop(async (text) => { written.push(text); return true; });
+  const back = target(store, "a");
+  act(store);
+  back.leave();
+  release();
+  await flush();
+  assert.deepEqual([written, back.texts], [[], []]);
+  assert.deepEqual(notices, change === "its draft is replaced" ? [{ kind: "ready", text: "hello." }] : []);
+});
+
 test("a refused microphone is reported and nothing records", async () => {
   const error = new DOMException("no", "NotAllowedError");
   const { start, phase, notices } = setup({ microphone: () => Promise.reject(error) });

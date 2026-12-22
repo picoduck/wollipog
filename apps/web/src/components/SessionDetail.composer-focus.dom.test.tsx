@@ -7408,6 +7408,85 @@ test("words that arrive while a queued edit opens wait with the message it sets 
   });
 });
 
+for (const saved of [true, false]) test(`words for the message behind a queued edit whose Save is pending ${saved ? "join it once the Save succeeds" : "are offered if the Save fails"}`, async () => {
+  await withMicrophone(async (voice) => {
+    const saving = deferred<Awaited<ReturnType<ApiClient["editQueuedPrompt"]>>>();
+    const options = oneQueuedMessage();
+    const fixture = await dictationFixture(voice, "Unsent", { ...options, client: { ...options.client, editQueuedPrompt: () => saving.promise } });
+    const offered: string[] = [];
+    const leave = dictationStore.onNotice((notice) => { if (notice.kind === "ready") offered.push(notice.text); });
+    offered.length = 0;
+    let clean = () => {};
+    voice.cleanup = new Promise((resolve) => { clean = resolve; });
+    const cancelRecovery = async () => {
+      const button = [...fixture.container.querySelectorAll<HTMLButtonElement>("button")]
+        .find((candidate) => candidate.textContent === "Dismiss Recovery");
+      assert.ok(button);
+      await act(async () => { button.click(); });
+      await flushAsyncWork();
+    };
+    try {
+      await tapMic(fixture);
+      voice.speak("for the message");
+      await clickQueuedEdit(fixture, "Edit Queued Message");
+      await waitForSettled(() => voice.log.at(-1) === "clean up", "cleanup never ran");
+      await act(async () => { fixture.container.querySelector<HTMLButtonElement>('button[aria-label="Save Queued Message"]')!.click(); });
+      await flushAsyncWork();
+      clean();
+      await flushAsyncWork(20);
+      if (saved) saving.resolve({ prompt: { promptId: "queue-1", text: "Queued exact content", images: [], editRevision: "qer_2" } } as never);
+      else saving.reject(new Error("The request timed out."));
+      await flushAsyncWork(20);
+      if (!saved) await cancelRecovery();
+      const message = saved ? "Unsent for the message" : "Unsent";
+      await waitForSettled(() => fixture.composer.value === message, "the message never came back");
+      assert.deepEqual(offered, saved ? [] : ["for the message"]);
+    } finally {
+      leave();
+      clean();
+      await unmountFixture(fixture);
+    }
+  });
+});
+
+test("words for a message that left the screen are offered when a recovered queued edit has set it aside", async () => {
+  await withMicrophone(async (voice) => {
+    const fixture = await dictationFixture(voice, "Unsent");
+    const scope = {
+      instanceScope: fixture.instanceScope,
+      accountKey: queuedEditRecoveryAccountKey("org-1", "user-1"),
+      sessionId: fixture.sessionId,
+    };
+    const offered: string[] = [];
+    const leave = dictationStore.onNotice((notice) => { if (notice.kind === "ready") offered.push(notice.text); });
+    offered.length = 0;
+    let clean = () => {};
+    voice.cleanup = new Promise((resolve) => { clean = resolve; });
+    try {
+      await tapMic(fixture);
+      voice.speak("for the message");
+      await fixture.rerenderSessionWithDraftLoader(fixture.alternateSessionId, async () => null);
+      await waitForSettled(() => voice.log.at(-1) === "clean up", "cleanup never ran");
+      assert.equal(saveDurableQueuedEditRecovery(scope, {
+        edit: {
+          promptId: "queue-1", submissionId: "save-1", text: "Original", images: [], editRevision: "qer_1",
+          displacedDraft: { text: "Unsent", images: [] },
+        },
+        draft: { text: "Recovered edit", images: [] },
+        error: "Not confirmed",
+      }), true);
+      clean();
+      await waitForSettled(() => offered.length > 0, "the words were never offered");
+      assert.deepEqual(offered, ["for the message"]);
+    } finally {
+      leave();
+      clean();
+      clearDurableQueuedEditRecovery(scope);
+      await unmountFixture(fixture);
+    }
+  });
+});
+
 /** What another tab does to the recovered edit while its words are on their way. */
 const recoveredEditFates = {
   "left alone": "join its stored copy",
@@ -7415,6 +7494,8 @@ const recoveredEditFates = {
   "saved again": "are offered, not lost with it",
   "replaced by a later edit of the message": "are offered, not added to the later edit",
   "replaced by a later edit of the message, then reopened here": "are offered, not added to the later edit",
+  "replaced by a later edit of the message, while this tab's own copy is reopened here": "are offered, and the later edit stays",
+  "dismissed, while this tab's own copy is reopened here": "are offered, and it stays dismissed",
 };
 for (const [fate, outcome] of Object.entries(recoveredEditFates)) test(`words for a recovered queued edit that left the screen and is ${fate} ${outcome}`, async () => {
   await withMicrophone(async (voice) => {
@@ -7456,18 +7537,26 @@ for (const [fate, outcome] of Object.entries(recoveredEditFates)) test(`words fo
         assert.equal(saveDurableQueuedEditRecovery(scope, { ...recovery("save-2", expected), error: "Not confirmed" }), true);
       }
       const composer = () => fixture.container.querySelector<HTMLTextAreaElement>(".composer-input")?.value;
+      let shown: string | undefined;
       if (fate.endsWith("reopened here")) {
+        const own = fate.includes("own copy");
         // This tab keeps only so many copies of its own.
-        clearRuntimeQueuedEditRecoveriesForInstance(fixture.instanceScope);
+        if (!own) clearRuntimeQueuedEditRecoveriesForInstance(fixture.instanceScope);
         await fixture.rerenderSessionWithDraftLoader(fixture.alternateSessionId, async () => null);
         await flushAsyncWork();
-        assert.equal(composer(), expected);
+        shown = own ? "Recovered edit" : expected;
+        assert.equal(composer(), shown);
       }
       clean();
       await waitForSettled(() => offered.length > 0 || loadDurableQueuedEditRecovery(scope)?.draft.text === "Recovered edit and more",
         "the words never arrived");
+      if (fate.endsWith("reopened here")) {
+        assert.equal(composer(), shown);
+        // Leaving stores what the composer changed.
+        await fixture.rerenderSessionWithDraftLoader(fixture.sessionId, async () => null);
+        await flushAsyncWork();
+      }
       assert.equal(loadDurableQueuedEditRecovery(scope)?.draft.text, expected);
-      if (fate.endsWith("reopened here")) assert.equal(composer(), expected);
       assert.deepEqual(offered, fate === "left alone" ? [] : ["and more"]);
     } finally {
       leave();
