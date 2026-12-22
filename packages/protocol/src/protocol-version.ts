@@ -1675,6 +1675,8 @@ const PROTOCOL_VERSION_HISTORY: readonly number[] = [
   // 445: Owner-approved runner SSH administration (#5374).
   445,
   // v446 slot
+  // 446: Owner-only recovery of one exhausted review attempt (#5419).
+  446,
   // v447 slot
   // v448 slot
   // v449 slot

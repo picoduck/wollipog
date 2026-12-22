@@ -61,6 +61,8 @@ export interface ReviewRunHistory {
   baseMergeRounds?: true;
   roundBudget: number;
   attemptsPerRound: number;
+  /** v446. Never increases the attempt limit of another round or a rewritten head. */
+  recovery?: { epoch: number; round: number; headSha: string; attempt: number };
 }
 
 export interface ReviewRoundPlan {
@@ -101,6 +103,15 @@ export function planReviewRound(
   descendsFromReference: boolean | null,
   baseMerge: ReviewBaseMerge | null = null,
 ): ReviewRoundPlan | { refusal: string } {
+  const grant = history.recovery;
+  if (grant && (!history.lastAttempt || history.lastAttempt.valid ||
+      grant.epoch !== history.epoch || grant.round !== history.lastAttempt.round ||
+      grant.attempt !== history.lastAttempt.attempt + 1 ||
+      grant.headSha !== request.headSha || grant.headSha !== history.lastAttempt.headSha ||
+      history.consumedInLastRound !== history.attemptsPerRound ||
+      history.lastValid && (history.lastValid.round >= grant.round || descendsFromReference !== true))) {
+    return { refusal: REVIEW_ROUND_REFUSALS.attemptLimit };
+  }
   if (history.epoch === 0 || !history.lastAttempt) {
     return { epoch: Math.max(1, history.epoch), round: 1, attempt: 1, mode: "full", openFindings: [] };
   }
@@ -124,7 +135,7 @@ export function planReviewRound(
   let round: number;
   let attempt: number;
   if (retry) {
-    if (history.consumedInLastRound >= history.attemptsPerRound) return { refusal: REVIEW_ROUND_REFUSALS.attemptLimit };
+    if (!grant && history.consumedInLastRound >= history.attemptsPerRound) return { refusal: REVIEW_ROUND_REFUSALS.attemptLimit };
     // A base-merge round was never admitted by the budget, so an ordinary head cannot inherit it.
     if (lastAttempt.baseMerge && !merge && history.validRounds >= history.roundBudget) return { refusal: REVIEW_ROUND_REFUSALS.roundLimit };
     round = lastAttempt.round;
@@ -138,7 +149,7 @@ export function planReviewRound(
   // Before the epoch's first valid round, a retry reviews what the epoch's first attempt did.
   if (!lastValid) return { epoch: history.epoch, round, attempt, ...fromOrigin(), openFindings };
   // The pull request's own diff is unchanged since an upvote: record the equivalence, review nothing.
-  if (merge === "equivalent" && lastValid.vote === "UPVOTE") {
+  if (!grant && merge === "equivalent" && lastValid.vote === "UPVOTE") {
     return { epoch: history.epoch, round, attempt, mode: "equivalent", equivalentTo: lastValid.headSha, baseMerge: true, openFindings };
   }
   const postUpvote = history.postUpvoteExtension;

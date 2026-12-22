@@ -36,6 +36,18 @@ test("an invalid attempt is retried in its round until the round's attempts are 
   assert.equal((planReviewRound({ ...failed, consumedInLastRound: 0, lastAttempt: { ...failed.lastAttempt!, attempt: 3 } }, { headSha: B }, true) as { attempt: number }).attempt, 4);
 });
 
+test("a recovery permits only the next attempt of the original exhausted round", () => {
+  const recovery = { epoch: 1, round: 2, attempt: 4, headSha: B };
+  const run = history({ lastAttempt: { headSha: B, round: 2, attempt: 3, valid: false }, consumedInLastRound: 2, recovery });
+  assert.deepEqual(planReviewRound(run, { headSha: B }, true),
+    { epoch: 1, round: 2, attempt: 4, mode: "delta", since: A, openFindings: [finding] });
+  for (const change of [{ epoch: 2 }, { round: 1 }, { attempt: 3 }, { headSha: C }]) {
+    assert.deepEqual(planReviewRound({ ...run, recovery: { ...recovery, ...change } }, { headSha: B }, true),
+      { refusal: REVIEW_ROUND_REFUSALS.attemptLimit });
+  }
+  assert.deepEqual(planReviewRound(run, { headSha: B }, null), { refusal: REVIEW_ROUND_REFUSALS.attemptLimit });
+});
+
 test("the round budget, an upvoted head and an unchanged head are refused", () => {
   assert.deepEqual(planReviewRound(history({ validRounds: 4, lastValid: { ...history().lastValid!, round: 4 }, lastAttempt: { headSha: A, round: 4, attempt: 1, valid: true } }), { headSha: B }, true),
     { refusal: REVIEW_ROUND_REFUSALS.roundLimit });

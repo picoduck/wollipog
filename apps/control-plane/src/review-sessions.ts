@@ -8,7 +8,9 @@ import {
   type MergeReviewEvidence, type WorkflowDecisionResourceSnapshot,
 } from "@wollipog/protocol";
 
+type Recovery = Extract<WorkflowDecisionResourceSnapshot, { category: "review_attempt_recovery" }>;
 type Row = {
+  recovery_plan: string | null; recovery_occurrence: string | null;
   review_session_id: string; requester_session_id: string; runner_id: string; repository: string; pr_number: number;
   head_sha: string; reviewer: SessionReviewHarness; state: ReviewSessionState; output: string | null;
   output_truncated: number; reason: string | null; cancel_requested: number; created_at: number; updated_at: number;
@@ -161,6 +163,7 @@ function boundedText(text: string, limit: number): { text: string; truncated: bo
 }
 
 export interface NewReviewSession {
+  recovery?: { occurrenceId: string; plan: NonNullable<ReviewRunHistory["recovery"]> };
   roundBudget?: number;
   reviewSessionId: string;
   requesterSessionId: string;
@@ -211,9 +214,11 @@ export class ReviewSessions {
     // #3369: the one continuation each finished review owes its requester, and the durable prompt
     // command that carries it: held -> delivering -> delivered | uncertain | failed, or abandoned.
     for (const column of ["round_json", "verdict_json", "findings_json", "continuation_state", "continuation_command_id",
-      "admission_json", "snapshot_failure_json", "interruption_revision"]) {
+      "admission_json", "snapshot_failure_json", "interruption_revision", "recovery_occurrence", "recovery_plan"]) {
       if (!columns.has(column)) sql.exec(`ALTER TABLE review_sessions ADD COLUMN ${column} TEXT`);
     }
+    sql.exec(`CREATE UNIQUE INDEX IF NOT EXISTS review_sessions_recovery ON review_sessions(recovery_occurrence)
+      WHERE recovery_occurrence IS NOT NULL`);
     if (!columns.has("continuation_updated_at")) sql.exec("ALTER TABLE review_sessions ADD COLUMN continuation_updated_at INTEGER");
     sql.exec(`CREATE INDEX IF NOT EXISTS review_sessions_run ON review_sessions(requester_session_id,repository,pr_number);
       CREATE INDEX IF NOT EXISTS review_sessions_continuation_held ON review_sessions(requester_session_id)
@@ -293,12 +298,52 @@ export class ReviewSessions {
     return row?.review_session_id ?? null;
   }
 
+  recovered(occurrenceId: string): ReviewSessionView | null {
+    const row = this.stmt("SELECT review_session_id FROM review_sessions WHERE recovery_occurrence=?")
+      .get(occurrenceId) as Pick<Row, "review_session_id"> | undefined;
+    return row ? this.view(row.review_session_id) : null;
+  }
+
+  /** A consumed grant remains spent even if preparation failed before a round was reported. */
+  recoveryFailures(requester: string, target: Recovery): Recovery["failures"] {
+    const pr = { repository: target.repository, number: target.pullRequest };
+    const run = this.history(requester, pr);
+    if (this.activeFor(requester, pr) || run.epoch !== target.epoch || run.lastAttempt?.round !== target.round ||
+        run.lastAttempt.headSha !== target.headSha || run.lastAttempt.valid || run.lastAttempt.attempt >= 1000 ||
+        run.consumedInLastRound !== REVIEW_ATTEMPTS_PER_ROUND || (run.lastValid?.round ?? 0) >= target.round) return;
+    const rows = this.stmt(`SELECT review_session_id, repository, head_sha, round_json, verdict_json, recovery_plan
+      FROM review_sessions WHERE requester_session_id=? AND repository=? COLLATE NOCASE AND pr_number=?
+      ORDER BY rowid`).all(requester, target.repository, target.pullRequest) as Array<Pick<Row,
+        "review_session_id" | "repository" | "head_sha" | "round_json" | "verdict_json" | "recovery_plan">>;
+    const failures: NonNullable<Recovery["failures"]> = [];
+    let latest;
+    for (const row of rows) {
+      const plan = json<ReviewRunHistory["recovery"]>(row.recovery_plan);
+      if (plan?.epoch === target.epoch && plan.round === target.round) return;
+      const round = json<ReviewAttemptRound>(row.round_json);
+      if (!round) continue;
+      latest = row;
+      if (round.epoch !== target.epoch || round.round !== target.round) continue;
+      const verdict = json<ReviewAttemptVerdictView>(row.verdict_json);
+      if (!verdict?.consumed) continue;
+      if (verdict.valid || !verdict.failureClass) return;
+      failures.push({ reviewSessionId: row.review_session_id, attempt: round.attempt, headSha: row.head_sha,
+        failureClass: verdict.failureClass });
+    }
+    if (latest?.review_session_id === target.lastReviewSessionId && latest.repository === target.repository &&
+        failures.length === REVIEW_ATTEMPTS_PER_ROUND && failures.at(-1)?.reviewSessionId === target.lastReviewSessionId) return failures;
+  }
+
   record(input: NewReviewSession, now: number): void {
     this.stmt(`INSERT INTO review_sessions(review_session_id,requester_session_id,runner_id,repository,pr_number,head_sha,
       reviewer,state,created_at,updated_at) VALUES (?,?,?,?,?,?,?,'requested',?,?)`).run(
       input.reviewSessionId, input.requesterSessionId, input.runnerId, input.pullRequest.repository, input.pullRequest.number,
       input.headSha, input.reviewer, now, now,
     );
+    if (input.recovery) {
+      this.stmt("UPDATE review_sessions SET recovery_occurrence=?, recovery_plan=? WHERE review_session_id=?")
+        .run(input.recovery.occurrenceId, JSON.stringify(input.recovery.plan), input.reviewSessionId);
+    }
     this.stmt("UPDATE review_sessions SET round_budget=? WHERE review_session_id=?")
       .run(input.roundBudget ?? REVIEW_ROUND_BUDGET, input.reviewSessionId);
   }
@@ -357,6 +402,7 @@ export class ReviewSessions {
       .get(row.requester_session_id, row.repository, row.pr_number, row.review_session_id, row.head_sha);
     return {
       reviewSessionId: row.review_session_id,
+      ...(row.recovery_occurrence ? { recoveryOccurrenceId: row.recovery_occurrence } : {}),
       ...(row.admission_json ? { admission: json<ReviewSessionAdmission>(row.admission_json)! } : {}),
       requesterSessionId: row.requester_session_id,
       pullRequest: { repository: row.repository, number: row.pr_number },
@@ -631,6 +677,11 @@ export class ReviewSessions {
    * check counts against the budget; an equivalence that fails it is not recorded at all.
    */
   private checkedRound(row: Row, round: ReviewAttemptRound | null): ReviewAttemptRound | null {
+    if (row.recovery_plan) {
+      const plan = json<ReviewRunHistory["recovery"]>(row.recovery_plan);
+      if (!plan || !round || round.mode === "equivalent" || plan.headSha !== row.head_sha ||
+          plan.round !== round.round || plan.epoch !== round.epoch || plan.attempt !== round.attempt) return null;
+    }
     if (!round?.baseMerge) return round;
     const run = this.history(row.requester_session_id, { repository: row.repository, number: row.pr_number }, undefined, false);
     const reference = round.mode === "equivalent" ? round.equivalentTo : round.since;

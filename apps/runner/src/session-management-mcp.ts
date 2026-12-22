@@ -1496,6 +1496,17 @@ const WORKFLOW_DECISION_RESOURCE_SCHEMA: Json = {
       additionalProperties: false,
     },
     {
+      type: "object",
+      properties: {
+        category: { const: "review_attempt_recovery" }, repository: { type: "string" },
+        pullRequest: { type: "integer", minimum: 1 }, epoch: { type: "integer", minimum: 1 },
+        round: { type: "integer", minimum: 1 }, headSha: { type: "string", pattern: "^[0-9a-f]{40}$" },
+        lastReviewSessionId: { type: "string" }, reason: { type: "string", minLength: 1, maxLength: 1000 },
+      },
+      required: ["category", "repository", "pullRequest", "epoch", "round", "headSha", "lastReviewSessionId", "reason"],
+      additionalProperties: false,
+    },
+    {
       // More rounds for an exhausted epoch; a changed upvoted head also binds upvotedHeadSha (#3641).
       // resourceKey must be review_round_extension:<owner/name>#<number>:epoch-<epoch>:rounds-<roundsUsed>.
       type: "object",
@@ -3054,6 +3065,11 @@ export const TOOLS: McpTool[] = [
     },
     handler: async (args, deps) => {
       if (!deps.selfSessionId) return errorResult("this tool requires a session identity");
+      if (args?.resourceSnapshot?.category === "review_attempt_recovery" &&
+          !await controlPlaneSupports(deps, RUNNER_CAPABILITY_MIN_PROTOCOL.reviewAttemptRecovery)) {
+        return controlPlaneUpdateRequired("Review attempt recovery needs a newer Wollipog. No approval was requested.",
+          RUNNER_CAPABILITY_MIN_PROTOCOL.reviewAttemptRecovery, deps.controlPlaneProtocolVersion);
+      }
       if (args?.resourceSnapshot?.category === "ci_rerun" &&
           !await controlPlaneSupports(deps, RUNNER_CAPABILITY_MIN_PROTOCOL.typedCiRerun)) {
         return controlPlaneUpdateRequired("Typed CI reruns need a newer Wollipog. No approval was requested.",
@@ -3740,10 +3756,16 @@ export const TOOLS: McpTool[] = [
       number: { type: "integer", minimum: 1 },
       headSha: { type: "string", pattern: "^[0-9a-f]{40}$", description: "The pull request's current pushed head commit." },
       brief: { type: "string", minLength: 1, description: "Intent, acceptance criteria and the verification already run." },
+      recoveryOccurrenceId: { type: "string", minLength: 1, description: "After two counted failures, use only the owner's approved review_attempt_recovery occurrence for this exact round and head. Stop if it fails." },
       fullReason: { type: "string", minLength: 1, maxLength: 500, description: "Why the whole pull request needs review again instead of the changes since the last valid round." },
     }, required: ["repository", "number", "headSha", "brief"], additionalProperties: false },
     handler: async (args, deps) => {
       if (!deps.selfSessionId) return errorResult("this tool requires a session identity");
+      if (args.recoveryOccurrenceId !== undefined &&
+          !await controlPlaneSupports(deps, RUNNER_CAPABILITY_MIN_PROTOCOL.reviewAttemptRecovery)) {
+        return controlPlaneUpdateRequired("Review attempt recovery needs a newer Wollipog. No review was requested.",
+          RUNNER_CAPABILITY_MIN_PROTOCOL.reviewAttemptRecovery, deps.controlPlaneProtocolVersion);
+      }
       const incompatible = await reviewSessionCompatibilityError(deps);
       if (incompatible) return incompatible;
       const { repository, number, ...rest } = args as Record<string, unknown>;

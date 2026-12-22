@@ -261,6 +261,19 @@ export function WorkflowDecisionSummary({ snapshot, publicationRoute, occurrence
         </code></dd></div>
       </dl>;
     }
+    case "review_attempt_recovery":
+      return <section aria-label="Review Attempt Recovery">
+        <p>Both counted attempts failed. Approve one more attempt after the cause is fixed. If it fails, stop. A merge still requires a valid review and passing checks.</p>
+        <dl className="facts">
+          <div><dt>Pull Request</dt><dd>{snapshot.repository}#{snapshot.pullRequest}</dd></div>
+          <div><dt>Head</dt><dd><code>{snapshot.headSha}</code></dd></div>
+          <div><dt>Review Run</dt><dd>Epoch {snapshot.epoch}, round {snapshot.round}</dd></div>
+          {snapshot.failures?.map(failure => <div key={failure.reviewSessionId}>
+            <dt>Attempt {failure.attempt}</dt><dd>{failure.failureClass} · {failure.reviewSessionId} · <code>{failure.headSha}</code></dd>
+          </div>)}
+          <div><dt>Reason</dt><dd>{snapshot.reason}</dd></div>
+        </dl>
+      </section>;
     case "review_round_extension":
       // What the person is asked to grant: more cross-model review rounds, and why (#3369).
       return <dl className="facts">

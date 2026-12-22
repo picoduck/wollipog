@@ -20685,6 +20685,17 @@ export class ControlPlaneDb {
   /** Commit the immutable review identity and its display parent before any observer sees it. */
   createReviewSession(input: NewSessionInput, review: Omit<NewReviewSession, "reviewSessionId" | "runnerId">): SessionView {
     return this.atomic(() => {
+      if (review.recovery) {
+        const decision = this.workflowDecisionByOccurrence(review.recovery.occurrenceId);
+        const target = decision?.resourceSnapshot;
+        if (!decision || decision.sessionId !== review.requesterSessionId || decision.authority !== "human" ||
+            target?.category !== "review_attempt_recovery" || target.headSha !== review.headSha ||
+            target.repository !== review.pullRequest.repository || target.pullRequest !== review.pullRequest.number ||
+            !this.reviewSessions.recoveryFailures(review.requesterSessionId, target) ||
+            !this.consumeWorkflowDecision(decision.occurrenceId, input.now)) {
+          throw new Error("The review recovery approval is stale or spent.");
+        }
+      }
       this.reviewSessions.record({ ...review, reviewSessionId: input.id, runnerId: input.runnerId }, input.now);
       this.createSession(input);
       this.linkReviewSession(input.id);
@@ -38103,6 +38114,7 @@ function ownerDecisionSummary(snapshot: Exclude<WorkflowDecisionView["resourceSn
       case "ci_rerun": return `Rerun CI for run ${snapshot.runId} in ${snapshot.repository}`;
       case "release_tag": return `Tag release ${snapshot.tag} in ${snapshot.repository}`;
       case "release_publish": return `Publish release ${snapshot.tag} in ${snapshot.repository}`;
+      case "review_attempt_recovery": return `One more review attempt for ${snapshot.repository}#${snapshot.pullRequest}`;
       case "review_round_extension": return `More review rounds for ${snapshot.repository}#${snapshot.pullRequest}`;
       case "merged_branch_deletion": return `Delete branch ${snapshot.branch} in ${snapshot.repository}`;
       case "issue_closure": return `Close ${snapshot.repository}#${snapshot.issue}`;

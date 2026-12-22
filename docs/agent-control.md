@@ -541,6 +541,18 @@ attempt, mode, base and the files in scope):
   retried in the same round; an attempt that timed out or failed before producing a report does
   not count. A head with an upvote, a head unchanged since the last valid round, a spent round
   budget and a spent round are refused with fixed reasons.
+- After two counted invalid attempts, stop and fix the cause. On protocol 446+ the original
+  requester can ask the human owner for one more attempt, even with zero valid rounds and no
+  campaign recovery record. Use `request_workflow_decision` with resource key
+  `review_attempt_recovery:<lastReviewSessionId>` and snapshot `category: "review_attempt_recovery"`,
+  `repository`, `pullRequest`, `headSha`, `epoch`, `round`, `lastReviewSessionId` (the second counted
+  failure) and `reason` explaining the fix. The server supplies both failures. Only after approval,
+  pass the exact occurrence as `recoveryOccurrenceId` to `request_review_session` or
+  `--recovery-occurrence-id` to `review session run`. Never use generic consumption. Creation spends
+  the approval, including if preparation fails. After a disconnect repeat the same request to
+  read the original session. If the retry fails, stop even on an uncounted failure. Report stale
+  decisions or unsupported peers and wait for compatible clients, runner and control plane.
+  All review, cost, permission, CI and merge requirements still apply.
 - Integrating the moved base branch is treated like a rebase (#4075, protocol 277 runner and
   control plane). The runner proves strictly that a head's only change since the last valid round
   is one merge of the moved base: a two-parent merge whose first parent is the last valid head,

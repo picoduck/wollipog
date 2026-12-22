@@ -768,6 +768,10 @@ function command(args: string[]): { tool: string; input: Record<string, unknown>
       let brief: string;
       try { brief = readFileSync(resolvePath(briefFile), "utf8"); }
       catch (error) { return { error: `could not read the brief: ${(error as Error).message}` }; }
+      const recoveryOccurrenceId = option(args, "--recovery-occurrence-id");
+      if (optionPresent(args, "--recovery-occurrence-id") && (!recoveryOccurrenceId?.trim() || recoveryOccurrenceId.startsWith("--"))) {
+        return { error: "--recovery-occurrence-id needs the approved review_attempt_recovery occurrence" };
+      }
       const fullReason = option(args, "--full-reason");
       if (optionPresent(args, "--full-reason") && (!fullReason?.trim() || fullReason.startsWith("--"))) {
         return { error: "review session run --full-reason needs text" };
@@ -781,7 +785,7 @@ function command(args: string[]): { tool: string; input: Record<string, unknown>
         return { error: "explicit review selection requires --mode contributor --reviewer codex|claude-code --model <model> --effort <effort>" };
       }
       return { tool: "request_review_session", input: { repository, number: Number(number), headSha, brief,
-        ...(mode ? { mode } : {}), ...(harness ? { reviewer: { harness, model, effort } } : {}), ...(fullReason ? { fullReason } : {}) } };
+        ...(mode ? { mode } : {}), ...(harness ? { reviewer: { harness, model, effort } } : {}), ...(recoveryOccurrenceId ? { recoveryOccurrenceId } : {}), ...(fullReason ? { fullReason } : {}) } };
     }
     if ((verb === "get" || verb === "cancel") && words[3]) {
       return { tool: verb === "get" ? "get_review_session" : "cancel_review_session", input: { reviewSessionId: words[3] } };

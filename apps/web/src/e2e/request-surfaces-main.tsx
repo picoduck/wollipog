@@ -450,6 +450,19 @@ function repositoryAdditionSession(): SessionView {
       authority: "human" } } };
 }
 
+function reviewRecoverySession(): SessionView {
+  const base = evidenceSession();
+  const headSha = "ab".repeat(20);
+  return { ...base, pendingApproval: { ...base.pendingApproval!, title: "Review Attempt Recovery Approval Required",
+    options: [{ optionId: "approve", name: "Approve", kind: "allow_once" }, { optionId: "deny", name: "Deny", kind: "reject_once" }],
+    workflowDecision: { ...base.pendingApproval!.workflowDecision!, category: "review_attempt_recovery",
+      resourceSnapshot: { category: "review_attempt_recovery", repository: "example/repository", pullRequest: 42, headSha,
+        epoch: 1, round: 1, lastReviewSessionId: "review-second", reason: "Fixed the reviewer configuration.",
+        failures: [{ reviewSessionId: "review-first", attempt: 1, failureClass: "snapshot", headSha },
+          { reviewSessionId: "review-second", attempt: 2, failureClass: "tool_policy", headSha }] },
+      controllingSessionId: base.id, sessionId: base.id, authority: "human" } } };
+}
+
 function campaignRecoverySession(): SessionView {
   const base = evidenceSession();
   const snapshot: CampaignRecoveryDecisionSnapshot = {
@@ -1075,7 +1088,8 @@ function Fixture() {
   const [session, setSession] = useState(() => operation ? {
     ...evidenceSession(), title: "Host Operations", status: "running" as const,
     pendingApproval: operation.pending.length ? { ...operation.pending[0]!, additionalRequests: operation.pending.slice(1) } : null,
-  } : scenario === "campaign-recovery" ? campaignRecoverySession()
+  } : scenario === "review-recovery" ? reviewRecoverySession()
+    : scenario === "campaign-recovery" ? campaignRecoverySession()
     : scenario === "temporary-branch" ? temporaryBranchSession() : scenario === "follow-up-batch" ? followUpBatchSession() : scenario === "automation-creation" ? automationCreationSession() : scenario === "location-switch" ? locationSwitchSession() : scenario === "repository-addition" ? repositoryAdditionSession() : scenario === "issue-scope" ? issueScopeSession() : scenario === "follow-up-admission" ? followUpAdmissionSession() : scenario === "follow-up-rebinding" ? followUpAdmissionSession(true) : scenario === "issue-closure-refused" ? issueClosureSession(true) : scenario === "issue-closure" ? issueClosureSession() : scenario === "continuation"
     ? continuationSession()
     : scenario === "held" || scenario === "both"
