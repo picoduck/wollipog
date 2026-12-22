@@ -13,6 +13,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExter
 import { useApi } from "../api-context.js";
 import {
   dictationProblem,
+  dictationRefusal,
   forgetMicrophoneProblem,
   loadDictationAccess,
   subscribeDictationAccess,
@@ -47,7 +48,7 @@ export interface VoiceDictation {
   pressCancel: () => void;
   /** Forgets a microphone problem and starts. */
   retryMicrophone: () => void;
-  /** Looks for a key saved since the settings were read. */
+  /** Looks for a key saved or removed since the settings were read. */
   refresh: () => void;
 }
 
@@ -65,14 +66,13 @@ export function useVoiceDictation(draft: string, store: StoreDictation): VoiceDi
   const storeRef = useRef(store);
   storeRef.current = store;
 
-  const refresh = useCallback(() => loadDictationAccess(api, true), [api]);
-  useEffect(() => loadDictationAccess(api), [api]);
-  // A key saved in another tab, or for the organization, is noticed on coming back.
+  const refresh = useCallback(() => void loadDictationAccess(api, true), [api]);
+  useEffect(() => void loadDictationAccess(api), [api]);
+  // A key saved or removed in another tab, or for the organization, is noticed on coming back.
   useEffect(() => {
-    if (problem !== "no-key") return;
     window.addEventListener("focus", refresh);
     return () => window.removeEventListener("focus", refresh);
-  }, [problem, refresh]);
+  }, [refresh]);
 
   const endPress = useCallback(() => {
     if (pressRef.current) clearTimeout(pressRef.current.timer);
@@ -85,7 +85,7 @@ export function useVoiceDictation(draft: string, store: StoreDictation): VoiceDi
   }, [draft]);
 
   const start = useCallback(() => {
-    if (!dictationProblem(api)) dictationStore.start(draft, api, storeRef.current);
+    if (!dictationProblem(api)) dictationStore.start(draft, api, storeRef.current, dictationRefusal(api));
   }, [api, draft]);
   const stop = useCallback(() => {
     endPress();

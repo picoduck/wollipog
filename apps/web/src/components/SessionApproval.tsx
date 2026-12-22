@@ -7,6 +7,7 @@ import { sessionCommandRefusal } from "../session-command-permissions.js";
 import {
   clearQuestionDrafts,
   claimQuestionResponseOperation,
+  holdDictatedAnswers,
   isAnswerableAgentQuestion,
   questionDraftAnswers,
   questionDraftSelections,
@@ -16,6 +17,7 @@ import {
   storedQuestionStep,
   storeQuestionDrafts,
   storeQuestionStep,
+  subscribeDictatedAnswers,
   type QuestionResponseDraft,
 } from "../question-response.js";
 import { useQuestionResponseStyle } from "../question-response-style.js";
@@ -476,6 +478,14 @@ export function SessionQuestionBanner({
     });
     setAttempted(new Set());
   }, [answerKey, responseStyle, sessionId]);
+
+  // Words dictated in Answer Mode can join the answer after this card has taken the question back.
+  useEffect(() => subscribeDictatedAnswers((session, key) => {
+    if (session !== sessionId || key !== answerKey) return;
+    setDrafts((current) => current.requestId === answerKey
+      ? { ...current, values: { ...current.values, ...storedQuestionDrafts(sessionId, answerKey) } } : current);
+  }), [answerKey, sessionId]);
+  useEffect(() => busy ? holdDictatedAnswers(sessionId, answerKey) : undefined, [answerKey, busy, sessionId]);
 
   const ownDrafts = drafts.requestId === answerKey;
   const draftValues = ownDrafts ? drafts.values : {};

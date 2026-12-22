@@ -180,8 +180,8 @@ function DictationSettingsEditor({ focus }: { focus?: SettingsFocus }) {
       value={chosen ?? OFF}
       onChange={(value) => {
         if (value === OTHER) setDialog(kind);
-        else if (value === OFF) void save({ cleanup: { kind: "off" } });
-        else if (value !== chosen) void save(modelChange(kind, value));
+        else if (value === (chosen ?? OFF)) return;
+        else void save(value === OFF ? { cleanup: { kind: "off" } } : modelChange(kind, value));
       }}
       menuWidth={360}
       {...row(kind === "transcription" ? "transcriptionModel" : "cleanup")}
@@ -232,7 +232,7 @@ function DictationSettingsEditor({ focus }: { focus?: SettingsFocus }) {
           description="Choose one if yours is often mistaken for another."
           options={languages}
           value={language ?? DETECT}
-          onChange={(value) => void save({ language: value === DETECT ? null : value })}
+          onChange={(value) => { if (value !== (language ?? DETECT)) void save({ language: value === DETECT ? null : value }); }}
           {...row("language")}
         />
         <ActionRow
@@ -341,6 +341,11 @@ function VocabularyDialog({ vocabulary, onSave, onClose, returnFocusRef }: {
   returnFocusRef: { current: HTMLElement | null };
 }) {
   const [text, setText] = useState(vocabulary.join("\n"));
+  // Saving an unchanged list would undo one saved in another tab since this page read it.
+  const save = async () => {
+    const next = parseDictationVocabulary(text);
+    if (next.join("\n") !== vocabulary.join("\n")) await onSave(next);
+  };
   return (
     <EditDialog
       title="Vocabulary"
@@ -351,7 +356,7 @@ function VocabularyDialog({ vocabulary, onSave, onClose, returnFocusRef }: {
       value={text}
       onChange={setText}
       validate={() => dictationVocabularyError(parseDictationVocabulary(text))}
-      onSave={() => onSave(parseDictationVocabulary(text))}
+      onSave={save}
       onClose={onClose}
       returnFocusRef={returnFocusRef}
       field={(props) => <textarea {...props} rows={10} spellCheck={false} />}

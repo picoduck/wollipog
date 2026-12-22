@@ -1,5 +1,4 @@
 import {
-  DEFAULT_DICTATION_SETTINGS,
   DICTATION_CLEANUP_MODELS,
   DICTATION_TRANSCRIPTION_MODELS,
   MAX_DICTATION_AUDIO_BYTES,
@@ -240,29 +239,28 @@ function exactBody(body: unknown, field: string): string | null {
 
 /**
  * A sentence naming the first newly chosen model OpenRouter cannot use, null when there is none, or
- * "unchecked" when its catalog cannot be read. The recommended models, and the ones already saved,
- * need no check: a saved choice must never stop another setting from being saved.
+ * "unchecked" when its catalog cannot be read, which a recommended model does not need. The models
+ * already saved are never checked: a saved choice must not stop another setting from being saved.
  */
 async function unlistedModel(
   next: DictationSettings,
   current: DictationSettings,
   provider: Pick<OpenRouterDictation, "catalog">,
 ): Promise<string | "unchecked" | null> {
-  const known = new Set([
-    ...DICTATION_TRANSCRIPTION_MODELS.map(({ id }) => `transcription ${id}`),
-    ...DICTATION_CLEANUP_MODELS.map(({ id }) => `text ${id}`),
-    ...[DEFAULT_DICTATION_SETTINGS, current].flatMap((settings) => [
-      `transcription ${settings.transcriptionModel}`,
-      ...(settings.cleanup.kind === "openrouter" ? [`text ${settings.cleanup.model}`] : []),
-    ]),
-  ]);
-  const chosen = [
-    { kind: "transcription" as const, id: next.transcriptionModel },
-    ...(next.cleanup.kind === "openrouter" ? [{ kind: "text" as const, id: next.cleanup.model }] : []),
-  ].filter(({ kind, id }) => !known.has(`${kind} ${id}`));
+  const models = ({ transcriptionModel, cleanup }: DictationSettings) => [
+    { kind: "transcription" as const, id: transcriptionModel },
+    ...(cleanup.kind === "openrouter" ? [{ kind: "text" as const, id: cleanup.model }] : []),
+  ];
+  const saved = models(current);
+  const chosen = models(next).filter(({ kind, id }) => !saved.some((model) => model.kind === kind && model.id === id));
   if (chosen.length === 0) return null;
+  const recommended = { transcription: DICTATION_TRANSCRIPTION_MODELS, text: DICTATION_CLEANUP_MODELS };
   let catalog: DictationCatalog;
-  try { catalog = await provider.catalog(); } catch { return "unchecked"; }
+  try {
+    catalog = await provider.catalog();
+  } catch {
+    return chosen.every(({ kind, id }) => recommended[kind].some((model) => model.id === id)) ? null : "unchecked";
+  }
   const missing = chosen.find(({ kind, id }) => !catalog[kind].has(id));
   if (!missing) return null;
   return missing.kind === "transcription"

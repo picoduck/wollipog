@@ -1,12 +1,12 @@
 import { DICTATION_SAMPLE_RATE, DictationResampler } from "./dictation-audio.js";
 
-/** Sound still on its way to the page when the person stops, so the last word is not clipped. */
-const TAIL_MS = 150;
+/** Sound recorded before the person stopped may still be on its way to the page for this long. */
+const DRAIN_MS = 150;
 /** An open microphone that still gives no sound after this is closed again. */
 const START_LIMIT_MS = 10_000;
 
 export interface DictationCapture {
-  /** Closes the microphone once the last samples have arrived. */
+  /** Closes the microphone at once, and resolves when the sound it had recorded has arrived. */
   stop(): Promise<void>;
 }
 
@@ -28,8 +28,9 @@ export const startDictationCapture: StartDictationCapture = async (onSamples, on
   const release = (audio: AudioContext | undefined) => {
     if (audio && audio.state !== "closed") void audio.close().catch(() => undefined);
   };
+  const closeMicrophone = () => { for (const track of stream.getTracks()) track.stop(); };
   const close = () => {
-    for (const track of stream.getTracks()) track.stop();
+    closeMicrophone();
     release(context);
   };
   let limit: ReturnType<typeof setTimeout> | undefined;
@@ -78,8 +79,9 @@ export const startDictationCapture: StartDictationCapture = async (onSamples, on
       stop: async () => {
         if (stopping) return;
         stopping = true;
-        await new Promise((resolve) => setTimeout(resolve, TAIL_MS));
-        close();
+        closeMicrophone();
+        await new Promise((resolve) => setTimeout(resolve, DRAIN_MS));
+        release(live);
       },
     };
   } catch (error) {

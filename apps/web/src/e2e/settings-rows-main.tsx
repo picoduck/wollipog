@@ -256,7 +256,7 @@ harnessDefaultsRepairedView.defaults[0]!.installations[0]!.effortLevels = ["low"
 let artifactUploadPreference = "manual";
 /** Behavior › Questions' preference, likewise kept for the page's life. */
 let agentQuestionPreference = "structured";
-/** Behavior › Voice Dictation: `dictation=key` starts with a personal key. */
+/** Behavior › Voice Dictation: `dictation=key` starts with a personal key, `dictation=full` also with the longest settings. */
 let dictation: DictationView = {
   settings: DEFAULT_DICTATION_SETTINGS,
   keys: { personal: false, organization: false, inUse: null },
@@ -266,7 +266,18 @@ function setDictationKey(owner: DictationKeySource, saved: boolean): void {
   const keys = { ...dictation.keys, [owner]: saved };
   dictation = { ...dictation, keys: { ...keys, inUse: keys.personal ? "personal" : keys.organization ? "organization" : null } };
 }
-if (new URLSearchParams(window.location.search).get("dictation") === "key") setDictationKey("personal", true);
+const dictationStart = new URLSearchParams(window.location.search).get("dictation");
+if (dictationStart !== null) setDictationKey("personal", true);
+if (dictationStart === "full") {
+  dictation = {
+    ...dictation,
+    settings: {
+      ...dictation.settings,
+      transcriptionModel: `provider/${"long-model-name-".repeat(12)}`.slice(0, 200),
+      vocabulary: Array.from({ length: 100 }, (_, index) => `Project Term ${index + 1}`),
+    },
+  };
+}
 /** What a save in Settings › Orchestrator stored, for as long as the page is open. */
 let reviewsSaved: import("@wollipog/protocol").ReviewSettings | null = null;
 let reviewsProjectSaved: import("@wollipog/protocol").ReviewSettings | null = null;
@@ -405,7 +416,7 @@ const harnessDefaultsTransport: ApiTransport = {
       });
     }
     if (path === "/api/dictation/transcriptions") return Response.json({ text: "ask not what your country can do for you" });
-    if (path === "/api/dictation/cleanups") return Response.json({ text: "Ask not what your country can do for you.", cleaned: true });
+    if (path === "/api/dictation/cleanups") return Response.json({ text: "Ask not what your country can do for you.".concat(dictationStart === "full" ? " Ask what you can do for your country.".repeat(8) : ""), cleaned: true });
     if (path.startsWith("/api/dictation/keys/")) {
       setDictationKey(path.endsWith("/organization") ? "organization" : "personal", init?.method === "PUT");
       return Response.json(dictation);

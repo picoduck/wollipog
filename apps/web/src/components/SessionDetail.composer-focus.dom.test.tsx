@@ -16,6 +16,7 @@ import {
 import { api, ApiError, type ApiClient } from "../api.js";
 import { ApiProvider } from "../api-context.js";
 import { COMPOSER_FOCUS_DIAGNOSTIC_EVENT } from "../composer-focus.js";
+import { dictationStore } from "../dictation-store.js";
 import { TestMicrophone } from "../dictation-test-microphone.js";
 import { ENTER_KEY_STORAGE_KEY } from "../enter-key.js";
 import { LOCAL_INSTANCE_SCOPE } from "../instance-storage.js";
@@ -7326,6 +7327,114 @@ test("each draft keeps its own dictation: the message behind a queued edit, and 
       await flushAsyncWork(20);
       assert.equal(fixture.composer.value, "Unsent local draft for the message");
     } finally {
+      await unmountFixture(fixture);
+    }
+  });
+});
+
+/** One queued message, whose content `read` holds back. */
+const oneQueuedMessage = (read: () => Promise<void> = async () => {}): FixtureOptions => ({
+  runnerProtocolVersion: 99,
+  sessionPatch: { queued: [{
+    id: "queue-1", text: "Queued projection", liveQueueObserved: true, editable: true, editRevision: "qer_exact",
+  }] },
+  client: {
+    readQueuedPrompt: async (_sessionId, promptId) => {
+      await read();
+      return { prompt: { promptId, text: "Queued exact content", images: [], editRevision: "qer_exact" } };
+    },
+  },
+});
+async function clickQueuedEdit(fixture: Fixture, name: "Edit Queued Message" | "Cancel Edit") {
+  const button = [...fixture.container.querySelectorAll<HTMLButtonElement>("button")]
+    .find((candidate) => (candidate.getAttribute("aria-label") ?? candidate.textContent) === name);
+  assert.ok(button, name);
+  await act(async () => { button.click(); });
+  await flushAsyncWork();
+}
+
+test("words for a canceled queued edit never reach a new edit of the same message", async () => {
+  await withMicrophone(async (voice) => {
+    const fixture = await dictationFixture(voice, "", oneQueuedMessage());
+    const offered: string[] = [];
+    const leave = dictationStore.onNotice((notice) => { if (notice.kind === "ready") offered.push(notice.text); });
+    // Notices of earlier tests, which nothing showed.
+    offered.length = 0;
+    let clean = () => {};
+    voice.cleanup = new Promise((resolve) => { clean = resolve; });
+    try {
+      await clickQueuedEdit(fixture, "Edit Queued Message");
+      await tapMic(fixture);
+      voice.speak("for the first edit");
+      await tapMic(fixture);
+      await waitForSettled(() => voice.log.at(-1) === "clean up", "cleanup never ran");
+      await clickQueuedEdit(fixture, "Cancel Edit");
+      await clickQueuedEdit(fixture, "Edit Queued Message");
+      clean();
+      await waitForSettled(() => offered.length > 0, "the words were never offered");
+      assert.deepEqual(offered, ["for the first edit"]);
+      assert.equal(fixture.composer.value, "Queued exact content");
+    } finally {
+      leave();
+      await unmountFixture(fixture);
+    }
+  });
+});
+
+test("words that arrive while a queued edit opens wait with the message it sets aside", async () => {
+  await withMicrophone(async (voice) => {
+    const reading = deferred<void>();
+    const fixture = await dictationFixture(voice, "Unsent", oneQueuedMessage(() => reading.promise));
+    let clean = () => {};
+    voice.cleanup = new Promise((resolve) => { clean = resolve; });
+    try {
+      await tapMic(fixture);
+      voice.speak("for the message");
+      await tapMic(fixture);
+      await waitForSettled(() => voice.log.at(-1) === "clean up", "cleanup never ran");
+      await clickQueuedEdit(fixture, "Edit Queued Message");
+      clean();
+      await flushAsyncWork(20);
+      reading.resolve();
+      await flushAsyncWork(20);
+      assert.equal(fixture.composer.value, "Queued exact content");
+      await clickQueuedEdit(fixture, "Cancel Edit");
+      assert.equal(fixture.composer.value, "Unsent for the message");
+      assert.equal((await loadComposerDraft(fixture.sessionId, fixture.instanceScope))?.text, "Unsent for the message");
+    } finally {
+      await unmountFixture(fixture);
+    }
+  });
+});
+
+test("words for a recovered queued edit that left the screen join its stored copy", async () => {
+  await withMicrophone(async (voice) => {
+    const fixture = await dictationFixture(voice);
+    const scope = {
+      instanceScope: fixture.instanceScope,
+      accountKey: queuedEditRecoveryAccountKey("org-1", "user-1"),
+      sessionId: fixture.alternateSessionId,
+    };
+    let clean = () => {};
+    try {
+      assert.equal(saveDurableQueuedEditRecovery(scope, {
+        edit: { promptId: "queue-1", text: "Original", images: [], editRevision: "qer_1", displacedDraft: { text: "", images: [] } },
+        draft: { text: "Recovered edit", images: [] },
+        error: "Not confirmed",
+      }), true);
+      await fixture.rerenderSessionWithDraftLoader(fixture.alternateSessionId, async () => null);
+      await flushAsyncWork();
+      assert.equal(fixture.container.querySelector<HTMLTextAreaElement>(".composer-input")?.value, "Recovered edit");
+      voice.cleanup = new Promise((resolve) => { clean = resolve; });
+      await tapMic(fixture);
+      voice.speak("and more");
+      await fixture.rerenderSessionWithDraftLoader(fixture.sessionId, async () => null);
+      await waitForSettled(() => voice.log.at(-1) === "clean up", "cleanup never ran");
+      clean();
+      await waitForSettled(() => loadDurableQueuedEditRecovery(scope)?.draft.text !== "Recovered edit", "the words never arrived");
+      assert.equal(loadDurableQueuedEditRecovery(scope)?.draft.text, "Recovered edit and more");
+    } finally {
+      clean();
       await unmountFixture(fixture);
     }
   });

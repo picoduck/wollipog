@@ -9,9 +9,9 @@ import { api, type ApiClient } from "../api.js";
 import { dictationStore } from "../dictation-store.js";
 import { ApiProvider } from "../api-context.js";
 import { TestMicrophone } from "../dictation-test-microphone.js";
-import { clearQuestionDrafts, questionDraftIdentity, storedQuestionDrafts, storedQuestionStep, storeQuestionDrafts, storeQuestionStep } from "../question-response.js";
+import { clearQuestionDrafts, holdDictatedAnswers, questionDraftIdentity, storedQuestionDrafts, storedQuestionStep, storeQuestionDrafts, storeQuestionStep } from "../question-response.js";
 import { TOUCH_PHONE_MEDIA } from "../mobile-viewport.js";
-import { focusSessionRequest } from "./SessionApproval.js";
+import { SessionQuestionBanner, focusSessionRequest } from "./SessionApproval.js";
 import { ComposerQuestionResponse, answerSelectionSummary } from "./ComposerQuestionResponse.js";
 import { assertNoDomNode } from "../dom-test-assertions.js";
 
@@ -75,8 +75,8 @@ function answerInput(container: HTMLElement): HTMLInputElement {
 }
 
 /** The choice row inputs of the current question, by their visible titles. */
-function row(container: HTMLElement, title: string): HTMLInputElement {
-  const found = [...container.querySelectorAll<HTMLElement>(".answer-options .choice-row")]
+function row(container: HTMLElement, title: string, within = ".answer-options"): HTMLInputElement {
+  const found = [...container.querySelectorAll<HTMLElement>(`${within} .choice-row`)]
     .find((candidate) => candidate.querySelector(".choice-row-title")?.textContent === title);
   assert.ok(found, `the ${title} row`);
   return found.querySelector<HTMLInputElement>("input")!;
@@ -1026,7 +1026,8 @@ async function withDictatedAnswer(
   body: (rendered: {
     voice: TestMicrophone;
     container: HTMLDivElement;
-    render: (props?: { runnerOnline?: boolean; active?: boolean }) => Promise<void>;
+    /** `card`: the request card shows the question, as it does outside Answer Mode. */
+    render: (props?: { runnerOnline?: boolean; active?: boolean; card?: boolean }) => Promise<void>;
     /** Enter, Space and assistive technology click without a pointer. */
     clickMic: (name: string) => Promise<void>;
     /** Until the server has cleaned up `count` dictations and their words have gone somewhere. */
@@ -1042,10 +1043,12 @@ async function withDictatedAnswer(
     storeQuestionDrafts("session-1", key, { runner: { kind: "other", value } });
     const wait = (ms = 0) => act(async () => { await new Promise((resolve) => setTimeout(resolve, ms)); });
     const client = { ...recordingClient([]), ...voice.client };
-    const render = async ({ runnerOnline = true, active = true } = {}) => {
+    const render = async ({ runnerOnline = true, active = true, card = false } = {}) => {
       await act(async () => root.render(<ApiProvider client={client}>
         <ComposerQuestionResponse sessionId="session-1" requestId={requestId} questions={somethingElseQuestions}
           runnerOnline={runnerOnline} active={active} inputRef={{ current: null }} onExit={() => {}} />
+        {card && <SessionQuestionBanner sessionId="session-1" requestId={requestId} questions={somethingElseQuestions}
+          runnerOnline={runnerOnline} responseRefusal={null} />}
       </ApiProvider>));
       await wait();
     };
@@ -1198,5 +1201,46 @@ test("leaving Answer Mode, or the question leaving the screen, keeps the dictate
     await render({ active: false });
     await cleaned();
     assert.deepEqual(stored(), { runner: { kind: "other", value: "Restarted it. twice" } });
+  });
+});
+
+test("an answer changed on the request card after leaving Answer Mode keeps its choice, and the words are offered", async () => {
+  await withDictatedAnswer("ask-own-card", "Restarted it.", async ({ voice, container, render, clickMic, cleaned, stored }) => {
+    const offered: string[] = [];
+    const leave = dictationStore.onNotice((notice) => { if (notice.kind === "ready") offered.push(notice.text); });
+    let clean = () => {};
+    voice.cleanup = new Promise((resolve) => { clean = resolve; });
+    try {
+      await clickMic("Dictate");
+      voice.speak("too late");
+      await render({ active: false, card: true });
+      await act(async () => row(container, "Check the runner", ".request-card").click());
+      clean();
+      await cleaned();
+      assert.deepEqual(stored(), { runner: { kind: "choice", labels: ["Check the runner"] } });
+      assert.deepEqual(offered, ["too late"]);
+      await render();
+      assert.equal(row(container, "Check the runner").checked, true);
+    } finally {
+      leave();
+    }
+  });
+});
+
+test("words that arrive after leaving Answer Mode show on the request card, and wait while it sends", async () => {
+  await withDictatedAnswer("ask-own-card-words", "Restarted it.", async ({ voice, container, render, clickMic, cleaned, stored }) => {
+    let clean = () => {};
+    voice.cleanup = new Promise((resolve) => { clean = resolve; });
+    await clickMic("Dictate");
+    voice.speak("twice");
+    await render({ active: false, card: true });
+    const release = holdDictatedAnswers("session-1", questionDraftIdentity("ask-own-card-words", somethingElseQuestions));
+    clean();
+    await cleaned();
+    assert.deepEqual(stored(), { runner: { kind: "other", value: "Restarted it." } });
+    release();
+    await render({ active: false, card: true });
+    assert.deepEqual(stored(), { runner: { kind: "other", value: "Restarted it. twice" } });
+    assert.ok(container.innerHTML.includes("Restarted it. twice"), "the card shows them");
   });
 });

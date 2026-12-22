@@ -92,8 +92,11 @@ export class DictationStore {
     return () => { if (this.noticeListener === listener) this.noticeListener = null; };
   }
 
-  /** Starts recording for a draft. Does nothing while that draft already has a dictation. */
-  start(key: string, client: DictationClient, store: StoreDictation): void {
+  /**
+   * Starts recording for a draft. Does nothing while that draft already has a dictation. With
+   * `refusal`, the microphone stays closed until that says null; a sentence is shown instead.
+   */
+  start(key: string, client: DictationClient, store: StoreDictation, refusal?: Promise<string | null>): void {
     if (this.current(key)) return;
     // One microphone: starting here finishes a recording left running anywhere else.
     for (const other of this.recordings) if (other.state.phase !== "processing") this.finish(other);
@@ -105,7 +108,7 @@ export class DictationStore {
     };
     this.recordings.add(recording);
     this.changed();
-    void this.open(recording);
+    void this.open(recording, refusal);
   }
 
   /**
@@ -173,7 +176,16 @@ export class DictationStore {
     return undefined;
   }
 
-  private async open(recording: Recording): Promise<void> {
+  private async open(recording: Recording, refusal?: Promise<string | null>): Promise<void> {
+    if (refusal) {
+      const reason = await refusal;
+      if (!this.recordings.has(recording)) return;
+      if (reason !== null) {
+        this.remove(recording);
+        this.notify({ kind: "warning", message: reason });
+        return;
+      }
+    }
     let capture: DictationCapture;
     try {
       capture = await this.startCapture(

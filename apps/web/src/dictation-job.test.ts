@@ -86,9 +86,23 @@ test("when nothing could be transcribed the recording is kept and can be tried a
 
 test("a quiet piece beside failed ones is not a transcript: the recording is kept", async () => {
   const lost = () => refusal("dictation_no_credit", false, "Your OpenRouter key is out of credit.");
-  const { job } = setup([[""], [lost(), "one"], [lost(), "two"]]);
+  const { job } = setup([["", ""], [lost(), "one"], [lost(), "two"]]);
   assert.deepEqual(await job.finish(), { kind: "failed", reason: "Your OpenRouter key is out of credit." });
   assert.deepEqual(await job.finish(), { kind: "text", text: "<one two>", notice: null });
+});
+
+test("speech the model heard no words in is kept, and another try may hear it", async () => {
+  const { job, attempts } = setup([["", "one"], [" ", "two"]]);
+  assert.deepEqual(await job.finish(), { kind: "failed", reason: "The transcription model heard no words." });
+  assert.deepEqual(await job.finish(), { kind: "text", text: "<one two>", notice: null });
+  assert.deepEqual(attempts, [0, 1, 0, 1], "the same recording is sent again");
+});
+
+test("cleaned text that lost the mark of a missing part is not used", async () => {
+  const lost = () => refusal("dictation_model_unavailable", false, "The model is gone.");
+  const { job } = setup([["start"], [lost()], ["end"]], async () => ({ text: "Start, end.", cleaned: true }));
+  const outcome = await job.finish();
+  assert.equal(outcome.kind === "text" && outcome.text, "start […] end");
 });
 
 test("a failed or empty cleanup gives the words as transcribed", async () => {
@@ -103,10 +117,9 @@ test("a failed or empty cleanup gives the words as transcribed", async () => {
   });
 });
 
-test("silence, or speech no model heard, is empty and never cleaned up", async () => {
+test("silence is empty and never cleaned up", async () => {
   const never = async () => { throw new Error("cleaned up nothing"); };
   assert.deepEqual(await setup([], never).job.finish(), { kind: "empty" });
-  assert.deepEqual(await setup([[""], [" "]], never).job.finish(), { kind: "empty" });
 });
 
 test("a request that never answers is ended by its deadline", async (context) => {

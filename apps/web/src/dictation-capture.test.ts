@@ -65,13 +65,13 @@ async function withBrowser(
   }
 }
 
-test("sound arrives at 16 kHz until the person stops, and stopping is not the microphone ending", () =>
+test("stopping closes the microphone at once, and keeps what it had recorded", () =>
   withBrowser({}, async ({ start, hear, live, heard, ended, contexts, track }) => {
     const capture = await start();
     hear(new Float32Array(128));
     const stopped = capture.stop();
     hear(new Float32Array(64));
-    assert.deepEqual([heard, live()], [[128, 64], true], "sound already on its way is kept");
+    assert.deepEqual([heard, live()], [[128, 64], false], "sound already on its way is kept");
     mock.timers.tick(150);
     await stopped;
     track.dispatchEvent(new Event("ended"));

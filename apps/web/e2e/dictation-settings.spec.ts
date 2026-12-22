@@ -1,4 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
+import { expectFullyInViewport, expectNoHorizontalOverflow, expectPageNoHorizontalOverflow, expectWithinWidth } from "./layout-invariants.js";
 
 /** Settings › Behavior › Voice Dictation: the key, the models, the vocabulary and the test. */
 
@@ -54,6 +55,24 @@ for (const width of [1440, 390]) {
   });
 }
 
+for (const width of [1440, 390]) {
+  test(`${width}px: the longest model ID, vocabulary and test result stay readable`, async ({ page }) => {
+    await open(page, "&dictation=full", { width });
+    await group(page).getByRole("button", { name: /^Run Test/ }).click();
+    await expect(group(page)).toContainText("Heard");
+    await expectPageNoHorizontalOverflow(page);
+    await expectNoHorizontalOverflow(group(page), "The group");
+    for (const name of [/^Manage/, /^Transcription Model:/, /^Cleanup Model:/, /^Language:/, /^Edit/, /^Run Test/]) {
+      await expectWithinWidth(group(page).getByRole("button", { name }), group(page), `${name}`);
+    }
+    await group(page).getByRole("button", { name: /^Edit/ }).click();
+    const dialog = page.getByRole("dialog", { name: "Vocabulary" });
+    await expect(dialog.getByRole("textbox")).toHaveValue(/Project Term 100$/);
+    await expectNoHorizontalOverflow(dialog, "The dialog");
+    for (const name of ["Cancel", "Save"]) await expectFullyInViewport(dialog.getByRole("button", { name, exact: true }), name);
+  });
+}
+
 test.describe("UI evidence", () => {
   test.skip(!capture, "set CAPTURE_DICTATION=1 to capture the evidence screenshots");
   for (const width of [1440, 390]) for (const theme of ["dark", "light"]) {
@@ -73,6 +92,17 @@ test.describe("UI evidence", () => {
         await shot(dialog === "Vocabulary" ? "vocabulary" : "key");
         await page.getByRole("dialog", { name: dialog }).getByRole("button", { name: "Cancel" }).click();
       }
+      await open(page, "&dictation=full", { width, theme });
+      await group(page).getByRole("button", { name: /^Run Test/ }).click();
+      await expect(group(page)).toContainText("Heard");
+      await group(page).screenshot({ path: `${EVIDENCE}/${width}-${theme}-group-full.png`, animations: "disabled" });
+      await group(page).getByRole("button", { name: /^Transcription Model:/ }).click();
+      await expect(page.getByRole("option").first()).toBeVisible();
+      await shot("models-full");
+      await page.keyboard.press("Escape");
+      await group(page).getByRole("button", { name: /^Edit/ }).click();
+      await expect(page.getByRole("dialog", { name: "Vocabulary" })).toBeVisible();
+      await shot("vocabulary-full");
     });
   }
 });

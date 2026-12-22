@@ -1,19 +1,10 @@
 import React, { useEffect, useId, type PointerEvent, type Ref } from "react";
-import type { DictationProblem } from "../dictation-access.js";
+import { DICTATION_PROBLEMS, type DictationProblem } from "../dictation-access.js";
 import { useOptionalNavigate } from "../store.js";
 import { useAnchoredPopover } from "./anchored-popover.js";
 import { ComposerButton } from "./ComposerControls.js";
 import { MicIcon, MicOffIcon } from "./Icons.js";
 import type { VoiceDictation } from "./useVoiceDictation.js";
-
-const PROBLEMS: Record<DictationProblem, string> = {
-  desktop: "Voice dictation isn't available in the desktop app yet. Open Wollipog in a browser to dictate.",
-  insecure: "Browsers only record on a secure address. Open Wollipog over HTTPS, or on localhost.",
-  unsupported: "This browser can't record for voice dictation. Update it, or use another browser.",
-  "no-key": "Voice dictation needs an OpenRouter API key.",
-  blocked: "Microphone access is blocked. Allow it for this site in your browser's settings, then try again.",
-  missing: "No microphone was found. Connect one, then try again.",
-};
 
 /**
  * The mic of the composer bar and of a typed answer: a tap toggles and a hold is push-to-talk
@@ -86,9 +77,9 @@ function UnavailableMic({ problem, dictation, disabled, describedBy, className }
   const navigate = useOptionalNavigate();
   const { open } = popover;
   const { refresh } = dictation;
-  // The key may have been saved since the page opened: the mic then turns normal by itself.
+  // The key may have been saved, or the server updated, since: the mic then turns normal by itself.
   useEffect(() => {
-    if (open && problem === "no-key") refresh();
+    if (open && (problem === "no-key" || problem === "outdated")) refresh();
   }, [open, problem, refresh]);
   return (
     <span className="dictation-unavailable" ref={popover.rootRef}>
@@ -111,7 +102,7 @@ function UnavailableMic({ problem, dictation, disabled, describedBy, className }
       </ComposerButton>
       {open && (
         <div className="usage-popover dictation-popover" id={panelId} role="group" aria-label="Dictation Unavailable" style={popover.style}>
-          <p className="dictation-popover-text" role="status">{PROBLEMS[problem]}</p>
+          <p className="dictation-popover-text" role="status">{DICTATION_PROBLEMS[problem]}</p>
           {problem === "no-key" && navigate && (
             <button type="button" className="btn sm" onClick={() => {
               popover.close();

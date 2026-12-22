@@ -206,6 +206,29 @@ function update(sessionId: string, key: string, patch: Partial<Draft>): void {
 export function storeQuestionDrafts(sessionId: string, key: string, values: Record<string, QuestionResponseDraft>): void {
   update(sessionId, key, { values });
 }
+const dictatedListeners = new Set<(sessionId: string, key: string) => void>();
+const sendingAnswers = new Set<string>();
+
+/** Dictated words joined a stored answer that another surface may be showing, which reads it again. */
+export function storeDictatedAnswer(sessionId: string, key: string, values: Record<string, QuestionResponseDraft>): void {
+  storeQuestionDrafts(sessionId, key, values);
+  for (const listener of [...dictatedListeners]) listener(sessionId, key);
+}
+export function subscribeDictatedAnswers(listener: (sessionId: string, key: string) => void): () => void {
+  dictatedListeners.add(listener);
+  return () => { dictatedListeners.delete(listener); };
+}
+
+/** A card is sending these answers, so words that arrive now would be lost with the draft. */
+export function holdDictatedAnswers(sessionId: string, key: string): () => void {
+  const id = memoryKey(sessionId, key);
+  sendingAnswers.add(id);
+  return () => { sendingAnswers.delete(id); };
+}
+export function dictatedAnswersHeld(sessionId: string, key: string): boolean {
+  return sendingAnswers.has(memoryKey(sessionId, key));
+}
+
 export function storeQuestionStep(sessionId: string, key: string, step: number): void { update(sessionId, key, { step }); }
 
 export function clearQuestionDrafts(sessionId: string, key: string): void {

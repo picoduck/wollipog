@@ -149,7 +149,7 @@ test("cleanup can be off, and then the transcript comes back untouched", () => w
   assert.equal(calls.length, 1);
 }));
 
-test("a newly chosen model is checked with OpenRouter, a saved or recommended one is not", () => withRoutes(async ({ app, provider }) => {
+test("a newly chosen model is checked with OpenRouter, a saved one is not", () => withRoutes(async ({ app, provider }) => {
   const save = (change: Partial<DictationSettings>) =>
     app.inject({ method: "PATCH", url: "/api/dictation", payload: change });
   assert.equal((await save({ transcriptionModel: "other/speech" })).statusCode, 200);
@@ -171,6 +171,10 @@ test("a newly chosen model is checked with OpenRouter, a saved or recommended on
   provider.catalog = async () => catalogOf(["elevenlabs/scribe-v3"], []);
   const models = (await app.inject({ method: "GET", url: "/api/dictation/models" })).json();
   assert.deepEqual(models.transcription.map(({ available }: { available: boolean }) => available), [true, false, false, false]);
+  // A page that still offers a recommended model OpenRouter has withdrawn cannot choose it.
+  assert.equal((await save({ transcriptionModel: "openai/gpt-transcribe" })).json().error,
+    "OpenRouter has no transcription model called openai/gpt-transcribe.");
+  assert.equal((await save({ language: "de" })).statusCode, 200, "a withdrawn model saved before stops nothing else");
 }));
 
 test("a change leaves every other setting as it was saved last", () => withRoutes(async ({ app, provider }) => {

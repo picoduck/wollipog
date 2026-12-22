@@ -237,6 +237,14 @@ settingsTest("the vocabulary is one term per line, within its limits", {}, async
   assert.deepEqual((page.calls.at(-1)?.[1] as Settings).vocabulary, ["Wollipog", "Codex"]);
 });
 
+settingsTest("choosing or saving what is already saved sends nothing", {}, async (page) => {
+  await page.click(page.button("Edit…"));
+  await page.click(page.button("Save"));
+  assertNoDomNode(document.body.querySelector("textarea"), "the dialog closes");
+  await page.choose("Language", "Detect Automatically");
+  assert.deepEqual(page.calls.filter(([kind]) => kind === "settings"), []);
+});
+
 settingsTest("a change that is not saved keeps the choice and offers Retry", {
   client: { updateDictation: async () => { throw new ApiError("database is locked", 500); } },
 }, async (page) => {

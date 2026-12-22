@@ -5,7 +5,8 @@ transcribed, has a language model clean it up, and adds the text to the draft. N
 the agent until you send it.
 
 Both steps run on [OpenRouter](https://openrouter.ai) and need an OpenRouter API key. Without one
-the mic is red and crossed out, and pressing it says what is missing.
+the mic is red and crossed out, and pressing it says what is missing. Nothing is recorded until
+Wollipog knows there is a key.
 
 ## Setting It Up
 
@@ -50,10 +51,11 @@ credit limit on it in OpenRouter.
 
 When something goes wrong, the words come first:
 
-- If cleanup fails, the transcript is added as it was heard, with a notice.
+- If cleanup fails, or drops the mark of a gap, the transcript is added as it was heard, with a
+  notice.
 - If part of the recording can't be transcribed, `[…]` marks the gap. That part can't be tried again.
-- If none of it can, a notice keeps the recording and offers Try Again until you dismiss it or
-  reload the page.
+- If none of it can, or the model hears no words in it, a notice keeps the recording and offers Try
+  Again until you dismiss it or reload the page. You can choose another model first.
 
 A question marked secret has no mic: its answer never goes to a model.
 

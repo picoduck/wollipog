@@ -2395,10 +2395,24 @@ function SessionDetailLoaded({
   // Tap-or-hold dictation (#2193). The recording outlives this view, so its text names the draft it
   // was started in: the message, or the queued edit that has taken the composer over.
   const messageDraft = messageDraftKey(instanceScope, sessionId);
-  const editDraft = queuedEdit ? `${messageDraft}:edit:${queuedEdit.promptId}` : null;
+  const editDraftKey = (promptId: string) => `${messageDraft}:edit:${promptId}`;
+  const editDraft = queuedEdit ? editDraftKey(queuedEdit.promptId) : null;
+  // A queued edit is opening: the message is about to be set aside, and takes no words until it is.
+  const queuedEditOpeningRef = useRef(false);
   const storeDictation: StoreDictation = async (text, reopened) => {
-    // An unsaved queued edit goes with its view, and a message being sent is about to be deleted.
-    if (editDraft !== null || composerMutationRegistry.has(mutationKey)) return false;
+    // A message or an edit being sent is about to be deleted.
+    if (composerMutationRegistry.has(mutationKey)) return false;
+    if (queuedEdit) {
+      // An unsaved queued edit goes with its view, but one recovered after a failed Save is stored.
+      const recovery = queuedEditRecovered && queuedEditRecoveryScope
+        ? loadRuntimeQueuedEditRecovery(mutationKey, queuedEditRecoveryScope.accountKey) ??
+          loadDurableQueuedEditRecovery(queuedEditRecoveryScope)
+        : undefined;
+      if (recovery?.edit.promptId !== queuedEdit.promptId || reopened()) return false;
+      return storeQueuedPromptEditRecovery(mutationKey, {
+        ...recovery, draft: { ...recovery.draft, text: appendDictation(recovery.draft.text, text) },
+      });
+    }
     const stored = await loadComposerDraft(sessionId, instanceScope);
     if (reopened()) return false;
     return saveComposerDraft(sessionId, appendDictation(stored?.text ?? "", text), stored?.images ?? [], instanceScope);
@@ -2414,9 +2428,10 @@ function SessionDetailLoaded({
       void saveComposerDraft(sessionId, edit.displacedDraft.text, edit.displacedDraft.images, instanceScope);
       return "inserted";
     }
-    if (draft !== messageDraft && (!edit || `${messageDraft}:edit:${edit.promptId}` !== draft)) return "gone";
-    // Not into a draft that is still loading, being sent, or being composed in an IME.
-    if (draftHydratedSessionRef.current !== sessionId || composerMutationRegistry.has(mutationKey) || composerComposingRef.current) {
+    if (draft !== messageDraft && (!edit || editDraftKey(edit.promptId) !== draft)) return "gone";
+    // Not into a draft that is still loading, being set aside or sent, or being composed in an IME.
+    if (queuedEditOpeningRef.current || draftHydratedSessionRef.current !== sessionId ||
+        composerMutationRegistry.has(mutationKey) || composerComposingRef.current) {
       return "wait";
     }
     const input = inputRef.current;
@@ -2437,7 +2452,10 @@ function SessionDetailLoaded({
     return "inserted";
   }, { message: true });
   // Whatever held the text back (a draft loading, a send, a composition) ends with a render.
-  useEffect(() => { dictationStore.targetReady(editDraft ?? messageDraft); });
+  useEffect(() => {
+    dictationStore.targetReady(messageDraft);
+    if (editDraft !== null) dictationStore.targetReady(editDraft);
+  });
   // Side Chat's Insert into Draft, with Undo putting back the draft exactly as it was (#2862). Undo
   // writes only into the session the reply went into, while it is still the one on screen; anywhere
   // else it fails visibly rather than overwrite another session's draft.
@@ -6958,6 +6976,7 @@ function SessionDetailLoaded({
       text: draftState.current.text,
       images: draftState.current.images.map((image) => ({ ...image })),
     };
+    queuedEditOpeningRef.current = true;
     setQueuedEditBusy(true);
     setError(null);
     try {
@@ -6966,6 +6985,8 @@ function SessionDetailLoaded({
       await saveComposerDraft(sessionId, displacedDraft.text, displacedDraft.images, instanceScope);
       if (viewGenerationRef.current !== generation) return;
       const editState = { ...exact, displacedDraft };
+      // Words still on their way to an earlier edit of this message are not for this one.
+      dictationStore.retireTarget(editDraftKey(prompt.id));
       queuedEditRef.current = editState;
       setQueuedEdit(editState);
       setQueuedEditRecovered(false);
@@ -6976,6 +6997,7 @@ function SessionDetailLoaded({
     } catch (cause) {
       if (viewGenerationRef.current === generation) setError((cause as Error).message);
     } finally {
+      queuedEditOpeningRef.current = false;
       if (viewGenerationRef.current === generation) setQueuedEditBusy(false);
     }
   };

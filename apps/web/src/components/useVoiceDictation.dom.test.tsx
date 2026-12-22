@@ -3,7 +3,7 @@ import test, { mock } from "node:test";
 import React, { act } from "react";
 import { createRoot } from "react-dom/client";
 import { Window } from "happy-dom";
-import type { ApiClient } from "../api.js";
+import { ApiError, type ApiClient } from "../api.js";
 import { ApiProvider } from "../api-context.js";
 import { forgetMicrophoneProblem } from "../dictation-access.js";
 import { dictationStore } from "../dictation-store.js";
@@ -99,6 +99,7 @@ function withDictation(body: (rendered: Rendered) => Promise<void>, prepare: (mi
   };
 }
 
+const NO_KEY = { ...TEST_DICTATION_VIEW, keys: { personal: false, organization: false, inUse: null } };
 const bodyText = () => domWindow.document.body.textContent ?? "";
 
 test("a tap shorter than the hold threshold starts dictation, and the next tap stops it", withDictation(async (hook) => {
@@ -234,7 +235,48 @@ test("without a key the mic is red, never records, and says where to add one", w
   hook.mic.view = TEST_DICTATION_VIEW;
   await act(async () => { domWindow.dispatchEvent(new domWindow.Event("focus")); await settle(); });
   hook.button("Dictate");
-}, (mic) => { mic.view = { ...TEST_DICTATION_VIEW, keys: { personal: false, organization: false, inUse: null } }; }));
+}, (mic) => { mic.view = NO_KEY; }));
+
+test("a press before the settings are read waits for them, and records only with a key", async () => {
+  for (const [answer, problem, message] of [
+    [async () => TEST_DICTATION_VIEW, null, null],
+    [async () => NO_KEY, "no-key", "Voice dictation needs an OpenRouter API key."],
+    [async () => { throw new ApiError("Not Found", 404); }, "outdated", "This Wollipog server doesn't support voice dictation."],
+    [async () => { throw new TypeError("offline"); }, null, "Nothing was recorded, because Wollipog couldn't be reached."],
+  ] as const) {
+    let settingsArrive = () => {};
+    const read = new Promise<void>((resolve) => { settingsArrive = resolve; });
+    await withDictation(async (hook) => {
+      await hook.act((d) => d.toggle());
+      assert.deepEqual([hook.dictation().phase, hook.mic.log], ["starting", []]);
+      await act(async () => { settingsArrive(); await settle(); });
+      assert.deepEqual([hook.dictation().phase, hook.mic.log], message ? ["idle", []] : ["recording", ["open"]]);
+      assert.equal(hook.dictation().problem, problem);
+      if (message) assert.ok(bodyText().includes(message));
+    }, (mic) => { mic.client.dictation = async () => { await read; return answer(); }; })();
+  }
+});
+
+test("a press stopped while the settings are read never opens the microphone", async () => {
+  let settingsArrive = () => {};
+  const read = new Promise<void>((resolve) => { settingsArrive = resolve; });
+  await withDictation(async (hook) => {
+    await hook.act((d) => d.toggle());
+    await hook.act((d) => d.toggle());
+    await act(async () => { settingsArrive(); await settle(); });
+    assert.deepEqual([hook.dictation().phase, hook.mic.log], ["idle", []]);
+  }, (mic) => { mic.client.dictation = async () => { await read; return TEST_DICTATION_VIEW; }; })();
+});
+
+test("a key removed in another tab is noticed on coming back, before anything records", withDictation(async (hook) => {
+  hook.mic.view = NO_KEY;
+  await act(async () => {
+    domWindow.dispatchEvent(new domWindow.Event("focus"));
+    hook.dictation().toggle();
+    await settle();
+  });
+  assert.deepEqual([hook.dictation().problem, hook.dictation().phase, hook.mic.log], ["no-key", "idle", []]);
+}));
 
 test("an insecure page says so instead of recording", async () => {
   Object.defineProperty(domWindow, "isSecureContext", { configurable: true, value: false });

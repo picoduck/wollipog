@@ -19,7 +19,7 @@ export interface DictationClient {
 export type DictationOutcome =
   /** `notice` is a sentence about what did not work, when the text is not all it should be. */
   | { kind: "text"; text: string; notice: string | null }
-  /** Nobody spoke. */
+  /** Only silence was recorded. */
   | { kind: "empty" }
   /** Nothing could be transcribed. The recording is kept, so `finish` can be called again. */
   | { kind: "failed"; reason: string };
@@ -59,16 +59,22 @@ export class DictationJob {
       piece.done = this.transcribe(piece);
     }
     await Promise.all(this.pieces.map((piece) => piece.done));
+    if (this.pieces.length === 0) return { kind: "empty" };
     const failed = this.pieces.filter((piece) => piece.failure !== null);
-    if (failed.length > 0 && this.pieces.every((piece) => !piece.text)) return { kind: "failed", reason: failed[0]!.failure! };
+    if (this.pieces.every((piece) => !piece.text)) {
+      const reason = failed[0]?.failure ?? "The transcription model heard no words.";
+      // Another model may hear what this one did not, so every piece is sent again.
+      for (const piece of this.pieces) piece.failure ??= reason;
+      return { kind: "failed", reason };
+    }
     const transcript = this.transcript();
-    if (!transcript) return { kind: "empty" };
     const gap = failed.length > 0
       ? `Part of the recording couldn't be transcribed, so ${DICTATION_GAP} marks what is missing. ${failed[0]!.failure}`
       : null;
     try {
       const { text } = await this.attempt(CLEANUP_DEADLINE_MS, (signal) => this.client.dictationCleanUp(transcript, signal));
-      if (text.trim()) return { kind: "text", text: text.trim(), notice: gap };
+      // Cleaned text that lost a mark would hide what is missing.
+      if (text.trim() && marks(text) >= marks(transcript)) return { kind: "text", text: text.trim(), notice: gap };
       return { kind: "text", text: transcript, notice: gap ?? RAW_NOTICE };
     } catch (error) {
       const { reason } = dictationFailure(error);
@@ -106,7 +112,7 @@ export class DictationJob {
           const wav = piece.wav!;
           const deadline = CHUNK_DEADLINE_MS + Math.ceil(wav.byteLength / UPLOAD_BYTES_PER_SECOND) * 1_000;
           piece.text = (await this.attempt(deadline, (signal) => this.client.dictationTranscribe(wav, signal))).text.trim();
-          piece.wav = null;
+          if (piece.text) piece.wav = null;
           this.onHeard(this.transcript());
           return;
         } catch (error) {
@@ -146,6 +152,8 @@ export class DictationJob {
     }
   }
 }
+
+const marks = (text: string) => text.split(DICTATION_GAP).length - 1;
 
 const RAW_NOTICE = "Cleanup didn't work, so your words were added as they were transcribed.";
 

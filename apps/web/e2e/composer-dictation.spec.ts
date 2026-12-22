@@ -2,6 +2,7 @@ import { fileURLToPath } from "node:url";
 import { expect, test, type Locator, type Page } from "@playwright/test";
 import { fakeMicrophone, microphoneLog, speak, stubDictationServer, type DictationServer } from "./dictation-fixture";
 import { pinWidestFace } from "./font-geometry";
+import { expectFullyInViewport, expectPageNoHorizontalOverflow } from "./layout-invariants";
 
 /**
  * Dictation in the composer (#2193): the mic toggles on a tap and works while held, a strip takes
@@ -212,6 +213,37 @@ test("a recording that cannot be transcribed is kept, and Try Again adds it", as
   await expect(toast).toHaveCount(0);
 });
 
+/** Dictates this many times with a transcription that fails, leaving a kept recording for each. */
+async function keepRecordings(page: Page, count: number) {
+  // The page leaves 40px under the composer. Notices clear a composer only at the bottom, as in the app.
+  const { width, height } = page.viewportSize()!;
+  await page.setViewportSize({ width, height: height - 40 });
+  server.failTranscription = { error: "Your OpenRouter key was rejected.", code: "dictation_key_rejected", retryable: false };
+  for (let index = 0; index < count; index += 1) {
+    await page.getByRole("button", { name: "Dictate" }).click();
+    await expect(page.locator(".dictation-label")).toHaveText("Listening…");
+    await speak(page);
+    await page.getByRole("button", { name: "Stop Dictating" }).click();
+    await expect.poll(() => server.uploads.length).toBe(index + 1);
+    await expect(page.locator(".toast").first()).toContainText("couldn't be transcribed");
+    await expect(page.getByRole("button", { name: "Dictate" })).toBeVisible();
+  }
+}
+
+for (const { width, height } of [{ width: 1440, height: 900 }, { width: 390, height: 844 }]) {
+  test(`${width}px: six kept recordings leave the message and the mic usable, and each can be reached`, async ({ page }) => {
+    await openComposer(page, width, height, "&draft=Fix%20the%20header%20spacing");
+    await keepRecordings(page, 6);
+    await expectPageNoHorizontalOverflow(page);
+    await expectFullyInViewport(page.locator(".toast").first().getByRole("button", { name: "Try Again" }), "The newest Try Again");
+    await expectFullyInViewport(page.locator(".composer-input"), "The message");
+    // Clicked for real, so a notice drawn over the mic would fail here.
+    await page.getByRole("button", { name: "Dictate" }).click({ trial: true });
+    await page.getByRole("button", { name: /More/ }).filter({ hasText: "+" }).click();
+    await expect(page.locator(".toast-region").getByRole("button", { name: "Try Again" })).toHaveCount(6);
+  });
+}
+
 test("without a key the mic is red and leads to Settings", async ({ page }) => {
   await stubDictationServer(page, { key: false });
   await showComposer(page, 1440, 900);
@@ -396,6 +428,11 @@ test.describe("UI evidence (#2193)", () => {
           await page.getByRole("button", { name: "Dictation Unavailable" }).click();
           await expect(page.getByRole("group", { name: "Dictation Unavailable" })).toBeVisible();
           await page.screenshot({ path: `${EVIDENCE}/after-${width}-${theme}-unavailable.png`, animations: "disabled" });
+
+          await openComposer(page, width, height, "&draft=Fix%20the%20header%20spacing");
+          await setTheme();
+          await keepRecordings(page, 6);
+          await page.screenshot({ path: `${EVIDENCE}/after-${width}-${theme}-six-kept.png`, animations: "disabled" });
 
           // A stopped session's phone composer stays a capsule: it cannot take a message to expand for.
           await stubDictationServer(page);

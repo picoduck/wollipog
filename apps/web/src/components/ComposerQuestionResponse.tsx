@@ -25,6 +25,7 @@ import { KEYBOARD_EDITABLE, TOUCH_PHONE_MEDIA } from "../mobile-viewport.js";
 import {
   clearQuestionDrafts,
   claimQuestionResponseOperation,
+  dictatedAnswersHeld,
   isAnswerableAgentQuestion,
   questionDraftAnswers,
   questionDraftSelections,
@@ -32,6 +33,7 @@ import {
   questionDraftIdentity,
   storedQuestionDrafts,
   storedQuestionStep,
+  storeDictatedAnswer,
   storeQuestionDrafts,
   storeQuestionStep,
   type QuestionResponseDraft,
@@ -129,6 +131,19 @@ function withDraft(
     writable: true,
   });
   return next;
+}
+
+/** The answers with dictated words added to one that is typed. */
+function withDictation(
+  values: Record<string, QuestionResponseDraft>,
+  questionId: string,
+  text: string,
+): Record<string, QuestionResponseDraft> {
+  const current = Object.hasOwn(values, questionId) ? values[questionId] : undefined;
+  return withDraft(values, questionId, {
+    kind: current?.kind === "other" ? "other" : "entry",
+    value: appendDictation(questionDraftText(current), text),
+  });
 }
 
 /** Share non-secret answer drafts while keeping secret values in this mounted response surface. */
@@ -256,22 +271,23 @@ export function ComposerQuestionResponse({
       if (!waiting || reopened()) return false;
     }
     const { stored, draft } = read();
-    if (!questionAnswerTypedInWords(question, draft)) return false;
-    storeQuestionDrafts(sessionId, answerKey, withDraft(stored, question.id, {
-      kind: draft?.kind === "other" ? "other" : "entry", value: appendDictation(questionDraftText(draft), text),
-    }));
+    if (dictatedAnswersHeld(sessionId, answerKey) || !questionAnswerTypedInWords(question, draft)) return false;
+    storeDictatedAnswer(sessionId, answerKey, withDictation(stored, question.id, text));
     return true;
   });
   useDictationTargets(questions.map((question) => answerDraft(question.id)), (draft, text): DictationInsert => {
     const target = questions.find((question) => answerDraft(question.id) === draft);
-    const current = target && Object.hasOwn(answerValues, target.id) ? answerValues[target.id] : undefined;
+    // Outside Answer Mode the request card holds the answers, which it shares through their store.
+    const values = active ? answerValues : storedQuestionDrafts(sessionId, answerKey);
+    const current = target && Object.hasOwn(values, target.id) ? values[target.id] : undefined;
     // An offered option chosen meanwhile is the answer now.
     if (!target || target.secret || !questionAnswerTypedInWords(target, current)) return "gone";
-    if (busy) return "wait";
-    const next = withDraft(answerValues, target.id, {
-      kind: current?.kind === "other" ? "other" : "entry",
-      value: appendDictation(questionDraftText(current), text),
-    });
+    if (busy || dictatedAnswersHeld(sessionId, answerKey)) return "wait";
+    const next = withDictation(values, target.id, text);
+    if (!active) {
+      storeDictatedAnswer(sessionId, answerKey, next);
+      return "inserted";
+    }
     setDraftState({ requestId: answerKey, values: next });
     persistDrafts(sessionId, answerKey, questions, next);
     setValidationError(null);
