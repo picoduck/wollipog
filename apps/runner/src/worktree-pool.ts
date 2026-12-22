@@ -758,9 +758,15 @@ export class WorktreePool {
         }
 
         // Check attached/unborn worktrees immediately before creating or updating the branch ref
-        // (for both exact and stale hits, with no intermediate awaits) so an unborn orphan branch
-        // selected after preflight cannot be taken by `branch -f` or `update-ref`.
-        const attachedAt = await this.findAttachedBranchWorktree(params.repoPath, branchRef);
+        // (for both exact and stale hits, with no intermediate awaits). A transient scan error falls
+        // back cleanly to the caller's cold `git worktree add` path rather than aborting launch.
+        let attachedAt: string | null;
+        try {
+          attachedAt = await this.findAttachedBranchWorktree(params.repoPath, branchRef);
+        } catch {
+          this.trackCleanup(cleanupUnmovedSlot());
+          return null;
+        }
         if (attachedAt) {
           throw new Error(`'${params.branch}' is already used by worktree at '${attachedAt}'`);
         }
@@ -771,11 +777,35 @@ export class WorktreePool {
           await gitNative(params.repoPath, ["update-ref", branchRef, params.targetCommit, zeroOid], 30_000);
           createdExclusiveBranch = true;
         } else {
-          // Delegate branch creation/reset on the detached slot directly to Git's native
-          // `branch -f --no-track`, which atomically enforces every existing worktree branch
-          // reservation (checked-out HEADs, merge/apply rebases, `rebase --update-refs` queues,
-          // and bisects); unborn orphan branches are already refused immediately above.
-          await gitNative(slot.path, ["branch", "-f", "--no-track", "--", params.branch, params.targetCommit], 30_000);
+          // Try atomic create-only first so we know when this claim created a brand-new ref (and
+          // therefore must verify no racing `git switch --orphan` slipped into the scan->create
+          // window). If the ref already exists, delegate to Git's native `branch -f --no-track`,
+          // which atomically enforces every existing worktree branch reservation (checked-out
+          // HEADs, merge/apply rebases, `rebase --update-refs` queues, and bisects).
+          try {
+            await gitNative(params.repoPath, ["update-ref", branchRef, params.targetCommit, zeroOid], 30_000);
+            createdExclusiveBranch = true;
+          } catch {
+            await gitNative(slot.path, ["branch", "-f", "--no-track", "--", params.branch, params.targetCommit], 30_000);
+          }
+        }
+
+        // Once `createdExclusiveBranch` has materialized `branchRef`, Git itself refuses any later
+        // `git switch --orphan <branch>`. Re-checking `worktree list` while `slot.path` is still
+        // detached closes the scan->create window: any worktree found holding `branchRef` raced us,
+        // so we roll back the newly created ref and refuse before attaching HEAD or moving files.
+        if (createdExclusiveBranch) {
+          let racedAt: string | null;
+          try {
+            const postCreateList = await gitNative(params.repoPath, ["worktree", "list", "--porcelain", "-z"], 15_000);
+            racedAt = findCheckedOutBranchWorktree(postCreateList, branchRef);
+          } catch {
+            await cleanupUnmovedSlot();
+            return null;
+          }
+          if (racedAt) {
+            throw new Error(`'${params.branch}' is already used by worktree at '${racedAt}'`);
+          }
         }
 
         // Attach HEAD to `branchRef` while still at `slot.path` (slot's tree is already verified at

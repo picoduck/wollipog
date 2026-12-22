@@ -302,6 +302,49 @@ test("WorktreePool refuses branches checked out elsewhere on exact, unborn, and 
     }
     assert.equal((await git(repo, "for-each-ref", "--format=%(refname)", "refs/heads/agent/s_unborn_race")).trim(), "");
     assert.equal(existsSync(raceDest), false);
+
+    // 5. Unborn orphan branch selected AFTER the pre-create scan and BEFORE ref creation on both
+    // create-only and automatic paths: post-create verification MUST roll back the ref, refuse,
+    // and never create destination.
+    for (const createBranchOnly of [true, false]) {
+      const branchName = createBranchOnly ? "agent/s_scan_race_createonly" : "agent/s_scan_race_auto";
+      const scanRaceWt = join(root, `operator-scan-race-${createBranchOnly ? "co" : "auto"}`);
+      const scanRaceDest = join(dataDir, "worktrees", `scan-race-dest-${createBranchOnly ? "co" : "auto"}`);
+      await git(repo, "worktree", "add", "-q", "--detach", scanRaceWt, v2Commit);
+      await pool.warmNow(repo, v2Commit);
+      assert.equal(pool.readyCount(repo), 1);
+      const scanInternals = pool as unknown as {
+        findAttachedBranchWorktree: (r: string, b: string) => Promise<string | null>;
+      };
+      const origScan = scanInternals.findAttachedBranchWorktree.bind(pool);
+      scanInternals.findAttachedBranchWorktree = async (r: string, b: string) => {
+        const found = await origScan(r, b);
+        assert.equal(found, null);
+        await git(scanRaceWt, "switch", "-q", "--orphan", branchName);
+        return found;
+      };
+      try {
+        await assert.rejects(
+          pool.claimForBranch({
+            repoPath: repo,
+            targetCommit: v2Commit,
+            branch: branchName,
+            destPath: scanRaceDest,
+            createBranchOnly,
+            autoReplenish: false,
+          }),
+          BRANCH_IN_USE_RE,
+        );
+      } finally {
+        scanInternals.findAttachedBranchWorktree = origScan;
+      }
+      assert.equal(
+        (await git(repo, "for-each-ref", "--format=%(refname)", `refs/heads/${branchName}`)).trim(),
+        "",
+        "post-create rollback must leave raced unborn branch ref absent",
+      );
+      assert.equal(existsSync(scanRaceDest), false);
+    }
   } finally {
     await pool.shutdown();
     rmSync(root, { recursive: true, force: true });
@@ -601,7 +644,7 @@ test("WorktreePool falls back cleanly to cold checkout when a requested commit i
   }
 });
 
-test("WorktreePool cleans up popped slot directory and Git registration if post-checkout branch scan fails before move", { skip: !HAVE_GIT }, async () => {
+test("WorktreePool falls back to cold checkout and cleans up slot if post-checkout branch scan fails", { skip: !HAVE_GIT }, async () => {
   const root = mkdtempSync(join(tmpdir(), "wollipog-wtpool-premove-fail-"));
   const dataDir = join(root, "data");
   const pool = new WorktreePool({ dataDir, warmDebounceMs: 0 });
@@ -618,31 +661,50 @@ test("WorktreePool cleans up popped slot directory and Git registration if post-
     const slotsMap = (pool as unknown as { readyByRepo: Map<string, Array<{ path: string }>> }).readyByRepo;
     const slotPath = [...slotsMap.values()][0]![0]!.path;
 
-    // Let preflight and stale checkout succeed, then fail the post-checkout branch scan.
+    // 1. Stale-slot scan failure: preflight and stale checkout succeed, scan throws -> returns null
+    // so caller can fall back cleanly, and pool removes both slot directory and Git registration.
     let scannedAfterStaleCheckout = false;
-    (pool as unknown as { findAttachedBranchWorktree: () => Promise<string | null> }).findAttachedBranchWorktree = async () => {
+    const scanInternals = pool as unknown as {
+      findAttachedBranchWorktree: (r: string, b: string) => Promise<string | null>;
+    };
+    const origScan = scanInternals.findAttachedBranchWorktree.bind(pool);
+    scanInternals.findAttachedBranchWorktree = async () => {
       assert.equal((await git(slotPath, "rev-parse", "HEAD")).trim(), v2Commit, "stale checkout must have run before scan");
       scannedAfterStaleCheckout = true;
       throw new Error("simulated post-checkout worktree scan failure");
     };
 
-    await assert.rejects(
-      pool.claimForBranch({
-        repoPath: repo,
-        targetCommit: v2Commit,
-        branch: "agent/s_premove_fail",
-        destPath: join(dataDir, "worktrees", "premove-dest"),
-        createBranchOnly: false,
-        autoReplenish: false,
-      }),
-      /simulated post-checkout worktree scan failure/,
-    );
+    const staleClaim = await pool.claimForBranch({
+      repoPath: repo,
+      targetCommit: v2Commit,
+      branch: "agent/s_premove_fail",
+      destPath: join(dataDir, "worktrees", "premove-dest"),
+      createBranchOnly: false,
+      autoReplenish: false,
+    });
+    assert.equal(staleClaim, null, "transient scan failure must return null so caller falls back to cold checkout");
     assert.equal(scannedAfterStaleCheckout, true);
-    await pool.shutdown();
+    await pool.waitForIdle();
 
-    assert.equal(existsSync(slotPath), false, "failed pre-move claim must remove slot directory");
+    assert.equal(existsSync(slotPath), false, "failed pre-move scan must remove slot directory");
     const listed = await git(repo, "worktree", "list", "--porcelain");
-    assert.equal(listed.includes("worktree-pool"), false, "failed pre-move claim must remove Git worktree registration");
+    assert.equal(listed.includes("worktree-pool"), false, "failed pre-move scan must remove Git worktree registration");
+
+    // 2. Exact-slot scan failure via createWorktree: falls back cleanly to cold git worktree add.
+    await pool.warmNow(repo, v2Commit);
+    assert.equal(pool.readyCount(repo), 1);
+    scanInternals.findAttachedBranchWorktree = async () => {
+      throw new Error("simulated transient exact-slot scan timeout");
+    };
+    try {
+      const wt = await createWorktree(repo, "s_scan_fallback", { dataDir, pool, poolAutoWarm: false });
+      assert.equal(wt.created, true, "transient exact-slot scan failure must fall back to cold createWorktree");
+      assert.equal((await git(wt.path, "symbolic-ref", "--short", "HEAD")).trim(), "agent/s_scan_fallback");
+      assert.equal((await git(wt.path, "rev-parse", "HEAD")).trim(), v2Commit);
+    } finally {
+      scanInternals.findAttachedBranchWorktree = origScan;
+    }
+    await pool.shutdown();
   } finally {
     await pool.shutdown();
     rmSync(root, { recursive: true, force: true });
