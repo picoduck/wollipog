@@ -270,7 +270,7 @@ test("the actual Codex guard phase forwards hook inventory proofs and retains pa
   assert.ok(start > 0 && end > start);
   const order: string[] = [];
   const phase = vm.runInNewContext(transformSync(
-    `(async (meta, cancellation) => { let codexLaunchArgs; ${index.slice(start, end)} return codexLaunchArgs; })`,
+    `(async (meta, cancellation) => { let codexLaunchArgs; let codexGuardVerification; ${index.slice(start, end)} return codexLaunchArgs; })`,
     { loader: "ts" },
   ).code, {
     CODEX_GUARD_DRIVERS,
@@ -278,6 +278,12 @@ test("the actual Codex guard phase forwards hook inventory proofs and retains pa
     log: () => {},
     memoryGuardSocket: async () => undefined,
     sessions: { managedWorktreeGuardProtections: () => [] },
+    store: { readMeta: () => undefined },
+    sandboxHidesGuardState: false,
+    guardSockets: { hasActive: () => false },
+    codexArgsHaveCustomHookOrContextFlags: () => false,
+    codexGuardSlotPool: { claim: () => null, scheduleWarm: () => {}, invalidate: () => {} },
+    process,
     provisionCodexGuard: async (_spec: unknown, config: { onProcess(proof: Promise<boolean>): void }) => {
       order.push("hook inventory");
       config.onProcess(Promise.resolve(true));
@@ -286,7 +292,7 @@ test("the actual Codex guard phase forwards hook inventory proofs and retains pa
     isOrchestratorLaunch: () => false,
     claudeHookHost: undefined,
   }) as (meta: Partial<SessionMeta>, cancellation?: LaunchPreparationCancellation) => Promise<string[] | undefined>;
-  const base = { sessionId: "s1", repoPath: "/repo", worktreePath: null, args: [] };
+  const base = { sessionId: "s1", repoPath: "/repo", worktreePath: null, args: [], context: { kind: "native" as const } };
   const codex = recordingProviderHome();
   const proofs: Promise<boolean>[] = [];
   const providerHome = { ...codex.providerHome, onProcess: (proof: Promise<boolean>) => proofs.push(proof),

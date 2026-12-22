@@ -233,6 +233,8 @@ export interface DriverCallbacks {
 export interface DriverOptions {
   /** Runner-owned private runtime leaf, writable only for sandboxed native Codex sessions. */
   codexRuntimeDirectory?: string;
+  /** Deferred inline `hooks/list` verification contract for `codex-app-server` launches (ADR 0012). */
+  codexGuardVerification?: import("../hook-settings.js").CodexDriverGuardVerification;
   processOwnership?: import("../provider-process-ownership.js").ProviderProcessOwner;
   /** Durable parent for every process owned by one unprotected writer. */
   reviewWriterCgroup?: import("../linux-cgroup.js").LinuxCgroupGroup;

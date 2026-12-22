@@ -80,7 +80,15 @@ import {
   commandTargetsManagedWorktree,
   type ManagedWorktreeProtection,
 } from "../managed-worktree-protection.js";
-import { codexGuardActiveInArgs } from "../codex-managed-worktree-guard.js";
+import {
+  codexGuardActiveInArgs,
+  codexHookInventoryVerdict,
+  codexHookIsolationVerdict,
+  codexHookTrustVerdict,
+  codexHookTrustVersion,
+  parseCodexHookEntries,
+} from "../codex-managed-worktree-guard.js";
+import type { CodexDriverGuardVerification } from "../hook-settings.js";
 import { managedWorktreeGitWritableRoots, ownedWorktreeWritableRoots } from "../managed-worktree-sandbox.js";
 import { classifyCodexSandboxProbe, CODEX_SANDBOX_PROBE_ENV, codexSandboxProbeCommand, probeExecutableWritable } from "../codex-sandbox-probe-command.js";
 import { codexReviewThreadParams, prepareCodexReviewWorkingDirectory, CODEX_REVIEW_TURN_PARAMS } from "../review-sessions.js";
@@ -456,6 +464,19 @@ export class CodexAppServerResumeError extends Error {
 
 class WslProviderAttemptTeardownError extends Error {}
 
+/** Inline `hooks/list` verification failed on the live `codex app-server` before `thread/start`.
+ * The process has already been killed; `initialize()` retries via live probe once (for pre-warmed
+ * slots) or respawns unguarded with `fallbackArgs` (keeping `--disable hooks` on Orchestrators). */
+class CodexInlineGuardVerificationError extends Error {
+  constructor(
+    message: string,
+    readonly verification: CodexDriverGuardVerification,
+  ) {
+    super(message);
+    this.name = "CodexInlineGuardVerificationError";
+  }
+}
+
 /** A rejected Direct WSL app-server attempt shares one pinned relay directory and HOME lease with
  * its fallback. Do not let that fallback start until both outer processes and the in-distro reap
  * have completed; a timeout refuses the retry instead of racing target-local authority. */
@@ -705,6 +726,14 @@ export class CodexAppServerDriver implements Driver {
    * resume or a transport restart spawns again from args this driver was handed (#1499).
    */
   private managedWorktreeGuardActive = false;
+  /** Effective base launch args (updated if inline guard verification reprovisions or falls back). */
+  private activeLaunchBaseArgs: string[];
+  /** Full launch args (including isolation and permission-profile args) passed to the current process. */
+  private activeLaunchedArgs: string[] = [];
+  /** Deferred ADR 0012 inline `hooks/list` verification contract for this driver instance. */
+  private guardVerification: CodexDriverGuardVerification | undefined;
+  /** Working directory most recently verified by inline `hooks/list` on the current process. */
+  private verifiedGuardCwd: string | null = null;
   /**
    * The runner's bwrap boundary, once the launch probe found that Codex's own sandbox cannot start
    * inside it (#3843); null while Codex sandboxes its own commands. Re-probed at every launch.
@@ -746,6 +775,8 @@ export class CodexAppServerDriver implements Driver {
     this.processes = new ProviderProcessLedger({ cgroup: opts.reviewWriterCgroup, processOwnership: opts.processOwnership });
     this.cwd = opts.review ? prepareCodexReviewWorkingDirectory(opts.cwd) : opts.cwd;
     this.config = opts.config;
+    this.activeLaunchBaseArgs = [...opts.args];
+    this.guardVerification = opts.codexGuardVerification;
     this.spawn = deps.spawn ?? spawnAgent;
     this.kill = deps.kill ?? killTree;
     this.readRolloutProof = deps.readRolloutProof ?? readCodexRolloutCompletedCommand;
@@ -1109,7 +1140,7 @@ export class CodexAppServerDriver implements Driver {
     const profile = !this.opts.hookStateDir ? null : await this.processes.observe((observer) => this.deps.permissionProfile({
       ...observer,
       command: this.opts.command,
-      args: [...this.opts.args, ...isolationArgs],
+      args: [...this.activeLaunchBaseArgs, ...isolationArgs],
       // Every turn sends its policy explicitly, so that is the legacy launch to reproduce.
       legacy: { kind: "explicit", permissionMode: this.config.permissionMode },
       env: { ...process.env, ...this.opts.env },
@@ -1122,8 +1153,12 @@ export class CodexAppServerDriver implements Driver {
       throw new Error("session disposed before provider launch");
     }
     this.permissionProfileBase = profile?.active ? profile.base : null;
-    const launchArgs = profile?.active ? profile.args : [...this.opts.args, ...isolationArgs];
-    this.managedWorktreeGuardActive = codexGuardActiveInArgs(launchArgs);
+    const launchArgs = profile?.active ? profile.args : [...this.activeLaunchBaseArgs, ...isolationArgs];
+    this.activeLaunchedArgs = [...launchArgs];
+    // When inline verification is required, keep guardActive=false until `hooks/list` on this
+    // live app-server proves enabled + trusted (+ foreign-hook isolation) before `thread/start`.
+    this.managedWorktreeGuardActive = this.guardVerification ? false : codexGuardActiveInArgs(launchArgs);
+    this.verifiedGuardCwd = null;
     this.processes.assertOpen();
     const child = this.processes.launch(this.spawn, {
       command: this.opts.command,
@@ -1245,37 +1280,139 @@ export class CodexAppServerDriver implements Driver {
     }
     this.serverIdentity = diagnosticValue(initialized?.userAgent);
     peer.notify("initialized", {});
+    if (this.guardVerification) {
+      await this.verifyInlineCodexGuard(peer, child, launchArgs, this.guardVerification, initialized?.userAgent);
+    }
+  }
+
+  private async verifyInlineCodexGuard(
+    peer: JsonRpcPeer,
+    child: AgentProcess | null,
+    launchArgs: readonly string[],
+    verification: CodexDriverGuardVerification,
+    userAgent: unknown,
+    cwd = this.cwd,
+  ): Promise<void> {
+    let failureReason: string | null = null;
+    try {
+      if (!codexGuardActiveInArgs(launchArgs)) {
+        failureReason = "launch arguments no longer carry an active hash-trusted runner guard";
+      } else {
+        const result = await this.initializationRequest<Json>(peer, "hooks/list", { cwds: [cwd] });
+        const entries = parseCodexHookEntries({ result });
+        const inventory = verification.isolateForeignHooks
+          ? codexHookIsolationVerdict(entries, verification.guardCommand)
+          : codexHookInventoryVerdict(entries, verification.guardCommand);
+        if (!inventory.ok) {
+          failureReason = inventory.reason;
+        } else {
+          const trusted = codexHookTrustVerdict(entries, verification.guardCommand, true);
+          if (!trusted.ok) failureReason = trusted.reason;
+        }
+      }
+    } catch (error) {
+      failureReason = error instanceof Error ? error.message : String(error);
+    }
+    if (failureReason === null) {
+      this.managedWorktreeGuardActive = true;
+      this.verifiedGuardCwd = cwd;
+      verification.log?.(JSON.stringify({
+        event: "codex_managed_worktree_guard_provisioned",
+        sessionId: verification.sessionId,
+        entryPoint: "structured",
+        mechanism: "trusted-hash",
+        verification: "inline",
+        source: verification.source,
+        codexVersion: codexHookTrustVersion(userAgent) ?? null,
+        replacedExplicitBypass: verification.replacedExplicitBypass,
+      }));
+      return;
+    }
+    // Fail closed strictly BEFORE `thread/start`: kill the unverified process so no turn or
+    // foreign hook can ever execute on it.
+    this.managedWorktreeGuardActive = false;
+    this.verifiedGuardCwd = null;
+    if (child && this.child === child) this.child = null;
+    if (this.peer === peer) this.peer = null;
+    peer.dispose(`inline Codex guard verification failed: ${failureReason}`);
+    if (child) {
+      if (this.opts.isolation?.backend === "wsl-bwrap") {
+        await waitForWslProviderAttemptTeardown(child, this.kill).catch(() => undefined);
+      } else {
+        this.kill(child);
+      }
+    }
+    throw new CodexInlineGuardVerificationError(failureReason, verification);
   }
 
   async initialize(): Promise<void> {
     this.initializing = true;
     this.initializationStderr = [];
     this.initializationExit = null;
+    let enableDefaultModeQuestions = true;
+    let retriedLiveGuard = false;
+    let fellBackUnguarded = false;
     try {
-      try {
-        await this.startAppServer(true);
-      } catch (error) {
-        const startupDiagnostics = this.initializationStderr.join("\n");
-        if (error instanceof WslProviderAttemptTeardownError || this.disposed ||
-            !defaultModeQuestionFeatureUnsupported(startupDiagnostics)) {
-          this.flushInitializationStderr();
-          throw error;
+      while (true) {
+        try {
+          await this.startAppServer(enableDefaultModeQuestions);
+          break;
+        } catch (error) {
+          if (error instanceof CodexInlineGuardVerificationError && !this.disposed) {
+            this.initializationStderr = [];
+            this.initializationExit = null;
+            if (error.verification.source === "prewarmed-slot" && error.verification.reprovisionLive && !retriedLiveGuard) {
+              retriedLiveGuard = true;
+              const reprovisioned = await this.processes.observe((observer) =>
+                error.verification.reprovisionLive!(observer.onProcess),
+              );
+              if (this.disposed) throw error;
+              if (reprovisioned.guardVerification) {
+                this.activeLaunchBaseArgs = [...reprovisioned.args];
+                this.guardVerification = reprovisioned.guardVerification;
+                continue;
+              }
+              if (reprovisioned.guardActive) {
+                this.activeLaunchBaseArgs = [...reprovisioned.args];
+                this.guardVerification = undefined;
+                continue;
+              }
+            }
+            if (!fellBackUnguarded) {
+              fellBackUnguarded = true;
+              error.verification.log?.(
+                `Codex managed worktree guard ${error.verification.sessionId}: inline verification failed ` +
+                `(${error.message}); continuing unguarded with escalations routed to user`,
+              );
+              this.activeLaunchBaseArgs = [...error.verification.fallbackArgs];
+              this.guardVerification = undefined;
+              this.managedWorktreeGuardActive = false;
+              continue;
+            }
+            throw error;
+          }
+          const startupDiagnostics = this.initializationStderr.join("\n");
+          if (!enableDefaultModeQuestions || error instanceof WslProviderAttemptTeardownError || this.disposed ||
+              !defaultModeQuestionFeatureUnsupported(startupDiagnostics)) {
+            this.flushInitializationStderr();
+            throw error;
+          }
+          // Unsupported Codex versions have already exited after rejecting the flag. Their close
+          // callback normally clears the exact child/peer handles. A transport error can reject the
+          // initialize request before close, so explicitly stop that probe before replacing it; its
+          // identity-guarded close callback cannot tear down the fallback launch.
+          const rejectedChild = this.child;
+          this.child = null;
+          this.peer = null;
+          if (rejectedChild) this.kill(rejectedChild);
+          this.initializationStderr = [];
+          this.initializationExit = null;
+          this.cb.onStderr(
+            "Codex does not support " + DEFAULT_MODE_QUESTION_FEATURE +
+              "; continuing without Default-mode structured questions.",
+          );
+          enableDefaultModeQuestions = false;
         }
-        // Unsupported Codex versions have already exited after rejecting the flag. Their close
-        // callback normally clears the exact child/peer handles. A transport error can reject the
-        // initialize request before close, so explicitly stop that probe before replacing it; its
-        // identity-guarded close callback cannot tear down the fallback launch.
-        const rejectedChild = this.child;
-        this.child = null;
-        this.peer = null;
-        if (rejectedChild) this.kill(rejectedChild);
-        this.initializationStderr = [];
-        this.initializationExit = null;
-        this.cb.onStderr(
-          "Codex does not support " + DEFAULT_MODE_QUESTION_FEATURE +
-            "; continuing without Default-mode structured questions.",
-        );
-        await this.startAppServer(false);
       }
       this.flushInitializationStderr();
     } catch (error) {
@@ -1359,6 +1496,9 @@ export class CodexAppServerDriver implements Driver {
     this.cwd = this.opts.review ? prepareCodexReviewWorkingDirectory(cwd) : cwd;
     await this.reconcilePlugins("session_start");
     if (this.disposed || !this.peer) throw new Error("codex app-server is not running");
+    if (this.guardVerification && this.verifiedGuardCwd !== this.cwd) {
+      await this.verifyInlineCodexGuard(this.peer, this.child, this.activeLaunchedArgs, this.guardVerification, undefined, this.cwd);
+    }
     const peer = this.peer;
     await this.probeCommandSandbox(peer);
     const resumeId = this.opts.resumeId;

@@ -308,6 +308,7 @@ import type {
   ProviderCredentialScope,
   ProviderProcessObserver,
 } from "./provider-auth-recovery.js";
+import { WorktreePool } from "./worktree-pool.js";
 import {
   compareProviderAuthIdentity,
   describeProviderAuthIdentityMismatch,
@@ -523,6 +524,8 @@ export interface SessionLaunchPreparation {
   prepareClaudeHooks?: DriverOptions["prepareClaudeHooks"];
   /** Plugin defaults are launch-local, so subsequent launches re-read the default Codex home. */
   codexLaunchArgs?: string[];
+  /** Deferred ADR 0012 inline `hooks/list` verification contract for `codex-app-server`. */
+  codexGuardVerification?: DriverOptions["codexGuardVerification"];
   /** True only when this launch performed a fresh, authoritative provider catalog read. */
   sessionCommandCatalogFresh?: boolean;
   /** Exact runner-local discovery boundary used to decide whether a live catalog may reuse IDs. */
@@ -2028,6 +2031,7 @@ export class SessionManager {
   /** Ephemeral approval timers. Only durations leave the runner; request/session ids never do. */
   private readonly approvalStarted = new Map<string, number>();
   private readonly cleanupJournal: WorktreeCleanupJournal;
+  readonly worktreePool: WorktreePool;
   /** Startup replay, periodic maintenance, and post-cleanup scheduling share one attempt for an
    * exact cleanup generation. Independent branches and generations retain independent lanes. */
   private readonly retainedRefReclaimLanes = new Map<string, Promise<void>>();
@@ -2426,6 +2430,7 @@ export class SessionManager {
     // Locks a previous runner process left are removed before this one deletes anything.
     void this.refDeletionLocks.recover();
     this.cleanupJournal = new WorktreeCleanupJournal(this.stateDir);
+    this.worktreePool = new WorktreePool({ dataDir: this.stateDir, log: (msg) => this.log(msg) });
     this.worktreeSetupTrust = new WorktreeSetupTrustStore(this.stateDir);
     this.worktreePortAllocator = new WorktreePortAllocator(this.stateDir, this.worktreePorts);
     this.unclassifiedRejections = new UnclassifiedRejectionJournal(this.stateDir);
@@ -3258,19 +3263,47 @@ export class SessionManager {
     return settled.replaced ? settled.block : undefined;
   }
 
-  private ensureWorktreeProcessMarker(meta: SessionMeta, worktree: SessionWorktreeView): string | undefined {
-    if (worktree.source === "attached") return undefined;
+  private ensureWorktreeProcessMarker(
+    meta: SessionMeta,
+    worktree: SessionWorktreeView,
+    persistWorktreeView = false,
+  ): string | undefined {
+    if (worktree.source === "attached") {
+      if (persistWorktreeView) this.persistWorktreeView(meta.sessionId, worktree);
+      return undefined;
+    }
     const detached = this.detachedWorktreeSetups.get(worktree);
     if (detached) return detached.processMarker ??= randomUUID();
     // Setup and shell-open callers may have crossed awaits with an older SessionMeta object. Merge
     // against the latest durable map so one worktree can never erase another worktree's marker.
     const latest = this.store.readMeta(meta.sessionId) ?? meta;
     const existing = latest.worktreeProcessMarkers?.[worktree.id];
-    if (existing) return existing;
-    const marker = randomUUID();
-    const worktreeProcessMarkers = { ...(latest.worktreeProcessMarkers ?? {}), [worktree.id]: marker };
-    meta.worktreeProcessMarkers = worktreeProcessMarkers;
-    this.store.patchMeta(meta.sessionId, { worktreeProcessMarkers });
+    const marker = existing ?? randomUUID();
+    const worktreeProcessMarkers = existing
+      ? undefined
+      : { ...(latest.worktreeProcessMarkers ?? {}), [worktree.id]: marker };
+    if (worktreeProcessMarkers) meta.worktreeProcessMarkers = worktreeProcessMarkers;
+    if (persistWorktreeView) {
+      // Coalesce worktree process-marker creation and worktree view persistence into a single
+      // atomic meta write so startup avoids back-to-back fsync pairs on disk.
+      const stored = this.store.readMeta(meta.sessionId);
+      if (stored) {
+        const worktrees = this.attributedWorktrees(stored)
+          .filter((item) => !sameWorktreePath(stored.context, item.path, worktree.path));
+        worktrees.push(structuredClone(worktree));
+        const updated = this.store.patchMeta(meta.sessionId, {
+          worktrees,
+          ...(worktreeProcessMarkers ? { worktreeProcessMarkers } : {}),
+        });
+        if (updated) this.send({ type: "session_runtime_updated", snapshot: this.snapshot(updated) });
+      } else if (worktreeProcessMarkers) {
+        this.store.patchMeta(meta.sessionId, { worktreeProcessMarkers });
+      }
+      return marker;
+    }
+    if (worktreeProcessMarkers) {
+      this.store.patchMeta(meta.sessionId, { worktreeProcessMarkers });
+    }
     return marker;
   }
 
@@ -3817,8 +3850,7 @@ export class SessionManager {
     }
     const priorPortBlock = worktree.portBlock;
     const replacedPortBlock = this.settleWorktreePortBlock(meta, worktree);
-    const processMarker = this.ensureWorktreeProcessMarker(meta, worktree);
-    if (!priorPortBlock || replacedPortBlock) this.persistWorktreeView(meta.sessionId, worktree);
+    const processMarker = this.ensureWorktreeProcessMarker(meta, worktree, !priorPortBlock || Boolean(replacedPortBlock));
     if (replacedPortBlock && priorPortBlock) {
       this.emitEvent(meta.sessionId, { kind: "error", message: `The worktree at ${worktree.path} had port block ` +
         `${priorPortBlock.start}-${priorPortBlock.end}, which is no longer its own, so its port block changed to ` +
@@ -4490,6 +4522,8 @@ export class SessionManager {
         ownerHash: this.runnerOwnerHash,
         allowedProjectPaths: this.configuredProjectPaths,
         onProgress: report,
+        pool: this.worktreePool,
+        poolAutoWarm: false,
       };
       await this.refuseWhileRollbackPending(meta, (record) => record.branch === request.branch &&
         sameWorktreePath(meta.context, record.repoPath, meta.repoPath));
@@ -4542,7 +4576,7 @@ export class SessionManager {
           this.cleanupJournal.add(record);
           materializing.record = record;
         },
-        materializedWorktree: async (path) => {
+        materializedWorktree: async (path, stampPath) => {
           // Git has made a new worktree here, which it does only where none is, so one once kept here
           // has gone. Not before: a reservation can still be refused by what is at the path.
           // So has whatever an earlier worktree on this path recorded under its id: this one's teardown
@@ -4551,7 +4585,7 @@ export class SessionManager {
           await this.forgetWorktreeRecordsAt(sessionId, path, worktreeIdForPath(path));
           this.forgetWorktreeKept(sessionId, path);
           const proof = randomUUID();
-          await stampWorktreeRollbackProof(path, proof, options);
+          await stampWorktreeRollbackProof(stampPath ?? path, proof, options);
           materializing.record!.rollbackProof = proof;
           this.cleanupJournal.add(materializing.record!);
         },
@@ -4673,6 +4707,9 @@ export class SessionManager {
           : undefined;
         const activated = await this.activateWorktreeWithNotice(meta, worktree, requester, preCapturedTree);
         await spendRequestProof();
+        if (meta.context.kind === "native" && created.baseCommit) {
+          this.worktreePool.scheduleWarm(meta.repoPath, created.baseCommit);
+        }
         return { worktree, ...activated };
       } catch (error) {
         // An activation that committed before it failed made the worktree the session's own (#4209): it
@@ -8111,6 +8148,7 @@ export class SessionManager {
   /** On startup, no previous provider is attached to this manager. Demote sessions left mid-flight
    * and explicitly surface native Orchestrators whose loaded runtime bindings need replacement. */
   reconcileStore(): void {
+    void this.worktreePool.reconcileOrphans();
     const pendingWorktreeCleanup = this.cleanupJournal.list();
     const currentCheckpointOwnershipKeys = new Set<string>();
     const storedSessions = this.store.listSessions();
@@ -9448,6 +9486,9 @@ export class SessionManager {
       // supersedes us before this callback preserves the adopted Pi row and copy; after this write,
       // later launches see cleanup-pending state rather than inheriting a directory we may remove.
       const existed = this.store.has(spec.sessionId);
+      if (!existed && meta.driver === "claude-code" && meta.claudeUsageCheckpointSeq === undefined) {
+        meta.claudeUsageCheckpointSeq = 0;
+      }
       this.store.create(meta);
       if (!existed) this.noteCreatedCapacityInventorySession(spec.sessionId);
       if (restartBackground && (restartBackground.killed.length || restartBackground.delivering.length ||
@@ -9610,6 +9651,8 @@ export class SessionManager {
           context,
           dataDir: this.dataDir,
           ownerHash: this.runnerOwnerHash,
+          pool: this.worktreePool,
+          poolAutoWarm: false,
           ...(context.kind === "wsl" && prior?.context.kind === "wsl" &&
             prior.context.distro === context.distro && prior.worktreePath &&
             isLegacyWslSessionWorktreePath(prior.worktreePath, repoPath, spec.sessionId)
@@ -9666,7 +9709,7 @@ export class SessionManager {
             worktreeIdentity = {
               ...worktreeIdentity,
               baseRef: worktree.baseRef ?? "HEAD",
-              baseCommit: await worktreeHead(worktree.path, worktreeOptions),
+              baseCommit: worktree.baseCommit ?? await worktreeHead(worktree.path, worktreeOptions),
               ...(worktree.baseFallbackWarning ? { baseFallback: "remote_check_failed" as const } : {}),
             };
           }
@@ -9967,6 +10010,9 @@ export class SessionManager {
         "COMMAND_CANCELLED",
       );
       return false;
+    }
+    if (context.kind === "native" && worktree && worktreeOwnedByLaunch && worktree.baseCommit) {
+      this.worktreePool.scheduleWarm(repoPath, worktree.baseCommit);
     }
     if (worktreeIdentity?.source === "legacy") {
       await this.runWorktreeOperation(spec.sessionId, async () => {
@@ -11898,6 +11944,9 @@ export class SessionManager {
           command: meta.command,
           prepareClaudeHooks: launchPreparation?.prepareClaudeHooks,
           args: preparedProjectMemoryArgs ?? launchPreparation?.codexLaunchArgs ?? meta.args,
+          ...(launchPreparation?.codexGuardVerification && !preparedProjectMemoryArgs
+            ? { codexGuardVerification: launchPreparation.codexGuardVerification }
+            : {}),
           cwd,
           env: meta.env,
           codexRuntimeDirectory: meta.driver === "codex-app-server" ? runtimeDirectory : undefined,
@@ -20036,6 +20085,9 @@ export class SessionManager {
             processOwnership: source.context.kind === "native" ? this.providerProcesses?.owner(source.sessionId) : undefined,
             command: source.command,
             args: launchPreparation?.codexLaunchArgs ?? source.args,
+            ...(launchPreparation?.codexGuardVerification
+              ? { codexGuardVerification: launchPreparation.codexGuardVerification }
+              : {}),
             cwd: source.worktreePath,
             env: source.env,
             ...(launchPreparation?.scrubInheritedEnv?.length ? { scrubInheritedEnv: launchPreparation.scrubInheritedEnv } : {}),
@@ -21863,6 +21915,9 @@ export class SessionManager {
    * own processes, hooks, directory, branch, and port without entering the session-wide orphan
    * lane, both synchronously and when replaying a crash-journaled creation rollback. */
   private async reapCreationRollback(record: WorktreeCleanupRecord, meta?: SessionMeta): Promise<void> {
+    if (record.context.kind === "native") {
+      await this.worktreePool.reconcileOrphans();
+    }
     // A record that has left the journal has been settled, by the move committing or by another
     // attempt finishing it. It speaks for nothing now.
     if (!this.cleanupJournal.list().includes(record)) return;
@@ -23138,6 +23193,7 @@ export class SessionManager {
    * lease (fail closed) — releasing it could let a replacement runner share the same HOME. */
   shutdownAll(): boolean {
     this.shuttingDown = true;
+    void this.worktreePool.shutdown();
     // No new ref deletion starts; drainWorktreeRefDeletions releases the running ones' locks.
     this.refDeletionLocks.close();
     this.providerHomeLeases?.stopAcquisitions();

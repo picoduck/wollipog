@@ -40,7 +40,7 @@ import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { setImmediate as yieldToEventLoop } from "node:timers/promises";
-import { TextDecoder } from "node:util";
+import { isDeepStrictEqual, TextDecoder } from "node:util";
 import { restartResumeId } from "./restart-resume.js";
 import {
   PROTOCOL_VERSION,
@@ -1856,15 +1856,13 @@ export class SessionStore {
     if (createdEvents) {
       writeFileSync(this.eventsPath(meta.sessionId), "");
       this.fsyncFile(this.eventsPath(meta.sessionId));
+      // Write history index before meta.json so meta.json's atomic rename + fsyncDirectory makes
+      // events.ndjson, history.idx, and meta.json durable in a single directory sync.
+      try { this.writeHistoryIndex(meta.sessionId, meta.logEpoch ?? 0, [], false); } catch { /* derived; rebuild later */ }
     }
     this.writeMeta(createdEvents ? { ...meta, historyTurnAnchor: {
       logEpoch: meta.logEpoch ?? 0, seq: 0, throughSeq: 0,
     } } : meta);
-    // Never stamp an empty index over a legacy non-empty log. Missing indexes rebuild lazily on the
-    // first paged read or append; a newly-created empty log can start with a valid header immediately.
-    if (createdEvents) {
-      try { this.writeHistoryIndex(meta.sessionId, meta.logEpoch ?? 0, []); } catch { /* derived; rebuild later */ }
-    }
     if (!directoryExisted) this.fsyncDirectory(this.root);
     // A concurrent delete may have installed its durable fence after the first check. Never leave
     // the newly written directory visible behind that fence.
@@ -2166,15 +2164,20 @@ export class SessionStore {
     }
   }
 
-  private publishHistoryIndex(id: string, tmp: string): void {
+  private publishHistoryIndex(id: string, tmp: string, syncDirectory = true): void {
     const p = this.historyIndexPath(id);
     renameSync(tmp, p);
     this.checkpointCache.delete(id);
     this.historyIndexInfoCache.delete(id);
-    this.fsyncDirectory(this.dir(id));
+    if (syncDirectory) this.fsyncDirectory(this.dir(id));
   }
 
-  private writeHistoryIndex(id: string, epoch: number, checkpoints: Iterable<HistoryCheckpoint>): void {
+  private writeHistoryIndex(
+    id: string,
+    epoch: number,
+    checkpoints: Iterable<HistoryCheckpoint>,
+    syncDirectory = true,
+  ): void {
     const p = this.historyIndexPath(id);
     const tmp = `${p}.${process.pid}.${randomUUID()}.tmp`;
     let fd: number | undefined;
@@ -2185,7 +2188,7 @@ export class SessionStore {
       fsyncSync(fd);
       closeSync(fd);
       fd = undefined;
-      this.publishHistoryIndex(id, tmp);
+      this.publishHistoryIndex(id, tmp, syncDirectory);
     } finally {
       if (fd !== undefined) closeSync(fd);
       rmSync(tmp, { force: true });
@@ -3191,6 +3194,17 @@ export class SessionStore {
       patch = { ...patch, unlistedBackgroundTaskStarts: next.unlistedBackgroundTaskStarts };
     }
     const keys = Object.keys(patch);
+    const hasPendingDeltas =
+      this.pending.has(id) ||
+      this.backgroundFlushQueue.has(id) ||
+      this.backgroundFlushes.has(id);
+    const unchanged = keys.length > 0 && !hasPendingDeltas && keys.every((key) => {
+      const k = key as keyof SessionMeta;
+      return isDeepStrictEqual(cur[k], next[k]);
+    });
+    if (unchanged) {
+      return cur;
+    }
     if (keys.length > 0 && keys.every((k) => LAZY_META_KEYS.has(k))) {
       this.patchMetaLazy(id, { ...patch, updatedAt: next.updatedAt });
     } else if (keys.length > 0 && keys.every((k) => PREFERENCE_META_KEYS.has(k))) {

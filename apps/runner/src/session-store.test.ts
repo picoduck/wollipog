@@ -3943,3 +3943,53 @@ test("pre-acceptance retry exhaustion is protocol gated and never becomes a miss
   assert.equal(current.continuationAcceptedAt, undefined);
   assert.equal(current.continuationMissingResultAt, undefined);
 });
+
+test("equal-value critical patchMeta still establishes a synchronous directory fsync while a background flush is awaiting fsyncDirectoryAsync", async () => {
+  const { store, root } = tmpStore();
+  try {
+    store.create(meta({ sessionId: "s_bg_dirsync", status: "idle" }));
+    const internals = store as unknown as FlushInternals & {
+      fsyncDirectoryAsync(path: string): Promise<void>;
+      fsyncDirectory(path: string): void;
+    };
+    const origDirAsync = internals.fsyncDirectoryAsync.bind(store);
+    let releaseDirAsync!: () => void;
+    const dirAsyncGate = new Promise<void>((resolve) => { releaseDirAsync = resolve; });
+    let dirAsyncEntered!: () => void;
+    const dirAsyncReached = new Promise<void>((resolve) => { dirAsyncEntered = resolve; });
+    internals.fsyncDirectoryAsync = async (path: string) => {
+      if (path === join(root, "s_bg_dirsync")) {
+        dirAsyncEntered();
+        await dirAsyncGate;
+      }
+      return origDirAsync(path);
+    };
+
+    // Trigger a preference flush that renames meta.json and pauses right before fsyncDirectoryAsync finishes.
+    store.patchMeta("s_bg_dirsync", { agentQuestions: "none" }, { preferencePriority: "high" });
+    await dirAsyncReached;
+    assert.equal(internals.pending.has("s_bg_dirsync"), false, "pending entry cleared after rename");
+    assert.equal(internals.backgroundFlushes.has("s_bg_dirsync"), true, "background flush still awaiting directory fsync");
+
+    const syncedDirs: string[] = [];
+    const origFsyncDir = internals.fsyncDirectory.bind(store);
+    internals.fsyncDirectory = (path: string) => {
+      syncedDirs.push(path);
+      origFsyncDir(path);
+    };
+
+    // Same-value critical patch MUST NOT short-circuit while background dir fsync is still in flight.
+    store.patchMeta("s_bg_dirsync", { status: "idle", agentQuestions: "none" });
+    assert.deepEqual(
+      syncedDirs,
+      [join(root, "s_bg_dirsync")],
+      "same-value critical patch must establish a synchronous directory fsync before returning",
+    );
+
+    releaseDirAsync();
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  } finally {
+    store.flushAll();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
