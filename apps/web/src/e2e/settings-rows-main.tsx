@@ -13,11 +13,16 @@ import {
 import {
   ANTIGRAVITY_FULL_PERMISSIONS_MODE,
   ARCHIVED_HISTORY_RETENTION_LIMITS,
+  DEFAULT_DICTATION_SETTINGS,
   DEFAULT_ORCHESTRATOR_DEFAULTS,
+  DICTATION_CLEANUP_MODELS,
+  DICTATION_TRANSCRIPTION_MODELS,
   managedModelChoices,
   type AgentHarnessDefaultConfig,
   type AgentHarnessDefaultsView,
   type ArchivedHistoryRetentionView,
+  type DictationKeySource,
+  type DictationView,
   type VideoReviewSettingsStatus,
 } from "@wollipog/protocol";
 import { AgentDefaultsPanel } from "../components/AgentDefaultsPanel.js";
@@ -251,6 +256,17 @@ harnessDefaultsRepairedView.defaults[0]!.installations[0]!.effortLevels = ["low"
 let artifactUploadPreference = "manual";
 /** Behavior › Questions' preference, likewise kept for the page's life. */
 let agentQuestionPreference = "structured";
+/** Behavior › Voice Dictation: `dictation=key` starts with a personal key. */
+let dictation: DictationView = {
+  settings: DEFAULT_DICTATION_SETTINGS,
+  keys: { personal: false, organization: false, inUse: null },
+  canManageOrganizationKey: true,
+};
+function setDictationKey(owner: DictationKeySource, saved: boolean): void {
+  const keys = { ...dictation.keys, [owner]: saved };
+  dictation = { ...dictation, keys: { ...keys, inUse: keys.personal ? "personal" : keys.organization ? "organization" : null } };
+}
+if (new URLSearchParams(window.location.search).get("dictation") === "key") setDictationKey("personal", true);
 /** What a save in Settings › Orchestrator stored, for as long as the page is open. */
 let reviewsSaved: import("@wollipog/protocol").ReviewSettings | null = null;
 let reviewsProjectSaved: import("@wollipog/protocol").ReviewSettings | null = null;
@@ -381,6 +397,22 @@ const harnessDefaultsTransport: ApiTransport = {
         artifactUploadPreference = (JSON.parse(String(init.body)) as { preference: string }).preference;
       }
       return Response.json({ preference: artifactUploadPreference });
+    }
+    if (path === "/api/dictation/models") {
+      return Response.json({
+        transcription: DICTATION_TRANSCRIPTION_MODELS.map((model) => ({ ...model, available: true })),
+        cleanup: DICTATION_CLEANUP_MODELS.map((model, index) => ({ ...model, available: index !== 4 })),
+      });
+    }
+    if (path === "/api/dictation/transcriptions") return Response.json({ text: "ask not what your country can do for you" });
+    if (path === "/api/dictation/cleanups") return Response.json({ text: "Ask not what your country can do for you.", cleaned: true });
+    if (path.startsWith("/api/dictation/keys/")) {
+      setDictationKey(path.endsWith("/organization") ? "organization" : "personal", init?.method === "PUT");
+      return Response.json(dictation);
+    }
+    if (path === "/api/dictation") {
+      if (init?.method === "PUT") dictation = { ...dictation, settings: JSON.parse(String(init.body)) as DictationView["settings"] };
+      return Response.json(dictation);
     }
     // Behavior › Questions (#5197): unstubbed, the read would fail like Evidence's once did.
     if (path === "/api/agent-question-settings") {

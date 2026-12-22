@@ -1000,6 +1000,24 @@ test("Answer Mode keeps its line field and its options for Something Else off a 
   }
 });
 
+test("a secret question offers no mic, so nothing said for it can reach a notice", async () => {
+  await asTouchPhone(async () => {
+    const { container, root } = mount();
+    const secret: AgentQuestion[] = [{ id: "token", question: "Paste the token", options: [], allowOther: true, secret: true }];
+    try {
+      await act(async () => root.render(<ApiProvider client={recordingClient([])}>
+        <ComposerQuestionResponse sessionId="session-1" requestId="ask-secret-mic" questions={secret}
+          runnerOnline active inputRef={{ current: null }} onExit={() => {}} />
+      </ApiProvider>));
+      assert.equal(answerInput(container).type, "password");
+      assertNoDomNode(container.querySelector(".dictation-mic"));
+    } finally {
+      await act(async () => root.unmount());
+      container.remove();
+    }
+  });
+});
+
 /** Answer Mode on Something Else, with a microphone the test speaks into. */
 async function withDictatedAnswer(
   requestId: string,

@@ -3,6 +3,7 @@ import { after, before, test } from "node:test";
 import React, { act } from "react";
 import { createRoot } from "react-dom/client";
 import { Window } from "happy-dom";
+import { TEST_DICTATION_VIEW } from "../dictation-test-microphone.js";
 import { api } from "../api.js";
 import { ENTER_KEY_STORAGE_KEY } from "../enter-key.js";
 import { SHOW_AGENT_LOGS_STORAGE_KEY } from "../agent-logs.js";
@@ -59,6 +60,7 @@ const globals: Record<string, unknown> = {
 };
 const priorArtifactUploadSettings = api.artifactUploadSettings;
 const priorAgentQuestionSettings = api.agentQuestionSettings;
+const priorDictation = api.dictation;
 
 before(() => {
   for (const [name, value] of Object.entries(globals)) {
@@ -69,6 +71,8 @@ before(() => {
   api.artifactUploadSettings = async () => ({ preference: "manual" });
   // So does Questions (#5197), covered by its own suite.
   api.agentQuestionSettings = async () => ({ preference: "structured" });
+  // And Voice Dictation.
+  api.dictation = async () => ({ ...TEST_DICTATION_VIEW, keys: { personal: false, organization: false, inUse: null } });
 });
 
 after(() => {
@@ -77,6 +81,7 @@ after(() => {
   }
   api.artifactUploadSettings = priorArtifactUploadSettings;
   api.agentQuestionSettings = priorAgentQuestionSettings;
+  api.dictation = priorDictation;
 });
 
 async function renderPanel(options: { on?: Device; focus?: SettingsFocus; opened?: Array<HTMLElement | null> } = {}) {
@@ -118,7 +123,7 @@ const groupHeads = (container: HTMLElement) => [...container.querySelectorAll(".
   head.querySelector(".settings-group-scope")?.textContent,
 ]);
 
-test("Behavior is seven groups in order, each naming once where it is kept", async () => {
+test("Behavior is eight groups in order, each naming once where it is kept", async () => {
   const view = await renderPanel();
   try {
     assert.deepEqual(groupHeads(view.container), [
@@ -127,6 +132,7 @@ test("Behavior is seven groups in order, each naming once where it is kept", asy
       ["Privacy", "This Device"],
       ["Agent Defaults", "Your Account"],
       ["Session Titles", "This Organization"],
+      ["Voice Dictation", "Your Account"],
       ["Evidence", "Your Account"],
       ["Questions", "Your Account"],
     ]);
