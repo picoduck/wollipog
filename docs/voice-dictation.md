@@ -41,6 +41,9 @@ credit limit on it in OpenRouter.
 - Sending, or moving to the next question, while the mic is on ends the recording and sends nothing.
   Read the text, then send it.
 - Discard (the ✕) drops the recording and its words.
+- A phone call, another app taking the microphone, or unplugging it ends the recording and keeps
+  what was said.
+- Reloading or closing the page loses speech that has not reached the draft yet.
 - A recording stops after 10 minutes and keeps what was said.
 - Leaving the session ends the recording. The text still goes to the draft it was started in, even
   when that draft is no longer on screen. If the draft is gone, a notice offers the text instead.
@@ -48,7 +51,7 @@ credit limit on it in OpenRouter.
 When something goes wrong, the words come first:
 
 - If cleanup fails, the transcript is added as it was heard, with a notice.
-- If part of the recording can't be transcribed, `[…]` marks the gap.
+- If part of the recording can't be transcribed, `[…]` marks the gap. That part can't be tried again.
 - If none of it can, a notice keeps the recording and offers Try Again until you dismiss it or
   reload the page.
 
