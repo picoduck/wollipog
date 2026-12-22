@@ -3943,3 +3943,77 @@ test("pre-acceptance retry exhaustion is protocol gated and never becomes a miss
   assert.equal(current.continuationAcceptedAt, undefined);
   assert.equal(current.continuationMissingResultAt, undefined);
 });
+
+test("providerAccountCooldowns uses a bounded sparse index without whole-store rescans (#5371)", (t) => {
+  const { store, root } = tmpStore();
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  store.create(meta({ sessionId: "s_1", automaticProviderAccountCooldowns: { work: 20_000, personal: 5_000 } }));
+  store.create(meta({ sessionId: "s_2", automaticProviderAccountCooldowns: { work: 30_000 } }));
+  store.create(meta({ sessionId: "s_3" }));
+
+  // Fresh store opened against existing disk state seeds once on first query, then stays scan-free.
+  const reopened = new SessionStore(root);
+  const scanSpy = t.mock.method(reopened, "forEachSessionMeta");
+  assert.deepEqual(
+    reopened.providerAccountCooldowns(["work", "personal", "other"], 10_000),
+    new Map([["work", 30_000]]),
+  );
+  assert.equal(scanSpy.mock.callCount(), 1, "first query on unseeded store scans once");
+
+  assert.deepEqual(
+    reopened.providerAccountCooldowns(["work", "personal"], 1_000),
+    new Map([["work", 30_000], ["personal", 5_000]]),
+  );
+  assert.equal(scanSpy.mock.callCount(), 1, "subsequent queries must not rescan the whole store");
+
+  // Patching, creating, deleting, and external disk changes stay exact without rescans.
+  reopened.patchMeta("s_3", { automaticProviderAccountCooldowns: { work: 45_000 } });
+  assert.deepEqual(reopened.providerAccountCooldowns(["work"], 10_000), new Map([["work", 45_000]]));
+  reopened.markDeleted("s_3");
+  assert.deepEqual(reopened.providerAccountCooldowns(["work"], 10_000), new Map([["work", 30_000]]));
+  reopened.remove("s_2");
+  assert.deepEqual(reopened.providerAccountCooldowns(["work"], 10_000), new Map([["work", 20_000]]));
+
+  // External disk modification of a cooling-down session is detected via O(1) stat re-validation.
+  const s1Path = join(root, "s_1", "meta.json");
+  const s1Disk = JSON.parse(readFileSync(s1Path, "utf8")) as SessionMeta;
+  writeFileSync(s1Path, JSON.stringify({ ...s1Disk, automaticProviderAccountCooldowns: { work: 12_000 } }, null, 2));
+  assert.deepEqual(reopened.providerAccountCooldowns(["work"], 10_000), new Map([["work", 12_000]]));
+  assert.equal(scanSpy.mock.callCount(), 1, "re-validation must stay O(cooling-down sessions), never full scan");
+
+  // registrationSnapshots() also seeds the index so connect() needs only one pass.
+  const forConnect = new SessionStore(root);
+  const connectScans = t.mock.method(forConnect, "forEachSessionMeta");
+  assert.ok(forConnect.registrationSnapshots().length >= 1);
+  assert.deepEqual(forConnect.providerAccountCooldowns(["work"], 10_000), new Map([["work", 12_000]]));
+  assert.equal(connectScans.mock.callCount(), 0, "registrationSnapshots must seed the cooldown index");
+});
+
+test("providerAccountCooldowns survives metadata cache eviction and enforces bounded overflow fallback (#5371)", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "wollipog-cooldown-bounds-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  // Tight byte cap forces metadata cache eviction while keeping entry limit at 2.
+  const store = new SessionStore(root, undefined, undefined, false, { meta: 2, metaBytes: 1 });
+  store.create(meta({ sessionId: "s_a", automaticProviderAccountCooldowns: { work: 15_000 } }));
+  store.create(meta({ sessionId: "s_b", automaticProviderAccountCooldowns: { work: 25_000 } }));
+  store.create(meta({ sessionId: "s_c" }));
+  store.listSessions(); // seeds index with 2 entries (at cap, not overflowed)
+  const scanSpy = t.mock.method(store, "forEachSessionMeta");
+
+  // Even after reading s_c evicts s_a/s_b from the 1-byte metadata cache, cooldowns remain exact without rescanning.
+  assert.ok(store.readMeta("s_c"));
+  assert.deepEqual(store.providerAccountCooldowns(["work"], 10_000), new Map([["work", 25_000]]));
+  assert.equal(scanSpy.mock.callCount(), 0);
+
+  // Adding a 3rd cooling-down session exceeds the 2-entry cap and falls back safely to full scans.
+  store.patchMeta("s_c", { automaticProviderAccountCooldowns: { work: 35_000 } });
+  assert.deepEqual(store.providerAccountCooldowns(["work"], 10_000), new Map([["work", 35_000]]));
+  assert.equal(scanSpy.mock.callCount(), 1, "overflow falls back to full scan to keep memory bounded");
+
+  // Removing s_c brings cooldown count back within the cap and recovers scan-free indexing.
+  store.remove("s_c");
+  assert.deepEqual(store.providerAccountCooldowns(["work"], 10_000), new Map([["work", 25_000]]));
+  assert.equal(scanSpy.mock.callCount(), 2, "recovery scan rebuilds index once back within cap");
+  assert.deepEqual(store.providerAccountCooldowns(["work"], 10_000), new Map([["work", 25_000]]));
+  assert.equal(scanSpy.mock.callCount(), 2, "post-recovery queries stay scan-free");
+});

@@ -230,6 +230,7 @@ import {
   providerForDriver,
   probeProviderAccountsForDiscovery,
   providerAccountCooldownUntil,
+  providerAccountInventories,
   projectProviderAccountDiscoveryReadiness,
   selectProviderAccount,
   selectProviderAccountForDiscovery,
@@ -858,36 +859,34 @@ const providerAccountReadiness = new Map<string, NonNullable<ProviderAccountDefi
 /** How each account's provider status check says it bills, from its latest probe (#4353). */
 const providerAccountBilling = new Map<string, import("@wollipog/protocol").ProviderAccountBilling>();
 /** Assigned once the session store opens; an inventory sent before then has no cooldowns to report. */
-let providerAccountSessionStore: Pick<SessionStore, "listSessions"> | undefined;
+let providerAccountSessionStore: Pick<SessionStore, "providerAccountCooldowns"> | undefined;
 
-function providerAccountsForControlPlane(preloadedSessions?: readonly SessionMeta[]) {
-  const sessions = preloadedSessions ?? (config.providerAccounts.length > 0 && providerAccountSessionStore
-    ? providerAccountSessionStore.listSessions()
-    : undefined);
-  const now = Date.now();
+function projectedProviderAccounts(): ProviderAccountDefinition[] {
   // A v225 control plane sees each account's profile and its access; an older one never sees a
   // profile-bearing account, which it could not use (#3239).
   return providerProfileGrants.project(config.providerAccounts, (account) => ({
-    ...providerAccountDefinition(account),
+    id: account.id,
+    label: account.label,
+    provider: account.provider,
     ...(providerAccountReadiness.has(account.id) ? { providerReadiness: providerAccountReadiness.get(account.id)! } : {}),
     // A credential marker is not an authentication check (keyrings and busy homes differ).
     authStatus: providerAccountAuthStatus.get(account.id) ?? "unknown",
     ...(providerAccountBilling.has(account.id) ? { billing: providerAccountBilling.get(account.id)! } : {}),
-    ...selectionCooldownField(account.id, sessions, now),
   }));
 }
 
-/** Read from the session store, which is ready before the first inventory reaches the control plane. */
-function selectionCooldownField(
-  accountId: string,
-  preloadedSessions?: readonly SessionMeta[],
-  now = Date.now(),
-): { selectionCooldownUntil?: number } {
-  const sessions = preloadedSessions ?? providerAccountSessionStore?.listSessions();
-  if (!sessions) return {};
-  const until = providerAccountCooldownUntil(sessions, accountId, now);
-  return until === undefined ? {} : { selectionCooldownUntil: until };
-}
+const { forSelection: providerAccountsForControlPlane, forUsage: providerAccountsForUsage } =
+  providerAccountInventories(projectedProviderAccounts, (accountIds, now, preloadedSessions) => {
+    if (preloadedSessions) {
+      const cooldowns = new Map<string, number>();
+      for (const accountId of accountIds) {
+        const until = providerAccountCooldownUntil(preloadedSessions, accountId, now);
+        if (until !== undefined) cooldowns.set(accountId, until);
+      }
+      return cooldowns;
+    }
+    return providerAccountSessionStore?.providerAccountCooldowns(accountIds, now) ?? new Map<string, number>();
+  });
 
 /** Re-send the account inventory after a profile change; before discovery completes the next
  * discovery result carries it, and an early agents_updated would read as "discovery done". */
@@ -938,7 +937,8 @@ const subscriptionUsage = new SubscriptionUsageManager({
   selectionReady: () => harnessInstallationChoices !== null,
   installationChoices: () => harnessInstallationChoices ?? [],
   // A profile this control plane is not granted cannot be probed; skip it rather than fail.
-  providerAccounts: () => providerAccountsForControlPlane().filter((account) => account.profile?.access !== "not_granted"),
+  // Usage sources never read selection cooldowns, so keep them off SessionStore scans (#5371).
+  providerAccounts: providerAccountsForUsage,
   resolveProviderAccountAgent: (account, supportedDrivers, agents) => {
     const configured = config.providerAccounts.find((candidate) => candidate.id === account.id);
     return configured
@@ -5047,6 +5047,12 @@ function connect(): void {
   socket.on("open", () => {
     if (ws !== socket) return;
     log("connected — registering");
+    // Phase 2: full metadata for every session in the box store, so this dashboard hydrates
+    // sessions it didn't create (and ones from before a runner restart).
+    // The peer profile is unknown until `registered`. Advertise complete metadata but no history
+    // generation here; the ordered negotiated runtime updates below become authoritative.
+    // Build snapshots before providerAccountsForControlPlane so one scan also seeds cooldowns.
+    const sessionSnapshots = registrationSessionSnapshots(sessions);
     const register: RegisterMessage = {
       type: "register",
       token: config.token,
@@ -5060,11 +5066,7 @@ function connect(): void {
       // Provider profiles (#3239): every configured HOME's profile id, even where this frame hides a
       // profile-bearing account from a not-yet-negotiated peer, so `registered` lists their grants.
       providerProfileIds: providerProfileGrants.reportedProfileIds(),
-      // Phase 2: full metadata for every session in the box store, so this dashboard hydrates
-      // sessions it didn't create (and ones from before a runner restart).
-      // The peer profile is unknown until `registered`. Advertise complete metadata but no history
-      // generation here; the ordered negotiated runtime updates below become authoritative.
-      sessionSnapshots: registrationSessionSnapshots(sessions),
+      sessionSnapshots,
     };
     socket.send(JSON.stringify(register));
   });

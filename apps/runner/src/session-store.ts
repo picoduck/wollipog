@@ -1006,6 +1006,13 @@ export class SessionStore {
   private readonly sharedMetaValues = new Map<string, SharedMetaValue>();
   /** The same records by identity, so metadata derived from a cached entry keeps its sharing. */
   private readonly sharedMetaByIdentity = new WeakMap<object, SharedMetaValue>();
+  /** Sparse index of sessions recording `automaticProviderAccountCooldowns` (#5371), so
+   * provider-account inventory publication and selection avoid whole-store scans. Bounded by
+   * `cacheLimits.meta`; falls back to `forEachSessionMeta` if exceeded. */
+  private providerAccountCooldownsIndexed = false;
+  private providerAccountCooldownsOverflow = false;
+  private cooldownMutationVersion = 0;
+  private readonly indexedProviderAccountCooldowns = new Map<string, Readonly<Record<string, number>>>();
   /** Unflushed noisy-key and preference deltas + the log epoch they were recorded under (stale-epoch
    * log deltas are dropped at overlay/flush time — see SessionMeta.logEpoch — while `durableDelta`
    * preferences survive resets). `batch` identifies one run of merged deltas: it survives later
@@ -1800,6 +1807,8 @@ export class SessionStore {
       }
     }
     this.fsyncDirectory(this.deletedRoot());
+    this.cooldownMutationVersion++;
+    this.indexedProviderAccountCooldowns.delete(id);
   }
 
   /** Reap old exact-id fences whose session row is already gone. Markers that still guard a
@@ -1885,12 +1894,58 @@ export class SessionStore {
     }
   }
 
+  private normalizeCooldownMap(
+    raw: SessionMeta["automaticProviderAccountCooldowns"],
+  ): Readonly<Record<string, number>> | null {
+    if (!raw) return null;
+    let out: Record<string, number> | null = null;
+    for (const [accountId, until] of Object.entries(raw)) {
+      if (typeof until === "number" && Number.isFinite(until) && until > 0) {
+        (out ??= Object.create(null) as Record<string, number>)[accountId] = until;
+      }
+    }
+    return out;
+  }
+
+  private recordIndexedCooldowns(id: string, meta: SessionMeta | null): void {
+    if (this.providerAccountCooldownsOverflow) return;
+    const cooldowns = meta ? this.normalizeCooldownMap(meta.automaticProviderAccountCooldowns) : null;
+    if (!cooldowns || this.isDeleted(id)) {
+      this.indexedProviderAccountCooldowns.delete(id);
+      return;
+    }
+    if (!this.indexedProviderAccountCooldowns.has(id) && this.indexedProviderAccountCooldowns.size >= this.cacheLimits.meta) {
+      this.providerAccountCooldownsOverflow = true;
+      this.indexedProviderAccountCooldowns.clear();
+      return;
+    }
+    this.indexedProviderAccountCooldowns.set(id, cooldowns);
+  }
+
+  private commitIndexedCooldowns(
+    rebuilt: Map<string, Readonly<Record<string, number>>>,
+    overflow: boolean,
+  ): void {
+    this.indexedProviderAccountCooldowns.clear();
+    if (overflow) {
+      this.providerAccountCooldownsOverflow = true;
+      this.providerAccountCooldownsIndexed = true;
+      return;
+    }
+    for (const [id, cooldowns] of rebuilt) {
+      this.indexedProviderAccountCooldowns.set(id, cooldowns);
+    }
+    this.providerAccountCooldownsOverflow = false;
+    this.providerAccountCooldownsIndexed = true;
+  }
+
   /** The on-disk meta (via the validated clean cache), WITHOUT pending-delta overlay or reset repair. */
   private readDiskMetaRaw(id: string): SessionMeta | null {
     const p = this.metaPath(id);
     const key = this.statKey(p);
     if (key == null) {
       this.deleteMetaCache(id);
+      this.indexedProviderAccountCooldowns.delete(id);
       return null;
     }
     const cached = this.lruGet(this.cache, id);
@@ -1899,9 +1954,11 @@ export class SessionStore {
       const raw = readFileSync(p, "utf8");
       const meta = JSON.parse(raw) as SessionMeta;
       this.setMetaCache(id, meta, key, Buffer.byteLength(raw), true);
+      this.recordIndexedCooldowns(id, meta);
       return meta;
     } catch {
       this.deleteMetaCache(id);
+      this.indexedProviderAccountCooldowns.delete(id);
       return null;
     }
   }
@@ -2095,6 +2152,8 @@ export class SessionStore {
     this.backgroundFlushQueue.delete(meta.sessionId);
     this.backgroundFlushPreferences.delete(meta.sessionId);
     this.setMetaCache(meta.sessionId, meta, this.statKey(p) ?? "", Buffer.byteLength(serialized));
+    this.cooldownMutationVersion++;
+    this.recordIndexedCooldowns(meta.sessionId, meta);
     this.evictOverLimitCaches();
     return meta;
   }
@@ -4864,12 +4923,74 @@ export class SessionStore {
 
   /** Stream every persisted session's metadata without holding the full dataset in one array. */
   forEachSessionMeta(visit: (meta: SessionMeta) => void): void {
+    const startVersion = this.cooldownMutationVersion;
+    const rebuilt = new Map<string, Readonly<Record<string, number>>>();
+    let overflow = false;
+    let completed = false;
     this.withReconcilePass(1, () => {
       for (const id of this.sessionDirectoryIds()) {
         const m = this.readMeta(id);
-        if (m) visit(m);
+        if (!m) continue;
+        if (!overflow) {
+          const cooldowns = this.normalizeCooldownMap(m.automaticProviderAccountCooldowns);
+          if (cooldowns && !this.isDeleted(m.sessionId)) {
+            if (rebuilt.size >= this.cacheLimits.meta) {
+              overflow = true;
+              rebuilt.clear();
+            } else {
+              rebuilt.set(m.sessionId, cooldowns);
+            }
+          }
+        }
+        visit(m);
       }
+      completed = true;
     });
+    if (completed && this.cooldownMutationVersion === startVersion) {
+      this.commitIndexedCooldowns(rebuilt, overflow);
+    }
+  }
+
+  /** Latest active automatic-switch cooldown per requested provider account (#5371).
+   * Uses the sparse bounded cooldown index once seeded by startup reconciliation, registration, or
+   * the first query, re-validating only sessions that currently hold an active cooldown. */
+  providerAccountCooldowns(accountIds: readonly string[], now = Date.now()): Map<string, number> {
+    const latest = new Map<string, number>();
+    if (accountIds.length === 0) return latest;
+    const wanted = new Set(accountIds);
+    const record = (cooldowns: SessionMeta["automaticProviderAccountCooldowns"]) => {
+      if (!cooldowns) return;
+      for (const accountId of wanted) {
+        const until = Object.hasOwn(cooldowns, accountId) ? cooldowns[accountId] : undefined;
+        if (typeof until === "number" && Number.isFinite(until) && until > now) {
+          const prev = latest.get(accountId);
+          if (prev === undefined || until > prev) latest.set(accountId, until);
+        }
+      }
+    };
+    if (!this.providerAccountCooldownsIndexed || this.providerAccountCooldownsOverflow) {
+      this.forEachSessionMeta((meta) => {
+        if (meta.automaticProviderAccountCooldowns && !this.isDeleted(meta.sessionId)) {
+          record(meta.automaticProviderAccountCooldowns);
+        }
+      });
+      return latest;
+    }
+    for (const [sessionId, cooldowns] of [...this.indexedProviderAccountCooldowns]) {
+      let relevant = false;
+      for (const accountId of wanted) {
+        const until = Object.hasOwn(cooldowns, accountId) ? cooldowns[accountId] : undefined;
+        if (typeof until === "number" && Number.isFinite(until) && until > now) {
+          relevant = true;
+          break;
+        }
+      }
+      if (!relevant) continue;
+      const fresh = this.isDeleted(sessionId) ? null : this.readMeta(sessionId);
+      this.recordIndexedCooldowns(sessionId, fresh);
+      record(fresh?.automaticProviderAccountCooldowns);
+    }
+    return latest;
   }
 
   listSessions(): SessionMeta[] {
@@ -4915,14 +5036,34 @@ export class SessionStore {
    * sequence space. This path deliberately performs no history tail or projection scan. */
   registrationSnapshots(): SessionSnapshot[] {
     const metas: SessionMeta[] = [];
+    const startVersion = this.cooldownMutationVersion;
+    const rebuilt = new Map<string, Readonly<Record<string, number>>>();
+    let overflow = false;
+    let completed = false;
     this.withReconcilePass(1, () => {
       for (const id of this.sessionDirectoryIds()) {
         if (this.isDeleted(id)) continue;
         this.recoverHistoryReset(id);
         const meta = this.readMeta(id);
-        if (meta) metas.push(meta);
+        if (!meta) continue;
+        metas.push(meta);
+        if (!overflow) {
+          const cooldowns = this.normalizeCooldownMap(meta.automaticProviderAccountCooldowns);
+          if (cooldowns) {
+            if (rebuilt.size >= this.cacheLimits.meta) {
+              overflow = true;
+              rebuilt.clear();
+            } else {
+              rebuilt.set(meta.sessionId, cooldowns);
+            }
+          }
+        }
       }
+      completed = true;
     });
+    if (completed && this.cooldownMutationVersion === startVersion) {
+      this.commitIndexedCooldowns(rebuilt, overflow);
+    }
     metas.sort((a, b) => a.createdAt - b.createdAt);
     return metas.map((meta) => {
       const snapshot = metaToSnapshot(meta, null);
@@ -4982,6 +5123,8 @@ export class SessionStore {
     if (timer) clearTimeout(timer);
     this.flushTimers.delete(id);
     this.deleteMetaCache(id);
+    this.cooldownMutationVersion++;
+    this.indexedProviderAccountCooldowns.delete(id);
     this.pending.delete(id);
     this.backgroundFlushQueue.delete(id);
     this.backgroundFlushPreferenceOnly.delete(id);

@@ -17787,7 +17787,7 @@ export class SessionManager {
       const created: RecoveredBranchWorktree = pending.recoverBranch
         ? await createRecoveredBranchWorktree(repoPath, sessionId, pending.recoverBranch,
           { ...options, reserveWorktree, materializedWorktree, holderOf: (path) =>
-            this.worktreeHolder(sessionId, meta.context, path, { othersOnly: true }) ?? this.worktreeHolder(sessionId, meta.context, path) })
+            this.worktreeHolder(sessionId, meta.context, path) })
         : await createRequestedWorktree(repoPath, sessionId,
           { baseRef: (await fetchRemoteDefaultBase(repoPath, options)).ref, branch: targetBranch },
           { ...options, reserveWorktree, materializedWorktree });
@@ -17808,8 +17808,7 @@ export class SessionManager {
       // Checked again and claimed with no await in between, so two switches never both take one
       // worktree while each is still verifying it. Another session's hold comes first, wherever this
       // session's own records are listed; this session's own refuses only a worktree reused in place.
-      const holder = this.worktreeHolder(sessionId, meta.context, created.path, { othersOnly: true }) ??
-        (reused ? this.worktreeHolder(sessionId, meta.context, created.path) : undefined);
+      const holder = this.worktreeHolder(sessionId, meta.context, created.path, { othersOnly: !reused });
       if (holder) throw new Error(heldWorktreeRefusal(created.branch, created.path, holder));
       this.reusedWorktreeClaims.set(created.path, sessionId);
       claim.path = created.path;
@@ -18074,14 +18073,19 @@ export class SessionManager {
    * answer is another holder whenever there is one, wherever this session's own records come. */
   private worktreeHolder(sessionId: string, context: AgentContext, path: string, { othersOnly = false } = {}): WorktreeHolder | undefined {
     const same = (candidate: string | null | undefined) => !!candidate && sameWorktreePath(context, candidate, path);
-    const counted = (owner: string) => !othersOnly || owner !== sessionId;
+    let selfHolder: WorktreeHolder | undefined;
     for (const [claimed, owner] of this.reusedWorktreeClaims) {
-      if (same(claimed) && counted(owner)) return { sessionId: owner, ...(owner === sessionId ? { self: true } : {}), live: true };
+      if (!same(claimed)) continue;
+      if (owner !== sessionId) return { sessionId: owner, live: true };
+      if (!othersOnly) selfHolder ??= { sessionId: owner, self: true, live: true };
     }
-    const removal = this.cleanupJournal.list().find((record) => same(record.worktreePath) && counted(record.sessionId));
-    if (removal) return { sessionId: removal.sessionId, removalPending: true };
+    for (const record of this.cleanupJournal.list()) {
+      if (!same(record.worktreePath)) continue;
+      if (record.sessionId !== sessionId) return { sessionId: record.sessionId, removalPending: true };
+      if (!othersOnly) selfHolder ??= { sessionId: record.sessionId, removalPending: true };
+    }
     for (const meta of this.store.listSessions()) {
-      if (!counted(meta.sessionId)) continue;
+      if (othersOnly && meta.sessionId === sessionId) continue;
       const current = [meta.worktreePath, ...this.attributedWorktrees(meta).map((worktree) => worktree.path)];
       const earlier = (meta.locationHistory ?? [])
         .flatMap((left) => [left.worktreePath, ...left.worktrees.map((worktree) => worktree.path)]);
@@ -18089,10 +18093,16 @@ export class SessionManager {
       if (!now && !earlier.some(same)) continue;
       const live = this.active.has(meta.sessionId) ||
         ["queued", "starting", "running", "input_required"].includes(meta.status);
-      return { sessionId: meta.sessionId, ...(meta.sessionId === sessionId ? { self: true } : {}), ...(live ? { live } : {}),
-        ...(now ? {} : { earlierLocation: true }) };
+      const holder: WorktreeHolder = {
+        sessionId: meta.sessionId,
+        ...(meta.sessionId === sessionId ? { self: true } : {}),
+        ...(live ? { live } : {}),
+        ...(now ? {} : { earlierLocation: true }),
+      };
+      if (meta.sessionId !== sessionId) return holder;
+      selfHolder ??= holder;
     }
-    return undefined;
+    return selfHolder;
   }
 
   /** Queue the automatic turn a completed move owes, once, ahead of anything else, in a provider
@@ -27760,8 +27770,9 @@ export class SessionManager {
     // automatically, which nobody chose, so their outcomes stay unnamed.
     targetResolvedBy?: PermissionResolver,
   ): Promise<void> {
+    const targetMeta = targetOnly ? this.store.readMeta(targetSessionId) : null;
     const candidates = targetOnly
-      ? this.store.listSessions().filter((meta) => meta.sessionId === targetSessionId)
+      ? (targetMeta && targetMeta.sessionId === targetSessionId ? [targetMeta] : [])
       : this.store.listSessions().filter((meta) =>
           !meta.providerAuthBlock?.resolution &&
           meta.providerAuthBlock?.credentialScopeId === targetBlock.credentialScopeId &&

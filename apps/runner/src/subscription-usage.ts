@@ -1595,7 +1595,7 @@ export class SubscriptionUsageManager {
     ].join("\0");
   }
 
-  syncSources(): SubscriptionUsageSnapshot[] {
+  private syncAndListSources(): SubscriptionSource[] {
     const sources = this.sources();
     const live = new Set(sources.map((source) => source.sourceId));
     for (const sourceId of this.snapshots.keys()) {
@@ -1661,6 +1661,11 @@ export class SubscriptionUsageManager {
         });
       }
     }
+    return sources;
+  }
+
+  syncSources(): SubscriptionUsageSnapshot[] {
+    this.syncAndListSources();
     return this.inventory();
   }
 
@@ -1676,15 +1681,15 @@ export class SubscriptionUsageManager {
     update: DriverSubscriptionUsageUpdate,
     providerAccountId?: string,
   ): SubscriptionUsageSnapshot | null {
-    this.syncSources();
+    const sources = this.syncAndListSources();
     const provider = driver === "codex-app-server" ? "codex" : driver === "claude-code" ? "claude" : null;
     if (!provider || provider !== update.provider) return null;
     const sourceId = subscriptionUsageSourceId(this.options.runnerId, agentId, provider, context, providerAccountId);
-    const source = this.sources().find((candidate) => candidate.sourceId === sourceId &&
+    const source = sources.find((candidate) => candidate.sourceId === sourceId &&
       (providerAccountId !== undefined || (!candidate.unsupportedDetail && candidate.agent.id === agentId)));
     if (!source) return null;
     if (update.kind === "response_observed") return source.unsupportedDetail
-      ? null : this.observeProviderResponse(sourceId);
+      ? null : this.observeProviderResponse(source);
     // Account events come from live sessions, including sessions started before a choice changed.
     // Keep the canonical source agent for persistence, but return an event from an unsupported
     // source to its session so automatic account switching can still use the rate-limit window.
@@ -1747,12 +1752,11 @@ export class SubscriptionUsageManager {
 
   /** The provider answered for this source. Only the pre-first-response wording is now wrong, so
    * real provider data — including a source already reporting allowances — is never disturbed. */
-  private observeProviderResponse(sourceId: string): SubscriptionUsageSnapshot | null {
+  private observeProviderResponse(source: SubscriptionSource): SubscriptionUsageSnapshot | null {
+    const { sourceId } = source;
     const prior = this.snapshots.get(sourceId);
     if (!this.responded.has(sourceId)) this.responded.add(sourceId);
     if (!prior || prior.state !== "unavailable" || prior.buckets.length > 0) return prior ?? null;
-    const source = this.sources().find((candidate) => candidate.sourceId === sourceId);
-    if (!source) return prior;
     const updated = this.initialSnapshot(source);
     if (updated.state !== "unavailable" || updated.detail === prior.detail) return prior;
     this.snapshots.set(sourceId, updated);
@@ -1813,9 +1817,9 @@ export class SubscriptionUsageManager {
   ): void {
     if (this.shuttingDown) return;
     if (agentId !== ANTIGRAVITY_AGENT_ID || (driver ?? "acp") !== "acp") return;
-    this.syncSources();
+    const sources = this.syncAndListSources();
     const sourceId = subscriptionUsageSourceId(this.options.runnerId, agentId, "antigravity", context);
-    const source = this.sources().find((candidate) => candidate.sourceId === sourceId);
+    const source = sources.find((candidate) => candidate.sourceId === sourceId);
     if (!source || !this.probed(source)) return;
     const now = this.now();
     const backoff = this.autoBackoff.get(sourceId);
@@ -1865,14 +1869,14 @@ export class SubscriptionUsageManager {
       await this.refreshAllNow(options, pendingStaleState, covered);
       if (pendingStaleState) {
         for (let pass = 0; pass < 2 && !this.shuttingDown; pass++) {
-          this.syncSources();
+          const sources = this.syncAndListSources();
           if (this.selectionGeneration !== passSelectionGen) {
             passSelectionGen = this.selectionGeneration;
             covered.clear();
             await this.refreshAllNow(options, undefined, covered);
             continue;
           }
-          const invalidated = this.sources().filter((source) => {
+          const invalidated = sources.filter((source) => {
             if (!this.probed(source)) return false;
             const currentGen = this.sourceGeneration.get(source.sourceId) ?? 0;
             const coveredGen = covered.get(source.sourceId);
@@ -1894,9 +1898,9 @@ export class SubscriptionUsageManager {
     options?: SubscriptionUsageRefreshOptions,
   ): Promise<SubscriptionUsageSnapshot[]> {
     if (this.shuttingDown) throw new Error("subscription usage manager is shutting down");
-    this.syncSources();
+    const allSources = this.syncAndListSources();
     const selectionGeneration = this.selectionGeneration;
-    const sources = this.sources().filter((source) => source.providerAccountId === providerAccountId);
+    const sources = allSources.filter((source) => source.providerAccountId === providerAccountId);
     if (sources.length === 0) throw new Error("provider account is not configured");
     if (!options?.staleOnly) this.startClaudeIdentityRefresh(providerAccountId);
     const deadlineAt = sources.length === 1 && sources[0]?.provider === "codex"
@@ -1911,9 +1915,9 @@ export class SubscriptionUsageManager {
     options?: SubscriptionUsageRefreshOptions,
   ): Promise<SubscriptionUsageSnapshot[]> {
     if (this.shuttingDown) throw new Error("subscription usage manager is shutting down");
-    this.syncSources();
+    const sources = this.syncAndListSources();
     const selectionGeneration = this.selectionGeneration;
-    const source = this.sources().find((candidate) => candidate.sourceId === sourceId);
+    const source = sources.find((candidate) => candidate.sourceId === sourceId);
     if (!source) throw new Error("subscription usage source is not configured");
     if (!options?.staleOnly && source.provider === "claude" && !this.probed(source)) {
       void this.refreshIdentities((candidate) => candidate.sourceId === sourceId);
@@ -1927,9 +1931,9 @@ export class SubscriptionUsageManager {
 
   async refreshAntigravitySources(): Promise<SubscriptionUsageSnapshot[]> {
     if (this.shuttingDown) return this.inventory();
-    this.syncSources();
+    const sources = this.syncAndListSources();
     const selectionGeneration = this.selectionGeneration;
-    for (const source of this.sources().filter((candidate) => candidate.provider === "antigravity")) {
+    for (const source of sources.filter((candidate) => candidate.provider === "antigravity")) {
       await this.refreshSource(source, selectionGeneration);
     }
     return this.inventory();
@@ -2160,13 +2164,13 @@ export class SubscriptionUsageManager {
     skipStaleState?: { probed: Map<string, number>; selectionGeneration: number } | null,
     probedOut?: Map<string, number>,
   ): Promise<SubscriptionUsageSnapshot[]> {
-    this.syncSources();
+    const sources = this.syncAndListSources();
     const selectionGeneration = this.selectionGeneration;
     if (!options?.staleOnly) this.startClaudeIdentityRefresh();
     // Probe distinct provider-HOME lanes concurrently while keeping sources sharing one provider
     // HOME strictly sequential. Duplicate manual requests share refreshPromise and each source
     // still honors its own minimum dedupe interval and active-probe coalescing.
-    await this.refreshSourcesInLanes(this.sources(), selectionGeneration, options, skipStaleState, probedOut);
+    await this.refreshSourcesInLanes(sources, selectionGeneration, options, skipStaleState, probedOut);
     return this.inventory();
   }
 

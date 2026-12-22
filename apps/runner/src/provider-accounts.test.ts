@@ -15,6 +15,7 @@ import {
   providerAccountCooldownUntil,
   providerAccountDefinition,
   providerAccountEnvironment,
+  providerAccountInventories,
   probeProviderAccountsForDiscovery,
   projectProviderAccountDiscoveryReadiness,
   selectProviderAccount,
@@ -500,6 +501,61 @@ test("an account's selection cooldown is the latest one any session recorded, wh
   assert.equal(providerAccountCooldownUntil(sessions, "personal", 1_000), undefined, "one that has passed reports nothing");
   assert.equal(providerAccountCooldownUntil(sessions, "other", 1_000), undefined);
   assert.equal(providerAccountCooldownUntil([], "work", 1_000), undefined);
+  assert.equal(providerAccountCooldownUntil(sessions, "toString", 1_000), undefined);
+  const large = Array.from({ length: 150_000 }, (_, i) => (i === 149_999
+    ? { automaticProviderAccountCooldowns: { work: 9_000 } }
+    : {}));
+  assert.equal(providerAccountCooldownUntil(large, "work", 1_000), 9_000);
+});
+
+test("providerAccountInventories keeps usage off cooldown reads and preserves grant filtering (#5371)", () => {
+  let cooldownReads = 0;
+  let lastAccountIds: readonly string[] = [];
+  let until: number | undefined = 50_000;
+  const accounts = [
+    { id: "work", label: "Work", provider: "codex" as const, authStatus: "authenticated" as const },
+    { id: "personal", label: "Personal", provider: "codex" as const, authStatus: "authenticated" as const },
+    {
+      id: "blocked",
+      label: "Blocked",
+      provider: "claude" as const,
+      authStatus: "authenticated" as const,
+      profile: { id: "prof", access: "not_granted" as const },
+    },
+  ];
+  const inventories = providerAccountInventories(
+    () => accounts,
+    (accountIds, now, preloaded) => {
+      cooldownReads++;
+      lastAccountIds = accountIds;
+      if (preloaded) {
+        const out = new Map<string, number>();
+        for (const id of accountIds) {
+          const value = providerAccountCooldownUntil(preloaded, id, now);
+          if (value !== undefined) out.set(id, value);
+        }
+        return out;
+      }
+      return until !== undefined && until > now ? new Map([["work", until]]) : new Map();
+    },
+  );
+  assert.deepEqual(inventories.forUsage().map((account) => account.id), ["work", "personal"]);
+  assert.equal(cooldownReads, 0);
+
+  const selected = inventories.forSelection(undefined, 10_000);
+  assert.equal(cooldownReads, 1);
+  assert.deepEqual(lastAccountIds, ["work", "personal", "blocked"]);
+  assert.deepEqual(selected.map((account) => account.selectionCooldownUntil), [50_000, undefined, undefined]);
+
+  const preloadedSelected = inventories.forSelection(
+    [{ automaticProviderAccountCooldowns: { personal: 70_000 } }],
+    10_000,
+  );
+  assert.equal(cooldownReads, 2);
+  assert.deepEqual(preloadedSelected.map((account) => account.selectionCooldownUntil), [undefined, 70_000, undefined]);
+
+  until = 5_000;
+  assert.equal(inventories.forSelection(undefined, 10_000)[0]?.selectionCooldownUntil, undefined);
 });
 
 test("discovery tells the probe which account it is checking, so its billing can be recorded (#4353)", async () => {
