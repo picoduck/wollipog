@@ -111,77 +111,6 @@ function isValidCommitOid(value: string): boolean {
   return /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u.test(value);
 }
 
-function findCheckedOutBranchWorktree(porcelainZ: string, branchRef: string): string | null {
-  let currentPath: string | null = null;
-  for (const line of porcelainZ.split("\0")) {
-    if (line === "") {
-      currentPath = null;
-      continue;
-    }
-    if (line.startsWith("worktree ")) {
-      currentPath = line.slice("worktree ".length);
-    } else if (line === `branch ${branchRef}` && currentPath) {
-      return currentPath;
-    }
-  }
-  return null;
-}
-
-function readTrimmedFileIfExists(path: string): string | null {
-  try {
-    return readFileSync(path, "utf8").trim();
-  } catch {
-    return null;
-  }
-}
-
-/**
- * Match Git's `die_if_checked_out` / `find_shared_symref` check across every worktree:
- * - attached `HEAD` (`branch refs/heads/<branch>` in `git worktree list --porcelain -z`),
- * - in-progress merge/interactive rebase (`rebase-merge/head-name`),
- * - in-progress apply rebase (`rebase-apply/head-name`),
- * - in-progress bisect (`BISECT_START`).
- */
-function findReservedBranchWorktree(
-  porcelainZ: string,
-  gitCommonDir: string,
-  branch: string,
-  branchRef: string,
-): string | null {
-  const attached = findCheckedOutBranchWorktree(porcelainZ, branchRef);
-  if (attached) return attached;
-  const checkGitDir = (gitDir: string, fallbackPath: string): string | null => {
-    const rebaseMerge = readTrimmedFileIfExists(join(gitDir, "rebase-merge", "head-name"));
-    if (rebaseMerge === branchRef) return fallbackPath;
-    const rebaseApply = readTrimmedFileIfExists(join(gitDir, "rebase-apply", "head-name"));
-    if (rebaseApply === branchRef) return fallbackPath;
-    const bisectStart = readTrimmedFileIfExists(join(gitDir, "BISECT_START"));
-    if (bisectStart === branch) return fallbackPath;
-    return null;
-  };
-  // Inspect main worktree gitdir first.
-  const firstWorktreeLine = porcelainZ.split("\0").find((line) => line.startsWith("worktree "));
-  const mainWorktreePath = firstWorktreeLine ? firstWorktreeLine.slice("worktree ".length) : dirname(gitCommonDir);
-  const mainMatch = checkGitDir(gitCommonDir, mainWorktreePath);
-  if (mainMatch) return mainMatch;
-  // Inspect every linked worktree admin dir under `<gitCommonDir>/worktrees/*`.
-  const linkedRoot = join(gitCommonDir, "worktrees");
-  let linkedEntries: string[];
-  try {
-    linkedEntries = readdirSync(linkedRoot);
-  } catch {
-    return null;
-  }
-  for (const name of linkedEntries) {
-    const wtGitDir = join(linkedRoot, name);
-    const gitdirTarget = readTrimmedFileIfExists(join(wtGitDir, "gitdir"));
-    const wtPath = gitdirTarget ? dirname(resolve(wtGitDir, gitdirTarget)) : wtGitDir;
-    const match = checkGitDir(wtGitDir, wtPath);
-    if (match) return match;
-  }
-  return null;
-}
-
 function treeContainsSubmodules(lsTreeZ: string): boolean {
   for (const entry of lsTreeZ.split("\0")) {
     if (!entry) continue;
@@ -674,31 +603,17 @@ export class WorktreePool {
     await this.removePoolSlotOnDisk(slot.repoPath, slot.path, slot.metaPath);
   }
 
-  private async findBranchWorktree(
-    repoPath: string,
-    gitCommonDir: string,
-    branch: string,
-    branchRef: string,
-  ): Promise<string | null> {
-    const porcelainZ = await gitNative(repoPath, ["worktree", "list", "--porcelain", "-z"], 15_000);
-    return findReservedBranchWorktree(porcelainZ, gitCommonDir, branch, branchRef);
-  }
-
   /**
    * Verify a popped slot is strictly inside the pool root, non-symlinked, detached, owned by
    * `repoPath`'s Git common dir, and 100% clean (no staged, unstaged, untracked, or ignored files),
-   * and check in parallel that `branchRef` is not currently checked out/rebased/bisected in any
-   * worktree and that `targetCommit` introduces no submodules/gitlinks.
+   * and check in parallel that `targetCommit` introduces no submodules/gitlinks.
    */
   private async verifySlotBeforeClaim(
     slot: PooledWorktreeSlot,
     repoPath: string,
-    branch: string,
-    branchRef: string,
     targetCommit: string,
   ): Promise<
     | { status: "ok"; headOid: string }
-    | { status: "branch_checked_out"; worktreePath: string }
     | { status: "ineligible_target" }
     | { status: "invalid" }
   > {
@@ -726,7 +641,7 @@ export class WorktreePool {
           return { status: "ineligible_target" };
         } catch { /* non-executable sample/file is ignored by Git */ }
       }
-      const [statusOut, revParseOut, hooksPathOut, worktreeListOut, targetTreeOut] = await Promise.all([
+      const [statusOut, revParseOut, hooksPathOut, targetTreeOut] = await Promise.all([
         gitNative(
           slot.path,
           ["--no-optional-locks", "status", "--porcelain=v1", "-z", "--untracked-files=normal", "--ignored=traditional"],
@@ -736,11 +651,8 @@ export class WorktreePool {
           "rev-parse", "--path-format=absolute", "--git-common-dir", "HEAD^{commit}", "--abbrev-ref", "HEAD",
         ], 15_000),
         gitNative(repoPath, ["config", "--get", "core.hooksPath"], 15_000).catch(() => ""),
-        gitNative(repoPath, ["worktree", "list", "--porcelain", "-z"], 15_000),
         gitNative(repoPath, ["ls-tree", "-r", "-z", targetCommit], 15_000),
       ]);
-      const checkedOutAt = findReservedBranchWorktree(worktreeListOut, slot.gitCommonDir, branch, branchRef);
-      if (checkedOutAt) return { status: "branch_checked_out", worktreePath: checkedOutAt };
       if (hooksPathOut.trim().length > 0 || treeContainsSubmodules(targetTreeOut)) {
         return { status: "ineligible_target" };
       }
@@ -761,7 +673,7 @@ export class WorktreePool {
   /**
    * Attempt to claim a verified pre-warmed clean worktree slot for `(repoPath, targetCommit, branch, destPath)`.
    * Returns `null` when no verified clean slot is available (caller falls back to ordinary `git worktree add`).
-   * Throws only on refusal (e.g. branch already checked out/rebased or already exists when `createBranchOnly`)
+   * Throws only on refusal (e.g. branch already checked out/rebased/queued or already exists when `createBranchOnly`)
    * or an irreversible claim failure.
    */
   async claimForBranch(params: ClaimWorktreeSlotParams): Promise<ClaimWorktreeSlotResult | null> {
@@ -789,18 +701,7 @@ export class WorktreePool {
       try {
         if (slot.refreshPromise) await slot.refreshPromise.catch(() => undefined);
 
-        const verification = await this.verifySlotBeforeClaim(
-          slot,
-          params.repoPath,
-          params.branch,
-          branchRef,
-          params.targetCommit,
-        );
-        if (verification.status === "branch_checked_out") {
-          // Match `git worktree add -B`: refuse without moving or attaching a branch checked out/rebased elsewhere.
-          this.trackCleanup(cleanupUnmovedSlot());
-          throw new Error(`'${params.branch}' is already used by worktree at '${verification.worktreePath}'`);
-        }
+        const verification = await this.verifySlotBeforeClaim(slot, params.repoPath, params.targetCommit);
         if (verification.status === "ineligible_target") {
           // Target commit introduces submodules/gitlinks (which `git worktree move` rejects) or
           // custom hooks: fall back cleanly to ordinary `git worktree add`.
@@ -841,13 +742,10 @@ export class WorktreePool {
           await gitNative(params.repoPath, ["update-ref", branchRef, params.targetCommit, zeroOid], 30_000);
           createdExclusiveBranch = true;
         } else {
-          if (!exactCommitHit) {
-            const checkedOutAt = await this.findBranchWorktree(params.repoPath, slot.gitCommonDir, params.branch, branchRef);
-            if (checkedOutAt) {
-              throw new Error(`'${params.branch}' is already used by worktree at '${checkedOutAt}'`);
-            }
-          }
-          await gitNative(params.repoPath, ["update-ref", branchRef, params.targetCommit], 30_000);
+          // Delegate branch creation/reset on the detached slot directly to Git's native
+          // `branch -f --no-track`, which atomically enforces every worktree branch reservation
+          // (checked-out HEADs, merge/apply rebases, `rebase --update-refs` queues, and bisects).
+          await gitNative(slot.path, ["branch", "-f", "--no-track", "--", params.branch, params.targetCommit], 30_000);
         }
 
         // Attach HEAD to `branchRef` while still at `slot.path` (slot's tree is already verified at
