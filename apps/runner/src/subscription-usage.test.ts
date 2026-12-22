@@ -17,7 +17,7 @@ import {
   subscriptionUsageSourceId,
 } from "./subscription-usage.js";
 import type { AgentProcess, SpawnAgentOptions } from "./spawn.js";
-import { agentForProviderAccount } from "./provider-accounts.js";
+import { agentForProviderAccount, providerAccountInventories } from "./provider-accounts.js";
 import { usageWindowRejection } from "./automatic-provider-account-switch.js";
 
 const base = { sourceId: "a".repeat(32), runnerId: "runner-1", agentId: "agent-1" };
@@ -2304,4 +2304,75 @@ test("a queued unsupported source cannot republish after rediscovery selects an 
   finishNative();
   await refresh;
   assert.deepEqual(manager.inventory().map((source) => source.agentId), ["native", "wsl-local"]);
+});
+
+test("live usage notifications and refreshes never scan stored sessions and read accounts once per observe (#5371)", async () => {
+  let sessionScans = 0;
+  let accountReads = 0;
+  let until = Date.now() + 60_000;
+  const accounts = ["work", "personal", "blocked"].map((id) => ({
+    id,
+    label: id,
+    provider: "codex" as const,
+    authStatus: "authenticated" as const,
+    ...(id === "blocked" ? { profile: { id: "profile", access: "not_granted" as const } } : {}),
+  }));
+  const inventories = providerAccountInventories(
+    () => {
+      accountReads++;
+      return accounts;
+    },
+    (accountIds, now) => {
+      sessionScans++;
+      return accountIds.includes("work") && until > now ? new Map([["work", until]]) : new Map();
+    },
+  );
+  const manager = new SubscriptionUsageManager({
+    runnerId: "runner-1",
+    agents: () => [
+      agent({ id: "codex", name: "Codex", driver: "codex-app-server" }),
+      agent({ id: "claude", name: "Claude", driver: "claude-code" }),
+    ],
+    providerAccounts: inventories.forUsage,
+    resolveEnv: () => ({}),
+    authorizeProbe: () => ({ cwd: "/safe/probe" }),
+    publish: () => {},
+    probeCodex: async () => ({
+      state: "available",
+      buckets: [{ id: "five_hour", label: "5-hour", usedPercent: 10 }],
+    }),
+  });
+
+  // Single observe() reads providerAccounts exactly once (no duplicate syncSources + sources pass).
+  accountReads = 0;
+  const observed = manager.observe("codex", "codex-app-server", { kind: "native" }, {
+    provider: "codex",
+    kind: "sparse",
+    payload: { rateLimits: { primary: { usedPercent: 25, windowDurationMins: 300 } } },
+  }, "work");
+  assert.equal(observed?.providerAccountId, "work");
+  assert.equal(accountReads, 1, "observe() must share one sources() projection per notification");
+  assert.equal(sessionScans, 0, "observe() must never trigger session-store cooldown reads");
+
+  // response_observed also shares the single sources() projection without rescanning.
+  accountReads = 0;
+  manager.observe("claude", "claude-code", { kind: "native" }, {
+    provider: "claude",
+    kind: "response_observed",
+  });
+  assert.equal(accountReads, 1, "response_observed must share one sources() projection");
+  assert.equal(sessionScans, 0);
+
+  // Full refreshAll() and targeted refreshAccount() never touch session-store cooldown reads.
+  await manager.refreshAll();
+  await manager.refreshAccount("work");
+  assert.equal(sessionScans, 0, "refreshAll/refreshAccount must never trigger session-store cooldown reads");
+
+  // Selection inventory reads fresh cooldowns without regressing grant projection.
+  assert.deepEqual(inventories.forUsage().map((account) => account.id), ["work", "personal"]);
+  assert.deepEqual(inventories.forSelection().map((account) => account.selectionCooldownUntil), [until, undefined, undefined]);
+  assert.equal(sessionScans, 1);
+  until = 1;
+  assert.equal(inventories.forSelection()[0]?.selectionCooldownUntil, undefined);
+  assert.equal(sessionScans, 2);
 });

@@ -343,7 +343,14 @@ export function providerAccountCooldownUntil(
   accountId: string,
   now: number,
 ): number | undefined {
-  const latest = Math.max(0, ...sessions.map((meta) => meta.automaticProviderAccountCooldowns?.[accountId] ?? 0));
+  let latest = 0;
+  for (const meta of sessions) {
+    const cooldowns = meta.automaticProviderAccountCooldowns;
+    const until = cooldowns && Object.hasOwn(cooldowns, accountId) ? cooldowns[accountId] : undefined;
+    if (typeof until === "number" && Number.isFinite(until) && until > latest) {
+      latest = until;
+    }
+  }
   return latest > now ? latest : undefined;
 }
 
@@ -354,4 +361,33 @@ export function agentWithDefaultProviderAccount(
   return configured?.defaultProviderAccountId
     ? { ...agent, defaultProviderAccountId: configured.defaultProviderAccountId }
     : agent;
+}
+
+/** Read current grants and authentication on every call. Usage notifications and refreshes can
+ * arrive in bursts and never select an account, so only selection and control-plane publication
+ * attach stored cooldowns (#5371). */
+export function providerAccountInventories(
+  project: () => ProviderAccountDefinition[],
+  readCooldowns: (
+    accountIds: readonly string[],
+    now: number,
+    preloadedSessions?: ReadonlyArray<Pick<SessionMeta, "automaticProviderAccountCooldowns">>,
+  ) => ReadonlyMap<string, number>,
+) {
+  return {
+    forSelection(
+      preloadedSessions?: ReadonlyArray<Pick<SessionMeta, "automaticProviderAccountCooldowns">>,
+      now = Date.now(),
+    ): ProviderAccountDefinition[] {
+      const accounts = project();
+      if (!accounts.length) return accounts;
+      const cooldowns = readCooldowns(accounts.map((account) => account.id), now, preloadedSessions);
+      return accounts.map((account) => {
+        const until = cooldowns.get(account.id);
+        return until === undefined ? account : { ...account, selectionCooldownUntil: until };
+      });
+    },
+    forUsage: (): ProviderAccountDefinition[] =>
+      project().filter((account) => account.profile?.access !== "not_granted"),
+  };
 }
