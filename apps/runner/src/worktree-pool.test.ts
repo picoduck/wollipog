@@ -196,6 +196,202 @@ test("WorktreePool rejects dirty, tampered, symlinked, or branch-hijacked slots 
     assert.equal(existsSync(join(wt4.path, "precious.txt")), false);
     await pool.waitForIdle();
     assert.equal(readFileSync(join(outsideTarget, "precious.txt"), "utf8"), "do not touch\n", "outside symlink target must stay untouched");
+
+    // 5. Ignored file planted inside a ready slot -> rejected & discarded, never reaches session.
+    writeFileSync(join(repo, ".gitignore"), "*.local.secret\n");
+    await git(repo, "add", ".gitignore");
+    await git(repo, "commit", "-qm", "add gitignore");
+    const ignoreCommit = (await git(repo, "rev-parse", "HEAD")).trim();
+    await pool.warmNow(repo, ignoreCommit);
+    const ignoredSlotPath = readySlotPath();
+    writeFileSync(join(ignoredSlotPath, "leaked.local.secret"), "pool-only-secret\n");
+    const wt5 = await createWorktree(repo, "s_tamper_ignored", { dataDir, pool, poolAutoWarm: false });
+    assert.equal(existsSync(join(wt5.path, "leaked.local.secret")), false, "ignored file from pool must never enter session");
+    await pool.waitForIdle();
+    assert.equal(existsSync(ignoredSlotPath), false, "ignored-file-tainted slot must be discarded");
+  } finally {
+    await pool.shutdown();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("WorktreePool refuses branches checked out elsewhere on exact and cold paths without moving them", { skip: !HAVE_GIT }, async () => {
+  const root = mkdtempSync(join(tmpdir(), "wollipog-wtpool-checkedout-"));
+  const dataDir = join(root, "data");
+  const pool = new WorktreePool({ dataDir, warmDebounceMs: 0 });
+  try {
+    const { repo, initialCommit } = await initRepoWithOrigin(root);
+    // Advance repo to v2 while checking out agent/s_in_use at v1 (strict ancestor) in another worktree.
+    writeFileSync(join(repo, "tracked.txt"), "v2\n");
+    await git(repo, "add", "tracked.txt");
+    await git(repo, "commit", "-qm", "v2");
+    const v2Commit = (await git(repo, "rev-parse", "HEAD")).trim();
+
+    const otherWt = join(root, "operator-wt");
+    await git(repo, "worktree", "add", "-q", "-b", "agent/s_in_use", otherWt, initialCommit);
+
+    // 1. With an exact-commit ready slot: MUST refuse and leave operator-wt & branch tip untouched.
+    await pool.warmNow(repo, v2Commit);
+    assert.equal(pool.readyCount(repo), 1);
+    await assert.rejects(
+      createWorktree(repo, "s_in_use", { dataDir, pool, poolAutoWarm: false }),
+      /already used by worktree/,
+    );
+    assert.equal((await git(repo, "rev-parse", "refs/heads/agent/s_in_use")).trim(), initialCommit);
+    assert.equal((await git(otherWt, "rev-parse", "HEAD")).trim(), initialCommit);
+    assert.equal((await git(otherWt, "symbolic-ref", "--short", "HEAD")).trim(), "agent/s_in_use");
+
+    // 2. Without any pool slot (cold path): MUST also refuse and leave operator-wt untouched.
+    assert.equal(pool.readyCount(repo), 0);
+    await assert.rejects(
+      createWorktree(repo, "s_in_use", { dataDir, pool, poolAutoWarm: false }),
+      /already used by worktree/,
+    );
+    assert.equal((await git(repo, "rev-parse", "refs/heads/agent/s_in_use")).trim(), initialCommit);
+    assert.equal((await git(otherWt, "rev-parse", "HEAD")).trim(), initialCommit);
+  } finally {
+    await pool.shutdown();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("WorktreePool attaches fresh commit and branch before git worktree move so crash after move never yields detached stale checkout", { skip: !HAVE_GIT }, async () => {
+  const root = mkdtempSync(join(tmpdir(), "wollipog-wtpool-crash-after-move-"));
+  const dataDir = join(root, "data");
+  const pool = new WorktreePool({ dataDir, warmDebounceMs: 0 });
+  try {
+    const { seed, repo, initialCommit } = await initRepoWithOrigin(root);
+    // Warm stale slot at v1.
+    await pool.warmNow(repo, initialCommit);
+    assert.equal(pool.readyCount(repo), 1);
+
+    // Advance origin/main to v2.
+    writeFileSync(join(seed, "tracked.txt"), "v2-fresh\n");
+    await git(seed, "add", "tracked.txt");
+    await git(seed, "commit", "-qm", "v2");
+    await git(seed, "push", "-q", "origin", "main");
+    const v2Commit = (await git(seed, "rev-parse", "HEAD")).trim();
+
+    // Simulate a crash immediately after `git worktree move` on an automatic stale-slot claim.
+    const destPath = join(dataDir, "worktrees", "crash-dest");
+    await git(repo, "fetch", "-q", "origin", "main");
+    await assert.rejects(
+      pool.claimForBranch({
+        repoPath: repo,
+        targetCommit: v2Commit,
+        branch: "agent/s_crash_after_move",
+        destPath,
+        createBranchOnly: false,
+        autoReplenish: false,
+        onAfterMove: () => {
+          throw new Error("simulated crash immediately after git worktree move");
+        },
+      }),
+      /simulated crash immediately after git worktree move/,
+    );
+
+    // Even immediately after the move, destPath MUST already be attached to the branch at v2Commit.
+    assert.equal((await git(destPath, "symbolic-ref", "--short", "HEAD")).trim(), "agent/s_crash_after_move");
+    assert.equal((await git(destPath, "rev-parse", "HEAD")).trim(), v2Commit);
+    assert.equal(readFileSync(join(destPath, "tracked.txt"), "utf8"), "v2-fresh\n");
+
+    // Verify full createWorktree retry after simulated crash right after move on the real deterministic path.
+    await pool.warmNow(repo, initialCommit);
+    const origClaim = pool.claimForBranch.bind(pool);
+    let crashedOnce = false;
+    pool.claimForBranch = (params) => origClaim({
+      ...params,
+      onAfterMove: () => {
+        params.onAfterMove?.();
+        if (!crashedOnce) {
+          crashedOnce = true;
+          throw new Error("simulated crash after move");
+        }
+      },
+    });
+    await assert.rejects(
+      createWorktree(repo, "s_retry_after_move", { dataDir, pool, poolAutoWarm: false }),
+      /simulated crash after move/,
+    );
+    pool.claimForBranch = origClaim;
+    const retried = await createWorktree(repo, "s_retry_after_move", { dataDir, pool, poolAutoWarm: false });
+    assert.equal(retried.branch, "agent/s_retry_after_move");
+    assert.equal((await git(retried.path, "symbolic-ref", "--short", "HEAD")).trim(), "agent/s_retry_after_move");
+    assert.equal((await git(retried.path, "rev-parse", "HEAD")).trim(), v2Commit);
+    assert.equal(readFileSync(join(retried.path, "tracked.txt"), "utf8"), "v2-fresh\n");
+  } finally {
+    await pool.shutdown();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("WorktreePool enforces maxTotalSlots across concurrent warmups of distinct repositories", { skip: !HAVE_GIT }, async () => {
+  const root = mkdtempSync(join(tmpdir(), "wollipog-wtpool-globalcap-"));
+  const dataDir = join(root, "data");
+  const pool = new WorktreePool({ dataDir, maxTotalSlots: 1, warmDebounceMs: 0 });
+  try {
+    const repoA = join(root, "repo-a");
+    const repoB = join(root, "repo-b");
+    for (const r of [repoA, repoB]) {
+      await execFile("git", ["init", "-q", "--initial-branch=main", r]);
+      await git(r, "config", "user.email", "test@example.invalid");
+      await git(r, "config", "user.name", "Wollipog Test");
+      writeFileSync(join(r, "file.txt"), r + "\n");
+      await git(r, "add", "file.txt");
+      await git(r, "commit", "-qm", "init");
+    }
+    const commitA = (await git(repoA, "rev-parse", "HEAD")).trim();
+    const commitB = (await git(repoB, "rev-parse", "HEAD")).trim();
+
+    await Promise.all([pool.warmNow(repoA, commitA), pool.warmNow(repoB, commitB)]);
+    assert.equal(pool.readyCount(), 1, "concurrent warmups must never exceed maxTotalSlots");
+    assert.equal(pool.readyCount(repoA) + pool.readyCount(repoB), 1);
+  } finally {
+    await pool.shutdown();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("WorktreePool supports SHA-256 Git repositories for createRequestedWorktree branch reservation", { skip: !HAVE_GIT }, async () => {
+  const root = mkdtempSync(join(tmpdir(), "wollipog-wtpool-sha256-"));
+  const dataDir = join(root, "data");
+  const pool = new WorktreePool({ dataDir, warmDebounceMs: 0 });
+  try {
+    const repo = join(root, "repo256");
+    await execFile("git", ["init", "-q", "--object-format=sha256", "--initial-branch=main", repo]);
+    await git(repo, "config", "user.email", "test@example.invalid");
+    await git(repo, "config", "user.name", "Wollipog Test");
+    writeFileSync(join(repo, "a.txt"), "sha256\n");
+    await git(repo, "add", "a.txt");
+    await git(repo, "commit", "-qm", "init sha256");
+    const commit256 = (await git(repo, "rev-parse", "HEAD")).trim();
+    assert.equal(commit256.length, 64, "expected 64-character SHA-256 commit OID");
+
+    await pool.warmNow(repo, commit256);
+    assert.equal(pool.readyCount(repo), 1);
+
+    const wt = await createRequestedWorktree(repo, "s_sha256", { baseRef: "HEAD", branch: "feat/sha256-branch" }, {
+      dataDir,
+      pool,
+      poolAutoWarm: false,
+    });
+    assert.equal(wt.baseCommit, commit256);
+    assert.equal(pool.readyCount(repo), 0, "SHA-256 requested worktree must consume the pooled slot");
+    assert.equal((await git(wt.path, "rev-parse", "HEAD")).trim(), commit256);
+    assert.equal((await git(wt.path, "symbolic-ref", "--short", "HEAD")).trim(), "feat/sha256-branch");
+
+    // Existing branch must still be refused fail-closed on a warm SHA-256 repo.
+    await pool.warmNow(repo, commit256);
+    await assert.rejects(
+      pool.claimForBranch({
+        repoPath: repo,
+        targetCommit: commit256,
+        branch: "feat/sha256-branch",
+        destPath: join(dataDir, "worktrees", "dup-sha256"),
+        createBranchOnly: true,
+        autoReplenish: false,
+      }),
+    );
   } finally {
     await pool.shutdown();
     rmSync(root, { recursive: true, force: true });

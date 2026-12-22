@@ -3084,7 +3084,10 @@ export class SessionStore {
       patch = { ...patch, unlistedBackgroundTaskStarts: next.unlistedBackgroundTaskStarts };
     }
     const keys = Object.keys(patch);
-    const hasPendingDeltas = this.pending.has(id) || this.backgroundFlushQueue.has(id);
+    const hasPendingDeltas =
+      this.pending.has(id) ||
+      this.backgroundFlushQueue.has(id) ||
+      this.backgroundFlushes.has(id);
     const unchanged = keys.length > 0 && !hasPendingDeltas && keys.every((key) => {
       const k = key as keyof SessionMeta;
       return isDeepStrictEqual(cur[k], next[k]);

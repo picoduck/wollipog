@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawnSync } from "@wollipog/test-support/bounded-child-process";
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -16,7 +16,9 @@ import {
 import { CodexAppServerDriver, buildCodexTurnParams } from "./drivers/codex-app-server.js";
 import {
   claudeHookRunnerConfigDir,
+  managedWorktreeGuardMemoryProtections,
   provisionCodexGuard,
+  refreshClaudeGuardProtections,
   resetClaudeGuardState,
   type ClaudeHookHost,
 } from "./hook-settings.js";
@@ -58,11 +60,13 @@ function createFakeCodexSpawn(behavior: {
   expectedHash: string;
   foreignHookEnabled?: (args: readonly string[]) => boolean;
   discoveryError?: (args: readonly string[]) => boolean;
+  beforeHooksListReply?: (spawnIndex: number, args: readonly string[]) => Promise<void> | void;
   onSpawn?: (args: readonly string[]) => void;
   onThreadStart?: (args: readonly string[]) => void;
 }) {
   const spawns: Array<{ args: string[]; killed: boolean; sawHooksList: boolean; sawThreadStart: boolean }> = [];
   const spawn = ((opts: { args: string[] }) => {
+    const spawnIndex = spawns.length;
     const record = { args: [...opts.args], killed: false, sawHooksList: false, sawThreadStart: false };
     spawns.push(record);
     behavior.onSpawn?.(record.args);
@@ -100,36 +104,44 @@ function createFakeCodexSpawn(behavior: {
           stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { userAgent: "codex-cli/0.179.0 (Linux)" } })}\n`);
         } else if (msg.method === "hooks/list") {
           record.sawHooksList = true;
-          if (behavior.discoveryError?.(record.args)) {
-            stdout.write(`${JSON.stringify({
-              jsonrpc: "2.0",
-              id: msg.id,
-              result: { data: [{ errors: [{ path: "/repo/.codex/hooks.json", message: "parse error" }], hooks: [] }] },
-            })}\n`);
+          const replyHooksList = () => {
+            if (behavior.discoveryError?.(record.args)) {
+              stdout.write(`${JSON.stringify({
+                jsonrpc: "2.0",
+                id: msg.id,
+                result: { data: [{ errors: [{ path: "/repo/.codex/hooks.json", message: "parse error" }], hooks: [] }] },
+              })}\n`);
+            } else {
+              const cmd = extractGuardCommand(record.args);
+              const hooksDisabled = record.args.includes("--disable") && record.args[record.args.indexOf("--disable") + 1] === "hooks";
+              const hooks: CodexHookEntry[] = [];
+              if (cmd && !hooksDisabled) {
+                hooks.push({
+                  key: RUNNER_KEY,
+                  enabled: true,
+                  trustStatus: hasTrustedHash(record.args, behavior.expectedHash) ? "trusted" : "untrusted",
+                  source: "sessionFlags",
+                  currentHash: behavior.expectedHash,
+                  command: cmd,
+                });
+              }
+              if (!hooksDisabled && behavior.foreignHookEnabled?.(record.args)) {
+                hooks.push({
+                  key: FOREIGN_KEY,
+                  enabled: !hasDisabledKey(record.args, FOREIGN_KEY),
+                  trustStatus: "trusted",
+                  source: "project",
+                  command: "/bin/foreign-hook",
+                });
+              }
+              stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { data: [{ hooks, errors: [] }] } })}\n`);
+            }
+          };
+          const wait = behavior.beforeHooksListReply?.(spawnIndex, record.args);
+          if (wait && typeof (wait as Promise<void>).then === "function") {
+            void (wait as Promise<void>).then(replyHooksList);
           } else {
-            const cmd = extractGuardCommand(record.args);
-            const hooksDisabled = record.args.includes("--disable") && record.args[record.args.indexOf("--disable") + 1] === "hooks";
-            const hooks: CodexHookEntry[] = [];
-            if (cmd && !hooksDisabled) {
-              hooks.push({
-                key: RUNNER_KEY,
-                enabled: true,
-                trustStatus: hasTrustedHash(record.args, behavior.expectedHash) ? "trusted" : "untrusted",
-                source: "sessionFlags",
-                currentHash: behavior.expectedHash,
-                command: cmd,
-              });
-            }
-            if (!hooksDisabled && behavior.foreignHookEnabled?.(record.args)) {
-              hooks.push({
-                key: FOREIGN_KEY,
-                enabled: !hasDisabledKey(record.args, FOREIGN_KEY),
-                trustStatus: "trusted",
-                source: "project",
-                command: "/bin/foreign-hook",
-              });
-            }
-            stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { data: [{ hooks, errors: [] }] } })}\n`);
+            replyHooksList();
           }
         } else if (msg.method === "thread/start") {
           record.sawThreadStart = true;
@@ -476,6 +488,128 @@ test("inline verification detects stale prewarmed hash or injected foreign Orche
     assert.equal(turnParams.approvalsReviewer, "user", "unguarded fallback must keep escalations routed to user");
     errDriver.dispose();
     pool.shutdown();
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("guard reprovisionLive retry preserves worktree protections published while first inline inventory is paused", {
+  skip: process.platform !== "linux" ? "abstract guard sockets are Linux-only" : false,
+}, async () => {
+  const root = mkdtempSync(join(tmpdir(), "wollipog-codex-retry-protections-"));
+  try {
+    resetClaudeGuardState();
+    const configDir = claudeHookRunnerConfigDir(root, "runner-retry-protections");
+    mkdirSync(configDir, { recursive: true });
+    const fakeBin = join(root, "codex");
+    writeFileSync(fakeBin, "#!/bin/sh\nexit 0\n");
+    chmodSync(fakeBin, 0o755);
+
+    const staleHash = "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+    const freshHash = "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
+    const host = hookHost(configDir);
+
+    for (const withResolver of [false, true]) {
+      resetClaudeGuardState();
+      const sessionId = withResolver ? "s_retry_with_resolver" : "s_retry_mem_only";
+      const pool = new CodexGuardSlotPool({
+        warmDebounceMs: 0,
+        readHookInventory: async (probe) => [{
+          key: RUNNER_KEY,
+          enabled: true,
+          trustStatus: "untrusted",
+          source: "sessionFlags",
+          currentHash: staleHash,
+          command: extractGuardCommand(probe.args)!,
+        }],
+      });
+      await pool.warmNow(fakeBin, host);
+      const slot = pool.claim(fakeBin, host)!;
+      assert.ok(slot);
+
+      const initialProtections = [{ worktreePath: "/wt-initial", repoPath: "/repo" }];
+      const updatedProtections = [
+        { worktreePath: "/wt-initial", repoPath: "/repo" },
+        { worktreePath: "/wt-published-during-inline", repoPath: "/repo" },
+      ];
+      let currentLiveProtections = initialProtections;
+
+      const prov = await provisionCodexGuard(
+        { sessionId, command: fakeBin, args: [], env: {}, context: { kind: "native" } },
+        {
+          protections: initialProtections,
+          ...(withResolver ? { resolveProtections: () => currentLiveProtections } : {}),
+          cwd: "/repo",
+          guardSocket: slot.socketAddress,
+          deferTrustVerificationToDriver: true,
+          prewarmedSlot: slot,
+          verifyGuardLaunch: () => ({ ok: true }),
+          readHookInventory: async (probe) => [{
+            key: RUNNER_KEY,
+            enabled: true,
+            trustStatus: "untrusted",
+            source: "sessionFlags",
+            currentHash: freshHash,
+            command: extractGuardCommand(probe.args)!,
+          }],
+        },
+        () => {},
+        host,
+      );
+
+      let firstHooksListReached!: () => void;
+      const firstHooksListArrived = new Promise<void>((resolve) => { firstHooksListReached = resolve; });
+      let releaseFirstHooksList!: () => void;
+      const firstHooksListGate = new Promise<void>((resolve) => { releaseFirstHooksList = resolve; });
+
+      const { spawn, spawns } = createFakeCodexSpawn({
+        expectedHash: freshHash,
+        beforeHooksListReply: async (spawnIndex) => {
+          if (spawnIndex === 0) {
+            firstHooksListReached();
+            await firstHooksListGate;
+          }
+        },
+      });
+      const driver = new CodexAppServerDriver(
+        {
+          command: fakeBin,
+          args: prov.args,
+          cwd: "/repo",
+          env: {},
+          context: { kind: "native" },
+          config: { permissionMode: "auto-review" },
+          managedWorktreeProtections: () => currentLiveProtections,
+          codexGuardVerification: prov.guardVerification,
+        },
+        { onEvent: () => {}, onStderr: () => {}, onExit: () => {} },
+        undefined,
+        { spawn, kill: (c) => { c.kill(); }, sandboxProbeCommand: () => null },
+      );
+
+      const initPromise = driver.initialize();
+      await firstHooksListArrived;
+
+      // Publish a newly managed worktree via the normal guard refresh callback while the first
+      // inline hooks/list inventory is still paused.
+      currentLiveProtections = updatedProtections;
+      const refreshed = refreshClaudeGuardProtections(sessionId, updatedProtections, configDir);
+      assert.equal(refreshed.state, "refreshed");
+
+      // Release the paused first hooks/list, which fails due to staleHash and triggers reprovisionLive.
+      releaseFirstHooksList();
+      await initPromise;
+
+      assert.equal(spawns.length, 2, "stale hash must trigger live reprovisioning");
+      assert.equal((driver as unknown as { managedWorktreeGuardActive: boolean }).managedWorktreeGuardActive, true);
+      assert.deepEqual(
+        managedWorktreeGuardMemoryProtections(sessionId),
+        updatedProtections,
+        `socket protection list must retain newly published worktree after retry (withResolver=${withResolver})`,
+      );
+      driver.dispose();
+      pool.shutdown();
+    }
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

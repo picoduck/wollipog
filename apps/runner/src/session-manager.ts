@@ -3263,19 +3263,47 @@ export class SessionManager {
     return settled.replaced ? settled.block : undefined;
   }
 
-  private ensureWorktreeProcessMarker(meta: SessionMeta, worktree: SessionWorktreeView): string | undefined {
-    if (worktree.source === "attached") return undefined;
+  private ensureWorktreeProcessMarker(
+    meta: SessionMeta,
+    worktree: SessionWorktreeView,
+    persistWorktreeView = false,
+  ): string | undefined {
+    if (worktree.source === "attached") {
+      if (persistWorktreeView) this.persistWorktreeView(meta.sessionId, worktree);
+      return undefined;
+    }
     const detached = this.detachedWorktreeSetups.get(worktree);
     if (detached) return detached.processMarker ??= randomUUID();
     // Setup and shell-open callers may have crossed awaits with an older SessionMeta object. Merge
     // against the latest durable map so one worktree can never erase another worktree's marker.
     const latest = this.store.readMeta(meta.sessionId) ?? meta;
     const existing = latest.worktreeProcessMarkers?.[worktree.id];
-    if (existing) return existing;
-    const marker = randomUUID();
-    const worktreeProcessMarkers = { ...(latest.worktreeProcessMarkers ?? {}), [worktree.id]: marker };
-    meta.worktreeProcessMarkers = worktreeProcessMarkers;
-    this.store.patchMeta(meta.sessionId, { worktreeProcessMarkers });
+    const marker = existing ?? randomUUID();
+    const worktreeProcessMarkers = existing
+      ? undefined
+      : { ...(latest.worktreeProcessMarkers ?? {}), [worktree.id]: marker };
+    if (worktreeProcessMarkers) meta.worktreeProcessMarkers = worktreeProcessMarkers;
+    if (persistWorktreeView) {
+      // Coalesce worktree process-marker creation and worktree view persistence into a single
+      // atomic meta write so startup avoids back-to-back fsync pairs on disk.
+      const stored = this.store.readMeta(meta.sessionId);
+      if (stored) {
+        const worktrees = this.attributedWorktrees(stored)
+          .filter((item) => !sameWorktreePath(stored.context, item.path, worktree.path));
+        worktrees.push(structuredClone(worktree));
+        const updated = this.store.patchMeta(meta.sessionId, {
+          worktrees,
+          ...(worktreeProcessMarkers ? { worktreeProcessMarkers } : {}),
+        });
+        if (updated) this.send({ type: "session_runtime_updated", snapshot: this.snapshot(updated) });
+      } else if (worktreeProcessMarkers) {
+        this.store.patchMeta(meta.sessionId, { worktreeProcessMarkers });
+      }
+      return marker;
+    }
+    if (worktreeProcessMarkers) {
+      this.store.patchMeta(meta.sessionId, { worktreeProcessMarkers });
+    }
     return marker;
   }
 
@@ -3822,33 +3850,7 @@ export class SessionManager {
     }
     const priorPortBlock = worktree.portBlock;
     const replacedPortBlock = this.settleWorktreePortBlock(meta, worktree);
-    let processMarker: string | undefined;
-    if (!priorPortBlock || replacedPortBlock) {
-      // Coalesce worktree process-marker creation and worktree view persistence into a single
-      // atomic meta write so startup avoids back-to-back fsync pairs on disk.
-      const detached = this.detachedWorktreeSetups.get(worktree);
-      if (detached) {
-        processMarker = detached.processMarker ??= randomUUID();
-      } else {
-        const latest = this.store.readMeta(meta.sessionId) ?? meta;
-        const existingMarker = latest.worktreeProcessMarkers?.[worktree.id];
-        processMarker = existingMarker ?? randomUUID();
-        const worktreeProcessMarkers = existingMarker
-          ? undefined
-          : { ...(latest.worktreeProcessMarkers ?? {}), [worktree.id]: processMarker };
-        if (worktreeProcessMarkers) meta.worktreeProcessMarkers = worktreeProcessMarkers;
-        const worktrees = this.attributedWorktrees(latest)
-          .filter((item) => !sameWorktreePath(latest.context, item.path, worktree.path));
-        worktrees.push(structuredClone(worktree));
-        const updated = this.store.patchMeta(meta.sessionId, {
-          worktrees,
-          ...(worktreeProcessMarkers ? { worktreeProcessMarkers } : {}),
-        });
-        if (updated) this.send({ type: "session_runtime_updated", snapshot: this.snapshot(updated) });
-      }
-    } else {
-      processMarker = this.ensureWorktreeProcessMarker(meta, worktree);
-    }
+    const processMarker = this.ensureWorktreeProcessMarker(meta, worktree, !priorPortBlock || Boolean(replacedPortBlock));
     if (replacedPortBlock && priorPortBlock) {
       this.emitEvent(meta.sessionId, { kind: "error", message: `The worktree at ${worktree.path} had port block ` +
         `${priorPortBlock.start}-${priorPortBlock.end}, which is no longer its own, so its port block changed to ` +
@@ -21913,6 +21915,9 @@ export class SessionManager {
    * own processes, hooks, directory, branch, and port without entering the session-wide orphan
    * lane, both synchronously and when replaying a crash-journaled creation rollback. */
   private async reapCreationRollback(record: WorktreeCleanupRecord, meta?: SessionMeta): Promise<void> {
+    if (record.context.kind === "native") {
+      await this.worktreePool.reconcileOrphans();
+    }
     // A record that has left the journal has been settled, by the move committing or by another
     // attempt finishing it. It speaks for nothing now.
     if (!this.cleanupJournal.list().includes(record)) return;

@@ -985,6 +985,11 @@ export async function createRequestedWorktree(
   options: RequestedWorktreeOptions = {},
 ): Promise<SessionWorktreeHandle> {
   const context = options.context ?? nativeContext;
+  if (context.kind === "native" && options.pool) {
+    // Reconcile any orphaned pool slots (e.g. a crash right before `git worktree move`) before
+    // inspecting `worktree list` so an abandoned pool slot never blocks a branch checkout.
+    await options.pool.reconcileOrphans();
+  }
   options.onProgress?.("validating");
   const baseRef = safeGitArgument(request.baseRef, "worktree base ref");
   const rawBranch = safeGitArgument(request.branch, "worktree branch");
@@ -1932,6 +1937,11 @@ export function sessionWorktreeBranch(
 
 export async function createWorktree(repoPath: string, sessionId: string, options: WorktreeOptions = {}): Promise<WorktreeHandle> {
   const context = options.context ?? nativeContext;
+  if (context.kind === "native" && options.pool) {
+    // Reconcile any orphaned pool slots (e.g. a crash right before `git worktree move`) before
+    // inspecting `worktree list` so an abandoned pool slot never blocks a branch checkout.
+    await options.pool.reconcileOrphans();
+  }
   const branch = context.kind === "wsl" && options.ownerHash
     ? `agent/${options.ownerHash.slice(0, 16)}/${sessionId}`
     : `agent/${sessionId}`;

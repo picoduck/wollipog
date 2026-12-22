@@ -1552,6 +1552,12 @@ export async function provisionCodexGuard(
      * or context flags; inline `hooks/list` proves trust and foreign-hook isolation before `thread/start`.
      */
     prewarmedSlot?: CodexPrewarmedGuardSlot;
+    /**
+     * Optional resolver returning the latest live protection list for `spec.sessionId`. Used when
+     * `reprovisionLive` retries after a failed inline inventory so newly created worktrees
+     * published while waiting on the first inventory are never overwritten by a stale snapshot.
+     */
+    resolveProtections?: () => readonly ManagedWorktreeProtection[];
     /** Called if inline verification rejects a pre-warmed slot (e.g. CLI upgrade or hash drift). */
     onPrewarmedSlotDrift?: () => void;
   },
@@ -1666,9 +1672,22 @@ export async function provisionCodexGuard(
             log,
             reprovisionLive: (onProcess) => {
               config.onPrewarmedSlotDrift?.();
+              // Never overwrite protections refreshed while waiting on the first inline inventory
+              // with the initial pre-spawn snapshot.
+              const latestProtections = config.resolveProtections
+                ? config.resolveProtections()
+                : fromMemory && guardMemoryLists.has(spec.sessionId)
+                  ? guardMemoryLists.get(spec.sessionId)!
+                  : config.protections;
               return provisionCodexGuard(
                 spec,
-                { ...config, prewarmedSlot: undefined, onPrewarmedSlotDrift: undefined, onProcess },
+                {
+                  ...config,
+                  protections: latestProtections,
+                  prewarmedSlot: undefined,
+                  onPrewarmedSlotDrift: undefined,
+                  onProcess,
+                },
                 log,
                 host,
               );

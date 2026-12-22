@@ -1628,6 +1628,7 @@ const sessions: SessionManager = new SessionManager(() => {}, log, store, config
         { ...meta, args: inheritedPluginArgs },
         {
           protections: codexProtections,
+          resolveProtections: () => sessions.managedWorktreeGuardProtections(store.readMeta(meta.sessionId) ?? meta),
           cwd: meta.worktreePath ?? meta.repoPath,
           ...(codexGuardSocket ? { guardSocket: codexGuardSocket } : {}),
           isolateForeignHooks: isOrchestratorLaunch(meta),
