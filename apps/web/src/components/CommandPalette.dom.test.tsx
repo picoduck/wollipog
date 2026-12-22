@@ -6,6 +6,7 @@ import { createRoot } from "react-dom/client";
 import { Window } from "happy-dom";
 import type { SessionView, UiSnapshotMessage } from "@wollipog/protocol";
 import type { ApiClient } from "../api.js";
+import { DEVICE_TOKEN_CHANGED_EVENT, storeDeviceToken } from "../device-token.js";
 import { ApiProvider } from "../api-context.js";
 import type { View, ViewNavigation } from "../navigation.js";
 import { StoreProvider, useStoreSelector } from "../store.js";
@@ -112,8 +113,10 @@ async function mount(options: {
     }),
   } as unknown as ApiClient;
   let currentView: View | null = null;
+  let storedSessions: ReadonlyMap<string, SessionView> | null = null;
   function ViewProbe() {
     currentView = useStoreSelector((state) => state.view);
+    storedSessions = useStoreSelector((state) => state.sessions);
     return null;
   }
   function Harness() {
@@ -171,6 +174,8 @@ async function mount(options: {
   const doc = domWindow.document as unknown as Document;
   return {
     doc,
+    socket,
+    stored: (id: string) => storedSessions?.get(id),
     searches,
     view: () => currentView,
     palette: () => doc.querySelector<HTMLElement>('[role="dialog"][aria-label="Search"]'),
@@ -505,4 +510,47 @@ test("closing the palette after its phone opener was removed across 760px return
   } finally {
     await act(async () => { domWindow.happyDOM.setViewport({ width: 1440, height: 900 }); });
   }
+});
+
+test("a credential change removes the open palette's archived sessions, and a late read never restores them", async () => {
+  storeDeviceToken("first-person-token-0001");
+  const reads: Array<(value: { sessions: SessionView[] }) => void> = [];
+  const h = await mount({ catalog: () => new Promise((resolve) => { reads.push(resolve); }) });
+  const answer = (index: number, title: string) => act(async () => {
+    reads[index]!({ sessions: [...SESSIONS, session(`s-${index}`, title, { archived: true })] });
+  });
+  const pair = (token: string) => act(async () => {
+    storeDeviceToken(token);
+    domWindow.dispatchEvent(new domWindow.Event(DEVICE_TOKEN_CHANGED_EVENT));
+  });
+  await h.key(h.doc.body, "k", { ctrlKey: true });
+  await h.type("quarterly");
+  await answer(0, "First quarterly plan");
+  assert.match((h.palette()?.textContent ?? ""), /First quarterly plan/);
+
+  await pair("second-person-token-002");
+  assert.doesNotMatch((h.palette()?.textContent ?? ""), /First quarterly plan/);
+  assert.equal(reads.length, 2, "the open palette reads again as the new person");
+
+  // The credential changes again before that read answers. Its answer arrives before this tab hears.
+  storeDeviceToken("third-person-token-0003");
+  await answer(1, "Second quarterly plan");
+  assert.doesNotMatch((h.palette()?.textContent ?? ""), /Second quarterly plan/);
+  await pair("third-person-token-0003");
+  await answer(2, "Third quarterly plan");
+  assert.match((h.palette()?.textContent ?? ""), /Third quarterly plan/);
+});
+
+test("opening a live session from a reused catalog keeps the store's newer copy", async () => {
+  const h = await mount();
+  await h.key(h.doc.body, "k", { ctrlKey: true });
+  await h.key(h.input(), "Escape");
+  await act(async () => {
+    h.socket.push({ type: "session_upsert", session: session("s-login", "Login bug fixed", { updatedAt: 9 }) } as never);
+  });
+  await h.key(h.doc.body, "k", { ctrlKey: true });
+  await h.type("Login bug fixed");
+  await h.key(h.input(), "Enter");
+  assert.deepEqual(h.view(), { name: "session", id: "s-login" });
+  assert.equal(h.stored("s-login")?.title, "Login bug fixed");
 });

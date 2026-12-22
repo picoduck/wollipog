@@ -19,8 +19,9 @@ interface CatalogEntry {
    * next person must never see what the previous one could. */
   credential: string | null;
   catalog: PaletteCatalog | null;
+  /** When the read started, so its age counts from no later than what the server saw. */
   fetchedAt: number;
-  inflight: Promise<PaletteCatalog> | null;
+  inflight: Promise<void> | null;
 }
 
 const catalogs = new WeakMap<CatalogClient, CatalogEntry>();
@@ -30,28 +31,28 @@ function currentEntry(client: CatalogClient): CatalogEntry | undefined {
   return entry?.credential === deviceToken() ? entry : undefined;
 }
 
-/** The last catalog this client read with the current credential, however old, or null. */
-export function cachedPaletteCatalog(client: CatalogClient): PaletteCatalog | null {
-  return currentEntry(client)?.catalog ?? null;
+/** The catalog this client read with the current credential, or null when there is none or it is
+ * older than the maximum age: an archived session deleted since must not keep reappearing. */
+export function cachedPaletteCatalog(client: CatalogClient, now = Date.now()): PaletteCatalog | null {
+  const entry = currentEntry(client);
+  return entry?.catalog && now - entry.fetchedAt < PALETTE_CATALOG_MAX_AGE_MS ? entry.catalog : null;
 }
 
 /**
- * Start (or join) a catalog read when this client's copy is missing or older than the maximum age.
- * Returns null when the cached copy is fresh. A failed read keeps the previous copy and lets the
- * next open retry.
+ * Start (or join) a catalog read when this client has no current catalog. Returns null when it has.
+ * Read the result with cachedPaletteCatalog, which refuses one whose credential was replaced while
+ * it was in flight. A failed read is retried by the next open.
  */
-export function refreshPaletteCatalog(client: CatalogClient, now = Date.now()): Promise<PaletteCatalog> | null {
+export function refreshPaletteCatalog(client: CatalogClient, now = Date.now()): Promise<void> | null {
   // A read still in flight for a replaced credential settles into its own detached entry.
   const entry = currentEntry(client) ??
     { credential: deviceToken(), catalog: null, fetchedAt: 0, inflight: null };
   catalogs.set(client, entry);
   if (entry.inflight) return entry.inflight;
-  if (entry.catalog && now - entry.fetchedAt < PALETTE_CATALOG_MAX_AGE_MS) return null;
+  if (cachedPaletteCatalog(client, now)) return null;
   const inflight = client.listAllSessions().then(({ sessions }) => {
-    const catalog: PaletteCatalog = new Map(sessions.map((session) => [session.id, session]));
-    entry.catalog = catalog;
-    entry.fetchedAt = Date.now();
-    return catalog;
+    entry.catalog = new Map(sessions.map((session) => [session.id, session]));
+    entry.fetchedAt = now;
   }).finally(() => {
     if (entry.inflight === inflight) entry.inflight = null;
   });

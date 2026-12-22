@@ -3553,7 +3553,6 @@ function prepareSearchRowOwners(db: DatabaseSync): void {
     { rowid: number } | undefined)?.rowid ?? 0;
   db.exec("BEGIN");
   try {
-    db.exec("DELETE FROM session_search_sessions");
     db.prepare("INSERT OR REPLACE INTO control_plane_metadata (key, value) VALUES (?, ?)")
       .run(SEARCH_ROW_OWNER_SCAN_KEY, JSON.stringify({ cursor: 0, end: top }));
     db.exec("UPDATE fts_state SET owned_through=last_rowid WHERE id=1");
@@ -22719,8 +22718,12 @@ export class ControlPlaneDb {
     return this.atomic(() => {
       const scan = readSearchScan((sql) => this.stmt(sql), SEARCH_ROW_OWNER_SCAN_KEY);
       if (!scan || scan.cursor >= scan.end) return { pending: false };
-      const cursor = Math.min(scan.end, scan.cursor + limit);
       // The casts matter: numbers bind as REAL, and FTS5 then scans from its first row every time.
+      const step = this.stmt(`SELECT COUNT(*) AS rows, MAX(rowid) AS last FROM (
+        SELECT rowid FROM session_events_fts
+         WHERE rowid>CAST(? AS INTEGER) AND rowid<=CAST(? AS INTEGER) ORDER BY rowid LIMIT CAST(? AS INTEGER))`)
+        .get(scan.cursor, scan.end, limit) as { rows: number; last: number | null };
+      const cursor = step.rows < limit ? scan.end : step.last!;
       this.stmt(`INSERT OR IGNORE INTO session_search_sessions (session_id)
         SELECT DISTINCT session_id FROM session_events_fts
          WHERE rowid>CAST(? AS INTEGER) AND rowid<=CAST(? AS INTEGER)`).run(scan.cursor, cursor);
@@ -22730,6 +22733,10 @@ export class ControlPlaneDb {
          WHERE search.rowid>CAST(? AS INTEGER) AND search.rowid<=CAST(? AS INTEGER)`).run(scan.cursor, cursor);
       this.stmt("INSERT OR REPLACE INTO control_plane_metadata (key, value) VALUES (?, ?)")
         .run(SEARCH_ROW_OWNER_SCAN_KEY, JSON.stringify({ cursor, end: scan.end }));
+      // An older build deletes sessions without their entry here.
+      if (cursor >= scan.end) {
+        this.db.exec("DELETE FROM session_search_sessions WHERE session_id NOT IN (SELECT id FROM sessions)");
+      }
       return { pending: cursor < scan.end };
     });
   }

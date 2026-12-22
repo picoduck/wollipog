@@ -194,3 +194,34 @@ test("the background backfill runs to completion, retries a failure and stops on
   t.mock.timers.tick(600_000);
   assert.equal(steps, 0);
 });
+
+test("a backfill follows retained rows, not row ids, and drops sessions an older build deleted", (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "wollipog-search-owner-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const path = join(directory, "control-plane.db");
+  let db = open(path);
+  for (const id of ["deleted", "kept"]) {
+    db.createSession(newSession(id, id));
+    db.appendEvent(id, { kind: "agent_message", text: "a lemur" }, 2_000);
+  }
+  const raw = db.raw();
+  // An older build deletes one session, then indexes an event whose id is far above the others.
+  raw.exec("DELETE FROM session_events_fts WHERE session_id='deleted'");
+  raw.exec("DELETE FROM sessions WHERE id='deleted'");
+  const far = 100_000_000;
+  raw.prepare("INSERT INTO session_events (id, session_id, seq, ts, kind, payload) VALUES (?, 'kept', 2, 2000, 'agent_message', ?)")
+    .run(far, JSON.stringify({ kind: "agent_message", text: "a far lemur" }));
+  raw.prepare("INSERT INTO session_events_fts(rowid, text, session_id, seq) VALUES (?, 'a far lemur', 'kept', 2)").run(far);
+  raw.prepare("UPDATE fts_state SET last_rowid=?, keyed_through=? WHERE id=1").run(far, far);
+  db.close();
+  db = open(path);
+  try {
+    assert.equal(db.searchRowOwnersPending(), true);
+    assert.equal(db.backfillSearchRowOwners(10).pending, false, "two rows take one step");
+    assert.deepEqual(db.raw().prepare("SELECT session_id FROM session_search_sessions").all().map((row) => row.session_id), ["kept"]);
+    assert.deepEqual(db.transcriptMatchSessionIds('"lemur"'), ["kept"]);
+    assert.deepEqual(db.transcriptMatchSessionIds('"far"'), ["kept"]);
+  } finally {
+    db.close();
+  }
+});

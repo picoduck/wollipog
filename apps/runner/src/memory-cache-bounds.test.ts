@@ -242,6 +242,17 @@ test("SessionStore keeps a whole-store scan warm within the byte budget and shar
   assert.ok(stats.meta < 40);
 });
 
+test("SessionStore charges metadata by its UTF-8 size", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "wollipog-store-meta-utf8-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  new SessionStore(root).create(makeMeta("s_wide", { preview: "\u6587".repeat(4_000) } as Partial<SessionMeta>));
+  const raw = fs.readFileSync(join(root, "s_wide", "meta.json"), "utf8");
+  const budget = Math.floor((raw.length + Buffer.byteLength(raw)) / 2);
+  const store = new SessionStore(root, undefined, undefined, false, { metaBytes: budget });
+  assert.ok(store.readMeta("s_wide"));
+  assert.equal(store.cacheStats().meta, 0, "a file larger than the budget is not kept");
+});
+
 test("SessionManager bounds cold per-session maps, prunes stopped sessions past retention, and bounds retained-resumable cache", (t) => {
   const root = mkdtempSync(join(tmpdir(), "wollipog-mgr-bounds-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));

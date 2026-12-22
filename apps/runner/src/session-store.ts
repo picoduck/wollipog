@@ -1350,7 +1350,7 @@ export class SessionStore {
         const key = createHash("sha256").update(serialized).digest("base64");
         shared = this.sharedMetaValues.get(key);
         if (!shared) {
-          const bytes = serialized.length + 2 * (serialized.split("\n").length - 1);
+          const bytes = Buffer.byteLength(serialized) + 2 * (serialized.split("\n").length - 1);
           shared = { key, value: deepFreeze(value), bytes, refs: 0 };
           this.sharedMetaByIdentity.set(value, shared);
         }
@@ -1898,7 +1898,7 @@ export class SessionStore {
     try {
       const raw = readFileSync(p, "utf8");
       const meta = JSON.parse(raw) as SessionMeta;
-      this.setMetaCache(id, meta, key, raw.length, true);
+      this.setMetaCache(id, meta, key, Buffer.byteLength(raw), true);
       return meta;
     } catch {
       this.deleteMetaCache(id);
@@ -2094,7 +2094,7 @@ export class SessionStore {
     this.pending.delete(meta.sessionId);
     this.backgroundFlushQueue.delete(meta.sessionId);
     this.backgroundFlushPreferences.delete(meta.sessionId);
-    this.setMetaCache(meta.sessionId, meta, this.statKey(p) ?? "", serialized.length);
+    this.setMetaCache(meta.sessionId, meta, this.statKey(p) ?? "", Buffer.byteLength(serialized));
     this.evictOverLimitCaches();
     return meta;
   }
@@ -3021,7 +3021,7 @@ export class SessionStore {
       }
       // Deltas recorded during the write are a superset of this snapshot and stay pending.
       if (this.pending.get(id) === entry) this.pending.delete(id);
-      this.setMetaCache(id, next, this.statKey(p) ?? "", serialized.length);
+      this.setMetaCache(id, next, this.statKey(p) ?? "", Buffer.byteLength(serialized));
       await this.fsyncDirectoryAsync(this.dir(id));
       return;
     }

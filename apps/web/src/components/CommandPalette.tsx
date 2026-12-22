@@ -1,6 +1,7 @@
 import { Fragment, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
 import { DialogReturnFocusContext } from "./dialog-return-focus.js";
 import { useApi } from "../api-context.js";
+import { useCredentialEpoch } from "../use-credential-epoch.js";
 import { cachedPaletteCatalog, refreshPaletteCatalog } from "./palette-catalog.js";
 import { useStoreActions, useStoreSelector, type View } from "../store.js";
 import {
@@ -108,8 +109,13 @@ export function CommandPalette({ initialQuery = "", onClose, onOpenShortcuts }: 
   const sessions = useStoreSelector((s) => s.sessions);
   const view = useStoreSelector((s) => s.view);
   const railPreferences = useRailPreferences();
-  // The catalog this client already read opens instantly; live sessions overlay it below.
-  const [catalogSessions, setCatalogSessions] = useState(() => cachedPaletteCatalog(api) ?? new Map(sessions));
+  // A recent catalog shows at once; live sessions overlay it below. It belongs to one client and
+  // credential, and is replaced during render so no frame shows another person's sessions.
+  const credentialEpoch = useCredentialEpoch();
+  const currentCatalog = () => ({ api, credentialEpoch, sessions: cachedPaletteCatalog(api) ?? new Map(sessions) });
+  const [catalog, setCatalog] = useState(currentCatalog);
+  if (catalog.api !== api || catalog.credentialEpoch !== credentialEpoch) setCatalog(currentCatalog());
+  const catalogSessions = catalog.sessions;
   const [recent] = useState(() => loadRecentSessions(instanceScope));
   const [q, setQ] = useState(initialQuery);
   // The active row by key, so a section arriving above it (late transcript hits) does not move it.
@@ -146,11 +152,12 @@ export function CommandPalette({ initialQuery = "", onClose, onOpenShortcuts }: 
 
   useEffect(() => {
     let cancelled = false;
-    refreshPaletteCatalog(api)?.then((catalog) => {
-      if (!cancelled) setCatalogSessions(catalog);
+    refreshPaletteCatalog(api)?.then(() => {
+      const read = cachedPaletteCatalog(api);
+      if (!cancelled && read) setCatalog({ api, credentialEpoch, sessions: read });
     }).catch(() => {});
     return () => { cancelled = true; };
-  }, [api]);
+  }, [api, credentialEpoch]);
 
   const query = q.trim();
   const transcriptQuery = query.length >= TRANSCRIPT_QUERY_MIN ? query : "";
@@ -273,7 +280,8 @@ export function CommandPalette({ initialQuery = "", onClose, onOpenShortcuts }: 
       return;
     }
     if (entry.view.name === "session") {
-      const session = catalogSessions.get(entry.view.id);
+      // The store's own copy is live; the catalog's may be older and must not replace it.
+      const session = sessions.has(entry.view.id) ? undefined : catalogSessions.get(entry.view.id);
       if (session) loadSession(session);
     }
     // "Sessions" is a destination pick, so it opens the persisted list/board mode.
