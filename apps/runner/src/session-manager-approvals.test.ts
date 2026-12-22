@@ -668,6 +668,25 @@ test("delivered allow and reject options do not borrow Cancel semantics from ano
   }
 });
 
+test("a delayed dismissal cannot reach a live question reusing a recovered request ID", () => {
+  const { sm, sent, store, cleanup } = makeHarness(true);
+  try {
+    const requestId = "reused";
+    (sm as any).emitEvent("s_perm", {
+      kind: "question_request", requestId,
+      questions: [{ id: "target", question: "Choose", options: [] }],
+    });
+    const current = store.readMeta("s_perm")!.pendingApproval!.occurrenceId!;
+    sm.answerQuestion("s_perm", requestId, {}, "dismiss", undefined, "old-occurrence");
+    assert.equal(eventsOf(sent, "question_resolved").length, 0);
+    assert.equal(store.readMeta("s_perm")?.pendingApproval?.occurrenceId, current);
+    sm.answerQuestion("s_perm", requestId, {}, "dismiss", undefined, current);
+    assert.equal(eventsOf(sent, "question_resolved").length, 1);
+  } finally {
+    cleanup();
+  }
+});
+
 test("explicit question dismissal records cancelled telemetry and a dismissed lifecycle reason", () => {
   const { sm, sent, cleanup } = makeHarness(true);
   try {

@@ -190,6 +190,135 @@ test("restart keeps the acknowledged correction with its carried cumulative cost
   } finally { h.manager.shutdownAll(); h.cleanup(); }
 });
 
+test("dismissing a recovered question wakes the waiting durable prompt and live FIFO", async () => {
+  const sessionId = "resume-session";
+  const question = { requestId: "child", ownerToolUseId: "tool", kind: "question" as const,
+    title: "Choose", options: [], questions: [{ id: "choice", question: "Choose", options: [] }] };
+  const h = harness({ status: "input_required", pendingApproval: question });
+  const transitions: string[] = [];
+  const durable: DurableCommandLifecycle = {
+    commandId: "prompt_waiting",
+    queued: () => transitions.push("queued"),
+    started: () => transitions.push("started"),
+    completed: () => transitions.push("completed"),
+    failed: (reason) => transitions.push(reason),
+    uncertain: (reason) => transitions.push(reason),
+  };
+  try {
+    h.store.appendEvent(sessionId, { kind: "question_request", requestId: question.requestId,
+      ownerToolUseId: question.ownerToolUseId, questions: question.questions });
+    h.manager.reconcileStore();
+    assert.equal(h.store.readMeta(sessionId)?.pendingApproval?.recoveryReason, "provider_restart");
+    assert.ok(h.manager.promptFromControlPlane({ type: "prompt_session", sessionId, text: "first" }, durable));
+    await tick();
+    assert.deepEqual(transitions, ["queued"]);
+    assert.ok(h.manager.prompt(sessionId, "second"));
+    await tick();
+    assert.deepEqual(h.prompts, []);
+    const frame = h.sent.filter((m) => m.type === "session_queue").at(-1)!;
+    assert.equal(frame.queue[0]?.id, durable.commandId);
+    assert.deepEqual(frame.queue.map((p) => p.text), ["first", "second"]);
+    assert.ok(!frame.activeTurnId);
+    // The control plane assigns an occurrence to legacy questions that have none on disk.
+    h.manager.answerQuestion(sessionId, question.requestId, {}, "dismiss", undefined, "request_synthesized");
+    assert.equal(h.store.readMeta(sessionId)?.pendingApproval, null);
+    await tick();
+    assert.deepEqual(h.prompts, ["first", "second"]);
+    assert.deepEqual(transitions, ["queued", "started", "completed"]);
+    const messages = h.store.readEvents(sessionId).map((event) => event.payload)
+      .filter((payload) => payload.kind === "user_message");
+    assert.deepEqual(messages.map((message) => message.commandId), [durable.commandId, undefined]);
+  } finally {
+    h.manager.shutdownAll();
+    h.cleanup();
+  }
+});
+
+test("a failed recovered dismissal append keeps the failure visible and sends no prompt", async (t) => {
+  const sessionId = "resume-session";
+  const h = harness({ status: "input_required", pendingApproval: {
+    requestId: "child", ownerToolUseId: "tool", kind: "question", title: "Choose",
+    options: [], recoveryReason: "provider_restart",
+  } });
+  try {
+    assert.ok(h.manager.prompt(sessionId, "waiting"));
+    await tick();
+    const append = h.store.appendEvent.bind(h.store);
+    t.mock.method(h.store, "appendEvent", (id: string, payload: SessionEventPayload, ts?: number) => {
+      if (payload.kind === "question_resolved") throw new Error("synthetic write failure");
+      return append(id, payload, ts);
+    });
+    h.manager.answerQuestion(sessionId, "child", {}, "dismiss");
+    await tick();
+    assert.equal(h.store.readMeta(sessionId)?.status, "failed");
+    assert.deepEqual(h.prompts, []);
+  } finally {
+    h.manager.shutdownAll();
+    h.cleanup();
+  }
+});
+
+test("a repeated recovered dismissal and concurrent enqueues share the same drain", async () => {
+  const sessionId = "resume-session";
+  const turn = deferred<void>();
+  const question = { requestId: "child", occurrenceId: "current", ownerToolUseId: "tool",
+    kind: "question" as const, title: "Choose", options: [], recoveryReason: "provider_restart" as const };
+  const h = harness({ status: "input_required", pendingApproval: question },
+    Promise.resolve(), Promise.resolve(), () => {}, undefined, undefined, 4, () => turn.promise);
+  const dismiss = () => h.manager.answerQuestion(sessionId, question.requestId, {}, "dismiss", undefined, question.occurrenceId);
+  try {
+    assert.ok(h.manager.prompt(sessionId, "waiting"));
+    await tick();
+    assert.deepEqual(h.prompts, []);
+    dismiss();
+    assert.ok(h.manager.prompt(sessionId, "during dispatch"));
+    await tick();
+    assert.deepEqual(h.prompts, ["waiting"]);
+    dismiss();
+    assert.ok(h.manager.prompt(sessionId, "during turn"));
+    await tick();
+    assert.deepEqual(h.prompts, ["waiting"]);
+    turn.resolve();
+    await tick();
+    assert.deepEqual(h.prompts, ["waiting", "during dispatch", "during turn"]);
+    assert.equal(h.store.readEvents(sessionId).filter((event) => event.payload.kind === "question_resolved").length, 1);
+  } finally {
+    turn.resolve();
+    h.manager.shutdownAll();
+    h.cleanup();
+  }
+});
+
+test("recovered dismissal must match the occurrence and cannot release a control-plane hold", async () => {
+  const sessionId = "resume-session";
+  const question = { requestId: "child", occurrenceId: "current", ownerToolUseId: "tool",
+    kind: "question" as const, title: "Choose", options: [], recoveryReason: "provider_restart" as const };
+  const other = { ...question, requestId: "other", occurrenceId: "another" };
+  const h = harness({ driver: "claude-code", status: "input_required",
+    pendingApproval: { ...question, additionalRequests: [other] } });
+  try {
+    assert.ok(h.manager.prompt(sessionId, "waiting"));
+    await tick();
+    h.manager.answerQuestion(sessionId, question.requestId, {}, "dismiss", undefined, "stale");
+    assert.equal(h.store.readMeta(sessionId)?.pendingApproval?.occurrenceId, "current");
+    h.manager.answerQuestion(sessionId, question.requestId, {}, "dismiss", undefined, "current");
+    await tick();
+    assert.equal(h.store.readMeta(sessionId)?.pendingApproval?.requestId, other.requestId);
+    assert.deepEqual(h.prompts, []);
+    h.manager.rearmGovernance(sessionId, {}, "control_plane");
+    h.manager.answerQuestion(sessionId, other.requestId, {}, "dismiss", undefined, other.occurrenceId);
+    await tick();
+    assert.equal(h.store.readMeta(sessionId)?.pendingApproval, null);
+    assert.deepEqual(h.prompts, []);
+    h.manager.rearmGovernance(sessionId, {});
+    await tick();
+    assert.deepEqual(h.prompts, ["waiting"]);
+  } finally {
+    h.manager.shutdownAll();
+    h.cleanup();
+  }
+});
+
 test("restart recovers exact unresolved child questions as dismiss-only and drops stale callbacks", () => {
   const a = { requestId: "a", ownerToolUseId: "tool-a", kind: "question" as const,
     title: "Choose A", options: [], questions: [{ id: "a", question: "Choose A" }] };
