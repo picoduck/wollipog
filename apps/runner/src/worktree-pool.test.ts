@@ -267,6 +267,41 @@ test("WorktreePool refuses branches checked out elsewhere on exact, unborn, and 
       "",
       "unborn branch ref must remain absent after warm refusal",
     );
+
+    // 4. Unborn orphan branch selected AFTER preflight on an exact-slot claim: MUST refuse,
+    // keep the branch ref absent, and never create destination.
+    const raceWt = join(root, "operator-unborn-race");
+    const raceDest = join(dataDir, "worktrees", "unborn-race-dest");
+    await git(repo, "worktree", "add", "-q", "--detach", raceWt, v2Commit);
+    await pool.warmNow(repo, v2Commit);
+    assert.equal(pool.readyCount(repo), 1);
+    const poolInternals = pool as unknown as {
+      verifySlotBeforeClaim: (...args: unknown[]) => Promise<{ status: string; headOid?: string }>;
+    };
+    const origPreflight = poolInternals.verifySlotBeforeClaim.bind(pool);
+    poolInternals.verifySlotBeforeClaim = async (...args: unknown[]) => {
+      const result = await origPreflight(...args);
+      assert.equal(result.status, "ok");
+      await git(raceWt, "switch", "-q", "--orphan", "agent/s_unborn_race");
+      return result;
+    };
+    try {
+      await assert.rejects(
+        pool.claimForBranch({
+          repoPath: repo,
+          targetCommit: v2Commit,
+          branch: "agent/s_unborn_race",
+          destPath: raceDest,
+          createBranchOnly: false,
+          autoReplenish: false,
+        }),
+        BRANCH_IN_USE_RE,
+      );
+    } finally {
+      poolInternals.verifySlotBeforeClaim = origPreflight;
+    }
+    assert.equal((await git(repo, "for-each-ref", "--format=%(refname)", "refs/heads/agent/s_unborn_race")).trim(), "");
+    assert.equal(existsSync(raceDest), false);
   } finally {
     await pool.shutdown();
     rmSync(root, { recursive: true, force: true });
@@ -566,7 +601,7 @@ test("WorktreePool falls back cleanly to cold checkout when a requested commit i
   }
 });
 
-test("WorktreePool cleans up popped slot directory and Git registration if branch attachment fails before move", { skip: !HAVE_GIT }, async () => {
+test("WorktreePool cleans up popped slot directory and Git registration if post-checkout branch scan fails before move", { skip: !HAVE_GIT }, async () => {
   const root = mkdtempSync(join(tmpdir(), "wollipog-wtpool-premove-fail-"));
   const dataDir = join(root, "data");
   const pool = new WorktreePool({ dataDir, warmDebounceMs: 0 });
@@ -577,15 +612,19 @@ test("WorktreePool cleans up popped slot directory and Git registration if branc
     await git(repo, "commit", "-qm", "v2");
     const v2Commit = (await git(repo, "rev-parse", "HEAD")).trim();
 
-    // Check out agent/s_premove_fail elsewhere so native `git branch -f` rejects after stale checkout.
-    const blockerWt = join(root, "blocker-wt");
-    await git(repo, "worktree", "add", "-qb", "agent/s_premove_fail", blockerWt, initialCommit);
-
     await pool.warmNow(repo, initialCommit);
     assert.equal(pool.readyCount(repo), 1);
 
     const slotsMap = (pool as unknown as { readyByRepo: Map<string, Array<{ path: string }>> }).readyByRepo;
     const slotPath = [...slotsMap.values()][0]![0]!.path;
+
+    // Let preflight and stale checkout succeed, then fail the post-checkout branch scan.
+    let scannedAfterStaleCheckout = false;
+    (pool as unknown as { findAttachedBranchWorktree: () => Promise<string | null> }).findAttachedBranchWorktree = async () => {
+      assert.equal((await git(slotPath, "rev-parse", "HEAD")).trim(), v2Commit, "stale checkout must have run before scan");
+      scannedAfterStaleCheckout = true;
+      throw new Error("simulated post-checkout worktree scan failure");
+    };
 
     await assert.rejects(
       pool.claimForBranch({
@@ -596,8 +635,9 @@ test("WorktreePool cleans up popped slot directory and Git registration if branc
         createBranchOnly: false,
         autoReplenish: false,
       }),
-      BRANCH_IN_USE_RE,
+      /simulated post-checkout worktree scan failure/,
     );
+    assert.equal(scannedAfterStaleCheckout, true);
     await pool.shutdown();
 
     assert.equal(existsSync(slotPath), false, "failed pre-move claim must remove slot directory");

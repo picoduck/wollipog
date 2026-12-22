@@ -627,17 +627,14 @@ export class WorktreePool {
   /**
    * Verify a popped slot is strictly inside the pool root, non-symlinked, detached, owned by
    * `repoPath`'s Git common dir, and 100% clean (no staged, unstaged, untracked, or ignored files),
-   * and check in parallel that `branchRef` is not currently attached (including as an unborn orphan
-   * branch) in any worktree and that `targetCommit` introduces no submodules/gitlinks.
+   * and check in parallel that `targetCommit` introduces no submodules/gitlinks.
    */
   private async verifySlotBeforeClaim(
     slot: PooledWorktreeSlot,
     repoPath: string,
-    branchRef: string,
     targetCommit: string,
   ): Promise<
     | { status: "ok"; headOid: string }
-    | { status: "branch_checked_out"; worktreePath: string }
     | { status: "ineligible_target" }
     | { status: "invalid" }
   > {
@@ -665,7 +662,7 @@ export class WorktreePool {
           return { status: "ineligible_target" };
         } catch { /* non-executable sample/file is ignored by Git */ }
       }
-      const [statusOut, revParseOut, hooksPathOut, worktreeListOut, targetTreeOut] = await Promise.all([
+      const [statusOut, revParseOut, hooksPathOut, targetTreeOut] = await Promise.all([
         gitNative(
           slot.path,
           ["--no-optional-locks", "status", "--porcelain=v1", "-z", "--untracked-files=normal", "--ignored=traditional"],
@@ -675,11 +672,8 @@ export class WorktreePool {
           "rev-parse", "--path-format=absolute", "--git-common-dir", "HEAD^{commit}", "--abbrev-ref", "HEAD",
         ], 15_000),
         gitNative(repoPath, ["config", "--get", "core.hooksPath"], 15_000).catch(() => ""),
-        gitNative(repoPath, ["worktree", "list", "--porcelain", "-z"], 15_000),
         gitNative(repoPath, ["ls-tree", "-r", "-z", targetCommit], 15_000),
       ]);
-      const attachedAt = findCheckedOutBranchWorktree(worktreeListOut, branchRef);
-      if (attachedAt) return { status: "branch_checked_out", worktreePath: attachedAt };
       if (hooksPathOut.trim().length > 0 || treeContainsSubmodules(targetTreeOut)) {
         return { status: "ineligible_target" };
       }
@@ -728,11 +722,7 @@ export class WorktreePool {
       try {
         if (slot.refreshPromise) await slot.refreshPromise.catch(() => undefined);
 
-        const verification = await this.verifySlotBeforeClaim(slot, params.repoPath, branchRef, params.targetCommit);
-        if (verification.status === "branch_checked_out") {
-          this.trackCleanup(cleanupUnmovedSlot());
-          throw new Error(`'${params.branch}' is already used by worktree at '${verification.worktreePath}'`);
-        }
+        const verification = await this.verifySlotBeforeClaim(slot, params.repoPath, params.targetCommit);
         if (verification.status === "ineligible_target") {
           // Target commit introduces submodules/gitlinks (which `git worktree move` rejects) or
           // custom hooks: fall back cleanly to ordinary `git worktree add`.
@@ -765,11 +755,14 @@ export class WorktreePool {
           if (updatedHead !== params.targetCommit) {
             throw new Error(`claimed worktree HEAD ${updatedHead} did not match verified base commit ${params.targetCommit}`);
           }
-          // Re-check attached/unborn worktrees after the async incremental checkout before touching the ref.
-          const attachedAt = await this.findAttachedBranchWorktree(params.repoPath, branchRef);
-          if (attachedAt) {
-            throw new Error(`'${params.branch}' is already used by worktree at '${attachedAt}'`);
-          }
+        }
+
+        // Check attached/unborn worktrees immediately before creating or updating the branch ref
+        // (for both exact and stale hits, with no intermediate awaits) so an unborn orphan branch
+        // selected after preflight cannot be taken by `branch -f` or `update-ref`.
+        const attachedAt = await this.findAttachedBranchWorktree(params.repoPath, branchRef);
+        if (attachedAt) {
+          throw new Error(`'${params.branch}' is already used by worktree at '${attachedAt}'`);
         }
 
         if (params.createBranchOnly) {
@@ -781,7 +774,7 @@ export class WorktreePool {
           // Delegate branch creation/reset on the detached slot directly to Git's native
           // `branch -f --no-track`, which atomically enforces every existing worktree branch
           // reservation (checked-out HEADs, merge/apply rebases, `rebase --update-refs` queues,
-          // and bisects); unborn orphan branches are already refused above via `worktree list`.
+          // and bisects); unborn orphan branches are already refused immediately above.
           await gitNative(slot.path, ["branch", "-f", "--no-track", "--", params.branch, params.targetCommit], 30_000);
         }
 
