@@ -27,7 +27,7 @@ interface CatalogEntry {
   /** The credential the catalog was read with. Pairing again swaps it without a new client, and the
    * next person must never see what the previous one could. */
   credential: string | null;
-  catalog: PaletteCatalog | null;
+  catalog: (PaletteCatalog & { sessions: Map<string, SessionView> }) | null;
   inflight: Promise<void> | null;
   /** What the store settled during the read, whose answer may be older than that. */
   superseded: { ids: Set<string>; allLive: boolean };
@@ -88,7 +88,8 @@ export function refreshPaletteCatalog(client: CatalogClient, now = Date.now()): 
 
 /** Drop sessions the live store has settled, because it removed them or holds a newer copy, so that
  * an older one cannot come back after the store lets go of it. `allLive` drops every unarchived one:
- * a complete inventory settles those it omits too. */
+ * a complete inventory settles those it omits too. Rows are dropped in place, never by copying the
+ * list, because this runs for messages that arrive many times a second; a new wrapper marks a change. */
 export function supersedePaletteSessions(ids: readonly string[], allLive = false): void {
   let dropped = false;
   for (const entry of catalogs.values()) {
@@ -98,11 +99,11 @@ export function supersedePaletteSessions(ids: readonly string[], allLive = false
     }
     const { catalog } = entry;
     if (!catalog) continue;
-    const sessions = new Map(catalog.sessions);
-    for (const id of ids) sessions.delete(id);
-    if (allLive) for (const session of catalog.sessions.values()) if (!session.archived) sessions.delete(session.id);
-    if (sessions.size === catalog.sessions.size) continue;
-    entry.catalog = { ...catalog, sessions };
+    const { size } = catalog.sessions;
+    for (const id of ids) catalog.sessions.delete(id);
+    if (allLive) for (const [id, session] of catalog.sessions) if (!session.archived) catalog.sessions.delete(id);
+    if (catalog.sessions.size === size) continue;
+    entry.catalog = { ...catalog };
     dropped = true;
   }
   if (dropped) changed();

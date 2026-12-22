@@ -281,9 +281,11 @@ export function CommandPalette({ initialQuery = "", onClose, onOpenShortcuts }: 
       return;
     }
     if (entry.view.name === "session") {
-      // The store's own copy is live; only one it lacks is loaded into it. Asked for again here,
+      // Only a session listed from the catalog is loaded into the store: the store's own copy is
+      // live, and a transcript hit can name one the store has no word of yet. Asked for again here,
       // because a row can still be on screen when its catalog expires or loses it.
-      const session = sessions.has(entry.view.id) ? undefined : cachedPaletteCatalog(api)?.sessions.get(entry.view.id);
+      const { id } = entry.view;
+      const session = !sessions.has(id) && known.has(id) ? cachedPaletteCatalog(api)?.sessions.get(id) : undefined;
       if (session) loadSession(session);
     }
     // "Sessions" is a destination pick, so it opens the persisted list/board mode.

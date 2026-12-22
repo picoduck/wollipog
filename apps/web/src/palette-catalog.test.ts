@@ -98,6 +98,8 @@ test("sessions the store speaks for leave the catalog, including during a read",
   assert.equal(cachedPaletteCatalog(api), before, "an unrelated session changes nothing");
   supersedePaletteSessions(["c"]);
   assert.deepEqual(ids(api), ["b"]);
+  assert.notEqual(cachedPaletteCatalog(api), before, "a dropped session is a new catalog to render");
+  assert.equal(cachedPaletteCatalog(api)?.sessions, before?.sessions, "without copying the list");
 });
 
 test("a complete inventory settles every live session, including during a read", async () => {

@@ -3005,14 +3005,13 @@ export class Store {
 function supersedePaletteCatalog(msg: ControlPlaneToUi): void {
   if (msg.type === "session_removed") {
     supersedePaletteSessions([msg.sessionId]);
-    return;
+  } else if (msg.type === "session_upsert") {
+    if (!msg.session.archived) supersedePaletteSessions([msg.session.id]);
+  } else if (msg.type === "snapshot" || msg.type === "session_snapshot_page") {
+    // A complete inventory also settles the live sessions it leaves out.
+    supersedePaletteSessions(msg.sessions.filter((session) => !session.archived).map((session) => session.id),
+      msg.type === "snapshot" ? msg.sessionsComplete !== false : msg.complete);
   }
-  const sessions = msg.type === "session_upsert" ? [msg.session]
-    : msg.type === "snapshot" || msg.type === "session_snapshot_page" ? msg.sessions : [];
-  // A complete inventory also settles the live sessions it leaves out.
-  const allLive = msg.type === "snapshot" ? msg.sessionsComplete !== false
-    : msg.type === "session_snapshot_page" && msg.complete;
-  supersedePaletteSessions(sessions.filter((session) => !session.archived).map((session) => session.id), allLive);
 }
 
 const StoreContext = createContext<Store | null>(null);

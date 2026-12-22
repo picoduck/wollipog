@@ -646,6 +646,19 @@ test("deleting an archived session here removes it from the next palette, withou
   assert.doesNotMatch(h.palette()!.textContent!, /repo · /);
 });
 
+test("a transcript hit on a live session the store does not hold opens without entering the store", async () => {
+  // Unarchived elsewhere: the catalog and the search know it, and this client's socket is behind.
+  const h = await mount({ catalog: async () => ({ sessions: [...SESSIONS, session("s-ahead", "Ahead of the socket")] }) });
+  await h.key(h.doc.body, "k", { ctrlKey: true });
+  await h.type("zebra");
+  await settle(250);
+  await act(async () => { h.searches[0]!.resolve([{ sessionId: "s-ahead", snippet: "a ⟪zebra⟫", title: "Ahead of the socket" }]); });
+  assert.deepEqual(h.sections(), [["In Transcripts", ["Ahead of the socket"]]]);
+  await h.key(h.input(), "Enter");
+  assert.deepEqual(h.view(), { name: "session", id: "s-ahead" });
+  assert.equal(h.stored("s-ahead"), undefined);
+});
+
 test("a row still on screen after its catalog expired opens without entering the store", async (t) => {
   t.mock.timers.enable({ apis: ["Date"], now: 1_000_000 });
   const h = await mount({ catalog: async () => ({ sessions: [session("s-old", "Old archived plan", { archived: true })] }) });
