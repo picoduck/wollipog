@@ -282,6 +282,7 @@ skills/           Built-in agent skills shipped with releases
 - [Agent Skills](docs/agent-skills.md)
 - [Automations](docs/automations.md)
 - [Transcript Exports](docs/transcript-exports.md)
+- [Voice Dictation](docs/voice-dictation.md)
 - [Archived-History Retention](docs/archived-history-retention.md)
 - [Releasing](docs/RELEASING.md)
 
