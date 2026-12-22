@@ -23,8 +23,9 @@
  */
 
 import { spawn as spawnProcess, type ChildProcess } from "node:child_process";
+import { realpathSync, statSync } from "node:fs";
 import { startCodexProbe, type CodexProbeObserver } from "./codex-probe.js";
-import { resolve } from "node:path";
+import { isAbsolute, resolve } from "node:path";
 import { quote } from "shell-quote";
 import {
   MANAGED_WORKTREE_GUARD_MATCHER,
@@ -40,11 +41,49 @@ export const CODEX_HOOK_TRUST_BYPASS_FLAG = "--dangerously-bypass-hook-trust";
 /** Full matrix measured at 0.155.1, 0.157.0, 0.158.0, 0.159.0, 0.159.2, 0.160.0, 0.162.1, 0.163.0, 0.164.0, 0.165.0, 0.166.0. */
 export const CODEX_GUARD_TRUST_VERSION_RANGE = ">=0.155.1 <0.166.1";
 
-function hookTrustVersion(userAgent: unknown): string | undefined {
+export function codexHookTrustVersion(userAgent: unknown): string | undefined {
   // The originator can be overridden by Codex's caller; it is not part of the version proof.
   return typeof userAgent === "string"
     ? /^\S+\/((?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)) \(/u.exec(userAgent)?.[1]
     : undefined;
+}
+
+/**
+ * Resolve a stable filesystem identity (`realPath:dev:ino:mtimeNs:size`) for a Codex executable.
+ * Returns `null` whenever the command is not a directly resolvable real file so callers fail
+ * closed and skip pre-warmed guard slots across binary upgrades or unresolved PATH launchers.
+ */
+export function codexBinaryIdentity(command: string): string | null {
+  if (!command || !isAbsolute(command)) return null;
+  try {
+    const real = realpathSync.native(command);
+    const st = statSync(real, { bigint: true });
+    if (!st.isFile()) return null;
+    return `${real}\0${st.dev}:${st.ino}:${st.mtimeNs}:${st.size}`;
+  } catch {
+    return null;
+  }
+}
+
+/** Whether any launch argument declares a `hooks.PreToolUse` or `hooks.state` override, or an
+ * unprobeable flag (`--profile`, `--remote`, `--worktree`, `-C`/`--cd`). Pre-warmed guard slots
+ * conservatively decline launches carrying any of these so live probing handles exact interactions. */
+export function codexArgsHaveCustomHookOrContextFlags(args: readonly string[]): boolean {
+  const { options } = splitAtOptionTerminator(args);
+  for (let index = 0; index < options.length; index++) {
+    const arg = options[index]!;
+    if (CODEX_UNPROBEABLE_FLAGS.has(arg) || /^--(?:remote|worktree)=/u.test(arg)) return true;
+    if (CODEX_PROFILE_FLAGS.has(arg) || /^--profile=/u.test(arg) || /^-p./u.test(arg)) return true;
+    if (CODEX_CWD_FLAGS.has(arg) || /^--cd=/u.test(arg) || /^-C/u.test(arg)) return true;
+    if (arg.includes(CODEX_GUARD_OVERRIDE_PREFIX) || arg.includes(CODEX_HOOK_STATE_OVERRIDE_PREFIX)) return true;
+    if (CODEX_CONFIG_FLAGS.has(arg)) {
+      const value = options[index + 1];
+      if (value === undefined) return true;
+      if (value.includes(CODEX_GUARD_OVERRIDE_PREFIX) || value.includes(CODEX_HOOK_STATE_OVERRIDE_PREFIX)) return true;
+      index += 1;
+    }
+  }
+  return false;
 }
 
 export function codexGuardHashTrustVersionSupported(version: string | undefined): boolean {
@@ -514,7 +553,7 @@ interface HooksListEntry {
   }[];
 }
 
-function parseHookEntries(payload: unknown): CodexHookEntry[] {
+export function parseCodexHookEntries(payload: unknown): CodexHookEntry[] {
   const data = (payload as { result?: { data?: unknown } })?.result?.data;
   if (!Array.isArray(data)) throw new Error("hooks/list returned no inventory");
   const entries: CodexHookEntry[] = [];
@@ -591,13 +630,13 @@ export async function readCodexHookInventory(
           }
           if ((message as { id?: unknown }).id === 1) {
             const userAgent = (message as { result?: { userAgent?: unknown } }).result?.userAgent;
-            const version = hookTrustVersion(userAgent);
+            const version = codexHookTrustVersion(userAgent);
             probe.onVersion?.(version);
             continue;
           }
           if ((message as { id?: unknown }).id !== 2) continue;
           try {
-            finish(() => resolve(parseHookEntries(message)));
+            finish(() => resolve(parseCodexHookEntries(message)));
           } catch (error) {
             finish(() => reject(error as Error));
           }

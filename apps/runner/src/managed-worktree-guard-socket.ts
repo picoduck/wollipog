@@ -107,6 +107,12 @@ export type PolicyHookRelayHandler = (
 export type GuardSocketKind = "path" | "abstract";
 
 const ABSTRACT_NAME_RANDOM_BYTES = 24;
+const ABSTRACT_GUARD_SOCKET_PATTERN = /^@wollipog-guard-[A-Za-z0-9_-]{32}$/u;
+
+/** Generate one fresh 192-bit random abstract-namespace guard socket address. */
+export function generateAbstractGuardSocketAddress(): string {
+  return `${MANAGED_WORKTREE_GUARD_ABSTRACT_PREFIX}wollipog-guard-${randomBytes(ABSTRACT_NAME_RANDOM_BYTES).toString("base64url")}`;
+}
 
 /**
  * One verdict server per session, alive for as long as the runner may launch that session with a
@@ -151,9 +157,16 @@ export class ManagedWorktreeGuardSockets {
   }
 
   /** Listen for this session (idempotent) and return the address the hook command carries, or
-   * throw when it cannot. */
-  ensure(sessionId: string, kind: GuardSocketKind = "path"): Promise<string> {
-    return this.serialized(sessionId, () => this.ensureNow(sessionId, kind));
+   * throw when it cannot. `preferredAbstractAddress` binds one pre-allocated 192-bit abstract
+   * address exclusively to a brand-new session (never overriding an already-listening socket). */
+  ensure(sessionId: string, kind: GuardSocketKind = "path", preferredAbstractAddress?: string): Promise<string> {
+    return this.serialized(sessionId, () => this.ensureNow(sessionId, kind, preferredAbstractAddress));
+  }
+
+  /** Whether this session already has an active listening socket of the given kind. */
+  hasActive(sessionId: string, kind?: GuardSocketKind): boolean {
+    const entry = this.servers.get(sessionId);
+    return !!entry && entry.server.listening && (!kind || entry.kind === kind);
   }
 
   close(sessionId: string): Promise<void> {
@@ -187,7 +200,7 @@ export class ManagedWorktreeGuardSockets {
     (request, signal) => this.policyHookRelay(sessionId, request, signal));
   }
 
-  private async ensureNow(sessionId: string, kind: GuardSocketKind): Promise<string> {
+  private async ensureNow(sessionId: string, kind: GuardSocketKind, preferredAbstractAddress?: string): Promise<string> {
     if (!isSafeSessionFileId(sessionId)) throw new Error("unsafe session id for the guard socket");
     if (kind === "abstract") {
       if (this.platform !== "linux") throw new Error("abstract-namespace sockets exist only on Linux");
@@ -196,7 +209,20 @@ export class ManagedWorktreeGuardSockets {
       // as long as the runner listens on it.
       if (existing?.kind === "abstract" && existing.server.listening) return existing.address;
       await this.closeNow(sessionId);
-      const address = `${MANAGED_WORKTREE_GUARD_ABSTRACT_PREFIX}wollipog-guard-${randomBytes(ABSTRACT_NAME_RANDOM_BYTES).toString("base64url")}`;
+      let address: string;
+      if (preferredAbstractAddress !== undefined) {
+        if (!ABSTRACT_GUARD_SOCKET_PATTERN.test(preferredAbstractAddress)) {
+          throw new Error("invalid pre-allocated abstract guard socket address");
+        }
+        for (const server of this.servers.values()) {
+          if (server.address === preferredAbstractAddress) {
+            throw new Error("pre-allocated abstract guard socket address is already bound to another session");
+          }
+        }
+        address = preferredAbstractAddress;
+      } else {
+        address = generateAbstractGuardSocketAddress();
+      }
       const server = await this.listen(sessionId, address);
       this.servers.set(sessionId, { server, kind, address, identity: null, proven: false });
       return address;

@@ -39,6 +39,8 @@ import {
 } from "./managed-worktree-guard.js";
 import type { ManagedWorktreeProtection } from "./managed-worktree-protection.js";
 import {
+  CODEX_HOOK_TRUST_BYPASS_FLAG,
+  codexArgsHaveCustomHookOrContextFlags,
   codexGuardArgsActive,
   codexGuardCommandString,
   codexGuardConfigOverride,
@@ -55,6 +57,7 @@ import {
   withoutCodexHooksFeatureDisable,
   type CodexHookEntry,
 } from "./codex-managed-worktree-guard.js";
+import type { CodexPrewarmedGuardSlot } from "./codex-guard-slot-pool.js";
 import { deriveCpHttpUrl } from "./runner-credential-file.js";
 import { effectiveClaudePermissionMode } from "./claude-permission.js";
 import {
@@ -1455,11 +1458,39 @@ export function refreshClaudeGuardProtections(
   }
 }
 
+export interface CodexDriverGuardVerification {
+  /** Exact guard command string that must read back enabled + trusted on inline `hooks/list`. */
+  guardCommand: string;
+  /** Exact `-c hooks.PreToolUse=...` override installed on the guarded launch. */
+  guardOverride: string;
+  /** Exact `-c hooks.state=...` trust override installed on the guarded launch. */
+  trustOverride: string;
+  /** When true (Orchestrator launch), every enabled foreign hook fails verification. */
+  isolateForeignHooks: boolean;
+  /** Original arrived args (preserving `--disable hooks` on Orchestrators) for fail-closed fallback. */
+  fallbackArgs: string[];
+  /** Whether the hash came from a live Probe 1 or a strictly one-time pre-warmed slot. */
+  source: "live-probe" | "prewarmed-slot";
+  /** Whether a caller-supplied `--dangerously-bypass-hook-trust` was replaced. */
+  replacedExplicitBypass: boolean;
+  sessionId: string;
+  log?: (message: string) => void;
+  /**
+   * When `source === "prewarmed-slot"` and inline verification detects drift (CLI upgrade,
+   * hash mismatch, foreign hook injection), re-provisions once via live Probe 1 for this exact
+   * session's `cwd`/`args`/`env` before failing closed to `fallbackArgs`.
+   */
+  reprovisionLive?: (onProcess?: (proof: Promise<boolean>) => void) => Promise<CodexGuardProvisioning>;
+}
+
 export interface CodexGuardProvisioning {
   /** The argv proven for this spawn, using hash trust or the TUI-only legacy bypass. */
   args: string[];
-  /** Whether the guard really is in `args`, read back from the argv itself. */
+  /** Whether the guard really is in `args`, read back from the argv itself (false when
+   * `guardVerification` defers read-back verification to `CodexAppServerDriver` before `thread/start`). */
   guardActive: boolean;
+  /** Present when `codex-app-server` verifies `hooks/list` inline before `thread/start` (ADR 0012). */
+  guardVerification?: CodexDriverGuardVerification;
   /** Why the guard is not active, worded for the person opening the TUI. */
   reason?: string;
 }
@@ -1507,6 +1538,22 @@ export async function provisionCodexGuard(
      * prove it is returned exactly as it arrived, `--disable hooks` and all.
      */
     isolateForeignHooks?: boolean;
+    /**
+     * For `codex-app-server` structured launches only: skip spawning the second throwaway
+     * `codex app-server` read-back probe and instead return `guardVerification` so the driver
+     * proves `enabled` + `trusted` (+ foreign-hook isolation) inline via `hooks/list` on the
+     * session's own `codex app-server` strictly before `thread/start` (ADR 0012).
+     */
+    deferTrustVerificationToDriver?: boolean;
+    /**
+     * Optional strictly one-time pre-warmed guard slot whose abstract socket has just been bound
+     * exclusively to `spec.sessionId`. Used only when `deferTrustVerificationToDriver` is true,
+     * `guardSocket` matches the slot's abstract address, and `spec.args` carries no custom hook
+     * or context flags; inline `hooks/list` proves trust and foreign-hook isolation before `thread/start`.
+     */
+    prewarmedSlot?: CodexPrewarmedGuardSlot;
+    /** Called if inline verification rejects a pre-warmed slot (e.g. CLI upgrade or hash drift). */
+    onPrewarmedSlotDrift?: () => void;
   },
   log: (message: string) => void,
   host: ClaudeHookHost = defaultClaudeHookHost(),
@@ -1539,18 +1586,25 @@ export async function provisionCodexGuard(
     return inactive("Codex hook injection is not supported on Windows");
   }
   const protectionsFile = claudeHookSessionProtectionsPath(host.configDir, spec.sessionId);
+  const deferToDriver = config.deferTrustVerificationToDriver === true && !isTui;
+  const fromMemory = guardAnswersFromMemory(config.guardSocket);
+  const eligiblePrewarmedSlot = deferToDriver && fromMemory && config.prewarmedSlot &&
+    config.guardSocket === config.prewarmedSlot.socketAddress &&
+    !codexArgsHaveCustomHookOrContextFlags(args)
+    ? config.prewarmedSlot
+    : undefined;
   let override: string;
   let guardCommand: string;
   try {
     const launch = runnerReentryCommand(host, MANAGED_WORKTREE_GUARD_MODE);
-    const fromMemory = guardAnswersFromMemory(config.guardSocket);
+    const effectiveProtectionsFile = eligiblePrewarmedSlot?.protectionsFile ?? protectionsFile;
     // The protections path stays in the command either way: it is what the guard-state veto takes
     // the hook state directory from, and a sidecar given a socket never opens it.
     const hookLaunch = {
       command: launch.command,
       args: [
         ...launch.args,
-        "--protections", protectionsFile,
+        "--protections", effectiveProtectionsFile,
         ...(fromMemory ? [MANAGED_WORKTREE_GUARD_SOCKET_FLAG, config.guardSocket!] : []),
       ],
     };
@@ -1578,12 +1632,53 @@ export async function provisionCodexGuard(
     }
     // Codex, like Claude, treats a hook that fails to START as a failed hook and runs the call.
     const verdict = verifiedGuardLaunch(
-      { launch, protectionsFile, protections: config.protections },
+      { launch, protectionsFile: effectiveProtectionsFile, protections: config.protections },
       config.verifyGuardLaunch,
     );
     if (!verdict.ok) return inactive(`the guard's launch self-test failed (${verdict.reason})`);
   } catch (error) {
     return inactive(`the guard could not be provisioned (${(error as Error).message})`);
+  }
+
+  // Fast path for warm `codex-app-server` launches with a strictly single-use pre-warmed slot:
+  // skip both pre-launch probe spawns and verify `hooks/list` inline on the session's own
+  // `codex app-server` strictly before `thread/start`. Any binary/config/hook drift fails closed
+  // before `thread/start` and falls back via `reprovisionLive`.
+  if (eligiblePrewarmedSlot && eligiblePrewarmedSlot.override === override &&
+      eligiblePrewarmedSlot.guardCommand === guardCommand) {
+    try {
+      // Validate launch flags are probeable (rejects --profile, --remote, --worktree, etc.).
+      codexHookInventoryProbe({ ...spec, args }, config.cwd, override);
+      const guarded = codexGuardLaunchArgs(args, override, eligiblePrewarmedSlot.trustOverride);
+      if (codexGuardArgsActive(guarded, override, eligiblePrewarmedSlot.trustOverride)) {
+        return {
+          args: guarded,
+          guardActive: false,
+          guardVerification: {
+            guardCommand,
+            guardOverride: override,
+            trustOverride: eligiblePrewarmedSlot.trustOverride,
+            isolateForeignHooks: isolate,
+            fallbackArgs: arrived,
+            source: "prewarmed-slot",
+            replacedExplicitBypass: arrived.includes(CODEX_HOOK_TRUST_BYPASS_FLAG),
+            sessionId: spec.sessionId,
+            log,
+            reprovisionLive: (onProcess) => {
+              config.onPrewarmedSlotDrift?.();
+              return provisionCodexGuard(
+                spec,
+                { ...config, prewarmedSlot: undefined, onPrewarmedSlotDrift: undefined, onProcess },
+                log,
+                host,
+              );
+            },
+          },
+        };
+      }
+    } catch {
+      // Fall through to live Probe 1 so normal error reporting / validation applies.
+    }
   }
   let codexVersion: string | undefined;
   const readInventory = (probe: Parameters<typeof readCodexHookInventory>[0]) => {
@@ -1644,6 +1739,29 @@ export async function provisionCodexGuard(
       const trustOverride = codexGuardTrustOverride(entries, guardCommand);
       if (!trustOverride) throw new Error("Codex reported no content hash for the runner's PreToolUse hook, so it cannot be trusted");
       const launchArgs = isolate ? isolatedArgs() : args;
+      if (deferToDriver) {
+        // Defer read-back trust & foreign-hook isolation proof to the session's own
+        // `codex app-server` inline `hooks/list` call strictly before `thread/start`.
+        const guarded = codexGuardLaunchArgs(launchArgs, override, trustOverride);
+        if (!codexGuardArgsActive(guarded, override, trustOverride)) {
+          throw new Error("a later hooks.PreToolUse override in the launch arguments would replace the guard");
+        }
+        return {
+          args: guarded,
+          guardActive: false,
+          guardVerification: {
+            guardCommand,
+            guardOverride: override,
+            trustOverride,
+            isolateForeignHooks: isolate,
+            fallbackArgs: arrived,
+            source: "live-probe",
+            replacedExplicitBypass: arrived.includes(CODEX_HOOK_TRUST_BYPASS_FLAG),
+            sessionId: spec.sessionId,
+            log,
+          },
+        };
+      }
       try {
         entries = await readInventory(codexHookInventoryProbe(
           { ...spec, args: launchArgs }, config.cwd, override, undefined, trustOverride,

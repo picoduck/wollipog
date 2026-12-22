@@ -137,7 +137,8 @@ import {
   runnerSettingsArgument,
   sweepClaudeHookFiles,
 } from "./hook-settings.js";
-import { CODEX_GUARD_DRIVERS } from "./codex-managed-worktree-guard.js";
+import { CODEX_GUARD_DRIVERS, codexArgsHaveCustomHookOrContextFlags } from "./codex-managed-worktree-guard.js";
+import { CodexGuardSlotPool, type CodexPrewarmedGuardSlot } from "./codex-guard-slot-pool.js";
 import {
   ManagedWorktreeGuardSockets,
   managedWorktreeGuardSocketDirectory,
@@ -668,22 +669,26 @@ function warmUnsandboxedGuardLaunch(): Promise<void> {
   return unsandboxedGuardWarmup;
 }
 
+const codexGuardSlotPool = new CodexGuardSlotPool({ log });
+
 async function memoryGuardSocket(
   meta: Pick<SessionMeta, "sessionId" | "context" | "executionTarget" | "worktreePath" | "repoPath">,
   protections: () => readonly ManagedWorktreeProtection[],
+  preferredAbstractAddress?: string,
+  protectionsFileOverride?: string,
 ): Promise<string | undefined> {
   if (sandboxHidesGuardState || process.platform !== "linux" || meta.context.kind !== "native" ||
       (meta.executionTarget && meta.executionTarget.adapter !== "host")) return undefined;
   try {
     if (unsandboxedGuardWarmup) await unsandboxedGuardWarmup;
-    const address = await guardSockets.ensure(meta.sessionId, "abstract");
+    const address = await guardSockets.ensure(meta.sessionId, "abstract", preferredAbstractAddress);
     if (guardSockets.isProven(meta.sessionId, address)) return address;
     // The probe is refused only after the runner has loaded this session's list, so the list has
     // to exist first. It is the live one, which provisioning is about to set again anyway.
     seedManagedWorktreeGuardMemory(meta.sessionId, protections());
     const launch = runnerReentryCommand(claudeHookHost, MANAGED_WORKTREE_GUARD_MODE);
     const launchKey = unsandboxedGuardLaunchIdentity(launch, claudeHookHost);
-    const protectionsFile = claudeHookSessionProtectionsPath(claudeHookHost.configDir, meta.sessionId);
+    const protectionsFile = protectionsFileOverride ?? claudeHookSessionProtectionsPath(claudeHookHost.configDir, meta.sessionId);
     const cwd = meta.worktreePath ?? meta.repoPath;
     const verdict = launchKey !== null && provenUnsandboxedGuardLaunchKey === launchKey
       ? await verifyManagedWorktreeGuardSocketDirect(address, protectionsFile, cwd, 5_000)
@@ -1586,6 +1591,7 @@ const sessions: SessionManager = new SessionManager(() => {}, log, store, config
       : null;
     codexPromptsPromise?.catch(() => {});
     let codexLaunchArgs: string[] | undefined;
+    let codexGuardVerification: import("./hook-settings.js").CodexDriverGuardVerification | undefined;
     if (CODEX_GUARD_DRIVERS.has(meta.driver)) {
       // Prepare the exact plugin inventory before guard enumeration, without persisting default
       // plugin flags into the session (which would freeze them across subsequent launches).
@@ -1597,8 +1603,24 @@ const sessions: SessionManager = new SessionManager(() => {}, log, store, config
       }
       log(JSON.stringify({ event: "provider_plugin_inheritance_prepared", entryPoint: "session_launch",
         sessionId: meta.sessionId, provider: "codex" }));
+      const deferToDriver = meta.driver === "codex-app-server";
+      const canClaimPrewarmedSlot = deferToDriver && !sandboxHidesGuardState &&
+        process.platform === "linux" && meta.context.kind === "native" &&
+        (!meta.executionTarget || meta.executionTarget.adapter === "host") &&
+        !guardSockets.hasActive(meta.sessionId, "abstract") &&
+        !codexArgsHaveCustomHookOrContextFlags(inheritedPluginArgs);
+      const claimedSlot: CodexPrewarmedGuardSlot | undefined = canClaimPrewarmedSlot
+        ? codexGuardSlotPool.claim(meta.command, claudeHookHost) ?? undefined
+        : undefined;
       const codexGuardSocket = await memoryGuardSocket(
-        meta, () => sessions.managedWorktreeGuardProtections(meta));
+        meta,
+        () => sessions.managedWorktreeGuardProtections(meta),
+        claimedSlot?.socketAddress,
+        claimedSlot?.protectionsFile,
+      );
+      const activeSlot = claimedSlot && codexGuardSocket === claimedSlot.socketAddress
+        ? claimedSlot
+        : undefined;
       // Read protections fresh after awaiting socket setup so any worktree created concurrently
       // while preparing this launch is included in the installed guard.
       const codexProtections = sessions.managedWorktreeGuardProtections(meta);
@@ -1609,15 +1631,24 @@ const sessions: SessionManager = new SessionManager(() => {}, log, store, config
           cwd: meta.worktreePath ?? meta.repoPath,
           ...(codexGuardSocket ? { guardSocket: codexGuardSocket } : {}),
           isolateForeignHooks: isOrchestratorLaunch(meta),
+          deferTrustVerificationToDriver: deferToDriver,
+          ...(activeSlot ? {
+            prewarmedSlot: activeSlot,
+            onPrewarmedSlotDrift: () => codexGuardSlotPool.invalidate(meta.command, claudeHookHost),
+          } : {}),
           onProcess: (proof) => cancellation?.providerHome?.onProcess(proof),
         },
         log,
         claudeHookHost,
       );
       codexLaunchArgs = codexGuard.args;
-      if (!codexGuard.guardActive) {
+      codexGuardVerification = codexGuard.guardVerification;
+      if (!codexGuard.guardActive && !codexGuard.guardVerification) {
         log(`Codex managed worktree guard ${meta.sessionId}: not active for this session ` +
           `(${codexGuard.reason ?? "unknown"}); escalations stay with the user`);
+      } else if (deferToDriver && !sandboxHidesGuardState && process.platform === "linux" &&
+          meta.context.kind === "native" && (!meta.executionTarget || meta.executionTarget.adapter === "host")) {
+        codexGuardSlotPool.scheduleWarm(meta.command, claudeHookHost, meta.env?.PATH ?? process.env.PATH ?? "");
       }
     }
     const commandPreparation = claudeSlashCatalogPromise
@@ -1642,6 +1673,7 @@ const sessions: SessionManager = new SessionManager(() => {}, log, store, config
         meta.driver === "claude-code" &&
         (commandPreparation.outcome === "updated" || commandPreparation.outcome === "cleared"),
       ...(codexLaunchArgs ? { codexLaunchArgs } : {}),
+      ...(codexGuardVerification ? { codexGuardVerification } : {}),
       sessionCommandCatalogProvenance: JSON.stringify(meta.sessionSlashCommandProvenance ?? null),
       ...(codexPrompts.outcome !== "not_applicable" ? { codexPrompts: launchPrompts } : {}),
       ...antigravity,
@@ -5156,7 +5188,7 @@ function shutdown(exitCode = 0): void {
     sessionsCleanlyShutDown = sessions.shutdownAll();
   });
   bestEffort("dispose shells", () => shells.dispose());
-  bestEffort("close guard sockets", () => { void guardSockets.closeAll(); });
+  bestEffort("close guard sockets", () => { codexGuardSlotPool.shutdown(); void guardSockets.closeAll(); });
   // The FIFO channels close synchronously: their directories are unlistable, so one left behind
   // would block an ordinary recursive delete of the data directory until the next startup sweep.
   bestEffort("close Agent Control relays", () => { void agentControlRelays.closeAll(); agentControlFifoRelays?.closeAllNow(); });
