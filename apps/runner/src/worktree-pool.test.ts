@@ -349,6 +349,31 @@ test("WorktreePool refuses branches checked out elsewhere on exact, unborn, and 
         "rollback must never delete a branch ref out from under another worktree holding it",
       );
     }
+
+    // 6. Failed onBeforeMove on createBranchOnly: even if another worktree switches to the branch
+    // after slot removal, pool rollback retains the ref and never leaves that worktree unborn.
+    const switchOtherWt = join(root, "operator-before-move-switch");
+    const beforeMoveDest = join(dataDir, "worktrees", "before-move-dest");
+    await git(repo, "worktree", "add", "-q", "--detach", switchOtherWt, v2Commit);
+    await pool.warmNow(repo, v2Commit);
+    await assert.rejects(
+      pool.claimForBranch({
+        repoPath: repo,
+        targetCommit: v2Commit,
+        branch: "feat/before-move-rollback",
+        destPath: beforeMoveDest,
+        createBranchOnly: true,
+        autoReplenish: false,
+        onBeforeMove: async () => {
+          throw new Error("forced before-move failure");
+        },
+      }),
+      /forced before-move failure/,
+    );
+    await git(switchOtherWt, "switch", "-q", "feat/before-move-rollback");
+    assert.equal((await git(switchOtherWt, "symbolic-ref", "HEAD")).trim(), "refs/heads/feat/before-move-rollback");
+    assert.equal((await git(switchOtherWt, "rev-parse", "--verify", "HEAD")).trim(), v2Commit);
+    assert.equal(existsSync(beforeMoveDest), false);
   } finally {
     await pool.shutdown();
     rmSync(root, { recursive: true, force: true });

@@ -708,20 +708,11 @@ export class WorktreePool {
       const slot = this.popSlot(key, params.targetCommit);
       if (!slot) return null;
       let cleanedOrMoved = false;
-      let createdExclusiveBranch = false;
       let attachedHeadOnSlot = false;
       const cleanupUnmovedSlot = async (): Promise<void> => {
         if (cleanedOrMoved) return;
         cleanedOrMoved = true;
         await this.discardSlot(slot);
-        if (createdExclusiveBranch) {
-          // Only delete the newly created ref if no other worktree has attached to it meanwhile;
-          // otherwise deleting it would turn another worktree's valid checkout into an unborn branch.
-          const heldElsewhere = await this.findAttachedBranchWorktree(params.repoPath, branchRef).catch(() => "unknown");
-          if (!heldElsewhere) {
-            await gitNative(params.repoPath, ["update-ref", "-d", branchRef, params.targetCommit], 15_000).catch(() => undefined);
-          }
-        }
       };
 
       try {
@@ -779,8 +770,10 @@ export class WorktreePool {
         if (params.createBranchOnly) {
           // Atomically reserve the new branch BEFORE stamping rollback proof or moving files into
           // destPath, so a concurrent branch creation fails closed without touching destPath.
+          // Like cold `materializeWorktree`, a later rollback discards the unmoved slot and retains
+          // the ref rather than issuing an unlocked `update-ref -d` that could delete a branch
+          // another worktree just switched to; `SessionManager`'s creation rollback handles ref cleanup.
           await gitNative(params.repoPath, ["update-ref", branchRef, params.targetCommit, zeroOid], 30_000);
-          createdExclusiveBranch = true;
         } else {
           // Delegate branch creation/reset on the detached slot directly to Git's native
           // `branch -f --no-track`, which atomically enforces every existing worktree branch
@@ -791,13 +784,14 @@ export class WorktreePool {
 
         // Before attaching HEAD on `slot.path`, re-check `worktree list` while `slot.path` is still
         // detached so a concurrent switch in another worktree cannot leave two worktrees attached
-        // to `branchRef` (and `cleanupUnmovedSlot` leaves the ref intact if another worktree owns it).
+        // to `branchRef`.
         let racedAt: string | null;
         try {
           const postCreateList = await gitNative(params.repoPath, ["worktree", "list", "--porcelain", "-z"], 15_000);
           racedAt = findCheckedOutBranchWorktree(postCreateList, branchRef);
-        } catch {
+        } catch (error) {
           await cleanupUnmovedSlot();
+          if (params.createBranchOnly) throw error;
           return null;
         }
         if (racedAt) {
@@ -815,9 +809,9 @@ export class WorktreePool {
         try {
           await gitNative(params.repoPath, ["worktree", "move", slot.path, params.destPath], 60_000);
         } catch {
-          // Move failed before destination was populated; discard slot and release our exclusive branch.
+          // Move failed before destination was populated; discard slot cleanly.
           await cleanupUnmovedSlot();
-          if (params.onBeforeMove) {
+          if (params.onBeforeMove || params.createBranchOnly) {
             throw new Error("failed to move pre-warmed worktree slot into destination");
           }
           return null;
@@ -836,7 +830,7 @@ export class WorktreePool {
         return { commit: params.targetCommit, exactCommitHit };
       } catch (error) {
         if (!cleanedOrMoved) {
-          if (attachedHeadOnSlot || createdExclusiveBranch) {
+          if (attachedHeadOnSlot) {
             await cleanupUnmovedSlot();
           } else {
             this.trackCleanup(cleanupUnmovedSlot());
