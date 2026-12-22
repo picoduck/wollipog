@@ -1,5 +1,6 @@
 import { CAMPAIGN_SCOPE_OWNER_REVIEW_REASONS, issueClosureDeliveryGap, knownProviderCommandHomeWriteSeparation } from "@wollipog/protocol";
 import { validCampaignLaunchDisclosure, ownerResourceLabel, campaignPublicationTitle, DEFAULT_AGENT_QUESTION_PREFERENCE, isAgentQuestionPreference } from "@wollipog/protocol";
+import { DEFAULT_DICTATION_SETTINGS, parseDictationSettings, type DictationSettings } from "@wollipog/protocol";
 import { assistantDecisionCategory, ciRerunSubject, isRequesterForgeDecisionCategory,
   releaseDecisionSubject, type AssistantDecisionHistoryPage, type AssistantDecisionOutcome } from "@wollipog/protocol";
 import { withoutProviderAccountNames } from "./agent-account-view.js";
@@ -3239,6 +3240,14 @@ CREATE TABLE IF NOT EXISTS orchestrator_settings (
 CREATE TABLE IF NOT EXISTS artifact_upload_settings (
   user_id TEXT PRIMARY KEY,
   preference TEXT NOT NULL CHECK (preference IN ('manual','wollipog_automatic','external_hosting')),
+  FOREIGN KEY (user_id) REFERENCES identity_users(user_id) ON DELETE CASCADE
+);
+
+-- Voice dictation choices: one JSON DictationSettings per person, and no row means the defaults.
+-- The OpenRouter keys are never here; dictation-keys.ts keeps them in files of their own.
+CREATE TABLE IF NOT EXISTS dictation_settings (
+  user_id TEXT PRIMARY KEY,
+  settings TEXT NOT NULL,
   FOREIGN KEY (user_id) REFERENCES identity_users(user_id) ON DELETE CASCADE
 );
 
@@ -13589,6 +13598,24 @@ export class ControlPlaneDb {
     if (!["manual", "wollipog_automatic", "external_hosting"].includes(preference)) throw new Error("invalid artifact upload preference");
     this.stmt(`INSERT INTO artifact_upload_settings (user_id, preference) VALUES (?, ?)
       ON CONFLICT(user_id) DO UPDATE SET preference=excluded.preference`).run(userId, preference);
+  }
+
+  /** A person's voice dictation choices: the defaults until they save any. */
+  dictationSettings(userId: string): DictationSettings {
+    const row = this.stmt("SELECT settings FROM dictation_settings WHERE user_id=?").get(userId) as { settings: string } | undefined;
+    if (!row) return DEFAULT_DICTATION_SETTINGS;
+    try {
+      return parseDictationSettings(JSON.parse(row.settings)) ?? DEFAULT_DICTATION_SETTINGS;
+    } catch {
+      return DEFAULT_DICTATION_SETTINGS;
+    }
+  }
+
+  setDictationSettings(userId: string, value: DictationSettings): void {
+    const settings = parseDictationSettings(value);
+    if (!settings) throw new Error("invalid dictation settings");
+    this.stmt(`INSERT INTO dictation_settings (user_id, settings) VALUES (?, ?)
+      ON CONFLICT(user_id) DO UPDATE SET settings=excluded.settings`).run(userId, JSON.stringify(settings));
   }
 
   /** A user's Agent Questions preference (#5197): Structured Questions until they choose. */
