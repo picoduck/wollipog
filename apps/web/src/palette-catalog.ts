@@ -9,7 +9,7 @@ import { deviceToken } from "./device-token.js";
  * opening the palette used to repeat it every time. The result is kept per API client and
  * credential for PALETTE_CATALOG_MAX_AGE_MS, so archived entries may lag by up to that long.
  *
- * The live store outranks it: the store reports each session its socket speaks for through
+ * The live store outranks it: the store reports every session a message settles through
  * supersedePaletteSessions, and the palette lists an unarchived row from here only while the store
  * has no current inventory.
  */
@@ -29,8 +29,8 @@ interface CatalogEntry {
   credential: string | null;
   catalog: PaletteCatalog | null;
   inflight: Promise<void> | null;
-  /** Sessions the socket spoke for during the read, whose answer may be older than that. */
-  superseded: Set<string>;
+  /** What the store settled during the read, whose answer may be older than that. */
+  superseded: { ids: Set<string>; allLive: boolean };
 }
 
 const catalogs = new Map<CatalogClient, CatalogEntry>();
@@ -69,11 +69,13 @@ export function refreshPaletteCatalog(client: CatalogClient, now = Date.now()): 
     if (!inflight && !(catalog && now < catalog.expiresAt)) catalogs.delete(other);
   }
   // A read still in flight for a replaced credential settles into its own detached entry.
-  const entry: CatalogEntry = { credential: deviceToken(), catalog: null, inflight: null, superseded: new Set() };
+  const entry: CatalogEntry = { credential: deviceToken(), catalog: null, inflight: null, superseded: { ids: new Set(), allLive: false } };
   catalogs.set(client, entry);
   const inflight = client.listAllSessions().then(({ sessions }) => {
+    const { ids, allLive } = entry.superseded;
     entry.catalog = {
-      sessions: new Map(sessions.filter(({ id }) => !entry.superseded.has(id)).map((session) => [session.id, session])),
+      sessions: new Map(sessions.filter((session) => !ids.has(session.id) && (session.archived || !allLive))
+        .map((session) => [session.id, session])),
       expiresAt: now + PALETTE_CATALOG_MAX_AGE_MS,
     };
   }).finally(() => {
@@ -84,16 +86,22 @@ export function refreshPaletteCatalog(client: CatalogClient, now = Date.now()): 
   return inflight;
 }
 
-/** Drop sessions the live store now speaks for, because it removed them or holds a newer copy, so
- * that an older one cannot come back after the store lets go of it. */
-export function supersedePaletteSessions(ids: readonly string[]): void {
+/** Drop sessions the live store has settled, because it removed them or holds a newer copy, so that
+ * an older one cannot come back after the store lets go of it. `allLive` drops every unarchived one:
+ * a complete inventory settles those it omits too. */
+export function supersedePaletteSessions(ids: readonly string[], allLive = false): void {
   let dropped = false;
   for (const entry of catalogs.values()) {
-    if (entry.inflight) for (const id of ids) entry.superseded.add(id);
+    if (entry.inflight) {
+      for (const id of ids) entry.superseded.ids.add(id);
+      entry.superseded.allLive ||= allLive;
+    }
     const { catalog } = entry;
-    if (!catalog || !ids.some((id) => catalog.sessions.has(id))) continue;
+    if (!catalog) continue;
     const sessions = new Map(catalog.sessions);
     for (const id of ids) sessions.delete(id);
+    if (allLive) for (const session of catalog.sessions.values()) if (!session.archived) sessions.delete(session.id);
+    if (sessions.size === catalog.sessions.size) continue;
     entry.catalog = { ...catalog, sessions };
     dropped = true;
   }

@@ -3,7 +3,7 @@ import { DialogReturnFocusContext } from "./dialog-return-focus.js";
 import { useApi } from "../api-context.js";
 import { deviceToken } from "../device-token.js";
 import { useCredentialEpoch } from "../use-credential-epoch.js";
-import { usePaletteCatalog } from "../palette-catalog.js";
+import { cachedPaletteCatalog, usePaletteCatalog } from "../palette-catalog.js";
 import { useStoreActions, useStoreSelector, type View } from "../store.js";
 import {
   paletteSections,
@@ -281,8 +281,9 @@ export function CommandPalette({ initialQuery = "", onClose, onOpenShortcuts }: 
       return;
     }
     if (entry.view.name === "session") {
-      // The store's own copy is live; only one it lacks is loaded into it.
-      const session = sessions.has(entry.view.id) ? undefined : known.get(entry.view.id);
+      // The store's own copy is live; only one it lacks is loaded into it. Asked for again here,
+      // because a row can still be on screen when its catalog expires or loses it.
+      const session = sessions.has(entry.view.id) ? undefined : cachedPaletteCatalog(api)?.sessions.get(entry.view.id);
       if (session) loadSession(session);
     }
     // "Sessions" is a destination pick, so it opens the persisted list/board mode.

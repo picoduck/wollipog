@@ -2047,6 +2047,8 @@ export class Store {
     let next = reducer(this.state, action);
     if (action.type === "msg") {
       const msg = action.msg;
+      // A page the reducer refused belongs to no current snapshot and settles nothing.
+      if (msg.type !== "session_snapshot_page" || next !== this.state) supersedePaletteCatalog(msg);
       // Projected questions omit schemas. Reconciliation checks their occurrence only,
       // retaining drafts until a full detail read can validate the schema.
       if (msg.type === "session_upsert") {
@@ -2998,6 +3000,21 @@ export class Store {
   removeShellOutput = (shellId: string): void => this.dispatch({ type: "shell_output_removed", shellId });
 }
 
+/** Tell the palette's cached list which sessions this message settles, wherever it came from: a
+ * socket frame, or a local change such as deleting an archived session. */
+function supersedePaletteCatalog(msg: ControlPlaneToUi): void {
+  if (msg.type === "session_removed") {
+    supersedePaletteSessions([msg.sessionId]);
+    return;
+  }
+  const sessions = msg.type === "session_upsert" ? [msg.session]
+    : msg.type === "snapshot" || msg.type === "session_snapshot_page" ? msg.sessions : [];
+  // A complete inventory also settles the live sessions it leaves out.
+  const allLive = msg.type === "snapshot" ? msg.sessionsComplete !== false
+    : msg.type === "session_snapshot_page" && msg.complete;
+  supersedePaletteSessions(sessions.filter((session) => !session.archived).map((session) => session.id), allLive);
+}
+
 const StoreContext = createContext<Store | null>(null);
 
 const defaultUiConnection = createBrowserUiConnection({
@@ -3182,7 +3199,6 @@ export function StoreProvider({
             }
           } else if (msg.type === "session_removed") {
             backgroundInventories.delete(msg.sessionId);
-            supersedePaletteSessions([msg.sessionId]);
           }
           store.receiveFrame(msg, Date.now());
           if (msg.type === "assistant_thread_upsert") announceAssistantThread(msg.thread);
@@ -3191,7 +3207,6 @@ export function StoreProvider({
             : msg.type === "session_upsert"
               ? [msg.session]
               : [];
-          supersedePaletteSessions(sessions.filter((session) => !session.archived).map((session) => session.id));
           const completeInventory = msg.type === "snapshot" && msg.sessionsComplete !== false ||
             msg.type === "session_snapshot_page" && msg.complete;
           sendDueBackgroundObservations(msg.type === "session_snapshot_page" && msg.complete

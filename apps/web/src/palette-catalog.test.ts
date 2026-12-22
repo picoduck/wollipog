@@ -99,3 +99,18 @@ test("sessions the store speaks for leave the catalog, including during a read",
   supersedePaletteSessions(["c"]);
   assert.deepEqual(ids(api), ["b"]);
 });
+
+test("a complete inventory settles every live session, including during a read", async () => {
+  const live = { ...session("live"), archived: false };
+  let finish!: (value: { sessions: SessionView[] }) => void;
+  const during = client([() => new Promise((resolve) => { finish = resolve; })]);
+  const after = client([async () => ({ sessions: [live, session("old")] })]);
+  await refreshPaletteCatalog(after);
+  assert.deepEqual(ids(after), ["live", "old"]);
+  const read = refreshPaletteCatalog(during);
+  supersedePaletteSessions([], true);
+  finish({ sessions: [live, session("old")] });
+  await read;
+  assert.deepEqual(ids(during), ["old"]);
+  assert.deepEqual(ids(after), ["old"]);
+});

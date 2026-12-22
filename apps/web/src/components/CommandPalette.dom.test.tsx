@@ -9,7 +9,7 @@ import type { ApiClient } from "../api.js";
 import { DEVICE_TOKEN_CHANGED_EVENT, storeDeviceToken } from "../device-token.js";
 import { ApiProvider } from "../api-context.js";
 import type { View, ViewNavigation } from "../navigation.js";
-import { StoreProvider, useStoreSelector } from "../store.js";
+import { StoreProvider, useStoreActions, useStoreSelector } from "../store.js";
 import { UI_SOCKET_OPEN, type UiConnectionRuntime, type UiSocket } from "../ui-transport.js";
 import { installDomTestCleanup } from "../dom-test-cleanup.js";
 import { assertNoDomNode } from "../dom-test-assertions.js";
@@ -124,8 +124,10 @@ async function mount(options: {
     }),
   } as unknown as ApiClient;
   let currentView: View | null = null;
+  let dispatch!: ReturnType<typeof useStoreActions>["dispatch"];
   let storedSessions: ReadonlyMap<string, SessionView> | null = null;
   function ViewProbe() {
+    dispatch = useStoreActions().dispatch;
     currentView = useStoreSelector((state) => state.view);
     storedSessions = useStoreSelector((state) => state.sessions);
     return null;
@@ -183,6 +185,7 @@ async function mount(options: {
   return {
     doc,
     socket,
+    dispatch: (action: Parameters<typeof dispatch>[0]) => dispatch(action),
     stored: (id: string) => storedSessions?.get(id),
     searches,
     view: () => currentView,
@@ -609,12 +612,50 @@ test("live sessions come from the catalog while the store has no current invento
   await h.key(h.doc.body, "k", { ctrlKey: true });
   await h.type("Write the docs");
   assert.match(text(), /repo · /, "before the first snapshot");
-  await act(async () => { h.socket.push(snapshot(SESSIONS.filter(({ id }) => id === "s-other"))); });
-  assert.doesNotMatch(text(), /repo · /, "the snapshot says it is gone");
-  await act(async () => { h.socket.onclose?.({ code: 1006 }); });
-  assert.match(text(), /repo · /, "after the socket closed");
   await h.key(h.input(), "Enter");
   assert.equal(h.stored("s-docs")?.title, "Write the docs");
+});
+
+test("a live session a complete snapshot omits does not come back when the socket drops", async () => {
+  const h = await mount();
+  const text = () => h.palette()?.textContent ?? "";
+  await h.key(h.doc.body, "k", { ctrlKey: true });
+  await h.type("Write the docs");
+  await act(async () => { h.socket.push(snapshot(SESSIONS.filter(({ id }) => id !== "s-docs"))); });
+  assert.doesNotMatch(text(), /repo · /);
+  await act(async () => { h.socket.onclose?.({ code: 1006 }); });
+  assert.doesNotMatch(text(), /repo · /, "after the socket closed");
+  await h.key(h.input(), "Enter");
+  assert.equal(h.stored("s-docs"), undefined);
+});
+
+test("deleting an archived session here removes it from the next palette, without a socket frame", async () => {
+  let reads = 0;
+  const h = await mount({
+    catalog: async () => { reads += 1; return { sessions: [session("s-old", "Old archived plan", { archived: true })] }; },
+  });
+  await h.key(h.doc.body, "k", { ctrlKey: true });
+  await h.type("Old archived");
+  assert.match(h.palette()!.textContent!, /repo · /);
+  await h.key(h.input(), "Escape");
+  // What Archived Sessions dispatches once its delete succeeds.
+  await act(async () => { h.dispatch({ type: "msg", msg: { type: "session_removed", sessionId: "s-old" } }); });
+  await h.key(h.doc.body, "k", { ctrlKey: true });
+  await h.type("Old archived");
+  assert.equal(reads, 1);
+  assert.doesNotMatch(h.palette()!.textContent!, /repo · /);
+});
+
+test("a row still on screen after its catalog expired opens without entering the store", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: 1_000_000 });
+  const h = await mount({ catalog: async () => ({ sessions: [session("s-old", "Old archived plan", { archived: true })] }) });
+  await h.key(h.doc.body, "k", { ctrlKey: true });
+  await h.type("Old archived");
+  assert.match(h.palette()!.textContent!, /repo · /);
+  t.mock.timers.setTime(1_000_000 + PALETTE_CATALOG_MAX_AGE_MS);
+  await h.key(h.input(), "Enter");
+  assert.deepEqual(h.view(), { name: "session", id: "s-old" });
+  assert.equal(h.stored("s-old"), undefined);
 });
 
 test("archived sessions leave an open palette when their catalog expires", async (t) => {
