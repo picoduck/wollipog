@@ -398,6 +398,147 @@ test("WorktreePool supports SHA-256 Git repositories for createRequestedWorktree
   }
 });
 
+test("WorktreePool refuses branches reserved by an in-progress rebase on both exact and stale slots", { skip: !HAVE_GIT }, async () => {
+  const root = mkdtempSync(join(tmpdir(), "wollipog-wtpool-rebase-"));
+  const dataDir = join(root, "data");
+  const pool = new WorktreePool({ dataDir, warmDebounceMs: 0 });
+  try {
+    const { repo, initialCommit } = await initRepoWithOrigin(root);
+    // Create agent/s_rebasing in operatorWt with one commit, merge into main, then advance main.
+    const operatorWt = join(root, "operator-rebase");
+    await git(repo, "worktree", "add", "-qb", "agent/s_rebasing", operatorWt, initialCommit);
+    writeFileSync(join(operatorWt, "rebase-file.txt"), "one\n");
+    await git(operatorWt, "add", "rebase-file.txt");
+    await git(operatorWt, "commit", "-qm", "feature");
+    const branchTip = (await git(operatorWt, "rev-parse", "HEAD")).trim();
+    await git(repo, "merge", "-q", "--ff-only", branchTip);
+    await git(repo, "commit", "-qm", "next", "--allow-empty");
+    const nextCommit = (await git(repo, "rev-parse", "HEAD")).trim();
+
+    // Pause an interactive rebase of agent/s_rebasing in operatorWt (detached HEAD + rebase-merge/head-name).
+    await execFile("git", ["-C", operatorWt, "rebase", "-i", initialCommit], {
+      env: { ...process.env, GIT_SEQUENCE_EDITOR: "sed -i '1s/^pick/edit/'" },
+      timeout: 30_000,
+    });
+    const opGitDir = (await git(operatorWt, "rev-parse", "--path-format=absolute", "--git-dir")).trim();
+    assert.equal(existsSync(join(opGitDir, "rebase-merge", "head-name")), true, "rebase must be in progress");
+
+    // 1. Exact slot at nextCommit: MUST refuse, preserve branchTip, and leave rebase in progress.
+    await pool.warmNow(repo, nextCommit);
+    assert.equal(pool.readyCount(repo), 1);
+    await assert.rejects(
+      createWorktree(repo, "s_rebasing", { dataDir, pool, poolAutoWarm: false }),
+      /already used by worktree/,
+    );
+    assert.equal((await git(repo, "rev-parse", "refs/heads/agent/s_rebasing")).trim(), branchTip);
+    assert.equal(existsSync(join(opGitDir, "rebase-merge", "head-name")), true);
+
+    // 2. Stale slot at initialCommit: MUST also refuse, preserve branchTip, and leave rebase in progress.
+    await pool.warmNow(repo, initialCommit);
+    assert.equal(pool.readyCount(repo), 1);
+    await assert.rejects(
+      createWorktree(repo, "s_rebasing", { dataDir, pool, poolAutoWarm: false }),
+      /already used by worktree/,
+    );
+    assert.equal((await git(repo, "rev-parse", "refs/heads/agent/s_rebasing")).trim(), branchTip);
+    assert.equal(existsSync(join(opGitDir, "rebase-merge", "head-name")), true);
+  } finally {
+    await pool.shutdown();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("WorktreePool falls back cleanly to cold checkout when a requested commit introduces submodules", { skip: !HAVE_GIT }, async () => {
+  const root = mkdtempSync(join(tmpdir(), "wollipog-wtpool-submodule-"));
+  const dataDir = join(root, "data");
+  const pool = new WorktreePool({ dataDir, warmDebounceMs: 0 });
+  try {
+    const { repo, initialCommit } = await initRepoWithOrigin(root);
+    // Warm a clean slot at initialCommit (no submodules).
+    await pool.warmNow(repo, initialCommit);
+    assert.equal(pool.readyCount(repo), 1);
+
+    // Create a newer commit in another branch/worktree that introduces a submodule gitlink + .gitmodules,
+    // while leaving the primary checkout at initialCommit (no .gitmodules on disk).
+    const srcWt = join(root, "submodule-src");
+    await git(repo, "worktree", "add", "-qb", "feat/adds-submodule", srcWt, initialCommit);
+    writeFileSync(join(srcWt, ".gitmodules"), '[submodule "vendor"]\n\tpath = vendor\n\turl = ../repo\n');
+    await git(srcWt, "add", ".gitmodules");
+    await git(srcWt, "update-index", "--add", "--cacheinfo", `160000,${initialCommit},vendor`);
+    await git(srcWt, "commit", "-qm", "introduce submodule");
+    const submoduleCommit = (await git(srcWt, "rev-parse", "HEAD")).trim();
+    assert.equal(existsSync(join(repo, ".gitmodules")), false, "primary checkout still has no .gitmodules");
+
+    let stampedPaths: string[] = [];
+    const wt = await createRequestedWorktree(
+      repo,
+      "s_submodule_req",
+      { baseRef: submoduleCommit, branch: "feat/req-with-submodule" },
+      {
+        dataDir,
+        pool,
+        poolAutoWarm: false,
+        materializedWorktree: async (destPath, stampPath) => {
+          stampedPaths.push(stampPath ?? destPath);
+          await git(stampPath ?? destPath, "update-ref", "refs/worktree/wollipog-rollback/sub-proof", "HEAD");
+        },
+      },
+    );
+    assert.equal(wt.baseCommit, submoduleCommit);
+    assert.equal((await git(wt.path, "rev-parse", "HEAD")).trim(), submoduleCommit);
+    assert.equal((await git(wt.path, "symbolic-ref", "--short", "HEAD")).trim(), "feat/req-with-submodule");
+    assert.equal(existsSync(join(wt.path, ".gitmodules")), true);
+    assert.deepEqual(stampedPaths, [wt.path], "cold fallback must stamp directly at destination path");
+  } finally {
+    await pool.shutdown();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("WorktreePool cleans up popped slot directory and Git registration if the second branch probe fails", { skip: !HAVE_GIT }, async () => {
+  const root = mkdtempSync(join(tmpdir(), "wollipog-wtpool-probe2-fail-"));
+  const dataDir = join(root, "data");
+  const pool = new WorktreePool({ dataDir, warmDebounceMs: 0 });
+  try {
+    const { repo, initialCommit } = await initRepoWithOrigin(root);
+    writeFileSync(join(repo, "tracked.txt"), "v2\n");
+    await git(repo, "add", "tracked.txt");
+    await git(repo, "commit", "-qm", "v2");
+    const v2Commit = (await git(repo, "rev-parse", "HEAD")).trim();
+
+    // Warm stale slot at initialCommit so claim takes the stale path and invokes findBranchWorktree.
+    await pool.warmNow(repo, initialCommit);
+    assert.equal(pool.readyCount(repo), 1);
+
+    const slotsMap = (pool as unknown as { readyByRepo: Map<string, Array<{ path: string }>> }).readyByRepo;
+    const slotPath = [...slotsMap.values()][0]![0]!.path;
+
+    (pool as unknown as { findBranchWorktree: () => Promise<string | null> }).findBranchWorktree = async () => {
+      throw new Error("simulated second worktree list failure");
+    };
+
+    await assert.rejects(
+      pool.claimForBranch({
+        repoPath: repo,
+        targetCommit: v2Commit,
+        branch: "agent/s_probe2_fail",
+        destPath: join(dataDir, "worktrees", "probe2-dest"),
+        createBranchOnly: false,
+        autoReplenish: false,
+      }),
+      /simulated second worktree list failure/,
+    );
+    await pool.shutdown();
+
+    assert.equal(existsSync(slotPath), false, "failed second branch probe must remove slot directory");
+    const listed = await git(repo, "worktree", "list", "--porcelain");
+    assert.equal(listed.includes("worktree-pool"), false, "failed second branch probe must remove Git worktree registration");
+  } finally {
+    await pool.shutdown();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("WorktreePool handles concurrent claims without double-claim, bounds capacity, evicts idle slots, and reconciles crash orphans", { skip: !HAVE_GIT }, async () => {
   const root = mkdtempSync(join(tmpdir(), "wollipog-wtpool-lifecycle-"));
   const dataDir = join(root, "data");

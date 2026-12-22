@@ -127,6 +127,74 @@ function findCheckedOutBranchWorktree(porcelainZ: string, branchRef: string): st
   return null;
 }
 
+function readTrimmedFileIfExists(path: string): string | null {
+  try {
+    return readFileSync(path, "utf8").trim();
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Match Git's `die_if_checked_out` / `find_shared_symref` check across every worktree:
+ * - attached `HEAD` (`branch refs/heads/<branch>` in `git worktree list --porcelain -z`),
+ * - in-progress merge/interactive rebase (`rebase-merge/head-name`),
+ * - in-progress apply rebase (`rebase-apply/head-name`),
+ * - in-progress bisect (`BISECT_START`).
+ */
+function findReservedBranchWorktree(
+  porcelainZ: string,
+  gitCommonDir: string,
+  branch: string,
+  branchRef: string,
+): string | null {
+  const attached = findCheckedOutBranchWorktree(porcelainZ, branchRef);
+  if (attached) return attached;
+  const checkGitDir = (gitDir: string, fallbackPath: string): string | null => {
+    const rebaseMerge = readTrimmedFileIfExists(join(gitDir, "rebase-merge", "head-name"));
+    if (rebaseMerge === branchRef) return fallbackPath;
+    const rebaseApply = readTrimmedFileIfExists(join(gitDir, "rebase-apply", "head-name"));
+    if (rebaseApply === branchRef) return fallbackPath;
+    const bisectStart = readTrimmedFileIfExists(join(gitDir, "BISECT_START"));
+    if (bisectStart === branch) return fallbackPath;
+    return null;
+  };
+  // Inspect main worktree gitdir first.
+  const firstWorktreeLine = porcelainZ.split("\0").find((line) => line.startsWith("worktree "));
+  const mainWorktreePath = firstWorktreeLine ? firstWorktreeLine.slice("worktree ".length) : dirname(gitCommonDir);
+  const mainMatch = checkGitDir(gitCommonDir, mainWorktreePath);
+  if (mainMatch) return mainMatch;
+  // Inspect every linked worktree admin dir under `<gitCommonDir>/worktrees/*`.
+  const linkedRoot = join(gitCommonDir, "worktrees");
+  let linkedEntries: string[];
+  try {
+    linkedEntries = readdirSync(linkedRoot);
+  } catch {
+    return null;
+  }
+  for (const name of linkedEntries) {
+    const wtGitDir = join(linkedRoot, name);
+    const gitdirTarget = readTrimmedFileIfExists(join(wtGitDir, "gitdir"));
+    const wtPath = gitdirTarget ? dirname(resolve(wtGitDir, gitdirTarget)) : wtGitDir;
+    const match = checkGitDir(wtGitDir, wtPath);
+    if (match) return match;
+  }
+  return null;
+}
+
+function treeContainsSubmodules(lsTreeZ: string): boolean {
+  for (const entry of lsTreeZ.split("\0")) {
+    if (!entry) continue;
+    if (entry.startsWith("160000 ")) return true;
+    const tab = entry.indexOf("\t");
+    if (tab >= 0) {
+      const filePath = entry.slice(tab + 1);
+      if (filePath === ".gitmodules" || filePath.endsWith("/.gitmodules")) return true;
+    }
+  }
+  return false;
+}
+
 async function gitNative(cwd: string, args: string[], timeoutMs = 30_000, signal?: AbortSignal): Promise<string> {
   return (await runContextCommand(NATIVE_CONTEXT, "git", args, { cwd, timeoutMs, ...(signal ? { signal } : {}) })).stdout;
 }
@@ -380,15 +448,15 @@ export class WorktreePool {
     signal?: AbortSignal,
   ): Promise<{ eligible: boolean; gitCommonDir?: string }> {
     try {
-      const [commonDirRaw, hooksPathRaw, gitmodulesRaw] = await Promise.all([
+      const [commonDirRaw, hooksPathRaw, treeRaw] = await Promise.all([
         gitNative(repoPath, ["rev-parse", "--path-format=absolute", "--git-common-dir"], 30_000, signal),
         gitNative(repoPath, ["config", "--get", "core.hooksPath"], 30_000, signal).catch(() => ""),
-        gitNative(repoPath, ["ls-tree", "--name-only", targetCommit, "--", ".gitmodules"], 30_000, signal).catch(() => ""),
+        gitNative(repoPath, ["ls-tree", "-r", "-z", targetCommit], 30_000, signal),
       ]);
       const gitCommonDir = commonDirRaw.trim();
       if (!gitCommonDir) return { eligible: false };
       if (hooksPathRaw.trim().length > 0) return { eligible: false };
-      if (gitmodulesRaw.trim().length > 0 || existsSync(join(repoPath, ".gitmodules"))) {
+      if (treeContainsSubmodules(treeRaw) || existsSync(join(repoPath, ".gitmodules"))) {
         return { eligible: false };
       }
       const postCheckoutHook = join(gitCommonDir, "hooks", "post-checkout");
@@ -606,23 +674,32 @@ export class WorktreePool {
     await this.removePoolSlotOnDisk(slot.repoPath, slot.path, slot.metaPath);
   }
 
-  private async findBranchWorktree(repoPath: string, branchRef: string): Promise<string | null> {
+  private async findBranchWorktree(
+    repoPath: string,
+    gitCommonDir: string,
+    branch: string,
+    branchRef: string,
+  ): Promise<string | null> {
     const porcelainZ = await gitNative(repoPath, ["worktree", "list", "--porcelain", "-z"], 15_000);
-    return findCheckedOutBranchWorktree(porcelainZ, branchRef);
+    return findReservedBranchWorktree(porcelainZ, gitCommonDir, branch, branchRef);
   }
 
   /**
    * Verify a popped slot is strictly inside the pool root, non-symlinked, detached, owned by
    * `repoPath`'s Git common dir, and 100% clean (no staged, unstaged, untracked, or ignored files),
-   * and check in parallel that `branchRef` is not currently checked out in any worktree.
+   * and check in parallel that `branchRef` is not currently checked out/rebased/bisected in any
+   * worktree and that `targetCommit` introduces no submodules/gitlinks.
    */
   private async verifySlotBeforeClaim(
     slot: PooledWorktreeSlot,
     repoPath: string,
+    branch: string,
     branchRef: string,
+    targetCommit: string,
   ): Promise<
     | { status: "ok"; headOid: string }
     | { status: "branch_checked_out"; worktreePath: string }
+    | { status: "ineligible_target" }
     | { status: "invalid" }
   > {
     let poolReal: string;
@@ -641,15 +718,15 @@ export class WorktreePool {
     }
     try {
       // Fast synchronous checks for hooks/submodules before running parallel Git verification.
-      if (existsSync(join(repoPath, ".gitmodules"))) return { status: "invalid" };
+      if (existsSync(join(repoPath, ".gitmodules"))) return { status: "ineligible_target" };
       const postCheckoutHook = join(slot.gitCommonDir, "hooks", "post-checkout");
       if (existsSync(postCheckoutHook)) {
         try {
           accessSync(postCheckoutHook, constants.X_OK);
-          return { status: "invalid" };
+          return { status: "ineligible_target" };
         } catch { /* non-executable sample/file is ignored by Git */ }
       }
-      const [statusOut, revParseOut, hooksPathOut, worktreeListOut] = await Promise.all([
+      const [statusOut, revParseOut, hooksPathOut, worktreeListOut, targetTreeOut] = await Promise.all([
         gitNative(
           slot.path,
           ["--no-optional-locks", "status", "--porcelain=v1", "-z", "--untracked-files=normal", "--ignored=traditional"],
@@ -660,10 +737,14 @@ export class WorktreePool {
         ], 15_000),
         gitNative(repoPath, ["config", "--get", "core.hooksPath"], 15_000).catch(() => ""),
         gitNative(repoPath, ["worktree", "list", "--porcelain", "-z"], 15_000),
+        gitNative(repoPath, ["ls-tree", "-r", "-z", targetCommit], 15_000),
       ]);
-      const checkedOutAt = findCheckedOutBranchWorktree(worktreeListOut, branchRef);
+      const checkedOutAt = findReservedBranchWorktree(worktreeListOut, slot.gitCommonDir, branch, branchRef);
       if (checkedOutAt) return { status: "branch_checked_out", worktreePath: checkedOutAt };
-      if (statusOut.length > 0 || hooksPathOut.trim().length > 0) return { status: "invalid" };
+      if (hooksPathOut.trim().length > 0 || treeContainsSubmodules(targetTreeOut)) {
+        return { status: "ineligible_target" };
+      }
+      if (statusOut.length > 0) return { status: "invalid" };
       const lines = revParseOut.trim().split("\n");
       if (lines.length < 3) return { status: "invalid" };
       const [slotCommonDir, headOid, abbrevHead] = lines;
@@ -680,7 +761,7 @@ export class WorktreePool {
   /**
    * Attempt to claim a verified pre-warmed clean worktree slot for `(repoPath, targetCommit, branch, destPath)`.
    * Returns `null` when no verified clean slot is available (caller falls back to ordinary `git worktree add`).
-   * Throws only on refusal (e.g. branch already checked out or already exists when `createBranchOnly`)
+   * Throws only on refusal (e.g. branch already checked out/rebased or already exists when `createBranchOnly`)
    * or an irreversible claim failure.
    */
   async claimForBranch(params: ClaimWorktreeSlotParams): Promise<ClaimWorktreeSlotResult | null> {
@@ -693,114 +774,122 @@ export class WorktreePool {
     while (true) {
       const slot = this.popSlot(key, params.targetCommit);
       if (!slot) return null;
-      if (slot.refreshPromise) await slot.refreshPromise.catch(() => undefined);
+      let cleanedOrMoved = false;
+      let createdExclusiveBranch = false;
+      let attachedHeadOnSlot = false;
+      const cleanupUnmovedSlot = async (): Promise<void> => {
+        if (cleanedOrMoved) return;
+        cleanedOrMoved = true;
+        await this.discardSlot(slot);
+        if (createdExclusiveBranch) {
+          await gitNative(params.repoPath, ["update-ref", "-d", branchRef, params.targetCommit], 15_000).catch(() => undefined);
+        }
+      };
 
-      const verification = await this.verifySlotBeforeClaim(slot, params.repoPath, branchRef);
-      if (verification.status === "branch_checked_out") {
-        // Match `git worktree add -B`: refuse without moving or attaching a branch checked out elsewhere.
-        this.trackCleanup(this.discardSlot(slot));
-        throw new Error(`'${params.branch}' is already used by worktree at '${verification.worktreePath}'`);
-      }
-      if (verification.status !== "ok") {
-        // Dirty, ignored-file-tainted, tampered, or vanished slot: discard it permanently and try next (or fall back).
-        this.trackCleanup(this.discardSlot(slot));
-        continue;
-      }
-      const slotHead = verification.headOid;
+      try {
+        if (slot.refreshPromise) await slot.refreshPromise.catch(() => undefined);
 
-      // Ensure destination parent exists and destination itself is absent before move.
-      await mkdir(dirname(params.destPath), { recursive: true });
-      if (existsSync(params.destPath)) {
-        // Destination unexpectedly exists: never recycle after touching claim path; discard.
-        this.trackCleanup(this.discardSlot(slot));
-        return null;
-      }
+        const verification = await this.verifySlotBeforeClaim(
+          slot,
+          params.repoPath,
+          params.branch,
+          branchRef,
+          params.targetCommit,
+        );
+        if (verification.status === "branch_checked_out") {
+          // Match `git worktree add -B`: refuse without moving or attaching a branch checked out/rebased elsewhere.
+          this.trackCleanup(cleanupUnmovedSlot());
+          throw new Error(`'${params.branch}' is already used by worktree at '${verification.worktreePath}'`);
+        }
+        if (verification.status === "ineligible_target") {
+          // Target commit introduces submodules/gitlinks (which `git worktree move` rejects) or
+          // custom hooks: fall back cleanly to ordinary `git worktree add`.
+          this.trackCleanup(cleanupUnmovedSlot());
+          return null;
+        }
+        if (verification.status !== "ok") {
+          // Dirty, ignored-file-tainted, tampered, or vanished slot: discard it permanently and try next (or fall back).
+          this.trackCleanup(cleanupUnmovedSlot());
+          continue;
+        }
+        const slotHead = verification.headOid;
 
-      // Update working tree to targetCommit and attach HEAD to `branchRef` INSIDE `slot.path`
-      // BEFORE `git worktree move`, so a crash at any point after `move` never leaves a detached
-      // or stale worktree at `destPath`, and a crash before `move` stays inside `worktree-pool/`
-      // where `reconcileOrphans()` cleans it up.
-      const exactCommitHit = slotHead === params.targetCommit;
-      if (!exactCommitHit) {
-        try {
+        // Ensure destination parent exists and destination itself is absent before move.
+        await mkdir(dirname(params.destPath), { recursive: true });
+        if (existsSync(params.destPath)) {
+          // Destination unexpectedly exists: never recycle after touching claim path; discard.
+          this.trackCleanup(cleanupUnmovedSlot());
+          return null;
+        }
+
+        // Update working tree to targetCommit and attach HEAD to `branchRef` INSIDE `slot.path`
+        // BEFORE `git worktree move`, so a crash at any point after `move` never leaves a detached
+        // or stale worktree at `destPath`, and a crash before `move` stays inside `worktree-pool/`
+        // where `reconcileOrphans()` cleans it up.
+        const exactCommitHit = slotHead === params.targetCommit;
+        if (!exactCommitHit) {
           await gitNative(slot.path, ["-c", "checkout.workers=0", "checkout", "-q", "--detach", params.targetCommit], 120_000);
           const updatedHead = (await gitNative(slot.path, ["rev-parse", "--verify", "HEAD^{commit}"], 15_000)).trim();
           if (updatedHead !== params.targetCommit) {
             throw new Error(`claimed worktree HEAD ${updatedHead} did not match verified base commit ${params.targetCommit}`);
           }
-        } catch (error) {
-          this.trackCleanup(this.discardSlot(slot));
-          throw error;
         }
-      }
 
-      let createdExclusiveBranch = false;
-      if (params.createBranchOnly) {
-        // Atomically reserve the new branch BEFORE stamping rollback proof or moving files into
-        // destPath, so a concurrent branch creation fails closed without touching destPath.
-        try {
+        if (params.createBranchOnly) {
+          // Atomically reserve the new branch BEFORE stamping rollback proof or moving files into
+          // destPath, so a concurrent branch creation fails closed without touching destPath.
           await gitNative(params.repoPath, ["update-ref", branchRef, params.targetCommit, zeroOid], 30_000);
           createdExclusiveBranch = true;
-        } catch (error) {
-          this.trackCleanup(this.discardSlot(slot));
-          throw error;
-        }
-      } else {
-        if (!exactCommitHit) {
-          const checkedOutAt = await this.findBranchWorktree(params.repoPath, branchRef);
-          if (checkedOutAt) {
-            this.trackCleanup(this.discardSlot(slot));
-            throw new Error(`'${params.branch}' is already used by worktree at '${checkedOutAt}'`);
+        } else {
+          if (!exactCommitHit) {
+            const checkedOutAt = await this.findBranchWorktree(params.repoPath, slot.gitCommonDir, params.branch, branchRef);
+            if (checkedOutAt) {
+              throw new Error(`'${params.branch}' is already used by worktree at '${checkedOutAt}'`);
+            }
           }
-        }
-        try {
           await gitNative(params.repoPath, ["update-ref", branchRef, params.targetCommit], 30_000);
-        } catch (error) {
-          this.trackCleanup(this.discardSlot(slot));
-          throw error;
         }
-      }
 
-      const releaseExclusiveBranchIfUnmoved = async () => {
-        if (!createdExclusiveBranch) return;
-        await gitNative(params.repoPath, ["update-ref", "-d", branchRef, params.targetCommit], 15_000).catch(() => undefined);
-      };
-
-      try {
         // Attach HEAD to `branchRef` while still at `slot.path` (slot's tree is already verified at
         // `targetCommit`), then stamp any rollback proof (#4209) before `git worktree move`.
         await gitNative(slot.path, ["symbolic-ref", "HEAD", branchRef], 30_000);
+        attachedHeadOnSlot = true;
         if (params.onBeforeMove) {
           await params.onBeforeMove(slot.path);
         }
+
+        try {
+          await gitNative(params.repoPath, ["worktree", "move", slot.path, params.destPath], 60_000);
+        } catch {
+          // Move failed before destination was populated; discard slot and release our exclusive branch.
+          await cleanupUnmovedSlot();
+          if (params.onBeforeMove) {
+            throw new Error("failed to move pre-warmed worktree slot into destination");
+          }
+          return null;
+        }
+
+        // Slot is now at destPath on branchRef at targetCommit; remove its pool manifest immediately
+        // so crash cleanup never touches destPath.
+        cleanedOrMoved = true;
+        try { rmSync(slot.metaPath, { force: true }); } catch { /* best effort */ }
+        params.onAfterMove?.();
+
+        // Replenish the pool in the background for the next warm launch.
+        if (params.autoReplenish !== false) {
+          this.scheduleWarm(params.repoPath, params.targetCommit);
+        }
+        return { commit: params.targetCommit, exactCommitHit };
       } catch (error) {
-        await this.discardSlot(slot);
-        await releaseExclusiveBranchIfUnmoved();
+        if (!cleanedOrMoved) {
+          if (attachedHeadOnSlot || createdExclusiveBranch) {
+            await cleanupUnmovedSlot();
+          } else {
+            this.trackCleanup(cleanupUnmovedSlot());
+          }
+        }
         throw error;
       }
-
-      try {
-        await gitNative(params.repoPath, ["worktree", "move", slot.path, params.destPath], 60_000);
-      } catch {
-        // Move failed before destination was populated; discard slot and release our exclusive branch.
-        await this.discardSlot(slot);
-        await releaseExclusiveBranchIfUnmoved();
-        if (params.onBeforeMove) {
-          throw new Error("failed to move pre-warmed worktree slot into destination");
-        }
-        return null;
-      }
-
-      // Slot is now at destPath on branchRef at targetCommit; remove its pool manifest immediately
-      // so crash cleanup never touches destPath.
-      try { rmSync(slot.metaPath, { force: true }); } catch { /* best effort */ }
-      params.onAfterMove?.();
-
-      // Replenish the pool in the background for the next warm launch.
-      if (params.autoReplenish !== false) {
-        this.scheduleWarm(params.repoPath, params.targetCommit);
-      }
-      return { commit: params.targetCommit, exactCommitHit };
     }
   }
 
