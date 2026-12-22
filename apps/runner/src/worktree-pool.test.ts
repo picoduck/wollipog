@@ -303,9 +303,9 @@ test("WorktreePool refuses branches checked out elsewhere on exact, unborn, and 
     assert.equal((await git(repo, "for-each-ref", "--format=%(refname)", "refs/heads/agent/s_unborn_race")).trim(), "");
     assert.equal(existsSync(raceDest), false);
 
-    // 5. Unborn orphan branch selected AFTER the pre-create scan and BEFORE ref creation on both
-    // create-only and automatic paths: post-create verification MUST roll back the ref, refuse,
-    // and never create destination.
+    // 5. Another worktree attaching to the branch between the pre-create scan and HEAD attach:
+    // post-create verification MUST refuse without attaching slot or creating destination, AND
+    // rollback MUST NOT delete the ref out from under a worktree that holds it.
     for (const createBranchOnly of [true, false]) {
       const branchName = createBranchOnly ? "agent/s_scan_race_createonly" : "agent/s_scan_race_auto";
       const scanRaceWt = join(root, `operator-scan-race-${createBranchOnly ? "co" : "auto"}`);
@@ -317,10 +317,14 @@ test("WorktreePool refuses branches checked out elsewhere on exact, unborn, and 
         findAttachedBranchWorktree: (r: string, b: string) => Promise<string | null>;
       };
       const origScan = scanInternals.findAttachedBranchWorktree.bind(pool);
+      let firstScan = true;
       scanInternals.findAttachedBranchWorktree = async (r: string, b: string) => {
         const found = await origScan(r, b);
-        assert.equal(found, null);
-        await git(scanRaceWt, "switch", "-q", "--orphan", branchName);
+        if (firstScan) {
+          firstScan = false;
+          assert.equal(found, null);
+          await git(scanRaceWt, "switch", "-q", "--orphan", branchName);
+        }
         return found;
       };
       try {
@@ -338,12 +342,12 @@ test("WorktreePool refuses branches checked out elsewhere on exact, unborn, and 
       } finally {
         scanInternals.findAttachedBranchWorktree = origScan;
       }
+      assert.equal(existsSync(scanRaceDest), false, "raced claim must never create destination");
       assert.equal(
-        (await git(repo, "for-each-ref", "--format=%(refname)", `refs/heads/${branchName}`)).trim(),
-        "",
-        "post-create rollback must leave raced unborn branch ref absent",
+        (await git(scanRaceWt, "rev-parse", "--verify", "HEAD")).trim(),
+        v2Commit,
+        "rollback must never delete a branch ref out from under another worktree holding it",
       );
-      assert.equal(existsSync(scanRaceDest), false);
     }
   } finally {
     await pool.shutdown();

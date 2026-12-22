@@ -715,7 +715,12 @@ export class WorktreePool {
         cleanedOrMoved = true;
         await this.discardSlot(slot);
         if (createdExclusiveBranch) {
-          await gitNative(params.repoPath, ["update-ref", "-d", branchRef, params.targetCommit], 15_000).catch(() => undefined);
+          // Only delete the newly created ref if no other worktree has attached to it meanwhile;
+          // otherwise deleting it would turn another worktree's valid checkout into an unborn branch.
+          const heldElsewhere = await this.findAttachedBranchWorktree(params.repoPath, branchRef).catch(() => "unknown");
+          if (!heldElsewhere) {
+            await gitNative(params.repoPath, ["update-ref", "-d", branchRef, params.targetCommit], 15_000).catch(() => undefined);
+          }
         }
       };
 
@@ -777,35 +782,26 @@ export class WorktreePool {
           await gitNative(params.repoPath, ["update-ref", branchRef, params.targetCommit, zeroOid], 30_000);
           createdExclusiveBranch = true;
         } else {
-          // Try atomic create-only first so we know when this claim created a brand-new ref (and
-          // therefore must verify no racing `git switch --orphan` slipped into the scan->create
-          // window). If the ref already exists, delegate to Git's native `branch -f --no-track`,
-          // which atomically enforces every existing worktree branch reservation (checked-out
-          // HEADs, merge/apply rebases, `rebase --update-refs` queues, and bisects).
-          try {
-            await gitNative(params.repoPath, ["update-ref", branchRef, params.targetCommit, zeroOid], 30_000);
-            createdExclusiveBranch = true;
-          } catch {
-            await gitNative(slot.path, ["branch", "-f", "--no-track", "--", params.branch, params.targetCommit], 30_000);
-          }
+          // Delegate branch creation/reset on the detached slot directly to Git's native
+          // `branch -f --no-track`, which atomically enforces every existing worktree branch
+          // reservation (checked-out HEADs, merge/apply rebases, `rebase --update-refs` queues,
+          // and bisects); unborn orphan branches are already refused immediately above.
+          await gitNative(slot.path, ["branch", "-f", "--no-track", "--", params.branch, params.targetCommit], 30_000);
         }
 
-        // Once `createdExclusiveBranch` has materialized `branchRef`, Git itself refuses any later
-        // `git switch --orphan <branch>`. Re-checking `worktree list` while `slot.path` is still
-        // detached closes the scan->create window: any worktree found holding `branchRef` raced us,
-        // so we roll back the newly created ref and refuse before attaching HEAD or moving files.
-        if (createdExclusiveBranch) {
-          let racedAt: string | null;
-          try {
-            const postCreateList = await gitNative(params.repoPath, ["worktree", "list", "--porcelain", "-z"], 15_000);
-            racedAt = findCheckedOutBranchWorktree(postCreateList, branchRef);
-          } catch {
-            await cleanupUnmovedSlot();
-            return null;
-          }
-          if (racedAt) {
-            throw new Error(`'${params.branch}' is already used by worktree at '${racedAt}'`);
-          }
+        // Before attaching HEAD on `slot.path`, re-check `worktree list` while `slot.path` is still
+        // detached so a concurrent switch in another worktree cannot leave two worktrees attached
+        // to `branchRef` (and `cleanupUnmovedSlot` leaves the ref intact if another worktree owns it).
+        let racedAt: string | null;
+        try {
+          const postCreateList = await gitNative(params.repoPath, ["worktree", "list", "--porcelain", "-z"], 15_000);
+          racedAt = findCheckedOutBranchWorktree(postCreateList, branchRef);
+        } catch {
+          await cleanupUnmovedSlot();
+          return null;
+        }
+        if (racedAt) {
+          throw new Error(`'${params.branch}' is already used by worktree at '${racedAt}'`);
         }
 
         // Attach HEAD to `branchRef` while still at `slot.path` (slot's tree is already verified at
