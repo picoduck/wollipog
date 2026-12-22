@@ -380,8 +380,9 @@ export function createApiClient(transport: ApiTransport) {
 
   dictation: () => req<DictationView>("/api/dictation"),
 
-  updateDictation: (settings: DictationSettings) =>
-    req<DictationView>("/api/dictation", { method: "PUT", body: JSON.stringify(settings) }),
+  /** Changes the settings named and leaves the rest as they are saved. */
+  updateDictation: (change: Partial<DictationSettings>) =>
+    req<DictationView>("/api/dictation", { method: "PATCH", body: JSON.stringify(change) }),
 
   dictationModels: () => req<DictationModelsView>("/api/dictation/models"),
 

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
 import { ApiError } from "./api.js";
 import type { DictationClient } from "./dictation-job.js";
-import { DICTATION_LIMIT_MS, DictationStore, type DictationNotice } from "./dictation-store.js";
+import { DICTATION_LIMIT_MS, DictationStore, type DictationNotice, type StoreDictation } from "./dictation-store.js";
 
 const VOICE = Float32Array.from({ length: 16_000 }, (_, index) => 0.3 * Math.sin(index / 5));
 const flush = async () => { for (let turn = 0; turn < 60; turn++) await Promise.resolve(); };
@@ -12,7 +12,9 @@ function setup(options: { microphone?: () => Promise<void> } = {}) {
   let onSamples: (samples: Float32Array) => void = () => undefined;
   let onEnded: () => void = () => undefined;
   let open = 0;
-  const store = new DictationStore(async (samples, ended) => {
+  const signals: AbortSignal[] = [];
+  const store = new DictationStore(async (samples, ended, signal) => {
+    signals.push(signal);
     await options.microphone?.();
     onSamples = samples;
     onEnded = ended;
@@ -29,12 +31,12 @@ function setup(options: { microphone?: () => Promise<void> } = {}) {
   store.onNotice((notice) => notices.push(notice));
   const stored: string[] = [];
   const saves = async (text: string) => { stored.push(text); return true; };
-  const start = async (key = "a", save: (text: string) => Promise<boolean> = saves) => {
+  const start = async (key = "a", save: StoreDictation = saves) => {
     store.start(key, client, save);
     await flush();
   };
   return {
-    store, server, client, notices, stored, start,
+    store, server, client, notices, stored, start, signals,
     speak: () => onSamples(VOICE), unplug: () => onEnded(), open: () => open,
     phase: (key = "a") => store.state(key).phase,
   };
@@ -182,6 +184,37 @@ test("a microphone granted after the person stopped is closed again", async () =
   grant();
   await flush();
   assert.deepEqual([open(), phase(), notices.length], [0, "idle", 0]);
+});
+
+test("ending dictation before the microphone is ready calls its opening off", async () => {
+  const { store, start, phase, signals, notices } = setup({ microphone: () => new Promise(() => undefined) });
+  await start();
+  store.stop("a");
+  await start();
+  store.discard("a");
+  assert.deepEqual([signals.map((signal) => signal.aborted), phase(), notices], [[true, true], "idle", []]);
+  // Someone who held the mic was talking to it.
+  await start();
+  store.stop("a", { spoken: true });
+  assert.match((notices[0] as { message: string }).message, /wasn't ready yet, so nothing was recorded/);
+});
+
+test("a draft reopened while its stored copy is being written takes the text itself", async () => {
+  const { store, start, speak, notices } = setup();
+  let read: () => void = () => undefined;
+  const draft = target(store, "a");
+  await start("a", async (_text, reopened) => {
+    await new Promise<void>((resolve) => { read = resolve; });
+    return !reopened();
+  });
+  speak();
+  store.stop("a");
+  draft.leave();
+  await flush();
+  const again = target(store, "a");
+  read();
+  await flush();
+  assert.deepEqual([draft.texts, again.texts, notices], [[], ["hello."], []]);
 });
 
 test("a refused microphone is reported and nothing records", async () => {

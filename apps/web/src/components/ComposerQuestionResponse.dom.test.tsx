@@ -6,6 +6,7 @@ import { createRoot } from "react-dom/client";
 import { Window } from "happy-dom";
 import type { AgentQuestion, SessionView } from "@wollipog/protocol";
 import { api, type ApiClient } from "../api.js";
+import { dictationStore } from "../dictation-store.js";
 import { ApiProvider } from "../api-context.js";
 import { TestMicrophone } from "../dictation-test-microphone.js";
 import { clearQuestionDrafts, questionDraftIdentity, storedQuestionDrafts, storedQuestionStep, storeQuestionDrafts, storeQuestionStep } from "../question-response.js";
@@ -1148,6 +1149,46 @@ test("a runner going offline ends dictation, and the words are kept (#4714)", as
     assert.equal(buttonNamed(container, "Dictate").disabled, true);
     assert.deepEqual(stored(), { runner: { kind: "other", value: "said before it went" } });
   });
+});
+
+test("words for an answer nobody had begun reach it after leaving, while the question still waits", async () => {
+  const questions: AgentQuestion[] = [{ id: "next", question: "What next?", options: [], allowOther: true }];
+  for (const waiting of [true, false]) {
+    await asTouchPhone(async () => {
+      const requestId = `ask-unbegun-${waiting}`;
+      const key = questionDraftIdentity(requestId, questions);
+      const voice = new TestMicrophone().install(domWindow.navigator);
+      const { container, root } = mount();
+      const offered: string[] = [];
+      const leave = dictationStore.onNotice((notice) => { if (notice.kind === "ready") offered.push(notice.text); });
+      offered.length = 0; // What earlier tests left for the first listener.
+      const wait = (ms = 0) => act(async () => { await new Promise((resolve) => setTimeout(resolve, ms)); });
+      const session = { pendingApproval: waiting ? { requestId, title: "", options: [], kind: "question", questions } : null };
+      const client = { ...recordingClient([]), ...voice.client, session: async () => ({ session }) } as unknown as ApiClient;
+      try {
+        await act(async () => root.render(<ApiProvider client={client}>
+          <ComposerQuestionResponse sessionId="session-1" requestId={requestId} questions={questions}
+            runnerOnline active inputRef={{ current: null }} onExit={() => {}} />
+        </ApiProvider>));
+        await wait();
+        await act(async () => {
+          buttonNamed(container, "Dictate").dispatchEvent(new domWindow.MouseEvent("click", { bubbles: true, detail: 0 }) as never);
+        });
+        await wait();
+        voice.speak("restart the runner");
+        await act(async () => root.unmount());
+        for (let turn = 0; turn < 250 && !voice.log.includes("clean up"); turn++) await wait(10);
+        await wait(10);
+        assert.deepEqual([storedQuestionDrafts("session-1", key), offered], waiting
+          ? [{ next: { kind: "entry", value: "restart the runner" } }, []] : [{}, ["restart the runner"]]);
+      } finally {
+        leave();
+        container.remove();
+        clearQuestionDrafts("session-1", key);
+        voice.remove();
+      }
+    });
+  }
 });
 
 test("leaving Answer Mode, or the question leaving the screen, keeps the dictated words in its answer (#4714)", async () => {

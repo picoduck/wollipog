@@ -68,6 +68,17 @@ test("a symlinked key file or folder is neither read nor written", { skip: !POSI
   assert.throws(() => throughLink.delete(owner), /unsafe/);
 }));
 
+test("an own key that cannot be read never makes the organization pay", { skip: !POSIX }, () => withKeys((keys, directory) => {
+  keys.write({ kind: "personal", userId: ada.userId }, "sk-or-ada");
+  const file = join(directory, readdirSync(directory)[0]!);
+  keys.write({ kind: "organization", organizationId: "org_one" }, "sk-or-shared");
+  writeFileSync(file, "");
+  assert.equal(keys.resolve(ada), null);
+  assert.equal(keys.resolve(ben)?.key, "sk-or-shared");
+  keys.write({ kind: "personal", userId: ada.userId }, "sk-or-again");
+  assert.equal(keys.resolve(ada)?.key, "sk-or-again", "entering the key again repairs it");
+}));
+
 test("a value that cannot be a key is refused without being repeated", () => withKeys((keys) => {
   for (const value of ["", "   ", "two words", "line\nbreak", "naïve", "x".repeat(513)]) {
     assert.throws(() => keys.write({ kind: "personal", userId: ada.userId }, value), (error: unknown) =>

@@ -19,6 +19,8 @@ export class TestMicrophone {
   /** What happened, in order: "open", "close", "transcribe", "clean up". Tests may add their own. */
   readonly log: string[] = [];
   readonly transcripts: string[] = [];
+  /** Holds each opening until it resolves, as a permission prompt does. */
+  opening: Promise<void> = Promise.resolve();
   /** Rejects the next openings with this. */
   refusal: Error | null = null;
   view: DictationView = TEST_DICTATION_VIEW;
@@ -47,6 +49,7 @@ export class TestMicrophone {
     this.define(navigator, "mediaDevices", {
       addEventListener() {},
       getUserMedia: async () => {
+        await microphone.opening;
         if (microphone.refusal) throw microphone.refusal;
         microphone.log.push("open");
         microphone.live++;

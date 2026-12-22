@@ -4,7 +4,7 @@ import {
   DICTATION_TRANSCRIPTION_MODELS,
   MAX_DICTATION_AUDIO_BYTES,
   MAX_DICTATION_TRANSCRIPT_CHARS,
-  parseDictationSettings,
+  changeDictationSettings,
   type DictationErrorBody,
   type DictationErrorCode,
   type DictationKeySource,
@@ -111,10 +111,12 @@ export function registerDictationRoutes(app: FastifyInstance, deps: {
     return principal ? view(principal) : reply;
   });
 
-  app.put("/api/dictation", async (request, reply) => {
+  /** Changes only the settings named, so a page opened long ago cannot undo what another one saved. */
+  app.patch("/api/dictation", async (request, reply) => {
     const principal = human(request, reply);
     if (!principal) return reply;
-    const next = parseDictationSettings(request.body);
+    const change = () => changeDictationSettings(db.dictationSettings(principal.userId), request.body);
+    const next = change();
     if (!next) return fail(reply, "dictation_invalid_request", { message: "The dictation settings are not valid." });
     const unknown = await unlistedModel(next, db.dictationSettings(principal.userId), provider);
     if (unknown === "unchecked") {
@@ -123,7 +125,8 @@ export function registerDictationRoutes(app: FastifyInstance, deps: {
       });
     }
     if (unknown) return fail(reply, "dictation_invalid_request", { message: unknown });
-    db.setDictationSettings(principal.userId, next);
+    // Read again: another change may have been saved while the model was looked up.
+    db.setDictationSettings(principal.userId, change() ?? next);
     return view(principal);
   });
 

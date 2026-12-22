@@ -81,6 +81,18 @@ test("fields a model rejects are dropped, and remembered for that model only", a
   ]);
 });
 
+test("one person's rejected vocabulary or language does not cost anyone else theirs", async () => {
+  const { sent, fetch } = provider([
+    rejected(400, "keyterms: a term is too long"), rejected(400, "language xx is not supported"),
+    Response.json({ text: "one" }), Response.json({ text: "two" }),
+  ]);
+  const client = new OpenRouterDictation({ fetch });
+  await client.transcribe({ ...speech, vocabulary: ["x".repeat(500)], language: "xx" });
+  await client.transcribe(speech);
+  const { keyterms, language } = sent.at(-1)!.body!;
+  assert.deepEqual([keyterms, language], [["Wollipog", "Codex"], "en"]);
+});
+
 test("a rejection that names no optional field is an error, not a loop", async () => {
   const { sent, fetch } = provider([rejected(400, "audio too long")]);
   await assert.rejects(new OpenRouterDictation({ fetch }).transcribe(speech), { code: "dictation_provider_failed", retryable: false });
@@ -132,6 +144,15 @@ test("cleanup does not wait for the catalog, and drops a reasoning level the mod
   assert.deepEqual(sent.map(({ body }) => body!.reasoning), [{ effort: "none" }, undefined, undefined]);
 });
 
+test("a level rejected before the catalog was read does not hide the ones it lists", async () => {
+  const { sent, fetch } = provider([rejected(400, "Reasoning is mandatory for this model"), reply("a"), reply("b")]);
+  const client = new OpenRouterDictation({ fetch });
+  await client.cleanUp({ ...words, model: "always/thinks" });
+  await client.catalog();
+  await client.cleanUp({ ...words, model: "always/thinks" });
+  assert.deepEqual(sent.map(({ body }) => body!.reasoning), [{ effort: "none" }, undefined, { effort: "low" }]);
+});
+
 test("the transcript is content, with the glossary in the instructions", async () => {
   const { sent, fetch } = provider([reply([{ type: "text", text: "Hello, " }, { type: "text", text: "you. " }])]);
   assert.equal((await new OpenRouterDictation({ fetch }).cleanUp(words)).text, "Hello, you.");
@@ -142,7 +163,8 @@ test("the transcript is content, with the glossary in the instructions", async (
 });
 
 test("a cleanup that is empty or cut off is an error, so the transcript is used", async () => {
-  for (const answer of [reply("  "), reply(null), Response.json({ choices: [] }), reply("Half of what", "length")]) {
+  for (const answer of [reply("  "), reply(null), Response.json({ choices: [] }), ...["length", "error", "content_filter"].map((reason) => reply("Half of what", reason)),
+    Response.json({ choices: [{ message: { content: "Half of what" }, error: { code: 502 } }] })]) {
     const { fetch } = provider([answer]);
     await assert.rejects(new OpenRouterDictation({ fetch }).cleanUp(words), { code: "dictation_empty_result", retryable: false });
   }

@@ -55,7 +55,11 @@ async function mount(options: {
   };
   const client = {
     dictation: async () => view,
-    updateDictation: async (settings: Settings) => { calls.push(["settings", settings]); view = { ...view, settings }; return view; },
+    updateDictation: async (change: Partial<Settings>) => {
+      calls.push(["settings", change]);
+      view = { ...view, settings: { ...view.settings, ...change } };
+      return view;
+    },
     dictationModels: async () => {
       calls.push(["models"]);
       const listed = [{ id: options.gone ?? "none/none", name: "Gone", available: false }];
@@ -184,17 +188,17 @@ settingsTest("choosing a recommended model saves it; one OpenRouter dropped cann
   assert.ok(dropped?.textContent?.includes("OpenRouter no longer offers this model."));
   await page.click(page.picker("Transcription Model"));
   await page.choose("Transcription Model", "OpenAI GPT Transcribe");
-  assert.deepEqual(page.calls.at(-1), ["settings", { ...DEFAULT_DICTATION_SETTINGS, transcriptionModel: "openai/gpt-transcribe" }]);
+  assert.deepEqual(page.calls.at(-1), ["settings", { transcriptionModel: "openai/gpt-transcribe" }]);
   assert.equal(page.picker("Transcription Model").getAttribute("aria-label"), "Transcription Model: OpenAI GPT Transcribe");
 });
 
 settingsTest("Other Model takes an id, checks its form, and shows the server's refusal at the field", {
   client: {
-    updateDictation: async (settings: Settings) => {
-      if (settings.cleanup.kind === "openrouter" && settings.cleanup.model === "someone/unknown") {
+    updateDictation: async ({ cleanup }: Partial<Settings>) => {
+      if (cleanup?.kind === "openrouter" && cleanup.model === "someone/unknown") {
         throw new ApiError("OpenRouter has no text model named someone/unknown.", 400, "dictation_invalid_request");
       }
-      return { settings, keys: OWN_KEY, canManageOrganizationKey: true };
+      return { settings: { ...DEFAULT_DICTATION_SETTINGS, cleanup: cleanup! }, keys: OWN_KEY, canManageOrganizationKey: true };
     },
   },
 }, async (page) => {
@@ -217,10 +221,9 @@ settingsTest("cleanup can be off, and language detected or chosen", { settings: 
   assert.equal(page.picker("Cleanup Model").getAttribute("aria-label"), "Cleanup Model: Off");
   await page.choose("Language", "German");
   await page.choose("Language", "Detect Automatically");
-  assert.deepEqual(page.calls.filter(([kind]) => kind === "settings").map(([, settings]) => {
-    const { cleanup, language } = settings as Settings;
-    return [cleanup.kind, language];
-  }), [["off", "sk"], ["off", "de"], ["off", null]]);
+  // Only what changed is sent, so a page opened long ago cannot undo what another one saved.
+  assert.deepEqual(page.calls.filter(([kind]) => kind === "settings").map(([, change]) => change),
+    [{ cleanup: { kind: "off" } }, { language: "de" }, { language: null }]);
 });
 
 settingsTest("the vocabulary is one term per line, within its limits", {}, async (page) => {
@@ -240,7 +243,32 @@ settingsTest("a change that is not saved keeps the choice and offers Retry", {
   await page.choose("Language", "German");
   assert.ok(document.body.querySelector("[role=alert]")?.textContent?.includes("Voice Dictation wasn't saved."));
   assert.equal(page.picker("Language").getAttribute("aria-label"), "Language: Detect Automatically");
-  page.button("Retry");
+});
+
+test("Retry sends the failed change alone, and another change that is saved ends the notice", async () => {
+  let failures = 1;
+  const sent: Partial<Settings>[] = [];
+  let settings = DEFAULT_DICTATION_SETTINGS;
+  const page = await mount({ client: { updateDictation: async (change: Partial<Settings>) => {
+    sent.push(change);
+    if (failures-- > 0) throw new ApiError("database is locked", 500);
+    settings = { ...settings, ...change };
+    return { settings, keys: OWN_KEY, canManageOrganizationKey: true };
+  } } });
+  try {
+    await page.choose("Language", "German");
+    await page.click(page.button("Retry"));
+    assert.equal(page.picker("Language").getAttribute("aria-label"), "Language: German");
+    failures = 1;
+    await page.choose("Language", "French");
+    await page.click(page.button("Edit…"));
+    await page.type("textarea", "Tailscale");
+    await page.click(page.button("Save"));
+    assertNoDomNode(document.body.querySelector("[role=alert]"));
+    assert.deepEqual(sent, [{ language: "de" }, { language: "de" }, { language: "fr" }, { vocabulary: ["Tailscale"] }]);
+  } finally {
+    await page.unmount();
+  }
 });
 
 test("Test Dictation sends the bundled recording through both models and shows the text or the reason", async () => {

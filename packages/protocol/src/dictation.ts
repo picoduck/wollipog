@@ -130,6 +130,12 @@ function parseCleanup(value: unknown): DictationCleanup | null {
     : null;
 }
 
+/** The settings with some of them changed, or null when the change is not valid. */
+export function changeDictationSettings(current: DictationSettings, change: unknown): DictationSettings | null {
+  if (!change || typeof change !== "object" || Array.isArray(change)) return null;
+  return parseDictationSettings({ ...current, ...change });
+}
+
 /** The settings in their saved form, or null when any part of them is not valid. */
 export function parseDictationSettings(value: unknown): DictationSettings | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;

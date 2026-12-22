@@ -60,7 +60,7 @@ export class DictationJob {
     }
     await Promise.all(this.pieces.map((piece) => piece.done));
     const failed = this.pieces.filter((piece) => piece.failure !== null);
-    if (failed.length > 0 && failed.length === this.pieces.length) return { kind: "failed", reason: failed[0]!.failure! };
+    if (failed.length > 0 && this.pieces.every((piece) => !piece.text)) return { kind: "failed", reason: failed[0]!.failure! };
     const transcript = this.transcript();
     if (!transcript) return { kind: "empty" };
     const gap = failed.length > 0

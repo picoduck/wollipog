@@ -2,6 +2,8 @@ import { DICTATION_SAMPLE_RATE, DictationResampler } from "./dictation-audio.js"
 
 /** Sound still on its way to the page when the person stops, so the last word is not clipped. */
 const TAIL_MS = 150;
+/** An open microphone that still gives no sound after this is closed again. */
+const START_LIMIT_MS = 10_000;
 
 export interface DictationCapture {
   /** Closes the microphone once the last samples have arrived. */
@@ -12,31 +14,49 @@ export type StartDictationCapture = (
   onSamples: (samples: Float32Array) => void,
   /** The microphone went away by itself: unplugged, or taken by a phone call. */
   onEnded: () => void,
+  /** Closes the microphone at once if the person stops before it is ready. */
+  signal: AbortSignal,
 ) => Promise<DictationCapture>;
 
 /** Opens the microphone at 16 kHz mono. Rejects with the browser's own error when it is refused. */
-export const startDictationCapture: StartDictationCapture = async (onSamples, onEnded) => {
+export const startDictationCapture: StartDictationCapture = async (onSamples, onEnded, signal) => {
   const stream = await navigator.mediaDevices.getUserMedia({
     audio: { echoCancellation: true, noiseSuppression: true, channelCount: 1 },
   });
   let context: AudioContext | undefined;
-  const close = async () => {
-    for (const track of stream.getTracks()) track.stop();
-    if (context && context.state !== "closed") await context.close();
+  // Not awaited: a browser slow to close its audio must not hold up the words.
+  const release = (audio: AudioContext | undefined) => {
+    if (audio && audio.state !== "closed") void audio.close().catch(() => undefined);
   };
+  const close = () => {
+    for (const track of stream.getTracks()) track.stop();
+    release(context);
+  };
+  let limit: ReturnType<typeof setTimeout> | undefined;
+  let cancel = () => undefined as void;
+  const cancelled = new Promise<never>((_resolve, reject) => {
+    cancel = () => {
+      close();
+      reject(new DOMException("Dictation ended before the microphone was ready.", "AbortError"));
+    };
+    limit = setTimeout(() => reject(new DOMException("The microphone did not start in time.", "TimeoutError")), START_LIMIT_MS);
+  });
+  cancelled.catch(() => undefined);
+  signal.addEventListener("abort", cancel);
   try {
+    signal.throwIfAborted();
     let source: MediaStreamAudioSourceNode;
     try {
       context = new AudioContext({ sampleRate: DICTATION_SAMPLE_RATE });
       source = context.createMediaStreamSource(stream);
     } catch {
       // Firefox will not mix sample rates: take the microphone's own and resample.
-      await context?.close();
+      release(context);
       context = new AudioContext();
       source = context.createMediaStreamSource(stream);
     }
     const resampler = context.sampleRate === DICTATION_SAMPLE_RATE ? null : new DictationResampler(context.sampleRate);
-    await context.audioWorklet.addModule("/dictation-tap.js");
+    await Promise.race([context.audioWorklet.addModule("/dictation-tap.js"), cancelled]);
     const tap = new AudioWorkletNode(context, "dictation-tap");
     tap.port.onmessage = (event: MessageEvent<Float32Array>) => {
       onSamples(resampler ? resampler.push(event.data) : event.data);
@@ -45,7 +65,8 @@ export const startDictationCapture: StartDictationCapture = async (onSamples, on
     const mute = context.createGain();
     mute.gain.value = 0;
     source.connect(tap).connect(mute).connect(context.destination);
-    if (context.state === "suspended") await context.resume();
+    if (context.state === "suspended") await Promise.race([context.resume(), cancelled]);
+    signal.throwIfAborted();
 
     let stopping = false;
     const ended = () => { if (!stopping) onEnded(); };
@@ -58,11 +79,14 @@ export const startDictationCapture: StartDictationCapture = async (onSamples, on
         if (stopping) return;
         stopping = true;
         await new Promise((resolve) => setTimeout(resolve, TAIL_MS));
-        await close();
+        close();
       },
     };
   } catch (error) {
-    await close();
+    close();
     throw error;
+  } finally {
+    clearTimeout(limit);
+    signal.removeEventListener("abort", cancel);
   }
 };

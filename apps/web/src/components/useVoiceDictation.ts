@@ -18,7 +18,7 @@ import {
   subscribeDictationAccess,
   type DictationProblem,
 } from "../dictation-access.js";
-import { dictationStore, type DictationInsert, type DictationPhase } from "../dictation-store.js";
+import { dictationStore, type DictationInsert, type DictationPhase, type StoreDictation } from "../dictation-store.js";
 
 /** A press on the mic this long is push-to-talk: its release stops dictation. */
 export const HOLD_THRESHOLD_MS = 400;
@@ -55,7 +55,7 @@ export interface VoiceDictation {
  * `draft` names the draft the mic writes into now. `store` writes to that draft's stored copy, for
  * text that arrives when no component owns the draft; it answers false when the draft is gone.
  */
-export function useVoiceDictation(draft: string, store: (text: string) => Promise<boolean>): VoiceDictation {
+export function useVoiceDictation(draft: string, store: StoreDictation): VoiceDictation {
   const api = useApi();
   const readState = () => dictationStore.state(draft);
   const state = useSyncExternalStore(dictationStore.subscribe, readState, readState);
@@ -114,9 +114,9 @@ export function useVoiceDictation(draft: string, store: (text: string) => Promis
     const press = pressRef.current;
     if (!press) return;
     // The same instant the strip starts saying "Release to stop".
-    if (Date.now() - press.at >= HOLD_THRESHOLD_MS) stop();
-    else endPress();
-  }, [endPress, stop]);
+    endPress();
+    if (Date.now() - press.at >= HOLD_THRESHOLD_MS) dictationStore.stop(draft, { spoken: true });
+  }, [draft, endPress]);
   /** The press that started dictation never completed (pointercancel, or leaving the mic). */
   const pressCancel = useCallback(() => {
     if (pressRef.current) stop();

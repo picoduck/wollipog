@@ -1,5 +1,6 @@
 import {
   DEFAULT_QUESTION_FREE_TEXT_MAX_LENGTH,
+  pendingRequests,
   type AgentQuestion,
   type SessionView,
 } from "@wollipog/protocol";
@@ -239,13 +240,26 @@ export function ComposerQuestionResponse({
   const answerDraft = (questionId: string) => `answer:${sessionId}:${answerKey}:${questionId}`;
   const answerValues = draftState.requestId === answerKey ? draftState.values : {};
   const dictatedQuestionId = questions[Math.min(Math.max(questionIndex, 0), questions.length - 1)]?.id ?? "";
-  const dictation = useVoiceDictation(answerDraft(dictatedQuestionId), async (text) => {
-    // The question left the screen: its draft is still stored unless it was answered.
-    const stored = storedQuestionDrafts(sessionId, answerKey);
-    const draft = Object.hasOwn(stored, dictatedQuestionId) ? stored[dictatedQuestionId] : undefined;
-    if (!draft || draft.kind === "choice") return false;
-    storeQuestionDrafts(sessionId, answerKey,
-      withDraft(stored, dictatedQuestionId, { kind: draft.kind, value: appendDictation(draft.value, text) }));
+  const dictation = useVoiceDictation(answerDraft(dictatedQuestionId), async (text, reopened) => {
+    // The question left the screen. A draft is stored until it is answered; an answer nobody had
+    // begun has none, so the server says whether the question still waits.
+    const question = questions.find(({ id }) => id === dictatedQuestionId);
+    if (!question || question.secret) return false;
+    const read = () => {
+      const stored = storedQuestionDrafts(sessionId, answerKey);
+      return { stored, draft: Object.hasOwn(stored, question.id) ? stored[question.id] : undefined };
+    };
+    if (!read().draft) {
+      const { session } = await api.session(sessionId);
+      const waiting = pendingRequests(session.pendingApproval).some((request) => request.kind === "question" &&
+        questionDraftIdentity(request.requestId, request.questions ?? questions, request.occurrenceId, request.requestedAt, instanceScope) === answerKey);
+      if (!waiting || reopened()) return false;
+    }
+    const { stored, draft } = read();
+    if (!questionAnswerTypedInWords(question, draft)) return false;
+    storeQuestionDrafts(sessionId, answerKey, withDraft(stored, question.id, {
+      kind: draft?.kind === "other" ? "other" : "entry", value: appendDictation(questionDraftText(draft), text),
+    }));
     return true;
   });
   useDictationTargets(questions.map((question) => answerDraft(question.id)), (draft, text): DictationInsert => {

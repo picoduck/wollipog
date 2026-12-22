@@ -4,6 +4,10 @@ import { Spinner } from "./common.js";
 import { CloseIcon } from "./Icons.js";
 import type { VoiceDictation } from "./useVoiceDictation.js";
 
+const STATES: Record<VoiceDictation["phase"], string> = {
+  idle: "", starting: "Starting…", recording: "Listening…", processing: "Cleaning Up…",
+};
+
 /**
  * What the composer bar's left group becomes during dictation (#2193). While the mic listens: a red
  * dot, "Listening…", how long it has been, the end of the transcript so far, and how to stop for
@@ -24,7 +28,7 @@ export function DictationStrip({ dictation, onDiscard }: {
     <div className="dictation-strip" role="status">
       <span className="dictation-state">
         {processing ? <Spinner decorative /> : <span className="dictation-dot" aria-hidden="true" />}
-        <span className="dictation-label">{processing ? "Cleaning Up…" : phase === "starting" ? "Starting…" : "Listening…"}</span>
+        <span className="dictation-label">{STATES[phase]}</span>
       </span>
       {startedAt !== null && <DictationTimer startedAt={startedAt} />}
       {heard && <span className="dictation-interim" aria-live="off"><bdi>{heard}</bdi></span>}

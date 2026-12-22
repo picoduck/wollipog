@@ -134,6 +134,15 @@ test("a hold past the threshold says so, and its release stops dictation", withD
   assert.equal(hook.dictation().held, false);
 }));
 
+test("a hold released before the microphone is ready says nothing was recorded", withDictation(async (hook) => {
+  await hook.act((d) => d.pressStart());
+  assert.equal(hook.dictation().phase, "starting");
+  await hook.advance(HOLD_THRESHOLD_MS);
+  await hook.act((d) => d.pressEnd());
+  assert.equal(hook.dictation().phase, "idle");
+  assert.ok(bodyText().includes("The microphone wasn't ready yet"));
+}, (mic) => { mic.opening = new Promise(() => undefined); }));
+
 test("a press that never completes stops dictation, short or long", withDictation(async (hook) => {
   for (const held of [50, HOLD_THRESHOLD_MS + 100]) {
     await hook.act((d) => d.pressStart());

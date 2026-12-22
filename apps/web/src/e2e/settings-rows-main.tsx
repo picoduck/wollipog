@@ -411,7 +411,7 @@ const harnessDefaultsTransport: ApiTransport = {
       return Response.json(dictation);
     }
     if (path === "/api/dictation") {
-      if (init?.method === "PUT") dictation = { ...dictation, settings: JSON.parse(String(init.body)) as DictationView["settings"] };
+      if (init?.method === "PATCH") dictation = { ...dictation, settings: { ...dictation.settings, ...JSON.parse(String(init.body)) as Partial<DictationView["settings"]> } };
       return Response.json(dictation);
     }
     // Behavior › Questions (#5197): unstubbed, the read would fail like Evidence's once did.

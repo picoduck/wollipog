@@ -84,6 +84,13 @@ test("when nothing could be transcribed the recording is kept and can be tried a
   assert.deepEqual(await job.finish(), { kind: "text", text: "<one two>", notice: null });
 });
 
+test("a quiet piece beside failed ones is not a transcript: the recording is kept", async () => {
+  const lost = () => refusal("dictation_no_credit", false, "Your OpenRouter key is out of credit.");
+  const { job } = setup([[""], [lost(), "one"], [lost(), "two"]]);
+  assert.deepEqual(await job.finish(), { kind: "failed", reason: "Your OpenRouter key is out of credit." });
+  assert.deepEqual(await job.finish(), { kind: "text", text: "<one two>", notice: null });
+});
+
 test("a failed or empty cleanup gives the words as transcribed", async () => {
   const failed = setup([["um hello"]], async () => { throw refusal("dictation_timeout", true, "OpenRouter took too long to answer."); });
   assert.deepEqual(await failed.job.finish(), {

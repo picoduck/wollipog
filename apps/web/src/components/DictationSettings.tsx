@@ -148,7 +148,8 @@ function DictationSettingsEditor({ focus }: { focus?: SettingsFocus }) {
   /** Saves one changed choice; rejects with the server's answer. */
   const put = async (change: Partial<Settings>) => {
     if (!settings) return;
-    show(await api.updateDictation({ ...settings, ...change }));
+    show(await api.updateDictation(change));
+    setFailure(null);
     setSaved(Object.keys(change)[0] as Row);
   };
   const save = async (change: Partial<Settings>) => {

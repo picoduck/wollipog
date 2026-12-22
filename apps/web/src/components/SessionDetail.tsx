@@ -180,7 +180,7 @@ import { useDictationTargets, useVoiceDictation } from "./useVoiceDictation.js";
 import { DictationMic } from "./DictationMic.js";
 import { DictationStrip } from "./DictationStrip.js";
 import { appendDictation, appendTranscript } from "../dictation.js";
-import { dictationStore, type DictationInsert } from "../dictation-store.js";
+import { dictationStore, type DictationInsert, type StoreDictation } from "../dictation-store.js";
 import { loadSeen, markSeen, saveSeen } from "../sessions-seen.js";
 import { subscriptionRecoveryRevision } from "../ui-subscriptions.js";
 import {
@@ -2396,10 +2396,11 @@ function SessionDetailLoaded({
   // was started in: the message, or the queued edit that has taken the composer over.
   const messageDraft = messageDraftKey(instanceScope, sessionId);
   const editDraft = queuedEdit ? `${messageDraft}:edit:${queuedEdit.promptId}` : null;
-  const storeDictation = async (text: string): Promise<boolean> => {
+  const storeDictation: StoreDictation = async (text, reopened) => {
     // An unsaved queued edit goes with its view, and a message being sent is about to be deleted.
     if (editDraft !== null || composerMutationRegistry.has(mutationKey)) return false;
     const stored = await loadComposerDraft(sessionId, instanceScope);
+    if (reopened()) return false;
     return saveComposerDraft(sessionId, appendDictation(stored?.text ?? "", text), stored?.images ?? [], instanceScope);
   };
   const dictation = useVoiceDictation(editDraft ?? messageDraft, storeDictation);

@@ -32,12 +32,20 @@ export class DictationKeyInputError extends Error {}
 export class DictationKeys {
   constructor(private readonly directory: string) {}
 
-  /** The key a person's dictation uses: their own, else their organization's. */
+  /**
+   * The key a person's dictation uses: their own, else their organization's. An own key that is
+   * there but cannot be read counts as none at all, so the organization never pays in its place.
+   */
   resolve(person: { userId: string; organizationId: string }): { key: string; source: DictationKeySource } | null {
     const own = this.read({ kind: "personal", userId: person.userId });
     if (own) return { key: own, source: "personal" };
+    if (this.present({ kind: "personal", userId: person.userId })) return null;
     const shared = this.read({ kind: "organization", organizationId: person.organizationId });
     return shared ? { key: shared, source: "organization" } : null;
+  }
+
+  private present(owner: DictationKeyOwner): boolean {
+    try { return lstatSync(this.file(owner), { throwIfNoEntry: false }) !== undefined; } catch { return true; }
   }
 
   /** Null when there is no key, or its file or folder is not one this class wrote. */

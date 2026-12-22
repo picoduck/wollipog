@@ -144,14 +144,14 @@ test("a chunk must be a WAV recording of at most 1 MB", () => withRoutes(async (
 test("cleanup can be off, and then the transcript comes back untouched", () => withRoutes(async ({ app, calls }) => {
   await app.inject(putKey("personal", "sk-or-own"));
   assert.deepEqual((await app.inject(tidy)).json(), { text: "The secret plan.", cleaned: true });
-  await app.inject({ method: "PUT", url: "/api/dictation", payload: { ...DEFAULT_DICTATION_SETTINGS, cleanup: { kind: "off" } } });
+  await app.inject({ method: "PATCH", url: "/api/dictation", payload: { cleanup: { kind: "off" } } });
   assert.deepEqual((await app.inject(tidy)).json(), { text: SPOKEN, cleaned: false });
   assert.equal(calls.length, 1);
 }));
 
 test("a newly chosen model is checked with OpenRouter, a saved or recommended one is not", () => withRoutes(async ({ app, provider }) => {
   const save = (change: Partial<DictationSettings>) =>
-    app.inject({ method: "PUT", url: "/api/dictation", payload: { ...DEFAULT_DICTATION_SETTINGS, ...change } });
+    app.inject({ method: "PATCH", url: "/api/dictation", payload: change });
   assert.equal((await save({ transcriptionModel: "other/speech" })).statusCode, 200);
   assert.equal((await save({ cleanup: { kind: "openrouter", model: "other/text" } })).statusCode, 200);
   // The right name of the wrong kind of model.
@@ -164,12 +164,26 @@ test("a newly chosen model is checked with OpenRouter, a saved or recommended on
 
   provider.catalog = async () => { throw new DictationProviderError("dictation_provider_unreachable", true); };
   assert.equal((await save({ transcriptionModel: "deepgram/nova-3" })).statusCode, 200);
-  assert.equal((await save({ cleanup: { kind: "openrouter", model: "other/text" } })).statusCode, 503);
+  assert.equal((await save({ cleanup: { kind: "openrouter", model: "other/text" } })).statusCode, 200, "saved before");
+  assert.equal((await save({ cleanup: { kind: "openrouter", model: "new/text" } })).statusCode, 503);
   assert.deepEqual((await app.inject({ method: "GET", url: "/api/dictation/models" })).json().cleanup[0],
     { id: "openai/gpt-6-luna", name: "OpenAI GPT-6 Luna", available: null });
   provider.catalog = async () => catalogOf(["elevenlabs/scribe-v3"], []);
   const models = (await app.inject({ method: "GET", url: "/api/dictation/models" })).json();
   assert.deepEqual(models.transcription.map(({ available }: { available: boolean }) => available), [true, false, false, false]);
+}));
+
+test("a change leaves every other setting as it was saved last", () => withRoutes(async ({ app, provider }) => {
+  const save = async (payload: object) => app.inject({ method: "PATCH", url: "/api/dictation", payload });
+  await save({ vocabulary: ["Tailscale"] });
+  assert.deepEqual((await save({ language: "de" })).json().settings,
+    { ...DEFAULT_DICTATION_SETTINGS, vocabulary: ["Tailscale"], language: "de" });
+  // Saved while another change waits for OpenRouter's catalog.
+  const { catalog } = provider;
+  provider.catalog = async () => { await save({ vocabulary: ["Kubernetes"] }); return catalog(); };
+  assert.deepEqual((await save({ transcriptionModel: "other/speech" })).json().settings,
+    { ...DEFAULT_DICTATION_SETTINGS, transcriptionModel: "other/speech", vocabulary: ["Kubernetes"], language: "de" });
+  for (const bad of [[], { apiKey: "sk-or-x" }, { language: "German" }]) assert.equal((await save(bad)).statusCode, 400);
 }));
 
 test("a provider failure names the key in use, is never a 401, and never switches keys", () => withRoutes(async ({ app, provider, calls }) => {

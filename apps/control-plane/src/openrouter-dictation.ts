@@ -13,6 +13,8 @@ const EFFORTS = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
 /** Optional transcription fields; not every model takes each. */
 const OPTIONAL_FIELDS = ["keyterms", "prompt", "language"] as const;
 type OptionalField = (typeof OPTIONAL_FIELDS)[number];
+/** Rejected fields remembered for each model; past this the oldest is forgotten and may be tried again. */
+const MAX_REJECTED_FIELDS = 100;
 
 /** Names what went wrong, never what was said or which key was used. */
 export class DictationProviderError extends Error {
@@ -46,7 +48,10 @@ export interface DictationProviderResult {
 export class OpenRouterDictation {
   private readonly fetch: typeof fetch;
   private readonly now: () => number;
-  /** Optional fields each model has rejected, so a later request leaves them out. */
+  /**
+   * Optional fields each model has rejected, with the value it rejected, so the same request is not
+   * refused twice. The value matters: one person's odd vocabulary must not cost everyone theirs.
+   */
   private readonly rejectedFields = new Map<string, Set<string>>();
   private cached: { at: number; value: DictationCatalog } | null = null;
   private loading: Promise<DictationCatalog> | null = null;
@@ -59,7 +64,6 @@ export class OpenRouterDictation {
   async transcribe(input: {
     key: string; model: string; wav: Buffer; vocabulary: readonly string[]; language: string | null;
   }): Promise<DictationProviderResult> {
-    const rejected = this.rejectedFields.get(input.model) ?? new Set<string>();
     const optional: Record<OptionalField, unknown> = {
       keyterms: input.vocabulary.length ? input.vocabulary : undefined,
       prompt: input.vocabulary.length ? `Vocabulary: ${input.vocabulary.join(", ")}.` : undefined,
@@ -68,7 +72,7 @@ export class OpenRouterDictation {
     // One deadline for the whole request, however many fields have to be dropped.
     const signal = AbortSignal.timeout(TRANSCRIPTION_TIMEOUT_MS);
     for (;;) {
-      const fields = OPTIONAL_FIELDS.filter((field) => optional[field] !== undefined && !rejected.has(field));
+      const fields = OPTIONAL_FIELDS.filter((field) => optional[field] !== undefined && !this.wasRejected(input.model, field, optional[field]));
       try {
         const json = await this.post(input.key, "/audio/transcriptions", {
           model: input.model,
@@ -82,8 +86,7 @@ export class OpenRouterDictation {
           ? fields.find((name) => new RegExp(`\\b${name}\\b`, "iu").test(error.reason))
           : undefined;
         if (!field) throw providerError(error);
-        rejected.add(field);
-        this.rejectedFields.set(input.model, rejected);
+        this.reject(input.model, field, optional[field]);
       }
     }
   }
@@ -92,8 +95,7 @@ export class OpenRouterDictation {
     key: string; model: string; transcript: string; vocabulary: readonly string[];
   }): Promise<DictationProviderResult> {
     const signal = AbortSignal.timeout(CLEANUP_TIMEOUT_MS);
-    const rejected = this.rejectedFields.get(input.model) ?? new Set<string>();
-    const effort = rejected.has("reasoning") ? null : this.leastEffort(input.model);
+    const effort = this.leastEffort(input.model);
     const request = {
       model: input.model,
       messages: [
@@ -107,7 +109,7 @@ export class OpenRouterDictation {
         json = await this.post(input.key, "/chat/completions", effort ? { ...request, reasoning: { effort } } : request, signal);
       } catch (error) {
         if (!effort || !(error instanceof RejectedRequest) || error.status !== 400 || !/reasoning/iu.test(error.reason)) throw error;
-        this.rejectedFields.set(input.model, rejected.add("reasoning"));
+        this.reject(input.model, "reasoning", effort);
         json = await this.post(input.key, "/chat/completions", request, signal);
       }
     } catch (error) {
@@ -115,8 +117,8 @@ export class OpenRouterDictation {
     }
     const choice = Array.isArray(json.choices) ? json.choices[0] as Record<string, unknown> | undefined : undefined;
     const text = messageText((choice?.message as Record<string, unknown> | undefined)?.content);
-    // A reply cut off at its length limit has lost the end of what the person said.
-    if (!text || choice?.finish_reason === "length") throw new DictationProviderError("dictation_empty_result", false);
+    // A reply that did not finish by itself has lost the end of what the person said.
+    if (!text || choice?.error || (choice?.finish_reason ?? "stop") !== "stop") throw new DictationProviderError("dictation_empty_result", false);
     return { text, costUsd: cost(json) };
   }
 
@@ -145,8 +147,24 @@ export class OpenRouterDictation {
     }
   }
 
+  private wasRejected(model: string, field: string, value: unknown): boolean {
+    return this.rejectedFields.get(model)?.has(JSON.stringify([field, value])) === true;
+  }
+
+  private reject(model: string, field: string, value: unknown): void {
+    const fields = this.rejectedFields.get(model) ?? new Set<string>();
+    fields.add(JSON.stringify([field, value]));
+    if (fields.size > MAX_REJECTED_FIELDS) fields.delete(fields.values().next().value!);
+    this.rejectedFields.set(model, fields);
+  }
+
   /** "none", or the lowest level a model that must reason allows; null to leave it to the model. */
   private leastEffort(model: string): string | null {
+    const effort = this.catalogEffort(model);
+    return effort !== null && this.wasRejected(model, "reasoning", effort) ? null : effort;
+  }
+
+  private catalogEffort(model: string): string | null {
     // Never worth waiting for: a level the model rejects is dropped and remembered.
     void this.catalog().catch(() => undefined);
     const known = this.cached?.value.text.get(model);

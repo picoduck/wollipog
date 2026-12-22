@@ -18,6 +18,12 @@ export interface DictationTarget {
   message?: boolean;
 }
 
+/**
+ * Writes to a draft's stored copy when nothing on screen owns it; false when the draft is gone.
+ * Checks `reopened` right before writing: a draft back on screen takes the text itself.
+ */
+export type StoreDictation = (text: string, reopened: () => boolean) => Promise<boolean>;
+
 export type DictationPhase = "idle" | "starting" | "recording" | "processing";
 
 export interface DictationState {
@@ -43,10 +49,11 @@ interface Recording {
   state: DictationState;
   job: DictationJob;
   chunker: DictationChunker;
+  /** Calls off a microphone that is still opening. */
+  opening: AbortController;
   capture: DictationCapture | null;
   limit: ReturnType<typeof setTimeout> | undefined;
-  /** Writes to the draft's stored copy when nothing on screen owns it; false when it is gone. */
-  store: (text: string) => Promise<boolean>;
+  store: StoreDictation;
   /** Which of the key's drafts it was started in: text never goes into the one that replaced it. */
   generation: number;
   /** Finished text waiting for its draft to load. */
@@ -86,13 +93,13 @@ export class DictationStore {
   }
 
   /** Starts recording for a draft. Does nothing while that draft already has a dictation. */
-  start(key: string, client: DictationClient, store: (text: string) => Promise<boolean>): void {
+  start(key: string, client: DictationClient, store: StoreDictation): void {
     if (this.current(key)) return;
     // One microphone: starting here finishes a recording left running anywhere else.
     for (const other of this.recordings) if (other.state.phase !== "processing") this.finish(other);
     const recording: Recording = {
       key, store, state: { phase: "starting", startedAt: null, heard: "" }, capture: null, limit: undefined,
-      generation: this.generation(key), held: null,
+      generation: this.generation(key), held: null, opening: new AbortController(),
       job: new DictationJob(client, (heard) => this.update(recording, { heard })),
       chunker: new DictationChunker((chunk) => recording.job.add(chunk)),
     };
@@ -101,10 +108,17 @@ export class DictationStore {
     void this.open(recording);
   }
 
-  /** Ends the recording, then adds its text when it is ready. */
-  stop(key: string): void {
+  /**
+   * Ends the recording, then adds its text when it is ready. `spoken`: the person held the mic long
+   * enough to have said something, so a microphone that was not ready yet is worth a word.
+   */
+  stop(key: string, { spoken = false }: { spoken?: boolean } = {}): void {
     const recording = this.current(key);
-    if (recording) this.finish(recording);
+    if (!recording) return;
+    if (spoken && recording.state.phase === "starting") {
+      this.notify({ kind: "info", message: "The microphone wasn't ready yet, so nothing was recorded. Speak once it says Listening…" });
+    }
+    this.finish(recording);
   }
 
   /** Ends the dictation and drops its words. */
@@ -112,6 +126,7 @@ export class DictationStore {
     const recording = this.current(key);
     if (!recording) return;
     recording.job.discard();
+    recording.opening.abort();
     void recording.capture?.stop();
     this.remove(recording);
   }
@@ -164,6 +179,7 @@ export class DictationStore {
       capture = await this.startCapture(
         (samples) => { if (this.recordings.has(recording)) recording.chunker.push(samples); },
         () => this.finish(recording),
+        recording.opening.signal,
       );
     } catch (error) {
       if (!this.recordings.has(recording)) return;
@@ -188,6 +204,7 @@ export class DictationStore {
     if (!this.recordings.has(recording)) return;
     if (recording.state.phase === "starting") {
       // Nothing was recorded, and `open` closes the microphone if it is granted after all.
+      recording.opening.abort();
       this.remove(recording);
       return;
     }
@@ -238,7 +255,9 @@ export class DictationStore {
         result = target.insert(text);
       } else {
         this.release(recording);
-        if (await recording.store(text).catch(() => false)) result = "inserted";
+        const reopened = () => this.targets.has(recording.key);
+        if (await recording.store(text, reopened).catch(() => false)) result = "inserted";
+        else if (reopened()) return this.deliver(recording, text);
       }
     }
     if (result === "wait") {
