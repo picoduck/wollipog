@@ -18,6 +18,7 @@ import { RECENT_SESSIONS_KEY } from "../recent-sessions.js";
 import { saveInstanceStorageValue } from "../instance-storage.js";
 import { shortcutDisplay } from "../shortcuts.js";
 import { CommandPalette, useSearchShortcut } from "./CommandPalette.js";
+import { PALETTE_CATALOG_MAX_AGE_MS } from "./palette-catalog.js";
 import { AppBarSearchProvider, DetailBar, PageHeader } from "./PageHeader.js";
 import { Rail } from "./Rail.js";
 import { useIsMobile } from "./useIsMobile.js";
@@ -75,6 +76,12 @@ const SESSIONS = [
   session("s-docs", "Write the docs", { updatedAt: 2 }),
   session("s-other", "Other work", { updatedAt: 1 }),
 ];
+
+const snapshot = (sessions: SessionView[]) => ({
+  type: "snapshot",
+  capabilities: { sessionSubscriptionsV2: false, boundedDelivery: false, paginatedSessionHistory: false, projects: true },
+  runners: [], boxes: [], projects: [], sessions,
+}) as unknown as UiSnapshotMessage;
 
 interface SearchCall {
   query: string;
@@ -161,11 +168,7 @@ async function mount(options: {
     );
   });
   await act(async () => {
-    socket.push({
-      type: "snapshot",
-      capabilities: { sessionSubscriptionsV2: false, boundedDelivery: false, paginatedSessionHistory: false, projects: true },
-      runners: [], boxes: [], projects: [], sessions: SESSIONS
-    } as unknown as UiSnapshotMessage);
+    socket.push(snapshot(SESSIONS));
   });
   cleanup(async () => {
     await act(async () => root.unmount());
@@ -512,7 +515,7 @@ test("closing the palette after its phone opener was removed across 760px return
   }
 });
 
-test("a credential change removes the open palette's archived sessions, and a late read never restores them", async () => {
+test("a credential change removes the previous person's sessions from the open palette for good", async () => {
   storeDeviceToken("first-person-token-0001");
   const reads: Array<(value: { sessions: SessionView[] }) => void> = [];
   const h = await mount({ catalog: () => new Promise((resolve) => { reads.push(resolve); }) });
@@ -523,34 +526,89 @@ test("a credential change removes the open palette's archived sessions, and a la
     storeDeviceToken(token);
     domWindow.dispatchEvent(new domWindow.Event(DEVICE_TOKEN_CHANGED_EVENT));
   });
+  const text = () => h.palette()?.textContent ?? "";
+  await act(async () => {
+    h.socket.push({ type: "session_upsert", session: session("s-private", "Private quarterly budget") } as never);
+  });
   await h.key(h.doc.body, "k", { ctrlKey: true });
   await h.type("quarterly");
   await answer(0, "First quarterly plan");
-  assert.match((h.palette()?.textContent ?? ""), /First quarterly plan/);
+  assert.match(text(), /First quarterly plan/);
+  assert.match(text(), /Private quarterly budget/);
 
   await pair("second-person-token-002");
-  assert.doesNotMatch((h.palette()?.textContent ?? ""), /First quarterly plan/);
+  assert.doesNotMatch(text(), /First quarterly plan/);
   assert.equal(reads.length, 2, "the open palette reads again as the new person");
+  // The new person's snapshot omits the private live session, while their catalog is still loading.
+  await act(async () => { h.socket.push(snapshot(SESSIONS)); });
+  assert.doesNotMatch(text(), /Private quarterly budget/);
 
   // The credential changes again before that read answers. Its answer arrives before this tab hears.
   storeDeviceToken("third-person-token-0003");
   await answer(1, "Second quarterly plan");
-  assert.doesNotMatch((h.palette()?.textContent ?? ""), /Second quarterly plan/);
+  assert.doesNotMatch(text(), /Second quarterly plan/);
   await pair("third-person-token-0003");
   await answer(2, "Third quarterly plan");
-  assert.match((h.palette()?.textContent ?? ""), /Third quarterly plan/);
+  assert.match(text(), /Third quarterly plan/);
 });
 
-test("opening a live session from a reused catalog keeps the store's newer copy", async () => {
-  const h = await mount();
+test("a reused catalog neither rolls back nor restores live sessions", async () => {
+  let reads = 0;
+  const h = await mount({ catalog: async () => { reads += 1; return { sessions: SESSIONS }; } });
+  const text = () => h.palette()?.textContent ?? "";
   await h.key(h.doc.body, "k", { ctrlKey: true });
   await h.key(h.input(), "Escape");
   await act(async () => {
     h.socket.push({ type: "session_upsert", session: session("s-login", "Login bug fixed", { updatedAt: 9 }) } as never);
+    h.socket.push({ type: "session_removed", sessionId: "s-docs" } as never);
   });
   await h.key(h.doc.body, "k", { ctrlKey: true });
+  assert.equal(reads, 1, "the second open reuses the catalog");
+  await h.type("Write the docs");
+  assert.doesNotMatch(text(), /repo · /, "the removed session is not listed");
+  assert.equal(h.stored("s-docs"), undefined);
   await h.type("Login bug fixed");
   await h.key(h.input(), "Enter");
   assert.deepEqual(h.view(), { name: "session", id: "s-login" });
   assert.equal(h.stored("s-login")?.title, "Login bug fixed");
+});
+
+test("archived sessions leave an open palette when their catalog expires", async (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1_000_000 });
+  let reads = 0;
+  const h = await mount({
+    catalog: async () => {
+      reads += 1;
+      if (reads > 1) throw new Error("offline");
+      return { sessions: [session("s-old", "Deleted since", { archived: true })] };
+    },
+  });
+  const text = () => h.palette()?.textContent ?? "";
+  await h.key(h.doc.body, "k", { ctrlKey: true });
+  await h.type("Deleted");
+  assert.match(text(), /Deleted since/);
+  await act(async () => { t.mock.timers.tick(PALETTE_CATALOG_MAX_AGE_MS - 1); });
+  assert.match(text(), /Deleted since/);
+  await act(async () => { t.mock.timers.tick(1); });
+  assert.doesNotMatch(text(), /Deleted since/);
+  assert.equal(reads, 2, "it reads again, once");
+  await h.type("Deleted s");
+  assert.doesNotMatch(text(), /Deleted since/);
+});
+
+test("a credential change clears transcript hits and searches again as the new person", async () => {
+  storeDeviceToken("first-person-token-0001");
+  const h = await mount({ initialQuery: "zebra" });
+  const text = () => h.palette()?.textContent ?? "";
+  await h.key(h.doc.body, "k", { ctrlKey: true });
+  await settle(250);
+  await act(async () => { h.searches[0]!.resolve([{ sessionId: "s-x", snippet: "a private ⟪zebra⟫", title: "Zoo notes" }]); });
+  assert.match(text(), /private/);
+  await act(async () => {
+    storeDeviceToken("second-person-token-002");
+    domWindow.dispatchEvent(new domWindow.Event(DEVICE_TOKEN_CHANGED_EVENT));
+  });
+  assert.doesNotMatch(text(), /private/);
+  await settle(250);
+  assert.deepEqual(h.searches.map((search) => search.query), ["zebra", "zebra"]);
 });

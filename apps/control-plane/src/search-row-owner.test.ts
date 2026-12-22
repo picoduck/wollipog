@@ -225,3 +225,24 @@ test("a backfill follows retained rows, not row ids, and drops sessions an older
     db.close();
   }
 });
+
+test("a backfill with no rows left still drops sessions an older build deleted", (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "wollipog-search-owner-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const path = join(directory, "control-plane.db");
+  let db = open(path);
+  assert.equal(db.searchRowOwnersPending(), false, "a new database has nothing to backfill");
+  db.createSession(newSession("last", "Last"));
+  db.appendEvent("last", { kind: "agent_message", text: "a gecko" }, 2_000);
+  db.raw().exec(`DELETE FROM session_events_fts; DELETE FROM sessions;
+    UPDATE fts_state SET last_rowid=last_rowid+1, keyed_through=last_rowid+1 WHERE id=1`);
+  db.close();
+  db = open(path);
+  try {
+    assert.equal(db.searchRowOwnersPending(), true);
+    assert.equal(db.backfillSearchRowOwners(10).pending, false);
+    assert.deepEqual(db.raw().prepare("SELECT session_id FROM session_search_sessions").all(), []);
+  } finally {
+    db.close();
+  }
+});

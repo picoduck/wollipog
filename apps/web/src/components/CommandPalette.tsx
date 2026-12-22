@@ -1,4 +1,4 @@
-import { Fragment, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
+import { Fragment, useContext, useEffect, useId, useLayoutEffect, useMemo, useReducer, useRef, useState, type ReactNode, type RefObject } from "react";
 import { DialogReturnFocusContext } from "./dialog-return-focus.js";
 import { useApi } from "../api-context.js";
 import { useCredentialEpoch } from "../use-credential-epoch.js";
@@ -109,13 +109,10 @@ export function CommandPalette({ initialQuery = "", onClose, onOpenShortcuts }: 
   const sessions = useStoreSelector((s) => s.sessions);
   const view = useStoreSelector((s) => s.view);
   const railPreferences = useRailPreferences();
-  // A recent catalog shows at once; live sessions overlay it below. It belongs to one client and
-  // credential, and is replaced during render so no frame shows another person's sessions.
   const credentialEpoch = useCredentialEpoch();
-  const currentCatalog = () => ({ api, credentialEpoch, sessions: cachedPaletteCatalog(api) ?? new Map(sessions) });
-  const [catalog, setCatalog] = useState(currentCatalog);
-  if (catalog.api !== api || catalog.credentialEpoch !== credentialEpoch) setCatalog(currentCatalog());
-  const catalogSessions = catalog.sessions;
+  // Asked for on every render, never kept: it can expire or lose its credential while this is open.
+  const catalog = cachedPaletteCatalog(api);
+  const [catalogRevision, catalogChanged] = useReducer((value: number) => value + 1, 0);
   const [recent] = useState(() => loadRecentSessions(instanceScope));
   const [q, setQ] = useState(initialQuery);
   // The active row by key, so a section arriving above it (late transcript hits) does not move it.
@@ -150,14 +147,19 @@ export function CommandPalette({ initialQuery = "", onClose, onOpenShortcuts }: 
     }
   });
 
+  // Read the catalog when there is none to show, then render again when it arrives and when it expires.
   useEffect(() => {
     let cancelled = false;
     refreshPaletteCatalog(api)?.then(() => {
-      const read = cachedPaletteCatalog(api);
-      if (!cancelled && read) setCatalog({ api, credentialEpoch, sessions: read });
+      if (!cancelled && cachedPaletteCatalog(api)) catalogChanged();
     }).catch(() => {});
-    return () => { cancelled = true; };
-  }, [api, credentialEpoch]);
+    const current = cachedPaletteCatalog(api);
+    const expiry = current ? setTimeout(catalogChanged, Math.max(0, current.expiresAt - Date.now())) : undefined;
+    return () => {
+      cancelled = true;
+      clearTimeout(expiry);
+    };
+  }, [api, credentialEpoch, catalogRevision]);
 
   const query = q.trim();
   const transcriptQuery = query.length >= TRANSCRIPT_QUERY_MIN ? query : "";
@@ -168,8 +170,12 @@ export function CommandPalette({ initialQuery = "", onClose, onOpenShortcuts }: 
   // it answers or fails. Earlier hits stay on screen meanwhile. The attempt is keyed by query and
   // started during render, so the first frame of a new query already shows it pending, including a
   // query that returns to one answered or failed before (login, loginx, login).
-  const [attempt, setAttempt] = useState({ query: "", settled: true });
-  if (attempt.query !== transcriptQuery) setAttempt({ query: transcriptQuery, settled: transcriptQuery === "" });
+  const [attempt, setAttempt] = useState({ query: "", settled: true, credentialEpoch });
+  if (attempt.query !== transcriptQuery || attempt.credentialEpoch !== credentialEpoch) {
+    setAttempt({ query: transcriptQuery, settled: transcriptQuery === "", credentialEpoch });
+    // Hits found with another credential are not this person's to see, even while the next ones load.
+    if (attempt.credentialEpoch !== credentialEpoch) setHits({ query: "", results: [] });
+  }
   useEffect(() => {
     if (!transcriptQuery) {
       setHits({ query: "", results: [] });
@@ -179,7 +185,7 @@ export function CommandPalette({ initialQuery = "", onClose, onOpenShortcuts }: 
     const settle = (results: TranscriptHit[]) => {
       if (cancelled) return;
       setHits({ query: transcriptQuery, results });
-      setAttempt({ query: transcriptQuery, settled: true });
+      setAttempt({ query: transcriptQuery, settled: true, credentialEpoch });
     };
     const t = setTimeout(() => {
       api
@@ -191,7 +197,7 @@ export function CommandPalette({ initialQuery = "", onClose, onOpenShortcuts }: 
       cancelled = true;
       clearTimeout(t);
     };
-  }, [api, transcriptQuery]);
+  }, [api, transcriptQuery, credentialEpoch]);
   const searching = transcriptQuery !== "" && !(attempt.query === transcriptQuery && attempt.settled);
 
   const sessionsMode = view.name === "board" || (view.name !== "inbox" && loadSessionsViewMode(instanceScope) === "board")
@@ -249,10 +255,10 @@ export function CommandPalette({ initialQuery = "", onClose, onOpenShortcuts }: 
         keys: shortcutDisplay("shortcut-reference"),
       }]),
     ];
-    const merged = new Map(catalogSessions);
+    const merged = new Map(catalog?.sessions);
     for (const session of sessions.values()) merged.set(session.id, session);
     return paletteSections({ query: q, sessions: merged, recent, hits: hits.results, destinations, actions });
-  }, [catalogSessions, sessions, q, hits, railPreferences, isMobile, touchOnly, onOpenShortcuts, sessionsMode, view.name, recent]);
+  }, [catalog, sessions, q, hits, railPreferences, isMobile, touchOnly, onOpenShortcuts, sessionsMode, view.name, recent]);
 
   const entries = useMemo(() => sections.flatMap((section) => section.entries), [sections]);
   const found = entries.findIndex((entry) => entry.key === activeKey);
@@ -280,8 +286,8 @@ export function CommandPalette({ initialQuery = "", onClose, onOpenShortcuts }: 
       return;
     }
     if (entry.view.name === "session") {
-      // The store's own copy is live; the catalog's may be older and must not replace it.
-      const session = sessions.has(entry.view.id) ? undefined : catalogSessions.get(entry.view.id);
+      // Only an archived session is missing from the store, and it needs one to open.
+      const session = sessions.has(entry.view.id) ? undefined : cachedPaletteCatalog(api)?.sessions.get(entry.view.id);
       if (session) loadSession(session);
     }
     // "Sessions" is a destination pick, so it opens the persisted list/board mode.

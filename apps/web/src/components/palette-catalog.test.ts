@@ -4,7 +4,7 @@ import type { SessionView } from "@wollipog/protocol";
 import { storeDeviceToken } from "../device-token.js";
 import { cachedPaletteCatalog, PALETTE_CATALOG_MAX_AGE_MS, refreshPaletteCatalog } from "./palette-catalog.js";
 
-const session = (id: string) => ({ id, title: id }) as unknown as SessionView;
+const session = (id: string) => ({ id, title: id, archived: true }) as unknown as SessionView;
 
 function client(responses: Array<() => Promise<{ sessions: SessionView[] }>>) {
   let reads = 0;
@@ -15,7 +15,7 @@ function client(responses: Array<() => Promise<{ sessions: SessionView[] }>>) {
 }
 const ids = (api: ReturnType<typeof client>, now?: number) => {
   const catalog = cachedPaletteCatalog(api, now);
-  return catalog && [...catalog.keys()];
+  return catalog && [...catalog.sessions.keys()];
 };
 
 test("the palette catalog is read once per maximum age and shared by concurrent opens", async () => {
@@ -83,4 +83,11 @@ test("a catalog read with a replaced credential is never returned, even when it 
   finishLate({ sessions: [session("first-late")] });
   await late;
   assert.deepEqual(ids(api, later), ["second"]);
+});
+
+test("the catalog holds archived sessions only", async () => {
+  const live = { ...session("live"), archived: false };
+  const api = client([async () => ({ sessions: [live, session("archived")] })]);
+  await refreshPaletteCatalog(api);
+  assert.deepEqual(ids(api), ["archived"]);
 });

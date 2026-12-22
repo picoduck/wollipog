@@ -3551,10 +3551,13 @@ function prepareSearchRowOwners(db: DatabaseSync): void {
   if (state.owned_through === state.last_rowid) return;
   const top = (db.prepare("SELECT rowid FROM session_events_fts ORDER BY rowid DESC LIMIT 1").get() as
     { rowid: number } | undefined)?.rowid ?? 0;
+  // With no rows left, the backfill still has to drop sessions an older build deleted.
+  const leftovers = db.prepare("SELECT 1 FROM session_search_sessions LIMIT 1").get() !== undefined;
+  const end = top || (leftovers ? 1 : 0);
   db.exec("BEGIN");
   try {
     db.prepare("INSERT OR REPLACE INTO control_plane_metadata (key, value) VALUES (?, ?)")
-      .run(SEARCH_ROW_OWNER_SCAN_KEY, JSON.stringify({ cursor: 0, end: top }));
+      .run(SEARCH_ROW_OWNER_SCAN_KEY, JSON.stringify({ cursor: 0, end }));
     db.exec("UPDATE fts_state SET owned_through=last_rowid WHERE id=1");
     db.exec("COMMIT");
   } catch (error) {
