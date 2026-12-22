@@ -11,19 +11,18 @@ import { SessionStore } from "../src/session-store.js";
 import { SubscriptionUsageManager } from "../src/subscription-usage.js";
 
 // Regression benchmark for #5371: 5,000 retained sessions with four configured provider accounts
-// plus Antigravity, comparing legacy listSessions()-per-projection wiring against the scan-free
-// usage inventory + sparse SessionStore cooldown index while measuring latency, CPU time,
-// filesystem reads, heap usage, event-loop delay, and heartbeat responsiveness (<= 500 ms bound).
+// plus Antigravity, comparing legacy listSessions()-per-usage-projection wiring against the
+// scan-free usage inventory (`forUsage`) while preserving fresh selection cooldown reads and
+// measuring latency, CPU time, filesystem reads, heap usage, event-loop delay, and heartbeat
+// responsiveness (<= 500 ms bound).
 //
 // Usage:
 //   node --import tsx apps/runner/scripts/subscription-usage-scan-benchmark.ts [--store <dir>] [--meta-cap <n>]
 const SESSIONS = 5_000;
 const OBSERVE_UPDATES = 25;
-const SELECTION_READS = 10;
 const HEARTBEAT_INTERVAL_MS = 25;
 const MAX_HEARTBEAT_DELAY_MS = 500;
 const MAX_FIXED_OBSERVE_MS = 50;
-const MAX_FIXED_SELECTION_MS = 50;
 
 const args = process.argv.slice(2);
 const argValue = (flag: string): string | undefined => {
@@ -159,12 +158,12 @@ const projectedAccounts: ProviderAccountDefinition[] = [
 
 interface ModeMetrics {
   mode: "legacy" | "fixed";
-  listSessionsCalls: number;
+  usageListSessionsCalls: number;
+  selectionListSessionsCalls: number;
   probesInvoked: { codex: number; claude: number; antigravity: number };
   observeTotalMs: number;
   observePerUpdateMs: number;
   refreshAllMs: number;
-  selectionTotalMs: number;
   cpuMs: number;
   readBytesMb: number | null;
   heapUsedMb: number;
@@ -202,7 +201,15 @@ async function runMode(root: string, mode: "legacy" | "fixed"): Promise<ModeMetr
 
   const fixedInventories = providerAccountInventories(
     () => projectedAccounts,
-    (accountIds, now) => store.providerAccountCooldowns(accountIds, now),
+    (accountIds, now, preloadedSessions) => {
+      const sessions = preloadedSessions ?? store.listSessions();
+      const cooldowns = new Map<string, number>();
+      for (const accountId of accountIds) {
+        const until = providerAccountCooldownUntil(sessions, accountId, now);
+        if (until !== undefined) cooldowns.set(accountId, until);
+      }
+      return cooldowns;
+    },
   );
 
   const probesInvoked = { codex: 0, claude: 0, antigravity: 0 };
@@ -268,16 +275,7 @@ async function runMode(root: string, mode: "legacy" | "fixed"): Promise<ModeMetr
   const refreshStart = performance.now();
   await manager.refreshAll();
   const refreshAllMs = performance.now() - refreshStart;
-
-  // 3. Repeated selection inventory reads (discovery / heartbeat / switch).
-  const selectionStart = performance.now();
-  for (let i = 0; i < SELECTION_READS; i++) {
-    const list = mode === "legacy" ? legacyProviderAccounts() : fixedInventories.forSelection();
-    if (!list.find((a) => a.id === "codex-1")?.selectionCooldownUntil) {
-      throw new Error(`${mode}: expected active cooldown on codex-1`);
-    }
-  }
-  const selectionTotalMs = performance.now() - selectionStart;
+  const usageListSessionsCalls = listSessionsCalls;
 
   await new Promise((resolve) => setTimeout(resolve, HEARTBEAT_INTERVAL_MS * 2));
   clearInterval(heartbeat);
@@ -289,18 +287,26 @@ async function runMode(root: string, mode: "legacy" | "fixed"): Promise<ModeMetr
     ? Math.round(((ioAfter - ioBefore) / 1_048_576) * 100) / 100
     : null;
 
+  // 3. Verify selection inventory reads fresh cooldowns in one scan per call.
+  const selectionScansBefore = listSessionsCalls;
+  const selected = mode === "legacy" ? legacyProviderAccounts() : fixedInventories.forSelection();
+  if (!selected.find((a) => a.id === "codex-1")?.selectionCooldownUntil) {
+    throw new Error(`${mode}: expected active cooldown on codex-1`);
+  }
+  const selectionListSessionsCalls = listSessionsCalls - selectionScansBefore;
+
   if (probesInvoked.codex !== 2 || probesInvoked.claude !== 2 || probesInvoked.antigravity !== 1) {
     throw new Error(`${mode}: expected 2 Codex, 2 Claude, and 1 Antigravity probe, got ${JSON.stringify(probesInvoked)}`);
   }
 
   return {
     mode,
-    listSessionsCalls,
+    usageListSessionsCalls,
+    selectionListSessionsCalls,
     probesInvoked,
     observeTotalMs: Math.round(observeTotalMs * 100) / 100,
     observePerUpdateMs: Math.round((observeTotalMs / OBSERVE_UPDATES) * 100) / 100,
     refreshAllMs: Math.round(refreshAllMs * 100) / 100,
-    selectionTotalMs: Math.round(selectionTotalMs * 100) / 100,
     cpuMs: Math.round((cpu.user + cpu.system) / 1_000),
     readBytesMb,
     heapUsedMb: Math.round(process.memoryUsage().heapUsed / 1_048_576),
@@ -321,16 +327,16 @@ try {
     legacy,
     fixed,
   }, null, 2));
-  if (fixed.listSessionsCalls !== 0) {
-    console.error(`fixed mode triggered ${fixed.listSessionsCalls} listSessions() scans (expected 0)`);
+  if (fixed.usageListSessionsCalls !== 0) {
+    console.error(`fixed mode triggered ${fixed.usageListSessionsCalls} listSessions() scans during usage work (expected 0)`);
+    process.exitCode = 1;
+  }
+  if (fixed.selectionListSessionsCalls !== 1) {
+    console.error(`fixed mode selection triggered ${fixed.selectionListSessionsCalls} listSessions() scans (expected 1)`);
     process.exitCode = 1;
   }
   if (fixed.observeTotalMs > MAX_FIXED_OBSERVE_MS) {
     console.error(`fixed observe burst ${fixed.observeTotalMs} ms exceeds ${MAX_FIXED_OBSERVE_MS} ms`);
-    process.exitCode = 1;
-  }
-  if (fixed.selectionTotalMs > MAX_FIXED_SELECTION_MS) {
-    console.error(`fixed selection reads ${fixed.selectionTotalMs} ms exceeds ${MAX_FIXED_SELECTION_MS} ms`);
     process.exitCode = 1;
   }
   if (fixed.heartbeatMaxDelayMs > MAX_HEARTBEAT_DELAY_MS) {

@@ -864,7 +864,7 @@ const providerAccountReadiness = new Map<string, NonNullable<ProviderAccountDefi
 /** How each account's provider status check says it bills, from its latest probe (#4353). */
 const providerAccountBilling = new Map<string, import("@wollipog/protocol").ProviderAccountBilling>();
 /** Assigned once the session store opens; an inventory sent before then has no cooldowns to report. */
-let providerAccountSessionStore: Pick<SessionStore, "providerAccountCooldowns"> | undefined;
+let providerAccountSessionStore: Pick<SessionStore, "listSessions"> | undefined;
 
 function projectedProviderAccounts(): ProviderAccountDefinition[] {
   // A v225 control plane sees each account's profile and its access; an older one never sees a
@@ -882,15 +882,14 @@ function projectedProviderAccounts(): ProviderAccountDefinition[] {
 
 const { forSelection: providerAccountsForControlPlane, forUsage: providerAccountsForUsage } =
   providerAccountInventories(projectedProviderAccounts, (accountIds, now, preloadedSessions) => {
-    if (preloadedSessions) {
-      const cooldowns = new Map<string, number>();
-      for (const accountId of accountIds) {
-        const until = providerAccountCooldownUntil(preloadedSessions, accountId, now);
-        if (until !== undefined) cooldowns.set(accountId, until);
-      }
-      return cooldowns;
+    const sessions = preloadedSessions ?? providerAccountSessionStore?.listSessions();
+    const cooldowns = new Map<string, number>();
+    if (!sessions) return cooldowns;
+    for (const accountId of accountIds) {
+      const until = providerAccountCooldownUntil(sessions, accountId, now);
+      if (until !== undefined) cooldowns.set(accountId, until);
     }
-    return providerAccountSessionStore?.providerAccountCooldowns(accountIds, now) ?? new Map<string, number>();
+    return cooldowns;
   });
 
 /** Re-send the account inventory after a profile change; before discovery completes the next
@@ -5080,12 +5079,6 @@ function connect(): void {
   socket.on("open", () => {
     if (ws !== socket) return;
     log("connected — registering");
-    // Phase 2: full metadata for every session in the box store, so this dashboard hydrates
-    // sessions it didn't create (and ones from before a runner restart).
-    // The peer profile is unknown until `registered`. Advertise complete metadata but no history
-    // generation here; the ordered negotiated runtime updates below become authoritative.
-    // Build snapshots before providerAccountsForControlPlane so one scan also seeds cooldowns.
-    const sessionSnapshots = registrationSessionSnapshots(sessions);
     const register: RegisterMessage = {
       type: "register",
       token: config.token,
@@ -5099,7 +5092,11 @@ function connect(): void {
       // Provider profiles (#3239): every configured HOME's profile id, even where this frame hides a
       // profile-bearing account from a not-yet-negotiated peer, so `registered` lists their grants.
       providerProfileIds: providerProfileGrants.reportedProfileIds(),
-      sessionSnapshots,
+      // Phase 2: full metadata for every session in the box store, so this dashboard hydrates
+      // sessions it didn't create (and ones from before a runner restart).
+      // The peer profile is unknown until `registered`. Advertise complete metadata but no history
+      // generation here; the ordered negotiated runtime updates below become authoritative.
+      sessionSnapshots: registrationSessionSnapshots(sessions),
     };
     socket.send(JSON.stringify(register));
   });

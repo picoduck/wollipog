@@ -1006,19 +1006,6 @@ export class SessionStore {
   private readonly sharedMetaValues = new Map<string, SharedMetaValue>();
   /** The same records by identity, so metadata derived from a cached entry keeps its sharing. */
   private readonly sharedMetaByIdentity = new WeakMap<object, SharedMetaValue>();
-  /** Sparse index of sessions recording `automaticProviderAccountCooldowns` (#5371), so
-   * provider-account inventory publication and selection avoid whole-store scans. Bounded by
-   * `cacheLimits.meta`; falls back to `forEachSessionMeta` if exceeded. */
-  private providerAccountCooldownsIndexed = false;
-  private providerAccountCooldownsOverflow = false;
-  /** Cooldown deadlines at or below this floor may have been pruned from the sparse index; any
-   * query with `now >= indexedProviderAccountCooldownMinExclusive` is guaranteed complete. */
-  private indexedProviderAccountCooldownMinExclusive = 0;
-  private activeCooldownScanMinExclusive: number | null = null;
-  private cooldownMutationVersion = 0;
-  private indexedProviderAccountCooldownBytes = 0;
-  private readonly indexedProviderAccountCooldownEntryBytes = new Map<string, number>();
-  private readonly indexedProviderAccountCooldowns = new Map<string, Readonly<Record<string, number>>>();
   /** Unflushed noisy-key and preference deltas + the log epoch they were recorded under (stale-epoch
    * log deltas are dropped at overlay/flush time — see SessionMeta.logEpoch — while `durableDelta`
    * preferences survive resets). `batch` identifies one run of merged deltas: it survives later
@@ -1813,8 +1800,6 @@ export class SessionStore {
       }
     }
     this.fsyncDirectory(this.deletedRoot());
-    this.cooldownMutationVersion++;
-    this.deleteIndexedCooldown(id);
   }
 
   /** Reap old exact-id fences whose session row is already gone. Markers that still guard a
@@ -1898,168 +1883,12 @@ export class SessionStore {
     }
   }
 
-  private normalizeCooldownMap(
-    raw: SessionMeta["automaticProviderAccountCooldowns"],
-    minExclusive = 0,
-  ): Readonly<Record<string, number>> | null {
-    if (!raw) return null;
-    let out: Record<string, number> | null = null;
-    for (const [accountId, until] of Object.entries(raw)) {
-      if (typeof until === "number" && Number.isFinite(until) && until > minExclusive) {
-        (out ??= Object.create(null) as Record<string, number>)[accountId] = until;
-      }
-    }
-    return out;
-  }
-
-  private cooldownMapBytes(sessionId: string, cooldowns: Readonly<Record<string, number>>): number {
-    let bytes = Buffer.byteLength(sessionId) + 32;
-    for (const accountId of Object.keys(cooldowns)) {
-      bytes += Buffer.byteLength(accountId) + 16;
-    }
-    return bytes;
-  }
-
-  private deleteIndexedCooldown(id: string): void {
-    const prevBytes = this.indexedProviderAccountCooldownEntryBytes.get(id);
-    if (prevBytes !== undefined) {
-      this.indexedProviderAccountCooldownBytes = Math.max(0, this.indexedProviderAccountCooldownBytes - prevBytes);
-      this.indexedProviderAccountCooldownEntryBytes.delete(id);
-    }
-    this.indexedProviderAccountCooldowns.delete(id);
-  }
-
-  private clearIndexedCooldowns(): void {
-    this.indexedProviderAccountCooldowns.clear();
-    this.indexedProviderAccountCooldownEntryBytes.clear();
-    this.indexedProviderAccountCooldownBytes = 0;
-  }
-
-  private metaFileAbsent(p: string): boolean {
-    try {
-      statSync(p);
-      return false;
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code;
-      return code === "ENOENT" || code === "ENOTDIR";
-    }
-  }
-
-  private recordIndexedCooldowns(id: string, meta: SessionMeta | null): void {
-    if (this.providerAccountCooldownsOverflow) return;
-    const cooldowns = meta
-      ? this.normalizeCooldownMap(meta.automaticProviderAccountCooldowns, this.indexedProviderAccountCooldownMinExclusive)
-      : null;
-    if (!cooldowns || this.isDeleted(id)) {
-      this.deleteIndexedCooldown(id);
-      return;
-    }
-    const nextBytes = this.cooldownMapBytes(id, cooldowns);
-    const prevBytes = this.indexedProviderAccountCooldownEntryBytes.get(id) ?? 0;
-    const isNew = !this.indexedProviderAccountCooldowns.has(id);
-    const totalBytes = this.indexedProviderAccountCooldownBytes - prevBytes + nextBytes;
-    if ((isNew && this.indexedProviderAccountCooldowns.size >= this.cacheLimits.meta) ||
-        totalBytes > this.cacheLimits.metaBytes) {
-      this.providerAccountCooldownsOverflow = true;
-      this.indexedProviderAccountCooldownMinExclusive = 0;
-      this.clearIndexedCooldowns();
-      return;
-    }
-    this.indexedProviderAccountCooldowns.set(id, cooldowns);
-    this.indexedProviderAccountCooldownEntryBytes.set(id, nextBytes);
-    this.indexedProviderAccountCooldownBytes = totalBytes;
-  }
-
-  private commitIndexedCooldowns(
-    rebuilt: Map<string, { cooldowns: Readonly<Record<string, number>>; bytes: number }>,
-    totalBytes: number,
-    overflow: boolean,
-    minExclusive: number,
-  ): void {
-    this.clearIndexedCooldowns();
-    if (overflow) {
-      this.providerAccountCooldownsOverflow = true;
-      this.providerAccountCooldownsIndexed = true;
-      this.indexedProviderAccountCooldownMinExclusive = 0;
-      return;
-    }
-    for (const [id, entry] of rebuilt) {
-      this.indexedProviderAccountCooldowns.set(id, entry.cooldowns);
-      this.indexedProviderAccountCooldownEntryBytes.set(id, entry.bytes);
-    }
-    this.indexedProviderAccountCooldownBytes = totalBytes;
-    this.providerAccountCooldownsOverflow = false;
-    this.providerAccountCooldownsIndexed = true;
-    this.indexedProviderAccountCooldownMinExclusive = minExclusive;
-  }
-
-  private createCooldownIndexRebuild(scanFloor: number | null) {
-    const startVersion = this.cooldownMutationVersion;
-    let minExclusive = scanFloor !== null && scanFloor < this.indexedProviderAccountCooldownMinExclusive
-      ? Math.max(0, scanFloor)
-      : Math.max(0, this.indexedProviderAccountCooldownMinExclusive);
-    const rebuilt = new Map<string, { cooldowns: Readonly<Record<string, number>>; bytes: number }>();
-    let totalBytes = 0;
-    let overflow = false;
-    let hadTransientReadFailure = false;
-
-    const add = (sessionId: string, raw: SessionMeta["automaticProviderAccountCooldowns"]) => {
-      if (overflow || hadTransientReadFailure) return;
-      let cooldowns = this.normalizeCooldownMap(raw, minExclusive);
-      if (!cooldowns) return;
-      let bytes = this.cooldownMapBytes(sessionId, cooldowns);
-      if ((rebuilt.size >= this.cacheLimits.meta || totalBytes + bytes > this.cacheLimits.metaBytes) &&
-          scanFloor !== null && scanFloor > minExclusive) {
-        // Only raise the expiry floor when retaining historical cooldowns would actually overflow.
-        minExclusive = scanFloor;
-        totalBytes = 0;
-        for (const [existingId, existing] of [...rebuilt]) {
-          const pruned = this.normalizeCooldownMap(existing.cooldowns, minExclusive);
-          if (pruned) {
-            const prunedBytes = this.cooldownMapBytes(existingId, pruned);
-            rebuilt.set(existingId, { cooldowns: pruned, bytes: prunedBytes });
-            totalBytes += prunedBytes;
-          } else {
-            rebuilt.delete(existingId);
-          }
-        }
-        cooldowns = this.normalizeCooldownMap(raw, minExclusive);
-        if (!cooldowns) return;
-        bytes = this.cooldownMapBytes(sessionId, cooldowns);
-      }
-      if (rebuilt.size >= this.cacheLimits.meta || totalBytes + bytes > this.cacheLimits.metaBytes) {
-        overflow = true;
-        rebuilt.clear();
-        totalBytes = 0;
-      } else {
-        rebuilt.set(sessionId, { cooldowns, bytes });
-        totalBytes += bytes;
-      }
-    };
-
-    const noteMissing = (sessionId: string) => {
-      if (!this.metaFileAbsent(this.metaPath(sessionId)) && !this.isDeleted(sessionId)) {
-        // A scan that hit a transient read/parse failure is partial and must not commit as complete.
-        hadTransientReadFailure = true;
-      }
-    };
-
-    const commit = () => {
-      if (!hadTransientReadFailure && this.cooldownMutationVersion === startVersion) {
-        this.commitIndexedCooldowns(rebuilt, totalBytes, overflow, minExclusive);
-      }
-    };
-
-    return { add, noteMissing, commit };
-  }
-
   /** The on-disk meta (via the validated clean cache), WITHOUT pending-delta overlay or reset repair. */
   private readDiskMetaRaw(id: string): SessionMeta | null {
     const p = this.metaPath(id);
     const key = this.statKey(p);
     if (key == null) {
       this.deleteMetaCache(id);
-      if (this.metaFileAbsent(p)) this.deleteIndexedCooldown(id);
       return null;
     }
     const cached = this.lruGet(this.cache, id);
@@ -2068,12 +1897,9 @@ export class SessionStore {
       const raw = readFileSync(p, "utf8");
       const meta = JSON.parse(raw) as SessionMeta;
       this.setMetaCache(id, meta, key, Buffer.byteLength(raw), true);
-      this.recordIndexedCooldowns(id, meta);
       return meta;
     } catch {
       this.deleteMetaCache(id);
-      // Retain any indexed cooldown entry across a transient read/parse failure so the next
-      // query retries readMeta(id) once the file recovers (#5371).
       return null;
     }
   }
@@ -2267,8 +2093,6 @@ export class SessionStore {
     this.backgroundFlushQueue.delete(meta.sessionId);
     this.backgroundFlushPreferences.delete(meta.sessionId);
     this.setMetaCache(meta.sessionId, meta, this.statKey(p) ?? "", Buffer.byteLength(serialized));
-    this.cooldownMutationVersion++;
-    this.recordIndexedCooldowns(meta.sessionId, meta);
     this.evictOverLimitCaches();
     return meta;
   }
@@ -5054,73 +4878,12 @@ export class SessionStore {
 
   /** Stream every persisted session's metadata without holding the full dataset in one array. */
   forEachSessionMeta(visit: (meta: SessionMeta) => void): void {
-    const rebuild = this.createCooldownIndexRebuild(this.activeCooldownScanMinExclusive);
-    let completed = false;
     this.withReconcilePass(1, () => {
       for (const id of this.sessionDirectoryIds()) {
         const m = this.readMeta(id);
-        if (!m) {
-          rebuild.noteMissing(id);
-          continue;
-        }
-        if (m.automaticProviderAccountCooldowns && !this.isDeleted(m.sessionId)) {
-          rebuild.add(m.sessionId, m.automaticProviderAccountCooldowns);
-        }
-        visit(m);
+        if (m) visit(m);
       }
-      completed = true;
     });
-    if (completed) rebuild.commit();
-  }
-
-  /** Latest active automatic-switch cooldown per requested provider account (#5371).
-   * Uses the sparse bounded cooldown index once seeded by startup reconciliation, registration, or
-   * the first query, re-validating indexed sessions via O(1) stat checks so external extensions,
-   * updates, and removals stay fresh. */
-  providerAccountCooldowns(accountIds: readonly string[], now = Date.now()): Map<string, number> {
-    const latest = new Map<string, number>();
-    if (accountIds.length === 0) return latest;
-    const wanted = new Set(accountIds);
-    const record = (cooldowns: SessionMeta["automaticProviderAccountCooldowns"]) => {
-      if (!cooldowns) return;
-      for (const accountId of wanted) {
-        const until = Object.hasOwn(cooldowns, accountId) ? cooldowns[accountId] : undefined;
-        if (typeof until === "number" && Number.isFinite(until) && until > now) {
-          const prev = latest.get(accountId);
-          if (prev === undefined || until > prev) latest.set(accountId, until);
-        }
-      }
-    };
-    if (!this.providerAccountCooldownsIndexed ||
-        this.providerAccountCooldownsOverflow ||
-        now < this.indexedProviderAccountCooldownMinExclusive) {
-      const prevFloor = this.activeCooldownScanMinExclusive;
-      this.activeCooldownScanMinExclusive = now;
-      try {
-        this.forEachSessionMeta((meta) => {
-          if (meta.automaticProviderAccountCooldowns && !this.isDeleted(meta.sessionId)) {
-            record(meta.automaticProviderAccountCooldowns);
-          }
-        });
-      } finally {
-        this.activeCooldownScanMinExclusive = prevFloor;
-      }
-      return latest;
-    }
-    for (const sessionId of [...this.indexedProviderAccountCooldowns.keys()]) {
-      if (this.isDeleted(sessionId)) {
-        this.deleteIndexedCooldown(sessionId);
-        continue;
-      }
-      const fresh = this.readMeta(sessionId);
-      if (fresh) {
-        this.recordIndexedCooldowns(sessionId, fresh);
-        record(fresh.automaticProviderAccountCooldowns);
-      } else if (this.metaFileAbsent(this.metaPath(sessionId))) {
-        this.deleteIndexedCooldown(sessionId);
-      }
-    }
-    return latest;
   }
 
   listSessions(): SessionMeta[] {
@@ -5166,25 +4929,14 @@ export class SessionStore {
    * sequence space. This path deliberately performs no history tail or projection scan. */
   registrationSnapshots(): SessionSnapshot[] {
     const metas: SessionMeta[] = [];
-    const rebuild = this.createCooldownIndexRebuild(null);
-    let completed = false;
     this.withReconcilePass(1, () => {
       for (const id of this.sessionDirectoryIds()) {
         if (this.isDeleted(id)) continue;
         this.recoverHistoryReset(id);
         const meta = this.readMeta(id);
-        if (!meta) {
-          rebuild.noteMissing(id);
-          continue;
-        }
-        metas.push(meta);
-        if (meta.automaticProviderAccountCooldowns) {
-          rebuild.add(meta.sessionId, meta.automaticProviderAccountCooldowns);
-        }
+        if (meta) metas.push(meta);
       }
-      completed = true;
     });
-    if (completed) rebuild.commit();
     metas.sort((a, b) => a.createdAt - b.createdAt);
     return metas.map((meta) => {
       const snapshot = metaToSnapshot(meta, null);
@@ -5244,8 +4996,6 @@ export class SessionStore {
     if (timer) clearTimeout(timer);
     this.flushTimers.delete(id);
     this.deleteMetaCache(id);
-    this.cooldownMutationVersion++;
-    this.deleteIndexedCooldown(id);
     this.pending.delete(id);
     this.backgroundFlushQueue.delete(id);
     this.backgroundFlushPreferenceOnly.delete(id);
