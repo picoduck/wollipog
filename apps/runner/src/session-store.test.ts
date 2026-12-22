@@ -4067,3 +4067,66 @@ test("providerAccountCooldowns survives metadata cache eviction and enforces bou
   assert.deepEqual(store.providerAccountCooldowns(["work"], 10_000), new Map([["work", 25_000]]));
   assert.equal(scanSpy.mock.callCount(), 2, "post-recovery queries stay scan-free");
 });
+
+test("providerAccountCooldowns recovers from overflow once historical cooldowns expire (#5371)", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "wollipog-cooldown-expiry-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const now = 100_000;
+  const until = now + 60_000;
+  const store = new SessionStore(root, undefined, undefined, false, { meta: 2 });
+  for (const sessionId of ["s_a", "s_b", "s_c"]) {
+    store.create(meta({ sessionId, automaticProviderAccountCooldowns: { work: until } }));
+  }
+  const scanSpy = t.mock.method(store, "forEachSessionMeta");
+
+  // While all 3 cooldowns are active (> now), the 2-entry cap overflows to a full scan.
+  assert.deepEqual(store.providerAccountCooldowns(["work"], now), new Map([["work", until]]));
+  assert.equal(scanSpy.mock.callCount(), 1);
+
+  // Once deadlines pass, one recovery scan prunes expired entries and exits overflow mode.
+  assert.deepEqual(store.providerAccountCooldowns(["work"], until + 1), new Map());
+  assert.equal(scanSpy.mock.callCount(), 2);
+
+  // Subsequent queries at or after the recovery floor stay scan-free even though all 3 rows remain on disk.
+  assert.deepEqual(store.providerAccountCooldowns(["work"], until + 2), new Map());
+  assert.equal(scanSpy.mock.callCount(), 2, "expired cooldowns must not keep selection on full-store fallback");
+
+  // A subsequent listSessions() retains the recovered floor and does not re-overflow on expired rows.
+  store.listSessions();
+  assert.equal(scanSpy.mock.callCount(), 3);
+  assert.deepEqual(store.providerAccountCooldowns(["work"], until + 3), new Map());
+  assert.equal(scanSpy.mock.callCount(), 3, "ordinary listSessions must not re-overflow on expired rows");
+
+  // Querying an earlier timestamp below the pruned floor safely falls back to scanning.
+  assert.deepEqual(store.providerAccountCooldowns(["work"], now), new Map([["work", until]]));
+  assert.equal(scanSpy.mock.callCount(), 4);
+});
+
+test("providerAccountCooldowns preserves an active cooldown across a transient metadata read failure (#5371)", (t) => {
+  const { store, root } = tmpStore();
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const now = 100_000;
+  const until = now + 60_000;
+  store.create(meta({ sessionId: "s_a", automaticProviderAccountCooldowns: { work: until } }));
+  const scanSpy = t.mock.method(store, "forEachSessionMeta");
+
+  assert.deepEqual(store.providerAccountCooldowns(["work"], now), new Map([["work", until]]));
+  assert.equal(scanSpy.mock.callCount(), 1);
+
+  const metaPath = join(root, "s_a", "meta.json");
+  const validBody = readFileSync(metaPath, "utf8");
+
+  // Simulate an overlapping in-place rewrite leaving incomplete JSON temporarily.
+  writeFileSync(metaPath, "{");
+  assert.deepEqual(store.providerAccountCooldowns(["work"], now + 1), new Map());
+
+  // Once the valid file is back, the next selection query recovers the active cooldown without a full scan.
+  writeFileSync(metaPath, validBody);
+  assert.deepEqual(store.providerAccountCooldowns(["work"], now + 2), new Map([["work", until]]));
+  assert.equal(scanSpy.mock.callCount(), 1, "transient parse recovery must not drop the indexed entry or rescan");
+
+  // Genuine external file removal still drops the entry cleanly.
+  rmSync(metaPath);
+  assert.deepEqual(store.providerAccountCooldowns(["work"], now + 3), new Map());
+  assert.equal(scanSpy.mock.callCount(), 1);
+});

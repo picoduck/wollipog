@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { monitorEventLoopDelay, performance } from "node:perf_hooks";
-import type { AgentDefinition, ProviderAccountDefinition } from "@wollipog/protocol";
+import { ANTIGRAVITY_AGENT_ID, type AgentDefinition, type ProviderAccountDefinition } from "@wollipog/protocol";
 import {
   providerAccountCooldownUntil,
   providerAccountInventories,
@@ -99,9 +99,55 @@ function readProcIoBytes(): number | null {
 }
 
 const agents: AgentDefinition[] = [
-  { id: "codex", name: "Codex", driver: "codex-app-server", command: "codex", args: [], env: {}, available: true, context: { kind: "native" } },
-  { id: "claude", name: "Claude", driver: "claude-code", command: "claude", args: [], env: {}, available: true, context: { kind: "native" } },
-  { id: "antigravity", name: "Google Antigravity", driver: "acp", command: "agy", args: [], env: {}, available: true, version: "1.6.1", context: { kind: "native" } },
+  {
+    id: "codex",
+    name: "Codex",
+    driver: "codex-app-server",
+    command: "codex",
+    args: [],
+    env: {},
+    available: true,
+    context: { kind: "native" },
+    codexAppServer: {
+      status: "supported",
+      appServerAvailable: true,
+      transport: "stdio",
+      contractFingerprint: "bench",
+    },
+  },
+  {
+    id: "claude",
+    name: "Claude",
+    driver: "claude-code",
+    command: "claude",
+    args: [],
+    env: {},
+    available: true,
+    context: { kind: "native" },
+    claudeCode: {
+      status: "ready",
+      effortLevels: [],
+      permissionModes: [],
+      streamJsonInput: true,
+      streamJsonImages: true,
+      controlProtocol: true,
+      sessionNaming: true,
+      forkSession: true,
+      replayUserMessages: true,
+      auth: { status: "authenticated", billingSource: "subscription", subscriptionType: "max" },
+    },
+  },
+  {
+    id: ANTIGRAVITY_AGENT_ID,
+    name: "Google Antigravity",
+    driver: "acp",
+    command: "agy",
+    args: [],
+    env: {},
+    available: true,
+    version: "1.6.1",
+    context: { kind: "native" },
+  },
 ];
 
 const projectedAccounts: ProviderAccountDefinition[] = [
@@ -114,6 +160,7 @@ const projectedAccounts: ProviderAccountDefinition[] = [
 interface ModeMetrics {
   mode: "legacy" | "fixed";
   listSessionsCalls: number;
+  probesInvoked: { codex: number; claude: number; antigravity: number };
   observeTotalMs: number;
   observePerUpdateMs: number;
   refreshAllMs: number;
@@ -158,22 +205,34 @@ async function runMode(root: string, mode: "legacy" | "fixed"): Promise<ModeMetr
     (accountIds, now) => store.providerAccountCooldowns(accountIds, now),
   );
 
+  const probesInvoked = { codex: 0, claude: 0, antigravity: 0 };
   const manager = new SubscriptionUsageManager({
     runnerId: "bench-runner",
     agents: () => agents,
     providerAccounts: mode === "legacy" ? legacyProviderAccounts : fixedInventories.forUsage,
     resolveEnv: (_agentId, _driver, _context, providerAccountId) => ({ HOME: `/bench/${providerAccountId ?? "default"}` }),
     authorizeProbe: () => ({ cwd: "/tmp" }),
+    acquireAntigravityLaunch: () => ({
+      command: "agy",
+      version: "1.6.1",
+      context: { env: { HOME: "/bench/antigravity" }, scrubInheritedEnv: [], credentialStore: "shared_os_keyring" as const },
+      release: () => {},
+    }),
+    claudeRefreshEnabled: () => true,
+    antigravityEnabled: () => true,
     publish: () => {},
     probeCodex: async () => {
+      probesInvoked.codex++;
       await new Promise((resolve) => setTimeout(resolve, 15));
       return { state: "available", buckets: [{ id: "five_hour", label: "5-hour", usedPercent: 20 }] };
     },
     probeClaude: async () => {
+      probesInvoked.claude++;
       await new Promise((resolve) => setTimeout(resolve, 15));
       return { state: "available", buckets: [{ id: "five_hour", label: "5-hour", usedPercent: 30 }] };
     },
     probeAntigravity: async () => {
+      probesInvoked.antigravity++;
       await new Promise((resolve) => setTimeout(resolve, 15));
       return { state: "available", buckets: [{ id: "model_quota", label: "Quota", usedPercent: 10 }] };
     },
@@ -230,9 +289,14 @@ async function runMode(root: string, mode: "legacy" | "fixed"): Promise<ModeMetr
     ? Math.round(((ioAfter - ioBefore) / 1_048_576) * 100) / 100
     : null;
 
+  if (probesInvoked.codex !== 2 || probesInvoked.claude !== 2 || probesInvoked.antigravity !== 1) {
+    throw new Error(`${mode}: expected 2 Codex, 2 Claude, and 1 Antigravity probe, got ${JSON.stringify(probesInvoked)}`);
+  }
+
   return {
     mode,
     listSessionsCalls,
+    probesInvoked,
     observeTotalMs: Math.round(observeTotalMs * 100) / 100,
     observePerUpdateMs: Math.round((observeTotalMs / OBSERVE_UPDATES) * 100) / 100,
     refreshAllMs: Math.round(refreshAllMs * 100) / 100,
