@@ -215,7 +215,9 @@ test("WorktreePool rejects dirty, tampered, symlinked, or branch-hijacked slots 
   }
 });
 
-test("WorktreePool refuses branches checked out elsewhere on exact and cold paths without moving them", { skip: !HAVE_GIT }, async () => {
+const BRANCH_IN_USE_RE = /used by worktree|checked out at/u;
+
+test("WorktreePool refuses branches checked out elsewhere on exact, unborn, and cold paths without moving them", { skip: !HAVE_GIT }, async () => {
   const root = mkdtempSync(join(tmpdir(), "wollipog-wtpool-checkedout-"));
   const dataDir = join(root, "data");
   const pool = new WorktreePool({ dataDir, warmDebounceMs: 0 });
@@ -235,7 +237,7 @@ test("WorktreePool refuses branches checked out elsewhere on exact and cold path
     assert.equal(pool.readyCount(repo), 1);
     await assert.rejects(
       createWorktree(repo, "s_in_use", { dataDir, pool, poolAutoWarm: false }),
-      /used by worktree/,
+      BRANCH_IN_USE_RE,
     );
     assert.equal((await git(repo, "rev-parse", "refs/heads/agent/s_in_use")).trim(), initialCommit);
     assert.equal((await git(otherWt, "rev-parse", "HEAD")).trim(), initialCommit);
@@ -245,10 +247,26 @@ test("WorktreePool refuses branches checked out elsewhere on exact and cold path
     assert.equal(pool.readyCount(repo), 0);
     await assert.rejects(
       createWorktree(repo, "s_in_use", { dataDir, pool, poolAutoWarm: false }),
-      /used by worktree/,
+      BRANCH_IN_USE_RE,
     );
     assert.equal((await git(repo, "rev-parse", "refs/heads/agent/s_in_use")).trim(), initialCommit);
     assert.equal((await git(otherWt, "rev-parse", "HEAD")).trim(), initialCommit);
+
+    // 3. Unborn orphan branch held by another linked worktree: MUST refuse and leave the branch ref absent.
+    const orphanWt = join(root, "operator-unborn");
+    await git(repo, "worktree", "add", "-q", "--detach", orphanWt, initialCommit);
+    await git(orphanWt, "switch", "-q", "--orphan", "agent/s_unborn");
+    await pool.warmNow(repo, v2Commit);
+    assert.equal(pool.readyCount(repo), 1);
+    await assert.rejects(
+      createWorktree(repo, "s_unborn", { dataDir, pool, poolAutoWarm: false }),
+      BRANCH_IN_USE_RE,
+    );
+    assert.equal(
+      (await git(repo, "for-each-ref", "--format=%(refname)", "refs/heads/agent/s_unborn")).trim(),
+      "",
+      "unborn branch ref must remain absent after warm refusal",
+    );
   } finally {
     await pool.shutdown();
     rmSync(root, { recursive: true, force: true });
@@ -457,7 +475,7 @@ test("WorktreePool refuses branches reserved by an in-progress rebase or --updat
     assert.equal(pool.readyCount(repo), 1);
     await assert.rejects(
       createWorktree(repo, "s_rebasing", { dataDir, pool, poolAutoWarm: false }),
-      /used by worktree/,
+      BRANCH_IN_USE_RE,
     );
     assert.equal((await git(repo, "rev-parse", "refs/heads/agent/s_rebasing")).trim(), branchTip);
     assert.equal(existsSync(join(opGitDir, "rebase-merge", "head-name")), true);
@@ -467,7 +485,7 @@ test("WorktreePool refuses branches reserved by an in-progress rebase or --updat
     assert.equal(pool.readyCount(repo), 1);
     await assert.rejects(
       createWorktree(repo, "s_rebasing", { dataDir, pool, poolAutoWarm: false }),
-      /used by worktree/,
+      BRANCH_IN_USE_RE,
     );
     assert.equal((await git(repo, "rev-parse", "refs/heads/agent/s_rebasing")).trim(), branchTip);
     assert.equal(existsSync(join(opGitDir, "rebase-merge", "head-name")), true);
@@ -482,7 +500,7 @@ test("WorktreePool refuses branches reserved by an in-progress rebase or --updat
       assert.equal(pool.readyCount(repo), 1);
       await assert.rejects(
         createWorktree(repo, "s_queued", { dataDir, pool, poolAutoWarm: false }),
-        /used by worktree/,
+        BRANCH_IN_USE_RE,
       );
       assert.equal((await git(repo, "rev-parse", "refs/heads/agent/s_queued")).trim(), queuedTip);
 
@@ -491,7 +509,7 @@ test("WorktreePool refuses branches reserved by an in-progress rebase or --updat
       assert.equal(pool.readyCount(repo), 1);
       await assert.rejects(
         createWorktree(repo, "s_queued", { dataDir, pool, poolAutoWarm: false }),
-        /used by worktree/,
+        BRANCH_IN_USE_RE,
       );
       assert.equal((await git(repo, "rev-parse", "refs/heads/agent/s_queued")).trim(), queuedTip);
     }
@@ -578,7 +596,7 @@ test("WorktreePool cleans up popped slot directory and Git registration if branc
         createBranchOnly: false,
         autoReplenish: false,
       }),
-      /used by worktree/,
+      BRANCH_IN_USE_RE,
     );
     await pool.shutdown();
 
