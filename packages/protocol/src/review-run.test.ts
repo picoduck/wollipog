@@ -48,6 +48,14 @@ test("a recovery permits only the next attempt of the original exhausted round",
   assert.deepEqual(planReviewRound(run, { headSha: B }, null), { refusal: REVIEW_ROUND_REFUSALS.attemptLimit });
 });
 
+test("a recovery of a full re-review on the same downvoted head needs no ancestry proof", () => {
+  const run = history({ lastAttempt: { headSha: A, round: 2, attempt: 2, valid: false }, consumedInLastRound: 2,
+    recovery: { epoch: 1, round: 2, attempt: 3, headSha: A } });
+  assert.deepEqual(planReviewRound(run, { headSha: A, fullReason: "Recheck" }, null),
+    { epoch: 1, round: 2, attempt: 3, mode: "full", openFindings: [finding] });
+  assert.deepEqual(planReviewRound(run, { headSha: A }, null), { refusal: REVIEW_ROUND_REFUSALS.unchanged });
+});
+
 test("the round budget, an upvoted head and an unchanged head are refused", () => {
   assert.deepEqual(planReviewRound(history({ validRounds: 4, lastValid: { ...history().lastValid!, round: 4 }, lastAttempt: { headSha: A, round: 4, attempt: 1, valid: true } }), { headSha: B }, true),
     { refusal: REVIEW_ROUND_REFUSALS.roundLimit });

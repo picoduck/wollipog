@@ -109,7 +109,8 @@ export function planReviewRound(
       grant.attempt !== history.lastAttempt.attempt + 1 ||
       grant.headSha !== request.headSha || grant.headSha !== history.lastAttempt.headSha ||
       history.consumedInLastRound !== history.attemptsPerRound ||
-      history.lastValid && (history.lastValid.round >= grant.round || descendsFromReference !== true))) {
+      history.lastValid && (history.lastValid.round >= grant.round ||
+        history.lastValid.headSha !== grant.headSha && descendsFromReference !== true))) {
     return { refusal: REVIEW_ROUND_REFUSALS.attemptLimit };
   }
   if (history.epoch === 0 || !history.lastAttempt) {

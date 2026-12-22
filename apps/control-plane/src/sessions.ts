@@ -11981,6 +11981,9 @@ export class SessionsService {
       policy.history = this.db.reviewSessions.history(session.id, policy.pullRequest, request.headSha, true, configured?.configuration.roundBudget);
       const history = policy.history;
       if (recoveryId && history.lastAttempt) {
+        if (history.lastValid?.headSha === request.headSha && !request.fullReason) {
+          return fail("Recovering a full review on an unchanged head requires fullReason. The approval remains unspent.", 409);
+        }
         history.recovery = { epoch: history.epoch, round: history.lastAttempt.round,
           headSha: request.headSha, attempt: history.lastAttempt.attempt + 1 };
       } else if (history.lastAttempt?.headSha === request.headSha && !history.lastAttempt.valid &&
@@ -12032,12 +12035,13 @@ export class SessionsService {
         ...(costBudgetUsd !== undefined ? { costBudgetUsd } : {}),
       },
     }, undefined, this.db.sessionScope(session.id) ?? undefined, true, false, true, { review: { policy, recoveryId } });
-    if (!created.ok || !created.data) return failAs(created, "the review session could not be created");
-    if (recoveryId) {
-      const consumed = this.db.workflowDecisionByOccurrence(recoveryId)!;
+    // Delivery can fail after the creation transaction has already spent the approval.
+    const consumed = recoveryId && this.db.workflowDecisionByOccurrence(recoveryId);
+    if (consumed && consumed.status === "consumed") {
       this.retireResumeConsumedByRequester(consumed, Date.now());
       this.recordWorkflowDecisionAudit(consumed, "consumed", { kind: "agent", id: session.id }, Date.now());
     }
+    if (!created.ok || !created.data) return failAs(created, "the review session could not be created");
     this.hub.sessionChangedById(session.id);
     this.log.info(JSON.stringify({ event: "review_session_requested", sessionId: session.id, reviewSessionId: created.data.id,
       ...(budgetRoot ? { campaignRootSessionId: budgetRoot, allocation: this.db.campaignBudgets.allocation(created.data.id) } : {}),
