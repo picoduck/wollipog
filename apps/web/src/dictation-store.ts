@@ -20,10 +20,11 @@ export interface DictationTarget {
 
 /**
  * Writes to a draft's stored copy when nothing on screen owns it; false when the draft is gone.
- * Checks `reopened` right before writing: a draft back on screen takes the text itself, and one that
- * was replaced takes none.
+ * Calls `claim` right before writing, and writes only if it answers true. A draft back on screen
+ * takes the text itself, and one that was replaced takes none. A claim ends the dictation, so its
+ * words can no longer be discarded while they are being written.
  */
-export type StoreDictation = (text: string, reopened: () => boolean) => Promise<boolean>;
+export type StoreDictation = (text: string, claim: () => boolean) => Promise<boolean>;
 
 export type DictationPhase = "idle" | "starting" | "recording" | "processing";
 
@@ -271,17 +272,22 @@ export class DictationStore {
       } else {
         this.release(recording);
         const { key } = recording;
-        // Asked again right before writing: by then the draft can be back on screen, replaced, or
-        // the words discarded.
-        const reopened = () => this.targets.has(key) || recording.generation !== this.generation(key) || recording.job.discarded;
+        const open = () => !this.targets.has(key) && recording.generation === this.generation(key) && !recording.job.discarded;
+        let claimed = false;
+        const claim = () => {
+          if (!open()) return false;
+          claimed = true;
+          this.remove(recording);
+          return true;
+        };
         const write = (this.writes.get(key) ?? Promise.resolve(true))
-          .then(() => !reopened() && recording.store(text, reopened)).catch(() => false);
+          .then(() => open() && recording.store(text, claim)).catch(() => false);
         this.writes.set(key, write);
         const written = await write;
         if (this.writes.get(key) === write) this.writes.delete(key);
         if (recording.job.discarded) return;
         if (written) result = "inserted";
-        else if (reopened()) return this.deliver(recording, text);
+        else if (!claimed && !open()) return this.deliver(recording, text);
       }
     }
     if (result === "wait") {

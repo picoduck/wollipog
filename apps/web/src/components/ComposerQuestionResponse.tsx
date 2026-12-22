@@ -256,7 +256,7 @@ export function ComposerQuestionResponse({
   const answerDraft = (questionId: string) => dictatedAnswerKey(sessionId, answerKey, questionId);
   const answerValues = draftState.requestId === answerKey ? draftState.values : {};
   const dictatedQuestionId = questions[Math.min(Math.max(questionIndex, 0), questions.length - 1)]?.id ?? "";
-  const dictation = useVoiceDictation(answerDraft(dictatedQuestionId), async (text, reopened) => {
+  const dictation = useVoiceDictation(answerDraft(dictatedQuestionId), async (text, claim) => {
     // The question left the screen. A draft is stored until it is answered; an answer nobody had
     // begun has none, so the server says whether the question still waits.
     const question = questions.find(({ id }) => id === dictatedQuestionId);
@@ -269,10 +269,10 @@ export function ComposerQuestionResponse({
       const { session } = await api.session(sessionId);
       const waiting = pendingRequests(session.pendingApproval).some((request) => request.kind === "question" &&
         questionDraftIdentity(request.requestId, request.questions ?? questions, request.occurrenceId, request.requestedAt, instanceScope) === answerKey);
-      if (!waiting || reopened()) return false;
+      if (!waiting) return false;
     }
     const { stored, draft } = read();
-    if (dictatedAnswersHeld(sessionId, answerKey) || !questionAnswerTypedInWords(question, draft)) return false;
+    if (dictatedAnswersHeld(sessionId, answerKey) || !questionAnswerTypedInWords(question, draft) || !claim()) return false;
     storeDictatedAnswer(sessionId, answerKey, withDictation(stored, question.id, text));
     return true;
   });

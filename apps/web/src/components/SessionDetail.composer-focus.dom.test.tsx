@@ -7449,9 +7449,9 @@ for (const saved of [true, false]) test(`words for the message behind a queued e
   });
 });
 
-test("words for a message that left the screen are offered when a recovered queued edit has set it aside", async () => {
+for (const known of [true, false]) test(`words for a message that left the screen are offered when a recovered queued edit has set it aside${known ? "" : ", even before the account is known"}`, async () => {
   await withMicrophone(async (voice) => {
-    const fixture = await dictationFixture(voice, "Unsent");
+    const fixture = await dictationFixture(voice, "Unsent", known ? {} : { client: { getIdentity: () => new Promise(() => {}) } });
     const scope = {
       instanceScope: fixture.instanceScope,
       accountKey: queuedEditRecoveryAccountKey("org-1", "user-1"),
@@ -7478,6 +7478,7 @@ test("words for a message that left the screen are offered when a recovered queu
       clean();
       await waitForSettled(() => offered.length > 0, "the words were never offered");
       assert.deepEqual(offered, ["for the message"]);
+      assert.equal((await loadComposerDraft(fixture.sessionId, fixture.instanceScope))?.text.includes("for the message") ?? false, false);
     } finally {
       leave();
       clean();
@@ -7496,6 +7497,7 @@ const recoveredEditFates = {
   "replaced by a later edit of the message, then reopened here": "are offered, not added to the later edit",
   "replaced by a later edit of the message, while this tab's own copy is reopened here": "are offered, and the later edit stays",
   "dismissed, while this tab's own copy is reopened here": "are offered, and it stays dismissed",
+  "saved again, while this tab's own copy is reopened here": "are offered, and it stays saved",
 };
 for (const [fate, outcome] of Object.entries(recoveredEditFates)) test(`words for a recovered queued edit that left the screen and is ${fate} ${outcome}`, async () => {
   await withMicrophone(async (voice) => {
@@ -7525,7 +7527,7 @@ for (const [fate, outcome] of Object.entries(recoveredEditFates)) test(`words fo
       await waitForSettled(() => voice.log.at(-1) === "clean up", "cleanup never ran");
       // This tab's own copy stays, as it does when another tab changes the stored one.
       let expected: string | undefined = "Recovered edit and more";
-      if (fate === "saved again") {
+      if (fate.startsWith("saved again")) {
         expected = "Recovered edit";
         assert.equal(saveDurableQueuedEditRecovery(scope, recovery("save-1", expected)), true);
       } else if (fate !== "left alone") {
@@ -7552,6 +7554,11 @@ for (const [fate, outcome] of Object.entries(recoveredEditFates)) test(`words fo
         "the words never arrived");
       if (fate.endsWith("reopened here")) {
         assert.equal(composer(), shown);
+        // The other tab's Save succeeds.
+        if (fate.startsWith("saved again")) {
+          expected = undefined;
+          clearDurableQueuedEditRecovery(scope);
+        }
         // Leaving stores what the composer changed.
         await fixture.rerenderSessionWithDraftLoader(fixture.sessionId, async () => null);
         await flushAsyncWork();

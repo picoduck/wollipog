@@ -203,9 +203,9 @@ test("a draft reopened while its stored copy is being written takes the text its
   const { store, start, speak, notices } = setup();
   let read: () => void = () => undefined;
   const draft = target(store, "a");
-  await start("a", async (_text, reopened) => {
+  await start("a", async (_text, claim) => {
     await new Promise<void>((resolve) => { read = resolve; });
-    return !reopened();
+    return claim();
   });
   speak();
   store.stop("a");
@@ -241,6 +241,22 @@ test("recordings that reach a stored draft together are both kept in it", async 
   await Promise.all(retries.map((retry) => retry()));
   assert.equal(draft, "Draft: hello. hello.");
   assert.deepEqual(notices, []);
+});
+
+for (const saved of [true, false]) test(`words being written to a stored draft can no longer be discarded, and ${saved ? "are in it" : "are offered if the write fails"}`, async () => {
+  const { store, start, speak, notices, phase } = setup();
+  let finish: (saved: boolean) => void = () => {};
+  await start("a", async (_text, claim) => claim() && new Promise<boolean>((resolve) => { finish = resolve; }));
+  speak();
+  store.stop("a");
+  await flush();
+  const back = target(store, "a");
+  assert.equal(phase(), "idle", "nothing is left to discard");
+  store.discard("a");
+  finish(saved);
+  await flush();
+  assert.deepEqual(back.texts, []);
+  assert.deepEqual(notices, saved ? [] : [{ kind: "ready", text: "hello." }]);
 });
 
 for (const [change, act] of [
