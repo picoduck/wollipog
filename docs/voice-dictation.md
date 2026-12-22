@@ -47,7 +47,8 @@ credit limit on it in OpenRouter.
 - Reloading or closing the page loses speech that has not reached the draft yet.
 - A recording stops after 10 minutes and keeps what was said.
 - Leaving the session ends the recording. The text still goes to the draft it was started in, even
-  when that draft is no longer on screen. If the draft is gone, a notice offers the text instead.
+  when that draft is no longer on screen. If the draft is gone, or was an edit of a queued message,
+  a notice offers the text instead.
 
 When something goes wrong, the words come first:
 

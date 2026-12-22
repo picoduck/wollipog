@@ -7490,7 +7490,8 @@ for (const known of [true, false]) test(`words for a message that left the scree
 
 /** What another tab does to the recovered edit while its words are on their way. */
 const recoveredEditFates = {
-  "left alone": "join its stored copy",
+  "left alone": "are offered, and its stored copy stays",
+  "left alone, while this tab's own copy is reopened here": "join it",
   "dismissed": "are offered, and it stays dismissed",
   "saved again": "are offered, not lost with it",
   "replaced by a later edit of the message": "are offered, not added to the later edit",
@@ -7498,6 +7499,7 @@ const recoveredEditFates = {
   "replaced by a later edit of the message, while this tab's own copy is reopened here": "are offered, and the later edit stays",
   "dismissed, while this tab's own copy is reopened here": "are offered, and it stays dismissed",
   "saved again, while this tab's own copy is reopened here": "are offered, and it stays saved",
+  "saved again and restored in a third tab, while this tab's own copy is reopened here": "are offered, and it stays saved",
 };
 for (const [fate, outcome] of Object.entries(recoveredEditFates)) test(`words for a recovered queued edit that left the screen and is ${fate} ${outcome}`, async () => {
   await withMicrophone(async (voice) => {
@@ -7526,11 +7528,16 @@ for (const [fate, outcome] of Object.entries(recoveredEditFates)) test(`words fo
       await fixture.rerenderSessionWithDraftLoader(fixture.sessionId, async () => null);
       await waitForSettled(() => voice.log.at(-1) === "clean up", "cleanup never ran");
       // This tab's own copy stays, as it does when another tab changes the stored one.
-      let expected: string | undefined = "Recovered edit and more";
+      const joins = outcome === "join it";
+      let expected: string | undefined = "Recovered edit";
       if (fate.startsWith("saved again")) {
-        expected = "Recovered edit";
-        assert.equal(saveDurableQueuedEditRecovery(scope, recovery("save-1", expected)), true);
-      } else if (fate !== "left alone") {
+        assert.equal(saveDurableQueuedEditRecovery(scope, {
+          ...recovery("save-1", expected),
+          // A tab that restores the edit during the Save can store this with it.
+          ...(fate.includes("third tab")
+            ? { error: "The prior queued message edit outcome was not recorded. Check the current queue before retrying." } : {}),
+        }), true);
+      } else if (!fate.startsWith("left alone")) {
         expected = undefined;
         assert.equal(clearDurableQueuedEditRecovery(scope), true);
       }
@@ -7550,8 +7557,8 @@ for (const [fate, outcome] of Object.entries(recoveredEditFates)) test(`words fo
         assert.equal(composer(), shown);
       }
       clean();
-      await waitForSettled(() => offered.length > 0 || loadDurableQueuedEditRecovery(scope)?.draft.text === "Recovered edit and more",
-        "the words never arrived");
+      await waitForSettled(() => offered.length > 0 || composer() === "Recovered edit and more", "the words never arrived");
+      if (joins) shown = expected = "Recovered edit and more";
       if (fate.endsWith("reopened here")) {
         assert.equal(composer(), shown);
         // The other tab's Save succeeds.
@@ -7564,7 +7571,7 @@ for (const [fate, outcome] of Object.entries(recoveredEditFates)) test(`words fo
         await flushAsyncWork();
       }
       assert.equal(loadDurableQueuedEditRecovery(scope)?.draft.text, expected);
-      assert.deepEqual(offered, fate === "left alone" ? [] : ["and more"]);
+      assert.deepEqual(offered, joins ? [] : ["and more"]);
     } finally {
       leave();
       clean();

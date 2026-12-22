@@ -478,6 +478,9 @@ function notifyComposerMutation(key: string): void {
   for (const listener of composerMutationListeners.get(key) ?? []) listener();
 }
 
+/** What a restored queued edit says when its Save never recorded how it ended: it may still be running. */
+const UNRECORDED_EDIT_OUTCOME = "The prior queued message edit outcome was not recorded. Check the current queue before retrying.";
+
 function queuedPromptEditMutationRecovery(
   mutation: ComposerMutationEntry | undefined,
 ): QueuedPromptEditRecovery | undefined {
@@ -2403,28 +2406,21 @@ function SessionDetailLoaded({
   // A queued edit is opening: the message is about to be set aside, and takes no words until it is.
   const queuedEditOpeningRef = useRef(false);
   /**
-   * The stored copy of a recovered queued edit, if dictated words may join it. This tab can still
-   * show its own copy after another tab dismissed or replaced the edit, or while it saves the edit
-   * again, when the stored one has no error. Words that nobody typed here must not write that back.
+   * Whether the recovered queued edit on screen is still current, so dictated words may join it. This
+   * tab can show its own copy after another tab dismissed or replaced the edit, or while one saves it
+   * again: its stored copy then has no Save that failed. Words nobody typed must not write it back.
    */
-  const storedRecoveryOf = (edit: QueuedPromptEditState): QueuedPromptEditRecovery | undefined => {
+  const recoveredEditCurrent = (edit: QueuedPromptEditState): boolean => {
     const stored = queuedEditRecoveryScope ? loadDurableQueuedEditRecovery(queuedEditRecoveryScope) : undefined;
-    return stored?.error !== undefined && editDraftKey(stored.edit) === editDraftKey(edit) ? stored : undefined;
+    return stored?.error !== undefined && stored.error !== UNRECORDED_EDIT_OUTCOME &&
+      editDraftKey(stored.edit) === editDraftKey(edit);
   };
   const storeDictation: StoreDictation = async (text, claim) => {
-    // A message or an edit being sent is about to be deleted.
+    // An unsaved queued edit goes with its view. One recovered after a failed Save is stored, but any
+    // tab may be saving, dismissing or showing it, so its words are offered too.
+    if (queuedEdit) return false;
+    // A message being sent is about to be deleted.
     if (composerMutationRegistry.has(mutationKey)) return false;
-    if (queuedEdit) {
-      // An unsaved queued edit goes with its view, but one recovered after a failed Save is stored,
-      // until any tab saves or dismisses it.
-      if (!queuedEditRecovered || !queuedEditRecoveryScope) return false;
-      const stored = storedRecoveryOf(queuedEdit);
-      if (!stored || !claim()) return false;
-      const recovery = { ...stored, draft: { ...stored.draft, text: appendDictation(stored.draft.text, text) } };
-      if (refreshDurableQueuedEditRecovery(queuedEditRecoveryScope, stored, recovery) !== "updated") return false;
-      storeRuntimeQueuedEditRecovery(mutationKey, queuedEditRecoveryScope.accountKey, recovery);
-      return true;
-    }
     const stored = await loadComposerDraft(sessionId, instanceScope);
     // A recovered queued edit keeps a copy of the message it set aside, and puts that copy back.
     // Until the account is known, there may be one.
@@ -2452,7 +2448,7 @@ function SessionDetailLoaded({
         composerMutationRegistry.has(mutationKey) || composerComposingRef.current) {
       return "wait";
     }
-    if (edit && queuedEditRecovered && !storedRecoveryOf(edit)) return "gone";
+    if (edit && queuedEditRecovered && !recoveredEditCurrent(edit)) return "gone";
     const input = inputRef.current;
     const active = input?.ownerDocument.activeElement ?? null;
     const { text: before } = draftState.current;
@@ -2613,7 +2609,7 @@ function SessionDetailLoaded({
       ? loadDurableQueuedEditRecovery(queuedEditRecoveryScope)
       : undefined;
     const durableQueuedEdit = storedQueuedEdit && !storedQueuedEdit.error
-      ? { ...storedQueuedEdit, error: "The prior queued message edit outcome was not recorded. Check the current queue before retrying." }
+      ? { ...storedQueuedEdit, error: UNRECORDED_EDIT_OUTCOME }
       : storedQueuedEdit;
     let queuedEditRecovery = pendingQueuedEdit ?? runtimeQueuedEdit ?? durableQueuedEdit;
     const commitOrdinaryDraftHydration = (draft: ComposerDraft | null) => {
@@ -2727,7 +2723,7 @@ function SessionDetailLoaded({
               return;
             }
             let latest = !current.error
-              ? { ...current, error: "The prior queued message edit outcome was not recorded. Check the current queue before retrying." }
+              ? { ...current, error: UNRECORDED_EDIT_OUTCOME }
               : current;
             if (latest.edit.displacedDraftStoredSeparately && ordinaryDraft !== undefined) {
               latest = recoveryWithDisplacedDraft(latest, ordinaryDraft);
