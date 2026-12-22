@@ -19,7 +19,7 @@ Every label below comes from one vocabulary in the web client, `statusMeta(domai
 | Activity | `status=completed` | **Completed** | The session ended normally. |
 | Activity | `status=failed` | **Failed** | The provider or session ended in failure. |
 | Activity | `status=stopped` | **Stopped** | A person stopped the session. |
-| Attention | `pendingApproval.kind=question` and `recoveryReason=provider_restart` | **Recovery Required** | A structured question survived a provider restart but its original answer callback did not; dismiss the preserved question before continuing. |
+| Attention | `pendingApproval.kind=question` and `recoveryReason=provider_restart` | **Recovery Required** | A structured question survived a provider restart and lost its original answer callback. Dismissing it lets queued messages run in order once any other blocking questions and holds clear. No resend is needed. |
 | Attention | `pendingApproval.kind=question` without a recovery reason | **Answer Required** | The agent asked a structured question. |
 | Attention | `pendingApproval.kind=authentication` | **Authentication Required** | Provider authentication is required. |
 | Attention | Any other `pendingApproval` | **Approval Required** | A permission, policy, budget, or tool-limit decision is required. |

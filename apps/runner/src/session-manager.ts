@@ -22543,19 +22543,21 @@ export class SessionManager {
     const entry = this.active.get(sessionId);
     // Full Control policy attribution (#4063) applies only to a dismissal, as the server sent it.
     const automatic = action === "dismiss" && !answeredByUserId ? parseFullControlAutomaticResponse(automaticResponse) : undefined;
-    const asyncQuestion = pendingRequests(this.store.readMeta(sessionId)?.pendingApproval)
-      .find((request) => request.requestId === requestId && request.kind === "question" && request.async);
-    if (asyncQuestion) {
-      if (occurrenceId && asyncQuestion.occurrenceId !== occurrenceId) return;
+    const pendingQuestion = pendingRequests(this.store.readMeta(sessionId)?.pendingApproval)
+      .find((request) => request.requestId === requestId && request.kind === "question");
+    // A delayed dismissal can otherwise reach a new provider callback reusing the request ID.
+    if ((action === "dismiss" || pendingQuestion?.async) &&
+        occurrenceId !== undefined && occurrenceId !== pendingQuestion?.occurrenceId) return;
+    if (pendingQuestion?.async) {
       const submitted = action !== "dismiss" && (action === "submit" || Object.keys(answers).length > 0);
       if (submitted) {
-        const text = asyncQuestion.questions!.map((question) =>
+        const text = pendingQuestion.questions!.map((question) =>
           `Question: ${question.question}\nAnswer: ${String(answers[question.id] ?? "")}`).join("\n\n");
         if (!this.prompt(sessionId, text)) return;
       }
       this.emitEvent(sessionId, {
         kind: "question_resolved", requestId, answered: submitted,
-        ...(asyncQuestion.occurrenceId ? { occurrenceId: asyncQuestion.occurrenceId } : {}),
+        ...(pendingQuestion.occurrenceId ? { occurrenceId: pendingQuestion.occurrenceId } : {}),
         resolutionReason: submitted ? "submitted" : "dismissed",
         ...(resolvedByParentSessionId ? { resolvedByParentSessionId } : {}),
         ...(submitted && answerSummary ? { answers: answerSummary } : {}),
@@ -22596,14 +22598,19 @@ export class SessionManager {
       const statusAfterDismiss = remaining ? "input_required" : recoveredStatus === "input_required"
         ? "idle"
         : recoveredStatus;
-      this.emitEvent(sessionId, {
+      if (!this.emitEvent(sessionId, {
         kind: "question_resolved",
         requestId,
         answered: false,
         resolutionReason: "dismissed",
         ...(resolvedByParentSessionId ? { resolvedByParentSessionId } : {}),
-      });
+      })) return;
       this.emitStatus(sessionId, statusAfterDismiss);
+      // A recovered question has no provider callback left to wake the FIFO. Recheck the
+      // existing queue through normal admission, keeping all other holds and command IDs.
+      if (entry?.queue.length && !entry.running && !entry.providerInitiatedTurnActive) {
+        this.scheduleDrain(sessionId);
+      }
       return;
     }
     this.approvalStarted.delete(`${sessionId}:${requestId}`);
