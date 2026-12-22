@@ -120,7 +120,11 @@ test("text that waits too long is offered instead", async (context: TestContext)
   speak();
   store.stop("a");
   await flush();
-  context.mock.timers.tick(10_000);
+  // Asking again, as every render does, does not start the wait over.
+  context.mock.timers.tick(6_000);
+  store.targetReady("a");
+  await flush();
+  context.mock.timers.tick(4_000);
   assert.deepEqual([notices, phase()], [[{ kind: "ready", text: "hello." }], "idle"]);
 });
 

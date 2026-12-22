@@ -8473,14 +8473,29 @@ textarea.composer-answer-input {
   background: var(--bg-elev-2);
   color: var(--text);
 }
-/* Listening (#2193): the mic wears the pressed toggle above, and the bar's left group becomes this
-   status strip: an 8px red dot, "Listening…", the time so far, the words not yet final in
-   --text-faint, and the stop hint beside the mic it refers to. The dot pulses like the running dot
-   (§2.9) and holds still under reduced motion, where "Listening…" carries the state. The unsettled
-   words truncate at the start, like a picker path: the ellipsis lands on the left so the newest
-   stay in view, and the `<bdi>` inside keeps the words left to right. The stop hint outranks
-   them: in a strip too narrow for both (a phone) the unsettled words stay out, and settled phrases
-   still reach the message, and the label and timer take the hint's small type so the hint reads in
+/* A mic that cannot record is crossed out and red, and its press says why. One that is turning a
+   recording into text keeps its focus but takes no press. */
+.dictation-mic.is-unavailable:not(:disabled) { color: var(--red); }
+.dictation-mic[aria-disabled="true"] {
+  color: var(--text-faint);
+  cursor: default;
+}
+.dictation-unavailable {
+  position: relative;
+  display: inline-flex;
+  flex: none;
+}
+.dictation-popover { width: min(280px, calc(100vw - var(--space-4))); }
+.dictation-popover-text { margin: 0; }
+.dictation-popover > .btn { align-self: flex-start; }
+/* Dictation (#2193): the mic wears the pressed toggle above, and the bar's left group becomes this
+   status strip: an 8px red dot, "Listening…", the time so far, the transcript so far in
+   --text-faint, the stop hint and Discard. Then a spinner and "Cleaning Up…" until the text is in
+   the message. The dot pulses like the running dot (§2.9) and holds still under reduced motion,
+   where "Listening…" carries the state. The transcript truncates at the start, like a picker path:
+   the ellipsis lands on the left so the newest words stay in view, and the `<bdi>` inside keeps
+   them left to right. The stop hint outranks it: in a strip too narrow for both (a phone) the
+   transcript stays out, and the label and timer take the hint's small type so the hint reads in
    full at 390px in wide system fonts too. In one too narrow for the hint as well (below a 390px
    phone) it stays out, and the pressed mic, named Stop Dictating, says how to stop. */
 .dictation-strip {
@@ -8541,6 +8556,12 @@ textarea.composer-answer-input {
   color: var(--text-dim);
   font: var(--type-small);
 }
+/* At the strip's end, beside the hint when there is one. */
+.dictation-discard {
+  flex: none;
+  margin-left: auto;
+}
+.dictation-hint + .dictation-discard { margin-left: 0; }
 @container dictation-strip (max-width: 20rem) {
   .dictation-interim { display: none; }
   .dictation-label,

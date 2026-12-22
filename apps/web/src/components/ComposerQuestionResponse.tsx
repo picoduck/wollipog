@@ -35,16 +35,18 @@ import {
   storeQuestionStep,
   type QuestionResponseDraft,
 } from "../question-response.js";
-import { appendTranscript } from "../dictation.js";
+import { appendDictation } from "../dictation.js";
+import { dictationStore, type DictationInsert } from "../dictation-store.js";
 import { DictationStrip } from "./DictationStrip.js";
 import { FieldError } from "./FieldError.js";
-import { ChevronsDownIcon, ChevronsUpIcon, CloseIcon, ListIcon, MicIcon, QuestionIcon } from "./Icons.js";
+import { ChevronsDownIcon, ChevronsUpIcon, CloseIcon, ListIcon, QuestionIcon } from "./Icons.js";
 import { Notice } from "./Notice.js";
 import { StructuredQuestionText } from "./StructuredQuestionText.js";
 import { BusyButton } from "./ui/BusyButton.js";
 import { secretValueRef } from "./ui/secret-input.js";
 import { useIsTouchPhone } from "./useIsMobile.js";
-import { useVoiceDictation } from "./useVoiceDictation.js";
+import { DictationMic } from "./DictationMic.js";
+import { useDictationTargets, useVoiceDictation } from "./useVoiceDictation.js";
 import {
   QUESTION_CARD_COPY,
   QuestionChoiceRows,
@@ -231,30 +233,50 @@ export function ComposerQuestionResponse({
   // While a touch phone types Something Else, whether the options are shown above the field (#4714).
   const [optionsShown, setOptionsShown] = useState(false);
   const touchPhone = useIsTouchPhone();
-  // Dictation writes into Something Else (#4714). The phrase lands through a ref that each render
-  // points at the step's own draft, so a phrase after a step change never reaches the last step.
-  const dictatePhraseRef = useRef<(phrase: string) => void>(() => {});
-  const dictation = useVoiceDictation((phrase) => dictatePhraseRef.current(phrase));
-  const cancelDictation = dictation.cancel;
-  // Dictation lives as long as an enabled mic shows it, as the composer bar's does (#2193): leaving
-  // Answer Mode, choosing an offered option, going offline or sending each end it, so nothing listens
-  // without a control to stop it. Each render sets this once it knows whether the mic is shown.
-  // Stop leaves the recognizer finalizing its last phrase after `recording` turns false, so the mic
-  // going away cancels whether or not it still records: no late phrase lands in a hidden answer.
-  const micAvailableRef = useRef(false);
-  const micWasAvailableRef = useRef(false);
-  micAvailableRef.current = false;
-  const recording = dictation.recording;
-  useEffect(() => {
-    const available = micAvailableRef.current;
-    if (!available && (recording || micWasAvailableRef.current)) cancelDictation();
-    micWasAvailableRef.current = available;
+  const [busy, setBusy] = useState(false);
+  // Dictation writes into Something Else (#4714). Each question's answer is a draft of its own, so
+  // words spoken for one step reach that step, whichever is showing when they are ready.
+  const answerDraft = (questionId: string) => `answer:${sessionId}:${answerKey}:${questionId}`;
+  const answerValues = draftState.requestId === answerKey ? draftState.values : {};
+  const dictatedQuestionId = questions[Math.min(Math.max(questionIndex, 0), questions.length - 1)]?.id ?? "";
+  const dictation = useVoiceDictation(answerDraft(dictatedQuestionId), async (text) => {
+    // The question left the screen: its draft is still stored unless it was answered.
+    const stored = storedQuestionDrafts(sessionId, answerKey);
+    const draft = Object.hasOwn(stored, dictatedQuestionId) ? stored[dictatedQuestionId] : undefined;
+    if (!draft || draft.kind === "choice") return false;
+    storeQuestionDrafts(sessionId, answerKey,
+      withDraft(stored, dictatedQuestionId, { kind: draft.kind, value: appendDictation(draft.value, text) }));
+    return true;
   });
-  useEffect(() => cancelDictation, [cancelDictation]);
+  useDictationTargets(questions.map((question) => answerDraft(question.id)), (draft, text): DictationInsert => {
+    const target = questions.find((question) => answerDraft(question.id) === draft);
+    const current = target && Object.hasOwn(answerValues, target.id) ? answerValues[target.id] : undefined;
+    // An offered option chosen meanwhile is the answer now.
+    if (!target || target.secret || !questionAnswerTypedInWords(target, current)) return "gone";
+    if (busy) return "wait";
+    const next = withDraft(answerValues, target.id, {
+      kind: current?.kind === "other" ? "other" : "entry",
+      value: appendDictation(questionDraftText(current), text),
+    });
+    setDraftState({ requestId: answerKey, values: next });
+    persistDrafts(sessionId, answerKey, questions, next);
+    setValidationError(null);
+    return "inserted";
+  });
+  useEffect(() => { dictationStore.targetReady(answerDraft(dictatedQuestionId)); });
+  // The microphone is open only while an enabled mic shows it, as in the composer bar (#2193): leaving
+  // Answer Mode, choosing an offered option, going offline or sending each end the recording, so
+  // nothing listens without a control to stop it. Each render sets this once it knows whether the mic
+  // is shown.
+  const micAvailableRef = useRef(false);
+  micAvailableRef.current = false;
+  const { recording, stop: stopDictation } = dictation;
+  useEffect(() => {
+    if (recording && !micAvailableRef.current) stopDictation();
+  });
   const [focusRequest, setFocusRequest] = useState<{ target: AnswerFocus; serial: number } | null>(null);
   const [validationError, setValidationError] = useState<string | null>(null);
   const [submissionError, setSubmissionError] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
   const [responseAction, setResponseAction] = useState<"submit" | "dismiss">("submit");
   const sectionRef = useRef<HTMLElement>(null);
   const operationPendingRef = useRef<string | null>(null);
@@ -277,8 +299,7 @@ export function ComposerQuestionResponse({
     setSubmissionError(null);
     setBusy(false);
     operationPendingRef.current = null;
-    cancelDictation();
-  }, [answerKey, sessionId, cancelDictation]);
+  }, [answerKey, sessionId]);
 
   useEffect(() => {
     setBusy(false);
@@ -377,8 +398,6 @@ export function ComposerQuestionResponse({
     if (field?.tagName === "TEXTAREA") growOwnAnswerField(field as HTMLTextAreaElement);
   });
 
-  // Closed, the panel takes no phrase: the last open render's draft is no longer what is shown.
-  dictatePhraseRef.current = () => {};
   if (questions.length === 0 || !active) return null;
 
   const currentIndex = Math.min(Math.max(questionIndex, 0), questions.length - 1);
@@ -401,7 +420,7 @@ export function ComposerQuestionResponse({
   const typingOwnAnswer = touchPhone && questionAnswerTypedInWords(question, currentDraft);
   const wordsOnly = question.options.length === 0;
   const choicesShown = !typingOwnAnswer || optionsShown;
-  micAvailableRef.current = typingOwnAnswer && dictation.supported && !controlsDisabled;
+  micAvailableRef.current = typingOwnAnswer && !controlsDisabled;
   // Show Context's shrunk panel gives way to the field while Something Else is typed.
   const shrunk = collapsed && !typingOwnAnswer;
   const eyebrow = questionEyebrowParts(question);
@@ -422,7 +441,6 @@ export function ComposerQuestionResponse({
   };
 
   const goToStep = (step: number) => {
-    cancelDictation();
     setQuestionIndex(step);
     storeQuestionStep(sessionId, answerKey, step);
     setValidationError(null);
@@ -438,12 +456,15 @@ export function ComposerQuestionResponse({
     setSubmissionError(null);
     return next;
   };
-  dictatePhraseRef.current = (phrase) => {
-    if (!typingOwnAnswer || controlsDisabled) return;
-    updateDraft({ kind: currentDraft?.kind === "other" ? "other" : "entry", value: appendTranscript(rawValue, phrase) });
-  };
 
   const submitAnswers = async (next: Record<string, QuestionResponseDraft>) => {
+    // An earlier step's words may still be on their way: show that step rather than send without them.
+    const dictating = questions.findIndex((candidate) => dictationStore.state(answerDraft(candidate.id)).phase !== "idle" &&
+      questionAnswerTypedInWords(candidate, Object.hasOwn(next, candidate.id) ? next[candidate.id] : undefined));
+    if (dictating >= 0) {
+      if (dictating !== currentIndex) goToStep(dictating);
+      return;
+    }
     const resolved = questionDraftAnswers(questions, next);
     if (Object.keys(resolved.errors).length > 0) {
       const firstInvalidIndex = Math.max(0, questions.findIndex((candidate) => Object.hasOwn(resolved.errors, candidate.id)));
@@ -458,8 +479,6 @@ export function ComposerQuestionResponse({
 
   const respond = async (action: "submit" | "dismiss", answers: Record<string, string | string[]>) => {
     if (operationPendingRef.current === answerKey || !runnerOnline) return;
-    // What is sent is what the field showed: a phrase still being settled is dropped.
-    cancelDictation();
     const submittedRequestId = requestId;
     const submittedRequest = liveRequestRef.current;
     const releaseOperation = claimQuestionResponseOperation(sessionId, operationKey);
@@ -499,6 +518,11 @@ export function ComposerQuestionResponse({
   /** Next checks the step and moves on; on the last step it submits. */
   const accept = (next = values) => {
     if (controlsDisabled) return;
+    // As the composer's Send does (#2193): ends the recording, whose words are then added to be seen.
+    if (dictation.busy && questionAnswerTypedInWords(question, Object.hasOwn(next, question.id) ? next[question.id] : undefined)) {
+      stopDictation();
+      return;
+    }
     const error = stepError(next, question);
     if (error) {
       setValidationError(error);
@@ -764,9 +788,7 @@ export function ComposerQuestionResponse({
             composer little room, and they are back on the composer bar once the answer is sent. */}
         {usage && usageOwnRow && !typingOwnAnswer && <div className="composer-answer-usage own-row">{usage}</div>}
         <div className="answer-foot">
-          {typingOwnAnswer && dictation.recording && dictation.startedAt !== null && (
-            <DictationStrip startedAt={dictation.startedAt} held={dictation.held} interim={dictation.interim} />
-          )}
+          {typingOwnAnswer && dictation.busy && <DictationStrip dictation={dictation} onDiscard={dictation.discard} />}
           <BusyButton className="btn ghost" busy={busy && responseAction === "dismiss"}
             progress={QUESTION_CARD_COPY.dismissing} disabled={!runnerOnline || (busy && responseAction !== "dismiss")}
             aria-describedby={helpShown && !runnerOnline ? helpId : undefined}
@@ -779,37 +801,7 @@ export function ComposerQuestionResponse({
             </button>
           )}
           {usage && !usageOwnRow && !typingOwnAnswer && <div className="composer-answer-usage">{usage}</div>}
-          {typingOwnAnswer && dictation.supported && (
-            // As the composer's mic (#2193): a tap toggles, a hold is push-to-talk, and a press that
-            // never completes stops. Its phrases go into Something Else.
-            <button
-              type="button"
-              className="icon-btn answer-mic"
-              disabled={controlsDisabled}
-              onPointerDown={(event) => {
-                if (!event.isPrimary || event.button !== 0) return;
-                dictation.pressStart();
-              }}
-              onPointerUp={dictation.pressEnd}
-              onPointerCancel={dictation.pressCancel}
-              onPointerLeave={dictation.pressCancel}
-              // Enter, Space and assistive technology click without a pointer (detail 0).
-              onClick={(event) => {
-                if (event.detail === 0) dictation.toggle();
-              }}
-              onKeyDown={(event) => {
-                if (event.key !== "Escape" || !dictation.recording) return;
-                event.preventDefault();
-                event.stopPropagation();
-                dictation.stop();
-              }}
-              title={dictation.recording ? QUESTION_CARD_COPY.stopDictating : QUESTION_CARD_COPY.dictate}
-              aria-label={dictation.recording ? QUESTION_CARD_COPY.stopDictating : QUESTION_CARD_COPY.dictate}
-              aria-pressed={dictation.recording}
-            >
-              <MicIcon size={16} />
-            </button>
-          )}
+          {typingOwnAnswer && <DictationMic dictation={dictation} disabled={controlsDisabled} className="answer-mic" />}
           <BusyButton
             className="btn primary"
             busy={busy && responseAction === "submit"}

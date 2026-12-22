@@ -131,10 +131,7 @@ export class DictationStore {
   /** The draft may have finished loading: gives it the text that waited. */
   targetReady(key: string): void {
     for (const recording of [...this.recordings]) {
-      if (recording.key !== key || !recording.held) continue;
-      const { text } = recording.held;
-      this.release(recording);
-      void this.deliver(recording, text);
+      if (recording.key === key && recording.held) void this.deliver(recording, recording.held.text);
     }
   }
 
@@ -237,12 +234,17 @@ export class DictationStore {
     let result: DictationInsert = "gone";
     if (recording.generation === this.generation(recording.key)) {
       const target = this.targets.get(recording.key);
-      if (target) result = target.insert(text);
-      else if (await recording.store(text).catch(() => false)) result = "inserted";
+      if (target) {
+        result = target.insert(text);
+      } else {
+        this.release(recording);
+        if (await recording.store(text).catch(() => false)) result = "inserted";
+      }
     }
     if (result === "wait") {
+      // Asked again, and still not ready: the first wait goes on.
+      if (recording.held) return;
       recording.held = { text, timer: setTimeout(() => {
-        this.release(recording);
         this.remove(recording);
         this.notify({ kind: "ready", text });
       }, WAIT_LIMIT_MS) };
@@ -260,6 +262,7 @@ export class DictationStore {
 
   private remove(recording: Recording): void {
     clearTimeout(recording.limit);
+    this.release(recording);
     if (this.recordings.delete(recording)) this.changed();
   }
 

@@ -1,198 +1,153 @@
 /**
- * Tap-or-hold dictation on the browser's built-in SpeechRecognition (Chrome/Edge webkit-prefixed;
- * no transcription backend, no audio leaves the page except to the browser's own service).
- * Feature-detected — callers hide the mic entirely when unsupported (e.g. Firefox).
+ * Tap-or-hold dictation for one draft. The recording itself lives in `dictationStore`, so this hook
+ * can unmount, or move to another draft, without losing what was said: the recording ends and its
+ * text goes to the draft it was started in.
  *
  * One press starts dictation. Released within `HOLD_THRESHOLD_MS` it was a tap, and dictation runs
  * until the next tap, `toggle()` (Enter or Space on the mic) or `stop()` (Escape); held longer it
  * was push-to-talk, and the release stops it. A press the browser cancels, or a mouse that leaves
- * the mic mid-press, stops it too: that gesture never completed (#2193). Sending calls `cancel()`,
- * which drops what the engine has not settled, so what is sent is what the message showed.
- *
- * The engine ends itself in ways that contract must survive: `stop()` finalizes asynchronously
- * (~100ms–1s), and Chrome self-terminates on ~8s of silence ('no-speech') or transient 'network'
- * errors even with continuous=true. So the hook tracks the person's INTENT in a ref and restarts a
- * recognizer from `onend` whenever they still want to dictate and the termination wasn't fatal —
- * the mic stays honest for the whole tap or press.
+ * the mic mid-press, stops it too: that gesture never completed (#2193).
  */
 
-import { useCallback, useEffect, useRef, useState } from "react";
-import { finalTranscripts, interimTranscripts } from "../dictation.js";
-
-/* Minimal local typings — SpeechRecognition isn't in TS's standard dom lib. */
-interface SpeechRecognitionLike {
-  continuous: boolean;
-  interimResults: boolean;
-  lang: string;
-  onresult: ((ev: { resultIndex: number; results: ArrayLike<{ isFinal: boolean; 0: { transcript: string } }> }) => void) | null;
-  onend: (() => void) | null;
-  onerror: ((ev: { error?: string }) => void) | null;
-  start(): void;
-  stop(): void;
-  abort(): void;
-}
-
-function recognitionCtor(): (new () => SpeechRecognitionLike) | null {
-  const w = window as unknown as {
-    SpeechRecognition?: new () => SpeechRecognitionLike;
-    webkitSpeechRecognition?: new () => SpeechRecognitionLike;
-  };
-  return w.SpeechRecognition ?? w.webkitSpeechRecognition ?? null;
-}
-
-/** Terminations that must NOT auto-restart (a denied mic would loop forever). */
-const FATAL_ERRORS = new Set(["not-allowed", "service-not-allowed", "audio-capture", "aborted"]);
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useApi } from "../api-context.js";
+import {
+  dictationProblem,
+  forgetMicrophoneProblem,
+  loadDictationAccess,
+  subscribeDictationAccess,
+  type DictationProblem,
+} from "../dictation-access.js";
+import { dictationStore, type DictationInsert, type DictationPhase } from "../dictation-store.js";
 
 /** A press on the mic this long is push-to-talk: its release stops dictation. */
 export const HOLD_THRESHOLD_MS = 400;
 
-export function useVoiceDictation(onPhrase: (text: string) => void) {
-  // `recording` is the person's intent, so the mic and the strip answer the press at once; the
-  // engine's own asynchronous stop only decides whether a late final phrase still lands.
-  const [recording, setRecording] = useState(false);
-  const [startedAt, setStartedAt] = useState<number | null>(null);
-  const [interim, setInterim] = useState("");
-  // The press that started dictation has lasted past the hold threshold, so releasing it stops.
-  const [held, setHeld] = useState(false);
-  const recRef = useRef<SpeechRecognitionLike | null>(null);
-  const wantedRef = useRef(false);
-  const lastErrorRef = useRef<string | null>(null);
-  const pressRef = useRef<{ at: number; timer: ReturnType<typeof setTimeout> } | null>(null);
-  // Keep the callback fresh without re-subscribing the recognizer.
-  const onPhraseRef = useRef(onPhrase);
-  onPhraseRef.current = onPhrase;
+export interface VoiceDictation {
+  /** Why the mic cannot record, or null. */
+  problem: DictationProblem | null;
+  phase: DictationPhase;
+  /** The microphone is open, or opening. */
+  recording: boolean;
+  /** Recording, or turning the recording into text. */
+  busy: boolean;
+  /** When the microphone opened, while recording. */
+  startedAt: number | null;
+  /** The transcript so far, before cleanup. */
+  heard: string;
+  /** The press that started dictation has lasted past the hold threshold, so releasing it stops. */
+  held: boolean;
+  /** Ends the recording and adds its text to the draft when it is ready. */
+  stop: () => void;
+  /** Ends dictation and drops its words. */
+  discard: () => void;
+  toggle: () => void;
+  pressStart: () => void;
+  pressEnd: () => void;
+  pressCancel: () => void;
+  /** Forgets a microphone problem and starts. */
+  retryMicrophone: () => void;
+  /** Looks for a key saved since the settings were read. */
+  refresh: () => void;
+}
 
-  const supported = typeof window !== "undefined" && recognitionCtor() !== null;
+/**
+ * `draft` names the draft the mic writes into now. `store` writes to that draft's stored copy, for
+ * text that arrives when no component owns the draft; it answers false when the draft is gone.
+ */
+export function useVoiceDictation(draft: string, store: (text: string) => Promise<boolean>): VoiceDictation {
+  const api = useApi();
+  const readState = () => dictationStore.state(draft);
+  const state = useSyncExternalStore(dictationStore.subscribe, readState, readState);
+  const problem = useSyncExternalStore(subscribeDictationAccess, () => dictationProblem(api), () => null);
+  const [held, setHeld] = useState(false);
+  const pressRef = useRef<{ at: number; timer: ReturnType<typeof setTimeout> } | null>(null);
+  const storeRef = useRef(store);
+  storeRef.current = store;
+
+  const refresh = useCallback(() => loadDictationAccess(api, true), [api]);
+  useEffect(() => loadDictationAccess(api), [api]);
+  // A key saved in another tab, or for the organization, is noticed on coming back.
+  useEffect(() => {
+    if (problem !== "no-key") return;
+    window.addEventListener("focus", refresh);
+    return () => window.removeEventListener("focus", refresh);
+  }, [problem, refresh]);
 
   const endPress = useCallback(() => {
     if (pressRef.current) clearTimeout(pressRef.current.timer);
     pressRef.current = null;
     setHeld(false);
   }, []);
-
-  const settle = useCallback(() => {
-    wantedRef.current = false;
-    endPress();
-    setRecording(false);
-    setStartedAt(null);
-    setInterim("");
-  }, [endPress]);
-
-  const startFresh = useCallback(function startFresh() {
-    const Ctor = recognitionCtor();
-    if (!Ctor) return;
-    const rec = new Ctor();
-    rec.continuous = true;
-    rec.interimResults = true;
-    rec.lang = navigator.language || "en-US";
-    rec.onresult = (ev) => {
-      // `resultIndex` marks only the changed suffix: final phrases are new from there, but a result
-      // before it can still be unsettled, so the interim words come from the whole list.
-      const text = finalTranscripts(ev.results, ev.resultIndex);
-      if (text) onPhraseRef.current(text);
-      setInterim(wantedRef.current ? interimTranscripts(ev.results, 0) : "");
-    };
-    rec.onerror = (ev) => {
-      lastErrorRef.current = ev.error ?? "unknown";
-    };
-    rec.onend = () => {
-      recRef.current = null;
-      const fatal = FATAL_ERRORS.has(lastErrorRef.current ?? "");
-      lastErrorRef.current = null;
-      setInterim("");
-      if (wantedRef.current && !fatal) {
-        // Still wanted: the engine ended on its own (silence timeout, network blip) or the person
-        // started again during the async stop window — pick up seamlessly with a fresh recognizer.
-        startFresh();
-        return;
-      }
-      if (wantedRef.current) settle();
-    };
-    recRef.current = rec;
-    try {
-      rec.start();
-    } catch {
-      recRef.current = null;
-      settle();
-    }
-  }, [settle]);
+  const isRecording = useCallback(() => {
+    const { phase } = dictationStore.state(draft);
+    return phase === "starting" || phase === "recording";
+  }, [draft]);
 
   const start = useCallback(() => {
-    if (!recognitionCtor() || wantedRef.current) return;
-    wantedRef.current = true;
-    lastErrorRef.current = null;
-    setRecording(true);
-    setStartedAt(Date.now());
-    setInterim("");
-    // If a recognizer is still finalizing a previous stop(), its onend sees the intent and
-    // restarts — starting a second instance here would double-capture.
-    if (recRef.current) return;
-    startFresh();
-  }, [startFresh]);
-
+    if (!dictationProblem(api)) dictationStore.start(draft, api, storeRef.current);
+  }, [api, draft]);
   const stop = useCallback(() => {
-    if (!wantedRef.current) return;
-    settle();
-    // The engine finalizes pending audio after stop(); a final phrase may still arrive.
-    recRef.current?.stop();
-  }, [settle]);
-
-  /** End dictation and drop whatever the engine has not settled yet (sending, #2193). */
-  const cancel = useCallback(() => {
-    settle();
-    const rec = recRef.current;
-    if (!rec) return;
-    // Detached first: no late phrase reaches the draft being sent, and the 'aborted' ending cannot
-    // settle or restart a dictation started right after.
-    recRef.current = null;
-    rec.onresult = null;
-    rec.onerror = null;
-    rec.onend = null;
-    rec.abort();
-  }, [settle]);
-
+    endPress();
+    dictationStore.stop(draft);
+  }, [draft, endPress]);
+  const discard = useCallback(() => {
+    endPress();
+    dictationStore.discard(draft);
+  }, [draft, endPress]);
   const toggle = useCallback(() => {
-    if (wantedRef.current) stop();
+    if (isRecording()) stop();
     else start();
-  }, [start, stop]);
+  }, [isRecording, start, stop]);
 
   /** A primary pointer pressed the mic: start if idle, otherwise this tap is the one that stops. */
   const pressStart = useCallback(() => {
-    if (wantedRef.current) {
+    if (isRecording()) {
       stop();
       return;
     }
     start();
-    if (!wantedRef.current) return;
-    const at = Date.now();
-    pressRef.current = { at, timer: setTimeout(() => setHeld(true), HOLD_THRESHOLD_MS) };
-  }, [start, stop]);
-
+    if (isRecording()) pressRef.current = { at: Date.now(), timer: setTimeout(() => setHeld(true), HOLD_THRESHOLD_MS) };
+  }, [isRecording, start, stop]);
   /** The press that started dictation was released on the mic. */
   const pressEnd = useCallback(() => {
     const press = pressRef.current;
     if (!press) return;
-    endPress();
     // The same instant the strip starts saying "Release to stop".
     if (Date.now() - press.at >= HOLD_THRESHOLD_MS) stop();
+    else endPress();
   }, [endPress, stop]);
-
   /** The press that started dictation never completed (pointercancel, or leaving the mic). */
   const pressCancel = useCallback(() => {
-    if (!pressRef.current) return;
-    stop();
+    if (pressRef.current) stop();
   }, [stop]);
+  const retryMicrophone = useCallback(() => {
+    forgetMicrophoneProblem();
+    start();
+  }, [start]);
 
-  // Never leave the mic hot after unmount (navigation away mid-dictation). Clearing the intent
-  // first keeps the 'aborted' onend from restarting.
-  useEffect(
-    () => () => {
-      wantedRef.current = false;
-      if (pressRef.current) clearTimeout(pressRef.current.timer);
-      recRef.current?.abort();
-    },
-    [],
-  );
+  // Leaving, or moving to another draft, closes the microphone and keeps what was said.
+  useEffect(() => stop, [stop]);
 
-  return { supported, recording, startedAt, interim, held, start, stop, cancel, toggle, pressStart, pressEnd, pressCancel };
+  const recording = state.phase === "starting" || state.phase === "recording";
+  return {
+    problem, phase: state.phase, recording, busy: state.phase !== "idle", startedAt: state.startedAt, heard: state.heard, held,
+    stop, discard, toggle, pressStart, pressEnd, pressCancel, retryMicrophone, refresh,
+  };
+}
+
+/** Offers the drafts a component owns for dictated text, whichever of them its mic writes into now. */
+export function useDictationTargets(
+  drafts: readonly string[],
+  insert: (draft: string, text: string) => DictationInsert,
+  { message = false }: { message?: boolean } = {},
+): void {
+  const insertRef = useRef(insert);
+  useLayoutEffect(() => { insertRef.current = insert; });
+  const names = JSON.stringify(drafts);
+  useLayoutEffect(() => {
+    const leave = (JSON.parse(names) as string[]).map((draft) =>
+      dictationStore.registerTarget(draft, { message, insert: (text) => insertRef.current(draft, text) }));
+    return () => { for (const release of leave) release(); };
+  }, [names, message]);
 }
