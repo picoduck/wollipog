@@ -422,6 +422,36 @@ test("after a reload, what a failed Save replaced ends with it, and so do copies
   }
 });
 
+test("a recovery and its copies end in storage too full to record it, and another tab's changes stay (#5424)", () => {
+  const session = scope("session-1", accountA, "full instance");
+  for (const room of [0, 1]) {
+    const storage = new MemoryStorage();
+    const ending = `ending with room for ${room}`;
+    updateOwnQueuedEditRecovery(ending, session, edited("first"), storage, 1_000);
+    for (const [index, text] of ["first", "second"].entries()) {
+      if (index > 0) updateOwnQueuedEditRecovery(ending, session, edited(text), storage, 1_010);
+      const stored = storedQueuedEditRecovery(session, storage, 1_011)!;
+      for (const draft of [text, `${text}, changed elsewhere`]) {
+        const tab = `${draft} with room for ${room}`;
+        ownStoredQueuedEditRecovery(tab, stored);
+        const displaced = { text: "Newer draft", images: [] };
+        const copy = { ...edited(draft), edit: { ...recovery.edit, displacedDraft: displaced } };
+        const record = [...storage.values];
+        assert.equal(updateOwnQueuedEditRecovery(tab, session, copy, storage, 1_012), true);
+        // The next tab restored the same record before this one replaced it.
+        for (const [key, value] of record) storage.values.set(key, value);
+      }
+    }
+    assert.equal(storeOwnQueuedEditRecovery(ending, session, edited("saved"), storage, 1_020), true);
+    const limit = storage.length + room;
+    storage.beforeSet = (key) => {
+      if (!storage.values.has(key) && storage.length >= limit) throw new DOMException("Full", "QuotaExceededError");
+    };
+    clearQueuedEditRecovery(ending, session, storage, 1_021);
+    assert.deepEqual(storedTexts(storage).sort(), ["first, changed elsewhere", "second, changed elsewhere"], `room for ${room}`);
+  }
+});
+
 test("a Save ends its recovery however many others the page opens meanwhile (#5424)", () => {
   const storage = new MemoryStorage();
   assert.equal(storeOwnQueuedEditRecovery("pending Save", scope(), edited("saving"), storage, 1_000), true);

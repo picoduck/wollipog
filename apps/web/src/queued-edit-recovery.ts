@@ -775,6 +775,7 @@ export function clearQueuedEditRecovery(
   clearRuntimeQueuedEditRecovery(key);
   ownOperations.delete(key);
   for (const original of own?.originals ?? []) clearSessionRecoveries(scope, now, storage, now, original);
+  // Looking for what is left also removes what ended, when storage is too full to record that it did.
   return storedQueuedEditRecovery(scope, storage, now) === undefined;
 }
 
