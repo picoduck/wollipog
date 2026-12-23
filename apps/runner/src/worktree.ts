@@ -3145,7 +3145,7 @@ async function deleteBranchRefTransaction(
   expectedOid: string,
   options: {
     timeoutMs?: number;
-    onPrepared?: () => Promise<"commit" | "abort">;
+    onPrepared?: (tx: { isAborted(): boolean }) => Promise<"commit" | "abort">;
   } = {},
 ): Promise<"committed" | "aborted"> {
   const spec = contextCommandSpec(context, "git", ["update-ref", "--no-deref", "--stdin"], { cwd: repoPath });
@@ -3161,11 +3161,12 @@ async function deleteBranchRefTransaction(
   let stdout = "";
   let stderr = "";
   let settled = false;
+  let transactionAborted = false;
   let phase: "prepare" | "onPrepared" | "commit" | "abort" = "prepare";
   let timer: ReturnType<typeof setTimeout> | undefined;
-  let killEscalationTimer: ReturnType<typeof setTimeout> | undefined;
   let onPreparedLine: (() => void) | undefined;
   let onPreparedTimedOut: (() => void) | undefined;
+  let onCommitTimedOut: (() => void) | undefined;
   let onExitResolve!: (result: { code: number | null; signal: NodeJS.Signals | null; error?: Error }) => void;
   const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null; error?: Error }>((resolveExit) => {
     onExitResolve = resolveExit;
@@ -3173,8 +3174,10 @@ async function deleteBranchRefTransaction(
   const finishExit = (result: { code: number | null; signal: NodeJS.Signals | null; error?: Error }) => {
     if (settled) return;
     settled = true;
-    if (timer) clearTimeout(timer);
-    if (killEscalationTimer) clearTimeout(killEscalationTimer);
+    if (timer) {
+      clearTimeout(timer);
+      timer = undefined;
+    }
     onExitResolve(result);
     onPreparedLine?.();
   };
@@ -3188,21 +3191,21 @@ async function deleteBranchRefTransaction(
   child.once("error", (error) => finishExit({ code: null, signal: null, error }));
   child.once("exit", (code, signal) => finishExit({ code, signal }));
 
-  let abortSent = false;
-  const terminateGracefully = () => {
+  const detachUnsettledChild = () => {
     if (settled) return;
-    try { child.kill("SIGTERM"); } catch { /* already exited */ }
-    if (!killEscalationTimer) {
-      killEscalationTimer = setTimeout(() => {
-        if (!settled) {
-          try { child.kill("SIGKILL"); } catch { /* already exited */ }
-        }
-      }, 500);
-      killEscalationTimer.unref?.();
-    }
+    // Never forcibly kill a live Git ref transaction (especially on Windows, where SIGTERM maps
+    // to TerminateProcess and skips Git's lock cleanup). For uncommitted phases, `abort\n` + EOF
+    // is already queued on stdin so Git cannot commit and removes `<ref>.lock` / `packed-refs.lock`
+    // itself once any hook returns; unref keeps runner shutdown unblocked.
+    child.unref();
+    (child.stdin as { unref?: () => void }).unref?.();
+    (child.stdout as { unref?: () => void }).unref?.();
+    (child.stderr as { unref?: () => void }).unref?.();
   };
 
+  let abortSent = false;
   const sendAbort = () => {
+    transactionAborted = true;
     if (settled || abortSent) return;
     abortSent = true;
     try {
@@ -3211,12 +3214,12 @@ async function deleteBranchRefTransaction(
         child.stdin.end();
       }
     } catch {
-      terminateGracefully();
+      /* stdin already closed; EOF aborts the uncommitted transaction */
     }
   };
 
   let timedOut = false;
-  const abortAndWait = async (): Promise<void> => {
+  const abortAndWait = async (waitMs = 5_000): Promise<void> => {
     phase = "abort";
     if (timer) {
       clearTimeout(timer);
@@ -3224,32 +3227,46 @@ async function deleteBranchRefTransaction(
     }
     sendAbort();
     if (!settled) {
-      const abortTimer = setTimeout(() => terminateGracefully(), 5_000);
-      abortTimer.unref?.();
-      try {
-        await exited;
-      } finally {
-        clearTimeout(abortTimer);
-      }
+      let waitTimer: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([
+        exited,
+        new Promise<void>((resolveWait) => {
+          waitTimer = setTimeout(resolveWait, waitMs);
+          waitTimer.unref?.();
+        }),
+      ]);
+      if (waitTimer) clearTimeout(waitTimer);
+      if (!settled) detachUnsettledChild();
     }
   };
 
   timer = setTimeout(() => {
     timedOut = true;
-    if (phase === "onPrepared" || (phase === "prepare" && /^prepare: ok\r?$/mu.test(stdout))) {
-      // Git is waiting for our commit/abort decision while holding `<ref>.lock` (and `packed-refs.lock`
-      // for packed refs). Send `abort\n` instead of SIGKILL so Git cleans up its ref locks itself.
-      onPreparedTimedOut?.();
+    if (phase === "prepare") {
+      // Queue `abort\n` + EOF while Git is still preparing (for example inside a slow
+      // `reference-transaction prepared` hook). Once the hook returns, Git reads `abort\n`/EOF
+      // and releases loose `<ref>.lock` and `packed-refs.lock` cleanly on all platforms.
       sendAbort();
+      onPreparedLine?.();
       return;
     }
-    terminateGracefully();
+    if (phase === "onPrepared") {
+      sendAbort();
+      onPreparedTimedOut?.();
+      return;
+    }
+    if (phase === "commit") {
+      onCommitTimedOut?.();
+    }
   }, timeoutMs);
+  timer.unref?.();
+
+  const tx = { isAborted: () => transactionAborted };
 
   try {
     child.stdin.write(`start\ndelete ${ref} ${expectedOid}\nprepare\n`);
     await new Promise<void>((resolvePrepared) => {
-      if (settled || /^prepare: ok\r?$/mu.test(stdout)) {
+      if (settled || timedOut || /^prepare: ok\r?$/mu.test(stdout)) {
         resolvePrepared();
         return;
       }
@@ -3258,17 +3275,24 @@ async function deleteBranchRefTransaction(
         resolvePrepared();
       };
     });
+    if (timedOut) {
+      await abortAndWait(250);
+      throw new Error("git update-ref prepare timed out");
+    }
     if (settled || !/^prepare: ok\r?$/mu.test(stdout)) {
       const result = await exited;
-      throw result.error ?? new Error(timedOut ? "git update-ref prepare timed out" : (stderr.trim() || `git update-ref prepare failed (${result.code ?? result.signal})`));
+      throw result.error ?? new Error(stderr.trim() || `git update-ref prepare failed (${result.code ?? result.signal})`);
     }
 
     if (options.onPrepared) {
       phase = "onPrepared";
       let decision: "commit" | "abort";
       try {
+        const preparedPromise = Promise.resolve().then(() => options.onPrepared!(tx));
+        // Prevent unhandled rejection if a timed-out callback rejects after Promise.race settles.
+        preparedPromise.catch(() => undefined);
         decision = await Promise.race([
-          options.onPrepared(),
+          preparedPromise,
           new Promise<never>((_, reject) => {
             if (timedOut) {
               reject(new Error("git update-ref prepared callback timed out"));
@@ -3301,7 +3325,21 @@ async function deleteBranchRefTransaction(
     phase = "commit";
     child.stdin.write("commit\n");
     child.stdin.end();
-    const result = await exited;
+    let result: { code: number | null; signal: NodeJS.Signals | null; error?: Error };
+    try {
+      result = await Promise.race([
+        exited,
+        new Promise<never>((_, reject) => {
+          if (timedOut) {
+            reject(new Error("git update-ref commit timed out"));
+            return;
+          }
+          onCommitTimedOut = () => reject(new Error("git update-ref commit timed out"));
+        }),
+      ]);
+    } finally {
+      onCommitTimedOut = undefined;
+    }
     if (result.error) throw result.error;
     if (timedOut) throw new Error("git update-ref commit timed out");
     if (result.code !== 0) {
@@ -3310,10 +3348,9 @@ async function deleteBranchRefTransaction(
     return "committed";
   } finally {
     if (timer) clearTimeout(timer);
-    if (killEscalationTimer) clearTimeout(killEscalationTimer);
     if (!settled) {
-      sendAbort();
-      terminateGracefully();
+      if (phase !== "commit") sendAbort();
+      detachUnsettledChild();
     }
   }
 }
@@ -3400,6 +3437,8 @@ export async function reclaimRetainedWorktreeRef(
     onBeforeDelete?: (restoreNonce: string, verifiedIdentityToken?: string) => Promise<void> | void;
     /** Test-only seam running inside the native worktree-lock scope, right before `update-ref -d`. */
     beforeLockedDelete?: () => Promise<void>;
+    /** Test-only seam running inside `onPrepared` immediately after identity read, before `onBeforeDelete`. */
+    afterPreparedRead?: () => Promise<void> | void;
     /** Test-only seam running right before post-delete `restoreBranchRef` after a detected attachment. */
     beforeRestore?: () => Promise<void>;
     /** Test-only seam running immediately after `restoreBranchRef` succeeds, before identity verification. */
@@ -3661,10 +3700,12 @@ export async function reclaimRetainedWorktreeRef(
             record.expectedOid,
             {
               timeoutMs: options.deleteTimeoutMs,
-              onPrepared: async () => {
+              onPrepared: async (tx) => {
                 // Verify generation WHILE Git holds `<ref>.lock` so no concurrent Git writer can
                 // delete and recreate `<ref>` at the same OID between check and commit.
                 const preparedIdentity = await localBranchIdentity(context, record.repoPath, ref);
+                await options.afterPreparedRead?.();
+                if (tx.isAborted()) return "abort";
                 if (!preparedIdentity) {
                   abortedResult = { state: "completed", reason: "already_missing" };
                   return "abort";
@@ -3688,9 +3729,11 @@ export async function reclaimRetainedWorktreeRef(
                   return "abort";
                 }
                 locked.keeper.assertActive();
+                if (tx.isAborted()) return "abort";
                 // Persist repair intent only after `prepare: ok` proves `<ref>.lock` is held: a
                 // crash before `commit\n` causes Git to abort on stdin EOF without deleting `<ref>`.
                 await options.onBeforeDelete?.(restoreNonce, adoptedRestoredToken);
+                if (tx.isAborted()) return "abort";
                 deleteIntentPersisted = { restoreNonce };
                 return "commit";
               },
@@ -4891,6 +4934,8 @@ export async function releaseUnchangedBranchDetailed(
     onBeforeDelete?: () => Promise<void> | void;
     /** Test-only seam running inside the native worktree-lock scope, right before `update-ref -d`. */
     beforeLockedDelete?: () => Promise<void>;
+    /** Test-only seam running inside `onPrepared` immediately after reflog/generation reads, before `onBeforeDelete`. */
+    afterPreparedRead?: () => Promise<void> | void;
     /** Test-only seam running right before post-delete `restoreBranchRef` after a detected attachment. */
     beforeRestore?: () => Promise<void>;
     /** Override Git's ref-lock wait timeout during compare-and-create restore (for deterministic tests). */
@@ -4988,15 +5033,18 @@ export async function releaseUnchangedBranchDetailed(
             expectedCommit,
             {
               timeoutMs: options.deleteTimeoutMs,
-              onPrepared: async () => {
+              onPrepared: async (tx) => {
                 // Re-verify reflog length and generation WHILE Git holds `<ref>.lock` so no
                 // concurrent Git writer can advance, reset, or replace `<ref>` before commit.
                 const preparedHistory = await readReflog();
+                if (tx.isAborted()) return "abort";
                 if (preparedHistory.split("\n").filter(Boolean).length > 1) {
                   abortedResult = { state: "kept" };
                   return "abort";
                 }
                 const preparedGeneration = await verifyRollbackGeneration();
+                await options.afterPreparedRead?.();
+                if (tx.isAborted()) return "abort";
                 if (preparedGeneration === "missing") {
                   abortedResult = { state: "deleted" };
                   return "abort";
@@ -5006,6 +5054,7 @@ export async function releaseUnchangedBranchDetailed(
                   return "abort";
                 }
                 locked.keeper.assertActive();
+                if (tx.isAborted()) return "abort";
                 // Persist repair intent only after `prepare: ok` proves `<ref>.lock` is held.
                 await options.onBeforeDelete?.();
                 return "commit";

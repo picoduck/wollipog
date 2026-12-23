@@ -1361,35 +1361,46 @@ test("reclaim persists verified restored identityToken atomically before rotatin
   };
   const crashMarker = new Error("simulated crash immediately after production onBeforeDelete");
   const originalReclaimFn = internals.reclaimRetainedWorktreeRefFn;
-  let capturedDurableRow: RetainedWorktreeRefRecord | undefined;
+  const originalUpdateRetainedRef = internals.cleanupJournal.updateRetainedRef.bind(internals.cleanupJournal);
+  let firstDurableRowWithNewNonce: RetainedWorktreeRefRecord | undefined;
+  let newNonceWriteCount = 0;
   let callbackNonce: string | undefined;
   let callbackToken: string | undefined;
+  // Observe EVERY durable write to disk so a two-write implementation (persisting nonce B first
+  // with the stale identity token, then updating identityToken in a second write) fails (CR-6.3).
+  internals.cleanupJournal.updateRetainedRef = (updated: RetainedWorktreeRefRecord) => {
+    originalUpdateRetainedRef(updated);
+    const onDisk = new WorktreeCleanupJournal(dataDir).listRetainedRefs()[0];
+    if (onDisk?.restoreNonce && onDisk.restoreNonce !== first.restoreNonce) {
+      newNonceWriteCount += 1;
+      if (!firstDurableRowWithNewNonce) firstDurableRowWithNewNonce = onDisk;
+    }
+  };
   internals.reclaimRetainedWorktreeRefFn = (rec, opts = {}) =>
     originalReclaimFn(rec, {
       ...opts,
       onBeforeDelete: async (restoreNonce, verifiedIdentityToken) => {
         callbackNonce = restoreNonce;
         callbackToken = verifiedIdentityToken;
-        // Call SessionManager's real production callback, snapshot the durable row immediately
-        // before unwinding, then simulate crash before commit\n (CR-5.4).
+        // Call SessionManager's real production callback, then simulate crash before commit\n.
         await opts.onBeforeDelete?.(restoreNonce, verifiedIdentityToken);
-        capturedDurableRow = new WorktreeCleanupJournal(dataDir).listRetainedRefs()[0];
         throw crashMarker;
       },
     });
   await internals.reapRetainedRef(internals.cleanupJournal.listRetainedRefs()[0]!);
   manager.shutdownAll();
 
-  assert.ok(capturedDurableRow, "durable row persisted by production onBeforeDelete");
-  assert.equal(capturedDurableRow.restorePending, true, "restorePending persisted atomically");
-  assert.equal(capturedDurableRow.restoreNonce, callbackNonce, "exact callback nonce persisted");
-  assert.notEqual(capturedDurableRow.restoreNonce, first.restoreNonce, "nonce rotated from nonce A to nonce B");
-  assert.equal(capturedDurableRow.identityToken, callbackToken, "exact verified token persisted");
-  assert.notEqual(capturedDurableRow.identityToken, originalRecord.identityToken, "verified restored token replaced original token");
+  assert.equal(newNonceWriteCount, 1, "new nonce written in a single atomic journal write");
+  assert.ok(firstDurableRowWithNewNonce, "first durable row carrying the new nonce was captured");
+  assert.equal(firstDurableRowWithNewNonce.restorePending, true, "restorePending persisted on first write with new nonce");
+  assert.equal(firstDurableRowWithNewNonce.restoreNonce, callbackNonce, "exact callback nonce persisted");
+  assert.notEqual(firstDurableRowWithNewNonce.restoreNonce, first.restoreNonce, "nonce rotated from nonce A to nonce B");
+  assert.equal(firstDurableRowWithNewNonce.identityToken, callbackToken, "exact verified token persisted on first write with new nonce");
+  assert.notEqual(firstDurableRowWithNewNonce.identityToken, originalRecord.identityToken, "verified restored token replaced original token");
 
-  // Step 3: Restart from that exact pre-crash durable row; the detached runner-restored branch is reclaimed.
+  // Step 3: Restart from that exact first durable row with the new nonce; the detached branch is reclaimed.
   const crashDataDir = join(root, "data-restarted");
-  new WorktreeCleanupJournal(crashDataDir).addRetainedRef(capturedDurableRow);
+  new WorktreeCleanupJournal(crashDataDir).addRetainedRef(firstDurableRowWithNewNonce);
   const restarted = new SessionManager(() => {}, () => {}, new SessionStore(join(crashDataDir, "sessions")),
     "runner-nonce-crash", undefined, undefined as never, crashDataDir);
   t.after(() => restarted.shutdownAll());
@@ -1482,6 +1493,180 @@ test("prepared timeout aborts cleanly without stranding loose or packed Git ref 
     git(["update-ref", "-d", `refs/heads/${branch}`, base], repo);
     assert.equal(gitOut(["for-each-ref", `refs/heads/${branch}`], repo), "");
   }
+});
+
+test("prepared hook timeout before prepare: ok aborts without stranding loose or packed ref locks (CR-6.1)", async (t) => {
+  const { root, repo, base, commonGitDir } = createFixture(t, "wollipog-prepare-hook-timeout-");
+  const hooksDir = join(root, "hooks-prepared-timeout");
+  mkdirSync(hooksDir, { recursive: true });
+  const hookStarted = join(root, "prepared-timeout-started");
+  const hookGo = join(root, "prepared-timeout-go");
+  const hookStartedPosix = hookStarted.replaceAll("\\", "/");
+  const hookGoPosix = hookGo.replaceAll("\\", "/");
+  const hookPath = join(hooksDir, "reference-transaction");
+  writeFileSync(
+    hookPath,
+    `#!/bin/sh\nif [ "$1" = "prepared" ]; then\n  touch "${hookStartedPosix}"\n  while [ ! -e "${hookGoPosix}" ]; do sleep 0.05; done\nfi\n`,
+  );
+  chmodSync(hookPath, 0o755);
+  t.after(() => { try { writeFileSync(hookGo, ""); } catch {} });
+
+  for (const packed of [false, true]) {
+    rmSync(hookStarted, { force: true });
+    rmSync(hookGo, { force: true });
+    git(["config", "--unset", "core.hooksPath"], repo, true);
+    const branch = packed ? "fix/hook-timeout-packed" : "fix/hook-timeout-loose";
+    git(["branch", branch, base], repo);
+    if (packed) git(["pack-refs", "--all"], repo);
+    git(["config", "core.hooksPath", hooksDir], repo);
+
+    let onBeforeDeleteCalled = false;
+    const result = await releaseUnchangedBranchDetailed(repo, branch, base, {
+      deleteTimeoutMs: 200,
+      onBeforeDelete: () => {
+        onBeforeDeleteCalled = true;
+      },
+    });
+    assert.equal(existsSync(hookStarted), true, "Git entered the prepared reference-transaction hook");
+    assert.equal(onBeforeDeleteCalled, false, "timed-out prepare never reached onPrepared/onBeforeDelete");
+    assert.deepEqual(result, { state: "busy" }, "prepare hook timeout returns retryable busy");
+
+    // Release the hook: Git receives the already-queued abort/EOF, removes loose & packed ref locks,
+    // and exits cleanly without deleting the branch (even on platforms without graceful SIGTERM).
+    writeFileSync(hookGo, "");
+    const looseLock = `${join(commonGitDir, "refs", "heads", ...branch.split("/"))}.lock`;
+    const packedLock = join(commonGitDir, "packed-refs.lock");
+    await until(
+      () => !existsSync(looseLock) && !existsSync(packedLock),
+      `${packed ? "packed" : "loose"} prepared-hook Git transaction to release its ref locks`,
+    );
+    git(["config", "--unset", "core.hooksPath"], repo);
+    assert.equal(gitOut(["rev-parse", `refs/heads/${branch}`], repo), base, "branch survived prepared abort");
+    // A subsequent Git ref write succeeds immediately with no stale locks.
+    git(["update-ref", "-d", `refs/heads/${branch}`, base], repo);
+    assert.equal(gitOut(["for-each-ref", `refs/heads/${branch}`], repo), "");
+  }
+});
+
+test("timed-out onPrepared callback cannot write stale repair intent after retry result is persisted (CR-6.2)", async (t) => {
+  const { root, repo, base, commonGitDir } = createFixture(t, "wollipog-late-onprepared-");
+
+  // 1. Rollback path: pause after prepared reflog/generation reads inside SessionManager's real
+  // rollback callback until timeout persists `rollbackBranchReleasePending` (clearing restorePending).
+  const rbBranch = "fix/late-onprepared-rb";
+  git(["branch", rbBranch, base], repo);
+  const rbDataDir = join(root, "data-rb");
+  const rbStore = new SessionStore(join(rbDataDir, "sessions"));
+  rbStore.create({
+    sessionId: "s_late_rb", agentId: "codex", workspaceId: "repo", repoPath: repo,
+    worktreePath: null, driver: "codex-app-server", command: process.execPath, args: [], env: {},
+    context: { kind: "native" }, agentSessionId: null, status: "idle", title: "late rb",
+    config: {}, tokensIn: 0, tokensOut: 0, costUsd: 0, preview: null, pendingApproval: null,
+    seq: 0, createdAt: 1, updatedAt: 1,
+  });
+  new WorktreeCleanupJournal(rbDataDir).add({
+    sessionId: "s_late_rb",
+    worktreeId: "wt-late-rb",
+    cleanupId: "cleanup-late-rb",
+    repoPath: repo,
+    worktreePath: join(root, "removed-late-rb"),
+    context: { kind: "native" },
+    branch: rbBranch,
+    source: "created",
+    trigger: "creation_rollback",
+    removalMode: "force",
+    auxiliaryWorktreeRollback: true,
+    rollbackWorktreeCleared: true,
+    rollbackBranchBase: base,
+    createdAt: Date.now(),
+  });
+  const rbManager = new SessionManager(() => {}, () => {}, rbStore, "runner-late-rb", undefined, undefined as never, rbDataDir);
+  t.after(() => rbManager.shutdownAll());
+  const rbInternals = rbManager as unknown as {
+    cleanupJournal: WorktreeCleanupJournal;
+    releaseRollbackBranch(
+      repoPath: string,
+      branch: string,
+      expectedCommit: string,
+      options: Parameters<typeof releaseUnchangedBranchDetailed>[3],
+    ): ReturnType<typeof releaseUnchangedBranchDetailed>;
+    reapCreationRollback(rec: ReturnType<WorktreeCleanupJournal["list"]>[number]): Promise<boolean>;
+  };
+  let releaseRbRead!: () => void;
+  const rbReadGate = new Promise<void>((resolve) => { releaseRbRead = resolve; });
+  let rbReadPaused = false;
+  const origReleaseRollback = rbInternals.releaseRollbackBranch.bind(rbInternals);
+  rbInternals.releaseRollbackBranch = (rp, br, commit, opts = {}) =>
+    origReleaseRollback(rp, br, commit, {
+      ...opts,
+      deleteTimeoutMs: 150,
+      afterPreparedRead: async () => {
+        rbReadPaused = true;
+        await rbReadGate;
+      },
+    });
+  await rbInternals.reapCreationRollback(rbInternals.cleanupJournal.list()[0]!);
+  assert.equal(rbReadPaused, true, "rollback onPrepared paused after reads");
+  const rbBeforeRelease = new WorktreeCleanupJournal(rbDataDir).list()[0];
+  assert.equal(rbBeforeRelease?.rollbackBranchReleasePending, true);
+  assert.equal(rbBeforeRelease?.rollbackBranchRestorePending, undefined);
+
+  // Release the expired read and confirm the abandoned callback does NOT set rollbackBranchRestorePending.
+  releaseRbRead();
+  await delay(80);
+  const rbAfterRelease = new WorktreeCleanupJournal(rbDataDir).list()[0];
+  assert.equal(rbAfterRelease?.rollbackBranchReleasePending, true);
+  assert.equal(rbAfterRelease?.rollbackBranchRestorePending, undefined,
+    "expired rollback onPrepared callback must not write stale rollbackBranchRestorePending");
+  // Subsequent unpaused retry cleanly deletes the branch instead of taking the repair-keep path.
+  rbInternals.releaseRollbackBranch = origReleaseRollback;
+  await rbInternals.reapCreationRollback(rbInternals.cleanupJournal.list()[0]!);
+  assert.equal(rbInternals.cleanupJournal.list().length, 0);
+  assert.equal(gitOut(["for-each-ref", `refs/heads/${rbBranch}`], repo), "");
+
+  // 2. Retained-ref path: pause after prepared identity read inside SessionManager's real
+  // onBeforeDelete callback until timeout persists the retryable pending row, then release.
+  const retBranch = "fix/late-onprepared-ret";
+  git(["branch", retBranch, base], repo);
+  git(["push", "--quiet", "-u", "origin", retBranch], repo);
+  const retDataDir = join(root, "data-ret");
+  new WorktreeCleanupJournal(retDataDir).addRetainedRef(retainedRecord(repo, commonGitDir, retBranch, base));
+  const retManager = new SessionManager(() => {}, () => {}, new SessionStore(join(retDataDir, "sessions")),
+    "runner-late-ret", undefined, undefined as never, retDataDir);
+  t.after(() => retManager.shutdownAll());
+  const retInternals = retManager as unknown as {
+    cleanupJournal: WorktreeCleanupJournal;
+    reclaimRetainedWorktreeRefFn: typeof reclaimRetainedWorktreeRef;
+    reapRetainedRef(rec: RetainedWorktreeRefRecord): Promise<void>;
+  };
+  let releaseRetRead!: () => void;
+  const retReadGate = new Promise<void>((resolve) => { releaseRetRead = resolve; });
+  let retReadPaused = false;
+  const origReclaim = retInternals.reclaimRetainedWorktreeRefFn;
+  retInternals.reclaimRetainedWorktreeRefFn = (rec, opts = {}) =>
+    origReclaim(rec, {
+      ...opts,
+      deleteTimeoutMs: 150,
+      afterPreparedRead: async () => {
+        retReadPaused = true;
+        await retReadGate;
+      },
+    });
+  await retInternals.reapRetainedRef(retInternals.cleanupJournal.listRetainedRefs()[0]!);
+  assert.equal(retReadPaused, true, "retained-ref onPrepared paused after identity read");
+  const retBeforeRelease = new WorktreeCleanupJournal(retDataDir).listRetainedRefs()[0];
+  assert.equal(retBeforeRelease?.pendingReason, "git_unavailable");
+  assert.equal(retBeforeRelease?.restorePending, undefined);
+  assert.equal(retBeforeRelease?.restoreNonce, undefined);
+
+  // Release the expired read and confirm the abandoned callback does NOT write restorePending/restoreNonce.
+  releaseRetRead();
+  await delay(80);
+  const retAfterRelease = new WorktreeCleanupJournal(retDataDir).listRetainedRefs()[0];
+  assert.equal(retAfterRelease?.restorePending, undefined,
+    "expired retained-ref onPrepared callback must not write stale restorePending");
+  assert.equal(retAfterRelease?.restoreNonce, undefined,
+    "expired retained-ref onPrepared callback must not write a stale restoreNonce");
 });
 
 test("rollback preserves restore_pending on isolated lookup failure and preserves WSL confirmed-absence vs lookup-error results (CR-4.3, CR-5.2, CR-5.5)", async (t) => {
