@@ -8,11 +8,14 @@ childProcess.spawn = (command, args, options) => {
   appendFileSync(process.env.INSPECTION_LAUNCHES, JSON.stringify(args.at(-1)) + "\n");
   return spawn(process.execPath, ["-e", `
     process.stdin.resume();
+    // The runner closes stdin normally. Its spawn timeout disappears if it dies before release.
+    const deadline = performance.now() + 15_000;
     const timer = setInterval(() => {
+      if (process.ppid !== Number(process.argv[2]) || performance.now() >= deadline) process.exit(1);
       if (!require("node:fs").existsSync(process.argv[1])) return;
       clearInterval(timer);
       console.log("os=ubuntu");
       console.error("synthetic_secret=discard");
     }, 20);
-  `, process.env.INSPECTION_RELEASE], { ...options, timeout: 15_000 });
+  `, process.env.INSPECTION_RELEASE, String(process.pid)], options);
 };
