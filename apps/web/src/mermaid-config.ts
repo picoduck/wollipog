@@ -153,7 +153,7 @@ export function mermaidConfig(palette: MermaidPalette): Record<string, unknown> 
     arrowMarkerAbsolute: false,
     theme: "base",
     // Avoid v13's uniform 180px boxes without making tall chains thinner than v12.
-    flowchart: { minNodeWidth: 90, rankSpacing: 30 },
+    flowchart: { minNodeWidth: 100, rankSpacing: 30 },
     mindmap: { layout: "wollipog-mindmap", padding: 5 },
     darkMode: dark,
     fontFamily: palette.fontFamily,
