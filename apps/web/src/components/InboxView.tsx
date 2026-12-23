@@ -471,6 +471,7 @@ export function InboxView({
   const [creatingProject, setCreatingProject] = useState(false);
   const [reminderMode, setReminderMode] = useState<ReminderInboxMode>("ordinary");
   const [snoozeSessionId, setSnoozeSessionId] = useState<string | null>(null);
+  const [snoozeReturnFocusRef, setSnoozeReturnFocusRef] = useState<{ current: HTMLElement | null } | undefined>(undefined);
   const [SnoozeDialog, setSnoozeDialog] = useState<typeof import("./SnoozeDialog.js")["SnoozeDialog"] | null>(null);
   useEffect(() => {
     if (!snoozeSessionId || SnoozeDialog) return;
@@ -481,11 +482,13 @@ export function InboxView({
       if (active) setSnoozeDialog(() => module.SnoozeDialog);
     }, () => {
       if (!active) return;
+      snoozeReturnFocusRef?.current?.focus();
+      setSnoozeReturnFocusRef(undefined);
       setSnoozeSessionId(null);
       showToast("The reminder dialog could not load. Reload the page to try again.", { tone: "error" });
     });
     return () => { active = false; };
-  }, [snoozeSessionId, SnoozeDialog, showToast]);
+  }, [snoozeSessionId, SnoozeDialog, snoozeReturnFocusRef, showToast]);
   const snoozeSessionTitle = useStoreSelector((state) =>
     snoozeSessionId ? sessionDisplayTitle(state.sessions.get(snoozeSessionId)?.title ?? "") : "");
   const snoozeReminder = useStoreSelector((state) =>
@@ -497,7 +500,6 @@ export function InboxView({
     sessionId: string;
     returnFocusRef?: { current: HTMLElement | null };
   } | null>(null);
-  const [snoozeReturnFocusRef, setSnoozeReturnFocusRef] = useState<{ current: HTMLElement | null } | undefined>(undefined);
   const [splitGeometry, setSplitGeometry] = useState<SessionsSplitGeometry>(UNMEASURED_SPLIT);
   const [listWidth, setListWidth] = useState(() => loadSessionsListWidth(instanceScope));
   const machineProviderLogins = useMemo(() => (expanded ? EMPTY_MACHINE_LOGINS : [...runners.values()].flatMap((runner) =>
