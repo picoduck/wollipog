@@ -178,3 +178,74 @@ a private Docker network, an in-memory campaign, simulated owner decisions
 and an in-process runner transport. It checks a real HTTP service over SSH,
 including a broken configuration, repair, independent verification, removal
 and refusal of a changed host key.
+
+### Verify a Delegated Inspection in a Live Campaign
+
+**Owner-run check for #5374.** The steps below require a separate decision by
+the signed-in campaign owner. A test result, task assignment or PR approval
+grants no SSH authority.
+
+| Check | What it exercises | What it leaves unverified |
+| --- | --- | --- |
+| Linux transport regression below | Separate control-plane and runner processes, session HTTP routes, WebSocket dispatch, filtered reply and revocation during an inspection | Sessions and approval are fixture data. A local process replaces SSH. No provider or real owner participates. |
+| Disposable Docker exercise above | SSH through a controller and the service lifecycle | The campaign uses a test transport and simulated decisions. |
+| Live check below | Authenticated decision, automatic continuation, child execution and owner revocation on an existing test route | Pending until the owner records the observations. It covers fixed inspections only. |
+
+Run the isolated regression from the repository root on Linux with
+`node --import tsx --test apps/control-plane/src/runner-administration.integration.test.ts`.
+It needs no account, SSH agent or remote target.
+
+#### Prerequisites
+
+Use a dedicated disposable target with a known OS, architecture and service
+state. The owner must already have a Full Control campaign for the configured
+repository, a running direct child, a protected Linux root runner and a matching
+`inspect` slot as described above. Both runners and the control plane must
+support protocol 445 or later. To verify the private route, use a target reachable
+only through the approved jump host. If any prerequisite is missing, stop and
+record the gap. Do not add credentials, change policy or switch to script access
+to complete this check.
+
+#### Procedure
+
+1. **Owner** — In the campaign, instruct the Orchestrator to relay one child
+   proposal for two fixed inspections, let the named child use it **once** and
+   then wait for revocation. Reserve the second use. Neither session should
+   execute a script, use a shell connection or request another approval.
+2. **Child and Orchestrator** — The child sends the proposal as an implementation
+   question to the root. The root calls `request_owner_operation` with the
+   existing slot number, a fresh positive nonce, the child's session ID as
+   `delegate` and `plan` equal to `{"mode":"inspect","uses":2}`. Record the
+   returned `occurrenceId` and `resourceDigest` inside the campaign. Confirm the
+   decision is pending and no inspection has started.
+3. **Owner** — In the Wollipog Inbox, check the root, child, runner, account,
+   destination, jump host, both host pins, identity fingerprint, command,
+   service, use count and expiry against the approved test setup. Choose
+   **Do Not Proceed** on any mismatch and stop. Only if you intend to
+   authorize exactly that inspection, choose **Approve**.
+4. **Orchestrator and child** — Wait for the decision notification without
+   manually prompting or restarting the root. The root reads the occurrence
+   with `get_workflow_decision`, checks for `approved` and the unchanged digest,
+   and passes both identifiers to the named child. The child calls
+   `execute_workflow_decision` once with those two fields. Expect
+   `decision.ownerOperationResult.outcome` to be `succeeded`, exit status 0,
+   and one inspection. Compare the recognized labels with the known target
+   state. The root independently reads the same occurrence and confirms the
+   result and remaining approval. Stop on an unexpected result, missing
+   continuation or timeout. Never replay an uncertain dispatch.
+5. **Owner** — Before the ten-minute expiry, open **Campaign Status** →
+   **SSH Approvals** and select **Revoke Approval** for this inspection.
+   Refresh and verify the entry is gone. Have the root read the same occurrence
+   again and confirm `revoked` with one recorded inspection. Do not try to
+   exercise the revoked authority. The regression checks refusal of further
+   execution by both actors.
+6. **Owner** — Record pass, fail or blocked in the private campaign record with
+   the build and protocol versions, UTC times, root and child IDs, occurrence,
+   digest, decision and revocation states, inspection count and whether the
+   observed labels matched. Confirm one dispatch against the disposable
+   target's audit record. Omit credentials, private endpoints and raw output.
+   Count the check as passed only if all observations agree.
+
+This check cannot establish independent controller credentials, script
+installation and rollback in a live campaign, or broader administrative scopes.
+Keep those acceptance criteria open until separately verified.
