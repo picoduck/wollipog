@@ -176,7 +176,7 @@ test("a failure reason is one short sentence, never Mermaid's whole parse dump",
   assert.equal(mermaidFailureReason(new Error("The source image cannot be decoded.")), "Diagrams can't load images from other sites.");
   assert.equal(mermaidFailureReason(new Error("Loading error.")), "Diagrams can't load images from other sites.");
   assert.equal(mermaidFailureReason({ code: "SYNTAX", line: 3, column: 9, message: "source dump" }), "Parse error on line 3, column 9.");
-  assert.equal(mermaidFailureReason({ code: "LIMIT", limit: "maxLayoutWork" }), "This chart's dates are too costly to render.");
+  assert.equal(mermaidFailureReason({ code: "LIMIT", limit: "maxLayoutWork" }), "This diagram is too costly to render.");
   assert.equal(mermaidFailureReason({ code: "UNSUPPORTED_DIAGRAM" }), "Mermaid doesn't recognize this diagram type.");
   assert.equal(mermaidFailureReason({ shortMessage: "x".repeat(400) }).length, 140);
   const parse = mermaidFailureReason(new Error("Parse error on line 2:\n...A-->\n---^\nExpecting 'NODE', got 'EOF'"));

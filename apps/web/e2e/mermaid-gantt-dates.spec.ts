@@ -48,7 +48,7 @@ test("a Gantt chart that excludes weekends renders, and one whose excluded dates
   await expect(diagrams.nth(4).getByRole("img", { name: "Gantt chart" })).toBeVisible();
   for (const [index, text] of [[2, "Forever :2000-01-01, 1000000d"], [3, "b :0001-01-01, until a"]] as const) {
     await expect(diagrams.nth(index).locator(".md-diagram-notice")).toHaveText(
-      "Couldn't render this diagram. This chart's dates are too costly to render. Its source is shown instead.");
+      "Couldn't render this diagram. This diagram is too costly to render. Its source is shown instead.");
     await expect(diagrams.nth(index).locator("pre code")).toContainText(text);
   }
   const gaps = await page.evaluate(() => (window as unknown as { gaps: number[] }).gaps);

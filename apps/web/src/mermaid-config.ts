@@ -282,7 +282,7 @@ export const MERMAID_FRAME_MARKER = "wollipogMermaidFrame";
 export function mermaidFailureReason(error: unknown): string {
   const structured = error && typeof error === "object" ? error as Record<string, unknown> : {};
   if (structured.code === "UNSUPPORTED_DIAGRAM") return "Mermaid doesn't recognize this diagram type.";
-  if (structured.code === "LIMIT" && structured.limit === "maxLayoutWork") return DATE_STEPS_EXCEEDED;
+  if (structured.code === "LIMIT" && structured.limit === "maxLayoutWork") return "This diagram is too costly to render.";
   if (structured.code === "SYNTAX" && Number.isSafeInteger(structured.line) && Number(structured.line) > 0) {
     const column = Number.isSafeInteger(structured.column) && Number(structured.column) > 0 ? `, column ${structured.column}` : "";
     return `Parse error on line ${structured.line}${column}.`;

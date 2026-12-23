@@ -38,7 +38,7 @@ flowchart TD
 ${edges}`), (error: unknown) => (error as { code: string }).code === "LIMIT");
   const source = "gantt\n dateFormat YYYY-MM-DD\n excludes 2000-01-03\n Forever :2000-01-01, 1000000d";
   await assert.rejects(mermaid.render("dates", source), (error: unknown) =>
-    mermaidFailureReason(error) === "This chart's dates are too costly to render.");
+    mermaidFailureReason(error) === "This diagram is too costly to render.");
 });
 
 test("ordinary large non-Gantt diagrams fit the scheduling budget", async () => {
@@ -51,4 +51,8 @@ test("ordinary large non-Gantt diagrams fit the scheduling budget", async () => 
     const result = await mermaid.render("large", source);
     assert.ok(result.svg.startsWith("<svg"));
   }
+  // ZenUML also charges this budget. Its real failure must not blame Gantt dates.
+  mermaid.initialize({ ...mermaidConfig({ ...FALLBACK_PALETTES.dark, key: "dark" }), limits: { maxLayoutWork: 0 } });
+  await assert.rejects(mermaid.render("zenuml", "zenuml\nA->B: call"), (error: unknown) =>
+    mermaidFailureReason(error) === "This diagram is too costly to render.");
 });
