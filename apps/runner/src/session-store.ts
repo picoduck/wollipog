@@ -4924,10 +4924,9 @@ export class SessionStore {
     return scrubbed;
   }
 
-  /** Metadata-only snapshots for the pre-negotiation register frame. History stays neutral until
-   * the ordered `registered` acknowledgement lets the socket publish one authoritative peer-facing
-   * sequence space. This path deliberately performs no history tail or projection scan. */
-  registrationSnapshots(): SessionSnapshot[] {
+  /** The sessions one register frame reports, read in a single pass. Deleted sessions are skipped
+   * before they are read: one whose files are damaged must not stop the runner from registering. */
+  registrationSessions(): SessionMeta[] {
     const metas: SessionMeta[] = [];
     this.withReconcilePass(1, () => {
       for (const id of this.sessionDirectoryIds()) {
@@ -4937,8 +4936,15 @@ export class SessionStore {
         if (meta) metas.push(meta);
       }
     });
-    metas.sort((a, b) => a.createdAt - b.createdAt);
-    return metas.map((meta) => {
+    return metas.sort((a, b) => a.createdAt - b.createdAt);
+  }
+
+  /** Metadata-only snapshots for the pre-negotiation register frame. History stays neutral until
+   * the ordered `registered` acknowledgement lets the socket publish one authoritative peer-facing
+   * sequence space. This path deliberately performs no history tail or projection scan. A caller
+   * that already read `registrationSessions()` in the same synchronous step passes it here. */
+  registrationSnapshots(sessions: readonly SessionMeta[] = this.registrationSessions()): SessionSnapshot[] {
+    return sessions.map((meta) => {
       const snapshot = metaToSnapshot(meta, null);
       return { ...snapshot, seq: 0, historyEpoch: undefined };
     });

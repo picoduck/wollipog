@@ -2,9 +2,10 @@
 
 import { isIP } from "node:net";
 import type { SessionRuntimeUpdatedMessage, SessionSnapshot } from "@wollipog/protocol";
+import type { SessionMeta } from "./session-store.js";
 
 interface SessionSnapshotHandshakeSource {
-  registrationSessionSnapshots(): SessionSnapshot[];
+  registrationSessionSnapshots(preloaded?: readonly SessionMeta[]): SessionSnapshot[];
   sessionSnapshots(exactEventSeq: boolean): SessionSnapshot[];
 }
 
@@ -12,8 +13,9 @@ interface SessionSnapshotHandshakeSource {
  * history sequence space. */
 export function registrationSessionSnapshots(
   source: SessionSnapshotHandshakeSource,
+  preloaded?: readonly SessionMeta[],
 ): SessionSnapshot[] {
-  return source.registrationSessionSnapshots();
+  return source.registrationSessionSnapshots(preloaded);
 }
 
 /** Publish exact local snapshots through the normal send boundary after negotiation. The caller's

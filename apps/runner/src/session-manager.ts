@@ -7776,8 +7776,8 @@ export class SessionManager {
   }
 
   /** Pre-negotiation register metadata. History is published only after the peer version is known. */
-  registrationSessionSnapshots() {
-    return this.store.registrationSnapshots().map((snapshot) =>
+  registrationSessionSnapshots(preloaded?: readonly SessionMeta[]) {
+    return this.store.registrationSnapshots(preloaded).map((snapshot) =>
       this.sessionCommandAuthority.overlaySnapshot(snapshot, null));
   }
 
