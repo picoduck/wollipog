@@ -7529,7 +7529,7 @@ for (const end of ["left unchanged", "canceled"]) test(`a queued edit ${end} is 
   });
 });
 
-test("an unsaved queued edit left behind does not replace a recovery another tab stored (#5423)", async () => {
+for (const next of ["typed into", "dismissed"]) test(`an unsaved queued edit left behind and then ${next} does not touch a recovery another tab stored (#5423)`, async () => {
   await withMicrophone(async (voice) => {
     const edit = await unsavedEditFixture(voice);
     const { fixture } = edit;
@@ -7538,17 +7538,38 @@ test("an unsaved queued edit left behind does not replace a recovery another tab
       await edit.type("Changed here");
       assert.equal(saveDurableQueuedEditRecovery(edit.scope, {
         edit: {
-          promptId: "queue-1", submissionId: "save-1", text: "Queued exact content", images: [], editRevision: "qer_exact",
+          promptId: "queue-2", submissionId: "save-1", text: "Another message", images: [], editRevision: "qer_other",
           displacedDraft: { text: "", images: [] },
         },
         draft: { text: "Changed in another tab", images: [] },
         error: "Not confirmed",
       }), true);
+      const stored = () => {
+        const recovery = loadDurableQueuedEditRecovery(edit.scope);
+        return [recovery?.edit.promptId, recovery?.draft.text];
+      };
       await edit.leave();
-      assert.equal(loadDurableQueuedEditRecovery(edit.scope)?.draft.text, "Changed in another tab");
+      assert.deepEqual(stored(), ["queue-2", "Changed in another tab"]);
       await edit.comeBack();
       assert.equal(edit.composer(), "Changed here");
       assert.equal(edit.strip(), "Recovered Queued Message");
+      if (next === "typed into") {
+        await edit.type("Changed here and more");
+        await edit.leave();
+        assert.deepEqual(stored(), ["queue-2", "Changed in another tab"]);
+        await edit.comeBack();
+        assert.equal(edit.composer(), "Changed here and more");
+      } else {
+        await edit.press("Dismiss Recovery");
+        assert.deepEqual(stored(), ["queue-2", "Changed in another tab"]);
+        // The other one is offered next, where it can be used or dismissed.
+        assert.equal(edit.composer(), "Changed in another tab");
+        assert.equal(edit.strip(), "Recovered Queued Message");
+        await edit.press("Dismiss Recovery");
+        assert.deepEqual(stored(), [undefined, undefined]);
+        assert.equal(edit.composer(), "Unsent");
+      }
+      assert.deepEqual([edit.sent, edit.saved], [[], []]);
     } finally {
       clearDurableQueuedEditRecovery(edit.scope);
       await unmountFixture(fixture);

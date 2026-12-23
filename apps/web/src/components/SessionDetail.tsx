@@ -361,7 +361,7 @@ import { workerRoster, isLiveWorker, subagentStatusContext } from "../worker-ros
 import { WorkingIndicator } from "./WorkingIndicator.js";
 import {
   clearDurableQueuedEditRecoveriesForAccount,
-  clearDurableQueuedEditRecovery,
+  clearQueuedEditRecovery,
   clearRuntimeQueuedEditRecoveriesForInstance,
   clearRuntimeQueuedEditRecovery,
   cloneQueuedPromptEditRecovery,
@@ -370,7 +370,8 @@ import {
   queuedEditRecoveryAccountKey,
   reconcileQueuedEditRecovery,
   refreshDurableQueuedEditRecovery,
-  saveDurableQueuedEditRecovery,
+  replaceStoredQueuedEditRecovery,
+  storeQueuedEditRecovery,
   storeRuntimeQueuedEditRecovery,
   type QueuedEditRecoveryScope,
   type QueuedPromptEditRecovery,
@@ -2344,16 +2345,15 @@ function SessionDetailLoaded({
   }, [clearComposerErrors, setText, updateComposerSelection]);
   const persistQueuedPromptEditRecovery = useCallback((recovery: QueuedPromptEditRecovery): boolean =>
     queuedEditRecoveryScope !== null &&
-      saveDurableQueuedEditRecovery(queuedEditRecoveryScope, recovery),
-  [queuedEditRecoveryScope]);
+      replaceStoredQueuedEditRecovery(mutationKey, queuedEditRecoveryScope, recovery),
+  [mutationKey, queuedEditRecoveryScope]);
   const storeQueuedPromptEditRecovery = useCallback((
     key: string,
     recovery: QueuedPromptEditRecovery,
-  ): boolean => {
-    if (!queuedEditRecoveryScope) return false;
-    storeRuntimeQueuedEditRecovery(key, queuedEditRecoveryScope.accountKey, recovery);
-    return persistQueuedPromptEditRecovery(recovery);
-  }, [persistQueuedPromptEditRecovery, queuedEditRecoveryScope]);
+    keepStored = false,
+  ): boolean => queuedEditRecoveryScope !== null &&
+    storeQueuedEditRecovery(key, queuedEditRecoveryScope, recovery, keepStored),
+  [queuedEditRecoveryScope]);
   // The queued-edit Save attempt this composer watched in flight, kept until that recovery ends: its
   // failure is this view's own action error, while an outcome restored from storage the strip says
   // alone (#2560). It outlives the settlement, which may come before the recovery scope can load it,
@@ -2365,8 +2365,8 @@ function SessionDetailLoaded({
   }
   const clearQueuedPromptEditRecovery = useCallback((key: string): void => {
     queuedEditSaveWatchedRef.current = null;
-    clearRuntimeQueuedEditRecovery(key);
-    if (queuedEditRecoveryScope) clearDurableQueuedEditRecovery(queuedEditRecoveryScope);
+    if (queuedEditRecoveryScope) clearQueuedEditRecovery(key, queuedEditRecoveryScope);
+    else clearRuntimeQueuedEditRecovery(key);
   }, [queuedEditRecoveryScope]);
   const restoreQueuedPromptEditRecovery = useCallback((
     recovery: QueuedPromptEditRecovery,
@@ -2681,10 +2681,7 @@ function SessionDetailLoaded({
       // Identity can settle after the user has already begun a new ordinary draft. Keep that work
       // in both draft storage and the recovery's displaced-draft slot before showing the recovery.
       void saveComposerDraft(sessionId, displacedDraft.text, displacedDraft.images, instanceScope);
-      if (queuedEditRecoveryScope) {
-        saveDurableQueuedEditRecovery(queuedEditRecoveryScope, queuedEditRecovery);
-        storeRuntimeQueuedEditRecovery(mutationKey, queuedEditRecoveryScope.accountKey, queuedEditRecovery);
-      }
+      storeQueuedPromptEditRecovery(mutationKey, queuedEditRecovery);
     }
     if (queuedEditRecovery) {
       const finishRecoveryRestore = (
@@ -2740,8 +2737,8 @@ function SessionDetailLoaded({
             restoreQueuedPromptEditRecovery(latest, false);
             return;
           }
-        } else if (queuedEditRecoveryScope && displacedDraftChanged) {
-          saveDurableQueuedEditRecovery(queuedEditRecoveryScope, restored);
+        } else if (displacedDraftChanged) {
+          storeQueuedPromptEditRecovery(mutationKey, restored);
         }
         if (!runtimeQueuedEdit && queuedEditRecoveryScope) {
           storeRuntimeQueuedEditRecovery(mutationKey, queuedEditRecoveryScope.accountKey, restored);
@@ -2834,10 +2831,7 @@ function SessionDetailLoaded({
           ...recoveryWithDisplacedDraft(queuedEditRecovery, displacedDraft),
         };
         void saveComposerDraft(sessionId, displacedDraft.text, displacedDraft.images, instanceScope);
-        if (queuedEditRecoveryScope) {
-          saveDurableQueuedEditRecovery(queuedEditRecoveryScope, queuedEditRecovery);
-          storeRuntimeQueuedEditRecovery(mutationKey, queuedEditRecoveryScope.accountKey, queuedEditRecovery);
-        }
+        storeQueuedPromptEditRecovery(mutationKey, queuedEditRecovery);
       }
       if (queuedEditRecovery.edit.displacedDraftStoredSeparately) {
         let cancelled = false;
@@ -2970,13 +2964,10 @@ function SessionDetailLoaded({
             !composerDraftMatches(draftState.current, queuedEditRef.current.text, queuedEditRef.current.images)) {
           // Changes nobody saved would go with this view, so they come back as a recovered edit
           // (#5423). While the edit is open it is not stored, where other tabs would restore it too.
-          const unsaved = { edit: queuedEditRef.current, draft: draftState.current, error: UNSAVED_EDIT };
           // One is stored per session. Another tab's stays, and this tab remembers its own.
-          if (loadDurableQueuedEditRecovery(queuedEditRecoveryScope)) {
-            storeRuntimeQueuedEditRecovery(mutationKey, queuedEditRecoveryScope.accountKey, unsaved);
-          } else {
-            storeQueuedPromptEditRecovery(mutationKey, unsaved);
-          }
+          storeQueuedPromptEditRecovery(mutationKey, {
+            edit: queuedEditRef.current, draft: draftState.current, error: UNSAVED_EDIT,
+          }, true);
         }
       }
       return;

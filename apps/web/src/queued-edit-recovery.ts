@@ -84,7 +84,12 @@ interface StoredQueuedEditRecoveryTombstone {
   expiresAt: number;
 }
 
-const runtimeRecoveries = new Map<string, { accountKey: string; recovery: QueuedPromptEditRecovery }>();
+/** `separate`: storage holds another tab's recovery for the Session, not this one (#5423). */
+const runtimeRecoveries = new Map<string, {
+  accountKey: string;
+  recovery: QueuedPromptEditRecovery;
+  separate: boolean;
+}>();
 
 export function queuedEditRecoveryAccountKey(organizationId: string, userId: string): string {
   if (!organizationId || !userId) throw new TypeError("queued edit recovery identity must not be empty");
@@ -119,13 +124,19 @@ export function loadRuntimeQueuedEditRecovery(
     : undefined;
 }
 
+function runtimeRecoveryIsSeparate(key: string, accountKey: string): boolean {
+  const stored = runtimeRecoveries.get(key);
+  return stored?.accountKey === accountKey && stored.separate;
+}
+
 export function storeRuntimeQueuedEditRecovery(
   key: string,
   accountKey: string,
   recovery: QueuedPromptEditRecovery,
+  separate = runtimeRecoveryIsSeparate(key, accountKey),
 ): void {
   runtimeRecoveries.delete(key);
-  runtimeRecoveries.set(key, { accountKey, recovery: cloneQueuedPromptEditRecovery(recovery) });
+  runtimeRecoveries.set(key, { accountKey, recovery: cloneQueuedPromptEditRecovery(recovery), separate });
   while (runtimeRecoveries.size > QUEUED_EDIT_RECOVERY_MAX_ENTRIES) {
     const oldest = runtimeRecoveries.keys().next().value as string | undefined;
     if (oldest === undefined) break;
@@ -677,6 +688,67 @@ export function saveDurableQueuedEditRecovery(
   storage?: KeyValueStorage,
   now = Date.now(),
 ): boolean {
+  return writeDurableQueuedEditRecovery(scope, recovery, true, storage, now);
+}
+
+/** Save only while nothing else is stored for the Session. A recovery that another tab stores
+ * meanwhile stays, and this one is withdrawn. */
+export function addDurableQueuedEditRecovery(
+  scope: QueuedEditRecoveryScope,
+  recovery: QueuedPromptEditRecovery,
+  storage?: KeyValueStorage,
+  now = Date.now(),
+): boolean {
+  return loadDurableQueuedEditRecovery(scope, storage, now) === undefined &&
+    writeDurableQueuedEditRecovery(scope, recovery, false, storage, now);
+}
+
+/** Remember a recovery in this page and in storage. With `keepStored`, or once that has left this
+ * one separate, it is stored only while no other is. */
+export function storeQueuedEditRecovery(
+  key: string,
+  scope: QueuedEditRecoveryScope,
+  recovery: QueuedPromptEditRecovery,
+  keepStored = false,
+  storage?: KeyValueStorage,
+): boolean {
+  const add = keepStored || runtimeRecoveryIsSeparate(key, scope.accountKey);
+  const durable = (add ? addDurableQueuedEditRecovery : saveDurableQueuedEditRecovery)(scope, recovery, storage);
+  storeRuntimeQueuedEditRecovery(key, scope.accountKey, recovery, add && !durable);
+  return durable;
+}
+
+/** Replace whatever is stored for the Session, as an edit being saved must be. */
+export function replaceStoredQueuedEditRecovery(
+  key: string,
+  scope: QueuedEditRecoveryScope,
+  recovery: QueuedPromptEditRecovery,
+  storage?: KeyValueStorage,
+): boolean {
+  const durable = saveDurableQueuedEditRecovery(scope, recovery, storage);
+  const remembered = runtimeRecoveries.get(key);
+  if (durable && remembered) remembered.separate = false;
+  return durable;
+}
+
+/** Forget a recovery that ended. One kept separate leaves the stored one, which is another tab's. */
+export function clearQueuedEditRecovery(
+  key: string,
+  scope: QueuedEditRecoveryScope,
+  storage?: KeyValueStorage,
+): void {
+  const separate = runtimeRecoveryIsSeparate(key, scope.accountKey);
+  clearRuntimeQueuedEditRecovery(key);
+  if (!separate) clearDurableQueuedEditRecovery(scope, storage);
+}
+
+function writeDurableQueuedEditRecovery(
+  scope: QueuedEditRecoveryScope,
+  recovery: QueuedPromptEditRecovery,
+  replace: boolean,
+  storage: KeyValueStorage | undefined,
+  now: number,
+): boolean {
   const startedAt = nextSaveStartedAt(scope, storage, now);
   let nextEntry: StoredQueuedEditRecoveryRecord = {
     version: 2, kind: "recovery", instanceScope: scope.instanceScope,
@@ -707,7 +779,13 @@ export function saveDurableQueuedEditRecovery(
   }
   if (currentStorageBytes(logicalKey, serialized, scope.instanceScope) > QUEUED_EDIT_RECOVERY_MAX_BYTES) return false;
   if (!writeStoredValue(logicalKey, serialized, scope.instanceScope, storage)) return false;
-  if (!removeSupersededSessionRecords(nextEntry, storage)) {
+  // Every save has its own key, so one that landed since the check is still there to give way to.
+  const settled = replace
+    ? removeSupersededSessionRecords(nextEntry, storage)
+    : !activeRecords(scope.instanceScope, storage, now).some(({ value }) =>
+      value.accountKey === scope.accountKey && value.sessionId === scope.sessionId &&
+        value.operationId !== nextEntry.operationId);
+  if (!settled) {
     removeStored({ physicalKey: instanceStorageKey(logicalKey, scope.instanceScope) }, storage);
     return false;
   }

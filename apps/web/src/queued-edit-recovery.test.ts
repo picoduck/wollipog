@@ -9,6 +9,7 @@ import {
   clearAllDurableQueuedEditRecoveries,
   clearDurableQueuedEditRecoveriesForAccount,
   clearDurableQueuedEditRecovery,
+  clearQueuedEditRecovery,
   clearRuntimeQueuedEditRecovery,
   loadDurableQueuedEditRecovery,
   loadRuntimeQueuedEditRecovery,
@@ -16,7 +17,9 @@ import {
   queuedEditRecoveryAccountKey,
   reconcileQueuedEditRecovery,
   refreshDurableQueuedEditRecovery,
+  replaceStoredQueuedEditRecovery,
   saveDurableQueuedEditRecovery,
+  storeQueuedEditRecovery,
   storeRuntimeQueuedEditRecovery,
   type QueuedEditRecoveryScope,
   type QueuedPromptEditRecovery,
@@ -290,6 +293,49 @@ test("pruning an old operation cannot erase a newer save for the same Session", 
   assert.equal(saveDurableQueuedEditRecovery(scope("forces-prune"), recovery, storage, 3_000), true);
   assert.equal(loadDurableQueuedEditRecovery(scope("prune-0"), storage, 6_000)?.draft.text,
     "Newer same-Session save");
+});
+
+test("a recovery that gives way never replaces or clears one another tab stored, even mid-write (#5423)", () => {
+  for (const when of ["before the check", "between the check and the write"]) {
+    const storage = new MemoryStorage();
+    const scope = { instanceScope: "local", accountKey: accountA, sessionId: "session-1" };
+    const key = "local\u0000session-1";
+    const other = { ...recovery, edit: { ...recovery.edit, promptId: "queue-2" } };
+    const typed = (text: string) => ({ ...recovery, draft: { text, images: [] } });
+    const stored = () => loadDurableQueuedEditRecovery(scope, storage);
+    const publish = () => assert.equal(saveDurableQueuedEditRecovery(scope, other, storage), true);
+    try {
+      if (when === "before the check") publish();
+      else storage.beforeSet = () => { storage.beforeSet = undefined; publish(); };
+      assert.equal(storeQueuedEditRecovery(key, scope, typed("left"), true, storage), false, when);
+      assert.deepEqual(stored(), other, when);
+      assert.equal(storage.length, 1, "nothing of the withdrawn write stays");
+
+      assert.equal(storeQueuedEditRecovery(key, scope, typed("left and more"), false, storage), false);
+      assert.deepEqual(stored(), other, "typing on leaves it alone");
+      assert.equal(loadRuntimeQueuedEditRecovery(key, accountA)?.draft.text, "left and more");
+      clearQueuedEditRecovery(key, scope, storage);
+      assert.deepEqual(stored(), other, "so does dismissing");
+      assert.equal(loadRuntimeQueuedEditRecovery(key, accountA), undefined);
+
+      // Once the other one ends, this one can be stored and is then cleared with its own record.
+      storeQueuedEditRecovery(key, scope, typed("again"), true, storage);
+      clearDurableQueuedEditRecovery(scope, storage);
+      assert.equal(storeQueuedEditRecovery(key, scope, typed("again and more"), false, storage), true);
+      assert.equal(stored()?.draft.text, "again and more");
+      clearQueuedEditRecovery(key, scope, storage);
+      assert.equal(stored(), undefined);
+
+      // Saving it takes the stored place, so its end clears that too.
+      publish();
+      storeQueuedEditRecovery(key, scope, typed("saving"), true, storage);
+      assert.equal(replaceStoredQueuedEditRecovery(key, scope, typed("saving"), storage), true);
+      clearQueuedEditRecovery(key, scope, storage);
+      assert.equal(stored(), undefined);
+    } finally {
+      clearRuntimeQueuedEditRecovery(key);
+    }
+  }
 });
 
 test("page-lifetime recovery also requires the exact authenticated account", () => {

@@ -229,10 +229,10 @@ for (const theme of ["light", "dark"] as const) {
 
 const fixtureUrl = "/command-inbox-projects-e2e.html?scenario=conversation-steering";
 
-async function openSteeringSession(page: Page) {
-  await page.goto(fixtureUrl);
+async function openSteeringSession(page: Page, url = fixtureUrl) {
+  await page.goto(url);
   await page.evaluate(() => localStorage.clear());
-  await page.goto(fixtureUrl);
+  await page.goto(url);
   await page.getByRole("button", { name: /Alpha Session/ }).click();
   const expand = page.getByRole("button", { name: "Open Session", exact: true });
   await waitForSessionPreview(page);
@@ -1010,16 +1010,29 @@ for (const { name, width, height } of [
   { name: "desktop", width: 1440, height: 900 },
   { name: "phone", width: 390, height: 844 },
 ]) test(`an unsaved queued edit is there again after another session was opened, on a ${name} (#5423)`, async ({ page }) => {
+  await page.setViewportSize({ width, height });
+  // A phone's Back is in the app bar, which the page has only when asked.
+  if (name === "phone") await openSteeringSession(page, `${fixtureUrl}&sessionShell=1`);
   await seedEditableQueue(page);
   const composer = page.locator(".composer-input");
   await composer.fill("Unsent local draft");
-  await page.getByTestId("queued-prompt-queue-edit").getByRole("button", { name: "Edit Queued Message" }).click();
+  const row = page.getByTestId("queued-prompt-queue-edit");
+  if (name === "phone") {
+    await row.getByRole("button", { name: "Queued Message Actions" }).click();
+    await page.getByRole("menu", { name: "Queued Message Actions" }).getByRole("menuitem", { name: "Edit Message" }).click();
+  } else await row.getByRole("button", { name: "Edit Queued Message" }).click();
   await expect(composer).toHaveValue("Run the integration suite after the migration lands");
   await composer.fill("Run the integration suite twice, then post the timings");
 
-  // Through the Inbox preview to another session, and back.
-  await reopenSteeringSession(page);
-  await page.setViewportSize({ width, height });
+  // Back to the Inbox, to another session, and back. A phone lists both without Project tabs.
+  if (name === "phone") {
+    const back = page.getByRole("button", { name: "Back to Sessions" });
+    await back.click();
+    await page.getByRole("button", { name: /No Project Session/ }).click();
+    await expect(composer).toHaveValue("");
+    await back.click();
+    await page.getByRole("button", { name: /Alpha Session/ }).click();
+  } else await reopenSteeringSession(page);
   await page.screenshot({ path: test.info().outputPath(`queued-edit-kept-${name}.png`) });
   await expect(composer).toHaveValue("Run the integration suite twice, then post the timings");
   const strip = page.locator(".composer-box > .composer-mode.is-recovered");
