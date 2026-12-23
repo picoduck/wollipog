@@ -93,12 +93,25 @@ interface StoredEditedMessage {
 
 /** The stored operation this page wrote or restored, by Session. A write replaces only that one, so
  * every tab's changes stay stored beside the others' (#5424). The edited message it was `restored`
- * with and the `latest` one stored tell a change from a copy of what another tab may have ended. */
-const ownOperations = new Map<string, {
+ * with and the `latest` one stored tell a change from a copy of what another tab may have ended.
+ * `saves` are the operations its earlier Saves stored, which end with it. */
+interface OwnOperation {
   operationId: string;
   restored?: StoredEditedMessage;
   latest: StoredEditedMessage;
-}>();
+  saves: readonly string[];
+}
+const ownOperations = new Map<string, OwnOperation>();
+
+function setOwnOperation(key: string, own: OwnOperation): void {
+  ownOperations.delete(key);
+  ownOperations.set(key, own);
+  // Each holds edited messages, which can have images. One that is dropped stays stored.
+  for (const oldest of ownOperations.keys()) {
+    if (ownOperations.size <= QUEUED_EDIT_RECOVERY_MAX_ENTRIES) break;
+    ownOperations.delete(oldest);
+  }
+}
 
 export function queuedEditRecoveryAccountKey(organizationId: string, userId: string): string {
   if (!organizationId || !userId) throw new TypeError("queued edit recovery identity must not be empty");
@@ -647,7 +660,8 @@ export function saveDurableQueuedEditRecovery(
   return writeDurableQueuedEditRecovery(scope, recovery, "all", undefined, storage, now) !== undefined;
 }
 
-/** Store this page's recovery in place of the one it stored or restored before. */
+/** Store a Save, or one that failed, in place of what this page stored or restored before. It is never
+ * a copy: another tab ending an older recovery with the same text must not end it. */
 export function storeOwnQueuedEditRecovery(
   key: string,
   scope: QueuedEditRecoveryScope,
@@ -655,9 +669,10 @@ export function storeOwnQueuedEditRecovery(
   storage?: KeyValueStorage,
   now = Date.now(),
 ): boolean {
-  const same = storedEditedMessage(key, recovery);
-  const copyOf = same && !editedMessageEnded(scope, same, storage, now) ? same.original : undefined;
-  return writeOwnQueuedEditRecovery(key, scope, recovery, copyOf, storage, now);
+  if (!writeOwnQueuedEditRecovery(key, scope, recovery, undefined, storage, now)) return false;
+  const own = ownOperations.get(key)!;
+  setOwnOperation(key, { ...own, saves: [...own.saves, own.operationId] });
+  return true;
 }
 
 /** Store what changed in this page's recovery, but not a message that another tab has ended or replaced. */
@@ -707,10 +722,11 @@ function writeOwnQueuedEditRecovery(
   const own = ownOperations.get(key);
   const operationId = writeDurableQueuedEditRecovery(scope, recovery, own?.operationId, copyOf, storage, now);
   if (!operationId) return false;
-  ownOperations.set(key, {
+  setOwnOperation(key, {
     operationId,
     restored: own?.restored,
     latest: { original: copyOf ?? operationId, draft: cloneQueuedPromptEditRecovery(recovery).draft },
+    saves: own?.saves ?? [],
   });
   return true;
 }
@@ -733,7 +749,7 @@ export function ownStoredQueuedEditRecovery(key: string, stored: StoredQueuedEdi
     original: stored.copyOf ?? stored.operationId,
     draft: cloneQueuedPromptEditRecovery(stored.recovery).draft,
   };
-  ownOperations.set(key, { operationId: stored.operationId, restored, latest: restored });
+  setOwnOperation(key, { operationId: stored.operationId, restored, latest: restored, saves: [] });
 }
 
 /** Forget this page's recovery, which ended. Returns false when another tab's stays stored. */
@@ -746,7 +762,7 @@ export function clearQueuedEditRecovery(
   const own = ownOperations.get(key);
   clearRuntimeQueuedEditRecovery(key);
   ownOperations.delete(key);
-  for (const original of new Set([own?.latest.original, own?.restored?.original])) {
+  for (const original of new Set([own?.latest.original, own?.restored?.original, ...own?.saves ?? []])) {
     if (original !== undefined) clearSessionRecoveries(scope, now, storage, now, original);
   }
   return storedQueuedEditRecovery(scope, storage, now) === undefined;

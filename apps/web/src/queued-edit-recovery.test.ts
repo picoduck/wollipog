@@ -13,6 +13,7 @@ import {
   clearRuntimeQueuedEditRecovery,
   loadDurableQueuedEditRecovery,
   loadRuntimeQueuedEditRecovery,
+  ownQueuedEditRecovery,
   ownStoredQueuedEditRecovery,
   parseQueuedPromptEditRecovery,
   queuedEditRecoveryAccountKey,
@@ -368,6 +369,42 @@ test("a Save stores its text again after another tab dismissed the same text (#5
   assert.equal(storeOwnQueuedEditRecovery("saving", scope(), { ...edited("saving"), error: "Failed" }, storage, 1_003), true);
   assert.equal(loadDurableQueuedEditRecovery(scope(), storage, 1_004)?.error, "Failed");
   assert.equal(clearQueuedEditRecovery("saving", scope(), storage, 1_005), true);
+});
+
+test("dismissing an older recovery leaves a Save of the same text that is still pending (#5424)", () => {
+  const storage = new MemoryStorage();
+  const { error: _error, ...pending } = edited("restored");
+  saveDurableQueuedEditRecovery(scope(), edited("restored"), storage, 1_000);
+  const original = storedQueuedEditRecovery(scope(), storage, 1_001)!;
+  for (const tab of ["older", "saving"]) ownStoredQueuedEditRecovery(tab, original);
+  // The second Save is a retry after the first one failed.
+  for (const attempt of ["first", "second"]) {
+    assert.equal(storeOwnQueuedEditRecovery("saving", scope(), pending, storage, 1_010), true);
+    const saving = storedQueuedEditRecovery(scope(), storage, 1_011);
+    const seen = `saw the ${attempt} Save`;
+    ownStoredQueuedEditRecovery(seen, saving!);
+    assert.equal(clearQueuedEditRecovery(attempt === "first" ? "older" : "saw the first Save", scope(), storage, 1_012), false);
+    assert.deepEqual(storedQueuedEditRecovery(scope(), storage, 1_013), saving, attempt);
+  }
+  // Once it succeeds, copies of any of its attempts end with it.
+  ownStoredQueuedEditRecovery("copy", storedQueuedEditRecovery(scope(), storage, 1_014)!);
+  const displaced = { ...pending, edit: { ...pending.edit, displacedDraft: { text: "Newer draft", images: [] } } };
+  assert.equal(updateOwnQueuedEditRecovery("copy", scope(), displaced, storage, 1_015), true);
+  assert.equal(storeOwnQueuedEditRecovery("saving", scope(), pending, storage, 1_016), true);
+  assert.equal(clearQueuedEditRecovery("saving", scope(), storage, 1_017), true);
+  assert.deepEqual(storedTexts(storage), []);
+});
+
+test("a page keeps only so many edited messages to compare with, and loses none that are stored (#5424)", () => {
+  const sessions = Array.from({ length: QUEUED_EDIT_RECOVERY_MAX_ENTRIES + 1 }, (_, index) => scope(`bounded-${index}`));
+  // A roomier storage than the browser's own limit, so only the page's memory is bounded here.
+  const storages = sessions.map(() => new MemoryStorage());
+  sessions.forEach((session, index) =>
+    updateOwnQueuedEditRecovery(session.sessionId, session, edited("kept"), storages[index], 1_000 + index));
+  assert.equal(ownQueuedEditRecovery(sessions[0]!.sessionId, sessions[0]!, storages[0], 2_000), undefined);
+  assert.equal(loadDurableQueuedEditRecovery(sessions[0]!, storages[0], 2_000)?.draft.text, "kept");
+  assert.equal(ownQueuedEditRecovery(sessions[1]!.sessionId, sessions[1]!, storages[1], 2_000)?.recovery.draft.text, "kept");
+  sessions.forEach((session, index) => clearQueuedEditRecovery(session.sessionId, session, storages[index], 2_001));
 });
 
 test("a tab changing a recovery from the older format ends it with its own (#5424)", () => {
