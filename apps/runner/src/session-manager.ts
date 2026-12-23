@@ -319,6 +319,7 @@ import {
   createRequestedWorktree,
   restoreWorktreeBranch,
   createRecoveredBranchWorktree,
+  captureLocalBranchIdentityToken,
   captureRollbackSnapshot,
   captureCleanCheckoutRollbackSnapshot,
   captureRollbackSnapshotDetails,
@@ -2140,6 +2141,7 @@ export class SessionManager {
   private readonly worktreePullRequestReconcileTimer: ReturnType<typeof setInterval>;
   private historyMaintenanceKickoff: ReturnType<typeof setTimeout> | null = null;
   private pendingBranchRestoreTimer: ReturnType<typeof setTimeout> | null = null;
+  private poolWarmSettledSeq = 0;
   private historyMaintenanceRunning = false;
   private providerStateReconciling = false;
   private worktreePullRequestReconciling = false;
@@ -5966,6 +5968,18 @@ export class SessionManager {
     if ((record.preserveBranch && !record.ownerConfirmation) || this.isAuxiliaryRollback(record)) {
       try {
         if (!record.rollbackWorktreeCleared) {
+          if (record.rollbackBranchBase && record.branch && !record.preserveBranch && !record.rollbackBranchIdentityToken) {
+            const token = await captureLocalBranchIdentityToken(
+              record.repoPath,
+              record.branch,
+              record.rollbackBranchBase,
+              { context: record.context },
+            );
+            if (token) {
+              record.rollbackBranchIdentityToken = token;
+              this.cleanupJournal.add(record);
+            }
+          }
           await beforeRemove();
           if (keptMeanwhile()) return { removed: true };
           // A rollback removes what this runner just checked out, and what setup then left in it,
@@ -5996,15 +6010,43 @@ export class SessionManager {
             }
             return { removed: true };
           }
-          const released = await releaseUnchangedBranchDetailed(
+          if (!record.rollbackBranchReleasePending && !record.rollbackBranchIdentityToken) {
+            const token = await captureLocalBranchIdentityToken(
+              record.repoPath,
+              record.branch,
+              record.rollbackBranchBase,
+              { context: record.context },
+            );
+            if (token) {
+              record.rollbackBranchIdentityToken = token;
+              this.cleanupJournal.add(record);
+            }
+          }
+          const warmSeqBefore = this.poolWarmSettledSeq;
+          const released = await this.releaseRollbackBranch(
             record.repoPath,
             record.branch,
             record.rollbackBranchBase,
-            { context: record.context, refDeletionLocks: this.refDeletionLocks },
+            {
+              context: record.context,
+              refDeletionLocks: this.refDeletionLocks,
+              expectedIdentityToken: record.rollbackBranchIdentityToken,
+              requireIdentityToken: record.rollbackBranchReleasePending === true,
+              onBeforeDelete: () => {
+                // Persist repair intent before Git deletes the ref so a crash after `update-ref -d`
+                // and before post-delete restore still repairs any concurrently attached worktree.
+                record.rollbackBranchRestorePending = true;
+                this.cleanupJournal.add(record);
+              },
+            },
           );
           if (released.state === "busy") {
+            delete record.rollbackBranchRestorePending;
             record.rollbackBranchReleasePending = true;
             this.cleanupJournal.add(record);
+            if (this.poolWarmSettledSeq !== warmSeqBefore && !this.shuttingDown) {
+              setImmediate(() => void this.reapWorktree(record).catch(() => {}));
+            }
             return { removed: false, reason: "unavailable" };
           }
           if (released.state === "restore_pending") {
@@ -6014,8 +6056,9 @@ export class SessionManager {
             this.schedulePendingBranchRestoreRetry();
             return { removed: false, reason: "unavailable" };
           }
-          if (record.rollbackBranchReleasePending) {
+          if (record.rollbackBranchReleasePending || record.rollbackBranchRestorePending) {
             delete record.rollbackBranchReleasePending;
+            delete record.rollbackBranchRestorePending;
             this.cleanupJournal.add(record);
           }
           if (released.state === "kept" && this.store.has(record.sessionId)) {
@@ -6103,8 +6146,27 @@ export class SessionManager {
     }
   }
 
+  private releaseRollbackBranch(
+    repoPath: string,
+    branch: string,
+    expectedCommit: string,
+    options: Parameters<typeof releaseUnchangedBranchDetailed>[3],
+  ) {
+    return releaseUnchangedBranchDetailed(repoPath, branch, expectedCommit, options);
+  }
+
   private reclaimRetainedRef(record: RetainedWorktreeRefRecord) {
-    return reclaimRetainedWorktreeRef(record, { context: record.context, refDeletionLocks: this.refDeletionLocks });
+    return reclaimRetainedWorktreeRef(record, {
+      context: record.context,
+      refDeletionLocks: this.refDeletionLocks,
+      onBeforeDelete: (restoreNonce) => {
+        // Persist repair intent and restore nonce before Git deletes the ref so a crash between
+        // compare-and-delete and restore still recovers on startup with bound restore identity.
+        record.restorePending = true;
+        record.restoreNonce = restoreNonce;
+        this.cleanupJournal.updateRetainedRef(record);
+      },
+    });
   }
 
   private logRetainedRefState(record: RetainedWorktreeRefRecord): void {
@@ -6144,27 +6206,41 @@ export class SessionManager {
     // lifecycle state change and therefore still drives operator-attention age.
     record.lastAttemptAt = Date.now();
     this.cleanupJournal.updateRetainedRef(record);
+    const warmSeqBefore = this.poolWarmSettledSeq;
     const result = await this.reclaimRetainedRef(record);
     if (result.state === "pending") {
       const nextRestorePending = result.restorePending === true;
+      const nextRestoreNonce = nextRestorePending ? (result.restoreNonce ?? record.restoreNonce) : undefined;
       const tokenUpdated = Boolean(result.restoredIdentityToken && result.restoredIdentityToken !== record.identityToken);
-      const restoreChanged = Boolean(record.restorePending) !== nextRestorePending;
+      const restoreChanged = Boolean(record.restorePending) !== nextRestorePending ||
+        record.restoreNonce !== nextRestoreNonce;
       if (nextRestorePending) this.schedulePendingBranchRestoreRetry();
-      if (record.pendingReason === result.reason &&
-          !tokenUpdated &&
-          !restoreChanged &&
-          isDeepStrictEqual(record.identityProof, result.identityProof ?? record.identityProof)) return;
-      record.pendingReason = result.reason;
-      if (result.identityProof) record.identityProof = result.identityProof;
-      if (tokenUpdated) record.identityToken = result.restoredIdentityToken;
-      if (nextRestorePending) record.restorePending = true;
-      else delete record.restorePending;
-      record.updatedAt = Date.now();
-      this.cleanupJournal.updateRetainedRef(record);
-      this.logRetainedRefState(record);
+      if (record.pendingReason !== result.reason ||
+          tokenUpdated ||
+          restoreChanged ||
+          !isDeepStrictEqual(record.identityProof, result.identityProof ?? record.identityProof)) {
+        record.pendingReason = result.reason;
+        if (result.identityProof) record.identityProof = result.identityProof;
+        if (tokenUpdated) record.identityToken = result.restoredIdentityToken;
+        if (nextRestorePending) {
+          record.restorePending = true;
+          if (nextRestoreNonce) record.restoreNonce = nextRestoreNonce;
+        } else {
+          delete record.restorePending;
+          delete record.restoreNonce;
+        }
+        record.updatedAt = Date.now();
+        this.cleanupJournal.updateRetainedRef(record);
+        this.logRetainedRefState(record);
+      }
+      if (result.reason === "git_unavailable" && !nextRestorePending &&
+          this.poolWarmSettledSeq !== warmSeqBefore && !this.shuttingDown) {
+        setImmediate(() => void this.reapRetainedRef(record).catch(() => {}));
+      }
       return;
     }
     delete record.restorePending;
+    delete record.restoreNonce;
     if (result.identityProof) record.identityProof = result.identityProof;
     this.cleanupJournal.finishRetainedRef(record, result.state, result.reason);
     this.logRetainedRefState({
@@ -6204,6 +6280,7 @@ export class SessionManager {
   }
 
   private resumeRefCleanupAfterPoolWarm(repoPath: string): void {
+    this.poolWarmSettledSeq++;
     if (this.shuttingDown) return;
     for (const record of this.cleanupJournal.list()) {
       if (record.context.kind !== "native" || !sameWorktreePath(record.context, record.repoPath, repoPath)) continue;
@@ -21832,16 +21909,41 @@ export class SessionManager {
         }
         delete record.rollbackBranchRestorePending;
       } else {
-        const released = await releaseUnchangedBranchDetailed(
+        if (!record.rollbackBranchReleasePending && !record.rollbackBranchIdentityToken) {
+          const token = await captureLocalBranchIdentityToken(
+            record.repoPath,
+            record.branch,
+            record.rollbackBranchBase,
+            this.rollbackGitOptions(record),
+          );
+          if (token) {
+            record.rollbackBranchIdentityToken = token;
+            this.cleanupJournal.add(record);
+          }
+        }
+        const warmSeqBefore = this.poolWarmSettledSeq;
+        const released = await this.releaseRollbackBranch(
           record.repoPath,
           record.branch,
           record.rollbackBranchBase,
-          this.rollbackGitOptions(record),
+          {
+            ...this.rollbackGitOptions(record),
+            expectedIdentityToken: record.rollbackBranchIdentityToken,
+            requireIdentityToken: record.rollbackBranchReleasePending === true,
+            onBeforeDelete: () => {
+              record.rollbackBranchRestorePending = true;
+              this.cleanupJournal.add(record);
+            },
+          },
         );
         if (released.state === "busy") {
+          delete record.rollbackBranchRestorePending;
           record.rollbackBranchReleasePending = true;
           this.cleanupJournal.add(record);
           this.noteRollbackFailure(record);
+          if (this.poolWarmSettledSeq !== warmSeqBefore && !this.shuttingDown) {
+            setImmediate(() => void this.reapWorktree(record).catch(() => {}));
+          }
           return true;
         }
         if (released.state === "restore_pending") {
@@ -21853,6 +21955,7 @@ export class SessionManager {
           return true;
         }
         delete record.rollbackBranchReleasePending;
+        delete record.rollbackBranchRestorePending;
       }
     }
     this.removeWorktreeCleanupRecord(record, true);
