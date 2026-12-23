@@ -480,6 +480,8 @@ function notifyComposerMutation(key: string): void {
 
 /** What a restored queued edit says when its Save never recorded how it ended: it may still be running. */
 const UNRECORDED_EDIT_OUTCOME = "The prior queued message edit outcome was not recorded. Check the current queue before retrying.";
+/** Marks a queued edit kept because its view went away before anyone saved it. No Save is running. */
+const UNSAVED_EDIT = "This queued message edit was not saved.";
 
 function queuedPromptEditMutationRecovery(
   mutation: ComposerMutationEntry | undefined,
@@ -2416,8 +2418,8 @@ function SessionDetailLoaded({
       editDraftKey(stored.edit) === editDraftKey(edit);
   };
   const storeDictation: StoreDictation = async (text, claim) => {
-    // An unsaved queued edit goes with its view. One recovered after a failed Save is stored, but any
-    // tab may be saving, dismissing or showing it, so its words are offered too.
+    // A queued edit that left the screen is stored, but any tab may be saving, dismissing or showing
+    // it, so its words are offered.
     if (queuedEdit) return false;
     // A message being sent is about to be deleted.
     if (composerMutationRegistry.has(mutationKey)) return false;
@@ -2942,7 +2944,7 @@ function SessionDetailLoaded({
 
   // Keep this identity tied to the cleanup effect's persistence/scope dependencies only.
   // Text and images are read from refs so edits do not trigger the cleanup flush.
-  const flushComposerDraft = useCallback(() => {
+  const flushComposerDraft = useCallback((leaving: boolean) => {
     if (!draftDirty.current) return;
     if (queuedEditRef.current) {
       const recovery = queuedEditRecoveryScope
@@ -2964,6 +2966,17 @@ function SessionDetailLoaded({
           };
           updateQueuedPromptEditMutationRecovery(mutationKey, updated);
           persistQueuedPromptEditRecovery(updated);
+        } else if (leaving && queuedEditRecoveryScope &&
+            !composerDraftMatches(draftState.current, queuedEditRef.current.text, queuedEditRef.current.images)) {
+          // Changes nobody saved would go with this view, so they come back as a recovered edit
+          // (#5423). While the edit is open it is not stored, where other tabs would restore it too.
+          const unsaved = { edit: queuedEditRef.current, draft: draftState.current, error: UNSAVED_EDIT };
+          // One is stored per session. Another tab's stays, and this tab remembers its own.
+          if (loadDurableQueuedEditRecovery(queuedEditRecoveryScope)) {
+            storeRuntimeQueuedEditRecovery(mutationKey, queuedEditRecoveryScope.accountKey, unsaved);
+          } else {
+            storeQueuedPromptEditRecovery(mutationKey, unsaved);
+          }
         }
       }
       return;
@@ -2989,7 +3002,7 @@ function SessionDetailLoaded({
     // decided when the timer fires, where the effect used to decide it after the commit.
     const schedule = () => {
       window.clearTimeout(timer);
-      timer = window.setTimeout(flushComposerDraft, 400);
+      timer = window.setTimeout(() => flushComposerDraft(false), 400);
     };
     if (draftDirty.current) schedule();
     let lastText = composerText.text;
@@ -3005,7 +3018,7 @@ function SessionDetailLoaded({
   }, [composerText, flushComposerDraft, images, instanceScope, mutationKey, persistQueuedPromptEditRecovery,
     queuedEditRecoveryScope, sessionId, storeQueuedPromptEditRecovery]);
 
-  useEffect(() => flushComposerDraft, [flushComposerDraft]);
+  useEffect(() => () => flushComposerDraft(true), [flushComposerDraft]);
 
   // A newly opened conversation can already exist in the REST API while the UI socket is
   // connecting or its stream acknowledgement is missing. Read one bounded opening window and

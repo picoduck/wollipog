@@ -1006,6 +1006,37 @@ test("editing a queued message is a 40px strip in the card, a check in the Send 
   await expect(page.getByRole("button", { name: "Send", exact: true }).locator("svg.lucide-arrow-up")).toHaveCount(1);
 });
 
+for (const { name, width, height } of [
+  { name: "desktop", width: 1440, height: 900 },
+  { name: "phone", width: 390, height: 844 },
+]) test(`an unsaved queued edit is there again after another session was opened, on a ${name} (#5423)`, async ({ page }) => {
+  await seedEditableQueue(page);
+  const composer = page.locator(".composer-input");
+  await composer.fill("Unsent local draft");
+  await page.getByTestId("queued-prompt-queue-edit").getByRole("button", { name: "Edit Queued Message" }).click();
+  await expect(composer).toHaveValue("Run the integration suite after the migration lands");
+  await composer.fill("Run the integration suite twice, then post the timings");
+
+  // Through the Inbox preview to another session, and back.
+  await reopenSteeringSession(page);
+  await page.setViewportSize({ width, height });
+  await page.screenshot({ path: test.info().outputPath(`queued-edit-kept-${name}.png`) });
+  await expect(composer).toHaveValue("Run the integration suite twice, then post the timings");
+  const strip = page.locator(".composer-box > .composer-mode.is-recovered");
+  await expect(strip.locator(".composer-mode-title")).toHaveText("Recovered Queued Message");
+  await expect(strip.locator(".composer-mode-reason")).toHaveText("This edit hasn't been saved yet.");
+  await expect(page.getByRole("button", { name: "Save Queued Message", exact: true })).toBeEnabled();
+  await expect(page.locator(".session-notice-slot .notice.t-danger")).toHaveCount(0);
+  await expectFullyInViewport(strip.locator(".composer-mode-actions"), "Recovery actions");
+  await expectPageNoHorizontalOverflow(page);
+
+  await strip.getByRole("button", { name: "Dismiss Recovery" }).click();
+  await expect(composer).toHaveValue("Unsent local draft");
+  await expandTray(page);
+  await expect(page.getByTestId("queued-prompt-queue-edit")).toContainText("Run the integration suite after the migration lands");
+  expect(await page.evaluate(() => window.__WOLLIPOG_PROJECT_INBOX_E2E__.promptRequests().length)).toBe(0);
+});
+
 test("a recovered edit that can't be retried says why in the strip, and Save is described by it (#2194)", async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
   await seedStaleRecoveredEdit(page);

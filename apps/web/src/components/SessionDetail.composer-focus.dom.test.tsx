@@ -7382,6 +7382,180 @@ test("words for a canceled queued edit never reach a new edit of the same messag
   });
 });
 
+/** A queued edit nobody saved, and what the composer shows. Any send or Save is recorded. */
+async function unsavedEditFixture(voice: TestMicrophone) {
+  const sent: string[] = [];
+  const saved: Array<Parameters<ApiClient["editQueuedPrompt"]>[2]> = [];
+  const options = oneQueuedMessage();
+  const fixture = await dictationFixture(voice, "Unsent", {
+    ...options,
+    client: {
+      ...options.client,
+      prompt: async (_sessionId, text) => { sent.push(text); return {} as never; },
+      editQueuedPrompt: async (_sessionId, promptId, request) => {
+        saved.push(request);
+        return { prompt: { promptId, text: request.text, images: request.images, editRevision: "qer_2" } };
+      },
+    },
+  });
+  const scope = {
+    instanceScope: fixture.instanceScope,
+    accountKey: queuedEditRecoveryAccountKey("org-1", "user-1"),
+    sessionId: fixture.sessionId,
+  };
+  return {
+    fixture, scope, sent, saved,
+    composer: () => fixture.container.querySelector<HTMLTextAreaElement>(".composer-input")?.value,
+    strip: () => fixture.container.querySelector(".composer-mode-title")?.textContent,
+    type: async (value: string) => {
+      const input = fixture.container.querySelector<HTMLTextAreaElement>(".composer-input")!;
+      await act(async () => { input.value = value; fireDomEvent.change(input); });
+    },
+    press: async (name: string) => {
+      const button = [...fixture.container.querySelectorAll<HTMLButtonElement>("button")]
+        .find((candidate) => (candidate.getAttribute("aria-label") ?? candidate.textContent) === name);
+      assert.ok(button, name);
+      await act(async () => { button.click(); });
+      await flushAsyncWork(20);
+    },
+    leave: async () => {
+      await fixture.rerenderSessionWithDraftLoader(fixture.alternateSessionId, loadComposerDraft);
+      await flushAsyncWork(20);
+    },
+    comeBack: async () => {
+      await fixture.setMode("expanded");
+      await fixture.remountWithDraftLoader(loadComposerDraft);
+      await flushAsyncWork(20);
+    },
+  };
+}
+
+for (const how of ["typed into", "dictated into"]) for (const route of ["left directly", "left from the Inbox preview"]) test(`an unsaved queued edit ${how} and ${route} is there on return, and is never sent (#5423)`, async () => {
+  await withMicrophone(async (voice) => {
+    const edit = await unsavedEditFixture(voice);
+    const { fixture } = edit;
+    try {
+      await clickQueuedEdit(fixture, "Edit Queued Message");
+      if (how === "typed into") {
+        await edit.type("Queued exact content and more");
+        if (route !== "left directly") await fixture.setMode("preview");
+      } else {
+        await tapMic(fixture);
+        voice.speak("and more");
+        if (route === "left directly") {
+          await tapMic(fixture);
+          await dictationSettled(fixture);
+        } else {
+          // Its words arrive while the edit is hidden.
+          await fixture.setMode("preview");
+          await waitForSettled(() => voice.log.at(-1) === "clean up", "cleanup never ran");
+          await flushAsyncWork(20);
+        }
+      }
+      await edit.leave();
+      assert.equal(edit.strip(), undefined, "the edit stays with its own session");
+      assert.equal((await loadComposerDraft(fixture.sessionId, fixture.instanceScope))?.text, "Unsent");
+
+      await edit.comeBack();
+      assert.equal(edit.composer(), "Queued exact content and more");
+      assert.equal(edit.strip(), "Recovered Queued Message");
+      assert.equal(fixture.container.querySelector(".composer-mode-reason")?.textContent, "This edit hasn't been saved yet.");
+      assertNoDomNode(fixture.container.querySelector(".notice.t-danger[role=\"alert\"]"), "nothing failed");
+      assert.deepEqual([edit.sent, edit.saved], [[], []]);
+
+      await edit.press("Dismiss Recovery");
+      assert.equal(edit.composer(), "Unsent");
+      await edit.leave();
+      await edit.comeBack();
+      assert.equal(edit.composer(), "Unsent", "a dismissed edit does not come back");
+      assert.equal(edit.strip(), undefined);
+      assert.deepEqual([edit.sent, edit.saved], [[], []]);
+    } finally {
+      clearDurableQueuedEditRecovery(edit.scope);
+      await unmountFixture(fixture);
+    }
+  });
+});
+
+test("an unsaved queued edit left behind takes more words on return, survives a reload and saves over the message it read (#5423)", async () => {
+  await withMicrophone(async (voice) => {
+    const edit = await unsavedEditFixture(voice);
+    const { fixture } = edit;
+    try {
+      await clickQueuedEdit(fixture, "Edit Queued Message");
+      await edit.type("Changed");
+      await edit.leave();
+      await fixture.fullReloadWithDraftLoader(loadComposerDraft);
+      await flushAsyncWork(20);
+      assert.equal(edit.composer(), "Changed");
+      await tapMic(fixture);
+      voice.speak("and more");
+      await tapMic(fixture);
+      await dictationSettled(fixture);
+      assert.equal(edit.composer(), "Changed and more");
+      await edit.press("Save Queued Message");
+      assert.deepEqual(edit.saved.map(({ text, expectedRevision }) => [text, expectedRevision]), [["Changed and more", "qer_exact"]]);
+      assert.equal(edit.composer(), "Unsent");
+      assert.equal(loadDurableQueuedEditRecovery(edit.scope), undefined);
+      assert.deepEqual(edit.sent, []);
+    } finally {
+      clearDurableQueuedEditRecovery(edit.scope);
+      await unmountFixture(fixture);
+    }
+  });
+});
+
+for (const end of ["left unchanged", "canceled"]) test(`a queued edit ${end} is not kept when its session is left (#5423)`, async () => {
+  await withMicrophone(async (voice) => {
+    const edit = await unsavedEditFixture(voice);
+    const { fixture } = edit;
+    try {
+      // The message itself was typed into, so there is something to save.
+      await edit.type("Unsent and longer");
+      await clickQueuedEdit(fixture, "Edit Queued Message");
+      if (end === "canceled") {
+        await edit.type("Changed");
+        await clickQueuedEdit(fixture, "Cancel Edit");
+      }
+      await edit.leave();
+      assert.equal(loadDurableQueuedEditRecovery(edit.scope), undefined);
+      await edit.comeBack();
+      assert.equal(edit.composer(), "Unsent and longer");
+      assert.equal(edit.strip(), undefined);
+    } finally {
+      clearDurableQueuedEditRecovery(edit.scope);
+      await unmountFixture(fixture);
+    }
+  });
+});
+
+test("an unsaved queued edit left behind does not replace a recovery another tab stored (#5423)", async () => {
+  await withMicrophone(async (voice) => {
+    const edit = await unsavedEditFixture(voice);
+    const { fixture } = edit;
+    try {
+      await clickQueuedEdit(fixture, "Edit Queued Message");
+      await edit.type("Changed here");
+      assert.equal(saveDurableQueuedEditRecovery(edit.scope, {
+        edit: {
+          promptId: "queue-1", submissionId: "save-1", text: "Queued exact content", images: [], editRevision: "qer_exact",
+          displacedDraft: { text: "", images: [] },
+        },
+        draft: { text: "Changed in another tab", images: [] },
+        error: "Not confirmed",
+      }), true);
+      await edit.leave();
+      assert.equal(loadDurableQueuedEditRecovery(edit.scope)?.draft.text, "Changed in another tab");
+      await edit.comeBack();
+      assert.equal(edit.composer(), "Changed here");
+      assert.equal(edit.strip(), "Recovered Queued Message");
+    } finally {
+      clearDurableQueuedEditRecovery(edit.scope);
+      await unmountFixture(fixture);
+    }
+  });
+});
+
 test("words that arrive while a queued edit opens wait with the message it sets aside", async () => {
   await withMicrophone(async (voice) => {
     const reading = deferred<void>();
