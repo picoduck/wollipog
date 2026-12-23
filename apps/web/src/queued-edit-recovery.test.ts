@@ -395,16 +395,63 @@ test("dismissing an older recovery leaves a Save of the same text that is still 
   assert.deepEqual(storedTexts(storage), []);
 });
 
-test("a page keeps only so many edited messages to compare with, and loses none that are stored (#5424)", () => {
-  const sessions = Array.from({ length: QUEUED_EDIT_RECOVERY_MAX_ENTRIES + 1 }, (_, index) => scope(`bounded-${index}`));
-  // A roomier storage than the browser's own limit, so only the page's memory is bounded here.
-  const storages = sessions.map(() => new MemoryStorage());
-  sessions.forEach((session, index) =>
-    updateOwnQueuedEditRecovery(session.sessionId, session, edited("kept"), storages[index], 1_000 + index));
-  assert.equal(ownQueuedEditRecovery(sessions[0]!.sessionId, sessions[0]!, storages[0], 2_000), undefined);
-  assert.equal(loadDurableQueuedEditRecovery(sessions[0]!, storages[0], 2_000)?.draft.text, "kept");
-  assert.equal(ownQueuedEditRecovery(sessions[1]!.sessionId, sessions[1]!, storages[1], 2_000)?.recovery.draft.text, "kept");
-  sessions.forEach((session, index) => clearQueuedEditRecovery(session.sessionId, session, storages[index], 2_001));
+test("after a reload, what a failed Save replaced ends with it, and so do copies of it (#5424)", () => {
+  const { error: _error, ...pending } = edited("restored");
+  const failed = { ...pending, error: "Failed" };
+  for (const end of ["retried", "dismissed", "changed and retried"]) for (const before of ["original", "changed"]) {
+    const name = `${end}, copy of the ${before} message`;
+    const storage = new MemoryStorage();
+    saveDurableQueuedEditRecovery(scope(), edited("restored"), storage, 1_000);
+    ownStoredQueuedEditRecovery("saving", storedQueuedEditRecovery(scope(), storage, 1_001)!);
+    if (before === "changed") updateOwnQueuedEditRecovery("saving", scope(), edited("changed"), storage, 1_002);
+    const copied = storedQueuedEditRecovery(scope(), storage, 1_003)!;
+    ownStoredQueuedEditRecovery("copy", copied);
+    const displaced = { ...copied.recovery, edit: { ...recovery.edit, displacedDraft: { text: "Newer draft", images: [] } } };
+    assert.equal(updateOwnQueuedEditRecovery("copy", scope(), displaced, storage, 1_004), true, name);
+    assert.equal(storeOwnQueuedEditRecovery("saving", scope(), pending, storage, 1_005), true, name);
+    assert.equal(storeOwnQueuedEditRecovery("saving", scope(), failed, storage, 1_006), true, name);
+
+    const reloaded = `reloaded: ${name}`;
+    ownStoredQueuedEditRecovery(reloaded, storedQueuedEditRecovery(scope(), storage, 1_007)!);
+    if (end === "changed and retried") updateOwnQueuedEditRecovery(reloaded, scope(), edited("more"), storage, 1_008);
+    if (end !== "dismissed") storeOwnQueuedEditRecovery(reloaded, scope(), pending, storage, 1_009);
+    assert.equal(clearQueuedEditRecovery(reloaded, scope(), storage, 1_010), true, name);
+    assert.deepEqual(storedTexts(storage), [], name);
+    assert.equal(updateOwnQueuedEditRecovery("copy", scope(), displaced, storage, 1_011), false, name);
+    for (const tab of ["copy", "saving"]) clearQueuedEditRecovery(tab, scope(), storage, 1_012);
+  }
+});
+
+test("a Save ends its recovery however many others the page opens meanwhile (#5424)", () => {
+  const storage = new MemoryStorage();
+  assert.equal(storeOwnQueuedEditRecovery("pending Save", scope(), edited("saving"), storage, 1_000), true);
+  for (let index = 0; index <= QUEUED_EDIT_RECOVERY_MAX_ENTRIES; index += 1) {
+    const other = scope(`other-${index}`, accountA, "instance-2");
+    assert.equal(updateOwnQueuedEditRecovery(`other ${index}`, other, edited("kept"), storage, 1_001 + index), true);
+  }
+  assert.equal(ownQueuedEditRecovery("pending Save", scope(), storage, 2_000)?.recovery.draft.text, "saving");
+  assert.equal(clearQueuedEditRecovery("pending Save", scope(), storage, 2_001), true);
+  assert.equal(loadDurableQueuedEditRecovery(scope(), storage, 2_002), undefined);
+});
+
+test("a page keeps only so many edited messages to compare with, until it restores one again (#5424)", () => {
+  // Whether the page still knows that this text is an unchanged copy of what the other tab ended.
+  const knowsCopy = (restoredAgain: boolean) => {
+    const storage = new MemoryStorage();
+    const key = `oldest, ${restoredAgain}`;
+    saveDurableQueuedEditRecovery(scope(), edited("restored"), storage, 1_000);
+    const stored = storedQueuedEditRecovery(scope(), storage, 1_001)!;
+    for (const tab of [key, "ending"]) ownStoredQueuedEditRecovery(tab, stored);
+    for (let index = 0; index < QUEUED_EDIT_RECOVERY_MAX_ENTRIES; index += 1) {
+      clearQueuedEditRecovery(`newer ${index}`, scope(), new MemoryStorage());
+      ownStoredQueuedEditRecovery(`newer ${index}`, stored);
+    }
+    if (restoredAgain) ownStoredQueuedEditRecovery(key, stored);
+    clearQueuedEditRecovery("ending", scope(), storage, 1_002);
+    return !updateOwnQueuedEditRecovery(key, scope(), edited("restored"), storage, 1_003);
+  };
+  assert.equal(knowsCopy(false), false);
+  assert.equal(knowsCopy(true), true);
 });
 
 test("a tab changing a recovery from the older format ends it with its own (#5424)", () => {
