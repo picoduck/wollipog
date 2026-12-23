@@ -5967,7 +5967,12 @@ export class SessionManager {
         await releaseRecoveredWorktree(record.repoPath, record.worktreePath, { context: record.context },
           { force: record.trigger === "creation_rollback" });
         if (record.rollbackBranchBase && record.branch && !record.preserveBranch) {
-          const released = await releaseUnchangedBranch(record.repoPath, record.branch, record.rollbackBranchBase, { context: record.context });
+          const released = await releaseUnchangedBranch(
+            record.repoPath,
+            record.branch,
+            record.rollbackBranchBase,
+            { context: record.context, refDeletionLocks: this.refDeletionLocks },
+          );
           if (!released && this.store.has(record.sessionId)) {
             this.emitEvent(record.sessionId, { kind: "error", message: `Branch ${record.branch} was kept because it no longer matches what the ` +
               "failed attempt made, and it may hold commits. A later switch that needs that branch name asks you to recover or delete it." });
@@ -5991,6 +5996,7 @@ export class SessionManager {
           context: record.context,
           dataDir: this.dataDir,
           ownerHash: this.runnerOwnerHash,
+          refDeletionLocks: this.refDeletionLocks,
           ...(record.verifiedMergedHead ? { verifiedMergedHead: record.verifiedMergedHead } : {}),
           ...(record.containingMergedHead ? { containingMergedHead: record.containingMergedHead } : {}),
           ...(record.patchDelivery ? { patchDelivery: record.patchDelivery } : {}),
@@ -6053,7 +6059,7 @@ export class SessionManager {
   }
 
   private reclaimRetainedRef(record: RetainedWorktreeRefRecord) {
-    return reclaimRetainedWorktreeRef(record, { context: record.context });
+    return reclaimRetainedWorktreeRef(record, { context: record.context, refDeletionLocks: this.refDeletionLocks });
   }
 
   private logRetainedRefState(record: RetainedWorktreeRefRecord): void {
@@ -6833,7 +6839,10 @@ export class SessionManager {
           ownedBranches,
         };
         const git = await this.worktreeRefDeletionGit(scope);
-        const result = await this.refDeletionLocks.run((locks) => deleteOwnedWorktreeRefs(scope, requests, git, locks));
+        const result = await this.refDeletionLocks.run(
+          (locks) => deleteOwnedWorktreeRefs(scope, requests, git, locks),
+          scope.commonGitDir,
+        );
         this.emitEvent(sessionId, { kind: "worktree_refs_deleted", worktreePath, outcome: "deleted", ...result });
         return { snapshot: this.snapshot(this.store.readMeta(sessionId) ?? meta), refDeletion: { worktreePath, ...result } };
       } catch (error) {
@@ -21586,7 +21595,12 @@ export class SessionManager {
   }
 
   private rollbackGitOptions(record: WorktreeCleanupRecord) {
-    return { context: record.context, dataDir: this.dataDir, ownerHash: this.runnerOwnerHash };
+    return {
+      context: record.context,
+      dataDir: this.dataDir,
+      ownerHash: this.runnerOwnerHash,
+      refDeletionLocks: this.refDeletionLocks,
+    };
   }
 
   private rollbackTargetState(record: WorktreeCleanupRecord) {

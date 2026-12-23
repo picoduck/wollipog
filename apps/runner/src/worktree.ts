@@ -36,6 +36,7 @@ import type { WorktreeHookSnapshot } from "./worktree-setup.js";
 import { runContextCommand } from "./context-command.js";
 import { patchDeliveryContains, type WorktreePatchDeliveryProof } from "./worktree-patch-delivery.js";
 import { runWorktreeHistoryGit } from "./worktree-history-git.js";
+import { withLockedWorktrees, type RefDeletionLockJournal } from "./worktree-ref-deletion.js";
 import { CONTAINMENT_FETCH_GIT_CONFIG, CONTAINMENT_FETCH_GIT_ENV } from "./worktree-forge-fetch.js";
 export { CONTAINMENT_FETCH_GIT_CONFIG, CONTAINMENT_FETCH_GIT_ENV } from "./worktree-forge-fetch.js";
 import { oversizedTurnDiffSummary } from "./history-event-bound.js";
@@ -103,6 +104,8 @@ export interface WorktreeOptions {
   pool?: WorktreePool;
   /** When false, caller schedules background pool warming only after its own activation commits. */
   poolAutoWarm?: boolean;
+  /** Runner-owned lock journal coordinating HEAD.lock/index.lock across native branch deletions. */
+  refDeletionLocks?: RefDeletionLockJournal;
 }
 
 export interface WorktreeHandle {
@@ -2924,13 +2927,56 @@ async function retainedRefDeliveryProven(
   }
 }
 
+async function isBranchListedInWorktrees(
+  context: AgentContext,
+  repoPath: string,
+  branch: string,
+): Promise<boolean> {
+  return parseWorktreePorcelain(
+    await command(context, repoPath, ["worktree", "list", "--porcelain", "-z"]),
+  ).some((entry) => entry.branch === branch);
+}
+
+/** Restore a deleted branch only when it is still absent, never clobbering a concurrent creation. */
+async function restoreBranchRef(
+  context: AgentContext,
+  repoPath: string,
+  ref: string,
+  expectedOid: string,
+): Promise<boolean> {
+  if (!/^[a-f0-9]{40,64}$/u.test(expectedOid)) return false;
+  const zeroOid = "0".repeat(expectedOid.length);
+  try {
+    await command(context, repoPath, ["update-ref", "--no-deref", ref, expectedOid, zeroOid]);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function resolveNativeCommonGitDir(context: AgentContext, repoPath: string): Promise<string | null> {
+  if (context.kind !== "native") return null;
+  const commonDir = (await command(
+    context,
+    repoPath,
+    ["rev-parse", "--path-format=absolute", "--git-common-dir"],
+  )).trim().replace(/[\\/]+$/u, "");
+  return commonDir || null;
+}
+
 /** Reclaim one retained local branch only after re-proving every safety property. The final
  * update-ref is compare-and-delete against the captured object id after a generation check, so an
- * advance or same-OID recreation is retained. A crash after deletion is idempotent: the next pass
- * observes an already-missing ref. */
+ * advance or same-OID recreation is retained. On native repositories the final occupancy check and
+ * compare-and-delete run under journaled worktree HEAD.lock/index.lock coordination so a concurrent
+ * checkout cannot land between scan and deletion. A crash after deletion is idempotent: the next
+ * pass observes an already-missing ref. */
 export async function reclaimRetainedWorktreeRef(
   record: RetainedWorktreeRefRecord,
-  options: WorktreeOptions & { beforeDelete?: () => Promise<void> } = {},
+  options: WorktreeOptions & {
+    beforeDelete?: () => Promise<void>;
+    /** Test-only seam running inside the native worktree-lock scope, right before `update-ref -d`. */
+    beforeLockedDelete?: () => Promise<void>;
+  } = {},
 ): Promise<RetainedWorktreeRefReclaimResult> {
   const context = options.context ?? record.context;
   if (JSON.stringify(context) !== JSON.stringify(record.context) ||
@@ -2955,10 +3001,9 @@ export async function reclaimRetainedWorktreeRef(
     if (!defaultBranch) return { state: "pending", reason: "default_unknown" };
     if (defaultBranch === branch) return { state: "retained", reason: "default_branch" };
 
-    const checkedOut = parseWorktreePorcelain(
-      await command(context, record.repoPath, ["worktree", "list", "--porcelain", "-z"]),
-    ).some((entry) => entry.branch === branch);
-    if (checkedOut) return { state: "pending", reason: "checked_out" };
+    if (await isBranchListedInWorktrees(context, record.repoPath, branch)) {
+      return { state: "pending", reason: "checked_out" };
+    }
 
     const currentIdentity = await localBranchIdentity(context, record.repoPath, ref);
     if (!currentIdentity) return { state: "completed", reason: "already_missing" };
@@ -2998,52 +3043,105 @@ export async function reclaimRetainedWorktreeRef(
 
     await options.beforeDelete?.();
 
-    // Re-read the mutable global facts immediately before the compare-and-delete. A default-branch
-    // change or a newly shared checkout is never treated as permission inherited from an old scan.
-    const finalDefault = await readRepositoryDefaultBranch(record.repoPath, { ...options, context });
-    if (!finalDefault) return { state: "pending", reason: "default_unknown" };
-    if (finalDefault === branch) return { state: "retained", reason: "default_branch" };
-    const finallyCheckedOut = parseWorktreePorcelain(
-      await command(context, record.repoPath, ["worktree", "list", "--porcelain", "-z"]),
-    ).some((entry) => entry.branch === branch);
-    if (finallyCheckedOut) return { state: "pending", reason: "checked_out" };
-    const finalIdentity = await localBranchIdentity(context, record.repoPath, ref);
-    if (!finalIdentity) return { state: "completed", reason: "already_missing" };
-    if (finalIdentity.oid !== record.expectedOid) {
-      return {
-        state: "retained",
-        reason: "ref_changed_or_recreated",
-        identityProof: { stage: "reclaim", status: "changed", reason: "ref_oid_changed" },
-      };
-    }
-    if (finalIdentity.identityToken !== record.identityToken) {
-      return {
-        state: "retained",
-        reason: "ref_changed_or_recreated",
-        identityProof: finalIdentity.identityToken
-          ? { stage: "reclaim", status: "changed", reason: "identity_rotated" }
-          : { ...finalIdentity.identityProof, stage: "reclaim" },
-      };
-    }
-    try {
-      await command(context, record.repoPath, ["update-ref", "-d", ref, record.expectedOid]);
-      return {
-        state: "completed",
-        reason: "deleted",
-        identityProof: { stage: "reclaim", status: "proved", reason: "proof_recorded" },
-      };
-    } catch {
-      const after = await localBranchOid(context, record.repoPath, ref);
-      if (!after) return { state: "completed", reason: "already_missing" };
-      if (after !== record.expectedOid) {
+    const executeFinalDelete = async (
+      locked?: {
+        keeper: { assertActive(): void };
+        syncLockedAdminDirs(): Promise<boolean>;
+        isBranchInUse(targetBranch: string): Promise<boolean>;
+      },
+    ): Promise<RetainedWorktreeRefReclaimResult> => {
+      locked?.keeper.assertActive();
+      // Re-read the mutable global facts immediately before the compare-and-delete. A default-branch
+      // change or a newly shared checkout is never treated as permission inherited from an old scan.
+      const finalDefault = await readRepositoryDefaultBranch(record.repoPath, { ...options, context });
+      if (!finalDefault) return { state: "pending", reason: "default_unknown" };
+      if (finalDefault === branch) return { state: "retained", reason: "default_branch" };
+      locked?.keeper.assertActive();
+      if ((locked && await locked.isBranchInUse(branch)) ||
+          await isBranchListedInWorktrees(context, record.repoPath, branch)) {
+        return { state: "pending", reason: "checked_out" };
+      }
+      locked?.keeper.assertActive();
+      const finalIdentity = await localBranchIdentity(context, record.repoPath, ref);
+      if (!finalIdentity) return { state: "completed", reason: "already_missing" };
+      if (finalIdentity.oid !== record.expectedOid) {
         return {
           state: "retained",
           reason: "ref_changed_or_recreated",
           identityProof: { stage: "reclaim", status: "changed", reason: "ref_oid_changed" },
         };
       }
-      return { state: "pending", reason: "git_unavailable" };
+      if (finalIdentity.identityToken !== record.identityToken) {
+        return {
+          state: "retained",
+          reason: "ref_changed_or_recreated",
+          identityProof: finalIdentity.identityToken
+            ? { stage: "reclaim", status: "changed", reason: "identity_rotated" }
+            : { ...finalIdentity.identityProof, stage: "reclaim" },
+        };
+      }
+      if (locked) {
+        await options.beforeLockedDelete?.();
+        if (await locked.syncLockedAdminDirs()) {
+          if (await locked.isBranchInUse(branch) || await isBranchListedInWorktrees(context, record.repoPath, branch)) {
+            return { state: "pending", reason: "checked_out" };
+          }
+        }
+        locked.keeper.assertActive();
+      }
+      try {
+        await command(context, record.repoPath, ["update-ref", "--no-deref", "-d", ref, record.expectedOid]);
+      } catch {
+        const after = await localBranchOid(context, record.repoPath, ref);
+        if (!after) return { state: "completed", reason: "already_missing" };
+        if (after !== record.expectedOid) {
+          return {
+            state: "retained",
+            reason: "ref_changed_or_recreated",
+            identityProof: { stage: "reclaim", status: "changed", reason: "ref_oid_changed" },
+          };
+        }
+        return { state: "pending", reason: "git_unavailable" };
+      }
+      if (locked) {
+        // Always runs after compare-and-delete succeeds, even if shutdown cancelled the operation:
+        // a lock-bypassing HEAD write or concurrent worktree creation gets the branch restored.
+        let usedAfterDelete: boolean | "unavailable";
+        try {
+          usedAfterDelete = await locked.isBranchInUse(branch) ||
+            await isBranchListedInWorktrees(context, record.repoPath, branch);
+        } catch {
+          usedAfterDelete = "unavailable";
+        }
+        if (usedAfterDelete !== false) {
+          const restored = await restoreBranchRef(context, record.repoPath, ref, record.expectedOid);
+          if (restored) {
+            return { state: "pending", reason: usedAfterDelete === true ? "checked_out" : "git_unavailable" };
+          }
+          const after = await localBranchOid(context, record.repoPath, ref).catch(() => undefined);
+          if (after && after !== record.expectedOid) {
+            return {
+              state: "retained",
+              reason: "ref_changed_or_recreated",
+              identityProof: { stage: "reclaim", status: "changed", reason: "ref_oid_changed" },
+            };
+          }
+          return { state: "pending", reason: "git_unavailable" };
+        }
+      }
+      return {
+        state: "completed",
+        reason: "deleted",
+        identityProof: { stage: "reclaim", status: "proved", reason: "proof_recorded" },
+      };
+    };
+
+    if (context.kind === "native") {
+      const commonGitDir = await resolveNativeCommonGitDir(context, record.repoPath);
+      if (!commonGitDir) return { state: "pending", reason: "git_unavailable" };
+      return await withLockedWorktrees(commonGitDir, executeFinalDelete, options.refDeletionLocks);
     }
+    return await executeFinalDelete();
   } catch {
     return { state: "pending", reason: "git_unavailable" };
   }
@@ -3374,7 +3472,7 @@ export async function discardWorktreeIfSafe(
         armedAt: Date.now(),
         createdAt: Date.now(),
         updatedAt: Date.now(),
-      }, { context });
+      }, { context, refDeletionLocks: options.refDeletionLocks });
     }
     await pruneOwnRegistration(context, repoPath, handle.path);
     return { removed: true };
@@ -4124,25 +4222,76 @@ export async function worktreeRollbackWork(
 
 /** Give back a branch an attempt made, only while it is still exactly where the attempt made it, no
  * worktree has it, and its reflog holds nothing beyond its creation, since deleting a branch deletes
- * that too. The delete itself compares the tip, so a commit landing first keeps the branch. Returns
- * whether the branch is gone. */
+ * that too. On native repositories, journaled worktree HEAD.lock/index.lock coordination guards the
+ * occupancy scan through compare-and-delete and restores the ref if a lock-bypassing checkout lands
+ * concurrently. Returns whether the branch is gone. */
 export async function releaseUnchangedBranch(
   repoPath: string,
   branch: string,
   expectedCommit: string,
-  options: WorktreeOptions = {},
+  options: WorktreeOptions & {
+    /** Test-only seam running inside the native worktree-lock scope, right before `update-ref -d`. */
+    beforeLockedDelete?: () => Promise<void>;
+  } = {},
 ): Promise<boolean> {
   const context = options.context ?? nativeContext;
+  if (!/^[a-f0-9]{40,64}$/u.test(expectedCommit)) return false;
   try {
-    // No prune: that would also drop other worktrees whose directories are only away for now. A stale
-    // registration that still names this branch just keeps the branch.
-    const listed = parseWorktreePorcelain(await command(context, repoPath, ["worktree", "list", "--porcelain", "-z"]));
-    if (listed.some((entry) => entry.branch === branch)) return false;
-    const { stdout: history } = await runWorktreeHistoryGit(context,
-      ["reflog", "show", "--format=%H", `refs/heads/${branch}`], { cwd: repoPath });
-    if (history.split("\n").filter(Boolean).length > 1) return false;
-    await command(context, repoPath, ["update-ref", "-d", `refs/heads/${branch}`, expectedCommit]);
-    return true;
+    const validatedBranch = await validateBranch(context, repoPath, branch);
+    const ref = `refs/heads/${validatedBranch}`;
+    const executeRelease = async (
+      locked?: {
+        keeper: { assertActive(): void };
+        syncLockedAdminDirs(): Promise<boolean>;
+        isBranchInUse(targetBranch: string): Promise<boolean>;
+      },
+    ): Promise<boolean> => {
+      locked?.keeper.assertActive();
+      // No prune: that would also drop other worktrees whose directories are only away for now. A
+      // stale registration that still names this branch just keeps the branch.
+      if ((locked && await locked.isBranchInUse(validatedBranch)) ||
+          await isBranchListedInWorktrees(context, repoPath, validatedBranch)) {
+        return false;
+      }
+      locked?.keeper.assertActive();
+      const { stdout: history } = await runWorktreeHistoryGit(context,
+        ["reflog", "show", "--format=%H", ref], { cwd: repoPath });
+      if (history.split("\n").filter(Boolean).length > 1) return false;
+      if (locked) {
+        await options.beforeLockedDelete?.();
+        if (await locked.syncLockedAdminDirs()) {
+          if (await locked.isBranchInUse(validatedBranch) ||
+              await isBranchListedInWorktrees(context, repoPath, validatedBranch)) {
+            return false;
+          }
+        }
+        locked.keeper.assertActive();
+      }
+      await command(context, repoPath, ["update-ref", "--no-deref", "-d", ref, expectedCommit]);
+      if (locked) {
+        // Always runs after compare-and-delete succeeds, even if shutdown cancelled the operation:
+        // a lock-bypassing HEAD write or concurrent worktree creation gets the branch restored.
+        let usedAfterDelete: boolean;
+        try {
+          usedAfterDelete = await locked.isBranchInUse(validatedBranch) ||
+            await isBranchListedInWorktrees(context, repoPath, validatedBranch);
+        } catch {
+          usedAfterDelete = true;
+        }
+        if (usedAfterDelete) {
+          await restoreBranchRef(context, repoPath, ref, expectedCommit);
+          return false;
+        }
+      }
+      return true;
+    };
+
+    if (context.kind === "native") {
+      const commonGitDir = await resolveNativeCommonGitDir(context, repoPath);
+      if (!commonGitDir) return false;
+      return await withLockedWorktrees(commonGitDir, executeRelease, options.refDeletionLocks);
+    }
+    return await executeRelease();
   } catch {
     return false;
   }
