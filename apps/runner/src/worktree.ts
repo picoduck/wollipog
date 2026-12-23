@@ -3004,6 +3004,13 @@ export async function captureLocalBranchIdentityToken(
 }
 
 /** Restore a deleted branch only when it is still absent, never clobbering a concurrent creation. */
+const SAFE_REF_TX_CONFIG = [
+  "-c", "core.hooksPath=/dev/null",
+  "-c", "core.fsmonitor=false",
+  "-c", "gc.auto=0",
+  "-c", "maintenance.auto=false",
+] as const;
+
 async function restoreBranchRef(
   context: AgentContext,
   repoPath: string,
@@ -3016,6 +3023,7 @@ async function restoreBranchRef(
   const timeoutMs = options.lockTimeoutMs ?? 500;
   try {
     await command(context, repoPath, [
+      ...SAFE_REF_TX_CONFIG,
       "-c", `core.filesRefLockTimeout=${timeoutMs}`,
       "-c", `core.packedRefsTimeout=${timeoutMs}`,
       "update-ref",
@@ -3129,14 +3137,16 @@ async function resolveNativeCommonGitDir(context: AgentContext, repoPath: string
 
 /**
  * Two-phase Git `update-ref --no-deref --stdin` deletion for native repositories:
- * 1. Sends `start` + `delete <ref> <expectedOid>` + `prepare` and waits for `prepare: ok`.
- *    At that point Git already holds `<ref>.lock` (and `packed-refs.lock` if packed), blocking any
- *    external Git writer from replacing `<ref>`. If the runner dies before `commit\n` is written,
- *    EOF causes Git to abort automatically without deleting `<ref>`.
- * 2. Invokes `onPrepared()` while `<ref>.lock` is held so generation verification and durable
- *    repair-intent persistence happen under the ref lock. Returning `"abort"` or throwing aborts
- *    the transaction cleanly without deleting `<ref>`.
- * 3. Sends `commit\n` and waits for exit.
+ * 1. Runs Git with `SAFE_REF_TX_CONFIG` (no repository hooks, fsmonitor, or auto-gc) and bounded
+ *    ref-lock timeouts, sends `start` + `delete <ref> <expectedOid>` + `prepare`, and waits for
+ *    `prepare: ok`. At that point Git holds `<ref>.lock` (and `packed-refs.lock` if packed),
+ *    blocking external writers from replacing `<ref>`. If the runner dies before `commit\n` is
+ *    written, stdin EOF causes Git to abort automatically without deleting `<ref>`.
+ * 2. Invokes `onPrepared(tx)` while `<ref>.lock` is held so generation verification and durable
+ *    repair-intent persistence happen under the ref lock. Returning `"abort"`, throwing, or
+ *    timing out aborts the transaction cleanly and waits for Git to release its locks.
+ * 3. Clears the pre-commit timer, writes `commit\n`, and waits for Git to exit so the surrounding
+ *    worktree checkout guard and durable repair intent stay active until the queued commit settles.
  */
 async function deleteBranchRefTransaction(
   context: AgentContext,
@@ -3146,10 +3156,24 @@ async function deleteBranchRefTransaction(
   options: {
     timeoutMs?: number;
     onPrepared?: (tx: { isAborted(): boolean }) => Promise<"commit" | "abort">;
+    onTransactionPid?: (pid: number) => void;
   } = {},
 ): Promise<"committed" | "aborted"> {
-  const spec = contextCommandSpec(context, "git", ["update-ref", "--no-deref", "--stdin"], { cwd: repoPath });
   const timeoutMs = options.timeoutMs ?? 30_000;
+  const lockTimeoutMs = Math.min(timeoutMs, 1_000);
+  const spec = contextCommandSpec(
+    context,
+    "git",
+    [
+      ...SAFE_REF_TX_CONFIG,
+      "-c", `core.filesRefLockTimeout=${lockTimeoutMs}`,
+      "-c", `core.packedRefsTimeout=${lockTimeoutMs}`,
+      "update-ref",
+      "--no-deref",
+      "--stdin",
+    ],
+    { cwd: repoPath },
+  );
   const child = spawn(spec.file, spec.args, {
     cwd: spec.cwd,
     env: spec.env,
@@ -3157,6 +3181,7 @@ async function deleteBranchRefTransaction(
     windowsHide: true,
     ...(spec.windowsVerbatimArguments ? { windowsVerbatimArguments: true, argv0: spec.argv0 } : {}),
   });
+  if (child.pid !== undefined) options.onTransactionPid?.(child.pid);
   child.stdin.on("error", () => undefined);
   let stdout = "";
   let stderr = "";
@@ -3166,7 +3191,6 @@ async function deleteBranchRefTransaction(
   let timer: ReturnType<typeof setTimeout> | undefined;
   let onPreparedLine: (() => void) | undefined;
   let onPreparedTimedOut: (() => void) | undefined;
-  let onCommitTimedOut: (() => void) | undefined;
   let onExitResolve!: (result: { code: number | null; signal: NodeJS.Signals | null; error?: Error }) => void;
   const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null; error?: Error }>((resolveExit) => {
     onExitResolve = resolveExit;
@@ -3196,7 +3220,7 @@ async function deleteBranchRefTransaction(
     // Never forcibly kill a live Git ref transaction (especially on Windows, where SIGTERM maps
     // to TerminateProcess and skips Git's lock cleanup). For uncommitted phases, `abort\n` + EOF
     // is already queued on stdin so Git cannot commit and removes `<ref>.lock` / `packed-refs.lock`
-    // itself once any hook returns; unref keeps runner shutdown unblocked.
+    // itself once it finishes; unref keeps runner shutdown unblocked.
     child.unref();
     (child.stdin as { unref?: () => void }).unref?.();
     (child.stdout as { unref?: () => void }).unref?.();
@@ -3243,9 +3267,6 @@ async function deleteBranchRefTransaction(
   timer = setTimeout(() => {
     timedOut = true;
     if (phase === "prepare") {
-      // Queue `abort\n` + EOF while Git is still preparing (for example inside a slow
-      // `reference-transaction prepared` hook). Once the hook returns, Git reads `abort\n`/EOF
-      // and releases loose `<ref>.lock` and `packed-refs.lock` cleanly on all platforms.
       sendAbort();
       onPreparedLine?.();
       return;
@@ -3253,10 +3274,6 @@ async function deleteBranchRefTransaction(
     if (phase === "onPrepared") {
       sendAbort();
       onPreparedTimedOut?.();
-      return;
-    }
-    if (phase === "commit") {
-      onCommitTimedOut?.();
     }
   }, timeoutMs);
   timer.unref?.();
@@ -3276,7 +3293,7 @@ async function deleteBranchRefTransaction(
       };
     });
     if (timedOut) {
-      await abortAndWait(250);
+      await abortAndWait();
       throw new Error("git update-ref prepare timed out");
     }
     if (settled || !/^prepare: ok\r?$/mu.test(stdout)) {
@@ -3322,26 +3339,18 @@ async function deleteBranchRefTransaction(
       throw new Error("git update-ref prepare timed out");
     }
 
+    // Once `commit\n` is queued, keep the surrounding worktree checkout guard and durable repair
+    // intent active until Git actually exits so a delayed commit can never delete the ref after
+    // the runner released its locks (CR-7.1). Hooks and auto-gc are disabled by SAFE_REF_TX_CONFIG.
+    if (timer) {
+      clearTimeout(timer);
+      timer = undefined;
+    }
     phase = "commit";
     child.stdin.write("commit\n");
     child.stdin.end();
-    let result: { code: number | null; signal: NodeJS.Signals | null; error?: Error };
-    try {
-      result = await Promise.race([
-        exited,
-        new Promise<never>((_, reject) => {
-          if (timedOut) {
-            reject(new Error("git update-ref commit timed out"));
-            return;
-          }
-          onCommitTimedOut = () => reject(new Error("git update-ref commit timed out"));
-        }),
-      ]);
-    } finally {
-      onCommitTimedOut = undefined;
-    }
+    const result = await exited;
     if (result.error) throw result.error;
-    if (timedOut) throw new Error("git update-ref commit timed out");
     if (result.code !== 0) {
       throw new Error(stderr.trim() || `git update-ref commit failed (${result.code ?? result.signal})`);
     }
@@ -3445,8 +3454,10 @@ export async function reclaimRetainedWorktreeRef(
     afterRestore?: () => Promise<void>;
     /** Override Git's ref-lock wait timeout during compare-and-create restore (for deterministic tests). */
     restoreLockTimeoutMs?: number;
-    /** Override timeout for `update-ref -d` (for deterministic tests of post-commit hook timeouts). */
+    /** Override timeout for `update-ref -d` (for deterministic tests of prepare/onPrepared timeouts). */
     deleteTimeoutMs?: number;
+    /** Test-only seam observing the native `git update-ref --stdin` transaction child PID. */
+    onTransactionPid?: (pid: number) => void;
   } = {},
 ): Promise<RetainedWorktreeRefReclaimResult> {
   let deleteIntentPersisted: { restoreNonce: string } | undefined;
@@ -3700,6 +3711,7 @@ export async function reclaimRetainedWorktreeRef(
             record.expectedOid,
             {
               timeoutMs: options.deleteTimeoutMs,
+              onTransactionPid: options.onTransactionPid,
               onPrepared: async (tx) => {
                 // Verify generation WHILE Git holds `<ref>.lock` so no concurrent Git writer can
                 // delete and recreate `<ref>` at the same OID between check and commit.
@@ -4940,8 +4952,10 @@ export async function releaseUnchangedBranchDetailed(
     beforeRestore?: () => Promise<void>;
     /** Override Git's ref-lock wait timeout during compare-and-create restore (for deterministic tests). */
     restoreLockTimeoutMs?: number;
-    /** Override timeout for `update-ref -d` (for deterministic tests of post-commit hook timeouts). */
+    /** Override timeout for `update-ref -d` (for deterministic tests of prepare/onPrepared timeouts). */
     deleteTimeoutMs?: number;
+    /** Test-only seam observing the native `git update-ref --stdin` transaction child PID. */
+    onTransactionPid?: (pid: number) => void;
     /** Optional command runner override for deterministic unit tests (e.g. WSL and lookup-error paths). */
     runGitCommand?: typeof runContextCommand;
   } = {},
@@ -5033,6 +5047,7 @@ export async function releaseUnchangedBranchDetailed(
             expectedCommit,
             {
               timeoutMs: options.deleteTimeoutMs,
+              onTransactionPid: options.onTransactionPid,
               onPrepared: async (tx) => {
                 // Re-verify reflog length and generation WHILE Git holds `<ref>.lock` so no
                 // concurrent Git writer can advance, reset, or replace `<ref>` before commit.

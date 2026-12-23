@@ -1125,32 +1125,25 @@ test("pool completion settling while rollback unwinds contention still triggers 
   );
 });
 
-test("crashed runner with live prepared update-ref child keeps repair intent until transaction settles (CR-3.1)", async (t) => {
+test("crashed runner with live prepared update-ref child aborts on EOF and keeps repair intent while ref is locked (CR-3.1)", async (t) => {
   const { root, repo, other, base, commonGitDir, otherAdmin } = createFixture(t, "wollipog-live-child-crash-");
   const runnerSrc = realpathSync(join(import.meta.dirname, "session-manager.ts"));
 
   for (const kind of ["rollback", "retained"] as const) {
     const branch = `fix/live-child-${kind}`;
     const dataDir = join(root, `data-${kind}`);
-    const hookStarted = join(root, `hook-prepared-${kind}`);
-    const hookGo = join(root, `hook-go-${kind}`);
-    const hooksDir = join(root, `hooks-${kind}`);
-    mkdirSync(hooksDir, { recursive: true });
-    const hookPath = join(hooksDir, "reference-transaction");
-    writeFileSync(
-      hookPath,
-      `#!/bin/sh\nif [ "$1" = "prepared" ]; then\n  touch "${hookStarted}"\n  while [ ! -e "${hookGo}" ]; do sleep 0.05; done\nfi\n`,
-    );
-    chmodSync(hookPath, 0o755);
-    t.after(() => { try { writeFileSync(hookGo, ""); } catch {} });
+    const preparedReady = join(root, `prepared-ready-${kind}`);
+    const refLockPath = `${join(commonGitDir, "refs", "heads", ...branch.split("/"))}.lock`;
 
     git(["branch", branch, base], repo);
     if (kind === "retained") {
       git(["push", "--quiet", "-u", "origin", branch], repo);
     }
     git(["switch", "--quiet", "--detach", base], other);
-    git(["config", "core.hooksPath", hooksDir], repo);
 
+    // Part 1: Kill ONLY the runner process with SIGKILL right after `prepare: ok` (inside
+    // onBeforeDelete while Git actually holds `<ref>.lock` and waits for `commit\n`). Closing
+    // stdin on SIGKILL makes Git abort automatically without deleting the branch.
     let scriptSource: string;
     if (kind === "rollback") {
       const store = new SessionStore(join(dataDir, "sessions"));
@@ -1178,23 +1171,43 @@ test("crashed runner with live prepared update-ref child keeps repair intent unt
         createdAt: Date.now(),
       });
       scriptSource = `
+import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { SessionManager } from ${JSON.stringify(runnerSrc)};
 import { SessionStore } from ${JSON.stringify(join(import.meta.dirname, "session-store.ts"))};
 const dataDir = ${JSON.stringify(dataDir)};
 const store = new SessionStore(join(dataDir, "sessions"));
 const manager = new SessionManager(() => {}, () => {}, store, "runner-live-child", undefined, undefined, dataDir);
+const orig = manager.releaseRollbackBranch.bind(manager);
+manager.releaseRollbackBranch = (rp, br, commit, opts = {}) => orig(rp, br, commit, {
+  ...opts,
+  onBeforeDelete: async () => {
+    await opts.onBeforeDelete?.();
+    writeFileSync(${JSON.stringify(preparedReady)}, "");
+    await new Promise(() => {});
+  },
+});
 await manager.reapCreationRollback(manager.cleanupJournal.list()[0]);
 `;
     } else {
       new WorktreeCleanupJournal(dataDir).addRetainedRef(retainedRecord(repo, commonGitDir, branch, base));
       scriptSource = `
+import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { SessionManager } from ${JSON.stringify(runnerSrc)};
 import { SessionStore } from ${JSON.stringify(join(import.meta.dirname, "session-store.ts"))};
 const dataDir = ${JSON.stringify(dataDir)};
 const store = new SessionStore(join(dataDir, "sessions"));
 const manager = new SessionManager(() => {}, () => {}, store, "runner-live-child", undefined, undefined, dataDir);
+const orig = manager.reclaimRetainedWorktreeRefFn;
+manager.reclaimRetainedWorktreeRefFn = (rec, opts = {}) => orig(rec, {
+  ...opts,
+  onBeforeDelete: async (nonce, tok) => {
+    await opts.onBeforeDelete?.(nonce, tok);
+    writeFileSync(${JSON.stringify(preparedReady)}, "");
+    await new Promise(() => {});
+  },
+});
 await manager.reapRetainedRef(manager.cleanupJournal.listRetainedRefs()[0]);
 `;
     }
@@ -1204,96 +1217,93 @@ await manager.reapRetainedRef(manager.cleanupJournal.listRetainedRefs()[0]);
       stdio: "ignore",
     });
     const childExited = new Promise<void>((r) => child.once("exit", () => r()));
-    await until(() => existsSync(hookStarted), `${kind} git update-ref to pause in prepared hook`);
-    // Kill ONLY the runner process while git is paused BEFORE commit\n is written.
-    // Because deleteBranchRefTransaction uses two-phase update-ref --stdin (prepare then commit),
-    // closing stdin on SIGKILL causes git to abort automatically when the hook releases.
+    await until(() => existsSync(preparedReady) && existsSync(refLockPath), `${kind} git update-ref to hold <ref>.lock in prepared state`);
     child.kill("SIGKILL");
     await childExited;
 
-    // Restart runner while the old git child is still paused in prepared hook; lock recovery runs,
-    // sibling switches onto the branch, and releasing the hook aborts the old transaction safely.
-    const restartedStore = new SessionStore(join(dataDir, "sessions"));
-    const restarted = new SessionManager(() => {}, () => {}, restartedStore, "runner-live-child", undefined, undefined, dataDir);
-    t.after(() => restarted.shutdownAll());
-    restarted.reconcileStore();
-
-    await until(() => heldLocks(commonGitDir, otherAdmin).length === 0, `${kind} restart to recover marked worktree locks`);
-    git(["switch", "--quiet", branch], other);
-
-    // Release the old git child: it sees stdin EOF without `commit\n` and aborts without deleting.
-    // Wait until its ref lock disappears so we prove the orphaned transaction actually settled (CR-5.3).
-    const refLockPath = `${join(commonGitDir, "refs", "heads", ...branch.split("/"))}.lock`;
-    writeFileSync(hookGo, "");
+    // Closing stdin on SIGKILL causes Git to abort cleanly and release `<ref>.lock` without deleting.
     await until(
       () => !existsSync(refLockPath) && !existsSync(join(commonGitDir, "packed-refs.lock")),
-      `${kind} orphaned git transaction to release its ref lock and settle`,
+      `${kind} orphaned git transaction to abort on EOF and release its ref lock`,
     );
+    assert.equal(gitOut(["rev-parse", `refs/heads/${branch}`], repo), base);
+
+    // Part 2: Hold an active external `git update-ref --stdin` prepared deletion lock across
+    // restart so `isRefTransactionLocked` proves durable repair intent stays armed until the lock
+    // settles, and if that transaction commits while a sibling is attached, retry restores HEAD.
+    const tx = spawn("git", ["-c", "core.hooksPath=/dev/null", "update-ref", "--no-deref", "--stdin"], {
+      cwd: repo,
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    let txOut = "";
+    tx.stdout.setEncoding("utf8");
+    tx.stdout.on("data", (chunk: string) => { txOut += chunk; });
+    tx.stdin.write(`start\ndelete refs/heads/${branch} ${base}\nprepare\n`);
+    await until(() => /^prepare: ok\r?$/mu.test(txOut), `${kind} external prepared transaction to lock ref`);
+    const txExited = new Promise<void>((r) => tx.once("exit", () => r()));
+    t.after(() => { try { tx.stdin.write("abort\n"); tx.stdin.end(); } catch {} });
+
+    const restartedStore = new SessionStore(join(dataDir, "sessions"));
+    const restarted = new SessionManager(() => {}, () => {}, restartedStore, "runner-live-child", undefined, undefined as never, dataDir);
+    t.after(() => restarted.shutdownAll());
+    restarted.reconcileStore();
+    await until(() => heldLocks(commonGitDir, otherAdmin).length === 0, `${kind} restart to recover marked worktree locks`);
+    const internals = restarted as unknown as {
+      cleanupJournal: WorktreeCleanupJournal;
+      reapCreationRollback(rec: ReturnType<WorktreeCleanupJournal["list"]>[number]): Promise<boolean>;
+      reapRetainedRef(rec: RetainedWorktreeRefRecord): Promise<void>;
+    };
+    if (kind === "rollback") {
+      await internals.reapCreationRollback(internals.cleanupJournal.list()[0]!);
+      assert.equal(internals.cleanupJournal.list()[0]?.rollbackBranchRestorePending, true,
+        "rollback keeps repair intent while ref transaction lock is still held");
+    } else {
+      await internals.reapRetainedRef(internals.cleanupJournal.listRetainedRefs()[0]!);
+      assert.equal(internals.cleanupJournal.listRetainedRefs()[0]?.restorePending, true,
+        "retained ref keeps repair intent while ref transaction lock is still held");
+    }
+
+    // Attach sibling, commit the live prepared transaction, then run retry -> sibling HEAD restored!
+    git(["switch", "--quiet", branch], other);
+    tx.stdin.write("commit\n");
+    tx.stdin.end();
+    await txExited;
+    assert.equal(gitOut(["for-each-ref", `refs/heads/${branch}`], repo), "", "external transaction deleted ref");
+    if (kind === "rollback") {
+      await internals.reapCreationRollback(internals.cleanupJournal.list()[0]!);
+    } else {
+      await internals.reapRetainedRef(internals.cleanupJournal.listRetainedRefs()[0]!);
+    }
     assert.equal(gitOut(["rev-parse", "--verify", "HEAD"], other), base,
-      `${kind} sibling HEAD stays valid because orphaned two-phase update-ref aborts on EOF`);
+      `${kind} retry restores sibling HEAD after locked transaction commits`);
     assert.equal(gitOut(["rev-parse", `refs/heads/${branch}`], repo), base);
     restarted.shutdownAll();
-    git(["config", "--unset", "core.hooksPath"], repo);
     git(["switch", "--quiet", "--detach", base], other);
   }
 });
 
-test("post-commit update-ref timeout still runs occupancy check and repairs attached sibling HEAD (CR-3.2)", async (t) => {
-  const { root, repo, other, base, commonGitDir, otherAdmin } = createFixture(t, "wollipog-postcommit-err-");
-  const hooksDir = join(root, "hooks-committed");
-  mkdirSync(hooksDir, { recursive: true });
-  const hookGo = join(root, "committed-go");
-  const hookPath = join(hooksDir, "reference-transaction");
-  // Stall ONLY when state=committed (after Git has already deleted the ref) so update-ref times out.
-  writeFileSync(
-    hookPath,
-    `#!/bin/sh\nif [ "$1" = "committed" ]; then\n  while [ ! -e "${hookGo}" ]; do sleep 0.05; done\nfi\n`,
-  );
-  chmodSync(hookPath, 0o755);
-  t.after(() => { try { writeFileSync(hookGo, ""); } catch {} });
+test("post-commit update-ref error still runs occupancy check and repairs attached sibling HEAD (CR-3.2)", async (t) => {
+  const { repo, other, base, otherAdmin } = createFixture(t, "wollipog-postcommit-err-");
 
-  // 1. Rollback path: update-ref -d commits then times out in committed hook -> restores sibling HEAD.
+  // Simulate Git deleting the ref and then failing (e.g. non-zero exit after ref removal):
+  // native rollback must confirm ref absence, still run the occupancy check, and restore sibling HEAD.
   const rbBranch = "fix/postcommit-rb";
   git(["branch", rbBranch, base], repo);
-  git(["config", "core.hooksPath", hooksDir], repo);
   const rbResult = await releaseUnchangedBranchDetailed(repo, rbBranch, base, {
-    deleteTimeoutMs: 250,
     beforeLockedDelete: async () => {
       writeFileSync(join(otherAdmin, "HEAD"), `ref: refs/heads/${rbBranch}\n`);
     },
-    beforeRestore: async () => {
-      // Unblock committed hook for the subsequent restoreBranchRef call.
-      writeFileSync(hookGo, "");
+    runGitCommand: async (_ctx, _cmd, args, opts) => {
+      const res = git(args, opts.cwd);
+      if (args[0] === "update-ref" && args.includes("-d")) {
+        throw new Error("simulated post-commit error after ref deletion");
+      }
+      return { stdout: String(res.stdout ?? ""), stderr: String(res.stderr ?? "") };
     },
   });
   assert.deepEqual(rbResult, { state: "kept" });
   assert.equal(gitOut(["rev-parse", `refs/heads/${rbBranch}`], repo), base);
   assert.equal(gitOut(["rev-parse", "--verify", "HEAD"], other), base);
-  git(["switch", "--quiet", "--detach", base], other);
-
-  // 2. Retained-ref path: update-ref -d commits then times out in committed hook -> restores sibling HEAD.
-  rmSync(hookGo, { force: true });
-  git(["config", "--unset", "core.hooksPath"], repo);
-  const retBranch = "fix/postcommit-ret";
-  git(["branch", retBranch, base], repo);
-  git(["push", "--quiet", "-u", "origin", retBranch], repo);
-  const rec = retainedRecord(repo, commonGitDir, retBranch, base);
-  git(["config", "core.hooksPath", hooksDir], repo);
-  const retResult = await reclaimRetainedWorktreeRef(rec, {
-    deleteTimeoutMs: 250,
-    beforeLockedDelete: async () => {
-      writeFileSync(join(otherAdmin, "HEAD"), `ref: refs/heads/${retBranch}\n`);
-    },
-    beforeRestore: async () => {
-      writeFileSync(hookGo, "");
-    },
-  });
-  assert.equal(retResult.state, "pending");
-  assert.equal(retResult.reason, "checked_out");
-  assert.ok(retResult.restoredIdentityToken);
-  assert.equal(gitOut(["rev-parse", `refs/heads/${retBranch}`], repo), base);
-  assert.equal(gitOut(["rev-parse", "--verify", "HEAD"], other), base);
-  git(["config", "--unset", "core.hooksPath"], repo);
   git(["switch", "--quiet", "--detach", base], other);
 });
 
@@ -1495,56 +1505,130 @@ test("prepared timeout aborts cleanly without stranding loose or packed Git ref 
   }
 });
 
-test("prepared hook timeout before prepare: ok aborts without stranding loose or packed ref locks (CR-6.1)", async (t) => {
-  const { root, repo, base, commonGitDir } = createFixture(t, "wollipog-prepare-hook-timeout-");
-  const hooksDir = join(root, "hooks-prepared-timeout");
+test("hung repository reference-transaction hook is bypassed and never strands loose or packed ref locks (CR-6.1, CR-7.2)", async (t) => {
+  const { root, repo, base, commonGitDir } = createFixture(t, "wollipog-hung-hook-bypass-");
+  const hooksDir = join(root, "hooks-hung-prepared");
   mkdirSync(hooksDir, { recursive: true });
-  const hookStarted = join(root, "prepared-timeout-started");
-  const hookGo = join(root, "prepared-timeout-go");
+  const hookStarted = join(root, "hung-hook-started");
+  const hookGo = join(root, "hung-hook-go");
   const hookStartedPosix = hookStarted.replaceAll("\\", "/");
   const hookGoPosix = hookGo.replaceAll("\\", "/");
   const hookPath = join(hooksDir, "reference-transaction");
+  // Hook stays blocked until test teardown — never opened while rollback or reclaim runs.
   writeFileSync(
     hookPath,
-    `#!/bin/sh\nif [ "$1" = "prepared" ]; then\n  touch "${hookStartedPosix}"\n  while [ ! -e "${hookGoPosix}" ]; do sleep 0.05; done\nfi\n`,
+    `#!/bin/sh\ntouch "${hookStartedPosix}"\nwhile [ ! -e "${hookGoPosix}" ]; do sleep 0.05; done\n`,
   );
   chmodSync(hookPath, 0o755);
   t.after(() => { try { writeFileSync(hookGo, ""); } catch {} });
 
   for (const packed of [false, true]) {
-    rmSync(hookStarted, { force: true });
-    rmSync(hookGo, { force: true });
     git(["config", "--unset", "core.hooksPath"], repo, true);
-    const branch = packed ? "fix/hook-timeout-packed" : "fix/hook-timeout-loose";
-    git(["branch", branch, base], repo);
+    const rbBranch = packed ? "fix/hung-hook-rb-packed" : "fix/hung-hook-rb-loose";
+    const retBranch = packed ? "fix/hung-hook-ret-packed" : "fix/hung-hook-ret-loose";
+    git(["branch", rbBranch, base], repo);
+    git(["branch", retBranch, base], repo);
+    git(["push", "--quiet", "-u", "origin", retBranch], repo);
     if (packed) git(["pack-refs", "--all"], repo);
+    const retRec = retainedRecord(repo, commonGitDir, retBranch, base);
     git(["config", "core.hooksPath", hooksDir], repo);
 
-    let onBeforeDeleteCalled = false;
-    const result = await releaseUnchangedBranchDetailed(repo, branch, base, {
-      deleteTimeoutMs: 200,
-      onBeforeDelete: () => {
-        onBeforeDeleteCalled = true;
-      },
-    });
-    assert.equal(existsSync(hookStarted), true, "Git entered the prepared reference-transaction hook");
-    assert.equal(onBeforeDeleteCalled, false, "timed-out prepare never reached onPrepared/onBeforeDelete");
-    assert.deepEqual(result, { state: "busy" }, "prepare hook timeout returns retryable busy");
+    // 1. Rollback completes without invoking the hung hook or stranding any ref lock.
+    const rbResult = await releaseUnchangedBranchDetailed(repo, rbBranch, base, { deleteTimeoutMs: 250 });
+    assert.deepEqual(rbResult, { state: "deleted" });
+    assert.equal(existsSync(hookStarted), false, "rollback ref transaction must bypass repository hooks");
+    assert.equal(existsSync(`${join(commonGitDir, "refs", "heads", ...rbBranch.split("/"))}.lock`), false);
+    assert.equal(existsSync(join(commonGitDir, "packed-refs.lock")), false);
 
-    // Release the hook: Git receives the already-queued abort/EOF, removes loose & packed ref locks,
-    // and exits cleanly without deleting the branch (even on platforms without graceful SIGTERM).
-    writeFileSync(hookGo, "");
-    const looseLock = `${join(commonGitDir, "refs", "heads", ...branch.split("/"))}.lock`;
-    const packedLock = join(commonGitDir, "packed-refs.lock");
-    await until(
-      () => !existsSync(looseLock) && !existsSync(packedLock),
-      `${packed ? "packed" : "loose"} prepared-hook Git transaction to release its ref locks`,
-    );
+    // 2. Retained-ref reclamation completes without invoking the hung hook or stranding any ref lock.
+    const retResult = await reclaimRetainedWorktreeRef(retRec, { deleteTimeoutMs: 250 });
+    assert.equal(retResult.state, "completed");
+    assert.equal(existsSync(hookStarted), false, "reclaim ref transaction must bypass repository hooks");
+    assert.equal(existsSync(`${join(commonGitDir, "refs", "heads", ...retBranch.split("/"))}.lock`), false);
+    assert.equal(existsSync(join(commonGitDir, "packed-refs.lock")), false);
+
+    // 3. Even when `onPrepared` times out while the hung hook is configured, abort leaves no locks.
     git(["config", "--unset", "core.hooksPath"], repo);
-    assert.equal(gitOut(["rev-parse", `refs/heads/${branch}`], repo), base, "branch survived prepared abort");
-    // A subsequent Git ref write succeeds immediately with no stale locks.
-    git(["update-ref", "-d", `refs/heads/${branch}`, base], repo);
-    assert.equal(gitOut(["for-each-ref", `refs/heads/${branch}`], repo), "");
+    const abortBranch = packed ? "fix/hung-hook-abort-packed" : "fix/hung-hook-abort-loose";
+    git(["branch", abortBranch, base], repo);
+    if (packed) git(["pack-refs", "--all"], repo);
+    git(["config", "core.hooksPath", hooksDir], repo);
+    const abortResult = await releaseUnchangedBranchDetailed(repo, abortBranch, base, {
+      deleteTimeoutMs: 200,
+      onBeforeDelete: async () => { await delay(400); },
+    });
+    assert.deepEqual(abortResult, { state: "busy" });
+    assert.equal(existsSync(hookStarted), false);
+    assert.equal(existsSync(`${join(commonGitDir, "refs", "heads", ...abortBranch.split("/"))}.lock`), false);
+    assert.equal(existsSync(join(commonGitDir, "packed-refs.lock")), false);
+    git(["config", "--unset", "core.hooksPath"], repo);
+    git(["update-ref", "-d", `refs/heads/${abortBranch}`, base], repo);
+  }
+});
+
+test("checkout guard stays active until a queued commit settles, repairing concurrent sibling attachment (CR-7.1)", async (t) => {
+  if (process.platform === "win32") return; // SIGSTOP/SIGCONT is POSIX-only
+  const { repo, other, base, commonGitDir, otherAdmin } = createFixture(t, "wollipog-delayed-commit-guard-");
+
+  for (const kind of ["rollback", "retained"] as const) {
+    const branch = `fix/delayed-commit-${kind}`;
+    git(["branch", branch, base], repo);
+    if (kind === "retained") git(["push", "--quiet", "-u", "origin", branch], repo);
+    const rec = kind === "retained" ? retainedRecord(repo, commonGitDir, branch, base) : undefined;
+    git(["switch", "--quiet", "--detach", base], other);
+
+    let txPid: number | undefined;
+    let stopped = false;
+    t.after(() => {
+      if (stopped && txPid !== undefined) {
+        try { process.kill(txPid, "SIGCONT"); } catch {}
+      }
+    });
+
+    const operation = kind === "rollback"
+      ? releaseUnchangedBranchDetailed(repo, branch, base, {
+          deleteTimeoutMs: 250,
+          onTransactionPid: (pid) => { txPid = pid; },
+          onBeforeDelete: () => {
+            assert.ok(txPid !== undefined, "transaction PID captured before commit");
+            process.kill(txPid, "SIGSTOP");
+            stopped = true;
+          },
+        })
+      : reclaimRetainedWorktreeRef(rec!, {
+          deleteTimeoutMs: 250,
+          onTransactionPid: (pid) => { txPid = pid; },
+          onBeforeDelete: () => {
+            assert.ok(txPid !== undefined, "transaction PID captured before commit");
+            process.kill(txPid, "SIGSTOP");
+            stopped = true;
+          },
+        });
+
+    await until(() => stopped, `${kind} git update-ref to be paused right before commit`);
+    // Wait well past deleteTimeoutMs: the operation must NOT release worktree locks or return
+    // while the queued commit is still in flight.
+    await delay(500);
+    assert.ok(heldLocks(commonGitDir, otherAdmin).length > 0,
+      `${kind} worktree checkout guard remains held past deleteTimeoutMs while commit is queued`);
+
+    // Simulate a lock-bypassing sibling attachment while the commit is delayed, then resume Git.
+    writeFileSync(join(otherAdmin, "HEAD"), `ref: refs/heads/${branch}\n`);
+    process.kill(txPid!, "SIGCONT");
+    stopped = false;
+
+    const result = await operation;
+    if (kind === "rollback") {
+      assert.deepEqual(result, { state: "kept" });
+    } else {
+      assert.equal((result as { state: string }).state, "pending");
+      assert.equal((result as { reason?: string }).reason, "checked_out");
+    }
+    assert.equal(heldLocks(commonGitDir, otherAdmin).length, 0, `${kind} worktree locks released after settle`);
+    assert.equal(gitOut(["rev-parse", "--verify", "HEAD"], other), base,
+      `${kind} linked HEAD resolves after delayed commit settles`);
+    assert.equal(gitOut(["rev-parse", `refs/heads/${branch}`], repo), base);
+    git(["switch", "--quiet", "--detach", base], other);
   }
 });
 
