@@ -374,6 +374,24 @@ test("a recovery whose write began before another was stored and ended is kept (
   }
 });
 
+test("a late refresh does not bring back a recovery whose replacement was stored and ended meanwhile (#5423)", () => {
+  const scope = { instanceScope: "local", accountKey: accountA, sessionId: "session-1" };
+  const newer = { ...recovery, edit: { ...recovery.edit, promptId: "queue-2" } };
+  for (const write of [updateStoredQueuedEditRecovery, replaceStoredQueuedEditRecovery]) {
+    const storage = new MemoryStorage();
+    saveDurableQueuedEditRecovery(scope, recovery, storage, 1_000);
+    const read = storedQueuedEditRecovery(scope, storage, 1_400)!;
+    storage.beforeSet = () => {
+      storage.beforeSet = undefined;
+      ownStoredQueuedEditRecovery("other tab", read);
+      assert.equal(write("other tab", scope, newer, storage, 1_450), true);
+      assert.equal(clearQueuedEditRecovery("other tab", scope, storage, 1_451), true);
+    };
+    assert.equal(refreshDurableQueuedEditRecovery(scope, read, { ...recovery, error: "Late" }, storage, 1_500), "stale");
+    assert.equal(loadDurableQueuedEditRecovery(scope, storage, 1_501), undefined);
+  }
+});
+
 test("a refresh does not write to a replacement with the same content (#5423)", () => {
   const storage = new MemoryStorage();
   const scope = { instanceScope: "local", accountKey: accountA, sessionId: "session-1" };

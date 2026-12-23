@@ -70,6 +70,8 @@ interface StoredQueuedEditRecoveryRecord extends StoredQueuedEditRecovery {
   instanceScope: string;
   operationId: string;
   startedAt: number;
+  /** Written again after it was first stored, so a later operation did replace it (#5423). */
+  refreshed?: true;
 }
 
 interface StoredQueuedEditRecoveryTombstone {
@@ -79,7 +81,7 @@ interface StoredQueuedEditRecoveryTombstone {
   instanceScope: string;
   accountKey?: string;
   sessionId?: string;
-  /** Clears this one stored operation, not everything up to `startedAt` (#5423). */
+  /** Clears this one stored operation and what it replaced, not everything up to `startedAt` (#5423). */
   clears?: string;
   operationId: string;
   startedAt: number;
@@ -387,8 +389,9 @@ function recordIsSuppressed(
 ): boolean {
   return tombstones.some((marker) => markerMatches(record, marker) && (marker.clears === undefined
     ? marker.startedAt >= record.startedAt
-    // The entry in the old format is what every later operation replaced.
-    : record.operationId === marker.clears || record.operationId === LEGACY_OPERATION_ID));
+    // An older record that was never refreshed may be another tab's first write, landing late.
+    : record.operationId === marker.clears || record.operationId === LEGACY_OPERATION_ID ||
+      (record.refreshed === true && marker.startedAt > record.startedAt)));
 }
 
 function makeTombstone(
@@ -661,6 +664,7 @@ export function refreshDurableQueuedEditRecovery(
         ...current.value,
         recovery: cloneQueuedPromptEditRecovery(recovery),
         updatedAt: now,
+        refreshed: true,
       }
     : {
         version: 2,
@@ -702,11 +706,7 @@ export function refreshDurableQueuedEditRecovery(
     return "failed";
   }
   const after = currentRecoveryRecord(scope, storage, now);
-  if (!after || after.value.operationId !== refreshed.operationId) {
-    // Replaced during the write, which put the replaced one back. It must not outlast its replacement.
-    removeInstanceStorageValue(logicalKey, scope.instanceScope, storage);
-    return "stale";
-  }
+  if (!after || after.value.operationId !== refreshed.operationId) return "stale";
   return after.raw === serialized ? "updated" : "conflict";
 }
 
