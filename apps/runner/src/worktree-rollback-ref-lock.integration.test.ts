@@ -15,6 +15,8 @@ import {
   createRequestedWorktree,
   reclaimRetainedWorktreeRef,
   releaseUnchangedBranch,
+  releaseUnchangedBranchDetailed,
+  retryPendingBranchRestore,
   stampWorktreeRollbackProof,
   WorktreeCleanupJournal,
   type RetainedWorktreeRefRecord,
@@ -321,7 +323,20 @@ test("paused smudge-filter checkout keeps rollback branch alive across cold and 
     }
     assert.equal(gitOut(["rev-parse", "--verify", "HEAD"], other), head, `${mode} sibling HEAD remains valid`);
     assert.equal(gitOut(["rev-parse", `refs/heads/${branch}`], repo), head, `${mode} branch survives busy-lock rollback`);
+    assert.equal(record.rollbackBranchReleasePending, true, `${mode} rollback retains pending branch release while locked`);
     assert.deepEqual(heldLocks(commonGitDir, otherAdmin), []);
+
+    // Once the sibling checkout finishes and releases index.lock, replaying the rollback converges:
+    // - cold (sibling detached at head, not on branch): branch is released cleanly;
+    // - pooled (sibling checked out branch): branch is kept and sibling HEAD remains valid.
+    await internals.reapCreationRollback(record);
+    assert.equal(internals.cleanupJournal.list().length, 0, `${mode} cleanup journal converges on retry`);
+    if (mode === "pooled") {
+      assert.equal(gitOut(["rev-parse", `refs/heads/${branch}`], repo), head, "pooled branch kept because sibling checked it out");
+      assert.equal(gitOut(["rev-parse", "--verify", "HEAD"], other), head, "pooled sibling HEAD stays valid after retry");
+    } else {
+      assert.equal(gitOut(["for-each-ref", `refs/heads/${branch}`], repo), "", "cold branch reclaimed once lock clears");
+    }
     git(["switch", "--quiet", "--detach", base], other);
   }
 });
@@ -352,7 +367,8 @@ test("reclaimRetainedWorktreeRef blocks concurrent git switch, restores on lock 
   assert.equal(gitOut(["rev-parse", "--verify", "HEAD"], other), base);
   assert.deepEqual(heldLocks(commonGitDir, otherAdmin), []);
 
-  // 2. Lock-bypassing HEAD write restores the branch and returns pending/checked_out.
+  // 2. Lock-bypassing HEAD write restores the branch, updates identityToken, and allows clean
+  // retry after sibling detaches (while an external same-OID recreation still rotates & retains).
   publish("fix/reclaim-bypass");
   const bypassRecord = retainedRecord(repo, commonGitDir, "fix/reclaim-bypass", base);
   const bypassed = await reclaimRetainedWorktreeRef(bypassRecord, {
@@ -360,11 +376,49 @@ test("reclaimRetainedWorktreeRef blocks concurrent git switch, restores on lock 
       writeFileSync(join(otherAdmin, "HEAD"), "ref: refs/heads/fix/reclaim-bypass\n");
     },
   });
-  assert.deepEqual(bypassed, { state: "pending", reason: "checked_out" });
+  assert.equal(bypassed.state, "pending");
+  assert.equal(bypassed.reason, "checked_out");
+  assert.ok(bypassed.restoredIdentityToken, "runner captures its own restored reflog generation");
+  assert.notEqual(bypassed.restoredIdentityToken, bypassRecord.identityToken);
   assert.equal(gitOut(["rev-parse", "refs/heads/fix/reclaim-bypass"], repo), base, "restored branch");
   assert.equal(gitOut(["rev-parse", "--verify", "HEAD"], other), base, "sibling worktree HEAD valid");
   assert.deepEqual(heldLocks(commonGitDir, otherAdmin), []);
   git(["switch", "--quiet", "--detach", base], other);
+
+  // Applying the runner's restoredIdentityToken lets the same durable record reclaim cleanly.
+  const updatedBypassRecord: RetainedWorktreeRefRecord = {
+    ...bypassRecord,
+    identityToken: bypassed.restoredIdentityToken,
+  };
+  assert.deepEqual(await reclaimRetainedWorktreeRef(updatedBypassRecord), {
+    state: "completed",
+    reason: "deleted",
+    identityProof: { stage: "reclaim", status: "proved", reason: "proof_recorded" },
+  });
+  assert.equal(gitOut(["for-each-ref", "refs/heads/fix/reclaim-bypass"], repo), "");
+
+  // An external delete + same-OID recreate AFTER the runner's own restoration still rotates and stays retained.
+  publish("fix/reclaim-bypass-external-recreate");
+  const recreateRecord = retainedRecord(repo, commonGitDir, "fix/reclaim-bypass-external-recreate", base);
+  const recreateBypassed = await reclaimRetainedWorktreeRef(recreateRecord, {
+    beforeLockedDelete: async () => {
+      writeFileSync(join(otherAdmin, "HEAD"), "ref: refs/heads/fix/reclaim-bypass-external-recreate\n");
+    },
+  });
+  assert.equal(recreateBypassed.state, "pending");
+  assert.ok(recreateBypassed.restoredIdentityToken);
+  git(["switch", "--quiet", "--detach", base], other);
+  git(["update-ref", "-d", "refs/heads/fix/reclaim-bypass-external-recreate", base], repo);
+  git(["branch", "fix/reclaim-bypass-external-recreate", base], repo);
+  assert.deepEqual(await reclaimRetainedWorktreeRef({
+    ...recreateRecord,
+    identityToken: recreateBypassed.restoredIdentityToken,
+  }), {
+    state: "retained",
+    reason: "ref_changed_or_recreated",
+    identityProof: { stage: "reclaim", status: "changed", reason: "identity_rotated" },
+  });
+  assert.equal(gitOut(["rev-parse", "refs/heads/fix/reclaim-bypass-external-recreate"], repo), base);
 
   // 3. Held external lock returns retryable pending/git_unavailable and leaves external lock intact.
   publish("fix/reclaim-busy");
@@ -465,5 +519,219 @@ test("concurrent retained-ref reclaims on the same repository serialize cleanly 
   assert.equal(resB.state, "completed");
   assert.equal(resB.reason, "deleted");
   assert.equal(gitOut(["for-each-ref", "refs/heads/fix/concurrent-a", "refs/heads/fix/concurrent-b"], repo), "");
+  assert.deepEqual(heldLocks(commonGitDir, otherAdmin), []);
+});
+
+/** Start a real Git `update-ref --stdin` transaction that prepares a create of `ref` (holding its
+ * ref lock on the absent ref) and waits until the caller aborts or commits it. */
+async function holdPreparedRefTransaction(repo: string, ref: string, oid: string): Promise<{
+  abort: () => Promise<void>;
+  commit: () => Promise<void>;
+}> {
+  const child = spawn("git", ["-C", repo, "update-ref", "--stdin"], {
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  let out = "";
+  child.stdout.setEncoding("utf8");
+  child.stdout.on("data", (chunk: string) => { out += chunk; });
+  const exited = new Promise<number | null>((resolveExit) => child.once("exit", resolveExit));
+  child.stdin.write(`start\ncreate ${ref} ${oid}\nprepare\n`);
+  await until(() => out.includes("prepare: ok"), `git update-ref transaction to prepare ${ref}`);
+  return {
+    abort: async () => {
+      child.stdin.write("abort\n");
+      child.stdin.end();
+      await exited;
+    },
+    commit: async () => {
+      child.stdin.write("commit\n");
+      child.stdin.end();
+      await exited;
+    },
+  };
+}
+
+test("transient ref-lock failure during post-delete restore retries cleanly without overwriting a third writer", async (t) => {
+  const { root, repo, other, base, commonGitDir, otherAdmin } = createFixture(t, "wollipog-restore-retry-");
+  const thirdCommit = gitOut(["commit-tree", `${base}^{tree}`, "-p", base, "-m", "third writer"], repo);
+
+  // Part A: releaseUnchangedBranchDetailed + retryPendingBranchRestore + SessionManager auto-retry.
+  git(["branch", "fix/rollback-restore-retry", base], repo);
+  let holdRollback: { abort: () => Promise<void>; commit: () => Promise<void> } | undefined;
+  const rollbackResult = await releaseUnchangedBranchDetailed(repo, "fix/rollback-restore-retry", base, {
+    restoreLockTimeoutMs: 0,
+    beforeLockedDelete: async () => {
+      writeFileSync(join(otherAdmin, "HEAD"), "ref: refs/heads/fix/rollback-restore-retry\n");
+    },
+    beforeRestore: async () => {
+      holdRollback = await holdPreparedRefTransaction(repo, "refs/heads/fix/rollback-restore-retry", thirdCommit);
+    },
+  });
+  assert.deepEqual(rollbackResult, { state: "restore_pending" });
+  assert.equal(git(["rev-parse", "--verify", "HEAD"], other, true).status !== 0, true, "HEAD unborn while ref lock held");
+  // While still locked, retry keeps returning failed without overwriting.
+  assert.equal(await retryPendingBranchRestore(repo, "fix/rollback-restore-retry", base, { restoreLockTimeoutMs: 0 }), "failed");
+  // Once the contending transaction aborts without creating the ref, retry repairs HEAD cleanly.
+  await holdRollback!.abort();
+  assert.equal(await retryPendingBranchRestore(repo, "fix/rollback-restore-retry", base), "restored");
+  assert.equal(gitOut(["rev-parse", "--verify", "HEAD"], other), base, "sibling HEAD resolves after lock clears");
+  git(["switch", "--quiet", "--detach", base], other);
+
+  // Part A2: third writer creates the ref while restore is pending -> never overwritten.
+  git(["branch", "fix/rollback-third-writer", base], repo);
+  let holdThird: { abort: () => Promise<void>; commit: () => Promise<void> } | undefined;
+  const thirdRollback = await releaseUnchangedBranchDetailed(repo, "fix/rollback-third-writer", base, {
+    restoreLockTimeoutMs: 0,
+    beforeLockedDelete: async () => {
+      writeFileSync(join(otherAdmin, "HEAD"), "ref: refs/heads/fix/rollback-third-writer\n");
+    },
+    beforeRestore: async () => {
+      holdThird = await holdPreparedRefTransaction(repo, "refs/heads/fix/rollback-third-writer", thirdCommit);
+    },
+  });
+  assert.deepEqual(thirdRollback, { state: "restore_pending" });
+  await holdThird!.commit();
+  assert.equal(await retryPendingBranchRestore(repo, "fix/rollback-third-writer", base), "exists");
+  assert.equal(gitOut(["rev-parse", "refs/heads/fix/rollback-third-writer"], repo), thirdCommit, "third writer preserved");
+  git(["switch", "--quiet", "--detach", base], other);
+
+  // Part B: reclaimRetainedWorktreeRef + durable SessionManager record retries restore, then reclaims after detach.
+  git(["branch", "fix/reclaim-restore-retry", base], repo);
+  git(["push", "--quiet", "-u", "origin", "fix/reclaim-restore-retry"], repo);
+  const record = retainedRecord(repo, commonGitDir, "fix/reclaim-restore-retry", base);
+  let holdReclaim: { abort: () => Promise<void>; commit: () => Promise<void> } | undefined;
+  const firstReclaim = await reclaimRetainedWorktreeRef(record, {
+    restoreLockTimeoutMs: 0,
+    beforeLockedDelete: async () => {
+      writeFileSync(join(otherAdmin, "HEAD"), "ref: refs/heads/fix/reclaim-restore-retry\n");
+    },
+    beforeRestore: async () => {
+      holdReclaim = await holdPreparedRefTransaction(repo, "refs/heads/fix/reclaim-restore-retry", thirdCommit);
+    },
+  });
+  assert.deepEqual(firstReclaim, { state: "pending", reason: "git_unavailable", restorePending: true });
+  await holdReclaim!.abort();
+
+  // Persist the restorePending row in SessionManager's journal and verify automatic recovery.
+  const dataDir = join(root, "data");
+  const store = new SessionStore(join(dataDir, "sessions"));
+  const journal = new WorktreeCleanupJournal(dataDir);
+  journal.addRetainedRef({ ...record, pendingReason: "git_unavailable", restorePending: true });
+  const manager = new SessionManager(() => {}, () => {}, store, "runner-restore-retry", undefined, undefined as never, dataDir);
+  t.after(() => manager.shutdownAll());
+  const internals = manager as unknown as {
+    cleanupJournal: WorktreeCleanupJournal;
+    reapRetainedRef(rec: RetainedWorktreeRefRecord): Promise<void>;
+  };
+  await internals.reapRetainedRef(internals.cleanupJournal.listRetainedRefs()[0]!);
+  assert.equal(gitOut(["rev-parse", "--verify", "HEAD"], other), base, "SessionManager retry repaired sibling HEAD");
+  const repairedRow = internals.cleanupJournal.listRetainedRefs()[0]!;
+  assert.equal(repairedRow.pendingReason, "checked_out");
+  assert.equal(repairedRow.restorePending, undefined);
+  assert.ok(repairedRow.identityToken && repairedRow.identityToken !== record.identityToken);
+
+  // Once sibling detaches without commits, the same durable SessionManager row reclaims and deletes the branch.
+  git(["switch", "--quiet", "--detach", base], other);
+  await internals.reapRetainedRef(repairedRow);
+  assert.equal(internals.cleanupJournal.listRetainedRefs().length, 0);
+  assert.equal(gitOut(["for-each-ref", "refs/heads/fix/reclaim-restore-retry"], repo), "");
+  assert.deepEqual(heldLocks(commonGitDir, otherAdmin), []);
+});
+
+test("in-flight detached WorktreePool warmup holding index.lock retries rollback and retained-ref reclamation automatically", async (t) => {
+  const { root, repo, other, base, otherAdmin, commonGitDir } = createFixture(t, "wollipog-pool-warm-retry-");
+  const started = join(root, "warm-smudge-started");
+  const go = join(root, "warm-smudge-go");
+  writeFileSync(join(repo, ".gitattributes"), "*.slow filter=slow\n");
+  writeFileSync(join(repo, "payload.slow"), "payload\n");
+  git(["add", ".gitattributes", "payload.slow"], repo);
+  git(["commit", "--quiet", "-m", "add smudge file for pool warmup"], repo);
+  const head = gitOut(["rev-parse", "HEAD"], repo);
+  git(["push", "--quiet", "origin", "main"], repo);
+
+  const dataDir = join(root, "data");
+  const store = new SessionStore(join(dataDir, "sessions"));
+  store.create({
+    sessionId: "s_warm_retry", agentId: "codex", workspaceId: "repo", repoPath: repo,
+    worktreePath: null, driver: "codex-app-server", command: process.execPath, args: [], env: {},
+    context: { kind: "native" }, agentSessionId: null, status: "idle", title: "warm retry",
+    config: {}, tokensIn: 0, tokensOut: 0, costUsd: 0, preview: null, pendingApproval: null,
+    seq: 0, createdAt: 1, updatedAt: 1,
+  });
+  const manager = new SessionManager(() => {}, () => {}, store, "runner-warm-retry", undefined, undefined as never, dataDir);
+  t.after(() => manager.shutdownAll());
+  const internals = manager as unknown as {
+    worktreePool: import("./worktree-pool.js").WorktreePool;
+    cleanupJournal: WorktreeCleanupJournal;
+    reapCreationRollback(record: WorktreeCleanupRecord): Promise<void>;
+    reapRetainedRef(record: RetainedWorktreeRefRecord): Promise<void>;
+  };
+
+  // Create a rollback worktree + branch and an unrelated armed retained ref BEFORE enabling the smudge filter.
+  const rollbackBranch = "fix/rollback-during-warm";
+  const created = await createRequestedWorktree(
+    repo,
+    "s_warm_retry",
+    { baseRef: "HEAD", branch: rollbackBranch },
+    {
+      dataDir,
+      materializedWorktree: async (path, stampPath) => {
+        await stampWorktreeRollbackProof(stampPath ?? path, "proof-warm-retry");
+      },
+    },
+  );
+  const snapshot = await captureRollbackSnapshot(created.path);
+  assert.ok(snapshot);
+  const rollbackRecord: WorktreeCleanupRecord = {
+    sessionId: "s_warm_retry",
+    worktreeId: "wt-warm-retry",
+    cleanupId: "cleanup-warm-retry",
+    repoPath: repo,
+    worktreePath: created.path,
+    context: { kind: "native" },
+    branch: rollbackBranch,
+    source: "created",
+    trigger: "creation_rollback",
+    removalMode: "force",
+    auxiliaryWorktreeRollback: true,
+    rollbackProof: "proof-warm-retry",
+    rollbackSnapshot: snapshot,
+    rollbackBranchBase: head,
+    createdAt: Date.now(),
+  };
+  internals.cleanupJournal.add(rollbackRecord);
+
+  const retainedBranch = "fix/retained-during-warm";
+  git(["branch", retainedBranch, head], repo);
+  git(["push", "--quiet", "-u", "origin", retainedBranch], repo);
+  const retainedRow = internals.cleanupJournal.addRetainedRef(retainedRecord(repo, commonGitDir, retainedBranch, head));
+
+  // Enable smudge filter on repo so WorktreePool.warmNow pauses mid-checkout holding the detached slot's index.lock.
+  git(["config", "filter.slow.smudge",
+    `sh -c 'touch "${started}"; while [ ! -e "${go}" ]; do sleep 0.05; done; cat'`], repo);
+  const warmPromise = internals.worktreePool.warmNow(repo, head);
+  try {
+    await until(() => existsSync(started), "detached pool warmup to hold index.lock");
+    await internals.reapCreationRollback(rollbackRecord);
+    await internals.reapRetainedRef(retainedRow);
+
+    assert.equal(rollbackRecord.rollbackBranchReleasePending, true, "rollback records pending branch release instead of stranding it");
+    assert.equal(gitOut(["rev-parse", `refs/heads/${rollbackBranch}`], repo), head);
+    assert.equal(internals.cleanupJournal.listRetainedRefs()[0]?.pendingReason, "git_unavailable");
+    assert.equal(gitOut(["rev-parse", `refs/heads/${retainedBranch}`], repo), head);
+  } finally {
+    writeFileSync(go, "");
+  }
+
+  await warmPromise;
+  // Once the detached warmup settles, SessionManager retries automatically with zero operator intervention.
+  await until(
+    () =>
+      internals.cleanupJournal.list().length === 0 &&
+      internals.cleanupJournal.listRetainedRefs().length === 0 &&
+      gitOut(["for-each-ref", `refs/heads/${rollbackBranch}`, `refs/heads/${retainedBranch}`], repo) === "",
+    "rollback and retained branches to be reclaimed automatically after pool warmup completes",
+  );
+  assert.equal(gitOut(["rev-parse", "--verify", "HEAD"], other), base);
   assert.deepEqual(heldLocks(commonGitDir, otherAdmin), []);
 });

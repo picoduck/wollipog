@@ -241,6 +241,11 @@ async function listWorktreeAdminDirs(commonGitDir: string): Promise<string[]> {
 }
 
 /** A worktree is busy with a branch while it has it checked out or is rebasing it. */
+export async function isBranchInUseInWorktreeAdminDirs(commonGitDir: string, branch: string): Promise<boolean> {
+  return branchInUse(commonGitDir, branch);
+}
+
+/** A worktree is busy with a branch while it has it checked out or is rebasing it. */
 async function branchInUse(commonGitDir: string, branch: string): Promise<boolean> {
   const target = `refs/heads/${branch}`;
   const adminDirs = await listWorktreeAdminDirs(commonGitDir);

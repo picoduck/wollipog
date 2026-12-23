@@ -51,6 +51,8 @@ export interface WorktreePoolOptions {
   minFreeBytes?: number;
   statfsFn?: (path: string) => Promise<Awaited<ReturnType<typeof statfs>>>;
   log?: (message: string) => void;
+  /** Called when a background detached warmup settles so deferred ref deletions can retry promptly. */
+  onWarmSettled?: (repoPath: string) => void;
 }
 
 export interface PooledWorktreeSlot {
@@ -153,6 +155,7 @@ export class WorktreePool {
   private readonly minFreeBytes: number;
   private readonly statfsFn: (path: string) => Promise<Awaited<ReturnType<typeof statfs>>>;
   private readonly log: (message: string) => void;
+  private readonly onWarmSettled?: (repoPath: string) => void;
 
   private readonly readyByRepo = new Map<string, PooledWorktreeSlot[]>();
   private readonly warmTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -173,6 +176,7 @@ export class WorktreePool {
     this.minFreeBytes = options.minFreeBytes ?? MIN_FREE_BYTES;
     this.statfsFn = options.statfsFn ?? statfs;
     this.log = options.log ?? (() => {});
+    this.onWarmSettled = options.onWarmSettled;
   }
 
   /** Total ready slots currently held in memory across all repositories. */
@@ -531,6 +535,7 @@ export class WorktreePool {
       }
     } finally {
       this.activeWarms--;
+      this.onWarmSettled?.(repoPath);
     }
   }
 
