@@ -98,8 +98,9 @@ for (const seedBeforeRegistration of [false, true]) test(
     async function registerRunner() {
       startRunner();
       // "online" is persisted before the empty runner inventory stops absent sessions.
-      // Wait for reconciliation before establishing synthetic running state (#5433).
-      await until(() => cp.logs().includes("runner_reconciliation_completed"), "registration reconciliation");
+      // Wait for the end of registration, including preference replay and recovery, before
+      // establishing synthetic running state (#5433).
+      await until(() => cp.logs().includes("runner online: " + runnerId), "registration completion");
       assert.equal(db.getRunner(runnerId)?.status, "online");
     }
     if (!seedBeforeRegistration) await registerRunner();
