@@ -269,7 +269,11 @@ export const MERMAID_INLINE_MAX_HEIGHT = 560;
  */
 export function mermaidInlineSize(diagram: Pick<RenderedMermaidDiagram, "width" | "height">): { width: number; height: number } {
   const scale = Math.min(1, MERMAID_INLINE_MAX_HEIGHT / diagram.height);
-  return { width: Math.max(1, Math.round(diagram.width * scale)), height: Math.max(1, Math.round(diagram.height * scale)) };
+  // Rounding a thin diagram's width up can push its decoded height past the cap. Reserve
+  // exactly the aspect ratio that CSS height:auto will paint, so decoding cannot move the footer.
+  const scaledWidth = diagram.width * scale;
+  const width = scaledWidth < 1 ? scaledWidth : Math.floor(scaledWidth);
+  return { width, height: diagram.height * width / diagram.width };
 }
 
 type View = "diagram" | "source";

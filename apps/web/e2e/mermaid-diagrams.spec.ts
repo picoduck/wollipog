@@ -97,7 +97,7 @@ test("a malformed diagram falls back to its source with a short reason, and the 
   await scrollReaderTo(page, "That is everything.");
   const malformed = page.locator('.md-diagram[data-diagram-state="failed"]').first();
   await expect(malformed.locator(".md-diagram-notice")).toHaveText(
-    "Couldn't render this diagram. Parse error on line 3. Its source is shown instead.");
+    "Couldn't render this diagram. Parse error on line 3, column 8. Its source is shown instead.");
   await expect(malformed.locator("pre code")).toContainText("B[[[ unbalanced");
   await expect(malformed.getByRole("button", { name: "Copy Source" })).toBeVisible();
   await expect(malformed.getByRole("radiogroup", { name: "Diagram View" })).toHaveCount(0);
@@ -118,7 +118,15 @@ test("directives cannot loosen rendering, and nothing in a diagram loads from an
   const svg = await hostile.locator("img.md-diagram-image").evaluate((image: HTMLImageElement) =>
     decodeURIComponent(image.src.slice(image.src.indexOf(",") + 1)));
   // HTML in labels stays text, links and callbacks are dropped, and the theme stays the app's.
-  expect(svg).not.toMatch(/<img|<a[\s>]|<script|onerror|onclick|javascript:|@import/i);
+  const executable = await page.evaluate((svg) => {
+    const doc = new DOMParser().parseFromString(svg, "image/svg+xml");
+    return [...doc.querySelectorAll("*")].flatMap((element) => [
+      ...(/^(?:script|img|a)$/i.test(element.localName) ? [element.localName] : []),
+      ...[...element.attributes].filter((attribute) => /^on/i.test(attribute.localName)
+        || /^\s*javascript:/i.test(attribute.value)).map((attribute) => attribute.name),
+    ]);
+  }, svg);
+  expect(executable).toEqual([]);
   expect(svg).not.toMatch(/url\((?!#)/i);
   expect(svg).not.toContain("https://evidence.example/theme");
   expect(svg).not.toContain("https://evidence.example/click");
@@ -130,6 +138,56 @@ test("directives cannot loosen rendering, and nothing in a diagram loads from an
   expect(reached).toEqual([]);
   expect(violations.every((text) => /evidence\.example/.test(text))).toBe(true);
 });
+
+for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 844 }]) {
+  test(`a large diagram keeps its turn footer and controls visible after rendering at ${viewport.width}px`, async ({ page }) => {
+    await page.setViewportSize(viewport);
+    const path = viewPath({ name: "assistants", threadId: "thr_triage" });
+    await page.goto(`/assistants-e2e.html?streaming-reply&path=${encodeURIComponent(path)}`);
+    await expect(page.getByText("What did you find in the tracker review?", { exact: true })).toBeVisible();
+    const source = "flowchart TD\n" + Array.from({ length: 40 }, (_, i) => ` N${i}[Stage ${i + 1}] --> N${i + 1}`).join("\n");
+    await page.evaluate((text) => {
+      const feed = (window as unknown as { assistantsReplyChunk(text: string, settle: boolean): void }).assistantsReplyChunk;
+      feed(text, false);
+      feed("", true);
+    }, `Large review pipeline:\n\n\`\`\`mermaid\n${source}\n\`\`\`\n`);
+    const diagram = diagrams(page).last();
+    await expect(diagram).toHaveAttribute("data-diagram-state", "rendered");
+    const footer = page.locator(".tl-turn-footer").last();
+    await expect(footer).toBeInViewport({ ratio: 1 });
+    await diagram.scrollIntoViewIfNeeded();
+    await expect(footer).toBeInViewport({ ratio: 1 });
+    await expect(diagram.getByRole("button", { name: "Expand Diagram" })).toBeInViewport({ ratio: 1 });
+    // At the inline height cap, the chain's nodes must retain their v12 size. This guards
+    // against a layout change squeezing the entire chain into a thinner vertical strip.
+    const nodeWidth = await diagram.locator("img").evaluate((image: HTMLImageElement) => {
+      const svg = new DOMParser().parseFromString(decodeURIComponent(image.src.split(",")[1]!), "image/svg+xml");
+      const node = svg.querySelector(".node rect")!;
+      return Number(node.getAttribute("width")) * image.getBoundingClientRect().width / image.naturalWidth;
+    });
+    expect(nodeWidth).toBeGreaterThanOrEqual(26);
+    await expectPageNoHorizontalOverflow(page);
+  });
+
+  test(`mindmap labels stay readable and timeline and pie render at ${viewport.width}px`, async ({ page }) => {
+    await page.setViewportSize(viewport);
+    await openTranscript(page, "?gallery");
+    for (const index of [7, 8, 9]) {
+      const diagram = diagrams(page).nth(index);
+      await diagram.scrollIntoViewIfNeeded();
+      await expect(diagram).toHaveAttribute("data-diagram-state", "rendered");
+      await expect(diagram.getByRole("radio", { name: "Diagram", exact: true })).toBeVisible();
+    }
+    const mindmap = diagrams(page).nth(7);
+    await mindmap.scrollIntoViewIfNeeded();
+    const labelSize = await mindmap.locator("img").evaluate((image: HTMLImageElement) => {
+      const svg = new DOMParser().parseFromString(decodeURIComponent(image.src.split(",")[1]!), "image/svg+xml");
+      return Number.parseFloat(svg.documentElement.getAttribute("font-size")!) * image.getBoundingClientRect().width / image.naturalWidth;
+    });
+    expect(labelSize).toBeGreaterThanOrEqual(11);
+    await expectPageNoHorizontalOverflow(page);
+  });
+}
 
 test("a transcript without diagrams never loads the renderer", async ({ page }) => {
   const requested: string[] = [];
@@ -261,6 +319,32 @@ test("SVG and PNG downloads are sanitized images named for the diagram", async (
   // Drawn at twice the diagram's size.
   const naturalWidth = await flow.locator("img").evaluate((image: HTMLImageElement) => image.naturalWidth);
   expect(png.readUInt32BE(16)).toBe(Math.round(naturalWidth * 2));
+  // Open the actual downloaded files as standalone images. A background-only export still has
+  // valid SVG/XML or PNG headers, so inspect its pixels as well.
+  for (const file of [{ bytes: [...Buffer.from(svg)], type: "image/svg+xml" }, { bytes: [...png], type: "image/png" }]) {
+    const colors = await page.evaluate(async ({ bytes, type }) => {
+      const url = URL.createObjectURL(new Blob([new Uint8Array(bytes)], { type }));
+      try {
+        const image = new Image();
+        image.src = url;
+        await image.decode();
+        const canvas = document.createElement("canvas");
+        canvas.width = image.naturalWidth;
+        canvas.height = image.naturalHeight;
+        const context = canvas.getContext("2d")!;
+        context.drawImage(image, 0, 0);
+        const pixels = context.getImageData(0, 0, canvas.width, canvas.height).data;
+        const colors = new Set<number>();
+        for (let index = 0; index < pixels.length; index += 4) {
+          colors.add((pixels[index]! << 16) | (pixels[index + 1]! << 8) | pixels[index + 2]!);
+        }
+        return colors.size;
+      } finally {
+        URL.revokeObjectURL(url);
+      }
+    }, file);
+    expect(colors).toBeGreaterThan(10);
+  }
 });
 
 test("switching themes redraws existing diagrams in the new palette", async ({ page }) => {

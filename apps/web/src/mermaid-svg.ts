@@ -84,7 +84,9 @@ function scrubAttributes(element: Element): void {
   const tag = element.localName.toLowerCase();
   for (const attribute of [...element.attributes]) {
     const name = attribute.name.toLowerCase();
-    if (URL_ATTRIBUTES.has(name) || name.endsWith(":href")) {
+    if (name.startsWith("on")) {
+      element.removeAttribute(attribute.name);
+    } else if (URL_ATTRIBUTES.has(name) || name.endsWith(":href")) {
       if (!(name === "href" || name.endsWith(":href")) || !safeMermaidReference(tag, attribute.value)) {
         element.removeAttribute(attribute.name);
       }
