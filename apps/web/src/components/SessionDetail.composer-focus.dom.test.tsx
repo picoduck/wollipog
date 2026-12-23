@@ -26,6 +26,7 @@ import { focusSessionRequest } from "./SessionApproval.js";
 import {
   deleteComposerDraftIfMatches,
   loadComposerDraft,
+  saveComposerDraft,
   type ComposerDraft,
 } from "../composer-drafts.js";
 import type { ViewNavigation } from "../navigation.js";
@@ -7581,6 +7582,63 @@ for (const same of [false, true]) for (const when of ["before", "after"]) for (c
       }
       assert.deepEqual([edit.sent, edit.saved], [[], []]);
     } finally {
+      clearDurableQueuedEditRecovery(edit.scope);
+      await unmountFixture(fixture);
+    }
+  });
+});
+
+test("dismissing an unsaved queued edit leaves what another tab set aside, and one it stores just then waits for the next visit (#5423)", async () => {
+  await withMicrophone(async (voice) => {
+    const edit = await unsavedEditFixture(voice);
+    const { fixture } = edit;
+    const compact: QueuedPromptEditRecovery = {
+      edit: {
+        promptId: "queue-2", text: "Another message", images: [], editRevision: "qer_other",
+        displacedDraft: { text: "The other tab's draft", images: [] }, displacedDraftStoredSeparately: true,
+      },
+      draft: { text: "Changed in another tab", images: [] },
+      error: "Not confirmed",
+    };
+    const storage = localStorage;
+    const useStorage = (value: Pick<Storage, "length" | "key" | "getItem" | "setItem" | "removeItem">) =>
+      Object.defineProperty(globalThis, "localStorage", { value, configurable: true, writable: true });
+    try {
+      await clickQueuedEdit(fixture, "Edit Queued Message");
+      await edit.type("Changed here");
+      await edit.leave();
+      await edit.comeBack();
+      // The other tab's attachment is in the message draft it stored.
+      await saveComposerDraft(fixture.sessionId, "The other tab's draft", [submittedImage], fixture.instanceScope);
+      let published = false;
+      useStorage({
+        get length() { return storage.length; },
+        key: (index) => storage.key(index),
+        getItem: (key) => storage.getItem(key),
+        removeItem: (key) => storage.removeItem(key),
+        setItem: (key, value) => {
+          if (!published && value.includes('"kind":"tombstone"')) {
+            published = true;
+            saveDurableQueuedEditRecovery(edit.scope, compact);
+          }
+          storage.setItem(key, value);
+        },
+      });
+      await edit.press("Dismiss Recovery");
+      useStorage(storage);
+      assert.equal(published, true);
+      assert.equal(edit.composer(), "Unsent");
+      assert.equal(edit.strip(), undefined);
+      assert.deepEqual(loadDurableQueuedEditRecovery(edit.scope), compact);
+
+      await edit.leave();
+      await edit.comeBack();
+      assert.equal(edit.composer(), "Changed in another tab");
+      await edit.press("Dismiss Recovery");
+      assert.equal(edit.composer(), "The other tab's draft");
+      assert.equal(fixture.container.querySelectorAll(".attach-thumb").length, 1);
+    } finally {
+      useStorage(storage);
       clearDurableQueuedEditRecovery(edit.scope);
       await unmountFixture(fixture);
     }

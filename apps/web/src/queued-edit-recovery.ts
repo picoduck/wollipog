@@ -79,6 +79,8 @@ interface StoredQueuedEditRecoveryTombstone {
   instanceScope: string;
   accountKey?: string;
   sessionId?: string;
+  /** Clears this one stored operation, not everything up to `startedAt` (#5423). */
+  clears?: string;
   operationId: string;
   startedAt: number;
   expiresAt: number;
@@ -300,7 +302,8 @@ function parseTombstone(value: unknown): StoredQueuedEditRecoveryTombstone | nul
       typeof marker.startedAt !== "number" || !Number.isFinite(marker.startedAt) ||
       typeof marker.expiresAt !== "number" || !Number.isFinite(marker.expiresAt) ||
       (marker.target !== "instance" && (typeof marker.accountKey !== "string" || !marker.accountKey)) ||
-      (marker.target === "entry" && (typeof marker.sessionId !== "string" || !marker.sessionId))) return null;
+      (marker.target === "entry" && (typeof marker.sessionId !== "string" || !marker.sessionId)) ||
+      (marker.clears !== undefined && typeof marker.clears !== "string")) return null;
   return marker as StoredQueuedEditRecoveryTombstone;
 }
 
@@ -382,7 +385,10 @@ function recordIsSuppressed(
   record: StoredQueuedEditRecoveryRecord,
   tombstones: readonly StoredQueuedEditRecoveryTombstone[],
 ): boolean {
-  return tombstones.some((marker) => markerMatches(record, marker) && marker.startedAt >= record.startedAt);
+  return tombstones.some((marker) => markerMatches(record, marker) && (marker.clears === undefined
+    ? marker.startedAt >= record.startedAt
+    // The entry in the old format is what every later operation replaced.
+    : record.operationId === marker.clears || record.operationId === LEGACY_OPERATION_ID));
 }
 
 function makeTombstone(
@@ -416,8 +422,8 @@ function persistTombstone(
 const pendingTombstones = new Map<string, StoredQueuedEditRecoveryTombstone>();
 
 function pendingTombstoneKey(marker: Pick<StoredQueuedEditRecoveryTombstone,
-  "target" | "instanceScope" | "accountKey" | "sessionId">): string {
-  return JSON.stringify([marker.target, marker.instanceScope, marker.accountKey, marker.sessionId]);
+  "target" | "instanceScope" | "accountKey" | "sessionId" | "clears">): string {
+  return JSON.stringify([marker.target, marker.instanceScope, marker.accountKey, marker.sessionId, marker.clears]);
 }
 
 function removeRecordsSuppressedBy(
@@ -425,7 +431,7 @@ function removeRecordsSuppressedBy(
   storage: KeyValueStorage | undefined,
 ): void {
   for (const item of listRecords(marker.instanceScope, storage)) {
-    if (markerMatches(item.value, marker) && marker.startedAt >= item.value.startedAt) removeStored(item, storage);
+    if (recordIsSuppressed(item.value, [marker])) removeStored(item, storage);
   }
 }
 
@@ -639,7 +645,7 @@ export function loadDurableQueuedEditRecovery(
  */
 export function refreshDurableQueuedEditRecovery(
   scope: QueuedEditRecoveryScope,
-  expected: QueuedPromptEditRecovery,
+  expected: Pick<StoredQueuedEditRecoveryOperation, "operationId" | "recovery">,
   recovery: QueuedPromptEditRecovery,
   storage?: KeyValueStorage,
   now = Date.now(),
@@ -647,7 +653,8 @@ export function refreshDurableQueuedEditRecovery(
   const current = currentRecoveryRecord(scope, storage, now);
   const legacy = current ? undefined : legacyRecoveryEntry(scope, storage, now);
   if (!current && !legacy) return "stale";
-  if (!recoveriesMatch(current?.value.recovery ?? legacy!.recovery, expected)) return "conflict";
+  if ((current?.value.operationId ?? LEGACY_OPERATION_ID) !== expected.operationId ||
+      !recoveriesMatch(current?.value.recovery ?? legacy!.recovery, expected.recovery)) return "conflict";
 
   let refreshed: StoredQueuedEditRecoveryRecord = current
     ? {
@@ -741,7 +748,7 @@ export function ownStoredQueuedEditRecovery(key: string, stored: StoredQueuedEdi
   ownOperations.set(key, stored.operationId);
 }
 
-/** Forget a recovery that ended. Returns false when another tab's is stored, which stays. */
+/** Forget a recovery that ended. Returns false when another tab's is stored afterwards, which stays. */
 export function clearQueuedEditRecovery(
   key: string,
   scope: QueuedEditRecoveryScope,
@@ -752,12 +759,10 @@ export function clearQueuedEditRecovery(
   clearRuntimeQueuedEditRecovery(key);
   ownOperations.delete(key);
   const stored = storedQueuedEditRecovery(scope, storage, now);
-  if (!stored) return true;
-  if (stored.operationId !== own) return false;
-  // Marked at its own start, which any recovery stored over it is later than, so one that another tab
-  // stores right now stays.
-  clearSessionRecoveries(scope, stored.startedAt, storage, now);
-  return true;
+  if (stored && stored.operationId === own) {
+    clearSessionRecoveries(scope, stored.startedAt, storage, now, stored.operationId);
+  }
+  return storedQueuedEditRecovery(scope, storage, now) === undefined;
 }
 
 /** Returns the new operation's id. It replaces `replaces` and gives way to anything else stored. */
@@ -829,8 +834,12 @@ function clearSessionRecoveries(
   startedAt: number,
   storage: KeyValueStorage | undefined,
   now: number,
+  clears?: string,
 ): boolean {
-  const marker = makeTombstone("entry", scope, startedAt, now + QUEUED_EDIT_RECOVERY_MAX_AGE_MS);
+  const marker: StoredQueuedEditRecoveryTombstone = {
+    ...makeTombstone("entry", scope, startedAt, now + QUEUED_EDIT_RECOVERY_MAX_AGE_MS),
+    ...(clears === undefined ? {} : { clears }),
+  };
   const pendingKey = pendingTombstoneKey(marker);
   if (!persistTombstone(marker, storage)) {
     pendingTombstones.set(pendingKey, marker);

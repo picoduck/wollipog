@@ -378,6 +378,7 @@ import {
   type QueuedEditRecoveryScope,
   type QueuedPromptEditRecovery,
   type QueuedPromptEditState,
+  type StoredQueuedEditRecoveryOperation,
 } from "../queued-edit-recovery.js";
 import { queueHoldTrayView } from "../queue-hold-release.js";
 import { materializePromptImages } from "../prompt-image-materialization.js";
@@ -2374,6 +2375,12 @@ function SessionDetailLoaded({
     if (queuedEditRecoveryScope) otherRecoveryWaitsRef.current = !clearQueuedEditRecovery(key, queuedEditRecoveryScope);
     else clearRuntimeQueuedEditRecovery(key);
   }, [queuedEditRecoveryScope]);
+  // The message draft was stored before the edit set it aside. It is not stored again over what
+  // another tab has set aside for its own recovery since.
+  const saveDraftSetAside = async (draft: QueuedPromptEditState["displacedDraft"]): Promise<void> => {
+    if (otherRecoveryWaitsRef.current) draftDirty.current = false;
+    else await saveComposerDraft(sessionId, draft.text, draft.images, instanceScope);
+  };
   const restoreQueuedPromptEditRecovery = useCallback((
     recovery: QueuedPromptEditRecovery,
     pending: boolean,
@@ -2701,7 +2708,7 @@ function SessionDetailLoaded({
     if (queuedEditRecovery) {
       const finishRecoveryRestore = (
         candidate: QueuedPromptEditRecovery,
-        expectedDurableRecovery?: QueuedPromptEditRecovery,
+        expectedDurableRecovery?: StoredQueuedEditRecoveryOperation,
         ordinaryDraft?: ComposerDraft | null,
       ) => {
         if (cancelled) return;
@@ -2770,7 +2777,7 @@ function SessionDetailLoaded({
           if (displaced === undefined) return;
           finishRecoveryRestore(
             recoveryWithDisplacedDraft(queuedEditRecovery, displaced),
-            storedQueuedEdit,
+            storedOperation,
             displaced,
           );
         })();
@@ -2893,10 +2900,10 @@ function SessionDetailLoaded({
             );
             preserveDraftAfterLoad = false;
           }
-          if (queuedEditRecoveryScope) {
+          if (queuedEditRecoveryScope && storedOperation) {
             const refresh = refreshDurableQueuedEditRecovery(
               queuedEditRecoveryScope,
-              queuedEditRecovery,
+              storedOperation,
               restored,
             );
             if (refresh === "stale" || refresh === "conflict") {
@@ -7063,7 +7070,7 @@ function SessionDetailLoaded({
     replace(displaced.images);
     setHistIdx(-1);
     setError(null);
-    void saveComposerDraft(sessionId, displaced.text, displaced.images, instanceScope);
+    void saveDraftSetAside(displaced);
   };
 
   const useRecoveredQueuedEditAsNewMessage = async () => {
@@ -7217,7 +7224,7 @@ function SessionDetailLoaded({
       setProgrammaticComposerText(displaced.text);
       replace(displaced.images);
       setHistIdx(-1);
-      await saveComposerDraft(sessionId, displaced.text, displaced.images, instanceScope);
+      await saveDraftSetAside(displaced);
       window.requestAnimationFrame(focusComposerAtDraftEnd);
     } catch (cause) {
       // A departed view cannot display the failure, so retain the typed edit separately from its

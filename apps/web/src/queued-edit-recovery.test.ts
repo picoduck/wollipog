@@ -349,7 +349,7 @@ test("ending a recovery keeps one that another tab stores at that moment, and no
       storage.beforeSet = undefined;
       published = saveDurableQueuedEditRecovery(scope, other, storage, now);
     };
-    assert.equal(clearQueuedEditRecovery("tab", scope, storage, now), true);
+    assert.equal(clearQueuedEditRecovery("tab", scope, storage, now), false, "the other tab's is stored now");
     assert.equal(published, true);
     assert.deepEqual(loadDurableQueuedEditRecovery(scope, storage, now + 1), other);
     // The other tab ending its own does not bring back the older one either.
@@ -357,6 +357,30 @@ test("ending a recovery keeps one that another tab stores at that moment, and no
     assert.equal(clearQueuedEditRecovery("other", scope, storage, now + 1), true);
     assert.equal(loadDurableQueuedEditRecovery(scope, storage, now + 2), undefined);
   }
+});
+
+test("a recovery whose write began before another was stored and ended is kept (#5423)", () => {
+  const storage = new MemoryStorage();
+  const scope = { instanceScope: "local", accountKey: accountA, sessionId: "session-1" };
+  const other = { ...recovery, edit: { ...recovery.edit, promptId: "queue-2" } };
+  storage.beforeSet = () => {
+    storage.beforeSet = undefined;
+    assert.equal(updateStoredQueuedEditRecovery("quick tab", scope, recovery, storage, 1_000), true);
+    assert.equal(clearQueuedEditRecovery("quick tab", scope, storage, 1_001), true);
+  };
+  assert.equal(replaceStoredQueuedEditRecovery("slow tab", scope, other, storage, 1_000), true);
+  assert.deepEqual(loadDurableQueuedEditRecovery(scope, storage, 1_002), other);
+});
+
+test("a refresh does not write to a replacement with the same content (#5423)", () => {
+  const storage = new MemoryStorage();
+  const scope = { instanceScope: "local", accountKey: accountA, sessionId: "session-1" };
+  saveDurableQueuedEditRecovery(scope, recovery, storage, 1_000);
+  const read = storedQueuedEditRecovery(scope, storage, 1_001)!;
+  saveDurableQueuedEditRecovery(scope, recovery, storage, 1_002);
+  const replacement = storedQueuedEditRecovery(scope, storage, 1_003)!;
+  assert.equal(refreshDurableQueuedEditRecovery(scope, read, { ...recovery, error: "Late" }, storage, 1_004), "conflict");
+  assert.deepEqual(storedQueuedEditRecovery(scope, storage, 1_005), replacement);
 });
 
 test("page-lifetime recovery also requires the exact authenticated account", () => {
@@ -488,7 +512,7 @@ test("a delayed recovery refresh cannot outrank a clear that lands during its wr
     assert.equal(clearDurableQueuedEditRecovery(target, storage, 2_000), true);
   };
 
-  assert.equal(refreshDurableQueuedEditRecovery(target, recovery, refreshed, storage, 1_500), "stale");
+  assert.equal(refreshDurableQueuedEditRecovery(target, storedQueuedEditRecovery(target, storage, 1_400)!, refreshed, storage, 1_500), "stale");
   assert.equal(loadDurableQueuedEditRecovery(target, storage, 2_001), undefined);
 });
 
@@ -503,7 +527,7 @@ test("a recovery refresh retains logical ordering while updating derived content
       displacedDraft: { text: "Hydrated ordinary draft", images: [] },
     },
   };
-  assert.equal(refreshDurableQueuedEditRecovery(target, recovery, refreshed, storage, 1_500), "updated");
+  assert.equal(refreshDurableQueuedEditRecovery(target, storedQueuedEditRecovery(target, storage, 1_400)!, refreshed, storage, 1_500), "updated");
   assert.deepEqual(loadDurableQueuedEditRecovery(target, storage, 1_501), refreshed);
   assert.equal(loadDurableQueuedEditRecovery(
     target,
@@ -545,7 +569,7 @@ test("refreshing a legacy recovery migrates it without renewing its lease", () =
 
   assert.equal(refreshDurableQueuedEditRecovery(
     target,
-    legacyRecovery,
+    storedQueuedEditRecovery(target, storage, 1_400)!,
     refreshed,
     storage,
     1_500,
@@ -579,7 +603,7 @@ test("a delayed recovery refresh cannot replace a newer save", () => {
     assert.equal(saveDurableQueuedEditRecovery(target, newer, storage, 2_000), true);
   };
 
-  assert.equal(refreshDurableQueuedEditRecovery(target, recovery, refreshed, storage, 1_500), "stale");
+  assert.equal(refreshDurableQueuedEditRecovery(target, storedQueuedEditRecovery(target, storage, 1_400)!, refreshed, storage, 1_500), "stale");
   assert.deepEqual(loadDurableQueuedEditRecovery(target, storage, 2_001), newer);
 });
 
