@@ -75,7 +75,6 @@ import {
   sortSessionsForReminders,
   type ReminderInboxMode,
 } from "../session-reminders.js";
-import { SnoozeDialog } from "./SnoozeDialog.js";
 import { SessionContextMenu, type SessionContextMenuState } from "./SessionContextMenu.js";
 import { SessionsListWidthDivider, SessionsSplitDivider } from "./SessionsSplitDivider.js";
 import { readSessionsSplitGeometry, sessionsListRowsForRatio, type SessionsSplitGeometry } from "../sessions-split.js";
@@ -472,6 +471,21 @@ export function InboxView({
   const [creatingProject, setCreatingProject] = useState(false);
   const [reminderMode, setReminderMode] = useState<ReminderInboxMode>("ordinary");
   const [snoozeSessionId, setSnoozeSessionId] = useState<string | null>(null);
+  const [SnoozeDialog, setSnoozeDialog] = useState<typeof import("./SnoozeDialog.js")["SnoozeDialog"] | null>(null);
+  useEffect(() => {
+    if (!snoozeSessionId || SnoozeDialog) return;
+    let active = true;
+    // Mount the complete dialog together: a placeholder modal would move focus and expose an
+    // incomplete phone sheet before its choices and footer arrive.
+    void import("./SnoozeDialog.js").then((module) => {
+      if (active) setSnoozeDialog(() => module.SnoozeDialog);
+    }, () => {
+      if (!active) return;
+      setSnoozeSessionId(null);
+      showToast("The reminder dialog could not load. Reload the page to try again.", { tone: "error" });
+    });
+    return () => { active = false; };
+  }, [snoozeSessionId, SnoozeDialog, showToast]);
   const snoozeSessionTitle = useStoreSelector((state) =>
     snoozeSessionId ? sessionDisplayTitle(state.sessions.get(snoozeSessionId)?.title ?? "") : "");
   const snoozeReminder = useStoreSelector((state) =>
@@ -2545,7 +2559,7 @@ export function InboxView({
           {...(renameSession.returnFocusRef ? { returnFocusRef: renameSession.returnFocusRef } : {})}
         />
       )}
-      {snoozeSessionId && sessionRemindersSupported && (
+      {snoozeSessionId && sessionRemindersSupported && SnoozeDialog && (
         <SnoozeDialog
           key={snoozeSessionId}
           sessionTitle={snoozeSessionTitle}
