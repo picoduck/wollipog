@@ -3195,16 +3195,21 @@ test("managed discard verifies a changed checkout and names an unproved branch",
     execFileSync("git", [
       "-C", repo, "show-ref", "--verify", "--quiet", "refs/heads/agent/s_changed_branch",
     ]);
-    await waitForCondition(() => {
-      try {
-        execFileSync("git", [
-          "-C", repo, "show-ref", "--verify", "--quiet", "refs/heads/fix/merged-changed-branch",
-        ]);
-        return false;
-      } catch {
-        return true;
-      }
-    }, "the armed deletion intent did not reclaim the changed checkout branch");
+    // Ref disappearance precedes the post-delete occupancy check and HEAD/index lock release.
+    // Terminal receipts follow lock cleanup. Wait for both the recorded and changed branch's
+    // reclamations: either can hold checkout locks after the changed ref vanishes.
+    await waitForCondition(
+      () => {
+        const journal = new WorktreeCleanupJournal(dataDir);
+        const belongsToDiscard = (record: RetainedWorktreeRefRecord) =>
+          record.sessionId === "s_changed_branch" && record.worktreeId === merged.worktree.id;
+        return !journal.listRetainedRefs().some(belongsToDiscard) &&
+          journal.retainedRefHistory().some((record) => belongsToDiscard(record) &&
+            record.branch === "fix/merged-changed-branch" && record.state === "completed" &&
+            record.terminalReason === "deleted");
+      },
+      "the armed deletion intent did not finish reclaiming the changed checkout branch",
+    );
     assert.throws(() => execFileSync("git", [
       "-C", repo, "show-ref", "--verify", "--quiet", "refs/heads/fix/merged-changed-branch",
     ]));
