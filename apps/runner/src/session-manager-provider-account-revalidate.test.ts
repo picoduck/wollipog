@@ -4,7 +4,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import type { ProviderAccountDefinition, ProviderAccountSelectionRecord, SessionLaunchSpec, SubscriptionUsageSnapshot } from "@wollipog/protocol";
-import { bindSessionProviderAccount } from "./provider-accounts.js";
+import {
+  bindSessionProviderAccount,
+  providerAccountInventories,
+  sessionStoreProviderAccountCooldowns,
+} from "./provider-accounts.js";
 import { SessionManager, type DurableCommandLifecycle, type ProviderAccountResolver } from "./session-manager.js";
 import { SessionStore, type SessionMeta } from "./session-store.js";
 
@@ -37,7 +41,7 @@ function harness(accounts: ProviderAccountDefinition[], usage: SubscriptionUsage
   };
   internals.providerAccounts = () => accounts;
   internals.subscriptionUsageInventory = () => usage;
-  return { manager, internals, cleanup: () => { manager.shutdownAll(); rmSync(root, { recursive: true, force: true }); }, repo: (() => { const repo = join(root, "repo"); mkdirSync(repo); return repo; })() };
+  return { manager, store, internals, cleanup: () => { manager.shutdownAll(); rmSync(root, { recursive: true, force: true }); }, repo: (() => { const repo = join(root, "repo"); mkdirSync(repo); return repo; })() };
 }
 
 test("a policy-chosen account that is still usable binds at launch", () => {
@@ -95,4 +99,59 @@ test("a retry of an accepted launch keeps its recorded account without another r
     providerCredentialHome: "/homes/person" } as SessionMeta;
   const bound = bindSessionProviderAccount(prior, spec(), () => { throw new Error("an accepted launch never resolves again"); });
   assert.equal(bound?.id, CHOSEN.id);
+});
+
+test("a durably tombstoned session holding the sole active cooldown does not block policy-selected launch revalidation (#5422)", () => {
+  const { store, internals, cleanup } = harness([CHOSEN]);
+  try {
+    const inventories = providerAccountInventories(
+      () => [CHOSEN],
+      (accountIds, now, preloaded) => sessionStoreProviderAccountCooldowns(store, accountIds, now, preloaded),
+    );
+    internals.providerAccounts = () => inventories.forSelection();
+
+    const makeSession = (sessionId: string, cooldownUntil: number): SessionMeta => ({
+      sessionId,
+      agentId: "claude",
+      workspaceId: "repo",
+      repoPath: "/repo",
+      worktreePath: null,
+      driver: "claude-code",
+      command: "claude",
+      args: [],
+      env: {},
+      context: { kind: "native" },
+      agentSessionId: null,
+      status: "idle",
+      title: sessionId,
+      config: { model: "default" },
+      tokensIn: 0,
+      tokensOut: 0,
+      costUsd: 0,
+      preview: null,
+      pendingApproval: null,
+      seq: 0,
+      createdAt: 1_000,
+      updatedAt: 1_000,
+      automaticProviderAccountCooldowns: { [CHOSEN.id]: cooldownUntil },
+    });
+
+    const cooldownUntil = Date.now() + 60_000;
+    store.create(makeSession("s_tombstoned_cooldown", cooldownUntil));
+    assert.throws(() => internals.resolveNewProviderAccountBinding(spec()), /recently hit a usage limit/u);
+
+    // Tombstone the session while leaving its directory on disk (matching SessionManager.delete() before remove()).
+    store.markDeleted("s_tombstoned_cooldown");
+    assert.equal(store.has("s_tombstoned_cooldown"), true);
+    assert.ok(store.listSessions().some((meta) => meta.sessionId === "s_tombstoned_cooldown"));
+    assert.equal(inventories.forSelection()[0]?.selectionCooldownUntil, undefined);
+    assert.equal(inventories.forSelection(store.listSessions())[0]?.selectionCooldownUntil, undefined);
+    assert.equal(internals.resolveNewProviderAccountBinding(spec())?.id, CHOSEN.id);
+
+    // A live session with an active cooldown still enforces launch revalidation.
+    store.create(makeSession("s_live_cooldown", cooldownUntil));
+    assert.equal(inventories.forSelection()[0]?.selectionCooldownUntil, cooldownUntil);
+    assert.equal(inventories.forSelection(store.listSessions())[0]?.selectionCooldownUntil, cooldownUntil);
+    assert.throws(() => internals.resolveNewProviderAccountBinding(spec()), /recently hit a usage limit/u);
+  } finally { cleanup(); }
 });

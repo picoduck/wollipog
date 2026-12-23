@@ -230,12 +230,13 @@ import {
   providerAccountEnvironment,
   providerForDriver,
   probeProviderAccountsForDiscovery,
-  providerAccountCooldownUntil,
   providerAccountInventories,
   projectProviderAccountDiscoveryReadiness,
   selectProviderAccount,
   selectProviderAccountForDiscovery,
+  sessionStoreProviderAccountCooldowns,
   skillReconciliationProviderAccountPlan,
+  type ProviderAccountCooldownStore,
 } from "./provider-accounts.js";
 import { providerHomeLaunchRefusal } from "./provider-home-launch-refusal.js";
 import { providerReadinessObservation, mergeInstallationAndAccountReadiness } from "./provider-readiness.js";
@@ -864,7 +865,7 @@ const providerAccountReadiness = new Map<string, NonNullable<ProviderAccountDefi
 /** How each account's provider status check says it bills, from its latest probe (#4353). */
 const providerAccountBilling = new Map<string, import("@wollipog/protocol").ProviderAccountBilling>();
 /** Assigned once the session store opens; an inventory sent before then has no cooldowns to report. */
-let providerAccountSessionStore: Pick<SessionStore, "listSessions"> | undefined;
+let providerAccountSessionStore: ProviderAccountCooldownStore | undefined;
 
 function projectedProviderAccounts(): ProviderAccountDefinition[] {
   // A v225 control plane sees each account's profile and its access; an older one never sees a
@@ -881,16 +882,8 @@ function projectedProviderAccounts(): ProviderAccountDefinition[] {
 }
 
 const { forSelection: providerAccountsForControlPlane, forUsage: providerAccountsForUsage } =
-  providerAccountInventories(projectedProviderAccounts, (accountIds, now, preloadedSessions) => {
-    const sessions = preloadedSessions ?? providerAccountSessionStore?.listSessions();
-    const cooldowns = new Map<string, number>();
-    if (!sessions) return cooldowns;
-    for (const accountId of accountIds) {
-      const until = providerAccountCooldownUntil(sessions, accountId, now);
-      if (until !== undefined) cooldowns.set(accountId, until);
-    }
-    return cooldowns;
-  });
+  providerAccountInventories(projectedProviderAccounts, (accountIds, now, preloadedSessions) =>
+    sessionStoreProviderAccountCooldowns(providerAccountSessionStore, accountIds, now, preloadedSessions));
 
 /** Re-send the account inventory after a profile change; before discovery completes the next
  * discovery result carries it, and an early agents_updated would read as "discovery done". */
