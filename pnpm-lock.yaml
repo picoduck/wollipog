@@ -303,6 +303,9 @@ importers:
 
   apps/web:
     dependencies:
+      '@mermaid-js/core':
+        specifier: 13.0.0
+        version: 13.0.0
       '@tanstack/react-virtual':
         specifier: 3.14.34
         version: 3.14.34(react-dom@19.3.1(react@19.3.1))(react@19.3.1)

@@ -251,6 +251,9 @@ test("an inline diagram keeps its proportions under the height cap", () => {
   const tall = mermaidInlineSize({ width: 300, height: 3_000 });
   assert.equal(tall.height, MERMAID_INLINE_MAX_HEIGHT);
   assert.equal(tall.width, 56);
+  const thin = mermaidInlineSize({ width: 166, height: 3_107 });
+  assert.ok(thin.height <= MERMAID_INLINE_MAX_HEIGHT);
+  assert.ok(Math.abs(thin.width / thin.height - 166 / 3_107) < Number.EPSILON);
 });
 
 test("a diagram's accessible name says what kind it is, then its title", () => {

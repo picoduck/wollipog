@@ -13,6 +13,7 @@
     "typecheck": "tsc --noEmit && tsc -p tsconfig.test.json"
   },
   "dependencies": {
+    "@mermaid-js/core": "13.0.0",
     "@tanstack/react-virtual": "3.14.34",
     "@tauri-apps/api": "^2.13.0",
     "@wollipog/protocol": "workspace:*",

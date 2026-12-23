@@ -152,9 +152,9 @@ export function mermaidConfig(palette: MermaidPalette): Record<string, unknown> 
     logLevel: 5,
     arrowMarkerAbsolute: false,
     theme: "base",
-    // v13 defaults to uniform 180px nodes. Content-sized nodes keep narrow transcripts
-    // from shrinking every label just to fit the extra empty space.
-    flowchart: { minNodeWidth: 0 },
+    // Avoid v13's uniform 180px boxes without making tall chains thinner than v12.
+    flowchart: { minNodeWidth: 90, rankSpacing: 30 },
+    mindmap: { layout: "wollipog-mindmap", padding: 5 },
     darkMode: dark,
     fontFamily: palette.fontFamily,
     themeVariables: {

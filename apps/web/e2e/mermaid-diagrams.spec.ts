@@ -139,6 +139,56 @@ test("directives cannot loosen rendering, and nothing in a diagram loads from an
   expect(violations.every((text) => /evidence\.example/.test(text))).toBe(true);
 });
 
+for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 844 }]) {
+  test(`a large diagram keeps its turn footer and controls visible after rendering at ${viewport.width}px`, async ({ page }) => {
+    await page.setViewportSize(viewport);
+    const path = viewPath({ name: "assistants", threadId: "thr_triage" });
+    await page.goto(`/assistants-e2e.html?streaming-reply&path=${encodeURIComponent(path)}`);
+    await expect(page.getByText("What did you find in the tracker review?", { exact: true })).toBeVisible();
+    const source = "flowchart TD\n" + Array.from({ length: 40 }, (_, i) => ` N${i}[Stage ${i + 1}] --> N${i + 1}`).join("\n");
+    await page.evaluate((text) => {
+      const feed = (window as unknown as { assistantsReplyChunk(text: string, settle: boolean): void }).assistantsReplyChunk;
+      feed(text, false);
+      feed("", true);
+    }, `Large review pipeline:\n\n\`\`\`mermaid\n${source}\n\`\`\`\n`);
+    const diagram = diagrams(page).last();
+    await expect(diagram).toHaveAttribute("data-diagram-state", "rendered");
+    const footer = page.locator(".tl-turn-footer").last();
+    await expect(footer).toBeInViewport({ ratio: 1 });
+    await diagram.scrollIntoViewIfNeeded();
+    await expect(footer).toBeInViewport({ ratio: 1 });
+    await expect(diagram.getByRole("button", { name: "Expand Diagram" })).toBeInViewport({ ratio: 1 });
+    // At the inline height cap, the chain's nodes must retain their v12 size. This guards
+    // against a layout change squeezing the entire chain into a thinner vertical strip.
+    const nodeWidth = await diagram.locator("img").evaluate((image: HTMLImageElement) => {
+      const svg = new DOMParser().parseFromString(decodeURIComponent(image.src.split(",")[1]!), "image/svg+xml");
+      const node = svg.querySelector(".node rect")!;
+      return Number(node.getAttribute("width")) * image.getBoundingClientRect().width / image.naturalWidth;
+    });
+    expect(nodeWidth).toBeGreaterThanOrEqual(26);
+    await expectPageNoHorizontalOverflow(page);
+  });
+
+  test(`mindmap labels stay readable and timeline and pie render at ${viewport.width}px`, async ({ page }) => {
+    await page.setViewportSize(viewport);
+    await openTranscript(page, "?gallery");
+    for (const index of [7, 8, 9]) {
+      const diagram = diagrams(page).nth(index);
+      await diagram.scrollIntoViewIfNeeded();
+      await expect(diagram).toHaveAttribute("data-diagram-state", "rendered");
+      await expect(diagram.getByRole("radio", { name: "Diagram", exact: true })).toBeVisible();
+    }
+    const mindmap = diagrams(page).nth(7);
+    await mindmap.scrollIntoViewIfNeeded();
+    const labelSize = await mindmap.locator("img").evaluate((image: HTMLImageElement) => {
+      const svg = new DOMParser().parseFromString(decodeURIComponent(image.src.split(",")[1]!), "image/svg+xml");
+      return Number.parseFloat(svg.documentElement.getAttribute("font-size")!) * image.getBoundingClientRect().width / image.naturalWidth;
+    });
+    expect(labelSize).toBeGreaterThanOrEqual(11);
+    await expectPageNoHorizontalOverflow(page);
+  });
+}
+
 test("a transcript without diagrams never loads the renderer", async ({ page }) => {
   const requested: string[] = [];
   page.on("request", (request) => requested.push(request.url()));

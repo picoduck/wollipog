@@ -13,6 +13,7 @@ import {
   type MermaidFrameResult,
 } from "./mermaid-config.js";
 import { safeMermaidReference, sanitizeMermaidSvg } from "./mermaid-svg.js";
+import { transcriptMindmapLayout } from "./mermaid-layout.js";
 
 /**
  * The Mermaid renderer (#5305), built as its own classic script (see `mermaid-frame-url.ts`) and
@@ -28,6 +29,7 @@ import { safeMermaidReference, sanitizeMermaidSvg } from "./mermaid-svg.js";
 const purify = createDOMPurify(window);
 // Only this frame's realm: the page's own dates are never counted.
 const dateSteps = limitDateSteps(Date.prototype, MERMAID_MAX_DATE_STEPS);
+mermaid.registerLayoutLoaders([transcriptMindmapLayout]);
 
 function isRequest(value: unknown): value is MermaidFrameRequest {
   if (!value || typeof value !== "object") return false;
