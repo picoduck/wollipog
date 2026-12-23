@@ -7588,7 +7588,7 @@ for (const same of [false, true]) for (const when of ["before", "after"]) for (c
   });
 });
 
-test("dismissing an unsaved queued edit leaves what another tab set aside, and one it stores just then waits for the next visit (#5423)", async () => {
+test("a recovery another tab stores while an unsaved queued edit is dismissed waits for the next visit, with what it set aside (#5423)", async () => {
   await withMicrophone(async (voice) => {
     const edit = await unsavedEditFixture(voice);
     const { fixture } = edit;

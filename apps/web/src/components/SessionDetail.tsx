@@ -2367,18 +2367,19 @@ function SessionDetailLoaded({
   if (queuedEditSaveInFlight) {
     queuedEditSaveWatchedRef.current = { key: mutationKey, submissionId: queuedEditSaveInFlight };
   }
-  // Another tab's recovery outlived the one this view ended. It is offered the next time the session
-  // is opened, not over the message the person just went back to.
-  const otherRecoveryWaitsRef = useRef(false);
+  // Once this view has ended a recovery, another tab's is offered the next time the session is opened,
+  // not over the message the person just went back to.
+  const recoveryEndedRef = useRef(false);
   const clearQueuedPromptEditRecovery = useCallback((key: string): void => {
     queuedEditSaveWatchedRef.current = null;
-    if (queuedEditRecoveryScope) otherRecoveryWaitsRef.current = !clearQueuedEditRecovery(key, queuedEditRecoveryScope);
+    recoveryEndedRef.current = true;
+    if (queuedEditRecoveryScope) clearQueuedEditRecovery(key, queuedEditRecoveryScope);
     else clearRuntimeQueuedEditRecovery(key);
   }, [queuedEditRecoveryScope]);
   // The message draft was stored before the edit set it aside. It is not stored again over what
   // another tab has set aside for its own recovery since.
   const saveDraftSetAside = async (draft: QueuedPromptEditState["displacedDraft"]): Promise<void> => {
-    if (otherRecoveryWaitsRef.current) draftDirty.current = false;
+    if (queuedEditRecoveryScope && loadDurableQueuedEditRecovery(queuedEditRecoveryScope)) draftDirty.current = false;
     else await saveComposerDraft(sessionId, draft.text, draft.images, instanceScope);
   };
   const restoreQueuedPromptEditRecovery = useCallback((
@@ -2601,7 +2602,7 @@ function SessionDetailLoaded({
     const hydrationKeyChanged = draftHydrationKeyRef.current !== mutationKey;
     if (hydrationKeyChanged) {
       draftHydrationKeyRef.current = mutationKey;
-      otherRecoveryWaitsRef.current = false;
+      recoveryEndedRef.current = false;
       draftDirty.current = false;
       composerComposingRef.current = false;
       draftHydratedSessionRef.current = null;
@@ -2621,7 +2622,7 @@ function SessionDetailLoaded({
     const runtimeQueuedEdit = queuedEditRecoveryScope
       ? loadRuntimeQueuedEditRecovery(mutationKey, queuedEditRecoveryScope.accountKey)
       : undefined;
-    const storedOperation = queuedEditRecoveryScope && !otherRecoveryWaitsRef.current
+    const storedOperation = queuedEditRecoveryScope && !recoveryEndedRef.current
       ? storedQueuedEditRecovery(queuedEditRecoveryScope)
       : undefined;
     const storedQueuedEdit = storedOperation?.recovery;
@@ -2836,7 +2837,7 @@ function SessionDetailLoaded({
     const runtimeQueuedEdit = queuedEditRecoveryScope
       ? loadRuntimeQueuedEditRecovery(mutationKey, queuedEditRecoveryScope.accountKey)
       : undefined;
-    const storedOperation = queuedEditRecoveryScope && !runtimeQueuedEdit && !otherRecoveryWaitsRef.current
+    const storedOperation = queuedEditRecoveryScope && !runtimeQueuedEdit && !recoveryEndedRef.current
       ? storedQueuedEditRecovery(queuedEditRecoveryScope)
       : undefined;
     let toOwn = storedOperation;

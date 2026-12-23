@@ -605,6 +605,10 @@ test("a delayed recovery refresh cannot replace a newer save", () => {
 
   assert.equal(refreshDurableQueuedEditRecovery(target, storedQueuedEditRecovery(target, storage, 1_400)!, refreshed, storage, 1_500), "stale");
   assert.deepEqual(loadDurableQueuedEditRecovery(target, storage, 2_001), newer);
+  // The late write put the older one back in storage. It does not return once the newer one ends (#5423).
+  ownStoredQueuedEditRecovery("tab", storedQueuedEditRecovery(target, storage, 2_001)!);
+  assert.equal(clearQueuedEditRecovery("tab", target, storage, 2_002), true);
+  assert.equal(loadDurableQueuedEditRecovery(target, storage, 2_003), undefined);
 });
 
 test("malformed persisted recovery is rejected before it reaches the composer", () => {
