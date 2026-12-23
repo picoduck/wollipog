@@ -91,7 +91,7 @@ function fixture(t: TestContext) {
     config: { runnerId: "fixture", controlPlaneUrl: "inert", token: "", providerAccounts: [] }, metadata: { agents: [] },
     WebSocket: InertSocket, validateControlPlaneUrl: (url: string) => url, allowInsecureTransport: false,
     agentsForControlPlane: () => [], providerAccountsForControlPlane: () => [], registrationSessionSnapshots: () => [],
-    store: { listSessions: () => [] }, projectedProviderAccounts: () => [],
+    store: { registrationSessions: () => [] },
     providerProfileGrants: { reportedProfileIds: () => [] },
     PROTOCOL_VERSION, parseMessage, runnerSupportsProtocol, reviewRetirementPeerRefusal, antigravitySetupForControlPlane,
     randomUUID, setTimeout, clearTimeout,
@@ -180,10 +180,10 @@ function registerFrameFixture(t: TestContext, accounts: ProviderAccountDefinitio
     const cooldown = providerAccountCooldownUntil(preloaded ?? store.listSessions(), id, now);
     return cooldown === undefined ? [] : [[id, cooldown] as const];
   })));
-  Object.assign(f.scope, { store, registrationSessionSnapshots, projectedProviderAccounts: () => accounts,
-    providerAccountsForControlPlane: inventories.forSelection });
+  Object.assign(f.scope, { store, registrationSessionSnapshots, providerAccountsForControlPlane: inventories.forSelection });
   f.scope.sessions.registrationSessionSnapshots = manager.registrationSessionSnapshots.bind(manager);
-  const scans = t.mock.method(store, "listSessions");
+  // Every whole-store scan starts by listing the session directories.
+  const scans = t.mock.method(store as unknown as { sessionDirectoryIds(): string[] }, "sessionDirectoryIds");
   const reads = t.mock.method(store, "readMeta");
   const registerFrame = () => {
     scans.mock.resetCalls();
@@ -205,24 +205,26 @@ function registerFrameFixture(t: TestContext, accounts: ProviderAccountDefinitio
 test("each register frame reads the session store once and reflects changes made since the last one (#5371)", async t => {
   const { store, sessionsRoot, meta, until, registerFrame } = registerFrameFixture(t,
     [{ id: "work", label: "Work", provider: "codex", authStatus: "authenticated" }]);
-  assert.deepEqual(registerFrame(), { scans: 1, reads: 3, cooldown: until, sessions: [["s_a", "s_a"], ["s_b", "s_b"]] },
-    "one read per stored session; the deleted session is withheld and the rest keep creation order");
+  assert.deepEqual(registerFrame(), { scans: 1, reads: 2, cooldown: until, sessions: [["s_a", "s_a"], ["s_b", "s_b"]] },
+    "one read per session; the deleted session is withheld and the rest keep creation order");
 
   // Written by another process between connections, so the next frame must not reuse the last scan.
   const other = new SessionStore(sessionsRoot);
   other.patchMeta("s_b", { title: "Renamed Elsewhere", automaticProviderAccountCooldowns: { work: until + 5_000 } });
   other.create(meta("s_c", 4));
   store.markDeleted("s_a");
-  assert.deepEqual(registerFrame(), { scans: 1, reads: 4, cooldown: until + 5_000,
+  assert.deepEqual(registerFrame(), { scans: 1, reads: 2, cooldown: until + 5_000,
     sessions: [["s_b", "Renamed Elsewhere"], ["s_c", "s_c"]] }, "a reconnect reads the store again");
 });
 
-test("a deleted session whose history reset cannot be recovered does not stop a runner without accounts from registering (#5371)", async t => {
-  const { sessionsRoot, registerFrame } = registerFrameFixture(t, []);
-  writeFileSync(join(sessionsRoot, "s_deleted", "events.reset.json"), "{");
-  assert.deepEqual(registerFrame(), { scans: 0, reads: 2, cooldown: undefined, sessions: [["s_a", "s_a"], ["s_b", "s_b"]] },
-    "no cooldown is needed, so the snapshots' own scan runs and never reads the deleted session");
-});
+for (const accounts of [[], [{ id: "work", label: "Work", provider: "codex", authStatus: "authenticated" }]] satisfies ProviderAccountDefinition[][]) {
+  test(`a damaged deleted session does not stop a runner with ${accounts.length} provider accounts from registering (#5371)`, async t => {
+    const { sessionsRoot, until, registerFrame } = registerFrameFixture(t, accounts);
+    writeFileSync(join(sessionsRoot, "s_deleted", "events.reset.json"), "{");
+    assert.deepEqual(registerFrame(), { scans: 1, reads: 2, cooldown: accounts.length ? until : undefined,
+      sessions: [["s_a", "s_a"], ["s_b", "s_b"]] }, "the deleted session is never read");
+  });
+}
 
 test("a Google Antigravity setup that changes before the registered reply is published even when session recovery throws", async t => {
   const f = fixture(t);

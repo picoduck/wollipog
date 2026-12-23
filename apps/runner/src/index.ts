@@ -5080,10 +5080,8 @@ function connect(): void {
     if (ws !== socket) return;
     log("connected — registering");
     // One session-store scan per register frame, read here so every reconnect sees current metadata
-    // (#5371). The account cooldowns and the session snapshots below share it. With no account to
-    // report there is no cooldown to look up, so the snapshots scan alone: that scan never reads a
-    // deleted session, and one that cannot be read must not stop the runner from registering.
-    const storedSessions = projectedProviderAccounts().length ? store.listSessions() : undefined;
+    // (#5371). The account cooldowns and the session snapshots below share it.
+    const storedSessions = store.registrationSessions();
     const register: RegisterMessage = {
       type: "register",
       token: config.token,

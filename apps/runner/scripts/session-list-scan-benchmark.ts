@@ -68,7 +68,7 @@ try {
     const times: number[] = [];
     for (let i = 0; i < WARM_SCANS; i++) {
       const start = performance.now();
-      const stored = store.listSessions();
+      const stored = shared ? store.registrationSessions() : store.listSessions();
       for (const accountId of ["codex-1", "codex-2", "claude-1", "claude-2"]) providerAccountCooldownUntil(stored, accountId, now);
       store.registrationSnapshots(shared ? stored : undefined);
       times.push(performance.now() - start);

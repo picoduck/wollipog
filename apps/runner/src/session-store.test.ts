@@ -410,7 +410,7 @@ test("registration keeps history neutral until a negotiated wire generation is p
     assert.equal(firstRegister.seq, 0);
     assert.equal(firstRegister.historyEpoch, undefined);
     assert.deepEqual(reconnectRegister, firstRegister, "reconnect does not fabricate another generation");
-    assert.deepEqual(store.registrationSnapshots(store.listSessions()), [firstRegister],
+    assert.deepEqual(store.registrationSnapshots(store.registrationSessions()), [firstRegister],
       "a caller's own scan gives the same register snapshots (#5371)");
 
     const v86 = store.projectSnapshotForProtocol(exact, 86);
