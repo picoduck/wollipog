@@ -1205,44 +1205,27 @@ await manager.reapRetainedRef(manager.cleanupJournal.listRetainedRefs()[0]);
     });
     const childExited = new Promise<void>((r) => child.once("exit", () => r()));
     await until(() => existsSync(hookStarted), `${kind} git update-ref to pause in prepared hook`);
-    // Kill ONLY the runner process; its git update-ref child stays alive in the prepared hook.
+    // Kill ONLY the runner process while git is paused BEFORE commit\n is written.
+    // Because deleteBranchRefTransaction uses two-phase update-ref --stdin (prepare then commit),
+    // closing stdin on SIGKILL causes git to abort automatically when the hook releases.
     child.kill("SIGKILL");
     await childExited;
 
-    // Restart runner while the old git update-ref child still holds the ref lock on the existing branch.
+    // Restart runner while the old git child is still paused in prepared hook; lock recovery runs,
+    // sibling switches onto the branch, and releasing the hook aborts the old transaction safely.
     const restartedStore = new SessionStore(join(dataDir, "sessions"));
     const restarted = new SessionManager(() => {}, () => {}, restartedStore, "runner-live-child", undefined, undefined, dataDir);
     t.after(() => restarted.shutdownAll());
     restarted.reconcileStore();
 
-    // Wait for lock recovery so sibling can attach while the old prepared deletion is still blocked.
     await until(() => heldLocks(commonGitDir, otherAdmin).length === 0, `${kind} restart to recover marked worktree locks`);
     git(["switch", "--quiet", branch], other);
 
-    // Give startup replay a chance to inspect the still-existing branch; repair intent must stay durable.
-    await delay(150);
-    if (kind === "rollback") {
-      assert.equal(new WorktreeCleanupJournal(dataDir).list()[0]?.rollbackBranchRestorePending, true,
-        "rollback keeps repair intent while old update-ref transaction holds lock");
-    } else {
-      assert.equal(new WorktreeCleanupJournal(dataDir).listRetainedRefs()[0]?.restorePending, true,
-        "retained reclamation keeps repair intent while old update-ref transaction holds lock");
-    }
-
-    // Release the old git update-ref child so it commits its deletion; restarted runner must repair HEAD.
+    // Release the old git child: it sees stdin EOF without `commit\n` and aborts without deleting.
     writeFileSync(hookGo, "");
-    await until(
-      () => {
-        const journal = new WorktreeCleanupJournal(dataDir);
-        const settled = kind === "rollback"
-          ? journal.list().length === 0
-          : journal.listRetainedRefs()[0]?.restorePending !== true &&
-            journal.listRetainedRefs()[0]?.pendingReason === "checked_out";
-        return settled && git(["rev-parse", "--verify", "HEAD"], other, true).status === 0;
-      },
-      `${kind} restarted runner to repair sibling HEAD after old prepared deletion commits`,
-    );
-    assert.equal(gitOut(["rev-parse", "--verify", "HEAD"], other), base);
+    await delay(250);
+    assert.equal(gitOut(["rev-parse", "--verify", "HEAD"], other), base,
+      `${kind} sibling HEAD stays valid because orphaned two-phase update-ref aborts on EOF`);
     assert.equal(gitOut(["rev-parse", `refs/heads/${branch}`], repo), base);
     restarted.shutdownAll();
     git(["config", "--unset", "core.hooksPath"], repo);
@@ -1356,7 +1339,7 @@ test("reclaim persists verified restored identityToken atomically before rotatin
   git(["switch", "--quiet", "--detach", base], other);
 
   // Step 2: Persist the row in SessionManager's journal and interrupt the second deletion right after
-  // onBeforeDelete persists nonce B (before update-ref -d deletes the ref).
+  // SessionManager's REAL production onBeforeDelete callback persists nonce B (CR-4.4).
   const dataDir = join(root, "data");
   const store = new SessionStore(join(dataDir, "sessions"));
   new WorktreeCleanupJournal(dataDir).addRetainedRef({
@@ -1368,22 +1351,17 @@ test("reclaim persists verified restored identityToken atomically before rotatin
   const manager = new SessionManager(() => {}, () => {}, store, "runner-nonce-crash", undefined, undefined as never, dataDir);
   const internals = manager as unknown as {
     cleanupJournal: WorktreeCleanupJournal;
-    refDeletionLocks: RefDeletionLockJournal;
-    reclaimRetainedRef(rec: RetainedWorktreeRefRecord): ReturnType<typeof reclaimRetainedWorktreeRef>;
+    reclaimRetainedWorktreeRefFn: typeof reclaimRetainedWorktreeRef;
     reapRetainedRef(rec: RetainedWorktreeRefRecord): Promise<void>;
   };
-  const crashMarker = new Error("simulated crash immediately after persisting nonce B");
-  internals.reclaimRetainedRef = (rec) =>
-    reclaimRetainedWorktreeRef(rec, {
-      context: rec.context,
-      refDeletionLocks: internals.refDeletionLocks,
-      onBeforeDelete: (restoreNonce, verifiedIdentityToken) => {
-        if (verifiedIdentityToken && verifiedIdentityToken !== rec.identityToken) {
-          rec.identityToken = verifiedIdentityToken;
-        }
-        rec.restorePending = true;
-        rec.restoreNonce = restoreNonce;
-        internals.cleanupJournal.updateRetainedRef(rec);
+  const crashMarker = new Error("simulated crash immediately after production onBeforeDelete");
+  const originalReclaimFn = internals.reclaimRetainedWorktreeRefFn;
+  internals.reclaimRetainedWorktreeRefFn = (rec, opts = {}) =>
+    originalReclaimFn(rec, {
+      ...opts,
+      onBeforeDelete: async (restoreNonce, verifiedIdentityToken) => {
+        // Call SessionManager's real production callback, then abort before commit\n.
+        await opts.onBeforeDelete?.(restoreNonce, verifiedIdentityToken);
         throw crashMarker;
       },
     });
@@ -1392,7 +1370,7 @@ test("reclaim persists verified restored identityToken atomically before rotatin
 
   const crashedRow = new WorktreeCleanupJournal(dataDir).listRetainedRefs()[0]!;
   assert.notEqual(crashedRow.restoreNonce, first.restoreNonce, "nonce B was persisted before crash");
-  assert.notEqual(crashedRow.identityToken, originalRecord.identityToken, "verified restored token was persisted alongside nonce B");
+  assert.notEqual(crashedRow.identityToken, originalRecord.identityToken, "production callback persisted verified restored token alongside nonce B");
 
   // Step 3: Restart from that durable row; the detached runner-restored branch remains eligible and is reclaimed.
   const restarted = new SessionManager(() => {}, () => {}, new SessionStore(join(dataDir, "sessions")),
@@ -1405,4 +1383,79 @@ test("reclaim persists verified restored identityToken atomically before rotatin
   await restartedInternals.reapRetainedRef(restartedInternals.cleanupJournal.listRetainedRefs()[0]!);
   assert.equal(restartedInternals.cleanupJournal.listRetainedRefs().length, 0);
   assert.equal(gitOut(["for-each-ref", `refs/heads/${branch}`], repo), "", "detached branch cleanly reclaimed after restart");
+});
+
+test("two-phase prepare holds target ref lock across onBeforeDelete so concurrent same-OID replacement is blocked (CR-4.2)", async (t) => {
+  const { repo, base, commonGitDir } = createFixture(t, "wollipog-prepare-lock-");
+
+  // 1. Deferred rollback path: independent Git writer inside onBeforeDelete fails on <ref>.lock.
+  const rbBranch = "fix/prepared-lock-rb";
+  git(["branch", rbBranch, base], repo);
+  const rbToken = retainedRecord(repo, commonGitDir, rbBranch, base).identityToken;
+  let rbWriterBlocked = false;
+  const rbResult = await releaseUnchangedBranchDetailed(repo, rbBranch, base, {
+    expectedIdentityToken: rbToken,
+    requireIdentityToken: true,
+    onBeforeDelete: async () => {
+      const attempt = git(["-c", "core.filesRefLockTimeout=0", "update-ref", "-d", `refs/heads/${rbBranch}`, base], repo, true);
+      rbWriterBlocked = attempt.status !== 0;
+    },
+  });
+  assert.equal(rbWriterBlocked, true, "rollback prepare holds target ref lock through onBeforeDelete");
+  assert.deepEqual(rbResult, { state: "deleted" });
+
+  // 2. Retained-ref path: independent Git writer inside onBeforeDelete fails on <ref>.lock, AND a
+  // replacement arriving before prepare is caught inside onPrepared and aborts cleanly.
+  const retBranch = "fix/prepared-lock-ret";
+  git(["branch", retBranch, base], repo);
+  git(["push", "--quiet", "-u", "origin", retBranch], repo);
+  const retRec = retainedRecord(repo, commonGitDir, retBranch, base);
+  let retWriterBlocked = false;
+  const retResult = await reclaimRetainedWorktreeRef(retRec, {
+    onBeforeDelete: async () => {
+      const attempt = git(["-c", "core.filesRefLockTimeout=0", "update-ref", "-d", `refs/heads/${retBranch}`, base], repo, true);
+      retWriterBlocked = attempt.status !== 0;
+    },
+  });
+  assert.equal(retWriterBlocked, true, "reclaim prepare holds target ref lock through onBeforeDelete");
+  assert.equal(retResult.state, "completed");
+
+  const retReplaced = "fix/prepared-abort-ret";
+  git(["branch", retReplaced, base], repo);
+  git(["push", "--quiet", "-u", "origin", retReplaced], repo);
+  const retReplacedRec = retainedRecord(repo, commonGitDir, retReplaced, base);
+  const aborted = await reclaimRetainedWorktreeRef(retReplacedRec, {
+    beforeLockedDelete: async () => {
+      git(["update-ref", "-d", `refs/heads/${retReplaced}`, base], repo);
+      git(["branch", retReplaced, base], repo);
+    },
+  });
+  assert.deepEqual(aborted, {
+    state: "retained",
+    reason: "ref_changed_or_recreated",
+    identityProof: { stage: "reclaim", status: "changed", reason: "identity_rotated" },
+  });
+  assert.equal(gitOut(["rev-parse", `refs/heads/${retReplaced}`], repo), base);
+});
+
+test("rollback preserves restore_pending when delete and follow-up ref lookup both fail on native (CR-4.3)", async (t) => {
+  const { root, repo, base } = createFixture(t, "wollipog-unconfirmed-absence-");
+  const branch = "fix/unconfirmed-absence";
+  git(["branch", branch, base], repo);
+  const movedRepo = join(root, "repo-gone-during-delete");
+
+  // Move the repo directory away inside onBeforeDelete (right before commit\n) so the follow-up
+  // localBranchOid lookup throws while the branch itself remains intact inside the moved repo.
+  const result = await releaseUnchangedBranchDetailed(repo, branch, base, {
+    deleteTimeoutMs: 500,
+    onBeforeDelete: async () => {
+      renameSync(repo, movedRepo);
+    },
+  });
+  try {
+    assert.deepEqual(result, { state: "restore_pending" },
+      "native rollback never reports deleted when follow-up lookup fails");
+  } finally {
+    if (existsSync(movedRepo)) renameSync(movedRepo, repo);
+  }
 });

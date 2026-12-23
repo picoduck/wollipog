@@ -1,5 +1,6 @@
 /** Context-native, externally stored per-session git worktrees. */
 
+import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { worktreeDirtyPaths } from "@wollipog/protocol";
 import { homedir } from "node:os";
@@ -33,7 +34,7 @@ import type {
   WorktreeTeardownState,
 } from "@wollipog/protocol";
 import type { WorktreeHookSnapshot } from "./worktree-setup.js";
-import { runContextCommand } from "./context-command.js";
+import { contextCommandSpec, runContextCommand } from "./context-command.js";
 import { patchDeliveryContains, type WorktreePatchDeliveryProof } from "./worktree-patch-delivery.js";
 import { runWorktreeHistoryGit } from "./worktree-history-git.js";
 import {
@@ -3126,6 +3127,128 @@ async function resolveNativeCommonGitDir(context: AgentContext, repoPath: string
   return commonDir || null;
 }
 
+/**
+ * Two-phase Git `update-ref --no-deref --stdin` deletion for native repositories:
+ * 1. Sends `start` + `delete <ref> <expectedOid>` + `prepare` and waits for `prepare: ok`.
+ *    At that point Git already holds `<ref>.lock` (and `packed-refs.lock` if packed), blocking any
+ *    external Git writer from replacing `<ref>`. If the runner dies before `commit\n` is written,
+ *    EOF causes Git to abort automatically without deleting `<ref>`.
+ * 2. Invokes `onPrepared()` while `<ref>.lock` is held so generation verification and durable
+ *    repair-intent persistence happen under the ref lock. Returning `"abort"` or throwing aborts
+ *    the transaction cleanly without deleting `<ref>`.
+ * 3. Sends `commit\n` and waits for exit.
+ */
+async function deleteBranchRefTransaction(
+  context: AgentContext,
+  repoPath: string,
+  ref: string,
+  expectedOid: string,
+  options: {
+    timeoutMs?: number;
+    onPrepared?: () => Promise<"commit" | "abort">;
+  } = {},
+): Promise<"committed" | "aborted"> {
+  const spec = contextCommandSpec(context, "git", ["update-ref", "--no-deref", "--stdin"], { cwd: repoPath });
+  const timeoutMs = options.timeoutMs ?? 30_000;
+  const child = spawn(spec.file, spec.args, {
+    cwd: spec.cwd,
+    env: spec.env,
+    stdio: ["pipe", "pipe", "pipe"],
+    windowsHide: true,
+    ...(spec.windowsVerbatimArguments ? { windowsVerbatimArguments: true, argv0: spec.argv0 } : {}),
+  });
+  child.stdin.on("error", () => undefined);
+  let stdout = "";
+  let stderr = "";
+  let settled = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let onPreparedLine: (() => void) | undefined;
+  let onExitResolve!: (result: { code: number | null; signal: NodeJS.Signals | null; error?: Error }) => void;
+  const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null; error?: Error }>((resolveExit) => {
+    onExitResolve = resolveExit;
+  });
+  const finishExit = (result: { code: number | null; signal: NodeJS.Signals | null; error?: Error }) => {
+    if (settled) return;
+    settled = true;
+    if (timer) clearTimeout(timer);
+    onExitResolve(result);
+    onPreparedLine?.();
+  };
+  child.stdout.setEncoding("utf8");
+  child.stderr.setEncoding("utf8");
+  child.stdout.on("data", (chunk: string) => {
+    stdout += chunk;
+    if (/^prepare: ok\r?$/mu.test(stdout)) onPreparedLine?.();
+  });
+  child.stderr.on("data", (chunk: string) => { stderr += chunk; });
+  child.once("error", (error) => finishExit({ code: null, signal: null, error }));
+  child.once("exit", (code, signal) => finishExit({ code, signal }));
+
+  let timedOut = false;
+  timer = setTimeout(() => {
+    timedOut = true;
+    try { child.kill("SIGKILL"); } catch { /* already exited */ }
+  }, timeoutMs);
+
+  const abortAndWait = async (): Promise<void> => {
+    try {
+      child.stdin.write("abort\n");
+      child.stdin.end();
+    } catch {
+      try { child.kill("SIGKILL"); } catch { /* already exited */ }
+    }
+    await exited;
+  };
+
+  try {
+    child.stdin.write(`start\ndelete ${ref} ${expectedOid}\nprepare\n`);
+    await new Promise<void>((resolvePrepared) => {
+      if (settled || /^prepare: ok\r?$/mu.test(stdout)) {
+        resolvePrepared();
+        return;
+      }
+      onPreparedLine = () => {
+        onPreparedLine = undefined;
+        resolvePrepared();
+      };
+    });
+    if (settled || !/^prepare: ok\r?$/mu.test(stdout)) {
+      const result = await exited;
+      throw result.error ?? new Error(timedOut ? "git update-ref prepare timed out" : (stderr.trim() || `git update-ref prepare failed (${result.code ?? result.signal})`));
+    }
+
+    if (options.onPrepared) {
+      let decision: "commit" | "abort";
+      try {
+        decision = await options.onPrepared();
+      } catch (error) {
+        await abortAndWait();
+        throw error;
+      }
+      if (decision === "abort") {
+        await abortAndWait();
+        return "aborted";
+      }
+    }
+
+    child.stdin.write("commit\n");
+    child.stdin.end();
+    const result = await exited;
+    if (result.error) throw result.error;
+    if (timedOut) throw new Error("git update-ref commit timed out");
+    if (result.code !== 0) {
+      throw new Error(stderr.trim() || `git update-ref commit failed (${result.code ?? result.signal})`);
+    }
+    return "committed";
+  } finally {
+    if (timer) clearTimeout(timer);
+    if (!settled) {
+      try { child.stdin.destroy(); } catch { /* ignore */ }
+      try { child.kill("SIGKILL"); } catch { /* ignore */ }
+    }
+  }
+}
+
 /** Return true if a ref transaction (such as a crashed runner's still-running `update-ref -d`)
  * currently holds a lock on `ref` or `packed-refs`, without mutating refs, reflogs, or hooks. */
 async function isRefTransactionLocked(
@@ -3455,40 +3578,66 @@ export async function reclaimRetainedWorktreeRef(
             return { state: "pending", reason: "checked_out" };
           }
         }
-        const preDeleteIdentity = await localBranchIdentity(context, record.repoPath, ref);
-        if (!preDeleteIdentity) return { state: "completed", reason: "already_missing" };
-        if (preDeleteIdentity.oid !== record.expectedOid) {
-          return {
-            state: "retained",
-            reason: "ref_changed_or_recreated",
-            identityProof: { stage: "reclaim", status: "changed", reason: "ref_oid_changed" },
-          };
-        }
-        if (preDeleteIdentity.identityToken !== effectiveIdentityToken) {
-          return {
-            state: "retained",
-            reason: "ref_changed_or_recreated",
-            identityProof: preDeleteIdentity.identityToken
-              ? { stage: "reclaim", status: "changed", reason: "identity_rotated" }
-              : { ...preDeleteIdentity.identityProof, stage: "reclaim" },
-          };
-        }
         locked.keeper.assertActive();
       }
       const restoreNonce = randomUUID();
-      if (locked) {
-        await options.onBeforeDelete?.(restoreNonce, adoptedRestoredToken);
-        deleteIntentPersisted = { restoreNonce };
-      }
+      let abortedResult: RetainedWorktreeRefReclaimResult | undefined;
       let deletedByErrorPath = false;
       try {
-        await command(
-          context,
-          record.repoPath,
-          ["update-ref", "--no-deref", "-d", ref, record.expectedOid],
-          options.deleteTimeoutMs,
-        );
-      } catch {
+        if (locked) {
+          const txOutcome = await deleteBranchRefTransaction(
+            context,
+            record.repoPath,
+            ref,
+            record.expectedOid,
+            {
+              timeoutMs: options.deleteTimeoutMs,
+              onPrepared: async () => {
+                // Verify generation WHILE Git holds `<ref>.lock` so no concurrent Git writer can
+                // delete and recreate `<ref>` at the same OID between check and commit.
+                const preparedIdentity = await localBranchIdentity(context, record.repoPath, ref);
+                if (!preparedIdentity) {
+                  abortedResult = { state: "completed", reason: "already_missing" };
+                  return "abort";
+                }
+                if (preparedIdentity.oid !== record.expectedOid) {
+                  abortedResult = {
+                    state: "retained",
+                    reason: "ref_changed_or_recreated",
+                    identityProof: { stage: "reclaim", status: "changed", reason: "ref_oid_changed" },
+                  };
+                  return "abort";
+                }
+                if (preparedIdentity.identityToken !== effectiveIdentityToken) {
+                  abortedResult = {
+                    state: "retained",
+                    reason: "ref_changed_or_recreated",
+                    identityProof: preparedIdentity.identityToken
+                      ? { stage: "reclaim", status: "changed", reason: "identity_rotated" }
+                      : { ...preparedIdentity.identityProof, stage: "reclaim" },
+                  };
+                  return "abort";
+                }
+                locked.keeper.assertActive();
+                // Persist repair intent only after `prepare: ok` proves `<ref>.lock` is held: a
+                // crash before `commit\n` causes Git to abort on stdin EOF without deleting `<ref>`.
+                await options.onBeforeDelete?.(restoreNonce, adoptedRestoredToken);
+                deleteIntentPersisted = { restoreNonce };
+                return "commit";
+              },
+            },
+          );
+          if (txOutcome === "aborted" && abortedResult) return abortedResult;
+        } else {
+          await command(
+            context,
+            record.repoPath,
+            ["update-ref", "--no-deref", "-d", ref, record.expectedOid],
+            options.deleteTimeoutMs,
+          );
+        }
+      } catch (error) {
+        if (error instanceof WorktreeRefDeletionRefusal) throw error;
         const after = await localBranchOid(context, record.repoPath, ref);
         if (after) {
           if (after !== record.expectedOid) {
@@ -4728,28 +4877,68 @@ export async function releaseUnchangedBranchDetailed(
             return { state: "kept" };
           }
         }
-        // Re-verify generation immediately before persisting repair intent and invoking update-ref
-        // so a same-OID branch replacement landing during lock/admin-dir sync is never deleted.
-        const finalGeneration = await verifyRollbackGeneration();
-        if (finalGeneration === "missing") return { state: "deleted" };
-        if (finalGeneration === "mismatch") return { state: "kept" };
         locked.keeper.assertActive();
       }
-      if (locked) await options.onBeforeDelete?.();
+      let abortedResult: ReleaseUnchangedBranchResult | undefined;
       try {
-        await command(
-          context,
-          repoPath,
-          ["update-ref", "--no-deref", "-d", ref, expectedCommit],
-          options.deleteTimeoutMs,
-        );
-      } catch {
-        const after = await localBranchOid(context, repoPath, ref).catch(() => undefined);
+        if (locked) {
+          const txOutcome = await deleteBranchRefTransaction(
+            context,
+            repoPath,
+            ref,
+            expectedCommit,
+            {
+              timeoutMs: options.deleteTimeoutMs,
+              onPrepared: async () => {
+                // Re-verify reflog length and generation WHILE Git holds `<ref>.lock` so no
+                // concurrent Git writer can advance, reset, or replace `<ref>` before commit.
+                const { stdout: preparedHistory } = await runWorktreeHistoryGit(context,
+                  ["reflog", "show", "--format=%H", ref], { cwd: repoPath });
+                if (preparedHistory.split("\n").filter(Boolean).length > 1) {
+                  abortedResult = { state: "kept" };
+                  return "abort";
+                }
+                const preparedGeneration = await verifyRollbackGeneration();
+                if (preparedGeneration === "missing") {
+                  abortedResult = { state: "deleted" };
+                  return "abort";
+                }
+                if (preparedGeneration === "mismatch") {
+                  abortedResult = { state: "kept" };
+                  return "abort";
+                }
+                locked.keeper.assertActive();
+                // Persist repair intent only after `prepare: ok` proves `<ref>.lock` is held.
+                await options.onBeforeDelete?.();
+                return "commit";
+              },
+            },
+          );
+          if (txOutcome === "aborted" && abortedResult) return abortedResult;
+        } else {
+          await command(
+            context,
+            repoPath,
+            ["update-ref", "--no-deref", "-d", ref, expectedCommit],
+            options.deleteTimeoutMs,
+          );
+        }
+      } catch (error) {
+        if (error instanceof WorktreeRefDeletionRefusal) throw error;
+        let after: string | undefined;
+        try {
+          after = await localBranchOid(context, repoPath, ref);
+        } catch {
+          // Git failed during deletion AND could not confirm whether the ref is absent:
+          // keep repair intent pending on native; stay conservative (`kept`) on non-native.
+          return locked ? { state: "restore_pending" } : { state: "kept" };
+        }
         if (after) {
           return after === expectedCommit ? { state: "busy" } : { state: "kept" };
         }
-        // Ref is now absent despite Git erroring (for example a committed hook timed out); fall
-        // through to the native post-delete occupancy check so an attached sibling is repaired.
+        if (!locked) return { state: "kept" };
+        // Ref is confirmed absent despite Git erroring (for example a committed hook timed out);
+        // fall through to the native post-delete occupancy check so an attached sibling is repaired.
       }
       if (locked) {
         // Always runs whenever the ref is absent after compare-and-delete, even if Git errored

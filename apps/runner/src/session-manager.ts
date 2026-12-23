@@ -2200,6 +2200,7 @@ export class SessionManager {
   private resolveWorktreeMergeQueue = (pullRequestUrl: string, context: AgentContext, cwd: string) =>
     githubMergeQueueFacts(pullRequestUrl, contextGhRunner(context, cwd));
   private discardSessionWorktreeIfSafe: typeof discardWorktreeIfSafe = discardWorktreeIfSafe;
+  private reclaimRetainedWorktreeRefFn: typeof reclaimRetainedWorktreeRef = reclaimRetainedWorktreeRef;
   /** The runner's ref-deleting Git runs only in its own confined mount view (#3316), because the
    * session can race the runner's path checks; a runner that cannot confine it refuses. */
   private worktreeRefDeletionGit: (scope: WorktreeRefDeletionScope) => Promise<GitRunner> =
@@ -6156,7 +6157,7 @@ export class SessionManager {
   }
 
   private reclaimRetainedRef(record: RetainedWorktreeRefRecord) {
-    return reclaimRetainedWorktreeRef(record, {
+    return this.reclaimRetainedWorktreeRefFn(record, {
       context: record.context,
       refDeletionLocks: this.refDeletionLocks,
       onBeforeDelete: (restoreNonce, verifiedIdentityToken) => {
