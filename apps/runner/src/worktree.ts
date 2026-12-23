@@ -3161,8 +3161,11 @@ async function deleteBranchRefTransaction(
   let stdout = "";
   let stderr = "";
   let settled = false;
+  let phase: "prepare" | "onPrepared" | "commit" | "abort" = "prepare";
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let killEscalationTimer: ReturnType<typeof setTimeout> | undefined;
   let onPreparedLine: (() => void) | undefined;
+  let onPreparedTimedOut: (() => void) | undefined;
   let onExitResolve!: (result: { code: number | null; signal: NodeJS.Signals | null; error?: Error }) => void;
   const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null; error?: Error }>((resolveExit) => {
     onExitResolve = resolveExit;
@@ -3171,6 +3174,7 @@ async function deleteBranchRefTransaction(
     if (settled) return;
     settled = true;
     if (timer) clearTimeout(timer);
+    if (killEscalationTimer) clearTimeout(killEscalationTimer);
     onExitResolve(result);
     onPreparedLine?.();
   };
@@ -3184,21 +3188,63 @@ async function deleteBranchRefTransaction(
   child.once("error", (error) => finishExit({ code: null, signal: null, error }));
   child.once("exit", (code, signal) => finishExit({ code, signal }));
 
+  let abortSent = false;
+  const terminateGracefully = () => {
+    if (settled) return;
+    try { child.kill("SIGTERM"); } catch { /* already exited */ }
+    if (!killEscalationTimer) {
+      killEscalationTimer = setTimeout(() => {
+        if (!settled) {
+          try { child.kill("SIGKILL"); } catch { /* already exited */ }
+        }
+      }, 500);
+      killEscalationTimer.unref?.();
+    }
+  };
+
+  const sendAbort = () => {
+    if (settled || abortSent) return;
+    abortSent = true;
+    try {
+      if (!child.stdin.writableEnded && !child.stdin.destroyed) {
+        child.stdin.write("abort\n");
+        child.stdin.end();
+      }
+    } catch {
+      terminateGracefully();
+    }
+  };
+
   let timedOut = false;
+  const abortAndWait = async (): Promise<void> => {
+    phase = "abort";
+    if (timer) {
+      clearTimeout(timer);
+      timer = undefined;
+    }
+    sendAbort();
+    if (!settled) {
+      const abortTimer = setTimeout(() => terminateGracefully(), 5_000);
+      abortTimer.unref?.();
+      try {
+        await exited;
+      } finally {
+        clearTimeout(abortTimer);
+      }
+    }
+  };
+
   timer = setTimeout(() => {
     timedOut = true;
-    try { child.kill("SIGKILL"); } catch { /* already exited */ }
-  }, timeoutMs);
-
-  const abortAndWait = async (): Promise<void> => {
-    try {
-      child.stdin.write("abort\n");
-      child.stdin.end();
-    } catch {
-      try { child.kill("SIGKILL"); } catch { /* already exited */ }
+    if (phase === "onPrepared" || (phase === "prepare" && /^prepare: ok\r?$/mu.test(stdout))) {
+      // Git is waiting for our commit/abort decision while holding `<ref>.lock` (and `packed-refs.lock`
+      // for packed refs). Send `abort\n` instead of SIGKILL so Git cleans up its ref locks itself.
+      onPreparedTimedOut?.();
+      sendAbort();
+      return;
     }
-    await exited;
-  };
+    terminateGracefully();
+  }, timeoutMs);
 
   try {
     child.stdin.write(`start\ndelete ${ref} ${expectedOid}\nprepare\n`);
@@ -3218,12 +3264,28 @@ async function deleteBranchRefTransaction(
     }
 
     if (options.onPrepared) {
+      phase = "onPrepared";
       let decision: "commit" | "abort";
       try {
-        decision = await options.onPrepared();
+        decision = await Promise.race([
+          options.onPrepared(),
+          new Promise<never>((_, reject) => {
+            if (timedOut) {
+              reject(new Error("git update-ref prepared callback timed out"));
+              return;
+            }
+            onPreparedTimedOut = () => reject(new Error("git update-ref prepared callback timed out"));
+          }),
+        ]);
       } catch (error) {
         await abortAndWait();
         throw error;
+      } finally {
+        onPreparedTimedOut = undefined;
+      }
+      if (timedOut) {
+        await abortAndWait();
+        throw new Error("git update-ref prepared callback timed out");
       }
       if (decision === "abort") {
         await abortAndWait();
@@ -3231,6 +3293,12 @@ async function deleteBranchRefTransaction(
       }
     }
 
+    if (timedOut) {
+      await abortAndWait();
+      throw new Error("git update-ref prepare timed out");
+    }
+
+    phase = "commit";
     child.stdin.write("commit\n");
     child.stdin.end();
     const result = await exited;
@@ -3242,9 +3310,10 @@ async function deleteBranchRefTransaction(
     return "committed";
   } finally {
     if (timer) clearTimeout(timer);
+    if (killEscalationTimer) clearTimeout(killEscalationTimer);
     if (!settled) {
-      try { child.stdin.destroy(); } catch { /* ignore */ }
-      try { child.kill("SIGKILL"); } catch { /* ignore */ }
+      sendAbort();
+      terminateGracefully();
     }
   }
 }
@@ -4828,13 +4897,37 @@ export async function releaseUnchangedBranchDetailed(
     restoreLockTimeoutMs?: number;
     /** Override timeout for `update-ref -d` (for deterministic tests of post-commit hook timeouts). */
     deleteTimeoutMs?: number;
+    /** Optional command runner override for deterministic unit tests (e.g. WSL and lookup-error paths). */
+    runGitCommand?: typeof runContextCommand;
   } = {},
 ): Promise<ReleaseUnchangedBranchResult> {
   const context = options.context ?? nativeContext;
   if (!/^[a-f0-9]{40,64}$/u.test(expectedCommit)) return { state: "kept" };
+  const runGit = async (args: string[], timeoutMs = 30_000): Promise<string> => (
+    options.runGitCommand
+      ? (await options.runGitCommand(context, "git", args, { cwd: repoPath, timeoutMs })).stdout
+      : command(context, repoPath, args, timeoutMs)
+  );
+  const readBranchOid = async (ref: string): Promise<string | undefined> => {
+    const refs = await runGit(["for-each-ref", "--format=%(refname)%09%(objectname)", ref]);
+    const oid = refs.split(/\r?\n/u).map((line) => line.split("\t", 2))
+      .find(([candidate]) => candidate === ref)?.[1]?.trim();
+    if (!oid) return undefined;
+    if (!/^[a-f0-9]{40,64}$/u.test(oid)) throw new Error("local branch has an invalid object id");
+    return oid;
+  };
   try {
-    const validatedBranch = await validateBranch(context, repoPath, branch);
-    const ref = `refs/heads/${validatedBranch}`;
+    const validatedBranch = options.runGitCommand
+      ? (() => {
+        safeGitArgument(branch, "worktree branch");
+        return runGit(["check-ref-format", "--branch", branch]).then((out) => {
+          if (out.trim() !== branch) throw new Error("worktree branch did not round-trip through Git validation");
+          return branch;
+        });
+      })()
+      : validateBranch(context, repoPath, branch);
+    const resolvedBranch = await validatedBranch;
+    const ref = `refs/heads/${resolvedBranch}`;
     const executeRelease = async (
       locked?: {
         keeper: { assertActive(): void };
@@ -4842,6 +4935,15 @@ export async function releaseUnchangedBranchDetailed(
         isBranchInUse(targetBranch: string): Promise<boolean>;
       },
     ): Promise<ReleaseUnchangedBranchResult> => {
+      const isListed = async (): Promise<boolean> => (
+        parseWorktreePorcelain(await runGit(["worktree", "list", "--porcelain", "-z"]))
+          .some((entry) => entry.branch === resolvedBranch)
+      );
+      const readReflog = async (): Promise<string> => (
+        options.runGitCommand
+          ? runGit(["reflog", "show", "--format=%H", ref])
+          : (await runWorktreeHistoryGit(context, ["reflog", "show", "--format=%H", ref], { cwd: repoPath })).stdout
+      );
       const verifyRollbackGeneration = async (): Promise<"ok" | "missing" | "mismatch"> => {
         if (!options.requireIdentityToken && !options.expectedIdentityToken) return "ok";
         if (!options.expectedIdentityToken) return "mismatch";
@@ -4858,13 +4960,11 @@ export async function releaseUnchangedBranchDetailed(
       locked?.keeper.assertActive();
       // No prune: that would also drop other worktrees whose directories are only away for now. A
       // stale registration that still names this branch just keeps the branch.
-      if ((locked && await locked.isBranchInUse(validatedBranch)) ||
-          await isBranchListedInWorktrees(context, repoPath, validatedBranch)) {
+      if ((locked && await locked.isBranchInUse(resolvedBranch)) || await isListed()) {
         return { state: "kept" };
       }
       locked?.keeper.assertActive();
-      const { stdout: history } = await runWorktreeHistoryGit(context,
-        ["reflog", "show", "--format=%H", ref], { cwd: repoPath });
+      const history = await readReflog();
       if (history.split("\n").filter(Boolean).length > 1) return { state: "kept" };
       const initialGeneration = await verifyRollbackGeneration();
       if (initialGeneration === "missing") return { state: "deleted" };
@@ -4872,8 +4972,7 @@ export async function releaseUnchangedBranchDetailed(
       if (locked) {
         await options.beforeLockedDelete?.();
         if (await locked.syncLockedAdminDirs()) {
-          if (await locked.isBranchInUse(validatedBranch) ||
-              await isBranchListedInWorktrees(context, repoPath, validatedBranch)) {
+          if (await locked.isBranchInUse(resolvedBranch) || await isListed()) {
             return { state: "kept" };
           }
         }
@@ -4881,7 +4980,7 @@ export async function releaseUnchangedBranchDetailed(
       }
       let abortedResult: ReleaseUnchangedBranchResult | undefined;
       try {
-        if (locked) {
+        if (locked && !options.runGitCommand) {
           const txOutcome = await deleteBranchRefTransaction(
             context,
             repoPath,
@@ -4892,8 +4991,7 @@ export async function releaseUnchangedBranchDetailed(
               onPrepared: async () => {
                 // Re-verify reflog length and generation WHILE Git holds `<ref>.lock` so no
                 // concurrent Git writer can advance, reset, or replace `<ref>` before commit.
-                const { stdout: preparedHistory } = await runWorktreeHistoryGit(context,
-                  ["reflog", "show", "--format=%H", ref], { cwd: repoPath });
+                const preparedHistory = await readReflog();
                 if (preparedHistory.split("\n").filter(Boolean).length > 1) {
                   abortedResult = { state: "kept" };
                   return "abort";
@@ -4916,18 +5014,14 @@ export async function releaseUnchangedBranchDetailed(
           );
           if (txOutcome === "aborted" && abortedResult) return abortedResult;
         } else {
-          await command(
-            context,
-            repoPath,
-            ["update-ref", "--no-deref", "-d", ref, expectedCommit],
-            options.deleteTimeoutMs,
-          );
+          if (locked) await options.onBeforeDelete?.();
+          await runGit(["update-ref", "--no-deref", "-d", ref, expectedCommit], options.deleteTimeoutMs);
         }
       } catch (error) {
         if (error instanceof WorktreeRefDeletionRefusal) throw error;
         let after: string | undefined;
         try {
-          after = await localBranchOid(context, repoPath, ref);
+          after = await readBranchOid(ref);
         } catch {
           // Git failed during deletion AND could not confirm whether the ref is absent:
           // keep repair intent pending on native; stay conservative (`kept`) on non-native.
@@ -4936,17 +5030,15 @@ export async function releaseUnchangedBranchDetailed(
         if (after) {
           return after === expectedCommit ? { state: "busy" } : { state: "kept" };
         }
-        if (!locked) return { state: "kept" };
-        // Ref is confirmed absent despite Git erroring (for example a committed hook timed out);
-        // fall through to the native post-delete occupancy check so an attached sibling is repaired.
+        // Ref is confirmed absent despite Git erroring (for example a committed hook timed out):
+        // native falls through to post-delete occupancy check/restore; non-native returns `deleted`.
       }
       if (locked) {
         // Always runs whenever the ref is absent after compare-and-delete, even if Git errored
         // after committing or shutdown cancelled the operation.
         let usedAfterDelete: boolean;
         try {
-          usedAfterDelete = await locked.isBranchInUse(validatedBranch) ||
-            await isBranchListedInWorktrees(context, repoPath, validatedBranch);
+          usedAfterDelete = await locked.isBranchInUse(resolvedBranch) || await isListed();
         } catch {
           usedAfterDelete = true;
         }

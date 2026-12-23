@@ -1222,8 +1222,13 @@ await manager.reapRetainedRef(manager.cleanupJournal.listRetainedRefs()[0]);
     git(["switch", "--quiet", branch], other);
 
     // Release the old git child: it sees stdin EOF without `commit\n` and aborts without deleting.
+    // Wait until its ref lock disappears so we prove the orphaned transaction actually settled (CR-5.3).
+    const refLockPath = `${join(commonGitDir, "refs", "heads", ...branch.split("/"))}.lock`;
     writeFileSync(hookGo, "");
-    await delay(250);
+    await until(
+      () => !existsSync(refLockPath) && !existsSync(join(commonGitDir, "packed-refs.lock")),
+      `${kind} orphaned git transaction to release its ref lock and settle`,
+    );
     assert.equal(gitOut(["rev-parse", "--verify", "HEAD"], other), base,
       `${kind} sibling HEAD stays valid because orphaned two-phase update-ref aborts on EOF`);
     assert.equal(gitOut(["rev-parse", `refs/heads/${branch}`], repo), base);
@@ -1356,25 +1361,37 @@ test("reclaim persists verified restored identityToken atomically before rotatin
   };
   const crashMarker = new Error("simulated crash immediately after production onBeforeDelete");
   const originalReclaimFn = internals.reclaimRetainedWorktreeRefFn;
+  let capturedDurableRow: RetainedWorktreeRefRecord | undefined;
+  let callbackNonce: string | undefined;
+  let callbackToken: string | undefined;
   internals.reclaimRetainedWorktreeRefFn = (rec, opts = {}) =>
     originalReclaimFn(rec, {
       ...opts,
       onBeforeDelete: async (restoreNonce, verifiedIdentityToken) => {
-        // Call SessionManager's real production callback, then abort before commit\n.
+        callbackNonce = restoreNonce;
+        callbackToken = verifiedIdentityToken;
+        // Call SessionManager's real production callback, snapshot the durable row immediately
+        // before unwinding, then simulate crash before commit\n (CR-5.4).
         await opts.onBeforeDelete?.(restoreNonce, verifiedIdentityToken);
+        capturedDurableRow = new WorktreeCleanupJournal(dataDir).listRetainedRefs()[0];
         throw crashMarker;
       },
     });
   await internals.reapRetainedRef(internals.cleanupJournal.listRetainedRefs()[0]!);
   manager.shutdownAll();
 
-  const crashedRow = new WorktreeCleanupJournal(dataDir).listRetainedRefs()[0]!;
-  assert.notEqual(crashedRow.restoreNonce, first.restoreNonce, "nonce B was persisted before crash");
-  assert.notEqual(crashedRow.identityToken, originalRecord.identityToken, "production callback persisted verified restored token alongside nonce B");
+  assert.ok(capturedDurableRow, "durable row persisted by production onBeforeDelete");
+  assert.equal(capturedDurableRow.restorePending, true, "restorePending persisted atomically");
+  assert.equal(capturedDurableRow.restoreNonce, callbackNonce, "exact callback nonce persisted");
+  assert.notEqual(capturedDurableRow.restoreNonce, first.restoreNonce, "nonce rotated from nonce A to nonce B");
+  assert.equal(capturedDurableRow.identityToken, callbackToken, "exact verified token persisted");
+  assert.notEqual(capturedDurableRow.identityToken, originalRecord.identityToken, "verified restored token replaced original token");
 
-  // Step 3: Restart from that durable row; the detached runner-restored branch remains eligible and is reclaimed.
-  const restarted = new SessionManager(() => {}, () => {}, new SessionStore(join(dataDir, "sessions")),
-    "runner-nonce-crash", undefined, undefined as never, dataDir);
+  // Step 3: Restart from that exact pre-crash durable row; the detached runner-restored branch is reclaimed.
+  const crashDataDir = join(root, "data-restarted");
+  new WorktreeCleanupJournal(crashDataDir).addRetainedRef(capturedDurableRow);
+  const restarted = new SessionManager(() => {}, () => {}, new SessionStore(join(crashDataDir, "sessions")),
+    "runner-nonce-crash", undefined, undefined as never, crashDataDir);
   t.after(() => restarted.shutdownAll());
   const restartedInternals = restarted as unknown as {
     cleanupJournal: WorktreeCleanupJournal;
@@ -1438,24 +1455,82 @@ test("two-phase prepare holds target ref lock across onBeforeDelete so concurren
   assert.equal(gitOut(["rev-parse", `refs/heads/${retReplaced}`], repo), base);
 });
 
-test("rollback preserves restore_pending when delete and follow-up ref lookup both fail on native (CR-4.3)", async (t) => {
-  const { root, repo, base } = createFixture(t, "wollipog-unconfirmed-absence-");
+test("prepared timeout aborts cleanly without stranding loose or packed Git ref locks (CR-5.1)", async (t) => {
+  const { repo, base, commonGitDir } = createFixture(t, "wollipog-prepared-timeout-");
+
+  for (const packed of [false, true]) {
+    const branch = packed ? "fix/timeout-packed" : "fix/timeout-loose";
+    git(["branch", branch, base], repo);
+    if (packed) git(["pack-refs", "--all"], repo);
+
+    let prepared = false;
+    const result = await releaseUnchangedBranchDetailed(repo, branch, base, {
+      deleteTimeoutMs: 300,
+      onBeforeDelete: async () => {
+        prepared = true;
+        await delay(600);
+      },
+    });
+    assert.equal(prepared, true, "callback ran after Git prepared");
+    assert.deepEqual(result, { state: "busy" }, "prepared timeout keeps branch and returns retryable busy");
+    assert.equal(gitOut(["rev-parse", `refs/heads/${branch}`], repo), base, "branch still exists");
+    assert.equal(existsSync(`${join(commonGitDir, "refs", "heads", ...branch.split("/"))}.lock`), false,
+      "loose ref lock released cleanly on abort");
+    assert.equal(existsSync(join(commonGitDir, "packed-refs.lock")), false,
+      "packed-refs.lock released cleanly on abort");
+    // Subsequent Git ref write succeeds immediately with no stale locks.
+    git(["update-ref", "-d", `refs/heads/${branch}`, base], repo);
+    assert.equal(gitOut(["for-each-ref", `refs/heads/${branch}`], repo), "");
+  }
+});
+
+test("rollback preserves restore_pending on isolated lookup failure and preserves WSL confirmed-absence vs lookup-error results (CR-4.3, CR-5.2, CR-5.5)", async (t) => {
+  const { repo, base } = createFixture(t, "wollipog-unconfirmed-absence-");
   const branch = "fix/unconfirmed-absence";
   git(["branch", branch, base], repo);
-  const movedRepo = join(root, "repo-gone-during-delete");
 
-  // Move the repo directory away inside onBeforeDelete (right before commit\n) so the follow-up
-  // localBranchOid lookup throws while the branch itself remains intact inside the moved repo.
-  const result = await releaseUnchangedBranchDetailed(repo, branch, base, {
-    deleteTimeoutMs: 500,
-    onBeforeDelete: async () => {
-      renameSync(repo, movedRepo);
+  // 1. Native: fail ONLY `update-ref` (without deleting the branch) AND fail ONLY the follow-up
+  // `for-each-ref` lookup, while keeping the repo and worktree list completely readable (CR-5.5).
+  let failedLookup = false;
+  const nativeResult = await releaseUnchangedBranchDetailed(repo, branch, base, {
+    runGitCommand: async (_context, _cmd, args, opts) => {
+      if (args[0] === "update-ref") throw new Error("simulated update-ref failure");
+      if (args[0] === "for-each-ref") {
+        failedLookup = true;
+        throw new Error("simulated follow-up lookup failure");
+      }
+      const res = git(args, opts.cwd);
+      return { stdout: String(res.stdout ?? ""), stderr: String(res.stderr ?? "") };
     },
   });
-  try {
-    assert.deepEqual(result, { state: "restore_pending" },
-      "native rollback never reports deleted when follow-up lookup fails");
-  } finally {
-    if (existsSync(movedRepo)) renameSync(movedRepo, repo);
-  }
+  assert.equal(failedLookup, true);
+  assert.deepEqual(nativeResult, { state: "restore_pending" },
+    "native rollback returns restore_pending when follow-up lookup fails even with readable worktrees");
+  assert.equal(gitOut(["rev-parse", `refs/heads/${branch}`], repo), base, "branch still exists");
+
+  // 2. WSL: update-ref errors after deleting the branch (e.g. post-commit hook timeout) ->
+  // confirmed absence returns `deleted`, while failed follow-up lookup returns `kept` (CR-5.2).
+  const wslContext = { kind: "wsl" as const, distro: "Ubuntu" };
+  const wslStub = (afterLookup: "absent" | "error") => async (_ctx: unknown, _cmd: string, args: string[]) => {
+    if (args[0] === "check-ref-format") return { stdout: `${args[2]}\n`, stderr: "" };
+    if (args[0] === "worktree") return { stdout: "worktree /repo\0HEAD " + base + "\0branch refs/heads/main\0\0", stderr: "" };
+    if (args[0] === "reflog") return { stdout: `${base}\n`, stderr: "" };
+    if (args[0] === "update-ref") throw new Error("simulated committed hook timeout");
+    if (args[0] === "for-each-ref") {
+      if (afterLookup === "error") throw new Error("simulated WSL lookup error");
+      return { stdout: "", stderr: "" };
+    }
+    throw new Error(`unexpected git args: ${args.join(" ")}`);
+  };
+
+  assert.deepEqual(
+    await releaseUnchangedBranchDetailed("/repo", branch, base, { context: wslContext, runGitCommand: wslStub("absent") }),
+    { state: "deleted" },
+    "WSL returns deleted when follow-up lookup confirms absence",
+  );
+  assert.deepEqual(
+    await releaseUnchangedBranchDetailed("/repo", branch, base, { context: wslContext, runGitCommand: wslStub("error") }),
+    { state: "kept" },
+    "WSL stays conservative (kept) when follow-up lookup fails",
+  );
 });
