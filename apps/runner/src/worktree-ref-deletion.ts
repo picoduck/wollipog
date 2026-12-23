@@ -235,7 +235,8 @@ async function listWorktreeAdminDirs(commonGitDir: string): Promise<string[]> {
       if (entry.isDirectory()) adminDirs.push(join(commonGitDir, "worktrees", entry.name));
     }
   } catch (error) {
-    if ((error as NodeJS.ErrnoException | null)?.code !== "ENOENT") throw error;
+    const code = (error as NodeJS.ErrnoException | null)?.code;
+    if (code !== "ENOENT" && code !== "ENOTDIR") throw error;
   }
   return adminDirs;
 }

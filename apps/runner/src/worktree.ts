@@ -3653,6 +3653,34 @@ export async function reclaimRetainedWorktreeRef(
 
     await options.beforeDelete?.();
 
+    // Re-read the mutable global facts immediately before taking worktree locks so HEAD.lock /
+    // index.lock stay held only across the minimal critical section (well under Git's default
+    // 100 ms core.filesRefLockTimeout) and already-checked-out branches return without locking.
+    const finalDefault = await readRepositoryDefaultBranch(record.repoPath, { ...options, context });
+    if (!finalDefault) return attachAdoptedToken({ state: "pending", reason: "default_unknown" });
+    if (finalDefault === branch) return { state: "retained", reason: "default_branch" };
+    if (await isBranchListedInWorktrees(context, record.repoPath, branch)) {
+      return attachAdoptedToken({ state: "pending", reason: "checked_out" });
+    }
+    const finalIdentity = await localBranchIdentity(context, record.repoPath, ref);
+    if (!finalIdentity) return { state: "completed", reason: "already_missing" };
+    if (finalIdentity.oid !== record.expectedOid) {
+      return {
+        state: "retained",
+        reason: "ref_changed_or_recreated",
+        identityProof: { stage: "reclaim", status: "changed", reason: "ref_oid_changed" },
+      };
+    }
+    if (finalIdentity.identityToken !== effectiveIdentityToken) {
+      return {
+        state: "retained",
+        reason: "ref_changed_or_recreated",
+        identityProof: finalIdentity.identityToken
+          ? { stage: "reclaim", status: "changed", reason: "identity_rotated" }
+          : { ...finalIdentity.identityProof, stage: "reclaim" },
+      };
+    }
+
     const executeFinalDelete = async (
       locked?: {
         keeper: { assertActive(): void };
@@ -3661,41 +3689,13 @@ export async function reclaimRetainedWorktreeRef(
       },
     ): Promise<RetainedWorktreeRefReclaimResult> => {
       locked?.keeper.assertActive();
-      // Re-read the mutable global facts immediately before the compare-and-delete. A default-branch
-      // change or a newly shared checkout is never treated as permission inherited from an old scan.
-      const finalDefault = await readRepositoryDefaultBranch(record.repoPath, { ...options, context });
-      if (!finalDefault) return { state: "pending", reason: "default_unknown" };
-      if (finalDefault === branch) return { state: "retained", reason: "default_branch" };
-      locked?.keeper.assertActive();
-      if ((locked && await locked.isBranchInUse(branch)) ||
-          await isBranchListedInWorktrees(context, record.repoPath, branch)) {
+      if (locked && await locked.isBranchInUse(branch)) {
         return { state: "pending", reason: "checked_out" };
-      }
-      locked?.keeper.assertActive();
-      const finalIdentity = await localBranchIdentity(context, record.repoPath, ref);
-      if (!finalIdentity) return { state: "completed", reason: "already_missing" };
-      if (finalIdentity.oid !== record.expectedOid) {
-        return {
-          state: "retained",
-          reason: "ref_changed_or_recreated",
-          identityProof: { stage: "reclaim", status: "changed", reason: "ref_oid_changed" },
-        };
-      }
-      if (finalIdentity.identityToken !== effectiveIdentityToken) {
-        return {
-          state: "retained",
-          reason: "ref_changed_or_recreated",
-          identityProof: finalIdentity.identityToken
-            ? { stage: "reclaim", status: "changed", reason: "identity_rotated" }
-            : { ...finalIdentity.identityProof, stage: "reclaim" },
-        };
       }
       if (locked) {
         await options.beforeLockedDelete?.();
-        if (await locked.syncLockedAdminDirs()) {
-          if (await locked.isBranchInUse(branch) || await isBranchListedInWorktrees(context, record.repoPath, branch)) {
-            return { state: "pending", reason: "checked_out" };
-          }
+        if (await locked.syncLockedAdminDirs() && await locked.isBranchInUse(branch)) {
+          return { state: "pending", reason: "checked_out" };
         }
         locked.keeper.assertActive();
       }
@@ -3780,11 +3780,11 @@ export async function reclaimRetainedWorktreeRef(
       }
       if (locked) {
         // Always runs whenever the ref is absent after compare-and-delete, even if Git errored
-        // after committing or shutdown cancelled the operation.
+        // after committing or shutdown cancelled the operation. Uses direct admin-dir reads (same
+        // as deleteOwnedWorktreeRefs) to release HEAD.lock/index.lock within milliseconds.
         let usedAfterDelete: boolean | "unavailable";
         try {
-          usedAfterDelete = await locked.isBranchInUse(branch) ||
-            await isBranchListedInWorktrees(context, record.repoPath, branch);
+          usedAfterDelete = await locked.isBranchInUse(branch);
         } catch {
           usedAfterDelete = "unavailable";
         }
@@ -4987,6 +4987,41 @@ export async function releaseUnchangedBranchDetailed(
       : validateBranch(context, repoPath, branch);
     const resolvedBranch = await validatedBranch;
     const ref = `refs/heads/${resolvedBranch}`;
+    const isListed = async (): Promise<boolean> => (
+      parseWorktreePorcelain(await runGit(["worktree", "list", "--porcelain", "-z"]))
+        .some((entry) => entry.branch === resolvedBranch)
+    );
+    const readReflog = async (): Promise<string> => (
+      options.runGitCommand
+        ? runGit(["reflog", "show", "--format=%H", ref])
+        : (await runWorktreeHistoryGit(context, ["reflog", "show", "--format=%H", ref], { cwd: repoPath })).stdout
+    );
+    const verifyRollbackGeneration = async (): Promise<"ok" | "missing" | "mismatch"> => {
+      if (!options.requireIdentityToken && !options.expectedIdentityToken) return "ok";
+      if (!options.expectedIdentityToken) return "mismatch";
+      const currentIdentity = await localBranchIdentity(context, repoPath, ref);
+      if (!currentIdentity) return "missing";
+      if (currentIdentity.oid !== expectedCommit ||
+          !currentIdentity.identityToken ||
+          currentIdentity.identityToken !== options.expectedIdentityToken) {
+        return "mismatch";
+      }
+      return "ok";
+    };
+
+    // Pre-check occupancy, reflog, and generation BEFORE acquiring worktree locks:
+    // 1. An already-checked-out branch (including a kept partial worktree holding a crashed
+    //    index.lock) returns terminal `kept` immediately instead of contending as `busy`.
+    // 2. Keeps HEAD.lock/index.lock held only across the minimal locked critical section.
+    // No prune: that would also drop other worktrees whose directories are only away for now. A
+    // stale registration that still names this branch just keeps the branch.
+    if (await isListed()) return { state: "kept" };
+    const initialHistory = await readReflog();
+    if (initialHistory.split("\n").filter(Boolean).length > 1) return { state: "kept" };
+    const initialGeneration = await verifyRollbackGeneration();
+    if (initialGeneration === "missing") return { state: "deleted" };
+    if (initialGeneration === "mismatch") return { state: "kept" };
+
     const executeRelease = async (
       locked?: {
         keeper: { assertActive(): void };
@@ -4994,46 +5029,14 @@ export async function releaseUnchangedBranchDetailed(
         isBranchInUse(targetBranch: string): Promise<boolean>;
       },
     ): Promise<ReleaseUnchangedBranchResult> => {
-      const isListed = async (): Promise<boolean> => (
-        parseWorktreePorcelain(await runGit(["worktree", "list", "--porcelain", "-z"]))
-          .some((entry) => entry.branch === resolvedBranch)
-      );
-      const readReflog = async (): Promise<string> => (
-        options.runGitCommand
-          ? runGit(["reflog", "show", "--format=%H", ref])
-          : (await runWorktreeHistoryGit(context, ["reflog", "show", "--format=%H", ref], { cwd: repoPath })).stdout
-      );
-      const verifyRollbackGeneration = async (): Promise<"ok" | "missing" | "mismatch"> => {
-        if (!options.requireIdentityToken && !options.expectedIdentityToken) return "ok";
-        if (!options.expectedIdentityToken) return "mismatch";
-        const currentIdentity = await localBranchIdentity(context, repoPath, ref);
-        if (!currentIdentity) return "missing";
-        if (currentIdentity.oid !== expectedCommit ||
-            !currentIdentity.identityToken ||
-            currentIdentity.identityToken !== options.expectedIdentityToken) {
-          return "mismatch";
-        }
-        return "ok";
-      };
-
       locked?.keeper.assertActive();
-      // No prune: that would also drop other worktrees whose directories are only away for now. A
-      // stale registration that still names this branch just keeps the branch.
-      if ((locked && await locked.isBranchInUse(resolvedBranch)) || await isListed()) {
+      if (locked && await locked.isBranchInUse(resolvedBranch)) {
         return { state: "kept" };
       }
-      locked?.keeper.assertActive();
-      const history = await readReflog();
-      if (history.split("\n").filter(Boolean).length > 1) return { state: "kept" };
-      const initialGeneration = await verifyRollbackGeneration();
-      if (initialGeneration === "missing") return { state: "deleted" };
-      if (initialGeneration === "mismatch") return { state: "kept" };
       if (locked) {
         await options.beforeLockedDelete?.();
-        if (await locked.syncLockedAdminDirs()) {
-          if (await locked.isBranchInUse(resolvedBranch) || await isListed()) {
-            return { state: "kept" };
-          }
+        if (await locked.syncLockedAdminDirs() && await locked.isBranchInUse(resolvedBranch)) {
+          return { state: "kept" };
         }
         locked.keeper.assertActive();
       }
@@ -5099,10 +5102,11 @@ export async function releaseUnchangedBranchDetailed(
       }
       if (locked) {
         // Always runs whenever the ref is absent after compare-and-delete, even if Git errored
-        // after committing or shutdown cancelled the operation.
+        // after committing or shutdown cancelled the operation. Uses direct admin-dir reads so
+        // HEAD.lock/index.lock release within milliseconds.
         let usedAfterDelete: boolean;
         try {
-          usedAfterDelete = await locked.isBranchInUse(resolvedBranch) || await isListed();
+          usedAfterDelete = await locked.isBranchInUse(resolvedBranch);
         } catch {
           usedAfterDelete = true;
         }
@@ -5120,7 +5124,14 @@ export async function releaseUnchangedBranchDetailed(
     if (context.kind === "native") {
       const commonGitDir = await resolveNativeCommonGitDir(context, repoPath);
       if (!commonGitDir) return { state: "busy" };
-      return await withLockedWorktrees(commonGitDir, executeRelease, options.refDeletionLocks);
+      try {
+        return await withLockedWorktrees(commonGitDir, executeRelease, options.refDeletionLocks);
+      } catch (error) {
+        if (error instanceof WorktreeRefDeletionRefusal && await isListed().catch(() => false)) {
+          return { state: "kept" };
+        }
+        throw error;
+      }
     }
     return await executeRelease();
   } catch (error) {
