@@ -360,16 +360,18 @@ test("ending a recovery keeps one that another tab stores at that moment, and no
 });
 
 test("a recovery whose write began before another was stored and ended is kept (#5423)", () => {
-  const storage = new MemoryStorage();
   const scope = { instanceScope: "local", accountKey: accountA, sessionId: "session-1" };
   const other = { ...recovery, edit: { ...recovery.edit, promptId: "queue-2" } };
-  storage.beforeSet = () => {
-    storage.beforeSet = undefined;
-    assert.equal(updateStoredQueuedEditRecovery("quick tab", scope, recovery, storage, 1_000), true);
-    assert.equal(clearQueuedEditRecovery("quick tab", scope, storage, 1_001), true);
-  };
-  assert.equal(replaceStoredQueuedEditRecovery("slow tab", scope, other, storage, 1_000), true);
-  assert.deepEqual(loadDurableQueuedEditRecovery(scope, storage, 1_002), other);
+  for (const write of [updateStoredQueuedEditRecovery, replaceStoredQueuedEditRecovery]) for (const began of [999, 1_000]) {
+    const storage = new MemoryStorage();
+    storage.beforeSet = () => {
+      storage.beforeSet = undefined;
+      assert.equal(updateStoredQueuedEditRecovery("quick tab", scope, recovery, storage, 1_000), true);
+      assert.equal(clearQueuedEditRecovery("quick tab", scope, storage, 1_001), true);
+    };
+    assert.equal(write("slow tab", scope, other, storage, began), true);
+    assert.deepEqual(loadDurableQueuedEditRecovery(scope, storage, 1_002), other);
+  }
 });
 
 test("a refresh does not write to a replacement with the same content (#5423)", () => {
@@ -605,7 +607,7 @@ test("a delayed recovery refresh cannot replace a newer save", () => {
 
   assert.equal(refreshDurableQueuedEditRecovery(target, storedQueuedEditRecovery(target, storage, 1_400)!, refreshed, storage, 1_500), "stale");
   assert.deepEqual(loadDurableQueuedEditRecovery(target, storage, 2_001), newer);
-  // The late write put the older one back in storage. It does not return once the newer one ends (#5423).
+  // The late write put the older one back for a moment. It does not return once the newer one ends (#5423).
   ownStoredQueuedEditRecovery("tab", storedQueuedEditRecovery(target, storage, 2_001)!);
   assert.equal(clearQueuedEditRecovery("tab", target, storage, 2_002), true);
   assert.equal(loadDurableQueuedEditRecovery(target, storage, 2_003), undefined);

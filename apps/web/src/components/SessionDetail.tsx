@@ -2712,7 +2712,7 @@ function SessionDetailLoaded({
         expectedDurableRecovery?: StoredQueuedEditRecoveryOperation,
         ordinaryDraft?: ComposerDraft | null,
       ) => {
-        if (cancelled) return;
+        if (cancelled || recoveryEndedRef.current) return;
         if (queuedEditRef.current && !pendingQueuedEdit &&
             (!hydrationKeyChanged || queuedEditRef.current !== queuedEditAtHydrationStart)) return;
         ownRestored();
@@ -2874,7 +2874,7 @@ function SessionDetailLoaded({
         void (async () => {
           let displaced: ComposerDraft | null | undefined;
           try { displaced = await loadDraftForSession(sessionId, instanceScope); } catch { /* retain compact text */ }
-          if (displaced === undefined || cancelled || (queuedEditRef.current && !queuedEditRecovered)) return;
+          if (displaced === undefined || cancelled || recoveryEndedRef.current || (queuedEditRef.current && !queuedEditRecovered)) return;
           const openQueuedEditAfterLoad = queuedEditRef.current;
           if (openQueuedEditAfterLoad && openQueuedEditAfterLoad.promptId !== queuedEditRecovery.edit.promptId) return;
           let preserveDraftAfterLoad = draftDirty.current && openQueuedEditAfterLoad?.promptId === queuedEditRecovery.edit.promptId;

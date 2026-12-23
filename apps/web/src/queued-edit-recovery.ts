@@ -79,7 +79,7 @@ interface StoredQueuedEditRecoveryTombstone {
   instanceScope: string;
   accountKey?: string;
   sessionId?: string;
-  /** Clears this one operation and the older ones it replaced, not another that started with it (#5423). */
+  /** Clears this one stored operation, not everything up to `startedAt` (#5423). */
   clears?: string;
   operationId: string;
   startedAt: number;
@@ -385,8 +385,10 @@ function recordIsSuppressed(
   record: StoredQueuedEditRecoveryRecord,
   tombstones: readonly StoredQueuedEditRecoveryTombstone[],
 ): boolean {
-  return tombstones.some((marker) => markerMatches(record, marker) && (marker.startedAt > record.startedAt ||
-    (marker.startedAt === record.startedAt && (marker.clears ?? record.operationId) === record.operationId)));
+  return tombstones.some((marker) => markerMatches(record, marker) && (marker.clears === undefined
+    ? marker.startedAt >= record.startedAt
+    // The entry in the old format is what every later operation replaced.
+    : record.operationId === marker.clears || record.operationId === LEGACY_OPERATION_ID));
 }
 
 function makeTombstone(
@@ -700,7 +702,11 @@ export function refreshDurableQueuedEditRecovery(
     return "failed";
   }
   const after = currentRecoveryRecord(scope, storage, now);
-  if (!after || after.value.operationId !== refreshed.operationId) return "stale";
+  if (!after || after.value.operationId !== refreshed.operationId) {
+    // Replaced during the write, which put the replaced one back. It must not outlast its replacement.
+    removeInstanceStorageValue(logicalKey, scope.instanceScope, storage);
+    return "stale";
+  }
   return after.raw === serialized ? "updated" : "conflict";
 }
 

@@ -7645,6 +7645,43 @@ test("a recovery another tab stores while an unsaved queued edit is dismissed wa
   });
 });
 
+test("a recovery still loading does not reopen over an edit canceled meanwhile (#5423)", async () => {
+  await withMicrophone(async (voice) => {
+    const edit = await unsavedEditFixture(voice);
+    const { fixture } = edit;
+    const compact = (text: string): QueuedPromptEditRecovery => ({
+      edit: {
+        promptId: "queue-2", text: "Another message", images: [], editRevision: "qer_other",
+        displacedDraft: { text: "The other tab's draft", images: [] }, displacedDraftStoredSeparately: true,
+      },
+      draft: { text, images: [] },
+      error: "Not confirmed",
+    });
+    const loading = deferred<ComposerDraft | null>();
+    try {
+      saveDurableQueuedEditRecovery(edit.scope, compact("Older"));
+      await fixture.fullReloadWithDraftLoader(() => loading.promise);
+      await flushAsyncWork(20);
+      await clickQueuedEdit(fixture, "Edit Queued Message");
+      assert.equal(edit.strip(), "Editing Queued Message");
+      saveDurableQueuedEditRecovery(edit.scope, compact("Newer"));
+      await clickQueuedEdit(fixture, "Cancel Edit");
+      const message = edit.composer();
+      loading.resolve({ text: "Unsent", images: [], updatedAt: 1 });
+      await flushAsyncWork(20);
+      assert.equal(edit.strip(), undefined);
+      assert.equal(edit.composer(), message);
+      assert.deepEqual(loadDurableQueuedEditRecovery(edit.scope), compact("Newer"));
+      await edit.leave();
+      await edit.comeBack();
+      assert.equal(edit.composer(), "Newer");
+    } finally {
+      clearDurableQueuedEditRecovery(edit.scope);
+      await unmountFixture(fixture);
+    }
+  });
+});
+
 test("words that arrive while a queued edit opens wait with the message it sets aside", async () => {
   await withMicrophone(async (voice) => {
     const reading = deferred<void>();
