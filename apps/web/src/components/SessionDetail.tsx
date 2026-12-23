@@ -367,14 +367,14 @@ import {
   cloneQueuedPromptEditRecovery,
   loadDurableQueuedEditRecovery,
   loadRuntimeQueuedEditRecovery,
+  ownQueuedEditRecovery,
   ownStoredQueuedEditRecovery,
   queuedEditRecoveryAccountKey,
   reconcileQueuedEditRecovery,
-  refreshDurableQueuedEditRecovery,
-  replaceStoredQueuedEditRecovery,
   storeRuntimeQueuedEditRecovery,
   storedQueuedEditRecovery,
-  updateStoredQueuedEditRecovery,
+  storeOwnQueuedEditRecovery,
+  updateOwnQueuedEditRecovery,
   type QueuedEditRecoveryScope,
   type QueuedPromptEditRecovery,
   type QueuedPromptEditState,
@@ -2348,15 +2348,19 @@ function SessionDetailLoaded({
   }, [clearComposerErrors, setText, updateComposerSelection]);
   const persistQueuedPromptEditRecovery = useCallback((recovery: QueuedPromptEditRecovery): boolean =>
     queuedEditRecoveryScope !== null &&
-      replaceStoredQueuedEditRecovery(mutationKey, queuedEditRecoveryScope, recovery),
+      storeOwnQueuedEditRecovery(mutationKey, queuedEditRecoveryScope, recovery),
   [mutationKey, queuedEditRecoveryScope]);
+  // What this page stored comes back before another tab's (#5424).
+  const storedQueuedPromptEditRecovery = useCallback(() => queuedEditRecoveryScope
+    ? ownQueuedEditRecovery(mutationKey, queuedEditRecoveryScope) ?? storedQueuedEditRecovery(queuedEditRecoveryScope)
+    : undefined, [mutationKey, queuedEditRecoveryScope]);
   const storeQueuedPromptEditRecovery = useCallback((
     key: string,
     recovery: QueuedPromptEditRecovery,
   ): boolean => {
     if (!queuedEditRecoveryScope) return false;
     storeRuntimeQueuedEditRecovery(key, queuedEditRecoveryScope.accountKey, recovery);
-    return updateStoredQueuedEditRecovery(key, queuedEditRecoveryScope, recovery);
+    return updateOwnQueuedEditRecovery(key, queuedEditRecoveryScope, recovery);
   }, [queuedEditRecoveryScope]);
   // The queued-edit Save attempt this composer watched in flight, kept until that recovery ends: its
   // failure is this view's own action error, while an outcome restored from storage the strip says
@@ -2427,7 +2431,8 @@ function SessionDetailLoaded({
    * again: its stored copy then has no Save that failed. Words nobody typed must not write it back.
    */
   const recoveredEditCurrent = (edit: QueuedPromptEditState): boolean => {
-    const stored = queuedEditRecoveryScope ? loadDurableQueuedEditRecovery(queuedEditRecoveryScope) : undefined;
+    const stored = queuedEditRecoveryScope
+      ? ownQueuedEditRecovery(mutationKey, queuedEditRecoveryScope)?.recovery : undefined;
     return stored?.error !== undefined && stored.error !== UNRECORDED_EDIT_OUTCOME &&
       editDraftKey(stored.edit) === editDraftKey(edit);
   };
@@ -2622,9 +2627,7 @@ function SessionDetailLoaded({
     const runtimeQueuedEdit = queuedEditRecoveryScope
       ? loadRuntimeQueuedEditRecovery(mutationKey, queuedEditRecoveryScope.accountKey)
       : undefined;
-    const storedOperation = queuedEditRecoveryScope && !recoveryEndedRef.current
-      ? storedQueuedEditRecovery(queuedEditRecoveryScope)
-      : undefined;
+    const storedOperation = recoveryEndedRef.current ? undefined : storedQueuedPromptEditRecovery();
     const storedQueuedEdit = storedOperation?.recovery;
     // Restoring from storage makes the stored recovery this tab's, once: a write after that has its own.
     let toOwn = pendingQueuedEdit || runtimeQueuedEdit ? undefined : storedOperation;
@@ -2715,55 +2718,29 @@ function SessionDetailLoaded({
         if (cancelled || recoveryEndedRef.current) return;
         if (queuedEditRef.current && !pendingQueuedEdit &&
             (!hydrationKeyChanged || queuedEditRef.current !== queuedEditAtHydrationStart)) return;
+        // Another tab may have ended or replaced the stored one while its displaced draft loaded.
+        if (expectedDurableRecovery && queuedEditRecoveryScope && !storedQueuedEditRecovery(
+          queuedEditRecoveryScope, undefined, undefined, expectedDurableRecovery.operationId)) {
+          const current = storedQueuedEditRecovery(queuedEditRecoveryScope);
+          if (!current) {
+            void reconcileOrdinaryDraftHydration(ordinaryDraft ?? null);
+            return;
+          }
+          toOwn = current;
+          candidate = current.recovery.error ? current.recovery : { ...current.recovery, error: UNRECORDED_EDIT_OUTCOME };
+          if (candidate.edit.displacedDraftStoredSeparately && ordinaryDraft !== undefined) {
+            candidate = recoveryWithDisplacedDraft(candidate, ordinaryDraft);
+          }
+        }
         ownRestored();
         let restored = candidate;
-        let displacedDraftChanged = false;
         if (draftDirty.current && queuedEditRef.current === null) {
           const displacedDraft = {
             text: draftState.current.text,
             images: draftState.current.images.map((image) => ({ ...image })),
           };
           restored = recoveryWithDisplacedDraft(restored, displacedDraft);
-          displacedDraftChanged = true;
           void saveComposerDraft(sessionId, displacedDraft.text, displacedDraft.images, instanceScope);
-        }
-        if (queuedEditRecoveryScope && expectedDurableRecovery) {
-          const refresh = refreshDurableQueuedEditRecovery(
-            queuedEditRecoveryScope,
-            expectedDurableRecovery,
-            restored,
-          );
-          if (refresh === "stale") {
-            clearRuntimeQueuedEditRecovery(mutationKey);
-            void reconcileOrdinaryDraftHydration(ordinaryDraft ?? null);
-            return;
-          }
-          if (refresh === "conflict") {
-            clearRuntimeQueuedEditRecovery(mutationKey);
-            const currentOperation = storedQueuedEditRecovery(queuedEditRecoveryScope);
-            if (!currentOperation) {
-              void reconcileOrdinaryDraftHydration(ordinaryDraft ?? null);
-              return;
-            }
-            ownStoredQueuedEditRecovery(mutationKey, currentOperation);
-            const current = currentOperation.recovery;
-            let latest = !current.error
-              ? { ...current, error: UNRECORDED_EDIT_OUTCOME }
-              : current;
-            if (latest.edit.displacedDraftStoredSeparately && ordinaryDraft !== undefined) {
-              latest = recoveryWithDisplacedDraft(latest, ordinaryDraft);
-            }
-            if (draftDirty.current && queuedEditRef.current === null) {
-              latest = recoveryWithDisplacedDraft(latest, {
-                text: draftState.current.text,
-                images: draftState.current.images.map((image) => ({ ...image })),
-              });
-            }
-            storeRuntimeQueuedEditRecovery(mutationKey, queuedEditRecoveryScope.accountKey, latest);
-            restoreQueuedPromptEditRecovery(latest, false);
-            return;
-          }
-        } else if (displacedDraftChanged) {
           storeQueuedPromptEditRecovery(mutationKey, restored);
         }
         if (!runtimeQueuedEdit && queuedEditRecoveryScope) {
@@ -2778,7 +2755,7 @@ function SessionDetailLoaded({
           if (displaced === undefined) return;
           finishRecoveryRestore(
             recoveryWithDisplacedDraft(queuedEditRecovery, displaced),
-            storedOperation,
+            toOwn,
             displaced,
           );
         })();
@@ -2798,7 +2775,7 @@ function SessionDetailLoaded({
       cancelled = true;
     };
   }, [instanceScope, mutationKey, queuedEditRecoveryScope, sessionId, replace, restoreQueuedPromptEditRecovery,
-    setProgrammaticComposerText, storeQueuedPromptEditRecovery]);
+    setProgrammaticComposerText, storeQueuedPromptEditRecovery, storedQueuedPromptEditRecovery]);
 
   useLayoutEffect(() => {
     const commit = pendingHydrationCommitRef.current;
@@ -2837,9 +2814,7 @@ function SessionDetailLoaded({
     const runtimeQueuedEdit = queuedEditRecoveryScope
       ? loadRuntimeQueuedEditRecovery(mutationKey, queuedEditRecoveryScope.accountKey)
       : undefined;
-    const storedOperation = queuedEditRecoveryScope && !runtimeQueuedEdit && !recoveryEndedRef.current
-      ? storedQueuedEditRecovery(queuedEditRecoveryScope)
-      : undefined;
+    const storedOperation = runtimeQueuedEdit || recoveryEndedRef.current ? undefined : storedQueuedPromptEditRecovery();
     let toOwn = storedOperation;
     const ownRestored = () => {
       if (toOwn) ownStoredQueuedEditRecovery(mutationKey, toOwn);
@@ -2852,6 +2827,7 @@ function SessionDetailLoaded({
       const preserveQueuedEditDraft = draftDirty.current &&
         openQueuedEdit?.promptId === queuedEditRecovery.edit.promptId;
       if (preserveQueuedEditDraft) {
+        toOwn = undefined;
         storeQueuedPromptEditRecovery(mutationKey, {
           ...queuedEditRecovery,
           draft: draftState.current,
@@ -2902,15 +2878,8 @@ function SessionDetailLoaded({
             preserveDraftAfterLoad = false;
           }
           if (queuedEditRecoveryScope && storedOperation) {
-            const refresh = refreshDurableQueuedEditRecovery(
-              queuedEditRecoveryScope,
-              storedOperation,
-              restored,
-            );
-            if (refresh === "stale" || refresh === "conflict") {
-              clearRuntimeQueuedEditRecovery(mutationKey);
-              return;
-            }
+            // Another tab may have ended or replaced the stored one while its displaced draft loaded.
+            if (!storedQueuedEditRecovery(queuedEditRecoveryScope, undefined, undefined, storedOperation.operationId)) return;
             ownRestored();
             storeRuntimeQueuedEditRecovery(mutationKey, queuedEditRecoveryScope.accountKey, restored);
           }
@@ -2918,7 +2887,7 @@ function SessionDetailLoaded({
         })();
         return () => { cancelled = true; };
       }
-      if (!preserveQueuedEditDraft) ownRestored();
+      ownRestored();
       restoreQueuedPromptEditRecovery(queuedEditRecovery, false, preserveQueuedEditDraft);
       return;
     }
@@ -2971,7 +2940,8 @@ function SessionDetailLoaded({
       if (!completed && suppressedDraftRef.current === null) suppressedDraftRef.current = suppressed;
     };
   }, [activeComposerMutation, instanceScope, mutationKey, queuedEditRecovered, queuedEditRecoveryScope, sessionId, replace,
-    restoreQueuedPromptEditRecovery, setProgrammaticComposerText, storeQueuedPromptEditRecovery]);
+    restoreQueuedPromptEditRecovery, setProgrammaticComposerText, storeQueuedPromptEditRecovery,
+    storedQueuedPromptEditRecovery]);
 
   // Keep this identity tied to the cleanup effect's persistence/scope dependencies only.
   // Text and images are read from refs so edits do not trigger the cleanup flush.
@@ -2996,12 +2966,11 @@ function SessionDetailLoaded({
             draft: draftState.current,
           };
           updateQueuedPromptEditMutationRecovery(mutationKey, updated);
-          if (queuedEditRecoveryScope) updateStoredQueuedEditRecovery(mutationKey, queuedEditRecoveryScope, updated);
+          if (queuedEditRecoveryScope) updateOwnQueuedEditRecovery(mutationKey, queuedEditRecoveryScope, updated);
         } else if (leaving && queuedEditRecoveryScope &&
             !composerDraftMatches(draftState.current, queuedEditRef.current.text, queuedEditRef.current.images)) {
           // Changes nobody saved would go with this view, so they come back as a recovered edit
           // (#5423). While the edit is open it is not stored, where other tabs would restore it too.
-          // One is stored per session. Another tab's stays, and this tab remembers its own.
           storeQueuedPromptEditRecovery(mutationKey, {
             edit: queuedEditRef.current, draft: draftState.current, error: UNSAVED_EDIT,
           });
@@ -7238,10 +7207,10 @@ function SessionDetailLoaded({
         const latestRecovery = queuedPromptEditMutationRecovery(
           composerMutationRegistry.get(mutationKey),
         ) ?? recovery;
-        storeQueuedPromptEditRecovery(mutationKey, {
-          ...latestRecovery,
-          error: failureMessage,
-        });
+        const failed = { ...latestRecovery, error: failureMessage };
+        // Kept even if another tab dismissed the Save's stored copy while its outcome was not known.
+        storeRuntimeQueuedEditRecovery(mutationKey, queuedEditRecoveryScope.accountKey, failed);
+        persistQueuedPromptEditRecovery(failed);
         if (viewGenerationRef.current === generation) setQueuedEditRecovered(true);
       }
       if (viewGenerationRef.current === generation) setError(failureMessage);

@@ -1253,6 +1253,7 @@ const reviewRequests: Array<{ sessionId: string; revision: string }> = [];
 let deferNextPromptRequest = false;
 let failNextPromptRequest = false;
 let pendingPromptSettlement: (() => void) | null = null;
+let pendingQueuedEditSettlement: ((saved: boolean) => void) | null = null;
 const promptRequests: PromptFixtureRequest[] = [];
 /** Handoff requests the fixture observed, so a spec can prove which config actually crossed the
  * boundary rather than inferring it from the resulting session. */
@@ -3124,6 +3125,21 @@ const client = {
       : []);
     return { prompt: { promptId, text: prompt.text, images, editRevision: prompt.editRevision } };
   },
+  preparePromptImages: async (_id: string, images: PromptImageInput[]) => images,
+  // Saving a queued message waits for `settleQueuedEdit`.
+  editQueuedPrompt: async (id: string, promptId: string, request: { text: string; images: PromptImageInput[] }) => {
+    const saved = await new Promise<boolean>((resolve) => { pendingQueuedEditSettlement = resolve; });
+    pendingQueuedEditSettlement = null;
+    if (!saved) throw new Error("Simulated failed queued message Save");
+    const value = model.sessions.find((candidate) => candidate.id === id);
+    const prompt = value?.queued?.find((candidate) => candidate.id === promptId);
+    if (!value || !prompt) throw new Error("queued prompt not found");
+    prompt.text = request.text;
+    prompt.editRevision = `${prompt.editRevision}-saved`;
+    saveModel();
+    pushSession(value);
+    return { prompt: { promptId, text: prompt.text, images: request.images, editRevision: prompt.editRevision } };
+  },
   steer: async (id: string, request: SteerRequest) => {
     const value = model.sessions.find((candidate) => candidate.id === id);
     if (!value) throw new Error("session not found");
@@ -3764,6 +3780,9 @@ declare global {
       failNextPrompt(): void;
       failNextCancelTurn(): void;
       seedQueuedEditRecovery(sessionId: string, recovery: QueuedPromptEditRecovery): void;
+      /** Whether a queued message Save is waiting, and what ends it. */
+      queuedEditSaving(): boolean;
+      settleQueuedEdit(saved: boolean): void;
       /** What opening a queued message to edit reads as its attachments, in place of five PNGs. */
       setQueuedPromptImages(sessionId: string, promptId: string, images: PromptImageInput[]): void;
       setDescendantRequests(state: "one" | "empty"): void;
@@ -4235,6 +4254,11 @@ window.__WOLLIPOG_PROJECT_INBOX_E2E__ = {
       sessionId,
     }, recovery);
     if (!saved) throw new Error("queued edit recovery was not saved");
+  },
+  queuedEditSaving: () => pendingQueuedEditSettlement !== null,
+  settleQueuedEdit(saved) {
+    if (!pendingQueuedEditSettlement) throw new Error("no queued message Save is waiting");
+    pendingQueuedEditSettlement(saved);
   },
   setQueuedPromptImages(sessionId, promptId, images) {
     // Each its own object, as a read from the server would give: the composer keys attachments by
