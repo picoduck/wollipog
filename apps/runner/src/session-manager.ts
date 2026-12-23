@@ -6159,9 +6159,12 @@ export class SessionManager {
     return reclaimRetainedWorktreeRef(record, {
       context: record.context,
       refDeletionLocks: this.refDeletionLocks,
-      onBeforeDelete: (restoreNonce) => {
-        // Persist repair intent and restore nonce before Git deletes the ref so a crash between
-        // compare-and-delete and restore still recovers on startup with bound restore identity.
+      onBeforeDelete: (restoreNonce, verifiedIdentityToken) => {
+        // Persist any newly verified restored generation atomically alongside the new repair
+        // nonce before Git deletes the ref so a crash before delete never strands the branch.
+        if (verifiedIdentityToken && verifiedIdentityToken !== record.identityToken) {
+          record.identityToken = verifiedIdentityToken;
+        }
         record.restorePending = true;
         record.restoreNonce = restoreNonce;
         this.cleanupJournal.updateRetainedRef(record);

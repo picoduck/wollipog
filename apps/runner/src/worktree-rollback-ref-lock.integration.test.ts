@@ -1124,3 +1124,285 @@ test("pool completion settling while rollback unwinds contention still triggers 
     "lost-wakeup retry to finish rollback immediately after unwinding",
   );
 });
+
+test("crashed runner with live prepared update-ref child keeps repair intent until transaction settles (CR-3.1)", async (t) => {
+  const { root, repo, other, base, commonGitDir, otherAdmin } = createFixture(t, "wollipog-live-child-crash-");
+  const runnerSrc = realpathSync(join(import.meta.dirname, "session-manager.ts"));
+
+  for (const kind of ["rollback", "retained"] as const) {
+    const branch = `fix/live-child-${kind}`;
+    const dataDir = join(root, `data-${kind}`);
+    const hookStarted = join(root, `hook-prepared-${kind}`);
+    const hookGo = join(root, `hook-go-${kind}`);
+    const hooksDir = join(root, `hooks-${kind}`);
+    mkdirSync(hooksDir, { recursive: true });
+    const hookPath = join(hooksDir, "reference-transaction");
+    writeFileSync(
+      hookPath,
+      `#!/bin/sh\nif [ "$1" = "prepared" ]; then\n  touch "${hookStarted}"\n  while [ ! -e "${hookGo}" ]; do sleep 0.05; done\nfi\n`,
+    );
+    chmodSync(hookPath, 0o755);
+    t.after(() => { try { writeFileSync(hookGo, ""); } catch {} });
+
+    git(["branch", branch, base], repo);
+    if (kind === "retained") {
+      git(["push", "--quiet", "-u", "origin", branch], repo);
+    }
+    git(["switch", "--quiet", "--detach", base], other);
+    git(["config", "core.hooksPath", hooksDir], repo);
+
+    let scriptSource: string;
+    if (kind === "rollback") {
+      const store = new SessionStore(join(dataDir, "sessions"));
+      store.create({
+        sessionId: "s_live_rb", agentId: "codex", workspaceId: "repo", repoPath: repo,
+        worktreePath: null, driver: "codex-app-server", command: process.execPath, args: [], env: {},
+        context: { kind: "native" }, agentSessionId: null, status: "idle", title: "live child rb",
+        config: {}, tokensIn: 0, tokensOut: 0, costUsd: 0, preview: null, pendingApproval: null,
+        seq: 0, createdAt: 1, updatedAt: 1,
+      });
+      new WorktreeCleanupJournal(dataDir).add({
+        sessionId: "s_live_rb",
+        worktreeId: "wt-live-rb",
+        cleanupId: "cleanup-live-rb",
+        repoPath: repo,
+        worktreePath: join(root, "removed-live-rb"),
+        context: { kind: "native" },
+        branch,
+        source: "created",
+        trigger: "creation_rollback",
+        removalMode: "force",
+        auxiliaryWorktreeRollback: true,
+        rollbackWorktreeCleared: true,
+        rollbackBranchBase: base,
+        createdAt: Date.now(),
+      });
+      scriptSource = `
+import { join } from "node:path";
+import { SessionManager } from ${JSON.stringify(runnerSrc)};
+import { SessionStore } from ${JSON.stringify(join(import.meta.dirname, "session-store.ts"))};
+const dataDir = ${JSON.stringify(dataDir)};
+const store = new SessionStore(join(dataDir, "sessions"));
+const manager = new SessionManager(() => {}, () => {}, store, "runner-live-child", undefined, undefined, dataDir);
+await manager.reapCreationRollback(manager.cleanupJournal.list()[0]);
+`;
+    } else {
+      new WorktreeCleanupJournal(dataDir).addRetainedRef(retainedRecord(repo, commonGitDir, branch, base));
+      scriptSource = `
+import { join } from "node:path";
+import { SessionManager } from ${JSON.stringify(runnerSrc)};
+import { SessionStore } from ${JSON.stringify(join(import.meta.dirname, "session-store.ts"))};
+const dataDir = ${JSON.stringify(dataDir)};
+const store = new SessionStore(join(dataDir, "sessions"));
+const manager = new SessionManager(() => {}, () => {}, store, "runner-live-child", undefined, undefined, dataDir);
+await manager.reapRetainedRef(manager.cleanupJournal.listRetainedRefs()[0]);
+`;
+    }
+
+    const child = spawn(process.execPath, ["--import", "tsx", "--input-type=module", "-e", scriptSource], {
+      cwd: import.meta.dirname,
+      stdio: "ignore",
+    });
+    const childExited = new Promise<void>((r) => child.once("exit", () => r()));
+    await until(() => existsSync(hookStarted), `${kind} git update-ref to pause in prepared hook`);
+    // Kill ONLY the runner process; its git update-ref child stays alive in the prepared hook.
+    child.kill("SIGKILL");
+    await childExited;
+
+    // Restart runner while the old git update-ref child still holds the ref lock on the existing branch.
+    const restartedStore = new SessionStore(join(dataDir, "sessions"));
+    const restarted = new SessionManager(() => {}, () => {}, restartedStore, "runner-live-child", undefined, undefined, dataDir);
+    t.after(() => restarted.shutdownAll());
+    restarted.reconcileStore();
+
+    // Wait for lock recovery so sibling can attach while the old prepared deletion is still blocked.
+    await until(() => heldLocks(commonGitDir, otherAdmin).length === 0, `${kind} restart to recover marked worktree locks`);
+    git(["switch", "--quiet", branch], other);
+
+    // Give startup replay a chance to inspect the still-existing branch; repair intent must stay durable.
+    await delay(150);
+    if (kind === "rollback") {
+      assert.equal(new WorktreeCleanupJournal(dataDir).list()[0]?.rollbackBranchRestorePending, true,
+        "rollback keeps repair intent while old update-ref transaction holds lock");
+    } else {
+      assert.equal(new WorktreeCleanupJournal(dataDir).listRetainedRefs()[0]?.restorePending, true,
+        "retained reclamation keeps repair intent while old update-ref transaction holds lock");
+    }
+
+    // Release the old git update-ref child so it commits its deletion; restarted runner must repair HEAD.
+    writeFileSync(hookGo, "");
+    await until(
+      () => {
+        const journal = new WorktreeCleanupJournal(dataDir);
+        const settled = kind === "rollback"
+          ? journal.list().length === 0
+          : journal.listRetainedRefs()[0]?.restorePending !== true &&
+            journal.listRetainedRefs()[0]?.pendingReason === "checked_out";
+        return settled && git(["rev-parse", "--verify", "HEAD"], other, true).status === 0;
+      },
+      `${kind} restarted runner to repair sibling HEAD after old prepared deletion commits`,
+    );
+    assert.equal(gitOut(["rev-parse", "--verify", "HEAD"], other), base);
+    assert.equal(gitOut(["rev-parse", `refs/heads/${branch}`], repo), base);
+    restarted.shutdownAll();
+    git(["config", "--unset", "core.hooksPath"], repo);
+    git(["switch", "--quiet", "--detach", base], other);
+  }
+});
+
+test("post-commit update-ref timeout still runs occupancy check and repairs attached sibling HEAD (CR-3.2)", async (t) => {
+  const { root, repo, other, base, commonGitDir, otherAdmin } = createFixture(t, "wollipog-postcommit-err-");
+  const hooksDir = join(root, "hooks-committed");
+  mkdirSync(hooksDir, { recursive: true });
+  const hookGo = join(root, "committed-go");
+  const hookPath = join(hooksDir, "reference-transaction");
+  // Stall ONLY when state=committed (after Git has already deleted the ref) so update-ref times out.
+  writeFileSync(
+    hookPath,
+    `#!/bin/sh\nif [ "$1" = "committed" ]; then\n  while [ ! -e "${hookGo}" ]; do sleep 0.05; done\nfi\n`,
+  );
+  chmodSync(hookPath, 0o755);
+  t.after(() => { try { writeFileSync(hookGo, ""); } catch {} });
+
+  // 1. Rollback path: update-ref -d commits then times out in committed hook -> restores sibling HEAD.
+  const rbBranch = "fix/postcommit-rb";
+  git(["branch", rbBranch, base], repo);
+  git(["config", "core.hooksPath", hooksDir], repo);
+  const rbResult = await releaseUnchangedBranchDetailed(repo, rbBranch, base, {
+    deleteTimeoutMs: 250,
+    beforeLockedDelete: async () => {
+      writeFileSync(join(otherAdmin, "HEAD"), `ref: refs/heads/${rbBranch}\n`);
+    },
+    beforeRestore: async () => {
+      // Unblock committed hook for the subsequent restoreBranchRef call.
+      writeFileSync(hookGo, "");
+    },
+  });
+  assert.deepEqual(rbResult, { state: "kept" });
+  assert.equal(gitOut(["rev-parse", `refs/heads/${rbBranch}`], repo), base);
+  assert.equal(gitOut(["rev-parse", "--verify", "HEAD"], other), base);
+  git(["switch", "--quiet", "--detach", base], other);
+
+  // 2. Retained-ref path: update-ref -d commits then times out in committed hook -> restores sibling HEAD.
+  rmSync(hookGo, { force: true });
+  git(["config", "--unset", "core.hooksPath"], repo);
+  const retBranch = "fix/postcommit-ret";
+  git(["branch", retBranch, base], repo);
+  git(["push", "--quiet", "-u", "origin", retBranch], repo);
+  const rec = retainedRecord(repo, commonGitDir, retBranch, base);
+  git(["config", "core.hooksPath", hooksDir], repo);
+  const retResult = await reclaimRetainedWorktreeRef(rec, {
+    deleteTimeoutMs: 250,
+    beforeLockedDelete: async () => {
+      writeFileSync(join(otherAdmin, "HEAD"), `ref: refs/heads/${retBranch}\n`);
+    },
+    beforeRestore: async () => {
+      writeFileSync(hookGo, "");
+    },
+  });
+  assert.equal(retResult.state, "pending");
+  assert.equal(retResult.reason, "checked_out");
+  assert.ok(retResult.restoredIdentityToken);
+  assert.equal(gitOut(["rev-parse", `refs/heads/${retBranch}`], repo), base);
+  assert.equal(gitOut(["rev-parse", "--verify", "HEAD"], other), base);
+  git(["config", "--unset", "core.hooksPath"], repo);
+  git(["switch", "--quiet", "--detach", base], other);
+});
+
+test("deferred rollback re-verifies generation inside locked scope so mid-retry same-OID replacement survives (CR-3.3)", async (t) => {
+  const { repo, base, commonGitDir } = createFixture(t, "wollipog-rb-midretry-replace-");
+  const branch = "fix/midretry-replace";
+  git(["branch", branch, base], repo);
+  const originalToken = retainedRecord(repo, commonGitDir, branch, base).identityToken;
+  assert.ok(originalToken);
+
+  const result = await releaseUnchangedBranchDetailed(repo, branch, base, {
+    expectedIdentityToken: originalToken,
+    requireIdentityToken: true,
+    beforeLockedDelete: async () => {
+      // Independent writer deletes and recreates the branch at the exact same OID AFTER the initial
+      // identity check matched, right before syncLockedAdminDirs / update-ref -d.
+      git(["update-ref", "-d", `refs/heads/${branch}`, base], repo);
+      git(["branch", branch, base], repo);
+    },
+  });
+  assert.deepEqual(result, { state: "kept" }, "mid-retry same-OID replacement must survive");
+  assert.equal(gitOut(["rev-parse", `refs/heads/${branch}`], repo), base);
+});
+
+test("reclaim persists verified restored identityToken atomically before rotating repair nonce (CR-3.4)", async (t) => {
+  const { root, repo, other, base, commonGitDir, otherAdmin } = createFixture(t, "wollipog-rotate-nonce-crash-");
+  const branch = "fix/rotate-nonce-crash";
+  git(["branch", branch, base], repo);
+  git(["push", "--quiet", "-u", "origin", branch], repo);
+  const originalRecord = retainedRecord(repo, commonGitDir, branch, base);
+  const reflogFile = join(commonGitDir, "logs", "refs", "heads", ...branch.split("/"));
+
+  // Step 1: Restore succeeds with nonce A, but transient read failure leaves restorePending + nonce A.
+  const first = await reclaimRetainedWorktreeRef(originalRecord, {
+    beforeLockedDelete: async () => {
+      writeFileSync(join(otherAdmin, "HEAD"), `ref: refs/heads/${branch}\n`);
+    },
+    afterRestore: async () => {
+      chmodSync(reflogFile, 0o000);
+    },
+  });
+  chmodSync(reflogFile, 0o644);
+  assert.equal(first.state, "pending");
+  assert.equal(first.restorePending, true);
+  assert.ok(first.restoreNonce);
+
+  // Sibling detaches without commits.
+  git(["switch", "--quiet", "--detach", base], other);
+
+  // Step 2: Persist the row in SessionManager's journal and interrupt the second deletion right after
+  // onBeforeDelete persists nonce B (before update-ref -d deletes the ref).
+  const dataDir = join(root, "data");
+  const store = new SessionStore(join(dataDir, "sessions"));
+  new WorktreeCleanupJournal(dataDir).addRetainedRef({
+    ...originalRecord,
+    pendingReason: "git_unavailable",
+    restorePending: true,
+    restoreNonce: first.restoreNonce,
+  });
+  const manager = new SessionManager(() => {}, () => {}, store, "runner-nonce-crash", undefined, undefined as never, dataDir);
+  const internals = manager as unknown as {
+    cleanupJournal: WorktreeCleanupJournal;
+    refDeletionLocks: RefDeletionLockJournal;
+    reclaimRetainedRef(rec: RetainedWorktreeRefRecord): ReturnType<typeof reclaimRetainedWorktreeRef>;
+    reapRetainedRef(rec: RetainedWorktreeRefRecord): Promise<void>;
+  };
+  const crashMarker = new Error("simulated crash immediately after persisting nonce B");
+  internals.reclaimRetainedRef = (rec) =>
+    reclaimRetainedWorktreeRef(rec, {
+      context: rec.context,
+      refDeletionLocks: internals.refDeletionLocks,
+      onBeforeDelete: (restoreNonce, verifiedIdentityToken) => {
+        if (verifiedIdentityToken && verifiedIdentityToken !== rec.identityToken) {
+          rec.identityToken = verifiedIdentityToken;
+        }
+        rec.restorePending = true;
+        rec.restoreNonce = restoreNonce;
+        internals.cleanupJournal.updateRetainedRef(rec);
+        throw crashMarker;
+      },
+    });
+  await internals.reapRetainedRef(internals.cleanupJournal.listRetainedRefs()[0]!);
+  manager.shutdownAll();
+
+  const crashedRow = new WorktreeCleanupJournal(dataDir).listRetainedRefs()[0]!;
+  assert.notEqual(crashedRow.restoreNonce, first.restoreNonce, "nonce B was persisted before crash");
+  assert.notEqual(crashedRow.identityToken, originalRecord.identityToken, "verified restored token was persisted alongside nonce B");
+
+  // Step 3: Restart from that durable row; the detached runner-restored branch remains eligible and is reclaimed.
+  const restarted = new SessionManager(() => {}, () => {}, new SessionStore(join(dataDir, "sessions")),
+    "runner-nonce-crash", undefined, undefined as never, dataDir);
+  t.after(() => restarted.shutdownAll());
+  const restartedInternals = restarted as unknown as {
+    cleanupJournal: WorktreeCleanupJournal;
+    reapRetainedRef(rec: RetainedWorktreeRefRecord): Promise<void>;
+  };
+  await restartedInternals.reapRetainedRef(restartedInternals.cleanupJournal.listRetainedRefs()[0]!);
+  assert.equal(restartedInternals.cleanupJournal.listRetainedRefs().length, 0);
+  assert.equal(gitOut(["for-each-ref", `refs/heads/${branch}`], repo), "", "detached branch cleanly reclaimed after restart");
+});
