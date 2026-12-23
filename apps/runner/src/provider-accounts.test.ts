@@ -1,8 +1,7 @@
 import assert from "node:assert/strict";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { mkdtempSync } from "node:fs";
 import { test } from "node:test";
 import type { AgentDefinition, SessionLaunchSpec } from "@wollipog/protocol";
 import { agentAvailableForImplicitLaunch } from "@wollipog/protocol";
@@ -20,8 +19,10 @@ import {
   projectProviderAccountDiscoveryReadiness,
   selectProviderAccount,
   selectProviderAccountForDiscovery,
+  sessionStoreProviderAccountCooldowns,
   skillReconciliationProviderAccountPlan,
 } from "./provider-accounts.js";
+import { SessionStore, type SessionMeta } from "./session-store.js";
 import { unavailableClaudeCode } from "./discovery/claude-code.js";
 
 const claudeAgent = {
@@ -548,7 +549,7 @@ test("providerAccountInventories keeps usage off cooldown reads and preserves gr
   assert.deepEqual(selected.map((account) => account.selectionCooldownUntil), [50_000, undefined, undefined]);
 
   const preloadedSelected = inventories.forSelection(
-    [{ automaticProviderAccountCooldowns: { personal: 70_000 } }],
+    [{ sessionId: "s_preloaded", automaticProviderAccountCooldowns: { personal: 70_000 } }],
     10_000,
   );
   assert.equal(cooldownReads, 2);
@@ -556,6 +557,129 @@ test("providerAccountInventories keeps usage off cooldown reads and preserves gr
 
   until = 5_000;
   assert.equal(inventories.forSelection(undefined, 10_000)[0]?.selectionCooldownUntil, undefined);
+});
+
+test("sessionStoreProviderAccountCooldowns excludes durably tombstoned sessions while preserving live cooldowns and store recovery (#5422)", () => {
+  const root = mkdtempSync(join(tmpdir(), "wollipog-cooldown-tombstone-"));
+  try {
+    const store = new SessionStore(root);
+    const now = 10_000;
+    const storedMeta = (sessionId: string, automaticProviderAccountCooldowns?: Record<string, number>): SessionMeta => ({
+      sessionId,
+      agentId: "codex",
+      workspaceId: "repo",
+      repoPath: "/repo",
+      worktreePath: null,
+      driver: "codex-app-server",
+      command: "codex",
+      args: [],
+      env: {},
+      context: { kind: "native" },
+      agentSessionId: null,
+      status: "idle",
+      title: sessionId,
+      config: { model: "default" },
+      tokensIn: 0,
+      tokensOut: 0,
+      costUsd: 0,
+      preview: null,
+      pendingApproval: null,
+      seq: 0,
+      createdAt: 1_000,
+      updatedAt: 1_000,
+      ...(automaticProviderAccountCooldowns ? { automaticProviderAccountCooldowns } : {}),
+    });
+    store.create(storedMeta("s_tombstoned", { work: now + 60_000, personal: now + 90_000 }));
+    store.create(storedMeta("s_live", { personal: now + 30_000 }));
+    store.create(storedMeta("s_expired", { work: now - 1_000 }));
+    store.create(storedMeta("s_plain"));
+
+    const accounts = [
+      { id: "work", label: "Work", provider: "codex" as const, authStatus: "authenticated" as const },
+      { id: "personal", label: "Personal", provider: "codex" as const, authStatus: "authenticated" as const },
+      {
+        id: "blocked",
+        label: "Blocked",
+        provider: "claude" as const,
+        authStatus: "authenticated" as const,
+        profile: { id: "prof", access: "not_granted" as const },
+      },
+    ];
+    let listCalls = 0;
+    const isDeletedCalls: string[] = [];
+    const trackedStore = {
+      listSessions: () => {
+        listCalls++;
+        return store.listSessions();
+      },
+      isDeleted: (sessionId: string) => {
+        isDeletedCalls.push(sessionId);
+        return store.isDeleted(sessionId);
+      },
+    };
+    const inventories = providerAccountInventories(
+      () => accounts,
+      (accountIds, at, preloaded) => sessionStoreProviderAccountCooldowns(trackedStore, accountIds, at, preloaded),
+    );
+
+    assert.deepEqual(
+      inventories.forSelection(undefined, now).map((account) => account.selectionCooldownUntil),
+      [now + 60_000, now + 90_000, undefined],
+    );
+    const preloadedBeforeDelete = store.listSessions();
+    assert.deepEqual(
+      inventories.forSelection(preloadedBeforeDelete, now).map((account) => account.selectionCooldownUntil),
+      [now + 60_000, now + 90_000, undefined],
+    );
+
+    // Tombstone s_tombstoned while keeping its session directory on disk (the window before remove()).
+    store.markDeleted("s_tombstoned");
+    assert.equal(store.has("s_tombstoned"), true);
+    assert.equal(store.isDeleted("s_tombstoned"), true);
+    assert.ok(
+      store.listSessions().some((meta) => meta.sessionId === "s_tombstoned"),
+      "SessionStore.listSessions() must retain tombstoned rows for crash-recovery reconciliation",
+    );
+
+    listCalls = 0;
+    isDeletedCalls.length = 0;
+    const unpreloaded = inventories.forSelection(undefined, now);
+    assert.equal(listCalls, 1);
+    assert.deepEqual(
+      unpreloaded.map((account) => account.selectionCooldownUntil),
+      [undefined, now + 30_000, undefined],
+    );
+    assert.deepEqual(
+      [...new Set(isDeletedCalls)].sort(),
+      ["s_live", "s_tombstoned"],
+      "sessions without active cooldowns should not incur per-session tombstone lookups",
+    );
+    assert.equal(isDeletedCalls.length, 2, "each active-cooldown session is checked at most once");
+
+    listCalls = 0;
+    const preloadedAfterDelete = store.listSessions();
+    assert.deepEqual(
+      inventories.forSelection(preloadedAfterDelete, now).map((account) => account.selectionCooldownUntil),
+      [undefined, now + 30_000, undefined],
+    );
+    assert.deepEqual(
+      inventories.forSelection(preloadedBeforeDelete, now).map((account) => account.selectionCooldownUntil),
+      [undefined, now + 30_000, undefined],
+      "preloaded lists captured before markDeleted() must still exclude newly tombstoned rows",
+    );
+    assert.equal(listCalls, 0, "preloaded selection reads must not rescan the session store");
+
+    assert.equal(
+      sessionStoreProviderAccountCooldowns(undefined, ["work", "personal"], now, preloadedBeforeDelete).size,
+      0,
+      "pre-open store fails closed instead of skipping deletion fencing",
+    );
+
+    assert.deepEqual(inventories.forUsage().map((account) => account.id), ["work", "personal"]);
+    assert.equal(listCalls, 0);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test("discovery tells the probe which account it is checking, so its billing can be recorded (#4353)", async () => {

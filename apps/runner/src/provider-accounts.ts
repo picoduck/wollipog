@@ -8,7 +8,7 @@ import type {
   SessionLaunchSpec,
 } from "@wollipog/protocol";
 import type { RunnerConfigAgent, RunnerProviderAccount } from "./config.js";
-import type { SessionMeta } from "./session-store.js";
+import type { SessionMeta, SessionStore } from "./session-store.js";
 import { providerReadinessObservation } from "./provider-readiness.js";
 
 export { providerForDriver };
@@ -336,6 +336,16 @@ export function mergeProviderAccountAuthStatus(
   return observed === "unknown" && markerStatus === "unauthenticated" ? markerStatus : observed;
 }
 
+function activeProviderAccountCooldown(
+  meta: Pick<SessionMeta, "automaticProviderAccountCooldowns">,
+  accountId: string,
+  now: number,
+): number | undefined {
+  const cooldowns = meta.automaticProviderAccountCooldowns;
+  const until = cooldowns && Object.hasOwn(cooldowns, accountId) ? cooldowns[accountId] : undefined;
+  return typeof until === "number" && Number.isFinite(until) && until > 0 && until > now ? until : undefined;
+}
+
 /** The latest time any session's automatic switch left this account at a usage limit, while that
  * is still ahead. A switch's cooldown keeps one session off the account; new sessions honor it too. */
 export function providerAccountCooldownUntil(
@@ -345,13 +355,42 @@ export function providerAccountCooldownUntil(
 ): number | undefined {
   let latest = 0;
   for (const meta of sessions) {
-    const cooldowns = meta.automaticProviderAccountCooldowns;
-    const until = cooldowns && Object.hasOwn(cooldowns, accountId) ? cooldowns[accountId] : undefined;
-    if (typeof until === "number" && Number.isFinite(until) && until > latest) {
+    const until = activeProviderAccountCooldown(meta, accountId, now);
+    if (until !== undefined && until > latest) {
       latest = until;
     }
   }
-  return latest > now ? latest : undefined;
+  return latest > 0 && latest > now ? latest : undefined;
+}
+
+export type ProviderAccountCooldownSession = Pick<SessionMeta, "sessionId" | "automaticProviderAccountCooldowns">;
+export type ProviderAccountCooldownStore = Pick<SessionStore, "listSessions" | "isDeleted">;
+
+/** Aggregate active selection cooldowns across stored or preloaded sessions while excluding durably
+ * tombstoned sessions (#5422). `SessionStore.listSessions()` intentionally retains tombstoned rows
+ * for deletion recovery, so selection inventories must fence them here. */
+export function sessionStoreProviderAccountCooldowns(
+  store: ProviderAccountCooldownStore | undefined,
+  accountIds: readonly string[],
+  now: number,
+  preloadedSessions?: ReadonlyArray<ProviderAccountCooldownSession>,
+): ReadonlyMap<string, number> {
+  const cooldowns = new Map<string, number>();
+  if (!store || !accountIds.length || !Number.isFinite(now)) return cooldowns;
+  const sessions = preloadedSessions ?? store.listSessions();
+  if (!sessions.length) return cooldowns;
+  for (const meta of sessions) {
+    if (!meta.automaticProviderAccountCooldowns) continue;
+    let deleted: boolean | undefined;
+    for (const accountId of accountIds) {
+      const until = activeProviderAccountCooldown(meta, accountId, now);
+      if (until === undefined || until <= (cooldowns.get(accountId) ?? 0)) continue;
+      deleted ??= store.isDeleted(meta.sessionId);
+      if (deleted) break;
+      cooldowns.set(accountId, until);
+    }
+  }
+  return cooldowns;
 }
 
 export function agentWithDefaultProviderAccount(
@@ -371,12 +410,12 @@ export function providerAccountInventories(
   readCooldowns: (
     accountIds: readonly string[],
     now: number,
-    preloadedSessions?: ReadonlyArray<Pick<SessionMeta, "automaticProviderAccountCooldowns">>,
+    preloadedSessions?: ReadonlyArray<ProviderAccountCooldownSession>,
   ) => ReadonlyMap<string, number>,
 ) {
   return {
     forSelection(
-      preloadedSessions?: ReadonlyArray<Pick<SessionMeta, "automaticProviderAccountCooldowns">>,
+      preloadedSessions?: ReadonlyArray<ProviderAccountCooldownSession>,
       now = Date.now(),
     ): ProviderAccountDefinition[] {
       const accounts = project();

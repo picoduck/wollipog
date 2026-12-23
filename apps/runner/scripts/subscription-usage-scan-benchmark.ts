@@ -6,6 +6,7 @@ import { ANTIGRAVITY_AGENT_ID, type AgentDefinition, type ProviderAccountDefinit
 import {
   providerAccountCooldownUntil,
   providerAccountInventories,
+  sessionStoreProviderAccountCooldowns,
 } from "../src/provider-accounts.js";
 import { SessionStore } from "../src/session-store.js";
 import { SubscriptionUsageManager } from "../src/subscription-usage.js";
@@ -201,15 +202,8 @@ async function runMode(root: string, mode: "legacy" | "fixed"): Promise<ModeMetr
 
   const fixedInventories = providerAccountInventories(
     () => projectedAccounts,
-    (accountIds, now, preloadedSessions) => {
-      const sessions = preloadedSessions ?? store.listSessions();
-      const cooldowns = new Map<string, number>();
-      for (const accountId of accountIds) {
-        const until = providerAccountCooldownUntil(sessions, accountId, now);
-        if (until !== undefined) cooldowns.set(accountId, until);
-      }
-      return cooldowns;
-    },
+    (accountIds, now, preloadedSessions) =>
+      sessionStoreProviderAccountCooldowns(store, accountIds, now, preloadedSessions),
   );
 
   const probesInvoked = { codex: 0, claude: 0, antigravity: 0 };
