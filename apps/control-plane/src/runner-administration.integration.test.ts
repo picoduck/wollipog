@@ -30,7 +30,9 @@ function publicKey(fill: number) {
 
 // Real HTTP, WebSocket, command dispatch and reply routing. All identities, sessions and
 // approval actions are synthetic. The runner preload substitutes only the SSH subprocess.
-test("owner revocation during a delegated inspection survives the real runner reply (#5374)",
+for (const seedBeforeRegistration of [false, true]) test(
+  "owner revocation during a delegated inspection survives the real runner reply (#5374)" +
+    (seedBeforeRegistration ? " — sessions present during registration" : " — sessions created after registration"),
   { skip: process.platform !== "linux", timeout: 60_000 }, async t => {
     const dir = mkdtempSync("/tmp/wollipog-inspection-");
     const database = join(dir, "control-plane.db");
@@ -75,13 +77,15 @@ test("owner revocation during a delegated inspection survives the real runner re
     mkdirSync(workspace);
     writeFileSync(config, JSON.stringify({ runnerId, token: runnerToken, controlPlaneUrl: cp.wsOrigin + "/runner",
       workspaces: [{ id: "repo", name: "Repo", path: workspace }], agents: [] }));
-    runner = spawn(process.execPath, ["--import", "tsx", "--import", "./apps/runner/src/fixtures/inspection-ssh.mjs",
-      "apps/runner/src/cli.ts", "--config", config], {
-      cwd, stdio: "ignore", env: {
-        ...transportRunnerEnvironment(join(dir, "runner")), INSPECTION_LAUNCHES: launches, INSPECTION_RELEASE: release,
-        WOLLIPOG_ADMINISTRATION: JSON.stringify({ ownerId, repository, identityKey, socket }),
-      },
-    });
+    function startRunner() {
+      runner = spawn(process.execPath, ["--import", "tsx", "--import", "./apps/runner/src/fixtures/inspection-ssh.mjs",
+        "apps/runner/src/cli.ts", "--config", config], {
+        cwd, stdio: "ignore", env: {
+          ...transportRunnerEnvironment(join(dir, "runner")), INSPECTION_LAUNCHES: launches, INSPECTION_RELEASE: release,
+          WOLLIPOG_ADMINISTRATION: JSON.stringify({ ownerId, repository, identityKey, socket }),
+        },
+      });
+    }
 
     async function until(ready: () => boolean, description: string) {
       const deadline = Date.now() + 12_000;
@@ -91,7 +95,15 @@ test("owner revocation during a delegated inspection survives the real runner re
         await delay(25);
       }
     }
-    await until(() => db.getRunner(runnerId)?.status === "online", "registration");
+    async function registerRunner() {
+      startRunner();
+      // "online" is persisted before the empty runner inventory stops absent sessions.
+      // Wait for the end of registration, including preference replay and recovery, before
+      // establishing synthetic running state (#5433).
+      await until(() => cp.logs().includes("runner online: " + runnerId), "registration completion");
+      assert.equal(db.getRunner(runnerId)?.status, "online");
+    }
+    if (!seedBeforeRegistration) await registerRunner();
     const policy = resolveOrchestratorCampaignPolicy(DEFAULT_ORCHESTRATOR_DEFAULTS, "system_default");
     policy.issueScope = { repository, issueNumbers: [1], revision: 1, authorizedByUserId: ownerId, authorizedAt: now };
     policy.issueNumbers = [1];
@@ -114,9 +126,21 @@ test("owner revocation during a delegated inspection survives the real runner re
       assert.equal(response.status, expected, route + ": " + text.slice(0, 300));
       return JSON.parse(text);
     }
-    await post("root", "orchestrator-campaign/control", { expectedRevision: 1, proposal: {
+    const controlProposal = { expectedRevision: 1, proposal: {
       mode: "full_control", objective: "Verify #1", operations: ["implementation_question"], delegatablePolicyIds: [],
-    } }, true);
+    } };
+    if (seedBeforeRegistration) {
+      // Force the formerly intermittent ordering: these sessions are absent from the real
+      // runner's inventory. Reconciliation must stop them and control must refuse the root.
+      await registerRunner();
+      for (const id of ["root", "child", "sibling"]) assert.equal(db.getSession(id)?.status, "stopped");
+      const refused = await post("root", "orchestrator-campaign/control", controlProposal, true, 409);
+      assert.equal(refused.error, "only a live root campaign can change control");
+      // No provider runs in this fixture. Establish synthetic running state only after
+      // registration has settled, as in the normal post-registration setup above.
+      for (const id of ["root", "child", "sibling"]) db.updateSessionStatus(id, "running", Date.now());
+    }
+    await post("root", "orchestrator-campaign/control", controlProposal, true);
     const decision: WorkflowDecisionView = await post("root", "owner-decisions",
       { slot: 1, nonce: 1, plan: { mode: "inspect", uses: 2 }, delegate: "child" }, false, 201);
     assert.equal(decision.status, "pending");
