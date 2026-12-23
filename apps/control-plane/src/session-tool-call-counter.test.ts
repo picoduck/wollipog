@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import fc from "fast-check";
+import * as fc from "fast-check";
 import type { RunnerMetadata, SessionEventPayload } from "@wollipog/protocol";
 import { ControlPlaneDb } from "./db.js";
 
@@ -176,8 +176,8 @@ function apply(db: ControlPlaneDb, step: Operation, epochs: Map<string, number>)
   }
 }
 
-test("the tool-call counter equals the COUNT(DISTINCT ...) query it replaced after any sequence of writes", () => {
-  fc.assert(fc.property(fc.array(operation, { minLength: 1, maxLength: 60 }), (steps) => {
+test("the tool-call counter equals the COUNT(DISTINCT ...) query it replaced after any sequence of writes", async () => {
+  await fc.assert(fc.property(fc.array(operation, { minLength: 1, maxLength: 60 }), (steps) => {
     const db = openWithSessions();
     try {
       const epochs = new Map<string, number>();

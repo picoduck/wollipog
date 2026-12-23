@@ -5,7 +5,7 @@ import { glob } from "node:fs/promises";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
-import fc from "fast-check";
+import * as fc from "fast-check";
 import { execFileSync } from "@wollipog/test-support/bounded-child-process";
 import { GROUPS, ALWAYS, FAST_API_FILES, FAST_PROSE_FILES, CRITICAL_BROWSER_FILES, selectGroups, nodeGroup } from "./ci-suite-policy.mjs";
 import { makeSelection, parseDiff, parseSelection, SELECTION_MARKER, suiteInventory, hash } from "./ci-suite-selection.mjs";
@@ -54,11 +54,11 @@ test("docs and package dependency closure retain mandatory journeys, API and pro
   for (const file of FAST_API_FILES) assert.equal(nodeGroup(file, []), "node-fast");
 });
 
-test("adding changes never shrinks an already complete nonempty selection", () => {
+test("adding changes never shrinks an already complete nonempty selection", async () => {
   const paths = fc.constantFrom(FAST_PROSE_FILES[0], "docs/a.md", "apps/web/src/components/A.tsx", "apps/control-plane/src/format.ts",
     "packages/protocol/src/a.ts", "pnpm-lock.yaml", "apps/runner/src/index.ts", "unknown");
   const entries = fc.array(fc.record({ path: paths, status: fc.constantFrom("A", "M", "D", "T") }), { minLength: 1, maxLength: 12 });
-  fc.assert(fc.property(entries, entries, (first, added) => {
+  await fc.assert(fc.property(entries, entries, (first, added) => {
     const before = selectGroups({ entries: first }), after = selectGroups({ entries: [...first, ...added] });
     assert.ok(before.groups.every((group) => after.groups.includes(group)));
     assert.deepEqual(after, selectGroups({ entries: [...first, ...added].reverse() }));
@@ -127,7 +127,7 @@ test("selection inventory agrees with the independent full Node discovery globs"
   assert.deepEqual(inventory.map((row) => row.file).sort(), files);
 });
 
-test("safe selection projection rejects suppression, contradictory counts and arbitrary fields", () => {
+test("safe selection projection rejects suppression, contradictory counts and arbitrary fields", async () => {
   const plan = syntheticSelection();
   assert.deepEqual(parseSelection(SELECTION_MARKER + JSON.stringify(plan)), plan);
   const safe = parseSelection(SELECTION_MARKER + JSON.stringify({ ...plan, privateInput: "PRIVATE_SENTINEL" }));
@@ -135,7 +135,7 @@ test("safe selection projection rejects suppression, contradictory counts and ar
   for (const change of [{ selectedCount: 0 }, { groups: [] }, { reasons: ["private-sentinel"] },
     { version: 2 }, { mode: "full" }, { selectedFileIds: [...plan.selectedFileIds, plan.selectedFileIds[0]] }])
     assert.equal(parseSelection(SELECTION_MARKER + JSON.stringify({ ...plan, ...change })), null);
-  fc.assert(fc.property(fc.jsonValue(), (value) => {
+  await fc.assert(fc.property(fc.jsonValue(), (value) => {
     const result = parseSelection(SELECTION_MARKER + JSON.stringify(value));
     if (result) assert.deepEqual(parseSelection(SELECTION_MARKER + JSON.stringify(result)), result);
   }), { numRuns: 200 });

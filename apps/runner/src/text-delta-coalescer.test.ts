@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import fc from "fast-check";
+import * as fc from "fast-check";
 import type { SessionEventPayload } from "@wollipog/protocol";
 import type { DriverCallbacks } from "./drivers/driver.js";
 import {
@@ -139,8 +139,8 @@ test("a merge that would pass the size threshold flushes the pending text first"
   assert.deepEqual(out, [delta("first"), delta("1234567890"), delta("x")]);
 });
 
-test("property: a merged event never exceeds the size threshold unless one delta already did", () => {
-  fc.assert(fc.property(
+test("property: a merged event never exceeds the size threshold unless one delta already did", async () => {
+  await fc.assert(fc.property(
     fc.array(fc.tuple(fc.string({ maxLength: 12 }), fc.integer({ min: 0, max: 30 })), { maxLength: 80 }),
     fc.integer({ min: 1, max: 20 }),
     (deltas, maxPendingChars) => {
@@ -307,8 +307,8 @@ const step: fc.Arbitrary<Step> = fc.oneof(
   { weight: 1, arbitrary: fc.record({ type: fc.constant("flush" as const), gapMs: fc.integer({ min: 0, max: 120 }) }) },
 );
 
-test("property: coalesced output equals the uncoalesced stream with adjacent deltas merged", () => {
-  fc.assert(fc.property(fc.array(step, { maxLength: 80 }), fc.integer({ min: 1, max: 200 }), (steps, windowMs) => {
+test("property: coalesced output equals the uncoalesced stream with adjacent deltas merged", async () => {
+  await fc.assert(fc.property(fc.array(step, { maxLength: 80 }), fc.integer({ min: 1, max: 200 }), (steps, windowMs) => {
     const time = fakeTime();
     const coalesced: Array<{ at: number; payload: SessionEventPayload; forced: boolean }> = [];
     // The push or flush in progress. An emission is forced when a boundary caused it: a flush, a
@@ -353,8 +353,8 @@ test("property: coalesced output equals the uncoalesced stream with adjacent del
   }), { numRuns: 500 });
 });
 
-test("property: no streamed text is held longer than one window", () => {
-  fc.assert(fc.property(fc.array(fc.tuple(textEvent, fc.integer({ min: 0, max: 40 })), { minLength: 1, maxLength: 60 }), (deltas) => {
+test("property: no streamed text is held longer than one window", async () => {
+  await fc.assert(fc.property(fc.array(fc.tuple(textEvent, fc.integer({ min: 0, max: 40 })), { minLength: 1, maxLength: 60 }), (deltas) => {
     const time = fakeTime();
     let emittedChars = 0;
     const coalescer = new TextDeltaCoalescer((payload) => {

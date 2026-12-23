@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import fc from "fast-check";
+import * as fc from "fast-check";
 import { claudeTaskStopReceipts } from "./claude-task-stop-receipts.js";
 
 const call = (id: string, tool = "stop") => ({ type: "assistant", message: { content: [
@@ -27,8 +27,8 @@ test("only matching successful provider receipts settle a TaskStop", () => {
   ]) assert.equal(claudeTaskStopReceipts(ledger(...records)).size, 0);
 });
 
-test("receipt correlation and resume invalidation hold for arbitrary task identities", () => {
-  fc.assert(fc.property(fc.string({ minLength: 1, maxLength: 80 }), (id) => {
+test("receipt correlation and resume invalidation hold for arbitrary task identities", async () => {
+  await fc.assert(fc.property(fc.string({ minLength: 1, maxLength: 80 }), (id) => {
     assert.deepEqual([...claudeTaskStopReceipts(ledger(call(id), result(id))).keys()], [id]);
     assert.equal(claudeTaskStopReceipts(ledger(call(id), result(`${id}x`))).size, 0);
     const resume = { type: "assistant", message: { content: [

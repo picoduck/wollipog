@@ -3,7 +3,7 @@ import { readFileSync, mkdtempSync, mkdirSync, writeFileSync, rmSync, copyFileSy
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import test from "node:test";
-import fc from "fast-check";
+import * as fc from "fast-check";
 import { execFileSync } from "@wollipog/test-support/bounded-child-process";
 import { GROUPS, FAST_API_FILES, FAST_PROSE_FILES, CRITICAL_BROWSER_FILES, selectGroups } from "./ci-suite-policy.mjs";
 import { SUITE_VERSION_V2, POLICY_VERSION_V2, NARROWED_GROUPS, buildGraph, selectFilesV2 } from "./ci-suite-policy-v2.mjs";
@@ -69,11 +69,11 @@ test("every v1 full or fast outcome passes through v2 unchanged", () => {
   }
 });
 
-test("v2 never selects outside v1 and adding changes never shrinks it", () => {
+test("v2 never selects outside v1 and adding changes never shrinks it", async () => {
   const paths = fc.constantFrom("apps/web/src/components/Timeline.tsx", "apps/web/src/components/Other.tsx", "apps/web/src/lazy.ts",
     "apps/web/src/worktree-identity.ts", "apps/control-plane/src/format-label.ts", "docs/a.md", "apps/runner/src/index.ts", FAST_PROSE_FILES[0]);
   const entries = fc.array(fc.record({ path: paths, status: fc.constantFrom("A", "M", "D") }), { minLength: 1, maxLength: 6 });
-  fc.assert(fc.property(entries, entries, (first, added) => {
+  await fc.assert(fc.property(entries, entries, (first, added) => {
     const v1 = selectGroups({ entries: first }), before = select(...first), after = select(...first, ...added);
     const v1Files = inventory.filter((row) => v1.groups.includes(row.group)).map((row) => row.file);
     assert.ok(before.selectedFiles.every((file) => v1Files.includes(file)));

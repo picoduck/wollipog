@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import fc from "fast-check";
+import * as fc from "fast-check";
 import { boundedDecisionString, boundedDecisionStringProblem } from "./issue-closure-request-refusal.js";
 import { normalizeWorkflowDecisionSnapshot } from "./sessions.js";
 
@@ -136,8 +136,8 @@ test("a merge decision's required check rows name the row and the field that fai
       { name: "Lint", state: "passed" }] }));
 });
 
-test("boundedDecisionStringProblem reports a problem exactly when boundedDecisionString refuses (#4511)", () => {
-  fc.assert(fc.property(fc.oneof(fc.string({ maxLength: 40 }), fc.string({ unit: "binary", maxLength: 40 }), fc.anything()),
+test("boundedDecisionStringProblem reports a problem exactly when boundedDecisionString refuses (#4511)", async () => {
+  await fc.assert(fc.property(fc.oneof(fc.string({ maxLength: 40 }), fc.string({ unit: "binary", maxLength: 40 }), fc.anything()),
     fc.integer({ min: 0, max: 40 }), (value, max) =>
       (boundedDecisionStringProblem(value, max) === null) === boundedDecisionString(value, max)));
 });

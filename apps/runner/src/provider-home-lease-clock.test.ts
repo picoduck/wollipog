@@ -5,17 +5,17 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { Worker } from "node:worker_threads";
-import fc from "fast-check";
+import * as fc from "fast-check";
 import { leaseWorkerDeadline, leaseWorkerDelay, leaseWorkerNow, parseLeaseWorkerDeadline } from "./provider-home-lease-clock.js";
 import { LEASE_WORKER_LIMITS } from "./provider-home-lease-worker-protocol.js";
 
 const U64 = (1n << 64n) - 1n;
-test("canonical wire deadlines round-trip the unsigned 64-bit domain without JSON BigInt", () => {
-  fc.assert(fc.property(fc.bigInt({ min: 0n, max: U64 }), value => {
+test("canonical wire deadlines round-trip the unsigned 64-bit domain without JSON BigInt", async () => {
+  await fc.assert(fc.property(fc.bigInt({ min: 0n, max: U64 }), value => {
     const wire = JSON.parse(JSON.stringify({ deadline: value.toString() })) as { deadline: unknown };
     assert.equal(parseLeaseWorkerDeadline(wire.deadline), value);
   }), { examples: [[0n], [U64], [9_007_199_254_740_993n]] });
-  fc.assert(fc.property(fc.bigInt({ min: 0n, max: U64 }), value => {
+  await fc.assert(fc.property(fc.bigInt({ min: 0n, max: U64 }), value => {
     const canonical = value.toString();
     for (const malformed of [`0${canonical}`, `+${canonical}`, `-${canonical}`, ` ${canonical}`, `${canonical}\n`, `${canonical}.0`, `${canonical}e0`]) {
       assert.equal(parseLeaseWorkerDeadline(malformed), undefined);
@@ -40,10 +40,10 @@ test("the enqueue budget is exactly 300000 ms and independent of wall time", t =
   assert.throws(() => leaseWorkerDeadline(1), /clock range/);
 });
 
-test("timer wakeups cover the remaining interval with less than one millisecond rounding", t => {
+test("timer wakeups cover the remaining interval with less than one millisecond rounding", async t => {
   let monotonic = 10_000_000_000_000n;
   t.mock.method(process.hrtime, "bigint", () => monotonic);
-  fc.assert(fc.property(fc.bigInt({ min: 1n, max: 300_000_000_000n }), remaining => {
+  await fc.assert(fc.property(fc.bigInt({ min: 1n, max: 300_000_000_000n }), remaining => {
     const delay = leaseWorkerDelay(monotonic + remaining);
     assert.ok(delay > 0 && delay <= 300_000);
     assert.ok(BigInt(delay) * 1_000_000n >= remaining);

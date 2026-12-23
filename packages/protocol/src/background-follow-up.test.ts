@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import fc from "fast-check";
+import * as fc from "fast-check";
 import { normalizeBackgroundFollowUp, runnerSupportsProtocol } from "./index.js";
 
 test("follow-up display facts are bounded and never expose arbitrary runner data", () => {
@@ -15,8 +15,8 @@ test("follow-up display facts are bounded and never expose arbitrary runner data
   assert.equal(runnerSupportsProtocol(240, "backgroundFollowUp"), true);
 });
 
-test("valid follow-up display facts round-trip while arbitrary extra data is discarded", () => {
-  fc.assert(fc.property(
+test("valid follow-up display facts round-trip while arbitrary extra data is discarded", async () => {
+  await fc.assert(fc.property(
     fc.constantFrom("queued" as const, "running" as const),
     fc.integer({ min: 1, max: Number.MAX_SAFE_INTEGER }),
     fc.boolean(), fc.jsonValue(),

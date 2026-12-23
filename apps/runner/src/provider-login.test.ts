@@ -8,7 +8,7 @@ import { basename, dirname, join } from "node:path";
 import { PassThrough } from "node:stream";
 import test, { type TestContext } from "node:test";
 import { PROTOCOL_VERSION, type AgentDefinition, type ProviderLoginView } from "@wollipog/protocol";
-import fc from "fast-check";
+import * as fc from "fast-check";
 import type { AgentProcess, SpawnAgentOptions } from "./spawn.js";
 import {
   agentsMatchingHarnessInstallationSelections,
@@ -508,13 +508,13 @@ test("Codex CLI compatibility output strips ANSI and accepts the current 4-5 cod
   }
 });
 
-test("Codex CLI compatibility parser preserves bounded provider-defined code groups", () => {
+test("Codex CLI compatibility parser preserves bounded provider-defined code groups", async () => {
   const alphaNumeric = fc.constantFrom(..."ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789");
   const group = fc.array(alphaNumeric, { minLength: 2, maxLength: 15 }).map((value) => value.join(""));
   const groupedCode = fc.array(group, { minLength: 2, maxLength: 8 }).map((value) => value.join("-"));
   const plainCode = fc.array(alphaNumeric, { minLength: 4, maxLength: 128 }).map((value) => value.join(""));
   const code = fc.oneof(groupedCode, plainCode);
-  fc.assert(fc.property(code, (userCode) => {
+  await fc.assert(fc.property(code, (userCode) => {
     const parsed = parseCodexDeviceLoginOutput(
       `\u001b[36mhttps://auth.openai.com/device\u001b[0m\nEnter this one-time code:\n\u001b[1m${userCode}\u001b[0m\n`,
     );
@@ -525,8 +525,8 @@ test("Codex CLI compatibility parser preserves bounded provider-defined code gro
   }), { numRuns: 200 });
 });
 
-test("Codex CLI compatibility parser preserves OSC-8 visible text across terminators and adjacent sequences", () => {
-  fc.assert(fc.property(fc.constantFrom("\u0007", "\u001b\\"), fc.constantFrom("\u0007", "\u001b\\"),
+test("Codex CLI compatibility parser preserves OSC-8 visible text across terminators and adjacent sequences", async () => {
+  await fc.assert(fc.property(fc.constantFrom("\u0007", "\u001b\\"), fc.constantFrom("\u0007", "\u001b\\"),
     (openingTerminator, closingTerminator) => {
       const output = [
         `\u001b]8;;https://links.example/hidden${openingTerminator}`,

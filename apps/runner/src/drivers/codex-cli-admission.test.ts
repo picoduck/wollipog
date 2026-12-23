@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import fc from "fast-check";
+import * as fc from "fast-check";
 import { codexCliAdmission, codexCliAdmissionScript } from "./codex-cli-admission.js";
 
 const command = "gh pr merge https://github.com/team/repo/pull/1 --squash --match-head-commit " + "a".repeat(40);
@@ -11,9 +11,9 @@ const response = { decision: { occurrenceId: "workflow-test", status: "approved"
 } } };
 const parse = (input: string, output = JSON.stringify(response)) => codexCliAdmission(input, output, "thread-test", "turn-test");
 
-test("CLI proof refuses shell composition and mismatched causal identities", () => {
+test("CLI proof refuses shell composition and mismatched causal identities", async () => {
   assert.equal(parse(script)?.approved, true);
-  fc.assert(fc.property(fc.string(), (suffix) => {
+  await fc.assert(fc.property(fc.string(), (suffix) => {
     assert.equal(parse(`${script};${suffix}`), null);
     assert.equal(parse(`echo ${script}${suffix}`), null);
     assert.equal(parse(script, JSON.stringify({ decision: { ...response.decision, occurrenceId: `other-${suffix}` } }))?.approved, false);

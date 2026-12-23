@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import fc from "fast-check";
+import * as fc from "fast-check";
 import type { CampaignLaunchProposal } from "@wollipog/protocol";
 import { campaignLaunchDigest, derivedLaunchLimits, derivedFollowUpLimit, firstMessageBoundary, firstMessageDigest, firstMessageIssues, firstMessageLaunch, firstMessageObjective, issueReferencesInMessage,
   parseCampaignLaunchProposal, parseFullControlLaunchRequest } from "./campaign-launch-admission.js";
@@ -37,8 +37,8 @@ test("launch proposals preserve finite Human intent and reject injected provenan
   assert.equal(parseCampaignLaunchProposal({ ...proposal, issueAuthority: { epics: "not-an-array" } }), null);
 });
 
-test("generated exact issue scopes normalize idempotently without mutation and reject every extra authority field", () => {
-  fc.assert(fc.property(fc.uniqueArray(fc.integer({ min: 1, max: 1_000_000 }), { minLength: 1, maxLength: 100 }), fc.jsonValue(),
+test("generated exact issue scopes normalize idempotently without mutation and reject every extra authority field", async () => {
+  await fc.assert(fc.property(fc.uniqueArray(fc.integer({ min: 1, max: 1_000_000 }), { minLength: 1, maxLength: 100 }), fc.jsonValue(),
     (numbers, injected) => {
       const input = { ...structuredClone(proposal), issueNumbers: numbers, issueAuthority: { ...proposal.issueAuthority, epics: [], maxIssues: 100 } };
       const before = structuredClone(input);

@@ -3,7 +3,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import fc from "fast-check";
+import * as fc from "fast-check";
 import { WorktreePortAllocator } from "./worktree-port-allocator.js";
 
 test("port allocations are contiguous, stable across restart, released, and exhaust clearly", async (t) => {
@@ -86,7 +86,7 @@ test("independent allocator instances serialize stale snapshots without overlapp
 test("property: every allocated block is exact-sized and pairwise disjoint", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "wollipog-ports-property-"));
   t.after(() => rm(root, { recursive: true, force: true }));
-  fc.assert(fc.property(
+  await fc.assert(fc.property(
     fc.integer({ min: 1, max: 16 }),
     fc.integer({ min: 1, max: 8 }),
     (capacity, blockSize) => {

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import fc from "fast-check";
+import * as fc from "fast-check";
 import {
   applyRetirementModelTransition, canonicalModelJson, createRetirementModel, inspectRetirementModel,
   nextModelCounter, RETIREMENT_MODEL_LIMITS, retirementModelAcknowledgement, retirementModelDigest,
@@ -311,17 +311,17 @@ test("combined row and replay-history bounds never evict evidence", () => {
   assert.equal(inspectRetirementModel(history.store.read()).unknownHistory, false);
 });
 
-test("canonical counters cover uint64 exactly and refuse alternative spellings and overflow", () => {
+test("canonical counters cover uint64 exactly and refuse alternative spellings and overflow", async () => {
   const max = (1n << 64n) - 1n;
-  fc.assert(fc.property(fc.bigInt({ min: 0n, max: max - 1n }), n => {
+  await fc.assert(fc.property(fc.bigInt({ min: 0n, max: max - 1n }), n => {
     assert.equal(BigInt(nextModelCounter(n.toString())) - n, 1n);
     for (const invalid of [`0${n}`, `+${n}`, ` ${n}`, `${n}.0`, `${n}\n`]) assert.throws(() => nextModelCounter(invalid), RetirementModelRefusal);
   }), { examples: [[0n], [max - 1n], [9_007_199_254_740_993n]] });
   for (const bad of [max.toString(), (max + 1n).toString(), "-1", "", "9".repeat(21)]) assert.throws(() => nextModelCounter(bad), RetirementModelRefusal);
 });
 
-test("canonical equivalence, digest domains and unknown-key mutation hold across generated records", () => {
-  fc.assert(fc.property(fc.uuid(), fc.boolean(), (uuid, codex) => {
+test("canonical equivalence, digest domains and unknown-key mutation hold across generated records", async () => {
+  await fc.assert(fc.property(fc.uuid(), fc.boolean(), (uuid, codex) => {
     const g = { ...genesis, incarnationId: uuid, provider: codex ? "codex" as const : "claude" as const };
     const reordered = Object.fromEntries(Object.entries(g).reverse()) as unknown as ModelGenesis;
     assert.equal(canonicalModelJson(g), canonicalModelJson(reordered));
@@ -334,8 +334,8 @@ test("canonical equivalence, digest domains and unknown-key mutation hold across
   }), { numRuns: 60 });
 });
 
-test("generated owner/intent schedules require every owner ack and retain every enrolled row", () => {
-  fc.assert(fc.property(fc.array(fc.array(fc.boolean(), { maxLength: 2 }), { minLength: 1, maxLength: 4 }), fc.nat(), (owners, choice) => {
+test("generated owner/intent schedules require every owner ack and retain every enrolled row", async () => {
+  await fc.assert(fc.property(fc.array(fc.array(fc.boolean(), { maxLength: 2 }), { minLength: 1, maxLength: 4 }), fc.nat(), (owners, choice) => {
     const construct = (omit: number | null) => {
       const f = fixture();
       owners.forEach((consumers, n) => {
@@ -362,9 +362,9 @@ test("generated owner/intent schedules require every owner ack and retain every 
   }), { numRuns: 45, examples: [[[[]], 0], [[[true], [false]], 1]] });
 });
 
-test("generated command interleavings preserve independent admission and no-process invariants", () => {
+test("generated command interleavings preserve independent admission and no-process invariants", async () => {
   const commands = fc.array(fc.constantFrom("enroll", "publish", "freeze", "barrier", "ack", "terminal", "start", "unknown", "stale", "retry"), { maxLength: 25 });
-  fc.assert(fc.property(commands, sequence => {
+  await fc.assert(fc.property(commands, sequence => {
     const f = fixture();
     // Independent contract oracle: flags/counters, not the implementation's transition/digest code.
     let phase: "open" | "frozen" | "terminal" = "open", enrolled = false, published = false;

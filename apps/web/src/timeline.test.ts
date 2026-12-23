@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import fc from "fast-check";
+import * as fc from "fast-check";
 import { AGENT_SPAWN_OBSERVATION_CAP } from "@wollipog/protocol";
 import type { EventPayloadReference, SessionEvent, SessionEventPayload } from "@wollipog/protocol";
 import { governanceAuditPresentation } from "./governance.js";
@@ -108,8 +108,8 @@ test("a retained attachment returns to its timestamped context as runner history
   assert.equal(items[1]?.kind === "artifact_attached" ? items[1].createdAt : null, 20);
 });
 
-test("attachment placement keeps every event and runner order across timestamped replays", () => {
-  fc.assert(fc.property(fc.array(fc.record({
+test("attachment placement keeps every event and runner order across timestamped replays", async () => {
+  await fc.assert(fc.property(fc.array(fc.record({
     attached: fc.boolean(), ts: fc.integer({ min: 0, max: 40 }),
   }), { maxLength: 30 }), (entries) => {
     const attachments = entries.filter((entry) => entry.attached);

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import fc from "fast-check";
+import * as fc from "fast-check";
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { Markdown } from "./Markdown.js";
@@ -74,7 +74,7 @@ test("every prefix of a streamed reply renders blockwise exactly as whole", () =
   for (let end = 1; end <= reply.length; end += 7) assertSameMarkup(reply.slice(0, end));
 });
 
-test("generated documents render blockwise exactly as whole", () => {
+test("generated documents render blockwise exactly as whole", async () => {
   // Beside ordinary Markdown, the character classes the cut scanner must not misread: carriage
   // returns, Unicode line and paragraph separators, a byte-order mark, non-breaking spaces, HTML,
   // reference definitions and footnotes, and fence markers with info strings.
@@ -104,7 +104,7 @@ test("generated documents render blockwise exactly as whole", () => {
     fc.constant(""),
   );
   const separator = fc.constantFrom("\n", "\n\n", "\n\n\n", "\n \n", "\n\u00a0\n", "\r\n\r\n");
-  fc.assert(
+  await fc.assert(
     fc.property(fc.array(fc.tuple(block, separator), { minLength: 1, maxLength: 14 }), (parts) => {
       assertSameMarkup(parts.map(([text, gap]) => text + gap).join(""));
     }),
