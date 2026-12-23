@@ -4929,9 +4929,22 @@ export class SessionStore {
    * sequence space. This path deliberately performs no history tail or projection scan.
    *
    * `preloaded` must come from `listSessions()` in the same synchronous step: its reads already
-   * finish any interrupted history reset, and nothing can change the store in between. */
-  registrationSnapshots(preloaded: readonly SessionMeta[] = this.listSessions()): SessionSnapshot[] {
-    return preloaded.filter((meta) => !this.isDeleted(meta.sessionId)).map((meta) => {
+   * finish any interrupted history reset, and nothing can change the store in between. Without it,
+   * this scan skips deleted sessions before reading them. */
+  registrationSnapshots(preloaded?: readonly SessionMeta[]): SessionSnapshot[] {
+    const metas = preloaded?.filter((meta) => !this.isDeleted(meta.sessionId)) ?? [];
+    if (!preloaded) {
+      this.withReconcilePass(1, () => {
+        for (const id of this.sessionDirectoryIds()) {
+          if (this.isDeleted(id)) continue;
+          this.recoverHistoryReset(id);
+          const meta = this.readMeta(id);
+          if (meta) metas.push(meta);
+        }
+      });
+      metas.sort((a, b) => a.createdAt - b.createdAt);
+    }
+    return metas.map((meta) => {
       const snapshot = metaToSnapshot(meta, null);
       return { ...snapshot, seq: 0, historyEpoch: undefined };
     });

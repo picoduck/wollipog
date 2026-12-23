@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -9,7 +9,7 @@ import { runInNewContext } from "node:vm";
 import { transformSync } from "esbuild";
 import {
   PROTOCOL_VERSION, RUNNER_CAPABILITY_MIN_PROTOCOL, parseMessage, runnerSupportsProtocol, reviewRetirementPeerRefusal,
-  type PendingSkillReportRequest, type RegisteredLocationSwitchLookupMessage, type RegisteredMessage, type SkillsStateMessage,
+  type PendingSkillReportRequest, type ProviderAccountDefinition, type RegisteredLocationSwitchLookupMessage, type RegisteredMessage, type SkillsStateMessage,
 } from "@wollipog/protocol";
 import { ControlPlaneDb } from "../../control-plane/src/db.js";
 import { Hub, type Socket } from "../../control-plane/src/hub.js";
@@ -91,7 +91,7 @@ function fixture(t: TestContext) {
     config: { runnerId: "fixture", controlPlaneUrl: "inert", token: "", providerAccounts: [] }, metadata: { agents: [] },
     WebSocket: InertSocket, validateControlPlaneUrl: (url: string) => url, allowInsecureTransport: false,
     agentsForControlPlane: () => [], providerAccountsForControlPlane: () => [], registrationSessionSnapshots: () => [],
-    store: { listSessions: () => [] },
+    store: { listSessions: () => [] }, projectedProviderAccounts: () => [],
     providerProfileGrants: { reportedProfileIds: () => [] },
     PROTOCOL_VERSION, parseMessage, runnerSupportsProtocol, reviewRetirementPeerRefusal, antigravitySetupForControlPlane,
     randomUUID, setTimeout, clearTimeout,
@@ -156,7 +156,8 @@ function fixture(t: TestContext) {
   };
 }
 
-test("each register frame reads the session store once and reflects changes made since the last one (#5371)", async t => {
+/** `connect()` over a real session store: two sessions and a deleted one whose directory remains. */
+function registerFrameFixture(t: TestContext, accounts: ProviderAccountDefinition[]) {
   const f = fixture(t);
   const root = mkdtempSync(join(tmpdir(), "wollipog-register-frame-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -175,13 +176,12 @@ test("each register frame reads the session store once and reflects changes made
   store.markDeleted("s_deleted");
   const manager = new SessionManager(() => {}, () => {}, store, "fixture", undefined, undefined, root);
   t.after(() => manager.shutdownAll());
-  const inventories = providerAccountInventories(
-    () => [{ id: "work", label: "Work", provider: "codex", authStatus: "authenticated" }],
-    (ids, now, preloaded) => new Map(ids.flatMap((id) => {
-      const cooldown = providerAccountCooldownUntil(preloaded ?? store.listSessions(), id, now);
-      return cooldown === undefined ? [] : [[id, cooldown] as const];
-    })));
-  Object.assign(f.scope, { store, registrationSessionSnapshots, providerAccountsForControlPlane: inventories.forSelection });
+  const inventories = providerAccountInventories(() => accounts, (ids, now, preloaded) => new Map(ids.flatMap((id) => {
+    const cooldown = providerAccountCooldownUntil(preloaded ?? store.listSessions(), id, now);
+    return cooldown === undefined ? [] : [[id, cooldown] as const];
+  })));
+  Object.assign(f.scope, { store, registrationSessionSnapshots, projectedProviderAccounts: () => accounts,
+    providerAccountsForControlPlane: inventories.forSelection });
   f.scope.sessions.registrationSessionSnapshots = manager.registrationSessionSnapshots.bind(manager);
   const scans = t.mock.method(store, "listSessions");
   const reads = t.mock.method(store, "readMeta");
@@ -195,10 +195,16 @@ test("each register frame reads the session store once and reflects changes made
     };
     return {
       scans: scans.mock.callCount(), reads: reads.mock.callCount(),
-      cooldown: frame.runner.providerAccounts[0]!.selectionCooldownUntil,
+      cooldown: frame.runner.providerAccounts[0]?.selectionCooldownUntil,
       sessions: frame.sessionSnapshots.map((row) => [row.id, row.title]),
     };
   };
+  return { store, sessionsRoot, meta, until, registerFrame };
+}
+
+test("each register frame reads the session store once and reflects changes made since the last one (#5371)", async t => {
+  const { store, sessionsRoot, meta, until, registerFrame } = registerFrameFixture(t,
+    [{ id: "work", label: "Work", provider: "codex", authStatus: "authenticated" }]);
   assert.deepEqual(registerFrame(), { scans: 1, reads: 3, cooldown: until, sessions: [["s_a", "s_a"], ["s_b", "s_b"]] },
     "one read per stored session; the deleted session is withheld and the rest keep creation order");
 
@@ -209,6 +215,13 @@ test("each register frame reads the session store once and reflects changes made
   store.markDeleted("s_a");
   assert.deepEqual(registerFrame(), { scans: 1, reads: 4, cooldown: until + 5_000,
     sessions: [["s_b", "Renamed Elsewhere"], ["s_c", "s_c"]] }, "a reconnect reads the store again");
+});
+
+test("a deleted session whose history reset cannot be recovered does not stop a runner without accounts from registering (#5371)", async t => {
+  const { sessionsRoot, registerFrame } = registerFrameFixture(t, []);
+  writeFileSync(join(sessionsRoot, "s_deleted", "events.reset.json"), "{");
+  assert.deepEqual(registerFrame(), { scans: 0, reads: 2, cooldown: undefined, sessions: [["s_a", "s_a"], ["s_b", "s_b"]] },
+    "no cooldown is needed, so the snapshots' own scan runs and never reads the deleted session");
 });
 
 test("a Google Antigravity setup that changes before the registered reply is published even when session recovery throws", async t => {
