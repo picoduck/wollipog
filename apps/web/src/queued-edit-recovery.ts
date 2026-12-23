@@ -70,6 +70,8 @@ interface StoredQueuedEditRecoveryRecord extends StoredQueuedEditRecovery {
   instanceScope: string;
   operationId: string;
   startedAt: number;
+  /** Written again after it was first stored, so a later operation did replace it (#5423). */
+  refreshed?: true;
 }
 
 interface StoredQueuedEditRecoveryTombstone {
@@ -79,12 +81,17 @@ interface StoredQueuedEditRecoveryTombstone {
   instanceScope: string;
   accountKey?: string;
   sessionId?: string;
+  /** Clears this one stored operation and what it replaced, not everything up to `startedAt` (#5423). */
+  clears?: string;
   operationId: string;
   startedAt: number;
   expiresAt: number;
 }
 
 const runtimeRecoveries = new Map<string, { accountKey: string; recovery: QueuedPromptEditRecovery }>();
+/** The stored operation this page wrote or restored, by Session. Any other one is another tab's, which
+ * only an explicit Save replaces (#5423). */
+const ownOperations = new Map<string, string>();
 
 export function queuedEditRecoveryAccountKey(organizationId: string, userId: string): string {
   if (!organizationId || !userId) throw new TypeError("queued edit recovery identity must not be empty");
@@ -297,7 +304,8 @@ function parseTombstone(value: unknown): StoredQueuedEditRecoveryTombstone | nul
       typeof marker.startedAt !== "number" || !Number.isFinite(marker.startedAt) ||
       typeof marker.expiresAt !== "number" || !Number.isFinite(marker.expiresAt) ||
       (marker.target !== "instance" && (typeof marker.accountKey !== "string" || !marker.accountKey)) ||
-      (marker.target === "entry" && (typeof marker.sessionId !== "string" || !marker.sessionId))) return null;
+      (marker.target === "entry" && (typeof marker.sessionId !== "string" || !marker.sessionId)) ||
+      (marker.clears !== undefined && typeof marker.clears !== "string")) return null;
   return marker as StoredQueuedEditRecoveryTombstone;
 }
 
@@ -379,7 +387,11 @@ function recordIsSuppressed(
   record: StoredQueuedEditRecoveryRecord,
   tombstones: readonly StoredQueuedEditRecoveryTombstone[],
 ): boolean {
-  return tombstones.some((marker) => markerMatches(record, marker) && marker.startedAt >= record.startedAt);
+  return tombstones.some((marker) => markerMatches(record, marker) && (marker.clears === undefined
+    ? marker.startedAt >= record.startedAt
+    // An older record that was never refreshed may be another tab's first write, landing late.
+    : record.operationId === marker.clears || record.operationId === LEGACY_OPERATION_ID ||
+      (record.refreshed === true && marker.startedAt > record.startedAt)));
 }
 
 function makeTombstone(
@@ -413,8 +425,8 @@ function persistTombstone(
 const pendingTombstones = new Map<string, StoredQueuedEditRecoveryTombstone>();
 
 function pendingTombstoneKey(marker: Pick<StoredQueuedEditRecoveryTombstone,
-  "target" | "instanceScope" | "accountKey" | "sessionId">): string {
-  return JSON.stringify([marker.target, marker.instanceScope, marker.accountKey, marker.sessionId]);
+  "target" | "instanceScope" | "accountKey" | "sessionId" | "clears">): string {
+  return JSON.stringify([marker.target, marker.instanceScope, marker.accountKey, marker.sessionId, marker.clears]);
 }
 
 function removeRecordsSuppressedBy(
@@ -422,7 +434,7 @@ function removeRecordsSuppressedBy(
   storage: KeyValueStorage | undefined,
 ): void {
   for (const item of listRecords(marker.instanceScope, storage)) {
-    if (markerMatches(item.value, marker) && marker.startedAt >= item.value.startedAt) removeStored(item, storage);
+    if (recordIsSuppressed(item.value, [marker])) removeStored(item, storage);
   }
 }
 
@@ -588,21 +600,46 @@ function legacyRecovery(scope: QueuedEditRecoveryScope, storage: KeyValueStorage
   return entry ? cloneQueuedPromptEditRecovery(entry.recovery) : undefined;
 }
 
+const LEGACY_OPERATION_ID = "legacy";
+
+export interface StoredQueuedEditRecoveryOperation {
+  operationId: string;
+  startedAt: number;
+  recovery: QueuedPromptEditRecovery;
+}
+
+/** The recovery stored for a Session, with the operation that identifies whose it is. */
+export function storedQueuedEditRecovery(
+  scope: QueuedEditRecoveryScope,
+  storage?: KeyValueStorage,
+  now = Date.now(),
+): StoredQueuedEditRecoveryOperation | undefined {
+  const current = currentRecoveryRecord(scope, storage, now)?.value;
+  if (current) {
+    return {
+      operationId: current.operationId,
+      startedAt: current.startedAt,
+      recovery: cloneQueuedPromptEditRecovery(current.recovery),
+    };
+  }
+  const recovered = legacyRecovery(scope, storage, now);
+  if (!recovered) return undefined;
+  const synthetic: StoredQueuedEditRecoveryRecord = {
+    version: 2, kind: "recovery", instanceScope: scope.instanceScope, accountKey: scope.accountKey,
+    sessionId: scope.sessionId, operationId: LEGACY_OPERATION_ID, startedAt: 0, updatedAt: 0,
+    expiresAt: now + 1, recovery: recovered,
+  };
+  return recordIsSuppressed(synthetic, effectiveTombstones(scope.instanceScope, storage, now))
+    ? undefined
+    : { operationId: LEGACY_OPERATION_ID, startedAt: synthetic.startedAt, recovery: recovered };
+}
+
 export function loadDurableQueuedEditRecovery(
   scope: QueuedEditRecoveryScope,
   storage?: KeyValueStorage,
   now = Date.now(),
 ): QueuedPromptEditRecovery | undefined {
-  const current = currentRecoveryRecord(scope, storage, now)?.value;
-  if (current) return cloneQueuedPromptEditRecovery(current.recovery);
-  const recovered = legacyRecovery(scope, storage, now);
-  if (!recovered) return undefined;
-  const synthetic: StoredQueuedEditRecoveryRecord = {
-    version: 2, kind: "recovery", instanceScope: scope.instanceScope, accountKey: scope.accountKey,
-    sessionId: scope.sessionId, operationId: "legacy", startedAt: 0, updatedAt: 0,
-    expiresAt: now + 1, recovery: recovered,
-  };
-  return recordIsSuppressed(synthetic, effectiveTombstones(scope.instanceScope, storage, now)) ? undefined : recovered;
+  return storedQueuedEditRecovery(scope, storage, now)?.recovery;
 }
 
 /**
@@ -611,7 +648,7 @@ export function loadDurableQueuedEditRecovery(
  */
 export function refreshDurableQueuedEditRecovery(
   scope: QueuedEditRecoveryScope,
-  expected: QueuedPromptEditRecovery,
+  expected: Pick<StoredQueuedEditRecoveryOperation, "operationId" | "recovery">,
   recovery: QueuedPromptEditRecovery,
   storage?: KeyValueStorage,
   now = Date.now(),
@@ -619,13 +656,15 @@ export function refreshDurableQueuedEditRecovery(
   const current = currentRecoveryRecord(scope, storage, now);
   const legacy = current ? undefined : legacyRecoveryEntry(scope, storage, now);
   if (!current && !legacy) return "stale";
-  if (!recoveriesMatch(current?.value.recovery ?? legacy!.recovery, expected)) return "conflict";
+  if ((current?.value.operationId ?? LEGACY_OPERATION_ID) !== expected.operationId ||
+      !recoveriesMatch(current?.value.recovery ?? legacy!.recovery, expected.recovery)) return "conflict";
 
   let refreshed: StoredQueuedEditRecoveryRecord = current
     ? {
         ...current.value,
         recovery: cloneQueuedPromptEditRecovery(recovery),
         updatedAt: now,
+        refreshed: true,
       }
     : {
         version: 2,
@@ -634,7 +673,7 @@ export function refreshDurableQueuedEditRecovery(
         accountKey: scope.accountKey,
         sessionId: scope.sessionId,
         recovery: cloneQueuedPromptEditRecovery(recovery),
-        operationId: browserRandomUUID(),
+        operationId: LEGACY_OPERATION_ID,
         startedAt: 0,
         updatedAt: now,
         expiresAt: legacy!.expiresAt,
@@ -677,6 +716,67 @@ export function saveDurableQueuedEditRecovery(
   storage?: KeyValueStorage,
   now = Date.now(),
 ): boolean {
+  return writeDurableQueuedEditRecovery(scope, recovery, "any", storage, now) !== undefined;
+}
+
+/** Write a recovery to storage, unless another tab's is stored there or lands meanwhile. */
+export function updateStoredQueuedEditRecovery(
+  key: string,
+  scope: QueuedEditRecoveryScope,
+  recovery: QueuedPromptEditRecovery,
+  storage?: KeyValueStorage,
+  now = Date.now(),
+): boolean {
+  const stored = storedQueuedEditRecovery(scope, storage, now);
+  if (stored && stored.operationId !== ownOperations.get(key)) return false;
+  const operationId = writeDurableQueuedEditRecovery(scope, recovery, stored, storage, now);
+  if (operationId) ownOperations.set(key, operationId);
+  return operationId !== undefined;
+}
+
+/** Write a recovery to storage in place of any other, as an edit being saved must be. */
+export function replaceStoredQueuedEditRecovery(
+  key: string,
+  scope: QueuedEditRecoveryScope,
+  recovery: QueuedPromptEditRecovery,
+  storage?: KeyValueStorage,
+  now = Date.now(),
+): boolean {
+  const operationId = writeDurableQueuedEditRecovery(scope, recovery, "any", storage, now);
+  if (operationId) ownOperations.set(key, operationId);
+  return operationId !== undefined;
+}
+
+/** Take over a stored recovery that this page restores. */
+export function ownStoredQueuedEditRecovery(key: string, stored: StoredQueuedEditRecoveryOperation): void {
+  ownOperations.set(key, stored.operationId);
+}
+
+/** Forget a recovery that ended. Returns false when another tab's is stored afterwards, which stays. */
+export function clearQueuedEditRecovery(
+  key: string,
+  scope: QueuedEditRecoveryScope,
+  storage?: KeyValueStorage,
+  now = Date.now(),
+): boolean {
+  const own = ownOperations.get(key);
+  clearRuntimeQueuedEditRecovery(key);
+  ownOperations.delete(key);
+  const stored = storedQueuedEditRecovery(scope, storage, now);
+  if (stored && stored.operationId === own) {
+    clearSessionRecoveries(scope, stored.startedAt, storage, now, stored.operationId);
+  }
+  return storedQueuedEditRecovery(scope, storage, now) === undefined;
+}
+
+/** Returns the new operation's id. It replaces `replaces` and gives way to anything else stored. */
+function writeDurableQueuedEditRecovery(
+  scope: QueuedEditRecoveryScope,
+  recovery: QueuedPromptEditRecovery,
+  replaces: { operationId: string } | "any" | undefined,
+  storage: KeyValueStorage | undefined,
+  now: number,
+): string | undefined {
   const startedAt = nextSaveStartedAt(scope, storage, now);
   let nextEntry: StoredQueuedEditRecoveryRecord = {
     version: 2, kind: "recovery", instanceScope: scope.instanceScope,
@@ -684,7 +784,7 @@ export function saveDurableQueuedEditRecovery(
     recovery: cloneQueuedPromptEditRecovery(recovery), operationId: browserRandomUUID(),
     startedAt, updatedAt: now, expiresAt: now + QUEUED_EDIT_RECOVERY_MAX_AGE_MS,
   };
-  if (recordIsSuppressed(nextEntry, effectiveTombstones(scope.instanceScope, storage, now))) return false;
+  if (recordIsSuppressed(nextEntry, effectiveTombstones(scope.instanceScope, storage, now))) return undefined;
   const logicalKey = entryLogicalKey(nextEntry);
   let serialized = JSON.stringify(nextEntry);
   if (currentStorageBytes(logicalKey, serialized, scope.instanceScope) > QUEUED_EDIT_RECOVERY_MAX_BYTES &&
@@ -705,18 +805,24 @@ export function saveDurableQueuedEditRecovery(
     };
     serialized = JSON.stringify(nextEntry);
   }
-  if (currentStorageBytes(logicalKey, serialized, scope.instanceScope) > QUEUED_EDIT_RECOVERY_MAX_BYTES) return false;
-  if (!writeStoredValue(logicalKey, serialized, scope.instanceScope, storage)) return false;
-  if (!removeSupersededSessionRecords(nextEntry, storage)) {
+  if (currentStorageBytes(logicalKey, serialized, scope.instanceScope) > QUEUED_EDIT_RECOVERY_MAX_BYTES) return undefined;
+  if (!writeStoredValue(logicalKey, serialized, scope.instanceScope, storage)) return undefined;
+  // Every save has its own key, so another tab's that landed since the check is still there.
+  const givesWay = replaces !== "any" && activeRecords(scope.instanceScope, storage, now).some(({ value }) =>
+    value.accountKey === scope.accountKey && value.sessionId === scope.sessionId &&
+      value.operationId !== nextEntry.operationId && value.operationId !== replaces?.operationId);
+  if (givesWay || !removeSupersededSessionRecords(nextEntry, storage)) {
     removeStored({ physicalKey: instanceStorageKey(logicalKey, scope.instanceScope) }, storage);
-    return false;
+    return undefined;
   }
   if (!enforceStoredBounds(scope.instanceScope, nextEntry.operationId, storage, now)) {
     removeStored({ physicalKey: instanceStorageKey(logicalKey, scope.instanceScope) }, storage);
-    return false;
+    return undefined;
   }
   return loadInstanceStorageValue(logicalKey, scope.instanceScope, storage) === serialized &&
-    !recordIsSuppressed(nextEntry, effectiveTombstones(scope.instanceScope, storage, now));
+    !recordIsSuppressed(nextEntry, effectiveTombstones(scope.instanceScope, storage, now))
+    ? nextEntry.operationId
+    : undefined;
 }
 
 export function clearDurableQueuedEditRecovery(
@@ -724,9 +830,20 @@ export function clearDurableQueuedEditRecovery(
   storage?: KeyValueStorage,
   now = Date.now(),
 ): boolean {
-  const marker = makeTombstone(
-    "entry", scope, clearStartedAt("entry", scope, storage, now), now + QUEUED_EDIT_RECOVERY_MAX_AGE_MS,
-  );
+  return clearSessionRecoveries(scope, clearStartedAt("entry", scope, storage, now), storage, now);
+}
+
+function clearSessionRecoveries(
+  scope: QueuedEditRecoveryScope,
+  startedAt: number,
+  storage: KeyValueStorage | undefined,
+  now: number,
+  clears?: string,
+): boolean {
+  const marker: StoredQueuedEditRecoveryTombstone = {
+    ...makeTombstone("entry", scope, startedAt, now + QUEUED_EDIT_RECOVERY_MAX_AGE_MS),
+    ...(clears === undefined ? {} : { clears }),
+  };
   const pendingKey = pendingTombstoneKey(marker);
   if (!persistTombstone(marker, storage)) {
     pendingTombstones.set(pendingKey, marker);

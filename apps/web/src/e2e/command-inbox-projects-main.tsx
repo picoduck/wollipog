@@ -74,7 +74,7 @@ import { ThemeProvider } from "../components/ThemeProvider.js";
 import { InstanceScopeProvider } from "../instance-scope.js";
 import { browserInstanceManager, InstancesContextProvider } from "../instances-context.js";
 import { viewFromPath, viewPath, type ViewNavigation } from "../navigation.js";
-import { StoreProvider, useStoreSelector } from "../store.js";
+import { StoreProvider, useStoreActions, useStoreSelector } from "../store.js";
 import { UI_SOCKET_OPEN, type UiConnectionRuntime, type UiSocket } from "../ui-transport.js";
 import { useNewSessionShortcut } from "../useNewSessionShortcut.js";
 import { DEVICE_TOKEN_CHANGED_EVENT, deviceToken } from "../device-token.js";
@@ -4245,6 +4245,7 @@ window.__WOLLIPOG_PROJECT_INBOX_E2E__ = {
 
 function FixtureSurface() {
   const rightPanel = useRightPanelState();
+  const { navigate } = useStoreActions();
   const view = useStoreSelector((state) => state.view);
   const sessions = useStoreSelector((state) => state.sessions);
   const isMobile = useIsMobile();
@@ -4281,7 +4282,7 @@ function FixtureSurface() {
         </>
       )}
       sessionTitle={sessionDisplayTitle(sessions.get(view.id)?.title ?? "") || "Session"}
-      onSessionBack={() => undefined}
+      onSessionBack={() => navigate({ name: "inbox" })}
     />
   ) : null;
   if (view.name === "projects") {

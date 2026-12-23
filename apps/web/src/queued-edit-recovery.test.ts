@@ -9,15 +9,20 @@ import {
   clearAllDurableQueuedEditRecoveries,
   clearDurableQueuedEditRecoveriesForAccount,
   clearDurableQueuedEditRecovery,
+  clearQueuedEditRecovery,
   clearRuntimeQueuedEditRecovery,
   loadDurableQueuedEditRecovery,
   loadRuntimeQueuedEditRecovery,
+  ownStoredQueuedEditRecovery,
   parseQueuedPromptEditRecovery,
   queuedEditRecoveryAccountKey,
   reconcileQueuedEditRecovery,
   refreshDurableQueuedEditRecovery,
+  replaceStoredQueuedEditRecovery,
   saveDurableQueuedEditRecovery,
   storeRuntimeQueuedEditRecovery,
+  storedQueuedEditRecovery,
+  updateStoredQueuedEditRecovery,
   type QueuedEditRecoveryScope,
   type QueuedPromptEditRecovery,
 } from "./queued-edit-recovery.js";
@@ -292,6 +297,112 @@ test("pruning an old operation cannot erase a newer save for the same Session", 
     "Newer same-Session save");
 });
 
+test("a page updates and clears only the stored recovery it wrote or restored, until it saves (#5423)", () => {
+  const scope = { instanceScope: "local", accountKey: accountA, sessionId: "session-1" };
+  const other = { ...recovery, edit: { ...recovery.edit, promptId: "queue-2" } };
+  const typed = (text: string) => ({ ...recovery, draft: { text, images: [] } });
+  for (const when of ["before the first write", "during the first write", "after the first write", "during a later write"]) {
+    const storage = new MemoryStorage();
+    const key = `tab ${when}`;
+    const stored = () => loadDurableQueuedEditRecovery(scope, storage);
+    const update = (text: string) => updateStoredQueuedEditRecovery(key, scope, typed(text), storage);
+    const publish = () => assert.equal(saveDurableQueuedEditRecovery(scope, other, storage), true);
+    const publishDuringNextWrite = () => { storage.beforeSet = () => { storage.beforeSet = undefined; publish(); }; };
+    if (when === "before the first write") publish();
+    if (when === "during the first write") publishDuringNextWrite();
+    assert.equal(update("left"), when.includes("after") || when.includes("later"), when);
+    if (when === "after the first write") publish();
+    if (when === "during a later write") publishDuringNextWrite();
+    assert.equal(update("left and more"), false, when);
+    assert.deepEqual(stored(), other, when);
+    assert.equal(storage.length, 1, "nothing of the withdrawn write stays");
+    assert.equal(clearQueuedEditRecovery(key, scope, storage), false);
+    assert.deepEqual(stored(), other, "ending this one leaves the other");
+
+    // A page that restores it takes it over.
+    ownStoredQueuedEditRecovery(key, storedQueuedEditRecovery(scope, storage)!);
+    assert.equal(update("restored and more"), true);
+    assert.equal(stored()?.draft.text, "restored and more");
+
+    // Saving takes the stored place, and its end clears that.
+    publish();
+    assert.equal(replaceStoredQueuedEditRecovery(key, scope, typed("saving"), storage), true);
+    assert.equal(stored()?.draft.text, "saving");
+    assert.equal(clearQueuedEditRecovery(key, scope, storage), true);
+    assert.equal(stored(), undefined);
+  }
+});
+
+test("ending a recovery keeps one that another tab stores at that moment, and nothing older returns (#5423)", () => {
+  const scope = { instanceScope: "local", accountKey: accountA, sessionId: "session-1" };
+  const other = { ...recovery, edit: { ...recovery.edit, promptId: "queue-2" } };
+  for (const now of [1_000, 2_000]) {
+    const storage = new MemoryStorage();
+    storage.setItem(instanceStorageKey("wollipog.queued-edit-recoveries.v1", scope.instanceScope), JSON.stringify({
+      version: 1,
+      entries: [{ accountKey: accountA, sessionId: scope.sessionId, recovery, updatedAt: 500, expiresAt: 90_000 }],
+    }));
+    ownStoredQueuedEditRecovery("tab", storedQueuedEditRecovery(scope, storage, 900)!);
+    assert.equal(updateStoredQueuedEditRecovery("tab", scope, recovery, storage, 1_000), true);
+    let published = false;
+    storage.beforeSet = () => {
+      storage.beforeSet = undefined;
+      published = saveDurableQueuedEditRecovery(scope, other, storage, now);
+    };
+    assert.equal(clearQueuedEditRecovery("tab", scope, storage, now), false, "the other tab's is stored now");
+    assert.equal(published, true);
+    assert.deepEqual(loadDurableQueuedEditRecovery(scope, storage, now + 1), other);
+    // The other tab ending its own does not bring back the older one either.
+    ownStoredQueuedEditRecovery("other", storedQueuedEditRecovery(scope, storage, now + 1)!);
+    assert.equal(clearQueuedEditRecovery("other", scope, storage, now + 1), true);
+    assert.equal(loadDurableQueuedEditRecovery(scope, storage, now + 2), undefined);
+  }
+});
+
+test("a recovery whose write began before another was stored and ended is kept (#5423)", () => {
+  const scope = { instanceScope: "local", accountKey: accountA, sessionId: "session-1" };
+  const other = { ...recovery, edit: { ...recovery.edit, promptId: "queue-2" } };
+  for (const write of [updateStoredQueuedEditRecovery, replaceStoredQueuedEditRecovery]) for (const began of [999, 1_000]) {
+    const storage = new MemoryStorage();
+    storage.beforeSet = () => {
+      storage.beforeSet = undefined;
+      assert.equal(updateStoredQueuedEditRecovery("quick tab", scope, recovery, storage, 1_000), true);
+      assert.equal(clearQueuedEditRecovery("quick tab", scope, storage, 1_001), true);
+    };
+    assert.equal(write("slow tab", scope, other, storage, began), true);
+    assert.deepEqual(loadDurableQueuedEditRecovery(scope, storage, 1_002), other);
+  }
+});
+
+test("a late refresh does not bring back a recovery whose replacement was stored and ended meanwhile (#5423)", () => {
+  const scope = { instanceScope: "local", accountKey: accountA, sessionId: "session-1" };
+  const newer = { ...recovery, edit: { ...recovery.edit, promptId: "queue-2" } };
+  for (const write of [updateStoredQueuedEditRecovery, replaceStoredQueuedEditRecovery]) {
+    const storage = new MemoryStorage();
+    saveDurableQueuedEditRecovery(scope, recovery, storage, 1_000);
+    const read = storedQueuedEditRecovery(scope, storage, 1_400)!;
+    storage.beforeSet = () => {
+      storage.beforeSet = undefined;
+      ownStoredQueuedEditRecovery("other tab", read);
+      assert.equal(write("other tab", scope, newer, storage, 1_450), true);
+      assert.equal(clearQueuedEditRecovery("other tab", scope, storage, 1_451), true);
+    };
+    assert.equal(refreshDurableQueuedEditRecovery(scope, read, { ...recovery, error: "Late" }, storage, 1_500), "stale");
+    assert.equal(loadDurableQueuedEditRecovery(scope, storage, 1_501), undefined);
+  }
+});
+
+test("a refresh does not write to a replacement with the same content (#5423)", () => {
+  const storage = new MemoryStorage();
+  const scope = { instanceScope: "local", accountKey: accountA, sessionId: "session-1" };
+  saveDurableQueuedEditRecovery(scope, recovery, storage, 1_000);
+  const read = storedQueuedEditRecovery(scope, storage, 1_001)!;
+  saveDurableQueuedEditRecovery(scope, recovery, storage, 1_002);
+  const replacement = storedQueuedEditRecovery(scope, storage, 1_003)!;
+  assert.equal(refreshDurableQueuedEditRecovery(scope, read, { ...recovery, error: "Late" }, storage, 1_004), "conflict");
+  assert.deepEqual(storedQueuedEditRecovery(scope, storage, 1_005), replacement);
+});
+
 test("page-lifetime recovery also requires the exact authenticated account", () => {
   storeRuntimeQueuedEditRecovery("instance-1\u0000session-1", accountA, recovery);
   assert.equal(loadRuntimeQueuedEditRecovery("instance-1\u0000session-1", accountB), undefined);
@@ -421,7 +532,7 @@ test("a delayed recovery refresh cannot outrank a clear that lands during its wr
     assert.equal(clearDurableQueuedEditRecovery(target, storage, 2_000), true);
   };
 
-  assert.equal(refreshDurableQueuedEditRecovery(target, recovery, refreshed, storage, 1_500), "stale");
+  assert.equal(refreshDurableQueuedEditRecovery(target, storedQueuedEditRecovery(target, storage, 1_400)!, refreshed, storage, 1_500), "stale");
   assert.equal(loadDurableQueuedEditRecovery(target, storage, 2_001), undefined);
 });
 
@@ -436,7 +547,7 @@ test("a recovery refresh retains logical ordering while updating derived content
       displacedDraft: { text: "Hydrated ordinary draft", images: [] },
     },
   };
-  assert.equal(refreshDurableQueuedEditRecovery(target, recovery, refreshed, storage, 1_500), "updated");
+  assert.equal(refreshDurableQueuedEditRecovery(target, storedQueuedEditRecovery(target, storage, 1_400)!, refreshed, storage, 1_500), "updated");
   assert.deepEqual(loadDurableQueuedEditRecovery(target, storage, 1_501), refreshed);
   assert.equal(loadDurableQueuedEditRecovery(
     target,
@@ -478,7 +589,7 @@ test("refreshing a legacy recovery migrates it without renewing its lease", () =
 
   assert.equal(refreshDurableQueuedEditRecovery(
     target,
-    legacyRecovery,
+    storedQueuedEditRecovery(target, storage, 1_400)!,
     refreshed,
     storage,
     1_500,
@@ -512,8 +623,12 @@ test("a delayed recovery refresh cannot replace a newer save", () => {
     assert.equal(saveDurableQueuedEditRecovery(target, newer, storage, 2_000), true);
   };
 
-  assert.equal(refreshDurableQueuedEditRecovery(target, recovery, refreshed, storage, 1_500), "stale");
+  assert.equal(refreshDurableQueuedEditRecovery(target, storedQueuedEditRecovery(target, storage, 1_400)!, refreshed, storage, 1_500), "stale");
   assert.deepEqual(loadDurableQueuedEditRecovery(target, storage, 2_001), newer);
+  // The late write put the older one back for a moment. It does not return once the newer one ends (#5423).
+  ownStoredQueuedEditRecovery("tab", storedQueuedEditRecovery(target, storage, 2_001)!);
+  assert.equal(clearQueuedEditRecovery("tab", target, storage, 2_002), true);
+  assert.equal(loadDurableQueuedEditRecovery(target, storage, 2_003), undefined);
 });
 
 test("malformed persisted recovery is rejected before it reaches the composer", () => {
