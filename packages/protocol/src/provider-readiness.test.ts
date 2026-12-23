@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import fc from "fast-check";
+import * as fc from "fast-check";
 import { safeProviderReadiness, providerLoginInstallationMissing, type ProviderReadiness } from "./provider-readiness.js";
 
 const now = 1_800_000_000_000;
@@ -11,15 +11,15 @@ const reports = fc.record({ checkedAt: fc.integer({ min: 0, max: now }),
 }).map(({ installationAdmission, ...value }) => ({ ...value, ...(installationAdmission ? { installationAdmission } : {}), authentication: value.reason === "ready" ? "authenticated"
   : value.reason === "sign_in_required" ? "unauthenticated" : "unknown" } as ProviderReadiness));
 
-test("provider observations survive JSON roundtrip while arbitrary extra diagnostics are stripped", () => {
-  fc.assert(fc.property(reports, fc.string(), (report, secret) => {
+test("provider observations survive JSON roundtrip while arbitrary extra diagnostics are stripped", async () => {
+  await fc.assert(fc.property(reports, fc.string(), (report, secret) => {
     assert.deepEqual(safeProviderReadiness(JSON.parse(JSON.stringify({ ...report, diagnostic: secret })), now), report);
     assert.deepEqual(safeProviderReadiness(safeProviderReadiness(report, now), now), report);
   }));
 });
 
-test("content-free observations reject contradictory authentication and future timestamps", () => {
-  fc.assert(fc.property(reports, (report) => {
+test("content-free observations reject contradictory authentication and future timestamps", async () => {
+  await fc.assert(fc.property(reports, (report) => {
     const changed = { ...report, authentication: report.authentication === "authenticated" ? "unauthenticated" : "authenticated" };
     assert.equal(safeProviderReadiness(changed, now), undefined);
     assert.equal(safeProviderReadiness({ ...report, checkedAt: now + 300_001 }, now), undefined);

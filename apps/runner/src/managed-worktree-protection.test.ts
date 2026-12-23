@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import fc from "fast-check";
+import * as fc from "fast-check";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
@@ -833,16 +833,16 @@ test("env split-string expansion is bounded and fails closed past its bound", ()
   }
 });
 
-test("all literal spellings of the protected root stay refused while descendants stay editable", () => {
+test("all literal spellings of the protected root stay refused while descendants stay editable", async () => {
   const safeSegment = fc.array(fc.constantFrom("a", "b", "src", "node_modules"), { minLength: 1, maxLength: 4 })
     .map((segments) => segments.join("/"));
   const remover = fc.constantFrom("rm -rf", "rm -r", "rmdir", "unlink", "trash-put");
-  fc.assert(fc.property(remover, fc.constantFrom(protectedPath, `${protectedPath}/..//managed`, "."),
+  await fc.assert(fc.property(remover, fc.constantFrom(protectedPath, `${protectedPath}/..//managed`, "."),
     (prefix, target) => {
       assert.equal(commandTargetsManagedWorktree(`${prefix} -- ${target}`, protectedPath, protection),
         MANAGED_WORKTREE_REFUSAL);
     }));
-  fc.assert(fc.property(remover, safeSegment, (prefix, child) => {
+  await fc.assert(fc.property(remover, safeSegment, (prefix, child) => {
     assert.equal(commandTargetsManagedWorktree(`${prefix} -- ${child}`, protectedPath, protection), null);
   }));
 });
@@ -1241,7 +1241,7 @@ test("a leading tilde is resolved from the provider's home before judging a dest
     "the runner home is the fallback when the provider environment has no HOME");
 });
 
-test("tilde and absolute provider-home spellings have the same destructive verdict", () => {
+test("tilde and absolute provider-home spellings have the same destructive verdict", async () => {
   const providerHome = "/provider/home";
   const homeProtection = [{
     worktreePath: `${providerHome}/worktrees/managed`,
@@ -1261,7 +1261,7 @@ test("tilde and absolute provider-home spellings have the same destructive verdi
     (target) => `find ${target} -delete`,
   );
 
-  fc.assert(fc.property(relativePath, command, (relative, render) => {
+  await fc.assert(fc.property(relativePath, command, (relative, render) => {
     const tilde = relative ? `~/${relative}` : "~";
     const absolute = relative ? `${providerHome}/${relative}` : providerHome;
     assert.equal(

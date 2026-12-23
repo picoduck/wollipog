@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { Worker } from "node:worker_threads";
-import fc from "fast-check";
+import * as fc from "fast-check";
 import { AsyncProviderHomeLeaseRegistry } from "./provider-home-lease-async.js";
 import { ProviderHomeLeaseRegistry } from "./provider-home-lease.js";
 import { LEASE_WORKER_ERRORS, LEASE_WORKER_REFERENCE_LIMIT, ProviderHomeLeaseError } from "./provider-home-lease-worker-protocol.js";

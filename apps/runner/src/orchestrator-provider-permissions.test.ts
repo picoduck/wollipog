@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import fc from "fast-check";
+import * as fc from "fast-check";
 import {
   classifyRoutineClaudeOrchestratorPermission,
   isRoutineClaudeOrchestratorBash,
@@ -31,19 +31,19 @@ function routineLoop(ids: number[], variable: string, commands: string[]): strin
   return `for ${variable} in ${ids.join(" ")}; do ${body}; done`;
 }
 
-test("bounded read-only issue and PR loops are accepted across routine input shapes", () => {
-  fc.assert(fc.property(issueIds, loopVariables, inspections, (ids, variable, commands) => {
+test("bounded read-only issue and PR loops are accepted across routine input shapes", async () => {
+  await fc.assert(fc.property(issueIds, loopVariables, inspections, (ids, variable, commands) => {
     assert.equal(isRoutineClaudeOrchestratorBash(routineLoop(ids, variable, commands)), true);
   }));
 });
 
-test("routine issue coordination is accepted directly and in bounded loops", () => {
+test("routine issue coordination is accepted directly and in bounded loops", async () => {
   assert.equal(isRoutineClaudeOrchestratorBash("gh issue edit 1209 --add-assignee @me", [1209]), true);
   assert.equal(isRoutineClaudeOrchestratorBash("gh issue edit --add-assignee @me 1209", [1209]), true);
   assert.equal(isRoutineClaudeOrchestratorBash(
     "gh issue comment 1209 --body 'Implementation is in progress.'", [1209],
   ), true);
-  fc.assert(fc.property(issueIds, loopVariables, routineIssueMutations, (ids, variable, mutation) => {
+  await fc.assert(fc.property(issueIds, loopVariables, routineIssueMutations, (ids, variable, mutation) => {
     assert.equal(isRoutineClaudeOrchestratorBash(routineLoop(ids, variable, [mutation]), ids), true);
   }));
 });
@@ -106,12 +106,12 @@ for (const [filter, allowed] of [
   });
 }
 
-test("stdin-only presentation filters preserve routine authorization across generated compositions", () => {
+test("stdin-only presentation filters preserve routine authorization across generated compositions", async () => {
   const filters = fc.array(fc.constantFrom("head -20", "tail -5", "wc -l", "grep -E state", "awk '{print $2}'"), {
     minLength: 1,
     maxLength: 5,
   });
-  fc.assert(fc.property(issueIds, filters, (ids, generatedFilters) => {
+  await fc.assert(fc.property(issueIds, filters, (ids, generatedFilters) => {
     const command = [`gh issue view ${ids[0]} --json number,state`, ...generatedFilters].join(" | ");
     assert.equal(isRoutineClaudeOrchestratorBash(command), true, command);
   }));
@@ -126,7 +126,7 @@ test("routine leaves compose through separators, conjunctions, loops, and stdout
   ]) assert.equal(isRoutineClaudeOrchestratorBash(command, [1209, 1210, 1211]), true, command);
 });
 
-test("adding any gated, mutating, or unknown leaf to routine commands prevents auto-authorization", () => {
+test("adding any gated, mutating, or unknown leaf to routine commands prevents auto-authorization", async () => {
   const gated = fc.constantFrom(
     "gh issue close $VAR",
     "gh pr merge $VAR --squash",
@@ -143,7 +143,7 @@ test("adding any gated, mutating, or unknown leaf to routine commands prevents a
     "rm -rf build",
     "touch changed.txt",
   );
-  fc.assert(fc.property(issueIds, loopVariables, inspections, gated, (ids, variable, commands, unsafe) => {
+  await fc.assert(fc.property(issueIds, loopVariables, inspections, gated, (ids, variable, commands, unsafe) => {
     const injected = [...commands, unsafe];
     assert.equal(isRoutineClaudeOrchestratorBash(routineLoop(ids, variable, injected)), false);
   }));

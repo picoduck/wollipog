@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import fc from "fast-check";
+import * as fc from "fast-check";
 import { secureDashboardUrl } from "./remote-access-navigation.js";
 
-test("secure navigation preserves session routes and never carries credentials or an injected authority", () => {
-  fc.assert(fc.property(fc.string(), (path) => {
+test("secure navigation preserves session routes and never carries credentials or an injected authority", async () => {
+  await fc.assert(fc.property(fc.string(), (path) => {
     const result = secureDashboardUrl("https://secure.example.test:8443", { pathname: path });
     assert.ok(result);
     const url = new URL(result);

@@ -4,7 +4,7 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import fc from "fast-check";
+import * as fc from "fast-check";
 import type {
   ControlPlaneToRunner,
   DelegatableWorkflowDecisionCategory,
@@ -25916,9 +25916,9 @@ test("campaign policy delivered to a child names no manager tool the child tools
   }
 });
 
-test("artifact-only UI evidence snapshots retain their identity through canonicalization", () => {
+test("artifact-only UI evidence snapshots retain their identity through canonicalization", async () => {
   const alphabet = "0123456789abcdef".split("");
-  fc.assert(fc.property(
+  await fc.assert(fc.property(
     fc.array(fc.constantFrom(..."abcdefghijklmnopqrstuvwxyz0123456789_-"), { minLength: 1, maxLength: 32 })
       .map((parts) => parts.join("")),
     fc.array(fc.constantFrom(...alphabet), { minLength: 64, maxLength: 64 })

@@ -5,7 +5,7 @@ import { dirname, join } from "node:path";
 import { Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
-import fc from "fast-check";
+import * as fc from "fast-check";
 import {
   GUARD_STATE_REFUSAL,
   GUARD_STATE_UNINSPECTABLE_PREFIX,
@@ -1223,11 +1223,11 @@ test("a long list of inspections is classified in linear time", () => {
   }
 });
 
-test("every strict ancestor is an ancestor, and every descendant is inside", () => {
+test("every strict ancestor is an ancestor, and every descendant is inside", async () => {
   const segment = fc.constantFrom("a", "b", "state", "data", "hooks");
   const trunk = fc.array(segment, { minLength: 1, maxLength: 5 });
   const cwd = "/wollipog-fc-cwd";
-  fc.assert(fc.property(trunk, fc.nat({ max: 5 }), fc.nat({ max: 5 }), (tail, cut, extra) => {
+  await fc.assert(fc.property(trunk, fc.nat({ max: 5 }), fc.nat({ max: 5 }), (tail, cut, extra) => {
     const root = ["/wollipog-fc-root", ...tail].join("/");
     const depth = 1 + (cut % tail.length);
     const ancestor = ["/wollipog-fc-root", ...tail.slice(0, tail.length - depth)].join("/") || "/";
@@ -1242,7 +1242,7 @@ test("every strict ancestor is an ancestor, and every descendant is inside", () 
   }));
 });
 
-test("an inspection never reaches into the guard state, whatever the command", () => {
+test("an inspection never reaches into the guard state, whatever the command", async () => {
   const root = "/wollipog-fc-root/data/hooks";
   const cwd = "/wollipog-fc-cwd";
   // Each ancestor with the number of levels the hook directory sits below it.
@@ -1251,19 +1251,19 @@ test("an inspection never reaches into the guard state, whatever the command", (
   const inspection = fc.constantFrom("ls", "ls -la", "stat", "du", "du -sh", "du -bc --");
   const reaching = fc.constantFrom("rm -rf", "rm -r", "grep -r pattern", "ls -R", "cp -r", "mv",
     "find", "find -maxdepth 1", "find -L", "du -X state", "du --files0-from=state", "du --exclude-from state");
-  fc.assert(fc.property(inspection, ancestors, (prefix, [target]) => {
+  await fc.assert(fc.property(inspection, ancestors, (prefix, [target]) => {
     assert.equal(commandTargetsGuardState(`${prefix} ${target}`, cwd, root), null);
   }));
-  fc.assert(fc.property(reaching, ancestors, (prefix, [target]) => {
+  await fc.assert(fc.property(reaching, ancestors, (prefix, [target]) => {
     assert.equal(commandTargetsGuardState(`${prefix} ${target}`, cwd, root), GUARD_STATE_REFUSAL);
   }));
   // A bounded walk is allowed exactly when it stops at or above the hook directory.
-  fc.assert(fc.property(ancestors, fc.nat({ max: 6 }), ([target, depth], bound) => {
+  await fc.assert(fc.property(ancestors, fc.nat({ max: 6 }), ([target, depth], bound) => {
     assert.equal(commandTargetsGuardState(`find ${target} -maxdepth ${bound}`, cwd, root),
       bound <= depth ? null : GUARD_STATE_REFUSAL);
   }));
   // A second command in the list is held to the same standard as the first, whichever order.
-  fc.assert(fc.property(inspection, reaching, ancestors, (good, bad, [target]) => {
+  await fc.assert(fc.property(inspection, reaching, ancestors, (good, bad, [target]) => {
     assert.equal(commandTargetsGuardState(`${good} ${target}; ${bad} ${target}`, cwd, root),
       GUARD_STATE_REFUSAL);
     assert.equal(commandTargetsGuardState(`${bad} ${target}; ${good} ${target}`, cwd, root),
@@ -1692,12 +1692,12 @@ test("ordinary commands reaching nothing are allowed, and every real access stay
   }
 });
 
-test("the bash-faithful pre-pass never throws and opens no bypass under noise (#1734)", (t) => {
+test("the bash-faithful pre-pass never throws and opens no bypass under noise (#1734)", async (t) => {
   const { project, directory } = guardLayout(t);
   // The scanner tolerates any input, and its rewrite never INTRODUCES a NUL (the one byte the
   // classifier treats as an unresolved reference) — a NUL in the output only ever came from the input
   // (which `commandTargetsGuardState` already rejects before preparing).
-  fc.assert(fc.property(fc.string({ maxLength: 160 }), (s) => {
+  await fc.assert(fc.property(fc.string({ maxLength: 160 }), (s) => {
     commandTargetsGuardState(s, project, directory);
     if (s.includes("\0")) return true;
     const prepared = prepareGuardStateCommand(s);
@@ -1716,11 +1716,11 @@ test("the bash-faithful pre-pass never throws and opens no bypass under noise (#
     "cat > f.ts <<'EOF'\n// a / b ${x}\nEOF\n", "cat >> g.ts <<'EOF'\nconst z=`${a - 1}`//c\nEOF\n",
     "cat > f.ts <<'EOF'\nbody\n", "cat > f.ts <<$'EOF'\nbody\nEOF\n", // unterminated / `$`-delimiter
   );
-  fc.assert(fc.property(reaching, verb, noise, (path, v, pre) =>
+  await fc.assert(fc.property(reaching, verb, noise, (path, v, pre) =>
     commandTargetsGuardState(`${pre}${v} ${path}`, project, directory) !== null), { numRuns: 2000 });
 });
 
-test("a heredoc never strips the command that follows it, whatever precedes it (#1734 Codex round 1)", (t) => {
+test("a heredoc never strips the command that follows it, whatever precedes it (#1734 Codex round 1)", async (t) => {
   const { project, directory } = guardLayout(t);
   const abs = join(directory, "s1.protections.json");
   // [prefix] + heredoc + [read of the state]. The read sits AFTER the heredoc, so bash executes it
@@ -1738,11 +1738,11 @@ test("a heredoc never strips the command that follows it, whatever precedes it (
     "cat > f <<'EOF'\nb\n", "cat > f <<'EOF'\nb\nEOF\r", "cat <<'EOF' | sh\nb\nEOF\n",
   );
   const read = fc.constantFrom(`cat ${abs}`, `/bin/cat ${abs}`, `head ${abs}`, `rm -rf ${abs}`);
-  fc.assert(fc.property(prefix, heredoc, read, (p, h, r) =>
+  await fc.assert(fc.property(prefix, heredoc, read, (p, h, r) =>
     commandTargetsGuardState(`${p}${h}${r}\n`, project, directory) !== null), { numRuns: 3000 });
 });
 
-test("injecting any forbidden character into a strippable shape falls back to scanning the body (#1734 Codex round 3)", (t) => {
+test("injecting any forbidden character into a strippable shape falls back to scanning the body (#1734 Codex round 3)", async (t) => {
   const { project, directory } = guardLayout(t);
   const abs = join(directory, "s1.protections.json");
   // A character the whitelist does not recognise anywhere in the command line must disqualify the
@@ -1761,7 +1761,7 @@ test("injecting any forbidden character into a strippable shape falls back to sc
     (x: string) => `tee tgt${x} <<'EOF'\n/bin/cat ${abs}\nEOF`,
     (x: string) => `cat > tgt <<'EOF${x}'\n/bin/cat ${abs}\nEOF`,
   );
-  fc.assert(fc.property(forbidden, shape, (ch, make) =>
+  await fc.assert(fc.property(forbidden, shape, (ch, make) =>
     commandTargetsGuardState(make(ch), project, directory) !== null), { numRuns: 2000 });
   // Horizontal blanks may separate tokens, but cannot turn a split word into a literal token.
   for (const blank of [" ", "  ", "\t"]) {

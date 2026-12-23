@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import fc from "fast-check";
+import * as fc from "fast-check";
 import Fastify from "fastify";
 import { ControlPlaneDb } from "./db.js";
 import type { HumanPrincipal } from "./identity.js";
@@ -118,8 +118,8 @@ for (const fault of ["missing", "wrong-carry", "wrong-allocation", "discontinuou
   } finally { db.close(); }
 });
 
-test("generated fractional corrections conserve provider cost and never move unrelated ledger units", () => {
-  fc.assert(fc.property(fc.integer({ min: 5_000_000, max: 1_000_000_000 }), fc.integer({ min: 1, max: 1_000_000_000 }),
+test("generated fractional corrections conserve provider cost and never move unrelated ledger units", async () => {
+  await fc.assert(fc.property(fc.integer({ min: 5_000_000, max: 1_000_000_000 }), fc.integer({ min: 1, max: 1_000_000_000 }),
     fc.integer({ min: 5_000_000, max: 1_000_000_000 }), (prefix, work, unrelated) => {
       const end = prefix + work;
       const { db, evidence, now } = fixture(prefix, end);

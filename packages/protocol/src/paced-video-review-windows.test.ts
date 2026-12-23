@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import fc from "fast-check";
+import * as fc from "fast-check";
 import { PACED_VIDEO_REVIEW_WINDOW_LIMITS, pacedVideoReviewWindowPlan, pacedVideoReviewWindowPlanBody,
   parsePacedVideoReviewWindowNotes, validPacedVideoReviewWindowNotes, type PacedVideoReviewWindowNotes } from "./paced-video-review-windows.js";
 
@@ -8,8 +8,8 @@ const frames = (sizes: number[]) => sizes.map((sizeBytes, index) => ({ index, pt
   sha256: "a".repeat(64), sizeBytes }));
 const base64 = (bytes: number) => Math.ceil(bytes / 3) * 4;
 
-test("window plans cover every frame in order, overlap by exactly one frame and respect both window limits", () => {
-  fc.assert(fc.property(fc.array(fc.oneof(fc.integer({ min: 1, max: 300_000 }), fc.integer({ min: 1, max: 2 * 1024 * 1024 })), { minLength: 1, maxLength: 900 }), (sizes) => {
+test("window plans cover every frame in order, overlap by exactly one frame and respect both window limits", async () => {
+  await fc.assert(fc.property(fc.array(fc.oneof(fc.integer({ min: 1, max: 300_000 }), fc.integer({ min: 1, max: 2 * 1024 * 1024 })), { minLength: 1, maxLength: 900 }), (sizes) => {
     let plan;
     try { plan = pacedVideoReviewWindowPlan(frames(sizes)); } catch (error) {
       assert.match((error as Error).message, /more delivery windows/u); return;

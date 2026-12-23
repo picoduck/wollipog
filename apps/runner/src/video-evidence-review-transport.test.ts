@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { test } from "node:test";
-import fc from "fast-check";
+import * as fc from "fast-check";
 import type { PacedVideoReviewDelivery, PacedVideoTransportGrant } from "@wollipog/protocol";
 import { reviewVideoEvidenceFrame, reviewVideoEvidenceFrames, submitVideoEvidenceVerdict, type VideoReviewTransport } from "./video-evidence-review-transport.js";
 const sha = (value: string | Buffer) => createHash("sha256").update(value).digest("hex");

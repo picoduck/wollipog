@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { execFileSync } from "@wollipog/test-support/bounded-child-process";
 import { test } from "node:test";
-import fc from "fast-check";
+import * as fc from "fast-check";
 import {
   generateWorktreeSetupConfig,
   inspectCheckoutWorktreeSetupConfig,
@@ -45,8 +45,8 @@ test("generator uses deterministic tool precedence and production parsing", () =
   assert.deepEqual(parseWorktreeSetupConfig(generated.source), generated.config);
 });
 
-test("arbitrary observations always serialize deterministically to the accepted schema", () => {
-  fc.assert(fc.property(
+test("arbitrary observations always serialize deterministically to the accepted schema", async () => {
+  await fc.assert(fc.property(
     fc.array(fc.string({ maxLength: 40 }), { maxLength: 40 }),
     fc.array(fc.string({ maxLength: 40 }), { maxLength: 40 }),
     (files, ignoredCopyCandidates) => {

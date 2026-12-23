@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import fc from "fast-check";
+import * as fc from "fast-check";
 import type { AutomationSpec } from "@wollipog/protocol";
 import {
   alternateConfigError, buildSpec, defaults, formFrom, withAgent, withModel,
@@ -28,8 +28,8 @@ function assertRoundTrips(spec: AutomationSpec): void {
   assert.deepEqual(buildSpec(formFrom(spec), { ...CONTEXT, base: spec }), spec);
 }
 
-test("campaign edits round-trip independent parent and child settings without provider-specific presets", () => {
-  fc.assert(fc.property(fc.record({
+test("campaign edits round-trip independent parent and child settings without provider-specific presets", async () => {
+  await fc.assert(fc.property(fc.record({
     parentModel: fc.string({ minLength: 1, maxLength: 40 }), childModel: fc.string({ minLength: 1, maxLength: 40 }),
     effort: fc.constantFrom("low", "medium", "high"), controlMode: fc.constantFrom("custom", "full_control"),
     driver: fc.constantFrom("claude-code", "codex-app-server", "pi"),

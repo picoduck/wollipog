@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import fc from "fast-check";
+import * as fc from "fast-check";
 import { normalizeManagedProfileDirectoryDiagnostic as normalize, safeProviderLoginStartError,
   PROVIDER_LOGIN_START_FAILURE } from "./managed-profile-directory-diagnostic.js";
 
@@ -32,11 +32,11 @@ test("closed directory diagnostics validate component/reason and uncertainty con
   assert.equal(normalize(Object.create({ ...base, reason: "unavailable" })), undefined);
 });
 
-test("all accepted wire observations survive serialization; arbitrary extra data is always discarded", () => {
+test("all accepted wire observations survive serialization; arbitrary extra data is always discarded", async () => {
   const component = fc.constantFrom("os_home", "manager_root", "profiles_root", "profile_home");
   const reason = fc.constantFrom("symlink", "not_directory", "wrong_owner", "group_or_other_write", "unavailable",
     "unsupported_layout", "unsupported_acl", "identity_changed");
-  fc.assert(fc.property(component, reason, fc.boolean(), fc.jsonValue(), (component, failure, uncertain, secret) => {
+  await fc.assert(fc.property(component, reason, fc.boolean(), fc.jsonValue(), (component, failure, uncertain, secret) => {
     const expected = { code: "managed_profile_directory", component,
       ...(uncertain ? { reason: "may_have_changed", failureReason: failure } : { reason: failure }) };
     const actual = normalize({ ...expected, path: secret, cause: secret, message: secret, credentials: secret });

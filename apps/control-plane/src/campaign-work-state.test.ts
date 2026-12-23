@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import fc from "fast-check";
+import * as fc from "fast-check";
 import type { SessionStatus } from "@wollipog/protocol";
 import {
   deriveCampaignWorkItemState,
@@ -161,8 +161,8 @@ const dependencyStates = fc.array(fc.constantFrom(
   "planned", "queued", "running", "waiting", "blocked", "delivered", "cancelled", "removed", "unresolvable",
 ) as fc.Arbitrary<never>, { maxLength: 4 });
 
-test("property: only a delivered verification or a recorded delivery on a committed item yields delivered", () => {
-  fc.assert(fc.property(recordArbitrary, dependencyStates, (record, dependencies) => {
+test("property: only a delivered verification or a recorded delivery on a committed item yields delivered", async () => {
+  await fc.assert(fc.property(recordArbitrary, dependencyStates, (record, dependencies) => {
     const { state } = deriveCampaignWorkItemState(record, dependencies);
     assert.equal(state === "delivered",
       record.commitment === "committed" && (record.latestAttempt?.delivered === true || record.recordedDelivery));
@@ -173,8 +173,8 @@ test("property: only a delivered verification or a recorded delivery on a commit
   }));
 });
 
-test("property: every committed, undelivered item is unfinished", () => {
-  fc.assert(fc.property(recordArbitrary, dependencyStates, (record, dependencies) => {
+test("property: every committed, undelivered item is unfinished", async () => {
+  await fc.assert(fc.property(recordArbitrary, dependencyStates, (record, dependencies) => {
     const { state } = deriveCampaignWorkItemState(record, dependencies);
     if (record.commitment === "committed" && !record.latestAttempt?.delivered && !record.recordedDelivery) {
       assert.ok(["planned", "queued", "running", "waiting", "blocked"].includes(state), state);

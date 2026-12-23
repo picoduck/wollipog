@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { before, test } from "node:test";
-import fc from "fast-check";
+import * as fc from "fast-check";
 import { SqliteVideoReviewStore, type VideoReviewFrameStorage } from "./video-evidence-runtime-store.js";
 import { VideoEvidenceRuntime, VideoReviewRefused, videoReviewDeliveryPlanSha256, type VideoReviewBinding, type VideoReviewRecord,
   type VideoReviewRuntimeAccess } from "./video-evidence-runtime.js";
@@ -243,11 +243,11 @@ test("a replaced delivery cannot acknowledge or stand in for a new frame", (t) =
   assert.throws(() => f.runtime.deliverBatch("video_test", "reviewer", 0, end), refused("order"));
 });
 
-test("generated changes in every immutable context field fail closed and revoke review", (t) => {
+test("generated changes in every immutable context field fail closed and revoke review", async (t) => {
   const f = fixture(t); if (!f || !template) return;
   const keys = Object.keys(binding) as Array<keyof VideoReviewBinding>;
   let sequence = 0;
-  fc.assert(fc.property(fc.constantFrom(...keys), fc.integer({ min: 1, max: 100_000 }), (key, delta) => {
+  await fc.assert(fc.property(fc.constantFrom(...keys), fc.integer({ min: 1, max: 100_000 }), (key, delta) => {
     const original = structuredClone(template!);
     original.reviewId = "review_" + sequence++;
     original.binding = { ...binding, occurrenceId: original.reviewId };
