@@ -367,12 +367,13 @@ import {
   cloneQueuedPromptEditRecovery,
   loadDurableQueuedEditRecovery,
   loadRuntimeQueuedEditRecovery,
+  ownStoredQueuedEditRecovery,
   queuedEditRecoveryAccountKey,
   reconcileQueuedEditRecovery,
   refreshDurableQueuedEditRecovery,
   replaceStoredQueuedEditRecovery,
-  storeQueuedEditRecovery,
   storeRuntimeQueuedEditRecovery,
+  updateStoredQueuedEditRecovery,
   type QueuedEditRecoveryScope,
   type QueuedPromptEditRecovery,
   type QueuedPromptEditState,
@@ -2350,10 +2351,16 @@ function SessionDetailLoaded({
   const storeQueuedPromptEditRecovery = useCallback((
     key: string,
     recovery: QueuedPromptEditRecovery,
-    keepStored = false,
-  ): boolean => queuedEditRecoveryScope !== null &&
-    storeQueuedEditRecovery(key, queuedEditRecoveryScope, recovery, keepStored),
-  [queuedEditRecoveryScope]);
+  ): boolean => {
+    if (!queuedEditRecoveryScope) return false;
+    storeRuntimeQueuedEditRecovery(key, queuedEditRecoveryScope.accountKey, recovery);
+    return updateStoredQueuedEditRecovery(key, queuedEditRecoveryScope, recovery);
+  }, [queuedEditRecoveryScope]);
+  // A recovery read from storage takes the message draft that restoring it sets aside.
+  const storeRecoveryWithDisplacedDraft = useCallback((recovery: QueuedPromptEditRecovery): void => {
+    if (queuedEditRecoveryScope) ownStoredQueuedEditRecovery(mutationKey, queuedEditRecoveryScope, recovery);
+    storeQueuedPromptEditRecovery(mutationKey, recovery);
+  }, [mutationKey, queuedEditRecoveryScope, storeQueuedPromptEditRecovery]);
   // The queued-edit Save attempt this composer watched in flight, kept until that recovery ends: its
   // failure is this view's own action error, while an outcome restored from storage the strip says
   // alone (#2560). It outlives the settlement, which may come before the recovery scope can load it,
@@ -2363,9 +2370,12 @@ function SessionDetailLoaded({
   if (queuedEditSaveInFlight) {
     queuedEditSaveWatchedRef.current = { key: mutationKey, submissionId: queuedEditSaveInFlight };
   }
+  // Another tab's recovery outlived the one this view ended. It is offered the next time the session
+  // is opened, not over the message the person just went back to.
+  const otherRecoveryWaitsRef = useRef(false);
   const clearQueuedPromptEditRecovery = useCallback((key: string): void => {
     queuedEditSaveWatchedRef.current = null;
-    if (queuedEditRecoveryScope) clearQueuedEditRecovery(key, queuedEditRecoveryScope);
+    if (queuedEditRecoveryScope) otherRecoveryWaitsRef.current = !clearQueuedEditRecovery(key, queuedEditRecoveryScope);
     else clearRuntimeQueuedEditRecovery(key);
   }, [queuedEditRecoveryScope]);
   const restoreQueuedPromptEditRecovery = useCallback((
@@ -2375,6 +2385,7 @@ function SessionDetailLoaded({
   ) => {
     revealOrdinaryComposerRef.current("answer-owned");
     const restored = cloneQueuedPromptEditRecovery(recovery);
+    if (queuedEditRecoveryScope) ownStoredQueuedEditRecovery(mutationKey, queuedEditRecoveryScope, restored);
     queuedEditRef.current = restored.edit;
     setQueuedEdit(restored.edit);
     setQueuedEditRecovered(true);
@@ -2396,7 +2407,7 @@ function SessionDetailLoaded({
     draftHydratedSessionRef.current = sessionId;
     pendingHydrationCaretRef.current = null;
     pendingComposerFocusRestoreRef.current = null;
-  }, [mutationKey, replace, sessionId, setProgrammaticComposerText]);
+  }, [mutationKey, queuedEditRecoveryScope, replace, sessionId, setProgrammaticComposerText]);
   // Tap-or-hold dictation (#2193). The recording outlives this view, so its text names the draft it
   // was started in: the message, or the queued edit that has taken the composer over.
   const messageDraft = messageDraftKey(instanceScope, sessionId);
@@ -2588,6 +2599,7 @@ function SessionDetailLoaded({
     const hydrationKeyChanged = draftHydrationKeyRef.current !== mutationKey;
     if (hydrationKeyChanged) {
       draftHydrationKeyRef.current = mutationKey;
+      otherRecoveryWaitsRef.current = false;
       draftDirty.current = false;
       composerComposingRef.current = false;
       draftHydratedSessionRef.current = null;
@@ -2607,7 +2619,7 @@ function SessionDetailLoaded({
     const runtimeQueuedEdit = queuedEditRecoveryScope
       ? loadRuntimeQueuedEditRecovery(mutationKey, queuedEditRecoveryScope.accountKey)
       : undefined;
-    const storedQueuedEdit = queuedEditRecoveryScope
+    const storedQueuedEdit = queuedEditRecoveryScope && !otherRecoveryWaitsRef.current
       ? loadDurableQueuedEditRecovery(queuedEditRecoveryScope)
       : undefined;
     const durableQueuedEdit = storedQueuedEdit && !storedQueuedEdit.error
@@ -2681,7 +2693,7 @@ function SessionDetailLoaded({
       // Identity can settle after the user has already begun a new ordinary draft. Keep that work
       // in both draft storage and the recovery's displaced-draft slot before showing the recovery.
       void saveComposerDraft(sessionId, displacedDraft.text, displacedDraft.images, instanceScope);
-      storeQueuedPromptEditRecovery(mutationKey, queuedEditRecovery);
+      storeRecoveryWithDisplacedDraft(queuedEditRecovery);
     }
     if (queuedEditRecovery) {
       const finishRecoveryRestore = (
@@ -2738,7 +2750,7 @@ function SessionDetailLoaded({
             return;
           }
         } else if (displacedDraftChanged) {
-          storeQueuedPromptEditRecovery(mutationKey, restored);
+          storeRecoveryWithDisplacedDraft(restored);
         }
         if (!runtimeQueuedEdit && queuedEditRecoveryScope) {
           storeRuntimeQueuedEditRecovery(mutationKey, queuedEditRecoveryScope.accountKey, restored);
@@ -2811,7 +2823,9 @@ function SessionDetailLoaded({
     let queuedEditRecovery = (queuedEditRecoveryScope
       ? loadRuntimeQueuedEditRecovery(mutationKey, queuedEditRecoveryScope.accountKey)
       : undefined) ??
-      (queuedEditRecoveryScope ? loadDurableQueuedEditRecovery(queuedEditRecoveryScope) : undefined);
+      (queuedEditRecoveryScope && !otherRecoveryWaitsRef.current
+        ? loadDurableQueuedEditRecovery(queuedEditRecoveryScope)
+        : undefined);
     if (queuedEditRecovery) {
       suppressedDraftRef.current = null;
       const openQueuedEdit = queuedEditRef.current;
@@ -2831,7 +2845,7 @@ function SessionDetailLoaded({
           ...recoveryWithDisplacedDraft(queuedEditRecovery, displacedDraft),
         };
         void saveComposerDraft(sessionId, displacedDraft.text, displacedDraft.images, instanceScope);
-        storeQueuedPromptEditRecovery(mutationKey, queuedEditRecovery);
+        storeRecoveryWithDisplacedDraft(queuedEditRecovery);
       }
       if (queuedEditRecovery.edit.displacedDraftStoredSeparately) {
         let cancelled = false;
@@ -2959,7 +2973,7 @@ function SessionDetailLoaded({
             draft: draftState.current,
           };
           updateQueuedPromptEditMutationRecovery(mutationKey, updated);
-          persistQueuedPromptEditRecovery(updated);
+          if (queuedEditRecoveryScope) updateStoredQueuedEditRecovery(mutationKey, queuedEditRecoveryScope, updated);
         } else if (leaving && queuedEditRecoveryScope &&
             !composerDraftMatches(draftState.current, queuedEditRef.current.text, queuedEditRef.current.images)) {
           // Changes nobody saved would go with this view, so they come back as a recovered edit
@@ -2967,7 +2981,7 @@ function SessionDetailLoaded({
           // One is stored per session. Another tab's stays, and this tab remembers its own.
           storeQueuedPromptEditRecovery(mutationKey, {
             edit: queuedEditRef.current, draft: draftState.current, error: UNSAVED_EDIT,
-          }, true);
+          });
         }
       }
       return;
@@ -2979,8 +2993,7 @@ function SessionDetailLoaded({
       return;
     }
     void saveComposerDraft(sessionId, latest.text, latest.images, instanceScope);
-  }, [instanceScope, mutationKey, persistQueuedPromptEditRecovery, queuedEditRecoveryScope, sessionId,
-    storeQueuedPromptEditRecovery]);
+  }, [instanceScope, mutationKey, queuedEditRecoveryScope, sessionId, storeQueuedPromptEditRecovery]);
 
   // Coalesce rapid edits so typing beside a large base64 attachment does not rewrite it on every
   // keystroke. Dirty edits save even while hydration is pending; unmount cleanup below flushes

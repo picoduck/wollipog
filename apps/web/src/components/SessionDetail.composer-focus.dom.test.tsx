@@ -38,6 +38,7 @@ import {
   loadRuntimeQueuedEditRecovery,
   queuedEditRecoveryAccountKey,
   saveDurableQueuedEditRecovery,
+  type QueuedPromptEditRecovery,
 } from "../queued-edit-recovery.js";
 import { UI_SOCKET_OPEN, type UiConnectionRuntime, type UiSocket } from "../ui-transport.js";
 import { clearSessionDetailComposerRuntimeForInstance, SessionDetail } from "./SessionDetail.js";
@@ -7529,45 +7530,47 @@ for (const end of ["left unchanged", "canceled"]) test(`a queued edit ${end} is 
   });
 });
 
-for (const next of ["typed into", "dismissed"]) test(`an unsaved queued edit left behind and then ${next} does not touch a recovery another tab stored (#5423)`, async () => {
+for (const when of ["before", "after"]) for (const next of ["typed into", "dismissed"]) test(`an unsaved queued edit that is ${next} on return leaves a recovery another tab stored ${when} it was left (#5423)`, async () => {
   await withMicrophone(async (voice) => {
     const edit = await unsavedEditFixture(voice);
     const { fixture } = edit;
+    const other: QueuedPromptEditRecovery = {
+      edit: {
+        promptId: "queue-2", submissionId: "save-1", text: "Another message", images: [], editRevision: "qer_other",
+        displacedDraft: { text: "The other tab's draft", images: [] },
+      },
+      draft: { text: "Changed in another tab", images: [] },
+      error: "Not confirmed",
+    };
+    const stored = () => loadDurableQueuedEditRecovery(edit.scope);
     try {
       await clickQueuedEdit(fixture, "Edit Queued Message");
       await edit.type("Changed here");
-      assert.equal(saveDurableQueuedEditRecovery(edit.scope, {
-        edit: {
-          promptId: "queue-2", submissionId: "save-1", text: "Another message", images: [], editRevision: "qer_other",
-          displacedDraft: { text: "", images: [] },
-        },
-        draft: { text: "Changed in another tab", images: [] },
-        error: "Not confirmed",
-      }), true);
-      const stored = () => {
-        const recovery = loadDurableQueuedEditRecovery(edit.scope);
-        return [recovery?.edit.promptId, recovery?.draft.text];
-      };
+      if (when === "before") saveDurableQueuedEditRecovery(edit.scope, other);
       await edit.leave();
-      assert.deepEqual(stored(), ["queue-2", "Changed in another tab"]);
+      if (when === "after") saveDurableQueuedEditRecovery(edit.scope, other);
+      assert.deepEqual(stored(), other);
       await edit.comeBack();
       assert.equal(edit.composer(), "Changed here");
       assert.equal(edit.strip(), "Recovered Queued Message");
       if (next === "typed into") {
         await edit.type("Changed here and more");
         await edit.leave();
-        assert.deepEqual(stored(), ["queue-2", "Changed in another tab"]);
+        assert.deepEqual(stored(), other);
         await edit.comeBack();
         assert.equal(edit.composer(), "Changed here and more");
       } else {
         await edit.press("Dismiss Recovery");
-        assert.deepEqual(stored(), ["queue-2", "Changed in another tab"]);
-        // The other one is offered next, where it can be used or dismissed.
+        assert.deepEqual(stored(), other);
+        assert.equal(edit.composer(), "Unsent");
+        assert.equal(edit.strip(), undefined);
+        // The other one is offered on the next visit, where it can be used or dismissed.
+        await edit.leave();
+        await edit.comeBack();
         assert.equal(edit.composer(), "Changed in another tab");
         assert.equal(edit.strip(), "Recovered Queued Message");
         await edit.press("Dismiss Recovery");
-        assert.deepEqual(stored(), [undefined, undefined]);
-        assert.equal(edit.composer(), "Unsent");
+        assert.equal(stored(), undefined);
       }
       assert.deepEqual([edit.sent, edit.saved], [[], []]);
     } finally {

@@ -13,14 +13,15 @@ import {
   clearRuntimeQueuedEditRecovery,
   loadDurableQueuedEditRecovery,
   loadRuntimeQueuedEditRecovery,
+  ownStoredQueuedEditRecovery,
   parseQueuedPromptEditRecovery,
   queuedEditRecoveryAccountKey,
   reconcileQueuedEditRecovery,
   refreshDurableQueuedEditRecovery,
   replaceStoredQueuedEditRecovery,
   saveDurableQueuedEditRecovery,
-  storeQueuedEditRecovery,
   storeRuntimeQueuedEditRecovery,
+  updateStoredQueuedEditRecovery,
   type QueuedEditRecoveryScope,
   type QueuedPromptEditRecovery,
 } from "./queued-edit-recovery.js";
@@ -295,46 +296,41 @@ test("pruning an old operation cannot erase a newer save for the same Session", 
     "Newer same-Session save");
 });
 
-test("a recovery that gives way never replaces or clears one another tab stored, even mid-write (#5423)", () => {
-  for (const when of ["before the check", "between the check and the write"]) {
+test("a page updates and clears only the stored recovery it wrote or restored, until it saves (#5423)", () => {
+  const scope = { instanceScope: "local", accountKey: accountA, sessionId: "session-1" };
+  const other = { ...recovery, edit: { ...recovery.edit, promptId: "queue-2" } };
+  const typed = (text: string) => ({ ...recovery, draft: { text, images: [] } });
+  for (const when of ["before the first write", "during the first write", "after the first write", "during a later write"]) {
     const storage = new MemoryStorage();
-    const scope = { instanceScope: "local", accountKey: accountA, sessionId: "session-1" };
-    const key = "local\u0000session-1";
-    const other = { ...recovery, edit: { ...recovery.edit, promptId: "queue-2" } };
-    const typed = (text: string) => ({ ...recovery, draft: { text, images: [] } });
+    const key = `tab ${when}`;
     const stored = () => loadDurableQueuedEditRecovery(scope, storage);
+    const update = (text: string) => updateStoredQueuedEditRecovery(key, scope, typed(text), storage);
     const publish = () => assert.equal(saveDurableQueuedEditRecovery(scope, other, storage), true);
-    try {
-      if (when === "before the check") publish();
-      else storage.beforeSet = () => { storage.beforeSet = undefined; publish(); };
-      assert.equal(storeQueuedEditRecovery(key, scope, typed("left"), true, storage), false, when);
-      assert.deepEqual(stored(), other, when);
-      assert.equal(storage.length, 1, "nothing of the withdrawn write stays");
+    const publishDuringNextWrite = () => { storage.beforeSet = () => { storage.beforeSet = undefined; publish(); }; };
+    if (when === "before the first write") publish();
+    if (when === "during the first write") publishDuringNextWrite();
+    assert.equal(update("left"), when.includes("after") || when.includes("later"), when);
+    if (when === "after the first write") publish();
+    if (when === "during a later write") publishDuringNextWrite();
+    assert.equal(update("left and more"), false, when);
+    assert.deepEqual(stored(), other, when);
+    assert.equal(storage.length, 1, "nothing of the withdrawn write stays");
+    assert.equal(clearQueuedEditRecovery(key, scope, storage), false);
+    assert.deepEqual(stored(), other, "ending this one leaves the other");
 
-      assert.equal(storeQueuedEditRecovery(key, scope, typed("left and more"), false, storage), false);
-      assert.deepEqual(stored(), other, "typing on leaves it alone");
-      assert.equal(loadRuntimeQueuedEditRecovery(key, accountA)?.draft.text, "left and more");
-      clearQueuedEditRecovery(key, scope, storage);
-      assert.deepEqual(stored(), other, "so does dismissing");
-      assert.equal(loadRuntimeQueuedEditRecovery(key, accountA), undefined);
+    // A page that restores it takes it over; one that shows something else does not.
+    ownStoredQueuedEditRecovery(key, scope, typed("something else"), storage);
+    assert.equal(update("something else"), false);
+    ownStoredQueuedEditRecovery(key, scope, other, storage);
+    assert.equal(update("restored and more"), true);
+    assert.equal(stored()?.draft.text, "restored and more");
 
-      // Once the other one ends, this one can be stored and is then cleared with its own record.
-      storeQueuedEditRecovery(key, scope, typed("again"), true, storage);
-      clearDurableQueuedEditRecovery(scope, storage);
-      assert.equal(storeQueuedEditRecovery(key, scope, typed("again and more"), false, storage), true);
-      assert.equal(stored()?.draft.text, "again and more");
-      clearQueuedEditRecovery(key, scope, storage);
-      assert.equal(stored(), undefined);
-
-      // Saving it takes the stored place, so its end clears that too.
-      publish();
-      storeQueuedEditRecovery(key, scope, typed("saving"), true, storage);
-      assert.equal(replaceStoredQueuedEditRecovery(key, scope, typed("saving"), storage), true);
-      clearQueuedEditRecovery(key, scope, storage);
-      assert.equal(stored(), undefined);
-    } finally {
-      clearRuntimeQueuedEditRecovery(key);
-    }
+    // Saving takes the stored place, and its end clears that.
+    publish();
+    assert.equal(replaceStoredQueuedEditRecovery(key, scope, typed("saving"), storage), true);
+    assert.equal(stored()?.draft.text, "saving");
+    assert.equal(clearQueuedEditRecovery(key, scope, storage), true);
+    assert.equal(stored(), undefined);
   }
 });
 

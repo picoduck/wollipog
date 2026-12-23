@@ -112,7 +112,9 @@ or interrupted request therefore retains the exact text, attachments, queue iden
 revision, idempotency identity, and displaced ordinary draft across page reloads and installed-app
 restarts. An edit with changes that was not submitted is stored the same way when its Session leaves
 the screen, and returns as a **Recovered Queued Message**. Nothing is submitted until you save or
-send it. Recovery is partitioned by organization user, control-plane instance, and Session. It is
+send it. One recovery is stored per Session. Leaving, changing or dismissing an edit in one tab never
+replaces or removes a recovery that another tab stored; saving a queued edit does replace it.
+Recovery is partitioned by organization user, control-plane instance, and Session. It is
 removed after definitive success, explicit dismissal or reuse, an authenticated account change,
 or instance removal. A temporary pairing interruption preserves it.
 
