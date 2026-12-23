@@ -5079,11 +5079,14 @@ function connect(): void {
   socket.on("open", () => {
     if (ws !== socket) return;
     log("connected — registering");
+    // One session-store scan per register frame, read here so every reconnect sees current metadata
+    // (#5371). The account cooldowns and the session snapshots below share it.
+    const storedSessions = store.listSessions();
     const register: RegisterMessage = {
       type: "register",
       token: config.token,
       runner: {
-        ...metadata, agents: agentsForControlPlane(), providerAccounts: providerAccountsForControlPlane(),
+        ...metadata, agents: agentsForControlPlane(), providerAccounts: providerAccountsForControlPlane(storedSessions),
         ...(metadata.runtime ? { runtime: withSessionReviewRuntime(metadata.runtime) } : {}),
       },
       // Lets the dashboard flag this runner as outdated when its own PROTOCOL_VERSION is newer.
@@ -5096,7 +5099,7 @@ function connect(): void {
       // sessions it didn't create (and ones from before a runner restart).
       // The peer profile is unknown until `registered`. Advertise complete metadata but no history
       // generation here; the ordered negotiated runtime updates below become authoritative.
-      sessionSnapshots: registrationSessionSnapshots(sessions),
+      sessionSnapshots: registrationSessionSnapshots(sessions, storedSessions),
     };
     socket.send(JSON.stringify(register));
   });

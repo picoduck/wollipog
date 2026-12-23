@@ -2,11 +2,15 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { performance } from "node:perf_hooks";
+import { providerAccountCooldownUntil } from "../src/provider-accounts.js";
 import { SessionStore } from "../src/session-store.js";
 
 // A whole-store metadata scan (`listSessions`) runs on registration, maintenance, discovery, PR
 // reconciliation and many launch paths (#5371). When the metadata cache cannot hold the store, every
 // scan re-reads and re-parses every meta.json on the main thread. A warm scan must stay stat-only.
+//
+// It also times the store work behind one register frame (account cooldowns plus session snapshots),
+// with one shared scan as `connect()` does it and with a scan each, as it did before.
 //
 // Usage: node --import tsx apps/runner/scripts/session-list-scan-benchmark.ts [--store <copy of a sessions dir>]
 // Without --store it builds a synthetic store whose metadata carries the slash-command and
@@ -59,10 +63,25 @@ try {
   warm.sort((a, b) => a - b);
   const warmP50 = warm[Math.floor(warm.length / 2)]!;
   const warmMax = warm[warm.length - 1]!;
+  const now = Date.now();
+  const registerFrameP50 = (shared: boolean): number => {
+    const times: number[] = [];
+    for (let i = 0; i < WARM_SCANS; i++) {
+      const start = performance.now();
+      const stored = store.listSessions();
+      for (const accountId of ["codex-1", "codex-2", "claude-1", "claude-2"]) providerAccountCooldownUntil(stored, accountId, now);
+      store.registrationSnapshots(shared ? stored : undefined);
+      times.push(performance.now() - start);
+    }
+    return times.sort((a, b) => a - b)[Math.floor(times.length / 2)]!;
+  };
+  const registerSeparateP50 = registerFrameP50(false);
+  const registerSharedP50 = registerFrameP50(true);
   const heapMb = process.memoryUsage().heapUsed / 1_048_576;
   console.log(JSON.stringify({
     store: givenStore ? "given" : "synthetic", sessions: sessions.length,
     coldScanMs: Math.round(coldMs), warmScanP50Ms: Math.round(warmP50), warmScanMaxMs: Math.round(warmMax),
+    registerSeparateScansP50Ms: Math.round(registerSeparateP50), registerSharedScanP50Ms: Math.round(registerSharedP50),
     heapUsedMb: Math.round(heapMb), metaCacheMb: Math.round(store.cacheStats().metaBytes / 1_048_576),
   }));
   if (warmP50 > MAX_WARM_SCAN_MS) {

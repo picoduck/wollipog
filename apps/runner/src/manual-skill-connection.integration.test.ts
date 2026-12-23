@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { runInNewContext } from "node:vm";
 import { transformSync } from "esbuild";
@@ -13,6 +15,10 @@ import { ControlPlaneDb } from "../../control-plane/src/db.js";
 import { Hub, type Socket } from "../../control-plane/src/hub.js";
 import { providerProfileGrantsForRunner } from "../../control-plane/src/provider-profile-route.js";
 import { antigravitySetupForControlPlane } from "./antigravity-setup.js";
+import { registrationSessionSnapshots } from "./control-plane-transport.js";
+import { providerAccountCooldownUntil, providerAccountInventories } from "./provider-accounts.js";
+import { SessionManager } from "./session-manager.js";
+import { SessionStore, type SessionMeta } from "./session-store.js";
 import { SkillStateReporter } from "./skill-state-reporter.js";
 import type { ReconcileSkillsResult } from "./skills.js";
 
@@ -85,6 +91,7 @@ function fixture(t: TestContext) {
     config: { runnerId: "fixture", controlPlaneUrl: "inert", token: "", providerAccounts: [] }, metadata: { agents: [] },
     WebSocket: InertSocket, validateControlPlaneUrl: (url: string) => url, allowInsecureTransport: false,
     agentsForControlPlane: () => [], providerAccountsForControlPlane: () => [], registrationSessionSnapshots: () => [],
+    store: { listSessions: () => [] },
     providerProfileGrants: { reportedProfileIds: () => [] },
     PROTOCOL_VERSION, parseMessage, runnerSupportsProtocol, reviewRetirementPeerRefusal, antigravitySetupForControlPlane,
     randomUUID, setTimeout, clearTimeout,
@@ -148,6 +155,61 @@ function fixture(t: TestContext) {
     advance(ms: number) { elapsed += ms; t.mock.timers.tick(ms); },
   };
 }
+
+test("each register frame reads the session store once and reflects changes made since the last one (#5371)", async t => {
+  const f = fixture(t);
+  const root = mkdtempSync(join(tmpdir(), "wollipog-register-frame-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const sessionsRoot = join(root, "sessions");
+  const store = new SessionStore(sessionsRoot);
+  const meta = (sessionId: string, createdAt: number, extra: Partial<SessionMeta> = {}): SessionMeta => ({
+    sessionId, agentId: "codex", workspaceId: "w", repoPath: "/fixture", worktreePath: null, driver: "codex-app-server",
+    command: "codex", args: [], env: {}, context: { kind: "native" }, agentSessionId: null, status: "stopped",
+    title: sessionId, config: {}, tokensIn: 0, tokensOut: 0, costUsd: 0, preview: null, pendingApproval: null,
+    seq: 0, createdAt, updatedAt: createdAt, ...extra,
+  });
+  const until = Date.now() + 60_000;
+  store.create(meta("s_b", 2));
+  store.create(meta("s_a", 1, { automaticProviderAccountCooldowns: { work: until } }));
+  store.create(meta("s_deleted", 3));
+  store.markDeleted("s_deleted");
+  const manager = new SessionManager(() => {}, () => {}, store, "fixture", undefined, undefined, root);
+  t.after(() => manager.shutdownAll());
+  const inventories = providerAccountInventories(
+    () => [{ id: "work", label: "Work", provider: "codex", authStatus: "authenticated" }],
+    (ids, now, preloaded) => new Map(ids.flatMap((id) => {
+      const cooldown = providerAccountCooldownUntil(preloaded ?? store.listSessions(), id, now);
+      return cooldown === undefined ? [] : [[id, cooldown] as const];
+    })));
+  Object.assign(f.scope, { store, registrationSessionSnapshots, providerAccountsForControlPlane: inventories.forSelection });
+  f.scope.sessions.registrationSessionSnapshots = manager.registrationSessionSnapshots.bind(manager);
+  const scans = t.mock.method(store, "listSessions");
+  const reads = t.mock.method(store, "readMeta");
+  const registerFrame = () => {
+    scans.mock.resetCalls();
+    reads.mock.resetCalls();
+    f.start(false);
+    const frame = f.registers.at(-1)! as unknown as {
+      runner: { providerAccounts: Array<{ selectionCooldownUntil?: number }> };
+      sessionSnapshots: Array<{ id: string; title: string }>;
+    };
+    return {
+      scans: scans.mock.callCount(), reads: reads.mock.callCount(),
+      cooldown: frame.runner.providerAccounts[0]!.selectionCooldownUntil,
+      sessions: frame.sessionSnapshots.map((row) => [row.id, row.title]),
+    };
+  };
+  assert.deepEqual(registerFrame(), { scans: 1, reads: 3, cooldown: until, sessions: [["s_a", "s_a"], ["s_b", "s_b"]] },
+    "one read per stored session; the deleted session is withheld and the rest keep creation order");
+
+  // Written by another process between connections, so the next frame must not reuse the last scan.
+  const other = new SessionStore(sessionsRoot);
+  other.patchMeta("s_b", { title: "Renamed Elsewhere", automaticProviderAccountCooldowns: { work: until + 5_000 } });
+  other.create(meta("s_c", 4));
+  store.markDeleted("s_a");
+  assert.deepEqual(registerFrame(), { scans: 1, reads: 4, cooldown: until + 5_000,
+    sessions: [["s_b", "Renamed Elsewhere"], ["s_c", "s_c"]] }, "a reconnect reads the store again");
+});
 
 test("a Google Antigravity setup that changes before the registered reply is published even when session recovery throws", async t => {
   const f = fixture(t);
