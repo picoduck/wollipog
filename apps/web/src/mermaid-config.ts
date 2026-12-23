@@ -32,6 +32,9 @@ export const DATE_STEPS_EXCEEDED = "This chart's dates are too costly to render.
  */
 export const MERMAID_SECURE_KEYS = [
   "secure",
+  "limits",
+  "output",
+  "imageLabels",
   "securityLevel",
   "startOnLoad",
   "maxTextSize",
@@ -134,8 +137,16 @@ export function mermaidConfig(palette: MermaidPalette): Record<string, unknown> 
     // Text labels are SVG text rather than HTML in a foreignObject: smaller, sharper when zoomed,
     // and drawable onto a canvas for PNG export in every engine.
     htmlLabels: false,
-    maxTextSize: MERMAID_SOURCE_MAX_CHARS,
-    maxEdges: MERMAID_MAX_EDGES,
+    limits: {
+      maxSourceLength: MERMAID_SOURCE_MAX_CHARS,
+      maxEdges: MERMAID_MAX_EDGES,
+      maxOutputLength: MERMAID_SVG_MAX_CHARS,
+      maxLayoutWork: MERMAID_MAX_DATE_STEPS,
+    },
+    imageLabels: false,
+    // Resolve v13's root CSS-variable aliases before sanitization, for identical standalone
+    // SVG/PNG colors and compatibility with webviews without CSS Color 5 support.
+    output: { cssVariables: false },
     deterministicIds: true,
     deterministicIDSeed: "wollipog",
     logLevel: 5,
@@ -266,7 +277,15 @@ export const MERMAID_FRAME_MARKER = "wollipogMermaidFrame";
  * never floods the notice.
  */
 export function mermaidFailureReason(error: unknown): string {
-  const raw = error instanceof Error ? error.message : typeof error === "string" ? error : "";
+  const structured = error && typeof error === "object" ? error as Record<string, unknown> : {};
+  if (structured.code === "UNSUPPORTED_DIAGRAM") return "Mermaid doesn't recognize this diagram type.";
+  if (structured.code === "LIMIT" && structured.limit === "maxLayoutWork") return DATE_STEPS_EXCEEDED;
+  if (structured.code === "SYNTAX" && Number.isSafeInteger(structured.line) && Number(structured.line) > 0) {
+    const column = Number.isSafeInteger(structured.column) && Number(structured.column) > 0 ? `, column ${structured.column}` : "";
+    return `Parse error on line ${structured.line}${column}.`;
+  }
+  const raw = typeof structured.shortMessage === "string" ? structured.shortMessage
+    : error instanceof Error ? error.message : typeof error === "string" ? error : "";
   const firstLine = raw.split("\n").map((line) => line.trim()).find(Boolean) ?? "";
   // Mermaid's detector error repeats the whole source after its colon.
   if (/^No diagram type detected/i.test(firstLine)) return "Mermaid doesn't recognize this diagram type.";

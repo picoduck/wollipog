@@ -145,7 +145,11 @@ test("Mermaid's configuration is strict and locks every security and theme key a
   const config = mermaidConfig(palette) as Record<string, unknown>;
   assert.equal(config.securityLevel, "strict");
   assert.equal(config.htmlLabels, false);
-  assert.equal(config.maxTextSize, MERMAID_SOURCE_MAX_CHARS);
+  assert.deepEqual(config.limits, {
+    maxSourceLength: MERMAID_SOURCE_MAX_CHARS, maxEdges: 200,
+    maxOutputLength: 2_000_000, maxLayoutWork: 50_000,
+  });
+  assert.deepEqual(config.output, { cssVariables: false });
   assert.deepEqual(config.secure, [...MERMAID_SECURE_KEYS]);
   for (const key of ["secure", "securityLevel", "htmlLabels", "maxTextSize", "maxEdges", "theme", "themeVariables", "themeCSS", "fontFamily"]) {
     assert.ok(MERMAID_SECURE_KEYS.includes(key as (typeof MERMAID_SECURE_KEYS)[number]), `${key} is locked`);
@@ -171,6 +175,10 @@ test("a failure reason is one short sentence, never Mermaid's whole parse dump",
     "Mermaid doesn't recognize this diagram type.");
   assert.equal(mermaidFailureReason(new Error("The source image cannot be decoded.")), "Diagrams can't load images from other sites.");
   assert.equal(mermaidFailureReason(new Error("Loading error.")), "Diagrams can't load images from other sites.");
+  assert.equal(mermaidFailureReason({ code: "SYNTAX", line: 3, column: 9, message: "source dump" }), "Parse error on line 3, column 9.");
+  assert.equal(mermaidFailureReason({ code: "LIMIT", limit: "maxLayoutWork" }), "This chart's dates are too costly to render.");
+  assert.equal(mermaidFailureReason({ code: "UNSUPPORTED_DIAGRAM" }), "Mermaid doesn't recognize this diagram type.");
+  assert.equal(mermaidFailureReason({ shortMessage: "x".repeat(400) }).length, 140);
   const parse = mermaidFailureReason(new Error("Parse error on line 2:\n...A-->\n---^\nExpecting 'NODE', got 'EOF'"));
   assert.equal(parse, "Parse error on line 2.");
   assert.ok(mermaidFailureReason(new Error("x".repeat(400))).length <= 141);
