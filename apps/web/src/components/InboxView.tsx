@@ -152,6 +152,7 @@ const SessionDetail = lazy(() => {
   return loadSessionDetailModule().then((module) => ({ default: module.SessionDetail }));
 });
 // Opened only on demand, so it stays out of the Inbox entry budget (#5222).
+const SnoozeDialog = lazy(() => import("./SnoozeDialog.js").then(module => ({ default: module.SnoozeDialog })));
 const CreateProjectDialog = lazy(() => import("./CreateProjectDialog.js").then(module => ({ default: module.CreateProjectDialog })));
 const CampaignClosureReports = lazy(() => import("./CampaignClosureReports.js").then(module => ({ default: module.CampaignClosureReports })));
 const HistoricalEvidenceAccess = lazy(() => import("./HistoricalEvidenceAccess.js").then(module => ({ default: module.HistoricalEvidenceAccess })));
@@ -472,14 +473,14 @@ export function InboxView({
   const [reminderMode, setReminderMode] = useState<ReminderInboxMode>("ordinary");
   const [snoozeSessionId, setSnoozeSessionId] = useState<string | null>(null);
   const [snoozeReturnFocusRef, setSnoozeReturnFocusRef] = useState<{ current: HTMLElement | null } | undefined>(undefined);
-  const [SnoozeDialog, setSnoozeDialog] = useState<typeof import("./SnoozeDialog.js")["SnoozeDialog"] | null>(null);
+  const [snoozeDialogLoaded, setSnoozeDialogLoaded] = useState(false);
   useEffect(() => {
-    if (!snoozeSessionId || SnoozeDialog) return;
+    if (!snoozeSessionId || snoozeDialogLoaded) return;
     let active = true;
     // Mount the complete dialog together: a placeholder modal would move focus and expose an
     // incomplete phone sheet before its choices and footer arrive.
-    void import("./SnoozeDialog.js").then((module) => {
-      if (active) setSnoozeDialog(() => module.SnoozeDialog);
+    void import("./SnoozeDialog.js").then(() => {
+      if (active) setSnoozeDialogLoaded(true);
     }, () => {
       if (!active) return;
       snoozeReturnFocusRef?.current?.focus();
@@ -488,7 +489,7 @@ export function InboxView({
       showToast("The reminder dialog could not load. Reload the page to try again.", { tone: "error" });
     });
     return () => { active = false; };
-  }, [snoozeSessionId, SnoozeDialog, snoozeReturnFocusRef, showToast]);
+  }, [snoozeSessionId, snoozeDialogLoaded, snoozeReturnFocusRef, showToast]);
   const snoozeSessionTitle = useStoreSelector((state) =>
     snoozeSessionId ? sessionDisplayTitle(state.sessions.get(snoozeSessionId)?.title ?? "") : "");
   const snoozeReminder = useStoreSelector((state) =>
@@ -2561,21 +2562,23 @@ export function InboxView({
           {...(renameSession.returnFocusRef ? { returnFocusRef: renameSession.returnFocusRef } : {})}
         />
       )}
-      {snoozeSessionId && sessionRemindersSupported && SnoozeDialog && (
-        <SnoozeDialog
-          key={snoozeSessionId}
-          sessionTitle={snoozeSessionTitle}
-          reminder={snoozeReminder}
-          supportsSomeday={indefiniteSessionRemindersSupported}
-          {...(snoozeReturnFocusRef ? { returnFocusRef: snoozeReturnFocusRef } : {})}
-          onClose={() => {
-            setSnoozeSessionId(null);
-            setSnoozeReturnFocusRef(undefined);
-          }}
-          onSave={(request, previous) => saveReminder(snoozeSessionId, request, previous)}
-          onRemove={(previous) => removeReminder(snoozeSessionId, previous)}
-          onReconcile={async () => (await api.sessionReminder(snoozeSessionId)).reminder}
-        />
+      {snoozeSessionId && sessionRemindersSupported && snoozeDialogLoaded && (
+        <Suspense fallback={null}>
+          <SnoozeDialog
+            key={snoozeSessionId}
+            sessionTitle={snoozeSessionTitle}
+            reminder={snoozeReminder}
+            supportsSomeday={indefiniteSessionRemindersSupported}
+            {...(snoozeReturnFocusRef ? { returnFocusRef: snoozeReturnFocusRef } : {})}
+            onClose={() => {
+              setSnoozeSessionId(null);
+              setSnoozeReturnFocusRef(undefined);
+            }}
+            onSave={(request, previous) => saveReminder(snoozeSessionId, request, previous)}
+            onRemove={(previous) => removeReminder(snoozeSessionId, previous)}
+            onReconcile={async () => (await api.sessionReminder(snoozeSessionId)).reminder}
+          />
+        </Suspense>
       )}
     </div>
     </>
