@@ -7530,11 +7530,18 @@ for (const end of ["left unchanged", "canceled"]) test(`a queued edit ${end} is 
   });
 });
 
-for (const when of ["before", "after"]) for (const next of ["typed into", "dismissed"]) test(`an unsaved queued edit that is ${next} on return leaves a recovery another tab stored ${when} it was left (#5423)`, async () => {
+for (const same of [false, true]) for (const when of ["before", "after"]) for (const next of ["typed into", "dismissed"]) test(`an unsaved queued edit that is ${next} on return leaves ${same ? "the same edit" : "a recovery"} another tab stored ${when} it was left (#5423)`, async () => {
   await withMicrophone(async (voice) => {
     const edit = await unsavedEditFixture(voice);
     const { fixture } = edit;
-    const other: QueuedPromptEditRecovery = {
+    const other: QueuedPromptEditRecovery = same ? {
+      edit: {
+        promptId: "queue-1", text: "Queued exact content", images: [], editRevision: "qer_exact",
+        displacedDraft: { text: "The other tab's draft", images: [] },
+      },
+      draft: { text: "Changed here", images: [] },
+      error: "This queued message edit was not saved.",
+    } : {
       edit: {
         promptId: "queue-2", submissionId: "save-1", text: "Another message", images: [], editRevision: "qer_other",
         displacedDraft: { text: "The other tab's draft", images: [] },
@@ -7567,7 +7574,7 @@ for (const when of ["before", "after"]) for (const next of ["typed into", "dismi
         // The other one is offered on the next visit, where it can be used or dismissed.
         await edit.leave();
         await edit.comeBack();
-        assert.equal(edit.composer(), "Changed in another tab");
+        assert.equal(edit.composer(), other.draft.text);
         assert.equal(edit.strip(), "Recovered Queued Message");
         await edit.press("Dismiss Recovery");
         assert.equal(stored(), undefined);

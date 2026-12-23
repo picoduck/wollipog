@@ -21,6 +21,7 @@ import {
   replaceStoredQueuedEditRecovery,
   saveDurableQueuedEditRecovery,
   storeRuntimeQueuedEditRecovery,
+  storedQueuedEditRecovery,
   updateStoredQueuedEditRecovery,
   type QueuedEditRecoveryScope,
   type QueuedPromptEditRecovery,
@@ -318,10 +319,8 @@ test("a page updates and clears only the stored recovery it wrote or restored, u
     assert.equal(clearQueuedEditRecovery(key, scope, storage), false);
     assert.deepEqual(stored(), other, "ending this one leaves the other");
 
-    // A page that restores it takes it over; one that shows something else does not.
-    ownStoredQueuedEditRecovery(key, scope, typed("something else"), storage);
-    assert.equal(update("something else"), false);
-    ownStoredQueuedEditRecovery(key, scope, other, storage);
+    // A page that restores it takes it over.
+    ownStoredQueuedEditRecovery(key, storedQueuedEditRecovery(scope, storage)!);
     assert.equal(update("restored and more"), true);
     assert.equal(stored()?.draft.text, "restored and more");
 
@@ -331,6 +330,32 @@ test("a page updates and clears only the stored recovery it wrote or restored, u
     assert.equal(stored()?.draft.text, "saving");
     assert.equal(clearQueuedEditRecovery(key, scope, storage), true);
     assert.equal(stored(), undefined);
+  }
+});
+
+test("ending a recovery keeps one that another tab stores at that moment, and nothing older returns (#5423)", () => {
+  const scope = { instanceScope: "local", accountKey: accountA, sessionId: "session-1" };
+  const other = { ...recovery, edit: { ...recovery.edit, promptId: "queue-2" } };
+  for (const now of [1_000, 2_000]) {
+    const storage = new MemoryStorage();
+    storage.setItem(instanceStorageKey("wollipog.queued-edit-recoveries.v1", scope.instanceScope), JSON.stringify({
+      version: 1,
+      entries: [{ accountKey: accountA, sessionId: scope.sessionId, recovery, updatedAt: 500, expiresAt: 90_000 }],
+    }));
+    ownStoredQueuedEditRecovery("tab", storedQueuedEditRecovery(scope, storage, 900)!);
+    assert.equal(updateStoredQueuedEditRecovery("tab", scope, recovery, storage, 1_000), true);
+    let published = false;
+    storage.beforeSet = () => {
+      storage.beforeSet = undefined;
+      published = saveDurableQueuedEditRecovery(scope, other, storage, now);
+    };
+    assert.equal(clearQueuedEditRecovery("tab", scope, storage, now), true);
+    assert.equal(published, true);
+    assert.deepEqual(loadDurableQueuedEditRecovery(scope, storage, now + 1), other);
+    // The other tab ending its own does not bring back the older one either.
+    ownStoredQueuedEditRecovery("other", storedQueuedEditRecovery(scope, storage, now + 1)!);
+    assert.equal(clearQueuedEditRecovery("other", scope, storage, now + 1), true);
+    assert.equal(loadDurableQueuedEditRecovery(scope, storage, now + 2), undefined);
   }
 });
 
