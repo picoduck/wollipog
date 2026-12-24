@@ -152,6 +152,11 @@ interface AgentControlMemoryState {
  * alive but is not a credential the control plane accepts. */
 const agentControlMemory = new Map<string, AgentControlMemoryState>();
 
+/** The launch that last provisioned each session's Agent Control state, by identity. A native TUI
+ * and a structured launch share that state, so a launch abandoned by deletion removes it only while
+ * no later launch has provisioned it again (#1735). */
+const agentControlOwners = new Map<string, object>();
+
 type Recovery = "refused" | "reconnect";
 type RegisterCredential = (sessionId: string, tokenHash: string, recovery?: Recovery) => void;
 
@@ -561,6 +566,8 @@ export function provisionAgentControl(
     /** Where Claude Code's proxy server entry is written: the runner's hook state directory, which
      * every sandboxed launch hides from other sessions. Defaults to the agent-control directory. */
     assistantConfigDir?: string;
+    /** Identifies this launch to `releaseDeletedSessionAgentControl`. */
+    owner?: object;
   },
   log: (message: string) => void,
   host: AgentControlHost,
@@ -753,6 +760,7 @@ export function provisionAgentControl(
   if (providerRelay && !config.providerRelayEndpoint) {
     throw new Error("provider-mode Agent Control requires a runner relay endpoint");
   }
+  agentControlOwners.set(spec.sessionId, config.owner ?? {});
   if (!providerRelay) agentControlMemory.delete(spec.sessionId);
   const memory = providerRelay ? ensureAgentControlMemory(spec.sessionId, cpUrl) : null;
   const fileBackedRelay = providerRelay && spec.driver === "acp" && config.onAntigravityMcp !== undefined;
@@ -1273,6 +1281,7 @@ async function provisionSessionCodexMcp(
 
 export function removeAgentControlFiles(sessionId: string, configDir: string): void {
   wslLaunches.delete(sessionId);
+  agentControlOwners.delete(sessionId);
   agentControlMemory.delete(sessionId);
   unacknowledgedRegistrations.delete(sessionId);
   registrationAnswers.delete(sessionId);
@@ -1286,6 +1295,36 @@ export function removeAgentControlFiles(sessionId: string, configDir: string): v
     assistantMcpConfigPath(configDir, sessionId),
   ]) {
     try { rmSync(file, { force: true }); } catch { /* Best effort after session deletion. */ }
+  }
+}
+
+/**
+ * Remove what an abandoned launch provisioned for a session deleted while the launch prepared
+ * (#1735). Deletion removes this state itself, but a launch still awaiting its preparation can write
+ * it again afterwards. A session that still exists keeps its state, which its structured provider
+ * may be using, and so does a session a later launch has provisioned since. Never throws: the
+ * caller is already reporting why the launch stopped.
+ */
+export async function releaseDeletedSessionAgentControl(
+  launch: { sessionId: string; owner: object },
+  dependencies: {
+    configDir: string;
+    isDeleted(sessionId: string): boolean;
+    /** Close the session's provider-mode relays, which are opened before the credential exists. */
+    closeRelays(sessionId: string): Promise<unknown>;
+    log(message: string): void;
+  },
+): Promise<void> {
+  const { sessionId, owner } = launch;
+  try {
+    if (!dependencies.isDeleted(sessionId)) return;
+    const current = agentControlOwners.get(sessionId);
+    if (current && current !== owner) return;
+    removeAgentControlFiles(sessionId, dependencies.configDir);
+    await dependencies.closeRelays(sessionId);
+  } catch (error) {
+    dependencies.log(`agent control ${sessionId}: cleanup after deletion failed: ${
+      error instanceof Error ? error.message : String(error)}`);
   }
 }
 

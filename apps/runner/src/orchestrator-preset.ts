@@ -798,9 +798,12 @@ export function parseCodexMcpInventory(output: string): CodexMcpInventoryEntry[]
 /** Read the effective Codex MCP inventory for a native host launch at its working directory, with
  * the same bounds as the Orchestrator isolation probe (10 seconds, 1 MiB). */
 export async function readCodexMcpInventory(
-  opts: CodexProbeObserver & { command: string; args: string[]; env?: Record<string, string>; context?: AgentDefinition["context"] },
+  opts: CodexProbeObserver & { command: string; args: string[]; env?: Record<string, string>; context?: AgentDefinition["context"];
+    /** Ends the read early; its process tree is reaped exactly as after a timeout. */
+    signal?: AbortSignal },
   cwd: string,
 ): Promise<string> {
+  opts.signal?.throwIfAborted();
   const { probe, env, nativeCwd } = codexOrchestratorMcpProbe(opts, cwd);
   if (process.platform !== "win32" && opts.context?.kind !== "wsl") {
     const boundary = startCodexProbe({ command: probe.file, args: probe.args, cwd, env, onProcess: opts.onProcess });
@@ -815,9 +818,12 @@ export async function readCodexMcpInventory(
           if (settled) return;
           settled = true;
           clearTimeout(timer);
+          opts.signal?.removeEventListener("abort", aborted);
           error ? reject(error) : resolve(stdout);
         };
+        const aborted = () => finish(new Error("Codex MCP probe was cancelled"));
         const timer = setTimeout(() => finish(new Error("Codex MCP probe timed out")), 10_000);
+        opts.signal?.addEventListener("abort", aborted, { once: true });
         child.stdout?.setEncoding("utf8");
         child.stdout?.on("data", (chunk: string) => {
           if (settled) return;
@@ -840,7 +846,7 @@ export async function readCodexMcpInventory(
   opts.onProcess?.(Promise.resolve(false));
   const { stdout } = await execFileAsync(probe.file, probe.args, {
     ...(nativeCwd ? { cwd: nativeCwd } : {}), env, timeout: 10_000, maxBuffer: 1024 * 1024,
-    windowsHide: true,
+    windowsHide: true, signal: opts.signal,
     ...(probe.windowsVerbatimArguments ? { windowsVerbatimArguments: true, argv0: probe.argv0 } : {}),
   });
   return stdout;
@@ -1112,6 +1118,8 @@ interface CodexOrchestratorProbeOptions extends CodexProbeObserver {
   args: string[];
   env?: Record<string, string>;
   context?: AgentDefinition["context"];
+  /** Cancels a native inventory read. The WSL launcher's probe keeps only its own time limit. */
+  signal?: AbortSignal;
   isolation?: WslBwrapSpawnIsolation | SpawnAgentOptions["isolation"];
 }
 

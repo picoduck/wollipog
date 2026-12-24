@@ -99,6 +99,8 @@ export async function handleShellOpenCommand(
     // The launch's provider-HOME reference (#3238) until a TUI process owns it: any refusal between
     // a successful preparation and a successful spawn settles it as "no TUI process started".
     let unopenedProviderHome: AgentTuiProviderHome | undefined;
+    // Likewise the agent-control state its preparation provisioned (#1735).
+    let releaseAgentControl: (() => Promise<void>) | undefined;
     try {
       // Only launch-relevant fields participate: transcript ticks must not continually
       // invalidate a slow MCP probe, but a replacement launch or workspace change must.
@@ -126,6 +128,7 @@ export async function handleShellOpenCommand(
         ? (await dependencies.resolveAgentTuiLaunch(target.meta, assertCurrent)) ?? undefined
         : undefined;
       unopenedProviderHome = launch?.providerHome;
+      releaseAgentControl = launch?.releaseAgentControl;
       if (message.kind === "agent_tui" && !launch) {
         throw new Error("this session's agent does not expose a standalone TUI");
       }
@@ -137,6 +140,8 @@ export async function handleShellOpenCommand(
       }
       if (message.kind === "agent_tui") {
         const current = await dependencies.resolveTarget(message.sessionId);
+        // Nothing awaits between this check and the spawn, so no deletion can land after it.
+        if (!dependencies.sessionCanOpen(message.sessionId)) throw new Error("session is being deleted");
         if (!current || current === "pending" || "invalid" in current ||
             launchIdentity(current) !== identity ||
             dependencies.launchEpoch(message.sessionId) !== epoch) {
@@ -149,11 +154,13 @@ export async function handleShellOpenCommand(
       );
       const { pty } = dependencies.open(message, target, launch, cleanupBoundary);
       unopenedProviderHome = undefined;
+      releaseAgentControl = undefined;
       dependencies.send({ type: "shell_open_result", requestId: message.requestId, ok: true, pty });
     } catch (error) {
       const unopened = unopenedProviderHome;
       unopenedProviderHome = undefined;
       // Settled before the failure is reported, so a caller that saw the refusal sees the release.
+      await releaseAgentControl?.();
       await unopened?.settle(null).catch(() => {});
       // A busy, foreign-owned or not-granted account offers the same recovery as the session (#3338).
       fail(dependencies.errorText(error), message.kind === "agent_tui"
