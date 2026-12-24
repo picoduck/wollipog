@@ -1,6 +1,6 @@
 import { spawn, spawnSync, type ChildProcess, type ChildProcessWithoutNullStreams, type SpawnOptionsWithoutStdio } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { accessSync, closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, rmdirSync, statfsSync, writeFileSync } from "node:fs";
+import { accessSync, closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, rmdirSync, statfsSync, writeFileSync } from "node:fs";
 import { posix } from "node:path";
 import type { Readable } from "node:stream";
 import { getSystemErrorName } from "node:util";
@@ -381,7 +381,7 @@ export function providerContainmentIdentity(dataDirectory?: string): Readonly<Li
   }
 }
 
-/** The main thread's selected containment, as data for the discovery probe worker. */
+/** Where a worker thread launches, as data. */
 export interface ProviderContainmentHandle {
   mount: CgroupLocation;
   bootId: string;
@@ -390,17 +390,64 @@ export interface ProviderContainmentHandle {
   helper: LinuxCgroupHelperPin;
 }
 
-/** Select containment on the main thread if needed. Null means this host has none. */
-export function providerContainmentHandle(): ProviderContainmentHandle | null {
-  if (!providerContainmentIdentity() || !instance) return null;
-  linuxCgroupHelper(helperDataDirectory);
-  return { mount: instance.mount, bootId: instance.bootId, identity: instance.identity,
-    ...(instance.unit ? { unit: instance.unit } : {}), helper: linuxCgroupHelperPin()! };
+export interface WorkerProviderContainment {
+  readonly handle: ProviderContainmentHandle;
+  /** Remove the group if nothing runs in it. */
+  releaseIfEmpty(): boolean;
+  /** End everything in the group, for a worker that can no longer end it itself. */
+  terminate(): Promise<boolean>;
 }
 
-/** Launch from a worker thread inside the main thread's provider parent. A worker never selects its
- * own: leases record the main thread's identity, so a second parent would hide live descendants
- * from every later proof. The main thread keeps sole ownership of removing the parent. */
+/** Give one worker thread its own group below the provider parent, so that whatever it launched can
+ * still be found and ended when the worker itself is gone. Leases record the provider parent, which
+ * contains the group. Null means this host has no containment. */
+export function createWorkerProviderContainment(): WorkerProviderContainment | null {
+  if (!providerContainmentIdentity() || !instance) return null;
+  const parent = instance;
+  parent.io.populated();
+  linuxCgroupHelper(helperDataDirectory);
+  const directory = posix.join(parent.mount.directory, `worker-${randomUUID()}`);
+  mkdirSync(directory, { mode: 0o700 });
+  let opened: ReturnType<typeof openCgroup>;
+  try { opened = openCgroup(directory, parent.mount, parent.bootId); }
+  catch (error) { try { rmdirSync(directory); } catch { /* preserve evidence */ } throw error; }
+  let released = false;
+  const releaseIfEmpty = (): boolean => {
+    if (released) return true;
+    try { if (opened.io.populated()) return false; } catch { return false; }
+    // Launches normally remove their own leaves. A worker that died left them behind.
+    try {
+      for (const entry of readdirSync(directory, { withFileTypes: true })) {
+        if (!entry.isDirectory()) continue;
+        try { rmdirSync(posix.join(directory, entry.name)); } catch { /* it has children of its own */ }
+      }
+      opened.io.remove();
+    } catch { /* an empty group is harmless */ }
+    opened.io.close();
+    released = true;
+    process.off("exit", releaseIfEmpty);
+    return true;
+  };
+  // Before the parent's own exit hook, which can only remove a parent without children.
+  process.prependOnceListener("exit", releaseIfEmpty);
+  return {
+    handle: { mount: { ...parent.mount, directory }, bootId: parent.bootId, identity: opened.identity,
+      ...(parent.unit ? { unit: parent.unit } : {}), helper: linuxCgroupHelperPin()! },
+    releaseIfEmpty,
+    terminate: async () => {
+      if (releaseIfEmpty()) return true;
+      try { opened.io.kill(); } catch { return false; }
+      for (const deadline = opened.io.now() + 4_000; opened.io.now() < deadline; await opened.io.sleep(20)) {
+        if (releaseIfEmpty()) return true;
+      }
+      return false;
+    },
+  };
+}
+
+/** Launch from a worker thread inside the group the main thread made for it. A worker never selects
+ * containment itself: leases record the main thread's provider parent, so a second parent would hide
+ * live descendants from every later proof. The main thread keeps sole ownership of removing both. */
 export function adoptProviderContainment(handle: ProviderContainmentHandle | null): void {
   if (handle) adoptLinuxCgroupHelper(handle.helper);
   if (instance !== undefined) return;

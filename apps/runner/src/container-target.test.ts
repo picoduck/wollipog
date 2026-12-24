@@ -102,6 +102,26 @@ test("a Docker-named Podman shim cannot advertise a secret-free target", {
   }
 });
 
+test("container checks run off the main event loop, while container removal does not depend on discovery", async () => {
+  const isolated = new Map<string, Set<boolean>>();
+  const registry = new ContainerTargetRegistry("runner-isolated", "host", [template], {
+    resolveRuntime: async () => runtime(),
+    podmanDefaultsSafe: () => true,
+    run: async (_file, args, opts) => {
+      const command = args.find((arg) => ["--version", "version", "ps", "image", "run", "rm"].includes(arg))!;
+      isolated.set(command, (isolated.get(command) ?? new Set()).add(opts.isolated === true));
+      if (command === "--version") return { code: 0, stdout: "Docker version 27.0.0\n", stderr: "" };
+      if (command === "version") return { code: 0, stdout: '{"Server":{"Components":[{"Name":"Engine"}]}}', stderr: "" };
+      return command === "run" ? { code: 1, stdout: "", stderr: "", timedOut: true } : { code: 0, stdout: "", stderr: "" };
+    },
+  });
+  await registry.initialize();
+  for (const command of ["--version", "version", "ps", "image", "run"]) {
+    assert.deepEqual([...isolated.get(command) ?? []], [true], command);
+  }
+  assert.deepEqual([...isolated.get("rm") ?? []], [false]);
+});
+
 test("production runtime resolution checks a Docker-named Podman shim", {
   skip: process.platform === "win32",
 }, async () => {

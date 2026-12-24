@@ -14,6 +14,7 @@ import { join } from "node:path";
 import type { AgentContext, AgentDefinition, AgentDriverKind, AgentModel } from "@wollipog/protocol";
 import { JsonRpcPeer, type RpcError } from "../jsonrpc.js";
 import { killTree, provenProcessTreeExit, type AgentProcess, type SpawnAgentOptions } from "../spawn.js";
+import { ProbeDeadlineError } from "./probe-exec.js";
 import { runIsolatedProbe } from "./probe-worker-client.js";
 import { spawnDiscoveryProbe } from "./probes.js";
 import type { CodexProbeObserver } from "../codex-probe.js";
@@ -345,7 +346,7 @@ export async function discoverModels(driver: AgentDriverKind, context: AgentCont
 
 function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
   return new Promise<T>((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error(`${label} timed out after ${timeoutMs}ms`)), timeoutMs);
+    const timer = setTimeout(() => reject(new ProbeDeadlineError(`${label} timed out after ${timeoutMs}ms`)), timeoutMs);
     promise.then(
       (value) => {
         clearTimeout(timer);

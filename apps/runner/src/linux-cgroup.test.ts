@@ -16,6 +16,7 @@ import { PosixProcessBoundary, terminatePosixProcessBoundaries } from "./posix-p
 import { provenProcessTreeExit, ProviderProcessLedger, spawnAgent, waitForPendingKills } from "./spawn.js";
 import { ReviewWriterRegistry } from "./review-writers.js";
 import { linuxLeaseProcessProbe } from "./provider-home-lease-evidence.js";
+import { createProbeWorker, DiscoveryProbeError, DiscoveryProbeHost } from "./discovery/probe-worker-client.js";
 import { run } from "./discovery/resolve.js";
 
 const identity = Object.freeze({ kind: "linux-cgroup-v2" as const, bootId: "boot", mountRoot: "/", cgroupPath: "test/leaf", inode: "42" });
@@ -390,10 +391,38 @@ test("the discovery probe worker launches inside this runner's provider parent a
     writeFileSync(process.env.HELPER, String(spawn("/bin/sleep", ["60"], { detached: true, stdio: "ignore", env: {} }).pid));
     setTimeout(() => {}, 60000);`], { timeoutMs: 1_500, trackDescendants: true, env: { HELPER: helper } });
   assert.equal(result.timedOut, true);
-  assert.ok(result.stdout.includes(`/${providerContainmentIdentity()!.cgroupPath}/provider-`), result.stdout);
+  assert.ok(result.stdout.includes(`/${providerContainmentIdentity()!.cgroupPath}/worker-`), result.stdout);
+  assert.match(result.stdout, /\/worker-[^/]+\/provider-/u);
   assert.equal(result.provenProcessTreeExit, true);
   assert.throws(() => process.kill(Number(readFileSync(helper, "utf8")), 0), { code: "ESRCH" });
   assert.equal(providerContainmentEmpty(), true);
+});
+
+test("a helper without this runner's markers cannot outlive a discovery probe worker that died", { skip: process.platform !== "linux" }, async (t) => {
+  if (!requireContainment(t)) return;
+  const directory = mkdtempSync(join(tmpdir(), "wollipog-lost-probe-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const helper = join(directory, "helper");
+  let worker: ReturnType<typeof createProbeWorker> | undefined;
+  const host = new DiscoveryProbeHost((data) => worker = createProbeWorker(data), undefined, () => {});
+  let proof: Promise<boolean> | undefined;
+  const pending = host.run("exec", { command: process.execPath, tracked: true, args: ["-e", `
+    // The shell exits at once, so neither a marker nor a parent link leads to the helper.
+    require("node:child_process").spawn("/bin/sh", ["-c", '/bin/sleep 60 & echo $! > "$0.tmp"; mv "$0.tmp" "$0"', process.env.HELPER],
+      { detached: true, stdio: "ignore", env: { PATH: process.env.PATH } });
+    setTimeout(() => {}, 60000);`],
+    options: { timeoutMs: 30_000, maxBuffer: 1_024, env: { ...process.env, HELPER: helper } },
+  }, { timeoutMs: 30_000, owned: true, onProcess: (value) => { proof = value; } });
+  const rejected = assert.rejects(pending, (error) => error instanceof DiscoveryProbeError && error.report.outcome === "worker_failed");
+  await waitUntil(() => fs.existsSync(helper));
+  assert.equal(providerContainmentEmpty(), false);
+  await worker!.terminate();
+  await rejected;
+  assert.equal(await proof, false, "ending the lost processes does not prove any one probe's tree");
+  assert.equal(await waitForPendingKills(15_000), true);
+  assert.equal(providerContainmentEmpty(), true);
+  const state = helperState(Number(readFileSync(helper, "utf8")))?.state;
+  assert.ok(state === undefined || state === "Z" || state === "X", `the helper is still running (${state})`);
 });
 
 test("successful preparation clears a transient boundary-creation failure", { skip: process.platform !== "linux" }, (t) => {

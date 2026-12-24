@@ -13,6 +13,11 @@ process-tree cleanup no longer depend on the main thread. A stall can only delay
 - `run()` in `apps/runner/src/discovery/resolve.ts` with `trackDescendants` (provider commands) or
   `isolated` (login-shell, `where.exe` and WSL lookups).
 - The Pi RPC probe, the Codex and Claude model queries, and the configured ACP `initialize` probe.
+- The container runtime commands that decide whether a container target, or a harness in its image,
+  works. Removing containers stays on the main thread, because it must work after discovery stopped.
+
+The sign-in status check of a configured provider account stays on the main thread with the rest of
+provider sign-in. When its deadline passes, it first reads an exit that is already pending.
 
 `probe-worker-client.ts` holds the main-thread side, and `probe-worker.ts` is the fixed worker entry.
 A packaged runner embeds it as `wollipog/discovery-probe-worker-v1`.
@@ -28,7 +33,7 @@ A probe ends with a typed `ProbeReport` (`probe-exec.ts`). `run()` returns it as
 | `spawn_failed` | The command never started. |
 | `output_limit` | It was terminated for exceeding its output bound. |
 | `protocol_failed` | An interactive probe answered wrongly, or exited before answering. |
-| `cancelled` | The runner stopped discovery first. |
+| `cancelled` | The runner stopped discovery first, whatever exit status the process then had. |
 | `worker_failed` | The worker died, so no process result was observed. |
 
 `executionMs` covers the process only. `deliveryDelayMs` is how long the finished result waited for
@@ -40,16 +45,19 @@ never contains a path, argument, environment value or output.
 
 ## Ownership and Cleanup
 
-- **Containment.** The worker launches inside the main thread's provider cgroup, with the main
-  thread's runner marker. It never creates its own, because provider-HOME leases record the main
-  thread's identity. If it cannot adopt that containment, it refuses to launch.
+- **Containment.** The main thread gives each worker its own group inside the provider cgroup, and its
+  runner marker. The worker never selects containment itself, because provider-HOME leases record the
+  main thread's provider cgroup. If it cannot adopt the group, it refuses to launch.
 - **Provider HOME.** The worker returns the process-tree proof. Any answer other than a proof keeps the
   lease.
 - **Shutdown.** `shutdownDiscoveryProbes()` cancels the worker's probes and joins their cleanup to the
-  daemon's bounded pending-kill drain.
+  daemon's bounded pending-kill drain. A shared flag stops the worker at once, so a probe that is
+  still queued behind another message never launches.
 - **Worker failure.** A crash, or no reply within a minute after a probe's deadline, ends the worker.
-  The main thread sweeps that probe's descendants by their marker on Linux and macOS and starts a new
-  worker for the next probe. The sweep is cleanup, not proof, so the affected lease stays held.
+  Once it has stopped, the main thread ends what it launched: by marker on Linux and macOS, then
+  everything left in the worker's cgroup. The next probe gets a new worker. This is cleanup, not proof
+  for one probe, so the affected lease stays held. Without a delegated cgroup, a helper that dropped
+  its markers and lost its parent is out of reach.
 - **Windows and WSL.** `run()` ends only the root process at a deadline, as before.
 
 ## Verification

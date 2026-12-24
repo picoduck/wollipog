@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "@wollipog/test-support/bounded-child-process";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -10,7 +10,7 @@ import { test, type TestContext } from "node:test";
 import { WORKTREE_DESCENDANT_MARKER_ENV } from "../posix-process-tree.js";
 import { PROVIDER_HOME_RUNNER_MARKER_ENV, providerHomeRunnerMarker } from "../provider-home-lease-evidence.js";
 import { probePiRpc } from "./pi-rpc.js";
-import { DiscoveryProbeError, DiscoveryProbeHost, probeCommandLabel } from "./probe-worker-client.js";
+import { DiscoveryProbeError, DiscoveryProbeHost, probeCommandLabel, runIsolatedProbe } from "./probe-worker-client.js";
 import { run } from "./resolve.js";
 
 const posixOnly = { skip: process.platform === "win32" && "POSIX process trees only" };
@@ -192,3 +192,59 @@ test("diagnostics name the harness and outcome, never the command line, environm
   assert.equal(probeCommandLabel("/home/someone/private-wrapper", ["--account", "person@example.com"]), "other");
   assert.equal(probeCommandLabel("C:\\Users\\someone\\npm\\claude.cmd", []), "claude");
 });
+
+test("a provider error that mentions a timeout is not a deadline", async (t) => {
+  await warmWorker();
+  const directory = scratch(t);
+  const pi = (name: string, script: string) => {
+    const file = join(directory, name);
+    writeFileSync(file, script);
+    return runIsolatedProbe("pi-rpc", {
+      launch: { command: process.execPath, args: [file] }, context: { kind: "native" }, timeoutMs: 3_000,
+    }, { timeoutMs: 3_000, owned: true });
+  };
+  const [answered, silent] = await Promise.all([
+    pi("answers.cjs", `require("node:readline").createInterface({ input: process.stdin }).on("line", (line) => {
+      const { id, type } = JSON.parse(line);
+      console.log(JSON.stringify({ type: "response", id, command: type, success: false, error: "upstream request timed out" }));
+    });`),
+    pi("hangs.cjs", "setInterval(() => {}, 1000)"),
+  ]);
+  assert.equal(answered.value.available, false);
+  assert.equal(answered.report.outcome, "protocol_failed");
+  assert.equal(answered.report.exitCode, null, "it answered rather than exited");
+  assert.equal(silent.report.outcome, "timed_out");
+});
+
+test("a probe still queued when discovery stops is never launched", async (t) => {
+  const launched = join(scratch(t), "launched");
+  const host = new DiscoveryProbeHost();
+  // Both messages wait in the new worker's queue, the probe first.
+  const pending = host.run("exec", { command: process.execPath, tracked: false,
+    args: ["-e", `require("node:fs").writeFileSync(${JSON.stringify(launched)}, "")`],
+    options: { timeoutMs: 20_000, maxBuffer: 1_024, env: { ...process.env } } }, { timeoutMs: 20_000, owned: false });
+  const stopped = host.shutdown();
+  await assert.rejects(pending, (error) => error instanceof DiscoveryProbeError && error.report.outcome === "cancelled");
+  assert.equal(await stopped, true);
+  assert.equal(existsSync(launched), false);
+});
+
+for (const [name, tracked, script] of [
+  ["a lookup ended by shutdown", false, ""],
+  ["a provider command that exits cleanly when shutdown signals it", true, 'process.on("SIGTERM", () => process.exit(0));'],
+] as const) {
+  test(`${name} is cancelled, neither timed out nor completed`, { skip: tracked && posixOnly.skip }, async (t) => {
+    const ready = join(scratch(t), "ready");
+    const host = new DiscoveryProbeHost();
+    const pending = host.run("exec", { command: process.execPath, tracked,
+      args: ["-e", `${script}require("node:fs").writeFileSync(${JSON.stringify(ready)}, "");setTimeout(() => {}, 60000)`],
+      options: { timeoutMs: 30_000, maxBuffer: 1_024, env: { ...process.env } } }, { timeoutMs: 30_000, owned: tracked });
+    await eventually(() => existsSync(ready), "the probe never started");
+    assert.equal(await host.shutdown(), true);
+    const { value, report } = await pending;
+    assert.equal(report.outcome, "cancelled");
+    assert.equal(report.exitCode, null);
+    assert.equal(value.errorCode, "ECANCELED");
+    assert.equal(value.timedOut, undefined);
+  });
+}

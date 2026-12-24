@@ -104,6 +104,8 @@ type DigestKey = string | Buffer;
 
 const PROVIDER_AUTH_EVIDENCE_KEY_FILE = "provider-auth-evidence-hmac.key";
 const PROVIDER_AUTH_EVIDENCE_KEY_BYTES = 32;
+/** How long an exit that is already pending may take to be read once a deadline has passed. */
+const PENDING_EXIT_GRACE_MS = 250;
 
 const CLAUDE_CREDENTIAL_ENV = [
   "ANTHROPIC_API_KEY",
@@ -628,8 +630,13 @@ class NativeProviderAuthRecovery implements ProviderAuthRecoveryController {
       child.once("close", (code) => finish(code === 0 ? undefined : code ?? "NO_EXIT_CODE"));
       child.stdin.end();
       timer = setTimeout(() => {
-        this.kill(child);
-        finish("TIMEOUT");
+        // After the main loop stalled, this runs before the output and exit already waiting to be
+        // read. Read them before calling the command late.
+        timer = setTimeout(() => {
+          this.kill(child);
+          finish("TIMEOUT");
+        }, PENDING_EXIT_GRACE_MS);
+        timer.unref?.();
       }, timeoutMs);
       timer.unref?.();
     });

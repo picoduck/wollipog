@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { rm } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -18,6 +19,7 @@ import {
   piAgentControlProbeSource,
 } from "../pi-agent-control-extension.js";
 import { killTree, provenProcessTreeExit, type AgentProcess } from "../spawn.js";
+import { ProbeDeadlineError } from "./probe-exec.js";
 import { runIsolatedProbe } from "./probe-worker-client.js";
 import { spawnDiscoveryProbe } from "./probes.js";
 import type { CodexProbeObserver } from "../codex-probe.js";
@@ -111,7 +113,7 @@ export async function probePiRpcInThread(
   const deadlineAt = Date.now() + timeoutMs;
   const remaining = (): number => {
     const value = deadlineAt - Date.now();
-    if (value <= 0) throw new Error("Pi RPC compatibility probe timed out");
+    if (value <= 0) throw new ProbeDeadlineError("Pi RPC compatibility probe timed out");
     return value;
   };
   let child: AgentProcess | null = null;
@@ -264,7 +266,9 @@ export async function probePiRpcInThread(
     try {
       if (child) { kill(child); proven = await provenProcessTreeExit(child); }
     } finally { completeProof(proven); }
-    if (probeRoot) rmSync(probeRoot, { recursive: true, force: true });
+    // The answer is already decided, so leftovers must not replace it. Windows refuses to remove
+    // the directory until the process that used it has fully exited.
+    if (probeRoot) await rm(probeRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }).catch(() => {});
   }
 }
 

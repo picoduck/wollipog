@@ -77,7 +77,7 @@ export async function resolveNativeClaudeGitBash(
   const exec = host.exec ?? run;
   const explicit = env.CLAUDE_CODE_GIT_BASH_PATH;
   if (explicit !== undefined) return verifiedNativeClaudeGitBashPath({}, { env, exists });
-  const located = await exec("where.exe", ["git.exe"], { timeoutMs: 4_000 });
+  const located = await exec("where.exe", ["git.exe"], { timeoutMs: 4_000, isolated: true });
   const gitExecutables = located.code === 0
     ? located.stdout.split(/\r?\n/).map((line) => line.trim()).filter((line) => /git\.exe$/i.test(line))
     : [];

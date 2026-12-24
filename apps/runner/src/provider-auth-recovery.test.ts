@@ -436,6 +436,33 @@ test("provider auth probe drains the final status payload after process exit", a
   assert.equal((await observation).status, "authenticated");
 });
 
+test("an auth status that finished in time survives a main loop that stalled past its deadline", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const probe = () => {
+    const child = fakeAgentProcess();
+    let kills = 0;
+    const controller = createTestProviderAuthRecovery(undefined, "runner-local-hmac-key", {
+      spawn: () => child,
+      kill: () => { kills++; },
+    });
+    return { child, kills: () => kills, observation: controller.revalidate(meta({ driver: "claude-code", command: "claude" })) };
+  };
+  const finished = probe();
+  t.mock.timers.tick(15_000);
+  // What the event loop delivers after the late timer: output and exit that were already waiting.
+  finished.child.stdout.write(JSON.stringify({ loggedIn: true, email: "account@example.test" }));
+  await nextTask();
+  finished.child.emit("close", 0, null);
+  assert.equal((await finished.observation).status, "authenticated");
+  assert.equal(finished.kills(), 0);
+
+  const hung = probe();
+  t.mock.timers.tick(15_000);
+  t.mock.timers.tick(250);
+  assert.equal((await hung.observation).status, "unknown");
+  assert.equal(hung.kills(), 1, "a hung command is still ended");
+});
+
 test("only structured provider denial is unauthenticated while exit and context failures remain unknown", async () => {
   const denied = createTestProviderAuthRecovery(async () => {
     throw Object.assign(new Error("logged out"), {

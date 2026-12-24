@@ -5,7 +5,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { SHARE_ENV, Worker } from "node:worker_threads";
 import type { AgentContext, AgentDefinition, AgentModel } from "@wollipog/protocol";
 import type { CodexProbeObserver } from "../codex-probe.js";
-import { providerContainmentHandle, type ProviderContainmentHandle } from "../linux-cgroup.js";
+import { createWorkerProviderContainment, type ProviderContainmentHandle, type WorkerProviderContainment } from "../linux-cgroup.js";
 import { terminatePosixProcessesByMarker } from "../posix-process-tree.js";
 import { currentProviderHomeRunnerMarker } from "../provider-home-lease-evidence.js";
 import { trackPendingKill } from "../spawn.js";
@@ -38,6 +38,8 @@ export interface ProbeRuntime {
   /** Finds this probe's descendants if the worker dies before cleaning them up. */
   descendantMarker: string;
 }
+/** `stopSignal[0]` turns nonzero at shutdown, before anything already queued for the worker can launch. */
+export interface ProbeWorkerData { stopSignal: Int32Array }
 export type ProbeWorkerRequest =
   | { kind: "probe"; id: number; name: DiscoveryProbeName; input: unknown; runtime?: ProbeRuntime }
   | { kind: "shutdown" };
@@ -64,7 +66,7 @@ interface Pending {
 }
 
 /** Fixed entry only: source, compiled JS, and SEA all run the same worker. */
-function createProbeWorker(): Worker {
+export function createProbeWorker(workerData: ProbeWorkerData): Worker {
   let code: string;
   if (isSea()) code = getAsset(PROBE_WORKER_ASSET, "utf8");
   else {
@@ -75,7 +77,7 @@ function createProbeWorker(): Worker {
     code = `${loader ? `require(${JSON.stringify(loader)});` : ""}require(${JSON.stringify(entry)});`;
   }
   // Shared, because launches read the live environment, and Windows names must stay case-insensitive.
-  return new Worker(code, { eval: true, execArgv: [], env: SHARE_ENV });
+  return new Worker(code, { eval: true, execArgv: [], env: SHARE_ENV, workerData });
 }
 
 interface ProbeRunOptions extends CodexProbeObserver {
@@ -90,12 +92,15 @@ interface ProbeRunOptions extends CodexProbeObserver {
  * and tree cleanup all happen there, so a busy main thread can only delay a result, never change it. */
 export class DiscoveryProbeHost {
   private worker: Worker | undefined;
+  /** Holds everything the current worker launches. Undefined until its first owned probe. */
+  private containment: WorkerProviderContainment | null | undefined;
+  private readonly stopSignal = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT));
   private readonly pending = new Map<number, Pending>();
   private nextId = 0;
   private stopping: { promise: Promise<boolean>; resolve(complete: boolean): void } | undefined;
 
   constructor(
-    private readonly factory: () => Worker = createProbeWorker,
+    private readonly factory: (data: ProbeWorkerData) => Worker = createProbeWorker,
     private readonly replyGraceMs = WORKER_REPLY_GRACE_MS,
     private readonly log: (line: string) => void = (line) => console.error(`[runner] ${line}`),
   ) {}
@@ -116,12 +121,13 @@ export class DiscoveryProbeHost {
         this.record(name, options, report);
         reject(new DiscoveryProbeError(report, message));
       };
-      if (discoveryStopped()) return fail("cancelled", "Runner discovery stopped");
+      if (discoveryStopped() || Atomics.load(this.stopSignal, 0) !== 0) return fail("cancelled", "Runner discovery stopped");
       const id = ++this.nextId;
       const descendantMarker = options.owned ? randomUUID() : undefined;
       try {
+        if (descendantMarker && this.containment === undefined) this.containment = createWorkerProviderContainment();
         const runtime: ProbeRuntime | undefined = descendantMarker
-          ? { runnerMarker: currentProviderHomeRunnerMarker(), containment: providerContainmentHandle(), descendantMarker }
+          ? { runnerMarker: currentProviderHomeRunnerMarker(), containment: this.containment?.handle ?? null, descendantMarker }
           : undefined;
         this.start().postMessage({ kind: "probe", id, name, input, runtime } satisfies ProbeWorkerRequest);
       } catch {
@@ -148,6 +154,7 @@ export class DiscoveryProbeHost {
   /** Cancel every probe and resolve once their trees are gone. False retains provider-HOME leases. */
   shutdown(): Promise<boolean> {
     if (this.stopping) return this.stopping.promise;
+    Atomics.store(this.stopSignal, 0, 1);
     if (!this.worker) return Promise.resolve(true);
     let resolve!: (complete: boolean) => void;
     this.stopping = { promise: new Promise<boolean>((done) => { resolve = done; }), resolve: (complete) => resolve(complete) };
@@ -158,7 +165,7 @@ export class DiscoveryProbeHost {
 
   private start(): Worker {
     if (this.worker) return this.worker;
-    const worker = this.worker = this.factory();
+    const worker = this.worker = this.factory({ stopSignal: this.stopSignal });
     worker.unref();
     worker.on("message", (reply: ProbeWorkerReply) => { if (this.worker === worker) this.receive(reply); });
     worker.on("error", () => { if (this.worker === worker) this.fail("discovery probe worker crashed"); });
@@ -167,7 +174,12 @@ export class DiscoveryProbeHost {
   }
 
   private receive(reply: ProbeWorkerReply): void {
-    if (reply.kind === "stopped") { this.stopping?.resolve(reply.complete); this.release(); return; }
+    if (reply.kind === "stopped") {
+      this.containment?.releaseIfEmpty();
+      this.stopping?.resolve(reply.complete);
+      this.release();
+      return;
+    }
     this.take(reply.id)?.settle(reply);
     this.release();
   }
@@ -182,19 +194,19 @@ export class DiscoveryProbeHost {
     if (this.pending.size === 0) this.worker?.unref();
   }
 
-  /** The worker is gone, but processes it launched may not be. End them by marker; that sweep is
-   * cleanup, not a tree proof, so every affected provider-HOME reference stays retained. */
+  /** The worker is gone, but processes it launched may not be. Ending them is cleanup, not a tree
+   * proof for any one probe, so every affected provider-HOME reference stays retained. */
   private fail(reason: string): void {
-    const worker = this.worker;
+    const { worker, containment } = this;
     this.worker = undefined;
+    this.containment = undefined;
     const lost = [...this.pending.keys()].map((id) => this.take(id)!);
     this.log(JSON.stringify({ event: "discovery_probe_worker_failed", reason, pending: lost.length }));
-    void worker?.terminate();
-    for (const entry of lost) {
-      if (entry.descendantMarker) trackPendingKill(terminatePosixProcessesByMarker(entry.descendantMarker));
-      entry.settle(undefined);
-    }
-    this.stopping?.resolve(lost.length === 0);
+    const markers = lost.flatMap(({ descendantMarker }) => descendantMarker ? [descendantMarker] : []);
+    const ended = endLostProbes(worker, containment, markers).catch(() => false);
+    trackPendingKill(ended);
+    for (const entry of lost) entry.settle(undefined);
+    if (this.stopping) void ended.then((complete) => this.stopping!.resolve(complete && lost.length === 0));
   }
 
   private record(probe: DiscoveryProbeName, { owned, command }: ProbeRunOptions, report: ProbeReport): void {
@@ -203,6 +215,18 @@ export class DiscoveryProbeHost {
     if (ordinary && report.deliveryDelayMs < NOTABLE_DELIVERY_DELAY_MS) return;
     this.log(JSON.stringify({ event: "discovery_probe", probe, ...(command ? { command } : {}), ...report }));
   }
+}
+
+async function endLostProbes(
+  worker: Worker | undefined, containment: WorkerProviderContainment | null | undefined, markers: string[],
+): Promise<boolean> {
+  // A worker that is still running could launch more behind the sweep.
+  await worker?.terminate();
+  // The markers also find a launcher that has not joined the cgroup yet. The cgroup also finds a
+  // descendant that dropped its markers. Without cgroups, such a descendant is out of reach.
+  const swept = await Promise.all(markers.map((marker) => terminatePosixProcessesByMarker(marker)));
+  const contained = await (containment?.terminate() ?? true);
+  return contained && swept.every(Boolean);
 }
 
 const HARNESS_COMMANDS = new Set(["claude", "codex", "pi", "npm"]);

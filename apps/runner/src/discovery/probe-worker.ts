@@ -1,19 +1,24 @@
-import { parentPort } from "node:worker_threads";
+import { parentPort, workerData } from "node:worker_threads";
 import { adoptProviderContainment } from "../linux-cgroup.js";
+import { PiRpcRequestTimeoutError } from "../pi-rpc-peer.js";
 import { adoptProviderHomeRunnerMarker } from "../provider-home-lease-evidence.js";
 import { killTree, waitForPendingKills, type AgentProcess, type SpawnAgentOptions } from "../spawn.js";
 import { probeAcpInitialize } from "./acp-probe.js";
 import { queryClaudeModels, queryCodexAppServerModels } from "./models.js";
 import { probePiRpcInThread } from "./pi-rpc.js";
-import { execTracked, execUntracked, type ProbeOutcome, type ProbeReport } from "./probe-exec.js";
-import type { DiscoveryProbeJobs, DiscoveryProbeName, ProbeRuntime, ProbeWorkerReply, ProbeWorkerRequest } from "./probe-worker-client.js";
-import { discoveryStopped, shutdownDiscoveryProbes, spawnDiscoveryProbe, trackDiscoveryProbe } from "./probes.js";
+import { execTracked, execUntracked, ProbeDeadlineError, type ProbeOutcome, type ProbeReport } from "./probe-exec.js";
+import type { DiscoveryProbeJobs, DiscoveryProbeName, ProbeRuntime, ProbeWorkerData, ProbeWorkerReply, ProbeWorkerRequest } from "./probe-worker-client.js";
+import {
+  adoptDiscoveryStopSignal, discoveryProbeCancelled, discoveryStopped, shutdownDiscoveryProbes, spawnDiscoveryProbe,
+  trackDiscoveryProbe,
+} from "./probes.js";
 
 /** The main thread applies its own, shorter shutdown deadline. */
 const SHUTDOWN_DRAIN_MS = 30_000;
 
 /** Watches the one process an interactive probe launches, and what the probe made of it. */
 class InteractiveProbe {
+  private child: AgentProcess | undefined;
   private startedAt = performance.now();
   private endedAt: number | undefined;
   private exitCode: number | null = null;
@@ -30,6 +35,7 @@ class InteractiveProbe {
       let child: AgentProcess;
       try { child = spawnDiscoveryProbe({ ...options, descendantMarker: this.runtime?.descendantMarker }); }
       catch (error) { this.spawnFailed = true; throw error; }
+      this.child = child;
       child.once("error", () => { if (!child.pid) this.spawnFailed = true; });
       child.once("exit", (code) => {
         if (this.endedAt !== undefined) return;
@@ -47,11 +53,12 @@ class InteractiveProbe {
   };
 
   failed(error: unknown): void {
-    this.failure = /timed out/iu.test(error instanceof Error ? error.message : String(error)) ? "timed_out" : "protocol_failed";
+    this.failure = error instanceof ProbeDeadlineError || error instanceof PiRpcRequestTimeoutError ? "timed_out" : "protocol_failed";
   }
 
   report(): ProbeReport {
-    const outcome = !this.failure ? "completed" : discoveryStopped() ? "cancelled" : this.spawnFailed ? "spawn_failed"
+    const cancelled = this.child ? discoveryProbeCancelled(this.child) : discoveryStopped();
+    const outcome = !this.failure ? "completed" : cancelled ? "cancelled" : this.spawnFailed ? "spawn_failed"
       // The request ran out of time only because nothing was left to answer it.
       : this.exitedItself ? "protocol_failed" : this.failure;
     return { outcome, exitCode: this.exitCode, deliveryDelayMs: 0,
@@ -69,7 +76,7 @@ const interactive: { [N in Exclude<DiscoveryProbeName, "exec">]: Handler<N> } = 
   "claude-models": ({ agent }, probe) => queryClaudeModels(agent, probe.deps),
   "acp-initialize": async (input, probe) => {
     const result = await probeAcpInitialize(input, probe.deps);
-    if (!result.ok) probe.failed(result.reason === "timed_out" ? "timed out" : result.reason);
+    if (!result.ok) probe.failed(result.reason === "timed_out" ? new ProbeDeadlineError() : result.reason);
     return result;
   },
 };
@@ -102,6 +109,7 @@ async function execute({ name, input, runtime }: Extract<ProbeWorkerRequest, { k
 function runDiscoveryProbeWorker(): void {
   if (!parentPort) throw new Error("invalid discovery probe worker startup");
   const port = parentPort;
+  adoptDiscoveryStopSignal((workerData as ProbeWorkerData).stopSignal);
   const send = (reply: ProbeWorkerReply) => port.postMessage(reply);
   port.on("message", (message: ProbeWorkerRequest) => {
     if (message.kind === "shutdown") {
