@@ -45,7 +45,8 @@ interface Harness {
   holdClose: { until?: Promise<void> };
   spec: (strategy: "in_place" | "worktree", useWorktree: boolean, sessionId?: string) => SessionLaunchSpec;
   errors: () => string[];
-  /** Every checkout Git has registered for the folder, its own first. */
+  /** Every checkout Git has registered for the folder, its own first. Leaves out the spare ones the runner
+   * makes ready in the background, which belong to no session. */
   checkouts: () => string[];
 }
 
@@ -93,7 +94,8 @@ async function withFolder(body: (h: Harness) => Promise<void>, options: { reposi
       }),
       errors: () => store.readEvents(SESSION).flatMap((event) => event.payload.kind === "error" ? [event.payload.message] : []),
       checkouts: () => git(folder, "worktree", "list", "--porcelain").split("\n")
-        .filter((line) => line.startsWith("worktree ")).map((line) => line.slice("worktree ".length)),
+        .filter((line) => line.startsWith("worktree ")).map((line) => line.slice("worktree ".length))
+        .filter((path) => !path.startsWith(join(root, "data", "worktree-pool"))),
     });
   } finally {
     manager.shutdownAll();
@@ -129,6 +131,19 @@ async function stoppedWithWorktree(h: Harness): Promise<string> {
   h.providers.length = 0;
   h.statuses.length = 0;
   return worktree.path;
+}
+
+/** A stopped session whose worktree is recorded only as its path, as older runners stored it. */
+async function stoppedWithLegacyWorktree(h: Harness): Promise<string> {
+  assert.equal(await h.manager.start(h.spec("worktree", true)), true, h.errors().join("; "));
+  const path = h.store.readMeta(SESSION)!.worktreePath!;
+  h.manager.stop(SESSION);
+  await waitFor(() => !h.manager.liveSessionIds().includes(SESSION), "the session did not stop");
+  h.store.patchMeta(SESSION, { worktrees: [], worktreeBranch: undefined });
+  writeFileSync(join(path, "draft"), "uncommitted");
+  h.providers.length = 0;
+  h.statuses.length = 0;
+  return path;
 }
 
 function assertWorktreeKept(h: Harness, path: string): void {
@@ -473,11 +488,34 @@ test("a launch stopped while Git is asked about the folder settles its receipt",
   }, { repository: false });
 });
 
-for (const useWorktree of [false, true]) {
-  test(`a stale restart keeps the worktree another restart is reattaching (useWorktree: ${useWorktree})`,
+test("a worktree recorded only as its path is still the session's worktree", async () => {
+  await withFolder(async (h) => {
+    const path = await stoppedWithLegacyWorktree(h);
+    assert.equal(await h.manager.start(h.spec("in_place", false)), false);
+    assert.equal(h.providers.length, 0, "no agent was started");
+    assert.match(h.errors().at(-1)!, CONFLICT);
+    assertWorktreeKept(h, path);
+    assert.equal(await h.manager.start(h.spec("worktree", true)), true, h.errors().join("; "));
+    assert.deepEqual(h.providers.map((provider) => provider.cwd), [path]);
+  });
+});
+
+test("a session whose recorded worktree is the project folder itself still launches in place", async () => {
+  await withFolder(async (h) => {
+    assert.equal(await h.manager.start(h.spec("in_place", false)), true, h.errors().join("; "));
+    h.manager.stop(SESSION);
+    await waitFor(() => !h.manager.liveSessionIds().includes(SESSION), "the session did not stop");
+    h.store.patchMeta(SESSION, { worktreePath: h.folder, worktrees: [] });
+    assert.equal(await h.manager.start(h.spec("in_place", false)), true, h.errors().join("; "));
+    assert.deepEqual(h.providers.map((provider) => provider.cwd), [h.folder, h.folder]);
+  });
+});
+
+for (const [recorded, stopped] of [["listed", stoppedWithWorktree], ["legacy", stoppedWithLegacyWorktree]] as const) for (const useWorktree of [false, true]) {
+  test(`a stale restart keeps the ${recorded} worktree another restart is reattaching (useWorktree: ${useWorktree})`,
     { skip: process.platform === "win32" }, async () => {
       await withFolder(async (h) => {
-        const path = await stoppedWithWorktree(h);
+        const path = await stopped(h);
         const armed = join(h.root, "armed");
         const create = h.store.create.bind(h.store);
         h.store.create = (meta: SessionMeta) => { create(meta); writeFileSync(armed, ""); };

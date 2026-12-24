@@ -2305,7 +2305,7 @@ export class SessionManager {
   private readonly attestedLaunches = new Map<string, number>();
   /** The worktree a launch cleared from the row it wrote and is about to reattach. A launch that replaces
    * it before then puts the selection back first (#1353). */
-  private readonly clearedSelections = new Map<string, { path: string; branch: string | undefined }>();
+  private readonly clearedSelections = new Map<string, { path: string; branch: string | undefined; listed: boolean }>();
   /** Bumped immediately when any create/attach/select request arrives (before `runWorktreeOperation`
    * queues it), so a newer selection waiting behind an in-flight create still supersedes that
    * create's automatic continuation (#4904). */
@@ -9232,15 +9232,19 @@ export class SessionManager {
   /** Whether this launch runs in a worktree: one was asked for, or the session has a selected one the
    * launch reattaches whether or not it was. */
   private launchUsesWorktree(
-    spec: Pick<SessionLaunchSpec, "useWorktree">,
+    spec: Pick<SessionLaunchSpec, "useWorktree" | "executionTarget">,
     stored: SessionMeta | null,
     repoPath: string,
     context: AgentContext,
   ): boolean {
+    if (spec.useWorktree) return true;
     const selected = stored?.repoPath === repoPath && agentContextKey(stored.context) === agentContextKey(context)
       ? stored.worktreePath : null;
-    return spec.useWorktree || !!selected &&
-      !!stored?.worktrees?.some((item) => sameWorktreePath(context, item.path, selected));
+    if (!selected) return false;
+    return !!stored?.worktrees?.some((item) => sameWorktreePath(context, item.path, selected)) ||
+      // An older row can name its worktree without listing it. A host target must not put that session in
+      // the shared checkout. Other targets have their own checkout, and launch as they always have.
+      spec.executionTarget?.adapter === "host" && !sameWorktreePath(context, selected, repoPath);
   }
 
   /** Give a session back the worktree that a launch replaced before it settled its folder was about to
@@ -9249,8 +9253,10 @@ export class SessionManager {
     const latest = this.store.readMeta(sessionId);
     const cleared = this.clearedSelections.get(sessionId);
     this.clearedSelections.delete(sessionId);
-    if (!latest?.worktreePending || latest.worktreePath || !cleared || latest.worktreeBranch !== cleared.branch ||
-        !latest.worktrees?.some((item) => sameWorktreePath(latest.context, item.path, cleared.path))) return latest;
+    if (!latest?.worktreePending || latest.worktreePath || !cleared || latest.worktreeBranch !== cleared.branch) return latest;
+    // One that was listed and no longer is was removed meanwhile.
+    if (cleared.listed && !latest.worktrees?.some((item) =>
+      sameWorktreePath(latest.context, item.path, cleared.path))) return latest;
     return this.store.patchMeta(sessionId, { worktreePath: cleared.path, worktreePending: false });
   }
 
@@ -9773,7 +9779,8 @@ export class SessionManager {
       this.store.create(meta);
       const cleared = prior?.repoPath === repoPath && agentContextKey(prior.context) === agentContextKey(context)
         ? prior.worktreePath : null;
-      if (cleared) this.clearedSelections.set(spec.sessionId, { path: cleared, branch: prior!.worktreeBranch });
+      if (cleared) this.clearedSelections.set(spec.sessionId, { path: cleared, branch: prior!.worktreeBranch,
+        listed: !!prior!.worktrees?.some((item) => sameWorktreePath(context, item.path, cleared)) });
       else this.clearedSelections.delete(spec.sessionId);
       if (spec.executionTarget) this.attestedLaunches.set(spec.sessionId, launchGeneration);
       if (!existed) this.noteCreatedCapacityInventorySession(spec.sessionId);
