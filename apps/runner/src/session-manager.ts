@@ -9893,15 +9893,20 @@ export class SessionManager {
     // the control plane's bounded shell-open RPC.
     let worktree: WorktreeHandle | null = null;
     let worktreeIdentity: SessionWorktreeView | undefined;
-    /** This launch made the worktree it runs in. */
-    let worktreeCreated = false;
-    /** The worktree is this launch's to undo. One it remade where the session's selection was missing is
-     * the session's: undoing it would take the selection with it (#5452). */
     let worktreeOwnedByLaunch = false;
+    /** The session already selected the worktree this launch made, which was missing. Undoing the launch
+     * removes the worktree, so the next one makes it again and prepares it from the start, but the
+     * selection was never the launch's to undo (#5452). */
+    let remadeSelection = false;
+    let discardAwaited = false;
     let launchSetupEnded: { path: string; snapshot?: string } | undefined;
     const launchWorktreeCleanup = (): WorktreeCleanupRecord => {
       if (!worktree) throw new Error("worktree cleanup requested before materialization");
       const latest = this.store.readMeta(spec.sessionId) ?? meta;
+      const { path } = worktree;
+      // The rollback is about to take the place of a discard that waits for this launch.
+      discardAwaited = this.cleanupJournal.list().some((record) => record.sessionId === spec.sessionId &&
+        record.removalMode === "safe" && sameWorktreePath(context, record.worktreePath, path));
       // A worktree remade on a branch that already held commits: undoing this launch removes the
       // worktree and keeps the branch (#4209). Only the rollback record carries this, so the session's
       // own row, and what deleting the session later does, stay as they were.
@@ -9932,6 +9937,20 @@ export class SessionManager {
         createdAt: Date.now(),
         ...(checkpointOwnerHash ? { checkpointOwnerHash } : {}),
       };
+    };
+    /** Once this launch's worktree is gone again, the session keeps only what it had before: its selected
+     * path, unless it was discarded meanwhile. The entry setup recorded for the worktree would have the
+     * next launch attach it, not make it. */
+    const forgetUndoneWorktree = (undone: WorktreeCleanupRecord): void => {
+      const latest = remadeSelection && undone.worktreeRemovedAt ? this.store.readMeta(spec.sessionId) : null;
+      if (!latest) return;
+      const deselected = discardAwaited && !!latest.worktreePath &&
+        sameWorktreePath(context, latest.worktreePath, undone.worktreePath);
+      const updated = this.store.patchMeta(spec.sessionId, {
+        worktrees: (latest.worktrees ?? []).filter((item) => !sameWorktreePath(context, item.path, undone.worktreePath)),
+        ...(deselected ? { worktreePath: null, worktreeBranch: undefined } : {}),
+      });
+      if (updated) this.send({ type: "session_runtime_updated", snapshot: this.snapshot(updated) });
     };
     /** Answer the launch's command when the launch is cancelled or replaced during preparation. */
     const settleCancelled = (): false => {
@@ -10004,17 +10023,17 @@ export class SessionManager {
           // Preserve that durable root and its uncommitted diffs if this launch later loses.
           // Legacy/test materializers omit the marker and historically represented a newly
           // created tree. Only an explicit false proves that this call reused durable state.
-          worktreeCreated = worktree.created !== false;
+          worktreeOwnedByLaunch = worktree.created !== false;
           const selectedPath = this.store.readMeta(spec.sessionId)?.worktreePath;
-          worktreeOwnedByLaunch = worktreeCreated &&
-            !(selectedPath && sameWorktreePath(context, selectedPath, worktree.path));
+          remadeSelection = worktreeOwnedByLaunch && !!selectedPath &&
+            sameWorktreePath(context, selectedPath, worktree.path);
           // An earlier launch's rollback of this path is over either way. A worktree that was already
           // there is taken back by this launch. One made just now is new where nothing was, so the
           // earlier one is gone, and so is anything kept there. This launch's own rollback, if it
           // needs one, is recorded afresh.
           this.endLaunchRollbacksAt(spec.sessionId, context, worktree.path);
-          if (worktreeCreated) this.forgetWorktreeKept(spec.sessionId, worktree.path);
-          if (worktreeCreated && worktreeIdentity && !worktreeIdentity.baseCommit) {
+          if (worktreeOwnedByLaunch) this.forgetWorktreeKept(spec.sessionId, worktree.path);
+          if (worktreeOwnedByLaunch && worktreeIdentity && !worktreeIdentity.baseCommit) {
             worktreeIdentity = {
               ...worktreeIdentity,
               baseRef: worktree.baseRef ?? "HEAD",
@@ -10027,13 +10046,13 @@ export class SessionManager {
             await this.reclaimStaleCheckpointRefOwnership(ownership);
           } catch (claimError) {
             // A worktree without durable ref ownership proof must never be published or reach its
-            // first checkpoint. Unwind only a worktree this launch actually materialized, even one the
-            // session selects: it is then missing as before, and the recovery below says so.
-            if (worktreeCreated) {
+            // first checkpoint. Unwind only a worktree this launch actually materialized.
+            if (worktreeOwnedByLaunch) {
               const cleanup = launchWorktreeCleanup();
               cleanup.checkpointGenerationDisposable = true;
               await this.journalLaunchRollback(cleanup);
               await this.reapWorktree(cleanup, true);
+              forgetUndoneWorktree(cleanup);
             }
             worktree = null;
             throw claimError;
@@ -10044,13 +10063,17 @@ export class SessionManager {
             });
           }
           if (worktreeIdentity) {
-            const setup = await this.prepareWorktreeSetup(
-              meta, worktreeIdentity, undefined, meta.sessionId, worktreeCreated,
+            // A launch stopped before setup began has nothing left to abort it, so it must not begin. One
+            // that was replaced leaves this worktree to its replacement, so it still begins setup there.
+            const stopped = !this.launchIsCurrent(spec.sessionId, launchGeneration) &&
+              !this.launchWasSuperseded(spec.sessionId, launchGeneration);
+            const setup = stopped ? "cancelled" : await this.prepareWorktreeSetup(
+              meta, worktreeIdentity, undefined, meta.sessionId, worktreeOwnedByLaunch,
             );
             // What this launch left in a worktree it made, read the moment setup resolves, however it
             // resolved, and before the launch opens the worktree to anyone (#4209). Its rollback proves
             // against this, as a switch's and a request's do. A failed read means keep.
-            if (worktreeCreated && worktree) {
+            if (worktreeOwnedByLaunch && worktree) {
               try {
                 const snapshot = setup === "none" && worktree.created === true
                   ? await captureCleanCheckoutRollbackSnapshot(worktree.path, worktreeOptions)
@@ -10081,6 +10104,7 @@ export class SessionManager {
                 if (cleanupCurrentGeneration) cleanup.checkpointGenerationDisposable = true;
                 await this.journalLaunchRollback(cleanup, launchSetupEnded);
                 await this.reapWorktree(cleanup, cleanupCurrentGeneration);
+                forgetUndoneWorktree(cleanup);
                 if (!deleted && !superseded) {
                   this.forgetTransientWorktreeSetupState(spec.sessionId, worktreeIdentity);
                 }
@@ -10091,7 +10115,7 @@ export class SessionManager {
             if (setup === "failed" || setup === "invalid") {
               // A failed setup remains an attributed, retryable worktree. It is not garbage owned
               // by this launch anymore, even when this launch materialized it moments ago.
-              const remadeSelection = worktreeCreated && !worktreeOwnedByLaunch;
+              const createdForThisLaunch = worktreeOwnedByLaunch;
               worktreeOwnedByLaunch = false;
               meta.worktreePending = false;
               meta.worktreePath = worktree.path;
@@ -10104,7 +10128,7 @@ export class SessionManager {
                 worktrees: retainedWorktrees,
                 worktreePending: false,
               });
-              if (setup === "invalid" && worktreeIdentity.source === "legacy" && worktreeCreated) {
+              if (setup === "invalid" && worktreeIdentity.source === "legacy" && createdForThisLaunch) {
                 // An automatic worktree has not passed durable branch-identity proof yet. Invalid
                 // config has no retryable setup record, so retaining this tree would let a later
                 // launch reconstruct a status-less legacy stand-in and skip validation. Remove it;
@@ -10171,6 +10195,7 @@ export class SessionManager {
             await this.journalLaunchRollback(cleanup, launchSetupEnded);
             worktreeOwnedByLaunch = false;
             await this.reapWorktree(cleanup, true);
+            forgetUndoneWorktree(cleanup);
           } catch (rollbackError) {
             this.log(`launch worktree rollback for ${boundedSessionIdForLog(spec.sessionId)} needs retry: ${errText(rollbackError)}`);
           }
@@ -10232,6 +10257,7 @@ export class SessionManager {
         if (cleanupCurrentGeneration) cleanup.checkpointGenerationDisposable = true;
         await this.journalLaunchRollback(cleanup, launchSetupEnded);
         await this.reapWorktree(cleanup, cleanupCurrentGeneration);
+        forgetUndoneWorktree(cleanup);
       }
       if (priorResumeId) this.releaseResumeLock(spec.sessionId, launchGeneration);
       durable?.failed(
@@ -10328,6 +10354,7 @@ export class SessionManager {
         if (cleanupCurrentGeneration) cleanup.checkpointGenerationDisposable = true;
         await this.journalLaunchRollback(cleanup, launchSetupEnded);
         await this.reapWorktree(cleanup, cleanupCurrentGeneration);
+        forgetUndoneWorktree(cleanup);
       }
       if (priorResumeId) this.releaseResumeLock(spec.sessionId, launchGeneration);
       durable?.failed(
@@ -10338,7 +10365,7 @@ export class SessionManager {
       );
       return false;
     }
-    if (context.kind === "native" && worktree && worktreeCreated && worktree.baseCommit) {
+    if (context.kind === "native" && worktree && worktreeOwnedByLaunch && worktree.baseCommit) {
       this.worktreePool.scheduleWarm(repoPath, worktree.baseCommit);
     }
     if (worktreeIdentity?.source === "legacy") {
@@ -10452,8 +10479,9 @@ export class SessionManager {
         const cleanup = launchWorktreeCleanup();
         cleanup.checkpointGenerationDisposable = true;
         await this.journalLaunchRollback(cleanup, launchSetupEnded);
-        this.store.patchMeta(spec.sessionId, { worktreePath: null });
+        if (!remadeSelection) this.store.patchMeta(spec.sessionId, { worktreePath: null });
         await this.reapWorktree(cleanup, true);
+        forgetUndoneWorktree(cleanup);
       }
       const worktreeRecovery = unverified ? this.store.readMeta(spec.sessionId)?.worktreeRecovery : undefined;
       durable?.failed(
