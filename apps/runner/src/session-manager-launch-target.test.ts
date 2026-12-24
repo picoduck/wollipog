@@ -14,10 +14,12 @@ const RUNNER = "runner";
 const SESSION = "s1";
 const CONFLICT = /execution target conflicts with the launch/u;
 
+/** The test's own Git never waits on the one a test pauses. */
+const PATH = process.env.PATH;
 const git = (cwd: string, ...args: string[]) => execFileSync("git", [
   "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
   "-C", cwd, ...args,
-], { encoding: "utf8" }).trim();
+], { encoding: "utf8", env: { ...process.env, PATH } }).trim();
 
 function hostTarget(strategy: "in_place" | "worktree"): ExecutionTargetRef {
   return {
@@ -362,6 +364,25 @@ test("a refused restart leaves the slot with an agent that is still stopping", a
   }, { capacity: 1 });
 });
 
+test("a stale restart that is itself replaced says nothing about the restart that replaced it", async () => {
+  await withFolder(async (h) => {
+    let closed!: () => void;
+    h.holdClose.until = new Promise<void>((resolve) => { closed = resolve; });
+    assert.equal(await h.manager.start(h.spec("in_place", false)), true);
+    h.manager.stop(SESSION);
+    h.statuses.length = 0;
+    const { lifecycle, seen } = receipt();
+    const stale = h.manager.start(h.spec("worktree", false), undefined, undefined, lifecycle);
+    const matching = h.manager.start(h.spec("in_place", false));
+    closed();
+    assert.equal(await stale, false);
+    assert.equal(await matching, true, h.errors().join("; "));
+    assert.match(seen.at(-1)!, /^failed:COMMAND_CANCELLED:.*superseded/u);
+    assert.deepEqual(h.statuses.filter((status) => ["stopped", "failed"].includes(status.status)), []);
+    assert.deepEqual(h.errors(), []);
+  });
+});
+
 test("a launch replaced while it moves to the selected worktree reports nothing for its replacement", async () => {
   await withFolder(async (h) => {
     let path = "";
@@ -410,37 +431,74 @@ test("a worktree launch runs in place only in a folder proven to hold no Git rep
   }, { repository: false });
 });
 
-test("a launch stopped while Git is asked about the folder settles its receipt", { skip: process.platform === "win32" }, async () => {
-  await withFolder(async (h) => {
-    const bin = join(h.root, "bin");
-    const asked = join(h.root, "asked");
-    const answer = join(h.root, "answer");
-    const realGit = execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
-    mkdirSync(bin);
-    writeFileSync(join(bin, "git"), `#!/bin/sh
-if [ "$*" = "rev-parse --git-dir" ]; then
+/** Run `body` with a Git that waits at the first command `when` (a shell condition) matches. */
+async function withPausedGit(
+  h: Harness, when: string, body: (git: { asked: () => boolean; answer: () => void }) => Promise<void>,
+): Promise<void> {
+  const bin = join(h.root, "bin");
+  const asked = join(h.root, "asked");
+  const answered = join(h.root, "answered");
+  const realGit = execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
+  mkdirSync(bin);
+  writeFileSync(join(bin, "git"), `#!/bin/sh
+if ${when}; then
   : > '${asked}'
-  while [ ! -e '${answer}' ]; do sleep 0.02; done
+  while [ ! -e '${answered}' ]; do sleep 0.02; done
 fi
 exec '${realGit}' "$@"
 `);
-    chmodSync(join(bin, "git"), 0o755);
-    const path = process.env.PATH;
-    process.env.PATH = `${bin}${delimiter}${path}`;
-    try {
+  chmodSync(join(bin, "git"), 0o755);
+  process.env.PATH = `${bin}${delimiter}${PATH}`;
+  const answer = () => writeFileSync(answered, "");
+  try {
+    await body({ asked: () => existsSync(asked), answer });
+  } finally {
+    answer();
+    process.env.PATH = PATH;
+  }
+}
+
+test("a launch stopped while Git is asked about the folder settles its receipt", { skip: process.platform === "win32" }, async () => {
+  await withFolder(async (h) => {
+    await withPausedGit(h, '[ "$*" = "rev-parse --git-dir" ]', async (git) => {
       const { lifecycle, seen } = receipt();
       const starting = h.manager.start(h.spec("worktree", true), "first message", undefined, lifecycle);
-      await waitFor(() => existsSync(asked), "the folder was not checked");
+      await waitFor(git.asked, "the folder was not checked");
       h.manager.stop(SESSION);
-      writeFileSync(answer, "");
+      git.answer();
       assert.equal(await starting, false);
       assert.deepEqual(h.providers, []);
       assert.match(seen.at(-1)!, /^failed:COMMAND_CANCELLED:/u, "a redelivered command gets the final answer");
-    } finally {
-      process.env.PATH = path;
-    }
+    });
   }, { repository: false });
 });
+
+for (const useWorktree of [false, true]) {
+  test(`a stale restart keeps the worktree another restart is reattaching (useWorktree: ${useWorktree})`,
+    { skip: process.platform === "win32" }, async () => {
+      await withFolder(async (h) => {
+        const path = await stoppedWithWorktree(h);
+        const armed = join(h.root, "armed");
+        const create = h.store.create.bind(h.store);
+        h.store.create = (meta: SessionMeta) => { create(meta); writeFileSync(armed, ""); };
+        await withPausedGit(h, `[ -e '${armed}' ]`, async (git) => {
+          const replaced = h.manager.start(h.spec("worktree", true));
+          await waitFor(git.asked, "the restart did not begin reattaching the worktree");
+          assert.equal(h.store.readMeta(SESSION)!.worktreePending, true);
+          assert.equal(await h.manager.start(h.spec("in_place", useWorktree)), false);
+          assert.match(h.errors().at(-1)!, CONFLICT);
+          assertWorktreeKept(h, path);
+          assert.equal(h.statuses.at(-1)!.worktreePath, path);
+          git.answer();
+          assert.equal(await replaced, false);
+          assertWorktreeKept(h, path);
+        });
+        assert.equal(h.providers.length, 0, "no agent was started");
+        assert.equal(await h.manager.start(h.spec("worktree", true)), true, h.errors().join("; "));
+        assert.deepEqual(h.providers.map((provider) => provider.cwd), [path]);
+      });
+    });
+}
 
 for (const [name, arrange] of [
   ["a folder below a damaged .git directory", (folder: string) => { mkdirSync(join(folder, "..", ".git")); }],

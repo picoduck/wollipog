@@ -2303,6 +2303,9 @@ export class SessionManager {
   private readonly worktreeSelectionRevisions = new Map<string, number>();
   /** The launch generation whose row, with the execution target it was sent, is the stored one (#1353). */
   private readonly attestedLaunches = new Map<string, number>();
+  /** The worktree a launch cleared from the row it wrote and is about to reattach. A launch that replaces
+   * it before then puts the selection back first (#1353). */
+  private readonly clearedSelections = new Map<string, { path: string; branch: string | undefined }>();
   /** Bumped immediately when any create/attach/select request arrives (before `runWorktreeOperation`
    * queues it), so a newer selection waiting behind an in-flight create still supersedes that
    * create's automatic continuation (#4904). */
@@ -9240,6 +9243,17 @@ export class SessionManager {
       !!stored?.worktrees?.some((item) => sameWorktreePath(context, item.path, selected));
   }
 
+  /** Give a session back the worktree that a launch replaced before it settled its folder was about to
+   * reattach. Without it the replacement would find no selection and run in the shared checkout. */
+  private restoreClearedSelection(sessionId: string): SessionMeta | null {
+    const latest = this.store.readMeta(sessionId);
+    const cleared = this.clearedSelections.get(sessionId);
+    this.clearedSelections.delete(sessionId);
+    if (!latest?.worktreePending || latest.worktreePath || !cleared || latest.worktreeBranch !== cleared.branch ||
+        !latest.worktrees?.some((item) => sameWorktreePath(latest.context, item.path, cleared.path))) return latest;
+    return this.store.patchMeta(sessionId, { worktreePath: cleared.path, worktreePending: false });
+  }
+
   private launchTargetError(spec: SessionLaunchSpec, usesWorktree: boolean): string | null {
     return executionTargetLaunchError(
       spec, this.runnerId, this.executionIsolation, this.containerTargets, this.cloudTargets, usesWorktree);
@@ -9343,9 +9357,17 @@ export class SessionManager {
       durable?.failed("session deletion is in progress", "COMMAND_CANCELLED");
       return false;
     }
+    // A launch replaced while it waits below leaves the session's status and log to its replacement.
+    const replacedWhileWaiting = (): boolean => {
+      if (!this.launchWasSuperseded(spec.sessionId, launchGeneration) || this.deleted.has(spec.sessionId) ||
+          this.deleting.has(spec.sessionId) || this.store.isDeleted(spec.sessionId)) return false;
+      durable?.failed("session launch was superseded by a replacement", "COMMAND_CANCELLED");
+      return true;
+    };
     const closing = this.closing.get(spec.sessionId);
     if (closing) {
       await closing.promise;
+      if (replacedWhileWaiting()) return false;
       if (this.closing.get(spec.sessionId) === closing) {
         const message = "the previous provider process could not be confirmed stopped";
         this.emitEvent(spec.sessionId, { kind: "error", message });
@@ -9361,6 +9383,7 @@ export class SessionManager {
     // a driver initialization promise that ignores disposal.
     if (rebinding && !this.active.has(spec.sessionId)) await rebinding.promise;
     if (accountSwitching && !this.active.has(spec.sessionId)) await accountSwitching.promise;
+    if (replacedWhileWaiting()) return false;
     if (!this.launchIsCurrent(spec.sessionId, launchGeneration)) {
       this.emitEvent(spec.sessionId, { kind: "error", message: "session deletion is in progress" });
       this.emitStatus(spec.sessionId, "stopped");
@@ -9372,7 +9395,7 @@ export class SessionManager {
     if (this.store.has(spec.sessionId)) {
       await this.runWorktreeOperation(spec.sessionId, async () => {
         if (!this.launchIsCurrent(spec.sessionId, launchGeneration)) return;
-        const latest = this.store.readMeta(spec.sessionId);
+        const latest = this.restoreClearedSelection(spec.sessionId);
         removedSelectionRecovery = !latest?.worktreePath ? latest?.worktreeRecovery?.detail : undefined;
         remapBlocked = this.runnerOwnedWorktreeBlocksWorkspaceRemap(
           latest,
@@ -9748,6 +9771,10 @@ export class SessionManager {
         meta.claudeUsageCheckpointSeq = 0;
       }
       this.store.create(meta);
+      const cleared = prior?.repoPath === repoPath && agentContextKey(prior.context) === agentContextKey(context)
+        ? prior.worktreePath : null;
+      if (cleared) this.clearedSelections.set(spec.sessionId, { path: cleared, branch: prior!.worktreeBranch });
+      else this.clearedSelections.delete(spec.sessionId);
       if (spec.executionTarget) this.attestedLaunches.set(spec.sessionId, launchGeneration);
       if (!existed) this.noteCreatedCapacityInventorySession(spec.sessionId);
       if (restartBackground && (restartBackground.killed.length || restartBackground.delivering.length ||
@@ -10676,6 +10703,8 @@ export class SessionManager {
   private finishLaunchGeneration(sessionId: string, generation: number): void {
     this.forgetIssueGrant(sessionId, generation);
     if (this.attestedLaunches.get(sessionId) === generation) this.attestedLaunches.delete(sessionId);
+    // Kept for a replacement, which may not have read it yet.
+    if (!this.launchWasSuperseded(sessionId, generation)) this.clearedSelections.delete(sessionId);
     if (this.launchGenerations.get(sessionId) !== generation) return;
     this.launchGenerations.delete(sessionId);
     this.providerHomeWaitLaunches.delete(sessionId);

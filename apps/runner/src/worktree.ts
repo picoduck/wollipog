@@ -1927,7 +1927,9 @@ export async function provenNotGitRepository(repoPath: string, options: Worktree
   }
 }
 
-const GIT_MARKER_ABOVE = `folder=$(cd -P -- "$1" && pwd -P) || exit 1
+// The trailing x keeps a newline that ends the folder's own name, which $(...) would drop.
+const GIT_MARKER_ABOVE = `folder=$(cd -P -- "$1" && pwd -P && printf x) || exit 1
+folder=\${folder%?x}
 while :; do
   if [ -e "$folder/.git" ] || [ -L "$folder/.git" ]; then printf present; exit 0; fi
   if [ "$folder" = / ]; then break; fi
