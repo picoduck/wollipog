@@ -382,7 +382,7 @@ export async function probeWslClaudeCode(
   via: ResolvedBinary["via"],
 ): Promise<ClaudeCodeCapabilities> {
   return probeClaudeCode(
-    (args, timeoutMs) => run("wsl.exe", ["-d", distro, "--exec", launch.command, ...launch.args, ...args], { timeoutMs }),
+    (args, timeoutMs) => run("wsl.exe", ["-d", distro, "--exec", launch.command, ...launch.args, ...args], { timeoutMs, isolated: true }),
     via,
   );
 }

@@ -16,6 +16,7 @@ import { PosixProcessBoundary, terminatePosixProcessBoundaries } from "./posix-p
 import { provenProcessTreeExit, ProviderProcessLedger, spawnAgent, waitForPendingKills } from "./spawn.js";
 import { ReviewWriterRegistry } from "./review-writers.js";
 import { linuxLeaseProcessProbe } from "./provider-home-lease-evidence.js";
+import { run } from "./discovery/resolve.js";
 
 const identity = Object.freeze({ kind: "linux-cgroup-v2" as const, bootId: "boot", mountRoot: "/", cgroupPath: "test/leaf", inode: "42" });
 
@@ -375,6 +376,24 @@ for (const retireFirst of [false, true]) test(`writer callbacks do not lend ${re
   assert.equal(await ledger.prove({ terminate: true }), true);
   assert.equal(registry.retire(token, true), true);
   assert.ok(!member.includes(`/${group.identity.cgroupPath}/`), member);
+});
+
+test("the discovery probe worker launches inside this runner's provider parent and proves a detached helper gone", { skip: process.platform !== "linux" }, async (t) => {
+  if (!requireContainment(t)) return;
+  const directory = mkdtempSync(join(tmpdir(), "wollipog-contained-probe-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const helper = join(directory, "helper");
+  const result = await run(process.execPath, ["-e", `
+    const { spawn } = require("node:child_process"), { readFileSync, writeFileSync } = require("node:fs");
+    process.stdout.write(readFileSync("/proc/self/cgroup", "utf8"));
+    // Without this runner's markers, only the kernel boundary can still find it.
+    writeFileSync(process.env.HELPER, String(spawn("/bin/sleep", ["60"], { detached: true, stdio: "ignore", env: {} }).pid));
+    setTimeout(() => {}, 60000);`], { timeoutMs: 1_500, trackDescendants: true, env: { HELPER: helper } });
+  assert.equal(result.timedOut, true);
+  assert.ok(result.stdout.includes(`/${providerContainmentIdentity()!.cgroupPath}/provider-`), result.stdout);
+  assert.equal(result.provenProcessTreeExit, true);
+  assert.throws(() => process.kill(Number(readFileSync(helper, "utf8")), 0), { code: "ESRCH" });
+  assert.equal(providerContainmentEmpty(), true);
 });
 
 test("successful preparation clears a transient boundary-creation failure", { skip: process.platform !== "linux" }, (t) => {

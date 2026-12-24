@@ -14,6 +14,7 @@ import { join } from "node:path";
 import type { AgentContext, AgentDefinition, AgentDriverKind, AgentModel } from "@wollipog/protocol";
 import { JsonRpcPeer, type RpcError } from "../jsonrpc.js";
 import { killTree, provenProcessTreeExit, type AgentProcess, type SpawnAgentOptions } from "../spawn.js";
+import { runIsolatedProbe } from "./probe-worker-client.js";
 import { spawnDiscoveryProbe } from "./probes.js";
 import type { CodexProbeObserver } from "../codex-probe.js";
 import { run } from "./resolve.js";
@@ -319,7 +320,7 @@ async function readHomeFile(context: AgentContext, rel: string, env: Record<stri
     }
   }
   const r = await run("wsl.exe", ["-d", context.distro, "--exec", "sh", "-c", `cat "$HOME/${rel}" 2>/dev/null`], {
-    timeoutMs: 6000,
+    timeoutMs: 6000, isolated: true,
     maxBuffer: 16 * 1024 * 1024, // models_cache.json is ~200KB; ample headroom
   });
   return r.code === 0 && r.stdout ? r.stdout : null;
@@ -358,18 +359,22 @@ function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): 
   });
 }
 
-/** Query the resolved Codex launch directly. Discovery never exposes a listener; this is local stdio. */
 export const CODEX_DISCOVERY_CLIENT_INFO = {
   name: "wollipog-discovery",
   version: "0.8.0",
 } as const;
 
-async function queryCodexAppServerModels(agent: AgentDefinition, observer: CodexProbeObserver = {}): Promise<AgentModel[]> {
+/** Query the resolved Codex launch directly. Discovery never exposes a listener; this is local stdio.
+ * Runs in the probe worker, so its deadlines never depend on the runner's main event loop. */
+export async function queryCodexAppServerModels(
+  agent: AgentDefinition,
+  deps: { spawn?: typeof spawnDiscoveryProbe; kill?: typeof killTree } & CodexProbeObserver = {},
+): Promise<AgentModel[]> {
   const context = agent.context ?? { kind: "native" as const };
   let completeProof!: (value: boolean) => void;
-  observer.onProcess?.(new Promise<boolean>((resolve) => { completeProof = resolve; }));
+  deps.onProcess?.(new Promise<boolean>((resolve) => { completeProof = resolve; }));
   let child: AgentProcess;
-  try { child = spawnDiscoveryProbe({
+  try { child = (deps.spawn ?? spawnDiscoveryProbe)({
     command: agent.command,
     args: [...(agent.args ?? []), "app-server"],
     cwd: context.kind === "wsl" ? "/" : process.cwd(),
@@ -397,7 +402,7 @@ async function queryCodexAppServerModels(agent: AgentDefinition, observer: Codex
   } finally {
     peer.dispose("model discovery complete");
     let proven = false;
-    try { killTree(child); proven = await provenProcessTreeExit(child); }
+    try { (deps.kill ?? killTree)(child); proven = await provenProcessTreeExit(child); }
     finally { completeProof?.(proven); }
   }
 }
@@ -507,7 +512,8 @@ interface ClaudeModelQueryDeps {
   onProcess?: CodexProbeObserver["onProcess"];
 }
 
-/** Query Claude Code's SDK control initialization without sending a prompt or repository content. */
+/** Query Claude Code's SDK control initialization without sending a prompt or repository content.
+ * Runs in the probe worker, like the Codex query above. */
 export async function queryClaudeModels(
   agent: AgentDefinition,
   deps: ClaudeModelQueryDeps = {},
@@ -624,8 +630,17 @@ export function createAgentModelDiscoverer(deps: AgentModelDiscovererDeps) {
   };
 }
 
+/** The queries' own worst case: initialize plus the whole model list. */
+const MODEL_QUERY_BUDGET_MS = 32_000;
+
+async function queryModels(name: "codex-models" | "claude-models", agent: AgentDefinition, observer: CodexProbeObserver = {}) {
+  const { value } = await runIsolatedProbe(name, { agent }, {
+    timeoutMs: MODEL_QUERY_BUDGET_MS, owned: true, onProcess: observer.onProcess });
+  return value;
+}
+
 export const discoverAgentModels = createAgentModelDiscoverer({
-  queryAppServer: queryCodexAppServerModels,
-  queryClaude: queryClaudeModels,
+  queryAppServer: (agent, observer) => queryModels("codex-models", agent, observer),
+  queryClaude: (agent, observer) => queryModels("claude-models", agent, observer),
   fallback: discoverModels,
 });

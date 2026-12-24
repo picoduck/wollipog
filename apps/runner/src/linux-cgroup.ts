@@ -4,7 +4,7 @@ import { accessSync, closeSync, constants, fstatSync, lstatSync, mkdirSync, open
 import { posix } from "node:path";
 import type { Readable } from "node:stream";
 import { getSystemErrorName } from "node:util";
-import { linuxCgroupHelper } from "./linux-cgroup-helper.js";
+import { adoptLinuxCgroupHelper, linuxCgroupHelper, linuxCgroupHelperPin, type LinuxCgroupHelperPin } from "./linux-cgroup-helper.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 
 export type ProviderProcessProofStandard = "linux-cgroup-v2" | "marker-parent-links";
@@ -252,7 +252,8 @@ function hasDelegation(mount: CgroupLocation, helper: string): boolean {
 
 let helperDataDirectory: string | undefined;
 
-function openCgroup(path: string, mount: CgroupLocation, bootId: string): {
+/** `adopted` reopens an existing, possibly populated cgroup, which must still be that directory. */
+function openCgroup(path: string, mount: CgroupLocation, bootId: string, adopted?: Readonly<LinuxCgroupIdentity>): {
   directoryFd: number; identity: Readonly<LinuxCgroupIdentity>; io: LinuxCgroupBoundaryIo;
 } {
   const directoryFd = openSync(path, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
@@ -272,9 +273,12 @@ function openCgroup(path: string, mount: CgroupLocation, bootId: string): {
       if (!match) throw new Error("unverifiable cgroup events");
       return match[1] === "1";
     };
-    if (populated()) throw new Error("new cgroup populated");
+    if (populated() && !adopted) throw new Error("new cgroup populated");
     const identity = Object.freeze({ kind: "linux-cgroup-v2" as const, bootId,
       mountRoot: mount.mountRoot, cgroupPath: posix.relative(mount.mountPoint, path), inode: initial.ino.toString() });
+    if (adopted && (identity.inode !== adopted.inode || identity.cgroupPath !== adopted.cgroupPath)) {
+      throw new Error("adopted cgroup identity changed");
+    }
     const io: LinuxCgroupBoundaryIo = {
       populated,
       term: () => {
@@ -375,6 +379,35 @@ export function providerContainmentIdentity(dataDirectory?: string): Readonly<Li
     report({ proofStandard: "marker-parent-links", reason: "cgroup-unavailable" });
     return undefined;
   }
+}
+
+/** The main thread's selected containment, as data for the discovery probe worker. */
+export interface ProviderContainmentHandle {
+  mount: CgroupLocation;
+  bootId: string;
+  identity: Readonly<LinuxCgroupIdentity>;
+  unit?: Readonly<LinuxCgroupIdentity>;
+  helper: LinuxCgroupHelperPin;
+}
+
+/** Select containment on the main thread if needed. Null means this host has none. */
+export function providerContainmentHandle(): ProviderContainmentHandle | null {
+  if (!providerContainmentIdentity() || !instance) return null;
+  linuxCgroupHelper(helperDataDirectory);
+  return { mount: instance.mount, bootId: instance.bootId, identity: instance.identity,
+    ...(instance.unit ? { unit: instance.unit } : {}), helper: linuxCgroupHelperPin()! };
+}
+
+/** Launch from a worker thread inside the main thread's provider parent. A worker never selects its
+ * own: leases record the main thread's identity, so a second parent would hide live descendants
+ * from every later proof. The main thread keeps sole ownership of removing the parent. */
+export function adoptProviderContainment(handle: ProviderContainmentHandle | null): void {
+  if (handle) adoptLinuxCgroupHelper(handle.helper);
+  if (instance !== undefined) return;
+  if (!handle) { instance = null; return; }
+  const { io } = openCgroup(handle.mount.directory, handle.mount, handle.bootId, handle.identity);
+  instance = { mount: handle.mount, bootId: handle.bootId, identity: handle.identity, unit: handle.unit, io };
+  status = { proofStandard: "linux-cgroup-v2", reason: "available" };
 }
 
 export function prepareLinuxCgroupLaunch(): LinuxCgroupLaunch | undefined {

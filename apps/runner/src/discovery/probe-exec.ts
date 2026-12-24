@@ -1,0 +1,155 @@
+import { execFile } from "node:child_process";
+import { startCodexProbe } from "../codex-probe.js";
+import type { AgentProcess } from "../spawn.js";
+import { windowsCommandSpec } from "../windows-cmd.js";
+import { discoveryStopped, trackDiscoveryProbe } from "./probes.js";
+
+/** How a probe ended, as seen by the thread that ran it.
+ * - `completed`: the process exited by itself in time. `exitCode` says how; nonzero is still an answer.
+ * - `timed_out`: still running at its deadline, then terminated.
+ * - `spawn_failed`: the command never started, so it says nothing about the installation's contents.
+ * - `output_limit`: terminated for exceeding its output bound.
+ * - `protocol_failed`: an interactive probe answered wrongly, or exited before answering.
+ * - `cancelled`: discovery stopped (runner shutdown) before the probe ended.
+ * - `worker_failed`: the probe worker itself died, so no process result was observed. */
+export type ProbeOutcome = "completed" | "timed_out" | "spawn_failed" | "output_limit" | "protocol_failed" |
+  "cancelled" | "worker_failed";
+
+/** Safe to log: never a path, argument, environment value or output. */
+export interface ProbeReport {
+  outcome: ProbeOutcome;
+  /** Null when the process was terminated, signalled or never started. */
+  exitCode: number | null;
+  /** Spawn to process exit (or to termination). Excludes waiting for the main thread. */
+  executionMs: number;
+  /** How long the finished result waited for the main thread to take it. Never affects `outcome`. */
+  deliveryDelayMs: number;
+}
+
+export interface ExecResult {
+  code: number | null;
+  stdout: string;
+  stderr: string;
+  timedOut?: boolean;
+  /** String error from execFile (ENOENT, max-buffer, etc.); numeric exit codes omit it. */
+  errorCode?: string;
+  provenProcessTreeExit?: boolean;
+  /** Present when the probe worker ran the command (see `run`'s `trackDescendants`/`isolated`). */
+  probe?: ProbeReport;
+}
+
+export interface ExecOptions {
+  timeoutMs: number;
+  maxBuffer: number;
+  env: NodeJS.ProcessEnv;
+  encoding?: BufferEncoding;
+}
+
+type Observed = ExecResult & { probe: ProbeReport };
+
+const elapsed = (from: number, to = performance.now()) => Math.max(0, Math.round(to - from));
+
+export function cancelledExecResult(): Observed {
+  return { code: 1, stdout: "", stderr: "", errorCode: "ECANCELED",
+    probe: { outcome: "cancelled", exitCode: null, executionMs: 0, deliveryDelayMs: 0 } };
+}
+
+/** execFile as a promise that never rejects. It owns only the root process. */
+export function execUntracked(
+  file: string, args: string[], opts: ExecOptions, onSpawn?: (child: AgentProcess) => void,
+): Promise<Observed> {
+  return new Promise((resolve) => {
+    const startedAt = performance.now();
+    let spec;
+    try {
+      spec = windowsCommandSpec(file, args);
+    } catch (error) {
+      resolve({ code: 1, stdout: "", stderr: (error as Error).message, errorCode: "EINVAL",
+        probe: { outcome: "spawn_failed", exitCode: null, executionMs: 0, deliveryDelayMs: 0 } });
+      return;
+    }
+    const child = execFile(
+      spec.file,
+      spec.args,
+      {
+        timeout: opts.timeoutMs,
+        windowsHide: true,
+        env: opts.env,
+        encoding: opts.encoding ?? "utf8",
+        // Default execFile maxBuffer is 1 MB — way too small for catting agent transcripts; let
+        // callers raise it so large reads don't silently fail with ENOBUFS.
+        maxBuffer: opts.maxBuffer,
+        ...(spec.windowsVerbatimArguments ? { windowsVerbatimArguments: true, argv0: spec.argv0 } : {}),
+      },
+      (err, stdout, stderr) => {
+        const detail = err as (NodeJS.ErrnoException & { killed?: boolean }) | null;
+        const stringErrorCode = typeof detail?.code === "string" ? detail.code : undefined;
+        const timedOut = detail?.code === "ETIMEDOUT" || (detail?.killed === true && !stringErrorCode);
+        const code = err && typeof (err as { code?: unknown }).code === "number" ? ((err as { code: number }).code) : err ? 1 : 0;
+        const outcome: ProbeOutcome = stringErrorCode === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER" ? "output_limit"
+          : timedOut ? "timed_out" : stringErrorCode ? "spawn_failed" : "completed";
+        resolve({
+          code,
+          stdout: String(stdout ?? ""),
+          stderr: String(stderr ?? ""),
+          ...(timedOut ? { timedOut: true } : {}),
+          ...(stringErrorCode && stringErrorCode !== "ETIMEDOUT" ? { errorCode: stringErrorCode } : {}),
+          probe: { outcome, exitCode: outcome === "completed" ? child.exitCode : null,
+            executionMs: elapsed(startedAt), deliveryDelayMs: 0 },
+        });
+      },
+    );
+    onSpawn?.(child as AgentProcess);
+  });
+}
+
+/** Run a command that may be a configured wrapper: end its entire process tree before returning,
+ * and report whether that tree is proven gone. */
+export async function execTracked(
+  command: string, args: string[], opts: ExecOptions, descendantMarker?: string,
+): Promise<Observed> {
+  const startedAt = performance.now();
+  let probe: ReturnType<typeof startCodexProbe>;
+  try { probe = startCodexProbe({ command, args, cwd: process.cwd(), env: opts.env, descendantMarker }); }
+  catch (error) { return { code: 1, stdout: "", stderr: "", errorCode: (error as NodeJS.ErrnoException).code ?? "SPAWN_FAILED",
+    provenProcessTreeExit: false, probe: { outcome: "spawn_failed", exitCode: null, executionMs: 0, deliveryDelayMs: 0 } }; }
+  const { child } = probe;
+  // Without an injected spawner startCodexProbe always returns an AgentProcess.
+  trackDiscoveryProbe(child as AgentProcess);
+  const result = await new Promise<Observed>((resolve) => {
+    const stdout: Buffer[] = [];
+    const stderr: Buffer[] = [];
+    const bytes = [0, 0];
+    let settled = false;
+    let exitedAt: number | undefined;
+    child.once("exit", () => { exitedAt = performance.now(); });
+    const finish = (outcome: ProbeOutcome, detail: Omit<ExecResult, "stdout" | "stderr">) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve({ ...detail, stdout: Buffer.concat(stdout).toString("utf8"), stderr: Buffer.concat(stderr).toString("utf8"),
+        probe: { outcome, exitCode: outcome === "completed" ? child.exitCode : null,
+          executionMs: elapsed(startedAt, exitedAt), deliveryDelayMs: 0 } });
+    };
+    // Timers run before I/O. If this thread was itself descheduled past the deadline, take the
+    // completion that is already waiting before calling the process late.
+    const timer = setTimeout(() => setImmediate(() => finish("timed_out", { code: 1, timedOut: true })), opts.timeoutMs);
+    for (const [index, stream, chunks] of [[0, child.stdout, stdout], [1, child.stderr, stderr]] as const) {
+      stream?.on("data", (chunk: Buffer) => {
+        if (settled) return;
+        const remaining = opts.maxBuffer - bytes[index]!;
+        chunks.push(chunk.subarray(0, Math.max(0, remaining)));
+        bytes[index]! += chunk.length;
+        if (bytes[index]! > opts.maxBuffer) finish("output_limit", { code: 1, errorCode: "ERR_CHILD_PROCESS_STDIO_MAXBUFFER" });
+      });
+    }
+    child.once("error", (error: NodeJS.ErrnoException) => finish("spawn_failed", { code: 1, errorCode: error.code ?? "SPAWN_FAILED" }));
+    child.once("close", (code) => {
+      if (code === null && discoveryStopped()) finish("cancelled", { code: 1, errorCode: "ECANCELED" });
+      else finish("completed", { code: code ?? 1 });
+    });
+    child.stdin?.on("error", () => {});
+    child.stdin?.end();
+  });
+  return { ...result, provenProcessTreeExit: await probe.finish() };
+}

@@ -134,6 +134,9 @@ jobs:
       - name: Verify Native Isolation Adapter
         run: node --import tsx --test apps/runner/src/execution-isolation.test.ts apps/runner/src/runner-data-dir.test.ts apps/runner/src/spawn.test.ts apps/runner/src/linux-cgroup.test.ts
 
+      - name: Verify Discovery Probe Worker
+        run: node --import tsx --test apps/runner/src/discovery/probe-worker.test.ts apps/runner/src/discovery/probe-worker-shutdown.test.ts
+
       - name: Verify Guard Parameter Operators
         run: node --import tsx --test apps/runner/src/managed-worktree-parameter-operators.test.ts
 
@@ -173,6 +176,10 @@ jobs:
             node apps/runner/scripts/verify-account-config-windows-helper.mjs --packaged
           fi
           node apps/runner/scripts/verify-provider-home-worker-binary.mjs --packaged
+
+      - name: Verify Packaged Discovery Probe Worker
+        timeout-minutes: 3
+        run: node apps/runner/scripts/verify-discovery-probe-worker-binary.mjs --packaged
 
       - name: Verify Darwin Profile Creation Conformance
         if: matrix.os == 'macos-latest'

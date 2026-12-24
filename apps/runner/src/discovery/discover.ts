@@ -11,15 +11,13 @@ import { withProviderCommandHomeWriteSeparation } from "../provider-command-home
 import { join } from "node:path";
 import { agentContextKey, CODEX_EXEC_RETIRED_CONFIG_REASON, isRetiredCodexExec } from "@wollipog/protocol";
 import type {
-  AcpRuntimeCapabilities,
   AgentCapabilities,
   AgentContext,
   AgentDefinition,
   AgentDriverKind,
   AgentSlashCommand,
 } from "@wollipog/protocol";
-import { AcpClient } from "../acp.js";
-import { spawnDiscoveryProbe } from "./probes.js";
+import { runIsolatedProbe } from "./probe-worker-client.js";
 import type { CodexProbeObserver } from "../codex-probe.js";
 import { capabilitiesFor } from "../catalog.js";
 import {
@@ -77,64 +75,45 @@ export async function probeConfiguredAcpAgent(
     };
   }
 
-  let exited = false;
-  let spawnFailed = false;
-  let capabilities: AcpRuntimeCapabilities | undefined;
-  let client: AcpClient | undefined;
-  let timer: NodeJS.Timeout | undefined;
-  let timedOut = false;
+  const processes: Promise<boolean>[] = [];
   let authorization: Awaited<ReturnType<NonNullable<ConfiguredAcpProbeOptions["authorize"]>>> | undefined;
   let admitted = false;
   try {
     if (!options.authorize) throw new Error("provider-HOME ownership admission unavailable");
     authorization = await options.authorize(agent, env);
     admitted = true;
-    client = new AcpClient({
+    const timeoutMs = options.timeoutMs ?? CONFIGURED_ACP_PROBE_TIMEOUT_MS;
+    const { value: result } = await runIsolatedProbe("acp-initialize", {
       command: agent.command,
       args: [...(agent.args ?? [])],
       cwd: options.cwd ?? process.cwd(),
       env: authorization.env ?? env,
       context,
-      initializeOnly: true,
-    }, {
-      onEvent: () => {},
-      onStderr: (text) => { if (text.startsWith("spawn error:")) spawnFailed = true; },
-      onExit: () => { exited = true; },
-      onAcpCapabilities: (value) => { capabilities = value; },
-    }, { spawn: spawnDiscoveryProbe });
-    await Promise.race([
-      client.initialize(),
-      new Promise<never>((_, reject) => {
-        timer = setTimeout(() => {
-          timedOut = true;
-          reject(new Error("configured ACP probe timed out"));
-        }, options.timeoutMs ?? CONFIGURED_ACP_PROBE_TIMEOUT_MS);
-      }),
-    ]);
+      timeoutMs,
+    }, { timeoutMs, owned: true, onProcess: (proof) => processes.push(proof) });
+    if (!result.ok) return { ...agent, env: {}, available: false, unavailableReason: ACP_PROBE_FAILURES[result.reason] };
     return {
       ...agent,
       env: {},
       available: true,
       unavailableReason: undefined,
-      ...(capabilities ? { acp: capabilities } : {}),
+      ...(result.capabilities ? { acp: result.capabilities } : {}),
     };
   } catch {
-    const unavailableReason = !admitted
-      ? "Provider HOME ownership could not be established for this configured discovery probe. Preserve lease evidence and check the runner's provider-HOME recovery diagnostics."
-      : spawnFailed
-      ? "The configured command was not found or could not be started in this execution context."
-      : exited
-        ? "The configured launch exited before completing an ACP initialize probe. Check its command and arguments."
-        : timedOut
-          ? "The configured launch did not complete an ACP initialize probe before the timeout."
-          : "The configured launch did not return a valid ACP initialize response.";
-    return { ...agent, env: {}, available: false, unavailableReason };
+    return { ...agent, env: {}, available: false, unavailableReason: admitted
+      ? "The runner could not complete an ACP initialize probe of the configured launch. Rediscover agents to try again."
+      : "Provider HOME ownership could not be established for this configured discovery probe. Preserve lease evidence and check the runner's provider-HOME recovery diagnostics." };
   } finally {
-    if (timer) clearTimeout(timer);
-    client?.dispose();
-    if (authorization) await authorization.settle(client ? [client.proveProcessTreeGone().catch(() => false)] : [Promise.resolve(false)]);
+    if (authorization) await authorization.settle(processes);
   }
 }
+
+const ACP_PROBE_FAILURES = {
+  spawn_failed: "The configured command was not found or could not be started in this execution context.",
+  exited: "The configured launch exited before completing an ACP initialize probe. Check its command and arguments.",
+  timed_out: "The configured launch did not complete an ACP initialize probe before the timeout.",
+  invalid_response: "The configured launch did not return a valid ACP initialize response.",
+} as const;
 
 /** Probe configured ACP entries independently so one missing environment reference or broken
  * adapter cannot suppress discovery for the rest of the runner. */
@@ -316,7 +295,7 @@ async function wslSlashCommands(distro: string, driver: AgentDriverKind): Promis
   const out: AgentSlashCommand[] = [];
   for (const { dir, source } of commandDirectoriesForDriver(driver)) {
     const r = await run("wsl.exe", ["-d", distro, "--exec", "sh", "-c", `ls "$HOME/${dir}"/*.md 2>/dev/null`], {
-      timeoutMs: 6000,
+      timeoutMs: 6000, isolated: true,
     });
     for (const line of r.stdout.split(/\r?\n/)) {
       const m = line.trim().match(/([^/\\]+)\.md$/);
@@ -346,7 +325,7 @@ async function probeWslSafeLauncher(distro: string, nodeRuntime: string | undefi
     "done",
     "/usr/bin/bwrap --help",
   ].join("\n");
-  const result = await run("wsl.exe", ["-d", distro, "--exec", "sh", "-c", script, "wollipog-probe", nodeRuntime], { timeoutMs: 5_000 });
+  const result = await run("wsl.exe", ["-d", distro, "--exec", "sh", "-c", script, "wollipog-probe", nodeRuntime], { timeoutMs: 5_000, isolated: true });
   if (result.code !== 0) return null;
   const help = `${result.stdout}\n${result.stderr}`;
   return ["--bind-fd", "--ro-bind-fd"].every((flag) => help.includes(flag))
@@ -682,9 +661,9 @@ async function wslProbe(
   launch: ResolvedLaunch,
 ): Promise<{ version?: string; authStatus: AuthStatus }> {
   const [v, a] = await Promise.all([
-    run("wsl.exe", ["-d", distro, "--exec", launch.command, ...launch.args, "--version"], { timeoutMs: 8000 }),
+    run("wsl.exe", ["-d", distro, "--exec", launch.command, ...launch.args, "--version"], { timeoutMs: 8000, isolated: true }),
     k.authFile
-      ? run("wsl.exe", ["-d", distro, "--exec", "sh", "-c", `test -f "$HOME/${k.authFile}"`], { timeoutMs: 6000 })
+      ? run("wsl.exe", ["-d", distro, "--exec", "sh", "-c", `test -f "$HOME/${k.authFile}"`], { timeoutMs: 6000, isolated: true })
       : Promise.resolve({ code: 2, stdout: "", stderr: "" }),
   ]);
   return {
@@ -915,7 +894,7 @@ export async function discoverAgents(options: Pick<ConfiguredAcpProbeOptions, "a
         const [baseProbe, slash, nodeVersion, safeLauncher] = await Promise.all([
           k.bin === "claude" ? probeWslClaudeCode(distro, bin.launch, bin.via) : wslProbe(distro, k, bin.launch),
           wslSlashCommands(distro, k.driver),
-          node ? run("wsl.exe", ["-d", distro, "--exec", node.launch.command, ...node.launch.args, "--version"], { timeoutMs: 5_000 }) : null,
+          node ? run("wsl.exe", ["-d", distro, "--exec", node.launch.command, ...node.launch.args, "--version"], { timeoutMs: 5_000, isolated: true }) : null,
           probeWslSafeLauncher(distro, node?.launch.command),
         ]);
         const agentControlRuntime = supportedWslAgentControlNodeRuntime(

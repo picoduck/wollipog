@@ -95,11 +95,15 @@ The **Validate Runner Bundle** step in `ci.yml` builds the complete unsigned Lin
 runner SEA (including injection), then runs the provisioning self-test against that executable.
 It also invokes `--managed-worktree-guard` from a foreign working directory and requires a real
 deny document for destructive worktree removal, exit code 2 for malformed input, and an ordinary
-command to pass. Missing output, crashes and timeouts fail the step. This runs in **Typecheck &
+command to pass. It then starts the daemon with fake provider commands, blocks its main thread past a
+version probe's deadline, and requires the version to be advertised anyway
+([Discovery Probe Worker](discovery-probe-worker.md)). Missing output, crashes and timeouts fail the
+step. This runs in **Typecheck &
 Bundles**, a dependency of the required **Typecheck, Test & Sidecar Bundle** aggregator, on PRs,
 merge groups and rolling main validation; it is not an advisory Platform Isolation check.
 To repeat locally after `pnpm --filter @wollipog/runner build:binary`, run
-`node --import tsx apps/runner/scripts/verify-managed-worktree-guard-binary.mjs <absolute-runner-binary>`.
+`node --import tsx apps/runner/scripts/verify-managed-worktree-guard-binary.mjs <absolute-runner-binary>` and
+`node apps/runner/scripts/verify-discovery-probe-worker-binary.mjs <runner-binary>`.
 The same guard smoke also runs in **Verify Windows Packaged Guard** in `platform-isolation.yml`,
 reusing the Windows x64 SEA built by **Verify Windows Release CLI Dispatch**. That workflow is
 advisory, so its Windows result must be checked separately before claiming Windows verification.

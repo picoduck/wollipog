@@ -201,6 +201,6 @@ export async function probeWslCodexAppServer(
   version: string | undefined,
 ): Promise<CodexAppServerCapabilities> {
   const probe = wslCodexAppServerProbeArgs(distro, launch);
-  const result = await run(probe.command, probe.args, { timeoutMs: 10000, maxBuffer: 256 * 1024 });
+  const result = await run(probe.command, probe.args, { timeoutMs: 10000, maxBuffer: 256 * 1024, isolated: true });
   return interpretCodexAppServerProbe(version, result);
 }

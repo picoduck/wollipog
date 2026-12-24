@@ -5,21 +5,21 @@
  * directory scan → a login-shell fallback to find them anyway. The login shell is NOT
  * enough for nvm on stock Ubuntu: the installer appends its init to ~/.bashrc BELOW
  * the interactive-only early return, so `bash -lc` never sees it — hence the explicit
- * ~/.nvm/versions scan. All probes use execFile (no shell) with a timeout so one hung
- * lookup can't stall discovery.
+ * ~/.nvm/versions scan. Every probe runs without a shell, on the discovery probe
+ * worker, with a timeout so one hung lookup can't stall discovery.
  */
 
-import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { accessSync, closeSync, constants, existsSync, openSync, readdirSync, readSync, realpathSync, statSync } from "node:fs";
 import { homedir, platform } from "node:os";
 import { delimiter, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { agentContextKey, type AgentContext } from "@wollipog/protocol";
-import { windowsCommandSpec } from "../windows-cmd.js";
-import { startCodexProbe } from "../codex-probe.js";
-import type { AgentProcess } from "../spawn.js";
-import { discoveryStopped, trackDiscoveryProbe } from "./probes.js";
 import type { CodexProbeObserver } from "../codex-probe.js";
+import { cancelledExecResult, execUntracked, type ExecResult } from "./probe-exec.js";
+import { DiscoveryProbeError, probeCommandLabel, runIsolatedProbe } from "./probe-worker-client.js";
+import { discoveryStopped } from "./probes.js";
+
+export type { ExecResult, ProbeOutcome, ProbeReport } from "./probe-exec.js";
 
 const isWindows = platform() === "win32";
 
@@ -49,119 +49,41 @@ export interface ResolvedBinary {
   identity?: string;
 }
 
-export interface ExecResult {
-  code: number | null;
-  stdout: string;
-  stderr: string;
-  timedOut?: boolean;
-  /** String error from execFile (ENOENT, max-buffer, etc.); numeric exit codes omit it. */
-  errorCode?: string;
-  provenProcessTreeExit?: boolean;
-}
-
-/** Promise wrapper over execFile that never rejects — resolves with code/stdout/stderr. */
-export function run(
+/** Run a command without ever rejecting — resolves with code/stdout/stderr.
+ *
+ * Discovery passes `trackDescendants` (provider code, whose whole tree must end) or `isolated` (a
+ * plain lookup such as `command -v`). Both run on the discovery probe worker, so a congested main
+ * event loop delays the answer but cannot turn a finished command into a timeout. The result then
+ * carries `probe`, a typed account of how it ended. Other callers keep an in-thread execFile. */
+export async function run(
   file: string,
   args: string[],
   opts: { timeoutMs?: number; env?: Record<string, string>; replaceEnv?: boolean; maxBuffer?: number;
-    trackDescendants?: boolean } & CodexProbeObserver = {},
+    encoding?: BufferEncoding; trackDescendants?: boolean; isolated?: boolean } & CodexProbeObserver = {},
 ): Promise<ExecResult> {
-  if (opts.trackDescendants && discoveryStopped()) {
-    return Promise.resolve({ code: 1, stdout: "", stderr: "", errorCode: "ECANCELED" });
+  const options = {
+    timeoutMs: opts.timeoutMs ?? 5000,
+    maxBuffer: opts.maxBuffer ?? 1024 * 1024,
+    env: opts.env ? (opts.replaceEnv ? opts.env : { ...process.env, ...opts.env }) : { ...process.env },
+    ...(opts.encoding ? { encoding: opts.encoding } : {}),
+  };
+  if (!opts.trackDescendants && !opts.isolated) {
+    const { probe: _inThread, ...result } = await execUntracked(file, args, options);
+    return result;
   }
-  if (opts.trackDescendants && !isWindows) return runTrackedDiscoveryProbe(file, args, opts);
-  return new Promise((resolve) => {
-    let spec;
-    try {
-      spec = windowsCommandSpec(file, args);
-    } catch (error) {
-      resolve({ code: 1, stdout: "", stderr: (error as Error).message, errorCode: "EINVAL" });
-      return;
-    }
-    const child = execFile(
-      spec.file,
-      spec.args,
-      {
-        timeout: opts.timeoutMs ?? 5000,
-        windowsHide: true,
-        env: opts.env ? (opts.replaceEnv ? opts.env : { ...process.env, ...opts.env }) : process.env,
-        // Default execFile maxBuffer is 1 MB — way too small for catting agent transcripts; let
-        // callers raise it so large reads don't silently fail with ENOBUFS.
-        maxBuffer: opts.maxBuffer ?? 1024 * 1024,
-        ...(spec.windowsVerbatimArguments ? { windowsVerbatimArguments: true, argv0: spec.argv0 } : {}),
-      },
-      (err, stdout, stderr) => {
-        const detail = err as (NodeJS.ErrnoException & { killed?: boolean }) | null;
-        const stringErrorCode = typeof detail?.code === "string" ? detail.code : undefined;
-        const timedOut = detail?.code === "ETIMEDOUT" || (detail?.killed === true && !stringErrorCode);
-        const code = err && typeof (err as { code?: unknown }).code === "number" ? ((err as { code: number }).code) : err ? 1 : 0;
-        resolve({
-          code,
-          stdout: String(stdout ?? ""),
-          stderr: String(stderr ?? ""),
-          ...(timedOut ? { timedOut: true } : {}),
-          ...(stringErrorCode && stringErrorCode !== "ETIMEDOUT" ? { errorCode: stringErrorCode } : {}),
-        });
-      },
-    );
-    // Windows execFile always pipes all three streams. POSIX uses startCodexProbe below.
-    if (opts.trackDescendants) trackDiscoveryProbe(child as AgentProcess);
-    opts.onProcess?.(Promise.resolve(false));
-  });
-}
-
-/** Codex version/help discovery can execute a configured wrapper too. Keep its output/deadline
- * contract while ending the entire ownerless boundary before discovery returns. */
-async function runTrackedDiscoveryProbe(
-  command: string, args: string[], opts: { timeoutMs?: number; env?: Record<string, string>; replaceEnv?: boolean; maxBuffer?: number } & CodexProbeObserver,
-): Promise<ExecResult> {
-  const timeoutMs = opts.timeoutMs ?? 5000;
-  const maxBuffer = opts.maxBuffer ?? 1024 * 1024;
-  const env = opts.env ? (opts.replaceEnv ? opts.env : { ...process.env, ...opts.env }) : process.env;
-  let probe: ReturnType<typeof startCodexProbe>;
-  try { probe = startCodexProbe({ command, args, cwd: process.cwd(), env, onProcess: opts.onProcess }); }
-  catch (error) { return { code: 1, stdout: "", stderr: "", errorCode: (error as NodeJS.ErrnoException).code ?? "SPAWN_FAILED",
-    provenProcessTreeExit: false }; }
-  const { child } = probe;
-  // Without an injected spawner startCodexProbe always returns an AgentProcess.
-  trackDiscoveryProbe(child as AgentProcess);
-  const result = await new Promise<ExecResult>((resolve) => {
-    const stdout: Buffer[] = [];
-    const stderr: Buffer[] = [];
-    const bytes = [0, 0];
-    let settled = false;
-    const finish = (detail: Omit<ExecResult, "stdout" | "stderr">) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      resolve({ ...detail, stdout: Buffer.concat(stdout).toString("utf8"), stderr: Buffer.concat(stderr).toString("utf8") });
-    };
-    const timer = setTimeout(() => finish({ code: 1, timedOut: true }), timeoutMs);
-    for (const [index, stream, chunks] of [[0, child.stdout, stdout], [1, child.stderr, stderr]] as const) {
-      stream?.on("data", (chunk: Buffer) => {
-        if (settled) return;
-        const remaining = maxBuffer - bytes[index]!;
-        chunks.push(chunk.subarray(0, Math.max(0, remaining)));
-        bytes[index]! += chunk.length;
-        if (bytes[index]! > maxBuffer) finish({ code: 1, errorCode: "ERR_CHILD_PROCESS_STDIO_MAXBUFFER" });
-      });
-    }
-    child.once("error", (error: NodeJS.ErrnoException) => finish({ code: 1, errorCode: error.code ?? "SPAWN_FAILED" }));
-    child.once("close", (code) => finish({ code: code ?? 1 }));
-    child.stdin?.on("error", () => {});
-    child.stdin?.end();
-  });
-  return { ...result, provenProcessTreeExit: await probe.finish() };
-}
-
-/** Like run(), but returns raw stdout bytes (for UTF-16LE output like `wsl --list`). */
-function runBuffer(file: string, args: string[], timeoutMs = 6000): Promise<{ code: number; stdout: Buffer }> {
-  return new Promise((resolve) => {
-    execFile(file, args, { timeout: timeoutMs, windowsHide: true, encoding: "buffer" }, (err, stdout) => {
-      const code = err && typeof (err as { code?: unknown }).code === "number" ? (err as { code: number }).code : err ? 1 : 0;
-      resolve({ code, stdout: (stdout as unknown as Buffer) ?? Buffer.alloc(0) });
-    });
-  });
+  // Nothing was launched, so there is no process for the caller's HOME reference to wait for.
+  if (discoveryStopped()) return cancelledExecResult();
+  const tracked = opts.trackDescendants === true;
+  try {
+    const { value, report } = await runIsolatedProbe("exec", { command: file, args, tracked, options }, {
+      timeoutMs: options.timeoutMs, owned: tracked, command: probeCommandLabel(file, args), onProcess: opts.onProcess });
+    return { ...value, probe: report };
+  } catch (error) {
+    if (!(error instanceof DiscoveryProbeError)) throw error;
+    const { outcome } = error.report;
+    return { code: 1, stdout: "", stderr: "", provenProcessTreeExit: false, probe: error.report,
+      errorCode: outcome === "cancelled" ? "ECANCELED" : outcome === "worker_failed" ? "PROBE_WORKER_FAILED" : "SPAWN_FAILED" };
+  }
 }
 
 /** First non-empty line of text (trimmed), or "". */
@@ -401,7 +323,7 @@ export async function resolveNativeCandidates(name: string, onlyDirectory?: stri
 
   // Windows can resolve executables through its own search rules beyond the literal PATH scan.
   if (isWindows) {
-    const r = await run("where.exe", [name], { timeoutMs: 4000 });
+    const r = await run("where.exe", [name], { timeoutMs: 4000, isolated: true });
     if (r.code === 0) for (const path of r.stdout.split(/\r?\n/)) {
       if (/\.(?:exe|cmd|bat)$/i.test(path.trim())) add(path.trim(), "path");
     }
@@ -415,7 +337,7 @@ export async function resolveNativeCandidates(name: string, onlyDirectory?: stri
 
   // A login shell may reveal a custom install directory absent from the runner's PATH.
   if (!isWindows) {
-    const r = await run("/bin/sh", ["-lc", `command -v ${name}`], { timeoutMs: 6000 });
+    const r = await run("/bin/sh", ["-lc", `command -v ${name}`], { timeoutMs: 6000, isolated: true });
     const hit = firstLine(r.stdout);
     if (r.code === 0) add(hit, "login-shell");
   }
@@ -483,10 +405,10 @@ export async function resolveNative(name: string): Promise<ResolvedBinary | null
 export async function listWslDistros(): Promise<string[]> {
   if (!isWindows) return [];
   // `wsl.exe --list --quiet` emits one distro name per line as UTF-16LE (with a BOM).
-  // Decode the raw bytes losslessly — names can be non-ASCII or contain spaces.
-  const r = await runBuffer("wsl.exe", ["--list", "--quiet"], 6000);
+  // Decode losslessly — names can be non-ASCII or contain spaces.
+  const r = await run("wsl.exe", ["--list", "--quiet"], { timeoutMs: 6000, encoding: "utf16le", isolated: true });
   if (r.code !== 0) return [];
-  const text = r.stdout.toString("utf16le").replace(/^﻿/, "");
+  const text = r.stdout.replace(/^﻿/, "");
   return text
     .split(/\r?\n/)
     .map((l) => l.trim()) // trim only — do NOT strip internal spaces
@@ -536,9 +458,9 @@ export async function resolveInWslCandidates(distro: string, name: string): Prom
   };
   // Preserve the legacy login-shell default. A plain WSL PATH may expose an older /usr/bin
   // executable while the user's profile intentionally selects a newer manager installation.
-  const login = await run("wsl.exe", ["-d", distro, "--exec", "bash", "-lc", `command -v ${name}`], { timeoutMs: 8000 });
+  const login = await run("wsl.exe", ["-d", distro, "--exec", "bash", "-lc", `command -v ${name}`], { timeoutMs: 8000, isolated: true });
   if (login.code === 0) add(firstLine(login.stdout), "login-shell");
-  const scan = await run("wsl.exe", wslCandidateScanArgs(distro, name), { timeoutMs: 8000 });
+  const scan = await run("wsl.exe", wslCandidateScanArgs(distro, name), { timeoutMs: 8000, isolated: true });
   if (scan.code === 0) {
     for (const line of scan.stdout.split(/\r?\n/)) {
       const tab = line.indexOf("\t");
@@ -553,7 +475,7 @@ export async function resolveInWslCandidates(distro: string, name: string): Prom
 
   const unique = new Map<string, ResolvedBinary>();
   for (const hit of found) {
-    const inspected = await run("wsl.exe", wslInspectArgs(distro, hit.path), { timeoutMs: 8000 });
+    const inspected = await run("wsl.exe", wslInspectArgs(distro, hit.path), { timeoutMs: 8000, isolated: true });
     if (inspected.code !== 0) continue;
     const lines = inspected.stdout.split(/\r?\n/).map((line) => line.trim());
     const [realPath, shebang] = lines;

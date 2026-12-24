@@ -70,6 +70,15 @@ await build({
   outfile: guardWorker, legalComments: "none", logLevel: "info",
 });
 
+// Discovery probes run off the daemon's main event loop, so its congestion cannot time them out.
+const probeWorker = join(buildDir, "discovery-probe-worker.cjs");
+await build({
+  entryPoints: [join(runner, "src", "discovery", "probe-worker.ts")],
+  bundle: true, platform: "node", format: "cjs", target: "node24",
+  define: { "import.meta.url": "undefined", __WACW_ENGINE_SHA__: JSON.stringify(windowsAccountConfig?.engine.sha256 ?? "") },
+  outfile: probeWorker, legalComments: "none", logLevel: "info",
+});
+
 // Linux adoption moves files with a fixed renameat2(RENAME_NOREPLACE) helper. It is linked
 // statically so the SEA runs on any Linux libc, and it is compiled before the bundle-only exit so
 // CI's bundle check proves the exact release build.
@@ -117,6 +126,7 @@ const blob = join(buildDir, "runner.blob");
 const assets = {
   "wollipog/provider-home-lease-worker-hrtime-ns-v1": leaseWorker,
   "wollipog/managed-worktree-guard-worker-v1": guardWorker,
+  "wollipog/discovery-probe-worker-v1": probeWorker,
 };
 if (process.platform === "linux" || process.platform === "darwin") assets["wollipog/provider-home-lease-io"] = leaseIoHelper;
 if (process.platform === "linux") assets["wollipog/claude-provider-pipe"] = claudePipeHelper;

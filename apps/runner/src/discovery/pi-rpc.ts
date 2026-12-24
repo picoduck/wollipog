@@ -18,6 +18,7 @@ import {
   piAgentControlProbeSource,
 } from "../pi-agent-control-extension.js";
 import { killTree, provenProcessTreeExit, type AgentProcess } from "../spawn.js";
+import { runIsolatedProbe } from "./probe-worker-client.js";
 import { spawnDiscoveryProbe } from "./probes.js";
 import type { CodexProbeObserver } from "../codex-probe.js";
 import type { ResolvedLaunch } from "./resolve.js";
@@ -68,26 +69,45 @@ export interface PiRpcDiscoveryResult {
   unavailableReason?: string;
 }
 
+export interface PiRpcProbeOptions extends CodexProbeObserver {
+  cwd?: string;
+  timeoutMs?: number;
+  env?: Record<string, string>;
+  /** Empty probe state still proves installation/RPC compatibility, never authentication. */
+  installationOnly?: boolean;
+}
+
+const PI_RPC_PROBE_TIMEOUT_MS = 12_000;
+
+/** Probe Pi on the discovery probe worker, so the deadline never depends on the main event loop. */
+export async function probePiRpc(
+  launch: ResolvedLaunch,
+  context: AgentContext,
+  { onProcess, ...options }: PiRpcProbeOptions = {},
+): Promise<PiRpcDiscoveryResult> {
+  try {
+    const { cwd, timeoutMs, env, installationOnly } = options;
+    return (await runIsolatedProbe("pi-rpc", { launch, context, cwd, timeoutMs, env, installationOnly }, {
+      timeoutMs: timeoutMs ?? PI_RPC_PROBE_TIMEOUT_MS, owned: true, onProcess })).value;
+  } catch { return failedPiRpcProbe(); }
+}
+
 /** Prove the installed Pi process speaks the required RPC contract and derive every selectable
  * model, thinking level, command, and skill from that exact runtime. The native probe runs in a
  * private project and proves its extension receives project_trust before declining all project
  * resources, so repository-controlled resources cannot execute. */
-export async function probePiRpc(
+export async function probePiRpcInThread(
   launch: ResolvedLaunch,
   context: AgentContext,
-  options: {
-    cwd?: string;
-    timeoutMs?: number;
-    env?: Record<string, string>;
-    /** Empty probe state still proves installation/RPC compatibility, never authentication. */
-    installationOnly?: boolean;
+  options: PiRpcProbeOptions & {
     spawn?: typeof spawnDiscoveryProbe;
     kill?: typeof killTree;
-  } & CodexProbeObserver = {},
+    onFailure?: (error: unknown) => void;
+  } = {},
 ): Promise<PiRpcDiscoveryResult> {
   const spawn = options.spawn ?? spawnDiscoveryProbe;
   const kill = options.kill ?? killTree;
-  const timeoutMs = options.timeoutMs ?? 12_000;
+  const timeoutMs = options.timeoutMs ?? PI_RPC_PROBE_TIMEOUT_MS;
   const deadlineAt = Date.now() + timeoutMs;
   const remaining = (): number => {
     const value = deadlineAt - Date.now();
@@ -235,22 +255,9 @@ export async function probePiRpc(
       capabilities,
       ...(piAgentControlSupported ? { piAgentControl: { protocolVersion: PI_AGENT_CONTROL_PROTOCOL } } : {}),
     };
-  } catch {
-    return {
-      available: false,
-      authStatus: "unknown",
-      capabilities: {
-        models: [],
-        effortLevels: [],
-        slashCommands: [],
-        supportsImages: false,
-        supportsApprovals: false,
-        supportsConversationFork: false,
-        supportsSteering: false,
-        permissionModes: [],
-      },
-      unavailableReason: "The installed Pi CLI did not satisfy Wollipog's RPC compatibility probe. Upgrade `@earendil-works/pi-coding-agent` and rediscover.",
-    };
+  } catch (error) {
+    options.onFailure?.(error);
+    return failedPiRpcProbe();
   } finally {
     peer?.dispose("Pi discovery complete");
     let proven = false;
@@ -259,6 +266,15 @@ export async function probePiRpc(
     } finally { completeProof(proven); }
     if (probeRoot) rmSync(probeRoot, { recursive: true, force: true });
   }
+}
+
+function failedPiRpcProbe(): PiRpcDiscoveryResult {
+  return {
+    available: false,
+    authStatus: "unknown",
+    capabilities: unavailablePiCapabilities(),
+    unavailableReason: "The installed Pi CLI did not satisfy Wollipog's RPC compatibility probe. Upgrade `@earendil-works/pi-coding-agent` and rediscover.",
+  };
 }
 
 export function unavailablePiCapabilities(): AgentCapabilities {

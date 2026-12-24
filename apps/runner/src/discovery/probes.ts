@@ -1,9 +1,15 @@
-import { killTree, spawnAgent, type AgentProcess, type SpawnAgentOptions } from "../spawn.js";
+import { killTree, spawnAgent, trackPendingKill, type AgentProcess, type SpawnAgentOptions } from "../spawn.js";
 
 // One daemon per process. Stopping the coordinator prevents another pass, but the current
 // pass can still resume between probes, after the final descendant sweep has started.
 let stopped = false;
 const active = new Set<AgentProcess>();
+let stopProbeWorker: (() => Promise<boolean>) | undefined;
+
+/** The probe worker's client registers how to cancel what runs there. */
+export function onDiscoveryShutdown(stop: () => Promise<boolean>): void {
+  stopProbeWorker = stop;
+}
 
 export function discoveryStopped(): boolean {
   return stopped;
@@ -25,4 +31,5 @@ export function spawnDiscoveryProbe(options: SpawnAgentOptions): AgentProcess {
 export function shutdownDiscoveryProbes(): void {
   stopped = true;
   for (const child of active) killTree(child);
+  if (stopProbeWorker) trackPendingKill(stopProbeWorker());
 }

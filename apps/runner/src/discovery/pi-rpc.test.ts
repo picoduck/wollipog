@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import { spawnAgent, provenProcessTreeExit, type AgentProcess } from "../spawn.js";
-import { probePiRpc } from "./pi-rpc.js";
+import { probePiRpc, probePiRpcInThread } from "./pi-rpc.js";
 
 const fixture = fileURLToPath(new URL("../drivers/fixtures/fake-pi-rpc.mjs", import.meta.url));
 
@@ -12,7 +12,7 @@ test("Pi discovery derives models, thinking levels, images, commands, and skills
   let observedPrivateProbe = false;
   let launched: AgentProcess | undefined;
   const proofs: Promise<boolean>[] = [];
-  const result = await probePiRpc(
+  const result = await probePiRpcInThread(
     { command: process.execPath, args: [fixture] },
     { kind: "native" },
     {
@@ -177,7 +177,7 @@ test("Pi discovery keeps older RPCs available when an unknown entry command neve
 
 test("Pi discovery uses a Linux working directory for WSL probes", async () => {
   let observedCwd: string | undefined;
-  const result = await probePiRpc(
+  const result = await probePiRpcInThread(
     { command: process.execPath, args: [fixture] },
     { kind: "wsl", distro: "Ubuntu" },
     {
