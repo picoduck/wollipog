@@ -2376,7 +2376,7 @@ test("worktree restart never publishes a catalog from the prior worktree while p
     while (!preparationStarted) await new Promise<void>((resolve) => setImmediate(resolve));
     const pending = store.readMeta("s1")!;
     assert.equal(pending.worktreePending, true);
-    assert.equal(pending.worktreePath, null);
+    assert.equal(pending.worktreePath, oldWorktree, "the selection is kept, marked as not ready (#5452)");
     assert.equal(pending.sessionSlashCommands, undefined);
     assert.equal(pending.sessionSlashCommandProvenance, undefined);
 
@@ -2940,7 +2940,7 @@ test("delete awaiting a reused worktree return still removes the explicitly dele
     writeFileSync(dirtyPath, "session-owned work\n");
 
     // Gate after the persisted identity has been reattached and reaches hook preparation, but
-    // before startGeneration can republish it to the row that Restart reset to worktreePath=null.
+    // before startGeneration can settle it in the row that Restart marked as pending.
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const internals = manager as any;
     const prepareWorktreeSetup = internals.prepareWorktreeSetup.bind(manager);
@@ -2956,7 +2956,7 @@ test("delete awaiting a reused worktree return still removes the explicitly dele
 
     const restart = manager.start(spec);
     await returned;
-    assert.equal(store.readMeta("deleted-reuse")?.worktreePath, null);
+    assert.equal(store.readMeta("deleted-reuse")?.worktreePending, true);
     const deletion = manager.delete("deleted-reuse");
     releaseReturn();
     assert.equal(await restart, false);

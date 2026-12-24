@@ -94,6 +94,9 @@ export function setStatfsForTests(runner?: (path: string) => Promise<StatfsResul
 }
 
 export interface WorktreeOptions {
+  /** Called before createWorktree makes a new worktree at `path`, and never for one that is already there,
+   * so that its caller has it on record however the call ends (#5452). */
+  beforeCreate?: (path: string) => void;
   context?: AgentContext;
   /** Runner data directory. Native worktrees live below `<dataDir>/worktrees`. */
   dataDir?: string;
@@ -184,6 +187,11 @@ export interface WorktreeCleanupRecord {
   /** Durable proof that rollback owns the session's current checkpoint generation, not merely an
    * auxiliary worktree created for an otherwise-live session. */
   checkpointGenerationDisposable?: boolean;
+  /** (#5452) On a launch's own rollback: once the worktree is gone, the session's row loses the entry that
+   * launch wrote for it, and its selection of it too, unless this is "kept". That is for a worktree the
+   * launch made again where the session's selected one was missing: the selection was there first, so it
+   * stays, unless a discard was waiting for that launch. */
+  undoneSelection?: "kept" | "cleared";
   /** Durable proof that creation rollback targets only an auxiliary requested worktree while the
    * session and its checkpoint generation remain live. */
   auxiliaryWorktreeRollback?: boolean;
@@ -2059,6 +2067,7 @@ export async function createWorktree(repoPath: string, sessionId: string, option
     // exact session root, so clear it before `git worktree add` rather than failing every restart.
     await removeExternalDirectory(context, repoPath, path, options);
   }
+  options.beforeCreate?.(path);
   const branchRef = `refs/heads/${branch}`;
   const base = await staleHeadRemoteBase(repoPath, options);
   const target = base?.kind === "remote" ? base.commit : base?.kind === "head" ? base.commit : "HEAD";

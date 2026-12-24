@@ -257,6 +257,13 @@ export interface SessionMeta {
    * where they are. A path leaves the list once the runner removes the worktree there, or makes a new
    * one there. */
   keptWorktreePaths?: string[];
+  /** (#5452) Runner-private: automatic worktrees, one for each Location, that a launch still had to make or
+   * prepare when it ended. Two WSL distributions can have the same path, so each names its context. A
+   * worktree is here from before Git makes it until its setup configuration has been read and settled, or
+   * the runner kept it for what someone may have in it, and again once the launch that remade it was undone.
+   * While it is, whatever next prepares the worktree reads the configuration, and a launch that finds it
+   * missing makes it again. */
+  unpreparedWorktrees?: Array<{ context: AgentContext; path: string }>;
   /** (#4209) `keptWorktreePaths` is complete for this session: it was made by a runner that records
    * every keep, or its earlier worktrees were looked at once. Without it, deletion first counts as
    * kept any worktree from a Location it left, or not selected, that holds work found nowhere else. */
@@ -526,7 +533,9 @@ export interface SessionMeta {
   /** True while worktree isolation was REQUESTED but setup hasn't resolved yet (created, or
    * fell back to in-place). Files/shells must not resolve the session root in this window —
    * falling back to repoPath would open them in the shared base checkout while the agent ends
-   * up in the worktree. Cleared by start()'s resolution paths and by reconcileStore. */
+   * up in the worktree. A restart keeps `worktreePath` meanwhile, so a path alone does not mean that
+   * the worktree is ready (#5452). Cleared when the launch settles its folder or ends, by an explicit
+   * selection, and by reconcileStore. */
   worktreePending?: boolean;
   /** Last assigned per-session event seq (high-water). */
   seq: number;

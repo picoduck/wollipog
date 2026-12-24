@@ -278,10 +278,11 @@ export async function bindPullRequestScope(input: {
   if (!lstatSync(commonDir, { throwIfNoEntry: false })?.isDirectory() || existsSync(join(commonDir, "commondir"))) {
     throw new ReviewSnapshotPreparationError("scope_binding", "invalid_repository");
   }
-  if (automatic || reused || worktree.path !== meta!.worktreePath) {
+  if (automatic || reused || worktree.path !== meta!.worktreePath || meta!.worktreePending) {
     // Read the primary checkout's registration/HEAD records. The worktree's own pointer is only
     // compared with that trusted repository, never used to choose the snapshot's source.
-    // A durable launch proof cannot authorize a removed/replaced tree or a later branch switch.
+    // A durable launch proof cannot authorize a removed/replaced tree or a later branch switch, and
+    // neither can a selection that a restart is still reattaching.
     let registered = false;
     try {
       const listed = await exec(tools.git, [...SAFE_GIT, "--git-dir", commonDir,
