@@ -427,18 +427,35 @@ test("a helper without this runner's markers cannot outlive a discovery probe wo
 
 test("a live probe worker gets a new launch helper from the main thread after the staged one was cleaned away", { skip: process.platform !== "linux" }, async (t) => {
   if (!requireContainment(t)) return;
+  // Another process, such as a runner started by a test file beside this one, stages in the shared
+  // temporary directory too. Both threads of this process read TMPDIR, so only they stage here.
+  const directory = mkdtempSync(join(tmpdir(), "wollipog-restaging-"));
+  const previous = process.env.TMPDIR;
+  const host = new DiscoveryProbeHost(undefined, undefined, () => {});
+  t.after(async () => {
+    await host.shutdown();
+    if (previous === undefined) delete process.env.TMPDIR;
+    else process.env.TMPDIR = previous;
+    rmSync(directory, { recursive: true, force: true });
+    linuxCgroupHelper(); // The tests after this one get a helper outside the removed directory.
+  });
+  process.env.TMPDIR = directory;
+  const helper = () => dirname(linuxCgroupHelperPin()!.path);
+  const staged = () => fs.readdirSync(directory).filter((name) => name.startsWith("wollipog-cgroup-launch-")).map((name) => join(directory, name));
   const probe = async () => {
-    const result = await run(process.execPath, ["-e", "console.log('ok')"], { timeoutMs: 20_000, trackDescendants: true });
-    assert.deepEqual([result.stdout.trim(), result.provenProcessTreeExit], ["ok", true]);
+    const { value } = await host.run("exec", { command: process.execPath, tracked: true, args: ["-e", "console.log('ok')"],
+      options: { timeoutMs: 20_000, maxBuffer: 1_024, env: { ...process.env } } }, { timeoutMs: 20_000, owned: true });
+    assert.deepEqual([value.stdout.trim(), value.provenProcessTreeExit], ["ok", true]);
   };
-  const staged = () => fs.readdirSync(tmpdir()).filter((name) => name.startsWith("wollipog-cgroup-launch-"));
+  rmSync(dirname(linuxCgroupHelper()), { recursive: true, force: true });
   await probe();
-  rmSync(dirname(linuxCgroupHelperPin()!.path), { recursive: true, force: true });
-  const before = staged();
+  const first = helper();
+  assert.deepEqual(staged(), [first], "the new worker uses the main thread's helper and stages none itself");
+  rmSync(first, { recursive: true, force: true });
   await probe();
   await probe();
-  const added = staged().filter((name) => !before.includes(name)).map((name) => join(tmpdir(), name));
-  assert.deepEqual(added, [dirname(linuxCgroupHelperPin()!.path)], "the main thread staged one replacement, and the worker used it");
+  assert.notEqual(helper(), first);
+  assert.deepEqual(staged(), [helper()], "the main thread staged one replacement, and the worker used it");
 });
 
 test("successful preparation clears a transient boundary-creation failure", { skip: process.platform !== "linux" }, (t) => {
