@@ -39,12 +39,49 @@ export function validateHostExecutionTarget(
   return hostExecutionTargetRefusal(target, runnerId, useWorktree, isolation)?.error ?? null;
 }
 
+/** Names the conflict when a target that is valid for its own workspace strategy is paired with a
+ * launch that will use the other one (#1353). Any other defect keeps its own refusal. */
+function hostWorkspaceStrategyConflict(
+  target: ExecutionTargetRef | undefined,
+  runnerId: string,
+  useWorktree: boolean,
+  isolation: RunnerExecutionIsolation,
+): string | null {
+  const attestsWorktree = target?.workspaceStrategy === "worktree";
+  if (!target || attestsWorktree === useWorktree ||
+      hostExecutionTargetRefusal(target, runnerId, attestsWorktree, isolation)) return null;
+  return useWorktree
+    ? "execution target conflicts with the launch: it describes a session running in place on the host filesystem, " +
+      "but this launch would run in a worktree. No agent was started and any worktree the session has was kept. " +
+      "Restart the session to launch it in its worktree."
+    : "execution target conflicts with the launch: it describes a session running in an isolated worktree, " +
+      "but this launch would run in place on the host filesystem. No agent was started. " +
+      "Restart the session, or start a new one with the workspace strategy you want.";
+}
+
+/** An in-place host placement in its worktree form, for a worktree selected after the launch it came
+ * with was admitted. Every other field stays as sent, and any other target is returned unchanged. It
+ * attests nothing by itself: validate it before launching on it. */
+export function hostTargetInWorktree(target: ExecutionTargetRef): ExecutionTargetRef {
+  if (target.adapter !== "host" || target.workspaceStrategy !== "in_place" ||
+      target.id !== `runner:${encodeURIComponent(target.runnerId)}:host:in_place`) return target;
+  return {
+    ...target,
+    id: `runner:${encodeURIComponent(target.runnerId)}:host:worktree`,
+    workspaceStrategy: "worktree",
+    boundaries: { ...target.boundaries, filesystem: "worktree" },
+  };
+}
+
+/** `effectiveUseWorktree` is the strategy the launch will actually use. It differs from
+ * `spec.useWorktree` when the runner reattaches a worktree the session already has. */
 export function executionTargetLaunchError(
   spec: Pick<SessionLaunchSpec, "executionTarget" | "executionHandoff" | "useWorktree" | "context" | "agentId" | "config" | "acpSessionContext">,
   runnerId: string,
   isolation: RunnerExecutionIsolation,
   containerTargets?: ContainerTargetRegistry,
   cloudTargets?: CloudTargetRegistry,
+  effectiveUseWorktree: boolean = spec.useWorktree,
 ): string | null {
   if (spec.executionTarget?.adapter === "container") {
     if (!containerTargets) return "execution target requires an unsupported container adapter";
@@ -74,5 +111,6 @@ export function executionTargetLaunchError(
     );
   }
   if (spec.executionHandoff) return "execution handoff is valid only for a cloud target";
-  return validateHostExecutionTarget(spec.executionTarget, runnerId, spec.useWorktree, isolation);
+  return hostWorkspaceStrategyConflict(spec.executionTarget, runnerId, effectiveUseWorktree, isolation) ??
+    validateHostExecutionTarget(spec.executionTarget, runnerId, effectiveUseWorktree, isolation);
 }

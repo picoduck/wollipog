@@ -303,6 +303,58 @@ test("an in-place session that gains a worktree restarts into it, and a worktree
     assert.equal(launches.at(-1)?.cwd, automaticWorktree,
       "the isolated session restarts into the same worktree");
 
+    // ------------------- 5. a worktree selected after the control plane sent an in-place restart
+    const raced = service.createSession(
+      { runnerId: RUNNER_ID, workspaceId: WORKSPACE_ID, agentId: AGENT_ID, useWorktree: false },
+      undefined, undefined, false, false, false, { defaultOwnerUserId: "human" },
+    );
+    assert.ok(raced.ok && raced.data, raced.error ?? "session creation failed");
+    const racedId = raced.data.id;
+    await deliver(racedId);
+    assert.ok(service.stop(racedId).ok);
+    assert.ok(service.restart(racedId).ok);
+    manager.stop(racedId);
+    const staleSpec = structuredClone(
+      hub.sentOfType("start_session").filter((msg) => msg.spec.sessionId === racedId).at(-1)!.spec);
+    assert.ok(staleSpec.controlPlaneLaunchId, "restarting a stopped session is correlated");
+    assert.equal(staleSpec.executionTarget?.workspaceStrategy, "in_place");
+    // The runner selects the worktree before the restart lands. The control plane ignores its report:
+    // until the restart it correlated answers, the session counts as stopped.
+    const racedPath = (await manager.requestWorktree(racedId, { branch: `agent/${racedId}-work`, baseRef: "main" })).worktree.path;
+    assert.equal(db.getSession(racedId)?.worktreePath, null);
+    const launchesBeforeRefusal = launches.length;
+    assert.equal(await manager.start(staleSpec), false);
+    assert.equal(launches.length, launchesBeforeRefusal, "the stale restart started no provider");
+    assert.equal(db.getSession(racedId)?.status, "failed");
+    assert.equal(db.getSession(racedId)?.worktreePath, racedPath, "the refusal tells the control plane about the worktree");
+    assert.ok(service.restart(racedId).ok);
+    await deliver(racedId);
+    assert.equal(launches.at(-1)?.cwd, racedPath, "so the next restart runs there instead of being refused again");
+
+    // ----------------- 6. a worktree selected once a restart is admitted, before its provider starts
+    const moving = service.createSession(
+      { runnerId: RUNNER_ID, workspaceId: WORKSPACE_ID, agentId: AGENT_ID, useWorktree: false },
+      undefined, undefined, false, false, false, { defaultOwnerUserId: "human" },
+    );
+    assert.ok(moving.ok && moving.data, moving.error ?? "session creation failed");
+    const movingId = moving.data.id;
+    const createRow = store.create.bind(store);
+    let selecting: ReturnType<SessionManager["requestWorktree"]> | undefined;
+    store.create = (meta) => {
+      createRow(meta);
+      if (meta.sessionId === movingId) selecting ??= manager!.requestWorktree(movingId, { branch: `agent/${movingId}-work`, baseRef: "main" });
+    };
+    await deliver(movingId);
+    const movedPath = (await selecting!).worktree.path;
+    assert.equal(launches.at(-1)?.cwd, movedPath, "the admitted launch runs in the worktree selected for it");
+    assert.equal(db.getSession(movingId)?.executionTarget?.id, hostTargetId("worktree"), "the control plane has the moved target");
+    assert.ok(service.restart(movingId).ok);
+    const movedSpec = await deliver(movingId);
+    assert.deepEqual([movedSpec.useWorktree, movedSpec.executionTarget?.id], [true, hostTargetId("worktree")]);
+    assert.equal(launches.at(-1)?.cwd, movedPath);
+
+    await manager.delete(movingId);
+    await manager.delete(racedId);
     await manager.delete(session.id);
     await manager.delete(isolatedSession.id);
   } finally {

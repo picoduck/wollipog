@@ -3,9 +3,9 @@ import { execFileSync } from "@wollipog/test-support/bounded-child-process";
 import type { RunnerToControlPlane, SessionWorktreeView } from "@wollipog/protocol";
 import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { delimiter, dirname, join } from "node:path";
 import { test } from "node:test";
-import { ADMIN_DIGEST_LISTING, digestAdminListing, captureRollbackSnapshot, clearWorktreeRollbackProof, worktreeCheckoutNeverFinished, createRecoveredBranchWorktree, releaseUnchangedBranch, requestedSlot, stampWorktreeRollbackProof, worktreeRollbackProofState, worktreeRollbackWork, attachRequestedWorktree, changeRequestProvider, createRequestedWorktree, createWorktree, discardWorktreeIfSafe, isLegacyWslSessionWorktreePath, fetchRemoteDefaultBase, isGitRepo, CONTAINMENT_FETCH_GIT_CONFIG, CONTAINMENT_FETCH_GIT_ENV, mergedHeadForge, mergedPullRequestContainingHead, mergedWorktreePullRequestForBranch, nativeRepositoryPathIsUnavailable, parseMergedGitLabMergeRequestForHead, parseMergedWorktreePullRequestForHead, parseWorktreePullRequestState, readRepositoryDefaultBranch, reclaimRetainedWorktreeRef, retainedWorktreeRefDiagnostics, removeWorktree, requestedWorktreeBoundary, resolveWorktreeRoot, reuseRegisteredLegacyWslWorktree, sessionWorktreeBranch, setStatfsForTests, WorktreeCleanupJournal, type RetainedWorktreeRefCandidate, type RetainedWorktreeRefRecord, type WorktreeCleanupRecord } from "./worktree.js";
+import { ADMIN_DIGEST_LISTING, digestAdminListing, captureRollbackSnapshot, clearWorktreeRollbackProof, worktreeCheckoutNeverFinished, createRecoveredBranchWorktree, releaseUnchangedBranch, requestedSlot, stampWorktreeRollbackProof, worktreeRollbackProofState, worktreeRollbackWork, attachRequestedWorktree, changeRequestProvider, createRequestedWorktree, createWorktree, discardWorktreeIfSafe, isLegacyWslSessionWorktreePath, fetchRemoteDefaultBase, isGitRepo, provenNotGitRepository, CONTAINMENT_FETCH_GIT_CONFIG, CONTAINMENT_FETCH_GIT_ENV, mergedHeadForge, mergedPullRequestContainingHead, mergedWorktreePullRequestForBranch, nativeRepositoryPathIsUnavailable, parseMergedGitLabMergeRequestForHead, parseMergedWorktreePullRequestForHead, parseWorktreePullRequestState, readRepositoryDefaultBranch, reclaimRetainedWorktreeRef, retainedWorktreeRefDiagnostics, removeWorktree, requestedWorktreeBoundary, resolveWorktreeRoot, reuseRegisteredLegacyWslWorktree, sessionWorktreeBranch, setStatfsForTests, WorktreeCleanupJournal, type RetainedWorktreeRefCandidate, type RetainedWorktreeRefRecord, type WorktreeCleanupRecord } from "./worktree.js";
 import { createHash, randomUUID } from "node:crypto";
 import { runContextCommand } from "./context-command.js";
 import { isolateFromAmbientIgnores } from "./git-test-repo.js";
@@ -435,8 +435,51 @@ test("git preflight distinguishes a non-repo from a broken context/path", { skip
   try {
     assert.equal(await isGitRepo(dir), false);
     await assert.rejects(isGitRepo(join(dir, "missing")), /git preflight failed/);
+    assert.equal(await provenNotGitRepository(dir), true);
+    assert.equal(await provenNotGitRepository(join(dir, "missing")), false, "a failed lookup proves nothing");
+    const nested = join(dir, "packages", "app");
+    mkdirSync(nested, { recursive: true });
+    assert.equal(await provenNotGitRepository(nested), true);
+    mkdirSync(join(dir, ".git"));
+    assert.equal(await isGitRepo(dir), false);
+    assert.equal(await provenNotGitRepository(dir), false, "a damaged .git directory still marks a repository");
+    assert.equal(await provenNotGitRepository(nested), false, "and marks every folder below it");
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a WSL folder is checked for a repository marker in every physical parent", { skip: process.platform === "win32" }, async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "wollipog-wsl-marker-")));
+  const path = process.env.PATH;
+  try {
+    const bin = join(root, "bin");
+    mkdirSync(bin);
+    writeFileSync(join(bin, "wsl.exe"), `#!/bin/sh
+while [ "$1" != --exec ]; do
+  if [ "$1" = --cd ]; then cd "$2" || exit 1; fi
+  shift
+done
+shift
+exec "$@"
+`);
+    chmodSync(join(bin, "wsl.exe"), 0o755);
+    process.env.PATH = `${bin}${delimiter}${path}`;
+    const options = { context: { kind: "wsl" as const, distro: "Ubuntu" } };
+    const plain = join(root, "plain", "a b");
+    const marked = join(root, "marked\n");
+    const below = join(marked, "app");
+    mkdirSync(plain, { recursive: true });
+    mkdirSync(below, { recursive: true });
+    mkdirSync(join(marked, ".git"));
+    symlinkSync(marked, join(root, "plain", "link"));
+    assert.equal(await provenNotGitRepository(plain, options), true);
+    assert.equal(await provenNotGitRepository(join(root, "missing"), options), false);
+    assert.equal(await provenNotGitRepository(below, options), false);
+    assert.equal(await provenNotGitRepository(join(root, "plain", "link"), options), false);
+  } finally {
+    process.env.PATH = path;
+    rmSync(root, { recursive: true, force: true });
   }
 });
 

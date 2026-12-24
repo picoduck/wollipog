@@ -1897,6 +1897,47 @@ export async function isGitRepo(repoPath: string, options: WorktreeOptions = {})
   }
 }
 
+/** Whether Git positively found no repository for this folder. `isGitRepo` is also false inside a bare
+ * repository, and when a `.git` here or in a parent folder is damaged or points at a repository that has
+ * gone: those folders belong to a repository no worktree can be made from, so they are not proof of a
+ * plain one. Git passes over a damaged `.git` directory and stops at a filesystem boundary without
+ * saying what lies beyond, so every folder up to the root is checked for a marker of its own. */
+export async function provenNotGitRepository(repoPath: string, options: WorktreeOptions = {}): Promise<boolean> {
+  const context = options.context ?? nativeContext;
+  try {
+    await command(context, repoPath, ["rev-parse", "--git-dir"]);
+    return false;
+  } catch (error) {
+    // Discovery that reached the top names the parents it searched. A `.git` file whose target is
+    // missing reports "not a git repository: <path>" instead.
+    if (!/not a git repository \(or any /iu.test((error as { stderr?: string }).stderr ?? "")) return false;
+  }
+  try {
+    if (context.kind !== "native") {
+      return (await runContextCommand(context, "sh", ["-c", GIT_MARKER_ABOVE, "sh", repoPath],
+        { cwd: "/", timeoutMs: 8_000 })).stdout.trim() === "absent";
+    }
+    // Git searches the parents of the physical folder, not of a link to it.
+    for (let folder = realpathSync.native(repoPath); ; folder = dirname(folder)) {
+      if (lstatSync(join(folder, ".git"), { throwIfNoEntry: false })) return false;
+      if (dirname(folder) === folder) return true;
+    }
+  } catch {
+    return false;
+  }
+}
+
+// The trailing x keeps a newline that ends the folder's own name, which $(...) would drop.
+const GIT_MARKER_ABOVE = `folder=$(cd -P -- "$1" && pwd -P && printf x) || exit 1
+folder=\${folder%?x}
+while :; do
+  if [ -e "$folder/.git" ] || [ -L "$folder/.git" ]; then printf present; exit 0; fi
+  if [ "$folder" = / ]; then break; fi
+  folder=\${folder%/*}
+  folder=\${folder:-/}
+done
+printf absent`;
+
 /** Reuse a persisted pre-attestation WSL worktree only when its exact expected path remains
  * registered and healthy. Kept independent from WSL command execution so every fail-closed
  * decision is covered on all CI hosts. */
