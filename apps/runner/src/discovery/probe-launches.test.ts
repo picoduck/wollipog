@@ -77,6 +77,8 @@ for (const tracked of [false, true]) {
     await lose();
     await lost;
     await ends(pid, "it was left running");
+    // Nobody reaps it once its worker is gone, so the system still knows its PID.
+    assert.equal(await identifyLaunchedPosixProcess({ pid, from: 0, to: Date.now() }), "gone");
   });
 }
 
@@ -297,8 +299,10 @@ test("a process is ended only if its creation time matches the launch", { timeou
 });
 
 test("a PID that is free, or belongs to somebody else's child, is a launch that has ended", posixOnly, async () => {
+  const child = spawn(process.execPath, ["-e", ""], { stdio: "ignore" });
+  await once(child, "exit"); // Reaped, so its PID is free.
   const window = { from: 0, to: Date.now() };
-  assert.equal(await identifyLaunchedPosixProcess({ pid: 2 ** 22 + 1, ...window }), "gone");
+  assert.equal(await identifyLaunchedPosixProcess({ pid: child.pid!, ...window }), "gone");
   assert.equal(await identifyLaunchedPosixProcess({ pid: process.pid, ...window }), "gone");
 });
 
