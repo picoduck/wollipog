@@ -2304,7 +2304,8 @@ export class SessionManager {
   /** The launch generation whose row, with the execution target it was sent, is the stored one (#1353). */
   private readonly attestedLaunches = new Map<string, number>();
   /** The worktree a launch cleared from the row it wrote and is about to reattach. A launch that replaces
-   * it before then puts the selection back first (#1353). */
+   * it before then puts the selection back first (#1353). Kept until the launch settles its folder, whatever
+   * else it writes to the row meanwhile. */
   private readonly clearedSelections = new Map<string, { path: string; branch: string | undefined; listed: boolean }>();
   /** Bumped immediately when any create/attach/select request arrives (before `runWorktreeOperation`
    * queues it), so a newer selection waiting behind an in-flight create still supersedes that
@@ -9253,7 +9254,7 @@ export class SessionManager {
     const latest = this.store.readMeta(sessionId);
     const cleared = this.clearedSelections.get(sessionId);
     this.clearedSelections.delete(sessionId);
-    if (!latest?.worktreePending || latest.worktreePath || !cleared || latest.worktreeBranch !== cleared.branch) return latest;
+    if (!latest || latest.worktreePath || !cleared || latest.worktreeBranch !== cleared.branch) return latest;
     // One that was listed and no longer is was removed meanwhile.
     if (cleared.listed && !latest.worktrees?.some((item) =>
       sameWorktreePath(latest.context, item.path, cleared.path))) return latest;
@@ -10100,6 +10101,7 @@ export class SessionManager {
                 const cleanup = launchWorktreeCleanup();
                 await this.journalLaunchRollback(cleanup, launchSetupEnded);
                 await this.reapWorktree(cleanup, true);
+                this.clearedSelections.delete(spec.sessionId);
                 this.store.patchMeta(spec.sessionId, {
                   worktreePath: null,
                   worktreeBranch: undefined,
@@ -10317,6 +10319,7 @@ export class SessionManager {
         meta.worktrees = worktrees;
         this.store.patchMeta(spec.sessionId, { worktrees, worktreePending: false });
       }
+      this.clearedSelections.delete(spec.sessionId);
       launchStateFinalized = true;
     });
     if (targetError && this.launchIsCurrent(spec.sessionId, launchGeneration)) {

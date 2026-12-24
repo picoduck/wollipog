@@ -538,6 +538,30 @@ for (const [recorded, stopped] of [["listed", stoppedWithWorktree], ["legacy", s
     });
 }
 
+for (const [recorded, stopped] of [["listed", stoppedWithWorktree], ["legacy", stoppedWithLegacyWorktree]] as const) for (const useWorktree of [false, true]) {
+  test(`a stale restart keeps the ${recorded} worktree of a restart that then fails before its folder is settled (useWorktree: ${useWorktree})`, async () => {
+    await withFolder(async (h) => {
+      const path = await stopped(h);
+      // The first restart leaves Pi, and its transcript cleanup refuses this folder.
+      h.store.patchMeta(SESSION, { driver: "pi", adoptedProviderState: { driver: "pi", sessionDir: join(h.root, "unrecognized") } });
+      const create = h.store.create.bind(h.store);
+      let stale: Promise<boolean> | undefined;
+      h.store.create = (meta: SessionMeta) => {
+        create(meta);
+        stale ??= h.manager.start(h.spec("in_place", useWorktree));
+      };
+      assert.equal(await h.manager.start(h.spec("worktree", true)), false);
+      assert.ok(stale, "the first restart wrote its row");
+      assert.equal(await stale, false);
+      assert.equal(h.providers.length, 0, "no agent was started");
+      assert.match(h.errors().at(-1)!, CONFLICT);
+      assert.equal(h.statuses.at(-1)!.worktreePath, path, "the refusal names the worktree");
+      assert.equal(h.store.readMeta(SESSION)!.worktreePath, path);
+      assertWorktreeKept(h, path);
+    });
+  });
+}
+
 for (const [name, arrange] of [
   ["a folder below a damaged .git directory", (folder: string) => { mkdirSync(join(folder, "..", ".git")); }],
   ["a damaged .git directory", (folder: string) => { mkdirSync(join(folder, ".git")); }],
