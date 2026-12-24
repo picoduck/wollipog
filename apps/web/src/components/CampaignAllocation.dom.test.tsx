@@ -1,0 +1,199 @@
+import assert from "node:assert/strict";
+import { afterEach, test } from "node:test";
+import React, { act } from "react";
+import { createRoot } from "react-dom/client";
+import { Window } from "happy-dom";
+import type { CampaignBudgetView, SessionView } from "@wollipog/protocol";
+import { api, ApiError } from "../api.js";
+import { assertNoDomNode } from "../dom-test-assertions.js";
+import { guardrailPatch, guardrailDraft, guardrailSummary, KEPT_LIMIT_ERROR } from "../guardrail-values.js";
+import { CampaignAllocation } from "./CampaignAllocation.js";
+import { GuardrailsDialog, type GuardrailsDialogSession } from "./GuardrailsDialog.js";
+
+const dom = new Window({ url: "http://localhost/" });
+for (const [name, value] of Object.entries({
+  window: dom, document: dom.document, navigator: dom.navigator, localStorage: dom.localStorage,
+  HTMLElement: dom.HTMLElement, HTMLButtonElement: dom.HTMLButtonElement, HTMLInputElement: dom.HTMLInputElement,
+  Event: dom.Event, KeyboardEvent: dom.KeyboardEvent, Node: dom.Node, React, IS_REACT_ACT_ENVIRONMENT: true,
+  requestAnimationFrame: dom.requestAnimationFrame.bind(dom), cancelAnimationFrame: dom.cancelAnimationFrame.bind(dom),
+  getComputedStyle: dom.getComputedStyle.bind(dom),
+})) Object.defineProperty(globalThis, name, { configurable: true, writable: true, value });
+
+const originals = { change: api.setCampaignRootAllocation, restart: api.restart, session: api.session };
+afterEach(() => {
+  api.setCampaignRootAllocation = originals.change; api.restart = originals.restart; api.session = originals.session;
+});
+
+const BUDGET: CampaignBudgetView = {
+  authority: { version: 1, costUsd: 90, toolCalls: 300, concurrency: 2, accounting: "managed_workers_only", unpriced: "stop" },
+  state: "active", actual: { costUsd: 30, toolCalls: 40, includesEstimate: true }, outstanding: { costUsd: 30, toolCalls: 160 },
+  remaining: { costUsd: 30, toolCalls: 100 }, occupied: 1, acceptedFollowUps: 0, reachedCheckpointsUsd: [],
+  enforcement: "admission_and_best_effort_cancellation", externalWorkers: "unsupported",
+  sessionLimits: { costBudgetUsd: null, maxToolCalls: null }, rootAllocation: { sessionId: "root", costUsd: 30, toolCalls: 100 },
+  rootUsage: { costUsd: 30, toolCalls: 40, includesEstimate: true }, rootAllocationMaximum: { costUsd: 60, toolCalls: 200 }, costAccounting: "priced",
+};
+
+/** The reported state: a stopped Orchestrator that used its $30 while $30 is unallocated. */
+function exhausted(budget: Partial<CampaignBudgetView> = {}, session: Partial<SessionView> = {}): SessionView {
+  return { id: "root", status: "stopped", archived: false, updatedAt: 10, costUsd: 25, liveUsage: { tokensIn: 5, tokensOut: 0, costUsd: 5 }, costBudgetUsd: 30, maxToolCalls: 100, toolCallCount: 40,
+    costCheckpointsUsd: null, maxChildSessions: 2,
+    campaignAllocation: { rootSessionId: "root", generation: "gen-1", cost: "allocated", toolCalls: "allocated", reserved: true, exhausted: ["cost"] },
+    orchestratorCampaign: { policyRevision: 4, budget: { ...BUDGET, ...budget } }, ...session } as unknown as SessionView;
+}
+
+/** What the server answers once the allocation is `costUsd`. */
+function raised(costUsd: number): SessionView {
+  const before = exhausted();
+  return exhausted({ rootAllocation: { sessionId: "root", costUsd, toolCalls: 100 }, remaining: { costUsd: 60 - costUsd, toolCalls: 100 } },
+    { updatedAt: 20, costBudgetUsd: costUsd, campaignAllocation: { ...before.campaignAllocation!, exhausted: [] } });
+}
+
+async function render(element: React.ReactElement) {
+  const container = document.createElement("div");
+  document.body.append(container);
+  const root = createRoot(container);
+  await act(async () => root.render(element));
+  const page = () => document.body;
+  const button = (label: string) => [...page().querySelectorAll<HTMLButtonElement>("button")].find((item) => item.textContent === label) ?? null;
+  const input = (label: string) => {
+    const found = [...page().querySelectorAll("label")].find((item) => item.textContent === label);
+    return found ? document.getElementById(found.getAttribute("for")!) as HTMLInputElement : null;
+  };
+  return { page, button, input, text: () => page().textContent ?? "",
+    fact: (term: string) => [...page().querySelectorAll("dt")].find((item) => item.textContent === term)?.nextElementSibling?.textContent ?? null,
+    click: (label: string) => act(async () => { const found = button(label); assert.ok(found, `no ${label} button`); found.click(); }),
+    type: (label: string, value: string) => act(async () => {
+      const element = input(label); assert.ok(element, `no ${label} field`);
+      element.focus();
+      Object.getOwnPropertyDescriptor(dom.HTMLInputElement.prototype, "value")!.set!.call(element, value);
+      element.dispatchEvent(new dom.InputEvent("input", { bubbles: true }) as unknown as Event);
+      element.dispatchEvent(new dom.KeyboardEvent("keyup", { bubbles: true }) as unknown as Event);
+      assert.equal(element.value, value);
+    }),
+    unmount: () => { act(() => root.unmount()); container.remove(); } };
+}
+
+test("the owner raises a used-up allocation, then restarts exactly the run they saw", async () => {
+  const changes: unknown[] = [], restarts: unknown[] = [];
+  api.setCampaignRootAllocation = async (id, request) => { changes.push([id, request]); return raised(50); };
+  api.restart = async (id, options) => { restarts.push([id, options]); return { ...raised(50), status: "starting", updatedAt: 30 }; };
+  const view = await render(<CampaignAllocation session={exhausted()} />);
+  try {
+    assert.match(view.text(), /The Orchestrator used its whole cost allocation, so it can't\s+continue\. Raise it, then restart the session\./);
+    // Assigned, used, reserved, unallocated and the campaign's own limit are separate amounts.
+    assert.match(view.fact("Assigned")!, /^\$30\.00, 100 tool calls/);
+    assert.match(view.fact("Used")!, /^\$30\.00, 40 tool callsIncludes an estimate/);
+    assert.match(view.fact("Reserved")!, /^\$0\.00, 60 tool calls/);
+    assert.match(view.fact("Unallocated")!, /^\$30\.00, 100 tool calls/);
+    assert.equal(view.fact("Campaign Limit"), "$90.00, 300 tool calls");
+    assert.equal(view.fact("Session Limit"), null, "absent when the session has no limit of its own");
+    assertNoDomNode(view.button("Restart Session"), "not offered while the server would refuse it");
+
+    await view.click("Change Allocation");
+    assert.match(view.text(), /More than the \$30\.00 already used, up to \$60\.00\./);
+    assert.match(view.text(), /From 100 to 200 tool calls\. It can't go lower while the Orchestrator's reservation is held\./);
+    for (const bad of ["", "0", "30", "60.01", "abc"]) {
+      await view.type("Cost Allocation", bad);
+      await view.click("Save Allocation");
+      assert.equal(view.input("Cost Allocation")!.getAttribute("aria-invalid"), "true", bad);
+      assert.match(view.text(), /Enter more than \$30\.00 and at most \$60\.00\./);
+    }
+    assert.equal(changes.length, 0, "no refused amount is sent");
+    await view.type("Cost Allocation", "50");
+    await view.click("Save Allocation");
+    assert.deepEqual(changes, [["root", { costUsd: 50, basis: { generation: "gen-1", policyRevision: 4, costUsd: 30, toolCalls: 100 } }]],
+      "only the changed amount is sent, with the state it was chosen from");
+    assert.match(view.text(), /Allocation ChangedRestart the session to continue its work\./);
+    assert.match(view.fact("Assigned")!, /^\$50\.00/);
+    assert.equal(restarts.length, 0, "saving never restarts by itself");
+    assert.equal(document.activeElement?.textContent, "Restart Session");
+
+    await view.click("Restart Session");
+    assert.deepEqual(restarts, [["root", { expectedCampaignGeneration: "gen-1" }]]);
+    assertNoDomNode(view.button("Restart Session"));
+  } finally { view.unmount(); }
+});
+
+test("a stale choice shows the server's reason and the current amounts", async () => {
+  api.setCampaignRootAllocation = async () => { throw new ApiError("The Orchestrator's allocation changed. Review the current amounts and try again.", 409); };
+  api.session = async () => ({ session: raised(40) });
+  const view = await render(<CampaignAllocation session={exhausted()} />);
+  try {
+    await view.click("Change Allocation");
+    await view.type("Cost Allocation", "50");
+    await view.click("Save Allocation");
+    assert.match(view.text(), /Couldn't Change the AllocationThe Orchestrator's allocation changed\. Review the current amounts/);
+    assert.match(view.fact("Assigned")!, /^\$40\.00/);
+    assert.equal(view.input("Cost Allocation")!.value, "40", "the form starts again from the current amounts");
+  } finally { view.unmount(); }
+});
+
+test("no change is offered where the server would refuse every amount, and the reason is shown", async () => {
+  for (const [session, reason] of [
+    [exhausted({ remaining: { costUsd: 0, toolCalls: 0 }, rootAllocationMaximum: { costUsd: 30, toolCalls: 100 } }), /The campaign has no unreserved cost allowance left/],
+    [exhausted({ sessionLimits: { costBudgetUsd: 30, maxToolCalls: null }, rootAllocationMaximum: { costUsd: 30, toolCalls: 100 } }), /can't go above the Orchestrator's own session limit of \$30\.00/],
+    [exhausted({ state: "exhausted", reason: "Campaign allowance reached." }), /Campaign allowance reached\./],
+    [exhausted({}, { commandPermissions: { configure: { allowed: false, reason: "Viewers can't change this session." } } as never }), /Viewers can't change this session\./],
+  ] as const) {
+    const view = await render(<CampaignAllocation session={session} />);
+    try {
+      assert.match(view.text(), reason);
+      assertNoDomNode(view.button("Change Allocation"));
+    } finally { view.unmount(); }
+  }
+  // A control plane without the owner's route sends no root usage: the facts stay, the form doesn't.
+  const older = await render(<CampaignAllocation session={exhausted({ rootUsage: undefined, rootAllocationMaximum: undefined })} />);
+  try {
+    assertNoDomNode(older.button("Change Allocation"));
+    assert.equal(older.fact("Unallocated"), null);
+  } finally { older.unmount(); }
+});
+
+test("a worker's allocation is shown as its Orchestrator's to set", async () => {
+  const worker = exhausted({}, { id: "worker", orchestratorCampaign: undefined });
+  const view = await render(<CampaignAllocation session={worker} />);
+  try {
+    assert.match(view.text(), /This session used its whole cost allocation.*Its Orchestrator can raise it\./s);
+    assertNoDomNode(view.button("Change Allocation"));
+  } finally { view.unmount(); }
+});
+
+test("Guardrails offers only what a session setting decides in a campaign", async () => {
+  const saved: unknown[] = [];
+  const session = exhausted() as unknown as GuardrailsDialogSession;
+  const view = await render(<GuardrailsDialog session={session} configRefusal={null} onSave={async (patch) => { saved.push(patch); }} onClose={() => {}} />);
+  try {
+    for (const label of ["Recurring Cost Threshold", "Cost Checkpoints", "Tool-Call Threshold"]) assertNoDomNode(view.input(label), label);
+    assert.doesNotMatch(view.text(), /mean no limit|Continue allows another equal amount/);
+    assert.ok(view.button("Change Allocation"), "the recovery is in the same dialog");
+    await view.type("Live Child Limit", "3");
+    await view.click("Save Guardrails");
+    assert.deepEqual(saved, [{ maxChildSessions: 3 }], "an independent limit still saves on its own");
+  } finally { view.unmount(); }
+});
+
+test("a limit the campaign does not allocate stays editable but can't be cleared", async () => {
+  const governed = exhausted();
+  const session = { ...governed, campaignAllocation: { ...governed.campaignAllocation!, cost: "independent" as const, exhausted: [] } };
+  const draft = guardrailDraft(session);
+  assert.deepEqual(guardrailPatch(session, { ...draft, costBudgetUsd: "12", maxToolCalls: "5" }), { ok: true, patch: { costBudgetUsd: 12 } });
+  assert.deepEqual(guardrailPatch(session, { ...draft, costBudgetUsd: "" }), { ok: false, errors: { costBudgetUsd: KEPT_LIMIT_ERROR } });
+  assert.equal(guardrailSummary(session), "Campaign allocation: 100 tool calls. Pauses at $30.00 spent. Up to 2 live children.");
+  assert.equal(guardrailSummary(governed), "Campaign allocation used up: $30.00, 100 tool calls. Up to 2 live children.");
+});
+
+test("an ordinary session's Guardrails are unchanged", async () => {
+  const saved: unknown[] = [];
+  const { campaignAllocation: _allocation, orchestratorCampaign: _campaign, ...ordinary } = exhausted();
+  const view = await render(<GuardrailsDialog session={ordinary as unknown as GuardrailsDialogSession} configRefusal={null}
+    onSave={async (patch) => { saved.push(patch); }} onClose={() => {}} />);
+  try {
+    assert.match(view.text(), /Empty cost and tool-call fields mean no limit\./);
+    assert.doesNotMatch(view.text(), /Campaign Allocation/);
+    await view.type("Recurring Cost Threshold", "");
+    await view.type("Cost Checkpoints", "1, 2.50");
+    await view.type("Tool-Call Threshold", "");
+    await view.click("Save Guardrails");
+    assert.deepEqual(saved, [{ costBudgetUsd: 0, costCheckpointsUsd: [1, 2.5], maxToolCalls: 0 }]);
+  } finally { view.unmount(); }
+});

@@ -56,6 +56,7 @@ import {
 import { api, ApiError, type ApiClient } from "../api.js";
 import { heldQuestion } from "./question-classification-fixture.js";
 import { ApiProvider } from "../api-context.js";
+import { GuardrailsDialog } from "../components/GuardrailsDialog.js";
 import { RightPanel, type RightPanelState } from "../components/RightPanel.js";
 import { Rail } from "../components/Rail.js";
 import { RequestDock, dockRequests } from "../components/requests/RequestDock.js";
@@ -956,6 +957,7 @@ function sessionsFor(rev: number): SessionView[] {
         summary: "Relaunch Orchestrator After Runner Restart", handedOff: false, createdAt: NOW,
       }] } };
   }
+  if (params.get("allocation") === "exhausted") Object.assign(root, allocationSession(allocated.costUsd, allocated.status, allocated.updatedAt, root));
   const child = baseSession({
     id: "s_child", title: "#2417 Slice 7: Campaign Status Panel", parentSessionId: "s_root",
     ...(scenario === "legacy" ? {} : { campaignMembership: { campaignSessionId: "s_root", currentWorkItemId: "cwi_2", currentAttemptId: "catt_2" } }),
@@ -1295,8 +1297,46 @@ if (params.get("typed") === "1") {
 }
 
 let retryReads = 0;
+/** `allocation=exhausted`: an Orchestrator that used its $30 share while $30 of the campaign's $90 is
+ * unallocated. `surface=guardrails` opens the same session's Guardrails. Saving and restarting answer
+ * as the control plane does, and every request is kept for the spec to read. */
+const allocated: { costUsd: number; status: SessionView["status"]; updatedAt: number } = { costUsd: 30, status: "stopped", updatedAt: NOW };
+const allocationRequests: Array<{ kind: "allocation" | "restart"; body: unknown }> = [];
+function answerAllocation(kind: "allocation" | "restart", body: unknown): SessionView {
+  allocationRequests.push({ kind, body });
+  allocated.updatedAt += 1_000;
+  const session = sessionsFor(revision).find((candidate) => candidate.id === "s_root")!;
+  pushToStore?.({ type: "session_upsert", session });
+  return session;
+}
+(window as unknown as { allocationRequests: typeof allocationRequests }).allocationRequests = allocationRequests;
+function allocationSession(costUsd: number, status: SessionView["status"], updatedAt: number, base: SessionView): SessionView {
+  const spent = costUsd <= 30, running = status !== "stopped";
+  return { ...base, status, updatedAt, costUsd: 24.5, costBudgetUsd: costUsd, maxToolCalls: 500, toolCallCount: 212, maxChildSessions: 4,
+    campaignAllocation: { rootSessionId: base.id, generation: running ? "gen-2" : "gen-1", cost: "allocated", toolCalls: "allocated", reserved: true, exhausted: spent ? ["cost"] : [] },
+    orchestratorCampaign: { ...base.orchestratorCampaign!, budget: {
+      authority: { version: 1, costUsd: 90, toolCalls: 2000, concurrency: 2, accounting: "managed_workers_only", unpriced: "stop" },
+      state: "active", actual: { costUsd: 41.2, toolCalls: 655, includesEstimate: true }, outstanding: { costUsd: costUsd - 30 + 18.8, toolCalls: 845 },
+      remaining: { costUsd: 60 - costUsd, toolCalls: 500 }, occupied: 1, acceptedFollowUps: 0, reachedCheckpointsUsd: [],
+      enforcement: "admission_and_best_effort_cancellation", externalWorkers: "unsupported",
+      sessionLimits: { costBudgetUsd: 80, maxToolCalls: null }, rootAllocation: { sessionId: base.id, costUsd, toolCalls: 500 },
+      rootUsage: { costUsd: 30, toolCalls: 212, includesEstimate: true }, rootAllocationMaximum: { costUsd: 60, toolCalls: 1000 },
+      ...(spent ? {} : { rootReallocations: [{ changedByUserId: "usr_owner", changedByName: "Sam Owner", changedAt: NOW,
+        from: { costUsd: 30, toolCalls: 500 }, to: { costUsd, toolCalls: 500 } }] }),
+      costAccounting: "priced" } } };
+}
+
 const client = {
   ...api,
+  ...(params.get("allocation") === "exhausted" ? {
+    setCampaignRootAllocation: async (_id: string, request: { costUsd?: number }) => {
+      if (params.get("allocationRefusal") === "1") throw new ApiError("The Orchestrator's allocation changed or it was restarted since these amounts were shown. Review the current amounts and try again.", 409);
+      allocated.costUsd = request.costUsd ?? allocated.costUsd;
+      return answerAllocation("allocation", request);
+    },
+    restart: async (_id: string, options?: unknown) => { allocated.status = "running"; return answerAllocation("restart", options); },
+    session: async (id: string) => ({ session: sessionsFor(revision).find((candidate) => candidate.id === id)! }),
+  } : {}),
   ...(params.get("retries") === "live" ? { session: async (id: string) => {
     const session = sessionsFor(revision).find(candidate => candidate.id === id)!;
     const item = session.orchestratorCampaign!.cleanupWorktrees![0]!;
@@ -1520,7 +1560,7 @@ function Fixture() {
   const [rev, setRev] = useState(revision);
   navigateTo = setSessionId;
   setRevision = setRev;
-  const live = useStoreSelector(state => params.get("retries") === "live" ? state.sessions.get(sessionId) : undefined);
+  const live = useStoreSelector(state => params.get("retries") === "live" || params.has("allocation") ? state.sessions.get(sessionId) : undefined);
   const session = live ?? sessionsFor(rev).find((candidate) => candidate.id === sessionId)!;
   const [open, setOpen] = useState(true);
   const [mode, setMode] = useState<RightPanelMode>(params.get("open") === "launcher" ? "launcher" : params.get("open") === "requests" ? "requests" : "campaign");
@@ -1592,6 +1632,9 @@ function Fixture() {
         }}>
           App Tab Bar
         </nav>
+      )}
+      {params.get("surface") === "guardrails" && (
+        <GuardrailsDialog session={session} configRefusal={null} onSave={async () => {}} onClose={() => {}} />
       )}
     </main>
   );

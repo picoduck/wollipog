@@ -23,7 +23,7 @@ import { AutomationCreationService } from "./automation-creation.js";
  */
 
 import os from "node:os";
-import { locationSwitchRole, sessionRole, withRepositoryMismatchGuidance, type SessionConfig, type ReviewSessionRequest, type SessionReviewJobRequest, type ReleaseCampaignSlotRequest, type SetCampaignFollowUpLimitRequest, type SetScopeGrantSelectionCountRequest } from "@wollipog/protocol";
+import { locationSwitchRole, sessionRole, withRepositoryMismatchGuidance, type SessionConfig, type ReviewSessionRequest, type SessionReviewJobRequest, type ReleaseCampaignSlotRequest, type SetCampaignFollowUpLimitRequest, type SetCampaignRootAllocationRequest, type SetScopeGrantSelectionCountRequest } from "@wollipog/protocol";
 import { writeSync } from "node:fs";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
@@ -4211,6 +4211,15 @@ app.post("/api/sessions/:id/orchestrator-campaign/slots/release", async (req, re
   return respond(reply, svc.releaseCampaignSlot(id, req.body as ReleaseCampaignSlotRequest, principal));
 });
 
+// The owner's change to the Orchestrator's own allocation, running or stopped. Person-only: the
+// Orchestrator's path is `budget-allocations`, and no agent allowlist entry exists for this endpoint.
+app.post("/api/sessions/:id/orchestrator-campaign/root-allocation", async (req, reply) => {
+  const id = (req.params as { id: string }).id;
+  const principal = requestPrincipal(req);
+  if (principal?.kind !== "human") return reply.code(403).send({ error: "authenticated human authorization is required" });
+  return respond(reply, svc.setCampaignRootAllocation(id, req.body as SetCampaignRootAllocationRequest, principal));
+});
+
 // The scope grant's selection count (#4102): the same human-only compare-and-set, re-minting the
 // boundary. No agent allowlist entry exists for this endpoint.
 app.post("/api/sessions/:id/orchestrator-campaign/scope-grant/selection-count", async (req, reply) => {
@@ -5253,14 +5262,18 @@ app.post("/api/sessions/:id/cancel", async (req, reply) =>
 app.post("/api/sessions/:id/restart", async (req, reply) => {
   const id = (req.params as { id: string }).id;
   // #3240: `waitForProviderHome` asks the runner to wait for a busy provider account.
-  const body = (req.body ?? {}) as { waitForProviderHome?: unknown };
+  const body = (req.body ?? {}) as { waitForProviderHome?: unknown; expectedCampaignGeneration?: unknown };
   if (body.waitForProviderHome !== undefined && typeof body.waitForProviderHome !== "boolean") {
     return reply.code(400).send({ error: "waitForProviderHome must be a boolean" });
+  }
+  if (body.expectedCampaignGeneration !== undefined && (typeof body.expectedCampaignGeneration !== "string" || !body.expectedCampaignGeneration)) {
+    return reply.code(400).send({ error: "expectedCampaignGeneration must be a non-empty string" });
   }
   // A person restarting a Full Control campaign restores or explains its stale boundary (#2940).
   const human = requestHuman(req);
   return respond(reply, (human && svc.restoreHumanCampaignAuthority(human, id)) ??
-    svc.restart(id, body.waitForProviderHome ? { waitForProviderHome: true } : {}));
+    svc.restart(id, { ...(body.waitForProviderHome ? { waitForProviderHome: true } : {}),
+      ...(body.expectedCampaignGeneration ? { expectedCampaignGeneration: body.expectedCampaignGeneration as string } : {}) }));
 });
 
 // #1780: end one managed background job without ending the session. The auth gate has already

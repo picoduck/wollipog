@@ -1043,10 +1043,17 @@ export function createApiClient(transport: ApiTransport) {
     ),
 
   /** `waitForProviderHome` (#3240): wait for a busy provider account instead of failing. */
-  restart: (id: string, options?: { waitForProviderHome?: boolean }) =>
+  restart: (id: string, options?: {
+    waitForProviderHome?: boolean;
+    /** Restart only the run this was chosen for (`campaignAllocation.generation`); refused once another restart replaced it. */
+    expectedCampaignGeneration?: string;
+  }) =>
     req<SessionView>(`/api/sessions/${id}/restart`, {
       method: "POST",
-      ...(options?.waitForProviderHome ? { body: JSON.stringify({ waitForProviderHome: true }) } : {}),
+      ...(options?.waitForProviderHome || options?.expectedCampaignGeneration ? { body: JSON.stringify({
+        ...(options.waitForProviderHome ? { waitForProviderHome: true } : {}),
+        ...(options.expectedCampaignGeneration ? { expectedCampaignGeneration: options.expectedCampaignGeneration } : {}),
+      }) } : {}),
     }),
   sessionRolePreview: (id: string, role: import("@wollipog/protocol").SessionRole) =>
     req<import("@wollipog/protocol").SessionRoleConversionPreview>(`/api/sessions/${encodeURIComponent(id)}/role?role=${role}`),
@@ -1290,6 +1297,12 @@ export function createApiClient(transport: ApiTransport) {
   releaseCampaignSlot: (campaignId: string, request: import("@wollipog/protocol").ReleaseCampaignSlotRequest) =>
     req<import("@wollipog/protocol").CampaignSlotRelease>(
       `/api/sessions/${encodeURIComponent(campaignId)}/orchestrator-campaign/slots/release`,
+      { method: "POST", body: JSON.stringify(request) }),
+  /** The campaign owner's change to the Orchestrator's own allocation, running or stopped.
+   * Person-only, and refused once the state it was chosen from has moved. */
+  setCampaignRootAllocation: (campaignId: string, request: import("@wollipog/protocol").SetCampaignRootAllocationRequest) =>
+    req<SessionView & { allocationDelivery?: "pending" }>(
+      `/api/sessions/${encodeURIComponent(campaignId)}/orchestrator-campaign/root-allocation`,
       { method: "POST", body: JSON.stringify(request) }),
   /** Only the campaign owner can revoke an SSH approval from Campaign Status. */
   revokeAdministration: (id: string, occurrenceId: string) =>

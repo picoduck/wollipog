@@ -8927,6 +8927,9 @@ export interface SessionView {
   /** v196 membership of a campaign descendant in its root campaign's work ledger (#2417), filled by
    * the Read API slice. Omitted for non-members and by older control planes. */
   campaignMembership?: CampaignMembershipView;
+  /** How a campaign allowance governs this session's cost and tool-call limits. Omitted for a session
+   * no allowance governs, in summaries, and by older control planes. */
+  campaignAllocation?: import("./campaign-budget.js").SessionCampaignAllocation;
   /** What the principal that received this view may do to the session (#1843). Computed per
    * requester, so it is never stored. Omitted by older control planes and by responses to a
    * mutation; a client then keeps the value it last received, or offers the commands as before. */
