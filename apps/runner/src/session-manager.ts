@@ -3830,7 +3830,7 @@ export class SessionManager {
         meta, worktree, onProgress, approvalSessionId, discoverConfig || unprepared, controller.signal,
       );
       if (unprepared && result !== "cancelled" && result !== "invalid") {
-        this.store.patchMeta(meta.sessionId, { unpreparedWorktreePath: undefined });
+        this.setWorktreeUnprepared(meta.sessionId, worktree.path, false);
       }
       if (result === "cancelled" && worktree.setup &&
           (worktree.setup.status === "awaiting_trust" || worktree.setup.status === "running")) {
@@ -3855,12 +3855,28 @@ export class SessionManager {
     }
   }
 
-  /** Whether the worktree at `path` was made by a launch that ended before it settled its setup. One the
+  /** Whether a launch ended before it settled the setup of the automatic worktree at `path`. One the
    * runner kept for what someone may have in it goes on as it stands, without setup, as they were told. */
   private worktreeUnprepared(sessionId: string, path: string): boolean {
     const latest = this.store.readMeta(sessionId);
-    return !!latest?.unpreparedWorktreePath && sameWorktreePath(latest.context, latest.unpreparedWorktreePath, path) &&
+    return !!latest?.unpreparedWorktreePaths?.some((item) => sameWorktreePath(latest.context, item, path)) &&
       !this.worktreeKept(latest, path);
+  }
+
+  /** Whether that worktree is not there either, so that the next launch is to make it, not attach it. */
+  private async worktreeStillToMake(sessionId: string, context: AgentContext, path: string): Promise<boolean> {
+    return this.worktreeUnprepared(sessionId, path) && await worktreePathAbsent(path, { context }).catch(() => false);
+  }
+
+  private setWorktreeUnprepared(sessionId: string, path: string, unprepared: boolean): void {
+    const latest = this.store.readMeta(sessionId);
+    if (latest) this.store.patchMeta(sessionId, { unpreparedWorktreePaths: this.unpreparedWorktreePaths(latest, path, unprepared) });
+  }
+
+  private unpreparedWorktreePaths(meta: SessionMeta, path: string, unprepared: boolean): string[] | undefined {
+    const paths = (meta.unpreparedWorktreePaths ?? []).filter((item) => !sameWorktreePath(meta.context, item, path));
+    if (unprepared) paths.push(path);
+    return paths.length ? paths : undefined;
   }
 
   /** Load from the immutable base commit, gate the exact hash, and finish before activation. */
@@ -9593,7 +9609,7 @@ export class SessionManager {
       locationHistory: prior?.locationHistory,
       // Kept in any Location, like that history, so a relaunch never makes deletion forget them.
       keptWorktreePaths: prior?.keptWorktreePaths,
-      unpreparedWorktreePath: prior?.unpreparedWorktreePath,
+      unpreparedWorktreePaths: prior?.unpreparedWorktreePaths,
       // A session this runner makes records every keep from the start. One made earlier has not been.
       keptWorktreesTracked: prior ? prior.keptWorktreesTracked : true,
       pendingLocationSwitch: priorMatchesWorkspace ? prior?.pendingLocationSwitch : undefined,
@@ -9780,7 +9796,7 @@ export class SessionManager {
         // An operation that ran meanwhile may have kept a worktree, or forgotten the rows of one it kept
         // (#4209). Both belong to every Location, so they come from here whatever the workspace.
         meta.keptWorktreePaths = latest.keptWorktreePaths;
-        meta.unpreparedWorktreePath = latest.unpreparedWorktreePath;
+        meta.unpreparedWorktreePaths = latest.unpreparedWorktreePaths;
         meta.keptWorktreesTracked = latest.keptWorktreesTracked;
         meta.locationHistory = latest.locationHistory;
         meta.lastTurnBaseTree = latest.lastTurnBaseTree;
@@ -9985,7 +10001,7 @@ export class SessionManager {
           ownerHash: this.runnerOwnerHash,
           pool: this.worktreePool,
           poolAutoWarm: false,
-          beforeCreate: (path: string) => { this.store.patchMeta(spec.sessionId, { unpreparedWorktreePath: path }); },
+          beforeCreate: (path: string) => { this.setWorktreeUnprepared(spec.sessionId, path, true); },
           ...(context.kind === "wsl" && prior?.context.kind === "wsl" &&
             prior.context.distro === context.distro && prior.worktreePath &&
             isLegacyWslSessionWorktreePath(prior.worktreePath, repoPath, spec.sessionId)
@@ -9996,7 +10012,11 @@ export class SessionManager {
         if (!this.launchIsCurrent(spec.sessionId, launchGeneration)) return settleCancelled();
         if (gitRepo) {
           const activePrior = prior;
-          const priorActiveWorktree = activePrior?.repoPath === repoPath &&
+          // An entry says nothing about a worktree that is still to be made: startup gives every selected
+          // path one, to hold its port block.
+          const stillToMake = !!activePrior?.worktreePath &&
+            await this.worktreeStillToMake(spec.sessionId, context, activePrior.worktreePath);
+          const priorActiveWorktree = !stillToMake && activePrior?.repoPath === repoPath &&
             agentContextKey(activePrior.context) === agentContextKey(context) && activePrior.worktreePath
             ? activePrior.worktrees?.find((item) =>
               (item.source !== "legacy" || !!item.baseCommit || !!item.setup || !!item.portBlock) &&
@@ -10015,7 +10035,7 @@ export class SessionManager {
             worktreeIdentity = priorActiveWorktree;
           } else {
             worktree = await this.createSessionWorktree(repoPath, spec.sessionId, worktreeOptions);
-            const recordedLegacy = activePrior?.worktrees?.find((item) =>
+            const recordedLegacy = stillToMake ? undefined : activePrior?.worktrees?.find((item) =>
               item.source === "legacy" && sameWorktreePath(activePrior.context, item.path, worktree!.path) &&
               item.branch === worktree!.branch);
             worktreeIdentity = recordedLegacy ?? {
@@ -10141,8 +10161,9 @@ export class SessionManager {
                 // the next launch safely re-reads the immutable invalid base and fails again. A session
                 // that already selected this path still does, as it did while the worktree was missing.
                 const cleanup = launchWorktreeCleanup();
+                cleanup.checkpointGenerationDisposable = true;
                 await this.journalLaunchRollback(cleanup, launchSetupEnded);
-                await this.reapWorktree(cleanup, true);
+                // Before the removal, so that a runner that finishes it later finds the row as it should be.
                 if (!remadeSelection) this.store.patchMeta(spec.sessionId, {
                   worktreePath: null,
                   worktreeBranch: undefined,
@@ -10150,6 +10171,7 @@ export class SessionManager {
                     !sameWorktreePath(meta.context, item.path, worktreeIdentity!.path)),
                   worktreePending: false,
                 });
+                await this.reapWorktree(cleanup, true);
               }
               const invalidMessage = setup === "invalid" && worktreeIdentity.setupConfig?.status === "invalid"
                 ? `Invalid worktree setup configuration: ${worktreeIdentity.setupConfig.error}`
@@ -11507,6 +11529,7 @@ export class SessionManager {
     const path = original.worktreePath ?? (candidates.length === 1 ? candidates[0]!.path : null);
     if (!path) return;
     const branch = original.worktreeBranch ?? candidates[0]?.branch;
+    if (await this.worktreeStillToMake(sessionId, original.context, path)) return;
     const failure = await this.persistedWorktreeFailure(original, path, branch);
     if (!failure) return;
     const latest = this.store.readMeta(sessionId);
@@ -20742,7 +20765,7 @@ export class SessionManager {
         // that listed them would retire them, with the source's work, when it is deleted (#4209).
         locationHistory: undefined,
         keptWorktreePaths: undefined,
-        unpreparedWorktreePath: undefined,
+        unpreparedWorktreePaths: undefined,
         keptWorktreesTracked: true,
         // A Location switch is approved for the session its person approved it for (#4138). The fork
         // starts where the source is and never carries out, resumes or shows the source's switch: a
@@ -21961,9 +21984,11 @@ export class SessionManager {
     const latest = record.remadeSelection && this.store.readMeta(record.sessionId);
     if (!latest) return;
     const undone = (path: string) => sameWorktreePath(record.context, path, record.worktreePath);
+    const discarded = record.remadeSelection === "discarded";
     const updated = this.store.patchMeta(record.sessionId, {
       worktrees: (latest.worktrees ?? []).filter((item) => !undone(item.path)),
-      ...(record.remadeSelection === "discarded" && latest.worktreePath && undone(latest.worktreePath)
+      unpreparedWorktreePaths: this.unpreparedWorktreePaths(latest, record.worktreePath, !discarded),
+      ...(discarded && latest.worktreePath && undone(latest.worktreePath)
         ? { worktreePath: null, worktreeBranch: undefined } : {}),
     });
     if (updated) this.send({ type: "session_runtime_updated", snapshot: this.snapshot(updated) });

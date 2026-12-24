@@ -761,8 +761,8 @@ async function stoppedWithMissingWorktree(h: Harness, config: string): Promise<s
 
 const SETUP_CONFIG = JSON.stringify({ version: 1, setup: [{ name: "Prepare", command: ["true"], timeoutSeconds: 10 }] });
 
-for (const [ending, end] of ENDINGS_AFTER_REMAKING) {
-  test(`a restart that remade a missing worktree and ${ending} leaves the next one the same worktree to make`,
+for (const [[ending, end], runnerRestarts] of ENDINGS_AFTER_REMAKING.flatMap((item) => [[item, false], [item, true]] as const)) {
+  test(`a restart that remade a missing worktree and ${ending} leaves the next one the same worktree to make${runnerRestarts ? " after runner restarts" : ""}`,
     { skip: process.platform === "win32" }, async () => {
       await withFolder(async (h) => {
         const path = await stoppedWithMissingWorktree(h, SETUP_CONFIG);
@@ -773,10 +773,14 @@ for (const [ending, end] of ENDINGS_AFTER_REMAKING) {
         assert.equal(meta.worktreePending ?? false, false);
         assert.deepEqual(h.checkouts(), [h.folder], "the half-prepared worktree is undone");
         assert.deepEqual(internals(h).cleanupJournal.list(), [], "nothing is left to remove it later");
-        const restarting = h.manager.start(h.spec("worktree", true));
-        assert.equal(await withoutSetup(h, () => restarting), true, h.errors().join("; "));
-        assert.equal(h.store.readMeta(SESSION)!.worktrees![0]!.setup?.status, "declined", "setup was offered again");
-        assert.deepEqual(h.providers.map((provider) => provider.cwd), [path], "the next restart runs in the worktree");
+        const restart = async (runner: Harness) => {
+          assert.equal(await withoutSetup(runner, () => runner.manager.start(h.spec("worktree", true))), true, h.errors().join("; "));
+          assert.equal(runner.store.readMeta(SESSION)!.worktrees![0]!.setup?.status, "declined", "setup was offered again");
+          assert.deepEqual(h.providers.map((provider) => provider.cwd), [path], "the next restart runs in the worktree");
+        };
+        if (!runnerRestarts) return restart(h);
+        await withNextRunner(h, async () => {});
+        await withNextRunner(h, restart);
       });
     });
 }
@@ -838,39 +842,94 @@ for (const [launch, prepare] of [
     });
 }
 
-for (const discarded of [false, true]) {
-  test(`a runner that stops before it undoes a remade worktree ${discarded ? "that was discarded " : ""}leaves the rest to the next one`,
-    { skip: process.platform === "win32" }, async () => {
-      await withFolder(async (h) => {
-        const path = await stoppedWithMissingWorktree(h, SETUP_CONFIG);
-        const restarting = h.manager.start(h.spec("worktree", true));
-        await waitFor(() => h.store.readMeta(SESSION)!.worktrees?.[0]?.setup?.status === "awaiting_trust", "setup did not ask for approval");
-        if (discarded) await h.manager.discardWorktree(SESSION, path);
-        // The rollback is on record, and this runner gets no further with it.
-        internals(h).reapWorktree = async () => {};
-        h.manager.stop(SESSION);
-        assert.equal(await restarting, false);
-        assert.equal(internals(h).cleanupJournal.list().length, 1);
-        assert.deepEqual(h.checkouts(), [h.folder, path]);
-
-        const next = nextRunner(h);
-        try {
-          await waitFor(() => internals({ ...h, manager: next }).cleanupJournal.list().length === 0, "the next runner did not undo the worktree");
-          assert.deepEqual(h.checkouts(), [h.folder]);
-          const meta = new SessionStore(join(h.root, "sessions")).readMeta(SESSION)!;
-          assert.deepEqual(meta.worktrees ?? [], []);
-          assert.equal(meta.worktreePath, discarded ? null : path);
-          if (discarded) return;
-          const again = { ...h, manager: next, store: internals({ ...h, manager: next }).store };
-          assert.equal(await withoutSetup(again, () => next.start(h.spec("worktree", true))), true, h.errors().join("; "));
-          assert.equal(again.store.readMeta(SESSION)!.worktrees![0]!.setup?.status, "declined", "setup was offered again");
-          assert.deepEqual(h.providers.map((provider) => provider.cwd), [path], "the next restart runs in the worktree");
-        } finally {
-          next.shutdownAll();
-        }
-      });
-    });
+/** Run `body` with a runner started later on what `h`'s has stored. */
+async function withNextRunner(h: Harness, body: (next: Harness) => Promise<void>): Promise<void> {
+  const manager = nextRunner(h);
+  const next = { ...h, manager, store: internals({ ...h, manager }).store };
+  try {
+    await waitFor(() => internals(next).cleanupJournal.list().length === 0, "the next runner did not finish the rollback");
+    await new Promise<void>((resolve) => setTimeout(resolve, 200));
+    await body(next);
+  } finally {
+    manager.shutdownAll();
+  }
 }
+
+const INTERRUPTED_ROLLBACKS: Array<[string, string, (h: Harness, during: () => Promise<void>) => Promise<void>]> = [
+  ["a stopped launch", SETUP_CONFIG, async (h, during) => {
+    const restarting = h.manager.start(h.spec("worktree", true));
+    await waitFor(() => h.store.readMeta(SESSION)!.worktrees?.[0]?.setup?.status === "awaiting_trust", "setup did not ask for approval");
+    await during();
+    h.manager.stop(SESSION);
+    assert.equal(await restarting, false);
+  }],
+  ["a launch with an invalid setup configuration", "{ not json", async (h, during) => {
+    const setup = internals(h).prepareWorktreeSetup;
+    internals(h).prepareWorktreeSetup = async (...args) => { await during(); return setup.apply(h.manager, args); };
+    assert.equal(await h.manager.start(h.spec("worktree", true)), false);
+  }],
+];
+
+for (const [ended, config, end] of INTERRUPTED_ROLLBACKS) {
+  for (const discarded of [false, true]) {
+    test(`a runner that stops before it undoes the worktree ${ended} remade${discarded ? ", which was discarded," : ""} leaves the rest to the next one`,
+      { skip: process.platform === "win32" }, async () => {
+        await withFolder(async (h) => {
+          const path = await stoppedWithMissingWorktree(h, config);
+          // The rollback is on record, and this runner gets no further with it.
+          internals(h).reapWorktree = async () => {};
+          await end(h, async () => { if (discarded) await h.manager.discardWorktree(SESSION, path); });
+          assert.equal(internals(h).cleanupJournal.list().length, 1);
+          assert.deepEqual(h.checkouts(), [h.folder, path]);
+
+          const assertUndone = (next: Harness): void => {
+            assert.deepEqual(h.checkouts(), [h.folder]);
+            const meta = next.store.readMeta(SESSION)!;
+            assert.equal(meta.worktreePath, discarded ? null : path);
+            assert.equal(meta.worktreeRecovery, undefined);
+            if (discarded) assert.deepEqual(meta.worktrees ?? [], []);
+          };
+          await withNextRunner(h, async (next) => assertUndone(next));
+          // And once more, now that startup has seen the row without its worktree.
+          await withNextRunner(h, async (next) => {
+            assertUndone(next);
+            if (discarded) return;
+            const started = await withoutSetup(next, () => next.manager.start(h.spec("worktree", true)));
+            assert.equal(started, config === SETUP_CONFIG, h.errors().join("; "));
+            if (started) {
+              assert.equal(next.store.readMeta(SESSION)!.worktrees![0]!.setup?.status, "declined", "setup was offered again");
+              assert.deepEqual(h.providers.map((provider) => provider.cwd), [path], "the next restart runs in the worktree");
+            } else {
+              assert.deepEqual(h.providers, [], "no agent runs where the setup configuration is invalid");
+              assert.equal(next.store.readMeta(SESSION)!.worktreeRecovery, undefined);
+            }
+          });
+        });
+      });
+  }
+}
+
+test("a worktree left unprepared in one Location is still unprepared after a launch in another",
+  { skip: process.platform === "win32" }, async () => {
+    await withFolder(async (h) => {
+      const other = join(h.root, "other");
+      mkdirSync(other);
+      git(other, "init", "--quiet", "--initial-branch=main");
+      git(other, "commit", "--quiet", "--allow-empty", "-m", "base");
+      commitSetup(h, "{ not json");
+      const allocator = internals(h).worktreePortAllocator;
+      const allocate = allocator.allocate;
+      allocator.allocate = () => { throw new Error("no port block is free"); };
+      assert.equal(await whileRemovalFails(h, () => h.manager.start(h.spec("worktree", true))), false);
+      assert.equal(await h.manager.start({ ...h.spec("worktree", true), workspaceId: "other", workspacePath: other }), false);
+      allocator.allocate = allocate;
+      assert.equal(h.checkouts().length, 2, "the first Location's worktree is still there");
+
+      assert.equal(await h.manager.start(h.spec("worktree", true)), false);
+      assert.equal(h.providers.length, 0, "no agent runs where the setup configuration is invalid");
+      assert.match(h.statuses.at(-1)!.detail!, /Invalid worktree setup configuration/u);
+    });
+  });
 
 test("a remade worktree discarded while it is prepared is not selected once its launch is stopped",
   { skip: process.platform === "win32" }, async () => {
