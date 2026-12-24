@@ -107,6 +107,34 @@ test("ownership wait fences stale TUI guard writes and spawn", async () => {
   }
 });
 
+test("a role conversion or deletion during the final target check opens nothing and reports what happened (#1735)", async () => {
+  for (const change of ["role", "delete", "cancel"] as const) {
+    let canOpen = true;
+    let cancelled = false;
+    let resolutions = 0;
+    const state = harness({
+      sessionCanOpen: () => canOpen,
+      consumeCancellation: () => { const value = cancelled; cancelled = false; return value; },
+      resolveTarget: async () => {
+        const target = { root: "/repo", context: { kind: "native" as const }, meta: { ...meta } };
+        if (++resolutions === 2) {
+          // `sessionCanOpen` is false for a pending role conversion as well as for a deletion.
+          if (change === "cancel") cancelled = true;
+          else canOpen = false;
+          if (change === "role") target.meta.roleConversion = { state: "prepared" } as SessionMeta["roleConversion"];
+        }
+        return target;
+      },
+    });
+    await handleShellOpenCommand(command("agent_tui"), state.dependencies);
+    assert.equal(resolutions, 2);
+    assert.equal(state.opens, 0, change);
+    const reply = state.replies[0]!;
+    assert.match(reply.error ?? "opened", change === "role" ? /launch or workspace changed/u
+      : change === "delete" ? /being deleted/u : /canceled/u);
+  }
+});
+
 test("ordinary shells bypass the initial-session fence", async () => {
   const state = harness({
     waitForSessionStart: async () => {

@@ -4450,6 +4450,7 @@ function handleCommand(msg: ControlPlaneToRunner): void {
             // A session deleted while its relay was prepared mints no credential (#1735).
             agentTuiSessionMeta(prepared.sessionId);
             await provisionAgentControl(prepared, {
+              signal,
               owner: signal, // One per open, so it identifies this launch.
               controlPlaneUrl: config.controlPlaneUrl, controlPlaneProtocolVersion,
               allowInsecureTransport, registerCredential: registerAgentControlCredential,

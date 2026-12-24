@@ -568,6 +568,8 @@ export function provisionAgentControl(
     assistantConfigDir?: string;
     /** Identifies this launch to `releaseDeletedSessionAgentControl`. */
     owner?: object;
+    /** Cancels the inventory read that checks an Orchestrator's Codex tool settings (#1735). */
+    signal?: AbortSignal;
   },
   log: (message: string) => void,
   host: AgentControlHost,
@@ -994,7 +996,7 @@ export function provisionAgentControl(
     (spec.driver === "acp" && (orchestrator || config.onAntigravityMcp)) ? " and MCP" : ""} provisioned`);
   if (codexDriver && orchestrator && host.readCodexMcpInventory) {
     return provisionOrchestratorCodexDirectTools(spec, presetPermissions && strictProjectIsolation,
-      host.readCodexMcpInventory, log, config.onProcess);
+      host.readCodexMcpInventory, log, config.onProcess, config.signal);
   }
 }
 
@@ -1008,11 +1010,12 @@ function codexInventoryReader(
   cwd: string,
   read: typeof readCodexMcpInventory,
   onProcess?: (proof: Promise<boolean>) => void,
+  signal?: AbortSignal,
 ): (args: string[], env?: Record<string, string>) => Promise<ReturnType<typeof parseCodexMcpInventory>> {
   return async (args, env = spec.env) => {
     if (read !== readCodexMcpInventory) onProcess?.(Promise.resolve(false));
     try {
-      return parseCodexMcpInventory(await read({ command: spec.command, args, env, context: spec.context, onProcess }, cwd));
+      return parseCodexMcpInventory(await read({ command: spec.command, args, env, context: spec.context, onProcess, signal }, cwd));
     } catch { return null; }
   };
 }
@@ -1168,6 +1171,7 @@ async function provisionOrchestratorCodexDirectTools(
   read: typeof readCodexMcpInventory,
   log: (message: string) => void,
   onProcess?: (proof: Promise<boolean>) => void,
+  signal?: AbortSignal,
 ): Promise<void> {
   const candidate = withCodexDirectWollipogTools(spec.args);
   const cwd = spec.worktreePath ?? spec.repoPath ?? spec.workspacePath;
@@ -1178,7 +1182,7 @@ async function provisionOrchestratorCodexDirectTools(
   }
   const userList = codexConfigNamesDirectOnlyNamespaces(spec, cwd);
   const loaded = !userList &&
-    (await codexInventoryReader(spec, cwd, read, onProcess)(candidate))?.find((server) => server.name === "wollipog");
+    (await codexInventoryReader(spec, cwd, read, onProcess, signal)(candidate))?.find((server) => server.name === "wollipog");
   if (!loaded || !loaded.enabled) {
     log(`agent control ${spec.sessionId}: wollipog tools left as Codex offers them (${directToolsSkipped(userList)})`);
     return;

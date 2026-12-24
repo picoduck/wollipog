@@ -132,21 +132,12 @@ export async function handleShellOpenCommand(
       if (message.kind === "agent_tui" && !launch) {
         throw new Error("this session's agent does not expose a standalone TUI");
       }
-      if (message.kind === "agent_tui" && !dependencies.sessionCanOpen(message.sessionId)) {
-        throw new Error("session is being deleted");
-      }
-      if (dependencies.consumeCancellation(message.shellId)) {
-        throw new Error("shell open was canceled");
-      }
       if (message.kind === "agent_tui") {
-        const current = await dependencies.resolveTarget(message.sessionId);
-        // Nothing awaits between this check and the spawn, so no deletion can land after it.
-        if (!dependencies.sessionCanOpen(message.sessionId)) throw new Error("session is being deleted");
-        if (!current || current === "pending" || "invalid" in current ||
-            launchIdentity(current) !== identity ||
-            dependencies.launchEpoch(message.sessionId) !== epoch) {
-          throw new Error("session launch or workspace changed while preparing Agent TUI; try again");
-        }
+        // It ends with synchronous checks and nothing awaits between them and the spawn, so no
+        // deletion or cancellation can land unseen (#1735).
+        await assertCurrent();
+      } else if (dependencies.consumeCancellation(message.shellId)) {
+        throw new Error("shell open was canceled");
       }
       const cleanupBoundary = dependencies.resolveCleanupBoundary(
         message.sessionId,

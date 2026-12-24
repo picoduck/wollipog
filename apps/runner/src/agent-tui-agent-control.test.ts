@@ -167,20 +167,24 @@ test("an undeleted Orchestrator TUI still provisions its agent-control credentia
 
 type Mode = "bwrap" | "seatbelt" | "provider";
 /** Every await between the start of provisioning and the spawn of the TUI. */
-type Stage = "relay" | "provision" | "home" | "current" | "probe" | "guard" | "target";
+type Stage = "relay" | "inventory" | "provision" | "home" | "current" | "probe" | "guard" | "target";
 
 /**
  * One Codex Orchestrator TUI open through the real shell-open handler, launch preparation,
  * credential provisioning and loopback relay, wired as `index.ts` wires them against a temp
  * directory. `at` runs inside the await each stage names, so a deletion lands exactly there.
  */
-function fixture(mode: Mode, at: (stage: Stage) => Promise<void> | void) {
+function fixture(mode: Mode, at: (stage: Stage) => Promise<void> | void, readInventory = false) {
   const root = mkdtempSync(join(tmpdir(), "wollipog-tui-delete-race-"));
   const configDir = join(root, "agent-control");
   const store = new SessionStore(join(root, "sessions"));
   const relays = new AgentControlRelaySockets(relayAgentControlRequest);
   const deletion = new AbortController();
-  const source = meta({ orchestrator: { strictProjectIsolation: mode !== "provider" } });
+  const source = meta({
+    orchestrator: { strictProjectIsolation: mode !== "provider" },
+    // The inventory check reads Codex's configuration; it must never read this machine's.
+    env: { HOME: root, CODEX_HOME: root },
+  });
   store.create(source);
   const replies: ShellOpenResultMessage[] = [];
   const logs: string[] = [];
@@ -191,12 +195,27 @@ function fixture(mode: Mode, at: (stage: Stage) => Promise<void> | void) {
   const provision = (prepared: SessionMeta, owner: object, providerRelayEndpoint?: string) =>
     provisionAgentControl(prepared, {
       owner,
+      signal: deletion.signal,
       controlPlaneUrl: "ws://127.0.0.1:4317/runner",
       controlPlaneProtocolVersion: PROTOCOL_VERSION,
       executionIsolationMode: mode,
       registerCredential: () => {},
       ...(providerRelayEndpoint ? { providerRelayEndpoint } : {}),
-    }, () => {}, agentControlHost(configDir));
+    }, () => {}, {
+      ...agentControlHost(configDir),
+      ...(readInventory ? {
+        // A Codex that never answers: only the open's own signal ends this read.
+        readCodexMcpInventory: async ({ signal }) => {
+          assert.ok(signal, "deletion can end the inventory read");
+          const cancelled = new Promise<never>((_resolve, reject) => {
+            signal.addEventListener("abort", () => reject(new Error("cancelled")), { once: true });
+          });
+          cancelled.catch(() => {});
+          await stage("inventory");
+          return cancelled;
+        },
+      } : {}),
+    });
   const state = {
     store, configDir, replies, logs, reached, deletion, provision,
     get opens() { return opens; },
@@ -327,6 +346,21 @@ for (const mode of ["bwrap", "seatbelt", "provider"] as const) {
     }
   });
 }
+
+test("a deletion ends the MCP inventory read inside provider-mode provisioning (#1735)", { timeout: 30_000 }, async () => {
+  const race = fixture("provider", (stage) => {
+    if (stage !== "inventory") return;
+    assert.ok(race.files().length > 0, "the credential state is already provisioned");
+    race.fence();
+  }, true);
+  try {
+    await race.open();
+    await race.assertRefusedAndEmpty("inventory");
+    assert.deepEqual(race.reached, ["relay", "inventory", "provision"]);
+  } finally {
+    await race.dispose();
+  }
+});
 
 test("an open that fails for a session that still exists keeps its agent-control state (#1735)", async () => {
   for (const mode of ["bwrap", "provider"] as const) {

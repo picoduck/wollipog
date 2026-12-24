@@ -46,7 +46,8 @@ export async function prepareAgentTuiLaunch(
      * session that still exists, or that a later launch provisioned again, must stay. Called when
      * the launch fails after provisioning began, and handed on as `releaseAgentControl` otherwise. */
     releaseProvisioned?(sessionId: string): Promise<void>;
-    /** Aborted when the session is deleted, so the Codex MCP probe ends with it (#1735). */
+    /** Aborted when the session is deleted, so the Codex MCP probe ends with it (#1735). The caller
+     * gives the same signal to any probe its `provision` runs. */
     signal?: AbortSignal;
     /** Plugin reconciliation mutates the native account home before any guard or provider probe
      * runs. A returned reference is owned by the launch from then on (#3238): this preparation
