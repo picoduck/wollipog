@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
 import { spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, statfsSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { connect } from "node:net";
 import { tmpdir } from "node:os";
@@ -239,7 +239,13 @@ test("server diagnostics remain available while the server main thread is blocke
       const pong = new Promise(resolve => socket.once('pong', resolve));
       const payload = Buffer.alloc(4); payload.writeUInt32BE(7); socket.ping(payload);
       await pong;
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1100);
+      const { DatabaseSync } = await import('node:sqlite');
+      const db = new DatabaseSync(':memory:');
+      db.function('stall', () => { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 800); return 1; });
+      db.prepare('SELECT stall()').get();
+      db.exec('SELECT stall()');
+      db.close();
+      await new Promise(resolve => setTimeout(resolve, 300));
       process.exit(0);
     `],
   { cwd: REPO_ROOT, stdio: ["ignore", "ignore", "pipe"], windowsHide: true, timeout: 15_000, killSignal: "SIGKILL" });
@@ -251,6 +257,9 @@ test("server diagnostics remain available while the server main thread is blocke
   assert.equal(code, 0, output);
   const samples = JSON.parse(trace.summary()).serverSamples as Record<string, number>[];
   assert.ok(samples.some((s) => s.loopTickAgeMs! >= 500), output);
+  assert.ok(samples.some((s) => s.stage === 3 && s.sqliteOperation === 4), output);
+  assert.ok(samples.some((s) => s.stage === 3 && s.sqliteOperation === 1), output);
+  assert.ok(samples.some((s) => s.stage === 0 && s.sqliteOperation === 0 && s.httpProbe === 7), output);
   assert.ok(samples.every((s) => s.intervalMs! > 0 && s.cpuUserUs! >= 0 && s.cpuSystemUs! >= 0), output);
   assert.ok(samples.some((s) => s.httpProbe === 7 && s.httpReceivedAt! > 0 && s.httpDispatchedAt! >= s.httpReceivedAt!), output);
   assert.ok(samples.some((s) => s.pingProbe === 7 && s.pingReceivedAt! > 0 && s.pongDispatchedAt! >= s.pingReceivedAt!), output);
@@ -577,7 +586,12 @@ test("4000 durable receipts and 64 invocation receipts with 2444 retained childr
 
 async function retainedBulk(t: TestContext, smallFrames = false, receiptReplay = false): Promise<void> {
   const temp = mkdtempSync(join(tmpdir(), "wollipog-reconcile-responsive-"));
-  const databasePath = join(temp, "control-plane.db");
+  // NORMAL still syncs a restarted WAL's header. These are responsiveness tests, not storage
+  // benchmarks: Linux CI uses tmpfs while keeping real SQLite connections and durability modes.
+  // Other platforms retain their normal temp filesystem and its storage-latency limitation.
+  const databaseDir = process.platform === "linux" ? mkdtempSync("/dev/shm/wollipog-responsive-") : temp;
+  if (process.platform === "linux") assert.equal(statfsSync(databaseDir).type, 0x01021994, "responsiveness database requires tmpfs");
+  const databasePath = join(databaseDir, "control-plane.db");
   const seed = ControlPlaneDb.open(databasePath);
   // Only fixture construction skips fsync; the real server opens its own normally durable
   // connection. Thousands of setup commits should not dominate concurrent suite I/O.
@@ -729,6 +743,7 @@ RunnerFrameQueue.prototype.enqueue = function(message,bytes) {
   return Reflect.apply(enqueue,this,[message,bytes]);
 };
 `);
+  let probeId = 0;
   let runnerOnlineAt: number | undefined;
   let output = "";
   let firstAckInjectedMs: string | undefined;
@@ -764,6 +779,7 @@ RunnerFrameQueue.prototype.enqueue = function(message,bytes) {
     await stopControlPlaneProcess(child);
     read?.close();
     rmSync(temp, { recursive: true, force: true });
+    if (databaseDir !== temp) rmSync(databaseDir, { recursive: true, force: true });
   });
   const port = await waitForControlPlaneListeningPort(child, { getLogs: () => output });
   const url = `http://127.0.0.1:${port}`;
@@ -899,9 +915,11 @@ RunnerFrameQueue.prototype.enqueue = function(message,bytes) {
           resolvePromise();
         });
       });
-      socket.ping();
+      const id = ++probeId;
+      const payload = Buffer.alloc(4); payload.writeUInt32BE(id);
+      socket.ping(payload);
       socket.send(JSON.stringify({ type: "heartbeat" }));
-      const http = fetch(`${url}/healthz`, { signal: AbortSignal.timeout(2000) })
+      const http = fetch(`${url}/healthz?reconciliationProbe=${id}`, { signal: AbortSignal.timeout(2000) })
         .then((response) => { answered.HTTP = performance.now() - start; return response; });
       // Name each starved path with its own latency; a shared failure hides which one stalled.
       const [response] = await Promise.all([http, pong]).catch((error: unknown) => {
@@ -987,6 +1005,9 @@ RunnerFrameQueue.prototype.enqueue = function(message,bytes) {
     t.diagnostic(`${snapshots.length} children: first ACK ${Math.round(firstAckAfterOnlineMs)}ms after runner online (${injectedMs}ms injected), ${Math.round(firstAckMs!)}ms after republish start`);
     if (!receiptReplay) t.diagnostic("Initial registration includes a test-only asynchronous 16000ms wait before hydration; the trace below measures hydration separately.");
     t.diagnostic(`Registration measured separately: ${trace.summary()}`);
+    const serverSamples = JSON.parse(trace.summary()).serverSamples as Record<string, number>[];
+    assert.ok(serverSamples.some((sample) => sample.httpProbe! > 0 && sample.httpDispatchedAt! > 0), "bulk HTTP probes must reach server diagnostics");
+    assert.ok(serverSamples.some((sample) => sample.pingProbe! > 0 && sample.pongDispatchedAt! > 0), "bulk ping probes must reach server diagnostics");
     t.diagnostic(`${snapshots.length} children: HTTP ${Math.round(maxHealthMs)}ms, pong ${Math.round(maxPongMs)}ms, convergence ${Math.round(maxConvergenceMs)}ms, receive pause 0ms`);
   }
 }

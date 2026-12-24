@@ -14,7 +14,7 @@ async function installProbe(): Promise<void> {
   // The worker writes directly to fd 2: console/parentPort delivery would itself wait
   // for the blocked main thread. Only numeric evidence crosses this shared buffer.
   const names = ["loopTickAt", "loopDelayMs", "loopActiveMs", "loopIdleMs", "stage", "stageStartedAt",
-    "httpProbe", "httpReceivedAt", "httpDispatchedAt", "pingProbe", "pingReceivedAt", "pongDispatchedAt", "outerStage"];
+    "httpProbe", "httpReceivedAt", "httpDispatchedAt", "pingProbe", "pingReceivedAt", "pongDispatchedAt", "outerStage", "sqliteOperation"];
   const shared = new SharedArrayBuffer(names.length * BigInt64Array.BYTES_PER_ELEMENT);
   const slots = new BigInt64Array(shared);
   const put = (index: number, value: number) => Atomics.store(slots, index, BigInt(Math.round(value)));
@@ -58,23 +58,29 @@ async function installProbe(): Promise<void> {
 
   // Stages: 1 = campaign attention capture, 2 = inventory SQLite transaction,
   // 3 = other SQLite work. Restore the enclosing stage when calls nest.
-  function instrument(target: object, key: string, stage: number): void {
+  function instrument(target: object, key: string, stage: number, operation = 0): void {
     const original = Reflect.get(target, key) as (...args: unknown[]) => unknown;
     Reflect.set(target, key, function(this: unknown, ...args: unknown[]) {
       const outer = Atomics.load(slots, 4), started = Atomics.load(slots, 5);
       const previousOuter = Atomics.load(slots, 12);
+      const previousOperation = Atomics.load(slots, 13);
       Atomics.store(slots, 12, outer);
       put(4, stage); put(5, Date.now());
+      if (operation) put(13, operation);
       try { return Reflect.apply(original, this, args); }
-      finally { Atomics.store(slots, 4, outer); Atomics.store(slots, 5, started); Atomics.store(slots, 12, previousOuter); }
+      finally {
+        Atomics.store(slots, 4, outer); Atomics.store(slots, 5, started);
+        Atomics.store(slots, 12, previousOuter); Atomics.store(slots, 13, previousOperation);
+      }
     });
   }
   instrument(SessionsService.prototype, "runnerAttentionBeforeViews", 1);
   instrument(ControlPlaneDb.prototype, "updateSessionsFromSnapshots", 2);
   // Never log SQL or bindings, which may contain credentials or user-authored data.
   const { DatabaseSync, StatementSync } = await import("node:sqlite");
-  for (const key of ["exec", "prepare"]) instrument(DatabaseSync.prototype, key, 3);
-  for (const key of ["run", "get", "all", "iterate"]) instrument(StatementSync.prototype, key, 3);
+  // Numeric allowlist only: 1 exec, 2 prepare, 3 run, 4 get, 5 all, 6 iterate.
+  for (const [key, operation] of [["exec", 1], ["prepare", 2]] as const) instrument(DatabaseSync.prototype, key, 3, operation);
+  for (const [key, operation] of [["run", 3], ["get", 4], ["all", 5], ["iterate", 6]] as const) instrument(StatementSync.prototype, key, 3, operation);
 
   const emit = Server.prototype.emit;
   Server.prototype.emit = function(event: string | symbol, ...args: unknown[]) {
