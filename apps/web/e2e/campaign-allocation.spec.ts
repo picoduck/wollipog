@@ -57,7 +57,7 @@ for (const theme of ["dark", "light"]) {
         await restart.click();
         await expect(restart).toHaveCount(0);
         expect(await requests(page)).toEqual([
-          { kind: "allocation", body: { costUsd: 50, basis: { generation: "gen-1", policyRevision: expect.any(Number), costUsd: 30, toolCalls: 500 } } },
+          { kind: "allocation", body: { costUsd: 50, basis: { generation: "gen-1", revision: 3, policyRevision: expect.any(Number) } } },
           { kind: "restart", body: { expectedCampaignGeneration: "gen-1" } },
         ]);
       });

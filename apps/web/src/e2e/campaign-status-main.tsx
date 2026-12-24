@@ -1313,7 +1313,7 @@ function answerAllocation(kind: "allocation" | "restart", body: unknown): Sessio
 function allocationSession(costUsd: number, status: SessionView["status"], updatedAt: number, base: SessionView): SessionView {
   const spent = costUsd <= 30, running = status !== "stopped";
   return { ...base, status, updatedAt, costUsd: 24.5, costBudgetUsd: costUsd, maxToolCalls: 500, toolCallCount: 212, maxChildSessions: 4,
-    campaignAllocation: { rootSessionId: base.id, generation: running ? "gen-2" : "gen-1", cost: "allocated", toolCalls: "allocated", reserved: true, exhausted: spent ? ["cost"] : [] },
+    campaignAllocation: { rootSessionId: base.id, generation: running ? "gen-2" : "gen-1", revision: spent ? 3 : 4, cost: "allocated", toolCalls: "allocated", reserved: true, exhausted: spent ? ["cost"] : [] },
     orchestratorCampaign: { ...base.orchestratorCampaign!, budget: {
       authority: { version: 1, costUsd: 90, toolCalls: 2000, concurrency: 2, accounting: "managed_workers_only", unpriced: "stop" },
       state: "active", actual: { costUsd: 41.2, toolCalls: 655, includesEstimate: true }, outstanding: { costUsd: costUsd - 30 + 18.8, toolCalls: 845 },

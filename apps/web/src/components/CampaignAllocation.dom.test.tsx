@@ -37,7 +37,7 @@ const BUDGET: CampaignBudgetView = {
 function exhausted(budget: Partial<CampaignBudgetView> = {}, session: Partial<SessionView> = {}): SessionView {
   return { id: "root", status: "stopped", archived: false, updatedAt: 10, costUsd: 25, liveUsage: { tokensIn: 5, tokensOut: 0, costUsd: 5 }, costBudgetUsd: 30, maxToolCalls: 100, toolCallCount: 40,
     costCheckpointsUsd: null, maxChildSessions: 2,
-    campaignAllocation: { rootSessionId: "root", generation: "gen-1", cost: "allocated", toolCalls: "allocated", reserved: true, exhausted: ["cost"] },
+    campaignAllocation: { rootSessionId: "root", generation: "gen-1", revision: 3, cost: "allocated", toolCalls: "allocated", reserved: true, exhausted: ["cost"] },
     orchestratorCampaign: { policyRevision: 4, budget: { ...BUDGET, ...budget } }, ...session } as unknown as SessionView;
 }
 
@@ -45,7 +45,7 @@ function exhausted(budget: Partial<CampaignBudgetView> = {}, session: Partial<Se
 function raised(costUsd: number): SessionView {
   const before = exhausted();
   return exhausted({ rootAllocation: { sessionId: "root", costUsd, toolCalls: 100 }, remaining: { costUsd: 60 - costUsd, toolCalls: 100 } },
-    { updatedAt: 20, costBudgetUsd: costUsd, campaignAllocation: { ...before.campaignAllocation!, exhausted: [] } });
+    { updatedAt: 20, costBudgetUsd: costUsd, campaignAllocation: { ...before.campaignAllocation!, revision: 4, exhausted: [] } });
 }
 
 async function render(element: React.ReactElement) {
@@ -101,7 +101,7 @@ test("the owner raises a used-up allocation, then restarts exactly the run they 
     assert.equal(changes.length, 0, "no refused amount is sent");
     await view.type("Cost Allocation", "50");
     await view.click("Save Allocation");
-    assert.deepEqual(changes, [["root", { costUsd: 50, basis: { generation: "gen-1", policyRevision: 4, costUsd: 30, toolCalls: 100 } }]],
+    assert.deepEqual(changes, [["root", { costUsd: 50, basis: { generation: "gen-1", revision: 3, policyRevision: 4 } }]],
       "only the changed amount is sent, with the state it was chosen from");
     assert.match(view.text(), /Allocation ChangedRestart the session to continue its work\./);
     assert.match(view.fact("Assigned")!, /^\$50\.00/);
@@ -128,12 +128,52 @@ test("a stale choice shows the server's reason and the current amounts", async (
   } finally { view.unmount(); }
 });
 
+test("a refused restart shows capacity another session took, though the Orchestrator's own record did not change", async () => {
+  api.restart = async () => { throw new ApiError("The campaign's owner can lower it.", 409); };
+  const taken = { remaining: { costUsd: 10, toolCalls: 100 }, rootAllocationMaximum: { costUsd: 40, toolCalls: 200 } };
+  const live = raised(50), saved = exhausted({ ...live.orchestratorCampaign!.budget!, remaining: { costUsd: 30, toolCalls: 100 } }, { ...live, orchestratorCampaign: undefined });
+  const session = { ...saved, orchestratorCampaign: { ...live.orchestratorCampaign!, budget: { ...live.orchestratorCampaign!.budget!, remaining: { costUsd: 30, toolCalls: 100 } } } } as SessionView;
+  api.setCampaignRootAllocation = async () => session;
+  api.session = async () => ({ session: { ...session, orchestratorCampaign: { ...session.orchestratorCampaign!, budget: { ...session.orchestratorCampaign!.budget!, ...taken } } } as SessionView });
+  // The live update has already arrived: the panel renders the saved allocation itself.
+  let rerender!: (next: SessionView) => void;
+  const Live = () => { const [value, set] = React.useState(exhausted()); rerender = set; return <CampaignAllocation session={value} />; };
+  const view = await render(<Live />);
+  try {
+    await view.click("Change Allocation");
+    await view.type("Cost Allocation", "50");
+    await view.click("Save Allocation");
+    await act(async () => rerender(session));
+    assert.match(view.fact("Unallocated")!, /^\$30\.00/);
+    await view.click("Restart Session");
+    assert.match(view.text(), /The campaign's owner can lower it\./);
+    assert.match(view.fact("Unallocated")!, /^\$10\.00/, "the fresh read wins at the same updatedAt");
+    await act(async () => rerender({ ...session, orchestratorCampaign: { ...session.orchestratorCampaign!, budget: { ...session.orchestratorCampaign!.budget!, remaining: { costUsd: 5, toolCalls: 100 } } } } as SessionView));
+    assert.match(view.fact("Unallocated")!, /^\$5\.00/, "and the next live change wins over it");
+  } finally { view.unmount(); }
+});
+
+test("an increase smaller than a cent is still offered, in full", async () => {
+  const changes: Array<{ costUsd?: number }> = [];
+  api.setCampaignRootAllocation = async (_id, request) => { changes.push(request); return raised(30.005); };
+  const view = await render(<CampaignAllocation session={exhausted({ rootAllocationMaximum: { costUsd: 30.005, toolCalls: 200 },
+    sessionLimits: { costBudgetUsd: 30.005, maxToolCalls: null } })} />);
+  try {
+    await view.click("Change Allocation");
+    assert.match(view.text(), /More than the \$30\.00 already used, up to \$30\.005\./);
+    await view.type("Cost Allocation", "30.005");
+    await view.click("Save Allocation");
+    assert.equal(changes[0]?.costUsd, 30.005);
+  } finally { view.unmount(); }
+});
+
 test("no change is offered where the server would refuse every amount, and the reason is shown", async () => {
   for (const [session, reason] of [
     [exhausted({ remaining: { costUsd: 0, toolCalls: 0 }, rootAllocationMaximum: { costUsd: 30, toolCalls: 100 } }), /The campaign has no unreserved cost allowance left/],
     [exhausted({ sessionLimits: { costBudgetUsd: 30, maxToolCalls: null }, rootAllocationMaximum: { costUsd: 30, toolCalls: 100 } }), /can't go above the Orchestrator's own session limit of \$30\.00/],
     [exhausted({ state: "exhausted", reason: "Campaign allowance reached." }), /Campaign allowance reached\./],
-    [exhausted({}, { commandPermissions: { configure: { allowed: false, reason: "Viewers can't change this session." } } as never }), /Viewers can't change this session\./],
+    [exhausted({}, { commandPermissions: { configure: { allowed: true }, changeCampaignAllocation: { allowed: false, reason: "Only the campaign owner can change its Orchestrator's allocation." } } as never }),
+      /Only the campaign owner can change its Orchestrator's allocation\./], // An admin, who may configure the session.
   ] as const) {
     const view = await render(<CampaignAllocation session={session} />);
     try {

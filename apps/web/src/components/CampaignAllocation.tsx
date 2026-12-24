@@ -1,7 +1,7 @@
 import React, { useEffect, useId, useRef, useState } from "react";
 import type { SessionView } from "@wollipog/protocol";
 import { useApi } from "../api-context.js";
-import { allocationBasis, allocationLimits, allocationRequest, allocationUsage, draftText, ownsRootAllocation, rangeText, toolCallsText,
+import { allocationBasis, allocationLimits, allocationRequest, allocationUsage, draftText, ownsRootAllocation, rangeText, restartOfThisRun, toolCallsText,
   type AllocationKind, type AllocationLimit, type AllocationSession } from "../campaign-allocation.js";
 import { formatRecordedTimestamp } from "../format.js";
 import { formatUsd } from "../guardrail-values.js";
@@ -11,6 +11,11 @@ import { Notice } from "./Notice.js";
 import { BusyButton } from "./ui/BusyButton.js";
 
 const TERMINAL: ReadonlySet<SessionView["status"] | undefined> = new Set(["completed", "failed", "stopped"]);
+
+/** What the server says about a session's allocation. Usage and reservations of other members move the
+ * campaign's amounts without touching the session's own `updatedAt`. */
+const amountsOf = (session: AllocationSession) =>
+  JSON.stringify([session.updatedAt, session.status, session.campaignAllocation, session.orchestratorCampaign?.budget]);
 
 const join = (parts: Array<string | null>) => parts.filter((part): part is string => part !== null).join(", ");
 
@@ -92,7 +97,7 @@ export function CampaignAllocation({ session: rendered, onChanged }: {
   onChanged?: (session: SessionView) => void;
 }) {
   const api = useApi();
-  const [answered, setAnswered] = useState<SessionView | null>(null);
+  const [answered, setAnswered] = useState<{ session: SessionView; over: string } | null>(null);
   const [editing, setEditing] = useState(false);
   const [saved, setSaved] = useState<{ pending: boolean } | null>(null);
   const [failure, setFailure] = useState<{ title: string; message: string } | null>(null);
@@ -100,8 +105,15 @@ export function CampaignAllocation({ session: rendered, onChanged }: {
   const outcome = useRef<HTMLButtonElement>(null);
   useEffect(() => { if (saved) outcome.current?.focus(); }, [saved]);
 
-  // The server's own answer until the live session catches up with it.
-  const session: AllocationSession = answered && (answered.updatedAt ?? 0) > (rendered.updatedAt ?? 0) ? answered : rendered;
+  // The server's own answer until the live session catches up with it: either is newer by its
+  // `updatedAt`, and at the same one the answer holds until the live amounts next change.
+  const live = useRef(rendered);
+  live.current = rendered;
+  const accept = (next: SessionView) => setAnswered({ over: amountsOf(live.current),
+    // A mutation's answer does not say what its reader may do (#1843).
+    session: { ...next, commandPermissions: next.commandPermissions ?? live.current.commandPermissions } });
+  const ahead = answered ? (answered.session.updatedAt ?? 0) - (rendered.updatedAt ?? 0) : -1;
+  const session: AllocationSession = answered && (ahead > 0 || ahead === 0 && answered.over === amountsOf(rendered)) ? answered.session : rendered;
   const allocation = session.campaignAllocation;
   if (!allocation) return null;
   const root = allocation.rootSessionId === session.id;
@@ -109,7 +121,7 @@ export function CampaignAllocation({ session: rendered, onChanged }: {
   const limits = allocationLimits(session);
   if (!limits.length) return null;
   const cost = limits.find((limit) => limit.kind === "cost"), tools = limits.find((limit) => limit.kind === "tool_calls");
-  const refusal = sessionCommandRefusal(session, "configure");
+  const refusal = sessionCommandRefusal(session, "changeCampaignAllocation");
   const restartRefusal = sessionCommandRefusal(session, "restart");
   const stopped = TERMINAL.has(session.status);
   const exhausted = limits.filter((limit) => allocation.exhausted.includes(limit.kind));
@@ -131,14 +143,14 @@ export function CampaignAllocation({ session: rendered, onChanged }: {
   const refresh = async (title: string, message: string) => {
     setFailure({ title, message });
     // What the refusal was about may have changed: show it from the server before another try.
-    try { setAnswered((await api.session(session.id)).session); } catch { /* The refusal is already shown. */ }
+    try { accept((await api.session(session.id)).session); } catch { /* The refusal is already shown. */ }
   };
   const restart = async () => {
     if (restarting) return;
     setRestarting(true); setFailure(null);
     try {
-      const next = await api.restart(session.id, { expectedCampaignGeneration: allocation.generation });
-      setSaved(null); setAnswered(next); onChanged?.(next);
+      const next = await api.restart(session.id, restartOfThisRun(session as SessionView));
+      setSaved(null); accept(next); onChanged?.(next);
     } catch (cause) {
       await refresh("Couldn't Restart the Session", cause instanceof Error && cause.message ? cause.message : "The server did not restart it.");
     } finally {
@@ -186,7 +198,7 @@ export function CampaignAllocation({ session: rendered, onChanged }: {
       ? <AllocationForm key={JSON.stringify(allocationBasis(session))} session={session} limits={limits} onCancel={() => { setEditing(false); setFailure(null); }}
           onStale={(message) => void refresh("Couldn't Change the Allocation", message)}
           onSaved={(next) => {
-            setEditing(false); setFailure(null); setAnswered(next); setSaved({ pending: next.allocationDelivery === "pending" });
+            setEditing(false); setFailure(null); accept(next); setSaved({ pending: next.allocationDelivery === "pending" });
             onChanged?.(next);
           }} />
       : (canChange || saved) && <div>

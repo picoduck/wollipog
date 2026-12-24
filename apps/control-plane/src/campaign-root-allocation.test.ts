@@ -60,10 +60,9 @@ function harness(options: { authority?: Partial<CampaignBudgetAuthority>; rootCo
   assert.ok(enabled.ok, enabled.error ?? "enable");
   const budget = () => db.campaignBudgets.view("root")!;
   const basis = (): CampaignAllocationBasis => {
-    const session = db.getSession("root")!, limits = db.campaignBudgets.allocation("root")!;
-    return { generation: session.campaignAllocation?.generation ?? db.campaignBudgets.dispatch("root")!.generation,
-      policyRevision: session.orchestratorCampaign!.policyRevision,
-      costUsd: limits.costUsd ?? null, toolCalls: limits.toolCalls ?? null };
+    const session = db.getSession("root")!;
+    return { generation: session.campaignAllocation!.generation, revision: session.campaignAllocation!.revision,
+      policyRevision: session.orchestratorCampaign!.policyRevision };
   };
   /** The runner confirms the stop; its usage has not settled, so the reservation stays. */
   const confirmStop = () => { db.settleSessionStopIntent("root", Date.now(), "runner_terminal"); };
@@ -231,6 +230,35 @@ test("a choice made from stale amounts is refused, while the same change sent tw
     assert.equal(h.reallocate({ costUsd: 60 }, h.owner, beforeRestart).status, 409, "and so is a restart");
     assert.ok(h.reallocate({ costUsd: 60 }).ok, "the current amounts apply to the running Orchestrator");
     assert.match(h.reallocate({ costUsd: 55 }).error!, /can't go below \$60\.00 until/u);
+  } finally { h.db.close(); }
+});
+
+test("a delayed copy of an earlier change never undoes a later one that returned to the same amounts", () => {
+  const h = exhausted();
+  try {
+    assert.ok(h.settle(), "a settled allocation can be lowered again");
+    assert.ok(h.reallocate({ costUsd: 40 }).ok);
+    const first = h.basis();
+    assert.ok(h.reallocate({ costUsd: 50 }, h.owner, first).ok);
+    assert.ok(h.reallocate({ costUsd: 40 }).ok, "the owner reconsiders");
+    assert.equal(h.reallocate({ costUsd: 50 }, h.owner, first).status, 409);
+    assert.equal(h.reallocate({ costUsd: 40 }, h.owner, first).status, 409, "nor does it count as the change that is current");
+    assert.equal(h.budget().rootAllocation!.costUsd, 40);
+    assert.equal(h.budget().rootReallocations?.length, 3);
+  } finally { h.db.close(); }
+});
+
+test("an Orchestrator that was assigned no tool calls can be given the campaign's last one", () => {
+  const h = harness({ authority: { costUsd: undefined, toolCalls: 1, concurrency: 1 } });
+  try {
+    assert.equal(h.budget().rootAllocation!.toolCalls, 0, "a one-call ceiling splits to nothing");
+    assert.deepEqual(h.db.getSession("root")!.campaignAllocation?.exhausted, ["tool_calls"]);
+    h.db.updateSessionStatus("root", "stopped", 5, RUNNER_REPORTED_STOP);
+    assert.equal(h.svc.restart("root").ok, false);
+    const given = h.reallocate({ toolCalls: 1 });
+    assert.ok(given.ok, given.error ?? "refused");
+    const restarted = h.svc.restart("root");
+    assert.ok(restarted.ok, restarted.error ?? "restart refused");
   } finally { h.db.close(); }
 });
 

@@ -40,6 +40,22 @@ export function ownsRootAllocation(session: AllocationSession): boolean {
   return session.campaignAllocation?.rootSessionId === session.id && session.orchestratorCampaign?.budget?.rootUsage !== undefined;
 }
 
+/** The options of a restart chosen for the run `session` shows. In a campaign with an allowance the
+ * server then refuses it once another restart replaced that run, whichever screen or tab sent it;
+ * any other session restarts as before. */
+export function restartOfThisRun(session: Pick<SessionView, "campaignAllocation">, options?: { waitForProviderHome?: boolean }):
+  { waitForProviderHome?: boolean; expectedCampaignGeneration?: string } | undefined {
+  return session.campaignAllocation ? { ...options, expectedCampaignGeneration: session.campaignAllocation.generation } : options;
+}
+
+const micros = (amount: number) => Math.round(amount * 1_000_000) / 1_000_000;
+
+/** A bound a person has to meet: cents, or every micro-USD digit where cents would misstate it. */
+function exactUsd(amount: number): string {
+  const exact = micros(amount);
+  return Math.abs(exact - Number(exact.toFixed(2))) < 1e-9 ? formatUsd(exact) : `$${plainDecimal(exact)}`;
+}
+
 /** What counts against the allocation: the campaign's record for the Orchestrator, else the session's own usage. */
 export function allocationUsage(session: AllocationSession): { costUsd: number; toolCalls: number; includesEstimate: boolean } {
   const recorded = ownsRootAllocation(session) ? session.orchestratorCampaign!.budget!.rootUsage! : undefined;
@@ -55,17 +71,20 @@ export function allocationLimits(session: AllocationSession): AllocationLimit[] 
   const budget = ownsRootAllocation(session) ? session.orchestratorCampaign!.budget! : undefined;
   const usage = allocationUsage(session);
   return ([
-    { kind: "cost", source: allocation.cost, label: "Cost Allocation", noun: "cost", text: formatUsd,
+    { kind: "cost", source: allocation.cost, label: "Cost Allocation", noun: "cost", text: exactUsd,
       assigned: budget?.rootAllocation?.costUsd ?? session.costBudgetUsd ?? null, used: usage.costUsd,
       maximum: budget?.rootAllocationMaximum?.costUsd ?? null, own: budget?.sessionLimits?.costBudgetUsd ?? null },
     { kind: "tool_calls", source: allocation.toolCalls, label: "Tool-Call Allocation", noun: "tool-call", text: toolCallsText,
       assigned: budget?.rootAllocation?.toolCalls ?? session.maxToolCalls ?? null, used: usage.toolCalls,
       maximum: budget?.rootAllocationMaximum?.toolCalls ?? null, own: budget?.sessionLimits?.maxToolCalls ?? null },
   ] as const).filter((limit) => limit.source !== "independent").map((limit) => {
-    // Whole cents, rounded down, so the shown maximum is one the server accepts.
-    const to = limit.maximum === null ? null : limit.kind === "cost" ? Math.floor(limit.maximum * 100 + 1e-6) / 100 : limit.maximum;
     // Until its reservation settles, an allocation can only grow.
     const from = allocation.reserved && limit.assigned !== null && limit.assigned > limit.used ? limit.assigned : null;
+    // Rounded down to whole cents, so the shown maximum is one the server accepts, or to the
+    // ledger's micro-USD where whole cents would leave no choice.
+    const down = (scale: number) => Math.floor(limit.maximum! * scale + 1e-3) / scale;
+    const to = limit.maximum === null || limit.kind !== "cost" ? limit.maximum
+      : down(100) > (from ?? limit.used) + 1e-9 ? down(100) : down(1_000_000);
     const open = budget?.state === "active" && limit.source === "allocated" && to !== null && to > (from ?? limit.used) + 1e-9;
     const blocked = !budget || limit.source !== "allocated" || open ? null
       : budget.state !== "active" ? null
@@ -120,13 +139,13 @@ function spent(limit: AllocationLimit): boolean {
 
 /** A field's opening text: the current allocation. */
 export function draftText(limit: AllocationLimit): string {
-  return limit.assigned === null ? "" : plainDecimal(limit.kind === "cost" ? Math.floor(limit.assigned * 100 + 1e-6) / 100 : limit.assigned);
+  return limit.assigned === null ? "" : plainDecimal(limit.kind === "cost" ? micros(limit.assigned) : limit.assigned);
 }
 
 /** The state a change is chosen from. The server refuses the change once any of it has moved. */
 export function allocationBasis(session: AllocationSession): CampaignAllocationBasis | null {
   const budget = session.orchestratorCampaign?.budget;
   if (!session.campaignAllocation || !budget) return null;
-  return { generation: session.campaignAllocation.generation, policyRevision: session.orchestratorCampaign!.policyRevision,
-    costUsd: budget.rootAllocation?.costUsd ?? null, toolCalls: budget.rootAllocation?.toolCalls ?? null };
+  return { generation: session.campaignAllocation.generation, revision: session.campaignAllocation.revision,
+    policyRevision: session.orchestratorCampaign!.policyRevision };
 }

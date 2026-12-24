@@ -133,9 +133,7 @@ async function startControlPlane(t: TestContext) {
 }
 
 const basisOf = (session: SessionView) => ({ generation: session.campaignAllocation!.generation,
-  policyRevision: session.orchestratorCampaign!.policyRevision,
-  costUsd: session.orchestratorCampaign!.budget!.rootAllocation!.costUsd ?? null,
-  toolCalls: session.orchestratorCampaign!.budget!.rootAllocation!.toolCalls ?? null });
+  revision: session.campaignAllocation!.revision, policyRevision: session.orchestratorCampaign!.policyRevision });
 
 test("the owner recovers a stopped, exhausted Orchestrator over HTTP; no agent or other person can", { timeout: 90_000 }, async (t) => {
   const cp = await startControlPlane(t);

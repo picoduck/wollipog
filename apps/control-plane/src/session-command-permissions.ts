@@ -162,6 +162,10 @@ export function sessionCommandPermissions(
       allowlistedRouteRefusal(["/api/sessions/:id/orchestrator-campaign/pause"], principal, target, facts) ??
       (principal.kind === "human" && facts.ownsSession ? null : "Only the campaign owner can pause or resume it."),
     ),
+    changeCampaignAllocation: permission(
+      allowlistedRouteRefusal(["/api/sessions/:id/orchestrator-campaign/root-allocation"], principal, target, facts) ??
+      (principal.kind === "human" && facts.ownsSession ? null : "Only the campaign owner can change its Orchestrator's allocation."),
+    ),
     stop: permission(routeRefusal(STOP_ROUTE, principal, target, facts)),
     restart: permission(routeRefusal(RESTART_ROUTE, principal, target, facts)),
     stopBackgroundJob: permission(stopJobRefusal),

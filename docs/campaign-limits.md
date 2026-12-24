@@ -158,13 +158,16 @@ as editable thresholds. A cost or tool-call limit the campaign does not allocate
 but not cleared. Live Child Limit stays an ordinary setting.
 
 The change is `POST /api/sessions/<root>/orchestrator-campaign/root-allocation` with `costUsd`,
-`toolCalls` or both, and the `basis` it was chosen from: the dispatch `generation`, the campaign's
-`policyRevision` and the current allocation. Only the campaign's owner can send it. No agent can, an
-Orchestrator under Full Control included: the endpoint has no agent allowlist entry, tool, CLI command
-or workflow decision. In one transaction the control plane reads usage and reservations again and:
+`toolCalls` or both, and the `basis` it was chosen from: the dispatch `generation` and allocation
+`revision` from `campaignAllocation`, and the campaign's `policyRevision`. Only the campaign's owner
+can send it. No agent can, an Orchestrator under Full Control included: the endpoint has no agent
+allowlist entry, tool, CLI command or workflow decision. In one transaction the control plane reads
+usage and reservations again and:
 
 - refuses the change if the allocation, the boundary or the run in `basis` is no longer current, so of
-  two changes chosen from the same amounts only one applies. Repeating an applied change does nothing;
+  two changes chosen from the same amounts only one applies, and a delayed copy of an earlier change
+  can't undo a later one, even one that returned to the same amounts. Repeating the latest change does
+  nothing;
 - requires more than the usage already recorded, and at most that plus the session's own unspent
   reservation and the unallocated allowance. Workers' reservations are never used;
 - keeps the original session limit, and refuses a decrease until the session's reservation settles;
@@ -178,7 +181,8 @@ offline; if delivery fails anyway, the allocation stays reserved and is delivere
 Restarting applies every ordinary restart check and admits the allocation again. A settled, stopped
 Orchestrator reserves nothing, so another session can take the capacity before the restart; the restart
 is then refused and the owner lowers the allocation. `POST /api/sessions/<id>/restart` accepts
-`expectedCampaignGeneration`, which refuses a restart chosen for a run that was already replaced.
+`expectedCampaignGeneration`, which refuses a restart chosen for a run that was already replaced. Every
+restart action in the web app sends it for a session in a campaign with an allowance.
 
 Limitations: an Orchestrator that reached its own Session Limit can't be recovered this way, since no
 control widens that limit. The campaign's ceilings can be changed only through Orchestrator Controls,

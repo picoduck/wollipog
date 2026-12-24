@@ -128,9 +128,9 @@ export interface CampaignAllocationBasis {
   generation: string;
   /** The campaign's `policyRevision`: so does a change to the authorized boundary. */
   policyRevision: number;
-  /** The Orchestrator's allocation at the time, null for none. */
-  costUsd: number | null;
-  toolCalls: number | null;
+  /** `SessionCampaignAllocation.revision`: so does any change of the allocation, even one that was
+   * later undone. */
+  revision: number;
 }
 
 /** `POST /api/sessions/:root/orchestrator-campaign/root-allocation`, for the campaign's owner only.
@@ -152,7 +152,10 @@ export type CampaignLimitSource = "allocated" | "fixed" | "independent";
  * `CampaignBudgetView.rootUsage`, which keeps the campaign's audience rule. */
 export interface SessionCampaignAllocation {
   rootSessionId: string;
+  /** Identifies the session's current run; every restart replaces it. */
   generation: string;
+  /** Counts the changes made to this allocation, by anyone. */
+  revision: number;
   cost: CampaignLimitSource;
   toolCalls: CampaignLimitSource;
   /** The unspent part is still reserved, so the allocation can't be lowered yet. */

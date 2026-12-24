@@ -77,7 +77,7 @@ for (const remints of [true, false]) test(`scope additions preserve only indepen
 
 /** The live campaign's shape: a Claude Code root with a campaign allowance, whose prompt path
  * refuses a stale boundary as "campaign allowance boundary is stale or revoked". */
-function harness(maxIssues = 4) {
+function harness(maxIssues = 4, ceilings: { toolCalls?: number } = {}) {
   const db = ControlPlaneDb.open(":memory:");
   const identity = db.localIdentityContext();
   const principal: HumanPrincipal = { ...identity, kind: "human", actorId: identity.userId };
@@ -108,7 +108,7 @@ function harness(maxIssues = 4) {
   const enabled = svc.setCampaignControl("root", { mode: "full_control", objective: "Implement epic 100",
     operations: ["campaign_issue_scope", "issue_closure", "follow_up_issue_publication", "implementation_question"], delegatablePolicyIds: [],
     issueAuthority: { epics: [100], relatedFollowUps: true, maxIssues, closureReasons: ["completed"] },
-    budgetAuthority: { version: 1, concurrency: 3, acceptedFollowUps: 2, accounting: "managed_workers_only", unpriced: "stop" } }, 1, principal);
+    budgetAuthority: { version: 1, concurrency: 3, acceptedFollowUps: 2, accounting: "managed_workers_only", unpriced: "stop", ...ceilings } }, 1, principal);
   assert.ok(enabled.ok, enabled.error ?? "enable");
   const boundary = () => (db.getSession("root")!.orchestratorPolicy!.control as Extract<CampaignControl, { mode: "full_control" }>).boundary;
   const approve = (d: WorkflowDecisionView, by: HumanPrincipal = principal) => svc.resolveWorkflowDecision("root", "root", d.occurrenceId, { outcome: "approve" },
@@ -291,6 +291,26 @@ test("a campaign stuck by a pre-fix Human scope approval is restored by that Hum
     assert.ok(again.ok, again.error ?? "second prompt");
     assert.deepEqual(h.boundary(), boundary, "idempotent: a current boundary is left alone");
     assert.ok(h.svc.prompt("root", "Agent continues").ok);
+  } finally { h.db.close(); }
+});
+
+test("an allocation change that restores a stale boundary applies only to the settings the owner chose it from", async () => {
+  const h = harness(4, { toolCalls: 300 });
+  try {
+    const previous = structuredClone(h.db.getSession("root")!.orchestratorPolicy!.control!);
+    const previousRevision = h.db.getSession("root")!.parentControlPolicy!.revision;
+    assert.ok(h.approve(await h.humanProposal("human-add", 1, [101])).ok);
+    h.leaveAsBeforeFix(previous, previousRevision);
+    const basis = () => { const root = h.db.getSession("root")!; return { generation: root.campaignAllocation!.generation,
+      revision: root.campaignAllocation!.revision, policyRevision: root.orchestratorCampaign!.policyRevision }; };
+    const before = h.db.campaignBudgets.allocation("root")!.toolCalls!;
+    const stale = h.svc.setCampaignRootAllocation("root", { toolCalls: before + 1, basis: basis() }, h.principal);
+    assert.equal(stale.status, 409, "the restored boundary is a policy revision the owner has not seen");
+    assert.match(stale.error!, /settings changed/u);
+    assert.equal(h.db.campaignBudgets.allocation("root")!.toolCalls, before);
+    assert.equal(campaignBoundaryCurrent(h.db.getSession("root")!), true, "the boundary is restored, as a message or restart would");
+    const current = h.svc.setCampaignRootAllocation("root", { toolCalls: before + 1, basis: basis() }, h.principal);
+    assert.ok(current.ok, current.error ?? "the current settings apply");
   } finally { h.db.close(); }
 });
 

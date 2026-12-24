@@ -11530,9 +11530,9 @@ export class SessionsService {
       return fail("Enter a cost above $0, a whole number of tool calls above 0, or both.", 400);
     }
     const basis = request.basis;
-    if (!object(basis) || Object.keys(basis).some((key) => !["generation", "policyRevision", "costUsd", "toolCalls"].includes(key)) ||
+    if (!object(basis) || Object.keys(basis).some((key) => !["generation", "policyRevision", "revision"].includes(key)) ||
         typeof basis.generation !== "string" || !basis.generation || !Number.isSafeInteger(basis.policyRevision) ||
-        !(basis.costUsd === null || cost(basis.costUsd)) || !(basis.toolCalls === null || calls(basis.toolCalls))) {
+        !Number.isSafeInteger(basis.revision)) {
       return fail("Say which current allocation this change is based on.", 400);
     }
     if (this.db.campaignBudgets.governingRoot(rootId) !== rootId || !root.orchestratorCampaign) {
@@ -11541,12 +11541,13 @@ export class SessionsService {
     if (this.db.campaignBudgets.members(rootId).some((id) => this.db.sessionScope(id) && !this.db.canAccessSession(principal, id))) {
       return fail("This campaign includes sessions you can't access, so you can't change its allocation.", 409);
     }
-    if (root.orchestratorCampaign.policyRevision !== basis.policyRevision) {
-      return fail("The campaign's settings changed since these amounts were shown. Review the current amounts and try again.", 409);
-    }
+    // Restoring a stale boundary changes the campaign's policy revision, so it comes before the check.
     const boundary = this.restoreHumanCampaignAuthority(principal, rootId);
     if (boundary) return boundary;
     const session = this.db.getSession(rootId)!;
+    if (session.orchestratorCampaign?.policyRevision !== basis.policyRevision) {
+      return fail("The campaign's settings changed since these amounts were shown. Review the current amounts and try again.", 409);
+    }
     const refusal = this.campaignBudgetConfigError(session);
     if (refusal) return campaignRefusalFail(refusal);
     if (!isTerminal(session.status) && !this.hub.isRunnerOnline(session.runnerId)) {
@@ -11561,7 +11562,7 @@ export class SessionsService {
     try {
       result = this.db.campaignBudgets.reallocateRoot(rootId,
         { ...(request.costUsd === undefined ? {} : { costUsd: request.costUsd }), ...(request.toolCalls === undefined ? {} : { toolCalls: request.toolCalls }) },
-        { generation: basis.generation, costUsd: basis.costUsd, toolCalls: basis.toolCalls }, principal.userId, now, (allocation) => {
+        { generation: basis.generation, revision: basis.revision }, principal.userId, now, (allocation) => {
           if (allocation.costUsd !== undefined) this.db.updateSessionCostBudget(rootId, allocation.costUsd, now);
           if (allocation.toolCalls !== undefined) this.db.updateSessionMaxToolCalls(rootId, allocation.toolCalls, now);
         });

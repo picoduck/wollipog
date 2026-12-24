@@ -57,7 +57,7 @@ function slotReleaseView(row: SlotReleaseRow): import("@wollipog/protocol").Camp
     settlement: { costUsd: row.cost, toolCalls: row.tools, source: row.source } };
 }
 
-type RootReallocationRow = { generation: string; changed_by: string; changed_at: number; from_cost: number | null; from_tools: number | null;
+type RootReallocationRow = { generation: string; revision: number; changed_by: string; changed_at: number; from_cost: number | null; from_tools: number | null;
   to_cost: number | null; to_tools: number | null; display_name: string | null };
 
 /** A dollar amount for a person: cents, or every micro-USD digit where cents would misstate it. */
@@ -241,9 +241,18 @@ export class CampaignBudgetLedger {
       tools INTEGER NOT NULL, source TEXT NOT NULL, PRIMARY KEY(session_id, generation)
     );
     CREATE INDEX IF NOT EXISTS campaign_slot_releases_root ON campaign_slot_releases(root_id, released_at)`);
-    // The owner's changes to the Orchestrator's own allocation: who, when, and from what to what.
+    // Counts every change of a member's allocation, whoever makes it, so a choice made from one is
+    // never mistaken for current because a later change returned to the same amounts.
+    if (!(sql.prepare("PRAGMA table_info(campaign_budget_members)").all() as Array<{name:string}>).some((c) => c.name === "allocation_revision")) {
+      sql.exec("ALTER TABLE campaign_budget_members ADD COLUMN allocation_revision INTEGER NOT NULL DEFAULT 0");
+    }
+    sql.exec(`CREATE TRIGGER IF NOT EXISTS campaign_budget_allocation_revision AFTER UPDATE OF cost_limit, tool_limit ON campaign_budget_members
+      WHEN NEW.cost_limit IS NOT OLD.cost_limit OR NEW.tool_limit IS NOT OLD.tool_limit
+      BEGIN UPDATE campaign_budget_members SET allocation_revision=OLD.allocation_revision+1 WHERE session_id=NEW.session_id; END`);
+    // The owner's changes to the Orchestrator's own allocation: who, when, from which revision, and
+    // from what to what.
     sql.exec(`CREATE TABLE IF NOT EXISTS campaign_root_reallocations (
-      id INTEGER PRIMARY KEY, root_id TEXT NOT NULL, generation TEXT NOT NULL, changed_by TEXT NOT NULL,
+      id INTEGER PRIMARY KEY, root_id TEXT NOT NULL, generation TEXT NOT NULL, revision INTEGER NOT NULL, changed_by TEXT NOT NULL,
       changed_at INTEGER NOT NULL, from_cost REAL, from_tools INTEGER, to_cost REAL, to_tools INTEGER
     );
     CREATE INDEX IF NOT EXISTS campaign_root_reallocations_root ON campaign_root_reallocations(root_id, id)`);
@@ -510,10 +519,10 @@ export class CampaignBudgetLedger {
     return row ? { costBudgetUsd: row.user_cost_limit, maxToolCalls: row.user_tool_limit } : undefined;
   }
 
-  private memberWithLiveCost(sessionId: string): (Member & { live_cost: number; generation: string }) | undefined {
+  private memberWithLiveCost(sessionId: string): (Member & { live_cost: number; generation: string; allocation_revision: number }) | undefined {
     return this.sql.prepare(`SELECT m.*, ${LIVE_COST} AS live_cost FROM campaign_budget_members m
       LEFT JOIN sessions s ON s.id=m.session_id WHERE m.session_id=?`).get(sessionId) as
-      (Member & { live_cost: number; generation: string }) | undefined;
+      (Member & { live_cost: number; generation: string; allocation_revision: number }) | undefined;
   }
 
   /** How the governing allowance bounds one session, for that session's own view. Unlike `view` it
@@ -531,7 +540,7 @@ export class CampaignBudgetLedger {
     const exhausted: SessionCampaignAllocation["exhausted"] = [];
     if (authority.costUsd !== undefined && used.costUsd >= (row.cost_limit ?? 0)) exhausted.push("cost");
     if (authority.toolCalls !== undefined && used.toolCalls >= (row.tool_limit ?? 0)) exhausted.push("tool_calls");
-    return { rootSessionId: row.root_id, generation: row.generation, reserved: row.active === 1, exhausted,
+    return { rootSessionId: row.root_id, generation: row.generation, revision: row.allocation_revision, reserved: row.active === 1, exhausted,
       cost: source(authority.costUsd, row.cost_limit), toolCalls: source(authority.toolCalls, row.tool_limit) };
   }
 
@@ -551,7 +560,7 @@ export class CampaignBudgetLedger {
    * store the session's matching limits. It never raises the campaign's ceilings, lowers recorded
    * usage, or launches anything. Repeating a change already applied changes nothing. */
   reallocateRoot(rootId: string, requested: { costUsd?: number; toolCalls?: number },
-    basis: { generation: string; costUsd: number | null; toolCalls: number | null }, changedBy: string, now: number,
+    basis: { generation: string; revision: number }, changedBy: string, now: number,
     write: (allocation: CampaignBudgetAllocation) => void): CampaignRootAllocationResult {
     return this.atomic((): CampaignRootAllocationResult => {
       // First: it settles an ended root's reservation, which the row's `active` below must reflect.
@@ -563,12 +572,12 @@ export class CampaignBudgetLedger {
       }
       const cost = requested.costUsd ?? row.cost_limit, tools = requested.toolCalls ?? row.tool_limit;
       const unchanged = cost === row.cost_limit && tools === row.tool_limit;
-      if (row.generation !== basis.generation || row.cost_limit !== basis.costUsd || row.tool_limit !== basis.toolCalls) {
+      if (row.generation !== basis.generation || row.allocation_revision !== basis.revision) {
         const last = this.sql.prepare("SELECT * FROM campaign_root_reallocations WHERE root_id=? ORDER BY id DESC LIMIT 1").get(rootId) as
           RootReallocationRow | undefined;
-        // The same person's same change, sent again because its answer was lost.
+        // The same person's same change, sent again because its answer was lost, with none made since.
         if (unchanged && last && last.changed_by === changedBy && last.generation === basis.generation && row.generation === basis.generation &&
-            last.from_cost === basis.costUsd && last.from_tools === basis.toolCalls && last.to_cost === cost && last.to_tools === tools) {
+            last.revision === basis.revision && row.allocation_revision === basis.revision + 1) {
           return { ok: true, changed: false };
         }
         return { ok: false, status: 409, error: "The Orchestrator's allocation changed or it was restarted since these amounts were shown. Review the current amounts and try again." };
@@ -580,8 +589,8 @@ export class CampaignBudgetLedger {
         ...(cost === null ? {} : { costUsd: cost }), ...(tools === null ? {} : { toolCalls: tools }) };
       this.admit(rootId, allocation, {}, row.active === 1, false);
       write(allocation);
-      this.sql.prepare(`INSERT INTO campaign_root_reallocations(root_id,generation,changed_by,changed_at,from_cost,from_tools,to_cost,to_tools)
-        VALUES (?,?,?,?,?,?,?,?)`).run(rootId, row.generation, changedBy, now, row.cost_limit, row.tool_limit, cost, tools);
+      this.sql.prepare(`INSERT INTO campaign_root_reallocations(root_id,generation,revision,changed_by,changed_at,from_cost,from_tools,to_cost,to_tools)
+        VALUES (?,?,?,?,?,?,?,?,?)`).run(rootId, row.generation, row.allocation_revision, changedBy, now, row.cost_limit, row.tool_limit, cost, tools);
       return { ok: true, changed: true };
     });
   }
