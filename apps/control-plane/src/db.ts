@@ -41,8 +41,8 @@ import {
   type PublicationDispatchKind, type PublicationObservation,
 } from "./provider-profile-publication-store.js";
 import { CampaignBudgetLedger, FollowUpApprovalRequired, campaignFollowUpAdmissionKey, campaignFollowUpAdmissionTitle,
-  campaignFollowUpIdentity, type CampaignFollowUpIdentityContent } from "./campaign-budget.js";
-import type { CampaignBudgetView, CampaignFollowUpSubject, CampaignIssueRef, WorkflowDecisionRevocationReason } from "@wollipog/protocol";
+  campaignFollowUpIdentity, CampaignIncreaseRefusal, type CampaignFollowUpIdentityContent } from "./campaign-budget.js";
+import type { CampaignBudgetView, CampaignFollowUpSubject, CampaignIssueRef, IncreaseCampaignBudgetRequest, WorkflowDecisionRevocationReason } from "@wollipog/protocol";
 
 import { CampaignReviewJobs } from "./campaign-review-jobs.js";
 import { SessionReviewJobs } from "./session-review-jobs.js";
@@ -19824,6 +19824,43 @@ export class ControlPlaneDb {
       this.db.exec("COMMIT");
       return { ok: true, revoked };
     } catch (error) { this.db.exec("ROLLBACK"); throw error; }
+  }
+
+  /** The campaign owner's new authorization of higher campaign-wide ceilings, with the Orchestrator's
+   * allocation they confirmed within them: all of it, or nothing. Unlike a new boundary it keeps the
+   * policy revision, because only the ceilings change: no decision, evidence review, recovery or
+   * reservation depends on them, so none is revoked. The increase itself is recorded with its
+   * author. `admission` runs under the new ceilings and throws for what an allocation would refuse. */
+  increaseCampaignBudget(rootId: string, request: IncreaseCampaignBudgetRequest, userId: string, now: number, admission: () => void): boolean {
+    return this.atomic(() => {
+      const policy = this.sessionOrchestratorPolicy(rootId);
+      const boundary = policy?.control?.mode === "full_control" ? policy.control.boundary : null;
+      if (!boundary?.budgetAuthority) {
+        throw new CampaignIncreaseRefusal("Only a Full Control campaign with an allowance can have its limits increased.");
+      }
+      if (boundary.authorizedByUserId !== userId || !this.campaignOwnerUser(rootId, userId)) {
+        throw new CampaignIncreaseRefusal("Only the owner who authorized this campaign's Full Control can increase its limits.", 403);
+      }
+      if (!this.campaignBudgets.raiseCeilings(rootId, request, userId, now)) return false;
+      for (const id of [rootId, ...this.campaignDescendantIds(rootId)]) {
+        const memberPolicy = this.sessionOrchestratorPolicy(id);
+        const budget = memberPolicy?.control?.mode === "full_control" ? memberPolicy.control.boundary.budgetAuthority : undefined;
+        if (!budget) continue;
+        if (request.costUsd !== undefined) budget.costUsd = request.costUsd;
+        if (request.toolCalls !== undefined) budget.toolCalls = request.toolCalls;
+        this.stmt("UPDATE sessions SET orchestrator_policy=?, updated_at=? WHERE id=?").run(JSON.stringify(memberPolicy), now, id);
+      }
+      admission();
+      if (request.rootAllocation) {
+        const allocated = this.campaignBudgets.reallocateRoot(rootId, request.rootAllocation,
+          { generation: request.basis.generation, revision: request.basis.revision }, userId, now, (allocation) => {
+            if (allocation.costUsd !== undefined) this.updateSessionCostBudget(rootId, allocation.costUsd, now);
+            if (allocation.toolCalls !== undefined) this.updateSessionMaxToolCalls(rootId, allocation.toolCalls, now);
+          });
+        if (!allocated.ok) throw new CampaignIncreaseRefusal(`Nothing was changed. With the proposed campaign limits: ${allocated.error}`);
+      }
+      return true;
+    });
   }
 
   /** Record a Custom campaign's own Location as unread (#4319): its read at creation failed on a runner

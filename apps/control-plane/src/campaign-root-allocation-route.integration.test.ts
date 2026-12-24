@@ -29,6 +29,7 @@ const WORKER = "campaign-root-allocation-worker";
 const PRICING_URL = "http://127.0.0.1:9/fixture-prices.json";
 const RATE = 0.000001;
 const ROUTE = `/api/sessions/${ROOT}/orchestrator-campaign/root-allocation`;
+const INCREASE_ROUTE = `/api/sessions/${ROOT}/orchestrator-campaign/budget-increase`;
 
 function runnerMetadata(): RunnerMetadata {
   return { runnerId: RUNNER_ID, hostname: "root-allocation-host", os: "linux", version: "integration",
@@ -39,7 +40,7 @@ function runnerMetadata(): RunnerMetadata {
 
 /** A $90, 300-call campaign whose Orchestrator spent its whole $30 share and stopped, while a worker
  * still reserves $30 and $30 is unallocated. */
-function seed(database: string): { userId: string } {
+function seed(database: string): { userId: string; assistantToken: string } {
   const db = ControlPlaneDb.open(database);
   try {
     const now = Date.now();
@@ -79,7 +80,8 @@ function seed(database: string): { userId: string } {
     db.updateSessionStatus(WORKER, "idle", now + 4);
     db.appendEvent(ROOT, { kind: "token_usage", inputTokens: 1, costUsd: 30 }, now + 5, { accrueUsage: true });
     db.updateSessionStatus(ROOT, "stopped", now + 6, RUNNER_REPORTED_STOP);
-    return { userId: identity.userId };
+    const assistant = db.assistantConnections.create({ ...identity, kind: "human", actorId: identity.userId }, "Fixture Assistant", { operations: "all", projects: "all" });
+    return { userId: identity.userId, assistantToken: assistant.token };
   } finally { db.close(); }
 }
 
@@ -128,6 +130,7 @@ async function startControlPlane(t: TestContext) {
     return { status: response.status, json, text };
   };
   return { database, ...seeded, owner: call(OWNER_TOKEN), other: call(OTHER_TOKEN), orchestrator: call(AGENT_TOKEN, true),
+    assistant: call(seeded.assistantToken), runnerCredential: call(RUNNER_TOKEN),
     launches: () => messages.filter((message) => message.type === "start_session"),
     prompts: () => messages.filter((message) => message.type === "prompt_session"), logs: cp.logs };
 }
@@ -190,6 +193,52 @@ test("the owner recovers a stopped, exhausted Orchestrator over HTTP; no agent o
     assert.equal(view.rootReallocations?.[0]?.changedByUserId, cp.userId);
     assert.equal(db.campaignBudgets.allocation(WORKER)?.costUsd, 30);
     const audited = db.raw().prepare("SELECT COUNT(*) AS n FROM mutation_audit WHERE route LIKE '%/root-allocation'").get() as { n: number };
+    assert.ok(audited.n >= 1, "each attempt is in the mutation audit");
+  } finally { db.close(); }
+});
+
+test("the owner grants an exhausted Orchestrator $200 and 10,000 calls over HTTP by increasing both campaign limits; no one else can", { timeout: 90_000 }, async (t) => {
+  const cp = await startControlPlane(t);
+  const read = async () => (await cp.owner(`/api/sessions/${ROOT}`)).json.session as SessionView;
+  const context = (result: { text: string }) => `${result.text}\n${cp.logs()}`;
+  const before = await read();
+  const basis = { ...basisOf(before), ceilingRevision: before.orchestratorCampaign!.budget!.ceilingRevision! };
+  // The worker's $30 and 100 calls, and the Orchestrator's $200 and 10,000.
+  const grant = { costUsd: 230, toolCalls: 10_100, rootAllocation: { costUsd: 200, toolCalls: 10_000 }, basis };
+  assert.equal((await cp.owner(ROUTE, { costUsd: 200, toolCalls: 10_000, basis: basisOf(before) })).status, 409, "redistribution can't exceed the limits");
+
+  for (const [who, send] of [["Orchestrator", cp.orchestrator], ["Assistant", cp.assistant], ["runner", cp.runnerCredential], ["another person", cp.other]] as const) {
+    const refused = await send(INCREASE_ROUTE, grant);
+    assert.ok([401, 403, 404].includes(refused.status), `${who}: ${refused.status} ${context(refused)}`);
+  }
+  for (const [body, status] of [[{ ...grant, costUsd: 229.99 }, 409], [{ ...grant, toolCalls: 10_099 }, 409], [{ costUsd: 230 }, 400], [{ basis }, 400]] as const) {
+    assert.equal((await cp.owner(INCREASE_ROUTE, body)).status, status, JSON.stringify(body));
+  }
+  assert.deepEqual((await read()).orchestratorCampaign?.budget, before.orchestratorCampaign?.budget, "no refusal changed anything");
+
+  // Two different confirmations and a double submission from the same view: one increase.
+  const race = await Promise.all([cp.owner(INCREASE_ROUTE, grant), cp.owner(INCREASE_ROUTE, { ...grant, costUsd: 300 }), cp.owner(INCREASE_ROUTE, grant)]);
+  const applied = (await read()).orchestratorCampaign!.budget!;
+  assert.equal(applied.ceilingIncreases?.length, 1, race.map(context).join("\n"));
+  assert.ok(race.some((result) => result.status === 200) && race.some((result) => result.status === 409), race.map((result) => result.status).join());
+  assert.equal(applied.rootAllocation?.costUsd, 200);
+  assert.equal(applied.actual.costUsd, 30, "no spend was refunded");
+  assert.equal(cp.launches().length, 0, "an increase starts nothing");
+
+  // After a reload the saved state is all a new page needs to restart.
+  const after = await read();
+  const restarted = await cp.owner(`/api/sessions/${ROOT}/restart`, { expectedCampaignGeneration: after.campaignAllocation!.generation });
+  assert.equal(restarted.status, 200, context(restarted));
+  for (let waited = 0; cp.launches().length === 0 && waited < 5_000; waited += 25) await delay(25);
+  assert.equal(cp.launches().length, 1);
+  const spec = cp.launches()[0]!.spec as { config: { costBudgetUsd?: number; maxToolCalls?: number } };
+  assert.deepEqual([spec.config.costBudgetUsd, spec.config.maxToolCalls], [200, 10_000]);
+
+  const db = ControlPlaneDb.attach(cp.database);
+  try {
+    assert.equal(db.campaignBudgets.view(ROOT)?.ceilingIncreases?.[0]?.increasedByUserId, cp.userId);
+    assert.deepEqual(db.campaignBudgets.allocation(WORKER), { sessionId: WORKER, costUsd: 30, toolCalls: 100 });
+    const audited = db.raw().prepare("SELECT COUNT(*) AS n FROM mutation_audit WHERE route LIKE '%/budget-increase'").get() as { n: number };
     assert.ok(audited.n >= 1, "each attempt is in the mutation audit");
   } finally { db.close(); }
 });

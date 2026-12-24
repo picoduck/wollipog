@@ -23,7 +23,7 @@ import { AutomationCreationService } from "./automation-creation.js";
  */
 
 import os from "node:os";
-import { locationSwitchRole, sessionRole, withRepositoryMismatchGuidance, type SessionConfig, type ReviewSessionRequest, type SessionReviewJobRequest, type ReleaseCampaignSlotRequest, type SetCampaignFollowUpLimitRequest, type SetCampaignRootAllocationRequest, type SetScopeGrantSelectionCountRequest } from "@wollipog/protocol";
+import { locationSwitchRole, sessionRole, withRepositoryMismatchGuidance, type IncreaseCampaignBudgetRequest, type SessionConfig, type ReviewSessionRequest, type SessionReviewJobRequest, type ReleaseCampaignSlotRequest, type SetCampaignFollowUpLimitRequest, type SetCampaignRootAllocationRequest, type SetScopeGrantSelectionCountRequest } from "@wollipog/protocol";
 import { writeSync } from "node:fs";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
@@ -4187,9 +4187,10 @@ app.post("/api/sessions/:id/orchestrator-campaign/control", async (req, reply) =
   const id = (req.params as { id: string }).id;
   const principal = requestPrincipal(req);
   if (principal?.kind !== "human") return reply.code(403).send({ error: "authenticated human authorization is required" });
-  const body = req.body as { proposal?: Parameters<SessionsService["setCampaignControl"]>[1]; expectedRevision?: number } | null;
+  const body = req.body as { proposal?: Parameters<SessionsService["setCampaignControl"]>[1]; expectedRevision?: number; expectedCeilingRevision?: number } | null;
   if (!body?.proposal || !Number.isSafeInteger(body.expectedRevision)) return reply.code(400).send({ error: "proposal and expectedRevision are required" });
-  return respond(reply, svc.setCampaignControl(id, body.proposal, body.expectedRevision!, principal));
+  return respond(reply, svc.setCampaignControl(id, body.proposal, body.expectedRevision!, principal,
+    undefined, undefined, undefined, undefined, body.expectedCeilingRevision));
 });
 
 // The follow-up approval limit (#2940): the same human-only compare-and-set, re-minting the boundary.
@@ -4218,6 +4219,16 @@ app.post("/api/sessions/:id/orchestrator-campaign/root-allocation", async (req, 
   const principal = requestPrincipal(req);
   if (principal?.kind !== "human") return reply.code(403).send({ error: "authenticated human authorization is required" });
   return respond(reply, svc.setCampaignRootAllocation(id, req.body as SetCampaignRootAllocationRequest, principal));
+});
+
+// The owner's increase of the campaign's own cost and tool-call limits, with the Orchestrator's
+// allocation within them. A new authorization, so person-only: no agent, an Orchestrator or Assistant
+// included, may take it, and no agent allowlist entry, tool or workflow decision exists for it.
+app.post("/api/sessions/:id/orchestrator-campaign/budget-increase", async (req, reply) => {
+  const id = (req.params as { id: string }).id;
+  const principal = requestPrincipal(req);
+  if (principal?.kind !== "human") return reply.code(403).send({ error: "authenticated human authorization is required" });
+  return respond(reply, svc.increaseCampaignBudget(id, req.body as IncreaseCampaignBudgetRequest, principal));
 });
 
 // The scope grant's selection count (#4102): the same human-only compare-and-set, re-minting the

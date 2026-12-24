@@ -1,8 +1,8 @@
 import type { DatabaseSync } from "node:sqlite";
 import { createHash, randomUUID } from "node:crypto";
-import { CAMPAIGN_ROOT_REALLOCATIONS_LIMIT, CAMPAIGN_SLOT_RELEASES_LIMIT, RUNNER_CAPABILITY_MIN_PROTOCOL, SESSION_EVENT_WIRE_EPOCH_FORMAT_OFFSET, SESSION_EVENT_WIRE_PROJECTION_VARIANTS, validCampaignBudgetAuthority,
-  type CampaignBudgetAllocation, type CampaignBudgetAuthority, type CampaignBudgetView,
-  type CampaignFollowUpSubject, type CampaignIssueRef, type CampaignRootReallocation, type SessionCampaignAllocation } from "@wollipog/protocol";
+import { CAMPAIGN_CEILING_INCREASES_LIMIT, CAMPAIGN_ROOT_REALLOCATIONS_LIMIT, CAMPAIGN_SLOT_RELEASES_LIMIT, RUNNER_CAPABILITY_MIN_PROTOCOL, SESSION_EVENT_WIRE_EPOCH_FORMAT_OFFSET, SESSION_EVENT_WIRE_PROJECTION_VARIANTS, validCampaignBudgetAuthority,
+  type CampaignBudgetAllocation, type CampaignBudgetAuthority, type CampaignBudgetView, type CampaignCeilingIncrease,
+  type CampaignFollowUpSubject, type CampaignIssueRef, type CampaignRootReallocation, type IncreaseCampaignBudgetRequest, type SessionCampaignAllocation } from "@wollipog/protocol";
 
 type Member = { session_id: string; root_id: string; cost: number; tools: number; cost_limit: number | null; tool_limit: number | null;
   user_cost_limit: number | null; user_tool_limit: number | null; active: number };
@@ -59,6 +59,7 @@ function slotReleaseView(row: SlotReleaseRow): import("@wollipog/protocol").Camp
 
 type RootReallocationRow = { generation: string; revision: number; changed_by: string; changed_at: number; from_cost: number | null; from_tools: number | null;
   to_cost: number | null; to_tools: number | null; display_name: string | null };
+type CeilingIncreaseRow = RootReallocationRow & { policy_revision: number; ceiling_revision: number; root_cost: number | null; root_tools: number | null };
 
 /** A dollar amount for a person: cents, or every micro-USD digit where cents would misstate it. */
 function usd(amount: number): string {
@@ -71,6 +72,11 @@ const calls = (count: number) => `${count} tool call${count === 1 ? "" : "s"}`;
 export type CampaignRootAllocationResult =
   | { ok: true; changed: boolean }
   | { ok: false; status: 409; error: string };
+
+/** Why an owner's budget increase does not apply. Thrown, so everything written before it rolls back. */
+export class CampaignIncreaseRefusal extends Error {
+  constructor(message: string, readonly status: 403 | 409 = 409) { super(message); }
+}
 
 export type CampaignSlotReleaseResult =
   | { ok: true; release: import("@wollipog/protocol").CampaignSlotRelease; replayed: boolean }
@@ -256,6 +262,22 @@ export class CampaignBudgetLedger {
       changed_at INTEGER NOT NULL, from_cost REAL, from_tools INTEGER, to_cost REAL, to_tools INTEGER
     );
     CREATE INDEX IF NOT EXISTS campaign_root_reallocations_root ON campaign_root_reallocations(root_id, id)`);
+    // Counts every change of the campaign's cost and tool-call ceilings, whoever makes it.
+    if (!(sql.prepare("PRAGMA table_info(campaign_budgets)").all() as Array<{name:string}>).some((c) => c.name === "ceiling_revision")) {
+      sql.exec("ALTER TABLE campaign_budgets ADD COLUMN ceiling_revision INTEGER NOT NULL DEFAULT 0");
+    }
+    sql.exec(`CREATE TRIGGER IF NOT EXISTS campaign_budget_ceiling_revision AFTER UPDATE OF authority ON campaign_budgets
+      WHEN json_extract(NEW.authority,'$.costUsd') IS NOT json_extract(OLD.authority,'$.costUsd')
+        OR json_extract(NEW.authority,'$.toolCalls') IS NOT json_extract(OLD.authority,'$.toolCalls')
+      BEGIN UPDATE campaign_budgets SET ceiling_revision=OLD.ceiling_revision+1 WHERE root_id=NEW.root_id; END`);
+    // The owner's new authorizations of higher campaign ceilings: who, when, the state each was
+    // confirmed from, from what to what, and the Orchestrator's allocation confirmed with it.
+    sql.exec(`CREATE TABLE IF NOT EXISTS campaign_ceiling_increases (
+      id INTEGER PRIMARY KEY, root_id TEXT NOT NULL, policy_revision INTEGER NOT NULL, ceiling_revision INTEGER NOT NULL,
+      generation TEXT NOT NULL, revision INTEGER NOT NULL, changed_by TEXT NOT NULL, changed_at INTEGER NOT NULL,
+      from_cost REAL, from_tools INTEGER, to_cost REAL, to_tools INTEGER, root_cost REAL, root_tools INTEGER
+    );
+    CREATE INDEX IF NOT EXISTS campaign_ceiling_increases_root ON campaign_ceiling_increases(root_id, id)`);
     // Cost availability outlives the usage rows that showed it: deleting an unpriced member drops
     // its usage state, but its cost stays unknown. The marker is set once and never cleared (#2940).
     // It is written from code, on every read and before any session deletion, rather than by
@@ -265,6 +287,12 @@ export class CampaignBudgetLedger {
     }
     // Usage recorded before this marker existed.
     new CampaignBudgetLedger(sql).noteUnpriced();
+  }
+
+  private fullControl(rootId: string): boolean {
+    const row = this.sql.prepare(`SELECT CASE WHEN json_valid(orchestrator_policy) THEN json_extract(orchestrator_policy,'$.control.mode') END AS mode
+      FROM sessions WHERE id=?`).get(rootId) as { mode: string | null } | undefined;
+    return row?.mode === "full_control";
   }
 
   /** Persist that a campaign (every campaign when omitted) has unpriced usage, from its members'
@@ -312,7 +340,7 @@ export class CampaignBudgetLedger {
     // First, so the header read below includes any accounting stop a settlement makes.
     this.settleEnded(rootId);
     const header = this.sql.prepare("SELECT * FROM campaign_budgets WHERE root_id=?").get(rootId) as
-      { authority: string; state: CampaignBudgetView["state"]; reason: string | null; accepted_follow_ups: number; cost_unpriced: number } | undefined;
+      { authority: string; state: CampaignBudgetView["state"]; reason: string | null; accepted_follow_ups: number; cost_unpriced: number; ceiling_revision: number } | undefined;
     if (!header) return undefined;
     const authority = JSON.parse(header.authority) as CampaignBudgetAuthority;
     // An open live request without a rate is unpriced usage too, not free (#3196). The durable
@@ -369,6 +397,8 @@ export class CampaignBudgetLedger {
       sessionLimits: this.userLimits(rootId), rootAllocation: this.allocation(rootId) ?? undefined,
       ...(own ? { rootUsage: ownUsage(own), rootAllocationMaximum: allocationMaximum(own, remaining) } : {}),
       ...((changes) => changes.length ? { rootReallocations: changes } : {})(this.rootReallocations(rootId)),
+      ceilingRevision: header.ceiling_revision,
+      ...((increases) => increases.length ? { ceilingIncreases: increases } : {})(this.ceilingIncreases(rootId)),
       costAccounting: unpriced || header.state==="accounting_unavailable" ? "unavailable" : "priced",
       ...((held) => held.length ? { heldSlots: held } : {})(this.heldSlots(rootId)),
       ...((released) => released.length ? { slotReleases: released } : {})(this.slotReleases(rootId)) };
@@ -592,6 +622,79 @@ export class CampaignBudgetLedger {
       this.sql.prepare(`INSERT INTO campaign_root_reallocations(root_id,generation,revision,changed_by,changed_at,from_cost,from_tools,to_cost,to_tools)
         VALUES (?,?,?,?,?,?,?,?,?)`).run(rootId, row.generation, row.allocation_revision, changedBy, now, row.cost_limit, row.tool_limit, cost, tools);
       return { ok: true, changed: true };
+    });
+  }
+
+  /** The owner's increases of the campaign's ceilings, newest first. */
+  private ceilingIncreases(rootId: string): CampaignCeilingIncrease[] {
+    return (this.sql.prepare(`SELECT i.*, u.display_name FROM campaign_ceiling_increases i
+      LEFT JOIN identity_users u ON u.user_id=i.changed_by WHERE i.root_id=? ORDER BY i.id DESC LIMIT ?`)
+      .all(rootId, CAMPAIGN_CEILING_INCREASES_LIMIT) as unknown as CeilingIncreaseRow[])
+      .map((row) => ({ increasedByUserId: row.changed_by, increasedByName: row.display_name ?? null, increasedAt: row.changed_at,
+        from: { costUsd: row.from_cost, toolCalls: row.from_tools }, to: { costUsd: row.to_cost, toolCalls: row.to_tools } }));
+  }
+
+  /** Whether the campaign's ceilings were increased under this policy revision, after which that
+   * revision alone no longer says which ceilings a caller read. */
+  ceilingsIncreasedAt(rootId: string, policyRevision: number): boolean {
+    return Boolean(this.sql.prepare("SELECT 1 FROM campaign_ceiling_increases WHERE root_id=? AND policy_revision=? LIMIT 1").get(rootId, policyRevision));
+  }
+
+  /** The campaign owner's new authorization of higher ceilings. The caller has authenticated the
+   * owner and writes the boundary copies in the same transaction; no agent path may reach it. Usage,
+   * reservations and every other limit stay as they are, and nothing is launched. A campaign that
+   * used up its allowance admits work again only when the new ceilings leave it room; one that is
+   * revoked or can't be accounted for stays so. Returns whether anything changed: the same person's
+   * same request, sent again because its answer was lost, changes nothing. */
+  raiseCeilings(rootId: string, request: IncreaseCampaignBudgetRequest, increasedBy: string, now: number): boolean {
+    return this.atomic(() => {
+      // First: it settles ended members' reservations, which the amounts below must reflect.
+      const view = this.view(rootId);
+      const root = this.memberWithLiveCost(rootId);
+      if (!view || !root) throw new CampaignIncreaseRefusal("This campaign has no allowance to increase.");
+      const { basis } = request;
+      const rootCost = request.rootAllocation?.costUsd ?? null, rootTools = request.rootAllocation?.toolCalls ?? null;
+      if (view.ceilingRevision !== basis.ceilingRevision || root.generation !== basis.generation || root.allocation_revision !== basis.revision) {
+        const last = this.sql.prepare("SELECT * FROM campaign_ceiling_increases WHERE root_id=? ORDER BY id DESC LIMIT 1").get(rootId) as CeilingIncreaseRow | undefined;
+        const holds = (confirmed: number | null, limit: number | null) => confirmed === null || confirmed === limit;
+        if (last && last.changed_by === increasedBy && last.policy_revision === basis.policyRevision && last.ceiling_revision === basis.ceilingRevision &&
+            last.generation === basis.generation && last.revision === basis.revision && view.ceilingRevision === basis.ceilingRevision + 1 &&
+            root.generation === basis.generation && holds(last.root_cost, root.cost_limit) && holds(last.root_tools, root.tool_limit) &&
+            last.to_cost === (request.costUsd ?? last.from_cost) && last.to_tools === (request.toolCalls ?? last.from_tools) &&
+            last.root_cost === rootCost && last.root_tools === rootTools) return false;
+        throw new CampaignIncreaseRefusal("The campaign's limits or its Orchestrator's allocation changed, or it was restarted, since these amounts were shown. Review the current amounts and try again.");
+      }
+      if (view.state !== "active" && view.state !== "exhausted") {
+        throw new CampaignIncreaseRefusal(`${view.reason ?? "The campaign allowance is unavailable."} Increasing the campaign's limits can't resume it.`);
+      }
+      const errors: string[] = [];
+      for (const limit of [
+        { name: "cost", current: view.authority.costUsd, target: request.costUsd, used: view.actual.costUsd, reserved: view.outstanding.costUsd, text: usd },
+        { name: "tool-call", current: view.authority.toolCalls, target: request.toolCalls, used: view.actual.toolCalls, reserved: view.outstanding.toolCalls, text: calls },
+      ]) {
+        if (limit.current === undefined) {
+          if (limit.target !== undefined) errors.push(`This campaign has no ${limit.name} limit to increase.`);
+        } else if (limit.target === undefined) {
+          if (limit.used >= limit.current) errors.push(`The campaign also reached its ${limit.name} limit of ${limit.text(limit.current)}. Increase that limit too.`);
+        } else if (limit.target <= limit.current) {
+          errors.push(`The new campaign ${limit.name} limit must be above the current ${limit.text(limit.current)}.`);
+        } else if (limit.target <= limit.used || limit.target < limit.used + limit.reserved - 1e-9) {
+          errors.push(`The new campaign ${limit.name} limit must cover the ${limit.text(limit.used)} its sessions used and the ${limit.text(limit.reserved)} they still reserve.`);
+        }
+      }
+      if (errors.length) throw new CampaignIncreaseRefusal(errors.join(" "));
+      const authority: CampaignBudgetAuthority = { ...view.authority,
+        ...(request.costUsd === undefined ? {} : { costUsd: request.costUsd }), ...(request.toolCalls === undefined ? {} : { toolCalls: request.toolCalls }) };
+      if (!validCampaignBudgetAuthority(authority)) throw new CampaignIncreaseRefusal("These campaign limits aren't valid.");
+      this.sql.prepare("UPDATE campaign_budgets SET authority=?,state='active',reason=NULL WHERE root_id=?").run(JSON.stringify(authority), rootId);
+      // Read again as active: usage recorded meanwhile without a price stops a cost ceiling for good.
+      const after = this.view(rootId)!;
+      if (after.state !== "active") throw new CampaignIncreaseRefusal(`${after.reason ?? "The campaign allowance is unavailable."} Increasing the campaign's limits can't resume it.`);
+      this.sql.prepare(`INSERT INTO campaign_ceiling_increases(root_id,policy_revision,ceiling_revision,generation,revision,changed_by,changed_at,
+        from_cost,from_tools,to_cost,to_tools,root_cost,root_tools) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+        .run(rootId, basis.policyRevision, basis.ceilingRevision, basis.generation, basis.revision, increasedBy, now,
+          view.authority.costUsd ?? null, view.authority.toolCalls ?? null, authority.costUsd ?? null, authority.toolCalls ?? null, rootCost, rootTools);
+      return true;
     });
   }
 
@@ -1007,7 +1110,11 @@ export class CampaignBudgetLedger {
   admissionError(sessionId: string): string | null {
     const rootId = this.governingRoot(sessionId); if (!rootId) return null;
     const v = this.view(rootId)!;
-    if (v.state !== "active") return v.reason ?? "campaign allowance unavailable";
+    if (v.state !== "active") {
+      const reason = v.reason ?? "campaign allowance unavailable";
+      return v.state === "exhausted" && sessionId === rootId && this.fullControl(rootId)
+        ? `${reason} The campaign's owner can increase its limits under Campaign Allocation, in Guardrails or Campaign Status.` : reason;
+    }
     const row = this.sql.prepare(`SELECT m.*, ${LIVE_COST} AS live_cost FROM campaign_budget_members m
       LEFT JOIN sessions s ON s.id=m.session_id WHERE m.session_id=?`).get(sessionId) as Member & { live_cost: number };
     // An allocation reached by a running turn's estimate stops its worker, as a settled one does (#3196).
