@@ -20602,6 +20602,18 @@ export class ControlPlaneDb {
       this.boundaryTrailsHumanScope(rootId, policy) ? scope.authorizedByUserId : null;
   }
 
+  /** The boundary `repairHumanScopeBoundary` would store for this Human, or null when it would refuse:
+   * the scope is not theirs, or it exceeds the campaign's issue limit. Read-only. */
+  repairedHumanScopeBoundary(rootId: string, userId: string): Extract<CampaignControl, { mode: "full_control" }> | null {
+    const policy = this.sessionOrchestratorPolicy(rootId);
+    const control = policy?.control, scope = policy?.issueScope;
+    if (control?.mode !== "full_control" || !scope || this.humanScopeBoundaryRepairUser(rootId) !== userId) return null;
+    const reminted = remintCampaignBoundary(boundaryWithScopedEpics(control.boundary, scope), scope, userId, scope.authorizedAt);
+    return reminted?.mode !== "full_control" || reminted.boundary.issueAuthority &&
+      campaignScopeIssues(scope).length + this.unsettledPublicationSlots(rootId) > this.campaignIssueLimit(rootId, reminted.boundary.issueAuthority.maxIssues)
+      ? null : reminted;
+  }
+
   /** Repairs a campaign whose Human-approved issue scope its Full Control boundary does not name,
    * as approvals made before #2940 left it. Only the Human whose approval wrote the current scope
    * can repair it, and only from those approval records: the boundary is re-minted at that approval's
@@ -20610,15 +20622,9 @@ export class ControlPlaneDb {
   repairHumanScopeBoundary(rootId: string, userId: string, now: number): WorkflowDecisionView[] | null {
     this.db.exec("BEGIN IMMEDIATE");
     try {
-      const policy = this.sessionOrchestratorPolicy(rootId);
-      const control = policy?.control, scope = policy?.issueScope;
-      const reminted = policy && control?.mode === "full_control" && scope && scope.revision !== control.boundary.issueScopeRevision &&
-        scope.authorizedByUserId === userId && this.boundaryTrailsHumanScope(rootId, policy)
-        ? remintCampaignBoundary(boundaryWithScopedEpics(control.boundary, scope), scope, userId, scope.authorizedAt) : null;
-      if (reminted?.mode !== "full_control" || reminted.boundary.issueAuthority &&
-          campaignScopeIssues(scope!).length + this.unsettledPublicationSlots(rootId) > this.campaignIssueLimit(rootId, reminted.boundary.issueAuthority.maxIssues)) {
-        this.db.exec("ROLLBACK"); return null;
-      }
+      const control = this.sessionOrchestratorPolicy(rootId)?.control;
+      const reminted = this.repairedHumanScopeBoundary(rootId, userId);
+      if (!reminted) { this.db.exec("ROLLBACK"); return null; }
       for (const id of [rootId, ...this.campaignDescendantIds(rootId)]) {
         const memberPolicy = this.sessionOrchestratorPolicy(id);
         if (memberPolicy?.control?.mode !== "full_control") continue;

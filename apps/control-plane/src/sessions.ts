@@ -11624,10 +11624,11 @@ export class SessionsService {
     }
     // A boundary that trails issue scope this person approved is restored by their next restart or
     // message, not here: that revokes decisions, which neither an increase nor its refusal may do.
+    // One they couldn't restore is refused, because the campaign couldn't use the new limits.
     const current = campaignBoundaryCurrent(root);
     const session = this.ownedCampaignAllowance(rootId, principal, request.basis.policyRevision, () => {
-      const repairer = current ? null : this.db.humanScopeBoundaryRepairUser(rootId);
-      return current || repairer === principal.userId ? null : this.staleCampaignAuthority(principal, repairer);
+      return current || this.db.repairedHumanScopeBoundary(rootId, principal.userId) ? null
+        : this.staleCampaignAuthority(principal, this.db.humanScopeBoundaryRepairUser(rootId));
     });
     if ("ok" in session) return session;
     if (request.rootAllocation && !isTerminal(session.status) && !this.hub.isRunnerOnline(session.runnerId)) {

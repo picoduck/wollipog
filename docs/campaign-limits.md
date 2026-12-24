@@ -257,7 +257,8 @@ Limitations:
   reaches that runner between the increase and the closure's last check. Update the runner, or request
   the closure again.
 - If the campaign's boundary trails issue scope its owner approved, the increase leaves that as it is.
-  The owner's next message or restart restores the boundary, with the new limits.
+  The owner's next message or restart restores the boundary, with the new limits. If it couldn't be
+  restored, for example because the scope exceeds Maximum Issues, the increase is refused.
 - The form appears only when the control plane reports `budget.ceilingRevision`.
 
 ## Follow-Up Approval Limit
