@@ -4,13 +4,14 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
-import { Worker } from "node:worker_threads";
+import { SHARE_ENV, Worker } from "node:worker_threads";
 import { test, type TestContext } from "node:test";
 import { WORKTREE_DESCENDANT_MARKER_ENV } from "../posix-process-tree.js";
 import { PROVIDER_HOME_RUNNER_MARKER_ENV, providerHomeRunnerMarker } from "../provider-home-lease-evidence.js";
 import { probePiRpc } from "./pi-rpc.js";
-import { DiscoveryProbeError, DiscoveryProbeHost, probeCommandLabel, runIsolatedProbe } from "./probe-worker-client.js";
+import { createProbeWorker, DiscoveryProbeError, DiscoveryProbeHost, probeCommandLabel, runIsolatedProbe } from "./probe-worker-client.js";
 import { run } from "./resolve.js";
 
 const posixOnly = { skip: process.platform === "win32" && "POSIX process trees only" };
@@ -63,6 +64,19 @@ test("a probe that finishes in time succeeds although the main loop was blocked 
   assert.equal(result.probe?.outcome, "completed");
   assert.ok(result.probe.executionMs < 2_000, "execution time excludes the main loop's delay");
   assert.ok(result.probe.deliveryDelayMs > 0, "the delay is reported separately");
+});
+
+test("a command on the main thread that finishes in time survives the same stall, and a hung one does not", async () => {
+  const pending = run(process.execPath, ["-e", "console.log('1.2.3')"], { timeoutMs: 1_000 });
+  const hung = run(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { timeoutMs: 1_000 });
+  blockMainThread(2_500);
+  const result = await pending;
+  assert.equal(result.timedOut, undefined);
+  assert.equal(result.code, 0);
+  assert.equal(result.stdout.trim(), "1.2.3");
+  const late = await hung;
+  assert.equal(late.timedOut, true);
+  assert.equal(late.code, 1);
 });
 
 test("an interactive Pi probe answers although the main loop was blocked past its deadline", async () => {
@@ -248,3 +262,76 @@ for (const [name, tracked, script] of [
     assert.equal(value.timedOut, undefined);
   });
 }
+
+/** The real worker, held between its first look at the shutdown flag and the launch itself. */
+function workerHeldBeforeLaunch(launchGate: Int32Array, hold: Int32Array): Worker {
+  const entry = fileURLToPath(new URL("./probe-worker.ts", import.meta.url));
+  return new Worker(`
+    const { parentPort, workerData: { hold } } = require("node:worker_threads");
+    // Registered first, so it is in place before the worker handles the same request.
+    parentPort.once("message", () => {
+      const cwd = process.cwd;
+      process.cwd = () => { process.cwd = cwd; Atomics.store(hold, 0, 1); Atomics.wait(hold, 0, 1, 10000); return cwd(); };
+    });
+    require(${JSON.stringify(createRequire(import.meta.url).resolve("tsx/cjs"))});
+    require(${JSON.stringify(entry)});`, { eval: true, execArgv: [], env: SHARE_ENV, workerData: { launchGate, hold } });
+}
+
+test("a probe the worker is about to launch does not start once shutdown has returned", async (t) => {
+  const launched = join(scratch(t), "launched");
+  const hold = new Int32Array(new SharedArrayBuffer(4));
+  const host = new DiscoveryProbeHost(({ launchGate }) => workerHeldBeforeLaunch(launchGate, hold));
+  const pending = host.run("exec", { command: process.execPath, tracked: true,
+    args: ["-e", `require("node:fs").writeFileSync(${JSON.stringify(launched)}, "")`],
+    options: { timeoutMs: 20_000, maxBuffer: 1_024, env: { ...process.env } } }, { timeoutMs: 20_000, owned: false });
+  await eventually(() => Atomics.load(hold, 0) === 1, "the worker never reached the launch");
+  const startedAt = performance.now();
+  const stopped = host.shutdown();
+  assert.ok(performance.now() - startedAt < 500, "shutdown waits only for a launch that has begun");
+  Atomics.store(hold, 0, 2);
+  Atomics.notify(hold, 0);
+  const { value, report } = await pending;
+  assert.equal(await stopped, true);
+  assert.equal(value.errorCode, "ECANCELED");
+  assert.deepEqual([report.outcome, report.executionMs], ["cancelled", 0]);
+  assert.equal(existsSync(launched), false);
+});
+
+test("an answer an interactive probe gives only because shutdown ended it is not a result", posixOnly, async (t) => {
+  const directory = scratch(t);
+  const ready = join(directory, "ready");
+  const script = join(directory, "claude.cjs");
+  writeFileSync(script, `
+    let input = "";
+    process.stdin.on("data", (chunk) => {
+      input += chunk;
+      if (input.includes("\\n")) require("node:fs").writeFileSync(${JSON.stringify(ready)}, "");
+    });
+    process.on("SIGTERM", () => {
+      const { request_id } = JSON.parse(input);
+      console.log(JSON.stringify({ type: "control_response", response: { subtype: "success", request_id,
+        response: { models: [{ value: "default", displayName: "Default" }] } } }));
+    });
+    setTimeout(() => {}, 60000);`);
+  const host = new DiscoveryProbeHost();
+  const pending = host.run("claude-models", { agent: { id: "claude", name: "Claude", command: process.execPath, args: [script],
+    env: {}, driver: "claude-code" } }, { timeoutMs: 30_000, owned: true });
+  const rejected = assert.rejects(pending, (error) => error instanceof DiscoveryProbeError && error.report.outcome === "cancelled");
+  await eventually(() => existsSync(ready), "the probe never asked");
+  assert.equal(await host.shutdown(), true);
+  await rejected;
+});
+
+test("a lookup does not outlive a worker that died", posixOnly, async (t) => {
+  const pidFile = join(scratch(t), "pid");
+  let worker: Worker | undefined;
+  const host = new DiscoveryProbeHost((data) => worker = createProbeWorker(data), undefined, () => {});
+  const pending = host.run("exec", { command: process.execPath, tracked: false,
+    args: ["-e", `require("node:fs").writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));setTimeout(() => {}, 60000)`],
+    options: { timeoutMs: 30_000, maxBuffer: 1_024, env: { ...process.env } } }, { timeoutMs: 30_000, owned: false });
+  const rejected = assert.rejects(pending, (error) => error instanceof DiscoveryProbeError && error.report.outcome === "worker_failed");
+  await eventually(() => existsSync(pidFile) && readFileSync(pidFile, "utf8") !== "", "the lookup never started");
+  await worker!.terminate();
+  await rejected;
+  await eventually(() => !alive(Number(readFileSync(pidFile, "utf8"))), "the lookup was left running");
+});

@@ -23,7 +23,7 @@ import { probeTargetHarness } from "./target-harness-probe.js";
 interface ContainerTargetDeps {
   resolveRuntime(name: RunnerContainerTarget["runtime"]): Promise<ResolvedContainerRuntime | null>;
   run(file: string, args: string[], opts: {
-    timeoutMs?: number; maxBuffer?: number; env?: Record<string, string>; replaceEnv?: boolean; isolated?: boolean;
+    timeoutMs?: number; maxBuffer?: number; env?: Record<string, string>; replaceEnv?: boolean;
   }): Promise<ExecResult>;
   warnLegacyContainerLabels?(message: string): void;
   podmanDefaultsSafe?(): boolean;
@@ -44,11 +44,11 @@ export async function resolveContainerRuntime(
   if (!runtime) return null;
   const prefix = runtime.launch.args;
   const version = await execute(runtime.launch.command, [...prefix, "--version"], {
-    timeoutMs: 5_000, maxBuffer: 4_096, isolated: true,
+    timeoutMs: 5_000, maxBuffer: 4_096,
   });
   const details = configured === "docker" && dockerVersionBanner(version)
     ? await execute(runtime.launch.command, [...prefix, "version", "--format", "{{json .}}"], {
-      timeoutMs: 5_000, maxBuffer: 64 * 1024, isolated: true,
+      timeoutMs: 5_000, maxBuffer: 64 * 1024,
     }) : undefined;
   const unavailableReason = containerRuntimeIdentityReason(configured, version, details);
   return unavailableReason ? { ...runtime, unavailableReason } : runtime;
@@ -375,12 +375,6 @@ export class ContainerTargetRegistry {
     this.warnLegacyContainerLabels = deps.warnLegacyContainerLabels ?? defaultDeps.warnLegacyContainerLabels!;
   }
 
-  /** Decides whether the target, or a harness in it, works, so a busy main loop must not end it early.
-   * Removing containers stays on this thread: it must still work once discovery has stopped. */
-  private query(file: string, args: string[], opts: Parameters<ContainerTargetDeps["run"]>[2]): Promise<ExecResult> {
-    return this.deps.run(file, args, { ...opts, isolated: true });
-  }
-
   private async setupEnvironment(template: RunnerContainerTarget, runtime: ResolvedBinary, home: string): Promise<Record<string, string>> {
     const env = setupCheckRuntimeEnvironment(home, template.runtime);
     if (template.runtime === "podman") {
@@ -391,7 +385,7 @@ export class ContainerTargetRegistry {
       // Config drop-ins can select remote mode even when no top-level file exists. Always
       // ask the operator's Podman client before replacing its config with our private one.
       if (!process.env.CONTAINER_HOST) {
-        const inspected = await this.query(runtime.launch.command, [
+        const inspected = await this.deps.run(runtime.launch.command, [
           ...runtime.launch.args, "info", "--format", "{{json .Host.ServiceIsRemote}}",
         ], { timeoutMs: 5_000, maxBuffer: 4_096, replaceEnv: true, env: {
           PATH: env.PATH!, HOME: env.HOME!, XDG_CONFIG_HOME: hostConfig,
@@ -424,7 +418,7 @@ export class ContainerTargetRegistry {
     if (context && !/^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/u.test(context)) {
       throw new Error("container context name is invalid");
     }
-    const result = await this.query(runtime.launch.command, [
+    const result = await this.deps.run(runtime.launch.command, [
       ...runtime.launch.args, "context", "inspect", "--format", "{{json .Endpoints.docker.Host}}",
     ], { timeoutMs: 5_000, maxBuffer: 4_096, replaceEnv: true, env: {
       PATH: env.PATH!, HOME: home, DOCKER_CONFIG: config,
@@ -458,7 +452,7 @@ export class ContainerTargetRegistry {
         const listings = await Promise.all(CONTAINER_LABEL_GENERATIONS.flatMap((labels) =>
           recoveryFilters.map(async ({ status, templateId }) => ({
             labels,
-            listed: await this.query(runtime.launch.command, [
+            listed: await this.deps.run(runtime.launch.command, [
               ...runtime.launch.args, "ps", "-aq", "--filter", `label=${labels.runner}=${this.runnerKey}`,
               ...(status ? ["--filter", `status=${status}`] : []),
               ...(templateId ? ["--filter", `label=${labels.template}=${templateId}`] : []),
@@ -545,7 +539,7 @@ export class ContainerTargetRegistry {
         // after startup, and a Docker-named command or pinned daemon can change meanwhile.
         const identityRun = async (identityArgs: string[], maxBuffer: number): Promise<ExecResult> => {
           try {
-            return await this.query(runtime.launch.command, [...runtime.launch.args, ...identityArgs], {
+            return await this.deps.run(runtime.launch.command, [...runtime.launch.args, ...identityArgs], {
               timeoutMs: 5_000, maxBuffer, env, replaceEnv: true,
             });
           } catch {
@@ -558,7 +552,7 @@ export class ContainerTargetRegistry {
         const reason = containerRuntimeIdentityReason("docker", version, details);
         if (reason) throw new DockerProbeIdentityUnavailableError(reason);
       }
-      const result = await this.query(runtime.launch.command, [
+      const result = await this.deps.run(runtime.launch.command, [
         ...runtime.launch.args, "run", "--rm", "--name", name,
         ...(template.runtime === "podman" ? ["--http-proxy=false"] : []),
         ...containerLabelArgs(this.runnerKey, template.id),
@@ -703,11 +697,11 @@ export class ContainerTargetRegistry {
         }
         let reason: string | null;
         try {
-          const version = await this.query(runtime.launch.command, [...runtime.launch.args, "--version"], {
+          const version = await this.deps.run(runtime.launch.command, [...runtime.launch.args, "--version"], {
             ...dockerStartupOpts, timeoutMs: 5_000, maxBuffer: 4_096,
           });
           const details = dockerVersionBanner(version)
-            ? await this.query(runtime.launch.command, [...runtime.launch.args, "version", "--format", "{{json .}}"], {
+            ? await this.deps.run(runtime.launch.command, [...runtime.launch.args, "version", "--format", "{{json .}}"], {
               ...dockerStartupOpts, timeoutMs: 5_000, maxBuffer: 64 * 1024,
             }) : undefined;
           reason = containerRuntimeIdentityReason("docker", version, details);
@@ -736,7 +730,7 @@ export class ContainerTargetRegistry {
         continue;
       }
       const prefix = runtime.launch.args;
-      const inspected = await this.query(runtime.launch.command, [...prefix, "image", "inspect", template.image], {
+      const inspected = await this.deps.run(runtime.launch.command, [...prefix, "image", "inspect", template.image], {
         ...dockerStartupOpts, timeoutMs: 15_000,
       });
       if (inspected.code !== 0) {
@@ -774,11 +768,11 @@ export class ContainerTargetRegistry {
           if (template.runtime === "docker") {
             // Cleanup, image inspection, and earlier checks can outlive startup resolution.
             // Probe the command and pinned engine with the exact client used by this run.
-            const version = await this.query(runtime.launch.command, [...prefix, "--version"], {
+            const version = await this.deps.run(runtime.launch.command, [...prefix, "--version"], {
               ...opts, timeoutMs: 5_000, maxBuffer: 4_096,
             });
             const details = dockerVersionBanner(version)
-              ? await this.query(runtime.launch.command, [...prefix, "version", "--format", "{{json .}}"], {
+              ? await this.deps.run(runtime.launch.command, [...prefix, "version", "--format", "{{json .}}"], {
                 ...opts, timeoutMs: 5_000, maxBuffer: 64 * 1024,
               }) : undefined;
             const reason = containerRuntimeIdentityReason("docker", version, details);
@@ -787,7 +781,7 @@ export class ContainerTargetRegistry {
               break;
             }
           }
-          const result = await this.query(runtime.launch.command,
+          const result = await this.deps.run(runtime.launch.command,
             [...prefix, ...setupCheckArgs(template, check, this.runnerKey)], { ...opts, timeoutMs: 30_000 });
           if (result.code !== 0 || result.timedOut || result.errorCode) {
             // A timed-out client can leave a container behind. Use the same clean environment

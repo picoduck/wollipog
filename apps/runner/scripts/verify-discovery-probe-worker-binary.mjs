@@ -99,9 +99,12 @@ try {
   const config = join(root, "config.json");
   writeFileSync(config, JSON.stringify({ runnerId: "probe-worker", controlPlaneUrl, token: "isolated-smoke-token",
     dataDir: data, agents: [], workspaces: [], features: { acpRegistry: false } }));
-  const keep = ["PATH", "PATHEXT", "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC"];
-  const inherited = Object.fromEntries(Object.entries(process.env)
-    .map(([key, value]) => [windows ? key.toUpperCase() : key, value]).filter(([key]) => keep.includes(key)));
+  // Provider-HOME admission compiles its helper through PowerShell, which needs the ordinary Windows
+  // environment. As in the provider-HOME verifier, only the search path is reduced to system tools.
+  const inherited = windows ? Object.fromEntries(Object.entries(process.env).map(([key, value]) => [key.toUpperCase(), value])
+    .filter(([key]) => !/^(?:ANTHROPIC|CLAUDE|CODEX|OPENAI|PI|WOLLIPOG)_/u.test(key)))
+    : { PATH: process.env.PATH };
+  if (windows) inherited.PATH = `${inherited.SYSTEMROOT}\\System32;${inherited.SYSTEMROOT}\\System32\\WindowsPowerShell\\v1.0`;
   child = spawn(binary, ["--config", config], { cwd: data, stdio: ["ignore", "pipe", "pipe"], windowsHide: true,
     env: { ...inherited, HOME: home, USERPROFILE: home, LOCALAPPDATA: join(home, "local"), APPDATA: join(home, "roaming"),
       TMPDIR: temp, TMP: temp, TEMP: temp, RUNNER_ID: "probe-worker", RUNNER_DATA_DIR: data,

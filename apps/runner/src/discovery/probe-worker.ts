@@ -2,6 +2,7 @@ import { parentPort, workerData } from "node:worker_threads";
 import { adoptProviderContainment } from "../linux-cgroup.js";
 import { PiRpcRequestTimeoutError } from "../pi-rpc-peer.js";
 import { adoptProviderHomeRunnerMarker } from "../provider-home-lease-evidence.js";
+import { WORKTREE_DESCENDANT_MARKER_ENV } from "../posix-process-tree.js";
 import { killTree, waitForPendingKills, type AgentProcess, type SpawnAgentOptions } from "../spawn.js";
 import { probeAcpInitialize } from "./acp-probe.js";
 import { queryClaudeModels, queryCodexAppServerModels } from "./models.js";
@@ -9,8 +10,8 @@ import { probePiRpcInThread } from "./pi-rpc.js";
 import { execTracked, execUntracked, ProbeDeadlineError, type ProbeOutcome, type ProbeReport } from "./probe-exec.js";
 import type { DiscoveryProbeJobs, DiscoveryProbeName, ProbeRuntime, ProbeWorkerData, ProbeWorkerReply, ProbeWorkerRequest } from "./probe-worker-client.js";
 import {
-  adoptDiscoveryStopSignal, discoveryProbeCancelled, discoveryStopped, shutdownDiscoveryProbes, spawnDiscoveryProbe,
-  trackDiscoveryProbe,
+  adoptProbeLaunchGate, discoveryProbeCancelled, discoveryStopped, launchDiscoveryProbe, shutdownDiscoveryProbes,
+  spawnDiscoveryProbe,
 } from "./probes.js";
 
 /** The main thread applies its own, shorter shutdown deadline. */
@@ -27,13 +28,13 @@ class InteractiveProbe {
   private failure: ProbeOutcome | undefined;
   proof: Promise<boolean> = Promise.resolve(false);
 
-  constructor(private readonly runtime: ProbeRuntime | undefined) {}
+  constructor(private readonly runtime: ProbeRuntime) {}
 
   readonly deps = {
     spawn: (options: SpawnAgentOptions): AgentProcess => {
       this.startedAt = performance.now();
       let child: AgentProcess;
-      try { child = spawnDiscoveryProbe({ ...options, descendantMarker: this.runtime?.descendantMarker }); }
+      try { child = spawnDiscoveryProbe({ ...options, descendantMarker: this.runtime.descendantMarker }); }
       catch (error) { this.spawnFailed = true; throw error; }
       this.child = child;
       child.once("error", () => { if (!child.pid) this.spawnFailed = true; });
@@ -58,7 +59,8 @@ class InteractiveProbe {
 
   report(): ProbeReport {
     const cancelled = this.child ? discoveryProbeCancelled(this.child) : discoveryStopped();
-    const outcome = !this.failure ? "completed" : cancelled ? "cancelled" : this.spawnFailed ? "spawn_failed"
+    // Shutdown comes first: an answer the process gave only because it was being ended is not one.
+    const outcome = cancelled ? "cancelled" : !this.failure ? "completed" : this.spawnFailed ? "spawn_failed"
       // The request ran out of time only because nothing was left to answer it.
       : this.exitedItself ? "protocol_failed" : this.failure;
     return { outcome, exitCode: this.exitCode, deliveryDelayMs: 0,
@@ -88,15 +90,20 @@ async function execute({ name, input, runtime }: Extract<ProbeWorkerRequest, { k
     const { command, args, options, tracked } = input as DiscoveryProbeJobs["exec"]["input"];
     // Windows and WSL launches have no tree boundary here, so only their root exit is observable.
     const { probe: report, ...value } = tracked && process.platform !== "win32"
-      ? await execTracked(command, args, options, runtime?.descendantMarker)
-      : await execUntracked(command, args, options, trackDiscoveryProbe);
+      ? await execTracked(command, args, options, runtime.descendantMarker)
+      : await execUntracked(command, args, { ...options, env: { ...options.env,
+        // Lets the main thread end the lookup if this worker dies.
+        [WORKTREE_DESCENDANT_MARKER_ENV]: runtime.descendantMarker } }, launchDiscoveryProbe);
     return { value, report, proven: value.provenProcessTreeExit === true };
   }
   const probe = new InteractiveProbe(runtime);
   const run = interactive[name] as Handler<typeof name>;
   try {
     const value = await run(input as never, probe);
-    return { value, proven: await probe.proof, report: probe.report() };
+    const proven = await probe.proof;
+    const report = probe.report();
+    if (report.outcome === "cancelled") return { error: { message: "Runner discovery stopped" }, proven, report };
+    return { value, proven, report };
   } catch (error) {
     probe.failed(error);
     // Error subclasses do not survive structured cloning; callers classify by message and RPC code.
@@ -109,7 +116,7 @@ async function execute({ name, input, runtime }: Extract<ProbeWorkerRequest, { k
 function runDiscoveryProbeWorker(): void {
   if (!parentPort) throw new Error("invalid discovery probe worker startup");
   const port = parentPort;
-  adoptDiscoveryStopSignal((workerData as ProbeWorkerData).stopSignal);
+  adoptProbeLaunchGate((workerData as ProbeWorkerData).launchGate);
   const send = (reply: ProbeWorkerReply) => port.postMessage(reply);
   port.on("message", (message: ProbeWorkerRequest) => {
     if (message.kind === "shutdown") {
@@ -122,11 +129,11 @@ function runDiscoveryProbeWorker(): void {
       report: { outcome, exitCode: null, executionMs: 0, deliveryDelayMs: 0 } });
     const start = async (): Promise<Settled> => {
       if (discoveryStopped()) return failed("cancelled", new Error("Runner discovery stopped"));
-      if (message.runtime) {
+      if (message.runtime.owned) {
         // Launching outside the runner's containment would put provider code beyond every proof.
         try {
-          adoptProviderHomeRunnerMarker(message.runtime.runnerMarker);
-          adoptProviderContainment(message.runtime.containment);
+          adoptProviderHomeRunnerMarker(message.runtime.owned.runnerMarker);
+          adoptProviderContainment(message.runtime.owned.containment);
         } catch (error) { return failed("spawn_failed", error); }
       }
       return await execute(message);

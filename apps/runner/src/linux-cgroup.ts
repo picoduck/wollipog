@@ -391,7 +391,8 @@ export interface ProviderContainmentHandle {
 }
 
 export interface WorkerProviderContainment {
-  readonly handle: ProviderContainmentHandle;
+  /** Ask again for each launch: the staged helper is verified, and replaced if it was cleaned away. */
+  handle(): ProviderContainmentHandle;
   /** Remove the group if nothing runs in it. */
   releaseIfEmpty(): boolean;
   /** End everything in the group, for a worker that can no longer end it itself. */
@@ -405,7 +406,6 @@ export function createWorkerProviderContainment(): WorkerProviderContainment | n
   if (!providerContainmentIdentity() || !instance) return null;
   const parent = instance;
   parent.io.populated();
-  linuxCgroupHelper(helperDataDirectory);
   const directory = posix.join(parent.mount.directory, `worker-${randomUUID()}`);
   mkdirSync(directory, { mode: 0o700 });
   let opened: ReturnType<typeof openCgroup>;
@@ -431,8 +431,11 @@ export function createWorkerProviderContainment(): WorkerProviderContainment | n
   // Before the parent's own exit hook, which can only remove a parent without children.
   process.prependOnceListener("exit", releaseIfEmpty);
   return {
-    handle: { mount: { ...parent.mount, directory }, bootId: parent.bootId, identity: opened.identity,
-      ...(parent.unit ? { unit: parent.unit } : {}), helper: linuxCgroupHelperPin()! },
+    handle: () => {
+      linuxCgroupHelper(helperDataDirectory);
+      return { mount: { ...parent.mount, directory }, bootId: parent.bootId, identity: opened.identity,
+        ...(parent.unit ? { unit: parent.unit } : {}), helper: linuxCgroupHelperPin()! };
+    },
     releaseIfEmpty,
     terminate: async () => {
       if (releaseIfEmpty()) return true;

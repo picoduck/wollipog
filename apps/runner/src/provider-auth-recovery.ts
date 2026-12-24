@@ -29,6 +29,7 @@ import {
   LEGACY_CLAUDE_PERSISTENT_FLAG,
   LEGACY_CLAUDE_PERSISTENT_IDLE_MS,
 } from "./drivers/claude-code.js";
+import { startProcessDeadline } from "./process-deadline.js";
 import { killTree, provenProcessTreeExit, spawnAgent, type AgentProcess } from "./spawn.js";
 import { providerHomeLeaseEnv } from "./provider-home-lease.js";
 import type { ProviderLoginSupervisor } from "./provider-login.js";
@@ -104,8 +105,6 @@ type DigestKey = string | Buffer;
 
 const PROVIDER_AUTH_EVIDENCE_KEY_FILE = "provider-auth-evidence-hmac.key";
 const PROVIDER_AUTH_EVIDENCE_KEY_BYTES = 32;
-/** How long an exit that is already pending may take to be read once a deadline has passed. */
-const PENDING_EXIT_GRACE_MS = 250;
 
 const CLAUDE_CREDENTIAL_ENV = [
   "ANTHROPIC_API_KEY",
@@ -605,12 +604,12 @@ class NativeProviderAuthRecovery implements ProviderAuthRecoveryController {
       const stderr: Buffer[] = [];
       let bytes = 0;
       let settled = false;
-      let timer: ReturnType<typeof setTimeout> | undefined;
+      let cancelDeadline: (() => void) | undefined;
       const finish = (error?: unknown) => {
         if (settled) return;
         settled = true;
         markFinished();
-        if (timer) clearTimeout(timer);
+        cancelDeadline?.();
         const result = { stdout: Buffer.concat(stdout).toString("utf8"), stderr: Buffer.concat(stderr).toString("utf8") };
         if (error) reject(Object.assign(new Error("provider auth command failed"), { code: error, ...result }));
         else resolve(result);
@@ -629,16 +628,10 @@ class NativeProviderAuthRecovery implements ProviderAuthRecoveryController {
       child.once("error", () => finish("SPAWN_FAILED"));
       child.once("close", (code) => finish(code === 0 ? undefined : code ?? "NO_EXIT_CODE"));
       child.stdin.end();
-      timer = setTimeout(() => {
-        // After the main loop stalled, this runs before the output and exit already waiting to be
-        // read. Read them before calling the command late.
-        timer = setTimeout(() => {
-          this.kill(child);
-          finish("TIMEOUT");
-        }, PENDING_EXIT_GRACE_MS);
-        timer.unref?.();
+      cancelDeadline = startProcessDeadline(() => {
+        this.kill(child);
+        finish("TIMEOUT");
       }, timeoutMs);
-      timer.unref?.();
     });
   }
 

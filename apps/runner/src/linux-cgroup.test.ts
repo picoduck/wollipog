@@ -11,7 +11,7 @@ import { PassThrough } from "node:stream";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { cgroupDelegationDirectory, currentCgroupDirectory, LinuxCgroupBoundary, prepareLinuxCgroupLaunch, providerContainmentEmpty, providerContainmentIdentity, providerContainmentStatus, spawnWithLinuxCgroup, systemdUserDelegationReply, type LinuxCgroupBoundaryIo } from "./linux-cgroup.js";
-import { linuxCgroupHelper, stageLinuxCgroupHelper } from "./linux-cgroup-helper.js";
+import { linuxCgroupHelper, linuxCgroupHelperPin, stageLinuxCgroupHelper } from "./linux-cgroup-helper.js";
 import { PosixProcessBoundary, terminatePosixProcessBoundaries } from "./posix-process-tree.js";
 import { provenProcessTreeExit, ProviderProcessLedger, spawnAgent, waitForPendingKills } from "./spawn.js";
 import { ReviewWriterRegistry } from "./review-writers.js";
@@ -423,6 +423,22 @@ test("a helper without this runner's markers cannot outlive a discovery probe wo
   assert.equal(providerContainmentEmpty(), true);
   const state = helperState(Number(readFileSync(helper, "utf8")))?.state;
   assert.ok(state === undefined || state === "Z" || state === "X", `the helper is still running (${state})`);
+});
+
+test("a live probe worker gets a new launch helper from the main thread after the staged one was cleaned away", { skip: process.platform !== "linux" }, async (t) => {
+  if (!requireContainment(t)) return;
+  const probe = async () => {
+    const result = await run(process.execPath, ["-e", "console.log('ok')"], { timeoutMs: 20_000, trackDescendants: true });
+    assert.deepEqual([result.stdout.trim(), result.provenProcessTreeExit], ["ok", true]);
+  };
+  const staged = () => fs.readdirSync(tmpdir()).filter((name) => name.startsWith("wollipog-cgroup-launch-"));
+  await probe();
+  rmSync(dirname(linuxCgroupHelperPin()!.path), { recursive: true, force: true });
+  const before = staged();
+  await probe();
+  await probe();
+  const added = staged().filter((name) => !before.includes(name)).map((name) => join(tmpdir(), name));
+  assert.deepEqual(added, [dirname(linuxCgroupHelperPin()!.path)], "the main thread staged one replacement, and the worker used it");
 });
 
 test("successful preparation clears a transient boundary-creation failure", { skip: process.platform !== "linux" }, (t) => {

@@ -1,8 +1,9 @@
 import { execFile } from "node:child_process";
 import { startCodexProbe } from "../codex-probe.js";
+import { startProcessDeadline } from "../process-deadline.js";
 import type { AgentProcess } from "../spawn.js";
 import { windowsCommandSpec } from "../windows-cmd.js";
-import { discoveryProbeCancelled, trackDiscoveryProbe } from "./probes.js";
+import { discoveryProbeCancelled, DiscoveryStoppedError, launchDiscoveryProbe } from "./probes.js";
 
 /** How a probe ended, as seen by the thread that ran it.
  * - `completed`: the process exited by itself in time. `exitCode` says how; nonzero is still an answer.
@@ -58,9 +59,9 @@ export function cancelledExecResult(): Observed {
     probe: { outcome: "cancelled", exitCode: null, executionMs: 0, deliveryDelayMs: 0 } };
 }
 
-/** execFile as a promise that never rejects. It owns only the root process. */
+/** execFile as a promise that never rejects. It owns only the root process. `launch` runs the spawn. */
 export function execUntracked(
-  file: string, args: string[], opts: ExecOptions, onSpawn?: (child: AgentProcess) => void,
+  file: string, args: string[], opts: ExecOptions, launch: (spawn: () => AgentProcess) => AgentProcess = (spawn) => spawn(),
 ): Promise<Observed> {
   return new Promise((resolve) => {
     const startedAt = performance.now();
@@ -72,11 +73,12 @@ export function execUntracked(
         probe: { outcome: "spawn_failed", exitCode: null, executionMs: 0, deliveryDelayMs: 0 } });
       return;
     }
-    const child = execFile(
+    let cancelDeadline: (() => void) | undefined;
+    let expired = false;
+    const spawn = () => execFile(
       spec.file,
       spec.args,
       {
-        timeout: opts.timeoutMs,
         windowsHide: true,
         env: opts.env,
         encoding: opts.encoding ?? "utf8",
@@ -86,15 +88,16 @@ export function execUntracked(
         ...(spec.windowsVerbatimArguments ? { windowsVerbatimArguments: true, argv0: spec.argv0 } : {}),
       },
       (err, stdout, stderr) => {
-        if (discoveryProbeCancelled(child as AgentProcess)) {
+        cancelDeadline?.();
+        if (discoveryProbeCancelled(child)) {
           const result = cancelledExecResult();
           resolve({ ...result, probe: { ...result.probe, executionMs: elapsed(startedAt) } });
           return;
         }
         const detail = err as (NodeJS.ErrnoException & { killed?: boolean }) | null;
         const stringErrorCode = typeof detail?.code === "string" ? detail.code : undefined;
-        const timedOut = detail?.code === "ETIMEDOUT" || (detail?.killed === true && !stringErrorCode);
-        const code = err && typeof (err as { code?: unknown }).code === "number" ? ((err as { code: number }).code) : err ? 1 : 0;
+        const timedOut = expired && !stringErrorCode;
+        const code = err && typeof (err as { code?: unknown }).code === "number" ? ((err as { code: number }).code) : err || timedOut ? 1 : 0;
         const outcome: ProbeOutcome = stringErrorCode === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER" ? "output_limit"
           : timedOut ? "timed_out" : stringErrorCode ? "spawn_failed" : "completed";
         resolve({
@@ -102,13 +105,27 @@ export function execUntracked(
           stdout: String(stdout ?? ""),
           stderr: String(stderr ?? ""),
           ...(timedOut ? { timedOut: true } : {}),
-          ...(stringErrorCode && stringErrorCode !== "ETIMEDOUT" ? { errorCode: stringErrorCode } : {}),
+          ...(stringErrorCode ? { errorCode: stringErrorCode } : {}),
           probe: { outcome, exitCode: outcome === "completed" ? child.exitCode : null,
             executionMs: elapsed(startedAt), deliveryDelayMs: 0 },
         });
       },
-    );
-    onSpawn?.(child as AgentProcess);
+    ) as AgentProcess;
+    let child: AgentProcess;
+    try { child = launch(spawn); }
+    catch (error) {
+      if (error instanceof DiscoveryStoppedError) { resolve(cancelledExecResult()); return; }
+      resolve({ code: 1, stdout: "", stderr: "", errorCode: (error as NodeJS.ErrnoException).code ?? "SPAWN_FAILED",
+        probe: { outcome: "spawn_failed", exitCode: null, executionMs: 0, deliveryDelayMs: 0 } });
+      return;
+    }
+    if (opts.timeoutMs > 0) cancelDeadline = startProcessDeadline(() => {
+      expired = true;
+      // As execFile's own timeout does: a descendant that kept the pipes must not delay the result.
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+      child.kill();
+    }, opts.timeoutMs);
   });
 }
 
@@ -118,13 +135,13 @@ export async function execTracked(
   command: string, args: string[], opts: ExecOptions, descendantMarker?: string,
 ): Promise<Observed> {
   const startedAt = performance.now();
-  let probe: ReturnType<typeof startCodexProbe>;
-  try { probe = startCodexProbe({ command, args, cwd: process.cwd(), env: opts.env, descendantMarker }); }
-  catch (error) { return { code: 1, stdout: "", stderr: "", errorCode: (error as NodeJS.ErrnoException).code ?? "SPAWN_FAILED",
+  let probe!: ReturnType<typeof startCodexProbe>;
+  const cwd = process.cwd();
+  // Without an injected spawner startCodexProbe always returns an AgentProcess.
+  try { launchDiscoveryProbe(() => (probe = startCodexProbe({ command, args, cwd, env: opts.env, descendantMarker })).child as AgentProcess); }
+  catch (error) { return error instanceof DiscoveryStoppedError ? { ...cancelledExecResult(), provenProcessTreeExit: false } : { code: 1, stdout: "", stderr: "", errorCode: (error as NodeJS.ErrnoException).code ?? "SPAWN_FAILED",
     provenProcessTreeExit: false, probe: { outcome: "spawn_failed", exitCode: null, executionMs: 0, deliveryDelayMs: 0 } }; }
   const { child } = probe;
-  // Without an injected spawner startCodexProbe always returns an AgentProcess.
-  trackDiscoveryProbe(child as AgentProcess);
   const result = await new Promise<Observed>((resolve) => {
     const stdout: Buffer[] = [];
     const stderr: Buffer[] = [];
@@ -135,7 +152,7 @@ export async function execTracked(
     const finish = (observed: ProbeOutcome, result: Omit<ExecResult, "stdout" | "stderr">) => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
+      cancelDeadline();
       // Shutdown wins over whatever its own signal, or a deadline passing meanwhile, looks like.
       const cancelled = discoveryProbeCancelled(child as AgentProcess);
       const outcome = cancelled ? "cancelled" : observed;
@@ -144,9 +161,7 @@ export async function execTracked(
         probe: { outcome, exitCode: outcome === "completed" ? child.exitCode : null,
           executionMs: elapsed(startedAt, exitedAt), deliveryDelayMs: 0 } });
     };
-    // Timers run before I/O. If this thread was itself descheduled past the deadline, take the
-    // completion that is already waiting before calling the process late.
-    const timer = setTimeout(() => setImmediate(() => finish("timed_out", { code: 1, timedOut: true })), opts.timeoutMs);
+    const cancelDeadline = startProcessDeadline(() => finish("timed_out", { code: 1, timedOut: true }), opts.timeoutMs);
     for (const [index, stream, chunks] of [[0, child.stdout, stdout], [1, child.stderr, stderr]] as const) {
       stream?.on("data", (chunk: Buffer) => {
         if (settled) return;

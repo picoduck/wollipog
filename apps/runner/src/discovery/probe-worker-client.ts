@@ -12,7 +12,7 @@ import { trackPendingKill } from "../spawn.js";
 import type { AcpInitializeProbeInput, AcpInitializeProbeResult } from "./acp-probe.js";
 import type { PiRpcDiscoveryResult } from "./pi-rpc.js";
 import type { ExecOptions, ExecResult, ProbeOutcome, ProbeReport } from "./probe-exec.js";
-import { discoveryStopped, onDiscoveryShutdown } from "./probes.js";
+import { closeProbeLaunchGate, createProbeLaunchGate, discoveryStopped, onDiscoveryShutdown } from "./probes.js";
 import type { ResolvedLaunch } from "./resolve.js";
 
 export const PROBE_WORKER_ASSET = "wollipog/discovery-probe-worker-v1";
@@ -31,17 +31,15 @@ export interface DiscoveryProbeJobs {
 }
 export type DiscoveryProbeName = keyof DiscoveryProbeJobs;
 
-/** What a launch needs from the main thread to stay inside this runner's ownership evidence. */
 export interface ProbeRuntime {
-  runnerMarker?: string;
-  containment: ProviderContainmentHandle | null;
-  /** Finds this probe's descendants if the worker dies before cleaning them up. */
+  /** Finds this probe's processes if the worker dies before ending them. */
   descendantMarker: string;
+  /** What provider code needs from the main thread to stay inside this runner's ownership evidence. */
+  owned?: { runnerMarker?: string; containment: ProviderContainmentHandle | null };
 }
-/** `stopSignal[0]` turns nonzero at shutdown, before anything already queued for the worker can launch. */
-export interface ProbeWorkerData { stopSignal: Int32Array }
+export interface ProbeWorkerData { launchGate: Int32Array }
 export type ProbeWorkerRequest =
-  | { kind: "probe"; id: number; name: DiscoveryProbeName; input: unknown; runtime?: ProbeRuntime }
+  | { kind: "probe"; id: number; name: DiscoveryProbeName; input: unknown; runtime: ProbeRuntime }
   | { kind: "shutdown" };
 export type ProbeWorkerReply =
   | { kind: "settled"; id: number; report: ProbeReport; proven: boolean; value?: unknown;
@@ -60,7 +58,7 @@ const NOTABLE_DELIVERY_DELAY_MS = 1_000;
 
 interface Pending {
   name: DiscoveryProbeName;
-  descendantMarker?: string;
+  descendantMarker: string;
   watchdog: ReturnType<typeof setTimeout>;
   settle(reply: Extract<ProbeWorkerReply, { kind: "settled" }> | undefined): void;
 }
@@ -94,7 +92,9 @@ export class DiscoveryProbeHost {
   private worker: Worker | undefined;
   /** Holds everything the current worker launches. Undefined until its first owned probe. */
   private containment: WorkerProviderContainment | null | undefined;
-  private readonly stopSignal = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT));
+  /** Shared with the current worker only, so one that died while launching cannot block the next. */
+  private launchGate = createProbeLaunchGate();
+  private stopped = false;
   private readonly pending = new Map<number, Pending>();
   private nextId = 0;
   private stopping: { promise: Promise<boolean>; resolve(complete: boolean): void } | undefined;
@@ -121,14 +121,13 @@ export class DiscoveryProbeHost {
         this.record(name, options, report);
         reject(new DiscoveryProbeError(report, message));
       };
-      if (discoveryStopped() || Atomics.load(this.stopSignal, 0) !== 0) return fail("cancelled", "Runner discovery stopped");
+      if (discoveryStopped() || this.stopped) return fail("cancelled", "Runner discovery stopped");
       const id = ++this.nextId;
-      const descendantMarker = options.owned ? randomUUID() : undefined;
+      const descendantMarker = randomUUID();
       try {
-        if (descendantMarker && this.containment === undefined) this.containment = createWorkerProviderContainment();
-        const runtime: ProbeRuntime | undefined = descendantMarker
-          ? { runnerMarker: currentProviderHomeRunnerMarker(), containment: this.containment?.handle ?? null, descendantMarker }
-          : undefined;
+        if (options.owned && this.containment === undefined) this.containment = createWorkerProviderContainment();
+        const runtime: ProbeRuntime = { descendantMarker, ...(options.owned ? { owned: {
+          runnerMarker: currentProviderHomeRunnerMarker(), containment: this.containment?.handle() ?? null } } : {}) };
         this.start().postMessage({ kind: "probe", id, name, input, runtime } satisfies ProbeWorkerRequest);
       } catch {
         return fail("spawn_failed", "discovery probe could not be started");
@@ -154,8 +153,9 @@ export class DiscoveryProbeHost {
   /** Cancel every probe and resolve once their trees are gone. False retains provider-HOME leases. */
   shutdown(): Promise<boolean> {
     if (this.stopping) return this.stopping.promise;
-    Atomics.store(this.stopSignal, 0, 1);
+    this.stopped = true;
     if (!this.worker) return Promise.resolve(true);
+    closeProbeLaunchGate(this.launchGate);
     let resolve!: (complete: boolean) => void;
     this.stopping = { promise: new Promise<boolean>((done) => { resolve = done; }), resolve: (complete) => resolve(complete) };
     this.worker.ref();
@@ -165,7 +165,8 @@ export class DiscoveryProbeHost {
 
   private start(): Worker {
     if (this.worker) return this.worker;
-    const worker = this.worker = this.factory({ stopSignal: this.stopSignal });
+    this.launchGate = createProbeLaunchGate();
+    const worker = this.worker = this.factory({ launchGate: this.launchGate });
     worker.unref();
     worker.on("message", (reply: ProbeWorkerReply) => { if (this.worker === worker) this.receive(reply); });
     worker.on("error", () => { if (this.worker === worker) this.fail("discovery probe worker crashed"); });
@@ -202,8 +203,7 @@ export class DiscoveryProbeHost {
     this.containment = undefined;
     const lost = [...this.pending.keys()].map((id) => this.take(id)!);
     this.log(JSON.stringify({ event: "discovery_probe_worker_failed", reason, pending: lost.length }));
-    const markers = lost.flatMap(({ descendantMarker }) => descendantMarker ? [descendantMarker] : []);
-    const ended = endLostProbes(worker, containment, markers).catch(() => false);
+    const ended = endLostProbes(worker, containment, lost.map((entry) => entry.descendantMarker)).catch(() => false);
     trackPendingKill(ended);
     for (const entry of lost) entry.settle(undefined);
     if (this.stopping) void ended.then((complete) => this.stopping!.resolve(complete && lost.length === 0));

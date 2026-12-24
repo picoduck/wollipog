@@ -3,8 +3,12 @@ import { killTree, spawnAgent, trackPendingKill, type AgentProcess, type SpawnAg
 // One daemon per process. Stopping the coordinator prevents another pass, but the current
 // pass can still resume between probes, after the final descendant sweep has started.
 let stopped = false;
-/** In the probe worker, the main thread's stop signal. It is visible at once, ahead of queued messages. */
-let stopSignal: Int32Array | undefined;
+/** In the probe worker, the word it shares with the main thread. See `launchDiscoveryProbe`. */
+let launchGate: Int32Array | undefined;
+const LAUNCHING = 1;
+const STOPPED = 2;
+/** Launching is synchronous and takes milliseconds. Only a stuck worker reaches this. */
+const LAUNCH_IN_PROGRESS_WAIT_MS = 1_000;
 const active = new Set<AgentProcess>();
 const cancelled = new WeakSet<AgentProcess>();
 let stopProbeWorker: (() => Promise<boolean>) | undefined;
@@ -14,12 +18,28 @@ export function onDiscoveryShutdown(stop: () => Promise<boolean>): void {
   stopProbeWorker = stop;
 }
 
-export function adoptDiscoveryStopSignal(signal: Int32Array): void {
-  stopSignal = signal;
+export function createProbeLaunchGate(): Int32Array {
+  return new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT));
+}
+
+export function adoptProbeLaunchGate(gate: Int32Array): void {
+  launchGate = gate;
+}
+
+/** Stop another thread from launching. When this returns, a launch that was in progress has
+ * finished, so its process exists and the shutdown message will find it, and no other can begin.
+ * This blocks the calling thread, which is acceptable only because the runner is stopping. */
+export function closeProbeLaunchGate(gate: Int32Array): void {
+  Atomics.or(gate, 0, STOPPED);
+  const deadline = performance.now() + LAUNCH_IN_PROGRESS_WAIT_MS;
+  for (let left = LAUNCH_IN_PROGRESS_WAIT_MS; left > 0; left = deadline - performance.now()) {
+    if ((Atomics.load(gate, 0) & LAUNCHING) === 0) return;
+    Atomics.wait(gate, 0, LAUNCHING | STOPPED, left);
+  }
 }
 
 export function discoveryStopped(): boolean {
-  return stopped || (stopSignal !== undefined && Atomics.load(stopSignal, 0) !== 0);
+  return stopped || (launchGate !== undefined && (Atomics.load(launchGate, 0) & STOPPED) !== 0);
 }
 
 /** True when shutdown ended this process. However it then exits, the result is not an answer. */
@@ -27,15 +47,30 @@ export function discoveryProbeCancelled(child: AgentProcess): boolean {
   return cancelled.has(child);
 }
 
-export function trackDiscoveryProbe(child: AgentProcess): AgentProcess {
-  active.add(child);
-  child.once("close", () => active.delete(child));
-  return child;
+export class DiscoveryStoppedError extends Error {
+  constructor() { super("Runner discovery stopped"); }
+}
+
+/** The only way a discovery probe starts. `launch` must create the process before it returns. In the
+ * worker, checking for shutdown and launching are one step to the main thread. */
+export function launchDiscoveryProbe(launch: () => AgentProcess): AgentProcess {
+  if (stopped) throw new DiscoveryStoppedError();
+  if (launchGate && Atomics.compareExchange(launchGate, 0, 0, LAUNCHING) !== 0) throw new DiscoveryStoppedError();
+  try {
+    const child = launch();
+    active.add(child);
+    child.once("close", () => active.delete(child));
+    return child;
+  } finally {
+    if (launchGate) {
+      Atomics.and(launchGate, 0, ~LAUNCHING);
+      Atomics.notify(launchGate, 0);
+    }
+  }
 }
 
 export function spawnDiscoveryProbe(options: SpawnAgentOptions): AgentProcess {
-  if (discoveryStopped()) throw new Error("Runner discovery stopped");
-  return trackDiscoveryProbe(spawnAgent(options));
+  return launchDiscoveryProbe(() => spawnAgent(options));
 }
 
 /** Register cleanup with the daemon's bounded pending-kill drain before it can exit.
