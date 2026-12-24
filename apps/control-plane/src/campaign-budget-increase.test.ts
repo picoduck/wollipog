@@ -121,7 +121,7 @@ test("a campaign that used up its limits resumes only by its owner's increase, a
   } finally { h.db.close(); }
 });
 
-test("an increase keeps the campaign's authority, decisions and other limits, and every boundary copy agrees", () => {
+test("an increase keeps the campaign's authority, decisions and other limits, and its boundary agrees with the ledger", () => {
   const h = exhausted({ authority: { concurrency: 2, acceptedFollowUps: 3 } });
   try {
     const revision = h.basis().policyRevision;
@@ -141,6 +141,59 @@ test("an increase keeps the campaign's authority, decisions and other limits, an
     assert.equal(h.basis().policyRevision, revision);
     assert.deepEqual(["approved", "pending"].map((id) => h.db.workflowDecisionByOccurrence(id)?.status), ["approved", "pending"]);
     assert.equal(h.db.campaignBudgets.admissionError("worker"), null);
+  } finally { h.db.close(); }
+});
+
+test("a limit left as it is must still cover usage and reservations, or it has to be increased too", () => {
+  const h = harness();
+  try {
+    h.make("worker", "root", { costBudgetUsd: 60, maxToolCalls: 200 });
+    // The worker overshot its $60 while the Orchestrator holds its $30, and the campaign ran out of calls.
+    h.db.appendEvent("worker", { kind: "token_usage", inputTokens: 1, costUsd: 61 }, 5, { accrueUsage: true });
+    callTools(h, "root", 0, 100);
+    callTools(h, "worker", 0, 200);
+    const before = h.budget();
+    assert.deepEqual([before.state, before.actual.costUsd, before.outstanding.costUsd], ["exhausted", 61, 30]);
+    const refused = increase(h, { toolCalls: 450 });
+    assert.equal(refused.status, 409);
+    assert.match(refused.error!, /cost limit of \$90\.00 no longer covers the \$61\.00 .* \$30\.00 they still reserve\. Increase that limit too/u);
+    assert.deepEqual(h.budget(), before, "still used up, and no increase recorded");
+    assert.ok(increase(h, { costUsd: 91, toolCalls: 450 }).ok);
+    assert.equal(h.budget().state, "active");
+  } finally { h.db.close(); }
+});
+
+test("a nested Orchestrator keeps its stored launch snapshot, and reads the campaign's current limits", () => {
+  const h = harness({ authority: { costUsd: 120, checkpointsUsd: [100] } });
+  try {
+    const launched = structuredClone(h.db.sessionOrchestratorPolicy("root")!);
+    h.db.createSession({ id: "nested", parentSessionId: "root", runnerId: "r", workspaceId: "w", agentId: "claude", title: "nested", useWorktree: false,
+      creationActor: "agent", scope: h.db.sessionScope("root")!, driver: "claude-code", role: "orchestrator", orchestratorPolicy: launched,
+      config: { model: "claude-opus-5-5", costBudgetUsd: 10, maxToolCalls: 40 }, now: 2 });
+    assert.ok(h.control({ costUsd: 70, checkpointsUsd: [60] }, 2).ok);
+    const snapshot = h.db.sessionOrchestratorPolicy("nested");
+    const result = increase(h, { costUsd: 80 });
+    assert.ok(result.ok, result.error ?? "refused");
+    assert.ok(snapshot, "the snapshot parses");
+    assert.deepEqual(h.db.sessionOrchestratorPolicy("nested"), snapshot, "and is not rewritten, as in any control change");
+    const control = h.db.campaignProjection("nested")!.control!;
+    assert.deepEqual(control.mode === "full_control" && control.boundary.budgetAuthority, h.budget().authority);
+    assert.equal(h.budget().authority.costUsd, 80);
+  } finally { h.db.close(); }
+});
+
+test("what was bound to the campaign's authority before an increase still holds after it", () => {
+  const h = harness();
+  try {
+    const digest = () => h.db.campaignContinuationAuthorityDigest("root");
+    const before = digest();
+    assert.ok(before);
+    assert.ok(increase(h, { costUsd: 120 }).ok);
+    assert.ok(increase(h, { costUsd: 150.25, toolCalls: 400 }).ok);
+    assert.equal(digest(), before, "a queued continuation isn't mistaken for one of an earlier authority");
+    const again = h.svc.setCampaignFollowUpLimit("root", { acceptedFollowUps: 3, expectedRevision: 2 }, h.owner);
+    assert.ok(again.ok, again.error ?? "refused");
+    assert.notEqual(digest(), before, "a new policy revision is a new authority");
   } finally { h.db.close(); }
 });
 

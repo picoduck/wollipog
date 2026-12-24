@@ -4339,7 +4339,7 @@ export class SessionsService {
     const scope = root.orchestratorPolicy?.issueScope;
     const rootAudience = this.db.sessionScope(root.id), childAudience = this.db.sessionScope(child.id);
     if (context.rootSessionId !== root.id || context.childSessionId !== child.id ||
-      JSON.stringify(context.boundary) !== JSON.stringify(control.boundary) ||
+      JSON.stringify(context.boundary) !== JSON.stringify(this.db.campaignBudgets.controlAsAuthorized(root.id, control).boundary) ||
       JSON.stringify(context.evidenceAuthority) !== JSON.stringify(control.boundary.evidenceAuthority) ||
       !scope || !campaignClosureIssueHeld(root.orchestratorPolicy, { repository: context.repository, number: context.issue }) || scope.revision !== context.issueScopeRevision ||
       !rootAudience || !childAudience || !this.db.scopeAudienceContainedWithMembership(rootAudience, childAudience) ||
@@ -6154,6 +6154,10 @@ export class SessionsService {
         return null;
       }
     }
+    return this.staleCampaignAuthority(principal, repairer);
+  }
+
+  private staleCampaignAuthority(principal: HumanPrincipal, repairer: string | null): ServiceResult<never> {
     const recovery = "Revoke Full Control in Orchestrator Controls, then Enable Full Control to authorize the campaign's current issue scope.";
     const error = repairer && repairer !== principal.userId
       ? "This Full Control campaign's authority doesn't yet cover the issue scope another person approved, so it can't continue. " +
@@ -11549,7 +11553,8 @@ export class SessionsService {
     if (!allocationAmounts(request, ["basis"])) return fail(ALLOCATION_AMOUNTS_ERROR, 400);
     const basis = request.basis;
     if (!allocationBasis(basis)) return fail("Say which current allocation this change is based on.", 400);
-    const session = this.ownedCampaignAllowance(rootId, principal, basis.policyRevision);
+    // Restoring a stale boundary changes the campaign's policy revision, so it comes before the check.
+    const session = this.ownedCampaignAllowance(rootId, principal, basis.policyRevision, () => this.restoreHumanCampaignAuthority(principal, rootId));
     if ("ok" in session) return session;
     const refusal = this.campaignBudgetConfigError(session);
     if (refusal) return campaignRefusalFail(refusal);
@@ -11586,18 +11591,18 @@ export class SessionsService {
   }
 
   /** The root whose allowance a person is about to change, once nothing outside the amounts stands in
-   * the way: it governs its own campaign, every member is theirs to see, and the policy is the one
-   * they were shown. */
-  private ownedCampaignAllowance(rootId: string, principal: HumanPrincipal, policyRevision: number): SessionView | ServiceResult<never> {
+   * the way: it governs its own campaign, every member is theirs to see, its boundary passes
+   * `authority`, and the policy is the one they were shown. */
+  private ownedCampaignAllowance(rootId: string, principal: HumanPrincipal, policyRevision: number,
+    authority: () => ServiceResult<never> | null): SessionView | ServiceResult<never> {
     if (this.db.campaignBudgets.governingRoot(rootId) !== rootId || !this.db.getSession(rootId)?.orchestratorCampaign) {
       return fail("This session is not the Orchestrator of a campaign with an allowance.", 409);
     }
     if (this.db.campaignBudgets.members(rootId).some((id) => this.db.sessionScope(id) && !this.db.canAccessSession(principal, id))) {
       return fail("This campaign includes sessions you can't access, so you can't change its allocation.", 409);
     }
-    // Restoring a stale boundary changes the campaign's policy revision, so it comes before the check.
-    const boundary = this.restoreHumanCampaignAuthority(principal, rootId);
-    if (boundary) return boundary;
+    const refusal = authority();
+    if (refusal) return refusal;
     const session = this.db.getSession(rootId)!;
     return session.orchestratorCampaign?.policyRevision === policyRevision ? session
       : fail("The campaign's settings changed since these amounts were shown. Review the current amounts and try again.", 409);
@@ -11617,7 +11622,13 @@ export class SessionsService {
     if (!allocationBasis(request.basis, ["ceilingRevision"]) || !Number.isSafeInteger(request.basis.ceilingRevision)) {
       return fail("Say which current campaign limits this increase is based on.", 400);
     }
-    const session = this.ownedCampaignAllowance(rootId, principal, request.basis.policyRevision);
+    // A boundary that trails issue scope this person approved is restored by their next restart or
+    // message, not here: that revokes decisions, which neither an increase nor its refusal may do.
+    const current = campaignBoundaryCurrent(root);
+    const session = this.ownedCampaignAllowance(rootId, principal, request.basis.policyRevision, () => {
+      const repairer = current ? null : this.db.humanScopeBoundaryRepairUser(rootId);
+      return current || repairer === principal.userId ? null : this.staleCampaignAuthority(principal, repairer);
+    });
     if ("ok" in session) return session;
     if (request.rootAllocation && !isTerminal(session.status) && !this.hub.isRunnerOnline(session.runnerId)) {
       return fail("The Orchestrator is running on a machine that is offline. Change its allocation when the machine reconnects.", 409);
@@ -11630,7 +11641,7 @@ export class SessionsService {
     let changed: boolean;
     try {
       changed = this.db.increaseCampaignBudget(rootId, request, principal.userId, now, () => {
-        const refusal = this.campaignBudgetConfigError(this.db.getSession(rootId)!);
+        const refusal = this.campaignBudgetConfigError(this.db.getSession(rootId)!, undefined, undefined, undefined, !current);
         if (refusal) throw new CampaignIncreaseRefusal(typeof refusal === "string" ? refusal : campaignRefusalFail(refusal).error!);
       });
     } catch (error) {
@@ -11644,8 +11655,9 @@ export class SessionsService {
         rootCostUsd: view.rootAllocation?.costUsd, rootToolCalls: view.rootAllocation?.toolCalls });
       this.log.info(JSON.stringify({ event: "campaign_budget_increased", rootId, increasedByUserId: principal.userId,
         policyRevision: request.basis.policyRevision, from: amounts(prior), to: amounts(next), resumedAllowance: prior.state !== "active", delivered }));
-      // Each runner's copy of the boundary names the new ceilings (#3363).
-      void this.synchronizeCampaignIssueScope(rootId);
+      // Runners aren't sent the new ceilings on their own: their copy of the boundary is diagnostic, the
+      // next synchronization or launch carries them, and an older runner would refuse an issue closure
+      // it is carrying out if its copy changed meanwhile.
       for (const id of [rootId, ...this.db.campaignDescendantIds(rootId)]) this.hub.sessionChangedById(id);
       this.publishCampaignAttentionTransition(root);
     }
@@ -12866,7 +12878,7 @@ export class SessionsService {
   }
 
   private campaignBudgetConfigError(session: SessionView, config?: SessionConfig, driver = session.driver,
-    placement?: Pick<SessionView, "runnerId" | "workspaceId">): CampaignRefusal | null {
+    placement?: Pick<SessionView, "runnerId" | "workspaceId">, trailsHumanScope = false): CampaignRefusal | null {
     const rootId = this.db.campaignBudgets.governingRoot(session.id);
     if (!rootId) return null;
     const view = this.db.campaignBudgets.view(rootId)!;
@@ -12889,7 +12901,7 @@ export class SessionsService {
         return "scheduled campaign allowance requires its approved limits";
       }
     } else {
-      if (!controller || control?.mode !== "full_control" || !campaignBoundaryCurrent(controller)) return "campaign allowance boundary is stale or revoked";
+      if (!controller || control?.mode !== "full_control" || !trailsHumanScope && !campaignBoundaryCurrent(controller)) return "campaign allowance boundary is stale or revoked";
       const preflight = campaignAuthorityPreflight(control, driver, this.db.getRunner(session.runnerId)?.protocolVersion,
         this.pacedVideoInstallationContract(session.runnerId, session.agentId),
         driver === "acp" && this.db.campaignAntigravityRequester(session.id, controller.id));

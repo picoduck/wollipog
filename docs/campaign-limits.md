@@ -225,7 +225,7 @@ decision for it. In one transaction, so that all of it applies or none does, the
   two increases confirmed from the same amounts only one applies. The same request sent again, because
   its answer was lost, does nothing;
 - requires each named total to be above the current one and to cover all recorded usage and
-  reservations, and requires a ceiling that is already used up to be raised too. There is no other
+  reservations, and requires a ceiling that no longer covers them to be raised too. There is no other
   upper limit, and a campaign without one of the ceilings can't gain it here;
 - applies the Orchestrator's allocation under the same rules as an allocation change, its original
   Session Limit included;
@@ -237,9 +237,14 @@ decision for it. In one transaction, so that all of it applies or none does, the
 
 Everything else stays: recorded usage and its peaks, workers' allocations and reservations, concurrency,
 follow-up and issue limits, scope, decisions, and the schedule and its limits for later runs. The policy
-revision stays too, so no approval is revoked. `ceilingRevision` counts the changes instead. Turning on
-Full Control again in Orchestrator Controls binds it into the reviewed digest, and
-`orchestrator-campaign/control` takes it as `expectedCeilingRevision`, so a Full Control change prepared
+revision stays too, so no approval is revoked, and work already bound to the campaign's authority, such
+as a queued continuation, a prepared media review or an issue closure in progress, still holds. A
+nested Orchestrator's stored policy keeps the snapshot it launched with, as after any control change;
+the allowance it works under is the campaign's current one.
+
+`ceilingRevision` counts changes to the ceilings instead. Turning on Full Control again in Orchestrator
+Controls binds it into the reviewed digest, and `orchestrator-campaign/control` takes it as
+`expectedCeilingRevision`, so a Full Control change prepared
 before an increase is refused rather than lowering the ceilings again.
 
 Limitations:
@@ -248,8 +253,11 @@ Limitations:
   apply. An increase can't exceed the thread's cap.
 - Custom campaigns have no allowance to increase, and an allowance can't be added to a stopped campaign.
 - Only cost and tool calls can be increased here. Limits can't be lowered this way.
-- A historical-evidence read or media review that was being prepared during the increase can be refused
-  and must be requested again, because it is bound to the exact boundary it started from.
+- An issue closure in progress on an older runner can still be refused if another synchronization
+  reaches that runner between the increase and the closure's last check. Update the runner, or request
+  the closure again.
+- If the campaign's boundary trails issue scope its owner approved, the increase leaves that as it is.
+  The owner's next message or restart restores the boundary, with the new limits.
 - The form appears only when the control plane reports `budget.ceilingRevision`.
 
 ## Follow-Up Approval Limit

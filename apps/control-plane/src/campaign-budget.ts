@@ -1,7 +1,7 @@
 import type { DatabaseSync } from "node:sqlite";
 import { createHash, randomUUID } from "node:crypto";
 import { CAMPAIGN_CEILING_INCREASES_LIMIT, CAMPAIGN_ROOT_REALLOCATIONS_LIMIT, CAMPAIGN_SLOT_RELEASES_LIMIT, RUNNER_CAPABILITY_MIN_PROTOCOL, SESSION_EVENT_WIRE_EPOCH_FORMAT_OFFSET, SESSION_EVENT_WIRE_PROJECTION_VARIANTS, validCampaignBudgetAuthority,
-  type CampaignBudgetAllocation, type CampaignBudgetAuthority, type CampaignBudgetView, type CampaignCeilingIncrease,
+  type CampaignBudgetAllocation, type CampaignBudgetAuthority, type CampaignBudgetView, type CampaignCeilingIncrease, type CampaignControl,
   type CampaignFollowUpSubject, type CampaignIssueRef, type CampaignRootReallocation, type IncreaseCampaignBudgetRequest, type SessionCampaignAllocation } from "@wollipog/protocol";
 
 type Member = { session_id: string; root_id: string; cost: number; tools: number; cost_limit: number | null; tool_limit: number | null;
@@ -640,6 +640,18 @@ export class CampaignBudgetLedger {
     return Boolean(this.sql.prepare("SELECT 1 FROM campaign_ceiling_increases WHERE root_id=? AND policy_revision=? LIMIT 1").get(rootId, policyRevision));
   }
 
+  /** `control` with the ceilings its policy revision first authorized. An increase changes the
+   * ceilings and nothing else that revision authorizes, so whatever binds itself to the campaign's
+   * authority compares this: a binding made before an increase still holds after it. */
+  controlAsAuthorized<T extends CampaignControl | null | undefined>(rootId: string, control: T): T {
+    if (control?.mode !== "full_control" || !control.boundary.budgetAuthority) return control;
+    const first = this.sql.prepare("SELECT from_cost, from_tools FROM campaign_ceiling_increases WHERE root_id=? AND policy_revision=? ORDER BY id LIMIT 1")
+      .get(rootId, control.boundary.revision) as Pick<CeilingIncreaseRow, "from_cost" | "from_tools"> | undefined;
+    if (!first) return control;
+    return { ...control, boundary: { ...control.boundary, budgetAuthority: { ...control.boundary.budgetAuthority,
+      ...(first.from_cost === null ? {} : { costUsd: first.from_cost }), ...(first.from_tools === null ? {} : { toolCalls: first.from_tools }) } } };
+  }
+
   /** The campaign owner's new authorization of higher ceilings. The caller has authenticated the
    * owner and writes the boundary copies in the same transaction; no agent path may reach it. Usage,
    * reservations and every other limit stay as they are, and nothing is launched. A campaign that
@@ -676,6 +688,9 @@ export class CampaignBudgetLedger {
           if (limit.target !== undefined) errors.push(`This campaign has no ${limit.name} limit to increase.`);
         } else if (limit.target === undefined) {
           if (limit.used >= limit.current) errors.push(`The campaign also reached its ${limit.name} limit of ${limit.text(limit.current)}. Increase that limit too.`);
+          else if (limit.used + limit.reserved > limit.current + 1e-9) {
+            errors.push(`The campaign's ${limit.name} limit of ${limit.text(limit.current)} no longer covers the ${limit.text(limit.used)} its sessions used and the ${limit.text(limit.reserved)} they still reserve. Increase that limit too.`);
+          }
         } else if (limit.target <= limit.current) {
           errors.push(`The new campaign ${limit.name} limit must be above the current ${limit.text(limit.current)}.`);
         } else if (limit.target <= limit.used || limit.target < limit.used + limit.reserved - 1e-9) {

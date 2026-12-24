@@ -40,6 +40,15 @@ export function nextCampaignControl(held: OrderedCampaignControl | undefined, in
   return { ...kept, outcome: "kept_newer" };
 }
 
+/** What an issue closure in progress rechecks at its mutation fence: the whole control except the
+ * cost and tool-call limits, which the campaign's owner can increase under the same revision and
+ * which a closure does not depend on. */
+export function campaignControlFence(control: CampaignControl | undefined): string | undefined {
+  if (control?.mode !== "full_control" || !control.boundary.budgetAuthority) return JSON.stringify(control);
+  const { costUsd: _costUsd, toolCalls: _toolCalls, ...budgetAuthority } = control.boundary.budgetAuthority;
+  return JSON.stringify({ ...control, boundary: { ...control.boundary, budgetAuthority } });
+}
+
 type OrchestratorMeta = OrderedCampaignControl & { issueScope?: { revision: number } };
 
 /** The Orchestrator metadata a (re)launch persists: a saved copy at a newer issue-scope revision

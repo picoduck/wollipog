@@ -12,7 +12,7 @@ import { campaignOperationEvidenceCurrent } from "./campaign-operation-evidence.
 import { effectiveProjectMemoryKey, prepareProjectMemory, prepareProjectMemoryArgs, projectMemoryKey, projectMemoryUnavailable } from "./project-memory.js";
 import { type BackgroundFollowUpView, type CampaignRetirementHold, CODEX_EXEC_RETIRED_REASON, isRetiredCodexExec, isTerminal } from "@wollipog/protocol";
 import { CampaignIssueScopeRefusal, PublishedIssueMismatch, inspectCampaignFailedRun, inspectCampaignIssueScope, inspectCampaignPublication } from "./campaign-issue-scope.js";
-import { launchOrchestratorMeta, nextCampaignControl, validControlRevision } from "./campaign-control-order.js";
+import { campaignControlFence, launchOrchestratorMeta, nextCampaignControl, validControlRevision } from "./campaign-control-order.js";
 import { boundedIssueNumbers, campaignBoundaryRepository, campaignRepositoryLocation, parseFullControlAutomaticResponse, titleFromPrompt, validCampaignControl } from "@wollipog/protocol";
 import { executeGithubIssueClosure, inspectGithubIssueClosure, reconcileGithubIssueClosure, issueClosureRun, IssueClosureInspectionError } from "./github-issue-closure.js";
 import type { GithubIssueClosureLocation, GithubIssueClosureMessage, GithubIssueClosureResultMessage } from "@wollipog/protocol";
@@ -25222,7 +25222,7 @@ export class SessionManager {
               (fresh.orchestrator.issueScope && revision !== fresh.orchestrator.issueScope.revision)) return false;
           if (message.snapshot.issueAdmission && (!boundedAuthorityCurrent(fresh) ||
               fresh.controlPlaneLaunchId !== meta.controlPlaneLaunchId ||
-              JSON.stringify(fresh.orchestrator.control) !== JSON.stringify(meta.orchestrator?.control))) {
+              campaignControlFence(fresh.orchestrator.control) !== campaignControlFence(meta.orchestrator?.control))) {
             this.log(JSON.stringify({ event: "campaign_issue_closure_authority_changed", entryPoint: "closure_mutation_fence",
               requestId: message.requestId, sessionId: message.sessionId, occurrenceId: message.occurrenceId,
               boundaryRevision: message.snapshot.issueAdmission.boundaryRevision, scopeRevision: revision, outcome: "refused" }));

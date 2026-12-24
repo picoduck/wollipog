@@ -6732,7 +6732,7 @@ export class ControlPlaneDb {
     const row = this.stmt("SELECT * FROM sessions WHERE id=?").get(campaignId) as unknown as SessionRow | undefined;
     const policy = row ? orchestratorCampaignPolicyFromJson(row.orchestrator_policy) : undefined;
     if (!row || policy?.control?.mode !== "full_control") return undefined;
-    return createHash("sha256").update(JSON.stringify([policy.control ?? { mode: "custom" }, policy.issueScope,
+    return createHash("sha256").update(JSON.stringify([this.campaignBudgets.controlAsAuthorized(campaignId, policy.control), policy.issueScope,
       row.parent_control_policy_revision, row.runner_id, row.workspace_id, row.driver, row.model, row.effort])).digest("hex");
   }
 
@@ -19829,8 +19829,10 @@ export class ControlPlaneDb {
   /** The campaign owner's new authorization of higher campaign-wide ceilings, with the Orchestrator's
    * allocation they confirmed within them: all of it, or nothing. Unlike a new boundary it keeps the
    * policy revision, because only the ceilings change: no decision, evidence review, recovery or
-   * reservation depends on them, so none is revoked. The increase itself is recorded with its
-   * author. `admission` runs under the new ceilings and throws for what an allocation would refuse. */
+   * reservation depends on them (`controlAsAuthorized`), so none is revoked. A nested Orchestrator's
+   * stored policy keeps the snapshot it launched with, as in any control change (#3363). The increase
+   * itself is recorded with its author. `admission` runs under the new ceilings and throws for what an
+   * allocation would refuse. */
   increaseCampaignBudget(rootId: string, request: IncreaseCampaignBudgetRequest, userId: string, now: number, admission: () => void): boolean {
     return this.atomic(() => {
       const policy = this.sessionOrchestratorPolicy(rootId);
@@ -19842,14 +19844,9 @@ export class ControlPlaneDb {
         throw new CampaignIncreaseRefusal("Only the owner who authorized this campaign's Full Control can increase its limits.", 403);
       }
       if (!this.campaignBudgets.raiseCeilings(rootId, request, userId, now)) return false;
-      for (const id of [rootId, ...this.campaignDescendantIds(rootId)]) {
-        const memberPolicy = this.sessionOrchestratorPolicy(id);
-        const budget = memberPolicy?.control?.mode === "full_control" ? memberPolicy.control.boundary.budgetAuthority : undefined;
-        if (!budget) continue;
-        if (request.costUsd !== undefined) budget.costUsd = request.costUsd;
-        if (request.toolCalls !== undefined) budget.toolCalls = request.toolCalls;
-        this.stmt("UPDATE sessions SET orchestrator_policy=?, updated_at=? WHERE id=?").run(JSON.stringify(memberPolicy), now, id);
-      }
+      if (request.costUsd !== undefined) boundary.budgetAuthority.costUsd = request.costUsd;
+      if (request.toolCalls !== undefined) boundary.budgetAuthority.toolCalls = request.toolCalls;
+      this.stmt("UPDATE sessions SET orchestrator_policy=?, updated_at=? WHERE id=?").run(JSON.stringify(policy), now, rootId);
       admission();
       if (request.rootAllocation) {
         const allocated = this.campaignBudgets.reallocateRoot(rootId, request.rootAllocation,
