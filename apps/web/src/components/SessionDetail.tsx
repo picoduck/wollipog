@@ -69,6 +69,7 @@ import {
 import { useShowAgentLogs } from "../agent-logs.js";
 import { agentLogOnly } from "../work-steps.js";
 import { shortenPath, titleCaseLabel } from "../format.js";
+import { restartOfThisRun } from "../campaign-allocation.js";
 import { COMPOSER_USAGE_MIN_COLUMN_REM, composerUsagePlacement, useNarrowerThanRem } from "../composer-usage-placement.js";
 import { accountLabelText, isPersonalIdentifier, redactPersonalIdentifiers } from "../personal-identifiers.js";
 import { AccountLabel } from "./AccountIdentifier.js";
@@ -4952,7 +4953,7 @@ function SessionDetailLoaded({
     setBusy(true);
     setRestartPending(true);
     try {
-      loadSession(await api.restart(session.id));
+      loadSession(await api.restart(session.id, restartOfThisRun(session)));
     } catch (cause) {
       if (viewGenerationRef.current === generation) showActionError("restart", cause);
     } finally {
@@ -4961,7 +4962,7 @@ function SessionDetailLoaded({
         setBusy(false);
       }
     }
-  }, [api, busy, composerRestartOffered, loadSession, restartPending, restartRefusal, runnerOnline, session.id]);
+  }, [api, busy, composerRestartOffered, loadSession, restartPending, restartRefusal, runnerOnline, session.id, session.campaignAllocation?.generation]);
   // The launch refusal notice's Restart Session (#3240): the same restart as the header's, for the
   // failed or stopped session the refusal left.
   const restartFromRefusal = useCallback(async (waitForProviderHome = false, onFailure?: (error: ComposerActionError) => void) => {
@@ -4973,7 +4974,7 @@ function SessionDetailLoaded({
     setRestartPending(true);
     setRefusalWaitPending(waitForProviderHome);
     try {
-      loadSession(await api.restart(session.id, waitForProviderHome ? { waitForProviderHome } : undefined));
+      loadSession(await api.restart(session.id, restartOfThisRun(session, waitForProviderHome ? { waitForProviderHome } : undefined)));
     } catch (cause) {
       if (viewGenerationRef.current === generation) {
         if (onFailure) onFailure(composerActionError("restartThread", cause, actionMachineNameRef.current));
@@ -4986,7 +4987,7 @@ function SessionDetailLoaded({
         setBusy(false);
       }
     }
-  }, [api, busy, loadSession, restartPending, restartRefusal, runnerOnline, session.archived, session.id]);
+  }, [api, busy, loadSession, restartPending, restartRefusal, runnerOnline, session.archived, session.id, session.campaignAllocation?.generation]);
   // Stop Waiting (#3240): the launch hasn't started a provider, so stopping the session only ends
   // the wait.
   const stopWaiting = useCallback(async () => {
@@ -5032,7 +5033,7 @@ function SessionDetailLoaded({
     try {
       // A refused restart throws here, so the prompt is never sent into a session that did not
       // restart.
-      if (retryPlan.kind === "restart_then_prompt") loadSession(await api.restart(session.id));
+      if (retryPlan.kind === "restart_then_prompt") loadSession(await api.restart(session.id, restartOfThisRun(session)));
       // The accepted prompt's session (queued or running) is loaded before the guard opens, so the
       // button cannot offer the same prompt again while the socket's update is still on its way.
       // A model or effort chosen since the failure travels with the prompt, as Send's does, so the
@@ -5048,7 +5049,7 @@ function SessionDetailLoaded({
       turnRetryInFlightRef.current = false;
       if (viewGenerationRef.current === generation) setRetryingTurnPromptId(undefined);
     }
-  }, [api, headerRestartPending, loadSession, restartPending, retryPlan.kind, session.id]);
+  }, [api, headerRestartPending, loadSession, restartPending, retryPlan.kind, session.id, session.campaignAllocation?.generation]);
   const retryPlanReason = retryPlan.kind === "unavailable" ? retryPlan.reason : undefined;
   const turnRetry = useMemo<TurnRetryControl>(() => ({
     onRetry: (prompt) => void retryTurn(prompt),
@@ -5103,7 +5104,7 @@ function SessionDetailLoaded({
       // handoffs are restored to idle by the runner so Retry never discards their continuation.
       if (result.session.status === "failed") {
         failedAction = "restartAfterSetup";
-        loadSession(await api.restart(session.id));
+        loadSession(await api.restart(session.id, restartOfThisRun(result.session)));
       }
     } catch (cause) {
       if (viewGenerationRef.current === generation) showActionError(failedAction, cause);

@@ -36,7 +36,7 @@ import { worktreeDirtyPaths } from "@wollipog/protocol";
 import { formatCampaignAssignment } from "./campaign-assignment.js";
 import { campaignFollowUpAdmissionKey } from "./campaign-budget.js";
 import { CAMPAIGN_SLOT_RELEASE_REASON_MAX } from "@wollipog/protocol";
-import type { CampaignFollowUpAdmissionSnapshot, CampaignFollowUpSubject, ReleaseCampaignSlotRequest, SetCampaignFollowUpLimitRequest, SetScopeGrantSelectionCountRequest } from "@wollipog/protocol";
+import type { CampaignFollowUpAdmissionSnapshot, CampaignFollowUpSubject, ReleaseCampaignSlotRequest, SetCampaignFollowUpLimitRequest, SetCampaignRootAllocationRequest, SetScopeGrantSelectionCountRequest } from "@wollipog/protocol";
 import { campaignBehaviorSources, campaignBehaviorValues, changedCampaignBehavior, exactChildHarnessRow,
   parseCampaignBehaviorRequest } from "./campaign-behavior.js";
 import { agentHarnessIdentityKey } from "@wollipog/protocol";
@@ -980,6 +980,7 @@ function capabilityFail<T>(
   return { ok: false, status: 409, error, capabilityRequirement };
 }
 
+const CAMPAIGN_ALLOCATION_CONFIG_REFUSAL = "This limit is part of the session's campaign allocation, so it can't be changed as a session setting. The campaign's owner sets the Orchestrator's under Campaign Allocation, and the Orchestrator sets its workers'.";
 /** A campaign refusal: a sentence, or an older runner's shared sentence with its versions (#3803). */
 type CampaignRefusal = string | ({ error: string } & RunnerCapabilityRequirementDetails);
 
@@ -8161,7 +8162,10 @@ export class SessionsService {
     const configInputError = sessionGuardrailConfigError(config);
     if (configInputError) return fail(configInputError, 400);
     const budgetConfigError = this.campaignBudgetConfigError(session, config);
-    if (budgetConfigError) return campaignRefusalFail(budgetConfigError);
+    if (budgetConfigError) {
+      return campaignRefusalFail(budgetConfigError === CAMPAIGN_ALLOCATION_CONFIG_REFUSAL && actor.kind === "agent"
+        ? `${budgetConfigError} Use allocate_campaign_budget within the approved campaign allowance.` : budgetConfigError);
+    }
     const antigravityRefusal = this.antigravityContinuationRefusal(session, config);
     if (antigravityRefusal) return campaignRefusalFail(antigravityRefusal);
     const campaignBehaviorError = this.campaignChildBehaviorError(session, config);
@@ -9535,6 +9539,9 @@ export class SessionsService {
     /** #3240: wait for a busy provider account instead of failing the launch. */
     waitForProviderHome?: boolean;
     campaignResume?: boolean;
+    /** The dispatch generation (`campaignAllocation.generation`) this restart was chosen for. A
+     * restart that already replaced it is refused, so two tabs can't both restart the session. */
+    expectedCampaignGeneration?: string;
   } = {}): ServiceResult<SessionView & { initialPromptWarning?: string }> {
     if (this.db.campaignPaused(sessionId) && !options.campaignResume) return fail("The campaign is paused; only its owner or scheduled resume can restart it.", 409);
     const reviewRefusal = this.reviewSessionRefusal(sessionId, "runs once and cannot be restarted");
@@ -9544,6 +9551,10 @@ export class SessionsService {
     if (!session) return fail("session not found", 404);
     if (this.mediaSessionPurposes.owns(sessionId)) return fail(MEDIA_SESSION_PURPOSE_ERROR, 409);
     if (this.db.delegatedImageReviews.isReviewer(sessionId)) return fail(DELEGATED_IMAGE_REVIEWER_ERROR, 409);
+    if (options.expectedCampaignGeneration !== undefined &&
+        this.db.campaignBudgets.dispatch(sessionId)?.generation !== options.expectedCampaignGeneration) {
+      return fail("This session was already restarted since you opened it. Review its current state before restarting it again.", 409);
+    }
     const antigravityFullControlChild = this.db.antigravityFullControlRoot(sessionId) !== null;
     const budgetError = this.db.campaignBudgets.admissionError(sessionId) ?? this.campaignBudgetConfigError(session);
     if (budgetError) return campaignRefusalFail(budgetError);
@@ -9802,7 +9813,9 @@ export class SessionsService {
       catch (error) {
         const message = (error as Error).message;
         return fail(message === "allocation exceeds unreserved campaign allowance"
-          ? `${message}; adjust this stopped worker's allocation with allocate_campaign_budget before restarting: reduce an oversized allocation or increase an exhausted allocation, within the remaining allowance and above its spent usage`
+          ? budgetRoot === sessionId
+            ? "The Orchestrator's campaign allocation is larger than what no other session has reserved. The campaign's owner can lower it under Campaign Allocation, in Guardrails or Campaign Status, and then restart it."
+            : `${message}; adjust this stopped worker's allocation with allocate_campaign_budget before restarting: reduce an oversized allocation or increase an exhausted allocation, within the remaining allowance and above its spent usage`
           : message, 409);
       }
       spec.campaignBudgetDispatch = this.db.campaignBudgets.replaceDispatch(sessionId);
@@ -11500,6 +11513,75 @@ export class SessionsService {
     return ok(result.release);
   }
 
+  /** The campaign owner's change to the Orchestrator's own allocation. Unlike the Orchestrator's own
+   * `allocateCampaignBudget` it works while the root is stopped, which is when an exhausted root needs
+   * it. Person-only, like `releaseCampaignSlot`. It moves only capacity no session has reserved, never
+   * a campaign ceiling, and launches nothing: the owner restarts the session as usual. */
+  setCampaignRootAllocation(rootId: string, request: SetCampaignRootAllocationRequest, principal: HumanPrincipal):
+    ServiceResult<SessionView & { allocationDelivery?: "pending" }> {
+    const root = this.db.getSession(rootId);
+    if (!root || principal.kind !== "human" || !this.db.isSessionOwner(principal, rootId)) return fail("campaign not found", 404);
+    const object = (value: unknown): value is Record<string, unknown> => Boolean(value) && typeof value === "object" && !Array.isArray(value);
+    const cost = (value: unknown) => typeof value === "number" && Number.isFinite(value) && value > 0;
+    const calls = (value: unknown) => Number.isSafeInteger(value) && (value as number) > 0;
+    if (!object(request) || Object.keys(request).some((key) => !["costUsd", "toolCalls", "basis"].includes(key)) ||
+        request.costUsd === undefined && request.toolCalls === undefined ||
+        request.costUsd !== undefined && !cost(request.costUsd) || request.toolCalls !== undefined && !calls(request.toolCalls)) {
+      return fail("Enter a cost above $0, a whole number of tool calls above 0, or both.", 400);
+    }
+    const basis = request.basis;
+    if (!object(basis) || Object.keys(basis).some((key) => !["generation", "policyRevision", "revision"].includes(key)) ||
+        typeof basis.generation !== "string" || !basis.generation || !Number.isSafeInteger(basis.policyRevision) ||
+        !Number.isSafeInteger(basis.revision)) {
+      return fail("Say which current allocation this change is based on.", 400);
+    }
+    if (this.db.campaignBudgets.governingRoot(rootId) !== rootId || !root.orchestratorCampaign) {
+      return fail("This session is not the Orchestrator of a campaign with an allowance.", 409);
+    }
+    if (this.db.campaignBudgets.members(rootId).some((id) => this.db.sessionScope(id) && !this.db.canAccessSession(principal, id))) {
+      return fail("This campaign includes sessions you can't access, so you can't change its allocation.", 409);
+    }
+    // Restoring a stale boundary changes the campaign's policy revision, so it comes before the check.
+    const boundary = this.restoreHumanCampaignAuthority(principal, rootId);
+    if (boundary) return boundary;
+    const session = this.db.getSession(rootId)!;
+    if (session.orchestratorCampaign?.policyRevision !== basis.policyRevision) {
+      return fail("The campaign's settings changed since these amounts were shown. Review the current amounts and try again.", 409);
+    }
+    const refusal = this.campaignBudgetConfigError(session);
+    if (refusal) return campaignRefusalFail(refusal);
+    if (!isTerminal(session.status) && !this.hub.isRunnerOnline(session.runnerId)) {
+      return fail("The Orchestrator is running on a machine that is offline. Change its allocation when the machine reconnects.", 409);
+    }
+    const threadCap = this.db.assistantThreads.member(rootId)?.allowanceUsd ?? null;
+    if (threadCap !== null && request.costUsd !== undefined && request.costUsd > threadCap) {
+      return fail(`The cost allocation can't exceed the $${threadCap.toFixed(2)} its Assistant thread allows this session.`, 409);
+    }
+    const now = Date.now(), prior = this.db.campaignBudgets.allocation(rootId)!;
+    let result: ReturnType<ControlPlaneDb["campaignBudgets"]["reallocateRoot"]>;
+    try {
+      result = this.db.campaignBudgets.reallocateRoot(rootId,
+        { ...(request.costUsd === undefined ? {} : { costUsd: request.costUsd }), ...(request.toolCalls === undefined ? {} : { toolCalls: request.toolCalls }) },
+        { generation: basis.generation, revision: basis.revision }, principal.userId, now, (allocation) => {
+          if (allocation.costUsd !== undefined) this.db.updateSessionCostBudget(rootId, allocation.costUsd, now);
+          if (allocation.toolCalls !== undefined) this.db.updateSessionMaxToolCalls(rootId, allocation.toolCalls, now);
+        });
+    } catch (error) { return fail((error as Error).message, 409); }
+    if (!result.ok) return fail(result.error, result.status);
+    // The saved change stands whether or not it can be delivered now: a running session gets it when
+    // its machine reconnects (`recoverCampaignBudgetAllocations`), a stopped one with its next launch.
+    const delivered = this.syncCampaignAllocation(rootId);
+    if (result.changed) {
+      const next = this.db.campaignBudgets.allocation(rootId)!;
+      this.log.info(JSON.stringify({ event: "campaign_root_allocation_changed", rootId, changedByUserId: principal.userId,
+        generation: basis.generation, from: { costUsd: prior.costUsd, toolCalls: prior.toolCalls },
+        to: { costUsd: next.costUsd, toolCalls: next.toolCalls }, delivered }));
+      this.hub.sessionChangedById(rootId);
+      this.publishCampaignAttentionTransition(root);
+    }
+    return ok({ ...this.db.getSession(rootId)!, ...(delivered || isTerminal(session.status) ? {} : { allocationDelivery: "pending" as const }) });
+  }
+
   setCampaignFollowUpLimit(sessionId: string, request: SetCampaignFollowUpLimitRequest, principal: HumanPrincipal): ServiceResult<SessionView> {
     const session = this.db.getSession(sessionId);
     if (!session || principal.kind !== "human" || !this.db.isSessionOwner(principal, sessionId)) return fail("campaign not found", 404);
@@ -12749,9 +12831,16 @@ export class SessionsService {
       return "required native reviewer capability/profile is unavailable; protected dispatch refused";
     }
     const allocation = this.db.campaignBudgets.allocation(session.id)!;
-    if (config?.costBudgetUsd !== undefined && (config.costBudgetUsd <= 0 || allocation.costUsd !== undefined && config.costBudgetUsd !== allocation.costUsd) ||
-        config?.maxToolCalls !== undefined && (config.maxToolCalls <= 0 || allocation.toolCalls !== undefined && config.maxToolCalls !== allocation.toolCalls) ||
-        config?.costCheckpointsUsd !== undefined) return "campaign allocations cannot be changed through session configuration; use allocate_campaign_budget within the human envelope";
+    if (config?.costBudgetUsd !== undefined && allocation.costUsd !== undefined && config.costBudgetUsd !== allocation.costUsd ||
+        config?.maxToolCalls !== undefined && allocation.toolCalls !== undefined && config.maxToolCalls !== allocation.toolCalls) {
+      return CAMPAIGN_ALLOCATION_CONFIG_REFUSAL;
+    }
+    if (config?.costBudgetUsd !== undefined && config.costBudgetUsd <= 0 || config?.maxToolCalls !== undefined && config.maxToolCalls <= 0) {
+      return "A session under a campaign allocation keeps its cost and tool-call limits: they can be changed, but not cleared.";
+    }
+    if (config?.costCheckpointsUsd !== undefined) {
+      return "Cost checkpoints can't be changed while the session is under a campaign allocation.";
+    }
     const model = config?.model ?? session.model ?? undefined;
     const costProtected = view.authority.costUsd !== undefined;
     if (session.parentSessionId && !session.adopted) {

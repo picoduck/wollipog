@@ -1438,6 +1438,7 @@ function reducer(state: State, action: Action): State {
               ? { ...session,projection: undefined,pendingApproval: previous.pendingApproval,
                 parentControlPolicy: previous.parentControlPolicy,
                 orchestratorCampaign: previous.orchestratorCampaign,campaignMembership: previous.campaignMembership,
+                campaignAllocation: previous.campaignAllocation,
                 providerAccountSwitchFailure: previous.providerAccountSwitchFailure,
                 providerHomeRefusal: previous.providerHomeRefusal,
                 agentCapabilities: previous.agentCapabilities,

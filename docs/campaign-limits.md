@@ -134,6 +134,60 @@ ledger disposition. Duplicate acceptance is idempotent. Rejection, deletion or l
 does not refund accepted work, and preexisting follow-ups count when the human establishes limits.
 Publishing and admitting follow-up work still require their own authority contracts and gates.
 
+### Recovering an Orchestrator That Used Up Its Allocation
+
+The Orchestrator has an allocation like its workers. Reaching it, a running turn's estimate included,
+stops the Orchestrator while the campaign can still have unallocated allowance. A stopped
+Orchestrator can't call `allocate_campaign_budget`, so the campaign's owner changes its allocation
+instead, with **Change Allocation** under **Campaign Allocation**, in the session's Guardrails or in
+Campaign Status, and then uses **Restart Session**.
+
+These amounts are separate:
+
+| Amount | Meaning |
+| --- | --- |
+| Assigned | The session's cumulative allocation. A restart does not reset what counts against it. |
+| Used | The session's own recorded usage, with the estimate for usage that has not settled. |
+| Reserved | The unused part of the allocation, held until the session's usage settles. |
+| Unallocated | Campaign allowance that no session has used or reserved. |
+| Campaign Limit | The ceilings a person authorized for the whole campaign. |
+| Session Limit | A limit set on the session itself before the allowance was authorized. An allocation can't exceed it. |
+
+In a campaign with an allowance, Guardrails shows the limits the allowance sets as the allocation, not
+as editable thresholds. A cost or tool-call limit the campaign does not allocate can still be changed,
+but not cleared. Live Child Limit stays an ordinary setting.
+
+The change is `POST /api/sessions/<root>/orchestrator-campaign/root-allocation` with `costUsd`,
+`toolCalls` or both, and the `basis` it was chosen from: the dispatch `generation` and allocation
+`revision` from `campaignAllocation`, and the campaign's `policyRevision`. Only the campaign's owner
+can send it. No agent can, an Orchestrator under Full Control included: the endpoint has no agent
+allowlist entry, tool, CLI command or workflow decision. In one transaction the control plane reads
+usage and reservations again and:
+
+- refuses the change if the allocation, the boundary or the run in `basis` is no longer current, so of
+  two changes chosen from the same amounts only one applies, and a delayed copy of an earlier change
+  can't undo a later one, even one that returned to the same amounts. Repeating the latest change does
+  nothing;
+- requires more than the usage already recorded, and at most that plus the session's own unspent
+  reservation and the unallocated allowance. Workers' reservations are never used;
+- keeps the original session limit, and refuses a decrease until the session's reservation settles;
+- records who changed it, when, and both amounts (`budget.rootReallocations`).
+
+It never raises the campaign's ceilings, lowers recorded usage, resumes an exhausted or unavailable
+allowance, or starts the session. If the machine is unreachable, a stopped session's change is saved
+and its next launch carries it. A running session's change is refused while its machine is known to be
+offline; if delivery fails anyway, the allocation stays reserved and is delivered on reconnect.
+
+Restarting applies every ordinary restart check and admits the allocation again. A settled, stopped
+Orchestrator reserves nothing, so another session can take the capacity before the restart; the restart
+is then refused and the owner lowers the allocation. `POST /api/sessions/<id>/restart` accepts
+`expectedCampaignGeneration`, which refuses a restart chosen for a run that was already replaced. Every
+restart action in the web app sends it for a session in a campaign with an allowance.
+
+Limitations: an Orchestrator that reached its own Session Limit can't be recovered this way, since no
+control widens that limit. The campaign's ceilings can be changed only through Orchestrator Controls,
+which refuses a stopped Orchestrator. Workers' allocations are still changed only by the Orchestrator.
+
 ## Follow-Up Approval Limit
 
 `acceptedFollowUps` is an approval threshold, not a hard cap (#2940). Up to it, the Orchestrator

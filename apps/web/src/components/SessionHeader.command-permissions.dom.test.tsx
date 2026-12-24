@@ -63,7 +63,9 @@ async function renderHeader(
   const client = {
     ...api,
     stop: async (id: string) => { calls.push(`stop:${id}`); return session; },
-    restart: async (id: string) => { calls.push(`restart:${id}`); return session; },
+    restart: async (id: string, options?: { expectedCampaignGeneration?: string }) => {
+      calls.push(["restart", id, options?.expectedCampaignGeneration].filter(Boolean).join(":")); return session;
+    },
     retryStop: async (id: string) => { calls.push(`retry:${id}`); return session; },
     setArchived: async (id: string, archived: boolean) => { calls.push(`archived:${id}:${archived}`); return session; },
     unarchiveAndRestart: async (id: string) => { calls.push(`unarchive-and-restart:${id}`); return { ok: true }; },
@@ -382,6 +384,17 @@ test("historical restart confirmation states only the session's advertised conti
       assert.ok(header.confirmations[0]!.includes(sentence));
     } finally { await header.unmount(); }
   }
+});
+
+test("Restart Session names the run it was chosen for when a campaign allowance governs the session", async () => {
+  const session = { id: "root", runnerId: "runner-1", title: "Orchestrator", status: "stopped", driver: "claude-code",
+    campaignAllocation: { rootSessionId: "root", generation: "gen-1", revision: 0, cost: "allocated", toolCalls: "allocated", reserved: false, exhausted: [] } } as unknown as SessionView;
+  const calls: string[] = [];
+  const header = await renderHeader(session, calls);
+  try {
+    await act(async () => { menuItem(page(), "Restart Session").click(); await tick(); });
+    assert.deepEqual(calls.filter((call) => call.startsWith("restart")), ["restart:root:gen-1"]);
+  } finally { await header.unmount(); }
 });
 
 test("historical idle-result recovery offers a confirmed restart and preserves command permissions", async () => {

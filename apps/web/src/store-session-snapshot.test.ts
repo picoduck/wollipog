@@ -51,6 +51,18 @@ test("paged snapshots retain the routed history until its row arrives and reconc
   assert.equal(store.getState().sessions.get("active")?.title,"Fresh Title","refresh list facts while retaining detail");
 });
 
+test("a reconnect's summary page keeps how a campaign allowance governs the open session", () => {
+  const store=new Store({ name: "session",id: "active" });
+  const campaignAllocation={ rootSessionId: "active",generation: "gen-1",revision: 0,cost: "allocated",toolCalls: "allocated",
+    reserved: true,exhausted: ["cost"] } as const;
+  store.dispatch({ type: "msg",msg: { type: "snapshot",capabilities: { sessionSubscriptionsV2: true },
+    runners: [],boxes: [],sessions: [{ ...session("active"),campaignAllocation: { ...campaignAllocation,exhausted: ["cost"] } }] } });
+  store.dispatch({ type: "msg",msg: { type: "snapshot",sessionsComplete: false,
+    capabilities: { sessionSubscriptionsV2: true },runners: [],boxes: [],sessions: [] } });
+  store.dispatch({ type: "msg",msg: { type: "session_snapshot_page",sessions: [{ ...session("active"),projection: "summary" }],complete: true } });
+  assert.deepEqual(store.getSession("active")!.campaignAllocation,campaignAllocation);
+});
+
 test("a page invalidates a replaced timeline and final absence removes a stale routed session", () => {
   const store=new Store({ name: "session",id: "active" });
   const header={ type: "snapshot" as const,capabilities: { sessionSubscriptionsV2: true },runners: [],boxes: [],sessions: [session("active")] };

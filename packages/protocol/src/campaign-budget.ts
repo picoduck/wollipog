@@ -54,6 +54,16 @@ export interface CampaignBudgetView {
   /** Original human session ceilings, distinct from the root's campaign allocation. */
   sessionLimits?: { costBudgetUsd: number | null; maxToolCalls: number | null };
   rootAllocation?: CampaignBudgetAllocation;
+  /** The Orchestrator's own cumulative usage, live estimate included, which `rootAllocation` bounds.
+   * It is never the campaign's `actual`. Its presence says this control plane lets the campaign's
+   * owner change the Orchestrator's allocation; older ones omit it. */
+  rootUsage?: { costUsd: number; toolCalls: number; includesEstimate?: boolean };
+  /** The most `rootAllocation` could be now: its own usage and unspent reservation plus `remaining`,
+   * within any tighter session limit. null where the campaign sets no ceiling to allocate from. */
+  rootAllocationMaximum?: { costUsd: number | null; toolCalls: number | null };
+  /** The owner's changes to the Orchestrator's allocation, newest first, at most
+   * CAMPAIGN_ROOT_REALLOCATIONS_LIMIT. Absent when there are none. */
+  rootReallocations?: CampaignRootReallocation[];
   costAccounting?: "priced" | "unavailable";
   requiredNativeReview?: {supported:boolean;reason:string};
   /** v331 (#4331): ended workers whose slot no automatic proof can ever free. Only the campaign's
@@ -98,6 +108,60 @@ export interface CampaignSlotRelease {
   /** What the reservation settled at: the runner's final checkpoint where one arrived, otherwise
    * the usage the control plane recorded, never below a recorded charge. */
   settlement: { costUsd: number; toolCalls: number; source: "checkpoint" | "recorded_usage" };
+}
+
+/** One change the campaign's owner made to the Orchestrator's own allocation. */
+export interface CampaignRootReallocation {
+  changedByUserId: string;
+  changedByName: string | null;
+  changedAt: number;
+  from: { costUsd: number | null; toolCalls: number | null };
+  to: { costUsd: number | null; toolCalls: number | null };
+}
+
+export const CAMPAIGN_ROOT_REALLOCATIONS_LIMIT = 5;
+
+/** What the owner was looking at when they chose a new allocation. The change applies only while it
+ * still holds; usage and reservations are always read again, never taken from the request. */
+export interface CampaignAllocationBasis {
+  /** `SessionCampaignAllocation.generation`: a restart since makes the choice stale. */
+  generation: string;
+  /** The campaign's `policyRevision`: so does a change to the authorized boundary. */
+  policyRevision: number;
+  /** `SessionCampaignAllocation.revision`: so does any change of the allocation, even one that was
+   * later undone. */
+  revision: number;
+}
+
+/** `POST /api/sessions/:root/orchestrator-campaign/root-allocation`, for the campaign's owner only.
+ * Limits are absolute and cumulative; an omitted one keeps its current value. */
+export interface SetCampaignRootAllocationRequest {
+  costUsd?: number;
+  toolCalls?: number;
+  basis: CampaignAllocationBasis;
+}
+
+/** How a campaign allowance governs one of a session's limits: `allocated` is a share of the
+ * campaign's ceiling, `fixed` a session limit recorded when the allowance was authorized, and
+ * `independent` an ordinary session limit the allowance does not touch. */
+export type CampaignLimitSource = "allocated" | "fixed" | "independent";
+
+/** Present on a session a campaign allowance governs (`SessionView.campaignAllocation`): its cost
+ * and tool-call limits are not ordinary session settings. It carries no usage, which would make
+ * every streamed event a change of the whole session: read the session's own usage fields, or
+ * `CampaignBudgetView.rootUsage`, which keeps the campaign's audience rule. */
+export interface SessionCampaignAllocation {
+  rootSessionId: string;
+  /** Identifies the session's current run; every restart replaces it. */
+  generation: string;
+  /** Counts the changes made to this allocation, by anyone. */
+  revision: number;
+  cost: CampaignLimitSource;
+  toolCalls: CampaignLimitSource;
+  /** The unspent part is still reserved, so the allocation can't be lowered yet. */
+  reserved: boolean;
+  /** Which allocations are used up; nothing more can be dispatched until they are raised. */
+  exhausted: Array<"cost" | "tool_calls">;
 }
 
 export const CAMPAIGN_SLOT_RELEASES_LIMIT = 20;

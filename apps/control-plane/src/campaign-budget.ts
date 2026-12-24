@@ -1,8 +1,8 @@
 import type { DatabaseSync } from "node:sqlite";
 import { createHash, randomUUID } from "node:crypto";
-import { CAMPAIGN_SLOT_RELEASES_LIMIT, RUNNER_CAPABILITY_MIN_PROTOCOL, SESSION_EVENT_WIRE_EPOCH_FORMAT_OFFSET, SESSION_EVENT_WIRE_PROJECTION_VARIANTS, validCampaignBudgetAuthority,
+import { CAMPAIGN_ROOT_REALLOCATIONS_LIMIT, CAMPAIGN_SLOT_RELEASES_LIMIT, RUNNER_CAPABILITY_MIN_PROTOCOL, SESSION_EVENT_WIRE_EPOCH_FORMAT_OFFSET, SESSION_EVENT_WIRE_PROJECTION_VARIANTS, validCampaignBudgetAuthority,
   type CampaignBudgetAllocation, type CampaignBudgetAuthority, type CampaignBudgetView,
-  type CampaignFollowUpSubject, type CampaignIssueRef } from "@wollipog/protocol";
+  type CampaignFollowUpSubject, type CampaignIssueRef, type CampaignRootReallocation, type SessionCampaignAllocation } from "@wollipog/protocol";
 
 type Member = { session_id: string; root_id: string; cost: number; tools: number; cost_limit: number | null; tool_limit: number | null;
   user_cost_limit: number | null; user_tool_limit: number | null; active: number };
@@ -57,6 +57,21 @@ function slotReleaseView(row: SlotReleaseRow): import("@wollipog/protocol").Camp
     settlement: { costUsd: row.cost, toolCalls: row.tools, source: row.source } };
 }
 
+type RootReallocationRow = { generation: string; revision: number; changed_by: string; changed_at: number; from_cost: number | null; from_tools: number | null;
+  to_cost: number | null; to_tools: number | null; display_name: string | null };
+
+/** A dollar amount for a person: cents, or every micro-USD digit where cents would misstate it. */
+function usd(amount: number): string {
+  const cents = amount.toFixed(2);
+  return `$${Math.abs(Number(cents) - amount) < 1e-6 ? cents : String(roundUsdMicros(amount))}`;
+}
+
+const calls = (count: number) => `${count} tool call${count === 1 ? "" : "s"}`;
+
+export type CampaignRootAllocationResult =
+  | { ok: true; changed: boolean }
+  | { ok: false; status: 409; error: string };
+
 export type CampaignSlotReleaseResult =
   | { ok: true; release: import("@wollipog/protocol").CampaignSlotRelease; replayed: boolean }
   | { ok: false; status: 404 | 409; error: string };
@@ -76,6 +91,23 @@ function checkpointEpochMatches(localEpoch: number, hydratedEpoch: number | null
 /** A sum of float USD amounts at the ledger's micro-USD precision. */
 function roundUsdMicros(usd: number): number {
   return Math.round(usd * 1_000_000) / 1_000_000;
+}
+
+/** A member's own cumulative usage, a running turn's open estimate included (#3196). */
+function ownUsage(row: Member & { live_cost: number }): NonNullable<CampaignBudgetView["rootUsage"]> {
+  return { costUsd: row.live_cost > 0 ? roundUsdMicros(row.cost + row.live_cost) : row.cost, toolCalls: row.tools,
+    ...(row.live_cost > 0 ? { includesEstimate: true } : {}) };
+}
+
+/** The most a member's allocation could be, on the terms `admit` enforces: what it used, what it
+ * still reserves and what no one reserves, within its own session limit. */
+function allocationMaximum(row: Member & { live_cost: number }, remaining: CampaignBudgetView["remaining"]):
+  NonNullable<CampaignBudgetView["rootAllocationMaximum"]> {
+  const used = ownUsage(row);
+  const most = (free: number | null, spent: number, limit: number | null, ceiling: number | null) => free === null ? null
+    : Math.min(ceiling ?? Infinity, spent + free + (row.active ? Math.max(0, (limit ?? 0) - spent) : 0));
+  return { costUsd: most(remaining.costUsd, used.costUsd, row.cost_limit, row.user_cost_limit),
+    toolCalls: most(remaining.toolCalls, used.toolCalls, row.tool_limit, row.user_tool_limit) };
 }
 
 /** The resource key of the Human decision admitting one follow-up past the approval limit (#2940). */
@@ -209,6 +241,21 @@ export class CampaignBudgetLedger {
       tools INTEGER NOT NULL, source TEXT NOT NULL, PRIMARY KEY(session_id, generation)
     );
     CREATE INDEX IF NOT EXISTS campaign_slot_releases_root ON campaign_slot_releases(root_id, released_at)`);
+    // Counts every change of a member's allocation, whoever makes it, so a choice made from one is
+    // never mistaken for current because a later change returned to the same amounts.
+    if (!(sql.prepare("PRAGMA table_info(campaign_budget_members)").all() as Array<{name:string}>).some((c) => c.name === "allocation_revision")) {
+      sql.exec("ALTER TABLE campaign_budget_members ADD COLUMN allocation_revision INTEGER NOT NULL DEFAULT 0");
+    }
+    sql.exec(`CREATE TRIGGER IF NOT EXISTS campaign_budget_allocation_revision AFTER UPDATE OF cost_limit, tool_limit ON campaign_budget_members
+      WHEN NEW.cost_limit IS NOT OLD.cost_limit OR NEW.tool_limit IS NOT OLD.tool_limit
+      BEGIN UPDATE campaign_budget_members SET allocation_revision=OLD.allocation_revision+1 WHERE session_id=NEW.session_id; END`);
+    // The owner's changes to the Orchestrator's own allocation: who, when, from which revision, and
+    // from what to what.
+    sql.exec(`CREATE TABLE IF NOT EXISTS campaign_root_reallocations (
+      id INTEGER PRIMARY KEY, root_id TEXT NOT NULL, generation TEXT NOT NULL, revision INTEGER NOT NULL, changed_by TEXT NOT NULL,
+      changed_at INTEGER NOT NULL, from_cost REAL, from_tools INTEGER, to_cost REAL, to_tools INTEGER
+    );
+    CREATE INDEX IF NOT EXISTS campaign_root_reallocations_root ON campaign_root_reallocations(root_id, id)`);
     // Cost availability outlives the usage rows that showed it: deleting an unpriced member drops
     // its usage state, but its cost stays unknown. The marker is set once and never cleared (#2940).
     // It is written from code, on every read and before any session deletion, rather than by
@@ -311,14 +358,17 @@ export class CampaignBudgetLedger {
       this.stop(rootId, "exhausted", "Campaign allowance reached; unfinished work remains incomplete.");
       header.state = "exhausted"; header.reason = "Campaign allowance reached; unfinished work remains incomplete.";
     }
-    return { authority, state: header.state, ...(header.reason ? { reason: header.reason } : {}), actual, outstanding,
-      remaining: { costUsd: authority.costUsd === undefined ? null : Math.max(0, authority.costUsd - actual.costUsd - outstanding.costUsd),
-        toolCalls: authority.toolCalls === undefined ? null : Math.max(0, authority.toolCalls - actual.toolCalls - outstanding.toolCalls) },
+    const remaining = { costUsd: authority.costUsd === undefined ? null : Math.max(0, authority.costUsd - actual.costUsd - outstanding.costUsd),
+      toolCalls: authority.toolCalls === undefined ? null : Math.max(0, authority.toolCalls - actual.toolCalls - outstanding.toolCalls) };
+    const own = rows.find((row) => row.session_id === rootId);
+    return { authority, state: header.state, ...(header.reason ? { reason: header.reason } : {}), actual, outstanding, remaining,
       occupied: rows.filter((r) => r.occupying && r.session_id !== rootId).length,
       acceptedFollowUps: header.accepted_follow_ups,
       reachedCheckpointsUsd: authority.checkpointsUsd?.filter((v) => actual.costUsd >= v) ?? [],
       enforcement: "admission_and_best_effort_cancellation", externalWorkers: "unsupported",
       sessionLimits: this.userLimits(rootId), rootAllocation: this.allocation(rootId) ?? undefined,
+      ...(own ? { rootUsage: ownUsage(own), rootAllocationMaximum: allocationMaximum(own, remaining) } : {}),
+      ...((changes) => changes.length ? { rootReallocations: changes } : {})(this.rootReallocations(rootId)),
       costAccounting: unpriced || header.state==="accounting_unavailable" ? "unavailable" : "priced",
       ...((held) => held.length ? { heldSlots: held } : {})(this.heldSlots(rootId)),
       ...((released) => released.length ? { slotReleases: released } : {})(this.slotReleases(rootId)) };
@@ -467,6 +517,113 @@ export class CampaignBudgetLedger {
   userLimits(sessionId: string): { costBudgetUsd: number | null; maxToolCalls: number | null } | undefined {
     const row = this.sql.prepare("SELECT * FROM campaign_budget_members WHERE session_id=?").get(sessionId) as Member | undefined;
     return row ? { costBudgetUsd: row.user_cost_limit, maxToolCalls: row.user_tool_limit } : undefined;
+  }
+
+  private memberWithLiveCost(sessionId: string): (Member & { live_cost: number; generation: string; allocation_revision: number }) | undefined {
+    return this.sql.prepare(`SELECT m.*, ${LIVE_COST} AS live_cost FROM campaign_budget_members m
+      LEFT JOIN sessions s ON s.id=m.session_id WHERE m.session_id=?`).get(sessionId) as
+      (Member & { live_cost: number; generation: string; allocation_revision: number }) | undefined;
+  }
+
+  /** How the governing allowance bounds one session, for that session's own view. Unlike `view` it
+   * settles and stops nothing, and it carries no campaign total. */
+  sessionAllocation(sessionId: string): SessionCampaignAllocation | undefined {
+    const row = this.memberWithLiveCost(sessionId);
+    if (!row || this.governingRoot(sessionId) !== row.root_id) return undefined;
+    const header = this.sql.prepare("SELECT authority FROM campaign_budgets WHERE root_id=?").get(row.root_id) as { authority: string } | undefined;
+    if (!header) return undefined;
+    const authority = JSON.parse(header.authority) as CampaignBudgetAuthority;
+    const used = ownUsage(row);
+    const source = (ceiling: number | undefined, limit: number | null) =>
+      ceiling !== undefined ? "allocated" as const : limit !== null ? "fixed" as const : "independent" as const;
+    // As `admissionError` reads it: a missing allocation under a ceiling admits nothing either.
+    const exhausted: SessionCampaignAllocation["exhausted"] = [];
+    if (authority.costUsd !== undefined && used.costUsd >= (row.cost_limit ?? 0)) exhausted.push("cost");
+    if (authority.toolCalls !== undefined && used.toolCalls >= (row.tool_limit ?? 0)) exhausted.push("tool_calls");
+    return { rootSessionId: row.root_id, generation: row.generation, revision: row.allocation_revision, reserved: row.active === 1, exhausted,
+      cost: source(authority.costUsd, row.cost_limit), toolCalls: source(authority.toolCalls, row.tool_limit) };
+  }
+
+  /** The owner's changes to the root's allocation, newest first. */
+  private rootReallocations(rootId: string): CampaignRootReallocation[] {
+    return (this.sql.prepare(`SELECT r.*, u.display_name FROM campaign_root_reallocations r
+      LEFT JOIN identity_users u ON u.user_id=r.changed_by WHERE r.root_id=? ORDER BY r.id DESC LIMIT ?`)
+      .all(rootId, CAMPAIGN_ROOT_REALLOCATIONS_LIMIT) as unknown as RootReallocationRow[])
+      .map((row) => ({ changedByUserId: row.changed_by, changedByName: row.display_name ?? null, changedAt: row.changed_at,
+        from: { costUsd: row.from_cost, toolCalls: row.from_tools }, to: { costUsd: row.to_cost, toolCalls: row.to_tools } }));
+  }
+
+  /** The campaign owner's change to the Orchestrator's own allocation, running or not: an exhausted
+   * root cannot call `allocate_campaign_budget` for itself. The caller has authenticated the owner;
+   * no agent path may reach it. In one transaction it checks that the allocation is still the one the
+   * owner saw, moves only capacity no one reserves (`admit`), records who changed it, and lets `write`
+   * store the session's matching limits. It never raises the campaign's ceilings, lowers recorded
+   * usage, or launches anything. Repeating a change already applied changes nothing. */
+  reallocateRoot(rootId: string, requested: { costUsd?: number; toolCalls?: number },
+    basis: { generation: string; revision: number }, changedBy: string, now: number,
+    write: (allocation: CampaignBudgetAllocation) => void): CampaignRootAllocationResult {
+    return this.atomic((): CampaignRootAllocationResult => {
+      // First: it settles an ended root's reservation, which the row's `active` below must reflect.
+      const view = this.view(rootId);
+      const row = this.memberWithLiveCost(rootId);
+      if (!view || !row) return { ok: false, status: 409, error: "This campaign has no allowance to allocate from." };
+      if (view.state !== "active") {
+        return { ok: false, status: 409, error: `${view.reason ?? "The campaign allowance is unavailable."} Changing the Orchestrator's allocation can't resume it.` };
+      }
+      const cost = requested.costUsd ?? row.cost_limit, tools = requested.toolCalls ?? row.tool_limit;
+      const unchanged = cost === row.cost_limit && tools === row.tool_limit;
+      if (row.generation !== basis.generation || row.allocation_revision !== basis.revision) {
+        const last = this.sql.prepare("SELECT * FROM campaign_root_reallocations WHERE root_id=? ORDER BY id DESC LIMIT 1").get(rootId) as
+          RootReallocationRow | undefined;
+        // The same person's same change, sent again because its answer was lost, with none made since.
+        if (unchanged && last && last.changed_by === changedBy && last.generation === basis.generation && row.generation === basis.generation &&
+            last.revision === basis.revision && row.allocation_revision === basis.revision + 1) {
+          return { ok: true, changed: false };
+        }
+        return { ok: false, status: 409, error: "The Orchestrator's allocation changed or it was restarted since these amounts were shown. Review the current amounts and try again." };
+      }
+      const error = this.rootAllocationError(view, row, cost, tools);
+      if (error) return { ok: false, status: 409, error };
+      if (unchanged) return { ok: true, changed: false };
+      const allocation: CampaignBudgetAllocation = { sessionId: rootId,
+        ...(cost === null ? {} : { costUsd: cost }), ...(tools === null ? {} : { toolCalls: tools }) };
+      this.admit(rootId, allocation, {}, row.active === 1, false);
+      write(allocation);
+      this.sql.prepare(`INSERT INTO campaign_root_reallocations(root_id,generation,revision,changed_by,changed_at,from_cost,from_tools,to_cost,to_tools)
+        VALUES (?,?,?,?,?,?,?,?,?)`).run(rootId, row.generation, row.allocation_revision, changedBy, now, row.cost_limit, row.tool_limit, cost, tools);
+      return { ok: true, changed: true };
+    });
+  }
+
+  /** What keeps the root from this allocation, in words its owner can act on. `admit` enforces the
+   * same bounds again; this only names the amounts. */
+  private rootAllocationError(view: CampaignBudgetView, row: Member & { live_cost: number }, cost: number | null, tools: number | null): string | null {
+    const used = ownUsage(row), maximum = allocationMaximum(row, view.remaining);
+    const errors: string[] = [];
+    for (const limit of [
+      { name: "cost", ceiling: view.authority.costUsd, target: cost, current: row.cost_limit, used: used.costUsd,
+        session: row.user_cost_limit, maximum: maximum.costUsd, free: view.remaining.costUsd, text: usd },
+      { name: "tool-call", ceiling: view.authority.toolCalls, target: tools, current: row.tool_limit, used: used.toolCalls,
+        session: row.user_tool_limit, maximum: maximum.toolCalls, free: view.remaining.toolCalls, text: calls },
+    ]) {
+      if (limit.ceiling === undefined) {
+        if (limit.target !== limit.current) errors.push(`This campaign has no ${limit.name} ceiling, so there is no ${limit.name} allocation to change.`);
+      } else if (limit.target === null || limit.target <= limit.used) {
+        errors.push(limit.session !== null && limit.session <= limit.used
+          ? `The Orchestrator reached its own session limit of ${limit.text(limit.session)}, which a campaign allocation can't exceed.`
+          : limit.maximum! <= limit.used
+            ? `The Orchestrator used ${limit.text(limit.used)}, and the campaign has no unreserved ${limit.name} allowance left. ` +
+              "Capacity returns when a worker's unused reservation settles."
+            : `Set the ${limit.name} allocation above the ${limit.text(limit.used)} the Orchestrator already used.`);
+      } else if (limit.target > limit.maximum! + 1e-9) {
+        errors.push(limit.session !== null && limit.target > limit.session
+          ? `The ${limit.name} allocation can't exceed the Orchestrator's own session limit of ${limit.text(limit.session)}.`
+          : `The ${limit.name} allocation can be at most ${limit.text(limit.maximum!)}: the campaign has ${limit.text(limit.free!)} that no session has reserved.`);
+      } else if (row.active && limit.current !== null && limit.target < limit.current) {
+        errors.push(`The ${limit.name} allocation can't go below ${limit.text(limit.current)} until the Orchestrator's reservation settles.`);
+      }
+    }
+    return errors.length ? errors.join(" ") : null;
   }
 
   /** Whether a session reviews for a campaign member rather than working in one of its slots. Its
@@ -856,7 +1013,12 @@ export class CampaignBudgetLedger {
     // An allocation reached by a running turn's estimate stops its worker, as a settled one does (#3196).
     const cost = row.live_cost > 0 ? roundUsdMicros(row.cost + row.live_cost) : row.cost;
     if (v.authority.costUsd !== undefined && (row.cost_limit === null || cost >= row.cost_limit) ||
-        v.authority.toolCalls !== undefined && (row.tool_limit === null || row.tools >= row.tool_limit)) return "session campaign allocation reached; reallocate within the existing envelope before dispatch";
+        v.authority.toolCalls !== undefined && (row.tool_limit === null || row.tools >= row.tool_limit)) {
+      // The root can't reallocate for itself once this stops it, so only its owner's action is named.
+      return sessionId === rootId
+        ? "The Orchestrator used its own campaign allocation. The campaign's owner can raise it from unreserved allowance under Campaign Allocation, in Guardrails or Campaign Status, and then restart it."
+        : "session campaign allocation reached; reallocate within the existing envelope before dispatch";
+    }
     return null;
   }
 
@@ -885,7 +1047,8 @@ export class CampaignBudgetLedger {
       this.sql.prepare(`INSERT INTO campaign_budget_members(session_id,root_id,cost,tools,cost_limit,tool_limit,user_cost_limit,user_tool_limit,active)
         VALUES (?,?,0,0,?,?,?,?,?) ON CONFLICT(session_id) DO UPDATE SET cost_limit=excluded.cost_limit,tool_limit=excluded.tool_limit,active=excluded.active`)
         .run(allocation.sessionId,rootId,allocation.costUsd??null,allocation.toolCalls??null,userLimits.costUsd??null,userLimits.toolCalls??null,activate?1:0);
-      if (activate) this.sql.prepare("DELETE FROM campaign_budget_checkpoints WHERE session_id=?").run(allocation.sessionId);
+      // Only a launch supersedes the last generation's final evidence; a changed allocation keeps it.
+      if (launch) this.sql.prepare("DELETE FROM campaign_budget_checkpoints WHERE session_id=?").run(allocation.sessionId);
       // A member that joins with unpriced usage already recorded makes the campaign's cost unknown.
       this.noteUnpriced(rootId);
     });

@@ -71,6 +71,8 @@ import { CampaignAuthoritySummary } from "./CampaignAuthoritySummary.js";
 import { CampaignFollowUpLimit } from "./CampaignFollowUpLimit.js";
 import { CampaignPause } from "./CampaignPause.js";
 import { CampaignCleanup, CampaignStuck } from "./CampaignCleanup.js";
+import { ownsRootAllocation } from "../campaign-allocation.js";
+import { CampaignAllocation } from "./CampaignAllocation.js";
 import { CampaignHeldSlots } from "./CampaignHeldSlots.js";
 import { useStoreSelector } from "../store.js";
 import { CampaignDecisions } from "./CampaignDecisions.js";
@@ -297,6 +299,17 @@ function AvailableCampaignStatus({
               ))}
               {recovery.more}
               {data.summary.campaign?.recovery?.truncated && <p>More recovery records are available through the campaign tools.</p>}</CampaignSection>;
+  // Only the campaign's own session: its owner recovers an Orchestrator that used up its allocation here.
+  // It stays with the sections that need attention until that session runs again, so saving a change
+  // doesn't move Restart Session away. Keyed, so moving afterwards keeps the section's state.
+  const allocationFirst = availability.role === "campaign" && (Boolean(session.campaignAllocation?.exhausted.length) ||
+    ["completed", "failed", "stopped"].includes(session.status));
+  const allocationSection = availability.role === "campaign" && ownsRootAllocation(session) && (
+    <CampaignSection key="campaign-allocation" title="Campaign Allocation" className="campaign-detail-section"
+      attention={session.campaignAllocation?.exhausted.join("|")}>
+      <CampaignAllocation session={session} onChanged={data.retry} />
+    </CampaignSection>
+  );
   const repositoriesNeedAttention = Boolean(data.summary.campaign?.repositoryBoundary?.pendingLocations.length);
   const repositorySection = data.summary.campaign?.repositoryBoundary && (
                 <CampaignRepositories key="repositories"
@@ -406,6 +419,7 @@ function AvailableCampaignStatus({
                   onOpenSession={sessionLink}
                 />
               )}
+              {allocationFirst && allocationSection}
               {recoveryNeedsAttention && recoverySection}
               {repositoriesNeedAttention && repositorySection}
               {handoffsNeedAttention && handoffSection}
@@ -440,6 +454,7 @@ function AvailableCampaignStatus({
                   onOpenSession={sessionLink}
                 />
               )}
+              {!allocationFirst && allocationSection}
               {!automationNeedsAttention && automationSection}
               {!recoveryNeedsAttention && recoverySection}
               {data.summary.campaign?.budget?.followUpApprovals && (
@@ -733,6 +748,8 @@ export function CampaignBudgetFacts({ budget }: { budget: import("@wollipog/prot
     <div><dt>Campaign Allowance</dt><dd>{limits}<span className="campaign-status-meta">{budget.reason ?? "Human authorized; allocations cannot enlarge this allowance."}</span></dd></div>
     <div><dt>Session Limits</dt><dd>{budget.sessionLimits?.costBudgetUsd == null ? "No session cost ceiling" : `$${budget.sessionLimits.costBudgetUsd.toFixed(2)}`}, {budget.sessionLimits?.maxToolCalls == null ? "no session tool ceiling" : `${budget.sessionLimits.maxToolCalls} tool calls`}</dd></div>
     {budget.rootAllocation && <div><dt>Root Allocation</dt><dd>{budget.rootAllocation.costUsd == null ? "No cost allocation" : `$${budget.rootAllocation.costUsd.toFixed(2)}`}, {budget.rootAllocation.toolCalls == null ? "no tool allocation" : `${budget.rootAllocation.toolCalls} tool calls`}</dd></div>}
+    {budget.rootUsage && <div><dt>Root Usage</dt><dd>{budget.costAccounting === "unavailable" ? "Cost unavailable" : `$${budget.rootUsage.costUsd.toFixed(2)}`}, {budget.rootUsage.toolCalls} tool calls{budget.costAccounting !== "unavailable" && budget.rootUsage.includesEstimate &&
+      <span className="campaign-status-meta">Includes an estimate for the running turn.</span>}</dd></div>}
     <div><dt>Recorded Campaign Spend</dt><dd>{budget.costAccounting === "unavailable" ? "Cost unavailable" : `$${budget.actual.costUsd.toFixed(2)}`}, {budget.actual.toolCalls} tool calls{budget.costAccounting !== "unavailable" && budget.actual.includesEstimate &&
       <span className="campaign-status-meta">Includes an estimate for running turns.</span>}</dd></div>
     <div><dt>Outstanding Allocations</dt><dd>${budget.outstanding.costUsd.toFixed(2)}, {budget.outstanding.toolCalls} tool calls</dd></div>

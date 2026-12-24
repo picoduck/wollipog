@@ -48,6 +48,7 @@ import { deleteSessionMessage, signOutOfAgentMessage, stopSessionMessage } from 
 import { sessionAgentLabel } from "./agent-options.js";
 import { sessionArchiveActionRefusal, sessionCommandRefusal } from "../session-command-permissions.js";
 import { unarchiveSession } from "../session-unarchive.js";
+import { restartOfThisRun } from "../campaign-allocation.js";
 import { writeClipboardText } from "../clipboard.js";
 import { sessionHeaderStatusSummary } from "../session-row-status.js";
 import { SessionStatusButton } from "./SessionStatusButton.js";
@@ -615,7 +616,7 @@ export function SessionHeader({
                 })) return;
                 onRestartPendingChange?.(true);
                 try {
-                  const restarted = await api.restart(session.id);
+                  const restarted = await api.restart(session.id, restartOfThisRun(session));
                   onRestarted?.(restarted);
                 } finally {
                   onRestartPendingChange?.(false);

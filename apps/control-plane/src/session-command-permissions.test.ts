@@ -44,6 +44,7 @@ const AGENT_DELETE = "Session credentials cannot delete sessions.";
 const AGENT_ROUTE = "Session credentials cannot use this command.";
 const ALL_ALLOWED: SessionCommandPermissions = {
   pauseCampaign: { allowed: true },
+  changeCampaignAllocation: { allowed: true },
   stop: { allowed: true },
   restart: { allowed: true },
   stopBackgroundJob: { allowed: true },
@@ -74,6 +75,7 @@ const LATER_COMMANDS = ["cancelTurn", "manageQueue", "rename", "configure", "res
 const NON_OWNER: SessionCommandPermissions = {
   ...ALL_ALLOWED,
   pauseCampaign: { allowed: false, reason: "Only the campaign owner can pause or resume it." },
+  changeCampaignAllocation: { allowed: false, reason: "Only the campaign owner can change its Orchestrator's allocation." },
   stopBackgroundJob: { allowed: false, reason: STOP_JOB_OWNER },
 };
 
@@ -100,7 +102,7 @@ test("a person's command permissions follow the role gate and Stop Job's owner r
   const readOnly = { allowed: false, reason: VIEWER };
   for (const facts of [owns, sees]) {
     assert.deepEqual(sessionCommandPermissions(human("viewer"), child, facts), {
-      pauseCampaign: readOnly,
+      pauseCampaign: readOnly, changeCampaignAllocation: readOnly,
       stop: readOnly, restart: readOnly, stopBackgroundJob: readOnly,
       archive: readOnly, unarchive: readOnly, prompt: readOnly, delete: readOnly,
       cancelTurn: readOnly, manageQueue: readOnly, rename: readOnly, configure: readOnly, respond: readOnly,
@@ -121,6 +123,7 @@ test("an agent credential's command permissions follow descendant confinement an
   assert.deepEqual(sessionCommandPermissions(orchestrator, child, descendant), {
     ...ALL_ALLOWED,
     pauseCampaign: { allowed: false, reason: AGENT_ROUTE },
+    changeCampaignAllocation: { allowed: false, reason: AGENT_ROUTE },
     unarchive: { allowed: true },
     delete: { allowed: false, reason: AGENT_DELETE },
     cancelTurn: { allowed: false, reason: AGENT_ROUTE },

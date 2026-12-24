@@ -73,7 +73,20 @@ export interface GuardrailDraft {
 export type GuardrailField = keyof GuardrailDraft;
 export const GUARDRAIL_FIELDS: readonly GuardrailField[] = ["costBudgetUsd", "costCheckpointsUsd", "maxToolCalls", "maxChildSessions"];
 
-export type GuardrailSession = Pick<SessionView, "costBudgetUsd" | "costCheckpointsUsd" | "maxToolCalls" | "maxChildSessions">;
+export type GuardrailSession = Pick<SessionView, "costBudgetUsd" | "costCheckpointsUsd" | "maxToolCalls" | "maxChildSessions"> &
+  Partial<Pick<SessionView, "campaignAllocation">>;
+
+export const KEPT_LIMIT_ERROR = "A session in a campaign keeps this limit. Enter a number above 0.";
+
+/** The fields this session's own settings decide. A campaign allowance sets the limits it governs,
+ * and the server refuses its checkpoints, so none of those is offered as a setting. */
+export function guardrailFields(session: GuardrailSession): readonly GuardrailField[] {
+  const allocation = session.campaignAllocation;
+  if (!allocation) return GUARDRAIL_FIELDS;
+  return GUARDRAIL_FIELDS.filter((field) => field === "maxChildSessions" ||
+    field === "costBudgetUsd" && allocation.cost === "independent" ||
+    field === "maxToolCalls" && allocation.toolCalls === "independent");
+}
 
 /** A cost or tool-call limit as the server means it: a positive number, or none (it reads any value
  * at or below 0 as "no limit"). */
@@ -152,10 +165,13 @@ export function guardrailPatch(
 ): { ok: true; patch: Partial<SessionConfig> } | { ok: false; errors: Partial<Record<GuardrailField, string>> } {
   const opened = guardrailDraft(session);
   const parsed = parseDraft(draft);
-  const edited = (field: GuardrailField) => draft[field] !== opened[field];
+  const offered = guardrailFields(session);
+  const edited = (field: GuardrailField) => offered.includes(field) && draft[field] !== opened[field];
   const errors: Partial<Record<GuardrailField, string>> = {};
-  for (const field of GUARDRAIL_FIELDS) {
-    const error = guardrailFieldError(field, draft[field], opened);
+  for (const field of offered) {
+    // Emptying a cost or tool-call limit clears it, which the server refuses under an allowance.
+    const error = guardrailFieldError(field, draft[field], opened) ??
+      (session.campaignAllocation && field !== "maxChildSessions" && edited(field) && draft[field].trim() === "" ? KEPT_LIMIT_ERROR : null);
     if (error) errors[field] = error;
   }
   if (Object.keys(errors).length) return { ok: false, errors };
@@ -194,13 +210,20 @@ export function spentSoFar(session: Pick<SessionView, "costUsd" | "liveUsage">):
 /** The + menu's second line for Guardrails…: what pauses the session and how many children may
  * run, or "No limits set." */
 export function guardrailSummary(session: GuardrailSession): string {
+  const allocation = session.campaignAllocation;
+  const offered = guardrailFields(session);
   const amounts = [...new Set([
-    ...(session.costCheckpointsUsd ?? []),
-    ...(armedLimit(session.costBudgetUsd) !== null ? [session.costBudgetUsd!] : []),
+    ...(offered.includes("costCheckpointsUsd") ? session.costCheckpointsUsd ?? [] : []),
+    ...(offered.includes("costBudgetUsd") && armedLimit(session.costBudgetUsd) !== null ? [session.costBudgetUsd!] : []),
   ])].sort((a, b) => a - b).map(formatUsd);
+  const allocated = allocation && [
+    allocation.cost !== "independent" && armedLimit(session.costBudgetUsd) !== null ? formatUsd(session.costBudgetUsd!) : null,
+    allocation.toolCalls !== "independent" && armedLimit(session.maxToolCalls) !== null
+      ? `${session.maxToolCalls} tool ${session.maxToolCalls === 1 ? "call" : "calls"}` : null,
+  ].filter((part): part is string => part !== null);
   const pauses = [
     amounts.length ? `${listWords(amounts)} spent` : null,
-    armedLimit(session.maxToolCalls) !== null
+    offered.includes("maxToolCalls") && armedLimit(session.maxToolCalls) !== null
       ? `${session.maxToolCalls} tool ${session.maxToolCalls === 1 ? "call" : "calls"}`
       : null,
   ].filter((part): part is string => part !== null);
@@ -209,7 +232,9 @@ export function guardrailSummary(session: GuardrailSession): string {
     : session.maxChildSessions === 0
       ? "New children paused."
       : `Up to ${session.maxChildSessions} live ${session.maxChildSessions === 1 ? "child" : "children"}.`;
-  const sentences = [pauses.length ? `Pauses at ${pauses.join(" or ")}.` : null, children]
+  const sentences = [allocated?.length
+    ? `Campaign allocation${allocation!.exhausted.length ? " used up:" : ":"} ${allocated.join(", ")}.` : null,
+    pauses.length ? `Pauses at ${pauses.join(" or ")}.` : null, children]
     .filter((sentence): sentence is string => sentence !== null);
   return sentences.length ? sentences.join(" ") : "No limits set.";
 }

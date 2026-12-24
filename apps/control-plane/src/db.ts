@@ -32807,6 +32807,10 @@ export class ControlPlaneDb {
         const membership = this.campaignMembership(row.id, row.parent_session_id ?? null);
         return membership ? { campaignMembership: membership } : {};
       })(),
+      ...(() => {
+        const allocation = includeCampaignProjection ? this.campaignBudgets.sessionAllocation(row.id) : undefined;
+        return allocation ? { campaignAllocation: allocation } : {};
+      })(),
       useWorktree: row.use_worktree === 1,
       worktreePath: row.worktree_path,
       worktrees: (() => {
