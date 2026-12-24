@@ -70,11 +70,18 @@ never contains a path, argument, environment value or output.
   Once it has stopped, the main thread ends what it launched: by marker on Linux and macOS, then
   everything left in the worker's cgroup. An interactive WSL probe has neither, so the main thread
   names the file that records its process group before the launch, and ends that group itself unless
-  the worker has reported it gone. On native Windows nothing is ended by process ID, which could by
-  then belong to another program. An interactive probe's tree ends with the runner, through its
-  Windows Job, and so does a command's root process. The next probe gets a new worker. This is cleanup, not proof
-  for one probe, so the affected lease stays held. Without a delegated cgroup, a helper that dropped
-  its markers and lost its parent is out of reach.
+  the worker has reported it gone. If the worker tried and failed, the main thread keeps the group.
+  The next probe gets a new worker. This is cleanup, not proof for one probe, so the affected lease
+  stays held. Without a delegated cgroup, a helper that dropped its markers and lost its parent is out
+  of reach.
+- **Worker failure on Windows.** The worker reports each process it launches, with the time just before
+  and after, and reports when it has exited. The main thread ends the ones that are left
+  (`windows-launched-process.ts`). A process ID alone could by then belong to another program, so it
+  first opens a handle, which keeps the ID from being reused, then compares the creation time, and
+  ends the process through that handle. This ends what a deadline ends: a command's root process, which
+  in WSL is the `wsl.exe` relay, or an interactive probe's launcher and with it the Windows Job that
+  holds the tree. A launch the worker was stuck in has not been reported. It ends with the runner, by
+  the same Job or by the one Node puts its own children in.
 - **Windows and WSL.** `run()` ends only the root process at a deadline, as before. For a command in
   WSL that is the `wsl.exe` relay.
 

@@ -12,10 +12,16 @@ const LAUNCH_IN_PROGRESS_WAIT_MS = 1_000;
 const active = new Set<AgentProcess>();
 const cancelled = new WeakSet<AgentProcess>();
 let stopProbeWorker: (() => Promise<boolean>) | undefined;
+let observeLaunch: ((child: AgentProcess, from: number, to: number) => void) | undefined;
 
 /** The probe worker's client registers how to cancel what runs there. */
 export function onDiscoveryShutdown(stop: () => Promise<boolean>): void {
   stopProbeWorker = stop;
+}
+
+/** The probe worker reports each process as soon as it exists, with the time before and after. */
+export function onDiscoveryProbeLaunch(observe: typeof observeLaunch): void {
+  observeLaunch = observe;
 }
 
 export function createProbeLaunchGate(): Int32Array {
@@ -59,7 +65,9 @@ export function launchDiscoveryProbe(launch: () => AgentProcess): AgentProcess {
   if (stopped) throw new DiscoveryStoppedError();
   if (launchGate && Atomics.compareExchange(launchGate, 0, 0, LAUNCHING) !== 0) throw new DiscoveryStoppedError();
   try {
+    const from = Date.now();
     const child = launch();
+    observeLaunch?.(child, from, Date.now());
     active.add(child);
     child.once("close", () => active.delete(child));
     return child;

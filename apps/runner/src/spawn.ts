@@ -1478,10 +1478,20 @@ export function reapWslGroup(reap: WslReapInfo, relayPid?: number): Promise<bool
       // util-linux `kill` parses the leading-dash PGID as an option and no-ops.
       execFile("wsl.exe", ["-d", distro, "--exec", "kill", "-TERM", "--", `-${pgid}`], () => {
         setTimeout(() => {
-          execFile("wsl.exe", ["-d", distro, "--exec", "kill", "-KILL", "--", `-${pgid}`], () => {
+          const reaped = (): void => {
             resolveReap(true); // KILL delivered — a TERM-trapping agent is reaped; shutdown may proceed
             execFile("wsl.exe", ["-d", distro, "--exec", "rm", "-f", pidfile], () => {
               /* best-effort cleanup */
+            });
+          };
+          execFile("wsl.exe", ["-d", distro, "--exec", "kill", "-KILL", "--", `-${pgid}`], (error) => {
+            if (!error) return reaped();
+            // Usually the group had already ended on TERM. But wsl.exe itself can fail the same way, so
+            // only the distro's own answer counts. Otherwise the pidfile stays for another attempt.
+            execFile("wsl.exe", ["-d", distro, "--exec", "sh", "-c",
+              'env kill -0 $$ && { env kill -0 -- "-$1" 2>/dev/null || echo gone; }', "sh", String(pgid)], (_error, answer) => {
+              if (String(answer).trim() === "gone") reaped();
+              else resolveReap(false);
             });
           });
         }, 2000).unref?.();

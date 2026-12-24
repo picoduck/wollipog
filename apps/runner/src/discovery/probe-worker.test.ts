@@ -413,9 +413,9 @@ test("a lookup does not outlive a worker that died", posixOnly, async (t) => {
   await eventually(() => !alive(Number(readFileSync(pidFile, "utf8"))), "the lookup was left running");
 });
 
-// On native Windows the main thread ends nothing by process ID. The Windows Job around an interactive
-// probe, and the one Node puts its own children in, close with the runner instead.
-test("nothing a lost worker launched outlives the runner", { timeout: 90_000 }, async (t) => {
+/** Starts another runner process whose worker runs an interactive provider with a helper, and a plain
+ * command. Each of the three appends to its own file for as long as it runs. */
+async function runnerWithProbes(t: TestContext) {
   const directory = scratch(t);
   const file = (name: string) => JSON.stringify(join(directory, name));
   const beat = (name: string) => `setInterval(() => require("node:fs").appendFileSync(${file(name)}, "."), 100);`;
@@ -437,23 +437,39 @@ test("nothing a lost worker launched outlives the runner", { timeout: 90_000 }, 
       process.stdin.once("data", async () => {
         await worker.terminate();
         await Promise.all(lost);
-        await waitForPendingKills(10000);
-        console.log("LOST");
+        console.log("ended " + await waitForPendingKills(25000));
       });
     });`], { stdio: ["pipe", "pipe", "inherit"] });
-  t.after(() => { runner.kill("SIGKILL"); });
   const exited = once(runner, "exit");
+  t.after(async () => { runner.kill("SIGKILL"); await exited; });
   for (const end = performance.now() + 45_000; !sizes().every((size) => size > 0); await delay(50)) {
     assert.ok(performance.now() < end, `not everything started: ${sizes().join()}`);
   }
+  const stopped = async (message: string) => {
+    let before = sizes();
+    for (const end = performance.now() + 15_000; ; before = sizes()) {
+      await delay(1_000);
+      if (sizes().join() === before.join()) return;
+      assert.ok(performance.now() < end, message);
+    }
+  };
+  return { runner, exited, stopped };
+}
+
+test("everything a lost worker launched is ended while the runner lives on", { timeout: 90_000 }, async (t) => {
+  const { runner, exited, stopped } = await runnerWithProbes(t);
   runner.stdin.write("lose the worker\n");
-  await Promise.race([once(runner.stdout, "data"), exited.then(() => assert.fail("the runner stopped early"))]);
+  const [answer] = await Promise.race([once(runner.stdout, "data"), exited.then(() => assert.fail("the runner stopped early"))]);
+  assert.match(String(answer), /^ended true/u, "the main thread knows that everything ended");
+  await stopped("something a lost worker launched is still running");
+  assert.equal(runner.exitCode ?? runner.signalCode, null);
+});
+
+// A launch that the worker was stuck in has not been reported. The Windows Job around an interactive
+// probe, and the one Node puts its own children in, still end it with the runner.
+test("nothing a probe worker launched outlives the runner on Windows", { skip: process.platform !== "win32" && "Windows Jobs only", timeout: 90_000 }, async (t) => {
+  const { runner, exited, stopped } = await runnerWithProbes(t);
   runner.kill("SIGKILL");
   await exited;
-  let before = sizes();
-  for (const end = performance.now() + 15_000; ; before = sizes()) {
-    await delay(1_000);
-    if (sizes().join() === before.join()) break;
-    assert.ok(performance.now() < end, "something outlived the runner");
-  }
+  await stopped("something outlived the runner");
 });

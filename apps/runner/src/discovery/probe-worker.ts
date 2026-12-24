@@ -10,8 +10,8 @@ import { probePiRpcInThread } from "./pi-rpc.js";
 import { execTracked, execUntracked, ProbeDeadlineError, type ProbeOutcome, type ProbeReport } from "./probe-exec.js";
 import type { DiscoveryProbeJobs, DiscoveryProbeName, ProbeRuntime, ProbeWorkerData, ProbeWorkerReply, ProbeWorkerRequest } from "./probe-worker-client.js";
 import {
-  adoptProbeLaunchGate, discoveryProbeCancelled, discoveryStopped, launchDiscoveryProbe, shutdownDiscoveryProbes,
-  spawnDiscoveryProbe,
+  adoptProbeLaunchGate, discoveryProbeCancelled, discoveryStopped, launchDiscoveryProbe, onDiscoveryProbeLaunch,
+  shutdownDiscoveryProbes, spawnDiscoveryProbe,
 } from "./probes.js";
 
 /** The main thread applies its own, shorter shutdown deadline. */
@@ -54,8 +54,9 @@ class InteractiveProbe {
     onProcess: (proof: Promise<boolean>): void => { this.proof = proof; },
   };
 
-  /** Resolves once a WSL group has had its SIGKILL, which can be seconds after the answer. */
-  async reaped(): Promise<void> { await this.child?.wslReapCompletion; }
+  /** Resolves once ending the WSL group is over, which can be seconds after the answer. True means
+   * that the group is gone, or that nothing was launched. */
+  async reaped(): Promise<boolean> { return !this.child || await this.child.wslReapCompletion === true; }
 
   failed(error: unknown): void {
     this.failure = error instanceof ProbeDeadlineError || error instanceof PiRpcRequestTimeoutError ? "timed_out" : "protocol_failed";
@@ -116,7 +117,8 @@ async function execute(
     return { error: { message: error instanceof Error ? error.message : String(error),
       code: (error as { code?: unknown } | undefined)?.code }, proven: await probe.proof, report: probe.report() };
   } finally {
-    if (runtime.wslPidfile) void probe.reaped().then(reaped, reaped);
+    // Without this message the main thread keeps the group, and ends it if this worker is lost.
+    if (runtime.wslPidfile) void probe.reaped().then((gone) => { if (gone) reaped(); }, () => {});
   }
 }
 
@@ -126,6 +128,13 @@ function runDiscoveryProbeWorker(): void {
   const port = parentPort;
   adoptProbeLaunchGate((workerData as ProbeWorkerData).launchGate);
   const send = (reply: ProbeWorkerReply) => port.postMessage(reply);
+  // Elsewhere the main thread finds a lost worker's processes by marker and cgroup.
+  if (process.platform === "win32") onDiscoveryProbeLaunch((child, from, to) => {
+    const { pid } = child;
+    if (pid === undefined) return;
+    send({ kind: "launched", launch: { pid, from, to } });
+    child.once("exit", () => send({ kind: "exited", pid }));
+  });
   port.on("message", (message: ProbeWorkerRequest) => {
     if (message.kind === "shutdown") {
       shutdownDiscoveryProbes();

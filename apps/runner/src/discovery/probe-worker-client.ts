@@ -9,6 +9,7 @@ import { createWorkerProviderContainment, type ProviderContainmentHandle, type W
 import { terminatePosixProcessesByMarker } from "../posix-process-tree.js";
 import { currentProviderHomeRunnerMarker } from "../provider-home-lease-evidence.js";
 import { reapWslGroup, trackPendingKill, type WslReapInfo } from "../spawn.js";
+import { endWindowsLaunches, type WindowsLaunch } from "../windows-launched-process.js";
 import type { AcpInitializeProbeInput, AcpInitializeProbeResult } from "./acp-probe.js";
 import type { PiRpcDiscoveryResult } from "./pi-rpc.js";
 import type { ExecOptions, ExecResult, ProbeOutcome, ProbeReport } from "./probe-exec.js";
@@ -47,8 +48,11 @@ export type ProbeWorkerRequest =
 export type ProbeWorkerReply =
   | { kind: "settled"; id: number; report: ProbeReport; proven: boolean; value?: unknown;
       error?: { message: string; code?: unknown }; sentAt: bigint }
-  /** The worker has finished ending this probe's WSL process group. It can follow the result. */
+  /** This probe's WSL process group is gone. It can follow the result. */
   | { kind: "reaped"; id: number }
+  /** Windows only: a process exists, and later has ended. */
+  | { kind: "launched"; launch: WindowsLaunch }
+  | { kind: "exited"; pid: number }
   | { kind: "stopped"; complete: boolean };
 
 /** The probe ended without a value: it was cancelled, or its worker died. `outcome` is typed. */
@@ -101,6 +105,8 @@ export class DiscoveryProbeHost {
   private launchGate = createProbeLaunchGate();
   /** WSL process groups that only this thread can still end if the current worker dies. */
   private wslGroups = new Map<number, WslReapInfo>();
+  /** What the current worker is running on Windows, by process ID. */
+  private windowsLaunches = new Map<number, WindowsLaunch>();
   private stopped = false;
   private readonly pending = new Map<number, Pending>();
   private nextId = 0;
@@ -184,9 +190,13 @@ export class DiscoveryProbeHost {
     this.launchGate = createProbeLaunchGate();
     const worker = this.worker = this.factory({ launchGate: this.launchGate });
     const wslGroups = this.wslGroups = new Map<number, WslReapInfo>();
+    const windowsLaunches = this.windowsLaunches = new Map<number, WindowsLaunch>();
     worker.unref();
     worker.on("message", (reply: ProbeWorkerReply) => {
+      // These also count after the worker was given up, until it has really stopped.
       if (reply.kind === "reaped") wslGroups.delete(reply.id);
+      else if (reply.kind === "launched") windowsLaunches.set(reply.launch.pid, reply.launch);
+      else if (reply.kind === "exited") windowsLaunches.delete(reply.pid);
       else if (this.worker === worker) this.receive(reply);
     });
     worker.on("error", () => { if (this.worker === worker) this.fail("discovery probe worker crashed"); });
@@ -194,7 +204,7 @@ export class DiscoveryProbeHost {
     return worker;
   }
 
-  private receive(reply: Exclude<ProbeWorkerReply, { kind: "reaped" }>): void {
+  private receive(reply: Extract<ProbeWorkerReply, { kind: "settled" | "stopped" }>): void {
     if (reply.kind === "stopped") {
       this.containment?.releaseIfEmpty();
       this.stopping?.resolve(reply.complete);
@@ -218,12 +228,12 @@ export class DiscoveryProbeHost {
   /** The worker is gone, but processes it launched may not be. Ending them is cleanup, not a tree
    * proof for any one probe, so every affected provider-HOME reference stays retained. */
   private fail(reason: string): void {
-    const { worker, containment, wslGroups } = this;
+    const { worker, containment, wslGroups, windowsLaunches } = this;
     this.worker = undefined;
     this.containment = undefined;
     const lost = [...this.pending.keys()].map((id) => this.take(id)!);
     this.log(JSON.stringify({ event: "discovery_probe_worker_failed", reason, pending: lost.length }));
-    const ended = endLostProbes(worker, containment, lost.map((entry) => entry.descendantMarker), wslGroups).catch(() => false);
+    const ended = endLostProbes(worker, containment, lost.map((entry) => entry.descendantMarker), wslGroups, windowsLaunches).catch(() => false);
     trackPendingKill(ended);
     for (const entry of lost) entry.settle(undefined);
     if (this.stopping) void ended.then((complete) => this.stopping!.resolve(complete && lost.length === 0));
@@ -245,16 +255,17 @@ function wslDistro(input: DiscoveryProbeJobs[DiscoveryProbeName]["input"]): stri
 
 async function endLostProbes(
   worker: Worker | undefined, containment: WorkerProviderContainment | null | undefined, markers: string[],
-  wslGroups: ReadonlyMap<number, WslReapInfo>,
+  wslGroups: ReadonlyMap<number, WslReapInfo>, windowsLaunches: ReadonlyMap<number, WindowsLaunch>,
 ): Promise<boolean> {
   // A worker that is still running could launch more behind the sweep.
   await worker?.terminate();
   // The markers also find a launcher that has not joined the cgroup yet. The cgroup also finds a
   // descendant that dropped its markers. Without cgroups, such a descendant is out of reach.
-  // WSL has neither, but its process groups were named before they were launched. Windows ends what
-  // is left with the runner: a PID alone could by now belong to another program.
+  // WSL has neither, but its process groups were named before they were launched. On Windows, the
+  // worker reported each process with its creation time, because a PID alone could by now belong to
+  // another program. Ending an interactive probe's launcher also ends the Windows Job it holds.
   const swept = await Promise.all([...markers.map((marker) => terminatePosixProcessesByMarker(marker)),
-    ...[...wslGroups.values()].map((group) => reapWslGroup(group))]);
+    ...[...wslGroups.values()].map((group) => reapWslGroup(group)), endWindowsLaunches([...windowsLaunches.values()])]);
   const contained = await (containment?.terminate() ?? true);
   return contained && swept.every(Boolean);
 }
