@@ -187,10 +187,11 @@ export interface WorktreeCleanupRecord {
   /** Durable proof that rollback owns the session's current checkpoint generation, not merely an
    * auxiliary worktree created for an otherwise-live session. */
   checkpointGenerationDisposable?: boolean;
-  /** (#5452) The launch made this worktree again where the session's selected one was missing. Once it is
-   * gone, the session's row loses the entry that launch wrote for it. The selection was there first, so
-   * it stays, unless a discard was waiting for that launch. */
-  remadeSelection?: "kept" | "discarded";
+  /** (#5452) On a launch's own rollback: once the worktree is gone, the session's row loses the entry that
+   * launch wrote for it, and its selection of it too, unless this is "kept". That is for a worktree the
+   * launch made again where the session's selected one was missing: the selection was there first, so it
+   * stays, unless a discard was waiting for that launch. */
+  undoneSelection?: "kept" | "cleared";
   /** Durable proof that creation rollback targets only an auxiliary requested worktree while the
    * session and its checkpoint generation remain live. */
   auxiliaryWorktreeRollback?: boolean;

@@ -6,7 +6,7 @@ import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { execFileSync } from "@wollipog/test-support/bounded-child-process";
 import type { ExecutionTargetRef, RunnerToControlPlane, SessionLaunchSpec, SessionSnapshot } from "@wollipog/protocol";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { SessionManager, type DurableCommandLifecycle } from "./session-manager.js";
@@ -601,7 +601,11 @@ test("a worktree launch never falls back in place when the session has a worktre
 interface Internals {
   worktreePreparationLimit: number;
   worktreePreparationQueue: unknown[];
+  worktreePreparations: Set<number>;
+  releaseWorktreePreparation: (generation: number) => void;
+  runnerOwnerHash?: string;
   prepareWorktreeSetup: (...args: unknown[]) => Promise<string>;
+  journalLaunchRollback: (...args: unknown[]) => Promise<void>;
   worktreeSetupApprovals: Map<string, (decision: string) => void>;
   worktreePortAllocator: { allocate: (...args: unknown[]) => unknown };
   createSessionWorktree: (...args: unknown[]) => Promise<unknown>;
@@ -928,6 +932,112 @@ test("a worktree left unprepared in one Location is still unprepared after a lau
       assert.equal(await h.manager.start(h.spec("worktree", true)), false);
       assert.equal(h.providers.length, 0, "no agent runs where the setup configuration is invalid");
       assert.match(h.statuses.at(-1)!.detail!, /Invalid worktree setup configuration/u);
+    });
+  });
+
+/** Run `body` with a `wsl.exe` that runs each command here, under one guest home for every distribution.
+ * `enter` puts a distribution's own files at that home, so two of them have the same paths. */
+async function withDistributions(h: Harness, body: (guest: string, enter: (distro: string) => void) => Promise<void>): Promise<void> {
+  const bin = join(h.root, "bin");
+  const guest = join(h.root, "guest");
+  mkdirSync(bin);
+  writeFileSync(join(bin, "wsl.exe"), `#!/bin/sh
+while [ "$1" != --exec ]; do
+  if [ "$1" = --cd ]; then cd "$2" || exit 1; fi
+  shift
+done
+shift
+HOME='${guest}' exec "$@"
+`);
+  chmodSync(join(bin, "wsl.exe"), 0o755);
+  let current: string | null = null;
+  process.env.PATH = `${bin}${delimiter}${PATH}`;
+  try {
+    await body(guest, (distro) => {
+      if (current) renameSync(guest, `${guest}-${current}`);
+      if (existsSync(`${guest}-${distro}`)) renameSync(`${guest}-${distro}`, guest);
+      else mkdirSync(guest);
+      current = distro;
+    });
+  } finally {
+    process.env.PATH = PATH;
+  }
+}
+
+test("a worktree left unprepared in one WSL distribution is still unprepared after a launch at the same path in another",
+  { skip: process.platform === "win32" }, async () => {
+    await withFolder(async (h) => {
+      await withDistributions(h, async (guest, enter) => {
+        internals(h).runnerOwnerHash = "a".repeat(64);
+        const folder = join(guest, "app");
+        const spec = (distro: string): SessionLaunchSpec => ({
+          ...h.spec("worktree", true), workspaceId: distro, workspacePath: folder, context: { kind: "wsl", distro },
+        });
+        const repository = (config?: string): void => {
+          mkdirSync(folder);
+          git(folder, "init", "--quiet", "--initial-branch=main");
+          git(folder, "commit", "--quiet", "--allow-empty", "-m", "base");
+          if (config) commitSetup({ ...h, folder }, config);
+        };
+        const checkouts = () => git(folder, "worktree", "list", "--porcelain").split("\n").filter((line) => line.startsWith("worktree "));
+
+        enter("first");
+        repository("{ not json");
+        assert.equal(await whileRemovalFails(h, () => h.manager.start(spec("first"))), false);
+        assert.match(h.statuses.at(-1)!.detail!, /Invalid worktree setup configuration/u);
+        const left = checkouts();
+        assert.equal(left.length, 2, "the first distribution's worktree is still there");
+
+        enter("second");
+        repository();
+        const { launch } = internals(h);
+        let made: string[] = [];
+        internals(h).launch = async () => { made = checkouts(); return false; };
+        assert.equal(await h.manager.start(spec("second")), false);
+        internals(h).launch = launch;
+        assert.deepEqual(made, left, "the second distribution's worktree was made at the same path");
+        assert.equal(checkouts().length, 1, "and is undone");
+
+        enter("first");
+        assert.deepEqual(checkouts(), left);
+        assert.equal(await h.manager.start(spec("first")), false);
+        assert.deepEqual(h.providers, [], "no agent runs where the setup configuration is invalid");
+        assert.match(h.statuses.at(-1)!.detail!, /Invalid worktree setup configuration/u);
+      });
+    });
+  });
+
+test("a first launch interrupted once its rollback for an invalid setup configuration is on record selects nothing",
+  { skip: process.platform === "win32" }, async () => {
+    await withFolder(async (h) => {
+      const other = join(h.root, "other");
+      mkdirSync(other);
+      git(other, "init", "--quiet", "--initial-branch=main");
+      git(other, "commit", "--quiet", "--allow-empty", "-m", "base");
+      commitSetup(h, "{ not json");
+      const journal = internals(h).journalLaunchRollback;
+      let journaled = false;
+      internals(h).journalLaunchRollback = async (...args) => {
+        await journal.apply(h.manager, args);
+        journaled = true;
+        // This runner gets no further.
+        return new Promise<void>(() => {});
+      };
+      void h.manager.start(h.spec("worktree", true));
+      await waitFor(() => journaled, "the rollback was not recorded");
+      assert.equal(h.checkouts().length, 2);
+      // The next runner takes back the preparation slot of a runner that is gone. This one still holds its own.
+      for (const generation of internals(h).worktreePreparations) internals(h).releaseWorktreePreparation(generation);
+
+      await withNextRunner(h, async (next) => {
+        assert.deepEqual(h.checkouts(), [h.folder], "the worktree is removed");
+        const meta = next.store.readMeta(SESSION)!;
+        assert.equal(meta.worktreePath, null);
+        assert.equal(meta.worktreeBranch, undefined);
+        assert.deepEqual(meta.worktrees ?? [], []);
+        assert.equal(await next.manager.start({ ...h.spec("worktree", true), workspaceId: "other", workspacePath: other }), true, h.errors().join("; "));
+        assert.deepEqual(h.providers.map((provider) => provider.cwd), [next.store.readMeta(SESSION)!.worktreePath]);
+      });
     });
   });
 
