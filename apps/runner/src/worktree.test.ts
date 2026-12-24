@@ -9588,8 +9588,13 @@ test("an idempotent retry applies the default branch the remote just advertised"
     assert.equal(retried.worktree.id, first.worktree.id, "the retry is still the same worktree");
     assert.equal(retried.worktree.defaultBranch, "develop", "a retry must not preserve a stale default");
   } finally {
-    await manager?.shutdown?.().catch(() => {});
-    rmSync(root, { recursive: true, force: true });
+    try {
+      manager?.shutdownAll();
+      // requestWorktree schedules detached pool warming; shutdownAll only initiates its cleanup.
+      await manager?.worktreePool.shutdown();
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   }
 });
 
