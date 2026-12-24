@@ -89,6 +89,23 @@ for (const kind of ["mcp", "projection", "hooks", "command"] as const) {
   }
 }
 
+test("cancelling the MCP probe ends its detached helper and proves its tree without waiting for a timeout (#1735)", posix, async (t) => {
+  // This fixture never answers, so only the cancellation can end the probe.
+  const h = fixture(t, true);
+  const proofs: Promise<boolean>[] = [];
+  const cancellation = new AbortController();
+  const outcome = assert.rejects(readCodexMcpInventory({
+    ...h.launch, onProcess: (proof) => proofs.push(proof), signal: cancellation.signal,
+  }, h.dir), /probe was cancelled/u);
+  const helper = await h.helper();
+  cancellation.abort();
+  await outcome;
+  assert.deepEqual(await Promise.all(proofs), [true]);
+  assert.equal(await waitForOriginalProcessToStop(helper), undefined, "the detached helper is gone");
+  await assert.rejects(readCodexMcpInventory({ ...h.launch, signal: cancellation.signal,
+    onProcess: () => assert.fail("a cancelled probe must not start") }, h.dir));
+});
+
 test("an injected real probe without a boundary cannot prove its detached helper gone", posix, async (t) => {
   const h = fixture(t);
   const ledger = new ProviderProcessLedger();

@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import type { SessionMeta } from "./session-store.js";
-import { agentTuiLaunch, prepareAgentTuiLaunch } from "./agent-tui.js";
+import { AgentTuiPreparations, agentTuiLaunch, prepareAgentTuiLaunch } from "./agent-tui.js";
 import { provisionAgentControl } from "./agent-control.js";
 import { CODEX_EXEC_RETIRED_REASON, PROTOCOL_VERSION } from "@wollipog/protocol";
 import { waitForPendingKills } from "./spawn.js";
@@ -100,6 +100,24 @@ test("TUI ownership refusal and deletion during the wait write no guard", async 
     }), failure === "refused" ? /lease refused/ : /being deleted/);
     assert.equal(guards, 0);
   }
+});
+
+test("deleting a session cancels only that session's TUI preparations (#1735)", async () => {
+  const preparations = new AgentTuiPreparations();
+  const signals: AbortSignal[] = [];
+  let finish!: () => void;
+  const finished = new Promise<void>((resolve) => { finish = resolve; });
+  const prepare = (sessionId: string) => preparations.run(sessionId, async (signal) => {
+    signals.push(signal);
+    await finished;
+  });
+  const running = [prepare("deleted"), prepare("deleted"), prepare("other")];
+  preparations.cancel("deleted");
+  assert.deepEqual(signals.map((signal) => signal.aborted), [true, true, false]);
+  finish();
+  await Promise.all(running);
+  preparations.cancel("other");
+  assert.equal(signals[2]!.aborted, false, "a finished preparation is no longer tracked");
 });
 
 test("a retired Codex exec session never prepares or launches a Native TUI (#3259)", async () => {

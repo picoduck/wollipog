@@ -77,6 +77,12 @@ export interface ShellProcessLaunch {
    * the TUI's ended callback otherwise. ShellManager itself never reads it.
    */
   providerHome?: AgentTuiProviderHome;
+  /**
+   * For an Orchestrator agent TUI: removes the agent-control state its preparation provisioned if
+   * the session has been deleted (#1735). The open path calls it when no TUI process was started.
+   * Never rejects. ShellManager itself never reads it.
+   */
+  releaseAgentControl?: () => Promise<void>;
 }
 
 /** The provider-HOME reference one Agent TUI launch holds (#3238). */

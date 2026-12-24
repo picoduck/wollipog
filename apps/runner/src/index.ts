@@ -159,6 +159,7 @@ import {
   markAgentControlCredentialRejected,
   provisionAgentControl,
   relayAgentControlRequest,
+  releaseDeletedSessionAgentControl,
   removeAgentControlFiles,
   sweepAgentControlFiles,
 } from "./agent-control.js";
@@ -286,7 +287,7 @@ import {
   searchWorkspaceReferences,
 } from "./session-files.js";
 import { ShellManager } from "./shell-manager.js";
-import { agentTuiProviderEnvironment, prepareAgentTuiLaunch } from "./agent-tui.js";
+import { AgentTuiPreparations, agentTuiProviderEnvironment, prepareAgentTuiLaunch } from "./agent-tui.js";
 import { provisionAgentTuiManagedWorktreeGuard } from "./agent-tui-guard.js";
 import { UnguardedAgentTuiRegistry } from "./agent-tui-guard-notice.js";
 import { capabilitiesFor } from "./catalog.js";
@@ -1791,6 +1792,7 @@ authorizeSubscriptionUsageProbe = (agent, env, sourceId) =>
   sessions.prepareSubscriptionUsageProbe(agent, env, sourceId);
 const sessionStarts = new SessionStartFence();
 const pendingShellOpenCancellations = new PendingShellOpenCancellations();
+const agentTuiPreparations = new AgentTuiPreparations();
 
 // Per-session shells (Shells panel). Live output bypasses the general outbox so console spam
 // cannot evict session events. ShellManager retains a bounded sequenced tail and replays an
@@ -3535,6 +3537,7 @@ function handleCommand(msg: ControlPlaneToRunner): void {
       void sessions.delete(msg.sessionId).catch((error) => {
         log(`session deletion failed for ${msg.sessionId}: ${errText(error)}`);
       });
+      agentTuiPreparations.cancel(msg.sessionId);
       shells.closeForSession(msg.sessionId);
       removeClaudeHookFiles(msg.sessionId, claudeHookHost.configDir);
       void guardSockets.close(msg.sessionId);
@@ -4430,7 +4433,8 @@ function handleCommand(msg: ControlPlaneToRunner): void {
         resolveCleanupBoundary: (sessionId, worktreePath) =>
           sessions.worktreeShellCleanupBoundary(sessionId, worktreePath),
         launchEpoch: (sessionId) => sessions.agentTuiLaunchEpoch(sessionId),
-        resolveAgentTuiLaunch: (meta, assertCurrent) => prepareAgentTuiLaunch(meta, {
+        resolveAgentTuiLaunch: (meta, assertCurrent) => agentTuiPreparations.run(meta.sessionId, (signal) => prepareAgentTuiLaunch(meta, {
+          signal,
           controlPlaneProtocolVersion,
           acquireProviderHome: (prepared) => sessions.acquireAgentTuiProviderHome(prepared),
           executionIsolationMode: config.executionIsolation.mode,
@@ -4442,16 +4446,27 @@ function handleCommand(msg: ControlPlaneToRunner): void {
           agentEnvironment: sessionAgentEnvironment,
           provision: async (prepared) => {
             prepared.env = agentTuiProviderEnvironment(prepared, sessionAgentEnvironment(prepared));
+            const providerRelay = await providerAgentControlRelay(prepared);
+            // A session deleted while its relay was prepared mints no credential (#1735).
+            agentTuiSessionMeta(prepared.sessionId);
             await provisionAgentControl(prepared, {
+              signal,
+              owner: signal, // One per open, so it identifies this launch.
               controlPlaneUrl: config.controlPlaneUrl, controlPlaneProtocolVersion,
               allowInsecureTransport, registerCredential: registerAgentControlCredential,
               executionIsolationMode: config.executionIsolation.mode,
-              ...await providerAgentControlRelay(prepared),
+              ...providerRelay,
               orchestratorProjectPaths: config.workspaces.map((workspace) => workspace.path),
               assistantProxy: assistantProxies,
               assistantConfigDir: claudeHookHost.configDir,
             }, log, agentControlHost);
           },
+          releaseProvisioned: (sessionId) => releaseDeletedSessionAgentControl({ sessionId, owner: signal }, {
+            configDir: agentControlHost.configDir,
+            isDeleted: (id) => store.isDeleted(id),
+            closeRelays: (id) => Promise.all([agentControlRelays.close(id), agentControlFifoRelays?.close(id)]),
+            log,
+          }),
           // A Codex TUI denies the runner's hook state directory through its own sandbox (#1336).
           hookStateDir: claudeHookHost.configDir,
           // The TUI is a spawn like any other: it gets the same fresh settings document and the
@@ -4482,7 +4497,7 @@ function handleCommand(msg: ControlPlaneToRunner): void {
             claudeHookHost,
             cwd,
           ),
-        }),
+        })),
         open: (message, target, launch, cleanupBoundary) => {
           // Once the TUI process exists it owns the launch's provider-HOME reference (#3238): the
           // reference settles on the TUI tree's proof when the TUI ends, however it ends.
