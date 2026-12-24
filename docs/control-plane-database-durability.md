@@ -98,7 +98,11 @@ recovers it.
   missing blob.
 - A runner heartbeat's `last_seen` write is the last (`relaxedCommit` in `touch`, #3874). A
   heartbeat arrives every few seconds on the event loop, and under disk contention a flush per
-  heartbeat held HTTP requests behind it long enough to time them out. The next heartbeat rewrites
+  heartbeat held HTTP requests behind it long enough to time them out. NORMAL removes the ordinary
+  per-commit flush, but can still sync a new WAL header after a checkpoint/restart. That ordering
+  protects the whole database; it must not be disabled just because this row is replayable.
+  [The controlled stall investigation](reconciliation-sqlite-stall.md) demonstrates this boundary.
+  The next heartbeat rewrites
   the value, and the liveness sweep also reads in-memory frame activity, so a rolled-back heartbeat
   changes nothing. A runner's registration and its going offline are status changes and stay
   `FULL`.
