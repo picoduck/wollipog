@@ -1,5 +1,5 @@
 import React, { useEffect, useId, useRef, useState } from "react";
-import type { SessionView } from "@wollipog/protocol";
+import type { SessionView, SetCampaignRootAllocationRequest } from "@wollipog/protocol";
 import { useApi } from "../api-context.js";
 import { allocationBasis, allocationLimits, allocationRequest, allocationUsage, draftText, ownsRootAllocation, rangeText, restartOfThisRun, toolCallsText,
   type AllocationKind, type AllocationLimit, type AllocationSession } from "../campaign-allocation.js";
@@ -12,22 +12,22 @@ import { BusyButton } from "./ui/BusyButton.js";
 
 const TERMINAL: ReadonlySet<SessionView["status"] | undefined> = new Set(["completed", "failed", "stopped"]);
 
-/** What the server says about a session's allocation. Usage and reservations of other members move the
- * campaign's amounts without touching the session's own `updatedAt`. */
-const amountsOf = (session: AllocationSession) =>
-  JSON.stringify([session.updatedAt, session.status, session.campaignAllocation, session.orchestratorCampaign?.budget]);
+/** What the server says about a session's allocation and what its reader may do. Other members' usage
+ * and reservations, and the reader's access, change without touching the session's own `updatedAt`. */
+const stateOf = (session: AllocationSession) =>
+  JSON.stringify([session.updatedAt, session.status, session.campaignAllocation, session.orchestratorCampaign?.budget, session.commandPermissions]);
 
 const join = (parts: Array<string | null>) => parts.filter((part): part is string => part !== null).join(", ");
 
-function AllocationForm({ session, limits, onSaved, onCancel, onStale }: {
+function AllocationForm({ session, limits, change, onCancel, onStale }: {
   session: AllocationSession;
   limits: AllocationLimit[];
-  onSaved: (session: SessionView & { allocationDelivery?: "pending" }) => void;
+  /** Sends the change and shows its result; it rejects with the server's refusal. */
+  change: (request: SetCampaignRootAllocationRequest) => Promise<void>;
   onCancel: () => void;
   /** The server refused the change; the amounts shown may have moved. */
   onStale: (message: string) => void;
 }) {
-  const api = useApi();
   const idBase = useId();
   // The change applies to the amounts the person chose from, not to ones that arrived since.
   const [basis] = useState(() => allocationBasis(session)!);
@@ -52,7 +52,7 @@ function AllocationForm({ session, limits, onSaved, onCancel, onStale }: {
     if (!result.request) { onCancel(); return; }
     setBusy(true);
     try {
-      onSaved(await api.setCampaignRootAllocation(session.id, result.request));
+      await change(result.request);
     } catch (cause) {
       setBusy(false);
       onStale(cause instanceof Error && cause.message ? cause.message : "The server did not accept the allocation.");
@@ -97,7 +97,7 @@ export function CampaignAllocation({ session: rendered, onChanged }: {
   onChanged?: (session: SessionView) => void;
 }) {
   const api = useApi();
-  const [answered, setAnswered] = useState<{ session: SessionView; over: string } | null>(null);
+  const [answered, setAnswered] = useState<{ session: SessionView; asked: number } | null>(null);
   const [editing, setEditing] = useState(false);
   const [saved, setSaved] = useState<{ pending: boolean } | null>(null);
   const [failure, setFailure] = useState<{ title: string; message: string } | null>(null);
@@ -106,14 +106,22 @@ export function CampaignAllocation({ session: rendered, onChanged }: {
   useEffect(() => { if (saved) outcome.current?.focus(); }, [saved]);
 
   // The server's own answer until the live session catches up with it: either is newer by its
-  // `updatedAt`, and at the same one the answer holds until the live amounts next change.
-  const live = useRef(rendered);
-  live.current = rendered;
-  const accept = (next: SessionView) => setAnswered({ over: amountsOf(live.current),
-    // A mutation's answer does not say what its reader may do (#1843).
-    session: { ...next, commandPermissions: next.commandPermissions ?? live.current.commandPermissions } });
+  // `updatedAt`, and at the same one the answer holds only if no live change has arrived since it was
+  // asked for. Changes are counted, not compared, so an old answer can't return with an old amount.
+  const live = useRef({ state: "", changes: 0 });
+  const state = stateOf(rendered);
+  if (live.current.state !== state) live.current = { state, changes: live.current.changes + 1 };
   const ahead = answered ? (answered.session.updatedAt ?? 0) - (rendered.updatedAt ?? 0) : -1;
-  const session: AllocationSession = answered && (ahead > 0 || ahead === 0 && answered.over === amountsOf(rendered)) ? answered.session : rendered;
+  const latest = answered?.asked === live.current.changes;
+  const requests = useRef(0);
+  /** Called as a request is sent; shows its answer unless another has been sent since. */
+  const ask = () => {
+    const asked = live.current.changes, request = ++requests.current;
+    return (next: SessionView) => { if (request === requests.current) setAnswered({ session: next, asked }); };
+  };
+  const session: AllocationSession = answered && (ahead > 0 || ahead === 0 && latest)
+    // A mutation's answer does not say what its reader may do (#1843).
+    ? { ...answered.session, commandPermissions: latest && answered.session.commandPermissions || rendered.commandPermissions } : rendered;
   const allocation = session.campaignAllocation;
   if (!allocation) return null;
   const root = allocation.rootSessionId === session.id;
@@ -143,19 +151,28 @@ export function CampaignAllocation({ session: rendered, onChanged }: {
   const refresh = async (title: string, message: string) => {
     setFailure({ title, message });
     // What the refusal was about may have changed: show it from the server before another try.
-    try { accept((await api.session(session.id)).session); } catch { /* The refusal is already shown. */ }
+    const show = ask();
+    try { show((await api.session(session.id)).session); } catch { /* The refusal is already shown. */ }
   };
   const restart = async () => {
     if (restarting) return;
     setRestarting(true); setFailure(null);
+    const show = ask();
     try {
       const next = await api.restart(session.id, restartOfThisRun(session as SessionView));
-      setSaved(null); accept(next); onChanged?.(next);
+      setSaved(null); show(next); onChanged?.(next);
     } catch (cause) {
       await refresh("Couldn't Restart the Session", cause instanceof Error && cause.message ? cause.message : "The server did not restart it.");
     } finally {
       setRestarting(false);
     }
+  };
+
+  const change = async (request: SetCampaignRootAllocationRequest) => {
+    const show = ask();
+    const next = await api.setCampaignRootAllocation(session.id, request);
+    setEditing(false); setFailure(null); show(next); setSaved({ pending: next.allocationDelivery === "pending" });
+    onChanged?.(next);
   };
 
   return <>
@@ -195,12 +212,8 @@ export function CampaignAllocation({ session: rendered, onChanged }: {
               : restartRefusal ?? "Restart the session to continue its work."}
     </Notice>}
     {editing && canChange
-      ? <AllocationForm key={JSON.stringify(allocationBasis(session))} session={session} limits={limits} onCancel={() => { setEditing(false); setFailure(null); }}
-          onStale={(message) => void refresh("Couldn't Change the Allocation", message)}
-          onSaved={(next) => {
-            setEditing(false); setFailure(null); accept(next); setSaved({ pending: next.allocationDelivery === "pending" });
-            onChanged?.(next);
-          }} />
+      ? <AllocationForm key={JSON.stringify(allocationBasis(session))} session={session} limits={limits} change={change} onCancel={() => { setEditing(false); setFailure(null); }}
+          onStale={(message) => void refresh("Couldn't Change the Allocation", message)} />
       : (canChange || saved) && <div>
           {saved && stopped && !session.archived && !exhausted.length && restartRefusal === null && <>
             <BusyButton ref={outcome} className="btn sm primary" busy={restarting} progress="Restarting the session…" onClick={() => void restart()}>Restart Session</BusyButton>{" "}

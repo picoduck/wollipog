@@ -150,21 +150,73 @@ test("a refused restart shows capacity another session took, though the Orchestr
     assert.match(view.fact("Unallocated")!, /^\$10\.00/, "the fresh read wins at the same updatedAt");
     await act(async () => rerender({ ...session, orchestratorCampaign: { ...session.orchestratorCampaign!, budget: { ...session.orchestratorCampaign!.budget!, remaining: { costUsd: 5, toolCalls: 100 } } } } as SessionView));
     assert.match(view.fact("Unallocated")!, /^\$5\.00/, "and the next live change wins over it");
+    await act(async () => rerender({ ...session }));
+    assert.match(view.fact("Unallocated")!, /^\$30\.00/, "for good, even once the live amounts are what they were when it was read");
+
+    // A read that a live change overtook is older than what the panel already shows.
+    let answer!: () => void;
+    const read = { ...session, orchestratorCampaign: { ...session.orchestratorCampaign!, budget: { ...session.orchestratorCampaign!.budget!, ...taken } } } as SessionView;
+    api.session = () => new Promise((resolve) => { answer = () => resolve({ session: read }); });
+    await view.click("Restart Session");
+    await act(async () => rerender({ ...read, orchestratorCampaign: { ...read.orchestratorCampaign!, budget: { ...read.orchestratorCampaign!.budget!, remaining: { costUsd: 5, toolCalls: 100 } } } } as SessionView));
+    await act(async () => answer());
+    assert.match(view.fact("Unallocated")!, /^\$5\.00/, "the live amount stays");
   } finally { view.unmount(); }
+});
+
+test("a read still in flight when the owner saves again does not replace the saved amounts", async () => {
+  let answer!: () => void;
+  api.setCampaignRootAllocation = async () => { throw new ApiError("Try again.", 409); };
+  api.session = () => new Promise((resolve) => { answer = () => resolve({ session: exhausted() }); });
+  const view = await render(<CampaignAllocation session={exhausted()} />);
+  try {
+    await view.click("Change Allocation");
+    await view.type("Cost Allocation", "50");
+    await view.click("Save Allocation");
+    api.setCampaignRootAllocation = async () => raised(50);
+    await view.click("Save Allocation");
+    assert.match(view.fact("Assigned")!, /^\$50\.00/);
+    await act(async () => answer());
+    assert.match(view.fact("Assigned")!, /^\$50\.00/);
+    assert.ok(view.button("Restart Session"));
+  } finally { view.unmount(); }
+});
+
+test("losing the campaign takes the change away at once, though a saved answer is still shown", async () => {
+  const may = (allowed: boolean) => ({ changeCampaignAllocation: allowed ? { allowed } : { allowed, reason: "Only the campaign owner can change it." } }) as unknown as SessionView["commandPermissions"];
+  api.setCampaignRootAllocation = async () => raised(50); // A mutation's answer carries no permissions.
+  let rerender!: (next: SessionView) => void;
+  const Live = () => { const [value, set] = React.useState(exhausted({}, { commandPermissions: may(true) })); rerender = set; return <CampaignAllocation session={value} />; };
+  // Whether or not the live session has caught up with the saved change.
+  for (const next of [raised(50), exhausted()]) {
+    const view = await render(<Live />);
+    try {
+      await view.click("Change Allocation");
+      await view.type("Cost Allocation", "50");
+      await view.click("Save Allocation");
+      assert.ok(view.button("Change Allocation"));
+      await act(async () => rerender({ ...next, commandPermissions: may(false) }));
+      assert.match(view.fact("Assigned")!, /^\$50\.00/);
+      assertNoDomNode(view.button("Change Allocation"));
+    } finally { view.unmount(); }
+  }
 });
 
 test("an increase smaller than a cent is still offered, in full", async () => {
   const changes: Array<{ costUsd?: number }> = [];
-  api.setCampaignRootAllocation = async (_id, request) => { changes.push(request); return raised(30.005); };
-  const view = await render(<CampaignAllocation session={exhausted({ rootAllocationMaximum: { costUsd: 30.005, toolCalls: 200 },
-    sessionLimits: { costBudgetUsd: 30.005, maxToolCalls: null } })} />);
-  try {
-    await view.click("Change Allocation");
-    assert.match(view.text(), /More than the \$30\.00 already used, up to \$30\.005\./);
-    await view.type("Cost Allocation", "30.005");
-    await view.click("Save Allocation");
-    assert.equal(changes[0]?.costUsd, 30.005);
-  } finally { view.unmount(); }
+  for (const most of [30.005, 30.009995, 30.0000005]) {
+    api.setCampaignRootAllocation = async (_id, request) => { changes.push(request); return raised(most); };
+    const view = await render(<CampaignAllocation session={exhausted({ rootAllocationMaximum: { costUsd: most, toolCalls: 200 },
+      sessionLimits: { costBudgetUsd: most, maxToolCalls: null } })} />);
+    try {
+      await view.click("Change Allocation");
+      const shown = /More than the \$30\.00 already used, up to \$([\d.]+\d)\./.exec(view.text())?.[1];
+      assert.equal(shown, most === 30.0000005 ? "30.0000005" : String(most));
+      await view.type("Cost Allocation", shown!);
+      await view.click("Save Allocation");
+      assert.equal(changes.at(-1)?.costUsd, most);
+    } finally { view.unmount(); }
+  }
 });
 
 test("no change is offered where the server would refuse every amount, and the reason is shown", async () => {

@@ -347,3 +347,18 @@ test("which limits an allowance governs is part of each session's view, and an o
     assert.ok(h.svc.restart(ordinary.id).ok);
   } finally { h.db.close(); }
 });
+
+test("the Orchestrator's own limit bounds the change exactly, however fine it is", () => {
+  for (const own of [30.009995, 30.0000005]) {
+    const h = exhausted({ rootCostLimit: own });
+    try {
+      assert.equal(h.budget().rootAllocationMaximum!.costUsd, own);
+      const refused = h.reallocate({ costUsd: 30.01 });
+      assert.equal(refused.ok, false, "not the next cent");
+      assert.match(refused.error!, /own session limit/u);
+      const result = h.reallocate({ costUsd: own });
+      assert.ok(result.ok, result.error ?? "refused");
+      assert.equal(h.budget().rootAllocation!.costUsd, own);
+    } finally { h.db.close(); }
+  }
+});
