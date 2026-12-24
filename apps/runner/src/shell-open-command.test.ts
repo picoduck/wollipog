@@ -121,6 +121,8 @@ test("a role conversion or deletion during the final target check opens nothing 
           // `sessionCanOpen` is false for a pending role conversion as well as for a deletion.
           if (change === "cancel") cancelled = true;
           else canOpen = false;
+          // The runner resolves no target for a deleted session.
+          if (change === "delete") return null;
           if (change === "role") target.meta.roleConversion = { state: "prepared" } as SessionMeta["roleConversion"];
         }
         return target;
@@ -133,6 +135,35 @@ test("a role conversion or deletion during the final target check opens nothing 
     assert.match(reply.error ?? "opened", change === "role" ? /launch or workspace changed/u
       : change === "delete" ? /being deleted/u : /canceled/u);
   }
+});
+
+test("no deletion lands between the final target check and the TUI spawn (#1735)", async () => {
+  // Each depth runs the deletion one promise turn later, from before the check to after the spawn.
+  const outcomes = new Set<string>();
+  for (let depth = 0; depth < 8; depth++) {
+    let canOpen = true;
+    let resolutions = 0;
+    let released = 0;
+    let openedAfterDeletion = false;
+    const state = harness({
+      sessionCanOpen: () => canOpen,
+      resolveTarget: () => {
+        if (++resolutions === 2) {
+          const after = (turns: number) => queueMicrotask(() => { if (turns) after(turns - 1); else canOpen = false; });
+          after(depth);
+        }
+        return Promise.resolve({ root: "/repo", context: { kind: "native" as const }, meta });
+      },
+      resolveAgentTuiLaunch: () => ({ command: "codex", args: [], releaseAgentControl: async () => { released++; } }),
+      open: () => { openedAfterDeletion = !canOpen; return { pty: true }; },
+    });
+    await handleShellOpenCommand(command("agent_tui"), state.dependencies);
+    const opened = state.replies[0]!.ok;
+    assert.equal(openedAfterDeletion, false, `depth ${depth}`);
+    assert.equal(released, opened ? 0 : 1, `depth ${depth}`);
+    outcomes.add(opened ? "opened" : "refused");
+  }
+  assert.deepEqual([...outcomes].sort(), ["opened", "refused"], "the depths span the spawn");
 });
 
 test("ordinary shells bypass the initial-session fence", async () => {

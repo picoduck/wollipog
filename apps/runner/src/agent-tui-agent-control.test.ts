@@ -13,7 +13,7 @@
  */
 
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -182,8 +182,10 @@ function fixture(mode: Mode, at: (stage: Stage) => Promise<void> | void, readInv
   const deletion = new AbortController();
   const source = meta({
     orchestrator: { strictProjectIsolation: mode !== "provider" },
-    // The inventory check reads Codex's configuration; it must never read this machine's.
+    // The inventory check reads Codex's configuration from its home and the launch directory up.
     env: { HOME: root, CODEX_HOME: root },
+    repoPath: root,
+    worktreePath: root,
   });
   store.create(source);
   const replies: ShellOpenResultMessage[] = [];
@@ -347,7 +349,14 @@ for (const mode of ["bwrap", "seatbelt", "provider"] as const) {
   });
 }
 
-test("a deletion ends the MCP inventory read inside provider-mode provisioning (#1735)", { timeout: 30_000 }, async () => {
+// Codex's system files cannot be redirected, and naming this setting there skips the read under test.
+const systemCodexConfigSkipsInventory = ["/etc/codex/config.toml", "/etc/codex/managed_config.toml"].some((file) => {
+  try { return readFileSync(file, "utf8").includes("direct_only_tool_namespaces"); } catch { return false; }
+});
+
+test("a deletion ends the MCP inventory read inside provider-mode provisioning (#1735)", {
+  timeout: 30_000, skip: systemCodexConfigSkipsInventory && "this machine's Codex configuration skips the inventory read",
+}, async () => {
   const race = fixture("provider", (stage) => {
     if (stage !== "inventory") return;
     assert.ok(race.files().length > 0, "the credential state is already provisioned");

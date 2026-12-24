@@ -112,17 +112,23 @@ export async function handleShellOpenCommand(
       ]);
       const identity = launchIdentity(target);
       const epoch = dependencies.launchEpoch(message.sessionId);
-      const assertCurrent = async () => {
+      const assertOpenable = () => {
         if (!dependencies.sessionCanOpen(message.sessionId)) throw new Error("session is being deleted");
         if (dependencies.consumeCancellation(message.shellId)) throw new Error("shell open was canceled");
-        const current = await dependencies.resolveTarget(message.sessionId);
+      };
+      const assertTarget = (current: ShellOpenTarget) => {
+        // A deleted session has no target. A session changing role keeps one, and has only changed.
+        if (!current) assertOpenable();
         if (!current || current === "pending" || "invalid" in current ||
             launchIdentity(current) !== identity || dependencies.launchEpoch(message.sessionId) !== epoch) {
           throw new Error("session launch or workspace changed while preparing Agent TUI; try again");
         }
         // Target verification itself awaits; cancellation/deletion may arrive in that window.
-        if (!dependencies.sessionCanOpen(message.sessionId)) throw new Error("session is being deleted");
-        if (dependencies.consumeCancellation(message.shellId)) throw new Error("shell open was canceled");
+        assertOpenable();
+      };
+      const assertCurrent = async () => {
+        assertOpenable();
+        assertTarget(await dependencies.resolveTarget(message.sessionId));
       };
       const launch = message.kind === "agent_tui"
         ? (await dependencies.resolveAgentTuiLaunch(target.meta, assertCurrent)) ?? undefined
@@ -133,9 +139,10 @@ export async function handleShellOpenCommand(
         throw new Error("this session's agent does not expose a standalone TUI");
       }
       if (message.kind === "agent_tui") {
-        // It ends with synchronous checks and nothing awaits between them and the spawn, so no
-        // deletion or cancellation can land unseen (#1735).
-        await assertCurrent();
+        assertOpenable();
+        // Not `await assertCurrent()`: the check must run in the same continuation as the spawn, so
+        // that no deletion or cancellation can land between them (#1735).
+        assertTarget(await dependencies.resolveTarget(message.sessionId));
       } else if (dependencies.consumeCancellation(message.shellId)) {
         throw new Error("shell open was canceled");
       }
