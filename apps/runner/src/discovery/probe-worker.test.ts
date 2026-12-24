@@ -270,32 +270,34 @@ function workerHeldBeforeLaunch(launchGate: Int32Array, hold: Int32Array): Worke
     const { parentPort, workerData: { hold } } = require("node:worker_threads");
     // Registered first, so it is in place before the worker handles the same request.
     parentPort.once("message", () => {
-      const cwd = process.cwd;
-      process.cwd = () => { process.cwd = cwd; Atomics.store(hold, 0, 1); Atomics.wait(hold, 0, 1, 10000); return cwd(); };
+      // Both ways to run a command, tracked and (on Windows) not, read the clock just before launching.
+      performance.now = () => { delete performance.now; Atomics.store(hold, 0, 1); Atomics.wait(hold, 0, 1, 10000); return performance.now(); };
     });
     require(${JSON.stringify(createRequire(import.meta.url).resolve("tsx/cjs"))});
     require(${JSON.stringify(entry)});`, { eval: true, execArgv: [], env: SHARE_ENV, workerData: { launchGate, hold } });
 }
 
-test("a probe the worker is about to launch does not start once shutdown has returned", async (t) => {
-  const launched = join(scratch(t), "launched");
-  const hold = new Int32Array(new SharedArrayBuffer(4));
-  const host = new DiscoveryProbeHost(({ launchGate }) => workerHeldBeforeLaunch(launchGate, hold));
-  const pending = host.run("exec", { command: process.execPath, tracked: true,
-    args: ["-e", `require("node:fs").writeFileSync(${JSON.stringify(launched)}, "")`],
-    options: { timeoutMs: 20_000, maxBuffer: 1_024, env: { ...process.env } } }, { timeoutMs: 20_000, owned: false });
-  await eventually(() => Atomics.load(hold, 0) === 1, "the worker never reached the launch");
-  const startedAt = performance.now();
-  const stopped = host.shutdown();
-  assert.ok(performance.now() - startedAt < 500, "shutdown waits only for a launch that has begun");
-  Atomics.store(hold, 0, 2);
-  Atomics.notify(hold, 0);
-  const { value, report } = await pending;
-  assert.equal(await stopped, true);
-  assert.equal(value.errorCode, "ECANCELED");
-  assert.deepEqual([report.outcome, report.executionMs], ["cancelled", 0]);
-  assert.equal(existsSync(launched), false);
-});
+for (const [name, tracked] of [["provider command", true], ["lookup", false]] as const) {
+  test(`a ${name} the worker is about to launch does not start once shutdown has returned`, async (t) => {
+    const launched = join(scratch(t), "launched");
+    const hold = new Int32Array(new SharedArrayBuffer(4));
+    const host = new DiscoveryProbeHost(({ launchGate }) => workerHeldBeforeLaunch(launchGate, hold));
+    const pending = host.run("exec", { command: process.execPath, tracked,
+      args: ["-e", `require("node:fs").writeFileSync(${JSON.stringify(launched)}, "")`],
+      options: { timeoutMs: 20_000, maxBuffer: 1_024, env: { ...process.env } } }, { timeoutMs: 20_000, owned: false });
+    await eventually(() => Atomics.load(hold, 0) === 1, "the worker never reached the launch");
+    const startedAt = performance.now();
+    const stopped = host.shutdown();
+    assert.ok(performance.now() - startedAt < 500, "shutdown waits only for a launch that has begun");
+    Atomics.store(hold, 0, 2);
+    Atomics.notify(hold, 0);
+    const { value, report } = await pending;
+    assert.equal(await stopped, true);
+    assert.equal(value.errorCode, "ECANCELED");
+    assert.deepEqual([report.outcome, report.executionMs], ["cancelled", 0]);
+    assert.equal(existsSync(launched), false);
+  });
+}
 
 test("an answer an interactive probe gives only because shutdown ended it is not a result", posixOnly, async (t) => {
   const directory = scratch(t);
