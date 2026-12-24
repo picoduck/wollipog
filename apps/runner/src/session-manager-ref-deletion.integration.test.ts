@@ -119,7 +119,18 @@ test("the runner deletes only the calling session's refs and audits every call (
 
 test("runner shutdown during a paused deletion leaves no HEAD or index lock behind (CR-2.2)", async (t) => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "wollipog-session-ref-deletion-shutdown-")));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
+  let manager: SessionManager | undefined;
+  let resume!: () => void;
+  t.after(async () => {
+    try {
+      manager?.shutdownAll();
+      resume?.();
+      await manager?.worktreePool.shutdown();
+      if (manager) assert.equal(await manager.drainWorktreeRefDeletions(5_000), true);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
   const repo = join(root, "repo");
   mkdirSync(repo);
   git(["init", "-q", "--initial-branch=main", "."], repo);
@@ -130,12 +141,14 @@ test("runner shutdown during a paused deletion leaves no HEAD or index lock behi
   const dataDir = join(root, "data");
   const store = new SessionStore(join(dataDir, "sessions"));
   meta(store, "s_owner", repo);
-  const manager = new SessionManager(() => {}, () => {}, store, "runner", undefined, undefined as never, dataDir);
+  manager = new SessionManager(() => {}, () => {}, store, "runner", undefined, undefined as never, dataDir);
   const first = await manager.requestWorktree("s_owner", { baseRef: "HEAD", branch: "fix/owner-first" });
   await manager.requestWorktree("s_owner", { baseRef: "HEAD", branch: "fix/owner-second" });
+  // The lock-count assertion inventories every admin directory. Stop fixture-owned warming
+  // before deletion can scan them, so a detached pool slot cannot appear between the two scans.
+  await manager.worktreePool.shutdown();
   git(["switch", "-q", "-c", "fix/owner-first-renamed"], first.worktree.path);
   const head = git(["rev-parse", "HEAD"], repo);
-  let resume!: () => void;
   const paused = new Promise<void>((resolve) => { resume = resolve; });
   let reached = false;
   const seam = manager as unknown as { worktreeRefDeletionGit: (scope: WorktreeRefDeletionScope) => Promise<GitRunner> };
