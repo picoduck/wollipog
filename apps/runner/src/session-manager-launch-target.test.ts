@@ -606,6 +606,8 @@ interface Internals {
   assertHostIsolationContextSupported: (meta: unknown) => void;
   runnerOwnedWorktreeBlocksWorkspaceRemap: (...args: unknown[]) => boolean;
   forking: Set<string>;
+  launch: () => Promise<boolean>;
+  cleanupJournal: { list: () => unknown[] };
   resolveProviderAccount?: unknown;
   resolveAcpContext?: unknown;
 }
@@ -685,6 +687,72 @@ for (const [recorded, stopped] of [["listed", stoppedWithWorktree], ["legacy", s
     });
   }
 }
+
+/** Every way a restart can end after it has remade the session's missing worktree. */
+const ENDINGS_AFTER_REMAKING: Array<[string, (h: Harness) => Promise<void>]> = [
+  ["is stopped during setup", async (h) => {
+    const setup = internals(h).prepareWorktreeSetup;
+    internals(h).prepareWorktreeSetup = async () => { h.manager.stop(SESSION); return "cancelled"; };
+    assert.equal(await h.manager.start(h.spec("worktree", true)), false);
+    internals(h).prepareWorktreeSetup = setup;
+  }],
+  ["is stopped as setup finishes", async (h) => {
+    const setup = internals(h).prepareWorktreeSetup;
+    internals(h).prepareWorktreeSetup = async () => { h.manager.stop(SESSION); return "none"; };
+    assert.equal(await h.manager.start(h.spec("worktree", true)), false);
+    internals(h).prepareWorktreeSetup = setup;
+  }],
+  ["fails during setup", async (h) => {
+    const setup = internals(h).prepareWorktreeSetup;
+    internals(h).prepareWorktreeSetup = async () => { throw new Error("setup broke"); };
+    assert.equal(await h.manager.start(h.spec("worktree", true)), false);
+    internals(h).prepareWorktreeSetup = setup;
+  }],
+  ["cannot start its agent", async (h) => {
+    const launch = internals(h).launch;
+    internals(h).launch = async () => false;
+    assert.equal(await h.manager.start(h.spec("worktree", true)), false);
+    internals(h).launch = launch;
+  }],
+];
+
+for (const [ending, end] of ENDINGS_AFTER_REMAKING) {
+  test(`a restart that remade a missing worktree and ${ending} keeps the session's selection`, async () => {
+    await withFolder(async (h) => {
+      const path = await stoppedWithLegacyWorktree(h);
+      git(h.folder, "worktree", "remove", "--force", path);
+      await end(h);
+      const meta = h.store.readMeta(SESSION)!;
+      assert.equal(meta.worktreePath, path, "the session still selects its worktree");
+      assert.equal(meta.worktreePending ?? false, false);
+      assert.deepEqual(h.checkouts(), [h.folder, path], "the worktree is the session's, not the launch's to undo");
+      assert.deepEqual(internals(h).cleanupJournal.list(), [], "nothing is left to remove it later");
+      assert.equal(await h.manager.start(h.spec("worktree", true)), true, h.errors().join("; "));
+      assert.deepEqual(h.providers.map((provider) => provider.cwd), [path], "the next restart runs in the worktree");
+    });
+  });
+}
+
+test("a first launch that is stopped during setup still undoes the worktree it made", async () => {
+  await withFolder(async (h) => {
+    internals(h).prepareWorktreeSetup = async () => { h.manager.stop(SESSION); return "none"; };
+    assert.equal(await h.manager.start(h.spec("worktree", true)), false);
+    assert.equal(h.store.readMeta(SESSION)!.worktreePath, null);
+    assert.deepEqual(h.checkouts(), [h.folder]);
+  });
+});
+
+test("a missing worktree remade over an invalid setup configuration stays selected", async () => {
+  await withFolder(async (h) => {
+    const path = await stoppedWithLegacyWorktree(h);
+    git(h.folder, "worktree", "remove", "--force", path);
+    internals(h).prepareWorktreeSetup = async () => "invalid";
+    assert.equal(await h.manager.start(h.spec("worktree", true)), false);
+    assert.equal(h.statuses.at(-1)!.status, "failed");
+    assert.equal(h.store.readMeta(SESSION)!.worktreePath, path);
+    assert.deepEqual(h.checkouts(), [h.folder], "the unvalidated worktree is removed, as for a first launch");
+  });
+});
 
 test("a cancelled launch settles its receipt when making its worktree then fails", async () => {
   await withFolder(async (h) => {
@@ -916,6 +984,8 @@ test("nothing uses the kept worktree as if it were ready while a restart reattac
         h.store.patchMeta(SESSION, { capabilities: { supportsConversationFork: true } as SessionMeta["capabilities"] });
         assert.match((await h.manager.rewind(SESSION, 1)).error!, /worktree is still being prepared/u);
         assert.match((await h.manager.forkConversation(SESSION, "fork", 1, "Fork")).error!, /worktree is still being prepared/u);
+        await assert.rejects(h.manager.generateWorktreeSetupConfig(SESSION), /worktree is still being prepared/u);
+        assert.equal(existsSync(join(path, ".wollipog.json")), false);
         const { retirement } = await h.manager.discardWorktree(SESSION, path);
         assert.equal(retirement.status, "deferred", "a worktree that a launch is reattaching is not removed under it");
         assert.ok(existsSync(join(path, "draft")));

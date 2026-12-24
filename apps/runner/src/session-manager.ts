@@ -4820,6 +4820,7 @@ export class SessionManager {
       const meta = this.store.readMeta(sessionId);
       if (!meta || !this.sessionCanOpen(sessionId)) throw new Error("session is unavailable");
       if (!meta.worktreePath) throw new Error("worktree setup generation requires an active worktree");
+      if (meta.worktreePending) throw new Error("the session's worktree is still being prepared — try again in a moment");
       const worktree = (meta.worktrees ?? [])
         .find((item) => sameWorktreePath(meta.context, item.path, meta.worktreePath!));
       if (!worktree) throw new Error("active worktree identity is not verified for setup generation");
@@ -9892,6 +9893,10 @@ export class SessionManager {
     // the control plane's bounded shell-open RPC.
     let worktree: WorktreeHandle | null = null;
     let worktreeIdentity: SessionWorktreeView | undefined;
+    /** This launch made the worktree it runs in. */
+    let worktreeCreated = false;
+    /** The worktree is this launch's to undo. One it remade where the session's selection was missing is
+     * the session's: undoing it would take the selection with it (#5452). */
     let worktreeOwnedByLaunch = false;
     let launchSetupEnded: { path: string; snapshot?: string } | undefined;
     const launchWorktreeCleanup = (): WorktreeCleanupRecord => {
@@ -9999,14 +10004,17 @@ export class SessionManager {
           // Preserve that durable root and its uncommitted diffs if this launch later loses.
           // Legacy/test materializers omit the marker and historically represented a newly
           // created tree. Only an explicit false proves that this call reused durable state.
-          worktreeOwnedByLaunch = worktree.created !== false;
+          worktreeCreated = worktree.created !== false;
+          const selectedPath = this.store.readMeta(spec.sessionId)?.worktreePath;
+          worktreeOwnedByLaunch = worktreeCreated &&
+            !(selectedPath && sameWorktreePath(context, selectedPath, worktree.path));
           // An earlier launch's rollback of this path is over either way. A worktree that was already
           // there is taken back by this launch. One made just now is new where nothing was, so the
           // earlier one is gone, and so is anything kept there. This launch's own rollback, if it
           // needs one, is recorded afresh.
           this.endLaunchRollbacksAt(spec.sessionId, context, worktree.path);
-          if (worktreeOwnedByLaunch) this.forgetWorktreeKept(spec.sessionId, worktree.path);
-          if (worktreeOwnedByLaunch && worktreeIdentity && !worktreeIdentity.baseCommit) {
+          if (worktreeCreated) this.forgetWorktreeKept(spec.sessionId, worktree.path);
+          if (worktreeCreated && worktreeIdentity && !worktreeIdentity.baseCommit) {
             worktreeIdentity = {
               ...worktreeIdentity,
               baseRef: worktree.baseRef ?? "HEAD",
@@ -10019,8 +10027,9 @@ export class SessionManager {
             await this.reclaimStaleCheckpointRefOwnership(ownership);
           } catch (claimError) {
             // A worktree without durable ref ownership proof must never be published or reach its
-            // first checkpoint. Unwind only a worktree this launch actually materialized.
-            if (worktreeOwnedByLaunch) {
+            // first checkpoint. Unwind only a worktree this launch actually materialized, even one the
+            // session selects: it is then missing as before, and the recovery below says so.
+            if (worktreeCreated) {
               const cleanup = launchWorktreeCleanup();
               cleanup.checkpointGenerationDisposable = true;
               await this.journalLaunchRollback(cleanup);
@@ -10036,12 +10045,12 @@ export class SessionManager {
           }
           if (worktreeIdentity) {
             const setup = await this.prepareWorktreeSetup(
-              meta, worktreeIdentity, undefined, meta.sessionId, worktreeOwnedByLaunch,
+              meta, worktreeIdentity, undefined, meta.sessionId, worktreeCreated,
             );
             // What this launch left in a worktree it made, read the moment setup resolves, however it
             // resolved, and before the launch opens the worktree to anyone (#4209). Its rollback proves
             // against this, as a switch's and a request's do. A failed read means keep.
-            if (worktreeOwnedByLaunch && worktree) {
+            if (worktreeCreated && worktree) {
               try {
                 const snapshot = setup === "none" && worktree.created === true
                   ? await captureCleanCheckoutRollbackSnapshot(worktree.path, worktreeOptions)
@@ -10082,7 +10091,7 @@ export class SessionManager {
             if (setup === "failed" || setup === "invalid") {
               // A failed setup remains an attributed, retryable worktree. It is not garbage owned
               // by this launch anymore, even when this launch materialized it moments ago.
-              const createdForThisLaunch = worktreeOwnedByLaunch;
+              const remadeSelection = worktreeCreated && !worktreeOwnedByLaunch;
               worktreeOwnedByLaunch = false;
               meta.worktreePending = false;
               meta.worktreePath = worktree.path;
@@ -10095,17 +10104,18 @@ export class SessionManager {
                 worktrees: retainedWorktrees,
                 worktreePending: false,
               });
-              if (setup === "invalid" && worktreeIdentity.source === "legacy" && createdForThisLaunch) {
+              if (setup === "invalid" && worktreeIdentity.source === "legacy" && worktreeCreated) {
                 // An automatic worktree has not passed durable branch-identity proof yet. Invalid
                 // config has no retryable setup record, so retaining this tree would let a later
                 // launch reconstruct a status-less legacy stand-in and skip validation. Remove it;
-                // the next launch safely re-reads the immutable invalid base and fails again.
+                // the next launch safely re-reads the immutable invalid base and fails again. A session
+                // that already selected this path still does, as it did while the worktree was missing.
                 const cleanup = launchWorktreeCleanup();
                 await this.journalLaunchRollback(cleanup, launchSetupEnded);
                 await this.reapWorktree(cleanup, true);
                 this.store.patchMeta(spec.sessionId, {
-                  worktreePath: null,
-                  worktreeBranch: undefined,
+                  worktreePath: remadeSelection ? worktree.path : null,
+                  worktreeBranch: remadeSelection ? worktree.branch : undefined,
                   worktrees: retainedWorktrees.filter((item) =>
                     !sameWorktreePath(meta.context, item.path, worktreeIdentity!.path)),
                   worktreePending: false,
@@ -10328,7 +10338,7 @@ export class SessionManager {
       );
       return false;
     }
-    if (context.kind === "native" && worktree && worktreeOwnedByLaunch && worktree.baseCommit) {
+    if (context.kind === "native" && worktree && worktreeCreated && worktree.baseCommit) {
       this.worktreePool.scheduleWarm(repoPath, worktree.baseCommit);
     }
     if (worktreeIdentity?.source === "legacy") {

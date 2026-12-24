@@ -586,6 +586,19 @@ test("prepare reviews an unselected owned worktree without changing selection, a
     "the automatic worktree is no longer registered on this session's expected branch; restore it before requesting a review");
 });
 
+for (const removed of [false, true]) {
+  test(`prepare refuses a selected worktree with a ${removed ? "removed registration" : "switched branch"} while a restart reattaches it`, async (t) => {
+    const f = fixture(t);
+    f.requester.worktreePending = true;
+    const prepared = await f.launcher.prepare("s_review", f.policy(), CODEX, "b");
+    assert.equal(git(prepared.checkout, "rev-parse", "HEAD"), f.head, "one still registered is reviewed");
+    f.launcher.release("s_review");
+    if (removed) git(f.repo, "worktree", "remove", "--force", f.worktree);
+    else git(f.worktree, "switch", "--quiet", "-c", "fix/switched");
+    assert.match(await refusal(f.launcher.prepare("s_review", f.policy(), CODEX, "b")), /no longer registered.*expected branch/);
+  });
+}
+
 test("prepare refuses attached and ambiguous branch matches even when unselected", async (t) => {
   for (const duplicate of [false, true]) {
     const f = fixture(t);
