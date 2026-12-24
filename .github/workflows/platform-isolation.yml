@@ -438,6 +438,17 @@ jobs:
             if ($safeWslOutput -notmatch '(?m)^# pass 1\r?$' -or $safeWslOutput -notmatch '(?m)^# skipped 0\r?$') {
               throw "safe Direct WSL Agent Control integration test did not execute exactly once"
             }
+
+            $savedProbePreference = $ErrorActionPreference
+            $ErrorActionPreference = "Continue"
+            $wslProbeOutput = node --import tsx --test --test-reporter=tap apps/runner/src/discovery/probe-worker.wsl.test.ts 2>&1 | Out-String
+            $wslProbeExit = $LASTEXITCODE
+            $ErrorActionPreference = $savedProbePreference
+            Write-Host $wslProbeOutput
+            if ($wslProbeExit -ne 0) { throw "WSL discovery probe cleanup test failed" }
+            if ($wslProbeOutput -notmatch '(?m)^# pass 2\r?$' -or $wslProbeOutput -notmatch '(?m)^# skipped 0\r?$') {
+              throw "WSL discovery probe cleanup test did not execute exactly twice"
+            }
           }
           finally {
             wsl.exe --unregister Ubuntu-24.04

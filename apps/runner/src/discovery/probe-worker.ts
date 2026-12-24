@@ -3,7 +3,7 @@ import { adoptProviderContainment } from "../linux-cgroup.js";
 import { PiRpcRequestTimeoutError } from "../pi-rpc-peer.js";
 import { adoptProviderHomeRunnerMarker } from "../provider-home-lease-evidence.js";
 import { WORKTREE_DESCENDANT_MARKER_ENV } from "../posix-process-tree.js";
-import { killTree, waitForPendingKills, type AgentProcess, type SpawnAgentOptions } from "../spawn.js";
+import { killTree, waitForPendingKills, type AgentProcess, type LaunchedProcess, type SpawnAgentOptions } from "../spawn.js";
 import { probeAcpInitialize } from "./acp-probe.js";
 import { queryClaudeModels, queryCodexAppServerModels } from "./models.js";
 import { probePiRpcInThread } from "./pi-rpc.js";
@@ -28,7 +28,7 @@ class InteractiveProbe {
   private failure: ProbeOutcome | undefined;
   proof: Promise<boolean> = Promise.resolve(false);
 
-  constructor(private readonly runtime: ProbeRuntime) {}
+  constructor(private readonly runtime: ProbeRuntime, private readonly launched: (child: AgentProcess) => void) {}
 
   readonly deps = {
     spawn: (options: SpawnAgentOptions): AgentProcess => {
@@ -36,6 +36,7 @@ class InteractiveProbe {
       let child: AgentProcess;
       try { child = spawnDiscoveryProbe({ ...options, descendantMarker: this.runtime.descendantMarker }); }
       catch (error) { this.spawnFailed = true; throw error; }
+      this.launched(child);
       this.child = child;
       child.once("error", () => { if (!child.pid) this.spawnFailed = true; });
       child.once("exit", (code) => {
@@ -85,7 +86,9 @@ const interactive: { [N in Exclude<DiscoveryProbeName, "exec">]: Handler<N> } = 
 
 type Settled = Omit<Extract<ProbeWorkerReply, { kind: "settled" }>, "kind" | "id" | "sentAt">;
 
-async function execute({ name, input, runtime }: Extract<ProbeWorkerRequest, { kind: "probe" }>): Promise<Settled> {
+async function execute(
+  { name, input, runtime }: Extract<ProbeWorkerRequest, { kind: "probe" }>, launched: (child: AgentProcess) => void,
+): Promise<Settled> {
   if (name === "exec") {
     const { command, args, options, tracked } = input as DiscoveryProbeJobs["exec"]["input"];
     // Windows and WSL launches have no tree boundary here, so only their root exit is observable.
@@ -93,10 +96,14 @@ async function execute({ name, input, runtime }: Extract<ProbeWorkerRequest, { k
       ? await execTracked(command, args, options, runtime.descendantMarker)
       : await execUntracked(command, args, { ...options, env: { ...options.env,
         // Lets the main thread end the lookup if this worker dies.
-        [WORKTREE_DESCENDANT_MARKER_ENV]: runtime.descendantMarker } }, launchDiscoveryProbe);
+        [WORKTREE_DESCENDANT_MARKER_ENV]: runtime.descendantMarker } }, (spawn) => {
+        const child = launchDiscoveryProbe(spawn);
+        launched(child);
+        return child;
+      });
     return { value, report, proven: value.provenProcessTreeExit === true };
   }
-  const probe = new InteractiveProbe(runtime);
+  const probe = new InteractiveProbe(runtime, launched);
   const run = interactive[name] as Handler<typeof name>;
   try {
     const value = await run(input as never, probe);
@@ -136,7 +143,9 @@ function runDiscoveryProbeWorker(): void {
           adoptProviderContainment(message.runtime.owned.containment);
         } catch (error) { return failed("spawn_failed", error); }
       }
-      return await execute(message);
+      return await execute(message, ({ pid, wslReap }) => {
+        if (pid) send({ kind: "launched", id: message.id, process: { pid, ...(wslReap ? { wslReap } : {}) } satisfies LaunchedProcess });
+      });
     };
     void start().catch((error: unknown) => failed("protocol_failed", error))
       .then((settled) => send({ kind: "settled", id: message.id, ...settled, sentAt: process.hrtime.bigint() }));

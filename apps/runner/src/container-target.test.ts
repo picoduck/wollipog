@@ -142,6 +142,18 @@ test("Docker CLI version probes distinguish a Podman API engine from Docker Engi
   }
 });
 
+test("runtime resolution starts no further client once the runner stops", async () => {
+  let stopped = false;
+  const calls: string[][] = [];
+  const checked = await resolveContainerRuntime("docker", async () => runtime(), async (_file, args) => {
+    calls.push(args);
+    stopped = true;
+    return { code: 0, stdout: "Docker version 29.2.1, build a5c7197\n", stderr: "" };
+  }, () => stopped);
+  assert.deepEqual(calls, [["--version"]]);
+  assert.ok(checked?.unavailableReason, "a check that was cut short proves nothing");
+});
+
 test("an unrecognized Docker-compatible command fails closed", async () => {
   const checked = await resolveContainerRuntime("docker", async () => runtime(), async () => ({
     code: 0, stdout: "compatible container tool 1.0\n", stderr: "",

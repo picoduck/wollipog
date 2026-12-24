@@ -19,7 +19,8 @@ check of a configured provider account. Their deadlines use `startProcessDeadlin
 (`apps/runner/src/process-deadline.ts`), which reads an exit that is already pending before it ends
 the command. A stall therefore cannot turn a finished command into a timeout there either, but it can
 delay ending one that hangs. A command still running at that point is late, even if it exits a moment
-later. One that ignores its termination is killed two seconds later, and its caller is answered.
+later. Node does not say when a process exited, so an exit seen after a stall across the deadline
+counts as in time, on either thread. One that ignores its termination is killed two seconds later, and its caller is answered.
 
 Once the runner is stopping, container checks start no further client except to remove a container.
 
@@ -61,7 +62,8 @@ never contains a path, argument, environment value or output.
   and treats it as a worker failure.
 - **Worker failure.** A crash, or no reply within a minute after a probe's deadline, ends the worker.
   Once it has stopped, the main thread ends what it launched: by marker on Linux and macOS, then
-  everything left in the worker's cgroup. The next probe gets a new worker. This is cleanup, not proof
+  everything left in the worker's cgroup. Windows and WSL have neither, so the worker reports each
+  process as it launches it, with what is needed to end its tree or its group in the distribution. The next probe gets a new worker. This is cleanup, not proof
   for one probe, so the affected lease stays held. Without a delegated cgroup, a helper that dropped
   its markers and lost its parent is out of reach.
 - **Windows and WSL.** `run()` ends only the root process at a deadline, as before.
@@ -70,4 +72,5 @@ never contains a path, argument, environment value or output.
 
 `apps/runner/scripts/verify-discovery-probe-worker-binary.mjs` starts a packaged runner with fake
 provider commands and blocks its main thread past a version probe's deadline. The required CI job
-runs it on Linux; Platform Isolation also runs it on macOS and Windows.
+runs it on Linux; Platform Isolation also runs it on macOS and Windows, and runs
+`probe-worker.wsl.test.ts` in a real WSL distribution.

@@ -82,8 +82,8 @@ test("a command on the main thread that finishes in time survives the same stall
 for (const isolated of [true, false]) {
   test(`a command that exits just after its deadline is late ${isolated ? "in the worker" : "on the main thread"}`, async () => {
     if (isolated) await warmWorker();
-    const exitAt = Date.now() + 1_120;
-    const result = await run(process.execPath, ["-e", `while (Date.now() < ${exitAt});`], { timeoutMs: 1_000, isolated });
+    // Counted from the process's own start, which a slow host cannot separate from the probe's.
+    const result = await run(process.execPath, ["-e", "while (performance.now() < 1150);"], { timeoutMs: 1_000, isolated });
     assert.equal(result.timedOut, true);
   });
 }

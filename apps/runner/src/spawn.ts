@@ -1427,6 +1427,20 @@ export function killTree(child: AgentProcess): void {
   trackPendingKill(killTreeAndWait(child));
 }
 
+/** What another thread needs to end a process whose own thread died with its handle. */
+export interface LaunchedProcess {
+  pid: number;
+  wslReap?: WslReapInfo;
+}
+
+/** End a process launched by a thread that has stopped. False means it may still run. POSIX trees
+ * have no use for this: their markers and cgroup find them, and a PID alone proves nothing. */
+export function endLostProcess({ pid, wslReap }: LaunchedProcess): Promise<boolean> {
+  if (wslReap) return reapWslGroup(wslReap, pid);
+  if (!isWindows) return Promise.resolve(true);
+  return new Promise((resolve) => windowsTreeKillDeps.taskkill(pid, (error) => resolve(!error || error.code === 128)));
+}
+
 /**
  * Reap a WSL-bridged agent. taskkill on the wsl.exe relay only drops the Windows-side
  * host; the real agent (and any children it spawned) run as a Linux process group

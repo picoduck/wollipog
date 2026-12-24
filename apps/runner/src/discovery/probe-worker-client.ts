@@ -8,7 +8,7 @@ import type { CodexProbeObserver } from "../codex-probe.js";
 import { createWorkerProviderContainment, type ProviderContainmentHandle, type WorkerProviderContainment } from "../linux-cgroup.js";
 import { terminatePosixProcessesByMarker } from "../posix-process-tree.js";
 import { currentProviderHomeRunnerMarker } from "../provider-home-lease-evidence.js";
-import { trackPendingKill } from "../spawn.js";
+import { endLostProcess, trackPendingKill, type LaunchedProcess } from "../spawn.js";
 import type { AcpInitializeProbeInput, AcpInitializeProbeResult } from "./acp-probe.js";
 import type { PiRpcDiscoveryResult } from "./pi-rpc.js";
 import type { ExecOptions, ExecResult, ProbeOutcome, ProbeReport } from "./probe-exec.js";
@@ -44,6 +44,8 @@ export type ProbeWorkerRequest =
 export type ProbeWorkerReply =
   | { kind: "settled"; id: number; report: ProbeReport; proven: boolean; value?: unknown;
       error?: { message: string; code?: unknown }; sentAt: bigint }
+  /** Sent as soon as a process exists, so that it can be ended if this worker dies. */
+  | { kind: "launched"; id: number; process: LaunchedProcess }
   | { kind: "stopped"; complete: boolean };
 
 /** The probe ended without a value: it was cancelled, or its worker died. `outcome` is typed. */
@@ -94,6 +96,8 @@ export class DiscoveryProbeHost {
   private containment: WorkerProviderContainment | null | undefined;
   /** Shared with the current worker only, so one that died while launching cannot block the next. */
   private launchGate = createProbeLaunchGate();
+  /** What the current worker launched for each probe that has not settled. */
+  private launched = new Map<number, LaunchedProcess[]>();
   private stopped = false;
   private readonly pending = new Map<number, Pending>();
   private nextId = 0;
@@ -173,14 +177,22 @@ export class DiscoveryProbeHost {
     if (this.worker) return this.worker;
     this.launchGate = createProbeLaunchGate();
     const worker = this.worker = this.factory({ launchGate: this.launchGate });
+    const launched = this.launched = new Map<number, LaunchedProcess[]>();
     worker.unref();
-    worker.on("message", (reply: ProbeWorkerReply) => { if (this.worker === worker) this.receive(reply); });
+    worker.on("message", (reply: ProbeWorkerReply) => {
+      // Also read after this worker was given up: Node still delivers what it had sent before it ended.
+      if (reply.kind === "launched") launched.set(reply.id, [...launched.get(reply.id) ?? [], reply.process]);
+      else {
+        if (reply.kind === "settled") launched.delete(reply.id);
+        if (this.worker === worker) this.receive(reply);
+      }
+    });
     worker.on("error", () => { if (this.worker === worker) this.fail("discovery probe worker crashed"); });
     worker.on("exit", () => { if (this.worker === worker) this.fail("discovery probe worker exited"); });
     return worker;
   }
 
-  private receive(reply: ProbeWorkerReply): void {
+  private receive(reply: Exclude<ProbeWorkerReply, { kind: "launched" }>): void {
     if (reply.kind === "stopped") {
       this.containment?.releaseIfEmpty();
       this.stopping?.resolve(reply.complete);
@@ -204,12 +216,12 @@ export class DiscoveryProbeHost {
   /** The worker is gone, but processes it launched may not be. Ending them is cleanup, not a tree
    * proof for any one probe, so every affected provider-HOME reference stays retained. */
   private fail(reason: string): void {
-    const { worker, containment } = this;
+    const { worker, containment, launched } = this;
     this.worker = undefined;
     this.containment = undefined;
     const lost = [...this.pending.keys()].map((id) => this.take(id)!);
     this.log(JSON.stringify({ event: "discovery_probe_worker_failed", reason, pending: lost.length }));
-    const ended = endLostProbes(worker, containment, lost.map((entry) => entry.descendantMarker)).catch(() => false);
+    const ended = endLostProbes(worker, containment, lost.map((entry) => entry.descendantMarker), launched).catch(() => false);
     trackPendingKill(ended);
     for (const entry of lost) entry.settle(undefined);
     if (this.stopping) void ended.then((complete) => this.stopping!.resolve(complete && lost.length === 0));
@@ -225,12 +237,15 @@ export class DiscoveryProbeHost {
 
 async function endLostProbes(
   worker: Worker | undefined, containment: WorkerProviderContainment | null | undefined, markers: string[],
+  launched: ReadonlyMap<number, LaunchedProcess[]>,
 ): Promise<boolean> {
   // A worker that is still running could launch more behind the sweep.
   await worker?.terminate();
   // The markers also find a launcher that has not joined the cgroup yet. The cgroup also finds a
   // descendant that dropped its markers. Without cgroups, such a descendant is out of reach.
-  const swept = await Promise.all(markers.map((marker) => terminatePosixProcessesByMarker(marker)));
+  // Windows and WSL have neither, so the worker reported how to end what it launched there.
+  const swept = await Promise.all([...markers.map((marker) => terminatePosixProcessesByMarker(marker)),
+    ...[...launched.values()].flat().map(endLostProcess)]);
   const contained = await (containment?.terminate() ?? true);
   return contained && swept.every(Boolean);
 }

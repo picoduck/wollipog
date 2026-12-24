@@ -36,13 +36,23 @@ interface ResolvedContainerRuntime extends ResolvedBinary {
   unavailableReason?: string;
 }
 
+type RunClient = ContainerTargetDeps["run"];
+
+/** Every client except a removal goes through here. A discovery pass can continue after shutdown
+ * began, and must not start another container then. */
+function untilStopped(execute: RunClient, stopped: () => boolean = discoveryStopped): RunClient {
+  return async (...args) => stopped() ? { code: 1, stdout: "", stderr: "runner is stopping" } : await execute(...args);
+}
+
 /** Probe the selected command, not its basename: `docker` may exec Podman or use a
  * Podman Docker-compatible API endpoint. No container is launched by these probes. */
 export async function resolveContainerRuntime(
   configured: RunnerContainerTarget["runtime"],
   resolve: (name: string) => Promise<ResolvedBinary | null> = resolveNative,
-  execute: ContainerTargetDeps["run"] = run,
+  client: RunClient = run,
+  stopped?: () => boolean,
 ): Promise<ResolvedContainerRuntime | null> {
+  const execute = untilStopped(client, stopped);
   const runtime = await resolve(configured);
   if (!runtime) return null;
   const prefix = runtime.launch.args;
@@ -362,14 +372,8 @@ export class ContainerTargetRegistry {
   private readonly runtimeCleanup = new Map<string, Promise<string | null>>();
   private readonly runnerKey: string;
   private readonly warnLegacyContainerLabels: (message: string) => void;
+  private readonly inspect: RunClient;
   private warnedLegacyContainerLabels = false;
-
-  /** Every client except a removal goes through here. A discovery pass can continue after shutdown
-   * began, and must not start another container then. */
-  private async inspect(...args: Parameters<ContainerTargetDeps["run"]>): Promise<ExecResult> {
-    if ((this.deps.stopped ?? discoveryStopped)()) return { code: 1, stdout: "", stderr: "runner is stopping" };
-    return await this.deps.run(...args);
-  }
 
   private podmanDefaultsSafe(): boolean {
     return this.deps.podmanDefaultsSafe?.() ?? podmanDefaultsSafe();
@@ -382,6 +386,7 @@ export class ContainerTargetRegistry {
     private readonly deps: ContainerTargetDeps = defaultDeps,
   ) {
     this.runnerKey = createHash("sha256").update(runnerId).digest("hex").slice(0, 20);
+    this.inspect = untilStopped((...args) => deps.run(...args), deps.stopped);
     this.warnLegacyContainerLabels = deps.warnLegacyContainerLabels ?? defaultDeps.warnLegacyContainerLabels!;
   }
 
