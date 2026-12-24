@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "@wollipog/test-support/bounded-child-process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -80,13 +82,40 @@ test("a command on the main thread that finishes in time survives the same stall
 });
 
 for (const isolated of [true, false]) {
-  test(`a command that exits just after its deadline is late ${isolated ? "in the worker" : "on the main thread"}`, async () => {
+  test(`without a stall, a command that exits just after its deadline is late ${isolated ? "in the worker" : "on the main thread"}`, async () => {
     if (isolated) await warmWorker();
     // Counted from the process's own start, which a slow host cannot separate from the probe's.
     const result = await run(process.execPath, ["-e", "while (performance.now() < 1150);"], { timeoutMs: 1_000, isolated });
     assert.equal(result.timedOut, true);
   });
 }
+
+test("after a stall of the worker itself, exited commands complete and a running tree is timed out and ended", posixOnly, async (t) => {
+  const directory = scratch(t);
+  const entry = fileURLToPath(new URL("./probe-worker.ts", import.meta.url));
+  // Two seconds after the first request, nothing runs in the worker for four seconds.
+  const host = new DiscoveryProbeHost((workerData) => new Worker(`
+    require("node:worker_threads").parentPort.once("message", () => setTimeout(() => {
+      require("node:fs").writeFileSync(${JSON.stringify(join(directory, "stalled"))}, "");
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 4000);
+    }, 2000));
+    require(${JSON.stringify(createRequire(import.meta.url).resolve("tsx/cjs"))});
+    require(${JSON.stringify(entry)});`, { eval: true, execArgv: [], env: SHARE_ENV, workerData }), undefined, () => {});
+  t.after(() => host.shutdown());
+  const pids = join(directory, "pids.json");
+  const probe = (script: string) => host.run("exec", { command: process.execPath, tracked: true, args: ["-e", script],
+    options: { timeoutMs: 4_000, maxBuffer: 1_024, env: { ...process.env, PIDS: pids } } }, { timeoutMs: 4_000, owned: true });
+  const exitAt = (ms: number) => `setTimeout(() => console.log(String(require("node:fs").existsSync(${JSON.stringify(join(directory, "stalled"))}))), ${ms})`;
+  const [inTime, afterDeadline, hung] = await Promise.all([probe(exitAt(2_800)), probe(exitAt(4_300)), probe(HANGING_TREE)]);
+  // The second is the documented limit: its exit cannot be told from the first one's.
+  for (const { value, report } of [inTime, afterDeadline]) {
+    assert.equal(value.stdout.trim(), "true", "it was still running when the stall began");
+    assert.deepEqual([report.outcome, report.exitCode, value.timedOut], ["completed", 0, undefined]);
+  }
+  assert.deepEqual([hung.report.outcome, hung.value.timedOut], ["timed_out", true]);
+  assert.equal(hung.value.provenProcessTreeExit, true);
+  for (const pid of JSON.parse(readFileSync(pids, "utf8")) as number[]) assert.equal(alive(pid), false, "the hung tree was ended");
+});
 
 test("a command that ignores its termination still settles soon after its deadline", posixOnly, async (t) => {
   const pidFile = join(scratch(t), "pid");
@@ -382,4 +411,49 @@ test("a lookup does not outlive a worker that died", posixOnly, async (t) => {
   await worker!.terminate();
   await rejected;
   await eventually(() => !alive(Number(readFileSync(pidFile, "utf8"))), "the lookup was left running");
+});
+
+// On native Windows the main thread ends nothing by process ID. The Windows Job around an interactive
+// probe, and the one Node puts its own children in, close with the runner instead.
+test("nothing a lost worker launched outlives the runner", { timeout: 90_000 }, async (t) => {
+  const directory = scratch(t);
+  const file = (name: string) => JSON.stringify(join(directory, name));
+  const beat = (name: string) => `setInterval(() => require("node:fs").appendFileSync(${file(name)}, "."), 100);`;
+  const provider = `${beat("provider")} require("node:child_process").spawn(process.execPath, ["-e", ${JSON.stringify(beat("helper"))}], { stdio: "ignore" });`;
+  const names = ["provider", "helper", "command"];
+  const sizes = () => names.map((name) => statSync(join(directory, name), { throwIfNoEntry: false })?.size ?? 0);
+  const runner = spawn(process.execPath, ["--import", "tsx", "-e", `
+    const load = (path) => import(path);
+    Promise.all([load(${JSON.stringify(new URL("./probe-worker-client.ts", import.meta.url).href)}),
+      load(${JSON.stringify(new URL("../spawn.ts", import.meta.url).href)})]).then(async ([client, { waitForPendingKills }]) => {
+      let worker;
+      const host = new client.DiscoveryProbeHost((data) => worker = client.createProbeWorker(data));
+      const lost = [
+        host.run("pi-rpc", { launch: { command: process.execPath, args: ["-e", ${JSON.stringify(provider)}, "--"] },
+          context: { kind: "native" }, timeoutMs: 60000 }, { timeoutMs: 60000, owned: false }),
+        host.run("exec", { command: process.execPath, tracked: false, args: ["-e", ${JSON.stringify(beat("command"))}],
+          options: { timeoutMs: 60000, maxBuffer: 1024, env: { ...process.env } } }, { timeoutMs: 60000, owned: false }),
+      ].map((probe) => probe.catch(() => {}));
+      process.stdin.once("data", async () => {
+        await worker.terminate();
+        await Promise.all(lost);
+        await waitForPendingKills(10000);
+        console.log("LOST");
+      });
+    });`], { stdio: ["pipe", "pipe", "inherit"] });
+  t.after(() => { runner.kill("SIGKILL"); });
+  const exited = once(runner, "exit");
+  for (const end = performance.now() + 45_000; !sizes().every((size) => size > 0); await delay(50)) {
+    assert.ok(performance.now() < end, `not everything started: ${sizes().join()}`);
+  }
+  runner.stdin.write("lose the worker\n");
+  await Promise.race([once(runner.stdout, "data"), exited.then(() => assert.fail("the runner stopped early"))]);
+  runner.kill("SIGKILL");
+  await exited;
+  let before = sizes();
+  for (const end = performance.now() + 15_000; ; before = sizes()) {
+    await delay(1_000);
+    if (sizes().join() === before.join()) break;
+    assert.ok(performance.now() < end, "something outlived the runner");
+  }
 });

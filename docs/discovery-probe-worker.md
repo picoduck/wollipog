@@ -18,9 +18,15 @@ Other commands stay on the main thread, including container runtime checks and t
 check of a configured provider account. Their deadlines use `startProcessDeadline()`
 (`apps/runner/src/process-deadline.ts`), which reads an exit that is already pending before it ends
 the command. A stall therefore cannot turn a finished command into a timeout there either, but it can
-delay ending one that hangs. A command still running at that point is late, even if it exits a moment
-later. Node does not say when a process exited, so an exit seen after a stall across the deadline
-counts as in time, on either thread. One that ignores its termination is killed two seconds later, and its caller is answered.
+delay ending one that hangs. A command that ignores its termination is killed two seconds later, and
+its caller is answered.
+
+**Limit.** If the thread that watches a command is stalled across its deadline, an exit that really
+happened after the deadline can be accepted as in time. Node gives no exit time, so once the stall
+ends such an exit looks the same as one that came in time. Rejecting both would bring the false
+timeout back. This holds for the main thread and for the worker, which only its own synchronous
+launches and cleanup steps can stall. A command that is still running when the stall ends is timed
+out and ended, and its tree is cleaned up as after any other timeout.
 
 Once the runner is stopping, container checks start no further client except to remove a container.
 
@@ -33,7 +39,7 @@ A probe ends with a typed `ProbeReport` (`probe-exec.ts`). `run()` returns it as
 
 | Outcome | Meaning |
 | --- | --- |
-| `completed` | The process exited by itself in time. `exitCode` says how. |
+| `completed` | The process exited by itself in time, subject to the limit above. `exitCode` says how. |
 | `timed_out` | It was still running at its deadline and was terminated. |
 | `spawn_failed` | The command never started. |
 | `output_limit` | It was terminated for exceeding its output bound. |
@@ -62,11 +68,15 @@ never contains a path, argument, environment value or output.
   and treats it as a worker failure.
 - **Worker failure.** A crash, or no reply within a minute after a probe's deadline, ends the worker.
   Once it has stopped, the main thread ends what it launched: by marker on Linux and macOS, then
-  everything left in the worker's cgroup. Windows and WSL have neither, so the worker reports each
-  process as it launches it, with what is needed to end its tree or its group in the distribution. The next probe gets a new worker. This is cleanup, not proof
+  everything left in the worker's cgroup. An interactive WSL probe has neither, so the main thread
+  names the file that records its process group before the launch, and ends that group itself unless
+  the worker has reported it gone. On native Windows nothing is ended by process ID, which could by
+  then belong to another program. An interactive probe's tree ends with the runner, through its
+  Windows Job, and so does a command's root process. The next probe gets a new worker. This is cleanup, not proof
   for one probe, so the affected lease stays held. Without a delegated cgroup, a helper that dropped
   its markers and lost its parent is out of reach.
-- **Windows and WSL.** `run()` ends only the root process at a deadline, as before.
+- **Windows and WSL.** `run()` ends only the root process at a deadline, as before. For a command in
+  WSL that is the `wsl.exe` relay.
 
 ## Verification
 

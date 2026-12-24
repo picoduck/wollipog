@@ -8,10 +8,10 @@ const EXITED_OUTPUT_GRACE_MS = 250;
  * that has not exited by then is late, and `expire` runs at once. One that has gets a moment for its
  * remaining output. The caller cancels the deadline when the process closes.
  *
- * Node does not say when a process exited. If this thread was stalled across the deadline, an exit
- * seen afterwards may have come just before or just after it. That exit counts as in time: the
- * process ended by itself and its answer is real, while a false timeout reports a working
- * installation as broken. A thread that was not stalled has no such doubt. */
+ * Limit: if this thread was stalled across the deadline, an exit that really happened after the
+ * deadline, but before the stall ended, is accepted. Node gives no exit time, so it looks the same
+ * as one that came in time. Rejecting both would report a command that finished in time as timed
+ * out. A process still running when the stall ends is timed out and ended. */
 export function startProcessDeadline(
   child: { readonly exitCode: number | null; readonly signalCode: string | null }, expire: () => void, timeoutMs: number,
 ): () => void {

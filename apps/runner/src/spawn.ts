@@ -151,6 +151,9 @@ export interface SpawnAgentOptions {
    * subscription session to API billing).
    */
   scrubInheritedEnv?: string[];
+  /** WSL only: where the group leader records its PGID, for a caller that must be able to end the
+   * group even if the launching thread dies. A Linux path that no other launch uses. */
+  wslPidfile?: string;
   /** Native Windows only: bypass cmd.exe when the caller already resolved a real executable. */
   windowsShell?: boolean;
   isolation?: SpawnIsolation;
@@ -846,7 +849,7 @@ export function spawnAgent(opts: SpawnAgentOptions): AgentProcess {
     // script text. If setsid is missing we fall back to a plain exec (no pidfile) so
     // launch still works — killTree then degrades to the relay-only kill, like a native
     // shim.
-    const pidfile = `/tmp/wollipog-${process.pid}-${threadId}-${++pgidSeq}.pgid`;
+    const pidfile = opts.wslPidfile ?? `/tmp/wollipog-${process.pid}-${threadId}-${++pgidSeq}.pgid`;
     const innerCommand = file;
     file = "wsl.exe";
     args = buildWslArgs(distro, opts.cwd, pidfile, {
@@ -1427,27 +1430,15 @@ export function killTree(child: AgentProcess): void {
   trackPendingKill(killTreeAndWait(child));
 }
 
-/** What another thread needs to end a process whose own thread died with its handle. */
-export interface LaunchedProcess {
-  pid: number;
-  wslReap?: WslReapInfo;
-}
-
-/** End a process launched by a thread that has stopped. False means it may still run. POSIX trees
- * have no use for this: their markers and cgroup find them, and a PID alone proves nothing. */
-export function endLostProcess({ pid, wslReap }: LaunchedProcess): Promise<boolean> {
-  if (wslReap) return reapWslGroup(wslReap, pid);
-  if (!isWindows) return Promise.resolve(true);
-  return new Promise((resolve) => windowsTreeKillDeps.taskkill(pid, (error) => resolve(!error || error.code === 128)));
-}
-
 /**
  * Reap a WSL-bridged agent. taskkill on the wsl.exe relay only drops the Windows-side
  * host; the real agent (and any children it spawned) run as a Linux process group
  * inside the distro. Read the leader's PGID from the pidfile the launch wrapper wrote,
  * signal the whole group (TERM, then KILL after ~2s), drop the relay, and clean up.
+ * Without a relay PID only the group is ended, and the relay follows it. Pass one only while this
+ * thread still holds the relay's process handle: Windows can otherwise have reused the PID.
  */
-function reapWslGroup(reap: WslReapInfo, relayPid: number): Promise<boolean> {
+export function reapWslGroup(reap: WslReapInfo, relayPid?: number): Promise<boolean> {
   const { distro, pidfile } = reap;
 
   // Shutdown must be able to wait until the in-distro kill sequence has actually run —
@@ -1463,7 +1454,7 @@ function reapWslGroup(reap: WslReapInfo, relayPid: number): Promise<boolean> {
 
   // Drop the Windows-side relay regardless — frees the wsl.exe host and gives a
   // well-behaved agent stdio EOF even if the in-distro kill below can't run.
-  execFile("taskkill", ["/pid", String(relayPid), "/T", "/F"], () => {
+  if (relayPid !== undefined) execFile("taskkill", ["/pid", String(relayPid), "/T", "/F"], () => {
     /* relay may already be gone */
   });
 

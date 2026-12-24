@@ -7,6 +7,7 @@ import { discoveryProbeCancelled, DiscoveryStoppedError, launchDiscoveryProbe } 
 
 /** How a probe ended, as seen by the thread that ran it.
  * - `completed`: the process exited by itself in time. `exitCode` says how; nonzero is still an answer.
+ *   After a stall of that thread, an exit somewhat past the deadline counts too (`startProcessDeadline`).
  * - `timed_out`: still running at its deadline, then terminated.
  * - `spawn_failed`: the command never started, so it says nothing about the installation's contents.
  * - `output_limit`: terminated for exceeding its output bound.

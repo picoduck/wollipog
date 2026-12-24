@@ -3,7 +3,7 @@ import { adoptProviderContainment } from "../linux-cgroup.js";
 import { PiRpcRequestTimeoutError } from "../pi-rpc-peer.js";
 import { adoptProviderHomeRunnerMarker } from "../provider-home-lease-evidence.js";
 import { WORKTREE_DESCENDANT_MARKER_ENV } from "../posix-process-tree.js";
-import { killTree, waitForPendingKills, type AgentProcess, type LaunchedProcess, type SpawnAgentOptions } from "../spawn.js";
+import { killTree, waitForPendingKills, type AgentProcess, type SpawnAgentOptions } from "../spawn.js";
 import { probeAcpInitialize } from "./acp-probe.js";
 import { queryClaudeModels, queryCodexAppServerModels } from "./models.js";
 import { probePiRpcInThread } from "./pi-rpc.js";
@@ -28,15 +28,15 @@ class InteractiveProbe {
   private failure: ProbeOutcome | undefined;
   proof: Promise<boolean> = Promise.resolve(false);
 
-  constructor(private readonly runtime: ProbeRuntime, private readonly launched: (child: AgentProcess) => void) {}
+  constructor(private readonly runtime: ProbeRuntime) {}
 
   readonly deps = {
     spawn: (options: SpawnAgentOptions): AgentProcess => {
       this.startedAt = performance.now();
       let child: AgentProcess;
-      try { child = spawnDiscoveryProbe({ ...options, descendantMarker: this.runtime.descendantMarker }); }
+      try { child = spawnDiscoveryProbe({ ...options, descendantMarker: this.runtime.descendantMarker,
+        wslPidfile: this.runtime.wslPidfile }); }
       catch (error) { this.spawnFailed = true; throw error; }
-      this.launched(child);
       this.child = child;
       child.once("error", () => { if (!child.pid) this.spawnFailed = true; });
       child.once("exit", (code) => {
@@ -53,6 +53,9 @@ class InteractiveProbe {
     },
     onProcess: (proof: Promise<boolean>): void => { this.proof = proof; },
   };
+
+  /** Resolves once a WSL group has had its SIGKILL, which can be seconds after the answer. */
+  async reaped(): Promise<void> { await this.child?.wslReapCompletion; }
 
   failed(error: unknown): void {
     this.failure = error instanceof ProbeDeadlineError || error instanceof PiRpcRequestTimeoutError ? "timed_out" : "protocol_failed";
@@ -87,7 +90,7 @@ const interactive: { [N in Exclude<DiscoveryProbeName, "exec">]: Handler<N> } = 
 type Settled = Omit<Extract<ProbeWorkerReply, { kind: "settled" }>, "kind" | "id" | "sentAt">;
 
 async function execute(
-  { name, input, runtime }: Extract<ProbeWorkerRequest, { kind: "probe" }>, launched: (child: AgentProcess) => void,
+  { name, input, runtime }: Extract<ProbeWorkerRequest, { kind: "probe" }>, reaped: () => void,
 ): Promise<Settled> {
   if (name === "exec") {
     const { command, args, options, tracked } = input as DiscoveryProbeJobs["exec"]["input"];
@@ -96,14 +99,10 @@ async function execute(
       ? await execTracked(command, args, options, runtime.descendantMarker)
       : await execUntracked(command, args, { ...options, env: { ...options.env,
         // Lets the main thread end the lookup if this worker dies.
-        [WORKTREE_DESCENDANT_MARKER_ENV]: runtime.descendantMarker } }, (spawn) => {
-        const child = launchDiscoveryProbe(spawn);
-        launched(child);
-        return child;
-      });
+        [WORKTREE_DESCENDANT_MARKER_ENV]: runtime.descendantMarker } }, launchDiscoveryProbe);
     return { value, report, proven: value.provenProcessTreeExit === true };
   }
-  const probe = new InteractiveProbe(runtime, launched);
+  const probe = new InteractiveProbe(runtime);
   const run = interactive[name] as Handler<typeof name>;
   try {
     const value = await run(input as never, probe);
@@ -116,6 +115,8 @@ async function execute(
     // Error subclasses do not survive structured cloning; callers classify by message and RPC code.
     return { error: { message: error instanceof Error ? error.message : String(error),
       code: (error as { code?: unknown } | undefined)?.code }, proven: await probe.proof, report: probe.report() };
+  } finally {
+    if (runtime.wslPidfile) void probe.reaped().then(reaped, reaped);
   }
 }
 
@@ -143,9 +144,7 @@ function runDiscoveryProbeWorker(): void {
           adoptProviderContainment(message.runtime.owned.containment);
         } catch (error) { return failed("spawn_failed", error); }
       }
-      return await execute(message, ({ pid, wslReap }) => {
-        if (pid) send({ kind: "launched", id: message.id, process: { pid, ...(wslReap ? { wslReap } : {}) } satisfies LaunchedProcess });
-      });
+      return await execute(message, () => send({ kind: "reaped", id: message.id }));
     };
     void start().catch((error: unknown) => failed("protocol_failed", error))
       .then((settled) => send({ kind: "settled", id: message.id, ...settled, sentAt: process.hrtime.bigint() }));
