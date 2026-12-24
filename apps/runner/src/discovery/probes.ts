@@ -26,16 +26,18 @@ export function adoptProbeLaunchGate(gate: Int32Array): void {
   launchGate = gate;
 }
 
-/** Stop another thread from launching. When this returns, a launch that was in progress has
- * finished, so its process exists and the shutdown message will find it, and no other can begin.
+/** Stop another thread from launching. True means that no launch is in progress: one that was has
+ * finished, so its process exists and the shutdown message will find it. False means that one is
+ * stuck, and the caller must stop that thread. No other launch can begin in either case.
  * This blocks the calling thread, which is acceptable only because the runner is stopping. */
-export function closeProbeLaunchGate(gate: Int32Array): void {
+export function closeProbeLaunchGate(gate: Int32Array): boolean {
   Atomics.or(gate, 0, STOPPED);
   const deadline = performance.now() + LAUNCH_IN_PROGRESS_WAIT_MS;
   for (let left = LAUNCH_IN_PROGRESS_WAIT_MS; left > 0; left = deadline - performance.now()) {
-    if ((Atomics.load(gate, 0) & LAUNCHING) === 0) return;
+    if ((Atomics.load(gate, 0) & LAUNCHING) === 0) return true;
     Atomics.wait(gate, 0, LAUNCHING | STOPPED, left);
   }
+  return false;
 }
 
 export function discoveryStopped(): boolean {

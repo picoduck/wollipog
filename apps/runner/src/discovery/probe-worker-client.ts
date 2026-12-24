@@ -155,12 +155,18 @@ export class DiscoveryProbeHost {
     if (this.stopping) return this.stopping.promise;
     this.stopped = true;
     if (!this.worker) return Promise.resolve(true);
-    closeProbeLaunchGate(this.launchGate);
+    const launchesEnded = closeProbeLaunchGate(this.launchGate);
     let resolve!: (complete: boolean) => void;
     this.stopping = { promise: new Promise<boolean>((done) => { resolve = done; }), resolve: (complete) => resolve(complete) };
-    this.worker.ref();
-    this.worker.postMessage({ kind: "shutdown" } satisfies ProbeWorkerRequest);
-    return this.stopping.promise;
+    const { promise } = this.stopping;
+    // Terminating stops the worker's code before this returns, so a stuck launch cannot go on to
+    // create its process. One that the system was already creating is swept once the worker is gone.
+    if (!launchesEnded) this.fail("discovery probe worker was stuck in a launch at shutdown");
+    else {
+      this.worker.ref();
+      this.worker.postMessage({ kind: "shutdown" } satisfies ProbeWorkerRequest);
+    }
+    return promise;
   }
 
   private start(): Worker {

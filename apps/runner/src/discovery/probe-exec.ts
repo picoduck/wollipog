@@ -52,6 +52,10 @@ export interface ExecOptions {
 
 type Observed = ExecResult & { probe: ProbeReport };
 
+/** How long a command may take to react to SIGTERM at its deadline, and then to SIGKILL. */
+const KILL_AFTER_MS = 2_000;
+const ABANDON_AFTER_MS = 1_000;
+
 const elapsed = (from: number, to = performance.now()) => Math.max(0, Math.round(to - from));
 
 export function cancelledExecResult(): Observed {
@@ -59,7 +63,8 @@ export function cancelledExecResult(): Observed {
     probe: { outcome: "cancelled", exitCode: null, executionMs: 0, deliveryDelayMs: 0 } };
 }
 
-/** execFile as a promise that never rejects. It owns only the root process. `launch` runs the spawn. */
+/** execFile as a promise that never rejects. It owns only the root process. `launch` runs the spawn.
+ * It settles within seconds of the deadline, even if the command ignores its termination. */
 export function execUntracked(
   file: string, args: string[], opts: ExecOptions, launch: (spawn: () => AgentProcess) => AgentProcess = (spawn) => spawn(),
 ): Promise<Observed> {
@@ -74,6 +79,7 @@ export function execUntracked(
       return;
     }
     let cancelDeadline: (() => void) | undefined;
+    let escalation: NodeJS.Timeout | undefined;
     let expired = false;
     const spawn = () => execFile(
       spec.file,
@@ -89,6 +95,7 @@ export function execUntracked(
       },
       (err, stdout, stderr) => {
         cancelDeadline?.();
+        clearTimeout(escalation);
         if (discoveryProbeCancelled(child)) {
           const result = cancelledExecResult();
           resolve({ ...result, probe: { ...result.probe, executionMs: elapsed(startedAt) } });
@@ -119,12 +126,17 @@ export function execUntracked(
         probe: { outcome: "spawn_failed", exitCode: null, executionMs: 0, deliveryDelayMs: 0 } });
       return;
     }
-    if (opts.timeoutMs > 0) cancelDeadline = startProcessDeadline(() => {
+    if (opts.timeoutMs > 0) cancelDeadline = startProcessDeadline(child, () => {
       expired = true;
       // As execFile's own timeout does: a descendant that kept the pipes must not delay the result.
       child.stdout?.destroy();
       child.stderr?.destroy();
       child.kill();
+      escalation = setTimeout(() => {
+        child.kill("SIGKILL");
+        escalation = setTimeout(() => resolve({ code: 1, stdout: "", stderr: "", timedOut: true,
+          probe: { outcome: "timed_out", exitCode: null, executionMs: elapsed(startedAt), deliveryDelayMs: 0 } }), ABANDON_AFTER_MS);
+      }, KILL_AFTER_MS);
     }, opts.timeoutMs);
   });
 }
@@ -161,7 +173,7 @@ export async function execTracked(
         probe: { outcome, exitCode: outcome === "completed" ? child.exitCode : null,
           executionMs: elapsed(startedAt, exitedAt), deliveryDelayMs: 0 } });
     };
-    const cancelDeadline = startProcessDeadline(() => finish("timed_out", { code: 1, timedOut: true }), opts.timeoutMs);
+    const cancelDeadline = startProcessDeadline(child, () => finish("timed_out", { code: 1, timedOut: true }), opts.timeoutMs);
     for (const [index, stream, chunks] of [[0, child.stdout, stdout], [1, child.stderr, stderr]] as const) {
       stream?.on("data", (chunk: Buffer) => {
         if (settled) return;

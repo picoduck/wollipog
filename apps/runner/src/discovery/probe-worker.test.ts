@@ -79,6 +79,27 @@ test("a command on the main thread that finishes in time survives the same stall
   assert.equal(late.code, 1);
 });
 
+for (const isolated of [true, false]) {
+  test(`a command that exits just after its deadline is late ${isolated ? "in the worker" : "on the main thread"}`, async () => {
+    if (isolated) await warmWorker();
+    const exitAt = Date.now() + 1_120;
+    const result = await run(process.execPath, ["-e", `while (Date.now() < ${exitAt});`], { timeoutMs: 1_000, isolated });
+    assert.equal(result.timedOut, true);
+  });
+}
+
+test("a command that ignores its termination still settles soon after its deadline", posixOnly, async (t) => {
+  const pidFile = join(scratch(t), "pid");
+  const startedAt = performance.now();
+  const result = await Promise.race([
+    run(process.execPath, ["-e", `process.on("SIGTERM", () => {});
+      require("node:fs").writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));setTimeout(() => {}, 15000)`], { timeoutMs: 1_000 }),
+    delay(8_000, undefined, { ref: false }),
+  ]);
+  assert.equal(result?.timedOut, true, `not settled after ${Math.round(performance.now() - startedAt)} ms`);
+  assert.equal(alive(Number(readFileSync(pidFile, "utf8"))), false);
+});
+
 test("an interactive Pi probe answers although the main loop was blocked past its deadline", async () => {
   await warmWorker();
   const fixture = fileURLToPath(new URL("../drivers/fixtures/fake-pi-rpc.mjs", import.meta.url));
@@ -263,39 +284,64 @@ for (const [name, tracked, script] of [
   });
 }
 
-/** The real worker, held between its first look at the shutdown flag and the launch itself. */
-function workerHeldBeforeLaunch(launchGate: Int32Array, hold: Int32Array): Worker {
+/** The real worker, held just before it asks to launch, or inside the launch. `state` is what the
+ * hold is doing (1: held, 2: released), then how many processes the worker created. */
+function heldWorker(launchGate: Int32Array, state: Int32Array, where: "before" | "during"): Worker {
   const entry = fileURLToPath(new URL("./probe-worker.ts", import.meta.url));
   return new Worker(`
-    const { parentPort, workerData: { hold } } = require("node:worker_threads");
+    const { parentPort, workerData: { state, where } } = require("node:worker_threads");
+    const { ChildProcess } = require("node:child_process");
+    const { spawn } = ChildProcess.prototype;
+    ChildProcess.prototype.spawn = function (options) { Atomics.add(state, 1, 1); return spawn.call(this, options); };
+    const hold = () => { Atomics.store(state, 0, 1); Atomics.wait(state, 0, 1, 10000); };
     // Registered first, so it is in place before the worker handles the same request.
     parentPort.once("message", () => {
       // Both ways to run a command, tracked and (on Windows) not, read the clock just before launching.
-      performance.now = () => { delete performance.now; Atomics.store(hold, 0, 1); Atomics.wait(hold, 0, 1, 10000); return performance.now(); };
+      if (where === "before") performance.now = () => { delete performance.now; hold(); return performance.now(); };
+      else {
+        const { compareExchange } = Atomics;
+        Atomics.compareExchange = (...args) => { Atomics.compareExchange = compareExchange; const was = compareExchange(...args); hold(); return was; };
+      }
     });
     require(${JSON.stringify(createRequire(import.meta.url).resolve("tsx/cjs"))});
-    require(${JSON.stringify(entry)});`, { eval: true, execArgv: [], env: SHARE_ENV, workerData: { launchGate, hold } });
+    require(${JSON.stringify(entry)});`, { eval: true, execArgv: [], env: SHARE_ENV, workerData: { launchGate, state, where } });
 }
 
 for (const [name, tracked] of [["provider command", true], ["lookup", false]] as const) {
-  test(`a ${name} the worker is about to launch does not start once shutdown has returned`, async (t) => {
-    const launched = join(scratch(t), "launched");
-    const hold = new Int32Array(new SharedArrayBuffer(4));
-    const host = new DiscoveryProbeHost(({ launchGate }) => workerHeldBeforeLaunch(launchGate, hold));
-    const pending = host.run("exec", { command: process.execPath, tracked,
-      args: ["-e", `require("node:fs").writeFileSync(${JSON.stringify(launched)}, "")`],
+  const hold = (where: "before" | "during") => {
+    const state = new Int32Array(new SharedArrayBuffer(8));
+    const host = new DiscoveryProbeHost(({ launchGate }) => heldWorker(launchGate, state, where), undefined, () => {});
+    const pending = host.run("exec", { command: process.execPath, tracked, args: ["-e", ""],
       options: { timeoutMs: 20_000, maxBuffer: 1_024, env: { ...process.env } } }, { timeoutMs: 20_000, owned: false });
-    await eventually(() => Atomics.load(hold, 0) === 1, "the worker never reached the launch");
+    return { host, pending, state, held: () => eventually(() => Atomics.load(state, 0) === 1, "the worker never reached the launch"),
+      release: () => { Atomics.store(state, 0, 2); Atomics.notify(state, 0); } };
+  };
+
+  test(`a ${name} the worker is about to launch does not start once shutdown has returned`, async () => {
+    const { host, pending, state, held, release } = hold("before");
+    await held();
     const startedAt = performance.now();
     const stopped = host.shutdown();
     assert.ok(performance.now() - startedAt < 500, "shutdown waits only for a launch that has begun");
-    Atomics.store(hold, 0, 2);
-    Atomics.notify(hold, 0);
+    release();
     const { value, report } = await pending;
     assert.equal(await stopped, true);
+    assert.equal(Atomics.load(state, 1), 0, "no process was created");
     assert.equal(value.errorCode, "ECANCELED");
     assert.deepEqual([report.outcome, report.executionMs], ["cancelled", 0]);
-    assert.equal(existsSync(launched), false);
+  });
+
+  test(`a ${name} whose launch is stuck does not start once shutdown has returned`, async () => {
+    const { host, pending, state, held, release } = hold("during");
+    const failed = pending.then(({ report }) => report.outcome, (error: DiscoveryProbeError) => error.report.outcome);
+    await held();
+    const stopped = host.shutdown();
+    release();
+    const proven = await stopped;
+    const outcome = await failed;
+    assert.equal(Atomics.load(state, 1), 0, "no process was created");
+    assert.equal(outcome, "worker_failed");
+    assert.equal(proven, false, "an unfinished launch is no proof");
   });
 }
 

@@ -1,17 +1,24 @@
-/** How long an exit that is already pending may take to be read once its deadline has passed. */
-export const PENDING_EXIT_GRACE_MS = 250;
+/** How long the output of a process that has already exited may take to arrive after its deadline. */
+const EXITED_OUTPUT_GRACE_MS = 250;
 
 /** A deadline for a child process, for a thread whose event loop can stall. Returns how to cancel it.
  *
  * Node runs expired timers before it reads output and exits. After a stall, a plain timer would end
- * a command that had already finished. This one lets the loop read what is waiting first: `expire`
- * runs only after at least two complete reading passes, and the caller cancels it on exit. */
-export function startProcessDeadline(expire: () => void, timeoutMs: number): () => void {
+ * a command that had already finished. This one first lets the loop read what is waiting. A process
+ * that has not exited by then is late, and `expire` runs at once. One that has gets a moment for its
+ * remaining output. The caller cancels the deadline when the process closes. */
+export function startProcessDeadline(
+  child: { readonly exitCode: number | null; readonly signalCode: string | null }, expire: () => void, timeoutMs: number,
+): () => void {
   let cancelled = false;
-  let timer = setTimeout(() => {
-    timer = setTimeout(() => setImmediate(() => { if (!cancelled) expire(); }), PENDING_EXIT_GRACE_MS);
+  const due = () => { if (!cancelled) expire(); };
+  // Immediates run after the loop's reading phase, so every exit that was pending has been seen.
+  let timer = setTimeout(() => setImmediate(() => {
+    if (cancelled) return;
+    if (child.exitCode === null && child.signalCode === null) return due();
+    timer = setTimeout(() => setImmediate(due), EXITED_OUTPUT_GRACE_MS);
     timer.unref?.();
-  }, timeoutMs);
+  }), timeoutMs);
   timer.unref?.();
   return () => {
     cancelled = true;

@@ -628,7 +628,7 @@ class NativeProviderAuthRecovery implements ProviderAuthRecoveryController {
       child.once("error", () => finish("SPAWN_FAILED"));
       child.once("close", (code) => finish(code === 0 ? undefined : code ?? "NO_EXIT_CODE"));
       child.stdin.end();
-      cancelDeadline = startProcessDeadline(() => {
+      cancelDeadline = startProcessDeadline(child, () => {
         this.kill(child);
         finish("TIMEOUT");
       }, timeoutMs);

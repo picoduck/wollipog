@@ -18,7 +18,10 @@ Other commands stay on the main thread, including container runtime checks and t
 check of a configured provider account. Their deadlines use `startProcessDeadline()`
 (`apps/runner/src/process-deadline.ts`), which reads an exit that is already pending before it ends
 the command. A stall therefore cannot turn a finished command into a timeout there either, but it can
-delay ending one that hangs.
+delay ending one that hangs. A command still running at that point is late, even if it exits a moment
+later. One that ignores its termination is killed two seconds later, and its caller is answered.
+
+Once the runner is stopping, container checks start no further client except to remove a container.
 
 `probe-worker-client.ts` holds the main-thread side, and `probe-worker.ts` is the fixed worker entry.
 A packaged runner embeds it as `wollipog/discovery-probe-worker-v1`.
@@ -54,7 +57,8 @@ never contains a path, argument, environment value or output.
 - **Shutdown.** `shutdownDiscoveryProbes()` cancels the worker's probes and joins their cleanup to the
   daemon's bounded pending-kill drain. The two threads share a launch gate. Once shutdown
   has closed it, a queued probe never launches. It waits, for at most a second, only for a launch that
-  has already begun.
+  has already begun. If that launch is stuck, shutdown terminates the worker, so it cannot continue,
+  and treats it as a worker failure.
 - **Worker failure.** A crash, or no reply within a minute after a probe's deadline, ends the worker.
   Once it has stopped, the main thread ends what it launched: by marker on Linux and macOS, then
   everything left in the worker's cgroup. The next probe gets a new worker. This is cleanup, not proof

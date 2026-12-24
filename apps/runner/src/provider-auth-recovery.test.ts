@@ -26,6 +26,8 @@ function fakeAgentProcess(): AgentProcess {
     stdout: new PassThrough(),
     stderr: new PassThrough(),
     pid: 12345,
+    exitCode: null,
+    signalCode: null,
   }) as unknown as AgentProcess;
 }
 
@@ -450,6 +452,7 @@ test("an auth status that finished in time survives a main loop that stalled pas
   const finished = probe();
   t.mock.timers.tick(15_000);
   // What the event loop delivers after the late timer: output and exit that were already waiting.
+  Object.assign(finished.child, { exitCode: 0 });
   finished.child.stdout.write(JSON.stringify({ loggedIn: true, email: "account@example.test" }));
   await nextTask();
   finished.child.emit("close", 0, null);
@@ -458,7 +461,6 @@ test("an auth status that finished in time survives a main loop that stalled pas
 
   const hung = probe();
   t.mock.timers.tick(15_000);
-  t.mock.timers.tick(250);
   assert.equal((await hung.observation).status, "unknown");
   assert.equal(hung.kills(), 1, "a hung command is still ended");
 });
