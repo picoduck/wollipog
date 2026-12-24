@@ -437,9 +437,13 @@ test("git preflight distinguishes a non-repo from a broken context/path", { skip
     await assert.rejects(isGitRepo(join(dir, "missing")), /git preflight failed/);
     assert.equal(await provenNotGitRepository(dir), true);
     assert.equal(await provenNotGitRepository(join(dir, "missing")), false, "a failed lookup proves nothing");
+    const nested = join(dir, "packages", "app");
+    mkdirSync(nested, { recursive: true });
+    assert.equal(await provenNotGitRepository(nested), true);
     mkdirSync(join(dir, ".git"));
     assert.equal(await isGitRepo(dir), false);
     assert.equal(await provenNotGitRepository(dir), false, "a damaged .git directory still marks a repository");
+    assert.equal(await provenNotGitRepository(nested), false, "and marks every folder below it");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

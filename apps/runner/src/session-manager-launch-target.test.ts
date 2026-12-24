@@ -4,9 +4,9 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { execFileSync } from "@wollipog/test-support/bounded-child-process";
 import type { ExecutionTargetRef, RunnerToControlPlane, SessionLaunchSpec, SessionSnapshot } from "@wollipog/protocol";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import { SessionManager, type DurableCommandLifecycle } from "./session-manager.js";
 import { SessionStore, type SessionMeta } from "./session-store.js";
 
@@ -34,10 +34,13 @@ interface Harness {
   folder: string;
   store: SessionStore;
   manager: SessionManager;
-  providers: Array<{ sessionId: string; cwd: string; disposed: boolean; prompts: string[] }>;
+  providers: Array<{ cwd: string; disposed: boolean; prompts: string[] }>;
   statuses: Array<Extract<RunnerToControlPlane, { type: "session_status" }>>;
   snapshots: SessionSnapshot[];
   holdPrompts: { until?: Promise<void> };
+  holdStart: { until?: Promise<void> };
+  /** Set before a start to give its agent a close that waits. */
+  holdClose: { until?: Promise<void> };
   spec: (strategy: "in_place" | "worktree", useWorktree: boolean, sessionId?: string) => SessionLaunchSpec;
   errors: () => string[];
   /** Every checkout Git has registered for the folder, its own first. */
@@ -57,11 +60,13 @@ async function withFolder(body: (h: Harness) => Promise<void>, options: { reposi
   const statuses: Harness["statuses"] = [];
   const snapshots: Harness["snapshots"] = [];
   const holdPrompts: Harness["holdPrompts"] = {};
-  const factory = (_driver: unknown, launch: { cwd: string; env: Record<string, string> }, cb: { onPromptAccepted?: () => void }) => {
-    const provider = { sessionId: launch.env.WOLLIPOG_SESSION_ID ?? "", cwd: launch.cwd, disposed: false, prompts: [] as string[] };
+  const holdStart: Harness["holdStart"] = {};
+  const holdClose: Harness["holdClose"] = {};
+  const factory = (_driver: unknown, launch: { cwd: string }, cb: { onPromptAccepted?: () => void }) => {
+    const provider = { cwd: launch.cwd, disposed: false, prompts: [] as string[] };
     providers.push(provider);
     return {
-      pid: providers.length, initialize: async () => {}, newSession: async () => "conversation",
+      pid: providers.length, initialize: async () => { await holdStart.until; }, newSession: async () => "conversation",
       prompt: async (text: string) => {
         provider.prompts.push(text);
         cb.onPromptAccepted?.();
@@ -70,6 +75,7 @@ async function withFolder(body: (h: Harness) => Promise<void>, options: { reposi
       },
       cancel: () => {}, dispose: () => { provider.disposed = true; }, setConfig: () => {}, resolvePermission: () => false,
       agentSessionId: () => "conversation",
+      ...(holdClose.until ? { close: async () => { await holdClose.until; } } : {}),
     };
   };
   const manager = new SessionManager((message) => {
@@ -78,7 +84,7 @@ async function withFolder(body: (h: Harness) => Promise<void>, options: { reposi
   }, () => {}, store, RUNNER, undefined, factory as never, join(root, "data"), options.capacity ?? 4);
   try {
     await body({
-      root, folder, store, manager, providers, statuses, snapshots, holdPrompts,
+      root, folder, store, manager, providers, statuses, snapshots, holdPrompts, holdStart, holdClose,
       spec: (strategy, useWorktree, sessionId = SESSION) => ({
         sessionId, workspaceId: "app", workspacePath: folder, agentId: "claude", command: "claude", args: [], env: {},
         useWorktree, executionTarget: hostTarget(strategy), driver: "claude-code", context: { kind: "native" },
@@ -304,6 +310,97 @@ test("a target that no longer validates is not carried into a worktree selected 
   }, { capacity: 1 });
 });
 
+test("a refused restart gives back the slot of the queued launch it replaced", async () => {
+  await withFolder(async (h) => {
+    let path = "";
+    assert.equal(await queuedLaunch(h, h.spec("in_place", false), async () => {
+      path = (await h.manager.requestWorktree(SESSION, { baseRef: "main", branch: "fix/selected" })).worktree.path;
+      writeFileSync(join(path, "draft"), "uncommitted");
+      assert.equal(await h.manager.start(h.spec("in_place", false)), false, "the restart was sent before the selection");
+    }), false, "the replaced launch settles without an agent");
+    assert.deepEqual(h.providers, []);
+    assert.equal(h.store.readMeta(SESSION)!.status, "failed");
+    assertWorktreeKept(h, path);
+    void h.manager.start(h.spec("in_place", false, "other"));
+    await waitFor(() => h.manager.liveSessionIds().includes("other"), "the runner's only slot was never given back");
+  }, { capacity: 1 });
+});
+
+test("a refused restart ends the start it replaced and gives back its slot", async () => {
+  await withFolder(async (h) => {
+    let release!: () => void;
+    h.holdStart.until = new Promise<void>((resolve) => { release = resolve; });
+    const starting = h.manager.start(h.spec("in_place", false), "first message");
+    await waitFor(() => h.providers.length === 1, "the agent was not started");
+    assert.equal(await h.manager.start(h.spec("worktree", false)), false);
+    assert.equal(h.statuses.at(-1)!.status, "failed", "a session whose start was replaced is not left starting");
+    assert.equal(h.providers[0]!.disposed, true);
+    release();
+    assert.equal(await starting, false);
+    assert.deepEqual(h.manager.liveSessionIds(), []);
+    assert.equal(h.store.readMeta(SESSION)!.status, "failed");
+    void h.manager.start(h.spec("in_place", false, "other"));
+    await waitFor(() => h.manager.liveSessionIds().includes("other"), "the runner's only slot was never given back");
+  }, { capacity: 1 });
+});
+
+test("a refused restart leaves the slot with an agent that is still stopping", async () => {
+  await withFolder(async (h) => {
+    let closed!: () => void;
+    h.holdClose.until = new Promise<void>((resolve) => { closed = resolve; });
+    assert.equal(await h.manager.start(h.spec("in_place", false)), true);
+    h.manager.stop(SESSION);
+    const restarting = h.manager.start(h.spec("worktree", false));
+    const other = h.manager.start(h.spec("in_place", false, "other"));
+    await waitFor(() => h.statuses.some((status) => status.sessionId === "other" && status.status === "queued" ||
+      h.manager.liveSessionIds().includes("other")), "the other session was not admitted or queued");
+    assert.deepEqual(h.manager.liveSessionIds(), [], "the stopping agent still counts");
+    closed();
+    assert.equal(await restarting, false);
+    assert.match(h.errors().at(-1)!, CONFLICT);
+    assert.equal(await other, true);
+  }, { capacity: 1 });
+});
+
+test("a launch replaced while it moves to the selected worktree reports nothing for its replacement", async () => {
+  await withFolder(async (h) => {
+    let path = "";
+    let restarting: Promise<boolean> | undefined;
+    assert.equal(await queuedLaunch(h, h.spec("in_place", false), async () => {
+      path = (await h.manager.requestWorktree(SESSION, { baseRef: "main", branch: "fix/selected" })).worktree.path;
+      // The launch finds the selection, then settles its provider HOME before it starts over. The
+      // matching restart takes over there, and has only written its row when the launch continues.
+      const internals = h.manager as unknown as { launchPreparationProviderHome: () => { settle: () => Promise<void> } };
+      const preparation = internals.launchPreparationProviderHome.bind(h.manager);
+      let settles = 0;
+      internals.launchPreparationProviderHome = () => {
+        const home = preparation();
+        const settle = home.settle.bind(home);
+        home.settle = async () => {
+          await settle();
+          if (++settles !== 2) return;
+          h.statuses.length = 0;
+          await new Promise<void>((resolve) => {
+            const create = h.store.create.bind(h.store);
+            h.store.create = (meta: SessionMeta) => {
+              create(meta);
+              h.store.create = create;
+              assert.equal(meta.worktreePath, null, "the restart has not settled its folder yet");
+              resolve();
+            };
+            restarting = h.manager.start({ ...h.spec("worktree", true), controlPlaneLaunchId: "restart" });
+          });
+        };
+        return home;
+      };
+    }), false);
+    assert.equal(await restarting, true, h.errors().join("; "));
+    assert.deepEqual(h.statuses.filter((status) => status.sessionId === SESSION && status.status === "failed"), []);
+    assert.deepEqual(h.errors(), []);
+    assert.deepEqual(h.providers.map((provider) => provider.cwd), [path], "only the restart's agent starts");
+  }, { capacity: 1 });
+});
+
 test("a worktree launch runs in place only in a folder proven to hold no Git repository", async () => {
   await withFolder(async (h) => {
     assert.equal(await h.manager.start(h.spec("worktree", true)), true, h.errors().join("; "));
@@ -313,7 +410,40 @@ test("a worktree launch runs in place only in a folder proven to hold no Git rep
   }, { repository: false });
 });
 
+test("a launch stopped while Git is asked about the folder settles its receipt", { skip: process.platform === "win32" }, async () => {
+  await withFolder(async (h) => {
+    const bin = join(h.root, "bin");
+    const asked = join(h.root, "asked");
+    const answer = join(h.root, "answer");
+    const realGit = execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
+    mkdirSync(bin);
+    writeFileSync(join(bin, "git"), `#!/bin/sh
+if [ "$*" = "rev-parse --git-dir" ]; then
+  : > '${asked}'
+  while [ ! -e '${answer}' ]; do sleep 0.02; done
+fi
+exec '${realGit}' "$@"
+`);
+    chmodSync(join(bin, "git"), 0o755);
+    const path = process.env.PATH;
+    process.env.PATH = `${bin}${delimiter}${path}`;
+    try {
+      const { lifecycle, seen } = receipt();
+      const starting = h.manager.start(h.spec("worktree", true), "first message", undefined, lifecycle);
+      await waitFor(() => existsSync(asked), "the folder was not checked");
+      h.manager.stop(SESSION);
+      writeFileSync(answer, "");
+      assert.equal(await starting, false);
+      assert.deepEqual(h.providers, []);
+      assert.match(seen.at(-1)!, /^failed:COMMAND_CANCELLED:/u, "a redelivered command gets the final answer");
+    } finally {
+      process.env.PATH = path;
+    }
+  }, { repository: false });
+});
+
 for (const [name, arrange] of [
+  ["a folder below a damaged .git directory", (folder: string) => { mkdirSync(join(folder, "..", ".git")); }],
   ["a damaged .git directory", (folder: string) => { mkdirSync(join(folder, ".git")); }],
   ["a .git file whose repository has gone", (folder: string) => { writeFileSync(join(folder, ".git"), `gitdir: ${join(folder, "gone")}\n`); }],
   ["a bare repository", (folder: string) => { git(folder, "init", "--quiet", "--bare"); }],

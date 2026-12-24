@@ -9245,10 +9245,15 @@ export class SessionManager {
       spec, this.runnerId, this.executionIsolation, this.containerTargets, this.cloudTargets, usesWorktree);
   }
 
-  /** Refuse a launch whose attested target conflicts with it. A live provider keeps running and keeps
+  /** Refuse a launch whose attested target conflicts with it. A running provider keeps running and keeps
    * its status. The refusal names the session's worktree, and answers for this launch, so the control
    * plane can reconcile its record and the next Restart carries a matching target. */
-  private refuseLaunchTarget(spec: SessionLaunchSpec, message: string, durable?: DurableCommandLifecycle): void {
+  private refuseLaunchTarget(
+    spec: SessionLaunchSpec,
+    launchGeneration: number,
+    message: string,
+    durable?: DurableCommandLifecycle,
+  ): void {
     if (!this.store.has(spec.sessionId)) {
       // A new session has no row for an event or a stored status yet.
       this.send({ type: "session_status", sessionId: spec.sessionId, status: "failed", detail: message,
@@ -9257,9 +9262,26 @@ export class SessionManager {
       return;
     }
     this.emitEvent(spec.sessionId, { kind: "error", message });
-    const live = this.active.get(spec.sessionId);
-    if (!live && spec.controlPlaneLaunchId) {
-      this.store.patchMeta(spec.sessionId, { controlPlaneLaunchId: spec.controlPlaneLaunchId });
+    let live = this.active.get(spec.sessionId);
+    if (live?.providerLaunchPending) {
+      // This launch already replaced the one still starting that provider, which can no longer finish.
+      this.disposeDriver(live.client, { forceImmediate: true });
+      this.deleteActiveSession(spec.sessionId, live);
+      this.clearLock(spec.sessionId);
+      this.rejectQueued(live.queue.splice(0), "the provider launch ended before this message was sent");
+      live = undefined;
+    }
+    if (!live) {
+      // A replaced launch leaves its place in the capacity queue, its slot and its resume lock to the
+      // launch that replaced it. This one starts no provider, so it gives them all back.
+      this.releaseSupersededResumeLock(spec.sessionId, launchGeneration);
+      this.releaseResumeLock(spec.sessionId, launchGeneration);
+      this.cancelAdmissionWait(spec.sessionId);
+      this.releaseAdmissionIfInactive(spec.sessionId);
+      this.store.patchMeta(spec.sessionId, {
+        worktreePending: false,
+        ...(spec.controlPlaneLaunchId ? { controlPlaneLaunchId: spec.controlPlaneLaunchId } : {}),
+      });
     }
     this.emitStatus(spec.sessionId, live?.status ?? "failed", message,
       this.store.readMeta(spec.sessionId)?.worktreePath ?? undefined);
@@ -9280,14 +9302,14 @@ export class SessionManager {
     const isWsl = context.kind === "wsl";
     const repoPath = isWsl ? spec.workspacePath : resolve(spec.workspacePath);
     // The attested target is checked against the strategy this launch will use, not the one the spec
-    // asked for (#1353). The selection can still move while the launch waits, so each serialized step
-    // that reads it again also checks again: before the live process is replaced and before the launch
-    // row is written. From then on a selection moves the stored target with it, and the pair is checked
+    // asked for (#1353). A new session has only its spec. An existing one can be given a worktree while
+    // the launch waits, so it is checked at each serialized step that reads the selection: before the
+    // live process is replaced, once anything already retiring it has settled, and before the launch row
+    // is written. From then on a selection moves the stored target with it, and the pair is checked
     // wherever the launch adopts one.
-    let targetError = this.launchTargetError(
-      spec, this.launchUsesWorktree(spec, this.store.readMeta(spec.sessionId), repoPath, context));
+    let targetError = this.store.has(spec.sessionId) ? null : this.launchTargetError(spec, spec.useWorktree);
     if (targetError) {
-      this.refuseLaunchTarget(spec, targetError, durable);
+      this.refuseLaunchTarget(spec, launchGeneration, targetError, durable);
       return false;
     }
     try {
@@ -9381,7 +9403,7 @@ export class SessionManager {
       return false;
     }
     if (targetError) {
-      this.refuseLaunchTarget(spec, targetError, durable);
+      this.refuseLaunchTarget(spec, launchGeneration, targetError, durable);
       return false;
     }
     // Restart keeps the work queued for the session (#1779): prompts waiting in the live FIFO or in
@@ -9799,8 +9821,7 @@ export class SessionManager {
     }
     if (targetError) {
       // The stored row is still the previous launch's, with its worktree selected.
-      if (priorResumeId) this.releaseResumeLock(spec.sessionId, launchGeneration);
-      this.refuseLaunchTarget(spec, targetError, durable);
+      this.refuseLaunchTarget(spec, launchGeneration, targetError, durable);
       return false;
     }
     durable?.queued();
@@ -10069,14 +10090,16 @@ export class SessionManager {
           // short of that proof, or a session with a worktree to go back to, is refused instead.
           const hadWorktree = prior?.repoPath === repoPath &&
             agentContextKey(prior.context) === agentContextKey(context) && !!prior.worktreePath;
-          if (this.launchTargetError(spec, false) &&
-              (hadWorktree || !await provenNotGitRepository(repoPath, worktreeOptions))) {
+          const refused = !!this.launchTargetError(spec, false) &&
+            (hadWorktree || !await provenNotGitRepository(repoPath, worktreeOptions));
+          // A launch cancelled meanwhile says nothing here: the check after this block settles its receipt.
+          const current = this.launchIsCurrent(spec.sessionId, launchGeneration);
+          if (refused && current) {
             throw new Error("the execution target describes a session running in an isolated worktree, but the " +
               "project folder's Git repository can't provide one. No agent was started. Repair the repository, " +
               "or start a new session In Place");
           }
-          if (!this.launchIsCurrent(spec.sessionId, launchGeneration)) return false;
-          if (!this.emitEvent(spec.sessionId, {
+          if (current && !this.emitEvent(spec.sessionId, {
             kind: "stderr",
             text: "useWorktree requested but workspace is not a git repo — running in place",
           }, durable)) {
@@ -10111,7 +10134,15 @@ export class SessionManager {
           ? prior.worktreePath : null;
         if (selected) {
           const failure = await this.persistedWorktreeFailure(prior!, selected, prior!.worktreeBranch);
-          if (!this.launchIsCurrent(spec.sessionId, launchGeneration)) return false;
+          if (!this.launchIsCurrent(spec.sessionId, launchGeneration)) {
+            durable?.failed(
+              this.launchWasSuperseded(spec.sessionId, launchGeneration)
+                ? "session launch was superseded by a replacement"
+                : "session launch was canceled before provider startup",
+              "COMMAND_CANCELLED",
+            );
+            return false;
+          }
           if (failure) {
             const latest = this.store.readMeta(spec.sessionId);
             if (latest && !latest.worktreePath && latest.worktreeBranch === prior!.worktreeBranch) {
@@ -10220,10 +10251,7 @@ export class SessionManager {
           meta.executionTarget = latest.executionTarget;
           targetError = this.launchTargetError({ ...spec, executionTarget: latest.executionTarget }, true);
         }
-        if (targetError) {
-          this.store.patchMeta(spec.sessionId, { worktreePending: false });
-          return;
-        }
+        if (targetError) return;
       }
 
       let worktrees = [...(latest.worktrees ?? [])];
@@ -10257,9 +10285,8 @@ export class SessionManager {
       }
       launchStateFinalized = true;
     });
-    if (targetError) {
-      if (priorResumeId) this.releaseResumeLock(spec.sessionId, launchGeneration);
-      this.refuseLaunchTarget(spec, targetError, durable);
+    if (targetError && this.launchIsCurrent(spec.sessionId, launchGeneration)) {
+      this.refuseLaunchTarget(spec, launchGeneration, targetError, durable);
       return false;
     }
     if (!launchStateFinalized) {
@@ -11679,6 +11706,8 @@ export class SessionManager {
         } finally {
           await preparationHome.settle();
         }
+        // A replacement can take over while the HOME settles, and its row is not this launch's to judge.
+        if (!this.launchIsCurrent(sessionId, launchGeneration)) return false;
         const latest = this.store.readMeta(sessionId);
         if (!latest) return false;
         if (options.attestedTarget && latest.executionTarget?.adapter === "host") {

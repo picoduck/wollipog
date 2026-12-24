@@ -1898,8 +1898,10 @@ export async function isGitRepo(repoPath: string, options: WorktreeOptions = {})
 }
 
 /** Whether Git positively found no repository for this folder. `isGitRepo` is also false inside a bare
- * repository, and when the folder's `.git` is damaged or points at a repository that has gone: those
- * folders belong to a repository no worktree can be made from, so they are not proof of a plain one. */
+ * repository, and when a `.git` here or in a parent folder is damaged or points at a repository that has
+ * gone: those folders belong to a repository no worktree can be made from, so they are not proof of a
+ * plain one. Git passes over a damaged `.git` directory and stops at a filesystem boundary without
+ * saying what lies beyond, so every folder up to the root is checked for a marker of its own. */
 export async function provenNotGitRepository(repoPath: string, options: WorktreeOptions = {}): Promise<boolean> {
   const context = options.context ?? nativeContext;
   try {
@@ -1911,17 +1913,28 @@ export async function provenNotGitRepository(repoPath: string, options: Worktree
     if (!/not a git repository \(or any /iu.test((error as { stderr?: string }).stderr ?? "")) return false;
   }
   try {
-    if (context.kind === "native") {
-      lstatSync(join(repoPath, ".git"));
-      return false;
+    if (context.kind !== "native") {
+      return (await runContextCommand(context, "sh", ["-c", GIT_MARKER_ABOVE, "sh", repoPath],
+        { cwd: "/", timeoutMs: 8_000 })).stdout.trim() === "absent";
     }
-    return (await runContextCommand(context, "sh", [
-      "-c", 'if [ -e "$1/.git" ] || [ -L "$1/.git" ]; then printf present; else printf absent; fi', "sh", repoPath,
-    ], { cwd: "/", timeoutMs: 8_000 })).stdout.trim() === "absent";
-  } catch (error) {
-    return context.kind === "native" && (error as NodeJS.ErrnoException).code === "ENOENT";
+    // Git searches the parents of the physical folder, not of a link to it.
+    for (let folder = realpathSync.native(repoPath); ; folder = dirname(folder)) {
+      if (lstatSync(join(folder, ".git"), { throwIfNoEntry: false })) return false;
+      if (dirname(folder) === folder) return true;
+    }
+  } catch {
+    return false;
   }
 }
+
+const GIT_MARKER_ABOVE = `folder=$(cd -P -- "$1" && pwd -P) || exit 1
+while :; do
+  if [ -e "$folder/.git" ] || [ -L "$folder/.git" ]; then printf present; exit 0; fi
+  if [ "$folder" = / ]; then break; fi
+  folder=\${folder%/*}
+  folder=\${folder:-/}
+done
+printf absent`;
 
 /** Reuse a persisted pre-attestation WSL worktree only when its exact expected path remains
  * registered and healthy. Kept independent from WSL command execution so every fail-closed
