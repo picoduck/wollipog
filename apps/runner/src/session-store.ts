@@ -526,7 +526,9 @@ export interface SessionMeta {
   /** True while worktree isolation was REQUESTED but setup hasn't resolved yet (created, or
    * fell back to in-place). Files/shells must not resolve the session root in this window —
    * falling back to repoPath would open them in the shared base checkout while the agent ends
-   * up in the worktree. Cleared by start()'s resolution paths and by reconcileStore. */
+   * up in the worktree. A restart keeps `worktreePath` meanwhile, so a path alone does not mean that
+   * the worktree is ready (#5452). Cleared when the launch settles its folder or ends, by an explicit
+   * selection, and by reconcileStore. */
   worktreePending?: boolean;
   /** Last assigned per-session event seq (high-water). */
   seq: number;

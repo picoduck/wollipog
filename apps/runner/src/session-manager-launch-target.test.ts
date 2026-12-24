@@ -2,6 +2,8 @@
  * use, not the one its spec asked for (#1353). */
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import { execFileSync } from "@wollipog/test-support/bounded-child-process";
 import type { ExecutionTargetRef, RunnerToControlPlane, SessionLaunchSpec, SessionSnapshot } from "@wollipog/protocol";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
@@ -421,7 +423,7 @@ test("a launch replaced while it moves to the selected worktree reports nothing 
             h.store.create = (meta: SessionMeta) => {
               create(meta);
               h.store.create = create;
-              assert.equal(meta.worktreePath, null, "the restart has not settled its folder yet");
+              assert.equal(meta.worktreePending, true, "the restart has not settled its folder yet");
               resolve();
             };
             restarting = h.manager.start({ ...h.spec("worktree", true), controlPlaneLaunchId: "restart" });
@@ -594,3 +596,351 @@ test("a worktree launch never falls back in place when the session has a worktre
     assert.equal(readFileSync(join(path, "draft"), "utf8"), "uncommitted");
   });
 });
+
+/** Private launch machinery that a test stands in for. */
+interface Internals {
+  worktreePreparationLimit: number;
+  worktreePreparationQueue: unknown[];
+  prepareWorktreeSetup: () => Promise<string>;
+  createSessionWorktree: () => Promise<never>;
+  assertHostIsolationContextSupported: (meta: unknown) => void;
+  runnerOwnedWorktreeBlocksWorkspaceRemap: (...args: unknown[]) => boolean;
+  forking: Set<string>;
+  resolveProviderAccount?: unknown;
+  resolveAcpContext?: unknown;
+}
+const internals = (h: Harness) => h.manager as unknown as Internals;
+
+/** Restart and run `during` while Git is reattaching the worktree. */
+async function whileReattaching(
+  h: Harness, during: (restarting: Promise<boolean>, answer: () => void) => Promise<void>,
+): Promise<void> {
+  const armed = join(h.root, "armed");
+  const create = h.store.create.bind(h.store);
+  h.store.create = (meta: SessionMeta) => { create(meta); writeFileSync(armed, ""); };
+  try {
+    await withPausedGit(h, `[ -e '${armed}' ]`, async (paused) => {
+      const restarting = h.manager.start(h.spec("worktree", true));
+      await waitFor(paused.asked, "the restart did not begin reattaching the worktree");
+      assert.equal(h.store.readMeta(SESSION)!.worktreePending, true);
+      await during(restarting, paused.answer);
+    });
+  } finally {
+    h.store.create = create;
+  }
+}
+
+/** Every way a restart can end before its worktree is ready. */
+const INTERRUPTIONS: Array<[string, (h: Harness) => Promise<void>]> = [
+  ["is stopped while its worktree is being reattached", (h) => whileReattaching(h, async (restarting, answer) => {
+    h.manager.stop(SESSION);
+    answer();
+    assert.equal(await restarting, false);
+  })],
+  ["has its worktree setup cancelled", async (h) => {
+    const setup = internals(h).prepareWorktreeSetup;
+    internals(h).prepareWorktreeSetup = async () => { h.manager.stop(SESSION); return "cancelled"; };
+    assert.equal(await h.manager.start(h.spec("worktree", true)), false);
+    internals(h).prepareWorktreeSetup = setup;
+  }],
+  ["is stopped while it waits for a worktree preparation slot", async (h) => {
+    const limit = internals(h).worktreePreparationLimit;
+    internals(h).worktreePreparationLimit = 0;
+    const restarting = h.manager.start(h.spec("worktree", true));
+    await waitFor(() => internals(h).worktreePreparationQueue.length === 1, "the restart did not wait for a slot");
+    h.manager.stop(SESSION);
+    assert.equal(await restarting, false);
+    internals(h).worktreePreparationLimit = limit;
+  }],
+  ["cannot remove an old Pi transcript", async (h) => {
+    h.store.patchMeta(SESSION, { driver: "pi", adoptedProviderState: { driver: "pi", sessionDir: join(h.root, "unrecognized") } });
+    assert.equal(await h.manager.start(h.spec("worktree", true)), false);
+    h.store.patchMeta(SESSION, { adoptedProviderState: undefined });
+  }],
+  ["asks for the retired exec driver", async (h) => {
+    assert.equal(await h.manager.start({ ...h.spec("worktree", true), driver: "codex", command: "codex" }), false);
+    assert.equal(h.statuses.at(-1)!.status, "failed");
+  }],
+  ["is replaced by a restart the runner cannot isolate", (h) => whileReattaching(h, async (restarting, answer) => {
+    const supported = internals(h).assertHostIsolationContextSupported;
+    internals(h).assertHostIsolationContextSupported = () => { throw new Error("unsupported"); };
+    assert.equal(await h.manager.start(h.spec("worktree", true)), false);
+    internals(h).assertHostIsolationContextSupported = supported;
+    answer();
+    assert.equal(await restarting, false);
+  })],
+];
+
+for (const [recorded, stopped] of [["listed", stoppedWithWorktree], ["legacy", stoppedWithLegacyWorktree]] as const) {
+  for (const [ending, interrupt] of INTERRUPTIONS) {
+    test(`a restart that ${ending} keeps the ${recorded} worktree for the next one`, { skip: process.platform === "win32" }, async () => {
+      await withFolder(async (h) => {
+        const path = await stopped(h);
+        await interrupt(h);
+        assert.equal(h.providers.length, 0, "no agent was started");
+        assertWorktreeKept(h, path);
+        assert.equal(await h.manager.start(h.spec("worktree", true)), true, h.errors().join("; "));
+        assert.deepEqual(h.providers.map((provider) => provider.cwd), [path], "the next restart runs in the worktree");
+      });
+    });
+  }
+}
+
+test("a cancelled launch settles its receipt when making its worktree then fails", async () => {
+  await withFolder(async (h) => {
+    const { lifecycle, seen } = receipt();
+    internals(h).createSessionWorktree = async () => { h.manager.stop(SESSION); throw new Error("interrupted"); };
+    assert.equal(await h.manager.start(h.spec("worktree", true), undefined, undefined, lifecycle), false);
+    assert.match(seen.at(-1)!, /^failed:COMMAND_CANCELLED:/u, seen.join());
+  });
+});
+
+/** Refusals of a replacement launch for a reason other than its target. Each refuses only that launch. */
+const REFUSALS: Array<[string, (h: Harness) => SessionLaunchSpec]> = [
+  ["the runner cannot isolate it", (h) => {
+    const supported = internals(h).assertHostIsolationContextSupported.bind(h.manager);
+    internals(h).assertHostIsolationContextSupported = () => {
+      internals(h).assertHostIsolationContextSupported = supported;
+      throw new Error("unsupported");
+    };
+    return h.spec("in_place", false);
+  }],
+  ["its workspace changed", (h) => {
+    // Allowed when the launch begins, and refused once it reads the stored row again.
+    let reads = 0;
+    internals(h).runnerOwnedWorktreeBlocksWorkspaceRemap = () => ++reads === 2;
+    return h.spec("in_place", false);
+  }],
+  ["its conversation is being forked", (h) => {
+    internals(h).forking.add(SESSION);
+    return h.spec("in_place", false);
+  }],
+  ["its session context is rejected", (h) => {
+    internals(h).resolveAcpContext = () => { throw new Error("not allowed"); };
+    return { ...h.spec("in_place", false), driver: "acp" };
+  }],
+  ["it asks for the retired exec driver", (h) => ({ ...h.spec("in_place", false), driver: "codex", command: "codex" })],
+];
+
+function assertSettled(h: Harness): void {
+  assert.ok(["failed", "idle"].includes(h.store.readMeta(SESSION)!.status), "the session is not left queued or starting");
+}
+
+for (const [reason, refuse] of REFUSALS) {
+  test(`a restart refused because ${reason} gives back the slot of the queued launch it replaced`, async () => {
+    await withFolder(async (h) => {
+      assert.equal(await queuedLaunch(h, h.spec("in_place", false), async () => {
+        assert.equal(await h.manager.start(refuse(h)), false);
+      }), false, "the replaced launch settles without an agent");
+      assert.deepEqual(h.providers, []);
+      assertSettled(h);
+      void h.manager.start(h.spec("in_place", false, "other"));
+      await waitFor(() => h.manager.liveSessionIds().includes("other"), "the runner's only slot was never given back");
+    }, { capacity: 1 });
+  });
+
+  test(`a restart refused because ${reason} ends the start it replaced and gives back its slot`, async () => {
+    await withFolder(async (h) => {
+      let release!: () => void;
+      h.holdStart.until = new Promise<void>((resolve) => { release = resolve; });
+      const starting = h.manager.start(h.spec("in_place", false), "first message");
+      await waitFor(() => h.providers.length === 1, "the agent was not started");
+      assert.equal(await h.manager.start(refuse(h)), false);
+      release();
+      assert.equal(await starting, false);
+      assert.equal(h.providers[0]!.disposed, true);
+      assert.deepEqual(h.manager.liveSessionIds(), []);
+      assertSettled(h);
+      void h.manager.start(h.spec("in_place", false, "other"));
+      await waitFor(() => h.manager.liveSessionIds().includes("other"), "the runner's only slot was never given back");
+    }, { capacity: 1 });
+  });
+}
+
+test("a refusal that reports no status of its own still answers the restart it refused", async () => {
+  await withFolder(async (h) => {
+    assert.equal(await queuedLaunch(h, h.spec("in_place", false), async () => {
+      assert.equal(await h.manager.start({ ...REFUSALS[0]![1](h), controlPlaneLaunchId: "restart" }), false);
+    }), false);
+    const status = h.statuses.filter((item) => item.sessionId === SESSION).at(-1)!;
+    assert.deepEqual([status.status, status.controlPlaneLaunchId], ["failed", "restart"]);
+  }, { capacity: 1 });
+});
+
+test("a refused restart leaves a running agent its slot and its status", async () => {
+  await withFolder(async (h) => {
+    assert.equal(await h.manager.start(h.spec("in_place", false)), true);
+    assert.equal(await h.manager.start(REFUSALS[0]![1](h)), false);
+    assert.equal(h.providers[0]!.disposed, false);
+    assert.equal(h.store.readMeta(SESSION)!.status, "idle");
+    void h.manager.start(h.spec("in_place", false, "other"));
+    await waitFor(() => h.statuses.some((status) => status.sessionId === "other" && status.status === "queued") ||
+      h.providers[0]!.disposed, "the other session was admitted beside the running one");
+  }, { capacity: 1 });
+});
+
+test("a restart keeps the provider account of the launch it replaces, so its account is never refused", async () => {
+  await withFolder(async (h) => {
+    let restarted: Promise<boolean> | undefined;
+    assert.equal(await queuedLaunch(h, h.spec("in_place", false), async () => {
+      internals(h).resolveProviderAccount = () => { throw new Error("unknown account"); };
+      restarted = h.manager.start(h.spec("in_place", false));
+    }), false);
+    assert.equal(await restarted, true, h.errors().join("; "));
+  }, { capacity: 1 });
+});
+
+/** A runner that starts again on what an earlier one stored. */
+function nextRunner(h: Harness): SessionManager {
+  const next = new SessionManager(() => {}, () => {}, new SessionStore(join(h.root, "sessions")), RUNNER, undefined,
+    ((_driver: unknown, launch: { cwd: string }) => {
+      h.providers.push({ cwd: launch.cwd, disposed: false, prompts: [] });
+      return {
+        pid: 1, initialize: async () => {}, newSession: async () => "conversation", prompt: async () => "end_turn" as const,
+        cancel: () => {}, dispose: () => {}, setConfig: () => {}, resolvePermission: () => false, agentSessionId: () => "conversation",
+      };
+    }) as never, join(h.root, "data"), 4);
+  next.reconcileStore();
+  return next;
+}
+
+for (const [recorded, stopped] of [["listed", stoppedWithWorktree], ["legacy", stoppedWithLegacyWorktree]] as const) {
+  test(`a runner that shuts down during a restart leaves the ${recorded} worktree for the next runner`,
+    { skip: process.platform === "win32" }, async () => {
+      await withFolder(async (h) => {
+        const path = await stopped(h);
+        await whileReattaching(h, async (restarting, answer) => {
+          h.manager.shutdownAll();
+          answer();
+          assert.equal(await restarting, false);
+        });
+        const next = nextRunner(h);
+        try {
+          const store = new SessionStore(join(h.root, "sessions"));
+          assert.equal(store.readMeta(SESSION)!.worktreePending ?? false, false, "the worktree is not left marked as being prepared");
+          assert.equal(store.readMeta(SESSION)!.worktreePath, path);
+          assert.equal(await next.start(h.spec("worktree", true)), true);
+          assert.deepEqual(h.providers.map((provider) => provider.cwd), [path]);
+        } finally {
+          next.shutdownAll();
+        }
+      });
+    });
+}
+
+/** A runner process that restarts the session and never gets past reattaching its worktree. */
+const RESTARTING_RUNNER = `
+  import { join } from "node:path";
+  import { writeFileSync } from "node:fs";
+  const { root, spec, runnerId, manager, store } = JSON.parse(process.env.RESTART_FIXTURE);
+  const { SessionManager } = await import(manager);
+  const { SessionStore } = await import(store);
+  const sessions = new SessionStore(join(root, "sessions"));
+  const create = sessions.create.bind(sessions);
+  sessions.create = (meta) => { create(meta); writeFileSync(join(root, "armed"), ""); };
+  const runner = new SessionManager(() => {}, () => {}, sessions, runnerId, undefined,
+    () => { throw new Error("no agent may start"); }, join(root, "data"), 4);
+  await runner.start(spec);
+`;
+
+for (const [recorded, stopped] of [["listed", stoppedWithWorktree], ["legacy", stoppedWithLegacyWorktree]] as const) {
+  test(`a runner process killed during a restart leaves the ${recorded} worktree for the next runner`,
+    { skip: process.platform === "win32" }, async () => {
+      await withFolder(async (h) => {
+        const path = await stopped(h);
+        h.manager.shutdownAll();
+        await withPausedGit(h, `[ -e '${join(h.root, "armed")}' ]`, async (paused) => {
+          const runner = spawn(process.execPath, ["--import", "tsx", "--input-type=module", "--eval", RESTARTING_RUNNER], {
+            stdio: ["ignore", "ignore", "inherit"],
+            env: { ...process.env, RESTART_FIXTURE: JSON.stringify({
+              root: h.root, spec: h.spec("worktree", true), runnerId: RUNNER,
+              manager: new URL("./session-manager.js", import.meta.url).href,
+              store: new URL("./session-store.js", import.meta.url).href,
+            }) },
+          });
+          const exited = once(runner, "exit");
+          try {
+            await waitFor(() => paused.asked() || runner.exitCode !== null, "the runner did not begin reattaching the worktree");
+          } finally {
+            runner.kill("SIGKILL");
+          }
+          assert.deepEqual(await exited, [null, "SIGKILL"], "the runner was killed, not finished");
+        });
+        const stored = new SessionStore(join(h.root, "sessions")).readMeta(SESSION)!;
+        assert.deepEqual([stored.status, stored.worktreePending, stored.worktreePath], ["starting", true, path]);
+        const next = nextRunner(h);
+        try {
+          const store = new SessionStore(join(h.root, "sessions"));
+          assert.equal(store.readMeta(SESSION)!.worktreePending ?? false, false, "the worktree is not left marked as being prepared");
+          assert.equal(store.readMeta(SESSION)!.worktreePath, path);
+          assert.equal(await next.start(h.spec("worktree", true)), true);
+          assert.deepEqual(h.providers.map((provider) => provider.cwd), [path]);
+        } finally {
+          next.shutdownAll();
+        }
+      });
+    });
+}
+
+test("a worktree discarded during a restart that is then stopped is removed and not selected again",
+  { skip: process.platform === "win32" }, async () => {
+    await withFolder(async (h) => {
+      const path = await stoppedWithWorktree(h);
+      rmSync(join(path, "draft"));
+      git(h.root, "init", "--quiet", "--bare", "remote.git");
+      git(h.folder, "remote", "add", "origin", join(h.root, "remote.git"));
+      git(path, "push", "--quiet", "--set-upstream", "origin", "fix/selected");
+      await whileReattaching(h, async (restarting, answer) => {
+        const result = h.manager.discardWorktree(SESSION, path);
+        h.manager.stop(SESSION);
+        answer();
+        await result;
+        assert.equal(await restarting, false);
+      });
+      await waitFor(() => !existsSync(path), "the discarded worktree was kept");
+      await waitFor(() => h.store.readMeta(SESSION)!.worktreePath === null, "the removed worktree is still selected");
+      assert.deepEqual(h.store.readMeta(SESSION)!.worktrees, []);
+      const next = nextRunner(h);
+      next.shutdownAll();
+      assert.equal(new SessionStore(join(h.root, "sessions")).readMeta(SESSION)!.worktreePath, null);
+    });
+  });
+
+test("nothing uses the kept worktree as if it were ready while a restart reattaches it",
+  { skip: process.platform === "win32" }, async () => {
+    await withFolder(async (h) => {
+      const path = await stoppedWithWorktree(h);
+      const spec = h.spec("worktree", true);
+      await whileReattaching(h, async (restarting, answer) => {
+        assert.equal(h.store.readMeta(SESSION)!.worktreePath, path);
+        h.store.patchMeta(SESSION, { capabilities: { supportsConversationFork: true } as SessionMeta["capabilities"] });
+        assert.match((await h.manager.rewind(SESSION, 1)).error!, /worktree is still being prepared/u);
+        assert.match((await h.manager.forkConversation(SESSION, "fork", 1, "Fork")).error!, /worktree is still being prepared/u);
+        const { retirement } = await h.manager.discardWorktree(SESSION, path);
+        assert.equal(retirement.status, "deferred", "a worktree that a launch is reattaching is not removed under it");
+        assert.ok(existsSync(join(path, "draft")));
+        answer();
+        assert.equal(await restarting, true, h.errors().join("; "));
+      });
+      assert.deepEqual(h.providers.map((provider) => provider.cwd), [path]);
+      assert.equal(h.store.readMeta(SESSION)!.worktreePending, false);
+      assert.equal(spec.sessionId, SESSION);
+    });
+  });
+
+test("a worktree selected while a restart reattaches another is the one the session keeps",
+  { skip: process.platform === "win32" }, async () => {
+    await withFolder(async (h) => {
+      await stoppedWithWorktree(h);
+      const { worktree } = await h.manager.requestWorktree(SESSION, { baseRef: "main", branch: "fix/other" });
+      const first = h.store.readMeta(SESSION)!.worktrees!.find((item) => item.path !== worktree.path)!.path;
+      await whileReattaching(h, async (restarting, answer) => {
+        const selecting = h.manager.selectWorktree(SESSION, first);
+        answer();
+        await selecting;
+        assert.equal(await restarting, true, h.errors().join("; "));
+      });
+      assert.deepEqual(h.providers.map((provider) => provider.cwd), [first]);
+      assert.equal(h.store.readMeta(SESSION)!.worktreePath, first);
+    });
+  });

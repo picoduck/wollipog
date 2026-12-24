@@ -25,7 +25,9 @@ no agent, keeps the session's worktree, and reports it so that the next Restart 
 selected after a launch is admitted, but before its agent starts, moves the recorded host target to its
 worktree form in the same write, and the pair is validated before the agent starts. The one exception is
 a worktree launch in a folder proven to hold no Git repository, which runs in place with a visible
-notice. A session with a worktree selected relaunches as a worktree session on the
+notice. A restart keeps the stored worktree selection, marked as still being prepared, until its launch
+has settled its folder, so a restart that ends early, or a runner that stops meanwhile, leaves the next
+Restart the same worktree. A session with a worktree selected relaunches as a worktree session on the
 matching host placement. Where no advertised placement can express the session's current strategy —
 a container or cloud session that reports no workspace, for instance, since those targets have no
 in-place form — the control plane refuses with guidance rather than sending a launch the runner

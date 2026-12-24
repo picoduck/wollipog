@@ -462,6 +462,11 @@ test("runner-owned routing permits only primary status/summary and rejects path 
   const linked = { ...primary, worktreePath: "C:/repo/.agent-worktrees/s_1" };
   assert.equal(resolveGitActionExecution(undefined, { kind: "status" }, linked).cwd, linked.worktreePath);
   assert.throws(
+    () => resolveGitActionExecution(linked.worktreePath, { kind: "status" }, { ...linked, worktreePending: true }),
+    /worktree is still being prepared/,
+    "a restart keeps the selection while it reattaches the worktree",
+  );
+  assert.throws(
     () => resolveGitActionExecution("C:/repo/.agent-worktrees/other", { kind: "summary" }, linked),
     /does not match runner-owned session metadata/,
   );

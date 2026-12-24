@@ -4622,13 +4622,14 @@ function agentTuiSessionMeta(sessionId: string): SessionMeta {
 /** Files/shells: resolve the session's root from box meta (worktreePath ?? repoPath) — the
  * dashboard only ever names root-relative paths, in this box's own context (native or WSL).
  * "pending" while worktree setup is still in flight: falling back to repoPath in that window
- * would put a shell/browser in the shared base checkout while the agent lands in the worktree. */
+ * would put a shell/browser in the shared base checkout while the agent lands in the worktree, and
+ * the worktree a restart is reattaching is not verified yet. */
 async function sessionFilesTarget(
   sessionId: string,
 ): Promise<{ root: string; context: AgentContext; meta: SessionMeta } | "pending" | { invalid: string } | null> {
   const meta = store.readMeta(sessionId);
   if (!meta || store.isDeleted(sessionId)) return null;
-  if (meta.worktreePending && !meta.worktreePath) return "pending";
+  if (meta.worktreePending) return "pending";
   // A selected worktree can disappear or be replaced between turns exactly as it can before a
   // provider launch, and shells, the Native TUI, and Files would otherwise open on whatever now
   // occupies the path — or report a bare ENOENT for a directory the user never chose.
@@ -4638,6 +4639,7 @@ async function sessionFilesTarget(
   // otherwise be served the coordinate that was proved instead of the one now recorded.
   const latest = store.readMeta(sessionId);
   if (!latest || store.isDeleted(sessionId)) return null;
+  if (latest.worktreePending) return "pending";
   if ((latest.worktreePath ?? null) !== (meta.worktreePath ?? null)) {
     return { invalid: "the session's worktree selection changed while it was being verified — try again" };
   }

@@ -3425,7 +3425,7 @@ export function resolveGitActionExecution(
   meta: GitActionSessionMeta | null,
 ): { cwd: string; context: GitActionContext } {
   if (!meta) throw new Error("git action session metadata is unavailable");
-  if (meta.worktreePending && !meta.worktreePath) {
+  if (meta.worktreePending) {
     throw new Error("the session's worktree is still being prepared — try again in a moment");
   }
   if (meta.worktreePath) {
