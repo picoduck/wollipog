@@ -4,7 +4,7 @@ import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import type { SessionView } from "@wollipog/protocol";
-import { allocationLimits, allocationRequest, draftText, rangeText, restartOfThisRun, type AllocationSession } from "./campaign-allocation.js";
+import { allocationLimits, allocationRequest, campaignLimits, draftText, increaseTotals, needsIncrease, rangeText, restartOfThisRun, type AllocationSession } from "./campaign-allocation.js";
 
 /** An Orchestrator that used `used` with `free` unreserved, as the server projects it: settled, or
  * still reserving an allocation of `held`. */
@@ -81,4 +81,35 @@ test("the form opens with, shows and sends exact amounts, so an offered change i
   }
   assert.equal(rangeText(allocationLimits(usedUp(30, null, 0.1 + 0.2))[0]!), "More than the $0.30 already used, up to $30.30.",
     "a sum is shown without float error");
+});
+
+/** A settled, stopped Orchestrator that used $10 of $20 and 5 of 50 calls, in a campaign of `limitUsd`
+ * and 100 calls whose other sessions used $30 and 10 calls and reserve `reservedUsd`. */
+function campaign(limitUsd: number, reservedUsd: number, usedUsd = 30): AllocationSession {
+  const actual = { costUsd: 10 + usedUsd, toolCalls: 15 };
+  return { id: "root", campaignAllocation: { rootSessionId: "root", generation: "gen-1", revision: 1, cost: "allocated", toolCalls: "allocated", reserved: false, exhausted: [] },
+    orchestratorCampaign: { policyRevision: 1, budget: { state: "active", authority: { costUsd: limitUsd, toolCalls: 100 }, actual, outstanding: { costUsd: reservedUsd, toolCalls: 0 },
+      remaining: { costUsd: limitUsd - actual.costUsd - reservedUsd, toolCalls: 85 }, rootUsage: { costUsd: 10, toolCalls: 5 }, rootAllocation: { sessionId: "root", costUsd: 20, toolCalls: 50 },
+      ceilingRevision: 0 } } } as unknown as AllocationSession;
+}
+
+test("the proposed campaign totals are the least that cover the allocation, in whole cents and never less than exact", () => {
+  const cost = (session: AllocationSession, costUsd: number) => campaignLimits(session, { costUsd })[0]!;
+  assert.equal(cost(campaign(60, 5), 200).proposed, 235);
+  assert.equal(cost(campaign(60, 5, 30.001), 200).proposed, 235.01, "rounded up, never down");
+  assert.equal(cost(campaign(60, 0.1, 0.2), 200).proposed, 200.3, "float error doesn't cost a cent");
+  assert.equal(cost(campaign(60, 5), 25).proposed, 60, "a limit that already covers it stays");
+  assert.equal(campaignLimits(campaign(60, 5), { toolCalls: 91 })[1]!.proposed, 101);
+  const limits = campaignLimits(campaign(60, 5), { costUsd: 200 });
+  assert.deepEqual(Object.values(increaseTotals(limits, { cost: "235", tool_calls: "100" })).map((entry) => entry.ok), [true, true]);
+  for (const [text, error] of [["234.99", /at least \$235\.00/u], ["59", /at least the current \$60\.00/u], ["", /like 235/u], ["lots", /like 235/u]] as const) {
+    const total = increaseTotals(limits, { cost: text, tool_calls: "100" }).cost!;
+    assert.match(total.ok ? "" : total.error, error);
+  }
+});
+
+test("an allocation the Orchestrator only keeps can need higher limits too, once others took its capacity", () => {
+  assert.equal(needsIncrease(campaign(60, 5), { toolCalls: 60 }), false);
+  assert.equal(needsIncrease(campaign(60, 15), { toolCalls: 60 }), true, "$20 no longer fits, so the server refuses the calls alone");
+  assert.equal(needsIncrease(campaign(60, 15), { costUsd: 15, toolCalls: 60 }), false, "lowering it instead still works");
 });

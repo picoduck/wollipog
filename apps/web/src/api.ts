@@ -1304,6 +1304,12 @@ export function createApiClient(transport: ApiTransport) {
     req<SessionView & { allocationDelivery?: "pending" }>(
       `/api/sessions/${encodeURIComponent(campaignId)}/orchestrator-campaign/root-allocation`,
       { method: "POST", body: JSON.stringify(request) }),
+  /** The campaign owner's increase of the campaign's own limits, with the Orchestrator's allocation
+   * within them. Person-only, all or nothing, and refused once the state it was chosen from has moved. */
+  increaseCampaignBudget: (campaignId: string, request: import("@wollipog/protocol").IncreaseCampaignBudgetRequest) =>
+    req<SessionView & { allocationDelivery?: "pending" }>(
+      `/api/sessions/${encodeURIComponent(campaignId)}/orchestrator-campaign/budget-increase`,
+      { method: "POST", body: JSON.stringify(request) }),
   /** Only the campaign owner can revoke an SSH approval from Campaign Status. */
   revokeAdministration: (id: string, occurrenceId: string) =>
     req<void>(

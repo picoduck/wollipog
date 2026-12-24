@@ -958,6 +958,7 @@ function sessionsFor(rev: number): SessionView[] {
       }] } };
   }
   if (params.get("allocation") === "exhausted") Object.assign(root, allocationSession(allocated.costUsd, allocated.status, allocated.updatedAt, root));
+  if (increaseFixture) Object.assign(root, increaseSession(root));
   const child = baseSession({
     id: "s_child", title: "#2417 Slice 7: Campaign Status Panel", parentSessionId: "s_root",
     ...(scenario === "legacy" ? {} : { campaignMembership: { campaignSessionId: "s_root", currentWorkItemId: "cwi_2", currentAttemptId: "catt_2" } }),
@@ -1301,8 +1302,8 @@ let retryReads = 0;
  * unallocated. `surface=guardrails` opens the same session's Guardrails. Saving and restarting answer
  * as the control plane does, and every request is kept for the spec to read. */
 const allocated: { costUsd: number; status: SessionView["status"]; updatedAt: number } = { costUsd: 30, status: "stopped", updatedAt: NOW };
-const allocationRequests: Array<{ kind: "allocation" | "restart"; body: unknown }> = [];
-function answerAllocation(kind: "allocation" | "restart", body: unknown): SessionView {
+const allocationRequests: Array<{ kind: "allocation" | "increase" | "restart"; body: unknown }> = [];
+function answerAllocation(kind: "allocation" | "increase" | "restart", body: unknown): SessionView {
   allocationRequests.push({ kind, body });
   allocated.updatedAt += 1_000;
   const session = sessionsFor(revision).find((candidate) => candidate.id === "s_root")!;
@@ -1326,8 +1327,48 @@ function allocationSession(costUsd: number, status: SessionView["status"], updat
       costAccounting: "priced" } } };
 }
 
+/** `allocation=increase`: the same Orchestrator in a Full Control campaign whose owner can increase its
+ * limits, with other sessions' $11.20 and 443 calls used and $18.80 and 557 calls reserved.
+ * `allocation=campaign-used-up`: the campaign itself has nothing left and every reservation settled. */
+const increaseFixture = params.get("allocation") === "increase" || params.get("allocation") === "campaign-used-up";
+const granted = { limitUsd: params.get("allocation") === "increase" ? 90 : 41, limitCalls: 2000, rootUsd: 30, rootCalls: 500, increases: 0, reallocated: false };
+function increaseSession(base: SessionView): SessionView {
+  const settled = params.get("allocation") === "campaign-used-up", running = allocated.status !== "stopped";
+  const reserved = !settled || running;
+  const actual = { costUsd: 41.2, toolCalls: 655 }, others = settled ? { costUsd: 0, toolCalls: 0 } : { costUsd: 18.8, toolCalls: 557 };
+  const outstanding = { costUsd: others.costUsd + (reserved ? granted.rootUsd - 30 : 0), toolCalls: others.toolCalls + (reserved ? granted.rootCalls - 212 : 0) };
+  const remaining = { costUsd: Math.max(0, granted.limitUsd - actual.costUsd - outstanding.costUsd), toolCalls: granted.limitCalls - actual.toolCalls - outstanding.toolCalls };
+  const usedUp = granted.limitUsd <= actual.costUsd;
+  const authority = { version: 1 as const, costUsd: granted.limitUsd, toolCalls: granted.limitCalls, concurrency: 2, accounting: "managed_workers_only" as const, unpriced: "stop" as const };
+  return { ...base, status: allocated.status, updatedAt: allocated.updatedAt, costUsd: 30, costBudgetUsd: granted.rootUsd, maxToolCalls: granted.rootCalls, toolCallCount: 212, maxChildSessions: 4,
+    campaignAllocation: { rootSessionId: base.id, generation: running ? "gen-2" : "gen-1", revision: granted.reallocated ? 4 : 3, cost: "allocated", toolCalls: "allocated", reserved,
+      exhausted: granted.rootUsd <= 30 ? ["cost"] : [] },
+    orchestratorCampaign: { ...base.orchestratorCampaign!, control: { mode: "full_control", boundary: { version: 1, revision: base.orchestratorCampaign!.policyRevision, issueScopeRevision: 1,
+        repository: "example/repo", objective: "Finish the work", authorizedByUserId: "fixture-human", authorizedAt: NOW, operations: ["implementation_question"], delegatablePolicyIds: [], budgetAuthority: authority } },
+      budget: { authority, state: usedUp ? "exhausted" : "active", ...(usedUp ? { reason: "Campaign allowance reached; unfinished work remains incomplete." } : {}),
+        actual, outstanding, remaining, occupied: settled ? 0 : 1, acceptedFollowUps: 0, reachedCheckpointsUsd: [],
+        enforcement: "admission_and_best_effort_cancellation", externalWorkers: "unsupported", sessionLimits: { costBudgetUsd: null, maxToolCalls: null },
+        rootAllocation: { sessionId: base.id, costUsd: granted.rootUsd, toolCalls: granted.rootCalls }, rootUsage: { costUsd: 30, toolCalls: 212 },
+        rootAllocationMaximum: { costUsd: remaining.costUsd + 30 + (reserved ? granted.rootUsd - 30 : 0), toolCalls: remaining.toolCalls + 212 + (reserved ? granted.rootCalls - 212 : 0) },
+        ceilingRevision: granted.increases,
+        ...(granted.increases ? { ceilingIncreases: [{ increasedByUserId: "fixture-human", increasedByName: "Sam Owner", increasedAt: NOW,
+          from: { costUsd: settled ? 41 : 90, toolCalls: 2000 }, to: { costUsd: granted.limitUsd, toolCalls: granted.limitCalls } }] } : {}),
+        costAccounting: "priced" } } };
+}
+
 const client = {
   ...api,
+  ...(increaseFixture ? {
+    increaseCampaignBudget: async (_id: string, request: import("@wollipog/protocol").IncreaseCampaignBudgetRequest) => {
+      if (params.get("allocationRefusal") === "1") throw new ApiError("The campaign's limits or its Orchestrator's allocation changed, or it was restarted, since these amounts were shown. Review the current amounts and try again.", 409);
+      granted.limitUsd = request.costUsd ?? granted.limitUsd; granted.limitCalls = request.toolCalls ?? granted.limitCalls;
+      granted.rootUsd = request.rootAllocation?.costUsd ?? granted.rootUsd; granted.rootCalls = request.rootAllocation?.toolCalls ?? granted.rootCalls;
+      granted.increases += 1; granted.reallocated ||= request.rootAllocation !== undefined;
+      return answerAllocation("increase", request);
+    },
+    restart: async (_id: string, options?: unknown) => { allocated.status = "running"; return answerAllocation("restart", options); },
+    session: async (id: string) => ({ session: sessionsFor(revision).find((candidate) => candidate.id === id)! }),
+  } : {}),
   ...(params.get("allocation") === "exhausted" ? {
     setCampaignRootAllocation: async (_id: string, request: { costUsd?: number }) => {
       if (params.get("allocationRefusal") === "1") throw new ApiError("The Orchestrator's allocation changed or it was restarted since these amounts were shown. Review the current amounts and try again.", 409);
