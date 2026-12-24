@@ -48,28 +48,28 @@ export function restartOfThisRun(session: Pick<SessionView, "campaignAllocation"
   return session.campaignAllocation ? { ...options, expectedCampaignGeneration: session.campaignAllocation.generation } : options;
 }
 
-/** The server's tolerance for float noise in a sum of amounts. */
-const NOISE_USD = 1e-9;
+/** Float error in a sum of amounts: far below the 1e-9 the server tolerates above unreserved
+ * capacity, so an amount this close to its maximum is always one it accepts. */
+const NOISE_USD = 1e-11;
 
 const withoutNoise = (amount: number) => Math.round(amount * 1e9) / 1e9;
 
-/** A bound a person has to meet: cents, or every digit where cents would misstate it. */
-function exactUsd(amount: number): string {
-  const exact = withoutNoise(amount);
-  return exact === Number(exact.toFixed(2)) ? formatUsd(exact) : `$${plainDecimal(exact)}`;
-}
+/** An amount to type: cents, or every digit where it isn't whole cents. */
+const exactUsd = (amount: number) => amount === Number(amount.toFixed(2)) ? formatUsd(amount) : `$${plainDecimal(amount)}`;
 
-/** The highest cost to offer: one the server accepts, in whole cents, or in finer steps where whole
- * cents would leave nothing above `floor`. The server allows float noise above unreserved capacity,
- * but none above the session's `own` limit. */
-function offeredCost(maximum: number, own: number | null, floor: number): number {
-  let amount = floor;
-  for (const scale of [100, 1e6, 1e9]) {
+/** An amount to read, without float error. */
+const readableUsd = (amount: number) => exactUsd(withoutNoise(amount));
+
+/** The highest cost to offer above `floor`, or null for none: whole cents, or micro-USD where whole
+ * cents would leave no choice, or else the server's `maximum` itself. The session's `own` limit is
+ * exact, so nothing is offered above it and any room below it is real. */
+function offeredCost(maximum: number, own: number | null, floor: number): number | null {
+  for (const scale of [100, 1e6]) {
     const units = Math.round(maximum * scale), nearest = units / scale;
-    amount = nearest <= maximum + NOISE_USD && (own === null || nearest <= own) ? nearest : (units - 1) / scale;
-    if (amount > floor + NOISE_USD) break;
+    const amount = nearest <= maximum + NOISE_USD && (own === null || nearest <= own) ? nearest : (units - 1) / scale;
+    if (amount > floor + NOISE_USD) return amount;
   }
-  return amount;
+  return maximum > floor + (maximum === own ? 0 : NOISE_USD) ? maximum : null;
 }
 
 /** What counts against the allocation: the campaign's record for the Orchestrator, else the session's own usage. */
@@ -87,7 +87,7 @@ export function allocationLimits(session: AllocationSession): AllocationLimit[] 
   const budget = ownsRootAllocation(session) ? session.orchestratorCampaign!.budget! : undefined;
   const usage = allocationUsage(session);
   return ([
-    { kind: "cost", source: allocation.cost, label: "Cost Allocation", noun: "cost", text: exactUsd,
+    { kind: "cost", source: allocation.cost, label: "Cost Allocation", noun: "cost", text: readableUsd,
       assigned: budget?.rootAllocation?.costUsd ?? session.costBudgetUsd ?? null, used: usage.costUsd,
       maximum: budget?.rootAllocationMaximum?.costUsd ?? null, own: budget?.sessionLimits?.costBudgetUsd ?? null },
     { kind: "tool_calls", source: allocation.toolCalls, label: "Tool-Call Allocation", noun: "tool-call", text: toolCallsText,
@@ -98,10 +98,10 @@ export function allocationLimits(session: AllocationSession): AllocationLimit[] 
     const from = allocation.reserved && limit.assigned !== null && limit.assigned > limit.used ? limit.assigned : null;
     const floor = from ?? limit.used;
     const to = limit.maximum === null || limit.kind !== "cost" ? limit.maximum : offeredCost(limit.maximum, limit.own, floor);
-    const open = budget?.state === "active" && limit.source === "allocated" && to !== null && to > floor + NOISE_USD;
+    const open = budget?.state === "active" && limit.source === "allocated" && to !== null && to > floor;
     const blocked = !budget || limit.source !== "allocated" || open ? null
       : budget.state !== "active" ? null
-        : limit.own !== null && limit.maximum !== null && limit.maximum >= limit.own - NOISE_USD
+        : limit.own !== null && limit.maximum !== null && limit.maximum >= limit.own
           ? `The ${limit.noun} allocation can't go above the Orchestrator's own session limit of ${limit.text(limit.own)}.`
           : `The campaign has no unreserved ${limit.noun} allowance left. It returns when a worker's unused reservation settles.`;
     return { kind: limit.kind, label: limit.label, noun: limit.noun, assigned: limit.assigned, used: limit.used, text: limit.text,
@@ -114,13 +114,18 @@ function amountText(limit: AllocationLimit, amount: number): string {
   return limit.kind === "cost" ? limit.text(amount) : String(amount);
 }
 
+/** The most a field accepts, in digits that are themselves accepted. */
+function mostText(limit: AllocationLimit, to: number): string {
+  return limit.kind === "cost" ? exactUsd(to) : limit.text(to);
+}
+
 /** What a field accepts, as its helper. */
 export function rangeText(limit: AllocationLimit): string {
   const { range, text } = limit;
   if (!range) return "";
   return range.from !== null
-    ? `From ${amountText(limit, range.from)} to ${text(range.to)}. It can't go lower while the Orchestrator's reservation is held.`
-    : `More than the ${text(range.above)} already used, up to ${text(range.to)}.`;
+    ? `From ${amountText(limit, range.from)} to ${mostText(limit, range.to)}. It can't go lower while the Orchestrator's reservation is held.`
+    : `More than the ${text(range.above)} already used, up to ${mostText(limit, range.to)}.`;
 }
 
 /** The change a form sends, or each field's error. Only a changed amount is sent. */
@@ -136,8 +141,8 @@ export function allocationRequest(limits: AllocationLimit[], draft: Partial<Reco
     const { above, from, to } = limit.range;
     if (value === null || value <= above || from !== null && value < from || value > to) {
       errors[limit.kind] = from !== null
-        ? `Enter an amount from ${amountText(limit, from)} to ${limit.text(to)}.`
-        : `Enter more than ${amountText(limit, above)} and at most ${limit.text(to)}.`;
+        ? `Enter an amount from ${amountText(limit, from)} to ${mostText(limit, to)}.`
+        : `Enter more than ${amountText(limit, above)} and at most ${mostText(limit, to)}.`;
     } else if (value !== limit.assigned) {
       amounts[limit.kind === "cost" ? "costUsd" : "toolCalls"] = value;
     }

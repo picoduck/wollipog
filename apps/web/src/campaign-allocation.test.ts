@@ -6,10 +6,11 @@ import { fileURLToPath } from "node:url";
 import type { SessionView } from "@wollipog/protocol";
 import { allocationLimits, allocationRequest, rangeText, restartOfThisRun, type AllocationSession } from "./campaign-allocation.js";
 
-/** A used-up $30 allocation whose cost may go up to `maximum`. */
-function usedUp(maximum: number, own: number | null, used = 30): AllocationSession {
-  return { id: "root", campaignAllocation: { rootSessionId: "root", generation: "gen-1", revision: 1, cost: "allocated", toolCalls: "independent", reserved: true, exhausted: ["cost"] },
-    orchestratorCampaign: { policyRevision: 1, budget: { state: "active", rootUsage: { costUsd: used, toolCalls: 0 }, rootAllocation: { sessionId: "root", costUsd: 30 },
+/** A settled Orchestrator that used `used` with `free` unreserved, as the server projects it. */
+function usedUp(free: number, own: number | null, used = 30): AllocationSession {
+  const maximum = Math.min(own ?? Infinity, used + free);
+  return { id: "root", campaignAllocation: { rootSessionId: "root", generation: "gen-1", revision: 1, cost: "allocated", toolCalls: "independent", reserved: false, exhausted: ["cost"] },
+    orchestratorCampaign: { policyRevision: 1, budget: { state: "active", rootUsage: { costUsd: used, toolCalls: 0 }, rootAllocation: { sessionId: "root", costUsd: used },
       rootAllocationMaximum: { costUsd: maximum, toolCalls: null }, sessionLimits: { costBudgetUsd: own, maxToolCalls: null } } } } as unknown as AllocationSession;
 }
 
@@ -33,23 +34,32 @@ test("every restart in the web app names its run, so none can follow another fro
 });
 
 test("the highest cost offered is one the server accepts, and it is offered whenever there is one", () => {
-  const offered = (maximum: number, own: number | null, used?: number) => allocationLimits(usedUp(maximum, own, used))[0]!.range?.to ?? null;
-  assert.equal(offered(59.129, null), 59.12, "whole cents while they leave a choice");
-  assert.equal(offered(0.1 + 0.2 + 59.7 - 1e-14, null), 60, "float noise in a sum doesn't cost a cent");
-  assert.equal(offered(30.009995, 30.009995), 30.009995, "never the cent above it");
-  assert.equal(offered(30.0000005, 30.0000005), 30.0000005);
-  assert.equal(offered(30, 30), null);
-  assert.equal(offered(60 - 1e-10, 60 - 1e-10), 59.99, "the session's own limit has no tolerance");
-  // Near and far from whole cents and micro-USD, against the server's two comparisons.
-  for (let step = 1; step <= 4000; step += 1) {
-    const maximum = 30 + step * 0.000_037_3 + (step % 7) * 1e-7;
-    for (const own of [null, maximum]) {
-      const limits = allocationLimits(usedUp(maximum, own)), to = limits[0]!.range?.to;
-      assert.ok(to !== undefined && to > 30 && (own === null ? to <= maximum + 1e-9 : to <= own), `${to} for ${maximum}`);
-      // The amount as shown is the amount accepted.
-      const shown = /up to \$([\d.]+\d)\.$/u.exec(rangeText(limits[0]!))![1]!;
-      assert.deepEqual(allocationRequest(limits, { cost: shown }, { generation: "gen-1", revision: 1, policyRevision: 1 }),
-        { ok: true, request: { costUsd: to, basis: { generation: "gen-1", revision: 1, policyRevision: 1 } } });
+  const offered = (free: number, own: number | null = null, used?: number) => allocationLimits(usedUp(free, own, used))[0]!.range?.to ?? null;
+  assert.equal(offered(29.129), 59.12, "whole cents while they leave a choice");
+  assert.equal(offered(30 - 1e-13), 60, "float error in a sum doesn't cost a cent");
+  assert.equal(offered(90 - 30 - 25.000000001), 64.99, "a real difference does, however small");
+  assert.equal(offered(60, 30.009995), 30.009995, "never the cent above the session's own limit");
+  for (const own of [30.0000005, 30.0000000014, 30.000000000002]) assert.equal(offered(60, own), own, "the exact limit where nothing rounder fits");
+  assert.equal(offered(60, 60 - 1e-13), 59.99, "that limit has no tolerance");
+  assert.equal(offered(60, 30), null);
+  assert.equal(offered(90 - 50.1 - 39.9), null, "float error is not capacity");
+  // Around every step the amount is rounded to, by differences on both sides of the server's tolerance.
+  const basis = { generation: "gen-1", revision: 1, policyRevision: 1 };
+  for (const used of [30, 12.345678, 0.1 + 0.2, 90 / 7]) {
+    for (const step of [0, 1e-6, 0.004999, 0.005, 0.01, 1, 35, 59.7]) {
+      for (const nudge of [0, 1e-12, 1e-11, 1.4e-9, 1e-9, 9.99e-10, 5e-10, 1e-7, 4.9e-7]) {
+        for (const free of [step + nudge, step - nudge].filter((amount) => amount >= 0)) {
+          for (const own of [null, used + free, used + free / 2]) {
+            const session = usedUp(free, own, used), limits = allocationLimits(session), range = limits[0]!.range;
+            const most = Math.min(own ?? Infinity, used + free), name = `${free} free, ${own} own, ${used} used`;
+            if (!range) { assert.ok(most <= used + (own === most ? 0 : 1e-11), `${name}: a choice is hidden`); continue; }
+            // The amount as shown is the one sent, and passes what `CampaignBudgetLedger.admit` compares.
+            const shown = /up to \$([\d.]+\d)\.$/u.exec(rangeText(limits[0]!))![1]!;
+            assert.deepEqual(allocationRequest(limits, { cost: shown }, basis), { ok: true, request: { costUsd: range.to, basis } }, name);
+            assert.ok(range.to > used && (own === null || range.to <= own) && range.to - used <= free + 1e-9, `${name}: ${range.to} is refused`);
+          }
+        }
+      }
     }
   }
 });
