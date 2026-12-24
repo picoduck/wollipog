@@ -4,13 +4,14 @@ import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import type { SessionView } from "@wollipog/protocol";
-import { allocationLimits, allocationRequest, rangeText, restartOfThisRun, type AllocationSession } from "./campaign-allocation.js";
+import { allocationLimits, allocationRequest, draftText, rangeText, restartOfThisRun, type AllocationSession } from "./campaign-allocation.js";
 
-/** A settled Orchestrator that used `used` with `free` unreserved, as the server projects it. */
-function usedUp(free: number, own: number | null, used = 30): AllocationSession {
-  const maximum = Math.min(own ?? Infinity, used + free);
-  return { id: "root", campaignAllocation: { rootSessionId: "root", generation: "gen-1", revision: 1, cost: "allocated", toolCalls: "independent", reserved: false, exhausted: ["cost"] },
-    orchestratorCampaign: { policyRevision: 1, budget: { state: "active", rootUsage: { costUsd: used, toolCalls: 0 }, rootAllocation: { sessionId: "root", costUsd: used },
+/** An Orchestrator that used `used` with `free` unreserved, as the server projects it: settled, or
+ * still reserving an allocation of `held`. */
+function usedUp(free: number, own: number | null, used = 30, held?: number): AllocationSession {
+  const maximum = Math.min(own ?? Infinity, used + free + (held === undefined ? 0 : held - used));
+  return { id: "root", campaignAllocation: { rootSessionId: "root", generation: "gen-1", revision: 1, cost: "allocated", toolCalls: "independent", reserved: held !== undefined, exhausted: ["cost"] },
+    orchestratorCampaign: { policyRevision: 1, budget: { state: "active", rootUsage: { costUsd: used, toolCalls: 0 }, rootAllocation: { sessionId: "root", costUsd: held ?? used },
       rootAllocationMaximum: { costUsd: maximum, toolCalls: null }, sessionLimits: { costBudgetUsd: own, maxToolCalls: null } } } } as unknown as AllocationSession;
 }
 
@@ -62,4 +63,22 @@ test("the highest cost offered is one the server accepts, and it is offered when
       }
     }
   }
+});
+
+test("the form opens with, shows and sends exact amounts, so an offered change is never dropped", () => {
+  const basis = { generation: "gen-1", revision: 1, policyRevision: 1 };
+  const send = (session: AllocationSession, cost?: string) => {
+    const limits = allocationLimits(session);
+    return allocationRequest(limits, { cost: cost ?? draftText(limits[0]!) }, basis);
+  };
+  for (const held of [30.0099999997, 30.01 - 5e-12, 90 / 7]) {
+    const own = held === 90 / 7 ? 12.86 : 30.01, reserved = usedUp(60, own, 10, held), [limit] = allocationLimits(reserved);
+    assert.equal(rangeText(limit!), `From $${held} to $${own}. It can't go lower while the Orchestrator's reservation is held.`);
+    assert.deepEqual(send(reserved, String(own)), { ok: true, request: { costUsd: own, basis } });
+    assert.deepEqual(send(reserved), { ok: true, request: null }, "the opening amount is the current one");
+    assert.deepEqual(send(reserved, `${held}0`), { ok: true, request: null }, "however it is written");
+    assert.equal(rangeText(allocationLimits(usedUp(60, own, held))[0]!), `More than the $${held} already used, up to $${own}.`);
+  }
+  assert.equal(rangeText(allocationLimits(usedUp(30, null, 0.1 + 0.2))[0]!), "More than the $0.30 already used, up to $30.30.",
+    "a sum is shown without float error");
 });

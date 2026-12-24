@@ -54,10 +54,10 @@ const NOISE_USD = 1e-11;
 
 const withoutNoise = (amount: number) => Math.round(amount * 1e9) / 1e9;
 
-/** An amount to type: cents, or every digit where it isn't whole cents. */
+/** Exactly this amount: cents, or every digit where it isn't whole cents. */
 const exactUsd = (amount: number) => amount === Number(amount.toFixed(2)) ? formatUsd(amount) : `$${plainDecimal(amount)}`;
 
-/** An amount to read, without float error. */
+/** An amount only to read. The form itself never rounds: what it opens with, shows and sends is exact. */
 const readableUsd = (amount: number) => exactUsd(withoutNoise(amount));
 
 /** The highest cost to offer above `floor`, or null for none: whole cents, or micro-USD where whole
@@ -109,23 +109,21 @@ export function allocationLimits(session: AllocationSession): AllocationLimit[] 
   });
 }
 
-/** The first amount of a pair, whose unit the second one names. */
-function amountText(limit: AllocationLimit, amount: number): string {
-  return limit.kind === "cost" ? limit.text(amount) : String(amount);
-}
-
-/** The most a field accepts, in digits that are themselves accepted. */
-function mostText(limit: AllocationLimit, to: number): string {
-  return limit.kind === "cost" ? exactUsd(to) : limit.text(to);
+/** A field's bounds in words. The first of a pair leaves its unit to the second. */
+function boundTexts(limit: AllocationLimit, { above, from, to }: NonNullable<AllocationLimit["range"]>) {
+  if (limit.kind !== "cost") return { above: String(above), used: limit.text(above), from: String(from), to: limit.text(to) };
+  // Recorded usage is a sum, so it is shown without its float error, unless that reaches the maximum.
+  const sum = withoutNoise(above), used = exactUsd(Math.abs(sum - above) <= NOISE_USD && sum < to ? sum : above);
+  return { above: used, used, from: exactUsd(from ?? above), to: exactUsd(to) };
 }
 
 /** What a field accepts, as its helper. */
 export function rangeText(limit: AllocationLimit): string {
-  const { range, text } = limit;
-  if (!range) return "";
-  return range.from !== null
-    ? `From ${amountText(limit, range.from)} to ${mostText(limit, range.to)}. It can't go lower while the Orchestrator's reservation is held.`
-    : `More than the ${text(range.above)} already used, up to ${mostText(limit, range.to)}.`;
+  if (!limit.range) return "";
+  const { used, from, to } = boundTexts(limit, limit.range);
+  return limit.range.from !== null
+    ? `From ${from} to ${to}. It can't go lower while the Orchestrator's reservation is held.`
+    : `More than the ${used} already used, up to ${to}.`;
 }
 
 /** The change a form sends, or each field's error. Only a changed amount is sent. */
@@ -140,9 +138,10 @@ export function allocationRequest(limits: AllocationLimit[], draft: Partial<Reco
     const value = parsed.ok ? parsed.value : null;
     const { above, from, to } = limit.range;
     if (value === null || value <= above || from !== null && value < from || value > to) {
+      const bound = boundTexts(limit, limit.range);
       errors[limit.kind] = from !== null
-        ? `Enter an amount from ${amountText(limit, from)} to ${mostText(limit, to)}.`
-        : `Enter more than ${amountText(limit, above)} and at most ${mostText(limit, to)}.`;
+        ? `Enter an amount from ${bound.from} to ${bound.to}.`
+        : `Enter more than ${bound.above} and at most ${bound.to}.`;
     } else if (value !== limit.assigned) {
       amounts[limit.kind === "cost" ? "costUsd" : "toolCalls"] = value;
     }
@@ -157,7 +156,7 @@ function spent(limit: AllocationLimit): boolean {
 
 /** A field's opening text: the current allocation. */
 export function draftText(limit: AllocationLimit): string {
-  return limit.assigned === null ? "" : plainDecimal(limit.kind === "cost" ? withoutNoise(limit.assigned) : limit.assigned);
+  return limit.assigned === null ? "" : plainDecimal(limit.assigned);
 }
 
 /** The state a change is chosen from. The server refuses the change once any of it has moved. */
