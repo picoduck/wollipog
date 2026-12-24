@@ -586,13 +586,32 @@ test("4000 durable receipts and 64 invocation receipts with 2444 retained childr
 
 async function retainedBulk(t: TestContext, smallFrames = false, receiptReplay = false): Promise<void> {
   const temp = mkdtempSync(join(tmpdir(), "wollipog-reconcile-responsive-"));
+  let databaseDir = temp;
+  let seed: ControlPlaneDb | undefined;
+  let child: ReturnType<typeof spawn> | undefined;
+  const sockets: StrictSocket[] = [];
+  let read: DatabaseSync | undefined;
+  // Own resources before any assertion or seeding can throw; stop users before unlinking files.
+  t.after(async () => {
+    for (const socket of sockets) if (socket.readyState < 2) socket.close();
+    if (child) await stopControlPlaneProcess(child);
+    read?.close();
+    seed?.close();
+    rmSync(temp, { recursive: true, force: true });
+    if (databaseDir !== temp) rmSync(databaseDir, { recursive: true, force: true });
+  });
   // NORMAL still syncs a restarted WAL's header. These are responsiveness tests, not storage
   // benchmarks: Linux CI uses tmpfs while keeping real SQLite connections and durability modes.
   // Other platforms retain their normal temp filesystem and its storage-latency limitation.
-  const databaseDir = process.platform === "linux" ? mkdtempSync("/dev/shm/wollipog-responsive-") : temp;
-  if (process.platform === "linux") assert.equal(statfsSync(databaseDir).type, 0x01021994, "responsiveness database requires tmpfs");
+  if (process.platform === "linux") {
+    const volume = statfsSync("/dev/shm");
+    assert.equal(volume.type, 0x01021994, "responsiveness database requires tmpfs");
+    assert.ok(volume.bavail * volume.bsize >= 128 * 1024 * 1024,
+      "responsiveness database requires at least 128 MiB free in /dev/shm; increase the container's --shm-size");
+    databaseDir = mkdtempSync("/dev/shm/wollipog-responsive-");
+  }
   const databasePath = join(databaseDir, "control-plane.db");
-  const seed = ControlPlaneDb.open(databasePath);
+  seed = ControlPlaneDb.open(databasePath);
   // Only fixture construction skips fsync; the real server opens its own normally durable
   // connection. Thousands of setup commits should not dominate concurrent suite I/O.
   seed.raw().exec("PRAGMA synchronous=OFF");
@@ -651,6 +670,7 @@ async function retainedBulk(t: TestContext, smallFrames = false, receiptReplay =
   seed.createShell({ shellId: "burst-shell", sessionId: "child-1499", runnerId, name: "Synthetic Burst", createdAt: 1 });
   seed.raw().exec("PRAGMA synchronous=FULL");
   seed.close();
+  seed = undefined;
   const preloadPath = join(temp, "bulk-probe.mjs");
   writeFileSync(preloadPath, `
 import { createRequire } from 'node:module';
@@ -754,7 +774,7 @@ RunnerFrameQueue.prototype.enqueue = function(message,bytes) {
   const clientLoopDelay = monitorEventLoopDelay({ resolution: 20 });
   clientLoopDelay.enable();
   t.after(() => clientLoopDelay.disable());
-  const child = spawn(process.execPath, ["--import", "tsx", "--import",
+  child = spawn(process.execPath, ["--import", "tsx", "--import",
     fileURLToPath(new URL("./test-support/reconciliation-probe.ts", import.meta.url)),
     "--import", preloadPath, "apps/control-plane/src/index.ts"], {
     cwd: REPO_ROOT, env: { ...process.env, CONTROL_PLANE_HOST: "127.0.0.1",
@@ -771,15 +791,6 @@ RunnerFrameQueue.prototype.enqueue = function(message,bytes) {
     captureStderr(chunk);
     output = (output + String(chunk)).slice(-128_000);
     firstAckInjectedMs ??= /FIRST_ACK_INJECTED_MS=(\d+);/.exec(trace.receiptDiagnostics)?.[1];
-  });
-  const sockets: StrictSocket[] = [];
-  let read: DatabaseSync | undefined;
-  t.after(async () => {
-    for (const socket of sockets) if (socket.readyState < 2) socket.close();
-    await stopControlPlaneProcess(child);
-    read?.close();
-    rmSync(temp, { recursive: true, force: true });
-    if (databaseDir !== temp) rmSync(databaseDir, { recursive: true, force: true });
   });
   const port = await waitForControlPlaneListeningPort(child, { getLogs: () => output });
   const url = `http://127.0.0.1:${port}`;

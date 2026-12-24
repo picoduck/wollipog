@@ -95,8 +95,11 @@ reconciliation rather than a host disk's sync latency. The server still opens th
 normally, uses its real WAL worker, and keeps its FULL/NORMAL boundaries. The test retains
 two-second HTTP, pong and credential-handshake budgets, real sockets, all children, replay
 receipts, flow control and convergence assertions. Disk-backed durability/lock tests remain
-disk-backed. Linux hosts must provide writable tmpfs at `/dev/shm`; absent or misconfigured
-tmpfs fails visibly. Other operating systems retain normal temporary storage and may still
+disk-backed. Linux hosts must provide writable tmpfs at `/dev/shm` with at least 128 MiB free;
+small containers receive an explicit instruction to increase `--shm-size`, before seeding.
+The availability check is not a reservation against concurrent consumers. Cleanup is registered
+before setup, closes a partially seeded database, and stops the server before deleting its files.
+Absent or misconfigured tmpfs fails visibly. Other operating systems retain normal temporary storage and may still
 experience storage-dependent latency. tmpfs does not guarantee progress under arbitrary CPU
 starvation or memory pressure.
 
@@ -150,3 +153,25 @@ failed at HTTP 2001 ms/pong 0 ms. Removing the operation arguments from the samp
 blocked-server regression fail (twice); restoring them passed. An initial disk-only reversal
 unexpectedly passed because this session's `/tmp` was already tmpfs, so the reversal was repeated
 with an explicitly ext4 database directory. These are controlled reversals, not flaky retries.
+
+### Review hardening
+
+Review round 1 upvoted the change with two low, nonblocking findings, both accepted: a small
+container's tmpfs could fill without an explicit capacity check, and failures during setup could
+leak the database directory. The revised fixture checks available space and registers its sole
+resource cleanup before validation/seeding. No disk fallback or test skip is introduced.
+
+The review-requested blocked-server diagnostic passed ten consecutive repetitions. Fault injection
+reported only 64 MiB available: the real fixture failed with the capacity message and removed its
+temporary directory. Throwing from the first `createSession` made the original reviewed fixture
+leave both directories behind; the revised fixture closed the partial database and removed both.
+The verification script removed the original fixture's deliberately leaked directories afterward.
+These expected failures ran in standalone test processes, without mounting or resizing filesystems.
+Production/test typechecks passed again.
+
+All three revised bulk fixtures passed again while sampled every 10 ms for allocated tmpfs
+storage (database, WAL, shared memory and artifacts). The observed peak was 47,620,096 bytes
+(45.4 MiB), so the 128 MiB free-space floor provides about 2.8 times that observed peak.
+This is measured headroom, not a worst-case storage bound. Revised HTTP/pong maxima were
+99/98 ms (2100), 76/76 ms (small frames), and 75/72 ms (receipts). The 14 focused diagnostic
+and durability guards passed again. No production setting or latency budget changed.
