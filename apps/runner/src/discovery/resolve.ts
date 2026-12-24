@@ -81,6 +81,7 @@ export async function run(
   } catch (error) {
     if (!(error instanceof DiscoveryProbeError)) throw error;
     const { outcome } = error.report;
+    if (outcome === "timed_out") return { code: 1, stdout: "", stderr: "", timedOut: true, provenProcessTreeExit: false, probe: error.report };
     return { code: 1, stdout: "", stderr: "", provenProcessTreeExit: false, probe: error.report,
       errorCode: outcome === "cancelled" ? "ECANCELED" : outcome === "worker_failed" ? "PROBE_WORKER_FAILED" : "SPAWN_FAILED" };
   }

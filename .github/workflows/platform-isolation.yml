@@ -135,7 +135,7 @@ jobs:
         run: node --import tsx --test apps/runner/src/execution-isolation.test.ts apps/runner/src/runner-data-dir.test.ts apps/runner/src/spawn.test.ts apps/runner/src/linux-cgroup.test.ts
 
       - name: Verify Discovery Probe Worker
-        run: node --import tsx --test apps/runner/src/discovery/probe-worker.test.ts apps/runner/src/discovery/probe-worker-shutdown.test.ts apps/runner/src/windows-launched-process.test.ts
+        run: node --import tsx --test apps/runner/src/discovery/probe-worker.test.ts apps/runner/src/discovery/probe-launches.test.ts apps/runner/src/discovery/probe-worker-shutdown.test.ts apps/runner/src/windows-launched-process.test.ts
 
       - name: Verify Guard Parameter Operators
         run: node --import tsx --test apps/runner/src/managed-worktree-parameter-operators.test.ts

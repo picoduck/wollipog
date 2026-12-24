@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { readdir, readFile, stat } from "node:fs/promises";
 import type { LinuxCgroupBoundary, LinuxCgroupIdentity, ProviderProcessProofStandard } from "./linux-cgroup.js";
+import type { LaunchedProcess } from "./windows-launched-process.js";
 
 /** A PID plus its kernel-reported start stamp. The stamp prevents a late cleanup pass from
  * signalling an unrelated process that reused one of the provider tree's PIDs. */
@@ -271,6 +272,55 @@ function readSinglePosixProcess(pid: number): Promise<PosixProcessIdentity | und
       else resolve(parsePosixProcessTable(String(stdout)).get(pid));
     });
   });
+}
+
+/** Linux reports start times to userland in ticks of 10 ms. */
+const LINUX_TICK_MS = 10;
+const LINUX_START_TOLERANCE_MS = 100;
+/** `ps` reports whole seconds. */
+const PS_START_TOLERANCE_MS = 1_500;
+
+/** `ps` elapsed time, `[[dd-]hh:]mm:ss`, in milliseconds. */
+export function parsePsElapsed(text: string): number | undefined {
+  const match = /^(?:(?:(\d+)-)?(\d+):)?(\d+):(\d+)$/u.exec(text);
+  if (!match) return undefined;
+  const [days, hours, minutes, seconds] = match.slice(1).map((part) => Number(part ?? 0));
+  return (((days! * 24 + hours!) * 60 + minutes!) * 60 + seconds!) * 1_000;
+}
+
+/** Find the process a launch on another thread created, so that this thread can end it. It must be a
+ * child of this runner and have started during that launch. `gone`: it has ended, because nothing has
+ * its PID, or only something that is not this runner's child. Undefined: that cannot be told, and
+ * whatever has the PID must be left alone. */
+export async function identifyLaunchedPosixProcess({ pid, from, to }: LaunchedProcess): Promise<PosixProcessIdentity | "gone" | undefined> {
+  let found: PosixProcessIdentity | undefined;
+  let elapsedMs: number | undefined;
+  let tolerance = LINUX_START_TOLERANCE_MS;
+  if (process.platform === "linux") {
+    try {
+      found = parseLinuxProcStat(pid, await readFile(`/proc/${pid}/stat`, "utf8"));
+      elapsedMs = Number((await readFile("/proc/uptime", "utf8")).split(" ")[0]) * 1_000 - Number(found?.startedAt) * LINUX_TICK_MS;
+    } catch (error) { return isProcessGoneError(error) ? "gone" : undefined; }
+  } else {
+    tolerance = PS_START_TOLERANCE_MS;
+    const output = await new Promise<string | undefined>((resolve) => {
+      execFile("ps", ["-p", String(pid), "-o", "pid=,ppid=,state=,etime=,lstart="], { maxBuffer: 64 * 1024 }, (error, stdout, stderr) => {
+        // An exit status of 1 without any output is how `ps` says that there is no such process.
+        const missing = (error as { code?: unknown } | null)?.code === 1 && !String(stdout).trim() && !String(stderr).trim();
+        resolve(error && !missing ? undefined : String(stdout).trim());
+      });
+    });
+    if (output === "") return "gone";
+    const fields = /^(\d+\s+\d+\s+\S+)\s+(\S+)\s+(.+)$/u.exec(output ?? "");
+    if (fields) {
+      found = parsePosixProcessTable(`${fields[1]} ${fields[3]}`).get(pid);
+      elapsedMs = parsePsElapsed(fields[2]!);
+    }
+  }
+  const startedAt = Date.now() - (elapsedMs ?? NaN);
+  if (!found) return undefined;
+  if (found.ppid !== process.pid || found.state?.startsWith("Z")) return "gone";
+  return startedAt >= from - tolerance && startedAt <= to + tolerance ? found : undefined;
 }
 
 let cachedSelfStartTicks: bigint | null | undefined;
@@ -792,6 +842,8 @@ export class PosixProcessBoundary {
   private rootExited = false;
   private rootExitWaiters: Array<() => void> = [];
   private terminating?: Promise<boolean>;
+  /** Called with everything tracked whenever that may have changed, so another thread can take over. */
+  onTracked?: (processes: PosixProcessIdentity[]) => void;
 
   constructor(
     readonly rootPid: number,
@@ -830,7 +882,25 @@ export class PosixProcessBoundary {
   private async seedRootProcess(): Promise<void> {
     if (this.rootExited || this.rootPid <= 1 || this.owned.has(this.rootPid)) return;
     const root = await readSinglePosixProcess(this.rootPid);
-    if (root && !this.rootExited && !this.owned.has(this.rootPid)) this.owned.set(this.rootPid, root);
+    if (root && !this.rootExited && !this.owned.has(this.rootPid)) {
+      this.owned.set(this.rootPid, root);
+      this.reportTracked();
+    }
+  }
+
+  /** Take over what another owner of the same marker had tracked. As with everything tracked, a
+   * process that no longer has the same start stamp is never signalled. */
+  adopt(processes: Iterable<PosixProcessIdentity>): void {
+    for (const process of processes) this.owned.set(process.pid, process);
+  }
+
+  /** Stop tracking, because the caller stays the owner. */
+  disown(): void {
+    this.release();
+  }
+
+  private reportTracked(): void {
+    this.onTracked?.([...this.owned.values()]);
   }
 
   private hasInaccessibleTrackedPid(table: PosixProcessTable): boolean {
@@ -899,6 +969,7 @@ export class PosixProcessBoundary {
     const root = table.get(this.rootPid);
     if (root && !this.rootExited && !this.owned.has(this.rootPid)) this.owned.set(this.rootPid, root);
     this.extend(table, undefined, seq);
+    this.reportTracked();
     return { table, seq, supersededWithLiveWork: false };
   }
 
@@ -987,6 +1058,7 @@ export class PosixProcessBoundary {
         }
       }
     }
+    if (changed) this.reportTracked();
     return changed;
   }
 
@@ -1315,6 +1387,22 @@ export function releaseEmptyPosixProcessBoundaries(owner: object): Promise<boole
  * trusted because they may have been reused while the runner was offline. */
 export async function terminatePosixProcessesByMarker(marker: string): Promise<boolean> {
   if (process.platform === "win32") return true;
-  const boundary = new PosixProcessBoundary(0, undefined, marker, undefined, worktreeMarkerScanner);
-  return boundary.terminate();
+  return markedBoundary(marker).terminate();
+}
+
+function markedBoundary(marker: string): PosixProcessBoundary {
+  return new PosixProcessBoundary(0, undefined, marker, undefined, worktreeMarkerScanner);
+}
+
+/** One attempt to end everything with this marker, and everything in `tracked`, for an owner that
+ * keeps its own record. `track` receives what is left to do, and a failed attempt leaves no
+ * boundary behind for this thread to monitor. */
+export async function endRecordedPosixProcesses(
+  marker: string, tracked: Iterable<PosixProcessIdentity>, track: (processes: PosixProcessIdentity[]) => void,
+): Promise<boolean> {
+  const boundary = markedBoundary(marker);
+  boundary.adopt(tracked);
+  boundary.onTracked = track;
+  try { return await boundary.terminate(); }
+  finally { boundary.disown(); }
 }

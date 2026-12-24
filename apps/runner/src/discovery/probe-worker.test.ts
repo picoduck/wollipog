@@ -465,8 +465,8 @@ test("everything a lost worker launched is ended while the runner lives on", { t
   assert.equal(runner.exitCode ?? runner.signalCode, null);
 });
 
-// A launch that the worker was stuck in has not been reported. The Windows Job around an interactive
-// probe, and the one Node puts its own children in, still end it with the runner.
+// Also covers a process that the worker never got to report. The Windows Job around an interactive
+// probe, and the one Node puts its own children in, end it with the runner.
 test("nothing a probe worker launched outlives the runner on Windows", { skip: process.platform !== "win32" && "Windows Jobs only", timeout: 90_000 }, async (t) => {
   const { runner, exited, stopped } = await runnerWithProbes(t);
   runner.kill("SIGKILL");

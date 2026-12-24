@@ -152,7 +152,7 @@ if (windows) test("a WSL command's relay is ended when the worker dies", { skip,
   let relay: number | undefined;
   const host = new DiscoveryProbeHost((data) => {
     worker = createProbeWorker(data);
-    worker.on("message", (message: ProbeWorkerReply) => { if (message.kind === "launched") relay = message.launch.pid; });
+    worker.on("message", (message: ProbeWorkerReply) => { if (message.kind === "launched") relay = message.pid; });
     return worker;
   }, undefined, () => {});
   const lost = assert.rejects(host.run("exec", { command: "wsl.exe", tracked: false, args: ["-d", distro, "--exec", nodeRuntime!, "-e",

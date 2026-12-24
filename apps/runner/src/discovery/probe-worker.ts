@@ -1,21 +1,31 @@
+import { AsyncLocalStorage } from "node:async_hooks";
+import { setTimeout as delay } from "node:timers/promises";
 import { parentPort, workerData } from "node:worker_threads";
 import { adoptProviderContainment } from "../linux-cgroup.js";
 import { PiRpcRequestTimeoutError } from "../pi-rpc-peer.js";
 import { adoptProviderHomeRunnerMarker } from "../provider-home-lease-evidence.js";
 import { WORKTREE_DESCENDANT_MARKER_ENV } from "../posix-process-tree.js";
-import { killTree, waitForPendingKills, type AgentProcess, type SpawnAgentOptions } from "../spawn.js";
+import {
+  killTree, terminateDescendantBoundariesAfterPendingKills, waitForPendingKills, type AgentProcess, type SpawnAgentOptions,
+} from "../spawn.js";
 import { probeAcpInitialize } from "./acp-probe.js";
 import { queryClaudeModels, queryCodexAppServerModels } from "./models.js";
 import { probePiRpcInThread } from "./pi-rpc.js";
 import { execTracked, execUntracked, ProbeDeadlineError, type ProbeOutcome, type ProbeReport } from "./probe-exec.js";
 import type { DiscoveryProbeJobs, DiscoveryProbeName, ProbeRuntime, ProbeWorkerData, ProbeWorkerReply, ProbeWorkerRequest } from "./probe-worker-client.js";
 import {
-  adoptProbeLaunchGate, discoveryProbeCancelled, discoveryStopped, launchDiscoveryProbe, onDiscoveryProbeLaunch,
-  shutdownDiscoveryProbes, spawnDiscoveryProbe,
+  adoptProbeLaunchGate, discoveryProbeCancelled, discoveryStopped, launchDiscoveryProbe,
+  observeDiscoveryProbeLaunches, shutdownDiscoveryProbes, spawnDiscoveryProbe,
 } from "./probes.js";
 
 /** The main thread applies its own, shorter shutdown deadline. */
 const SHUTDOWN_DRAIN_MS = 30_000;
+/** How long the last launches may take to be reported as over once their trees are gone. */
+const LAST_REPORTS_MS = 1_000;
+
+/** The probe this code runs for, and the one process it launched. */
+interface ProbeLaunch { id: number; child?: AgentProcess }
+const currentLaunch = new AsyncLocalStorage<ProbeLaunch>();
 
 /** Watches the one process an interactive probe launches, and what the probe made of it. */
 class InteractiveProbe {
@@ -54,10 +64,6 @@ class InteractiveProbe {
     onProcess: (proof: Promise<boolean>): void => { this.proof = proof; },
   };
 
-  /** Resolves once ending the WSL group is over, which can be seconds after the answer. True means
-   * that the group is gone, or that nothing was launched. */
-  async reaped(): Promise<boolean> { return !this.child || await this.child.wslReapCompletion === true; }
-
   failed(error: unknown): void {
     this.failure = error instanceof ProbeDeadlineError || error instanceof PiRpcRequestTimeoutError ? "timed_out" : "protocol_failed";
   }
@@ -90,9 +96,7 @@ const interactive: { [N in Exclude<DiscoveryProbeName, "exec">]: Handler<N> } = 
 
 type Settled = Omit<Extract<ProbeWorkerReply, { kind: "settled" }>, "kind" | "id" | "sentAt">;
 
-async function execute(
-  { name, input, runtime }: Extract<ProbeWorkerRequest, { kind: "probe" }>, reaped: () => void,
-): Promise<Settled> {
+async function execute({ name, input, runtime }: Extract<ProbeWorkerRequest, { kind: "probe" }>): Promise<Settled> {
   if (name === "exec") {
     const { command, args, options, tracked } = input as DiscoveryProbeJobs["exec"]["input"];
     // Windows and WSL launches have no tree boundary here, so only their root exit is observable.
@@ -116,10 +120,19 @@ async function execute(
     // Error subclasses do not survive structured cloning; callers classify by message and RPC code.
     return { error: { message: error instanceof Error ? error.message : String(error),
       code: (error as { code?: unknown } | undefined)?.code }, proven: await probe.proof, report: probe.report() };
-  } finally {
-    // Without this message the main thread keeps the group, and ends it if this worker is lost.
-    if (runtime.wslPidfile) void probe.reaped().then((gone) => { if (gone) reaped(); }, () => {});
   }
+}
+
+/** Whether a launch is over: everything a deadline would have ended is gone. This can be long after
+ * the answer. False: that is not proven, so the main thread keeps its record. */
+async function launchIsOver({ child }: ProbeLaunch, provenTreeExit: boolean): Promise<boolean> {
+  if (child?.pid === undefined) return true;
+  if (child.posixBoundary) return provenTreeExit;
+  if (child.wslReap && await child.wslReapCompletion !== true) return false;
+  // What is left has no boundary here: a command, of which only the root is ours to end, or the
+  // launcher of an interactive Windows probe, whose exit ends the Windows Job that holds the tree.
+  if (child.exitCode === null && child.signalCode === null) await new Promise((resolve) => child.once("exit", resolve));
+  return true;
 }
 
 /** Only the fixed source/SEA entry starts this worker; there is no public RPC or CLI entry. */
@@ -128,17 +141,33 @@ function runDiscoveryProbeWorker(): void {
   const port = parentPort;
   adoptProbeLaunchGate((workerData as ProbeWorkerData).launchGate);
   const send = (reply: ProbeWorkerReply) => port.postMessage(reply);
-  // Elsewhere the main thread finds a lost worker's processes by marker and cgroup.
-  if (process.platform === "win32") onDiscoveryProbeLaunch((child, from, to) => {
-    const { pid } = child;
-    if (pid === undefined) return;
-    send({ kind: "launched", launch: { pid, from, to } });
-    child.once("exit", () => send({ kind: "exited", pid }));
+  // As in the runner itself, a stray rejection must not take down every probe that is running. The
+  // probe it came from still has its deadline. Only the type is logged: a message could be private.
+  process.on("unhandledRejection", (reason) => {
+    const type = reason instanceof Error && /^\w+$/u.test(reason.name) ? reason.name : typeof reason;
+    console.error(`[runner] unhandledRejection in the discovery probe worker (continuing) — ${type}`);
   });
+  observeDiscoveryProbeLaunches({
+    probe: () => currentLaunch.getStore()?.id ?? 0,
+    launched: (child, from, to) => {
+      const launch = currentLaunch.getStore();
+      if (!launch) return;
+      launch.child = child;
+      const { id } = launch;
+      if (child.pid !== undefined) send({ kind: "launched", id, pid: child.pid, from, to });
+      if (child.posixBoundary) child.posixBoundary.onTracked = (processes) => send({ kind: "tracked", id, processes });
+    },
+  });
+  const running = new Set<Promise<void>>();
   port.on("message", (message: ProbeWorkerRequest) => {
     if (message.kind === "shutdown") {
       shutdownDiscoveryProbes();
-      void waitForPendingKills(SHUTDOWN_DRAIN_MS).then((complete) => send({ kind: "stopped", complete }));
+      // Also try again to end trees that an earlier attempt could not.
+      terminateDescendantBoundariesAfterPendingKills();
+      void waitForPendingKills(SHUTDOWN_DRAIN_MS).then(async (complete) => {
+        await Promise.race([Promise.all(running), delay(LAST_REPORTS_MS)]);
+        send({ kind: "stopped", complete });
+      });
       return;
     }
     const failed = (outcome: ProbeOutcome, error: unknown): Settled => ({ proven: false,
@@ -153,10 +182,16 @@ function runDiscoveryProbeWorker(): void {
           adoptProviderContainment(message.runtime.owned.containment);
         } catch (error) { return failed("spawn_failed", error); }
       }
-      return await execute(message, () => send({ kind: "reaped", id: message.id }));
+      return await execute(message);
     };
-    void start().catch((error: unknown) => failed("protocol_failed", error))
-      .then((settled) => send({ kind: "settled", id: message.id, ...settled, sentAt: process.hrtime.bigint() }));
+    const { id } = message;
+    const launch: ProbeLaunch = { id };
+    const finished = currentLaunch.run(launch, async () => {
+      const settled = await start().catch((error: unknown) => failed("protocol_failed", error));
+      send({ kind: "settled", id, ...settled, sentAt: process.hrtime.bigint() });
+      if (await launchIsOver(launch, settled.proven)) send({ kind: "over", id });
+    }).finally(() => { running.delete(finished); });
+    running.add(finished);
   });
 }
 
