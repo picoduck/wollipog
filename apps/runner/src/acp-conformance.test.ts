@@ -1422,6 +1422,111 @@ test("releasing a terminal adds only the held query when the other stream printe
   }
 });
 
+test("a held query is recorded once when a tool call repeats only what was printed after it (#1329)", async (t) => {
+  const terminal = terminalClient(t);
+  const at = "https://docs.example/?";
+  // What is printed before each tool call, and whether that call repeats it.
+  const recorded = async (...steps: Array<[string, boolean]>) => {
+    await terminal.start();
+    for (const [text, told] of steps) {
+      await terminal.print(text);
+      terminal.update(told ? text : undefined);
+    }
+    return terminal.output();
+  };
+  assert.equal(await recorded([`${at}tab=examples`, false], [" done", true]), `${at}tab=examples`);
+  assert.equal(await recorded([`${at}tab=examples.`, false], [" done", true]), `${at}tab=examples.`, "with the full stop after it");
+  assert.equal(await recorded([`${at}tab=exa`, false], ["mples done", true]), `${at}tab=exa`);
+  assert.equal(await recorded([`${at}tab=exa`, false], ["mp", true], ["les done", true]), `${at}tab=exa`);
+  assert.equal(await recorded([`${at}tab=exa`, false], ["mp", true], ["les done", false]), `${at}tab=exales done`);
+  assert.equal(await recorded([`${at}tab=exa`, false], ["mp", false], ["les", true], [" done", false]), `${at}tab=examp done`);
+  assert.equal(await recorded([`${at}tab=exa`, true], ["mples done", false]), "mples done");
+  assert.equal(await recorded([`${at}tab=exa`, true], ["mples done", true]), "");
+  assert.equal(await recorded([`${at}tab=exa`, false], ["&sig=made0up0secret done", false]), `${at}[redacted] done`);
+  assert.equal(await recorded([`${at}tab=exa`, false], ["&sig=made0up0secret done", true]), `${at}[redacted]`);
+  // The call repeats everything there is, or the other stream printed meanwhile.
+  await terminal.start();
+  await terminal.print(`${at}tab=examples`);
+  terminal.update();
+  await terminal.print(" done");
+  terminal.update(`${at}tab=examples done`);
+  assert.equal(terminal.output(), `${at}`);
+  await terminal.start();
+  await terminal.print(`${at}tab=examples`);
+  terminal.update();
+  await terminal.print("warning\n", 1);
+  terminal.update("warning\n");
+  await terminal.print(" done");
+  terminal.update(" done");
+  assert.equal(terminal.output(), `${at}tab=examples`);
+});
+
+test("output is recorded once, except what a tool call repeats, wherever it is cut (#1329)", async (t) => {
+  const terminal = terminalClient(t);
+  const output = "see https://docs.example/?tab=examples. Then https://docs.example/b?c=2&d=3";
+  for (let first = 4; first < output.length; first += 4) {
+    for (let second = first + 3; second < output.length; second += 7) {
+      const pieces = [output.slice(0, first), output.slice(first, second), output.slice(second)];
+      for (let repeated = 0; repeated < 8; repeated++) {
+        await terminal.start();
+        for (const [index, piece] of pieces.entries()) {
+          await terminal.print(piece);
+          terminal.update(repeated >> index & 1 ? piece : undefined);
+        }
+        await terminal.end();
+        await terminal.release();
+        assert.equal(terminal.output(), pieces.filter((_, index) => !(repeated >> index & 1)).join(""), JSON.stringify([pieces, repeated]));
+      }
+    }
+  }
+});
+
+test("a held query is settled once when the command ends, and when the session stops (#1329)", async (t) => {
+  const stops = {
+    dispose: (inner: any) => { inner.dispose(); inner.dispose(); },
+    newSession: async (inner: any) => {
+      inner.negotiation = { stable: {}, authMethods: [] };
+      inner.peer.request = async () => ({ sessionId: "s" });
+      await inner.newSession(process.cwd());
+    },
+    close: async (inner: any) => {
+      inner.negotiation = { stable: { sessionClose: true }, authMethods: [] };
+      inner.peer.request = async () => ({});
+      assert.equal(await inner.closeSession(), true);
+    },
+  };
+  for (const [printed, after, ended, settled] of [
+    ["tab=examples", "", true, "tab=examples"],
+    ["tab=examples", " done", false, "tab=examples"],
+    ["tab=examples", "", false, "…"],
+    ["tab=examples", "&sig=made0up0secret", false, "[redacted]"],
+    ["X-Amz-Date=20260102T110000Z", "", true, "[redacted]"],
+  ] as const) {
+    for (const [name, stop] of Object.entries(stops)) {
+      const terminal = terminalClient(t);
+      await terminal.start();
+      await terminal.print(`${AT}${printed}`);
+      terminal.update();
+      assert.equal(terminal.output(), AT, "nothing is said about it while it may go on");
+      if (after) await terminal.print(after);
+      if (ended) await terminal.end();
+      await stop(terminal.inner);
+      assert.equal(terminal.output(), `${AT}${settled}`, `${printed}${after} ${name}`);
+    }
+    // The tool call ends after the command, and the session after both.
+    if (!ended) continue;
+    const terminal = terminalClient(t);
+    await terminal.start();
+    await terminal.print(`${AT}${printed}`);
+    terminal.update(undefined, { status: "in_progress" });
+    await terminal.end();
+    terminal.update();
+    await terminal.release();
+    terminal.inner.dispose();
+    assert.equal(terminal.output(), `${AT}${settled}`);
+  }
+});
+
 async function fixture(name: string): Promise<{ result: unknown }> {
   return JSON.parse(await readFile(new URL(name, fixtures), "utf8")) as { result: unknown };
 }

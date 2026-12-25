@@ -2333,7 +2333,11 @@ unknown kind, S3 website endpoints, `r2.dev` and custom domains.
 
 A new request with such an item is refused, naming the item, the field and the reason, never the link:
 attach the capture as a Session artifact, or use a signed link that has not expired. Repeating a
-request that is already stored still returns its decision. The control plane judges every link again,
+request that is already stored still returns its decision. A new link that carries a signature or
+access token must also be percent-encoded: with raw whitespace, a control character, a double quote, an
+angle bracket, a backtick, a backslash, or a single quote that would end the link in text, it is refused
+the same way, because records could not find all of it to leave its query out. An ordinary link is not,
+and stored decisions stay as they are. The control plane judges every link again,
 by its own clock, when an approval arrives: it refuses the approval and leaves the decision pending.
 Deny always works. The review card marks the item Unavailable with its reason, offers no link and no
 Reviewed mark, and changes on its own when a link expires while it is open.
@@ -2356,9 +2360,9 @@ the recorded text of tool calls and their results, including imported transcript
 of the link with `?[redacted]`. In output that is still arriving, an unfinished link's query is held
 back until the link ends or proves to be signed. A link counts as signed when a parameter of its query,
 or of a link inside one of its values, holds a signature; an encoded value that only mentions one is
-ordinary text. A signature is found in every spelling the server takes for an evidence link
-(`https:host/…`), except where the link itself holds a raw space or quote, or in its query a raw
-backslash, which a URL should percent-encode: the text ends the link there.
+ordinary text. A signature is found in every spelling the server takes for a new evidence link
+(`https:host/…`). In other text, a link ends at raw whitespace, so one wrapped across lines is cut at the
+break, at a quote, and in its query at a raw backslash; a signature after that is not found.
 
 An ACP agent can read terminal output that holds only a part of a signed link, because the output limit
 cut it off or the command's other output stream printed in the middle of it, and copy that part into a
@@ -2370,6 +2374,10 @@ longer than 16,384 characters. The limits: a part shorter than 16 characters is 
 and plain links are left out too for the rest of that session; and a session loaded again later starts
 without the rule, although the agent may still remember the part. Recorded terminal output, diffs and
 approval requests are not affected, nor is what the agent receives.
+
+A query that terminal output held back is recorded once, when it is known. If the command ended there, the
+link was ordinary, unless it shows that a signature was coming. If the terminal was released or the session
+stopped first, "…" stands for the query.
 
 A link that an agent shortened itself before reporting it can't be recognized, and one that a tool call
 in progress cut off before anything showed a signature was coming keeps the parameters it has so far. What

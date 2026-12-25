@@ -10,7 +10,7 @@ import type {
   TerminalOutputResponse,
   WaitForTerminalExitResponse,
 } from "@agentclientprotocol/sdk";
-import { SignedUrlStreamRedactor, signedQuerySpans, type AgentContext, type QueryPart, type StreamLink } from "@wollipog/protocol";
+import { SignedUrlStreamRedactor, signedQuerySpans, type AgentContext, type HeldQuery, type QueryPart, type StreamLink } from "@wollipog/protocol";
 import { quote } from "shell-quote";
 import { runContextCommand } from "./context-command.js";
 import { sensitiveEnvironmentName } from "./env-security.js";
@@ -450,9 +450,9 @@ export class AcpTerminalService {
     };
   }
 
-  /** The output as the transcript stores it. It stops in the query of each link `held`, which may still prove
+  /** The output as the transcript stores it. It stops in each query `held`, whose link may still prove
    * to be signed; that query follows once it can be told. */
-  recorded(sessionId: string, terminalId: string): { output: string; truncated: boolean; cursor: number; held: StreamLink[] } {
+  recorded(sessionId: string, terminalId: string): { output: string; truncated: boolean; cursor: number; held: HeldQuery[] } {
     const { recorded, redactors } = this.get(sessionId, terminalId);
     return { output: recorded.text, truncated: recorded.truncated, cursor: recorded.cursor,
       held: OUTPUT_STREAMS.flatMap((stream) => redactors[stream].held ?? []) };

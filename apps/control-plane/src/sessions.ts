@@ -1,5 +1,5 @@
 import { isManagedModelChoice, resolveManagedModelChoice } from "@wollipog/protocol";
-import { EVIDENCE_LINK_PROBLEM_TEXT, parseEvidenceLink, unavailableEvidence, unavailableEvidenceSentence } from "@wollipog/protocol";
+import { EVIDENCE_LINK_PROBLEM_TEXT, parseEvidenceLink, signedLinkHasRawCharacter, unavailableEvidence, unavailableEvidenceSentence } from "@wollipog/protocol";
 import { ANTIGRAVITY_AGENT_ID, ANTIGRAVITY_AUTO_MODE, ANTIGRAVITY_FULL_PERMISSIONS_MODE, managedWorktreeUnsupportedReason } from "@wollipog/protocol";
 import type { WollipogPromptOrigin } from "@wollipog/protocol";
 import { normalizeWorkflowDecisionOwnerRule, sameWorkflowDecisionOwnerRule } from "@wollipog/protocol";
@@ -16456,6 +16456,12 @@ export class SessionsService {
       return fail(`evidence item ${evidence.findIndex((item) => item.evidenceId === unusable.evidenceId) + 1}: uri ` +
         `${EVIDENCE_LINK_PROBLEM_TEXT[unusable.reason]}. Attach the capture as a Session artifact, or use a signed link ` +
         "that has not expired", 400);
+    }
+    // Records leave out a signed link's query, which they find by reading the link in text (#1329).
+    const unreadable = evidence.findIndex((item) => item.uri !== undefined && signedLinkHasRawCharacter(item.uri));
+    if (unreadable >= 0 && !this.db.workflowDecisionByRequestId(sessionId, request.requestId)) {
+      return fail(`evidence item ${unreadable + 1}: uri is a signed link, so it must be percent-encoded, without raw ` +
+        "whitespace, control characters, quotes, angle brackets, backticks or backslashes", 400);
     }
     const child = this.db.getSession(sessionId);
     if (!child) return fail("session not found", 404);

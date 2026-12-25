@@ -26414,7 +26414,7 @@ function storeEvidenceDecision(h: ReturnType<typeof uiEvidenceReviewHarness>, ch
   return created.data.occurrenceId;
 }
 
-test("a new request with an unusable evidence link is refused by item, field and reason, never the link (#1329)", (t) => {
+test("a new request with an unusable evidence link is refused by item, field and reason, never the link (#1329)", async (t) => {
   t.mock.timers.enable({ apis: ["Date"], now: EVIDENCE_CLOCK });
   const h = uiEvidenceReviewHarness();
   try {
@@ -26426,6 +26426,11 @@ test("a new request with an unusable evidence link is refused by item, field and
         `evidence item 2: uri carries no authorization. ${remedy}`],
       ["expired", [signedEvidence("expired", 60)], `evidence item 1: uri has expired. ${remedy}`],
       ["policy", [policyEvidence("policy", EVIDENCE_CLOCK)], `evidence item 1: uri has expired. ${remedy}`],
+      // The URL parser reads past a raw character that ends the link in text, so records could not leave its query out.
+      ...["\t", "\n", " ", '"', "<", "`", "\\"].map((raw, index): [string, unknown[], string] =>
+        [`raw ${index}`, [signedEvidence("usable"), { ...signedEvidence("raw"), uri: signedEvidence("raw").uri.replace("&X-Amz-Date", `&v=1${raw}2&X-Amz-Date`) }],
+          "evidence item 2: uri is a signed link, so it must be percent-encoded, without raw whitespace, control characters, " +
+          "quotes, angle brackets, backticks or backslashes"]),
     ];
     for (const [requestId, evidence, expected] of cases) {
       const refused = h.request(child.id, requestId, evidence);
@@ -26437,6 +26442,15 @@ test("a new request with an unusable evidence link is refused by item, field and
     assert.ok(usable.ok && usable.data, usable.error);
     assert.ok(h.request(child.id, "artifact", [{ ...shot, uri: unsignedEvidence("copy").uri }]).ok,
       "an artifact is judged by its own checked bytes, so its external copy does not matter");
+
+    // An ordinary link holds nothing to leave out, and a request stored earlier is still found, approved and consumed.
+    assert.ok(h.request(child.id, "ordinary", [{ evidenceId: "ordinary", uri: "https://evidence.example/a shot.png?q=two words", sha256: "a".repeat(64) }]).ok);
+    const raw = { ...signedEvidence("raw", 172_800), uri: signedEvidence("raw", 172_800).uri.replace("X-Amz-Date", "X-Amz-\tDate") };
+    const storedId = storeEvidenceDecision(h, child.id, "stored-raw", [raw]);
+    const repeated = h.request(child.id, "stored-raw", [raw]);
+    assert.ok(repeated.ok && repeated.data?.occurrenceId === storedId, repeated.error);
+    assert.ok(h.svc.approve(child.id, storedId, "approve", { kind: "human", id: "owner" }, undefined, () => true, ["raw"]).ok);
+    assert.ok((await h.svc.consumeWorkflowDecision(child.id, storedId, { resourceSnapshot: repeated.data.resourceSnapshot })).ok);
 
     // The same request repeated after its link expired is still the stored occurrence, not a new request.
     t.mock.timers.setTime(EVIDENCE_CLOCK + 24 * 3_600_000);

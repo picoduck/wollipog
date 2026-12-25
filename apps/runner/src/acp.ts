@@ -210,9 +210,9 @@ export class AcpClient {
   private readonly providerTurnResponseSettleMs: number;
   private readonly filesystem: AcpFilesystemService;
   private readonly terminals: AcpTerminalService;
-  /** How far each referenced terminal's output was read: as the agent sees it, and as it is recorded. When
-   * the recorded output stopped in a link's query, that link is `held`. */
-  private readonly terminalEventOutput = new Map<string, { cursor: number; recorded: number; held: StreamLink[] }>();
+  /** How far each referenced terminal's output was read: as the agent sees it, and as it is recorded. The
+   * recorded output stopped in each query `held`. */
+  private readonly terminalEventOutput = new Map<string, { cursor: number; recorded: number; held: PendingQuery[] }>();
   /** Signed links of which terminal output gave the agent a part it can't be recognized by, in this ACP
    * session. The agent can copy that part into a tool call. See {@link recordedToolText}. */
   private partlyReadLinks: StreamLink[] = [];
@@ -382,6 +382,7 @@ export class AcpClient {
     // response/notification still buffered in the child pipe.
     this.child.on("close", (code) => {
       this.transportClosed = true;
+      this.finishTerminalLinks();
       this.terminals.dispose();
       this.peer.dispose("agent process exited");
       this.settlePendingPermissions();
@@ -501,8 +502,8 @@ export class AcpClient {
     this.antigravityQuestionCalls.clear();
     this.antigravityCommandCorrelation.clear();
     this.antigravityWorktreeAutoSelected = false;
+    this.finishTerminalLinks();
     if (this.sessionId) this.terminals.releaseSession(this.sessionId);
-    this.terminalEventOutput.clear();
     this.partlyReadLinks = [];
     this.filesystem.setRoot(cwd);
     this.filesystem.setAdditionalRoots(this.sessionContext?.additionalDirectories ?? []);
@@ -543,8 +544,8 @@ export class AcpClient {
     this.antigravityWorktreeAutoSelected = false;
     // The caller supplies the durable ACP id, so establish the notification boundary before the
     // request. Agents may publish same-session state immediately around the resume/load response.
+    this.finishTerminalLinks();
     if (this.sessionId) this.terminals.releaseSession(this.sessionId);
-    this.terminalEventOutput.clear();
     this.partlyReadLinks = [];
     this.filesystem.setRoot(cwd);
     this.filesystem.setAdditionalRoots(this.sessionContext?.additionalDirectories ?? []);
@@ -627,8 +628,8 @@ export class AcpClient {
     } catch {
       throw new Error("ACP session close failed");
     }
+    this.finishTerminalLinks();
     this.terminals.releaseSession(this.sessionId);
-    this.terminalEventOutput.clear();
     this.partlyReadLinks = [];
     this.sessionId = null;
     return true;
@@ -1152,6 +1153,7 @@ export class AcpClient {
     this.disposed = true;
     this.finishLaunch();
     this.transportClosed = true;
+    this.finishTerminalLinks();
     this.terminals.dispose();
     this.settlePendingPermissions();
     this.cancelElicitations();
@@ -1572,10 +1574,16 @@ export class AcpClient {
   /** This terminal is being released. When its recorded output stopped in a link's query, that query follows
    * if it can be told by now, and nothing else does. */
   private finishTerminalLink(terminalId: string): void {
-    for (const { signed, rest } of this.terminalEventOutput.get(terminalId)?.held ?? []) {
-      const text = signed === null ? "…" : rest;
+    for (const query of this.terminalEventOutput.get(terminalId)?.held ?? []) {
+      const text = query.link.signed === null ? wholeQueryTold(query) ? "" : "…" : untoldQuery(query);
       if (text) this.ev.onEvent({ kind: "command_output", text });
     }
+    this.terminalEventOutput.delete(terminalId);
+  }
+
+  /** The same for every terminal, because the session ends. */
+  private finishTerminalLinks(): void {
+    for (const terminalId of [...this.terminalEventOutput.keys()]) this.finishTerminalLink(terminalId);
   }
 
   private notePartlyRead(links: StreamLink[]): void {
@@ -1629,11 +1637,22 @@ export class AcpClient {
       const previous = this.terminalEventOutput.get(item.terminalId);
       const recorded = this.terminals.recorded(this.sessionId, item.terminalId);
       const delta = terminalOutputDelta(previous?.cursor, snapshot);
-      const told = delta !== null && !this.mayRepeatSignedLink() && (embedded.includes(delta) || embedded.includes(snapshot.output));
-      this.terminalEventOutput.set(item.terminalId,
-        { cursor: snapshot.cursor, recorded: recorded.cursor, held: told ? [] : recorded.held });
-      if (told) continue;
-      for (const chunk of utf8Chunks(terminalOutputDelta(previous?.recorded, recorded) ?? "", 64 * 1024)) {
+      const repeats = delta !== null && !this.mayRepeatSignedLink();
+      const allTold = repeats && embedded.includes(snapshot.output);
+      const told = allTold || (repeats && embedded.includes(delta));
+      const held = allTold ? [] : previous?.held ?? [];
+      this.terminalEventOutput.set(item.terminalId, { cursor: snapshot.cursor, recorded: recorded.cursor,
+        held: recorded.held.map(({ link, length }) => {
+          const before = held.find((query) => query.link === link);
+          const ranges = before?.told ?? [];
+          const from = before?.length ?? 0;
+          return { link, length, told: told && length > from ? [...ranges, [from, length] as const] : ranges };
+        }) });
+      const decided = held.filter(({ link }) => link.signed !== null);
+      // What the call repeats is recorded with it. What was held until now came before that.
+      const output = told ? decided.map((query) => untoldQuery(query, query.length)).join("")
+        : withoutToldQueries(terminalOutputDelta(previous?.recorded, recorded) ?? "", decided);
+      for (const chunk of utf8Chunks(output, 64 * 1024)) {
         this.ev.onEvent({ kind: "command_output", text: chunk });
       }
     }
@@ -1867,7 +1886,6 @@ export class AcpClient {
     return this.runProviderTurnClientRequest(() => {
       this.finishTerminalLink(params.terminalId);
       this.terminals.release(params.sessionId, params.terminalId);
-      this.terminalEventOutput.delete(params.terminalId);
       return {};
     });
   }
@@ -1936,6 +1954,44 @@ function utf8Chunks(text: string, maxBytes: number): string[] {
 }
 
 const TERMINAL_OUTPUT_TRUNCATED = "[terminal output truncated]\n";
+
+/** The query of a link in recorded terminal output that may still prove to be signed. */
+interface PendingQuery {
+  link: StreamLink;
+  /** How much of it was printed when the terminal was last referenced. */
+  length: number;
+  /** The parts of it that tool calls repeated, so they are recorded with those. */
+  told: ReadonlyArray<readonly [start: number, end: number]>;
+}
+
+function wholeQueryTold({ told, length }: PendingQuery): boolean {
+  return told.reduce((sum, [start, end]) => sum + end - start, 0) >= length;
+}
+
+/** What is recorded of a decided query up to `end`: the parts that no tool call repeated, or what stands for
+ * a signed one. */
+function untoldQuery(query: PendingQuery, end = Infinity): string {
+  const { link, told } = query;
+  if (link.signed) return wholeQueryTold(query) ? "" : link.rest;
+  let text = "";
+  let from = 0;
+  for (const range of told) {
+    text += link.rest.slice(from, range[0]);
+    from = range[1];
+  }
+  return text + link.rest.slice(from, end);
+}
+
+/** Recorded output that begins with queries held until now, without the parts that tool calls repeated. */
+function withoutToldQueries(output: string, decided: readonly PendingQuery[]): string {
+  let kept = "";
+  for (const query of decided) {
+    if (query.told.length === 0 || query.link.signed || !output.startsWith(query.link.rest)) continue;
+    kept += untoldQuery(query);
+    output = output.slice(query.link.rest.length);
+  }
+  return kept + output;
+}
 
 export function terminalOutputDelta(
   previousCursor: number | undefined,

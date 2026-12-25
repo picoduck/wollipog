@@ -7,6 +7,7 @@ import {
   parseEvidenceLink,
   redactSignedUrl,
   redactSignedUrls,
+  signedLinkHasRawCharacter,
   signedUrlExpiry,
   unavailableEvidence,
   unavailableEvidenceSentence,
@@ -260,7 +261,7 @@ test("a stream without a signed link is returned exactly as it arrived", () => {
 test("a stream holds back a query until its link ends, and says so", () => {
   const redactor = new SignedUrlStreamRedactor();
   assert.equal(redactor.push("see https://captures.example/a?versionId=1"), "see https://captures.example/a?");
-  assert.equal(redactor.held?.signed, null);
+  assert.deepEqual(redactor.held, { link: { signed: null, rest: "" }, length: "versionId=1".length });
   assert.equal(redactor.push(" next"), "versionId=1 next");
   assert.equal(redactor.held, null);
   assert.equal(redactor.push("https://captures.example/a?q=1"), "https://captures.example/a?");
@@ -309,13 +310,13 @@ test("a stream says what became of the link it stopped in, to those who took it 
     redactor.push(link);
     const held = redactor.held!;
     redactor.push(rest);
-    assert.deepEqual(held, { signed, rest: query }, rest);
+    assert.deepEqual(held.link, { signed, rest: query }, rest);
   }
   const ended = new SignedUrlStreamRedactor();
   ended.push(link);
   const held = ended.held!;
   ended.flush();
-  assert.deepEqual(held, { signed: false, rest: "versionId=1" });
+  assert.deepEqual(held.link, { signed: false, rest: "versionId=1" });
 });
 
 test("what follows a link's fragment is judged by itself", () => {
@@ -374,6 +375,22 @@ test("links are read in time linear in their length", () => {
     new SignedUrlStreamRedactor().push(text);
   }
   assert.ok(performance.now() - started < 5_000, `${performance.now() - started} ms`);
+});
+
+test("an endless address is read once, not once for each scheme in it", () => {
+  for (const tail of ["", "@storage.googleapis.com", "@docs.example"]) {
+    const text = "https:".repeat(50_000) + tail;
+    const started = performance.now();
+    new SignedUrlStreamRedactor().push(text);
+    redactSignedUrls(`${text}/?access_token=made0up0secret`);
+    assert.ok(performance.now() - started < 1_000, `${tail}: ${performance.now() - started} ms`);
+  }
+  for (const [address, signed] of [["https:https:https://storage.googleapis.com", true], ["https:https:@storage.googleapis.com", true],
+    ["https://user:https:@storage.googleapis.com:443", true], ["https:https:storage.googleapis.com", true],
+    ["https://storage.googleapis.com@docs.example", false], ["https:storage.googleapis.com:https:docs.example", false]] as const) {
+    const link = `${address}/b/a?access_token=made0up0secret`;
+    assert.equal(redactSignedUrls(link), signed ? `${address}/b/a?[redacted]` : link);
+  }
 });
 
 test("one link's query is replaced and marked, or it is left for the caller", () => {
@@ -491,4 +508,78 @@ test("the signature of a link cut off anywhere is never kept, whatever comes fir
       }
     }
   }
+});
+
+test("a storage host is found after any number of slashes and in any bucket name, whole or in pieces", () => {
+  const query = "/b/a?access_token=made0up0secret";
+  for (const address of [`https:${"/".repeat(1050)}storage.googleapis.com`, `https:${"/".repeat(40_000)}storage.googleapis.com`,
+    `https://${"a.".repeat(700)}storage.googleapis.com`]) {
+    const link = `got ${address}${query} end`;
+    const redacted = `got ${address}/b/a?[redacted] end`;
+    assert.equal(redactSignedUrls(link), redacted);
+    for (const size of [1, 700, 5000, 20_000]) {
+      if (size === 1 && link.length > 5000) continue;
+      const stream = new SignedUrlStreamRedactor();
+      let out = "";
+      for (let at = 0; at < link.length; at += size) out += stream.push(link.slice(at, at + size));
+      assert.equal(out + stream.flush(), redacted, `in pieces of ${size}`);
+    }
+  }
+});
+
+test("parameters are read as the URL parser reads them: split at & only", () => {
+  for (const link of ["https://docs.example/search?q=example?sig=name", "https://docs.example/search?q=example;sig=name",
+    "https://docs.example/search?q=a?b;Signature=1&page=2", "https://storage.googleapis.com/b?q=x;access_token=1"]) {
+    assert.ok(![...new URL(link).searchParams.keys()].some((name) => /^(?:sig|signature|access_token)$/iu.test(name)));
+    assert.equal(redactSignedUrl(link), null, link);
+    assert.equal(redactSignedUrls(link), link);
+    assert.equal(redactSignedUrls(`${link} end`), `${link} end`);
+  }
+  // A value or a bare part that is a link has parameters of its own.
+  for (const [link, kept] of [
+    ["https://docs.example/open?to=https://captures.example/a?sig=made0up0secret", "https://docs.example/open?"],
+    ["https://docs.example/open?https://captures.example/a?v=1&sig=made0up0secret", "https://docs.example/open?"],
+    ["https://docs.example/open?https%3A%2F%2Fcaptures.example%2Fa%3Fsig%3Dmade0up0secret", "https://docs.example/open?"],
+    ["[https://docs.example/a?b](https://captures.example/a?sig=made0up0secret", "[https://docs.example/a?"],
+    ["https://captures.example/a?v=1&amp;amp;sig=made0up0secret", "https://captures.example/a?"],
+  ] as const) assert.equal(redactSignedUrls(link), `${kept}[redacted]`);
+});
+
+test("a Policy parameter speaks for a link's expiry only beside Key-Pair-Id", () => {
+  const now = Date.UTC(2026, 0, 2);
+  const v2 = (expires: number, more = "") =>
+    `https://made-up.s3.amazonaws.com/a.png?AWSAccessKeyId=made-up&Signature=made-up&Expires=${expires}${more}`;
+  for (const more of ["", "&Policy=download", "&Policy="]) {
+    assert.equal(evidenceLinkProblem(v2(now / 1000 - 1, more), now), "expired", more);
+    assert.equal(evidenceLinkProblem(v2(now / 1000 + 1, more), now), null, more);
+  }
+  const policy = (end: number) => btoa(JSON.stringify({ Statement: [{ Resource: "https://cdn.example/*",
+    Condition: { DateLessThan: { "AWS:EpochTime": end } } }] })).replace(/\+/gu, "-").replace(/=/gu, "_").replace(/\//gu, "~");
+  const cloudFront = (end: number) => `https://cdn.example/a.png?Policy=${policy(end)}&Signature=made-up&Key-Pair-Id=made-up&Expires=1767225600`;
+  assert.equal(evidenceLinkProblem(cloudFront(now / 1000 - 1), now), "expired");
+  assert.equal(evidenceLinkProblem(cloudFront(now / 1000 + 1), now), null, "the policy, not Expires, says when");
+});
+
+test("a single quote before an ampersand belongs to the link, however JSON writes the ampersand", () => {
+  for (const ampersand of ["&", "\\u0026", "\\\\u0026"]) {
+    const link = `https://captures.example/a?title=it'${ampersand}sig=made0up0secret`;
+    assert.equal(redactSignedUrls(`${link} end`), "https://captures.example/a?[redacted] end");
+    for (let cut = 1; cut < link.length; cut++) {
+      const stream = new SignedUrlStreamRedactor();
+      assert.equal(stream.push(link.slice(0, cut)) + stream.push(`${link.slice(cut)} end`) + stream.flush(), "https://captures.example/a?[redacted] end", `cut at ${cut}`);
+    }
+  }
+});
+
+test("a new signed link must be written so that text shows it whole", () => {
+  const signed = "https://captures.example/a?v=1&X-Amz-Signature=made0up0secret";
+  for (const link of [signed, `${signed}\n`, " https://docs.example/a file?x=1", "https://docs.example/a?q=two words", "https://docs.example/a?q=a\\b",
+    "https://docs.example/a?Signature\\=made-up",     "https://captures.example/it's?sig=made0up0secret", "not a link"]) assert.equal(signedLinkHasRawCharacter(link), false, link);
+  for (const raw of ["\t", "\n", "\r", " ", "\"", "<", ">", "`", "\\", "''", "\u00a0", "\u2028"]) {
+    for (const link of [`https://captures.example/a${raw}b?sig=made0up0secret`, `https://captures.example/a?v=1${raw}2&sig=made0up0secret`,
+      `https://storage.googleapis.com/a?v=${raw}&access_token=made0up0secret`]) {
+      assert.equal(signedLinkHasRawCharacter(link), true, JSON.stringify(link));
+    }
+  }
+  assert.equal(signedLinkHasRawCharacter("https://captures.example/a?X-Amz-Signa\tture=made0up0secret"), true, "as the URL parser reads it");
 });
