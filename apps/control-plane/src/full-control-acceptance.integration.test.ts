@@ -609,6 +609,37 @@ test("Full Control owns evidence it cannot inspect, yet never delivers another S
   }
 });
 
+test("an Orchestrator that owns evidence it cannot open can deny it, with the unavailable items recorded, but never approve it (#1329)", (t) => {
+  const start = Date.now();
+  t.mock.timers.enable({ apis: ["Date"], now: start });
+  const h = stack("codex-app-server");
+  try {
+    assert.ok(h.enable().ok);
+    // A made-up signed link that nothing fetches; it expires a minute after the request.
+    const signed = (evidenceId: string, seconds: number) => ({ evidenceId, sha256: "a".repeat(64),
+      uri: `https://evidence.example/${evidenceId}.png?Signature=made-up-secret&Expires=${Math.ceil(start / 1000) + seconds}` });
+    const decision = h.svc.createWorkflowDecision("worker", { requestId: "links", resourceKey: "links",
+      resourceSnapshot: { category: "ui_evidence_approval", evidence: [signed("short", 60), signed("long", 86_400)] } });
+    assert.ok(decision.ok && decision.data, decision.error ?? "request failed");
+    assert.equal(decision.data.authority, "orchestrator");
+    t.mock.timers.setTime(start + 120_000);
+    const approve = h.svc.resolveDescendantRequest("root", "worker", decision.data.occurrenceId,
+      { action: "resolve_workflow_decision", outcome: "approve", evidenceReviewed: ["short", "long"] }, () => true);
+    assert.equal(approve.status, 409);
+    assert.equal(approve.error, 'Evidence "short": its link has expired. Deny this request and ask for a new capture');
+    assert.equal(h.db.workflowDecisionByOccurrence(decision.data.occurrenceId)!.status, "pending");
+    const denied = h.svc.resolveDescendantRequest("root", "worker", decision.data.occurrenceId,
+      { action: "resolve_workflow_decision", outcome: "deny", childMessage: "Attach screenshots." }, () => true);
+    assert.ok(denied.ok, denied.error ?? "deny failed");
+    const expected = [{ evidenceId: "short", reason: "expired" }];
+    assert.deepEqual(h.db.workflowDecisionByOccurrence(decision.data.occurrenceId)!.evidenceUnavailable, expected);
+    const audit = h.db.listGovernanceAudit("worker")
+      .find((entry) => entry.requestId === decision.data!.occurrenceId && entry.stage === "resolution");
+    assert.deepEqual(audit?.workflowDecision?.evidenceUnavailable, expected);
+    assert.doesNotMatch(JSON.stringify([audit, h.db.campaignProjection("root")]), /made-up-secret|evidence\.example/u);
+  } finally { h.close(); }
+});
+
 test("older peers cannot admit the foundation even with fixture image capability", () => {
   const h = stack("codex-app-server", 214);
   try { assert.equal(h.enable().ok, false); assert.equal(h.db.getSession("root")!.orchestratorPolicy!.control, undefined); }

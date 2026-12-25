@@ -2367,6 +2367,88 @@ as blocked with its media type and no link, so it cannot be marked reviewed; Den
 the control plane refuses a human approval of such a decision. One already approved before the check
 can still be consumed with its unchanged snapshot.
 
+**A link that cannot be opened is unavailable evidence, not a working link (#1329).** An item with no
+artifact is judged by its link's host, its query string and the clock; nothing is ever fetched. It is
+unavailable when:
+
+- its host is a private storage API and its query holds none of the parameters that authorize a
+  request there. Hosts are matched exactly: the Amazon S3 REST endpoints (virtual-hosted or path
+  style; regional, dual-stack, FIPS, acceleration, access points of every kind, directory buckets
+  and VPC endpoints; the commercial, China and GovCloud partitions), `storage.googleapis.com`, Azure `*.blob.core.*`, and the Cloudflare R2 S3
+  API; or
+- on any host, it carries a signature whose own readable expiry has passed.
+
+Every other link is presented as before, including one whose signature is partial, malformed or of an
+unknown kind, S3 website endpoints, `r2.dev` and custom domains.
+
+A new request with such an item is refused, naming the item, the field and the reason, never the link:
+attach the capture as a Session artifact, or use a signed link that has not expired. Repeating a
+request that is already stored still returns its decision. A new link that carries a signature or
+access token must also be percent-encoded: with raw whitespace, a control character, a double quote, an
+angle bracket, a backtick, a backslash, or a single quote that would end the link in text, it is refused
+the same way, because records could not find all of it to leave its query out. An ordinary link is not,
+and stored decisions stay as they are. The control plane judges every link again,
+by its own clock, when an approval arrives: it refuses the approval and leaves the decision pending.
+Deny always works. The review card marks the item Unavailable with its reason, offers no link and no
+Reviewed mark, and changes on its own when a link expires while it is open.
+
+**A public object in one of these storage services reads the same as a private one**, because the two
+cannot be told apart without a request. So a pending decision whose only copy of a capture is an
+unsigned link to a public storage object can no longer be approved: deny it, and ask for the capture
+as a Session artifact or behind a signed link. A decision that was already approved is still consumed
+with its unchanged snapshot, and no stored snapshot or digest changes.
+
+The control plane tells the web client that it judges links (`evidenceLinkValidation` among the
+capabilities it sends on every connection). The review card judges them only then. Beside an older
+control plane, which takes such an item as reviewed, the card offers every link as it did before,
+also in a tab that stayed open while the control plane was rolled back.
+
+A denial records which items were unavailable when it was made (`evidenceUnavailable`: evidence ids
+with `no_authorization` or `expired`) on the decision and in audit, whoever denied it. The requester's
+outcome message and Decision History state it as a fact at that time, never as the reason for the
+denial. The list is empty when every item could be opened, and absent on a decision that was denied
+before this was recorded or by an older control plane. An older web client shows its card as before
+and gets the refusal as its error message.
+
+**Signed links stay out of records.** A signed link's query is a credential. The runner removes it from
+the recorded text of tool calls and their results, including imported transcripts, and leaves the rest
+of the link with `?[redacted]`. In output that is still arriving, an unfinished link's query is held
+back until the link ends or proves to be signed. A link counts as signed when a parameter of its query,
+or of a link inside one of its values, holds a signature; an encoded value that only mentions one is
+ordinary text. A signature is found in every spelling the server takes for a new evidence link
+(`https:host/…`), also when JSON wrote its slashes, host or query in `\u` escapes; the letters of
+`https:` themselves have to be there. In other text, a link ends at raw whitespace, so one wrapped
+across lines is cut at the break, at a quote, and in its query at a raw backslash; a signature after
+that is not found. A single quote with `&` or `;` right after it can belong to a link, so a command that
+goes on there without a space (`'https://…?sig=…'&&echo done`) is recorded without the text from the quote
+to the next space. Only the recorded copy is affected, not the command that runs or its approval.
+
+An ACP agent can read terminal output that holds only a part of a signed link, because the output limit
+cut it off or the command's other output stream printed in the middle of it, and copy that part into a
+tool call. Nothing in the part shows what it is, so the runner does not look for it. Once a read handed
+out such a part, the text and titles of tool calls are recorded without any run of 16 or more characters
+that are not whitespace ("…"), until that ACP session ends. A link that is still being printed counts as
+signed until it is decided, and for good if its terminal is released first; so does one whose query, or
+whose host before it is complete, is longer than 16,384 characters. The limits: a part shorter than 16
+characters is kept; long paths, hashes and plain links are left out too for the rest of that session;
+and a session loaded again later starts
+without the rule, although the agent may still remember the part. Recorded terminal output, diffs and
+approval requests are not affected, nor is what the agent receives.
+
+A query that terminal output held back is recorded when it is known. If the command ended there, the
+link was ordinary, unless it shows that a signature was coming. If the terminal was released or the session
+stopped first, "…" stands for the query. New terminal output is left out of the record only when the tool
+call's stored text already has it exactly as it would be recorded. So output around a link that was
+unfinished at a read, or that is signed, can be recorded twice: in the tool call and as output.
+
+A link that an agent shortened itself before reporting it can't be recognized, and one that a tool call
+in progress cut off before anything showed a signature was coming keeps the parameters it has so far. What
+is sent to a tool, provider or forge is unchanged, and so are approval requests, the commands and
+receipts approvals are proven by, agent messages, file diffs and worktree setup output. Agents that read
+another session's UI evidence decision get such links the same way, marked `uriRedacted: true`, with the
+stored `resourceDigest`; the requester still reads its own exact snapshot, and people still get the link.
+History that is already stored is not rewritten, and an older runner records tool text as it did.
+
 **Reviewing artifact evidence requires HTTPS or localhost.** Browsers provide SubtleCrypto, which
 the digest check needs, only in a secure context: an HTTPS page, or `localhost` on the machine that
 runs Wollipog. On any other page, such as `http://<LAN or Tailscale IP>:4317` opened from a phone,

@@ -1588,7 +1588,7 @@ const WORKFLOW_DECISION_RESOURCE_SCHEMA: Json = {
         category: { const: "ui_evidence_approval" },
         evidence: { type: "array", minItems: 1, maxItems: UI_EVIDENCE_DECISION_MAX_ITEMS, items: { type: "object", properties: {
           evidenceId: { type: "string" },
-          uri: { type: "string", description: "HTTPS link for external evidence. Optional for a screenshot Session artifact with artifactId and mediaType." },
+          uri: { type: "string", description: "HTTPS link for external evidence. Optional for a screenshot Session artifact with artifactId and mediaType. Without an artifact, an expired signed link or an unsigned link to a storage API (S3, Google Cloud Storage, Azure Blob, R2) is refused." },
           sha256: { type: "string", pattern: "^[0-9a-f]{64}$" },
           artifactId: { type: "string", description: "Screenshot Session artifact of this session holding the exact bytes. Required for an Orchestrator to review the item; without it the decision goes to a human, or under Full Control the Orchestrator asks for screenshots or denies it." },
           mediaType: { type: "string", description: "Exact media type of the artifact, such as image/png. It must be one the review card shows (PNG, JPEG, GIF, WebP, MP4, or WebM); any other or missing type is refused. Video normally goes to a human (under Full Control the Orchestrator asks for screenshots or denies it); only certified or exact operator-enabled short-frame review may delegate it." },

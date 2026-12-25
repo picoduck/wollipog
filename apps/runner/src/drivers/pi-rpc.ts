@@ -4,6 +4,8 @@ import { rm } from "node:fs/promises";
 import { posix, win32 } from "node:path";
 import {
   DEFAULT_QUESTION_FREE_TEXT_MAX_LENGTH,
+  SignedUrlStreamRedactor,
+  redactSignedUrls,
   type AgentQuestion,
   type PromptImage,
   type SessionConfig,
@@ -16,6 +18,7 @@ import {
   PiRpcTransportError,
 } from "../pi-rpc-peer.js";
 import { runContextCommand } from "../context-command.js";
+import { redactPartialToolText } from "../tool-event-redaction.js";
 import { piArgsDescribeCall, piToolKind, piToolTitle } from "../external/parse.js";
 import {
   commandTargetsManagedWorktree,
@@ -88,7 +91,13 @@ function string(value: unknown): string | undefined {
   return typeof value === "string" && value ? value : undefined;
 }
 
-function boundedText(value: unknown, max = 16_000): string | undefined {
+/** A tool's arguments or output, bounded after any signed link lost its query (#1329). */
+function toolText(value: unknown, partial = false): string | undefined {
+  const text = boundedText(value, Number.POSITIVE_INFINITY);
+  return text === undefined ? undefined : (partial ? redactPartialToolText(text) : redactSignedUrls(text)).slice(0, 16_000);
+}
+
+function boundedText(value: unknown, max: number): string | undefined {
   if (typeof value === "string") return value.slice(0, max);
   if (value == null) return undefined;
   try {
@@ -170,6 +179,8 @@ export class PiRpcDriver implements Driver {
   private messageSeq = 0;
   /** This turn's tool calls by id, as last stated. A call Pi has not named yet has an empty name and
    * keeps its arguments, so the event that names it can still title it. */
+  /** A signed link in streamed arguments can be cut anywhere, so each call's stream keeps its place (#1329). */
+  private readonly toolInputStreams = new Map<string, SignedUrlStreamRedactor>();
   private readonly toolCalls = new Map<string, { name: string; title: string; status: string; unnamedArgs?: Json }>();
   private readonly pendingQuestions = new Map<string, PendingPiQuestion>();
   private readonly pendingPermissions = new Map<string, PendingPiPermission>();
@@ -517,6 +528,7 @@ export class PiRpcDriver implements Driver {
     this.turnId = `pi-${randomUUID()}`;
     this.cb.onSteeringTurnChanged?.();
     this.toolCalls.clear();
+    this.toolInputStreams.clear();
     this.streamedAgentResponse = false;
     const message = slashCommand ? `/${slashCommand}${text ? ` ${text}` : ""}`.trim() : text;
 
@@ -814,7 +826,9 @@ export class PiRpcDriver implements Driver {
     } else if (update.type === "toolcall_delta") {
       const id = string(update.id) ?? string(object(update.toolCall)?.id);
       if (id && typeof update.delta === "string") {
-        this.cb.onEvent({ kind: "tool_call_update", toolCallId: id, status: "pending", text: update.delta.slice(0, 16_000) });
+        const redactor = this.toolInputStreams.get(id) ?? new SignedUrlStreamRedactor();
+        this.toolInputStreams.set(id, redactor);
+        this.cb.onEvent({ kind: "tool_call_update", toolCallId: id, status: "pending", text: redactor.push(update.delta).slice(0, 16_000) });
       }
     }
   }
@@ -861,7 +875,8 @@ export class PiRpcDriver implements Driver {
     // Arguments that name no command or path never replace ones that did.
     const describes = piArgsDescribeCall(given);
     const args = describes ? given : known?.unnamedArgs ?? given;
-    const text = boundedText(event.args);
+    this.toolInputStreams.delete(id);
+    const text = toolText(event.args);
     if (!known || (name && !known.name)) {
       this.stateToolCall(id, name, args, "in_progress", text);
       return;
@@ -880,7 +895,7 @@ export class PiRpcDriver implements Driver {
     const status = terminal ? error ? "failed" : "completed" : "in_progress";
     const known = this.toolCalls.get(id);
     if (known) known.status = status;
-    this.cb.onEvent({ kind: "tool_call_update", toolCallId: id, status, text: boundedText(result) });
+    this.cb.onEvent({ kind: "tool_call_update", toolCallId: id, status, text: toolText(result, !terminal) });
     if (terminal) this.emitUsage(object(object(result)?.usage));
   }
 

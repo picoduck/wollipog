@@ -83,6 +83,7 @@ import {
   SESSION_STOP_RETRY_INTERVAL_MS,
   SESSION_STOP_TIMEOUT_MS,
   capabilityConfigError,
+  auditDigest,
   canonicalPrMergeEnqueueCommand,
   prMergeChangeRequestUrl,
   claudeModelConfigForValidation,
@@ -26475,6 +26476,214 @@ test("unreviewable UI evidence falls back to the human with a specific reason an
     assert.ok(merge.ok && merge.data, merge.error);
     assert.ok(h.svc.resolveDescendantRequest(h.parent.id, other.id, merge.data.occurrenceId,
       { action: "resolve_workflow_decision", outcome: "approve" }, () => true).ok);
+  } finally {
+    h.db.close();
+  }
+});
+
+// #1329. Signed links here are made up, S3-shaped hosts name buckets that do not exist, and nothing
+// fetches any of them.
+const EVIDENCE_CLOCK = Date.UTC(2026, 0, 2, 12);
+const signedEvidence = (evidenceId: string, lifetimeSeconds = 7200) => ({
+  evidenceId, sha256: "a".repeat(64),
+  uri: `https://evidence.example/${evidenceId}.png?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Date=20260102T110000Z` +
+    `&X-Amz-Expires=${lifetimeSeconds}&X-Amz-Signature=made-up-secret`,
+});
+/** A CloudFront link with a custom policy, whose end is inside the policy. */
+const policyEvidence = (evidenceId: string, expiresAt: number) => ({
+  evidenceId, sha256: "c".repeat(64),
+  uri: `https://evidence.example/${evidenceId}.png?Policy=${Buffer.from(JSON.stringify({ Statement: [{ Resource: "https://evidence.example/*",
+    Condition: { DateLessThan: { "AWS:EpochTime": expiresAt / 1000 } } }] })).toString("base64").replaceAll("+", "-").replaceAll("=", "_").replaceAll("/", "~")}` +
+    "&Signature=made-up-secret&Key-Pair-Id=MADEUP",
+});
+const unsignedEvidence = (evidenceId: string) => ({
+  evidenceId, sha256: "b".repeat(64),
+  uri: `https://made-up-bucket.s3.us-east-1.amazonaws.com/${evidenceId}.png?versionId=made-up-secret`,
+});
+
+/** Stores a decision as one requested before unusable links were refused: its snapshot and digest are
+ * those the server computed for `evidence`, whatever creation says about it now. */
+function storeEvidenceDecision(h: ReturnType<typeof uiEvidenceReviewHarness>, childId: string, requestId: string,
+  evidence: unknown[]): string {
+  const created = h.request(childId, requestId,
+    [{ evidenceId: "placeholder", uri: "https://evidence.example/a.png", sha256: "a".repeat(64) }]);
+  assert.ok(created.ok && created.data, created.error);
+  const snapshot = normalizeWorkflowDecisionSnapshot({ category: "ui_evidence_approval", evidence });
+  assert.ok(snapshot.ok, snapshot.error ?? "stored snapshots stay valid");
+  h.db.raw().prepare("UPDATE workflow_decisions SET resource_snapshot=?, resource_digest=? WHERE occurrence_id=?")
+    .run(JSON.stringify(snapshot.data), auditDigest(snapshot.data)!, created.data.occurrenceId);
+  return created.data.occurrenceId;
+}
+
+test("a new request with an unusable evidence link is refused by item, field and reason, never the link (#1329)", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: EVIDENCE_CLOCK });
+  const h = uiEvidenceReviewHarness();
+  try {
+    const child = h.createChild("UI Child");
+    const { uri: _signed, ...shot } = h.screenshot(child.id, "shot").item;
+    const remedy = "Attach the capture as a Session artifact, or use a signed link that has not expired";
+    const cases: Array<[string, unknown[], string]> = [
+      ["unsigned", [signedEvidence("usable"), unsignedEvidence("private")],
+        `evidence item 2: uri carries no authorization. ${remedy}`],
+      ["expired", [signedEvidence("expired", 60)], `evidence item 1: uri has expired. ${remedy}`],
+      ["policy", [policyEvidence("policy", EVIDENCE_CLOCK)], `evidence item 1: uri has expired. ${remedy}`],
+      // The URL parser reads past a raw character that ends the link in text, so records could not leave its query out.
+      ...["\t", "\n", " ", '"', "<", "`", "\\"].map((raw, index): [string, unknown[], string] =>
+        [`raw ${index}`, [signedEvidence("usable"), { ...signedEvidence("raw"), uri: signedEvidence("raw").uri.replace("&X-Amz-Date", `&v=1${raw}2&X-Amz-Date`) }],
+          "evidence item 2: uri is a signed link, so it must be percent-encoded, without raw whitespace, control characters, " +
+          "quotes, angle brackets, backticks or backslashes"]),
+    ];
+    for (const [requestId, evidence, expected] of cases) {
+      const refused = h.request(child.id, requestId, evidence);
+      assert.equal(refused.status, 400, requestId);
+      assert.equal(refused.error, expected);
+      assert.equal(h.db.workflowDecisionByRequestId(child.id, requestId), null, "nothing is stored");
+    }
+    const usable = h.request(child.id, "usable", [signedEvidence("usable")]);
+    assert.ok(usable.ok && usable.data, usable.error);
+    assert.ok(h.request(child.id, "artifact", [{ ...shot, uri: unsignedEvidence("copy").uri }]).ok,
+      "an artifact is judged by its own checked bytes, so its external copy does not matter");
+
+    // An ordinary link holds nothing to leave out, and a request stored earlier is still found, approved and consumed.
+    assert.ok(h.request(child.id, "ordinary", [{ evidenceId: "ordinary", uri: "https://evidence.example/a shot.png?q=two words", sha256: "a".repeat(64) }]).ok);
+    const raw = { ...signedEvidence("raw", 172_800), uri: signedEvidence("raw", 172_800).uri.replace("X-Amz-Date", "X-Amz-\tDate") };
+    const storedId = storeEvidenceDecision(h, child.id, "stored-raw", [raw]);
+    const repeated = h.request(child.id, "stored-raw", [raw]);
+    assert.ok(repeated.ok && repeated.data?.occurrenceId === storedId, repeated.error);
+    assert.ok(h.svc.approve(child.id, storedId, "approve", { kind: "human", id: "owner" }, undefined, () => true, ["raw"]).ok);
+    assert.ok((await h.svc.consumeWorkflowDecision(child.id, storedId, { resourceSnapshot: repeated.data.resourceSnapshot })).ok);
+
+    // The same request repeated after its link expired is still the stored occurrence, not a new request.
+    t.mock.timers.setTime(EVIDENCE_CLOCK + 24 * 3_600_000);
+    const replayed = h.request(child.id, "usable", [signedEvidence("usable")]);
+    assert.ok(replayed.ok && replayed.data, replayed.error);
+    assert.equal(replayed.data.occurrenceId, usable.data.occurrenceId);
+    assert.equal(replayed.data.resourceDigest, usable.data.resourceDigest);
+  } finally {
+    h.db.close();
+  }
+});
+
+test("approving evidence whose link is unusable now is refused, stays pending and can still be denied (#1329)", (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: EVIDENCE_CLOCK });
+  const h = uiEvidenceReviewHarness();
+  try {
+    const child = h.createChild("UI Child");
+    const human = { kind: "human", id: "owner" } as const;
+    const expiring = h.request(child.id, "expiring", [signedEvidence("first"), signedEvidence("second", 172_800)]);
+    assert.ok(expiring.ok && expiring.data, expiring.error);
+    const { occurrenceId, resourceDigest } = expiring.data;
+    // Expires between the card's last render and Approve: every item is still sent as reviewed.
+    t.mock.timers.setTime(EVIDENCE_CLOCK + 3_600_000);
+    const card = h.svc.approve(child.id, occurrenceId, "approve", human, undefined, () => true, ["first", "second"]);
+    assert.equal(card.status, 409, card.error);
+    assert.equal(card.error, 'Evidence "first": its link has expired. Deny this request and ask for a new capture');
+    const direct = h.svc.resolveWorkflowDecision(h.parent.id, child.id, occurrenceId,
+      { outcome: "approve", evidenceReviewed: ["second"] }, "human", human, () => true);
+    assert.equal(direct.error, card.error, "leaving the item out of the reviewed list does not get past it");
+    const stored = h.db.workflowDecisionByOccurrence(occurrenceId)!;
+    assert.equal(stored.status, "pending");
+    assert.equal(stored.resourceDigest, resourceDigest);
+
+    const custom = h.request(child.id, "custom", [policyEvidence("custom", Date.now() + 60_000)]);
+    assert.ok(custom.ok && custom.data, custom.error);
+    t.mock.timers.setTime(Date.now() + 60_000);
+    assert.equal(h.svc.approve(child.id, custom.data.occurrenceId, "approve", human, undefined, () => true, ["custom"]).error,
+      'Evidence "custom": its link has expired. Deny this request and ask for a new capture');
+    assert.equal(h.db.workflowDecisionByOccurrence(custom.data.occurrenceId)!.status, "pending");
+
+    const unsigned = storeEvidenceDecision(h, child.id, "unsigned", [unsignedEvidence("private")]);
+    const refused = h.svc.resolveWorkflowDecision(h.parent.id, child.id, unsigned,
+      { outcome: "approve", evidenceReviewed: ["private"] }, "human", human, () => true);
+    assert.equal(refused.status, 409);
+    assert.equal(refused.error,
+      'Evidence "private": its link carries no authorization. Deny this request and ask for a new capture');
+    assert.equal(h.db.workflowDecisionByOccurrence(unsigned)!.status, "pending");
+    for (const id of [occurrenceId, custom.data.occurrenceId, unsigned]) {
+      assert.ok(h.svc.approve(child.id, id, "deny", human).ok, "Deny never waits on evidence");
+    }
+  } finally {
+    h.db.close();
+  }
+});
+
+test("a denial records which evidence was unavailable then, and an ordinary denial records none (#1329)", (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: EVIDENCE_CLOCK });
+  const h = uiEvidenceReviewHarness();
+  try {
+    const child = h.createChild("UI Child");
+    const human = { kind: "human", id: "owner" } as const;
+    const evidence = [signedEvidence("usable"), unsignedEvidence("private"), signedEvidence("expired", 60)];
+    const expected = [{ evidenceId: "private", reason: "no_authorization" }, { evidenceId: "expired", reason: "expired" }];
+    const promptOf = (occurrenceId: string) => (h.db.raw()
+      .prepare("SELECT payload_json FROM session_prompt_commands WHERE session_id=?").all(child.id) as Array<{ payload_json: string }>)
+      .map((row) => (JSON.parse(row.payload_json) as { text: string }).text)
+      .concat(h.hub.sentOfType("prompt_session").map((message) => message.text))
+      .find((text) => text.includes(occurrenceId))?.split("[Wollipog Workflow Decision").at(-1) ?? "";
+    const recorded = (occurrenceId: string) => h.db.listGovernanceAudit(child.id)
+      .find((entry) => entry.requestId === occurrenceId && entry.stage === "resolution")?.workflowDecision as
+        { evidenceUnavailable?: unknown } | undefined;
+    const line = "2 of 3 evidence items were unavailable when this was decided";
+
+    const byHuman = storeEvidenceDecision(h, child.id, "by-human", evidence);
+    const digest = h.db.workflowDecisionByOccurrence(byHuman)!.resourceDigest;
+    const denied = h.svc.resolveWorkflowDecision(h.parent.id, child.id, byHuman,
+      { outcome: "deny", childMessage: "The dialog is cut off." }, "human", human, () => true);
+    assert.ok(denied.ok && denied.data, denied.error);
+    assert.deepEqual((denied.data as { evidenceUnavailable?: unknown }).evidenceUnavailable, expected);
+    assert.equal(denied.data.resourceDigest, digest, "the snapshot's identity is unchanged");
+    assert.equal(denied.data.childMessage, "The dialog is cut off.", "the reviewer's own words stay as written");
+    assert.deepEqual(recorded(byHuman)?.evidenceUnavailable, expected);
+    assert.ok(promptOf(byHuman).includes(line) && promptOf(byHuman).includes("The dialog is cut off."), promptOf(byHuman));
+    assert.doesNotMatch(promptOf(byHuman), /because/iu, "a fact at the time, never the reason for the denial");
+
+    // As an older control plane left it: the outcome stands, and nothing claims it was judged.
+    h.db.raw().prepare("UPDATE workflow_decisions SET evidence_unavailable=NULL WHERE occurrence_id=?").run(byHuman);
+    const earlier = h.db.workflowDecisionByOccurrence(byHuman)!;
+    assert.equal(earlier.status, "denied");
+    assert.equal("evidenceUnavailable" in earlier, false);
+
+    const byPolicy = storeEvidenceDecision(h, child.id, "by-policy", [policyEvidence("policy", EVIDENCE_CLOCK)]);
+    const policyDenied = h.svc.resolveWorkflowDecision(h.parent.id, child.id, byPolicy, { outcome: "deny" }, "human", human, () => true);
+    assert.deepEqual((policyDenied.data as { evidenceUnavailable?: unknown } | undefined)?.evidenceUnavailable,
+      [{ evidenceId: "policy", reason: "expired" }], policyDenied.error);
+
+    // Every item usable is an explicit empty list; a record from before this was judged has none.
+    const ordinary = h.request(child.id, "ordinary", [signedEvidence("usable")]);
+    assert.ok(ordinary.ok && ordinary.data, ordinary.error);
+    assert.equal("evidenceUnavailable" in ordinary.data, false, "a pending decision has not been judged");
+    assert.ok(h.svc.approve(child.id, ordinary.data.occurrenceId, "deny", human).ok);
+    assert.deepEqual(recorded(ordinary.data.occurrenceId)?.evidenceUnavailable, []);
+    assert.doesNotMatch(promptOf(ordinary.data.occurrenceId), /unavailable/u);
+    const approved = h.request(child.id, "approved", [signedEvidence("usable")]);
+    assert.ok(approved.ok && approved.data, approved.error);
+    assert.ok(h.svc.approve(child.id, approved.data.occurrenceId, "approve", human, undefined, () => true, ["usable"]).ok);
+    assert.equal("evidenceUnavailable" in recorded(approved.data.occurrenceId)!, false, "only a denial is judged this way");
+
+    const audit = JSON.stringify(h.db.listGovernanceAudit(child.id));
+    const projection = JSON.stringify(h.db.campaignProjection(h.parent.id));
+    for (const text of [audit, projection, promptOf(byHuman)]) {
+      assert.doesNotMatch(text, /made-up-secret|X-Amz|amazonaws|evidence\.example/u, "no link or query reaches a record");
+    }
+  } finally {
+    h.db.close();
+  }
+});
+
+test("an approval given while its link worked is consumed unchanged after the link expires (#1329)", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: EVIDENCE_CLOCK });
+  const h = uiEvidenceReviewHarness();
+  try {
+    const child = h.createChild("UI Child");
+    const requested = h.request(child.id, "usable", [signedEvidence("usable")]);
+    assert.ok(requested.ok && requested.data, requested.error);
+    assert.ok(h.svc.approve(child.id, requested.data.occurrenceId, "approve", { kind: "human", id: "owner" }, undefined,
+      () => true, ["usable"]).ok);
+    t.mock.timers.setTime(EVIDENCE_CLOCK + 24 * 3_600_000);
+    const consumed = await h.svc.consumeWorkflowDecision(child.id, requested.data.occurrenceId,
+      { resourceSnapshot: requested.data.resourceSnapshot });
+    assert.ok(consumed.ok, consumed.error);
+    assert.equal(consumed.data?.resourceDigest, requested.data.resourceDigest);
   } finally {
     h.db.close();
   }

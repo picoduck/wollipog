@@ -262,6 +262,7 @@ import {
   type OrchestratorDefaults,
   type WorkflowDecisionAuthority,
   type WorkflowDecisionStatus,
+  type UnavailableEvidence,
   type WorkflowDecisionView,
   type MergeClosureWatch,
   type WorkflowDecisionResourceSnapshot,
@@ -8377,6 +8378,9 @@ export class ControlPlaneDb {
       // #4117: the campaign owner who approved a repository addition, then what it joined.
       "campaign_repository_addition_approved_by TEXT",
       "campaign_repository_addition_result TEXT",
+      // #1329: evidence ids and reason codes (never a link) that a denial found unavailable. '[]' when
+      // everything could be opened; NULL when it was not judged, as for every earlier decision.
+      "evidence_unavailable TEXT",
     ]) {
       try { db.exec(`ALTER TABLE workflow_decisions ADD COLUMN ${column}`); } catch { /* already present */ }
     }
@@ -26906,6 +26910,7 @@ export class ControlPlaneDb {
     delegatedImageReview?: WorkflowDecisionView["delegatedImageReview"],
     actor?: GovernanceActor,
     assistantDelegation?: WorkflowDecisionView["assistantDelegation"],
+    evidenceUnavailable?: WorkflowDecisionView["evidenceUnavailable"],
   ): WorkflowDecisionView | null {
     const owed = oweResume ? ", resume_state='held', resume_command_id=NULL, resume_updated_at=?" : "";
     const snapshot = this.workflowDecisionByOccurrence(occurrenceId)?.resourceSnapshot;
@@ -26921,13 +26926,14 @@ export class ControlPlaneDb {
     )` : "";
     const result = this.stmt(
       `UPDATE workflow_decisions SET status=?, consumed_at=?, selected_option_id=?, evidence_reviewed=?,
-       rationale_digest=?, child_message=?, delegated_video_evidence=?, delegated_image_review=?, assistant_delegation=?, resolved_at=?,
+       rationale_digest=?, child_message=?, delegated_video_evidence=?, delegated_image_review=?, assistant_delegation=?, evidence_unavailable=?, resolved_at=?,
        closure_approval=CASE WHEN category IN ('issue_closure','owner_decision') AND ?='approved' THEN ? ELSE closure_approval END${owed}
        WHERE occurrence_id=? AND status='pending' AND authority=? ${delegated}`,
     ).run(
       questionAnswer ? "consumed" : outcome, questionAnswer ? now : null, selectedOptionId ?? null, evidenceReviewed ? JSON.stringify(evidenceReviewed) : null,
       rationaleDigest ?? null, childMessage ?? null, delegatedVideoEvidence ? JSON.stringify(delegatedVideoEvidence) : null,
-      delegatedImageReview ? JSON.stringify(delegatedImageReview) : null, assistantDelegation ? JSON.stringify(assistantDelegation) : null, now,
+      delegatedImageReview ? JSON.stringify(delegatedImageReview) : null, assistantDelegation ? JSON.stringify(assistantDelegation) : null,
+      evidenceUnavailable ? JSON.stringify(evidenceUnavailable) : null, now,
       outcome, actor ? JSON.stringify({ actor, at: now }) : null, ...(oweResume ? [now] : []), occurrenceId, expectedAuthority,
       ...(assistantDelegation ? [assistantDelegation.threadId, assistantDelegation.ownerUserId, assistantDelegation.organizationId,
         assistantDelegation.grantRevision, now, now] : []),
@@ -38114,6 +38120,7 @@ function workflowDecisionFromRow(raw: unknown): WorkflowDecisionView | null {
     action_provider_thread_id?: string | null;
     action_runner_history_epoch?: number | null;
     child_message?: string | null;
+    evidence_unavailable?: string | null;
     withdrawal?: string | null;
     retirement?: string | null;
     superseded_by?: string | null;
@@ -38198,6 +38205,7 @@ function workflowDecisionFromRow(raw: unknown): WorkflowDecisionView | null {
         } }
       : {}),
     ...(row.child_message ? { childMessage: row.child_message } : {}),
+    ...(row.evidence_unavailable ? { evidenceUnavailable: parseJson<UnavailableEvidence[]>(row.evidence_unavailable) ?? undefined } : {}),
     ...(row.retirement ? { retirement: parseJson<NonNullable<WorkflowDecisionView["retirement"]>>(row.retirement) ?? undefined,
       ...(row.status === "revoked" ? { status: "retired" as const } : {}) } : {}),
     ...(row.withdrawal ? { withdrawal: parseJson<NonNullable<WorkflowDecisionView["withdrawal"]>>(row.withdrawal) ?? undefined } : {}),

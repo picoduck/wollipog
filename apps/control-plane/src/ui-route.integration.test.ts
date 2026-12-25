@@ -1603,6 +1603,7 @@ test("real /ui route advertises and acknowledges targeted bounded subscriptions"
     indefiniteSessionReminders: true,
     worktreeSetupConfig: true,
     renameProjectLocations: true,
+    evidenceLinkValidation: true,
     orchestratorRole: true,
     sessionRoleConversion: true,
   });

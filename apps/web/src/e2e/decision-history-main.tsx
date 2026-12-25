@@ -6,6 +6,8 @@
  * - `decisions` (default): a person's permissions, question, workflow decision and guardrail and
  *   sign-in cards beside policy and fail-closed outcomes, over today, yesterday and earlier, with an
  *   older page behind Load Older Decisions;
+ * - `evidence`: a person's denials of UI evidence, some of it unavailable then, all of it usable, and
+ *   one from a server that did not record it (#1329);
  * - `empty`: a session with no decisions;
  * - `loading`: a first page that never arrives;
  * - `error`: a first page that fails until Retry.
@@ -91,6 +93,24 @@ const newestPage: GovernanceAuditEntry[] = [
   }),
 ];
 
+const evidenceDenial = (auditId: string, minutesAgo: number,
+  evidenceUnavailable?: NonNullable<GovernanceAuditEntry["workflowDecision"]>["evidenceUnavailable"]) =>
+  entry(auditId, NOW - minutesAgo * MINUTE, {
+    approvalKind: "workflow_decision", outcome: "denied", workflowDecision: {
+      parentSessionId: "s_parent", childSessionId: SESSION_ID, category: "ui_evidence_approval", policyRevision: 1,
+      resourceDigest: "a".repeat(64), evidenceReferences: ["mixed", "stress", "phone", "desktop", "light"],
+      ...(evidenceUnavailable ? { evidenceUnavailable } : {}),
+    },
+  });
+
+/** Oldest first, as above. */
+const evidencePage: GovernanceAuditEntry[] = [
+  evidenceDenial("deny-unrecorded", 95),
+  evidenceDenial("deny-usable", 40, []),
+  evidenceDenial("deny-unavailable", 5,
+    [{ evidenceId: "stress", reason: "no_authorization" }, { evidenceId: "phone", reason: "expired" }]),
+];
+
 const olderPage: GovernanceAuditEntry[] = [
   entry("older-allow", NOW - 3 * DAY, { scope: scope("Edit", "README.md") }),
   entry("older-block", NOW - 3 * DAY + HOUR, {
@@ -114,6 +134,7 @@ const client: ApiClient = {
     if (scenario === "loading") return new Promise(() => {});
     if (failuresLeft > 0 && !retried) throw new Error("The audit could not be read.");
     if (scenario === "empty") return { entries: [], hasMore: false };
+    if (scenario === "evidence") return { entries: evidencePage, hasMore: false };
     if (before) {
       await new Promise((resolve) => setTimeout(resolve, 1500));
       return { entries: olderPage, hasMore: false };

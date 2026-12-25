@@ -368,6 +368,17 @@ test("only a person's terminal resolution is their decision", () => {
   assert.equal(present({ approvalKind: "policy_hook", outcome: "allowed" }), null);
 });
 
+test("a denial says how much of its evidence was unavailable then, and only when some was (#1329)", () => {
+  const detail = (workflowDecision: object) => decisionHistory([entry({ approvalKind: "workflow_decision", outcome: "denied",
+    actor: { kind: "human", id: "user-ada" }, workflowDecision: {
+      parentSessionId: "parent", childSessionId: "child", category: "ui_evidence_approval", policyRevision: 1,
+      resourceDigest: "a".repeat(64), evidenceReferences: ["a", "b", "c", "d", "e"], ...workflowDecision } })])[0]!.detail;
+  assert.equal(detail({ evidenceUnavailable: [{ evidenceId: "a", reason: "expired" }, { evidenceId: "b", reason: "no_authorization" }] }),
+    "The request was rejected. 2 of 5 evidence items were unavailable when this was decided.");
+  assert.equal(detail({ evidenceUnavailable: [] }), "The request was rejected.");
+  assert.equal(detail({}), "The request was rejected.", "a record from an older server was never judged");
+});
+
 test("Decision History titles a person's non-tool decisions by what they settled", () => {
   const person = { kind: "human" as const, id: "user-ada" };
   const titles = decisionHistory([

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import * as React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
+import { signedUrlExpiry } from "@wollipog/protocol";
 import {
   compactMarkdownUrlLabel,
   formatTranscriptMediaDuration,
@@ -11,7 +12,6 @@ import {
   markdownCodeLanguage,
   markdownCodeText,
   markdownCodeWrapsByDefault,
-  transcriptMediaExpiry,
   transcriptMediaKind,
   transcriptMediaLabel,
 } from "./Markdown.js";
@@ -242,18 +242,18 @@ test("non-HTTPS and non-media links stay ordinary links without a figure", () =>
 
 test("signed URL expiry is read from S3, GCS, CloudFront and Azure query strings", () => {
   assert.equal(
-    transcriptMediaExpiry("https://b.example/a.png?X-Amz-Date=20260101T000000Z&X-Amz-Expires=3600&X-Amz-Signature=s"),
+    signedUrlExpiry("https://b.example/a.png?X-Amz-Date=20260101T000000Z&X-Amz-Expires=3600&X-Amz-Signature=s"),
     Date.UTC(2026, 0, 1, 1),
   );
   assert.equal(
-    transcriptMediaExpiry("https://b.example/a.png?X-Goog-Date=20260101T120000Z&X-Goog-Expires=60"),
+    signedUrlExpiry("https://b.example/a.png?X-Goog-Date=20260101T120000Z&X-Goog-Expires=60"),
     Date.UTC(2026, 0, 1, 12, 1),
   );
-  assert.equal(transcriptMediaExpiry("https://b.example/a.png?Expires=1767225600&Signature=s"), 1_767_225_600_000);
-  assert.equal(transcriptMediaExpiry("https://b.example/a.png?se=2026-01-01T00%3A00%3A00Z&sig=s"), Date.UTC(2026, 0, 1));
-  assert.equal(transcriptMediaExpiry("https://b.example/a.png?X-Amz-Date=garbage&X-Amz-Expires=60"), null);
-  assert.equal(transcriptMediaExpiry("https://b.example/a.png"), null);
-  assert.equal(transcriptMediaExpiry("not a url"), null);
+  assert.equal(signedUrlExpiry("https://b.example/a.png?Expires=1767225600&Signature=s"), 1_767_225_600_000);
+  assert.equal(signedUrlExpiry("https://b.example/a.png?se=2026-01-01T00%3A00%3A00Z&sig=s"), Date.UTC(2026, 0, 1));
+  assert.equal(signedUrlExpiry("https://b.example/a.png?X-Amz-Date=garbage&X-Amz-Expires=60"), null);
+  assert.equal(signedUrlExpiry("https://b.example/a.png"), null);
+  assert.equal(signedUrlExpiry("not a url"), null);
 });
 
 test("video durations read as m:ss or h:mm:ss and stay unknown when not finite", () => {

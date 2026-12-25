@@ -647,6 +647,35 @@ test("HTTP agent management scopes descendants and composes governance policy vi
         assert.equal((await childRequest(`workflow-decisions/${humanCreated.occurrenceId}/consume`, {
           resourceSnapshot: snapshot,
         })).status, 200, "the child consumes the human-owned approval through the same exact snapshot");
+        // #1329: a signed evidence link is a credential, and an agent's reads go into its transcript.
+        // The link is made up and nothing fetches it.
+        const signedLink = "https://evidence.example/shot.png?X-Amz-Date=20260102T110000Z&X-Amz-Signature=made-up-secret";
+        const evidenceResponse = await childRequest("workflow-decisions", {
+          requestId: "signed-evidence", resourceKey: "signed-evidence",
+          resourceSnapshot: { category: "ui_evidence_approval",
+            evidence: [{ evidenceId: "shot", uri: signedLink, sha256: "a".repeat(64) }] },
+        });
+        assert.equal(evidenceResponse.status, 201);
+        const evidence = await evidenceResponse.json() as { occurrenceId: string; resourceDigest: string };
+        const evidencePath = `workflow-decisions/${evidence.occurrenceId}`;
+        const ownRead = await (await childRequest(evidencePath, undefined, "GET")).text();
+        assert.ok(ownRead.includes(signedLink), "the requester reads its exact snapshot, which it must consume unchanged");
+        for (const operation of [evidencePath, "workflow-decisions", ""]) {
+          const response = await request(`${mode}-child`, operation, undefined, "GET");
+          assert.equal(response.status, 200, operation);
+          const read = await response.text();
+          assert.ok(read.includes(evidence.occurrenceId) && read.includes(evidence.resourceDigest), `${operation}: ${read}`);
+          assert.doesNotMatch(read, /made-up-secret|X-Amz/u, operation);
+          assert.ok(read.includes("https://evidence.example/shot.png?[redacted]") && read.includes('"uriRedacted":true'), read);
+        }
+        const personRead = await fetch(`http://127.0.0.1:${port}/api/sessions/${mode}-child`, {
+          signal: AbortSignal.timeout(3000), headers: { authorization: `Bearer device-${ownerId}` } });
+        assert.ok((await personRead.text()).includes(signedLink), "a person still gets the link they open");
+        assert.equal((await fetch(`http://127.0.0.1:${port}/api/sessions/${mode}-child/approve`, {
+          method: "POST", signal: AbortSignal.timeout(3000),
+          headers: { authorization: `Bearer device-${ownerId}`, "content-type": "application/json" },
+          body: JSON.stringify({ requestId: evidence.occurrenceId, optionId: "deny" }),
+        })).status, 200);
         await settleStatus(`${mode}-grandchild`, "idle");
         await settleStatus(`${mode}-child`, "idle");
         assert.equal((await request(mode, "orchestrator-campaign/verify-child", {

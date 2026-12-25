@@ -1,4 +1,5 @@
 import { isManagedModelChoice, resolveManagedModelChoice } from "@wollipog/protocol";
+import { EVIDENCE_LINK_PROBLEM_TEXT, parseEvidenceLink, signedLinkHasRawCharacter, unavailableEvidence, unavailableEvidenceSentence } from "@wollipog/protocol";
 import { ANTIGRAVITY_AGENT_ID, ANTIGRAVITY_AUTO_MODE, ANTIGRAVITY_FULL_PERMISSIONS_MODE, managedWorktreeUnsupportedReason } from "@wollipog/protocol";
 import type { WollipogPromptOrigin } from "@wollipog/protocol";
 import { normalizeWorkflowDecisionOwnerRule, sameWorkflowDecisionOwnerRule } from "@wollipog/protocol";
@@ -1034,6 +1035,16 @@ function decisionLiteral(value: string): string {
   return JSON.stringify(value).replace(/\u2028/gu, "\\u2028").replace(/\u2029/gu, "\\u2029");
 }
 
+/** What a denial's record says about evidence that could not be opened then (#1329), naming each item
+ * and reason. It is a fact about that moment: the reviewer's reasons are only in their message. */
+function unavailableEvidenceLines(decision: WorkflowDecisionView): string[] {
+  const unavailable = decision.status === "denied" ? decision.evidenceUnavailable ?? [] : [];
+  const sentence = decision.resourceSnapshot.category === "ui_evidence_approval"
+    ? unavailableEvidenceSentence(unavailable.length, decision.resourceSnapshot.evidence.length) : null;
+  return sentence ? [`${sentence} ` + unavailable.map((item) =>
+    `${decisionLiteral(item.evidenceId)}: its link ${EVIDENCE_LINK_PROBLEM_TEXT[item.reason]}.`).join(" ")] : [];
+}
+
 /** The prompt that resumes a child after its decision resolves. Typed decisions do not suspend the
  * provider turn, so a child that ended its turn behind the card has nothing else to wake it. The
  * decision record stays authoritative: a child polling inside its turn may already have read it. */
@@ -1074,6 +1085,7 @@ function workflowDecisionResolutionPrompt(decision: WorkflowDecisionView): strin
       `(resource ${decisionLiteral(decision.resourceKey)})${option}` +
       (message ? " and left this message for you:" : "."),
     ...(message ? [message] : []),
+    ...unavailableEvidenceLines(decision),
     ...(approvedAction ? [
       `Approved enqueue action: ${JSON.stringify(approvedAction)}`,
       "Pass this exact action to consume_workflow_decision with the unchanged approved resourceSnapshot before executing it. " +
@@ -1573,15 +1585,7 @@ export function normalizeWorkflowDecisionSnapshot(
   const checkedAt = (candidate: unknown) => Number.isSafeInteger(candidate) && (candidate as number) > 0
     ? candidate as number : null;
   const httpsUrlRule = "an HTTPS URL of at most 4096 characters without a username or password";
-  const safeHttpsUrl = (candidate: unknown) => {
-    if (!boundedDecisionString(candidate, 4096)) return false;
-    try {
-      const parsed = new URL(candidate);
-      return parsed.protocol === "https:" && !parsed.username && !parsed.password;
-    } catch {
-      return false;
-    }
-  };
+  const safeHttpsUrl = (candidate: unknown) => boundedDecisionString(candidate, 4096) && parseEvidenceLink(candidate) !== null;
   if (category === "implementation_question") {
     if (value.kind !== undefined && value.kind !== "question") return fail("an implementation question's kind is question or absent");
     // A new legacy approval (kind absent) names exactly one action (v439, newApprovalChoiceRefusal).
@@ -16446,6 +16450,21 @@ export class SessionsService {
     const unrenderable = normalized.data.category === "ui_evidence_approval"
       ? normalized.data.evidence.findIndex(unrenderableEvidenceArtifact) : -1;
     if (unrenderable >= 0) return fail(unrenderableEvidenceRefusal(unrenderable), 400);
+    // A link nobody can open cannot be reviewed (#1329). Judged by this server's clock and for new
+    // requests only: repeating a stored request still returns its decision after a link expired.
+    const evidence = normalized.data.category === "ui_evidence_approval" ? normalized.data.evidence : [];
+    const [unusable] = unavailableEvidence(evidence, Date.now());
+    if (unusable && !this.db.workflowDecisionByRequestId(sessionId, request.requestId)) {
+      return fail(`evidence item ${evidence.findIndex((item) => item.evidenceId === unusable.evidenceId) + 1}: uri ` +
+        `${EVIDENCE_LINK_PROBLEM_TEXT[unusable.reason]}. Attach the capture as a Session artifact, or use a signed link ` +
+        "that has not expired", 400);
+    }
+    // Records leave out a signed link's query, which they find by reading the link in text (#1329).
+    const unreadable = evidence.findIndex((item) => item.uri !== undefined && signedLinkHasRawCharacter(item.uri));
+    if (unreadable >= 0 && !this.db.workflowDecisionByRequestId(sessionId, request.requestId)) {
+      return fail(`evidence item ${unreadable + 1}: uri is a signed link, so it must be percent-encoded, without raw ` +
+        "whitespace, control characters, quotes, angle brackets, backticks or backslashes", 400);
+    }
     const child = this.db.getSession(sessionId);
     if (!child) return fail("session not found", 404);
     if (isTerminal(child.status)) {
@@ -17941,6 +17960,15 @@ export class SessionsService {
         return fail(refused, 409);
       }
     }
+    // Judged again at this moment (#1329): a link can expire after the request, or after the card was
+    // last drawn. The decision stays pending, and Deny never waits on evidence.
+    if (decision.resourceSnapshot.category === "ui_evidence_approval" && resolution?.outcome === "approve") {
+      const [unusable] = unavailableEvidence(decision.resourceSnapshot.evidence, Date.now());
+      if (unusable) {
+        return fail(`Evidence ${decisionLiteral(unusable.evidenceId)}: its link ${EVIDENCE_LINK_PROBLEM_TEXT[unusable.reason]}. ` +
+          "Deny this request and ask for a new capture", 409);
+      }
+    }
     const checked = this.validateWorkflowDecisionResolution(decision, resolution);
     if (!checked.ok || !checked.data) return failAs(checked);
     const normalizedResolution = checked.data;
@@ -18189,6 +18217,8 @@ export class SessionsService {
         ...internal.assistantDelegation, resolvedAt: now,
         outcome: normalizedResolution.outcome === "deny" ? "denied" : "approved",
       },
+      decision.resourceSnapshot.category === "ui_evidence_approval" && normalizedResolution.outcome === "deny"
+        ? unavailableEvidence(decision.resourceSnapshot.evidence, now) : undefined,
     );
     let resolved: WorkflowDecisionView | null;
     try {
@@ -22231,6 +22261,7 @@ export class SessionsService {
         ...(resolvingRecord && decision.childMessage
           ? { childMessageDigest: auditDigest(decision.childMessage)! }
           : {}),
+        ...(resolvingRecord && decision.evidenceUnavailable ? { evidenceUnavailable: decision.evidenceUnavailable } : {}),
         ...(publicationAuthority ? { publicationAuthority } : {}),
         ...(revocation ? { revocation } : {}),
         ...(outcome === "consumed" && decision.scopeRevokedDecisions ? { revokedDecisions: decision.scopeRevokedDecisions } : {}),

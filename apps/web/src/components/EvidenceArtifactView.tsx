@@ -91,7 +91,8 @@ export interface EvidenceSource {
 export function EvidenceBlocked({ icon, label, detail, tone, action }: {
   icon: ReactNode;
   label: string;
-  detail: ReactNode;
+  /** Left out where the tile says why under its name. */
+  detail?: ReactNode;
   /** `danger` for evidence that failed; `neutral` for evidence this page may not show. */
   tone: "danger" | "neutral";
   action?: ReactNode;
@@ -99,7 +100,7 @@ export function EvidenceBlocked({ icon, label, detail, tone, action }: {
   return (
     <div className="ev-blocked" data-tone={tone}>
       <span className="ev-blocked-label">{icon}{label}</span>
-      <span className="ev-blocked-detail">{detail}</span>
+      {detail !== undefined && <span className="ev-blocked-detail">{detail}</span>}
       {action}
     </div>
   );

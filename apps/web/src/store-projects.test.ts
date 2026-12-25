@@ -40,6 +40,7 @@ function snapshot(projects?: ProjectView[]): UiSnapshotMessage {
         createProjectLocations: true,
         stopBeforeArchive: true,
         stopFailureRecovery: true,
+        evidenceLinkValidation: true,
       }, projects }),
     runners: [],
     boxes: [],
@@ -55,6 +56,7 @@ test("Project inventory loads from snapshots and reconciles live upsert/removal 
   assert.equal(store.getState().projectLocationCreationSupported, true);
   assert.equal(store.getState().stopBeforeArchiveSupported, true);
   assert.equal(store.getState().stopFailureRecoverySupported, true);
+  assert.equal(store.getState().evidenceLinkValidationSupported, true);
   assert.equal(store.getState().projects.get(initial.id), initial);
 
   const renamed = project({ name: "Renamed Project", updatedAt: 2 });
@@ -76,6 +78,7 @@ test("legacy snapshots without a Project inventory remain compatible and authori
   assert.equal(store.getState().projectLocationCreationSupported, false);
   assert.equal(store.getState().stopBeforeArchiveSupported, false);
   assert.equal(store.getState().stopFailureRecoverySupported, false);
+  assert.equal(store.getState().evidenceLinkValidationSupported, false, "a tab open across a rollback stops judging evidence links");
   assert.equal(store.getState().projects.size, 0);
 });
 

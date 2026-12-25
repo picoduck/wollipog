@@ -822,7 +822,9 @@ A successful attachment returns metadata only: `artifactId`, `mediaType`, `sizeB
 Cite the returned values exactly, for example in a UI-evidence item with `evidenceId`, `artifactId`,
 `mediaType`, and `sha256`. Refer to the Session artifact in your report; it is available in the
 Session's artifact panel to authorized users. An artifact id is not a public URL, and attaching a
-file does not approve evidence or a merge. External evidence URLs and review rules remain valid.
+file does not approve evidence or a merge. An external evidence `uri` must be one a reviewer can open:
+an expired signed link, or an unsigned link to Amazon S3, Google Cloud Storage, Azure Blob Storage or
+Cloudflare R2, is refused even when the object is public. Attach the capture instead.
 Attach the exact completed capture you intend to cite. Re-attaching an unchanged identical file
 returns the existing artifact; a changed file needs new metadata and any applicable new review.
 Keep files within the authorized task scope and respect privacy, retention, and approval policies.

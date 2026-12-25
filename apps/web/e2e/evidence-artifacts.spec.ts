@@ -607,3 +607,161 @@ for (const viewport of [
     }
   });
 }
+
+/** When the `links` fixtures are judged: their signed links expire an hour later (#1329). */
+const LINKS_NOW = Date.UTC(2026, 0, 2, 12);
+
+/** The tile says it is unavailable and why, inside its own edges, and offers no link and no mark. */
+async function expectUnavailable(page: Page, evidenceId: string, reason: string): Promise<void> {
+  const item = tile(page, evidenceId);
+  await item.scrollIntoViewIfNeeded();
+  await expect(item.locator(".ev-blocked-label")).toHaveText("Unavailable");
+  await expect(item.getByText(reason, { exact: true })).toBeVisible();
+  await expect(item.locator("a")).toHaveCount(0);
+  await expect(item.getByRole("checkbox")).toHaveCount(0);
+  for (const selector of [".ev-blocked-label", ".ev-name", ".ev-facts"]) {
+    const text = await item.locator(selector).evaluate((element) => {
+      const range = document.createRange();
+      range.selectNodeContents(element);
+      const words = range.getBoundingClientRect();
+      const edge = (element.closest(".ev-frame") ?? element.closest(".ev-tile")!).getBoundingClientRect();
+      return {
+        inside: words.left >= edge.left - 1 && words.right <= edge.right + 1
+          && words.top >= edge.top - 1 && words.bottom <= edge.bottom + 1,
+        size: parseFloat(getComputedStyle(element).fontSize),
+      };
+    });
+    expect(text.inside, `${evidenceId} ${selector} leaves its tile`).toBe(true);
+    expect(text.size).toBeGreaterThanOrEqual(11);
+  }
+}
+
+for (const viewport of [
+  { name: "desktop", width: 1280, height: 800, touch: false },
+  { name: "mobile", width: 390, height: 844, touch: true },
+]) {
+  test.describe(`${viewport.name}: evidence links that can't be opened (#1329)`, () => {
+    test.use({ viewport: { width: viewport.width, height: viewport.height }, hasTouch: viewport.touch, isMobile: viewport.touch });
+
+    test.beforeEach(async ({ page }) => { await page.clock.install({ time: LINKS_NOW }); });
+
+    test("each says it is unavailable and why, beside the links and captures that work", async ({ page }) => {
+      await openReview(page, "links=mixed");
+      await expectUnavailable(page, "unsigned-storage-link", "No authorization.");
+      await expectUnavailable(page, "expired-link", "Link expired.");
+      await expect(footNote(page))
+        .toHaveText("2 of 4 evidence items are unavailable. Deny this request and ask for a new capture.");
+      await expect(page.getByRole("button", { name: "Approve" })).toHaveAccessibleDescription(/2 of 4 evidence items are unavailable/u);
+      await expect(page.locator(".ev-progress")).toHaveText("0 of 4 reviewed, 2 unavailable");
+      const signed = tile(page, "signed-link");
+      await signed.scrollIntoViewIfNeeded();
+      await expect(signed.locator(".ev-blocked-label")).toHaveCount(0);
+      await signed.getByRole("link").click();
+      await signed.locator(".ev-mark").click();
+      await expect(signed.getByRole("checkbox")).toBeChecked();
+      await tile(page, "screenshot").scrollIntoViewIfNeeded();
+      await expect(tile(page, "screenshot").getByRole("img")).toBeVisible();
+      await expect(page.getByRole("button", { name: "Approve" })).toBeDisabled();
+      await expect(page.getByRole("button", { name: "Deny" })).toBeEnabled();
+      await expect(page.locator(".ev-progress")).toHaveText("1 of 4 reviewed, 2 unavailable");
+      await expect(page.locator("body")).not.toContainText("hidden-");
+
+      // The signed link expires while the card is open: its mark goes with it, without a reload.
+      await page.clock.fastForward(60 * 60_000 + 1000);
+      await expectUnavailable(page, "signed-link", "Link expired.");
+      await expect(footNote(page)).toContainText("3 of 4 evidence items are unavailable.");
+      await expect(page.locator(".ev-progress")).toHaveText("0 of 4 reviewed, 3 unavailable");
+    });
+
+    test("a request with nothing usable can only be denied", async ({ page }) => {
+      await openReview(page, "links=unavailable");
+      await expectUnavailable(page, "unsigned-storage-link", "No authorization.");
+      await expect(footNote(page))
+        .toHaveText("This evidence is unavailable. Deny this request and ask for a new capture.");
+      await expect(page.getByRole("button", { name: "Approve" })).toBeDisabled();
+      await page.getByRole("button", { name: "Deny" }).click();
+      await expect.poll(() => page.evaluate(() => window.__WOLLIPOG_REQUEST_SURFACES_E2E__.submissions().length)).toBe(1);
+    });
+
+    test("beside a control plane that doesn't judge links, every link is offered as before", async ({ page }) => {
+      await openReview(page, "links=mixed&linkValidation=0");
+      await expect(page.locator(".ev-tile").getByRole("link", { name: "Open Link" })).toHaveCount(3);
+      await expect(page.locator(".ev-blocked-label")).toHaveCount(0);
+      await expect(footNote(page)).not.toContainText("unavailable");
+    });
+
+    test("the panel has room for the whole reason, shown once", async ({ page }) => {
+      await page.goto("/request-surfaces-e2e.html?scenario=descendants&links=mixed");
+      await page.locator("header.session-bar .session-status-button").click();
+      await page.getByRole("dialog", { name: "Session Status" }).getByRole("button", { name: "Open Requests" }).click();
+      await page.locator(".request-panel-row").first().click();
+      for (const [id, reason, short] of [
+        ["unsigned-storage-link", "The link carries no authorization.", "No authorization."],
+        ["expired-link", "The link has expired.", "Link expired."],
+      ] as const) {
+        await expect(tile(page, id).getByText(reason, { exact: true })).toBeVisible();
+        await expect(tile(page, id).getByText(short, { exact: true })).toBeHidden();
+      }
+    });
+
+    test("twelve long items keep the decision in view and never scroll sideways", async ({ page }) => {
+      await openReview(page, "links=stress");
+      await expect(page.locator(".ev-tile")).toHaveCount(12);
+      for (const end of ["first", "last"] as const) {
+        await page.locator(".ev-tile")[end]().scrollIntoViewIfNeeded();
+        await expect(page.getByRole("button", { name: "Deny" })).toBeInViewport({ ratio: 1 });
+        await expect(page.getByRole("button", { name: "Approve" })).toBeInViewport({ ratio: 1 });
+        await expect(footNote(page)).toBeInViewport({ ratio: 1 });
+      }
+      const sideways = await page.evaluate(() => [document.documentElement,
+        ...document.querySelectorAll<HTMLElement>(".request-card, .request-card *")]
+        .filter((element) => element.scrollWidth > element.clientWidth + 1
+          && ["auto", "scroll"].includes(getComputedStyle(element).overflowX))
+        .map((element) => element.className));
+      expect(sideways).toEqual([]);
+      expect(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth)).toBe(true);
+    });
+  });
+}
+
+for (const viewport of [{ width: 1280, height: 800 }, { width: 390, height: 844 }]) {
+  test.describe(`a long review in the Requests panel at ${viewport.width}×${viewport.height}`, () => {
+    test.use({ viewport, hasTouch: viewport.width < 600, isMobile: viewport.width < 600 });
+
+    test("why Approve is off stays right above the buttons (#1329)", async ({ page }) => {
+      await page.clock.install({ time: LINKS_NOW });
+      await page.goto("/request-surfaces-e2e.html?scenario=descendants&links=stress");
+      await page.locator(".session-status-button").click();
+      await page.getByRole("dialog", { name: "Session Status" }).getByRole("button", { name: "Open Requests" }).click();
+      await page.locator(".request-panel-row").first().click();
+      const card = page.locator('.request-card[data-presentation="panel"]');
+      await expect(card.locator(".ev-tile")).toHaveCount(12);
+      for (const end of ["first", "last"] as const) {
+        await card.locator(".ev-tile")[end]().scrollIntoViewIfNeeded();
+        const note = card.locator(".request-card-reasons");
+        await expect(note).toBeInViewport({ ratio: 1 });
+        await expect(card.getByRole("button", { name: "Deny" })).toBeInViewport({ ratio: 1 });
+        const gap = await note.evaluate((element) =>
+          element.nextElementSibling!.getBoundingClientRect().top - element.getBoundingClientRect().bottom);
+        expect(Math.abs(gap), `${end}: no gap for tiles to show through`).toBeLessThanOrEqual(1);
+      }
+    });
+  });
+}
+
+test("a four-item review with unavailable links shows every tile whole at desktop width (#1329)", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.clock.install({ time: LINKS_NOW });
+  await openReview(page, "links=mixed");
+  await expect(tile(page, "screenshot").getByRole("img")).toBeVisible();
+  const boxes = await page.locator(".request-card-body").evaluate((body) => {
+    const box = body.getBoundingClientRect();
+    return [...body.querySelectorAll(".ev-tile")].map((item) => {
+      const { top, bottom, height } = item.getBoundingClientRect();
+      return { inside: top >= box.top && bottom <= box.top + body.clientHeight, height: Math.round(height) };
+    });
+  });
+  expect(boxes).toHaveLength(4);
+  expect(boxes.every((item) => item.inside)).toBe(true);
+  expect(new Set(boxes.map((item) => item.height)).size, JSON.stringify(boxes)).toBe(1);
+});

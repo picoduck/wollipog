@@ -451,3 +451,58 @@ test("parseCodexTranscript folds per-step narration into reasoning, keeps the fi
   assert.equal(first(ev, "agent_thought").text, "First I'll look around.");
   assert.equal(first(ev, "agent_message").text, "Done — here is the summary.");
 });
+
+// #1329: a signed link is a credential. This one is made up and nothing fetches it.
+const SIGNED_LINK = "https://made-up-bucket.example/shot.png?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=made-up%2F20260102" +
+  "&X-Amz-Date=20260102T110000Z&X-Amz-Expires=3600&X-Amz-SignedHeaders=host&X-Amz-Signature=made0up0secret";
+const SIGNED_QUERY = /made0up0secret|made-up%2F|X-Amz-/u;
+
+test("an imported transcript stores tool calls and results without a signed link's query (#1329)", () => {
+  const lines = (entries: object[]) => entries.map((entry) => JSON.stringify(entry)).join("\n");
+  const command = `curl ${"-s ".repeat(30)}"${SIGNED_LINK}"`;
+  const output = `${"x".repeat(7_900)} ${SIGNED_LINK}`;
+  const imports: Record<string, SessionEventPayload[]> = {
+    claude: parseClaudeTranscript(lines([
+      { type: "assistant", message: { role: "assistant", content: [{ type: "tool_use", id: "t", name: "Bash", input: { command } }] } },
+      { type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: "t", content: output }] } },
+    ])),
+    codex: parseCodexTranscript(lines([
+      { type: "response_item", payload: { type: "function_call", call_id: "t", name: "shell", arguments: JSON.stringify({ command }) } },
+      { type: "response_item", payload: { type: "function_call", call_id: "u", name: "fetch", arguments: JSON.stringify({ url: SIGNED_LINK }) } },
+      { type: "response_item", payload: { type: "function_call_output", call_id: "t", output } },
+    ])),
+    pi: parsePiTranscript(lines([
+      { type: "session", version: 1, id: "import", cwd: "/repo" },
+      { type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "t", name: "bash", arguments: { command } }] } },
+      { type: "message", message: { role: "toolResult", toolCallId: "t", content: [{ type: "text", text: output }] } },
+      { type: "message", id: "b", message: { role: "bashExecution", command, output, exitCode: 0 } },
+    ])),
+  };
+  for (const [provider, events] of Object.entries(imports)) {
+    const tools = events.filter((event) => event.kind === "tool_call" || event.kind === "tool_call_update");
+    assert.ok(tools.length >= 2, provider);
+    assert.doesNotMatch(JSON.stringify(tools), SIGNED_QUERY, provider);
+    assert.ok(JSON.stringify(tools).includes("shot.png?[redacted]"), provider);
+  }
+});
+
+test("every imported tool title loses a signed link's query before it is shortened (#1329)", () => {
+  const line = (entry: object) => JSON.stringify(entry);
+  const piSession = line({ type: "session", version: 1, id: "import", cwd: "/repo" });
+  const claude = (name: string, input: object) => parseClaudeTranscript(line({ type: "assistant", message: { role: "assistant", content: [{ type: "tool_use", id: "t", name, input }] } }));
+  const codex = (name: string, args: object) => parseCodexTranscript(line({ type: "response_item", payload: { type: "function_call", call_id: "t", name, arguments: line(args) } }));
+  const pi = (message: object) => parsePiTranscript(`${piSession}\n${line({ type: "message", id: "m", message })}`);
+  for (let before = 0; before < 130; before += 6) {
+    const said = `${"x".repeat(before)} https://b.s3.amazonaws.com/a.png?AWSAccessKeyId=MADEUPKEY&Expires=1800000000&Signature=made0up0secret`;
+    const imports = [claude("Bash", { command: said }), claude("Read", { file_path: said }), claude("Skill", { skill: said }), codex("shell", { command: said }), codex("read", { path: said }),
+      pi({ role: "assistant", content: [{ type: "toolCall", id: "t", name: "bash", arguments: { command: said } }] }),
+      pi({ role: "assistant", content: [{ type: "toolCall", id: "t", name: "read", arguments: { path: said } }] }),
+      pi({ role: "bashExecution", command: said, output: "", exitCode: 0 })];
+    for (const [index, events] of imports.entries()) {
+      const titles = events.flatMap((event) => event.kind === "tool_call" ? [event.title] : []);
+      assert.equal(titles.length, 1, `import ${index}`);
+      assert.match(titles[0]!, /x|https/u);
+      assert.doesNotMatch(titles[0]!, /AWSAccessKeyId|MADEUPKEY|Expires|secret/u, `import ${index}, ${before} before the link`);
+    }
+  }
+});

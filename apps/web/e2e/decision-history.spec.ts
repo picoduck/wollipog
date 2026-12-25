@@ -80,6 +80,21 @@ for (const theme of ["dark", "light"] as const) {
       await expect(more).toHaveCount(0);
     });
 
+    test("a denial of UI evidence says how much of it was unavailable then (#1329)", async ({ page }) => {
+      await page.goto(`/decision-history-e2e.html?theme=${theme}&scenario=evidence`);
+      await expect(rows(page)).toHaveCount(3);
+      expect(await outcomes(page)).toEqual(["Rejected", "Rejected", "Rejected"]);
+      for (const [id, detail] of [
+        ["deny-unavailable", "The request was rejected. 2 of 5 evidence items were unavailable when this was decided."],
+        ["deny-usable", "The request was rejected."],
+        ["deny-unrecorded", "The request was rejected."],
+      ] as const) {
+        const row = page.locator(`details[data-audit-id="${id}"]`);
+        await row.locator("summary").click();
+        await expect(row.getByText(detail, { exact: true })).toBeVisible();
+      }
+    });
+
     test("the empty, loading and error states", async ({ page }) => {
       await page.goto(`/decision-history-e2e.html?theme=${theme}&scenario=empty&open=launcher`);
       const launcherRow = page.locator('.session-tools [data-tool="decisions"]');

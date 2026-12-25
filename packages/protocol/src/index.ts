@@ -59,6 +59,7 @@ import type { IssueClosureExcludedChild } from "./issue-closure-excluded-childre
 import type { DeliveryVerificationFailure, IssueClosureDeliveryGap, IssueClosureEpicMembers } from "./issue-closure-delivery-gap.js";
 export * from "./campaign-issue-publication.js";
 export * from "./decision-text.js";
+export * from "./signed-url.js";
 export * from "./campaign-evidence-authority.js";
 export * from "./delegated-image-review.js";
 export * from "./campaign-budget.js";
@@ -5603,6 +5604,9 @@ export type WorkflowDecisionResourceSnapshot =
         evidenceId: string;
         /** HTTPS link for external evidence. An artifact-backed image or video may omit it. */
         uri?: string;
+        /** (#1329) Response-only: this copy of `uri` was read by an agent that did not request the
+         * decision, so its signed query was replaced. `resourceDigest` still names the stored snapshot. */
+        uriRedacted?: true;
         sha256: string;
         /** First-class Session artifact holding the exact bytes. Only artifact-backed evidence can
          * be delivered to an Orchestrator; a bare URI is never fetched by the control plane. */
@@ -5745,6 +5749,9 @@ export interface WorkflowDecisionView {
   closingReferenceCheck?: PullRequestClosingReferenceCheck;
   /** v166: the resolver's message to the child, present only when one was attached. */
   childMessage?: string;
+  /** (#1329) The evidence whose link could not be opened when this was denied: a server-derived fact,
+   * never the reason for the denial. Empty when every item could be; absent when never judged. */
+  evidenceUnavailable?: import("./signed-url.js").UnavailableEvidence[];
   /** Explicit withdrawal by the controlling Orchestrator (#3941) or, from v269, by the requester
    * itself (#3917). The status reads `revoked`, which is terminal and never grants authority. */
   withdrawal?: { bySessionId: string; reason: string };
@@ -6201,6 +6208,8 @@ export interface GovernanceAuditEntry {
     rationaleDigest?: string;
     /** v166: digest of the child-facing message; its text lives only on the decision. */
     childMessageDigest?: string;
+    /** (#1329) On a denial of UI evidence, what could not be opened then: ids and reasons, no links. */
+    evidenceUnavailable?: import("./signed-url.js").UnavailableEvidence[];
     /** #2940: the Full Control issue boundary a person's approval of a follow-up publication was
      * made under, written by the server from the controller's boundary, never from a request. */
     publicationAuthority?: { authorizedByUserId: string; objectiveDigest: string };
@@ -13292,6 +13301,9 @@ export interface UiSnapshotMessage {
     worktreeSetupConfig?: boolean;
     /** PATCH /api/projects/:id/locations/:locationId renames a Location within its Project. */
     renameProjectLocations?: boolean;
+    /** The control plane judges evidence links itself: it refuses an unusable one in a new request and at
+     * approval. A review card judges them only then (#1329). */
+    evidenceLinkValidation?: boolean;
     /** Session creation accepts `role` independently of the provider permission mode. */
     orchestratorRole?: boolean;
     sessionRoleConversion?: boolean;
