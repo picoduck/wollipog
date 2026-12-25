@@ -58,11 +58,14 @@ async function killAndWait(child: ChildProcess): Promise<void> {
   await closed;
 }
 
+const shellQuote = (value: string) => `'${value.replaceAll("'", `'"'"'`)}'`;
+
 function startRelay(t: TestContext, options: { heldWriter?: boolean } = {}) {
   const root = mkdtempSync(join(tmpdir(), "wlp-helper-source-"));
   const dir = join(root, "launch");
   mkdirSync(dir);
-  const helper = join(root, "helper.mjs");
+  // The launcher must quote this path for its shell.
+  const helper = join(root, "relay's helper.mjs");
   const socketPath = join(dir, "control.sock");
   const token = "wollipoga_pipe_only";
   const mcp = JSON.stringify({ mcpServers: { wollipog: { command: "/usr/bin/node" } } });
@@ -85,18 +88,24 @@ function startRelay(t: TestContext, options: { heldWriter?: boolean } = {}) {
   child.stderr.on("data", (chunk: string) => { stderr += chunk; });
   // A relay that refuses its bootstrap can exit before this process finishes writing to it.
   child.stdin.on("error", () => {});
-  const files: Record<string, { content: string; mode: number }> = {
-    token: { content: token, mode: 0o600 },
-    "mcp.json": { content: mcp, mode: 0o600 },
-    cli: { content: `#!/bin/sh\nexec '${process.execPath}' '${helper}' cli "$@"\n`, mode: 0o700 },
+  const { uid } = statSync(root);
+  const files: Record<string, { content: string; mode: number; uid: number }> = {
+    token: { content: token, mode: 0o600, uid },
+    "mcp.json": { content: mcp, mode: 0o600, uid },
+    cli: { content: `#!/bin/sh\nexec ${shellQuote(process.execPath)} ${shellQuote(helper)} cli "$@"\n`, mode: 0o700, uid },
   };
   const bootstrap = { type: "bootstrap", runtime: process.execPath, helper,
     token: Buffer.from(token).toString("base64"), mcp: Buffer.from(mcp).toString("base64") };
   /** The bootstrap files visible under their final names, exactly as a provider would read them. */
   const published = () => Object.fromEntries(Object.keys(files).filter((name) => existsSync(join(dir, name)))
-    .map((name) => [name, { content: readFileSync(join(dir, name), "utf8"),
-      mode: statSync(join(dir, name)).mode & 0o777 }]));
-  return { root, dir, socketPath, token, child, files, bootstrap, published, stderr: () => stderr,
+    .map((name) => {
+      const stat = statSync(join(dir, name));
+      return [name, { content: readFileSync(join(dir, name), "utf8"), mode: stat.mode & 0o777, uid: stat.uid }];
+    }));
+  // Only a held writer has these: it reports each pause on `held` and waits for a byte on `release`.
+  const [, , , , held, release] = child.stdio as unknown as [Writable, Readable, Readable, null, Readable, Writable];
+  release?.on("error", () => {});
+  return { root, dir, socketPath, token, child, files, bootstrap, published, held, release, uid, stderr: () => stderr,
     send: (frame: unknown) => { child.stdin.write(`${JSON.stringify(frame)}\n`); } };
 }
 
@@ -176,11 +185,9 @@ test("target-local relay materializes owner-only bootstrap files and owns frame 
 
 test("a relay stopped inside a bootstrap write exposes no incomplete file and does not open the launch gate", { timeout: 60_000 }, async (t) => {
   const relay = startRelay(t, { heldWriter: true });
-  const [, , , , held, release] = relay.child.stdio as unknown as [Writable, Readable, Readable, null, Readable, Writable];
-  release.on("error", () => {});
   let pauses = 0;
   let wake = () => {};
-  held.on("data", (chunk: Buffer) => { pauses += chunk.toString().split("\n").length - 1; wake(); });
+  relay.held.on("data", (chunk: Buffer) => { pauses += chunk.toString().split("\n").length - 1; wake(); });
   let closed = false;
   relay.child.once("close", () => { closed = true; wake(); });
   relay.send(relay.bootstrap);
@@ -199,9 +206,11 @@ test("a relay stopped inside a bootstrap write exposes no incomplete file and do
       "mcp.json opens the provider launch gate, so it appears only after every other file");
     for (const entry of readdirSync(relay.dir)) {
       const stat = statSync(join(relay.dir, entry));
-      if (stat.isFile()) assert.equal(stat.mode & 0o077, 0, `${entry} is owner-only while it is written`);
+      if (!stat.isFile()) continue;
+      assert.equal(stat.mode & 0o077, 0, `${entry} is owner-only while it is written`);
+      assert.equal(stat.uid, relay.uid, `${entry} belongs to the relay's user while it is written`);
     }
-    release.write(".");
+    relay.release.write(".");
   }
   const deadline = Date.now() + 5_000;
   while (!existsSync(join(relay.dir, "mcp.json")) &&
@@ -209,16 +218,23 @@ test("a relay stopped inside a bootstrap write exposes no incomplete file and do
   assert.deepEqual(relay.published(), relay.files, relay.stderr());
 });
 
-test("target-local relay refuses a malformed bootstrap without publishing any file", { timeout: 60_000 }, async (t) => {
+test("target-local relay refuses a malformed bootstrap without writing any file", { timeout: 60_000 }, async (t) => {
   const malformed: Array<Record<string, unknown>> = [
     { type: "open" }, { token: 1 }, { token: undefined }, { mcp: null }, { runtime: "node" },
     { runtime: "/usr/bin/node\nid" }, { helper: "helper.mjs" }, { helper: "/tmp/helper\0" },
   ];
   await Promise.all(malformed.map(async (override) => {
-    const relay = startRelay(t);
+    // The relay removes its files when it exits, so watch for the writes themselves: any write
+    // would report a pause here, and ending `release` makes the relay exit from that pause.
+    const relay = startRelay(t, { heldWriter: true });
+    let writes = 0;
+    relay.held.on("data", () => { writes++; });
+    relay.release.end();
     const closed = new Promise<number | null>((resolve) => relay.child.once("close", resolve));
     relay.send({ ...relay.bootstrap, ...override });
-    assert.equal(await closed, 1, JSON.stringify(override));
+    const code = await closed;
+    assert.equal(writes, 0, `${JSON.stringify(override)} is refused before anything is written`);
+    assert.equal(code, 1, relay.stderr());
     assert.match(relay.stderr(), /invalid bridge bootstrap/u);
     assert.deepEqual(readdirSync(relay.dir), []);
   }));
