@@ -144,6 +144,8 @@ const CLAUDE_RUNNER_ENV = [
   "MAM_CLAUDE_PERSISTENT",
   "MAM_CLAUDE_PERSISTENT_IDLE_MS",
   "MAM_CLAUDE_PENDING_MAX_MS",
+  "WOLLIPOG_RUNNER_NETWORK_NAMESPACE",
+  "WOLLIPOG_SESSION_NETWORK",
 ];
 
 test("agent TUI launch is provider-gated and never attaches structured session identity", () => {
@@ -155,6 +157,9 @@ test("agent TUI launch is provider-gated and never attaches structured session i
     scrubInheritedEnv: CLAUDE_RUNNER_ENV,
   });
   assert.equal(JSON.stringify(launch).includes("structured-provider-session"), false);
+  // A runner hosted inside a session must not hand that session's network facts to a TUI (#3367).
+  assert.deepEqual(agentTuiLaunch(meta({ driver: "codex-app-server", command: "codex" }), { platform: "linux" })?.scrubInheritedEnv,
+    ["OPENAI_API_KEY", "WOLLIPOG_RUNNER_NETWORK_NAMESPACE", "WOLLIPOG_SESSION_NETWORK"]);
   assert.equal(agentTuiLaunch(meta({ driver: "acp" }), { platform: "linux" }), null);
   assert.equal(agentTuiLaunch(meta({ command: "" }), { platform: "linux" }), null);
 });

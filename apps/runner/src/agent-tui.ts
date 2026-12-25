@@ -18,6 +18,7 @@ import { inheritProviderPlugins, pluginProviderForDriver } from "./provider-plug
 import { providerAccountEnvironment } from "./provider-accounts.js";
 
 import { decideCodexPermissionProfile } from "./codex-permission-profile.js";
+import { COMMAND_NETWORK_ENV_KEYS } from "./browser-preflight.js";
 
 // The retired Codex exec driver (#3259) has no Native TUI either: its persisted launch may be `codex exec`.
 const TUI_DRIVERS = new Set(["claude-code", "codex-app-server"]);
@@ -380,8 +381,9 @@ function scrubInheritedEnv(driver: SessionMeta["driver"]): string[] {
         "MAM_CLAUDE_PERSISTENT",
         "MAM_CLAUDE_PERSISTENT_IDLE_MS",
         "MAM_CLAUDE_PENDING_MAX_MS",
+        ...COMMAND_NETWORK_ENV_KEYS,
       ]
-    : ["OPENAI_API_KEY"];
+    : ["OPENAI_API_KEY", ...COMMAND_NETWORK_ENV_KEYS];
 }
 
 /**

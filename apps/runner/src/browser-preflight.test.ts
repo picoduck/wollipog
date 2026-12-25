@@ -13,7 +13,6 @@ import {
   parseBrowserPreflightArgs,
   type BrowserPreflightHost,
   type BrowserPreflightReport,
-  type PreflightSession,
 } from "./browser-preflight.js";
 import type { SessionMeta } from "./session-store.js";
 import { runWollipogCli } from "./wollipog-cli.js";
@@ -24,7 +23,6 @@ const PORT = 42_000;
 const BLOCK = { WOLLIPOG_PORT_BLOCK_START: "42000", WOLLIPOG_PORT_BLOCK_END: "42019", WOLLIPOG_PORT_BLOCK_SIZE: "20" };
 /** A session on a current runner whose own boundary allows the network. */
 const KNOWN = { [RUNNER_NETWORK_NAMESPACE_ENV]: RUNNER, [SESSION_NETWORK_ENV]: "inherit" };
-const CODEX: PreflightSession = { driver: "codex-app-server", permissionMode: "on-request" };
 
 /** Answers by address, then for every address; `"connected"` or an errno. */
 function host(answers: string | Record<string, string>, over: Partial<BrowserPreflightHost> = {}): BrowserPreflightHost {
@@ -35,7 +33,7 @@ function host(answers: string | Record<string, string>, over: Partial<BrowserPre
       const answer = typeof answers === "string" ? answers : answers[address]!;
       return answer === "connected" ? { connected: true } : { connected: false, code: answer };
     },
-    readSession: async () => CODEX,
+    readCommandApproval: async () => "available",
     ...over,
   };
 }
@@ -52,8 +50,8 @@ test("a refused socket is the boundary's doing and never reads as a stopped app"
   }
 });
 
-test("a missing listener needs no permission change, and the session is not read for it", async () => {
-  const report = await check(KNOWN, host("ECONNREFUSED", { readSession: () => assert.fail("nothing to look up") }));
+test("a missing listener needs no permission change, and the runner is not asked for one", async () => {
+  const report = await check(KNOWN, host("ECONNREFUSED", { readCommandApproval: () => assert.fail("nothing to look up") }));
   assert.equal(report.outcome, "no_listener");
   assert.equal(report.commandNetwork, "runner");
   assert.equal(report.approvalRoute, undefined);
@@ -103,35 +101,25 @@ test("missing or malformed network metadata stays unknown", async () => {
   assert.equal(mac.outcome, "no_listener");
 });
 
-test("only a known on-request Codex mode names an approval route", () => {
-  const status = (session: PreflightSession | null, env: NodeJS.ProcessEnv = KNOWN) => approvalRoute(env, session).status;
-  for (const permissionMode of [null, "auto-review", "on-request", "workspace-write", "read-only"]) {
-    assert.equal(status({ ...CODEX, permissionMode }), "available", String(permissionMode));
-    // The same session, when the runner did not say what encloses it, or encloses it without a network.
-    assert.equal(status({ ...CODEX, permissionMode }, {}), "unknown", String(permissionMode));
-    assert.equal(status({ ...CODEX, permissionMode }, { ...KNOWN, [SESSION_NETWORK_ENV]: "deny" }), "unavailable");
+test("only a confirmed turn behind a known boundary names an approval route", () => {
+  assert.equal(approvalRoute(KNOWN, "available").status, "available");
+  assert.equal(approvalRoute(KNOWN, "unavailable").status, "unavailable");
+  assert.equal(approvalRoute(KNOWN, "unknown").status, "unknown");
+  for (const approval of ["available", "unavailable", "unknown"] as const) {
+    // An older runner or a native TUI records no boundary, and a denying one encloses approved commands.
+    assert.equal(approvalRoute({}, approval).status, "unknown", approval);
+    assert.equal(approvalRoute({ ...KNOWN, [SESSION_NETWORK_ENV]: "deny" }, approval).status, "unavailable", approval);
   }
-  assert.equal(status({ ...CODEX, permissionMode: "orchestrator" }), "unavailable");
-  for (const permissionMode of ["untrusted", "on-failure", "a-future-mode", "danger-full-access"]) {
-    assert.equal(status({ ...CODEX, permissionMode }), "unknown", permissionMode);
-  }
-  // A runner-owned worktree, which alone has a port block, narrows full access to on-request.
-  assert.equal(status({ ...CODEX, permissionMode: "danger-full-access" }, { ...KNOWN, ...BLOCK }), "available");
-  for (const driver of ["claude-code", "pi", "acp", "a-future-harness"]) {
-    assert.equal(status({ driver, permissionMode: "default" }), "unknown", driver);
-    assert.equal(status({ driver, permissionMode: "bypassPermissions" }), "unknown", driver);
-  }
-  assert.equal(status(null), "unknown");
 });
 
-test("an unreadable session is unknown, never permission, and its error is not repeated", async () => {
-  for (const readSession of [async () => null, async () => { throw new Error("/private/path secret-value"); }]) {
-    const report = await check(KNOWN, host("EPERM", { readSession }));
-    assert.equal(report.outcome, "socket_denied");
-    assert.equal(report.approvalRoute?.status, "unknown");
-    assert.match(report.nextStep, /Do not assume permission.*Report the blocker/u);
-    assert.doesNotMatch(JSON.stringify(report), /private|secret-value|require_escalated/u);
-  }
+test("a runner that cannot be asked is unknown, never permission, and its error is not repeated", async () => {
+  const report = await check(KNOWN, host("EPERM", {
+    readCommandApproval: async () => { throw new Error("/private/path secret-value"); },
+  }));
+  assert.equal(report.outcome, "socket_denied");
+  assert.equal(report.approvalRoute?.status, "unknown");
+  assert.match(report.nextStep, /Do not assume permission.*Report the blocker/u);
+  assert.doesNotMatch(JSON.stringify(report), /private|secret-value|require_escalated/u);
 });
 
 test("a port reservation is reported apart from access to the port", async () => {

@@ -45,7 +45,7 @@ process.stdout.write(JSON.stringify({
   // #3367: the control plane stands in for a running app, the closed port for a stopped one.
   preflightRunningApp: cli(process.env, `browser preflight --port ${controlPlanePort} --json`),
   preflightStoppedApp: cli(process.env, `browser preflight --port ${closedPort} --json`),
-  preflightWithoutSession: cli(withoutFifo, `browser preflight --port ${controlPlanePort} --json`),
+  preflightWithoutRelay: cli(withoutFifo, `browser preflight --port ${controlPlanePort} --json`),
   controlPlane: await connect({ host: "127.0.0.1", port: Number(controlPlanePort) }),
   loopbackRelay: await connect({ host: "127.0.0.1", port: Number(relayPort) }),
   unixSocket: await connect({ path: unixSocket }),

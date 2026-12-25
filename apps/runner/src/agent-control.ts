@@ -94,8 +94,8 @@ import {
   sweepAgentControlFifoRelays,
 } from "./agent-control-fifo-relay.js";
 import {
-  RUNNER_NETWORK_NAMESPACE_ENV,
-  SESSION_NETWORK_ENV,
+  COMMAND_APPROVAL_PATH,
+  COMMAND_NETWORK_ENV_KEYS,
   commandNetworkEnvironment,
   type CommandNetworkFacts,
 } from "./browser-preflight.js";
@@ -113,8 +113,7 @@ const AGENT_CONTROL_ENV_KEYS = [
   AGENT_CONTROL_RELAY_KEY_ENV,
   AGENT_CONTROL_RELAY_KEY_FILE_ENV,
   AGENT_CONTROL_RELAY_FIFO_ENV,
-  RUNNER_NETWORK_NAMESPACE_ENV,
-  SESSION_NETWORK_ENV,
+  ...COMMAND_NETWORK_ENV_KEYS,
   "WOLLIPOG_CLI",
   "WOLLIPOG_CLI_ARGS",
   ...PI_AGENT_CONTROL_ENV_KEYS,
@@ -153,6 +152,8 @@ interface AgentControlMemoryState {
   ready: boolean;
   relayKey: string;
   cpUrl: string;
+  /** From the launch that provisioned this state last; a launch without one leaves it unknown. */
+  commandApproval?: CommandNetworkFacts["commandApproval"];
 }
 
 /** Provider-isolated sessions keep the bearer here. The provider receives only the relay key,
@@ -422,6 +423,10 @@ export async function relayAgentControlRequest(
 ): Promise<AgentControlRelayResponse> {
   const state = memoryStateForRelay(sessionId, request.key);
   if (!state) throw new Error("Agent Control relay authentication failed");
+  // The runner knows this and the control plane does not (#3367), so it needs no credential there.
+  if (request.method === "GET" && request.path === COMMAND_APPROVAL_PATH) {
+    return { status: 200, body: JSON.stringify({ commandApproval: state.commandApproval?.() ?? "unknown" }) };
+  }
   await waitForMemoryCredential(sessionId, state, signal);
   const base = new URL(state.cpUrl);
   if (!request.path.startsWith("/") || request.path.startsWith("//") || request.path.includes("#")) {
@@ -776,6 +781,7 @@ export function provisionAgentControl(
   agentControlOwners.set(spec.sessionId, config.owner ?? {});
   if (!providerRelay) agentControlMemory.delete(spec.sessionId);
   const memory = providerRelay ? ensureAgentControlMemory(spec.sessionId, cpUrl) : null;
+  if (memory) memory.commandApproval = config.commandNetwork?.commandApproval;
   const fileBackedRelay = providerRelay && spec.driver === "acp" && config.onAntigravityMcp !== undefined;
   if (!fileBackedRelay) rmSync(relayKeyFile, { force: true });
   const token = memory?.token ?? (wslOrchestrator ? rotateSessionToken(tokenFile) : sessionToken(tokenFile));

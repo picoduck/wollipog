@@ -155,7 +155,8 @@ most eight), sends nothing, accepts no other host, and changes no permission, se
 It has to run inside the boundary it describes, so it is a CLI command with no MCP equivalent: the
 runner and its MCP servers run outside that boundary and would report access the command lacks. For
 the same reason its result covers only commands run the same way, not a browser that an MCP server
-provides.
+provides. The Direct WSL bridge refuses the command, because it runs CLI requests on the Windows side,
+outside the WSL command's boundary.
 
 | Outcome | What was observed | What it means |
 | --- | --- | --- |
@@ -172,20 +173,22 @@ session's environment, and the command compares the first with its own `/proc/se
 
 - `WOLLIPOG_RUNNER_NETWORK_NAMESPACE`: the runner's network namespace (Linux only).
 - `WOLLIPOG_SESSION_NETWORK`: `inherit` or `deny`, from the runner's `executionIsolation.network`. A
-  native Agent TUI does not get it, because Codex's own configuration governs that TUI's approvals.
+  native Agent TUI does not get it, because Codex's own configuration governs that TUI's approvals,
+  and the launch drops any value that the runner itself inherited.
 
-For `socket_denied` and `network_isolated` the report adds `approvalRoute`. It reads the session's
-current driver and permission mode from the control plane, through the FIFO channel where there is
-one. `available` means a request can be made, never that it will be granted:
+For `socket_denied` and `network_isolated` the report adds `approvalRoute`. The runner answers it, on
+the session's relay (the FIFO channel where there is one), from the approval policy it sent Codex
+with the turn that is running. The saved permission mode is not used: a change to it is visible at
+once but applies only from the next turn. `available` means a request can be made, never that it will
+be granted:
 
-| Session | `approvalRoute` |
+| Running turn | `approvalRoute` |
 | --- | --- |
 | `WOLLIPOG_SESSION_NETWORK` is `deny` | `unavailable`: an approved command stays inside the runner's boundary |
-| Codex in auto-review, on-request, workspace-write or read-only | `available`: an exact command may ask with `sandbox_permissions: "require_escalated"` |
-| Codex in full access with a worktree port block | `available`: the runner narrows that mode to on-request |
-| Codex with the Orchestrator preset | `unavailable`: the preset offers no command approval |
-| Codex in full access without a port block, untrusted, on-failure, or an unrecognized mode | `unknown` |
-| Any other harness, an unreadable session, or a missing environment fact | `unknown` |
+| Codex with `on-request`: auto-review, on-request, workspace-write, read-only, and full access while the session owns a managed worktree | `available`: an exact command may ask with `sandbox_permissions: "require_escalated"` |
+| Codex with `never` (other full access), or the Orchestrator preset | `unavailable`: the turn accepts no command approval |
+| Codex with `untrusted` or `on-failure` | `unknown`: Codex decides when to ask |
+| Another harness, no running turn, no relay (`bwrap` and `seatbelt` isolation), a native Agent TUI, or an older runner | `unknown` |
 
 `unknown` is reported as unknown and never as permission. An allocated port block is reported apart
 from access to its ports. Reports contain no paths, credentials or account identifiers. Codex

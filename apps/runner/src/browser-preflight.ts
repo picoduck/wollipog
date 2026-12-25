@@ -7,20 +7,33 @@
  * which the agent starts exactly as it would start the browser.
  *
  * It opens loopback TCP connections to the ports it is given, sends nothing, and changes nothing.
- * It reports what it observed plus what the runner and control plane already know. Whatever they do
- * not say stays "unknown": a missing fact is never read as permission.
+ * It reports what it observed plus what the runner already knows. Whatever the runner does not say
+ * stays "unknown": a missing fact is never read as permission.
  */
 
 import { readlinkSync } from "node:fs";
 import net from "node:net";
-import { ORCHESTRATOR_PRESET_PERMISSION_MODE, usesOrchestratorPresetPermissions } from "@wollipog/protocol";
+import { usesOrchestratorPresetPermissions } from "@wollipog/protocol";
 import type { SessionMeta } from "./session-store.js";
 
 /** The runner's own network namespace, so a command can tell whether it shares the network. */
 export const RUNNER_NETWORK_NAMESPACE_ENV = "WOLLIPOG_RUNNER_NETWORK_NAMESPACE";
 /** Whether the runner's own boundary around the provider process allows the network. Absent when
- * the session's recorded permission mode does not govern its commands, as in a native Agent TUI. */
+ * the runner does not govern the session's commands, as in a native Agent TUI. */
 export const SESSION_NETWORK_ENV = "WOLLIPOG_SESSION_NETWORK";
+/** Facts about one launch. A runner can itself run inside a session, so a launch that does not set
+ * them must not inherit them. */
+export const COMMAND_NETWORK_ENV_KEYS = [RUNNER_NETWORK_NAMESPACE_ENV, SESSION_NETWORK_ENV] as const;
+
+/** Answered by the runner itself on the session's relay, never forwarded to the control plane. */
+export const COMMAND_APPROVAL_PATH = "/runner/command-approval";
+
+/**
+ * Whether the provider turn running now accepts a request to run one command outside its sandbox.
+ * It comes from the policy that turn was started with: a saved permission mode only applies to the
+ * next turn, so it cannot answer this.
+ */
+export type CommandApproval = "available" | "unavailable" | "unknown";
 
 export const BROWSER_PREFLIGHT_MAX_PORTS = 8;
 const CONNECT_TIMEOUT_MS = 2_000;
@@ -31,6 +44,8 @@ const NETWORK_NAMESPACE = /^net:\[\d+\]$/u;
 export interface CommandNetworkFacts {
   namespace?: string;
   sessionNetwork?: "inherit" | "deny";
+  /** Asked when a command runs the preflight. Kept in the runner, never in the environment. */
+  commandApproval?: () => CommandApproval;
 }
 
 export function currentNetworkNamespace(platform: NodeJS.Platform = process.platform): string | undefined {
@@ -74,8 +89,6 @@ const OUTCOME_ORDER: readonly BrowserPreflightOutcome[] = [
 /** `runner`: the runner's own network. `isolated`: a different one. */
 export type CommandNetwork = "runner" | "isolated" | "unknown";
 
-export interface PreflightSession { driver: string; permissionMode: string | null }
-
 export interface ApprovalRoute { status: "available" | "unavailable" | "unknown"; reason: string }
 
 export interface BrowserPreflightReport {
@@ -95,8 +108,8 @@ export interface BrowserPreflightHost {
   /** This command's own network namespace, read inside its boundary. */
   networkNamespace(): string | undefined;
   connect(address: string, port: number): Promise<{ connected: true } | { connected: false; code: string }>;
-  /** The control plane's current record of this session, or null when it cannot be read. */
-  readSession(): Promise<PreflightSession | null>;
+  /** The runner's answer for the turn running now. Rejects when it cannot be asked. */
+  readCommandApproval(): Promise<CommandApproval>;
 }
 
 export function connectLoopback(address: string, port: number, timeoutMs = CONNECT_TIMEOUT_MS):
@@ -154,15 +167,11 @@ function portBlock(env: NodeJS.ProcessEnv): { start: number; end: number } | nul
   return start >= 1024 && end >= start && end <= 65_535 ? { start, end } : null;
 }
 
-/** Permission modes whose Codex turns the runner sends with the `on-request` approval policy
- * (`buildCodexTurnParams`), the only policy under which Codex accepts an explicit escalation. */
-const CODEX_ON_REQUEST_MODES = new Set(["auto-review", "on-request", "workspace-write", "read-only"]);
-
 /**
- * Whether this session has a per-command approval that can lift its command boundary. `available`
- * says a request can be made, never that it will be granted.
+ * Whether the current turn has a per-command approval that can lift its command boundary.
+ * `available` says a request can be made, never that it will be granted.
  */
-export function approvalRoute(env: NodeJS.ProcessEnv, session: PreflightSession | null): ApprovalRoute {
+export function approvalRoute(env: NodeJS.ProcessEnv, approval: CommandApproval): ApprovalRoute {
   const sessionNetwork = env[SESSION_NETWORK_ENV];
   if (sessionNetwork === "deny") {
     return { status: "unavailable", reason: "this Machine's execution isolation denies network access to the whole session, so an approved command stays inside it too" };
@@ -170,28 +179,14 @@ export function approvalRoute(env: NodeJS.ProcessEnv, session: PreflightSession 
   if (sessionNetwork !== "inherit") {
     return { status: "unknown", reason: "Wollipog did not record which network boundary encloses this session's commands" };
   }
-  if (!session) {
-    return { status: "unknown", reason: "Wollipog could not read this session's current permission mode" };
+  switch (approval) {
+    case "available":
+      return { status: "available", reason: "the current turn accepts a request to run one command outside Codex's sandbox" };
+    case "unavailable":
+      return { status: "unavailable", reason: "the current turn does not accept command approval requests" };
+    default:
+      return { status: "unknown", reason: "Wollipog could not confirm that the current turn accepts command approval requests" };
   }
-  if (session.driver !== "codex-app-server") {
-    return { status: "unknown", reason: "Wollipog knows of no command approval that changes network access in this harness" };
-  }
-  const mode = session.permissionMode || "auto-review";
-  if (mode === ORCHESTRATOR_PRESET_PERMISSION_MODE) {
-    return { status: "unavailable", reason: "the Orchestrator preset does not offer command approvals" };
-  }
-  // The runner narrows full access to on-request while the session owns a managed worktree, and
-  // only a runner-owned worktree receives a port block.
-  if (CODEX_ON_REQUEST_MODES.has(mode) || mode === "danger-full-access" && portBlock(env)) {
-    return { status: "available", reason: "this session's permission mode lets a single command ask to run outside Codex's sandbox" };
-  }
-  if (mode === "danger-full-access") {
-    return { status: "unknown", reason: "full access asks for approvals only while the session owns a managed worktree, which this command's environment does not show" };
-  }
-  if (mode === "untrusted" || mode === "on-failure") {
-    return { status: "unknown", reason: "in this permission mode Codex decides when to ask, and Wollipog cannot confirm that a command may request it" };
-  }
-  return { status: "unknown", reason: "Wollipog does not recognize this session's permission mode" };
 }
 
 function boundaryNextStep(route: ApprovalRoute, blocker: string): string {
@@ -256,8 +251,8 @@ Promise<BrowserPreflightReport> {
   }));
   const outcome = OUTCOME_ORDER.find((candidate) => checked.some((port) => port.outcome === candidate))!;
   const bounded = outcome === "socket_denied" || outcome === "network_isolated";
-  // Read the session only when its answer matters, and never let a failed read look like one.
-  const route = bounded ? approvalRoute(env, await host.readSession().catch(() => null)) : undefined;
+  // Ask the runner only when its answer matters, and never let a failed read look like one.
+  const route = bounded ? approvalRoute(env, await host.readCommandApproval().catch(() => "unknown" as const)) : undefined;
   const where = checked.filter((port) => port.outcome === outcome).flatMap(({ port, addresses }) => {
     const connected = addresses.filter(({ result }) => result === "connected");
     return outcome === "listening"
@@ -291,7 +286,7 @@ export function browserPreflightHelp(): string {
     "  network_isolated         This command has its own network, so an app outside it is not visible.",
     "  no_listener_or_isolated  Nothing answered, and which network this command uses is unknown.",
     "  inconclusive             The addresses disagree, or a connection timed out.",
-    "approvalRoute says whether this session can ask to run one command outside its sandbox: available,",
+    "approvalRoute says whether the current turn can ask to run one command outside its sandbox: available,",
     "unavailable, or unknown. available means you may ask, not that it is granted.",
     "Exit status: 0 listening; 3 any other outcome; 2 usage.",
   ].join("\n");

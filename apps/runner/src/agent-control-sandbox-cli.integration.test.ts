@@ -46,7 +46,7 @@ import { PROTOCOL_VERSION, type SessionLaunchSpec } from "@wollipog/protocol";
 import { spawnSync } from "@wollipog/test-support/bounded-child-process";
 import { AGENT_CONTROL_RELAY_FIFO_ENV, AgentControlFifoRelays, agentControlFifoRelayBase } from "./agent-control-fifo-relay.js";
 import { AGENT_CONTROL_RELAY_ENDPOINT_ENV, AgentControlRelaySockets } from "./agent-control-relay.js";
-import { currentNetworkNamespace, type BrowserPreflightReport } from "./browser-preflight.js";
+import { currentNetworkNamespace, type BrowserPreflightReport, type CommandApproval } from "./browser-preflight.js";
 import {
   markAgentControlCredentialReady,
   provisionAgentControl,
@@ -141,7 +141,7 @@ interface ProbeResult {
   cliOverLoopbackRelay: { status: number | null; stdout: string; stderr: string };
   preflightRunningApp: { status: number | null; stdout: string; stderr: string };
   preflightStoppedApp: { status: number | null; stdout: string; stderr: string };
-  preflightWithoutSession: { status: number | null; stdout: string; stderr: string };
+  preflightWithoutRelay: { status: number | null; stdout: string; stderr: string };
   controlPlane: string;
   loopbackRelay: string;
   unixSocket: string;
@@ -166,6 +166,8 @@ let unixServer: NetServer | undefined;
 let controlPlanePort = 0;
 let relayPort = 0;
 let closedPort = 0;
+/** What the runner says of the turn running now; read when a command asks, not at launch. */
+let turnApproval: CommandApproval = "available";
 let fifoDirectory = "";
 let launch: SessionLaunchSpec;
 const registeredHashes: string[] = [];
@@ -216,8 +218,6 @@ before(async () => {
     response.setHeader("content-type", "application/json");
     response.end(request.url === "/api/compatibility"
       ? JSON.stringify({ protocolVersion: PROTOCOL_VERSION })
-      : request.url === `/api/sessions/${SESSION}`
-      ? JSON.stringify({ session: { id: SESSION, driver: "codex-app-server", permissionMode: "on-request" } })
       : JSON.stringify({ sessions: [] }));
   });
   controlPlanePort = await new Promise<number>((resolve) => {
@@ -248,7 +248,7 @@ before(async () => {
     executionIsolationMode: "provider",
     providerRelayEndpoint,
     providerRelayFifo: fifoDirectory,
-    commandNetwork: { namespace: currentNetworkNamespace(), sessionNetwork: "inherit" },
+    commandNetwork: { namespace: currentNetworkNamespace(), sessionNetwork: "inherit", commandApproval: () => turnApproval },
     registerCredential: (_sessionId, hash) => registeredHashes.push(hash),
   }, () => {}, {
     isSea: false, execPath: process.execPath, execArgv: ["--import", "tsx"], scriptPath: CLI_ENTRY,
@@ -389,13 +389,13 @@ function assertNoNetworkOrLoopback(result: ProbeResult, where: string): void {
   const { error } = JSON.parse(result.cliOverLoopbackRelay.stdout) as { error: string };
   assert.match(error, /^control plane compatibility check failed: connect EPERM 127\.0\.0\.1:\d+/u, where);
   assert.match(error, /sandbox blocks network and loopback connections.*use the wollipog MCP tools/u, where);
-  // The preflight blames the boundary whether or not the app runs, and names the session's route.
+  // The preflight blames the boundary whether or not the app runs, and names the running turn's route.
   for (const report of [preflight(result.preflightRunningApp, 3, where), preflight(result.preflightStoppedApp, 3, where)]) {
     assert.equal(report.outcome, "socket_denied", where);
-    assert.equal(report.approvalRoute?.status, "available", where);
+    assert.equal(report.approvalRoute?.status, turnApproval, where);
   }
-  // Without a way to read the session, the route is unknown rather than offered.
-  const unread = preflight(result.preflightWithoutSession, 3, where);
+  // Without a way to ask the runner, the route is unknown rather than offered.
+  const unread = preflight(result.preflightWithoutRelay, 3, where);
   assert.equal(unread.outcome, "socket_denied", where);
   assert.equal(unread.approvalRoute?.status, "unknown", where);
 }
@@ -423,6 +423,7 @@ test("control: outside any sandbox every probe connects, so the refusals below a
 for (const shape of ["workspace-write", "read-only"] as const) {
   test(`the CLI works from a ${shape} sandbox with network access off, which still reaches nothing else`, { skip: SKIP_BWRAP }, async () => {
     controlPlaneSaw.length = 0;
+    turnApproval = shape === "read-only" ? "unavailable" : "available";
     const result = await bubblewrap(shape);
     try {
       assertCliSucceeded(result, shape);
@@ -441,8 +442,9 @@ for (const shape of ["workspace-write", "read-only"] as const) {
       const separate = await preflightInSeparateNetwork();
       assert.equal(separate.ports[0]!.addresses[0]!.code, "ECONNREFUSED", "the running app looks refused from here");
       assert.equal(separate.outcome, "network_isolated");
-      assert.equal(separate.approvalRoute?.status, "available");
+      assert.equal(separate.approvalRoute?.status, turnApproval);
     } finally {
+      turnApproval = "available";
       cleanProbeFiles();
     }
   });

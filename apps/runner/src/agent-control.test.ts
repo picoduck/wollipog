@@ -56,7 +56,7 @@ import {
 } from "./orchestrator-preset.js";
 import { claudeHookSettingsPath, provisionClaudeHooks, resetClaudeGuardState } from "./hook-settings.js";
 import { PI_ORCHESTRATOR_PRESET_TOOLS_ENV, PI_SECURITY_REQUEST_NONCE_ENV } from "./pi-agent-control-extension.js";
-import { RUNNER_NETWORK_NAMESPACE_ENV, SESSION_NETWORK_ENV } from "./browser-preflight.js";
+import { COMMAND_APPROVAL_PATH, RUNNER_NETWORK_NAMESPACE_ENV, SESSION_NETWORK_ENV, type CommandApproval } from "./browser-preflight.js";
 import { WSL_AGENT_CONTROL_PRIVATE_DIR } from "./wsl-agent-control.js";
 
 function spec(driver: SessionLaunchSpec["driver"] = "codex"): SessionLaunchSpec {
@@ -1278,6 +1278,42 @@ test("a launch tells its commands about their network, and a relaunch keeps no s
     assert.deepEqual(facts(), [undefined, "inherit"]);
     provisionAgentControl(launch, control, () => {}, host);
     assert.deepEqual(facts(), [undefined, undefined]);
+  } finally {
+    removeAgentControlFiles("s_agent", root);
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("the runner answers a command's approval question itself, from the launch in force (#3367)", async () => {
+  const root = mkdtempSync(join(tmpdir(), "wollipog-command-approval-"));
+  try {
+    const host: AgentControlHost = {
+      isSea: true, execPath: "/opt/wollipog-runner", execArgv: [], configDir: root, platform: "linux",
+    };
+    let approval: CommandApproval = "available";
+    const control = {
+      controlPlaneUrl: "ws://127.0.0.1:4317/runner",
+      controlPlaneProtocolVersion: PROTOCOL_VERSION,
+      executionIsolationMode: "provider" as const,
+      providerRelayEndpoint: "tcp://127.0.0.1:43123",
+    };
+    const launch = spec("codex-app-server");
+    provisionAgentControl(launch, { ...control, commandNetwork: { sessionNetwork: "inherit", commandApproval: () => approval } }, () => {}, host);
+    const ask = async (key = launch.env[AGENT_CONTROL_RELAY_KEY_ENV]!) => {
+      // The credential is never acknowledged here, and nothing may reach the control plane.
+      const response = await relayAgentControlRequest(launch.sessionId, { key, method: "GET", path: COMMAND_APPROVAL_PATH },
+        new AbortController().signal, async () => assert.fail("not forwarded"));
+      assert.equal(response.status, 200);
+      return JSON.parse(response.body) as unknown;
+    };
+    assert.deepEqual(await ask(), { commandApproval: "available" });
+    approval = "unknown"; // Asked each time: the next turn can differ.
+    assert.deepEqual(await ask(), { commandApproval: "unknown" });
+    await assert.rejects(() => ask("wrong"), /authentication failed/);
+    // A native Agent TUI replaces the launch and says nothing, so an earlier answer must not remain.
+    approval = "available";
+    provisionAgentControl(launch, { ...control, commandNetwork: { namespace: "net:[1]" } }, () => {}, host);
+    assert.deepEqual(await ask(), { commandApproval: "unknown" });
   } finally {
     removeAgentControlFiles("s_agent", root);
     rmSync(root, { recursive: true, force: true });

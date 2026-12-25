@@ -1120,6 +1120,46 @@ test("prompt stages localImage inputs in text/image order and cleans them after 
   assert.equal(cleaned, 1);
 });
 
+test("a command approval question is answered from the running turn, not the saved mode (#3367)", async () => {
+  const noImages = async () => ({ paths: [], inputs: [], cleanup: async () => {} });
+  const running = async (config: DriverOptions["config"], extra: Partial<DriverOptions> = {}) => {
+    const h = makeHarness({ config, ...extra }, noImages);
+    const sent: any[] = [];
+    (h.driver as any).threadId = "thread";
+    (h.driver as any).peer = { request: async (_method: string, params: any) => { sent.push(params); return { turn: { id: "turn" } }; } };
+    assert.equal(h.driver.commandApproval(), "unknown", "no turn is running");
+    const turn = h.driver.prompt("work");
+    await new Promise((resolve) => setImmediate(resolve));
+    return { h, sent, finish: async () => { (h.driver as any).settleTurn("end_turn"); await turn; } };
+  };
+  // The control plane shows a saved mode at once, but it only reaches the next turn.
+  for (const [started, saved, during] of [
+    ["on-failure", "on-request", "unknown"], ["danger-full-access", "on-request", "unavailable"],
+    ["on-request", "danger-full-access", "available"],
+  ] as const) {
+    const { h, finish } = await running({ permissionMode: started });
+    h.driver.setConfig({ permissionMode: saved });
+    assert.equal(h.driver.commandApproval(), during, `${started} turn after saving ${saved}`);
+    await finish();
+    assert.equal(h.driver.commandApproval(), "unknown", "the turn ended");
+  }
+  for (const [permissionMode, expected] of [
+    [undefined, "available"], ["auto-review", "available"], ["workspace-write", "available"], ["read-only", "available"],
+    ["untrusted", "unknown"], ["orchestrator", "unavailable"],
+  ] as const) {
+    const { h, finish } = await running({ permissionMode });
+    assert.equal(h.driver.commandApproval(), expected, String(permissionMode));
+    await finish();
+  }
+  // Full access is narrowed to on-request while the session owns a managed worktree.
+  const narrowed = await running({ permissionMode: "danger-full-access" }, {
+    managedWorktreeProtections: () => [{ worktreePath: "/projects/worktrees/other", repoPath: "/projects/repo" }],
+  });
+  assert.equal(narrowed.sent[0].approvalPolicy, "on-request");
+  assert.equal(narrowed.h.driver.commandApproval(), "available");
+  await narrowed.finish();
+});
+
 test("image-only prompt omits an empty text block", async () => {
   let turnParams: any = null;
   const h = makeHarness({}, async () => ({

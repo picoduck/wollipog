@@ -1554,7 +1554,10 @@ const sessions: SessionManager = new SessionManager(() => {}, log, store, config
           ? { onAntigravityMcp: (server) => { antigravityMcp = server; } } : {}),
         executionIsolationMode: config.executionIsolation.mode,
         ...providerRelay,
-        commandNetwork: { namespace: currentNetworkNamespace(), sessionNetwork: config.executionIsolation.network },
+        commandNetwork: {
+          namespace: currentNetworkNamespace(), sessionNetwork: config.executionIsolation.network,
+          commandApproval: () => sessions.commandApproval(meta.sessionId),
+        },
         orchestratorProjectPaths: config.workspaces.map((workspace) => workspace.path),
         assistantProxy: assistantProxies,
         assistantConfigDir: claudeHookHost.configDir,

@@ -91,6 +91,7 @@ import {
 import type { CodexDriverGuardVerification } from "../hook-settings.js";
 import { managedWorktreeGitWritableRoots, ownedWorktreeWritableRoots } from "../managed-worktree-sandbox.js";
 import { classifyCodexSandboxProbe, CODEX_SANDBOX_PROBE_ENV, codexSandboxProbeCommand, probeExecutableWritable } from "../codex-sandbox-probe-command.js";
+import type { CommandApproval } from "../browser-preflight.js";
 import { codexReviewThreadParams, prepareCodexReviewWorkingDirectory, CODEX_REVIEW_TURN_PARAMS } from "../review-sessions.js";
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -302,6 +303,14 @@ export class CodexCommandSandboxUnavailableError extends Error {
     super(`${reason}, and no runner sandbox encloses this session to stand in for it`);
     this.name = "CodexCommandSandboxUnavailableError";
   }
+}
+
+/** Only `on-request` is known to accept an explicit escalation. In `untrusted` and `on-failure` Codex
+ * decides when to ask, which Wollipog cannot confirm for a command that requests it. */
+export function codexCommandApproval(approvalPolicy: Json): CommandApproval {
+  if (approvalPolicy === "on-request") return "available";
+  if (approvalPolicy === "never" || approvalPolicy?.granular?.sandbox_approval === false) return "unavailable";
+  return "unknown";
 }
 
 /**
@@ -605,6 +614,8 @@ export class CodexAppServerDriver implements Driver {
   private cancelled = false;
   private turnResolve: ((r: StopReason) => void) | null = null;
   private turnStop: StopReason = "end_turn";
+  /** What the running turn was started with. setConfig only changes the next one. */
+  private turnApprovalPolicy: Json = null;
   /** Complete usage for the current turn. Cumulative thread totals make repeated notifications
    * idempotent; `last` is accumulated only as a compatibility fallback for older App Servers. */
   private pendingTurnUsage: FlatUsage | null = null;
@@ -1085,6 +1096,10 @@ export class CodexAppServerDriver implements Driver {
 
   setConfig(config: SessionConfig): void {
     this.config = config;
+  }
+
+  commandApproval(): CommandApproval {
+    return this.turnResolve ? codexCommandApproval(this.turnApprovalPolicy) : "unknown";
   }
 
   private reconcileServiceTier(serviceTier: string | null): void {
@@ -1938,6 +1953,7 @@ export class CodexAppServerDriver implements Driver {
         return;
       }
       if (params.sandboxPolicy !== undefined) this.threadCarriesLegacySandboxPolicy = true;
+      this.turnApprovalPolicy = params.approvalPolicy;
 
       this.peer!.request("turn/start", params).then((response: Json) => {
         // Notifications may precede the response, including completion or a later turn.
@@ -2196,6 +2212,7 @@ export class CodexAppServerDriver implements Driver {
     if (!resolve) return;
     const owner = { generation: this.promptGeneration, turnId: this.turnId };
     this.turnResolve = null;
+    this.turnApprovalPolicy = null;
     // Close active-turn admission synchronously. In particular, an image stager already awaited by
     // steer() must observe the generation/turn/busy fence before cleanup performs its first await.
     this.lastTurnId = this.turnId ?? this.lastTurnId;

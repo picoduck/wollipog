@@ -376,6 +376,10 @@ export interface Driver {
   /** Update model/effort/permission for subsequent turns (applied on next turn). */
   setConfig(config: SessionConfig): void | Promise<void>;
 
+  /** Whether the turn running now accepts a request to run one command outside its sandbox, from the
+   * policy that turn was started with. Drivers without such a request omit this method. */
+  commandApproval?(): import("../browser-preflight.js").CommandApproval;
+
   /** Interrupt the in-flight turn (best-effort). */
   cancel(): void;
 
