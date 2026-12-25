@@ -92,6 +92,9 @@ export class DiscoveryRecovery {
  * still ends refused moves on to the next wait, so a HOME that comes and goes costs one pass a minute. */
 export const HOME_RECHECK_DELAYS_MS = [15_000, 30_000, 60_000] as const;
 
+/** Ends the reason of a refusal that is asked again. The web app recognizes it (composer-action-errors.ts). */
+export const HOME_RETURNS = "This agent becomes available again by itself once that work finishes.";
+
 type HomeProbeOptions = { useLaunchHome?: boolean; repeated?: boolean };
 type PrepareHomeProbe = (agent: AgentDefinition, env: Record<string, string>, options: HomeProbeOptions) =>
   Promise<{ settle(proofs: Promise<boolean>[]): Promise<void> }>;
@@ -126,7 +129,7 @@ class HomeRefusals {
       if (!pass || !(error instanceof ProviderHomeLeaseError)) throw error;
       pass.set(JSON.stringify([agent.id, agent.command, agent.args, env, options]), { agent, env, options, code: error.code });
       if (!providerHomeInUse(error.code)) throw error;
-      throw new ProviderHomeLeaseError(error.code, `${error.message} This agent becomes available again by itself once that work finishes.`);
+      throw new ProviderHomeLeaseError(error.code, `${error.message} ${HOME_RETURNS}`);
     }
   }
 

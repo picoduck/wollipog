@@ -1141,7 +1141,7 @@ declare global {
       setAgentAvailabilityScenario(scenario: "legacy-unverified" | "verified-unavailable" |
         "multiple-installations" | "managed-update" | "harness-states" | "harness-states-ssh" |
         "target-installations" | "batch-wrapper" | "extensionless-batch-wrapper" | "dotted-batch-wrapper" |
-        "explicit-interpreter" | "older-interpreter-guidance" | "agent-states" | "ownership-before" | "ownership-blocked" |
+        "explicit-interpreter" | "older-interpreter-guidance" | "agent-states" | "ownership-before" | "ownership-blocked" | "home-refusals" |
         "selected-installation-unavailable" | "ssh-installations"): void;
       /** Fails every save of this Machine Settings field until called with null (#2991). */
       setSettingsSaveFailure(field: "capacity" | null): void;
@@ -1184,6 +1184,20 @@ window.__WOLLIPOG_MACHINE_E2E__ = {
           installation: { id: "codex", path: "/opt/codex", via: "path", selection: "selected" },
           codexAppServer: { status: before ? "unavailable" : "unsupported", appServerAvailable: false,
             failure: before ? { code: "codex_unavailable", message: "Codex was not found." } : failure } },
+      ];
+    } else if (scenario === "home-refusals") {
+      // Configured agents whose HOME discovery was refused (#3760): two that return by themselves, one that needs a person.
+      const agent = (id: string, name: string, unavailableReason?: string): RunnerView["agents"][number] => ({ id, name, command: `/opt/${id}`,
+        args: [], env: {}, driver: "acp", context: { kind: "native" }, source: "config", available: !unavailableReason, unavailableReason });
+      const blocked = "Provider HOME ownership blocked discovery.", returns = "This agent becomes available again by itself once that work finishes.";
+      runner.protocolVersion = PROTOCOL_VERSION;
+      runner.harnessSelections = [];
+      runner.agents = [
+        agent("ready", "Goose"),
+        agent("in-use", "Kimi", `${blocked} Another Wollipog runner is using this account. Wait for its work to finish, then try again, or choose another account. ${returns}`),
+        agent("long-name", "Regional Platform Engineering Shared Long-Context Code Review and Refactoring Agent",
+          `${blocked} A program started by an earlier Wollipog runner is still using this account. Wait for that work to finish, then try again, or choose another account. ${returns}`),
+        agent("needs-person", "Qwen Code", `${blocked} Provider HOME has a stale lease from another runner or control plane whose recorded process has exited; Wollipog does not take over another owner's lease automatically. Use a separate provider account HOME for this runner, or quarantine the entire provider-home-leases-v1 directory only after proving no provider process or runner uses this HOME, and do not remove individual records.`),
       ];
     } else if (scenario === "legacy-unverified") {
       runner.protocolVersion = 153;
