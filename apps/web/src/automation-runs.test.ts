@@ -7,6 +7,7 @@ import {
   type AutomationCommandView,
   type AutomationExecution,
   type AutomationExecutionStatus,
+  type AutomationSkipReason,
 } from "@wollipog/protocol";
 import {
   attemptsLabel,
@@ -151,17 +152,38 @@ test("a skipped or expired run says why in one sentence, never the internal mess
   }
 });
 
+test("a recorded skip reason decides the sentence, and the message is read only when none is recorded (#3595)", () => {
+  const stillActive = "execution 'axe_9f2c' is still active";
+  const misfired = "misfire policy skipped 3 overdue occurrence(s)";
+  const skipped = (overrides: Partial<AutomationExecution>) =>
+    runReason(run({ status: "skipped", deliveryMode: "never_sent", ...overrides }));
+  for (const error of [undefined, "reworded", misfired]) {
+    assert.equal(skipped({ skipReason: "concurrency", error }), "Skipped because the last run was still going.", error);
+  }
+  for (const error of [undefined, "reworded", stillActive]) {
+    assert.equal(skipped({ skipReason: "misfire", error }), "Skipped because its scheduled time was missed.", error);
+  }
+  // A newer control plane's reason is the truth; an unrelated match on its message is not.
+  for (const later of ["blackout_window", "constructor"]) {
+    assert.equal(skipped({ skipReason: later as AutomationSkipReason, error: stillActive }), "Skipped.");
+  }
+  assert.equal(runReason(run({ status: "succeeded", skipReason: "misfire" })), null, "only a skip has a skip reason");
+});
+
 test("only a legacy run that was delivered reads as sent without receipts, never a skip or an expiry (CR-1.1)", () => {
   const legacy = { deliveryMode: "legacy_at_most_once" } as const;
   assert.equal(sentWithoutReceipts(run({ ...legacy, startedAt: AT, sessionId: "s-1" })), true);
   assert.equal(sentWithoutReceipts(run({ ...legacy, status: "failed", sessionId: "s-1" })), true);
-  // The control plane claims skips and expiries without a delivery mode, so they read as legacy.
+  // A control plane before #3595 stamps the skips and expiries it never sent as legacy.
   for (const status of ["skipped", "expired"] as const) {
     assert.equal(sentWithoutReceipts(run({ ...legacy, status, startedAt: AT, sessionId: "s-1" })), false, status);
   }
   assert.equal(sentWithoutReceipts(run({ ...legacy, status: "failed" })), false, "nothing says it was sent");
   assert.equal(sentWithoutReceipts(run({ ...legacy, startedAt: AT, commands: [command()] })), false, "receipts are its steps");
   assert.equal(sentWithoutReceipts(run({ deliveryMode: "receipted_v53", startedAt: AT, sessionId: "s-1" })), false);
+  for (const status of ["skipped", "expired"] as const) {
+    assert.equal(sentWithoutReceipts(run({ deliveryMode: "never_sent", status })), false, status);
+  }
 });
 
 test("a run opens its session or campaign when available", () => {

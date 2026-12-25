@@ -104,7 +104,7 @@ test.describe("at 1440×900", () => {
     await history(page).getByRole("button", { name: "Show 5 More" }).click();
     await expect(table.locator("tbody tr")).toHaveCount(15);
 
-    // A skip is stamped legacy by the control plane but was never sent: no steps, no delivery line.
+    // A skip is recorded as never sent: no steps, no delivery line.
     const skipped = await openRunDetails(page, "axe_skipped");
     await expect(skipped.locator(".automation-run-steps-section")).toHaveCount(0);
     await expect(skipped).not.toContainText("Sent once");

@@ -54,10 +54,25 @@ function expiryMinutes(policy: AutomationSpec["runnerPolicy"] | undefined): numb
   return policy?.kind === "alternate" ? policy.expireAfterMinutes : undefined;
 }
 
+const CONCURRENCY_SKIP = "Skipped because the last run was still going.";
+const MISFIRE_SKIP = "Skipped because its scheduled time was missed.";
+
+/** A skip's sentence from its recorded reason (#3595). A control plane or row that predates the reason
+ * has only an internal message naming the run still going, so its cause is read from that. A reason
+ * this dashboard doesn't know says no more than that the run was skipped. */
+function skipSentence(execution: AutomationExecution): string {
+  if (execution.skipReason !== undefined) {
+    if (execution.skipReason === "concurrency") return CONCURRENCY_SKIP;
+    return execution.skipReason === "misfire" ? MISFIRE_SKIP : "Skipped.";
+  }
+  const error = execution.error ?? "";
+  if (/is still active/.test(error)) return CONCURRENCY_SKIP;
+  return /misfire policy/.test(error) ? MISFIRE_SKIP : "Skipped.";
+}
+
 /**
- * Why a skipped or expired run did not run, in one sentence; null for any other result. The control
- * plane records a skip as an internal message naming the run still going, so only its cause is
- * read from it. An expired run's limit comes from the spec it was claimed with, else the current one.
+ * Why a skipped or expired run did not run, in one sentence; null for any other result. An expired
+ * run's limit comes from the spec it was claimed with, else the current one.
  */
 export function runReason(execution: AutomationExecution, currentPolicy?: AutomationSpec["runnerPolicy"]): string | null {
   if (execution.status === "ceiling_paused") {
@@ -67,12 +82,7 @@ export function runReason(execution: AutomationExecution, currentPolicy?: Automa
       ? `Paused at the $${trip.threshold.toFixed(2)} cost ceiling.`
       : `Paused at the ${trip.threshold} tool-call ceiling.`;
   }
-  if (execution.status === "skipped") {
-    const error = execution.error ?? "";
-    if (/is still active/.test(error)) return "Skipped because the last run was still going.";
-    if (/misfire policy/.test(error)) return "Skipped because its scheduled time was missed.";
-    return "Skipped.";
-  }
+  if (execution.status === "skipped") return skipSentence(execution);
   if (execution.status !== "expired") return null;
   const limit = expiryMinutes(execution.specSnapshot?.runnerPolicy ?? currentPolicy);
   const subject = execution.error === AUTOMATION_TARGET_INSTALLATION_UNAVAILABLE
@@ -105,10 +115,9 @@ export function deliveredLabel(delivery: AutomationTriggerDeliveryMetadata): str
 }
 
 /**
- * Whether a legacy run was sent once without delivery receipts. The control plane stamps every run
- * it claims without a delivery mode as legacy, including skips and expiries it never sent (#2970,
- * CR-1.1), so only a run with evidence of delivery (it started, or has a session)
- * counts.
+ * Whether a legacy run was sent once without delivery receipts. A control plane before `never_sent`
+ * (#3595) stamped skips and expiries it never sent as legacy too, and those rows keep that value
+ * (#2970, CR-1.1), so only a run with evidence of delivery (it started, or has a session) counts.
  */
 export function sentWithoutReceipts(execution: AutomationExecution): boolean {
   if (execution.deliveryMode !== "legacy_at_most_once" || execution.commands?.length) return false;

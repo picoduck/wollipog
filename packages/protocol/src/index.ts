@@ -9832,6 +9832,10 @@ export interface AutomationCommandView {
   completedAt?: number;
 }
 
+/** Why an occurrence was skipped: `concurrency` when an earlier run was still active, `misfire` when
+ * its scheduled time had passed. Later control planes may add reasons; readers must tolerate one. */
+export type AutomationSkipReason = "concurrency" | "misfire";
+
 export interface AutomationExecution {
   /** Live campaign projection for scheduled Orchestrators; root idleness is not completion. */
   campaignStatus?: OrchestratorCampaignProjection["status"];
@@ -9849,8 +9853,12 @@ export interface AutomationExecution {
   status: AutomationExecutionStatus;
   governancePause?: AutomationGovernancePause;
   /** Legacy rows retain the original at-most-once boundary; v53 rows use the durable command
-   * outbox and runner receipt journal. */
-  deliveryMode?: "legacy_at_most_once" | "receipted_v53";
+   * outbox and runner receipt journal. `never_sent` rows were skipped or expired when they were
+   * claimed, so nothing was ever prepared for a runner (#3595). Skipped and expired rows stored
+   * before that value existed keep `legacy_at_most_once` or `receipted_v53`: read their status. */
+  deliveryMode?: "legacy_at_most_once" | "receipted_v53" | "never_sent";
+  /** Present only on a skipped run, and absent from control planes and rows that predate it. */
+  skipReason?: AutomationSkipReason;
   actor: GovernanceActor;
   runnerId?: string;
   sessionId?: string;
