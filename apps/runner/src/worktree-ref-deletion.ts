@@ -569,6 +569,12 @@ export class RefDeletionLockJournal {
       }
       waitSignal?.removeEventListener("abort", cancelWait);
       keeper.assertActive();
+      if (checkoutKey) {
+        // Once admitted, the command owns only Git's ordinary locks. Preserve its previous
+        // shutdown behavior: drain tracks queued checkouts and journaled deletions, not this Git.
+        this.active.delete(operationId);
+        finish();
+      }
       return await operation(keeper);
     } finally {
       waitSignal?.removeEventListener("abort", cancelWait);

@@ -9689,7 +9689,7 @@ test("an idempotent retry applies the default branch the remote just advertised"
   }
 });
 
-for (const mode of ["pooled", "cold", "shutdown", "failed-step", "parallel"] as const) {
+for (const mode of ["pooled", "cold", "shutdown", "failed-step", "parallel", "shutdown-started"] as const) {
   test(`checkout preparation shares reclamation's repository lane (${mode})`, { skip: !haveGit() }, async () => {
     const root = mkdtempSync(join(tmpdir(), "wollipog-checkout-reclaim-"));
     const dataDir = join(root, "data");
@@ -9720,7 +9720,7 @@ for (const mode of ["pooled", "cold", "shutdown", "failed-step", "parallel"] as 
         reclaimRetainedWorktreeRefFn: typeof reclaimRetainedWorktreeRef;
       };
       const locks = internal.refDeletionLocks;
-      if (mode === "parallel") {
+      if (mode === "parallel" || mode === "shutdown-started") {
         const other = await createRequestedWorktree(repo, "s_other", { baseRef: "HEAD", branch: "fix/other" }, { dataDir });
         const controller = new AbortController();
         let started = 0;
@@ -9734,6 +9734,14 @@ for (const mode of ["pooled", "cold", "shutdown", "failed-step", "parallel"] as 
         void requesting.catch(() => {});
         await waitForCondition(() => started === 2, "independent checkouts were serialized for their full duration");
         controller.abort();
+        if (mode === "shutdown-started") {
+          manager.shutdownAll();
+          assert.equal(await manager.drainWorktreeRefDeletions(100), true,
+            "already-admitted checkout commands hold no deletion locks and must not delay the deletion drain");
+          release();
+          await requesting;
+          return;
+        }
         await manager.discardWorktree("s_coordinate", finished.worktree.path);
         await waitForCondition(() => new WorktreeCleanupJournal(dataDir).listRetainedRefs()
           .some((row) => row.branch === finished.worktree.branch && row.pendingReason === "git_unavailable"),
