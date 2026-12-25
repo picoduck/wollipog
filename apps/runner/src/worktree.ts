@@ -1,7 +1,7 @@
 /** Context-native, externally stored per-session git worktrees. */
 
 import { spawn } from "node:child_process";
-import { readWorktreeList } from "./worktree-list.js";
+import { readWorktreeList, WORKTREE_LIST_ENV } from "./worktree-list.js";
 import { createHash, randomUUID } from "node:crypto";
 import { worktreeDirtyPaths } from "@wollipog/protocol";
 import { homedir } from "node:os";
@@ -785,9 +785,11 @@ function repoKey(repoPath: string): string {
 }
 
 async function command(context: AgentContext, cwd: string, args: string[], timeoutMs = 30_000): Promise<string> {
-  const run = async () => (await runContextCommand(context, "git", args, { cwd, timeoutMs })).stdout;
-  return context.kind === "native" && args[0] === "worktree" && args[1] === "list"
-    ? readWorktreeList(cwd, run) : run();
+  const listing = context.kind === "native" && args[0] === "worktree" && args[1] === "list";
+  const run = async () => (await runContextCommand(context, "git", args, {
+    cwd, timeoutMs, ...(listing ? { env: WORKTREE_LIST_ENV } : {}),
+  })).stdout;
+  return listing ? readWorktreeList(cwd, run) : run();
 }
 
 /** Coordinate only the local command that mutates a checkout. In particular, fetching and

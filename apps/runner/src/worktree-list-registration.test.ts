@@ -21,7 +21,7 @@ async function init(root: string): Promise<string> {
 }
 
 test("createWorktree survives an actual pool registration held with empty commondir", { skip: process.platform !== "linux", timeout: 30_000 }, async () => {
-  const root = mkdtempSync(join(tmpdir(), "wollipog-registration-"));
+  const root = mkdtempSync(join(tmpdir(), "wollipog-régistration-"));
   const pool = new WorktreePool({ dataDir: join(root, "data"), warmDebounceMs: 0, minFreeBytes: 0 });
   const previousPath = process.env.PATH;
   let warming: Promise<void> | undefined;
@@ -43,6 +43,7 @@ const {spawnSync} = require('node:child_process');
 const {writeFileSync, readFileSync, existsSync} = require('node:fs');
 const args = process.argv.slice(2);
 if (args.includes('list')) {
+  writeFileSync(${JSON.stringify(join(root, "list-env"))}, JSON.stringify({LC_ALL:process.env.LC_ALL, LANGUAGE:process.env.LANGUAGE}));
   const counter = ${JSON.stringify(join(root, "attempts"))};
   const count = existsSync(counter) ? Number(readFileSync(counter, 'utf8')) + 1 : 1;
   writeFileSync(counter, String(count));
@@ -51,6 +52,9 @@ if (args.includes('list')) {
 const poolAdd = args.includes('add') && args.includes('--detach');
 const result = spawnSync(${JSON.stringify(realGit)}, args, {encoding:'utf8', env: {...process.env,
   ...(poolAdd ? {LD_PRELOAD:${JSON.stringify(library)}, WOLLIPOG_TEST_COMMONDIR_GATE:${JSON.stringify(root)}} : {})}});
+if (args.includes('list') && result.status !== 0 && (process.env.LC_ALL !== 'C' || process.env.LANGUAGE !== 'C')) {
+  result.stderr = 'fatal: Lesen von commondir fehlgeschlagen: Erfolg\\n';
+}
 process.stdout.write(result.stdout || ''); process.stderr.write(result.stderr || ''); process.exit(result.status ?? 1);
 `);
     chmodSync(wrapper, 0o755);
@@ -64,6 +68,8 @@ process.stdout.write(result.stdout || ''); process.stderr.write(result.stderr ||
     held = true;
     const slot = readdirSync(join(repo, ".git", "worktrees"))[0]!;
     assert.equal(readFileSync(join(repo, ".git", "worktrees", slot, "commondir"), "utf8"), "");
+    // Simulate a registering process in another locale without installing that locale.
+    writeFileSync(join(repo, ".git", "worktrees", slot, "locked"), "wird initialisiert\n");
     const retry = execFile("cat", [join(root, "retry")], { signal: reads.signal, timeout: 5_000 });
     // If production fails rather than retries (the pre-fix behavior), cleanup still reaps cat.
     void retry.catch(() => {});
@@ -82,6 +88,7 @@ process.stdout.write(result.stdout || ''); process.stderr.write(result.stderr ||
     checkoutHeld = false;
     await warming;
     assert.equal(pool.readyCount(repo), 1);
+    assert.deepEqual(JSON.parse(readFileSync(join(root, "list-env"), "utf8")), { LC_ALL: "C", LANGUAGE: "C" });
   } finally {
     if (held) writeFileSync(join(root, "release"), "1");
     if (checkoutHeld) writeFileSync(join(root, "checkout-release"), "1");
@@ -100,6 +107,12 @@ test("createWorktree reports Git's original corrupt commondir error", async () =
     const tree = join(root, "linked");
     await git(repo, "worktree", "add", "--detach", tree);
     writeFileSync(join(repo, ".git", "worktrees", "linked", "commondir"), "");
-    await assert.rejects(createWorktree(repo, "s_corrupt", { dataDir: join(root, "data") }), /failed to read .*commondir: Success/);
+    const error = await execFile("git", ["-C", repo, "worktree", "list", "--porcelain"], {
+      env: { ...process.env, LC_ALL: "C", LANGUAGE: "C" },
+    }).then(
+      () => { throw new Error("expected corrupt listing to fail"); }, error => error as { stderr: string },
+    );
+    await assert.rejects(createWorktree(repo, "s_corrupt", { dataDir: join(root, "data") }),
+      (failure: unknown) => (failure as { stderr?: string }).stderr === error.stderr);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
