@@ -241,6 +241,7 @@ for (const theme of ["dark", "light"] as const) {
         : [name === "recovery" ? "var(--blue)" : "var(--accent)", "var(--border-strong)"];
       expect(arc, `${name}: arc`).toBe(await themed(spinner, arcValue));
       expect(new Set(track), `${name}: track`).toEqual(new Set([await themed(spinner, trackValue)]));
+      await expect(spinner, `${name}: no disc`).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
     }
   });
 }
