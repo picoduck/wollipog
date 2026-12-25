@@ -793,9 +793,9 @@ test("a whole ID the client does not hold is looked up once, offered as Open Ses
   await ui.key(ui.input(), "Enter");
   assertNoDomNode(ui.palette());
   assert.deepEqual(ui.view(), { name: "session", id: SESSION_IDS.archived });
-  const handed = takePrimedSessionDetail(ui.client, SESSION_IDS.archived);
-  assert.equal((await handed!.request).session.id, SESSION_IDS.archived, "the page it opens adopts the answer instead of asking again");
-  assert.equal(handed!.load.isCurrent(), true);
+  // It may have been deleted since, without word to this client, so its page asks for itself.
+  assert.equal(ui.stored(SESSION_IDS.archived), undefined);
+  assert.equal(takePrimedSessionDetail(ui.client, SESSION_IDS.archived), undefined);
 });
 
 test("a palette that opens with a whole ID asks for it once, also when Strict Mode replays its effects (#4240)", async () => {
