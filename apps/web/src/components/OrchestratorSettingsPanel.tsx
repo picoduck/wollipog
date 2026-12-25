@@ -9,7 +9,7 @@ import {
   type OrchestratorSettingsView,
   type DelegatableWorkflowDecisionCategory,
 } from "@wollipog/protocol";
-import { agentHarnessMachinesDescription, agentHarnessOptionLabel, modelDriftText, modelOptionLabel, pinnedModelChoices } from "../agent-presentation.js";
+import { agentHarnessMachinesDescription, agentHarnessOptionLabel, modelDriftText, modelOptionLabel, pinnedModelChoices, UNAVAILABLE_CHILD_HARNESS } from "../agent-presentation.js";
 import { ApiError } from "../api.js";
 import { useApi } from "../api-context.js";
 import {
@@ -281,7 +281,7 @@ export function OrchestratorSettingsPanel({ discoveryRevision }: { discoveryRevi
         swatch: <AgentIcon driver={harness.driver} agentName={harness.name} size={14} />,
         description: harness.installations > 0
           ? agentHarnessMachinesDescription(harness)
-          : "No current installation advertises this saved Agent Harness. Connect it or choose Automatic.",
+          : UNAVAILABLE_CHILD_HARNESS,
       });
     }
     return options;
@@ -329,8 +329,8 @@ export function OrchestratorSettingsPanel({ discoveryRevision }: { discoveryRevi
         description: advertised && !selectedHarness
           ? "This legacy fixed model retains automatic harness resolution. Choose a fixed Child Harness before selecting a different model."
           : selectedHarness
-            ? "No current installation advertises this saved model through the selected Child Harness."
-            : "No current installation advertises this saved model. Choose a Child Harness or return Child Model to Automatic.",
+            ? "No connected machine offers this saved model through the selected Child Harness."
+            : "No connected machine offers this saved model. Choose a Child Harness or return Child Model to Automatic.",
       });
     }
     return options;
@@ -358,7 +358,7 @@ export function OrchestratorSettingsPanel({ discoveryRevision }: { discoveryRevi
           : `${effortLabel(selected)} (Unavailable)`,
         description: advertised && !selectedHarness
           ? "This legacy fixed effort retains automatic harness resolution. Choose a fixed Child Harness before selecting a different effort."
-          : "No current installation advertises this saved effort for the selected combination.",
+          : "No connected machine offers this saved effort for the selected combination.",
       });
     }
     return options;

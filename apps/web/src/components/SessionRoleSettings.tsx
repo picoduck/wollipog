@@ -23,7 +23,7 @@ export function roleSettingsError(draft: OrchestratorDefaults, capabilities?: Or
     (childModel ? harness.supportedPairs.some((pair) => pair.modelId === childModel &&
       (!childEffort || pair.effortLevels.includes(childEffort)))
       : !childEffort || harness.effortLevels.includes(childEffort)));
-  return compatible ? null : "Choose Automatic or a Child Harness, Child Model, and Child Effort supported together by a current installation.";
+  return compatible ? null : "No connected machine supports this Child Harness, Child Model and Child Effort together. Choose Automatic or another combination.";
 }
 
 function RoleSelect<T extends string>({ label, ...props }: {
@@ -51,7 +51,7 @@ export function SessionRoleSettings({ value, capabilities, disabled, onChange }:
     <RoleSelect label="Child Harness" disabled={disabled} value={selected ? agentHarnessIdentityKey(selected) : ""}
       options={[{ value: "", label: "Automatic" }, ...harnesses.map((harness) => ({
         value: agentHarnessIdentityKey(harness), label: agentHarnessOptionLabel(harness),
-        disabled: harness.installations === 0, disabledReason: harness.installations === 0 ? "No current installation supports this harness." : undefined,
+        disabled: harness.installations === 0, disabledReason: harness.installations === 0 ? "No connected machine offers this Child Harness." : undefined,
       })), ...(selected && !harnesses.some((harness) => agentHarnessIdentityKey(harness) === agentHarnessIdentityKey(selected))
         ? [{ value: agentHarnessIdentityKey(selected), label: "Saved Harness", disabled: true, disabledReason: "This saved harness is unavailable." }] : [])]}
       onChange={(key) => {

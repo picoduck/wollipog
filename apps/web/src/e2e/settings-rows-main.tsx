@@ -56,6 +56,7 @@ import { browserInstanceManager, InstancesContextProvider, type InstanceManager 
 import type { TailnetAccessSetting } from "../tailnet-access.js";
 import { DecisionModelPanel } from "../components/DecisionModelPanel.js";
 import { DECIDED } from "./decision-model-fixtures.js";
+import { UNAVAILABLE_CHILD_BEHAVIOR, UNAVAILABLE_CHILD_CAPABILITIES } from "./unavailable-child-choices.js";
 import "../styles.css";
 
 /**
@@ -502,6 +503,7 @@ const harnessDefaultsTransport: ApiTransport = {
       // `orchestrator=save-fails`: every save is refused, for the save bar's error state.
       // `orchestrator=machines`: two connected machines; the saved Claude Code combination runs on
       // only one, and its `opus` alias is a different model on each (#3248).
+      // `orchestrator=saved-unavailable`: the saved child choices are ones no connected machine offers.
       const mode = params.get("orchestrator");
       if (init?.method === "PUT") {
         if (mode === "save-fails") {
@@ -521,6 +523,10 @@ const harnessDefaultsTransport: ApiTransport = {
         defaults.behavior.childHarness = { agentId: "claude-code", driver: "claude-code", context: { kind: "native" } };
         defaults.behavior.childModel = "opus";
         defaults.behavior.childEffort = "max";
+      }
+      if (mode === "saved-unavailable") {
+        if (!orchestratorSaved) defaults.behavior = structuredClone(UNAVAILABLE_CHILD_BEHAVIOR);
+        return Response.json({ defaults, source: "user_default", capabilities: UNAVAILABLE_CHILD_CAPABILITIES });
       }
       if (mode === "machines") {
         const models = [
@@ -586,7 +592,7 @@ const harnessDefaultsTransport: ApiTransport = {
           installations: 1,
           compatibleInstallations: drifted ? 0 : 1,
           status: drifted ? "unavailable" : "available",
-          ...(drifted ? { reason: "The saved fixed Child Model is unavailable. Choose Automatic or update a runner." } : {}),
+          ...(drifted ? { reason: "No connected machine supports this Child Harness, Child Model and Child Effort together. Choose Automatic or another combination." } : {}),
         },
       }), { status: 200, headers: { "content-type": "application/json" } });
     }
