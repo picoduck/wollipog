@@ -138,6 +138,30 @@ test.describe("at 1440×900 with a mouse", () => {
     await expect(page.locator("#page-title")).toHaveText(ATTENTION_TITLES.west);
   });
 
+  test("a removed session's row takes the unavailable ink in forced colors too", async ({ page }) => {
+    await open(page);
+    await openPalette(page);
+    await page.evaluate((id) => window.__removeSession(id), ATTENTION_IDS.west);
+    const row = group(page, "Needs Your Input").getByRole("option", { name: /Session Unavailable/ });
+    await expect(row).toHaveCSS("cursor", "not-allowed");
+    // The row's ink is its reason's, --text-dim, which expectTextContrast measures on the other rows.
+    const reason = await row.locator(".palette-detail").evaluate((element) => getComputedStyle(element).color);
+    await expect(row.locator(".palette-label")).toHaveCSS("color", reason);
+    await page.emulateMedia({ forcedColors: "active" });
+    const grayText = await page.evaluate(() => {
+      const probe = document.createElement("span");
+      probe.style.color = "GrayText";
+      document.body.append(probe);
+      const color = getComputedStyle(probe).color;
+      probe.remove();
+      return color;
+    });
+    // Retried: a colour still in transition reads as ButtonText in Chromium (button-forced-colors.spec.ts).
+    await expect(row.locator(".palette-label")).toHaveCSS("color", grayText);
+    await expect(row.locator(".palette-detail")).toHaveCSS("color", grayText);
+    await expect(group(page, "Needs Your Input").getByRole("option").first().locator(".palette-label")).not.toHaveCSS("color", grayText);
+  });
+
   test("the rest of a group is in Sessions, and Escape returns focus", async ({ page }) => {
     await open(page);
     const field = page.getByRole("textbox", { name: "Search Sessions" });

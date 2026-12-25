@@ -771,7 +771,7 @@ Rules
     inventory, and stand until the palette closes, also after a query is typed and cleared. Updates
     change only what a row says about its own session. A session answered meanwhile keeps its row,
     which reads "Running"; an archived one reads "Archived" and still opens; one that is gone leaves
-    "Session Unavailable" in its place, disabled, in `--text-dim`, and its Enter, click and number do
+    "Session Unavailable" in its place, disabled, in `--text-dim` because its words are the message (`GrayText` in forced colors), and its Enter, click and number do
     nothing. Line 2 says it may have been deleted, or "Its details aren't loaded right now." while
     the list of archived sessions is being read again, after which the row returns. A session that starts waiting is listed the next time the palette opens.
   - *Late rows.* On a cold start, session groups that arrive after Go To was shown follow Actions,

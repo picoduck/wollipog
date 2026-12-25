@@ -16440,7 +16440,12 @@ button.review-finding-location {
 /* A session that went away while its row was listed (#5362): the row stays, and does nothing. */
 .palette-item[aria-disabled="true"] {
   color: var(--text-dim);
-  cursor: default;
+  cursor: not-allowed;
+}
+/* Its reason has its own colour, which forced colors would not let inherit (see `.menu-item`). */
+@media (forced-colors: active) {
+  .palette-item[aria-disabled="true"],
+  .palette-item[aria-disabled="true"] .palette-detail { color: GrayText; }
 }
 /* The 16px icon slot, centred on the first line. */
 .palette-icon {
@@ -16498,7 +16503,7 @@ button.review-finding-location {
    taller than that line and must not grow the row. */
 .palette-line > kbd {
   align-self: center;
-  margin-block: -1px;
+  margin: -1px 0;
 }
 /* What picking the row does (a whole session ID's Open Session), trailing line 2 so the title keeps
    the row's width. */
