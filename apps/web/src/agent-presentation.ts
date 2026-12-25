@@ -177,6 +177,11 @@ export type AgentStatus =
 /** Diagnoses of the check rather than the installation: checking again fixes them, not an update. */
 const CHECK_FAILURES: ReadonlySet<string> = new Set(["probe_timeout", "probe_failed"]);
 
+/** Codex answered with a version Wollipog can't read, so nothing shows that it is too old. */
+export function codexVersionUnknown(agent: AgentDefinition): boolean {
+  return agent.codexAppServer?.failure?.code === "version_unverified" && !agent.codexAppServer.installedVersion;
+}
+
 function checkFailed(failure: { code: string; retryable?: boolean } | undefined): boolean {
   return failure?.retryable === true || CHECK_FAILURES.has(failure?.code ?? "");
 }
@@ -184,7 +189,7 @@ function checkFailed(failure: { code: string; retryable?: boolean } | undefined)
 /** The installed CLI is too old, or too new to verify, for the integration Wollipog drives it by. */
 function agentNeedsUpdate(agent: AgentDefinition): boolean {
   const codex = agent.codexAppServer;
-  if (codex?.status === "unsupported" && !checkFailed(codex.failure)) return true;
+  if (codex?.status === "unsupported" && !checkFailed(codex.failure) && !codexVersionUnknown(agent)) return true;
   const claude = agent.claudeCode;
   // Claude Code without Git for Windows Bash is unsupported too, but no update fixes that.
   if (claude?.status === "unsupported" && !checkFailed(claude.failure) &&
@@ -214,6 +219,14 @@ function reportedAgentStatus(agent: AgentDefinition): Exclude<AgentStatus, "read
       (agent.claudeCode && agent.claudeCode.status !== "ready") ||
       (agent.codexAppServer && agent.codexAppServer.status !== "supported")) return "unavailable";
   return "ready";
+}
+
+/** The agent is ready by its last completed check, because the latest one got no answer (#5369).
+ * Only a current report says so: a machine that is not online checks nothing. */
+export function agentRevalidation(
+  agent: AgentDefinition, online = true,
+): NonNullable<AgentDefinition["codexAppServer"]>["revalidation"] {
+  return agentStatus(agent, online) === "ready" ? agent.codexAppServer?.revalidation : undefined;
 }
 
 /**

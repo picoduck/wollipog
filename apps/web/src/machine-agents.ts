@@ -4,8 +4,8 @@
  */
 
 import { CODEX_EXEC_RETIRED_CONFIG_REASON, isRetiredCodexExec, type AgentDefinition, type OS } from "@wollipog/protocol";
-import { agentStatus, type AgentStatus } from "./agent-presentation.js";
-import { titleCaseLabel } from "./format.js";
+import { agentRevalidation, agentStatus, codexVersionUnknown, type AgentStatus } from "./agent-presentation.js";
+import { relativeTime, titleCaseLabel } from "./format.js";
 import { agentInstallHints, codexUpgradeGuidance } from "./runners.js";
 import { statusMeta, type StatusTone } from "./status-meta.js";
 
@@ -74,14 +74,20 @@ export interface AgentNotice {
 }
 
 /**
- * The notice Agent Details leads with, or null for a Ready agent. `verified` is whether the runner
- * checks its agents before listing them; one that does not cannot say why an agent is unavailable.
+ * The notice Agent Details leads with, or null for a Ready agent that is not being checked again.
+ * `verified` is whether the runner checks its agents before listing them; one that does not cannot
+ * say why an agent is unavailable.
  */
 export function agentNotice(
   agent: AgentDefinition,
   { os, online, name, verified }: { os: OS; online: boolean; name: string; verified: boolean },
 ): AgentNotice | null {
   const status = agentStatus(agent, online);
+  const revalidation = agentRevalidation(agent, online);
+  if (revalidation) {
+    return { status, tone: "neutral", title: statusMeta("agent", "checking_again").label,
+      text: `${name} didn't answer the latest check, so Wollipog is checking it again. It was last verified ${relativeTime(revalidation.verifiedAt)}, and you can keep using it.` };
+  }
   if (status === "ready") return null;
   const meta = statusMeta("agent", status);
   const notice = (text: string, extra: Pick<AgentNotice, "command" | "action"> = {}): AgentNotice => ({
@@ -145,7 +151,8 @@ export function agentNotice(
         return notice("Its launch is approved, but the package runner it needs isn't available. Install it, then rediscover.",
           { command: agent.registry.installPreview });
       }
-      if (failure && checkFailure(agent)) return notice(`${failure} Rediscover to check it again.`, choose);
+      if (failure && codexVersionUnknown(agent)) return notice(`${failure} ${codexUpgradeGuidance(agent, os)}`, choose);
+      if (failure && checkFailure(agent) && !/rediscover/i.test(failure)) return notice(`${failure} Rediscover to check it again.`, choose);
       return notice(failure ?? `${name} couldn't start on this machine. Check its launch command in the runner configuration.`, choose);
     }
   }

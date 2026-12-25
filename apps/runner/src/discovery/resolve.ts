@@ -47,6 +47,8 @@ export interface ResolvedBinary {
   launch: ResolvedLaunch;
   /** Canonical effective launch, computed in the execution context when host realpath cannot. */
   identity?: string;
+  /** File metadata of a WSL launch, whose identity holds only paths. Absent when it could not be read. */
+  fingerprint?: string;
 }
 
 /** Run a command without ever rejecting — resolves with code/stdout/stderr.
@@ -86,7 +88,30 @@ export async function run(
   }
 }
 
-export const lookupLost = (result: ExecResult): boolean => result.probe?.outcome === "worker_failed";
+/** The command gave no answer, so this says nothing about it. One that a signal ended gave none
+ * either. A nonzero exit is an answer. */
+export function unanswered(result: Pick<ExecResult, "probe" | "timedOut" | "errorCode">): boolean {
+  return result.probe ? result.probe.outcome !== "completed" || result.probe.exitCode === null
+    : result.timedOut === true || result.errorCode !== undefined;
+}
+
+/** A lookup got no answer. A host without the lookup's own command (no WSL, no shell) did answer. */
+export const lookupLost = (result: ExecResult): boolean => unanswered(result) && result.errorCode !== "ENOENT";
+
+const lastAnswers = new Map<string, ExecResult>();
+
+/** A lost lookup says nothing, so what the same lookup answered last still counts: discovery inspects
+ * and probes every path and distribution it names again. Exported for tests. */
+export function answerOf(lookup: string, result: ExecResult, onLost?: () => void): ExecResult {
+  if (!lookupLost(result)) { lastAnswers.set(lookup, result); return result; }
+  onLost?.();
+  return lastAnswers.get(lookup) ?? result;
+}
+
+async function runLookup(file: string, args: string[], opts: { timeoutMs: number; encoding?: BufferEncoding },
+  onLost?: () => void): Promise<ExecResult> {
+  return answerOf(JSON.stringify([file, args]), await run(file, args, { ...opts, isolated: true }), onLost);
+}
 
 /** First non-empty line of text (trimmed), or "". */
 function firstLine(s: string): string {
@@ -283,7 +308,7 @@ export function isProjectLocalExecutable(path: string, realPath: string, cwd: st
 
 /** Enumerate every plausible native installation, including user-local copies hidden by an SSH
  * runner's non-login PATH. No project-local PATH entry is executed during discovery. `onLost` is called
- * when a lookup got no answer because its worker failed: finding nothing then says nothing. */
+ * when a lookup got no answer: finding nothing then says nothing. */
 export async function resolveNativeCandidates(name: string, onlyDirectory?: string, onLost?: () => void): Promise<ResolvedBinary[]> {
   if (!/^[a-z][a-z0-9-]*$/i.test(name)) return [];
   const hits: ResolvedBinary[] = [];
@@ -326,8 +351,7 @@ export async function resolveNativeCandidates(name: string, onlyDirectory?: stri
 
   // Windows can resolve executables through its own search rules beyond the literal PATH scan.
   if (isWindows) {
-    const r = await run("where.exe", [name], { timeoutMs: 4000, isolated: true });
-    if (lookupLost(r)) onLost?.();
+    const r = await runLookup("where.exe", [name], { timeoutMs: 4000 }, onLost);
     if (r.code === 0) for (const path of r.stdout.split(/\r?\n/)) {
       if (/\.(?:exe|cmd|bat)$/i.test(path.trim())) add(path.trim(), "path");
     }
@@ -341,8 +365,7 @@ export async function resolveNativeCandidates(name: string, onlyDirectory?: stri
 
   // A login shell may reveal a custom install directory absent from the runner's PATH.
   if (!isWindows) {
-    const r = await run("/bin/sh", ["-lc", `command -v ${name}`], { timeoutMs: 6000, isolated: true });
-    if (lookupLost(r)) onLost?.();
+    const r = await runLookup("/bin/sh", ["-lc", `command -v ${name}`], { timeoutMs: 6000 }, onLost);
     const hit = firstLine(r.stdout);
     if (r.code === 0) add(hit, "login-shell");
   }
@@ -406,27 +429,21 @@ export async function resolveNative(name: string): Promise<ResolvedBinary | null
   return (await resolveNativeCandidates(name))[0] ?? null;
 }
 
-let knownWslDistros: string[] = [];
-
-/** The distros a lookup found. One that was lost says nothing, so those that were found last still
- * count: each is probed anyway. Exported for tests. */
+/** The distros a lookup found. Exported for tests. */
 export function wslDistrosFrom(r: ExecResult): string[] {
-  if (lookupLost(r)) return knownWslDistros;
-  const distros = r.code !== 0 ? [] : r.stdout
+  return r.code !== 0 ? [] : r.stdout
     .replace(/^\uFEFF/, "")
     .split(/\r?\n/)
     .map((l) => l.trim()) // trim only — do NOT strip internal spaces
     .filter((l) => l.length > 0 && !/docker-desktop/i.test(l));
-  if (r.probe?.outcome === "completed") knownWslDistros = distros;
-  return distros;
 }
 
 /** Enumerate installed WSL distros (Windows only). Empty on other OSes / if WSL absent. */
-export async function listWslDistros(): Promise<string[]> {
+export async function listWslDistros(onLost?: () => void): Promise<string[]> {
   if (!isWindows) return [];
   // `wsl.exe --list --quiet` emits one distro name per line as UTF-16LE (with a BOM).
   // Decode losslessly — names can be non-ASCII or contain spaces.
-  return wslDistrosFrom(await run("wsl.exe", ["--list", "--quiet"], { timeoutMs: 6000, encoding: "utf16le", isolated: true }));
+  return wslDistrosFrom(await runLookup("wsl.exe", ["--list", "--quiet"], { timeoutMs: 6000, encoding: "utf16le" }, onLost));
 }
 
 /** True when a resolved path lives under a node version manager's install tree — a hit there
@@ -436,10 +453,19 @@ function isVersionManagerPath(p: string): boolean {
 }
 
 /** wsl.exe argv for inspecting one specific path (positional $1 — never interpolated): prints
- * its realpath, then the target's first line (for node-shebang detection). Exported for tests. */
+ * its realpath, then the target's first line (for node-shebang detection), then the sibling node and
+ * the file metadata of both and, last, the user: ID, and a digest of HOME, CODEX_HOME and whether that is set
+ * (`STAT:`, only if HOME is absolute and all of it could be read). Exported for tests. */
 export function wslInspectArgs(distro: string, path: string): string[] {
-  const script = 'rp=$(readlink -f "$1") || exit 3; printf "%s\\n" "$rp"; head -c 128 "$rp" 2>/dev/null | tr -d "\\0" | head -n 1; printf "\\n"; np=$(readlink -f "$(dirname "$1")/node" 2>/dev/null) || np=; [ -n "$np" ] && printf "NODE:%s\\n" "$np"; true';
+  const script = 'rp=$(readlink -f "$1") || exit 3; printf "%s\\n" "$rp"; head -c 128 "$rp" 2>/dev/null | tr -d "\\0" | head -n 1; printf "\\n"; np=$(readlink -f "$(dirname "$1")/node" 2>/dev/null) || np=; [ -n "$np" ] && printf "NODE:%s\\n" "$np"; [ -e "$np" ] || np=; case $HOME in /*) st=$(stat -Lc "STAT:%d:%i:%s:%y:%z:%f" "$rp" ${np:+"$np"} 2>/dev/null) && id=$(id -u) && dg=$(printf "%s\\0" "$HOME" "$CODEX_HOME" "${CODEX_HOME+set}" | sha256sum) && printf "%s\\n" "$st" "STAT:USER=$id:${dg%% *}";; esac; true';
   return ["-d", distro, "--exec", "sh", "-c", script, "sh", path];
+}
+
+/** Which file and which user the inspection saw, or undefined unless its output has exactly the expected
+ * shape. Exported for tests. */
+export function wslFingerprint(stdout: string): string | undefined {
+  const file = String.raw`STAT:\d+:\d+:\d+:(?:\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d+ [+-]\d{4}:){2}[\da-f]+\n`;
+  return new RegExp(String.raw`^/[^\n]*\n(?:(?!STAT:)[^\n]*\n){1,3}((?:${file}){1,2}STAT:USER=\d+:[\da-f]{64}\n)$`, "u").exec(stdout)?.[1];
 }
 
 /** Resolve an agent binary INSIDE a WSL distro: login shell first, then the nvm/fnm dir scan
@@ -472,10 +498,9 @@ export async function resolveInWslCandidates(distro: string, name: string, onLos
   };
   // Preserve the legacy login-shell default. A plain WSL PATH may expose an older /usr/bin
   // executable while the user's profile intentionally selects a newer manager installation.
-  const login = await run("wsl.exe", ["-d", distro, "--exec", "bash", "-lc", `command -v ${name}`], { timeoutMs: 8000, isolated: true });
+  const login = await runLookup("wsl.exe", ["-d", distro, "--exec", "bash", "-lc", `command -v ${name}`], { timeoutMs: 8000 }, onLost);
   if (login.code === 0) add(firstLine(login.stdout), "login-shell");
-  const scan = await run("wsl.exe", wslCandidateScanArgs(distro, name), { timeoutMs: 8000, isolated: true });
-  if (lookupLost(login) || lookupLost(scan)) onLost?.();
+  const scan = await runLookup("wsl.exe", wslCandidateScanArgs(distro, name), { timeoutMs: 8000 }, onLost);
   if (scan.code === 0) {
     for (const line of scan.stdout.split(/\r?\n/)) {
       const tab = line.indexOf("\t");
@@ -496,13 +521,14 @@ export async function resolveInWslCandidates(distro: string, name: string, onLos
     const lines = inspected.stdout.split(/\r?\n/).map((line) => line.trim());
     const [realPath, shebang] = lines;
     const nodePath = lines.find((line) => line.startsWith("NODE:"))?.slice(5);
+    const fingerprint = wslFingerprint(inspected.stdout);
     if (!realPath?.startsWith("/")) continue;
     const planned = isVersionManagerPath(hit.path)
       ? launchForVersionManagerHit(hit.path, realPath, shebang ?? "", nodePath?.startsWith("/") ? nodePath : null)
       : directLaunch(realPath);
     const launch = planned.args.length > 0 ? { command: planned.command, args: [realPath] } : directLaunch(realPath);
     const identity = JSON.stringify([launch.command, ...launch.args]);
-    const binary = { path: hit.path, via: hit.via, launch, identity };
+    const binary = { path: hit.path, via: hit.via, launch, identity, fingerprint };
     const prior = unique.get(identity);
     if (!prior || hit.path.localeCompare(prior.path) < 0) unique.set(identity, binary);
   }

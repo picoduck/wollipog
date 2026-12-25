@@ -20,7 +20,7 @@ import type {
 import { ANTIGRAVITY_FULL_PERMISSIONS_MODE, runnerSupportsProtocol } from "@wollipog/protocol";
 import { ModelPickerList } from "./ModelPicker.js";
 import { isExactModelChoice } from "../model-picker.js";
-import { modelOptionLabel } from "../agent-presentation.js";
+import { agentRevalidation, modelOptionLabel } from "../agent-presentation.js";
 import {
   permissionModeDescription,
   permissionModeEmptyLabel,
@@ -121,6 +121,7 @@ export function ComposerButton({
  * appear only when the agent advertises them; approvals excludes `plan` (that lives in the + menu). */
 function useSessionConfig(session: SessionView) {
   const runner = useStoreSelector((s) => s.runners.get(session.runnerId));
+  const agent = runner?.agents.find((candidate) => candidate.id === session.agentId);
   const caps = resolveCaps(runner, session);
   const effectiveCaps = resolveEffectiveCaps(runner, session);
   const listedModels = (caps?.models ?? []).filter((model) => !model.hidden || model.id === session.model);
@@ -145,6 +146,7 @@ function useSessionConfig(session: SessionView) {
     models,
     contextChoice,
     modelSource: caps?.modelSource,
+    checkingAgain: Boolean(agent && agentRevalidation(agent, runner?.status === "online")),
     permModes,
     modelVal,
     selectedModel,
@@ -575,6 +577,7 @@ export function ModelEffortMenuChoices({
   models,
   modelDriver,
   modelSource,
+  checkingAgain = false,
   modelVal,
   selectedModel,
   contextChoice,
@@ -590,6 +593,8 @@ export function ModelEffortMenuChoices({
   models: MenuModelChoice[];
   modelDriver?: AgentDriverKind;
   modelSource?: string;
+  /** The harness's latest check got no answer, so this shows what it last reported (#5369). */
+  checkingAgain?: boolean;
   modelVal: string;
   selectedModel?: MenuModelChoice;
   /** Present only when the provider lists two windows for the selected model's base. */
@@ -670,9 +675,10 @@ export function ModelEffortMenuChoices({
       description: plainModelDescription(savedChoice), baseModelId: savedChoice.baseModelId });
   }
   const modelOption = modelChoices.find(option => option.value === modelVal) ?? modelChoices[0];
-  const modelGroup = modelChoices.length > 0 && (
-    <SettingsRadioGroup label={modelSource === "cached" ? "Model (Cached)" : "Model"}>
-      {!exactModels.length && <MenuNote>This harness reports model aliases only. Rediscover it in Connections to check for specific models.</MenuNote>}
+  const modelGroup = (modelChoices.length > 0 || checkingAgain) && (
+    <SettingsRadioGroup label={checkingAgain ? "Model (Checking Again)" : modelSource === "cached" ? "Model (Cached)" : "Model"}>
+      {checkingAgain && <MenuNote>This harness didn't answer the latest check, so Wollipog is checking it again. You can keep working.</MenuNote>}
+      {!exactModels.length && !checkingAgain && <MenuNote>This harness reports model aliases only. Rediscover it in Connections to check for specific models.</MenuNote>}
       <ModelPickerList options={modelChoices} value={modelVal} context={{ mode: "exact", driver: modelDriver }}
         renderOption={option => <SettingsRadioOption
           key={option.value}
@@ -758,7 +764,7 @@ function useModelSettings(
         pendingServiceTier?.() ?? session.serviceTier,
       )
     : null;
-  const available = config.models.length > 0 || config.modelEfforts.length > 0 || serviceTierState !== null;
+  const available = config.models.length > 0 || config.modelEfforts.length > 0 || serviceTierState !== null || config.checkingAgain;
   return { ...config, serviceTierState, available };
 }
 
@@ -793,7 +799,7 @@ export function ModelEffortControl(
   },
 ) {
   const {
-    caps, models, contextChoice, modelSource, modelVal, selectedModel, modelEfforts, effortVal, serviceTierState, available,
+    caps, models, contextChoice, modelSource, checkingAgain, modelVal, selectedModel, modelEfforts, effortVal, serviceTierState, available,
   } = useModelSettings(session, pendingModel, pendingServiceTier);
   if (!available) return null;
   const pickerModel = models.find((model) => model.id === modelVal) ?? selectedModel;
@@ -815,7 +821,7 @@ export function ModelEffortControl(
   return (
     <ModelSettingsPopover
       label={label}
-      title={modelSource === "cached" ? `${tooltip} Model metadata is cached; Rediscover to refresh.` : tooltip}
+      title={checkingAgain ? `${tooltip} Wollipog is checking this harness again.` : modelSource === "cached" ? `${tooltip} Model metadata is cached; Rediscover to refresh.` : tooltip}
       ariaLabel={`Model Settings: ${accessibleFacts}`}
       disabledReason={disabledReason}
     >
@@ -823,6 +829,7 @@ export function ModelEffortControl(
         models={models}
         modelDriver={session.driver}
         modelSource={modelSource}
+        checkingAgain={checkingAgain}
         modelVal={modelVal}
         selectedModel={selectedModel}
         contextChoice={contextChoice}

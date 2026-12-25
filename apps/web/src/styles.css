@@ -11527,6 +11527,7 @@ textarea {
    version, 12px apart (§5.2, §11.3). A phone keeps only the integration. */
 .machine-agent-list {
   display: grid;
+  grid-template-columns: minmax(0, 1fr); /* A long name truncates and leaves the badge in view. */
   margin: 0;
   padding: 0;
   list-style: none;

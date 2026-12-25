@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { AgentDefinition } from "@wollipog/protocol";
-import { agentDisplayName, agentStatus } from "./agent-presentation.js";
+import { agentDisplayName, agentRevalidation, agentStatus } from "./agent-presentation.js";
 import { agentNotice, agentSignInFact, machineAgentGroups, notInstalledLabel } from "./machine-agents.js";
 import { statusMeta } from "./status-meta.js";
 
@@ -139,4 +139,32 @@ test("the Sign-In fact says how a signed-in agent bills", () => {
   assert.equal(agentSignInFact(signedOutCodex), "Not Signed In");
   assert.equal(agentSignInFact(agent({ authStatus: "authenticated", codexBillingSource: "api" })), "Signed In (API Billing)");
   assert.equal(agentSignInFact(agent()), "Unknown");
+});
+
+test("a Codex whose latest check got no answer stays Ready and says that it is being checked again (#5369)", () => {
+  const context = { os: "macos" as const, online: true, name: "Codex App Server", verified: true };
+  const failure = { code: "probe_timeout" as const, message: "x", retryable: true };
+  const kept = agent({ driver: "codex-app-server", authStatus: "authenticated", codexAppServer: { status: "supported", appServerAvailable: true,
+    revalidation: { failure, verifiedAt: Date.now() - 5 * 60_000 } } });
+  assert.equal(agentStatus(kept), "ready");
+  const notice = agentNotice(kept, context)!;
+  assert.deepEqual([notice.title, notice.tone], ["Checking Again", "neutral"]);
+  assert.match(notice.text, /last verified 5m ago, and you can keep using it\./u);
+  assert.equal(agentNotice(kept, { ...context, online: false })!.title, "Ready When Last Seen");
+  const signedOut = { ...kept, authStatus: "unauthenticated" as const };
+  assert.equal(agentRevalidation(signedOut), undefined);
+  assert.equal(agentNotice(signedOut, context)!.title, "Sign-In Required");
+});
+
+test("a Codex whose compatibility is unknown is not called outdated, and a fix is named once (#5369)", () => {
+  const context = { os: "macos" as const, online: true, name: "Codex App Server", verified: true };
+  const codex = (failure: NonNullable<NonNullable<AgentDefinition["codexAppServer"]>["failure"]>, installedVersion?: string) =>
+    agent({ driver: "codex-app-server", available: false, codexAppServer: { status: "unsupported", appServerAvailable: true, failure, installedVersion } });
+  const unreadable = codex({ code: "version_unverified", message: "Wollipog couldn't read this Codex version.", retryable: false });
+  assert.equal(agentStatus(unreadable), "unavailable");
+  assert.match(agentNotice(unreadable, context)!.text, /^Wollipog couldn't read this Codex version\. .*Codex/u);
+  assert.equal(agentStatus(codex({ code: "version_unverified", message: "Old.", retryable: false }, "0.100.0")), "update_required");
+  const message = "Wollipog couldn't check this Codex installation in time. It tries again automatically, or you can rediscover now.";
+  assert.equal(agentNotice(codex({ code: "probe_timeout", message, retryable: true }), context)!.text, message);
+  assert.equal(agentNotice(codex({ code: "probe_timeout", message: "Timed out.", retryable: true }), context)!.text, "Timed out. Rediscover to check it again.");
 });

@@ -1984,6 +1984,10 @@ export interface CodexAppServerCapabilities {
     failure?: string;
   };
   failure?: CodexAppServerFailure;
+  /** The latest check got no answer, so this row still shows what the same installation proved at
+   * `verifiedAt`, for the runner's few automatic retries only. Display data that grants nothing.
+   * Additive: an older peer ignores it and sees the supported row that this still is. */
+  revalidation?: { failure: CodexAppServerFailure; verifiedAt: number };
 }
 
 export type ClaudeCodeFailureCode =

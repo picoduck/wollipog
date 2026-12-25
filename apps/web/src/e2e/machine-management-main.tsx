@@ -7,6 +7,7 @@ import {
   type AccessScopeChangePreview,
   type AddBoxRequest,
   type BoxView,
+  type CodexAppServerFailure,
   type ControlPlaneToUi,
   type ProviderHomeLeaseInspection,
   type ResourceOwner,
@@ -298,6 +299,34 @@ if (new URLSearchParams(window.location.search).get("providerSetup") === "instal
     codexAppServer: { status: "supported", appServerAvailable: true },
     providerReadiness: { checkedAt: Date.now(), installation: "compatible", installationAdmission: "permitted",
       authentication: "unauthenticated", reason: "sign_in_required" } });
+}
+// `?codexChecks` (#5369): one Codex installation in each state a discovery pass can leave it in.
+if (new URLSearchParams(window.location.search).has("codexChecks")) {
+  const codex = (id: string, folder: string, codexAppServer: NonNullable<RunnerView["agents"][number]["codexAppServer"]>,
+    installation: "compatible" | "incompatible" | "unknown" | "missing", version?: string): RunnerView["agents"][number] => ({
+    id, name: "Codex", command: `${folder}/codex`, args: [], env: {}, driver: "codex-app-server", context: { kind: "native" },
+    source: "discovered", available: codexAppServer.status === "supported", authStatus: "authenticated", version, codexAppServer,
+    ...(installation === "missing" ? {} : { installation: { id, path: `${folder}/codex`, via: "path" as const } }),
+    providerReadiness: { checkedAt: Date.now() - 20_000, installation, installationAdmission: "permitted", authentication: "authenticated", reason: "ready" } });
+  const failed = (code: CodexAppServerFailure["code"], message: string, retryable = false) =>
+    ({ status: "unsupported" as const, appServerAvailable: true, failure: { code, message, retryable } });
+  const timedOut = failed("probe_timeout",
+    "Wollipog couldn't check this Codex installation in time. It tries again automatically, or you can rediscover now.", true);
+  runner.os = "linux";
+  runner.agents = [
+    { id: "claude", name: "Claude Code", command: "/usr/local/bin/claude", args: [], env: {}, driver: "claude-code", context: { kind: "native" },
+      source: "discovered", available: true, authStatus: "authenticated", version: "2.1.299" },
+    codex("codex-verified", "/usr/local/bin", { status: "supported", appServerAvailable: true }, "compatible", "0.180.0"),
+    codex("codex-kept", "/home/misko/.nvm/versions/node/v24.11.1/bin", { status: "supported", appServerAvailable: true,
+      revalidation: { failure: timedOut.failure, verifiedAt: Date.now() - 5 * 60_000 } }, "compatible", "0.178.0"),
+    codex("codex-unchecked", "/opt/codex/bin", timedOut, "unknown"),
+    codex("codex-unknown", "/home/misko/src/codex/target/release", failed("version_unverified",
+      "Wollipog couldn't read this Codex version. App Server needs Codex 0.147.0 or newer."), "unknown"),
+    codex("codex-old", "/usr/bin", { ...failed("version_unverified",
+      "Codex 0.120.0 is older than the supported version 0.147.0. Update Codex, then rediscover."), installedVersion: "0.120.0" }, "incompatible", "0.120.0"),
+    codex("codex-missing", "/usr/bin", { status: "unavailable", appServerAvailable: false,
+      failure: { code: "codex_unavailable", message: "Codex is not installed in this runner context." } }, "missing"),
+  ];
 }
 // Provider profiles (#3239): one account in each access state, and Codex Solo left a legacy HOME.
 if (new URLSearchParams(window.location.search).has("profiles") && runner.providerAccounts) {

@@ -480,6 +480,22 @@ if (composerFixture) {
   session.serviceTier = serviceTiers ? "fast" : null;
   session.contextWindow = 1_000_000;
 }
+// `?codexCheck` (#5369): the harness's latest check got no answer. `no-models` has none it last listed,
+// and `many-models` lists more than fit, with the session's own model last.
+if (params.has("codexCheck")) {
+  for (const agent of runner.agents) {
+    agent.codexAppServer = { status: "supported", appServerAvailable: true, revalidation: { verifiedAt: Date.now() - 5 * 60_000,
+      failure: { code: "probe_timeout", message: "Wollipog couldn't check this Codex installation in time.", retryable: true } } };
+    if (params.get("codexCheck") === "no-models" && agent.capabilities) Object.assign(agent.capabilities, { models: [], effortLevels: [] });
+    if (params.get("codexCheck") === "many-models") {
+      agent.capabilities?.models.unshift(...Array.from({ length: 13 }, (_, index) => ({
+        id: `fixture-model-${index + 1}`, efforts: ["low", "medium", "high"],
+        displayName: index % 3 ? `Fixture Model ${index + 1}` : `Fixture Model ${index + 1} Extended Context Research Preview for Long Running Tasks`,
+        description: index % 2 ? "For everyday tasks." : "For long tasks that read and change many files across several repositories.",
+      })));
+    }
+  }
+}
 if (params.get("plan") === "1") session.permissionMode = "plan";
 // A model that can't read images: the + menu's Attach Image… row refuses with its reason (#2203).
 if (params.get("images") === "none") {

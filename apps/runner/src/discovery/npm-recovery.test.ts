@@ -138,6 +138,10 @@ test("a second interruption after restoring is idempotent across two prefixes an
   assert.ok(!existsSync(b.receipt));
   (await f.restart().beforeDiscovery(() => true))([{ ...a.agent(), codexAppServer: undefined }]);
   assert.ok(existsSync(a.receipt));
+  // A result kept from an earlier check proves nothing about the restored package.
+  (await f.restart().beforeDiscovery(() => true))([{ ...a.agent(), codexAppServer: { status: "supported", appServerAvailable: true,
+    revalidation: { verifiedAt: 1, failure: { code: "probe_timeout", message: "x" } } } }]);
+  assert.ok(existsSync(a.receipt));
   (await f.restart().beforeDiscovery(() => true))([a.agent()]);
   assert.equal(f.restart().pending, false);
   assert.equal(lstatSync(a.root).ino, restored);
