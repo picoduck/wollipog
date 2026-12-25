@@ -168,7 +168,9 @@ static int same_record(const struct stat *first, const struct stat *now) {
   return same_stamp(&linked, now) && first->st_mode == now->st_mode && first->st_uid == now->st_uid &&
     now->st_nlink >= 1 && now->st_nlink <= 3;
 }
-/* Returns 0, holding nothing, when only the record's links moved and another attempt remains. */
+/* Returns 0, holding nothing, when only the record's links moved and another attempt remains.
+ * The permanent fence keeps publishers out, so a read under it, including every transaction's,
+ * never starts over. */
 static int read_attempt(unsigned dir, const char *name, unsigned attempt, struct stat *first, Entry *result) {
   require(valid_name(name), "invalid lease entry name"); alive();
   int temporary = publication_temporary(dir, name);
@@ -194,7 +196,7 @@ static int read_attempt(unsigned dir, const char *name, unsigned attempt, struct
   unsigned char *raw = calloc((size_t)size + 1, 1); require(raw != NULL, "lease read allocation failed");
   if (immutable) {
     uint32_t offset = 0; while (offset < size) { ssize_t n = read(fd, raw + offset, size - offset); require(n > 0, "lease record changed during read"); offset += (uint32_t)n; }
-    int retry = !temporary && attempt < READ_ATTEMPTS;
+    int retry = guard_fd < 0 && !temporary && attempt < READ_ATTEMPTS;
     unsigned char extra; require(read(fd, &extra, 1) == 0 && fstat(fd, &after) == 0 &&
       (same_stamp(&before, &after) || (retry && same_record(first, &after))), "lease record changed during read");
     require(fstatat(directory(dir), name, &named, AT_SYMLINK_NOFOLLOW) == 0 &&

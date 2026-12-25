@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { existsSync, linkSync, mkdtempSync, readFileSync, readdirSync, rmSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -15,8 +15,9 @@ const nativeSource = readFileSync(new URL("../native/provider-home-lease-io.c", 
 /** A record's bytes have been read; its stamp has not been checked again yet. */
 const stampSeam = "    unsigned char extra; require(read(fd, &extra, 1) == 0 && fstat(fd, &after) == 0";
 
+/** The helper follows no symlink, and a temporary directory can sit below one (macOS /tmp and /var). */
 function snapshotInput(root: string, records = 131_072): Buffer {
-  const path = Buffer.from(root);
+  const path = Buffer.from(realpathSync(root));
   const frame = Buffer.alloc(30 + path.length);
   frame.write("WPLL4");
   frame.writeUInt32LE(process.pid, 6);
@@ -25,6 +26,19 @@ function snapshotInput(root: string, records = 131_072): Buffer {
   frame.writeUInt32LE(path.length, 26);
   path.copy(frame, 30);
   return frame;
+}
+
+/** A runner program that compiles `source` in place of its native reader. Nothing else about it changes. */
+function runnerWithReader(source: string, body: string): string {
+  return `
+import childProcess from "node:child_process";
+import { syncBuiltinESMExports } from "node:module";
+const spawnSync = childProcess.spawnSync;
+childProcess.spawnSync = (command, args, options) => spawnSync(command,
+  command === ${JSON.stringify(compiler)} ? args.map((arg) => arg.endsWith("/native/provider-home-lease-io.c") ? ${JSON.stringify(source)} : arg) : args, options);
+syncBuiltinESMExports();
+const { ProviderHomeLeaseRegistry } = await import(${JSON.stringify(new URL("./provider-home-lease.ts", import.meta.url).href)});
+${body}`;
 }
 
 test("native snapshots tolerate publication staging cleanup and writes (#2414)", {
@@ -112,7 +126,7 @@ test("native snapshots accept only a stable read while a record's links change (
       const char *staging = "${temporary}";
       if (write(STDERR_FILENO, "r", 1) != 1) _exit(9);
       reads++;
-      unsigned changes = !strcmp(change, "endless") ? 100 : !strcmp(change, "seven") ? 7 : 1;
+      unsigned changes = !strcmp(change, "none") ? 0 : !strcmp(change, "endless") ? 100 : !strcmp(change, "seven") ? 7 : 1;
       int link = !strcmp(change, "link") || ((changes > 1) && reads % 2 == 1);
       if (reads <= changes) {
         if (!strcmp(change, "both")) require(unlinkat(root_fd, staging, 0) == 0 && linkat(root_fd, name, lock_fd, name, 0) == 0, "fixture failed");
@@ -123,6 +137,10 @@ test("native snapshots accept only a stable read while a record's links change (
         else if (!strcmp(change, "rewrite")) { int writer = openat(root_fd, name, O_WRONLY | O_NOFOLLOW); require(writer >= 0 && write(writer, raw, size) == (ssize_t)size, "fixture failed"); close(writer); }
         else if (!strcmp(change, "replace")) { int writer = openat(root_fd, staging, O_WRONLY | O_CREAT | O_EXCL, 0600);
           require(writer >= 0 && write(writer, raw, size) == (ssize_t)size && renameat(root_fd, staging, root_fd, name) == 0, "fixture failed"); close(writer); }
+        // A coarse clock can hide a change that keeps the link count. Touch only ctime until it moves.
+        struct timespec tick = {0, 1000000};
+        for (;;) { require(fstat(fd, &after) == 0, "fixture failed"); if (!same_stamp(&before, &after)) break;
+          nanosleep(&tick, NULL); require(fchmod(fd, after.st_mode & 07777) == 0, "fixture failed"); }
       }
     }
 ` + stampSeam));
@@ -187,7 +205,7 @@ test("a native runner acquires a released HOME while the WSL helper finishes its
   skip: process.platform === "linux" ? false : "the WSL helper runs on Linux",
   timeout: 60_000,
 }, async (t) => {
-  const fixture = mkdtempSync(join(tmpdir(), "wollipog-release-mirror-read-"));
+  const fixture = mkdtempSync(join(realpathSync(tmpdir()), "wollipog-release-mirror-read-"));
   const children: ReturnType<typeof spawn>[] = [];
   const exits: Promise<unknown>[] = [];
   t.after(async () => {
@@ -249,26 +267,98 @@ release_lease(lease)
       if (signal_fd >= 0) {
         close(signal_fd); struct timespec delay = {0, 5000000};
         for (unsigned i = 0; i < 2000 && access(${JSON.stringify(mirrored)}, F_OK) != 0; i++) nanosleep(&delay, NULL);
+        require(access(${JSON.stringify(mirrored)}, F_OK) == 0, "fixture missed the release mirror");
       }
     }
 ` + stampSeam));
   const program = join(fixture, "contender.mts");
-  writeFileSync(program, `
-import childProcess from "node:child_process";
-import { syncBuiltinESMExports } from "node:module";
-// Compile the paused reader in place of the unmodified one. Nothing else about the runner changes.
-const spawnSync = childProcess.spawnSync;
-childProcess.spawnSync = (command, args, options) => spawnSync(command,
-  command === ${JSON.stringify(compiler)} ? args.map((arg) => arg.endsWith("/native/provider-home-lease-io.c") ? ${JSON.stringify(source)} : arg) : args, options);
-syncBuiltinESMExports();
-const { ProviderHomeLeaseRegistry } = await import(${JSON.stringify(new URL("./provider-home-lease.ts", import.meta.url).href)});
+  writeFileSync(program, runnerWithReader(source, `
 const registry = new ProviderHomeLeaseRegistry(${JSON.stringify(owner)});
 registry.acquireHome(${JSON.stringify(home)});
 console.log("acquired", registry.releaseAll());
-`);
+`));
   const contender = await launch(process.execPath, ["--import", "tsx", program]);
   assert.ok(existsSync(reading), `the reader overlapped the release mirror: ${contender.output}`);
   assert.deepEqual(contender, { code: 0, output: "acquired true\n" });
   assert.deepEqual(await helper, { code: 0, output: "" });
   assert.deepEqual(readFileSync(join(root, "mutable-home.lock", name)), readFileSync(join(root, name)));
+});
+
+test("a completed checkpoint candidate whose links change is not selected (#3255)", {
+  skip: process.platform === "linux" ? false : "checkpoint recovery fixtures run on Linux",
+  timeout: 60_000,
+}, async (t) => {
+  const fixture = mkdtempSync(join(realpathSync(tmpdir()), "wollipog-candidate-links-"));
+  const home = join(fixture, "home");
+  mkdirSync(home, { mode: 0o700 });
+  const root = join(home, ".agent-manager", "provider-home-leases-v1");
+  const owner = "a".repeat(64);
+  const pass = () => {
+    const registry = new ProviderHomeLeaseRegistry(owner);
+    registry.acquireHome(home);
+    assert.equal(registry.releaseAll(), true);
+    return registry.getDiagnostics();
+  };
+  for (let i = 0; i < 8; i++) pass();
+
+  // A publisher killed after its candidate became durable leaves it for the next runner to select.
+  const marker = join(fixture, "durable");
+  const publisher = join(fixture, "publisher.mts");
+  writeFileSync(publisher, `
+import { ProviderHomeLeaseRegistry } from ${JSON.stringify(new URL("./provider-home-lease.ts", import.meta.url).href)};
+new ProviderHomeLeaseRegistry(${JSON.stringify(owner)}, {
+  nativeCheckpointBarrierForTest: { boundary: "candidate-durable", marker: ${JSON.stringify(marker)} },
+}).acquireHome(${JSON.stringify(home)});
+`);
+  const killed = spawn(process.execPath, ["--import", "tsx", publisher], { stdio: "ignore" });
+  const closed = new Promise((resolve) => killed.once("close", resolve));
+  t.after(async () => {
+    killed.kill("SIGKILL");
+    await closed;
+    rmSync(fixture, { recursive: true, force: true });
+  });
+  const deadline = Date.now() + 20_000;
+  while (!existsSync(marker) && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.ok(existsSync(marker), "the publisher made its candidate durable");
+  killed.kill("SIGKILL");
+  await closed;
+  const evidence = () => new Map(["", "mutable-home.lock"].flatMap((directory) => readdirSync(join(root, directory), { withFileTypes: true })
+    .filter((entry) => entry.isFile())
+    .map((entry) => [join(directory, entry.name), readFileSync(join(root, directory, entry.name), "utf8")] as const)));
+  const before = evidence();
+  assert.ok(before.has(".mutable-home.checkpoint.pending"));
+
+  // The candidate gains two names outside the journal during the last read before its selection.
+  const candidateRead = "Entry candidate = read_entry(0, j->name);";
+  const globals = "static struct stat root_identity, lock_identity, guard_identity, anchor_identity;";
+  for (const seam of [candidateRead, globals]) assert.equal(nativeSource.split(seam).length, 2, "the fixed native candidate seam must match");
+  const alias = join(fixture, "alias");
+  const source = join(fixture, "provider-home-lease-io.c");
+  writeFileSync(source, nativeSource
+    .replace(globals, `static int candidate_read;\n${globals}`)
+    .replace(candidateRead, `candidate_read = 1; ${candidateRead}`)
+    .replace(stampSeam, `
+    if (candidate_read) {
+      candidate_read = 0;
+      require(linkat(root_fd, name, AT_FDCWD, ${JSON.stringify(`${alias}-1`)}, 0) == 0 &&
+        linkat(root_fd, name, AT_FDCWD, ${JSON.stringify(`${alias}-2`)}, 0) == 0, "fixture failed");
+    }
+` + stampSeam));
+  const program = join(fixture, "recovery.mts");
+  writeFileSync(program, runnerWithReader(source, `
+const registry = new ProviderHomeLeaseRegistry(${JSON.stringify(owner)});
+registry.acquireHome(${JSON.stringify(home)});
+console.log(JSON.stringify(registry.getDiagnostics()));
+`));
+  const recovery = spawnSync(process.execPath, ["--import", "tsx", program], { encoding: "utf8", timeout: 30_000 });
+  assert.equal(recovery.status, 0, recovery.stderr);
+  assert.ok(existsSync(`${alias}-1`) && existsSync(`${alias}-2`), "the candidate's links changed during its last read");
+  const after = evidence();
+  for (const [name, bytes] of before) assert.equal(after.get(name), bytes, `${name} is preserved: ${recovery.stdout}`);
+  assert.match(recovery.stdout, /checkpoint unavailable; preserving the last valid chain/u);
+
+  unlinkSync(`${alias}-1`);
+  unlinkSync(`${alias}-2`);
+  assert.deepEqual(pass(), [], "the unchanged journal stays recoverable");
+  assert.equal(evidence().has(".mutable-home.checkpoint.pending"), false);
 });

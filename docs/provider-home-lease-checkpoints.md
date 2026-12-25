@@ -66,7 +66,9 @@ record's mirror or removing its staging name. Those steps move only the record's
 change time. When nothing else differs from the first attempt (device, inode, size, modification
 time, mode, owner), the POSIX helper starts that record's read over, at most eight attempts in
 total, each charged to the verification budget. It accepts bytes only from one attempt whose whole
-stamp stayed unchanged. Any other change, or a record that never settles, is refused.
+stamp stayed unchanged. Any other change, or a record that never settles, is refused. Once the
+permanent fence exists, a read under it never starts over: a record whose links change during the
+read is refused, including a completed candidate that is about to be selected.
 
 During interrupted retirement, the selected checkpoint can itself be the acquired tip. The
 POSIX helper compares its exact bytes once under the exclusive fence, correlates that verified
