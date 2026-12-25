@@ -10,11 +10,8 @@ import type {
   TerminalOutputResponse,
   WaitForTerminalExitResponse,
 } from "@agentclientprotocol/sdk";
-import {
-  SignedUrlStreamRedactor, signedLinkPieces, signedQuerySpans, undecidedLink, unfinishedLink, type AgentContext, type StreamLink,
-} from "@wollipog/protocol";
+import { SignedUrlStreamRedactor, signedQuerySpans, type AgentContext, type QueryPart, type StreamLink } from "@wollipog/protocol";
 import { quote } from "shell-quote";
-import type { LinkCut } from "./cut-link-copies.js";
 import { runContextCommand } from "./context-command.js";
 import { sensitiveEnvironmentName } from "./env-security.js";
 import { commandTargetsManagedWorktree, type ManagedWorktreeProtection } from "./managed-worktree-protection.js";
@@ -269,6 +266,9 @@ interface LiveTerminal {
   /** The same without the query of any signed link, for the transcript (#1329). */
   recorded: OutputTail;
   redactors: { stdout: SignedUrlStreamRedactor; stderr: SignedUrlStreamRedactor };
+  /** Where `output` holds the queries of links that are, or may prove to be, signed, counted in everything
+   * the command printed. Only places and links are kept, none of the text. */
+  signedParts: QueryPart[];
   /** Ends at process exit. `exited` exposes the final status only after output drains. */
   activity: "foreground" | "background" | "ended";
   exited: boolean;
@@ -279,8 +279,6 @@ interface LiveTerminal {
   settle: () => void;
 }
 
-/** A link known to be signed. */
-const SIGNED: StreamLink = Object.freeze({ signed: true, rest: "" });
 const OUTPUT_STREAMS = ["stdout", "stderr"] as const;
 type OutputStream = (typeof OUTPUT_STREAMS)[number];
 
@@ -290,38 +288,19 @@ class OutputTail {
   cursor = 0;
   truncated = false;
   private bytes = 0;
-  /** Which stream printed how much of `text`, in order. Two runs in a row are from different streams. */
-  private readonly runs: Array<{ stream: OutputStream; length: number }> = [];
-  /** The link each stream was printing where the start of `text` was dropped, or empty. */
-  private readonly cutLinks = { stdout: "", stderr: "" };
+  /** How much text there was, in characters. */
+  private length = 0;
 
   constructor(private readonly limit: number) {}
 
-  /** Both streams printed some of `text`. */
-  get mixed(): boolean {
-    return this.runs.length > 1;
+  /** Where `text` starts in all there was. */
+  get start(): number {
+    return this.length - this.text.length;
   }
 
-  /** What one stream printed of `text` and where, and the link its first run may go on from. */
-  printed(stream: OutputStream): { cutLink: string; runs: string[]; starts: number[] } {
-    const runs: string[] = [];
-    const starts: number[] = [];
-    let start = 0;
-    for (const run of this.runs) {
-      if (run.stream === stream) {
-        runs.push(this.text.slice(start, start + run.length));
-        starts.push(start);
-      }
-      start += run.length;
-    }
-    return { cutLink: this.cutLinks[stream], runs, starts };
-  }
-
-  append(text: string, stream: OutputStream): void {
+  append(text: string): void {
     if (!text) return;
-    const last = this.runs.at(-1);
-    if (last?.stream === stream) last.length += text.length;
-    else this.runs.push({ stream, length: text.length });
+    this.length += text.length;
     const added = Buffer.byteLength(text, "utf8");
     this.cursor = Math.min(Number.MAX_SAFE_INTEGER, this.cursor + added);
     if (this.bytes + added <= this.limit) {
@@ -335,26 +314,6 @@ class OutputTail {
     this.text = bytes.subarray(start).toString("utf8");
     this.bytes = bytes.length - start;
     this.truncated = true;
-    this.drop(bytes.subarray(0, start).toString("utf8"));
-  }
-
-  /** `text` was dropped from the start. */
-  private drop(text: string): void {
-    const dropped = { stdout: "", stderr: "" };
-    let read = 0;
-    let whole = 0;
-    while (read < text.length) {
-      const run = this.runs[whole]!;
-      const length = Math.min(run.length, text.length - read);
-      dropped[run.stream] += text.slice(read, read + length);
-      read += length;
-      if (length === run.length) whole += 1;
-      else run.length -= length;
-    }
-    this.runs.splice(0, whole);
-    for (const stream of OUTPUT_STREAMS) {
-      if (dropped[stream]) this.cutLinks[stream] = unfinishedLink(this.cutLinks[stream] + dropped[stream]);
-    }
   }
 }
 
@@ -436,7 +395,7 @@ export class AcpTerminalService {
       const wait = new Promise<void>((resolve) => { settle = resolve; });
       const live: LiveTerminal = {
         sessionId, descendantOwner, child, output: new OutputTail(outputLimit), recorded: new OutputTail(outputLimit),
-        redactors: { stdout: new SignedUrlStreamRedactor(), stderr: new SignedUrlStreamRedactor() },
+        redactors: { stdout: new SignedUrlStreamRedactor(), stderr: new SignedUrlStreamRedactor() }, signedParts: [],
         activity: "foreground", exited: false, closed: false,
         exitCode: null, signal: null, wait, settle,
       };
@@ -499,34 +458,18 @@ export class AcpTerminalService {
       held: OUTPUT_STREAMS.flatMap((stream) => redactors[stream].held ?? []) };
   }
 
-  /** Where the output given to the agent holds a signed link that can't be recognized there. */
-  linkCuts(sessionId: string, terminalId: string): LinkCut[] {
-    const { output, redactors } = this.get(sessionId, terminalId);
-    // What one stream printed beside a link of the other can hide even a whole one.
-    const recognized = output.mixed ? signedQuerySpans(output.text) : null;
-    return OUTPUT_STREAMS.flatMap((stream) => {
-      const { cutLink, runs, starts } = output.printed(stream);
-      const { link } = redactors[stream];
-      const undecided = link?.signed === false ? null : link;
-      const cuts: LinkCut[] = [];
-      let next = 0;
-      for (const { run, ending, open, whole, ...piece } of cutLink || recognized ? signedLinkPieces(cutLink, runs, undecided !== null) : []) {
-        const start = starts[run]! + piece.start;
-        const end = starts[run]! + piece.end;
-        if (whole) {
-          while (recognized && next < recognized.length && recognized[next]!.end < end) next++;
-          if (!recognized || (recognized[next]?.start ?? Infinity) <= start) continue;
-        }
-        cuts.push({ start, end, open, of: ending ? undecided! : SIGNED });
-      }
-      const last = runs.at(-1) ?? "";
-      const ending = undecided && undecidedLink(last);
-      if (ending) {
-        const end = starts.at(-1)! + last.length;
-        const from = end - ending.link.length;
-        cuts.push({ from, start: from + ending.query, end, open: end === output.text.length, of: undecided });
-      }
-      return cuts;
+  /** The signed links of which the output the agent gets holds a part that can't be recognized there,
+   * because of the output's limit or of what the other stream printed. One that is still being printed
+   * counts as signed until it is decided. */
+  unrecognizedLinks(sessionId: string, terminalId: string): StreamLink[] {
+    const { output, signedParts } = this.get(sessionId, terminalId);
+    const parts = signedParts.filter(({ of }) => of.signed !== false);
+    if (parts.length === 0) return [];
+    const recognized = signedQuerySpans(output.text);
+    let next = 0;
+    return parts.flatMap(({ start, end, of }) => {
+      while (next < recognized.length && recognized[next]!.end < end - output.start) next++;
+      return (recognized[next]?.start ?? Infinity) <= start - output.start ? [] : [of];
     });
   }
 
@@ -544,7 +487,7 @@ export class AcpTerminalService {
   release(sessionId: string, terminalId: string): void {
     const terminal = this.get(sessionId, terminalId);
     this.terminals.delete(terminalId);
-    // Nothing more is read, so a link that is still undecided stays left out of any copy.
+    // Nothing more is read, so a link that is still undecided counts as signed.
     for (const { link } of Object.values(terminal.redactors)) if (link?.signed === null) link.signed = true;
     this.endTree(terminal);
     this.deps.onActivity?.(sessionId);
@@ -628,13 +571,22 @@ export class AcpTerminalService {
       const tail = decoder.end();
       if (!this.terminals.has(id)) return;
       if (tail) this.append(terminal, tail, name);
-      terminal.recorded.append(terminal.redactors[name].flush(), name);
+      terminal.recorded.append(terminal.redactors[name].flush());
     })().catch(() => {});
   }
 
   private append(terminal: LiveTerminal, text: string, stream: OutputStream): void {
-    terminal.output.append(text, stream);
-    terminal.recorded.append(terminal.redactors[stream].push(text), stream);
+    const { output, recorded, redactors, signedParts } = terminal;
+    const before = output.start + output.text.length;
+    output.append(text);
+    recorded.append(redactors[stream].push(text));
+    for (const { start, end, of } of redactors[stream].parts) {
+      const last = signedParts.at(-1);
+      if (last?.of === of && last.end === before + start) last.end = before + end;
+      else signedParts.push({ start: before + start, end: before + end, of });
+    }
+    const kept = signedParts.findIndex(({ end }) => end > output.start);
+    signedParts.splice(0, kept < 0 ? signedParts.length : kept);
   }
 
   private finish(terminal: LiveTerminal, code: number | null, signal: NodeJS.Signals | null): void {

@@ -146,6 +146,29 @@ test("a link that expires while the card is open changes state without a reload 
   } finally { await card.close(); }
 });
 
+test("a link that expires while the card is being drawn again for another one is not missed (#1329)", async (t) => {
+  const card = await open(t, [signed("first", NOW + MINUTE), signed("second", NOW + MINUTE + 1000), signed("later", NOW + 60 * MINUTE)]);
+  try {
+    const clock = Date.now;
+    // The second one expires after the card was drawn without the first and before its next timer is set.
+    const drawn = t.mock.method(Date, "now", () => clock() + (card.tile("first").dataset.state === "unavailable" ? 2000 : 0));
+    await card.pass(MINUTE);
+    assert.equal(card.tile("first").dataset.state, "unavailable");
+    assert.equal(card.tile("second").dataset.state, "unavailable");
+    assert.notEqual(card.tile("later").dataset.state, "unavailable");
+    drawn.mock.restore();
+    await card.pass(60 * MINUTE);
+    assert.equal(card.tile("later").dataset.state, "unavailable", "the next one is still judged on time");
+  } finally { await card.close(); }
+});
+
+test("a link written without slashes opens where the server read it to point (#1329)", async (t) => {
+  const card = await open(t, [{ evidenceId: "short", uri: "https:evidence.example/short.png?v=1", sha256: "d".repeat(64) }]);
+  try {
+    assert.equal(card.tile("short").querySelector("a.btn")!.getAttribute("href"), "https://evidence.example/short.png?v=1");
+  } finally { await card.close(); }
+});
+
 test("a page shown again judges links that expired while its timers slept (#1329)", async (t) => {
   const card = await open(t, [signed("soon", NOW + 5 * MINUTE)]);
   try {

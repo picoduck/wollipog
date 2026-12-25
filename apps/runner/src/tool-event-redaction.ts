@@ -1,11 +1,16 @@
 import { SignedUrlStreamRedactor, redactSignedUrls, type SessionEventPayload } from "@wollipog/protocol";
 
 /** Tool text that may still stop in the middle of a link, such as the output of a command so far. When it
- * does, the start of that link's query is left out ("…"): the text that completes it may show it is signed. */
+ * does, that link's query is kept only if nothing in it shows that a signature may follow. */
 export function redactPartialToolText(text: string): string {
   const redactor = new SignedUrlStreamRedactor();
-  const redacted = redactor.push(text);
-  return redactor.held ? `${redacted}…` : redacted;
+  return redactor.push(text) + redactor.flush();
+}
+
+/** Tool text without signed queries and without any run of 16 or more characters that are not whitespace
+ * ("…"). For text that may repeat a part of a signed link, which nothing in the part itself shows. */
+export function withoutLongStrings(text: string): string {
+  return redactSignedUrls(text).replace(/\S{16,}/gu, "…");
 }
 
 /**

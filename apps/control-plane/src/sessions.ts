@@ -1,5 +1,5 @@
 import { isManagedModelChoice, resolveManagedModelChoice } from "@wollipog/protocol";
-import { EVIDENCE_LINK_PROBLEM_TEXT, unavailableEvidence, unavailableEvidenceSentence } from "@wollipog/protocol";
+import { EVIDENCE_LINK_PROBLEM_TEXT, parseEvidenceLink, unavailableEvidence, unavailableEvidenceSentence } from "@wollipog/protocol";
 import { ANTIGRAVITY_AGENT_ID, ANTIGRAVITY_AUTO_MODE, ANTIGRAVITY_FULL_PERMISSIONS_MODE, managedWorktreeUnsupportedReason } from "@wollipog/protocol";
 import type { WollipogPromptOrigin } from "@wollipog/protocol";
 import { normalizeWorkflowDecisionOwnerRule, sameWorkflowDecisionOwnerRule } from "@wollipog/protocol";
@@ -1585,15 +1585,7 @@ export function normalizeWorkflowDecisionSnapshot(
   const checkedAt = (candidate: unknown) => Number.isSafeInteger(candidate) && (candidate as number) > 0
     ? candidate as number : null;
   const httpsUrlRule = "an HTTPS URL of at most 4096 characters without a username or password";
-  const safeHttpsUrl = (candidate: unknown) => {
-    if (!boundedDecisionString(candidate, 4096)) return false;
-    try {
-      const parsed = new URL(candidate);
-      return parsed.protocol === "https:" && !parsed.username && !parsed.password;
-    } catch {
-      return false;
-    }
-  };
+  const safeHttpsUrl = (candidate: unknown) => boundedDecisionString(candidate, 4096) && parseEvidenceLink(candidate) !== null;
   if (category === "implementation_question") {
     if (value.kind !== undefined && value.kind !== "question") return fail("an implementation question's kind is question or absent");
     // A new legacy approval (kind absent) names exactly one action (v439, newApprovalChoiceRefusal).

@@ -26388,6 +26388,13 @@ const signedEvidence = (evidenceId: string, lifetimeSeconds = 7200) => ({
   uri: `https://evidence.example/${evidenceId}.png?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Date=20260102T110000Z` +
     `&X-Amz-Expires=${lifetimeSeconds}&X-Amz-Signature=made-up-secret`,
 });
+/** A CloudFront link with a custom policy, whose end is inside the policy. */
+const policyEvidence = (evidenceId: string, expiresAt: number) => ({
+  evidenceId, sha256: "c".repeat(64),
+  uri: `https://evidence.example/${evidenceId}.png?Policy=${Buffer.from(JSON.stringify({ Statement: [{ Resource: "https://evidence.example/*",
+    Condition: { DateLessThan: { "AWS:EpochTime": expiresAt / 1000 } } }] })).toString("base64").replaceAll("+", "-").replaceAll("=", "_").replaceAll("/", "~")}` +
+    "&Signature=made-up-secret&Key-Pair-Id=MADEUP",
+});
 const unsignedEvidence = (evidenceId: string) => ({
   evidenceId, sha256: "b".repeat(64),
   uri: `https://made-up-bucket.s3.us-east-1.amazonaws.com/${evidenceId}.png?versionId=made-up-secret`,
@@ -26418,6 +26425,7 @@ test("a new request with an unusable evidence link is refused by item, field and
       ["unsigned", [signedEvidence("usable"), unsignedEvidence("private")],
         `evidence item 2: uri carries no authorization. ${remedy}`],
       ["expired", [signedEvidence("expired", 60)], `evidence item 1: uri has expired. ${remedy}`],
+      ["policy", [policyEvidence("policy", EVIDENCE_CLOCK)], `evidence item 1: uri has expired. ${remedy}`],
     ];
     for (const [requestId, evidence, expected] of cases) {
       const refused = h.request(child.id, requestId, evidence);
@@ -26462,6 +26470,13 @@ test("approving evidence whose link is unusable now is refused, stays pending an
     assert.equal(stored.status, "pending");
     assert.equal(stored.resourceDigest, resourceDigest);
 
+    const custom = h.request(child.id, "custom", [policyEvidence("custom", Date.now() + 60_000)]);
+    assert.ok(custom.ok && custom.data, custom.error);
+    t.mock.timers.setTime(Date.now() + 60_000);
+    assert.equal(h.svc.approve(child.id, custom.data.occurrenceId, "approve", human, undefined, () => true, ["custom"]).error,
+      'Evidence "custom": its link has expired. Deny this request and ask for a new capture');
+    assert.equal(h.db.workflowDecisionByOccurrence(custom.data.occurrenceId)!.status, "pending");
+
     const unsigned = storeEvidenceDecision(h, child.id, "unsigned", [unsignedEvidence("private")]);
     const refused = h.svc.resolveWorkflowDecision(h.parent.id, child.id, unsigned,
       { outcome: "approve", evidenceReviewed: ["private"] }, "human", human, () => true);
@@ -26469,7 +26484,7 @@ test("approving evidence whose link is unusable now is refused, stays pending an
     assert.equal(refused.error,
       'Evidence "private": its link carries no authorization. Deny this request and ask for a new capture');
     assert.equal(h.db.workflowDecisionByOccurrence(unsigned)!.status, "pending");
-    for (const id of [occurrenceId, unsigned]) {
+    for (const id of [occurrenceId, custom.data.occurrenceId, unsigned]) {
       assert.ok(h.svc.approve(child.id, id, "deny", human).ok, "Deny never waits on evidence");
     }
   } finally {
@@ -26512,6 +26527,11 @@ test("a denial records which evidence was unavailable then, and an ordinary deni
     const earlier = h.db.workflowDecisionByOccurrence(byHuman)!;
     assert.equal(earlier.status, "denied");
     assert.equal("evidenceUnavailable" in earlier, false);
+
+    const byPolicy = storeEvidenceDecision(h, child.id, "by-policy", [policyEvidence("policy", EVIDENCE_CLOCK)]);
+    const policyDenied = h.svc.resolveWorkflowDecision(h.parent.id, child.id, byPolicy, { outcome: "deny" }, "human", human, () => true);
+    assert.deepEqual((policyDenied.data as { evidenceUnavailable?: unknown } | undefined)?.evidenceUnavailable,
+      [{ evidenceId: "policy", reason: "expired" }], policyDenied.error);
 
     // Every item usable is an explicit empty list; a record from before this was judged has none.
     const ordinary = h.request(child.id, "ordinary", [signedEvidence("usable")]);

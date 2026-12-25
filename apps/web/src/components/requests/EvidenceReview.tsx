@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
-import { evidenceItemProblem, evidenceLinkExpiry, type EvidenceLinkProblem, type PendingApproval, type WorkflowDecisionView } from "@wollipog/protocol";
+import { evidenceItemProblem, evidenceLinkExpiry, parseEvidenceLink, type EvidenceLinkProblem, type PendingApproval, type WorkflowDecisionView } from "@wollipog/protocol";
 import { useInstanceScope } from "../../instance-scope.js";
 import {
   clearEvidenceReviewDraft,
@@ -68,15 +68,19 @@ const MAX_TIMER_DELAY_MS = 2 ** 31 - 1;
  * again, so an open card never offers a link that stopped working (#1329). */
 function useEvidenceLinkClock(evidence: readonly EvidenceItem[], identity: string | undefined): void {
   const [judged, setJudged] = useState(0);
+  const renderedAt = Date.now();
   useEffect(() => {
     const now = Date.now();
     const upcoming = evidence.flatMap((item) => {
       const expiresAt = isArtifactBackedEvidence(item) || !item.uri ? null : evidenceLinkExpiry(item.uri);
-      return expiresAt !== null && expiresAt > now ? [expiresAt] : [];
+      return expiresAt !== null && expiresAt > renderedAt ? [expiresAt] : [];
     });
     if (upcoming.length === 0) return;
     const again = () => setJudged((count) => count + 1);
-    const timer = setTimeout(again, Math.min(Math.min(...upcoming) - now, MAX_TIMER_DELAY_MS));
+    const next = Math.min(...upcoming);
+    // It expired between the render on screen and this effect.
+    if (next <= now) return again();
+    const timer = setTimeout(again, Math.min(next - now, MAX_TIMER_DELAY_MS));
     document.addEventListener("visibilitychange", again);
     return () => {
       clearTimeout(timer);
@@ -319,7 +323,8 @@ function EvidenceTile({ review, item, viewer }: { review: EvidenceReview; item: 
           <span className="ev-link-glyph" aria-hidden="true"><ExternalLinkIcon /></span>
           <a
             className="btn sm"
-            href={item.uri}
+            // The parsed link: written without slashes, it would open relative to this page.
+            href={parseEvidenceLink(item.uri)?.href ?? item.uri}
             target="_blank"
             rel="noreferrer"
             aria-describedby={nameId}

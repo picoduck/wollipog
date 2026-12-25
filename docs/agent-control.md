@@ -2354,15 +2354,30 @@ and gets the refusal as its error message.
 **Signed links stay out of records.** A signed link's query is a credential. The runner removes it from
 the recorded text of tool calls and their results, including imported transcripts, and leaves the rest
 of the link with `?[redacted]`. In output that is still arriving, an unfinished link's query is held
-back until the link ends or proves to be signed. A piece of a signed link that a terminal's output limit
-cut off, or that the command's other output stream interrupted, is also left out ("…") where an ACP agent
-copies that output into a tool call. A link that an
-agent shortened itself before reporting it can't be recognized. What is sent to a tool, provider or forge is unchanged, and so are
-approval requests, the commands and receipts approvals are proven by, agent messages, file diffs and
-worktree setup output. Agents that read another session's UI evidence decision get such links the same
-way, marked `uriRedacted: true`, with the stored `resourceDigest`; the requester still reads its own
-exact snapshot, and people still get the link. History that is already stored is not rewritten, and an
-older runner records tool text as it did.
+back until the link ends or proves to be signed. A link counts as signed when a parameter of its query,
+or of a link inside one of its values, holds a signature; an encoded value that only mentions one is
+ordinary text. A signature is found in every spelling the server takes for an evidence link
+(`https:host/…`), except where the link itself holds a raw space or quote, or in its query a raw
+backslash, which a URL should percent-encode: the text ends the link there.
+
+An ACP agent can read terminal output that holds only a part of a signed link, because the output limit
+cut it off or the command's other output stream printed in the middle of it, and copy that part into a
+tool call. Nothing in the part shows what it is, so the runner does not look for it. Once a read handed
+out such a part, the text and titles of tool calls are recorded without any run of 16 or more characters
+that are not whitespace ("…"), until that ACP session ends. A link that is still being printed counts as
+signed until it is decided, and for good if its terminal is released first; so does one whose query is
+longer than 16,384 characters. The limits: a part shorter than 16 characters is kept; long paths, hashes
+and plain links are left out too for the rest of that session; and a session loaded again later starts
+without the rule, although the agent may still remember the part. Recorded terminal output, diffs and
+approval requests are not affected, nor is what the agent receives.
+
+A link that an agent shortened itself before reporting it can't be recognized, and one that a tool call
+in progress cut off before anything showed a signature was coming keeps the parameters it has so far. What
+is sent to a tool, provider or forge is unchanged, and so are approval requests, the commands and
+receipts approvals are proven by, agent messages, file diffs and worktree setup output. Agents that read
+another session's UI evidence decision get such links the same way, marked `uriRedacted: true`, with the
+stored `resourceDigest`; the requester still reads its own exact snapshot, and people still get the link.
+History that is already stored is not rewritten, and an older runner records tool text as it did.
 
 **Reviewing artifact evidence requires HTTPS or localhost.** Browsers provide SubtleCrypto, which
 the digest check needs, only in a secure context: an HTTPS page, or `localhost` on the machine that

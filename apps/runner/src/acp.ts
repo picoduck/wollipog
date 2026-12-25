@@ -75,7 +75,7 @@ import {
   type SafeAcpModeState,
 } from "./acp-session-state.js";
 import { AcpFilesystemService, AcpTerminalService } from "./acp-client-services.js";
-import { CutLinkCopies } from "./cut-link-copies.js";
+import { withoutLongStrings } from "./tool-event-redaction.js";
 import {
   acpCompatibilityFailure,
   acpClientFileWritesOffered,
@@ -213,7 +213,9 @@ export class AcpClient {
   /** How far each referenced terminal's output was read: as the agent sees it, and as it is recorded. When
    * the recorded output stopped in a link's query, that link is `held`. */
   private readonly terminalEventOutput = new Map<string, { cursor: number; recorded: number; held: StreamLink[] }>();
-  private readonly cutLinks = new CutLinkCopies();
+  /** Signed links of which terminal output gave the agent a part it can't be recognized by, in this ACP
+   * session. The agent can copy that part into a tool call. See {@link recordedToolText}. */
+  private partlyReadLinks: StreamLink[] = [];
   private readonly kill: typeof killTree;
   /** Wollipog's Full Permissions Mode for Antigravity, as T3 Code runs full access: agy stays in its
    * Default mode and this client approves each request it sends, so the mode changes between turns
@@ -501,7 +503,7 @@ export class AcpClient {
     this.antigravityWorktreeAutoSelected = false;
     if (this.sessionId) this.terminals.releaseSession(this.sessionId);
     this.terminalEventOutput.clear();
-    this.cutLinks.clear();
+    this.partlyReadLinks = [];
     this.filesystem.setRoot(cwd);
     this.filesystem.setAdditionalRoots(this.sessionContext?.additionalDirectories ?? []);
     this.sessionId = null;
@@ -543,7 +545,7 @@ export class AcpClient {
     // request. Agents may publish same-session state immediately around the resume/load response.
     if (this.sessionId) this.terminals.releaseSession(this.sessionId);
     this.terminalEventOutput.clear();
-    this.cutLinks.clear();
+    this.partlyReadLinks = [];
     this.filesystem.setRoot(cwd);
     this.filesystem.setAdditionalRoots(this.sessionContext?.additionalDirectories ?? []);
     this.sessionId = sessionId;
@@ -627,7 +629,7 @@ export class AcpClient {
     }
     this.terminals.releaseSession(this.sessionId);
     this.terminalEventOutput.clear();
-    this.cutLinks.clear();
+    this.partlyReadLinks = [];
     this.sessionId = null;
     return true;
   }
@@ -1441,10 +1443,10 @@ export class AcpClient {
         this.ev.onEvent({
           kind: "tool_call",
           toolCallId,
-          title: u.title ?? "tool",
+          title: this.recordedToolText(u.title ?? "tool"),
           toolKind: u.kind,
           status,
-          text: toolText(u.content, this.cutLinks),
+          text: this.toolText(u.content),
         });
         this.emitDiffs(u.content);
         this.emitTerminalOutputs(u.content);
@@ -1469,8 +1471,8 @@ export class AcpClient {
           kind: "tool_call_update",
           toolCallId,
           status: u.status ?? "in_progress",
-          title: u.title ?? undefined,
-          text: toolText(u.content ?? undefined, this.cutLinks),
+          title: u.title == null ? undefined : this.recordedToolText(u.title),
+          text: this.toolText(u.content ?? undefined),
         });
         this.emitDiffs(u.content ?? undefined);
         this.emitTerminalOutputs(u.content ?? undefined);
@@ -1576,6 +1578,38 @@ export class AcpClient {
     }
   }
 
+  private notePartlyRead(links: StreamLink[]): void {
+    const known = [...new Set([...this.partlyReadLinks, ...links])].filter(({ signed }) => signed !== false);
+    const signed = known.find((link) => link.signed);
+    // One signed link decides for the rest of the session.
+    this.partlyReadLinks = signed ? [signed] : known;
+  }
+
+  /** Whether the agent may hold a part of a signed link that can't be recognized. A link that proved to be
+   * ordinary no longer counts. */
+  private mayRepeatSignedLink(): boolean {
+    this.notePartlyRead([]);
+    return this.partlyReadLinks.length > 0;
+  }
+
+  /** What a tool call says, as it is recorded. */
+  private recordedToolText(text: string): string {
+    return this.mayRepeatSignedLink() ? withoutLongStrings(text) : text;
+  }
+
+  private toolText(content: ToolCallContent[] | undefined): string {
+    if (!Array.isArray(content)) return "";
+    return content
+      .map((c) => {
+        if (c.type === "content") return this.recordedToolText(blockText(c.content));
+        if (c.type === "diff") return `edit ${c.path}`;
+        if (c.type === "terminal") return "[terminal]";
+        return "";
+      })
+      .filter(Boolean)
+      .join("\n");
+  }
+
   private emitTerminalOutputs(content: ToolCallContent[] | undefined): void {
     if (!this.sessionId || !Array.isArray(content)) return;
     const embedded = content
@@ -1595,7 +1629,7 @@ export class AcpClient {
       const previous = this.terminalEventOutput.get(item.terminalId);
       const recorded = this.terminals.recorded(this.sessionId, item.terminalId);
       const delta = terminalOutputDelta(previous?.cursor, snapshot);
-      const told = delta !== null && (embedded.includes(delta) || embedded.includes(snapshot.output));
+      const told = delta !== null && !this.mayRepeatSignedLink() && (embedded.includes(delta) || embedded.includes(snapshot.output));
       this.terminalEventOutput.set(item.terminalId,
         { cursor: snapshot.cursor, recorded: recorded.cursor, held: told ? [] : recorded.held });
       if (told) continue;
@@ -1807,7 +1841,7 @@ export class AcpClient {
     this.assertOrchestratorClientServiceRefused("terminal commands");
     return this.runProviderTurnClientRequest(() => {
       const response = this.terminals.output(params.sessionId, params.terminalId);
-      this.cutLinks.note(response.output, this.terminals.linkCuts(params.sessionId, params.terminalId));
+      this.notePartlyRead(this.terminals.unrecognizedLinks(params.sessionId, params.terminalId));
       return response;
     });
   }
@@ -1886,19 +1920,6 @@ function blockText(content: ContentBlock | undefined): string {
   if (!content) return "";
   if (content.type === "text" && typeof content.text === "string") return content.text;
   return "";
-}
-
-function toolText(content: ToolCallContent[] | undefined, cuts: CutLinkCopies): string {
-  if (!Array.isArray(content)) return "";
-  return content
-    .map((c) => {
-      if (c.type === "content") return cuts.redact(blockText(c.content));
-      if (c.type === "diff") return `edit ${c.path}`;
-      if (c.type === "terminal") return "[terminal]";
-      return "";
-    })
-    .filter(Boolean)
-    .join("\n");
 }
 
 function utf8Chunks(text: string, maxBytes: number): string[] {

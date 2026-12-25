@@ -4,14 +4,12 @@ import {
   SignedUrlStreamRedactor,
   evidenceLinkExpiry,
   evidenceLinkProblem,
+  parseEvidenceLink,
   redactSignedUrl,
   redactSignedUrls,
-  signedLinkPieces,
   signedUrlExpiry,
   unavailableEvidence,
   unavailableEvidenceSentence,
-  undecidedLink,
-  unfinishedLink,
 } from "./signed-url.js";
 
 // Every host, bucket, account and signature here is made up, and nothing fetches any of them (#1329).
@@ -102,6 +100,7 @@ test("a partial, malformed or ambiguous signature is not judged", () => {
     "Signature=s&Expires=60",
     "Signature=s&Expires=soon",
     "Signature=s&Policy=eyJ9&Key-Pair-Id=K",
+    "Signature=s&Policy=eyJ9&Key-Pair-Id=K&Expires=1000000001",
     "Expires=1000000001",
     "AWSAccessKeyId=made-up",
   ];
@@ -114,6 +113,35 @@ test("a partial, malformed or ambiguous signature is not judged", () => {
     assert.equal(evidenceLinkProblem(`https://account1.blob.core.windows.net/c/shot.png?${query}`, NOW), null, query);
   }
   assert.equal(evidenceLinkProblem("https://storage.googleapis.com/b/shot.png?access_token=made-up", NOW), null);
+});
+
+/** A CloudFront custom policy as it is written in a link. */
+const cloudFrontPolicy = (policy: unknown) => Buffer.from(typeof policy === "string" ? policy : JSON.stringify(policy))
+  .toString("base64").replaceAll("+", "-").replaceAll("=", "_").replaceAll("/", "~");
+const until = (seconds: unknown, more: object = {}) => ({ Statement: [{ Resource: "https://d1.cloudfront.example/*",
+  Condition: { DateLessThan: { "AWS:EpochTime": seconds }, ...more } }] });
+
+test("a CloudFront custom policy says when its link expires", () => {
+  const link = (policy: unknown, rest = "&Signature=made-up&Key-Pair-Id=MADEUP") =>
+    `https://d1.cloudfront.example/shot.png?Policy=${cloudFrontPolicy(policy)}${rest}`;
+  for (const policy of [until(NOW / 1000), until(NOW / 1000, { IpAddress: { "AWS:SourceIp": "192.0.2.0/24" }, DateGreaterThan: { "AWS:EpochTime": 1 } }),
+    // Lengths that need no, one and two padding characters.
+    ...["a", "ab", "abc"].map((Id) => ({ ...until(NOW / 1000), Id }))]) {
+    const uri = link(policy);
+    assert.equal(evidenceLinkExpiry(uri), NOW, uri);
+    assert.equal(evidenceLinkProblem(uri, NOW - 1), null);
+    assert.equal(evidenceLinkProblem(uri, NOW), "expired");
+  }
+  assert.equal(evidenceLinkProblem(link(until(NOW / 1000), "&Signature=made-up&Key-Pair-Id=MADEUP&Expires=1000000001"), NOW - 1), null,
+    "the policy decides");
+  // Unreadable, malformed or partial: presented as before, never as expired.
+  const past = until(1_000_000_001);
+  for (const uri of [link("not json"), link("null"), link({}), link({ Statement: [] }), link({ Statement: [...past.Statement, ...past.Statement] }),
+    link({ Statement: past.Statement[0] }), link(until("1000000001")), link(until(-1)), link(until(60)), link(until(1.5e9 + 0.5)), link(until(1e300)),
+    link(past, ""), link(past, "&Signature=made-up"), link(past, "&Key-Pair-Id=MADEUP"), `${link(past)}&Policy=again`,
+    "https://d1.cloudfront.example/shot.png?Policy=%%%&Signature=made-up&Key-Pair-Id=MADEUP"]) {
+    assert.equal(evidenceLinkProblem(uri, NOW), null, uri);
+  }
 });
 
 test("the expiry shown for a link that failed to load does not need its signature", () => {
@@ -241,35 +269,34 @@ test("a stream holds back a query until its link ends, and says so", () => {
   assert.equal(redactor.flush(), "[redacted]", "a signed link was cut off before its signature");
 });
 
-test("the pieces of a link that stand apart from its start are known by that start", () => {
-  const texts = (before: string, runs: string[], ending = false) =>
-    signedLinkPieces(before, runs, ending).map(({ run, start, end }) => runs[run]!.slice(start, end));
-  const gcs = "https://storage.googleapis.com/b/a.png?alt=media&access_token=made0up0secret";
-  for (const link of [gcs, `https://captures.example/shot.png?${V4}`]) {
-    for (let cut = 1; cut < link.length; cut++) {
-      const before = unfinishedLink(`text ${link.slice(0, cut)}`);
-      const rest = link.slice(Math.max(cut, link.indexOf("?") + 1));
-      assert.equal(before, link.slice(0, cut));
-      assert.deepEqual(texts(before, [`${link.slice(cut)}#top, then ?a=1&b=2`]), [rest], `cut at ${cut}`);
-      const shown = [link.slice(link.indexOf("?") + 1, cut), rest].filter(Boolean);
-      const pieces = texts("", [`text ${link.slice(0, cut)}`, `${link.slice(cut)} end`]);
-      assert.equal(pieces.at(-1), rest, `split at ${cut}`);
-      // Only a parameter's bare name may be missing.
-      if (pieces.length < shown.length) assert.match(shown[0]!, /^[\w-]*$/u);
+/** What `parts` says about `pieces` pushed one after another: every part of a query, by its link's verdict now. */
+function queryParts(pieces: readonly string[], flush = false): Array<[string, boolean | null]> {
+  const redactor = new SignedUrlStreamRedactor();
+  const found = pieces.flatMap((piece) => {
+    redactor.push(piece);
+    return redactor.parts.map(({ start, end, of }) => ({ text: piece.slice(start, end), of }));
+  });
+  if (flush) redactor.flush();
+  return found.map(({ text, of }) => [text, of.signed]);
+}
+
+test("a stream says which parts of what it was given belong to a signed link's query", () => {
+  const query = "versionId=1&X-Amz-Signature=made0up0secret";
+  const text = `see https://captures.example/shot.png?${query}. And https://docs.example/a?tab=1#x end`;
+  for (let first = 1; first < text.length; first++) {
+    for (const pieces of [[text.slice(0, first), text.slice(first)], [text.slice(0, first), text.slice(first, first + 5), text.slice(first + 5)]]) {
+      const parts = queryParts(pieces, true).filter(([, signed]) => signed !== false);
+      assert.equal(parts.map(([part]) => part).join(""), query, `cut at ${first}`);
+      assert.ok(parts.every(([, signed]) => signed));
     }
   }
-  const plain = "https://captures.example/shot.png?versionId=1";
-  assert.deepEqual(texts(plain, ["23 next"], true), [], "an ordinary link");
-  assert.deepEqual(texts(plain, ["23"]), [], "an ordinary link that ended the output");
-  assert.deepEqual(signedLinkPieces(plain, ["23"], true), [{ run: 0, start: 0, end: 2, ending: true, open: true, whole: false }], "a link that may still prove to be signed");
-  assert.deepEqual(texts("", ["permission denied"], true), []);
-  assert.deepEqual(texts(`${plain}&X-Amz-`, ["Signature"], true), [], "part of a parameter's name");
-  assert.deepEqual(texts(`${plain}&X-Amz-`, ["Signature=made", "0up"], true), ["Signature=made", "0up"]);
-  assert.equal(unfinishedLink("text https://captures.example/a "), "");
-  assert.deepEqual(texts("h", ["ello ?sig=x"], true), [], "a letter that starts no link");
-  const long = unfinishedLink(`https://captures.example/${"p".repeat(40_000)}?sig=made0up`);
-  assert.ok(long.length < 100);
-  assert.deepEqual(texts(long, ["0secret end"]), ["0secret"]);
+  const link = "https://captures.example/a?versionId=1";
+  assert.deepEqual(queryParts([link, "2"]), [["versionId=1", null], ["2", null]], "it may still prove to be signed");
+  assert.deepEqual(queryParts([link, "2 end"]), [["versionId=1", false]], "it was ordinary");
+  assert.deepEqual(queryParts([link], true), [["versionId=1", false]]);
+  assert.deepEqual(queryParts([`${link}.`, " end"]), [["versionId=1", false]], "the full stop is not the link's");
+  assert.deepEqual(queryParts([`${link}&sig=x.`, " end"]), [["versionId=1&sig=x", true]]);
+  assert.deepEqual(queryParts(["https://captures.example/a", " no ?query=1"]), []);
 });
 
 test("a stream says what became of the link it stopped in, to those who took it before", () => {
@@ -317,14 +344,6 @@ test("an access token belongs to the host whose query it is in", () => {
     assert.doesNotMatch(redactSignedUrls(text), /secret/u, text);
   }
   assert.equal(redactSignedUrls(`[https://docs.example/report](${storage})`), "[https://docs.example/report](https://storage.googleapis.com/archive?[redacted])");
-});
-
-test("a link that ends some text is undecided until it ends or proves to be signed", () => {
-  const link = "https://captures.example/shot.png?versionId=1";
-  assert.deepEqual(undecidedLink(`see ${link}`), { link, query: link.indexOf("?") + 1 });
-  for (const text of [`${link} `, `${link}&sig=made0up`, "https://captures.example/shot.png?", "https://captures.example/shot", "text"]) {
-    assert.equal(undecidedLink(text), null, text);
-  }
 });
 
 test("a very long link in a stream stays redacted without being kept whole", () => {
@@ -400,5 +419,58 @@ test("every credential that authorizes an evidence link is removed from records"
     "https://diagnostics.example/report?service=a%2Fstorage.googleapis.com%2Fb&access_token=x"]) {
     assert.equal(redactSignedUrl(link), null);
     assert.equal(redactSignedUrls(link), link);
+  }
+});
+
+test("every spelling of an evidence link the server takes is found in text", () => {
+  const links = ["https:captures.example/shot.png?sig=made0up0secret", "https:/captures.example/shot.png?sig=made0up0secret",
+    "https:////captures.example/shot.png?sig=made0up0secret", "HTTPS:captures.example/shot.png?v=1&SIG=made0up0secret",
+    "https:\\\\captures.example\\new\\shot.png?sig=made0up0secret", "https:/\\captures.example\\u\\shot.png?s%69g=made0up0secret",
+    "https:storage.googleapis.com/b/a.png?access_token=made0up0secret", "https:\\storage.googleapis.com\\b\\a.png?access_token=made0up0secret",
+    "https://storage%2Egoogleapis.com/b/a.png?access_token=made0up0secret"];
+  for (const link of links) {
+    assert.ok(parseEvidenceLink(link), link);
+    assert.doesNotMatch(redactSignedUrl(link)!, /made0up/u);
+    for (const text of [link, `see ${link}, then`, JSON.stringify({ uri: link, note: "kept" }), JSON.stringify(JSON.stringify({ uri: link }))]) {
+      assert.doesNotMatch(redactSignedUrls(text), /made0up/u, text);
+      const stream = new SignedUrlStreamRedactor();
+      assert.equal([...text].map((letter) => stream.push(letter)).join("") + stream.flush(), redactSignedUrls(text));
+    }
+    assert.deepEqual(Object.keys(JSON.parse(redactSignedUrls(JSON.stringify({ uri: link, note: "kept" }))) as object), ["uri", "note"]);
+  }
+  for (const link of ["http://captures.example/a", "https://user@captures.example/a", "https://:made-up@captures.example/a", "captures.example/a", "https:"]) {
+    assert.equal(parseEvidenceLink(link), null, link);
+  }
+  assert.equal(redactSignedUrls("https://captures.example/a\\u003fsig=made0up0secret end"), "https://captures.example/a\\u003f[redacted] end");
+  assert.equal(redactSignedUrls("https://captures.example/a?X\\-Amz\\-Signature=made0up0secret end"), "https://captures.example/a?[redacted] end");
+  // A line break that JSON wrote between two links keeps them apart.
+  assert.equal(redactSignedUrls(JSON.stringify("https://docs.example/a\nhttps://storage.googleapis.com/b?access_token=made0up0secret")),
+    JSON.stringify("https://docs.example/a\nhttps://storage.googleapis.com/b?[redacted]"));
+});
+
+test("an encoded value that only mentions a signature is ordinary, and one that holds a signed link is not", () => {
+  for (const link of ["https://docs.example/search?q=example%26sig%3Dname", "https://docs.example/search?q=what%3FSignature%3D1&page=2",
+    "https://docs.example/search?q=https%3A%2F%2Fdocs.example%2F%3Fdesign%3D1", "https://docs.example/search?q=100%25&sort=sig"]) {
+    assert.equal(redactSignedUrls(`see ${link} end`), `see ${link} end`);
+    assert.equal(redactSignedUrl(link), null);
+  }
+  const signed = "https://captures.example/a?v=1&sig=made0up0secret";
+  for (const value of [signed, encodeURIComponent(signed), encodeURIComponent(encodeURIComponent(signed)), `from%20${encodeURIComponent(signed)}`,
+    encodeURIComponent(`https://proxy.example/?u=${encodeURIComponent(signed)}`)]) {
+    assert.equal(redactSignedUrls(`https://proxy.example/?a=1&u=${value} end`), "https://proxy.example/?[redacted] end");
+  }
+  assert.equal(redactSignedUrl("https://app.example/#/shot?sig=made0up0secret"), "https://app.example/#/shot?[redacted]", "in a fragment");
+});
+
+test("the signature of a link cut off anywhere is never kept, whatever comes first", () => {
+  const parameters = ["Signature=made0up", "sig=made0up", "X-Amz-Signature=made0up", "X-Goog-Signature=made0up", "versionId=1", "Expires=1999999999"];
+  for (const first of parameters) {
+    for (const second of parameters) {
+      const link = `https://captures.example/a?${first}&${second}`;
+      for (let cut = 1; cut <= link.length; cut++) {
+        const redactor = new SignedUrlStreamRedactor();
+        assert.doesNotMatch(redactor.push(link.slice(0, cut)) + redactor.flush(), /=m/u, link.slice(0, cut));
+      }
+    }
   }
 });
