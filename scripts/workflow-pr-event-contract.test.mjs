@@ -5,6 +5,7 @@ import { resolve } from "node:path";
 import { spawnSync } from "@wollipog/test-support/bounded-child-process";
 import test from "node:test";
 import vm from "node:vm";
+import { NODE_SHARDS } from "./node-shard-count.mjs";
 
 const WORKFLOWS = [
   ".github/workflows/ci.yml",
@@ -389,7 +390,8 @@ test("the required CI check aggregates parallel jobs that each own a time budget
     "unit: every line after `steps:` must belong to a step");
   const unitShards = unitHeader[1].split(",").map((value) => Number(value.trim()));
   assert.deepEqual(unitShards, unitShards.map((_, index) => index + 1), "unit: shards must be numbered consecutively");
-  assert.deepEqual(unitShards, [1, 2, 3, 4], "unit: retain the four-shard capacity envelope (#4459)");
+  assert.deepEqual(unitShards, [1, 2, 3, 4, 5], "unit: retain the five-shard capacity envelope (#5491)");
+  assert.deepEqual(unitShards, NODE_SHARDS, "workflow, timing collector and rolling inventory must agree");
   const shardArg = `--shard=\${{ matrix.shard }}/${unitShards.length}`;
   assert.ok(unit.endsWith([
     "      - name: Unit Tests",

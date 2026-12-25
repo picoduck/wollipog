@@ -253,8 +253,8 @@ successful measurement. The collector dispatches, reruns and cancels nothing.
 ### Content-Safe Test Timing
 
 Ordinary CI uses `pnpm test:ci` with the same complete Node inventory/timeouts as
-`pnpm test`, split across four `Unit Tests (n)` shard jobs. #3770 introduced three
-Node shards; #4460 increased the count to four. An additional reporter emits one
+`pnpm test`, split across five `Unit Tests (n)` shard jobs. #3770 introduced three
+Node shards; #4460 increased the count to four and #5491 to five. An additional reporter emits one
 `ci-timing-v1` JSON line per shard. Browser
 development, WebKit and production reporters emit the same schema. Existing
 reporters, retries, fail-on-flaky behavior and exit statuses remain intact.
@@ -291,11 +291,11 @@ Node test IDs hash `<fileId>:<line>:<column>:<title>`; browser test IDs hash
 `<fileId>:<JSON titlePath>`. Titles remain on the checked-out source side. These
 IDs change when source identity changes; compare only compatible suite revisions.
 
-To read projections from natural CI, select at most 17 job IDs that the same
-version-2 window collects. This covers four Node shards, ten Chromium shards,
+To read projections from natural CI, select at most 18 job IDs that the same
+version-2 window collects. This covers five Node shards, ten Chromium shards,
 WebKit, Suite Selection Shadow and the optional Windows comparison job in one
-run (16 without Windows). Repeat `--timing-job <id>` for every selected job;
-the cap is derived from `BROWSER_SHARD_COUNT` plus those seven other jobs, and
+run (17 without Windows). Repeat `--timing-job <id>` for every selected job;
+the cap is derived from `BROWSER_SHARD_COUNT`, `NODE_SHARD_COUNT` and three other jobs, and
 overflow fails loudly. For current ten-shard runs, pass `--browser-shards 10`
 explicitly; the historical default remains five:
 

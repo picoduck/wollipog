@@ -1,7 +1,7 @@
 # Node Shard Capacity, 2026-11-10
 
 Historical measurement. The [December 25 rebalance](ci-node-shards-2026-12-25.md)
-supersedes this scheduling profile and positional allocation while retaining four shards.
+supersedes this scheduling profile and positional allocation and increases capacity to five shards.
 
 Refs #4459. Source: [PR run 42915746591, attempt 1](https://github.com/picoduck/wollipog/actions/runs/42915746591/attempts/1),
 tested commit `dabb5b8943f6981034ad09339830fe39416c1bb2`. The committed

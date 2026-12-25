@@ -140,6 +140,22 @@ test("complete full evidence certifies tested target, separately from dispatch h
   assert.equal(delayed.fullCertification, null, "dispatch head never becomes the tested snapshot");
 });
 
+test("health cannot certify a four-shard run or a fifth shard without its executed tests", async () => {
+  assert.equal(UNIT_SHARDS.length, 5);
+  for (const change of ["missing", "skipped-step"]) {
+    const f = forge(), inventory = jobs();
+    const name = "Full Validation / Unit Tests (5)";
+    if (change === "missing") f.data.jobSets.set("10:1", inventory.filter(job => job.name !== name));
+    else {
+      inventory.find(job => job.name === name).steps.find(step => step.name === "Unit Tests").conclusion = "skipped";
+      f.data.jobSets.set("10:1", inventory);
+    }
+    const result = await f.collect();
+    assert.equal(result.fullCertification, null, change);
+    assert.notEqual(result.status, "passing", change);
+  }
+});
+
 test("a green delegated recovery job needs both checkout and executed-test evidence to certify health", async () => {
   for (const [name, conclusion] of [["Verify Rolling Checkout", "skipped"],
     ["Verify Recorded-Boundary Pipeline Recovery", "skipped"], ["Verify Recorded-Boundary Pipeline Recovery", null]]) {

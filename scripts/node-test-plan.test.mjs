@@ -75,7 +75,7 @@ test("CI shards partition every planned suite exactly, including new unmeasured 
     assert.throws(() => shardNodeTests(measured, shard), /Invalid Node test shard/, String(shard));
 });
 
-test("measured-load allocation removes the dominant-file imbalance across four shards", async () => {
+test("measured-load allocation removes imbalance and adds five-shard headroom", async () => {
   const files = await discoverNodeTests();
   const costs = new Map(schedulingProfile.slowestFiles.map(row => [row.file, row.durationMs]));
   assert.equal(costs.size, schedulingProfile.slowestFiles.length);
@@ -90,15 +90,15 @@ test("measured-load allocation removes the dominant-file imbalance across four s
   const previous = [...files].sort((a, b) => (oldCosts.get(b) ?? 0) - (oldCosts.get(a) ?? 0) || a.localeCompare(b, "en"));
   const snake = (plan, i) => plan.filter((_, n) => (n % 8 < 4 ? n % 8 : 7 - n % 8) === i);
   const before = Array.from({ length: 4 }, (_, i) => snake(previous, i).reduce((sum, file) => sum + (costs.get(file) ?? 0), 0));
-  const after = loads(planNodeTests(files), 4);
+  const after = loads(planNodeTests(files), 5);
   assert.ok(Math.max(...after) - Math.min(...after) < 20_000, `measured load imbalance: ${after}`);
   assert.ok(Math.max(...after) < Math.max(...before) * 0.85, `expected improvement over ${before}`);
   // Allocation is based on measured cost even if a caller supplies a different order; each
   // returned shard still preserves that caller's execution order.
   const reversed = [...planNodeTests(files)].reverse();
-  for (let i = 1; i <= 4; i++) {
-    const expected = shardNodeTests(planNodeTests(files), `${i}/4`).filter(file => costs.has(file)).sort();
-    assert.deepEqual(shardNodeTests(reversed, `${i}/4`).filter(file => costs.has(file)).sort(), expected);
+  for (let i = 1; i <= 5; i++) {
+    const expected = shardNodeTests(planNodeTests(files), `${i}/5`).filter(file => costs.has(file)).sort();
+    assert.deepEqual(shardNodeTests(reversed, `${i}/5`).filter(file => costs.has(file)).sort(), expected);
   }
 });
 

@@ -18,17 +18,17 @@ const plan = () => makeSelection({ tree, fastFiles: [], diff: { entries: [{ path
 const summary = (suite) => ({ version: 1, suite, count: 3, failed: 0, skipped: 0, cancelled: 0, unmeasured: 0, retryOnly: 0, truncated: false,
   context: { runId: "101", attempt: 1, testedSha, workflowSha: testedSha }, slowestFiles: [], slowestTests: [], reliability: { tests: [], truncated: false } });
 // Before #3770: one Node job. After it: three shards; #4459 adds a fourth.
-function input({ split = false } = {}) {
-  const node = split ? ["Unit Tests (1)", "Unit Tests (2)", "Unit Tests (3)", "Unit Tests (4)"] : ["Typecheck, Unit Tests & Bundles"];
+function input({ split = false, unitShards = 4 } = {}) {
+  const node = split ? Array.from({ length: unitShards }, (_, i) => `Unit Tests (${i + 1})`) : ["Typecheck, Unit Tests & Bundles"];
   const names = [...(split ? ["Typecheck & Bundles"] : []), ...node, ...[1, 2, 3, 4, 5].map((n) => `Browser End-to-End Tests (${n})`),
     "WebKit End-to-End Tests"];
   const jobs = names.map((name, index) => ({ id: 1010 + index, name, state: "passing", steps: [],
     testTiming: { state: "measured", summaries: name === "Typecheck & Bundles" ? []
       : name === "Browser End-to-End Tests (1)" ? [summary("browser"), summary("browser")]
         : [summary(node.includes(name) ? "node" : "browser")] } }));
-  jobs.push({ id: 1020, name: "Settings-Rows win32 Baselines / Detect Settings-Rows Changes", state: "passing", steps: [] },
-    { id: 1021, name: "Settings-Rows win32 Baselines / Compare win32 Settings-Rows Baselines", state: "skipped", steps: [] },
-    { id: 1022, name: "Suite Selection Shadow (Advisory)", state: "passing", testTiming: { summaries: [], selections: [plan()] } });
+  jobs.push({ id: 2020, name: "Settings-Rows win32 Baselines / Detect Settings-Rows Changes", state: "passing", steps: [] },
+    { id: 2021, name: "Settings-Rows win32 Baselines / Compare win32 Settings-Rows Baselines", state: "skipped", steps: [] },
+    { id: 2022, name: "Suite Selection Shadow (Advisory)", state: "passing", testTiming: { summaries: [], selections: [plan()] } });
   return { schemaVersion: 2, repository: "picoduck/wollipog", windows: [{ since: "2026-10-20T00:00:00Z", until: "2026-10-22T00:00:00Z" }],
     records: [{ repository: "picoduck/wollipog", runId: 101, attempt: 1, event: "merge_group", sha: testedSha, testedSha,
       state: "passing", createdAt: "2026-10-20T01:00:00Z", pullRequest: 123, jobs, metrics: { requiredMinutes: 30 } }] };
@@ -51,7 +51,7 @@ test("full passing results yield explicitly inferred samples with actual full ru
   assert.equal(report.certification, "none");
 });
 
-test("three- and four-shard runs retain their executed layout in advisory comparisons", () => {
+test("three-, four- and five-shard runs retain their executed layout in advisory comparisons", () => {
   const historical = input({ split: true });
   historical.records[0].jobs = historical.records[0].jobs.filter(job => job.name !== "Unit Tests (4)");
   assert.deepEqual(shadowReport(historical).gaps, []);
@@ -76,6 +76,16 @@ test("three- and four-shard runs retain their executed layout in advisory compar
   const extra = input({ split: true });
   extra.records[0].jobs.find((job) => job.name === "Typecheck & Bundles").testTiming.summaries = [summary("node")];
   assert.equal(shadowReport(extra).comparisons.length, 0, "the checks job runs no test suite");
+  const five = input({ split: true, unitShards: 5 });
+  assert.deepEqual(shadowReport(five).gaps, []);
+  assert.equal(shadowReport(five).comparisons[0].eligible, true);
+  for (const change of ["missing", "unmeasured", "failed"]) {
+    const copy = structuredClone(five), jobs = copy.records[0].jobs;
+    if (change === "missing") copy.records[0].jobs = jobs.filter(job => job.name !== "Unit Tests (2)");
+    if (change === "unmeasured") jobs.find(job => job.name === "Unit Tests (5)").testTiming.summaries = [];
+    if (change === "failed") jobs.find(job => job.name === "Unit Tests (5)").state = "failing";
+    assert.equal(shadowReport(copy).comparisons.filter(row => row.eligible).length, 0, change);
+  }
 });
 
 test("known selected failures and missed-failure candidates remain individual exact identities", () => {

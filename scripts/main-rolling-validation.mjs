@@ -9,6 +9,7 @@ import { candidateReceipt, candidatePlan, cleanCandidates, queueCandidate, valid
 
 import { isSupersededWorkerAttempt } from "./main-rolling-outcomes.mjs";
 import { BROWSER_SHARDS } from "./browser-shard-count.mjs";
+import { NODE_SHARDS } from "./node-shard-count.mjs";
 import { WORKER, workerIdentity } from "./main-rolling-identity.mjs";
 export { WORKER, workerIdentity } from "./main-rolling-identity.mjs";
 export { isSupersededWorkerAttempt } from "./main-rolling-outcomes.mjs";
@@ -26,7 +27,7 @@ const ACTIVE = ["queued", "in_progress", "waiting", "pending", "requested"];
 const LISTING_BACKOFFS = [5000, 10000, 20000, 30000];
 const LISTING_WAIT_MS = LISTING_BACKOFFS.reduce((sum, ms) => sum + ms, 0);
 // Unit-test shards appended before the aggregator (#3770), so the established positions hold.
-export const UNIT_SHARDS = [1, 2, 3, 4].map((i) => `Unit Tests (${i})`);
+export const UNIT_SHARDS = NODE_SHARDS.map((i) => `Unit Tests (${i})`);
 export const REQUIRED = [
   "Full Validation / Typecheck & Bundles",
   ...BROWSER_SHARDS.map((i) => `Full Validation / Browser End-to-End Tests (${i})`),
