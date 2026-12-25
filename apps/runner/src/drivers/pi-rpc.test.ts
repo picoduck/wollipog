@@ -989,3 +989,31 @@ test("an additive Pi Orchestrator takes the ordinary project-trust path and is n
     "an additive Pi Orchestrator with a verified bridge takes the ordinary project-trust path");
   assert.equal(run.launches[1]!.args.includes("--approve"), true);
 });
+
+// #1329: a signed link is a credential. This one is made up and nothing fetches it.
+const SIGNED_LINK = "https://made-up-bucket.example/shot.png?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=made-up%2F20260102" +
+  "&X-Amz-Date=20260102T110000Z&X-Amz-Expires=3600&X-Amz-SignedHeaders=host&X-Amz-Signature=made0up0secret";
+const SIGNED_QUERY = /made0up0secret|made-up%2F|X-Amz-/u;
+
+test("Pi tool calls are stored without a signed link's query, however its arguments are streamed (#1329)", () => {
+  const args = { command: `curl "${SIGNED_LINK}"` };
+  const json = JSON.stringify(args).replaceAll("&", "\\u0026");
+  const delta = (id: string, text: string) =>
+    ({ type: "message_update", assistantMessageEvent: { type: "toolcall_delta", contentIndex: 0, id, delta: text } });
+  const streamed = (events: SessionEventPayload[], id: string) => events
+    .map((event) => event.kind === "tool_call_update" && event.toolCallId === id && event.status === "pending" ? event.text ?? "" : "").join("");
+  for (const size of [1, 5, 40, json.length]) {
+    const pieces: object[] = [];
+    for (let at = 0; at < json.length; at += size) {
+      // Another call's stream in between never continues this one's link.
+      pieces.push(delta("call", json.slice(at, at + size)), delta("other", "ok "));
+    }
+    const events = liveEvents(callStart("call", "bash"), callStart("other", "bash"), ...pieces, executionStart("call", "bash", args),
+      { type: "tool_execution_update", toolCallId: "call", partialResult: `see ${SIGNED_LINK.slice(0, 150)}` },
+      { type: "tool_execution_end", toolCallId: "call", result: `${"x".repeat(15_900)} ${SIGNED_LINK}`, isError: false });
+    assert.doesNotMatch(JSON.stringify(events), size < 40 ? /made0up0secret|made-up%2F/u : SIGNED_QUERY, `pieces of ${size}`);
+    assert.match(streamed(events, "call"), /^\{"command":"curl \\"https:\/\/made-up-bucket\.example\/shot\.png\?.*\[redacted\]\\""\}$/u);
+    assert.equal(streamed(events, "other"), "ok ".repeat(pieces.length / 2));
+    assert.equal(statedTool(events, "call").title, 'curl "https://made-up-bucket.example/shot.png?[redacted]"');
+  }
+});

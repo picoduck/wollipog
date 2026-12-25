@@ -1,0 +1,244 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import {
+  SignedUrlStreamRedactor,
+  evidenceLinkExpiry,
+  evidenceLinkProblem,
+  redactSignedUrl,
+  redactSignedUrls,
+  signedUrlExpiry,
+  unavailableEvidence,
+  unavailableEvidenceSentence,
+} from "./signed-url.js";
+
+// Every host, bucket, account and signature here is made up, and nothing fetches any of them (#1329).
+const NOW = Date.UTC(2026, 0, 2, 12);
+const ACCOUNT = "0123456789abcdef0123456789abcdef";
+const V4 = "X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=made-up%2F20260102&X-Amz-Date=20260102T110000Z" +
+  "&X-Amz-Expires=3600&X-Amz-SignedHeaders=host&X-Amz-Signature=made0up0secret";
+
+test("an unsigned link to a private storage API carries no authorization", () => {
+  const hosts = [
+    // S3: virtual-hosted and path style, regional, legacy dash, dual-stack, FIPS, acceleration, access points.
+    "bucket.s3.amazonaws.com", "s3.amazonaws.com", "a.dotted.bucket.s3.amazonaws.com", "s3-external-1.amazonaws.com",
+    "bucket.s3.eu-west-1.amazonaws.com", "s3.eu-west-1.amazonaws.com", "bucket.s3-us-west-2.amazonaws.com",
+    "bucket.s3.dualstack.ap-southeast-2.amazonaws.com", "s3.dualstack.us-east-1.amazonaws.com",
+    "bucket.s3-fips.us-east-1.amazonaws.com", "s3-fips.dualstack.us-east-1.amazonaws.com",
+    "bucket.s3-accelerate.amazonaws.com", "bucket.s3-accelerate.dualstack.amazonaws.com",
+    "point-123456789012.s3-accesspoint.us-east-1.amazonaws.com",
+    // China and GovCloud.
+    "bucket.s3.cn-north-1.amazonaws.com.cn", "s3.dualstack.cn-northwest-1.amazonaws.com.cn",
+    "bucket.s3.us-gov-west-1.amazonaws.com", "s3-fips.us-gov-east-1.amazonaws.com",
+    // Google Cloud Storage, Azure Blob Storage and Cloudflare R2.
+    "storage.googleapis.com", "bucket.storage.googleapis.com", "a.dotted.bucket.storage.googleapis.com",
+    "account1.blob.core.windows.net", "account1.blob.core.usgovcloudapi.net", "account1.blob.core.chinacloudapi.cn",
+    "account1.z12.blob.storage.azure.net", "account1-secondary.blob.core.windows.net",
+    `${ACCOUNT}.r2.cloudflarestorage.com`, `bucket.${ACCOUNT}.eu.r2.cloudflarestorage.com`,
+  ];
+  for (const host of hosts) {
+    for (const query of ["", "?versionId=1", "?x-id=GetObject&response-content-type=image%2Fpng", "#top"]) {
+      assert.equal(evidenceLinkProblem(`https://${host}/path/shot.png${query}`, NOW), "no_authorization", host + query);
+    }
+  }
+  assert.equal(evidenceLinkProblem("https://BUCKET.S3.Amazonaws.COM./shot.png", NOW), "no_authorization",
+    "host names ignore case and a trailing dot");
+});
+
+test("a host that is not exactly a private storage API is not judged", () => {
+  const hosts = [
+    // Look-alikes: the storage host as a prefix, a suffix without its dot, a path, a query and user info.
+    "s3.amazonaws.com.evil.example", "bucket.s3.us-east-1.amazonaws.com.evil.example", "nots3.amazonaws.com",
+    "storage.googleapis.com.evil.example", "mystorage.googleapis.com", "account1.blob.core.windows.net.evil.example",
+    `${ACCOUNT}.r2.cloudflarestorage.com.evil.example`, "evil.example/s3.amazonaws.com", "evil.example?host=s3.amazonaws.com",
+    "s3.amazonaws.com@evil.example", "s3.amazonaws.com.cn.example", "s3-evil.amazonaws.com",
+    // Public, or signed another way.
+    "bucket.s3-website-us-east-1.amazonaws.com", "bucket.s3-website.eu-central-1.amazonaws.com",
+    "d111111abcdef8.cloudfront.net", "pub-0123.r2.dev", "storage.cloud.google.com", "account1.z6.web.core.windows.net",
+    "ec2.us-east-1.amazonaws.com", "console.aws.amazon.com", "captures.example", "account1.file.core.windows.net",
+    "bucket.s3.amazonaws.com:8443",
+  ];
+  for (const host of hosts) assert.equal(evidenceLinkProblem(`https://${host}/shot.png`, NOW), null, host);
+  assert.equal(evidenceLinkProblem("not a url", NOW), null);
+});
+
+test("a signed link works until its own expiry, on any host", () => {
+  const queries = [
+    "X-Amz-Signature=s&X-Amz-Date=20260102T110000Z&X-Amz-Expires=3600",
+    "X-Goog-Signature=s&X-Goog-Date=20260102T110000Z&X-Goog-Expires=3600",
+    `Signature=s&Expires=${NOW / 1000}`,
+    "sig=s&se=2026-01-02T12%3A00%3A00Z",
+    "sig=s&se=2026-01-02T12:00Z",
+    "sig=s&se=2026-01-02T14:00:00%2B02:00",
+  ];
+  for (const query of queries) {
+    for (const host of ["captures.example", "bucket.s3.amazonaws.com", "account1.blob.core.windows.net"]) {
+      const uri = `https://${host}/shot.png?${query}`;
+      assert.equal(evidenceLinkExpiry(uri), NOW, uri);
+      assert.equal(evidenceLinkProblem(uri, NOW - 1), null, uri);
+      assert.equal(evidenceLinkProblem(uri, NOW), "expired", uri);
+    }
+  }
+  assert.equal(evidenceLinkExpiry("https://captures.example/a?sig=s&se=2026-01-02"), Date.UTC(2026, 0, 2));
+});
+
+test("a partial, malformed or ambiguous signature is not judged", () => {
+  const queries = [
+    "X-Amz-Date=20200101T000000Z&X-Amz-Expires=60",
+    "X-Amz-Signature=&X-Amz-Date=20200101T000000Z&X-Amz-Expires=60",
+    "X-Amz-Signature=s",
+    "X-Amz-Signature=s&X-Amz-Date=garbage&X-Amz-Expires=60",
+    "X-Amz-Signature=s&X-Amz-Date=20201399T000000Z&X-Amz-Expires=60",
+    "X-Amz-Signature=s&X-Amz-Date=20200101T000000Z&X-Amz-Expires=-60",
+    "X-Amz-Signature=s&X-Amz-Date=20200101T000000Z&X-Amz-Expires=60&X-Amz-Expires=999999999",
+    "X-Goog-Signature=s&X-Amz-Date=20200101T000000Z&X-Amz-Expires=60",
+    "Signature=s&Expires=60",
+    "Signature=s&Expires=soon",
+    "Signature=s&Policy=eyJ9&Key-Pair-Id=K",
+    "Expires=1000000001",
+    "AWSAccessKeyId=made-up",
+  ];
+  for (const query of queries) {
+    for (const host of ["bucket.s3.amazonaws.com", "captures.example"]) {
+      assert.equal(evidenceLinkProblem(`https://${host}/shot.png?${query}`, NOW), null, `${host} ${query}`);
+    }
+  }
+  for (const query of ["sig=s", "sig=s&se=2020-01-01T00:00", "sig=s&se=soon", "se=2020-01-01", "sv=2024-11-04"]) {
+    assert.equal(evidenceLinkProblem(`https://account1.blob.core.windows.net/c/shot.png?${query}`, NOW), null, query);
+  }
+  assert.equal(evidenceLinkProblem("https://storage.googleapis.com/b/shot.png?access_token=made-up", NOW), null);
+});
+
+test("the expiry shown for a link that failed to load does not need its signature", () => {
+  assert.equal(signedUrlExpiry("https://b.example/a.png?X-Goog-Date=20260101T120000Z&X-Goog-Expires=60"), Date.UTC(2026, 0, 1, 12, 1));
+  assert.equal(signedUrlExpiry("https://b.example/a.png?X-Amz-Date=garbage&X-Amz-Expires=60"), null);
+  assert.equal(signedUrlExpiry("not a url"), null);
+});
+
+test("unavailable evidence is listed by id and reason, and an artifact is never judged by its link", () => {
+  const evidence = [
+    { evidenceId: "usable", uri: "https://captures.example/a.png" },
+    { evidenceId: "private", uri: "https://bucket.s3.amazonaws.com/a.png" },
+    { evidenceId: "artifact", artifactId: "art_1", uri: "https://bucket.s3.amazonaws.com/a.png" },
+    { evidenceId: "expired", uri: `https://captures.example/a.png?${V4}` },
+  ];
+  assert.deepEqual(unavailableEvidence(evidence, NOW),
+    [{ evidenceId: "private", reason: "no_authorization" }, { evidenceId: "expired", reason: "expired" }]);
+  assert.equal(unavailableEvidenceSentence(2, 5), "2 of 5 evidence items were unavailable when this was decided.");
+  assert.equal(unavailableEvidenceSentence(1, 5), "1 of 5 evidence items was unavailable when this was decided.");
+  assert.equal(unavailableEvidenceSentence(1, 1), "The evidence item was unavailable when this was decided.");
+  assert.equal(unavailableEvidenceSentence(0, 5), null);
+});
+
+test("a signed link in text loses its query and nothing else", () => {
+  const link = `https://captures.example/shot.png?${V4}`;
+  const cut = "https://captures.example/shot.png?[redacted]";
+  const cases: Array<[string, string]> = [
+    [`curl -o a.png '${link}' && ls`, `curl -o a.png '${cut}' && ls`],
+    [`curl "${link}#top"`, `curl "${cut}#top"`],
+    [`See ${link}. Then (${link}), [x](${link})`, `See ${cut}. Then (${cut}), [x](${cut})`],
+    [`<img src="${link.replaceAll("&", "&amp;")}">`, `<img src="${cut}">`],
+    ["https://a.example/?sig=s https://b.example/?Signature=s\nhttps://c.example/?x-goog-signature=s",
+      "https://a.example/?[redacted] https://b.example/?[redacted]\nhttps://c.example/?[redacted]"],
+    // A signed link carried inside another link's query.
+    [`https://proxy.example/?u=${encodeURIComponent(link)}`, "https://proxy.example/?[redacted]"],
+  ];
+  for (const [text, expected] of cases) {
+    assert.equal(redactSignedUrls(text), expected);
+    assert.equal(redactSignedUrls(expected), expected, "a second pass changes nothing");
+  }
+  for (const text of [
+    "https://captures.example/shot.png?versionId=1&design=2&assignature=3",
+    "X-Amz-Signature=made0up0secret with no link",
+    "git log --format='%h?sig=1'",
+    "",
+  ]) assert.equal(redactSignedUrls(text), text);
+});
+
+test("a signed link inside escaped JSON is redacted and the JSON still parses", () => {
+  const link = `https://captures.example/shot.png?${V4}`;
+  const once = JSON.stringify({ cmd: `curl "${link}"`, note: `line\n${link}\nnext`, count: 1 });
+  const shapes: Array<[string, (text: string) => unknown]> = [
+    [once, JSON.parse],
+    [once.replaceAll("&", "\\u0026").replaceAll("/", "\\/"), JSON.parse],
+    [JSON.stringify(once.replaceAll("&", "\\u0026")), (text) => JSON.parse(JSON.parse(text) as string)],
+    [once.replaceAll("\\\"", "\\u0022").replaceAll("\\n", "\\u000A"), JSON.parse],
+  ];
+  const expected = {
+    cmd: 'curl "https://captures.example/shot.png?[redacted]"',
+    note: "line\nhttps://captures.example/shot.png?[redacted]\nnext",
+    count: 1,
+  };
+  for (const [text, parse] of shapes) {
+    const redacted = redactSignedUrls(text);
+    assert.doesNotMatch(redacted, /made0up0secret|X-Amz/u, text);
+    assert.deepEqual(parse(redacted), expected, text);
+  }
+});
+
+test("a stream cut anywhere never shows a signature, and keeps the text around the link", () => {
+  const link = `https://captures.example/shot.png?${V4}`;
+  const texts = [
+    `before '${link}' after https://captures.example/?plain=1 end`,
+    JSON.stringify({ cmd: `curl "${link}"`, next: "kept" }).replaceAll("&", "\\u0026"),
+    "https://account1.blob.core.windows.net/c/a.png?sp=r&st=2026-01-01T00:00:00Z&se=2026-01-02T00:00:00Z&sv=2024-11-04&sr=b&sig=made0up0secret\nend",
+    "https://captures.example/a.png?Expires=1767225600&Signature=made0up0secret&Key-Pair-Id=K end",
+  ];
+  for (const text of texts) {
+    const whole = redactSignedUrls(text);
+    const suffix = whole.slice(whole.lastIndexOf("[redacted]") + "[redacted]".length);
+    const prefix = whole.slice(0, whole.indexOf("?") + 1);
+    const check = (pieces: string[]) => {
+      const redactor = new SignedUrlStreamRedactor();
+      const out = pieces.map((piece) => redactor.push(piece)).join("");
+      const label = JSON.stringify(pieces.map((piece) => piece.slice(-20)));
+      assert.doesNotMatch(out, /secret|made-up/u, label);
+      assert.ok(out.startsWith(prefix) && out.endsWith(suffix), `${label}: ${out}`);
+    };
+    check([text]);
+    check([...text]);
+    for (let first = 1; first < text.length; first++) {
+      check([text.slice(0, first), text.slice(first)]);
+      check([text.slice(0, first), text.slice(first, first + 7), text.slice(first + 7)]);
+    }
+  }
+});
+
+test("a stream without a signed link is returned exactly as it arrived", () => {
+  const text = "see https://captures.example/search?q=a&page=2\\nand 'https://x.example/?design=1&se=x' http";
+  for (const size of [1, 2, 3, 7, 50]) {
+    const redactor = new SignedUrlStreamRedactor();
+    let out = "";
+    for (let at = 0; at < text.length; at += size) out += redactor.push(text.slice(at, at + size));
+    assert.equal(out, text);
+  }
+});
+
+test("a very long link in a stream stays redacted without being kept whole", () => {
+  const redactor = new SignedUrlStreamRedactor();
+  let out = redactor.push(`https://captures.example/a?${V4}`);
+  for (let index = 0; index < 40; index++) out += redactor.push("z".repeat(1000));
+  assert.equal(out + redactor.push(" end"), "https://captures.example/a?[redacted] end");
+  const late = new SignedUrlStreamRedactor();
+  out = late.push(`https://captures.example/a?q=${"z".repeat(20_000)}`);
+  out += late.push("&X-Amz-Signa") + late.push("ture=made0up0secret");
+  assert.doesNotMatch(out, /made0up0secret/u);
+});
+
+test("links are read in time linear in their length", () => {
+  const started = performance.now();
+  for (const text of [
+    "\\".repeat(200_000), `https://a.example/?${"\\".repeat(200_000)}`, `https://a.example/?${"'".repeat(200_000)}`,
+    `https://a.example/?${"&a=".repeat(70_000)}`, "https://".repeat(25_000), `https://a.example/?x${".".repeat(200_000)}z`,
+    "https:/\\".repeat(25_000), `https:${"\\".repeat(200_000)}`,
+  ]) {
+    redactSignedUrls(text);
+    new SignedUrlStreamRedactor().push(text);
+  }
+  assert.ok(performance.now() - started < 5_000, `${performance.now() - started} ms`);
+});
+
+test("one link's query is replaced and marked, or it is left for the caller", () => {
+  assert.equal(redactSignedUrl(`https://user:made-up@captures.example/a.png?${V4}#x`), "https://captures.example/a.png?[redacted]");
+  assert.equal(redactSignedUrl("https://captures.example/a.png?v=1"), null);
+  assert.equal(redactSignedUrl("not a url"), null);
+});

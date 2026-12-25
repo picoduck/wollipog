@@ -5996,3 +5996,20 @@ test("Codex background observations require current owned thread evidence and ne
   } finally { h.driver.dispose(); }
   assert.equal(changes.at(-1), false);
 });
+
+// #1329: a signed link is a credential. This one is made up and nothing fetches it.
+const SIGNED_LINK = "https://made-up-bucket.example/shot.png?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=made-up%2F20260102" +
+  "&X-Amz-Date=20260102T110000Z&X-Amz-Expires=3600&X-Amz-SignedHeaders=host&X-Amz-Signature=made0up0secret";
+const SIGNED_QUERY = /made0up0secret|made-up%2F|X-Amz-/u;
+
+test("Codex commands and output are stored without a signed link's query (#1329)", () => {
+  const h = makeHarness();
+  const command = `curl -o shot.png '${SIGNED_LINK}'`;
+  const item = { type: "commandExecution", id: "c1", command };
+  h.onItem(item, false);
+  h.onItem({ ...item, exitCode: 0, aggregatedOutput: `${"x".repeat(1_800)} ${SIGNED_LINK} done` }, true);
+  assert.deepEqual(h.events.map((event) => event.kind), ["tool_call", "tool_call_update", "command_output"]);
+  assert.doesNotMatch(JSON.stringify(h.events), SIGNED_QUERY);
+  assert.equal((h.events[0] as { title: string }).title, "$ curl -o shot.png 'https://made-up-bucket.example/shot.png?[redacted]'");
+  assert.ok((h.events[2] as { text: string }).text.endsWith("https://made-up-bucket.example/shot.png?[redacted] done"));
+});

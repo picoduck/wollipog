@@ -25,6 +25,7 @@ import type {
   GovernanceAuditOutcome,
   GovernanceAuditStage,
 } from "@wollipog/protocol";
+import { unavailableEvidenceSentence } from "@wollipog/protocol";
 import type { DecisionActor, DecisionOutcome } from "./decision-record.js";
 import { isCollapsibleWorkItem, type TimelineItem } from "./timeline.js";
 
@@ -154,6 +155,14 @@ const HUMAN_DECISION_KINDS: ReadonlySet<ApprovalKind> = new Set<ApprovalKind>([
   ...GUARDRAIL_KINDS,
 ]);
 
+/** What a denial records about evidence that could not be opened then (#1329): a fact about that moment,
+ * not why it was denied. Empty when all of it could be, or when an older server did not judge it. */
+function unavailableEvidenceDetail({ workflowDecision }: GovernanceAuditEntry): string[] {
+  const sentence = unavailableEvidenceSentence(workflowDecision?.evidenceUnavailable?.length ?? 0,
+    workflowDecision?.evidenceReferences?.length ?? 0);
+  return sentence ? [sentence] : [];
+}
+
 /**
  * What a person decided (#2213), in the `requestDecision` vocabulary: Allowed, Rejected, Answered
  * or Dismissed (a sign-in action they chose is Resolved, since nothing was allowed). Only the
@@ -182,7 +191,8 @@ export function humanDecisionPresentation(entry: GovernanceAuditEntry): Governan
         ? { outcome: "resolved", actor, detail: "A sign-in action was chosen." }
         : { outcome: "allowed", actor, detail: "The request was allowed." };
     case "denied":
-      return question ? null : { outcome: "rejected", actor, detail: "The request was rejected." };
+      return question ? null : { outcome: "rejected", actor,
+        detail: ["The request was rejected.", ...unavailableEvidenceDetail(entry)].join(" ") };
     case "answered":
       return question ? { outcome: "answered", actor, detail: "The question was answered." } : null;
     case "dismissed":

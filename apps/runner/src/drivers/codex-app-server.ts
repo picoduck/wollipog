@@ -15,6 +15,7 @@
 import {
   ASSISTANT_MCP_SERVER_NAME,
   DEFAULT_QUESTION_FREE_TEXT_MAX_LENGTH,
+  redactSignedUrls,
   type AgentCapabilities,
   type AgentQuestion,
   type AgentSlashCommand,
@@ -3099,7 +3100,7 @@ export class CodexAppServerDriver implements Driver {
         const skill = codexCommandSkillName(item.commandActions, item.cwd ?? this.cwd, this.skillPaths,
           this.providerSharesHostFilesystem());
         if (skill == null) {
-          this.emitTool(id, `$ ${truncate(String(item.command ?? ""), 80)}`, "execute", status, parentToolUseId,
+          this.emitTool(id, `$ ${truncate(redactSignedUrls(String(item.command ?? "")), 80)}`, "execute", status, parentToolUseId,
             undefined, exitCode);
         } else if (this.seenItems.has(id) && !this.seenItems.has(`skill:${id}`)) {
           // The catalog landed after this command started as a plain row. A repeated tool_call
@@ -3122,7 +3123,7 @@ export class CodexAppServerDriver implements Driver {
         if (completed && out) {
           this.cb.onEvent({
             kind: "command_output",
-            text: truncate(String(out), 2000),
+            text: truncate(redactSignedUrls(String(out)), 2000),
             ...(parentToolUseId ? { parentToolUseId } : {}),
           });
         }

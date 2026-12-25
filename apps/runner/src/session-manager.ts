@@ -29,6 +29,7 @@ import { proveWorktreePatchDelivery, type CampaignDeliveredPullRequest, type Wor
 import { gitlabIssueOrigin } from "./gitlab-issue-closure.js";
 import { gitlabIssuePublication, inspectGitlabPublisher } from "./gitlab-issue-publication.js";
 import { validGitlabPublisher } from "@wollipog/protocol";
+import { withoutSignedQueries } from "./tool-event-redaction.js";
 import type { IssuePublicationSteps } from "./forge-decision-action.js";
 import { contextGlabRunner, type GlabRunner } from "./campaign-gitlab-status.js";
 import { gitlabMergePreflight } from "./gitlab-merge-preflight.js";
@@ -27008,7 +27009,8 @@ export class SessionManager {
   /** Persist/relay first, then enforce against the same normalized event stream every dashboard
    * sees. Cancellation is best-effort at the first observable threshold event; the tripped flag
    * keeps the session idle and holds its queue until an explicit v47 re-arm arrives. */
-  private onDriverEvent(sessionId: string, payload: SessionEventPayload): void {
+  private onDriverEvent(sessionId: string, event: SessionEventPayload): void {
+    const payload = withoutSignedQueries(event);
     const entry = this.active.get(sessionId);
     if (entry?.historyIntegrityFailure) return;
     if (entry?.running && payload.kind === "error") {

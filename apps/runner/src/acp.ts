@@ -48,6 +48,7 @@ import type {
 import {
   ANTIGRAVITY_AUTO_MODE,
   ANTIGRAVITY_FULL_PERMISSIONS_MODE,
+  SignedUrlStreamRedactor,
   validateQuestionAnswers,
   type AcpRuntimeCapabilities, type AcpSessionContextConfig, type AgentCapabilities, type AgentContext,
   type AgentSlashCommand, type PermissionOption, type PromptImage, type SessionConfig, type SessionEventPayload,
@@ -209,7 +210,7 @@ export class AcpClient {
   private readonly providerTurnResponseSettleMs: number;
   private readonly filesystem: AcpFilesystemService;
   private readonly terminals: AcpTerminalService;
-  private readonly terminalEventOutput = new Map<string, { cursor: number }>();
+  private readonly terminalEventOutput = new Map<string, { cursor: number; redactor: SignedUrlStreamRedactor }>();
   private readonly kill: typeof killTree;
   /** Wollipog's Full Permissions Mode for Antigravity, as T3 Code runs full access: agy stays in its
    * Default mode and this client approves each request it sends, so the mode changes between turns
@@ -1579,9 +1580,11 @@ export class AcpClient {
       const previous = this.terminalEventOutput.get(item.terminalId);
       const delta = terminalOutputDelta(previous?.cursor, snapshot);
       if (delta === null) continue;
-      this.terminalEventOutput.set(item.terminalId, { cursor: snapshot.cursor });
+      const redactor = previous?.redactor ?? new SignedUrlStreamRedactor();
+      this.terminalEventOutput.set(item.terminalId, { cursor: snapshot.cursor, redactor });
+      const text = redactTerminalOutput(redactor, delta);
       if (!delta || embedded.includes(delta) || embedded.includes(snapshot.output)) continue;
-      for (const chunk of utf8Chunks(delta, 64 * 1024)) {
+      for (const chunk of utf8Chunks(text, 64 * 1024)) {
         this.ev.onEvent({ kind: "command_output", text: chunk });
       }
     }
@@ -1891,18 +1894,28 @@ function utf8Chunks(text: string, maxBytes: number): string[] {
   return chunks;
 }
 
+const TERMINAL_OUTPUT_TRUNCATED = "[terminal output truncated]\n";
+
+/** The next piece of one terminal's output without the query of any signed link (#1329). Output whose
+ * start was dropped can begin inside a link. */
+function redactTerminalOutput(redactor: SignedUrlStreamRedactor, delta: string): string {
+  if (!delta.startsWith(TERMINAL_OUTPUT_TRUNCATED)) return redactor.push(delta);
+  redactor.resume();
+  return TERMINAL_OUTPUT_TRUNCATED + redactor.push(delta.slice(TERMINAL_OUTPUT_TRUNCATED.length));
+}
+
 export function terminalOutputDelta(
   previousCursor: number | undefined,
   snapshot: Pick<TerminalOutputResponse, "output" | "truncated"> & { cursor: number },
 ): string | null {
   if (previousCursor !== undefined && snapshot.cursor <= previousCursor) return null;
   if (previousCursor === undefined) {
-    return `${snapshot.truncated ? "[terminal output truncated]\n" : ""}${snapshot.output}`;
+    return `${snapshot.truncated ? TERMINAL_OUTPUT_TRUNCATED : ""}${snapshot.output}`;
   }
   const current = Buffer.from(snapshot.output, "utf8");
   const newBytes = snapshot.cursor - previousCursor;
   if (newBytes >= current.length) {
-    return `${snapshot.truncated ? "[terminal output truncated]\n" : ""}${snapshot.output}`;
+    return `${snapshot.truncated ? TERMINAL_OUTPUT_TRUNCATED : ""}${snapshot.output}`;
   }
   let start = Math.max(0, current.length - newBytes);
   while (start < current.length && (current[start]! & 0xc0) === 0x80) start += 1;

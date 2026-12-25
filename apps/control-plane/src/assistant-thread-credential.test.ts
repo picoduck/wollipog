@@ -25,6 +25,7 @@ import {
   type AssistantThread,
   type CampaignBudgetAuthority,
   type ControlPlaneToRunner,
+  type WorkflowDecisionView,
 } from "@wollipog/protocol";
 import { AssistantProxies } from "../../runner/src/assistant-proxy.js";
 import { runAssistantMcp } from "../../runner/src/assistant-mcp.js";
@@ -408,6 +409,42 @@ test("Assistant approval leaves external and video evidence with the owner", asy
     const refused = await call("assistant_decision_resolve", args);
     assert.match(refused.content[0].text, /cannot inspect evidence "external", "video"/u);
     assert.equal(h.db.workflowDecisionByOccurrence(args.occurrenceId)?.status, "pending");
+  } finally { await h.close(); }
+});
+
+test("an Assistant reads another session's signed evidence link without its query, marked as redacted (#1329)", async () => {
+  const h = await harness();
+  try {
+    const { call, resolution, thread } = await assistantUiEvidenceFixture(h);
+    // Made up; nothing fetches it.
+    const uri = "https://evidence.example/preview.png?X-Amz-Date=20260102T110000Z&X-Amz-Signature=made-up-secret";
+    const asked = h.svc.createWorkflowDecision("evidence-child", { requestId: "signed", resourceKey: "signed",
+      resourceSnapshot: { category: "ui_evidence_approval", evidence: [{ evidenceId: "external", uri, sha256: "a".repeat(64) }] } });
+    assert.ok(asked.ok && asked.data, asked.error ?? "decision refused");
+    const { outcome: _outcome, reason: _reason, resourceDigest: _digest, ...coordinates } = resolution;
+    const redacted = { evidenceId: "external", uri: "https://evidence.example/preview.png?[redacted]", uriRedacted: true, sha256: "a".repeat(64) };
+    const read = (await call("assistant_decision_get", { ...coordinates, occurrenceId: asked.data.occurrenceId })).content[0].text as string;
+    const seen = (JSON.parse(read) as { decision: WorkflowDecisionView }).decision;
+    assert.ok(seen.resourceSnapshot.category === "ui_evidence_approval");
+    assert.deepEqual(seen.resourceSnapshot.evidence, [redacted]);
+    assert.equal(seen.resourceDigest, asked.data.resourceDigest, "the digest stays the stored one");
+    assert.doesNotMatch(read, /made-up-secret|X-Amz/u);
+    const stored = h.db.workflowDecisionByOccurrence(asked.data.occurrenceId)!.resourceSnapshot;
+    assert.ok(stored.category === "ui_evidence_approval" && stored.evidence[0]!.uri === uri, "the stored snapshot is unchanged");
+
+    // An Assistant's denial records what could not be opened then, like a person's.
+    const unusable = { category: "ui_evidence_approval", evidence: [
+      { evidenceId: "external", uri: "https://made-up-bucket.s3.amazonaws.com/preview.png", sha256: "a".repeat(64) }] };
+    h.db.raw().prepare("UPDATE workflow_decisions SET resource_snapshot=? WHERE occurrence_id=?")
+      .run(JSON.stringify(unusable), asked.data.occurrenceId);
+    const path = `/api/assistant-threads/${thread.id}/delegation`;
+    assert.equal((await h.ownerCall("PUT", path, { revision: 1, grant: {
+      categories: ["ui_evidence_approval"], projects: "all", campaigns: "all", expiresAt: null } })).status, 200);
+    const denied = await call("assistant_decision_resolve", { ...coordinates, occurrenceId: asked.data.occurrenceId,
+      resourceDigest: asked.data.resourceDigest, outcome: "deny", reason: "The link cannot be opened." });
+    assert.equal(denied.isError, undefined, denied.content[0].text);
+    assert.deepEqual(h.db.workflowDecisionByOccurrence(asked.data.occurrenceId)!.evidenceUnavailable,
+      [{ evidenceId: "external", reason: "no_authorization" }]);
   } finally { await h.close(); }
 });
 

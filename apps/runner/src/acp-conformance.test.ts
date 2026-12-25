@@ -1132,6 +1132,35 @@ test("mock ACP agent maps a referenced terminal once and suppresses agent-embedd
   }
 });
 
+test("terminal output cut anywhere is stored without a signed link's query (#1329)", () => {
+  // A signed link is a credential. This one is made up and nothing fetches it.
+  const link = "https://made-up-bucket.example/shot.png?X-Amz-Credential=made-up%2F20260102&X-Amz-Signature=made0up0secret";
+  const emitted = (output: string, cuts: number[], truncated = false) => {
+    const texts: string[] = [];
+    let cursor = 0;
+    const client = {
+      sessionId: "s", terminalEventOutput: new Map(),
+      terminals: { snapshot: () => ({ output: output.slice(0, cursor), cursor, truncated }) },
+      ev: { onEvent: (event: SessionEventPayload) => { if (event.kind === "command_output") texts.push(event.text); } },
+    };
+    for (const cut of [...cuts, output.length]) {
+      cursor = cut;
+      (AcpClient.prototype as unknown as { emitTerminalOutputs(content: object[]): void })
+        .emitTerminalOutputs.call(client, [{ type: "terminal", terminalId: "t" }]);
+    }
+    return texts.join("");
+  };
+  const output = `got ${link} and\nmore`;
+  for (let cut = 1; cut < output.length; cut++) {
+    const text = emitted(output, [cut, Math.min(cut + 9, output.length - 1)]);
+    assert.doesNotMatch(text, /up0secret|made-up%2F/u, `cut at ${cut}`);
+    assert.ok(text.startsWith("got https://made-up-bucket.example/shot.png?") && text.endsWith(" and\nmore"), text);
+  }
+  assert.equal(emitted("&X-Amz-Signature=made0up0secret end", [], true), "[terminal output truncated]\n[redacted] end",
+    "output whose start was dropped inside a link");
+  assert.equal(emitted("plain ?a=1&b=2 end", [], true), "[terminal output truncated]\nplain ?a=1&b=2 end");
+});
+
 async function fixture(name: string): Promise<{ result: unknown }> {
   return JSON.parse(await readFile(new URL(name, fixtures), "utf8")) as { result: unknown };
 }

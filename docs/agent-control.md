@@ -2317,6 +2317,49 @@ as blocked with its media type and no link, so it cannot be marked reviewed; Den
 the control plane refuses a human approval of such a decision. One already approved before the check
 can still be consumed with its unchanged snapshot.
 
+**A link that cannot be opened is unavailable evidence, not a working link (#1329).** An item with no
+artifact is judged by its link's host, its query string and the clock; nothing is ever fetched. It is
+unavailable when:
+
+- its host is a private storage API and its query holds none of the parameters that authorize a
+  request there. Hosts are matched exactly: the Amazon S3 REST endpoints (virtual-hosted or path
+  style; regional, dual-stack, FIPS, acceleration and access points; the commercial, China and
+  GovCloud partitions), `storage.googleapis.com`, Azure `*.blob.core.*`, and the Cloudflare R2 S3
+  API; or
+- on any host, it carries a signature whose own readable expiry has passed.
+
+Every other link is presented as before, including one whose signature is partial, malformed or of an
+unknown kind, S3 website endpoints, `r2.dev` and custom domains.
+
+A new request with such an item is refused, naming the item, the field and the reason, never the link:
+attach the capture as a Session artifact, or use a signed link that has not expired. Repeating a
+request that is already stored still returns its decision. The control plane judges every link again,
+by its own clock, when an approval arrives: it refuses the approval and leaves the decision pending.
+Deny always works. The review card marks the item Unavailable with its reason, offers no link and no
+Reviewed mark, and changes on its own when a link expires while it is open.
+
+**A public object in one of these storage services reads the same as a private one**, because the two
+cannot be told apart without a request. So a pending decision whose only copy of a capture is an
+unsigned link to a public storage object can no longer be approved: deny it, and ask for the capture
+as a Session artifact or behind a signed link. A decision that was already approved is still consumed
+with its unchanged snapshot, and no stored snapshot or digest changes.
+
+A denial records which items were unavailable when it was made (`evidenceUnavailable`: evidence ids
+with `no_authorization` or `expired`) on the decision and in audit, whoever denied it. The requester's
+outcome message and Decision History state it as a fact at that time, never as the reason for the
+denial. The list is empty when every item could be opened, and absent on a decision that was denied
+before this was recorded or by an older control plane. An older web client shows its card as before
+and gets the refusal as its error message.
+
+**Signed links stay out of records.** A signed link's query is a credential. The runner removes it from
+the recorded text of tool calls and their results, including imported transcripts, and leaves the rest
+of the link with `?[redacted]`; what is sent to a tool, provider or forge is unchanged, and so are
+approval requests, the commands and receipts approvals are proven by, agent messages, file diffs and
+worktree setup output. Agents that read another session's UI evidence decision get such links the same
+way, marked `uriRedacted: true`, with the stored `resourceDigest`; the requester still reads its own
+exact snapshot, and people still get the link. History that is already stored is not rewritten, and an
+older runner records tool text as it did.
+
 **Reviewing artifact evidence requires HTTPS or localhost.** Browsers provide SubtleCrypto, which
 the digest check needs, only in a secure context: an HTTPS page, or `localhost` on the machine that
 runs Wollipog. On any other page, such as `http://<LAN or Tailscale IP>:4317` opened from a phone,

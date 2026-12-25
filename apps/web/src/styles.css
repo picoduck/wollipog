@@ -5123,6 +5123,13 @@ body.shell-dock-dragging * {
     column-gap: var(--space-2);
   }
 }
+/* On a phone, four tiles leave a frame narrower than the word "Unavailable" (#1329). */
+@container ev-body (max-width: 479px) {
+  .request-card[data-presentation="dock"] .ev-grid:has(.ev-tile[data-state="unavailable"]) {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+.ev-tile[data-state="unavailable"] .ev-blocked-label { flex-wrap: wrap; justify-content: center; }
 .ev-cell { min-width: 0; }
 .ev-tile {
   display: grid;

@@ -6063,3 +6063,33 @@ test("Claude revoked OAuth recovery survives generic structured permission statu
   assert.equal(h.authenticationFailures,1);
   assert.doesNotMatch(JSON.stringify([h.events,h.stderr,h.driver.lastTurnError()]),/synthetic-secret/);
 });
+
+// #1329: a signed link is a credential. This one is made up and nothing fetches it.
+const SIGNED_LINK = "https://made-up-bucket.example/shot.png?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=made-up%2F20260102" +
+  "&X-Amz-Date=20260102T110000Z&X-Amz-Expires=3600&X-Amz-SignedHeaders=host&X-Amz-Signature=made0up0secret";
+const SIGNED_QUERY = /made0up0secret|made-up%2F|X-Amz-/u;
+
+test("Claude tool calls and results are stored without a signed link's query, and approvals keep it (#1329)", () => {
+  const h = makeHarness();
+  // Long enough that shortening first would cut the signature off and leave the rest of the query.
+  const command = `curl -o "${"a".repeat(150)}.png" "${SIGNED_LINK}"`;
+  h.feed({ type: "assistant", message: { content: [
+    { type: "tool_use", id: "t1", name: "Bash", input: { command, description: "Fetch" } },
+    { type: "tool_use", id: "t2", name: "Bash", input: { command: `curl ${SIGNED_LINK}` } },
+    { type: "tool_use", id: "t3", name: "Skill", input: { skill: "look", args: SIGNED_LINK } },
+  ] } });
+  h.feed({ type: "user", message: { content: [
+    { type: "tool_result", tool_use_id: "t1", content: `${"x".repeat(300)} ${SIGNED_LINK} done` }] } });
+  const tools = h.events.filter((event) => event.kind === "tool_call" || event.kind === "tool_call_update");
+  assert.equal(tools.length, 4);
+  assert.doesNotMatch(JSON.stringify(tools), SIGNED_QUERY);
+  assert.equal((tools[1] as { title: string }).title, "Bash: curl https://made-up-bucket.example/shot.png?[redacted]");
+  assert.equal((tools[1] as { text: string }).text, JSON.stringify({ command: "curl https://made-up-bucket.example/shot.png?[redacted]" }));
+
+  // An ask only means something while the process is alive.
+  (h.driver as any).child = { stdin: { write: () => {} } };
+  h.feed({ type: "control_request", request_id: "ask", request: { subtype: "can_use_tool", tool_name: "Bash",
+    input: { command: `curl ${SIGNED_LINK}` }, tool_use_id: "t2" } });
+  const asked = h.events.find((event) => event.kind === "permission_request");
+  assert.ok(asked && JSON.stringify(asked).includes(SIGNED_LINK), "a person decides on exactly the command that runs");
+});

@@ -90,7 +90,14 @@ const keyboardOpen = query.get("keyboard") === "1";
 // dock to its strip (#2195).
 const followTailEnabled = query.get("follow") === "1";
 let failNextDecision = false;
-const evidenceCount = Number(new URLSearchParams(window.location.search).get("items")) || 8;
+// `links` shows links that can't be opened (#1329), judged at EVIDENCE_LINKS_NOW, so the page's clock
+// must be set to it: `mixed` (a signed link, an unsigned one, an expired one and a screenshot),
+// `unavailable` (one unsigned link) or `stress` (`mixed` three times over, with long evidence ids).
+// Hosts and signatures are made up and never requested.
+const linkMode = query.get("links");
+const EVIDENCE_LINKS_NOW = Date.UTC(2026, 0, 2, 12);
+const evidenceCount = linkMode ? { mixed: 4, unavailable: 1, stress: 12 }[linkMode]!
+  : Number(new URLSearchParams(window.location.search).get("items")) || 8;
 // `bounded=1` replaces the held children with one whose handoff the runner bounds (#1778);
 // `bounded=legacy` shows the same hold as a runner without the bound reports it.
 const boundedParam = new URLSearchParams(window.location.search).get("bounded");
@@ -139,7 +146,7 @@ const openedLinks: string[] = [];
 // The fixture's evidence links point at a host that does not exist. The click still reaches the
 // card, which records the link as opened, but the browser does not open a tab for it.
 document.addEventListener("click", (event) => {
-  const link = (event.target as Element | null)?.closest?.('a[href^="https://evidence.example/"]');
+  const link = (event.target as Element | null)?.closest?.('.ev-tile a[href^="https://"]');
   if (!(link instanceof HTMLAnchorElement)) return;
   event.preventDefault();
   openedLinks.push(link.href);
@@ -179,7 +186,7 @@ async function fixtureDigest(bytes: ArrayBuffer): Promise<string> {
 }
 
 async function prepareArtifacts(): Promise<void> {
-  if (!artifactMode) return;
+  if (!artifactMode && !linkMode) return;
   if (artifactMode === "video" || artifactMode === "mixed") {
     const bytes = await fetch(new URL("../../e2e/fixtures/session-artifact-review.webm", import.meta.url)).then((response) => response.arrayBuffer());
     artifactBytes.set("art_clip", bytes);
@@ -203,8 +210,23 @@ let addRequest: (kind: "sign-in" | "budget") => void = () => {};
 let setKeyboard: (open: boolean) => void = () => {};
 const submissions: unknown[] = [];
 
+function linkEvidence(index: number) {
+  const names = ["signed-link", "unsigned-storage-link", "expired-link", "screenshot"] as const;
+  const kind = linkMode === "unavailable" ? 1 : index % 4;
+  const evidenceId = linkMode === "stress"
+    ? `settings-appearance-390x844-dark-long-item-names-target44csspx-text12csspx-run-${index + 1}-${names[kind]}` : names[kind]!;
+  if (kind === 3) {
+    return { evidenceId, artifactId: `art_${index + 1}`, mediaType: "image/png", sha256: artifactDigests.get(`art_${index + 1}`)! };
+  }
+  const expires = Math.floor(EVIDENCE_LINKS_NOW / 1000) + (kind === 0 ? 3600 : -3600);
+  return { evidenceId, sha256: String(index).padStart(64, "0"), uri: kind === 1
+    ? `https://made-up-captures.s3.us-east-1.amazonaws.com/item-${index + 1}.png?versionId=hidden-${index + 1}`
+    : `https://evidence.example/item-${index + 1}.png?Signature=hidden-${index + 1}&Expires=${expires}` };
+}
+
 function evidenceSession(): SessionView {
   const evidence = Array.from({ length: evidenceCount }, (_, index) => {
+    if (linkMode) return linkEvidence(index);
     const base = {
       evidenceId: `viewport-${index + 1}`,
       uri: `https://evidence.example/item-${index + 1}.png?signature=hidden-${index + 1}`,
@@ -595,7 +617,7 @@ function descendantRequests(): DescendantRequestView[] {
           resourceKey: "pr-1107-child-ui",
           resourceSnapshot: {
             category: "ui_evidence_approval",
-            evidence: [{
+            evidence: linkMode ? Array.from({ length: evidenceCount }, (_, item) => linkEvidence(item)) : [{
               evidenceId: "child-viewport",
               uri: "https://evidence.example/child.png?signature=hidden-child",
               sha256: "d".repeat(64),

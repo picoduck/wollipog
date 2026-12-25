@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
-import type { PendingApproval, WorkflowDecisionView } from "@wollipog/protocol";
+import { evidenceItemProblem, evidenceLinkExpiry, type EvidenceLinkProblem, type PendingApproval, type WorkflowDecisionView } from "@wollipog/protocol";
 import { useInstanceScope } from "../../instance-scope.js";
 import {
   clearEvidenceReviewDraft,
@@ -35,9 +35,11 @@ type EvidenceItem = EvidenceSnapshot["evidence"][number];
  * - `reviewable`: shown (or, for a link-only item, opened) and so may be marked Reviewed;
  * - `waiting`: still loading, or a link not opened yet; it will become reviewable on its own;
  * - `blocked`: it can't be reviewed here (Doesn't Match, Can't Load, Can't Show), so only Deny is left;
+ * - `unavailable`: a link-only item whose link cannot be opened now, by its host, query and the clock
+ *   (#1329): it carries no authorization or has expired, so only Deny is left;
  * - `insecure`: this page is not HTTPS or localhost, so no artifact can be checked or shown (#1787).
  */
-export type EvidenceItemState = "reviewable" | "waiting" | "blocked" | "insecure";
+export type EvidenceItemState = "reviewable" | "waiting" | "blocked" | "unavailable" | "insecure";
 
 /** The server's title for every UI evidence request; the card replaces it with what to do. */
 const GENERIC_EVIDENCE_TITLE = "UI Evidence Approval Required";
@@ -47,8 +49,41 @@ export const EVIDENCE_COPY = {
   cantApprove: "Can't approve until every item can be reviewed.",
   needsSecureContext: "Approve needs HTTPS or localhost. Deny works from here.",
   askForCapture: "Deny this request and ask for a new capture.",
+  unavailable: (count: number, total: number) => total === 1 ? "This evidence is unavailable."
+    : `${count} of ${total} evidence items ${count === 1 ? "is" : "are"} unavailable.`,
   checked: "Shown screenshots were checked by this browser against the request's digest.",
 } as const;
+
+const LINK_PROBLEM_COPY: Record<EvidenceLinkProblem, string> = {
+  no_authorization: "The link carries no authorization.",
+  expired: "The link has expired.",
+};
+
+/** The longest delay a browser timer keeps. */
+const MAX_TIMER_DELAY_MS = 2 ** 31 - 1;
+
+/** Renders again when the next of these links expires, and when a page whose timers slept is shown
+ * again, so an open card never offers a link that stopped working (#1329). */
+function useEvidenceLinkClock(evidence: readonly EvidenceItem[], identity: string | undefined): void {
+  const [judged, setJudged] = useState(0);
+  useEffect(() => {
+    const now = Date.now();
+    const upcoming = evidence.flatMap((item) => {
+      const expiresAt = isArtifactBackedEvidence(item) || !item.uri ? null : evidenceLinkExpiry(item.uri);
+      return expiresAt !== null && expiresAt > now ? [expiresAt] : [];
+    });
+    if (upcoming.length === 0) return;
+    const again = () => setJudged((count) => count + 1);
+    const timer = setTimeout(again, Math.min(Math.min(...upcoming) - now, MAX_TIMER_DELAY_MS));
+    document.addEventListener("visibilitychange", again);
+    return () => {
+      clearTimeout(timer);
+      document.removeEventListener("visibilitychange", again);
+    };
+  // The evidence of one digest never changes.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [identity, judged]);
+}
 
 type EvidenceKind = "Screenshot" | "Recording" | "File" | "Link";
 
@@ -153,12 +188,31 @@ export function useEvidenceReview(sessionId: string, request: PendingApproval): 
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [request.requestId, decision?.resourceDigest, instanceScope, sessionId]);
 
+  useEvidenceLinkClock(evidence, decision?.resourceDigest);
+  // A mark or an opened link never outlives a link that stopped working (#1329). The ids are joined
+  // only to compare them between renders.
+  const unavailable = JSON.stringify(evidence.filter((item) => evidenceItemProblem(item, Date.now())).map((item) => item.evidenceId));
+  useEffect(() => {
+    const ids = JSON.parse(unavailable) as string[];
+    if (!decision || ids.length === 0) return;
+    const keep = (current: string[], save: typeof saveEvidenceReviewDraft) => {
+      const next = current.filter((id) => !ids.includes(id));
+      if (next.length === current.length) return current;
+      save(instanceScope, sessionId, request.requestId, decision.resourceDigest, next);
+      return next;
+    };
+    setReviewedIds((current) => keep(current, saveEvidenceReviewDraft));
+    setOpenedIds((current) => keep(current, saveOpenedEvidenceLinks));
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [unavailable, request.requestId, decision?.resourceDigest, instanceScope, sessionId]);
+
   if (!decision) return null;
   const secure = evidenceIntegrityCheckAvailable();
   const state = (item: EvidenceItem): EvidenceItemState => {
     if (!isArtifactBackedEvidence(item)) {
       // A link-only item is reviewed by opening its link; one with no link has nothing to review.
       if (!item.uri) return "blocked";
+      if (evidenceItemProblem(item, Date.now())) return "unavailable";
       return openedIds.includes(item.evidenceId) ? "reviewable" : "waiting";
     }
     if (!isRenderableEvidence(item)) return "blocked";
@@ -174,10 +228,12 @@ export function useEvidenceReview(sessionId: string, request: PendingApproval): 
   const reviewedCount = evidence.filter(reviewed).length;
   const complete = reviewedCount === evidence.length;
   const states = evidence.map(state);
+  const unavailableCount = states.filter((candidate) => candidate === "unavailable").length;
   const footNote = complete ? null
-    : states.includes("insecure") ? EVIDENCE_COPY.needsSecureContext
-      : states.includes("blocked") ? EVIDENCE_COPY.cantApprove
-        : EVIDENCE_COPY.moreToReview(evidence.length - reviewedCount);
+    : unavailableCount > 0 ? `${EVIDENCE_COPY.unavailable(unavailableCount, evidence.length)} ${EVIDENCE_COPY.askForCapture}`
+      : states.includes("insecure") ? EVIDENCE_COPY.needsSecureContext
+        : states.includes("blocked") ? EVIDENCE_COPY.cantApprove
+          : EVIDENCE_COPY.moreToReview(evidence.length - reviewedCount);
   return {
     decision,
     evidence,
@@ -205,7 +261,8 @@ export function useEvidenceReview(sessionId: string, request: PendingApproval): 
     onArtifactStatus: (evidenceId, status) => setArtifactStatus((current) =>
       current[evidenceId] === status ? current : { ...current, [evidenceId]: status }),
     approval: () => evidence.length === 0 ? {} : ({
-      evidenceReviewed: reviewedIds,
+      // Judged as it is sent, so a link that expired since the card was drawn is not among them.
+      evidenceReviewed: reviewedIds.filter((id) => evidence.some((item) => item.evidenceId === id && reviewed(item))),
       ...(evidence.some((item) => item.uri === undefined) ? { evidenceReviewDigest: decision.resourceDigest } : {}),
     }),
     clearDraft: () => clearEvidenceReviewDraft(instanceScope, sessionId, request.requestId, decision.resourceDigest),
@@ -230,6 +287,7 @@ function EvidenceTile({ review, item, viewer }: { review: EvidenceReview; item: 
   const name = review.names.get(item.evidenceId) ?? item.evidenceId;
   const state = review.state(item);
   const linkOnly = !isArtifactBackedEvidence(item);
+  const problem = state === "unavailable" ? evidenceItemProblem(item, Date.now()) : null;
   // A blocked item has no mark at all: nothing it could show would make it reviewable here. An
   // artifact still loading has none yet either; a link-only item shows its mark disabled until
   // its link is opened, which is what it waits on.
@@ -248,7 +306,12 @@ function EvidenceTile({ review, item, viewer }: { review: EvidenceReview; item: 
       onDimensions={(next) => viewer.onDimensions(item.evidenceId, next)} onSource={viewer.onSource}
       onOpen={() => viewer.onOpen(item.evidenceId)} eager={viewer.eager} />
     : isArtifactBackedEvidence(item) ? <UnrenderableEvidenceArtifact item={item} />
-      : item.uri ? (
+      : problem ? (
+        // The reason is under the name, where a small frame has room for it too.
+        <div className="ev-media" data-status="unavailable">
+          <EvidenceBlocked tone="danger" icon={<ErrorIcon size={14} />} label="Unavailable" />
+        </div>
+      ) : item.uri ? (
         // No picture to carry the mark, so it sits under Open Link inside the frame.
         <div className="ev-media" data-status="link">
           <span className="ev-link-glyph" aria-hidden="true"><ExternalLinkIcon /></span>
@@ -287,6 +350,7 @@ function EvidenceTile({ review, item, viewer }: { review: EvidenceReview; item: 
           <span className="ev-facts">{evidenceFacts(dimensions)}</span>
         )}
         {linkOnly && state === "waiting" && <span className="ev-facts">Open it to review.</span>}
+        {problem && <span className="ev-facts">{LINK_PROBLEM_COPY[problem]}</span>}
         <span className="ev-id" title={item.evidenceId}>{item.evidenceId}</span>
       </div>
     </article>
@@ -367,16 +431,19 @@ export function EvidenceReviewBody({ review }: { review: EvidenceReview }) {
     onOpen: show,
     eager: current !== null,
   });
+  const unavailable = states.filter((state) => state === "unavailable").length;
   const anyShown = evidence.some((item, index) => states[index] === "reviewable" && isArtifactBackedEvidence(item));
   return (
     <div className="ev-review">
       <EvidenceSecureContextNotice evidence={evidence} />
       {/* Above the tiles, where it is read before a scroll: what to do when an item can't be reviewed. */}
       {states.includes("blocked") && (
-        <Notice tone="danger" compact role="alert">{EVIDENCE_COPY.askForCapture}</Notice>
+        <Notice tone="danger" compact role="alert">
+          {EVIDENCE_COPY.askForCapture}
+        </Notice>
       )}
       <p className="ev-progress" role="status" aria-live="polite">
-        {review.reviewedCount} of {evidence.length} reviewed
+        {review.reviewedCount} of {evidence.length} reviewed{unavailable > 0 && `, ${unavailable} unavailable`}
       </p>
       <div className="ev-grid" role="list" aria-label="Evidence Items" ref={gridRef}>
         {evidence.map((item) => (

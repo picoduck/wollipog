@@ -1,3 +1,5 @@
+import { redactSignedUrls } from "@wollipog/protocol";
+
 /** Shared transcript identity for agent skill invocations, independent of the provider that ran
  * them. Every driver that recognizes a skill emits this kind and title shape so the timeline can
  * style skill rows consistently. */
@@ -21,6 +23,6 @@ function singleLine(value: unknown, max: number): string | undefined {
 export function skillToolTitle(name: unknown, args?: unknown): string {
   const skill = singleLine(name, SKILL_NAME_MAX);
   if (!skill) return "Skill";
-  const preview = singleLine(args, SKILL_ARGS_MAX);
+  const preview = singleLine(typeof args === "string" ? redactSignedUrls(args) : args, SKILL_ARGS_MAX);
   return preview ? `Skill: ${skill} ${preview}` : `Skill: ${skill}`;
 }
