@@ -163,5 +163,6 @@ test("a check without an answer never outweighs one that proves Codex incompatib
   for (const [version, versionProbe] of [[undefined, refused], ["nightly", answered]] as const) {
     const unknown = interpretCodexAppServerProbe(version, help, versionProbe);
     assert.deepEqual([unknown.failure?.code, unknown.failure?.retryable, unknown.installedVersion], ["version_unverified", false, undefined]);
+    assert.equal(code(undefined, killed, versionProbe), "version_unverified", "even when the other check got none");
   }
 });

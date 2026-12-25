@@ -70,7 +70,7 @@ for (const viewport of VIEWPORTS) {
       });
     }
 
-    for (const variant of ["models", "no-models"] as const) {
+    for (const variant of ["models", "no-models", "many-models"] as const) {
       test(`Model Settings says that the harness is being checked again, with ${variant}`, async ({ page }) => {
         await page.goto(`/session-usage-e2e.html?width=${viewport.width}&height=${viewport.height - 40}&composer=codex&codexCheck=${variant}&theme=light`);
         await page.locator(".composer-box").waitFor();
@@ -85,7 +85,15 @@ for (const viewport of VIEWPORTS) {
         const models = settings.getByRole("radiogroup", { name: "Model (Checking Again)" });
         await expect(models).toContainText("Wollipog is checking it again. You can keep working.");
         // Without a list, the session's own model is the only one shown.
-        await expect(models.getByRole("radio")).toHaveCount(1);
+        await expect(models.getByRole("radio")).toHaveCount(variant === "many-models" ? 14 : 1);
+        if (variant === "many-models") {
+          for (const model of [models.getByRole("radio", { checked: true }), models.getByRole("radio").first()]) {
+            await model.scrollIntoViewIfNeeded();
+            await expectFullyInViewport(model, "A model of a long list");
+          }
+          await settings.evaluate((root) => { for (const element of [root, ...root.querySelectorAll("*")]) element.scrollTop = 0; });
+          await expectFullyInViewport(settings.getByText("Model (Checking Again)", { exact: true }), "The label above a long list");
+        }
         await expectNoHorizontalOverflow(settings, "Model Settings");
         await expectPageNoHorizontalOverflow(page);
         await expectTextContrast(models);

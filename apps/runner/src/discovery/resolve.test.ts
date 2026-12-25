@@ -3,7 +3,7 @@ import { chmodSync, mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, wri
 import { platform, tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { test } from "node:test";
-import { isProjectLocalExecutable, launchForVersionManagerHit, launchTargetStillMatches, pickWindowsExecutable, resolveNativeCandidates, resolvedLaunchIdentity, run, sortVersionsDesc, wslCandidateScanArgs, wslInspectArgs } from "./resolve.js";
+import { isProjectLocalExecutable, launchForVersionManagerHit, launchTargetStillMatches, pickWindowsExecutable, resolveNativeCandidates, resolvedLaunchIdentity, run, sortVersionsDesc, wslCandidateScanArgs, wslFingerprint, wslInspectArgs } from "./resolve.js";
 import { interpretCodexAppServerProbe } from "./codex-app-server.js";
 
 test("run preserves a string execFile error code for retryable spawn diagnostics", async () => {
@@ -244,21 +244,25 @@ test("wslInspectArgs: the inspected path rides as a positional arg, never inside
   assert.equal(args[7], hostile);
 });
 
-test("the WSL inspection's fingerprint changes when the file behind the same path is replaced", {
-  skip: platform() === "win32" && "runs the WSL script in a POSIX shell",
+test("the WSL inspection's fingerprint changes with the file behind the same path, and with the user's HOME", {
+  skip: platform() !== "linux" && "runs the WSL script, which needs GNU stat",
 }, async (t) => {
   const root = mkdtempSync(join(tmpdir(), "wollipog-wsl-stat-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const file = join(root, "codex"), link = join(root, "link");
-  const inspect = async (path: string) => {
+  const inspect = async (path: string, env: Record<string, string> = {}) => {
     const [command, ...args] = wslInspectArgs("Ubuntu", path).slice(3);
-    return (await run(command!, args)).stdout.split("\n").filter((line) => line.startsWith("STAT:")).join();
+    return wslFingerprint((await run(command!, args, { env: { HOME: "/home/a", PATH: "/usr/bin:/bin", ...env } })).stdout.split("\n"));
   };
   writeFileSync(file, "#!/bin/sh\necho 1\n");
   symlinkSync(file, link);
   const before = await inspect(link);
-  assert.match(before, /^STAT:\d+:\d+:/u);
+  assert.match(before ?? "", /^STAT:\d+:\d+:.*,STAT:HOME=\/home\/a:$/u);
   assert.equal(await inspect(link), before);
+  assert.notEqual(await inspect(link, { HOME: "/home/b" }), before, "the distribution's default user changed");
+  assert.notEqual(await inspect(link, { CODEX_HOME: "/srv/codex" }), before);
+  assert.equal(await inspect(link, { HOME: "" }), undefined, "without a HOME nothing may be kept");
+  for (const partial of [["STAT:1:2:3"], ["STAT:HOME=/home/a:"], ["STAT:1:2:3", "STAT:HOME=:"], []]) assert.equal(wslFingerprint(partial), undefined);
   writeFileSync(`${file}.new`, "#!/bin/sh\necho 2\n");
   renameSync(`${file}.new`, file);
   assert.notEqual(await inspect(link), before);

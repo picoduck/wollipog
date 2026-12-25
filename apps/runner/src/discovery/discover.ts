@@ -32,7 +32,7 @@ import {
   unavailableClaudeCode,
 } from "./claude-code.js";
 import { probeNativeCodexAppServer, probeWslCodexAppServer, unavailableCodexAppServer } from "./codex-app-server.js";
-import type { CodexVerifications } from "./codex-verifications.js";
+import type { CodexVerificationPass } from "./codex-verifications.js";
 import { discoverAgentModels, type AgentModelDiscovery } from "./models.js";
 import { checkHarnessUpdate } from "./harness-updates.js";
 import { unavailableNativeTuiAccounting } from "./native-tui-accounting.js";
@@ -424,9 +424,13 @@ export async function enrichAgentModels(
       finally { await authorization?.settle(processes); }
     }),
   );
-  return agents.map((agent) => applyAgentModelDiscovery(
-    // The kept row is still supported, so the static catalog must not pass for its verified models.
-    agent.codexAppServer?.revalidation ? withoutModels(agent) : agent, discoveries.get(modelKey(agent))));
+  return agents.map((agent) => {
+    const found = discoveries.get(modelKey(agent));
+    // The kept row is still supported, so only models that Codex itself listed may pass for verified.
+    return agent.codexAppServer?.revalidation
+      ? applyAgentModelDiscovery(withoutModels(agent), found?.source === "live" ? found : undefined)
+      : applyAgentModelDiscovery(agent, found);
+  });
 }
 
 function withoutModels(agent: AgentDefinition): AgentDefinition {
@@ -435,7 +439,7 @@ function withoutModels(agent: AgentDefinition): AgentDefinition {
 
 /** Losing the sign-in ends a kept result. Runs once accounts and configured keys have settled
  * `authStatus`. "unknown" is no loss: the ordinary launch checks decide. */
-export function endSignedOutRevalidation(agents: AgentDefinition[], verifications: CodexVerifications): AgentDefinition[] {
+export function endSignedOutRevalidation(agents: AgentDefinition[], verifications: CodexVerificationPass): AgentDefinition[] {
   return agents.map((agent) => {
     const kept = agent.codexAppServer?.revalidation;
     if (!kept || agent.authStatus !== "unauthenticated") return agent;
@@ -728,8 +732,7 @@ export function localAuthFileStatus(path: string, stat: typeof statSync = statSy
 /** Probe the native host + every WSL distro for known agent CLIs. `verifications` lets a Codex row keep
  * what it proved while a check gets no answer. `onLost` reports a lost lookup that no row can show. */
 export async function discoverAgents(options: Pick<ConfiguredAcpProbeOptions, "authorize" | "authorizeLaunchHome"> &
-  { verifications?: CodexVerifications; onLost?: () => void } = {}): Promise<AgentDefinition[]> {
-  options.verifications?.beginPass();
+  { verifications?: CodexVerificationPass; onLost?: () => void } = {}): Promise<AgentDefinition[]> {
   // Probe in parallel, but publish in resolver order. A bare configured command must always
   // adopt the PATH-first installation even when its version/update probe finishes last.
   const nativeSlots: AgentDefinition[][][] = KNOWN.map(() => []);
@@ -849,10 +852,10 @@ export async function discoverAgents(options: Pick<ConfiguredAcpProbeOptions, "a
             : "The launch account could not be inspected. Set up a managed profile or inspect its ownership details.";
         } finally { await launchAuthorization?.settle(launchProcesses); }
       }
-      // A launch HOME that could not be inspected ends a kept result, and proves none.
-      if (codexAppServer && options.verifications && !launchHomeError) {
+      if (codexAppServer && options.verifications) {
         ({ version, capability: codexAppServer } = options.verifications.settle(suffix, { version, capability: codexAppServer,
-          identity: installation.targetIdentity, home: JSON.stringify([commandEnv?.HOME, commandEnv?.USERPROFILE, commandEnv?.CODEX_HOME]) }));
+          // A launch HOME that could not be inspected ends a kept result, and proves none.
+          identity: launchHomeError ? undefined : installation.targetIdentity, home: JSON.stringify([commandEnv?.HOME, commandEnv?.USERPROFILE, commandEnv?.CODEX_HOME]) }));
       }
       const update = launchTargetStillMatches(bin.launch, { kind: "native" }, installation.targetIdentity)
         ? await checkHarnessUpdate(k.bin as "claude" | "codex" | "pi", bin, { kind: "native" }, version,
@@ -954,7 +957,7 @@ export async function discoverAgents(options: Pick<ConfiguredAcpProbeOptions, "a
         let codexAppServer = k.bin === "codex" ? await probeWslCodexAppServer(distro, bin.launch, version, versionProbe) : undefined;
         if (codexAppServer && options.verifications) {
           ({ version, capability: codexAppServer } = options.verifications.settle(suffix, { version, capability: codexAppServer,
-            // Its paths alone would not show a replaced file.
+            // Its paths alone would not show a replaced file or another user. The fingerprint has the HOME.
             identity: bin.fingerprint && JSON.stringify([bin.identity, bin.fingerprint]), home: "" }));
         }
         const piRpc = k.bin === "pi" ? await probePiRpc(bin.launch, { kind: "wsl", distro }) : undefined;
@@ -999,6 +1002,7 @@ export async function discoverAgents(options: Pick<ConfiguredAcpProbeOptions, "a
     ),
   );
 
+  options.verifications?.finish();
   const found = [...nativeSlots.flat(2), ...wslSlots.flat(3)];
   // Defensive: collapse any duplicate ids (e.g. two distros that resolve identically).
   const byId = new Map<string, AgentDefinition>();

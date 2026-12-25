@@ -54,7 +54,7 @@ export function interpretCodexAppServerProbe(
 ): CodexAppServerCapabilities {
   const helpAnswered = !unanswered(result);
   const readable = version !== undefined && semverParts(version) !== null;
-  const lost = !helpAnswered ? result : versionProbe && unanswered(versionProbe) ? versionProbe : undefined;
+  const versionLost = !readable && (versionProbe ? unanswered(versionProbe) : !helpAnswered);
   const unchecked = (probe: ProbeResult): CodexAppServerCapabilities => ({
     status: "unsupported",
     installedVersion: version,
@@ -65,7 +65,7 @@ export function interpretCodexAppServerProbe(
       retryable: true,
     },
   });
-  if (!helpAnswered && (!readable || versionAtLeast(version))) return unchecked(result);
+  if (!helpAnswered && (readable ? versionAtLeast(version) : versionLost)) return unchecked(result);
   if (helpAnswered && result.code !== 0) {
     return {
       status: "unsupported",
@@ -97,7 +97,7 @@ export function interpretCodexAppServerProbe(
       },
     };
   }
-  if (!readable && lost) return unchecked(lost);
+  if (versionLost) return unchecked(versionProbe!);
   if (!readable || !versionAtLeast(version)) {
     return {
       status: "unsupported",

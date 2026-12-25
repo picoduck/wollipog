@@ -44,10 +44,11 @@ if (args[0] === "--version") answer(b.versionProbe, "codex-cli " + b.version);
 else if (args[0] === "app-server" && args[1] === "--help")
   answer(b.help, "Usage: codex app-server [OPTIONS]\\n  generate-json-schema\\n  --listen <URL> (default: stdio://)");
 else if (args[0] === "app-server") {
-  if (b.models !== "ok") process.kill(process.pid, "SIGKILL");
+  if (b.models === "killed") process.kill(process.pid, "SIGKILL");
   require("node:readline").createInterface({ input: process.stdin }).on("line", (line) => {
     const { id, method } = JSON.parse(line);
     if (id === undefined) return;
+    if (method === "model/list" && b.models === "refused") return console.log(JSON.stringify({ jsonrpc: "2.0", id, error: { code: -32601, message: "Method not found" } }));
     console.log(JSON.stringify({ jsonrpc: "2.0", id, result: method === "model/list" ? { data: b.list.map((id) => ({ id })) } : {} }));
   });
 }
@@ -58,8 +59,10 @@ else if (args[0] === "app-server") {
   const set = (next: Behavior = {}) =>
     writeFileSync(behavior, JSON.stringify({ version: "0.178.0", versionProbe: "ok", help: "ok", models: "ok", list: ["live-model"], ...next }));
   const signIn = (signedIn: boolean) => signedIn ? writeFileSync(join(home, ".codex", "auth.json"), "{}") : rmSync(join(home, ".codex", "auth.json"));
+  const cacheModels = (slug: string) => writeFileSync(join(home, ".codex", "models_cache.json"),
+    JSON.stringify({ models: [{ slug, display_name: slug, visibility: "list", supported_reasoning_levels: [] }] }));
   install(); set(); signIn(true);
-  const verifications = new CodexVerifications();
+  const store = new CodexVerifications();
   let refusal: Error | undefined;
   const authorize = async () => {
     if (refusal) throw refusal;
@@ -67,12 +70,13 @@ else if (args[0] === "app-server") {
   };
   /** One pass as `discoverAndPublish` makes it, without provider accounts. */
   const pass = async (options: { refresh?: boolean; config?: AgentDefinition[] } = {}): Promise<AgentDefinition> => {
+    const verifications = store.beginPass();
     const found = await discoverAgents({ authorize, authorizeLaunchHome: authorize, verifications });
     const agents = endSignedOutRevalidation(await enrichAgentModels(mergeAgents(options.config ?? [], found),
       { refresh: options.refresh, authorize, authorizeLaunchHome: authorize }), verifications);
     return agents.find((agent) => agent.driver === "codex-app-server")!;
   };
-  return { command, install, set, signIn, pass, refuse: (error?: Error) => { refusal = error; } };
+  return { command, install, set, signIn, cacheModels, pass, refuse: (error?: Error) => { refusal = error; } };
 }
 
 const facts = (agent: AgentDefinition) => ({ available: agent.available, status: agent.codexAppServer?.status,
@@ -125,6 +129,15 @@ test("a kept Codex whose models were never listed shows none", posixOnly, async 
   assert.deepEqual(kept.capabilities?.effortLevels, []);
 });
 
+test("a kept Codex never shows a model list that it did not answer itself", posixOnly, async (t) => {
+  const codex = fakeCodex(t);
+  codex.cacheModels("file-model");
+  codex.set({ models: "refused" });
+  assert.deepEqual(facts(await codex.pass()).models, ["file-model"], "a verified Codex without model/list still shows its file");
+  codex.set({ versionProbe: "killed", models: "refused" });
+  for (const refresh of [false, true]) assert.deepEqual(facts(await codex.pass({ refresh })), { ...VERIFIED, kept: "probe_failed", models: [] });
+});
+
 test("a replaced executable, an incompatible answer and a first check without an answer keep nothing", posixOnly, async (t) => {
   const codex = fakeCodex(t);
   codex.set({ versionProbe: "killed" });
@@ -133,6 +146,7 @@ test("a replaced executable, an incompatible answer and a first check without an
     ["replaced", true, { versionProbe: "killed" }, "probe_failed"],
     ["old version", false, { version: "0.100.0", help: "killed" }, "version_unverified"],
     ["no App Server", false, { versionProbe: "killed", help: "refused" }, "app_server_unavailable"],
+    ["unreadable version", false, { versionProbe: "refused", help: "killed" }, "version_unverified"],
   ] as const) {
     codex.set();
     assert.deepEqual(facts(await codex.pass()), VERIFIED, name);

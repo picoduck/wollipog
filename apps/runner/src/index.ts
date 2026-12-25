@@ -2668,9 +2668,10 @@ async function discoverAndPublish(refreshModels: boolean, refreshSubscriptionUsa
         return [];
       })
     : Promise.resolve([]);
+  const verifications = codexVerifications.beginPass();
   const [nativeAgents, registryAgents, configuredAcpAgents, editors] = await Promise.all([
     discoverAgents({ authorize: (agent, env) => sessions.prepareDiscoveryProbe(agent, env), authorizeLaunchHome: authorizeDiscoveryLaunchHome,
-      verifications: codexVerifications, onLost }),
+      verifications, onLost }),
     registryPromise,
     probeConfiguredAcpAgents(configAgents, (agentId) => {
       const configured = config.agents.find((agent) => agent.id === agentId);
@@ -2743,7 +2744,7 @@ async function discoverAndPublish(refreshModels: boolean, refreshSubscriptionUsa
   });
   for (const [accountId, status] of accountStatus) providerAccountAuthStatus.set(accountId, status);
   metadata.agents = endSignedOutRevalidation(projectProviderAccountDiscoveryReadiness(metadata.agents, config.providerAccounts, accountStatus,
-    (account) => providerProfileGrants.usable(account)), codexVerifications);
+    (account) => providerProfileGrants.usable(account)), verifications);
   // A row whose native launch HOME another runner holds was unavailable during enrichment above;
   // its provider account can make it launchable here, and it must not keep the catalog models.
   metadata.agents = await enrichModelsForProjectedAvailability(mergedAgents, metadata.agents,

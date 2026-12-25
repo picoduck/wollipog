@@ -454,10 +454,18 @@ function isVersionManagerPath(p: string): boolean {
 
 /** wsl.exe argv for inspecting one specific path (positional $1 — never interpolated): prints
  * its realpath, then the target's first line (for node-shebang detection), then the sibling node and
- * the file metadata of both (`STAT:`, only if all of it could be read). Exported for tests. */
+ * the file metadata of both and the user's HOME and CODEX_HOME (`STAT:`, only if all of it could be
+ * read). Exported for tests. */
 export function wslInspectArgs(distro: string, path: string): string[] {
-  const script = 'rp=$(readlink -f "$1") || exit 3; printf "%s\\n" "$rp"; head -c 128 "$rp" 2>/dev/null | tr -d "\\0" | head -n 1; printf "\\n"; np=$(readlink -f "$(dirname "$1")/node" 2>/dev/null) || np=; [ -n "$np" ] && printf "NODE:%s\\n" "$np"; [ -e "$np" ] || np=; st=$(stat -Lc "STAT:%d:%i:%s:%y:%z:%f" "$rp" ${np:+"$np"} 2>/dev/null) && printf "%s\\n" "$st"; true';
+  const script = 'rp=$(readlink -f "$1") || exit 3; printf "%s\\n" "$rp"; head -c 128 "$rp" 2>/dev/null | tr -d "\\0" | head -n 1; printf "\\n"; np=$(readlink -f "$(dirname "$1")/node" 2>/dev/null) || np=; [ -n "$np" ] && printf "NODE:%s\\n" "$np"; [ -e "$np" ] || np=; [ -n "$HOME" ] && st=$(stat -Lc "STAT:%d:%i:%s:%y:%z:%f" "$rp" ${np:+"$np"} 2>/dev/null) && printf "%s\\n" "$st" "STAT:HOME=$HOME:$CODEX_HOME"; true';
   return ["-d", distro, "--exec", "sh", "-c", script, "sh", path];
+}
+
+/** Which file and which user the inspection saw, or undefined unless it printed all of it. The HOME comes
+ * last. Exported for tests. */
+export function wslFingerprint(lines: string[]): string | undefined {
+  const facts = lines.filter((line) => line.startsWith("STAT:"));
+  return facts.length > 1 && facts.at(-1)!.startsWith("STAT:HOME=/") ? facts.join() : undefined;
 }
 
 /** Resolve an agent binary INSIDE a WSL distro: login shell first, then the nvm/fnm dir scan
@@ -513,7 +521,7 @@ export async function resolveInWslCandidates(distro: string, name: string, onLos
     const lines = inspected.stdout.split(/\r?\n/).map((line) => line.trim());
     const [realPath, shebang] = lines;
     const nodePath = lines.find((line) => line.startsWith("NODE:"))?.slice(5);
-    const fingerprint = lines.slice(2).filter((line) => line.startsWith("STAT:")).join() || undefined;
+    const fingerprint = wslFingerprint(lines.slice(2));
     if (!realPath?.startsWith("/")) continue;
     const planned = isVersionManagerPath(hit.path)
       ? launchForVersionManagerHit(hit.path, realPath, shebang ?? "", nodePath?.startsWith("/") ? nodePath : null)

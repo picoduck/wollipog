@@ -87,15 +87,21 @@ a new series. A retry waits while a harness update runs, and stopping the runner
 kept, for three passes in a row without an answer. It is in memory only. Any of these ends it:
 
 - the executable or what launches it changed. In WSL, where the launch identity holds only paths, the
-  file's metadata is compared too, and nothing is kept if it cannot be read
+  file's metadata and the user's `HOME` and `CODEX_HOME` are compared too, and nothing is kept unless all
+  of it could be read
 - `HOME` or `CODEX_HOME` changed, or provider-HOME admission refused the check
-- a check answered with another version, or proved Codex incompatible
+- a check answered with another version or without a readable one, or proved Codex incompatible
 - Codex is signed out. A sign-in check without an answer is reported as unknown, not as signed in
 
 A kept result grants nothing. Provider-HOME admission, authentication and the launch checks run as always,
 and it does not count as proof for recovering an interrupted npm update. Its models come from a live
-query, or are the last list from the same installation, version and HOME. Without either it lists none, and
-never the built-in catalog.
+query, or are the last list that one returned for the same installation, version and HOME. Without either it
+lists none, and never the built-in catalog or Codex's own cache file. In WSL the remembered list is not
+separated by user: after the distribution's default user changes, it can be the previous user's until the
+next rediscovery, for a kept Codex as for any other.
+
+A pass that fails keeps what it settled and leaves the other results as they were. A check that outlives its
+pass changes nothing in the next one.
 
 ## Ownership and Cleanup
 
