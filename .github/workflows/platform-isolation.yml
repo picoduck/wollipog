@@ -46,8 +46,16 @@ concurrency:
 jobs:
   packaged-discovery:
     if: github.event_name != 'pull_request' || github.event.action == 'ready_for_review' || github.event.pull_request.draft == false
-    name: Packaged Discovery (windows-11-arm)
-    runs-on: windows-11-arm
+    name: Packaged Discovery (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -64,7 +72,7 @@ jobs:
         run: pnpm install --frozen-lockfile
       - name: Build Native Packaged Runner
         env:
-          TARGET_TRIPLE: aarch64-pc-windows-msvc
+          TARGET_TRIPLE: ${{ matrix.target }}
         run: pnpm --filter @wollipog/runner build:binary
       - name: Verify Packaged Discovery Probe Worker
         timeout-minutes: 3

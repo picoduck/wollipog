@@ -209,12 +209,12 @@ runs it against natively built packaged runners on all six release targets:
 | Target | Workflow / Runner Image |
 | --- | --- |
 | Linux x64 | Required CI / `ubuntu-24.04` (also Platform Isolation) |
-| Linux ARM64 | Linux Release Compatibility / `ubuntu-24.04-arm` (reuses its package build) |
+| Linux ARM64 | Platform Isolation / `ubuntu-24.04-arm` |
 | Windows x64 | Platform Isolation / `windows-latest` |
 | Windows ARM64 | Platform Isolation / `windows-11-arm` |
 | macOS Apple Silicon | Platform Isolation / `macos-latest` |
 | macOS Intel | Intel macOS SEA / `macos-15-intel` (reuses its sidecar build) |
 
-The Platform Isolation, Linux Release Compatibility and Intel macOS SEA lanes are advisory, run
-for runner changes, and have bounded job and packaged-check timeouts. They do not run in the merge queue. Platform Isolation
+The Platform Isolation and Intel macOS SEA lanes are advisory, run for runner changes, and have
+bounded job and packaged-check timeouts. They do not run in the merge queue. Platform Isolation
 also runs `probe-worker.wsl.test.ts` in a real WSL distribution.
