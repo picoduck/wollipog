@@ -313,7 +313,7 @@ test("Manual Setup's two values reach the DOM only when opened, each a single-li
 
 const EXPECTED: Record<PairingBlocker, { title: string; action: boolean; detail: RegExp | null }> = {
   loopback: { title: "Other Devices Can't Reach This Computer Yet", action: true, detail: /CONTROL_PLANE_PUBLIC_ORIGIN.*CONTROL_PLANE_HOST/u },
-  "not-web-served": { title: "This Computer Isn't Serving Wollipog's Pages", action: false, detail: /pnpm --filter @wollipog\/web build/u },
+  "not-web-served": { title: "This Computer Isn't Serving Wollipog's Pages", action: false, detail: /WOLLIPOG_WEB_DIST.*pnpm --filter @wollipog\/web build/u },
   "remote-access": { title: "Remote Access Needs Attention", action: true, detail: /tailscale serve is not running/u },
   "no-address": { title: "No Network Address Found", action: false, detail: null },
 };
