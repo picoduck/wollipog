@@ -80,13 +80,28 @@ another account, token or endpoint, and do not ask for wider access.
 The owner is the person whose account you are using. If they cannot decide for the repository, they
 take the finding to the repository owner.
 
-1. **Write the details as a message in your own session.** Include what `SECURITY.md` asks for and
-   your reasons for the classification. Describe any credential you came across, but never include
-   its value. The session's private history is where the details are kept until the owner acts.
-2. **File an open request that points to them.** History alone is easily missed. Say only that a
-   private finding needs the owner's decision, and name the session that holds it. Leave out what
-   was found: a request's text can appear in a notification, and under Full Control it is also sent
-   to the [Decision Model](../docs/decision-model.md), which may run on another provider.
+1. **Write the details down privately.** Include what `SECURITY.md` asks for and your reasons for the
+   classification. Describe any credential you came across, but never include its value. Save them in
+   a file that only the current user can read, outside every Git checkout. Give its path in the
+   session.
+2. **File an open request that points to them.** Say that a private finding needs the owner's
+   decision, which session it belongs to, and that stopping or archiving that session cancels the
+   request but not the finding. Leave out what was found: a request's text can appear in a
+   notification, and under Full Control it is also sent to the
+   [Decision Model](../docs/decision-model.md), which may run on another provider.
+
+An isolated session may be unable to write a lasting file outside its worktree. It writes the details
+as a message in the session instead, except in these two cases:
+
+- It would be the session's first answer, which session naming may send to another provider.
+- People other than the owner can read the session, for example because a team owns it.
+
+In those cases, file the request first and ask the owner where to put the details. Until they answer,
+the only record is the work already in the session's history.
+
+The file or message is where the details are kept until the owner acts. The session's history also
+shows the work that found the problem, so do not share or export the session, and tell the owner if
+other people can read it.
 
 How to file the request depends on the session:
 
@@ -97,14 +112,16 @@ How to file the request depends on the session:
   files its own owner request, naming the child's session, before it answers the child. If a person
   receives it instead, it has already reached the owner. Leave the finding out of follow-up
   recommendations, which are written to be published.
-- **Outside Wollipog:** use the harness's structured question tool. If it has none, end your turn
-  with the message and say that the finding is waiting for a decision.
+- **Outside Wollipog:** use the harness's structured question tool.
+- **When the request is refused or there is no such tool:** end your turn by saying only that a
+  private finding needs the owner's decision. A child's Orchestrator sees that and files the owner
+  request. A root Orchestrator also records a handoff to a person on the work item, in the same
+  neutral words.
 
-Stopping, restarting or archiving a Wollipog session cancels the requests it filed, but the message
-stays in its history. If a request is cancelled before the owner answers, file a new one with a new
-request ID. If the session that filed it has ended, its Orchestrator does this; a standalone session
-does it when it is resumed. Do not archive a session that holds an undecided finding, because an
-organization can choose to delete archived history.
+Stopping, restarting or archiving a Wollipog session cancels the requests it filed. If that happens
+before the owner answers, the session files a new one, with a new request ID, as soon as it runs
+again. If a child has ended, its Orchestrator files it. Do not archive a session that holds an
+undecided finding, because an organization can choose to delete archived history.
 
 Until the owner decides, keep the finding out of issues, pull requests, commits, branch names,
 comments and review briefs. That includes any hint that something was found. The owner's answer
