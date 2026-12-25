@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "@wollipog/test-support/bounded-child-process";
-import { EventEmitter } from "node:events";
+import { spawn } from "node:child_process";
+import { EventEmitter, once } from "node:events";
 import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
@@ -8,12 +9,13 @@ import path from "node:path";
 import net from "node:net";
 import { randomUUID } from "node:crypto";
 import { after, test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { buildBwrapArgs, protectedWorktreeGitConfig, bwrapPathMayBeWritable, bwrapPathWritable, bwrapTemporaryEnvironment, buildCloudArgs, buildContainerArgs, buildWslAgentControlRelayArgs, buildWslArgs, killTree, killTreeAndWait, killWindowsTreeAndWait, spawnAgent, terminateDescendantBoundariesAfterPendingKills, trackPendingKill, waitForPendingKills, windowsTreeKillFailures, winQuoteArg, wslProviderPidfile, type AgentProcess, type WindowsTreeKillDeps } from "./spawn.js";
 import { resolveExecutionIsolation } from "./execution-isolation.js";
 import { WSL_BWRAP_LAUNCHER_PATH } from "./wsl-bwrap-launcher.js";
 import { captureLiveProcess, runFixtureCleanup, terminateOriginalProcess, waitForOriginalProcessToStop, type PosixProcessIdentity } from "../test-support/posix-process.js";
 import { encodeWindowsJobSpec, materializeWindowsJobLauncher, WINDOWS_JOB_CACHE_HELPERS, WINDOWS_JOB_LAUNCHER, windowsJobCacheRoot } from "./windows-job.js";
-import { extendOwnedProcessTree, listPosixProcesses, ownsPosixRootProcessGroup, parsePosixProcessTable, terminatePosixProcessesByMarker } from "./posix-process-tree.js";
+import { extendOwnedProcessTree, listPosixProcesses, ownsPosixRootProcessGroup, parsePosixProcessTable, PosixMarkerScanner, posixMonitorStateForTest, terminatePosixProcessesByMarker, WORKTREE_DESCENDANT_MARKER_ENV } from "./posix-process-tree.js";
 
 const windowsJobTestCacheRoot = mkdtempSync(path.join(os.tmpdir(), "wollipog-windows-job-suite-"));
 const windowsJobLauncherPath = materializeWindowsJobLauncher(windowsJobTestCacheRoot);
@@ -1274,6 +1276,50 @@ test("a durable worktree marker reclaims an escaped descendant after its provide
 
   assert.equal(await terminatePosixProcessesByMarker(marker), true);
   assert.equal(await waitForOriginalProcessToStop(escapedIdentity), undefined, "startup-style marker recovery stops it");
+});
+
+test("a failed marker search is forgotten once its processes are gone, and not before", {
+  skip: process.platform === "win32",
+  timeout: 60_000,
+}, async (t) => {
+  const monitored = () => posixMonitorStateForTest().scheduled;
+  const monitorStopped = async () => {
+    for (let attempt = 0; attempt < 150 && monitored(); attempt++) await delay(100);
+    return !monitored();
+  };
+  assert.equal(await monitorStopped(), true, "no earlier test left a boundary behind");
+
+  let failing = false;
+  const { snapshot } = PosixMarkerScanner.prototype;
+  t.mock.method(PosixMarkerScanner.prototype, "snapshot", function (this: PosixMarkerScanner) {
+    return failing ? Promise.reject(new Error("process table is unreadable")) : snapshot.call(this);
+  });
+  for (const ending of ["a later search", "its own exit"]) {
+    const marker = randomUUID();
+    const helper = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+      detached: true,
+      env: { ...process.env, [WORKTREE_DESCENDANT_MARKER_ENV]: marker },
+      stdio: "ignore",
+    });
+    t.after(() => helper.kill("SIGKILL"));
+    const exited = once(helper, "exit");
+    await once(helper, "spawn");
+
+    failing = true;
+    assert.equal(await terminatePosixProcessesByMarker(marker), false);
+    assert.equal(await terminatePosixProcessesByMarker(marker), false);
+    // Each wait is longer than the monitor's interval, so the monitor checks again meanwhile.
+    await delay(1_500);
+    assert.equal(monitored(), true, "reads that fail do not prove that the processes are gone");
+    failing = false;
+    await delay(1_500);
+    assert.equal(monitored(), true, "a running process keeps the records");
+
+    if (ending === "a later search") assert.equal(await terminatePosixProcessesByMarker(marker), true);
+    else helper.kill("SIGKILL");
+    await exited;
+    assert.equal(await monitorStopped(), true, `the records are released after ${ending}`);
+  }
 });
 
 test("session disposal reaps a grandchild that creates a new POSIX session and its descendant", {

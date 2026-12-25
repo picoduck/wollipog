@@ -1316,5 +1316,9 @@ export function releaseEmptyPosixProcessBoundaries(owner: object): Promise<boole
 export async function terminatePosixProcessesByMarker(marker: string): Promise<boolean> {
   if (process.platform === "win32") return true;
   const boundary = new PosixProcessBoundary(0, undefined, marker, undefined, worktreeMarkerScanner);
-  return boundary.terminate();
+  const gone = await boundary.terminate();
+  // Nothing else closes a boundary that has no root process. Closing it lets the monitor release it
+  // once a scan finds it empty; until then it stays registered for shutdown.
+  if (!gone) void boundary.releaseIfEmpty();
+  return gone;
 }
