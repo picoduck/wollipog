@@ -24,9 +24,22 @@ const VARIANTS = ["Secondary", "Primary", "Ghost", "Danger", "Ghost Danger"] as 
  * at rest in the wrong colour is read, and fails, at once.
  */
 async function ink(button: Locator) {
-  return button.evaluate(async (element) => {
+  return (await readInk(button)).rest;
+}
+
+/**
+ * `ink`'s read, and in `first` what the same task saw before it waited. `makeUnavailable` sets
+ * `aria-disabled` at the start of that task, so its transition cannot end before the wait begins.
+ */
+async function readInk(button: Locator, { makeUnavailable = false } = {}) {
+  return button.evaluate(async (element, makeUnavailable) => {
+    if (makeUnavailable) element.setAttribute("aria-disabled", "true");
     const transitions = () => element.getAnimations()
-      .filter((animation) => animation instanceof CSSTransition && animation.playState === "running");
+      .filter((animation): animation is CSSTransition => animation instanceof CSSTransition && animation.playState === "running");
+    const first = {
+      transitioning: transitions().some((transition) => transition.transitionProperty === "color"),
+      text: getComputedStyle(element).color,
+    };
     // A canceled transition rejects `finished`, and another may have replaced it: settle, look again.
     for (let running = transitions(); running.length > 0; running = transitions()) {
       await Promise.allSettled(running.map((transition) => transition.finished));
@@ -39,12 +52,13 @@ async function ink(button: Locator) {
     const style = getComputedStyle(element);
     const named = (color: string) => color === grayText ? "GrayText" : color;
     const glyph = element.querySelector(":scope > svg");
-    return {
+    const rest = {
       text: named(style.color),
       border: named(style.borderTopColor),
       ...(glyph ? { glyph: named(getComputedStyle(glyph).stroke) } : {}),
     };
-  });
+    return { first, rest };
+  }, makeUnavailable);
 }
 
 const GRAY_TEXT = { text: "GrayText", border: "GrayText" };
@@ -130,24 +144,17 @@ for (const palette of ["dark", "light"] as const) {
   });
 
   // #2265: the wrong text the flaky reads reported, produced on purpose. The button becomes
-  // unavailable and is read in that same task, while its color transition runs, then through `ink`.
+  // unavailable and is read in that same task, while its color transition runs, then once it ends.
   test(`a button's ink is read once its color transition ends (${palette})`, async ({ page }) => {
     await openForced(page, palette);
     const enabled = await ink(state(page, "Secondary", "enabled"));
     const button = state(page, "Secondary", "aria-disabled");
     await button.evaluate((element) => element.removeAttribute("aria-disabled"));
     expect(await ink(button), "available again").toEqual(enabled);
-    const during = await button.evaluate((element) => {
-      element.setAttribute("aria-disabled", "true");
-      const transitioning = element.getAnimations()
-        .some((animation) => animation instanceof CSSTransition && animation.transitionProperty === "color");
-      // Slowed so that it is still running when `ink` starts, however late that is.
-      for (const animation of element.getAnimations()) animation.effect!.updateTiming({ duration: 500 });
-      return { transitioning, text: getComputedStyle(element).color };
-    });
-    expect(during, "in transition, an aria-disabled button reads as an enabled one")
+    const { first, rest } = await readInk(button, { makeUnavailable: true });
+    expect(first, "in transition, an aria-disabled button reads as an enabled one")
       .toEqual({ transitioning: true, text: enabled.text });
-    expect(await ink(button), "at rest it is GrayText").toEqual(GRAY_TEXT);
+    expect(rest, "at rest it is GrayText").toEqual(GRAY_TEXT);
   });
 
   test(`a disabled icon button draws its glyph in GrayText in forced colors, and an enabled or busy one does not (${palette})`, async ({ page }) => {
