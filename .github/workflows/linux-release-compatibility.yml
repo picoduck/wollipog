@@ -11,7 +11,10 @@ on:
       - "scripts/install-linux-release-deps.sh"
       - "scripts/verify-linux-release-baseline.sh"
       - "apps/desktop/**"
-      - "apps/runner/scripts/build-binary.mjs"
+      - "apps/runner/**"
+      - "package.json"
+      - "pnpm-workspace.yaml"
+      - ".npmrc"
       - "pnpm-lock.yaml"
       - ".nvmrc"
 
@@ -74,6 +77,9 @@ jobs:
         run: pnpm install --frozen-lockfile
       - name: Build Linux Release Packages
         run: pnpm --filter @wollipog/desktop tauri build --target ${{ matrix.target }}
+      - name: Verify Packaged Discovery Probe Worker
+        timeout-minutes: 3
+        run: node apps/runner/scripts/verify-discovery-probe-worker-binary.mjs --packaged
       # RPM filenames retain SemVer; query the header to expose the RPM-safe version.
       - name: Report RPM Package Metadata
         shell: bash

@@ -3,23 +3,17 @@ on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
     paths:
+      - "apps/runner/**"
+      - "pnpm-workspace.yaml"
+      - ".npmrc"
       - ".github/workflows/intel-macos-sea.yml"
       - ".github/workflows/release.yml"
-      - "apps/runner/scripts/inject-sea.mjs"
-      - "apps/runner/scripts/build-binary.mjs"
-      - "apps/runner/scripts/build-account-config-windows-helper.mjs"
-      - "apps/runner/scripts/runner-artifacts.mjs"
-      - "apps/runner/scripts/windows-authenticode.mjs"
-      - "apps/runner/native/macos-skill-snapshots.c"
-      - "apps/runner/native/provider-home-lease-io.c"
       - "apps/desktop/scripts/build-sidecar.mjs"
       - "scripts/env-compat.mjs"
       - "scripts/verify-runner-release-version.sh"
       - "scripts/verify-control-plane-release-version.sh"
-      - "apps/runner/src/version.ts"
       - "apps/control-plane/src/release-version.ts"
       - "apps/desktop/package.json"
-      - "apps/runner/package.json"
       - "package.json"
       - "pnpm-lock.yaml"
       - ".nvmrc"
@@ -58,3 +52,6 @@ jobs:
           sh scripts/verify-control-plane-release-version.sh apps/control-plane/src/release-version.ts "$control"
           cmp "$runner" "apps/desktop/src-tauri/binaries/runner-$target"
           cmp "$control" "apps/desktop/src-tauri/binaries/control-plane-$target"
+      - name: Verify Packaged Discovery Probe Worker
+        timeout-minutes: 3
+        run: node apps/runner/scripts/verify-discovery-probe-worker-binary.mjs --packaged
