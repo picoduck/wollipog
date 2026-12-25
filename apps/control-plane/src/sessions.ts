@@ -2728,6 +2728,8 @@ export class SessionsService {
     // Replayed events took new sequence numbers after a crash: the upsert's new epoch makes open
     // dashboards drop their transcript and recover it again.
     this.db.onEventEpochAdvanced((sessionId) => this.hub.sessionChangedById(sessionId));
+    this.db.onUnverifiedAnswerer((sessionId, runnerSeq) => this.log.warn(JSON.stringify({
+      event: "question_answerer_unverified", sessionId, ...(runnerSeq === undefined ? {} : { runnerSeq }) })));
     // A restart can happen after a prompt reached a runner but before the delivery marker was
     // committed. Automatic retry would risk a duplicate turn, so recovery pauses every such cycle
     // for an explicit human restart and marks the uncertain step failed.
@@ -22673,6 +22675,14 @@ export class SessionsService {
     const answeredByUserId = action === "submit" && actor.kind === "human" && actor.id && !resolvedByParentSessionId
       ? actor.id
       : undefined;
+    // The runner repeats the member on its resolution, so the control plane keeps its own record of
+    // whom it sent for this occurrence and shows nobody the record does not prove (#2605).
+    // An async answer's command targets the recovery id, whatever occurrence the runner's card names.
+    const sentAnswer = action === "submit"
+      ? { sessionId, occurrenceId: pending.async ? pending.recoveryId : pending.occurrenceId, requestId, async: pending.async === true,
+          questions: pending.questions ?? [], userId: answeredByUserId ?? null,
+          ...(!pending.async && pending.recoveryReason === "provider_restart" ? { recoveryId: pending.recoveryId ?? "" } : {}) }
+      : undefined;
 
     if ((pending.async || pending.recoveryReason === "provider_restart") && action === "submit") {
       if (!pending.async && pending.ownerToolUseId) {
@@ -22711,6 +22721,7 @@ export class SessionsService {
           command,
           now,
           recoveredQuestionCommandId(sessionId, requestId, pending.recoveryId),
+          sentAnswer,
         );
         if (staged.disposition === "terminal") {
           return fail(
@@ -22750,6 +22761,7 @@ export class SessionsService {
       return ok(this.db.getSession(sessionId)!);
     }
 
+    const settle = sentAnswer && this.db.questionAnswerers.sendNow(sentAnswer);
     const sent = this.hub.sendToRunner(session.runnerId, {
       type: "answer_question", sessionId, requestId, answers, action,
       ...(pending.occurrenceId ? { occurrenceId: pending.occurrenceId } : {}),
@@ -22758,6 +22770,7 @@ export class SessionsService {
       ...(resolvedByParentSessionId ? { resolvedByParentSessionId } : {}),
       ...(automaticResponse && action === "dismiss" && actor.kind === "system" ? { automaticResponse } : {}),
     });
+    settle?.(sent);
     if (!sent) {
       this.recordGovernanceAudit(session, pending, "resolution", "delivery_failed", actor, Date.now(), {
         content: auditContent,
@@ -25449,7 +25462,9 @@ export class SessionsService {
       if (runnerSeq !== cursor + 1) {
         this.db.observeSessionAttentionEvent(sessionId, payload, now, `runner:${history?.historyEpoch ?? "legacy"}:${runnerSeq}`);
         this.hub.sessionChangedById(sessionId);
-        if (indexedHistory) this.db.reconcileRunnerHistory(sessionId, history.historyEpoch!, runnerSeq);
+        // A runner without indexed history still proves how far its log goes, so nothing sent before the
+        // gap is filled counts as sent into a complete history (#2605).
+        this.db.reconcileRunnerHistory(sessionId, indexedHistory ? history.historyEpoch! : undefined, runnerSeq);
         this.noteLiveContinuationArm(sessionId, payload);
         this.rehydrate.add(sessionId);
         void this.hydrateHistory(sessionId);
@@ -25922,11 +25937,14 @@ export class SessionsService {
       const automatic = questionPolicyAnswers(payload.questions, this.db.listGovernancePolicies(), this.db.sessionPersonalUser(sessionId), session());
       if (automatic) {
         const policySummary = this.questionAnswerSummary(sessionId, payload.questions, automatic.answers);
+        const settle = this.db.questionAnswerers.sendNow({ sessionId, occurrenceId: approval.occurrenceId,
+          requestId: approval.requestId, async: payload.async === true, questions: payload.questions, userId: null });
         const sent = this.hub.sendToRunner(head.runnerId, {
           type: "answer_question", sessionId, requestId: approval.requestId,
           answers: automatic.answers, action: "submit",
           ...(policySummary ? { answerSummary: policySummary } : {}),
         });
+        settle(sent);
         for (const policy of automatic.policies) {
           this.recordGovernanceAudit(session(), approval, "policy_decision", sent ? "answered" : "delivery_failed",
             { kind: "policy", id: policy.policyId }, now, { governancePolicyId: policy.policyId });

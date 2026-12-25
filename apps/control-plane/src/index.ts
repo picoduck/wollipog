@@ -1396,6 +1396,7 @@ app.register(async (instance) => {
   const runnerClient = {
     send: (d: string, onComplete?: (error?: Error) => void) => socket.send(d, onComplete),
     get bufferedAmount() { return socket.bufferedAmount; },
+    get open() { return socket.readyState === socket.OPEN; },
     asyncDelivery: true,
     close: (code?: number, reason?: string) => socket.close(code, reason),
     // Force-drop for the liveness sweep: a half-open socket never completes a graceful close.
