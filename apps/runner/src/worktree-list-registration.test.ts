@@ -10,6 +10,36 @@ import { WorktreePool } from "./worktree-pool.js";
 import { createWorktree } from "./worktree.js";
 
 const execFile = promisify(callbackExecFile);
+function releaseGate(path: string): void {
+  const fd = openSync(path, constants.O_WRONLY | constants.O_NONBLOCK);
+  try { writeSync(fd, "1"); }
+  finally { closeSync(fd); }
+}
+
+/** Linux-only gated fixture: bind cleanup to process start time, group and session identity. */
+function processIdentity(pid: number): string {
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+    const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+    return `${fields[2]}:${fields[3]}:${fields[19]}`;
+  } catch { return ""; }
+}
+
+test("a release whose Git reader has gone fails without blocking", { skip: process.platform !== "linux" }, async () => {
+  const root = mkdtempSync(join(tmpdir(), "wollipog-gone-gate-"));
+  try {
+    const path = join(root, "release");
+    await execFile("mkfifo", [path]);
+    await execFile(process.execPath, ["--input-type=module", "-e", `
+      import assert from 'node:assert/strict';
+      import {openSync, closeSync, constants, writeSync} from 'node:fs';
+      const release = ${releaseGate.toString()};
+      assert.throws(() => release(${JSON.stringify(path)}), {code:'ENXIO'});
+    `], { timeout: 2_000 });
+    assert.match(processIdentity(process.pid), /^\d+:\d+:\d+$/u);
+    assert.equal(processIdentity(-1), "", "missing identities cannot authorize cleanup signals");
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
 async function git(repo: string, ...args: string[]): Promise<string> {
   return (await execFile("git", ["-C", repo, ...args])).stdout;
 }
@@ -42,7 +72,9 @@ test("createWorktree survives an actual pool registration held with empty common
 const {spawn} = require('node:child_process');
 const {writeFileSync, readFileSync, existsSync, rmSync} = require('node:fs');
 const record = ${JSON.stringify(root)} + '/git-process-' + process.pid;
-writeFileSync(record, '');
+const identity = ${processIdentity.toString()};
+const owner = {wrapperIdentity:identity(process.pid)};
+writeFileSync(record, JSON.stringify(owner));
 const args = process.argv.slice(2);
 if (args.includes('list')) {
   writeFileSync(${JSON.stringify(join(root, "list-env"))}, JSON.stringify({LC_ALL:process.env.LC_ALL, LANGUAGE:process.env.LANGUAGE}));
@@ -59,7 +91,7 @@ if (args.includes('list') && (process.env.LC_ALL !== 'C' || process.env.LANGUAGE
 }
 const child = spawn(${JSON.stringify(realGit)}, args, {stdio:'inherit', detached:true, env: {...process.env,
   ...(poolAdd ? {LD_PRELOAD:${JSON.stringify(library)}, WOLLIPOG_TEST_COMMONDIR_GATE:${JSON.stringify(root)}} : {})}});
-if (child.pid) writeFileSync(record, String(child.pid));
+if (child.pid) writeFileSync(record, JSON.stringify({...owner, childPid:child.pid, childIdentity:identity(child.pid)}));
 const killGroup = () => { if (child.pid) { try { process.kill(-child.pid, 'SIGKILL'); } catch {} } };
 const timeout = setTimeout(killGroup, 10000);
 process.on('SIGTERM', killGroup);
@@ -90,7 +122,7 @@ child.on('close', code => {
     const creating = createWorktree(repo, "s_registration", { dataDir: join(root, "data"), poolAutoWarm: false });
     const outcome = creating.then(value => ({ value }), error => ({ error }));
     await Promise.race([outcome, retry]);
-    writeFileSync(join(root, "release"), "1");
+    releaseGate(join(root, "release"));
     held = false;
     await checkoutReady;
     const result = await outcome;
@@ -98,7 +130,7 @@ child.on('close', code => {
     await retry;
     assert.equal(result.value.created, true);
     assert.equal(pool.readyCount(repo), 0, "session creation finishes while pool checkout is still blocked");
-    writeFileSync(join(root, "checkout-release"), "1");
+    releaseGate(join(root, "checkout-release"));
     checkoutHeld = false;
     await warming;
     assert.equal(pool.readyCount(repo), 1);
@@ -107,23 +139,24 @@ child.on('close', code => {
   } finally {
     // A failed/timed-out Git may already be gone: teardown must not wait for a FIFO reader.
     for (const name of [...(held ? ["release"] : []), ...(checkoutHeld ? ["checkout-release"] : [])]) {
-      let fd: number | undefined;
-      try {
-        fd = openSync(join(root, name), constants.O_WRONLY | constants.O_NONBLOCK);
-        writeSync(fd, "1");
-      } catch { /* no reader remains; process-group cleanup below still runs */ }
-      finally { if (fd !== undefined) closeSync(fd); }
+      try { releaseGate(join(root, name)); }
+      catch { /* no reader remains; process-group cleanup below still runs */ }
     }
     reads.abort();
     process.env.PATH = previousPath;
     // A production timeout can SIGKILL a wrapper before its cleanup runs. Reap any recorded
     // Git process group and the wrapper itself, including a wrapper still blocked on a FIFO.
     for (const record of readdirSync(root).filter(name => name.startsWith("git-process-"))) {
-      let childPid = 0;
-      try { childPid = Number(readFileSync(join(root, record), "utf8")); }
+      let owner: { wrapperIdentity: string; childPid?: number; childIdentity?: string };
+      try { owner = JSON.parse(readFileSync(join(root, record), "utf8")) as typeof owner; }
       catch { continue; /* the wrapper completed and removed its record */ }
-      if (childPid > 0) { try { process.kill(-childPid, "SIGKILL"); } catch {} }
-      try { process.kill(Number(record.slice("git-process-".length)), "SIGKILL"); } catch {}
+      if (owner.childPid && owner.childIdentity && processIdentity(owner.childPid) === owner.childIdentity) {
+        try { process.kill(-owner.childPid, "SIGKILL"); } catch {}
+      }
+      const wrapperPid = Number(record.slice("git-process-".length));
+      if (owner.wrapperIdentity && processIdentity(wrapperPid) === owner.wrapperIdentity) {
+        try { process.kill(wrapperPid, "SIGKILL"); } catch {}
+      }
     }
     await warming;
     await pool.shutdown();

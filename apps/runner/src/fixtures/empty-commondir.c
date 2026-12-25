@@ -26,10 +26,12 @@ int open64(const char *path, int flags, ...) {
     char ready[4096], release[4096];
     snprintf(ready, sizeof(ready), "%s/%sready", gate, checkout ? "checkout-" : "");
     snprintf(release, sizeof(release), "%s/%srelease", gate, checkout ? "checkout-" : "");
+    /* Install the reader before announcing the gate. O_RDWR lets this open without a writer;
+       the test can then release with O_NONBLOCK, or fail promptly if this Git has died. */
+    int in = real_open(release, O_RDWR);
     int out = real_open(ready, O_WRONLY);
     write(out, "1", 1);
     close(out);
-    int in = real_open(release, O_RDONLY);
     char byte;
     read(in, &byte, 1);
     close(in);
