@@ -377,6 +377,7 @@ import {
   type WorktreeHandle,
   heldWorktreeRefusal,
   heldWorktreeWayOn,
+  resolveNativeCommonGitDirFast,
   type WorktreeHolder,
   type RecoveredBranchWorktree,
   type DiscoveredMergedPullRequest,
@@ -2149,7 +2150,7 @@ export class SessionManager {
   private readonly worktreePullRequestReconcileTimer: ReturnType<typeof setInterval>;
   private historyMaintenanceKickoff: ReturnType<typeof setTimeout> | null = null;
   private pendingBranchRestoreTimer: ReturnType<typeof setTimeout> | null = null;
-  private poolWarmSettledSeq = 0;
+  private refCleanupWakeSeq = 0;
   private historyMaintenanceRunning = false;
   private providerStateReconciling = false;
   private worktreePullRequestReconciling = false;
@@ -2441,7 +2442,12 @@ export class SessionManager {
       expectedProfileIdForHome: (home) => this.providerProfileExpectation(home),
     }) : undefined;
     this.stateDir = dataDir ?? join(store.rootPath(), ".runner-data");
-    this.refDeletionLocks = new RefDeletionLockJournal(join(this.stateDir, "ref-deletion-locks"), runnerId);
+    this.refDeletionLocks = new RefDeletionLockJournal(join(this.stateDir, "ref-deletion-locks"), runnerId,
+      (commonGitDir) => {
+        // Advance synchronously, even if the refused attempt has not persisted its pending row yet.
+        this.refCleanupWakeSeq++;
+        if (!this.shuttingDown) void this.resumeRefCleanupAfterCheckout(commonGitDir).catch(() => {});
+      });
     // Locks a previous runner process left are removed before this one deletes anything.
     void this.refDeletionLocks.recover();
     this.cleanupJournal = new WorktreeCleanupJournal(this.stateDir);
@@ -2449,7 +2455,7 @@ export class SessionManager {
       dataDir: this.stateDir,
       refDeletionLocks: this.refDeletionLocks,
       log: (msg) => this.log(msg),
-      onWarmSettled: (repoPath) => this.resumeRefCleanupAfterPoolWarm(repoPath),
+      onWarmSettled: (repoPath) => this.resumeRefCleanupForRepo(repoPath),
     });
     this.worktreeSetupTrust = new WorktreeSetupTrustStore(this.stateDir);
     this.worktreePortAllocator = new WorktreePortAllocator(this.stateDir, this.worktreePorts);
@@ -6071,7 +6077,7 @@ export class SessionManager {
               this.cleanupJournal.add(record);
             }
           }
-          const warmSeqBefore = this.poolWarmSettledSeq;
+          const wakeSeqBefore = this.refCleanupWakeSeq;
           const released = await this.releaseRollbackBranch(
             record.repoPath,
             record.branch,
@@ -6093,8 +6099,8 @@ export class SessionManager {
             delete record.rollbackBranchRestorePending;
             record.rollbackBranchReleasePending = true;
             this.cleanupJournal.add(record);
-            if (this.poolWarmSettledSeq !== warmSeqBefore && !this.shuttingDown) {
-              setImmediate(() => void this.reapWorktree(record).catch(() => {}));
+            if (this.refCleanupWakeSeq !== wakeSeqBefore && !this.shuttingDown) {
+              setImmediate(() => { if (!this.shuttingDown) void this.reapWorktree(record).catch(() => {}); });
             }
             return { removed: false, reason: "unavailable" };
           }
@@ -6258,7 +6264,7 @@ export class SessionManager {
     // lifecycle state change and therefore still drives operator-attention age.
     record.lastAttemptAt = Date.now();
     this.cleanupJournal.updateRetainedRef(record);
-    const warmSeqBefore = this.poolWarmSettledSeq;
+    const wakeSeqBefore = this.refCleanupWakeSeq;
     const result = await this.reclaimRetainedRef(record);
     if (result.state === "pending") {
       const nextRestorePending = result.restorePending === true;
@@ -6286,8 +6292,8 @@ export class SessionManager {
         this.logRetainedRefState(record);
       }
       if (result.reason === "git_unavailable" && !nextRestorePending &&
-          this.poolWarmSettledSeq !== warmSeqBefore && !this.shuttingDown) {
-        setImmediate(() => void this.reapRetainedRef(record).catch(() => {}));
+          this.refCleanupWakeSeq !== wakeSeqBefore && !this.shuttingDown) {
+        setImmediate(() => { if (!this.shuttingDown) void this.reapRetainedRef(record).catch(() => {}); });
       }
       return;
     }
@@ -6331,8 +6337,22 @@ export class SessionManager {
     });
   }
 
-  private resumeRefCleanupAfterPoolWarm(repoPath: string): void {
-    this.poolWarmSettledSeq++;
+  private async resumeRefCleanupAfterCheckout(commonGitDir: string): Promise<void> {
+    const repoPaths = new Set([
+      ...this.cleanupJournal.list(), ...this.cleanupJournal.listRetainedRefs(),
+    ].filter((record) => record.context.kind === "native").map((record) => record.repoPath));
+    for (const repoPath of repoPaths) {
+      if (this.shuttingDown) return;
+      const directory = await resolveNativeCommonGitDirFast(repoPath);
+      // Match the journal's canonical lane key, including repositories opened through aliases.
+      if (directory && await realpath(directory).catch(() => directory) === commonGitDir) {
+        this.resumeRefCleanupForRepo(repoPath);
+      }
+    }
+  }
+
+  private resumeRefCleanupForRepo(repoPath: string): void {
+    this.refCleanupWakeSeq++;
     if (this.shuttingDown) return;
     for (const record of this.cleanupJournal.list()) {
       if (record.context.kind !== "native" || !sameWorktreePath(record.context, record.repoPath, repoPath)) continue;
@@ -22186,7 +22206,7 @@ export class SessionManager {
             this.cleanupJournal.add(record);
           }
         }
-        const warmSeqBefore = this.poolWarmSettledSeq;
+        const wakeSeqBefore = this.refCleanupWakeSeq;
         const released = await this.releaseRollbackBranch(
           record.repoPath,
           record.branch,
@@ -22206,8 +22226,8 @@ export class SessionManager {
           record.rollbackBranchReleasePending = true;
           this.cleanupJournal.add(record);
           this.noteRollbackFailure(record);
-          if (this.poolWarmSettledSeq !== warmSeqBefore && !this.shuttingDown) {
-            setImmediate(() => void this.reapWorktree(record).catch(() => {}));
+          if (this.refCleanupWakeSeq !== wakeSeqBefore && !this.shuttingDown) {
+            setImmediate(() => { if (!this.shuttingDown) void this.reapWorktree(record).catch(() => {}); });
           }
           return true;
         }

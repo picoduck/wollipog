@@ -439,7 +439,8 @@ export class RefDeletionLockJournal {
   private readonly checkouts = new Map<string, number>();
   private readonly checkoutIdle = new Map<string, { done: Promise<void>; resolve: () => void }>();
 
-  constructor(private readonly directory: string, private readonly runnerId: string) {}
+  constructor(private readonly directory: string, private readonly runnerId: string,
+    private readonly onCheckoutIdle?: (commonGitDir: string) => void) {}
 
   /** Admit one local checkout mutation after any deletion releases its locks. Checkouts may run
    * concurrently; replayable cleanup defers and explicit deletions wait briefly. Only admission
@@ -620,6 +621,8 @@ export class RefDeletionLockJournal {
           this.checkouts.delete(checkoutKey);
           this.checkoutIdle.get(checkoutKey)?.resolve();
           this.checkoutIdle.delete(checkoutKey);
+          // Only a checkout-to-idle transition wakes durable cleanup. Deletions never emit it.
+          if (!this.closed) this.onCheckoutIdle?.(checkoutKey);
         }
       }
       await keeper.release().catch(() => undefined);
