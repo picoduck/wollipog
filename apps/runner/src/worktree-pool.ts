@@ -20,6 +20,7 @@
  */
 
 import { createHash, randomUUID } from "node:crypto";
+import { readWorktreeList } from "./worktree-list.js";
 import {
   accessSync,
   constants,
@@ -145,7 +146,8 @@ function treeContainsSubmodules(lsTreeZ: string): boolean {
 }
 
 async function gitNative(cwd: string, args: string[], timeoutMs = 30_000, signal?: AbortSignal): Promise<string> {
-  return (await runContextCommand(NATIVE_CONTEXT, "git", args, { cwd, timeoutMs, ...(signal ? { signal } : {}) })).stdout;
+  const run = async () => (await runContextCommand(NATIVE_CONTEXT, "git", args, { cwd, timeoutMs, ...(signal ? { signal } : {}) })).stdout;
+  return args[0] === "worktree" && args[1] === "list" ? readWorktreeList(cwd, run) : run();
 }
 
 export class WorktreePool {
