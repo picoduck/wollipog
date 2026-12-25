@@ -43,7 +43,7 @@ test("the operator detail lives only behind Show Details", () => {
 test("a missing web bundle points at the release bundle first and the source build second", () => {
   const { sentence, details } = copy.pairingBlockedCopy("not-web-served");
   assert.doesNotMatch(sentence, /build/iu, "a release install has nothing to build");
-  assert.match(details?.sentence ?? "", /WOLLIPOG_WEB_DIST.*wollipog-web\.tar\.gz.*beside the packaged executable.*source checkout.*restart/u);
+  assert.match(details?.sentence ?? "", /WOLLIPOG_WEB_DIST.*wollipog-web\.tar\.gz.*beside the packaged executable.*source checkout.*apps\/web\/dist.*wollipog admin doctor.*restart/u);
 });
 
 test("every fixed sentence in the dialog is in plain words", () => {

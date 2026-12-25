@@ -41,10 +41,10 @@ export function pairingBlockedCopy(reason: PairingBlocker, serverDetail?: string
     case "not-web-served":
       return {
         title: "This Computer Isn't Serving Wollipog's Pages",
-        sentence: "Wollipog's web app files are missing on this computer. Add them and restart Wollipog, then create a new link.",
+        sentence: "Wollipog couldn't find or read its web app files on this computer. Fix that and restart Wollipog, then create a new link.",
         networkSettings: false,
         details: {
-          sentence: "Set WOLLIPOG_WEB_DIST to the web/ directory extracted from the release's wollipog-web.tar.gz, or place that directory beside the packaged executable. In a source checkout, set it to apps/web/dist after running the command below. Then restart the control plane.",
+          sentence: "Set WOLLIPOG_WEB_DIST to the web/ directory extracted from the release's wollipog-web.tar.gz, or place that directory beside the packaged executable. In a source checkout, set it to the checkout's apps/web/dist directory after running the command below. If the files are already there, wollipog admin doctor names any directory the control plane couldn't read. Then restart the control plane.",
           command: "pnpm --filter @wollipog/web build",
         },
       };
