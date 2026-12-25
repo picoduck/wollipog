@@ -544,10 +544,19 @@ export function piToolKind(name: string): string | undefined {
   return undefined;
 }
 
+function piToolPath(args: Record<string, unknown>): string {
+  return asString(args.path) || asString(args.file_path) || asString(args.query) || asString(args.pattern);
+}
+
+/** Whether these arguments give a Pi tool call more of a title than its name. */
+export function piArgsDescribeCall(args: Record<string, unknown>): boolean {
+  return Boolean(asString(args.command) || piToolPath(args));
+}
+
 export function piToolTitle(name: string, args: Record<string, unknown>): string {
   const command = asString(args.command);
   if (command) return clip(command, TITLE_CLIP);
-  const path = asString(args.path) || asString(args.file_path) || asString(args.query) || asString(args.pattern);
+  const path = piToolPath(args);
   return clip(path ? `${name}: ${path}` : name || "Pi Tool", TITLE_CLIP);
 }
 

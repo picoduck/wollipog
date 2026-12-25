@@ -16,7 +16,7 @@ import {
   PiRpcTransportError,
 } from "../pi-rpc-peer.js";
 import { runContextCommand } from "../context-command.js";
-import { piToolKind, piToolTitle } from "../external/parse.js";
+import { piArgsDescribeCall, piToolKind, piToolTitle } from "../external/parse.js";
 import {
   commandTargetsManagedWorktree,
   MANAGED_WORKTREE_UNINSPECTABLE_REFUSAL,
@@ -859,7 +859,7 @@ export class PiRpcDriver implements Driver {
     const name = string(event.toolName) ?? known?.name ?? "";
     const given = object(event.args) ?? {};
     // Arguments that name no command or path never replace ones that did.
-    const describes = piToolTitle("", given) !== piToolTitle("", {});
+    const describes = piArgsDescribeCall(given);
     const args = describes ? given : known?.unnamedArgs ?? given;
     const text = boundedText(event.args);
     if (!known || (name && !known.name)) {

@@ -294,32 +294,41 @@ test("a live Pi title clips a long command exactly as its import does (#3592)", 
 });
 
 test("a Pi call keeps the best name, arguments and status seen so far, in any event order (#3592)", () => {
-  const args = { path: "/repo/src/a.ts" };
   type Step = { label: string; record: object; name?: true; args?: true; status?: string };
-  const steps: Step[] = [
-    { label: "announce", record: callStart("call"), },
-    { label: "announce named", record: callStart("call", "read"), name: true },
-    { label: "start", record: executionStart("call"), status: "in_progress" },
-    { label: "start named", record: executionStart("call", "read"), name: true, status: "in_progress" },
-    { label: "start with args", record: executionStart("call", undefined, args), args: true, status: "in_progress" },
-    { label: "start named with args", record: executionStart("call", "read", args), name: true, args: true, status: "in_progress" },
-    { label: "end", record: executionEnd("call"), status: "completed" },
-  ];
-  const check = (sequence: Step[]) => {
-    const named = sequence.some((step) => step.name);
-    const described = sequence.some((step) => step.args);
-    assert.deepEqual(statedTool(liveEvents(...sequence.map((step) => step.record)), "call"), {
-      title: `${named ? "read" : "Pi Tool"}${described ? ": /repo/src/a.ts" : ""}`,
-      toolKind: named ? "read" : undefined,
-      status: sequence.findLast((step) => step.status)?.status ?? "pending",
-    }, sequence.map((step) => step.label).join(" → "));
+  const everyOrder = (tool: string, kind: string, args: Record<string, unknown>, title: (name: string) => string) => {
+    const steps: Step[] = [
+      { label: "announce", record: callStart("call") },
+      { label: "announce named", record: callStart("call", tool), name: true },
+      { label: "start", record: executionStart("call"), status: "in_progress" },
+      { label: "start named", record: executionStart("call", tool), name: true, status: "in_progress" },
+      { label: "start with args", record: executionStart("call", undefined, args), args: true, status: "in_progress" },
+      { label: "start named with args", record: executionStart("call", tool, args), name: true, args: true, status: "in_progress" },
+      { label: "end", record: executionEnd("call"), status: "completed" },
+    ];
+    const check = (sequence: Step[]) => {
+      const named = sequence.some((step) => step.name);
+      const name = named ? tool : "Pi Tool";
+      assert.deepEqual(statedTool(liveEvents(...sequence.map((step) => step.record)), "call"), {
+        title: sequence.some((step) => step.args) ? title(name) : name,
+        toolKind: named ? kind : undefined,
+        status: sequence.findLast((step) => step.status)?.status ?? "pending",
+      }, `${JSON.stringify(args)}: ${sequence.map((step) => step.label).join(" → ")}`);
+    };
+    const extend = (sequence: Step[]) => {
+      if (sequence.length) check(sequence);
+      if (sequence.length === 4) return;
+      for (const step of steps) {
+        // An end is only ever sent for a call that started.
+        if (step.label !== "end" || sequence.some((seen) => seen.status)) extend([...sequence, step]);
+      }
+    };
+    extend([]);
   };
-  const extend = (sequence: Step[]) => {
-    if (sequence.length) check(sequence);
-    // An end is only ever sent for a call that started.
-    if (sequence.length < 4) for (const step of steps) if (step.label !== "end" || sequence.some((seen) => seen.status)) extend([...sequence, step]);
-  };
-  extend([]);
+  const args = { path: "/repo/src/a.ts" };
+  everyOrder("read", "read", args, (name) => `${name}: /repo/src/a.ts`);
+  everyOrder("bash", "execute", { command: "npm test" }, () => "npm test");
+  // A command that reads like the title of a call with no name or arguments is still a command.
+  everyOrder("bash", "execute", { command: "Pi Tool" }, () => "Pi Tool");
 
   assert.equal(liveEvents(executionStart("call", "read", args), callStart("call", "read")).length, 1,
     "a late announcement that adds nothing is not logged");
