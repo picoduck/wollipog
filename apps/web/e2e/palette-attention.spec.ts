@@ -130,7 +130,9 @@ test.describe("at 1440×900 with a mouse", () => {
     await expect(group(page, "Needs Your Input").getByRole("option").first()).toContainText("Running");
     const unavailable = group(page, "Needs Your Input").getByRole("option", { name: /Session Unavailable/ });
     await expect(unavailable).toBeDisabled();
-    expect(await place()).toEqual(before);
+    const removedRow = await unavailable.getAttribute("id");
+    expect(await place(), "only the row that opens nothing stops offering its chord")
+      .toEqual(before.map(([id, chord, ...box]) => [id, id === removedRow ? null : chord, ...box]));
     await expect(row).toHaveAttribute("aria-selected", "true");
     await expect(row).toContainText(ATTENTION_TITLES.west);
     await page.mouse.down();

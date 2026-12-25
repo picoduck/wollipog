@@ -1050,6 +1050,9 @@ test("a removed session keeps its row, unavailable: neither Enter, a click nor i
   assert.equal(ui.label(ui.options()[1]!), next);
   assert.deepEqual([ui.label(row), ui.detail(row), row.getAttribute("aria-disabled")],
     ["Session Unavailable", "It may have been deleted, or you may not have access.", "true"]);
+  assert.deepEqual(ui.options().slice(0, 3).map((option) => [option.getAttribute("aria-keyshortcuts"), option.querySelector("kbd")?.textContent]),
+    [[null, undefined], ["Control+Shift+2", "Ctrl+Shift+2"], ["Control+Shift+3", "Ctrl+Shift+3"]],
+    "it offers no chord, and the others keep theirs");
   await ui.key(ui.input(), "Enter");
   await ui.chord(1);
   await act(async () => { row.click(); });

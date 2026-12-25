@@ -434,7 +434,7 @@ export function CommandPalette({ initialQuery = "", onClose, onOpenShortcuts }: 
                 {section.entries.map((entry) => {
                   index += 1;
                   const i = index;
-                  const chord = entry.number === undefined ? null : paletteSessionKeys(entry.number);
+                  const chord = entry.number === undefined || entry.disabled ? null : paletteSessionKeys(entry.number);
                   return (
                     <button
                       key={entry.key}
