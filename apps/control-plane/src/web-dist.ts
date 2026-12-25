@@ -13,7 +13,7 @@
  */
 
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
+import { closeSync, constants, existsSync, fstatSync, openSync, readFileSync, readSync, statSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { readCompatibleEnv, type LegacyEnvironmentWarning } from "./env-compat.js";
 
@@ -48,6 +48,54 @@ export const MISSING_WEB_BUNDLE_REMEDY =
   "extracted from the release's wollipog-web.tar.gz, or apps/web/dist after `pnpm --filter @wollipog/web build` " +
   "in a source checkout), or place that web/ directory beside the packaged executable; then restart the control plane";
 
+/** A candidate bundle passed over because this process cannot read its `index.html`. */
+export interface UnreadableWebBundle {
+  dir: string;
+  /** The file system's error code, or `NOT_A_FILE`. */
+  code: string;
+}
+
+export interface WebDistResolution {
+  /** The bundle to serve, or null when no candidate is usable. */
+  dir: string | null;
+  /** Unreadable candidates that come before `dir`, in lookup order; all of them when `dir` is null. */
+  unreadable: UnreadableWebBundle[];
+}
+
+const NOT_A_FILE = "NOT_A_FILE";
+const ACCESS_DENIED = new Set(["EACCES", "EPERM"]);
+
+/**
+ * Names a skipped bundle for the startup log and the local admin commands. It contains the path, so
+ * it must never reach a response that needs no sign-in.
+ */
+export function skippedWebBundleMessage({ dir, code }: UnreadableWebBundle): string {
+  const reason = ACCESS_DENIED.has(code) ? "permission denied" : code === NOT_A_FILE ? "it is not a regular file" : code;
+  return `skipped the web bundle in ${dir}: its index.html cannot be read (${reason})`;
+}
+
+/**
+ * What the operator should do to get a dashboard. An unreadable bundle needs its files fixed, not the
+ * missing-bundle advice to set a variable that may already be set. The first one leads: it is the
+ * one the lookup prefers, and fixing it is enough. Contains a path, like `skippedWebBundleMessage`.
+ */
+export function webBundleRemedy(unreadable: readonly UnreadableWebBundle[]): string {
+  const first = unreadable[0];
+  if (!first) return MISSING_WEB_BUNDLE_REMEDY;
+  const fix = ACCESS_DENIED.has(first.code)
+    ? `let the account that runs the control plane open ${first.dir} and read every file in it`
+    : `replace the damaged web bundle in ${first.dir}`;
+  return `${fix}, or set WOLLIPOG_WEB_DIST to a bundle that account can read; then restart the control plane`;
+}
+
+/** The `GET /` 404. Anyone who can reach the port sees it, so it never names a directory. */
+export function webBundleNotServedError(unreadable: readonly UnreadableWebBundle[]): string {
+  return unreadable.length === 0
+    ? `no web bundle is served; ${MISSING_WEB_BUNDLE_REMEDY}`
+    : "no web bundle is served; the control plane cannot read its web bundle. " +
+      "The startup log and `wollipog admin doctor` name the directory to fix";
+}
+
 /** Cache the app shell only for immutable packaged assets, never a watched source build. */
 export function shouldCacheWebIndex(execPath: string, lifecycleEvent?: string): boolean {
   return isPackagedExec(execPath) || lifecycleEvent !== "dev";
@@ -74,31 +122,75 @@ export function webDistCandidates(
   if (isPackagedExec(execPath)) out.push(join(dirname(execPath), "web"));
   out.push(join(cwd, "apps", "web", "dist"));
   out.push(join(cwd, "..", "web", "dist"));
-  return out;
+  // The override often names one of the default locations; trying it twice would report it twice.
+  const paths = out.map((dir) => resolve(dir));
+  return out.filter((_, index) => paths.indexOf(paths[index]!) === index);
+}
+
+/** The file system reads the lookup makes; injectable so tests need no real permissions. */
+export interface WebDistFiles {
+  exists(path: string): boolean;
+  /** Null when the regular file at `path` can be read, else the code of the error that stops it. */
+  readFailure(path: string): string | null;
 }
 
 /**
- * Does `dir` look like a BUILT bundle rather than a source root? `@fastify/static` publishes the
+ * Reads one byte rather than testing the mode: ACLs, network mounts and mandatory access control can
+ * all refuse a read that a permission test allows. Startup must not block on a FIFO or device: `stat`
+ * rules out one already there, and the non-blocking open and `fstat` one swapped in afterwards.
+ */
+function readFailure(path: string): string | null {
+  try {
+    if (!statSync(path).isFile()) return NOT_A_FILE;
+    // Windows has neither FIFOs in the file system nor this flag.
+    const fd = openSync(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
+    try {
+      if (!fstatSync(fd).isFile()) return NOT_A_FILE;
+      readSync(fd, Buffer.alloc(1));
+    } finally {
+      closeSync(fd);
+    }
+    return null;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code ?? "unknown error";
+  }
+}
+
+const REAL_FILES: WebDistFiles = { exists: existsSync, readFailure };
+
+/**
+ * Does `dir` look like a source root rather than a BUILT bundle? `@fastify/static` publishes the
  * whole rooted directory, so `WOLLIPOG_WEB_DIST=apps/web` (an easy slip — the var says "web dist")
  * would expose `src/`, `package.json`, and configs. A built Vite bundle never contains either.
  */
-export function looksLikeBuiltBundle(dir: string, exists: (p: string) => boolean): boolean {
-  if (!exists(join(dir, "index.html"))) return false;
-  return !exists(join(dir, "package.json")) && !exists(join(dir, "src"));
+function looksLikeSourceRoot(dir: string, files: WebDistFiles): boolean {
+  return files.exists(join(dir, "package.json")) || files.exists(join(dir, "src"));
 }
 
-/** First candidate that holds a built bundle, or null when none is present. */
+/**
+ * The first candidate that holds a built bundle this process can read, plus the unreadable ones it
+ * passed over. A candidate that is absent or is a source root is skipped silently.
+ */
 export function resolveWebDist(
   env: WebDistEnvironment = process.env,
   cwd: string = process.cwd(),
   execPath: string = process.execPath,
-  exists: (p: string) => boolean = existsSync,
+  files: WebDistFiles = REAL_FILES,
   warn: LegacyEnvironmentWarning = (message) => console.warn(`[control-plane] ${message}`),
-): string | null {
-  for (const dir of webDistCandidates(env, cwd, execPath, warn)) {
-    if (looksLikeBuiltBundle(dir, exists)) return dir;
+): WebDistResolution {
+  const unreadable: UnreadableWebBundle[] = [];
+  const overridden = Boolean(readCompatibleEnv(env, "WOLLIPOG_WEB_DIST", "MAM_WEB_DIST"));
+  for (const [index, dir] of webDistCandidates(env, cwd, execPath, warn).entries()) {
+    const code = files.readFailure(join(dir, "index.html"));
+    if (code === "ENOENT" || code === "ENOTDIR") continue;
+    if (looksLikeSourceRoot(dir, files)) continue;
+    if (code === null) return { dir, unreadable };
+    // A default location behind a directory this process cannot enter (started from another user's
+    // home, for example) may hold no bundle at all. Only the operator's own choice is reported then.
+    const chosen = overridden && index === 0;
+    if (chosen || files.exists(dir)) unreadable.push({ dir, code });
   }
-  return null;
+  return { dir: null, unreadable };
 }
 
 /**

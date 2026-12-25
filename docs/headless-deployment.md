@@ -208,7 +208,7 @@ exposure and backup advice on this page applies to a directly started control pl
 
 ### Check the Dashboard Bundle
 
-The startup log says `serving the web app from <directory>` when a bundle was found, and
+The startup log says `serving the web app from <directory>` when a usable bundle was found, and
 `no usable web bundle found` when none was. In the second case the API and `/healthz` still work, but
 `GET /` returns 404. `wollipog admin status` and `wollipog admin doctor` report the same state.
 
@@ -217,9 +217,16 @@ directory, not the archive or the directory you extracted it into. A directory w
 one that also contains `package.json` or `src/` (source code), is skipped without stopping startup: the
 control plane goes on to a `web/` directory beside the executable and then to
 [source-checkout locations](./device-auth.md#serving-the-web-app), so check the directory named in the
-log. Only the presence of those files is checked. The account that runs the control plane must also be
-able to read the bundle; if it cannot read `index.html`, `GET /` returns 404 although the log names the
-directory.
+log.
+
+The account that runs the control plane must be able to open that directory and read every file in it.
+At startup the control plane reads `index.html` to check. If it cannot, it logs the warning
+`skipped the web bundle in <directory>: its index.html cannot be read (<reason>)` and goes on to the
+next location. `wollipog admin status` and `wollipog admin doctor` name the skipped directory too,
+even when another bundle is served in its place. If no readable bundle is left, `GET /` returns 404
+and says only that the bundle cannot be read, without naming the directory, because that response
+needs no sign-in. Fix the permissions, or point `WOLLIPOG_WEB_DIST` at a readable bundle. The other
+files in the bundle are not checked.
 
 The bundle is looked up once, at startup; restart the control plane after changing it. Use the bundle
 from the same release as the executable, and replace both together when you upgrade.

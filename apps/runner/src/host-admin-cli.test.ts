@@ -243,7 +243,7 @@ test("admin status emits stable JSON and a readable summary authenticated with t
 
   assert.match(readable, /Dashboard {9}web bundle served(?! *;)/u);
   const unserved = formatStatus(status({ dashboard: { webServed: false, pairingHosts: [] } }));
-  assert.match(unserved, /Dashboard {9}web bundle not served; set WOLLIPOG_WEB_DIST/u);
+  assert.match(unserved, /Dashboard {9}web bundle not served; set WOLLIPOG_WEB_DIST to a bundle the control plane can read/u);
 });
 
 test("admin user list and device list render tables and JSON", async (t) => {

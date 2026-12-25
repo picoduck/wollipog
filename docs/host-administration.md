@@ -71,13 +71,14 @@ durable credential on explicit invocation; do not pipe it into logs.
 
 Reports, without secrets: control-plane version, protocol and API versions, health and uptime, bind
 host, port, and mode (`loopback`, `wildcard`, or `address`), tailnet-only mode, the configured
-public origin, whether the web bundle is served (set `WOLLIPOG_WEB_DIST` when it is not; see
-[Check the Dashboard Bundle](./headless-deployment.md#check-the-dashboard-bundle)) and which addresses
-pairing links would use,
+public origin, whether the web bundle is served (set `WOLLIPOG_WEB_DIST` to a readable bundle when it
+is not; see [Check the Dashboard Bundle](./headless-deployment.md#check-the-dashboard-bundle)) and which
+addresses pairing links would use,
 database and artifact-store readiness, the local credential file audit (type, symlink, mode,
 owner), registered and online runners with their protocol versions, the paired-device count, and a
 `warnings` list covering plain-HTTP origins, missing public origin beyond loopback, unsafe credential
-files, offline runners, and protocol mismatches. `--json` returns the `HostAdminStatusView` shape
+files, dashboard bundles skipped because the service account cannot read them, offline runners, and
+protocol mismatches. `--json` returns the `HostAdminStatusView` shape
 from `@wollipog/protocol`.
 
 ### `admin doctor`
