@@ -2687,25 +2687,32 @@ runner records the answering member's user id as `answeredByUserId` on that exac
 it sent for each logged question (`question_answerers`). It decides each resolution once, when it
 first stores it, and removes the runner's value wherever the two disagree or no record exists
 (#2605), so the row never names a member on the runner's word alone. A named member sent an answer
-to that exact question before the resolution was stored, and no other member did. The control plane
-cannot tell which logged resolution the runner produced from that answer, or when it really logged
-it, so a dishonest runner can attach the name of a member who did answer to its own resolution of
-that same question; and when the runner has asked the same question again without that having
-arrived yet, an answer counts for the asking the control plane has, so its member can be named on
-that earlier one. Names do not survive a replaced history: Reprocess, or an upgrade that changes the
-history epoch, makes the session's earlier answers neutral for good, and a fork names nobody for the
-answers it inherits. The row reads "Answered at …" until the viewer's identity is loaded, and in a
-shared organization for an answer without a proven member: one of those, one from an older runner or
-control plane, one to a question stored, or with a request id answered in that session, before the
-control plane kept that record, one to a question that two members, or a member and a policy or
-parent session, answered, counting every time it was asked under the same occurrence and even when
-the first answer failed, one to a question recovered after a provider restart when its recovery id
-does not point at that exact stored question, or to any question with its request id after that when
-another member answers it, one sent while the session's history was still loading or interrupted by
-a crash of the control plane as it was sent, or one in a history preview, which is read before the
-history is stored and checked; a single-member installation reads "you" for any of these that has an
-answer summary, and "Answered at …" for one with neither a summary nor a member. Governance decision
-rows
+to that exact question before the resolution was stored, and no other answer the control plane
+counted for that occurrence came from anyone else. Four kinds of answer are sent without being
+counted there: one by a member or a policy to a blocking question, when a later question with the
+same request id that has not arrived yet receives it; one to a runner's async card that carries a
+blocking question's recovery id, when the runner uses it for that question; one given before the
+control plane kept that record, when it has no audit entry and its question was not stored by then;
+and one by a policy before then, when its question was no longer stored. The first two need a
+dishonest runner, and in the last two an honest one names the member only if it used their answer.
+The control plane also cannot tell which logged resolution the runner produced from that answer, or
+when it really logged it, so a dishonest runner can attach the name of a member who did answer to
+its own resolution of that same question; and when the runner has asked the same question again
+without that having arrived yet, an answer counts for the asking the control plane has, so its
+member can be named on that earlier one. Names do not survive a replaced history: Reprocess, or an
+upgrade that changes the history epoch, makes the session's earlier answers neutral for good, and a
+fork names nobody for the answers it inherits. The row reads "Answered at …" until the viewer's
+identity is loaded, and in a shared organization for an answer without a proven member: one of
+those, one from an older runner or control plane, one to a question stored, or with a request id
+answered in that session, before the control plane kept that record, one to a question that two
+members, or a member and a policy or parent session, answered, counting every time it was asked
+under the same occurrence and even when the first answer failed, one to a question recovered after a
+provider restart when its recovery id does not point at that exact stored question, or to any
+question with its request id after that when another member answers it, one sent while the session's
+history was still loading or interrupted by a crash of the control plane as it was sent, or one in a
+history preview, which is read before the history is stored and checked; a single-member
+installation reads "you" for any of these that has an answer summary, and "Answered at …" for one
+with neither a summary nor a member. Governance decision rows
 follow the same rule ("Approved by You", "Denied by Grace Hopper", "Approved by Another Member"),
 and their Decided By fact names the member the same way. The answer is the content-safe
 summary the control plane sends with it, which the runner records as `answers` on that request's

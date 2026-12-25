@@ -948,13 +948,17 @@ test("an answer contests the same question asked again, received or not, sent on
   }
 });
 
-/** One random history of one session against the real service: a lying runner, two members, and every
- * way an answer can be sent, held, lost or read again. The judge knows only what the runner logged and
+/** One random history of one session against the real service: a lying runner, two members, and many of the
+ * ways an answer can be sent, held, lost or read again. The judge knows only what the runner logged and
  * what its socket took. A resolution may name a member only if a command with their answer targeted the
  * question it lands on, since the history was last replaced, and no command sent before the resolution was
  * stored carried anybody else's answer for that question's occurrence, or for a recovery id that points at
  * no question with its request id. The runner can have asked again without the control plane having received
- * it, so the question a command targeted is the one in the runner's log or the one in the stored history. */
+ * it, so the question a command targeted is the one in the runner's log or the one in the stored history.
+ *
+ * It does not show that nobody else answered. The judge delivers a direct answer by its occurrence, where the
+ * real runner looks for the request id alone, so it cannot see the first case listed on `QuestionAnswerers`.
+ * The histories leave out the other three, and answers by a policy. */
 async function randomHistory(db: ControlPlaneDb, seed: number) {
   let state = seed;
   const random = () => { // mulberry32
@@ -1009,8 +1013,8 @@ async function randomHistory(db: ControlPlaneDb, seed: number) {
       const command = message.type === "answer_question" ? message
         : message.type === "durable_session_command" && message.command.type === "answer_recovered_question" ? message.command : null;
       if (!command || command.sessionId !== id || (command.type === "answer_question" && command.action !== "submit")) return;
-      // As the runner looks it up: the exact logged question of a recovery id, the latest async question,
-      // or the latest question with the occurrence.
+      // The exact logged question of a recovery id, the latest async question, or, for a direct answer, the
+      // latest question with the occurrence. The real runner finds that last one by its request id alone.
       const exact = command.type === "answer_recovered_question" ? /^question:(\d+):(\d+)$/u.exec(command.recoveryId) : null;
       const received = new Set(stored().map((event) => event.runnerSeq));
       const targets = [questions(), questions().filter(({ seq }) => received.has(seq))].flatMap((known) =>

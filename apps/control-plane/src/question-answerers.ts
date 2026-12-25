@@ -56,16 +56,30 @@ interface AnswerRow {
  * shows a member only where the two agree. The runner's value is never a fallback.
  *
  * Each resolution is decided once, when it is first stored. Stored events only ever gain later ones, so
- * the answers that could have settled it are those already sent for the question it lands on. It names a
- * member only if they answered that question, and every answer sent for its occurrence came from them.
+ * the answers that could have settled it are among those already sent. It names a member only if they
+ * answered the question it lands on, and every answer counted for its occurrence came from them.
  *
- * The guarantee: a named member sent an answer to that exact question before the resolution was stored,
- * and no other member did. The limit: nothing shows which logged event a runner produced from that answer,
- * or when it really logged it. A dishonest runner can therefore attach the name of a member who did answer
- * to a resolution of its own for that same question. And when it has asked the same question again without
- * that having arrived yet, an answer counts for the asking the control plane has, so its member can be named
- * on that earlier one. The cost: a question asked again that a second member answers names nobody, even when
- * the first answer failed, because only the runner says that it did.
+ * What holds: a named member sent an answer to that exact question before the resolution was stored, and no
+ * other answer counted for that occurrence came from anyone else. Another answer can have been sent without
+ * being counted there. Four cases are known, and none of them is handled:
+ * 1. A blocking question's answer, a member's or a policy's, reaches a later question with the same request
+ *    id that has not arrived here yet: the runner finds a blocking question by its request id alone, but
+ *    the answer counts only for the occurrence it was given for.
+ * 2. A member answers a runner's async card that carries a blocking question's recovery id. The command
+ *    names no kind, so the runner can use it for the blocking question, but it counts only for the card.
+ * 3. An answer given before the upgrade has no audit entry, and its question was not stored by then. It may
+ *    have gone out before the upgrade, or still have been queued and gone out after it.
+ * 4. A policy's answer was given before the upgrade, and its question was no longer stored by then. The
+ *    upgrade reads only the audit log's resolutions, and a policy's answer is logged as a policy decision.
+ * Cases 1 and 2 need a dishonest runner. In 3 and 4 an honest one names the member only if it used their
+ * answer, because it repeats the member that came with it.
+ *
+ * Nothing shows which logged event a runner produced from an answer, or when it really logged it. A
+ * dishonest runner can therefore attach the name of a member who did answer to a resolution of its own for
+ * that same question. And when it has asked the same question again without that having arrived yet, an
+ * answer counts for the asking the control plane has, so its member can be named on that earlier one. The
+ * cost: a question asked again that a second member answers names nobody, even when the first answer failed,
+ * because only the runner says that it did.
  *
  * Reading a history again proves nothing: where an earlier answer belongs in it is no longer known. So
  * replacing a stored history drops its names for good, a fork shows none for the answers it inherits,
@@ -76,7 +90,7 @@ export class QuestionAnswerers {
   /** Creating the table marks the upgrade: members stored before it rest on the runner's word alone,
    * so the same transaction removes them. Every later write is checked. Who answered the questions stored
    * by then is not known either, so each gets one sent answer by nobody, which keeps it neutral. The audit
-   * log adds the request ids answered before a question itself was stored. It never supplies a name. */
+   * log adds the request ids it shows as answered, other than by a policy. It never supplies a name. */
   static install(db: DatabaseSync): void {
     if (db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='question_answerers'").get()) return;
     db.exec("BEGIN IMMEDIATE");
@@ -171,7 +185,7 @@ export class QuestionAnswerers {
     if (!history) return null;
     let found: { seq: number; payload: string } | undefined;
     if (row.recovery_id === null) {
-      // The runner looks for the latest question with the occurrence id.
+      // The latest question with the occurrence the answer was given for. The runner looks for the request id alone.
       found = this.db.prepare(
         `SELECT seq, payload FROM session_events WHERE session_id=? AND kind='question_request'
             AND json_extract(payload, '$.occurrenceId')=? ORDER BY seq DESC LIMIT 1`,
@@ -212,7 +226,7 @@ export class QuestionAnswerers {
     const question = this.resolvedQuestion(sessionId, resolution);
     if (!question) return false;
     // Any answer sent for the occurrence could have settled this too: the runner may already have asked
-    // again when it went out. So could one whose occurrence is unknown.
+    // again when it went out. So could one whose occurrence is unknown. The class comment lists what this misses.
     const answers = this.db.prepare(
       `SELECT user_id, question_seq FROM question_answerers
         WHERE session_id=? AND request_id=? AND sent=1
