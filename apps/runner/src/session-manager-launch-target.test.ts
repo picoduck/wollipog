@@ -49,7 +49,7 @@ interface Harness {
   errors: () => string[];
   /** Every checkout Git has registered for the folder, its own first. Leaves out the spare ones the runner
    * makes ready in the background, which belong to no session. */
-  checkouts: () => string[];
+  checkouts: () => Promise<string[]>;
 }
 
 async function withFolder(body: (h: Harness) => Promise<void>, options: { repository?: boolean; capacity?: number } = {}): Promise<void> {
@@ -95,9 +95,14 @@ async function withFolder(body: (h: Harness) => Promise<void>, options: { reposi
         useWorktree, executionTarget: hostTarget(strategy), driver: "claude-code", context: { kind: "native" },
       }),
       errors: () => store.readEvents(SESSION).flatMap((event) => event.payload.kind === "error" ? [event.payload.message] : []),
-      checkouts: () => git(folder, "worktree", "list", "--porcelain").split("\n")
-        .filter((line) => line.startsWith("worktree ")).map((line) => line.slice("worktree ".length))
-        .filter((path) => !path.startsWith(join(root, "data", "worktree-pool"))),
+      checkouts: async () => {
+        // Filtering pool paths happens after Git reads their admin files. Let registration finish
+        // first: even an ignored slot can have an empty commondir while worktree add writes it.
+        await manager.worktreePool.waitForIdle(folder);
+        return git(folder, "worktree", "list", "--porcelain").split("\n")
+          .filter((line) => line.startsWith("worktree ")).map((line) => line.slice("worktree ".length))
+          .filter((path) => !path.startsWith(join(root, "data", "worktree-pool")));
+      },
     });
   } finally {
     manager.shutdownAll();
@@ -148,9 +153,9 @@ async function stoppedWithLegacyWorktree(h: Harness): Promise<string> {
   return path;
 }
 
-function assertWorktreeKept(h: Harness, path: string): void {
+async function assertWorktreeKept(h: Harness, path: string): Promise<void> {
   assert.equal(readFileSync(join(path, "draft"), "utf8"), "uncommitted");
-  assert.deepEqual(h.checkouts(), [h.folder, path], "no worktree was made or removed");
+  assert.deepEqual(await h.checkouts(), [h.folder, path], "no worktree was made or removed");
   const meta = h.store.readMeta(SESSION)!;
   assert.equal(meta.worktreePath, path, "the session still selects its worktree");
   assert.equal(meta.worktreePending ?? false, false);
@@ -173,7 +178,7 @@ test("a launch attested in place is refused when it would reattach the session's
     const status = h.statuses.at(-1)!;
     assert.equal(status.status, "failed");
     assert.equal(status.worktreePath, path, "the control plane is told which worktree the session has");
-    assertWorktreeKept(h, path);
+    await assertWorktreeKept(h, path);
     assert.deepEqual(h.store.readMeta(SESSION)!.executionTarget, hostTarget("in_place"), "a stale launch's target is never rewritten");
 
     assert.equal(await h.manager.start(h.spec("worktree", true)), true, h.errors().join("; "));
@@ -192,7 +197,7 @@ test("a target is refused when it conflicts with a new launch, and nothing is ma
     assert.match(h.statuses.at(-1)!.detail!, /in place on the host filesystem, but this launch would run in a worktree/u);
     assert.equal(h.store.has(SESSION), false);
     assert.deepEqual(h.providers, []);
-    assert.deepEqual(h.checkouts(), [h.folder]);
+    assert.deepEqual(await h.checkouts(), [h.folder]);
   });
 });
 
@@ -241,7 +246,7 @@ test("a worktree selected before the launch row is written refuses the launch an
     assert.deepEqual(h.providers, []);
     assert.match(h.errors().at(-1)!, CONFLICT);
     assert.deepEqual(h.store.readMeta(SESSION)!.executionTarget, hostTarget("in_place"), "a stale launch's target is never rewritten");
-    assertWorktreeKept(h, worktree.path);
+    await assertWorktreeKept(h, worktree.path);
   });
 });
 
@@ -279,7 +284,7 @@ test("a selection carries only the workspace strategy, so an invalid target is s
     writeFileSync(join(worktree.path, "draft"), "uncommitted");
     assert.deepEqual(h.providers, []);
     assert.match(h.errors().at(-1)!, /network boundary is stale/u);
-    assertWorktreeKept(h, worktree.path);
+    await assertWorktreeKept(h, worktree.path);
   });
 });
 
@@ -325,7 +330,7 @@ test("a target that no longer validates is not carried into a worktree selected 
     }), false);
     assert.deepEqual(h.providers, [], "no agent was started");
     assert.match(h.errors().at(-1)!, /network boundary is stale/u);
-    assertWorktreeKept(h, path);
+    await assertWorktreeKept(h, path);
   }, { capacity: 1 });
 });
 
@@ -339,7 +344,7 @@ test("a refused restart gives back the slot of the queued launch it replaced", a
     }), false, "the replaced launch settles without an agent");
     assert.deepEqual(h.providers, []);
     assert.equal(h.store.readMeta(SESSION)!.status, "failed");
-    assertWorktreeKept(h, path);
+    await assertWorktreeKept(h, path);
     void h.manager.start(h.spec("in_place", false, "other"));
     await waitFor(() => h.manager.liveSessionIds().includes("other"), "the runner's only slot was never given back");
   }, { capacity: 1 });
@@ -452,6 +457,9 @@ test("a worktree launch runs in place only in a folder proven to hold no Git rep
 async function withPausedGit(
   h: Harness, when: string, body: (git: { asked: () => boolean; answer: () => void }) => Promise<void>,
 ): Promise<void> {
+  // Do not let a background warm inherit the pause intended for the launch under test.
+  // Checkout assertions may need to await that warm while the launch stays paused.
+  await h.manager.worktreePool.waitForIdle(h.folder);
   const bin = join(h.root, "bin");
   const asked = join(h.root, "asked");
   const answered = join(h.root, "answered");
@@ -496,7 +504,7 @@ test("a worktree recorded only as its path is still the session's worktree", asy
     assert.equal(await h.manager.start(h.spec("in_place", false)), false);
     assert.equal(h.providers.length, 0, "no agent was started");
     assert.match(h.errors().at(-1)!, CONFLICT);
-    assertWorktreeKept(h, path);
+    await assertWorktreeKept(h, path);
     assert.equal(await h.manager.start(h.spec("worktree", true)), true, h.errors().join("; "));
     assert.deepEqual(h.providers.map((provider) => provider.cwd), [path]);
   });
@@ -527,11 +535,11 @@ for (const [recorded, stopped] of [["listed", stoppedWithWorktree], ["legacy", s
           assert.equal(h.store.readMeta(SESSION)!.worktreePending, true);
           assert.equal(await h.manager.start(h.spec("in_place", useWorktree)), false);
           assert.match(h.errors().at(-1)!, CONFLICT);
-          assertWorktreeKept(h, path);
+          await assertWorktreeKept(h, path);
           assert.equal(h.statuses.at(-1)!.worktreePath, path);
           git.answer();
           assert.equal(await replaced, false);
-          assertWorktreeKept(h, path);
+          await assertWorktreeKept(h, path);
         });
         assert.equal(h.providers.length, 0, "no agent was started");
         assert.equal(await h.manager.start(h.spec("worktree", true)), true, h.errors().join("; "));
@@ -559,7 +567,7 @@ for (const [recorded, stopped] of [["listed", stoppedWithWorktree], ["legacy", s
       assert.match(h.errors().at(-1)!, CONFLICT);
       assert.equal(h.statuses.at(-1)!.worktreePath, path, "the refusal names the worktree");
       assert.equal(h.store.readMeta(SESSION)!.worktreePath, path);
-      assertWorktreeKept(h, path);
+      await assertWorktreeKept(h, path);
     });
   });
 }
@@ -689,7 +697,7 @@ for (const [recorded, stopped] of [["listed", stoppedWithWorktree], ["legacy", s
         const path = await stopped(h);
         await interrupt(h);
         assert.equal(h.providers.length, 0, "no agent was started");
-        assertWorktreeKept(h, path);
+        await assertWorktreeKept(h, path);
         assert.equal(await h.manager.start(h.spec("worktree", true)), true, h.errors().join("; "));
         assert.deepEqual(h.providers.map((provider) => provider.cwd), [path], "the next restart runs in the worktree");
       });
@@ -775,7 +783,7 @@ for (const [[ending, end], runnerRestarts] of ENDINGS_AFTER_REMAKING.flatMap((it
         const meta = h.store.readMeta(SESSION)!;
         assert.equal(meta.worktreePath, path, "the session still selects its worktree");
         assert.equal(meta.worktreePending ?? false, false);
-        assert.deepEqual(h.checkouts(), [h.folder], "the half-prepared worktree is undone");
+        assert.deepEqual(await h.checkouts(), [h.folder], "the half-prepared worktree is undone");
         assert.deepEqual(internals(h).cleanupJournal.list(), [], "nothing is left to remove it later");
         const restart = async (runner: Harness) => {
           assert.equal(await withoutSetup(runner, () => runner.manager.start(h.spec("worktree", true))), true, h.errors().join("; "));
@@ -809,7 +817,7 @@ test("a remade worktree that could be neither prepared nor removed is not used u
       allocator.allocate = () => { throw new Error("no port block is free"); };
       assert.equal(await whileRemovalFails(h, () => h.manager.start(h.spec("worktree", true))), false);
       allocator.allocate = allocate;
-      assert.deepEqual(h.checkouts(), [h.folder, path], "the worktree is still there");
+      assert.deepEqual(await h.checkouts(), [h.folder, path], "the worktree is still there");
 
       for (const attempt of ["next", "one after"]) {
         assert.equal(await h.manager.start(h.spec("worktree", true)), false, attempt);
@@ -884,10 +892,10 @@ for (const [ended, config, end] of INTERRUPTED_ROLLBACKS) {
           internals(h).reapWorktree = async () => {};
           await end(h, async () => { if (discarded) await h.manager.discardWorktree(SESSION, path); });
           assert.equal(internals(h).cleanupJournal.list().length, 1);
-          assert.deepEqual(h.checkouts(), [h.folder, path]);
+          assert.deepEqual(await h.checkouts(), [h.folder, path]);
 
-          const assertUndone = (next: Harness): void => {
-            assert.deepEqual(h.checkouts(), [h.folder]);
+          const assertUndone = async (next: Harness): Promise<void> => {
+            assert.deepEqual(await h.checkouts(), [h.folder]);
             const meta = next.store.readMeta(SESSION)!;
             assert.equal(meta.worktreePath, discarded ? null : path);
             assert.equal(meta.worktreeRecovery, undefined);
@@ -896,7 +904,7 @@ for (const [ended, config, end] of INTERRUPTED_ROLLBACKS) {
           await withNextRunner(h, async (next) => assertUndone(next));
           // And once more, now that startup has seen the row without its worktree.
           await withNextRunner(h, async (next) => {
-            assertUndone(next);
+            await assertUndone(next);
             if (discarded) return;
             const started = await withoutSetup(next, () => next.manager.start(h.spec("worktree", true)));
             assert.equal(started, config === SETUP_CONFIG, h.errors().join("; "));
@@ -927,7 +935,7 @@ test("a worktree left unprepared in one Location is still unprepared after a lau
       assert.equal(await whileRemovalFails(h, () => h.manager.start(h.spec("worktree", true))), false);
       assert.equal(await h.manager.start({ ...h.spec("worktree", true), workspaceId: "other", workspacePath: other }), false);
       allocator.allocate = allocate;
-      assert.equal(h.checkouts().length, 2, "the first Location's worktree is still there");
+      assert.equal((await h.checkouts()).length, 2, "the first Location's worktree is still there");
 
       assert.equal(await h.manager.start(h.spec("worktree", true)), false);
       assert.equal(h.providers.length, 0, "no agent runs where the setup configuration is invalid");
@@ -1025,12 +1033,12 @@ test("a first launch interrupted once its rollback for an invalid setup configur
       };
       void h.manager.start(h.spec("worktree", true));
       await waitFor(() => journaled, "the rollback was not recorded");
-      assert.equal(h.checkouts().length, 2);
+      assert.equal((await h.checkouts()).length, 2);
       // The next runner takes back the preparation slot of a runner that is gone. This one still holds its own.
       for (const generation of internals(h).worktreePreparations) internals(h).releaseWorktreePreparation(generation);
 
       await withNextRunner(h, async (next) => {
-        assert.deepEqual(h.checkouts(), [h.folder], "the worktree is removed");
+        assert.deepEqual(await h.checkouts(), [h.folder], "the worktree is removed");
         const meta = next.store.readMeta(SESSION)!;
         assert.equal(meta.worktreePath, null);
         assert.equal(meta.worktreeBranch, undefined);
@@ -1052,7 +1060,7 @@ test("a remade worktree discarded while it is prepared is not selected once its 
       assert.equal(await restarting, false);
       assert.equal(h.store.readMeta(SESSION)!.worktreePath, null, "the discarded worktree is not selected");
       assert.deepEqual(h.store.readMeta(SESSION)!.worktrees ?? [], []);
-      assert.deepEqual(h.checkouts(), [h.folder]);
+      assert.deepEqual(await h.checkouts(), [h.folder]);
       assert.deepEqual(internals(h).cleanupJournal.list(), []);
     });
   });
@@ -1067,13 +1075,13 @@ test("a missing worktree that could not be prepared is not used unprepared by th
       assert.equal(await h.manager.start(h.spec("worktree", true)), false);
       allocator.allocate = allocate;
       assert.equal(h.store.readMeta(SESSION)!.worktreePath, path, "the session still selects its worktree");
-      assert.deepEqual(h.checkouts(), [h.folder]);
+      assert.deepEqual(await h.checkouts(), [h.folder]);
 
       assert.equal(await h.manager.start(h.spec("worktree", true)), false);
       assert.equal(h.providers.length, 0, "no agent runs where the setup configuration is invalid");
       assert.match(h.statuses.at(-1)!.detail!, /Invalid worktree setup configuration/u);
       assert.equal(h.store.readMeta(SESSION)!.worktreePath, path);
-      assert.deepEqual(h.checkouts(), [h.folder], "the unvalidated worktree is removed, as for a first launch");
+      assert.deepEqual(await h.checkouts(), [h.folder], "the unvalidated worktree is removed, as for a first launch");
     });
   });
 
@@ -1082,7 +1090,7 @@ test("a first launch that is stopped during setup still undoes the worktree it m
     internals(h).prepareWorktreeSetup = async () => { h.manager.stop(SESSION); return "none"; };
     assert.equal(await h.manager.start(h.spec("worktree", true)), false);
     assert.equal(h.store.readMeta(SESSION)!.worktreePath, null);
-    assert.deepEqual(h.checkouts(), [h.folder]);
+    assert.deepEqual(await h.checkouts(), [h.folder]);
   });
 });
 

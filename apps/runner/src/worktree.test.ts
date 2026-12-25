@@ -2437,6 +2437,16 @@ test("a branch reused for a second squash-merged PR retires by that PR's exact h
     await waitForCondition(() => !existsSync(deferred.path),
       "deferred replay did not retire the tip the second merged pull request delivered");
 
+    // Directory removal and lease release precede retained-ref reclamation. That reclamation
+    // locks every linked checkout's HEAD/index, including `returned`, which we reset below.
+    // Terminal receipts follow lock release; drain all this session's earlier deletions too.
+    await waitForCondition(() => {
+      const journal = new WorktreeCleanupJournal(dataDir);
+      return !journal.listRetainedRefs().some((record) => record.sessionId === "s_reused_branch") &&
+        journal.retainedRefHistory().some((record) => record.sessionId === "s_reused_branch" &&
+          record.branch === deferred.branch && record.state === "completed" && record.terminalReason === "deleted");
+    }, "the deferred retirement's retained-ref reclamation did not finish");
+
     // A replay that already proved the later head can be fenced while the provider moves the tip
     // back to the linked pull request's head. The linked proof must replace the stale later one.
     pullRequests.push(merged(returned.secondUrl, returned.second, returned.branch));
