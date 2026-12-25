@@ -174,14 +174,19 @@ test("checkout coordination rereads the common directory after replacing a repos
   }
 });
 
-test("checkout coordination preserves Git's creation fallback when the working directory has no direct Git marker", { skip: !HAVE_GIT }, async () => {
+for (const marker of ["nested", "symlink"] as const) {
+test(`checkout coordination discovers nested roots and preserves unresolved-marker fallback: ${marker}`, { skip: !HAVE_GIT }, async () => {
   const root = mkdtempSync(join(tmpdir(), "wollipog-checkout-common-fallback-"));
   const repo = join(root, "repo");
   const journal = new RefDeletionLockJournal(join(root, "locks"), "runner");
   try {
     await initRepo(repo);
-    const nested = join(repo, "nested");
-    mkdirSync(nested);
+    const nested = marker === "nested" ? join(repo, "nested") : repo;
+    if (marker === "nested") mkdirSync(nested);
+    else {
+      renameSync(join(repo, ".git"), join(root, "git-dir"));
+      symlinkSync(join(root, "git-dir"), join(repo, ".git"), "dir");
+    }
     const keys: string[] = [];
     const run = journal.runGitStep.bind(journal);
     journal.runGitStep = (key, operation, signal) => {
@@ -191,13 +196,15 @@ test("checkout coordination preserves Git's creation fallback when the working d
     const created = await createRequestedWorktree(nested, "s_nested", { baseRef: "HEAD", branch: "fix/nested" },
       { dataDir: join(root, "data"), refDeletionLocks: journal });
     assert.equal((await git(created.path, "symbolic-ref", "--short", "HEAD")).trim(), "fix/nested");
-    assert.deepEqual(keys, [realpathSync(join(repo, ".git"))],
-      "Git handles the unresolved nested cwd; the resulting linked checkout resolves its own current marker");
+    const common = realpathSync(join(repo, ".git"));
+    assert.deepEqual(keys, marker === "nested" ? [common, common] : [common],
+      "nested registration coordinates; unsupported markers keep Git's fallback and linked checkout still coordinates");
   } finally {
     await journal.drain(1000);
     rmSync(root, { recursive: true, force: true });
   }
 });
+}
 
 test("requestWorktree reuses post-setup dirty tree in activation with a single add/write-tree pass", { skip: !HAVE_GIT }, async (t) => {
   const root = mkdtempSync(join(tmpdir(), "wollipog-5226-dirty-setup-"));

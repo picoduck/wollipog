@@ -4814,7 +4814,26 @@ async function resolveNativeGitDirFast(path: string): Promise<string | null> {
  * previous command's directory is an identity for a checkout whose Git marker was replaced.
  * Use the existing native filesystem resolver so coordination adds no Git subprocesses. */
 async function resolveNativeCommonGitDirFast(path: string): Promise<string | null> {
-  const gitDir = await resolveNativeGitDirFast(path);
+  let directory = resolve(path);
+  let gitDir: string | null;
+  for (;;) {
+    gitDir = await resolveNativeGitDirFast(directory);
+    if (gitDir) break;
+    try {
+      // An unreadable/unsupported marker belongs to this repository. Do not accidentally
+      // coordinate its Git against a parent repository instead; preserve the Git fallback.
+      await lstat(join(directory, ".git"));
+      return null;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") return null;
+    }
+    // Bare repositories have no .git marker and must not inherit a parent's identity either.
+    if (await lstat(join(directory, "HEAD")).then(() => true, () => false) &&
+        await lstat(join(directory, "objects")).then(() => true, () => false)) return null;
+    const parent = resolve(directory, "..");
+    if (parent === directory) return null;
+    directory = parent;
+  }
   if (!gitDir) return null;
   try {
     const common = await readRegularTextFile(join(gitDir, "commondir"));
