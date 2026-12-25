@@ -1184,7 +1184,11 @@ test("a session deleted while the socket was down leaves its row unavailable onc
   const live = attentionFixture().filter((session) => session.id !== ATTENTION_IDS.west);
   const west = attentionFixture().find((session) => session.id === ATTENTION_IDS.west)!;
   let reads = 0;
-  const ui = await openOverWaitingSessions({ catalog: async () => ({ sessions: (reads += 1) === 1 ? attentionFixture() : live }) });
+  let answering = true;
+  const ui = await openOverWaitingSessions({ catalog: () => {
+    reads += 1;
+    return answering ? Promise.resolve({ sessions: reads === 1 ? attentionFixture() : live }) : new Promise(() => {});
+  } });
   const place = ui.options()[1]!.id;
   await ui.push({ type: "session_upsert", session: { ...west, archived: true } });
   await act(async () => { ui.socket.onclose?.({ code: 1006 }); });
@@ -1193,8 +1197,59 @@ test("a session deleted while the socket was down leaves its row unavailable onc
   assert.doesNotMatch(ui.palette()!.textContent!, new RegExp(ATTENTION_TITLES.west));
   assert.deepEqual([ui.options()[1]!.id, ui.label(ui.options()[1]!), ui.options()[1]!.getAttribute("aria-disabled")],
     [place, "Session Unavailable", "true"]);
-  await ui.push(snapshot(live.slice(), OFFLINE));
-  assert.equal(ui.label(ui.options()[1]!), "Session Unavailable");
+  // Another row becomes doubtful at the next reconnect. This one is not, while the lists are read again.
+  const { east } = ATTENTION_IDS;
+  answering = false;
+  await ui.push(snapshot(live.filter((session) => session.id !== east), OFFLINE));
+  assert.equal(reads, 3);
+  assert.deepEqual(ui.options().slice(0, 2).map(ui.label), ["Session Details Not Loaded", "Session Unavailable"]);
+});
+
+test("a session removed while the catalog is still being read is unavailable at once (#5362)", async () => {
+  const ui = await openOverWaitingSessions({ catalog: () => new Promise(() => {}) });
+  await ui.push({ type: "session_removed", sessionId: ATTENTION_IDS.east });
+  const row = ui.options()[0]!;
+  assert.deepEqual([ui.label(row), row.getAttribute("aria-disabled"), row.getAttribute("aria-keyshortcuts"), row.querySelector("kbd")],
+    ["Session Unavailable", "true", null, null]);
+  await ui.key(ui.input(), "Enter");
+  await ui.chord(1);
+  await act(async () => { row.click(); });
+  assert.ok(ui.palette());
+  assert.deepEqual(ui.view(), { name: "inbox" });
+});
+
+test("an archived recent session is listed when the catalog answers while the socket is down (#5362)", async () => {
+  let answer = (_: { sessions: SessionView[] }) => {};
+  saveInstanceStorageValue(RECENT_SESSIONS_KEY, JSON.stringify([ATTENTION_IDS.archived, ATTENTION_IDS.quiet]));
+  const ui = await mount({ sessions: attentionFixture(), snapshotOver: OFFLINE, catalog: () => new Promise((resolve) => { answer = resolve; }) });
+  await act(async () => { ui.socket.onclose?.({ code: 1006 }); });
+  await ui.key(ui.doc.body, "k", { ctrlKey: true });
+  const options = () => [...ui.palette()!.querySelectorAll<HTMLElement>('[role="option"]')];
+  const places = () => options().map((option) => [option.id, option.getAttribute("aria-keyshortcuts")]);
+  const before = places();
+  await act(async () => { answer({ sessions: [...attentionFixture(), archivedWaitingSession()] }); });
+  assert.deepEqual(ui.sections().map(([label]) => label), ["Recent", "Go To", "Actions", "Archived"]);
+  assert.deepEqual(places().slice(0, before.length), before);
+  const named = places();
+  await act(async () => { ui.socket.push(snapshot(attentionFixture(), OFFLINE)); });
+  assert.deepEqual(ui.sections().map(([label]) => label), ["Recent", "Go To", "Actions", "Archived", "Needs Your Input", "Ready for Review"]);
+  assert.deepEqual(places().slice(0, named.length), named);
+});
+
+test("an archived session opened after pairing again, before the next inventory, stays on its page (#5362)", async () => {
+  storeDeviceToken("first-person-token-0001");
+  const h = await mount({ catalog: async () => ({ sessions: [...SESSIONS, session("s-old", "Old archived plan", { archived: true })] }) });
+  await act(async () => {
+    storeDeviceToken("second-person-token-002");
+    domWindow.dispatchEvent(new domWindow.Event(DEVICE_TOKEN_CHANGED_EVENT));
+  });
+  await h.key(h.doc.body, "k", { ctrlKey: true });
+  await h.type("Old archived");
+  await h.key(h.input(), "Enter");
+  assert.deepEqual(h.view(), { name: "session", id: "s-old" });
+  await act(async () => { h.socket.push(snapshot(SESSIONS)); });
+  await act(async () => { h.socket.onclose?.({ code: 1006 }); });
+  assert.equal(h.stored("s-old")?.title, "Old archived plan");
 });
 
 test("nothing is called waiting while the socket is down, not even a session just opened from the catalog: it may be snoozed (#5362)", async () => {

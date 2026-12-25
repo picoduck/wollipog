@@ -413,6 +413,19 @@ test("extendPaletteHome: an archived recent session the catalog names late is li
   assert.equal(extendPaletteHome(extended, known, null), extended);
 });
 
+test("extendPaletteHome: an archived recent session may come before the groups, and no later one moves them (#5362)", () => {
+  const live = byId(...attentionFixture());
+  const captured = capturePaletteHome({ sessions: live, recent: [ATTENTION_IDS.archived, "s_other_archive", ATTENTION_IDS.quiet], attention: null, trailing: false });
+  const ids = (home: ReturnType<typeof capturePaletteHome>) => home.sections.map((section) => section.id);
+  const one = new Map(live).set(ATTENTION_IDS.archived, archivedWaitingSession());
+  const first = extendPaletteHome(captured, one, null);
+  assert.deepEqual(ids(first), ["recent", "recent-archived"]);
+  const second = extendPaletteHome(first, one, { reminders, pins: new Set() });
+  assert.deepEqual(ids(second), ["recent", "recent-archived", "needs-input", "ready-for-review"]);
+  const both = new Map(one).set("s_other_archive", { ...archivedWaitingSession(), id: "s_other_archive" });
+  assert.equal(extendPaletteHome(second, both, null), second);
+});
+
 test("extendPaletteHome: no session is called waiting before the reminders are known, and then after what is on screen (#5362)", () => {
   const sessions = busy();
   const pins = new Set([ATTENTION_IDS.snoozed]);
@@ -448,6 +461,9 @@ test("paletteSections: a row no list names opens by its id while a list is still
     context: { ...context, listsPending } })[0]!.entries[0]!;
   const { label, detail, disabled, number, key } = row(true);
   assert.deepEqual([label, detail, disabled, number], ["Session Details Not Loaded", "You can still open it.", undefined, 1]);
+  const gone = paletteSections({ query: "", sessions: byId(), home: captured, hits: [], destinations, actions,
+    context: { ...context, listsPending: true, isGone: (id) => id === captured.sections[0]!.sessionIds[0] } })[0]!.entries;
+  assert.deepEqual(gone.slice(0, 2).map((entry) => entry.label), ["Session Unavailable", "Session Details Not Loaded"]);
   assert.deepEqual([row(false).label, row(false).disabled, row(false).number, row(false).key], ["Session Unavailable", true, 1, key]);
 });
 

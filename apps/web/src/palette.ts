@@ -262,19 +262,19 @@ export function capturePaletteHome({ sessions, recent, attention, trailing }: {
   };
 }
 
-/** The same rows, then what has become known since: first the attention groups, then any archived
- * recent session. The archived one waits for the groups, so it is always the last to be added. */
+/** The same rows, then what has become known since: the attention groups, then any archived recent
+ * session. While the socket is down only the catalog answers, so the archived one can come first. */
 export function extendPaletteHome(home: PaletteHome, sessions: ReadonlyMap<string, SessionView>,
   attention: PaletteAttention | null): PaletteHome {
-  if (home.attentionPending) {
-    if (attention === null) return home;
+  if (home.attentionPending && attention) {
     const sections = [...home.sections, ...attentionSections(sessions, attention, listedIds(home.sections), true)];
     const listed = listedIds(sections);
     return { sections, unnamed: home.unnamed.filter((id) => !listed.has(id)), attentionPending: false };
   }
   const named = home.unnamed.filter((id) => sessions.get(id)?.archived);
-  if (named.length === 0) return home;
   const earlier = home.sections.find((section) => section.id === "recent-archived");
+  // Rows added to a section that others follow would move those.
+  if (named.length === 0 || (earlier && earlier !== home.sections.at(-1))) return home;
   return {
     ...home,
     sections: [...home.sections.filter((section) => section !== earlier),
@@ -290,6 +290,8 @@ export interface PaletteStatusContext {
   /** A list that names sessions is still to be read, or read again, so a session no list names is
    * not known to be gone. */
   listsPending?: boolean;
+  /** Known to be gone, whatever is still to be read. */
+  isGone?: (sessionId: string) => boolean;
 }
 
 /** The status an empty query's row names: what the session needs from the person, as its Sessions
@@ -321,7 +323,7 @@ function homeSections(home: PaletteHome, input: PaletteModelInput): (PaletteSect
     const place = number <= PALETTE_NUMBERED_SESSIONS ? { number } : {};
     const key = `${sectionId}:${id}`;
     // The row holds only an id, so it opens as the session's own page reads it.
-    if (!session && input.context?.listsPending) {
+    if (!session && input.context?.listsPending && !input.context.isGone?.(id)) {
       const label = "Session Details Not Loaded";
       return { kind: "session", key, ...place, label, detail: "You can still open it.",
         status: { label, tone: "neutral", pulse: false }, view: { name: "session", id } };

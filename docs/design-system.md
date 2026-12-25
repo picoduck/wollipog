@@ -774,7 +774,8 @@ Rules
     "Session Unavailable" in its place: disabled, without a keycap, and in `--text-dim` because its
     words are the message (`GrayText` in forced colors). Its Enter, click and number do nothing.
     A row whose list is still being read, or read again after a reconnect, says "Session Details Not
-    Loaded" and opens as before. Its title returns with the list. A session that starts waiting
+    Loaded" and opens as before, unless the session is known to be gone. Its title returns with the
+    list. A session that starts waiting
     is listed the next time the palette opens.
   - *Offline machines.* A session whose machine is offline says so after its status ("Answer Required ·
     Disconnected"), because its request cannot be answered until the machine is back.

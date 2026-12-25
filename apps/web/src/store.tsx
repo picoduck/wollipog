@@ -359,12 +359,14 @@ export interface State {
   snapshotLoaded: boolean;
   /** The device token the current /ui socket was opened with. */
   socketCredential?: string | null;
-  /** The one the last complete session inventory was read with; undefined before the first. Pairing
-   * again keeps the previous person's sessions here until the next inventory replaces them. */
-  inventoryCredential?: string | null;
+  /** What was held when the socket was last opened with another device token: the previous person's,
+   * until a complete inventory replaces it. A session read since is another record. */
+  previousSessions?: ReadonlyMap<string, SessionView>;
   /** The current socket has delivered a complete inventory, so what it left out, and the reminders
    * that came with it, are known. `snapshotLoaded` stays true while a socket is replaced. */
   inventoryCurrent?: boolean;
+  /** Sessions the control plane said were removed, or are no longer visible to this device. */
+  removedSessionIds?: ReadonlySet<string>;
   sessionSummarySnapshots: boolean;
   /** Monotonic reconnect generation used to revalidate REST-only routed resources. */
   snapshotRevision: number;
@@ -943,8 +945,8 @@ function reducer(state: State, action: Action): State {
         conn: action.conn,
         ...(action.credential === undefined ? {} : {
           socketCredential: action.credential,
-          // Sessions read over HTTP before any inventory are the earlier socket's person's too.
-          inventoryCredential: state.inventoryCredential === undefined ? state.socketCredential : state.inventoryCredential,
+          ...(state.socketCredential === undefined || state.socketCredential === action.credential
+            ? {} : { previousSessions: state.sessions }),
         }),
         inventoryCurrent: action.conn === "online" && state.inventoryCurrent,
         ...(action.conn === "online" ? {} : {
@@ -1263,7 +1265,7 @@ function reducer(state: State, action: Action): State {
           // detail mounted across reconnect; SessionDetail revalidates it against the exact REST
           // endpoint for this snapshot generation and removes it on an authoritative 404.
           const routedSession = state.view.name === "session" ? state.sessions.get(state.view.id) : undefined;
-          if ((routedSession?.archived && inventoryReadWith(state, state.socketCredential) ||
+          if ((routedSession?.archived && state.previousSessions?.get(routedSession.id) !== routedSession ||
               msg.sessionsComplete === false && routedSession) && !sessions.has(routedSession.id)) {
             sessions.set(routedSession.id, routedSession);
           }
@@ -1334,7 +1336,7 @@ function reducer(state: State, action: Action): State {
             pendingStreamRecovery: null,
             streamCoverage: EMPTY_STREAM_COVERAGE,
             snapshotLoaded: msg.sessionsComplete !== false,
-            inventoryCredential: msg.sessionsComplete !== false ? state.socketCredential : state.inventoryCredential,
+            previousSessions: msg.sessionsComplete !== false ? undefined : state.previousSessions,
             inventoryCurrent: msg.sessionsComplete !== false,
             currentTurnOpeningSupported: msg.capabilities?.currentTurnOpening === true,
             subscriptionCoverageSupported: msg.capabilities?.subscriptionCoverage === true,
@@ -1477,7 +1479,7 @@ function reducer(state: State, action: Action): State {
           if (msg.complete) {
             for (const [id,session] of sessions) {
               const routedArchive = session.archived && state.view.name === "session" && state.view.id === id
-                && inventoryReadWith(state, state.socketCredential);
+                && state.previousSessions?.get(id) !== session;
               if (!received.has(id) && !routedArchive) sessions.delete(id);
             }
             for (const id of new Set([...events.keys(),...eventHistory.keys(),...eventEpochs.keys(),...state.activity.keys()])) {
@@ -1491,7 +1493,7 @@ function reducer(state: State, action: Action): State {
           }
           return pruneViewStreams({ ...state,sessions,events,eventEpochs,eventHistory,eventWindows,
             snapshotLoaded: msg.complete,pendingSnapshotSessionIds: msg.complete ? undefined : received,
-            inventoryCredential: msg.complete ? state.socketCredential : state.inventoryCredential,
+            previousSessions: msg.complete ? undefined : state.previousSessions,
             inventoryCurrent: msg.complete });
         }
         case "session_upsert": {
@@ -1617,6 +1619,7 @@ function reducer(state: State, action: Action): State {
             : state.inbox;
           return {
             ...state,
+            removedSessionIds: new Set(state.removedSessionIds).add(msg.sessionId),
             sessions,
             reminders,
             events,
@@ -1785,10 +1788,10 @@ function reducer(state: State, action: Action): State {
   }
 }
 
-/** Whether the sessions held here were read with this device token. After pairing again they are the
+/** Whether every session held here was read with this device token. After pairing again some are the
  * previous person's until the new socket's inventory is complete. */
-export function inventoryReadWith(state: State, credential: string | null | undefined): boolean {
-  return (state.inventoryCredential === undefined ? state.socketCredential : state.inventoryCredential) === credential;
+export function sessionsReadWith(state: State, credential: string | null): boolean {
+  return state.socketCredential === credential && !state.previousSessions;
 }
 
 function initialState(

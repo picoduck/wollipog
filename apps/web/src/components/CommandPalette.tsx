@@ -1,4 +1,4 @@
-import { Fragment, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
+import { Fragment, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
 import type { SessionView } from "@wollipog/protocol";
 import { DialogReturnFocusContext } from "./dialog-return-focus.js";
 import { useApi } from "../api-context.js";
@@ -7,7 +7,7 @@ import { useCredentialEpoch } from "../use-credential-epoch.js";
 import { cachedPaletteCatalog, rereadPaletteCatalog, usePaletteCatalog } from "../palette-catalog.js";
 import { completeSessionId } from "../session-id-query.js";
 import { useSessionIdLookup } from "../use-session-id-lookup.js";
-import { inventoryReadWith, useStoreActions, useStoreSelector, type View } from "../store.js";
+import { sessionsReadWith, useStoreActions, useStoreSelector, type View } from "../store.js";
 import {
   capturePaletteHome,
   extendPaletteHome,
@@ -123,15 +123,15 @@ export function CommandPalette({ initialQuery = "", onClose, onOpenShortcuts }: 
   useLayoutEffect(() => {
     if (deviceToken() !== credential) onClose();
   });
-  const sessions = useStoreSelector((s) => inventoryReadWith(s, credential) ? s.sessions : NO_SESSIONS);
+  const sessions = useStoreSelector((s) => sessionsReadWith(s, credential) ? s.sessions : NO_SESSIONS);
   const view = useStoreSelector((s) => s.view);
   const reminders = useStoreSelector((s) => s.reminders);
   const runners = useStoreSelector((s) => s.runners);
   const railPreferences = useRailPreferences();
   const catalog = usePaletteCatalog(api);
-  const snapshotLoaded = useStoreSelector((s) => s.snapshotLoaded && inventoryReadWith(s, credential));
+  const snapshotLoaded = useStoreSelector((s) => s.snapshotLoaded && sessionsReadWith(s, credential));
   // While its socket has delivered a whole inventory, the store alone says which sessions are live.
-  const currentInventory = useStoreSelector((s) => s.inventoryCurrent && inventoryReadWith(s, credential) ? s.snapshotRevision : null);
+  const currentInventory = useStoreSelector((s) => s.inventoryCurrent && sessionsReadWith(s, credential) ? s.snapshotRevision : null);
   const storeCurrent = currentInventory !== null;
   const [recent] = useState(() => loadRecentSessions(instanceScope));
   const [q, setQ] = useState(initialQuery);
@@ -208,9 +208,20 @@ export function CommandPalette({ initialQuery = "", onClose, onOpenShortcuts }: 
   }
   // An inventory after a reconnect lists live sessions only, so a row it leaves out may be archived or
   // gone, and the catalog may be older than either. Only a new one can say, before this is painted.
+  const removedIds = useStoreSelector((s) => s.removedSessionIds);
+  // Rows that both lists have left out since. A list read again later does not make them doubtful.
+  const [omittedIds, setOmittedIds] = useState<ReadonlySet<string>>(new Set());
+  const isGone = useCallback((id: string) => omittedIds.has(id) || removedIds?.has(id) === true, [omittedIds, removedIds]);
+  const doubtful = () => home?.sections.flatMap((section) => section.sessionIds).filter((id) => !known.has(id) && !isGone(id)) ?? [];
   useLayoutEffect(() => {
-    if (storeCurrent && home?.sections.some((section) => section.sessionIds.some((id) => !known.has(id)))) rereadPaletteCatalog(api);
+    if (storeCurrent && doubtful().length > 0) rereadPaletteCatalog(api);
   }, [api, currentInventory]); // eslint-disable-line react-hooks/exhaustive-deps -- once for each inventory
+  useLayoutEffect(() => {
+    // The one just dropped above says nothing about them.
+    if (!storeCurrent || !catalog || cachedPaletteCatalog(api) !== catalog) return;
+    const omitted = doubtful();
+    if (omitted.length > 0) setOmittedIds((ids) => new Set([...ids, ...omitted]));
+  }); // each commit: cheap, and it settles once
 
   const transcriptQuery = query.length >= TRANSCRIPT_QUERY_MIN ? query : "";
   // Debounced transcript search: each keystroke restarts the wait, and only the latest query's
@@ -303,8 +314,8 @@ export function CommandPalette({ initialQuery = "", onClose, onOpenShortcuts }: 
     ];
     return paletteSections({ query: q, sessions: listed, home, hits: hits.results, destinations, actions,
       context: { reminders, runnerOnline: (runnerId) => runners.get(runnerId)?.status !== "offline",
-        listsPending: catalog === null || !snapshotLoaded } });
-  }, [listed, q, hits, railPreferences, isMobile, touchOnly, onOpenShortcuts, sessionsMode, view.name, home, reminders, runners, catalog, snapshotLoaded]);
+        isGone, listsPending: catalog === null || !snapshotLoaded } });
+  }, [listed, q, hits, railPreferences, isMobile, touchOnly, onOpenShortcuts, sessionsMode, view.name, home, reminders, runners, catalog, snapshotLoaded, isGone]);
 
   const entries = useMemo(() => sections.flatMap((section) => section.entries), [sections]);
   const found = entries.findIndex((entry) => entry.key === activeKey);
