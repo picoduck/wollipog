@@ -476,7 +476,7 @@ export function RequestCard({
       {...(workflowDecision.closingReferenceCheck ? { closingReferenceCheck: workflowDecision.closingReferenceCheck } : {})} /> : null,
     workflowDecision?.ownerRule ? <OwnerRuleSummary key="owner-rule" rule={workflowDecision.ownerRule} /> : null,
     decisionDetails ? (
-      <details key="details" className="disclosure">
+      <details key="details" className="disclosure inline">
         <summary><ChevronRightIcon className="disclosure-chevron" />{REQUEST_CARD_COPY.requestDetails}</summary>
         <div className="disclosure-body">
           <div className="code-well">
@@ -488,7 +488,7 @@ export function RequestCard({
     ) : null,
     // A sign-in's request details are the runner's guidance: where to sign in and with which command.
     input && recovery ? (
-      <details key="input" className="disclosure">
+      <details key="input" className="disclosure inline">
         <summary><ChevronRightIcon className="disclosure-chevron" />{REQUEST_CARD_COPY.requestDetails}</summary>
         <div className="disclosure-body">
           <div className="code-well">

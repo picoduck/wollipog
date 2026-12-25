@@ -119,7 +119,7 @@ function ArtifactUploadSettingsEditor() {
       scope="Your Account"
       failure={groupFailure}
       foot={(
-        <details className="disclosure">
+        <details className="disclosure inline">
           <summary><ChevronRightIcon size={14} className="disclosure-chevron" />About Artifact Uploads</summary>
           <div className="disclosure-body">
             <p>Saved for your sessions on this instance. Applies when sessions launch or resume; live sessions keep their current instructions until then.</p>

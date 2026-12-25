@@ -643,7 +643,7 @@ export function OrchestratorSettingsPanel({ discoveryRevision }: { discoveryRevi
 
     <SettingsGroup
       title="Execution Permissions"
-      foot={<details className="disclosure orchestrator-about">
+      foot={<details className="disclosure inline orchestrator-about">
         <summary><ChevronRightIcon className="disclosure-chevron" />About Isolation</summary>
         <div className="disclosure-body">
           <p>{draft.execution.strictProjectIsolation
@@ -685,7 +685,7 @@ export function OrchestratorSettingsPanel({ discoveryRevision }: { discoveryRevi
       title="Decision Delegation"
       intro="You decide by default. Delegation never applies to campaigns that are already running."
       foot={<>
-        <details className="disclosure orchestrator-about">
+        <details className="disclosure inline orchestrator-about">
           <summary><ChevronRightIcon className="disclosure-chevron" />About UI Evidence Delegation</summary>
           <div className="disclosure-body">
             <p>

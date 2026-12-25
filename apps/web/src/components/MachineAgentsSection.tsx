@@ -261,7 +261,7 @@ function AgentDetailsDialog({ agent, name, machineName, runner, online, returnFo
         </div>
       )}
       {agent.update && (
-        <details className="disclosure">
+        <details className="disclosure inline">
           <summary>
             <ChevronRightIcon className="disclosure-chevron" />
             Release Details
@@ -384,7 +384,7 @@ export function MachineAgentsSection({ runner, online, machineName, canFindSessi
         </>
       )}
       {runner.executionTargets?.filter(target => target.adapter !== "host" && target.harnessInstallations?.length).map(target => (
-        <details key={target.id} className="disclosure">
+        <details key={target.id} className="disclosure inline">
           <summary><ChevronRightIcon className="disclosure-chevron" />{target.name} · Managed Externally</summary>
           <div className="disclosure-body">
             <p className="section-note">{online ? "Reported installations." : "Last reported installations."} Release channel, check time and compatible upgrades are unknown. Finish sessions, update the {target.adapter === "container" ? "container image" : "cloud environment"} with its manager, then rediscover this Machine.</p>

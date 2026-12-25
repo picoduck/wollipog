@@ -401,7 +401,7 @@ export function EvidenceReviewBody({ review }: { review: EvidenceReview }) {
         {anyShown && (
           <p className="ev-checked"><SuccessIcon size={14} />{EVIDENCE_COPY.checked}</p>
         )}
-        <details className="disclosure" onToggle={(event) => setDetailsOpen(event.currentTarget.open)}>
+        <details className="disclosure inline" onToggle={(event) => setDetailsOpen(event.currentTarget.open)}>
           <summary><ChevronRightIcon className="disclosure-chevron" />{detailsOpen ? "Hide Details" : "Show Details"}</summary>
           <div className="disclosure-body">
             <dl className="facts">
