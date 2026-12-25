@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import fs, { appendFileSync, mkdtempSync, readFileSync, renameSync, rmSync, truncateSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
@@ -1565,7 +1566,7 @@ test("CLI typed-decision help is discoverable and malformed or cross-session com
     "get_workflow_decision", "consume_workflow_decision", "reconcile_workflow_decision",
     "decision withdraw", "withdraw_workflow_decision", "protocol v269",
     "decision ask-owner", "decision hand-to-owner", "request_owner_decision", "hand_workflow_decision_to_owner", "protocol v281",
-    "--owner-rule-source", "--owner-rule-quote", "protocol v296", "only in prose",
+    "--owner-rule-source", "--owner-rule-quote", "protocol v296", "only in prose", "--body-file", "storedBody",
     "protocol v153", "cannot resolve its own decision",
   ]) assert.ok(topic.stdout.includes(text), `decision help omits ${text}`);
 
@@ -1608,6 +1609,165 @@ test("CLI typed-decision help is discoverable and malformed or cross-session com
     assert.equal(result.code, 2, malformed.join(" "));
     assert.equal(result.stderr, "", malformed.join(" "));
     assert.match(JSON.parse(result.stdout).error, /requires|valid JSON|JSON object|not accept/u);
+  }
+});
+
+/** A control plane that stores and returns a decision through JSON, optionally altering its body. */
+function publicationControlPlane(alter: (body: string) => string = (body) => body) {
+  const posted: Array<{ url: string; body: any }> = [];
+  const fetch: McpFetch = async (url, init) => {
+    if (url.endsWith("/api/compatibility")) {
+      return { ok: true, status: 200, text: async () => JSON.stringify({ protocolVersion: PROTOCOL_VERSION }) };
+    }
+    const body = JSON.parse(init!.body!);
+    posted.push({ url, body });
+    const resourceSnapshot = { ...body.resourceSnapshot };
+    if (typeof resourceSnapshot.sanitizedBody === "string") resourceSnapshot.sanitizedBody = alter(resourceSnapshot.sanitizedBody);
+    return { ok: true, status: 200, text: async () => JSON.stringify({ occurrenceId: "workflow_1", status: "pending", resourceSnapshot }) };
+  };
+  const run = async (args: readonly string[]) => {
+    let stdout = "";
+    const code = await runWollipogCli(["node", "cli.js", "--wollipog-cli", "decision", ...args, "--json"],
+      { WOLLIPOG_CONTROL_PLANE_URL: "http://cp", WOLLIPOG_TOKEN: "test-token", WOLLIPOG_SESSION_ID: "child" },
+      { stdout: (text) => { stdout += text; }, stderr: () => assert.fail("JSON output belongs on stdout") }, fetch);
+    return { code, data: JSON.parse(stdout) };
+  };
+  return { posted, run };
+}
+
+const PUBLICATION_FIELDS = { category: "follow_up_issue_publication", repository: "team/repo", sanitizedTitle: "Title", labels: ["bug"] };
+
+test("CLI --body-file submits and consumes a publication body as the file's exact bytes (#2380)", async () => {
+  const root = mkdtempSync(join(tmpdir(), "wollipog-body-file-"));
+  try {
+    // Literal backslashes, a JSON escape that must stay text, a BOM, CRLF, non-ASCII, and trailing blank lines.
+    const bytes = Buffer.from("\uFEFF## Problem\r\n\r\nA `\\u002d` and `\\\\` and `C:\\new\\table` stay as typed. \u00e9\u{1F600}\n\n", "utf8");
+    const file = join(root, "draft.md");
+    writeFileSync(file, bytes);
+    const { posted, run } = publicationControlPlane();
+    const requested = await run(["request", "--request-id", "r", "--resource-key", "k",
+      "--snapshot", JSON.stringify(PUBLICATION_FIELDS), "--body-file", file]);
+    assert.equal(requested.code, 0, JSON.stringify(requested.data));
+    assert.ok(Buffer.from(posted[0]!.body.resourceSnapshot.sanitizedBody, "utf8").equals(bytes));
+    assert.deepEqual(posted[0]!.body, { requestId: "r", resourceKey: "k",
+      resourceSnapshot: { ...PUBLICATION_FIELDS, sanitizedBody: bytes.toString("utf8") } });
+    assert.deepEqual(requested.data.storedBody,
+      { sha256: createHash("sha256").update(bytes).digest("hex"), sizeBytes: bytes.length });
+
+    const consumed = await run(["consume", "workflow_1", "--snapshot", JSON.stringify(PUBLICATION_FIELDS), `--body-file=${file}`]);
+    assert.equal(consumed.code, 0, JSON.stringify(consumed.data));
+    assert.ok(posted[1]!.url.endsWith("/workflow-decisions/workflow_1/consume"));
+    assert.deepEqual(posted[1]!.body.resourceSnapshot, posted[0]!.body.resourceSnapshot, "the file reproduces the requested snapshot");
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("CLI --body-file reports a stored body that differs from the file and exits nonzero (#2380)", async () => {
+  const root = mkdtempSync(join(tmpdir(), "wollipog-body-file-"));
+  try {
+    const file = join(root, "draft.md");
+    writeFileSync(file, "A `\\u002d` stays as typed.\n");
+    const { run } = publicationControlPlane((body) => body.replace("\\u002d", "-"));
+    const { code, data } = await run(["request", "--request-id", "r", "--resource-key", "k",
+      "--snapshot", JSON.stringify(PUBLICATION_FIELDS), "--body-file", file]);
+    assert.equal(code, 1);
+    assert.match(data.error, /stored body differs.*withdraw/isu);
+    assert.equal(data.decision.occurrenceId, "workflow_1", "the decision stays identifiable so it can be withdrawn");
+    assert.equal(data.storedBody.sha256, createHash("sha256").update("A `-` stays as typed.\n").digest("hex"));
+    assert.equal(data.bodyFileSha256, createHash("sha256").update(readFileSync(file)).digest("hex"));
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("CLI --body-file refuses an unusable file or an ambiguous body before any request (#2380)", async () => {
+  const root = mkdtempSync(join(tmpdir(), "wollipog-body-file-"));
+  try {
+    const write = (name: string, content: string | Buffer) => { const path = join(root, name); writeFileSync(path, content); return path; };
+    const good = write("good.md", "Body\n");
+    const { posted, run } = publicationControlPlane();
+    const publication = JSON.stringify(PUBLICATION_FIELDS);
+    const request = (snapshot: string, ...rest: string[]) => ["request", "--request-id", "r", "--resource-key", "k", "--snapshot", snapshot, ...rest];
+    const cases: Array<[string[], RegExp]> = [
+      [request(publication, "--body-file", write("latin1.md", Buffer.from([0x42, 0xe9, 0x0a]))), /not valid UTF-8/u],
+      [request(publication, "--body-file", write("long.md", "x".repeat(65_537))), /longer than 65536 characters/u],
+      [request(publication, "--body-file", write("huge.md", Buffer.alloc(65_536 * 3 + 1, 0xff))), /longer than 65536 characters/u],
+      [request(publication, "--body-file", write("empty.md", "")), /is blank/u],
+      [request(publication, "--body-file", write("blank.md", " \n\t\n")), /is blank/u],
+      [request(publication, "--body-file", write("nul.md", "a\u0000b\n")), /contains a control character/u],
+      [["consume", "workflow_1", "--snapshot", publication, "--body-file", write("escape.md", "a\u001bb\n")], /contains a control character/u],
+      [request(publication, "--body-file", join(root, "missing.md")), /could not read/u],
+      [request(publication, "--body-file", root), /not a regular file|could not read/u],
+      [request(publication, "--body-file"), /requires a file path/u],
+      [request(JSON.stringify({ ...PUBLICATION_FIELDS, sanitizedBody: "Inline" }), "--body-file", good), /leave sanitizedBody out/u],
+      [request(JSON.stringify({ category: "pr_merge" }), "--body-file", good), /only a follow_up_issue_publication/u],
+      [["consume", "workflow_1", "--snapshot", JSON.stringify({ category: "pr_merge" }), "--body-file", good], /only a follow_up_issue_publication/u],
+      [["reconcile", "workflow_1", "--snapshot", "{}", "--body-file", good], /only decision request and decision consume/u],
+      [["execute", "workflow_1", "--resource-digest", "a".repeat(64), "--body-file", good], /only decision request and decision consume/u],
+    ];
+    if (process.platform !== "win32") {
+      // Neither may be read to its end: this file holds 64 GiB of zeros, and a pipe without a writer never ends.
+      const sparse = write("sparse.md", "");
+      truncateSync(sparse, 64 * 1024 ** 3);
+      cases.push([request(publication, "--body-file", sparse), /longer than 65536 characters/u]);
+      const pipe = join(root, "pipe");
+      execFileSync("mkfifo", [pipe]);
+      cases.push([request(publication, "--body-file", pipe), /not a regular file/u]);
+    }
+    for (const [args, expected] of cases) {
+      const { code, data } = await run(args);
+      assert.equal(code, 2, `${expected}: ${JSON.stringify(data).slice(0, 300)}`);
+      assert.match(data.error, expected);
+    }
+    assert.equal(posted.length, 0);
+    // The control plane counts characters, so the largest accepted body is larger in bytes.
+    const widest = "\u20ac".repeat(65_536);
+    assert.equal((await run(request(publication, "--body-file", write("widest.md", widest)))).code, 0);
+    assert.equal(posted[0]!.body.resourceSnapshot.sanitizedBody, widest);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("CLI --body-file reads only the file it checked, and never past the limit, when the draft changes underneath it (#2380)", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "wollipog-body-file-"));
+  const real = { statSync: fs.statSync, fstatSync: fs.fstatSync, readSync: fs.readSync };
+  let afterCheck: (() => void) | undefined;
+  let bytesRead = 0;
+  const check = (original: (...args: any[]) => unknown) => (...args: any[]) => {
+    const info = original(...args);
+    const change = afterCheck;
+    afterCheck = undefined;
+    change?.();
+    return info;
+  };
+  // Named `node:fs` imports follow these after syncBuiltinESMExports.
+  t.mock.method(fs, "statSync", check(real.statSync) as typeof fs.statSync);
+  t.mock.method(fs, "fstatSync", check(real.fstatSync) as typeof fs.fstatSync);
+  t.mock.method(fs, "readSync", ((...args: any[]) => {
+    const count = (real.readSync as (...inner: any[]) => number)(...args);
+    bytesRead += count;
+    return count;
+  }) as typeof fs.readSync);
+  syncBuiltinESMExports();
+  try {
+    const { posted, run } = publicationControlPlane();
+    const file = join(root, "draft.md");
+    const request = ["request", "--request-id", "r", "--resource-key", "k", "--snapshot", JSON.stringify(PUBLICATION_FIELDS), "--body-file", file];
+
+    writeFileSync(file, "Checked draft\n");
+    writeFileSync(join(root, "other.md"), "Another draft\n");
+    // Windows can rename an open file away, but not rename another over it.
+    afterCheck = () => { renameSync(file, join(root, "checked.md")); renameSync(join(root, "other.md"), file); };
+    assert.equal((await run(request)).code, 0);
+    assert.equal(posted[0]!.body.resourceSnapshot.sanitizedBody, "Checked draft\n");
+
+    afterCheck = () => appendFileSync(file, "x".repeat(1_000_000));
+    bytesRead = 0;
+    const grown = await run(request);
+    assert.equal(grown.code, 2);
+    assert.match(grown.data.error, /longer than 65536 characters/u);
+    assert.equal(bytesRead, 65_536 * 3 + 1);
+    assert.equal(posted.length, 1);
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+    rmSync(root, { recursive: true, force: true });
   }
 });
 

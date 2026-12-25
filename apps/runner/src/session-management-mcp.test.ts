@@ -181,6 +181,27 @@ test("publication consumption schema preserves both server-derived relatedness b
   }
 });
 
+test("a publication request and read return the stored body's sha256 on every route (#2380)", async () => {
+  const intended = "Keep `\\u002d` as typed.\n";
+  const sha = (text: string) => createHash("sha256").update(text, "utf8").digest("hex");
+  // The two bodies the incident stored: one escaping layer too few, then one too many.
+  for (const stored of [intended, "Keep `-` as typed.\n", "Keep `\\\\u002d` as typed.\n"]) {
+    for (const authorityEvaluation of [undefined, { publicationRoute: { login: "fixture" } }]) {
+      const resourceSnapshot = { category: "follow_up_issue_publication", repository: "team/repo", sanitizedTitle: "Title", sanitizedBody: stored, labels: [] };
+      const { deps } = makeDeps(() => ({ status: 200, body: { occurrenceId: "occ", status: "pending", resourceSnapshot, authorityEvaluation } }));
+      for (const [name, args] of [["request_workflow_decision", { requestId: "r", resourceKey: "k", resourceSnapshot }],
+        ["get_workflow_decision", { occurrenceId: "occ" }]] as const) {
+        const data = resultJson(await callTool(deps, name, args));
+        assert.deepEqual(data.storedBody, { sha256: sha(stored), sizeBytes: Buffer.byteLength(stored, "utf8") });
+        assert.equal(data.storedBody.sha256 === sha(intended), stored === intended);
+      }
+    }
+  }
+  // Other categories carry no body, so their result is unchanged.
+  const { deps } = makeDeps(() => ({ status: 200, body: { occurrenceId: "occ", status: "pending", resourceSnapshot: { category: "pr_merge" } } }));
+  assert.deepEqual(Object.keys(resultJson(await callTool(deps, "get_workflow_decision", { occurrenceId: "occ" }))), ["decision"]);
+});
+
 test("decision inspection targets descendants without changing mutation identity and fails closed on old control planes", async () => {
   const { deps, calls } = makeDeps();
   deps.orchestrator = true;

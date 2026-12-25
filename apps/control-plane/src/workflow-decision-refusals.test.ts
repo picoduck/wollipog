@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import * as fc from "fast-check";
-import { boundedDecisionString, boundedDecisionStringProblem } from "./issue-closure-request-refusal.js";
+import { boundedDecisionString, boundedDecisionStringProblem } from "@wollipog/protocol";
 import { normalizeWorkflowDecisionSnapshot } from "./sessions.js";
 
 // #4511: a typed decision's refusal names the item, field and rule that failed, never the value.
