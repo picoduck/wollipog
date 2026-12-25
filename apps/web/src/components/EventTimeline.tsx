@@ -3504,7 +3504,7 @@ function PlanBlock({ item, historyOpen, onHistoryToggle }: {
       </div>
       <PlanEntries entries={item.entries} />
       {history.length > 0 && (
-        <div className="disclosure tl-plan-history">
+        <div className="disclosure inline tl-plan-history">
           <button type="button" className="disclosure-trigger" aria-expanded={historyOpen} onClick={onHistoryToggle}>
             <ChevronRightIcon size={14} className="disclosure-chevron" />
             Show Earlier Versions

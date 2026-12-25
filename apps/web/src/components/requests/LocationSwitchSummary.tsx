@@ -123,7 +123,7 @@ export function LocationSwitchSummary({ snapshot, chosenLocationId, onChoose }: 
         <ul>{unavailable.map((item) => <li key={item.key}>{item.name} on {item.machineName}: {item.reason}</li>)}</ul>
       </dd></div>
     </dl>}
-    <details className="disclosure">
+    <details className="disclosure inline">
       <summary><ChevronRightIcon className="disclosure-chevron" />{LOCATION_SWITCH_COPY.taskHandoff}</summary>
       <div className="disclosure-body"><div className="code-well"><pre>{snapshot.handoff}</pre></div></div>
     </details>

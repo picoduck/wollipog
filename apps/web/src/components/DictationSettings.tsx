@@ -203,7 +203,7 @@ function DictationSettingsEditor({ focus }: { focus?: SettingsFocus }) {
         scope="Your Account"
         failure={groupFailure}
         foot={(
-          <details className="disclosure">
+          <details className="disclosure inline">
             <summary><ChevronRightIcon size={14} className="disclosure-chevron" />About Voice Dictation</summary>
             <div className="disclosure-body">
               <p>Your recording and its transcript go through this Wollipog server to OpenRouter and the providers of the models you choose. Wollipog keeps neither.</p>

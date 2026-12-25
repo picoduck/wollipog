@@ -124,7 +124,7 @@ export function ReviewRuns({ runs, total, error, older, onOpenSession, onOpenSou
   if (!latest && total === 0) return null;
   return (
     <section className="review-findings" aria-label="Cross-Model Reviews">
-      <div className="review-findings-head">
+      <div className="review-findings-head disclosure inline">
         <button
           type="button"
           className="disclosure-trigger"

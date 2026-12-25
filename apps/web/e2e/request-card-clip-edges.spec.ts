@@ -106,3 +106,63 @@ test("in forced colors the body's edge lines are still drawn", async ({ page }) 
     await expect(card).toBeVisible();
   }
 });
+
+/** The pixel rows of a body's box, 0 at its top, that change when `css` applies: what `css` hides. */
+async function rowsPainted(page: Page, body: Locator, css: string): Promise<{ first: number; last: number; height: number }> {
+  const clip = await body.evaluate((element) => {
+    const { left, top, bottom, width } = element.getBoundingClientRect();
+    return { x: Math.ceil(left), y: Math.round(top), width: Math.floor(width) - 1, height: Math.round(bottom) - Math.round(top) };
+  });
+  const shown = (await page.screenshot({ clip })).toString("base64");
+  const style = await page.addStyleTag({ content: css });
+  const hidden = (await page.screenshot({ clip })).toString("base64");
+  await style.evaluate((element) => (element as HTMLStyleElement).remove());
+  const rows = await page.evaluate(async (sources) => {
+    const [a, b] = await Promise.all(sources.map(async (source) => {
+      const image = new Image();
+      image.src = `data:image/png;base64,${source}`;
+      await image.decode();
+      const canvas = document.createElement("canvas");
+      canvas.width = image.width;
+      canvas.height = image.height;
+      const context = canvas.getContext("2d")!;
+      context.drawImage(image, 0, 0);
+      return context.getImageData(0, 0, image.width, image.height);
+    }));
+    const changed = new Set<number>();
+    a!.data.forEach((value, index) => { if (value !== b!.data[index]) changed.add(Math.floor(index / 4 / a!.width)); });
+    return [...changed];
+  }, [shown, hidden]);
+  return { first: Math.min(...rows), last: Math.max(...rows), height: clip.height };
+}
+
+test.describe("on a phone, a body that ends in a disclosure", () => {
+  test.use({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true, reducedMotion: "reduce" });
+
+  // The body keeps 4px for that disclosure's touch target (§5.5), which must not lift the line off its edge.
+  for (const { name, url } of [
+    { name: "evidence's Show Details", url: "/request-surfaces-e2e.html?scenario=evidence&items=6" },
+    { name: "Request Details", url: "/request-surfaces-e2e.html?scenario=temporary-branch" },
+    { name: "a sign-in's Request Details", url: "/authentication-recovery-e2e.html?width=390&height=844" },
+  ]) {
+    test(`draws each line on the scrollport's edge, with nothing past it: ${name}`, async ({ page }) => {
+      const { body } = await dockedBody(page, url);
+      await body.locator(".disclosure > summary").last().click();
+      await expect(body.locator("details.disclosure[open]")).toHaveCount(1);
+      const { range } = await bodyEdges(body);
+      expect(range).toBeGreaterThan(60);
+      for (const scrollTop of [12, Math.round(range / 2), range - 20]) {
+        await body.evaluate((element, top) => { element.scrollTop = top; }, scrollTop);
+        await expect.poll(() => bodyEdges(body)).toMatchObject({ above: true, below: true });
+        const above = await rowsPainted(page, body, ".request-card-body::before { visibility: hidden !important; }");
+        const below = await rowsPainted(page, body, ".request-card-body::after { visibility: hidden !important; }");
+        const content = await rowsPainted(page, body, ".request-card-body > * { visibility: hidden !important; }");
+        const at = `scrolled ${scrollTop}px of ${range}px`;
+        expect({ first: above.first, last: above.last }, `${at}: the upper line is the first row`).toEqual({ first: 0, last: 0 });
+        expect(content.last, `${at}: nothing is painted below the lower line`).toBeLessThanOrEqual(below.first);
+        expect({ first: below.first, last: below.last }, `${at}: the lower line is the last row`)
+          .toEqual({ first: below.height - 1, last: below.height - 1 });
+      }
+    });
+  }
+});

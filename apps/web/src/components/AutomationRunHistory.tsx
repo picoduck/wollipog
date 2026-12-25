@@ -238,7 +238,7 @@ export function RunDetailsDialog({ execution, now, policy, machineLabel, onOpen,
           )}
         </section>
       )}
-      <details className="disclosure">
+      <details className="disclosure inline">
         <summary><ChevronRightIcon className="disclosure-chevron" />Show Technical Details</summary>
         <div className="disclosure-body">
           <div className="field">

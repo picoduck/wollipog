@@ -128,7 +128,7 @@ export function InstallManuallyDialog({ onClose }: { onClose: () => void }) {
           : <Skeleton rows={4} announce="Loading setup details…" />
       ) : (
         <div className="runner-setup">
-          <details className="disclosure">
+          <details className="disclosure inline">
             <summary><ChevronRightIcon className="disclosure-chevron" />What the Machine Needs</summary>
             <ul className="disclosure-body runner-setup-needs">
               <li><CheckIcon size={14} />Node.js 22 or later, and pnpm</li>

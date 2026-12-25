@@ -130,7 +130,7 @@ function AgentQuestionSettingsEditor() {
       foot={(
         <>
           <p>{AGENT_QUESTIONS_NOTICE}</p>
-          <details className="disclosure">
+          <details className="disclosure inline">
             <summary><ChevronRightIcon size={14} className="disclosure-chevron" />About Agent Questions</summary>
             <div className="disclosure-body">
               <p>Saved for your sessions on this instance. Live sessions keep their current instructions until they launch or resume.</p>

@@ -1,4 +1,5 @@
 import { devices, expect, test, type Page } from "@playwright/test";
+import { expectInlineDisclosureTarget } from "./disclosure-target.js";
 import { expectTextFits } from "./text-fit";
 
 test.use({ reducedMotion: "reduce" });
@@ -148,10 +149,14 @@ test.describe("on a phone", () => {
     // A segmented control's target is its track (§10.2), whose pills sit inset inside it.
     const small = await page.locator(".settings-panel").evaluate((panel) =>
       [...panel.querySelectorAll<HTMLElement>("button:not([role='radio']), input, summary, a, .seg")]
-        .filter((element) => element.getClientRects().length > 0)
+        .filter((element) => element.getClientRects().length > 0 && !element.matches(".disclosure.inline > summary"))
         .map((element) => ({ name: element.getAttribute("aria-label") ?? element.textContent?.trim(), height: element.getBoundingClientRect().height }))
         .filter((control) => control.height < 44));
     expect(small, "every control clears the 44px touch target").toEqual([]);
+    // An About foot is drawn at 36px and borrows the rest of its target (§5.5).
+    const abouts = page.locator(".settings-panel .disclosure.inline > summary");
+    await expect(abouts).toHaveCount(2);
+    for (const about of await abouts.all()) await expectInlineDisclosureTarget(about, await about.innerText());
   });
 });
 

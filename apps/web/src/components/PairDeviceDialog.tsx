@@ -408,7 +408,7 @@ function PairingResultBody({
           The device was created. Reload the page to see it in the list.
         </Notice>
       )}
-      <details className="disclosure" open={manualOpen} onToggle={(event) => setManualOpen(event.currentTarget.open)}>
+      <details className="disclosure inline" open={manualOpen} onToggle={(event) => setManualOpen(event.currentTarget.open)}>
         <summary><ChevronRightIcon className="disclosure-chevron" />Manual Setup</summary>
         {manualOpen && (
           <div className="disclosure-body pair-manual">

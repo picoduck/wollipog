@@ -123,7 +123,7 @@ export function ConversationHandoffDialog({ agents, sourceDriver, sourceAgentId,
         aria-describedby={refusal !== null ? REFUSAL_ID : footerReason ? REASON_ID : undefined}>Create Handoff</BusyButton>
     </>}>
     <div className="handoff-dialog-body">
-      <details className="disclosure handoff-carries">
+      <details className="disclosure inline handoff-carries">
         <summary><ChevronRightIcon className="disclosure-chevron" />What Carries Over</summary>
         <div className="disclosure-body">
           <dl className="facts">

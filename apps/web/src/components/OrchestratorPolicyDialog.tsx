@@ -290,7 +290,7 @@ export function OrchestratorPolicyDialog({
   const permissionsPanel = (
     <SettingsGroup
       foot={(
-        <details className="disclosure orchestrator-about">
+        <details className="disclosure inline orchestrator-about">
           <summary><ChevronRightIcon className="disclosure-chevron" />About Integration Isolation</summary>
           <div className="disclosure-body"><p>{evaluation.integration.about}</p></div>
         </details>

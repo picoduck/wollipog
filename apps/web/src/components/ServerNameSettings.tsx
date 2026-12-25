@@ -146,7 +146,7 @@ function ServerNameEditor() {
       scope="This Server"
       failure={groupFailure}
       foot={(
-        <details className="disclosure">
+        <details className="disclosure inline">
           <summary><ChevronRightIcon size={14} className="disclosure-chevron" />About the Server Name</summary>
           <div className="disclosure-body">
             <p>Installing Wollipog from this server's address names the app after it, so apps for different servers can sit side by side on a home screen.</p>

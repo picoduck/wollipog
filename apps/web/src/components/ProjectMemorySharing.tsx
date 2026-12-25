@@ -110,7 +110,7 @@ export function ProjectMemorySharingSection({ project, runners, machine, value, 
           )}
         </>
       )}
-      <details className="disclosure">
+      <details className="disclosure inline">
         <summary><ChevronRightIcon size={14} className="disclosure-chevron" />About Memory Sharing</summary>
         <div className="disclosure-body project-memory-about">
           <p>

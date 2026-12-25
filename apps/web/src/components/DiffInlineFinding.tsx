@@ -92,7 +92,7 @@ export function DiffInlineFinding({
 
   return (
     <article className={`dfinding is-settled${expanded ? " is-expanded" : ""}`} aria-label="Finding">
-      <div className="dfinding-line">
+      <div className="dfinding-line disclosure inline">
         <button
           type="button"
           className="disclosure-trigger dfinding-toggle"

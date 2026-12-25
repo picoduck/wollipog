@@ -1529,10 +1529,21 @@ open, with a `--dur-base` transition.
 - A region may size the trigger to its surroundings (the transcript's Worked row keeps
   `--type-small` in `--text-faint` and fills its row) but keeps the chevron and its rotation.
 - Touch (§2.8): `.disclosure.inline` opts a disclosure in to a small control's target, 36px to
-  look and borrowing 4px above and below for 44px. How to Call in the New Webhook Trigger sheet
-  uses it. It is opt-in because a trigger that fills a list row (the Outbound Events rows, a tool
-  step) or sits flush on a list (the request dock's More Requests) would take its neighbour's
-  taps. Give the modifier only to a disclosure with 4px clear above and below its trigger.
+  look and borrowing 4px above and below for 44px. Every disclosure with 4px clear above and below
+  its trigger, closed and open, takes it: the About feet of settings groups, What This Needs and the
+  others in dialogs, Request Details and its like in request cards, and a section or finding head
+  such as Findings. The class goes on the trigger's parent, which may be a layout box like
+  `.review-findings-head`.
+- It is opt-in because some triggers would take a neighbour's taps, and keep their own size: one
+  that fills a row (the Outbound Events rows, a tool step, Worked, the queue's summary, New
+  Session's Options) or sits flush on a list or text, closed or open (the request dock's More
+  Requests, a machine's Not Installed agents, a Wollipog message's Details).
+- A disclosure that ends a scroll container needs 4px inside it, or the container clips the band and
+  scrolls by it: the last item of a `.request-card-body` keeps them, and the body takes them from
+  the gap above its footer. Give them to the item, not to the container's padding: a sticky line at
+  the container's edge (§13.2) stops at that padding.
+  `apps/web/e2e/disclosure-touch-targets.spec.ts` measures every inline disclosure; add a new one
+  there.
 - Replaces `.access-manual-disclosure`, `.project-location-create-disclosure` (with its `+`/`−`
   text glyph), `.runner-disclosure-chevron` and `.tl-disclosure` (with its `▸` glyph).
   `.share-disclosure` was a risk warning, not an expand and collapse; it moved to a warning Notice
