@@ -133,9 +133,9 @@ class HomeRefusals {
     }
   }
 
-  /** `published`: a failed pass changed no row, so what was refused before it still counts. */
+  /** `published`: a failed pass changed no row, so the refusals that the rows show stay as they were. */
   end(published: boolean, startedByCheck: boolean): void {
-    const refused = new Map([...(published ? [] : this.refused), ...this.pass!]);
+    const refused = published ? this.pass! : new Map(this.refused);
     this.pass = undefined;
     for (const [key, refusal] of refused) {
       const before = this.refused.get(key)?.code;
@@ -158,7 +158,7 @@ class HomeRefusals {
 
   private arm(): void {
     this.timer = setTimeout(() => {
-      if (this.checking || this.paused()) this.arm();
+      if (this.checking) this.arm();
       else void this.check();
     }, HOME_RECHECK_DELAYS_MS[this.wait]);
     this.timer.unref?.();
@@ -170,6 +170,7 @@ class HomeRefusals {
     try {
       for (const refusal of refused.values()) {
         if (!providerHomeInUse(refusal.code)) continue;
+        if (this.paused()) break;
         const startedAt = performance.now();
         const same = await this.stillRefused(refusal);
         // A pass that began meanwhile asks for itself, and a stopped runner asks nothing more.

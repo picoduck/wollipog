@@ -422,6 +422,39 @@ test("checks wait for a harness update, and a failed pass keeps asking", async (
   assert.equal(f.state.rows[0]!.available, true);
 });
 
+test("a failed pass keeps asking for the refusal that its agent still shows, even if it met another one", async (t) => {
+  const f = homeFixture(t);
+  f.refusal.set("mock", "boundary_survivor");
+  await f.coordinator.run();
+  const shown = f.state.rows;
+  f.refusal.set("mock", "boundary_unverifiable");
+  f.state.afterAdmission = () => { throw new Error("the last step failed"); };
+  await f.advance(15);
+  assert.deepEqual([f.passes.length, f.state.rows], [2, shown], "the failed pass published nothing");
+  assert.equal(f.logged().length, 1, "a refusal that no row shows is not logged");
+  f.refusal.clear();
+  f.state.afterAdmission = undefined;
+  await f.advance(30);
+  assert.deepEqual([f.passes, f.state.rows[0]!.available], [[0, 15_000, 45_000], true]);
+});
+
+test("a harness update that starts during a check holds back the next HOME", async (t) => {
+  const f = homeFixture(t, ["a", "b"]);
+  const checked = () => f.asked.filter(([, , repeated]) => repeated).map(([, home]) => home);
+  f.refusal.set("a", "busy").set("b", "busy");
+  await f.coordinator.run();
+  let release!: () => void;
+  f.state.hold = new Promise((resolve) => { release = resolve; });
+  await f.advance(15);
+  f.state.updating = true;
+  release();
+  await f.advance(60);
+  assert.deepEqual(checked(), ["a"]);
+  f.state.updating = false;
+  await f.advance(15);
+  assert.deepEqual(checked(), ["a", "a", "b"]);
+});
+
 test("a pass that a check starts does not renew the retries of a check without an answer", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   let passes = 0;

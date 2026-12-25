@@ -63,7 +63,7 @@ else if (args[0] === "app-server") {
   const cacheModels = (slug: string) => writeFileSync(join(home, ".codex", "models_cache.json"),
     JSON.stringify({ models: [{ slug, display_name: slug, visibility: "list", supported_reasoning_levels: [] }] }));
   install(); set(); signIn(true);
-  let refusal: Error | undefined;
+  let refusal: Error | undefined, checks = 0; // Of a refused HOME, between passes.
   /** Makes each admission as part of this coordinator's pass, as the runner does. */
   let coordinator: DiscoveryCoordinator | undefined;
   /** Runs when an agent's checks are done, and before a launch HOME is inspected. */
@@ -94,8 +94,8 @@ else if (args[0] === "app-server") {
     rmSync(claude);
   };
   const coordinated = (rows: AgentDefinition[]) => coordinator = new DiscoveryCoordinator(async () => { rows.push(await pass()); return [rows.at(-1)!]; },
-    () => {}, (error) => { throw error; }, undefined, prepare);
-  return { command, install, set, signIn, cacheModels, pass, failedPass, coordinated, refuse: (error?: Error) => { refusal = error; } };
+    () => {}, (error) => { throw error; }, undefined, (agent) => { checks++; return prepare(agent); });
+  return { command, checks: () => checks, install, set, signIn, cacheModels, pass, failedPass, coordinated, refuse: (error?: Error) => { refusal = error; } };
 }
 
 const facts = (agent: AgentDefinition) => ({ available: agent.available, status: agent.codexAppServer?.status,
@@ -265,9 +265,17 @@ test("a HOME that is free again does not bring a kept result back without an ans
   codex.refuse(new ProviderHomeLeaseError("holder_alive"));
   await coordinator.run();
   assert.match(rows[2]!.unavailableReason!, /becomes available again by itself/u);
+  const passAfter = async (ms: number) => {
+    const next = rows.length + 1;
+    t.mock.timers.tick(ms);
+    while (rows.length < next || !coordinator.idle) await new Promise((resolve) => setImmediate(resolve));
+    return rows.at(-1)!;
+  };
+  // The refused row uses up its own retries first, so that only the HOME check can start the last pass.
+  for (const ms of [2_000, 5_000, 15_000]) assert.match((await passAfter(ms)).unavailableReason!, /becomes available again by itself/u);
+  assert.equal(codex.checks(), 0);
   codex.refuse();
-  // The refused row is also retried after 2, 5 and 15 seconds, and each of these passes finds the HOME free.
-  t.mock.timers.tick(HOME_RECHECK_DELAYS_MS[0]);
-  while (rows.length < 4 || !coordinator.idle) await new Promise((resolve) => setImmediate(resolve));
-  assert.deepEqual([rows[3]!.available, rows[3]!.codexAppServer?.revalidation], [false, undefined]);
+  const free = await passAfter(HOME_RECHECK_DELAYS_MS[0]);
+  assert.deepEqual([codex.checks(), rows.length], [1, 7]);
+  assert.deepEqual([free.available, free.codexAppServer?.revalidation], [false, undefined]);
 });

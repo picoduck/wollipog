@@ -130,7 +130,8 @@ a pass last ended with none in use. A HOME that comes and goes therefore costs a
 agent returns at the latest about a minute after its HOME is free, plus the pass itself.
 
 Checks wait while a harness update runs, and end when the runner stops. An answer that arrives after a newer pass
-has begun is ignored. A pass that a check starts does not renew the retries above.
+has begun is ignored. A pass that fails publishes nothing, so the refusals before it still count. A pass that a check
+starts does not renew the retries above.
 
 **Log.** `provider_home_refusal` reports when a refusal `started`, `changed` its code or `ended`. A check that
 changes nothing logs nothing; the next line counts them as `refusedChecks`, with `longestCheckMs`.
