@@ -3576,16 +3576,18 @@ const PARKING_PATHS: ParkingPath[] = [
 ];
 
 /** Every way a parked request is displaced. A peer without worker attention displaces everything;
- * a peer with it displaces requests that no subagent owns; a reused request id displaces only its
- * own callback, before either rule applies. */
+ * a peer with it displaces requests that no subagent owns; a reused request id displaces its own
+ * callback. A subagent owns the reused-id requests, so neither other rule can displace them. */
 const DISPLACEMENTS = [
-  { name: "without worker attention", workerAttention: false, nextId: "next" },
-  { name: "with worker attention and no owner", workerAttention: true, nextId: "next" },
-  { name: "with a reused request id", workerAttention: true, nextId: "parked" },
+  { name: "without worker attention", workerAttention: false, threadId: "root", nextId: "next" },
+  { name: "with worker attention and no owner", workerAttention: true, threadId: "root", nextId: "next" },
+  { name: "with a subagent's reused request id", workerAttention: true, threadId: "child", nextId: "parked" },
 ];
 
-function parkingHarness(workerAttention = false, extra: Partial<DriverOptions> = {}) {
+function parkingHarness({ workerAttention, threadId } = DISPLACEMENTS[0]!, extra: Partial<DriverOptions> = {}) {
   const h = makeHarness(extra);
+  (h.driver as any).threadId = "root";
+  (h.driver as any).subagentToolByThread.set("child", "spawn");
   const cb: DriverCallbacks = (h.driver as any).cb;
   cb.supportsWorkerAttention = () => workerAttention;
   const { requests, notifications } = providerHandlers(h.driver);
@@ -3596,8 +3598,8 @@ function parkingHarness(workerAttention = false, extra: Partial<DriverOptions> =
     cb,
     pending,
     request: (path: Pick<ParkingPath, "method" | "params">, requestId: string): Promise<unknown> =>
-      requests.get(path.method)!(path.params, requestId),
-    providerResolved: (requestId: string) => notifications.get("serverRequest/resolved")!({ requestId }),
+      requests.get(path.method)!({ threadId, ...path.params }, requestId),
+    providerResolved: (requestId: string) => notifications.get("serverRequest/resolved")!({ threadId, requestId }),
     /** A promise ignores every settlement after its first, so awaiting one cannot show a second.
      * Record each call the driver makes to the parked request's own resolver instead. */
     recordSettlements: (requestId: string): unknown[] => {
@@ -3628,8 +3630,9 @@ const settledResponse = (response: Promise<unknown>) =>
 for (const next of PARKING_PATHS) {
   for (const parked of PARKING_PATHS) {
     test(`${next.name} replacing ${parked.name} settles it once, before the new request`, async () => {
-      for (const { name, workerAttention, nextId } of DISPLACEMENTS) {
-        const h = parkingHarness(workerAttention);
+      for (const displacement of DISPLACEMENTS) {
+        const { name, nextId } = displacement;
+        const h = parkingHarness(displacement);
         const displaced = h.request(parked, "parked");
         const displacedSettlements = h.recordSettlements("parked");
         const replacement = h.request(next, nextId);
@@ -3663,12 +3666,27 @@ for (const next of PARKING_PATHS) {
   }
 }
 
+test("late notifications for a chain of displaced requests leave the last one answerable", async () => {
+  const h = parkingHarness();
+  const chain = PARKING_PATHS.map((path) => ({ path, response: h.request(path, path.name) }));
+  const last = chain.pop()!;
+  const announced = lifecycle(h.events);
+  for (const { path, response } of chain) {
+    h.providerResolved(path.name);
+    assert.deepEqual(await settledResponse(response), path.safeResponse, path.name);
+  }
+  assert.deepEqual(lifecycle(h.events), announced, "late notifications emit nothing");
+  assert.equal(last.path.answer(h.driver, last.path.name), true);
+  assert.deepEqual(await settledResponse(last.response), last.path.answeredResponse);
+});
+
 for (const next of PARKING_PATHS) {
   test(`re-entrant cancellation while ${next.name} replaces a request cannot strand it`, async () => {
     for (const parked of PARKING_PATHS) {
-      for (const { name, workerAttention, nextId } of DISPLACEMENTS) {
+      for (const displacement of DISPLACEMENTS) {
+        const { name, nextId } = displacement;
         const label = `${parked.name} ${name}`;
-        const h = parkingHarness(workerAttention);
+        const h = parkingHarness(displacement);
         const displaced = h.request(parked, "parked");
         const displacedSettlements = h.recordSettlements("parked");
         const emit = h.cb.onEvent;
@@ -3741,7 +3759,7 @@ const REFUSED_REQUESTS = [
 for (const refused of REFUSED_REQUESTS) {
   test(`${refused.name} is refused without displacing a parked request`, async () => {
     for (const parked of PARKING_PATHS) {
-      const h = parkingHarness(false, { cwd: "/w", managedWorktreeProtections: () => MANAGED_PROTECTIONS });
+      const h = parkingHarness(undefined, { cwd: "/w", managedWorktreeProtections: () => MANAGED_PROTECTIONS });
       const live = h.request(parked, "parked");
       const settlements = h.recordSettlements("parked");
       assert.deepEqual(await settledResponse(h.request(refused, "refused")), refused.response, `${parked.name}: refusal`);
