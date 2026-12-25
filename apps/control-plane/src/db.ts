@@ -22403,6 +22403,7 @@ export class ControlPlaneDb {
         attachments.length,
         id);
       this.stmt("DELETE FROM session_pruned_tool_calls WHERE session_id=?").run(id);
+      this.questionAnswerers.historyReset(id);
     } else if (historyEpoch !== undefined) {
       this.stmt(
         "UPDATE sessions SET runner_history_epoch=?, runner_history_tail_seq=? WHERE id=?",
@@ -22586,6 +22587,7 @@ export class ControlPlaneDb {
             event_epoch=event_epoch+1, retained_attachment_through_seq=0, ${CLEAR_HISTORY_PRUNE_SQL} WHERE id=?`,
       ).run(id);
       this.stmt("DELETE FROM session_pruned_tool_calls WHERE session_id=?").run(id);
+      this.questionAnswerers.historyReset(id);
       this.db.exec("COMMIT");
       this.settleIngestRollback(id);
       this.collectArtifactBlobs();
@@ -23022,7 +23024,7 @@ export class ControlPlaneDb {
           AND json_extract(payload, '$.toolCallId') IS NOT NULL`,
     ).run(...events);
     for (const rowid of searchRows) this.deleteSearchRow(rowid);
-    this.questionAnswerers.forgetAskings(events);
+    this.questionAnswerers.countPruned(events);
     this.stmt(`DELETE FROM session_events WHERE id IN (${events.map(() => "?").join(",")})`).run(...events);
     this.stmt(
       `UPDATE sessions SET message_count=MAX(0, COALESCE(message_count, 0)-?),

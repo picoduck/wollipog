@@ -305,20 +305,32 @@ test("a question asked again names whoever answered each asking, cached or reloa
   f.db.close();
 });
 
-test("a second member's answer to one asking removes the member already stored for it (#2605)", async () => {
+test("a second answer to one asking changes only what follows its delivery (#2605)", async () => {
   const f = fixture();
+  // The runner offers the card again without logging the question again.
+  const reoffer = () => f.db.setPendingApproval(f.id, { kind: "question", requestId: "contested",
+    occurrenceId: "request_contested", title: "Deploy?", options: [], questions: QUESTIONS });
+  const reads = async (expected: string[]) => {
+    assert.deepEqual(f.members(), expected);
+    await f.reload();
+    assert.deepEqual(f.members(), expected, "a reload reads the same");
+  };
   f.ask("contested", "request_contested");
   assert.ok(f.answer("contested", GRACE).ok);
   f.resolve("contested", { answeredByUserId: "usr_grace" });
-  assert.deepEqual(f.members(), ["usr_grace"]);
-  // The runner offers the card again without logging the question again.
-  f.db.setPendingApproval(f.id, { kind: "question", requestId: "contested", occurrenceId: "request_contested",
-    title: "Deploy?", options: [], questions: QUESTIONS });
+  reoffer();
+  f.runner.accepts = false;
+  assert.equal(f.answer("contested", ADA).ok, false);
+  f.resolve("contested", { answeredByUserId: "usr_grace" });
+  await reads(["usr_grace", "usr_grace"]);
+
+  f.runner.accepts = true;
+  f.hub.attachRunner(RUNNER, f.socket);
+  reoffer();
   assert.ok(f.answer("contested", ADA).ok);
   f.resolve("contested", { answeredByUserId: "usr_ada" });
-  assert.deepEqual(f.members(), ["none", "none"]);
-  await f.reload();
-  assert.deepEqual(f.members(), ["none", "none"], "a reload reads the same");
+  f.resolve("contested", { answeredByUserId: "usr_grace" });
+  await reads(["usr_grace", "usr_grace", "none", "none"]);
   f.db.close();
 });
 
@@ -342,23 +354,42 @@ test("an answer sent while the stored history is incomplete leaves its question 
   f.db.close();
 });
 
-test("pruned history never lends its member to the same question asked again (#2605)", () => {
+test("history retention changes no attribution, even when it stops part way (#2605)", async () => {
   const f = fixture();
-  f.ask("ask", "request_ask");
-  assert.ok(f.answer("ask").ok);
-  f.resolve("ask", { answeredByUserId: "usr_grace" });
-  f.db.raw().prepare("UPDATE sessions SET archived=1, archived_at=1, status='completed' WHERE id=?").run(f.id);
-  while (!f.db.pruneArchivedHistoryBatch(f.id, { cutoff: 2, retentionDays: 7, now: 3, maxEvents: 100,
-    maxPayloadBytes: 1_000_000, maxSearchLength: 1_000_000 }).finished) { /* batches */ }
+  const claim = (user: string) => f.resolve("ask", { occurrenceId: "request_ask", answeredByUserId: user });
+  f.ask("ask", "request_ask", { async: true });
+  assert.ok(f.answer("ask", GRACE, "request_ask").ok);
+  claim("usr_grace");
+  f.db.raw().prepare("UPDATE session_prompt_commands SET state='failed'").run();
+  f.ask("ask", "request_ask", { async: true });
+  assert.ok(f.answer("ask", ADA, "request_ask").ok);
+  claim("usr_ada");
+  const archive = (archived: number) => f.db.raw().prepare("UPDATE sessions SET archived=?, archived_at=?, status=? WHERE id=?")
+    .run(archived, archived || null, archived ? "completed" : "running", f.id);
+  const prune = () => f.db.pruneArchivedHistoryBatch(f.id, { cutoff: 2, retentionDays: 7, now: 3, maxEvents: 1,
+    maxPayloadBytes: 1_000_000, maxSearchLength: 1_000_000 });
+  archive(1);
+  prune();
+  assert.deepEqual(f.members(), ["usr_grace", "usr_ada"], "only the first question is gone");
+  prune();
+  assert.deepEqual(f.members(), ["usr_ada"]);
+  while (!prune().finished) { /* batches */ }
   assert.deepEqual(f.members(), []);
-  f.db.raw().prepare("UPDATE sessions SET archived=0, archived_at=NULL, status='running' WHERE id=?").run(f.id);
-  f.ask("ask", "request_ask");
-  f.resolve("ask", { answeredByUserId: "usr_grace" });
-  assert.deepEqual(f.members(), ["none"]);
+
+  archive(0);
+  f.db.raw().prepare("UPDATE session_prompt_commands SET state='failed'").run();
+  f.ask("ask", "request_ask", { async: true });
+  claim("usr_grace");
+  f.ask("ask", "request_ask", { async: true });
+  assert.ok(f.answer("ask", GRACE, "request_ask").ok);
+  claim("usr_grace");
+  assert.deepEqual(f.members(), ["none", "usr_grace"], "removed askings still count");
+  await f.reload();
+  assert.deepEqual(f.members(), ["usr_grace", "usr_ada", "none", "usr_grace"]);
   f.db.close();
 });
 
-test("a queued answer proves its member only once it is sent (#2605)", () => {
+test("a queued answer proves its member only for what follows its delivery (#2605)", async () => {
   const f = fixture();
   const delivered = () => [...new Set(f.sent.flatMap((message) =>
     message.type === "durable_session_command" && message.command.type === "answer_recovered_question"
@@ -396,7 +427,10 @@ test("a queued answer proves its member only once it is sent (#2605)", () => {
   flush(Date.now() + 3_600_000);
   assert.deepEqual(delivered(), ["held", "refused"]);
   claim("refused");
-  assert.deepEqual(f.members(), ["none", "usr_grace", "none", "none", "usr_grace"]);
+  const expected = ["none", "usr_grace", "none", "none", "usr_grace"];
+  assert.deepEqual(f.members(), expected);
+  await f.reload();
+  assert.deepEqual(f.members(), expected, "a reload credits nothing from before the delivery");
   f.db.close();
 });
 
@@ -479,7 +513,8 @@ test("upgrading drops members recorded before the control plane kept its own rec
       resolutionReason: "submitted" as const, answers: [{ questionId: "q", text: "answeredByUserId" }],
       answeredByUserId: "usr_grace" };
     const legacy = new DatabaseSync(path);
-    legacy.exec("DROP TABLE IF EXISTS question_answerers");
+    legacy.exec(`DROP TABLE question_answerers; DROP TABLE question_counts_pruned;
+      DROP INDEX idx_session_events_question_request; DROP INDEX idx_session_events_question_resolved`);
     const insert = legacy.prepare(
       "INSERT INTO session_events (session_id, seq, runner_seq, ts, kind, payload) VALUES (?, ?, ?, ?, ?, ?)");
     insert.run(f.id, 1, 1, 100, "question_request", JSON.stringify({ kind: "question_request", requestId: "old",

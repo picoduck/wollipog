@@ -96,8 +96,10 @@ for (const includeWider of [false, true]) {
       const db = ControlPlaneDb.open(location);
       try {
         assert.deepEqual(indexDefinitions(db.raw()), expected, "the current indexes replace the legacy set");
-        assert.equal(Object.keys(expected).length, 9);
+        assert.equal(Object.keys(expected).length, 11);
         assert.ok(expected.idx_session_events_user_message, "prompt recall keeps its user-only index");
+        assert.ok(expected.idx_session_events_question_request && expected.idx_session_events_question_resolved,
+          "question attribution counts without reading other events (#2605)");
         assert.ok(expected[ASSISTANT_REPLY], "Assistant previews get their index on upgrade");
         assert.equal(db.countToolCalls("s0"), 4);
         assertCounts(db);
