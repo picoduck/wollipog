@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { test } from "node:test";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import {
   appShellSecurityHeaders,
   injectManifestLink,
@@ -78,6 +78,11 @@ test("webDistCandidates prefers the Wollipog override and warns only on legacy f
     join("/opt/app", "web"),
     "an explicitly empty new value suppresses the legacy override",
   );
+});
+
+test("webDistCandidates resolves a relative override against the working directory", () => {
+  // `@fastify/static` refuses a relative root, so passing one through stopped the control plane.
+  assert.equal(webDistCandidates({ WOLLIPOG_WEB_DIST: "web" }, "/srv/wollipog", "/opt/app/cp")[0], resolve("/srv/wollipog", "web"));
 });
 
 // Under `node`/`tsx`, execPath is the shared Node binary — a `web/` folder beside it is not ours,

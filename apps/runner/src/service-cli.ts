@@ -214,6 +214,7 @@ export function serviceUsage(): string {
     "staging inspect explains a blocked upgrade slot without changing anything; staging recover moves the exact inspected,",
     "inactive attempt or recognized legacy release directory into <data-dir>/upgrade-recovery/ (nothing is deleted) so the next upgrade can run.",
     "Linux systemd only. Without --control-plane/--runner, install sets up both (a colocated runner over loopback).",
+    "--web-dist is saved as WOLLIPOG_WEB_DIST in control-plane.env; set that variable yourself when you run the control plane directly.",
     "Mode defaults to --system when run as root and --user otherwise; user services need lingering to survive logout.",
   ].join("\n");
 }

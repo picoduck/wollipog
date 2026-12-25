@@ -4,8 +4,9 @@
  * Why same-origin matters: a phone reaches the control plane at `http://<host>:<port>`. If the
  * dashboard is served from that same origin, its REST + `/ui` calls need no CORS and a single
  * `http://<host>:<port>/#pair=<token>` link both loads the app and pairs the device. When the
- * bundle is absent (a source checkout that never ran `pnpm --filter @wollipog/web build`), the API
- * still works — only the browser-served UI is unavailable.
+ * bundle is absent (a release executable started without `wollipog-web.tar.gz`, or a source checkout
+ * that never ran `pnpm --filter @wollipog/web build`), the API still works — only the browser-served
+ * UI is unavailable.
  *
  * The Tauri desktop shell does NOT use this: it loads its own `frontendDist` from
  * `tauri.localhost` and talks to the sidecar's API over 127.0.0.1.
@@ -13,7 +14,7 @@
 
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { readCompatibleEnv, type LegacyEnvironmentWarning } from "./env-compat.js";
 
 export interface WebDistEnvironment {
@@ -37,6 +38,16 @@ export function isPackagedExec(execPath: string): boolean {
   return exe !== "node" && exe !== "node.exe";
 }
 
+/**
+ * What an operator without a dashboard bundle should do. Shared by the startup log, the `GET /` 404
+ * and `wollipog admin doctor` so they cannot drift. A release install has no checkout to build, so
+ * the release archive leads and the source build is only the alternative.
+ */
+export const MISSING_WEB_BUNDLE_REMEDY =
+  "set WOLLIPOG_WEB_DIST to the directory that directly contains the bundle's index.html (the web/ directory " +
+  "extracted from the release's wollipog-web.tar.gz, or apps/web/dist after `pnpm --filter @wollipog/web build` " +
+  "in a source checkout), or place that web/ directory beside the packaged executable; then restart the control plane";
+
 /** Cache the app shell only for immutable packaged assets, never a watched source build. */
 export function shouldCacheWebIndex(execPath: string, lifecycleEvent?: string): boolean {
   return isPackagedExec(execPath) || lifecycleEvent !== "dev";
@@ -58,7 +69,8 @@ export function webDistCandidates(
 ): string[] {
   const out: string[] = [];
   const override = readCompatibleEnv(env, "WOLLIPOG_WEB_DIST", "MAM_WEB_DIST", warn);
-  if (override) out.push(override);
+  // The static server accepts only an absolute root, so a relative override would stop startup.
+  if (override) out.push(isAbsolute(override) ? override : resolve(cwd, override));
   if (isPackagedExec(execPath)) out.push(join(dirname(execPath), "web"));
   out.push(join(cwd, "apps", "web", "dist"));
   out.push(join(cwd, "..", "web", "dist"));
