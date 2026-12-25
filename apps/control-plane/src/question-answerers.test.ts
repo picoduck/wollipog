@@ -553,6 +553,42 @@ test("a queued answer proves its member only for what follows its delivery (#260
   f.db.close();
 });
 
+test("a reused command id never revives a cancelled answer (#2605)", () => {
+  // A recovered answer's command id comes from the request and recovery ids alone, so it is used again
+  // once the outbox has pruned the cancelled command. The last id cannot be stored exactly.
+  for (const occurrenceId of ["request_ask", "request_other", "request_ask\u0000"]) {
+    const f = fixture();
+    const offer = (occurrence: string) => f.db.setPendingApproval(f.id, { kind: "question", requestId: "ask",
+      occurrenceId: occurrence, title: "Deploy?", options: [], questions: QUESTIONS, recoveryReason: "provider_restart",
+      recoveryAction: "resume_answer", recoveryId: "question:1:1" });
+    const commands = () => (f.db.raw().prepare("SELECT command_id AS id FROM session_prompt_commands").all() as Array<{ id: string }>)
+      .map(({ id }) => id);
+    const paused = f.db.campaignPaused.bind(f.db);
+    f.db.campaignPaused = () => true;
+    f.ask("ask", "request_ask");
+    offer("request_ask");
+    assert.ok(f.answer("ask", GRACE).ok);
+    const cancelled = commands();
+    assert.equal(f.db.cancelPendingSessionPromptCommand(f.id, cancelled[0]!, Date.now()), "cancelled");
+    f.db.pruneSessionPromptCommands(Date.now() + 365 * 86_400_000);
+    assert.deepEqual(commands(), []);
+
+    offer(occurrenceId);
+    assert.ok(f.answer("ask", ADA).ok);
+    assert.deepEqual(commands(), cancelled, "the id is used again");
+    f.db.campaignPaused = paused;
+    (f.svc as unknown as { promptOutbox: SessionPromptOutbox }).promptOutbox.flush(Date.now() + 1);
+    const senders = f.sent.flatMap((message) => message.type === "durable_session_command" &&
+      message.command.type === "answer_recovered_question" ? [message.command.answeredByUserId] : []);
+    assert.deepEqual(senders, ["usr_ada"], "only Ada's answer went out");
+    f.resolve("ask", { answeredByUserId: "usr_grace" });
+    f.resolve("ask", { answeredByUserId: "usr_ada" });
+    const expected = ["none", occurrenceId === "request_ask" ? "usr_ada" : "none"];
+    assert.deepEqual([f.members(), f.publishedMembers()], [expected, expected], JSON.stringify(occurrenceId));
+    f.db.close();
+  }
+});
+
 test("a queued answer settles the asking that is open when it goes out (#2605)", () => {
   const f = fixture();
   const claim = () => f.resolve("ask", { occurrenceId: "request_ask", answeredByUserId: "usr_grace" });

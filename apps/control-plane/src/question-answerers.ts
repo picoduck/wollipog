@@ -42,6 +42,11 @@ const storable = (id: string) => !/[\0\p{Cs}]/u.test(id);
  * the answers that could have settled it are those already sent for the question it lands on. It names a
  * member only if all of those came from that member.
  *
+ * The guarantee: a named member sent an answer to that exact question before the resolution was stored,
+ * and no other member did. The limit: nothing shows which logged resolution a runner produced from that
+ * answer, or when it really logged it. A dishonest runner can therefore attach the name of a member who
+ * did answer to a resolution of its own for that same question.
+ *
  * Reading a history again proves nothing: where an earlier answer belongs in it is no longer known. So
  * replacing a stored history drops its names for good, a fork shows none for the answers it inherits,
  * and an answer sent before a replacement only contests later ones. */
@@ -82,8 +87,11 @@ export class QuestionAnswerers {
   }
 
   /** Record who an answer is from, under the command that will carry it. It proves nothing until
-   * `markSent`: a queued answer can still be cancelled. */
+   * `markSent`: a queued answer can still be cancelled. A recovered answer's command id can be used
+   * again after that, so an answer that never went out under this one is dropped first. */
   record(answer: SentQuestionAnswer, commandId: string): void {
+    this.db.prepare("DELETE FROM question_answerers WHERE session_id=? AND command_id=? AND sent=0")
+      .run(answer.sessionId, commandId);
     if (!storable(answer.occurrenceId) || !storable(answer.requestId)) return;
     this.db.prepare(
       `INSERT INTO question_answerers (session_id, command_id, occurrence_id, request_id, question_digest, user_id)
