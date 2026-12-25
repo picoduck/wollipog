@@ -252,17 +252,25 @@ test("the WSL inspection's fingerprint changes with the file behind the same pat
   const file = join(root, "codex"), link = join(root, "link");
   const inspect = async (path: string, env: Record<string, string> = {}) => {
     const [command, ...args] = wslInspectArgs("Ubuntu", path).slice(3);
-    return wslFingerprint((await run(command!, args, { env: { HOME: "/home/a", PATH: "/usr/bin:/bin", ...env } })).stdout.split("\n"));
+    return wslFingerprint((await run(command!, args, { env: { HOME: "/home/a", PATH: "/usr/bin:/bin", ...env } })).stdout);
   };
   writeFileSync(file, "#!/bin/sh\necho 1\n");
   symlinkSync(file, link);
   const before = await inspect(link);
-  assert.match(before ?? "", /^STAT:\d+:\d+:.*,STAT:HOME=\/home\/a:$/u);
+  assert.match(before ?? "", /^STAT:\d+:\d+:.*\nSTAT:USER=\d+:7:\/home\/a:\n$/u);
   assert.equal(await inspect(link), before);
   assert.notEqual(await inspect(link, { HOME: "/home/b" }), before, "the distribution's default user changed");
-  assert.notEqual(await inspect(link, { CODEX_HOME: "/srv/codex" }), before);
+  const folders: Array<Record<string, string>> = [{}, { CODEX_HOME: "/srv/codex" }, { CODEX_HOME: "/srv/codex " }, { CODEX_HOME: " /srv/codex" },
+    { CODEX_HOME: "/srv/codex\n" }, { CODEX_HOME: "/srv/codex\n/b" }, { CODEX_HOME: "/srv/codex\nSTAT:USER=1:7:/home/a:" }, { CODEX_HOME: "/srv/codex\r" },
+    { HOME: "/home/a " }, { HOME: "/home/a\n" }, { HOME: "/a:/b", CODEX_HOME: "/c" }, { HOME: "/a", CODEX_HOME: "/b:/c" }];
+  const seen = await Promise.all(folders.map((env) => inspect(link, env)));
+  assert.ok(seen.every(Boolean));
+  assert.equal(new Set(seen).size, folders.length, "every other HOME or CODEX_HOME is told apart, also by a space or a line break");
+  mkdirSync(join(root, "bin"));
+  writeFileSync(join(root, "bin", "id"), "#!/bin/sh\necho 4242\n", { mode: 0o755 });
+  assert.notEqual(await inspect(link, { PATH: `${join(root, "bin")}:/usr/bin:/bin` }), before, "another user with the same HOME");
   assert.equal(await inspect(link, { HOME: "" }), undefined, "without a HOME nothing may be kept");
-  for (const partial of [["STAT:1:2:3"], ["STAT:HOME=/home/a:"], ["STAT:1:2:3", "STAT:HOME=:"], []]) assert.equal(wslFingerprint(partial), undefined);
+  for (const partial of ["STAT:1:2:3\n", "STAT:USER=1:7:/home/a:\n", "STAT:1:2:3\nSTAT:USER=1:0::\n", "STAT:1:2:3\nSTAT:USER=:7:/home/a:\n", ""]) assert.equal(wslFingerprint(partial), undefined);
   writeFileSync(`${file}.new`, "#!/bin/sh\necho 2\n");
   renameSync(`${file}.new`, file);
   assert.notEqual(await inspect(link), before);

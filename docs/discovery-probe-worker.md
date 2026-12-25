@@ -83,15 +83,19 @@ An answer that proves an installation incompatible counts even if another check 
 another one after 2, 5 and 15 seconds. After that the ordinary pass every five minutes goes on, each with
 a new series. A retry waits while a harness update runs, and stopping the runner cancels it.
 
-**Kept results.** `CodexVerifications` (`codex-verifications.ts`) holds what the previous pass verified or
-kept, for three passes in a row without an answer. It is in memory only. Any of these ends it:
+**Kept results.** `CodexVerifications` (`codex-verifications.ts`) holds what a pass verified or kept, for three
+passes in a row without an answer. It is in memory only. `withCodexVerifications` runs the passes and is the only
+place that hands results on: after the whole pass has returned its final rows, and only for installations that every
+row shows as supported and not signed out. Any of these therefore ends a kept result:
 
 - the executable or what launches it changed. In WSL, where the launch identity holds only paths, the
-  file's metadata and the user's `HOME` and `CODEX_HOME` are compared too, and nothing is kept unless all
-  of it could be read
+  file's metadata and the user's ID, `HOME` and `CODEX_HOME` are compared too, exactly as printed, and
+  nothing is kept unless all of it could be read
 - `HOME` or `CODEX_HOME` changed, or provider-HOME admission refused the check
 - a check answered with another version or without a readable one, or proved Codex incompatible
 - Codex is signed out. A sign-in check without an answer is reported as unknown, not as signed in
+- the installation was not found, or the pass failed at any step. A check that outlives a failed pass
+  changes nothing
 
 A kept result grants nothing. Provider-HOME admission, authentication and the launch checks run as always,
 and it does not count as proof for recovering an interrupted npm update. Its models come from a live
@@ -100,8 +104,8 @@ lists none, and never the built-in catalog or Codex's own cache file. In WSL the
 separated by user: after the distribution's default user changes, it can be the previous user's until the
 next rediscovery, for a kept Codex as for any other.
 
-A pass that fails keeps what it settled and leaves the other results as they were. A check that outlives its
-pass changes nothing in the next one.
+Because a failed pass hands nothing on, it also drops results that were still valid. If the next check then gets
+no answer, Codex is unchecked until one does. Losing them is the safe direction.
 
 ## Ownership and Cleanup
 

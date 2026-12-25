@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { AgentDefinition, CodexAppServerCapabilities, CodexAppServerFailure } from "@wollipog/protocol";
 import { DISCOVERY_RECOVERY_DELAYS_MS } from "../discovery-recovery.js";
-import { CodexVerifications, type CodexVerificationPass } from "./codex-verifications.js";
+import { CodexVerifications, withCodexVerifications } from "./codex-verifications.js";
 import { endSignedOutRevalidation } from "./discover.js";
 
 const supported: CodexAppServerCapabilities = { status: "supported", installedVersion: "0.178.0", appServerAvailable: true };
@@ -10,30 +10,48 @@ const failed = (code: CodexAppServerFailure["code"], appServerAvailable = false)
   ({ status: "unsupported", appServerAvailable, failure: { code, message: "x", retryable: code.startsWith("probe_") } });
 const place = { identity: "A", home: "/home" };
 
-function verified(): (check: Partial<Parameters<CodexVerificationPass["settle"]>[1]>, now?: number) => ReturnType<CodexVerificationPass["settle"]> {
-  const store = new CodexVerifications();
-  const pass: ReturnType<typeof verified> = (check, now) => {
-    return store.beginPass().settle("codex", { version: undefined, capability: failed("probe_timeout"), ...place, ...check }, now);
-  };
-  assert.equal(pass({ version: "0.178.0", capability: supported }, 1_000).capability, supported);
-  return pass;
+type Check = Parameters<CodexVerifications["settle"]>[1];
+type Settled = ReturnType<CodexVerifications["settle"]>;
+const verifiedCheck: Check = { version: "0.178.0", capability: supported, ...place };
+const unanswered: Check = { capability: failed("probe_timeout"), ...place };
+
+const row = ({ version, capability }: Settled, authStatus: AgentDefinition["authStatus"] = "authenticated"): AgentDefinition => ({
+  id: "codex", name: "Codex", command: "/codex", args: [], env: {}, driver: "codex-app-server", available: true, authStatus, version,
+  codexAppServer: capability, installation: { id: "codex", path: "/codex", via: "path", targetIdentity: "A" },
+  capabilities: { models: [{ id: "live" }], effortLevels: ["high"], permissionModes: [], slashCommands: [], supportsImages: true, supportsApprovals: true } });
+
+/** Discovery passes over one Codex. `rows` turns what a pass settled into its final rows. */
+function passes(): (check: Check, options?: { now?: number; rows?: (settled: Settled) => AgentDefinition[] }) => Promise<Settled> {
+  let settled!: Settled;
+  const run = withCodexVerifications(async (verifications, check: Check, now?: number,
+    rows: (result: Settled) => AgentDefinition[] = (result) => [row(result)]) => {
+    settled = verifications.settle("codex", check, now);
+    return rows(settled);
+  });
+  return async (check, { now, rows } = {}) => { await run(check, now, rows); return settled; };
 }
 
-test("a check without an answer keeps the verified result for as many passes as there are retries", () => {
-  const pass = verified();
+async function verified(): Promise<(check: Partial<Check>, now?: number) => Promise<Settled>> {
+  const pass = passes();
+  assert.equal((await pass(verifiedCheck, { now: 1_000 })).capability, supported);
+  return (check, now) => pass({ version: undefined, ...unanswered, ...check }, { now });
+}
+
+test("a check without an answer keeps the verified result for as many passes as there are retries", async () => {
+  const pass = await verified();
   for (let i = 0; i < DISCOVERY_RECOVERY_DELAYS_MS.length; i++) {
-    const kept = pass({}, 5_000 + i);
+    const kept = await pass({}, 5_000 + i);
     assert.equal(kept.version, "0.178.0");
     assert.deepEqual(kept.capability, { ...supported, revalidation: { failure: failed("probe_timeout").failure, verifiedAt: 1_000 } });
   }
-  assert.deepEqual(pass({}), { version: undefined, capability: failed("probe_timeout") }, "then it is no longer trusted");
-  assert.equal(pass({}).capability.status, "unsupported", "and it does not come back without a new check");
-  assert.equal(pass({ version: "0.178.0", capability: supported }).capability.revalidation, undefined);
-  assert.equal(pass({}).capability.status, "supported", "a completed check starts over");
+  assert.deepEqual(await pass({}), { version: undefined, capability: failed("probe_timeout") }, "then it is no longer trusted");
+  assert.equal((await pass({})).capability.status, "unsupported", "and it does not come back without a new check");
+  assert.equal((await pass(verifiedCheck)).capability.revalidation, undefined);
+  assert.equal((await pass({})).capability.status, "supported", "a completed check starts over");
 });
 
-test("anything but a missing answer about the same installation ends the kept result for good", () => {
-  const cases: Array<[string, Parameters<ReturnType<typeof verified>>[0]]> = [
+test("anything but a missing answer about the same installation ends the kept result for good", async () => {
+  const cases: Array<[string, Partial<Check>]> = [
     ["a replaced executable", { identity: "B" }],
     ["an unreadable identity", { identity: undefined }],
     ["another HOME", { home: "/other" }],
@@ -45,58 +63,62 @@ test("anything but a missing answer about the same installation ends the kept re
     ["no command sandbox", { version: "0.178.0", capability: failed("codex_sandbox_unavailable") }],
   ];
   for (const [name, check] of cases) {
-    const pass = verified();
-    assert.equal(pass(check).capability.status, "unsupported", name);
-    assert.equal(pass({}).capability.status, "unsupported", `${name}, then no answer`);
+    const pass = await verified();
+    assert.equal((await pass(check)).capability.status, "unsupported", name);
+    assert.equal((await pass({})).capability.status, "unsupported", `${name}, then no answer`);
   }
 });
 
-test("nothing is kept for an installation that was not verified, or that a pass did not settle", () => {
-  const store = new CodexVerifications();
-  const unanswered = { capability: failed("probe_timeout"), ...place };
-  assert.equal(store.beginPass().settle("codex", unanswered).capability.status, "unsupported");
-  store.beginPass().settle("codex", { version: "0.178.0", capability: supported, ...place });
-  store.beginPass().finish(); // It was not found.
-  assert.equal(store.beginPass().settle("codex", unanswered).capability.status, "unsupported");
+test("a pass hands on only what its final rows show as supported and not signed out", async () => {
+  const ended = (result: Settled) => row({ capability: failed("probe_timeout"), version: result.version });
+  const cases: Array<[string, (result: Settled) => AgentDefinition[], string]> = [
+    ["shown", (result) => [row(result)], "supported"],
+    ["shown, sign-in unknown", (result) => [row(result, "unknown")], "supported"],
+    ["not found", () => [], "unsupported"],
+    ["another installation", (result) => [{ ...row(result), installation: undefined }], "unsupported"],
+    ["ended by a later step", (result) => [ended(result)], "unsupported"],
+    ["signed out", (result) => [row(result, "unauthenticated")], "unsupported"],
+    ["replaced while it was checked", (result) => [row(result), { ...row(result), id: "configured", codexAppServer: undefined }], "unsupported"],
+    ["signed out in one of two rows", (result) => [row(result), { ...row(result, "unauthenticated"), id: "configured" }], "unsupported"],
+  ];
+  for (const [name, rows, expected] of cases) {
+    const fresh = passes(), kept = passes();
+    await fresh(verifiedCheck, { rows });
+    assert.equal((await fresh(unanswered)).capability.status, expected, name);
+    await kept(verifiedCheck);
+    await kept(unanswered, { rows });
+    assert.equal((await kept(unanswered)).capability.status, expected, `kept, ${name}`);
+  }
+  assert.equal((await passes()(unanswered)).capability.status, "unsupported", "never verified");
 });
 
-test("a check that outlives its failed pass changes nothing in the next one", () => {
-  const good = { version: "0.178.0", capability: supported, ...place }, bad = { version: "0.178.0", capability: failed("contract_mismatch"), ...place };
-  for (const [late, next, expected] of [[good, bad, "unsupported"], [bad, good, "supported"]] as const) {
-    const store = new CodexVerifications();
-    const abandoned = store.beginPass(), pass = store.beginPass();
-    pass.settle("codex", next);
-    abandoned.settle("codex", late);
-    abandoned.forget("codex");
-    abandoned.finish();
-    assert.equal(store.beginPass().settle("codex", { capability: failed("probe_timeout"), ...place }).capability.status, expected);
+test("a pass that throws hands nothing on, and its late check changes nothing", async () => {
+  for (const [late, next, expected] of [
+    [verifiedCheck, undefined, "unsupported"],
+    [verifiedCheck, { ...unanswered, capability: failed("contract_mismatch") }, "unsupported"],
+    [{ ...unanswered, capability: failed("contract_mismatch") }, verifiedCheck, "supported"],
+  ] as Array<[Check, Check | undefined, string]>) {
+    let abandoned!: CodexVerifications, last!: Settled;
+    const run = withCodexVerifications(async (verifications, check: Check | undefined) => {
+      if (!check) { abandoned = verifications; throw new Error("discovery failed"); }
+      last = verifications.settle("codex", check);
+      return [row(last)];
+    });
+    await run(verifiedCheck);
+    await assert.rejects(run(undefined), /discovery failed/u);
+    if (!next) abandoned.settle("codex", late); // Before the next pass begins.
+    else { await run(next); abandoned.settle("codex", late); }
+    await run(unanswered);
+    assert.equal(last.capability.status, expected);
   }
 });
 
-test("a pass that fails keeps what it settled and leaves the other results as they were", () => {
-  const store = new CodexVerifications();
-  const ids = ["disproved", "not reached"], first = store.beginPass();
-  for (const id of ids) first.settle(id, { version: "0.178.0", capability: supported, ...place });
-  first.finish();
-  store.beginPass().settle("disproved", { capability: failed("contract_mismatch"), ...place }); // Then it throws.
-  const next = store.beginPass();
-  assert.deepEqual(ids.map((id) => next.settle(id, { capability: failed("probe_timeout"), ...place }).capability.status), ["unsupported", "supported"]);
-});
-
-test("losing the sign-in ends a kept result at once, and an unknown sign-in is not reported as signed in", () => {
-  const store = new CodexVerifications();
-  store.beginPass().settle("codex", { version: "0.178.0", capability: supported, ...place });
-  const pass = store.beginPass();
-  const { version, capability } = pass.settle("codex", { capability: failed("probe_timeout"), ...place });
-  const row = (authStatus: AgentDefinition["authStatus"]): AgentDefinition => ({ id: "codex", name: "Codex", command: "/codex", args: [], env: {},
-    driver: "codex-app-server", available: true, authStatus, version, codexAppServer: capability,
-    installation: { id: "codex", path: "/codex", via: "path", targetIdentity: "A" },
-    capabilities: { models: [{ id: "live" }], effortLevels: ["high"], permissionModes: [], slashCommands: [], supportsImages: true, supportsApprovals: true } });
+test("losing the sign-in ends a kept row at once, and an unknown sign-in is not reported as signed in", async () => {
+  const kept = await (await verified())({});
   for (const authStatus of ["unknown", "authenticated"] as const) {
-    assert.deepEqual(endSignedOutRevalidation([row(authStatus)], pass), [row(authStatus)]);
+    assert.deepEqual(endSignedOutRevalidation([row(kept, authStatus)]), [row(kept, authStatus)]);
   }
-  const [ended] = endSignedOutRevalidation([row("unauthenticated")], pass);
+  const [ended] = endSignedOutRevalidation([row(kept, "unauthenticated")]);
   assert.deepEqual([ended!.available, ended!.version, ended!.codexAppServer?.status, ended!.codexAppServer?.failure?.code,
     ended!.codexAppServer?.revalidation, ended!.capabilities?.models], [false, undefined, "unsupported", "probe_timeout", undefined, []]);
-  assert.equal(store.beginPass().settle("codex", { capability: failed("probe_timeout"), ...place }).capability.status, "unsupported");
 });

@@ -32,7 +32,7 @@ import {
   unavailableClaudeCode,
 } from "./claude-code.js";
 import { probeNativeCodexAppServer, probeWslCodexAppServer, unavailableCodexAppServer } from "./codex-app-server.js";
-import type { CodexVerificationPass } from "./codex-verifications.js";
+import type { CodexVerifications } from "./codex-verifications.js";
 import { discoverAgentModels, type AgentModelDiscovery } from "./models.js";
 import { checkHarnessUpdate } from "./harness-updates.js";
 import { unavailableNativeTuiAccounting } from "./native-tui-accounting.js";
@@ -439,11 +439,10 @@ function withoutModels(agent: AgentDefinition): AgentDefinition {
 
 /** Losing the sign-in ends a kept result. Runs once accounts and configured keys have settled
  * `authStatus`. "unknown" is no loss: the ordinary launch checks decide. */
-export function endSignedOutRevalidation(agents: AgentDefinition[], verifications: CodexVerificationPass): AgentDefinition[] {
+export function endSignedOutRevalidation(agents: AgentDefinition[]): AgentDefinition[] {
   return agents.map((agent) => {
     const kept = agent.codexAppServer?.revalidation;
     if (!kept || agent.authStatus !== "unauthenticated") return agent;
-    if (agent.installation) verifications.forget(agent.installation.id);
     const codexAppServer = { status: "unsupported" as const, appServerAvailable: false, failure: kept.failure };
     return withoutModels({ ...agent, version: undefined, available: false, codexAppServer,
       capabilities: verifiedCodexAppServerCapabilities(agent.capabilities?.slashCommands ?? [], codexAppServer) });
@@ -732,7 +731,7 @@ export function localAuthFileStatus(path: string, stat: typeof statSync = statSy
 /** Probe the native host + every WSL distro for known agent CLIs. `verifications` lets a Codex row keep
  * what it proved while a check gets no answer. `onLost` reports a lost lookup that no row can show. */
 export async function discoverAgents(options: Pick<ConfiguredAcpProbeOptions, "authorize" | "authorizeLaunchHome"> &
-  { verifications?: CodexVerificationPass; onLost?: () => void } = {}): Promise<AgentDefinition[]> {
+  { verifications?: CodexVerifications; onLost?: () => void } = {}): Promise<AgentDefinition[]> {
   // Probe in parallel, but publish in resolver order. A bare configured command must always
   // adopt the PATH-first installation even when its version/update probe finishes last.
   const nativeSlots: AgentDefinition[][][] = KNOWN.map(() => []);
@@ -1002,7 +1001,6 @@ export async function discoverAgents(options: Pick<ConfiguredAcpProbeOptions, "a
     ),
   );
 
-  options.verifications?.finish();
   const found = [...nativeSlots.flat(2), ...wslSlots.flat(3)];
   // Defensive: collapse any duplicate ids (e.g. two distros that resolve identically).
   const byId = new Map<string, AgentDefinition>();

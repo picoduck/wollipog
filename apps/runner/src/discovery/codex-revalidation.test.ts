@@ -6,7 +6,7 @@ import { test, type TestContext } from "node:test";
 import type { AgentDefinition } from "@wollipog/protocol";
 import { ProviderHomeLeaseError } from "../provider-home-lease-worker-protocol.js";
 import { providerReadinessObservation } from "../provider-readiness.js";
-import { CodexVerifications } from "./codex-verifications.js";
+import { withCodexVerifications } from "./codex-verifications.js";
 import { discoverAgents, endSignedOutRevalidation, enrichAgentModels, mergeAgents } from "./discover.js";
 
 // Whole discovery passes over a fake Codex, whose checks can be made to give no answer (#5369).
@@ -62,21 +62,34 @@ else if (args[0] === "app-server") {
   const cacheModels = (slug: string) => writeFileSync(join(home, ".codex", "models_cache.json"),
     JSON.stringify({ models: [{ slug, display_name: slug, visibility: "list", supported_reasoning_levels: [] }] }));
   install(); set(); signIn(true);
-  const store = new CodexVerifications();
   let refusal: Error | undefined;
-  const authorize = async () => {
-    if (refusal) throw refusal;
-    return { env: { HOME: home, PATH: process.env.PATH! }, settle: async (proofs: Promise<boolean>[]) => { await Promise.all(proofs); } };
+  /** Runs when an agent's checks are done, and before a launch HOME is inspected. */
+  let hooks: { settled?: (agent: string) => unknown; launchHome?: (agent: string) => unknown } = {};
+  const authorize = async ({ id }: AgentDefinition) => {
+    if (refusal && id === "codex") throw refusal;
+    return { env: { HOME: home, PATH: process.env.PATH! },
+      settle: async (proofs: Promise<boolean>[]) => { await Promise.all(proofs); await hooks.settled?.(id); } };
   };
-  /** One pass as `discoverAndPublish` makes it, without provider accounts. */
-  const pass = async (options: { refresh?: boolean; config?: AgentDefinition[] } = {}): Promise<AgentDefinition> => {
-    const verifications = store.beginPass();
-    const found = await discoverAgents({ authorize, authorizeLaunchHome: authorize, verifications });
+  const authorizeLaunchHome = async (agent: AgentDefinition) => { await hooks.launchHome?.(agent.id); return authorize(agent); };
+  /** One pass as `discoverAndPublish` makes it, without provider accounts. `fail` throws as its last step. */
+  const run = withCodexVerifications(async (verifications, options: { refresh?: boolean; config?: AgentDefinition[]; fail?: boolean }) => {
+    const found = await discoverAgents({ authorize, authorizeLaunchHome, verifications });
     const agents = endSignedOutRevalidation(await enrichAgentModels(mergeAgents(options.config ?? [], found),
-      { refresh: options.refresh, authorize, authorizeLaunchHome: authorize }), verifications);
-    return agents.find((agent) => agent.driver === "codex-app-server")!;
+      { refresh: options.refresh, authorize, authorizeLaunchHome: authorize }));
+    if (options.fail) throw new Error("the last step failed");
+    return agents;
+  });
+  const pass = async (options: Parameters<typeof run>[0] = {}): Promise<AgentDefinition> =>
+    (await run(options)).find((agent) => agent.driver === "codex-app-server")!;
+  /** A pass that throws, because the checks of a second agent do. */
+  const failedPass = async (during: typeof hooks = {}) => {
+    const claude = join(bin, "claude");
+    writeFileSync(claude, "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+    hooks = { ...during, settled: (agent) => { if (agent === "claude-code") throw new Error("another agent failed"); during.settled?.(agent); } };
+    await assert.rejects(pass(), /another agent failed/u);
+    rmSync(claude);
   };
-  return { command, install, set, signIn, cacheModels, pass, refuse: (error?: Error) => { refusal = error; } };
+  return { command, install, set, signIn, cacheModels, pass, failedPass, refuse: (error?: Error) => { refusal = error; } };
 }
 
 const facts = (agent: AgentDefinition) => ({ available: agent.available, status: agent.codexAppServer?.status,
@@ -183,4 +196,52 @@ test("a refused HOME is reported as such and ends the kept result", posixOnly, a
   codex.refuse();
   codex.set({ versionProbe: "killed" });
   assert.equal((await codex.pass()).available, false);
+});
+
+test("a pass that fails at its last step hands nothing on", posixOnly, async (t) => {
+  const codex = fakeCodex(t);
+  assert.deepEqual(facts(await codex.pass()), VERIFIED);
+  await assert.rejects(codex.pass({ fail: true }), /the last step failed/u);
+  codex.set({ versionProbe: "killed" });
+  const next = await codex.pass();
+  assert.deepEqual([next.available, next.codexAppServer?.revalidation], [false, undefined]);
+  codex.set();
+  assert.deepEqual(facts(await codex.pass()), VERIFIED, "an answer verifies it again");
+});
+
+test("a sign-in lost while every check answers ends the result, even if later sign-in checks say nothing", posixOnly, async (t) => {
+  const codex = fakeCodex(t);
+  await codex.pass();
+  codex.signIn(false);
+  assert.deepEqual([(await codex.pass()).authStatus, (await codex.pass()).codexAppServer?.status], ["unauthenticated", "supported"]);
+  codex.signIn(true);
+  codex.set({ versionProbe: "killed" });
+  assert.equal((await codex.pass()).codexAppServer?.revalidation, undefined);
+});
+
+test("a refused HOME ends the kept result even if the pass then fails", posixOnly, async (t) => {
+  const codex = fakeCodex(t);
+  assert.deepEqual(facts(await codex.pass()), VERIFIED);
+  codex.refuse(new ProviderHomeLeaseError("holder_alive"));
+  await codex.failedPass();
+  codex.refuse();
+  codex.set({ versionProbe: "killed" });
+  const next = await codex.pass();
+  assert.deepEqual([next.available, next.codexAppServer?.revalidation], [false, undefined]);
+});
+
+test("a check that finishes after its pass failed proves nothing", posixOnly, async (t) => {
+  const codex = fakeCodex(t);
+  let release!: () => void, finished!: () => void, settled = 0;
+  const failed = new Promise<void>((resolve) => { release = resolve; }), late = new Promise<void>((resolve) => { finished = resolve; });
+  await codex.failedPass({
+    launchHome: (agent) => agent === "codex" ? failed : undefined,
+    settled: (agent) => { if (agent === "codex" && ++settled === 2) finished(); }, // Its launch HOME, then the whole check.
+  });
+  assert.equal(settled, 0);
+  release();
+  await late;
+  codex.set({ versionProbe: "killed" });
+  const next = await codex.pass();
+  assert.deepEqual([next.available, next.codexAppServer?.revalidation], [false, undefined]);
 });
