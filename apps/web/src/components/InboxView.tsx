@@ -103,6 +103,7 @@ import { sessionGroupFullName, sessionGroupLabels, sessionGroupRunnerId } from "
 import { LEGACY_CHATS_SPLIT_KEY, parseLegacyWorkspaceLocationKey } from "../projects.js";
 import { runnerDisplay } from "../runners.js";
 import { normalizeSessionsQuery, searchInboxSplits, sessionMatchesQuery } from "../sessions-search.js";
+import { sessionIdMatcher } from "../session-id-query.js";
 import { SessionsNoMatches, SessionsSearchField } from "./SessionsSearch.js";
 import { SessionsListSkeleton, SessionsPreviewSkeleton, SessionsSituationState } from "./SessionsStates.js";
 import { SessionsArrivalFailed, useSessionsArrivalWait } from "./SessionsStates.js";
@@ -265,7 +266,8 @@ function deriveExpandedListContext(
   const ordered = options.heldOrder
     ? reconcileInboxItems(options.heldOrder, matching, (entry) => entry.session.id)
     : matching;
-  const threaded = threadInboxRows(ordered, options.collapsedThreads, [...state.sessions.values()]);
+  const threaded = threadInboxRows(ordered, options.collapsedThreads, [...state.sessions.values()],
+    sessionIdMatcher(options.normalizedQuery));
   return {
     activeSplit: split,
     liveIds: matching.map((entry) => entry.session.id),
@@ -1019,8 +1021,8 @@ export function InboxView({
   // the rows the user was browsing keep their places. Threading the live list before holding it
   // would have appended a re-expanded thread's children at the END of the held order instead.
   const canonicalEntries = useMemo(() => (expanded ? EMPTY_THREADED_ENTRIES : threadInboxRows(
-    liveEntries, collapsedThreads, [...sessions.values()],
-  )), [collapsedThreads, expanded, liveEntries, sessions]);
+    liveEntries, collapsedThreads, [...sessions.values()], sessionIdMatcher(normalizedQuery),
+  )), [collapsedThreads, expanded, liveEntries, normalizedQuery, sessions]);
   const entries = useMemo(() => {
     if (expanded) return EMPTY_THREADED_ENTRIES;
     if (!displayedHeldOrder) return canonicalEntries;
@@ -1028,6 +1030,7 @@ export function InboxView({
       reconcileInboxItems(displayedHeldOrder, liveEntries, (entry) => entry.session.id),
       collapsedThreads,
       [...sessions.values()],
+      sessionIdMatcher(normalizedQuery),
     );
     // Starting or ending a hold usually changes no visible rows. Preserve their array identity:
     // a fabricated items change can make the virtualizer restore an old anchor between aiming
@@ -1035,7 +1038,7 @@ export function InboxView({
     return heldEntries.length === canonicalEntries.length && heldEntries.every(
       (entry, index) => entry.session.id === canonicalEntries[index]?.session.id,
     ) ? canonicalEntries : heldEntries;
-  }, [canonicalEntries, collapsedThreads, displayedHeldOrder, expanded, liveEntries, sessions]);
+  }, [canonicalEntries, collapsedThreads, displayedHeldOrder, expanded, liveEntries, normalizedQuery, sessions]);
   const displayedIds = useMemo(() => (expanded ? EMPTY_IDS : entries.map((entry) => entry.session.id)), [entries, expanded]);
   // Selection repair reads the last committed list, never a speculative/Strict Mode render.
   // Keep the pre-expansion order while expanded so collapsing after a deletion repairs to its slot.

@@ -16466,6 +16466,13 @@ button.review-finding-location {
 .palette-item > kbd {
   align-self: center;
 }
+/* What picking the row does (a whole session ID's Open Session), at the row's trailing edge. */
+.palette-cue {
+  flex: none;
+  align-self: center;
+  color: var(--text-dim);
+  font: var(--type-small);
+}
 .palette-note {
   display: flex;
   align-items: center;

@@ -5,7 +5,8 @@ import React, { act, useCallback, useLayoutEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { Window } from "happy-dom";
 import type { SessionView, UiSnapshotMessage } from "@wollipog/protocol";
-import type { ApiClient } from "../api.js";
+import { ApiError, type ApiClient } from "../api.js";
+import { archivedSessionIdFixture, SESSION_IDS, sessionIdFixture } from "../e2e/session-id-fixture.js";
 import { DEVICE_TOKEN_CHANGED_EVENT, storeDeviceToken } from "../device-token.js";
 import { ApiProvider } from "../api-context.js";
 import type { View, ViewNavigation } from "../navigation.js";
@@ -89,6 +90,12 @@ interface SearchCall {
   reject: (error: Error) => void;
 }
 
+interface LookupCall {
+  id: string;
+  found: (session: SessionView) => void;
+  fail: (error: Error) => void;
+}
+
 let sequence = 0;
 
 async function mount(options: {
@@ -97,6 +104,8 @@ async function mount(options: {
   catalog?: () => Promise<{ sessions: SessionView[] }>;
   /** Called as the palette's first commit lands, before any passive effect runs. */
   onOpenCommitted?: () => void;
+  /** What the store's inventory holds. */
+  sessions?: SessionView[];
   /** False leaves the store without its first inventory. */
   snapshot?: boolean;
   /** The query the palette opens with, as Sessions' Search Transcripts passes it (#2200). */
@@ -117,7 +126,11 @@ async function mount(options: {
   };
   const navigation: ViewNavigation = { current: () => options.view ?? { name: "inbox" }, push() {}, listen: () => () => {} };
   const searches: SearchCall[] = [];
+  const lookups: LookupCall[] = [];
   const client = {
+    session: (id: string) => new Promise((resolve, reject) => {
+      lookups.push({ id, found: (session) => resolve({ session }), fail: reject });
+    }),
     listAllSessions: options.catalog ?? (async () => ({ sessions: SESSIONS })),
     search: (query: string) => new Promise((resolve, reject) => {
       searches.push({ query, resolve: (results) => resolve({ results }), reject });
@@ -175,7 +188,7 @@ async function mount(options: {
     );
   });
   if (options.snapshot !== false) await act(async () => {
-    socket.push(snapshot(SESSIONS));
+    socket.push(snapshot(options.sessions ?? SESSIONS));
   });
   cleanup(async () => {
     await act(async () => root.unmount());
@@ -188,9 +201,12 @@ async function mount(options: {
     dispatch: (action: Parameters<typeof dispatch>[0]) => dispatch(action),
     stored: (id: string) => storedSessions?.get(id),
     searches,
+    lookups,
     view: () => currentView,
     palette: () => doc.querySelector<HTMLElement>('[role="dialog"][aria-label="Search"]'),
     input: () => doc.querySelector<HTMLInputElement>(".palette-input")!,
+    /** The status after the results; the one before them speaks for a session ID (#4240). */
+    transcriptStatus: () => doc.querySelector<HTMLElement>('.palette [role="listbox"] + [role="status"]')!,
     sections: () => [...doc.querySelectorAll<HTMLElement>('.palette [role="group"]')].map((group) => [
       doc.getElementById(group.getAttribute("aria-labelledby")!)!.textContent,
       [...group.querySelectorAll('[role="option"] .palette-label')].map((label) => label.textContent),
@@ -327,13 +343,13 @@ test("transcript search: a hint under three characters, a searching row, and ear
   const ui = await mount();
   await ui.key(ui.doc.body, "k", { ctrlKey: true });
   await ui.type("lo");
-  assert.match(ui.doc.querySelector('.palette [role="status"]')!.textContent!, /Type 3 or more characters to search transcripts\./);
+  assert.match(ui.transcriptStatus().textContent!, /Type 3 or more characters to search transcripts\./);
   assertNoDomNode(ui.doc.querySelector(".palette-foot-note"), "the hint row replaces the footer's empty-query note");
   assert.deepEqual(ui.sections(), [["Sessions", ["Fix the login bug"]]]);
   assertNoDomNode(ui.doc.querySelector(".palette-time"), "a title match has no time");
 
   await ui.type("login");
-  assert.match(ui.doc.querySelector('.palette [role="status"]')!.textContent!, /Searching transcripts…/);
+  assert.match(ui.transcriptStatus().textContent!, /Searching transcripts…/);
   await settle(250);
   assert.equal(ui.searches.at(-1)?.query, "login");
   await act(async () => {
@@ -347,10 +363,10 @@ test("transcript search: a hint under three characters, a searching row, and ear
     "the title match carries its transcript hit as a third line instead of a second row");
   assert.equal(ui.doc.querySelectorAll(".palette-snippet")[1]?.textContent, "…document the login flow",
     "a snippet starts on a word");
-  assert.doesNotMatch(ui.doc.querySelector('.palette [role="status"]')!.textContent!, /Searching/);
+  assert.doesNotMatch(ui.transcriptStatus().textContent!, /Searching/);
 
   await ui.type("login form");
-  assert.match(ui.doc.querySelector('.palette [role="status"]')!.textContent!, /Searching transcripts…/);
+  assert.match(ui.transcriptStatus().textContent!, /Searching transcripts…/);
   assert.deepEqual(ui.sections(), [["In Transcripts", ["Fix the login bug", "Write the docs"]]],
     "the earlier hits stay until new ones arrive, rather than clearing on every keystroke");
   await settle(250);
@@ -367,7 +383,7 @@ test("a palette opened with a query searches it at once, with the caret after it
   assert.equal(input.value, "login");
   assert.equal(ui.doc.activeElement, input);
   assert.equal(input.selectionStart, 5, "the caret follows the query, to refine it");
-  assert.match(ui.doc.querySelector('.palette [role="status"]')!.textContent!, /Searching transcripts…/);
+  assert.match(ui.transcriptStatus().textContent!, /Searching transcripts…/);
   await settle(250);
   assert.equal(ui.searches.at(-1)?.query, "login");
 });
@@ -470,15 +486,15 @@ test("returning to a query already answered searches again, keeping its hits and
   await act(async () => { ui.searches.at(-1)!.resolve([{ sessionId: "s-docs", title: "Write the docs", snippet: "the ⟪login⟫ flow" }]); });
   await ui.type("loginx");
   await ui.type("login");
-  assert.match(ui.doc.querySelector('.palette [role="status"]')!.textContent!, /Searching transcripts…/,
+  assert.match(ui.transcriptStatus().textContent!, /Searching transcripts…/,
     "pending from the first frame of the returned query");
   assert.deepEqual(ui.sections()[1], ["In Transcripts", ["Write the docs"]], "the earlier hits stay meanwhile");
   await settle(250);
   assert.deepEqual(ui.searches.map((call) => call.query), ["login", "login"]);
-  assert.match(ui.doc.querySelector('.palette [role="status"]')!.textContent!, /Searching transcripts…/,
+  assert.match(ui.transcriptStatus().textContent!, /Searching transcripts…/,
     "still pending while the request is out");
   await act(async () => { ui.searches.at(-1)!.resolve([{ sessionId: "s-docs", title: "Write the docs", snippet: "the ⟪login⟫ flow" }]); });
-  assert.doesNotMatch(ui.doc.querySelector('.palette [role="status"]')!.textContent!, /Searching/);
+  assert.doesNotMatch(ui.transcriptStatus().textContent!, /Searching/);
 });
 
 test("a failed transcript search is asked again when its query returns, and shows Searching meanwhile", async () => {
@@ -487,7 +503,7 @@ test("a failed transcript search is asked again when its query returns, and show
   await ui.type("zzzz");
   await settle(250);
   await act(async () => { ui.searches.at(-1)!.reject(new Error("offline")); });
-  assert.doesNotMatch(ui.doc.querySelector('.palette [role="status"]')!.textContent!, /Searching/,
+  assert.doesNotMatch(ui.transcriptStatus().textContent!, /Searching/,
     "a failure ends the Searching row");
   assert.ok(ui.doc.querySelector(".palette-empty"), "and no results is the answer shown");
   await ui.type("zzzzx");
@@ -495,10 +511,10 @@ test("a failed transcript search is asked again when its query returns, and show
   await settle(250);
   assert.deepEqual(ui.searches.map((call) => call.query), ["zzzz", "zzzz"],
     "a failure is not an answer, so the restored query searches again");
-  assert.match(ui.doc.querySelector('.palette [role="status"]')!.textContent!, /Searching transcripts…/);
+  assert.match(ui.transcriptStatus().textContent!, /Searching transcripts…/);
   assertNoDomNode(ui.doc.querySelector(".palette-empty"), "no results is not claimed while the retry is out");
   await act(async () => { ui.searches.at(-1)!.reject(new Error("offline again")); });
-  assert.doesNotMatch(ui.doc.querySelector('.palette [role="status"]')!.textContent!, /Searching/,
+  assert.doesNotMatch(ui.transcriptStatus().textContent!, /Searching/,
     "the spinner does not run on after the retry fails");
 });
 
@@ -720,4 +736,119 @@ test("a catalog that expires between a render and its effects does not stay on s
   assert.match(shown, /Deleted since/, "the first commit listed it");
   assert.doesNotMatch(h.palette()!.textContent!, /Deleted since/);
   assert.equal(reads, 2);
+});
+
+/** The palette open over a busy instance whose catalog, like its store, holds no archived session. */
+async function openOverSessionIds() {
+  const ui = await mount({ sessions: sessionIdFixture(), catalog: async () => ({ sessions: sessionIdFixture() }) });
+  await ui.key(ui.doc.body, "k", { ctrlKey: true });
+  const statuses = () => [...ui.palette()!.querySelectorAll('[role="status"]')].map((region) => region.textContent).join("");
+  const active = () => ui.doc.getElementById(ui.input().getAttribute("aria-activedescendant") ?? "");
+  const answerSearch = async (results: Parameters<SearchCall["resolve"]>[0] = []) => {
+    await settle(250);
+    await act(async () => { ui.searches.at(-1)!.resolve(results); });
+  };
+  return { ...ui, statuses, active, answerSearch };
+}
+const notFound = () => new ApiError("session not found", 404, undefined, { error: "session not found" });
+
+test("a held session's ID, whole or in part, lists it first without asking the server (#4240)", async () => {
+  const ui = await openOverSessionIds();
+  for (const query of [SESSION_IDS.child, ` \`${SESSION_IDS.child.toUpperCase()}\` `, "7be20a94c3d1", "s_7be20a", "7BE20A"]) {
+    await ui.type(query);
+    assert.equal(ui.sections()[0]![0], "Sessions", query);
+    assert.equal(ui.sections()[0]![1]![0], "Fix the dispatch retry timeout for region west", query);
+    assert.match(ui.active()!.textContent!, /region west/, "and it is the active option");
+  }
+  await ui.type("facade");
+  assert.deepEqual(ui.sections(), [["Sessions", ["Repaint the facade of the booking page"]]], "a hex-like word still matches a title");
+  assert.deepEqual(ui.lookups, []);
+});
+
+test("a whole ID the client does not hold is looked up once, offered as Open Session, announced and opened (#4240)", async () => {
+  const ui = await openOverSessionIds();
+  await ui.type(`\`${SESSION_IDS.archived.toUpperCase()}\``);
+  assert.deepEqual(ui.lookups.map((lookup) => lookup.id), [SESSION_IDS.archived], "asked for as the server spells it");
+  // A report that names the session is often found first, in transcripts.
+  await ui.answerSearch([{ sessionId: SESSION_IDS.root, title: "Dispatch Reliability Campaign: Wave 2", snippet: "stopped ⟪b6a07e5f41c9⟫" }]);
+  assert.match(ui.statuses(), /Looking up session ID…/);
+  await act(async () => { ui.lookups[0]!.found(archivedSessionIdFixture()); });
+  assert.deepEqual(ui.sections(), [
+    ["Sessions", ["Fix the dispatch retry timeout for region central"]],
+    ["In Transcripts", ["Dispatch Reliability Campaign: Wave 2"]],
+  ]);
+  const option = ui.active()!;
+  assert.equal(option.getAttribute("role"), "option");
+  assert.equal(option.getAttribute("aria-selected"), "true");
+  assert.match(option.textContent!, /region central.*Archived.*Open Session/);
+  assert.equal(ui.statuses(), "Session found: Fix the dispatch retry timeout for region central");
+  assert.equal(ui.lookups.length, 1);
+  await ui.key(ui.input(), "Enter");
+  assertNoDomNode(ui.palette());
+  assert.deepEqual(ui.view(), { name: "session", id: SESSION_IDS.archived });
+});
+
+test("an ID the server does not answer for says No session with this ID, beside other results or alone (#4240)", async () => {
+  const ui = await openOverSessionIds();
+  await ui.type(SESSION_IDS.missing);
+  await act(async () => { ui.lookups[0]!.fail(notFound()); });
+  assert.match(ui.statuses(), /No session with this ID\./);
+  await ui.answerSearch([{ sessionId: SESSION_IDS.root, title: "Dispatch Reliability Campaign: Wave 2", snippet: "tried ⟪ffffffffffff⟫" }]);
+  assert.equal(ui.statuses(), "No session with this ID.");
+  assert.deepEqual(ui.sections(), [["In Transcripts", ["Dispatch Reliability Campaign: Wave 2"]]]);
+
+  await ui.type("s_eeeeeeeeeeee");
+  assert.doesNotMatch(ui.statuses(), /No session/, "the last answer is not shown for the next ID");
+  await act(async () => { ui.lookups[1]!.fail(notFound()); });
+  await ui.answerSearch();
+  assert.equal(ui.statuses(), "No session with this ID.");
+  assert.equal(ui.doc.querySelector(".palette-empty")!.textContent, "Clear SearchSearch Archived Sessions", "said once, with the two ways on");
+  assert.equal(ui.input().getAttribute("aria-activedescendant"), null);
+});
+
+test("a late or out-of-order ID answer never shows for another query (#4240)", async () => {
+  const ui = await openOverSessionIds();
+  await ui.type(SESSION_IDS.archived);
+  await ui.type(SESSION_IDS.missing);
+  assert.deepEqual(ui.lookups.map((lookup) => lookup.id), [SESSION_IDS.archived, SESSION_IDS.missing]);
+  await act(async () => { ui.lookups[1]!.fail(notFound()); });
+  await act(async () => { ui.lookups[0]!.found(archivedSessionIdFixture()); });
+  assert.match(ui.statuses(), /No session with this ID\./);
+  assert.deepEqual(ui.sections(), []);
+
+  await ui.type(SESSION_IDS.archived);
+  assert.equal(ui.lookups.length, 3, "an ID typed again is asked again");
+  await ui.type("region east");
+  await act(async () => { ui.lookups[2]!.found(archivedSessionIdFixture()); });
+  assert.deepEqual(ui.sections(), [["Sessions", ["Fix the dispatch retry timeout for region east"]]]);
+  assert.doesNotMatch(ui.statuses(), /Session found|No session/);
+});
+
+test("an older server or a failed lookup never says the session does not exist (#4240)", async () => {
+  const ui = await openOverSessionIds();
+  const failures = [
+    new ApiError("Not Found", 404, undefined, { message: "Route GET:/api/sessions/lookup/by-id not found", error: "Not Found", statusCode: 404 }),
+    new ApiError("Internal Server Error", 500),
+    new TypeError("Failed to fetch"),
+  ];
+  for (const [index, failure] of failures.entries()) {
+    const id = `s_00000000000${index}`;
+    await ui.type(id);
+    await act(async () => { ui.lookups[index]!.fail(failure); });
+    await ui.answerSearch();
+    assert.equal(ui.statuses(), "", failure.message);
+    assert.equal(ui.doc.querySelector(".palette-empty p")!.textContent, `No loaded sessions, transcripts or pages match “${id}”.`);
+  }
+});
+
+test("an ID the catalog delivers during its lookup is listed once and the lookup is dropped (#4240)", async () => {
+  let deliver!: (value: { sessions: SessionView[] }) => void;
+  const ui = await mount({ sessions: sessionIdFixture(), catalog: () => new Promise((resolve) => { deliver = resolve; }) });
+  await ui.key(ui.doc.body, "k", { ctrlKey: true });
+  await ui.type(SESSION_IDS.archived);
+  assert.equal(ui.lookups.length, 1);
+  await act(async () => { deliver({ sessions: [...sessionIdFixture(), archivedSessionIdFixture()] }); });
+  await act(async () => { ui.lookups[0]!.fail(notFound()); });
+  assert.deepEqual(ui.sections(), [["Sessions", ["Fix the dispatch retry timeout for region central"]]]);
+  assert.doesNotMatch(ui.palette()!.textContent!, /No session with this ID/);
 });

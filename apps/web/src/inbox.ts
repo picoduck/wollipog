@@ -158,10 +158,14 @@ function inboxChildrenByParent(sessions: readonly SessionView[]): Map<string, Se
   return children;
 }
 
-/** A review belongs only under its requester, including when filters or archival omit the parent. */
-function reviewFamilies<T extends { id: string; parentSessionId?: string | null; kind?: string }>(sessions: readonly T[]): T[] {
+/** A review belongs only under its requester, including when filters or archival omit the parent,
+ * unless `named` says the search asked for that session itself. */
+function reviewFamilies<T extends { id: string; parentSessionId?: string | null; kind?: string }>(
+  sessions: readonly T[],
+  named?: ((sessionId: string) => boolean) | null,
+): T[] {
   const present = new Set(sessions.map(session => session.id));
-  return sessions.filter(session => session.kind !== "review" || Boolean(session.parentSessionId &&
+  return sessions.filter(session => session.kind !== "review" || named?.(session.id) || Boolean(session.parentSessionId &&
     session.parentSessionId !== session.id && present.has(session.parentSessionId)));
 }
 
@@ -329,13 +333,17 @@ export function inboxThreadChildrenLabel(
  * FIRST member in the input, whichever that is: a child that a fired reminder or a held browsing
  * order placed ahead of its parent pulls the whole thread up to that slot, so the input's own
  * ordering contract survives threading. Everything else keeps its place.
+ *
+ * The rows `named` picks are the ones a search named by session ID (#4240). They lead the list with
+ * their own descendants, so a parent that also matches, collapsed or not, never covers them.
  */
 export function threadInboxRows<T extends { session: SessionView }>(
   rows: readonly T[],
   collapsedParents: ReadonlySet<string>,
   familySessions: readonly SessionView[] = rows.map((row) => row.session),
+  named?: ((sessionId: string) => boolean) | null,
 ): Array<T & { thread: InboxThreadPosition }> {
-  const sessions = reviewFamilies(rows.map((row) => row.session));
+  const sessions = reviewFamilies(rows.map((row) => row.session), named);
   const childrenByParent = inboxChildrenByParent(sessions);
   const unarchivedFamily = familySessions.filter((session) => !session.archived);
   const familyChildrenByParent = inboxChildrenByParent(unarchivedFamily);
@@ -394,6 +402,7 @@ export function threadInboxRows<T extends { session: SessionView }>(
       current = rowById.get(parentId)!;
     }
   };
+  if (named) for (const row of rows) if (named(row.session.id)) emit(row, 0, null, new Set());
   for (const row of rows) {
     if (!present.has(row.session.id)) continue;
     if (emitted.has(row.session.id)) continue;

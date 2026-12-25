@@ -457,6 +457,22 @@ test("review sessions are children of their requester and never promoted when th
   assert.deepEqual(sortInboxSessions([session("legacy-review", { kind: "review" })]), [], "unreconciled old rows stay hidden");
 });
 
+test("a row found by its ID leads on its own: above its parent, out of a collapsed thread, and as a review without its requester (#4240)", () => {
+  const parent = { session: session("parent", { status: "running" }) };
+  const sibling = { session: session("sibling", { status: "running", parentSessionId: "parent" }) };
+  const child = { session: session("child", { status: "running", parentSessionId: "parent" }) };
+  const review = { session: session("review", { kind: "review", parentSessionId: "child", status: "running" }) };
+  const shape = (rows: ReturnType<typeof threadInboxRows>) => rows.map((row) => [row.session.id, row.thread.depth]);
+  const family = [parent, sibling, child, review].map((row) => row.session);
+  const byId = (id: string) => (candidate: string) => candidate === id;
+  assert.deepEqual(shape(threadInboxRows([parent, sibling, child], new Set(), family, byId("child"))),
+    [["child", 0], ["parent", 0], ["sibling", 1]]);
+  assert.deepEqual(shape(threadInboxRows([parent, child], new Set(["parent"]), family, byId("child"))),
+    [["child", 0], ["parent", 0]]);
+  assert.deepEqual(shape(threadInboxRows([review], new Set(), family, byId("review"))), [["review", 0]]);
+  assert.deepEqual(shape(threadInboxRows([parent, child], new Set(), family, null)), [["parent", 0], ["child", 1]]);
+});
+
 test("inboxPinnedAncestorIds finds every present ancestor without treating it as directly pinned", () => {
   const sessions = [
     session("parent"),

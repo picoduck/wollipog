@@ -60,6 +60,28 @@ test("matchSessions: all terms must match; title hits outrank workspace hits; re
   assert.equal(matchSessions(sessions, "login bug", 10).length, 1, "every term must match");
 });
 
+const ids = (hits: ReturnType<typeof matchSessions>) => hits.map((hit) => (hit.view as { id: string }).id);
+
+test("matchSessions: a session ID, whole or in part and as pasted, ranks its session first (#4240)", () => {
+  const target = s({ id: "s_7be20a94c3d1", title: "Fix the retry timeout for region west", updatedAt: 1 });
+  const mention = s({ id: "s_4c1d90be72a5", title: "Stop s_7be20a94c3d1 and 7be20a", updatedAt: 9 });
+  const sibling = s({ id: "s_7be14d02fa98", title: "Fix the retry timeout for region east", updatedAt: 8 });
+  const sessions = [mention, sibling, target];
+  for (const query of ["s_7be20a94c3d1", "S_7BE20A94C3D1", "7be20a94c3d1", "s_7be20a", "7BE20A"]) {
+    assert.deepEqual(ids(matchSessions(sessions, query, 10)), [target.id, mention.id], query);
+  }
+  assert.deepEqual(ids(matchSessions(sessions, " `s_7be20a94c3d1` ", 10)), [target.id]);
+  assert.deepEqual(ids(matchSessions(sessions, "s_7be20a94c3d1", 1)), [target.id], "ranked before the limit applies");
+});
+
+test("matchSessions: a hex-like title word matches as before, and only a complete ID offers Open Session (#4240)", () => {
+  const facade = s({ id: "s_19d3c7a2f640", title: "Repaint the facade" });
+  assert.deepEqual(ids(matchSessions([s({ id: "s_7be20a94c3d1" }), facade], "facade", 10)), [facade.id]);
+  assert.equal(matchSessions([facade], "facade", 10)[0]!.cue, undefined);
+  assert.equal(matchSessions([facade], "s_19d3c7", 10)[0]!.cue, undefined);
+  assert.equal(matchSessions([facade], "`19D3C7A2F640`", 10)[0]!.cue, "Open Session");
+});
+
 test("matchSessions: empty query lists recent live and archived sessions", () => {
   const sessions = [
     s({ id: "a", updatedAt: 1 }),

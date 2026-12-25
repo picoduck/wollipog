@@ -4,6 +4,8 @@ import { useApi } from "../api-context.js";
 import { deviceToken } from "../device-token.js";
 import { useCredentialEpoch } from "../use-credential-epoch.js";
 import { cachedPaletteCatalog, usePaletteCatalog } from "../palette-catalog.js";
+import { completeSessionId } from "../session-id-query.js";
+import { useSessionIdLookup } from "../use-session-id-lookup.js";
 import { useStoreActions, useStoreSelector, type View } from "../store.js";
 import {
   paletteSections,
@@ -162,6 +164,13 @@ export function CommandPalette({ initialQuery = "", onClose, onOpenShortcuts }: 
     return merged;
   }, [catalog, sessions, storeCurrent]);
 
+  // A whole session ID that none of those holds is asked of the server (#4240). The answer joins the
+  // list only for this query; it is not a session the store or the catalog can hand to `pick`.
+  const completeId = completeSessionId(q);
+  const lookup = useSessionIdLookup(completeId && !known.has(completeId) ? completeId : null);
+  const lookedUp = lookup.state === "found" ? lookup.session : null;
+  const listed = useMemo(() => lookedUp ? new Map(known).set(lookedUp.id, lookedUp) : known, [known, lookedUp]);
+
   const query = q.trim();
   const transcriptQuery = query.length >= TRANSCRIPT_QUERY_MIN ? query : "";
   // Debounced transcript search: each keystroke restarts the wait, and only the latest query's
@@ -252,8 +261,8 @@ export function CommandPalette({ initialQuery = "", onClose, onOpenShortcuts }: 
         keys: shortcutDisplay("shortcut-reference"),
       }]),
     ];
-    return paletteSections({ query: q, sessions: known, recent, hits: hits.results, destinations, actions });
-  }, [known, q, hits, railPreferences, isMobile, touchOnly, onOpenShortcuts, sessionsMode, view.name, recent]);
+    return paletteSections({ query: q, sessions: listed, recent, hits: hits.results, destinations, actions });
+  }, [listed, q, hits, railPreferences, isMobile, touchOnly, onOpenShortcuts, sessionsMode, view.name, recent]);
 
   const entries = useMemo(() => sections.flatMap((section) => section.entries), [sections]);
   const found = entries.findIndex((entry) => entry.key === activeKey);
@@ -304,7 +313,7 @@ export function CommandPalette({ initialQuery = "", onClose, onOpenShortcuts }: 
     onClose();
   };
 
-  const noResults = query !== "" && entries.length === 0 && !searching;
+  const noResults = query !== "" && entries.length === 0 && !searching && lookup.state !== "pending";
   let index = -1;
 
   return (
@@ -371,6 +380,15 @@ export function CommandPalette({ initialQuery = "", onClose, onOpenShortcuts }: 
           )}
         </div>
         <div className="palette-results">
+          <div role="status">
+            {lookup.state === "missing" && (
+              <div className="palette-note">
+                <SearchIcon size={ICON_SIZE} />
+                <span>No session with this ID.</span>
+              </div>
+            )}
+            {lookedUp && <span className="sr-only">Session found: {lookedUp.title || lookedUp.id}</span>}
+          </div>
           <div role="listbox" id={listboxId} aria-label="Results">
             {sections.map((section) => (
               <div key={section.id} className="palette-section" role="group" aria-labelledby={`${listboxId}-${section.id}`}>
@@ -405,6 +423,7 @@ export function CommandPalette({ initialQuery = "", onClose, onOpenShortcuts }: 
                         {entry.detail && <span className="palette-detail">{entry.detail}</span>}
                         {entry.snippet && <span className="palette-detail palette-snippet">{renderSnippet(entry.snippet)}</span>}
                       </span>
+                      {entry.cue && <span className="palette-cue">{entry.cue}</span>}
                       {entry.keys && <kbd aria-hidden="true">{entry.keys}</kbd>}
                     </button>
                   );
@@ -419,6 +438,12 @@ export function CommandPalette({ initialQuery = "", onClose, onOpenShortcuts }: 
                 <span>Searching transcripts…</span>
               </div>
             )}
+            {!searching && lookup.state === "pending" && (
+              <div className="palette-note">
+                <Spinner decorative />
+                <span>Looking up session ID…</span>
+              </div>
+            )}
             {transcriptQueryTooShort(q) && (
               <div className="palette-note">
                 <SearchIcon size={ICON_SIZE} />
@@ -428,10 +453,13 @@ export function CommandPalette({ initialQuery = "", onClose, onOpenShortcuts }: 
           </div>
           {noResults && (
             <div className="palette-empty">
-              <p>
-                <SearchIcon size={ICON_SIZE} />
-                <span>No sessions, transcripts or pages match “{query}”.</span>
-              </p>
+              {lookup.state !== "missing" && (
+                <p>
+                  <SearchIcon size={ICON_SIZE} />
+                  {/* An ID the server could not be asked about may still exist. */}
+                  <span>No {lookup.state === "unavailable" ? "loaded " : ""}sessions, transcripts or pages match “{query}”.</span>
+                </p>
+              )}
               <div className="palette-empty-actions">
                 <button type="button" className="btn sm" onClick={clearSearch}>Clear Search</button>
                 <button type="button" className="btn sm" onClick={searchArchive}>Search Archived Sessions</button>

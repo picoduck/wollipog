@@ -14,6 +14,7 @@ import { SearchPaletteContext } from "./search-palette-context.js";
 import type { RightPanelState } from "./RightPanel.js";
 import { assertNoDomNode } from "../dom-test-assertions.js";
 import { installDomTestCleanup } from "../dom-test-cleanup.js";
+import { SESSION_IDS, sessionIdFixture } from "../e2e/session-id-fixture.js";
 
 /**
  * The Sessions search (#2200): match counts in the tabs, the preview following the results, and
@@ -163,7 +164,7 @@ const SESSIONS = [
   session("Docs", NOW - 3_000, { title: "Write the guide", workspaceId: "workspace-docs", workspaceName: "Docs Site" }),
 ];
 
-async function mount(options: { openSearchPalette?: (query?: string) => void; viewMode?: "list" | "board"; feedback?: boolean } = {}) {
+async function mount(options: { sessions?: SessionView[]; openSearchPalette?: (query?: string) => void; viewMode?: "list" | "board"; feedback?: boolean } = {}) {
   const mountPoint = domWindow.document.createElement("div") as unknown as HTMLDivElement;
   domWindow.document.body.append(mountPoint as never);
   const container = domWindow.document.body as unknown as HTMLDivElement;
@@ -190,7 +191,7 @@ async function mount(options: { openSearchPalette?: (query?: string) => void; vi
       </StoreProvider>,
     );
   });
-  await act(async () => { socket.push(snapshot(SESSIONS)); });
+  await act(async () => { socket.push(snapshot(options.sessions ?? SESSIONS)); });
   const search = container.querySelector<HTMLInputElement>(".inbox-search input")!;
   const type = async (value: string) => {
     await act(async () => {
@@ -231,7 +232,7 @@ test("the field is a fixed input-affix field that says what it searches", async 
   assert.ok(field.closest(".tabs-bar > .tabs-tools"), "at the end of the tab row's tools");
   assert.equal(search.getAttribute("aria-label"), "Search Sessions");
   assert.equal(search.getAttribute("placeholder"), "Search sessions");
-  assert.equal(search.getAttribute("title"), "Searches titles, agents, projects and the latest message.");
+  assert.equal(search.getAttribute("title"), "Searches titles, agents, projects, session IDs and the latest message.");
   assert.equal(field.querySelector("kbd")?.textContent, "/", "the / keycap that focuses it");
   assert.equal(container.querySelectorAll(".inbox-search").length, 1);
 });
@@ -439,4 +440,30 @@ test("Search Transcripts takes focus before it opens the palette, so the palette
   // A pointer click in Safari does not focus the button it lands on; .click() does not either.
   await act(async () => { transcripts.click(); });
   assert.equal(focusedAtOpen, transcripts);
+});
+
+test("a session ID, as pasted, shows its session first and the tab counts follow (#4240)", async () => {
+  const { container, type } = await mount({ sessions: sessionIdFixture() });
+  const west = "Fix the dispatch retry timeout for region west";
+  for (const query of [SESSION_IDS.child, SESSION_IDS.child.toUpperCase(), "7be20a94c3d1"]) {
+    await type(query);
+    // The campaign root's latest message names its child, so it matches too, below it.
+    assert.deepEqual(rowTitles(container), [west, "Dispatch Reliability Campaign: Wave 2"], query);
+  }
+  for (const query of [`\`${SESSION_IDS.child}\``, ` "${SESSION_IDS.child}" `]) {
+    await type(query);
+    assert.deepEqual(rowTitles(container), [west], query);
+    assert.deepEqual(tabs(container).map(([, count]) => count), ["1", "1", "0"], query);
+  }
+  await type("s_4c1d90");
+  assert.deepEqual(rowTitles(container), ["Dispatch Reliability Campaign: Wave 2"], "a prefix tells near-identical roots apart");
+  await type("facade");
+  assert.deepEqual(rowTitles(container), ["Repaint the facade of the booking page"]);
+});
+
+test("a reviewer's ID shows its row although its requester does not match (#4240)", async () => {
+  const { container, type } = await mount({ sessions: sessionIdFixture() });
+  await type(SESSION_IDS.reviewer);
+  assert.deepEqual(rowTitles(container), ["Review: Fix the dispatch retry timeout for region west"]);
+  assertNoDomNode(container.querySelector(".inbox-state"));
 });
