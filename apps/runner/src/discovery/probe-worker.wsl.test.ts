@@ -63,7 +63,7 @@ async function started(t: TestContext, host: DiscoveryProbeHost, probe: "group" 
     await inDistro("kill", "-KILL", pid);
     await inDistro("rm", "-f", pidFile);
   });
-  return { outcome, alive: async () => await inDistro("kill", "-0", pid) !== undefined };
+  return { pid, outcome, alive: async () => await inDistro("kill", "-0", pid) !== undefined };
 }
 
 test("a WSL probe's process group is ended by its worker when that crashes", { skip, timeout: 90_000 }, async (t) => {
@@ -122,31 +122,53 @@ for (const busy of [false, true]) {
   });
 }
 
-test("a WSL probe whose cleanup cannot be started does not keep its worker from ending the others", { skip, timeout: 120_000 }, async (t) => {
-  standInForWsl(t);
-  let held!: ReturnType<typeof heldProbeWorker>;
-  const lines: string[] = [];
-  // The held probe is late when its launch returns, and ends its own group first. The next one to be
-  // ended is the first in the worker's list. `spawn` throws like this when there is no memory.
-  const host = new DiscoveryProbeHost((data) => (held = heldProbeWorker(data, `
-    const launch = ChildProcess.prototype.spawn;
-    let cleanups = 0;
-    ChildProcess.prototype.spawn = function (options) {
-      if (/taskkill/iu.test(options.file) && ++cleanups === 2) throw new Error("spawn ENOMEM");
-      return launch.call(this, options);
-    };`, 3)).worker, 0, (line) => lines.push(line));
-  const first = await started(t, host, "group", 90_000);
-  const second = await started(t, host, "group", 90_000);
-  const last = await started(t, host, "group", windows ? 20_000 : 3_000);
-  assert.deepEqual(await Promise.all([first.outcome, second.outcome, last.outcome]), ["worker_failed", "worker_failed", "worker_failed"]);
-  const exited = once(held.worker, "exit");
-  held.release(); // The shutdown message is waiting.
-  await exited;
-  assert.deepEqual([await second.alive(), await last.alive()], [false, false], "the other groups were left running");
-  assert.equal(await first.alive(), true, "this test did not make its cleanup fail");
-  assert.equal(await host.shutdown(), false, "that is not called complete");
-  assert.match(lines.join("\n"), /unproven/u);
-});
+for (const holdReaper of windows ? [false] : [false, true]) {
+  test(`a WSL probe whose cleanup cannot be started does not keep its worker from ending the others${holdReaper ? ", while its POSIX reaper is held" : ""}`, { skip, timeout: 120_000 }, async (t) => {
+    standInForWsl(t);
+    let held!: ReturnType<typeof heldProbeWorker>;
+    const lines: string[] = [];
+    // The held probe is late when its launch returns, and ends its own group first. The next one to be
+    // ended is the first in the worker's list. `spawn` throws like this when there is no memory.
+    const host = new DiscoveryProbeHost((data) => (held = heldProbeWorker(data, `
+      const launch = ChildProcess.prototype.spawn;
+      let cleanups = 0;
+      ChildProcess.prototype.spawn = function (options) {
+        if (/taskkill/iu.test(options.file) && ++cleanups === 2) throw new Error("spawn ENOMEM");
+        // POSIX-only exit-observation fault: keep the relay shell as the stopped parent
+        // of the second group. KILL still reaches that group, but waitpid cannot run yet.
+        if (${holdReaper} && /taskkill/iu.test(options.file) && cleanups === 3) {
+          process.kill(Number(options.args[2]), "SIGSTOP");
+          return launch.call(this, { ...options, file: "true", args: ["true"] });
+        }
+        return launch.call(this, options);
+      };`, 3)).worker, 0, (line) => lines.push(line));
+    const first = await started(t, host, "group", 90_000);
+    const second = await started(t, host, "group", 90_000);
+    const reaper = holdReaper ? await inDistro("ps", "-o", "ppid=", "-p", second.pid) : undefined;
+    if (holdReaper) {
+      assert.ok(reaper);
+      t.after(async () => { await inDistro("kill", "-CONT", reaper!); });
+    }
+    const last = await started(t, host, "group", windows ? 20_000 : 3_000);
+    assert.deepEqual(await Promise.all([first.outcome, second.outcome, last.outcome]), ["worker_failed", "worker_failed", "worker_failed"]);
+    const exited = once(held.worker, "exit");
+    held.release(); // The shutdown message is waiting.
+    await exited;
+    if (reaper) {
+      assert.match((await inDistro("ps", "-o", "stat=", "-p", second.pid)) ?? "", /^Z/u,
+        "the second group must have received KILL and be waiting for its reaper");
+    }
+    if (reaper) assert.notEqual(await inDistro("kill", "-CONT", reaper), undefined);
+    // A WSL KILL command completing proves signal delivery, not waitpid/reaping. The POSIX
+    // stand-in can still expose the killed process through kill -0 after the worker exits.
+    await Promise.all([second, last].map((group) =>
+      eventually(async () => !await group.alive(), "the other groups were left running")));
+    assert.deepEqual([await second.alive(), await last.alive()], [false, false], "the other groups were left running");
+    assert.equal(await first.alive(), true, "this test did not make its cleanup fail");
+    assert.equal(await host.shutdown(), false, "that is not called complete");
+    assert.match(lines.join("\n"), /unproven/u);
+  });
+}
 
 // At its deadline a command loses its relay, and only that. A crash must not do less.
 test("a WSL command's relay is ended by its worker when that crashes", { skip, timeout: 90_000 }, async (t) => {
