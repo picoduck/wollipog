@@ -30,7 +30,7 @@ export function crashableProbeWorker(data: ProbeWorkerData, options?: { stderr?:
 
 /** A worker whose first launch, or the one numbered `held`, is held once its process exists. Only that
  * one: on macOS the worker also starts `ps` this way. */
-export function heldProbeWorker(data: ProbeWorkerData, code = "", held = 1): { worker: Worker; release(): void } {
+export function heldProbeWorker(data: ProbeWorkerData, code = "", held = 1, options: { stderr?: boolean } = {}): { worker: Worker; release(): void } {
   const state = new Int32Array(new SharedArrayBuffer(4));
   const worker = probeWorkerAfter(`
     let launches = 0;
@@ -41,6 +41,6 @@ export function heldProbeWorker(data: ProbeWorkerData, code = "", held = 1): { w
       if (++launches === ${held}) Atomics.wait(workerData.state, 0, 0, 40000);
       return result;
     };
-    ${code}`, data, { state });
+    ${code}`, data, { state }, options);
   return { worker, release: () => { Atomics.store(state, 0, 1); Atomics.notify(state, 0); } };
 }
