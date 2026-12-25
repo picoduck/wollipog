@@ -1752,7 +1752,8 @@ test("CLI --body-file reads only the file it checked, and never past the limit, 
 
     writeFileSync(file, "Checked draft\n");
     writeFileSync(join(root, "other.md"), "Another draft\n");
-    afterCheck = () => renameSync(join(root, "other.md"), file);
+    // Windows can rename an open file away, but not rename another over it.
+    afterCheck = () => { renameSync(file, join(root, "checked.md")); renameSync(join(root, "other.md"), file); };
     assert.equal((await run(request)).code, 0);
     assert.equal(posted[0]!.body.resourceSnapshot.sanitizedBody, "Checked draft\n");
 
