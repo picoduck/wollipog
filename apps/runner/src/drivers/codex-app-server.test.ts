@@ -890,14 +890,19 @@ test("multiple accepted steers keep independent image cleanup handles", async ()
   assert.deepEqual(cleaned, ["1", "2"]);
 });
 
-function notificationHandlers(driver: CodexAppServerDriver): Map<string, (params: any) => void> {
+function providerHandlers(driver: CodexAppServerDriver) {
+  const requests = new Map<string, (params: any, requestId: number | string) => Promise<any>>();
   const notifications = new Map<string, (params: any) => void>();
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   (driver as any).registerHandlers({
-    onRequest: () => {},
+    onRequest: (method: string, handler: (params: any, requestId: number | string) => Promise<any>) => requests.set(method, handler),
     onNotification: (method: string, handler: (params: any) => void) => notifications.set(method, handler),
   });
-  return notifications;
+  return { requests, notifications };
+}
+
+function notificationHandlers(driver: CodexAppServerDriver): Map<string, (params: any) => void> {
+  return providerHandlers(driver).notifications;
 }
 
 test("reattached child recovers its own model before a new turn without replaying usage", async () => {
@@ -3485,74 +3490,270 @@ test("Codex child request capacity denies the new callback without dropping exis
   assert.equal((await Promise.all(pending)).length, 128);
 });
 
-test("a newer structured request settles and resolves the displaced request exactly once", async () => {
-  const h = makeHarness();
-  const requests = new Map<string, (params: any, requestId: number | string) => Promise<any>>();
-  const notifications = new Map<string, (params: any) => void>();
-  (h.driver as any).registerHandlers({
-    onRequest: (method: string, handler: (params: any, requestId: number | string) => Promise<any>) => requests.set(method, handler),
-    onNotification: (method: string, handler: (params: any) => void) => notifications.set(method, handler),
-  });
+/** One structured request-parking path: a valid request, the provider's safe response when Wollipog
+ * gives the request up (displaced by another request or canceled with the turn), the lifecycle
+ * events it produces, and how a person answers it. */
+interface ParkingPath {
+  name: string;
+  method: string;
+  params: Record<string, unknown>;
+  safeResponse: unknown;
+  requestKind: "permission_request" | "question_request";
+  replacedEvent: (requestId: string) => SessionEventPayload;
+  answer: (driver: CodexAppServerDriver, requestId: string) => boolean;
+  answeredResponse: unknown;
+}
 
-  const oldQuestion = requests.get("item/tool/requestUserInput")!({
-    questions: [{ id: "choice", header: "Choice", question: "Choose", isOther: false, options: [{ label: "A", description: "A" }] }],
-  }, "old-question");
-  const replacementApproval = requests.get("item/commandExecution/requestApproval")!({ command: "pnpm test" }, "replacement-approval");
-  assert.deepEqual(await oldQuestion, { answers: {} });
-  assert.deepEqual(h.events.filter((event) => event.kind === "question_resolved"), [{
-    kind: "question_resolved",
-    requestId: "old-question",
-    answered: false,
-    resolutionReason: "replaced",
-  }]);
-
-  const replacementQuestion = requests.get("item/tool/requestUserInput")!({
-    questions: [{ id: "confirm", header: "Confirm", question: "Continue?", isOther: false, options: [{ label: "Yes", description: "Continue" }] }],
-  }, "replacement-question");
-  assert.deepEqual(await replacementApproval, { decision: "cancel" });
-  assert.deepEqual(h.events.filter((event) => event.kind === "permission_resolved"), [{
-    kind: "permission_resolved",
-    requestId: "replacement-approval",
-    optionId: null,
-    resolutionReason: "replaced",
-  }]);
-
-  const resolutionCount = h.events.filter(
-    (event) => event.kind === "question_resolved" || event.kind === "permission_resolved",
-  ).length;
-  notifications.get("serverRequest/resolved")!({ requestId: "old-question" });
-  notifications.get("serverRequest/resolved")!({ requestId: "replacement-approval" });
-  assert.equal(h.events.filter(
-    (event) => event.kind === "question_resolved" || event.kind === "permission_resolved",
-  ).length, resolutionCount, "late provider notifications must not duplicate replacement events");
-
-  assert.equal(h.driver.answerQuestion("replacement-question", { confirm: "Yes" }, "submit"), true);
-  assert.deepEqual(await replacementQuestion, { answers: { confirm: { answers: ["Yes"] } } });
+const permissionLifecycle = (optionId: string) => ({
+  requestKind: "permission_request" as const,
+  replacedEvent: (requestId: string): SessionEventPayload =>
+    ({ kind: "permission_resolved", requestId, optionId: null, resolutionReason: "replaced" }),
+  answer: (driver: CodexAppServerDriver, requestId: string) => driver.resolvePermission(requestId, optionId),
+});
+const questionLifecycle = (answers: Record<string, string>) => ({
+  requestKind: "question_request" as const,
+  replacedEvent: (requestId: string): SessionEventPayload =>
+    ({ kind: "question_resolved", requestId, answered: false, resolutionReason: "replaced" }),
+  answer: (driver: CodexAppServerDriver, requestId: string) => driver.answerQuestion(requestId, answers, "submit"),
 });
 
-test("re-entrant cancellation while resolving a replacement cannot strand the new provider request", async () => {
-  const h = makeHarness();
-  const requests = new Map<string, (params: any, requestId: number | string) => Promise<any>>();
-  (h.driver as any).registerHandlers({
-    onRequest: (method: string, handler: (params: any, requestId: number | string) => Promise<any>) => requests.set(method, handler),
-    onNotification: () => {},
-  });
-  const approve = requests.get("item/commandExecution/requestApproval")!;
-  const first = approve({ command: "first" }, "first-approval");
-  const originalOnEvent = (h.driver as any).cb.onEvent;
-  (h.driver as any).cb.onEvent = (event: SessionEventPayload) => {
-    originalOnEvent(event);
-    if (event.kind === "permission_resolved") h.driver.cancel();
+const PARKING_PATHS: ParkingPath[] = [
+  {
+    name: "command approval",
+    method: "item/commandExecution/requestApproval",
+    params: { command: "pnpm test" },
+    safeResponse: { decision: "cancel" },
+    ...permissionLifecycle("accept"),
+    answeredResponse: { decision: "accept" },
+  },
+  {
+    name: "file approval",
+    method: "item/fileChange/requestApproval",
+    params: { reason: "Write outside the workspace" },
+    safeResponse: { decision: "cancel" },
+    ...permissionLifecycle("accept"),
+    answeredResponse: { decision: "accept" },
+  },
+  {
+    name: "permissions approval",
+    method: "item/permissions/requestApproval",
+    params: { permissions: { network: { enabled: true } } },
+    safeResponse: { permissions: {}, scope: "turn" },
+    ...permissionLifecycle("allow"),
+    answeredResponse: { permissions: { network: { enabled: true } }, scope: "session" },
+  },
+  {
+    name: "user input",
+    method: "item/tool/requestUserInput",
+    params: {
+      questions: [{ id: "choice", header: "Choice", question: "Choose", isOther: false, options: [{ label: "A", description: "A" }] }],
+    },
+    safeResponse: { answers: {} },
+    ...questionLifecycle({ choice: "A" }),
+    answeredResponse: { answers: { choice: { answers: ["A"] } } },
+  },
+  {
+    name: "MCP URL elicitation",
+    method: "mcpServer/elicitation/request",
+    params: { mode: "url", serverName: "Payments MCP", message: "Authorize access", url: "https://example.test/authorize" },
+    safeResponse: { action: "cancel", content: null, _meta: null },
+    ...permissionLifecycle("accept"),
+    answeredResponse: { action: "accept", content: null, _meta: null },
+  },
+  {
+    name: "MCP form elicitation",
+    method: "mcpServer/elicitation/request",
+    params: {
+      mode: "form",
+      serverName: "Deploy MCP",
+      message: "Choose settings",
+      requestedSchema: { type: "object", required: ["note"], properties: { note: { type: "string", title: "Note" } } },
+    },
+    safeResponse: { action: "cancel", content: null, _meta: null },
+    ...questionLifecycle({ note: "Ready" }),
+    answeredResponse: { action: "accept", content: { note: "Ready" }, _meta: null },
+  },
+];
+
+/** Every way a parked request is displaced. A peer without worker attention displaces everything;
+ * a peer with it displaces requests that no subagent owns; a reused request id displaces only its
+ * own callback, before either rule applies. */
+const DISPLACEMENTS = [
+  { name: "without worker attention", workerAttention: false, nextId: "next" },
+  { name: "with worker attention and no owner", workerAttention: true, nextId: "next" },
+  { name: "with a reused request id", workerAttention: true, nextId: "parked" },
+];
+
+function parkingHarness(workerAttention = false, extra: Partial<DriverOptions> = {}) {
+  const h = makeHarness(extra);
+  const cb: DriverCallbacks = (h.driver as any).cb;
+  cb.supportsWorkerAttention = () => workerAttention;
+  const { requests, notifications } = providerHandlers(h.driver);
+  const pending = (): Map<string, { resolve: (response: unknown) => void }> =>
+    new Map([...(h.driver as any).pendingApprovals, ...(h.driver as any).pendingQuestions]);
+  return {
+    ...h,
+    cb,
+    pending,
+    request: (path: Pick<ParkingPath, "method" | "params">, requestId: string): Promise<unknown> =>
+      requests.get(path.method)!(path.params, requestId),
+    providerResolved: (requestId: string) => notifications.get("serverRequest/resolved")!({ requestId }),
+    /** A promise ignores every settlement after its first, so awaiting one cannot show a second.
+     * Record each call the driver makes to the parked request's own resolver instead. */
+    recordSettlements: (requestId: string): unknown[] => {
+      const parked = pending().get(requestId);
+      assert.ok(parked, `${requestId} must be parked`);
+      const settlements: unknown[] = [];
+      const settle = parked.resolve;
+      parked.resolve = (response) => {
+        settlements.push(response);
+        settle(response);
+      };
+      return settlements;
+    },
   };
+}
 
-  const second = approve({ command: "second" }, "second-approval");
-  assert.deepEqual(await first, { decision: "cancel" });
-  assert.deepEqual(await Promise.race([
-    second,
-    new Promise((resolve) => setImmediate(() => resolve("still-pending"))),
-  ]), { decision: "cancel" });
-  assert.equal((h.driver as any).pendingApprovals.size, 0);
-});
+/** Every emitted event in order. Request events keep only their identity, because these tests cover
+ * the sequence rather than the request's displayed contents. */
+const lifecycle = (events: SessionEventPayload[]) => events.map((event) =>
+  event.kind === "permission_request" || event.kind === "question_request"
+    ? { kind: event.kind, requestId: event.requestId }
+    : event);
+
+/** The response, or "still-pending" when the provider would be left waiting. */
+const settledResponse = (response: Promise<unknown>) =>
+  Promise.race([response, nextTask().then(() => "still-pending")]);
+
+for (const next of PARKING_PATHS) {
+  for (const parked of PARKING_PATHS) {
+    test(`${next.name} replacing ${parked.name} settles it once, before the new request`, async () => {
+      for (const { name, workerAttention, nextId } of DISPLACEMENTS) {
+        const h = parkingHarness(workerAttention);
+        const displaced = h.request(parked, "parked");
+        const displacedSettlements = h.recordSettlements("parked");
+        const replacement = h.request(next, nextId);
+        assert.deepEqual(await settledResponse(displaced), parked.safeResponse, `${name}: safe response`);
+
+        const replaced = [
+          { kind: parked.requestKind, requestId: "parked" },
+          parked.replacedEvent("parked"),
+          { kind: next.requestKind, requestId: nextId },
+        ];
+        assert.deepEqual(lifecycle(h.events), replaced, `${name}: the old resolution precedes the new request`);
+
+        // With a reused id, this notification would name the live replacement instead.
+        if (nextId !== "parked") {
+          h.providerResolved("parked");
+          assert.equal(parked.answer(h.driver, "parked"), false, `${name}: the displaced request is gone`);
+          assert.deepEqual(lifecycle(h.events), replaced, `${name}: a late notification emits nothing`);
+        }
+        assert.deepEqual([...h.pending().keys()], [nextId], `${name}: only the replacement stays parked`);
+
+        const replacementSettlements = h.recordSettlements(nextId);
+        assert.equal(next.answer(h.driver, nextId), true, `${name}: the replacement stays answerable`);
+        assert.deepEqual(await settledResponse(replacement), next.answeredResponse, `${name}: answered response`);
+        h.providerResolved("parked");
+        h.providerResolved(nextId);
+        assert.deepEqual(lifecycle(h.events), replaced, `${name}: later notifications emit nothing`);
+        assert.deepEqual(displacedSettlements, [parked.safeResponse], `${name}: the displaced request settles once`);
+        assert.deepEqual(replacementSettlements, [next.answeredResponse], `${name}: the replacement settles once`);
+      }
+    });
+  }
+}
+
+for (const next of PARKING_PATHS) {
+  test(`re-entrant cancellation while ${next.name} replaces a request cannot strand it`, async () => {
+    for (const parked of PARKING_PATHS) {
+      for (const { name, workerAttention, nextId } of DISPLACEMENTS) {
+        const label = `${parked.name} ${name}`;
+        const h = parkingHarness(workerAttention);
+        const displaced = h.request(parked, "parked");
+        const displacedSettlements = h.recordSettlements("parked");
+        const emit = h.cb.onEvent;
+        h.cb.onEvent = (event) => {
+          emit(event);
+          if (event.kind === "permission_resolved" || event.kind === "question_resolved") h.driver.cancel();
+        };
+
+        const replacement = h.request(next, nextId);
+        assert.deepEqual(await settledResponse(replacement), next.safeResponse, `${label}: the new request is canceled`);
+        assert.deepEqual(await settledResponse(displaced), parked.safeResponse, `${label}: the old request is canceled`);
+        assert.equal(h.pending().size, 0, `${label}: nothing stays parked`);
+        h.providerResolved("parked");
+        h.providerResolved(nextId);
+        assert.deepEqual(lifecycle(h.events), [
+          { kind: parked.requestKind, requestId: "parked" },
+          parked.replacedEvent("parked"),
+        ], `${label}: the canceled request is never announced`);
+        assert.deepEqual(displacedSettlements, [parked.safeResponse], `${label}: the old request settles once`);
+      }
+    }
+  });
+}
+
+const urlElicitation = { mode: "url", serverName: "Payments MCP", message: "Authorize access", url: "https://example.test/authorize" };
+const REFUSED_REQUESTS = [
+  { name: "user input without questions", method: "item/tool/requestUserInput", params: { questions: [] }, response: { answers: {} } },
+  {
+    name: "user input with an unanswerable question",
+    method: "item/tool/requestUserInput",
+    params: { questions: [{ id: "choice", header: "Choice", question: "Choose", isOther: false, options: [] }] },
+    response: { answers: {} },
+  },
+  ...["message", "serverName", "url"].map((field) => ({
+    name: `MCP URL elicitation without its ${field}`,
+    method: "mcpServer/elicitation/request",
+    params: { ...urlElicitation, [field]: undefined },
+    response: { action: "cancel", content: null, _meta: null },
+  })),
+  {
+    name: "malformed MCP form elicitation",
+    method: "mcpServer/elicitation/request",
+    params: {
+      mode: "form",
+      serverName: "Malformed MCP",
+      message: "Invalid constraints",
+      requestedSchema: { type: "object", properties: { retries: { type: "integer", minimum: "zero" } } },
+    },
+    response: { action: "cancel", content: null, _meta: null },
+  },
+  {
+    name: "unsupported MCP elicitation mode",
+    method: "mcpServer/elicitation/request",
+    params: {
+      mode: "openai/form",
+      serverName: "Unsupported MCP",
+      message: "Extended schema",
+      requestedSchema: { type: "object", properties: { value: { type: "string" } } },
+    },
+    response: { action: "cancel", content: null, _meta: null },
+  },
+  {
+    name: "command approval refused by the managed-worktree guard",
+    method: "item/commandExecution/requestApproval",
+    params: { command: "git -C /repo worktree remove /w" },
+    response: { decision: "decline" },
+  },
+];
+
+for (const refused of REFUSED_REQUESTS) {
+  test(`${refused.name} is refused without displacing a parked request`, async () => {
+    for (const parked of PARKING_PATHS) {
+      const h = parkingHarness(false, { cwd: "/w", managedWorktreeProtections: () => MANAGED_PROTECTIONS });
+      const live = h.request(parked, "parked");
+      const settlements = h.recordSettlements("parked");
+      assert.deepEqual(await settledResponse(h.request(refused, "refused")), refused.response, `${parked.name}: refusal`);
+      assert.equal(h.stderr.length, 1, `${parked.name}: the refusal is reported`);
+      assert.deepEqual(settlements, [], `${parked.name}: the parked request is not settled`);
+      assert.equal(parked.answer(h.driver, "parked"), true, `${parked.name}: the parked request stays answerable`);
+      assert.deepEqual(await settledResponse(live), parked.answeredResponse, `${parked.name}: answered response`);
+      assert.deepEqual(lifecycle(h.events), [{ kind: parked.requestKind, requestId: "parked" }],
+        `${parked.name}: the refusal emits nothing`);
+    }
+  });
+}
 
 test("buildCodexTurnParams: orchestrator uses constrained Guardian review without sandbox expansion", () => {
   const params = buildCodexTurnParams(cfg("orchestrator"), "t1", "/w", []);
