@@ -105,6 +105,11 @@ export function providerHomeRunnerMarker(): string {
   return runnerMarker;
 }
 
+/** Launch from a worker thread under the marker the main thread already created. */
+export function adoptProviderHomeRunnerMarker(marker: string | undefined): void {
+  runnerMarker = marker;
+}
+
 /** The marker if this process created one; launches add it to their environment. */
 export function currentProviderHomeRunnerMarker(): string | undefined {
   return runnerMarker;

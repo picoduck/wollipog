@@ -267,7 +267,10 @@ test("native Claude Git Bash discovery accepts only existing absolute Git-for-Wi
     platform: "win32",
     env,
     exists: (candidate) => candidate === "D:\\Portable Git\\bin\\bash.exe",
-    exec: async () => ({ code: 0, stdout: "D:\\Portable Git\\cmd\\git.exe\r\n", stderr: "" }),
+    exec: async (_file, _args, options) => {
+      assert.equal(options?.isolated, true, "a busy main loop must not end the lookup early");
+      return { code: 0, stdout: "D:\\Portable Git\\cmd\\git.exe\r\n", stderr: "" };
+    },
   });
   assert.equal(path, "D:\\Portable Git\\bin\\bash.exe");
   assert.equal(verifiedNativeClaudeGitBashPath(

@@ -375,6 +375,7 @@ public before it lands, which in practice means a security fix prepared in a tem
    `pnpm --filter @wollipog/web build`,
    `TARGET_TRIPLE=x86_64-unknown-linux-gnu pnpm --filter @wollipog/runner build:binary`,
    `node --import tsx apps/runner/scripts/verify-managed-worktree-guard-binary.mjs apps/runner/dist-bin/wollipog-runner-x86_64-unknown-linux-gnu`,
+   `node apps/runner/scripts/verify-discovery-probe-worker-binary.mjs apps/runner/dist-bin/wollipog-runner-x86_64-unknown-linux-gnu`,
    `pnpm --filter @wollipog/desktop exec node scripts/build-sidecar.mjs --bundle-only`
    and `pnpm test:e2e`. The required check also covers the Node engine boundary and WebKit, which a
    local run rarely reproduces. A local run narrows the risk; it does not replace CI.

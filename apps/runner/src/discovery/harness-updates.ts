@@ -61,7 +61,7 @@ export async function codexOffersSelfUpdate(
     ? ["-d", context.distro, "--exec", binary.launch.command, ...binary.launch.args, "--help"]
     : [...binary.launch.args, "--help"];
   const result = await execute(command, args, { timeoutMs: context.kind === "wsl" ? 8000 : 3000,
-    ...(context.kind === "native" ? { trackDescendants: true, ...observer } : {}) });
+    ...(context.kind === "native" ? { trackDescendants: true, ...observer } : { isolated: true }) });
   return result.code === 0 && !result.timedOut &&
     /^\s*update\s+Update Codex to the latest version\b/im.test(`${result.stdout}\n${result.stderr}`);
 }
@@ -206,11 +206,11 @@ export async function checkHarnessUpdate(
     const node = binary.launch.command;
     if (basename(node) === "node") {
       const inspected = await run("wsl.exe", ["-d", context.distro, "--exec", "sh", "-c",
-        'readlink -f "$1"', "sh", `${dirname(node)}/npm`], { timeoutMs: 3000 });
+        'readlink -f "$1"', "sh", `${dirname(node)}/npm`], { timeoutMs: 3000, isolated: true });
       const npmScript = inspected.stdout.trim();
       if (inspected.code === 0 && /\/node_modules\/npm\/bin\/npm-cli\.js$/.test(npmScript)) {
         result = await run("wsl.exe", ["-d", context.distro, "--exec", node, npmScript, ...args],
-          { timeoutMs: 8000 });
+          { timeoutMs: 8000, isolated: true });
       }
     }
   } else {

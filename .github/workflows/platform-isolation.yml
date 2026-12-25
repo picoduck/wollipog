@@ -134,6 +134,9 @@ jobs:
       - name: Verify Native Isolation Adapter
         run: node --import tsx --test apps/runner/src/execution-isolation.test.ts apps/runner/src/runner-data-dir.test.ts apps/runner/src/spawn.test.ts apps/runner/src/linux-cgroup.test.ts
 
+      - name: Verify Discovery Probe Worker
+        run: node --import tsx --test apps/runner/src/discovery/probe-worker.test.ts apps/runner/src/discovery/probe-worker-recovery.test.ts apps/runner/src/discovery/probe-worker-shutdown.test.ts
+
       - name: Verify Guard Parameter Operators
         run: node --import tsx --test apps/runner/src/managed-worktree-parameter-operators.test.ts
 
@@ -173,6 +176,10 @@ jobs:
             node apps/runner/scripts/verify-account-config-windows-helper.mjs --packaged
           fi
           node apps/runner/scripts/verify-provider-home-worker-binary.mjs --packaged
+
+      - name: Verify Packaged Discovery Probe Worker
+        timeout-minutes: 3
+        run: node apps/runner/scripts/verify-discovery-probe-worker-binary.mjs --packaged
 
       - name: Verify Darwin Profile Creation Conformance
         if: matrix.os == 'macos-latest'
@@ -430,6 +437,17 @@ jobs:
             if ($safeWslExit -ne 0) { throw "safe Direct WSL Agent Control integration test failed" }
             if ($safeWslOutput -notmatch '(?m)^# pass 1\r?$' -or $safeWslOutput -notmatch '(?m)^# skipped 0\r?$') {
               throw "safe Direct WSL Agent Control integration test did not execute exactly once"
+            }
+
+            $savedProbePreference = $ErrorActionPreference
+            $ErrorActionPreference = "Continue"
+            $wslProbeOutput = node --import tsx --test --test-reporter=tap apps/runner/src/discovery/probe-worker.wsl.test.ts 2>&1 | Out-String
+            $wslProbeExit = $LASTEXITCODE
+            $ErrorActionPreference = $savedProbePreference
+            Write-Host $wslProbeOutput
+            if ($wslProbeExit -ne 0) { throw "WSL discovery probe cleanup test failed" }
+            if ($wslProbeOutput -notmatch '(?m)^# pass 6\r?$' -or $wslProbeOutput -notmatch '(?m)^# skipped 0\r?$') {
+              throw "WSL discovery probe cleanup tests did not execute exactly six times"
             }
           }
           finally {

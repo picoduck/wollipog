@@ -303,6 +303,7 @@ jobs:
         run: |
           pnpm --filter @wollipog/runner build:binary
           node --import tsx apps/runner/scripts/verify-managed-worktree-guard-binary.mjs apps/runner/dist-bin/wollipog-runner-x86_64-unknown-linux-gnu
+          node apps/runner/scripts/verify-discovery-probe-worker-binary.mjs apps/runner/dist-bin/wollipog-runner-x86_64-unknown-linux-gnu
 
       # esbuild-only pass (build-sidecar.mjs --bundle-only): proves the control plane and
       # its deps still bundle into one CJS file. Skips the SEA/postject/Tauri steps, so no

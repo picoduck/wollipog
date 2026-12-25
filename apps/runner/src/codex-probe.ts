@@ -10,7 +10,8 @@ export interface CodexProbeObserver {
  * descendants, even when the root exited or a helper left its process group. Injected spawners
  * have no trusted boundary and must never authorize HOME release. */
 export function startCodexProbe(
-  options: CodexProbeObserver & { command: string; args: string[]; cwd: string; env: NodeJS.ProcessEnv },
+  options: CodexProbeObserver & { command: string; args: string[]; cwd: string; env: NodeJS.ProcessEnv;
+    descendantMarker?: string },
   spawn?: typeof spawnProcess,
 ): { child: ChildProcess; finish(): Promise<boolean> } {
   let complete!: (proof: boolean) => void;
@@ -25,6 +26,7 @@ export function startCodexProbe(
       : spawnAgent({
         command: options.command, args: options.args, cwd: options.cwd,
         env: options.env as Record<string, string>, windowsShell: false, trackDescendants: true,
+        descendantMarker: options.descendantMarker,
         // spawnAgent normally overlays the daemon environment. Probes must preserve the exact
         // environment supplied by their caller, including discovery's replaceEnv mode.
         scrubInheritedEnv: Object.keys(process.env).filter((name) => !(name in options.env)),

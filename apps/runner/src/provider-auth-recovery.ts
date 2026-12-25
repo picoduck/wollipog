@@ -29,6 +29,7 @@ import {
   LEGACY_CLAUDE_PERSISTENT_FLAG,
   LEGACY_CLAUDE_PERSISTENT_IDLE_MS,
 } from "./drivers/claude-code.js";
+import { startProcessDeadline } from "./process-deadline.js";
 import { killTree, provenProcessTreeExit, spawnAgent, type AgentProcess } from "./spawn.js";
 import { providerHomeLeaseEnv } from "./provider-home-lease.js";
 import type { ProviderLoginSupervisor } from "./provider-login.js";
@@ -603,12 +604,12 @@ class NativeProviderAuthRecovery implements ProviderAuthRecoveryController {
       const stderr: Buffer[] = [];
       let bytes = 0;
       let settled = false;
-      let timer: ReturnType<typeof setTimeout> | undefined;
+      let cancelDeadline: (() => void) | undefined;
       const finish = (error?: unknown) => {
         if (settled) return;
         settled = true;
         markFinished();
-        if (timer) clearTimeout(timer);
+        cancelDeadline?.();
         const result = { stdout: Buffer.concat(stdout).toString("utf8"), stderr: Buffer.concat(stderr).toString("utf8") };
         if (error) reject(Object.assign(new Error("provider auth command failed"), { code: error, ...result }));
         else resolve(result);
@@ -627,11 +628,10 @@ class NativeProviderAuthRecovery implements ProviderAuthRecoveryController {
       child.once("error", () => finish("SPAWN_FAILED"));
       child.once("close", (code) => finish(code === 0 ? undefined : code ?? "NO_EXIT_CODE"));
       child.stdin.end();
-      timer = setTimeout(() => {
+      cancelDeadline = startProcessDeadline(child, () => {
         this.kill(child);
         finish("TIMEOUT");
       }, timeoutMs);
-      timer.unref?.();
     });
   }
 

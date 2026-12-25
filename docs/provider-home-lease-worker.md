@@ -245,6 +245,8 @@ execution; metadata-only registry callers execute nothing. Native npm release ch
 their tracked trees to the owning discovery reference. Resolution utilities (`command -v`, directory
 inspection) and fixed native helpers are not providers. WSL probes retain their existing in-distro execution and do not acquire
 the unrelated native host HOME; WSL session isolation is handled separately.
+Discovery probes run on the [Discovery Probe Worker](discovery-probe-worker.md), which launches inside this
+runner's containment and returns the same proofs.
 
 Legacy detached review controllers must finish under their prior runner before the review-job
 retirement upgrade. New runners refuse unfinished legacy records and never launch those controllers.

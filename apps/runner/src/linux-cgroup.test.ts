@@ -11,11 +11,13 @@ import { PassThrough } from "node:stream";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { cgroupDelegationDirectory, currentCgroupDirectory, LinuxCgroupBoundary, prepareLinuxCgroupLaunch, providerContainmentEmpty, providerContainmentIdentity, providerContainmentStatus, spawnWithLinuxCgroup, systemdUserDelegationReply, type LinuxCgroupBoundaryIo } from "./linux-cgroup.js";
-import { linuxCgroupHelper, stageLinuxCgroupHelper } from "./linux-cgroup-helper.js";
+import { linuxCgroupHelper, linuxCgroupHelperPin, stageLinuxCgroupHelper } from "./linux-cgroup-helper.js";
 import { PosixProcessBoundary, terminatePosixProcessBoundaries } from "./posix-process-tree.js";
 import { provenProcessTreeExit, ProviderProcessLedger, spawnAgent, waitForPendingKills } from "./spawn.js";
 import { ReviewWriterRegistry } from "./review-writers.js";
 import { linuxLeaseProcessProbe } from "./provider-home-lease-evidence.js";
+import { createProbeWorker, DiscoveryProbeError, DiscoveryProbeHost } from "./discovery/probe-worker-client.js";
+import { run } from "./discovery/resolve.js";
 
 const identity = Object.freeze({ kind: "linux-cgroup-v2" as const, bootId: "boot", mountRoot: "/", cgroupPath: "test/leaf", inode: "42" });
 
@@ -375,6 +377,85 @@ for (const retireFirst of [false, true]) test(`writer callbacks do not lend ${re
   assert.equal(await ledger.prove({ terminate: true }), true);
   assert.equal(registry.retire(token, true), true);
   assert.ok(!member.includes(`/${group.identity.cgroupPath}/`), member);
+});
+
+test("the discovery probe worker launches inside this runner's provider parent and proves a detached helper gone", { skip: process.platform !== "linux" }, async (t) => {
+  if (!requireContainment(t)) return;
+  const directory = mkdtempSync(join(tmpdir(), "wollipog-contained-probe-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const helper = join(directory, "helper");
+  const result = await run(process.execPath, ["-e", `
+    const { spawn } = require("node:child_process"), { readFileSync, writeFileSync } = require("node:fs");
+    process.stdout.write(readFileSync("/proc/self/cgroup", "utf8"));
+    // Without this runner's markers, only the kernel boundary can still find it.
+    writeFileSync(process.env.HELPER, String(spawn("/bin/sleep", ["60"], { detached: true, stdio: "ignore", env: {} }).pid));
+    setTimeout(() => {}, 60000);`], { timeoutMs: 1_500, trackDescendants: true, env: { HELPER: helper } });
+  assert.equal(result.timedOut, true);
+  assert.ok(result.stdout.includes(`/${providerContainmentIdentity()!.cgroupPath}/worker-`), result.stdout);
+  assert.match(result.stdout, /\/worker-[^/]+\/provider-/u);
+  assert.equal(result.provenProcessTreeExit, true);
+  assert.throws(() => process.kill(Number(readFileSync(helper, "utf8")), 0), { code: "ESRCH" });
+  assert.equal(providerContainmentEmpty(), true);
+});
+
+test("a helper without this runner's markers cannot outlive a discovery probe worker that died", { skip: process.platform !== "linux" }, async (t) => {
+  if (!requireContainment(t)) return;
+  const directory = mkdtempSync(join(tmpdir(), "wollipog-lost-probe-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const helper = join(directory, "helper");
+  let worker: ReturnType<typeof createProbeWorker> | undefined;
+  const host = new DiscoveryProbeHost((data) => worker = createProbeWorker(data), undefined, () => {});
+  let proof: Promise<boolean> | undefined;
+  const pending = host.run("exec", { command: process.execPath, tracked: true, args: ["-e", `
+    // The shell exits at once, so neither a marker nor a parent link leads to the helper.
+    require("node:child_process").spawn("/bin/sh", ["-c", '/bin/sleep 60 & echo $! > "$0.tmp"; mv "$0.tmp" "$0"', process.env.HELPER],
+      { detached: true, stdio: "ignore", env: { PATH: process.env.PATH } });
+    setTimeout(() => {}, 60000);`],
+    options: { timeoutMs: 30_000, maxBuffer: 1_024, env: { ...process.env, HELPER: helper } },
+  }, { timeoutMs: 30_000, owned: true, onProcess: (value) => { proof = value; } });
+  const rejected = assert.rejects(pending, (error) => error instanceof DiscoveryProbeError && error.report.outcome === "worker_failed");
+  await waitUntil(() => fs.existsSync(helper));
+  assert.equal(providerContainmentEmpty(), false);
+  await worker!.terminate();
+  await rejected;
+  assert.equal(await proof, false, "ending the lost processes does not prove any one probe's tree");
+  assert.equal(await waitForPendingKills(15_000), true);
+  assert.equal(providerContainmentEmpty(), true);
+  const state = helperState(Number(readFileSync(helper, "utf8")))?.state;
+  assert.ok(state === undefined || state === "Z" || state === "X", `the helper is still running (${state})`);
+});
+
+test("a live probe worker gets a new launch helper from the main thread after the staged one was cleaned away", { skip: process.platform !== "linux" }, async (t) => {
+  if (!requireContainment(t)) return;
+  // Another process, such as a runner started by a test file beside this one, stages in the shared
+  // temporary directory too. Both threads of this process read TMPDIR, so only they stage here.
+  const directory = mkdtempSync(join(tmpdir(), "wollipog-restaging-"));
+  const previous = process.env.TMPDIR;
+  const host = new DiscoveryProbeHost(undefined, undefined, () => {});
+  t.after(async () => {
+    await host.shutdown();
+    if (previous === undefined) delete process.env.TMPDIR;
+    else process.env.TMPDIR = previous;
+    rmSync(directory, { recursive: true, force: true });
+    linuxCgroupHelper(); // The tests after this one get a helper outside the removed directory.
+  });
+  process.env.TMPDIR = directory;
+  const helper = () => dirname(linuxCgroupHelperPin()!.path);
+  const staged = () => fs.readdirSync(directory).filter((name) => name.startsWith("wollipog-cgroup-launch-")).map((name) => join(directory, name));
+  const probe = async () => {
+    const { value } = await host.run("exec", { command: process.execPath, tracked: true, args: ["-e", "console.log('ok')"],
+      options: { timeoutMs: 20_000, maxBuffer: 1_024, env: { ...process.env } } }, { timeoutMs: 20_000, owned: true });
+    assert.deepEqual([value.stdout.trim(), value.provenProcessTreeExit], ["ok", true]);
+  };
+  rmSync(dirname(linuxCgroupHelper()), { recursive: true, force: true });
+  await probe();
+  const first = helper();
+  assert.deepEqual(staged(), [first], "the new worker uses the main thread's helper and stages none itself");
+  rmSync(first, { recursive: true, force: true });
+  await probe();
+  await probe();
+  assert.notEqual(helper(), first);
+  assert.deepEqual(staged(), [helper()], "the main thread staged one replacement, and the worker used it");
 });
 
 test("successful preparation clears a transient boundary-creation failure", { skip: process.platform !== "linux" }, (t) => {

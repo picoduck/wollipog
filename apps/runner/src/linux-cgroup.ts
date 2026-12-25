@@ -1,10 +1,10 @@
 import { spawn, spawnSync, type ChildProcess, type ChildProcessWithoutNullStreams, type SpawnOptionsWithoutStdio } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { accessSync, closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, rmdirSync, statfsSync, writeFileSync } from "node:fs";
+import { accessSync, closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, rmdirSync, statfsSync, writeFileSync } from "node:fs";
 import { posix } from "node:path";
 import type { Readable } from "node:stream";
 import { getSystemErrorName } from "node:util";
-import { linuxCgroupHelper } from "./linux-cgroup-helper.js";
+import { adoptLinuxCgroupHelper, linuxCgroupHelper, linuxCgroupHelperPin, type LinuxCgroupHelperPin } from "./linux-cgroup-helper.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 
 export type ProviderProcessProofStandard = "linux-cgroup-v2" | "marker-parent-links";
@@ -252,7 +252,8 @@ function hasDelegation(mount: CgroupLocation, helper: string): boolean {
 
 let helperDataDirectory: string | undefined;
 
-function openCgroup(path: string, mount: CgroupLocation, bootId: string): {
+/** `adopted` reopens an existing, possibly populated cgroup, which must still be that directory. */
+function openCgroup(path: string, mount: CgroupLocation, bootId: string, adopted?: Readonly<LinuxCgroupIdentity>): {
   directoryFd: number; identity: Readonly<LinuxCgroupIdentity>; io: LinuxCgroupBoundaryIo;
 } {
   const directoryFd = openSync(path, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
@@ -272,9 +273,12 @@ function openCgroup(path: string, mount: CgroupLocation, bootId: string): {
       if (!match) throw new Error("unverifiable cgroup events");
       return match[1] === "1";
     };
-    if (populated()) throw new Error("new cgroup populated");
+    if (populated() && !adopted) throw new Error("new cgroup populated");
     const identity = Object.freeze({ kind: "linux-cgroup-v2" as const, bootId,
       mountRoot: mount.mountRoot, cgroupPath: posix.relative(mount.mountPoint, path), inode: initial.ino.toString() });
+    if (adopted && (identity.inode !== adopted.inode || identity.cgroupPath !== adopted.cgroupPath)) {
+      throw new Error("adopted cgroup identity changed");
+    }
     const io: LinuxCgroupBoundaryIo = {
       populated,
       term: () => {
@@ -375,6 +379,85 @@ export function providerContainmentIdentity(dataDirectory?: string): Readonly<Li
     report({ proofStandard: "marker-parent-links", reason: "cgroup-unavailable" });
     return undefined;
   }
+}
+
+/** Where a worker thread launches, as data. */
+export interface ProviderContainmentHandle {
+  mount: CgroupLocation;
+  bootId: string;
+  identity: Readonly<LinuxCgroupIdentity>;
+  unit?: Readonly<LinuxCgroupIdentity>;
+  helper: LinuxCgroupHelperPin;
+}
+
+export interface WorkerProviderContainment {
+  /** Ask again for each launch: the staged helper is verified, and replaced if it was cleaned away. */
+  handle(): ProviderContainmentHandle;
+  /** Remove the group if nothing runs in it. */
+  releaseIfEmpty(): boolean;
+  /** End everything in the group, for a worker that can no longer end it itself. */
+  terminate(): Promise<boolean>;
+}
+
+/** Give one worker thread its own group below the provider parent, so that whatever it launched can
+ * still be found and ended when the worker itself is gone. Leases record the provider parent, which
+ * contains the group. Null means this host has no containment. */
+export function createWorkerProviderContainment(): WorkerProviderContainment | null {
+  if (!providerContainmentIdentity() || !instance) return null;
+  const parent = instance;
+  parent.io.populated();
+  const directory = posix.join(parent.mount.directory, `worker-${randomUUID()}`);
+  mkdirSync(directory, { mode: 0o700 });
+  let opened: ReturnType<typeof openCgroup>;
+  try { opened = openCgroup(directory, parent.mount, parent.bootId); }
+  catch (error) { try { rmdirSync(directory); } catch { /* preserve evidence */ } throw error; }
+  let released = false;
+  const releaseIfEmpty = (): boolean => {
+    if (released) return true;
+    try { if (opened.io.populated()) return false; } catch { return false; }
+    // Launches normally remove their own leaves. A worker that died left them behind.
+    try {
+      for (const entry of readdirSync(directory, { withFileTypes: true })) {
+        if (!entry.isDirectory()) continue;
+        try { rmdirSync(posix.join(directory, entry.name)); } catch { /* it has children of its own */ }
+      }
+      opened.io.remove();
+    } catch { /* an empty group is harmless */ }
+    opened.io.close();
+    released = true;
+    process.off("exit", releaseIfEmpty);
+    return true;
+  };
+  // Before the parent's own exit hook, which can only remove a parent without children.
+  process.prependOnceListener("exit", releaseIfEmpty);
+  return {
+    handle: () => {
+      linuxCgroupHelper(helperDataDirectory);
+      return { mount: { ...parent.mount, directory }, bootId: parent.bootId, identity: opened.identity,
+        ...(parent.unit ? { unit: parent.unit } : {}), helper: linuxCgroupHelperPin()! };
+    },
+    releaseIfEmpty,
+    terminate: async () => {
+      if (releaseIfEmpty()) return true;
+      try { opened.io.kill(); } catch { return false; }
+      for (const deadline = opened.io.now() + 4_000; opened.io.now() < deadline; await opened.io.sleep(20)) {
+        if (releaseIfEmpty()) return true;
+      }
+      return false;
+    },
+  };
+}
+
+/** Launch from a worker thread inside the group the main thread made for it. A worker never selects
+ * containment itself: leases record the main thread's provider parent, so a second parent would hide
+ * live descendants from every later proof. The main thread keeps sole ownership of removing both. */
+export function adoptProviderContainment(handle: ProviderContainmentHandle | null): void {
+  if (handle) adoptLinuxCgroupHelper(handle.helper);
+  if (instance !== undefined) return;
+  if (!handle) { instance = null; return; }
+  const { io } = openCgroup(handle.mount.directory, handle.mount, handle.bootId, handle.identity);
+  instance = { mount: handle.mount, bootId: handle.bootId, identity: handle.identity, unit: handle.unit, io };
+  status = { proofStandard: "linux-cgroup-v2", reason: "available" };
 }
 
 export function prepareLinuxCgroupLaunch(): LinuxCgroupLaunch | undefined {
