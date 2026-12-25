@@ -287,12 +287,19 @@ test("a skipped merge-group gate leaves every disabled-gate measurement byte-for
       assert.deepEqual(withGate.metrics, without.metrics, `shape ${index} attempt metrics`);
     }
   }
-  // Baseline output includes timing quality, recomputed metrics and aggregation diagnosis.
+  // Baseline output includes timing quality, recomputed metrics and aggregation diagnosis. The
+  // boundary statements of #4559 are additive: without them the output is still exactly this.
+  const withoutBoundary = (text, json) => {
+    if (!json) return text.split("\n").filter((line) => !/^(Queue merges and removals are counted only|Windows collected without boundary records)/.test(line)).join("\n");
+    const { outsideWindow, ...rest } = JSON.parse(text);
+    assert.equal(outsideWindow.unrecordedWindows.length, rest.windows.length);
+    return JSON.stringify(rest, null, 2);
+  };
   const outputs = [];
   return Promise.all([["--json"], []].map(async (flags) => {
     const lines = [];
     assert.equal(await main(["--input", "docs/ci-baseline-2026-10-22.json", ...flags], { out: (line) => lines.push(line) }), 0);
-    outputs.push(createHash("sha256").update(lines.join("\n") + "\n").digest("hex"));
+    outputs.push(createHash("sha256").update(withoutBoundary(lines.join("\n"), flags.length > 0) + "\n").digest("hex"));
   })).then(() => assert.deepEqual(outputs.sort(), ["dcb84f4cf551dcef5de8dfc429c52a28695880442b1a2092ef6ace7234858d82",
     "df68c609335127194de1196e284659de83074a483e20164550012c4a5d66165e"].sort()));
 });
@@ -418,7 +425,7 @@ test("removal history is read page by page, and an unbounded history is marked i
 
 test("removals are filtered by instant, whatever offset the bounds are written in (#3343 review)", async () => {
   const api = async (path) => path === "/graphql" ? timeline([{ createdAt: "2026-10-14T05:30:00Z", reason: "checks_timed_out" }])
-    : path.includes("/workflows/") ? { total_count: 1, workflow_runs: [run(1, 5)] } : { jobs: [] };
+    : path.includes("/workflows/") ? { total_count: 1, workflow_runs: [{ ...run(1, 5), created_at: "2026-10-14T05:00:00Z" }] } : { jobs: [] };
   const offset = await collect(api, { repository, since: "2026-10-14T00:00:00-05:00", until: "2026-10-14T01:00:00-05:00", timeoutMinutes: 120 });
   assert.equal(offset.summary.timedOut.length, 1);
   const outside = await collect(api, { repository, since: "2026-10-14T00:00:00Z", until: "2026-10-14T05:29:59.999Z", timeoutMinutes: 120 });
@@ -582,6 +589,146 @@ test("combined reports deduplicate boundaries and compute percentiles from raw r
   const cohort = combined.summary.cohorts.find((row) => row.event === "merge_group" && row.attemptClass === "first");
   assert.deepEqual(cohort.measures.requiredMinutes, { measured: 4, median: 2, p90: 100, max: 100 });
   assert.throws(() => combineReports([report([], at(0)), { ...report([], at(1)), repository: "other/repo" }]));
+});
+
+// A fake GitHub for sliced collection. `now` hides events that have not happened yet, and the run
+// listing includes both ends of `created`, as GitHub's does.
+const added = (minute) => ({ __typename: "AddedToMergeQueueEvent", createdAt: at(minute) });
+const removed = (minute, reason) => ({ __typename: "RemovedFromMergeQueueEvent", createdAt: at(minute), reason });
+const merged = (minute) => ({ __typename: "MergedEvent", createdAt: at(minute), commit: { oid: "c".repeat(40) } });
+const queueApi = (pulls, now = Infinity) => {
+  const runs = Object.entries(pulls).flatMap(([number, { runs: starts }]) => starts.map((start, i) =>
+    ({ ...run(Number(number) * 100 + i, Number(number)), created_at: at(start), head_sha: "a".repeat(40) })));
+  const api = async (path, body) => {
+    api.calls++;
+    if (path === "/graphql") return timeline(pulls[body.variables.number].events.filter((event) => Date.parse(event.createdAt) <= Date.parse(at(0)) + now * 60_000 &&
+      (body.query.includes("MERGED_EVENT") || event.__typename === "RemovedFromMergeQueueEvent")));
+    if (path.includes("/workflows/")) {
+      const query = new URL(path, "https://x").searchParams;
+      const [since, until] = query.get("created").split("..").map(Date.parse);
+      const rows = query.get("event") === "merge_group" ? runs.filter((row) => Date.parse(row.created_at) >= since && Date.parse(row.created_at) <= until) : [];
+      return { total_count: rows.length, workflow_runs: rows };
+    }
+    if (path.includes("/jobs?")) return { total_count: 0, jobs: [] };
+    return runs.find((row) => row.id === Number(path.split("/").at(-3)));
+  };
+  api.calls = 0;
+  return api;
+};
+const slice = (api, since, until) => collectEvents(api, { repository, since: at(since), until: at(until), timeoutMinutes: 120 });
+const queueView = ({ removals, queueEpisodes, outsideWindow }) => {
+  const sorted = (rows) => rows.map((row) => JSON.stringify(row)).sort();
+  return { removals: sorted(removals), queueEpisodes: sorted(queueEpisodes), outsideRemovals: sorted(outsideWindow.removals),
+    outsideEpisodes: sorted(outsideWindow.queueEpisodes), stillQueued: sorted(outsideWindow.stillQueued), unrecorded: outsideWindow.unrecordedWindows };
+};
+const crossing = {
+  // Merges across the first edge, with the 'merged' removal that precedes it.
+  1: { runs: [50], events: [added(45), removed(66, "merged"), merged(67)] },
+  // Ejected across the first edge, never merged.
+  2: { runs: [55], events: [added(54), removed(70, "checks_timed_out")] },
+  // Ejected before it had a run, then run and merged in the next slice.
+  3: { runs: [75], events: [added(10), removed(20, "manual"), added(74), removed(89, "merged"), merged(90)] },
+  // Everything inside one slice, with a run in each of two slices.
+  4: { runs: [5, 65], events: [added(4), removed(30, "failed_checks"), added(64), removed(79, "merged"), merged(80)] },
+  // Starts in the first slice and merges in the third.
+  5: { runs: [58], events: [added(57), removed(130, "merged"), merged(131)] },
+  // Run, removal and merge exactly on a shared edge.
+  6: { runs: [60], events: [added(59), removed(120, "merged"), merged(120)] },
+  // Ends after everything collected here.
+  7: { runs: [170], events: [added(169), removed(200, "merged"), merged(201)] },
+};
+
+test("adjacent slices combine to the queue events of one unsliced collection, each exactly once (#4559)", async () => {
+  const whole = await slice(queueApi(crossing), 0, 180);
+  const slices = [await slice(queueApi(crossing), 0, 60), await slice(queueApi(crossing), 60, 120), await slice(queueApi(crossing), 120, 180)];
+  assert.deepEqual(whole.queueEpisodes.map((row) => row.pullRequest).sort(), [1, 3, 4, 5, 6]);
+  assert.equal(whole.removals.length, 8);
+  const combined = combineReports(slices);
+  assert.deepEqual(queueView(combined), queueView(whole));
+  assert.equal(combined.records.length, whole.records.length);
+  const episode = combined.queueEpisodes.filter((row) => row.pullRequest === 1);
+  assert.deepEqual(episode, [{ repository, pullRequest: 1, enteredAt: at(45), mergedAt: at(67), mergeSha: "c".repeat(40), minutes: 22, state: "measured" }]);
+  assert.deepEqual(combined.removals.filter((row) => row.pullRequest === 2), [{ repository, pullRequest: 2, at: at(70), reason: "checks_timed_out" }]);
+  // Order, stepwise combination and a repeated or overlapping slice change nothing.
+  for (const reports of [[...slices].reverse(), [combineReports(slices.slice(0, 2)), slices[2]], [slices[0], combineReports(slices.slice(1))],
+    [combineReports([slices[0], slices[2]]), slices[1]], [...slices, slices[0]], [...slices, await slice(queueApi(crossing), 30, 100)]])
+    assert.deepEqual(queueView(combineReports(reports)), queueView(whole));
+});
+
+test("one slice counts only its own window and names what crossed its edge, with no extra API calls (#4559)", async () => {
+  const api = queueApi(crossing);
+  const first = await slice(api, 0, 60);
+  assert.deepEqual(first.queueEpisodes, []);
+  assert.deepEqual(first.removals, [{ repository, pullRequest: 4, at: at(30), reason: "failed_checks" }]);
+  assert.deepEqual(first.outsideWindow.queueEpisodes.map((row) => row.pullRequest).sort(), [1, 4, 5]);
+  assert.deepEqual(first.outsideWindow.removals.map((row) => row.pullRequest).sort(), [1, 2, 4, 5]);
+  assert.match(markdown(first), /Outside the window, not counted: 3 merges and 4 removals of tracked pull requests \(#1, #2, #4, #5\)/);
+  // Three listings, then an attempt and its jobs per run, then one history per tracked pull request.
+  assert.equal(api.calls, 3 + 4 * 2 + 4);
+  // Combining a slice with itself, as a comparison does, never counts events outside its window.
+  assert.deepEqual(queueView(combineReports([first])), queueView(first));
+  assert.equal(compareReports(first, await slice(queueApi(crossing), 60, 120)).before.mergedQueueLatencyMinutes.measured, 0);
+});
+
+test("an entry that had not ended when its slice was collected is flagged until its outcome is known (#4559)", async () => {
+  const early = await slice(queueApi(crossing, 60), 0, 60);
+  assert.deepEqual(early.outsideWindow.stillQueued.map((row) => row.pullRequest), [1, 2, 5]);
+  const later = [await slice(queueApi(crossing), 60, 120), await slice(queueApi(crossing), 120, 180)];
+  const combined = combineReports([early, ...later]);
+  // The later slices never track these pull requests, so the loss is stated, not silent.
+  assert.deepEqual(combined.outsideWindow.stillQueued, early.outsideWindow.stillQueued);
+  assert.match(markdown(combined), /Still queued when collected: #1, #2, #5\./);
+  // Recollecting that one slice restores the unsliced result.
+  const whole = await slice(queueApi(crossing), 0, 180);
+  assert.deepEqual(queueView(combineReports([early, ...later, await slice(queueApi(crossing), 0, 60)])), queueView(whole));
+  // Between a 'merged' removal and its merge event the entry has not ended.
+  const between = await slice(queueApi(crossing, 66), 0, 60);
+  assert.ok(between.outsideWindow.removals.some((row) => row.pullRequest === 1 && row.reason === "merged"));
+  assert.ok(combineReports([between]).outsideWindow.stillQueued.some((row) => row.pullRequest === 1));
+  // A cut-short history is truncated, not evidence that an entry is still open.
+  const cut = await queueHistory(async () => timeline([added(0)], true, "next"), repository, 1);
+  assert.deepEqual([cut.truncated, cut.queuedSince], [true, null]);
+});
+
+test("an ejection that lands while a slice is being collected is recorded or flagged, never lost (#4559 review)", async () => {
+  // #2 is ejected at minute 70. Whatever number of history reads finished before that, the first
+  // slice must hold the removal or still list the entry as queued.
+  const reads = 2;
+  for (let before = 0; before <= reads; before++) {
+    const [early, late] = [queueApi(crossing, 69), queueApi(crossing)];
+    let histories = 0;
+    const api = (path, body) => (path === "/graphql" && body.variables.number === 2 && histories++ < before ? early : late)(path, body);
+    const first = await slice(api, 0, 60);
+    const combined = combineReports([first, await slice(queueApi(crossing), 60, 120)]);
+    const counted = combined.removals.filter((row) => row.pullRequest === 2).length;
+    const flagged = combined.outsideWindow.stillQueued.filter((row) => row.pullRequest === 2).length;
+    assert.equal(counted + flagged, 1, `${before} histories read before the ejection`);
+    assert.equal(counted, before === 0 ? 1 : 0);
+  }
+});
+
+test("reports without boundary records say so after combining (#4559)", async () => {
+  const [first, second] = [await slice(queueApi(crossing), 0, 60), await slice(queueApi(crossing), 60, 120)];
+  delete first.outsideWindow;
+  const combined = combineReports([first, second]);
+  assert.deepEqual(combined.outsideWindow.unrecordedWindows, first.windows);
+  assert.deepEqual(combineReports([combined, await slice(queueApi(crossing), 120, 180)]).outsideWindow.unrecordedWindows, first.windows);
+  assert.match(markdown(combined), /Windows collected without boundary records: 1\./);
+});
+
+test("the completed-run view uses half-open windows and records removals that cross them (#4559)", async () => {
+  const day = (since, until) => collect(queueApi(crossing), { repository, since: at(since), until: at(until), timeoutMinutes: 120 });
+  const whole = await day(0, 180), slices = [await day(0, 60), await day(60, 120), await day(120, 180)];
+  // The run on the shared edge belongs to the later slice only.
+  assert.deepEqual(slices.map((report) => report.metrics.filter((row) => row.pullRequest === 6).length), [0, 1, 0]);
+  assert.equal(slices.reduce((sum, report) => sum + report.metrics.length, 0), whole.metrics.length);
+  const id = (row) => `${row.pullRequest}/${row.at}/${row.reason}`;
+  const counted = slices.flatMap((report) => report.removals.map(id));
+  assert.equal(new Set(counted).size, counted.length);
+  const recorded = slices.flatMap((report) => report.outsideWindow.removals).filter((row) =>
+    Date.parse(row.at) >= Date.parse(at(0)) && Date.parse(row.at) < Date.parse(at(180))).map(id);
+  assert.deepEqual([...new Set([...counted, ...recorded])].sort(), whole.removals.map(id).sort());
+  assert.match(markdown(slices[0]), /Outside the window, not counted: 0 merges and 4 removals/);
 });
 
 test("before/after comparisons keep natural windows, outcomes and incomplete evidence separate", () => {

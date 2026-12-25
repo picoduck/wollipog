@@ -218,10 +218,26 @@ export async function listRemovals(api, repository, number) {
   return { nodes, truncated: true };
 }
 
+/**
+ * Whether an instant falls inside any of the windows. Windows are half-open (`since <= t < until`),
+ * so an event exactly on the edge two adjacent slices share belongs to the later one only.
+ */
+export const insideWindows = (windows) => (time) => windows.some((window) =>
+  Date.parse(time) >= Date.parse(window.since) && Date.parse(time) < Date.parse(window.until));
+
+/** Splits rows by whether their `key` time falls inside the windows, dropping none. */
+const partition = (rows, key, inside) =>
+  ({ within: rows.filter((row) => inside(row[key])), outside: rows.filter((row) => !inside(row[key])) });
+
+/** One row per identity; the last one wins. */
+const unique = (rows, identity) => [...new Map(rows.map((row) => [identity(row), row])).values()];
+
 export async function collect(api, { repository, since, until, timeoutMinutes, allEvents = false, assumedRate = null, browserShards = 5 }) {
   if (allEvents) return collectEvents(api, { repository, since, until, timeoutMinutes, assumedRate, browserShards });
   const { runs, truncated } = await listRuns(api, repository, since, until);
-  const ci = runs.filter((run) => run?.path === ".github/workflows/ci.yml" && run?.event === "merge_group");
+  // GitHub's `created` range includes both ends; the window excludes `until`.
+  const inside = insideWindows([{ since, until }]);
+  const ci = runs.filter((run) => run?.path === ".github/workflows/ci.yml" && run?.event === "merge_group" && inside(run.created_at));
   const metrics = await pool(ci, async (run) => {
     // The first attempt is the one the queue waited on. A rerun copies the earlier attempt's
     // finished jobs with new creation times, so its timeline cannot be read as waits.
@@ -229,16 +245,16 @@ export async function collect(api, { repository, since, until, timeoutMinutes, a
     return { ...runMetrics(run, jobsTruncated ? [] : jobs), jobsTruncated };
   });
   const pullRequests = [...new Set(metrics.map((metric) => metric.pullRequest).filter((n) => n !== null))].sort((a, b) => a - b);
-  const [from, to] = [Date.parse(since), Date.parse(until)];
   let removalsTruncated = false;
-  const removals = (await pool(pullRequests, async (number) => {
+  const history = (await pool(pullRequests, async (number) => {
     const { nodes, truncated: partial } = await listRemovals(api, repository, number);
     removalsTruncated ||= partial;
-    return nodes
-      .filter((node) => Date.parse(node?.createdAt) >= from && Date.parse(node.createdAt) <= to)
-      .map((node) => ({ pullRequest: number, at: node.createdAt, reason: node.reason }));
+    return nodes.map((node) => ({ pullRequest: number, at: node.createdAt, reason: node.reason }));
   })).flat().sort((a, b) => Date.parse(a.at) - Date.parse(b.at));
-  return { repository, since, until, truncated, removalsTruncated, metrics, summary: summarize(metrics, removals, timeoutMinutes) };
+  const removals = partition(history, "at", inside);
+  return { repository, since, until, truncated, removalsTruncated, metrics, removals: removals.within,
+    // Removals of tracked pull requests that fall in a neighbouring slice, which may not track them.
+    outsideWindow: { removals: removals.outside }, summary: summarize(metrics, removals.within, timeoutMinutes) };
 }
 
 export function outcome(item) {
@@ -406,13 +422,14 @@ export function eventSummary(records, assumedRate = null) {
 
 export async function collectEvents(api, { repository, since, until, timeoutMinutes, assumedRate = null, browserShards = 5 }) {
   const windows = [{ since, until }];
+  const inside = insideWindows(windows);
   const listings = await Promise.all(["pull_request", "merge_group", "push"].map(async (event) => {
     const listing = await listRuns(api, repository, since, until, event, false);
     return { event, ...listing };
   }));
   const runs = [...new Map(listings.flatMap((listing) => listing.runs).filter((run) =>
     run.path === ".github/workflows/ci.yml" && (run.event !== "push" || run.head_branch === "main") &&
-    Date.parse(run.created_at) >= Date.parse(since) && Date.parse(run.created_at) < Date.parse(until))
+    inside(run.created_at))
     .map((run) => [run.id, run])).values()];
   const records = (await pool(runs, async (run) => {
     const attempts = [];
@@ -427,21 +444,25 @@ export async function collectEvents(api, { repository, since, until, timeoutMinu
   })).flat();
   const removals = [];
   const queueEpisodes = [];
+  const stillQueued = [];
   let removalsTruncated = false;
   for (const number of [...new Set(records.filter((row) => row.event === "merge_group").map((row) => row.pullRequest).filter(Boolean))]) {
-    const listing = await listRemovals(api, repository, number);
-    removalsTruncated ||= listing.truncated;
-    removals.push(...listing.nodes.filter((node) => Date.parse(node.createdAt) >= Date.parse(since) && Date.parse(node.createdAt) < Date.parse(until))
-      .map((node) => ({ repository, pullRequest: number, at: node.createdAt, reason: node.reason })));
+    // Removals, merges and the open entry come from one read, so an event cannot fall between two.
     const history = await queueHistory(api, repository, number);
     removalsTruncated ||= history.truncated;
-    queueEpisodes.push(...history.episodes.filter((episode) => Date.parse(episode.mergedAt) >= Date.parse(since) &&
-      Date.parse(episode.mergedAt) < Date.parse(until)));
+    removals.push(...history.removals);
+    queueEpisodes.push(...history.episodes);
+    if (history.queuedSince !== null) stillQueued.push({ repository, pullRequest: number, enteredAt: history.queuedSince });
   }
+  const removed = partition(removals, "at", inside), merged = partition(queueEpisodes, "mergedAt", inside);
   return { schemaVersion: 2, repository, windows, collectedAt: new Date().toISOString(), timeoutMinutes,
     pagination: listings.map(({ event, truncated }) => ({ event, truncated, maxPages: MAX_PAGES })),
     attemptsTruncated: runs.some((run) => run.run_attempt > MAX_PAGES), removalsTruncated,
-    records, removals, queueEpisodes, assumedRate, summary: eventSummary(records, assumedRate) };
+    records, removals: removed.within, queueEpisodes: merged.within,
+    // Only the slice a pull request's merge-group run started in tracks it, so only that slice sees
+    // its events across an edge. They are recorded here for combineReports and never counted alone.
+    outsideWindow: { removals: removed.outside, queueEpisodes: merged.outside, stillQueued, unrecordedWindows: [] },
+    assumedRate, summary: eventSummary(records, assumedRate) };
 }
 
 export const QUEUE_HISTORY_QUERY = `query($owner:String!, $repo:String!, $number:Int!, $after:String) {
@@ -457,7 +478,7 @@ export const QUEUE_HISTORY_QUERY = `query($owner:String!, $repo:String!, $number
 
 export async function queueHistory(api, repository, number) {
   let after = null, enteredAt = null, truncated = true;
-  const episodes = [];
+  const episodes = [], removals = [];
   for (let page = 1; page <= MAX_PAGES; page++) {
     const [owner, repo] = repository.split("/");
     const body = await api("/graphql", { query: QUEUE_HISTORY_QUERY, variables: { owner, repo, number, after } });
@@ -466,6 +487,7 @@ export async function queueHistory(api, repository, number) {
       throw new ReportError("Unreadable queue history");
     for (const node of items.nodes) {
       if (node.__typename === "AddedToMergeQueueEvent") enteredAt = node.createdAt;
+      if (node.__typename === "RemovedFromMergeQueueEvent") removals.push({ repository, pullRequest: number, at: node.createdAt, reason: node.reason });
       // A successful queue merge can emit its 'merged' removal one second before MergedEvent.
       if (node.__typename === "RemovedFromMergeQueueEvent" && node.reason !== "merged") enteredAt = null;
       if (node.__typename === "MergedEvent") {
@@ -479,7 +501,8 @@ export async function queueHistory(api, repository, number) {
     if (typeof items.pageInfo.endCursor !== "string") throw new ReportError("Unreadable queue history");
     after = items.pageInfo.endCursor;
   }
-  return { episodes, truncated };
+  // An entry that has not ended yet can end inside a later window. A cut-short history cannot tell.
+  return { episodes, removals, truncated, queuedSince: truncated ? null : enteredAt };
 }
 
 /** Fetch at most 16 MiB per explicitly selected job, projecting marker lines in memory only. */
@@ -584,6 +607,34 @@ export function reprojectAttempt(row) {
   return { ...row, aggregation: fresh.aggregation, metrics: fresh.metrics, jobs: fresh.jobs.map((job, i) => ({ ...row.jobs[i], ...job })) };
 }
 
+/**
+ * Every slice's queue events, plus those another slice recorded outside its own window that fall
+ * inside a combined one, each counted once. The rest stays recorded, so combining a combined
+ * report again gives the same result as combining all slices at once.
+ */
+function combineQueue(reports, windows) {
+  const inside = insideWindows(windows);
+  const merge = (field, key, identity) => {
+    const crossing = partition(reports.flatMap((report) => report.outsideWindow?.[field] ?? []), key, inside);
+    return { counted: unique([...reports.flatMap((report) => report[field] ?? []), ...crossing.within], identity),
+      outside: unique(crossing.outside, identity) };
+  };
+  const removals = merge("removals", "at", (row) => `${row.repository}/${row.pullRequest}/${row.at}/${row.reason}`);
+  const episodes = merge("queueEpisodes", "mergedAt", (row) => `${row.repository}/${row.pullRequest}/${row.mergedAt}`);
+  // A merge or an ejection ends an entry. The 'merged' removal just before a merge does not.
+  const ends = [...[...episodes.counted, ...episodes.outside].map((row) => ({ ...row, at: row.mergedAt })),
+    ...[...removals.counted, ...removals.outside].filter((row) => row.reason !== "merged")];
+  const stillQueued = unique(reports.flatMap((report) => report.outsideWindow?.stillQueued ?? []),
+    (row) => `${row.repository}/${row.pullRequest}/${row.enteredAt}`)
+    .filter((entry) => !ends.some((end) => end.repository === entry.repository && end.pullRequest === entry.pullRequest &&
+      Date.parse(end.at) > Date.parse(entry.enteredAt)));
+  return { removals: removals.counted, queueEpisodes: episodes.counted, outsideWindow: {
+    removals: removals.outside, queueEpisodes: episodes.outside, stillQueued,
+    // Reports collected before #4559 recorded nothing outside their window. Say so, rather than
+    // let the absence read as "nothing crossed this edge".
+    unrecordedWindows: reports.flatMap((report) => report.outsideWindow ? report.outsideWindow.unrecordedWindows : report.windows) } };
+}
+
 /** Recompute cohort percentiles from deduplicated raw attempts, never daily percentiles. */
 export function combineReports(reports) {
   if (!reports.length || reports.some((report) => report.schemaVersion !== 2 || report.repository !== reports[0].repository))
@@ -593,14 +644,24 @@ export function combineReports(reports) {
   const sorted = [...reports].sort((a, b) => Date.parse(a.collectedAt) - Date.parse(b.collectedAt));
   const records = [...new Map(sorted.flatMap((report) => report.records)
     .map((row) => [`${row.repository}/${row.runId}/${row.attempt}`, reprojectAttempt(row)])).values()];
-  const removals = [...new Map(sorted.flatMap((report) => report.removals)
-    .map((row) => [`${row.repository}/${row.pullRequest}/${row.at}/${row.reason}`, row])).values()];
-  const queueEpisodes = [...new Map(sorted.flatMap((report) => report.queueEpisodes ?? [])
-    .map((row) => [`${row.repository}/${row.pullRequest}/${row.mergedAt}`, row])).values()];
-  return { ...sorted.at(-1), windows: reports.flatMap((report) => report.windows), records, removals, queueEpisodes,
+  const windows = reports.flatMap((report) => report.windows);
+  return { ...sorted.at(-1), windows, records, ...combineQueue(sorted, windows),
     pagination: reports.flatMap((report) => report.pagination),
     attemptsTruncated: reports.some((report) => report.attemptsTruncated),
     removalsTruncated: reports.some((report) => report.removalsTruncated), summary: eventSummary(records, reports[0].assumedRate ?? null) };
+}
+
+const pullRequestList = (rows) => [...new Set(rows.map((row) => row.pullRequest))].sort((a, b) => a - b).map((n) => `#${n}`).join(", ");
+
+/** What the queue counts leave out at the window's edges, so an exclusion is never silent. */
+function boundaryNotes(outsideWindow) {
+  const { removals = [], queueEpisodes = [], stillQueued = [], unrecordedWindows = [] } = outsideWindow ?? {};
+  const crossing = [...queueEpisodes, ...removals];
+  return [
+    ...(crossing.length ? [`Outside the window, not counted: ${queueEpisodes.length} merges and ${removals.length} removals of tracked pull requests (${pullRequestList(crossing)}). Combine the adjacent slices to count them.`] : []),
+    ...(stillQueued.length ? [`Still queued when collected: ${pullRequestList(stillQueued)}. Recollect after these entries end, or their outcome can be missing from a later slice.`] : []),
+    ...(unrecordedWindows.length ? [`Windows collected without boundary records: ${unrecordedWindows.length}. Queue events that cross their edges can be missing. Collect them again to be exact.`] : []),
+  ];
 }
 
 const fixed = (value) => value === null ? "—" : value.toFixed(1);
@@ -655,6 +716,7 @@ export function markdown(report) {
     "",
     "Times run from the run's creation, which can lag the queue entry; the queue's own window starts at the entry.",
     "Removals are counted only for pull requests with a merge-group run created in the window.",
+    ...boundaryNotes(report.outsideWindow),
   ];
   return lines.join("\n");
 }
@@ -671,6 +733,8 @@ export function eventMarkdown(report) {
     `Required aggregation: ${Object.entries(aggregationSummary(report.records)).map(([state, count]) => `${state} ${count}`).join(", ")}.`,
     ...report.records.filter((row) => row.aggregation?.state === "absent").map((row) =>
       `- run ${row.runId}, attempt ${row.attempt}: absent (terminal-run-without-aggregate). Investigate using docs/ci-aggregation.md; missing results never authorize merging.`),
+    "Queue merges and removals are counted only for pull requests with a merge-group run created in a collected window.",
+    ...boundaryNotes(report.outsideWindow),
     "Billing unavailable. Validation lag not yet measurable (#3631/#3632). Historical per-test timing requires the safe log projection.",
     ...(report.comparison ? ["", "Before/after natural-window comparison:", "```json", JSON.stringify(report.comparison, null, 2), "```"] : []),
   ].join("\n");
