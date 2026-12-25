@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, relative } from "node:path";
+import { isAbsolute, join, relative } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import type { HostAdminDoctorView } from "@wollipog/protocol";
@@ -24,8 +24,9 @@ test("a control plane without a usable bundle explains WOLLIPOG_WEB_DIST, and fo
   const temp = mkdtempSync(join(tmpdir(), "wollipog-web-dist-"));
   const database = join(temp, "control-plane.db");
   const owner = loadOrCreateLocalDeviceToken(defaultLocalDeviceTokenPath(database));
-  // The release archive's layout: one top-level `web/` directory.
-  const extracted = join(temp, "extracted");
+  // The release archive's layout: one top-level `web/` directory. It lives in this package's ignored
+  // node_modules because Windows has no relative path to a temporary directory on another drive.
+  const extracted = mkdtempSync(join(SOURCE_DIR, "..", "node_modules", ".web-dist-test-"));
   mkdirSync(join(extracted, "web"), { recursive: true });
   writeFileSync(join(extracted, "web", "index.html"), "<!doctype html><html><head></head><body>dashboard</body></html>");
 
@@ -33,6 +34,7 @@ test("a control plane without a usable bundle explains WOLLIPOG_WEB_DIST, and fo
   t.after(async () => {
     await cp?.stop();
     rmSync(temp, { recursive: true, force: true });
+    rmSync(extracted, { recursive: true, force: true });
   });
   const env = { ...process.env };
   for (const key of Object.keys(env)) if (/^(WOLLIPOG_|MAM_|CONTROL_PLANE_|RUNNER_)/u.test(key)) delete env[key];
@@ -63,7 +65,9 @@ test("a control plane without a usable bundle explains WOLLIPOG_WEB_DIST, and fo
   await cp.stop();
 
   // Relative on purpose: the static server refuses a relative root, which used to stop startup.
-  cp = await launch(relative(SOURCE_DIR, join(extracted, "web")));
+  const override = relative(SOURCE_DIR, join(extracted, "web"));
+  assert.equal(isAbsolute(override), false);
+  cp = await launch(override);
   const served = await fetch(`${cp.origin}/`);
   assert.equal(served.status, 200);
   assert.match(await served.text(), /dashboard/u);

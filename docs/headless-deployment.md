@@ -202,8 +202,9 @@ $env:WOLLIPOG_WEB_DIST = "$PWD\web"   # optional while web\ is beside the execut
 The control plane listens on `http://127.0.0.1:4317` unless `CONTROL_PLANE_HOST` or
 `CONTROL_PLANE_PORT` says otherwise. In an interactive terminal it prints a link to pair your
 browser. To print the link again, run the same executable with `--print-pair-url` and the same
-`CONTROL_PLANE_*` settings. The exposure and backup advice on this page applies to a directly started
-control plane too.
+`CONTROL_PLANE_*` settings. That link always uses `127.0.0.1` and `CONTROL_PLANE_PORT`, so if you let
+the system choose a port with `CONTROL_PLANE_PORT=0`, pass the port from the startup log instead. The
+exposure and backup advice on this page applies to a directly started control plane too.
 
 ### Check the Dashboard Bundle
 
@@ -212,12 +213,16 @@ The startup log says `serving the web app from <directory>` when a bundle was fo
 `GET /` returns 404. `wollipog admin status` and `wollipog admin doctor` report the same state.
 
 `WOLLIPOG_WEB_DIST` must name the directory that directly contains `index.html`: the extracted `web/`
-directory, not the archive or the directory you extracted it into. A directory that also contains
-`package.json` or `src/` is treated as source code and skipped. An unusable value does not stop
-startup: the control plane goes on to a `web/` directory beside the executable and then to
+directory, not the archive or the directory you extracted it into. A directory without `index.html`, or
+one that also contains `package.json` or `src/` (source code), is skipped without stopping startup: the
+control plane goes on to a `web/` directory beside the executable and then to
 [source-checkout locations](./device-auth.md#serving-the-web-app), so check the directory named in the
-log. The bundle is looked up once, at startup; restart the control plane after changing it. Use the
-bundle from the same release as the executable, and replace both together when you upgrade.
+log. Only the presence of those files is checked. The account that runs the control plane must also be
+able to read the bundle; if it cannot read `index.html`, `GET /` returns 404 although the log names the
+directory.
+
+The bundle is looked up once, at startup; restart the control plane after changing it. Use the bundle
+from the same release as the executable, and replace both together when you upgrade.
 
 ## Operate
 
