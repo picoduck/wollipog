@@ -5,6 +5,8 @@ export function providerInstallationState(agent: AgentDefinition): ProviderReadi
   const capability = agent.codexAppServer ?? agent.claudeCode;
   if (!capability) return "unknown";
   if (capability.failure?.retryable || ["probe_timeout", "probe_failed"].includes(capability.failure?.code ?? "")) return "unknown";
+  // Codex answered without a version Wollipog can read, so nothing proves it incompatible.
+  if (agent.codexAppServer?.failure?.code === "version_unverified" && !agent.codexAppServer.installedVersion) return "unknown";
   // unsupported_mode can be a missing host prerequisite (notably Windows Git Bash). An update
   // is not proved to fix that; retain the runner's actionable detail without guessing from prose.
   if (agent.claudeCode?.failure?.code === "unsupported_mode") return "unknown";

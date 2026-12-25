@@ -564,6 +564,7 @@ function modelDiscoveryKey(agent: AgentDefinition): string {
     contextKey,
     agent.version ?? "unknown-version",
     agent.command,
+    agent.installation?.targetIdentity,
     agent.env.HOME, agent.env.CODEX_HOME, agent.env.CLAUDE_CONFIG_DIR,
     ...(agent.args ?? []),
   ]);

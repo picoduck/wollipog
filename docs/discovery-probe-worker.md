@@ -50,9 +50,12 @@ A probe ends with a typed `ProbeReport` (`probe-exec.ts`). `run()` returns it as
 | `cancelled` | The runner stopped discovery first, whatever the process then answered or returned. |
 | `worker_failed` | The worker died or was given up, or no worker could take the probe. No process result was observed. |
 
-`worker_failed` says nothing about the command, not even that it was slow. If a lookup ends this way and
-finds nothing, discovery reports that the harness could not be checked and that a retry is possible. It
-does not report it as missing.
+Only `completed` with an exit code is an answer, whatever the code. Any other outcome, and a process that
+a signal ended, says nothing about the command. A lookup without an answer uses what the same lookup
+answered last, because discovery inspects and probes every path and distribution again anyway. If there
+is no earlier answer and nothing is found, discovery reports that the harness could not be checked. It
+does not report it as missing. A lookup whose own command does not exist, such as `wsl.exe` on a computer
+without WSL, has answered.
 
 `executionMs` covers the process only. `deliveryDelayMs` is how long the finished result waited for
 the main thread, and never affects the outcome.
@@ -60,6 +63,39 @@ the main thread, and never affects the outcome.
 The runner logs a `discovery_probe` event for every outcome other than an ordinary success, and for
 any delivery delay of at least one second. It names the harness from a fixed list, or `other`. It
 never contains a path, argument, environment value or output.
+
+## Checks Without an Answer
+
+A discovery pass puts each Codex installation in one of these states:
+
+| State | When | Shown As |
+| --- | --- | --- |
+| Verified | The version and App Server checks answered, and both fit. | Ready |
+| Kept | A check got no answer, but the same installation was verified before. | Checking Again. It stays usable. |
+| Unchecked | A check got no answer, and there is nothing to keep. | Unavailable, with what to do |
+| Unknown | Codex answered with a version that Wollipog cannot read. | Unavailable, with what to do |
+| Incompatible | An answer proves it: an old version, no App Server, or another contract. | Update Required |
+| Missing | The lookups answered and found nothing. | Not Installed |
+
+An answer that proves an installation incompatible counts even if another check got none.
+
+**Retries.** After a pass in which a Claude Code or Codex check got no answer, `DiscoveryCoordinator` runs
+another one after 2, 5 and 15 seconds. After that the ordinary pass every five minutes goes on, each with
+a new series. A retry waits while a harness update runs, and stopping the runner cancels it.
+
+**Kept results.** `CodexVerifications` (`codex-verifications.ts`) holds what the previous pass verified or
+kept, for three passes in a row without an answer. It is in memory only. Any of these ends it:
+
+- the executable or what launches it changed. In WSL, where the launch identity holds only paths, the
+  file's metadata is compared too, and nothing is kept if it cannot be read
+- `HOME` or `CODEX_HOME` changed, or provider-HOME admission refused the check
+- a check answered with another version, or proved Codex incompatible
+- Codex is signed out. A sign-in check without an answer is reported as unknown, not as signed in
+
+A kept result grants nothing. Provider-HOME admission, authentication and the launch checks run as always,
+and it does not count as proof for recovering an interrupted npm update. Its models come from a live
+query, or are the last list from the same installation, version and HOME. Without either it lists none, and
+never the built-in catalog.
 
 ## Ownership and Cleanup
 
@@ -106,9 +142,6 @@ as incomplete. That keeps every provider-HOME lease held.
 
 A stray promise rejection does not end the worker. Like an exception, it is logged only by its type.
 
-If the lookup for WSL distributions is lost this way, discovery uses those that were found last. Each one
-is still probed, so one that is gone is not reported as working. A lookup that finds none clears them.
-
 **Limits**, compared with discovery on the main thread, before there was a worker:
 
 | Limit | Before |
@@ -121,7 +154,9 @@ is still probed, so one that is gone is not reported as working. A lookup that f
 | A WSL group is signalled by its number, and more than once if two cleanups overlap. If the number belongs to another group by then, that one is signalled. This holds for ordinary WSL sessions too. | The same. |
 | If the `wsl.exe` relay of an interactive probe exits by itself, its group is not ended. | The same. |
 | A WSL group that could not be signalled is reported as ended. This holds for ordinary WSL sessions too. | The same. |
-| If the first lookup for WSL distributions is lost, none are shown until the next discovery. | Different. |
+| If the first lookup for WSL distributions is lost, none are shown until a retry finds them. | Different. |
+| If inspecting an installation in WSL gets no answer, that installation is missing from the pass, and nothing is kept for it. A retry follows. | The same, without the retry. |
+| A discovery pass that itself fails schedules no retry. The next one is the ordinary pass. | The same. |
 
 The tests are in `probe-worker-recovery.test.ts`, `probe-worker.test.ts`, `probe-worker.wsl.test.ts` and
 `linux-cgroup.test.ts`.

@@ -9,7 +9,8 @@ import { setTimeout as delay } from "node:timers/promises";
 import type { Worker } from "node:worker_threads";
 import { crashableProbeWorker, heldProbeWorker, probeWorkerAfter } from "../test-support/probe-worker.js";
 import { createProbeWorker, DiscoveryProbeError, DiscoveryProbeHost } from "./probe-worker-client.js";
-import { lookupLost, wslDistrosFrom } from "./resolve.js";
+import type { ProbeReport } from "./probe-exec.js";
+import { answerOf, lookupLost, wslDistrosFrom } from "./resolve.js";
 
 // What becomes of a worker's probes and processes when it crashes, is stuck, or dies.
 // See docs/discovery-probe-worker.md.
@@ -356,11 +357,17 @@ test("a stray rejection in the worker ends neither the worker nor its probes", {
 });
 
 test("a lost lookup for WSL distributions keeps those that were found last", () => {
-  const answer = (outcome: "completed" | "worker_failed", code: number, stdout = "") => wslDistrosFrom({ code, stdout, stderr: "",
-    probe: { outcome, exitCode: code, executionMs: 0, deliveryDelayMs: 0 } });
+  let losses = 0;
+  const answer = (outcome: ProbeReport["outcome"], code: number | null, stdout = "") => wslDistrosFrom(answerOf("wsl-list-test",
+    { code: code ?? 1, stdout, stderr: "", probe: { outcome, exitCode: code, executionMs: 0, deliveryDelayMs: 0 } }, () => { losses += 1; }));
   assert.deepEqual(answer("worker_failed", 1), [], "nothing is known yet");
   assert.deepEqual(answer("completed", 0, "\uFEFFUbuntu 24\r\ndocker-desktop\r\nDebian\r\n"), ["Ubuntu 24", "Debian"]);
   assert.deepEqual(answer("worker_failed", 1), ["Ubuntu 24", "Debian"]);
+  assert.deepEqual(answer("timed_out", null), ["Ubuntu 24", "Debian"]);
+  assert.deepEqual(answer("completed", null), ["Ubuntu 24", "Debian"], "a signal ended it");
+  assert.equal(losses, 4);
   assert.deepEqual(answer("completed", 0), []);
   assert.deepEqual(answer("worker_failed", 1), [], "an empty answer is an answer");
+  assert.equal(lookupLost({ code: 1, stdout: "", stderr: "", errorCode: "ENOENT",
+    probe: { outcome: "spawn_failed", exitCode: null, executionMs: 0, deliveryDelayMs: 0 } }), false, "a host without WSL answers too");
 });

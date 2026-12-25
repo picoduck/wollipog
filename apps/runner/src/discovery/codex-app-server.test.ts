@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import type { ProbeReport } from "./probe-exec.js";
 import {
   CODEX_APP_SERVER_CONTRACT_FINGERPRINT,
   MIN_VERIFIED_CODEX_DEVICE_LOGIN_VERSION,
@@ -140,4 +141,27 @@ test("only a host user-namespace denial marks a supported Codex unsupported (#38
   // An installation that is already unsupported keeps its own reason.
   const old = interpretCodexAppServerProbe("0.100.0", { code: 0, stdout: compatibleHelp, stderr: "" });
   assert.deepEqual(applyCodexCommandSandboxProbe(old, denied), old);
+});
+
+test("a check without an answer never outweighs one that proves Codex incompatible", () => {
+  const probe = (outcome: ProbeReport["outcome"], exitCode: number | null) => ({ outcome, exitCode, executionMs: 0, deliveryDelayMs: 0 });
+  const answered = { code: 0, stdout: "", stderr: "", probe: probe("completed", 0) };
+  const help = { ...answered, stdout: compatibleHelp };
+  const hung = { code: 1, stdout: "", stderr: "", timedOut: true, probe: probe("timed_out", null) };
+  const killed = { code: 1, stdout: "", stderr: "", probe: probe("completed", null) };
+  const refused = { code: 2, stdout: "", stderr: "", probe: probe("completed", 2) };
+  const code = (version: string | undefined, helpProbe: typeof help, versionProbe: typeof help) =>
+    interpretCodexAppServerProbe(version, helpProbe, versionProbe).failure?.code;
+  assert.equal(code(undefined, help, hung), "probe_timeout");
+  assert.equal(code(undefined, help, killed), "probe_failed", "a signal is no answer");
+  assert.equal(code("0.178.0", killed, answered), "probe_failed");
+  assert.equal(code(undefined, killed, hung), "probe_failed");
+  assert.equal(code("0.100.0", hung, answered), "version_unverified");
+  assert.equal(code(undefined, refused, hung), "app_server_unavailable");
+  assert.equal(code(undefined, { ...answered, stdout: "usage: other" }, hung), "contract_mismatch");
+  // An exit code or a text without a version is an answer, which leaves the compatibility unknown.
+  for (const [version, versionProbe] of [[undefined, refused], ["nightly", answered]] as const) {
+    const unknown = interpretCodexAppServerProbe(version, help, versionProbe);
+    assert.deepEqual([unknown.failure?.code, unknown.failure?.retryable, unknown.installedVersion], ["version_unverified", false, undefined]);
+  }
 });

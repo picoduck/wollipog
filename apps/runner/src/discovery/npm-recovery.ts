@@ -270,7 +270,7 @@ export class NpmRecovery {
                 a.bin === "codex" && a.installation?.id === r.installation && a.installation.path === r.path);
               if (!fresh?.installation?.targetIdentity || fresh.version !== expected.version ||
                   fresh.command !== join(r.prefix, "bin/node") || fresh.args.length !== 1 || fresh.args[0] !== r.path ||
-                  fresh.codexAppServer?.status !== "supported" ||
+                  fresh.codexAppServer?.status !== "supported" || fresh.codexAppServer.revalidation ||
                   !launchTargetStillMatches(fresh, { kind: "native" }, fresh.installation.targetIdentity) ||
                   !same(root, expected) || !allowed()) throw new Error("Rediscovery failed");
               if (expected === r.previous) this.retire(r);

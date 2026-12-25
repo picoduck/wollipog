@@ -1,7 +1,7 @@
 /** Pure helpers for the "Add a runner" onboarding flow (no DOM, unit-tested). */
 
 import { CODEX_EXEC_RETIRED_CONFIG_REASON, isRetiredCodexExec, type AgentDefinition, type RunnerView } from "@wollipog/protocol";
-import { agentContextLabel, agentDisplayName, agentDriverLabel, agentStatus, type AgentStatus } from "./agent-presentation.js";
+import { agentContextLabel, agentDisplayName, agentDriverLabel, agentStatus, codexVersionUnknown, type AgentStatus } from "./agent-presentation.js";
 import { codexUpgradeGuidance } from "./runners.js";
 
 export interface RunnerConfigWorkspaceOption {
@@ -123,7 +123,7 @@ function agentProblem(agent: AgentDefinition, os: RunnerView["os"]): { detail: s
     if (agent.codexAppServer?.status === "unsupported") {
       // A check that timed out or could not run is fixed by rediscovering, not by an upgrade.
       const failure = agent.codexAppServer.failure;
-      return failure?.retryable
+      return failure && (failure.retryable || codexVersionUnknown(agent))
         ? { detail: failure.message }
         : { detail: `${label} needs a Codex version with interactive support. ${codexUpgradeGuidance(agent, os)}` };
     }

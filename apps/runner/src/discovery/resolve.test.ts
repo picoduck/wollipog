@@ -243,3 +243,23 @@ test("wslInspectArgs: the inspected path rides as a positional arg, never inside
   assert.equal(args[6], "sh"); // $0 placeholder
   assert.equal(args[7], hostile);
 });
+
+test("the WSL inspection's fingerprint changes when the file behind the same path is replaced", {
+  skip: platform() === "win32" && "runs the WSL script in a POSIX shell",
+}, async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "wollipog-wsl-stat-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const file = join(root, "codex"), link = join(root, "link");
+  const inspect = async (path: string) => {
+    const [command, ...args] = wslInspectArgs("Ubuntu", path).slice(3);
+    return (await run(command!, args)).stdout.split("\n").filter((line) => line.startsWith("STAT:")).join();
+  };
+  writeFileSync(file, "#!/bin/sh\necho 1\n");
+  symlinkSync(file, link);
+  const before = await inspect(link);
+  assert.match(before, /^STAT:\d+:\d+:/u);
+  assert.equal(await inspect(link), before);
+  writeFileSync(`${file}.new`, "#!/bin/sh\necho 2\n");
+  renameSync(`${file}.new`, file);
+  assert.notEqual(await inspect(link), before);
+});

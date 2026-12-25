@@ -17,7 +17,7 @@ import {
 } from "./review-sessions.js";
 import { configuredSessionWritableGrants, explainSessionWritableRefusal, SessionWritableRootError } from "./review-trust.js";
 import type { SessionMeta } from "./session-store.js";
-import { DiscoveryRecovery, DISCOVERY_RECOVERY_DELAY_MS } from "./discovery-recovery.js";
+import { DiscoveryRecovery, DISCOVERY_RECOVERY_DELAYS_MS } from "./discovery-recovery.js";
 import { probeClaudeCode, applyClaudeAgentEnvironment } from "./discovery/claude-code.js";
 
 const rootUid = statSync("/").uid;
@@ -365,7 +365,7 @@ test("automatic discovery recovery restores review admission without a manual Cl
   };
   await discover();
   assert.deepEqual(f.launcher.capability(agents, "linux")?.reviewers, []);
-  t.mock.timers.tick(DISCOVERY_RECOVERY_DELAY_MS);
+  t.mock.timers.tick(DISCOVERY_RECOVERY_DELAYS_MS[0]);
   await pending;
   assert.deepEqual(f.launcher.capability(agents, "linux")?.reviewers, [{ harness: "claude-code", agentId: "claude" }]);
   t.mock.timers.reset();

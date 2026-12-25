@@ -300,6 +300,7 @@ import {
 } from "./control-plane-transport.js";
 import {
   discoverAgents,
+  endSignedOutRevalidation,
   enrichAgentModels,
   enrichModelsForProjectedAvailability,
   mergeAgents,
@@ -307,6 +308,7 @@ import {
   probeConfiguredPiAgents,
 } from "./discovery/discover.js";
 import { claudeCodeCapabilitiesForControlPlane } from "./discovery/claude-code.js";
+import { CodexVerifications } from "./discovery/codex-verifications.js";
 import { invalidateStaleNativeInstallation, staleNativeInstallationKey } from "./discovery/stale-installation.js";
 import {
   prepareClaudeSlashCommandCatalog,
@@ -2609,8 +2611,9 @@ const DISCOVERY_REFRESH_MS = 5 * 60_000;
 let discoveryTimer: ReturnType<typeof setInterval> | null = null;
 const npmRecovery = new NpmRecovery({ dataDir: config.dataDir, ownerHash: dataDirLease.ownerHash, runnerId: config.runnerId, log });
 const harnessUpdater = new HarnessUpdater(npmRecovery);
+const codexVerifications = new CodexVerifications();
 const discoveryCoordinator = new DiscoveryCoordinator(discoverAndPublish, log,
-  (error) => log(`discovery failed: ${(error as Error).message}`));
+  (error) => log(`discovery failed: ${(error as Error).message}`), () => harnessUpdater.running);
 
 function publishSubscriptionUsageInventory(refresh: boolean): void {
   if (!shouldPublishSubscriptionUsageInventory(discoveryDone, controlPlaneProtocolVersion)) return;
@@ -2639,7 +2642,7 @@ function runDiscovery(refreshModels = false, refreshSubscriptionUsage = true): P
   return discoveryCoordinator.run(refreshModels, refreshSubscriptionUsage);
 }
 
-async function discoverAndPublish(refreshModels: boolean, refreshSubscriptionUsage: boolean): Promise<readonly AgentDefinition[]> {
+async function discoverAndPublish(refreshModels: boolean, refreshSubscriptionUsage: boolean, onLost: () => void): Promise<readonly AgentDefinition[]> {
   const connection = ws;
   const verifyNpm = registered && !harnessUpdater.running && npmRecovery.pending
     ? await npmRecovery.beforeDiscovery(() => registered && ws === connection && ws?.readyState === WebSocket.OPEN &&
@@ -2666,7 +2669,8 @@ async function discoverAndPublish(refreshModels: boolean, refreshSubscriptionUsa
       })
     : Promise.resolve([]);
   const [nativeAgents, registryAgents, configuredAcpAgents, editors] = await Promise.all([
-    discoverAgents({ authorize: (agent, env) => sessions.prepareDiscoveryProbe(agent, env), authorizeLaunchHome: authorizeDiscoveryLaunchHome }),
+    discoverAgents({ authorize: (agent, env) => sessions.prepareDiscoveryProbe(agent, env), authorizeLaunchHome: authorizeDiscoveryLaunchHome,
+      verifications: codexVerifications, onLost }),
     registryPromise,
     probeConfiguredAcpAgents(configAgents, (agentId) => {
       const configured = config.agents.find((agent) => agent.id === agentId);
@@ -2738,8 +2742,8 @@ async function discoverAndPublish(refreshModels: boolean, refreshSubscriptionUsa
     observed: (account, report) => providerAccountReadiness.set(account.id, report),
   });
   for (const [accountId, status] of accountStatus) providerAccountAuthStatus.set(accountId, status);
-  metadata.agents = projectProviderAccountDiscoveryReadiness(metadata.agents, config.providerAccounts, accountStatus,
-    (account) => providerProfileGrants.usable(account));
+  metadata.agents = endSignedOutRevalidation(projectProviderAccountDiscoveryReadiness(metadata.agents, config.providerAccounts, accountStatus,
+    (account) => providerProfileGrants.usable(account)), codexVerifications);
   // A row whose native launch HOME another runner holds was unavailable during enrichment above;
   // its provider account can make it launchable here, and it must not keep the catalog models.
   metadata.agents = await enrichModelsForProjectedAvailability(mergedAgents, metadata.agents,

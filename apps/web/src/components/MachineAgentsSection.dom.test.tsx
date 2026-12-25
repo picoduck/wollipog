@@ -470,3 +470,22 @@ test("an older runner's PowerShell update command for a reference-only Windows l
     await view.unmount();
   }
 });
+
+test("a Codex being checked again has one quiet badge, and its details say so while it stays usable (#5369)", async () => {
+  const kept = appServer("codex", "0.178.0", { codexAppServer: { status: "supported", appServerAvailable: true,
+    revalidation: { verifiedAt: Date.now() - 60_000, failure: { code: "probe_timeout", message: "x", retryable: true } } } });
+  for (const status of ["online", "offline"] as const) {
+    const view = await mount(runner([kept], { status }));
+    try {
+      const row = rowNamed(view.body, "Codex App Server")!;
+      assert.deepEqual([...row.querySelectorAll(".status")].map((badge) => badge.textContent),
+        [status === "online" ? "Checking Again" : "Ready When Last Seen"]);
+      await act(async () => row.click());
+      const text = dialog(view.body)!.querySelector(".notice")!.textContent!;
+      assert.equal(/checking it again/u.test(text), status === "online", text);
+      assertNoDomNode([...view.body.querySelectorAll("h3")].find((heading) => heading.textContent === "No Agents Ready") ?? null, "it is still ready");
+    } finally {
+      await view.unmount();
+    }
+  }
+});

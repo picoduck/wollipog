@@ -426,3 +426,19 @@ test("Codex marks Full Access with the amber shield and no other row", () => {
   assert.match(risky[0]!, /Full Access \(No Sandbox\)/);
   assert.doesNotMatch(html, /menu-note/, "every Codex mode's delivery is verified");
 });
+
+test("the model list says when its harness is being checked again, with or without models (#5369)", () => {
+  const render = (props: { checkingAgain?: boolean; modelSource?: string; models?: { id: string }[] }) =>
+    renderToStaticMarkup(React.createElement(ModelEffortMenuChoices, {
+      models: [{ id: "gpt" }], modelVal: "gpt", selectedModel: { id: "gpt" }, modelEfforts: [], effortVal: "",
+      modelDriver: "codex-app-server", apply: () => {}, ...props }));
+  const checking = render({ checkingAgain: true, modelSource: "cached" });
+  assert.match(checking, /Model \(Checking Again\)/);
+  assert.match(checking, /checking it again\. You can keep working\./);
+  assert.doesNotMatch(checking, /Cached/);
+  const none = render({ checkingAgain: true, models: [] });
+  assert.match(none, /Model \(Checking Again\)/);
+  assert.doesNotMatch(none, /model aliases only/);
+  assert.match(render({ modelSource: "cached" }), /Model \(Cached\)/);
+  assert.doesNotMatch(render({}), /Checking Again|checking it again/);
+});

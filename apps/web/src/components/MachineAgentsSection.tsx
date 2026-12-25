@@ -5,6 +5,7 @@ import {
   agentContextLabel,
   agentDisplayName,
   agentDriverLabel,
+  agentRevalidation,
   agentStatus,
   harnessUpdateLabel,
   type AgentStatus,
@@ -56,9 +57,11 @@ function AgentRow({ row, name, current, onOpen }: { row: MachineAgentRow; name: 
         <span className="row-body">
           <span className="row-line">
             <span className="row-title" title={name}>{name}</span>
-            <AgentBadge status={status} label={status === "unavailable" && agent.providerReadiness &&
-              agent.providerReadiness.reason !== "ready" && agent.providerReadiness.installationAdmission !== "blocked"
-              ? providerReadinessLabel(agent.providerReadiness) : undefined} />
+            {agentRevalidation(agent, status === "ready")
+              ? <StatusBadge meta={statusMeta("agent", "checking_again")} inline className="machine-agent-status" />
+              : <AgentBadge status={status} label={status === "unavailable" && agent.providerReadiness &&
+                agent.providerReadiness.reason !== "ready" && agent.providerReadiness.installationAdmission !== "blocked"
+                ? providerReadinessLabel(agent.providerReadiness) : undefined} />}
           </span>
           <span className="row-sub machine-agent-meta">
             <span>{agent.providerReadiness ? `${current ? "Checked" : "Last Checked"} ${relativeTime(agent.providerReadiness.checkedAt)}` : agentDriverLabel(agent)}</span>
