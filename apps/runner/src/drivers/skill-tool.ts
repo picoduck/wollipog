@@ -12,7 +12,7 @@ const SKILL_ARGS_MAX = 60;
  * one inert line; returns undefined for non-strings and blank values. */
 function singleLine(value: unknown, max: number): string | undefined {
   if (typeof value !== "string") return undefined;
-  const normalized = value.replace(/[\u0000-\u001f\u007f‪-‮⁦-⁩]/gu, " ")
+  const normalized = redactSignedUrls(value).replace(/[\u0000-\u001f\u007f‪-‮⁦-⁩]/gu, " ")
     .replace(/\s+/gu, " ").trim();
   if (!normalized) return undefined;
   return normalized.length > max ? `${normalized.slice(0, max)}…` : normalized;
@@ -23,6 +23,6 @@ function singleLine(value: unknown, max: number): string | undefined {
 export function skillToolTitle(name: unknown, args?: unknown): string {
   const skill = singleLine(name, SKILL_NAME_MAX);
   if (!skill) return "Skill";
-  const preview = singleLine(typeof args === "string" ? redactSignedUrls(args) : args, SKILL_ARGS_MAX);
+  const preview = singleLine(args, SKILL_ARGS_MAX);
   return preview ? `Skill: ${skill} ${preview}` : `Skill: ${skill}`;
 }

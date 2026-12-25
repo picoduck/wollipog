@@ -1407,22 +1407,25 @@ test("tool events are stored without a signed link's query, and nothing a person
         options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }],
         context: { toolName: "Bash", input: `curl ${SIGNED_LINK}` } },
       { kind: "file_edit", path: "notes.md", diff: `+${SIGNED_LINK}` },
+      // A driver redacts its own command output, each stream by itself. Read again here, what two streams
+      // printed one after the other would look like one link.
+      { kind: "command_output", text: "https://docs.example/search?sig=parser-flag\n" },
     ];
     const tools: SessionEventPayload[] = [
       { kind: "tool_call", toolCallId: "t", title: `curl ${SIGNED_LINK}`, status: "in_progress", text: `{"url":"${SIGNED_LINK}"}` },
       { kind: "tool_call_update", toolCallId: "t", title: `curl ${SIGNED_LINK}`, status: "completed", text: `${SIGNED_LINK}\nend` },
       // The output so far stops before the signature arrived.
       { kind: "tool_call_update", toolCallId: "t", status: "in_progress", text: "https://made-up-bucket.example/shot.png?X-Amz-Algorithm=AWS4" },
-      { kind: "command_output", text: `got ${SIGNED_LINK}` },
     ];
     const sent = structuredClone([...tools, ...untouched]);
     for (const event of [...tools, ...untouched]) (h.sm as any).onDriverEvent("s_governance", event);
     assert.deepEqual([...tools, ...untouched], sent, "the driver's own event is not changed");
     const stored = h.store.readEvents("s_governance").map((event) => event.payload);
     const of = (...kinds: string[]) => stored.filter((payload) => kinds.includes(payload.kind));
-    assert.equal(of("tool_call", "tool_call_update", "command_output").length, 4);
-    assert.doesNotMatch(JSON.stringify(of("tool_call", "tool_call_update", "command_output")), SIGNED_QUERY);
+    assert.equal(of("tool_call", "tool_call_update").length, 3);
+    assert.doesNotMatch(JSON.stringify(of("tool_call", "tool_call_update")), SIGNED_QUERY);
     assert.deepEqual(of("agent_message", "permission_request", "file_edit").map((payload) => JSON.stringify(payload).includes(SIGNED_LINK)),
       [true, true, true]);
+    assert.deepEqual(of("command_output"), [untouched.at(-1)]);
   } finally { h.cleanup(); }
 });

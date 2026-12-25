@@ -15,18 +15,21 @@ export function withoutLongStrings(text: string): string {
 
 /**
  * A tool event as it is stored and sent on: without the query of any signed link, which is a credential
- * (#1329). Only the recorded text of tool calls and their output is affected. What a person decides on,
+ * (#1329). Only the recorded text of tool calls and their results is affected. What a person decides on,
  * what an agent writes, and the command, receipt and digest an approved action is proven by are other
  * fields or other events, and stay exact.
+ *
+ * Command output is redacted where it is read, each stream by itself: here, what two streams printed one
+ * after the other could look like one link.
  *
  * A driver that shortens text does this itself first, on the whole text: a shortened link can lose the
  * signature it is recognized by.
  */
 export function withoutSignedQueries(payload: SessionEventPayload): SessionEventPayload {
-  if (payload.kind !== "tool_call" && payload.kind !== "tool_call_update" && payload.kind !== "command_output") return payload;
+  if (payload.kind !== "tool_call" && payload.kind !== "tool_call_update") return payload;
   const partial = payload.kind === "tool_call_update" && payload.status !== "completed" && payload.status !== "failed";
   const text = payload.text === undefined ? undefined : partial ? redactPartialToolText(payload.text) : redactSignedUrls(payload.text);
-  const title = payload.kind === "command_output" || payload.title === undefined ? undefined : redactSignedUrls(payload.title);
+  const title = payload.title === undefined ? undefined : redactSignedUrls(payload.title);
   return {
     ...payload,
     ...(text === undefined ? {} : { text }),

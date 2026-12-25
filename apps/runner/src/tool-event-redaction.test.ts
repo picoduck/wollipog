@@ -27,6 +27,38 @@ const NOT_TOOL_TEXT = [
   "title: (explicitName || title).slice(0, TITLE_MAX),",
 ];
 
+/**
+ * Everything that records command output. The session stores it as it comes, because only its producer can tell
+ * one output stream from the other, so each producer removes the queries of signed links itself (#1329). The
+ * drivers' own tests hold them to it: acp-conformance.test.ts and codex-app-server.test.ts.
+ */
+const COMMAND_OUTPUT: Record<string, string[]> = {
+  // Output that one redactor for each stream has read.
+  "acp.ts": ["this.ev.onEvent({ kind: \"command_output\", text: signed === null ? \"\u2026\" : rest });",
+    "this.ev.onEvent({ kind: \"command_output\", text: chunk });"],
+  // Codex hands over both streams as one finished text.
+  "drivers/codex-app-server.ts": ["kind: \"command_output\", text: truncate(redactSignedUrls(String(out)), 2000),"],
+  // The project's own setup and teardown hooks, which are no tool calls: not redacted, as documented.
+  "session-manager.ts": Array.from({ length: 4 }, (_, index) => `kind: "command_output", text: \`[Worktree ${index < 2 ? "Setup" : "Teardown"} \u2014 `),
+};
+
+test("whatever records command output is listed here, with how signed links stay out of it (#1329)", async () => {
+  const source = new URL("./", import.meta.url);
+  const found: Record<string, string[]> = {};
+  for (const file of await readdir(source, { recursive: true })) {
+    if (!file.endsWith(".ts") || file.endsWith(".test.ts")) continue;
+    const lines = (await readFile(new URL(file, source), "utf8")).split("\n").map((text) => text.trim());
+    lines.forEach((line, index) => {
+      if (/kind: "command_output"/u.test(line)) (found[file.replaceAll("\\", "/")] ??= []).push(line.endsWith(",") ? `${line} ${lines[index + 1]}` : line);
+    });
+  }
+  assert.deepEqual(Object.keys(found).sort(), Object.keys(COMMAND_OUTPUT).sort());
+  for (const [file, expected] of Object.entries(COMMAND_OUTPUT)) {
+    assert.equal(found[file]!.length, expected.length, file);
+    expected.forEach((start, index) => assert.ok(found[file]![index]!.startsWith(start), found[file]![index]));
+  }
+});
+
 test("no driver or importer shortens a title or text of a tool call before it is redacted (#1329)", async () => {
   const shortens = /\b(?:truncate|clip|cap)\(|\.(?:slice|substring|substr)\(0,/u;
   const redacted = /\b(?:redactSignedUrls|redactPartialToolText|clipTool)\(|\bredactor\.push\(/u;

@@ -328,6 +328,15 @@ test("a link in a value has one query, and a question mark in it is only data", 
     "https://b.example/x?q=1&sig=made0up0secret"]) {
     assert.equal(redactSignedUrls(`https://docs.example/open?to=${value} now`), "https://docs.example/open?[redacted] now", value);
   }
+  // A scheme that no host follows is a word, not one more link.
+  for (const value of ["https:?sig=public", "https://?sig=public", "https:/?sig=public"]) {
+    const text = `see https://docs.example/open?to=https://docs.example/search?q=${value} now`;
+    assert.equal(redactSignedUrls(text), text);
+    for (let cut = 1; cut < text.length; cut++) {
+      const stream = new SignedUrlStreamRedactor();
+      assert.equal(stream.push(text.slice(0, cut)) + stream.push(text.slice(cut)) + stream.flush(), text, `cut at ${cut}`);
+    }
+  }
 });
 
 test("what follows a link's fragment is judged by itself", () => {
@@ -406,6 +415,21 @@ test("an unfinished address that is longer than what is held keeps its host, or 
       const ordinary = `${address.replaceAll(gcs, "docs.example").replaceAll(inEscapes(gcs, backslashes), "docs.example")}${token} end`;
       for (const size of [500, 1777, 9000]) assert.equal(pieces(ordinary, size), ordinary);
     }
+  }
+  // A scheme in its path begins no other link, unless it is the first after a line break that JSON wrote.
+  const long = "x".repeat(17_000);
+  for (const path of ["archive/https:", "archive/https://", "a=https:", "a_https:", "https://docs.example/https:"]) {
+    const address = `https://docs.example/${path}${long}`;
+    const stream = new SignedUrlStreamRedactor();
+    assert.equal(stream.push(address) + stream.push("?tab=examples end") + stream.flush(), `${address}?tab=examples end`, path);
+    assert.equal(stream.push(address) + stream.push("?v=1&sig=made0up0secret end") + stream.flush(), `${address}?[redacted] end`, path);
+    const ofGcs = address.replace("docs.example", gcs);
+    assert.equal(stream.push(ofGcs) + stream.push(`${token} end`) + stream.flush(), `${ofGcs}?[redacted] end`, path);
+  }
+  for (const before of ["https://docs.example/a](https:", "https://docs.example/a\\nhttps://", "https://docs.example/a\\nb/https://"]) {
+    const stream = new SignedUrlStreamRedactor();
+    const out = stream.push(before + long) + stream.push(`.${gcs}/b${token} end`) + stream.flush();
+    assert.ok(out.endsWith("[redacted] end") && !out.includes("secret"), before);
   }
   // No link a request accepts is this long.
   const endless = pieces(`https://${"a.".repeat(20_000)}${gcs}/b${token} end`, 1000);

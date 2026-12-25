@@ -226,7 +226,8 @@ function percentDecoded(text: string): string {
 }
 
 /** A link's address, before its `?`, and the parts of its query as they are written, split where the URL
- * parser splits them: at `&` only. A part that names another link has the first `?` of that link to split at too. */
+ * parser splits them: at `&` only. A part that names another link, with a host, has the first `?` of that link
+ * to split at too. */
 interface LinkParts {
   address: string;
   parts: string[];
@@ -240,7 +241,7 @@ function linkParts(link: string): LinkParts {
     const split: string[] = [];
     let from = 0;
     let nested = false;
-    for (const { 0: found, index } of part.matchAll(/https?:|\?/giu)) {
+    for (const { 0: found, index } of part.matchAll(/https?:(?=[\\/]*[^\\/?])|\?/giu)) {
       if (nested && found === "?") {
         split.push(part.slice(from, index));
         from = index + 1;
@@ -280,18 +281,23 @@ const TAIL_LENGTH = 64;
 /** What follows a link's scheme: any number of slashes, as the URL parser takes them, then a user, host and port. */
 const AUTHORITY = /([\\/]*)([^\\/?#]*)/uy;
 
-/** Whether one of the links in `text` is on Google Cloud Storage. `joined`: only one that begins `text` or is
- * joined to what is before it by punctuation such as Markdown's `](`, or that is the first after a line
- * break or tab that JSON wrote. One that is part of a path (`/https://…`, `source=https://…`) is only a name
- * there: the query belongs to the link around it. */
-function namesGcs(text: string, joined: boolean): boolean {
+/** The links in `text`, but for those that are part of a path (`/https://…`, `source=https://…`). One that begins
+ * `text`, or is the first after a line break or tab that JSON wrote, never is. */
+function joinedLinks(text: string): RegExpExecArray[] {
   let first = true;
+  return [...text.matchAll(/\\[bfnrt]|https?:/giu)].filter(({ 0: found, index }) => {
+    const standsAlone = first || !/[\w/=]/u.test(text[index - 1]!);
+    first = found.startsWith("\\");
+    return !first && standsAlone;
+  });
+}
+
+/** Whether one of the links in `text` is on Google Cloud Storage. `joined`: only one of the
+ * {@link joinedLinks}. One that is part of a path is only a name there: the query belongs to the link around it. */
+function namesGcs(text: string, joined: boolean): boolean {
   // Links written one after another are read once: they end in the same host.
   let end = -1, user = 0, read = -1, gcs = false;
-  return [...text.matchAll(/\\[bfnrt]|https?:/giu)].some(({ 0: found, index }) => {
-    const standsAlone = !joined || first || !/[\w/=]/u.test(text[index - 1]!);
-    first = found.startsWith("\\");
-    if (first || !standsAlone) return false;
+  return (joined ? joinedLinks(text) : [...text.matchAll(/https?:/giu)]).some(({ 0: found, index }) => {
     let start = index + found.length;
     if (start >= end) {
       AUTHORITY.lastIndex = start;
@@ -320,7 +326,7 @@ function shortAddress(address: string): string | null {
     .replace(new RegExp(`[${LINK_ENDS}']`, "gu"), "-").replace(/(https?:)[\\/]+/giu, "$1//");
   if (read.length <= OPEN_LINK_LIMIT) return read + unfinished;
   // Only the last of the links joined in it can have a host that still goes on.
-  const last = [...read.matchAll(/https?:/giu)].at(-1)!.index;
+  const last = joinedLinks(read).at(-1)!.index;
   const known = /^https?:[\\/]*[^\\/?#]+[\\/?#]/iu.test(read.slice(last));
   if (!known && read.length - last > OPEN_LINK_LIMIT) return null;
   const end = known ? read.slice(-TAIL_LENGTH) : read.slice(last - 1);

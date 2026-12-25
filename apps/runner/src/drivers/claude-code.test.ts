@@ -6086,6 +6086,13 @@ test("Claude tool calls and results are stored without a signed link's query, an
   assert.equal((tools[1] as { title: string }).title, "Bash: curl https://made-up-bucket.example/shot.png?[redacted]");
   assert.equal((tools[1] as { text: string }).text, JSON.stringify({ command: "curl https://made-up-bucket.example/shot.png?[redacted]" }));
 
+  // A skill's name is shortened too.
+  h.feed({ type: "assistant", message: { content: [{ type: "tool_use", id: "t4", name: "Skill",
+    input: { skill: "https://b.s3.amazonaws.com/a.png?AWSAccessKeyId=MADEUPKEY&Expires=1800000000&Signature=made0up0secret" } }] } });
+  const skill = h.events.at(-1);
+  assert.ok(skill?.kind === "tool_call");
+  assert.equal(skill.title, "Skill: https://b.s3.amazonaws.com/a.png?[redacted]");
+
   // An ask only means something while the process is alive.
   (h.driver as any).child = { stdin: { write: () => {} } };
   h.feed({ type: "control_request", request_id: "ask", request: { subtype: "can_use_tool", tool_name: "Bash",

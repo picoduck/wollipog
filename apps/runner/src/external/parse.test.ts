@@ -494,7 +494,7 @@ test("every imported tool title loses a signed link's query before it is shorten
   const pi = (message: object) => parsePiTranscript(`${piSession}\n${line({ type: "message", id: "m", message })}`);
   for (let before = 0; before < 130; before += 6) {
     const said = `${"x".repeat(before)} https://b.s3.amazonaws.com/a.png?AWSAccessKeyId=MADEUPKEY&Expires=1800000000&Signature=made0up0secret`;
-    const imports = [claude("Bash", { command: said }), claude("Read", { file_path: said }), codex("shell", { command: said }), codex("read", { path: said }),
+    const imports = [claude("Bash", { command: said }), claude("Read", { file_path: said }), claude("Skill", { skill: said }), codex("shell", { command: said }), codex("read", { path: said }),
       pi({ role: "assistant", content: [{ type: "toolCall", id: "t", name: "bash", arguments: { command: said } }] }),
       pi({ role: "assistant", content: [{ type: "toolCall", id: "t", name: "read", arguments: { path: said } }] }),
       pi({ role: "bashExecution", command: said, output: "", exitCode: 0 })];

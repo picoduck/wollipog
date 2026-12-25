@@ -2369,7 +2369,9 @@ ordinary text. A signature is found in every spelling the server takes for a new
 (`https:host/…`), also when JSON wrote its slashes, host or query in `\u` escapes; the letters of
 `https:` themselves have to be there. In other text, a link ends at raw whitespace, so one wrapped
 across lines is cut at the break, at a quote, and in its query at a raw backslash; a signature after
-that is not found.
+that is not found. A single quote with `&` or `;` right after it can belong to a link, so a command that
+goes on there without a space (`'https://…?sig=…'&&echo done`) is recorded without the text from the quote
+to the next space. Only the recorded copy is affected, not the command that runs or its approval.
 
 An ACP agent can read terminal output that holds only a part of a signed link, because the output limit
 cut it off or the command's other output stream printed in the middle of it, and copy that part into a

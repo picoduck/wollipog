@@ -1226,6 +1226,19 @@ test("terminal output is stored without a signed link's query, wherever it is re
   assert.equal(terminal.output(), `${AT}[redacted]warning\n end`);
 });
 
+test("what one stream prints after the other's unfinished link is not read as its query (#1329)", async (t) => {
+  const terminal = terminalClient(t);
+  for (const rest of ["", "tab=1 end\n"]) {
+    await terminal.start();
+    await terminal.print("https://docs.example/search?");
+    await terminal.print("sig=parser-flag\n", 1);
+    if (rest) await terminal.print(rest);
+    await terminal.end();
+    terminal.update();
+    assert.equal(terminal.output(), `https://docs.example/search?sig=parser-flag\n${rest}`);
+  }
+});
+
 test("a buffer that holds exactly the unread output lost none of it (#1329)", async (t) => {
   const terminal = terminalClient(t);
   await terminal.start(5);
