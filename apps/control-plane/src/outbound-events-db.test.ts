@@ -603,13 +603,25 @@ test("a receipt's failure kind always describes its latest attempt (#3593)", asy
   await service.tick(now);
   assert.deepEqual(receipt(), { status: "retrying", statusCode: 500, failureKind: "http_status", error: "Callback returned 500" });
 
-  // The next attempt is claimed and its process dies: the lease expires with the old status stored.
   now += 60_000;
   assert.equal(db.claimOutboundEventDeliveries(now, 1, 30_000).length, 1);
+  assert.equal(stored().status, "delivering");
+  assert.equal(stored().lastAttemptAt, now);
+  assert.equal("failureKind" in stored(), false, "the attempt in flight has not failed");
+
+  // Its process dies, and the subscription is paused, so the expired attempt isn't claimed again yet.
+  // The status is still the one from the attempt before it.
   now += 30_000;
+  db.raw().prepare("UPDATE outbound_event_subscriptions SET state='paused'").run();
+  assert.deepEqual(db.claimOutboundEventDeliveries(now, 1, 30_000), []);
+  assert.deepEqual(receipt(), {
+    status: "retrying", statusCode: 500, failureKind: "interrupted",
+    error: "Delivery lease expired before a receipt was recorded",
+  });
+
+  db.resumeOutboundEventSubscription("oes_kinds", now);
   const [reclaimed] = db.claimOutboundEventDeliveries(now, 1, 30_000);
-  assert.equal(receipt().failureKind, "interrupted");
-  assert.equal(receipt().error, "Delivery lease expired before a receipt was recorded");
+  assert.equal("failureKind" in stored(), false);
   assert.ok(db.settleOutboundEventDelivery({
     deliveryId: reclaimed!.deliveryId, subscriptionId: reclaimed!.subscriptionId, leaseId: reclaimed!.leaseId,
     disposition: "retry", failureKind: "connection_refused", error: "connect ECONNREFUSED", nextAttemptAt: now, now,

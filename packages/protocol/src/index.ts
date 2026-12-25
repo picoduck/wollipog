@@ -9770,8 +9770,8 @@ export interface OutboundEventDeliveryView {
   statusCode?: number;
   nextRetryAt?: number;
   error?: string;
-  /** Recorded with `error`. Absent when nothing failed, and from control planes and receipts that
-   * predate it: only `error` describes those. */
+  /** Why the latest attempt failed. Absent when nothing failed and while an attempt is in flight, and
+   * from control planes and receipts that predate it: only `error` describes those. */
   failureKind?: OutboundEventFailureKind;
 }
 

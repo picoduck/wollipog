@@ -36095,7 +36095,7 @@ export class ControlPlaneDb {
         const leaseId = `oel_${randomUUID().replace(/-/g, "")}`;
         const changed = this.stmt(
           `UPDATE outbound_event_deliveries SET status='delivering',attempt_count=attempt_count+1,
-             lease_id=?,lease_expires_at=?,last_attempt_at=?,next_attempt_at=NULL,updated_at=?
+             lease_id=?,lease_expires_at=?,last_attempt_at=?,next_attempt_at=NULL,failure_kind=NULL,updated_at=?
            WHERE delivery_id=? AND status IN ('pending','retrying')`,
         ).run(leaseId, now + leaseMs, now, now, row.delivery_id);
         if (Number(changed.changes) !== 1) continue;

@@ -158,9 +158,12 @@ table takes its label from the kind. The wording of `error` is for people and is
 | `deferred` | A secret rotation or a shutdown postponed the attempt. This is not a failure. |
 | `other` | Anything else. |
 
-The kind always describes the latest attempt, and a successful delivery clears it. `statusCode` can
-be older: an interrupted attempt keeps the status of the attempt before it, so read `statusCode` as
-the cause only when the kind is `http_status`. Transport kinds come from error codes, not messages.
+The kind always describes the latest attempt. Starting an attempt clears it, so a receipt being
+delivered has none, while `error` and `statusCode` still show the attempt before. An interrupted
+attempt also keeps that earlier status, so read `statusCode` as the cause only when the kind is
+`http_status`. Transport kinds come from error codes, not messages. The `delivery_list` tool for
+connected Assistants omits the kind and keeps its
+[fixed error codes](assistant-connection-recovery.md).
 
 **Mixed versions.** The field is additive and needs no protocol version, because runners never
 receive it. The nullable `failure_kind` column needs no table rebuild or backfill: receipts stored
