@@ -327,8 +327,8 @@ jobs:
     # covers every step's own bound, both video decoder install attempts included, plus a
     # five-minute allowance for the setup actions, so an overrun fails the step that caused it
     # instead of cancelling the job. `fail-fast` is off because the aggregator reads a cancelled job
-    # as a budget hit. To add a shard, extend the list and the `/5` denominators together; the
-    # contract test requires them to agree.
+    # as a budget hit. To add a shard, update the matrix, scripts/node-shard-count.mjs and both
+    # `/5` denominators together; the contract test requires them to agree.
     timeout-minutes: 50
     strategy:
       fail-fast: false
