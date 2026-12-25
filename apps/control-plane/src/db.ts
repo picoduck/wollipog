@@ -23026,7 +23026,6 @@ export class ControlPlaneDb {
           AND json_extract(payload, '$.toolCallId') IS NOT NULL`,
     ).run(...events);
     for (const rowid of searchRows) this.deleteSearchRow(rowid);
-    this.questionAnswerers.countPruned(events);
     this.stmt(`DELETE FROM session_events WHERE id IN (${events.map(() => "?").join(",")})`).run(...events);
     this.stmt(
       `UPDATE sessions SET message_count=MAX(0, COALESCE(message_count, 0)-?),

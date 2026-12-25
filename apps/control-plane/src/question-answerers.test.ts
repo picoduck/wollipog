@@ -334,7 +334,7 @@ test("a second answer to one asking changes only what follows its delivery (#260
   f.db.close();
 });
 
-test("an answer sent while the stored history is incomplete leaves its question unnamed (#2605)", async () => {
+test("an answer sent while the stored history is incomplete names nobody (#2605)", async () => {
   const f = fixture();
   f.ask("ask", "request_ask");
   assert.ok(f.answer("ask", GRACE).ok);
@@ -350,7 +350,7 @@ test("an answer sent while the stored history is incomplete leaves its question 
   f.runner.log.push({ seq: 3, ts: 103,
     payload: { kind: "question_resolved", requestId: "ask", answered: true, answeredByUserId: "usr_grace" } });
   await f.svc.hydrateHistory(f.id);
-  assert.deepEqual(f.members(), ["none", "none"]);
+  assert.deepEqual(f.members(), ["usr_grace", "none"]);
   f.db.close();
 });
 
@@ -382,11 +382,14 @@ test("a replaced history cannot move a resolution past the answer that followed 
     ["the same history", [asked, before, after], ["none", "usr_grace"]],
     ["an unrelated resolution first", [question("other"), claim("other"), asked, before, after], ["none", "none", "usr_grace"]],
     ["an unrelated resolution between", [asked, question("other"), claim("other"), before, after], ["none", "none", "usr_grace"]],
-    ["another outcome of this question", [asked, claim("ask", 101, { answered: false }), before, after], ["none", "none", "none"]],
+    ["another outcome of this question", [asked, claim("ask", 101, { answered: false }), before, after], ["none", "none", "usr_grace"]],
     ["another answer to this question",
-      [asked, claim("ask", 101, { answers: [{ questionId: "q", text: "No" }] }), before, after], ["none", "none", "none"]],
-    ["the same answer at another time", [asked, claim("ask", 99), before, after], ["none", "none", "none"]],
-    ["another asking first", [question("ask"), asked, before, after], ["none", "none"]],
+      [asked, claim("ask", 101, { answers: [{ questionId: "q", text: "No" }] }), before, after], ["none", "none", "usr_grace"]],
+    ["the same answer at another time", [asked, claim("ask", 99), before, after], ["none", "none", "usr_grace"]],
+    ["another asking first", [question("ask"), asked, before, after], ["none", "usr_grace"]],
+    ["the resolution before the answer last", [asked, after, before], ["usr_grace", "none"]],
+    ["a second copy of the named resolution", [asked, before, after, after], ["none", "usr_grace", "none"]],
+    ["the named resolution under another question", [asked, before, question("ask", 103), after], ["none", "none"]],
   ];
   for (const [name, replacement, expected] of cases) {
     const f = fixture();
@@ -407,19 +410,39 @@ test("a replaced history cannot move a resolution past the answer that followed 
   }
 });
 
-test("a replaced history cannot move a resolution to a later asking (#2605)", async () => {
+test("a replaced history cannot move an earlier resolution behind an answer (#2605)", async () => {
+  // Each resolution came before the answered question: for an earlier asking, for none at all, or for
+  // another question that used the same request id.
+  const earlier: Array<[string, (f: ReturnType<typeof fixture>) => void]> = [
+    ["an earlier asking", (f) => f.ask("ask", "request_ask", { async: true })],
+    ["no question", () => {}],
+    ["another question", (f) => f.ask("ask", "request_other", { async: true })],
+  ];
+  for (const [name, before] of earlier) {
+    const f = fixture();
+    before(f);
+    f.resolve("ask", { answeredByUserId: "usr_grace" });
+    f.ask("ask", "request_ask", { async: true });
+    assert.ok(f.answer("ask", GRACE, "request_ask").ok);
+    f.resolve("ask", { startsTurn: true, answeredByUserId: "usr_grace" });
+    assert.deepEqual(f.members(), ["none", "usr_grace"], name);
+    const [honest, asked, resolution, ...first] = [...f.runner.log].reverse();
+    f.runner.epoch = 2;
+    f.runner.log.splice(0, Infinity, ...[...first, asked!, resolution!, honest!].map((event, index) => ({ ...event, seq: index + 1 })));
+    await f.reload();
+    assert.deepEqual(f.members(), ["none", "usr_grace"], name);
+    f.db.close();
+  }
+});
+
+test("an answer in flight when the history is replaced names nobody (#2605)", async () => {
   const f = fixture();
-  f.ask("ask", "request_ask", { async: true });
-  f.resolve("ask", { occurrenceId: "request_ask", answeredByUserId: "usr_grace" });
-  f.ask("ask", "request_ask", { async: true });
-  assert.ok(f.answer("ask", GRACE, "request_ask").ok);
-  f.resolve("ask", { occurrenceId: "request_ask", startsTurn: true, answeredByUserId: "usr_grace" });
-  assert.deepEqual(f.members(), ["none", "usr_grace"]);
-  const [first, resolution, second, honest] = f.runner.log;
+  f.ask("ask", "request_ask");
+  assert.ok(f.answer("ask").ok);
   f.runner.epoch = 2;
-  f.runner.log.splice(0, Infinity, ...[first!, second!, resolution!, honest!].map((event, index) => ({ ...event, seq: index + 1 })));
   await f.reload();
-  assert.deepEqual(f.members(), ["none", "none"]);
+  f.resolve("ask", { answeredByUserId: "usr_grace" });
+  assert.deepEqual(f.members(), ["none"], "what the replaced history already held is unknown");
   f.db.close();
 });
 
@@ -453,9 +476,26 @@ test("history retention changes no attribution, even when it stops part way (#26
   f.ask("ask", "request_ask", { async: true });
   assert.ok(f.answer("ask", GRACE, "request_ask").ok);
   claim("usr_grace");
-  assert.deepEqual(f.members(), ["none", "usr_grace"], "removed askings still count");
+  assert.deepEqual(f.members(), ["none", "usr_grace"]);
   await f.reload();
   assert.deepEqual(f.members(), ["usr_grace", "usr_ada", "none", "usr_grace"]);
+
+  // This resolution arrives after retention removed its question, and before the question is asked again.
+  f.ask("late", "request_late", { async: true });
+  archive(1);
+  while (!prune().finished) { /* batches */ }
+  archive(0);
+  f.resolve("late", { occurrenceId: "request_late", answeredByUserId: "usr_grace" });
+  f.ask("late", "request_late", { async: true });
+  assert.ok(f.answer("late", GRACE, "request_late").ok);
+  f.resolve("late", { occurrenceId: "request_late", startsTurn: true, answeredByUserId: "usr_grace" });
+  assert.deepEqual(f.members(), ["none", "usr_grace"]);
+  await f.reload();
+  assert.deepEqual(f.members().slice(-2), ["none", "usr_grace"], "the same history reads the same");
+  const [honest, asked, resolution, ...first] = [...f.runner.log].reverse();
+  f.runner.log.splice(0, Infinity, ...[...first.reverse(), asked!, resolution!, honest!].map((event, index) => ({ ...event, seq: index + 1 })));
+  await f.reload();
+  assert.deepEqual(f.members().slice(-2), ["none", "usr_grace"], "moved behind the answer, it still names nobody");
   f.db.close();
 });
 
@@ -596,13 +636,13 @@ test("a fork inherits only members its own history proves, and records leave wit
   assert.ok(f.answer("after", GRACE, "request_after").ok);
   f.resolve("after", async("after"));
   assert.deepEqual(f.members(), ["usr_grace", "none", "none", "none", "usr_grace"]);
-  const fork = (id: string, sourceTurn: number) => {
+  const fork = (id: string, sourceTurn: number, copied = inherited) => {
     f.db.createSessionFromSnapshot({ id, workspaceId: "w1", agentId: "a1", title: "Fork", driver: "codex-app-server",
       status: "idle", useWorktree: false, worktreePath: null, config: {}, preview: null, pendingApproval: null,
       tokensIn: 0, tokensOut: 0, costUsd: 0, seq: 0, createdAt: 2, updatedAt: 2,
     } as unknown as Parameters<ControlPlaneDb["createSessionFromSnapshot"]>[0], RUNNER, 2, undefined, undefined,
     { sourceSessionId: f.id, sourceTurn });
-    for (const { payload, ts } of inherited) f.db.appendEvent(id, payload, ts);
+    for (const { payload, ts } of copied) f.db.appendEvent(id, payload, ts);
     for (const again of ["after", "unnamed", "before"]) {
       f.db.appendEvent(id, { kind: "question_resolved", requestId: again, answered: true, ...async(again) }, 200);
     }
@@ -610,15 +650,18 @@ test("a fork inherits only members its own history proves, and records leave wit
   };
   const nobody = Array.from({ length: 6 }, () => "none");
   assert.deepEqual(fork("fork", 1), ["usr_grace", ...nobody], "no answer was sent for the fork's own resolutions");
+  const settlesBefore = ({ payload }: LoggedEvent) => payload.kind === "question_resolved" && payload.requestId === "before";
+  assert.deepEqual(fork("late", 1, [...inherited.filter((event) => !settlesBefore(event)), inherited.find(settlesBefore)!]),
+    nobody, "a source resolution logged after the checkpoint is the fork's own");
   assert.deepEqual(fork("unknown", 7), ["none", ...nobody], "a checkpoint the control plane never saw proves nothing");
 
   const records = (table: string, id: string) => (f.db.raw().prepare(`SELECT COUNT(*) AS n FROM ${table} WHERE session_id=?`)
     .get(id) as { n: number }).n;
   f.db.deleteSession(f.id);
   assert.equal(records("question_answerers", f.id), 0);
-  assert.equal(records("question_answerers_inherited", "fork"), 1);
+  assert.equal(records("question_resolutions_named", "fork"), 1);
   f.db.deleteSession("fork");
-  assert.equal(records("question_answerers_inherited", "fork"), 0);
+  assert.equal(records("question_resolutions_named", "fork"), 0);
   f.db.close();
 });
 
@@ -632,7 +675,7 @@ test("upgrading drops members recorded before the control plane kept its own rec
       resolutionReason: "submitted" as const, answers: [{ questionId: "q", text: "answeredByUserId" }],
       answeredByUserId: "usr_grace" };
     const legacy = new DatabaseSync(path);
-    legacy.exec(`DROP TABLE question_answerers; DROP TABLE question_answerers_inherited; DROP TABLE question_askings_pruned;
+    legacy.exec(`DROP TABLE question_answerers; DROP TABLE question_resolutions_named;
       DROP INDEX idx_session_events_question_request; DROP INDEX idx_session_events_question_resolved`);
     const insert = legacy.prepare(
       "INSERT INTO session_events (session_id, seq, runner_seq, ts, kind, payload) VALUES (?, ?, ?, ?, ?, ?)");
