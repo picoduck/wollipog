@@ -30,15 +30,16 @@ function snapshotInput(root: string, records = 131_072): Buffer {
 
 /** A runner program that compiles `source` in place of its native reader. Nothing else about it changes. */
 function runnerWithReader(source: string, body: string): string {
+  const bounded = new URL("../../../packages/test-support/src/bounded-child-process.ts", import.meta.url).href;
   return `
-import childProcess from "node:child_process";
-import { syncBuiltinESMExports } from "node:module";
-const spawnSync = childProcess.spawnSync;
-childProcess.spawnSync = (command, args, options) => spawnSync(command,
-  command === ${JSON.stringify(compiler)} ? args.map((arg) => arg.endsWith("/native/provider-home-lease-io.c") ? ${JSON.stringify(source)} : arg) : args, options);
-syncBuiltinESMExports();
+import { interceptSpawnSyncForTest, spawnSync } from ${JSON.stringify(bounded)};
+const packaged = (arg) => arg.endsWith("/native/provider-home-lease-io.c");
+const restore = interceptSpawnSyncForTest((command, args, options) => command === ${JSON.stringify(compiler)} && args.some(packaged)
+  ? spawnSync(command, args.map((arg) => packaged(arg) ? ${JSON.stringify(source)} : arg), options) : undefined);
+try {
 const { ProviderHomeLeaseRegistry } = await import(${JSON.stringify(new URL("./provider-home-lease.ts", import.meta.url).href)});
-${body}`;
+${body}} finally { restore(); }
+`;
 }
 
 test("native snapshots tolerate publication staging cleanup and writes (#2414)", {
