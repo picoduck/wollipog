@@ -104,6 +104,17 @@ export function forgeMergedAt(value: unknown): number | undefined {
   return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : undefined;
 }
 
+/** GitLab's own address for a merge request, or undefined for anything but a plain web address. */
+function mergeRequestWebUrl(value: unknown): string | undefined {
+  if (typeof value !== "string" || value.length > 1_000) return undefined;
+  try {
+    const url = new URL(value);
+    return ["http:", "https:"].includes(url.protocol) && !url.username && !url.password && !url.search && !url.hash ? url.href : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 const STATE: Record<string, CampaignForgeGitLabMergeRequestObservation["state"]> = {
   opened: "open", locked: "open", closed: "closed", merged: "merged",
 };
@@ -156,6 +167,7 @@ export function gitlabMergeRequestObservation(
   const left = approval.approvals_left;
   if (left !== undefined && left !== null && (!Number.isSafeInteger(left) || (left as number) < 0)) return null;
   const mergedAt = state === "merged" ? forgeMergedAt(mr.merged_at) : undefined;
+  const webUrl = state === "merged" ? mergeRequestWebUrl(mr.web_url) : undefined;
   return {
     forge: "gitlab",
     state,
@@ -170,6 +182,7 @@ export function gitlabMergeRequestObservation(
     pipeline,
     mergeCommitSha: mergeCommit ?? squashCommit,
     ...(mergedAt !== undefined ? { mergedAt } : {}),
+    ...(webUrl !== undefined ? { webUrl } : {}),
   };
 }
 

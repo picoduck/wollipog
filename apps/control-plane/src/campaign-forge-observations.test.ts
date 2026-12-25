@@ -229,6 +229,11 @@ test("a merge time is stored when usable, and an unusable one is dropped without
   }
   assert.equal(sanitizedObservation({ ...merged, mergedAt: 1_000 }).mergedAt, 1_000);
   assert.equal(sanitizedGitLabObservation({ ...gitlab, mergedAt: 1_000 }).mergedAt, 1_000);
+  const webUrl = "https://gitlab.example.com/group/project/-/merge_requests/7";
+  assert.equal(sanitizedGitLabObservation({ ...gitlab, webUrl }).webUrl, webUrl);
+  for (const bad of [7, "javascript:1", "https://user@gitlab.example.com/a", `${webUrl}?a=1`, `https://a.example/${"x".repeat(1_000)}`]) {
+    assert.deepEqual(sanitizedGitLabObservation({ ...gitlab, webUrl: bad as string }), gitlab);
+  }
 
   const fixture = forgeFixture();
   try {

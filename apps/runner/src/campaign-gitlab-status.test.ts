@@ -93,6 +93,23 @@ test("a merged merge request reports GitLab's merge time, and an unusable one le
   assert.deepEqual([unusable.state, "mergedAt" in unusable], ["merged", false]);
 });
 
+test("a merged merge request reports GitLab's own address, and an unusable one leaves the observation standing", async () => {
+  const read = async (fields: Record<string, unknown>) => {
+    const [result] = await observeGitLabMergeRequests([REF], glabStub({
+      [mrPath()]: ok(detail({ state: "merged", merge_commit_sha: MERGE, ...fields })),
+      [`${mrPath()}/approvals`]: ok(approvals()),
+    }));
+    assert.ok(result?.ok);
+    return result.observation;
+  };
+  const address = "https://gitlab.example.com/group/project/-/merge_requests/7";
+  assert.equal((await read({ web_url: address })).webUrl, address);
+  for (const web_url of [undefined, 7, "whenever", "ssh://gitlab.example.com/a", "https://user:secret@gitlab.example.com/a", `${address}?token=1`, `https://a.example/${"x".repeat(1_000)}`]) {
+    const unusable = await read({ web_url });
+    assert.deepEqual([unusable.state, "webUrl" in unusable], ["merged", false], String(web_url).slice(0, 60));
+  }
+});
+
 test("a merged merge request reports its merge or squash commit and is not asked about the train", async () => {
   const merged = glabStub({
     [mrPath()]: ok(detail({ state: "merged", merge_commit_sha: MERGE, head_pipeline: { id: 902, status: "success" } })),
