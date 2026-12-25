@@ -112,9 +112,10 @@ How to file the request depends on the session:
 - **Outside Wollipog:** use the harness's structured question tool.
 - **When the request is refused or there is no such tool:** end your turn by saying only that a
   private finding needs the owner's decision. A child's Orchestrator sees that and files the owner
-  request. A Full Control root Orchestrator also adds a separate work item to the campaign ledger,
-  leaves it unfinished, and records a handoff to a person on it in the same neutral words. The owner
-  is told when the campaign settles. A handoff on a finished item does not tell them.
+  request. A Full Control root Orchestrator also records a handoff to a person on a new, unfinished
+  work item, in the same neutral words plus a random reference. Campaign Status then shows it, but it
+  may not send the owner a notice. So a standalone session or a root files the request again each time
+  it runs, until one is accepted.
 
 If a request is cancelled before the owner answers, the session that filed it files a new one, with a
 new request ID, as soon as it runs again. If a child has ended, its Orchestrator files it. Do not
