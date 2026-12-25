@@ -2,7 +2,7 @@ import { expect, test, type Locator, type Page } from "@playwright/test";
 import { join } from "node:path";
 import { PROTOCOL_VERSION } from "@wollipog/protocol";
 import { dialogMotionSettled } from "./dialog-motion.js";
-import { expectInlineDisclosureTarget, setDisclosureOpen } from "./disclosure-target.js";
+import { expectInlineDisclosureTarget, measureInlineDisclosure, setDisclosureOpen } from "./disclosure-target.js";
 import { expectPageNoHorizontalOverflow } from "./layout-invariants.js";
 import { choosePageAction } from "./page-actions.js";
 import { openProjectActions } from "./session-groups.js";
@@ -305,4 +305,21 @@ test.describe("at 320×640", () => {
   for (const site of sites.filter(({ name }) => ["About Archived History Retention", "Agents Can't Receive Managed Skills"].includes(name))) {
     test(`${site.name} is a 44px target that covers no neighbour, closed and open`, async ({ page }) => check(page, site));
   }
+
+  // Its cell lets the borrowed 4px out, but still cuts a label too wide for the table (#5463 review).
+  test("with a larger browser font, the managed skills row does not scroll its table sideways", async ({ page }) => {
+    await page.clock.setFixedTime(FIXTURE_NOW);
+    const trigger = await sites.find(({ name }) => name === "Agents Can't Receive Managed Skills")!.open(page);
+    await page.evaluate(() => { document.documentElement.style.fontSize = "24px"; });
+    const widths = await trigger.evaluate((element) => {
+      const wrap = element.closest(".table-wrap")!;
+      return {
+        // The label must really be too wide, or this proves nothing.
+        tooWide: element.scrollWidth > wrap.clientWidth || element.getBoundingClientRect().right > wrap.getBoundingClientRect().right,
+        sideways: wrap.scrollWidth - wrap.clientWidth,
+      };
+    });
+    expect(widths).toEqual({ tooWide: true, sideways: 0 });
+    expect((await measureInlineDisclosure(trigger)).target).toBeGreaterThanOrEqual(44);
+  });
 });
