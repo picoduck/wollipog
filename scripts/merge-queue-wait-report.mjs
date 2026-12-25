@@ -230,7 +230,7 @@ const partition = (rows, key, inside) =>
   ({ within: rows.filter((row) => inside(row[key])), outside: rows.filter((row) => !inside(row[key])) });
 
 /** One row per identity; the last one wins. */
-export const unique = (rows, identity) => [...new Map(rows.map((row) => [identity(row), row])).values()];
+const unique = (rows, identity) => [...new Map(rows.map((row) => [identity(row), row])).values()];
 
 export async function collect(api, { repository, since, until, timeoutMinutes, allEvents = false, assumedRate = null, browserShards = 5 }) {
   if (allEvents) return collectEvents(api, { repository, since, until, timeoutMinutes, assumedRate, browserShards });
@@ -254,7 +254,7 @@ export async function collect(api, { repository, since, until, timeoutMinutes, a
   const removals = partition(history, "at", inside);
   return { repository, since, until, truncated, removalsTruncated, metrics, removals: removals.within,
     // Removals of tracked pull requests that fall in a neighbouring slice, which may not track them.
-    outsideWindow: { removals: removals.outside, unrecordedWindows: [] }, summary: summarize(metrics, removals.within, timeoutMinutes) };
+    outsideWindow: { removals: removals.outside }, summary: summarize(metrics, removals.within, timeoutMinutes) };
 }
 
 export function outcome(item) {
@@ -660,7 +660,7 @@ function boundaryNotes(outsideWindow) {
   return [
     ...(crossing.length ? [`Outside the window, not counted: ${queueEpisodes.length} merges and ${removals.length} removals of tracked pull requests (${pullRequestList(crossing)}). Combine the adjacent slices to count them.`] : []),
     ...(stillQueued.length ? [`Still queued when collected: ${pullRequestList(stillQueued)}. Recollect after these entries end, or their outcome can be missing from a later slice.`] : []),
-    ...(unrecordedWindows.length ? [`Windows collected without boundary records: ${unrecordedWindows.length}. Queue events that cross their edges can be missing, and an event listed as not counted can already be in their totals. Collect them again to be exact.`] : []),
+    ...(unrecordedWindows.length ? [`Windows collected without boundary records: ${unrecordedWindows.length}. Queue events that cross their edges can be missing. Collect them again to be exact.`] : []),
   ];
 }
 

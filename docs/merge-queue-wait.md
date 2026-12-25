@@ -133,12 +133,11 @@ pull requests that fall outside the window as `outsideWindow.removals`. The text
 report names those pull requests. Combine this view's adjacent `--json` slices with
 `node scripts/ci-runner-occupancy.mjs --queue-wait-input <slice.json>`, once per
 slice: a recorded removal is counted once when it falls inside another combined
-window. Reports collected before `outsideWindow` existed keep only counts for removals
-other than `checks_timed_out`. Combining one keeps those counts, which can repeat at a
-shared edge, and sets `nonTimeoutRemovalCountsMayRepeatAtSharedEndpoints`. When that
-report's count already holds a removal another slice names (it tracked the pull request,
-its window covers the time and it counted that reason), the removal stays named in
-`outsideWindow` instead of being counted twice.
+window. A report collected before `outsideWindow` existed cannot be combined with a newer
+one: it keeps only counts for removals other than `checks_timed_out`, so they cannot be
+matched to the removals a newer report names, and the script refuses the mix. Collect
+the older days again. Older reports still combine with each other as before, where a
+count can repeat at a shared edge (`nonTimeoutRemovalCountsMayRepeatAtSharedEndpoints`).
 
 This view does not record entries that are still queued. Collect a slice only after its
 entries have ended; an ejection after collection is otherwise missing from every slice.
