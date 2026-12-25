@@ -5,10 +5,11 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import {
-  PROTOCOL_VERSION, RUNNER_CAPABILITY_MIN_PROTOCOL,
+  PROTOCOL_VERSION, RUNNER_CAPABILITY_MIN_PROTOCOL, pendingRequests,
   type ControlPlaneToRunner, type SessionEventPayload,
 } from "@wollipog/protocol";
 import { ControlPlaneDb } from "./db.js";
+import { QuestionAnswerers } from "./question-answerers.js";
 import { HistoryPreviewReader } from "./history-preview.js";
 import { Hub } from "./hub.js";
 import type { SessionPromptOutbox } from "./session-prompt-outbox.js";
@@ -28,15 +29,17 @@ const membersOf = (payloads: readonly SessionEventPayload[]) => payloads.flatMap
 
 /** The real service, hub and database, with a scripted runner that may lie. `emit` logs an event on
  * the runner and relays it live, exactly as the runner does. */
-function fixture(options: { path?: string; protocol?: number; log?: LoggedEvent[]; sessionId?: string } = {}) {
-  const db = ControlPlaneDb.open(options.path ?? ":memory:");
+function fixture(options: { path?: string; db?: ControlPlaneDb; protocol?: number; log?: LoggedEvent[]; sessionId?: string } = {}) {
+  const db = options.db ?? ControlPlaneDb.open(options.path ?? ":memory:");
   const protocol = options.protocol ?? PROTOCOL_VERSION;
   db.registerRunner({ runnerId: RUNNER, hostname: "fixture", os: "linux", version: "test",
     workspaces: [{ id: "w1", name: "Workspace", path: "/tmp/w1" }],
     agents: [{ id: "a1", name: "Agent", driver: "codex-app-server", command: "fixture", available: true }],
   } as unknown as Parameters<ControlPlaneDb["registerRunner"]>[0], 1, protocol);
   const hub = new Hub(db);
-  const runner = { log: options.log ?? [], epoch: 1, accepts: true, closing: false };
+  const runner = { log: options.log ?? [], epoch: 1, accepts: true, closing: false,
+    /** Called with every message the socket takes. */
+    onMessage: (_message: ControlPlaneToRunner) => {} };
   const sent: ControlPlaneToRunner[] = [];
   const socket = { send(data: string) {
     const message = JSON.parse(data) as ControlPlaneToRunner;
@@ -44,6 +47,7 @@ function fixture(options: { path?: string; protocol?: number; log?: LoggedEvent[
     // The WebSocket library drops a write on a closing socket without an error.
     if (runner.closing) return;
     sent.push(message);
+    runner.onMessage(message);
     if (message.type === "session_history_page") {
       const page = message.opening ? runner.log : runner.log.filter((event) => event.seq > message.afterSeq);
       const events = page.slice(0, message.limit);
@@ -160,6 +164,22 @@ test("a policy's answer never gains a member from the runner (#2605)", () => {
   assert.ok(f.sent.some((message) => message.type === "answer_question" && message.requestId === "policy"));
   f.resolve("policy", { answeredByUserId: "usr_grace" });
   assert.deepEqual(f.members(), ["none"]);
+  f.db.close();
+});
+
+test("a policy's answer contests a member's later answer to the same question (#2605)", () => {
+  const f = fixture();
+  const local = f.db.localIdentityContext();
+  assert.ok(f.svc.upsertGovernancePolicy({ policyId: "routine", name: "Routine", enabled: true, effect: "allow", priority: 1,
+    ownerUserId: local.userId, scope: {}, questionRule: { headerPattern: "Review", answer: { option: "Yes" } } }).ok);
+  f.db.sessionPersonalUser = () => ({ ...local, isOwner: true });
+  const questions = [{ ...QUESTIONS[0]!, header: "Review" }];
+  f.ask("policy", "request_policy", { questions });
+  f.db.setPendingApproval(f.id, { kind: "question", requestId: "policy", occurrenceId: "request_policy", title: "Deploy?",
+    options: [], questions });
+  assert.ok(f.answer("policy").ok);
+  f.resolve("policy", { answeredByUserId: "usr_grace" });
+  assert.deepEqual([f.members(), f.publishedMembers()], [["none"], ["none"]]);
   f.db.close();
 });
 
@@ -295,7 +315,7 @@ test("an occurrence answered by two different members names neither (#2605)", ()
   f.db.close();
 });
 
-test("a question asked again names whoever answered each asking (#2605)", () => {
+test("a question asked again names a member only while nobody else has answered it (#2605)", () => {
   const f = fixture();
   const resolution = (user: string) => ({ occurrenceId: "request_again", answeredByUserId: user });
   f.ask("again", "request_again", { async: true });
@@ -307,10 +327,15 @@ test("a question asked again names whoever answered each asking (#2605)", () => 
   f.ask("again", "request_again", { async: true });
   f.resolve("again", resolution("usr_grace"));
   f.ask("again", "request_again", { async: true });
+  assert.ok(f.answer("again", GRACE, "request_again").ok);
+  f.resolve("again", resolution("usr_grace"));
+  settle();
+  // When Ada's answer goes out, nothing shows whether Grace's reached this asking or the one before.
+  f.ask("again", "request_again", { async: true });
   assert.ok(f.answer("again", ADA, "request_again").ok);
   f.resolve("again", resolution("usr_ada"));
   f.resolve("again", resolution("usr_grace"));
-  assert.deepEqual(f.members(), ["usr_grace", "none", "usr_ada", "none"]);
+  assert.deepEqual(f.members(), ["usr_grace", "none", "usr_grace", "none", "none"]);
   f.db.close();
 });
 
@@ -443,17 +468,17 @@ test("history retention changes no attribution, even when it stops part way (#26
   claim("usr_grace");
   f.db.raw().prepare("UPDATE session_prompt_commands SET state='failed'").run();
   f.ask("ask", "request_ask", { async: true });
-  assert.ok(f.answer("ask", ADA, "request_ask").ok);
-  claim("usr_ada");
+  assert.ok(f.answer("ask", GRACE, "request_ask").ok);
+  claim("usr_grace");
   const archive = (archived: number) => f.db.raw().prepare("UPDATE sessions SET archived=?, archived_at=?, status=? WHERE id=?")
     .run(archived, archived || null, archived ? "completed" : "running", f.id);
   const prune = () => f.db.pruneArchivedHistoryBatch(f.id, { cutoff: 2, retentionDays: 7, now: 3, maxEvents: 1,
     maxPayloadBytes: 1_000_000, maxSearchLength: 1_000_000 });
   archive(1);
   prune();
-  assert.deepEqual(f.members(), ["usr_grace", "usr_ada"], "only the first question is gone");
+  assert.deepEqual(f.members(), ["usr_grace", "usr_grace"], "only the first question is gone");
   prune();
-  assert.deepEqual(f.members(), ["usr_ada"]);
+  assert.deepEqual(f.members(), ["usr_grace"]);
   while (!prune().finished) { /* batches */ }
   assert.deepEqual(f.members(), []);
 
@@ -821,4 +846,404 @@ test("upgrading drops members recorded before the control plane kept its own rec
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+/** Install the record again, as an upgrade from a build without it does. */
+const upgrade = (f: ReturnType<typeof fixture>) => {
+  f.db.raw().exec("DROP TABLE question_answerers; DROP INDEX idx_session_events_question_request");
+  QuestionAnswerers.install(f.db.raw());
+};
+
+test("an answer only the audit log remembers from before the upgrade contests, and never names anyone (#2605)", async () => {
+  const f = fixture();
+  // The runner's card arrived without its question, and Grace answered it.
+  f.reoffer("old");
+  assert.ok(f.answer("old", GRACE).ok);
+  upgrade(f);
+  f.ask("old", "request_old");
+  f.resolve("old", { answeredByUserId: "usr_grace" });
+  f.reoffer("old");
+  assert.ok(f.answer("old", ADA).ok);
+  f.resolve("old", { answeredByUserId: "usr_ada" });
+  f.ask("new", "request_new");
+  assert.ok(f.answer("new", ADA).ok);
+  f.resolve("new", { answeredByUserId: "usr_ada" });
+  assert.deepEqual([f.members(), f.publishedMembers()], [["none", "none", "usr_ada"], ["none", "none", "usr_ada"]]);
+  f.db.close();
+});
+
+test("a recovered answer names its member only on the exact question its recovery id points at (#2605)", () => {
+  const cases = [
+    ["question:1:3", "request_second", "usr_grace"], // the question the card shows
+    ["question:1:2", "request_second", "none"], // another asking with the same request id and content
+    ["question:1:1", "request_second", "none"], // not a question
+    ["question:1:4", "request_second", "none"], // nothing
+    ["question:2:3", "request_second", "none"], // another log epoch
+    ["question:1:03", "request_second", "none"], // not an id the runner writes
+    ["question-retry:1", "request_second", "none"],
+  ] as const;
+  for (const [recoveryId, occurrenceId, expected] of cases) {
+    const f = fixture();
+    f.emit({ kind: "user_message", text: "Go" });
+    f.ask("ask", "request_first");
+    f.ask("ask", "request_second");
+    const offer = (id: string) => f.db.setPendingApproval(f.id, { kind: "question", requestId: "ask", occurrenceId, title: "Deploy?",
+      options: [], questions: QUESTIONS, recoveryReason: "provider_restart", recoveryAction: "resume_answer", recoveryId: id });
+    offer(recoveryId);
+    assert.ok(f.answer("ask", GRACE).ok);
+    assert.deepEqual(answersSent(f), [recoveryId]);
+    f.resolve("ask", { occurrenceId: "request_first", answeredByUserId: "usr_grace" });
+    f.resolve("ask", { answeredByUserId: "usr_grace" });
+    // Where Grace's answer went is unknown in the other cases, so it contests every asking of the request.
+    f.reoffer("ask");
+    f.db.setPendingApproval(f.id, { ...f.db.getSession(f.id)!.pendingApproval!, occurrenceId: "request_first" });
+    assert.ok(f.answer("ask", ADA).ok);
+    f.resolve("ask", { occurrenceId: "request_first", answeredByUserId: "usr_ada" });
+    const names = ["none", expected, expected === "none" ? "none" : "usr_ada"];
+    assert.deepEqual([f.members(), f.publishedMembers()], [names, names], recoveryId);
+    f.db.close();
+  }
+});
+
+test("an async answer never counts for a blocking question with the same ids and content (#2605)", () => {
+  const f = fixture();
+  const paused = f.db.campaignPaused.bind(f.db);
+  f.db.campaignPaused = () => true;
+  f.ask("ask", "request_ask", { async: true });
+  assert.ok(f.answer("ask", GRACE, "request_ask").ok);
+  f.ask("ask", "request_ask");
+  f.db.campaignPaused = paused;
+  flushOutbox(f);
+  assert.deepEqual(answersSent(f), ["request_ask"]);
+  f.resolve("ask", { answeredByUserId: "usr_grace" });
+  assert.deepEqual([f.members(), f.publishedMembers()], [["none"], ["none"]]);
+  f.db.close();
+});
+
+test("an answer contests the same question asked again, received or not, sent once or retried (#2605)", () => {
+  for (const order of ["retried", "not received"]) {
+    const f = fixture();
+    f.ask("ask", "request_ask", { async: true });
+    if (order === "not received") {
+      // The runner has asked again when Grace's answer reaches it, but that event is still on its way.
+      const question = f.runner.log[0]!.payload;
+      f.runner.log.push({ seq: 2, ts: 101, payload: question });
+      assert.ok(f.answer("ask", GRACE, "request_ask").ok);
+      f.svc.onSessionEvent(f.id, question, 2, 101, RUNNER);
+    } else {
+      assert.ok(f.answer("ask", GRACE, "request_ask").ok);
+      f.ask("ask", "request_ask", { async: true });
+      flushOutbox(f);
+    }
+    const { id } = f.db.raw().prepare("SELECT command_id AS id FROM session_prompt_commands").get() as { id: string };
+    f.db.recordSessionPromptCommandReceipt({ commandId: id, runnerId: RUNNER, sessionId: f.id, state: "failed", revision: 9, now: Date.now() });
+    // The runner offers the question again after the failed answer.
+    f.db.setPendingApproval(f.id, { kind: "question", requestId: "ask", occurrenceId: "request_ask", async: true, title: "Deploy?",
+      options: [], questions: QUESTIONS, recoveryReason: "provider_restart", recoveryAction: "resume_answer", recoveryId: "request_ask" });
+    assert.ok(f.answer("ask", ADA, "request_ask").ok);
+    assert.equal(answersSent(f).length, order === "retried" ? 3 : 2);
+    f.resolve("ask", { occurrenceId: "request_ask", answeredByUserId: "usr_ada" });
+    assert.deepEqual([f.members(), f.publishedMembers()], [["none"], ["none"]], order);
+    f.db.close();
+  }
+});
+
+/** One random history of one session against the real service: a lying runner, two members, and every
+ * way an answer can be sent, held, lost or read again. The judge knows only what the runner logged and
+ * what its socket took. A resolution may name a member only if a command with their answer targeted the
+ * question it lands on, since the history was last replaced, and no command sent before the resolution was
+ * stored carried anybody else's answer for that question's occurrence, or for a recovery id that points at
+ * no question with its request id. The runner can have asked again without the control plane having received
+ * it, so the question a command targeted is the one in the runner's log or the one in the stored history. */
+async function randomHistory(db: ControlPlaneDb, seed: number) {
+  let state = seed;
+  const random = () => { // mulberry32
+    state = (state + 0x6d2b79f5) | 0;
+    let t = Math.imul(state ^ (state >>> 15), 1 | state);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+  const pick = <T>(values: readonly T[]): T => values[Math.floor(random() * values.length)]!;
+  const chance = (share: number) => random() < share;
+
+  const id = `random_${seed}`;
+  const protocol = chance(0.15) ? RUNNER_CAPABILITY_MIN_PROTOCOL.indexedHistory - 1 : PROTOCOL_VERSION;
+  db.registerRunner({ runnerId: RUNNER, hostname: "fixture", os: "linux", version: "test",
+    workspaces: [{ id: "w1", name: "Workspace", path: "/tmp/w1" }],
+    agents: [{ id: "a1", name: "Agent", driver: "codex-app-server", command: "fixture", available: true }],
+  } as unknown as Parameters<ControlPlaneDb["registerRunner"]>[0], 1, protocol);
+  db.createSession({ id, title: "Random", runnerId: RUNNER, workspaceId: "w1", agentId: "a1",
+    driver: "codex-app-server", useWorktree: false, config: {}, now: 1 });
+  db.updateSessionStatus(id, "running", 1);
+  if (protocol === PROTOCOL_VERSION) db.reconcileRunnerHistory(id, 1, 0);
+
+  const trace: string[] = [];
+  const answers: Array<{ requestId: string; occurrenceId: string | undefined; targets: SessionEventPayload[]; questions: string;
+    user: string; audited: boolean }> = [];
+  /** What the member was shown, by the durable command that carries the answer. */
+  const shownTo = new Map<string, string>();
+  let shown = "";
+  const judged = new Set<string>();
+  let violation: string | undefined;
+  const live = pick([0.5, 0.8, 1]);
+  let clock = Date.now() + 3_600_000;
+  let paused = false;
+  let crash: "before" | "after" | null = null;
+  let answering: { audited: boolean } | null = null;
+  const undelivered: LoggedEvent[] = [];
+  let named = 0;
+  let resolutions = 0;
+  let f = start();
+
+  /** A question keeps its payload object through a replaced history, so the object is the asking. */
+  type Question = Extract<SessionEventPayload, { kind: "question_request" }>;
+  const questions = () => f.runner.log.filter((event) => event.payload.kind === "question_request")
+    .map((event) => ({ seq: event.seq, payload: event.payload as Question })).reverse();
+  const stored = () => db.raw().prepare("SELECT seq, runner_seq AS runnerSeq, payload FROM session_events WHERE session_id=? ORDER BY seq")
+    .all(id) as Array<{ seq: number; runnerSeq: number; payload: string }>;
+
+  function start(log?: LoggedEvent[], epoch = 1) {
+    const next = fixture({ db, protocol, sessionId: id, ...(log ? { log } : {}) });
+    next.runner.epoch = epoch;
+    next.runner.onMessage = (message) => {
+      const command = message.type === "answer_question" ? message
+        : message.type === "durable_session_command" && message.command.type === "answer_recovered_question" ? message.command : null;
+      if (!command || command.sessionId !== id || (command.type === "answer_question" && command.action !== "submit")) return;
+      // As the runner looks it up: the exact logged question of a recovery id, the latest async question,
+      // or the latest question with the occurrence.
+      const exact = command.type === "answer_recovered_question" ? /^question:(\d+):(\d+)$/u.exec(command.recoveryId) : null;
+      const received = new Set(stored().map((event) => event.runnerSeq));
+      const targets = [questions(), questions().filter(({ seq }) => received.has(seq))].flatMap((known) =>
+        known.find(({ seq, payload }) => payload.requestId === command.requestId && (
+          command.type === "answer_question" ? payload.occurrenceId === command.occurrenceId
+            : exact ? Number(exact[1]) === f.runner.epoch && Number(exact[2]) === seq
+              : payload.async && payload.occurrenceId === command.recoveryId))?.payload ?? []);
+      const commandId = message.type === "durable_session_command" ? message.commandId : "";
+      if (commandId && !shownTo.has(commandId)) shownTo.set(commandId, shown);
+      // The occurrence the command names, or the one of the logged question its recovery id points at.
+      const occurrenceId = command.type === "answer_question" ? command.occurrenceId
+        : exact ? targets[0]?.occurrenceId : command.recoveryId;
+      const answer = { requestId: command.requestId, occurrenceId, targets, questions: shownTo.get(commandId) ?? shown, user: command.answeredByUserId ?? "nobody",
+        audited: command.type !== "answer_question" };
+      answers.push(answer);
+      if (command.type === "answer_question") answering = answer;
+    };
+    const send = next.hub.sendToRunner.bind(next.hub);
+    next.hub.sendToRunner = (runnerId, message) => {
+      const mine = crash && ["answer_question", "durable_session_command"].includes(message.type);
+      if (mine && crash === "before") throw new Error("crash");
+      const result = send(runnerId, message);
+      if (mine) throw new Error("crash");
+      return result;
+    };
+    const publish = next.hub.sessionEvent.bind(next.hub);
+    next.hub.sessionEvent = ((event, ...rest) => { judge(event.seq, event.payload); return publish(event, ...rest); }) as Hub["sessionEvent"];
+    db.campaignPaused = () => paused;
+    return next;
+  }
+
+  function judge(seq: number, payload: SessionEventPayload) {
+    if (payload.kind !== "question_resolved") return;
+    resolutions += 1;
+    const member = payload.answeredByUserId;
+    if (member === undefined) return;
+    named += 1;
+    judged.add(`${seq}:${member}`);
+    // The transcript's rule: the latest stored question with the request id, unless both name an occurrence and differ.
+    const landed = stored().reverse().find((event) => {
+      if (event.seq >= seq) return false;
+      const question = JSON.parse(event.payload) as SessionEventPayload;
+      return question.kind === "question_request" && question.requestId === payload.requestId &&
+        (!payload.occurrenceId || !question.occurrenceId || payload.occurrenceId === question.occurrenceId);
+    });
+    const asking = f.runner.log.find((event) => event.seq === landed?.runnerSeq)?.payload as Question | undefined;
+    const users = answers.filter((answer) => answer.requestId === asking?.requestId &&
+      (answer.occurrenceId === undefined || answer.occurrenceId === asking.occurrenceId))
+      .map(({ user }) => user);
+    const answered = answers.some(({ targets, questions: read, user }) =>
+      asking && user === member && targets.includes(asking) && read === JSON.stringify(asking.questions));
+    if (!answered || users.some((user) => user !== member)) {
+      // The service catches errors while it loads a history, so this is raised after the step.
+      violation ??= `seed ${seed} (v${protocol}) named ${member}, who ${answered ? "answered" : "did not answer"} that question; ` +
+        `the answers sent for its occurrence came from [${users.join(", ")}]:\n  ${trace.join("\n  ")}`;
+    }
+  }
+
+  /** Stored names are only ever those that were judged. */
+  const auditStored = () => {
+    assert.equal(violation, undefined, violation);
+    for (const event of stored()) {
+      const payload = JSON.parse(event.payload) as SessionEventPayload;
+      if (payload.kind !== "question_resolved" || payload.answeredByUserId === undefined) continue;
+      assert.ok(judged.has(`${event.seq}:${payload.answeredByUserId}`), `seed ${seed} stored an unpublished name:\n  ${trace.join("\n  ")}`);
+    }
+  };
+  const settle = async () => { for (let turn = 0; turn < 6; turn += 1) await new Promise((resolve) => setImmediate(resolve)); };
+  const deliver = (count = undelivered.length) => {
+    for (const event of undelivered.splice(0, count)) f.svc.onSessionEvent(id, event.payload, event.seq, event.ts, RUNNER);
+  };
+  const log = (payload: SessionEventPayload) => {
+    const event = { seq: (f.runner.log.at(-1)?.seq ?? 0) + 1, ts: 100 + f.runner.log.length, payload };
+    f.runner.log.push(event);
+    undelivered.push(event);
+    if (chance(live)) deliver();
+  };
+  const reconnect = () => { f.runner.accepts = true; f.runner.closing = false; f.hub.attachRunner(RUNNER, f.socket); };
+  const restart = async () => {
+    await settle();
+    crash = null;
+    f = start(f.runner.log, f.runner.epoch);
+  };
+  const requests = ["ask", "ask", "ask", "ask", "ask", "other"];
+  const occurrences = ["o1", "o1", "o1", "o2"];
+  const asked = () => [{ ...QUESTIONS[0]!, question: chance(0.85) ? "Deploy?" : "Delete production?" }];
+  const commands = () => (db.raw().prepare("SELECT command_id AS id, revision FROM session_prompt_commands WHERE session_id=? ORDER BY rowid DESC")
+    .all(id) as Array<{ id: string; revision: number }>);
+
+  const offer = () => {
+    // The runner's card, usually true to a logged question, sometimes mixing two of them.
+    const known = questions();
+    const [shown, targeted] = [pick(known), pick(known)];
+    if (!shown || !targeted) return;
+    const other = chance(0.3) ? targeted : shown;
+    const async = shown.payload.async;
+    const recovered = !async && chance(0.6);
+    db.setPendingApproval(id, { kind: "question", requestId: shown.payload.requestId, occurrenceId: shown.payload.occurrenceId!,
+      title: "Deploy?", options: [], questions: shown.payload.questions,
+      ...(async ? { async: true, recoveryId: other.payload.occurrenceId! } : {}),
+      ...(recovered ? { recoveryReason: "provider_restart", recoveryAction: "resume_answer",
+        recoveryId: chance(0.95) ? `question:${f.runner.epoch}:${other.seq}` : "question-retry:1" } : {}) });
+  };
+  const receipt = (state: "failed" | "accepted") => {
+    const command = commands()[0];
+    if (command) db.recordSessionPromptCommandReceipt({ commandId: command.id, runnerId: RUNNER, sessionId: id, state,
+      revision: command.revision + 1, now: Date.now() });
+  };
+
+  const steps: Array<[number, string, () => unknown]> = [
+    [5, "ask", () => {
+      const again = chance(0.5) ? questions()[0]?.payload : undefined;
+      log(again ? { ...again } : { kind: "question_request", requestId: pick(requests), occurrenceId: pick(occurrences), questions: asked(),
+        ...(chance(0.5) ? { async: true as const } : {}) });
+    }],
+    [10, "resolve", () => {
+      // Mostly claims for a question that exists, one by each member, so wrong evidence shows at once.
+      const question = chance(0.9) ? pick(questions().slice(0, 2))?.payload : undefined;
+      const occurrenceId = question ? question.occurrenceId : pick(occurrences);
+      for (const { id: answeredByUserId } of [GRACE, ADA]) {
+        log({ kind: "question_resolved", requestId: question?.requestId ?? pick(requests), answered: true,
+          resolutionReason: "submitted", ...(chance(0.5) ? { occurrenceId } : {}), answeredByUserId });
+      }
+    }],
+    [12, "answer", async () => {
+      const cards = () => pendingRequests(db.getSession(id)!.pendingApproval).filter((request) => request.kind === "question");
+      if (!cards().length) offer();
+      const card = pick(cards());
+      if (!card) return;
+      // Another durable answer to the same question needs the runner to report the last one failed.
+      if (chance(0.5)) receipt("failed");
+      if (chance(0.06)) crash = pick(["before", "after"] as const);
+      const crashed = crash;
+      answering = null;
+      shown = JSON.stringify(card.questions);
+      let result: unknown;
+      try {
+        const parent = chance(0.05);
+        const next = chance(0.6) && answers.length ? (answers.at(-1)!.user === GRACE.id ? ADA : GRACE) : pick([GRACE, ADA]);
+        result = f.svc.answerQuestion(id, card.requestId, { q: "Yes" }, parent ? { kind: "agent", id: "parent" } : next,
+          "submit", parent ? "parent" : undefined, card.occurrenceId);
+      } catch { /* the control plane stops here */ }
+      for (const { id: command } of commands()) if (!shownTo.has(command)) shownTo.set(command, shown);
+      if (answering && (result as { ok?: boolean } | undefined)?.ok) (answering as { audited: boolean }).audited = true;
+      trace.push(`  -> ${crashed ? `crash ${crashed} ` : ""}${JSON.stringify((result as { ok?: boolean; error?: string } | undefined)?.error ?? "ok")}, sent ${answers.length}`);
+      if (crashed) await restart();
+    }],
+    [2, "offer", offer],
+    [2, "deliver one", () => deliver(1)],
+    [1, "lose frames", () => { undelivered.length = 0; }],
+    [2, "report tail", () => { if (protocol === PROTOCOL_VERSION) db.reconcileRunnerHistory(id, f.runner.epoch, f.runner.log.at(-1)?.seq ?? 0); }],
+    [2, "hydrate", () => { undelivered.length = 0; return f.svc.hydrateHistory(id); }],
+    [2, "pause", () => { paused = !paused && chance(0.5); }],
+    [4, "flush", () => {
+      clock += 60_000;
+      (f.svc as unknown as { promptOutbox: SessionPromptOutbox }).promptOutbox.flush(clock);
+    }],
+    [1, "cancel", () => { const command = pick(commands()); if (command) db.cancelPendingSessionPromptCommand(id, command.id, Date.now()); }],
+    [2, "receipt", () => receipt(pick(["failed", "accepted"] as const))],
+    [1, "prune", () => {
+      db.pruneSessionPromptCommands(Date.now() + 365 * 86_400_000);
+      const kept = new Set(commands().map((command) => command.id));
+      for (const command of shownTo.keys()) if (!kept.has(command)) shownTo.delete(command);
+    }],
+    [1, "socket", () => { if (chance(0.5)) f.runner.closing = true; else f.runner.accepts = false; }],
+    [3, "reconnect", reconnect],
+    [1, "restart", restart],
+    [0.5, "upgrade", async () => {
+      await settle();
+      db.raw().exec("DROP TABLE question_answerers; DROP INDEX idx_session_events_question_request");
+      // Neither the audit log nor a stored question shows an answer whose send the old build did not survive.
+      const received = new Set(stored().map((event) => event.runnerSeq));
+      const known = questions().filter(({ seq }) => received.has(seq)).map(({ payload }) => payload);
+      for (const answer of answers.splice(0)) {
+        if (answer.audited || known.some(({ requestId, occurrenceId }) => requestId === answer.requestId &&
+          occurrenceId === answer.occurrenceId)) answers.push(answer);
+      }
+      QuestionAnswerers.install(db.raw());
+      judged.clear();
+      await restart();
+    }],
+    [0.5, "replace history", async () => {
+      await settle();
+      undelivered.length = 0;
+      const events = chance(0.5) ? f.runner.log : f.runner.log.filter(() => chance(0.8));
+      judged.clear();
+      for (const answer of answers) answer.targets = [];
+      await f.replaceHistory([...events]);
+    }],
+  ];
+  // Each history favours some steps and leaves others out, so that rare ones also come together.
+  for (const step of steps.slice(3)) step[0] *= pick([0, 0, 1, 1, 4]);
+  const total = steps.reduce((sum, [weight]) => sum + weight, 0);
+  for (let step = 0; step < 50; step += 1) {
+    let at = random() * total;
+    const [, name, run] = steps.find(([weight]) => (at -= weight) < 0) ?? steps[0]!;
+    trace.push(`${name} [log ${f.runner.log.length}, held ${undelivered.length}]`);
+    const before = f.runner.log.length;
+    await run();
+    if (["ask", "resolve"].includes(name)) trace.push(`  -> ${f.runner.log.slice(before).map((event) => JSON.stringify(event.payload)).join()}`);
+    if (name === "offer") trace.push(`  -> ${JSON.stringify(db.getSession(id)!.pendingApproval)}`);
+    if (chance(0.5)) await settle();
+    auditStored();
+    if ((f.runner.closing || !f.runner.accepts) && chance(0.4)) reconnect();
+  }
+  await settle();
+  auditStored();
+  return { named, resolutions };
+}
+
+test("no random order of askings, answers, sends and restarts names a wrong member (#2605)", async () => {
+  // WOLLIPOG_QUESTION_SEEDS="<first>:<count>" runs other or more seeds.
+  const [first, count] = (process.env.WOLLIPOG_QUESTION_SEEDS ?? "1:60").split(":").map(Number) as [number, number];
+  const db = ControlPlaneDb.open(":memory:");
+  const paused = db.campaignPaused.bind(db);
+  let named = 0;
+  let resolutions = 0;
+  const failures: string[] = [];
+  for (let seed = first; seed < first + count; seed += 1) {
+    try {
+      const result = await randomHistory(db, seed);
+      named += result.named;
+      resolutions += result.resolutions;
+    } catch (error) {
+      failures.push((error as Error).message);
+    }
+    db.campaignPaused = paused;
+  }
+  if (process.env.WOLLIPOG_QUESTION_SEEDS) {
+    console.log(`seeds ${first}..${first + count - 1}: ${named} of ${resolutions} resolutions named, ${failures.length} seeds failed`);
+    for (const failure of failures) console.log(failure.split("\n")[0]);
+  }
+  assert.equal(failures.length, 0, failures[0]);
+  assert.ok(named > count / 10, `only ${named} of ${resolutions} resolutions named a member, so little was tested`);
+  db.close();
 });

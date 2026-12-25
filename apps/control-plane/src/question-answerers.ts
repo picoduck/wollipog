@@ -1,22 +1,27 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import type { AgentQuestion, SessionEventPayload } from "@wollipog/protocol";
 
 type QuestionRequest = Extract<SessionEventPayload, { kind: "question_request" }>;
 type QuestionResolution = Extract<SessionEventPayload, { kind: "question_resolved" }>;
 
-/** One submitted answer, with the occurrence its command targets. `userId` is null when no member
+/** One submitted answer, by the question its command targets. `userId` is null when no member
  * submitted it. */
 export interface SentQuestionAnswer {
   sessionId: string;
-  occurrenceId: string;
+  /** An answer without one contests its whole request id. */
+  occurrenceId: string | undefined;
+  /** What the command names instead of an occurrence, for a recovered blocking question. */
+  recoveryId?: string;
   requestId: string;
+  async: boolean;
   questions: readonly AgentQuestion[];
   userId: string | null;
 }
 
-const digestOf = (value: unknown) =>
-  createHash("sha256").update(JSON.stringify(value) ?? "").digest("hex");
+/** What a member answered. A blocking and an async question are never the same one, whatever their ids. */
+const digestOf = (async: boolean, questions: unknown) =>
+  createHash("sha256").update(JSON.stringify([async, questions])).digest("hex");
 
 /** Whether a resolution can land on this question, by the transcript's own rule (web timeline.ts):
  * the latest question with its request id, unless both name an occurrence and the two differ. */
@@ -35,22 +40,32 @@ export function withoutAnswerer(payload: SessionEventPayload): SessionEventPaylo
  * functions can stop at a NUL, so either could match an answer to another question's id. */
 const storable = (id: string) => !/[\0\p{Cs}]/u.test(id);
 
+interface AnswerRow {
+  id: number;
+  session_id: string;
+  occurrence_id: string;
+  request_id: string;
+  question_digest: string;
+  recovery_id: string | null;
+  sent: number;
+  question_seq: number | null;
+}
+
 /** Who answered each question, as the control plane sent it (#2605). The runner's `question_resolved`
  * repeats that member, and the transcript names them, so the control plane keeps its own record and
  * shows a member only where the two agree. The runner's value is never a fallback.
  *
  * Each resolution is decided once, when it is first stored. Stored events only ever gain later ones, so
  * the answers that could have settled it are those already sent for the question it lands on. It names a
- * member only if all of those came from that member.
+ * member only if they answered that question, and every answer sent for its occurrence came from them.
  *
  * The guarantee: a named member sent an answer to that exact question before the resolution was stored,
- * and no other member did. The limit: nothing shows which logged resolution a runner produced from that
- * answer, or when it really logged it. A dishonest runner can therefore attach the name of a member who
- * did answer to a resolution of its own for that same question.
- *
- * The exception: the command for a blocking question recovered after a provider restart carries the
- * runner's own recovery id, not an occurrence. Which asking that answer belongs to rests on the runner's
- * card, so a dishonest runner could put the name on another asking with the same request id and question.
+ * and no other member did. The limit: nothing shows which logged event a runner produced from that answer,
+ * or when it really logged it. A dishonest runner can therefore attach the name of a member who did answer
+ * to a resolution of its own for that same question. And when it has asked the same question again without
+ * that having arrived yet, an answer counts for the asking the control plane has, so its member can be named
+ * on that earlier one. The cost: a question asked again that a second member answers names nobody, even when
+ * the first answer failed, because only the runner says that it did.
  *
  * Reading a history again proves nothing: where an earlier answer belongs in it is no longer known. So
  * replacing a stored history drops its names for good, a fork shows none for the answers it inherits,
@@ -60,13 +75,15 @@ export class QuestionAnswerers {
 
   /** Creating the table marks the upgrade: members stored before it rest on the runner's word alone,
    * so the same transaction removes them. Every later write is checked. Who answered the questions stored
-   * by then is not known either, so each gets one sent answer by nobody, which keeps it neutral. */
+   * by then is not known either, so each gets one sent answer by nobody, which keeps it neutral. The audit
+   * log adds the request ids answered before a question itself was stored. It never supplies a name. */
   static install(db: DatabaseSync): void {
     if (db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='question_answerers'").get()) return;
     db.exec("BEGIN IMMEDIATE");
     try {
       // user_id is '' for an answer no member submitted. question_seq is the stored question a sent answer
-      // went to, or null when that is unknown.
+      // went to, or null when that is unknown: it then contests its occurrence, or its whole request id
+      // when the occurrence is unknown ('') or its command named a recovery id instead.
       db.exec(`
         CREATE TABLE question_answerers (
           id INTEGER PRIMARY KEY,
@@ -76,18 +93,23 @@ export class QuestionAnswerers {
           request_id TEXT NOT NULL,
           question_digest TEXT NOT NULL,
           user_id TEXT NOT NULL,
+          recovery_id TEXT,
           sent INTEGER NOT NULL DEFAULT 0,
           question_seq INTEGER
         );
-        CREATE INDEX idx_question_answerers_occurrence ON question_answerers(session_id, occurrence_id);
+        CREATE INDEX idx_question_answerers_request ON question_answerers(session_id, request_id);
         CREATE INDEX idx_session_events_question_request ON session_events(session_id, seq) WHERE kind='question_request';
         UPDATE session_events SET payload=json_remove(payload, '$.answeredByUserId')
          WHERE kind='question_resolved'
            AND CASE WHEN json_valid(payload) THEN json_type(payload, '$.answeredByUserId') END IS NOT NULL;
         INSERT INTO question_answerers (session_id, command_id, occurrence_id, request_id, question_digest, user_id, sent)
-        SELECT DISTINCT session_id, '', json_extract(payload, '$.occurrenceId'), '', '', '', 1 FROM session_events
-         WHERE kind='question_request' AND session_id IN (SELECT id FROM sessions)
-           AND CASE WHEN json_valid(payload) THEN json_type(payload, '$.occurrenceId') END='text';
+        SELECT DISTINCT session_id, '', json_extract(payload, '$.occurrenceId'), json_extract(payload, '$.requestId'), '', '', 1
+          FROM session_events
+         WHERE kind='question_request' AND session_id IN (SELECT id FROM sessions) AND CASE WHEN json_valid(payload)
+           THEN json_type(payload, '$.occurrenceId')='text' AND json_type(payload, '$.requestId')='text' END;
+        INSERT INTO question_answerers (session_id, command_id, occurrence_id, request_id, question_digest, user_id, sent)
+        SELECT DISTINCT session_id, '', '', request_id, '', '', 1 FROM governance_audit
+         WHERE approval_kind='question' AND stage='resolution' AND outcome='answered' AND session_id IN (SELECT id FROM sessions);
       `);
       db.exec("COMMIT");
     } catch (error) {
@@ -102,11 +124,19 @@ export class QuestionAnswerers {
   record(answer: SentQuestionAnswer, commandId: string): void {
     this.db.prepare("DELETE FROM question_answerers WHERE session_id=? AND command_id=? AND sent=0")
       .run(answer.sessionId, commandId);
-    if (!storable(answer.occurrenceId) || !storable(answer.requestId)) return;
+    if (!storable(answer.requestId)) return;
     this.db.prepare(
-      `INSERT INTO question_answerers (session_id, command_id, occurrence_id, request_id, question_digest, user_id)
-       VALUES (?, ?, ?, ?, ?, ?)`,
-    ).run(answer.sessionId, commandId, answer.occurrenceId, answer.requestId, digestOf(answer.questions), answer.userId ?? "");
+      `INSERT INTO question_answerers (session_id, command_id, occurrence_id, request_id, question_digest, user_id, recovery_id)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    ).run(answer.sessionId, commandId, answer.occurrenceId && storable(answer.occurrenceId) ? answer.occurrenceId : "",
+      answer.requestId, digestOf(answer.async, answer.questions), answer.userId ?? "", answer.recoveryId ?? null);
+  }
+
+  /** `record` and `markSent` for an answer that goes out at once, without a durable command. */
+  sendNow(answer: SentQuestionAnswer): (accepted: boolean) => void {
+    const commandId = randomUUID();
+    this.record(answer, commandId);
+    return this.markSent(answer.sessionId, commandId);
   }
 
   /** Mark the command's answer sent, durably before the send, but bound to no question yet: a crash can
@@ -116,31 +146,48 @@ export class QuestionAnswerers {
   markSent(sessionId: string, commandId: string): (accepted: boolean) => void {
     // A command id can be used again once the outbox has pruned its first use.
     const row = this.db.prepare(
-      `SELECT id, occurrence_id, request_id, question_digest, sent
-         FROM question_answerers WHERE session_id=? AND command_id=? ORDER BY id DESC`,
-    ).get(sessionId, commandId) as
-      { id: number; occurrence_id: string; request_id: string; question_digest: string; sent: number } | undefined;
+      "SELECT * FROM question_answerers WHERE session_id=? AND command_id=? ORDER BY id DESC",
+    ).get(sessionId, commandId) as AnswerRow | undefined;
     if (!row || row.sent) return () => {};
-    // An answer goes to its occurrence's latest question. While the stored history is incomplete that
-    // question, and resolutions logged before this answer, can still be missing.
-    const latest = this.db.prepare(
-      `SELECT seq, payload FROM session_events WHERE session_id=? AND kind='question_request'
-          AND json_extract(payload, '$.occurrenceId')=? ORDER BY seq DESC LIMIT 1`,
-    ).get(sessionId, row.occurrence_id) as { seq: number; payload: string } | undefined;
-    const question = latest && JSON.parse(latest.payload) as QuestionRequest;
-    const known = question && question.occurrenceId === row.occurrence_id &&
-      question.requestId === row.request_id && digestOf(question.questions) === row.question_digest &&
-      this.db.prepare("SELECT 1 FROM sessions WHERE id=? AND hydrated_seq>=runner_history_tail_seq").get(sessionId);
+    const target = this.targetQuestion(row);
     const update = this.db.prepare("UPDATE question_answerers SET sent=?, question_seq=? WHERE id=?");
     update.run(1, null, row.id);
     return (accepted) => {
-      if (accepted && !known) return;
+      if (accepted && target === null) return;
       try {
-        update.run(accepted ? 1 : 0, accepted ? latest!.seq : null, row.id);
+        update.run(accepted ? 1 : 0, accepted ? target : null, row.id);
       } catch {
         // The answer's own outcome stands. Unbound, it names nobody.
       }
     };
+  }
+
+  /** The stored question a command sent now goes to, or null when that is not certain. While the stored
+   * history is incomplete, that question, and resolutions logged before this answer, can be missing. */
+  private targetQuestion(row: AnswerRow): number | null {
+    const history = this.db.prepare(
+      "SELECT runner_history_epoch AS epoch FROM sessions WHERE id=? AND hydrated_seq>=runner_history_tail_seq",
+    ).get(row.session_id) as { epoch: number | null } | undefined;
+    if (!history) return null;
+    let found: { seq: number; payload: string } | undefined;
+    if (row.recovery_id === null) {
+      // The runner looks for the latest question with the occurrence id.
+      found = this.db.prepare(
+        `SELECT seq, payload FROM session_events WHERE session_id=? AND kind='question_request'
+            AND json_extract(payload, '$.occurrenceId')=? ORDER BY seq DESC LIMIT 1`,
+      ).get(row.session_id, row.occurrence_id) as typeof found;
+    } else {
+      // The runner's recovery id is the log epoch and sequence of one question. Any other form is not understood.
+      const [, epoch, seq] = /^question:(0|[1-9]\d{0,14}):([1-9]\d{0,14})$/u.exec(row.recovery_id) ?? [];
+      if (epoch === undefined || Number(epoch) !== history.epoch) return null;
+      found = this.db.prepare(
+        "SELECT seq, payload FROM session_events WHERE session_id=? AND kind='question_request' AND runner_seq=?",
+      ).get(row.session_id, Number(seq)) as typeof found;
+    }
+    if (!found) return null;
+    const question = JSON.parse(found.payload) as QuestionRequest;
+    return question.occurrenceId === row.occurrence_id && question.requestId === row.request_id &&
+      digestOf(question.async === true, question.questions) === row.question_digest ? found.seq : null;
   }
 
   /** The stored history was dropped to be read again, so no sent answer can be placed in it. */
@@ -164,12 +211,14 @@ export class QuestionAnswerers {
       .get(sessionId, userId)) return false;
     const question = this.resolvedQuestion(sessionId, resolution);
     if (!question) return false;
-    // An answer whose question is unknown could have settled this resolution too.
+    // Any answer sent for the occurrence could have settled this too: the runner may already have asked
+    // again when it went out. So could one whose occurrence is unknown.
     const answers = this.db.prepare(
       `SELECT user_id, question_seq FROM question_answerers
-        WHERE session_id=? AND occurrence_id=? AND sent=1 AND (question_seq=? OR question_seq IS NULL)`,
-    ).all(sessionId, question.occurrenceId, question.seq) as Array<{ user_id: string; question_seq: number | null }>;
-    return answers.every((answer) => answer.user_id === userId) && answers.some((answer) => answer.question_seq !== null);
+        WHERE session_id=? AND request_id=? AND sent=1
+          AND (occurrence_id IN ('', ?) OR (recovery_id IS NOT NULL AND question_seq IS NULL))`,
+    ).all(sessionId, resolution.requestId, question.occurrenceId) as Array<{ user_id: string; question_seq: number | null }>;
+    return answers.every((answer) => answer.user_id === userId) && answers.some((answer) => answer.question_seq === question.seq);
   }
 
   /** The stored question the session's next resolution lands on, when it logged a usable occurrence. */

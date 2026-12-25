@@ -22639,9 +22639,10 @@ export class SessionsService {
     // The runner repeats the member on its resolution, so the control plane keeps its own record of
     // whom it sent for this occurrence and shows nobody the record does not prove (#2605).
     // An async answer's command targets the recovery id, whatever occurrence the runner's card names.
-    const targetOccurrenceId = pending.async ? pending.recoveryId : pending.occurrenceId;
-    const sentAnswer = action === "submit" && targetOccurrenceId
-      ? { sessionId, occurrenceId: targetOccurrenceId, requestId, questions: pending.questions ?? [], userId: answeredByUserId ?? null }
+    const sentAnswer = action === "submit"
+      ? { sessionId, occurrenceId: pending.async ? pending.recoveryId : pending.occurrenceId, requestId, async: pending.async === true,
+          questions: pending.questions ?? [], userId: answeredByUserId ?? null,
+          ...(!pending.async && pending.recoveryReason === "provider_restart" ? { recoveryId: pending.recoveryId ?? "" } : {}) }
       : undefined;
 
     if ((pending.async || pending.recoveryReason === "provider_restart") && action === "submit") {
@@ -22721,9 +22722,7 @@ export class SessionsService {
       return ok(this.db.getSession(sessionId)!);
     }
 
-    const answerId = randomUUID();
-    if (sentAnswer) this.db.questionAnswerers.record(sentAnswer, answerId);
-    const settle = this.db.questionAnswerers.markSent(sessionId, answerId);
+    const settle = sentAnswer && this.db.questionAnswerers.sendNow(sentAnswer);
     const sent = this.hub.sendToRunner(session.runnerId, {
       type: "answer_question", sessionId, requestId, answers, action,
       ...(pending.occurrenceId ? { occurrenceId: pending.occurrenceId } : {}),
@@ -22732,7 +22731,7 @@ export class SessionsService {
       ...(resolvedByParentSessionId ? { resolvedByParentSessionId } : {}),
       ...(automaticResponse && action === "dismiss" && actor.kind === "system" ? { automaticResponse } : {}),
     });
-    settle(sent);
+    settle?.(sent);
     if (!sent) {
       this.recordGovernanceAudit(session, pending, "resolution", "delivery_failed", actor, Date.now(), {
         content: auditContent,
@@ -25899,11 +25898,14 @@ export class SessionsService {
       const automatic = questionPolicyAnswers(payload.questions, this.db.listGovernancePolicies(), this.db.sessionPersonalUser(sessionId), session());
       if (automatic) {
         const policySummary = this.questionAnswerSummary(sessionId, payload.questions, automatic.answers);
+        const settle = this.db.questionAnswerers.sendNow({ sessionId, occurrenceId: approval.occurrenceId,
+          requestId: approval.requestId, async: payload.async === true, questions: payload.questions, userId: null });
         const sent = this.hub.sendToRunner(head.runnerId, {
           type: "answer_question", sessionId, requestId: approval.requestId,
           answers: automatic.answers, action: "submit",
           ...(policySummary ? { answerSummary: policySummary } : {}),
         });
+        settle(sent);
         for (const policy of automatic.policies) {
           this.recordGovernanceAudit(session(), approval, "policy_decision", sent ? "answered" : "delivery_failed",
             { kind: "policy", id: policy.policyId }, now, { governancePolicyId: policy.policyId });
