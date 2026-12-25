@@ -152,3 +152,22 @@ test("a retained Full Control detail never makes a reconnected Custom summary re
   assert.notEqual(outstandingSessionResult(current),null);
   assert.equal(sessionRowStatus(current).badge?.meta.label,"Ready for Review");
 });
+
+test("an inventory is the previous credential's until the next one is complete, paged or whole (#5362)", () => {
+  const store = new Store();
+  const connect = (credential: string | null) => store.dispatch({ type: "conn", conn: "connecting", credential });
+  const inventory = (over: object) => store.dispatch({ type: "msg", msg: { type: "snapshot", runners: [], boxes: [], sessions: [], ...over } });
+  const readWith = () => store.getState().inventoryCredential;
+  connect(null);
+  assert.equal(readWith(), undefined, "no inventory yet");
+  inventory({ sessions: [session("private")] });
+  assert.equal(readWith(), null, "a device that is not paired");
+  connect("second");
+  store.dispatch({ type: "conn", conn: "online" });
+  assert.equal(readWith(), null);
+  inventory({ sessionsComplete: false });
+  store.dispatch({ type: "msg", msg: { type: "session_snapshot_page", sessions: [session("shared")], complete: false } });
+  assert.equal(readWith(), null, "the earlier sessions are still held");
+  store.dispatch({ type: "msg", msg: { type: "session_snapshot_page", sessions: [], complete: true } });
+  assert.deepEqual([readWith(), [...store.getState().sessions.keys()]], ["second", ["shared"]]);
+});

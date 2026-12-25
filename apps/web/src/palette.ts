@@ -220,15 +220,16 @@ interface PaletteHomeSection {
   late: boolean;
 }
 
-/** What says who is waiting beyond the sessions themselves. Only the store's inventory brings the
- * reminders, and a snoozed session must not be called waiting before they are known. */
+/** Who may be waiting, and what says so beyond the sessions themselves. Only the store's inventory
+ * brings the reminders, so only its sessions count: one the catalog alone names may be snoozed. */
 export interface PaletteAttention {
+  sessions: ReadonlyMap<string, SessionView>;
   reminders: ReadonlyMap<string, SessionReminderView>;
   pins: ReadonlySet<string>;
 }
 
 /** The two attention groups, without the sessions already on a row. */
-function attentionSections(sessions: ReadonlyMap<string, SessionView>, { reminders, pins }: PaletteAttention,
+function attentionSections({ sessions, reminders, pins }: PaletteAttention,
   listed: ReadonlySet<string>, late: boolean): PaletteHomeSection[] {
   const { needsInput, readyForReview } = sessionsNeedingYou(sessions.values(), reminders, pins);
   const group = (id: PaletteHomeSection["id"], all: readonly SessionView[], limit: number): PaletteHomeSection => {
@@ -252,7 +253,7 @@ export function capturePaletteHome({ sessions, recent, attention, trailing }: {
   /** The palette has already shown rows. */
   trailing: boolean;
 }): PaletteHome {
-  const groups = attention ? attentionSections(sessions, attention, new Set(), trailing) : [];
+  const groups = attention ? attentionSections(attention, new Set(), trailing) : [];
   const listed = listedIds(groups);
   const recentIds = recent.filter((id) => sessions.has(id) && !listed.has(id));
   return {
@@ -267,11 +268,10 @@ export function capturePaletteHome({ sessions, recent, attention, trailing }: {
 export function extendPaletteHome(home: PaletteHome, sessions: ReadonlyMap<string, SessionView>,
   attention: PaletteAttention | null): PaletteHome {
   if (home.attentionPending) {
-    return attention === null ? home : {
-      ...home,
-      sections: [...home.sections, ...attentionSections(sessions, attention, listedIds(home.sections), true)],
-      attentionPending: false,
-    };
+    if (attention === null) return home;
+    const sections = [...home.sections, ...attentionSections(attention, listedIds(home.sections), true)];
+    const listed = listedIds(sections);
+    return { sections, unnamed: home.unnamed.filter((id) => !listed.has(id)), attentionPending: false };
   }
   const named = home.unnamed.filter((id) => sessions.get(id)?.archived);
   if (named.length === 0) return home;

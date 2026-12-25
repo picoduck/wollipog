@@ -123,7 +123,7 @@ const actions: PaletteEntry[] = [
 const byId = (...sessions: SessionView[]) => new Map(sessions.map((session) => [session.id, session]));
 const home = (sessions: ReadonlyMap<string, SessionView>, recent: readonly string[] = [], { reminders = new Map(), pins = new Set(), trailing = false }:
   { reminders?: ReadonlyMap<string, SessionReminderView>; pins?: ReadonlySet<string>; trailing?: boolean } = {}) =>
-  capturePaletteHome({ sessions, recent, attention: { reminders, pins }, trailing });
+  capturePaletteHome({ sessions, recent, attention: { sessions, reminders, pins }, trailing });
 const shape = (sections: ReturnType<typeof paletteSections>) =>
   sections.map((section) => [section.label, section.entries.map((entry) => entry.label)]);
 
@@ -419,7 +419,7 @@ test("extendPaletteHome: no session is called waiting before the reminders are k
   const captured = capturePaletteHome({ sessions, recent: [ATTENTION_IDS.quiet, ATTENTION_IDS.east], attention: null, trailing: false });
   assert.deepEqual(rowIds(show(sessions, captured)).map(([label]) => label), ["Recent", "Go To", "Actions"]);
   assert.equal(extendPaletteHome(captured, sessions, null), captured);
-  const extended = extendPaletteHome(captured, sessions, { reminders, pins });
+  const extended = extendPaletteHome(captured, sessions, { sessions, reminders, pins });
   const sections = rowIds(show(sessions, extended));
   assert.deepEqual(sections.map(([label]) => label), ["Recent", "Go To", "Actions", "Needs Your Input", "Ready for Review"]);
   const waiting = sessionsNeedingYou(sessions.values(), reminders, pins).needsInput.map((session) => session.id);
@@ -428,7 +428,27 @@ test("extendPaletteHome: no session is called waiting before the reminders are k
   assert.deepEqual(sections[3]![1], [...waiting.slice(1, 5), "5 More in Sessions"], "the one already in Recent is not repeated");
   const numbers = show(sessions, extended).flatMap((section) => section.entries).filter((entry) => entry.number).map((entry) => entry.key);
   assert.deepEqual(numbers.slice(0, 3), [`recent:${ATTENTION_IDS.quiet}`, `recent:${ATTENTION_IDS.east}`, `needs-input:${ATTENTION_IDS.west}`]);
-  assert.equal(extendPaletteHome(extended, sessions, { reminders, pins }), extended);
+  assert.equal(extendPaletteHome(extended, sessions, { sessions, reminders, pins }), extended);
+});
+
+test("extendPaletteHome: a recent session first named as waiting keeps that one row when it is archived (#5362)", () => {
+  const { id } = urgentArrival();
+  const empty = capturePaletteHome({ sessions: byId(), recent: [id], attention: null, trailing: true });
+  const sessions = byId(urgentArrival());
+  const waiting = extendPaletteHome(empty, sessions, { sessions, reminders, pins: new Set() });
+  const archived = byId({ ...urgentArrival(), archived: true });
+  assert.equal(extendPaletteHome(waiting, archived, null), waiting);
+  const rows = show(archived, waiting).flatMap((section) => section.entries).filter((entry) => entry.kind === "session");
+  assert.deepEqual(rows.map((entry) => [entry.key, entry.number]), [[`needs-input:${id}`, 1]]);
+});
+
+test("capturePaletteHome: only sessions of the store's inventory are called waiting (#5362)", () => {
+  // The catalog alone names the rest, and nothing says yet whether they are snoozed.
+  const sessions = busy();
+  const stored = byId(sessions.get(ATTENTION_IDS.west)!, sessions.get(ATTENTION_IDS.quiet)!);
+  const captured = capturePaletteHome({ sessions, recent: [ATTENTION_IDS.east], attention: { sessions: stored, reminders, pins: new Set() }, trailing: false });
+  assert.deepEqual(captured.sections.map(({ id, sessionIds }) => [id, sessionIds]),
+    [["needs-input", [ATTENTION_IDS.west]], ["recent", [ATTENTION_IDS.east]]]);
 });
 
 test("capturePaletteHome: sessions that arrive after the palette showed rows are listed after them (#5362)", () => {

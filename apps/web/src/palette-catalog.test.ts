@@ -2,7 +2,10 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { SessionView } from "@wollipog/protocol";
 import { storeDeviceToken } from "./device-token.js";
-import { cachedPaletteCatalog, keepArchivedPaletteSession, PALETTE_CATALOG_MAX_AGE_MS, refreshPaletteCatalog, supersedePaletteSessions } from "./palette-catalog.js";
+import {
+  cachedPaletteCatalog, keepArchivedPaletteSession, keptPaletteSessions, PALETTE_CATALOG_MAX_AGE_MS, refreshPaletteCatalog,
+  releaseKeptPaletteSessions, supersedePaletteSessions,
+} from "./palette-catalog.js";
 
 const session = (id: string) => ({ id, title: id, archived: true }) as unknown as SessionView;
 
@@ -102,32 +105,37 @@ test("sessions the store speaks for leave the catalog, including during a read",
   assert.equal(cachedPaletteCatalog(api)?.sessions, before?.sessions, "without copying the list");
 });
 
-test("a session archived since the catalog was read joins that client's catalog only, including during a read (#5362)", async () => {
-  let finish!: (value: { sessions: SessionView[] }) => void;
-  const here = client([() => new Promise((resolve) => { finish = resolve; })]);
-  const elsewhere = client([async () => ({ sessions: [session("other")] })]);
-  await refreshPaletteCatalog(elsewhere);
-  const read = refreshPaletteCatalog(here);
-  keepArchivedPaletteSession(here, session("now-archived"));
-  keepArchivedPaletteSession(here, session("deleted-since"));
-  supersedePaletteSessions(["deleted-since"]);
-  // The server answered before the session was archived.
-  finish({ sessions: [{ ...session("now-archived"), archived: false }, session("old")] });
-  await read;
-  assert.deepEqual(ids(here), ["now-archived", "old"]);
-  assert.equal(cachedPaletteCatalog(here)!.sessions.get("now-archived")!.archived, true);
-  assert.deepEqual(ids(elsewhere), ["other"], "another instance never hears of it");
+test("a session an open palette keeps outlasts older reads and failed ones, until a later read or the store settles it (#5362)", async () => {
+  const answers: Array<{ finish: (value: { sessions: SessionView[] }) => void; fail: (error: Error) => void }> = [];
+  const api = client([() => new Promise((finish, fail) => { answers.push({ finish, fail }); })]);
+  const shown = () => [...keptPaletteSessions(api).values()].filter((kept) => !kept.settled).map((kept) => kept.session.id);
+  const start = Date.now();
+  const first = refreshPaletteCatalog(api, start)!;
+  const gone = session("gone");
+  for (const kept of [session("kept"), gone, session("unarchived"), session("deleted")]) keepArchivedPaletteSession(api, kept);
+  const before = keptPaletteSessions(api);
+  keepArchivedPaletteSession(api, gone);
+  assert.equal(keptPaletteSessions(api), before, "the same record changes nothing");
+  supersedePaletteSessions(["deleted"]);
+  assert.deepEqual(shown(), ["kept", "gone", "unarchived"]);
+  answers[0]!.finish({ sessions: [] });
+  await first;
+  assert.deepEqual(shown(), ["kept", "gone", "unarchived"], "that read may be older than the archiving");
+  assert.deepEqual(ids(api, start), [], "the catalog itself never takes one");
 
-  const later = session("later");
-  const before = cachedPaletteCatalog(here)!;
-  keepArchivedPaletteSession(here, later);
-  assert.deepEqual(ids(here), ["now-archived", "old", "later"]);
-  assert.equal(cachedPaletteCatalog(here)!.expiresAt, before.expiresAt, "and leaves with the rest");
-  const settled = cachedPaletteCatalog(here);
-  keepArchivedPaletteSession(here, later);
-  assert.equal(cachedPaletteCatalog(here), settled, "the same record changes nothing");
-  supersedePaletteSessions(["later"]);
-  assert.deepEqual(ids(here), ["now-archived", "old"]);
+  const second = refreshPaletteCatalog(api, start + PALETTE_CATALOG_MAX_AGE_MS)!;
+  answers[1]!.fail(new Error("offline"));
+  await assert.rejects(second);
+  assert.deepEqual(shown(), ["kept", "gone", "unarchived"]);
+
+  const third = refreshPaletteCatalog(api, start + PALETTE_CATALOG_MAX_AGE_MS)!;
+  answers[2]!.finish({ sessions: [session("kept"), { ...session("unarchived"), archived: false }] });
+  await third;
+  assert.deepEqual(shown(), ["kept"]);
+  keepArchivedPaletteSession(api, gone);
+  assert.deepEqual(shown(), ["kept"], "a store that still holds the old record does not bring it back");
+  releaseKeptPaletteSessions(api);
+  assert.deepEqual(shown(), []);
 });
 
 test("a complete inventory settles every live session, including during a read", async () => {

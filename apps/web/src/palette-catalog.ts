@@ -31,11 +31,11 @@ interface CatalogEntry {
   inflight: Promise<void> | null;
   /** What the store settled during the read, whose answer may be older than that. */
   superseded: { ids: Set<string>; allLive: boolean };
-  /** Archived during the read, whose answer may be older than that too. */
-  archived: Map<string, SessionView>;
 }
 
 const catalogs = new Map<CatalogClient, CatalogEntry>();
+/** Reads started so far, over all clients. */
+let reads = 0;
 const listeners = new Set<() => void>();
 
 function changed(): void {
@@ -71,13 +71,15 @@ export function refreshPaletteCatalog(client: CatalogClient, now = Date.now()): 
     if (!inflight && !(catalog && now < catalog.expiresAt)) catalogs.delete(other);
   }
   // A read still in flight for a replaced credential settles into its own detached entry.
-  const entry: CatalogEntry = { credential: deviceToken(), catalog: null, inflight: null, superseded: { ids: new Set(), allLive: false }, archived: new Map() };
+  const entry: CatalogEntry = { credential: deviceToken(), catalog: null, inflight: null, superseded: { ids: new Set(), allLive: false } };
   catalogs.set(client, entry);
+  const read = ++reads;
   const inflight = client.listAllSessions().then(({ sessions }) => {
+    if (currentEntry(client) === entry) settleKeptSessions(client, sessions, read);
     const { ids, allLive } = entry.superseded;
     entry.catalog = {
       sessions: new Map(sessions.filter((session) => !ids.has(session.id) && (session.archived || !allLive))
-        .map((session) => [session.id, session] as const).concat([...entry.archived])),
+        .map((session) => [session.id, session])),
       expiresAt: now + PALETTE_CATALOG_MAX_AGE_MS,
     };
   }).finally(() => {
@@ -94,12 +96,15 @@ export function refreshPaletteCatalog(client: CatalogClient, now = Date.now()): 
  * list, because this runs for messages that arrive many times a second; a new wrapper marks a change. */
 export function supersedePaletteSessions(ids: readonly string[], allLive = false): void {
   let dropped = false;
+  for (const [client, rows] of keptSessions) {
+    const left = new Map([...rows].filter(([id]) => !ids.includes(id)));
+    if (left.size === rows.size) continue;
+    keptSessions.set(client, left);
+    dropped = true;
+  }
   for (const entry of catalogs.values()) {
     if (entry.inflight) {
-      for (const id of ids) {
-        entry.superseded.ids.add(id);
-        entry.archived.delete(id);
-      }
+      for (const id of ids) entry.superseded.ids.add(id);
       entry.superseded.allLive ||= allLive;
     }
     const { catalog } = entry;
@@ -114,17 +119,51 @@ export function supersedePaletteSessions(ids: readonly string[], allLive = false
   if (dropped) changed();
 }
 
-/** Add a session that was archived after this client's catalog was read. Only its own client may say
- * so: catalogs of other instances never hear of it. It leaves with the rest when the catalog expires,
- * or when the store settles it. */
+/**
+ * A session an open palette lists, archived meanwhile. The store lets go of it at its next inventory,
+ * which names live sessions only, and a catalog may be missing, or older than the archiving. So the
+ * palette keeps the record itself, until it closes, or the store or a later read says otherwise.
+ */
+interface KeptSession {
+  session: SessionView;
+  /** Reads started before it was kept: their answers may be older than the archiving. */
+  reads: number;
+  /** A later read no longer lists it as archived, so the catalog and the store say what it is now. */
+  settled: boolean;
+}
+
+const NONE_KEPT: ReadonlyMap<string, KeptSession> = new Map();
+const keptSessions = new Map<CatalogClient, ReadonlyMap<string, KeptSession>>();
+
 export function keepArchivedPaletteSession(client: CatalogClient, session: SessionView): void {
-  const entry = currentEntry(client);
-  if (!entry) return;
-  if (entry.inflight) entry.archived.set(session.id, session);
-  if (!entry.catalog || entry.catalog.sessions.get(session.id) === session) return;
-  entry.catalog.sessions.set(session.id, session);
-  entry.catalog = { ...entry.catalog };
+  const rows = keptSessions.get(client) ?? NONE_KEPT;
+  // The store may hold the same record long after a read settled it, while its socket is down.
+  if (rows.get(session.id)?.session === session) return;
+  keptSessions.set(client, new Map(rows).set(session.id, { session, reads, settled: false }));
   changed();
+}
+
+/** Forget them all: they belong to one opening of the palette, so to one person. */
+export function releaseKeptPaletteSessions(client: CatalogClient): void {
+  if (keptSessions.delete(client)) changed();
+}
+
+function settleKeptSessions(client: CatalogClient, sessions: readonly SessionView[], read: number): void {
+  const rows = keptSessions.get(client);
+  if (!rows) return;
+  const archived = new Set(sessions.filter((session) => session.archived).map((session) => session.id));
+  keptSessions.set(client, new Map([...rows].map(([id, kept]) =>
+    [id, read > kept.reads && !archived.has(id) ? { ...kept, settled: true } : kept])));
+}
+
+/** The archived sessions this client's open palette keeps, by id. */
+export function keptPaletteSessions(client: CatalogClient): ReadonlyMap<string, KeptSession> {
+  return keptSessions.get(client) ?? NONE_KEPT;
+}
+
+export function useKeptPaletteSessions(client: CatalogClient): ReadonlyMap<string, KeptSession> {
+  useEffect(() => () => releaseKeptPaletteSessions(client), [client]);
+  return useSyncExternalStore(subscribe, () => keptPaletteSessions(client));
 }
 
 /** The catalog to show, or null while there is none. Reads one when needed, and again on expiry. */

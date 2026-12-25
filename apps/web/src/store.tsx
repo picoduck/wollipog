@@ -357,6 +357,11 @@ export interface State {
   authRequired: boolean;
   /** True after an authoritative UI snapshot has populated the resource maps. */
   snapshotLoaded: boolean;
+  /** The device token the current /ui socket was opened with. */
+  socketCredential?: string | null;
+  /** The one the last complete session inventory was read with; undefined before the first. Pairing
+   * again keeps the previous person's sessions here until the next inventory replaces them. */
+  inventoryCredential?: string | null;
   sessionSummarySnapshots: boolean;
   /** Monotonic reconnect generation used to revalidate REST-only routed resources. */
   snapshotRevision: number;
@@ -446,7 +451,7 @@ export interface State {
 type Action =
   | { type: "event_gap_state"; fence: EventGapFence; events: SessionEvent[]; window: EventWindowState;
       settled: boolean; complete?: boolean; advanceCursor?: boolean }
-  | { type: "conn"; conn: ConnState; authRequired?: boolean }
+  | { type: "conn"; conn: ConnState; authRequired?: boolean; credential?: string | null }
   | { type: "msg"; msg: ControlPlaneToUi; now?: number }
   | {
       type: "events_loaded";
@@ -933,6 +938,7 @@ function reducer(state: State, action: Action): State {
       let next: State = {
         ...state,
         conn: action.conn,
+        ...(action.credential === undefined ? {} : { socketCredential: action.credential }),
         ...(action.conn === "online" ? {} : {
           streamSubscriptions: EMPTY_UI_SUBSCRIPTION_DELIVERY,
           streamRecoveryCursors: new Map<string, number>(),
@@ -1319,6 +1325,7 @@ function reducer(state: State, action: Action): State {
             pendingStreamRecovery: null,
             streamCoverage: EMPTY_STREAM_COVERAGE,
             snapshotLoaded: msg.sessionsComplete !== false,
+            inventoryCredential: msg.sessionsComplete !== false ? state.socketCredential : state.inventoryCredential,
             currentTurnOpeningSupported: msg.capabilities?.currentTurnOpening === true,
             subscriptionCoverageSupported: msg.capabilities?.subscriptionCoverage === true,
             sessionSummarySnapshots: msg.sessionsComplete !== undefined,
@@ -1472,7 +1479,8 @@ function reducer(state: State, action: Action): State {
             }
           }
           return pruneViewStreams({ ...state,sessions,events,eventEpochs,eventHistory,eventWindows,
-            snapshotLoaded: msg.complete,pendingSnapshotSessionIds: msg.complete ? undefined : received });
+            snapshotLoaded: msg.complete,pendingSnapshotSessionIds: msg.complete ? undefined : received,
+            inventoryCredential: msg.complete ? state.socketCredential : state.inventoryCredential });
         }
         case "session_upsert": {
           const sessions = new Map(state.sessions);
@@ -3120,7 +3128,7 @@ export function StoreProvider({
     };
     const open = () => {
       cancelBackgroundObservations();
-      dispatch({ type: "conn", conn: "connecting" });
+      dispatch({ type: "conn", conn: "connecting", credential: deviceToken() });
       // Browsers can't set headers on WS — a paired device authenticates via query param.
       const ws = connection.createSocket();
       wsRef.current = ws;

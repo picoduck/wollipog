@@ -3,7 +3,7 @@ import { DialogReturnFocusContext } from "./dialog-return-focus.js";
 import { useApi } from "../api-context.js";
 import { deviceToken } from "../device-token.js";
 import { useCredentialEpoch } from "../use-credential-epoch.js";
-import { cachedPaletteCatalog, keepArchivedPaletteSession, usePaletteCatalog } from "../palette-catalog.js";
+import { cachedPaletteCatalog, keepArchivedPaletteSession, useKeptPaletteSessions, usePaletteCatalog } from "../palette-catalog.js";
 import { completeSessionId } from "../session-id-query.js";
 import { useSessionIdLookup } from "../use-session-id-lookup.js";
 import { useStoreActions, useStoreSelector, type View } from "../store.js";
@@ -119,12 +119,14 @@ export function CommandPalette({ initialQuery = "", onClose, onOpenShortcuts }: 
   const runners = useStoreSelector((s) => s.runners);
   const railPreferences = useRailPreferences();
   const catalog = usePaletteCatalog(api);
+  const kept = useKeptPaletteSessions(api);
   // While its socket is online with a whole inventory, the store alone says which sessions are live.
   const storeCurrent = useStoreSelector((s) => s.conn === "online" && s.snapshotLoaded);
   const snapshotLoaded = useStoreSelector((s) => s.snapshotLoaded);
   // Everything listed here was read as one person, so pairing again closes the palette.
   useCredentialEpoch();
   const [credential] = useState(deviceToken);
+  const ownInventory = useStoreSelector((s) => s.inventoryCredential === credential);
   useLayoutEffect(() => {
     if (deviceToken() !== credential) onClose();
   });
@@ -162,14 +164,16 @@ export function CommandPalette({ initialQuery = "", onClose, onOpenShortcuts }: 
     }
   });
 
-  // Every session the palette can name: the store's, then those only the catalog has.
+  // Every session the palette can name: the store's, then those archived since it opened, then those
+  // only the catalog has.
   const known = useMemo(() => {
     const merged = new Map(sessions);
+    for (const { session, settled } of kept.values()) if (!settled && !merged.has(session.id)) merged.set(session.id, session);
     for (const session of catalog?.sessions.values() ?? []) {
       if (!merged.has(session.id) && (session.archived || !storeCurrent)) merged.set(session.id, session);
     }
     return merged;
-  }, [catalog, sessions, storeCurrent]);
+  }, [catalog, kept, sessions, storeCurrent]);
 
   // A whole session ID that none of those holds is asked of the server (#4240). The answer joins the
   // list only for this query and is never handed on: this client may not hear of the session's removal,
@@ -188,7 +192,7 @@ export function CommandPalette({ initialQuery = "", onClose, onOpenShortcuts }: 
   const [waited, setWaited] = useState(false);
   const inventory = snapshotLoaded || catalog !== null;
   const attention = snapshotLoaded && (!home || home.attentionPending)
-    ? { reminders, pins: loadKeySet(SESSION_PIN_KEY, instanceScope) } : null;
+    ? { sessions, reminders, pins: loadKeySet(SESSION_PIN_KEY, instanceScope) } : null;
   if (home) {
     const extended = extendPaletteHome(home, known, attention);
     if (extended !== home) setHome(extended);
@@ -199,14 +203,15 @@ export function CommandPalette({ initialQuery = "", onClose, onOpenShortcuts }: 
   } else if (!waited) {
     setWaited(true);
   }
-  // The store lets go of an archived session at its next inventory, which lists live ones only, and a
-  // catalog read before it was archived does not name it. Its row still opens, so the catalog learns it.
+  // A row whose session is archived still opens, also after the store's next inventory leaves it out.
+  // Until that inventory is this person's own, it may be the previous person's session.
   useEffect(() => {
+    if (!ownInventory) return;
     for (const id of home?.sections.flatMap((section) => section.sessionIds) ?? []) {
       const session = sessions.get(id);
       if (session?.archived) keepArchivedPaletteSession(api, session);
     }
-  }, [api, catalog, home, sessions]);
+  }, [api, home, ownInventory, sessions]);
 
   const transcriptQuery = query.length >= TRANSCRIPT_QUERY_MIN ? query : "";
   // Debounced transcript search: each keystroke restarts the wait, and only the latest query's
