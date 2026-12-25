@@ -26,6 +26,10 @@ test("an unsigned link to a private storage API carries no authorization", () =>
     "bucket.s3-fips.us-east-1.amazonaws.com", "s3-fips.dualstack.us-east-1.amazonaws.com",
     "bucket.s3-accelerate.amazonaws.com", "bucket.s3-accelerate.dualstack.amazonaws.com",
     "point-123456789012.s3-accesspoint.us-east-1.amazonaws.com",
+    "example.mrap.accesspoint.s3-global.amazonaws.com", "point-123456789012.s3-object-lambda.us-east-1.amazonaws.com",
+    "point-123456789012.op-0123.s3-outposts.us-east-1.amazonaws.com",
+    "bucket--use1-az5--x-s3.s3express-use1-az5.us-east-1.amazonaws.com",
+    "bucket.vpce-0123abcd-4567.s3.us-east-1.vpce.amazonaws.com",
     // China and GovCloud.
     "bucket.s3.cn-north-1.amazonaws.com.cn", "s3.dualstack.cn-northwest-1.amazonaws.com.cn",
     "bucket.s3.us-gov-west-1.amazonaws.com", "s3-fips.us-gov-east-1.amazonaws.com",
@@ -51,6 +55,7 @@ test("a host that is not exactly a private storage API is not judged", () => {
     "storage.googleapis.com.evil.example", "mystorage.googleapis.com", "account1.blob.core.windows.net.evil.example",
     `${ACCOUNT}.r2.cloudflarestorage.com.evil.example`, "evil.example/s3.amazonaws.com", "evil.example?host=s3.amazonaws.com",
     "s3.amazonaws.com@evil.example", "s3.amazonaws.com.cn.example", "s3-evil.amazonaws.com",
+    "example.mrap.accesspoint.s3-global.amazonaws.com.evil.example", "notaccesspoint.s3-global.amazonaws.com",
     // Public, or signed another way.
     "bucket.s3-website-us-east-1.amazonaws.com", "bucket.s3-website.eu-central-1.amazonaws.com",
     "d111111abcdef8.cloudfront.net", "pub-0123.r2.dev", "storage.cloud.google.com", "account1.z6.web.core.windows.net",
@@ -141,6 +146,10 @@ test("a signed link in text loses its query and nothing else", () => {
       "https://a.example/?[redacted] https://b.example/?[redacted]\nhttps://c.example/?[redacted]"],
     // A signed link carried inside another link's query.
     [`https://proxy.example/?u=${encodeURIComponent(link)}`, "https://proxy.example/?[redacted]"],
+    // Written as one shell word without quotes.
+    [`curl ${link.replaceAll(/[?&=%]/gu, "\\$&")} -o a.png`, "curl https://captures.example/shot.png\\?[redacted] -o a.png"],
+    [`curl ${link.replaceAll("&", "\\&")}; ls`, `curl ${cut}; ls`],
+    [`https://user:made-up@captures.example/a.png?versionId=1\\&sig=s`, "https://user:made-up@captures.example/a.png?[redacted]"],
   ];
   for (const [text, expected] of cases) {
     assert.equal(redactSignedUrls(text), expected);
@@ -156,6 +165,8 @@ test("a signed link in text loses its query and nothing else", () => {
 
 test("a signed link inside escaped JSON is redacted and the JSON still parses", () => {
   const link = `https://captures.example/shot.png?${V4}`;
+  const shell = JSON.stringify({ command: `curl ${link.replaceAll("&", "\\&")} -o a.png` });
+  assert.deepEqual(JSON.parse(redactSignedUrls(shell)), { command: "curl https://captures.example/shot.png?[redacted] -o a.png" });
   const once = JSON.stringify({ cmd: `curl "${link}"`, note: `line\n${link}\nnext`, count: 1 });
   const shapes: Array<[string, (text: string) => unknown]> = [
     [once, JSON.parse],
@@ -182,17 +193,19 @@ test("a stream cut anywhere never shows a signature, and keeps the text around t
     JSON.stringify({ cmd: `curl "${link}"`, next: "kept" }).replaceAll("&", "\\u0026"),
     "https://account1.blob.core.windows.net/c/a.png?sp=r&st=2026-01-01T00:00:00Z&se=2026-01-02T00:00:00Z&sv=2024-11-04&sr=b&sig=made0up0secret\nend",
     "https://captures.example/a.png?Expires=1767225600&Signature=made0up0secret&Key-Pair-Id=K end",
+    // The query starts with parameters any link may have.
+    `see https://captures.example/shot.png?versionId=made-up&response-content-disposition=made-up&${V4}#top, then more`,
+    `curl https://captures.example/shot.png?versionId=made-up\\&${V4.replaceAll("&", "\\&")} -o a.png`,
+    "[a](https://captures.example/a?sig=made0up0secret), https://captures.example/b?plain=1 and https://captures.example/c?sig=made0up0secret",
+    "https://captures.example/?a=1,https://storage.googleapis.com/b/a.png?alt=media&access_token=made0up0secret end",
   ];
   for (const text of texts) {
     const whole = redactSignedUrls(text);
-    const suffix = whole.slice(whole.lastIndexOf("[redacted]") + "[redacted]".length);
-    const prefix = whole.slice(0, whole.indexOf("?") + 1);
+    assert.doesNotMatch(whole, /secret|made-up/u);
     const check = (pieces: string[]) => {
       const redactor = new SignedUrlStreamRedactor();
-      const out = pieces.map((piece) => redactor.push(piece)).join("");
-      const label = JSON.stringify(pieces.map((piece) => piece.slice(-20)));
-      assert.doesNotMatch(out, /secret|made-up/u, label);
-      assert.ok(out.startsWith(prefix) && out.endsWith(suffix), `${label}: ${out}`);
+      const out = pieces.map((piece) => redactor.push(piece)).join("") + redactor.flush();
+      assert.equal(out, whole, JSON.stringify(pieces.map((piece) => piece.slice(-20))));
     };
     check([text]);
     check([...text]);
@@ -209,8 +222,35 @@ test("a stream without a signed link is returned exactly as it arrived", () => {
     const redactor = new SignedUrlStreamRedactor();
     let out = "";
     for (let at = 0; at < text.length; at += size) out += redactor.push(text.slice(at, at + size));
-    assert.equal(out, text);
+    assert.equal(out + redactor.flush(), text);
   }
+});
+
+test("a stream holds back a query until its link ends, and says so", () => {
+  const redactor = new SignedUrlStreamRedactor();
+  assert.equal(redactor.push("see https://captures.example/a?versionId=1"), "see https://captures.example/a?");
+  assert.equal(redactor.holding, true);
+  assert.equal(redactor.push(" next"), "versionId=1 next");
+  assert.equal(redactor.holding, false);
+  assert.equal(redactor.push("https://captures.example/a?q=1"), "https://captures.example/a?");
+  assert.equal(redactor.flush(), "q=1", "the stream ended with an ordinary link");
+  redactor.push("https://captures.example/a?versionId=1&X-Amz-Date=20260102T110000Z");
+  assert.equal(redactor.flush(), "[redacted]", "a signed link was cut off before its signature");
+});
+
+test("a stream whose start was lost drops what may be the rest of a signed link", () => {
+  const link = `https://storage.googleapis.com/b/a.png?alt=media&access_token=made0up0secret`;
+  for (const lost of [link, `https://captures.example/shot.png?${V4}`]) {
+    for (let cut = 1; cut < lost.length; cut++) {
+      const redactor = new SignedUrlStreamRedactor();
+      redactor.resume();
+      const out = redactor.push(lost.slice(cut)) + redactor.push(" then text ?a=1&b=2") + redactor.flush();
+      assert.equal(out, " then text ?a=1&b=2", `cut at ${cut}`);
+    }
+  }
+  const redactor = new SignedUrlStreamRedactor();
+  redactor.resume();
+  assert.equal(redactor.push("\nplain text"), "\nplain text");
 });
 
 test("a very long link in a stream stays redacted without being kept whole", () => {
@@ -222,6 +262,12 @@ test("a very long link in a stream stays redacted without being kept whole", () 
   out = late.push(`https://captures.example/a?q=${"z".repeat(20_000)}`);
   out += late.push("&X-Amz-Signa") + late.push("ture=made0up0secret");
   assert.doesNotMatch(out, /made0up0secret/u);
+  const token = new SignedUrlStreamRedactor();
+  out = token.push(`https://storage.googleapis.com/${"p".repeat(40_000)}?alt=media`) + token.push("&access_token=made0up0secret end");
+  assert.equal(out, `https://storage.googleapis.com/${"p".repeat(40_000)}?[redacted] end`);
+  const path = new SignedUrlStreamRedactor();
+  out = path.push(`https://storage.googleapis.com/${"p".repeat(40_000)}`) + path.push("?access_token=made0up0secret end");
+  assert.equal(out, `https://storage.googleapis.com/${"p".repeat(40_000)}?[redacted] end`);
 });
 
 test("links are read in time linear in their length", () => {
@@ -250,6 +296,7 @@ test("every credential that authorizes an evidence link is removed from records"
     "https://bucket.s3.amazonaws.com/shot.png?AWSAccessKeyId=id&Signature=made-up-secret",
     "https://storage.googleapis.com/bucket/shot.png?X-Goog-Signature=made-up-secret",
     "https://storage.googleapis.com/bucket/shot.png?access_token=made-up-secret",
+    "https://proxy.example/?u=https://storage.googleapis.com/bucket/shot.png?access_token=made-up-secret",
     "https://bucket.storage.googleapis.com/shot.png?alt=media&access_token=made-up-secret",
     "https://account1.blob.core.windows.net/shots/shot.png?sv=2024-11-04&sig=made-up-secret",
   ];

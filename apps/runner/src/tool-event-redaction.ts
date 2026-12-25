@@ -1,8 +1,11 @@
 import { SignedUrlStreamRedactor, redactSignedUrls, type SessionEventPayload } from "@wollipog/protocol";
 
-/** Tool text that may still stop in the middle of a link, such as the output of a command so far. */
+/** Tool text that may still stop in the middle of a link, such as the output of a command so far. When it
+ * does, the start of that link's query is left out ("…"): the text that completes it may show it is signed. */
 export function redactPartialToolText(text: string): string {
-  return new SignedUrlStreamRedactor().push(text);
+  const redactor = new SignedUrlStreamRedactor();
+  const redacted = redactor.push(text);
+  return redactor.holding ? `${redacted}…` : redacted;
 }
 
 /**

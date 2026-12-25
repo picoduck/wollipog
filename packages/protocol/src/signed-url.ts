@@ -96,12 +96,15 @@ export function evidenceLinkExpiry(uri: string): number | null {
 
 const AWS_REGION = "[a-z]{2}(?:-[a-z]+)+-\\d+";
 /** The S3 REST endpoints, path style or after a bucket: global, regional, dual-stack, FIPS, transfer
- * acceleration and access points, in the commercial, GovCloud and China partitions. A website endpoint
+ * acceleration, access points (Multi-Region, Object Lambda and Outposts too), directory buckets and VPC
+ * endpoints, in the commercial, GovCloud and China partitions. A website endpoint
  * (`s3-website-…`) serves public pages without a signature, so it is not one. */
 const S3_REST_HOST = new RegExp(
   "^(?:.+\\.)?(?:s3|s3-external-1|s3[.-]" + AWS_REGION + "|s3-fips[.-]" + AWS_REGION +
   "|s3(?:-fips)?\\.dualstack\\." + AWS_REGION + "|s3-accelerate(?:\\.dualstack)?" +
-  "|s3-accesspoint(?:-fips)?(?:\\.dualstack)?\\." + AWS_REGION + ")\\.amazonaws\\.com(?:\\.cn)?$", "u");
+  "|s3-accesspoint(?:-fips)?(?:\\.dualstack)?\\." + AWS_REGION + "|accesspoint\\.s3-global" +
+  "|s3-(?:object-lambda|outposts)(?:-fips)?\\." + AWS_REGION +
+  "|s3express-[a-z0-9]+-az\\d+(?:\\.dualstack)?\\." + AWS_REGION + "|vpce-[a-z0-9-]+\\.s3\\." + AWS_REGION + "\\.vpce" + ")\\.amazonaws\\.com(?:\\.cn)?$", "u");
 
 /** The private storage APIs whose hosts are known exactly, each with the query parameters that authorize
  * a request to it. Any other host, a look-alike included, is not judged. */
@@ -176,18 +179,21 @@ const SIGNATURE_PARAMETER = /[?&;](?:x-(?:amz|goog)-(?:signature|credential|secu
 /** Google Cloud Storage also accepts an OAuth token in the query. It is a credential of the evidence link
  * there; on any other host the name says nothing about a signed link, so it is left alone. */
 const ACCESS_TOKEN_PARAMETER = /[?&;]access_token=/iu;
-const ACCESS_TOKEN_LINK = /^https?:(?:\\*\/){2}(?:[^/?#\\]*[.@])?storage\.googleapis\.com(?![\w-])(?!\.[\w-])/iu;
-/** Whether `query`, unescaped, holds what authorizes a request to `link`. */
-const carriesCredential = (link: string, query: string): boolean =>
-  SIGNATURE_PARAMETER.test(query) || (ACCESS_TOKEN_PARAMETER.test(query) && ACCESS_TOKEN_LINK.test(link));
+const ACCESS_TOKEN_HOST = /(?:^|[^\w-])storage\.googleapis\.com(?![\w-]|\.[\w-])/iu;
+/** Whether a link's query authorizes a request. A link can carry another one, in its query or joined to
+ * it by punctuation, so the host is looked for anywhere in it. */
+function carriesCredential(link: string): boolean {
+  const text = unescaped(link);
+  return SIGNATURE_PARAMETER.test(text) || (ACCESS_TOKEN_PARAMETER.test(text) && ACCESS_TOKEN_HOST.test(text));
+}
 /** Parameters that only signed links carry, by name or by the shape of their value. In a link cut off
  * before its signature arrived, they are the sign that one was coming. */
 const SIGNING_PARAMETER = /[?&;](?:x-(?:amz|goog)-(?:algorithm|date|expires|signedheaders)=|(?:awsaccesskeyid|googleaccessid|key-pair-id|skoid|sktid)=|expires=\d{9}|policy=eyJ|(?:se|st|sv|ske|skt|skv)=\d{4}-\d{2}-\d{2})/iu;
 
-/** A query with its JSON, HTML and percent escapes undone, only for finding parameter names. */
-function unescapedQuery(query: string): string {
-  let text = query.replace(/\\+/gu, "\\").replace(/\\u([0-9a-f]{4})/giu, (_match, code: string) => String.fromCharCode(Number.parseInt(code, 16)))
-    .replace(/&amp;/giu, "&");
+/** A link with its JSON, HTML, shell and percent escapes undone, only for finding parameter names. */
+function unescaped(link: string): string {
+  let text = link.replace(/\\+/gu, "\\").replace(/\\u([0-9a-f]{4})/giu, (_match, code: string) => String.fromCharCode(Number.parseInt(code, 16)))
+    .replace(/\\(?=[^\w\s])/gu, "").replace(/&amp;/giu, "&");
   for (let pass = 0; pass < 2; pass++) {
     text = text.replace(/%([0-9a-f]{2})/giu, (_match, code: string) => String.fromCharCode(Number.parseInt(code, 16)));
   }
@@ -197,15 +203,16 @@ function unescapedQuery(query: string): string {
 /** One link with its signed query replaced, or null when it carries no signature. */
 export function redactSignedUrl(uri: string): string | null {
   const url = parseUrl(uri);
-  return url && carriesCredential(url.href, unescapedQuery(url.search))
+  return url && carriesCredential(`${url.origin}${url.pathname}${url.search}`)
     ? `${url.origin}${url.pathname}?${REDACTED_QUERY}` : null;
 }
 
 /** A link in text runs to whitespace, a double quote, an angle bracket or a backtick. Escapes that JSON
- * writes inside a string (`\/`, `\u0026`) belong to it, except those that spell one of those ends. A
- * single quote belongs to it only in the middle, so a shell-quoted link ends at its quote. */
+ * writes inside a string (`\/`, `\u0026`) and a shell writes in a word (`\&`) belong to it, except those
+ * that spell one of those ends. A single quote belongs to it only in the middle, so a shell-quoted link
+ * ends at its quote. */
 const LINK_CHARACTER = "[^\\s\"<>`'\\\\\\u0000-\\u001f]|'(?=[\\w&%;=.~-])" +
-  "|\\\\+(?:\\/|u(?!00(?:0[0-9a-f]|1[0-9a-f]|20|22|3c|3e|60))[0-9a-f]{4})";
+  "|\\\\+(?:[/&?=%#+~,;:!$*()@]|u(?!00(?:0[0-9a-f]|1[0-9a-f]|20|22|3c|3e|60))[0-9a-f]{4})";
 const LINK = new RegExp(`https?:(?:\\\\*\\/){2}(?:${LINK_CHARACTER})*`, "giu");
 /** The same, for text that may stop anywhere: an escape or a quote at the very end may still go on. */
 const OPEN_LINK = new RegExp(`https?:(?:\\\\*\\/){2}(?:${LINK_CHARACTER})*(?:(?:'|\\\\+(?:u[0-9a-f]{0,3})?)$)?`, "giu");
@@ -241,67 +248,110 @@ export function redactSignedUrls(text: string): string {
   if (!text.includes("?")) return text;
   return text.replace(LINK, (link) => {
     const span = querySpan(link);
-    return span && carriesCredential(link, unescapedQuery(link.slice(span.start - 1, span.end)))
+    return span && carriesCredential(link.slice(0, span.end))
       ? link.slice(0, span.start) + REDACTED_QUERY + link.slice(span.end) : link;
   });
 }
 
-/** A link longer than this keeps only what is needed to go on recognizing it. */
+/** The longest query held back while it is unknown whether its link is signed. */
 const OPEN_LINK_LIMIT = 16_384;
+/** Enough of a link's start to name its host, and of its end to hold any unfinished escape. */
+const HOST_LENGTH = 1024;
+const TAIL_LENGTH = 64;
+const UNFINISHED_ESCAPE = /\\+(?:u[0-9a-f]{0,3})?$/iu;
+/** Stands for the part of a link that came before the text at hand. */
+const EARLIER_LINK = "https://-/?-";
 
 /**
  * {@link redactSignedUrls} for one stream of text that may be cut anywhere, including inside a link, a
- * parameter name or an escape. Each piece is returned at once. A link cut before its signature is
- * already redacted once it shows a parameter that only signed links carry.
+ * parameter name or an escape. The query of a link that may still go on is held back until the link ends
+ * or proves to be signed, so none of a signed query is ever returned. A query that outgrows
+ * `OPEN_LINK_LIMIT` before that is replaced as if it were signed.
  */
 export class SignedUrlStreamRedactor {
-  /** The unfinished link, as received, that ended the previous piece. */
+  /** The unfinished link that ended the previous piece, of which `returned` characters were returned. */
   private open = "";
-  /** Its query was already replaced, so the rest of it is dropped. */
-  private redacting = false;
-  /** How much of its end was neither returned nor dropped: an escape that may yet end the link. */
-  private undecided = 0;
+  private returned = 0;
+  /** How much more of the current link to drop, or 0 when none is being dropped. */
+  private dropping = 0;
+  /** The end of what was dropped, which belongs to the text after the link if the link ends there. */
+  private dropped = "";
 
-  /** The text just before the next piece was lost, so that piece may start inside a link. */
+  /** Whether text is being held back because its link may still prove to be signed. */
+  get holding(): boolean {
+    return this.open.length > this.returned;
+  }
+
+  /** The text just before the next piece was lost. That piece may start inside a signed query with nothing
+   * left to recognize it by, so what may be the rest of a link at its start is dropped. */
   resume(): void {
-    this.open = "https://-/?";
-    this.redacting = false;
-    this.undecided = 0;
+    this.open = this.dropped = "";
+    this.returned = 0;
+    this.dropping = OPEN_LINK_LIMIT;
   }
 
   push(piece: string): string {
     if (!piece) return piece;
+    return this.dropping > 0 ? this.drop(piece) : this.scan(piece);
+  }
+
+  /** The stream ended: what was held back, without the query of a link cut off before its signature. */
+  flush(): string {
+    const { open, returned, dropped } = this;
+    this.open = this.dropped = "";
+    this.returned = this.dropping = 0;
+    if (open.length <= returned) return dropped;
+    return SIGNING_PARAMETER.test(unescaped(open)) ? REDACTED_QUERY : open.slice(returned);
+  }
+
+  private scan(piece: string): string {
     const text = this.open + piece;
-    const redacting = this.redacting;
-    let output = "";
-    let copied = this.open.length - this.undecided;
-    this.open = "";
-    this.redacting = false;
-    this.undecided = 0;
+    let start = text.length;
     for (const match of text.matchAll(OPEN_LINK)) {
-      const link = match[0];
-      const unfinished = match.index + link.length === text.length;
-      const continued = redacting && match.index === 0;
-      const span = querySpan(link);
-      const query = span ? unescapedQuery(link.slice(span.start - 1, span.end)) : "";
-      const signed = span !== null && (continued || carriesCredential(link, query) || (unfinished && SIGNING_PARAMETER.test(query)));
-      if (signed) {
-        const start = Math.max(match.index + span.start, copied);
-        output += text.slice(copied, start) + (continued ? "" : REDACTED_QUERY);
-        copied = Math.max(match.index + span.end, start);
-      }
-      if (unfinished) {
-        this.open = link.length <= OPEN_LINK_LIMIT ? link
-          : `https://-/${span ? `?${signed ? "sig=&" : ""}` : ""}${link.slice(-64)}`;
-        this.redacting = signed;
-        if (signed) {
-          const escape = link.length - (/u[0-9a-f]{0,3}$/iu.exec(link.slice(-4))?.[0].length ?? 0);
-          const start = runStart(link, escape, "\\");
-          this.undecided = start < escape ? Math.min(link.length - start, this.open.length) : 0;
-        }
-      }
+      if (match.index + match[0].length === text.length) start = match.index;
     }
-    if (!this.open) this.open = OPEN_SCHEME.exec(text)?.[0] ?? "";
-    return output + text.slice(copied);
+    if (start === text.length) start = OPEN_SCHEME.exec(text)?.index ?? start;
+    // Redaction keeps a link up to its query, and no more than that of the open one was returned.
+    let output = redactSignedUrls(text.slice(0, start)).slice(this.returned);
+    const link = text.slice(start);
+    const returned = Math.max(0, this.returned - start);
+    this.open = "";
+    this.returned = 0;
+    const span = querySpan(link);
+    if (!span) {
+      output += link.slice(returned);
+      this.open = link.length > OPEN_LINK_LIMIT ? link.slice(0, HOST_LENGTH) + link.slice(-TAIL_LENGTH) : link;
+      this.returned = this.open.length;
+      return output;
+    }
+    output += link.slice(returned, span.start);
+    if (carriesCredential(link.slice(0, span.end)) || link.length - span.start > OPEN_LINK_LIMIT) {
+      this.dropping = Number.POSITIVE_INFINITY;
+      return output + REDACTED_QUERY + this.drop(link.slice(span.start));
+    }
+    this.open = link.length > 2 * OPEN_LINK_LIMIT ? link.slice(0, HOST_LENGTH) + link.slice(span.start - 1) : link;
+    this.returned = span.start - (link.length - this.open.length);
+    return output;
+  }
+
+  private drop(piece: string): string {
+    const text = this.dropped + piece;
+    this.dropped = "";
+    const match = EARLIER_LINK + text;
+    const length = [...match.matchAll(OPEN_LINK)][0]![0].length - EARLIER_LINK.length;
+    const fragment = text.slice(0, length).indexOf("#");
+    if (length === text.length && fragment < 0) {
+      this.dropping -= piece.length;
+      if (this.dropping <= 0) {
+        this.dropping = 0;
+        return "";
+      }
+      const escape = UNFINISHED_ESCAPE.exec(text.slice(-TAIL_LENGTH))?.[0].length ?? 0;
+      this.dropped = text.slice(Math.max(text.length - TAIL_LENGTH, runStart(text, text.length - escape, TRAILING_PUNCTUATION)));
+      return "";
+    }
+    this.dropping = 0;
+    const rest = text.slice(fragment < 0 ? runStart(text, length, TRAILING_PUNCTUATION) : fragment);
+    return rest ? this.scan(rest) : "";
   }
 }

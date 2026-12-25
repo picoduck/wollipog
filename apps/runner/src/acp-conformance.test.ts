@@ -1134,7 +1134,7 @@ test("mock ACP agent maps a referenced terminal once and suppresses agent-embedd
 
 test("terminal output cut anywhere is stored without a signed link's query (#1329)", () => {
   // A signed link is a credential. This one is made up and nothing fetches it.
-  const link = "https://made-up-bucket.example/shot.png?X-Amz-Credential=made-up%2F20260102&X-Amz-Signature=made0up0secret";
+  const link = "https://made-up-bucket.example/shot.png?versionId=made-up%2F1&X-Amz-Credential=made-up%2F20260102&X-Amz-Signature=made0up0secret";
   const emitted = (output: string, cuts: number[], truncated = false) => {
     const texts: string[] = [];
     let cursor = 0;
@@ -1148,6 +1148,8 @@ test("terminal output cut anywhere is stored without a signed link's query (#132
       (AcpClient.prototype as unknown as { emitTerminalOutputs(content: object[]): void })
         .emitTerminalOutputs.call(client, [{ type: "terminal", terminalId: "t" }]);
     }
+    (AcpClient.prototype as unknown as { endTerminalOutput(terminalId: string): void }).endTerminalOutput.call(client, "t");
+    assert.equal(client.terminalEventOutput.size, 0);
     return texts.join("");
   };
   const output = `got ${link} and\nmore`;
@@ -1156,9 +1158,15 @@ test("terminal output cut anywhere is stored without a signed link's query (#132
     assert.doesNotMatch(text, /up0secret|made-up%2F/u, `cut at ${cut}`);
     assert.ok(text.startsWith("got https://made-up-bucket.example/shot.png?") && text.endsWith(" and\nmore"), text);
   }
-  assert.equal(emitted("&X-Amz-Signature=made0up0secret end", [], true), "[terminal output truncated]\n[redacted] end",
+  assert.equal(emitted("&X-Amz-Signature=made0up0secret end", [], true), "[terminal output truncated]\n end",
     "output whose start was dropped inside a link");
-  assert.equal(emitted("plain ?a=1&b=2 end", [], true), "[terminal output truncated]\nplain ?a=1&b=2 end");
+  for (let cut = 4; cut < output.indexOf(" and"); cut++) {
+    assert.equal(emitted(output.slice(cut), [], true), "[terminal output truncated]\n and\nmore", `start lost at ${cut}`);
+  }
+  assert.equal(emitted("\nplain ?a=1&b=2 end", [], true), "[terminal output truncated]\n\nplain ?a=1&b=2 end");
+  const plain = "got https://made-up-bucket.example/shot.png?versionId=1";
+  assert.equal(emitted(plain, [50]), plain, "an ordinary link that ends the output is told when the terminal is released");
+  assert.equal(emitted(link.slice(0, -30), []), "https://made-up-bucket.example/shot.png?[redacted]");
 });
 
 async function fixture(name: string): Promise<{ result: unknown }> {

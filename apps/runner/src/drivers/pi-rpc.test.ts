@@ -1011,8 +1011,8 @@ test("Pi tool calls are stored without a signed link's query, however its argume
     const events = liveEvents(callStart("call", "bash"), callStart("other", "bash"), ...pieces, executionStart("call", "bash", args),
       { type: "tool_execution_update", toolCallId: "call", partialResult: `see ${SIGNED_LINK.slice(0, 150)}` },
       { type: "tool_execution_end", toolCallId: "call", result: `${"x".repeat(15_900)} ${SIGNED_LINK}`, isError: false });
-    assert.doesNotMatch(JSON.stringify(events), size < 40 ? /made0up0secret|made-up%2F/u : SIGNED_QUERY, `pieces of ${size}`);
-    assert.match(streamed(events, "call"), /^\{"command":"curl \\"https:\/\/made-up-bucket\.example\/shot\.png\?.*\[redacted\]\\""\}$/u);
+    assert.doesNotMatch(JSON.stringify(events), SIGNED_QUERY, `pieces of ${size}`);
+    assert.match(streamed(events, "call"), /^\{"command":"curl \\"https:\/\/made-up-bucket\.example\/shot\.png\?\[redacted\]\\""\}$/u);
     assert.equal(streamed(events, "other"), "ok ".repeat(pieces.length / 2));
     assert.equal(statedTool(events, "call").title, 'curl "https://made-up-bucket.example/shot.png?[redacted]"');
   }

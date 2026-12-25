@@ -2323,8 +2323,8 @@ unavailable when:
 
 - its host is a private storage API and its query holds none of the parameters that authorize a
   request there. Hosts are matched exactly: the Amazon S3 REST endpoints (virtual-hosted or path
-  style; regional, dual-stack, FIPS, acceleration and access points; the commercial, China and
-  GovCloud partitions), `storage.googleapis.com`, Azure `*.blob.core.*`, and the Cloudflare R2 S3
+  style; regional, dual-stack, FIPS, acceleration, access points of every kind, directory buckets
+  and VPC endpoints; the commercial, China and GovCloud partitions), `storage.googleapis.com`, Azure `*.blob.core.*`, and the Cloudflare R2 S3
   API; or
 - on any host, it carries a signature whose own readable expiry has passed.
 
@@ -2353,7 +2353,9 @@ and gets the refusal as its error message.
 
 **Signed links stay out of records.** A signed link's query is a credential. The runner removes it from
 the recorded text of tool calls and their results, including imported transcripts, and leaves the rest
-of the link with `?[redacted]`; what is sent to a tool, provider or forge is unchanged, and so are
+of the link with `?[redacted]`. In output that is still arriving, an unfinished link's query is held
+back until the link ends or proves to be signed, and output whose start was lost begins after what may
+be the rest of a link. What is sent to a tool, provider or forge is unchanged, and so are
 approval requests, the commands and receipts approvals are proven by, agent messages, file diffs and
 worktree setup output. Agents that read another session's UI evidence decision get such links the same
 way, marked `uriRedacted: true`, with the stored `resourceDigest`; the requester still reads its own

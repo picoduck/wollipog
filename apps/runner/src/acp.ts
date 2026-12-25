@@ -1561,6 +1561,13 @@ export class AcpClient {
     }
   }
 
+  /** No more of this terminal's output will be read, so a link at its end is complete. */
+  private endTerminalOutput(terminalId: string): void {
+    const text = this.terminalEventOutput.get(terminalId)?.redactor.flush();
+    this.terminalEventOutput.delete(terminalId);
+    if (text) this.ev.onEvent({ kind: "command_output", text });
+  }
+
   private emitTerminalOutputs(content: ToolCallContent[] | undefined): void {
     if (!this.sessionId || !Array.isArray(content)) return;
     const embedded = content
@@ -1574,7 +1581,7 @@ export class AcpClient {
       try {
         snapshot = this.terminals.snapshot(this.sessionId, item.terminalId);
       } catch {
-        this.terminalEventOutput.delete(item.terminalId);
+        this.endTerminalOutput(item.terminalId);
         continue;
       }
       const previous = this.terminalEventOutput.get(item.terminalId);
@@ -1583,7 +1590,12 @@ export class AcpClient {
       const redactor = previous?.redactor ?? new SignedUrlStreamRedactor();
       this.terminalEventOutput.set(item.terminalId, { cursor: snapshot.cursor, redactor });
       const text = redactTerminalOutput(redactor, delta);
-      if (!delta || embedded.includes(delta) || embedded.includes(snapshot.output)) continue;
+      if (!delta) continue;
+      if (embedded.includes(delta) || embedded.includes(snapshot.output)) {
+        // Told by the tool call's own text, so what was held back of it is not told again.
+        if (redactor.holding) redactor.resume();
+        continue;
+      }
       for (const chunk of utf8Chunks(text, 64 * 1024)) {
         this.ev.onEvent({ kind: "command_output", text: chunk });
       }
@@ -1813,7 +1825,7 @@ export class AcpClient {
     this.assertOrchestratorClientServiceRefused("terminal commands");
     return this.runProviderTurnClientRequest(() => {
       this.terminals.release(params.sessionId, params.terminalId);
-      this.terminalEventOutput.delete(params.terminalId);
+      this.endTerminalOutput(params.terminalId);
       return {};
     });
   }
