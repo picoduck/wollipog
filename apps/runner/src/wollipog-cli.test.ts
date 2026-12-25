@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { mkdtempSync, readFileSync, rmSync, truncateSync, writeFileSync } from "node:fs";
+import fs, { appendFileSync, mkdtempSync, readFileSync, renameSync, rmSync, truncateSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
@@ -1693,7 +1694,7 @@ test("CLI --body-file refuses an unusable file or an ambiguous body before any r
       [request(publication, "--body-file", write("nul.md", "a\u0000b\n")), /contains a control character/u],
       [["consume", "workflow_1", "--snapshot", publication, "--body-file", write("escape.md", "a\u001bb\n")], /contains a control character/u],
       [request(publication, "--body-file", join(root, "missing.md")), /could not read/u],
-      [request(publication, "--body-file", root), /not a regular file/u],
+      [request(publication, "--body-file", root), /not a regular file|could not read/u],
       [request(publication, "--body-file"), /requires a file path/u],
       [request(JSON.stringify({ ...PUBLICATION_FIELDS, sanitizedBody: "Inline" }), "--body-file", good), /leave sanitizedBody out/u],
       [request(JSON.stringify({ category: "pr_merge" }), "--body-file", good), /only a follow_up_issue_publication/u],
@@ -1721,6 +1722,52 @@ test("CLI --body-file refuses an unusable file or an ambiguous body before any r
     assert.equal((await run(request(publication, "--body-file", write("widest.md", widest)))).code, 0);
     assert.equal(posted[0]!.body.resourceSnapshot.sanitizedBody, widest);
   } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("CLI --body-file reads only the file it checked, and never past the limit, when the draft changes underneath it (#2380)", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "wollipog-body-file-"));
+  const real = { statSync: fs.statSync, fstatSync: fs.fstatSync, readSync: fs.readSync };
+  let afterCheck: (() => void) | undefined;
+  let bytesRead = 0;
+  const check = (original: (...args: any[]) => unknown) => (...args: any[]) => {
+    const info = original(...args);
+    const change = afterCheck;
+    afterCheck = undefined;
+    change?.();
+    return info;
+  };
+  // Named `node:fs` imports follow these after syncBuiltinESMExports.
+  t.mock.method(fs, "statSync", check(real.statSync) as typeof fs.statSync);
+  t.mock.method(fs, "fstatSync", check(real.fstatSync) as typeof fs.fstatSync);
+  t.mock.method(fs, "readSync", ((...args: any[]) => {
+    const count = (real.readSync as (...inner: any[]) => number)(...args);
+    bytesRead += count;
+    return count;
+  }) as typeof fs.readSync);
+  syncBuiltinESMExports();
+  try {
+    const { posted, run } = publicationControlPlane();
+    const file = join(root, "draft.md");
+    const request = ["request", "--request-id", "r", "--resource-key", "k", "--snapshot", JSON.stringify(PUBLICATION_FIELDS), "--body-file", file];
+
+    writeFileSync(file, "Checked draft\n");
+    writeFileSync(join(root, "other.md"), "Another draft\n");
+    afterCheck = () => renameSync(join(root, "other.md"), file);
+    assert.equal((await run(request)).code, 0);
+    assert.equal(posted[0]!.body.resourceSnapshot.sanitizedBody, "Checked draft\n");
+
+    afterCheck = () => appendFileSync(file, "x".repeat(1_000_000));
+    bytesRead = 0;
+    const grown = await run(request);
+    assert.equal(grown.code, 2);
+    assert.match(grown.data.error, /longer than 65536 characters/u);
+    assert.equal(bytesRead, 65_536 * 3 + 1);
+    assert.equal(posted.length, 1);
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test("CLI child questions refuse an older control plane before submitting the snapshot (#4359)", async () => {

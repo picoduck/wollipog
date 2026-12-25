@@ -2,7 +2,7 @@ import { REVIEW_JOBS_RETIRED_REASON } from "@wollipog/protocol";
 import { sessionCredentialRefusal } from "./session-credential-error.js";
 /** Provider-neutral Wollipog CLI plus the general stdio MCP entrypoint. */
 
-import { readFileSync, statSync } from "node:fs";
+import { closeSync, constants, fstatSync, openSync, readFileSync, readSync } from "node:fs";
 import { resolve as resolvePath } from "node:path";
 import { createHash } from "node:crypto";
 import {
@@ -161,6 +161,24 @@ function jsonObjectOption(
   }
 }
 
+/** The bytes of one regular file, or null once it holds more than `maxBytes`. The file is opened once
+ * and without blocking, so a pipe is refused instead of waited on, and what was checked is what is
+ * read. The read itself stops past the limit, whatever size the file reports or grows to. */
+function readRegularFile(path: string, maxBytes: number): Buffer | null {
+  const fd = openSync(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
+  try {
+    if (!fstatSync(fd).isFile()) throw new Error("it is not a regular file");
+    const bytes = Buffer.alloc(maxBytes + 1);
+    let length = 0;
+    while (length < bytes.length) {
+      const count = readSync(fd, bytes, length, bytes.length - length, null);
+      if (count === 0) return bytes.subarray(0, length);
+      length += count;
+    }
+    return null;
+  } finally { closeSync(fd); }
+}
+
 /**
  * The `--snapshot` of a decision request or consume, with a publication's `sanitizedBody` read from
  * `--body-file` (#2380): the file's exact text, never trimmed or normalized, so it is not retyped as
@@ -179,17 +197,11 @@ function decisionSnapshotOption(
   if (snapshot.value.sanitizedBody !== undefined) {
     return { error: "--body-file supplies sanitizedBody; leave sanitizedBody out of --snapshot" };
   }
-  let bytes: Buffer;
-  try {
-    // Checked before reading, so a pipe cannot hang the command and a large file is never loaded. A
-    // UTF-16 character takes at most three UTF-8 bytes, so a file past this size cannot fit.
-    const info = statSync(resolvePath(file));
-    if (!info.isFile()) return { error: "--body-file is not a regular file" };
-    if (info.size > ISSUE_PUBLICATION_BODY_MAX_CHARS * 3) {
-      return { error: `--body-file is longer than ${ISSUE_PUBLICATION_BODY_MAX_CHARS} characters` };
-    }
-    bytes = readFileSync(resolvePath(file));
-  } catch (error) { return { error: `could not read --body-file: ${(error as Error).message}` }; }
+  let bytes: Buffer | null;
+  // A UTF-16 character takes at most three UTF-8 bytes, so a file past this size cannot fit.
+  try { bytes = readRegularFile(resolvePath(file), ISSUE_PUBLICATION_BODY_MAX_CHARS * 3); }
+  catch (error) { return { error: `could not read --body-file: ${(error as Error).message}` }; }
+  if (!bytes) return { error: `--body-file is longer than ${ISSUE_PUBLICATION_BODY_MAX_CHARS} characters` };
   let sanitizedBody: string;
   // `ignoreBOM` keeps a leading byte order mark in the text instead of dropping it.
   try { sanitizedBody = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes); }
