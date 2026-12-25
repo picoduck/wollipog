@@ -21907,8 +21907,10 @@ export class SessionsService {
     const observation = results?.find((result) => forgeRefKey(result.ref) === forgeRefKey(ref))?.observation;
     if (!observation) return undefined;
     const webUrl = observation.forge === "gitlab" ? observation.webUrl : undefined;
+    // Only a merge has an address to claim: a closed or moved request is a final answer without one.
+    const approvedHeadMerged = observation.state === "merged" && observation.headSha === snapshot.headSha;
     return { state: observation.state, headSha: observation.headSha, mergedAt: observation.mergedAt, webUrl,
-      addressUnknown: forgeMergeAddressUnknown({ ...snapshot, webUrl }) };
+      addressUnknown: approvedHeadMerged && forgeMergeAddressUnknown({ ...snapshot, webUrl }) };
   }
 
   /** Retry a stopped child's read only. The next attempt and deadline survive a restart. */
