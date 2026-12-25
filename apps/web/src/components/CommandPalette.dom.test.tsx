@@ -118,6 +118,8 @@ async function mount(options: {
   catalog?: () => Promise<{ sessions: SessionView[] }>;
   /** Called as the palette's first commit lands, before any passive effect runs. */
   onOpenCommitted?: () => void;
+  /** Called in every commit that renders the palette, once its DOM is updated. */
+  onPaletteCommit?: () => void;
   /** What the store's inventory holds. */
   sessions?: SessionView[];
   /** More of the first snapshot: runners, reminders. */
@@ -200,11 +202,13 @@ async function mount(options: {
         <input aria-label="Elsewhere" />
         <ViewProbe />
         {open && (
-          <CommandPalette
-            initialQuery={options.initialQuery}
-            onClose={() => setOpen(false)}
-            onOpenShortcuts={options.shortcutsOpened ? (returnFocus) => options.shortcutsOpened!.push(returnFocus) : undefined}
-          />
+          <React.Profiler id="palette" onRender={() => options.onPaletteCommit?.()}>
+            <CommandPalette
+              initialQuery={options.initialQuery}
+              onClose={() => setOpen(false)}
+              onOpenShortcuts={options.shortcutsOpened ? (returnFocus) => options.shortcutsOpened!.push(returnFocus) : undefined}
+            />
+          </React.Profiler>
         )}
       </>
     );
@@ -1239,6 +1243,30 @@ test("a session removed while the catalog is still being read is unavailable at 
   await act(async () => { row.click(); });
   assert.ok(ui.palette());
   assert.deepEqual(ui.view(), { name: "inbox" });
+});
+
+test("no commit shows a removed session's row as one that opens (#5362)", async () => {
+  const commits: unknown[][] = [];
+  const first = () => (domWindow.document as unknown as Document).querySelector('[role="dialog"] [role="option"]');
+  const ui = await openOverWaitingSessions({ catalog: () => new Promise(() => {}), onPaletteCommit: () => {
+    const row = first();
+    commits.push([row?.querySelector(".palette-label")?.textContent, row?.getAttribute("aria-disabled"), row?.getAttribute("aria-keyshortcuts")]);
+  } });
+  commits.length = 0;
+  // As the browser delivers it: outside act, which would hold every update for one commit.
+  const environment = globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean };
+  environment.IS_REACT_ACT_ENVIRONMENT = false;
+  try {
+    await new Promise<void>((resolve) => {
+      setTimeout(() => { ui.socket.push({ type: "session_removed", sessionId: ATTENTION_IDS.east } as never); resolve(); }, 0);
+    });
+    for (let wait = 0; wait < 100 && commits.at(-1)?.[0] !== "Session Unavailable"; wait += 1) await new Promise((resolve) => setTimeout(resolve, 5));
+  } finally {
+    environment.IS_REACT_ACT_ENVIRONMENT = true;
+  }
+  const without = commits.filter(([label]) => label !== ATTENTION_TITLES.east);
+  assert.ok(without.length > 0);
+  for (const commit of without) assert.deepEqual(commit, ["Session Unavailable", "true", null]);
 });
 
 test("an archived recent session is listed when the catalog answers while the socket is down (#5362)", async () => {
