@@ -76,8 +76,9 @@ This was tried from a repository admin's account on 2026-12-25. It was not tried
 
 ### File a Draft Advisory
 
-Only the repository's admins and security managers, and people added to the draft, can read it. Your
-harness's own approval prompts still apply.
+Only the repository's admins and security managers, and people added to the draft, can read it. The
+limits of your task and your harness's own approval prompts still apply. If your task rules out
+writing to GitHub, such as a draft-only review, hand the finding to the owner instead.
 
 1. **Write the details down** as step 1 of
    [Hand the Finding to the Owner](#hand-the-finding-to-the-owner) describes, in a file with this
@@ -92,7 +93,9 @@ harness's own approval prompts still apply.
    }
    ```
 
-2. **Create the draft** from that file. Never put the details on the command line.
+2. **Create the draft.** First look through the repository's advisories: if one already covers this
+   finding, leave it unchanged and go to step 4. Otherwise send the file, and never put the details
+   on the command line.
 
    ```bash
    gh api --method POST repos/picoduck/wollipog/security-advisories \
@@ -101,8 +104,8 @@ harness's own approval prompts still apply.
 
 3. **Read it back** with
    `gh api repos/picoduck/wollipog/security-advisories/<ghsa-id> --jq .state` and confirm that it
-   says `draft`. After an unclear response, look for the draft among the repository's advisories
-   before trying again, so that there is only one.
+   says `draft`. After an unclear response, look through the advisories again before another
+   attempt, so that there is only one draft.
 4. **Tell the owner.** Follow steps 2 to 4 of
    [Hand the Finding to the Owner](#hand-the-finding-to-the-owner), with the same neutral request.
 5. **Leave it as a draft.** Publishing it, requesting a CVE, adding people and closing it are the
