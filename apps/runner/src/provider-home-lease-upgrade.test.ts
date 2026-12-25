@@ -8,6 +8,7 @@ import { test, type TestContext } from "node:test";
 import { interceptSpawnSyncForTest, spawnSync } from "@wollipog/test-support/bounded-child-process";
 import { ProviderHomeLeaseRegistry } from "./provider-home-lease.js";
 import { LeaseIoError, observeLeaseIoRunsForTest, readLeaseIoSnapshot, type LeaseIoRun } from "./provider-home-lease-io.js";
+import { WINDOWS_LEASE_IO_TYPES } from "./provider-home-lease-windows-io.js";
 import { WSL_SKILLS_HELPER } from "./wsl-skills-helper.js";
 
 const owner = "a".repeat(64);
@@ -236,23 +237,37 @@ test("an unselected migration fence stays busy instead of entering partial-journ
   assert.equal(registry.releaseHome(home), true);
 });
 
+/** Start a writer that stops at `boundary`; the result kills it there. */
+async function pauseWriter(t: TestContext, home: string, boundary: string) {
+  const marker = join(home, `ready-${randomUUID()}`), script = join(home, `writer-${randomUUID()}.mts`);
+  writeFileSync(script, `import{ProviderHomeLeaseRegistry}from${JSON.stringify(new URL("./provider-home-lease.ts", import.meta.url).href)};const r=new ProviderHomeLeaseRegistry(${JSON.stringify(owner)},{nativeCheckpointBarrierForTest:{boundary:${JSON.stringify(boundary)},marker:${JSON.stringify(marker)}}});const until=performance.now()+5000;for(;;){try{r.acquireHome(${JSON.stringify(home)});break}catch(e){if(!String(e).includes('publication is in progress')||performance.now()>=until)throw e;await new Promise(r=>setTimeout(r,20))}}`);
+  const child = spawn(process.execPath, ["--import", "tsx", script], { stdio: ["ignore", "pipe", "pipe"] });
+  let output = ""; child.stdout.on("data", b => { output += b; }); child.stderr.on("data", b => { output += b; });
+  const closed = new Promise(resolve => child.once("close", resolve));
+  t.after(() => { if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL"); });
+  const deadline = performance.now() + 60_000;
+  while (!existsSync(marker)) {
+    assert.equal(child.exitCode, null, `${boundary}: ${output}`); assert.ok(performance.now() < deadline, `${boundary}: ${output}`);
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  return async () => { child.kill("SIGKILL"); await closed; };
+}
+
+/** A killed writer's helper leaves the fence only once it notices, so allow a short catch-up. */
+async function acquireAfterInterruption(registry: ProviderHomeLeaseRegistry, home: string) {
+  const deadline = performance.now() + 5_000;
+  for (;;) {
+    try { assert.equal(registry.acquireHome(home), true); break; }
+    catch (error) {
+      if (!(error instanceof Error) || !error.message.includes("publication is in progress") || performance.now() >= deadline) throw error;
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+  }
+}
+
 test("repeated first-migration interruptions preserve the original candidate until durable selection", { timeout: 300_000 }, async t => {
   const { home, root, lock } = legacyFixture(t, 8);
-  async function pause(boundary: string) {
-    const marker = join(home, `ready-${randomUUID()}`), script = join(home, `writer-${randomUUID()}.mts`);
-    writeFileSync(script, `import{ProviderHomeLeaseRegistry}from${JSON.stringify(new URL("./provider-home-lease.ts", import.meta.url).href)};const r=new ProviderHomeLeaseRegistry(${JSON.stringify(owner)},{nativeCheckpointBarrierForTest:{boundary:${JSON.stringify(boundary)},marker:${JSON.stringify(marker)}}});const until=performance.now()+5000;for(;;){try{r.acquireHome(${JSON.stringify(home)});break}catch(e){if(!String(e).includes('publication is in progress')||performance.now()>=until)throw e;await new Promise(r=>setTimeout(r,20))}}`);
-    const child = spawn(process.execPath, ["--import", "tsx", script], { stdio: ["ignore", "pipe", "pipe"] });
-    let output = ""; child.stdout.on("data", b => { output += b; }); child.stderr.on("data", b => { output += b; });
-    const closed = new Promise(resolve => child.once("close", resolve));
-    t.after(() => { if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL"); });
-    const deadline = performance.now() + 60_000;
-    while (!existsSync(marker)) {
-      assert.equal(child.exitCode, null, `${boundary}: ${output}`); assert.ok(performance.now() < deadline, `${boundary}: ${output}`);
-      await new Promise(resolve => setTimeout(resolve, 10));
-    }
-    return async () => { child.kill("SIGKILL"); await closed; };
-  }
-  const first = await pause("candidate-durable");
+  const first = await pauseWriter(t, home, "candidate-durable");
   const candidate = join(root, ".mutable-home.checkpoint.pending");
   let candidateBytes: Buffer, identity: ReturnType<typeof statSync>, history: Map<string, Buffer>;
   try {
@@ -260,7 +275,7 @@ test("repeated first-migration interruptions preserve the original candidate unt
     history = new Map(readdirSync(lock).map(name => [name, readFileSync(join(lock, name))]));
   } finally { await first(); }
   for (let attempt = 0; attempt < 2; attempt++) {
-    const stop = await pause("before-selection");
+    const stop = await pauseWriter(t, home, "before-selection");
     try {
       assert.deepEqual(readFileSync(candidate), candidateBytes, "a verified unselected candidate must survive catch-up unchanged");
       assert.equal(statSync(candidate).ino, identity.ino); assert.equal(statSync(candidate).dev, identity.dev);
@@ -270,13 +285,117 @@ test("repeated first-migration interruptions preserve the original candidate unt
     } finally { await stop(); }
   }
   const registry = new ProviderHomeLeaseRegistry(owner, { onCheckpointFailureForTest: error => { throw error; } });
-  const deadline = performance.now() + 5_000;
-  for (;;) {
-    try { assert.equal(registry.acquireHome(home), true); break; }
-    catch (error) {
-      if (!(error instanceof Error) || !error.message.includes("publication is in progress") || performance.now() >= deadline) throw error;
-      await new Promise(resolve => setTimeout(resolve, 20));
-    }
-  }
+  await acquireAfterInterruption(registry, home);
   assert.equal(registry.releaseHome(home), true);
+});
+
+test("a selected manifest recovers from any subset of its retired records and one at the alias", { timeout: 60_000 }, async t => {
+  // Retirement renames are not flushed one by one, so recovery must not depend on which of them,
+  // or in what order, are found done (#4189).
+  const { home, root, lock } = legacyFixture(t, 24);
+  await (await pauseWriter(t, home, "before-retire"))();
+  const alias = join(root, ".mutable-home.retired"), anchor = join(root, "mutable-home.recovery.json");
+  const retired: Array<{ directory: string; name: string }> = JSON.parse(readFileSync(anchor, "utf8")).checkpoint.retired;
+  const present = retired.map(entry => join(entry.directory === "root" ? root : lock, entry.name)).filter(path => existsSync(path));
+  assert.ok(present.length >= 24, `${present.length} retired records remain`);
+  for (const path of present.filter((_path, index) => index % 3 === 1)) rmSync(path);
+  renameSync(present[5]!, alias);
+  assert.ok(existsSync(present[0]!) && !existsSync(present[1]!) && existsSync(present[2]!), "the finished records are not a prefix");
+  const registry = new ProviderHomeLeaseRegistry(owner, { onCheckpointFailureForTest: error => { throw error; } });
+  await acquireAfterInterruption(registry, home);
+  assert.equal(registry.releaseHome(home), true);
+  assert.deepEqual(present.filter(path => existsSync(path)), [], "every listed record is retired");
+  const replacement = new ProviderHomeLeaseRegistry("b".repeat(64));
+  assert.equal(replacement.acquireHome(home), true);
+  assert.equal(replacement.releaseHome(home), true);
+});
+
+type HelperEdit = [from: string, to: string];
+
+/** The real Windows helper source, changed in memory to append one line per checkpoint selection:
+ * `+`/`-` alias present or absent at the start; `w`/`n` a record opened for a rename with or without
+ * write-through; `S` a checkpoint selected; `R` a record renamed onto the alias; `a`/`f` a flush of
+ * the alias or of another file. */
+function tracedWindowsHelper(...defect: HelperEdit[]): string {
+  const trace: HelperEdit[] = [
+    ["  static void Need(bool value,", `  static string trace="";
+  static SafeFileHandle TracedOpen(string path,uint access,uint share,IntPtr security,uint creation,uint flags,IntPtr template){if((access&WRITE)!=0&&(access&DELETE)!=0)trace+=(flags&WRITE_THROUGH)!=0?"w":"n";return CreateFileW(path,access,share,security,creation,flags,template);}
+  static void Need(bool value,`],
+    ["handle=CreateFileW(path,access,", "handle=TracedOpen(path,access,"],
+    ["static void Flush(SafeFileHandle handle){Alive();", 'static void Flush(SafeFileHandle handle){Alive();trace+=Path.GetFileName(Final(handle))==ALIAS?"a":"f";'],
+    ["int result=NtSetInformationFile(", 'trace+=target==ALIAS?"R":"S";int result=NtSetInformationFile('],
+    ["bool copiedOwner=false;Owned(", 'bool copiedOwner=false;trace+=Exists(0,ALIAS)?"+":"-";Owned('],
+    ["    finally{if(anchorHandle!=null)anchorHandle.Dispose();if(guardHandle", `    finally{if(trace.IndexOf('S')>=0)File.AppendAllText(Environment.GetEnvironmentVariable("WOLLIPOG_TEST_LEASE_TRACE"),trace+"\\n");if(anchorHandle!=null)anchorHandle.Dispose();if(guardHandle`],
+  ];
+  return [...defect, ...trace].reduce((source, [from, to]) => {
+    assert.equal(source.split(from).length, 2, `the Windows helper no longer contains exactly one: ${from}`);
+    return source.replace(from, () => to);
+  }, WINDOWS_LEASE_IO_TYPES);
+}
+
+const retirementDefects: Record<string, HelperEdit[]> = {
+  "flushes grow with the number of records": [['Barrier("retirement-moved");', 'Barrier("retirement-moved");Flush(source);']],
+  "a rename is not write-through": [["(write?WRITE_THROUGH:0)", "0"]],
+  "the last rename is not followed by a flush of the alias": [['if(FlushAlias())Barrier("retirement-flushed");', ""]],
+  "an earlier alias is not flushed before a selection": [["    FlushAlias();\n", ""]],
+};
+
+test("the retirement trace still matches the Windows helper source", () => {
+  assert.notEqual(tracedWindowsHelper(), WINDOWS_LEASE_IO_TYPES);
+  for (const edits of Object.values(retirementDefects)) tracedWindowsHelper(...edits);
+});
+
+/** Extend an anchored, released journal far enough that the next acquisition selects a checkpoint. */
+function appendTransitions(root: string, lock: string, count: number) {
+  let raw = readFileSync(join(root, "mutable-home.recovery.json"), "utf8");
+  for (;;) {
+    const next = join(root, `next-${JSON.parse(raw).leaseId}.json`);
+    if (!existsSync(next)) break;
+    raw = readFileSync(next, "utf8");
+  }
+  let record = JSON.parse(raw);
+  assert.equal(record.state, "released");
+  for (let index = 0; index < count; index++) {
+    const name = `next-${record.leaseId}.json`;
+    record = { ...record, recovery: undefined, state: index % 2 === 0 ? "active" : "released", leaseId: randomUUID(), previousLeaseId: record.leaseId, previousRecordHash: createHash("sha256").update(raw).digest("hex") };
+    raw = `${JSON.stringify(record)}\n`;
+    writeFileSync(join(root, name), raw, { mode: 0o600 }); linkSync(join(root, name), join(lock, name));
+  }
+}
+
+test("Windows retirement flushes once per job and keeps every rename write-through", { skip: process.platform !== "win32", timeout: 180_000 }, async t => {
+  // The helper is compiled once per process, so every source runs in its own child.
+  async function defectsOf(source: string): Promise<string[]> {
+    const small = legacyFixture(t, 8), large = legacyFixture(t, 40);
+    const helper = join(small.home, "helper.cs"), script = join(small.home, "trace.mts"), log = join(small.home, "trace.log");
+    writeFileSync(helper, source);
+    const from = (name: string) => JSON.stringify(import.meta.resolve(name));
+    async function selections(homes: string[]): Promise<string[]> {
+      writeFileSync(log, "");
+      writeFileSync(script, `import{readFileSync}from"node:fs";import{interceptSpawnSyncForTest}from${from("@wollipog/test-support/bounded-child-process")};import{WINDOWS_LEASE_IO_TYPES}from${from("./provider-home-lease-windows-io.ts")};import{ProviderHomeLeaseRegistry}from${from("./provider-home-lease.ts")};
+interceptSpawnSyncForTest((_file,_args,options)=>{if(options.input===WINDOWS_LEASE_IO_TYPES)options.input=readFileSync(${JSON.stringify(helper)},"utf8");return undefined;});
+for(const home of ${JSON.stringify(homes)}){const registry=new ProviderHomeLeaseRegistry(${JSON.stringify(owner)},{onCheckpointFailureForTest:error=>{throw error;}});if(!registry.acquireHome(home)||!registry.releaseHome(home))throw new Error("lease cycle refused");}`);
+      const child = spawn(process.execPath, ["--import", "tsx", script], { stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, WOLLIPOG_TEST_LEASE_TRACE: log } });
+      t.after(() => { if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL"); });
+      let output = ""; child.stdout.on("data", b => { output += b; }); child.stderr.on("data", b => { output += b; });
+      assert.equal(await new Promise(resolve => child.once("close", resolve)), 0, output);
+      return readFileSync(log, "utf8").split("\n").filter(Boolean);
+    }
+    const migrations = await selections([small.home, large.home]);
+    appendTransitions(small.root, small.lock, 16);
+    const later = await selections([small.home]), traces = [...migrations, ...later];
+    assert.deepEqual([migrations.length, later.length], [2, 1], `one selection per cycle: ${traces.join(" ")}`);
+    const [first, second] = migrations as [string, string], count = (trace: string, events: RegExp) => trace.match(events)?.length ?? 0;
+    assert.ok(count(first, /R/gu) >= 8 && count(second, /R/gu) >= count(first, /R/gu) + 32, `renames grow with the journal: ${traces.join(" ")}`);
+    assert.ok(later[0]!.startsWith("+"), `the later selection starts with an alias: ${later[0]}`);
+    return [
+      count(first, /[af]/gu) !== count(second, /[af]/gu) && "flushes grow with the number of records",
+      traces.some(trace => trace.includes("n")) && "a rename is not write-through",
+      traces.some(trace => !/a[^R]*$/u.test(trace)) && "the last rename is not followed by a flush of the alias",
+      !/^\+[^S]*a[^S]*S/u.test(later[0]!) && "an earlier alias is not flushed before a selection",
+    ].filter(defect => defect !== false);
+  }
+  const cases: Array<[string[], HelperEdit[]]> = [[[], []], ...Object.entries(retirementDefects).map(([defect, edits]): [string[], HelperEdit[]] => [[defect], edits])];
+  const found = await Promise.all(cases.map(([, edits]) => defectsOf(tracedWindowsHelper(...edits))));
+  assert.deepEqual(found, cases.map(([expected]) => expected), "the shipped helper has no defect, and each deliberate defect is detected alone");
 });
