@@ -486,6 +486,8 @@ test("queue-wait days without boundary records keep their counts and duplicate-r
   assert.equal(combined.duplicateRunsDropped, 1);
   assert.equal(combined.nonTimeoutRemovalCountsMayRepeatAtSharedEndpoints, true);
   assert.match(queueWaitMarkdown(combined), /Windows collected without boundary records: 2\./);
+  // A timed-out removal on an old day's inclusive end stays counted with no later day to hold it.
+  assert.deepEqual(combineQueueWaitDays([old[0]]).summary.timedOut, [{ pullRequest: 2, at: at(60), reason: "checks_timed_out" }]);
   // The old day's counts may already hold #4's merge, so only identifiable removals cross into it.
   const recent = queueDay(120, 180, [3], [[5, 150, "merged"]], [[4, 100, "merged"], [6, 100, "checks_timed_out"], [2, 60, "checks_timed_out"]]);
   for (const mixed of [combineQueueWaitDays([...old, recent]), combineQueueWaitDays([recent, ...old]), combineQueueWaitDays([combined, recent])]) {
@@ -494,4 +496,26 @@ test("queue-wait days without boundary records keep their counts and duplicate-r
     assert.deepEqual(mixed.outsideWindow.removals.map((row) => row.pullRequest), [4]);
     assert.equal(mixed.outsideWindow.unrecordedWindows.length, 2);
   }
+});
+
+test("days with and without boundary records combine alike in any order and grouping (#4559 review)", () => {
+  const view = (report) => ({ ...removalView(report), unrecorded: report.outsideWindow.unrecordedWindows.length });
+  const check = (days, expected) => {
+    const permute = (rows) => rows.length < 2 ? [rows] : rows.flatMap((row, i) => permute(rows.toSpliced(i, 1)).map((rest) => [row, ...rest]));
+    for (const order of permute(days)) {
+      assert.deepEqual(view(combineQueueWaitDays(order)), expected);
+      for (let split = 1; split < order.length; split++)
+        assert.deepEqual(view(combineQueueWaitDays([combineQueueWaitDays(order.slice(0, split)), combineQueueWaitDays(order.slice(split))])), expected);
+    }
+  };
+  const id = (pullRequest, minute, reason) => `${pullRequest}/${at(minute)}/${reason}`;
+  // Only the second day tracked #1, ejected in the third. The old first day keeps its own count,
+  // including the timed-out removal on its inclusive end.
+  check([queueDay(0, 60, [1], [[2, 10, "manual"], [3, 60, "checks_timed_out"]], null),
+    queueDay(60, 120, [2], [], [[1, 130, "manual"], [4, 30, "merged"]]), queueDay(120, 180, [3], [[5, 150, "merged"]], [])],
+  { reasons: { manual: 2, merged: 1, checks_timed_out: 1 }, unrecorded: 1, outside: [id(4, 30, "merged")],
+    removals: [id(1, 130, "manual"), id(3, 60, "checks_timed_out"), id(5, 150, "merged")].sort() });
+  // The old day's count already holds #1. Newer days covering the same time must not add it again.
+  check([queueDay(0, 120, [1, 2], [[1, 100, "manual"]], null), queueDay(0, 60, [1], [], [[1, 100, "manual"], [6, 110, "checks_timed_out"]]), queueDay(60, 120, [2], [], [])],
+    { reasons: { manual: 1, checks_timed_out: 1 }, unrecorded: 1, outside: [id(1, 100, "manual")], removals: [id(6, 110, "checks_timed_out")] });
 });

@@ -447,11 +447,10 @@ export async function collectEvents(api, { repository, since, until, timeoutMinu
   const stillQueued = [];
   let removalsTruncated = false;
   for (const number of [...new Set(records.filter((row) => row.event === "merge_group").map((row) => row.pullRequest).filter(Boolean))]) {
-    const listing = await listRemovals(api, repository, number);
-    removalsTruncated ||= listing.truncated;
-    removals.push(...listing.nodes.map((node) => ({ repository, pullRequest: number, at: node.createdAt, reason: node.reason })));
+    // Removals, merges and the open entry come from one read, so an event cannot fall between two.
     const history = await queueHistory(api, repository, number);
     removalsTruncated ||= history.truncated;
+    removals.push(...history.removals);
     queueEpisodes.push(...history.episodes);
     if (history.queuedSince !== null) stillQueued.push({ repository, pullRequest: number, enteredAt: history.queuedSince });
   }
@@ -479,7 +478,7 @@ export const QUEUE_HISTORY_QUERY = `query($owner:String!, $repo:String!, $number
 
 export async function queueHistory(api, repository, number) {
   let after = null, enteredAt = null, truncated = true;
-  const episodes = [];
+  const episodes = [], removals = [];
   for (let page = 1; page <= MAX_PAGES; page++) {
     const [owner, repo] = repository.split("/");
     const body = await api("/graphql", { query: QUEUE_HISTORY_QUERY, variables: { owner, repo, number, after } });
@@ -488,6 +487,7 @@ export async function queueHistory(api, repository, number) {
       throw new ReportError("Unreadable queue history");
     for (const node of items.nodes) {
       if (node.__typename === "AddedToMergeQueueEvent") enteredAt = node.createdAt;
+      if (node.__typename === "RemovedFromMergeQueueEvent") removals.push({ repository, pullRequest: number, at: node.createdAt, reason: node.reason });
       // A successful queue merge can emit its 'merged' removal one second before MergedEvent.
       if (node.__typename === "RemovedFromMergeQueueEvent" && node.reason !== "merged") enteredAt = null;
       if (node.__typename === "MergedEvent") {
@@ -502,7 +502,7 @@ export async function queueHistory(api, repository, number) {
     after = items.pageInfo.endCursor;
   }
   // An entry that has not ended yet can end inside a later window. A cut-short history cannot tell.
-  return { episodes, truncated, queuedSince: truncated ? null : enteredAt };
+  return { episodes, removals, truncated, queuedSince: truncated ? null : enteredAt };
 }
 
 /** Fetch at most 16 MiB per explicitly selected job, projecting marker lines in memory only. */
@@ -660,7 +660,7 @@ function boundaryNotes(outsideWindow) {
   return [
     ...(crossing.length ? [`Outside the window, not counted: ${queueEpisodes.length} merges and ${removals.length} removals of tracked pull requests (${pullRequestList(crossing)}). Combine the adjacent slices to count them.`] : []),
     ...(stillQueued.length ? [`Still queued when collected: ${pullRequestList(stillQueued)}. Recollect after these entries end, or their outcome can be missing from a later slice.`] : []),
-    ...(unrecordedWindows.length ? [`Windows collected without boundary records: ${unrecordedWindows.length}. Queue events that cross their edges can be missing.`] : []),
+    ...(unrecordedWindows.length ? [`Windows collected without boundary records: ${unrecordedWindows.length}. Queue events that cross their edges can be missing, and named events inside them can be left uncounted. Collect them again to count them.`] : []),
   ];
 }
 

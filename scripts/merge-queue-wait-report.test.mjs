@@ -663,8 +663,8 @@ test("one slice counts only its own window and names what crossed its edge, with
   assert.deepEqual(first.outsideWindow.queueEpisodes.map((row) => row.pullRequest).sort(), [1, 4, 5]);
   assert.deepEqual(first.outsideWindow.removals.map((row) => row.pullRequest).sort(), [1, 2, 4, 5]);
   assert.match(markdown(first), /Outside the window, not counted: 3 merges and 4 removals of tracked pull requests \(#1, #2, #4, #5\)/);
-  // Three listings, then an attempt and its jobs per run, then two histories per tracked pull request.
-  assert.equal(api.calls, 3 + 4 * 2 + 4 * 2);
+  // Three listings, then an attempt and its jobs per run, then one history per tracked pull request.
+  assert.equal(api.calls, 3 + 4 * 2 + 4);
   // Combining a slice with itself, as a comparison does, never counts events outside its window.
   assert.deepEqual(queueView(combineReports([first])), queueView(first));
   assert.equal(compareReports(first, await slice(queueApi(crossing), 60, 120)).before.mergedQueueLatencyMinutes.measured, 0);
@@ -688,6 +688,23 @@ test("an entry that had not ended when its slice was collected is flagged until 
   // A cut-short history is truncated, not evidence that an entry is still open.
   const cut = await queueHistory(async () => timeline([added(0)], true, "next"), repository, 1);
   assert.deepEqual([cut.truncated, cut.queuedSince], [true, null]);
+});
+
+test("an ejection that lands while a slice is being collected is recorded or flagged, never lost (#4559 review)", async () => {
+  // #2 is ejected at minute 70. Whatever number of history reads finished before that, the first
+  // slice must hold the removal or still list the entry as queued.
+  const reads = 2;
+  for (let before = 0; before <= reads; before++) {
+    const [early, late] = [queueApi(crossing, 69), queueApi(crossing)];
+    let histories = 0;
+    const api = (path, body) => (path === "/graphql" && body.variables.number === 2 && histories++ < before ? early : late)(path, body);
+    const first = await slice(api, 0, 60);
+    const combined = combineReports([first, await slice(queueApi(crossing), 60, 120)]);
+    const counted = combined.removals.filter((row) => row.pullRequest === 2).length;
+    const flagged = combined.outsideWindow.stillQueued.filter((row) => row.pullRequest === 2).length;
+    assert.equal(counted + flagged, 1, `${before} histories read before the ejection`);
+    assert.equal(counted, before === 0 ? 1 : 0);
+  }
 });
 
 test("reports without boundary records say so after combining (#4559)", async () => {

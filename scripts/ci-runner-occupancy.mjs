@@ -256,32 +256,37 @@ export function combineQueueWaitDays(reports) {
     .sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt));
   const windowsOf = (report) => report.windows ?? [{ since: report.since, until: report.until }];
   const identity = (removal) => `${removal.pullRequest}/${removal.at}/${removal.reason}`;
-  // Reports from before #4559, or combined with one, keep only timed-out removals in full; other
-  // reasons survive as counts, which cannot be deduplicated.
+  // Reports from before #4559 name only their timed-out removals. Their other removals survive as
+  // counts, over windows listed in unrecordedWindows, and cannot be matched to a named one.
   const unrecordedWindows = reports.flatMap((report) => report.outsideWindow ? report.outsideWindow.unrecordedWindows : windowsOf(report));
-  const listed = reports.filter((report) => report.outsideWindow?.unrecordedWindows.length === 0);
-  const countsOnly = reports.filter((report) => !listed.includes(report));
-  // A removal crossing into a counts-only window may already be in its counts, so unless it timed
-  // out it stays named in outsideWindow instead of being counted, possibly twice.
-  const insideAny = insideWindows(reports.flatMap(windowsOf)), insideListed = insideWindows(listed.flatMap(windowsOf));
-  const counts = (removal) => (removal.reason === "checks_timed_out" ? insideAny : insideListed)(removal.at);
-  const recorded = reports.flatMap((report) => report.outsideWindow?.removals ?? []);
-  const removals = unique([...countsOnly.flatMap((report) => report.summary.timedOut),
-    ...listed.flatMap((report) => report.removals), ...recorded.filter(counts)], identity);
+  const isTimeout = (removal) => removal.reason === "checks_timed_out";
+  const namedBy = (report) => unique([...report.summary.timedOut, ...(report.removals ?? [])], identity);
+  const named = reports.flatMap(namedBy);
+  const known = unique([...named, ...reports.flatMap((report) => report.outsideWindow?.removals ?? [])], identity);
+  // Decided only from the known removals and the windows, so order and grouping cannot matter. A
+  // removal inside an unrecorded window may already be in its counts: name it, never count it twice.
+  const inside = insideWindows(reports.flatMap(windowsOf)), insideUnrecorded = insideWindows(unrecordedWindows);
+  const timeouts = new Set(named.filter(isTimeout).map(identity));
+  const counts = (removal) => isTimeout(removal) ? timeouts.has(identity(removal)) || inside(removal.at)
+    : inside(removal.at) && !insideUnrecorded(removal.at);
+  const removals = known.filter(counts);
   const since = reports.map((report) => report.since).sort()[0], until = reports.map((report) => report.until).sort().at(-1);
   const summary = summarize(metrics, removals, reports[0].summary.timeoutMinutes);
   // Shared endpoints can repeat a removal known only as a count, so report the per-day sums
   // beside an explicit duplicate-risk flag rather than guess.
   const { checks_timed_out: timedOut, ...reasonSums } = summary.removalReasons;
-  for (const report of countsOnly) for (const [reason, count] of Object.entries(report.summary.removalReasons))
-    if (reason !== "checks_timed_out") reasonSums[reason] = (reasonSums[reason] ?? 0) + count;
+  const partlyNamed = reports.filter((report) => report.outsideWindow?.unrecordedWindows.length !== 0);
+  for (const report of partlyNamed) for (const [reason, count] of Object.entries(report.summary.removalReasons)) {
+    const unnamed = count - namedBy(report).filter((removal) => removal.reason === reason).length;
+    if (reason !== "checks_timed_out" && unnamed > 0) reasonSums[reason] = (reasonSums[reason] ?? 0) + unnamed;
+  }
   summary.removalReasons = { ...reasonSums, ...(timedOut ? { checks_timed_out: timedOut } : {}) };
   return { repository: reports[0].repository, since, until,
     windows: reports.flatMap(windowsOf).sort((a, b) => a.since.localeCompare(b.since)),
     truncated: reports.some((report) => report.truncated), removalsTruncated: reports.some((report) => report.removalsTruncated),
     duplicateRunsDropped: reports.reduce((sum, report) => sum + report.metrics.length, 0) - metrics.length,
-    nonTimeoutRemovalCountsMayRepeatAtSharedEndpoints: countsOnly.length > 0,
-    metrics, removals, outsideWindow: { removals: unique(recorded.filter((removal) => !counts(removal)), identity), unrecordedWindows }, summary };
+    nonTimeoutRemovalCountsMayRepeatAtSharedEndpoints: unrecordedWindows.length > 0,
+    metrics, removals, outsideWindow: { removals: known.filter((removal) => !counts(removal)), unrecordedWindows }, summary };
 }
 
 const span = (from, to) => {
