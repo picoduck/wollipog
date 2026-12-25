@@ -153,13 +153,56 @@ export function readManagedWorktreeGuardProtections(file: string): ManagedWorktr
   return parseManagedWorktreeGuardProtections(readFileSync(file, "utf8"));
 }
 
+const MAX_SUBAGENT_NAME_CHARS = 64;
+
+/** A provider-supplied name as one short run of printable ASCII, so it cannot close its quotes,
+ * break the line, reorder the text around it or hide characters. Undefined when nothing readable
+ * is left of it. */
+function printableSubagentName(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const bounded = value.length > MAX_SUBAGENT_NAME_CHARS ? `${value.slice(0, MAX_SUBAGENT_NAME_CHARS)}...` : value;
+  const name = bounded.replace(/(?:[^ -~]|["`\\])+/gu, "?").replace(/ +/gu, " ").trim();
+  return /[A-Za-z0-9]/u.test(name) ? name : undefined;
+}
+
+/**
+ * The sentence that names the subagent behind a refused call (#1739), or undefined when the call is
+ * the main agent's or carries no readable name. Diagnostic only: a verdict must never depend on it.
+ *
+ * `agent_id` is what marks a subagent. `agent_type` alone does not: Claude also sends it for the
+ * main agent of a session started with `--agent`. A control-channel frame has only the id.
+ */
+export function refusedSubagentNote(call: { agent_id?: unknown; agent_type?: unknown }): string | undefined {
+  if (typeof call.agent_id !== "string" || !call.agent_id) return undefined;
+  const type = printableSubagentName(call.agent_type);
+  const id = printableSubagentName(call.agent_id);
+  const names = [...(type ? [`type "${type}"`] : []), ...(id ? [`id "${id}"`] : [])];
+  return names.length > 0 ? `This call came from a subagent (${names.join(", ")}).` : undefined;
+}
+
+/** The same sentence from a raw hook payload. An unreadable payload identifies nobody. */
+function refusedSubagentNoteFromInput(hookInput: string): string | undefined {
+  try {
+    if (hookInput.length > MAX_HOOK_INPUT_BYTES) return undefined;
+    return refusedSubagentNote(JSON.parse(hookInput) as Record<string, unknown>);
+  } catch {
+    return undefined;
+  }
+}
+
+/** The stderr of a call that was blocked because nothing could judge it. */
+function uninspectedCallMessage(reason: string, subagentNote: string | undefined, recovery = ""): string {
+  return `Wollipog could not inspect this tool call (${reason}), so it was not run.${recovery}${subagentNote ? ` ${subagentNote}` : ""}\n`;
+}
+
+/** `subagentNote` names the subagent that made a refused call, when the payload identifies one. */
 export type ManagedWorktreeGuardDecision =
   /** Deny the tool call with a reason the model reads. */
-  | { kind: "deny"; reason: string }
+  | { kind: "deny"; reason: string; subagentNote?: string }
   /** No opinion: the session's own permission mode decides. */
   | { kind: "allow" }
   /** Fail closed: the tool call is blocked because the guard could not evaluate it. */
-  | { kind: "block"; reason: string };
+  | { kind: "block"; reason: string; subagentNote?: string };
 
 /**
  * Decide a single `PreToolUse` payload. Every unreadable, malformed, or unexpected input blocks:
@@ -172,6 +215,19 @@ export function managedWorktreeGuardDecision(
   // This process is spawned by the provider, so its own environment IS the one the provider's
   // shell starts from: the variable holding the protected worktree path resolves here (#1324).
   environment: ProviderEnvironment = process.env,
+): ManagedWorktreeGuardDecision {
+  // The verdict is complete before anything reads who made the call.
+  const decision = judgeToolCall(hookInput, loadProtections, guardStateDirectory, environment);
+  if (decision.kind === "allow") return decision;
+  const subagentNote = refusedSubagentNoteFromInput(hookInput);
+  return subagentNote ? { ...decision, subagentNote } : decision;
+}
+
+function judgeToolCall(
+  hookInput: string,
+  loadProtections: () => ManagedWorktreeProtection[],
+  guardStateDirectory: string,
+  environment: ProviderEnvironment,
 ): ManagedWorktreeGuardDecision {
   let payload: { tool_name?: unknown; tool_input?: unknown; cwd?: unknown };
   try {
@@ -437,7 +493,10 @@ export function runManagedWorktreeGuardDecision(
   if (!protectionsFile) {
     return {
       stdout: "",
-      stderr: "Wollipog could not inspect this tool call (managed worktree guard was launched without a protections file), so it was not run.\n",
+      stderr: uninspectedCallMessage(
+        "managed worktree guard was launched without a protections file",
+        refusedSubagentNoteFromInput(hookInput),
+      ),
       exitCode: 2,
     };
   }
@@ -452,13 +511,15 @@ export function runManagedWorktreeGuardDecision(
 /** A decision as the process outcome Claude and Codex give a meaning to. */
 export function managedWorktreeGuardOutcome(decision: ManagedWorktreeGuardDecision): ManagedWorktreeGuardOutcome {
   if (decision.kind === "deny") {
-    return { stdout: `${managedWorktreeGuardDenyPayload(decision.reason)}\n`, stderr: "", exitCode: 0 };
+    // Appended, never interleaved: the launch self-tests look for the exact refusal text.
+    const reason = decision.subagentNote ? `${decision.reason} ${decision.subagentNote}` : decision.reason;
+    return { stdout: `${managedWorktreeGuardDenyPayload(reason)}\n`, stderr: "", exitCode: 0 };
   }
   if (decision.kind === "block") {
     return {
       stdout: "",
       // Claude blocks the tool call on exit code 2 and shows stderr to the model.
-      stderr: `Wollipog could not inspect this tool call (${decision.reason}), so it was not run.\n`,
+      stderr: uninspectedCallMessage(decision.reason, decision.subagentNote),
       exitCode: 2,
     };
   }
@@ -497,7 +558,10 @@ export async function runManagedWorktreeGuardCli(
     if (socketPath === null) {
       outcome = {
         stdout: "",
-        stderr: "Wollipog could not inspect this tool call (managed worktree guard was launched with an empty verdict socket), so it was not run.\n",
+        stderr: uninspectedCallMessage(
+          "managed worktree guard was launched with an empty verdict socket",
+          refusedSubagentNoteFromInput(hookInput),
+        ),
         exitCode: 2,
       };
     } else if (socketPath !== undefined) {
@@ -514,7 +578,11 @@ export async function runManagedWorktreeGuardCli(
         const message = name ? (error as Error).message.split(name).join("<verdict socket>") : (error as Error).message;
         outcome = {
           stdout: "",
-          stderr: `Wollipog could not inspect this tool call (managed worktree guard could not get a verdict from the runner: ${message}), so it was not run. If the runner restarted, use the session's relaunch recovery action in Wollipog; the session owner can also restart it from the session controls.\n`,
+          stderr: uninspectedCallMessage(
+            `managed worktree guard could not get a verdict from the runner: ${message}`,
+            refusedSubagentNoteFromInput(hookInput),
+            " If the runner restarted, use the session's relaunch recovery action in Wollipog; the session owner can also restart it from the session controls.",
+          ),
           exitCode: 2,
         };
       }

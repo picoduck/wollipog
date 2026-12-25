@@ -757,7 +757,9 @@ harmless because Claude never reaches the control channel for a command the hook
     (`"general-purpose"` here), which is how a subagent's call can be told apart in the hook. The
     full key set observed was `agent_id`, `agent_type`, `cwd`, `effort`, `hook_event_name`,
     `permission_mode`, `prompt_id`, `session_id`, `tool_input`, `tool_name`, `tool_use_id`,
-    `transcript_path`.
+    `transcript_path`. The guard uses these two fields only to name the subagent in a refusal
+    (#1739), never to judge the call. It keys on `agent_id`, because Claude also sends `agent_type`
+    for the main agent of a session started with `--agent`.
   - The payload's `cwd` is the directory the subagent's command actually runs in — verified call by
     call against the command's own `pwd` output, with no disagreement.
   - That directory is **not** the session directory. A subagent's Bash shell starts in the

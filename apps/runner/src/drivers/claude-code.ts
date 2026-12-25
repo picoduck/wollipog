@@ -41,6 +41,7 @@ import {
   toolTargetsGuardState,
   type ManagedWorktreeProtection,
 } from "../managed-worktree-protection.js";
+import { refusedSubagentNote } from "../managed-worktree-guard.js";
 import { classifyRoutineClaudeOrchestratorPermission } from "../orchestrator-provider-permissions.js";
 import {
   killTree,
@@ -3177,17 +3178,19 @@ export class ClaudeCodeDriver implements Driver {
                 )
               : null);
           if (managedRefusal) {
+            const subagentNote = refusedSubagentNote(req);
+            const message = subagentNote ? `${managedRefusal} ${subagentNote}` : managedRefusal;
             try {
               this.child.stdin.write(JSON.stringify({
                 type: "control_response",
                 response: {
                   subtype: "success",
                   request_id: msg.request_id,
-                  response: { behavior: "deny", message: managedRefusal },
+                  response: { behavior: "deny", message },
                 },
               }) + "\n");
             } catch { /* the provider process ended before the refusal could be written */ }
-            this.reportToolRefusal(req.tool_name, managedRefusal);
+            this.reportToolRefusal(req.tool_name, message);
             return null;
           }
           // Emulation exists only for the mediated launch, and the RUNNING child's launch decides
