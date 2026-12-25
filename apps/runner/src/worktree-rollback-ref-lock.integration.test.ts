@@ -652,7 +652,7 @@ test("transient ref-lock failure during post-delete restore retries cleanly with
   assert.deepEqual(heldLocks(commonGitDir, otherAdmin), []);
 });
 
-test("in-flight detached WorktreePool warmup holding index.lock retries rollback and retained-ref reclamation automatically", async (t) => {
+async function poolWarmCleanupFixture(t: test.TestContext, overlapRefresh: boolean): Promise<void> {
   const { root, repo, other, base, otherAdmin, commonGitDir } = createFixture(t, "wollipog-pool-warm-retry-");
   const started = join(root, "warm-smudge-started");
   const go = join(root, "warm-smudge-go");
@@ -680,6 +680,59 @@ test("in-flight detached WorktreePool warmup holding index.lock retries rollback
     reapCreationRollback(record: WorktreeCleanupRecord): Promise<void>;
     reapRetainedRef(record: RetainedWorktreeRefRecord): Promise<void>;
   };
+
+  let automaticAttempts = 0;
+  let releaseRefresh!: () => void;
+  const refreshGate = new Promise<void>((resolve) => { releaseRefresh = resolve; });
+  let refreshStarted!: () => void;
+  const refreshReady = new Promise<void>((resolve) => { refreshStarted = resolve; });
+  if (overlapRefresh) {
+    const wakes = manager as unknown as { resumeRefCleanupAfterCheckout(key: string): Promise<void> };
+    if (wakes.resumeRefCleanupAfterCheckout) {
+      const wake = wakes.resumeRefCleanupAfterCheckout.bind(wakes);
+      // Force the warm checkout's idle notification to encounter the refresh too.
+      wakes.resumeRefCleanupAfterCheckout = async (key) => { await refreshReady; await wake(key); };
+    }
+    const journal = (manager as unknown as { refDeletionLocks: RefDeletionLockJournal }).refDeletionLocks;
+    const pool = internals.worktreePool as unknown as {
+      checkoutGit(key: string, cwd: string, args: string[], timeout?: number, signal?: AbortSignal): Promise<string>;
+      onWarmSettled(repo: string): void;
+    };
+    const checkout = pool.checkoutGit.bind(pool);
+    const runStep = journal.runGitStep.bind(journal);
+    let startingRefresh = false;
+    journal.runGitStep = (key, operation, signal) => {
+      const hold = startingRefresh;
+      return runStep(key, async () => {
+        if (hold) { refreshStarted(); await refreshGate; }
+        return operation();
+      }, signal);
+    };
+    pool.checkoutGit = (key, cwd, args, timeout, signal) => {
+      startingRefresh = args[0] === "update-index";
+      try { return checkout(key, cwd, args, timeout, signal); }
+      finally { startingRefresh = false; }
+    };
+    const retry = manager as unknown as {
+      releaseRollbackBranch: typeof releaseUnchangedBranchDetailed;
+      reclaimRetainedRef: typeof reclaimRetainedWorktreeRef;
+    };
+    const rollback = retry.releaseRollbackBranch.bind(retry);
+    const retained = retry.reclaimRetainedRef.bind(retry);
+    retry.releaseRollbackBranch = async (...args) => {
+      const result = await rollback(...args);
+      if (result.state === "busy") automaticAttempts++;
+      return result;
+    };
+    retry.reclaimRetainedRef = async (...args) => {
+      const result = await retained(...args);
+      if (result.state === "pending") automaticAttempts++;
+      return result;
+    };
+    const settled = pool.onWarmSettled.bind(pool);
+    pool.onWarmSettled = (path) => { void refreshReady.then(() => settled(path)); };
+    t.after(releaseRefresh);
+  }
 
   // Create a rollback worktree + branch and an unrelated armed retained ref BEFORE enabling the smudge filter.
   const rollbackBranch = "fix/rollback-during-warm";
@@ -738,6 +791,18 @@ test("in-flight detached WorktreePool warmup holding index.lock retries rollback
   }
 
   await warmPromise;
+  if (overlapRefresh) {
+    await refreshReady;
+    // Wait for both automatic attempts to settle while the refresh remains registered.
+    await until(() => automaticAttempts >= 4, "automatic retries during refresh");
+    assert.equal(internals.cleanupJournal.list().length, 1);
+    assert.equal(internals.cleanupJournal.listRetainedRefs().length, 1);
+    assert.equal(gitOut(["for-each-ref", "--format=%(refname)", `refs/heads/${rollbackBranch}`, `refs/heads/${retainedBranch}`], repo).split("\n").length, 2);
+    console.log("refresh held: rollback pending=%s retained pending=%s branches=%s",
+      internals.cleanupJournal.list().length, internals.cleanupJournal.listRetainedRefs().length,
+      gitOut(["for-each-ref", "--format=%(refname)", `refs/heads/${rollbackBranch}`, `refs/heads/${retainedBranch}`], repo).split("\n").length);
+    releaseRefresh();
+  }
   // Once the detached warmup settles, SessionManager retries automatically with zero operator intervention.
   await until(
     () =>
@@ -746,9 +811,15 @@ test("in-flight detached WorktreePool warmup holding index.lock retries rollback
       gitOut(["for-each-ref", `refs/heads/${rollbackBranch}`, `refs/heads/${retainedBranch}`], repo) === "",
     "rollback and retained branches to be reclaimed automatically after pool warmup completes",
   );
+  if (overlapRefresh) console.log("refresh released: rollback pending=0 retained pending=0 branches=0");
   assert.equal(gitOut(["rev-parse", "--verify", "HEAD"], other), base);
   assert.deepEqual(heldLocks(commonGitDir, otherAdmin), []);
-});
+}
+
+test("in-flight detached WorktreePool warmup holding index.lock retries rollback and retained-ref reclamation automatically",
+  (t) => poolWarmCleanupFixture(t, false));
+test("pool index refresh completion resumes rollback and retained-ref cleanup",
+  (t) => poolWarmCleanupFixture(t, true));
 
 test("crash between ref deletion and restore recovers locks and repairs sibling HEAD on restart (CR-2.1)", async (t) => {
   const { root, repo, other, base, commonGitDir, otherAdmin } = createFixture(t, "wollipog-crash-restore-");
@@ -1048,7 +1119,7 @@ test("deferred rollback retains a branch deleted and recreated at the same OID b
   assert.equal(gitOut(["rev-parse", `refs/heads/${branch}`], repo), base, "recreated branch survives deferred rollback");
 });
 
-test("pool completion settling while rollback unwinds contention still triggers immediate retry (CR-2.5)", async (t) => {
+async function cleanupWakeDuringUnwind(t: test.TestContext, checkoutIdle: boolean): Promise<void> {
   const { root, repo, base, otherAdmin } = createFixture(t, "wollipog-lost-wakeup-");
   const dataDir = join(root, "data");
   const store = new SessionStore(join(dataDir, "sessions"));
@@ -1065,6 +1136,7 @@ test("pool completion settling while rollback unwinds contention still triggers 
     worktreePool: import("./worktree-pool.js").WorktreePool;
     cleanupJournal: WorktreeCleanupJournal;
     releaseRollbackBranch: typeof releaseUnchangedBranchDetailed;
+    refDeletionLocks: RefDeletionLockJournal;
     reapCreationRollback(record: WorktreeCleanupRecord): Promise<void>;
   };
 
@@ -1111,19 +1183,24 @@ test("pool completion settling while rollback unwinds contention still triggers 
 
   // Clear the lock and let a real pool warmup settle BEFORE rollback records rollbackBranchReleasePending.
   rmSync(join(otherAdmin, "index.lock"));
-  await internals.worktreePool.warmNow(repo, base);
+  if (checkoutIdle) await internals.refDeletionLocks.runGitStep(join(repo, ".git"), async () => {});
+  else await internals.worktreePool.warmNow(repo, base);
   assert.equal(record.rollbackBranchReleasePending, undefined, "warm settled before pending flag was published");
 
   resumeUnwind();
   await firstRollback;
 
-  // Even though onWarmSettled already ran before the flag was published, poolWarmSettledSeq
-  // detects the settled warmup and triggers immediate retry well before the 5-minute periodic sweep.
+  // Even when the wake arrives before the pending flag, the sequence triggers an immediate retry.
   await until(
     () => internals.cleanupJournal.list().length === 0 && gitOut(["for-each-ref", `refs/heads/${branch}`], repo) === "",
     "lost-wakeup retry to finish rollback immediately after unwinding",
   );
-});
+}
+
+test("pool completion settling while rollback unwinds contention still triggers immediate retry (CR-2.5)",
+  (t) => cleanupWakeDuringUnwind(t, false));
+test("checkout idle before rollback persists its refusal cannot lose the cleanup wake",
+  (t) => cleanupWakeDuringUnwind(t, true));
 
 test("crashed runner with live prepared update-ref child aborts on EOF and keeps repair intent while ref is locked (CR-3.1)", async (t) => {
   const { root, repo, other, base, commonGitDir, otherAdmin } = createFixture(t, "wollipog-live-child-crash-");

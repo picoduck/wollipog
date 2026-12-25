@@ -4813,7 +4813,7 @@ async function resolveNativeGitDirFast(path: string): Promise<string | null> {
 /** Re-read the command's own checkout each time: neither a configured repository path nor a
  * previous command's directory is an identity for a checkout whose Git marker was replaced.
  * Use the existing native filesystem resolver so coordination adds no Git subprocesses. */
-async function resolveNativeCommonGitDirFast(path: string): Promise<string | null> {
+export async function resolveNativeCommonGitDirFast(path: string): Promise<string | null> {
   let directory = resolve(path);
   let gitDir: string | null;
   for (;;) {
