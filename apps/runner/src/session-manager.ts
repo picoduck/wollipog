@@ -2446,6 +2446,7 @@ export class SessionManager {
     this.cleanupJournal = new WorktreeCleanupJournal(this.stateDir);
     this.worktreePool = new WorktreePool({
       dataDir: this.stateDir,
+      refDeletionLocks: this.refDeletionLocks,
       log: (msg) => this.log(msg),
       onWarmSettled: (repoPath) => this.resumeRefCleanupAfterPoolWarm(repoPath),
     });
@@ -4577,6 +4578,7 @@ export class SessionManager {
         onProgress: report,
         pool: this.worktreePool,
         poolAutoWarm: false,
+        refDeletionLocks: this.refDeletionLocks,
       };
       await this.refuseWhileRollbackPending(meta, (record) => record.branch === request.branch &&
         sameWorktreePath(meta.context, record.repoPath, meta.repoPath));
@@ -10005,6 +10007,7 @@ export class SessionManager {
           ownerHash: this.runnerOwnerHash,
           pool: this.worktreePool,
           poolAutoWarm: false,
+          refDeletionLocks: this.refDeletionLocks,
           beforeCreate: (path: string) => { this.setWorktreeUnprepared(spec.sessionId, context, path, true); },
           ...(context.kind === "wsl" && prior?.context.kind === "wsl" &&
             prior.context.distro === context.distro && prior.worktreePath &&

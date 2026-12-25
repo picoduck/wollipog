@@ -11,6 +11,7 @@ import { runContextCommand } from "./context-command.js";
 import { isolateFromAmbientIgnores } from "./git-test-repo.js";
 import { SessionStore, type SessionMeta } from "./session-store.js";
 import { SessionManager } from "./session-manager.js";
+import type { RefDeletionLockJournal } from "./worktree-ref-deletion.js";
 import { WorktreePortAllocator } from "./worktree-port-allocator.js";
 import { WorktreeSetupTrustStore } from "./worktree-setup.js";
 import { anchorTurnRef, captureWorktreeTree, setGitRunnerForTests, type GitRunOpts } from "./git-ops.js";
@@ -34,6 +35,20 @@ async function waitForCondition(predicate: () => boolean, message: string, attem
     await new Promise<void>((resolve) => setTimeout(resolve, 10));
   }
   assert.fail(message);
+}
+
+/** Exercise the existing periodic recovery trigger, after the initial admitted attempts settle.
+ * Ref absence and lease/directory removal can all precede checkout lock release. */
+async function replayRetainedRefs(manager: SessionManager): Promise<void> {
+  const replay = manager as unknown as {
+    retainedRefReclaimLanes: Map<string, Promise<void>>;
+    replayRetainedRefReclaims: () => Promise<void>;
+  };
+  // scheduleRetainedRefReclaims admits the initial attempts with setImmediate. Join that
+  // admission turn before taking the snapshot, then join completion before driving a replay.
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  await Promise.all([...replay.retainedRefReclaimLanes.values()]);
+  await replay.replayRetainedRefReclaims();
 }
 
 function initRepoWithOrigin(root: string): { repo: string; remote: string } {
@@ -2288,7 +2303,7 @@ test("archive retirement proves delivery of a -u pushed squash-merged worktree w
   }
 });
 
-test("a branch reused for a second squash-merged PR retires by that PR's exact head (#3981)", { skip: !haveGit() }, async () => {
+for (const transient of [false, true]) test(`a branch reused for a second squash-merged PR retires by that PR's exact head (#3981)${transient ? " after transient Git contention" : ""}`, { skip: !haveGit() }, async () => {
   const root = mkdtempSync(join(tmpdir(), "wollipog-reused-branch-"));
   const dataDir = join(root, "data");
   let manager: SessionManager | undefined;
@@ -2431,11 +2446,30 @@ test("a branch reused for a second squash-merged PR retires by that PR's exact h
       assert.equal(record?.verifiedMergedHead, target.first, "the deferral journals the linked pull request's head");
       return { entry, record: record! };
     };
+    // Keep the injected pending result observable until this test drives periodic replay;
+    // an unrelated warm-settle callback must not be the trigger that retries it.
+    await manager.worktreePool.waitForIdle(repo);
     const deferral = await deferWhileActive(deferred, "runner:provider:reused-deferred");
+    const reclaimer = manager as unknown as { reclaimRetainedWorktreeRefFn: typeof reclaimRetainedWorktreeRef };
+    const realReclaim = reclaimer.reclaimRetainedWorktreeRefFn;
+    let injectedPending = false;
+    if (transient) reclaimer.reclaimRetainedWorktreeRefFn = (record, options) => {
+      if (record.branch === deferred.branch && !injectedPending) {
+        injectedPending = true;
+        return Promise.resolve({ state: "pending", reason: "git_unavailable" });
+      }
+      return realReclaim(record, options);
+    };
     pullRequests.push(merged(deferred.secondUrl, deferred.second, deferred.branch));
     assert.equal(internals.deleteActiveSession("s_reused_branch", deferral.entry), true);
     await waitForCondition(() => !existsSync(deferred.path),
       "deferred replay did not retire the tip the second merged pull request delivered");
+
+    await manager.worktreePool.waitForIdle(repo);
+    if (transient) await waitForCondition(() => new WorktreeCleanupJournal(dataDir).listRetainedRefs()
+      .some((record) => record.branch === deferred.branch && record.pendingReason === "git_unavailable"),
+    "the injected transient failure was not persisted for periodic recovery");
+    await replayRetainedRefs(manager);
 
     // Directory removal and lease release precede retained-ref reclamation. That reclamation
     // locks every linked checkout's HEAD/index, including `returned`, which we reset below.
@@ -2446,6 +2480,8 @@ test("a branch reused for a second squash-merged PR retires by that PR's exact h
         journal.retainedRefHistory().some((record) => record.sessionId === "s_reused_branch" &&
           record.branch === deferred.branch && record.state === "completed" && record.terminalReason === "deleted");
     }, "the deferred retirement's retained-ref reclamation did not finish");
+    assert.throws(() => execFileSync("git", ["-C", repo, "show-ref", "--verify", "--quiet", `refs/heads/${deferred.branch}`]),
+      "the terminal receipt agrees with Git: the deferred branch is gone");
 
     // A replay that already proved the later head can be fenced while the provider moves the tip
     // back to the linked pull request's head. The linked proof must replace the stale later one.
@@ -3251,6 +3287,8 @@ test("managed discard verifies a changed checkout and names an unproved branch",
     // Ref disappearance precedes the post-delete occupancy check and HEAD/index lock release.
     // Terminal receipts follow lock cleanup. Wait for both the recorded and changed branch's
     // reclamations: either can hold checkout locks after the changed ref vanishes.
+    await manager.worktreePool.waitForIdle(repo);
+    await replayRetainedRefs(manager);
     await waitForCondition(
       () => {
         const journal = new WorktreeCleanupJournal(dataDir);
@@ -9650,6 +9688,118 @@ test("an idempotent retry applies the default branch the remote just advertised"
     }
   }
 });
+
+for (const mode of ["pooled", "cold", "shutdown", "failed-step", "parallel"] as const) {
+  test(`checkout preparation shares reclamation's repository lane (${mode})`, { skip: !haveGit() }, async () => {
+    const root = mkdtempSync(join(tmpdir(), "wollipog-checkout-reclaim-"));
+    const dataDir = join(root, "data");
+    let manager: SessionManager | undefined;
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    let requesting: Promise<unknown> | undefined;
+    try {
+      const { repo } = initRepoWithOrigin(root);
+      execFileSync("git", ["-C", repo, "remote", "set-head", "origin", "main"]);
+      const store = new SessionStore(join(dataDir, "sessions"));
+      store.create({
+        sessionId: "s_coordinate", agentId: "claude", workspaceId: "repo", repoPath: repo,
+        worktreePath: null, driver: "claude-code", command: "claude", args: [], env: {},
+        context: { kind: "native" }, agentSessionId: null, status: "idle", title: "coordination",
+        config: {}, tokensIn: 0, tokensOut: 0, costUsd: 0, preview: null, pendingApproval: null,
+        seq: 0, createdAt: 1, updatedAt: 1,
+      });
+      manager = new SessionManager(() => {}, () => {}, store, "runner", undefined, undefined, dataDir);
+      const finished = await manager.requestWorktree("s_coordinate", { baseRef: "HEAD", branch: "fix/finished" });
+      execFileSync("git", ["-C", finished.worktree.path, "push", "-u", "origin", finished.worktree.branch]);
+      // Start with a settled pool, so its refresh cannot stand in for the request being tested.
+      await manager.worktreePool.waitForIdle(repo, true);
+      if (mode === "cold") await manager.worktreePool.shutdown();
+      else assert.equal(manager.worktreePool.readyCount(repo), 1);
+      const internal = manager as unknown as {
+        refDeletionLocks: RefDeletionLockJournal;
+        reclaimRetainedWorktreeRefFn: typeof reclaimRetainedWorktreeRef;
+      };
+      const locks = internal.refDeletionLocks;
+      if (mode === "parallel") {
+        const other = await createRequestedWorktree(repo, "s_other", { baseRef: "HEAD", branch: "fix/other" }, { dataDir });
+        const controller = new AbortController();
+        let started = 0;
+        const commands = [[repo, "refs/heads/main"], [other.path, `refs/heads/${other.branch}`]].map(([cwd, ref]) =>
+          locks.runGitStep(join(repo, ".git"), async () => {
+            started++;
+            await held;
+            return runContextCommand({ kind: "native" }, "git", ["symbolic-ref", "HEAD", ref!], { cwd: cwd!, timeoutMs: 5000 });
+          }, controller.signal));
+        requesting = Promise.all(commands);
+        void requesting.catch(() => {});
+        await waitForCondition(() => started === 2, "independent checkouts were serialized for their full duration");
+        controller.abort();
+        await manager.discardWorktree("s_coordinate", finished.worktree.path);
+        await waitForCondition(() => new WorktreeCleanupJournal(dataDir).listRetainedRefs()
+          .some((row) => row.branch === finished.worktree.branch && row.pendingReason === "git_unavailable"),
+        "reclamation did not defer while local checkout mutations were running");
+        release();
+        await requesting; // Cancelling admission does not kill already-started commands.
+        await replayRetainedRefs(manager);
+        assert.equal(new WorktreeCleanupJournal(dataDir).retainedRefHistory()
+          .find((row) => row.branch === finished.worktree.branch)?.terminalReason, "deleted");
+        return;
+      }
+      if (mode === "failed-step") {
+        await assert.rejects(locks.runGitStep(join(repo, ".git"), () => runContextCommand({ kind: "native" },
+          "git", ["symbolic-ref", "--invalid-option"], { cwd: repo, timeoutMs: 5000 })), /Command failed/);
+      }
+      let locked = false;
+      const reclaim = internal.reclaimRetainedWorktreeRefFn;
+      internal.reclaimRetainedWorktreeRefFn = (record, options) => reclaim(record, {
+        ...options,
+        beforeLockedDelete: async () => { locked = true; await held; },
+      });
+      await manager.discardWorktree("s_coordinate", finished.worktree.path);
+      await waitForCondition(() => locked, "reclamation never acquired the real checkout locks");
+
+      let stepBegan = false;
+      const runStep = locks.runGitStep.bind(locks);
+      locks.runGitStep = (key, operation, signal) => runStep(key, async () => {
+        stepBegan = true;
+        return operation();
+      }, signal);
+      let requestError: unknown;
+      requesting = manager.requestWorktree("s_coordinate", { baseRef: "HEAD", branch: "fix/after-discard" });
+      void requesting.catch((error) => { requestError = error; });
+      const active = (locks as unknown as { active: Map<string, unknown> }).active;
+      await waitForCondition(() => active.size >= 2 || requestError !== undefined,
+        "the checkout request never reached the repository lane");
+      assert.equal(requestError, undefined, "the request waits instead of exposing Git's HEAD/index lock failure");
+      assert.equal(stepBegan, false, "checkout-mutating Git has not started while reclamation holds its locks");
+      if (mode === "shutdown") {
+        manager.shutdownAll();
+        const draining = manager.drainWorktreeRefDeletions(5000);
+        await assert.rejects(requesting, /shutting down/);
+        assert.equal(stepBegan, false, "shutdown releases the queued request without running its Git");
+        release();
+        assert.equal(await draining, true);
+      } else {
+        release();
+        await requesting;
+        assert.equal(stepBegan, true);
+        await replayRetainedRefs(manager);
+        assert.equal(new WorktreeCleanupJournal(dataDir).retainedRefHistory()
+          .find((row) => row.branch === finished.worktree.branch)?.terminalReason, "deleted",
+        "reclamation still completes, including after a coordinated Git step fails");
+        assert.equal(execFileSync("git", ["-C", store.readMeta("s_coordinate")!.worktreePath!, "symbolic-ref", "--short", "HEAD"],
+          { encoding: "utf8" }).trim(), "fix/after-discard");
+      }
+    } finally {
+      release();
+      await requesting?.catch(() => {});
+      manager?.shutdownAll();
+      await manager?.worktreePool.shutdown();
+      await manager?.drainWorktreeRefDeletions(5000);
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+}
 
 test("a running session discards its own finished worktrees despite the per-session provider lease", { skip: !haveGit() }, async () => {
   const root = mkdtempSync(join(tmpdir(), "wollipog-own-lease-discard-"));

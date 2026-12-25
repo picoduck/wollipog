@@ -433,13 +433,24 @@ export class RefDeletionLockJournal {
   private recovery: Promise<void> | undefined;
   private readonly active = new Map<string, { controller: AbortController; done: Promise<void> }>();
   private readonly repoQueues = new Map<string, Promise<void>>();
+  private readonly checkouts = new Map<string, number>();
 
   constructor(private readonly directory: string, private readonly runnerId: string) {}
+
+  /** Admit one local checkout mutation after any deletion releases its locks. Checkouts may run
+   * concurrently; a deletion arriving meanwhile defers to its existing replay path. Only admission
+   * holds the FIFO, never the checkout. waitSignal cancels admission, not a started command. */
+  runGitStep<T>(commonGitDir: string, operation: () => Promise<T>, waitSignal?: AbortSignal): Promise<T> {
+    return this.run(async (keeper) => {
+      keeper.assertActive();
+      return operation();
+    }, commonGitDir, "checkout", waitSignal);
+  }
 
   /** Serialize concurrent in-process lock acquisitions for the same repository so two ref deletions
    * inside one runner do not collide on each other's HEAD.lock/index.lock. Abort wakes a waiter
    * immediately while still letting the tail wait for the active holder before admitting later ones. */
-  private async acquireRepoSlot(repoKey: string, signal: AbortSignal): Promise<() => void> {
+  private async acquireRepoSlot(repoKey: string, signal: AbortSignal): Promise<{ key: string; release: () => void }> {
     if (signal.aborted) throw shuttingDown();
     const key = await realpath(repoKey).catch(() => repoKey);
     if (signal.aborted) throw shuttingDown();
@@ -469,7 +480,7 @@ export class RefDeletionLockJournal {
       releaseGate();
       throw error;
     }
-    return releaseGate;
+    return { key, release: releaseGate };
   }
 
   private marker(operationId: string): string {
@@ -504,10 +515,11 @@ export class RefDeletionLockJournal {
     return this.recovery;
   }
 
-  /** Runs one deletion with a journaled keeper, or refuses once shutdown has begun. When `repoKey`
-   * (typically `commonGitDir`) is given, concurrent in-process deletions for that repository queue
-   * instead of failing on each other's HEAD.lock/index.lock. */
-  async run<T>(operation: (keeper: WorktreeLockKeeper) => Promise<T>, repoKey?: string): Promise<T> {
+  /** Runs one deletion with a journaled keeper, or refuses once shutdown has begun. Deletions
+   * queue per common Git directory, and defer while an admitted local checkout is running.
+   * Checkout mode registers activity under that same FIFO but releases it before executing Git. */
+  async run<T>(operation: (keeper: WorktreeLockKeeper) => Promise<T>, repoKey?: string,
+    mode: "deletion" | "checkout" = "deletion", waitSignal?: AbortSignal): Promise<T> {
     if (this.closed) throw shuttingDown();
     await this.recover();
     if (this.closed) throw shuttingDown();
@@ -515,6 +527,9 @@ export class RefDeletionLockJournal {
     const marker = this.marker(operationId);
     let finish!: () => void;
     const controller = new AbortController();
+    const cancelWait = () => controller.abort();
+    if (waitSignal?.aborted) cancelWait();
+    else waitSignal?.addEventListener("abort", cancelWait, { once: true });
     const entry = { controller, done: new Promise<void>((resolve) => { finish = resolve; }) };
     this.active.set(operationId, entry);
     let paths: readonly string[] = [];
@@ -538,11 +553,30 @@ export class RefDeletionLockJournal {
       },
     };
     let releaseRepoSlot: (() => void) | undefined;
+    let checkoutKey: string | undefined;
     try {
-      if (repoKey) releaseRepoSlot = await this.acquireRepoSlot(repoKey, controller.signal);
+      if (repoKey) {
+        const slot = await this.acquireRepoSlot(repoKey, controller.signal);
+        releaseRepoSlot = slot.release;
+        if (mode === "checkout") {
+          checkoutKey = slot.key;
+          this.checkouts.set(slot.key, (this.checkouts.get(slot.key) ?? 0) + 1);
+          slot.release();
+          releaseRepoSlot = undefined;
+        } else if (this.checkouts.has(slot.key)) {
+          throw new WorktreeRefDeletionRefusal("a checkout is in progress; try again after it finishes");
+        }
+      }
+      waitSignal?.removeEventListener("abort", cancelWait);
       keeper.assertActive();
       return await operation(keeper);
     } finally {
+      waitSignal?.removeEventListener("abort", cancelWait);
+      if (checkoutKey) {
+        const remaining = this.checkouts.get(checkoutKey)! - 1;
+        if (remaining) this.checkouts.set(checkoutKey, remaining);
+        else this.checkouts.delete(checkoutKey);
+      }
       await keeper.release().catch(() => undefined);
       releaseRepoSlot?.();
       this.active.delete(operationId);

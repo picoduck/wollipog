@@ -787,6 +787,20 @@ async function command(context: AgentContext, cwd: string, args: string[], timeo
   return (await runContextCommand(context, "git", args, { cwd, timeoutMs })).stdout;
 }
 
+/** Coordinate only the local command that mutates a checkout. In particular, fetching and
+ * materializedWorktree callbacks stay outside this scope and cannot acquire the lane recursively. */
+async function checkoutCommand(
+  context: AgentContext, repoPath: string, cwd: string, args: string[], options: WorktreeOptions,
+): Promise<string> {
+  const run = () => command(context, cwd, args, 120_000);
+  if (context.kind !== "native" || !options.refDeletionLocks) return run();
+  const commonGitDir = await resolveNativeCommonGitDir(context, repoPath).catch(() => null);
+  // No coordination identity is not a new creation refusal. Keep Git's original behavior/error
+  // for a missing or unreadable repository, rather than inventing a different failure here.
+  if (!commonGitDir) return run();
+  return options.refDeletionLocks.runGitStep(commonGitDir, run);
+}
+
 async function dirtyWorktreeReason(context: AgentContext, cwd: string): Promise<string | null> {
   const { stdout: porcelain } = await runWorktreeHistoryGit(
     context, ["status", "--porcelain=v1", "-z", "--untracked-files=all"], { cwd },
@@ -1162,9 +1176,9 @@ async function materializeWorktree(
   addArguments: string[],
   options: RequestedWorktreeOptions,
 ): Promise<void> {
-  await command(context, repoPath, ["worktree", "add", "--no-checkout", ...addArguments], 120_000);
+  await checkoutCommand(context, repoPath, repoPath, ["worktree", "add", "--no-checkout", ...addArguments], options);
   await options.materializedWorktree?.(path);
-  await command(context, path, ["-c", "checkout.workers=0", "checkout", "--force", "HEAD"], 120_000);
+  await checkoutCommand(context, repoPath, path, ["-c", "checkout.workers=0", "checkout", "--force", "HEAD"], options);
 }
 
 /** Who on this runner still has a claim on a worktree path (#4138): a session that records it as
@@ -2086,7 +2100,7 @@ export async function createWorktree(repoPath: string, sessionId: string, option
     !await runWorktreeHistoryGit(context, ["merge-base", "--is-ancestor", branchRef, target], { cwd: repoPath })
       .then(() => true, () => false);
   if (holdsOwnCommits) {
-    await command(context, repoPath, ["-c", "checkout.workers=0", "worktree", "add", path, branch], 120_000);
+    await checkoutCommand(context, repoPath, repoPath, ["-c", "checkout.workers=0", "worktree", "add", path, branch], options);
     return { path, branch, created: true, branchPreexisted: true };
   }
   const claimed = context.kind === "native" && options.pool && targetCommit
@@ -2100,7 +2114,7 @@ export async function createWorktree(repoPath: string, sessionId: string, option
     })
     : null;
   if (!claimed) {
-    await command(context, repoPath, ["-c", "checkout.workers=0", "worktree", "add", "-B", branch, path, target], 120_000);
+    await checkoutCommand(context, repoPath, repoPath, ["-c", "checkout.workers=0", "worktree", "add", "-B", branch, path, target], options);
     if (context.kind === "native" && targetCommit && options.poolAutoWarm !== false) {
       options.pool?.scheduleWarm(repoPath, targetCommit);
     }
