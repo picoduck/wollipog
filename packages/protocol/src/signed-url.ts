@@ -179,7 +179,7 @@ const SIGNATURE_PARAMETER = /[?&;](?:x-(?:amz|goog)-(?:signature|credential|secu
 /** Google Cloud Storage also accepts an OAuth token in the query. It is a credential of the evidence link
  * there; on any other host the name says nothing about a signed link, so it is left alone. */
 const ACCESS_TOKEN_PARAMETER = /[?&;]access_token=/iu;
-const ACCESS_TOKEN_HOST = /\/\/(?:[^/?#\s@]*@)?(?:[\w-]+\.)*storage\.googleapis\.com\.?(?::\d*)?(?![\w.:@-])/iu;
+const ACCESS_TOKEN_HOST = /https?:\/\/(?:[^/?#\s@]*@)?(?:[\w-]+\.)*storage\.googleapis\.com\.?(?::\d*)?(?![\w.:@-])/iu;
 /** Whether a link's query authorizes a request. A link can carry another one, in its query or joined to
  * it by punctuation, so the host is looked for in every link in it, never in other text. */
 function carriesCredential(link: string): boolean {
@@ -253,13 +253,13 @@ export function redactSignedUrls(text: string): string {
   });
 }
 
-/** Where the text after a link starts, in `text` that may begin inside that link: its length when nothing
- * shows that the link ended. */
-export function lostLinkEnd(text: string): number {
-  const length = `${EARLIER_LINK}${text}`.matchAll(OPEN_LINK).next().value![0].length - EARLIER_LINK.length;
-  const fragment = text.slice(0, length).indexOf("#");
-  if (fragment >= 0) return fragment;
-  return length === text.length ? length : runStart(text, length, TRAILING_PUNCTUATION);
+/** Where the link, or the start of a link's scheme, that ends `text` and may still go on starts. The length
+ * of `text` when it ends in none. */
+function openLinkStart(text: string): number {
+  for (const match of text.matchAll(OPEN_LINK)) {
+    if (match.index + match[0].length === text.length) return match.index;
+  }
+  return OPEN_SCHEME.exec(text)?.index ?? text.length;
 }
 
 /** The longest query held back while it is unknown whether its link is signed. */
@@ -270,6 +270,41 @@ const TAIL_LENGTH = 64;
 const UNFINISHED_ESCAPE = /\\+(?:u[0-9a-f]{0,3})?$/iu;
 /** Stands for the part of a link that came before the text at hand. */
 const EARLIER_LINK = "https://-/?-";
+
+/** The end of `text` when it is a link that may still go on, for {@link cutLinkRest}. One that is too long to
+ * keep is replaced by a short one that is judged the same. */
+export function unfinishedLink(text: string): string {
+  const link = text.slice(openLinkStart(text));
+  if (link.length <= OPEN_LINK_LIMIT) return link;
+  return link.includes("?") ? "https://-/?sig=-" : link.slice(0, HOST_LENGTH) + link.slice(-TAIL_LENGTH);
+}
+
+/** What `text` starts with that belongs to a signed link whose start is `before`, up to the end of its query.
+ * Empty when `before` starts no link, or an ordinary one. A link that ends `text` is taken for a signed one
+ * unless the text is `complete`, because what follows may show that it is. */
+export function cutLinkRest(before: string, text: string, complete: boolean): string {
+  if (!before) return "";
+  const whole = before + text;
+  const link = whole.matchAll(OPEN_LINK).next().value;
+  if (link?.index !== 0) return "";
+  const span = querySpan(link[0]);
+  if (!span || (!carriesCredential(link[0].slice(0, span.end)) && (complete || link[0].length < whole.length))) return "";
+  return whole.slice(before.length, Math.max(before.length, span.end));
+}
+
+/** The link that ends `text` with an unfinished query, not known to be signed yet, and where that query
+ * starts in it. Null when there is none. */
+export function undecidedLink(text: string): { link: string; query: number } | null {
+  const link = text.slice(openLinkStart(text));
+  const span = querySpan(link);
+  return span && span.start < link.length && !carriesCredential(link) ? { link, query: span.start } : null;
+}
+
+/** Where the link that `text` begins inside ends, before the punctuation that follows it. */
+export function linkEnd(text: string): number {
+  const length = `${EARLIER_LINK}${text}`.matchAll(OPEN_LINK).next().value![0].length - EARLIER_LINK.length;
+  return length === text.length ? length : runStart(text, length, TRAILING_PUNCTUATION);
+}
 
 /**
  * {@link redactSignedUrls} for one stream of text that may be cut anywhere, including inside a link, a
@@ -291,14 +326,6 @@ export class SignedUrlStreamRedactor {
     return this.open.length > this.returned;
   }
 
-  /** The text just before the next piece was lost. That piece may start inside a signed query with nothing
-   * left to recognize it by, so what may be the rest of a link at its start is dropped. */
-  resume(): void {
-    this.open = this.dropped = "";
-    this.returned = 0;
-    this.dropping = true;
-  }
-
   push(piece: string): string {
     if (!piece) return piece;
     return this.dropping ? this.drop(piece) : this.scan(piece);
@@ -316,11 +343,7 @@ export class SignedUrlStreamRedactor {
 
   private scan(piece: string): string {
     const text = this.open + piece;
-    let start = text.length;
-    for (const match of text.matchAll(OPEN_LINK)) {
-      if (match.index + match[0].length === text.length) start = match.index;
-    }
-    if (start === text.length) start = OPEN_SCHEME.exec(text)?.index ?? start;
+    const start = openLinkStart(text);
     // Redaction keeps a link up to its query, and no more than that of the open one was returned.
     let output = redactSignedUrls(text.slice(0, start)).slice(this.returned);
     const link = text.slice(start);
@@ -347,7 +370,9 @@ export class SignedUrlStreamRedactor {
   private drop(piece: string): string {
     const text = this.dropped + piece;
     this.dropped = "";
-    const end = lostLinkEnd(text);
+    const fragment = text.indexOf("#");
+    const length = linkEnd(text);
+    const end = fragment < 0 ? length : Math.min(length, fragment);
     if (end === text.length) {
       const escape = UNFINISHED_ESCAPE.exec(text.slice(-TAIL_LENGTH))?.[0].length ?? 0;
       this.dropped = text.slice(Math.max(text.length - TAIL_LENGTH, runStart(text, text.length - escape, TRAILING_PUNCTUATION)));

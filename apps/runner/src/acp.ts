@@ -48,8 +48,8 @@ import type {
 import {
   ANTIGRAVITY_AUTO_MODE,
   ANTIGRAVITY_FULL_PERMISSIONS_MODE,
-  lostLinkEnd,
-  SignedUrlStreamRedactor,
+  REDACTED_QUERY,
+  linkEnd,
   validateQuestionAnswers,
   type AcpRuntimeCapabilities, type AcpSessionContextConfig, type AgentCapabilities, type AgentContext,
   type AgentSlashCommand, type PermissionOption, type PromptImage, type SessionConfig, type SessionEventPayload,
@@ -77,6 +77,7 @@ import {
   type SafeAcpModeState,
 } from "./acp-session-state.js";
 import { AcpFilesystemService, AcpTerminalService } from "./acp-client-services.js";
+import { CutLinkCopies } from "./cut-link-copies.js";
 import {
   acpCompatibilityFailure,
   acpClientFileWritesOffered,
@@ -211,10 +212,10 @@ export class AcpClient {
   private readonly providerTurnResponseSettleMs: number;
   private readonly filesystem: AcpFilesystemService;
   private readonly terminals: AcpTerminalService;
-  private readonly terminalEventOutput = new Map<string, { cursor: number; redactor: SignedUrlStreamRedactor }>();
-  /** What may be the `rest` of a signed link at the start of terminal output handed to the agent, which can
-   * put that output in a tool call's text. A rest too short to tell apart is known by the word `after` it. */
-  private lostLinkRests: Array<{ rest: string; after: string }> = [];
+  /** How far each referenced terminal's output was read: as the agent sees it, and as it is recorded. When
+   * the recorded output stopped in a link's query, `holding` is set. */
+  private readonly terminalEventOutput = new Map<string, { cursor: number; recorded: number; holding: boolean }>();
+  private readonly cutLinks = new CutLinkCopies();
   private readonly kill: typeof killTree;
   /** Wollipog's Full Permissions Mode for Antigravity, as T3 Code runs full access: agy stays in its
    * Default mode and this client approves each request it sends, so the mode changes between turns
@@ -502,7 +503,7 @@ export class AcpClient {
     this.antigravityWorktreeAutoSelected = false;
     if (this.sessionId) this.terminals.releaseSession(this.sessionId);
     this.terminalEventOutput.clear();
-    this.lostLinkRests = [];
+    this.cutLinks.clear();
     this.filesystem.setRoot(cwd);
     this.filesystem.setAdditionalRoots(this.sessionContext?.additionalDirectories ?? []);
     this.sessionId = null;
@@ -544,7 +545,7 @@ export class AcpClient {
     // request. Agents may publish same-session state immediately around the resume/load response.
     if (this.sessionId) this.terminals.releaseSession(this.sessionId);
     this.terminalEventOutput.clear();
-    this.lostLinkRests = [];
+    this.cutLinks.clear();
     this.filesystem.setRoot(cwd);
     this.filesystem.setAdditionalRoots(this.sessionContext?.additionalDirectories ?? []);
     this.sessionId = sessionId;
@@ -628,7 +629,7 @@ export class AcpClient {
     }
     this.terminals.releaseSession(this.sessionId);
     this.terminalEventOutput.clear();
-    this.lostLinkRests = [];
+    this.cutLinks.clear();
     this.sessionId = null;
     return true;
   }
@@ -1445,7 +1446,7 @@ export class AcpClient {
           title: u.title ?? "tool",
           toolKind: u.kind,
           status,
-          text: toolText(u.content, (text) => this.recordedToolText(text)),
+          text: toolText(u.content, this.cutLinks),
         });
         this.emitDiffs(u.content);
         this.emitTerminalOutputs(u.content);
@@ -1471,7 +1472,7 @@ export class AcpClient {
           toolCallId,
           status: u.status ?? "in_progress",
           title: u.title ?? undefined,
-          text: toolText(u.content ?? undefined, (text) => this.recordedToolText(text)),
+          text: toolText(u.content ?? undefined, this.cutLinks),
         });
         this.emitDiffs(u.content ?? undefined);
         this.emitTerminalOutputs(u.content ?? undefined);
@@ -1568,61 +1569,15 @@ export class AcpClient {
     }
   }
 
-  /** Remember what truncated output given to the agent starts with, for {@link recordedToolText}. */
-  private noteTerminalOutput({ output, truncated }: TerminalOutputResponse): void {
-    if (!truncated) return;
-    const end = lostLinkEnd(output);
-    const rest = output.slice(0, Math.min(end, 256));
-    if (!/\w/u.test(rest)) return;
-    const after = rest.length < DISTINCT_REST ? wordAfter(output, end) : "";
-    if (this.lostLinkRests.some((lost) => lost.rest === rest && lost.after === after)) return;
-    this.lostLinkRests = [...this.lostLinkRests.slice(-31), { rest, after }];
-  }
-
-  /** Text of a tool call as it is recorded. Truncated terminal output in it can begin inside a signed link,
-   * with nothing left to recognize that by, so what may be the rest of one is left out ("…"). */
-  private recordedToolText(text: string): string {
-    const lost: Array<{ start: number; end: number }> = [];
-    for (const { rest, after } of this.lostLinkRests) {
-      for (let at = text.indexOf(rest), next: number; at >= 0; at = text.indexOf(rest, next)) {
-        next = at + 1;
-        if (rest.length < DISTINCT_REST) {
-          const following = wordAfter(text, at + rest.length);
-          const other = after ? following && following !== after : /\w/u.test(text[at + rest.length] ?? "");
-          if (other || /\w/u.test(text[at - 1] ?? "")) continue;
-        }
-        const end = at + lostLinkEnd(text.slice(at));
-        if (end > at) lost.push({ start: at, end });
-        next = Math.max(next, end);
-      }
-    }
-    let recorded = "";
-    let read = 0;
-    for (const { start, end } of lost.sort((a, b) => a.start - b.start)) {
-      if (start >= read) recorded += `${text.slice(read, start)}…`;
-      read = Math.max(read, end);
-    }
-    return recorded + text.slice(read);
-  }
-
-  /** This terminal is being released. A link its recorded output stopped in is finished first, from the
-   * output that followed, which may show it is signed. When that can't be told, its query is left out. */
-  private endTerminalOutput(terminalId: string, last: (TerminalOutputResponse & { cursor: number }) | null): void {
-    const recorded = this.terminalEventOutput.get(terminalId);
-    this.terminalEventOutput.delete(terminalId);
-    if (!recorded || !last) return;
-    const { cursor, redactor } = recorded;
-    const unseen = terminalOutputLost(cursor, last) ? null
-      : (terminalOutputDelta(cursor, last) ?? "").replace(TERMINAL_OUTPUT_TRUNCATED, "");
-    let text = redactor.holding ? "…" : "";
-    if (unseen !== null) {
-      const rest = /^\S*/u.exec(unseen)![0];
-      const ended = rest.length < unseen.length || last.exitStatus != null;
-      if (redactor.holding) text = redactor.push(rest);
-      if (ended) text += redactor.flush();
-      else if (redactor.holding) text += "…";
-    }
-    if (text) this.ev.onEvent({ kind: "command_output", text });
+  /** This terminal is being released. When its recorded output stopped in a link's query, that query follows
+   * as far as it can be told by now, and nothing after it. */
+  private finishTerminalLink(terminalId: string): void {
+    const read = this.terminalEventOutput.get(terminalId);
+    if (!read?.holding || !this.sessionId) return;
+    const delta = terminalOutputDelta(read.recorded, this.terminals.recorded(this.sessionId, terminalId));
+    const text = !delta || delta.startsWith(TERMINAL_OUTPUT_TRUNCATED) ? "…"
+      : delta.startsWith(REDACTED_QUERY) ? REDACTED_QUERY : delta.slice(0, linkEnd(delta));
+    this.ev.onEvent({ kind: "command_output", text });
   }
 
   private emitTerminalOutputs(content: ToolCallContent[] | undefined): void {
@@ -1642,18 +1597,13 @@ export class AcpClient {
         continue;
       }
       const previous = this.terminalEventOutput.get(item.terminalId);
+      const recorded = this.terminals.recorded(this.sessionId, item.terminalId);
       const delta = terminalOutputDelta(previous?.cursor, snapshot);
-      if (delta === null) continue;
-      const redactor = previous?.redactor ?? new SignedUrlStreamRedactor();
-      this.terminalEventOutput.set(item.terminalId, { cursor: snapshot.cursor, redactor });
-      const text = redactTerminalOutput(redactor, delta, terminalOutputLost(previous?.cursor, snapshot));
-      if (!delta) continue;
-      if (embedded.includes(delta) || embedded.includes(snapshot.output)) {
-        // Told by the tool call's own text, so what was held back of it is not told again.
-        if (redactor.holding) redactor.resume();
-        continue;
-      }
-      for (const chunk of utf8Chunks(text, 64 * 1024)) {
+      const told = delta !== null && (embedded.includes(delta) || embedded.includes(snapshot.output));
+      this.terminalEventOutput.set(item.terminalId,
+        { cursor: snapshot.cursor, recorded: recorded.cursor, holding: recorded.holding && !told });
+      if (told) continue;
+      for (const chunk of utf8Chunks(terminalOutputDelta(previous?.recorded, recorded) ?? "", 64 * 1024)) {
         this.ev.onEvent({ kind: "command_output", text: chunk });
       }
     }
@@ -1860,9 +1810,8 @@ export class AcpClient {
     this.assertActiveSession(params.sessionId);
     this.assertOrchestratorClientServiceRefused("terminal commands");
     return this.runProviderTurnClientRequest(() => {
-      const response = this.terminals.output(params.sessionId, params.terminalId);
-      this.noteTerminalOutput(response);
-      return response;
+      this.cutLinks.note(this.terminals.linkCuts(params.sessionId, params.terminalId));
+      return this.terminals.output(params.sessionId, params.terminalId);
     });
   }
 
@@ -1885,10 +1834,9 @@ export class AcpClient {
     this.assertActiveSession(params.sessionId);
     this.assertOrchestratorClientServiceRefused("terminal commands");
     return this.runProviderTurnClientRequest(() => {
-      const last = this.terminalEventOutput.has(params.terminalId)
-        ? this.terminals.snapshot(params.sessionId, params.terminalId) : null;
+      this.finishTerminalLink(params.terminalId);
       this.terminals.release(params.sessionId, params.terminalId);
-      this.endTerminalOutput(params.terminalId, last);
+      this.terminalEventOutput.delete(params.terminalId);
       return {};
     });
   }
@@ -1943,11 +1891,11 @@ function blockText(content: ContentBlock | undefined): string {
   return "";
 }
 
-function toolText(content: ToolCallContent[] | undefined, recorded: (text: string) => string): string {
+function toolText(content: ToolCallContent[] | undefined, cuts: CutLinkCopies): string {
   if (!Array.isArray(content)) return "";
   return content
     .map((c) => {
-      if (c.type === "content") return recorded(blockText(c.content));
+      if (c.type === "content") return cuts.redact(blockText(c.content));
       if (c.type === "diff") return `edit ${c.path}`;
       if (c.type === "terminal") return "[terminal]";
       return "";
@@ -1969,32 +1917,7 @@ function utf8Chunks(text: string, maxBytes: number): string[] {
   return chunks;
 }
 
-/** How long the rest of a link must be to be recognized without the text after it. */
-const DISTINCT_REST = 16;
-
-/** The first word after `at`, shortened. */
-function wordAfter(text: string, at: number): string {
-  return /^\s*(\S{0,16})/u.exec(text.slice(at, at + 64))![1]!;
-}
-
 const TERMINAL_OUTPUT_TRUNCATED = "[terminal output truncated]\n";
-
-/** Whether output was dropped between what was read up to `previousCursor` and this snapshot. A buffer
- * that holds exactly the unread bytes lost none of them. */
-function terminalOutputLost(
-  previousCursor: number | undefined,
-  snapshot: Pick<TerminalOutputResponse, "output" | "truncated"> & { cursor: number },
-): boolean {
-  return snapshot.truncated && snapshot.cursor - (previousCursor ?? 0) > Buffer.byteLength(snapshot.output, "utf8");
-}
-
-/** The next piece of one terminal's output without the query of any signed link (#1329). Output that
- * follows a `lost` part can begin inside a link. */
-function redactTerminalOutput(redactor: SignedUrlStreamRedactor, delta: string, lost: boolean): string {
-  if (lost) redactor.resume();
-  if (!delta.startsWith(TERMINAL_OUTPUT_TRUNCATED)) return redactor.push(delta);
-  return TERMINAL_OUTPUT_TRUNCATED + redactor.push(delta.slice(TERMINAL_OUTPUT_TRUNCATED.length));
-}
 
 export function terminalOutputDelta(
   previousCursor: number | undefined,

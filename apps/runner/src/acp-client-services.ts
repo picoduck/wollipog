@@ -10,7 +10,7 @@ import type {
   TerminalOutputResponse,
   WaitForTerminalExitResponse,
 } from "@agentclientprotocol/sdk";
-import type { AgentContext } from "@wollipog/protocol";
+import { SignedUrlStreamRedactor, cutLinkRest, undecidedLink, unfinishedLink, type AgentContext } from "@wollipog/protocol";
 import { quote } from "shell-quote";
 import { runContextCommand } from "./context-command.js";
 import { sensitiveEnvironmentName } from "./env-security.js";
@@ -261,11 +261,15 @@ interface LiveTerminal {
   sessionId: string;
   descendantOwner: object;
   child: AgentProcess;
-  output: string;
-  outputBytes: number;
-  outputCursor: number;
-  outputLimit: number;
-  truncated: boolean;
+  /** What the command printed, for the agent. */
+  output: OutputTail;
+  /** The same without the query of any signed link, for the transcript (#1329). */
+  recorded: OutputTail;
+  redactors: { stdout: SignedUrlStreamRedactor; stderr: SignedUrlStreamRedactor };
+  /** The start of the link that the start of `output` was cut from, or empty. */
+  cutLink: string;
+  /** Both pipes have ended, so no more output follows. */
+  drained: boolean;
   /** Ends at process exit. `exited` exposes the final status only after output drains. */
   activity: "foreground" | "background" | "ended";
   exited: boolean;
@@ -274,6 +278,44 @@ interface LiveTerminal {
   signal: string | null;
   wait: Promise<void>;
   settle: () => void;
+}
+
+/** The end of some output, up to `limit` bytes. `cursor` counts every byte there was. */
+class OutputTail {
+  text = "";
+  cursor = 0;
+  truncated = false;
+  private bytes = 0;
+
+  constructor(private readonly limit: number) {}
+
+  /** Add text and return what was dropped from the start for it. */
+  append(text: string): string {
+    if (!text) return "";
+    const added = Buffer.byteLength(text, "utf8");
+    this.cursor = Math.min(Number.MAX_SAFE_INTEGER, this.cursor + added);
+    if (this.bytes + added <= this.limit) {
+      this.text += text;
+      this.bytes += added;
+      return "";
+    }
+    const bytes = Buffer.from(this.text + text, "utf8");
+    let start = bytes.length - this.limit;
+    while (start < bytes.length && (bytes[start]! & 0xc0) === 0x80) start += 1;
+    this.text = bytes.subarray(start).toString("utf8");
+    this.bytes = bytes.length - start;
+    this.truncated = true;
+    return bytes.subarray(0, start).toString("utf8");
+  }
+}
+
+/** Where output given to the agent was cut inside a link, so that a copy of it can be recorded without
+ * that link's query. */
+export interface TerminalLinkCuts {
+  /** What the output starts with of a signed link whose start was dropped. */
+  rest: string;
+  /** The link at the output's end that may still go on and prove to be signed. */
+  undecided: { link: string; query: number } | null;
 }
 
 /** ACP command terminals, deliberately separate from the interactive ShellManager pool. */
@@ -353,15 +395,17 @@ export class AcpTerminalService {
       let settle!: () => void;
       const wait = new Promise<void>((resolve) => { settle = resolve; });
       const live: LiveTerminal = {
-        sessionId, descendantOwner, child, output: "", outputBytes: 0, outputCursor: 0,
-        outputLimit, truncated: false, activity: "foreground", exited: false, closed: false,
+        sessionId, descendantOwner, child, output: new OutputTail(outputLimit), recorded: new OutputTail(outputLimit),
+        redactors: { stdout: new SignedUrlStreamRedactor(), stderr: new SignedUrlStreamRedactor() },
+        cutLink: "", drained: false, activity: "foreground", exited: false, closed: false,
         exitCode: null, signal: null, wait, settle,
       };
       this.terminals.set(terminalId, live);
       const outputDone = Promise.all([
-        this.consume(terminalId, live, child.stdout),
-        this.consume(terminalId, live, child.stderr),
+        this.consume(terminalId, live, child.stdout, "stdout"),
+        this.consume(terminalId, live, child.stderr, "stderr"),
       ]);
+      void outputDone.then(() => { live.drained = true; });
       child.stdin.on("error", () => {});
       child.stdin.end();
       const ended = () => {
@@ -371,7 +415,7 @@ export class AcpTerminalService {
       };
       child.once("error", (error) => {
         ended();
-        this.append(live, `terminal failed to start: ${error.message}\n`);
+        this.append(live, `terminal failed to start: ${error.message}\n`, "stderr");
         live.closed = true;
         this.finish(live, null, null);
       });
@@ -401,11 +445,24 @@ export class AcpTerminalService {
   snapshot(sessionId: string, terminalId: string): TerminalOutputResponse & { cursor: number } {
     const terminal = this.get(sessionId, terminalId);
     return {
-      output: terminal.output,
-      truncated: terminal.truncated,
-      cursor: terminal.outputCursor,
+      output: terminal.output.text,
+      truncated: terminal.output.truncated,
+      cursor: terminal.output.cursor,
       ...(terminal.exited ? { exitStatus: { exitCode: terminal.exitCode, signal: terminal.signal } } : {}),
     };
+  }
+
+  /** The output as the transcript stores it. While it is `holding`, it stops in the query of a link that may
+   * still prove to be signed; that query follows once it can be told. */
+  recorded(sessionId: string, terminalId: string): { output: string; truncated: boolean; cursor: number; holding: boolean } {
+    const { recorded, redactors } = this.get(sessionId, terminalId);
+    return { output: recorded.text, truncated: recorded.truncated, cursor: recorded.cursor,
+      holding: redactors.stdout.holding || redactors.stderr.holding };
+  }
+
+  linkCuts(sessionId: string, terminalId: string): TerminalLinkCuts {
+    const { cutLink, output, drained } = this.get(sessionId, terminalId);
+    return { rest: cutLinkRest(cutLink, output.text, drained), undecided: drained ? null : undecidedLink(output.text) };
   }
 
   async wait(sessionId: string, terminalId: string): Promise<WaitForTerminalExitResponse> {
@@ -494,36 +551,24 @@ export class AcpTerminalService {
     return terminal;
   }
 
-  private consume(id: string, terminal: LiveTerminal, stream: Readable): Promise<void> {
+  private consume(id: string, terminal: LiveTerminal, stream: Readable, name: "stdout" | "stderr"): Promise<void> {
     const decoder = new StringDecoder("utf8");
     return (async () => {
       for await (const chunk of stream) {
         if (!this.terminals.has(id)) break;
-        this.append(terminal, decoder.write(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
+        this.append(terminal, decoder.write(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)), name);
       }
       const tail = decoder.end();
-      if (tail && this.terminals.has(id)) this.append(terminal, tail);
+      if (!this.terminals.has(id)) return;
+      if (tail) this.append(terminal, tail, name);
+      terminal.recorded.append(terminal.redactors[name].flush());
     })().catch(() => {});
   }
 
-  private append(terminal: LiveTerminal, text: string): void {
-    const textBytes = Buffer.byteLength(text, "utf8");
-    terminal.outputCursor = Math.min(Number.MAX_SAFE_INTEGER, terminal.outputCursor + textBytes);
-    if (!text || terminal.outputLimit === 0) {
-      if (text) terminal.truncated = true;
-      return;
-    }
-    if (terminal.outputBytes + textBytes <= terminal.outputLimit) {
-      terminal.output += text;
-      terminal.outputBytes += textBytes;
-      return;
-    }
-    const bytes = Buffer.from(terminal.output + text, "utf8");
-    let start = bytes.length - terminal.outputLimit;
-    while (start < bytes.length && (bytes[start]! & 0xc0) === 0x80) start += 1;
-    terminal.output = bytes.subarray(start).toString("utf8");
-    terminal.outputBytes = bytes.length - start;
-    terminal.truncated = true;
+  private append(terminal: LiveTerminal, text: string, stream: "stdout" | "stderr"): void {
+    const dropped = terminal.output.append(text);
+    if (dropped) terminal.cutLink = unfinishedLink(terminal.cutLink + dropped);
+    terminal.recorded.append(terminal.redactors[stream].push(text));
   }
 
   private finish(terminal: LiveTerminal, code: number | null, signal: NodeJS.Signals | null): void {

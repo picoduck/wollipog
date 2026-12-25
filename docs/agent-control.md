@@ -2354,9 +2354,9 @@ and gets the refusal as its error message.
 **Signed links stay out of records.** A signed link's query is a credential. The runner removes it from
 the recorded text of tool calls and their results, including imported transcripts, and leaves the rest
 of the link with `?[redacted]`. In output that is still arriving, an unfinished link's query is held
-back until the link ends or proves to be signed, and output whose start was lost begins after what may
-be the rest of a link. A link that an agent shortened itself before reporting it can't be recognized.
-What is sent to a tool, provider or forge is unchanged, and so are
+back until the link ends or proves to be signed. A piece of a signed link that a terminal's output limit
+cut off is also left out ("…") where an ACP agent copies that output into a tool call. A link that an
+agent shortened itself before reporting it can't be recognized. What is sent to a tool, provider or forge is unchanged, and so are
 approval requests, the commands and receipts approvals are proven by, agent messages, file diffs and
 worktree setup output. Agents that read another session's UI evidence decision get such links the same
 way, marked `uriRedacted: true`, with the stored `resourceDigest`; the requester still reads its own

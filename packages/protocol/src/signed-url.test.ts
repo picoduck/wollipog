@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   SignedUrlStreamRedactor,
+  cutLinkRest,
   evidenceLinkExpiry,
   evidenceLinkProblem,
   redactSignedUrl,
@@ -9,6 +10,8 @@ import {
   signedUrlExpiry,
   unavailableEvidence,
   unavailableEvidenceSentence,
+  undecidedLink,
+  unfinishedLink,
 } from "./signed-url.js";
 
 // Every host, bucket, account and signature here is made up, and nothing fetches any of them (#1329).
@@ -238,23 +241,34 @@ test("a stream holds back a query until its link ends, and says so", () => {
   assert.equal(redactor.flush(), "[redacted]", "a signed link was cut off before its signature");
 });
 
-test("a stream whose start was lost drops what may be the rest of a signed link", () => {
-  const link = `https://storage.googleapis.com/b/a.png?alt=media&access_token=made0up0secret`;
-  for (const lost of [link, `https://captures.example/shot.png?${V4}`]) {
-    for (let cut = 1; cut < lost.length; cut++) {
-      const redactor = new SignedUrlStreamRedactor();
-      redactor.resume();
-      const out = redactor.push(lost.slice(cut)) + redactor.push(" then text ?a=1&b=2") + redactor.flush();
-      assert.equal(out, " then text ?a=1&b=2", `cut at ${cut}`);
+test("the rest of a link whose start was cut off is known by that start", () => {
+  const gcs = "https://storage.googleapis.com/b/a.png?alt=media&access_token=made0up0secret";
+  for (const link of [gcs, `https://captures.example/shot.png?${V4}`]) {
+    for (let cut = 1; cut < link.length; cut++) {
+      const before = unfinishedLink(`text ${link.slice(0, cut)}`);
+      assert.equal(before, link.slice(0, cut));
+      assert.equal(cutLinkRest(before, `${link.slice(cut)}#top, then ?a=1&b=2`, false), link.slice(cut), `cut at ${cut}`);
+      assert.equal(cutLinkRest(before, link.slice(cut), true), link.slice(cut));
     }
   }
-  const redactor = new SignedUrlStreamRedactor();
-  redactor.resume();
-  assert.equal(redactor.push("\nplain text"), "\nplain text");
-  const long = new SignedUrlStreamRedactor();
-  long.resume();
-  const out = long.push("p".repeat(40_000)) + long.push("&X-Amz-Signature=made0up") + long.push("0secret end");
-  assert.equal(out, " end", "a rest of any length is dropped until its link ends");
+  const plain = "https://captures.example/shot.png?versionId=1";
+  assert.equal(cutLinkRest(plain, "23 next", false), "", "an ordinary link");
+  assert.equal(cutLinkRest(plain, "23", true), "", "an ordinary link that ended the output");
+  assert.equal(cutLinkRest(plain, "23", false), "23", "a link that may still prove to be signed");
+  assert.equal(cutLinkRest("", "permission denied", false), "");
+  assert.equal(unfinishedLink("text https://captures.example/a "), "");
+  assert.equal(cutLinkRest("h", "ello ?sig=x", false), "", "a letter that starts no link");
+  const long = unfinishedLink(`https://captures.example/${"p".repeat(40_000)}?sig=made0up`);
+  assert.ok(long.length < 100);
+  assert.equal(cutLinkRest(long, "0secret end", false), "0secret");
+});
+
+test("a link that ends some text is undecided until it ends or proves to be signed", () => {
+  const link = "https://captures.example/shot.png?versionId=1";
+  assert.deepEqual(undecidedLink(`see ${link}`), { link, query: link.indexOf("?") + 1 });
+  for (const text of [`${link} `, `${link}&sig=made0up`, "https://captures.example/shot.png?", "https://captures.example/shot", "text"]) {
+    assert.equal(undecidedLink(text), null, text);
+  }
 });
 
 test("a very long link in a stream stays redacted without being kept whole", () => {
@@ -326,6 +340,7 @@ test("every credential that authorizes an evidence link is removed from records"
     // The storage host is only a word in these, not a link's host.
     "https://diagnostics.example/report?service=storage.googleapis.com&access_token=x",
     "https://diagnostics.example/storage.googleapis.com/report?access_token=x",
+    "https://diagnostics.example/report//storage.googleapis.com/archive?access_token=x",
     "https://diagnostics.example/report?service=a%2Fstorage.googleapis.com%2Fb&access_token=x"]) {
     assert.equal(redactSignedUrl(link), null);
     assert.equal(redactSignedUrls(link), link);
