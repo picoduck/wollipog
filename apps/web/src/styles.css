@@ -1897,6 +1897,11 @@ kbd {
   background: var(--bg-elev-3);
   color: var(--text-faint);
 }
+/* Forced colors (#2135) draws the glyph in the system's unavailable ink, as for `.btn` above. One
+   selector for both forms, at the dimmed primary's weight. Busy keeps the button ink. */
+@media (forced-colors: active) {
+  .icon-btn:is(:disabled, [aria-disabled="true"]):not([aria-busy="true"]) { color: GrayText; }
+}
 
 /* ----------------------------- Status badges ----------------------------
    One recipe for every status in the app (docs/design-system.md §11.1): a tinted pill, a 6px dot
@@ -11682,6 +11687,10 @@ textarea {
 .provider-selection-status { margin: 0; padding: 0 var(--space-3); color: var(--text-dim); font: var(--type-small); }
 .provider-selection-status:not(:empty) { padding-bottom: var(--space-2); }
 .provider-account-move[aria-disabled="true"] { opacity: 0.45; cursor: default; }
+/* Forced colors (#2135) names the system's unavailable ink, which opacity would blend away. */
+@media (forced-colors: active) {
+  .provider-account-move[aria-disabled="true"] { opacity: 1; }
+}
 /* A skip reason is why the account wasn't chosen, so it wraps rather than truncates. */
 .provider-account-sub:has(.provider-account-skip) { white-space: normal; overflow: visible; flex-wrap: wrap; }
 .provider-account-skip { white-space: normal; overflow-wrap: anywhere; }
@@ -13293,6 +13302,19 @@ button.chip[aria-pressed="true"] { background: var(--surface-selected); }
   border-radius: 50%;
   display: inline-block;
   animation: spin 0.7s linear infinite;
+}
+/* Forced colors (#2134) replaces the track's and the arc's colours with one system colour, a solid
+   ring whose turning cannot be seen. So the spinner is a disc in the page's colour and only its arc
+   shows: a system text colour and its background are the one pair every forced palette keeps far
+   apart. The disc brings that background along, since a theme may fill buttons unlike the page and a
+   button without a fill gains one under the pointer. The second selector is the busy button's own. */
+@media (forced-colors: active) {
+  .spinner,
+  .btn[aria-busy="true"] .spinner {
+    background: Canvas;
+    border-color: Canvas;
+    border-top-color: CanvasText;
+  }
 }
 @keyframes spin {
   to {

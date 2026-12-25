@@ -1,7 +1,9 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useState, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
+import { Spinner } from "../components/common.js";
 import { FeedbackProvider, useFeedback } from "../components/FeedbackProvider.js";
 import { PlusIcon } from "../components/Icons.js";
+import { State } from "../components/State.js";
 import { BusyButton } from "../components/ui/BusyButton.js";
 import "../styles.css";
 
@@ -14,6 +16,8 @@ import "../styles.css";
  * `?surface=toast&toast=install|undo` shows one toast whose action never finishes, and
  * `?surface=confirm` opens a confirmation whose confirm action never finishes. `?surface=states`
  * (#2130) renders every variant enabled, `disabled`, `aria-disabled` and busy side by side.
+ * `?surface=indicators` renders the icon buttons in those same states (#2135), and the spinner on the
+ * page and in every busy button (#2134), each captioned.
  * `?surface=footer-sm` (#2645) is a dialog footer whose small primary never finishes.
  * `?theme=light` switches theme. Chosen by query string so every state is a clean reload.
  */
@@ -67,6 +71,57 @@ function States() {
             <BusyButton className={className} busy progress={`${name} is running…`} data-state="busy">{name}</BusyButton>          </div>
         );
       })}
+    </div>
+  );
+}
+
+const ICON_VARIANTS = [["Plain", ""], ["Primary", "primary"]] as const;
+
+function Captioned({ caption, children }: { caption: string; children: ReactNode }) {
+  return (
+    <div style={{ display: "grid", justifyItems: "center", alignContent: "end", gap: 6, minWidth: 72 }}>
+      {children}
+      <span style={{ font: "var(--type-small)" }}>{caption}</span>
+    </div>
+  );
+}
+
+function Indicators() {
+  const row = { display: "flex", flexWrap: "wrap", gap: 12 } as const;
+  return (
+    <div className="indicators-fixture" style={{ display: "grid", justifyItems: "start", gap: 16, padding: 16 }}>
+      {ICON_VARIANTS.map(([name, variant]) => {
+        const className = `icon-btn ${variant}`.trim();
+        const label = `${name} Icon Button`;
+        return (
+          <section key={name} data-icon-variant={name} style={{ display: "grid", gap: 8 }}>
+            <strong>{`${label}s`}</strong>
+            <div style={row}>
+              <Captioned caption="Enabled"><button className={className} type="button" aria-label={label} data-state="enabled"><PlusIcon /></button></Captioned>
+              <Captioned caption="disabled"><button className={className} type="button" aria-label={label} data-state="disabled" disabled><PlusIcon /></button></Captioned>
+              <Captioned caption="aria-disabled"><button className={className} type="button" aria-label={label} data-state="aria-disabled" aria-disabled="true"><PlusIcon /></button></Captioned>
+              <Captioned caption="Busy"><BusyButton className={className} busy progress={`${label} is running…`} aria-label={label} data-state="busy" icon={<PlusIcon />}>{null}</BusyButton></Captioned>
+            </div>
+          </section>
+        );
+      })}
+      <section style={{ display: "grid", gap: 8 }}>
+        <strong>Spinners</strong>
+        <div style={row}>
+          <Captioned caption="On the Page"><span data-spinner="page"><Spinner decorative /></span></Captioned>
+          {/* The instance recovery page's tile, whose own rule recolours the arc. */}
+          <div data-spinner="recovery">
+            <State className="instance-recovery-state t-info" icon={<Spinner decorative />} title="Connecting" live={false} />
+          </div>
+        </div>
+        <div style={row}>
+          {VARIANTS.map(([name, variant]) => (
+            <div key={name} data-spinner={name}>
+              <BusyButton className={`btn ${variant}`.trim()} busy progress={`${name} is running…`}>{name}</BusyButton>
+            </div>
+          ))}
+        </div>
+      </section>
     </div>
   );
 }
@@ -126,8 +181,9 @@ function Harness() {
       {surface === "toast" ? <Toast kind={params.get("toast") === "undo" ? "undo" : "install"} />
         : surface === "confirm" ? <Confirm />
           : surface === "states" ? <States />
-            : surface === "footer-sm" ? <FooterSm />
-              : <Buttons />}
+            : surface === "indicators" ? <Indicators />
+              : surface === "footer-sm" ? <FooterSm />
+                : <Buttons />}
     </FeedbackProvider>
   );
 }
