@@ -9,11 +9,27 @@ import { expect, test, type Locator, type Page } from "@playwright/test";
 const VARIANTS = ["Secondary", "Primary", "Ghost", "Danger", "Ghost Danger"] as const;
 
 /**
- * A button's text and border colours, with GrayText's own value named. Only GrayText is named: the
- * emulated palette gives ButtonText, ButtonBorder and CanvasText one value, so other names collide.
+ * A button's text and border colours at rest, with GrayText's own value named. Only GrayText is
+ * named: the emulated palette gives ButtonText, ButtonBorder and CanvasText one value, so other
+ * names collide.
+ *
+ * At rest, because `.btn` transitions both colours, 1ms long even under reduced motion. While such a
+ * transition runs, Chromium replaces its in-between colour with the button's own ButtonText, so an
+ * `aria-disabled` button that is about to paint GrayText reads as an enabled one. A native `disabled`
+ * one never does: the browser's own style for it is already GrayText. That was the flake in #2265:
+ * until #2581 gave the reduced-motion guard its `transition-property: none` default, a page could
+ * start one such transition, from GrayText to GrayText, shortly after it loaded. So the read waits for
+ * the button's transitions to finish and reads in that same task. It waits for nothing else: a button
+ * at rest in the wrong colour is read, and fails, at once.
  */
 async function ink(button: Locator) {
-  return button.evaluate((element) => {
+  return button.evaluate(async (element) => {
+    const transitions = () => element.getAnimations()
+      .filter((animation) => animation instanceof CSSTransition && animation.playState === "running");
+    // A canceled transition rejects `finished`, and another may have replaced it: settle, look again.
+    for (let running = transitions(); running.length > 0; running = transitions()) {
+      await Promise.allSettled(running.map((transition) => transition.finished));
+    }
     const probe = document.createElement("span");
     probe.style.color = "GrayText";
     document.body.append(probe);
@@ -25,9 +41,20 @@ async function ink(button: Locator) {
   });
 }
 
+const GRAY_TEXT = { text: "GrayText", border: "GrayText" };
+
 async function open(page: Page, theme: "dark" | "light") {
   await page.goto(`/busy-button-e2e.html?surface=states&theme=${theme}`);
   await expect(page.locator(".button-states-fixture")).toBeVisible();
+}
+
+/** Forced colors in one palette, which follows the system's colour scheme and not the app's theme. */
+async function openForced(page: Page, palette: "dark" | "light") {
+  await page.emulateMedia({ forcedColors: "active", colorScheme: palette });
+  await open(page, palette);
+  expect(await page.evaluate(() => matchMedia("(forced-colors: active)").matches)).toBe(true);
+  const canvasText = await page.evaluate(() => getComputedStyle(document.body).color);
+  expect(canvasText, `the ${palette} palette is the one drawn`).toBe(palette === "dark" ? "rgb(255, 255, 255)" : "rgb(0, 0, 0)");
 }
 
 function state(page: Page, variant: string, name: "enabled" | "disabled" | "aria-disabled" | "busy") {
@@ -36,40 +63,47 @@ function state(page: Page, variant: string, name: "enabled" | "disabled" | "aria
 
 test.use({ reducedMotion: "reduce" });
 
-for (const theme of ["dark", "light"] as const) {
-  test(`a disabled button draws GrayText in forced colors, and an enabled or busy one does not (${theme})`, async ({ page }) => {
-    await page.emulateMedia({ forcedColors: "active" });
-    await open(page, theme);
-    expect(await page.evaluate(() => matchMedia("(forced-colors: active)").matches)).toBe(true);
+for (const palette of ["dark", "light"] as const) {
+  test(`a disabled button draws GrayText in forced colors, and an enabled or busy one does not (${palette})`, async ({ page }) => {
+    await openForced(page, palette);
     await page.mouse.move(0, 0);
 
     for (const variant of VARIANTS) {
       const enabled = await ink(state(page, variant, "enabled"));
       expect(enabled.text, `${variant}: enabled text`).not.toBe("GrayText");
       expect(enabled.border, `${variant}: enabled border`).not.toBe("GrayText");
-      // Polled, not read once: late in a long shard the first read of a freshly loaded page can
-      // report ButtonText for a disabled button that already paints GrayText (#2481's merge queue).
-      // The expected ink is unchanged; the read only waits for the computed style to settle.
-      await expect.poll(() => ink(state(page, variant, "disabled")), { message: `${variant}: disabled` })
-        .toEqual({ text: "GrayText", border: "GrayText" });
-      await expect.poll(() => ink(state(page, variant, "aria-disabled")), { message: `${variant}: aria-disabled` })
-        .toEqual({ text: "GrayText", border: "GrayText" });
+      expect(await ink(state(page, variant, "disabled")), `${variant}: disabled`).toEqual(GRAY_TEXT);
+      expect(await ink(state(page, variant, "aria-disabled")), `${variant}: aria-disabled`).toEqual(GRAY_TEXT);
       const busy = state(page, variant, "busy");
       await expect(busy).toHaveAttribute("aria-busy", "true");
       await expect(busy).toHaveAttribute("aria-disabled", "true");
       expect(await ink(busy), `${variant}: busy keeps its enabled look`).toEqual(enabled);
     }
 
-    // The issue's own case: a disabled primary and an enabled one no longer paint the same text.
-    const primary = await page.locator('[data-variant="Primary"] [data-state="enabled"]')
-      .evaluate((element) => getComputedStyle(element).color);
-    const disabledPrimary = await page.locator('[data-variant="Primary"] [data-state="disabled"]')
-      .evaluate((element) => getComputedStyle(element).color);
-    expect(disabledPrimary).not.toBe(primary);
-
     // Hovering a disabled button does not bring back the enabled ink.
     await state(page, "Primary", "aria-disabled").hover();
-    expect(await ink(state(page, "Primary", "aria-disabled"))).toEqual({ text: "GrayText", border: "GrayText" });
+    expect(await ink(state(page, "Primary", "aria-disabled")), "Primary: aria-disabled, hovered").toEqual(GRAY_TEXT);
+  });
+
+  // #2265: the wrong text the flaky reads reported, produced on purpose. The button becomes
+  // unavailable and is read in that same task, while its color transition runs, then through `ink`.
+  test(`a button's ink is read once its color transition ends (${palette})`, async ({ page }) => {
+    await openForced(page, palette);
+    const enabled = await ink(state(page, "Secondary", "enabled"));
+    const button = state(page, "Secondary", "aria-disabled");
+    await button.evaluate((element) => element.removeAttribute("aria-disabled"));
+    expect(await ink(button), "available again").toEqual(enabled);
+    const during = await button.evaluate((element) => {
+      element.setAttribute("aria-disabled", "true");
+      const transitioning = element.getAnimations()
+        .some((animation) => animation instanceof CSSTransition && animation.transitionProperty === "color");
+      // Slowed so that it is still running when `ink` starts, however late that is.
+      for (const animation of element.getAnimations()) animation.effect!.updateTiming({ duration: 500 });
+      return { transitioning, text: getComputedStyle(element).color };
+    });
+    expect(during, "in transition, an aria-disabled button reads as an enabled one")
+      .toEqual({ transitioning: true, text: enabled.text });
+    expect(await ink(button), "at rest it is GrayText").toEqual(GRAY_TEXT);
   });
 }
 
