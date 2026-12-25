@@ -895,13 +895,21 @@ function forgeActionSummary(decision: unknown): string {
 }
 
 function workflowDecisionResponse(decision: Json): ToolResult {
-  const route = decision?.authorityEvaluation?.publicationRoute;
-  if (!route || decision.resourceSnapshot?.category !== "follow_up_issue_publication") return textResult({ decision });
+  const snapshot = decision?.resourceSnapshot;
+  if (snapshot?.category !== "follow_up_issue_publication") return textResult({ decision });
+  // #2380: a body typed as JSON can gain or lose an escaping layer before Wollipog receives it. The
+  // requester compares this with the text it meant to send; it is never the decision's resourceDigest.
+  const storedBody = typeof snapshot.sanitizedBody === "string" ? { storedBody: {
+    sha256: createHash("sha256").update(snapshot.sanitizedBody, "utf8").digest("hex"),
+    sizeBytes: Buffer.byteLength(snapshot.sanitizedBody, "utf8"),
+  } } : {};
+  const route = decision.authorityEvaluation?.publicationRoute;
+  if (!route) return textResult({ decision, ...storedBody });
   const summary = decision.forgeAction ? forgeActionSummary(decision)
     : decision.status === "approved"
       ? `Approved for @${route.login}. No issue has been published. Call execute_workflow_decision with occurrenceId and resourceDigest. Do not consume manually.`
       : `Publication ${decision.status}. No issue has been published through this decision.`;
-  return textResult({ decision, summary });
+  return textResult({ decision, ...storedBody, summary });
 }
 
 /** The operations a scope proposal may withhold (#4282): a Full Control boundary's own. */
@@ -3040,7 +3048,7 @@ export const TOOLS: McpTool[] = [
   },
   {
     name: "request_workflow_decision",
-    description: "Request a typed action approval, or a child clarification with category implementation_question and kind question (v332). Clarifications appear as normal questions with free-text answers and grant no action authority; never consume them. Action approvals remain bound to the exact resource and current owner. A pr_merge is created only when the issues the forge would close on merge are exactly its intendedClosures; reference an issue that must stay open as \"Refs #N\".",
+    description: "Request a typed action approval, or a child clarification with category implementation_question and kind question (v332). Clarifications appear as normal questions with free-text answers and grant no action authority; never consume them. Action approvals remain bound to the exact resource and current owner. A pr_merge is created only when the issues the forge would close on merge are exactly its intendedClosures; reference an issue that must stay open as \"Refs #N\". A follow_up_issue_publication result includes storedBody {sha256, sizeBytes} of the stored sanitizedBody: compare it with the sha256 of the text you meant to send before relying on an approval, and withdraw the decision if it differs. To submit a body from a file without retyping it as JSON, use the CLI: wollipog decision request ... --body-file <path>.",
     inputSchema: {
       type: "object",
       properties: {

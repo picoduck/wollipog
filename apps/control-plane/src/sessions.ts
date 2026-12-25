@@ -44,7 +44,7 @@ import { ANTIGRAVITY_CROSS_FAMILY_REVIEW_REQUIRED, configuredReview, resolveConf
 import { parseSessionWaitReport } from "./session-waits.js";
 import { isSessionLaunchFailureCode, parseOrchestratorReviewPolicy, sameReviewFamily } from "@wollipog/protocol";
 import { mintCampaignEvidenceAuthority, campaignEvidenceDisclosuresCurrent, type EvidenceAuthorityProposal, type EvidenceAuthorityDisclosures } from "./evidence-authority.js";
-import { campaignIssueForgeUrl, gitlabPublicationPayloadValid, validGitlabPublisher, campaignRepositoryLocation, supportsPacedVideoReviewPeer } from "@wollipog/protocol";
+import { campaignIssueForgeUrl, gitlabPublicationPayloadValid, ISSUE_PUBLICATION_BODY_MAX_CHARS, validGitlabPublisher, campaignRepositoryLocation, supportsPacedVideoReviewPeer } from "@wollipog/protocol";
 import { forgeActionBranchName, matchingTemporaryBranchReceipt, temporaryBranchDecisionKeptByPolicy, TEMPORARY_BRANCH_CREATION_RPC_TIMEOUT_MS, type TemporaryBranchReceipt } from "@wollipog/protocol";
 import { normalizeIssueClosureEpicMembers } from "@wollipog/protocol";
 import { providerProfileSessionRefusal } from "./provider-profile-route.js";
@@ -1749,7 +1749,7 @@ export function normalizeWorkflowDecisionSnapshot(
     const gitlab = campaignRepositoryLocation(value.repository)?.forge === "gitlab";
     const repo = gitlab ? (value.repository as string).toLowerCase() : repository();
     if (!repo || !boundedDecisionString(value.sanitizedTitle, 256) ||
-        !boundedDecisionString(value.sanitizedBody, 65_536) || !Array.isArray(value.labels) ||
+        !boundedDecisionString(value.sanitizedBody, ISSUE_PUBLICATION_BODY_MAX_CHARS) || !Array.isArray(value.labels) ||
         value.labels.length > 32 || value.labels.some((label) => !boundedDecisionString(label, 128))) {
       return fail("publication decisions require the exact sanitized repository, title, body, and labels");
     }

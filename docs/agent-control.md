@@ -192,9 +192,9 @@ wollipog review session run --repo OWNER/NAME|GITLAB-HOST/GROUP/PROJECT --pr N -
 wollipog review session get REVIEW_SESSION_ID --json
 wollipog review session list [--limit N] [--cursor REVIEW_SESSION_ID] --json
 wollipog review session cancel REVIEW_SESSION_ID --json
-wollipog decision request --request-id ID --resource-key KEY --snapshot JSON --json
+wollipog decision request --request-id ID --resource-key KEY --snapshot JSON [--body-file PATH] --json
 wollipog decision get OCCURRENCE_ID --json
-wollipog decision consume OCCURRENCE_ID --snapshot JSON [--action JSON] --json
+wollipog decision consume OCCURRENCE_ID --snapshot JSON [--body-file PATH] [--action JSON] --json
 wollipog decision reconcile OCCURRENCE_ID --snapshot JSON --json
 wollipog admin <pairing-url|status|user list|device list|device create|device revoke|runner-credential ...> [--json]
 wollipog service <install|status|restart|logs|upgrade|uninstall> [options]
@@ -1920,6 +1920,14 @@ self-scoped: they reject `--session`, send the injected session principal on eve
 not expose any resolution operation, so a child cannot target another session or approve itself.
 The first three require protocol v139; reconciliation requires v153. Each fails before sending
 its operation to an older control plane.
+
+`--body-file` on request and consume reads a `follow_up_issue_publication`'s `sanitizedBody` from a
+file as its exact text (#2380), so a body holding backslashes is not retyped as JSON. Invalid UTF-8, a
+body over the existing 65,536-character limit, a snapshot that already has `sanitizedBody`, and any other
+category are refused before a request is sent. A `pr_merge` snapshot stays inline. The request and
+get results of both the tool and the CLI add `storedBody` (`sha256`, `sizeBytes`), which the runner
+computes from the snapshot the control plane returned, so it needs no protocol version. It only tells
+the requester what was stored; authorization still uses the server's `resourceDigest`.
 
 Protocol v150 adds a read-only reconciliation path for a PR merge that completed before its exact
 armed occurrence was consumed. The child must be resumed on the same App Server thread and submit
