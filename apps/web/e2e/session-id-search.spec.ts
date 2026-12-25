@@ -32,6 +32,30 @@ async function open(page: Page, { hits = [] as unknown[] } = {}) {
   return lookups;
 }
 
+/** The missing-ID sentence sits over its two actions as the ordinary no-results sentence does (§12.2). */
+async function expectCenteredTogether(page: Page) {
+  const offsets = () => palette(page).evaluate((dialog) => {
+    const results = dialog.querySelector(".palette-results")!.getBoundingClientRect();
+    const sentence = dialog.querySelector(".palette-note, .palette-empty p")!;
+    const icon = sentence.querySelector("svg")!.getBoundingClientRect();
+    const text = sentence.querySelector("span")!.getBoundingClientRect();
+    const actions = dialog.querySelector(".palette-empty-actions")!.getBoundingClientRect();
+    return {
+      offCentre: Math.round(Math.abs((icon.left + text.right) / 2 - (results.left + results.width / 2))),
+      top: Math.round(text.top - results.top),
+      gap: Math.round(actions.top - text.bottom),
+    };
+  });
+  const missing = await offsets();
+  await combobox(page).fill("zebra crossing");
+  await expect(palette(page).getByText("No sessions, transcripts or pages match “zebra crossing”.")).toBeVisible();
+  const ordinary = await offsets();
+  expect(missing).toEqual(ordinary);
+  expect(missing.offCentre).toBeLessThanOrEqual(1);
+  await combobox(page).fill(SESSION_IDS.missing);
+  await expect(palette(page).getByRole("status").first()).toHaveText("No session with this ID.");
+}
+
 async function openPalette(page: Page) {
   await page.keyboard.press("ControlOrMeta+k");
   await expect(combobox(page)).toBeFocused();
@@ -46,6 +70,9 @@ test.describe("at 1440×900 with a mouse", () => {
     // The campaign root's latest message names the child; the child still comes first.
     await field(page).fill(SESSION_IDS.child);
     await expect(rowTitles(page)).toHaveText([WEST, "Dispatch Reliability Campaign: Wave 2"]);
+    // Selected too, although the root was selected and is still listed: the row, the preview and Enter agree.
+    await expect(page.locator('.inbox-row-shell[aria-selected="true"] .inbox-row-title')).toHaveText(WEST);
+    await expect(page.locator(".session-preview-bar .detail-bar-title")).toHaveText(WEST);
     await field(page).fill(`\`${SESSION_IDS.child.toUpperCase()}\``);
     await expect(rowTitles(page)).toHaveText([WEST]);
     const tabs = page.getByRole("tablist", { name: "Session Groups" }).getByRole("tab");
@@ -57,6 +84,15 @@ test.describe("at 1440×900 with a mouse", () => {
     await field(page).fill("facade");
     await expect(rowTitles(page)).toHaveText(["Repaint the facade of the booking page"]);
     await expectPageNoHorizontalOverflow(page);
+  });
+
+  test("a pasted ID opens its session from the keyboard alone", async ({ page }) => {
+    await open(page);
+    await field(page).fill(SESSION_IDS.child);
+    await page.keyboard.press("Enter");
+    await expect(page.getByRole("grid", { name: "Sessions", exact: true })).toBeFocused();
+    await page.keyboard.press("Enter");
+    await expect(page.locator("#page-title")).toHaveText(WEST);
   });
 
   test("the palette opens a session only the server holds, from the keyboard alone", async ({ page }) => {
@@ -88,6 +124,7 @@ test.describe("at 1440×900 with a mouse", () => {
     await expect(palette(page).getByRole("status").first()).toHaveText("No session with this ID.");
     await expect(palette(page).getByText(/No session/)).toHaveCount(1);
     await expect(palette(page).getByRole("button", { name: "Search Archived Sessions" })).toBeVisible();
+    await expectCenteredTogether(page);
     await expectNoHorizontalOverflow(palette(page), "The palette");
     await page.keyboard.press("Escape");
     await expect(field(page)).toBeFocused();
@@ -112,11 +149,14 @@ test.describe("at 390×844 on a touch phone", () => {
     await expect(option).toContainText(CENTRAL);
     expect(lookups).toEqual([SESSION_IDS.archived]);
     await expectFullyInViewport(option.locator(".palette-cue"), "Open Session");
+    // The word that tells near-identical titles apart comes last, so the title keeps the row's width.
+    expect(await option.locator(".palette-label").evaluate((label) => label.scrollWidth - label.clientWidth)).toBe(0);
     await expectNoHorizontalOverflow(palette(page), "The palette");
     await expectTouchTargets(palette(page), ".palette-item");
     await combobox(page).fill(SESSION_IDS.missing);
     await expect(palette(page).getByRole("status").first()).toHaveText("No session with this ID.");
     await expectFullyInViewport(palette(page).getByRole("button", { name: "Search Archived Sessions" }), "Search Archived Sessions");
+    await expectCenteredTogether(page);
     await expectTouchTargets(palette(page));
   });
 });

@@ -1129,13 +1129,20 @@ export function InboxView({
   }, [displayedIds, expanded, repairedSelection, sessions]);
   // A search that leaves the selection out of its results selects the first result, as archiving
   // the selection does (#2200), so the preview never shows a session the list excludes. An open
-  // session owns the selection, and the board and a phone show no preview.
-  const searchSelection = normalizedQuery !== "" && projectedSelection === null &&
-    expandedSessionId === null && !boardMode && !isMobile ? displayedIds[0] ?? null : null;
-  const displayedSelection = projectedSelection ?? searchSelection;
+  // session owns the selection, and the board and a phone show no preview. A query changed to the ID
+  // of one session here selects it even over a selection still listed (#4240), so the preview and
+  // Enter act on the session named. Only the change does: a later update never moves the selection.
+  const selectedForQueryRef = useRef(normalizedQuery);
+  const queryChanged = selectedForQueryRef.current !== normalizedQuery;
+  const searchSelects = normalizedQuery !== "" && expandedSessionId === null && !boardMode && !isMobile;
+  const namedIds = searchSelects && queryChanged && named ? displayedIds.filter(named) : EMPTY_IDS;
+  const searchSelection = namedIds.length === 1 ? namedIds[0]!
+    : searchSelects && projectedSelection === null ? displayedIds[0] ?? null : null;
+  const displayedSelection = searchSelection ?? projectedSelection;
   useEffect(() => {
+    selectedForQueryRef.current = normalizedQuery;
     if (searchSelection !== null) selectSession(searchSelection, activeSplit?.key ?? null);
-  }, [activeSplit?.key, searchSelection, selectSession]);
+  }, [activeSplit?.key, normalizedQuery, searchSelection, selectSession]);
   const displayedSelectedSession = displayedSelection ? sessions.get(displayedSelection) ?? null : null;
   // The preview surface, the seen-dwell, and the row highlight must agree on ONE session. When the
   // persisted selection was projected onto a visible ancestor above, that ancestor is the session

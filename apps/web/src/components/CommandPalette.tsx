@@ -383,7 +383,7 @@ export function CommandPalette({ initialQuery = "", onClose, onOpenShortcuts }: 
         <div className="palette-results">
           <div role="status">
             {lookup.state === "missing" && (
-              <div className="palette-note">
+              <div className={`palette-note${noResults ? " alone" : ""}`}>
                 <SearchIcon size={ICON_SIZE} />
                 <span>No session with this ID.</span>
               </div>
@@ -421,10 +421,14 @@ export function CommandPalette({ initialQuery = "", onClose, onOpenShortcuts }: 
                             </time>
                           </span>
                         )}
-                        {entry.detail && <span className="palette-detail">{entry.detail}</span>}
+                        {entry.cue ? (
+                          <span className="palette-line">
+                            <span className="palette-detail">{entry.detail}</span>
+                            <span className="palette-cue">{entry.cue}</span>
+                          </span>
+                        ) : entry.detail && <span className="palette-detail">{entry.detail}</span>}
                         {entry.snippet && <span className="palette-detail palette-snippet">{renderSnippet(entry.snippet)}</span>}
                       </span>
-                      {entry.cue && <span className="palette-cue">{entry.cue}</span>}
                       {entry.keys && <kbd aria-hidden="true">{entry.keys}</kbd>}
                     </button>
                   );
@@ -458,7 +462,11 @@ export function CommandPalette({ initialQuery = "", onClose, onOpenShortcuts }: 
                 <p>
                   <SearchIcon size={ICON_SIZE} />
                   {/* An ID the server could not be asked about may still exist. */}
-                  <span>No {lookup.state === "unavailable" ? "loaded " : ""}sessions, transcripts or pages match “{query}”.</span>
+                  <span>
+                    {lookup.state === "unavailable"
+                      ? "Couldn't look up this ID. Nothing else matches."
+                      : `No sessions, transcripts or pages match “${query}”.`}
+                  </span>
                 </p>
               )}
               <div className="palette-empty-actions">

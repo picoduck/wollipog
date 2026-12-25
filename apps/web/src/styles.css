@@ -16448,7 +16448,8 @@ button.review-finding-location {
   gap: var(--space-2);
   min-width: 0;
 }
-.palette-line > .palette-label {
+.palette-line > .palette-label,
+.palette-line > .palette-detail {
   flex: 1 1 auto;
   min-width: 0;
 }
@@ -16466,10 +16467,10 @@ button.review-finding-location {
 .palette-item > kbd {
   align-self: center;
 }
-/* What picking the row does (a whole session ID's Open Session), at the row's trailing edge. */
+/* What picking the row does (a whole session ID's Open Session), trailing line 2 so the title keeps
+   the row's width. */
 .palette-cue {
   flex: none;
-  align-self: center;
   color: var(--text-dim);
   font: var(--type-small);
 }
@@ -16481,6 +16482,17 @@ button.review-finding-location {
   padding: 0 var(--space-2);
   color: var(--text-dim);
   font: var(--type-small);
+}
+/* A missing session ID with nothing else to show: the no-results sentence, kept in its live region
+   above the two ways on. */
+.palette-note.alone {
+  justify-content: center;
+  min-height: 0;
+  padding: var(--space-6) var(--space-4) 0;
+  font: var(--type-body);
+}
+[role="status"]:has(> .palette-note.alone) ~ .palette-empty {
+  padding-top: var(--space-3);
 }
 /* No results (§12.2): the sentence and its two ways on. */
 .palette-empty {

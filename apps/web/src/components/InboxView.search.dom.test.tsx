@@ -461,6 +461,76 @@ test("a session ID, as pasted, shows its session first and the tab counts follow
   assert.deepEqual(rowTitles(container), ["Repaint the facade of the booking page"]);
 });
 
+const WEST = "Fix the dispatch retry timeout for region west";
+const WAVE_2 = "Dispatch Reliability Campaign: Wave 2";
+const clickRow = async (container: HTMLDivElement, title: string) => {
+  const row = [...container.querySelectorAll<HTMLElement>(".inbox-row")].find((entry) => entry.textContent?.includes(title))!;
+  await act(async () => { row.click(); });
+};
+
+test("pasting an ID selects its session, so the preview and Enter act on it (#4240)", async () => {
+  const { container, search, type } = await mount({ sessions: sessionIdFixture() });
+  // The selected campaign root names the child in its latest message, so it stays in the results.
+  for (const query of [SESSION_IDS.child, "s_7be20a"]) {
+    await clickRow(container, WAVE_2);
+    await type(query);
+    assert.deepEqual(rowTitles(container), [WEST, WAVE_2], query);
+    assert.equal(selectedRowTitle(container), WEST, query);
+    assert.equal(previewTitle(container), WEST, query);
+    await type("");
+  }
+  await clickRow(container, WAVE_2);
+  await type(SESSION_IDS.child);
+  await act(async () => {
+    search.dispatchEvent(new domWindow.KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }) as never);
+  });
+  await act(async () => { await Promise.resolve(); });
+  const grid = container.querySelector<HTMLElement>(".inbox-list")!;
+  assert.equal(domWindow.document.activeElement, grid);
+  assert.equal(grid.getAttribute("aria-activedescendant"),
+    container.querySelector('.inbox-row-shell[aria-selected="true"]')!.id, "the row the next Enter opens");
+  assert.equal(selectedRowTitle(container), WEST);
+});
+
+test("an ID typed while a selected review leaves the list still selects its session (#4240)", async () => {
+  const { container, type } = await mount({
+    sessions: sessionIdFixture().map((entry) => entry.id === SESSION_IDS.reviewer ? { ...entry, parentSessionId: "s_000000000000" } : entry),
+  });
+  await type(SESSION_IDS.reviewer);
+  assert.equal(selectedRowTitle(container), `Review: ${WEST}`);
+  await type(SESSION_IDS.child);
+  assert.equal(selectedRowTitle(container), WEST);
+  assert.equal(previewTitle(container), WEST);
+});
+
+test("only a changed query selects by ID: a live update and a prefix of two IDs keep the selection (#4240)", async () => {
+  const all = sessionIdFixture();
+  const west = all.find((entry) => entry.id === SESSION_IDS.child)!;
+  const { container, type, socket } = await mount({ sessions: all.filter((entry) => entry !== west) });
+  await clickRow(container, WAVE_2);
+  await type(SESSION_IDS.child);
+  assert.equal(selectedRowTitle(container), WAVE_2);
+  await act(async () => { socket.push({ type: "session_upsert", session: west }); });
+  assert.deepEqual(rowTitles(container), [WEST, WAVE_2], "the session arrived");
+  assert.equal(selectedRowTitle(container), WAVE_2, "without taking the selection");
+  assert.equal(previewTitle(container), WAVE_2);
+
+  // Chosen away from the ID's session, the selection stays there through its next update.
+  await type("s_7be20a");
+  assert.equal(selectedRowTitle(container), WEST);
+  await clickRow(container, WAVE_2);
+  await act(async () => { socket.push({ type: "session_upsert", session: { ...west, updatedAt: west.updatedAt + 1, preview: "Pushed the fix." } }); });
+  assert.equal(selectedRowTitle(container), WAVE_2);
+
+  await act(async () => { socket.push({ type: "session_upsert", session: { ...west, id: "s_7be20affffff", title: "Another" } }); });
+  await type("s_7be20a9");
+  assert.equal(selectedRowTitle(container), WEST);
+  await clickRow(container, WAVE_2);
+  await type("s_7be20a");
+  assert.equal(rowTitles(container).length, 3);
+  assert.equal(selectedRowTitle(container), WAVE_2, "a prefix of two IDs names neither");
+});
+
 test("a reviewer's ID shows its row although its requester does not match (#4240)", async () => {
   const { container, type } = await mount({ sessions: sessionIdFixture() });
   await type(SESSION_IDS.reviewer);

@@ -855,7 +855,7 @@ test("an older server or a failed lookup never says the session does not exist (
     await act(async () => { ui.lookups[index]!.fail(failure); });
     await ui.answerSearch();
     assert.equal(ui.statuses(), "", failure.message);
-    assert.equal(ui.doc.querySelector(".palette-empty p")!.textContent, `No loaded sessions, transcripts or pages match “${id}”.`);
+    assert.equal(ui.doc.querySelector(".palette-empty p")!.textContent, "Couldn't look up this ID. Nothing else matches.");
   }
 });
 
