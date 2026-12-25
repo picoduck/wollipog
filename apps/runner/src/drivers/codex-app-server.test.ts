@@ -1160,6 +1160,42 @@ test("a command approval question is answered from the running turn, not the sav
   await narrowed.finish();
 });
 
+test("no command approval is reported for a turn Codex has not confirmed or is interrupting (#3367)", async () => {
+  const start = (request: (method: string) => Promise<unknown>) => {
+    const h = makeHarness({ config: { permissionMode: "on-request" } }, async () => ({ paths: [], inputs: [], cleanup: async () => {} }));
+    const d = h.driver as any;
+    d.threadId = "thread";
+    d.peer = { request, notify: () => {} };
+    const notifications = notificationHandlers(h.driver);
+    return { h, d, notifications, turn: h.driver.prompt("work") };
+  };
+  let answer!: (response: unknown) => void;
+  const pending = start((method) => method === "turn/start"
+    ? new Promise((resolve) => { answer = resolve; }) : Promise.resolve({}));
+  await nextTask();
+  assert.equal(pending.h.driver.commandApproval(), "unknown", "turn/start is unanswered");
+  answer({ turn: { id: "turn" } });
+  await nextTask();
+  assert.equal(pending.h.driver.commandApproval(), "available", "the turn is confirmed");
+  pending.h.driver.cancel();
+  assert.equal(pending.h.driver.commandApproval(), "unknown", "the turn is being interrupted");
+  pending.d.settleTurn("cancelled");
+  await pending.turn;
+
+  // A response without a turn id leaves the turn unconfirmed until a notification names it.
+  const unnamed = start(async () => ({}));
+  await nextTask();
+  assert.equal(unnamed.h.driver.commandApproval(), "unknown", "no turn id yet");
+  unnamed.notifications.get("turn/started")!({ threadId: "thread", turn: { id: "named" } });
+  assert.equal(unnamed.h.driver.commandApproval(), "available", "a notification confirmed it");
+  unnamed.d.settleTurn("end_turn");
+  await unnamed.turn;
+
+  const rejected = start(async () => { throw new Error("rejected"); });
+  assert.equal(await rejected.turn, "refusal");
+  assert.equal(rejected.h.driver.commandApproval(), "unknown", "the start was rejected");
+});
+
 test("image-only prompt omits an empty text block", async () => {
   let turnParams: any = null;
   const h = makeHarness({}, async () => ({

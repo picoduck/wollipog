@@ -178,9 +178,9 @@ session's environment, and the command compares the first with its own `/proc/se
 
 For `socket_denied` and `network_isolated` the report adds `approvalRoute`. The runner answers it, on
 the session's relay (the FIFO channel where there is one), from the approval policy it sent Codex
-with the turn that is running. The saved permission mode is not used: a change to it is visible at
-once but applies only from the next turn. `available` means a request can be made, never that it will
-be granted:
+with the running turn, once Codex has confirmed that turn. The saved permission mode is not used: a
+change to it is visible at once but applies only from the next turn. `available` means a request can be
+made, never that it will be granted:
 
 | Running turn | `approvalRoute` |
 | --- | --- |
@@ -188,7 +188,7 @@ be granted:
 | Codex with `on-request`: auto-review, on-request, workspace-write, read-only, and full access while the session owns a managed worktree | `available`: an exact command may ask with `sandbox_permissions: "require_escalated"` |
 | Codex with `never` (other full access), or the Orchestrator preset | `unavailable`: the turn accepts no command approval |
 | Codex with `untrusted` or `on-failure` | `unknown`: Codex decides when to ask |
-| Another harness, no running turn, no relay (`bwrap` and `seatbelt` isolation), a native Agent TUI, or an older runner | `unknown` |
+| Another harness, no confirmed running turn, no relay (`bwrap` and `seatbelt` isolation), a native Agent TUI, or an older runner | `unknown` |
 
 `unknown` is reported as unknown and never as permission. An allocated port block is reported apart
 from access to its ports. Reports contain no paths, credentials or account identifiers. Codex

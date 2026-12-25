@@ -614,7 +614,7 @@ export class CodexAppServerDriver implements Driver {
   private cancelled = false;
   private turnResolve: ((r: StopReason) => void) | null = null;
   private turnStop: StopReason = "end_turn";
-  /** What the running turn was started with. setConfig only changes the next one. */
+  /** What the current turn/start asked for. setConfig only changes the next one. */
   private turnApprovalPolicy: Json = null;
   /** Complete usage for the current turn. Cumulative thread totals make repeated notifications
    * idempotent; `last` is accumulated only as a compatibility fallback for older App Servers. */
@@ -1099,7 +1099,8 @@ export class CodexAppServerDriver implements Driver {
   }
 
   commandApproval(): CommandApproval {
-    return this.turnResolve ? codexCommandApproval(this.turnApprovalPolicy) : "unknown";
+    // Until Codex confirms the turn, or once it is interrupted, nothing says a request would be heard.
+    return this.activeSteeringTurnId() && !this.cancelled ? codexCommandApproval(this.turnApprovalPolicy) : "unknown";
   }
 
   private reconcileServiceTier(serviceTier: string | null): void {
