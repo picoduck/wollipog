@@ -1808,6 +1808,11 @@ kbd {
     color: GrayText;
     border-color: GrayText;
   }
+  /* The spinner on a button's own pair of system colours (#2134; see `.spinner`). */
+  :is(.btn, .icon-btn)[aria-busy="true"] .spinner {
+    border-color: ButtonFace;
+    border-top-color: ButtonText;
+  }
 }
 /* §3.2 Split button: a primary action and the menu of its alternatives as one control. The two
    `.btn`s join on one shared edge. `:where()` keeps the recipe at a single class's weight, so a
@@ -13298,6 +13303,15 @@ button.chip[aria-pressed="true"] { background: var(--surface-selected); }
   border-radius: 50%;
   display: inline-block;
   animation: spin 0.7s linear infinite;
+}
+/* Forced colors (#2134) replaces the track's and the arc's colours with one system colour, a solid
+   ring whose turning cannot be seen. So the track takes the surface's colour and only the arc shows:
+   a system text colour and its background are the one pair every forced palette keeps far apart. */
+@media (forced-colors: active) {
+  .spinner {
+    border-color: Canvas;
+    border-top-color: CanvasText;
+  }
 }
 @keyframes spin {
   to {

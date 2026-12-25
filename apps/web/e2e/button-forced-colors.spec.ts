@@ -4,7 +4,7 @@ import { expect, test, type Locator, type Page } from "@playwright/test";
  * #2130: in forced colors a disabled `.btn` of every variant, whether `disabled` or
  * `aria-disabled="true"`, draws its text and border in the system's unavailable ink (GrayText), and
  * an enabled one does not. A busy button is running, not unavailable, so it keeps its enabled look.
- * #2135: the same holds for an `.icon-btn`'s glyph.
+ * #2135: the same holds for an `.icon-btn`'s glyph. #2134: a spinner's arc stays apart from its track.
  */
 
 const VARIANTS = ["Secondary", "Primary", "Ghost", "Danger", "Ghost Danger"] as const;
@@ -71,6 +71,40 @@ function iconState(page: Page, variant: "Plain" | "Primary", name: "enabled" | "
   return page.locator(`[data-icon-variant="${variant}"] [data-state="${name}"]`);
 }
 
+/** Every place the fixture draws a spinner: on a surface of the page, and in each busy button. */
+const SPINNERS = ["page", "recovery", ...VARIANTS] as const;
+
+/**
+ * A spinner's arc (its top edge) and track (the other three), and the colour painted behind it: the
+ * nearest ancestor's background that is not transparent.
+ */
+async function spinnerInk(spinner: Locator) {
+  return spinner.evaluate((element) => {
+    const style = getComputedStyle(element);
+    let behind = "";
+    for (let node = element.parentElement; node && !behind; node = node.parentElement) {
+      const background = getComputedStyle(node).backgroundColor;
+      if (!/^rgba\(.*, 0\)$/.test(background)) behind = background;
+    }
+    return { arc: style.borderTopColor, track: [style.borderRightColor, style.borderBottomColor, style.borderLeftColor], behind };
+  });
+}
+
+/** The WCAG contrast ratio of two opaque `rgb()` colours. */
+function contrast(one: string, other: string): number {
+  const luminance = (color: string) => {
+    const channels = /^rgb\((\d+), (\d+), (\d+)\)$/.exec(color);
+    if (!channels) throw new Error(`not an opaque rgb() colour: ${color}`);
+    const [r, g, b] = channels.slice(1).map((channel) => {
+      const value = Number(channel) / 255;
+      return value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
+    }) as [number, number, number];
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  };
+  const [light, dark] = [luminance(one), luminance(other)].sort((a, b) => b - a) as [number, number];
+  return (light + 0.05) / (dark + 0.05);
+}
+
 test.use({ reducedMotion: "reduce" });
 
 for (const palette of ["dark", "light"] as const) {
@@ -135,10 +169,24 @@ for (const palette of ["dark", "light"] as const) {
       expect((await ink(busy)).text, `${variant}: busy keeps its enabled ink`).toBe(enabled.text);
     }
   });
+
+  test(`a spinner's arc stays apart from its track in forced colors (${palette})`, async ({ page }) => {
+    await openForced(page, palette, "indicators");
+    const spinners = [
+      ...SPINNERS.map((name) => [name, page.locator(`[data-spinner="${name}"] .spinner`)] as const),
+      ...(["Plain", "Primary"] as const).map((name) => [`${name} icon button`, iconState(page, name, "busy").locator(".spinner")] as const),
+    ];
+    for (const [name, spinner] of spinners) {
+      const { arc, track, behind } = await spinnerInk(spinner);
+      expect(new Set(track).size, `${name}: the track is one colour`).toBe(1);
+      expect(contrast(arc, track[0]!), `${name}: arc ${arc} against track ${track[0]}`).toBeGreaterThanOrEqual(3);
+      expect(contrast(arc, behind), `${name}: arc ${arc} against ${behind}`).toBeGreaterThanOrEqual(3);
+    }
+  });
 }
 
 for (const theme of ["dark", "light"] as const) {
-  test(`outside forced colors icon buttons keep their themed colors (${theme})`, async ({ page }) => {
+  test(`outside forced colors icon buttons and spinners keep their themed colors (${theme})`, async ({ page }) => {
     await open(page, theme, "indicators");
     await page.mouse.move(0, 0);
     /** What a value written in the stylesheet computes to in `element`'s place. */
@@ -156,6 +204,15 @@ for (const theme of ["dark", "light"] as const) {
       for (const name of ["disabled", "aria-disabled"] as const) {
         expect((await ink(iconState(page, variant, name))).glyph, `${variant}: ${name}`).toBe(await themed(body, `var(${unavailable})`));
       }
+    }
+    for (const name of SPINNERS) {
+      const spinner = page.locator(`[data-spinner="${name}"] .spinner`);
+      const { arc, track } = await spinnerInk(spinner);
+      const inButton = name !== "page" && name !== "recovery";
+      const [arcValue, trackValue] = inButton ? ["currentColor", "color-mix(in srgb, currentColor 30%, transparent)"]
+        : [name === "recovery" ? "var(--blue)" : "var(--accent)", "var(--border-strong)"];
+      expect(arc, `${name}: arc`).toBe(await themed(spinner, arcValue));
+      expect(new Set(track), `${name}: track`).toEqual(new Set([await themed(spinner, trackValue)]));
     }
   });
 }
