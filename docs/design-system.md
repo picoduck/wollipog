@@ -544,8 +544,8 @@ States
 | Pressed | `--bg-elev-3` (primary: `--primary-bg-active`; danger: `--danger-bg-hover`). The secondary button's pressed fill equals its hover fill; press feedback there is the pointer, not a third gray. |
 | Selected / on (toggle buttons) | `--bg-elev-3` fill **plus a 1px `--control-outline` edge** (icon buttons: an inset edge), `aria-pressed="true"`, and an icon or label change. The edge is what separates "on" from "hovered": with one fill for both, a toggle that is on looks hovered. |
 | Focus | 2px `--focus` ring, 2px offset (§16.1). |
-| Disabled | Text `--text-faint`, fill unchanged, no hover, `cursor: not-allowed`. No opacity. A control with no fill of its own (ghost, icon button, a composer bar ghost control) rests in `--text-dim`, which `--text-faint` is only about 1.2:1 from, so its label and glyph take `--text-disabled` instead: at least 1.8:1 below rest and 3:1 on `--bg` and `--bg-elev` in every scheme. The scheme generator derives the tier, and raises a scheme's `--text-dim` rather than adding a per-component exception if it ever stops fitting. Filled controls (secondary, primary, danger) keep `--text-faint` on their fill; a ghost toggle that is on keeps its on fill and takes `--text-disabled`. In forced colors, text and edge are `GrayText`, for `disabled` and `aria-disabled="true"` alike. A disabled control that the user would reasonably expect to work shows its reason as visible text next to it (§8.6), never only in `title`. |
-| Busy | Label stays; a 14px spinner replaces the leading icon (or is prepended); the button keeps its width (`min-width` locked on press) and its normal inline padding. A button without a leading icon reserves the spinner's room at rest (below). In forced colors it keeps the enabled button ink, not `GrayText`. |
+| Disabled | Text `--text-faint`, fill unchanged, no hover, `cursor: not-allowed`. No opacity. A control with no fill of its own (ghost, icon button, a composer bar ghost control) rests in `--text-dim`, which `--text-faint` is only about 1.2:1 from, so its label and glyph take `--text-disabled` instead: at least 1.8:1 below rest and 3:1 on `--bg` and `--bg-elev` in every scheme. The scheme generator derives the tier, and raises a scheme's `--text-dim` rather than adding a per-component exception if it ever stops fitting. Filled controls (secondary, primary, danger) keep `--text-faint` on their fill; a ghost toggle that is on keeps its on fill and takes `--text-disabled`. In forced colors, text and edge, and an icon button's glyph, are `GrayText`, for `disabled` and `aria-disabled="true"` alike. A disabled control that the user would reasonably expect to work shows its reason as visible text next to it (§8.6), never only in `title`. |
+| Busy | Label stays; a 14px spinner replaces the leading icon (or is prepended); the button keeps its width (`min-width` locked on press) and its normal inline padding. A button without a leading icon reserves the spinner's room at rest (below). In forced colors it keeps the enabled button ink, not `GrayText`, and the spinner, like every spinner, draws only its arc, in `CanvasText` on a disc of `Canvas`, so it shows on any surface. |
 
 Busy is one component, `BusyButton` (`apps/web/src/components/ui/BusyButton.tsx`). It locks the
 button to the width it had just before it became busy, so the button neither grows nor moves its
@@ -1552,10 +1552,21 @@ open, with a `--dur-base` transition.
 - A region may size the trigger to its surroundings (the transcript's Worked row keeps
   `--type-small` in `--text-faint` and fills its row) but keeps the chevron and its rotation.
 - Touch (§2.8): `.disclosure.inline` opts a disclosure in to a small control's target, 36px to
-  look and borrowing 4px above and below for 44px. How to Call in the New Webhook Trigger sheet
-  uses it. It is opt-in because a trigger that fills a list row (the Outbound Events rows, a tool
-  step) or sits flush on a list (the request dock's More Requests) would take its neighbour's
-  taps. Give the modifier only to a disclosure with 4px clear above and below its trigger.
+  look and borrowing 4px above and below for 44px. Every disclosure with 4px clear above and below
+  its trigger, closed and open, takes it: the About feet of settings groups, What This Needs and the
+  others in dialogs, Request Details and its like in request cards, and a section or finding head
+  such as Findings. The class goes on the trigger's parent, which may be a layout box like
+  `.review-findings-head`.
+- It is opt-in because some triggers would take a neighbour's taps, and keep their own size: one
+  that fills a row (the Outbound Events rows, a tool step, Worked, the queue's summary, New
+  Session's Options) or sits flush on a list or text, closed or open (the request dock's More
+  Requests, a machine's Not Installed agents, a Wollipog message's Details).
+- A disclosure that ends a scroll container needs 4px inside it, or the container clips the band and
+  scrolls by it: the last item of a `.request-card-body` keeps them, and the body takes them from
+  the gap above its footer. Give them to the item, not to the container's padding: a sticky line at
+  the container's edge (§13.2) stops at that padding.
+  `apps/web/e2e/disclosure-touch-targets.spec.ts` measures every inline disclosure; add a new one
+  there.
 - Replaces `.access-manual-disclosure`, `.project-location-create-disclosure` (with its `+`/`−`
   text glyph), `.runner-disclosure-chevron` and `.tl-disclosure` (with its `▸` glyph).
   `.share-disclosure` was a risk warning, not an expand and collapse; it moved to a warning Notice

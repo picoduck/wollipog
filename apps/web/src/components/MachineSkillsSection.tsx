@@ -67,7 +67,7 @@ export function MachineSkillsSection({ runner }: { runner: RunnerView }) {
 
   return (
     <section className="section" aria-label="Skills on This Machine">
-      <details className="disclosure machine-skills" onToggle={(event) => {
+      <details className="disclosure inline machine-skills" onToggle={(event) => {
         setRevealEpoch((value) => value + 1);
         if (event.currentTarget.open) load();
       }}>

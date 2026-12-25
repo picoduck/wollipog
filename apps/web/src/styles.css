@@ -1897,6 +1897,11 @@ kbd {
   background: var(--bg-elev-3);
   color: var(--text-faint);
 }
+/* Forced colors (#2135) draws the glyph in the system's unavailable ink, as for `.btn` above. One
+   selector for both forms, at the dimmed primary's weight. Busy keeps the button ink. */
+@media (forced-colors: active) {
+  .icon-btn:is(:disabled, [aria-disabled="true"]):not([aria-busy="true"]) { color: GrayText; }
+}
 
 /* ----------------------------- Status badges ----------------------------
    One recipe for every status in the app (docs/design-system.md §11.1): a tinted pill, a 6px dot
@@ -11682,6 +11687,10 @@ textarea {
 .provider-selection-status { margin: 0; padding: 0 var(--space-3); color: var(--text-dim); font: var(--type-small); }
 .provider-selection-status:not(:empty) { padding-bottom: var(--space-2); }
 .provider-account-move[aria-disabled="true"] { opacity: 0.45; cursor: default; }
+/* Forced colors (#2135) names the system's unavailable ink, which opacity would blend away. */
+@media (forced-colors: active) {
+  .provider-account-move[aria-disabled="true"] { opacity: 1; }
+}
 /* A skip reason is why the account wasn't chosen, so it wraps rather than truncates. */
 .provider-account-sub:has(.provider-account-skip) { white-space: normal; overflow: visible; flex-wrap: wrap; }
 .provider-account-skip { white-space: normal; overflow-wrap: anywhere; }
@@ -13293,6 +13302,19 @@ button.chip[aria-pressed="true"] { background: var(--surface-selected); }
   border-radius: 50%;
   display: inline-block;
   animation: spin 0.7s linear infinite;
+}
+/* Forced colors (#2134) replaces the track's and the arc's colours with one system colour, a solid
+   ring whose turning cannot be seen. So the spinner is a disc in the page's colour and only its arc
+   shows: a system text colour and its background are the one pair every forced palette keeps far
+   apart. The disc brings that background along, since a theme may fill buttons unlike the page and a
+   button without a fill gains one under the pointer. The second selector is the busy button's own. */
+@media (forced-colors: active) {
+  .spinner,
+  .btn[aria-busy="true"] .spinner {
+    background: Canvas;
+    border-color: Canvas;
+    border-top-color: CanvasText;
+  }
 }
 @keyframes spin {
   to {
@@ -17929,6 +17951,9 @@ button.review-finding-location {
 .skill-deployment-machine .cell-note { margin-top: var(--space-1); }
 .skill-deployment .skill-deployment-load-error { color: var(--danger-text); }
 .skill-deployment-ineligible > td { height: auto; padding-block: var(--space-1); }
+/* Clipped sideways only: on a phone the trigger's touch target reaches 4px above and below its cell
+   (§5.5). */
+.skill-deployment .skill-deployment-ineligible > td { overflow: clip visible; }
 @container (max-width: 560px) {
   /* The row is the padded flex line here, so its cell adds no padding or rule of its own. */
   .skill-deployment .skill-deployment-machine > td,
@@ -19378,10 +19403,6 @@ button.setting-row { cursor: pointer; }
   font-weight: var(--weight-semibold);
 }
 .orchestrator-about > .disclosure-body > p { margin: 0; }
-/* A touch target on touch, as every other control in the panel is. */
-@media (pointer: coarse) {
-  .orchestrator-about > summary { min-height: var(--control-h); }
-}
 .orchestrator-human-only {
   display: flex;
   align-items: flex-start;
@@ -20944,7 +20965,7 @@ a.tab { text-decoration: none; }
     position: absolute;
     inset: -11px -3px;
   }
-  /* An inline disclosure (§5.5, `.disclosure.inline`), such as How to Call in a sheet, opts in to a
+  /* An inline disclosure (§5.5, `.disclosure.inline`), such as a settings group's About, opts in to a
      small control's target: 36px to look, borrowing 4px above and below for 44px. Its trigger is
      already wider than 44px, so it borrows nothing sideways. Opt-in, because a disclosure that
      fills a row or sits flush on a list would take its neighbour's taps: give the modifier only to
@@ -20955,6 +20976,12 @@ a.tab { text-decoration: none; }
     position: absolute;
     inset: -4px 0;
   }
+  /* A request card's body scrolls, so a disclosure that ends it (Request Details, evidence's Show
+     Details) would clip its borrowed 4px and scroll by them. The body reaches 4px into the gap above
+     the footer instead, and the footer stays put. The space is the last item's, not the body's own
+     padding, which would hold the sticky line at a clipped edge (#2715) 4px above that edge. */
+  .request-card-body:has(> :is(.disclosure.inline, .ev-review):last-child) { margin-bottom: calc(-1 * var(--space-1)); }
+  .request-card-body > :is(.disclosure.inline, .ev-review):last-child { padding-bottom: var(--space-1); }
   /* An inline link gets a 44px band centred on its line. */
   .link { position: relative; }
   .link::after {

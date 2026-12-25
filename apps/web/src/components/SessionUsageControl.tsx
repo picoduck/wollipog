@@ -183,7 +183,7 @@ function SessionCostFigures({ session, models, detail }: {
         </Notice>
       )}
       {tokensReported && (
-        <details className="disclosure usage-disclosure">
+        <details className="disclosure inline usage-disclosure">
           <summary><ChevronRightIcon size={14} className="disclosure-chevron" />Token Breakdown</summary>
           <div className="disclosure-body">
             <dl className="facts usage-facts">

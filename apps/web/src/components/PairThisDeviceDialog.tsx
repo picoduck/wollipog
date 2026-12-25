@@ -128,7 +128,7 @@ export function PairThisDeviceDialog({ conn, onClose }: PairThisDeviceDialogProp
             ? <FieldError id={id("error")}>{error}</FieldError>
             : <p className="field-helper" id={id("helper")}>The link opens this page on its own; pasting it here works too.</p>}
         </div>
-        <details className="disclosure">
+        <details className="disclosure inline">
           <summary><ChevronRightIcon size={14} className="disclosure-chevron" />Where Do I Find the Link?</summary>
           <div className="disclosure-body">
             <p>

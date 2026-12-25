@@ -253,7 +253,7 @@ export function ReviewFindings({
 
   return (
     <section className="review-findings" aria-label="Findings">
-      <div className="review-findings-head">
+      <div className="review-findings-head disclosure inline">
         <button
           ref={triggerRef}
           type="button"
