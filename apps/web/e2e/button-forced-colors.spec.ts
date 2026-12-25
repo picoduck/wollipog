@@ -4,14 +4,15 @@ import { expect, test, type Locator, type Page } from "@playwright/test";
  * #2130: in forced colors a disabled `.btn` of every variant, whether `disabled` or
  * `aria-disabled="true"`, draws its text and border in the system's unavailable ink (GrayText), and
  * an enabled one does not. A busy button is running, not unavailable, so it keeps its enabled look.
+ * #2135: the same holds for an `.icon-btn`'s glyph.
  */
 
 const VARIANTS = ["Secondary", "Primary", "Ghost", "Danger", "Ghost Danger"] as const;
 
 /**
- * A button's text and border colours at rest, with GrayText's own value named. Only GrayText is
- * named: the emulated palette gives ButtonText, ButtonBorder and CanvasText one value, so other
- * names collide.
+ * A button's text and border colours at rest, and its glyph's stroke if it has one, with GrayText's
+ * own value named. Only GrayText is named: the emulated palette gives ButtonText, ButtonBorder and
+ * CanvasText one value, so other names collide.
  *
  * At rest, because `.btn` transitions both colours, 1ms long even under reduced motion. While such a
  * transition runs, Chromium replaces its in-between colour with the button's own ButtonText, so an
@@ -37,21 +38,26 @@ async function ink(button: Locator) {
     probe.remove();
     const style = getComputedStyle(element);
     const named = (color: string) => color === grayText ? "GrayText" : color;
-    return { text: named(style.color), border: named(style.borderTopColor) };
+    const glyph = element.querySelector(":scope > svg");
+    return {
+      text: named(style.color),
+      border: named(style.borderTopColor),
+      ...(glyph ? { glyph: named(getComputedStyle(glyph).stroke) } : {}),
+    };
   });
 }
 
 const GRAY_TEXT = { text: "GrayText", border: "GrayText" };
 
-async function open(page: Page, theme: "dark" | "light") {
-  await page.goto(`/busy-button-e2e.html?surface=states&theme=${theme}`);
-  await expect(page.locator(".button-states-fixture")).toBeVisible();
+async function open(page: Page, theme: "dark" | "light", surface: "states" | "indicators" = "states") {
+  await page.goto(`/busy-button-e2e.html?surface=${surface}&theme=${theme}`);
+  await expect(page.locator(surface === "states" ? ".button-states-fixture" : ".indicators-fixture")).toBeVisible();
 }
 
 /** Forced colors in one palette, which follows the system's colour scheme and not the app's theme. */
-async function openForced(page: Page, palette: "dark" | "light") {
+async function openForced(page: Page, palette: "dark" | "light", surface: "states" | "indicators" = "states") {
   await page.emulateMedia({ forcedColors: "active", colorScheme: palette });
-  await open(page, palette);
+  await open(page, palette, surface);
   expect(await page.evaluate(() => matchMedia("(forced-colors: active)").matches)).toBe(true);
   const canvasText = await page.evaluate(() => getComputedStyle(document.body).color);
   expect(canvasText, `the ${palette} palette is the one drawn`).toBe(palette === "dark" ? "rgb(255, 255, 255)" : "rgb(0, 0, 0)");
@@ -59,6 +65,10 @@ async function openForced(page: Page, palette: "dark" | "light") {
 
 function state(page: Page, variant: string, name: "enabled" | "disabled" | "aria-disabled" | "busy") {
   return page.locator(`[data-variant="${variant}"] [data-state="${name}"]`);
+}
+
+function iconState(page: Page, variant: "Plain" | "Primary", name: "enabled" | "disabled" | "aria-disabled" | "busy") {
+  return page.locator(`[data-icon-variant="${variant}"] [data-state="${name}"]`);
 }
 
 test.use({ reducedMotion: "reduce" });
@@ -104,6 +114,49 @@ for (const palette of ["dark", "light"] as const) {
     expect(during, "in transition, an aria-disabled button reads as an enabled one")
       .toEqual({ transitioning: true, text: enabled.text });
     expect(await ink(button), "at rest it is GrayText").toEqual(GRAY_TEXT);
+  });
+
+  test(`a disabled icon button draws its glyph in GrayText in forced colors, and an enabled or busy one does not (${palette})`, async ({ page }) => {
+    await openForced(page, palette, "indicators");
+    await page.mouse.move(0, 0);
+    for (const variant of ["Plain", "Primary"] as const) {
+      const enabled = await ink(iconState(page, variant, "enabled"));
+      expect(enabled.glyph, `${variant}: enabled glyph`).not.toBe("GrayText");
+      for (const name of ["disabled", "aria-disabled"] as const) {
+        const button = iconState(page, variant, name);
+        expect(await ink(button), `${variant}: ${name}`).toMatchObject({ text: "GrayText", glyph: "GrayText" });
+        await button.hover({ force: true });
+        expect(await ink(button), `${variant}: ${name}, hovered`).toMatchObject({ text: "GrayText", glyph: "GrayText" });
+      }
+      // Busy, its glyph is the spinner, so the ink to keep is the button's own.
+      const busy = iconState(page, variant, "busy");
+      await expect(busy).toHaveAttribute("aria-busy", "true");
+      await expect(busy).toHaveAttribute("aria-disabled", "true");
+      expect((await ink(busy)).text, `${variant}: busy keeps its enabled ink`).toBe(enabled.text);
+    }
+  });
+}
+
+for (const theme of ["dark", "light"] as const) {
+  test(`outside forced colors icon buttons keep their themed colors (${theme})`, async ({ page }) => {
+    await open(page, theme, "indicators");
+    await page.mouse.move(0, 0);
+    /** What a value written in the stylesheet computes to in `element`'s place. */
+    const themed = (element: Locator, value: string) => element.evaluate((host, color) => {
+      const probe = document.createElement("span");
+      probe.style.color = color;
+      host.append(probe);
+      const computed = getComputedStyle(probe).color;
+      probe.remove();
+      return computed;
+    }, value);
+    const body = page.locator("body");
+    for (const [variant, rest, unavailable] of [["Plain", "--text-dim", "--text-disabled"], ["Primary", "--primary-fg", "--text-faint"]] as const) {
+      expect((await ink(iconState(page, variant, "enabled"))).glyph, `${variant}: enabled`).toBe(await themed(body, `var(${rest})`));
+      for (const name of ["disabled", "aria-disabled"] as const) {
+        expect((await ink(iconState(page, variant, name))).glyph, `${variant}: ${name}`).toBe(await themed(body, `var(${unavailable})`));
+      }
+    }
   });
 }
 

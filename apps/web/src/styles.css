@@ -1897,6 +1897,11 @@ kbd {
   background: var(--bg-elev-3);
   color: var(--text-faint);
 }
+/* Forced colors (#2135) draws the glyph in the system's unavailable ink, as for `.btn` above. One
+   selector for both forms, at the dimmed primary's weight. Busy keeps the button ink. */
+@media (forced-colors: active) {
+  .icon-btn:is(:disabled, [aria-disabled="true"]):not([aria-busy="true"]) { color: GrayText; }
+}
 
 /* ----------------------------- Status badges ----------------------------
    One recipe for every status in the app (docs/design-system.md §11.1): a tinted pill, a 6px dot
