@@ -181,15 +181,15 @@ const SIGNATURE_PARAMETER = /[?&;](?:x-(?:amz|goog)-(?:signature|credential|secu
 const ACCESS_TOKEN_PARAMETER = /[?&;]access_token=/iu;
 const ACCESS_TOKEN_HOST = /https?:\/\/(?:[^/?#\s@]*@)?(?:[\w-]+\.)*storage\.googleapis\.com\.?(?::\d*)?(?![\w.:@-])/giu;
 /** Whether a link's query authorizes a request. A link can carry another one, in its query or joined to
- * it by list punctuation, so the host is looked for in each. One inside the path is only a name there: the
- * query belongs to the link around it. */
+ * it by punctuation such as Markdown's `](`, so the host is looked for in each. One that is part of the path
+ * (`/https://…`, `source=https://…`) is only a name there: the query belongs to the link around it. */
 function carriesCredential(link: string): boolean {
   const text = unescaped(link);
   if (SIGNATURE_PARAMETER.test(text)) return true;
   if (!ACCESS_TOKEN_PARAMETER.test(text)) return false;
   const question = text.indexOf("?");
   return [...text.matchAll(ACCESS_TOKEN_HOST)].some(({ index }) =>
-    index === 0 || (question >= 0 && index > question) || ",;|)]}'".includes(text[index - 1]!));
+    index === 0 || (question >= 0 && index > question) || !/[\w/=]/u.test(text[index - 1]!));
 }
 /** Parameters that only signed links carry, by name or by the shape of their value. In a link cut off
  * before its signature arrived, they are the sign that one was coming. */

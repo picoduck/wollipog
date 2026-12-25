@@ -297,9 +297,11 @@ test("an access token belongs to the host whose query it is in", () => {
     assert.equal(redactSignedUrl(text), null);
     assert.equal(redactSignedUrls(text), text);
   }
-  for (const text of [storage, `https://a.example/x,${storage}`, `https://a.example/?next=/${storage}`]) {
+  for (const joint of [",", ";", "|", "](", "[", "{", ")", ":", "+", "?next=/", "?next="]) {
+    const text = `[https://a.example/x${joint}${storage})`;
     assert.doesNotMatch(redactSignedUrls(text), /secret/u, text);
   }
+  assert.equal(redactSignedUrls(`[https://docs.example/report](${storage})`), "[https://docs.example/report](https://storage.googleapis.com/archive?[redacted])");
 });
 
 test("a link that ends some text is undecided until it ends or proves to be signed", () => {
