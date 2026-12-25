@@ -13,8 +13,11 @@ enabled. Both checks accept the same [supported forms](#supported-forms).
 > Codex sign-in could not identify a supported launcher form. Use a supported Codex launcher form; see docs/codex-plugin-launchers.md.
 
 Sign-in shows this when the Codex agent it selected has arguments, and its `command` and
-`args` together match none of the supported forms. To fix it, change the agent's `command`
-and `args` in the runner configuration to a supported form, then start sign-in again.
+`args` together match none of the supported forms. To fix it:
+
+1. Change the agent's `command` and `args` in the runner configuration to a supported form.
+2. Restart the runner. It reads its configuration only at startup.
+3. Start sign-in again.
 
 Sign-in checks every nonempty argument list, even when there are no plugin settings to
 inherit, so disabling plugins does not avoid the refusal. The check happens before sign-in
