@@ -22,10 +22,11 @@ a publication.
 
 Ask what the finding lets someone do that they could not already do.
 
-- **Suspected vulnerability:** someone could gain access or control that they were not given. For
-  example, they could reach the control plane or a runner without authorization, read or use the
-  credentials of another session, device or user, act beyond the permissions granted to an agent's
-  process, or tamper with an update.
+- **Suspected vulnerability:** someone could gain access or control that they were not given, or
+  disrupt someone else's Wollipog. For example, they could reach the control plane or a runner
+  without authorization, read or use the credentials of another session, device or user, act beyond
+  the permissions granted to an agent's process, tamper with an update, or take a control plane
+  offline from outside.
 - **Hardening gap:** both of these are true, and you can point to the code, documentation or test
   that shows each one:
   1. The finding only weakens a control that Wollipog does not claim is a complete boundary.
@@ -79,25 +80,31 @@ another account, token or endpoint, and do not ask for wider access.
 The owner is the person whose account you are using. If they cannot decide for the repository, they
 take the finding to the repository owner.
 
-Give the owner the details that `SECURITY.md` asks for and your reasons for the classification.
-Describe any credential you came across, but never include its value. File them as an open request,
-because details that exist only in a session's history are easily missed:
+1. **Write the details as a message in your own session.** Include what `SECURITY.md` asks for and
+   your reasons for the classification. Describe any credential you came across, but never include
+   its value. The session's private history is where the details are kept until the owner acts.
+2. **File an open request that points to them.** History alone is easily missed. Say only that a
+   private finding needs the owner's decision, and name the session that holds it. Leave out what
+   was found: a request's text can appear in a notification, and under Full Control it is also sent
+   to the [Decision Model](../docs/decision-model.md), which may run on another provider.
+
+How to file the request depends on the session:
 
 - **Standalone Wollipog session, or a root Orchestrator:** use `request_owner_decision` with
-  `kind: "question"`. Put the details in `material` and keep the question itself neutral.
+  `kind: "question"`.
 - **Child of an Orchestrator:** use `request_workflow_decision` with category
-  `implementation_question` and `kind: "question"`, and put the details in the question. If the
-  Orchestrator receives it, the Orchestrator files its own owner request with the full details
-  before it answers the child. If a person receives it instead, it has already reached the owner.
-  Leave the finding out of follow-up recommendations, which are written to be published.
-- **Outside Wollipog:** give the details in the session, then ask what to do with the harness's
-  structured question tool. Keep the question neutral, because a notification may show it.
-- **When no request can be filed:** save the details in a file that only the current user can read,
-  outside every Git checkout, and tell the person where it is.
+  `implementation_question` and `kind: "question"`. If the Orchestrator receives it, the Orchestrator
+  files its own owner request, naming the child's session, before it answers the child. If a person
+  receives it instead, it has already reached the owner. Leave the finding out of follow-up
+  recommendations, which are written to be published.
+- **Outside Wollipog:** use the harness's structured question tool. If it has none, end your turn
+  with the message and say that the finding is waiting for a decision.
 
-The open request, or that file, is where the details are kept until the owner acts. Stopping,
-restarting or archiving a Wollipog session cancels the requests it filed. Keep the session open
-while the owner has not answered, and file the request again if it was cancelled.
+Stopping, restarting or archiving a Wollipog session cancels the requests it filed, but the message
+stays in its history. If a request is cancelled before the owner answers, file a new one with a new
+request ID. If the session that filed it has ended, its Orchestrator does this; a standalone session
+does it when it is resumed. Do not archive a session that holds an undecided finding, because an
+organization can choose to delete archived history.
 
 Until the owner decides, keep the finding out of issues, pull requests, commits, branch names,
 comments and review briefs. That includes any hint that something was found. The owner's answer
