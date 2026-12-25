@@ -317,11 +317,13 @@ import { automationPushMessage } from "./automation-push-decision.js";
 import { validateSubscription, WebPushSender } from "./web-push.js";
 import {
   injectSameOriginMarker,
-  MISSING_WEB_BUNDLE_REMEDY,
   readWebIndexHtml,
   isSpaNavigation,
   resolveWebDist,
   shouldCacheWebIndex,
+  skippedWebBundleMessage,
+  webBundleNotServedError,
+  webBundleRemedy,
 } from "./web-dist.js";
 import { appShellHeaders, registerWebAppStatic } from "./web-static.js";
 import { registerServerNameRoutes, registerWebAppManifestRoute } from "./server-name-route.js";
@@ -1011,14 +1013,15 @@ app.addHook("onResponse", async (req, reply) => {
 // serve files under webDist or the public app shell — they can never reach a mutating handler
 // with `routeOptions.url === "/*"` and thus skip the device-auth gate above. Caching and
 // compression policy lives with the registration in web-static.ts.
-const webDist = resolveWebDist();
+const { dir: webDist, unreadable: unreadableWebBundles } = resolveWebDist();
+for (const bundle of unreadableWebBundles) app.log.warn(skippedWebBundleMessage(bundle));
 if (webDist) {
   registerWebAppStatic(app, webDist);
   // An explicit route, so it wins over the static wildcard: the manifest carries the Server Name.
   registerWebAppManifestRoute(app, webDist, db);
   app.log.info(`serving the web app from ${webDist}`);
 } else {
-  app.log.info(`no usable web bundle found — serving the API only; to serve the dashboard, ${MISSING_WEB_BUNDLE_REMEDY}`);
+  app.log.info(`no usable web bundle found — serving the API only; to serve the dashboard, ${webBundleRemedy(unreadableWebBundles)}`);
 }
 
 /** The app shell with the same-origin marker injected. Packaged assets are cached; watched source builds reload. */
@@ -2486,7 +2489,7 @@ registerManagedDesktopRoutes(app, MANAGED_DESKTOP_IDENTITY, {
 // Explicit routes beat the static wildcard, so registering them here is sufficient.
 const serveShell = async (req: FastifyRequest, reply: FastifyReply) => {
   const html = indexHtml();
-  if (!html) return reply.code(404).send({ error: `no web bundle is served; ${MISSING_WEB_BUNDLE_REMEDY}` });
+  if (!html) return reply.code(404).send({ error: webBundleNotServedError(webDist ? [] : unreadableWebBundles) });
   // The token belongs in the `#pair=` fragment (never sent to the server), not a `?token=` query.
   // If one rode the query in, redirect to the clean path so the reusable credential doesn't
   // linger in the address bar or leak via same-origin referrers. The app adopts only `#pair=`,
@@ -2589,6 +2592,7 @@ registerHostAdminRoute(app, {
   get publicOrigin() { return remoteAccess.publicOrigin(); },
   publicOriginWarning: PUBLIC_ORIGIN.warning,
   webServed: () => webDist !== null,
+  unreadableWebBundles: () => unreadableWebBundles,
   pairingHosts: () => pairingHosts(HOST, TAILNET_ONLY ? tailnetIpv4(lanIpv4()) : lanIpv4()),
   databasePath: DB_PATH,
   artifactStorePath: ARTIFACT_BLOB_DIR ?? defaultArtifactBlobRoot(DB_PATH),

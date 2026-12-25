@@ -72,6 +72,7 @@ function fixture(root: string, overrides: Partial<HostAdminRouteDeps> = {}): Hos
     publicOrigin: null,
     publicOriginWarning: null,
     webServed: () => true,
+    unreadableWebBundles: () => [],
     pairingHosts: () => [],
     databasePath,
     artifactStorePath,
@@ -269,6 +270,38 @@ test("hostAdminDoctor turns exposure, reachability, credential, and skew problem
   assert.equal(unreachableById["public-origin"]!.status, "warn", "a host may not reach its own tailnet name; warn, not fail");
   assert.match(unreachableById["public-origin"]!.detail ?? "", /ENOTFOUND/u);
   assert.equal(unreachable.ok, true);
+});
+
+test("status and doctor name an unreadable dashboard bundle, whether or not another one is served", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "host-admin-bundle-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const unreadableWebBundles = () => [{ dir: "/srv/chosen", code: "EACCES" }];
+  const bundleCheck = async (overrides: Partial<HostAdminRouteDeps>) => {
+    const doctor = await hostAdminDoctor(fixture(root, overrides));
+    assert.equal(doctor.ok, true, "a dashboard problem never fails the doctor");
+    return { check: doctor.checks.find((c) => c.id === "dashboard-bundle")!, status: doctor.status };
+  };
+
+  const none = await bundleCheck({ webServed: () => false, unreadableWebBundles });
+  assert.equal(none.status.dashboard.webServed, false);
+  assert.match(none.status.warnings.join("\n"), /no built web dashboard bundle is served[^]*\/srv\/chosen.*permission denied/u);
+  assert.equal(none.check.status, "warn");
+  assert.match(none.check.summary, /no web dashboard bundle is served/u);
+  assert.match(none.check.detail ?? "", /\/srv\/chosen.*permission denied/u);
+  assert.match(none.check.remedy ?? "", /\/srv\/chosen/u);
+  assert.doesNotMatch(none.check.remedy ?? "", /wollipog-web\.tar\.gz/u, "the operator already has a bundle");
+
+  const fallback = await bundleCheck({ webServed: () => true, unreadableWebBundles });
+  assert.equal(fallback.status.dashboard.webServed, true);
+  assert.equal(fallback.status.warnings.length, 1);
+  assert.match(fallback.status.warnings[0]!, /\/srv\/chosen/u);
+  assert.equal(fallback.check.status, "warn");
+  assert.match(fallback.check.summary, /^web dashboard bundle is served/u);
+  assert.match(fallback.check.detail ?? "", /\/srv\/chosen/u);
+
+  const missing = await bundleCheck({ webServed: () => false });
+  assert.equal(missing.check.detail, undefined);
+  assert.match(missing.check.remedy ?? "", /wollipog-web\.tar\.gz/u);
 });
 
 test("probePublicOriginWithFetch classifies health answers without throwing", async () => {

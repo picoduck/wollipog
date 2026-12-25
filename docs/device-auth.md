@@ -132,8 +132,9 @@ Always use the complete address or QR code supplied by setup.
 
 The control plane serves the built dashboard from its own origin when a bundle is present. Bundle
 lookup order (`web-dist.ts`) is `$WOLLIPOG_WEB_DIST` → `<executable directory>/web` for packaged builds
-→ `<cwd>/apps/web/dist` → `<cwd>/../web/dist`. A candidate must contain `index.html` and must not
-contain `package.json` or `src/`. A relative `WOLLIPOG_WEB_DIST` is resolved from the working directory.
+→ `<cwd>/apps/web/dist` → `<cwd>/../web/dist`. A candidate must contain an `index.html` that the control
+plane can read and must not contain `package.json` or `src/`. An unreadable candidate is skipped with
+a startup warning. A relative `WOLLIPOG_WEB_DIST` is resolved from the working directory.
 The deprecated name `MAM_WEB_DIST` is read only when `WOLLIPOG_WEB_DIST` is unset. For a release
 install, which has no checkout to build, see
 [Run the Control Plane Directly](./headless-deployment.md#run-the-control-plane-directly).
