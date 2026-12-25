@@ -174,7 +174,9 @@ export class QuestionAnswerers {
         GROUP BY session_id, occurrenceId`,
     ).all(JSON.stringify(eventIds)) as Array<{ sessionId: string; occurrenceId: string; seq: number }>;
     for (const { sessionId, occurrenceId, seq } of last) {
-      const asked = this.asked(sessionId, occurrenceId).stored.find((question) => question.seq === seq)!;
+      const asked = this.asked(sessionId, occurrenceId).stored.find((question) => question.seq === seq);
+      // An occurrence id that SQLite cannot repeat, such as a lone surrogate, matches no answer either.
+      if (!asked) continue;
       this.db.prepare("INSERT OR REPLACE INTO question_askings_pruned (session_id, occurrence_id, n, trail) VALUES (?, ?, ?, ?)")
         .run(sessionId, occurrenceId, asked.asking, asked.trails.at(-1)!);
     }

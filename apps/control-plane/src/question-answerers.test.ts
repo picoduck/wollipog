@@ -459,6 +459,22 @@ test("history retention changes no attribution, even when it stops part way (#26
   f.db.close();
 });
 
+test("an occurrence id SQLite cannot repeat never stops retention or a fork (#2605)", () => {
+  for (const occurrenceId of ["request_\ud800", "request_\u0000tail"]) {
+    const f = fixture();
+    f.ask("ask", occurrenceId);
+    f.answer("ask");
+    f.resolve("ask", { answeredByUserId: "usr_grace" });
+    f.emit({ kind: "conversation_checkpoint", turn: 1 });
+    f.db.questionAnswerers.copyToFork(f.id, 1, f.id);
+    f.db.raw().prepare("UPDATE sessions SET archived=1, archived_at=1, status='completed' WHERE id=?").run(f.id);
+    while (!f.db.pruneArchivedHistoryBatch(f.id, { cutoff: 2, retentionDays: 7, now: 3, maxEvents: 1,
+      maxPayloadBytes: 1_000_000, maxSearchLength: 1_000_000 }).finished) { /* batches */ }
+    assert.deepEqual(f.members(), []);
+    f.db.close();
+  }
+});
+
 test("a queued answer proves its member only for what follows its delivery (#2605)", async () => {
   const f = fixture();
   const delivered = () => [...new Set(f.sent.flatMap((message) =>
