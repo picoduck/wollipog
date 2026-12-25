@@ -371,6 +371,38 @@ test("an answer sent before a cleared history is read again proves nothing (#260
   f.db.close();
 });
 
+test("a replaced history cannot move a resolution past the answer that followed it (#2605)", async () => {
+  const question = (requestId: string): SessionEventPayload =>
+    ({ kind: "question_request", requestId, occurrenceId: `request_${requestId}`, async: true, questions: QUESTIONS });
+  const claim = (requestId: string, extra: Partial<Resolution> = {}): SessionEventPayload => ({ kind: "question_resolved",
+    requestId, occurrenceId: `request_${requestId}`, answered: true, answeredByUserId: "usr_grace", ...extra });
+  const honest = [question("ask"), claim("ask"), claim("ask", { startsTurn: true })];
+  const cases: Array<[string, SessionEventPayload[], string[]]> = [
+    ["the same history", honest, ["none", "usr_grace"]],
+    ["an unrelated resolution first", [question("other"), claim("other"), ...honest], ["none", "none", "usr_grace"]],
+    ["an unrelated resolution between", [honest[0]!, question("other"), claim("other"), ...honest.slice(1)], ["none", "none", "usr_grace"]],
+    ["another resolution of this question", [honest[0]!, claim("ask", { answered: false }), ...honest.slice(1)], ["none", "none", "none"]],
+    ["another asking first", [question("ask"), ...honest], ["none", "none"]],
+  ];
+  for (const [name, replacement, expected] of cases) {
+    const f = fixture();
+    const paused = f.db.campaignPaused.bind(f.db);
+    f.db.campaignPaused = () => true;
+    f.emit(honest[0]!);
+    assert.ok(f.answer("ask", GRACE, "request_ask").ok);
+    f.emit(honest[1]!);
+    f.db.campaignPaused = paused;
+    (f.svc as unknown as { promptOutbox: SessionPromptOutbox }).promptOutbox.flush(Date.now() + 1);
+    f.emit(honest[2]!);
+    assert.deepEqual(f.members(), ["none", "usr_grace"]);
+    f.runner.epoch = 2;
+    f.runner.log.splice(0, Infinity, ...replacement.map((payload, index) => ({ seq: index + 1, ts: 100 + index, payload })));
+    await f.reload();
+    assert.deepEqual([f.members(), f.publishedMembers()], [expected, expected], name);
+    f.db.close();
+  }
+});
+
 test("history retention changes no attribution, even when it stops part way (#2605)", async () => {
   const f = fixture();
   const claim = (user: string) => f.resolve("ask", { occurrenceId: "request_ask", answeredByUserId: user });
@@ -394,7 +426,8 @@ test("history retention changes no attribution, even when it stops part way (#26
   assert.deepEqual(f.members(), []);
 
   archive(0);
-  f.db.raw().prepare("UPDATE session_prompt_commands SET state='failed'").run();
+  // The outbox prunes finished commands too, and then hands out their ids again.
+  f.db.raw().prepare("DELETE FROM session_prompt_commands").run();
   f.ask("ask", "request_ask", { async: true });
   claim("usr_grace");
   f.ask("ask", "request_ask", { async: true });
@@ -535,7 +568,7 @@ test("upgrading drops members recorded before the control plane kept its own rec
       resolutionReason: "submitted" as const, answers: [{ questionId: "q", text: "answeredByUserId" }],
       answeredByUserId: "usr_grace" };
     const legacy = new DatabaseSync(path);
-    legacy.exec(`DROP TABLE question_answerers; DROP TABLE question_counts_pruned;
+    legacy.exec(`DROP TABLE question_answerers; DROP TABLE question_askings_pruned;
       DROP INDEX idx_session_events_question_request; DROP INDEX idx_session_events_question_resolved`);
     const insert = legacy.prepare(
       "INSERT INTO session_events (session_id, seq, runner_seq, ts, kind, payload) VALUES (?, ?, ?, ?, ?, ?)");
