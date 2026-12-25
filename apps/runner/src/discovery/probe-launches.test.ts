@@ -187,14 +187,14 @@ for (const recovers of [true, false]) {
   });
 }
 
-/** Each launch is held once its process exists, before the worker can report it. */
+/** The first launch is held once its process exists, before the worker can report it. Only that one: on
+ * macOS the worker also starts `ps` this way. */
 const HOLD_LAUNCHES = `
   const { ChildProcess } = require("node:child_process");
   const { spawn } = ChildProcess.prototype;
   ChildProcess.prototype.spawn = function (options) {
     const result = spawn.call(this, options);
-    Atomics.store(workerData.state, 0, 1);
-    Atomics.wait(workerData.state, 0, 1, 40000);
+    if (Atomics.compareExchange(workerData.state, 0, 0, 1) === 0) Atomics.wait(workerData.state, 0, 1, 40000);
     return result;
   };`;
 
