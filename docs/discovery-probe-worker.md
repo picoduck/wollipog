@@ -89,8 +89,8 @@ place that hands results on: after the whole pass has returned its final rows, a
 row shows as supported and not signed out. Any of these therefore ends a kept result:
 
 - the executable or what launches it changed. In WSL, where the launch identity holds only paths, the
-  file's metadata and the user's ID, `HOME` and `CODEX_HOME` are compared too, exactly as printed, and
-  nothing is kept unless all of it could be read
+  file's metadata, the user's ID and a digest of `HOME` and `CODEX_HOME` are compared too, and nothing is
+  kept unless the inspection printed exactly that
 - `HOME` or `CODEX_HOME` changed, or provider-HOME admission refused the check
 - a check answered with another version or without a readable one, or proved Codex incompatible
 - Codex is signed out. A sign-in check without an answer is reported as unknown, not as signed in

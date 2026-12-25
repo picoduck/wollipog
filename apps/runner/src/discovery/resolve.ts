@@ -454,17 +454,18 @@ function isVersionManagerPath(p: string): boolean {
 
 /** wsl.exe argv for inspecting one specific path (positional $1 — never interpolated): prints
  * its realpath, then the target's first line (for node-shebang detection), then the sibling node and
- * the file metadata of both and, last, the user: ID, HOME and CODEX_HOME (`STAT:`, only if all of it
- * could be read; the length says where HOME ends). Exported for tests. */
+ * the file metadata of both and, last, the user: ID, and a digest of HOME, CODEX_HOME and whether that is set
+ * (`STAT:`, only if HOME is absolute and all of it could be read). Exported for tests. */
 export function wslInspectArgs(distro: string, path: string): string[] {
-  const script = 'rp=$(readlink -f "$1") || exit 3; printf "%s\\n" "$rp"; head -c 128 "$rp" 2>/dev/null | tr -d "\\0" | head -n 1; printf "\\n"; np=$(readlink -f "$(dirname "$1")/node" 2>/dev/null) || np=; [ -n "$np" ] && printf "NODE:%s\\n" "$np"; [ -e "$np" ] || np=; [ -n "$HOME" ] && st=$(stat -Lc "STAT:%d:%i:%s:%y:%z:%f" "$rp" ${np:+"$np"} 2>/dev/null) && printf "%s\\n" "$st" "STAT:USER=$(id -u):${#HOME}:$HOME:$CODEX_HOME"; true';
+  const script = 'rp=$(readlink -f "$1") || exit 3; printf "%s\\n" "$rp"; head -c 128 "$rp" 2>/dev/null | tr -d "\\0" | head -n 1; printf "\\n"; np=$(readlink -f "$(dirname "$1")/node" 2>/dev/null) || np=; [ -n "$np" ] && printf "NODE:%s\\n" "$np"; [ -e "$np" ] || np=; case $HOME in /*) st=$(stat -Lc "STAT:%d:%i:%s:%y:%z:%f" "$rp" ${np:+"$np"} 2>/dev/null) && id=$(id -u) && dg=$(printf "%s\\0" "$HOME" "$CODEX_HOME" "${CODEX_HOME+set}" | sha256sum) && printf "%s\\n" "$st" "STAT:USER=$id:${dg%% *}";; esac; true';
   return ["-d", distro, "--exec", "sh", "-c", script, "sh", path];
 }
 
-/** Which file and which user the inspection saw, exactly as printed, or undefined unless it printed all of
- * it. Exported for tests. */
+/** Which file and which user the inspection saw, or undefined unless its output has exactly the expected
+ * shape. Exported for tests. */
 export function wslFingerprint(stdout: string): string | undefined {
-  return /^STAT:\d[^]*^STAT:USER=\d+:\d+:\/[^]*/mu.exec(stdout)?.[0];
+  const file = String.raw`STAT:\d+:\d+:\d+:(?:\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d+ [+-]\d{4}:){2}[\da-f]+\n`;
+  return new RegExp(String.raw`^/[^\n]*\n(?:(?!STAT:)[^\n]*\n){1,3}((?:${file}){1,2}STAT:USER=\d+:[\da-f]{64}\n)$`, "u").exec(stdout)?.[1];
 }
 
 /** Resolve an agent binary INSIDE a WSL distro: login shell first, then the nvm/fnm dir scan

@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
-import { chmodSync, mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { platform, tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import { isProjectLocalExecutable, launchForVersionManagerHit, launchTargetStillMatches, pickWindowsExecutable, resolveNativeCandidates, resolvedLaunchIdentity, run, sortVersionsDesc, wslCandidateScanArgs, wslFingerprint, wslInspectArgs } from "./resolve.js";
 import { interpretCodexAppServerProbe } from "./codex-app-server.js";
 
@@ -244,34 +245,84 @@ test("wslInspectArgs: the inspected path rides as a positional arg, never inside
   assert.equal(args[7], hostile);
 });
 
-test("the WSL inspection's fingerprint changes with the file behind the same path, and with the user's HOME", {
-  skip: platform() !== "linux" && "runs the WSL script, which needs GNU stat",
-}, async (t) => {
+const wslScriptOnly = { skip: platform() !== "linux" && "runs the WSL script, which needs GNU stat" };
+
+function wslInspection(t: TestContext) {
   const root = mkdtempSync(join(tmpdir(), "wollipog-wsl-stat-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const file = join(root, "codex"), link = join(root, "link");
-  const inspect = async (path: string, env: Record<string, string> = {}) => {
-    const [command, ...args] = wslInspectArgs("Ubuntu", path).slice(3);
-    return wslFingerprint((await run(command!, args, { env: { HOME: "/home/a", PATH: "/usr/bin:/bin", ...env } })).stdout);
-  };
-  writeFileSync(file, "#!/bin/sh\necho 1\n");
+  const install = (text: string) => { writeFileSync(`${file}.new`, text); renameSync(`${file}.new`, file); };
+  install("#!/bin/sh\necho 1\n");
   symlinkSync(file, link);
-  const before = await inspect(link);
-  assert.match(before ?? "", /^STAT:\d+:\d+:.*\nSTAT:USER=\d+:7:\/home\/a:\n$/u);
-  assert.equal(await inspect(link), before);
-  assert.notEqual(await inspect(link, { HOME: "/home/b" }), before, "the distribution's default user changed");
-  const folders: Array<Record<string, string>> = [{}, { CODEX_HOME: "/srv/codex" }, { CODEX_HOME: "/srv/codex " }, { CODEX_HOME: " /srv/codex" },
-    { CODEX_HOME: "/srv/codex\n" }, { CODEX_HOME: "/srv/codex\n/b" }, { CODEX_HOME: "/srv/codex\nSTAT:USER=1:7:/home/a:" }, { CODEX_HOME: "/srv/codex\r" },
-    { HOME: "/home/a " }, { HOME: "/home/a\n" }, { HOME: "/a:/b", CODEX_HOME: "/c" }, { HOME: "/a", CODEX_HOME: "/b:/c" }];
-  const seen = await Promise.all(folders.map((env) => inspect(link, env)));
-  assert.ok(seen.every(Boolean));
-  assert.equal(new Set(seen).size, folders.length, "every other HOME or CODEX_HOME is told apart, also by a space or a line break");
-  mkdirSync(join(root, "bin"));
-  writeFileSync(join(root, "bin", "id"), "#!/bin/sh\necho 4242\n", { mode: 0o755 });
-  assert.notEqual(await inspect(link, { PATH: `${join(root, "bin")}:/usr/bin:/bin` }), before, "another user with the same HOME");
-  assert.equal(await inspect(link, { HOME: "" }), undefined, "without a HOME nothing may be kept");
-  for (const partial of ["STAT:1:2:3\n", "STAT:USER=1:7:/home/a:\n", "STAT:1:2:3\nSTAT:USER=1:0::\n", "STAT:1:2:3\nSTAT:USER=:7:/home/a:\n", ""]) assert.equal(wslFingerprint(partial), undefined);
-  writeFileSync(`${file}.new`, "#!/bin/sh\necho 2\n");
-  renameSync(`${file}.new`, file);
-  assert.notEqual(await inspect(link), before);
+  /** What the script prints for a user whose environment `setup` makes. */
+  const inspect = async (setup = "", [shell, ...options]: string[] = ["sh"], locale = "C.UTF-8") =>
+    (await run(shell!, [...options, "-c", `unset CODEX_HOME; export LC_ALL=${locale} HOME=/home/a; ${setup}
+${wslInspectArgs("Ubuntu", link)[5]!}`, "sh", link], { env: { PATH: "/usr/bin:/bin" } })).stdout;
+  return { root, install, inspect };
+}
+
+test("the WSL inspection's fingerprint changes with the file behind the same path", wslScriptOnly, async (t) => {
+  const { root, install, inspect } = wslInspection(t);
+  const before = wslFingerprint(await inspect());
+  assert.match(before ?? "", /^STAT:[^\n]+\nSTAT:USER=\d+:[\da-f]{64}\n$/u);
+  assert.equal(wslFingerprint(await inspect()), before);
+  writeFileSync(join(root, "node"), "");
+  const withNode = wslFingerprint(await inspect());
+  assert.equal(withNode?.match(/^STAT:\d/gmu)?.length, 2, "the node beside it counts too");
+  install("#!/bin/sh\necho 2\n");
+  const replaced = wslFingerprint(await inspect());
+  assert.ok(replaced);
+  assert.notEqual(replaced, withNode);
+  install("\x7fELF\x02\x01\x01\0\0\x03\0>\0\x01");
+  assert.ok(wslFingerprint(await inspect()), "a native binary has no first line of text");
+});
+
+test("the WSL inspection tells every user, HOME and CODEX_HOME apart, in any shell and locale", wslScriptOnly, async (t) => {
+  const { root, inspect } = wslInspection(t);
+  const tools = (name: string, scripts: Record<string, string>, missing = "") => {
+    mkdirSync(join(root, name));
+    for (const tool of ["readlink", "dirname", "head", "tr", "stat", "id", "sha256sum"]) {
+      if (tool in scripts) writeFileSync(join(root, name, tool), `#!/bin/sh\n${scripts[tool]}\n`, { mode: 0o755 });
+      else if (tool !== missing) symlinkSync(join("/usr/bin", tool), join(root, name, tool));
+    }
+    return `PATH=${join(root, name)}`;
+  };
+  const digest = "a".repeat(64);
+  const different = ["", "HOME=/home/b", "HOME='/home/a '", "HOME='/home/a\n'", "CODEX_HOME=", "CODEX_HOME=set", "CODEX_HOME=/srv/codex",
+    "CODEX_HOME='/srv/codex '", "CODEX_HOME=' /srv/codex'", "CODEX_HOME='/srv/codex\n'", "CODEX_HOME='/srv/codex\n/b'", "CODEX_HOME='/srv/codex\r'",
+    `CODEX_HOME='/srv/codex\nSTAT:USER=1:${digest}'`, "HOME=/ééé:/x CODEX_HOME=/y", "HOME=/ééé CODEX_HOME=/x:/y",
+    "HOME=$(printf '/\\376')", "HOME=$(printf '/\\377')", tools("other-user", { id: "echo 4242" })];
+  const nothing = ["unset HOME", "HOME=", "HOME=home/a", "HOME=' /home/a'",
+    tools("no-digest-tool", {}, "sha256sum"), tools("failing-digest-tool", { sha256sum: `echo "${digest}  -"; exit 1` }),
+    tools("silent-digest-tool", { sha256sum: ":" }), tools("short-digest", { sha256sum: "echo abc" }), tools("wordy-digest", { sha256sum: `echo "x${digest}  -"` }),
+    tools("no-id-tool", {}, "id"), tools("failing-id-tool", { id: "echo 1; exit 1" }), tools("named-id", { id: "echo root" }),
+    tools("no-stat-tool", {}, "stat"), tools("other-stat", { stat: "echo STAT:1:2:3" })];
+  const shells = [["dash"], ["bash"], ["bash", "--posix"]].filter(([shell]) => existsSync(join("/usr/bin", shell!)));
+  const runs = await Promise.all(shells.flatMap((shell) => ["C.UTF-8", "C"].map(async (locale) => {
+    const seen = await Promise.all(different.map(async (setup) => wslFingerprint(await inspect(setup, shell, locale))));
+    for (const setup of nothing) assert.equal(wslFingerprint(await inspect(setup, shell, locale)), undefined, `${shell.join(" ")}, ${locale}: ${setup}`);
+    return seen;
+  })));
+  for (const seen of runs) {
+    assert.ok(seen.every(Boolean));
+    assert.equal(new Set(seen).size, different.length);
+    assert.deepEqual(seen, runs[0], "the same user gives the same fingerprint in every shell and locale");
+  }
+  const empty = createHash("sha256").digest("hex");
+  assert.ok(!runs.flat().some((seen) => seen!.includes(empty)));
+});
+
+test("a WSL fingerprint needs exactly the expected output", () => {
+  const file = "STAT:172:600650:17:2026-12-25 00:43:10.937042530 -0600:2026-12-25 00:43:10.937042530 -0600:81b4\n";
+  const user = `STAT:USER=1000:${"0a".repeat(32)}\n`, head = "/usr/bin/codex\n#!/bin/sh\n\n";
+  for (const good of [`${head}${file}${user}`, `${head}NODE:/usr/bin/node\n${file}${file}${user}`, `/usr/bin/codex\n\n${file}${user}`]) {
+    assert.equal(wslFingerprint(good), good.slice(good.indexOf("STAT:")));
+  }
+  for (const bad of ["", head, `${head}${file}`, `${head}${user}`, `${file}${user}`, `${head}${file}${user}${user}`, `${head}${file}${user}more\n`,
+    `${head}${file}${user}\n`, `${head}STAT:bad\n${file}${user}`, `${head}${file}STAT:bad\n${user}`, `${head}${file}\n${user}`, `${head}${file}${file}${file}${user}`,
+    `${head}${file}${user.trimEnd()}`, `${head}${file}${user.toUpperCase()}`, `${head}${file}${user.replace("1000", "")}`, `${head}${file}${user.replace("1000", "root")}`,
+    `${head}${file}${user.replace("0a", "")}`, `${head}${file}${user.replace("0a", "0a0a")}`, `${head}${file.replace(":81b4", "")}${user}`,
+    `${head}${file.replace("600650", "")}${user}`, `${head}${file.replace(" -0600", "")}${user}`, `${head}${file}${user}`.replaceAll("\n", "\r\n")]) {
+    assert.equal(wslFingerprint(bad), undefined, JSON.stringify(bad));
+  }
 });
