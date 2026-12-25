@@ -7397,24 +7397,24 @@ export class ControlPlaneDb {
    * rollback are claimed too. A settlement whose session is already deleted left nothing to read. */
   private backfillForgeMergeClaims(): void {
     this.atomic(() => {
-      const claim = (snapshot: string, claimedAt: number, receiptDigest?: string) => {
-        const merge = parseJson<WorkflowDecisionView["resourceSnapshot"]>(snapshot);
-        if (merge?.category !== "pr_merge" ||
-            (receiptDigest !== undefined && forgeMergeReceiptDigest(merge) !== receiptDigest)) return;
-        this.claimForgeMerge(merge, claimedAt);
-      };
-      // Provider and enqueue receipts share this table; only a forge receipt matches its snapshot.
-      const received = this.db.prepare(`SELECT d.resource_snapshot AS snapshot, r.receipt_digest AS receipt, r.observed_at AS at
-        FROM workflow_decision_action_receipts r JOIN workflow_decisions d ON d.session_id=r.session_id
-        WHERE d.category='pr_merge' AND d.status='consumed'`).all() as Array<{ snapshot: string; receipt: string; at: number }>;
-      for (const row of received) claim(row.snapshot, row.at, row.receipt);
-      // A decision that was never armed left no receipt. Its own record shows the forge settled it.
-      const unarmed = this.db.prepare(`SELECT d.resource_snapshot AS snapshot, d.consumed_at AS at FROM workflow_decisions d
-        WHERE d.category='pr_merge' AND d.status='consumed' AND d.action_command_digest IS NULL AND d.consumed_at IS NOT NULL
-          AND (json_extract(d.forge_action,'$.outcome')='already_merged' OR EXISTS (SELECT 1 FROM governance_audit a
-            WHERE a.request_id=d.occurrence_id AND a.session_id=d.session_id AND a.outcome='consumed'
-              AND a.actor_id='workflow-decision-action-reconciliation'))`).all() as Array<{ snapshot: string; at: number }>;
-      for (const row of unarmed) claim(row.snapshot, row.at);
+      // A decision that was never armed left no receipt. Wollipog's own enqueue consumes one only by
+      // succeeding, so an `uncertain` or `in_progress` record, like `already_merged`, means the forge
+      // settled it; the audit tells the rest apart for as long as it is retained.
+      const consumed = this.db.prepare(`SELECT d.session_id AS sessionId, d.resource_snapshot AS snapshot,
+          COALESCE(d.consumed_at, d.created_at) AS at, d.action_command_digest IS NULL AND (
+            COALESCE(json_extract(d.forge_action,'$.outcome') IN ('already_merged','uncertain','in_progress'), 0) OR
+            EXISTS (SELECT 1 FROM governance_audit a WHERE a.request_id=d.occurrence_id AND a.session_id=d.session_id
+              AND a.outcome='consumed' AND a.actor_id='workflow-decision-action-reconciliation')) AS unarmedForge
+        FROM workflow_decisions d WHERE d.category='pr_merge' AND d.status='consumed'`)
+        .all() as Array<{ sessionId: string; snapshot: string; at: number; unarmedForge: number }>;
+      // Provider and enqueue receipts share the table; only a forge receipt matches its snapshot.
+      const receipt = this.db.prepare("SELECT 1 FROM workflow_decision_action_receipts WHERE session_id=? AND receipt_digest=?");
+      for (const row of consumed) {
+        const merge = parseJson<WorkflowDecisionView["resourceSnapshot"]>(row.snapshot);
+        if (merge?.category === "pr_merge" && (row.unarmedForge === 1 || receipt.get(row.sessionId, forgeMergeReceiptDigest(merge)))) {
+          this.claimForgeMerge(merge, row.at);
+        }
+      }
     });
   }
 
