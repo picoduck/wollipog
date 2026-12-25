@@ -89,19 +89,21 @@ function iconState(page: Page, variant: "Plain" | "Primary", name: "enabled" | "
 const SPINNERS = ["page", "recovery", ...VARIANTS] as const;
 
 /**
- * A spinner's arc (its top edge) and track (the other three), and the colour painted behind it: the
- * nearest ancestor's background that is not transparent.
+ * A spinner's arc (its top edge) and track (the other three), and the colour painted behind it: its
+ * own background, or else the nearest ancestor's, that is not transparent. `surface` first paints
+ * its parent in that system colour.
  */
-async function spinnerInk(spinner: Locator) {
-  return spinner.evaluate((element) => {
+async function spinnerInk(spinner: Locator, surface?: "Canvas" | "CanvasText") {
+  return spinner.evaluate((element, surface) => {
+    if (surface) element.parentElement!.style.setProperty("background-color", surface, "important");
     const style = getComputedStyle(element);
     let behind = "";
-    for (let node = element.parentElement; node && !behind; node = node.parentElement) {
+    for (let node: Element | null = element; node && !behind; node = node.parentElement) {
       const background = getComputedStyle(node).backgroundColor;
       if (!/^rgba\(.*, 0\)$/.test(background)) behind = background;
     }
     return { arc: style.borderTopColor, track: [style.borderRightColor, style.borderBottomColor, style.borderLeftColor], behind };
-  });
+  }, surface);
 }
 
 /** The WCAG contrast ratio of two opaque `rgb()` colours. */
@@ -183,11 +185,17 @@ for (const palette of ["dark", "light"] as const) {
       ...SPINNERS.map((name) => [name, page.locator(`[data-spinner="${name}"] .spinner`)] as const),
       ...(["Plain", "Primary"] as const).map((name) => [`${name} icon button`, iconState(page, name, "busy").locator(".spinner")] as const),
     ];
-    for (const [name, spinner] of spinners) {
-      const { arc, track, behind } = await spinnerInk(spinner);
-      expect(new Set(track).size, `${name}: the track is one colour`).toBe(1);
-      expect(contrast(arc, track[0]!), `${name}: arc ${arc} against track ${track[0]}`).toBeGreaterThanOrEqual(3);
-      expect(contrast(arc, behind), `${name}: arc ${arc} against ${behind}`).toBeGreaterThanOrEqual(3);
+    // A contrast theme may give buttons a dark fill on a light page or the reverse, and a button with
+    // no fill gains one under the pointer. The emulated palettes paint both alike, so the surface is
+    // also painted in each of the page's two colours: the arc has to show whatever is under it.
+    for (const surface of [undefined, "Canvas", "CanvasText"] as const) {
+      for (const [spinnerName, spinner] of spinners) {
+        const name = surface ? `${spinnerName} on ${surface}` : spinnerName;
+        const { arc, track, behind } = await spinnerInk(spinner, surface);
+        expect(new Set(track).size, `${name}: the track is one colour`).toBe(1);
+        expect(contrast(arc, track[0]!), `${name}: arc ${arc} against track ${track[0]}`).toBeGreaterThanOrEqual(3);
+        expect(contrast(arc, behind), `${name}: arc ${arc} against ${behind}`).toBeGreaterThanOrEqual(3);
+      }
     }
   });
 }
