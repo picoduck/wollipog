@@ -82,8 +82,9 @@ take the finding to the repository owner.
 
 1. **Check who can read your session.** Everything you write goes into its history, including the
    contents of a file you save. If people other than the owner can read the session, for example
-   because a team owns it, or if you cannot tell, do not write a report yet. Go to step 3 and ask the
-   owner where to put the details.
+   because a team owns it, or if you cannot tell, never write the report from this session, even
+   after the owner answers. Go to step 3 and ask the owner to have it written from a session that
+   only they can read.
 2. **Write the details down.** Include what `SECURITY.md` asks for and your reasons for the
    classification. Describe any credential you came across, but never include its value. Save them in
    a file that only the current user can read, outside every Git checkout, and give its path in the
@@ -96,9 +97,8 @@ take the finding to the repository owner.
    text can appear in a notification, and under Full Control it is also sent to the
    [Decision Model](../docs/decision-model.md), which may run on another provider.
 
-The file or message is where the details are kept until the owner acts. If you had to ask first, the
-only record until they answer is the work already in the session's history. Do not share or export
-the session.
+The file or message is where the details are kept until the owner acts. Until a report can be written,
+the only record is the work already in the session's history. Do not share or export the session.
 
 How to file the request depends on the session:
 
@@ -112,8 +112,9 @@ How to file the request depends on the session:
 - **Outside Wollipog:** use the harness's structured question tool.
 - **When the request is refused or there is no such tool:** end your turn by saying only that a
   private finding needs the owner's decision. A child's Orchestrator sees that and files the owner
-  request. If a root Orchestrator can use the campaign ledger, it also records a handoff to a person
-  in the same neutral words, adding a work item for it if there is none.
+  request. A Full Control root Orchestrator also adds a separate work item to the campaign ledger,
+  leaves it unfinished, and records a handoff to a person on it in the same neutral words. The owner
+  is told when the campaign settles. A handoff on a finished item does not tell them.
 
 If a request is cancelled before the owner answers, the session that filed it files a new one, with a
 new request ID, as soon as it runs again. If a child has ended, its Orchestrator files it. Do not
