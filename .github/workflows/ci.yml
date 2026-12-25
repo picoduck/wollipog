@@ -321,7 +321,9 @@ jobs:
     # and merge groups were cancelled after every test had passed (#3770). Each shard runs a quarter
     # of the same planned suite (scripts/node-test-plan.mjs deals every file to exactly one shard),
     # after #4459 measured suite growth and variable 14–18 minute steps with three shards.
-    # Four shards target about eleven minutes against each step's unchanged 18. The budget
+    # Four shards balance measured file costs (#5491); a positional deal with stale costs
+    # overran 18 minutes despite other shards finishing in 10–13. New files are spread evenly.
+    # See docs/ci-node-shards-2026-12-25.md for the replay and hosted measurements. The budget
     # covers every step's own bound, both video decoder install attempts included, plus a
     # five-minute allowance for the setup actions, so an overrun fails the step that caused it
     # instead of cancelling the job. `fail-fast` is off because the aggregator reads a cancelled job

@@ -1,0 +1,502 @@
+{
+  "version": 1,
+  "source": {
+    "repository": "picoduck/wollipog",
+    "method": "Median reported top-level costs from four complete December 21 suites; latest December 25 shard 1 overrides where available. Missing top-20 entries are not zero measurements.",
+    "runs": [
+      {
+        "runId": "50797540286",
+        "jobId": 156769858001,
+        "shard": 1,
+        "testedSha": "1160b0e4bc2c0dc7fd588448b65bb0adf0d6516a",
+        "nodeSeconds": 803.648
+      },
+      {
+        "runId": "50797540286",
+        "jobId": 156769858084,
+        "shard": 2,
+        "testedSha": "1160b0e4bc2c0dc7fd588448b65bb0adf0d6516a",
+        "nodeSeconds": 782.1
+      },
+      {
+        "runId": "50797540286",
+        "jobId": 156769858112,
+        "shard": 3,
+        "testedSha": "1160b0e4bc2c0dc7fd588448b65bb0adf0d6516a",
+        "nodeSeconds": 680.579
+      },
+      {
+        "runId": "50797540286",
+        "jobId": 156769857992,
+        "shard": 4,
+        "testedSha": "1160b0e4bc2c0dc7fd588448b65bb0adf0d6516a",
+        "nodeSeconds": 629.791
+      },
+      {
+        "runId": "50797606669",
+        "jobId": 156770372666,
+        "shard": 1,
+        "testedSha": "300f8dd5bbcdddf01a5f46a6c13409cf1e5f1647",
+        "nodeSeconds": 655.466
+      },
+      {
+        "runId": "50797606669",
+        "jobId": 156770372681,
+        "shard": 2,
+        "testedSha": "300f8dd5bbcdddf01a5f46a6c13409cf1e5f1647",
+        "nodeSeconds": 809.117
+      },
+      {
+        "runId": "50797606669",
+        "jobId": 156770372636,
+        "shard": 3,
+        "testedSha": "300f8dd5bbcdddf01a5f46a6c13409cf1e5f1647",
+        "nodeSeconds": 705.589
+      },
+      {
+        "runId": "50797606669",
+        "jobId": 156770372906,
+        "shard": 4,
+        "testedSha": "300f8dd5bbcdddf01a5f46a6c13409cf1e5f1647",
+        "nodeSeconds": 631.651
+      },
+      {
+        "runId": "50797713591",
+        "jobId": 156772339346,
+        "shard": 1,
+        "testedSha": "46207276661cd4f55886e474c9bfe7d4807d2df6",
+        "nodeSeconds": 962.05
+      },
+      {
+        "runId": "50797713591",
+        "jobId": 156772339258,
+        "shard": 2,
+        "testedSha": "46207276661cd4f55886e474c9bfe7d4807d2df6",
+        "nodeSeconds": 813.82
+      },
+      {
+        "runId": "50797713591",
+        "jobId": 156772339336,
+        "shard": 3,
+        "testedSha": "46207276661cd4f55886e474c9bfe7d4807d2df6",
+        "nodeSeconds": 885.113
+      },
+      {
+        "runId": "50797713591",
+        "jobId": 156772339585,
+        "shard": 4,
+        "testedSha": "46207276661cd4f55886e474c9bfe7d4807d2df6",
+        "nodeSeconds": 614.008
+      },
+      {
+        "runId": "50797768396",
+        "jobId": 156767929629,
+        "shard": 1,
+        "testedSha": "0ddf114ef76250e6ca536da8bf01d75f7ab05dda",
+        "nodeSeconds": 690.007
+      },
+      {
+        "runId": "50797768396",
+        "jobId": 156767929788,
+        "shard": 2,
+        "testedSha": "0ddf114ef76250e6ca536da8bf01d75f7ab05dda",
+        "nodeSeconds": 631.041
+      },
+      {
+        "runId": "50797768396",
+        "jobId": 156767929625,
+        "shard": 3,
+        "testedSha": "0ddf114ef76250e6ca536da8bf01d75f7ab05dda",
+        "nodeSeconds": 739.353
+      },
+      {
+        "runId": "50797768396",
+        "jobId": 156767929545,
+        "shard": 4,
+        "testedSha": "0ddf114ef76250e6ca536da8bf01d75f7ab05dda",
+        "nodeSeconds": 631.524
+      }
+    ],
+    "latestShard": {
+      "runId": 51751365741,
+      "jobId": 159987021917,
+      "shard": 1,
+      "testedSha": "afc7d4af62210617667274fa56a1da276bcecd6f",
+      "partial": true
+    }
+  },
+  "slowestFiles": [
+    {
+      "file": "apps/control-plane/src/sessions.test.ts",
+      "durationMs": 714816.0871669997
+    },
+    {
+      "file": "apps/control-plane/src/runner-channel.integration.test.ts",
+      "durationMs": 406962.090515
+    },
+    {
+      "file": "apps/control-plane/src/prepared-media-session-delegated.integration.test.ts",
+      "durationMs": 300337.1726495001
+    },
+    {
+      "file": "apps/control-plane/src/full-control-launch-route.test.ts",
+      "durationMs": 278264.6567010002
+    },
+    {
+      "file": "apps/control-plane/src/campaign-issue-authority.test.ts",
+      "durationMs": 274611.384364
+    },
+    {
+      "file": "apps/control-plane/src/db.test.ts",
+      "durationMs": 240222.720648
+    },
+    {
+      "file": "apps/runner/src/session-manager-location-switch-setup.test.ts",
+      "durationMs": 209298.9086604999
+    },
+    {
+      "file": "apps/control-plane/src/prepared-media-session-integration.test.ts",
+      "durationMs": 179185.15197950008
+    },
+    {
+      "file": "apps/runner/src/worktree.test.ts",
+      "durationMs": 147142.876422
+    },
+    {
+      "file": "apps/runner/src/provider-home-lease-checkpoint.test.ts",
+      "durationMs": 146809.823407
+    },
+    {
+      "file": "apps/control-plane/src/archived-history-retention.size.test.ts",
+      "durationMs": 103348.641466
+    },
+    {
+      "file": "apps/runner/src/control-plane-runner-pipeline.integration.test.ts",
+      "durationMs": 94502.93820300001
+    },
+    {
+      "file": "apps/web/src/components/UsageView.dom.test.tsx",
+      "durationMs": 91096.48165499998
+    },
+    {
+      "file": "apps/control-plane/src/review-sessions.test.ts",
+      "durationMs": 90219.54562049996
+    },
+    {
+      "file": "apps/runner/src/antigravity-update-matrix.test.ts",
+      "durationMs": 81922.67534500001
+    },
+    {
+      "file": "apps/control-plane/src/session-tool-call-counter.test.ts",
+      "durationMs": 78955.72946799999
+    },
+    {
+      "file": "apps/control-plane/src/campaign-recovery.integration.test.ts",
+      "durationMs": 76856.57730499998
+    },
+    {
+      "file": "scripts/workflow-ci-routing.test.mjs",
+      "durationMs": 74089.81801450001
+    },
+    {
+      "file": "apps/runner/src/provider-home-lease.test.ts",
+      "durationMs": 72614.56420100003
+    },
+    {
+      "file": "apps/control-plane/src/campaign-follow-up-limit-route.integration.test.ts",
+      "durationMs": 72494.350446
+    },
+    {
+      "file": "apps/runner/src/provider-home-retirement-state.test.ts",
+      "durationMs": 70008.38761949999
+    },
+    {
+      "file": "apps/runner/src/policy-hook-mode-switch.integration.test.ts",
+      "durationMs": 64013.6471765
+    },
+    {
+      "file": "apps/control-plane/src/registration-reconciliation.test.ts",
+      "durationMs": 62517.323588499996
+    },
+    {
+      "file": "apps/runner/src/discovery/probe-worker.test.ts",
+      "durationMs": 60265.799190000005
+    },
+    {
+      "file": "apps/runner/src/provider-home-lease-async.test.ts",
+      "durationMs": 50739.070730499996
+    },
+    {
+      "file": "apps/runner/src/provider-home-lease-portable.test.ts",
+      "durationMs": 46532.025509
+    },
+    {
+      "file": "apps/control-plane/src/ui-route.integration.test.ts",
+      "durationMs": 46063.248037
+    },
+    {
+      "file": "apps/control-plane/src/campaign-budget.test.ts",
+      "durationMs": 45812.78695400001
+    },
+    {
+      "file": "apps/web/src/desktop-bundle.test.ts",
+      "durationMs": 45028.617652999994
+    },
+    {
+      "file": "apps/control-plane/src/claude-cost-recovery.test.ts",
+      "durationMs": 44330.7035335
+    },
+    {
+      "file": "apps/control-plane/src/wal-checkpointer.test.ts",
+      "durationMs": 44117.705682
+    },
+    {
+      "file": "apps/runner/src/antigravity-managed-install.test.ts",
+      "durationMs": 43839.54236300001
+    },
+    {
+      "file": "apps/runner/src/provider-home-lease-heartbeat.test.ts",
+      "durationMs": 42548.449456999995
+    },
+    {
+      "file": "apps/runner/src/provider-home-lease-retirement.test.ts",
+      "durationMs": 40523.233605
+    },
+    {
+      "file": "apps/web/src/js-floor.test.ts",
+      "durationMs": 39824.6150505
+    },
+    {
+      "file": "apps/control-plane/src/automations.test.ts",
+      "durationMs": 39272.81518600002
+    },
+    {
+      "file": "scripts/workflow-ci-aggregation.test.mjs",
+      "durationMs": 37971.108662
+    },
+    {
+      "file": "apps/runner/src/discovery/probe-worker.wsl.test.ts",
+      "durationMs": 33797.628812999996
+    },
+    {
+      "file": "apps/runner/src/session-manager-resume.test.ts",
+      "durationMs": 32569.898181
+    },
+    {
+      "file": "apps/runner/src/provider-home-lease-io.test.ts",
+      "durationMs": 31385.3247975
+    },
+    {
+      "file": "apps/control-plane/src/campaign-handoffs.integration.test.ts",
+      "durationMs": 30579.381499
+    },
+    {
+      "file": "apps/runner/src/provider-home-lease-upgrade.test.ts",
+      "durationMs": 30297.985354000004
+    },
+    {
+      "file": "apps/runner/src/memory-cache-bounds.test.ts",
+      "durationMs": 29577.208604
+    },
+    {
+      "file": "apps/control-plane/src/scheduled-campaigns.test.ts",
+      "durationMs": 29386.516217999997
+    },
+    {
+      "file": "apps/control-plane/src/video-evidence-preparation.test.ts",
+      "durationMs": 29299.4123695
+    },
+    {
+      "file": "apps/control-plane/src/archived-history-retention.test.ts",
+      "durationMs": 28174.591381000006
+    },
+    {
+      "file": "apps/control-plane/src/campaign-authority.test.ts",
+      "durationMs": 28128.388116000002
+    },
+    {
+      "file": "apps/control-plane/src/instance-route.integration.test.ts",
+      "durationMs": 27950.416166000003
+    },
+    {
+      "file": "apps/web/src/components/SessionDetail.transcript-recovery.dom.test.tsx",
+      "durationMs": 26842.898451499997
+    },
+    {
+      "file": "apps/runner/src/runner-test-home.integration.test.ts",
+      "durationMs": 25241.781825
+    },
+    {
+      "file": "apps/runner/src/codex-probe-boundary.test.ts",
+      "durationMs": 24774.027871500002
+    },
+    {
+      "file": "apps/web/src/components/SessionDetail.composer-focus.dom.test.tsx",
+      "durationMs": 24288.31792749999
+    },
+    {
+      "file": "apps/runner/src/session-manager-worktree-continuation.test.ts",
+      "durationMs": 23989.919186500003
+    },
+    {
+      "file": "apps/control-plane/src/campaign-maintenance-history.integration.test.ts",
+      "durationMs": 23959.362312999998
+    },
+    {
+      "file": "scripts/browser-shards.test.mjs",
+      "durationMs": 23790.947926499997
+    },
+    {
+      "file": "apps/runner/src/wsl-skills-helper.test.ts",
+      "durationMs": 23510.272679999995
+    },
+    {
+      "file": "apps/runner/src/managed-worktree-sandbox.integration.test.ts",
+      "durationMs": 23405.371442999996
+    },
+    {
+      "file": "scripts/ci-pr-browser-inventory.test.mjs",
+      "durationMs": 22764.439112
+    },
+    {
+      "file": "apps/web/src/components/CampaignStatusPanel.dom.test.tsx",
+      "durationMs": 22491.935720499998
+    },
+    {
+      "file": "apps/control-plane/src/full-control-standing-response.integration.test.ts",
+      "durationMs": 22351.523337499995
+    },
+    {
+      "file": "apps/control-plane/src/campaign-locations-route.integration.test.ts",
+      "durationMs": 21849.5304245
+    },
+    {
+      "file": "apps/web/src/components/SideChatPanel.states.dom.test.tsx",
+      "durationMs": 21703.8714065
+    },
+    {
+      "file": "apps/runner/src/antigravity-setup.test.ts",
+      "durationMs": 21267.639624000003
+    },
+    {
+      "file": "apps/runner/src/wsl-skill-adoption.test.ts",
+      "durationMs": 20895.436672000007
+    },
+    {
+      "file": "apps/runner/src/session-manager-campaign-slot-proof.test.ts",
+      "durationMs": 20873.981907499998
+    },
+    {
+      "file": "apps/control-plane/src/campaign-merge-dependencies.integration.test.ts",
+      "durationMs": 20729.575267
+    },
+    {
+      "file": "apps/runner/src/manual-skill-connection.integration.test.ts",
+      "durationMs": 20650.873470000002
+    },
+    {
+      "file": "apps/control-plane/src/full-control-acceptance.integration.test.ts",
+      "durationMs": 20358.783185
+    },
+    {
+      "file": "apps/control-plane/src/campaign-decision-checks.test.ts",
+      "durationMs": 20298.527687000005
+    },
+    {
+      "file": "apps/runner/src/shell-manager.test.ts",
+      "durationMs": 20199.967024
+    },
+    {
+      "file": "scripts/harness-assumptions.test.mjs",
+      "durationMs": 20150.198407000003
+    },
+    {
+      "file": "apps/control-plane/src/assistant-thread-credential.test.ts",
+      "durationMs": 19888.1245355
+    },
+    {
+      "file": "apps/runner/src/policy-hook-credential-reregistration.integration.test.ts",
+      "durationMs": 19762.789356999998
+    },
+    {
+      "file": "apps/runner/src/full-control-runner-access.integration.test.ts",
+      "durationMs": 19758.802345
+    },
+    {
+      "file": "apps/control-plane/src/campaign-issue-scope-seed.test.ts",
+      "durationMs": 19518.187831499996
+    },
+    {
+      "file": "apps/runner/src/review-sessions.test.ts",
+      "durationMs": 19218.850148
+    },
+    {
+      "file": "apps/control-plane/src/decision-kinds-migrated.test.ts",
+      "durationMs": 19007.458216
+    },
+    {
+      "file": "apps/control-plane/src/automation-creation.test.ts",
+      "durationMs": 18834.2799105
+    },
+    {
+      "file": "apps/control-plane/src/credential-screen.test.ts",
+      "durationMs": 18307.3036665
+    },
+    {
+      "file": "apps/control-plane/src/decision-runtime.test.ts",
+      "durationMs": 18260.52777
+    },
+    {
+      "file": "apps/control-plane/src/campaign-concurrency-release.test.ts",
+      "durationMs": 18036.711399
+    },
+    {
+      "file": "apps/control-plane/src/shell-registry.test.ts",
+      "durationMs": 17911.221988
+    },
+    {
+      "file": "apps/web/src/stylesheet-guardrails.test.ts",
+      "durationMs": 17810.6798535
+    },
+    {
+      "file": "apps/control-plane/src/session-list.test.ts",
+      "durationMs": 17442.6640295
+    },
+    {
+      "file": "apps/control-plane/src/owner-question.test.ts",
+      "durationMs": 17045.791268999998
+    },
+    {
+      "file": "apps/runner/src/session-manager-fork.integration.test.ts",
+      "durationMs": 16788.881801
+    },
+    {
+      "file": "apps/control-plane/src/projects.db.test.ts",
+      "durationMs": 16633.334799999997
+    },
+    {
+      "file": "apps/control-plane/src/video-validation-runs.integration.test.ts",
+      "durationMs": 16404.441921
+    },
+    {
+      "file": "apps/runner/src/provider-login.test.ts",
+      "durationMs": 16310.898857
+    },
+    {
+      "file": "apps/runner/src/session-manager-location-switch.test.ts",
+      "durationMs": 15842.264174000007
+    },
+    {
+      "file": "apps/web/src/components/SkillsView.dom.test.tsx",
+      "durationMs": 14970.778846
+    },
+    {
+      "file": "apps/web/src/components/InboxView.dom.test.tsx",
+      "durationMs": 14032.819279000001
+    },
+    {
+      "file": "apps/web/src/components/ArchivedSessionsView.dom.test.tsx",
+      "durationMs": 12914.474371
+    }
+  ]
+}

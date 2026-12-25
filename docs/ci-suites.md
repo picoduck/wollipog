@@ -9,6 +9,13 @@ activation requires separate assurance-policy review.
 
 ## Commands and Inventory
 
+The full Node suite is allocated across four hosted jobs using
+[measured file costs](ci-node-shards-2026-12-25.md). The planner assigns measured
+files in descending cost to the least-loaded shard and distributes unmeasured
+files evenly. Discovery and fast/remaining membership are unchanged; all files
+still run once, including newly added tests. Scheduling estimates do not certify
+hosted runtime or authorize reduced coverage.
+
 ```sh
 pnpm check:fast                         # Candidate portable fast contract
 pnpm check:full                         # Complete portable regression contract

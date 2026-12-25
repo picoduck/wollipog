@@ -48,7 +48,7 @@ test("the largest measured costs run first without changing membership or worker
   for (const file of profile.fastFiles) assert.ok(files.includes(file), `stale fast-file entry: ${file}`);
 });
 
-test("CI shards partition the planned suite exactly and spread the measured long files (#3770)", async () => {
+test("CI shards partition every planned suite exactly, including new unmeasured files", async () => {
   const files = await discoverNodeTests();
   for (const suite of ["full", "fast", "remaining"]) for (const total of [1, 2, 3, 4, 5]) {
     const planned = planNodeTests(files, suite);
@@ -57,18 +57,25 @@ test("CI shards partition the planned suite exactly and spread the measured long
     assert.deepEqual(shards.flat().sort(), [...planned].sort(), `${suite} ${total}: union must equal the plan`);
     assert.equal(new Set(shards.flat()).size, planned.length, `${suite} ${total}: shards must be disjoint`);
     for (const shard of shards) assert.deepEqual(shard, planned.filter((file) => shard.includes(file)));
-    const sizes = shards.map((shard) => shard.length);
-    assert.ok(Math.max(...sizes) - Math.min(...sizes) <= 1, `${suite} ${total}: file counts must stay balanced`);
+    const measured = new Set(schedulingProfile.slowestFiles.map(row => row.file));
+    const sizes = shards.map((shard) => shard.filter(file => !measured.has(file)).length);
+    assert.ok(Math.max(...sizes) - Math.min(...sizes) <= 1, `${suite} ${total}: unmeasured files must stay balanced`);
   }
-  // Dealt back and forth, the measured files of each round of 2n alternate direction.
   const measured = schedulingProfile.slowestFiles.map((row) => row.file);
-  assert.deepEqual(shardNodeTests(measured, "1/3"), measured.filter((_, i) => [0, 5].includes(i % 6)));
-  assert.deepEqual(shardNodeTests(measured, "3/3"), measured.filter((_, i) => [2, 3].includes(i % 6)));
+  const newFiles = ["new-a.test.ts", "new-b.test.ts", "new-c.test.ts", "new-d.test.ts"];
+  for (const total of [1, 2, 4, 6]) {
+    const plan = planNodeTests([...measured, ...newFiles]);
+    const shards = Array.from({ length: total }, (_, i) => shardNodeTests(plan, `${i + 1}/${total}`));
+    assert.deepEqual(shards.flat().sort(), [...plan].sort());
+    assert.deepEqual(shards, Array.from({ length: total }, (_, i) => shardNodeTests(plan, `${i + 1}/${total}`)), "deterministic allocation");
+    assert.deepEqual(shards.map(shard => shard.filter(file => newFiles.includes(file))),
+      Array.from({ length: total }, (_, i) => newFiles.filter((_, n) => n % total === i)));
+  }
   for (const shard of [undefined, "", "0/3", "4/3", "1/0", "1", "-1/3", "1/3/3", "a/3", "01/3"])
     assert.throws(() => shardNodeTests(measured, shard), /Invalid Node test shard/, String(shard));
 });
 
-test("refreshed CI costs spread the observed slow files across four shards (#4459)", async () => {
+test("measured-load allocation removes the dominant-file imbalance across four shards", async () => {
   const files = await discoverNodeTests();
   const costs = new Map(schedulingProfile.slowestFiles.map(row => [row.file, row.durationMs]));
   assert.equal(costs.size, schedulingProfile.slowestFiles.length);
@@ -78,11 +85,21 @@ test("refreshed CI costs spread the observed slow files across four shards (#445
   }
   const loads = (plan, total) => Array.from({ length: total }, (_, i) => shardNodeTests(plan, `${i + 1}/${total}`)
     .reduce((sum, file) => sum + (costs.get(file) ?? 0), 0));
-  const oldCosts = new Map(profile.slowestFiles.map(row => [row.file, row.durationMs]));
+  const oldProfile = JSON.parse(readFileSync("docs/ci-node-profile-shards-2026-11-10.json", "utf8"));
+  const oldCosts = new Map(oldProfile.slowestFiles.map(row => [row.file, row.durationMs]));
   const previous = [...files].sort((a, b) => (oldCosts.get(b) ?? 0) - (oldCosts.get(a) ?? 0) || a.localeCompare(b, "en"));
-  const before = loads(previous, 3), after = loads(planNodeTests(files), 4);
-  assert.ok(Math.max(...after) - Math.min(...after) < 200_000, `measured load imbalance: ${after}`);
+  const snake = (plan, i) => plan.filter((_, n) => (n % 8 < 4 ? n % 8 : 7 - n % 8) === i);
+  const before = Array.from({ length: 4 }, (_, i) => snake(previous, i).reduce((sum, file) => sum + (costs.get(file) ?? 0), 0));
+  const after = loads(planNodeTests(files), 4);
+  assert.ok(Math.max(...after) - Math.min(...after) < 20_000, `measured load imbalance: ${after}`);
   assert.ok(Math.max(...after) < Math.max(...before) * 0.85, `expected improvement over ${before}`);
+  // Allocation is based on measured cost even if a caller supplies a different order; each
+  // returned shard still preserves that caller's execution order.
+  const reversed = [...planNodeTests(files)].reverse();
+  for (let i = 1; i <= 4; i++) {
+    const expected = shardNodeTests(planNodeTests(files), `${i}/4`).filter(file => costs.has(file)).sort();
+    assert.deepEqual(shardNodeTests(reversed, `${i}/4`).filter(file => costs.has(file)).sort(), expected);
+  }
 });
 
 const runner = pathToFileURL(resolve("scripts/test-node.mjs")).href;
