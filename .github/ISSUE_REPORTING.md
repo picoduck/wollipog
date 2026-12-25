@@ -68,15 +68,52 @@ An agent can tell whose account it is using with
 `gh repo view picoduck/wollipog --json viewerPermission`. `ADMIN`, `MAINTAIN` or `WRITE` means a
 maintainer's account. If the command fails, assume a maintainer's account.
 
-**Route for an agent under a maintainer's account:** hand the finding to the owner, as described
-below. Do not use the link in `SECURITY.md`: GitHub answered a private report from a repository
-admin's account with HTTP 403 ([#4685](https://github.com/picoduck/wollipog/issues/4685)).
+**Route for an agent under a maintainer's account:** with `ADMIN`, file a draft repository advisory.
+This was tried from a repository admin's account on 2026-12-25. It was not tried with `MAINTAIN` or
+`WRITE`, so with those, or if you cannot tell, hand the finding to the owner. Do not use the link in
+`SECURITY.md`: GitHub answered a private report from a repository admin's account with HTTP 403
+([#4685](https://github.com/picoduck/wollipog/issues/4685)).
+
+### File a Draft Advisory
+
+Only the repository's admins and security managers, and people added to the draft, can read it. Your
+harness's own approval prompts still apply.
+
+1. **Write the details down** as step 1 of
+   [Hand the Finding to the Owner](#hand-the-finding-to-the-owner) describes, in a file with this
+   shape. If that step does not let you save a file, hand the finding to the owner instead.
+
+   ```json
+   {
+     "summary": "<title>",
+     "description": "<details>",
+     "severity": "<low, medium, high or critical>",
+     "vulnerabilities": [{ "package": { "ecosystem": "other", "name": "wollipog" } }]
+   }
+   ```
+
+2. **Create the draft** from that file. Never put the details on the command line.
+
+   ```bash
+   gh api --method POST repos/picoduck/wollipog/security-advisories \
+     --input <private-file> --jq '.ghsa_id, .state'
+   ```
+
+3. **Read it back** with
+   `gh api repos/picoduck/wollipog/security-advisories/<ghsa-id> --jq .state` and confirm that it
+   says `draft`. After an unclear response, look for the draft among the repository's advisories
+   before trying again, so that there is only one.
+4. **Tell the owner.** Follow steps 2 to 4 of
+   [Hand the Finding to the Owner](#hand-the-finding-to-the-owner), with the same neutral request.
+5. **Leave it as a draft.** Publishing it, requesting a CVE, adding people and closing it are the
+   owner's decisions.
 
 ### Hand the Finding to the Owner
 
-Do this also whenever a private route refuses you. Do not try another account, token or endpoint, or
-ask for wider access. The owner is the person whose account you are using. If they cannot decide for
-the repository, they take the finding to the repository owner.
+Do this also whenever GitHub or your harness's permission check refuses a private route. Do not try
+another account, token or endpoint, or ask for wider access. The owner is the person whose account
+you are using. If they cannot decide for the repository, they take the finding to the repository
+owner.
 
 1. **Write the details down privately.** Include what `SECURITY.md` asks for and your reasons for the
    classification, but never the value of a credential. Save them in a file that only the current
