@@ -606,6 +606,23 @@ test("a subagent's request is judged from the placeless directory too (#1361)", 
   assert.deepEqual(await deniedRequests(run), ["sub-absolute-rm", "sub-absolute-cd-then-relative"]);
 });
 
+test("a control-channel refusal names the subagent by the id its frame carries (#1739)", async (t) => {
+  for (const args of [[], provision(tempDir(t), "named-1", "default", { protections: PROTECTIONS })]) {
+    const run = launch(args, "default", PROTECTIONS);
+    t.after(() => run.driver.dispose());
+    requestBash(run, "main", `rm -rf ${WORKTREE}`);
+    requestBash(run, "sub", `rm -rf ${WORKTREE}`, true);
+    assert.deepEqual(await deniedRequests(run), ["main", "sub"]);
+    const messages = run.writes.join("").split("\n").filter(Boolean)
+      .map((line) => (JSON.parse(line) as { response?: { response?: { message?: string } } }).response?.response?.message)
+      .filter((message) => message !== undefined);
+    assert.deepEqual(messages, [
+      MANAGED_WORKTREE_REFUSAL,
+      `${MANAGED_WORKTREE_REFUSAL} This call came from a subagent (id "a1234567890abcdef").`,
+    ]);
+  }
+});
+
 test("a mediated launch has no hook, so it keeps the session-directory check entirely", async (t) => {
   // Known limit: here `cd ..` from a subdirectory is still refused, as before #1333 — for a
   // subagent's request as much as for a top-level one, because nothing else has judged either.

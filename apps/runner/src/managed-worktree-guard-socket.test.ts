@@ -133,6 +133,35 @@ test("the socket judges a Codex apply_patch exactly as the file transport does",
   assert.ok(unparseable.stderr.includes("Wollipog could not inspect this tool call"));
 });
 
+test("a refusal names the subagent over the socket, and when the runner cannot be reached (#1739)", { skip: !POSIX }, async () => {
+  const { root, configDir, host } = fixture();
+  writeManagedWorktreeGuardProtections(claudeHookSessionProtectionsPath(configDir, "s_one"), [
+    { worktreePath: "/trees/one", repoPath: "/repo" },
+  ]);
+  const socket = await host.ensure("s_one");
+  const named = ' This call came from a subagent (type "Explore", id "a1").';
+  const call = (command: unknown, fields: Record<string, unknown> = { agent_id: "a1", agent_type: "Explore" }) =>
+    JSON.stringify({ hook_event_name: "PreToolUse", tool_name: "Bash", cwd: "/work", tool_input: { command }, ...fields });
+  const remove = quote(["git", "worktree", "remove", "/trees/one"]);
+
+  const denied = await runCli(["--guard-socket", socket], call(remove));
+  assert.equal(denied.code, 0);
+  assert.equal(JSON.parse(denied.stdout).hookSpecificOutput.permissionDecisionReason, `${MANAGED_WORKTREE_REFUSAL}${named}`);
+  const blocked = await runCli(["--guard-socket", socket], call(7));
+  assert.equal(blocked.code, 2);
+  assert.ok(blocked.stderr.endsWith(`so it was not run.${named}\n`), blocked.stderr);
+  assert.deepEqual(await runCli(["--guard-socket", socket], call("git status")), { stdout: "", stderr: "", code: 0 });
+
+  // Refusals the sidecar writes itself, with no runner to judge the call.
+  for (const argv of [["--guard-socket", join(root, "no-such.sock")], ["--guard-socket"], []]) {
+    const mainAgent = await runCli(argv, call("git status", {}));
+    const subagent = await runCli(argv, call("git status"));
+    assert.equal(mainAgent.code, 2);
+    assert.ok(!mainAgent.stderr.includes("subagent"), mainAgent.stderr);
+    assert.deepEqual(subagent, { ...mainAgent, stderr: `${mainAgent.stderr.trimEnd()}${named}\n` });
+  }
+});
+
 test("the socket refuses Claude Edit and Write against protected Git state", { skip: !POSIX }, async () => {
   const { configDir, host } = fixture();
   writeManagedWorktreeGuardProtections(claudeHookSessionProtectionsPath(configDir, "s_one"), [
