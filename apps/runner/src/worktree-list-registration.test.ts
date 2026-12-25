@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile as callbackExecFile } from "node:child_process";
-import { chmodSync, mkdtempSync, mkdirSync, rmSync, writeFileSync, readFileSync, readdirSync } from "node:fs";
+import { chmodSync, closeSync, constants, mkdtempSync, mkdirSync, openSync, rmSync, writeFileSync, readFileSync, readdirSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -39,8 +39,10 @@ test("createWorktree survives an actual pool registration held with empty common
     mkdirSync(bin);
     const wrapper = join(bin, "git");
     writeFileSync(wrapper, `#!${process.execPath}
-const {spawnSync} = require('node:child_process');
-const {writeFileSync, readFileSync, existsSync} = require('node:fs');
+const {spawn} = require('node:child_process');
+const {writeFileSync, readFileSync, existsSync, rmSync} = require('node:fs');
+const record = ${JSON.stringify(root)} + '/git-process-' + process.pid;
+writeFileSync(record, '');
 const args = process.argv.slice(2);
 if (args.includes('list')) {
   writeFileSync(${JSON.stringify(join(root, "list-env"))}, JSON.stringify({LC_ALL:process.env.LC_ALL, LANGUAGE:process.env.LANGUAGE}));
@@ -50,12 +52,24 @@ if (args.includes('list')) {
   if (count === 2) writeFileSync(${JSON.stringify(join(root, "retry"))}, '1');
 }
 const poolAdd = args.includes('add') && args.includes('--detach');
-const result = spawnSync(${JSON.stringify(realGit)}, args, {encoding:'utf8', env: {...process.env,
-  ...(poolAdd ? {LD_PRELOAD:${JSON.stringify(library)}, WOLLIPOG_TEST_COMMONDIR_GATE:${JSON.stringify(root)}} : {})}});
-if (args.includes('list') && result.status !== 0 && (process.env.LC_ALL !== 'C' || process.env.LANGUAGE !== 'C')) {
-  result.stderr = 'fatal: Lesen von commondir fehlgeschlagen: Erfolg\\n';
+if (args.includes('list') && (process.env.LC_ALL !== 'C' || process.env.LANGUAGE !== 'C')) {
+  process.stderr.write('fatal: Lesen von commondir fehlgeschlagen: Erfolg\\n');
+  rmSync(record, {force:true});
+  process.exit(128);
 }
-process.stdout.write(result.stdout || ''); process.stderr.write(result.stderr || ''); process.exit(result.status ?? 1);
+const child = spawn(${JSON.stringify(realGit)}, args, {stdio:'inherit', detached:true, env: {...process.env,
+  ...(poolAdd ? {LD_PRELOAD:${JSON.stringify(library)}, WOLLIPOG_TEST_COMMONDIR_GATE:${JSON.stringify(root)}} : {})}});
+if (child.pid) writeFileSync(record, String(child.pid));
+const killGroup = () => { if (child.pid) { try { process.kill(-child.pid, 'SIGKILL'); } catch {} } };
+const timeout = setTimeout(killGroup, 10000);
+process.on('SIGTERM', killGroup);
+process.on('SIGINT', killGroup);
+child.on('error', () => { process.exitCode = 1; });
+child.on('close', code => {
+  clearTimeout(timeout);
+  rmSync(record, {force:true});
+  process.exitCode = code ?? 1;
+});
 `);
     chmodSync(wrapper, 0o755);
     process.env.PATH = `${bin}:${previousPath}`;
@@ -89,11 +103,28 @@ process.stdout.write(result.stdout || ''); process.stderr.write(result.stderr ||
     await warming;
     assert.equal(pool.readyCount(repo), 1);
     assert.deepEqual(JSON.parse(readFileSync(join(root, "list-env"), "utf8")), { LC_ALL: "C", LANGUAGE: "C" });
+    assert.deepEqual(readdirSync(root).filter(name => name.startsWith("git-process-")), [], "all Git wrappers and children have settled");
   } finally {
-    if (held) writeFileSync(join(root, "release"), "1");
-    if (checkoutHeld) writeFileSync(join(root, "checkout-release"), "1");
+    // A failed/timed-out Git may already be gone: teardown must not wait for a FIFO reader.
+    for (const name of [...(held ? ["release"] : []), ...(checkoutHeld ? ["checkout-release"] : [])]) {
+      let fd: number | undefined;
+      try {
+        fd = openSync(join(root, name), constants.O_WRONLY | constants.O_NONBLOCK);
+        writeSync(fd, "1");
+      } catch { /* no reader remains; process-group cleanup below still runs */ }
+      finally { if (fd !== undefined) closeSync(fd); }
+    }
     reads.abort();
     process.env.PATH = previousPath;
+    // A production timeout can SIGKILL a wrapper before its cleanup runs. Reap any recorded
+    // Git process group and the wrapper itself, including a wrapper still blocked on a FIFO.
+    for (const record of readdirSync(root).filter(name => name.startsWith("git-process-"))) {
+      let childPid = 0;
+      try { childPid = Number(readFileSync(join(root, record), "utf8")); }
+      catch { continue; /* the wrapper completed and removed its record */ }
+      if (childPid > 0) { try { process.kill(-childPid, "SIGKILL"); } catch {} }
+      try { process.kill(Number(record.slice("git-process-".length)), "SIGKILL"); } catch {}
+    }
     await warming;
     await pool.shutdown();
     rmSync(root, { recursive: true, force: true });
