@@ -37,12 +37,14 @@ import { mkdir, rm, statfs } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { AgentContext } from "@wollipog/protocol";
 import { runContextCommand } from "./context-command.js";
+import type { RefDeletionLockJournal } from "./worktree-ref-deletion.js";
 
 const NATIVE_CONTEXT: AgentContext = { kind: "native" };
 const MIN_FREE_BYTES = 512 * 1024 * 1024;
 const SLOT_META_SUFFIX = ".meta.json";
 
 export interface WorktreePoolOptions {
+  refDeletionLocks?: RefDeletionLockJournal;
   dataDir: string;
   maxSlotsPerRepo?: number;
   maxTotalSlots?: number;
@@ -147,6 +149,7 @@ async function gitNative(cwd: string, args: string[], timeoutMs = 30_000, signal
 }
 
 export class WorktreePool {
+  private readonly refDeletionLocks?: RefDeletionLockJournal;
   readonly poolRoot: string;
   private readonly maxSlotsPerRepo: number;
   private readonly maxTotalSlots: number;
@@ -168,6 +171,7 @@ export class WorktreePool {
   private pendingCleanup = new Set<Promise<void>>();
 
   constructor(options: WorktreePoolOptions) {
+    this.refDeletionLocks = options.refDeletionLocks;
     this.poolRoot = join(resolve(options.dataDir), "worktree-pool");
     this.maxTotalSlots = Math.max(1, options.maxTotalSlots ?? 4);
     this.maxSlotsPerRepo = Math.max(1, Math.min(options.maxSlotsPerRepo ?? 2, this.maxTotalSlots));
@@ -177,6 +181,13 @@ export class WorktreePool {
     this.statfsFn = options.statfsFn ?? statfs;
     this.log = options.log ?? (() => {});
     this.onWarmSettled = options.onWarmSettled;
+  }
+
+  private checkoutGit(commonGitDir: string, cwd: string, args: string[], timeoutMs = 30_000,
+    commandSignal?: AbortSignal): Promise<string> {
+    const run = () => gitNative(cwd, args, timeoutMs, commandSignal);
+    return this.refDeletionLocks
+      ? this.refDeletionLocks.runGitStep(commonGitDir, run, this.abortController.signal) : run();
   }
 
   /** Total ready slots currently held in memory across all repositories. */
@@ -501,8 +512,8 @@ export class WorktreePool {
         return;
       }
       try {
-        await gitNative(
-          repoPath,
+        await this.checkoutGit(
+          gitCommonDir, repoPath,
           ["-c", "checkout.workers=0", "worktree", "add", "--detach", "-q", slotPath, targetCommit],
           120_000,
           this.abortController.signal,
@@ -583,7 +594,8 @@ export class WorktreePool {
       if (this.disposed) return;
       const slots = this.readyByRepo.get(slot.repoKey);
       if (!slots || !slots.includes(slot)) return;
-      const promise = gitNative(slot.path, ["update-index", "-q", "--refresh"], 30_000, this.abortController.signal)
+      const promise = this.checkoutGit(slot.gitCommonDir, slot.path, ["update-index", "-q", "--refresh"],
+        30_000, this.abortController.signal)
         .then(() => undefined, () => undefined);
       slot.refreshPromise = promise;
       void promise.finally(() => {
@@ -751,7 +763,7 @@ export class WorktreePool {
         // where `reconcileOrphans()` cleans it up.
         const exactCommitHit = slotHead === params.targetCommit;
         if (!exactCommitHit) {
-          await gitNative(slot.path, ["-c", "checkout.workers=0", "checkout", "-q", "--detach", params.targetCommit], 120_000);
+          await this.checkoutGit(slot.gitCommonDir, slot.path, ["-c", "checkout.workers=0", "checkout", "-q", "--detach", params.targetCommit], 120_000);
           const updatedHead = (await gitNative(slot.path, ["rev-parse", "--verify", "HEAD^{commit}"], 15_000)).trim();
           if (updatedHead !== params.targetCommit) {
             throw new Error(`claimed worktree HEAD ${updatedHead} did not match verified base commit ${params.targetCommit}`);
@@ -784,7 +796,7 @@ export class WorktreePool {
           // `branch -f --no-track`, which atomically enforces every existing worktree branch
           // reservation (checked-out HEADs, merge/apply rebases, `rebase --update-refs` queues,
           // and bisects); unborn orphan branches are already refused immediately above.
-          await gitNative(slot.path, ["branch", "-f", "--no-track", "--", params.branch, params.targetCommit], 30_000);
+          await this.checkoutGit(slot.gitCommonDir, slot.path, ["branch", "-f", "--no-track", "--", params.branch, params.targetCommit]);
         }
 
         // Before attaching HEAD on `slot.path`, re-check `worktree list` while `slot.path` is still
@@ -805,14 +817,14 @@ export class WorktreePool {
 
         // Attach HEAD to `branchRef` while still at `slot.path` (slot's tree is already verified at
         // `targetCommit`), then stamp any rollback proof (#4209) before `git worktree move`.
-        await gitNative(slot.path, ["symbolic-ref", "HEAD", branchRef], 30_000);
+        await this.checkoutGit(slot.gitCommonDir, slot.path, ["symbolic-ref", "HEAD", branchRef]);
         attachedHeadOnSlot = true;
         if (params.onBeforeMove) {
           await params.onBeforeMove(slot.path);
         }
 
         try {
-          await gitNative(params.repoPath, ["worktree", "move", slot.path, params.destPath], 60_000);
+          await this.checkoutGit(slot.gitCommonDir, params.repoPath, ["worktree", "move", slot.path, params.destPath], 60_000);
         } catch {
           // Move failed before destination was populated; discard slot cleanly.
           await cleanupUnmovedSlot();

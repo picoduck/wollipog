@@ -9,6 +9,8 @@ import { isolateFromAmbientIgnores } from "./git-test-repo.js";
 import { SessionManager } from "./session-manager.js";
 import { SessionStore } from "./session-store.js";
 import {
+  RefDeletionLockJournal,
+  REF_DELETION_CHECKOUT_WAIT_MS,
   refDeletionGitRunner,
   unconfinedGitRunnerForTests,
   type GitRunner,
@@ -116,6 +118,97 @@ test("the runner deletes only the calling session's refs and audits every call (
     assert.ok(!entry.payload.reason!.includes("elsewhere"), "a caller-supplied path is never echoed");
   }
 });
+
+for (const outcome of ["released", "bounded", "shutdown"] as const) {
+  test(`explicit ref deletion during a held pool warm: ${outcome}`, async (t) => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "wollipog-explicit-ref-pool-")));
+    const repo = join(root, "repo");
+    mkdirSync(repo);
+    git(["init", "-q", "--initial-branch=main", "."], repo);
+    isolateFromAmbientIgnores(repo);
+    writeFileSync(join(repo, "tracked.txt"), "base\n");
+    git(["add", "tracked.txt"], repo);
+    git(["commit", "-qm", "base"], repo);
+    const dataDir = join(root, "data");
+    const store = new SessionStore(join(dataDir, "sessions"));
+    meta(store, "s_owner", repo);
+    const manager = new SessionManager(() => {}, () => {}, store, "runner", undefined, undefined as never, dataDir);
+    const seam = manager as unknown as {
+      refDeletionLocks: RefDeletionLockJournal;
+      worktreeRefDeletionGit: (scope: WorktreeRefDeletionScope) => Promise<GitRunner>;
+    };
+    seam.worktreeRefDeletionGit = async () => unconfinedGitRunnerForTests;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    let warming: Promise<void> | undefined;
+    t.after(async () => {
+      release();
+      await warming;
+      manager.shutdownAll();
+      await manager.worktreePool.shutdown();
+      await manager.drainWorktreeRefDeletions(5_000);
+      rmSync(root, { recursive: true, force: true });
+    });
+    const created = await manager.requestWorktree("s_owner", { baseRef: "HEAD", branch: "fix/owner" });
+    await manager.worktreePool.waitForIdle(repo, true);
+    const admin = adminDirectory(created.worktree.path);
+    const head = git(["rev-parse", "HEAD"], repo);
+    writeFileSync(join(admin, "CHERRY_PICK_HEAD"), `${head}\n`);
+    git(["commit", "--allow-empty", "-qm", "new warm target"], repo);
+    const target = git(["rev-parse", "HEAD"], repo);
+    let entered!: () => void;
+    const admitted = new Promise<void>((resolve) => { entered = resolve; });
+    const journal = seam.refDeletionLocks;
+    const runStep = journal.runGitStep.bind(journal);
+    let holdNext = true;
+    journal.runGitStep = (key, operation, signal) => runStep(key, async () => {
+      if (holdNext) {
+        holdNext = false;
+        entered();
+        await gate;
+      }
+      return operation();
+    }, signal);
+    warming = manager.worktreePool.warmNow(repo, target);
+    await admitted;
+    // An intrinsic refusal must not be masked by checkout activity or its timeout.
+    await assert.rejects(manager.deleteWorktreeRefs("s_owner", undefined,
+      [{ ref: "refs/heads/another-session", oldOid: head }]), /only this worktree's/u);
+    let requested!: () => void;
+    const requesting = new Promise<void>((resolve) => { requested = resolve; });
+    const run = journal.run.bind(journal);
+    journal.run = (...args) => {
+      const result = run(...args);
+      if (args[2] !== "checkout") requested();
+      return result;
+    };
+    let settled = false;
+    const started = performance.now();
+    const deleting = manager.deleteWorktreeRefs("s_owner", undefined, [{ ref: "CHERRY_PICK_HEAD", oldOid: head }]);
+    void deleting.then(() => { settled = true; }, () => { settled = true; });
+    await requesting;
+    // A waiting explicit request must not block admission of another checkout.
+    await runStep(join(repo, ".git"), async () => {});
+    assert.equal(settled, false, "explicit deletion waits rather than immediately refusing");
+    if (outcome === "released") {
+      release();
+      const result = await deleting;
+      assert.deepEqual(result.refDeletion.deleted, ["CHERRY_PICK_HEAD"]);
+      assert.equal(existsSync(join(admin, "CHERRY_PICK_HEAD")), false);
+    } else if (outcome === "bounded") {
+      await assert.rejects(deleting, /checkout is in progress; try again/u);
+      assert.ok(performance.now() - started >= REF_DELETION_CHECKOUT_WAIT_MS - 10);
+      assert.ok(performance.now() - started < 5_000, "refusal is bounded while the warm remains held");
+      assert.equal(existsSync(join(admin, "CHERRY_PICK_HEAD")), true);
+    } else {
+      manager.shutdownAll();
+      const drained = manager.drainWorktreeRefDeletions(1_000);
+      await assert.rejects(deleting, /shutting down/u);
+      assert.equal(await drained, true);
+      assert.equal(existsSync(join(admin, "CHERRY_PICK_HEAD")), true);
+    }
+  });
+}
 
 test("runner shutdown during a paused deletion leaves no HEAD or index lock behind (CR-2.2)", async (t) => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "wollipog-session-ref-deletion-shutdown-")));

@@ -169,6 +169,7 @@ import {
 } from "./managed-worktree-sandbox.js";
 import {
   deleteOwnedWorktreeRefs,
+  preflightOwnedWorktreeRefs,
   RefDeletionLockJournal,
   refDeletionGitRunner,
   validateWorktreeRefDeletionRequests,
@@ -2446,6 +2447,7 @@ export class SessionManager {
     this.cleanupJournal = new WorktreeCleanupJournal(this.stateDir);
     this.worktreePool = new WorktreePool({
       dataDir: this.stateDir,
+      refDeletionLocks: this.refDeletionLocks,
       log: (msg) => this.log(msg),
       onWarmSettled: (repoPath) => this.resumeRefCleanupAfterPoolWarm(repoPath),
     });
@@ -4577,6 +4579,7 @@ export class SessionManager {
         onProgress: report,
         pool: this.worktreePool,
         poolAutoWarm: false,
+        refDeletionLocks: this.refDeletionLocks,
       };
       await this.refuseWhileRollbackPending(meta, (record) => record.branch === request.branch &&
         sameWorktreePath(meta.context, record.repoPath, meta.repoPath));
@@ -6198,7 +6201,7 @@ export class SessionManager {
     expectedCommit: string,
     options: Parameters<typeof releaseUnchangedBranchDetailed>[3],
   ) {
-    return releaseUnchangedBranchDetailed(repoPath, branch, expectedCommit, options);
+    return releaseUnchangedBranchDetailed(repoPath, branch, expectedCommit, { ...options, deferForCheckout: true });
   }
 
   private reclaimRetainedRef(record: RetainedWorktreeRefRecord) {
@@ -7052,6 +7055,7 @@ export class SessionManager {
           ownedBranches,
         };
         const git = await this.worktreeRefDeletionGit(scope);
+        await preflightOwnedWorktreeRefs(scope, requests, git);
         const result = await this.refDeletionLocks.run(
           (locks) => deleteOwnedWorktreeRefs(scope, requests, git, locks),
           scope.commonGitDir,
@@ -10005,6 +10009,7 @@ export class SessionManager {
           ownerHash: this.runnerOwnerHash,
           pool: this.worktreePool,
           poolAutoWarm: false,
+          refDeletionLocks: this.refDeletionLocks,
           beforeCreate: (path: string) => { this.setWorktreeUnprepared(spec.sessionId, context, path, true); },
           ...(context.kind === "wsl" && prior?.context.kind === "wsl" &&
             prior.context.distro === context.distro && prior.worktreePath &&

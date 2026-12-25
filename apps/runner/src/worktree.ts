@@ -787,6 +787,20 @@ async function command(context: AgentContext, cwd: string, args: string[], timeo
   return (await runContextCommand(context, "git", args, { cwd, timeoutMs })).stdout;
 }
 
+/** Coordinate only the local command that mutates a checkout. In particular, fetching and
+ * materializedWorktree callbacks stay outside this scope and cannot acquire the lane recursively. */
+async function checkoutCommand(
+  context: AgentContext, cwd: string, args: string[], options: WorktreeOptions,
+): Promise<string> {
+  const run = () => command(context, cwd, args, 120_000);
+  if (context.kind !== "native" || !options.refDeletionLocks) return run();
+  const commonGitDir = await resolveNativeCommonGitDirFast(cwd);
+  // No coordination identity is not a new creation refusal. Keep Git's original behavior/error
+  // for a missing or unreadable repository, rather than inventing a different failure here.
+  if (!commonGitDir) return run();
+  return options.refDeletionLocks.runGitStep(commonGitDir, run);
+}
+
 async function dirtyWorktreeReason(context: AgentContext, cwd: string): Promise<string | null> {
   const { stdout: porcelain } = await runWorktreeHistoryGit(
     context, ["status", "--porcelain=v1", "-z", "--untracked-files=all"], { cwd },
@@ -1162,9 +1176,9 @@ async function materializeWorktree(
   addArguments: string[],
   options: RequestedWorktreeOptions,
 ): Promise<void> {
-  await command(context, repoPath, ["worktree", "add", "--no-checkout", ...addArguments], 120_000);
+  await checkoutCommand(context, repoPath, ["worktree", "add", "--no-checkout", ...addArguments], options);
   await options.materializedWorktree?.(path);
-  await command(context, path, ["-c", "checkout.workers=0", "checkout", "--force", "HEAD"], 120_000);
+  await checkoutCommand(context, path, ["-c", "checkout.workers=0", "checkout", "--force", "HEAD"], options);
 }
 
 /** Who on this runner still has a claim on a worktree path (#4138): a session that records it as
@@ -2086,7 +2100,7 @@ export async function createWorktree(repoPath: string, sessionId: string, option
     !await runWorktreeHistoryGit(context, ["merge-base", "--is-ancestor", branchRef, target], { cwd: repoPath })
       .then(() => true, () => false);
   if (holdsOwnCommits) {
-    await command(context, repoPath, ["-c", "checkout.workers=0", "worktree", "add", path, branch], 120_000);
+    await checkoutCommand(context, repoPath, ["-c", "checkout.workers=0", "worktree", "add", path, branch], options);
     return { path, branch, created: true, branchPreexisted: true };
   }
   const claimed = context.kind === "native" && options.pool && targetCommit
@@ -2100,7 +2114,7 @@ export async function createWorktree(repoPath: string, sessionId: string, option
     })
     : null;
   if (!claimed) {
-    await command(context, repoPath, ["-c", "checkout.workers=0", "worktree", "add", "-B", branch, path, target], 120_000);
+    await checkoutCommand(context, repoPath, ["-c", "checkout.workers=0", "worktree", "add", "-B", branch, path, target], options);
     if (context.kind === "native" && targetCommit && options.poolAutoWarm !== false) {
       options.pool?.scheduleWarm(repoPath, targetCommit);
     }
@@ -3897,7 +3911,7 @@ export async function reclaimRetainedWorktreeRef(
     if (context.kind === "native") {
       const commonGitDir = await resolveNativeCommonGitDir(context, record.repoPath);
       if (!commonGitDir) return attachAdoptedToken({ state: "pending", reason: "git_unavailable", ...preserveRestorePending() });
-      return attachAdoptedToken(await withLockedWorktrees(commonGitDir, executeFinalDelete, options.refDeletionLocks));
+      return attachAdoptedToken(await withLockedWorktrees(commonGitDir, executeFinalDelete, options.refDeletionLocks, "replay"));
     }
     return attachAdoptedToken(await executeFinalDelete());
   } catch {
@@ -4796,6 +4810,40 @@ async function resolveNativeGitDirFast(path: string): Promise<string | null> {
   }
 }
 
+/** Re-read the command's own checkout each time: neither a configured repository path nor a
+ * previous command's directory is an identity for a checkout whose Git marker was replaced.
+ * Use the existing native filesystem resolver so coordination adds no Git subprocesses. */
+async function resolveNativeCommonGitDirFast(path: string): Promise<string | null> {
+  let directory = resolve(path);
+  let gitDir: string | null;
+  for (;;) {
+    gitDir = await resolveNativeGitDirFast(directory);
+    if (gitDir) break;
+    try {
+      // An unreadable/unsupported marker belongs to this repository. Do not accidentally
+      // coordinate its Git against a parent repository instead; preserve the Git fallback.
+      await lstat(join(directory, ".git"));
+      return null;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") return null;
+    }
+    // Bare repositories have no .git marker and must not inherit a parent's identity either.
+    if (await lstat(join(directory, "HEAD")).then(() => true, () => false) &&
+        await lstat(join(directory, "objects")).then(() => true, () => false)) return null;
+    const parent = resolve(directory, "..");
+    if (parent === directory) return null;
+    directory = parent;
+  }
+  if (!gitDir) return null;
+  try {
+    const common = await readRegularTextFile(join(gitDir, "commondir"));
+    if (common === null) return gitDir;
+    return common.trim() ? resolve(gitDir, common.trim()) : null;
+  } catch {
+    return null;
+  }
+}
+
 function parseStatusV2Result(stdout: string): { branchOid: string | null; clean: boolean } {
   let branchOid: string | null = null;
   let clean = true;
@@ -4992,6 +5040,8 @@ export async function releaseUnchangedBranchDetailed(
      * branch recreated by another writer. */
     expectedIdentityToken?: string;
     requireIdentityToken?: boolean;
+    /** Only cleanup-journal callers with durable replay may defer to checkout activity. */
+    deferForCheckout?: boolean;
     /** Called immediately before `update-ref -d` so callers can persist crash-recoverable repair intent. */
     onBeforeDelete?: () => Promise<void> | void;
     /** Test-only seam running inside the native worktree-lock scope, right before `update-ref -d`. */
@@ -5175,7 +5225,8 @@ export async function releaseUnchangedBranchDetailed(
       const commonGitDir = await resolveNativeCommonGitDir(context, repoPath);
       if (!commonGitDir) return { state: "busy" };
       try {
-        return await withLockedWorktrees(commonGitDir, executeRelease, options.refDeletionLocks);
+        return await withLockedWorktrees(commonGitDir, executeRelease, options.refDeletionLocks,
+          options.deferForCheckout ? "replay" : "deletion");
       } catch (error) {
         if (error instanceof WorktreeRefDeletionRefusal && await isListed().catch(() => false)) {
           return { state: "kept" };
