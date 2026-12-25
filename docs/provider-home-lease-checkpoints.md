@@ -95,11 +95,25 @@ Windows retains a fixed `.mutable-home.retired` alias instead of treating Delete
 read-only handle as a POSIX directory barrier. Under the fence it pins source and destination
 ancestry and handles, verifies selected-manifest authority, moves the source to this same-volume
 alias with NtSetInformationFile(FileRenameInformationEx), flags REPLACE_IF_EXISTS |
-POSIX_SEMANTICS, and flushes the exact moved inode with GENERIC_WRITE. The source handle
-has DELETE access and denies shared writes; the relative single-component target uses the
-pinned RootDirectory handle. Old target proof handles remain open through replacement.
+POSIX_SEMANTICS. The source handle has DELETE access, denies shared writes and is opened with
+FILE_FLAG_WRITE_THROUGH, so NTFS flushes the metadata change of each rename; the relative
+single-component target uses the pinned RootDirectory handle. The alias is reread and matched to
+the moved record's exact identity and bytes after every rename. Old target proof handles remain
+open through replacement.
 Native structure offsets, zeroed conservative buffer size, synchronous completion and bounded
 UTF-16 target lengths are checked before publication.
+After its last rename, each job flushes the alias once, through a GENERIC_WRITE handle it already
+holds and before another job can select a checkpoint. A flush per record adds nothing that the
+write-through rename does not already request, and made a 4096-record migration approach the helper
+timeout on slow storage. A helper killed between a rename and that flush leaves an alias whose
+rename was write-through; the next checkpoint call flushes it before selecting anything, unless
+another process holds the alias open without write sharing. The write-through rename then stands
+alone, and that reader does not block selection. Replacing the alias still needs the sharing it
+always did: a reader that also denies deletion blocks the next retirement.
+A drive that ignores write-through can still bring a retired name back after losing power. While
+the manifest that lists it is selected, the record is verified and retired again; once a later
+checkpoint has replaced that manifest, readers refuse the unlisted record. Neither case grants
+ownership.
 No copy, path-based rename fallback or read-only override is used. The last alias, and any surviving hard-linked
 mirror, remain selected-manifest evidence and are committed before the next anchor replaces
 their authorizing checkpoint. Windows byte-range fencing uses a range beyond the record's EOF,
