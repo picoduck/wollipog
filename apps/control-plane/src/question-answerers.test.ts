@@ -72,8 +72,8 @@ function fixture(options: { path?: string; protocol?: number; log?: LoggedEvent[
     published.push(event.payload);
     return publish(event, ...rest);
   }) as Hub["sessionEvent"];
-  const emit = (payload: SessionEventPayload) => {
-    const event = { seq: (runner.log.at(-1)?.seq ?? 0) + 1, ts: 100 + runner.log.length, payload };
+  const emit = (payload: SessionEventPayload, ts = 100 + runner.log.length) => {
+    const event = { seq: (runner.log.at(-1)?.seq ?? 0) + 1, ts, payload };
     runner.log.push(event);
     svc.onSessionEvent(id, payload, event.seq, event.ts, RUNNER);
   };
@@ -87,12 +87,19 @@ function fixture(options: { path?: string; protocol?: number; log?: LoggedEvent[
       svc.answerQuestion(id, requestId, { q: "Yes" }, actor, "submit", undefined, occurrenceId),
     members: () => membersOf(db.listEvents(id).map((event) => event.payload)),
     publishedMembers: () => membersOf(published),
-    /** Drop the cache and read the runner's log again, as after a history replacement. */
-    reload: async () => {
+    /** Replace the runner's history, by default with the same events, and read it again. */
+    replaceHistory: async (events: readonly LoggedEvent[] = runner.log) => {
+      const log = events.map((event, index) => ({ ...event, seq: index + 1 }));
       published.length = 0;
-      db.clearSessionEvents(id);
+      runner.epoch += 1;
+      runner.log.splice(0, Infinity, ...log);
+      if (protocol >= RUNNER_CAPABILITY_MIN_PROTOCOL.indexedHistory) db.reconcileRunnerHistory(id, runner.epoch, log.length);
+      else db.clearSessionEvents(id);
       await svc.hydrateHistory(id);
     },
+    /** Offer a card again without logging its question again. */
+    reoffer: (requestId: string) => db.setPendingApproval(id, { kind: "question", requestId, occurrenceId: `request_${requestId}`,
+      title: "Deploy?", options: [], questions: QUESTIONS }),
   };
 }
 
@@ -154,7 +161,7 @@ test("a policy's answer never gains a member from the runner (#2605)", () => {
   f.db.close();
 });
 
-test("a reused request id never inherits an earlier occurrence's member (#2605)", async () => {
+test("a reused request id never inherits an earlier occurrence's member (#2605)", () => {
   const f = fixture();
   f.ask("reused", "request_first");
   assert.ok(f.answer("reused").ok);
@@ -169,10 +176,7 @@ test("a reused request id never inherits an earlier occurrence's member (#2605)"
   f.resolve("reused", { occurrenceId: "request_first", answeredByUserId: "usr_grace" });
   f.ask("reused", "request_first", { questions: [{ ...QUESTIONS[0]!, question: "Delete production?" }] });
   f.resolve("reused", { occurrenceId: "request_first", answeredByUserId: "usr_grace" });
-  const expected = ["usr_grace", "none", "usr_ada", "none", "none"];
-  assert.deepEqual(f.members(), expected);
-  await f.reload();
-  assert.deepEqual(f.members(), expected, "a history reload attributes each occurrence the same way");
+  assert.deepEqual(f.members(), ["usr_grace", "none", "usr_ada", "none", "none"]);
   f.db.close();
 });
 
@@ -192,39 +196,40 @@ test("a question logged with an unusable occurrence id never lends its resolutio
 });
 
 for (const protocol of [PROTOCOL_VERSION, RUNNER_CAPABILITY_MIN_PROTOCOL.indexedHistory - 1]) {
-  test(`history hydration from a v${protocol} runner checks every member again (#2605)`, async () => {
+  test(`history hydration from a v${protocol} runner checks every member (#2605)`, async () => {
     const f = fixture({ protocol });
+    const missed = (requestId: string, user: string) => f.runner.log.push({ seq: f.runner.log.length + 1, ts: 100 + f.runner.log.length,
+      payload: { kind: "question_resolved", requestId, answered: true, answeredByUserId: user } });
     f.ask("honest", "request_honest");
-    assert.ok(f.answer("honest").ok);
-    f.resolve("honest", { answeredByUserId: "usr_grace" });
     f.ask("forged", "request_forged");
-    assert.ok(f.answer("forged").ok);
-    f.resolve("forged", { answeredByUserId: "usr_ada" });
     f.ask("fabricated", "request_fabricated");
-    f.resolve("fabricated", { answeredByUserId: "usr_grace" });
-    // The runner replaces its history, so the control plane drops its cache and reads it again.
-    f.runner.epoch = 2;
-    await f.reload();
-    assert.deepEqual(f.members(), ["usr_grace", "none", "none"]);
-    assert.deepEqual(f.publishedMembers(), ["usr_grace", "none", "none"]);
+    f.ask("late", "request_late");
+    for (const id of ["honest", "forged"]) {
+      f.reoffer(id);
+      assert.ok(f.answer(id).ok);
+    }
+    // The live frames of these resolutions are lost. The next event reveals the gap, and only then does
+    // Grace answer the last question, whose resolution is already in the runner's history.
+    missed("honest", "usr_grace");
+    missed("forged", "usr_ada");
+    missed("fabricated", "usr_grace");
+    missed("late", "usr_grace");
+    f.emit({ kind: "user_message", text: "Go" });
+    f.reoffer("late");
+    assert.ok(f.answer("late").ok);
+    await f.svc.hydrateHistory(f.id);
+    assert.deepEqual(f.members(), ["usr_grace", "none", "none", "none"]);
+    assert.deepEqual(f.publishedMembers(), ["usr_grace", "none", "none", "none"]);
+    // The question is still open, so an answer sent into the complete history is evidence again.
+    f.reoffer("late");
+    assert.ok(f.answer("late", ADA).ok);
+    f.resolve("late", { answeredByUserId: "usr_ada" });
+    assert.equal(f.members().at(-1), "none", "Grace's answer could have settled it too");
     f.db.close();
   });
 }
 
-test("a resolution recovered through a live gap is checked (#2605)", async () => {
-  const f = fixture();
-  f.ask("honest", "request_honest");
-  assert.ok(f.answer("honest").ok);
-  // The honest resolution's live frame is lost; the next event reveals the gap.
-  f.runner.log.push({ seq: 2, ts: 101,
-    payload: { kind: "question_resolved", requestId: "honest", answered: true, answeredByUserId: "usr_grace" } });
-  f.resolve("honest", { answeredByUserId: "usr_ada" });
-  await f.svc.hydrateHistory(f.id);
-  assert.deepEqual(f.members(), ["usr_grace", "none"]);
-  f.db.close();
-});
-
-test("answers keep their member through a control-plane restart and a reload (#2605)", async () => {
+test("answers keep their member through control-plane and runner restarts (#2605)", () => {
   const root = mkdtempSync(join(tmpdir(), "wollipog-question-answerers-"));
   const path = join(root, "control-plane.db");
   try {
@@ -240,11 +245,18 @@ test("answers keep their member through a control-plane restart and a reload (#2
     after.resolve("async", { occurrenceId: "request_async", answeredByUserId: "usr_grace" });
     after.resolve("async", { occurrenceId: "request_async", startsTurn: true, commandId: "answer_1", answeredByUserId: "usr_grace" });
     after.resolve("sync", { answeredByUserId: "usr_ada" });
-    const expected = ["usr_grace", "usr_grace", "usr_ada"];
-    assert.deepEqual(after.members(), expected);
-    await after.reload();
+    // The runner restarts and reports the same history.
+    after.db.reconcileRunnerHistory(after.id, after.runner.epoch, after.runner.log.length);
+    after.hub.attachRunner(RUNNER, after.socket);
+    after.ask("later", "request_later");
+    assert.ok(after.answer("later").ok);
+    after.resolve("later", { answeredByUserId: "usr_grace" });
+    const expected = ["usr_grace", "usr_grace", "usr_ada", "usr_grace"];
     assert.deepEqual(after.members(), expected);
     after.db.close();
+    const reopened = fixture({ path, sessionId: before.id, log: after.runner.log });
+    assert.deepEqual(reopened.members(), expected);
+    reopened.db.close();
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -267,23 +279,21 @@ test("an answer resumed after a runner restart keeps its member (#2605)", () => 
 
 test("an occurrence answered by two different members names neither (#2605)", () => {
   const f = fixture();
-  const reopen = (requestId: string) => f.db.setPendingApproval(f.id, { kind: "question", requestId,
-    occurrenceId: `request_${requestId}`, title: "Deploy?", options: [], questions: QUESTIONS });
   f.ask("contested", "request_contested");
   assert.ok(f.answer("contested", GRACE).ok);
-  reopen("contested");
+  f.reoffer("contested");
   assert.ok(f.answer("contested", ADA).ok);
   f.resolve("contested", { answeredByUserId: "usr_ada" });
   f.ask("repeated", "request_repeated");
   assert.ok(f.answer("repeated", GRACE).ok);
-  reopen("repeated");
+  f.reoffer("repeated");
   assert.ok(f.answer("repeated", GRACE).ok);
   f.resolve("repeated", { answeredByUserId: "usr_grace" });
   assert.deepEqual(f.members(), ["none", "usr_grace"], "either could have settled the first; only one the second");
   f.db.close();
 });
 
-test("a question asked again names whoever answered each asking, cached or reloaded (#2605)", async () => {
+test("a question asked again names whoever answered each asking (#2605)", () => {
   const f = fixture();
   const resolution = (user: string) => ({ occurrenceId: "request_again", answeredByUserId: user });
   f.ask("again", "request_again", { async: true });
@@ -298,59 +308,42 @@ test("a question asked again names whoever answered each asking, cached or reloa
   assert.ok(f.answer("again", ADA, "request_again").ok);
   f.resolve("again", resolution("usr_ada"));
   f.resolve("again", resolution("usr_grace"));
-  const expected = ["usr_grace", "none", "usr_ada", "none"];
-  assert.deepEqual(f.members(), expected);
-  await f.reload();
-  assert.deepEqual(f.members(), expected);
+  assert.deepEqual(f.members(), ["usr_grace", "none", "usr_ada", "none"]);
   f.db.close();
 });
 
-test("a second answer to one asking changes only what follows its delivery (#2605)", async () => {
+test("a second answer to one asking changes only what follows its delivery (#2605)", () => {
   const f = fixture();
-  // The runner offers the card again without logging the question again.
-  const reoffer = () => f.db.setPendingApproval(f.id, { kind: "question", requestId: "contested",
-    occurrenceId: "request_contested", title: "Deploy?", options: [], questions: QUESTIONS });
-  const reads = async (expected: string[]) => {
-    assert.deepEqual(f.members(), expected);
-    await f.reload();
-    assert.deepEqual(f.members(), expected, "a reload reads the same");
-  };
   f.ask("contested", "request_contested");
   assert.ok(f.answer("contested", GRACE).ok);
   f.resolve("contested", { answeredByUserId: "usr_grace" });
-  reoffer();
+  f.reoffer("contested");
   f.runner.accepts = false;
   assert.equal(f.answer("contested", ADA).ok, false);
   f.resolve("contested", { answeredByUserId: "usr_grace" });
-  await reads(["usr_grace", "usr_grace"]);
+  assert.deepEqual(f.members(), ["usr_grace", "usr_grace"], "a refused send changes nothing");
 
   f.runner.accepts = true;
   f.hub.attachRunner(RUNNER, f.socket);
-  reoffer();
+  f.reoffer("contested");
   assert.ok(f.answer("contested", ADA).ok);
   f.resolve("contested", { answeredByUserId: "usr_ada" });
   f.resolve("contested", { answeredByUserId: "usr_grace" });
-  await reads(["usr_grace", "usr_grace", "none", "none"]);
+  assert.deepEqual(f.members(), ["usr_grace", "usr_grace", "none", "none"]);
   f.db.close();
 });
 
 test("an answer sent while the stored history is incomplete names nobody (#2605)", async () => {
   const f = fixture();
   f.ask("ask", "request_ask");
-  assert.ok(f.answer("ask", GRACE).ok);
-  f.resolve("ask", { answeredByUserId: "usr_grace" });
-  const reoffer = () => f.db.setPendingApproval(f.id, { kind: "question", requestId: "ask", occurrenceId: "request_ask",
-    title: "Deploy?", options: [], questions: QUESTIONS });
-  // The history is replaced, and the member answers the reopened card before it is read again.
-  f.runner.epoch = 2;
-  f.db.reconcileRunnerHistory(f.id, f.runner.epoch, f.runner.log.length);
-  assert.deepEqual(f.members(), []);
-  reoffer();
-  assert.ok(f.answer("ask", ADA).ok);
-  f.runner.log.push({ seq: 3, ts: 103,
+  // The history is replaced, and the member answers the card before it is read again.
+  f.db.reconcileRunnerHistory(f.id, f.runner.epoch = 2, f.runner.log.length);
+  f.reoffer("ask");
+  assert.ok(f.answer("ask").ok);
+  f.runner.log.push({ seq: 2, ts: 103,
     payload: { kind: "question_resolved", requestId: "ask", answered: true, answeredByUserId: "usr_grace" } });
   await f.svc.hydrateHistory(f.id);
-  assert.deepEqual(f.members(), ["usr_grace", "none"]);
+  assert.deepEqual(f.members(), ["none"]);
   f.db.close();
 });
 
@@ -371,27 +364,22 @@ test("an answer sent before a cleared history is read again proves nothing (#260
   f.db.close();
 });
 
-test("a replaced history cannot move a resolution past the answer that followed it (#2605)", async () => {
+test("a replaced history names nobody, wherever it puts a resolution (#2605)", async () => {
   const question = (requestId: string, ts = 90): LoggedEvent => ({ seq: 0, ts, payload:
     { kind: "question_request", requestId, occurrenceId: `request_${requestId}`, async: true, questions: QUESTIONS } });
   const claim = (requestId: string, ts = 91, extra: Partial<Resolution> = {}): LoggedEvent => ({ seq: 0, ts, payload:
     { kind: "question_resolved", requestId, occurrenceId: `request_${requestId}`, answered: true,
       answers: [{ questionId: "q", text: "Yes" }], answeredByUserId: "usr_grace", ...extra } });
   const [asked, before, after] = [question("ask", 100), claim("ask", 101), claim("ask", 102, { startsTurn: true })];
-  const cases: Array<[string, LoggedEvent[], string[]]> = [
-    ["the same history", [asked, before, after], ["none", "usr_grace"]],
-    ["an unrelated resolution first", [question("other"), claim("other"), asked, before, after], ["none", "none", "usr_grace"]],
-    ["an unrelated resolution between", [asked, question("other"), claim("other"), before, after], ["none", "none", "usr_grace"]],
-    ["another outcome of this question", [asked, claim("ask", 101, { answered: false }), before, after], ["none", "none", "usr_grace"]],
-    ["another answer to this question",
-      [asked, claim("ask", 101, { answers: [{ questionId: "q", text: "No" }] }), before, after], ["none", "none", "usr_grace"]],
-    ["the same answer at another time", [asked, claim("ask", 99), before, after], ["none", "none", "usr_grace"]],
-    ["another asking first", [question("ask"), asked, before, after], ["none", "usr_grace"]],
-    ["the resolution before the answer last", [asked, after, before], ["usr_grace", "none"]],
-    ["a second copy of the named resolution", [asked, before, after, after], ["none", "usr_grace", "none"]],
-    ["the named resolution under another question", [asked, before, question("ask", 103), after], ["none", "none"]],
+  const cases: Array<[string, LoggedEvent[]]> = [
+    ["the same history", [asked, before, after]],
+    ["an unrelated resolution first", [question("other"), claim("other"), asked, before, after]],
+    ["another answer to this question", [asked, claim("ask", 101, { answers: [{ questionId: "q", text: "No" }] }), before, after]],
+    ["another asking first", [question("ask"), asked, before, after]],
+    ["the resolution before the answer last", [asked, after, before]],
+    ["the named resolution under another question", [asked, before, question("ask", 103), after]],
   ];
-  for (const [name, replacement, expected] of cases) {
+  for (const [name, replacement] of cases) {
     const f = fixture();
     const paused = f.db.campaignPaused.bind(f.db);
     f.db.campaignPaused = () => true;
@@ -402,51 +390,50 @@ test("a replaced history cannot move a resolution past the answer that followed 
     (f.svc as unknown as { promptOutbox: SessionPromptOutbox }).promptOutbox.flush(Date.now() + 1);
     f.emit(after.payload);
     assert.deepEqual(f.members(), ["none", "usr_grace"]);
-    f.runner.epoch = 2;
-    f.runner.log.splice(0, Infinity, ...replacement.map((event, index) => ({ ...event, seq: index + 1 })));
-    await f.reload();
-    assert.deepEqual([f.members(), f.publishedMembers()], [expected, expected], name);
+    await f.replaceHistory(replacement);
+    const nobody = membersOf(replacement.map(({ payload }) => payload)).map(() => "none");
+    assert.deepEqual([f.members(), f.publishedMembers()], [nobody, nobody], name);
     f.db.close();
   }
 });
 
-test("a replaced history cannot move an earlier resolution behind an answer (#2605)", async () => {
-  // Each resolution came before the answered question: for an earlier asking, for none at all, or for
-  // another question that used the same request id.
-  const earlier: Array<[string, (f: ReturnType<typeof fixture>) => void]> = [
-    ["an earlier asking", (f) => f.ask("ask", "request_ask", { async: true })],
-    ["no question", () => {}],
-    ["another question", (f) => f.ask("ask", "request_other", { async: true })],
-  ];
-  for (const [name, before] of earlier) {
-    const f = fixture();
-    before(f);
-    f.resolve("ask", { answeredByUserId: "usr_grace" });
-    f.ask("ask", "request_ask", { async: true });
-    assert.ok(f.answer("ask", GRACE, "request_ask").ok);
-    f.resolve("ask", { startsTurn: true, answeredByUserId: "usr_grace" });
-    assert.deepEqual(f.members(), ["none", "usr_grace"], name);
-    const [honest, asked, resolution, ...first] = [...f.runner.log].reverse();
-    f.runner.epoch = 2;
-    f.runner.log.splice(0, Infinity, ...[...first, asked!, resolution!, honest!].map((event, index) => ({ ...event, seq: index + 1 })));
-    await f.reload();
-    assert.deepEqual(f.members(), ["none", "usr_grace"], name);
-    f.db.close();
-  }
-});
-
-test("an answer in flight when the history is replaced names nobody (#2605)", async () => {
+test("a replaced history cannot give a name to a resolution's neutral twin (#2605)", async () => {
   const f = fixture();
+  // Same time and fields, another answer summary.
+  const twin = (text: string) => f.emit({ kind: "question_resolved", requestId: "ask", answered: true,
+    answers: [{ questionId: "q", text }], answeredByUserId: "usr_grace" }, 500);
   f.ask("ask", "request_ask");
-  assert.ok(f.answer("ask").ok);
-  f.runner.epoch = 2;
-  await f.reload();
-  f.resolve("ask", { answeredByUserId: "usr_grace" });
-  assert.deepEqual(f.members(), ["none"], "what the replaced history already held is unknown");
+  assert.ok(f.answer("ask", GRACE).ok);
+  twin("Yes");
+  f.reoffer("ask");
+  assert.ok(f.answer("ask", ADA).ok);
+  twin("No");
+  assert.deepEqual(f.members(), ["usr_grace", "none"]);
+  const [asked, named, neutral] = f.runner.log;
+  await f.replaceHistory([asked!, neutral!, named!]);
+  assert.deepEqual(f.members(), ["none", "none"]);
   f.db.close();
 });
 
-test("history retention changes no attribution, even when it stops part way (#2605)", async () => {
+test("an answer from before a history replacement only contests later ones (#2605)", async () => {
+  const f = fixture();
+  f.ask("flight", "request_flight");
+  assert.ok(f.answer("flight").ok);
+  f.ask("again", "request_again");
+  await f.replaceHistory();
+  f.resolve("flight", { answeredByUserId: "usr_grace" });
+  // Grace's earlier answer could have settled this one, so Ada's does not name her. Grace's own does.
+  f.reoffer("flight");
+  assert.ok(f.answer("flight", ADA).ok);
+  f.resolve("flight", { answeredByUserId: "usr_ada" });
+  f.reoffer("again");
+  assert.ok(f.answer("again").ok);
+  f.resolve("again", { answeredByUserId: "usr_grace" });
+  assert.deepEqual(f.members(), ["none", "none", "usr_grace"]);
+  f.db.close();
+});
+
+test("history retention changes no attribution, even when it stops part way (#2605)", () => {
   const f = fixture();
   const claim = (user: string) => f.resolve("ask", { occurrenceId: "request_ask", answeredByUserId: user });
   f.ask("ask", "request_ask", { async: true });
@@ -477,8 +464,6 @@ test("history retention changes no attribution, even when it stops part way (#26
   assert.ok(f.answer("ask", GRACE, "request_ask").ok);
   claim("usr_grace");
   assert.deepEqual(f.members(), ["none", "usr_grace"]);
-  await f.reload();
-  assert.deepEqual(f.members(), ["usr_grace", "usr_ada", "none", "usr_grace"]);
 
   // This resolution arrives after retention removed its question, and before the question is asked again.
   f.ask("late", "request_late", { async: true });
@@ -490,32 +475,43 @@ test("history retention changes no attribution, even when it stops part way (#26
   assert.ok(f.answer("late", GRACE, "request_late").ok);
   f.resolve("late", { occurrenceId: "request_late", startsTurn: true, answeredByUserId: "usr_grace" });
   assert.deepEqual(f.members(), ["none", "usr_grace"]);
-  await f.reload();
-  assert.deepEqual(f.members().slice(-2), ["none", "usr_grace"], "the same history reads the same");
-  const [honest, asked, resolution, ...first] = [...f.runner.log].reverse();
-  f.runner.log.splice(0, Infinity, ...[...first.reverse(), asked!, resolution!, honest!].map((event, index) => ({ ...event, seq: index + 1 })));
-  await f.reload();
-  assert.deepEqual(f.members().slice(-2), ["none", "usr_grace"], "moved behind the answer, it still names nobody");
   f.db.close();
 });
 
-test("an occurrence id SQLite cannot repeat never stops retention or a fork (#2605)", () => {
-  for (const occurrenceId of ["request_\ud800", "request_\u0000tail"]) {
-    const f = fixture();
-    f.ask("ask", occurrenceId);
-    f.answer("ask");
-    f.resolve("ask", { answeredByUserId: "usr_grace" });
-    f.emit({ kind: "conversation_checkpoint", turn: 1 });
-    f.db.questionAnswerers.copyToFork(f.id, 1, f.id);
-    f.db.raw().prepare("UPDATE sessions SET archived=1, archived_at=1, status='completed' WHERE id=?").run(f.id);
-    while (!f.db.pruneArchivedHistoryBatch(f.id, { cutoff: 2, retentionDays: 7, now: 3, maxEvents: 1,
-      maxPayloadBytes: 1_000_000, maxSearchLength: 1_000_000 }).finished) { /* batches */ }
-    assert.deepEqual(f.members(), []);
-    f.db.close();
+test("an id SQLite cannot store exactly never lends its answer to another question (#2605)", () => {
+  // SQLite keeps U+FFFD for a lone surrogate, and text functions can stop at a NUL.
+  const ids: Array<[string, string]> = [["\ud800", "\ufffd"], ["\u0000tail", ""], ["\u0000tail", "\u0000"]];
+  for (const [lossy, stored] of ids) {
+    const pairs: Array<Record<"answered" | "other", [requestId: string, occurrenceId: string]>> = [
+      { answered: ["ask", `request_${lossy}`], other: ["ask", `request_${stored}`] },
+      { answered: [`ask${lossy}`, "request_ask"], other: [`ask${stored}`, "request_ask"] },
+    ];
+    for (const { answered, other } of pairs) {
+      const f = fixture();
+      f.ask(...other);
+      f.ask(...answered);
+      assert.ok(f.answer(answered[0], GRACE, answered[1]).ok);
+      assert.ok(f.sent.some((message) => message.type === "answer_question" &&
+        message.requestId === answered[0] && message.occurrenceId === answered[1]), "the answer itself still goes out");
+      f.resolve(other[0], { occurrenceId: other[1], answeredByUserId: "usr_grace" });
+      f.resolve(answered[0], { occurrenceId: answered[1], answeredByUserId: "usr_grace" });
+      assert.deepEqual([f.members(), f.publishedMembers()], [["none", "none"], ["none", "none"]], JSON.stringify([answered, other]));
+      f.db.close();
+
+      const reversed = fixture();
+      reversed.ask(...other);
+      reversed.ask(...answered);
+      reversed.db.setPendingApproval(reversed.id, { kind: "question", requestId: other[0], occurrenceId: other[1],
+        title: "Deploy?", options: [], questions: QUESTIONS });
+      assert.ok(reversed.answer(other[0], GRACE, other[1]).ok);
+      reversed.resolve(answered[0], { occurrenceId: answered[1], answeredByUserId: "usr_grace" });
+      assert.deepEqual(reversed.members(), ["none"], `the other way round: ${JSON.stringify([answered, other])}`);
+      reversed.db.close();
+    }
   }
 });
 
-test("a queued answer proves its member only for what follows its delivery (#2605)", async () => {
+test("a queued answer proves its member only for what follows its delivery (#2605)", () => {
   const f = fixture();
   const delivered = () => [...new Set(f.sent.flatMap((message) =>
     message.type === "durable_session_command" && message.command.type === "answer_recovered_question"
@@ -553,14 +549,11 @@ test("a queued answer proves its member only for what follows its delivery (#260
   flush(Date.now() + 3_600_000);
   assert.deepEqual(delivered(), ["held", "refused"]);
   claim("refused");
-  const expected = ["none", "usr_grace", "none", "none", "usr_grace"];
-  assert.deepEqual(f.members(), expected);
-  await f.reload();
-  assert.deepEqual(f.members(), expected, "a reload credits nothing from before the delivery");
+  assert.deepEqual(f.members(), ["none", "usr_grace", "none", "none", "usr_grace"]);
   f.db.close();
 });
 
-test("a queued answer settles the asking that is open when it goes out (#2605)", async () => {
+test("a queued answer settles the asking that is open when it goes out (#2605)", () => {
   const f = fixture();
   const claim = () => f.resolve("ask", { occurrenceId: "request_ask", answeredByUserId: "usr_grace" });
   const paused = f.db.campaignPaused.bind(f.db);
@@ -572,8 +565,6 @@ test("a queued answer settles the asking that is open when it goes out (#2605)",
   f.db.campaignPaused = paused;
   (f.svc as unknown as { promptOutbox: SessionPromptOutbox }).promptOutbox.flush(Date.now() + 1);
   claim();
-  assert.deepEqual(f.members(), ["none", "usr_grace"]);
-  await f.reload();
   assert.deepEqual(f.members(), ["none", "usr_grace"]);
   f.db.close();
 });
@@ -614,54 +605,52 @@ test("a history preview names no member until its history is stored and checked 
   f.db.close();
 });
 
-test("a fork inherits only members its own history proves, and records leave with their session (#2605)", () => {
-  const f = fixture();
-  const async = (id: string) => ({ occurrenceId: `request_${id}`, answeredByUserId: "usr_grace" });
-  f.ask("before", "request_before");
-  assert.ok(f.answer("before").ok);
-  f.resolve("before", { answeredByUserId: "usr_grace" });
-  // Ada answers the same card again, so what follows names neither member, here or in a fork.
-  f.db.setPendingApproval(f.id, { kind: "question", requestId: "before", occurrenceId: "request_before",
-    title: "Deploy?", options: [], questions: QUESTIONS });
-  assert.ok(f.answer("before", ADA).ok);
-  f.resolve("before", { answeredByUserId: "usr_grace" });
-  // Grace's answer to this one settles nothing by name, and one resolution names no question at all.
-  f.ask("unnamed", "request_unnamed");
-  assert.ok(f.answer("unnamed").ok);
-  f.resolve("unnamed");
-  f.emit({ kind: "question_resolved", answered: true } as SessionEventPayload);
-  f.ask("after", "request_after", { async: true });
-  f.emit({ kind: "conversation_checkpoint", turn: 1 });
-  const inherited = [...f.runner.log];
-  assert.ok(f.answer("after", GRACE, "request_after").ok);
-  f.resolve("after", async("after"));
-  assert.deepEqual(f.members(), ["usr_grace", "none", "none", "none", "usr_grace"]);
-  const fork = (id: string, sourceTurn: number, copied = inherited) => {
-    f.db.createSessionFromSnapshot({ id, workspaceId: "w1", agentId: "a1", title: "Fork", driver: "codex-app-server",
-      status: "idle", useWorktree: false, worktreePath: null, config: {}, preview: null, pendingApproval: null,
-      tokensIn: 0, tokensOut: 0, costUsd: 0, seq: 0, createdAt: 2, updatedAt: 2,
-    } as unknown as Parameters<ControlPlaneDb["createSessionFromSnapshot"]>[0], RUNNER, 2, undefined, undefined,
-    { sourceSessionId: f.id, sourceTurn });
-    for (const { payload, ts } of copied) f.db.appendEvent(id, payload, ts);
-    for (const again of ["after", "unnamed", "before"]) {
-      f.db.appendEvent(id, { kind: "question_resolved", requestId: again, answered: true, ...async(again) }, 200);
-    }
+/** Fork a session after its first turn, and log the given events in the fork. */
+function fork(f: ReturnType<typeof fixture>, id: string, log: readonly LoggedEvent[]) {
+  f.db.createSessionFromSnapshot({ id, workspaceId: "w1", agentId: "a1", title: "Fork", driver: "codex-app-server",
+    status: "idle", useWorktree: false, worktreePath: null, config: {}, preview: null, pendingApproval: null,
+    tokensIn: 0, tokensOut: 0, costUsd: 0, seq: 0, createdAt: 2, updatedAt: 2,
+  } as unknown as Parameters<ControlPlaneDb["createSessionFromSnapshot"]>[0], RUNNER, 2, undefined, undefined,
+  { sourceSessionId: f.id, sourceTurn: 1 });
+  const read = (events: readonly LoggedEvent[]) => {
+    f.db.clearSessionEvents(id);
+    for (const { payload, ts } of events) f.db.appendEvent(id, payload, ts);
     return membersOf(f.db.listEvents(id).map((event) => event.payload));
   };
-  const nobody = Array.from({ length: 6 }, () => "none");
-  assert.deepEqual(fork("fork", 1), ["usr_grace", ...nobody], "no answer was sent for the fork's own resolutions");
-  const settlesBefore = ({ payload }: LoggedEvent) => payload.kind === "question_resolved" && payload.requestId === "before";
-  assert.deepEqual(fork("late", 1, [...inherited.filter((event) => !settlesBefore(event)), inherited.find(settlesBefore)!]),
-    nobody, "a source resolution logged after the checkpoint is the fork's own");
-  assert.deepEqual(fork("unknown", 7), ["none", ...nobody], "a checkpoint the control plane never saw proves nothing");
+  return { members: read(log), read };
+}
 
-  const records = (table: string, id: string) => (f.db.raw().prepare(`SELECT COUNT(*) AS n FROM ${table} WHERE session_id=?`)
-    .get(id) as { n: number }).n;
+test("a fork names nobody for the answers it inherits, and records leave with their session (#2605)", () => {
+  const f = fixture();
+  f.ask("ask", "request_ask");
+  assert.ok(f.answer("ask").ok);
+  f.resolve("ask", { answeredByUserId: "usr_grace" });
+  f.emit({ kind: "question_resolved", answered: true } as SessionEventPayload);
+  f.emit({ kind: "conversation_checkpoint", turn: 1 });
+  assert.deepEqual(f.members(), ["usr_grace", "none"]);
+  const [asked, named, malformed, checkpoint] = f.runner.log as [LoggedEvent, LoggedEvent, LoggedEvent, LoggedEvent];
+  const forked = fork(f, "fork", [asked, named, malformed, checkpoint]);
+  assert.deepEqual(forked.read([asked, malformed, checkpoint, named]), ["none", "none"], "a reset fork, past its checkpoint");
+  assert.deepEqual(forked.members, ["none", "none"], "as first logged");
+  assert.deepEqual(f.members(), ["usr_grace", "none"], "the source keeps its own");
+
+  const records = () => (f.db.raw().prepare("SELECT COUNT(*) AS n FROM question_answerers").get() as { n: number }).n;
+  assert.equal(records(), 1);
   f.db.deleteSession(f.id);
-  assert.equal(records("question_answerers", f.id), 0);
-  assert.equal(records("question_resolutions_named", "fork"), 1);
-  f.db.deleteSession("fork");
-  assert.equal(records("question_resolutions_named", "fork"), 0);
+  assert.equal(records(), 0);
+  f.db.close();
+});
+
+test("a fork cannot bring back a name its source lost with a replaced history (#2605)", async () => {
+  const f = fixture();
+  f.ask("ask", "request_ask");
+  assert.ok(f.answer("ask").ok);
+  f.resolve("ask", { answeredByUserId: "usr_grace" });
+  f.emit({ kind: "conversation_checkpoint", turn: 1 });
+  const [asked, named, checkpoint] = [...f.runner.log] as [LoggedEvent, LoggedEvent, LoggedEvent];
+  await f.replaceHistory([asked, { ...asked, ts: 300 }, named, checkpoint]);
+  assert.deepEqual(f.members(), ["none"]);
+  assert.deepEqual(fork(f, "fork", [asked, named, checkpoint]).members, ["none"]);
   f.db.close();
 });
 
@@ -675,8 +664,7 @@ test("upgrading drops members recorded before the control plane kept its own rec
       resolutionReason: "submitted" as const, answers: [{ questionId: "q", text: "answeredByUserId" }],
       answeredByUserId: "usr_grace" };
     const legacy = new DatabaseSync(path);
-    legacy.exec(`DROP TABLE question_answerers; DROP TABLE question_resolutions_named;
-      DROP INDEX idx_session_events_question_request; DROP INDEX idx_session_events_question_resolved`);
+    legacy.exec("DROP TABLE question_answerers; DROP INDEX idx_session_events_question_request");
     const insert = legacy.prepare(
       "INSERT INTO session_events (session_id, seq, runner_seq, ts, kind, payload) VALUES (?, ?, ?, ?, ?, ?)");
     insert.run(f.id, 1, 1, 100, "question_request", JSON.stringify({ kind: "question_request", requestId: "old",

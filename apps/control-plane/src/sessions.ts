@@ -25422,7 +25422,9 @@ export class SessionsService {
       if (runnerSeq !== cursor + 1) {
         this.db.observeSessionAttentionEvent(sessionId, payload, now, `runner:${history?.historyEpoch ?? "legacy"}:${runnerSeq}`);
         this.hub.sessionChangedById(sessionId);
-        if (indexedHistory) this.db.reconcileRunnerHistory(sessionId, history.historyEpoch!, runnerSeq);
+        // A runner without indexed history still proves how far its log goes, so nothing sent before the
+        // gap is filled counts as sent into a complete history (#2605).
+        this.db.reconcileRunnerHistory(sessionId, indexedHistory ? history.historyEpoch! : undefined, runnerSeq);
         this.noteLiveContinuationArm(sessionId, payload);
         this.rehydrate.add(sessionId);
         void this.hydrateHistory(sessionId);

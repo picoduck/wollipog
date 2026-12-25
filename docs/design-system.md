@@ -2685,14 +2685,15 @@ from the organization directory, or "another member" when it has none, never a r
 runner records the answering member's user id as `answeredByUserId` on that exact
 `question_resolved` (protocol 205). The control plane keeps its own record of which member's answer it
 sent for each logged question (`question_answerers`). It decides each resolution once, when it first
-stores it, removes the runner's value wherever the two disagree or no record exists, and remembers the
-resolutions it named (`question_resolutions_named`) for when the history is read again (#2605), so the
-row never names a member on the runner's word alone. The row reads "Answered at …" until the viewer's
-identity is loaded, and in a shared organization for an answer without a proven member: one from an
-older runner or control plane, one stored before the control plane kept that record, one two members
-both submitted, one sent while the session's history was still loading or shortly before it was
-replaced, or one in a history preview, which is read before the history is stored and checked; a
-single-member installation reads "you" either way. Governance decision rows
+stores it, and removes the runner's value wherever the two disagree or no record exists (#2605), so the
+row never names a member on the runner's word alone. Names do not survive a replaced history: Reprocess,
+or an upgrade that changes the history epoch, makes the session's earlier answers neutral for good, and
+a fork names nobody for the answers it inherits. The row reads "Answered at …" until the viewer's
+identity is loaded, and in a shared organization for an answer without a proven member: one of those,
+one from an older runner or control plane, one stored before the control plane kept that record, one two
+members both submitted, one sent while the session's history was still loading, or one in a history
+preview, which is read before the history is stored and checked; a single-member installation reads
+"you" either way. Governance decision rows
 follow the same rule ("Approved by You", "Denied by Grace Hopper", "Approved by Another Member"),
 and their Decided By fact names the member the same way. The answer is the content-safe
 summary the control plane sends with it, which the runner records as `answers` on that request's
