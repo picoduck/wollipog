@@ -13,7 +13,7 @@ const git = (cwd: string, ...args: string[]) => execFileSync("git", [
 ], { encoding: "utf8" }).trim();
 
 for (const mode of ["relaunch", "resume"] as const) test(`automatic launch records durable review proof; an old session gains it on ${mode}`, async (t) => {
-  const root = mkdtempSync(join(tmpdir(), "wollipog-launch-review-"));
+  const root = mkdtempSync(join(tmpdir(), "wollipog-launch-review-é-"));
   const repo = join(root, "repo");
   mkdirSync(repo);
   git(repo, "init", "--quiet", "--initial-branch=main");
@@ -48,11 +48,18 @@ for (const mode of ["relaunch", "resume"] as const) test(`automatic launch recor
   assert.deepEqual(new SessionStore(storePath).readMeta(spec.sessionId)?.launchWorktreeProof, expected);
 
   const head = git(repo, "rev-parse", "HEAD");
+  const reviewEnv = { ...process.env, LC_ALL: "C.UTF-8", LANGUAGE: "de" };
   const bind = () => bindPullRequestScope({
     meta: store.readMeta(spec.sessionId),
     request: { repository: "acme/widget", number: 7, headSha: head },
-    tools: { git: "git", gh: "gh" }, env: process.env,
-    exec: async (command, args, options) => execFileSync(command, args, { encoding: "utf8", env: options?.env }),
+    tools: { git: "git", gh: "gh" }, env: reviewEnv,
+    exec: async (command, args, options) => {
+      if (args.includes("list")) {
+        assert.equal(options?.env?.LC_ALL, "C");
+        assert.equal(options?.env?.LANGUAGE, "C");
+      } else assert.equal(options?.env, reviewEnv, "only listing changes the command environment");
+      return execFileSync(command, args, { encoding: "utf8", env: options?.env });
+    },
     pullRequest: async () => ({ state: "open", baseRepository: "acme/widget", headRepository: "acme/widget",
       headRef: expected.branch, headSha: head, baseSha: head }),
   });
