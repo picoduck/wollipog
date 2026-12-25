@@ -1132,17 +1132,18 @@ export function InboxView({
   // session owns the selection, and the board and a phone show no preview. A query changed to the ID
   // of one session here selects it even over a selection still listed (#4240), so the preview and
   // Enter act on the session named. Only the change does: a later update never moves the selection.
-  const selectedForQueryRef = useRef(normalizedQuery);
-  const queryChanged = selectedForQueryRef.current !== normalizedQuery;
+  // The change is to the text as typed, so the same ID in another case is one.
+  const selectedForQueryRef = useRef(deferredQuery);
+  const queryChanged = selectedForQueryRef.current !== deferredQuery;
   const searchSelects = normalizedQuery !== "" && expandedSessionId === null && !boardMode && !isMobile;
   const namedIds = searchSelects && queryChanged && named ? displayedIds.filter(named) : EMPTY_IDS;
   const searchSelection = namedIds.length === 1 ? namedIds[0]!
     : searchSelects && projectedSelection === null ? displayedIds[0] ?? null : null;
   const displayedSelection = searchSelection ?? projectedSelection;
   useEffect(() => {
-    selectedForQueryRef.current = normalizedQuery;
+    selectedForQueryRef.current = deferredQuery;
     if (searchSelection !== null) selectSession(searchSelection, activeSplit?.key ?? null);
-  }, [activeSplit?.key, normalizedQuery, searchSelection, selectSession]);
+  }, [activeSplit?.key, deferredQuery, searchSelection, selectSession]);
   const displayedSelectedSession = displayedSelection ? sessions.get(displayedSelection) ?? null : null;
   // The preview surface, the seen-dwell, and the row highlight must agree on ONE session. When the
   // persisted selection was projected onto a visible ancestor above, that ancestor is the session

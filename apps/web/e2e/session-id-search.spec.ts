@@ -95,6 +95,20 @@ test.describe("at 1440×900 with a mouse", () => {
     await expect(page.locator("#page-title")).toHaveText(WEST);
   });
 
+  test("the same ID pasted in another case selects its session again", async ({ page }) => {
+    await open(page);
+    await field(page).fill(SESSION_IDS.child);
+    await rowTitles(page).filter({ hasText: "Dispatch Reliability Campaign: Wave 2" }).click();
+    await expect(page.locator(".session-preview-bar .detail-bar-title")).toHaveText("Dispatch Reliability Campaign: Wave 2");
+    await field(page).fill(SESSION_IDS.child.toUpperCase());
+    await expect(page.locator('.inbox-row-shell[aria-selected="true"] .inbox-row-title')).toHaveText(WEST);
+    await expect(page.locator(".session-preview-bar .detail-bar-title")).toHaveText(WEST);
+    await page.keyboard.press("Enter");
+    await expect(page.getByRole("grid", { name: "Sessions", exact: true })).toBeFocused();
+    await page.keyboard.press("Enter");
+    await expect(page.locator("#page-title")).toHaveText(WEST);
+  });
+
   test("the palette opens a session only the server holds, from the keyboard alone", async ({ page }) => {
     const lookups = await open(page, {
       hits: [{ sessionId: SESSION_IDS.root, seq: 1, title: "Dispatch Reliability Campaign: Wave 2", snippet: "stopped s_⟪b6a07e5f41c9⟫ after review" }],

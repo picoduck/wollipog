@@ -479,8 +479,11 @@ test("pasting an ID selects its session, so the preview and Enter act on it (#42
     assert.equal(previewTitle(container), WEST, query);
     await type("");
   }
-  await clickRow(container, WAVE_2);
   await type(SESSION_IDS.child);
+  await clickRow(container, WAVE_2);
+  // The same ID in another case is still a changed query.
+  await type(SESSION_IDS.child.toUpperCase());
+  assert.equal(previewTitle(container), WEST);
   await act(async () => {
     search.dispatchEvent(new domWindow.KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }) as never);
   });
