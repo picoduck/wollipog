@@ -197,14 +197,18 @@ reads and in the status audit event. No table rebuild or historical-row backfill
 ### Skipped and expired runs
 
 An occurrence is skipped or expires as it is claimed, before any command is prepared, so its receipt
-records that nothing was sent. `GET /api/automations/:id` returns two fields for it:
+records that nothing was sent. In `GET /api/automations/:id`, for runs claimed since these fields
+were added:
 
-- `deliveryMode` is `never_sent` for every skipped and expired run, scheduled or signed. A run that
-  was claimed for delivery is `receipted_v53`, including one that failed because its runner stayed
-  unreachable: that runner may already have accepted it. `legacy_at_most_once` marks runs sent before
-  delivery receipts existed.
-- `skipReason` is present only on a skipped run: `concurrency` when an earlier run was still active,
-  or `misfire` when its scheduled time was missed. Run History takes its sentence from this field.
+- `deliveryMode` is `never_sent` when the run was skipped or expired, whether it was scheduled or
+  signed. A run that was claimed for delivery is `receipted_v53`, including one that failed because
+  its runner stayed unreachable: that runner may already have accepted it.
+- `skipReason` is present when the run was skipped, and only then: `concurrency` when an earlier run
+  was still active, or `misfire` when its scheduled time was missed. Run History takes its sentence
+  from this field.
+
+Older rows keep what they were stored with. `legacy_at_most_once` marks runs claimed before delivery
+receipts existed, and also older scheduled runs that were skipped or expired and so never sent.
 
 **Mixed versions.** Both are additive and need no protocol version: runners never receive them, and
 the scheduler acts on the delivery mode only of runs that are still active. The nullable
