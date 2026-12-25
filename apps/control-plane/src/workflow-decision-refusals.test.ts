@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import * as fc from "fast-check";
-import { boundedDecisionString, boundedDecisionStringProblem } from "@wollipog/protocol";
+import { boundedDecisionString, boundedDecisionStringProblem, UI_EVIDENCE_DECISION_MAX_ITEMS } from "@wollipog/protocol";
 import { normalizeWorkflowDecisionSnapshot } from "./sessions.js";
 
 // #4511: a typed decision's refusal names the item, field and rule that failed, never the value.
@@ -55,7 +55,29 @@ test("each UI evidence check names the item, its field and the rule (#4511)", ()
     assert.equal(message, expected, name);
     assert.ok(!message.includes(PRIVATE), `${name}: the refusal does not echo the submitted value`);
   }
-  assert.equal(refusal({ category: "ui_evidence_approval", evidence: [] }), "UI evidence decisions require at least one evidence reference");
+});
+
+test("a malformed, empty or oversized UI evidence list each has its own refusal (#3359)", () => {
+  // Distinct valid references, so only their count can be refused.
+  const batch = (count: number) => ({ category: "ui_evidence_approval", evidence: Array.from({ length: count }, (_, index) =>
+    ({ ...EXTERNAL, evidenceId: `${PRIVATE}-${index + 1}`, uri: `https://example.com/${index + 1}.png?signature=${PRIVATE}` })) });
+  assert.equal(UI_EVIDENCE_DECISION_MAX_ITEMS, 32);
+  for (const count of [1, 32]) {
+    const accepted = normalizeWorkflowDecisionSnapshot(batch(count));
+    assert.ok(accepted.ok, accepted.error ?? "refused without a message");
+    assert.deepEqual(accepted.data, batch(count), `${count} references are kept unchanged`);
+  }
+  assert.equal(refusal(batch(0)), "UI evidence decisions require at least one evidence reference");
+  for (const count of [33, 56]) {
+    const message = refusal(batch(count));
+    assert.equal(message, `UI evidence decisions accept at most 32 evidence references; ${count} given. ` +
+      "Submit the evidence in smaller batches, each as its own request with a different requestId and resourceKey");
+    assert.ok(!message.includes(PRIVATE), "the refusal does not echo the submitted references");
+  }
+  for (const evidence of [undefined, null, PRIVATE, 7, { length: 33, 0: EXTERNAL }]) {
+    assert.equal(refusal({ category: "ui_evidence_approval", evidence }),
+      "UI evidence decisions require evidence as a list of 1 to 32 references");
+  }
 });
 
 test("valid UI evidence normalizes to the same snapshot, in the same key order (#4511)", () => {

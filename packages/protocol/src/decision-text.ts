@@ -15,3 +15,6 @@ export function boundedDecisionStringProblem(value: unknown, max: number): strin
   if (/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/u.test(value)) return "contains a control character";
   return null;
 }
+
+/** The most evidence references one `ui_evidence_approval` decision may name. */
+export const UI_EVIDENCE_DECISION_MAX_ITEMS = 32;

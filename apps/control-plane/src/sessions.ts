@@ -44,7 +44,7 @@ import { ANTIGRAVITY_CROSS_FAMILY_REVIEW_REQUIRED, configuredReview, resolveConf
 import { parseSessionWaitReport } from "./session-waits.js";
 import { isSessionLaunchFailureCode, parseOrchestratorReviewPolicy, sameReviewFamily } from "@wollipog/protocol";
 import { mintCampaignEvidenceAuthority, campaignEvidenceDisclosuresCurrent, type EvidenceAuthorityProposal, type EvidenceAuthorityDisclosures } from "./evidence-authority.js";
-import { campaignIssueForgeUrl, gitlabPublicationPayloadValid, ISSUE_PUBLICATION_BODY_MAX_CHARS, boundedDecisionString, boundedDecisionStringProblem, validGitlabPublisher, campaignRepositoryLocation, supportsPacedVideoReviewPeer } from "@wollipog/protocol";
+import { campaignIssueForgeUrl, gitlabPublicationPayloadValid, ISSUE_PUBLICATION_BODY_MAX_CHARS, boundedDecisionString, boundedDecisionStringProblem, UI_EVIDENCE_DECISION_MAX_ITEMS, validGitlabPublisher, campaignRepositoryLocation, supportsPacedVideoReviewPeer } from "@wollipog/protocol";
 import { forgeActionBranchName, matchingTemporaryBranchReceipt, temporaryBranchDecisionKeptByPolicy, TEMPORARY_BRANCH_CREATION_RPC_TIMEOUT_MS, type TemporaryBranchReceipt } from "@wollipog/protocol";
 import { normalizeIssueClosureEpicMembers } from "@wollipog/protocol";
 import { providerProfileSessionRefusal } from "./provider-profile-route.js";
@@ -1762,8 +1762,14 @@ export function normalizeWorkflowDecisionSnapshot(
       ...(value.recommendationId === undefined ? {} : { recommendationId: value.recommendationId as string }),
       ...(value.issueAdmission === undefined ? {} : { issueAdmission: value.issueAdmission as { boundaryRevision: number; evidenceDigest: string } }) });
   }
-  if (!Array.isArray(value.evidence) || value.evidence.length < 1 || value.evidence.length > 32) {
-    return fail("UI evidence decisions require at least one evidence reference");
+  if (!Array.isArray(value.evidence)) {
+    return fail(`UI evidence decisions require evidence as a list of 1 to ${UI_EVIDENCE_DECISION_MAX_ITEMS} references`);
+  }
+  if (value.evidence.length < 1) return fail("UI evidence decisions require at least one evidence reference");
+  if (value.evidence.length > UI_EVIDENCE_DECISION_MAX_ITEMS) {
+    // Batches sharing a resourceKey would supersede each other, so the remedy names it (#3359).
+    return fail(`UI evidence decisions accept at most ${UI_EVIDENCE_DECISION_MAX_ITEMS} evidence references; ` +
+      `${value.evidence.length} given. Submit the evidence in smaller batches, each as its own request with a different requestId and resourceKey`);
   }
   // Each refusal names the item, its field and the rule, never the submitted value (#4511).
   const evidence: { evidenceId: string; uri?: string; sha256: string; artifactId?: string; mediaType?: string }[] = [];
@@ -13432,7 +13438,7 @@ export class SessionsService {
     ))) {
       return fallback("This Session or Orchestrator runner cannot attest complete video-frame review.");
     }
-    if (video.length !== 1 || normalized.data.evidence.length + 15 > 32) {
+    if (video.length !== 1 || normalized.data.evidence.length + 15 > UI_EVIDENCE_DECISION_MAX_ITEMS) {
       return fallback("Only one short video with at most 16 complete frames can be delegated in one decision.");
     }
     const item = video[0]!;
@@ -13471,7 +13477,7 @@ export class SessionsService {
           retainedSource.sha256 !== source.sha256 || retainedSource.kind !== "video") {
         return fallback("The source video was removed while its frames were being derived.");
       }
-      if (normalized.data.evidence.length - 1 + decoded.frames.length > 32) {
+      if (normalized.data.evidence.length - 1 + decoded.frames.length > UI_EVIDENCE_DECISION_MAX_ITEMS) {
         return fallback("This video has too many complete frames for one UI evidence decision.");
       }
       const frames = decoded.frames.map((frame) => {

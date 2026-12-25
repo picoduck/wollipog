@@ -32,6 +32,7 @@ import {
   SESSION_WORKTREE_CREATE_CLIENT_TIMEOUT_MS,
   TEMPORARY_BRANCH_CREATION_RPC_TIMEOUT_MS,
   WOLLIPOG_AGENT_ACTOR_SESSION_HEADER,
+  UI_EVIDENCE_DECISION_MAX_ITEMS,
   WORKFLOW_DECISION_CHILD_MESSAGE_MAX_CHARS,
   WORKFLOW_QUESTION_ANSWER_MAX_CHARS,
   OWNER_DECISION_LIMITS,
@@ -1585,7 +1586,7 @@ const WORKFLOW_DECISION_RESOURCE_SCHEMA: Json = {
       type: "object",
       properties: {
         category: { const: "ui_evidence_approval" },
-        evidence: { type: "array", minItems: 1, maxItems: 32, items: { type: "object", properties: {
+        evidence: { type: "array", minItems: 1, maxItems: UI_EVIDENCE_DECISION_MAX_ITEMS, items: { type: "object", properties: {
           evidenceId: { type: "string" },
           uri: { type: "string", description: "HTTPS link for external evidence. Optional for a screenshot Session artifact with artifactId and mediaType." },
           sha256: { type: "string", pattern: "^[0-9a-f]{64}$" },
