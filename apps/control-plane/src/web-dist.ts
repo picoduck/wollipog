@@ -13,7 +13,7 @@
  */
 
 import { createHash } from "node:crypto";
-import { closeSync, existsSync, openSync, readFileSync, readSync, statSync } from "node:fs";
+import { closeSync, constants, existsSync, fstatSync, openSync, readFileSync, readSync, statSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { readCompatibleEnv, type LegacyEnvironmentWarning } from "./env-compat.js";
 
@@ -122,7 +122,9 @@ export function webDistCandidates(
   if (isPackagedExec(execPath)) out.push(join(dirname(execPath), "web"));
   out.push(join(cwd, "apps", "web", "dist"));
   out.push(join(cwd, "..", "web", "dist"));
-  return out;
+  // The override often names one of the default locations; trying it twice would report it twice.
+  const paths = out.map((dir) => resolve(dir));
+  return out.filter((_, index) => paths.indexOf(paths[index]!) === index);
 }
 
 /** The file system reads the lookup makes; injectable so tests need no real permissions. */
@@ -134,13 +136,16 @@ export interface WebDistFiles {
 
 /**
  * Reads one byte rather than testing the mode: ACLs, network mounts and mandatory access control can
- * all refuse a read that a permission test allows. `stat` comes first so a FIFO cannot block startup.
+ * all refuse a read that a permission test allows. Startup must not block on a FIFO or device: `stat`
+ * rules out one already there, and the non-blocking open and `fstat` one swapped in afterwards.
  */
 function readFailure(path: string): string | null {
   try {
     if (!statSync(path).isFile()) return NOT_A_FILE;
-    const fd = openSync(path, "r");
+    // Windows has neither FIFOs in the file system nor this flag.
+    const fd = openSync(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
     try {
+      if (!fstatSync(fd).isFile()) return NOT_A_FILE;
       readSync(fd, Buffer.alloc(1));
     } finally {
       closeSync(fd);

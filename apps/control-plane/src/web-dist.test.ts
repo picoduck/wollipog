@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -171,6 +172,43 @@ test("resolveWebDist reports a default location it cannot enter only when that d
     { dir: null, unreadable: [{ dir: "/custom", code: "EACCES" }] }, "the operator chose this one");
   assert.deepEqual(resolveWebDist({}, "/home/other", "/opt/app/cp", { ...denied, exists: (p) => p === sibling }),
     { dir: null, unreadable: [{ dir: sibling, code: "EACCES" }] });
+});
+
+test("a directory reached through two lookup locations is tried and reported once", () => {
+  // The documented direct launch sets the variable to the `web/` directory beside the executable.
+  const sibling = join("/opt/app", "web");
+  const denied = files([sibling, join(sibling, "index.html")], { [join(sibling, "index.html")]: "EACCES" });
+  for (const override of [sibling, `${sibling}/`]) {
+    const env = { WOLLIPOG_WEB_DIST: override };
+    assert.deepEqual(resolveWebDist(env, "/repo", "/opt/app/cp", denied), { dir: null, unreadable: [{ dir: override, code: "EACCES" }] });
+    assert.equal(webDistCandidates(env, "/repo", "/opt/app/cp").length, 3);
+  }
+});
+
+test("a FIFO swapped in for index.html during the check cannot block startup", { skip: process.platform === "win32" && "no FIFOs" }, (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "wollipog-web-dist-fifo-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  writeFileSync(join(dir, "index.html"), "<html></html>");
+  execFileSync("mkfifo", [join(dir, "replacement")]);
+  // In a child process, because a blocked synchronous open could not be interrupted here.
+  const script = `
+    import fs from "node:fs";
+    import { syncBuiltinESMExports } from "node:module";
+    const [dir, module] = process.argv.slice(1);
+    const stat = fs.statSync;
+    fs.statSync = (path, ...rest) => {
+      const info = stat(path, ...rest);
+      if (path === dir + "/index.html" && info.isFile()) fs.renameSync(dir + "/replacement", path);
+      return info;
+    };
+    syncBuiltinESMExports();
+    const { resolveWebDist } = await import(module);
+    console.log(JSON.stringify(resolveWebDist({ WOLLIPOG_WEB_DIST: dir }, dir + "/cwd", process.execPath)));
+  `;
+  const child = spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", script, dir, new URL("./web-dist.ts", import.meta.url).href],
+    { encoding: "utf8", timeout: 15_000 });
+  assert.equal(child.status, 0, child.error?.message ?? child.stderr);
+  assert.deepEqual(JSON.parse(child.stdout), { dir: null, unreadable: [{ dir, code: "NOT_A_FILE" }] });
 });
 
 test("the unreadable-bundle messages name the directory and cause locally, and never in the public 404", () => {
