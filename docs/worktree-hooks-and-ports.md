@@ -82,6 +82,11 @@ started. This is an at-most-once policy for ambiguous steps.
 
 ## Port Allocation
 
+A port block is a reservation, not permission: a provider sandbox can still refuse connections to
+those ports, and an allocated port does not mean that an app is listening. Before a browser capture,
+`wollipog browser preflight --port <port>` tells the two apart (see
+[Browser Preflight](agent-control.md#browser-preflight)).
+
 Each active runner-owned worktree receives a stable contiguous port block. The default runner pool
 is ports 42000 through 51999 in blocks of 20. Configure it in `runner.config.json`:
 

@@ -25,6 +25,10 @@ import {
 } from "./session-management-mcp.js";
 import { UI_EVIDENCE_REVIEWER_PRESET } from "./orchestrator-preset.js";
 import { VERSION } from "./version.js";
+import {
+  COMMAND_APPROVAL_PATH, browserPreflight, connectLoopback, currentNetworkNamespace, formatBrowserPreflight,
+  parseBrowserPreflightArgs, type CommandApproval,
+} from "./browser-preflight.js";
 import { contextGhRunner, type GhRunner } from "./campaign-forge-status.js";
 import { contextGlabRunner, type GlabRunner } from "./campaign-gitlab-status.js";
 import { inspectMergeRequestClosures } from "./gitlab-merge-closures.js";
@@ -1091,6 +1095,21 @@ function sandboxRefusalHint(error: unknown): string {
     : "";
 }
 
+/** Ask this session's runner about the turn running now, over the relay a sandboxed command can
+ * still use. Without a relay, or from a runner that does not answer, the result is unknown. */
+async function readCommandApproval(env: NodeJS.ProcessEnv): Promise<CommandApproval> {
+  const key = readRelayKey(env);
+  const endpoint = env[AGENT_CONTROL_RELAY_ENDPOINT_ENV];
+  const fifo = env[AGENT_CONTROL_RELAY_FIFO_ENV];
+  if (!key || !endpoint) return "unknown";
+  const relay = fifo ? agentControlFifoRelayFetch(fifo, key) : agentControlRelayFetch(endpoint, key);
+  // The relay carries only the path, so this host is never contacted.
+  const response = await relay(`http://runner.invalid${COMMAND_APPROVAL_PATH}`, { signal: AbortSignal.timeout(5_000) });
+  if (!response.ok) return "unknown";
+  const { commandApproval } = JSON.parse(await response.text()) as { commandApproval?: unknown };
+  return commandApproval === "available" || commandApproval === "unavailable" ? commandApproval : "unknown";
+}
+
 export async function runWollipogCli(
   argv: string[],
   env: NodeJS.ProcessEnv,
@@ -1153,6 +1172,23 @@ export async function runWollipogCli(
   // Waiting on a pull request is local and read-only too: it reads GitHub through this machine's
   // `gh` login and never needs a session credential or the control plane.
   if (positional(args)[0] === "pr" && positional(args)[1] !== "park" && !flag(args, "--park")) return runPullRequestCli(args, json, io);
+  // The preflight must observe this command's own boundary, so it runs here, not behind a tool. It
+  // needs no credential: without an answer from the runner the approval route is unknown.
+  if (args[0] === "browser") {
+    const target = parseBrowserPreflightArgs(args);
+    if ("error" in target) {
+      (json ? io.stdout : io.stderr)(json ? `${JSON.stringify({ error: target.error })}\n` : `${target.error}\n`);
+      return 2;
+    }
+    const report = await browserPreflight(target.ports, env, {
+      platform: process.platform,
+      networkNamespace: currentNetworkNamespace,
+      connect: connectLoopback,
+      readCommandApproval: () => readCommandApproval(env),
+    });
+    io.stdout(json ? `${JSON.stringify(report)}\n` : `${formatBrowserPreflight(report)}\n`);
+    return report.outcome === "listening" ? 0 : 3;
+  }
   const parsed = command(args);
   if ("error" in parsed) {
     (json ? io.stdout : io.stderr)(json ? `${JSON.stringify({ error: parsed.error })}\n` : `${parsed.error}\n`);

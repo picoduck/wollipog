@@ -6,6 +6,7 @@ import { artifactGuidance } from "./artifact-guidance.js";
 import { QUESTION_GUIDANCE_RETRACTION, questionGuidance } from "./question-guidance.js";
 import { providerCommandHomeWriteSeparationDiagnostic } from "./provider-command-home-write-separation.js";
 import { shellGuidance } from "./shell-guidance.js";
+import { browserPreflightGuidance, type CommandApproval } from "./browser-preflight.js";
 import { privateRuntimeEnvironment } from "./runtime-environment.js";
 import { restartResumeId } from "./restart-resume.js";
 import { campaignOperationEvidenceCurrent } from "./campaign-operation-evidence.js";
@@ -8043,6 +8044,11 @@ export class SessionManager {
     }
   }
 
+  /** What the session's live turn allows, for `wollipog browser preflight` (#3367). */
+  commandApproval(sessionId: string): CommandApproval {
+    return this.active.get(sessionId)?.client.commandApproval?.() ?? "unknown";
+  }
+
   setAssistantToolsUnavailable(sessionId: string, unavailable: boolean): void {
     if (this.assistantToolsUnavailable.has(sessionId) === unavailable) return;
     if (unavailable) this.assistantToolsUnavailable.add(sessionId);
@@ -12361,7 +12367,7 @@ export class SessionManager {
           artifactGuidance: meta.review ? "" : [
             artifactGuidance(meta, this.controlPlaneProtocolVersion()),
             questionText,
-            shellGuidance(meta), agentControlGuidance,
+            shellGuidance(meta), browserPreflightGuidance(meta), agentControlGuidance,
           ].filter(Boolean).join(" "),
           ...(conversationHandoff ? { acpConversationHandoff: conversationHandoff } : {}),
           ...(resumeId && meta.driver === "acp" && meta.providerConversationCwd

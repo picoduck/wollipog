@@ -35,6 +35,7 @@ wollipog pr closures --file <description.md> [--repo <owner/name|gitlab-host/gro
 wollipog review session run --repo <owner/name|gitlab-host/group/project> --pr <number> --head <sha> --brief-file <path> [--full-reason <text>] --json
 wollipog review session get <review-session-id> --json
 wollipog artifact attach --file <absolute-path> [--name <display-name>] --json
+wollipog browser preflight --port <port> [--port <port>] --json
 wollipog automation request --proposal '<json>' --json
 wollipog automation get <occurrence-id> --json
 wollipog automation execute <occurrence-id> --digest <resource-digest> --json
@@ -757,6 +758,28 @@ to its Orchestrator. An armed merge held that way can't be withdrawn and keeps y
 blocked; request a new `pr_merge` for the same pull request with the `request_workflow_decision`
 tool (not the CLI, which needs the shell), which replaces it. Never merge any pull request except
 through its armed `pr_merge`.
+
+## Before a Browser Capture
+
+A command sandbox can refuse local connections while the app is running, and the browser then fails
+with an error such as `connect EPERM`. Before capturing a local app, run
+`"$WOLLIPOG_CLI" browser preflight --port <port> --json` exactly the way you will run the browser. On
+native Windows use the PowerShell launcher form from the CLI section below, followed by
+`browser preflight --port <port> --json`. An MCP tool cannot answer this, because it runs outside your
+command sandbox. The check connects to loopback only, sends nothing, and changes no permission.
+
+- `listening`: something accepts connections. Confirm that the page is your app before capturing.
+- `no_listener`: start the app or wait for it. Do not ask for a permission change.
+- `socket_denied`: your command may not open the connection. Do not debug the app. Follow
+  `approvalRoute`: when it is `available`, ask for approval of one exact command that runs both the
+  preflight and the capture. When it is `unavailable` or `unknown`, report the blocker and its reason.
+- `network_isolated`: your command has its own network, so an app started outside it is not visible.
+- `no_listener_or_isolated` or `inconclusive`: the cause is unknown. Say so instead of guessing.
+
+A port from `WOLLIPOG_PORT_BLOCK_START` is reserved for your worktree; that is not permission to
+connect to it. `available` means that you may ask, and an approval covers only what it names.
+Exit status is 0 only for `listening`. An older runner lacks the command, and a Direct WSL session's
+bridge refuses it. Then report which error the browser gave without assuming its cause.
 
 ## Private Session Artifacts
 

@@ -1120,6 +1120,82 @@ test("prompt stages localImage inputs in text/image order and cleans them after 
   assert.equal(cleaned, 1);
 });
 
+test("a command approval question is answered from the running turn, not the saved mode (#3367)", async () => {
+  const noImages = async () => ({ paths: [], inputs: [], cleanup: async () => {} });
+  const running = async (config: DriverOptions["config"], extra: Partial<DriverOptions> = {}) => {
+    const h = makeHarness({ config, ...extra }, noImages);
+    const sent: any[] = [];
+    (h.driver as any).threadId = "thread";
+    (h.driver as any).peer = { request: async (_method: string, params: any) => { sent.push(params); return { turn: { id: "turn" } }; } };
+    assert.equal(h.driver.commandApproval(), "unknown", "no turn is running");
+    const turn = h.driver.prompt("work");
+    await new Promise((resolve) => setImmediate(resolve));
+    return { h, sent, finish: async () => { (h.driver as any).settleTurn("end_turn"); await turn; } };
+  };
+  // The control plane shows a saved mode at once, but it only reaches the next turn.
+  for (const [started, saved, during] of [
+    ["on-failure", "on-request", "unknown"], ["danger-full-access", "on-request", "unavailable"],
+    ["on-request", "danger-full-access", "available"],
+  ] as const) {
+    const { h, finish } = await running({ permissionMode: started });
+    h.driver.setConfig({ permissionMode: saved });
+    assert.equal(h.driver.commandApproval(), during, `${started} turn after saving ${saved}`);
+    await finish();
+    assert.equal(h.driver.commandApproval(), "unknown", "the turn ended");
+  }
+  for (const [permissionMode, expected] of [
+    [undefined, "available"], ["auto-review", "available"], ["workspace-write", "available"], ["read-only", "available"],
+    ["untrusted", "unknown"], ["orchestrator", "unavailable"],
+  ] as const) {
+    const { h, finish } = await running({ permissionMode });
+    assert.equal(h.driver.commandApproval(), expected, String(permissionMode));
+    await finish();
+  }
+  // Full access is narrowed to on-request while the session owns a managed worktree.
+  const narrowed = await running({ permissionMode: "danger-full-access" }, {
+    managedWorktreeProtections: () => [{ worktreePath: "/projects/worktrees/other", repoPath: "/projects/repo" }],
+  });
+  assert.equal(narrowed.sent[0].approvalPolicy, "on-request");
+  assert.equal(narrowed.h.driver.commandApproval(), "available");
+  await narrowed.finish();
+});
+
+test("no command approval is reported for a turn Codex has not confirmed or is interrupting (#3367)", async () => {
+  const start = (request: (method: string) => Promise<unknown>) => {
+    const h = makeHarness({ config: { permissionMode: "on-request" } }, async () => ({ paths: [], inputs: [], cleanup: async () => {} }));
+    const d = h.driver as any;
+    d.threadId = "thread";
+    d.peer = { request, notify: () => {} };
+    const notifications = notificationHandlers(h.driver);
+    return { h, d, notifications, turn: h.driver.prompt("work") };
+  };
+  let answer!: (response: unknown) => void;
+  const pending = start((method) => method === "turn/start"
+    ? new Promise((resolve) => { answer = resolve; }) : Promise.resolve({}));
+  await nextTask();
+  assert.equal(pending.h.driver.commandApproval(), "unknown", "turn/start is unanswered");
+  answer({ turn: { id: "turn" } });
+  await nextTask();
+  assert.equal(pending.h.driver.commandApproval(), "available", "the turn is confirmed");
+  pending.h.driver.cancel();
+  assert.equal(pending.h.driver.commandApproval(), "unknown", "the turn is being interrupted");
+  pending.d.settleTurn("cancelled");
+  await pending.turn;
+
+  // A response without a turn id leaves the turn unconfirmed until a notification names it.
+  const unnamed = start(async () => ({}));
+  await nextTask();
+  assert.equal(unnamed.h.driver.commandApproval(), "unknown", "no turn id yet");
+  unnamed.notifications.get("turn/started")!({ threadId: "thread", turn: { id: "named" } });
+  assert.equal(unnamed.h.driver.commandApproval(), "available", "a notification confirmed it");
+  unnamed.d.settleTurn("end_turn");
+  await unnamed.turn;
+
+  const rejected = start(async () => { throw new Error("rejected"); });
+  assert.equal(await rejected.turn, "refusal");
+  assert.equal(rejected.h.driver.commandApproval(), "unknown", "the start was rejected");
+});
+
 test("image-only prompt omits an empty text block", async () => {
   let turnParams: any = null;
   const h = makeHarness({}, async () => ({
