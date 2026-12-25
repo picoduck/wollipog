@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
@@ -652,8 +652,10 @@ test("transient ref-lock failure during post-delete restore retries cleanly with
   assert.deepEqual(heldLocks(commonGitDir, otherAdmin), []);
 });
 
-async function poolWarmCleanupFixture(t: test.TestContext, overlapRefresh: boolean): Promise<void> {
-  const { root, repo, other, base, otherAdmin, commonGitDir } = createFixture(t, "wollipog-pool-warm-retry-");
+async function poolWarmCleanupFixture(t: test.TestContext, overlapRefresh: boolean, symlinkRepo = false): Promise<void> {
+  const { root, repo: physicalRepo, other, base, otherAdmin, commonGitDir } = createFixture(t, "wollipog-pool-warm-retry-");
+  const repo = symlinkRepo ? join(root, "repo-alias") : physicalRepo;
+  if (symlinkRepo) symlinkSync(physicalRepo, repo, process.platform === "win32" ? "junction" : "dir");
   const started = join(root, "warm-smudge-started");
   const go = join(root, "warm-smudge-go");
   writeFileSync(join(repo, ".gitattributes"), "*.slow filter=slow\n");
@@ -820,6 +822,8 @@ test("in-flight detached WorktreePool warmup holding index.lock retries rollback
   (t) => poolWarmCleanupFixture(t, false));
 test("pool index refresh completion resumes rollback and retained-ref cleanup",
   (t) => poolWarmCleanupFixture(t, true));
+test("pool index refresh completion resumes cleanup through a symlinked repository path",
+  (t) => poolWarmCleanupFixture(t, true, true));
 
 test("crash between ref deletion and restore recovers locks and repairs sibling HEAD on restart (CR-2.1)", async (t) => {
   const { root, repo, other, base, commonGitDir, otherAdmin } = createFixture(t, "wollipog-crash-restore-");

@@ -6343,7 +6343,9 @@ export class SessionManager {
     ].filter((record) => record.context.kind === "native").map((record) => record.repoPath));
     for (const repoPath of repoPaths) {
       if (this.shuttingDown) return;
-      if (await resolveNativeCommonGitDirFast(repoPath) === commonGitDir) {
+      const directory = await resolveNativeCommonGitDirFast(repoPath);
+      // Match the journal's canonical lane key, including repositories opened through aliases.
+      if (directory && await realpath(directory).catch(() => directory) === commonGitDir) {
         this.resumeRefCleanupForRepo(repoPath);
       }
     }
