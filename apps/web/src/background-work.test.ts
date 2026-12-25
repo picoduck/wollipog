@@ -3,6 +3,7 @@ import { test } from "node:test";
 import type { BackgroundDeliveryView, ManagedBackgroundJobView } from "@wollipog/protocol";
 import { backgroundJobLabel, backgroundJobShortId, blockedDeliveryStopTarget } from "./background-job-stop.js";
 import {
+  backgroundJobFacts,
   backgroundJobGroupBadge,
   backgroundJobGroupCounts,
   backgroundJobGroupStatus,
@@ -170,4 +171,33 @@ test("exhausted delivery wording supersedes stale Awaiting follow-up until accep
   assert.equal(backgroundJobRowSentence(item, "completed", 0, NOW, [{ ...delivery, retryExhaustionAcknowledgedAt: NOW }]), "Result return stopped");
   assert.equal(backgroundJobRowSentence(item, "completed", 0, NOW, [{ ...delivery, acceptedAt: NOW }]), "Awaiting follow-up");
   assert.equal(backgroundJobRowSentence(item, "completed", 0, NOW, [{ ...delivery, continuationId: "unrelated" }]), "Awaiting follow-up");
+});
+
+test("a job's duration ticks only while it runs, and otherwise ends at its finish or when it was last seen (#5151)", () => {
+  const counts = { total: 1, finished: 0 };
+  const read = (item: ManagedBackgroundJobView, state: Parameters<typeof backgroundJobFacts>[1], now = NOW) => {
+    const { running, duration } = backgroundJobFacts(item, state, counts, now);
+    return [running, duration];
+  };
+  assert.deepEqual(read(job(), "running"), [true, "10m 0s"]);
+  assert.deepEqual(read(job(), "running", NOW + MINUTE), [true, "11m 0s"], "it follows the caller's clock");
+  assert.deepEqual(read(finished(), "completed"), [false, "5m 0s"]);
+  assert.deepEqual(read(finished(), "completed", NOW + MINUTE), [false, "5m 0s"], "a finished job's no longer moves");
+  assert.deepEqual(read(finished({ terminalObservedAt: undefined }), "failed"), [false, "9m 0s"]);
+  assert.deepEqual(read(job(), "lost"), [false, "9m 0s"]);
+  assert.deepEqual(read(job(), "unverified"), [false, "9m 0s"]);
+  assert.deepEqual(read(job({ terminalObservedAt: NOW - 5 * MINUTE }), "running"), [true, "5m 0s"],
+    "a recorded finish ends the duration even before its status arrives");
+  assert.deepEqual(read(finished({ registeredAt: NOW }), "completed"), [false, "0ms"], "never negative");
+  assert.deepEqual(read(job({ lastObservedAt: Number.NaN }), "lost"), [false, ""], "blank where it can't be measured");
+});
+
+test("a job's unfinished siblings are its turn's unfinished jobs without itself (#5151)", () => {
+  const siblings = (item: ManagedBackgroundJobView, total: number, done: number) =>
+    backgroundJobFacts(item, item.terminalStatus ?? "running", { total, finished: done }, NOW).unfinishedSiblings;
+  assert.equal(siblings(finished(), 3, 1), 2, "a finished job is not among the unfinished");
+  assert.equal(siblings(job(), 3, 1), 1, "an unfinished job is, so it leaves itself out");
+  assert.equal(siblings(job(), 1, 0), 0);
+  assert.equal(siblings(finished(), 1, 1), 0);
+  assert.equal(siblings(job(), 2, 2), 0, "never negative, even where receipts count every job finished");
 });
