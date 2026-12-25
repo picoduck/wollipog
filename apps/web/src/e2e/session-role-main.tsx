@@ -71,6 +71,7 @@ const reasons: Record<string, string> = {
   "older-runner": sessionRoleConversionRequirement(202).error,
   strict: "Strict Project Isolation requires the coupled preset. Disable it here to preserve these provider permissions.",
   viewer: "Your Viewer role is read-only.",
+  unavailable: UNAVAILABLE_CHILD_CAPABILITIES.reason!,
 };
 const client: ApiClient = {
   ...api,
@@ -80,7 +81,7 @@ const client: ApiClient = {
   sessionRolePreview: async (_id, role) => ({ currentRole: sessionRole(session), targetRole: role,
     permissionMode: session.permissionMode, available: !reasons[scenario],
     ...(reasons[scenario] ? { reason: reasons[scenario] } : {}),
-    ...(scenario === "strict" ? { policyError: reasons.strict } : {}),
+    ...(scenario === "strict" || scenario === "unavailable" ? { policyError: reasons[scenario] } : {}),
     ...(scenario === "inherited" ? { policyInherited: true } : {}),
     ...(session.roleConversion ? { canRetry: true } : {}),
     ...(role === "orchestrator" ? { orchestratorPolicy: pendingPolicy ?? policy, orchestratorCapabilities: capabilities } : {}),

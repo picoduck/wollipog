@@ -11,7 +11,6 @@ import { expectFullyInViewport, expectNoHorizontalOverflow, expectPageNoHorizont
 const HARNESS = "Qwen Code Enterprise Preview · ACP · WSL Ubuntu-24.04-LTS";
 const MODEL = "qwen/qwen3-coder-480b-a35b-instruct-preview";
 const COMBINATION = "No connected machine supports this Child Harness, Child Model and Child Effort together. Choose Automatic or another combination.";
-const OFFERS_NO_HARNESS = "No connected machine offers this saved Child Harness. Connect one in Connections or choose Automatic.";
 
 interface Surface {
   name: string;
@@ -27,7 +26,7 @@ const SURFACES: Surface[] = [
       return page.locator("section.settings-group").filter({ has: page.getByRole("heading", { name: "Children", exact: true }) });
     },
     choices: [
-      { select: "Child Harness", saved: HARNESS, messages: [OFFERS_NO_HARNESS] },
+      { select: "Child Harness", saved: HARNESS, messages: ["No connected machine offers this saved Child Harness. Connect one in Connections or choose Automatic."] },
       { select: "Child Model", saved: MODEL, messages: ["No connected machine offers this saved model through the selected Child Harness."] },
       { select: "Child Effort", saved: "Max", messages: ["No connected machine offers this saved effort for the selected combination."] },
     ],
@@ -40,7 +39,7 @@ const SURFACES: Surface[] = [
       return page.getByRole("dialog", { name: "Orchestrator Policy" });
     },
     choices: [
-      { select: "Child Harness", saved: HARNESS, messages: [OFFERS_NO_HARNESS] },
+      { select: "Child Harness", saved: HARNESS, messages: ["No connected machine offers this saved Child Harness."] },
       { select: "Child Model", saved: MODEL, messages: ["Choose Automatic or a model a connected machine offers."] },
       { select: "Child Effort", saved: "Max", messages: ["No connected machine offers this saved effort.", "Choose Automatic or an effort a connected machine offers."] },
     ],

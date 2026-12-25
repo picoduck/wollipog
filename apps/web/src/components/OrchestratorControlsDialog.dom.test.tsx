@@ -1324,6 +1324,18 @@ test("with the fixed children's machines offline, Follow-Ups and Completion stil
   assert.deepEqual(writes, [{ expectedRevision: 2, behavior: { ...behaviorView().behavior, followUps: "execute_approved", completion: "stop_and_archive" } }]);
 });
 
+test("a campaign whose kept agent is gone isn't told to connect a machine another agent of that harness couldn't help (#3267)", async () => {
+  // Another agent of the same harness is online, but this campaign keeps its original one.
+  const retainedRow = { ...CLAUDE_HARNESS, name: "Claude Code", models: [], effortLevels: [], supportedPairs: [], installations: 0, machines: 0 };
+  const harness = await open(orchestrator(), { campaignBehavior: async () => behaviorView({ retainedRow }) });
+  await act(async () => editButton(harness.dialog())!.click());
+  await flush();
+  const form = behaviorForm(harness.dialog());
+  await act(async () => form.querySelector<HTMLButtonElement>('[aria-label^="Child Harness:"]')!.click());
+  const kept = [...form.ownerDocument.querySelectorAll('[role="option"]')].map((node) => node.textContent ?? "").find((text) => text.includes("(Unavailable)"));
+  assert.ok(kept?.endsWith("No connected machine offers this saved Child Harness."), kept);
+});
+
 test("with no installations at all, every child value can still be set to Automatic and saved (CR-1.3)", async () => {
   const writes: UpdateOrchestratorCampaignBehaviorRequest[] = [];
   const harness = await open(orchestrator(), {

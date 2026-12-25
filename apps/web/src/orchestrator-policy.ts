@@ -13,7 +13,7 @@ import {
   type ParentControlMode,
   type RunnerView,
 } from "@wollipog/protocol";
-import { agentHarnessMachinesDescription, agentHarnessOptionLabel, modelOptionLabel, UNAVAILABLE_CHILD_HARNESS } from "./agent-presentation.js";
+import { agentHarnessMachinesDescription, agentHarnessOptionLabel, modelOptionLabel } from "./agent-presentation.js";
 import { SKILLS_UNAVAILABLE_ON_TARGET } from "./components/SkillsUnavailableNotice.js";
 import { titleCaseLabel } from "./format.js";
 import { FULL_CONTROL_LINE } from "./full-control-readiness.js";
@@ -328,7 +328,9 @@ export function evaluateOrchestratorPolicy(context: OrchestratorPolicyContext, d
       label: harness.installations > 0 ? agentHarnessOptionLabel(harness) : `${agentHarnessOptionLabel(harness)} (Unavailable)`,
       description: harness.installations > 0
         ? agentHarnessMachinesDescription(harness)
-        : UNAVAILABLE_CHILD_HARNESS,
+        // No advice to connect a machine: a campaign that keeps its original agent can't use another
+        // machine's agent of the same harness.
+        : "No connected machine offers this saved Child Harness.",
     })),
   ];
   const scopedModels = new Map<string, { displayName: string; harnessNames: Set<string> }>();

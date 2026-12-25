@@ -2307,7 +2307,7 @@ test("unavailable saved child choices are explained by machines, not installatio
     assert.doesNotMatch(policyRow(fixture.container).textContent ?? "", forbidden, "the summary row");
     const dialog = await openPolicy(fixture.container);
     for (const [select, lines] of [
-      ["Child Harness", ["No connected machine offers this saved Child Harness. Connect one in Connections or choose Automatic."]],
+      ["Child Harness", ["No connected machine offers this saved Child Harness."]],
       // The model picker shows why a choice can't be made in place of its description.
       ["Child Model", ["Choose Automatic or a model a connected machine offers."]],
       ["Child Effort", ["No connected machine offers this saved effort.", "Choose Automatic or an effort a connected machine offers."]],

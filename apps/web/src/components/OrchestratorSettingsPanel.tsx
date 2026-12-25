@@ -9,7 +9,7 @@ import {
   type OrchestratorSettingsView,
   type DelegatableWorkflowDecisionCategory,
 } from "@wollipog/protocol";
-import { agentHarnessMachinesDescription, agentHarnessOptionLabel, modelDriftText, modelOptionLabel, pinnedModelChoices, UNAVAILABLE_CHILD_HARNESS } from "../agent-presentation.js";
+import { agentHarnessMachinesDescription, agentHarnessOptionLabel, modelDriftText, modelOptionLabel, pinnedModelChoices } from "../agent-presentation.js";
 import { ApiError } from "../api.js";
 import { useApi } from "../api-context.js";
 import {
@@ -281,7 +281,7 @@ export function OrchestratorSettingsPanel({ discoveryRevision }: { discoveryRevi
         swatch: <AgentIcon driver={harness.driver} agentName={harness.name} size={14} />,
         description: harness.installations > 0
           ? agentHarnessMachinesDescription(harness)
-          : UNAVAILABLE_CHILD_HARNESS,
+          : "No connected machine offers this saved Child Harness. Connect one in Connections or choose Automatic.",
       });
     }
     return options;

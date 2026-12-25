@@ -70,13 +70,17 @@ const connection: UiConnectionRuntime = {
   createSocket: () => ({ readyState: UI_SOCKET_OPEN, onopen: null, onmessage: null, onclose: null, onerror: null, send() {}, close() {} }), close() {},
 };
 
-/** Change Session Role open on a Standard session whose proposed Orchestrator settings hold `behavior`. */
-async function openRoleDialog(behavior: Partial<OrchestratorDefaults["behavior"]>) {
+const COMBINATION = "No connected machine supports this Child Harness, Child Model and Child Effort together. Choose Automatic or another combination.";
+
+/** Change Session Role open on a Standard session whose proposed Orchestrator settings hold `behavior`.
+ * With a `policyError` the server refuses the settings but leaves them open to repair. */
+async function openRoleDialog(behavior: Partial<OrchestratorDefaults["behavior"]>, policyError?: string) {
   const defaults = structuredClone(DEFAULT_ORCHESTRATOR_DEFAULTS);
   const policy = { version: 1, ...defaults, behavior: { ...defaults.behavior, ...behavior }, sources: {} };
   const client = {
     ...api,
-    sessionRolePreview: async () => ({ currentRole: "normal", targetRole: "orchestrator", available: true,
+    sessionRolePreview: async () => ({ currentRole: "normal", targetRole: "orchestrator", available: !policyError,
+      ...(policyError ? { reason: policyError, policyError } : {}),
       orchestratorPolicy: policy, orchestratorCapabilities: CAPABILITIES }),
   } as unknown as ApiClient;
   const session = { id: "session", title: "Session", role: "normal", status: "idle" } as unknown as SessionView;
@@ -108,10 +112,9 @@ async function openRoleDialog(behavior: Partial<OrchestratorDefaults["behavior"]
 
 test("Change Session Role explains unavailable child choices by machines, not installations (#3267)", async () => {
   const forbidden = /installation|runner|advertis/i;
-  const view = await openRoleDialog({ childHarness: RETIRED, childModel: "retired-model", childEffort: "max" });
+  const view = await openRoleDialog({ childHarness: RETIRED, childModel: "retired-model", childEffort: "max" }, COMBINATION);
   try {
-    assert.equal(view.problem()?.textContent?.trim(),
-      "No connected machine supports this Child Harness, Child Model and Child Effort together. Choose Automatic or another combination.");
+    assert.equal(view.problem()?.textContent?.trim(), COMBINATION);
     assert.equal(view.changeDisabled(), true);
     for (const [select, message] of [
       ["Child Harness", "No connected machine offers this Child Harness."],

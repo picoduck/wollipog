@@ -50,10 +50,6 @@ export function agentHarnessIdentityLabel(identity: AgentHarnessIdentity): strin
   return agentHarnessOptionLabel({ ...identity, name: identity.agentId });
 }
 
-/** What a saved Child Harness option says once no connected Machine provides it. */
-export const UNAVAILABLE_CHILD_HARNESS =
-  "No connected machine offers this saved Child Harness. Connect one in Connections or choose Automatic.";
-
 /** How many connected Machines provide a Child Harness option. */
 export function agentHarnessMachinesDescription(
   harness: Pick<OrchestratorHarnessCapability, "installations" | "machines">,
