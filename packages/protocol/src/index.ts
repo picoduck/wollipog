@@ -9737,6 +9737,25 @@ export type OutboundEventDeliveryStatus =
   | "failed"
   | "dropped";
 
+/** Why a delivery's latest attempt did not arrive (#3593). `http_status` pairs with `statusCode`;
+ * `address_not_allowed` is the control plane's own refusal of a target; `tls_error` covers the
+ * certificate and the handshake; `interrupted` means the attempt ended without a receipt; `canceled`
+ * means the control plane gave the delivery up (its subscription was revoked, or it lost authority);
+ * `deferred` is a retry the control plane postponed, not a failure. Later control planes may add
+ * kinds; readers must tolerate one, and must not take it for a deferral. */
+export type OutboundEventFailureKind =
+  | "http_status"
+  | "connection_refused"
+  | "connection_reset"
+  | "timed_out"
+  | "address_not_found"
+  | "address_not_allowed"
+  | "tls_error"
+  | "interrupted"
+  | "canceled"
+  | "deferred"
+  | "other";
+
 /** Content-free operator receipt. The signed request body and secret are never projected. */
 export interface OutboundEventDeliveryView {
   deliveryId: string;
@@ -9751,6 +9770,9 @@ export interface OutboundEventDeliveryView {
   statusCode?: number;
   nextRetryAt?: number;
   error?: string;
+  /** Recorded with `error`. Absent when nothing failed, and from control planes and receipts that
+   * predate it: only `error` describes those. */
+  failureKind?: OutboundEventFailureKind;
 }
 
 export interface OutboundEventEnvelope {

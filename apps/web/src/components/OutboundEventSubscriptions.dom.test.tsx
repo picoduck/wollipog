@@ -317,6 +317,33 @@ test("an opened row lists its events in words, names only included extras, and s
   }
 });
 
+test("the Deliveries table labels a receipt from its failure kind, and from its text when it has none (#3593)", async () => {
+  const fixture = await mount([subscription("kinds")], {
+    kinds: [
+      delivery("interrupted", { status: "retrying", failureKind: "interrupted", statusCode: 500, error: "reworded", nextRetryAt: NOW + 6 * MINUTE + 10_000 }),
+      delivery("refused", { status: "failed", failureKind: "connection_refused", statusCode: undefined, error: "reworded" }),
+      delivery("deferred", { status: "retrying", failureKind: "deferred", statusCode: undefined, error: "reworded", nextRetryAt: NOW }),
+      delivery("legacy", { status: "failed", statusCode: undefined, error: "Delivery timed out" }),
+      delivery("legacy-deferred", { status: "retrying", statusCode: undefined, error: "Delivery deferred during control-plane shutdown", nextRetryAt: NOW }),
+    ],
+  });
+  try {
+    const row = await expand(fixture.container, "kinds");
+    const results = [...row.querySelectorAll("tbody .status")].map((badge) =>
+      [badge.textContent, [...badge.classList].find((name) => name.startsWith("t-"))]);
+    assert.deepEqual(results, [
+      ["Interrupted", "t-danger"],
+      ["Connection Refused", "t-danger"],
+      ["Pending", "t-neutral"],
+      ["Timed Out", "t-danger"],
+      ["Pending", "t-neutral"],
+    ]);
+    assert.doesNotMatch(row.textContent ?? "", /reworded/);
+  } finally {
+    await unmount(fixture);
+  }
+});
+
 test("⋯ offers Copy Callback URL, Resume while paused and Rotate Secret, with Revoke Subscription last after a separator", async () => {
   const fixture = await mount([subscription("paused", { state: "paused" }), subscription("active")]);
   try {

@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { once } from "node:events";
 import { test } from "node:test";
-import type { AddressInfo } from "node:net";
+import { createServer as createTcpServer, type AddressInfo, type Server } from "node:net";
+import type { OutboundEventFailureKind } from "@wollipog/protocol";
 import { verifyAutomationTriggerSignature } from "./automation-trigger-ingress.js";
 import type { ClaimedOutboundEventDelivery, ControlPlaneDb } from "./db.js";
 import {
@@ -391,4 +392,176 @@ test("compaction cooldown is measured from when compaction runs after deliveries
   } finally {
     Date.now = originalNow;
   }
+});
+
+const publicLookup = (async () => [{ address: "93.184.216.34", family: 4 }]) as never;
+
+/** The one receipt a delivery settles, given how its host resolves and how its request ends. */
+async function settledReceipt(input: {
+  item?: Partial<ClaimedOutboundEventDelivery>;
+  lookup?: unknown;
+  transport?: () => Promise<{ statusCode: number }>;
+  timeoutMs?: number;
+  db?: Record<string, unknown>;
+}): Promise<Record<string, unknown>> {
+  const settled: Array<Record<string, unknown>> = [];
+  const db = Object.assign(fakeDb({ claims: [delivery(input.item)], settled }), input.db);
+  const service = new OutboundEventsService(db, quietLogger, (input.lookup ?? publicLookup) as never,
+    input.transport as never, input.timeoutMs);
+  await service.tick(10_000);
+  assert.equal(settled.length, 1);
+  return settled[0]!;
+}
+
+const rejecting = (error: unknown) => async () => { throw error; };
+const coded = (code: string, message = "reworded by a later release") => Object.assign(new Error(message), { code });
+
+test("a non-2xx response is recorded as an HTTP status failure whether or not it retries (#3593)", async () => {
+  for (const statusCode of [302, 404, 410, 500, 503]) {
+    const receipt = await settledReceipt({ transport: async () => ({ statusCode }) });
+    assert.equal(receipt.failureKind, "http_status", String(statusCode));
+    assert.equal(receipt.statusCode, statusCode);
+  }
+  const exhausted = await settledReceipt({
+    item: { attempt: OUTBOUND_EVENT_RETRY_DELAYS_MS.length + 1 }, transport: async () => ({ statusCode: 503 }),
+  });
+  assert.equal(exhausted.disposition, "failed");
+  assert.equal(exhausted.failureKind, "http_status");
+  const delivered = await settledReceipt({ transport: async () => ({ statusCode: 204 }) });
+  assert.equal(delivered.disposition, "delivered");
+  assert.equal("failureKind" in delivered, false, "a delivery that arrived has no failure");
+});
+
+test("a transport failure's kind comes from its error code, never its message (#3593)", async () => {
+  const kinds: Array<[OutboundEventFailureKind, string[]]> = [
+    ["connection_refused", ["ECONNREFUSED"]],
+    ["timed_out", ["ETIMEDOUT", "ERR_SOCKET_CONNECTION_TIMEOUT"]],
+    ["address_not_found", ["ENOTFOUND", "EAI_AGAIN"]],
+    ["connection_reset", ["ECONNRESET"]],
+    ["tls_error", ["CERT_HAS_EXPIRED", "DEPTH_ZERO_SELF_SIGNED_CERT", "SELF_SIGNED_CERT_IN_CHAIN",
+      "UNABLE_TO_VERIFY_LEAF_SIGNATURE", "UNABLE_TO_GET_ISSUER_CERT_LOCALLY", "HOSTNAME_MISMATCH",
+      "ERR_TLS_CERT_ALTNAME_INVALID", "ERR_SSL_WRONG_VERSION_NUMBER", "EPROTO", "UNSPECIFIED"]],
+    ["other", ["EHOSTUNREACH", "HPE_INVALID_CONSTANT"]],
+  ];
+  for (const [kind, codes] of kinds) {
+    for (const code of codes) {
+      const receipt = await settledReceipt({ transport: rejecting(coded(code)) });
+      assert.equal(receipt.failureKind, kind, code);
+      assert.equal(receipt.error, "reworded by a later release", "the recorded text is unchanged");
+      assert.equal(receipt.disposition, "retry");
+    }
+  }
+  assert.equal((await settledReceipt({ transport: rejecting(new Error("connect ECONNREFUSED 10.0.0.1:443")) })).failureKind,
+    "other", "text alone never decides");
+  assert.equal((await settledReceipt({ transport: rejecting("not an error") })).failureKind, "other");
+  assert.equal((await settledReceipt({ transport: rejecting(undefined) })).failureKind, "other");
+});
+
+test("a nested transport failure is read through its aggregated errors and its cause (#3593)", async () => {
+  // Node reports several attempted addresses as one AggregateError with an empty message, whose code
+  // is its first attempt's.
+  const aggregate = Object.assign(new AggregateError([coded("ENETUNREACH"), coded("ECONNREFUSED")], ""), { code: "ENETUNREACH" });
+  assert.equal((await settledReceipt({ transport: rejecting(aggregate) })).failureKind, "connection_refused");
+  assert.equal((await settledReceipt({
+    transport: rejecting(new Error("request failed", { cause: new Error("wrapped", { cause: coded("CERT_HAS_EXPIRED") }) })),
+  })).failureKind, "tls_error");
+  assert.equal((await settledReceipt({
+    transport: rejecting(new AggregateError([coded("ENETUNREACH"), coded("EHOSTUNREACH")], "")),
+  })).failureKind, "other");
+  const cyclic = coded("ENETUNREACH") as Error & { cause?: unknown };
+  cyclic.cause = cyclic;
+  assert.equal((await settledReceipt({ transport: rejecting(cyclic) })).failureKind, "other");
+});
+
+test("a refused target is recorded by why it was refused (#3593)", async () => {
+  const answers = (...addresses: string[]) => async () => addresses.map((address) => ({ address, family: 4 }));
+  const cases: Array<[string, OutboundEventFailureKind, Partial<ClaimedOutboundEventDelivery>, unknown]> = [
+    ["lookup failed", "address_not_found", {}, rejecting(coded("ESERVFAIL"))],
+    ["no addresses", "address_not_found", {}, answers()],
+    ["private address", "address_not_allowed", {}, answers("10.1.2.3")],
+    ["one private address among public ones", "address_not_allowed", {}, answers("93.184.216.34", "10.1.2.3")],
+    ["unusable address family", "address_not_allowed", {}, async () => [{ address: "93.184.216.34", family: 0 }]],
+    ["address outside the owner's exception", "address_not_allowed", { privateAddresses: ["10.1.2.4"] }, answers("10.1.2.3")],
+    ["malformed exception", "address_not_allowed", { privateAddresses: ["8.8.8.8"] }, answers("8.8.8.8")],
+    ["plain HTTP", "address_not_allowed", { callbackUrl: "http://events.example.test/hook" }, answers("93.184.216.34")],
+    ["unreadable URL", "other", { callbackUrl: "not a url" }, answers("93.184.216.34")],
+  ];
+  for (const [name, kind, item, lookup] of cases) {
+    const receipt = await settledReceipt({
+      item, lookup, transport: async () => { throw new Error("a refused target must never be contacted"); },
+    });
+    assert.equal(receipt.failureKind, kind, name);
+    assert.notEqual(receipt.error, "a refused target must never be contacted", name);
+  }
+});
+
+test("a timeout is recorded as one, during the lookup or the request (#3593)", async () => {
+  const lookup = await settledReceipt({ lookup: () => new Promise<never>(() => {}), timeoutMs: 0 });
+  assert.equal(lookup.failureKind, "timed_out");
+  assert.equal(lookup.error, "Delivery timed out");
+  const settled: Array<Record<string, unknown>> = [];
+  const service = new OutboundEventsService(fakeDb({ claims: [delivery()], settled }), quietLogger, publicLookup,
+    async (_target, _delivery, signal) => await new Promise((_, reject) =>
+      signal.addEventListener("abort", () => reject(coded("ECONNRESET")), { once: true })), 0);
+  await service.tick(10_000);
+  assert.equal(settled[0]?.failureKind, "timed_out", "the abort's reason wins over the error it caused");
+});
+
+test("a rotation and a shutdown are recorded as deferrals, even once the response arrived (#3593)", async () => {
+  for (const interrupt of [
+    (service: OutboundEventsService) => { service.rotate("oes_1", 10_001); },
+    (service: OutboundEventsService) => { void service.close(); },
+  ]) {
+    for (const statusCode of [undefined, 500]) {
+      const settled: Array<Record<string, unknown>> = [];
+      const service: OutboundEventsService = new OutboundEventsService(fakeDb({ claims: [delivery()], settled }), quietLogger,
+        publicLookup, async () => {
+          interrupt(service);
+          if (statusCode === undefined) throw coded("ECONNRESET");
+          return { statusCode };
+        });
+      await service.tick(10_000);
+      assert.equal(settled[0]?.disposition, "deferred");
+      assert.equal(settled[0]?.failureKind, "deferred");
+      assert.match(String(settled[0]?.error), /^Delivery deferred /);
+    }
+  }
+});
+
+test("a delivery dropped for lost Assistant authority is recorded as canceled (#3593)", async () => {
+  // Authority is checked before the lookup and again after it.
+  for (const answers of [[false], [true, false]]) {
+    const receipt = await settledReceipt({
+      item: { assistantConnectionId: "conn_1" },
+      db: { assistantWork: { authorizeDelivery: () => answers.shift() } },
+      transport: async () => { throw new Error("must not be contacted"); },
+    });
+    assert.equal(receipt.disposition, "dropped");
+    assert.equal(receipt.failureKind, "canceled");
+  }
+});
+
+test("real connections record their refusal, reset and TLS failures (#3593)", async (t) => {
+  const listen = async (server: Server) => {
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    t.after(() => server.close());
+    return (server.address() as AddressInfo).port;
+  };
+  const settle = (callbackUrl: string) => settledReceipt({ item: { callbackUrl } });
+  const droppingPort = await listen(createTcpServer((socket) => { socket.on("error", () => {}); socket.destroy(); }));
+  assert.equal((await settle(`http://127.0.0.1:${droppingPort}/hook`)).failureKind, "connection_reset");
+  // The connection closes before TLS starts: the message names TLS, the code says what happened.
+  const handshake = await settle(`https://127.0.0.1:${droppingPort}/hook`);
+  assert.equal(handshake.failureKind, "connection_reset");
+  assert.match(String(handshake.error), /TLS/);
+  const plainPort = await listen(createServer((_request, response) => response.end()));
+  assert.equal((await settle(`https://127.0.0.1:${plainPort}/hook`)).failureKind, "tls_error");
+  const closed = createTcpServer();
+  closed.listen(0, "127.0.0.1");
+  await once(closed, "listening");
+  const closedPort = (closed.address() as AddressInfo).port;
+  closed.close();
+  await once(closed, "close");
+  assert.equal((await settle(`http://127.0.0.1:${closedPort}/hook`)).failureKind, "connection_refused");
 });

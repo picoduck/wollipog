@@ -152,6 +152,7 @@ import {
   type AutomationTriggerView,
   type OutboundEventDeliveryStatus,
   type OutboundEventDeliveryView,
+  type OutboundEventFailureKind,
   type OutboundEventEnvelope,
   type OutboundEventKind,
   type OutboundEventSubscriptionScope,
@@ -2364,6 +2365,7 @@ CREATE TABLE IF NOT EXISTS outbound_event_deliveries (
   last_attempt_at  INTEGER,
   status_code      INTEGER,
   error            TEXT,
+  failure_kind     TEXT,
   created_at       INTEGER NOT NULL,
   updated_at       INTEGER NOT NULL,
   UNIQUE (subscription_id, event_id),
@@ -4695,6 +4697,7 @@ interface OutboundEventDeliveryRow {
   status: OutboundEventDeliveryStatus; payload_json: string | null; attempt_count: number;
   next_attempt_at: number | null; lease_id: string | null; lease_expires_at: number | null;
   last_attempt_at: number | null; status_code: number | null; error: string | null;
+  failure_kind: string | null;
   created_at: number; updated_at: number;
 }
 
@@ -8102,6 +8105,8 @@ export class ControlPlaneDb {
       ["automation_trigger_invocations", "trigger_generation INTEGER"],
       ["automation_trigger_invocations", "trigger_issuer_kind TEXT"],
       ["automation_trigger_invocations", "trigger_issuer_id TEXT"],
+      // Additive (#3593): stored delivery receipts have no failure kind, with no backfill.
+      ["outbound_event_deliveries", "failure_kind TEXT"],
     ] as const) {
       try {
         db.exec(`ALTER TABLE ${table} ADD COLUMN ${column}`);
@@ -36033,7 +36038,7 @@ export class ControlPlaneDb {
       this.stmt(
         `UPDATE outbound_event_deliveries
          SET status='dropped',payload_json=NULL,next_attempt_at=NULL,lease_id=NULL,lease_expires_at=NULL,
-             error='Subscription revoked before delivery',updated_at=?
+             error='Subscription revoked before delivery',failure_kind='canceled',updated_at=?
          WHERE subscription_id=? AND status IN ('pending','retrying','delivering')`,
       ).run(now, subscriptionId);
       return true;
@@ -36069,7 +36074,8 @@ export class ControlPlaneDb {
     return this.atomic(() => {
       this.stmt(
         `UPDATE outbound_event_deliveries SET status='retrying',next_attempt_at=?,lease_id=NULL,
-             lease_expires_at=NULL,error='Delivery lease expired before a receipt was recorded',updated_at=?
+             lease_expires_at=NULL,error='Delivery lease expired before a receipt was recorded',
+             failure_kind='interrupted',updated_at=?
          WHERE status='delivering' AND lease_expires_at<=?`,
       ).run(now, now, now);
       const rows = this.stmt(
@@ -36115,13 +36121,14 @@ export class ControlPlaneDb {
     deliveryId: string;
     subscriptionId: string;
     leaseId: string;
-    disposition: "delivered" | "retry" | "failed" | "deferred" | "dropped";
     now: number;
     statusCode?: number;
     nextAttemptAt?: number;
     error?: string;
     pauseReason?: string;
-  }): boolean {
+  } & ({ disposition: "delivered" } | {
+    disposition: "retry" | "failed" | "deferred" | "dropped"; failureKind: OutboundEventFailureKind;
+  })): boolean {
     return this.atomic(() => {
       const status = input.disposition === "retry" || input.disposition === "deferred"
         ? "retrying"
@@ -36129,10 +36136,11 @@ export class ControlPlaneDb {
       const changed = this.stmt(
         `UPDATE outbound_event_deliveries SET status=?,payload_json=CASE WHEN ?='retrying' THEN payload_json ELSE NULL END,
              attempt_count=CASE WHEN ?='deferred' AND attempt_count>0 THEN attempt_count-1 ELSE attempt_count END,
-             next_attempt_at=?,lease_id=NULL,lease_expires_at=NULL,status_code=?,error=?,updated_at=?
+             next_attempt_at=?,lease_id=NULL,lease_expires_at=NULL,status_code=?,error=?,failure_kind=?,updated_at=?
          WHERE delivery_id=? AND subscription_id=? AND status='delivering' AND lease_id=?`,
       ).run(status, status, input.disposition, input.nextAttemptAt ?? null, input.statusCode ?? null,
-        input.error?.slice(0, 500) ?? null, input.now, input.deliveryId, input.subscriptionId, input.leaseId);
+        input.error?.slice(0, 500) ?? null, input.disposition === "delivered" ? null : input.failureKind,
+        input.now, input.deliveryId, input.subscriptionId, input.leaseId);
       if (Number(changed.changes) !== 1) return false;
       if (input.disposition === "delivered") {
         this.stmt(
@@ -37361,6 +37369,7 @@ export class ControlPlaneDb {
       ...(row.status_code === null ? {} : { statusCode: row.status_code }),
       ...(row.next_attempt_at === null ? {} : { nextRetryAt: row.next_attempt_at }),
       ...(row.error ? { error: row.error } : {}),
+      ...(row.failure_kind ? { failureKind: row.failure_kind as OutboundEventFailureKind } : {}),
     };
   }
 

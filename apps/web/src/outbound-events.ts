@@ -1,5 +1,6 @@
 import type {
   OutboundEventDeliveryView,
+  OutboundEventFailureKind,
   OutboundEventKind,
   OutboundEventSubscriptionView,
 } from "@wollipog/protocol";
@@ -77,17 +78,40 @@ export function callbackUrlError(value: string): string | null {
 
 /** A retry the server deferred (a secret rotation, a shutdown) rather than one a failure caused. */
 function deferred(delivery: OutboundEventDeliveryView): boolean {
-  return delivery.status === "retrying" && delivery.statusCode === undefined &&
-    /^Delivery deferred\b/i.test(delivery.error ?? "");
+  if (delivery.status !== "retrying") return false;
+  if (delivery.failureKind !== undefined) return delivery.failureKind === "deferred";
+  return delivery.statusCode === undefined && /^Delivery deferred\b/i.test(delivery.error ?? "");
+}
+
+const FAILURE_LABELS: Record<Exclude<OutboundEventFailureKind, "http_status" | "deferred">, string> = {
+  connection_refused: "Connection Refused",
+  connection_reset: "Connection Reset",
+  timed_out: "Timed Out",
+  address_not_found: "Address Not Found",
+  address_not_allowed: "Address Not Allowed",
+  tls_error: "Certificate Error",
+  interrupted: "Interrupted",
+  canceled: "Canceled",
+  other: "Delivery Failed",
+};
+
+/** A recorded failure kind in words. The kind describes the latest attempt, while `statusCode` can be
+ * left from an earlier one, so only `http_status` reads it. A kind this dashboard doesn't know says
+ * no more than that the delivery failed. */
+function failureKindLabel(kind: OutboundEventFailureKind, statusCode: number | undefined): string {
+  if (kind === "http_status" && statusCode !== undefined) return `HTTP ${statusCode}`;
+  return Object.hasOwn(FAILURE_LABELS, kind) ? FAILURE_LABELS[kind as keyof typeof FAILURE_LABELS] : FAILURE_LABELS.other;
 }
 
 /**
  * What went wrong with the delivery's last attempt, in words ("HTTP 500", "Connection Refused"), or
- * null when it has not failed. A failed or retrying delivery always has an answer.
+ * null when it has not failed. A failed or retrying delivery always has an answer. The recorded kind
+ * decides (#3593); a control plane or receipt that predates it is read from its status and text.
  */
 export function deliveryFailure(delivery: OutboundEventDeliveryView): string | null {
   if (delivery.status !== "failed" && delivery.status !== "retrying") return null;
   if (deferred(delivery)) return null;
+  if (delivery.failureKind !== undefined) return failureKindLabel(delivery.failureKind, delivery.statusCode);
   const code = delivery.statusCode;
   if (code !== undefined && (code < 200 || code >= 300)) return `HTTP ${code}`;
   const error = delivery.error ?? "";
