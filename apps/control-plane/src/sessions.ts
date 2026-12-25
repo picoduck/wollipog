@@ -22638,8 +22638,10 @@ export class SessionsService {
       : undefined;
     // The runner repeats the member on its resolution, so the control plane keeps its own record of
     // whom it sent for this occurrence and shows nobody the record does not prove (#2605).
-    const sentAnswer = action === "submit" && pending.occurrenceId
-      ? { sessionId, occurrenceId: pending.occurrenceId, requestId, questions: pending.questions ?? [], userId: answeredByUserId ?? null }
+    // An async answer's command targets the recovery id, whatever occurrence the runner's card names.
+    const targetOccurrenceId = pending.async ? pending.recoveryId : pending.occurrenceId;
+    const sentAnswer = action === "submit" && targetOccurrenceId
+      ? { sessionId, occurrenceId: targetOccurrenceId, requestId, questions: pending.questions ?? [], userId: answeredByUserId ?? null }
       : undefined;
 
     if ((pending.async || pending.recoveryReason === "provider_restart") && action === "submit") {
@@ -22721,7 +22723,7 @@ export class SessionsService {
 
     const answerId = randomUUID();
     if (sentAnswer) this.db.questionAnswerers.record(sentAnswer, answerId);
-    const unsend = this.db.questionAnswerers.markSent(sessionId, answerId);
+    const settle = this.db.questionAnswerers.markSent(sessionId, answerId);
     const sent = this.hub.sendToRunner(session.runnerId, {
       type: "answer_question", sessionId, requestId, answers, action,
       ...(pending.occurrenceId ? { occurrenceId: pending.occurrenceId } : {}),
@@ -22730,8 +22732,8 @@ export class SessionsService {
       ...(resolvedByParentSessionId ? { resolvedByParentSessionId } : {}),
       ...(automaticResponse && action === "dismiss" && actor.kind === "system" ? { automaticResponse } : {}),
     });
+    settle(sent);
     if (!sent) {
-      unsend();
       this.recordGovernanceAudit(session, pending, "resolution", "delivery_failed", actor, Date.now(), {
         content: auditContent,
       });

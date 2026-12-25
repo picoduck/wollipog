@@ -2689,14 +2689,19 @@ stores it, and removes the runner's value wherever the two disagree or no record
 row never names a member on the runner's word alone. A named member sent an answer to that exact
 question before the resolution was stored, and no other member did; the control plane cannot tell which
 logged resolution the runner produced from that answer, or when it really logged it, so a dishonest
-runner can attach the name of a member who did answer to its own resolution of that same question.
-Names do not survive a replaced history: Reprocess, or an upgrade that changes the history epoch, makes
-the session's earlier answers neutral for good, and a fork names nobody for the answers it inherits. The
-row reads "Answered at …" until the viewer's identity is loaded, and in a shared organization for an
-answer without a proven member: one of those, one from an older runner or control plane, one stored
-before the control plane kept that record, one two members both submitted, one sent while the session's
-history was still loading, or one in a history preview, which is read before the history is stored and
-checked; a single-member installation reads "you" either way. Governance decision rows
+runner can attach the name of a member who did answer to its own resolution of that same question. There
+is one exception: for a blocking question recovered after a provider restart, the control plane relies
+on the runner's card for which asking the answer belongs to, so a dishonest runner could put the name on
+another asking with the same request id and the same question. Names do not survive a replaced history:
+Reprocess, or an upgrade that changes the history epoch, makes the session's earlier answers neutral for
+good, and a fork names nobody for the answers it inherits. The row reads "Answered at …" until the
+viewer's identity is loaded, and in a shared organization for an answer without a proven member: one of
+those, one from an older runner or control plane, one to a question stored before the control plane kept
+that record, one two members both submitted, one sent while the session's history was still loading or
+interrupted by a crash of the control plane as it was sent, or one in a history preview, which is read
+before the history is stored and checked; a single-member installation reads "you" for any of these that
+has an answer summary, and "Answered at …" for one with neither a summary nor a member. Governance
+decision rows
 follow the same rule ("Approved by You", "Denied by Grace Hopper", "Approved by Another Member"),
 and their Decided By fact names the member the same way. The answer is the content-safe
 summary the control plane sends with it, which the runner records as `answers` on that request's

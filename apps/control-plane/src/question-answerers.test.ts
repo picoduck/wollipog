@@ -36,11 +36,13 @@ function fixture(options: { path?: string; protocol?: number; log?: LoggedEvent[
     agents: [{ id: "a1", name: "Agent", driver: "codex-app-server", command: "fixture", available: true }],
   } as unknown as Parameters<ControlPlaneDb["registerRunner"]>[0], 1, protocol);
   const hub = new Hub(db);
-  const runner = { log: options.log ?? [], epoch: 1, accepts: true };
+  const runner = { log: options.log ?? [], epoch: 1, accepts: true, closing: false };
   const sent: ControlPlaneToRunner[] = [];
   const socket = { send(data: string) {
     const message = JSON.parse(data) as ControlPlaneToRunner;
     if (!runner.accepts && ["answer_question", "durable_session_command"].includes(message.type)) throw new Error("socket closed");
+    // The WebSocket library drops a write on a closing socket without an error.
+    if (runner.closing) return;
     sent.push(message);
     if (message.type === "session_history_page") {
       const page = message.opening ? runner.log : runner.log.filter((event) => event.seq > message.afterSeq);
@@ -54,7 +56,7 @@ function fixture(options: { path?: string; protocol?: number; log?: LoggedEvent[
       queueMicrotask(() => hub.resolveRunnerRequest({ type: "session_history_result", requestId: message.requestId,
         sessionId: message.sessionId, ok: true, events: runner.log.filter((event) => event.seq > message.afterSeq) }));
     }
-  } } as Parameters<Hub["attachRunner"]>[1];
+  }, get open() { return !runner.closing; } } as Parameters<Hub["attachRunner"]>[1];
   hub.attachRunner(RUNNER, socket);
   const warnings: string[] = [];
   const svc = new SessionsService(db, hub,
@@ -553,6 +555,94 @@ test("a queued answer proves its member only for what follows its delivery (#260
   f.db.close();
 });
 
+/** The answers that reached the runner, by the occurrence or recovery id they carried. */
+const answersSent = (f: ReturnType<typeof fixture>) => f.sent.flatMap((message) =>
+  message.type === "answer_question" ? [message.occurrenceId]
+    : message.type === "durable_session_command" && message.command.type === "answer_recovered_question"
+      ? [message.command.recoveryId] : []);
+const flushOutbox = (f: ReturnType<typeof fixture>) =>
+  (f.svc as unknown as { promptOutbox: SessionPromptOutbox }).promptOutbox.flush(Date.now() + 3_600_000);
+
+for (const queued of [false, true]) {
+  const kind = queued ? "queued" : "direct";
+  const claim = { answeredByUserId: "usr_grace", ...(queued ? { occurrenceId: "request_ask" } : {}) };
+  const ask = (f: ReturnType<typeof fixture>) => f.ask("ask", "request_ask", queued ? { async: true } : {});
+
+  test(`a ${kind} answer interrupted before its send names nobody after a restart (#2605)`, () => {
+    const root = mkdtempSync(join(tmpdir(), "wollipog-question-answerers-crash-"));
+    const path = join(root, "control-plane.db");
+    try {
+      const before = fixture({ path });
+      ask(before);
+      const send = before.hub.sendToRunner.bind(before.hub);
+      before.hub.sendToRunner = (runnerId, message) => {
+        if (message.type === "answer_question" || message.type === "durable_session_command") throw new Error("crash");
+        return send(runnerId, message);
+      };
+      try { before.answer("ask", GRACE, "request_ask"); } catch { /* the control plane stops here */ }
+      assert.deepEqual(answersSent(before), []);
+      before.db.close();
+
+      const after = fixture({ path, sessionId: before.id, log: before.runner.log });
+      after.resolve("ask", claim);
+      assert.deepEqual([after.members(), after.publishedMembers()], [["none"], ["none"]]);
+      // Whether the first send went out is unknown by now, so a queued answer sent again proves nothing.
+      flushOutbox(after);
+      assert.deepEqual(answersSent(after), queued ? ["request_ask"] : []);
+      after.resolve("ask", claim);
+      assert.deepEqual(after.members(), ["none", "none"]);
+      after.db.close();
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test(`a ${kind} answer names its member once the runner's open socket takes it (#2605)`, () => {
+    const f = fixture();
+    ask(f);
+    f.runner.closing = true;
+    assert.equal(f.answer("ask", GRACE, "request_ask").ok, queued, "only a queued answer waits for the next socket");
+    f.resolve("ask", claim);
+    assert.deepEqual([answersSent(f), f.members()], [[], ["none"]], "a closing socket drops the write");
+    f.runner.closing = false;
+    if (queued) flushOutbox(f);
+    else {
+      f.reoffer("ask");
+      assert.ok(f.answer("ask", GRACE, "request_ask").ok);
+    }
+    assert.deepEqual(answersSent(f), ["request_ask"]);
+    f.resolve("ask", claim);
+    assert.deepEqual(f.members(), ["none", "usr_grace"]);
+    f.db.close();
+  });
+}
+
+test("an async answer counts for the asking its command targets, not the one its card shows (#2605)", () => {
+  const f = fixture();
+  const offer = (occurrenceId: string, recoveryId: string) => f.db.setPendingApproval(f.id, { kind: "question",
+    requestId: "ask", occurrenceId, recoveryId, async: true, title: "Deploy?", options: [], questions: QUESTIONS });
+  for (const id of ["request_a", "request_b", "request_c"]) f.ask("ask", id, { async: true });
+  // The runner's cards name one asking and point the answer at another with the same question.
+  offer("request_a", "request_b");
+  assert.ok(f.answer("ask", GRACE, "request_a").ok);
+  offer("request_a", "request_c");
+  assert.ok(f.answer("ask", GRACE, "request_a").ok);
+  // The runner reports that answer failed, so another member can answer the question it went to.
+  const { id: failed } = f.db.raw().prepare("SELECT command_id AS id FROM session_prompt_commands ORDER BY rowid DESC")
+    .get() as { id: string };
+  f.db.recordSessionPromptCommandReceipt({ commandId: failed, runnerId: RUNNER, sessionId: f.id, state: "failed",
+    revision: 5, now: Date.now() });
+  offer("request_c", "request_c");
+  assert.ok(f.answer("ask", ADA, "request_c").ok);
+  assert.deepEqual(answersSent(f), ["request_b", "request_c", "request_c"]);
+  f.resolve("ask", { occurrenceId: "request_a", answeredByUserId: "usr_grace" });
+  f.resolve("ask", { occurrenceId: "request_b", answeredByUserId: "usr_grace" });
+  f.resolve("ask", { occurrenceId: "request_c", answeredByUserId: "usr_ada" });
+  const expected = ["none", "usr_grace", "none"];
+  assert.deepEqual([f.members(), f.publishedMembers()], [expected, expected]);
+  f.db.close();
+});
+
 test("a reused command id never revives a cancelled answer (#2605)", () => {
   // A recovered answer's command id comes from the request and recovery ids alone, so it is used again
   // once the outbox has pruned the cancelled command. The last id cannot be stored exactly.
@@ -707,18 +797,26 @@ test("upgrading drops members recorded before the control plane kept its own rec
       occurrenceId: "request_old", questions: QUESTIONS }));
     insert.run(f.id, 2, 2, 101, "question_resolved", JSON.stringify(resolution));
     legacy.prepare("UPDATE sessions SET hydrated_seq=2 WHERE id=?").run(f.id);
+    // An event left behind by a deleted session must not stop the upgrade.
+    legacy.exec("PRAGMA foreign_keys = OFF");
+    insert.run("gone", 1, 1, 100, "question_request", JSON.stringify({ kind: "question_request", requestId: "old",
+      occurrenceId: "request_old", questions: QUESTIONS }));
     legacy.close();
 
     const { answeredByUserId: _member, ...neutral } = resolution;
     const upgraded = fixture({ path, sessionId: f.id, log: [{ seq: 2, ts: 101, payload: neutral }] });
-    assert.deepEqual(upgraded.db.listEvents(f.id).at(-1)!.payload, neutral, "only the unproven member is gone");
+    assert.deepEqual(upgraded.db.listEvents(f.id)[1]!.payload, neutral, "only the unproven member is gone");
+    // Another member may have answered an earlier question before the control plane kept its record.
+    upgraded.reoffer("old");
+    assert.ok(upgraded.answer("old").ok);
+    upgraded.resolve("old", { answeredByUserId: "usr_grace" });
     upgraded.ask("new", "request_new");
     assert.ok(upgraded.answer("new").ok);
     upgraded.resolve("new", { answeredByUserId: "usr_grace" });
     upgraded.db.close();
 
     const reopened = fixture({ path, sessionId: f.id });
-    assert.deepEqual(reopened.members(), ["none", "usr_grace"], "a later open keeps members proven since");
+    assert.deepEqual(reopened.members(), ["none", "none", "usr_grace"], "a later open keeps members proven since");
     reopened.db.close();
   } finally {
     rmSync(root, { recursive: true, force: true });

@@ -5,7 +5,8 @@ import type { AgentQuestion, SessionEventPayload } from "@wollipog/protocol";
 type QuestionRequest = Extract<SessionEventPayload, { kind: "question_request" }>;
 type QuestionResolution = Extract<SessionEventPayload, { kind: "question_resolved" }>;
 
-/** One submitted answer. `userId` is null when no member submitted it. */
+/** One submitted answer, with the occurrence its command targets. `userId` is null when no member
+ * submitted it. */
 export interface SentQuestionAnswer {
   sessionId: string;
   occurrenceId: string;
@@ -47,6 +48,10 @@ const storable = (id: string) => !/[\0\p{Cs}]/u.test(id);
  * answer, or when it really logged it. A dishonest runner can therefore attach the name of a member who
  * did answer to a resolution of its own for that same question.
  *
+ * The exception: the command for a blocking question recovered after a provider restart carries the
+ * runner's own recovery id, not an occurrence. Which asking that answer belongs to rests on the runner's
+ * card, so a dishonest runner could put the name on another asking with the same request id and question.
+ *
  * Reading a history again proves nothing: where an earlier answer belongs in it is no longer known. So
  * replacing a stored history drops its names for good, a fork shows none for the answers it inherits,
  * and an answer sent before a replacement only contests later ones. */
@@ -54,7 +59,8 @@ export class QuestionAnswerers {
   constructor(private readonly db: DatabaseSync) {}
 
   /** Creating the table marks the upgrade: members stored before it rest on the runner's word alone,
-   * so the same transaction removes them. Every later write is checked. */
+   * so the same transaction removes them. Every later write is checked. Who answered the questions stored
+   * by then is not known either, so each gets one sent answer by nobody, which keeps it neutral. */
   static install(db: DatabaseSync): void {
     if (db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='question_answerers'").get()) return;
     db.exec("BEGIN IMMEDIATE");
@@ -78,6 +84,10 @@ export class QuestionAnswerers {
         UPDATE session_events SET payload=json_remove(payload, '$.answeredByUserId')
          WHERE kind='question_resolved'
            AND CASE WHEN json_valid(payload) THEN json_type(payload, '$.answeredByUserId') END IS NOT NULL;
+        INSERT INTO question_answerers (session_id, command_id, occurrence_id, request_id, question_digest, user_id, sent)
+        SELECT DISTINCT session_id, '', json_extract(payload, '$.occurrenceId'), '', '', '', 1 FROM session_events
+         WHERE kind='question_request' AND session_id IN (SELECT id FROM sessions)
+           AND CASE WHEN json_valid(payload) THEN json_type(payload, '$.occurrenceId') END='text';
       `);
       db.exec("COMMIT");
     } catch (error) {
@@ -99,9 +109,11 @@ export class QuestionAnswerers {
     ).run(answer.sessionId, commandId, answer.occurrenceId, answer.requestId, digestOf(answer.questions), answer.userId ?? "");
   }
 
-  /** Bind the command's answer to the question it goes to, durably before the send. Returns a function
-   * that takes that back when the send is refused. */
-  markSent(sessionId: string, commandId: string): () => void {
+  /** Mark the command's answer sent, durably before the send, but bound to no question yet: a crash can
+   * leave it unknown whether it went out, and an unbound answer only contests. Call the returned function
+   * with the send's outcome in the same synchronous step. It binds an accepted answer to the question
+   * it went to, and takes the mark back from a refused one. */
+  markSent(sessionId: string, commandId: string): (accepted: boolean) => void {
     // A command id can be used again once the outbox has pruned its first use.
     const row = this.db.prepare(
       `SELECT id, occurrence_id, request_id, question_digest, sent
@@ -120,8 +132,15 @@ export class QuestionAnswerers {
       question.requestId === row.request_id && digestOf(question.questions) === row.question_digest &&
       this.db.prepare("SELECT 1 FROM sessions WHERE id=? AND hydrated_seq>=runner_history_tail_seq").get(sessionId);
     const update = this.db.prepare("UPDATE question_answerers SET sent=?, question_seq=? WHERE id=?");
-    update.run(1, known ? latest!.seq : null, row.id);
-    return () => { update.run(0, null, row.id); };
+    update.run(1, null, row.id);
+    return (accepted) => {
+      if (accepted && !known) return;
+      try {
+        update.run(accepted ? 1 : 0, accepted ? latest!.seq : null, row.id);
+      } catch {
+        // The answer's own outcome stands. Unbound, it names nobody.
+      }
+    };
   }
 
   /** The stored history was dropped to be read again, so no sent answer can be placed in it. */

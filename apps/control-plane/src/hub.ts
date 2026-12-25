@@ -148,6 +148,8 @@ export interface Socket {
   /** Bytes already queued by the WebSocket implementation. Test doubles may omit this; production
    * UI and runner sockets expose the live ws.bufferedAmount value. */
   readonly bufferedAmount?: number;
+  /** False once the transport is closing: it then drops a write without an error. Test doubles may omit this. */
+  readonly open?: boolean;
   /** Production ws sends complete asynchronously. Synchronous test doubles omit this. */
   readonly asyncDelivery?: boolean;
   close?(code?: number, reason?: string): void;
@@ -944,7 +946,8 @@ export class Hub {
     }
     msg = this.withAgentQuestions(runnerId, this.withArtifactUploads(runnerId, this.withProjectMemory(runnerId, msg)));
     const socket = this.runnerSockets.get(runnerId);
-    if (!socket) return false;
+    // A closing socket is not a delivery, and its close handler is already on the way.
+    if (!socket || socket.open === false) return false;
     try {
       socket.send(JSON.stringify(msg));
       return true;
