@@ -11,6 +11,7 @@ import {
 import { ControlPlaneDb } from "./db.js";
 import { HistoryPreviewReader } from "./history-preview.js";
 import { Hub } from "./hub.js";
+import type { SessionPromptOutbox } from "./session-prompt-outbox.js";
 import { SessionsService } from "./sessions.js";
 
 type Resolution = Extract<SessionEventPayload, { kind: "question_resolved" }>;
@@ -39,7 +40,7 @@ function fixture(options: { path?: string; protocol?: number; log?: LoggedEvent[
   const sent: ControlPlaneToRunner[] = [];
   const socket = { send(data: string) {
     const message = JSON.parse(data) as ControlPlaneToRunner;
-    if (!runner.accepts && message.type === "answer_question") throw new Error("socket closed");
+    if (!runner.accepts && ["answer_question", "durable_session_command"].includes(message.type)) throw new Error("socket closed");
     sent.push(message);
     if (message.type === "session_history_page") {
       const page = message.opening ? runner.log : runner.log.filter((event) => event.seq > message.afterSeq);
@@ -175,7 +176,7 @@ test("a reused request id never inherits an earlier occurrence's member (#2605)"
   f.db.close();
 });
 
-test("a question logged with an unusable occurrence id never lends its resolution an earlier member (#2605)", async () => {
+test("a question logged with an unusable occurrence id never lends its resolution an earlier member (#2605)", () => {
   // The transcript reads a falsy occurrence id as none and lands the resolution on that question.
   for (const occurrenceId of ["", 0, false, null]) {
     const f = fixture();
@@ -186,9 +187,6 @@ test("a question logged with an unusable occurrence id never lends its resolutio
       questions: [{ ...QUESTIONS[0]!, question: "Delete production?" }] });
     f.resolve("ask", { occurrenceId: "request_real", answeredByUserId: "usr_grace" });
     assert.deepEqual(f.members(), ["none"], `stored for ${JSON.stringify(occurrenceId)}`);
-    const preview = await new HistoryPreviewReader(f.db, f.hub)
-      .read(f.id, f.db.getRunnerHistoryState(f.id)!.eventEpoch, { limit: 50 });
-    assert.deepEqual(membersOf(preview!.events.map((event) => event.payload)), ["none"]);
     f.db.close();
   }
 });
@@ -285,6 +283,123 @@ test("an occurrence answered by two different members names neither (#2605)", ()
   f.db.close();
 });
 
+test("a question asked again names whoever answered each asking, cached or reloaded (#2605)", async () => {
+  const f = fixture();
+  const resolution = (user: string) => ({ occurrenceId: "request_again", answeredByUserId: user });
+  f.ask("again", "request_again", { async: true });
+  assert.ok(f.answer("again", GRACE, "request_again").ok);
+  f.resolve("again", resolution("usr_grace"));
+  // Delivery failed before the provider saw it, so the runner logs the same occurrence once more.
+  const settle = () => f.db.raw().prepare("UPDATE session_prompt_commands SET state='failed'").run();
+  settle();
+  f.ask("again", "request_again", { async: true });
+  f.resolve("again", resolution("usr_grace"));
+  f.ask("again", "request_again", { async: true });
+  assert.ok(f.answer("again", ADA, "request_again").ok);
+  f.resolve("again", resolution("usr_ada"));
+  f.resolve("again", resolution("usr_grace"));
+  const expected = ["usr_grace", "none", "usr_ada", "none"];
+  assert.deepEqual(f.members(), expected);
+  await f.reload();
+  assert.deepEqual(f.members(), expected);
+  f.db.close();
+});
+
+test("a second member's answer to one asking removes the member already stored for it (#2605)", async () => {
+  const f = fixture();
+  f.ask("contested", "request_contested");
+  assert.ok(f.answer("contested", GRACE).ok);
+  f.resolve("contested", { answeredByUserId: "usr_grace" });
+  assert.deepEqual(f.members(), ["usr_grace"]);
+  // The runner offers the card again without logging the question again.
+  f.db.setPendingApproval(f.id, { kind: "question", requestId: "contested", occurrenceId: "request_contested",
+    title: "Deploy?", options: [], questions: QUESTIONS });
+  assert.ok(f.answer("contested", ADA).ok);
+  f.resolve("contested", { answeredByUserId: "usr_ada" });
+  assert.deepEqual(f.members(), ["none", "none"]);
+  await f.reload();
+  assert.deepEqual(f.members(), ["none", "none"], "a reload reads the same");
+  f.db.close();
+});
+
+test("an answer sent while the stored history is incomplete leaves its question unnamed (#2605)", async () => {
+  const f = fixture();
+  f.ask("ask", "request_ask");
+  assert.ok(f.answer("ask", GRACE).ok);
+  f.resolve("ask", { answeredByUserId: "usr_grace" });
+  const reoffer = () => f.db.setPendingApproval(f.id, { kind: "question", requestId: "ask", occurrenceId: "request_ask",
+    title: "Deploy?", options: [], questions: QUESTIONS });
+  // The history is replaced, and the member answers the reopened card before it is read again.
+  f.runner.epoch = 2;
+  f.db.reconcileRunnerHistory(f.id, f.runner.epoch, f.runner.log.length);
+  assert.deepEqual(f.members(), []);
+  reoffer();
+  assert.ok(f.answer("ask", ADA).ok);
+  f.runner.log.push({ seq: 3, ts: 103,
+    payload: { kind: "question_resolved", requestId: "ask", answered: true, answeredByUserId: "usr_grace" } });
+  await f.svc.hydrateHistory(f.id);
+  assert.deepEqual(f.members(), ["none", "none"]);
+  f.db.close();
+});
+
+test("pruned history never lends its member to the same question asked again (#2605)", () => {
+  const f = fixture();
+  f.ask("ask", "request_ask");
+  assert.ok(f.answer("ask").ok);
+  f.resolve("ask", { answeredByUserId: "usr_grace" });
+  f.db.raw().prepare("UPDATE sessions SET archived=1, archived_at=1, status='completed' WHERE id=?").run(f.id);
+  while (!f.db.pruneArchivedHistoryBatch(f.id, { cutoff: 2, retentionDays: 7, now: 3, maxEvents: 100,
+    maxPayloadBytes: 1_000_000, maxSearchLength: 1_000_000 }).finished) { /* batches */ }
+  assert.deepEqual(f.members(), []);
+  f.db.raw().prepare("UPDATE sessions SET archived=0, archived_at=NULL, status='running' WHERE id=?").run(f.id);
+  f.ask("ask", "request_ask");
+  f.resolve("ask", { answeredByUserId: "usr_grace" });
+  assert.deepEqual(f.members(), ["none"]);
+  f.db.close();
+});
+
+test("a queued answer proves its member only once it is sent (#2605)", () => {
+  const f = fixture();
+  const delivered = () => [...new Set(f.sent.flatMap((message) =>
+    message.type === "durable_session_command" && message.command.type === "answer_recovered_question"
+      ? [message.command.requestId] : []))];
+  const claim = (id: string) => f.resolve(id, { occurrenceId: `request_${id}`, answeredByUserId: "usr_grace" });
+  const { promptOutbox } = f.svc as unknown as { promptOutbox: SessionPromptOutbox };
+  const flush = (now: number) => promptOutbox.flush(now);
+  const paused = f.db.campaignPaused.bind(f.db);
+  f.db.campaignPaused = () => true;
+  for (const id of ["cancelled", "held"]) {
+    f.ask(id, `request_${id}`, { async: true });
+    assert.ok(f.answer(id, GRACE, `request_${id}`).ok);
+  }
+  assert.deepEqual(delivered(), [], "the pause holds both answers");
+  const queued = f.db.raw().prepare("SELECT command_id AS id FROM session_prompt_commands ORDER BY rowid")
+    .all() as Array<{ id: string }>;
+  assert.equal(f.db.cancelPendingSessionPromptCommand(f.id, queued[0]!.id, Date.now()), "cancelled");
+  claim("cancelled");
+  assert.deepEqual([f.members(), f.publishedMembers()], [["none"], ["none"]]);
+
+  f.db.campaignPaused = paused;
+  flush(Date.now() + 1);
+  assert.deepEqual(delivered(), ["held"]);
+  claim("held");
+  claim("cancelled");
+  assert.deepEqual(f.members(), ["none", "usr_grace", "none"]);
+
+  // A send the socket refuses is no evidence either; the retry that goes out is.
+  f.ask("refused", "request_refused", { async: true });
+  f.runner.accepts = false;
+  assert.ok(f.answer("refused", GRACE, "request_refused").ok);
+  claim("refused");
+  f.runner.accepts = true;
+  f.hub.attachRunner(RUNNER, f.socket);
+  flush(Date.now() + 3_600_000);
+  assert.deepEqual(delivered(), ["held", "refused"]);
+  claim("refused");
+  assert.deepEqual(f.members(), ["none", "usr_grace", "none", "none", "usr_grace"]);
+  f.db.close();
+});
+
 test("an answer that never left does not contest the next one (#2605)", () => {
   const f = fixture();
   f.ask("ask", "request_ask");
@@ -308,44 +423,46 @@ test("an older runner's answer without a member stays unnamed (#2605)", () => {
   f.db.close();
 });
 
-test("a history preview shows only members its own page proves (#2605)", async () => {
+test("a history preview names no member until its history is stored and checked (#2605)", async () => {
   const f = fixture();
   f.emit({ kind: "user_message", text: "Go" });
-  f.ask("honest", "request_honest");
-  assert.ok(f.answer("honest").ok);
-  f.resolve("honest", { answeredByUserId: "usr_grace" });
-  f.ask("forged", "request_forged");
-  assert.ok(f.answer("forged").ok);
-  f.resolve("forged", { answeredByUserId: "usr_ada" });
-  const reader = new HistoryPreviewReader(f.db, f.hub);
-  const eventEpoch = f.db.getRunnerHistoryState(f.id)!.eventEpoch;
-  const preview = await reader.read(f.id, eventEpoch, { limit: 50 });
-  assert.ok(preview);
-  assert.deepEqual(membersOf(preview.events.map((event) => event.payload)), ["usr_grace", "none"]);
-
-  const later = await reader.read(f.id, eventEpoch, { limit: 50, logEpoch: preview.logEpoch,
-    throughSeq: preview.throughSeq, turnStartSeq: preview.turnStartSeq, afterSeq: 2 });
-  assert.ok(later);
-  assert.deepEqual(membersOf(later.events.map((event) => event.payload)), ["none", "none"],
-    "a page without the question proves no member");
-  f.db.close();
-});
-
-test("answerer records follow a fork and leave with their session (#2605)", () => {
-  const f = fixture();
   f.ask("ask", "request_ask");
   assert.ok(f.answer("ask").ok);
   f.resolve("ask", { answeredByUserId: "usr_grace" });
+  const preview = await new HistoryPreviewReader(f.db, f.hub)
+    .read(f.id, f.db.getRunnerHistoryState(f.id)!.eventEpoch, { limit: 50 });
+  assert.deepEqual(membersOf(preview!.events.map((event) => event.payload)), ["none"]);
+  assert.deepEqual(f.members(), ["usr_grace"]);
+  f.db.close();
+});
+
+test("a fork inherits only members its own history proves, and records leave with their session (#2605)", () => {
+  const f = fixture();
+  const async = (id: string) => ({ occurrenceId: `request_${id}`, answeredByUserId: "usr_grace" });
+  f.ask("before", "request_before");
+  assert.ok(f.answer("before").ok);
+  f.resolve("before", { answeredByUserId: "usr_grace" });
+  f.ask("after", "request_after", { async: true });
+  f.emit({ kind: "conversation_checkpoint", turn: 1 });
+  const inherited = [...f.runner.log];
+  assert.ok(f.answer("after", GRACE, "request_after").ok);
+  f.resolve("after", async("after"));
+  assert.deepEqual(f.members(), ["usr_grace", "usr_grace"]);
+  const fork = (id: string, sourceTurn: number) => {
+    f.db.createSessionFromSnapshot({ id, workspaceId: "w1", agentId: "a1", title: "Fork", driver: "codex-app-server",
+      status: "idle", useWorktree: false, worktreePath: null, config: {}, preview: null, pendingApproval: null,
+      tokensIn: 0, tokensOut: 0, costUsd: 0, seq: 0, createdAt: 2, updatedAt: 2,
+    } as unknown as Parameters<ControlPlaneDb["createSessionFromSnapshot"]>[0], RUNNER, 2, undefined, undefined,
+    { sourceSessionId: f.id, sourceTurn });
+    for (const { payload, ts } of inherited) f.db.appendEvent(id, payload, ts);
+    f.db.appendEvent(id, { kind: "question_resolved", requestId: "after", answered: true, ...async("after") }, 200);
+    return membersOf(f.db.listEvents(id).map((event) => event.payload));
+  };
+  assert.deepEqual(fork("fork", 1), ["usr_grace", "none"], "the answer after the checkpoint is not the fork's");
+  assert.deepEqual(fork("unknown", 7), ["none", "none"], "a checkpoint the control plane never saw proves nothing");
+
   const records = (id: string) => (f.db.raw().prepare("SELECT COUNT(*) AS n FROM question_answerers WHERE session_id=?")
     .get(id) as { n: number }).n;
-  f.db.createSessionFromSnapshot({ id: "fork", workspaceId: "w1", agentId: "a1", title: "Fork", driver: "codex-app-server",
-    status: "idle", useWorktree: false, worktreePath: null, config: {}, preview: null, pendingApproval: null,
-    tokensIn: 0, tokensOut: 0, costUsd: 0, seq: 0, createdAt: 2, updatedAt: 2,
-  } as unknown as Parameters<ControlPlaneDb["createSessionFromSnapshot"]>[0], RUNNER, 2, undefined, undefined,
-  { sourceSessionId: f.id, sourceTurn: 1 });
-  for (const { payload, ts } of f.runner.log) f.db.appendEvent("fork", payload, ts);
-  assert.deepEqual(membersOf(f.db.listEvents("fork").map((event) => event.payload)), ["usr_grace"]);
-
   f.db.deleteSession(f.id);
   assert.equal(records(f.id), 0);
   assert.equal(records("fork"), 1);

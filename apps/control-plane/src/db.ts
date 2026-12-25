@@ -21193,7 +21193,7 @@ export class ControlPlaneDb {
           `INSERT INTO session_forks (target_session_id, source_session_id, source_turn, created_at)
            VALUES (?, ?, ?, ?)`,
         ).run(snap.id, fork.sourceSessionId, fork.sourceTurn, now);
-        this.questionAnswerers.copyToFork(fork.sourceSessionId, snap.id);
+        this.questionAnswerers.copyToFork(fork.sourceSessionId, fork.sourceTurn, snap.id);
         const launcherUserId = fork.launcherUserId ?? this.sessionLauncherUserId(fork.sourceSessionId);
         if (launcherUserId) this.insertSessionLauncher(snap.id, scope.organizationId, launcherUserId, now);
       }
@@ -23022,6 +23022,7 @@ export class ControlPlaneDb {
           AND json_extract(payload, '$.toolCallId') IS NOT NULL`,
     ).run(...events);
     for (const rowid of searchRows) this.deleteSearchRow(rowid);
+    this.questionAnswerers.forgetAskings(events);
     this.stmt(`DELETE FROM session_events WHERE id IN (${events.map(() => "?").join(",")})`).run(...events);
     this.stmt(
       `UPDATE sessions SET message_count=MAX(0, COALESCE(message_count, 0)-?),
@@ -31421,7 +31422,7 @@ export class ControlPlaneDb {
       );
       const command = this.getSessionPromptCommand(commandId)!;
       dismissPredecessor();
-      if (input.questionAnswer) this.questionAnswerers.record(input.questionAnswer);
+      if (input.questionAnswer) this.questionAnswerers.record(input.questionAnswer, commandId);
       this.db.exec("COMMIT");
       return { command, disposition: "deliverable" };
     } catch (error) {

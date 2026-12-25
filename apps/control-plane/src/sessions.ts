@@ -22719,7 +22719,9 @@ export class SessionsService {
       return ok(this.db.getSession(sessionId)!);
     }
 
-    const forgetSentAnswer = sentAnswer && this.db.questionAnswerers.record(sentAnswer);
+    const answerId = randomUUID();
+    if (sentAnswer) this.db.questionAnswerers.record(sentAnswer, answerId);
+    const unsend = this.db.questionAnswerers.markSent(sessionId, answerId);
     const sent = this.hub.sendToRunner(session.runnerId, {
       type: "answer_question", sessionId, requestId, answers, action,
       ...(pending.occurrenceId ? { occurrenceId: pending.occurrenceId } : {}),
@@ -22729,7 +22731,7 @@ export class SessionsService {
       ...(automaticResponse && action === "dismiss" && actor.kind === "system" ? { automaticResponse } : {}),
     });
     if (!sent) {
-      forgetSentAnswer?.();
+      unsend();
       this.recordGovernanceAudit(session, pending, "resolution", "delivery_failed", actor, Date.now(), {
         content: auditContent,
       });

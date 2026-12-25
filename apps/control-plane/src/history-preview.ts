@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { SESSION_HISTORY_PAGE_MAX_BYTES, SESSION_HISTORY_PREVIEW_BYTE_BUDGET, runnerSupportsProtocol, type SessionHistoryHandoff, type SessionHistoryPreview } from "@wollipog/protocol";
 import type { ControlPlaneDb } from "./db.js";
 import type { Hub } from "./hub.js";
+import { withoutAnswerer } from "./question-answerers.js";
 
 export interface HistoryPreviewRead {
   logEpoch?: number;
@@ -97,7 +98,8 @@ export class HistoryPreviewReader {
           span = Math.max(1, Math.floor(span / 2));
           continue;
         }
-        return { events: this.db.questionAnswerers.verifyPage(sessionId, result.events),
+        // Only stored history proves who answered (#2605), and a preview is read before it is stored.
+        return { events: result.events.map((event) => ({ ...event, payload: withoutAnswerer(event.payload) })),
           eventEpoch, logEpoch: page.logEpoch, throughSeq: page.throughSeq,
           turnStartSeq: start!, nextAfterSeq: page.nextAfterSeq, hasMore: page.hasMore };
       }

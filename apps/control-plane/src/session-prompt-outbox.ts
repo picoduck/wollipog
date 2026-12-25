@@ -323,7 +323,11 @@ export class SessionPromptOutbox {
         expiresAt: row.expiresAt,
         command,
       };
-      if (!this.hub.sendToRunner(row.runnerId, message)) return sent;
+      const unsend = this.db.questionAnswerers.markSent(row.sessionId, row.commandId);
+      if (!this.hub.sendToRunner(row.runnerId, message)) {
+        unsend();
+        return sent;
+      }
       sent += 1;
     }
     return sent;
