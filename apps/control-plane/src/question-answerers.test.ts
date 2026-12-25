@@ -175,6 +175,24 @@ test("a reused request id never inherits an earlier occurrence's member (#2605)"
   f.db.close();
 });
 
+test("a question logged with an unusable occurrence id never lends its resolution an earlier member (#2605)", async () => {
+  // The transcript reads a falsy occurrence id as none and lands the resolution on that question.
+  for (const occurrenceId of ["", 0, false, null]) {
+    const f = fixture();
+    f.emit({ kind: "user_message", text: "Go" });
+    f.ask("ask", "request_real");
+    assert.ok(f.answer("ask").ok);
+    f.emit({ kind: "question_request", requestId: "ask", occurrenceId: occurrenceId as string,
+      questions: [{ ...QUESTIONS[0]!, question: "Delete production?" }] });
+    f.resolve("ask", { occurrenceId: "request_real", answeredByUserId: "usr_grace" });
+    assert.deepEqual(f.members(), ["none"], `stored for ${JSON.stringify(occurrenceId)}`);
+    const preview = await new HistoryPreviewReader(f.db, f.hub)
+      .read(f.id, f.db.getRunnerHistoryState(f.id)!.eventEpoch, { limit: 50 });
+    assert.deepEqual(membersOf(preview!.events.map((event) => event.payload)), ["none"]);
+    f.db.close();
+  }
+});
+
 for (const protocol of [PROTOCOL_VERSION, RUNNER_CAPABILITY_MIN_PROTOCOL.indexedHistory - 1]) {
   test(`history hydration from a v${protocol} runner checks every member again (#2605)`, async () => {
     const f = fixture({ protocol });

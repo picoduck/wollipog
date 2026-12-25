@@ -93,14 +93,16 @@ export class QuestionAnswerers {
    * record does not prove for the stored question it resolves. */
   verifyNext(sessionId: string, payload: SessionEventPayload): SessionEventPayload {
     return this.verify(sessionId, payload, (resolution) => {
-      const occurrenceId = resolution.occurrenceId ?? null;
-      const row = this.db.prepare(
+      const rows = this.db.prepare(
         `SELECT payload FROM session_events
           WHERE session_id=? AND kind='question_request' AND json_extract(payload, '$.requestId')=?
-            AND (? IS NULL OR json_extract(payload, '$.occurrenceId') IS NULL OR json_extract(payload, '$.occurrenceId')=?)
-          ORDER BY seq DESC LIMIT 1`,
-      ).get(sessionId, resolution.requestId, occurrenceId, occurrenceId) as { payload: string } | undefined;
-      return row && JSON.parse(row.payload) as QuestionRequest;
+          ORDER BY seq DESC`,
+      ).iterate(sessionId, resolution.requestId) as IterableIterator<{ payload: string }>;
+      for (const row of rows) {
+        const question = JSON.parse(row.payload) as QuestionRequest;
+        if (resolves(resolution, question)) return question;
+      }
+      return undefined;
     });
   }
 
