@@ -7,7 +7,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        Thanks for helping improve Wollipog. Do not include credentials, private transcripts, proprietary code, or vulnerability details. Report security issues through SECURITY.md.
+        Thanks for helping improve Wollipog. Do not include credentials, private transcripts, proprietary code, or vulnerability details. If the problem could give someone access or control they should not have, or you are not sure, report it privately through SECURITY.md instead.
   - type: textarea
     id: problem
     attributes:
@@ -72,5 +72,5 @@ body:
           required: true
         - label: I removed credentials and private information.
           required: true
-        - label: This is not a security vulnerability.
+        - label: "This is not a suspected vulnerability: I am confident that it gives nobody access or control they did not already have."
           required: true
