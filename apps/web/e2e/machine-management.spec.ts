@@ -1,5 +1,5 @@
 import { expect, test } from "@playwright/test";
-import { expectFullyInViewport, expectNoHorizontalOverflow, expectPageNoHorizontalOverflow, expectTouchTargets } from "./layout-invariants.js";
+import { expectFullyInViewport, expectNoHorizontalOverflow, expectPageNoHorizontalOverflow, expectTextContrast, expectTouchTargets } from "./layout-invariants.js";
 import { expectCenteredState } from "./page-state.js";
 
 const recoveryGeometry = (notice: HTMLElement) => {
@@ -1832,7 +1832,7 @@ const machineLabels = (page: import("@playwright/test").Page) => page.evaluate((
         tooltip: fact.title,
         ...box(fact),
         lineHeight: Number.parseFloat(painted[1]!.lineHeight),
-        cut: text.scrollWidth > text.clientWidth,
+        cut: text.scrollWidth > text.clientWidth || text.scrollHeight > text.clientHeight,
         framed: painted.some((style) => style.borderStyle !== "none" || style.boxShadow !== "none" || style.backgroundColor !== "rgba(0, 0, 0, 0)"),
         interactive: fact.tabIndex >= 0 || fact.closest("button, a") !== null || fact.querySelector("button, a, [tabindex]") !== null,
       };
@@ -1843,18 +1843,28 @@ const machineLabels = (page: import("@playwright/test").Page) => page.evaluate((
   };
 });
 
-/** A tap on the first and last pixel of a control's 44px target, each way, lands on it: nothing clips or covers it. */
+/**
+ * What covers or clips `target` where a person sees or taps it: the points of a 2px grid over its box,
+ * or over the 44px square round its centre, that hit something else. A square's rounded corners don't count.
+ */
+const missedPoints = (target: import("@playwright/test").Locator, area: "box" | "44px target") => target.evaluate((element, square) => {
+  const box = element.getBoundingClientRect();
+  const [middleX, middleY] = [box.left + box.width / 2, box.top + box.height / 2];
+  const [left, right, top, bottom] = square
+    ? [middleX - 22, middleX + 21, middleY - 22, middleY + 21] : [box.left + 1, box.right - 1, box.top + 1, box.bottom - 1];
+  const steps = (from: number, to: number) => [...Array.from({ length: Math.ceil((to - from) / 2) }, (_, step) => from + step * 2), to];
+  return steps(left, right).flatMap((x) => steps(top, bottom)
+    .filter((y) => !(square && Math.abs(x - middleX) > 14 && Math.abs(y - middleY) > 14))
+    .filter((y) => !element.contains(document.elementFromPoint(x, y)))
+    .map((y) => `${Math.round(x - middleX)},${Math.round(y - middleY)}`));
+}, area === "44px target");
+
+/** A tap anywhere in each control's 44px target lands on it: nothing clips or covers it. */
 async function expectTapsLand(controls: import("@playwright/test").Locator) {
   await expect(controls).not.toHaveCount(0);
   for (const control of await controls.all()) {
     await control.scrollIntoViewIfNeeded();
-    const missed = await control.evaluate((element) => {
-      const { left, top, width, height } = element.getBoundingClientRect();
-      const lands = (dx: number, dy: number) => element.contains(document.elementFromPoint(left + width / 2 + dx, top + height / 2 + dy));
-      return Object.entries({ top: [0, -22], bottom: [0, 21], left: [-22, 0], right: [21, 0] })
-        .filter(([, [dx, dy]]) => !lands(dx!, dy!)).map(([side]) => `${element.getAttribute("aria-label") ?? element.textContent?.trim()} ${side}`);
-    });
-    expect(missed, "every edge of the 44px target takes a tap").toEqual([]);
+    expect(await missedPoints(control, "44px target"), "points of the 44px target that miss, from its centre").toEqual([]);
   }
 }
 
@@ -1867,8 +1877,10 @@ async function expectCompactLabels(page: import("@playwright/test").Page, names:
   for (const label of labels) {
     const fact = facts.getByRole("listitem", { name: label.text, exact: true });
     await expect(fact, "assistive technology reads the visible name").toHaveCount(1);
-    // The line clips what its facts push past its end, which the fact's own box cannot show.
-    await expectFullyInViewport(fact, label.text);
+    // The text itself, since the line clips what its facts push past its end and a fact clips its text.
+    const text = fact.locator("span");
+    await expectFullyInViewport(text, label.text);
+    expect(await missedPoints(text, "box"), `points of ${label.text} that something covers, from its centre`).toEqual([]);
     expect(label.tooltip).toBe(label.text);
     expect(label.cut, `${label.text} is drawn whole`).toBe(false);
     expect(label.height, `${label.text} takes its text's own height`).toBeCloseTo(label.lineHeight, 0);
@@ -1880,6 +1892,7 @@ async function expectCompactLabels(page: import("@playwright/test").Page, names:
     }
   }
   for (const middle of middles) expect(middle, "the facts share one centre line").toBeCloseTo(middles[0]!, 0);
+  await expectTextContrast(facts);
 }
 
 for (const viewport of [{ width: 320, height: 640 }, { width: 390, height: 844 }]) {
