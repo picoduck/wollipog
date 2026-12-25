@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { SessionView } from "@wollipog/protocol";
 import { storeDeviceToken } from "./device-token.js";
-import { cachedPaletteCatalog, PALETTE_CATALOG_MAX_AGE_MS, refreshPaletteCatalog, supersedePaletteSessions } from "./palette-catalog.js";
+import { cachedPaletteCatalog, PALETTE_CATALOG_MAX_AGE_MS, refreshPaletteCatalog, rereadPaletteCatalog, supersedePaletteSessions } from "./palette-catalog.js";
 
 const session = (id: string) => ({ id, title: id, archived: true }) as unknown as SessionView;
 
@@ -100,6 +100,28 @@ test("sessions the store speaks for leave the catalog, including during a read",
   assert.deepEqual(ids(api), ["b"]);
   assert.notEqual(cachedPaletteCatalog(api), before, "a dropped session is a new catalog to render");
   assert.equal(cachedPaletteCatalog(api)?.sessions, before?.sessions, "without copying the list");
+});
+
+test("reading the catalog again drops the one at hand and ignores a read already under way (#5362)", async () => {
+  const answers: Array<(value: { sessions: SessionView[] }) => void> = [];
+  const api = client([() => new Promise((resolve) => { answers.push(resolve); })]);
+  const start = Date.now();
+  const first = refreshPaletteCatalog(api, start)!;
+  answers[0]!({ sessions: [session("a")] });
+  await first;
+  assert.deepEqual(ids(api), ["a"]);
+  rereadPaletteCatalog(api);
+  assert.equal(ids(api), null);
+  rereadPaletteCatalog(api);
+  assert.equal(api.reads, 3);
+  const current = refreshPaletteCatalog(api)!;
+  assert.equal(api.reads, 3, "a palette joins the read under way");
+  answers[1]!({ sessions: [session("stale")] });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(ids(api), null, "the replaced read may be older than what asked for the next");
+  answers[2]!({ sessions: [session("b")] });
+  await current;
+  assert.deepEqual(ids(api), ["b"]);
 });
 
 test("a complete inventory settles every live session, including during a read", async () => {

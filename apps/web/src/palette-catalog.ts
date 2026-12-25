@@ -109,6 +109,28 @@ export function supersedePaletteSessions(ids: readonly string[], allLive = false
   if (dropped) changed();
 }
 
+const removalListeners = new Set<(id: string) => void>();
+
+/** The control plane said this session is gone, or no longer visible to this device. */
+export function paletteSessionRemoved(id: string): void {
+  supersedePaletteSessions([id]);
+  for (const listener of [...removalListeners]) listener(id);
+}
+
+/** Hear of each removal, also of a session no list has named. Nothing is kept for a closed palette. */
+export function onPaletteSessionRemoved(listener: (id: string) => void): () => void {
+  removalListeners.add(listener);
+  return () => { removalListeners.delete(listener); };
+}
+
+/** Read this client's catalog again now, showing none until it answers: a new inventory left out a
+ * session on screen, which an older catalog, or a read already under way, cannot account for. */
+export function rereadPaletteCatalog(client: CatalogClient): void {
+  catalogs.delete(client);
+  refreshPaletteCatalog(client)?.catch(() => {});
+  changed();
+}
+
 /** The catalog to show, or null while there is none. Reads one when needed, and again on expiry. */
 export function usePaletteCatalog(client: CatalogClient): PaletteCatalog | null {
   // Checked again after every commit, so one that expired since its render is not left on screen.

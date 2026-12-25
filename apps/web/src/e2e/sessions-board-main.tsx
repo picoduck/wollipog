@@ -28,6 +28,7 @@ import { StoreProvider, useStoreActions, useStoreSelector } from "../store.js";
 import { UI_SOCKET_OPEN, type UiConnectionRuntime, type UiSocket } from "../ui-transport.js";
 import { useSessionsViewModeMemory } from "../use-sessions-view-mode-memory.js";
 import { useSessionsViewToggleKey } from "../useSessionsViewToggleKey.js";
+import { attentionFixture, attentionReminders } from "./palette-attention-fixture.js";
 import { sessionIdFixture } from "./session-id-fixture.js";
 import "../styles.css";
 
@@ -498,6 +499,13 @@ if (unfinished) {
 const sessionIds = new URLSearchParams(location.search).has("session-ids");
 if (sessionIds) sessions.splice(0, sessions.length, ...sessionIdFixture());
 
+// The palette over a supervisor's busy instance (#5362), one of whose machines is offline.
+const attentionScenario = new URLSearchParams(location.search).has("attention");
+if (attentionScenario) {
+  sessions.splice(0, sessions.length, ...attentionFixture());
+  secondRunner.status = "offline";
+}
+
 const fixtureEvents = (sessionId: string) => sessionId === "migration-0"
   ? migrationHistory.map((payload, index) => ({ id: index + 1, sessionId, seq: index + 1, ts: sessions[0]!.createdAt + index * 1000, payload })) : [];
 
@@ -529,6 +537,7 @@ const reminders: SessionReminderView[] = [
     wakeReason: "scheduled",
   },
 ];
+if (attentionScenario) reminders.splice(0, reminders.length, ...attentionReminders());
 
 function snapshot(): UiSnapshotMessage {
   return {
@@ -542,7 +551,7 @@ function snapshot(): UiSnapshotMessage {
       indefiniteSessionReminders: true,
       ...(lifecycle ? { stopBeforeArchive: true } : {}),
     },
-    runners: groups || filtersScenario ? [structuredClone(runner), structuredClone(secondRunner)] : [structuredClone(runner)],
+    runners: groups || filtersScenario || attentionScenario ? [structuredClone(runner), structuredClone(secondRunner)] : [structuredClone(runner)],
     boxes: [],
     sessions: structuredClone(entryHydrated ? sessions : sessions.filter((value) => value.id !== "s-approval")),
     reminders: structuredClone(reminders),
@@ -594,6 +603,8 @@ declare global {
     __hydrateEntrySession: () => void;
     __updateEntrySession: (change: Partial<SessionView>) => void;
     __updateSession: (sessionId: string, change: Partial<SessionView>) => void;
+    __addSession: (session: SessionView) => void;
+    __removeSession: (sessionId: string) => void;
   }
 }
 window.__setColumnCalls = [];
@@ -616,6 +627,15 @@ window.__updateSession = (sessionId, change) => {
   const value = sessions.find((candidate) => candidate.id === sessionId)!;
   Object.assign(value, change);
   socket?.push({ type: "session_upsert", session: structuredClone(value) });
+};
+
+window.__addSession = (value) => {
+  sessions.push(value);
+  socket?.push({ type: "session_upsert", session: structuredClone(value) });
+};
+window.__removeSession = (sessionId) => {
+  sessions.splice(sessions.findIndex((candidate) => candidate.id === sessionId), 1);
+  socket?.push({ type: "session_removed", sessionId });
 };
 
 const reconciledReminder: SessionReminderView = {

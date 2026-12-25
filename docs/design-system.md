@@ -735,11 +735,12 @@ Rules
   (§4.2) and its `group`; back controls read "Back to <name>". "Inbox" is retired from all copy.
 - **Search.** A rail item "Search" (Ctrl/Cmd+K) at the top of the Work group and a search icon in the
   phone app bar open the command palette; closing it returns focus to whichever opened it. The
-  palette is one listbox of labelled sections (§9.1): Recent (the last five sessions opened on this
-  device, per instance), Sessions, In Transcripts, Go To (every visible destination with its digit,
+  palette is one listbox of labelled sections (§9.1): Needs Your Input, Ready for Review, Recent (the
+  last five sessions opened on this device, per instance), Sessions, In Transcripts, Go To (every visible destination with its digit,
   then Settings and each Settings section, named by itself over "Settings") and Actions ("Switch to
   Board View" / "Switch to List View", "Show Navigation Labels" / "Hide Navigation Labels"). An empty
-  query shows Recent, Go To and Actions. A session matched by title and by transcript is one row,
+  query shows Needs Your Input, Ready for Review, Recent, Go To and Actions, without the empty ones
+  and with no session twice (#5362, below). A session matched by title and by transcript is one row,
   with the snippet as its third line. Sessions show a status dot, transcript hits a file-text icon,
   destinations their own icon. A session's second line names the status its dot shows, so a pending
   request reads as the Sessions list says it ("Approval Required"), not as its lifecycle. A session
@@ -749,7 +750,7 @@ Rules
   "No session with this ID." heads the results, or takes the no-results sentence's place when there
   are none, the same for one that does not exist and one the person may not see. A lookup that fails
   says neither; the no-results sentence is then "Couldn't look up this ID. Nothing else matches."
-  A Recent row trails line 1 with its last-activity time ("4m ago", `--text-faint`, tabular, §5.2). On fine
+  An empty query's session row trails line 1 with its last-activity time ("4m ago", `--text-faint`, tabular, §5.2). On fine
   pointers the field ends with an Esc keycap (§11.5), and with an empty query the footer's trailing
   end says "Transcripts are searched from 3 characters." Transcript search starts at three
   characters (a hint row says so for a one- or two-character query), keeps earlier hits until new ones arrive and shows "Searching transcripts…" meanwhile; no results
@@ -757,6 +758,35 @@ Rules
   top, `--radius-lg`, `--elev-3`, a 48px search bar, the active row in `--surface-selected` with a
   2px accent bar, and a 36px key-hint footer on fine pointers. At 760px and below it fills the
   screen with Cancel and 48px rows.
+- **Sessions waiting for you in Search (#5362).** Needs Your Input and Ready for Review take their
+  sessions and order from the Sessions list's own attention model (`sessionsNeedingYou`): pinned
+  first, then its request and result order, session by session rather than by family. A request an
+  Orchestrator owns is not the person's; archived and snoozed sessions are in neither group; a
+  session returned from Snooze is Ready for Review. A session is listed whether or not this device
+  ever opened it, and line 2 starts with its Sessions badge ("Answer Required").
+  - *Caps.* Needs Your Input shows four rows and Ready for Review three, so Recent starts on the
+    first screen at 1440×900 and 390×844. The rest are one row, "6 More in Sessions", which opens
+    Sessions. A session past the cap can still be in Recent.
+  - *Stable rows.* The rows, their order and their numbers are taken once, from the first whole
+    inventory, and stand until the palette closes, also after a query is typed and cleared. Updates
+    change only what a row says about its own session. A session answered meanwhile keeps its row,
+    which reads "Running"; an archived one reads "Archived" and still opens. One that is gone leaves
+    "Session Unavailable" in its place: disabled, without a keycap, and in `--text-dim` because its
+    words are the message (`GrayText` in forced colors). Its Enter, click and number do nothing.
+    A row whose list is still being read, or read again after a reconnect, says "Session Details Not
+    Loaded" and opens as before, unless the session is known to be gone. Its title returns with the
+    list. A session that starts waiting
+    is listed the next time the palette opens.
+  - *Offline machines.* A session whose machine is offline says so after its status ("Answer Required ·
+    Disconnected"), because its request cannot be answered until the machine is back.
+  - *Late rows.* On a cold start, session groups that arrive after other rows were shown follow Actions,
+    and an archived recent session named late goes last, under Archived, so nothing on screen moves.
+    No session is called waiting before its reminders are known, so a snoozed one never takes a row,
+    and a palette opened while the connection is down adds these groups once it is back.
+  - *Numbers.* The first six session rows open with `Ctrl+Shift+1` to `Ctrl+Shift+6` on every
+    platform (`docs/theme-and-shortcut-contract.md`). Each trails line 2 with its keycap on
+    fine pointers, so the title and time keep line 1, and carries `aria-keyshortcuts`. The numbers apply to an empty query only.
+  - Opening the palette acknowledges nothing and changes no session.
 
 ### 4.2 Page Header (Destination Pages)
 
