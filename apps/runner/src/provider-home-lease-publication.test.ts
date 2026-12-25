@@ -310,7 +310,8 @@ new ProviderHomeLeaseRegistry(${JSON.stringify(owner)}, {
   nativeCheckpointBarrierForTest: { boundary: "candidate-durable", marker: ${JSON.stringify(marker)} },
 }).acquireHome(${JSON.stringify(home)});
 `);
-  const killed = spawn(process.execPath, ["--import", "tsx", publisher], { stdio: "ignore" });
+  // A killed process cannot remove its compiled reader, so that file belongs in the fixture too.
+  const killed = spawn(process.execPath, ["--import", "tsx", publisher], { env: { ...process.env, TMPDIR: fixture }, stdio: "ignore" });
   const closed = new Promise((resolve) => killed.once("close", resolve));
   t.after(async () => {
     killed.kill("SIGKILL");
