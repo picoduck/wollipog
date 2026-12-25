@@ -272,8 +272,8 @@ export class SignedUrlStreamRedactor {
   /** The unfinished link that ended the previous piece, of which `returned` characters were returned. */
   private open = "";
   private returned = 0;
-  /** How much more of the current link to drop, or 0 when none is being dropped. */
-  private dropping = 0;
+  /** Whether the rest of the current link is being dropped, however long it is. */
+  private dropping = false;
   /** The end of what was dropped, which belongs to the text after the link if the link ends there. */
   private dropped = "";
 
@@ -287,19 +287,20 @@ export class SignedUrlStreamRedactor {
   resume(): void {
     this.open = this.dropped = "";
     this.returned = 0;
-    this.dropping = OPEN_LINK_LIMIT;
+    this.dropping = true;
   }
 
   push(piece: string): string {
     if (!piece) return piece;
-    return this.dropping > 0 ? this.drop(piece) : this.scan(piece);
+    return this.dropping ? this.drop(piece) : this.scan(piece);
   }
 
   /** The stream ended: what was held back, without the query of a link cut off before its signature. */
   flush(): string {
     const { open, returned, dropped } = this;
     this.open = this.dropped = "";
-    this.returned = this.dropping = 0;
+    this.returned = 0;
+    this.dropping = false;
     if (open.length <= returned) return dropped;
     return SIGNING_PARAMETER.test(unescaped(open)) ? REDACTED_QUERY : open.slice(returned);
   }
@@ -326,7 +327,7 @@ export class SignedUrlStreamRedactor {
     }
     output += link.slice(returned, span.start);
     if (carriesCredential(link.slice(0, span.end)) || link.length - span.start > OPEN_LINK_LIMIT) {
-      this.dropping = Number.POSITIVE_INFINITY;
+      this.dropping = true;
       return output + REDACTED_QUERY + this.drop(link.slice(span.start));
     }
     this.open = link.length > 2 * OPEN_LINK_LIMIT ? link.slice(0, HOST_LENGTH) + link.slice(span.start - 1) : link;
@@ -341,16 +342,11 @@ export class SignedUrlStreamRedactor {
     const length = [...match.matchAll(OPEN_LINK)][0]![0].length - EARLIER_LINK.length;
     const fragment = text.slice(0, length).indexOf("#");
     if (length === text.length && fragment < 0) {
-      this.dropping -= piece.length;
-      if (this.dropping <= 0) {
-        this.dropping = 0;
-        return "";
-      }
       const escape = UNFINISHED_ESCAPE.exec(text.slice(-TAIL_LENGTH))?.[0].length ?? 0;
       this.dropped = text.slice(Math.max(text.length - TAIL_LENGTH, runStart(text, text.length - escape, TRAILING_PUNCTUATION)));
       return "";
     }
-    this.dropping = 0;
+    this.dropping = false;
     const rest = text.slice(fragment < 0 ? runStart(text, length, TRAILING_PUNCTUATION) : fragment);
     return rest ? this.scan(rest) : "";
   }

@@ -251,6 +251,10 @@ test("a stream whose start was lost drops what may be the rest of a signed link"
   const redactor = new SignedUrlStreamRedactor();
   redactor.resume();
   assert.equal(redactor.push("\nplain text"), "\nplain text");
+  const long = new SignedUrlStreamRedactor();
+  long.resume();
+  const out = long.push("p".repeat(40_000)) + long.push("&X-Amz-Signature=made0up") + long.push("0secret end");
+  assert.equal(out, " end", "a rest of any length is dropped until its link ends");
 });
 
 test("a very long link in a stream stays redacted without being kept whole", () => {
