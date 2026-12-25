@@ -2,6 +2,7 @@ import type { SessionView } from "@wollipog/protocol";
 import { sessionAgentLabel } from "./components/agent-options.js";
 import { sessionArchiveSearchDetail } from "./archive-browser.js";
 import type { GlobalViewName } from "./navigation.js";
+import { completeSessionId, sessionIdMatcher } from "./session-id-query.js";
 import { sessionStatusSummary, statusMeta, type StatusMeta } from "./status-meta.js";
 import type { View } from "./store.js";
 
@@ -23,6 +24,8 @@ interface PaletteRow {
   snippet?: string;
   /** The last-activity time trailing line 1, as on the Sessions list's rows (§5.2): Recent only. */
   at?: number;
+  /** What picking the row does, at its trailing edge: the session a whole ID names. */
+  cue?: string;
   /** The keycap text, when the row has a binding. */
   keys?: string;
 }
@@ -111,12 +114,19 @@ function queryTerms(query: string): string[] {
 /**
  * Rank sessions for the palette: every whitespace-separated term must match somewhere in
  * title/workspace/agent (case-insensitive); title hits rank above workspace/agent-only hits,
- * then most-recently-updated wins. Empty query = most recent sessions.
+ * then most-recently-updated wins. Empty query = most recent sessions. A session the query names by
+ * ID (#4240) ranks above them all, and a whole ID offers to open it.
  */
 export function matchSessions(sessions: SessionView[], q: string, limit: number): Array<PaletteEntry & { kind: "session" }> {
   const terms = queryTerms(q);
+  const named = sessionIdMatcher(q);
+  const completeId = completeSessionId(q);
   const scored: { score: number; s: SessionView }[] = [];
   for (const s of sessions) {
+    if (named?.(s.id)) {
+      scored.push({ score: terms.length + 1, s });
+      continue;
+    }
     const title = s.title.toLowerCase();
     const agentLabel = sessionAgentLabel(s.agentName, s.driver, s.agentId);
     const rest = `${s.projectName ?? ""} ${s.workspaceName ?? ""} ${agentLabel} ${s.agentName ?? ""} ${sessionArchiveSearchDetail(s)}`.toLowerCase();
@@ -137,7 +147,10 @@ export function matchSessions(sessions: SessionView[], q: string, limit: number)
     scored.push({ score: titleHits, s });
   }
   scored.sort((a, b) => b.score - a.score || b.s.updatedAt - a.s.updatedAt);
-  return scored.slice(0, limit).map(({ s }) => sessionEntry(s, `session:${s.id}`));
+  return scored.slice(0, limit).map(({ s }) => ({
+    ...sessionEntry(s, `session:${s.id}`),
+    ...(s.id === completeId ? { cue: "Open Session" } : {}),
+  }));
 }
 
 /** Whether every term of the query appears in the row's label or second line. */

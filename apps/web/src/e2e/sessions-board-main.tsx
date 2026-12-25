@@ -28,6 +28,7 @@ import { StoreProvider, useStoreActions, useStoreSelector } from "../store.js";
 import { UI_SOCKET_OPEN, type UiConnectionRuntime, type UiSocket } from "../ui-transport.js";
 import { useSessionsViewModeMemory } from "../use-sessions-view-mode-memory.js";
 import { useSessionsViewToggleKey } from "../useSessionsViewToggleKey.js";
+import { sessionIdFixture } from "./session-id-fixture.js";
 import "../styles.css";
 
 /**
@@ -492,6 +493,11 @@ if (unfinished) {
         result: { revision: "first", at, owner: "human" } } }),
   })));
 }
+// Finding a session by its ID (#4240). One no list holds is asked of the real client, whose requests
+// the spec answers.
+const sessionIds = new URLSearchParams(location.search).has("session-ids");
+if (sessionIds) sessions.splice(0, sessions.length, ...sessionIdFixture());
+
 const fixtureEvents = (sessionId: string) => sessionId === "migration-0"
   ? migrationHistory.map((payload, index) => ({ id: index + 1, sessionId, seq: index + 1, ts: sessions[0]!.createdAt + index * 1000, payload })) : [];
 
@@ -690,6 +696,7 @@ const client = {
     if (detailDelay) await new Promise<void>((resolve) => window.setTimeout(resolve,detailDelay));
     if (id === "s-approval" && !entryHydrated) await new Promise<void>((resolve) => { entrySessionWaiters.push(resolve); });
     const value = sessions.find((candidate) => candidate.id === id);
+    if (!value && sessionIds) return api.session(id);
     if (!value) throw new Error("session not found");
     return { session: structuredClone(value) };
   },

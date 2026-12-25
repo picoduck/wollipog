@@ -15,6 +15,53 @@ const runner: RunnerMetadata = {
   workspaces: [{ id: "lookup-workspace", name: "Workspace", path: "/repo" }],
 };
 
+test("a session another person owns answers exactly as one that does not exist (#4240)", async (t) => {
+  const db = ControlPlaneDb.open(":memory:");
+  db.registerRunner(runner, 1, 55);
+  const identity = db.localIdentityContext();
+  const member = (userId: string): HumanPrincipal => {
+    db.createIdentityMember({ userId, displayName: userId, organizationId: identity.organizationId, role: "operator", now: 1 });
+    return {
+      kind: "human", actorId: userId, userId, userName: userId, organizationId: identity.organizationId,
+      organizationName: identity.organizationName, role: "operator", deviceId: null, localBootstrap: false,
+    };
+  };
+  const principals: Record<string, HumanPrincipal> = { holder: member("holder"), other: member("other") };
+  const hidden = "s_b6a07e5f41c9";
+  db.createSession({
+    id: hidden,
+    runnerId: runner.runnerId,
+    agentId: null,
+    workspaceId: runner.workspaces[0]!.id,
+    title: "Private work",
+    useWorktree: false,
+    driver: "acp",
+    config: {},
+    scope: { organizationId: identity.organizationId, owner: { kind: "user", userId: "holder" } },
+    now: 2,
+  });
+  db.setSessionArchived(hidden, true, 3);
+  const app = Fastify();
+  registerSessionLookupRoute(app, { db, requestPrincipal: (req) => principals[String(req.headers["x-as"])] ?? null });
+  await app.ready();
+  t.after(async () => { await app.close(); db.close(); });
+  const read = async (as: string, id: string) => {
+    const { statusCode, body, headers } = await app.inject({
+      method: "GET", url: `/api/sessions/lookup/by-id?id=${id}`, headers: { "x-as": as },
+    });
+    return { statusCode, body, type: headers["content-type"], length: headers["content-length"] };
+  };
+
+  const found = await read("holder", hidden);
+  assert.equal(found.statusCode, 200);
+  assert.equal(JSON.parse(found.body).session.title, "Private work", "its owner reads the archived session");
+  const notVisible = await read("other", hidden);
+  assert.deepEqual(notVisible, await read("other", "s_ffffffffffff"), "same status, body and headers");
+  assert.equal(notVisible.statusCode, 404);
+  // The palette tells this answer from that of a server without the route by this exact body.
+  assert.deepEqual(JSON.parse(notVisible.body), { error: "session not found" });
+});
+
 test("session lookup validates ids and fails closed outside the authorized scope", async (t) => {
   const db = ControlPlaneDb.open(":memory:");
   db.registerRunner(runner, 1, 55);

@@ -97,6 +97,7 @@ export function sortSessionsForReminders(
   mode: ReminderInboxMode,
   pins: ReadonlySet<string> = new Set(),
   familySessions: readonly SessionView[] = sessions,
+  named?: ((sessionId: string) => boolean) | null,
 ): SessionView[] {
   if (mode === "ordinary") {
     const original = new Map(sessions.map((session) => [session.id, session]));
@@ -108,7 +109,7 @@ export function sortSessionsForReminders(
             result: { revision: FIRED_REMINDER_RESULT_REVISION, at: reminder.firedAt ?? session.createdAt, owner: "human" as const },
             acknowledgedRevision: null } } : session;
     });
-    return sortInboxSessions(withDueFollowUp, pins, familySessions).map((session) => original.get(session.id)!);
+    return sortInboxSessions(withDueFollowUp, pins, familySessions, named).map((session) => original.get(session.id)!);
   }
   return [...sessions].sort((left, right) => {
     const leftPinned = pins.has(left.id);
