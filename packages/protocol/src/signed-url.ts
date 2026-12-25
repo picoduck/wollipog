@@ -212,10 +212,10 @@ const ACCESS_TOKEN_NAME = /^access_token$/iu;
  * before its signature arrived, they are the sign that one was coming. */
 const SIGNING_PARAMETER = /^(?:x-(?:amz|goog)-(?:algorithm|date|expires|signedheaders)=|(?:awsaccesskeyid|googleaccessid|key-pair-id|skoid|sktid)=|expires=\d{9}|policy=eyJ|(?:se|st|sv|ske|skt|skv)=\d{4}-\d{2}-\d{2})/iu;
 
-/** A link in text with its JSON, HTML, shell and Markdown escapes undone, only for reading it. A line
- * break that JSON wrote between two links stays one. */
+/** A link in text with its JSON, HTML, shell and Markdown escapes undone, only for reading it. A backslash
+ * before a letter or digit stays: it is a line break or tab that JSON wrote, or a raw one of the link's. */
 function unescaped(link: string): string {
-  return link.replace(/\\+/gu, "\\").replace(/\\[bfnrt](?=https?:)/giu, "\n")
+  return link.replace(/\\+/gu, "\\")
     .replace(/\\u([0-9a-f]{4})/giu, (_match, code: string) => String.fromCharCode(Number.parseInt(code, 16)))
     .replace(/\\(?=[^a-z0-9\s])/giu, "").replace(/&amp;/giu, "&");
 }
@@ -266,12 +266,17 @@ const HOST_LENGTH = 1024;
 const TAIL_LENGTH = 64;
 
 /** Whether one of the links in `text` is on Google Cloud Storage. `joined`: only one that begins `text` or is
- * joined to what is before it by punctuation such as Markdown's `](`. One that is part of a path
- * (`/https://…`, `source=https://…`) is only a name there: the query belongs to the link around it. */
+ * joined to what is before it by punctuation such as Markdown's `](`, or that is the first after a line
+ * break or tab that JSON wrote. One that is part of a path (`/https://…`, `source=https://…`) is only a name
+ * there: the query belongs to the link around it. */
 function namesGcs(text: string, joined: boolean): boolean {
-  return [...text.matchAll(/https?:/giu)].some(({ index }) =>
-    (!joined || index === 0 || !/[\w/=]/u.test(text[index - 1]!)) &&
-    GCS_HOST.test(parseUrl(text.slice(index, index + HOST_LENGTH))?.hostname.replace(/\.$/u, "") ?? ""));
+  let first = true;
+  return [...text.matchAll(/\\[bfnrt]|https?:/giu)].some(({ 0: found, index }) => {
+    const standsAlone = !joined || first || !/[\w/=]/u.test(text[index - 1]!);
+    first = found.startsWith("\\");
+    return !first && standsAlone &&
+      GCS_HOST.test(parseUrl(text.slice(index, index + HOST_LENGTH))?.hostname.replace(/\.$/u, "") ?? "");
+  });
 }
 
 /** Whether a link's query authorizes a request. */

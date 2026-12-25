@@ -12,6 +12,10 @@ import { RequestCard } from "./RequestCard.js";
 
 const domWindow = new Window({ url: "http://localhost/" });
 installDomTestCleanup(domWindow);
+// happy-dom would load an opened link: a lookup of its host, timed out by the test's mocked timers. One that
+// failed during a later test cleared that test's own timer, because Node removes a mocked timer by position.
+const openedLinks: string[] = [];
+domWindow.open = ((url: string) => { openedLinks.push(url); return null; }) as never;
 for (const [name, value] of Object.entries({
   window: domWindow,
   document: domWindow.document,
@@ -71,6 +75,7 @@ async function open(t: TestContext, evidence: Evidence[],
     mark: (evidenceId: string) => tile(evidenceId).querySelector<HTMLInputElement>('input[type="checkbox"]'),
     review: async (evidenceId: string) => {
       await act(async () => { tile(evidenceId).querySelector<HTMLAnchorElement>("a.btn")!.click(); });
+      assert.ok(openedLinks.pop()?.includes(`/${evidenceId}.png`), "the link was opened, and only recorded");
       await act(async () => { tile(evidenceId).querySelector<HTMLInputElement>('input[type="checkbox"]')!.click(); });
     },
     pass: (ms: number) => act(async () => { t.mock.timers.tick(ms); }),

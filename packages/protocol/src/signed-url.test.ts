@@ -443,9 +443,27 @@ test("every spelling of an evidence link the server takes is found in text", () 
   }
   assert.equal(redactSignedUrls("https://captures.example/a\\u003fsig=made0up0secret end"), "https://captures.example/a\\u003f[redacted] end");
   assert.equal(redactSignedUrls("https://captures.example/a?X\\-Amz\\-Signature=made0up0secret end"), "https://captures.example/a?[redacted] end");
-  // A line break that JSON wrote between two links keeps them apart.
-  assert.equal(redactSignedUrls(JSON.stringify("https://docs.example/a\nhttps://storage.googleapis.com/b?access_token=made0up0secret")),
-    JSON.stringify("https://docs.example/a\nhttps://storage.googleapis.com/b?[redacted]"));
+});
+
+test("a line break or tab that JSON wrote between two links keeps them apart", () => {
+  const storage = "https://storage.googleapis.com/b?access_token=made0up0secret";
+  for (const before of ["", "SHOT=", "path/", "/", "say:", "x", "a/b=c"]) {
+    for (const gap of ["\n", "\t", "\r\n", "\nmore\n"]) {
+      for (const first of ["https://docs.example/a", "DOCS=https://docs.example/a", "https:docs.example"]) {
+        const raw = `${first}${gap}${before}${storage}`;
+        for (const text of [JSON.stringify(raw), JSON.stringify(JSON.stringify(raw)), JSON.stringify(raw).replaceAll("/", "\\/")]) {
+          assert.doesNotMatch(redactSignedUrls(text), /made0up/u, text);
+          assert.ok(redactSignedUrls(text).includes("?[redacted]"));
+          for (let cut = 1; cut < text.length; cut++) {
+            const stream = new SignedUrlStreamRedactor();
+            assert.equal(stream.push(text.slice(0, cut)) + stream.push(text.slice(cut)) + stream.flush(), redactSignedUrls(text), `cut at ${cut}`);
+          }
+        }
+      }
+    }
+  }
+  const ordinary = JSON.stringify("https://docs.example/a\nSHOT=https://docs.example/b?access_token=1");
+  assert.equal(redactSignedUrls(ordinary), ordinary);
 });
 
 test("an encoded value that only mentions a signature is ordinary, and one that holds a signed link is not", () => {
