@@ -362,6 +362,9 @@ export interface State {
   /** The one the last complete session inventory was read with; undefined before the first. Pairing
    * again keeps the previous person's sessions here until the next inventory replaces them. */
   inventoryCredential?: string | null;
+  /** The current socket has delivered a complete inventory, so what it left out, and the reminders
+   * that came with it, are known. `snapshotLoaded` stays true while a socket is replaced. */
+  inventoryCurrent?: boolean;
   sessionSummarySnapshots: boolean;
   /** Monotonic reconnect generation used to revalidate REST-only routed resources. */
   snapshotRevision: number;
@@ -938,7 +941,12 @@ function reducer(state: State, action: Action): State {
       let next: State = {
         ...state,
         conn: action.conn,
-        ...(action.credential === undefined ? {} : { socketCredential: action.credential }),
+        ...(action.credential === undefined ? {} : {
+          socketCredential: action.credential,
+          // Sessions read over HTTP before any inventory are the earlier socket's person's too.
+          inventoryCredential: state.inventoryCredential === undefined ? state.socketCredential : state.inventoryCredential,
+        }),
+        inventoryCurrent: action.conn === "online" && state.inventoryCurrent,
         ...(action.conn === "online" ? {} : {
           streamSubscriptions: EMPTY_UI_SUBSCRIPTION_DELIVERY,
           streamRecoveryCursors: new Map<string, number>(),
@@ -1255,7 +1263,8 @@ function reducer(state: State, action: Action): State {
           // detail mounted across reconnect; SessionDetail revalidates it against the exact REST
           // endpoint for this snapshot generation and removes it on an authoritative 404.
           const routedSession = state.view.name === "session" ? state.sessions.get(state.view.id) : undefined;
-          if ((routedSession?.archived || msg.sessionsComplete === false && routedSession) && !sessions.has(routedSession.id)) {
+          if ((routedSession?.archived && inventoryReadWith(state, state.socketCredential) ||
+              msg.sessionsComplete === false && routedSession) && !sessions.has(routedSession.id)) {
             sessions.set(routedSession.id, routedSession);
           }
           const activity = state.activity;
@@ -1326,6 +1335,7 @@ function reducer(state: State, action: Action): State {
             streamCoverage: EMPTY_STREAM_COVERAGE,
             snapshotLoaded: msg.sessionsComplete !== false,
             inventoryCredential: msg.sessionsComplete !== false ? state.socketCredential : state.inventoryCredential,
+            inventoryCurrent: msg.sessionsComplete !== false,
             currentTurnOpeningSupported: msg.capabilities?.currentTurnOpening === true,
             subscriptionCoverageSupported: msg.capabilities?.subscriptionCoverage === true,
             sessionSummarySnapshots: msg.sessionsComplete !== undefined,
@@ -1466,7 +1476,8 @@ function reducer(state: State, action: Action): State {
           }
           if (msg.complete) {
             for (const [id,session] of sessions) {
-              const routedArchive = session.archived && state.view.name === "session" && state.view.id === id;
+              const routedArchive = session.archived && state.view.name === "session" && state.view.id === id
+                && inventoryReadWith(state, state.socketCredential);
               if (!received.has(id) && !routedArchive) sessions.delete(id);
             }
             for (const id of new Set([...events.keys(),...eventHistory.keys(),...eventEpochs.keys(),...state.activity.keys()])) {
@@ -1480,7 +1491,8 @@ function reducer(state: State, action: Action): State {
           }
           return pruneViewStreams({ ...state,sessions,events,eventEpochs,eventHistory,eventWindows,
             snapshotLoaded: msg.complete,pendingSnapshotSessionIds: msg.complete ? undefined : received,
-            inventoryCredential: msg.complete ? state.socketCredential : state.inventoryCredential });
+            inventoryCredential: msg.complete ? state.socketCredential : state.inventoryCredential,
+            inventoryCurrent: msg.complete });
         }
         case "session_upsert": {
           const sessions = new Map(state.sessions);
@@ -1771,6 +1783,12 @@ function reducer(state: State, action: Action): State {
       return state;
     }
   }
+}
+
+/** Whether the sessions held here were read with this device token. After pairing again they are the
+ * previous person's until the new socket's inventory is complete. */
+export function inventoryReadWith(state: State, credential: string | null | undefined): boolean {
+  return (state.inventoryCredential === undefined ? state.socketCredential : state.inventoryCredential) === credential;
 }
 
 function initialState(

@@ -1,12 +1,13 @@
 import { Fragment, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
+import type { SessionView } from "@wollipog/protocol";
 import { DialogReturnFocusContext } from "./dialog-return-focus.js";
 import { useApi } from "../api-context.js";
 import { deviceToken } from "../device-token.js";
 import { useCredentialEpoch } from "../use-credential-epoch.js";
-import { cachedPaletteCatalog, keepArchivedPaletteSession, useKeptPaletteSessions, usePaletteCatalog } from "../palette-catalog.js";
+import { cachedPaletteCatalog, rereadPaletteCatalog, usePaletteCatalog } from "../palette-catalog.js";
 import { completeSessionId } from "../session-id-query.js";
 import { useSessionIdLookup } from "../use-session-id-lookup.js";
-import { useStoreActions, useStoreSelector, type View } from "../store.js";
+import { inventoryReadWith, useStoreActions, useStoreSelector, type View } from "../store.js";
 import {
   capturePaletteHome,
   extendPaletteHome,
@@ -94,6 +95,8 @@ function EntryIcon({ entry }: { entry: PaletteEntry }): ReactNode {
   }
 }
 
+const NO_SESSIONS: ReadonlyMap<string, SessionView> = new Map();
+
 /**
  * Cmd/Ctrl+K palette (#1978; docs/design-system.md §4.1 Search): one listbox of labelled sections.
  * An empty query shows the sessions waiting for the person (#5362), Recent, Go To and Actions; a
@@ -113,23 +116,23 @@ export function CommandPalette({ initialQuery = "", onClose, onOpenShortcuts }: 
   const isMobile = useIsMobile();
   const touchOnly = useIsTouchOnly();
   const { navigate, loadSession } = useStoreActions();
-  const sessions = useStoreSelector((s) => s.sessions);
+  // Everything listed here was read as one person, so pairing again closes the palette. Opened after
+  // that, it lists nothing the store still holds from before.
+  useCredentialEpoch();
+  const [credential] = useState(deviceToken);
+  useLayoutEffect(() => {
+    if (deviceToken() !== credential) onClose();
+  });
+  const sessions = useStoreSelector((s) => inventoryReadWith(s, credential) ? s.sessions : NO_SESSIONS);
   const view = useStoreSelector((s) => s.view);
   const reminders = useStoreSelector((s) => s.reminders);
   const runners = useStoreSelector((s) => s.runners);
   const railPreferences = useRailPreferences();
   const catalog = usePaletteCatalog(api);
-  const kept = useKeptPaletteSessions(api);
-  // While its socket is online with a whole inventory, the store alone says which sessions are live.
-  const storeCurrent = useStoreSelector((s) => s.conn === "online" && s.snapshotLoaded);
-  const snapshotLoaded = useStoreSelector((s) => s.snapshotLoaded);
-  // Everything listed here was read as one person, so pairing again closes the palette.
-  useCredentialEpoch();
-  const [credential] = useState(deviceToken);
-  const ownInventory = useStoreSelector((s) => s.inventoryCredential === credential);
-  useLayoutEffect(() => {
-    if (deviceToken() !== credential) onClose();
-  });
+  const snapshotLoaded = useStoreSelector((s) => s.snapshotLoaded && inventoryReadWith(s, credential));
+  // While its socket has delivered a whole inventory, the store alone says which sessions are live.
+  const currentInventory = useStoreSelector((s) => s.inventoryCurrent && inventoryReadWith(s, credential) ? s.snapshotRevision : null);
+  const storeCurrent = currentInventory !== null;
   const [recent] = useState(() => loadRecentSessions(instanceScope));
   const [q, setQ] = useState(initialQuery);
   // The active row by key, so a section arriving above it (late transcript hits) does not move it.
@@ -164,16 +167,14 @@ export function CommandPalette({ initialQuery = "", onClose, onOpenShortcuts }: 
     }
   });
 
-  // Every session the palette can name: the store's, then those archived since it opened, then those
-  // only the catalog has.
+  // Every session the palette can name: the store's, then those only the catalog has.
   const known = useMemo(() => {
     const merged = new Map(sessions);
-    for (const { session, settled } of kept.values()) if (!settled && !merged.has(session.id)) merged.set(session.id, session);
     for (const session of catalog?.sessions.values() ?? []) {
       if (!merged.has(session.id) && (session.archived || !storeCurrent)) merged.set(session.id, session);
     }
     return merged;
-  }, [catalog, kept, sessions, storeCurrent]);
+  }, [catalog, sessions, storeCurrent]);
 
   // A whole session ID that none of those holds is asked of the server (#4240). The answer joins the
   // list only for this query and is never handed on: this client may not hear of the session's removal,
@@ -191,8 +192,10 @@ export function CommandPalette({ initialQuery = "", onClose, onOpenShortcuts }: 
   // An empty query was already shown without an inventory, so its session rows come after those shown.
   const [waited, setWaited] = useState(false);
   const inventory = snapshotLoaded || catalog !== null;
-  const attention = snapshotLoaded && (!home || home.attentionPending)
-    ? { sessions, reminders, pins: loadKeySet(SESSION_PIN_KEY, instanceScope) } : null;
+  // Reminders come with the inventory. While the socket is down, a session opened from the catalog
+  // joins the store without its own, so nothing is called waiting until the next one.
+  const attention = storeCurrent && (!home || home.attentionPending)
+    ? { reminders, pins: loadKeySet(SESSION_PIN_KEY, instanceScope) } : null;
   if (home) {
     const extended = extendPaletteHome(home, known, attention);
     if (extended !== home) setHome(extended);
@@ -203,15 +206,11 @@ export function CommandPalette({ initialQuery = "", onClose, onOpenShortcuts }: 
   } else if (!waited) {
     setWaited(true);
   }
-  // A row whose session is archived still opens, also after the store's next inventory leaves it out.
-  // Until that inventory is this person's own, it may be the previous person's session.
-  useEffect(() => {
-    if (!ownInventory) return;
-    for (const id of home?.sections.flatMap((section) => section.sessionIds) ?? []) {
-      const session = sessions.get(id);
-      if (session?.archived) keepArchivedPaletteSession(api, session);
-    }
-  }, [api, home, ownInventory, sessions]);
+  // An inventory after a reconnect lists live sessions only, so a row it leaves out may be archived or
+  // gone, and the catalog may be older than either. Only a new one can say, before this is painted.
+  useLayoutEffect(() => {
+    if (storeCurrent && home?.sections.some((section) => section.sessionIds.some((id) => !known.has(id)))) rereadPaletteCatalog(api);
+  }, [api, currentInventory]); // eslint-disable-line react-hooks/exhaustive-deps -- once for each inventory
 
   const transcriptQuery = query.length >= TRANSCRIPT_QUERY_MIN ? query : "";
   // Debounced transcript search: each keystroke restarts the wait, and only the latest query's

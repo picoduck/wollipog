@@ -140,6 +140,10 @@ async function mount(options: {
     instanceId: `palette-${sequence}`,
     runtimeKey: `palette-${sequence}:1`,
     createSocket: () => socket,
+    onCredentialChange(listener) {
+      domWindow.addEventListener(DEVICE_TOKEN_CHANGED_EVENT, listener as never);
+      return () => domWindow.removeEventListener(DEVICE_TOKEN_CHANGED_EVENT, listener as never);
+    },
     close() {},
   };
   const navigation: ViewNavigation = { current: () => options.view ?? { name: "inbox" }, push() {}, listen: () => () => {} };
@@ -616,35 +620,44 @@ test("a credential change closes the palette, and nothing it read is shown to th
   assert.match(text(), /Third quarterly plan/);
 });
 
-test("an archived row never reaches the next person's palette, whenever this tab hears of the pairing (#5362)", async () => {
-  storeDeviceToken("first-person-token-0001");
-  const asked = (over: Partial<SessionView>) => session("s-private", "Private quarterly budget", { ...over, status: "input_required" });
-  const reads: Array<(value: { sessions: SessionView[] }) => void> = [];
-  const h = await mount({ catalog: () => new Promise((resolve) => { reads.push(resolve); }) });
-  const text = () => h.palette()?.textContent ?? "";
-  const announce = () => act(async () => { domWindow.dispatchEvent(new domWindow.Event(DEVICE_TOKEN_CHANGED_EVENT)); });
-  const open = () => h.key(h.doc.body, "k", { ctrlKey: true });
-  await act(async () => { h.socket.push({ type: "session_upsert", session: asked({}) } as never); });
-  await open();
-  await act(async () => { reads[0]!({ sessions: [...SESSIONS, asked({})] }); });
-  await act(async () => { h.socket.push({ type: "session_upsert", session: asked({ archived: true }) } as never); });
-  assert.match(text(), /Private quarterly budget/, "its row stays while the palette is open");
+for (const [where, view] of [["Sessions", { name: "inbox" }], ["that session's own page", { name: "session", id: "s-private" }]] as const) {
+  test(`a palette opened after pairing again, from ${where}, lists nothing the store holds from before (#5362)`, async () => {
+    storeDeviceToken("first-person-token-0001");
+    saveInstanceStorageValue(RECENT_SESSIONS_KEY, JSON.stringify(["s-login"]));
+    const asked = (over: Partial<SessionView>) => session("s-private", "Private quarterly budget", { ...over, status: "input_required" });
+    const reads: Array<(value: { sessions: SessionView[] }) => void> = [];
+    const h = await mount({ view, sessions: [...SESSIONS, asked({})], catalog: () => new Promise((resolve) => { reads.push(resolve); }) });
+    const text = () => h.palette()?.textContent ?? "";
+    const open = () => h.key(h.doc.body, "k", { ctrlKey: true });
+    const absent = async (when: string) => {
+      assert.ok(h.palette(), when);
+      assert.doesNotMatch(text(), /Private quarterly budget/, when);
+      await h.type("quarterly");
+      assert.doesNotMatch(text(), /Private quarterly budget/, `${when}, searched`);
+      await h.type("");
+    };
+    await open();
+    await act(async () => { h.socket.push({ type: "session_upsert", session: asked({ archived: true }) } as never); });
+    assert.match(text(), /Private quarterly budget/, "its row stays while the palette is open");
 
-  // Another tab pairs. This one still shows the row when it starts the next person's read.
-  storeDeviceToken("second-person-token-002");
-  await act(async () => { h.socket.push({ type: "session_upsert", session: asked({ archived: true, updatedAt: 5 }) } as never); });
-  await announce();
-  assertNoDomNode(h.palette());
-  // The palette opens again, its catalog read, before the next person's inventory replaces the store's.
-  await act(async () => { reads.at(-1)!({ sessions: SESSIONS }); });
-  await act(async () => { h.socket.push({ type: "session_upsert", session: asked({ updatedAt: 6 }) } as never); });
-  await open();
-  await act(async () => { h.socket.push({ type: "session_upsert", session: asked({ archived: true, updatedAt: 7 }) } as never); });
-  await act(async () => { h.socket.push(snapshot(SESSIONS)); });
-  assert.doesNotMatch(text(), /Private quarterly budget/);
-  await h.type("quarterly");
-  assert.doesNotMatch(text(), /Private quarterly budget/);
-});
+    await act(async () => {
+      storeDeviceToken("second-person-token-002");
+      domWindow.dispatchEvent(new domWindow.Event(DEVICE_TOKEN_CHANGED_EVENT));
+    });
+    assertNoDomNode(h.palette());
+    assert.ok(h.stored("s-private"), "the store still holds it");
+    await open();
+    await absent("before the next inventory");
+    await act(async () => { reads.at(-1)!({ sessions: SESSIONS }); });
+    await absent("with the next person's catalog");
+    assert.deepEqual(h.sections().at(-1), ["Recent", ["Fix the login bug"]], "which is the first list it takes rows from");
+    await act(async () => { h.socket.push(snapshot(SESSIONS)); });
+    await absent("after the next inventory");
+    assert.equal(h.stored("s-private"), undefined, "nor does the store keep the page's own session across the pairing");
+    await h.type("login");
+    assert.match(text(), /Fix the login bug/, "the next person's sessions are listed");
+  });
+}
 
 test("a reused catalog neither rolls back nor restores live sessions", async () => {
   let reads = 0;
@@ -773,28 +786,29 @@ test("archived sessions leave an open palette when their catalog expires", async
   assert.doesNotMatch(text(), /Deleted since/);
 });
 
-test("an archived recent row says nothing false while its catalog is read again, and returns with it (#5362)", async (t) => {
+test("an archived recent row opens by its id while its catalog is read again, and its title returns with it (#5362)", async (t) => {
   t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1_000_000 });
   let answer!: (value: { sessions: SessionView[] }) => void;
   saveInstanceStorageValue(RECENT_SESSIONS_KEY, JSON.stringify(["s-old"]));
-  const archived = { sessions: [session("s-old", "Old archived plan", { archived: true })] };
-  let reads = 0;
-  const h = await mount({ catalog: () => (reads += 1) === 1 ? Promise.resolve(archived) : new Promise((resolve) => { answer = resolve; }) });
+  const archived = (title: string) => ({ sessions: [session("s-old", title, { archived: true })] });
+  const h = await mount({ catalog: () => new Promise((resolve) => { answer = resolve; }) });
   await h.key(h.doc.body, "k", { ctrlKey: true });
+  await act(async () => { answer(archived("Old archived plan")); });
   const row = () => [...h.palette()!.querySelectorAll<HTMLElement>(".palette-item")].at(-1)!;
   assert.match(row().textContent!, /Old archived plan/);
   const place = row().id;
   await act(async () => { t.mock.timers.tick(PALETTE_CATALOG_MAX_AGE_MS); });
-  assert.doesNotMatch(h.palette()!.textContent!, /Old archived plan|deleted/);
-  assert.match(row().textContent!, /Session UnavailableIts details aren't loaded right now\./);
-  assert.equal(row().getAttribute("aria-disabled"), "true");
-  await act(async () => { row().click(); });
-  assert.ok(h.palette(), "nothing opens from it");
-  await act(async () => { answer(archived); });
+  assert.doesNotMatch(h.palette()!.textContent!, /Old archived plan|deleted/, "its title leaves with the catalog");
+  assert.match(row().textContent!, /Session Details Not LoadedYou can still open it\./);
+  assert.equal(row().getAttribute("aria-disabled"), null);
+  await act(async () => { answer(archived("Renamed archived plan")); });
   assert.equal(row().id, place);
-  assert.match(row().textContent!, /Old archived plan/);
+  assert.match(row().textContent!, /Renamed archived plan/);
+  await act(async () => { t.mock.timers.tick(PALETTE_CATALOG_MAX_AGE_MS); });
+  assert.doesNotMatch(h.palette()!.textContent!, /archived plan/);
   await act(async () => { row().click(); });
   assert.deepEqual(h.view(), { name: "session", id: "s-old" });
+  assert.equal(h.stored("s-old"), undefined, "the page reads it, as authorized now");
 });
 
 test("a catalog that expires between a render and its effects does not stay on screen", async (t) => {
@@ -1134,45 +1148,39 @@ test("a catalog that beats the first snapshot calls no session waiting, so a sno
   assert.equal(ui.titled(ATTENTION_TITLES.west).getAttribute("aria-keyshortcuts"), "Control+Shift+4", "after the three shown first");
 });
 
-for (const [state, catalog] of [
-  ["read", undefined],
-  ["still being read", () => new Promise<never>(() => {})],
-  ["unavailable", () => Promise.reject(new Error("offline"))],
-] as const) test(`a session archived while the palette is open stays openable across a socket reconnect, its catalog ${state} (#5362)`, async () => {
-  const ui = await openOverWaitingSessions(catalog ? { catalog } : {});
-  const live = attentionFixture().filter((session) => session.id !== ATTENTION_IDS.west);
-  const west = attentionFixture().find((session) => session.id === ATTENTION_IDS.west)!;
-  await ui.push({ type: "session_upsert", session: { ...west, archived: true } });
-  assert.match(ui.detail(ui.options()[1]!), /^Archived · /);
-  // A replacement inventory names live sessions only.
-  await ui.push(snapshot(live, OFFLINE));
-  assert.equal(ui.stored(ATTENTION_IDS.west), undefined);
-  assert.equal(ui.label(ui.options()[1]!), ATTENTION_TITLES.west);
-  assert.match(ui.detail(ui.options()[1]!), /^Archived · /);
-  await ui.chord(2);
-  assert.deepEqual(ui.view(), { name: "session", id: ATTENTION_IDS.west });
-});
-
-test("what an open palette kept is forgotten when pairing again closes it (#5362)", async () => {
-  storeDeviceToken("first-person-token-0001");
-  const live = attentionFixture().filter((session) => session.id !== ATTENTION_IDS.west);
-  const west = attentionFixture().find((session) => session.id === ATTENTION_IDS.west)!;
-  const ui = await openOverWaitingSessions({ catalog: () => new Promise(() => {}) });
-  await ui.push({ type: "session_upsert", session: { ...west, archived: true } });
-  await ui.push(snapshot(live, OFFLINE));
-  assert.equal(ui.label(ui.options()[1]!), ATTENTION_TITLES.west);
-  await act(async () => {
-    storeDeviceToken("second-person-token-002");
-    domWindow.dispatchEvent(new domWindow.Event(DEVICE_TOKEN_CHANGED_EVENT));
+for (const outcome of ["answers", "is slow", "fails"] as const) {
+  test(`a session archived while the palette is open stays openable across a reconnect when the next catalog read ${outcome} (#5362)`, async () => {
+    const west = attentionFixture().find((session) => session.id === ATTENTION_IDS.west)!;
+    const live = attentionFixture().filter((session) => session.id !== ATTENTION_IDS.west);
+    const archived = { ...west, archived: true };
+    let reads = 0;
+    const ui = await openOverWaitingSessions({ catalog: () => {
+      reads += 1;
+      if (reads === 1) return Promise.resolve({ sessions: attentionFixture() });
+      return outcome === "answers" ? Promise.resolve({ sessions: [...live, archived] })
+        : outcome === "fails" ? Promise.reject(new Error("offline")) : new Promise(() => {});
+    } });
+    const places = () => ui.options().map((option) => [option.id, option.getAttribute("aria-keyshortcuts")]);
+    const before = places();
+    await ui.push({ type: "session_upsert", session: archived });
+    assert.match(ui.detail(ui.options()[1]!), /^Archived · /);
+    assert.equal(reads, 1);
+    // A replacement inventory names live sessions only, and the catalog was read before the archiving.
+    await ui.push(snapshot(live, OFFLINE));
+    assert.equal(ui.stored(ATTENTION_IDS.west), undefined);
+    assert.equal(reads, 2);
+    assert.equal(ui.label(ui.options()[1]!), outcome === "answers" ? ATTENTION_TITLES.west : "Session Details Not Loaded");
+    assert.deepEqual(places(), before, "its place and its number stand");
+    // The connection drops again before it is picked.
+    await act(async () => { ui.socket.onclose?.({ code: 1006 }); });
+    await ui.chord(2);
+    assert.deepEqual(ui.view(), { name: "session", id: ATTENTION_IDS.west });
+    assert.equal(ui.stored(ATTENTION_IDS.west)?.title, outcome === "answers" ? ATTENTION_TITLES.west : undefined,
+      "a named one brings its record, so its page shows it while disconnected");
   });
-  assertNoDomNode(ui.palette());
-  await ui.key(ui.doc.body, "k", { ctrlKey: true });
-  await ui.type(ATTENTION_TITLES.west);
-  assert.deepEqual(ui.sections(), []);
-});
+}
 
-test("an archived session deleted while the socket was down leaves its row once a fresh catalog omits it (#5362)", async (t) => {
-  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: ATTENTION_FIXTURE_NOW });
+test("a session deleted while the socket was down leaves its row unavailable once the lists agree (#5362)", async () => {
   const live = attentionFixture().filter((session) => session.id !== ATTENTION_IDS.west);
   const west = attentionFixture().find((session) => session.id === ATTENTION_IDS.west)!;
   let reads = 0;
@@ -1180,25 +1188,34 @@ test("an archived session deleted while the socket was down leaves its row once 
   const place = ui.options()[1]!.id;
   await ui.push({ type: "session_upsert", session: { ...west, archived: true } });
   await act(async () => { ui.socket.onclose?.({ code: 1006 }); });
-  await act(async () => { t.mock.timers.tick(PALETTE_CATALOG_MAX_AGE_MS); });
-  assert.equal(reads, 2);
   await ui.push(snapshot(live, OFFLINE));
+  assert.equal(reads, 2);
   assert.doesNotMatch(ui.palette()!.textContent!, new RegExp(ATTENTION_TITLES.west));
   assert.deepEqual([ui.options()[1]!.id, ui.label(ui.options()[1]!), ui.options()[1]!.getAttribute("aria-disabled")],
     [place, "Session Unavailable", "true"]);
+  await ui.push(snapshot(live.slice(), OFFLINE));
+  assert.equal(ui.label(ui.options()[1]!), "Session Unavailable");
 });
 
-test("a session only the catalog knows while the socket is down is not called waiting: it may be snoozed (#5362)", async () => {
+test("nothing is called waiting while the socket is down, not even a session just opened from the catalog: it may be snoozed (#5362)", async () => {
   saveInstanceStorageValue(SESSION_PIN_KEY, JSON.stringify([ATTENTION_IDS.snoozed]));
+  const snoozed = "Archive the retired depot map";
   const known = attentionFixture().filter((session) => session.id !== ATTENTION_IDS.snoozed);
   const ui = await openOverWaitingSessions({ sessions: known, snapshotOver: { ...OFFLINE, reminders: [] } });
+  const labels = () => ui.sections().map(([label]) => label);
   await ui.key(ui.input(), "Escape");
   await act(async () => { ui.socket.onclose?.({ code: 1006 }); });
   await ui.key(ui.doc.body, "k", { ctrlKey: true });
-  assert.equal(ui.label(ui.options()[0]!), ATTENTION_TITLES.east, "the sessions it holds are still listed");
-  assert.doesNotMatch(ui.palette()!.textContent!, /Archive the retired depot map/);
+  await ui.type(snoozed);
+  await ui.key(ui.input(), "Enter");
+  assert.equal(ui.stored(ATTENTION_IDS.snoozed)?.title, snoozed, "opening it puts it in the store");
+  await ui.key(ui.doc.body, "k", { ctrlKey: true });
+  assert.deepEqual(labels(), ["Recent", "Go To", "Actions"]);
+  const before = ui.options();
   await ui.push(snapshot(attentionFixture(), OFFLINE));
-  assert.doesNotMatch(ui.palette()!.textContent!, /Archive the retired depot map/);
+  assert.deepEqual(labels(), ["Recent", "Go To", "Actions", "Needs Your Input", "Ready for Review"], "the next inventory brings the reminders");
+  assert.deepEqual(ui.options().slice(0, before.length), before);
+  assert.ok(!(ui.sections().slice(3).flatMap(([, titles]) => titles) as string[]).includes(snoozed));
 });
 
 test("a waiting session whose machine drops says so in place, and again when it is back (#5362)", async () => {

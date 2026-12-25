@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { SessionView } from "@wollipog/protocol";
-import { Store } from "./store.js";
+import { inventoryReadWith, Store } from "./store.js";
 import { completedFullControlCampaign, outstandingSessionResult } from "./session-follow-up.js";
 import { sessionRowStatus } from "./session-row-status.js";
 
@@ -171,3 +171,42 @@ test("an inventory is the previous credential's until the next one is complete, 
   store.dispatch({ type: "msg", msg: { type: "session_snapshot_page", sessions: [], complete: true } });
   assert.deepEqual([readWith(), [...store.getState().sessions.keys()]], ["second", ["shared"]]);
 });
+
+test("a session read before any inventory belongs to the credential of that time (#5362)", () => {
+  const store = new Store();
+  store.dispatch({ type: "conn", conn: "connecting", credential: "first" });
+  store.loadSession(session("private"));
+  assert.equal(inventoryReadWith(store.getState(), "first"), true);
+  store.dispatch({ type: "conn", conn: "connecting", credential: "second" });
+  assert.deepEqual([inventoryReadWith(store.getState(), "first"), inventoryReadWith(store.getState(), "second")], [true, false]);
+});
+
+for (const paged of [false, true]) {
+  test(`a ${paged ? "paged" : "whole"} inventory keeps the archived session on screen for the same credential only (#5362)`, () => {
+    const store = new Store({ name: "session", id: "archived" });
+    const connect = (credential: string) => store.dispatch({ type: "conn", conn: "connecting", credential });
+    const current = () => store.getState().inventoryCurrent;
+    const inventory = (): boolean => {
+      const header = { type: "snapshot" as const, runners: [], boxes: [], sessions: [] };
+      store.dispatch({ type: "conn", conn: "online" });
+      assert.equal(current(), false, "the first frame alone is no inventory");
+      store.dispatch({ type: "msg", msg: paged ? { ...header, sessionsComplete: false } : header });
+      if (paged) {
+        assert.equal(current(), false);
+        store.dispatch({ type: "msg", msg: { type: "session_snapshot_page", sessions: [], complete: true } });
+      }
+      assert.equal(current(), true);
+      return store.getState().sessions.has("archived");
+    };
+    connect("first");
+    // A link to it was opened before the first inventory arrived.
+    store.loadSession({ ...session("archived"), archived: true });
+    assert.equal(inventory(), true);
+    store.dispatch({ type: "conn", conn: "offline" });
+    assert.equal(current(), false);
+    connect("first");
+    assert.equal(inventory(), true, "across a reconnect");
+    connect("second");
+    assert.equal(inventory(), false, "not across a pairing");
+  });
+}

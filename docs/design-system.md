@@ -773,14 +773,15 @@ Rules
     which reads "Running"; an archived one reads "Archived" and still opens. One that is gone leaves
     "Session Unavailable" in its place: disabled, without a keycap, and in `--text-dim` because its
     words are the message (`GrayText` in forced colors). Its Enter, click and number do nothing.
-    Line 2 says it may have been deleted, or "Its details aren't loaded right now." while a list of
-    sessions is being read again, after which the row returns. A session that starts waiting
+    A row whose list is still being read, or read again after a reconnect, says "Session Details Not
+    Loaded" and opens as before. Its title returns with the list. A session that starts waiting
     is listed the next time the palette opens.
   - *Offline machines.* A session whose machine is offline says so after its status ("Answer Required ·
     Disconnected"), because its request cannot be answered until the machine is back.
   - *Late rows.* On a cold start, session groups that arrive after other rows were shown follow Actions,
     and an archived recent session named late goes last, under Archived, so nothing on screen moves.
-    No session is called waiting before its reminders are known, so a snoozed one never takes a row.
+    No session is called waiting before its reminders are known, so a snoozed one never takes a row,
+    and a palette opened while the connection is down adds these groups once it is back.
   - *Numbers.* The first six session rows open with `Ctrl+Shift+1` to `Ctrl+Shift+6` on every
     platform (`docs/theme-and-shortcut-contract.md`). Each trails line 2 with its keycap on
     fine pointers, so the title and time keep line 1, and carries `aria-keyshortcuts`. The numbers apply to an empty query only.

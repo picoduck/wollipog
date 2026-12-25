@@ -220,16 +220,15 @@ interface PaletteHomeSection {
   late: boolean;
 }
 
-/** Who may be waiting, and what says so beyond the sessions themselves. Only the store's inventory
- * brings the reminders, so only its sessions count: one the catalog alone names may be snoozed. */
+/** What says who is waiting beyond the sessions themselves. Only the store's inventory brings the
+ * reminders, and a snoozed session must not be called waiting before they are known. */
 export interface PaletteAttention {
-  sessions: ReadonlyMap<string, SessionView>;
   reminders: ReadonlyMap<string, SessionReminderView>;
   pins: ReadonlySet<string>;
 }
 
 /** The two attention groups, without the sessions already on a row. */
-function attentionSections({ sessions, reminders, pins }: PaletteAttention,
+function attentionSections(sessions: ReadonlyMap<string, SessionView>, { reminders, pins }: PaletteAttention,
   listed: ReadonlySet<string>, late: boolean): PaletteHomeSection[] {
   const { needsInput, readyForReview } = sessionsNeedingYou(sessions.values(), reminders, pins);
   const group = (id: PaletteHomeSection["id"], all: readonly SessionView[], limit: number): PaletteHomeSection => {
@@ -253,7 +252,7 @@ export function capturePaletteHome({ sessions, recent, attention, trailing }: {
   /** The palette has already shown rows. */
   trailing: boolean;
 }): PaletteHome {
-  const groups = attention ? attentionSections(attention, new Set(), trailing) : [];
+  const groups = attention ? attentionSections(sessions, attention, new Set(), trailing) : [];
   const listed = listedIds(groups);
   const recentIds = recent.filter((id) => sessions.has(id) && !listed.has(id));
   return {
@@ -269,7 +268,7 @@ export function extendPaletteHome(home: PaletteHome, sessions: ReadonlyMap<strin
   attention: PaletteAttention | null): PaletteHome {
   if (home.attentionPending) {
     if (attention === null) return home;
-    const sections = [...home.sections, ...attentionSections(attention, listedIds(home.sections), true)];
+    const sections = [...home.sections, ...attentionSections(sessions, attention, listedIds(home.sections), true)];
     const listed = listedIds(sections);
     return { sections, unnamed: home.unnamed.filter((id) => !listed.has(id)), attentionPending: false };
   }
@@ -321,12 +320,17 @@ function homeSections(home: PaletteHome, input: PaletteModelInput): (PaletteSect
     number += 1;
     const place = number <= PALETTE_NUMBERED_SESSIONS ? { number } : {};
     const key = `${sectionId}:${id}`;
+    // The row holds only an id, so it opens as the session's own page reads it.
+    if (!session && input.context?.listsPending) {
+      const label = "Session Details Not Loaded";
+      return { kind: "session", key, ...place, label, detail: "You can still open it.",
+        status: { label, tone: "neutral", pulse: false }, view: { name: "session", id } };
+    }
     if (!session) {
       return {
         kind: "session", key, ...place, disabled: true,
         label: "Session Unavailable",
-        detail: input.context?.listsPending
-          ? "Its details aren't loaded right now." : "It may have been deleted, or you may not have access.",
+        detail: "It may have been deleted, or you may not have access.",
         status: { label: "Session Unavailable", tone: "neutral", pulse: false },
         view: { name: "session", id },
       };
