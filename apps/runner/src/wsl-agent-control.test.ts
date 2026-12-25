@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
-import test from "node:test";
-import { spawn } from "node:child_process";
+import test, { type TestContext } from "node:test";
+import { spawn, type ChildProcess, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { createHash } from "node:crypto";
-import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { createConnection } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { PassThrough } from "node:stream";
+import { PassThrough, type Readable, type Writable } from "node:stream";
+import { pathToFileURL } from "node:url";
 import type { GhRunner } from "./campaign-forge-status.js";
 import type { GlabRunner } from "./campaign-gitlab-status.js";
 import { CLAUDE_WOLLIPOG_MCP_TIMEOUT_MS } from "./claude-wollipog-mcp.js";
@@ -34,7 +35,30 @@ test("target-local helper has no process or network launcher surface", () => {
     "relay-assigned frame type and connection id must override untrusted client fields");
 });
 
-test("target-local relay materializes owner-only bootstrap files and owns frame identity", async (t) => {
+/** Pauses the relay inside each file write: once with the file created but empty, once half written.
+ * It reports the pause on fd 4 and blocks on fd 5, so it also ends when this process goes away. */
+const HELD_WRITER_PRELOAD = String.raw`import fs from "node:fs";
+fs.writeFileSync = (path, data, options) => {
+  const bytes = Buffer.from(data);
+  const half = Math.floor(bytes.length / 2);
+  const fd = fs.openSync(path, options.flag, options.mode);
+  const hold = () => { fs.writeSync(4, "held\n"); if (fs.readSync(5, Buffer.alloc(1)) !== 1) process.exit(70); };
+  hold();
+  fs.writeSync(fd, bytes.subarray(0, half));
+  hold();
+  fs.writeSync(fd, bytes.subarray(half));
+  fs.closeSync(fd);
+};
+`;
+
+async function killAndWait(child: ChildProcess): Promise<void> {
+  if (child.pid === undefined || child.exitCode !== null || child.signalCode !== null) return;
+  const closed = new Promise<void>((resolve) => child.once("close", () => resolve()));
+  child.kill("SIGKILL");
+  await closed;
+}
+
+function startRelay(t: TestContext, options: { heldWriter?: boolean } = {}) {
   const root = mkdtempSync(join(tmpdir(), "wlp-helper-source-"));
   const dir = join(root, "launch");
   mkdirSync(dir);
@@ -43,31 +67,51 @@ test("target-local relay materializes owner-only bootstrap files and owns frame 
   const token = "wollipoga_pipe_only";
   const mcp = JSON.stringify({ mcpServers: { wollipog: { command: "/usr/bin/node" } } });
   writeFileSync(helper, WSL_AGENT_CONTROL_HELPER_SOURCE);
+  const preload = join(root, "held-writer.mjs");
+  if (options.heldWriter) writeFileSync(preload, HELD_WRITER_PRELOAD);
   const helperFd = process.platform === "linux" ? openSync(helper, "r") : undefined;
-  const child = spawn(process.execPath, [helperFd === undefined ? helper : "/proc/self/fd/3", "serve", socketPath],
-    { stdio: helperFd === undefined ? ["pipe", "pipe", "pipe"] : ["pipe", "pipe", "pipe", helperFd] });
+  const child = spawn(process.execPath, [
+    ...(options.heldWriter ? ["--import", pathToFileURL(preload).href] : []),
+    helperFd === undefined ? helper : "/proc/self/fd/3", "serve", socketPath,
+  ], { stdio: ["pipe", "pipe", "pipe", helperFd ?? "ignore",
+    ...(options.heldWriter ? ["pipe", "pipe"] as const : [])] }) as ChildProcessWithoutNullStreams;
   if (helperFd !== undefined) closeSync(helperFd);
-  let childError = "";
-  child.stderr.setEncoding("utf8");
-  child.stderr.on("data", (chunk: string) => { childError += chunk; });
-  t.after(() => {
-    if (child.exitCode === null) child.kill();
+  t.after(async () => {
+    await killAndWait(child);
     rmSync(root, { recursive: true, force: true });
   });
-  child.stdin.write(`${JSON.stringify({ type: "bootstrap", runtime: process.execPath, helper,
-    token: Buffer.from(token).toString("base64"),
-    mcp: Buffer.from(mcp).toString("base64") })}\n`);
+  let stderr = "";
+  child.stderr.setEncoding("utf8");
+  child.stderr.on("data", (chunk: string) => { stderr += chunk; });
+  // A relay that refuses its bootstrap can exit before this process finishes writing to it.
+  child.stdin.on("error", () => {});
+  const files: Record<string, { content: string; mode: number }> = {
+    token: { content: token, mode: 0o600 },
+    "mcp.json": { content: mcp, mode: 0o600 },
+    cli: { content: `#!/bin/sh\nexec '${process.execPath}' '${helper}' cli "$@"\n`, mode: 0o700 },
+  };
+  const bootstrap = { type: "bootstrap", runtime: process.execPath, helper,
+    token: Buffer.from(token).toString("base64"), mcp: Buffer.from(mcp).toString("base64") };
+  /** The bootstrap files visible under their final names, exactly as a provider would read them. */
+  const published = () => Object.fromEntries(Object.keys(files).filter((name) => existsSync(join(dir, name)))
+    .map((name) => [name, { content: readFileSync(join(dir, name), "utf8"),
+      mode: statSync(join(dir, name)).mode & 0o777 }]));
+  return { root, dir, socketPath, token, child, files, bootstrap, published, stderr: () => stderr,
+    send: (frame: unknown) => { child.stdin.write(`${JSON.stringify(frame)}\n`); } };
+}
+
+test("target-local relay materializes owner-only bootstrap files and owns frame identity", { timeout: 60_000 }, async (t) => {
+  const relay = startRelay(t);
+  const { child, dir, socketPath, token } = relay;
+  relay.send(relay.bootstrap);
+  // Existence is the whole readiness contract here, as it is for the provider launch gates: a
+  // visible file must already be complete, so its content is read once and never waited for.
+  const names = ["control.sock", ...Object.keys(relay.files)];
   const deadline = Date.now() + 5_000;
-  while ((!existsSync(socketPath) || !existsSync(join(dir, "token")) || !existsSync(join(dir, "mcp.json")) ||
-      !existsSync(join(dir, "cli"))) &&
+  while (!names.every((name) => existsSync(join(dir, name))) &&
       Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 10));
-  assert.equal(existsSync(join(dir, "cli")), true, childError);
-  assert.equal(readFileSync(join(dir, "token"), "utf8"), token);
-  assert.equal(readFileSync(join(dir, "mcp.json"), "utf8"), mcp);
-  assert.equal(statSync(join(dir, "token")).mode & 0o777, 0o600);
-  assert.equal(statSync(join(dir, "mcp.json")).mode & 0o777, 0o600);
-  assert.equal(statSync(join(dir, "cli")).mode & 0o777, 0o700);
-  assert.match(readFileSync(join(dir, "cli"), "utf8"), / cli "\$@"/u);
+  assert.deepEqual(names.filter((name) => !existsSync(join(dir, name))), [], relay.stderr());
+  assert.deepEqual(relay.published(), relay.files);
   const relayFrame = new Promise<Record<string, unknown>>((resolve, reject) => {
     let pending = "";
     child.stdout.setEncoding("utf8");
@@ -102,6 +146,7 @@ test("target-local relay materializes owner-only bootstrap files and owns frame 
     env: { ...process.env, WOLLIPOG_AGENT_CONTROL_SOCKET: socketPath,
       WOLLIPOG_SESSION_TOKEN_FILE: join(dir, "token"), WOLLIPOG_SESSION_ID: "s_child" },
   });
+  t.after(() => killAndWait(cli));
   let cliOutput = "";
   cli.stdout.setEncoding("utf8");
   cli.stdout.on("data", (chunk: string) => { cliOutput += chunk; });
@@ -114,6 +159,10 @@ test("target-local relay materializes owner-only bootstrap files and owns frame 
   child.stdin.write(`${JSON.stringify({ id: request.id, exit: 0 })}\n`);
   assert.equal(await new Promise<number | null>((resolve) => cli.once("close", resolve)), 0);
   assert.equal(cliOutput, '{"sessions":[]}\n');
+  assert.deepEqual(readdirSync(dir).sort(), [...names].sort(), "no staging name outlives publication");
+  for (const name of Object.keys(relay.files)) {
+    assert.equal(statSync(join(dir, name)).nlink, 1, "the native launcher accepts only singly linked files");
+  }
 
   child.kill();
   await new Promise<void>((resolve) => child.once("close", () => resolve()));
@@ -123,6 +172,71 @@ test("target-local relay materializes owner-only bootstrap files and owns frame 
   assert.equal(existsSync(join(dir, "cli")), false);
   assert.equal(existsSync(dir), true,
     "relay preserves the pinned session directory for a subsequent metadata/provider launch");
+});
+
+test("a relay stopped inside a bootstrap write exposes no incomplete file and does not open the launch gate", { timeout: 60_000 }, async (t) => {
+  const relay = startRelay(t, { heldWriter: true });
+  const [, , , , held, release] = relay.child.stdio as unknown as [Writable, Readable, Readable, null, Readable, Writable];
+  release.on("error", () => {});
+  let pauses = 0;
+  let wake = () => {};
+  held.on("data", (chunk: Buffer) => { pauses += chunk.toString().split("\n").length - 1; wake(); });
+  let closed = false;
+  relay.child.once("close", () => { closed = true; wake(); });
+  relay.send(relay.bootstrap);
+
+  const writes = Object.keys(relay.files).length;
+  for (let pause = 1; pause <= writes * 2; pause++) {
+    while (pauses < pause) {
+      assert.equal(closed, false, relay.stderr());
+      await new Promise<void>((resolve) => { wake = resolve; });
+    }
+    const visible = relay.published();
+    for (const [name, file] of Object.entries(visible)) {
+      assert.deepEqual(file, relay.files[name], `${name} is visible before it is complete (pause ${pause})`);
+    }
+    assert.equal("mcp.json" in visible, false,
+      "mcp.json opens the provider launch gate, so it appears only after every other file");
+    for (const entry of readdirSync(relay.dir)) {
+      const stat = statSync(join(relay.dir, entry));
+      if (stat.isFile()) assert.equal(stat.mode & 0o077, 0, `${entry} is owner-only while it is written`);
+    }
+    release.write(".");
+  }
+  const deadline = Date.now() + 5_000;
+  while (!existsSync(join(relay.dir, "mcp.json")) &&
+      Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.deepEqual(relay.published(), relay.files, relay.stderr());
+});
+
+test("target-local relay refuses a malformed bootstrap without publishing any file", { timeout: 60_000 }, async (t) => {
+  const malformed: Array<Record<string, unknown>> = [
+    { type: "open" }, { token: 1 }, { token: undefined }, { mcp: null }, { runtime: "node" },
+    { runtime: "/usr/bin/node\nid" }, { helper: "helper.mjs" }, { helper: "/tmp/helper\0" },
+  ];
+  await Promise.all(malformed.map(async (override) => {
+    const relay = startRelay(t);
+    const closed = new Promise<number | null>((resolve) => relay.child.once("close", resolve));
+    relay.send({ ...relay.bootstrap, ...override });
+    assert.equal(await closed, 1, JSON.stringify(override));
+    assert.match(relay.stderr(), /invalid bridge bootstrap/u);
+    assert.deepEqual(readdirSync(relay.dir), []);
+  }));
+});
+
+test("target-local relay refuses to publish over an existing entry", { timeout: 60_000 }, async (t) => {
+  await Promise.all(["token", "mcp.json", "cli", "token.pending"].map(async (name) => {
+    const relay = startRelay(t);
+    const outside = join(relay.root, "outside");
+    writeFileSync(outside, "keep");
+    symlinkSync(outside, join(relay.dir, name));
+    const closed = new Promise<number | null>((resolve) => relay.child.once("close", resolve));
+    relay.send(relay.bootstrap);
+    assert.notEqual(await closed, 0, name);
+    assert.match(relay.stderr(), /EEXIST/u);
+    assert.equal(readFileSync(outside, "utf8"), "keep", "a planted link is never written through");
+    assert.deepEqual(readdirSync(relay.dir), [], "a refused bootstrap leaves no credential behind");
+  }));
 });
 
 function fixture(): { config: WslAgentControlLaunch; fromHelper: PassThrough; toHelper: PassThrough; lines: string[] } {
