@@ -857,15 +857,17 @@ export class PiRpcDriver implements Driver {
     if (!id) return;
     const known = this.toolCalls.get(id);
     const name = string(event.toolName) ?? known?.name ?? "";
-    const args = object(event.args) ?? {};
+    const given = object(event.args) ?? {};
+    // Arguments that name no command or path never replace ones that did.
+    const describes = piToolTitle("", given) !== piToolTitle("", {});
+    const args = describes ? given : known?.unnamedArgs ?? given;
     const text = boundedText(event.args);
-    if (!known || !known.name) {
+    if (!known || (name && !known.name)) {
       this.stateToolCall(id, name, args, "in_progress", text);
       return;
     }
-    const described = piToolTitle(name, args);
-    // Arguments that describe nothing never replace a title that already names a command or path.
-    if (described !== piToolTitle(name, {})) known.title = described;
+    if (describes) known.title = piToolTitle(name || "Pi Tool", args);
+    if (!name) known.unnamedArgs = args;
     known.status = "in_progress";
     this.cb.onEvent({ kind: "tool_call_update", toolCallId: id, title: known.title, status: known.status, text });
   }

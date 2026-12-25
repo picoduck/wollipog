@@ -293,33 +293,36 @@ test("a live Pi title clips a long command exactly as its import does (#3592)", 
   assert.ok(live.title!.length < command.length);
 });
 
-test("a later Pi event never puts back a barer title or loses a known kind (#3592)", () => {
+test("a Pi call keeps the best name, arguments and status seen so far, in any event order (#3592)", () => {
   const args = { path: "/repo/src/a.ts" };
-  const known = { title: "read: /repo/src/a.ts", toolKind: "read", status: "in_progress" };
+  type Step = { label: string; record: object; name?: true; args?: true; status?: string };
+  const steps: Step[] = [
+    { label: "announce", record: callStart("call"), },
+    { label: "announce named", record: callStart("call", "read"), name: true },
+    { label: "start", record: executionStart("call"), status: "in_progress" },
+    { label: "start named", record: executionStart("call", "read"), name: true, status: "in_progress" },
+    { label: "start with args", record: executionStart("call", undefined, args), args: true, status: "in_progress" },
+    { label: "start named with args", record: executionStart("call", "read", args), name: true, args: true, status: "in_progress" },
+    { label: "end", record: executionEnd("call"), status: "completed" },
+  ];
+  const check = (sequence: Step[]) => {
+    const named = sequence.some((step) => step.name);
+    const described = sequence.some((step) => step.args);
+    assert.deepEqual(statedTool(liveEvents(...sequence.map((step) => step.record)), "call"), {
+      title: `${named ? "read" : "Pi Tool"}${described ? ": /repo/src/a.ts" : ""}`,
+      toolKind: named ? "read" : undefined,
+      status: sequence.findLast((step) => step.status)?.status ?? "pending",
+    }, sequence.map((step) => step.label).join(" → "));
+  };
+  const extend = (sequence: Step[]) => {
+    if (sequence.length) check(sequence);
+    // An end is only ever sent for a call that started.
+    if (sequence.length < 4) for (const step of steps) if (step.label !== "end" || sequence.some((seen) => seen.status)) extend([...sequence, step]);
+  };
+  extend([]);
 
-  const late = liveEvents(executionStart("call", "read", args), callStart("call", "read"));
-  assert.deepEqual(statedTool(late, "call"), known, "a late announcement restates nothing");
-  assert.equal(late.length, 1);
-
-  assert.deepEqual(statedTool(liveEvents(
-    callStart("call", "read"), executionStart("call", "read", args), executionStart("call", "read"),
-  ), "call"), known, "a repeated start without arguments keeps the path");
-  assert.deepEqual(statedTool(liveEvents(
-    callStart("call", "read"), executionStart("call", undefined, args),
-  ), "call"), known, "an execution that omits the name uses the announced one");
-  assert.deepEqual(statedTool(liveEvents(
-    callStart("call"), executionStart("call", "read", args),
-  ), "call"), known, "an announcement without a name takes its kind from the execution");
-  assert.deepEqual(statedTool(liveEvents(executionStart("call")), "call"),
-    { title: "Pi Tool", toolKind: undefined, status: "in_progress" }, "a call Pi never names");
-
-  // The announcement is the first event to name the call: it adds the kind and keeps the status.
-  assert.deepEqual(statedTool(liveEvents(
-    executionStart("call", undefined, args), callStart("call", "read"),
-  ), "call"), known, "a late announcement names a running call");
-  assert.deepEqual(statedTool(liveEvents(
-    executionStart("call", undefined, { command: "npm test" }), executionEnd("call"), callStart("call", "bash"),
-  ), "call"), { title: "npm test", toolKind: "execute", status: "completed" }, "a late announcement names a finished call");
+  assert.equal(liveEvents(executionStart("call", "read", args), callStart("call", "read")).length, 1,
+    "a late announcement that adds nothing is not logged");
 });
 
 test("Pi RPC correlates extension dialogs to durable Wollipog questions", async (t) => {
