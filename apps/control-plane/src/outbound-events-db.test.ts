@@ -1,4 +1,8 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import type { AutomationSpec, RunnerMetadata } from "@wollipog/protocol";
 import { ControlPlaneDb } from "./db.js";
@@ -327,6 +331,7 @@ test("administrative deferral refunds a claimed attempt and preserves durable re
     subscriptionId: claimed[0]!.subscriptionId,
     leaseId: claimed[0]!.leaseId,
     disposition: "deferred",
+    failureKind: "deferred",
     nextAttemptAt: 11,
     error: "Delivery deferred during control-plane shutdown",
     now: 11,
@@ -557,4 +562,155 @@ test("check sweep queries the open PR's linked worktree and rejects stale attrib
   assert.deepEqual(requestedPaths, ["/repos/b", "/repos/c"],
     "a missing linked-worktree path fails closed before querying the runner");
   db.close();
+});
+
+/** A project subscription with `count` pull-request deliveries waiting to be sent. */
+function queueDeliveries(db: ControlPlaneDb, count: number): void {
+  const project = db.createProject({ name: "Failure Kinds", now: 2 });
+  const location = db.addProjectLocation(project.id, { runnerId: "runner-1", workspaceId: "ws-1" }, 3);
+  db.createOutboundEventSubscription({
+    subscriptionId: "oes_kinds", callbackUrl: "https://events.example.test/hook", secret: "secret",
+    scope: { kind: "project", projectId: project.id }, eventKinds: ["pull_request.opened"],
+    includeSessionName: false, includeQuestionTitle: false, actor: { kind: "human", id: "user-1" }, now: 4,
+  });
+  db.createSession({
+    id: "s_kinds", runnerId: "runner-1", workspaceId: "ws-1", projectId: project.id,
+    projectLocationId: location.id, agentId: "agent-1", title: "Kinds", useWorktree: true,
+    driver: "acp", config: {}, now: 5,
+  });
+  for (let index = 0; index < count; index += 1) {
+    db.recordOutboundPullRequestOpened({
+      sessionId: "s_kinds", branch: `branch-${index}`,
+      pullRequestUrl: `https://github.com/example/repo/pull/${index}`, now: 10 + index,
+    });
+  }
+}
+
+test("a receipt's failure kind always describes its latest attempt (#3593)", async () => {
+  const db = database();
+  queueDeliveries(db, 1);
+  const stored = () => db.listOutboundEventDeliveries("oes_kinds")![0]!;
+  const receipt = () => {
+    const { status, statusCode, failureKind, error } = stored();
+    return { status, statusCode, failureKind, error };
+  };
+  let respond: () => Promise<{ statusCode: number }> = async () => ({ statusCode: 500 });
+  const service: OutboundEventsService = new OutboundEventsService(db, { info: () => {}, warn: () => {} },
+    (async () => [{ address: "93.184.216.34", family: 4 }]) as never, () => respond());
+  assert.equal("failureKind" in stored(), false, "nothing was attempted yet");
+
+  let now = 1_000;
+  await service.tick(now);
+  assert.deepEqual(receipt(), { status: "retrying", statusCode: 500, failureKind: "http_status", error: "Callback returned 500" });
+
+  now += 60_000;
+  assert.equal(db.claimOutboundEventDeliveries(now, 1, 30_000).length, 1);
+  assert.equal(stored().status, "delivering");
+  assert.equal(stored().lastAttemptAt, now);
+  assert.equal("failureKind" in stored(), false, "the attempt in flight has not failed");
+
+  // Its process dies, and the subscription is paused, so the expired attempt isn't claimed again yet.
+  // The status is still the one from the attempt before it.
+  now += 30_000;
+  db.raw().prepare("UPDATE outbound_event_subscriptions SET state='paused'").run();
+  assert.deepEqual(db.claimOutboundEventDeliveries(now, 1, 30_000), []);
+  assert.deepEqual(receipt(), {
+    status: "retrying", statusCode: 500, failureKind: "interrupted",
+    error: "Delivery lease expired before a receipt was recorded",
+  });
+
+  db.resumeOutboundEventSubscription("oes_kinds", now);
+  const [reclaimed] = db.claimOutboundEventDeliveries(now, 1, 30_000);
+  assert.equal("failureKind" in stored(), false);
+  assert.ok(db.settleOutboundEventDelivery({
+    deliveryId: reclaimed!.deliveryId, subscriptionId: reclaimed!.subscriptionId, leaseId: reclaimed!.leaseId,
+    disposition: "retry", failureKind: "connection_refused", error: "connect ECONNREFUSED", nextAttemptAt: now, now,
+  }));
+  assert.deepEqual(receipt(), { status: "retrying", statusCode: undefined, failureKind: "connection_refused", error: "connect ECONNREFUSED" });
+
+  respond = async () => { service.rotate("oes_kinds", now); throw new Error("aborted"); };
+  await service.tick(now);
+  assert.deepEqual(receipt(), {
+    status: "retrying", statusCode: undefined, failureKind: "deferred",
+    error: "Delivery deferred after subscription secret rotation",
+  });
+
+  respond = async () => ({ statusCode: 204 });
+  await service.tick(Date.now() + 1_000);
+  assert.deepEqual(receipt(), { status: "delivered", statusCode: 204, failureKind: undefined, error: undefined });
+  assert.equal("failureKind" in stored(), false);
+  await service.close();
+  db.close();
+});
+
+test("revocation records every unfinished delivery as canceled and leaves settled ones alone (#3593)", () => {
+  const db = database();
+  queueDeliveries(db, 3);
+  const claim = () => {
+    const [claimed] = db.claimOutboundEventDeliveries(1_000, 1, 30_000);
+    return { deliveryId: claimed!.deliveryId, subscriptionId: claimed!.subscriptionId, leaseId: claimed!.leaseId, now: 1_000 };
+  };
+  assert.ok(db.settleOutboundEventDelivery({ ...claim(), disposition: "delivered", statusCode: 204 }));
+  assert.ok(db.settleOutboundEventDelivery({
+    ...claim(), disposition: "retry", statusCode: 503, failureKind: "http_status", error: "Callback returned 503", nextAttemptAt: 9_000,
+  }));
+  assert.equal(db.revokeOutboundEventSubscription("oes_kinds", 2_000), true);
+  const rows = db.raw().prepare("SELECT status,failure_kind,error FROM outbound_event_deliveries ORDER BY created_at").all()
+    .map((row) => ({ ...row }));
+  const dropped = { status: "dropped", failure_kind: "canceled", error: "Subscription revoked before delivery" };
+  assert.deepEqual(rows, [{ status: "delivered", failure_kind: null, error: null }, dropped, dropped]);
+  db.close();
+});
+
+test("upgrading keeps stored delivery receipts as they were and records kinds for new attempts only (#3593)", () => {
+  const root = mkdtempSync(join(tmpdir(), "wollipog-outbound-failure-kind-"));
+  const path = join(root, "control-plane.db");
+  try {
+    const seeded = ControlPlaneDb.open(path);
+    seeded.registerRunner(runner(), 1);
+    queueDeliveries(seeded, 5);
+    seeded.close();
+    // The table as the previous release left it, with the receipts it wrote.
+    const raw = new DatabaseSync(path);
+    const columns = () => raw.prepare("PRAGMA table_info(outbound_event_deliveries)").all().map((column) => String(column.name));
+    if (columns().includes("failure_kind")) raw.exec("ALTER TABLE outbound_event_deliveries DROP COLUMN failure_kind");
+    assert.equal(columns().includes("failure_kind"), false);
+    const write = raw.prepare(
+      "UPDATE outbound_event_deliveries SET status=?,attempt_count=1,next_attempt_at=?,status_code=?,error=?,updated_at=50 WHERE created_at=?");
+    write.run("retrying", 500, 503, "Callback returned 503", 10);
+    write.run("retrying", 9_000, null, "Delivery deferred during control-plane shutdown", 11);
+    write.run("failed", null, null, "connect ECONNREFUSED 93.184.216.34:443", 12);
+    write.run("delivered", null, 204, null, 13);
+    write.run("dropped", null, null, "Subscription revoked before delivery", 14);
+    const stored = raw.prepare("SELECT * FROM outbound_event_deliveries ORDER BY created_at DESC").all().map((row) => ({ ...row }));
+    raw.close();
+
+    for (const attempt of ["the upgrade", "a later restart"]) {
+      const db = ControlPlaneDb.open(path);
+      const rows = db.raw().prepare("SELECT * FROM outbound_event_deliveries ORDER BY created_at DESC").all();
+      assert.deepEqual(rows.map((row) => ({ ...row })), stored.map((row) => ({ ...row, failure_kind: null })), attempt);
+      const receipts = db.listOutboundEventDeliveries("oes_kinds")!;
+      assert.equal(receipts.some((receipt) => "failureKind" in receipt), false, attempt);
+      assert.deepEqual(receipts.map(({ status, statusCode, error }) => ({ status, statusCode, error })), [
+        { status: "dropped", statusCode: undefined, error: "Subscription revoked before delivery" },
+        { status: "delivered", statusCode: 204, error: undefined },
+        { status: "failed", statusCode: undefined, error: "connect ECONNREFUSED 93.184.216.34:443" },
+        { status: "retrying", statusCode: undefined, error: "Delivery deferred during control-plane shutdown" },
+        { status: "retrying", statusCode: 503, error: "Callback returned 503" },
+      ], attempt);
+      db.close();
+    }
+
+    const db = ControlPlaneDb.open(path);
+    const [claimed] = db.claimOutboundEventDeliveries(1_000, 1, 30_000);
+    assert.ok(db.settleOutboundEventDelivery({
+      deliveryId: claimed!.deliveryId, subscriptionId: claimed!.subscriptionId, leaseId: claimed!.leaseId,
+      disposition: "failed", failureKind: "tls_error", error: "reworded", now: 1_001,
+    }));
+    assert.deepEqual(db.listOutboundEventDeliveries("oes_kinds")!.map((receipt) => receipt.failureKind),
+      [undefined, undefined, undefined, undefined, "tls_error"]);
+    db.close();
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });

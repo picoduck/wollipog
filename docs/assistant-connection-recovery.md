@@ -22,8 +22,8 @@ Current credentials, active owner authority and operation/project grants are rec
 call and before returning data. The tools do not alter their own standing authority.
 `delivery_list` replaces stored free-form transport diagnostics with fixed codes:
 `callback_http_error` when an HTTP status was recorded, otherwise `delivery_transport_or_policy_error`.
-Use status, attempt count and retry time for model-side triage; raw host/TLS details stay on the
-authenticated owner's delivery-journal path.
+Use status, attempt count and retry time for model-side triage; raw host/TLS details and the
+[failure kind](outbound-events.md#failure-kinds) stay on the authenticated owner's delivery-journal path.
 
 Connections and activity may describe a revoked target connection, for diagnosis. Destination,
 subscription and delivery inspection/resume require a non-revoked target connection. Subscription

@@ -240,14 +240,17 @@ test("delivery errors expose fixed codes to Assistant callers and retain raw dia
   const rows = await f.call("delivery_list", f.args);
   assert.equal(rows[0].error, "delivery_transport_or_policy_error");
   assert.ok(!JSON.stringify(rows).includes("synthetic-private-host"));
+  assert.equal("failureKind" in rows[0], false, "the kind would say more than the fixed code (#3593)");
   registerAssistantWorkOwnerRoutes(app, {db: f.db, outboundEvents: worker, requestHuman: () => f.owner});
   const owner = await app.inject({method: "GET", url: `/api/assistant-connections/${f.second.connection.id}/event-subscriptions/${f.args.subscriptionId}/deliveries`});
   assert.match(owner.json()[0].error, /synthetic-private-host/);
+  assert.equal(owner.json()[0].failureKind, "other");
   transportFailure = false;
   await worker.tick(Date.now() + 120_000);
   const retry = await f.call("delivery_list", f.args);
   assert.equal(retry[0].statusCode, 503);
   assert.equal(retry[0].error, "callback_http_error");
+  assert.equal("failureKind" in retry[0], false);
 });
 
 test("revoked-target command recovery returns only its verdict under current original-operation authority", async t => {

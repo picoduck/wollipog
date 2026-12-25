@@ -109,8 +109,8 @@ The supported kinds and their additive fields are:
 `sessionName` appears only when `includeSessionName` is true. `questionTitle` appears only when
 `includeQuestionTitle` is true. Prompt text, transcripts, answers, permission context, tool input,
 credentials, and signing secrets are never outbound event fields. Delivery-journal reads expose
-only event identity, kind, status, attempt count, last attempt, HTTP status, next retry, and a
-bounded error reason; they never expose request bodies or secrets.
+only event identity, kind, status, attempt count, last attempt, HTTP status, next retry, a bounded
+error reason, and its failure kind; they never expose request bodies or secrets.
 
 ## Delivery, retries, and retention
 
@@ -138,6 +138,41 @@ Bounds are fixed:
 
 Resume clears the pause reason and consecutive-failure counter. It does not recreate a delivery
 dropped by revocation or by the pending bound.
+
+### Failure kinds
+
+A receipt whose latest attempt did not arrive has a `failureKind` beside `error`. The Deliveries
+table takes its label from the kind. The wording of `error` is for people and is not a contract.
+
+| `failureKind` | Recorded when |
+|---|---|
+| `http_status` | The receiver answered with a status other than 2xx, including `410` and redirects; see `statusCode`. |
+| `connection_refused` | The receiver refused the connection. |
+| `connection_reset` | The connection closed before a response, including during the TLS handshake. |
+| `timed_out` | The attempt passed its 10-second bound, or the connection timed out. |
+| `address_not_found` | The hostname did not resolve. |
+| `address_not_allowed` | Wollipog refused the target under the address or HTTPS rules below. |
+| `tls_error` | The certificate was rejected or the TLS handshake failed. |
+| `interrupted` | The attempt's lease expired before a receipt was recorded, such as after a crash. |
+| `canceled` | Wollipog dropped the delivery: its subscription was revoked, or an Assistant connection lost authority for it. |
+| `deferred` | A secret rotation or a shutdown postponed the attempt. This is not a failure. |
+| `other` | Anything else. |
+
+The kind always describes the latest attempt. Starting an attempt clears it, so a receipt being
+delivered has none, while `error` and `statusCode` still show the attempt before. An interrupted
+attempt also keeps that earlier status, so read `statusCode` as the cause only when the kind is
+`http_status`. Transport kinds come from error codes, not messages. The `delivery_list` tool for
+connected Assistants omits the kind and keeps its
+[fixed error codes](assistant-connection-recovery.md).
+
+**Mixed versions.** The field is additive and needs no protocol version, because runners never
+receive it. The nullable `failure_kind` column needs no table rebuild or backfill: receipts stored
+before the upgrade are not rewritten and have no `failureKind`. For those, and against an older
+control plane, the dashboard still reads the status and text. An older dashboard ignores the field
+and reads the text, which is unchanged. After a rollback, an older control plane can open the
+upgraded database but does not maintain the column, so a delivery it settles can keep the kind of an
+attempt made before the rollback. Clients must tolerate kinds they don't know, and must not treat
+one as a deferral; the dashboard shows it as "Delivery Failed."
 
 ## Network and operations boundary
 

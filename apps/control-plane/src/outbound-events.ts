@@ -9,6 +9,7 @@ import {
   type CreateOutboundEventSubscriptionRequest,
   type GitSummaryInfo,
   type GovernanceActor,
+  type OutboundEventFailureKind,
   type OutboundEventKind,
   type OutboundEventSubscriptionCredential,
   type OutboundEventSubscriptionView,
@@ -30,6 +31,8 @@ const OUTBOUND_EVENT_KINDS = new Set<OutboundEventKind>([
 ]);
 
 type ResolvedTarget = { url: URL; address: string; family: 4 | 6 };
+/** A checked callback target; a refusal carries the kind its delivery receipt records. */
+type TargetResult<T> = ServiceResult<T> & { failureKind?: OutboundEventFailureKind };
 type Lookup = typeof dnsLookup;
 type DeliveryResponse = { statusCode: number };
 type Transport = (target: ResolvedTarget, delivery: ClaimedOutboundEventDelivery,
@@ -46,6 +49,9 @@ function ok<T>(data: T, status = 200): ServiceResult<T> {
 }
 function fail<T>(error: string, status = 400): ServiceResult<T> {
   return { ok: false, status, error };
+}
+function refuseTarget<T>(failureKind: OutboundEventFailureKind, error: string): TargetResult<T> {
+  return { ...fail<T>(error), failureKind };
 }
 function shortId(prefix: string): string {
   return prefix + randomUUID().replace(/-/g, "").slice(0, 20);
@@ -99,7 +105,7 @@ function isLoopbackAddress(address: string): boolean {
   return Boolean(v4 && v4[0] === 127) || address.toLowerCase() === "::1";
 }
 
-export function validateOutboundCallbackUrl(raw: string): ServiceResult<URL> {
+export function validateOutboundCallbackUrl(raw: string): TargetResult<URL> {
   if (typeof raw !== "string" || raw.length === 0 || raw.length > 2_048) {
     return fail("callback URL must be between 1 and 2,048 characters");
   }
@@ -112,7 +118,7 @@ export function validateOutboundCallbackUrl(raw: string): ServiceResult<URL> {
   if (url.username || url.password) return fail("callback URL must not contain credentials");
   if (url.hash) return fail("callback URL must not contain a fragment");
   if (url.protocol !== "https:" && !(url.protocol === "http:" && isLiteralLoopback(url.hostname))) {
-    return fail("callback URL must use HTTPS except for a literal loopback target");
+    return refuseTarget("address_not_allowed", "callback URL must use HTTPS except for a literal loopback target");
   }
   if (!url.hostname || url.hostname.includes("%")) return fail("callback URL hostname is invalid");
   return ok(url);
@@ -133,12 +139,12 @@ export function validatePrivateCallbackAddresses(value: unknown): value is strin
       isIP(address) === 6 && /^f[cd][0-9a-f]{2}:/i.test(address) && privateNetworks.check(address, "ipv6")));
 }
 
-export async function resolveOutboundTarget(raw: string, lookup: Lookup = dnsLookup, privateAddresses?: string[]): Promise<ServiceResult<ResolvedTarget>> {
+export async function resolveOutboundTarget(raw: string, lookup: Lookup = dnsLookup, privateAddresses?: string[]): Promise<TargetResult<ResolvedTarget>> {
   const parsed = validateOutboundCallbackUrl(raw);
-  if (!parsed.ok || !parsed.data) return fail(parsed.error ?? "callback URL is invalid", parsed.status);
+  if (!parsed.ok || !parsed.data) return refuseTarget(parsed.failureKind ?? "other", parsed.error ?? "callback URL is invalid");
   const url = parsed.data;
   if (privateAddresses && (!validatePrivateCallbackAddresses(privateAddresses) || url.protocol !== "https:")) {
-    return fail("private callback exceptions require HTTPS and one to eight explicit private addresses");
+    return refuseTarget("address_not_allowed", "private callback exceptions require HTTPS and one to eight explicit private addresses");
   }
   const literalLoopback = isLiteralLoopback(url.hostname);
   const lookupHostname = url.hostname.startsWith("[") && url.hostname.endsWith("]")
@@ -150,14 +156,14 @@ export async function resolveOutboundTarget(raw: string, lookup: Lookup = dnsLoo
       ? [{ address: lookupHostname, family: isIP(lookupHostname) }]
       : await lookup(lookupHostname, { all: true, verbatim: true });
   } catch {
-    return fail("callback hostname could not be resolved");
+    return refuseTarget("address_not_found", "callback hostname could not be resolved");
   }
-  if (addresses.length === 0) return fail("callback hostname did not resolve to an address");
+  if (addresses.length === 0) return refuseTarget("address_not_found", "callback hostname did not resolve to an address");
   const allowedPrivate = (address: string) => privateAddresses?.includes(address) === true;
   if (addresses.some(({ address }) => privateAddresses ? !allowedPrivate(address) : literalLoopback
     ? !isLoopbackAddress(address)
     : isBlockedOutboundAddress(address))) {
-    return fail("callback hostname resolves to a private, loopback, link-local, or reserved address");
+    return refuseTarget("address_not_allowed", "callback hostname resolves to a private, loopback, link-local, or reserved address");
   }
   const selected = addresses.find(({ address, family }) =>
     (family === 4 || family === 6) && (privateAddresses ? allowedPrivate(address) : literalLoopback
@@ -165,7 +171,46 @@ export async function resolveOutboundTarget(raw: string, lookup: Lookup = dnsLoo
       : !isBlockedOutboundAddress(address)));
   return selected
     ? ok({ url, address: selected.address, family: selected.family as 4 | 6 })
-    : fail("callback hostname did not resolve to an allowed address");
+    : refuseTarget("address_not_allowed", "callback hostname did not resolve to an allowed address");
+}
+
+/** The certificate verification and handshake codes Node reports, beside its ERR_TLS_ and ERR_SSL_ ones.
+ * UNSPECIFIED is what Node calls a verification failure it has no name for. */
+const TLS_ERROR_CODES = new Set([
+  "UNABLE_TO_GET_ISSUER_CERT", "UNABLE_TO_GET_CRL", "UNABLE_TO_DECRYPT_CERT_SIGNATURE",
+  "UNABLE_TO_DECRYPT_CRL_SIGNATURE", "UNABLE_TO_DECODE_ISSUER_PUBLIC_KEY", "CERT_SIGNATURE_FAILURE",
+  "CRL_SIGNATURE_FAILURE", "CERT_NOT_YET_VALID", "CERT_HAS_EXPIRED", "CRL_NOT_YET_VALID", "CRL_HAS_EXPIRED",
+  "ERROR_IN_CERT_NOT_BEFORE_FIELD", "ERROR_IN_CERT_NOT_AFTER_FIELD", "ERROR_IN_CRL_LAST_UPDATE_FIELD",
+  "ERROR_IN_CRL_NEXT_UPDATE_FIELD", "DEPTH_ZERO_SELF_SIGNED_CERT", "SELF_SIGNED_CERT_IN_CHAIN",
+  "UNABLE_TO_GET_ISSUER_CERT_LOCALLY", "UNABLE_TO_VERIFY_LEAF_SIGNATURE", "CERT_CHAIN_TOO_LONG", "CERT_REVOKED",
+  "INVALID_CA", "PATH_LENGTH_EXCEEDED", "INVALID_PURPOSE", "CERT_UNTRUSTED", "CERT_REJECTED", "HOSTNAME_MISMATCH",
+  "EPROTO", "UNSPECIFIED",
+]);
+
+function failureKindOfCode(code: unknown): OutboundEventFailureKind | undefined {
+  if (typeof code !== "string") return undefined;
+  if (code === "ECONNREFUSED") return "connection_refused";
+  if (code === "ECONNRESET") return "connection_reset";
+  if (code === "ETIMEDOUT" || code === "ERR_SOCKET_CONNECTION_TIMEOUT") return "timed_out";
+  if (code === "ENOTFOUND" || code.startsWith("EAI_")) return "address_not_found";
+  if (TLS_ERROR_CODES.has(code) || code.startsWith("ERR_TLS_") || code.startsWith("ERR_SSL_")) return "tls_error";
+  return undefined;
+}
+
+/** A transport failure's kind, from error codes alone: messages are not a contract (#3593). The first
+ * code that names a kind wins, reading the error itself, then the attempts it aggregates, then its
+ * cause, so an aggregate whose own code says nothing useful is still read. */
+function transportFailureKind(caught: unknown): OutboundEventFailureKind {
+  const seen = new Set<object>();
+  const read = (error: unknown): OutboundEventFailureKind | undefined => {
+    if (typeof error !== "object" || error === null || seen.has(error)) return undefined;
+    seen.add(error);
+    const { code, errors, cause } = error as { code?: unknown; errors?: unknown; cause?: unknown };
+    let kind = failureKindOfCode(code);
+    for (const nested of [...(Array.isArray(errors) ? errors : []), cause]) kind ??= read(nested);
+    return kind;
+  };
+  return read(caught) ?? "other";
 }
 
 function defaultTransport(
@@ -443,7 +488,9 @@ export class OutboundEventsService {
     timeout.unref?.();
     let statusCode: number | undefined;
     let authorizationRefused = false;
+    let targetRefusal: OutboundEventFailureKind | undefined;
     let error: string | undefined;
+    let failureKind: OutboundEventFailureKind = "other";
     const startedAt = Date.now();
     try {
       if (delivery.assistantConnectionId && !this.db.assistantWork.authorizeDelivery(delivery.assistantConnectionId, delivery.payloadJson)) {
@@ -451,7 +498,10 @@ export class OutboundEventsService {
         throw new Error("Assistant work or destination authority is no longer available");
       }
       const target = await abortable(resolveOutboundTarget(delivery.callbackUrl, this.lookup, delivery.privateAddresses), controller.signal);
-      if (!target.ok || !target.data) throw new Error(target.error ?? "Callback target is invalid");
+      if (!target.ok || !target.data) {
+        targetRefusal = target.failureKind ?? "other";
+        throw new Error(target.error ?? "Callback target is invalid");
+      }
       // DNS resolution is asynchronous: grants and bindings may have changed during it.
       if (delivery.assistantConnectionId && !this.db.assistantWork.authorizeDelivery(delivery.assistantConnectionId, delivery.payloadJson)) {
         authorizationRefused = true;
@@ -459,7 +509,13 @@ export class OutboundEventsService {
       }
       const response = await this.transport(target.data, delivery, controller.signal);
       statusCode = response.statusCode;
+      failureKind = "http_status";
     } catch (caught) {
+      failureKind = controller.signal.reason === "timeout"
+        ? "timed_out"
+        : controller.signal.aborted || authorizationRefused
+          ? "canceled"
+          : targetRefusal ?? transportFailureKind(caught);
       error = controller.signal.reason === "timeout"
         ? "Delivery timed out"
         : controller.signal.aborted
@@ -478,6 +534,7 @@ export class OutboundEventsService {
     let pauseReason: string | undefined;
     if (abortReason === "rotation" || abortReason === "shutdown") {
       disposition = "deferred";
+      failureKind = "deferred";
       nextAttemptAt = now;
       error = abortReason === "rotation"
         ? "Delivery deferred after subscription secret rotation"
@@ -511,7 +568,7 @@ export class OutboundEventsService {
       deliveryId: delivery.deliveryId,
       subscriptionId: delivery.subscriptionId,
       leaseId: delivery.leaseId,
-      disposition,
+      ...(disposition === "delivered" ? { disposition } : { disposition, failureKind }),
       now,
       ...(statusCode === undefined ? {} : { statusCode }),
       ...(nextAttemptAt === undefined ? {} : { nextAttemptAt }),
