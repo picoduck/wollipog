@@ -7,14 +7,10 @@ let stopped = false;
 let launchGate: Int32Array | undefined;
 const LAUNCHING = 1;
 const STOPPED = 2;
-/** What the gate's three words hold: the two bits above, the probe that is launching, and since when. */
+/** What the gate's two words hold: the bits above, and the probe that is launching. */
 const STATE = 0;
 const PROBE = 1;
-const SINCE = 2;
-const WORDS = 3;
-/** The clock both threads read, in milliseconds, as far as it fits into a word. */
-const CLOCK_RANGE = 2 ** 31;
-const clock = () => Number(process.hrtime.bigint() / 1_000_000n % BigInt(CLOCK_RANGE));
+const WORDS = 2;
 /** Launching is synchronous and takes milliseconds. Only a stuck worker reaches this. */
 const LAUNCH_IN_PROGRESS_WAIT_MS = 1_000;
 const active = new Set<AgentProcess>();
@@ -46,11 +42,10 @@ export function adoptProbeLaunchGate(gate: Int32Array): void {
   launchGate = gate;
 }
 
-/** The launch the other thread is in the middle of, and for how long. A thread that died in the
- * middle of one leaves this set: it may have created a process that it never reported. */
-export function probeLaunchInProgress(gate: Int32Array): { probe: number; forMs: number } | undefined {
-  if ((Atomics.load(gate, STATE) & LAUNCHING) === 0) return undefined;
-  return { probe: Atomics.load(gate, PROBE), forMs: (clock() - Atomics.load(gate, SINCE) + CLOCK_RANGE) % CLOCK_RANGE };
+/** The probe whose launch the other thread is in the middle of. A thread that died in the middle of
+ * one leaves this set: it may have created a process that it never reported. */
+export function probeLaunchInProgress(gate: Int32Array): number | undefined {
+  return (Atomics.load(gate, STATE) & LAUNCHING) === 0 ? undefined : Atomics.load(gate, PROBE);
 }
 
 /** Let the other thread begin no further launch. One that is in progress goes on. */
@@ -62,10 +57,10 @@ export function stopProbeLaunches(gate: Int32Array): void {
  * finished, so its process exists and the shutdown message will find it. False means that one is
  * stuck, and the caller must stop that thread. No other launch can begin in either case.
  * This blocks the calling thread, which is acceptable only because the runner is stopping. */
-export function closeProbeLaunchGate(gate: Int32Array, waitMs = LAUNCH_IN_PROGRESS_WAIT_MS): boolean {
+export function closeProbeLaunchGate(gate: Int32Array): boolean {
   stopProbeLaunches(gate);
-  const deadline = performance.now() + waitMs;
-  while (probeLaunchInProgress(gate)) {
+  const deadline = performance.now() + LAUNCH_IN_PROGRESS_WAIT_MS;
+  while (probeLaunchInProgress(gate) !== undefined) {
     const left = deadline - performance.now();
     if (left <= 0) return false;
     Atomics.wait(gate, STATE, LAUNCHING | STOPPED, left);
@@ -94,7 +89,6 @@ export function launchDiscoveryProbe(launch: () => AgentProcess): AgentProcess {
     // Written first, so that whoever sees the launch in progress also sees whose it is. No other
     // launch can be in progress: this thread is the only one that launches, one at a time.
     Atomics.store(launchGate, PROBE, observer?.probe() ?? 0);
-    Atomics.store(launchGate, SINCE, clock());
     if (Atomics.compareExchange(launchGate, STATE, 0, LAUNCHING) !== 0) throw new DiscoveryStoppedError();
   }
   try {
@@ -123,7 +117,8 @@ export function shutdownDiscoveryProbes(): void {
   for (const child of active) {
     // One that already exited by itself keeps its own result; only its descendants still need ending.
     if (child.exitCode === null && child.signalCode === null) cancelled.add(child);
-    killTree(child);
+    // A WSL group is known only by its number, so there is one attempt to end it. The drain has that one.
+    if (!child.wslReapCompletion) killTree(child);
   }
   if (stopProbeWorker) trackPendingKill(stopProbeWorker());
 }

@@ -40,12 +40,16 @@ A probe ends with a typed `ProbeReport` (`probe-exec.ts`). `run()` returns it as
 | Outcome | Meaning |
 | --- | --- |
 | `completed` | The process exited by itself in time, subject to the limit above. `exitCode` says how. |
-| `timed_out` | It was still running, or the system was still launching it, at its deadline. It is terminated. |
+| `timed_out` | It was still running at its deadline. It is terminated. |
 | `spawn_failed` | The command never started. |
 | `output_limit` | It was terminated for exceeding its output bound. |
 | `protocol_failed` | An interactive probe answered wrongly, or exited before answering. |
 | `cancelled` | The runner stopped discovery first, whatever the process then answered or returned. |
-| `worker_failed` | The worker died, so no process result was observed. |
+| `worker_failed` | The worker died or was given up, so no process result was observed. |
+
+`worker_failed` says nothing about the command, not even that it was slow. If a lookup ends this way and
+finds nothing, discovery reports that the harness could not be checked and that a retry is possible. It
+does not report it as missing.
 
 `executionMs` covers the process only. `deliveryDelayMs` is how long the finished result waited for
 the main thread, and never affects the outcome.
@@ -65,34 +69,40 @@ never contains a path, argument, environment value or output.
   daemon's bounded pending-kill drain. The two threads share a launch gate. Once shutdown
   has closed it, a queued probe never launches. It waits, for at most a second, only for a launch that
   has already begun. If that launch is stuck, shutdown terminates the worker, so it cannot continue,
-  and treats it as a worker failure.
+  and treats it as a worker failure. That includes ending what the launch may already have created.
 - **Worker failure.** A crash, or no reply within a minute after a probe's deadline, ends the worker.
   The main thread then ends what it launched, as described below. The next probe gets a new worker.
   This is cleanup, not proof for one probe, so the affected lease stays held. A stray promise rejection
   is only logged, by its type, and does not end the worker.
-- **Stuck launch.** If the system takes a probe's whole time just to launch it, the probe answers
-  `timed_out`. Probes that were waiting behind it move to a new worker, and the old one launches nothing
-  more. Probes that were already running there keep waiting for it, for up to a minute past their own
-  deadline. While four workers are stuck, further probes answer `spawn_failed`.
+- **Stuck launch.** While the system holds up one launch, every other probe in that worker waits too, for
+  at most a minute past its own deadline. The runner itself does not wait. If the launch returns
+  within that minute, a command that finished in time is `completed`. Otherwise the worker is given up:
+  its probes answer `worker_failed`, none is started a second time, and the next probe gets a new worker.
+  The record of the stuck launch stays, and what it created is ended once it returns. While four workers
+  are stuck, further probes answer `spawn_failed`.
 - **Windows and WSL.** `run()` ends only the root process at a deadline, as before. For a command in
   WSL that is the `wsl.exe` relay.
 
 ## Who Ends a Launch When the Worker Is Lost
 
-The main thread keeps one record per launch (`probe-launches.ts`), made before the launch. The worker
-adds the root process, with the time just before and after its creation. On Linux and macOS, unless a
-cgroup holds the tree, it also adds every descendant it tracks, with its start stamp. A record goes
-away only when the worker reports the launch as over, or when the main thread has proven it gone. An
-answer, a failed cleanup or an unknown state never removes one.
+The main thread keeps one record per launch (`probe-launches.ts`), made before the launch. Right after
+the launch the worker adds the root process, with the time just before and after its creation, and on
+Linux and macOS with the start stamp the system gave it. Unless a cgroup holds the tree, it also adds
+every descendant it tracks there, with its stamp. A record goes away only when the worker reports the
+launch as over, or when the main thread has proven it gone. An answer, a failed cleanup or an unknown
+state never removes one.
 
-Nothing is ended by its process ID alone, because the ID could by then belong to another program. This
-is what a record proves, and how long one attempt may take:
+Nothing is ended by its process ID alone, because the ID could by then belong to another program. A
+stamp must be equal to the one that was recorded. macOS gives it in whole seconds. If the worker is lost
+before it could read the stamp, only the marker or the cgroup finds the root, and it stays unproven.
+
+This is what a record proves, and how long one attempt may take:
 
 | Launch | Linux and macOS | Native Windows | WSL From Windows |
 | --- | --- | --- | --- |
-| Lookup (`isolated`) | The root by parent and creation time, whatever carries the marker, and their descendants. 4.5 s. | The root, through a handle opened before its creation time is compared. 5 s, or 20 s for all together. | The `wsl.exe` relay, like a root on Windows. |
+| Lookup (`isolated`) | The root by its start stamp, whatever carries the marker, and their descendants. 4.5 s. | The root, through a handle opened before its creation time is compared. 5 s, or 20 s for all together. | The `wsl.exe` relay, like a root on Windows. |
 | Provider command (`trackDescendants`) | The same, and everything the worker tracked. With a delegated cgroup, also everything in it. 4 s more. | The same. | The same. |
-| Interactive probe | The same as a provider command. | The same. The root is a launcher, and its Windows Job ends the tree with it. | The same, and the process group in the distribution. Its file is named before the launch. 6 s. |
+| Interactive probe | The same as a provider command. | The same. The root is a launcher, and its Windows Job ends the tree with it. | The same, and once the process group in the distribution. Its file is named before the launch. 6 s. |
 
 At a deadline, `run()` on Windows and in WSL also ends only the root or the relay, so the record does
 what the deadline would have done.
@@ -101,33 +111,45 @@ A failed attempt is repeated after 5, 30 and 120 seconds and once more at shutdo
 own drain limit. What is still not proven gone then is logged as `discovery_probe_cleanup_unproven`, with
 only the number of launches, and keeps the provider-HOME lease held.
 
+**A WSL group gets one attempt per launch.** The group is signalled by its number, as in ordinary WSL
+sessions, and a later group can have the same number. So once an attempt has ended, nothing signals that
+group again. The attempt is the worker's own, at the deadline or when the runner stops. If the worker is
+lost before its attempt has ended, the main thread makes one at once, or for a stuck launch when that
+launch returns or the runner stops. If the attempt fails or runs out of time, the group stays unproven
+and the lease stays held.
+
 When the worker is lost decides what the record knows:
 
 | Moment | What Happens | Covered By |
 | --- | --- | --- |
 | Before the launch | Nothing exists, and the closed gate and the stopped worker prevent a launch. The record is dropped. | `a … the worker is about to launch does not start once shutdown has returned`; `a record goes away only when …` |
-| During the launch, which later returns | The worker is stopped only after the launch has returned, so it has reported the process. Everything launched before is ended without waiting. | `a probe whose launch is stuck answers at its deadline …`; WSL: `… when its own launch is stuck at shutdown`, `… when another launch is stuck at shutdown` |
-| During the launch, and the worker dies there | The process may exist, but nobody saw it. The marker and the WSL group are still tried. Without a WSL group to prove it, the launch stays unproven. | `a record goes away only when …`; `a stuck launch does not hold up shutdown …` |
-| While it runs | The attempts described above. | `everything a lost worker launched is ended while the runner lives on` (every platform); `… that hides its marker …`; `a lookup in the system shell …`; `a helper that hid its marker and lost its parent …`; cgroup: `a helper without this runner's markers cannot outlive …`; WSL: `… when the worker dies`, `a WSL command's relay …` |
+| During the launch, which returns in time | The worker goes on, and nothing is lost. | `a command that finished in time is not a timeout …` |
+| During the launch, which returns after the worker was given up | The worker is stopped only after the launch has returned, so it has reported the process, which is then ended. Everything launched before is ended without waiting. | `a launch that returns after its worker was given up is ended …` |
+| During the launch, while the runner stops | Nobody waits for the launch. What it has created is ended by marker, cgroup or WSL group. It stays unproven unless a WSL group proves it. | `a stuck launch does not hold up shutdown …`; `shutdown ends what a launch that the system never finishes has created` (also after its worker was given up); WSL: `… when its own launch is stuck at shutdown`, `… when another launch is stuck at shutdown` |
+| The same, but the WSL launch finishes only after that attempt | The group is not ended. It stays unproven. The relay ends with the runner. | Not reproduced. See the limits. |
+| During the launch, and the worker dies there | The process may exist, but nobody saw it. The marker, the cgroup and the WSL group are still tried. Without a WSL group to prove it, the launch stays unproven. | `a record goes away only when …` |
+| While it runs | The attempts described above. | `everything a lost worker launched is ended while the runner lives on` (every platform); `… that hides its marker …`; `a lookup in the system shell …`; `a helper that hid its marker and lost its parent …`; `a process is ended only if its start is the one that was recorded`; cgroup: `a helper without this runner's markers cannot outlive …`; WSL: `… when the worker dies`, `a WSL command's relay …` |
 | During the worker's own cleanup | The same. The record stays until that cleanup has succeeded. | `a tree does not outlive a worker that died while ending it`; WSL: `… after answering but before the kill` |
-| After that cleanup failed | The same. The worker's shutdown also tries again itself. | `a helper the worker could not end is tried again when …`; WSL: `… stays owned when the worker cannot end it` |
+| After that cleanup failed | The same, except for a WSL group, which has had its attempt. The worker's shutdown also tries again itself. | `a helper the worker could not end is tried again when …`; WSL: `… the worker could not end is not signalled when …` |
 | After the answer, before cleanup ended | The same. An answer does not touch the record. | WSL: `… after answering but before the kill`; `a helper the worker could not end …` |
-| The main thread's own cleanup fails | The repeated attempts, then unproven. | `a process the main thread cannot end either is …` |
+| The main thread's own cleanup fails | The repeated attempts, except for a WSL group, then unproven. | `a process the main thread cannot end either is …`; WSL: `… the main thread could not end is not signalled when …` |
 
 The tests are in `probe-launches.test.ts`, `probe-worker.test.ts`, `probe-worker.wsl.test.ts` and
 `linux-cgroup.test.ts`.
 
-**Remaining limits.**
+**Remaining limits**, compared with discovery on the main thread, before there was a worker:
 
-- Without a delegated cgroup, a helper that hides its marker and leaves its parent before the worker has
-  looked, which it does once a second, is out of reach. This also holds while the worker lives.
-- A worker that dies in the middle of a launch, for example because its memory ran out, cannot report the
-  process. On Linux and macOS it is then found only by its marker or cgroup. On native Windows it runs
-  until the runner ends, which ends it through its Windows Job. When discovery ran on the main thread,
-  the same failure ended the runner.
-- A launch that never returns is waited for until the runner ends. On the main thread, the whole runner
-  waited for it.
-- On Windows and in WSL, a command's descendants are not ended, neither at its deadline nor here.
+| Limit | Before |
+| --- | --- |
+| Without a delegated cgroup, a helper that hides its marker and leaves its parent before the worker has looked, which it does once a second, is out of reach. This also holds while the worker lives. | The same. |
+| On Windows and in WSL, a command's descendants are not ended, neither at its deadline nor here. | The same. |
+| A WSL group is signalled by its number. If the number belongs to another group by then, that one is signalled. This holds for ordinary WSL sessions too. | The same. |
+| A WSL group whose members this user may not signal can be taken for gone. This holds for ordinary WSL sessions too. | The same. |
+| macOS gives start stamps in whole seconds. A process that got the same ID within the same second would be taken for the recorded one. | The same. |
+| An attempt to end a WSL group can fail, and is not repeated. The failure is reported, and the lease stays held. | It was repeated only at shutdown, and only if the relay had not closed yet. A failure was reported as done. |
+| While the runner stops, a WSL launch can finish only after shutdown's own wait of a second and the whole attempt to end its group, about three seconds in all. Its group then runs on. The relay ends with the runner, which closes the group's input. This was found by reading, not reproduced. | Different. The main thread itself was stuck in the launch, so the whole runner waited for it, and shutdown ended the group afterwards. |
+| A worker that dies in the middle of a launch, for example because its memory ran out, cannot report the process. On Linux and macOS it is then found only by its marker or cgroup. On native Windows it runs until the runner ends, which ends it through its Windows Job. | Different. The same failure ended the runner. |
+| While a launch is stuck, other probes in that worker wait, for at most a minute past their own deadline. The record of a launch that never returns stays until the runner ends. | Different. The whole runner waited, without a bound. |
 
 ## Verification
 

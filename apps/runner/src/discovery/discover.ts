@@ -626,6 +626,16 @@ export function unavailablePiAgentDefinition(
   };
 }
 
+const LOOKUP_LOST = { code: "probe_failed" as const, retryable: true,
+  message: "Wollipog couldn't look for this installation. Rediscover to try again." };
+
+/** A lookup got no answer, so finding nothing does not mean that the harness is missing. */
+function lookedForInVain(missing: AgentDefinition): AgentDefinition {
+  return { ...missing, unavailableReason: LOOKUP_LOST.message,
+    ...(missing.claudeCode ? { claudeCode: { ...missing.claudeCode, status: "unsupported", failure: LOOKUP_LOST } } : {}),
+    ...(missing.codexAppServer ? { codexAppServer: { ...missing.codexAppServer, status: "unsupported", failure: LOOKUP_LOST } } : {}) };
+}
+
 /** Pull a semver-ish token out of `--version` output, else the trimmed first line. */
 export function parseVersion(s: string): string | undefined {
   const m = s.match(/\d+\.\d+\.\d+[\w.-]*/);
@@ -705,11 +715,13 @@ export async function discoverAgents(options: Pick<ConfiguredAcpProbeOptions, "a
   // Native host.
   await Promise.all(
     KNOWN.map(async (k, knownIndex) => {
-      const bins = await resolveNativeCandidates(k.bin, fixtureBin);
+      let lost = false;
+      const bins = await resolveNativeCandidates(k.bin, fixtureBin, () => { lost = true; });
       if (bins.length === 0) {
         if (k.bin === "codex") nativeSlots[knownIndex]![0] = [unavailableCodexAgentDefinition("codex", "Codex", { kind: "native" })];
         if (k.bin === "claude") nativeSlots[knownIndex]![0] = [unavailableClaudeAgentDefinition("claude-code", "Claude Code", { kind: "native" })];
         if (k.bin === "pi") nativeSlots[knownIndex]![0] = [unavailablePiAgentDefinition("pi", "Pi", { kind: "native" })];
+        if (lost) nativeSlots[knownIndex] = nativeSlots[knownIndex]!.map((slot) => slot.map(lookedForInVain));
         return;
       }
       await Promise.all(bins.map(async (bin, index) => {
@@ -761,10 +773,12 @@ export async function discoverAgents(options: Pick<ConfiguredAcpProbeOptions, "a
       const processes: Promise<boolean>[] = [];
       const observer = { env: authorization.env, onProcess: (proof: Promise<boolean>) => processes.push(proof) };
       try {
-      const gitBashPath = k.bin === "claude" ? await resolveNativeClaudeGitBash() : undefined;
+      let gitBashLost = false;
+      const gitBashPath = k.bin === "claude" ? await resolveNativeClaudeGitBash({ onLost: () => { gitBashLost = true; } }) : undefined;
       let claudeCode = k.bin === "claude"
         ? applyNativeClaudeGitBashReadiness(await probeNativeClaudeCode(bin.launch, bin.via, observer), gitBashPath)
         : undefined;
+      if (claudeCode && gitBashLost && !gitBashPath) claudeCode = { ...claudeCode, failure: LOOKUP_LOST };
       let { version, authStatus } = claudeCode
         ? { version: claudeCode.installedVersion, authStatus: claudeCode.auth.status }
         : await nativeProbe(k, bin.launch, observer);
@@ -864,7 +878,8 @@ export async function discoverAgents(options: Pick<ConfiguredAcpProbeOptions, "a
   await Promise.all(
     distros.flatMap((distro, distroIndex) =>
       KNOWN.map(async (k, knownIndex) => {
-        const [bins, node] = await Promise.all([resolveInWslCandidates(distro, k.bin), resolveInWsl(distro, "node")]);
+        let lost = false;
+        const [bins, node] = await Promise.all([resolveInWslCandidates(distro, k.bin, () => { lost = true; }), resolveInWsl(distro, "node")]);
         if (bins.length === 0) {
           if (k.bin === "codex") {
             wslSlots[distroIndex]![knownIndex]![0] = [unavailableCodexAgentDefinition(
@@ -887,6 +902,7 @@ export async function discoverAgents(options: Pick<ConfiguredAcpProbeOptions, "a
               { kind: "wsl", distro },
             )];
           }
+          if (lost) wslSlots[distroIndex]![knownIndex] = wslSlots[distroIndex]![knownIndex]!.map((slot) => slot.map(lookedForInVain));
           return;
         }
         await Promise.all(bins.map(async (bin, index) => {

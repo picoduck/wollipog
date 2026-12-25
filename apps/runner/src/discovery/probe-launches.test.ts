@@ -3,7 +3,7 @@ import { spawnSync } from "@wollipog/test-support/bounded-child-process";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, constants, existsSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -11,7 +11,7 @@ import { test, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { SHARE_ENV, Worker } from "node:worker_threads";
-import { identifyLaunchedPosixProcess, listEnvironmentMarkedProcessIds, listPosixProcesses, parsePsElapsed, WORKTREE_DESCENDANT_MARKER_ENV } from "../posix-process-tree.js";
+import { listEnvironmentMarkedProcessIds, listPosixProcesses, readPosixProcessNow, WORKTREE_DESCENDANT_MARKER_ENV } from "../posix-process-tree.js";
 import { ProbeLaunches } from "./probe-launches.js";
 import { createProbeWorker, DiscoveryProbeError, DiscoveryProbeHost, type ProbeWorkerData } from "./probe-worker-client.js";
 
@@ -78,7 +78,7 @@ for (const tracked of [false, true]) {
     await lost;
     await ends(pid, "it was left running");
     // Nobody reaps it once its worker is gone, so the system still knows its PID.
-    assert.equal(await identifyLaunchedPosixProcess({ pid, from: 0, to: Date.now() }), "gone");
+    assert.equal(await host.shutdown(), true, "it is proven gone");
   });
 }
 
@@ -198,47 +198,96 @@ const HOLD_LAUNCHES = `
     return result;
   };`;
 
-function hostWithStuckLaunch() {
+function hostWithStuckLaunch(replyGraceMs?: number) {
   const state = new Int32Array(new SharedArrayBuffer(4));
   let workers = 0;
   const lines: string[] = [];
   const host = new DiscoveryProbeHost((data) => ++workers === 1 ? workerAfter(HOLD_LAUNCHES, data, { state }) : createProbeWorker(data),
-    undefined, (line) => lines.push(line));
+    replyGraceMs, (line) => lines.push(line));
   return { host, lines, workers: () => workers, release: () => { Atomics.store(state, 0, 2); Atomics.notify(state, 0); } };
 }
+const outcomeOf = (probe: ReturnType<DiscoveryProbeHost["run"]>) =>
+  probe.then(({ report }) => report.outcome, (error: DiscoveryProbeError) => error.report.outcome);
 
-test("a probe whose launch is stuck answers at its deadline, does not hold up others, and is ended once it returns", { timeout: 90_000 }, async (t) => {
-  const { pidFile } = setup(t);
-  const { host, lines, workers, release } = hostWithStuckLaunch();
+test("a command that finished in time is not a timeout, however long its launch was held up", { timeout: 90_000 }, async (t) => {
+  const { directory } = setup(t);
+  const done = join(directory, "done");
+  const { host, workers, release } = hostWithStuckLaunch();
   t.after(() => host.shutdown());
-  let proof: Promise<boolean> | undefined;
-  const [name, input, options] = command(process.execPath, ["-e", hang(pidFile)], false, 2_000);
-  const startedAt = performance.now();
-  const stuck = host.run(name, input, { ...options, onProcess: (value) => { proof = value; } });
-  const other = host.run(...command(process.execPath, ["-e", "console.log('ok')"], false, 30_000));
-  await assert.rejects(stuck, (error) => error instanceof DiscoveryProbeError && error.report.outcome === "timed_out" && error.report.executionMs >= 2_000);
-  assert.ok(performance.now() - startedAt < 20_000, "it did not wait for the launch, or for the reply grace");
-  assert.equal(await proof, false);
-  const { value, report } = await other;
-  assert.deepEqual([value.stdout.trim(), report.outcome, workers()], ["ok", "completed", 2], "the other probe ran in a new worker");
+  const once = (text: string) => command(process.execPath, ["-e", `require("node:fs").appendFileSync(${JSON.stringify(done)}, "${text}");console.log("${text}")`], !windows, 3_000);
+  const first = host.run(...once("a"));
+  const behind = host.run(...once("b"));
+  await eventually(() => existsSync(done), "the command never ran");
+  await delay(4_000); // Both deadlines pass before the launch returns.
+  release();
+  assert.deepEqual([await first, await behind].map(({ value, report }) => [report.outcome, value.stdout.trim()]), [["completed", "a"], ["completed", "b"]]);
+  assert.equal(readFileSync(done, "utf8"), "ab", "each ran once");
+  assert.equal(workers(), 1);
+});
+
+test("a launch that returns after its worker was given up is ended, and nothing is started again", { timeout: 90_000 }, async (t) => {
+  const { directory, pidFile } = setup(t);
+  const never = join(directory, "never");
+  const { host, lines, release } = hostWithStuckLaunch(1_000);
+  t.after(() => host.shutdown());
+  const proofs: Promise<boolean>[] = [];
+  const probe = (file: string, timeoutMs: number) => {
+    const [name, input, options] = command(process.execPath, ["-e", hang(file)], false, timeoutMs);
+    return outcomeOf(host.run(name, input, { ...options, onProcess: (proof) => proofs.push(proof) }));
+  };
+  const stuck = probe(pidFile, 1_000);
+  const behind = probe(never, 30_000);
   const pid = await pidIn(pidFile);
+  assert.deepEqual([await stuck, await behind], ["worker_failed", "worker_failed"], "neither is called a timeout");
+  assert.deepEqual(await Promise.all(proofs), [false, false]);
+  assert.equal((await host.run(...command(process.execPath, ["-e", "console.log('ok')"], false, 30_000))).value.stdout.trim(), "ok", "discovery goes on");
   assert.equal(alive(pid), true, "nobody knows this process yet");
+  assert.doesNotMatch(lines.join("\n"), /unproven/u);
   release();
   await ends(pid, "it was left running after its launch had returned");
-  assert.doesNotMatch(lines.join("\n"), /worker_failed|unproven/u);
+  assert.equal(await host.shutdown(), true, "and is proven gone");
+  assert.equal(existsSync(never), false);
 });
 
 test("a stuck launch does not hold up shutdown, and is not called gone", { timeout: 60_000 }, async (t) => {
   const { pidFile } = setup(t);
   const { host, release } = hostWithStuckLaunch();
   t.after(release);
-  const lost = assert.rejects(host.run(...command(process.execPath, ["-e", hang(pidFile)], false, 1_000)), DiscoveryProbeError);
+  const lost = outcomeOf(host.run(...command(process.execPath, ["-e", hang(pidFile)], false, 1_000)));
   await pidIn(pidFile);
-  await lost;
   const startedAt = performance.now();
   assert.equal(await host.shutdown(), false);
   assert.ok(performance.now() - startedAt < 9_000);
+  assert.equal(await lost, "worker_failed");
 });
+
+for (const givenUp of [false, true]) {
+  test(`shutdown ends what a launch that the system never finishes has created${givenUp ? ", also when its worker was given up before" : ""}`, posixOnly, async (t) => {
+    const { directory, pidFile } = setup(t);
+    const fifo = join(directory, "fifo");
+    assert.equal(spawnSync("mkfifo", [fifo]).status, 0);
+    // Unlike a wait in JavaScript, opening a FIFO that nobody writes to cannot be interrupted.
+    const host = new DiscoveryProbeHost((data) => workerAfter(`
+      const { ChildProcess } = require("node:child_process");
+      const { spawn } = ChildProcess.prototype;
+      ChildProcess.prototype.spawn = function (options) {
+        const result = spawn.call(this, options);
+        require("node:fs").openSync(workerData.fifo, "r");
+        return result;
+      };`, data, { fifo }), givenUp ? 500 : undefined, () => {});
+    const lost = outcomeOf(host.run(...command(process.execPath, ["-e", hang(pidFile)], true, givenUp ? 1_500 : 30_000)));
+    try {
+      const pid = await pidIn(pidFile);
+      if (givenUp) assert.equal(await lost, "worker_failed");
+      assert.equal(alive(pid), true);
+      const startedAt = performance.now();
+      assert.equal(await host.shutdown(), false, "the launch could still create something");
+      assert.ok(performance.now() - startedAt < 9_000);
+      assert.equal(alive(pid), false, "it was left running");
+      assert.equal(await lost, "worker_failed");
+    } finally { closeSync(openSync(fifo, constants.O_RDWR | constants.O_NONBLOCK)); } // Lets the worker end.
+  });
+}
 
 test("a stray rejection in the worker ends neither the worker nor its probes", { timeout: 60_000 }, async (t) => {
   let workers = 0;
@@ -262,7 +311,7 @@ test("a stray rejection in the worker ends neither the worker nor its probes", {
 
 test("a record goes away only when its launch is reported over or proven gone", { timeout: 60_000 }, async () => {
   const launches = new ProbeLaunches();
-  const launched = (id: number) => ({ kind: "launched", id, pid: 2 ** 22 + 1, from: 1, to: 2 }) as const;
+  const launched = (id: number) => ({ kind: "launched", id, pid: 4_242, from: 1, to: 2 }) as const;
   launches.expect(1, randomUUID());
   launches.receive({ kind: "over", id: 1 });
   launches.receive(launched(1));
@@ -276,7 +325,7 @@ test("a record goes away only when its launch is reported over or proven gone", 
   assert.equal(launches.size, 0, "the worker's last word also counts after it was given up");
 });
 
-test("a process is ended only if its creation time matches the launch", { timeout: 60_000 }, async (t) => {
+test("a process is ended only if its start is the one that was recorded", { timeout: 60_000 }, async (t) => {
   const from = Date.now();
   const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
   const to = Date.now();
@@ -284,29 +333,33 @@ test("a process is ended only if its creation time matches the launch", { timeou
   t.after(() => { child.kill("SIGKILL"); });
   const pid = child.pid!;
   const launches = new ProbeLaunches();
-  launches.expect(1, randomUUID());
-  // As if the ID had been given to this process after one launched a minute earlier or later had ended.
-  for (const offset of [-60_000, 60_000]) {
-    launches.receive({ kind: "launched", id: 1, pid, from: from + offset, to: to + offset });
-    assert.equal(await launches.end(), false);
-    assert.equal(launches.size, 1, "not proven gone");
-    assert.equal(child.exitCode ?? child.signalCode, null, "left alone");
+  const report = (offset: number, identity = readPosixProcessNow(pid)) => {
+    launches.expect(1, randomUUID());
+    launches.receive({ kind: "launched", id: 1, pid, from: from + offset, to: to + offset, ...(identity ? { identity } : {}) });
+  };
+  const own = readPosixProcessNow(pid);
+  assert.equal(own === undefined, windows);
+  if (own) {
+    // One tick, or on macOS one second, later than the launch that had this PID before.
+    const before = process.platform === "linux" ? String(Number(own.startedAt) - 1)
+      : new Date(Date.parse(own.startedAt) - 1_000).toString().slice(0, 24);
+    report(0, { ...own, startedAt: before });
+    assert.equal(await launches.end(), true, "a PID that another process has now is a launch that has ended");
+    // The worker was lost before it could read the start.
+    launches.expect(1, randomUUID());
+    launches.receive({ kind: "launched", id: 1, pid, from, to });
+    assert.equal(await launches.end(), false, "not proven gone");
+  } else for (const offset of [-60_000, 60_000]) {
+    report(offset);
+    assert.equal(await launches.end(), false, "not proven gone");
   }
-  launches.receive({ kind: "launched", id: 1, pid, from, to });
+  assert.equal(child.exitCode ?? child.signalCode, null, "left alone");
+  report(0);
   assert.equal(await launches.end(), true);
   await exited;
   assert.equal(launches.size, 0);
-});
-
-test("a PID that is free, or belongs to somebody else's child, is a launch that has ended", posixOnly, async () => {
-  const child = spawn(process.execPath, ["-e", ""], { stdio: "ignore" });
-  await once(child, "exit"); // Reaped, so its PID is free.
-  const window = { from: 0, to: Date.now() };
-  assert.equal(await identifyLaunchedPosixProcess({ pid: child.pid!, ...window }), "gone");
-  assert.equal(await identifyLaunchedPosixProcess({ pid: process.pid, ...window }), "gone");
-});
-
-test("ps elapsed times are read in every length", () => {
-  assert.deepEqual(["00:07", "12:34", "01:02:03", "2-03:04:05", "", "soon"].map(parsePsElapsed),
-    [7_000, 754_000, 3_723_000, 183_845_000, undefined, undefined]);
+  if (own) {
+    report(0, own);
+    assert.equal(await launches.end(), true, "a PID that nobody has is a launch that has ended");
+  }
 });

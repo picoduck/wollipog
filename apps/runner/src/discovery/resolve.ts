@@ -81,11 +81,12 @@ export async function run(
   } catch (error) {
     if (!(error instanceof DiscoveryProbeError)) throw error;
     const { outcome } = error.report;
-    if (outcome === "timed_out") return { code: 1, stdout: "", stderr: "", timedOut: true, provenProcessTreeExit: false, probe: error.report };
     return { code: 1, stdout: "", stderr: "", provenProcessTreeExit: false, probe: error.report,
       errorCode: outcome === "cancelled" ? "ECANCELED" : outcome === "worker_failed" ? "PROBE_WORKER_FAILED" : "SPAWN_FAILED" };
   }
 }
+
+export const lookupLost = (result: ExecResult): boolean => result.probe?.outcome === "worker_failed";
 
 /** First non-empty line of text (trimmed), or "". */
 function firstLine(s: string): string {
@@ -281,8 +282,9 @@ export function isProjectLocalExecutable(path: string, realPath: string, cwd: st
 }
 
 /** Enumerate every plausible native installation, including user-local copies hidden by an SSH
- * runner's non-login PATH. No project-local PATH entry is executed during discovery. */
-export async function resolveNativeCandidates(name: string, onlyDirectory?: string): Promise<ResolvedBinary[]> {
+ * runner's non-login PATH. No project-local PATH entry is executed during discovery. `onLost` is called
+ * when a lookup got no answer because its worker failed: finding nothing then says nothing. */
+export async function resolveNativeCandidates(name: string, onlyDirectory?: string, onLost?: () => void): Promise<ResolvedBinary[]> {
   if (!/^[a-z][a-z0-9-]*$/i.test(name)) return [];
   const hits: ResolvedBinary[] = [];
   const add = (path: string, via: ResolvedBinary["via"]) => {
@@ -325,6 +327,7 @@ export async function resolveNativeCandidates(name: string, onlyDirectory?: stri
   // Windows can resolve executables through its own search rules beyond the literal PATH scan.
   if (isWindows) {
     const r = await run("where.exe", [name], { timeoutMs: 4000, isolated: true });
+    if (lookupLost(r)) onLost?.();
     if (r.code === 0) for (const path of r.stdout.split(/\r?\n/)) {
       if (/\.(?:exe|cmd|bat)$/i.test(path.trim())) add(path.trim(), "path");
     }
@@ -339,6 +342,7 @@ export async function resolveNativeCandidates(name: string, onlyDirectory?: stri
   // A login shell may reveal a custom install directory absent from the runner's PATH.
   if (!isWindows) {
     const r = await run("/bin/sh", ["-lc", `command -v ${name}`], { timeoutMs: 6000, isolated: true });
+    if (lookupLost(r)) onLost?.();
     const hit = firstLine(r.stdout);
     if (r.code === 0) add(hit, "login-shell");
   }
@@ -451,7 +455,7 @@ export function wslCandidateScanArgs(distro: string, name: string): string[] {
   return ["-d", distro, "--exec", "sh", "-c", script, "sh", name];
 }
 
-export async function resolveInWslCandidates(distro: string, name: string): Promise<ResolvedBinary[]> {
+export async function resolveInWslCandidates(distro: string, name: string, onLost?: () => void): Promise<ResolvedBinary[]> {
   if (!isWindows || !/^[a-z][a-z0-9-]*$/i.test(name)) return [];
   const found: Array<{ path: string; via: ResolvedBinary["via"] }> = [];
   const add = (path: string, via: ResolvedBinary["via"]) => {
@@ -462,6 +466,7 @@ export async function resolveInWslCandidates(distro: string, name: string): Prom
   const login = await run("wsl.exe", ["-d", distro, "--exec", "bash", "-lc", `command -v ${name}`], { timeoutMs: 8000, isolated: true });
   if (login.code === 0) add(firstLine(login.stdout), "login-shell");
   const scan = await run("wsl.exe", wslCandidateScanArgs(distro, name), { timeoutMs: 8000, isolated: true });
+  if (lookupLost(login) || lookupLost(scan)) onLost?.();
   if (scan.code === 0) {
     for (const line of scan.stdout.split(/\r?\n/)) {
       const tab = line.indexOf("\t");
@@ -477,6 +482,7 @@ export async function resolveInWslCandidates(distro: string, name: string): Prom
   const unique = new Map<string, ResolvedBinary>();
   for (const hit of found) {
     const inspected = await run("wsl.exe", wslInspectArgs(distro, hit.path), { timeoutMs: 8000, isolated: true });
+    if (lookupLost(inspected)) onLost?.();
     if (inspected.code !== 0) continue;
     const lines = inspected.stdout.split(/\r?\n/).map((line) => line.trim());
     const [realPath, shebang] = lines;

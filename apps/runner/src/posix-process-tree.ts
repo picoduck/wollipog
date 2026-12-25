@@ -1,8 +1,7 @@
-import { execFile } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { readdir, readFile, stat } from "node:fs/promises";
 import type { LinuxCgroupBoundary, LinuxCgroupIdentity, ProviderProcessProofStandard } from "./linux-cgroup.js";
-import type { LaunchedProcess } from "./windows-launched-process.js";
 
 /** A PID plus its kernel-reported start stamp. The stamp prevents a late cleanup pass from
  * signalling an unrelated process that reused one of the provider tree's PIDs. */
@@ -19,6 +18,9 @@ export type PosixProcessTable = Map<number, PosixProcessIdentity>;
 export type PosixProcessChildrenIndex = Map<number, PosixProcessIdentity[]>;
 
 const PROCESS_TABLE_ARGS = ["-axo", "pid=,ppid=,state=,lstart="];
+const singleProcessArgs = (pid: number) => ["-p", String(pid), "-o", "pid=,ppid=,state=,lstart="];
+/** `ps` takes milliseconds. */
+const READ_NOW_TIMEOUT_MS = 2_000;
 const LINUX_PF_KTHREAD = 0x00200000n;
 const LINUX_START_TICKS = /^[1-9][0-9]{0,19}$/u;
 const PROC_STAT_CONCURRENCY = 64;
@@ -267,60 +269,21 @@ function readSinglePosixProcess(pid: number): Promise<PosixProcessIdentity | und
   if (!Number.isSafeInteger(pid) || pid <= 1) return Promise.resolve(undefined);
   if (process.platform === "linux") return readLinuxProcessIdentity(pid);
   return new Promise((resolve) => {
-    execFile("ps", ["-p", String(pid), "-o", "pid=,ppid=,state=,lstart="], { maxBuffer: 64 * 1024 }, (error, stdout) => {
+    execFile("ps", singleProcessArgs(pid), { maxBuffer: 64 * 1024 }, (error, stdout) => {
       if (error) resolve(undefined);
       else resolve(parsePosixProcessTable(String(stdout)).get(pid));
     });
   });
 }
 
-/** Linux reports start times to userland in ticks of 10 ms. */
-const LINUX_TICK_MS = 10;
-const LINUX_START_TOLERANCE_MS = 100;
-/** `ps` reports whole seconds. */
-const PS_START_TOLERANCE_MS = 1_500;
-
-/** `ps` elapsed time, `[[dd-]hh:]mm:ss`, in milliseconds. */
-export function parsePsElapsed(text: string): number | undefined {
-  const match = /^(?:(?:(\d+)-)?(\d+):)?(\d+):(\d+)$/u.exec(text);
-  if (!match) return undefined;
-  const [days, hours, minutes, seconds] = match.slice(1).map((part) => Number(part ?? 0));
-  return (((days! * 24 + hours!) * 60 + minutes!) * 60 + seconds!) * 1_000;
-}
-
-/** Find the process a launch on another thread created, so that this thread can end it. It must be a
- * child of this runner and have started during that launch. `gone`: it has ended, because nothing has
- * its PID, or only something that is not this runner's child. Undefined: that cannot be told, and
- * whatever has the PID must be left alone. */
-export async function identifyLaunchedPosixProcess({ pid, from, to }: LaunchedProcess): Promise<PosixProcessIdentity | "gone" | undefined> {
-  let found: PosixProcessIdentity | undefined;
-  let elapsedMs: number | undefined;
-  let tolerance = LINUX_START_TOLERANCE_MS;
-  if (process.platform === "linux") {
-    try {
-      found = parseLinuxProcStat(pid, await readFile(`/proc/${pid}/stat`, "utf8"));
-      elapsedMs = Number((await readFile("/proc/uptime", "utf8")).split(" ")[0]) * 1_000 - Number(found?.startedAt) * LINUX_TICK_MS;
-    } catch (error) { return isProcessGoneError(error) ? "gone" : undefined; }
-  } else {
-    tolerance = PS_START_TOLERANCE_MS;
-    const output = await new Promise<string | undefined>((resolve) => {
-      execFile("ps", ["-p", String(pid), "-o", "pid=,ppid=,state=,etime=,lstart="], { maxBuffer: 64 * 1024 }, (error, stdout, stderr) => {
-        // An exit status of 1 without any output is how `ps` says that there is no such process.
-        const missing = (error as { code?: unknown } | null)?.code === 1 && !String(stdout).trim() && !String(stderr).trim();
-        resolve(error && !missing ? undefined : String(stdout).trim());
-      });
-    });
-    if (output === "") return "gone";
-    const fields = /^(\d+\s+\d+\s+\S+)\s+(\S+)\s+(.+)$/u.exec(output ?? "");
-    if (fields) {
-      found = parsePosixProcessTable(`${fields[1]} ${fields[3]}`).get(pid);
-      elapsedMs = parsePsElapsed(fields[2]!);
-    }
-  }
-  const startedAt = Date.now() - (elapsedMs ?? NaN);
-  if (!found) return undefined;
-  if (found.ppid !== process.pid || found.state?.startsWith("Z")) return "gone";
-  return startedAt >= from - tolerance && startedAt <= to + tolerance ? found : undefined;
+/** The same, before this returns. Undefined also when it cannot be read, and always on Windows. */
+export function readPosixProcessNow(pid: number): PosixProcessIdentity | undefined {
+  try {
+    if (process.platform === "linux") return parseLinuxProcStat(pid, readFileSync(`/proc/${pid}/stat`, "utf8"));
+    if (process.platform === "win32") return undefined;
+    return parsePosixProcessTable(execFileSync("ps", singleProcessArgs(pid),
+      { encoding: "utf8", timeout: READ_NOW_TIMEOUT_MS, killSignal: "SIGKILL", stdio: ["ignore", "pipe", "ignore"] })).get(pid);
+  } catch { return undefined; }
 }
 
 let cachedSelfStartTicks: bigint | null | undefined;

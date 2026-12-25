@@ -4,7 +4,7 @@ import { parentPort, workerData } from "node:worker_threads";
 import { adoptProviderContainment } from "../linux-cgroup.js";
 import { PiRpcRequestTimeoutError } from "../pi-rpc-peer.js";
 import { adoptProviderHomeRunnerMarker } from "../provider-home-lease-evidence.js";
-import { WORKTREE_DESCENDANT_MARKER_ENV } from "../posix-process-tree.js";
+import { readPosixProcessNow, WORKTREE_DESCENDANT_MARKER_ENV } from "../posix-process-tree.js";
 import {
   killTree, terminateDescendantBoundariesAfterPendingKills, waitForPendingKills, type AgentProcess, type SpawnAgentOptions,
 } from "../spawn.js";
@@ -154,7 +154,8 @@ function runDiscoveryProbeWorker(): void {
       if (!launch) return;
       launch.child = child;
       const { id } = launch;
-      if (child.pid !== undefined) send({ kind: "launched", id, pid: child.pid, from, to });
+      // This thread has not reaped the process yet, so whatever has its PID now is that process.
+      if (child.pid !== undefined) send({ kind: "launched", id, pid: child.pid, from, to, identity: readPosixProcessNow(child.pid) });
       if (child.posixBoundary) child.posixBoundary.onTracked = (processes) => send({ kind: "tracked", id, processes });
     },
   });
@@ -189,7 +190,7 @@ function runDiscoveryProbeWorker(): void {
     const finished = currentLaunch.run(launch, async () => {
       const settled = await start().catch((error: unknown) => failed("protocol_failed", error));
       send({ kind: "settled", id, ...settled, sentAt: process.hrtime.bigint() });
-      if (await launchIsOver(launch, settled.proven)) send({ kind: "over", id });
+      send({ kind: await launchIsOver(launch, settled.proven) ? "over" : "unproven", id });
     }).finally(() => { running.delete(finished); });
     running.add(finished);
   });

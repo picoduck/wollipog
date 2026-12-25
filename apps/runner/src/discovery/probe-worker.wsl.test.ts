@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
@@ -26,7 +26,7 @@ function standInForWsl(t: TestContext): string | undefined {
   // A real distribution inherits no Windows environment, so this must not pass on any marker.
   writeFileSync(join(directory, "wsl.exe"), `#!/bin/sh
 while [ "$1" != "--exec" ]; do shift; done; shift
-if [ "$2" = "-KILL" ] && [ -e "${broken}" ]; then : > "${broken}.refused"; exit 1; fi
+if [ "$2" = "-KILL" ] && [ -e "${broken}" ]; then echo "$2" >> "${broken}.refused"; exit 1; fi
 exec env -i PATH="$PATH" "$@"
 `, { mode: 0o755 });
   writeFileSync(join(directory, "taskkill"), '#!/bin/sh\nkill -KILL "$2"\n', { mode: 0o755 });
@@ -117,32 +117,44 @@ for (const { name, factory, timeoutMs = 60_000, outcome: expected = "worker_fail
   });
 }
 
-// Only a stand-in can be made to fail. Not a skipped test: Platform Isolation allows none here.
-if (!windows) test("a WSL probe's process group stays owned when the worker cannot end it", { timeout: 60_000 }, async (t) => {
-  const broken = standInForWsl(t)!;
-  writeFileSync(broken, "");
-  const pidFile = `/tmp/wollipog-wsl-probe-${randomUUID()}.pid`;
-  let worker!: Worker;
-  const host = new DiscoveryProbeHost((data) => worker = createProbeWorker(data), undefined, () => {});
-  const script = `process.on('SIGTERM', () => {}); require('fs').writeFileSync('${pidFile}', String(process.pid)); setInterval(() => {}, 1000)`;
-  const answered = host.run("pi-rpc", { launch: { command: nodeRuntime!, args: ["-e", script, "--"] },
-    context: { kind: "wsl", distro }, timeoutMs: 2_000 }, { timeoutMs: 2_000, owned: false });
-  const pid = await eventually(() => inDistro("cat", pidFile), "the provider never started");
-  const running = async () => await inDistro("kill", "-0", pid) !== undefined;
-  try {
-    assert.equal((await answered).report.outcome, "timed_out");
-    await eventually(async () => existsSync(`${broken}.refused`), "the worker never tried to end the group");
-    await delay(1_000); // The worker has long had its answer, and has reported the group if it ever will.
-    assert.equal(await running(), true);
-    rmSync(broken);
-    await worker.terminate();
-    await eventually(async () => !await running(), "the provider outlived its lost worker");
-  } finally {
-    rmSync(broken, { force: true });
-    await inDistro("kill", "-KILL", pid);
-    await inDistro("rm", "-f", pidFile);
-  }
-});
+// Its number can belong to another group by then. Only a stand-in can be made to fail. Not a skipped
+// test: Platform Isolation allows none here.
+if (!windows) for (const [first, next] of [
+  ["worker", "the worker is lost"], ["worker", "the runner stops"], ["main thread", "it tries again"],
+] as const) {
+  test(`a WSL probe's process group that the ${first} could not end is not signalled when ${next}, and stays owned`, { timeout: 60_000 }, async (t) => {
+    const broken = standInForWsl(t)!;
+    writeFileSync(broken, "");
+    const pidFile = `/tmp/wollipog-wsl-probe-${randomUUID()}.pid`;
+    let worker!: Worker;
+    const lines: string[] = [];
+    const host = new DiscoveryProbeHost((data) => worker = createProbeWorker(data), undefined, (line) => lines.push(line), [500]);
+    const script = `process.on('SIGTERM', () => {}); require('fs').writeFileSync('${pidFile}', String(process.pid)); setInterval(() => {}, 1000)`;
+    const timeoutMs = first === "worker" ? 2_000 : 30_000;
+    const outcome = host.run("pi-rpc", { launch: { command: nodeRuntime!, args: ["-e", script, "--"] },
+      context: { kind: "wsl", distro }, timeoutMs }, { timeoutMs, owned: false })
+      .then(({ report }) => report.outcome, (error: DiscoveryProbeError) => error.report.outcome);
+    const pid = await eventually(() => inDistro("cat", pidFile), "the provider never started");
+    try {
+      if (first === "worker") {
+        assert.equal(await outcome, "timed_out");
+        await eventually(async () => existsSync(`${broken}.refused`), "the worker never tried to end the group");
+        await delay(2_000); // It has reported that it could not.
+      }
+      if (next !== "the runner stops") {
+        await worker.terminate();
+        await outcome;
+        await eventually(async () => lines.some((line) => line.includes("cleanup_unproven")), "the last attempt was not reported");
+      }
+      assert.equal(await host.shutdown(), false, "not proven gone");
+      assert.equal(readFileSync(`${broken}.refused`, "utf8"), "-KILL\n", "signalled once");
+    } finally {
+      rmSync(broken, { force: true });
+      await inDistro("kill", "-KILL", pid);
+      await inDistro("rm", "-f", pidFile);
+    }
+  });
+}
 
 // At its deadline a command loses its relay, and only that. Losing the worker must not do less.
 // Only on Windows: the stand-in is no separate relay.

@@ -31,6 +31,7 @@ import {
 import { currentProviderHomeRunnerMarker, PROVIDER_HOME_RUNNER_MARKER_ENV } from "./provider-home-lease-evidence.js";
 import { spawnWithLinuxCgroup, type LinuxCgroupBoundary, type LinuxCgroupGroup } from "./linux-cgroup.js";
 import { quoteWindowsCmdToken } from "./windows-cmd.js";
+import { windowsPowerShellPath } from "./windows-launched-process.js";
 import {
   attachWslAgentControlBroker,
   WSL_AGENT_CONTROL_PRIVATE_DIR,
@@ -703,10 +704,7 @@ export function spawnAgent(opts: SpawnAgentOptions): AgentProcess {
   // to native provider-mode launches so a child cannot outlive either session disposal or a runner
   // owner crash. Explicit container/cloud/WSL boundaries retain their own lifecycle adapters.
   if (isWindows && opts.context?.kind !== "wsl" && !opts.isolation) {
-    const powershell = win32.join(
-      process.env.SystemRoot || "C:\\Windows",
-      "System32", "WindowsPowerShell", "v1.0", "powershell.exe",
-    );
+    const powershell = windowsPowerShellPath();
     if (!existsSync(powershell)) {
       throw new Error("Windows Job isolation requires Windows PowerShell but powershell.exe was not found");
     }

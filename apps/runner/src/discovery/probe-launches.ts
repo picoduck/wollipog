@@ -1,15 +1,17 @@
-import { endRecordedPosixProcesses, identifyLaunchedPosixProcess, type PosixProcessIdentity } from "../posix-process-tree.js";
+import { endRecordedPosixProcesses, type PosixProcessIdentity } from "../posix-process-tree.js";
 import { reapWslGroup, type WslReapInfo } from "../spawn.js";
 import { endWindowsLaunches, type LaunchedProcess } from "../windows-launched-process.js";
 
 /** What the probe worker says about one probe's launch, in this order. */
 export type ProbeLaunchReport =
-  /** Its root process exists. */
-  | ({ kind: "launched"; id: number } & LaunchedProcess)
+  /** Its root process exists. On Linux and macOS, `identity` has the start stamp the system gave it. */
+  | ({ kind: "launched"; id: number; identity?: PosixProcessIdentity } & LaunchedProcess)
   /** Everything it is known to consist of now, including what left its parent or dropped the marker. */
   | { kind: "tracked"; id: number; processes: PosixProcessIdentity[] }
   /** Nothing of it is left, or nothing was launched. This can come seconds after the answer. */
-  | { kind: "over"; id: number };
+  | { kind: "over"; id: number }
+  /** The worker's own cleanup has ended without that proof. */
+  | { kind: "unproven"; id: number };
 
 /** A group that never recorded itself stays unproven, so records can add up in a long run. Ending each
  * takes at least one process. */
@@ -20,8 +22,10 @@ interface LaunchRecord {
   marker: string;
   /** Where an interactive WSL probe records its process group. */
   wsl?: WslReapInfo;
-  wslGroupGone: boolean;
-  root?: LaunchedProcess;
+  /** The one attempt to end that group, whichever thread made it. The group is known only by its number,
+   * which can belong to another one later, so there is no second. */
+  wslReap?: Promise<boolean>;
+  root?: LaunchedProcess & { identity?: PosixProcessIdentity };
   tracked: PosixProcessIdentity[];
 }
 
@@ -30,14 +34,15 @@ interface LaunchRecord {
  * A record is made before its launch. It goes away only when the worker says that the launch is over,
  * or when this thread has proven it itself. An answer, a failed cleanup or an unknown state never
  * removes one. Nothing is ended by its PID alone: only by marker, by WSL group, or by PID together
- * with a creation time. */
+ * with the start stamp that the worker read right after the launch (on Windows, with a creation time
+ * within the launch). */
 export class ProbeLaunches {
   private readonly records = new Map<number, LaunchRecord>();
 
   get size(): number { return this.records.size; }
 
   expect(id: number, marker: string, wsl?: WslReapInfo): void {
-    this.records.set(id, { marker, ...(wsl ? { wsl } : {}), wslGroupGone: false, tracked: [] });
+    this.records.set(id, { marker, ...(wsl ? { wsl } : {}), tracked: [] });
   }
 
   /** Reports about a record that is gone are late, and change nothing. */
@@ -45,11 +50,10 @@ export class ProbeLaunches {
     const record = this.records.get(report.id);
     if (!record) return;
     if (report.kind === "over") this.records.delete(report.id);
+    else if (report.kind === "unproven") record.wslReap ??= Promise.resolve(false);
     else if (report.kind === "tracked") record.tracked = report.processes;
-    else record.root = { pid: report.pid, from: report.from, to: report.to };
+    else record.root = report;
   }
-
-  launched(id: number): boolean { return this.records.get(id)?.root !== undefined; }
 
   /** Try once to end what is left, or only what was reported as launched. True: none of that is left.
    *
@@ -62,14 +66,12 @@ export class ProbeLaunches {
     const endLaunch = async ([id, record]: [number, LaunchRecord]) => {
       const { root, wsl } = record;
       const unseen = !root && launching === id;
-      const [processesGone] = await Promise.all([
+      const [processesGone, groupGone] = await Promise.all([
         unproven ? unproven.then((pids) => !root || !pids.has(root.pid)) : endPosixLaunch(record),
-        wsl && !record.wslGroupGone && (root || unseen)
-          ? reapWslGroup(wsl).then((gone) => { record.wslGroupGone = gone; }) : undefined,
+        // Only its WSL group can show that something nobody saw is gone.
+        wsl && (root || unseen) ? record.wslReap ??= reapWslGroup(wsl) : !unseen,
       ]);
-      const groupGone = !wsl || record.wslGroupGone;
-      // Only its WSL group can show that something nobody saw is gone.
-      if (processesGone && (root ? groupGone : !unseen || record.wslGroupGone)) this.records.delete(id);
+      if (processesGone && groupGone) this.records.delete(id);
     };
     for (let at = 0; at < due.length; at += ENDED_AT_ONCE) await Promise.all(due.slice(at, at + ENDED_AT_ONCE).map(endLaunch));
     return due.every(([id]) => !this.records.has(id));
@@ -78,14 +80,9 @@ export class ProbeLaunches {
 
 async function endPosixLaunch(record: LaunchRecord): Promise<boolean> {
   const { root } = record;
-  let identified = true;
-  // The worker's own tracking names a root exactly, but starts just after the launch, and only for
-  // provider code. A root can hide its marker, so it is looked for by creation time too.
-  if (root && !record.tracked.some(({ pid }) => pid === root.pid)) {
-    const found = await identifyLaunchedPosixProcess(root);
-    if (found === undefined) identified = false;
-    else if (found !== "gone") record.tracked = [...record.tracked, found];
-  }
-  const ended = await endRecordedPosixProcesses(record.marker, record.tracked, (left) => { record.tracked = left; });
-  return ended && identified;
+  // A root can hide its marker, and only provider code is tracked.
+  const known = new Map([...(root?.identity ? [root.identity] : []), ...record.tracked].map((found) => [found.pid, found]));
+  const ended = await endRecordedPosixProcesses(record.marker, known.values(), (left) => { record.tracked = left; });
+  // Without its stamp, a root that hid its marker cannot be told from another process with its PID.
+  return ended && (!root || known.has(root.pid));
 }

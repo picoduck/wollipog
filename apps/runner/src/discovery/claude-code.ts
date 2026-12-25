@@ -6,7 +6,7 @@ import type {
   ElicitationTransport,
 } from "@wollipog/protocol";
 import type { ExecResult, ResolvedBinary, ResolvedLaunch } from "./resolve.js";
-import { run } from "./resolve.js";
+import { lookupLost, run } from "./resolve.js";
 import { existsSync } from "node:fs";
 import { win32 } from "node:path";
 import type { CodexProbeObserver } from "../codex-probe.js";
@@ -68,7 +68,7 @@ export function verifiedNativeClaudeGitBashPath(
 }
 
 export async function resolveNativeClaudeGitBash(
-  host: { platform?: NodeJS.Platform; env?: NodeJS.ProcessEnv; exists?: typeof existsSync; exec?: typeof run } = {},
+  host: { platform?: NodeJS.Platform; env?: NodeJS.ProcessEnv; exists?: typeof existsSync; exec?: typeof run; onLost?: () => void } = {},
 ): Promise<string | undefined> {
   const platform = host.platform ?? process.platform;
   if (platform !== "win32") return undefined;
@@ -78,6 +78,7 @@ export async function resolveNativeClaudeGitBash(
   const explicit = env.CLAUDE_CODE_GIT_BASH_PATH;
   if (explicit !== undefined) return verifiedNativeClaudeGitBashPath({}, { env, exists });
   const located = await exec("where.exe", ["git.exe"], { timeoutMs: 4_000, isolated: true });
+  if (lookupLost(located)) host.onLost?.();
   const gitExecutables = located.code === 0
     ? located.stdout.split(/\r?\n/).map((line) => line.trim()).filter((line) => /git\.exe$/i.test(line))
     : [];
