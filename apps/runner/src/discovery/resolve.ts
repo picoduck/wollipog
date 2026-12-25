@@ -406,18 +406,27 @@ export async function resolveNative(name: string): Promise<ResolvedBinary | null
   return (await resolveNativeCandidates(name))[0] ?? null;
 }
 
+let knownWslDistros: string[] = [];
+
+/** The distros a lookup found. One that was lost says nothing, so those that were found last still
+ * count: each is probed anyway. Exported for tests. */
+export function wslDistrosFrom(r: ExecResult): string[] {
+  if (lookupLost(r)) return knownWslDistros;
+  const distros = r.code !== 0 ? [] : r.stdout
+    .replace(/^\uFEFF/, "")
+    .split(/\r?\n/)
+    .map((l) => l.trim()) // trim only — do NOT strip internal spaces
+    .filter((l) => l.length > 0 && !/docker-desktop/i.test(l));
+  if (r.probe?.outcome === "completed") knownWslDistros = distros;
+  return distros;
+}
+
 /** Enumerate installed WSL distros (Windows only). Empty on other OSes / if WSL absent. */
 export async function listWslDistros(): Promise<string[]> {
   if (!isWindows) return [];
   // `wsl.exe --list --quiet` emits one distro name per line as UTF-16LE (with a BOM).
   // Decode losslessly — names can be non-ASCII or contain spaces.
-  const r = await run("wsl.exe", ["--list", "--quiet"], { timeoutMs: 6000, encoding: "utf16le", isolated: true });
-  if (r.code !== 0) return [];
-  const text = r.stdout.replace(/^﻿/, "");
-  return text
-    .split(/\r?\n/)
-    .map((l) => l.trim()) // trim only — do NOT strip internal spaces
-    .filter((l) => l.length > 0 && !/docker-desktop/i.test(l));
+  return wslDistrosFrom(await run("wsl.exe", ["--list", "--quiet"], { timeoutMs: 6000, encoding: "utf16le", isolated: true }));
 }
 
 /** True when a resolved path lives under a node version manager's install tree — a hit there

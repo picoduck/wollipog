@@ -226,9 +226,11 @@ test("the watchdog replaces a worker that stops answering, but never discards a 
   const lines: string[] = [];
   const host = (delayMs: number) => new DiscoveryProbeHost(() => replyingWorker(delayMs), 1_000, (line) => lines.push(line));
   const options = { timeoutMs: 1_000, owned: false };
-  await assert.rejects(host(60_000).run("exec", EXEC, options), (error) =>
+  const stuck = host(60_000);
+  await assert.rejects(stuck.run("exec", EXEC, options), (error) =>
     error instanceof DiscoveryProbeError && error.report.outcome === "worker_failed");
   assert.match(lines.join("\n"), /discovery_probe_worker_failed.*stopped answering/u);
+  assert.equal(await stuck.shutdown(), false, "it never confirmed that it had cleaned up");
 
   lines.length = 0;
   const pending = host(50).run("exec", EXEC, options);
@@ -399,20 +401,6 @@ test("an answer an interactive probe gives only because shutdown ended it is not
   await rejected;
 });
 
-test("a lookup does not outlive a worker that died", posixOnly, async (t) => {
-  const pidFile = join(scratch(t), "pid");
-  let worker: Worker | undefined;
-  const host = new DiscoveryProbeHost((data) => worker = createProbeWorker(data), undefined, () => {});
-  const pending = host.run("exec", { command: process.execPath, tracked: false,
-    args: ["-e", `require("node:fs").writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));setTimeout(() => {}, 60000)`],
-    options: { timeoutMs: 30_000, maxBuffer: 1_024, env: { ...process.env } } }, { timeoutMs: 30_000, owned: false });
-  const rejected = assert.rejects(pending, (error) => error instanceof DiscoveryProbeError && error.report.outcome === "worker_failed");
-  await eventually(() => existsSync(pidFile) && readFileSync(pidFile, "utf8") !== "", "the lookup never started");
-  await worker!.terminate();
-  await rejected;
-  await eventually(() => !alive(Number(readFileSync(pidFile, "utf8"))), "the lookup was left running");
-});
-
 /** Starts another runner process whose worker runs an interactive provider with a helper, and a plain
  * command. Each of the three appends to its own file for as long as it runs. */
 async function runnerWithProbes(t: TestContext) {
@@ -425,9 +413,9 @@ async function runnerWithProbes(t: TestContext) {
   const runner = spawn(process.execPath, ["--import", "tsx", "-e", `
     const load = (path) => import(path);
     Promise.all([load(${JSON.stringify(new URL("./probe-worker-client.ts", import.meta.url).href)}),
-      load(${JSON.stringify(new URL("../spawn.ts", import.meta.url).href)})]).then(async ([client, { waitForPendingKills }]) => {
-      let worker;
-      const host = new client.DiscoveryProbeHost((data) => worker = client.createProbeWorker(data));
+      load(${JSON.stringify(new URL("../test-support/probe-worker.ts", import.meta.url).href)})]).then(async ([client, { crashableProbeWorker }]) => {
+      let crashable;
+      const host = new client.DiscoveryProbeHost((data) => (crashable = crashableProbeWorker(data)).worker);
       const lost = [
         host.run("pi-rpc", { launch: { command: process.execPath, args: ["-e", ${JSON.stringify(provider)}, "--"] },
           context: { kind: "native" }, timeoutMs: 60000 }, { timeoutMs: 60000, owned: false }),
@@ -435,9 +423,11 @@ async function runnerWithProbes(t: TestContext) {
           options: { timeoutMs: 60000, maxBuffer: 1024, env: { ...process.env } } }, { timeoutMs: 60000, owned: false }),
       ].map((probe) => probe.catch(() => {}));
       process.stdin.once("data", async () => {
-        await worker.terminate();
+        const exited = new Promise((resolve) => crashable.worker.once("exit", resolve));
+        crashable.crash();
         await Promise.all(lost);
-        console.log("ended " + await waitForPendingKills(25000));
+        await exited;
+        console.log("ended " + await host.shutdown());
       });
     });`], { stdio: ["pipe", "pipe", "inherit"] });
   const exited = once(runner, "exit");
@@ -456,16 +446,16 @@ async function runnerWithProbes(t: TestContext) {
   return { runner, exited, stopped };
 }
 
-test("everything a lost worker launched is ended while the runner lives on", { timeout: 90_000 }, async (t) => {
+test("everything a crashed worker launched is ended while the runner lives on", { timeout: 90_000 }, async (t) => {
   const { runner, exited, stopped } = await runnerWithProbes(t);
-  runner.stdin.write("lose the worker\n");
+  runner.stdin.write("crash the worker\n");
   const [answer] = await Promise.race([once(runner.stdout, "data"), exited.then(() => assert.fail("the runner stopped early"))]);
-  assert.match(String(answer), /^ended true/u, "the main thread knows that everything ended");
-  await stopped("something a lost worker launched is still running");
+  assert.match(String(answer), /^ended true/u, "the worker says that everything ended");
+  await stopped("something a crashed worker launched is still running");
   assert.equal(runner.exitCode ?? runner.signalCode, null);
 });
 
-// Also covers a process that the worker never got to report. The Windows Job around an interactive
+// Also when the worker could not end it. The Windows Job around an interactive
 // probe, and the one Node puts its own children in, end it with the runner.
 test("nothing a probe worker launched outlives the runner on Windows", { skip: process.platform !== "win32" && "Windows Jobs only", timeout: 90_000 }, async (t) => {
   const { runner, exited, stopped } = await runnerWithProbes(t);

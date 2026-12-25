@@ -13,8 +13,8 @@ import { discoveryProbeCancelled, DiscoveryStoppedError, launchDiscoveryProbe } 
  * - `output_limit`: terminated for exceeding its output bound.
  * - `protocol_failed`: an interactive probe answered wrongly, or exited before answering.
  * - `cancelled`: discovery stopped (runner shutdown) before the probe ended.
- * - `worker_failed`: the probe worker died or was given up, so no process result was observed. It says
- *   nothing about the command, not even that it was slow. */
+ * - `worker_failed`: the probe worker died or was given up, or no worker could take the probe. No
+ *   process result was observed. It says nothing about the command, not even that it was slow. */
 export type ProbeOutcome = "completed" | "timed_out" | "spawn_failed" | "output_limit" | "protocol_failed" |
   "cancelled" | "worker_failed";
 

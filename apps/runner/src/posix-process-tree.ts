@@ -1,4 +1,4 @@
-import { execFile, execFileSync } from "node:child_process";
+import { execFile } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { readdir, readFile, stat } from "node:fs/promises";
 import type { LinuxCgroupBoundary, LinuxCgroupIdentity, ProviderProcessProofStandard } from "./linux-cgroup.js";
@@ -18,9 +18,6 @@ export type PosixProcessTable = Map<number, PosixProcessIdentity>;
 export type PosixProcessChildrenIndex = Map<number, PosixProcessIdentity[]>;
 
 const PROCESS_TABLE_ARGS = ["-axo", "pid=,ppid=,state=,lstart="];
-const singleProcessArgs = (pid: number) => ["-p", String(pid), "-o", "pid=,ppid=,state=,lstart="];
-/** `ps` takes milliseconds. */
-const READ_NOW_TIMEOUT_MS = 2_000;
 const LINUX_PF_KTHREAD = 0x00200000n;
 const LINUX_START_TICKS = /^[1-9][0-9]{0,19}$/u;
 const PROC_STAT_CONCURRENCY = 64;
@@ -269,21 +266,11 @@ function readSinglePosixProcess(pid: number): Promise<PosixProcessIdentity | und
   if (!Number.isSafeInteger(pid) || pid <= 1) return Promise.resolve(undefined);
   if (process.platform === "linux") return readLinuxProcessIdentity(pid);
   return new Promise((resolve) => {
-    execFile("ps", singleProcessArgs(pid), { maxBuffer: 64 * 1024 }, (error, stdout) => {
+    execFile("ps", ["-p", String(pid), "-o", "pid=,ppid=,state=,lstart="], { maxBuffer: 64 * 1024 }, (error, stdout) => {
       if (error) resolve(undefined);
       else resolve(parsePosixProcessTable(String(stdout)).get(pid));
     });
   });
-}
-
-/** The same, before this returns. Undefined also when it cannot be read, and always on Windows. */
-export function readPosixProcessNow(pid: number): PosixProcessIdentity | undefined {
-  try {
-    if (process.platform === "linux") return parseLinuxProcStat(pid, readFileSync(`/proc/${pid}/stat`, "utf8"));
-    if (process.platform === "win32") return undefined;
-    return parsePosixProcessTable(execFileSync("ps", singleProcessArgs(pid),
-      { encoding: "utf8", timeout: READ_NOW_TIMEOUT_MS, killSignal: "SIGKILL", stdio: ["ignore", "pipe", "ignore"] })).get(pid);
-  } catch { return undefined; }
 }
 
 let cachedSelfStartTicks: bigint | null | undefined;
@@ -805,8 +792,6 @@ export class PosixProcessBoundary {
   private rootExited = false;
   private rootExitWaiters: Array<() => void> = [];
   private terminating?: Promise<boolean>;
-  /** Called with everything tracked whenever that may have changed, so another thread can take over. */
-  onTracked?: (processes: PosixProcessIdentity[]) => void;
 
   constructor(
     readonly rootPid: number,
@@ -845,25 +830,7 @@ export class PosixProcessBoundary {
   private async seedRootProcess(): Promise<void> {
     if (this.rootExited || this.rootPid <= 1 || this.owned.has(this.rootPid)) return;
     const root = await readSinglePosixProcess(this.rootPid);
-    if (root && !this.rootExited && !this.owned.has(this.rootPid)) {
-      this.owned.set(this.rootPid, root);
-      this.reportTracked();
-    }
-  }
-
-  /** Take over what another owner of the same marker had tracked. As with everything tracked, a
-   * process that no longer has the same start stamp is never signalled. */
-  adopt(processes: Iterable<PosixProcessIdentity>): void {
-    for (const process of processes) this.owned.set(process.pid, process);
-  }
-
-  /** Stop tracking, because the caller stays the owner. */
-  disown(): void {
-    this.release();
-  }
-
-  private reportTracked(): void {
-    this.onTracked?.([...this.owned.values()]);
+    if (root && !this.rootExited && !this.owned.has(this.rootPid)) this.owned.set(this.rootPid, root);
   }
 
   private hasInaccessibleTrackedPid(table: PosixProcessTable): boolean {
@@ -932,7 +899,6 @@ export class PosixProcessBoundary {
     const root = table.get(this.rootPid);
     if (root && !this.rootExited && !this.owned.has(this.rootPid)) this.owned.set(this.rootPid, root);
     this.extend(table, undefined, seq);
-    this.reportTracked();
     return { table, seq, supersededWithLiveWork: false };
   }
 
@@ -1021,7 +987,6 @@ export class PosixProcessBoundary {
         }
       }
     }
-    if (changed) this.reportTracked();
     return changed;
   }
 
@@ -1350,22 +1315,6 @@ export function releaseEmptyPosixProcessBoundaries(owner: object): Promise<boole
  * trusted because they may have been reused while the runner was offline. */
 export async function terminatePosixProcessesByMarker(marker: string): Promise<boolean> {
   if (process.platform === "win32") return true;
-  return markedBoundary(marker).terminate();
-}
-
-function markedBoundary(marker: string): PosixProcessBoundary {
-  return new PosixProcessBoundary(0, undefined, marker, undefined, worktreeMarkerScanner);
-}
-
-/** One attempt to end everything with this marker, and everything in `tracked`, for an owner that
- * keeps its own record. `track` receives what is left to do, and a failed attempt leaves no
- * boundary behind for this thread to monitor. */
-export async function endRecordedPosixProcesses(
-  marker: string, tracked: Iterable<PosixProcessIdentity>, track: (processes: PosixProcessIdentity[]) => void,
-): Promise<boolean> {
-  const boundary = markedBoundary(marker);
-  boundary.adopt(tracked);
-  boundary.onTracked = track;
-  try { return await boundary.terminate(); }
-  finally { boundary.disown(); }
+  const boundary = new PosixProcessBoundary(0, undefined, marker, undefined, worktreeMarkerScanner);
+  return boundary.terminate();
 }

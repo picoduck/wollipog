@@ -3,54 +3,32 @@ import { killTree, spawnAgent, trackPendingKill, type AgentProcess, type SpawnAg
 // One daemon per process. Stopping the coordinator prevents another pass, but the current
 // pass can still resume between probes, after the final descendant sweep has started.
 let stopped = false;
-/** In the probe worker, the words it shares with the main thread. See `launchDiscoveryProbe`. */
+/** In the probe worker, the word it shares with the main thread. See `launchDiscoveryProbe`. */
 let launchGate: Int32Array | undefined;
 const LAUNCHING = 1;
 const STOPPED = 2;
-/** What the gate's two words hold: the bits above, and the probe that is launching. */
-const STATE = 0;
-const PROBE = 1;
-const WORDS = 2;
 /** Launching is synchronous and takes milliseconds. Only a stuck worker reaches this. */
 const LAUNCH_IN_PROGRESS_WAIT_MS = 1_000;
 const active = new Set<AgentProcess>();
 const cancelled = new WeakSet<AgentProcess>();
 let stopProbeWorker: (() => Promise<boolean>) | undefined;
-interface LaunchObserver {
-  /** Which probe is launching. */
-  probe(): number;
-  /** A process exists, created between these two times. */
-  launched(child: AgentProcess, from: number, to: number): void;
-}
-let observer: LaunchObserver | undefined;
 
 /** The probe worker's client registers how to cancel what runs there. */
 export function onDiscoveryShutdown(stop: () => Promise<boolean>): void {
   stopProbeWorker = stop;
 }
 
-/** The probe worker reports each process before the gate says that its launch is over. */
-export function observeDiscoveryProbeLaunches(observe: LaunchObserver): void {
-  observer = observe;
-}
-
 export function createProbeLaunchGate(): Int32Array {
-  return new Int32Array(new SharedArrayBuffer(WORDS * Int32Array.BYTES_PER_ELEMENT));
+  return new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT));
 }
 
 export function adoptProbeLaunchGate(gate: Int32Array): void {
   launchGate = gate;
 }
 
-/** The probe whose launch the other thread is in the middle of. A thread that died in the middle of
- * one leaves this set: it may have created a process that it never reported. */
-export function probeLaunchInProgress(gate: Int32Array): number | undefined {
-  return (Atomics.load(gate, STATE) & LAUNCHING) === 0 ? undefined : Atomics.load(gate, PROBE);
-}
-
 /** Let the other thread begin no further launch. One that is in progress goes on. */
 export function stopProbeLaunches(gate: Int32Array): void {
-  Atomics.or(gate, STATE, STOPPED);
+  Atomics.or(gate, 0, STOPPED);
 }
 
 /** Stop another thread from launching. True means that no launch is in progress: one that was has
@@ -60,16 +38,16 @@ export function stopProbeLaunches(gate: Int32Array): void {
 export function closeProbeLaunchGate(gate: Int32Array): boolean {
   stopProbeLaunches(gate);
   const deadline = performance.now() + LAUNCH_IN_PROGRESS_WAIT_MS;
-  while (probeLaunchInProgress(gate) !== undefined) {
+  while ((Atomics.load(gate, 0) & LAUNCHING) !== 0) {
     const left = deadline - performance.now();
     if (left <= 0) return false;
-    Atomics.wait(gate, STATE, LAUNCHING | STOPPED, left);
+    Atomics.wait(gate, 0, LAUNCHING | STOPPED, left);
   }
   return true;
 }
 
 export function discoveryStopped(): boolean {
-  return stopped || (launchGate !== undefined && (Atomics.load(launchGate, STATE) & STOPPED) !== 0);
+  return stopped || (launchGate !== undefined && (Atomics.load(launchGate, 0) & STOPPED) !== 0);
 }
 
 /** True when shutdown ended this process. However it then exits, the result is not an answer. */
@@ -86,22 +64,18 @@ export class DiscoveryStoppedError extends Error {
 export function launchDiscoveryProbe(launch: () => AgentProcess): AgentProcess {
   if (stopped) throw new DiscoveryStoppedError();
   if (launchGate) {
-    // Written first, so that whoever sees the launch in progress also sees whose it is. No other
-    // launch can be in progress: this thread is the only one that launches, one at a time.
-    Atomics.store(launchGate, PROBE, observer?.probe() ?? 0);
-    if (Atomics.compareExchange(launchGate, STATE, 0, LAUNCHING) !== 0) throw new DiscoveryStoppedError();
+    // No other launch can be in progress: this thread is the only one that launches, one at a time.
+    if (Atomics.compareExchange(launchGate, 0, 0, LAUNCHING) !== 0) throw new DiscoveryStoppedError();
   }
   try {
-    const from = Date.now();
     const child = launch();
-    observer?.launched(child, from, Date.now());
     active.add(child);
     child.once("close", () => active.delete(child));
     return child;
   } finally {
     if (launchGate) {
-      Atomics.and(launchGate, STATE, ~LAUNCHING);
-      Atomics.notify(launchGate, STATE);
+      Atomics.and(launchGate, 0, ~LAUNCHING);
+      Atomics.notify(launchGate, 0);
     }
   }
 }
@@ -117,8 +91,7 @@ export function shutdownDiscoveryProbes(): void {
   for (const child of active) {
     // One that already exited by itself keeps its own result; only its descendants still need ending.
     if (child.exitCode === null && child.signalCode === null) cancelled.add(child);
-    // A WSL group is known only by its number, so there is one attempt to end it. The drain has that one.
-    if (!child.wslReapCompletion) killTree(child);
+    killTree(child);
   }
   if (stopProbeWorker) trackPendingKill(stopProbeWorker());
 }

@@ -7,14 +7,12 @@ import type { AgentContext, AgentDefinition, AgentModel } from "@wollipog/protoc
 import type { CodexProbeObserver } from "../codex-probe.js";
 import { createWorkerProviderContainment, type ProviderContainmentHandle, type WorkerProviderContainment } from "../linux-cgroup.js";
 import { currentProviderHomeRunnerMarker } from "../provider-home-lease-evidence.js";
+import { terminatePosixProcessesByMarker } from "../posix-process-tree.js";
 import { trackPendingKill } from "../spawn.js";
 import type { AcpInitializeProbeInput, AcpInitializeProbeResult } from "./acp-probe.js";
 import type { PiRpcDiscoveryResult } from "./pi-rpc.js";
-import { ProbeLaunches, type ProbeLaunchReport } from "./probe-launches.js";
 import type { ExecOptions, ExecResult, ProbeOutcome, ProbeReport } from "./probe-exec.js";
-import {
-  closeProbeLaunchGate, createProbeLaunchGate, discoveryStopped, onDiscoveryShutdown, probeLaunchInProgress, stopProbeLaunches,
-} from "./probes.js";
+import { closeProbeLaunchGate, createProbeLaunchGate, discoveryStopped, onDiscoveryShutdown, stopProbeLaunches } from "./probes.js";
 import type { ResolvedLaunch } from "./resolve.js";
 
 export const PROBE_WORKER_ASSET = "wollipog/discovery-probe-worker-v1";
@@ -34,11 +32,8 @@ export interface DiscoveryProbeJobs {
 export type DiscoveryProbeName = keyof DiscoveryProbeJobs;
 
 export interface ProbeRuntime {
-  /** Finds this probe's processes if the worker dies before ending them. */
+  /** Finds this probe's processes on Linux and macOS if the worker dies before ending them. */
   descendantMarker: string;
-  /** Where a WSL launch records its process group. Chosen here, so that the group can be ended even
-   * if the worker dies in the middle of the launch. */
-  wslPidfile?: string;
   /** What provider code needs from the main thread to stay inside this runner's ownership evidence. */
   owned?: { runnerMarker?: string; containment: ProviderContainmentHandle | null };
 }
@@ -49,10 +44,12 @@ export type ProbeWorkerRequest =
 export type ProbeWorkerReply =
   | { kind: "settled"; id: number; report: ProbeReport; proven: boolean; value?: unknown;
       error?: { message: string; code?: unknown }; sentAt: bigint }
-  | ProbeLaunchReport
+  /** It takes no new work and is ending everything it launched: it was told to, or it crashed. */
+  | { kind: "stopping" }
+  /** Its last word. `complete`: everything it launched is gone, as far as the runner's own cleanup can tell. */
   | { kind: "stopped"; complete: boolean };
 
-/** The probe ended without a value: it was cancelled, or its worker died. `outcome` is typed. */
+/** The probe ended without a value: it was cancelled, or no worker could finish it. `outcome` is typed. */
 export class DiscoveryProbeError extends Error {
   constructor(readonly report: ProbeReport, message: string, readonly code?: unknown) { super(message); }
 }
@@ -62,11 +59,10 @@ const WORKER_REPLY_GRACE_MS = 60_000;
 /** Below this, waiting for the main thread is ordinary scheduling and not worth a diagnostic. */
 const NOTABLE_DELIVERY_DELAY_MS = 1_000;
 
-/** Tries to end what a lost worker left, after the first. Shutdown makes one more. */
-const CLEANUP_RETRY_DELAYS_MS = [5_000, 30_000, 120_000];
-/** At shutdown, how long a worker may take to stop. One that a system call holds up may never. */
+/** At shutdown, how long a terminated worker may take to exit. One that a system call holds up may never. */
 const WORKER_EXIT_WAIT_MS = 3_000;
-/** A worker stuck in a launch keeps its thread. This many of them, and no further one is started. */
+/** A worker that was given up keeps its thread until it has cleaned up. This many workers, and no
+ * further one is started. */
 const MAX_WORKERS = 4;
 
 /** A probe that has not been answered. */
@@ -76,25 +72,24 @@ interface Pending {
   fail(): void;
 }
 
-/** One worker, and all that belongs to it until everything it launched is gone. */
+/** One worker, which ends everything it launched. */
 interface Lane {
   readonly worker: Worker;
-  /** Shared with this worker only, so one that died while launching cannot block the next. */
+  /** Shared with this worker only, so one that is stuck in a launch cannot block the next. */
   readonly gate: Int32Array;
   /** Holds the provider code the worker launches. Undefined until its first owned probe. */
   containment: WorkerProviderContainment | null | undefined;
-  readonly launches: ProbeLaunches;
   readonly pending: Map<number, Pending>;
-  readonly exit: Promise<void>;
-  exited: boolean;
-  /** The worker was given up. This thread now ends what is left. */
+  /** The marker of every probe the worker has not finished, also after its caller was answered. */
+  readonly markers: Map<number, string>;
+  /** It gets no further probe, and those it had were answered. */
   lost: boolean;
-  /** The attempt to do so that is running. */
-  attempt?: Promise<boolean>;
-  retries: number;
-  retry?: ReturnType<typeof setTimeout>;
-  /** Shutdown waits for this. */
-  stopped?(complete: boolean): void;
+  /** Its own cleanup is running. */
+  stopping: boolean;
+  ended: boolean;
+  /** Whether everything it launched is known to be gone. */
+  readonly done: Promise<boolean>;
+  finish(complete: boolean): void;
 }
 
 /** Fixed entry only: source, compiled JS, and SEA all run the same worker. */
@@ -125,20 +120,17 @@ interface ProbeRunOptions extends CodexProbeObserver {
 export class DiscoveryProbeHost {
   /** The worker that takes new probes. */
   private current: Lane | undefined;
-  /** Every worker that is running, or whose launches are not proven gone. */
+  /** Every worker that has not ended. */
   private readonly lanes = new Set<Lane>();
+  /** A worker ended without cleaning up, so every provider-HOME lease stays held. */
+  private unproven = false;
   private stopping: Promise<boolean> | undefined;
-  private stopWaiting!: () => void;
-  private readonly stopWaitingForWorkers = new Promise<void>((resolve) => { this.stopWaiting = resolve; });
-  private shutdownBegins!: () => void;
-  private readonly shutdownBegun = new Promise<void>((resolve) => { this.shutdownBegins = resolve; });
   private nextId = 0;
 
   constructor(
     private readonly factory: (data: ProbeWorkerData) => Worker = createProbeWorker,
     private readonly replyGraceMs = WORKER_REPLY_GRACE_MS,
     private readonly log: (line: string) => void = (line) => console.error(`[runner] ${line}`),
-    private readonly retryDelaysMs: readonly number[] = CLEANUP_RETRY_DELAYS_MS,
   ) {}
 
   /** `onProcess` receives the process-tree proof for provider-HOME ownership; it is registered
@@ -163,15 +155,12 @@ export class DiscoveryProbeHost {
     try {
       lane = this.current ??= this.start();
       if (options.owned && lane.containment === undefined) lane.containment = createWorkerProviderContainment();
-      const distro = wslDistro(input);
-      const wsl = distro === undefined ? undefined : { distro, pidfile: `/tmp/wollipog-probe-${descendantMarker}.pgid` };
-      const runtime: ProbeRuntime = { descendantMarker, ...(wsl ? { wslPidfile: wsl.pidfile } : {}), ...(options.owned ? { owned: {
+      const runtime: ProbeRuntime = { descendantMarker, ...(options.owned ? { owned: {
         runnerMarker: currentProviderHomeRunnerMarker(), containment: lane.containment?.handle() ?? null } } : {}) };
       lane.worker.postMessage({ kind: "probe", id, name, input, runtime } satisfies ProbeWorkerRequest);
-      // The worker's reports cannot arrive before this code returns.
-      lane.launches.expect(id, descendantMarker, wsl);
+      lane.markers.set(id, descendantMarker);
     } catch {
-      return Promise.reject(failure("spawn_failed", "discovery probe could not be started"));
+      return Promise.reject(failure("worker_failed", "no discovery probe worker could take the probe"));
     }
     lane.worker.ref();
     return new Promise((resolve, reject) => {
@@ -197,67 +186,49 @@ export class DiscoveryProbeHost {
 
   /** Cancel every probe and resolve once their trees are gone. False retains provider-HOME leases. */
   shutdown(): Promise<boolean> {
-    if (this.stopping) return this.stopping;
-    const lanes = [...this.lanes];
-    let resolve!: (complete: boolean) => void;
-    this.stopping = new Promise<boolean>((done) => { resolve = done; });
-    this.shutdownBegins();
-    const stopped = lanes.map((lane) => this.stop(lane));
-    // Only now, because closing the gates can itself have taken a while.
-    const waiting = setTimeout(this.stopWaiting, WORKER_EXIT_WAIT_MS);
-    void Promise.all(stopped).then((complete) => {
-      clearTimeout(waiting);
-      for (const lane of this.lanes) this.reportUnproven(lane);
-      resolve(complete.every(Boolean));
-    });
-    return this.stopping;
+    return this.stopping ??= Promise.all([...this.lanes].map((lane) => this.stop(lane)))
+      .then((complete) => complete.every(Boolean) && !this.unproven);
   }
 
-  private async stop(lane: Lane): Promise<boolean> {
-    if (lane.lost) {
-      clearTimeout(lane.retry);
-      void lane.worker.terminate();
-      return await lane.attempt || await this.end(lane);
-    }
-    return await new Promise<boolean>((resolve) => {
-      lane.stopped = resolve;
-      // Terminating stops the worker's code before this returns, so a stuck launch cannot go on to
-      // create its process. One that the system was already creating is swept once the worker is gone.
-      if (!closeProbeLaunchGate(lane.gate)) {
-        return this.lose(lane, "discovery probe worker was stuck in a launch at shutdown");
-      }
-      lane.worker.ref();
+  private stop(lane: Lane): Promise<boolean> {
+    lane.worker.ref();
+    // One that was given up and has not begun its cleanup is still stuck, so there is no use in waiting.
+    if (lane.lost ? lane.stopping : closeProbeLaunchGate(lane.gate)) {
       lane.worker.postMessage({ kind: "shutdown" } satisfies ProbeWorkerRequest);
-    });
+    } else {
+      // This stops the worker's code before it returns, so a stuck launch cannot go on to create its
+      // process. One that the system was already creating is looked for once the worker is gone.
+      void lane.worker.terminate();
+      this.lose(lane, "discovery probe worker was stuck at shutdown");
+      setTimeout(() => void this.end(lane), WORKER_EXIT_WAIT_MS).unref?.();
+    }
+    return lane.done;
   }
 
   private start(): Lane {
-    if ([...this.lanes].filter((lane) => !lane.exited).length >= MAX_WORKERS) throw new Error("too many stuck discovery probe workers");
+    if (this.lanes.size >= MAX_WORKERS) throw new Error("too many stuck discovery probe workers");
     const gate = createProbeLaunchGate();
     const worker = this.factory({ launchGate: gate });
-    let exited!: () => void;
-    const lane: Lane = { worker, gate, containment: undefined, launches: new ProbeLaunches(), pending: new Map(),
-      exit: new Promise<void>((resolve) => { exited = resolve; }), exited: false, lost: false, retries: 0 };
+    let finish!: (complete: boolean) => void;
+    const done = new Promise<boolean>((resolve) => { finish = resolve; });
+    const lane: Lane = { worker, gate, containment: undefined, pending: new Map(), markers: new Map(),
+      lost: false, stopping: false, ended: false, done, finish };
     this.lanes.add(lane);
     worker.unref();
-    // Launch reports also count after the worker was given up, until it has really stopped.
     worker.on("message", (reply: ProbeWorkerReply) => {
       if (reply.kind === "settled") {
+        lane.markers.delete(reply.id);
         this.take(lane, reply.id)?.settle(reply);
-        if (lane.pending.size === 0) worker.unref();
-      } else if (reply.kind !== "stopped") lane.launches.receive(reply);
-      else if (!lane.lost) {
-        worker.unref();
-        void this.end(lane).then((ended) => lane.stopped?.(reply.complete && ended));
-      }
+        if (lane.pending.size === 0 && !this.stopping) worker.unref();
+      } else if (reply.kind === "stopping") {
+        lane.stopping = true;
+        if (!this.stopping) this.lose(lane, "discovery probe worker crashed");
+      } else void this.end(lane, reply.complete);
     });
     worker.on("error", () => this.lose(lane, "discovery probe worker crashed"));
     worker.on("exit", () => {
-      lane.exited = true;
-      exited();
       this.lose(lane, "discovery probe worker exited");
-      // Shutdown may no longer be waiting for this one, but the runner can still be draining.
-      if (this.stopping && this.lanes.has(lane)) void this.end(lane);
+      void this.end(lane);
     });
     return lane;
   }
@@ -269,73 +240,40 @@ export class DiscoveryProbeHost {
     return probe;
   }
 
-  /** Give a worker up. It is gone or will be, but processes it launched may not be. Ending them is
-   * cleanup, not a tree proof for any one probe, so every affected provider-HOME reference stays
-   * retained. */
+  /** Give a worker up, and answer its probes. It ends everything it launched, now or as soon as it goes
+   * on. That is cleanup, not a tree proof for any one probe, so every affected provider-HOME reference
+   * stays retained. */
   private lose(lane: Lane, reason: string): void {
-    if (lane.lost) return;
+    if (lane.lost || lane.ended) return;
     lane.lost = true;
     if (this.current === lane) this.current = undefined;
     const lost = [...lane.pending.keys()].map((id) => this.take(lane, id)!);
     this.log(JSON.stringify({ event: "discovery_probe_worker_failed", reason, pending: lost.length }));
     stopProbeLaunches(lane.gate);
-    this.terminate(lane);
-    const ended = this.endWithRetries(lane);
+    lane.worker.postMessage({ kind: "shutdown" } satisfies ProbeWorkerRequest);
     for (const probe of lost) probe.fail();
-    void ended.then((complete) => lane.stopped?.(complete && lost.length === 0));
   }
 
-  /** Stop a worker once no launch is in progress, so that it has reported every process. A runner
-   * that is stopping does not wait: ending with it, or by marker, has to do for that one. */
-  private terminate(lane: Lane): void {
-    if (lane.exited) return;
-    if (this.stopping || probeLaunchInProgress(lane.gate) === undefined) void lane.worker.terminate();
-    else setTimeout(() => this.terminate(lane), 50).unref?.();
-  }
-
-  private async endWithRetries(lane: Lane): Promise<boolean> {
-    const ended = await this.end(lane);
-    if (ended || this.stopping) return ended;
-    const delayMs = this.retryDelaysMs[lane.retries++];
-    if (delayMs !== undefined) {
-      lane.retry = setTimeout(() => void this.endWithRetries(lane), delayMs);
-      lane.retry.unref?.();
-    } else this.reportUnproven(lane);
-    return false;
-  }
-
-  private reportUnproven(lane: Lane): void {
-    this.log(JSON.stringify({ event: "discovery_probe_cleanup_unproven", launches: lane.launches.size }));
-  }
-
-  /** Try once to end everything a worker launched. False: not all of it is proven gone. */
-  private end(lane: Lane): Promise<boolean> {
-    return lane.attempt ??= this.endOnce(lane).catch(() => false).then((ended) => {
-      lane.attempt = undefined;
-      if (ended) this.lanes.delete(lane);
-      return ended;
-    });
-  }
-
-  private async endOnce(lane: Lane): Promise<boolean> {
-    // The records find a launcher that has not joined the cgroup yet, and commands that never do. The
-    // cgroup finds what the worker had not seen yet.
-    const sweep = async (launching = probeLaunchInProgress(lane.gate), launchedOnly = false) => {
-      const swept = await lane.launches.end({ launching, launchedOnly });
-      return (launchedOnly || await (lane.containment?.terminate() ?? true)) && swept;
-    };
-    // Runner shutdown waits for work registered here, so waiting for a stuck launch is not part of it.
-    const track = (work: Promise<boolean>) => { trackPendingKill(work); return work; };
-    if (lane.lost && !lane.exited) {
-      // What already runs need not wait for a launch that is stuck. At shutdown that includes what this
-      // launch may have created, because the runner can end before it returns.
-      const launching = probeLaunchInProgress(lane.gate);
-      if (launching !== undefined) await track(sweep(launching, !this.stopping));
-      await Promise.race([lane.exit, this.stopping ? this.stopWaitingForWorkers : this.shutdownBegun]);
-      if (!lane.exited) return false;
+  /** The worker has cleaned up, or, without `complete`, it is gone or stuck for good and never will.
+   * On Linux and macOS this thread then looks once for what is left. On Windows and in WSL it has no
+   * safe way to tell those processes from others, so it signals nothing. */
+  private async end(lane: Lane, complete?: boolean): Promise<void> {
+    if (lane.pending.size > 0) this.lose(lane, "discovery probe worker stopped without answering");
+    if (lane.ended) return;
+    lane.ended = true;
+    void lane.worker.terminate();
+    const swept = Promise.all([
+      ...(complete === undefined ? [...lane.markers.values()].map(terminatePosixProcessesByMarker) : []),
+      lane.containment?.terminate() ?? true,
+    ]).then((ended) => ended.every(Boolean), () => false);
+    trackPendingKill(swept);
+    const gone = await swept && complete === true;
+    if (!gone) {
+      this.unproven = true;
+      this.log(JSON.stringify({ event: "discovery_probe_cleanup_unproven", probes: lane.markers.size }));
     }
-    // The worker can no longer launch anything behind this.
-    return await track(sweep());
+    this.lanes.delete(lane);
+    lane.finish(gone);
   }
 
   private record(probe: DiscoveryProbeName, { owned, command }: ProbeRunOptions, report: ProbeReport): void {
@@ -344,12 +282,6 @@ export class DiscoveryProbeHost {
     if (ordinary && report.deliveryDelayMs < NOTABLE_DELIVERY_DELAY_MS) return;
     this.log(JSON.stringify({ event: "discovery_probe", probe, ...(command ? { command } : {}), ...report }));
   }
-}
-
-/** The distribution an interactive probe launches into. Commands have no context of their own. */
-function wslDistro(input: DiscoveryProbeJobs[DiscoveryProbeName]["input"]): string | undefined {
-  const context = "agent" in input ? input.agent.context : "context" in input ? input.context : undefined;
-  return context?.kind === "wsl" ? context.distro : undefined;
 }
 
 const HARNESS_COMMANDS = new Set(["claude", "codex", "pi", "npm"]);

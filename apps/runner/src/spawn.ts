@@ -31,7 +31,6 @@ import {
 import { currentProviderHomeRunnerMarker, PROVIDER_HOME_RUNNER_MARKER_ENV } from "./provider-home-lease-evidence.js";
 import { spawnWithLinuxCgroup, type LinuxCgroupBoundary, type LinuxCgroupGroup } from "./linux-cgroup.js";
 import { quoteWindowsCmdToken } from "./windows-cmd.js";
-import { windowsPowerShellPath } from "./windows-launched-process.js";
 import {
   attachWslAgentControlBroker,
   WSL_AGENT_CONTROL_PRIVATE_DIR,
@@ -152,9 +151,6 @@ export interface SpawnAgentOptions {
    * subscription session to API billing).
    */
   scrubInheritedEnv?: string[];
-  /** WSL only: where the group leader records its PGID, for a caller that must be able to end the
-   * group even if the launching thread dies. A Linux path that no other launch uses. */
-  wslPidfile?: string;
   /** Native Windows only: bypass cmd.exe when the caller already resolved a real executable. */
   windowsShell?: boolean;
   isolation?: SpawnIsolation;
@@ -704,7 +700,10 @@ export function spawnAgent(opts: SpawnAgentOptions): AgentProcess {
   // to native provider-mode launches so a child cannot outlive either session disposal or a runner
   // owner crash. Explicit container/cloud/WSL boundaries retain their own lifecycle adapters.
   if (isWindows && opts.context?.kind !== "wsl" && !opts.isolation) {
-    const powershell = windowsPowerShellPath();
+    const powershell = win32.join(
+      process.env.SystemRoot || "C:\\Windows",
+      "System32", "WindowsPowerShell", "v1.0", "powershell.exe",
+    );
     if (!existsSync(powershell)) {
       throw new Error("Windows Job isolation requires Windows PowerShell but powershell.exe was not found");
     }
@@ -847,7 +846,7 @@ export function spawnAgent(opts: SpawnAgentOptions): AgentProcess {
     // script text. If setsid is missing we fall back to a plain exec (no pidfile) so
     // launch still works — killTree then degrades to the relay-only kill, like a native
     // shim.
-    const pidfile = opts.wslPidfile ?? `/tmp/wollipog-${process.pid}-${threadId}-${++pgidSeq}.pgid`;
+    const pidfile = `/tmp/wollipog-${process.pid}-${threadId}-${++pgidSeq}.pgid`;
     const innerCommand = file;
     file = "wsl.exe";
     args = buildWslArgs(distro, opts.cwd, pidfile, {
@@ -1433,10 +1432,8 @@ export function killTree(child: AgentProcess): void {
  * host; the real agent (and any children it spawned) run as a Linux process group
  * inside the distro. Read the leader's PGID from the pidfile the launch wrapper wrote,
  * signal the whole group (TERM, then KILL after ~2s), drop the relay, and clean up.
- * Without a relay PID only the group is ended, and the relay follows it. Pass one only while this
- * thread still holds the relay's process handle: Windows can otherwise have reused the PID.
  */
-export function reapWslGroup(reap: WslReapInfo, relayPid?: number): Promise<boolean> {
+function reapWslGroup(reap: WslReapInfo, relayPid: number): Promise<boolean> {
   const { distro, pidfile } = reap;
 
   // Shutdown must be able to wait until the in-distro kill sequence has actually run —
@@ -1452,7 +1449,7 @@ export function reapWslGroup(reap: WslReapInfo, relayPid?: number): Promise<bool
 
   // Drop the Windows-side relay regardless — frees the wsl.exe host and gives a
   // well-behaved agent stdio EOF even if the in-distro kill below can't run.
-  if (relayPid !== undefined) execFile("taskkill", ["/pid", String(relayPid), "/T", "/F"], () => {
+  execFile("taskkill", ["/pid", String(relayPid), "/T", "/F"], () => {
     /* relay may already be gone */
   });
 
@@ -1476,20 +1473,10 @@ export function reapWslGroup(reap: WslReapInfo, relayPid?: number): Promise<bool
       // util-linux `kill` parses the leading-dash PGID as an option and no-ops.
       execFile("wsl.exe", ["-d", distro, "--exec", "kill", "-TERM", "--", `-${pgid}`], () => {
         setTimeout(() => {
-          const reaped = (): void => {
+          execFile("wsl.exe", ["-d", distro, "--exec", "kill", "-KILL", "--", `-${pgid}`], () => {
             resolveReap(true); // KILL delivered — a TERM-trapping agent is reaped; shutdown may proceed
             execFile("wsl.exe", ["-d", distro, "--exec", "rm", "-f", pidfile], () => {
               /* best-effort cleanup */
-            });
-          };
-          execFile("wsl.exe", ["-d", distro, "--exec", "kill", "-KILL", "--", `-${pgid}`], (error) => {
-            if (!error) return reaped();
-            // Usually the group had already ended on TERM. But wsl.exe itself can fail the same way, so
-            // only the distro's own answer counts. Otherwise the pidfile stays for another attempt.
-            execFile("wsl.exe", ["-d", distro, "--exec", "sh", "-c",
-              'env kill -0 $$ && { env kill -0 -- "-$1" 2>/dev/null || echo gone; }', "sh", String(pgid)], (_error, answer) => {
-              if (String(answer).trim() === "gone") reaped();
-              else resolveReap(false);
             });
           });
         }, 2000).unref?.();
