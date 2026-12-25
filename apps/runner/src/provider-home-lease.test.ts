@@ -1250,13 +1250,11 @@ const processRuns = (pid: number) => {
   try { process.kill(pid, 0); return true; } catch (error) { return (error as NodeJS.ErrnoException).code !== "ESRCH"; }
 };
 
-/** Terminates the contender's tree with the real kill and, only once that proves it gone, asks the
- * production check again with a taskkill report naming `member` as the part it could not terminate,
- * as hosted Windows does (#3391). The check then has to decide from the member's real liveness.
- * `member` is spawned by the test, which keeps its handle, so this runs on every platform and
- * nothing is signalled by a reported PID. */
-async function killReportingMember(child: AgentProcess, member: number, reason: string): Promise<boolean> {
-  if (!await killTreeAndWait(child)) return false;
+/** Asks the production check again about a contender whose real tree kill already succeeded, with a
+ * taskkill report naming `member` as the part it could not terminate, as hosted Windows does (#3391).
+ * The check then has to decide from the member's real liveness. `member` is spawned by the test, which
+ * keeps its handle, so this runs on every platform and nothing is signalled by a reported PID. */
+function judgeReportedMember(child: AgentProcess, member: number, reason: string): Promise<boolean> {
   return killWindowsTreeAndWait(child, {
     taskkill(pid, done) {
       done(Object.assign(new Error(`Command failed: taskkill /pid ${pid} /T /F`), { code: 1 }),
@@ -1269,14 +1267,16 @@ async function killReportingMember(child: AgentProcess, member: number, reason: 
 
 test("successor election proves cleanup when taskkill names a member that already exited", async (t) => {
   const parent = ownedSuccessorParent(t);
-  const member = spawn(process.execPath, ["-e", ""], { stdio: "ignore" });
-  await new Promise<void>((resolve, reject) => { member.once("error", reject); member.once("close", () => resolve()); });
   const killed: string[] = [];
   await assert.rejects(runSuccessorElectionRace(t, {
     fault: "hang-before-ready", readinessMs: 1_000, cleanupGraceMs: 50,
-    killTreeForTest(child, contender) {
+    async killTreeForTest(child, contender) {
       killed.push(contender);
-      return killReportingMember(child, member.pid!, "There is no running instance of the task.");
+      if (!await killTreeAndWait(child)) return false;
+      // Exits just before it is judged, so another process has little time to reuse its PID.
+      const member = spawn(process.execPath, ["-e", ""], { stdio: "ignore" });
+      await new Promise<void>((resolve, reject) => { member.once("error", reject); member.once("close", () => resolve()); });
+      return judgeReportedMember(child, member.pid!, "There is no running instance of the task.");
     },
   }), (error: Error) => {
     assert.match(error.message, /^contender readiness timed out; \[/);
@@ -1295,12 +1295,16 @@ for (const { peerKill, answer, cleanup } of [
     const parent = ownedSuccessorParent(t);
     const survivor = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
     const survivorClosed = new Promise<boolean>((resolve) => survivor.once("close", () => resolve(true)));
+    let realKill: Promise<boolean> | undefined;
     let unkilled: AgentProcess | undefined;
     try {
       await assert.rejects(runSuccessorElectionRace(t, {
         fault: "hang-before-ready", readinessMs: 1_000, cleanupGraceMs: 50,
-        killTreeForTest(child, contender) {
-          if (contender === "contender-a") return killReportingMember(child, survivor.pid!, "Access is denied.");
+        async killTreeForTest(child, contender) {
+          if (contender === "contender-a") {
+            realKill = killTreeAndWait(child);
+            return await realKill && judgeReportedMember(child, survivor.pid!, "Access is denied.");
+          }
           unkilled = child;
           return answer();
         },
@@ -1320,11 +1324,13 @@ for (const { peerKill, answer, cleanup } of [
       assert.equal(JSON.parse(readFileSync(join(parent, root, "contenders.json"), "utf8")).contenders.length, 2);
     } finally {
       survivor.kill("SIGKILL");
-      const reaped = await Promise.all([
-        boundedTreeKill(survivorClosed), unkilled ? boundedTreeKill(killTreeAndWait(unkilled)) : true,
+      const [survivorGone, firstTreeGone, peerTreeGone] = await Promise.all([
+        boundedTreeKill(survivorClosed), realKill && boundedTreeKill(realKill), unkilled && boundedTreeKill(killTreeAndWait(unkilled)),
       ]);
-      // Without this proof the root stays, like any other unproved cleanup.
-      assert.deepEqual(reaped, [true, true], "the test reaps the processes it left running");
+      // Contender A's own kill must have succeeded too, or its failure would pass for the scripted
+      // one. Without all three proofs the root stays, like any other unproved cleanup.
+      assert.deepEqual({ survivorGone, firstTreeGone, peerTreeGone },
+        { survivorGone: true, firstTreeGone: true, peerTreeGone: true }, "every process this test used is proved gone");
       for (const name of readdirSync(parent)) rmSync(join(parent, name), SUCCESSOR_ROOT_REMOVAL);
     }
   });
