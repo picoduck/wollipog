@@ -73,9 +73,10 @@ build after every test had passed, and a cancelled job names no step. The work i
 - `checks` (**Typecheck & Bundles**) keeps typecheck, the Node engine boundaries, delegated
   containment and the bundles, about five minutes.
 - `unit` (**Unit Tests (1)**, **(2)**, **(3)**, **(4)**) runs one shard each of the same planned
-  suite. `scripts/node-test-plan.mjs` deals the cost-ordered plan back and forth across the
-  shards, so every discovered file runs in exactly one shard and the measured long files
-  spread evenly. Each shard installs the video decoder it needs; `fail-fast` is off.
+  suite. `scripts/node-test-plan.mjs` assigns measured files to the least-loaded shard
+  in descending cost order and independently distributes unmeasured files evenly. Every
+  discovered file runs in exactly one shard. Each shard installs the video decoder it
+  needs; `fail-fast` is off.
 
 Coverage is unchanged: each shard runs the same discovery and plan as `pnpm test:ci`, and
 `scripts/node-test-plan.test.mjs` proves the shards are disjoint and their union is the
@@ -91,7 +92,7 @@ Every `run:` step in these two jobs has its own `timeout-minutes`, and the job b
 covers all of those bounds at once, both decoder install attempts included, plus five
 minutes for the pinned setup actions. A step that overruns therefore fails under its own
 name before the job budget can cancel the job. The **Unit Tests** step allows 18 minutes
-against about eleven expected with four shards ([timing evidence](ci-node-shards-2026-11-10.md)).
+with four shards ([balance and timing evidence](ci-node-shards-2026-12-25.md)).
 The **Typecheck & Bundles** job allows 38 minutes, and each **Unit Tests** shard allows
 50 minutes. To add a shard, extend
 the matrix list and the `/4` denominators together. The workflow contract test requires
