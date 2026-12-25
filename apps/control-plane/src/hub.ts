@@ -1257,6 +1257,7 @@ export class Hub {
         indefiniteSessionReminders: true,
         worktreeSetupConfig: true,
         renameProjectLocations: true,
+        evidenceLinkValidation: true,
         orchestratorRole: true,
         sessionRoleConversion: true,
       },

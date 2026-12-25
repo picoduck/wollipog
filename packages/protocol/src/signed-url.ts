@@ -226,7 +226,7 @@ function percentDecoded(text: string): string {
 }
 
 /** A link's address, before its `?`, and the parts of its query as they are written, split where the URL
- * parser splits them: at `&` only. A part that names another link has that link's `?` to split at too. */
+ * parser splits them: at `&` only. A part that names another link has the first `?` of that link to split at too. */
 interface LinkParts {
   address: string;
   parts: string[];
@@ -237,9 +237,17 @@ function linkParts(link: string): LinkParts {
   const text = unescaped(link);
   const question = text.indexOf("?");
   const parts = question < 0 ? [] : text.slice(question + 1).split("&").flatMap((part) => {
-    const nested = part.search(/https?:/iu);
-    const inner = nested < 0 ? -1 : part.indexOf("?", nested);
-    return inner < 0 ? [part] : [part.slice(0, inner), ...part.slice(inner + 1).split("?")];
+    const split: string[] = [];
+    let from = 0;
+    let nested = false;
+    for (const { 0: found, index } of part.matchAll(/https?:|\?/giu)) {
+      if (nested && found === "?") {
+        split.push(part.slice(from, index));
+        from = index + 1;
+      }
+      nested = found !== "?";
+    }
+    return [...split, part.slice(from)];
   });
   return {
     address: question < 0 ? text : text.slice(0, question),
@@ -302,12 +310,21 @@ function namesGcs(text: string, joined: boolean): boolean {
   });
 }
 
-/** What stands for an unfinished link's address that is too long to hold: with two slashes before its host,
- * or else its end and the one thing about the rest that its query is judged by. */
-function shortAddress(address: string): string {
-  const short = address.replace(/^(https?:)[\\/]+/iu, "$1//");
-  if (short.length <= OPEN_LINK_LIMIT) return short;
-  return (namesGcs(unescaped(address), true) ? "https://storage.googleapis.com/" : "https://-/") + address.slice(-TAIL_LENGTH);
+/** What stands for the address of an unfinished link that is too long to hold: the same without its escapes
+ * and repeated slashes, or else its end and the one thing about the rest that its query is judged by. Null when
+ * the host is too long to be known yet. */
+function shortAddress(address: string): string | null {
+  const unfinished = /'?(?:\\+(?:u[0-9a-f]{0,3})?)?$/iu.exec(address.slice(-TAIL_LENGTH))![0];
+  // What would end the link once its escape is undone may not do so here.
+  const read = unescaped(address.slice(0, address.length - unfinished.length))
+    .replace(new RegExp(`[${LINK_ENDS}']`, "gu"), "-").replace(/(https?:)[\\/]+/giu, "$1//");
+  if (read.length <= OPEN_LINK_LIMIT) return read + unfinished;
+  // Only the last of the links joined in it can have a host that still goes on.
+  const last = [...read.matchAll(/https?:/giu)].at(-1)!.index;
+  const known = /^https?:[\\/]*[^\\/?#]+[\\/?#]/iu.test(read.slice(last));
+  if (!known && read.length - last > OPEN_LINK_LIMIT) return null;
+  const end = known ? read.slice(-TAIL_LENGTH) : read.slice(last - 1);
+  return (namesGcs(read, true) ? "https://storage.googleapis.com/" : "https://-/") + end + unfinished;
 }
 
 /** Whether a link's query authorizes a request. */
@@ -350,7 +367,7 @@ export function signedLinkHasRawCharacter(uri: string): boolean {
 const LINK_ENDS = "\\s\"<>`\\u0000-\\u001f";
 const ESCAPED_LINK_ENDS = "0[0-9a-f]|1[0-9a-f]|20|22|3c|3e|60";
 /** A single quote belongs to a link only in the middle, so a shell-quoted link ends at its quote. */
-const AFTER_INNER_QUOTE = "(?:[\\w&%;=.~-]|\\\\+u0026)";
+const AFTER_INNER_QUOTE = "(?:[\\w&%;=.~-]|\\\\+u00(?:2[56de]|3[0-9bd]|[46][1-9a-f]|[57][0-9a]|5f|7e))";
 const INNER_QUOTE = `'(?=${AFTER_INNER_QUOTE})`;
 /** A link's scheme and everything before its query, in any spelling {@link parseUrl} may take: slashes after
  * the scheme can be missing, and a backslash reads as one. Escapes that JSON, a shell or Markdown writes
@@ -451,9 +468,6 @@ export interface StreamLink {
   rest: string;
 }
 
-/** The first `length` characters of a link's query, which are held back. */
-export interface HeldQuery { link: StreamLink; length: number }
-
 /** A link known to be signed. */
 const SIGNED: StreamLink = Object.freeze({ signed: true, rest: REDACTED_QUERY });
 
@@ -464,7 +478,7 @@ export interface QueryPart extends QuerySpan { of: StreamLink }
  * {@link redactSignedUrls} for one stream of text that may be cut anywhere, including inside a link, a
  * parameter name or an escape. The query of a link that may still go on is held back until the link ends
  * or proves to be signed, so none of a signed query is ever returned. A query that outgrows
- * `OPEN_LINK_LIMIT` before that is replaced as if it were signed.
+ * `OPEN_LINK_LIMIT` before that is replaced as if it were signed, and so is the rest of a link whose host does.
  */
 export class SignedUrlStreamRedactor {
   /** The unfinished link that ended the previous piece, of which `returned` characters were returned. */
@@ -485,9 +499,9 @@ export class SignedUrlStreamRedactor {
     return this.current;
   }
 
-  /** The link whose query is being held back because it may still prove to be signed, and how much of it is. */
-  get held(): HeldQuery | null {
-    return this.current && this.open.length > this.returned ? { link: this.current, length: this.open.length - this.returned } : null;
+  /** The link whose query is being held back because it may still prove to be signed. */
+  get held(): StreamLink | null {
+    return this.open.length > this.returned ? this.current : null;
   }
 
   push(piece: string): string {
@@ -534,20 +548,28 @@ export class SignedUrlStreamRedactor {
     const span = querySpan(link);
     if (!span) {
       output += link.slice(returned);
-      this.open = link.length > OPEN_LINK_LIMIT ? shortAddress(link) : link;
-      this.returned = this.open.length;
+      const open = link.length > OPEN_LINK_LIMIT ? shortAddress(link) : link;
+      if (open === null) return output + this.startDropping("");
+      this.open = open;
+      this.returned = open.length;
       return output;
     }
     output += link.slice(returned, span.start);
-    if (carriesCredential(link.slice(0, span.end)) || link.length - span.start > OPEN_LINK_LIMIT) {
-      this.dropping = true;
-      Object.assign(this.current!, { signed: true, rest: REDACTED_QUERY });
-      return output + REDACTED_QUERY + this.drop(link.slice(span.start));
+    const address = link.length > 2 * OPEN_LINK_LIMIT ? shortAddress(link.slice(0, span.start)) : link.slice(0, span.start);
+    if (address === null || carriesCredential(link.slice(0, span.end)) || link.length - span.start > OPEN_LINK_LIMIT) {
+      return output + this.startDropping(link.slice(span.start));
     }
     this.note(link, span.start, openLinkEnd(link), this.current!);
-    this.open = link.length > 2 * OPEN_LINK_LIMIT ? shortAddress(link.slice(0, span.start)) + link.slice(span.start) : link;
+    this.open = address + link.slice(span.start);
     this.returned = span.start - (link.length - this.open.length);
     return output;
+  }
+
+  /** The current link is, or counts as, signed: `rest` of it is left out, and so is what still comes. */
+  private startDropping(rest: string): string {
+    this.dropping = true;
+    Object.assign(this.current!, { signed: true, rest: REDACTED_QUERY });
+    return REDACTED_QUERY + this.drop(rest);
   }
 
   private drop(piece: string): string {

@@ -2348,6 +2348,11 @@ unsigned link to a public storage object can no longer be approved: deny it, and
 as a Session artifact or behind a signed link. A decision that was already approved is still consumed
 with its unchanged snapshot, and no stored snapshot or digest changes.
 
+The control plane tells the web client that it judges links (`evidenceLinkValidation` among the
+capabilities it sends on every connection). The review card judges them only then. Beside an older
+control plane, which takes such an item as reviewed, the card offers every link as it did before,
+also in a tab that stayed open while the control plane was rolled back.
+
 A denial records which items were unavailable when it was made (`evidenceUnavailable`: evidence ids
 with `no_authorization` or `expired`) on the decision and in audit, whoever denied it. The requester's
 outcome message and Decision History state it as a fact at that time, never as the reason for the
@@ -2361,23 +2366,28 @@ of the link with `?[redacted]`. In output that is still arriving, an unfinished 
 back until the link ends or proves to be signed. A link counts as signed when a parameter of its query,
 or of a link inside one of its values, holds a signature; an encoded value that only mentions one is
 ordinary text. A signature is found in every spelling the server takes for a new evidence link
-(`https:host/…`). In other text, a link ends at raw whitespace, so one wrapped across lines is cut at the
-break, at a quote, and in its query at a raw backslash; a signature after that is not found.
+(`https:host/…`), also when JSON wrote its slashes, host or query in `\u` escapes; the letters of
+`https:` themselves have to be there. In other text, a link ends at raw whitespace, so one wrapped
+across lines is cut at the break, at a quote, and in its query at a raw backslash; a signature after
+that is not found.
 
 An ACP agent can read terminal output that holds only a part of a signed link, because the output limit
 cut it off or the command's other output stream printed in the middle of it, and copy that part into a
 tool call. Nothing in the part shows what it is, so the runner does not look for it. Once a read handed
 out such a part, the text and titles of tool calls are recorded without any run of 16 or more characters
 that are not whitespace ("…"), until that ACP session ends. A link that is still being printed counts as
-signed until it is decided, and for good if its terminal is released first; so does one whose query is
-longer than 16,384 characters. The limits: a part shorter than 16 characters is kept; long paths, hashes
-and plain links are left out too for the rest of that session; and a session loaded again later starts
+signed until it is decided, and for good if its terminal is released first; so does one whose query, or
+whose host before it is complete, is longer than 16,384 characters. The limits: a part shorter than 16
+characters is kept; long paths, hashes and plain links are left out too for the rest of that session;
+and a session loaded again later starts
 without the rule, although the agent may still remember the part. Recorded terminal output, diffs and
 approval requests are not affected, nor is what the agent receives.
 
-A query that terminal output held back is recorded once, when it is known. If the command ended there, the
+A query that terminal output held back is recorded when it is known. If the command ended there, the
 link was ordinary, unless it shows that a signature was coming. If the terminal was released or the session
-stopped first, "…" stands for the query.
+stopped first, "…" stands for the query. New terminal output is left out of the record only when the tool
+call's stored text already has it exactly as it would be recorded. So output around a link that was
+unfinished at a read, or that is signed, can be recorded twice: in the tool call and as output.
 
 A link that an agent shortened itself before reporting it can't be recognized, and one that a tool call
 in progress cut off before anything showed a signature was coming keeps the parameters it has so far. What

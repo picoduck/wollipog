@@ -6013,3 +6013,16 @@ test("Codex commands and output are stored without a signed link's query (#1329)
   assert.equal((h.events[0] as { title: string }).title, "$ curl -o shot.png 'https://made-up-bucket.example/shot.png?[redacted]'");
   assert.ok((h.events[2] as { text: string }).text.endsWith("https://made-up-bucket.example/shot.png?[redacted] done"));
 });
+
+test("a Codex agent's title is stored without a signed link's query, wherever it is cut (#1329)", () => {
+  const link = "https://b.s3.amazonaws.com/a.png?AWSAccessKeyId=MADEUPKEY&Expires=1800000000&Signature=made0up0secret";
+  for (let before = 0; before < 80; before += 5) {
+    const h = makeHarness();
+    h.onItem({ type: "collabAgentToolCall", id: "spawn", tool: "spawnAgent", status: "completed", prompt: `${"x".repeat(before)} ${link}`,
+      senderThreadId: "root", receiverThreadIds: ["child"], agentsStates: {} }, true);
+    const titles = h.events.flatMap((event) => event.kind === "tool_call" ? [event.title] : []);
+    assert.equal(titles.length, 1);
+    assert.ok(titles[0]!.startsWith("Agent: "));
+    assert.doesNotMatch(titles[0]!, /AWSAccessKeyId|MADEUPKEY|Expires|secret/u, `${before} before the link`);
+  }
+});

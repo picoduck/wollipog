@@ -683,6 +683,13 @@ for (const viewport of [
       await expect.poll(() => page.evaluate(() => window.__WOLLIPOG_REQUEST_SURFACES_E2E__.submissions().length)).toBe(1);
     });
 
+    test("beside a control plane that doesn't judge links, every link is offered as before", async ({ page }) => {
+      await openReview(page, "links=mixed&linkValidation=0");
+      await expect(page.locator(".ev-tile").getByRole("link", { name: "Open Link" })).toHaveCount(3);
+      await expect(page.locator(".ev-blocked-label")).toHaveCount(0);
+      await expect(footNote(page)).not.toContainText("unavailable");
+    });
+
     test("the panel has room for the whole reason, shown once", async ({ page }) => {
       await page.goto("/request-surfaces-e2e.html?scenario=descendants&links=mixed");
       await page.locator("header.session-bar .session-status-button").click();

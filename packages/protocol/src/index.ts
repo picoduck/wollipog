@@ -13275,6 +13275,9 @@ export interface UiSnapshotMessage {
     worktreeSetupConfig?: boolean;
     /** PATCH /api/projects/:id/locations/:locationId renames a Location within its Project. */
     renameProjectLocations?: boolean;
+    /** The control plane judges evidence links itself: it refuses an unusable one in a new request and at
+     * approval. A review card judges them only then (#1329). */
+    evidenceLinkValidation?: boolean;
     /** Session creation accepts `role` independently of the provider permission mode. */
     orchestratorRole?: boolean;
     sessionRoleConversion?: boolean;

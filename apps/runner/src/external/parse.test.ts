@@ -485,3 +485,24 @@ test("an imported transcript stores tool calls and results without a signed link
     assert.ok(JSON.stringify(tools).includes("shot.png?[redacted]"), provider);
   }
 });
+
+test("every imported tool title loses a signed link's query before it is shortened (#1329)", () => {
+  const line = (entry: object) => JSON.stringify(entry);
+  const piSession = line({ type: "session", version: 1, id: "import", cwd: "/repo" });
+  const claude = (name: string, input: object) => parseClaudeTranscript(line({ type: "assistant", message: { role: "assistant", content: [{ type: "tool_use", id: "t", name, input }] } }));
+  const codex = (name: string, args: object) => parseCodexTranscript(line({ type: "response_item", payload: { type: "function_call", call_id: "t", name, arguments: line(args) } }));
+  const pi = (message: object) => parsePiTranscript(`${piSession}\n${line({ type: "message", id: "m", message })}`);
+  for (let before = 0; before < 130; before += 6) {
+    const said = `${"x".repeat(before)} https://b.s3.amazonaws.com/a.png?AWSAccessKeyId=MADEUPKEY&Expires=1800000000&Signature=made0up0secret`;
+    const imports = [claude("Bash", { command: said }), claude("Read", { file_path: said }), codex("shell", { command: said }), codex("read", { path: said }),
+      pi({ role: "assistant", content: [{ type: "toolCall", id: "t", name: "bash", arguments: { command: said } }] }),
+      pi({ role: "assistant", content: [{ type: "toolCall", id: "t", name: "read", arguments: { path: said } }] }),
+      pi({ role: "bashExecution", command: said, output: "", exitCode: 0 })];
+    for (const [index, events] of imports.entries()) {
+      const titles = events.flatMap((event) => event.kind === "tool_call" ? [event.title] : []);
+      assert.equal(titles.length, 1, `import ${index}`);
+      assert.match(titles[0]!, /x|https/u);
+      assert.doesNotMatch(titles[0]!, /AWSAccessKeyId|MADEUPKEY|Expires|secret/u, `import ${index}, ${before} before the link`);
+    }
+  }
+});

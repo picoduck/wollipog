@@ -261,7 +261,7 @@ test("a stream without a signed link is returned exactly as it arrived", () => {
 test("a stream holds back a query until its link ends, and says so", () => {
   const redactor = new SignedUrlStreamRedactor();
   assert.equal(redactor.push("see https://captures.example/a?versionId=1"), "see https://captures.example/a?");
-  assert.deepEqual(redactor.held, { link: { signed: null, rest: "" }, length: "versionId=1".length });
+  assert.deepEqual(redactor.held, { signed: null, rest: "" });
   assert.equal(redactor.push(" next"), "versionId=1 next");
   assert.equal(redactor.held, null);
   assert.equal(redactor.push("https://captures.example/a?q=1"), "https://captures.example/a?");
@@ -310,13 +310,24 @@ test("a stream says what became of the link it stopped in, to those who took it 
     redactor.push(link);
     const held = redactor.held!;
     redactor.push(rest);
-    assert.deepEqual(held.link, { signed, rest: query }, rest);
+    assert.deepEqual(held, { signed, rest: query }, rest);
   }
   const ended = new SignedUrlStreamRedactor();
   ended.push(link);
   const held = ended.held!;
   ended.flush();
-  assert.deepEqual(held.link, { signed: false, rest: "versionId=1" });
+  assert.deepEqual(held, { signed: false, rest: "versionId=1" });
+});
+
+test("a link in a value has one query, and a question mark in it is only data", () => {
+  for (const link of ["https://docs.example/open?to=https://docs.example/search?q=example?sig=name",
+    "https://docs.example/open?to=https%3A%2F%2Fdocs.example%2Fsearch%3Fq%3Dexample%3Fsig%3Dname"]) {
+    assert.equal(redactSignedUrls(`see ${link} now`), `see ${link} now`);
+  }
+  for (const value of ["https://b.example/x?sig=made0up0secret", "https://b.example/x?to=https://c.example/?sig=made0up0secret",
+    "https://b.example/x?q=1&sig=made0up0secret"]) {
+    assert.equal(redactSignedUrls(`https://docs.example/open?to=${value} now`), "https://docs.example/open?[redacted] now", value);
+  }
 });
 
 test("what follows a link's fragment is judged by itself", () => {
@@ -375,6 +386,30 @@ test("links are read in time linear in their length", () => {
     new SignedUrlStreamRedactor().push(text);
   }
   assert.ok(performance.now() - started < 5_000, `${performance.now() - started} ms`);
+});
+
+test("an unfinished address that is longer than what is held keeps its host, or its link counts as signed", () => {
+  const pieces = (text: string, size: number) => {
+    const stream = new SignedUrlStreamRedactor();
+    let out = "";
+    for (let at = 0; at < text.length; at += size) out += stream.push(text.slice(at, at + size));
+    return out + stream.flush();
+  };
+  const token = "?access_token=made0up0secret";
+  const inEscapes = (text: string, backslashes: string) => [...text].map((c) => `${backslashes}u${c.charCodeAt(0).toString(16).padStart(4, "0")}`).join("");
+  const gcs = "storage.googleapis.com";
+  for (const backslashes of ["\\", "\\\\"]) {
+    for (const address of [`https:${inEscapes("/".repeat(3500), backslashes)}${gcs}/b`,
+      `https://${inEscapes(`${"a.".repeat(1900)}${gcs}`, backslashes)}/b`, `https://docs.example/](https:${inEscapes("/".repeat(3500), backslashes)}${gcs}/b`,
+      `https://docs.example/${"x".repeat(17_000)}/](https://${gcs}/b`]) {
+      for (const size of [500, 1777, 9000]) assert.equal(pieces(`${address}${token} end`, size), `${address}?[redacted] end`, `${address.slice(0, 40)} ${size}`);
+      const ordinary = `${address.replaceAll(gcs, "docs.example").replaceAll(inEscapes(gcs, backslashes), "docs.example")}${token} end`;
+      for (const size of [500, 1777, 9000]) assert.equal(pieces(ordinary, size), ordinary);
+    }
+  }
+  // No link a request accepts is this long.
+  const endless = pieces(`https://${"a.".repeat(20_000)}${gcs}/b${token} end`, 1000);
+  assert.ok(endless.endsWith("[redacted] end") && !endless.includes("secret"));
 });
 
 test("an endless address is read once, not once for each scheme in it", () => {

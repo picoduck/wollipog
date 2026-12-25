@@ -10,6 +10,7 @@ import {
   type DescendantRequestView,
   type PendingApproval,
   type SessionView,
+  type UiSnapshotMessage,
   type AutomationCreationSnapshot,
   type CampaignRecoveryDecisionSnapshot,
   type CampaignRepositoryAdditionSnapshot,
@@ -45,7 +46,9 @@ import { SessionStatusButton } from "../components/SessionStatusButton.js";
 import { useDismissiblePopover } from "../components/interactions.js";
 import type { RightPanelMode } from "../right-panel.js";
 import { sessionStatusSummary } from "../status-meta.js";
+import { StoreProvider } from "../store.js";
 import type { TimelineItem } from "../timeline.js";
+import { UI_SOCKET_OPEN, type UiConnectionRuntime, type UiSocket } from "../ui-transport.js";
 import "../styles.css";
 
 declare global {
@@ -93,8 +96,29 @@ let failNextDecision = false;
 // `links` shows links that can't be opened (#1329), judged at EVIDENCE_LINKS_NOW, so the page's clock
 // must be set to it: `mixed` (a signed link, an unsigned one, an expired one and a screenshot),
 // `unavailable` (one unsigned link) or `stress` (`mixed` three times over, with long evidence ids).
-// Hosts and signatures are made up and never requested.
+// Hosts and signatures are made up and never requested. With `linkValidation=0` the control plane is
+// an older one that does not judge links, and neither does the card.
 const linkMode = query.get("links");
+class LinkSocket implements UiSocket {
+  readonly readyState = UI_SOCKET_OPEN;
+  onopen: (() => void) | null = null;
+  onmessage: ((event: { data: string }) => void) | null = null;
+  onclose: ((event: { code: number }) => void) | null = null;
+  onerror: (() => void) | null = null;
+  constructor() {
+    queueMicrotask(() => {
+      this.onopen?.();
+      this.onmessage?.({ data: JSON.stringify({ type: "snapshot", runners: [], boxes: [], sessions: [], capabilities: {
+        sessionSubscriptionsV2: false, boundedDelivery: false, paginatedSessionHistory: false,
+        ...(query.get("linkValidation") === "0" ? {} : { evidenceLinkValidation: true }) } } as unknown as UiSnapshotMessage) });
+    });
+  }
+  send() {}
+  close() {}
+}
+const linkConnection: UiConnectionRuntime = {
+  instanceId: "request-surfaces-links", runtimeKey: "request-surfaces-links", createSocket: () => new LinkSocket(), close() {},
+};
 const EVIDENCE_LINKS_NOW = Date.UTC(2026, 0, 2, 12);
 const evidenceCount = linkMode ? { mixed: 4, unavailable: 1, stress: 12 }[linkMode]!
   : Number(new URLSearchParams(window.location.search).get("items")) || 8;
@@ -1546,4 +1570,6 @@ window.__WOLLIPOG_REQUEST_SURFACES_E2E__ = {
   addRequest: (kind) => addRequest(kind),
 };
 
-void prepareArtifacts().then(() => createRoot(document.getElementById("root")!).render(<FeedbackProvider><Fixture /></FeedbackProvider>));
+void prepareArtifacts().then(() => createRoot(document.getElementById("root")!).render(<FeedbackProvider>
+  {linkMode ? <StoreProvider connection={linkConnection}><Fixture /></StoreProvider> : <Fixture />}
+</FeedbackProvider>));

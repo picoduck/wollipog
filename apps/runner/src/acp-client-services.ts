@@ -10,7 +10,7 @@ import type {
   TerminalOutputResponse,
   WaitForTerminalExitResponse,
 } from "@agentclientprotocol/sdk";
-import { SignedUrlStreamRedactor, signedQuerySpans, type AgentContext, type HeldQuery, type QueryPart, type StreamLink } from "@wollipog/protocol";
+import { SignedUrlStreamRedactor, signedQuerySpans, type AgentContext, type QueryPart, type StreamLink } from "@wollipog/protocol";
 import { quote } from "shell-quote";
 import { runContextCommand } from "./context-command.js";
 import { sensitiveEnvironmentName } from "./env-security.js";
@@ -288,6 +288,7 @@ class OutputTail {
   cursor = 0;
   truncated = false;
   private bytes = 0;
+  private late = 0;
   /** How much text there was, in characters. */
   private length = 0;
 
@@ -298,18 +299,22 @@ class OutputTail {
     return this.length - this.text.length;
   }
 
-  append(text: string): void {
+  /** `late` bytes of `text` were printed earlier and held back until now. The longest of those, from each
+   * of the two streams, don't count toward the limit, so they push out nothing that was printed since. */
+  append(text: string, late = 0): void {
     if (!text) return;
+    this.late = Math.max(this.late, 2 * late);
+    const limit = this.limit + this.late;
     this.length += text.length;
     const added = Buffer.byteLength(text, "utf8");
     this.cursor = Math.min(Number.MAX_SAFE_INTEGER, this.cursor + added);
-    if (this.bytes + added <= this.limit) {
+    if (this.bytes + added <= limit) {
       this.text += text;
       this.bytes += added;
       return;
     }
     const bytes = Buffer.from(this.text + text, "utf8");
-    let start = bytes.length - this.limit;
+    let start = bytes.length - limit;
     while (start < bytes.length && (bytes[start]! & 0xc0) === 0x80) start += 1;
     this.text = bytes.subarray(start).toString("utf8");
     this.bytes = bytes.length - start;
@@ -450,9 +455,9 @@ export class AcpTerminalService {
     };
   }
 
-  /** The output as the transcript stores it. It stops in each query `held`, whose link may still prove
+  /** The output as the transcript stores it. It stops in the query of each link `held`, which may still prove
    * to be signed; that query follows once it can be told. */
-  recorded(sessionId: string, terminalId: string): { output: string; truncated: boolean; cursor: number; held: HeldQuery[] } {
+  recorded(sessionId: string, terminalId: string): { output: string; truncated: boolean; cursor: number; held: StreamLink[] } {
     const { recorded, redactors } = this.get(sessionId, terminalId);
     return { output: recorded.text, truncated: recorded.truncated, cursor: recorded.cursor,
       held: OUTPUT_STREAMS.flatMap((stream) => redactors[stream].held ?? []) };
@@ -571,7 +576,8 @@ export class AcpTerminalService {
       const tail = decoder.end();
       if (!this.terminals.has(id)) return;
       if (tail) this.append(terminal, tail, name);
-      terminal.recorded.append(terminal.redactors[name].flush());
+      const held = terminal.redactors[name].flush();
+      terminal.recorded.append(held, Buffer.byteLength(held, "utf8"));
     })().catch(() => {});
   }
 
@@ -579,7 +585,8 @@ export class AcpTerminalService {
     const { output, recorded, redactors, signedParts } = terminal;
     const before = output.start + output.text.length;
     output.append(text);
-    recorded.append(redactors[stream].push(text));
+    const told = redactors[stream].push(text);
+    recorded.append(told, Buffer.byteLength(told, "utf8") - Buffer.byteLength(text, "utf8"));
     for (const { start, end, of } of redactors[stream].parts) {
       const last = signedParts.at(-1);
       if (last?.of === of && last.end === before + start) last.end = before + end;

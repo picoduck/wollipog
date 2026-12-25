@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { evidenceItemProblem, evidenceLinkExpiry, parseEvidenceLink, type EvidenceLinkProblem, type PendingApproval, type WorkflowDecisionView } from "@wollipog/protocol";
 import { useInstanceScope } from "../../instance-scope.js";
+import { useOptionalStoreSelector } from "../../store.js";
 import {
   clearEvidenceReviewDraft,
   loadEvidenceReviewDraft,
@@ -66,17 +67,18 @@ const MAX_TIMER_DELAY_MS = 2 ** 31 - 1;
 
 /** Renders again when the next of these links expires, and when a page whose timers slept is shown
  * again, so an open card never offers a link that stopped working (#1329). */
-function useEvidenceLinkClock(evidence: readonly EvidenceItem[], identity: string | undefined): void {
-  const [judged, setJudged] = useState(0);
+function useEvidenceLinkClock(evidence: readonly EvidenceItem[], identity: string | undefined, judged: boolean): void {
+  const [renders, setRenders] = useState(0);
   const renderedAt = Date.now();
   useEffect(() => {
+    if (!judged) return;
     const now = Date.now();
     const upcoming = evidence.flatMap((item) => {
       const expiresAt = isArtifactBackedEvidence(item) || !item.uri ? null : evidenceLinkExpiry(item.uri);
       return expiresAt !== null && expiresAt > renderedAt ? [expiresAt] : [];
     });
     if (upcoming.length === 0) return;
-    const again = () => setJudged((count) => count + 1);
+    const again = () => setRenders((count) => count + 1);
     const next = Math.min(...upcoming);
     // It expired between the render on screen and this effect.
     if (next <= now) return again();
@@ -88,7 +90,7 @@ function useEvidenceLinkClock(evidence: readonly EvidenceItem[], identity: strin
     };
   // The evidence of one digest never changes.
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [identity, judged]);
+  }, [identity, judged, renders]);
 }
 
 type EvidenceKind = "Screenshot" | "Recording" | "File" | "Link";
@@ -147,6 +149,9 @@ export interface EvidenceReview {
   title: string;
   names: Map<string, string>;
   state: (item: EvidenceItem) => EvidenceItemState;
+  /** Why an item's link can't be opened now. Null for a usable one, and always when the control plane
+   * doesn't judge links itself: an older one takes such an item as reviewed, and so does the card then. */
+  linkProblem: (item: EvidenceItem) => EvidenceLinkProblem | null;
   reviewed: (item: EvidenceItem) => boolean;
   setReviewed: (evidenceId: string, checked: boolean) => void;
   /** A link-only item's link was activated in this browser: only then may it be marked Reviewed. */
@@ -194,10 +199,12 @@ export function useEvidenceReview(sessionId: string, request: PendingApproval): 
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [request.requestId, decision?.resourceDigest, instanceScope, sessionId]);
 
-  useEvidenceLinkClock(evidence, decision?.resourceDigest);
+  const judged = useOptionalStoreSelector((store) => store.evidenceLinkValidationSupported) === true;
+  const linkProblem = (item: EvidenceItem) => judged ? evidenceItemProblem(item, Date.now()) : null;
+  useEvidenceLinkClock(evidence, decision?.resourceDigest, judged);
   // A mark or an opened link never outlives a link that stopped working (#1329). The ids are joined
   // only to compare them between renders.
-  const unavailable = JSON.stringify(evidence.filter((item) => evidenceItemProblem(item, Date.now())).map((item) => item.evidenceId));
+  const unavailable = JSON.stringify(evidence.filter(linkProblem).map((item) => item.evidenceId));
   useEffect(() => {
     const ids = JSON.parse(unavailable) as string[];
     if (!decision || ids.length === 0) return;
@@ -218,7 +225,7 @@ export function useEvidenceReview(sessionId: string, request: PendingApproval): 
     if (!isArtifactBackedEvidence(item)) {
       // A link-only item is reviewed by opening its link; one with no link has nothing to review.
       if (!item.uri) return "blocked";
-      if (evidenceItemProblem(item, Date.now())) return "unavailable";
+      if (linkProblem(item)) return "unavailable";
       return openedIds.includes(item.evidenceId) ? "reviewable" : "waiting";
     }
     if (!isRenderableEvidence(item)) return "blocked";
@@ -247,6 +254,7 @@ export function useEvidenceReview(sessionId: string, request: PendingApproval): 
       : evidence.length > 0 ? evidenceReviewTitle(evidence) : request.title,
     names: evidenceItemNames(evidence),
     state,
+    linkProblem,
     reviewed,
     setReviewed: (evidenceId, checked) => setReviewedIds((current) => {
       const next = checked
@@ -293,7 +301,7 @@ function EvidenceTile({ review, item, viewer }: { review: EvidenceReview; item: 
   const name = review.names.get(item.evidenceId) ?? item.evidenceId;
   const state = review.state(item);
   const linkOnly = !isArtifactBackedEvidence(item);
-  const problem = state === "unavailable" ? evidenceItemProblem(item, Date.now()) : null;
+  const problem = state === "unavailable" ? review.linkProblem(item) : null;
   // A blocked item has no mark at all: nothing it could show would make it reviewable here. An
   // artifact still loading has none yet either; a link-only item shows its mark disabled until
   // its link is opened, which is what it waits on.

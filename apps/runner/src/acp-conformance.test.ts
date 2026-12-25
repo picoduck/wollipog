@@ -7,7 +7,7 @@ import { PassThrough } from "node:stream";
 import { fileURLToPath } from "node:url";
 import test, { type TestContext } from "node:test";
 import type { AgentCapabilities, SessionConfig, SessionEventPayload } from "@wollipog/protocol";
-import { AcpClient, isAgentAuthRequiredError } from "./acp.js";
+import { AcpClient, isAgentAuthRequiredError, terminalOutputDelta } from "./acp.js";
 import { negotiateAcpInitialize } from "./acp-contract.js";
 import { withoutSignedQueries } from "./tool-event-redaction.js";
 import { AcpDriver } from "./drivers/acp-driver.js";
@@ -1422,7 +1422,7 @@ test("releasing a terminal adds only the held query when the other stream printe
   }
 });
 
-test("a held query is recorded once when a tool call repeats only what was printed after it (#1329)", async (t) => {
+test("what a tool call repeats is recorded with it alone, except around a link unfinished at a read (#1329)", async (t) => {
   const terminal = terminalClient(t);
   const at = "https://docs.example/?";
   // What is printed before each tool call, and whether that call repeats it.
@@ -1434,51 +1434,113 @@ test("a held query is recorded once when a tool call repeats only what was print
     }
     return terminal.output();
   };
-  assert.equal(await recorded([`${at}tab=examples`, false], [" done", true]), `${at}tab=examples`);
-  assert.equal(await recorded([`${at}tab=examples.`, false], [" done", true]), `${at}tab=examples.`, "with the full stop after it");
-  assert.equal(await recorded([`${at}tab=exa`, false], ["mples done", true]), `${at}tab=exa`);
-  assert.equal(await recorded([`${at}tab=exa`, false], ["mp", true], ["les done", true]), `${at}tab=exa`);
-  assert.equal(await recorded([`${at}tab=exa`, false], ["mp", true], ["les done", false]), `${at}tab=exales done`);
-  assert.equal(await recorded([`${at}tab=exa`, false], ["mp", false], ["les", true], [" done", false]), `${at}tab=examp done`);
-  assert.equal(await recorded([`${at}tab=exa`, true], ["mples done", false]), "mples done");
-  assert.equal(await recorded([`${at}tab=exa`, true], ["mples done", true]), "");
-  assert.equal(await recorded([`${at}tab=exa`, false], ["&sig=made0up0secret done", false]), `${at}[redacted] done`);
-  assert.equal(await recorded([`${at}tab=exa`, false], ["&sig=made0up0secret done", true]), `${at}[redacted]`);
-  // The call repeats everything there is, or the other stream printed meanwhile.
-  await terminal.start();
-  await terminal.print(`${at}tab=examples`);
-  terminal.update();
-  await terminal.print(" done");
-  terminal.update(`${at}tab=examples done`);
-  assert.equal(terminal.output(), `${at}`);
-  await terminal.start();
-  await terminal.print(`${at}tab=examples`);
-  terminal.update();
-  await terminal.print("warning\n", 1);
-  terminal.update("warning\n");
-  await terminal.print(" done");
-  terminal.update(" done");
-  assert.equal(terminal.output(), `${at}tab=examples`);
+  assert.equal(await recorded([`${at}tab=examples done\n`, true], ["more", false], [" and more", true]), "more");
+  assert.equal(await recorded([`${at}tab=exa`, false], ["mples done", true], [" more", true]), `${at}tab=examples done`, "the call before last repeats it too");
+  assert.equal(await recorded([`${at}tab=exa`, true], ["mples done", false]), "tab=examples done", "with the part that the first call repeated");
+  assert.equal(await recorded([`${at}tab=exa`, false], ["&sig=made0up0secret done", true]), `${at}[redacted] done`);
 });
 
-test("output is recorded once, except what a tool call repeats, wherever it is cut (#1329)", async (t) => {
+test("text printed before a read stays recorded when later output fills the buffer (#1329)", async (t) => {
   const terminal = terminalClient(t);
-  const output = "see https://docs.example/?tab=examples. Then https://docs.example/b?c=2&d=3";
-  for (let first = 4; first < output.length; first += 4) {
-    for (let second = first + 3; second < output.length; second += 7) {
-      const pieces = [output.slice(0, first), output.slice(first, second), output.slice(second)];
-      for (let repeated = 0; repeated < 8; repeated++) {
-        await terminal.start();
-        for (const [index, piece] of pieces.entries()) {
-          await terminal.print(piece);
-          terminal.update(repeated >> index & 1 ? piece : undefined);
-        }
-        await terminal.end();
-        await terminal.release();
-        assert.equal(terminal.output(), pieces.filter((_, index) => !(repeated >> index & 1)).join(""), JSON.stringify([pieces, repeated]));
-      }
+  await terminal.start(40);
+  await terminal.print("https://docs.example/?a=1");
+  terminal.update();
+  await terminal.print("&b=2");
+  await terminal.print(`${"e".repeat(39)}\n`, 1);
+  terminal.update(`${"e".repeat(39)}\n`);
+  await terminal.print(" done");
+  terminal.update();
+  assert.match(terminal.output(), /^https:\/\/docs\.example\/\?.*a=1&b=2.* done$/su);
+  await terminal.start(40);
+  await terminal.print("https://docs.example/?a=1");
+  terminal.update();
+  await terminal.print(`&b=2 ${"later ".repeat(20)}`);
+  terminal.update();
+  assert.match(terminal.output(), /^https:\/\/docs\.example\/\?a=1&b=2\[terminal output truncated\]\n.*(?:later ){6}$/su);
+});
+
+/**
+ * Output made at random, always the same: ordinary text and links in which every word is one character that is there once, and links
+ * signed with a made-up value, on both output streams, cut anywhere, with output limits, and tool calls that
+ * repeat any part of what was read. What would be recorded if no link were ever held back says what must be
+ * there. Without a signed link, text may be recorded twice only around a link that was unfinished at a read.
+ */
+test("no text is lost and no signature is recorded, however output is cut, read and repeated (seed 1329)", async (t) => {
+  let state = 1329;
+  const random = () => {
+    state = (state + 0x6d2b79f5) | 0;
+    let mixed = Math.imul(state ^ (state >>> 15), 1 | state);
+    mixed = (mixed + Math.imul(mixed ^ (mixed >>> 7), 61 | mixed)) ^ mixed;
+    return ((mixed ^ (mixed >>> 14)) >>> 0) / 2 ** 32;
+  };
+  const int = (below: number) => Math.floor(random() * below);
+  const pick = <T>(values: readonly T[]): T => values[int(values.length)]!;
+  const terminal = terminalClient(t);
+  const service = terminal.inner.terminals;
+  const secret = "ZQ7".repeat(9);
+  let words = 0;
+  const word = () => String.fromCodePoint(0x4e00 + words++);
+  const wordsIn = (texts: string[]) => new Set(texts.flatMap((text) => text.match(/[\u4e00-\u9fff]/gu) ?? []));
+  const ordinary = () => pick([word, () => `${word()}.`, () => `https://docs.example/${word()}?a=${word()}&b=${word()}`, () => `(https:docs.example?a=${word()}).`,
+    () => `https://docs.example/?to=https://docs.example/?q=${word()}?sig=${word()}`, () => `'https://docs.example/?a=${word()}'`,
+    () => JSON.stringify({ uri: `https://docs.example/?a=${word()}&b=2` }).replaceAll("&", "\\u0026")])();
+  const signed = () => pick([() => `https://b.example/p.png?v=1&sig=${secret}`, () => `https://b.example/p.png?X-Amz-Signature=${secret}&v=1.`,
+    () => `https:storage.googleapis.com/b/a?alt=media&access_token=${secret}`, () => `https:\\u002f\\u002fb.example\\u002fp?v=1\\u0026s%69g=${secret}`,
+    () => `https://proxy.example/?u=${encodeURIComponent(`https://b.example/p?v=1&sig=${secret}`)}`])();
+  const line = (share: number) => Array.from({ length: 1 + int(3) }, () => (random() < share ? signed() : ordinary()) + pick([" ", " ", "\n"])).join("").slice(0, random() < 0.5 ? -1 : undefined);
+  const cut = (text: string) => {
+    const places = [...new Set(Array.from({ length: int(4) }, () => 1 + int(text.length - 1)))].sort((a, b) => a - b);
+    return [...places, text.length].map((end, index) => text.slice(places[index - 1] ?? 0, end));
+  };
+  let once = 0;
+  for (let index = 0; index < 4_000; index++) {
+    words = 0;
+    const from = state;
+    const share = pick([0, 0.4]);
+    await terminal.start(pick([100_000, 5 + int(45), 50 + int(150)]));
+    const queues = [cut(line(share)), random() < 0.6 ? cut(line(share)) : []];
+    const steps: string[] = [];
+    const expected: string[] = [];
+    const wholeReads: number[] = [];
+    let cursor: number | undefined, unfinished = false;
+    const call = async (repeats: string) => {
+      const read = await terminal.read();
+      const snapshot = service.snapshot("s", service.terminals.keys().next().value);
+      const delta = terminalOutputDelta(cursor, snapshot);
+      if (delta !== null) cursor = snapshot.cursor;
+      const start = int(read.length), part = read.slice(start, start + 1 + int(read.length - start));
+      const said = ({ nothing: undefined, all: read, new: delta ?? read, part } as Record<string, string | undefined>)[repeats];
+      if (delta) expected.push(delta);
+      if (repeats === "all") wholeReads.push(terminal.toolTexts().length);
+      terminal.update(said);
+      unfinished ||= service.recorded("s", service.terminals.keys().next().value).held.length > 0;
+      steps.push(`call repeats ${JSON.stringify(said)}`);
+    };
+    while (queues.some((queue) => queue.length > 0)) {
+      const stream = queues[1]!.length === 0 || (queues[0]!.length > 0 && random() < 0.6) ? 0 : 1;
+      const piece = queues[stream]!.shift()!;
+      await terminal.print(piece, stream);
+      steps.push(`${stream}: ${JSON.stringify(piece)}`);
+      if (random() < 0.5) await call(pick(["nothing", "nothing", "all", "new", "part"]));
     }
+    const ends = random() < 0.8;
+    if (ends) await terminal.end();
+    await call("nothing");
+    await terminal.release();
+    const output = terminal.output(), told = terminal.toolTexts();
+    const what = `from ${from}: ${steps.join("; ")} => ${JSON.stringify(output)} and ${JSON.stringify(told)}`;
+    assert.doesNotMatch(output, /ZQ7Z|Q7ZQ|7ZQ7/u, what);
+    // A part of a link that the agent picked out itself is a documented limit, and so is one under 16 characters.
+    for (const text of wholeReads.map((at) => told[at]!)) assert.doesNotMatch(text.split(/\s+/u).filter((run) => run.length > 15).join(" "), /ZQ7ZQ7/u, what);
+    if (!ends) continue;
+    const kept = wordsIn([output, ...told]);
+    for (const one of wordsIn([expected.join("")])) assert.ok(kept.has(one), `${one} was lost, ${what}`);
+    if (share > 0 || unfinished) continue;
+    once++;
+    const all = output.match(/[\u4e00-\u9fff]/gu) ?? [];
+    assert.equal(all.length, new Set(all).size, `recorded twice, ${what}`);
   }
+  assert.ok(once > 300, `${once} without an unfinished link`);
 });
 
 test("a held query is settled once when the command ends, and when the session stops (#1329)", async (t) => {

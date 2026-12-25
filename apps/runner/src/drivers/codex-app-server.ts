@@ -2399,7 +2399,7 @@ export class CodexAppServerDriver implements Driver {
     }
 
     const prompt = typeof item?.prompt === "string" ? item.prompt.trim() : "";
-    const title = prompt ? `Agent: ${truncate(prompt, 80)}` : "Agent";
+    const title = prompt ? `Agent: ${truncate(redactSignedUrls(prompt), 80)}` : "Agent";
     const firstState = receivers.map((threadId: string) => item?.agentsStates?.[threadId])
       .find((state: Json) => codexSubagentLifecycle(state?.status));
     const lifecycle = failed ? "failed" : codexSubagentLifecycle(firstState?.status) ?? "starting";

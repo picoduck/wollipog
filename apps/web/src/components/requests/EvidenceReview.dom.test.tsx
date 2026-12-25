@@ -3,11 +3,14 @@ import test, { type TestContext } from "node:test";
 import React, { act } from "react";
 import { createRoot } from "react-dom/client";
 import { Window } from "happy-dom";
-import type { PendingApproval, SessionView } from "@wollipog/protocol";
+import type { ControlPlaneToUi, PendingApproval, SessionView, UiSnapshotMessage } from "@wollipog/protocol";
 import { api, ApiError, type ApiClient } from "../../api.js";
 import { ApiProvider } from "../../api-context.js";
 import { assertNoDomNode } from "../../dom-test-assertions.js";
 import { installDomTestCleanup } from "../../dom-test-cleanup.js";
+import { StoreProvider } from "../../store.js";
+import type { ViewNavigation } from "../../navigation.js";
+import { UI_SOCKET_OPEN, type UiConnectionRuntime, type UiSocket } from "../../ui-transport.js";
 import { RequestCard } from "./RequestCard.js";
 
 const domWindow = new Window({ url: "http://localhost/" });
@@ -44,9 +47,22 @@ const unsigned = (evidenceId: string) => ({ evidenceId, sha256: "b".repeat(64),
 
 type Evidence = { evidenceId: string; uri: string; sha256: string };
 
-/** The card of one stored evidence request, on a clock the test moves. */
+class FakeSocket implements UiSocket {
+  readonly readyState = UI_SOCKET_OPEN;
+  onopen: (() => void) | null = null;
+  onmessage: ((event: { data: string }) => void) | null = null;
+  onclose: ((event: { code: number }) => void) | null = null;
+  onerror: (() => void) | null = null;
+  send() {}
+  close() {}
+  push(message: ControlPlaneToUi) { this.onmessage?.({ data: JSON.stringify(message) }); }
+}
+const navigation: ViewNavigation = { current: () => ({ name: "inbox" }), push: () => {}, listen: () => () => {} };
+
+/** The card of one stored evidence request, on a clock the test moves, beside a control plane that judges
+ * evidence links itself unless `judges` is false. */
 async function open(t: TestContext, evidence: Evidence[],
-  approve: ApiClient["approve"] = async () => { throw new Error("not expected"); }) {
+  approve: ApiClient["approve"] = async () => { throw new Error("not expected"); }, judges = true) {
   t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: NOW });
   const request = {
     requestId: "evidence", occurrenceId: "evidence", kind: "workflow_decision", title: "UI Evidence Approval Required",
@@ -62,16 +78,31 @@ async function open(t: TestContext, evidence: Evidence[],
   const container = domWindow.document.createElement("div") as unknown as HTMLDivElement;
   domWindow.document.body.append(container as never);
   let root = createRoot(container);
-  const render = () => act(async () => root.render(
-    <ApiProvider client={{ ...api, approve } as ApiClient}>
-      <RequestCard session={session} request={request} runnerOnline presentation="dock" />
-    </ApiProvider>));
+  let socket = new FakeSocket();
+  /** What a control plane says first on every connection. */
+  const connect = (validates: boolean) => act(async () => {
+    socket.push({ type: "snapshot", runners: [], boxes: [], sessions: [], capabilities: {
+      sessionSubscriptionsV2: false, boundedDelivery: false, paginatedSessionHistory: false,
+      ...(validates ? { evidenceLinkValidation: true } : {}) } } as unknown as UiSnapshotMessage);
+  });
+  const render = async () => {
+    socket = new FakeSocket();
+    const connection: UiConnectionRuntime = { instanceId: "evidence", runtimeKey: "evidence:1", createSocket: () => socket,
+      onCredentialChange: () => () => {}, close() {} };
+    await act(async () => root.render(
+      <ApiProvider client={{ ...api, approve, listAllSessions: async () => ({ sessions: [] }) } as unknown as ApiClient}>
+        <StoreProvider connection={connection} navigation={navigation}>
+          <RequestCard session={session} request={request} runnerOnline presentation="dock" />
+        </StoreProvider>
+      </ApiProvider>));
+    await connect(judges);
+  };
   await render();
   const tile = (evidenceId: string) => container.querySelector<HTMLElement>(`[data-evidence-id="${evidenceId}"]`)!;
   const button = (name: string) => [...container.querySelectorAll<HTMLButtonElement>(".request-card-foot button")]
     .find((candidate) => candidate.textContent === name)!;
   return {
-    container, tile, button,
+    container, tile, button, connect,
     mark: (evidenceId: string) => tile(evidenceId).querySelector<HTMLInputElement>('input[type="checkbox"]'),
     review: async (evidenceId: string) => {
       await act(async () => { tile(evidenceId).querySelector<HTMLAnchorElement>("a.btn")!.click(); });
@@ -202,5 +233,55 @@ test("a link that expires between the last render and Approve is not sent as rev
     assert.deepEqual(sent, [{ requestId: "evidence", optionId: "approve", evidenceReviewed: ["later"] }]);
     assert.ok(card.container.textContent!.includes(refusal), card.container.textContent!);
     assert.equal(card.button("Deny").disabled, false);
+  } finally { await card.close(); }
+});
+
+test("beside a control plane that doesn't judge evidence links, the card reads and approves as it always did (#1329)", async (t) => {
+  const sent: unknown[] = [];
+  const card = await open(t, [unsigned("private"), signed("expired", NOW - MINUTE), signed("soon", NOW + MINUTE)], async (_id, body) => {
+    sent.push(structuredClone(body));
+    return {} as never;
+  }, false);
+  try {
+    await card.pass(2 * MINUTE);
+    assert.doesNotMatch(card.container.textContent!, /unavailable|No authorization|Link expired/iu);
+    for (const evidenceId of ["private", "expired", "soon"]) {
+      assert.equal(card.tile(evidenceId).querySelector("a")?.textContent, "Open Link");
+      await card.review(evidenceId);
+    }
+    await act(async () => { card.button("Approve").click(); });
+    assert.deepEqual(sent, [{ requestId: "evidence", optionId: "approve", evidenceReviewed: ["private", "expired", "soon"] }]);
+  } finally { await card.close(); }
+});
+
+test("a reconnect to another version of the control plane changes who judges the links of an open card (#1329)", async (t) => {
+  const card = await open(t, [signed("later", NOW + 60 * MINUTE), signed("soon", NOW + MINUTE)]);
+  try {
+    await card.review("later");
+    await card.review("soon");
+    await card.pass(MINUTE);
+    assert.equal(card.tile("soon").dataset.state, "unavailable");
+    assert.equal(card.button("Approve").disabled, true);
+    // The server was rolled back while the tab stayed open. Nothing of the old judgment keeps Approve off.
+    await card.connect(false);
+    assert.equal(card.tile("soon").querySelector("a")?.textContent, "Open Link");
+    assert.doesNotMatch(card.container.textContent!, /unavailable/iu);
+    assert.equal(card.mark("later")?.checked, true, "the other mark is kept");
+    await card.review("soon");
+    assert.equal(card.button("Approve").disabled, false);
+    // Upgraded again: the mark given in between does not survive the server's rule.
+    await card.connect(true);
+    assert.equal(card.tile("soon").dataset.state, "unavailable");
+    assert.equal(card.button("Approve").disabled, true);
+    assert.equal(card.mark("later")?.checked, true);
+    await card.connect(false);
+    assert.equal(card.mark("soon")?.checked, false, "and does not come back by itself");
+    assert.equal(card.mark("soon")?.disabled, true, "until the link is opened again");
+    await card.review("soon");
+    assert.equal(card.button("Approve").disabled, false);
+    // The clock runs again as soon as links are judged.
+    await card.connect(true);
+    await card.pass(60 * MINUTE);
+    assert.equal(card.tile("later").dataset.state, "unavailable");
   } finally { await card.close(); }
 });

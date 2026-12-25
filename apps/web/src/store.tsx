@@ -393,6 +393,8 @@ export interface State {
   worktreeSetupConfigSupported: boolean;
   /** True when a Location can be renamed within its Project (#4151). */
   renameProjectLocationsSupported: boolean;
+  /** True when the control plane judges evidence links, so a review card may too (#1329). */
+  evidenceLinkValidationSupported: boolean;
   /** True when session creation accepts a Session Role independent of the provider permission mode. */
   orchestratorRoleSupported: boolean;
   sessionRoleConversionSupported: boolean;
@@ -1339,6 +1341,7 @@ function reducer(state: State, action: Action): State {
             indefiniteSessionRemindersSupported: msg.capabilities?.indefiniteSessionReminders === true,
             worktreeSetupConfigSupported: msg.capabilities?.worktreeSetupConfig === true,
             renameProjectLocationsSupported: msg.capabilities?.renameProjectLocations === true,
+            evidenceLinkValidationSupported: msg.capabilities?.evidenceLinkValidation === true,
             orchestratorRoleSupported: msg.capabilities?.orchestratorRole === true,
             sessionRoleConversionSupported: msg.capabilities?.sessionRoleConversion === true,
             runners: new Map(msg.runners.map((r) => [r.runnerId, r])),
@@ -1794,6 +1797,7 @@ function initialState(
     indefiniteSessionRemindersSupported: false,
     worktreeSetupConfigSupported: false,
     renameProjectLocationsSupported: false,
+    evidenceLinkValidationSupported: false,
     orchestratorRoleSupported: false,
     sessionRoleConversionSupported: false,
     runners: new Map(),

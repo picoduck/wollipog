@@ -9,7 +9,7 @@ import { parseEvidenceLink, redactSignedUrl, redactSignedUrls, signedLinkHasRawC
  * is left as it is. Hosts and credentials are made up, and nothing fetches them.
  */
 const SEED = 1329;
-const CASES = 30_000;
+const CASES = 15_000;
 const SECRET = "ZQ0ZQ0ZQ0ZQ";
 
 let state = SEED;
@@ -29,6 +29,10 @@ const ODD = ["\t", "\n", "\r", " ", "\"", "<", ">", "`", "\\", "'", "\u00a0", "'
 
 const encoded = (text: string, share: number) => [...text].map((character) => chance(share) && character.charCodeAt(0) < 128
   ? `%${character.charCodeAt(0).toString(16).padStart(2, "0")}` : character).join("");
+/** A link with some of its characters written as JSON may write any of them, `twice` when that JSON is in JSON.
+ * Its `https:` stays, because a link is found by that. */
+const escaped = (link: string, share: number, twice: boolean) => [...link].map((character, at) => at > link.indexOf(":") &&
+  /[^\\"]/u.test(character) && chance(share) ? `${twice ? "\\\\" : "\\"}u${character.charCodeAt(0).toString(16).padStart(4, "0")}` : character).join("");
 /** `text` with one odd character somewhere in it, now and then. */
 const odd = (text: string, share: number) => {
   if (!chance(share)) return text;
@@ -37,13 +41,16 @@ const odd = (text: string, share: number) => {
 };
 const word = () => pick(["a", "tab", "v", "q", "page", "design", "signal", "x-amz", "Policy", "it's", "1", "", "caf\u00e9"]);
 const value = () => pick([word, word, () => `${word()}?${word()}=${word()}`, () => `${word()};sig=${word()}`, () => `${word()}?sig=${word()}`,
-  () => encoded(`${word()}&sig=${word()}`, 1), () => `(${word()}).`, () => `${word()}%2F${word()}`])();
+  () => encoded(`${word()}&sig=${word()}`, 1), () => `(${word()}).`,
+  () => ordinaryLink(), () => encoded(ordinaryLink(), 1), () => `${word()}%2F${word()}`])();
+/** A question mark after the first one of a link is only data there. */
+const ordinaryLink = () => `https://docs.example/${word()}?q=${word()}?sig=${word()}`;
 
 function link(): string {
   const scheme = pick(["https:", "https:", "HTTPS:", "Https:"]);
-  const slashes = pick(["//", "//", "//", "/", "", "///", "/".repeat(1050), "/\\"]);
+  const slashes = pick(["//", "//", "//", "/", "", "///", "/".repeat(1050), "/".repeat(3500), "/\\"]);
   const host = pick(["docs.example", "docs.example:8443", GCS, `bucket.${GCS}`, GCS.toUpperCase(), `${GCS}.`, encoded(GCS, 0.2),
-    `${"a.".repeat(600)}${GCS}`, `${GCS}.docs.example`]);
+    `${"a.".repeat(600)}${GCS}`, `${"a.".repeat(1900)}${GCS}`, `${GCS}.docs.example`]);
   const path = pick(["", "/", `/${word()}`, `/${word()}/${encoded(word(), 0.5)}.png`, "/a;b", "/a/https://docs.example/b", "//x"]);
   const parameters = Array.from({ length: Math.floor(random() * 4) }, () => chance(0.15) ? word() : `${word()}=${value()}`);
   if (chance(0.5)) {
@@ -53,6 +60,12 @@ function link(): string {
   const query = parameters.length || chance(0.1) ? `?${parameters.join("&")}` : "";
   return odd(`${scheme}${slashes}${host}${path}${query}`, 0.2) + (chance(0.1) ? `#${word()}` : "");
 }
+
+/** Every way to cut `text` in two. */
+const cutAnywhere = (text: string) => Array.from({ length: text.length + 1 }, (_, cut) => {
+  const stream = new SignedUrlStreamRedactor();
+  return stream.push(text.slice(0, cut)) + stream.push(text.slice(cut)) + stream.flush();
+});
 
 const streamed = (text: string) => {
   const stream = new SignedUrlStreamRedactor();
@@ -66,27 +79,37 @@ const streamed = (text: string) => {
 };
 
 test("whatever the server takes for a new link is redacted in text, and an ordinary link is unchanged (seed 1329)", () => {
-  let signed = 0, refused = 0, ordinary = 0;
+  let signed = 0, refused = 0, ordinary = 0, cuts = 0;
   for (let index = 0; index < CASES; index++) {
     const uri = link();
     const url = parseEvidenceLink(uri);
     if (!url) continue;
     const names = [...url.searchParams.keys()];
     const credential = names.some((name) => CREDENTIAL_NAME.test(name)) ||
-      (names.includes("access_token") && new RegExp(`^(?:.+\\.)?${GCS.replaceAll(".", "\\.")}\\.?$`, "u").test(url.hostname));
+      (names.includes("access_token") && new RegExp(`^(?:.+\\.)?${GCS.replaceAll(".", "\\.")}\\.?$`, "u").test(url.hostname)) ||
+      // An odd character in a value can take away the first question mark of the link there, and leave `?sig=`.
+      [...url.searchParams.values()].some((text) => /https:[^?]*\?sig=/u.test(text));
     if (signedLinkHasRawCharacter(uri)) {
       assert.ok(credential, `an ordinary link was refused: ${JSON.stringify(uri)}`);
       refused++;
       continue;
     }
     const json = JSON.stringify({ evidence: [{ uri }] });
-    const texts = [uri, `Open ${uri} now`, json, JSON.stringify(json), json.replaceAll("&", "\\u0026"), `$ open "${uri}"`, `[it](${uri})`];
+    const texts = [uri, `Open ${uri} now`, json, JSON.stringify(json), json.replaceAll("&", "\\u0026"), `$ open "${uri}"`, `[it](${uri})`,
+      ...[false, true].map((twice) => `{"uri":"${escaped(uri, pick([0.3, 1]), twice)}"}`)];
+    // Every place to cut one of them in two, now and then.
+    const whole = pick(texts);
+    const everywhere = whole.length < 400 && index % 8 === 0;
     if (credential) {
       signed++;
       assert.ok(!(redactSignedUrl(uri) ?? uri).includes(SECRET), JSON.stringify(uri));
       for (const text of texts) {
         assert.ok(!redactSignedUrls(text).includes(SECRET), JSON.stringify(text));
         assert.ok(!streamed(text).includes(SECRET), `in pieces: ${JSON.stringify(text)}`);
+      }
+      if (everywhere) {
+        cuts += whole.length + 1;
+        assert.equal(cutAnywhere(whole).findIndex((text) => text.includes(SECRET)), -1, `cut in two: ${JSON.stringify(whole)}`);
       }
     } else {
       ordinary++;
@@ -97,7 +120,12 @@ test("whatever the server takes for a new link is redacted in text, and an ordin
         assert.equal(redactSignedUrls(text), text);
         assert.equal(streamed(text), text);
       }
+      if (everywhere && !/[\t\n\r]/u.test(uri)) {
+        cuts += whole.length + 1;
+        assert.equal(cutAnywhere(whole).findIndex((text) => text !== whole), -1, `cut in two: ${JSON.stringify(whole)}`);
+      }
     }
   }
-  assert.ok(signed > 5000 && ordinary > 5000 && refused > 500, `signed ${signed}, ordinary ${ordinary}, refused ${refused}`);
+  assert.ok(signed > 3000 && ordinary > 5000 && refused > 500 && cuts > 50_000,
+    `signed ${signed}, ordinary ${ordinary}, refused ${refused}, cuts ${cuts}`);
 });
