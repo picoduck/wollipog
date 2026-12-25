@@ -1077,13 +1077,13 @@ test("live updates never put another session under the highlight, the pointer or
 
   // The same rows, in the same places, after a query is typed and cleared.
   await ui.type("region coast");
-  assert.deepEqual(ui.sections(), [["Sessions", ["Fix the dispatch retry timeout for region coast"]]], "a query searches what is live");
+  assert.deepEqual(ui.sections(), [["Sessions", ["Fix dispatch retry timeout for region coast"]]], "a query searches what is live");
   await ui.type("");
   assert.deepEqual(places(), before);
   await ui.chord(1);
   assert.deepEqual(ui.view(), { name: "session", id: ATTENTION_IDS.east }, "a number still opens the session it stood beside");
   await ui.key(ui.doc.body, "k", { ctrlKey: true });
-  assert.deepEqual(ui.options().slice(0, 2).map(ui.label), ["Fix the dispatch retry timeout for region coast", ATTENTION_TITLES.west],
+  assert.deepEqual(ui.options().slice(0, 2).map(ui.label), ["Fix dispatch retry timeout for region coast", ATTENTION_TITLES.west],
     "the next palette is taken afresh");
 });
 
@@ -1203,6 +1203,29 @@ test("a session deleted while the socket was down leaves its row unavailable onc
   await ui.push(snapshot(live.filter((session) => session.id !== east), OFFLINE));
   assert.equal(reads, 3);
   assert.deepEqual(ui.options().slice(0, 2).map(ui.label), ["Session Details Not Loaded", "Session Unavailable"]);
+});
+
+test("a row both lists left out stays unavailable when the socket dropped before the second answered (#5362)", async () => {
+  const live = attentionFixture().filter((session) => session.id !== ATTENTION_IDS.east);
+  const answers: Array<(value: { sessions: SessionView[] }) => void> = [];
+  const ui = await openOverWaitingSessions({ catalog: () => new Promise((resolve) => { answers.push(resolve); }) });
+  await act(async () => { answers[0]!({ sessions: attentionFixture() }); });
+  const row = () => {
+    const option = ui.options()[0]!;
+    return [ui.label(option), option.getAttribute("aria-disabled"), option.getAttribute("aria-keyshortcuts")];
+  };
+  await act(async () => { ui.socket.onclose?.({ code: 1006 }); });
+  await ui.push(snapshot(live, OFFLINE));
+  assert.equal(answers.length, 2);
+  assert.equal(row()[0], "Session Details Not Loaded");
+  await act(async () => { ui.socket.onclose?.({ code: 1006 }); });
+  await act(async () => { answers[1]!({ sessions: live }); });
+  assert.deepEqual(row(), ["Session Unavailable", "true", null]);
+  // The next inventory leaves out another row, so the lists are read again and stay pending.
+  await ui.push(snapshot(live.filter((session) => session.id !== ATTENTION_IDS.west), OFFLINE));
+  assert.equal(answers.length, 3);
+  assert.equal(ui.label(ui.options()[1]!), "Session Details Not Loaded");
+  assert.deepEqual(row(), ["Session Unavailable", "true", null]);
 });
 
 test("a session removed while the catalog is still being read is unavailable at once (#5362)", async () => {

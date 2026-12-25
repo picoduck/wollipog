@@ -24,6 +24,7 @@ import {
   type ArchiveBrowserFilters,
 } from "../archive-browser.js";
 import { discardComposerDraft } from "../composer-drafts.js";
+import { deviceToken } from "../device-token.js";
 import { historyPrunedTitle } from "../archived-history-retention.js";
 import { formatRecordedRelativeTime, formatRecordedTimestamp } from "../format.js";
 import { statusMeta } from "../status-meta.js";
@@ -207,11 +208,15 @@ export function ArchivedSessionsView({ restoreBrowse = false, initialSearch }: {
   const locationNamesRef = useRef(locationNames);
   locationNamesRef.current = locationNames;
 
+  // The device token the listed page was read with. Pairing again leaves its rows on screen until the
+  // next person's page arrives.
+  const pageCredentialRef = useRef<string | null>(null);
   const catalogRef = useRef(catalog);
   catalogRef.current = catalog;
   const requestKey = JSON.stringify([filters, sort, page, cursors[page - 1] ?? null]);
   const refreshCatalog = useCallback(async () => {
     const requestSequence = ++requestSequenceRef.current;
+    const credential = deviceToken();
     const replacement = loadedKeyRef.current !== requestKey;
     setLoading(true);
     setError(null);
@@ -263,6 +268,7 @@ export function ArchivedSessionsView({ restoreBrowse = false, initialSearch }: {
       for (const sessionId of deletedSessionIdsRef.current) {
         next.delete(sessionId);
       }
+      pageCredentialRef.current = credential;
       setCatalog(next);
       setLoadedSort(sort);
       setOffPageCount(typeof response.totalCount === "number"
@@ -565,7 +571,7 @@ export function ArchivedSessionsView({ restoreBrowse = false, initialSearch }: {
   );
   const openArchiveSession = (session: SessionView) => {
     saveBrowse(session.id);
-    loadSession(session);
+    loadSession(session, pageCredentialRef.current);
     navigate({ name: "session", id: session.id });
   };
   const copySessionId = async (id: string) => {

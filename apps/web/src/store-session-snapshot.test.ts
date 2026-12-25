@@ -1,3 +1,4 @@
+import { storeDeviceToken } from "./device-token.js";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { SessionView } from "@wollipog/protocol";
@@ -27,6 +28,20 @@ test("detail hydration preserves legacy live state and rejects stale responses",
   const reconnect=store.beginSessionDetailLoad("active");
   store.dispatch({ type: "msg",msg: { type: "snapshot",runners: [],boxes: [],sessions: [] } });
   assert.equal(reconnect.apply(live),false);
+});
+
+test("a session read before pairing again is neither loaded nor taken for the next person's answer (#5362)", () => {
+  const store = new Store({ name: "session", id: "archived" });
+  storeDeviceToken("first");
+  store.dispatch({ type: "conn", conn: "connecting", credential: "first" });
+  const read = store.beginSessionDetailLoad("archived");
+  storeDeviceToken("second");
+  assert.equal(read.isCurrent(), false);
+  assert.equal(read.apply({ ...session("archived"), archived: true }), false);
+  store.dispatch({ type: "conn", conn: "connecting", credential: "second" });
+  store.dispatch({ type: "msg", msg: { type: "snapshot", runners: [], boxes: [], sessions: [] } });
+  store.loadSession({ ...session("archived"), archived: true }, "first");
+  assert.equal(store.getState().sessions.size, 0);
 });
 
 test("paged snapshots retain the routed history until its row arrives and reconcile inventory at completion", () => {
@@ -179,7 +194,10 @@ test("held sessions are the previous credential's until the next inventory is co
 for (const paged of [false, true]) {
   test(`a ${paged ? "paged" : "whole"} inventory keeps the archived session on screen for the same credential only (#5362)`, () => {
     const store = new Store({ name: "session", id: "archived" });
-    const connect = (credential: string) => store.dispatch({ type: "conn", conn: "connecting", credential });
+    const connect = (credential: string) => {
+      storeDeviceToken(credential);
+      store.dispatch({ type: "conn", conn: "connecting", credential });
+    };
     const current = () => store.getState().inventoryCurrent;
     const inventory = (): boolean => {
       const header = { type: "snapshot" as const, runners: [], boxes: [], sessions: [] };
@@ -205,8 +223,34 @@ for (const paged of [false, true]) {
     assert.equal(inventory(), false, "not across a pairing");
     store.loadSession({ ...session("archived"), archived: true });
     connect("third");
-    store.loadSession({ ...session("archived"), archived: true, title: "Read as the third" });
+    const read = store.beginSessionDetailLoad("archived");
+    assert.equal(read.apply({ ...session("archived"), archived: true, title: "Read as the third" }), true);
     assert.equal(inventory(), true, "but one read again since the pairing stays");
     assert.equal(store.getState().sessions.get("archived")!.title, "Read as the third");
+  });
+
+  test(`a ${paged ? "paged" : "whole"} inventory drops an archived session opened after pairing again unless this person read it (#5362)`, () => {
+    const archived = { ...session("archived"), archived: true };
+    const rows: Array<[string, (store: Store) => void, boolean]> = [
+      ["a row still listed from before", (store) => store.loadSession(archived), false],
+      ["a row known to be read as the first", (store) => store.loadSession(archived, "first"), false],
+      ["a row read as the second", (store) => store.loadSession(archived, "second"), true],
+      ["the first's late answer over it", (store) => { store.loadSession(archived, "second"); store.loadSession({ ...archived, title: "Late" }); }, false],
+      ["a row read with a third token, set in another tab", (store) => { storeDeviceToken("third"); store.loadSession(archived, "third"); }, false],
+      ["a frame on the second's socket over it", (store) => { store.loadSession(archived, "second"); store.receiveFrame({ type: "session_upsert", session: { ...archived, title: "Live" } }); }, true],
+    ];
+    for (const [name, open, kept] of rows) {
+      const store = new Store({ name: "session", id: "archived" });
+      for (const credential of ["first", "second"]) {
+        storeDeviceToken(credential);
+        store.dispatch({ type: "conn", conn: "connecting", credential });
+        if (credential === "first") store.dispatch({ type: "msg", msg: { type: "snapshot", runners: [], boxes: [], sessions: [] } });
+      }
+      open(store);
+      assert.equal(sessionsReadWith(store.getState(), "second"), false, name);
+      store.dispatch({ type: "msg", msg: { type: "snapshot", runners: [], boxes: [], sessions: [], ...(paged ? { sessionsComplete: false } : {}) } });
+      if (paged) store.dispatch({ type: "msg", msg: { type: "session_snapshot_page", sessions: [], complete: true } });
+      assert.equal(store.getState().sessions.has("archived"), kept, name);
+    }
   });
 }

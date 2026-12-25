@@ -1,6 +1,7 @@
 import { expect, test, type Locator, type Page } from "@playwright/test";
 import { answered, ATTENTION_FIXTURE_NOW, ATTENTION_IDS, ATTENTION_TITLES, attentionFixture, urgentArrival } from "../src/e2e/palette-attention-fixture.js";
 import { instanceStorageKey } from "../src/instance-storage.js";
+import { pinWidestFace } from "./font-geometry.js";
 import {
   expectFullyInViewport,
   expectNoHorizontalOverflow,
@@ -200,7 +201,8 @@ test.describe("at 390×844 on a touch phone", () => {
     await expectFullyInViewport(palette(page).locator(".palette-section-label", { hasText: "Recent" }), "Recent");
     await expectFullyInViewport(group(page, "Recent").getByRole("option").first(), "The first recent session");
     await expectStatusReadable(group(page, "Needs Your Input").getByRole("option").nth(2), "Answer Required");
-    // The word that tells near-identical titles apart comes last.
+    // The word that tells near-identical titles apart comes last, so it must fit in any system font.
+    await pinWidestFace(page, palette(page));
     for (const row of [0, 1]) {
       const label = titles(group(page, "Needs Your Input")).nth(row);
       expect(await label.evaluate((element) => element.scrollWidth - element.clientWidth)).toBeLessThanOrEqual(0);

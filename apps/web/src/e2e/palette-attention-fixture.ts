@@ -154,20 +154,20 @@ export function answered(session: SessionView): SessionView {
 
 /** A session that has just asked for the most urgent thing on the instance. */
 export function urgentArrival(): SessionView {
-  return waiting("s_00aa11bb22cc", 0, "Fix the dispatch retry timeout for region coast", interrupted("s_00aa11bb22cc"));
+  return waiting("s_00aa11bb22cc", 0, "Fix dispatch retry timeout for region coast", interrupted("s_00aa11bb22cc"));
 }
 
 export const ATTENTION_TITLES = {
-  east: "Fix the dispatch retry timeout for region east",
-  west: "Fix the dispatch retry timeout for region west",
-  north: "Fix the dispatch retry timeout for region north",
+  east: "Fix dispatch retry timeout for region east",
+  west: "Fix dispatch retry timeout for region west",
+  north: "Fix dispatch retry timeout for region north",
   manifests: "Reconcile the regional carrier manifests with the overnight route plan before the morning dispatch window opens",
 } as const;
 
 /** The live sessions, in no useful order. */
 export function attentionFixture(): SessionView[] {
   return [
-    row(ATTENTION_IDS.running, 1, "Fix the dispatch retry timeout for region central", { status: "running", column: "running" }),
+    row(ATTENTION_IDS.running, 1, "Fix dispatch retry timeout for region central", { status: "running", column: "running" }),
     row(ATTENTION_IDS.quiet, 71, "Profile the route planner's warm start"),
     row(ATTENTION_IDS.secondQuiet, 97, "Draft the carrier offboarding guide", SECOND_PROJECT),
     ready(ATTENTION_IDS.coldStart, 12, "Profile the route planner's cold start"),
@@ -193,7 +193,7 @@ export function attentionFixture(): SessionView[] {
       runnerId: ATTENTION_OFFLINE_RUNNER,
     }),
     // Its Orchestrator answers it, so it never reads as the person's.
-    row(ATTENTION_IDS.orchestratorOwned, 14, "Fix the dispatch retry timeout for region south", {
+    row(ATTENTION_IDS.orchestratorOwned, 14, "Fix dispatch retry timeout for region south", {
       parentSessionId: ATTENTION_IDS.campaign, status: "input_required", column: "input_required",
       pendingApproval: approval(ATTENTION_IDS.orchestratorOwned),
       pendingRequestOwners: {

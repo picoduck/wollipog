@@ -1,10 +1,10 @@
-import { Fragment, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
+import { Fragment, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
 import type { SessionView } from "@wollipog/protocol";
 import { DialogReturnFocusContext } from "./dialog-return-focus.js";
 import { useApi } from "../api-context.js";
 import { deviceToken } from "../device-token.js";
 import { useCredentialEpoch } from "../use-credential-epoch.js";
-import { cachedPaletteCatalog, rereadPaletteCatalog, usePaletteCatalog } from "../palette-catalog.js";
+import { cachedPaletteCatalog, onPaletteSessionRemoved, rereadPaletteCatalog, usePaletteCatalog } from "../palette-catalog.js";
 import { completeSessionId } from "../session-id-query.js";
 import { useSessionIdLookup } from "../use-session-id-lookup.js";
 import { sessionsReadWith, useStoreActions, useStoreSelector, type View } from "../store.js";
@@ -133,6 +133,7 @@ export function CommandPalette({ initialQuery = "", onClose, onOpenShortcuts }: 
   // While its socket has delivered a whole inventory, the store alone says which sessions are live.
   const currentInventory = useStoreSelector((s) => s.inventoryCurrent && sessionsReadWith(s, credential) ? s.snapshotRevision : null);
   const storeCurrent = currentInventory !== null;
+  const listsPending = catalog === null || !snapshotLoaded;
   const [recent] = useState(() => loadRecentSessions(instanceScope));
   const [q, setQ] = useState(initialQuery);
   // The active row by key, so a section arriving above it (late transcript hits) does not move it.
@@ -208,19 +209,25 @@ export function CommandPalette({ initialQuery = "", onClose, onOpenShortcuts }: 
   }
   // An inventory after a reconnect lists live sessions only, so a row it leaves out may be archived or
   // gone, and the catalog may be older than either. Only a new one can say, before this is painted.
-  const removedIds = useStoreSelector((s) => s.removedSessionIds);
-  // Rows that both lists have left out since. A list read again later does not make them doubtful.
-  const [omittedIds, setOmittedIds] = useState<ReadonlySet<string>>(new Set());
-  const isGone = useCallback((id: string) => omittedIds.has(id) || removedIds?.has(id) === true, [omittedIds, removedIds]);
-  const doubtful = () => home?.sections.flatMap((section) => section.sessionIds).filter((id) => !known.has(id) && !isGone(id)) ?? [];
+  // Rows known to be gone: removed, or left out by both lists. A list read again does not make them
+  // doubtful.
+  const [goneIds, setGoneIds] = useState<ReadonlySet<string>>(new Set());
+  const rowIds = useMemo(() => new Set(home?.sections.flatMap((section) => section.sessionIds)), [home]);
+  const rowIdsRef = useRef(rowIds);
+  rowIdsRef.current = rowIds;
+  useLayoutEffect(() => onPaletteSessionRemoved((id) => {
+    if (rowIdsRef.current.has(id)) setGoneIds((ids) => new Set(ids).add(id));
+  }), []);
+  const doubtful = () => [...rowIds].filter((id) => !known.has(id) && !goneIds.has(id));
   useLayoutEffect(() => {
     if (storeCurrent && doubtful().length > 0) rereadPaletteCatalog(api);
   }, [api, currentInventory]); // eslint-disable-line react-hooks/exhaustive-deps -- once for each inventory
   useLayoutEffect(() => {
-    // The one just dropped above says nothing about them.
-    if (!storeCurrent || !catalog || cachedPaletteCatalog(api) !== catalog) return;
+    // Whatever is shown as unavailable stays so, also when the socket has dropped since the inventory.
+    // A catalog just dropped above says nothing.
+    if (listsPending || cachedPaletteCatalog(api) !== catalog) return;
     const omitted = doubtful();
-    if (omitted.length > 0) setOmittedIds((ids) => new Set([...ids, ...omitted]));
+    if (omitted.length > 0) setGoneIds((ids) => new Set([...ids, ...omitted]));
   }); // each commit: cheap, and it settles once
 
   const transcriptQuery = query.length >= TRANSCRIPT_QUERY_MIN ? query : "";
@@ -314,8 +321,8 @@ export function CommandPalette({ initialQuery = "", onClose, onOpenShortcuts }: 
     ];
     return paletteSections({ query: q, sessions: listed, home, hits: hits.results, destinations, actions,
       context: { reminders, runnerOnline: (runnerId) => runners.get(runnerId)?.status !== "offline",
-        isGone, listsPending: catalog === null || !snapshotLoaded } });
-  }, [listed, q, hits, railPreferences, isMobile, touchOnly, onOpenShortcuts, sessionsMode, view.name, home, reminders, runners, catalog, snapshotLoaded, isGone]);
+        isGone: (id) => goneIds.has(id), listsPending } });
+  }, [listed, q, hits, railPreferences, isMobile, touchOnly, onOpenShortcuts, sessionsMode, view.name, home, reminders, runners, listsPending, goneIds]);
 
   const entries = useMemo(() => sections.flatMap((section) => section.entries), [sections]);
   const found = entries.findIndex((entry) => entry.key === activeKey);
@@ -349,7 +356,7 @@ export function CommandPalette({ initialQuery = "", onClose, onOpenShortcuts }: 
       // because a row can still be on screen when its catalog expires or loses it.
       const { id } = entry.view;
       const session = !sessions.has(id) && known.has(id) ? cachedPaletteCatalog(api)?.sessions.get(id) : undefined;
-      if (session) loadSession(session);
+      if (session) loadSession(session, credential);
     }
     // "Sessions" is a destination pick, so it opens the persisted list/board mode.
     navigate(entry.view.name === "inbox" ? sessionsDestination(instanceScope) : entry.view);

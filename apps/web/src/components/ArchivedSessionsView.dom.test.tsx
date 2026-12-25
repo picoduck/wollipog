@@ -10,9 +10,10 @@ import { api, ApiError, type ApiClient } from "../api.js";
 import { ApiProvider } from "../api-context.js";
 import { writeArchiveBrowse } from "../archive-browse-history.js";
 import { ARCHIVE_BROWSE_HISTORY_KEY } from "../history-position.js";
+import { storeDeviceToken } from "../device-token.js";
 import { deleteSessionMessage, stopArchivedSessionMessage } from "../session-confirmation-copy.js";
 import { viewPath, type View, type ViewNavigation } from "../navigation.js";
-import { StoreProvider } from "../store.js";
+import { StoreProvider, useStoreSelector } from "../store.js";
 import { UI_SOCKET_OPEN, type UiConnectionRuntime, type UiSocket } from "../ui-transport.js";
 import { ArchivedSessionsView } from "./ArchivedSessionsView.js";
 import { FeedbackProvider } from "./FeedbackProvider.js";
@@ -211,11 +212,17 @@ async function mount(
     },
     ...overrides,
   } as ApiClient;
+  let stored: ReadonlyMap<string, SessionView> = new Map();
+  function StoreProbe() {
+    stored = useStoreSelector((state) => state.sessions);
+    return null;
+  }
   await act(async () => {
     root.render(
       <ApiProvider client={client}>
         <FeedbackProvider>
           <StoreProvider connection={connection} navigation={navigation}>
+            <StoreProbe />
             <ArchivedSessionsView restoreBrowse={options.restoreBrowse} initialSearch={options.initialSearch} />
           </StoreProvider>
         </FeedbackProvider>
@@ -235,11 +242,13 @@ async function mount(
     navigated,
     archiveInputs,
     archivePageCalls: () => archivePageCalls,
-    reconnectWithCredential: async () => {
+    stored: (id: string) => stored.get(id),
+    reconnectWithCredential: async (beforeSnapshot?: () => Promise<void>) => {
       await act(async () => {
         credentialChange?.();
         await Promise.resolve();
       });
+      await beforeSnapshot?.();
       await act(async () => {
         socket.push(snapshot());
         await Promise.resolve();
@@ -313,6 +322,27 @@ async function searchFor(container: HTMLElement, query: string) {
   await act(async () => { input.value = query; fireDomEvent.change(input); });
   await act(async () => { await new Promise((resolve) => setTimeout(resolve, 240)); });
 }
+
+test("a row read before pairing again opens without entering the next person's store, until their page lists it (#5362)", async () => {
+  const next = deferredPage();
+  let calls = 0;
+  storeDeviceToken("first-person-token-0001");
+  const fixture = await mount([], { archiveSessionPage: async () => ++calls === 1 ? archiveResponse([session(1, { title: "First's title" })]) : next.promise });
+  const open = async () => {
+    const action = await rowAction(fixture.container, "Open Session");
+    await act(async () => { fireDomEvent.click(action); });
+  };
+  const id = session(1).id;
+  storeDeviceToken("second-person-token-002");
+  await fixture.reconnectWithCredential(open);
+  assert.deepEqual(fixture.navigated, [{ name: "session", id }]);
+  assert.equal(fixture.stored(id), undefined, "before their first inventory");
+  await open();
+  assert.equal(fixture.stored(id), undefined, "after it");
+  await act(async () => { next.resolve(archiveResponse([session(1, { title: "Second's title" })])); });
+  await open();
+  assert.equal(fixture.stored(id)?.title, "Second's title");
+});
 
 test("replacement search marks old rows busy and stale, announces one count, and replaces them", async () => {
   const request = deferredPage();
