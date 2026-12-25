@@ -480,8 +480,8 @@ jobs:
             $ErrorActionPreference = $savedProbePreference
             Write-Host $wslProbeOutput
             if ($wslProbeExit -ne 0) { throw "WSL discovery probe cleanup test failed" }
-            if ($wslProbeOutput -notmatch '(?m)^# pass 6\r?$' -or $wslProbeOutput -notmatch '(?m)^# skipped 0\r?$') {
-              throw "WSL discovery probe cleanup tests did not execute exactly six times"
+            if ($wslProbeOutput -notmatch '(?m)^# pass 7\r?$' -or $wslProbeOutput -notmatch '(?m)^# skipped 0\r?$') {
+              throw "WSL discovery probe cleanup tests did not execute exactly seven times"
             }
           }
           finally {
