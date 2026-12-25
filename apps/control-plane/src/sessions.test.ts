@@ -20008,7 +20008,7 @@ test("a duplicate Stop acceptance after the completion timeout changes nothing u
 
   // A later clock makes a replaced acceptance or failure timestamp visible.
   t.mock.timers.tick(1_000);
-  hub.sessionChangedByIdCalls.length = 0;
+  hub.calls.length = 0;
   hub.sentToRunner.length = 0;
   assert.equal(svc.onStopSessionResult(RUNNER_ID, acceptance), true,
     "the duplicate still correlates with the current delivery");
@@ -20018,8 +20018,7 @@ test("a duplicate Stop acceptance after the completion timeout changes nothing u
   assert.equal(svc.maintainSessionStopIntents(), 0, "the duplicate opened no new completion window");
   assert.deepEqual(db.sessionStopIntent(id), timedOutIntent);
   assert.deepEqual(db.getSession(id), timedOutSession);
-  assert.deepEqual(hub.sessionChangedByIdCalls, [], "unchanged durable state is not broadcast");
-  assert.deepEqual(hub.sentToRunner, [], "the duplicate neither redelivers nor recovers the Stop");
+  assert.deepEqual(hub.calls, [], "unchanged durable state is neither broadcast nor sent to the runner");
 
   assert.equal(svc.retryStop(id).status, 202);
   const retriedIntent = db.sessionStopIntent(id)!;
@@ -20034,17 +20033,20 @@ test("a duplicate Stop acceptance after the completion timeout changes nothing u
     [retriedIntent.deliveryAttemptId]);
 
   // The retry has no recorded acceptance, so only the correlation fences refuse these results.
+  // The foreign runner is current, so its missing ownership alone refuses it.
   const retryAcceptance = { ...acceptance, deliveryAttemptId: retriedIntent.deliveryAttemptId };
-  hub.sessionChangedByIdCalls.length = 0;
+  const foreignRunnerId = "foreign-runner";
+  db.registerRunner({ ...runnerMeta(), runnerId: foreignRunnerId }, Date.now(), PROTOCOL_VERSION);
+  hub.calls.length = 0;
   for (const [fence, runnerId, result] of [
     ["mismatched delivery", RUNNER_ID, acceptance],
     ["stale operation", RUNNER_ID, { ...retryAcceptance, operationId: "stale-operation" }],
-    ["foreign runner", "intruder", retryAcceptance],
+    ["foreign runner", foreignRunnerId, retryAcceptance],
   ] as const) {
     assert.equal(svc.onStopSessionResult(runnerId, result), false, fence);
     assert.deepEqual(db.sessionStopIntent(id), retriedIntent, fence);
   }
-  assert.deepEqual(hub.sessionChangedByIdCalls, []);
+  assert.deepEqual(hub.calls, []);
 
   t.mock.timers.tick(1_000);
   assert.equal(svc.onStopSessionResult(RUNNER_ID, retryAcceptance), true);
