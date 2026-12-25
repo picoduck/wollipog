@@ -48,11 +48,9 @@ import type {
 import {
   ANTIGRAVITY_AUTO_MODE,
   ANTIGRAVITY_FULL_PERMISSIONS_MODE,
-  REDACTED_QUERY,
-  linkEnd,
   validateQuestionAnswers,
   type AcpRuntimeCapabilities, type AcpSessionContextConfig, type AgentCapabilities, type AgentContext,
-  type AgentSlashCommand, type PermissionOption, type PromptImage, type SessionConfig, type SessionEventPayload,
+  type AgentSlashCommand, type PermissionOption, type PromptImage, type SessionConfig, type SessionEventPayload, type StreamLink,
 } from "@wollipog/protocol";
 import {
   acpInitializeRequest,
@@ -213,8 +211,8 @@ export class AcpClient {
   private readonly filesystem: AcpFilesystemService;
   private readonly terminals: AcpTerminalService;
   /** How far each referenced terminal's output was read: as the agent sees it, and as it is recorded. When
-   * the recorded output stopped in a link's query, `holding` is set. */
-  private readonly terminalEventOutput = new Map<string, { cursor: number; recorded: number; holding: boolean }>();
+   * the recorded output stopped in a link's query, that link is `held`. */
+  private readonly terminalEventOutput = new Map<string, { cursor: number; recorded: number; held: StreamLink[] }>();
   private readonly cutLinks = new CutLinkCopies();
   private readonly kill: typeof killTree;
   /** Wollipog's Full Permissions Mode for Antigravity, as T3 Code runs full access: agy stays in its
@@ -1570,14 +1568,12 @@ export class AcpClient {
   }
 
   /** This terminal is being released. When its recorded output stopped in a link's query, that query follows
-   * as far as it can be told by now, and nothing after it. */
+   * if it can be told by now, and nothing else does. */
   private finishTerminalLink(terminalId: string): void {
-    const read = this.terminalEventOutput.get(terminalId);
-    if (!read?.holding || !this.sessionId) return;
-    const delta = terminalOutputDelta(read.recorded, this.terminals.recorded(this.sessionId, terminalId));
-    const text = !delta || delta.startsWith(TERMINAL_OUTPUT_TRUNCATED) ? "…"
-      : delta.startsWith(REDACTED_QUERY) ? REDACTED_QUERY : delta.slice(0, linkEnd(delta));
-    this.ev.onEvent({ kind: "command_output", text });
+    for (const { signed, rest } of this.terminalEventOutput.get(terminalId)?.held ?? []) {
+      const text = signed === null ? "…" : rest;
+      if (text) this.ev.onEvent({ kind: "command_output", text });
+    }
   }
 
   private emitTerminalOutputs(content: ToolCallContent[] | undefined): void {
@@ -1601,7 +1597,7 @@ export class AcpClient {
       const delta = terminalOutputDelta(previous?.cursor, snapshot);
       const told = delta !== null && (embedded.includes(delta) || embedded.includes(snapshot.output));
       this.terminalEventOutput.set(item.terminalId,
-        { cursor: snapshot.cursor, recorded: recorded.cursor, holding: recorded.holding && !told });
+        { cursor: snapshot.cursor, recorded: recorded.cursor, held: told ? [] : recorded.held });
       if (told) continue;
       for (const chunk of utf8Chunks(terminalOutputDelta(previous?.recorded, recorded) ?? "", 64 * 1024)) {
         this.ev.onEvent({ kind: "command_output", text: chunk });
@@ -1810,8 +1806,9 @@ export class AcpClient {
     this.assertActiveSession(params.sessionId);
     this.assertOrchestratorClientServiceRefused("terminal commands");
     return this.runProviderTurnClientRequest(() => {
-      this.cutLinks.note(this.terminals.linkCuts(params.sessionId, params.terminalId));
-      return this.terminals.output(params.sessionId, params.terminalId);
+      const response = this.terminals.output(params.sessionId, params.terminalId);
+      this.cutLinks.note(response.output, this.terminals.linkCuts(params.sessionId, params.terminalId));
+      return response;
     });
   }
 

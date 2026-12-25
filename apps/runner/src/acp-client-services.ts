@@ -10,8 +10,11 @@ import type {
   TerminalOutputResponse,
   WaitForTerminalExitResponse,
 } from "@agentclientprotocol/sdk";
-import { SignedUrlStreamRedactor, cutLinkRest, undecidedLink, unfinishedLink, type AgentContext } from "@wollipog/protocol";
+import {
+  SignedUrlStreamRedactor, signedLinkPieces, undecidedLink, unfinishedLink, type AgentContext, type StreamLink,
+} from "@wollipog/protocol";
 import { quote } from "shell-quote";
+import type { LinkCut } from "./cut-link-copies.js";
 import { runContextCommand } from "./context-command.js";
 import { sensitiveEnvironmentName } from "./env-security.js";
 import { commandTargetsManagedWorktree, type ManagedWorktreeProtection } from "./managed-worktree-protection.js";
@@ -266,10 +269,6 @@ interface LiveTerminal {
   /** The same without the query of any signed link, for the transcript (#1329). */
   recorded: OutputTail;
   redactors: { stdout: SignedUrlStreamRedactor; stderr: SignedUrlStreamRedactor };
-  /** The start of the link that the start of `output` was cut from, or empty. */
-  cutLink: string;
-  /** Both pipes have ended, so no more output follows. */
-  drained: boolean;
   /** Ends at process exit. `exited` exposes the final status only after output drains. */
   activity: "foreground" | "background" | "ended";
   exited: boolean;
@@ -280,24 +279,50 @@ interface LiveTerminal {
   settle: () => void;
 }
 
+/** A link known to be signed. */
+const SIGNED: StreamLink = Object.freeze({ signed: true, rest: "" });
+const OUTPUT_STREAMS = ["stdout", "stderr"] as const;
+type OutputStream = (typeof OUTPUT_STREAMS)[number];
+
 /** The end of some output, up to `limit` bytes. `cursor` counts every byte there was. */
 class OutputTail {
   text = "";
   cursor = 0;
   truncated = false;
   private bytes = 0;
+  /** Which stream printed how much of `text`, in order. Two runs in a row are from different streams. */
+  private readonly runs: Array<{ stream: OutputStream; length: number }> = [];
+  /** The link each stream was printing where the start of `text` was dropped, or empty. */
+  private readonly cutLinks = { stdout: "", stderr: "" };
 
   constructor(private readonly limit: number) {}
 
-  /** Add text and return what was dropped from the start for it. */
-  append(text: string): string {
-    if (!text) return "";
+  /** What one stream printed of `text` and where, and the link its first run may go on from. */
+  printed(stream: OutputStream): { cutLink: string; runs: string[]; starts: number[] } {
+    const runs: string[] = [];
+    const starts: number[] = [];
+    let start = 0;
+    for (const run of this.runs) {
+      if (run.stream === stream) {
+        runs.push(this.text.slice(start, start + run.length));
+        starts.push(start);
+      }
+      start += run.length;
+    }
+    return { cutLink: this.cutLinks[stream], runs, starts };
+  }
+
+  append(text: string, stream: OutputStream): void {
+    if (!text) return;
+    const last = this.runs.at(-1);
+    if (last?.stream === stream) last.length += text.length;
+    else this.runs.push({ stream, length: text.length });
     const added = Buffer.byteLength(text, "utf8");
     this.cursor = Math.min(Number.MAX_SAFE_INTEGER, this.cursor + added);
     if (this.bytes + added <= this.limit) {
       this.text += text;
       this.bytes += added;
-      return "";
+      return;
     }
     const bytes = Buffer.from(this.text + text, "utf8");
     let start = bytes.length - this.limit;
@@ -305,17 +330,27 @@ class OutputTail {
     this.text = bytes.subarray(start).toString("utf8");
     this.bytes = bytes.length - start;
     this.truncated = true;
-    return bytes.subarray(0, start).toString("utf8");
+    this.drop(bytes.subarray(0, start).toString("utf8"));
   }
-}
 
-/** Where output given to the agent was cut inside a link, so that a copy of it can be recorded without
- * that link's query. */
-export interface TerminalLinkCuts {
-  /** What the output starts with of a signed link whose start was dropped. */
-  rest: string;
-  /** The link at the output's end that may still go on and prove to be signed. */
-  undecided: { link: string; query: number } | null;
+  /** `text` was dropped from the start. */
+  private drop(text: string): void {
+    const dropped = { stdout: "", stderr: "" };
+    let read = 0;
+    let whole = 0;
+    while (read < text.length) {
+      const run = this.runs[whole]!;
+      const length = Math.min(run.length, text.length - read);
+      dropped[run.stream] += text.slice(read, read + length);
+      read += length;
+      if (length === run.length) whole += 1;
+      else run.length -= length;
+    }
+    this.runs.splice(0, whole);
+    for (const stream of OUTPUT_STREAMS) {
+      if (dropped[stream]) this.cutLinks[stream] = unfinishedLink(this.cutLinks[stream] + dropped[stream]);
+    }
+  }
 }
 
 /** ACP command terminals, deliberately separate from the interactive ShellManager pool. */
@@ -397,7 +432,7 @@ export class AcpTerminalService {
       const live: LiveTerminal = {
         sessionId, descendantOwner, child, output: new OutputTail(outputLimit), recorded: new OutputTail(outputLimit),
         redactors: { stdout: new SignedUrlStreamRedactor(), stderr: new SignedUrlStreamRedactor() },
-        cutLink: "", drained: false, activity: "foreground", exited: false, closed: false,
+        activity: "foreground", exited: false, closed: false,
         exitCode: null, signal: null, wait, settle,
       };
       this.terminals.set(terminalId, live);
@@ -405,7 +440,6 @@ export class AcpTerminalService {
         this.consume(terminalId, live, child.stdout, "stdout"),
         this.consume(terminalId, live, child.stderr, "stderr"),
       ]);
-      void outputDone.then(() => { live.drained = true; });
       child.stdin.on("error", () => {});
       child.stdin.end();
       const ended = () => {
@@ -452,17 +486,32 @@ export class AcpTerminalService {
     };
   }
 
-  /** The output as the transcript stores it. While it is `holding`, it stops in the query of a link that may
-   * still prove to be signed; that query follows once it can be told. */
-  recorded(sessionId: string, terminalId: string): { output: string; truncated: boolean; cursor: number; holding: boolean } {
+  /** The output as the transcript stores it. It stops in the query of each link `held`, which may still prove
+   * to be signed; that query follows once it can be told. */
+  recorded(sessionId: string, terminalId: string): { output: string; truncated: boolean; cursor: number; held: StreamLink[] } {
     const { recorded, redactors } = this.get(sessionId, terminalId);
     return { output: recorded.text, truncated: recorded.truncated, cursor: recorded.cursor,
-      holding: redactors.stdout.holding || redactors.stderr.holding };
+      held: OUTPUT_STREAMS.flatMap((stream) => redactors[stream].held ?? []) };
   }
 
-  linkCuts(sessionId: string, terminalId: string): TerminalLinkCuts {
-    const { cutLink, output, drained } = this.get(sessionId, terminalId);
-    return { rest: cutLinkRest(cutLink, output.text, drained), undecided: drained ? null : undecidedLink(output.text) };
+  /** Where the output given to the agent is cut inside a link. */
+  linkCuts(sessionId: string, terminalId: string): LinkCut[] {
+    const { output, redactors } = this.get(sessionId, terminalId);
+    return OUTPUT_STREAMS.flatMap((stream) => {
+      const { cutLink, runs, starts } = output.printed(stream);
+      const { link } = redactors[stream];
+      const undecided = link?.signed === false ? null : link;
+      const cuts: LinkCut[] = signedLinkPieces(cutLink, runs, undecided !== null).map(({ run, start, end, open }) =>
+        ({ start: starts[run]! + start, end: starts[run]! + end, open, of: open ? undecided! : SIGNED }));
+      const last = runs.at(-1) ?? "";
+      const ending = undecided && undecidedLink(last);
+      if (ending) {
+        const end = starts.at(-1)! + last.length;
+        const from = end - ending.link.length;
+        cuts.push({ from, start: from + ending.query, end, open: end === output.text.length, of: undecided });
+      }
+      return cuts;
+    });
   }
 
   async wait(sessionId: string, terminalId: string): Promise<WaitForTerminalExitResponse> {
@@ -551,7 +600,7 @@ export class AcpTerminalService {
     return terminal;
   }
 
-  private consume(id: string, terminal: LiveTerminal, stream: Readable, name: "stdout" | "stderr"): Promise<void> {
+  private consume(id: string, terminal: LiveTerminal, stream: Readable, name: OutputStream): Promise<void> {
     const decoder = new StringDecoder("utf8");
     return (async () => {
       for await (const chunk of stream) {
@@ -561,14 +610,13 @@ export class AcpTerminalService {
       const tail = decoder.end();
       if (!this.terminals.has(id)) return;
       if (tail) this.append(terminal, tail, name);
-      terminal.recorded.append(terminal.redactors[name].flush());
+      terminal.recorded.append(terminal.redactors[name].flush(), name);
     })().catch(() => {});
   }
 
-  private append(terminal: LiveTerminal, text: string, stream: "stdout" | "stderr"): void {
-    const dropped = terminal.output.append(text);
-    if (dropped) terminal.cutLink = unfinishedLink(terminal.cutLink + dropped);
-    terminal.recorded.append(terminal.redactors[stream].push(text));
+  private append(terminal: LiveTerminal, text: string, stream: OutputStream): void {
+    terminal.output.append(text, stream);
+    terminal.recorded.append(terminal.redactors[stream].push(text), stream);
   }
 
   private finish(terminal: LiveTerminal, code: number | null, signal: NodeJS.Signals | null): void {

@@ -2,11 +2,11 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   SignedUrlStreamRedactor,
-  cutLinkRest,
   evidenceLinkExpiry,
   evidenceLinkProblem,
   redactSignedUrl,
   redactSignedUrls,
+  signedLinkPieces,
   signedUrlExpiry,
   unavailableEvidence,
   unavailableEvidenceSentence,
@@ -232,35 +232,74 @@ test("a stream without a signed link is returned exactly as it arrived", () => {
 test("a stream holds back a query until its link ends, and says so", () => {
   const redactor = new SignedUrlStreamRedactor();
   assert.equal(redactor.push("see https://captures.example/a?versionId=1"), "see https://captures.example/a?");
-  assert.equal(redactor.holding, true);
+  assert.equal(redactor.held?.signed, null);
   assert.equal(redactor.push(" next"), "versionId=1 next");
-  assert.equal(redactor.holding, false);
+  assert.equal(redactor.held, null);
   assert.equal(redactor.push("https://captures.example/a?q=1"), "https://captures.example/a?");
   assert.equal(redactor.flush(), "q=1", "the stream ended with an ordinary link");
   redactor.push("https://captures.example/a?versionId=1&X-Amz-Date=20260102T110000Z");
   assert.equal(redactor.flush(), "[redacted]", "a signed link was cut off before its signature");
 });
 
-test("the rest of a link whose start was cut off is known by that start", () => {
+test("the pieces of a link that stand apart from its start are known by that start", () => {
+  const texts = (before: string, runs: string[], ending = false) =>
+    signedLinkPieces(before, runs, ending).map(({ run, start, end }) => runs[run]!.slice(start, end));
   const gcs = "https://storage.googleapis.com/b/a.png?alt=media&access_token=made0up0secret";
   for (const link of [gcs, `https://captures.example/shot.png?${V4}`]) {
     for (let cut = 1; cut < link.length; cut++) {
       const before = unfinishedLink(`text ${link.slice(0, cut)}`);
+      const rest = link.slice(Math.max(cut, link.indexOf("?") + 1));
       assert.equal(before, link.slice(0, cut));
-      assert.equal(cutLinkRest(before, `${link.slice(cut)}#top, then ?a=1&b=2`, false), link.slice(cut), `cut at ${cut}`);
-      assert.equal(cutLinkRest(before, link.slice(cut), true), link.slice(cut));
+      assert.deepEqual(texts(before, [`${link.slice(cut)}#top, then ?a=1&b=2`]), [rest], `cut at ${cut}`);
+      const shown = [link.slice(link.indexOf("?") + 1, cut), rest].filter(Boolean);
+      const pieces = texts("", [`text ${link.slice(0, cut)}`, `${link.slice(cut)} end`]);
+      assert.equal(pieces.at(-1), rest, `split at ${cut}`);
+      // Only a parameter's bare name may be missing.
+      if (pieces.length < shown.length) assert.match(shown[0]!, /^[\w-]*$/u);
     }
   }
   const plain = "https://captures.example/shot.png?versionId=1";
-  assert.equal(cutLinkRest(plain, "23 next", false), "", "an ordinary link");
-  assert.equal(cutLinkRest(plain, "23", true), "", "an ordinary link that ended the output");
-  assert.equal(cutLinkRest(plain, "23", false), "23", "a link that may still prove to be signed");
-  assert.equal(cutLinkRest("", "permission denied", false), "");
+  assert.deepEqual(texts(plain, ["23 next"], true), [], "an ordinary link");
+  assert.deepEqual(texts(plain, ["23"]), [], "an ordinary link that ended the output");
+  assert.deepEqual(signedLinkPieces(plain, ["23"], true), [{ run: 0, start: 0, end: 2, open: true }], "a link that may still prove to be signed");
+  assert.deepEqual(texts("", ["permission denied"], true), []);
+  assert.deepEqual(texts(`${plain}&X-Amz-`, ["Signature"], true), [], "part of a parameter's name");
+  assert.deepEqual(texts(`${plain}&X-Amz-`, ["Signature=made", "0up"], true), ["Signature=made", "0up"]);
   assert.equal(unfinishedLink("text https://captures.example/a "), "");
-  assert.equal(cutLinkRest("h", "ello ?sig=x", false), "", "a letter that starts no link");
+  assert.deepEqual(texts("h", ["ello ?sig=x"], true), [], "a letter that starts no link");
   const long = unfinishedLink(`https://captures.example/${"p".repeat(40_000)}?sig=made0up`);
   assert.ok(long.length < 100);
-  assert.equal(cutLinkRest(long, "0secret end", false), "0secret");
+  assert.deepEqual(texts(long, ["0secret end"]), ["0secret"]);
+});
+
+test("a stream says what became of the link it stopped in, to those who took it before", () => {
+  const link = "https://captures.example/a?versionId=1";
+  for (const [rest, signed, query] of [
+    ["23#top), then https://captures.example/b?sig=made0up", false, "versionId=123#top"],
+    ["&sig=made0up", true, "[redacted]"], ["&Signat", null, ""], [" next", false, "versionId=1"],
+  ] as const) {
+    const redactor = new SignedUrlStreamRedactor();
+    redactor.push(link);
+    const held = redactor.held!;
+    redactor.push(rest);
+    assert.deepEqual(held, { signed, rest: query }, rest);
+  }
+  const ended = new SignedUrlStreamRedactor();
+  ended.push(link);
+  const held = ended.held!;
+  ended.flush();
+  assert.deepEqual(held, { signed: false, rest: "versionId=1" });
+});
+
+test("an access token belongs to the host whose query it is in", () => {
+  const storage = "https://storage.googleapis.com/archive?access_token=made0up0secret";
+  for (const text of [`https://diagnostics.example/report/${storage}`, `https://diagnostics.example/source=${storage}`]) {
+    assert.equal(redactSignedUrl(text), null);
+    assert.equal(redactSignedUrls(text), text);
+  }
+  for (const text of [storage, `https://a.example/x,${storage}`, `https://a.example/?next=/${storage}`]) {
+    assert.doesNotMatch(redactSignedUrls(text), /secret/u, text);
+  }
 });
 
 test("a link that ends some text is undecided until it ends or proves to be signed", () => {

@@ -5,7 +5,7 @@ import { SignedUrlStreamRedactor, redactSignedUrls, type SessionEventPayload } f
 export function redactPartialToolText(text: string): string {
   const redactor = new SignedUrlStreamRedactor();
   const redacted = redactor.push(text);
-  return redactor.holding ? `${redacted}…` : redacted;
+  return redactor.held ? `${redacted}…` : redacted;
 }
 
 /**

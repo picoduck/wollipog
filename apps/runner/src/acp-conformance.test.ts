@@ -1234,7 +1234,9 @@ test("truncated terminal output an agent puts in a tool call's text is stored wi
     // Told again after the release, with other text around it, by a call that names no terminal.
     await terminal.release();
     for (const text of [`Ran:\n\`\`\`\n${read}\n\`\`\``, `$ ${rest}\r\nend`, `\`${rest}\``, rest]) terminal.update(text, { reference: false });
-    assert.deepEqual(terminal.toolTexts(), ["… end", "Ran:\n```\n… end\n```", "$ …\r\nend", "`…`", "…"], `${left} left`);
+    // What is left of the link's host and path is no secret.
+    const kept = `${SIGNED_LINK.slice(-left, AT.length)}…`;
+    assert.deepEqual(terminal.toolTexts(), [`${kept} end`, `Ran:\n\`\`\`\n${kept} end\n\`\`\``, `$ ${kept}\r\nend`, `\`${kept}\``, kept], `${left} left`);
     assert.doesNotMatch(terminal.output(), /secret|made-up%2F/u);
   }
 });
@@ -1308,8 +1310,94 @@ test("releasing a terminal finishes the link its recorded output stopped in, and
   assert.equal(await released(`${AT}versionId=1`, '"><span>unseen\n'), `${AT}versionId=1`, "markup follows the link");
   assert.equal(await released(`${AT}versionId=made-up`, "&b=made-up", "none"), `${AT}…`, "the command was still printing the link");
   assert.equal(await released(`${AT}versionId=made-up`, "", "exit"), `${AT}…`, "a process it started may still print the rest");
-  assert.equal(await released(`${AT}versionId=made-up`, `&sig=made0up0secret ${"later ".repeat(30)}`, "end", 80), `${AT}…`, "the part between was lost");
+  assert.equal(await released(`${AT}versionId=made-up`, `&sig=made0up0secret ${"later ".repeat(30)}`, "end", 80), `${AT}[redacted]`, "the part between was lost");
   assert.equal(await released("done\n", "later\n"), "done\n", "nothing else is added at release");
+});
+
+test("a signed link that the other stream interrupts is left out of a tool call's text (#1329)", async (t) => {
+  const terminal = terminalClient(t);
+  for (const limit of [100_000, 18]) {
+    for (const cut of [5, AT.length, AT.length + 20, SIGNED_LINK.length - 14]) {
+      await terminal.start(limit);
+      await terminal.print(SIGNED_LINK.slice(0, cut));
+      await terminal.print("warning\n", 1);
+      await terminal.print(`${SIGNED_LINK.slice(cut)} end`);
+      const read = await terminal.read();
+      assert.equal(read, `${SIGNED_LINK.slice(0, cut)}warning\n${SIGNED_LINK.slice(cut)} end`.slice(-limit));
+      terminal.update(read, { reference: false });
+      assert.doesNotMatch(terminal.toolTexts()[0]!, /secret|made-up%2F/u, `${limit} ${cut}`);
+      assert.ok(terminal.toolTexts()[0]!.endsWith("… end"));
+    }
+  }
+  // Read while the other stream's line is the last thing printed, then told once the signature is there.
+  await terminal.start();
+  await terminal.print(`${AT}versionId=made-up`);
+  await terminal.print("warning\n", 1);
+  const early = await terminal.read();
+  await terminal.print("&sig=made0up0secret end");
+  terminal.update(early, { reference: false });
+  assert.deepEqual(terminal.toolTexts(), [`${AT}…warning\n`]);
+});
+
+test("a short piece of a signed link is told apart by the text around it (#1329)", async (t) => {
+  const terminal = terminalClient(t);
+  await terminal.start();
+  await terminal.print(`${AT}sig=made0`);
+  await terminal.print("50%", 1);
+  await terminal.print("up0sec");
+  await terminal.print("60%", 1);
+  await terminal.print("ret end");
+  const read = await terminal.read();
+  assert.equal(read, `${AT}sig=made050%up0sec60%ret end`);
+  for (const text of [read, "the up0sector, a secret"]) terminal.update(text, { reference: false });
+  assert.deepEqual(terminal.toolTexts(), [`${AT}[redacted] end`, "the up0sector, a secret"]);
+  await terminal.start(12);
+  await terminal.print(`${AT}sig=made0up0sec`);
+  await terminal.print("60% \n", 1);
+  await terminal.print("ret end");
+  assert.equal(await terminal.read(), "60% \nret end");
+  terminal.update("got 60% \nret end", { reference: false });
+  assert.deepEqual(terminal.toolTexts(), ["got 60% \n… end"]);
+});
+
+test("a remembered piece never hides what a whole signed link is recognized by (#1329)", async (t) => {
+  const terminal = terminalClient(t);
+  for (const name of ["Signature", "X-Amz-Signature=", "X-Amz-Signature=made"]) {
+    await terminal.start(name.length);
+    await terminal.print(`${AT}a=1&${name}`);
+    assert.equal(await terminal.read(), name);
+    for (const text of [`${AT}${name}${name.includes("=") ? "" : "="}made0up0secret end`, "The Signature field"]) terminal.update(text, { reference: false });
+    assert.deepEqual(terminal.toolTexts(), [`${AT}[redacted] end`, "The Signature field"], name);
+  }
+});
+
+test("a link that proved to be ordinary is kept in a tool call's text (#1329)", async (t) => {
+  const terminal = terminalClient(t);
+  const link = "https://example.test/docs?tab=details";
+  for (const limit of [100_000, 11]) {
+    for (const ending of ["end", "more"]) {
+      await terminal.start(limit);
+      await terminal.print(link);
+      const read = await terminal.read();
+      if (ending === "end") await terminal.end(); else await terminal.print(" more");
+      await terminal.release();
+      terminal.update(read, { reference: false });
+      assert.deepEqual(terminal.toolTexts(), [read]);
+    }
+  }
+});
+
+test("releasing a terminal adds only the held query when the other stream printed meanwhile (#1329)", async (t) => {
+  const terminal = terminalClient(t);
+  for (const [rest, added] of [["&sig=made0up0secret end\n", "[redacted]"], ["&b=2 end\n", "versionId=1&b=2"], ["&b=2", "…"]] as const) {
+    await terminal.start();
+    await terminal.print(`${AT}versionId=1`);
+    terminal.update();
+    await terminal.print("warning\n", 1);
+    await terminal.print(rest);
+    await terminal.release();
+    assert.equal(terminal.output(), `${AT}${added}`);
+  }
 });
 
 async function fixture(name: string): Promise<{ result: unknown }> {
