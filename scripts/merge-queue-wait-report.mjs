@@ -660,7 +660,7 @@ function boundaryNotes(outsideWindow) {
   return [
     ...(crossing.length ? [`Outside the window, not counted: ${queueEpisodes.length} merges and ${removals.length} removals of tracked pull requests (${pullRequestList(crossing)}). Combine the adjacent slices to count them.`] : []),
     ...(stillQueued.length ? [`Still queued when collected: ${pullRequestList(stillQueued)}. Recollect after these entries end, or their outcome can be missing from a later slice.`] : []),
-    ...(unrecordedWindows.length ? [`Windows collected without boundary records: ${unrecordedWindows.length}. Queue events that cross their edges can be missing, and named events inside them can be left uncounted. Collect them again to count them.`] : []),
+    ...(unrecordedWindows.length ? [`Windows collected without boundary records: ${unrecordedWindows.length}. Queue events that cross their edges can be missing, and an event listed as not counted can already be in their totals. Collect them again to be exact.`] : []),
   ];
 }
 

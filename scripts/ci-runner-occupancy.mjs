@@ -256,30 +256,31 @@ export function combineQueueWaitDays(reports) {
     .sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt));
   const windowsOf = (report) => report.windows ?? [{ since: report.since, until: report.until }];
   const identity = (removal) => `${removal.pullRequest}/${removal.at}/${removal.reason}`;
-  // Reports from before #4559 name only their timed-out removals. Their other removals survive as
-  // counts, over windows listed in unrecordedWindows, and cannot be matched to a named one.
-  const unrecordedWindows = reports.flatMap((report) => report.outsideWindow ? report.outsideWindow.unrecordedWindows : windowsOf(report));
   const isTimeout = (removal) => removal.reason === "checks_timed_out";
-  const namedBy = (report) => unique([...report.summary.timedOut, ...(report.removals ?? [])], identity);
-  const named = reports.flatMap(namedBy);
+  const named = reports.flatMap((report) => [...report.summary.timedOut, ...(report.removals ?? [])]);
   const known = unique([...named, ...reports.flatMap((report) => report.outsideWindow?.removals ?? [])], identity);
-  // Decided only from the known removals and the windows, so order and grouping cannot matter. A
-  // removal inside an unrecorded window may already be in its counts: name it, never count it twice.
-  const inside = insideWindows(reports.flatMap(windowsOf)), insideUnrecorded = insideWindows(unrecordedWindows);
+  // Reports from before #4559 name only their timed-out removals; the rest survive as counts. Keep
+  // what decides which removals those counts hold: the window, both ends of which were included,
+  // and the pull requests whose removals were read.
+  const unrecordedWindows = reports.flatMap((report) => report.outsideWindow ? report.outsideWindow.unrecordedWindows : [{
+    since: report.since, until: report.until, pullRequests: [...new Set(report.metrics.map((metric) => metric.pullRequest))],
+    removalReasons: Object.fromEntries(Object.entries(report.summary.removalReasons).filter(([reason]) => reason !== "checks_timed_out")) }]);
+  const inUnnamedCount = (removal) => unrecordedWindows.some((window) => window.removalReasons[removal.reason] > 0 &&
+    window.pullRequests.includes(removal.pullRequest) &&
+    Date.parse(removal.at) >= Date.parse(window.since) && Date.parse(removal.at) <= Date.parse(window.until));
+  // Decided only from the known removals and the windows, so order and grouping cannot matter.
+  const inside = insideWindows(reports.flatMap(windowsOf));
   const timeouts = new Set(named.filter(isTimeout).map(identity));
   const counts = (removal) => isTimeout(removal) ? timeouts.has(identity(removal)) || inside(removal.at)
-    : inside(removal.at) && !insideUnrecorded(removal.at);
+    : inside(removal.at) && !inUnnamedCount(removal);
   const removals = known.filter(counts);
   const since = reports.map((report) => report.since).sort()[0], until = reports.map((report) => report.until).sort().at(-1);
   const summary = summarize(metrics, removals, reports[0].summary.timeoutMinutes);
   // Shared endpoints can repeat a removal known only as a count, so report the per-day sums
   // beside an explicit duplicate-risk flag rather than guess.
   const { checks_timed_out: timedOut, ...reasonSums } = summary.removalReasons;
-  const partlyNamed = reports.filter((report) => report.outsideWindow?.unrecordedWindows.length !== 0);
-  for (const report of partlyNamed) for (const [reason, count] of Object.entries(report.summary.removalReasons)) {
-    const unnamed = count - namedBy(report).filter((removal) => removal.reason === reason).length;
-    if (reason !== "checks_timed_out" && unnamed > 0) reasonSums[reason] = (reasonSums[reason] ?? 0) + unnamed;
-  }
+  for (const window of unrecordedWindows) for (const [reason, count] of Object.entries(window.removalReasons))
+    reasonSums[reason] = (reasonSums[reason] ?? 0) + count;
   summary.removalReasons = { ...reasonSums, ...(timedOut ? { checks_timed_out: timedOut } : {}) };
   return { repository: reports[0].repository, since, until,
     windows: reports.flatMap(windowsOf).sort((a, b) => a.since.localeCompare(b.since)),

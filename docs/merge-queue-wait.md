@@ -135,9 +135,10 @@ report names those pull requests. Combine this view's adjacent `--json` slices w
 slice: a recorded removal is counted once when it falls inside another combined
 window. Reports collected before `outsideWindow` existed keep only counts for removals
 other than `checks_timed_out`. Combining one keeps those counts, which can repeat at a
-shared edge, and sets `nonTimeoutRemovalCountsMayRepeatAtSharedEndpoints`. A removal
-another slice names inside that report's window may already be in its count, so it stays
-named in `outsideWindow` instead of being counted twice.
+shared edge, and sets `nonTimeoutRemovalCountsMayRepeatAtSharedEndpoints`. When that
+report's count already holds a removal another slice names (it tracked the pull request,
+its window covers the time and it counted that reason), the removal stays named in
+`outsideWindow` instead of being counted twice.
 
 This view does not record entries that are still queued. Collect a slice only after its
 entries have ended; an ejection after collection is otherwise missing from every slice.
