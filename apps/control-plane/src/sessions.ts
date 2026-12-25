@@ -21961,7 +21961,7 @@ export class SessionsService {
     child: SessionView,
     decision: WorkflowDecisionView,
     snapshot: Extract<WorkflowDecisionResourceSnapshot, { category: "pr_merge" }>,
-  ): Promise<ServiceResult<{ forgeHeadSha: string }>> {
+  ): Promise<ServiceResult<{ forgeHeadSha: string; webUrl?: string }>> {
     const admission = decision.actionAdmission;
     const command = canonicalPrMergeEnqueueCommand(snapshot);
     const wollipogQueued = this.wollipogMayHaveEnqueued(decision);
@@ -22030,7 +22030,8 @@ export class SessionsService {
         proof.forgeHeadSha !== snapshot.headSha) {
       return fail(proof.error ?? "forge did not prove the exact approved head was merged", 409);
     }
-    return ok({ forgeHeadSha: proof.forgeHeadSha });
+    // The runner accepts only a forge answer that carries exactly this address.
+    return ok({ forgeHeadSha: proof.forgeHeadSha, webUrl: pullRequestUrl });
   }
 
   /** The approving authority must still stand after the forge read. A live reconcile also needs a

@@ -7904,34 +7904,62 @@ test("Guardian-direct merge receipts consume once and fail closed across every c
 
   await t.test("GitLab's own address decides which external merge is claimed, not the written host (#1450)", async () => {
     const https = "https://gitlab.example.com/group/project/-/merge_requests/1450";
-    const cases: Array<{ name: string; addresses: Array<string | undefined>; settles: boolean[] }> = [
-      { name: "two spellings of one installation", addresses: [https, https], settles: [true, false] },
-      { name: "an HTTP and an HTTPS installation", addresses: ["http://gitlab.example.com/group/project/-/merge_requests/1450", https], settles: [true, true] },
-      { name: "a runner that does not report the address", addresses: [undefined, undefined], settles: [true, false] },
+    const http = "http://gitlab.example.com/group/project/-/merge_requests/1450";
+    const bare = "gitlab.example.com/group/project";
+    const port = "gitlab.example.com:443/group/project";
+    type Step = [repository: string, webUrl: string | undefined, settles: boolean];
+    const cases: Array<{ name: string; steps: Step[] }> = [
+      { name: "two spellings of one installation", steps: [[bare, https, true], [port, https, false]] },
+      { name: "an HTTP then an HTTPS installation", steps: [[bare, http, true], [port, https, true]] },
+      { name: "an HTTPS then an HTTP installation", steps: [[port, https, true], [bare, http, true]] },
+      { name: "two names for one installation", steps: [["gitlab.internal/group/project", https, true], [bare, https, false]] },
+      { name: "a runner that starts reporting the address", steps: [[bare, undefined, false], [port, undefined, false], [bare, http, true]] },
     ];
-    for (const { name, addresses, settles } of cases) {
-      const { db, svc, parent, child, createChild } = setup(AGENT_ID);
+    for (const { name, steps } of cases) {
+      const { db, svc, parent, createChild } = setup(AGENT_ID);
       try {
-        const children = [child, createChild(AGENT_ID)];
         const headSha = "a".repeat(40);
-        for (const [index, repository] of ["gitlab.example.com/group/project", "gitlab.example.com:443/group/project"].entries()) {
-          const requester = children[index]!;
+        for (const [index, [repository, webUrl, settles]] of steps.entries()) {
+          const requester = createChild(AGENT_ID);
           const resourceSnapshot = { category: "pr_merge" as const, repository, pullRequest: 1450, headSha, reviewResult: "merge" as const,
             requiredChecks: { headSha, status: "passed" as const, checkedAt: Date.now(), checks: [{ name: "CI", state: "passed" as const }] },
             mergeMethod: "merge" as const, squash: true, removeSourceBranch: false };
           const decision = svc.createWorkflowDecision(requester.id, { requestId: `gitlab-${index}`, resourceKey: repository, resourceSnapshot });
           assert.ok(decision.ok && decision.data, decision.error);
-          assert.ok(svc.resolveDescendantRequest(parent.id, requester.id, decision.data.occurrenceId,
+          const { occurrenceId } = decision.data;
+          assert.ok(svc.resolveDescendantRequest(parent.id, requester.id, occurrenceId,
             { action: "resolve_workflow_decision", outcome: "approve" }, () => true).ok);
           svc.campaignForgeReadNow = async (_campaign, [ref]) => [{ ref: ref!, observation: { forge: "gitlab", state: "merged", draft: false,
             headSha, baseRef: "main", approvals: { approved: true, approvedBy: 1, left: 0 }, pipeline: null, mergeTrain: null,
-            mergeCommitSha: "c".repeat(40), mergedAt: Date.now() + 1_000, webUrl: addresses[index] } }];
-          const settled = await svc.reconcileWorkflowDecision(requester.id, decision.data.occurrenceId, { resourceSnapshot, externalMerge: true });
-          assert.equal(settled.data?.status === "consumed", settles[index], `${name}: ${repository}: ${settled.error}`);
-          assert.equal(db.workflowDecisionByOccurrence(decision.data.occurrenceId)?.status, settles[index] ? "consumed" : "approved");
+            mergeCommitSha: "c".repeat(40), mergedAt: Date.now() + 1_000, webUrl } }];
+          const settled = await svc.reconcileWorkflowDecision(requester.id, occurrenceId, { resourceSnapshot, externalMerge: true });
+          assert.equal(settled.data?.status === "consumed", settles, `${name}: ${repository}: ${settled.error}`);
+          if (webUrl === undefined) assert.match(settled.error ?? "", /update the campaign's runner/u);
+          assert.equal(db.workflowDecisionByOccurrence(occurrenceId)?.status, settles ? "consumed" : "approved");
         }
       } finally { db.close(); }
     }
+  });
+
+  await t.test("an armed GitLab merge claims the address its proof matched (#1450)", async () => {
+    const { db, hub, svc, child } = setup(AGENT_ID);
+    try {
+      const repository = "gitlab.example.com/group/project";
+      const snapshot = { category: "pr_merge" as const, repository, pullRequest: 1450, headSha: "a".repeat(40), reviewResult: "merge" as const,
+        requiredChecks: { headSha: "a".repeat(40), status: "passed" as const, checkedAt: 1, checks: [{ name: "CI", state: "passed" as const }] },
+        mergeMethod: "merge" as const, squash: true, removeSourceBranch: false };
+      const decision = svc.createWorkflowDecision(child.id, { requestId: "armed-gitlab", resourceKey: repository, resourceSnapshot: snapshot });
+      assert.ok(decision.ok && decision.data, decision.error);
+      const command = canonicalPrMergeEnqueueCommand(snapshot);
+      db.raw().prepare("UPDATE workflow_decisions SET status='approved', resolved_at=2 WHERE occurrence_id=?").run(decision.data.occurrenceId);
+      assert.ok(db.armWorkflowDecisionAction(decision.data.occurrenceId, { kind: "pr_merge_enqueue", command,
+        commandDigest: createHash("sha256").update(JSON.stringify({ kind: "pr_merge_enqueue", command }), "utf8").digest("hex"), armedAt: 3 }));
+      const seen: ReconcileWorkflowActionMessage[] = [];
+      hub.requestHandler = forgeProof(child, { decision: decision.data, command, snapshot }, () => true, seen);
+      const settled = await svc.reconcileWorkflowDecision(child.id, decision.data.occurrenceId, { resourceSnapshot: snapshot });
+      assert.equal(settled.data?.status, "consumed", settled.error);
+      assert.equal(seen[0]?.pullRequestUrl, prMergeChangeRequestUrl(snapshot), "the runner accepts only this exact address");
+    } finally { db.close(); }
   });
 
   await t.test("a superseded Codex admission cannot also claim a merge recorded on its replacement", async () => {

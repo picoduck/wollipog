@@ -79,7 +79,7 @@ import { lookupRate, priceUsage, resolveCostSource, sameRequestInputTier, type R
 import { collapseAgentSpawnObservations, type StructuredAgentSpawnObservation } from "./child-session-registry.js";
 import { WalCheckpointer, type WalCheckpointerOptions } from "./wal-checkpointer.js";
 import { FILE_BACKED_PAGE_CACHE_PRAGMA } from "./sqlite-page-cache.js";
-import { forgeMergeClaimDigest, forgeMergeReceiptDigest, type ForgeMerge } from "./forge-merge-claim.js";
+import { forgeMergeAddressUnknown, forgeMergeClaimDigest, forgeMergeNameDigest, forgeMergeReceiptDigest, type ForgeMerge } from "./forge-merge-claim.js";
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { open as openFile } from "node:fs/promises";
 import { uptime } from "node:os";
@@ -1246,9 +1246,11 @@ CREATE TABLE IF NOT EXISTS workflow_decision_action_receipts (
 );
 -- Each merged head a forge proof has already used to settle a decision (#1450). A merge is one fact
 -- for every session, so a claim deliberately references none and outlives the one that made it. It
--- holds only a digest of the repository, pull request and head.
+-- holds only digests of the repository, pull request and head: by the forge's own address, and by the
+-- written name. Either one already present means the merge is claimed.
 CREATE TABLE IF NOT EXISTS workflow_merge_claims (
   merge_digest TEXT PRIMARY KEY,
+  name_digest  TEXT NOT NULL UNIQUE,
   claimed_at   INTEGER NOT NULL
 );
 
@@ -28354,17 +28356,17 @@ export class ControlPlaneDb {
     return Number(result.changes) === 1 ? this.workflowDecisionByOccurrence(occurrenceId) : null;
   }
 
-  /** Claim a merged head for the one decision it settles; false once any session has claimed it. Call
-   * inside the transaction that settles the decision. */
+  /** Claim a merged head for the one decision it settles; false once any session has claimed it, by
+   * its address or its written name. Call inside the transaction that settles the decision. */
   private claimForgeMerge(merge: ForgeMerge, now: number): boolean {
-    return Number(this.stmt(`INSERT INTO workflow_merge_claims (merge_digest, claimed_at) VALUES (?, ?)
-      ON CONFLICT(merge_digest) DO NOTHING`).run(forgeMergeClaimDigest(merge), now).changes) === 1;
+    return Number(this.stmt(`INSERT INTO workflow_merge_claims (merge_digest, name_digest, claimed_at) VALUES (?, ?, ?)
+      ON CONFLICT DO NOTHING`).run(forgeMergeClaimDigest(merge), forgeMergeNameDigest(merge), now).changes) === 1;
   }
 
   /** Consume an approval that was never armed because the forge proves its approved head merged. */
   consumeForgeMergedWorkflowDecision(occurrenceId: string, merge: ForgeMerge, now: number): WorkflowDecisionView | null {
     return this.atomic(() => this.workflowDecisionByOccurrence(occurrenceId)?.status === "approved" &&
-      this.claimForgeMerge(merge, now) ? this.consumeWorkflowDecision(occurrenceId, now) : null);
+      !forgeMergeAddressUnknown(merge) && this.claimForgeMerge(merge, now) ? this.consumeWorkflowDecision(occurrenceId, now) : null);
   }
 
   workflowForgeRefusalCandidates(sessionId: string): WorkflowDecisionView[] {
@@ -28725,7 +28727,7 @@ export class ControlPlaneDb {
         this.db.exec("COMMIT");
         return null;
       }
-      if (options.forgeMerge && !this.claimForgeMerge(options.forgeMerge, now)) {
+      if (options.forgeMerge && (forgeMergeAddressUnknown(options.forgeMerge) || !this.claimForgeMerge(options.forgeMerge, now))) {
         this.db.exec("ROLLBACK");
         return null;
       }

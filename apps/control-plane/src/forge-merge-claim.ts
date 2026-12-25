@@ -24,21 +24,24 @@ function mergeRequestKey(webUrl: string | undefined, pullRequest: number): strin
 }
 
 /** The claim every session shares. Repository names (a GitLab host and namespace included) ignore
- * letter case, so each spelling yields the same claim (#1450). GitLab's own address decides when the
- * proof reported it, because `host` and `host:443` can be one installation or two. Without it the
- * name is used as written, which an armed merge's proof already requires to be that address. */
+ * letter case, so each spelling yields the same claim (#1450). GitLab's own address decides which
+ * merge request it is, because `host` and `host:443` can be one installation or two. A settlement
+ * from before addresses were recorded has only its written name. */
 export function forgeMergeClaimDigest(merge: ForgeMerge): string {
   return digest({ claim: "forge-merge", pullRequest: mergeRequestKey(merge.webUrl, merge.pullRequest) ??
     forgeRefKey({ repository: merge.repository, number: merge.pullRequest }), headSha: merge.headSha });
 }
 
-/** Whether only GitLab's own address can say which merge request this is: its written port is the
- * HTTPS default or zero-padded, and an older runner did not report the address. */
+/** The same merge by its written name alone. A claim keeps both, so a merge that is already claimed
+ * is recognized by either: its address may have been unknown when it settled. */
+export function forgeMergeNameDigest(merge: ForgeMerge): string {
+  return forgeMergeClaimDigest({ ...merge, webUrl: undefined });
+}
+
+/** Whether the proof leaves open which merge request this is: a GitLab one without GitLab's own
+ * address, which an older runner does not report. */
 export function forgeMergeAddressUnknown(merge: Pick<ForgeMerge, "repository" | "pullRequest" | "webUrl">): boolean {
-  const location = campaignRepositoryLocation(merge.repository);
-  if (location?.forge !== "gitlab" || mergeRequestKey(merge.webUrl, merge.pullRequest) !== null) return false;
-  const written = `https://${location.host}`;
-  return !URL.canParse(written) || new URL(written).host !== location.host.toLowerCase();
+  return campaignRepositoryLocation(merge.repository)?.forge === "gitlab" && mergeRequestKey(merge.webUrl, merge.pullRequest) === null;
 }
 
 /** The session-scoped receipt of the same settlement, over the repository name as written. Its

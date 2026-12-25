@@ -45,15 +45,14 @@ test("GitLab's own address decides which merge a claim names, however the host w
   }
 });
 
-test("only a redundantly written port needs GitLab's own address", () => {
+test("every GitLab merge needs GitLab's own address, and a GitHub one needs none", () => {
   const unknown = (repository: string, webUrl?: string) => forgeMergeAddressUnknown({ repository, pullRequest: 1450, webUrl });
-  for (const host of ["gitlab.example.com:443", "gitlab.example.com:0443", "gitlab.example.com:08443"]) {
-    assert.equal(unknown(`${host}/group/project`), true, host);
-    assert.equal(unknown(`${host}/group/project`, "https://gitlab.example.com/group/project/-/merge_requests/1450"), false, host);
+  for (const repository of ["gitlab.com/group/project", "gitlab.example.com/group/project", "gitlab.example.com:443/group/project"]) {
+    assert.equal(unknown(repository), true, repository);
+    assert.equal(unknown(repository, "https://gitlab.example.com/group/project/-/merge_requests/9"), true, "another merge request's address");
+    assert.equal(unknown(repository, "https://gitlab.example.com/group/project/-/merge_requests/1450"), false, repository);
   }
-  for (const repository of ["picoduck/wollipog", "gitlab.com/group/project", "GitLab.example.com:8443/group/project"]) {
-    assert.equal(unknown(repository), false, repository);
-  }
+  assert.equal(unknown("picoduck/wollipog"), false);
 });
 
 test("the receipt digest keeps the format earlier versions stored", () => {
@@ -63,7 +62,7 @@ test("the receipt digest keeps the format earlier versions stored", () => {
 
 const open = (path: string) => {
   const db = ControlPlaneDb.open(path);
-  const decide = (sessionId: string, occurrenceId: string, claimed: ForgeMerge, armed = true) => {
+  const decide = (sessionId: string, occurrenceId: string, { webUrl: _notStored, ...claimed }: ForgeMerge, armed = true) => {
     const resourceSnapshot: WorkflowDecisionResourceSnapshot = { category: "pr_merge", ...claimed, reviewResult: "merge",
       requiredChecks: { headSha: claimed.headSha, status: "passed", checkedAt: 1, checks: [{ name: "CI", state: "passed" }] } };
     assert.ok(db.createWorkflowDecision({ requestId: occurrenceId, occurrenceId, sessionId, controllingSessionId: "parent",
@@ -166,6 +165,40 @@ test("an upgrade claims the merges earlier versions settled, before their sessio
   } finally { upgraded.db.close(); }
 }));
 
+test("reopening never adds a claim for a GitLab merge already claimed by its address", () => withDatabase((path) => {
+  const http = { ...merge("gitlab.example.com/group/project"), webUrl: "http://gitlab.example.com/group/project/-/merge_requests/1450" };
+  const https = { ...merge("gitlab.example.com:443/group/project"), webUrl: "https://gitlab.example.com/group/project/-/merge_requests/1450" };
+  const first = open(path);
+  first.decide("sibling", "http", http);
+  assert.ok(first.settle("http", http));
+  const claimed = first.claims();
+  first.db.close();
+  const second = open(path);
+  assert.deepEqual(second.claims(), claimed);
+  second.decide("sibling", "https", https);
+  assert.ok(second.settle("https", https), "the HTTPS installation of the same host is another merge");
+  assert.equal(second.claims().length, 2);
+  second.db.close();
+  const third = open(path);
+  try { assert.equal(third.claims().length, 2); } finally { third.db.close(); }
+}));
+
+test("a GitLab merge settled before addresses were recorded stays claimed under its written name", () => withDatabase((path) => {
+  const legacy = open(path);
+  const written = merge("gitlab.example.com/group/project");
+  legacy.decide("child", "legacy", written);
+  legacy.settleLegacy("child", "legacy", forgeMergeReceiptDigest(written));
+  legacy.db.close();
+  const upgraded = open(path);
+  try {
+    upgraded.db.deleteSession("child");
+    const again = { ...merge("GitLab.example.com/Group/Project"), webUrl: "http://gitlab.example.com/group/project/-/merge_requests/1450" };
+    upgraded.decide("sibling", "again", again);
+    assert.equal(upgraded.settle("again", again), null);
+    assert.equal(upgraded.db.workflowDecisionByOccurrence("again")?.status, "approved");
+  } finally { upgraded.db.close(); }
+}));
+
 test("a merge an older version settles during a rollback is claimed at the next upgrade", () => withDatabase((path) => {
   open(path).db.close();
   const rolledBack = open(path);
@@ -218,7 +251,7 @@ test("a refused claim leaves no receipt behind, and a claim stores only a digest
     assert.equal(receipts(), before);
     assert.deepEqual(claims(), [forgeMergeClaimDigest(merge("picoduck/wollipog"))]);
     assert.deepEqual(db.raw().prepare("PRAGMA table_info(workflow_merge_claims)").all().map((column) => column.name),
-      ["merge_digest", "claimed_at"]);
+      ["merge_digest", "name_digest", "claimed_at"]);
     assert.deepEqual(db.raw().prepare("PRAGMA foreign_key_list(workflow_merge_claims)").all(), []);
   } finally { db.close(); }
 }));
