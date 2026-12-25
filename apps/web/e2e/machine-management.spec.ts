@@ -1843,6 +1843,21 @@ const machineLabels = (page: import("@playwright/test").Page) => page.evaluate((
   };
 });
 
+/** A tap on the first and last pixel of a control's 44px target, each way, lands on it: nothing clips or covers it. */
+async function expectTapsLand(controls: import("@playwright/test").Locator) {
+  await expect(controls).not.toHaveCount(0);
+  for (const control of await controls.all()) {
+    await control.scrollIntoViewIfNeeded();
+    const missed = await control.evaluate((element) => {
+      const { left, top, width, height } = element.getBoundingClientRect();
+      const lands = (dx: number, dy: number) => element.contains(document.elementFromPoint(left + width / 2 + dx, top + height / 2 + dy));
+      return Object.entries({ top: [0, -22], bottom: [0, 21], left: [-22, 0], right: [21, 0] })
+        .filter(([, [dx, dy]]) => !lands(dx!, dy!)).map(([side]) => `${element.getAttribute("aria-label") ?? element.textContent?.trim()} ${side}`);
+    });
+    expect(missed, "every edge of the 44px target takes a tap").toEqual([]);
+  }
+}
+
 /** The kind and OS read exactly `names`, one text line tall, as plain facts apart from every action. */
 async function expectCompactLabels(page: import("@playwright/test").Page, names: string[]) {
   await expect.poll(async () => (await machineLabels(page)).labels.map((label) => label.text)).toEqual(names);
@@ -1850,7 +1865,10 @@ async function expectCompactLabels(page: import("@playwright/test").Page, names:
   expect(actions.length, "there are Machine actions to compare with").toBeGreaterThan(0);
   const facts = page.getByRole("list", { name: "Machine Details" });
   for (const label of labels) {
-    await expect(facts.getByRole("listitem", { name: label.text, exact: true }), "assistive technology reads the visible name").toHaveCount(1);
+    const fact = facts.getByRole("listitem", { name: label.text, exact: true });
+    await expect(fact, "assistive technology reads the visible name").toHaveCount(1);
+    // The line clips what its facts push past its end, which the fact's own box cannot show.
+    await expectFullyInViewport(fact, label.text);
     expect(label.tooltip).toBe(label.text);
     expect(label.cut, `${label.text} is drawn whole`).toBe(false);
     expect(label.height, `${label.text} takes its text's own height`).toBeCloseTo(label.lineHeight, 0);
@@ -1887,13 +1905,17 @@ for (const viewport of [{ width: 320, height: 640 }, { width: 390, height: 844 }
           await expectNoHorizontalOverflow(page.locator(".master-detail-detail"), "The machine detail");
         }
         await expectTouchTargets(bar, "button");
+        await expectTapsLand(bar.getByRole("button"));
         for (const action of await bar.getByRole("button").all()) await expectFullyInViewport(action, "The detail bar's action");
 
         // Rediscover and Manage are the menu's Rediscover Agents and Settings… (#2988).
         await bar.getByRole("button", { name: "Machine Actions" }).click();
         const menu = page.getByRole("menu", { name: "Machine Actions" });
         for (const name of ["Settings…", "Rediscover Agents"]) await expect(menu.getByRole("menuitem", { name, exact: true })).toBeVisible();
+        // The sheet slides in, and its rows measure a hair under 44px while it moves.
+        await page.evaluate(() => Promise.all(document.getAnimations().map((animation) => animation.finished.catch(() => undefined))));
         await expectTouchTargets(menu, "[role=menuitem]");
+        await expectTapsLand(menu.getByRole("menuitem"));
 
         await menu.getByRole("menuitem", { name: "Connection Details…" }).click();
         const details = page.getByRole("dialog", { name: "Connection Details" });
@@ -1919,6 +1941,7 @@ for (const viewport of [{ width: 320, height: 640 }, { width: 390, height: 844 }
       expect(new Set(tops).size, "the action row wraps").toBeGreaterThan(1);
       await expectCompactLabels(page, ["SSH", "Linux"]);
       await expectTouchTargets(actions, "button");
+      await expectTapsLand(actions.getByRole("button"));
       for (const action of await actions.getByRole("button").all()) await expectFullyInViewport(action, "The notice's action");
       await expectPageNoHorizontalOverflow(page);
       await expectNoHorizontalOverflow(page.locator(".master-detail-detail"), "The machine detail");
