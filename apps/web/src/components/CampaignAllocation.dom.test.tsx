@@ -7,6 +7,7 @@ import type { CampaignBudgetView, SessionView } from "@wollipog/protocol";
 import { api, ApiError } from "../api.js";
 import { assertNoDomNode } from "../dom-test-assertions.js";
 import { guardrailPatch, guardrailDraft, guardrailSummary, KEPT_LIMIT_ERROR } from "../guardrail-values.js";
+import { ViewerIdentityContext } from "../resolver-identity.js";
 import { CampaignAllocation } from "./CampaignAllocation.js";
 import { GuardrailsDialog, type GuardrailsDialogSession } from "./GuardrailsDialog.js";
 
@@ -19,8 +20,9 @@ for (const [name, value] of Object.entries({
   getComputedStyle: dom.getComputedStyle.bind(dom),
 })) Object.defineProperty(globalThis, name, { configurable: true, writable: true, value });
 
-const originals = { change: api.setCampaignRootAllocation, restart: api.restart, session: api.session };
+const originals = { increase: api.increaseCampaignBudget, change: api.setCampaignRootAllocation, restart: api.restart, session: api.session };
 afterEach(() => {
+  api.increaseCampaignBudget = originals.increase;
   api.setCampaignRootAllocation = originals.change; api.restart = originals.restart; api.session = originals.session;
 });
 
@@ -40,6 +42,15 @@ function exhausted(budget: Partial<CampaignBudgetView> = {}, session: Partial<Se
     campaignAllocation: { rootSessionId: "root", generation: "gen-1", revision: 3, cost: "allocated", toolCalls: "allocated", reserved: true, exhausted: ["cost"] },
     orchestratorCampaign: { policyRevision: 4, budget: { ...BUDGET, ...budget } }, ...session } as unknown as SessionView;
 }
+
+/** The same, in a Full Control campaign `usr_owner` authorized, on a control plane with increases. */
+function increasable(budget: Partial<CampaignBudgetView> = {}, session: Partial<SessionView> = {}): SessionView {
+  const base = exhausted({ ceilingRevision: 0, ...budget }, session);
+  return { ...base, orchestratorCampaign: { ...base.orchestratorCampaign!, control: { mode: "full_control",
+    boundary: { authorizedByUserId: "usr_owner", budgetAuthority: base.orchestratorCampaign!.budget!.authority } } } } as unknown as SessionView;
+}
+const seenBy = (userId: string, element: React.ReactElement) =>
+  <ViewerIdentityContext.Provider value={{ userId, shared: true, names: new Map() }}>{element}</ViewerIdentityContext.Provider>;
 
 /** What the server answers once the allocation is `costUsd`. */
 function raised(costUsd: number): SessionView {
@@ -288,4 +299,106 @@ test("an ordinary session's Guardrails are unchanged", async () => {
     await view.click("Save Guardrails");
     assert.deepEqual(saved, [{ costBudgetUsd: 0, costCheckpointsUsd: [1, 2.5], maxToolCalls: 0 }]);
   } finally { view.unmount(); }
+});
+
+test("an allocation past the campaign's limits asks the owner to confirm new totals, worked out for them", async () => {
+  const sent: unknown[] = [];
+  api.setCampaignRootAllocation = async () => { throw new Error("a redistribution can't do this"); };
+  api.increaseCampaignBudget = async (id, request) => { sent.push([id, request]); return raised(200); };
+  const view = await render(seenBy("usr_owner", <CampaignAllocation session={increasable()} />));
+  try {
+    await view.click("Change Allocation");
+    assert.match(view.text(), /up to \$60\.00\. For more, you confirm a higher campaign limit next\./);
+    await view.type("Cost Allocation", "200");
+    await view.type("Tool-Call Allocation", "10000");
+    await view.click("Save Allocation");
+    assert.deepEqual(sent, [], "nothing is increased before the owner confirms it");
+    // $30 and 100 calls stay reserved by the worker.
+    assert.equal(view.input("New Campaign Cost Limit")!.value, "230");
+    assert.equal(view.input("New Campaign Tool-Call Limit")!.value, "10100");
+    assert.equal(view.fact("Campaign Cost Limit"), "$90.00 to $230.00");
+    assert.equal(view.fact("Campaign Tool-Call Limit"), "300 tool calls to 10100 tool calls");
+    assert.match(view.fact("Left Unallocated")!, /^\$0\.00, 0 tool calls.*leave room/);
+    await view.click("Back");
+    assert.equal(view.input("Cost Allocation")!.value, "200", "going back keeps what was entered");
+    await view.click("Save Allocation");
+    await view.type("New Campaign Cost Limit", "260.5");
+    assert.match(view.fact("Left Unallocated")!, /^\$30\.50, 0 tool calls/);
+    await view.type("New Campaign Cost Limit", "229");
+    await view.click("Increase Campaign Limits");
+    assert.match(view.text(), /Enter at least \$230\.00 to cover/);
+    assert.deepEqual(sent, []);
+    await view.type("New Campaign Cost Limit", "260.5");
+    await view.click("Increase Campaign Limits");
+    assert.deepEqual(sent, [["root", { costUsd: 260.5, toolCalls: 10_100, rootAllocation: { costUsd: 200, toolCalls: 10_000 },
+      basis: { generation: "gen-1", revision: 3, policyRevision: 4, ceilingRevision: 0 } }]]);
+    assert.match(view.text(), /Campaign Limits Increased.*Restart the session to continue/);
+    assert.ok(view.button("Restart Session"));
+  } finally { view.unmount(); }
+});
+
+test("an amount the campaign already has room for is still only a redistribution", async () => {
+  const changes: unknown[] = [];
+  api.increaseCampaignBudget = async () => { throw new Error("no increase was needed"); };
+  api.setCampaignRootAllocation = async (_id, request) => { changes.push(request); return raised(60); };
+  const view = await render(seenBy("usr_owner", <CampaignAllocation session={increasable()} />));
+  try {
+    await view.click("Change Allocation");
+    await view.type("Cost Allocation", "60");
+    await view.click("Save Allocation");
+    assert.deepEqual(changes, [{ costUsd: 60, basis: { generation: "gen-1", revision: 3, policyRevision: 4 } }]);
+  } finally { view.unmount(); }
+});
+
+test("the owner can increase only one limit, and a used-up campaign says what to do", async () => {
+  const sent: Array<{ costUsd?: number; toolCalls?: number; rootAllocation?: unknown }> = [];
+  const usedUp = increasable({ state: "exhausted", reason: "Campaign allowance reached.", actual: { costUsd: 90, toolCalls: 40 }, outstanding: { costUsd: 10, toolCalls: 60 }, remaining: { costUsd: 0, toolCalls: 200 },
+    rootAllocation: { sessionId: "root", costUsd: 40, toolCalls: 100 } }, { campaignAllocation: { ...exhausted().campaignAllocation!, exhausted: [] } });
+  api.increaseCampaignBudget = async (_id, request) => { sent.push(request); return raised(40); };
+  const view = await render(seenBy("usr_owner", <CampaignAllocation session={usedUp} />));
+  try {
+    assert.match(view.text(), /Campaign Limits Used Up.*Campaign allowance reached\. None of its sessions can continue\. Increase the campaign's limits, then restart/);
+    assertNoDomNode(view.button("Restart Session"));
+    await view.click("Increase Campaign Limits");
+    await view.type("New Campaign Cost Limit", "90");
+    await view.click("Increase Campaign Limits");
+    assert.match(view.text(), /Enter at least \$100\.00/, "the $10 the Orchestrator still reserves is covered too");
+    await view.type("New Campaign Cost Limit", "120");
+    await view.click("Increase Campaign Limits");
+    assert.deepEqual(sent.map(({ costUsd, toolCalls, rootAllocation }) => [costUsd, toolCalls, rootAllocation]), [[120, undefined, undefined]]);
+  } finally { view.unmount(); }
+});
+
+test("no increase is offered to anyone else, past the session's own limit, or where the campaign can't take one", async () => {
+  const own = increasable({ sessionLimits: { costBudgetUsd: 80, maxToolCalls: null } });
+  const custom = increasable();
+  (custom.orchestratorCampaign as { control: unknown }).control = undefined;
+  for (const [viewer, session] of [["usr_other", increasable()], ["usr_owner", custom], ["usr_owner", increasable({ ceilingRevision: undefined })],
+    ["usr_owner", increasable({ state: "accounting_unavailable", reason: "Unpriced usage." })],
+    ["usr_owner", increasable({}, { commandPermissions: { changeCampaignAllocation: { allowed: false, reason: "Viewer." } } as never })]] as const) {
+    const view = await render(seenBy(viewer, <CampaignAllocation session={session} />));
+    try { assertNoDomNode(view.button("Increase Campaign Limits")); } finally { view.unmount(); }
+  }
+  const view = await render(seenBy("usr_owner", <CampaignAllocation session={own} />));
+  try {
+    await view.click("Change Allocation");
+    await view.type("Cost Allocation", "80.01");
+    await view.click("Save Allocation");
+    assert.match(view.text(), /at most \$80\.00\. That is the Orchestrator's own session limit/);
+  } finally { view.unmount(); }
+});
+
+test("an ordinary change of the campaign's limits elsewhere starts the confirmation again from the current ones", async () => {
+  const container = document.createElement("div");
+  document.body.append(container);
+  const root = createRoot(container);
+  const show = (session: SessionView) => act(async () => root.render(seenBy("usr_owner", <CampaignAllocation session={session} />)));
+  await show(increasable());
+  try {
+    const open = [...container.querySelectorAll("button")].find((item) => item.textContent === "Increase Campaign Limits")!;
+    await act(async () => open.click());
+    assert.equal(container.querySelector("input")!.value, "90");
+    await show(increasable({ ceilingRevision: 1, authority: { ...BUDGET.authority, costUsd: 140 }, remaining: { costUsd: 80, toolCalls: 100 } }, { updatedAt: 30 }));
+    assert.equal(container.querySelector("input")!.value, "140");
+  } finally { act(() => root.unmount()); container.remove(); }
 });

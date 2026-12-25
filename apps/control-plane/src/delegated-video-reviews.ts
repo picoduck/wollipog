@@ -476,7 +476,8 @@ export class DelegatedVideoReviews {
 
   private admissionContext(root: SessionView, child: SessionView,
     uiEvidenceOwner: "human" | "orchestrator" = "orchestrator"): ReviewerAdmissionContext | null {
-    const control = root.orchestratorPolicy?.control, scope = root.orchestratorPolicy?.issueScope;
+    // The admission binds this boundary; an increase of the campaign's limits must not revoke it.
+    const control = this.db.campaignBudgets.controlAsAuthorized(root.id, root.orchestratorPolicy?.control), scope = root.orchestratorPolicy?.issueScope;
     if (control?.mode !== "full_control" || !control.boundary.evidenceAuthority || !scope) return null;
     const assignment = this.db.campaignWorkLedger.currentAssignment(child.id);
     const item = assignment && assignment.campaignSessionId === root.id ? this.db.raw()

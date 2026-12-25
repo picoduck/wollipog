@@ -314,8 +314,58 @@ test("an allocation change that restores a stale boundary applies only to the se
   } finally { h.db.close(); }
 });
 
+test("an increase leaves a stale boundary and its decisions alone, refused or applied; the owner's restart restores it", async () => {
+  const h = harness(4, { toolCalls: 300 });
+  try {
+    const previous = structuredClone(h.db.getSession("root")!.orchestratorPolicy!.control!);
+    const previousRevision = h.db.getSession("root")!.parentControlPolicy!.revision;
+    assert.ok(h.approve(await h.humanProposal("human-add", 1, [101])).ok);
+    h.leaveAsBeforeFix(previous, previousRevision);
+    const question = h.svc.createWorkflowDecision("child", { requestId: "question", resourceKey: "question", resourceSnapshot: {
+      category: "implementation_question", question: "May I run test A?", options: [{ optionId: "a", label: "Run Test A" }] } });
+    assert.ok(question.ok, question.error ?? "question");
+    const root = h.db.getSession("root")!;
+    const basis = { generation: root.campaignAllocation!.generation, revision: root.campaignAllocation!.revision,
+      policyRevision: previousRevision, ceilingRevision: h.db.campaignBudgets.view("root")!.ceilingRevision! };
+    const state = () => ({ policy: h.db.sessionOrchestratorPolicy("root"), revision: h.db.getSession("root")!.parentControlPolicy!.revision,
+      decision: h.db.workflowDecisionByOccurrence(question.data!.occurrenceId)!.status });
+    const before = state();
+    assert.equal(before.decision, "pending");
+    for (const refused of [h.svc.increaseCampaignBudget("root", { toolCalls: 300, basis }, h.principal),
+      h.svc.increaseCampaignBudget("root", { toolCalls: 400, basis: { ...basis, policyRevision: previousRevision + 1 } }, h.principal)]) {
+      assert.equal(refused.status, 409);
+      assert.deepEqual(state(), before, "a refusal restores nothing and revokes nothing");
+    }
+    const applied = h.svc.increaseCampaignBudget("root", { toolCalls: 400, basis }, h.principal);
+    assert.ok(applied.ok, applied.error ?? "refused");
+    assert.equal(h.boundary().budgetAuthority!.toolCalls, 400);
+    assert.deepEqual([state().revision, state().decision], [before.revision, "pending"]);
+    // Their next message or restart restores the boundary, with the new limit.
+    assert.equal(h.svc.restoreHumanCampaignAuthority(h.principal, "root"), null);
+    assert.equal(campaignBoundaryCurrent(h.db.getSession("root")!), true);
+    assert.equal(h.boundary().budgetAuthority!.toolCalls, 400);
+    assert.equal(h.db.campaignBudgets.view("root")!.authority.toolCalls, 400);
+  } finally { h.db.close(); }
+});
+
+test("an increase is refused for a boundary its author can't restore", async () => {
+  const h = harness(4, { toolCalls: 300 });
+  try {
+    const root = h.db.getSession("root")!, stored = h.db.sessionOrchestratorPolicy("root")!;
+    assert.ok(stored.control?.mode === "full_control");
+    stored.control.boundary.issueScopeRevision = 2; // History no scope approval explains.
+    h.db.raw().prepare("UPDATE sessions SET orchestrator_policy=? WHERE id='root'").run(JSON.stringify(stored));
+    const refused = h.svc.increaseCampaignBudget("root", { toolCalls: 400, basis: { generation: root.campaignAllocation!.generation,
+      revision: root.campaignAllocation!.revision, policyRevision: root.parentControlPolicy!.revision,
+      ceilingRevision: h.db.campaignBudgets.view("root")!.ceilingRevision! } }, h.principal);
+    assert.equal(refused.status, 409);
+    assert.match(refused.error!, /no longer matches its issue scope or policy/u);
+    assert.equal(h.db.campaignBudgets.view("root")!.authority.toolCalls, 300);
+  } finally { h.db.close(); }
+});
+
 test("repair never re-mints a boundary whose issue limit the scope and a consumed publication's slot exceed", async () => {
-  const h = harness(2);
+  const h = harness(2, { toolCalls: 300 });
   try {
     const previous = structuredClone(h.db.getSession("root")!.orchestratorPolicy!.control!);
     const previousRevision = h.db.getSession("root")!.parentControlPolicy!.revision;
@@ -330,6 +380,14 @@ test("repair never re-mints a boundary whose issue limit the scope and a consume
     assert.ok(h.db.resolveWorkflowDecision("workflow_publication", "orchestrator", "approved", 4));
     assert.ok(h.db.consumeWorkflowDecision("workflow_publication", 4));
     assert.equal(h.db.unsettledPublicationSlots("root"), 1);
+
+    // Nor does an increase authorize limits the campaign's restart would then refuse to use.
+    const allocation = h.db.getSession("root")!.campaignAllocation!, budget = h.db.campaignBudgets.view("root")!;
+    const increase = h.svc.increaseCampaignBudget("root", { toolCalls: 400, basis: { generation: allocation.generation,
+      revision: allocation.revision, policyRevision: previousRevision, ceilingRevision: budget.ceilingRevision! } }, h.principal);
+    assert.equal(increase.status, 409);
+    assert.equal(increase.errorDetails?.code, "campaign_authority_stale");
+    assert.deepEqual(h.db.campaignBudgets.view("root"), budget, "no new limit and no recorded increase");
 
     const refused = await h.svc.promptFromHuman(h.principal, "root", "Continue");
     assert.equal(refused.ok, false);

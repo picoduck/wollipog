@@ -62,6 +62,7 @@ export const ASSISTANT_CAMPAIGN_HUMAN_ROUTES = [
   "POST /api/sessions/:id/campaign/issue-scope/proposals",
   "POST /api/sessions/:id/orchestrator-campaign/behavior",
   "POST /api/sessions/:id/orchestrator-campaign/budget-allocations",
+  "POST /api/sessions/:id/orchestrator-campaign/budget-increase",
   "POST /api/sessions/:id/orchestrator-campaign/control",
   "POST /api/sessions/:id/orchestrator-campaign/follow-up-limit",
   "POST /api/sessions/:id/orchestrator-campaign/locations/:locationId/include",

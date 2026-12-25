@@ -41,8 +41,8 @@ import {
   type PublicationDispatchKind, type PublicationObservation,
 } from "./provider-profile-publication-store.js";
 import { CampaignBudgetLedger, FollowUpApprovalRequired, campaignFollowUpAdmissionKey, campaignFollowUpAdmissionTitle,
-  campaignFollowUpIdentity, type CampaignFollowUpIdentityContent } from "./campaign-budget.js";
-import type { CampaignBudgetView, CampaignFollowUpSubject, CampaignIssueRef, WorkflowDecisionRevocationReason } from "@wollipog/protocol";
+  campaignFollowUpIdentity, CampaignIncreaseRefusal, type CampaignFollowUpIdentityContent } from "./campaign-budget.js";
+import type { CampaignBudgetView, CampaignFollowUpSubject, CampaignIssueRef, IncreaseCampaignBudgetRequest, WorkflowDecisionRevocationReason } from "@wollipog/protocol";
 
 import { CampaignReviewJobs } from "./campaign-review-jobs.js";
 import { SessionReviewJobs } from "./session-review-jobs.js";
@@ -6732,7 +6732,7 @@ export class ControlPlaneDb {
     const row = this.stmt("SELECT * FROM sessions WHERE id=?").get(campaignId) as unknown as SessionRow | undefined;
     const policy = row ? orchestratorCampaignPolicyFromJson(row.orchestrator_policy) : undefined;
     if (!row || policy?.control?.mode !== "full_control") return undefined;
-    return createHash("sha256").update(JSON.stringify([policy.control ?? { mode: "custom" }, policy.issueScope,
+    return createHash("sha256").update(JSON.stringify([this.campaignBudgets.controlAsAuthorized(campaignId, policy.control), policy.issueScope,
       row.parent_control_policy_revision, row.runner_id, row.workspace_id, row.driver, row.model, row.effort])).digest("hex");
   }
 
@@ -19826,6 +19826,40 @@ export class ControlPlaneDb {
     } catch (error) { this.db.exec("ROLLBACK"); throw error; }
   }
 
+  /** The campaign owner's new authorization of higher campaign-wide ceilings, with the Orchestrator's
+   * allocation they confirmed within them: all of it, or nothing. Unlike a new boundary it keeps the
+   * policy revision, because only the ceilings change: no decision, evidence review, recovery or
+   * reservation depends on them (`controlAsAuthorized`), so none is revoked. A nested Orchestrator's
+   * stored policy keeps the snapshot it launched with, as in any control change (#3363). The increase
+   * itself is recorded with its author. `admission` runs under the new ceilings and throws for what an
+   * allocation would refuse. */
+  increaseCampaignBudget(rootId: string, request: IncreaseCampaignBudgetRequest, userId: string, now: number, admission: () => void): boolean {
+    return this.atomic(() => {
+      const policy = this.sessionOrchestratorPolicy(rootId);
+      const boundary = policy?.control?.mode === "full_control" ? policy.control.boundary : null;
+      if (!boundary?.budgetAuthority) {
+        throw new CampaignIncreaseRefusal("Only a Full Control campaign with an allowance can have its limits increased.");
+      }
+      if (boundary.authorizedByUserId !== userId || !this.campaignOwnerUser(rootId, userId)) {
+        throw new CampaignIncreaseRefusal("Only the owner who authorized this campaign's Full Control can increase its limits.", 403);
+      }
+      if (!this.campaignBudgets.raiseCeilings(rootId, request, userId, now)) return false;
+      if (request.costUsd !== undefined) boundary.budgetAuthority.costUsd = request.costUsd;
+      if (request.toolCalls !== undefined) boundary.budgetAuthority.toolCalls = request.toolCalls;
+      this.stmt("UPDATE sessions SET orchestrator_policy=?, updated_at=? WHERE id=?").run(JSON.stringify(policy), now, rootId);
+      admission();
+      if (request.rootAllocation) {
+        const allocated = this.campaignBudgets.reallocateRoot(rootId, request.rootAllocation,
+          { generation: request.basis.generation, revision: request.basis.revision }, userId, now, (allocation) => {
+            if (allocation.costUsd !== undefined) this.updateSessionCostBudget(rootId, allocation.costUsd, now);
+            if (allocation.toolCalls !== undefined) this.updateSessionMaxToolCalls(rootId, allocation.toolCalls, now);
+          });
+        if (!allocated.ok) throw new CampaignIncreaseRefusal(`Nothing was changed. With the proposed campaign limits: ${allocated.error}`);
+      }
+      return true;
+    });
+  }
+
   /** Record a Custom campaign's own Location as unread (#4319): its read at creation failed on a runner
    * that can't perform the campaign's gates, so it may hold any repository without an entry. Only while
    * the campaign is still Custom in that Project and Location with no list yet. False when nothing is
@@ -20568,6 +20602,18 @@ export class ControlPlaneDb {
       this.boundaryTrailsHumanScope(rootId, policy) ? scope.authorizedByUserId : null;
   }
 
+  /** The boundary `repairHumanScopeBoundary` would store for this Human, or null when it would refuse:
+   * the scope is not theirs, or it exceeds the campaign's issue limit. Read-only. */
+  repairedHumanScopeBoundary(rootId: string, userId: string): Extract<CampaignControl, { mode: "full_control" }> | null {
+    const policy = this.sessionOrchestratorPolicy(rootId);
+    const control = policy?.control, scope = policy?.issueScope;
+    if (control?.mode !== "full_control" || !scope || this.humanScopeBoundaryRepairUser(rootId) !== userId) return null;
+    const reminted = remintCampaignBoundary(boundaryWithScopedEpics(control.boundary, scope), scope, userId, scope.authorizedAt);
+    return reminted?.mode !== "full_control" || reminted.boundary.issueAuthority &&
+      campaignScopeIssues(scope).length + this.unsettledPublicationSlots(rootId) > this.campaignIssueLimit(rootId, reminted.boundary.issueAuthority.maxIssues)
+      ? null : reminted;
+  }
+
   /** Repairs a campaign whose Human-approved issue scope its Full Control boundary does not name,
    * as approvals made before #2940 left it. Only the Human whose approval wrote the current scope
    * can repair it, and only from those approval records: the boundary is re-minted at that approval's
@@ -20576,15 +20622,9 @@ export class ControlPlaneDb {
   repairHumanScopeBoundary(rootId: string, userId: string, now: number): WorkflowDecisionView[] | null {
     this.db.exec("BEGIN IMMEDIATE");
     try {
-      const policy = this.sessionOrchestratorPolicy(rootId);
-      const control = policy?.control, scope = policy?.issueScope;
-      const reminted = policy && control?.mode === "full_control" && scope && scope.revision !== control.boundary.issueScopeRevision &&
-        scope.authorizedByUserId === userId && this.boundaryTrailsHumanScope(rootId, policy)
-        ? remintCampaignBoundary(boundaryWithScopedEpics(control.boundary, scope), scope, userId, scope.authorizedAt) : null;
-      if (reminted?.mode !== "full_control" || reminted.boundary.issueAuthority &&
-          campaignScopeIssues(scope!).length + this.unsettledPublicationSlots(rootId) > this.campaignIssueLimit(rootId, reminted.boundary.issueAuthority.maxIssues)) {
-        this.db.exec("ROLLBACK"); return null;
-      }
+      const control = this.sessionOrchestratorPolicy(rootId)?.control;
+      const reminted = this.repairedHumanScopeBoundary(rootId, userId);
+      if (!reminted) { this.db.exec("ROLLBACK"); return null; }
       for (const id of [rootId, ...this.campaignDescendantIds(rootId)]) {
         const memberPolicy = this.sessionOrchestratorPolicy(id);
         if (memberPolicy?.control?.mode !== "full_control") continue;

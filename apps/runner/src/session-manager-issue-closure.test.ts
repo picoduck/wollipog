@@ -176,7 +176,7 @@ test("4398 read-only reconciliation reaches the forge after the issue leaves cur
   assert.equal(f.mutations().length, 0);
 });
 
-for (const change of ["unchanged", "custom", "revision", "operation", "reason", "launch"] as const) {
+for (const change of ["unchanged", "limits", "concurrency", "custom", "revision", "operation", "reason", "launch"] as const) {
   test(`bounded closure rechecks ${change} authority after forge inspection at its mutation fence`, async (t) => {
     const f = fixture(t);
     const original = await f.snapshot();
@@ -186,13 +186,18 @@ for (const change of ["unchanged", "custom", "revision", "operation", "reason", 
       version: 1, revision: 2, issueScopeRevision: 1, repository: scope.repository, objective: "Retire scoped work",
       authorizedByUserId: "owner", authorizedAt: 2000, operations: ["issue_closure"], delegatablePolicyIds: [],
       issueAuthority: { epics: [], relatedFollowUps: false, maxIssues: 1, closureReasons: ["not_planned"] },
+      budgetAuthority: { version: 1, accounting: "managed_workers_only", unpriced: "stop", costUsd: 90, toolCalls: 300, concurrency: 2 },
     } };
+    // The owner can increase the campaign's limits under the same revision; a closure doesn't depend on them.
+    const closes = change === "unchanged" || change === "limits";
     assert.equal((await f.scope({ operation: "synchronize", scope, control })).ok, true);
     f.store().patchMeta(sessionId, { controlPlaneLaunchId: "original-launch" });
     const snapshot: GithubIssueClosureSnapshot = { ...original, scopeRevision: 1,
       issueAdmission: { boundaryRevision: 2, evidenceDigest: "a".repeat(64) } };
     f.beforeNextInspection(() => {
       const updated = structuredClone(control);
+      if (change === "limits") Object.assign(updated.boundary.budgetAuthority!, { costUsd: 200, toolCalls: 10_000 });
+      if (change === "concurrency") updated.boundary.budgetAuthority!.concurrency = 3;
       if (change === "revision") updated.boundary.revision++;
       if (change === "operation") updated.boundary.operations = [];
       if (change === "reason") updated.boundary.issueAuthority!.closureReasons = ["completed"];
@@ -203,13 +208,13 @@ for (const change of ["unchanged", "custom", "revision", "operation", "reason", 
     });
     const result = await f.execute(snapshot);
     assert.equal(result.ok, true, result.error ?? "Expected an inspected refusal");
-    assert.equal(result.result?.outcome, change === "unchanged" ? "closed" : "refused");
-    assert.equal(result.result?.refusal?.reason, change === "unchanged" ? undefined : "mutation_fence_unavailable");
-    assert.equal(f.mutations().length, change === "unchanged" ? 1 : 0);
+    assert.equal(result.result?.outcome, closes ? "closed" : "refused");
+    assert.equal(result.result?.refusal?.reason, closes ? undefined : "mutation_fence_unavailable");
+    assert.equal(f.mutations().length, closes ? 1 : 0);
     assert.deepEqual(f.diskMeta().githubIssueClosureAttempts,
-      change === "unchanged" ? { "approved-once": digest(snapshot) } : undefined);
+      closes ? { "approved-once": digest(snapshot) } : undefined);
     const refusal = f.logs.find((line) => line.includes('"campaign_issue_closure_authority_changed"'));
-    assert.deepEqual(refusal === undefined ? undefined : JSON.parse(refusal), change === "unchanged" ? undefined : {
+    assert.deepEqual(refusal === undefined ? undefined : JSON.parse(refusal), closes ? undefined : {
       event: "campaign_issue_closure_authority_changed", entryPoint: "closure_mutation_fence",
       requestId: "execute", sessionId, occurrenceId: "approved-once", boundaryRevision: 2,
       scopeRevision: 1, outcome: "refused",

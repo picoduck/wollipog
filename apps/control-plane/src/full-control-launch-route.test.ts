@@ -1910,6 +1910,32 @@ test("an existing campaign enables Full Control through one exact reviewed autho
   } finally { await server.close(); f.db.close(); }
 });
 
+test("an enable reviewed before the owner increased the campaign's limits can't lower them; one reviewed after it can", async () => {
+  const f = fixture();
+  saveBudget(f, savedBudget);
+  const { server } = await app(f);
+  try {
+    const rootId = customCampaign(f);
+    const url = `/api/sessions/${rootId}/orchestrator-campaign/full-control`;
+    const check = async () => (await server.inject({ method: "POST", url: `${url}/preflight`, headers: { authorization: "Bearer human" }, payload: {} })).json() as
+      { preflight: CampaignLaunchPreflight; expectedRevision: number };
+    const enable = async (seen: Awaited<ReturnType<typeof check>>) => server.inject({ method: "POST", url, headers: { authorization: "Bearer human" },
+      payload: { expectedRevision: seen.expectedRevision, preflightDigest: seen.preflight.digest } });
+    assert.equal((await enable(await check())).statusCode, 200);
+    const before = await check();
+    const session = f.db.getSession(rootId)!, budget = session.orchestratorCampaign!.budget!;
+    const raised = f.sessions.increaseCampaignBudget(rootId, { costUsd: 75, basis: { generation: session.campaignAllocation!.generation,
+      revision: session.campaignAllocation!.revision, policyRevision: before.expectedRevision, ceilingRevision: budget.ceilingRevision! } }, f.human);
+    assert.ok(raised.ok, raised.error ?? "refused");
+    const stale = await enable(before);
+    assert.equal(stale.statusCode, 409, stale.body);
+    assert.equal(f.db.campaignBudgets.view(rootId)!.authority.costUsd, 75);
+    const current = await enable(await check());
+    assert.equal(current.statusCode, 200, current.body);
+    assert.equal(f.db.campaignBudgets.view(rootId)!.authority.costUsd, 30);
+  } finally { await server.close(); f.db.close(); }
+});
+
 test("a launch records its preflight's capabilities and evidence for Campaign Status; revoke drops it, enable records its own (#2940)", async () => {
   const f = fixture({ images: false });
   const { server } = await app(f);

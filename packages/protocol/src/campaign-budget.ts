@@ -64,6 +64,12 @@ export interface CampaignBudgetView {
   /** The owner's changes to the Orchestrator's allocation, newest first, at most
    * CAMPAIGN_ROOT_REALLOCATIONS_LIMIT. Absent when there are none. */
   rootReallocations?: CampaignRootReallocation[];
+  /** Counts every change of the campaign's cost and tool-call ceilings, by anyone. Its presence says
+   * this control plane lets the campaign's owner increase them; older ones omit it. */
+  ceilingRevision?: number;
+  /** The owner's increases of the campaign's ceilings, newest first, at most
+   * CAMPAIGN_CEILING_INCREASES_LIMIT. Absent when there are none. */
+  ceilingIncreases?: CampaignCeilingIncrease[];
   costAccounting?: "priced" | "unavailable";
   requiredNativeReview?: {supported:boolean;reason:string};
   /** v331 (#4331): ended workers whose slot no automatic proof can ever free. Only the campaign's
@@ -121,6 +127,17 @@ export interface CampaignRootReallocation {
 
 export const CAMPAIGN_ROOT_REALLOCATIONS_LIMIT = 5;
 
+/** One new authorization by the campaign's owner: higher campaign-wide ceilings. */
+export interface CampaignCeilingIncrease {
+  increasedByUserId: string;
+  increasedByName: string | null;
+  increasedAt: number;
+  from: { costUsd: number | null; toolCalls: number | null };
+  to: { costUsd: number | null; toolCalls: number | null };
+}
+
+export const CAMPAIGN_CEILING_INCREASES_LIMIT = 5;
+
 /** What the owner was looking at when they chose a new allocation. The change applies only while it
  * still holds; usage and reservations are always read again, never taken from the request. */
 export interface CampaignAllocationBasis {
@@ -139,6 +156,19 @@ export interface SetCampaignRootAllocationRequest {
   costUsd?: number;
   toolCalls?: number;
   basis: CampaignAllocationBasis;
+}
+
+/** `POST /api/sessions/:root/orchestrator-campaign/budget-increase`, for the campaign's owner only: the
+ * new campaign-wide totals they confirmed, and optionally the Orchestrator's allocation within them.
+ * It all applies together or not at all. Totals are absolute, never additions. */
+export interface IncreaseCampaignBudgetRequest {
+  /** A new total above the campaign's current one. An omitted ceiling keeps its value. */
+  costUsd?: number;
+  toolCalls?: number;
+  /** The Orchestrator's own new allocation, as in SetCampaignRootAllocationRequest. */
+  rootAllocation?: { costUsd?: number; toolCalls?: number };
+  /** `ceilingRevision` is `CampaignBudgetView.ceilingRevision`. */
+  basis: CampaignAllocationBasis & { ceilingRevision: number };
 }
 
 /** How a campaign allowance governs one of a session's limits: `allocated` is a share of the

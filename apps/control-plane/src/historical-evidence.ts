@@ -154,7 +154,7 @@ export function historicalPlanForRequester(db: ControlPlaneDb, disclosures: Evid
     if (items > 256) return null;
     sources.push({ sourceSessionId: source.id, projectId: source.projectId, controllerId: controller.id,
       attemptId: row.attempt_id, scope: db.sessionScope(source.id), controllerScope: db.sessionScope(controller.id),
-      controllerArchived: controller.archived, boundaryDigest: historicalDigest(controller.orchestratorPolicy?.control ?? null) });
+      controllerArchived: controller.archived, boundaryDigest: historicalDigest(db.campaignBudgets.controlAsAuthorized(controller.id, controller.orchestratorPolicy?.control) ?? null) });
     revisions.push({ sourceSessionId: source.id, archived: source.archived, occurrenceId: d.occurrenceId,
       resourceDigest: d.resourceDigest, seriesDigest: historicalDigest([source.id, d.resourceKey]),
       policyRevision: d.policyRevision, createdAt: d.createdAt, decisionAuthority: d.authority,
@@ -167,7 +167,7 @@ export function historicalPlanForRequester(db: ControlPlaneDb, disclosures: Evid
       e.evidenceId === image.evidenceId && e.artifactId === image.artifactId && e.sha256 === image.sha256))) return null;
   const scope = { request, requesterId: id, ownerId: owner.userId, organizationId: owner.organizationId, audience: db.sessionScope(id),
     projectId: session.projectId, locationId: session.projectLocationId, membership: session.campaignMembership,
-    recipient: to, boundaryDigest: historicalDigest(root.orchestratorPolicy?.control ?? null), sources, ambiguous, revisions,
+    recipient: to, boundaryDigest: historicalDigest(db.campaignBudgets.controlAsAuthorized(root.id, root.orchestratorPolicy?.control) ?? null), sources, ambiguous, revisions,
     // An explicit grant or pending preview pins its own selection, independent of standing
     // settings. Only a standing read must keep the same policy generation through delivery.
     accessGeneration: standing ? access?.generation : undefined, standing: standing || undefined };

@@ -41,7 +41,7 @@ export function recoveryExtensionContext(db: ControlPlaneDb, campaignId: string,
     campaignIssueForgeUrl(tree.pullRequest.url, ref.repository, "change", ref.number));
   if (!worktree || !requester.worktreePath) return null;
   const restorationRequired = requester.archived || !!requester.stopOperation || ["stopped", "failed", "completed"].includes(requester.status);
-  const binding = createHash("sha256").update(JSON.stringify({ campaignId, control, scope,
+  const binding = createHash("sha256").update(JSON.stringify({ campaignId, control: db.campaignBudgets.controlAsAuthorized(root.id, control), scope,
     policy: root.parentControlPolicy, repository: ref.repository, number: ref.number, head: fact.value.headSha,
     action: record.action, requester: requester.id, requesterScope: db.sessionScope(requester.id),
     runner: requester.runnerId, worktree: { id: worktree.id, path: worktree.path, branch: worktree.branch,
