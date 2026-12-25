@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { githubApi } from "./merge-group-cleanup.mjs";
-import { ADVISORY_JOBS, AGGREGATOR, collect, collectEvents, criticalPath, DEPENDENCY_SLACK_MS, dependencyCandidates, listJobs, markdown as queueWaitMarkdown, MAX_PAGES, quantile, ReportError, summarize } from "./merge-queue-wait-report.mjs";
+import { ADVISORY_JOBS, AGGREGATOR, collect, collectEvents, criticalPath, DEPENDENCY_SLACK_MS, dependencyCandidates, insideWindows, listJobs, markdown as queueWaitMarkdown, MAX_PAGES, quantile, ReportError, summarize, unique } from "./merge-queue-wait-report.mjs";
 
 // Measures how every workflow in the repository shares the hosted-runner pool (#2674): runner
 // occupancy over time, queued demand, and runner-minutes and runner waits per workflow and event.
@@ -245,7 +245,8 @@ export function withinWindow(report, windows) {
  * Combine the merge-queue report's original completed-merge-group view (`collect`, no
  * `--all-events`) across days, as #2674's trial cohort requires: adjacent daily windows share
  * their endpoints, so runs are deduplicated by id and removals by pull request, time and reason,
- * and every percentile is recomputed from the combined run metrics, never averaged.
+ * and every percentile is recomputed from the combined run metrics, never averaged. A removal one
+ * day recorded outside its own window counts when it falls inside another combined one (#4559).
  */
 export function combineQueueWaitDays(reports) {
   if (!reports.length || reports.some((report) => report.schemaVersion !== undefined || !Array.isArray(report.metrics) ||
@@ -253,23 +254,34 @@ export function combineQueueWaitDays(reports) {
     throw new ReportError("Inputs must be original merge-queue reports for one repository and timeout");
   const metrics = [...new Map(reports.flatMap((report) => report.metrics).map((metric) => [metric.id, metric])).values()]
     .sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt));
-  const removals = [...new Map(reports.flatMap((report) => [...report.summary.timedOut,
-    ...(report.removals ?? [])]).map((removal) => [`${removal.pullRequest}/${removal.at}/${removal.reason}`, removal])).values()];
+  const windowsOf = (report) => report.windows ?? [{ since: report.since, until: report.until }];
+  const identity = (removal) => `${removal.pullRequest}/${removal.at}/${removal.reason}`;
+  // Reports from before #4559, or combined with one, keep only timed-out removals in full; other
+  // reasons survive as counts, which cannot be deduplicated.
+  const unrecordedWindows = reports.flatMap((report) => report.outsideWindow ? report.outsideWindow.unrecordedWindows : windowsOf(report));
+  const listed = reports.filter((report) => report.outsideWindow?.unrecordedWindows.length === 0);
+  const countsOnly = reports.filter((report) => !listed.includes(report));
+  // A removal crossing into a counts-only window may already be in its counts, so unless it timed
+  // out it stays named in outsideWindow instead of being counted, possibly twice.
+  const insideAny = insideWindows(reports.flatMap(windowsOf)), insideListed = insideWindows(listed.flatMap(windowsOf));
+  const counts = (removal) => (removal.reason === "checks_timed_out" ? insideAny : insideListed)(removal.at);
+  const recorded = reports.flatMap((report) => report.outsideWindow?.removals ?? []);
+  const removals = unique([...countsOnly.flatMap((report) => report.summary.timedOut),
+    ...listed.flatMap((report) => report.removals), ...recorded.filter(counts)], identity);
   const since = reports.map((report) => report.since).sort()[0], until = reports.map((report) => report.until).sort().at(-1);
   const summary = summarize(metrics, removals, reports[0].summary.timeoutMinutes);
-  // The original report keeps only timed-out removals in full; other reasons survive as counts.
-  // Shared endpoints can repeat a non-timeout removal, which counts cannot deduplicate, so
-  // report the per-day sums beside an explicit duplicate-risk flag rather than guess.
-  const reasonSums = {};
-  for (const report of reports) for (const [reason, count] of Object.entries(report.summary.removalReasons))
+  // Shared endpoints can repeat a removal known only as a count, so report the per-day sums
+  // beside an explicit duplicate-risk flag rather than guess.
+  const { checks_timed_out: timedOut, ...reasonSums } = summary.removalReasons;
+  for (const report of countsOnly) for (const [reason, count] of Object.entries(report.summary.removalReasons))
     if (reason !== "checks_timed_out") reasonSums[reason] = (reasonSums[reason] ?? 0) + count;
-  summary.removalReasons = { ...reasonSums, ...(summary.timedOut.length ? { checks_timed_out: summary.timedOut.length } : {}) };
+  summary.removalReasons = { ...reasonSums, ...(timedOut ? { checks_timed_out: timedOut } : {}) };
   return { repository: reports[0].repository, since, until,
-    windows: reports.map((report) => ({ since: report.since, until: report.until })).sort((a, b) => a.since.localeCompare(b.since)),
+    windows: reports.flatMap(windowsOf).sort((a, b) => a.since.localeCompare(b.since)),
     truncated: reports.some((report) => report.truncated), removalsTruncated: reports.some((report) => report.removalsTruncated),
     duplicateRunsDropped: reports.reduce((sum, report) => sum + report.metrics.length, 0) - metrics.length,
-    nonTimeoutRemovalCountsMayRepeatAtSharedEndpoints: true,
-    metrics, summary };
+    nonTimeoutRemovalCountsMayRepeatAtSharedEndpoints: countsOnly.length > 0,
+    metrics, removals, outsideWindow: { removals: unique(recorded.filter((removal) => !counts(removal)), identity), unrecordedWindows }, summary };
 }
 
 const span = (from, to) => {

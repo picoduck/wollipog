@@ -6,10 +6,10 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
 import {
-  allocated, analyze, cachedApi, category, collectOccupancy, combineOccupancy, dropCopiedJobs, main, mergeGroupCriticalWaits,
+  allocated, analyze, cachedApi, category, collectOccupancy, combineOccupancy, combineQueueWaitDays, dropCopiedJobs, main, mergeGroupCriticalWaits,
   modeledRequiredMinutes, options, parseScenario, projectJob, replay, runnerClass, runningAt, scenarios, timeline, withinWindow,
 } from "./ci-runner-occupancy.mjs";
-import { AGGREGATOR } from "./merge-queue-wait-report.mjs";
+import { AGGREGATOR, markdown as queueWaitMarkdown, summarize } from "./merge-queue-wait-report.mjs";
 
 const repository = "example/project";
 const at = (minute) => new Date(Date.UTC(2026, 9, 27, 12, 0) + minute * 60_000).toISOString();
@@ -437,4 +437,61 @@ test("scenario specs are validated", () => {
   assert.throws(() => parseScenario("capacity=20,drop=("), /scenario pattern/);
   assert.equal(parseScenario("capacity=20,limit=2:^ci/pull_request\\|Browser").limit.count, 2);
   assert.throws(() => parseScenario("capacity=20,limit=0:x"), /Unreadable scenario/);
+});
+
+// A completed-run report. `outside` null is a report from before #4559, whose window included both ends.
+const queueDay = (since, until, runIds, inWindow, outside) => {
+  const row = ([pullRequest, minute, reason]) => ({ pullRequest, at: at(minute), reason });
+  const metrics = runIds.map((id) => ({ id, createdAt: at(since), requiredMinutes: id, aggregatorRan: true }));
+  const report = { repository, since: at(since), until: at(until), truncated: false, removalsTruncated: false, metrics,
+    summary: summarize(metrics, inWindow.map(row), 120) };
+  return outside === null ? report : { ...report, removals: inWindow.map(row), outsideWindow: { removals: outside.map(row), unrecordedWindows: [] } };
+};
+const removalView = (report) => ({ reasons: report.summary.removalReasons,
+  removals: report.removals.map((row) => `${row.pullRequest}/${row.at}/${row.reason}`).sort(),
+  outside: report.outsideWindow.removals.map((row) => `${row.pullRequest}/${row.at}/${row.reason}`).sort() });
+
+test("combined queue-wait days count each removal that crosses a slice edge exactly once (#4559)", () => {
+  // #1 crosses the first edge, #2 is exactly on it, #3 crosses two slices, #4 ends after the last.
+  const days = [
+    queueDay(0, 60, [1, 2], [[5, 10, "manual"]], [[1, 70, "merged"], [2, 60, "checks_timed_out"], [3, 130, "failed_checks"]]),
+    queueDay(60, 120, [3], [[2, 60, "checks_timed_out"], [6, 90, "merged"]], [[5, 10, "manual"]]),
+    queueDay(120, 180, [4], [], [[4, 200, "merged"]]),
+  ];
+  const whole = queueDay(0, 180, [1, 2, 3, 4], [[5, 10, "manual"], [1, 70, "merged"], [2, 60, "checks_timed_out"], [3, 130, "failed_checks"], [6, 90, "merged"]],
+    [[4, 200, "merged"]]);
+  const combined = combineQueueWaitDays(days);
+  assert.deepEqual(removalView(combined), removalView(whole));
+  assert.deepEqual(combined.summary.timedOut, [{ pullRequest: 2, at: at(60), reason: "checks_timed_out" }]);
+  assert.equal(combined.nonTimeoutRemovalCountsMayRepeatAtSharedEndpoints, false);
+  assert.match(queueWaitMarkdown(combined), /Outside the window, not counted: 0 merges and 1 removals of tracked pull requests \(#4\)/);
+  // Out of order, repeated, overlapping and stepwise inputs change nothing.
+  const overlapping = queueDay(30, 80, [2, 3], [[1, 70, "merged"], [2, 60, "checks_timed_out"]], [[3, 130, "failed_checks"]]);
+  for (const inputs of [[...days].reverse(), [...days, days[1]], [...days, overlapping],
+    [combineQueueWaitDays(days.slice(0, 2)), days[2]], [combineQueueWaitDays([days[0], days[2]]), days[1]]])
+    assert.deepEqual(removalView(combineQueueWaitDays(inputs)), removalView(whole));
+  // A removal in the gap between two windows is inside neither, so it is named, not counted.
+  const gap = combineQueueWaitDays([days[0], days[2]]);
+  assert.deepEqual(gap.summary.removalReasons, { manual: 1, failed_checks: 1 });
+  assert.deepEqual(gap.outsideWindow.removals.map((row) => row.pullRequest).sort(), [1, 2, 4]);
+  assert.deepEqual(removalView(combineQueueWaitDays([gap])), removalView(gap));
+});
+
+test("queue-wait days without boundary records keep their counts and duplicate-risk flag (#4559)", () => {
+  // Both ends were inclusive, so both days hold the removals on their shared edge.
+  const old = [queueDay(0, 60, [1], [[1, 60, "merged"], [2, 60, "checks_timed_out"]], null),
+    queueDay(60, 120, [1, 2], [[1, 60, "merged"], [2, 60, "checks_timed_out"], [3, 90, "merged"]], null)];
+  const combined = combineQueueWaitDays(old);
+  assert.deepEqual(combined.summary.removalReasons, { merged: 3, checks_timed_out: 1 });
+  assert.equal(combined.duplicateRunsDropped, 1);
+  assert.equal(combined.nonTimeoutRemovalCountsMayRepeatAtSharedEndpoints, true);
+  assert.match(queueWaitMarkdown(combined), /Windows collected without boundary records: 2\./);
+  // The old day's counts may already hold #4's merge, so only identifiable removals cross into it.
+  const recent = queueDay(120, 180, [3], [[5, 150, "merged"]], [[4, 100, "merged"], [6, 100, "checks_timed_out"], [2, 60, "checks_timed_out"]]);
+  for (const mixed of [combineQueueWaitDays([...old, recent]), combineQueueWaitDays([recent, ...old]), combineQueueWaitDays([combined, recent])]) {
+    assert.deepEqual(mixed.summary.removalReasons, { merged: 4, checks_timed_out: 2 });
+    assert.equal(mixed.nonTimeoutRemovalCountsMayRepeatAtSharedEndpoints, true);
+    assert.deepEqual(mixed.outsideWindow.removals.map((row) => row.pullRequest), [4]);
+    assert.equal(mixed.outsideWindow.unrecordedWindows.length, 2);
+  }
 });

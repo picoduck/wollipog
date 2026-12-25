@@ -13,7 +13,11 @@ GITHUB_TOKEN=$(gh auth token) node scripts/merge-queue-wait-report.mjs --repo pi
   [--since 2026-10-12T09:00:00Z] [--until 2026-10-14T12:46:00Z] [--timeout-minutes 120] [--json]
 ```
 
-The window defaults to the last 48 hours. `--timeout-minutes` should match the
+The window defaults to the last 48 hours and includes `--since` but not `--until`,
+so adjacent windows share an edge without sharing a run or removal. For a window
+too long for one collection, see
+[Collecting a Window Longer Than One Slice](#collecting-a-window-longer-than-one-slice).
+`--timeout-minutes` should match the
 ruleset's `check_response_timeout_minutes` for that window.
 
 For an offline before/after comparison of natural traffic, use
@@ -124,6 +128,16 @@ cause; runner contention is the observed pattern, measured separately in #2674. 
 across every workflow, with a trace-driven capacity replay, is measured by
 `scripts/ci-runner-occupancy.mjs`; see [CI Runner Contention](ci-runner-contention-2026-10-28.md).
 
+This view also returns the counted removals as `removals`, and removals of the same
+pull requests that fall outside the window as `outsideWindow.removals`. The text
+report names those pull requests. Combine this view's adjacent `--json` slices with
+`node scripts/ci-runner-occupancy.mjs --queue-wait-input <slice.json>`, once per
+slice: a recorded removal is counted once when it falls inside another combined
+window. Reports collected before `outsideWindow` existed keep only counts for removals
+other than `checks_timed_out`. Combining one keeps those counts, which can repeat at a
+shared edge, sets `nonTimeoutRemovalCountsMayRepeatAtSharedEndpoints`, and leaves a
+removal that crosses into its window named in `outsideWindow` instead of counting it.
+
 ## Event, Attempt, and Test Measurements
 
 Use `--all-events --json` for version-2 records of `pull_request`, `merge_group`,
@@ -191,6 +205,39 @@ An intervening non-merged removal clears the entry; a successful `merged` remova
 can precede its merge event and preserves the entry. Missing entries stay unmeasured. These
 are PR episodes, not causal attribution to one merge-group run. Queue history and
 removals cover only PRs observed in the merge-group cohort.
+
+### Collecting a Window Longer Than One Slice
+
+One listing returns at most 1,000 runs, so a long window has to be collected in
+slices. Make each slice's `--until` the next slice's `--since`, collect every slice
+with `--all-events --json`, then combine them all with one `--input` per slice, as
+in the example above. The combined queue episodes and removals are the same as one
+unsliced collection of the whole window, each counted once. Do not concatenate or
+add up slice reports by hand.
+
+This works because a pull request is tracked by the slice in which its merge-group
+run was created, even when it merges or is removed in another. A slice counts only
+events inside its own window. It records the rest of its tracked pull requests' queue
+history in `outsideWindow`, from the same API responses, and combining counts a
+recorded event when it falls inside any combined window:
+
+- `outsideWindow.removals` and `outsideWindow.queueEpisodes` are the events the report
+  leaves out. The text report names their pull requests. Events outside every
+  combined window stay here, so slices can be combined in any order or in steps.
+- `outsideWindow.stillQueued` lists entries that had not ended when the slice was
+  collected. A later slice does not track such a pull request, so its outcome would be
+  missing. Collect slices after their entries have ended, or collect the named
+  slice again (with a new directory if you use the occupancy script's `--cache`) and
+  add it to the inputs. Combining drops an entry once its outcome is
+  known; one that remains may be missing from the combined counts.
+- `outsideWindow.unrecordedWindows` lists windows collected before this field existed.
+  Events crossing their edges may be missing, and only collecting them again can
+  recover those events.
+
+The outer edges remain: a merge or removal inside the whole window is not counted when
+all of that pull request's merge-group runs were created before it. Collect one earlier
+slice to see them; its report names the pull requests that cross into the window.
+Skipping a slice between two others has the same effect at that gap.
 
 All API paths are read-only (GraphQL POSTs contain queries only). Listings cap at
 10 pages of 100 per event, per job attempt and per PR history, and 10 attempts per
