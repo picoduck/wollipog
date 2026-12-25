@@ -443,6 +443,26 @@ function frameReviewHarness(h: ReturnType<typeof stack>) {
   return { request, frames, reviewAll, approve, consume, status };
 }
 
+test("an oversized UI evidence request stores nothing, and its batches wait together under their own keys (#3359)", async () => {
+  const h = stack("claude-code");
+  try {
+    assert.ok(h.enable().ok);
+    const evidence = Array.from({ length: 33 }, (_, index) => ({ evidenceId: `capture-${index + 1}`,
+      uri: `https://example.com/capture-${index + 1}.png`, sha256: "a".repeat(64) }));
+    const request = (key: string, items: typeof evidence) => h.svc.createWorkflowDecisionWithVideo("worker", { requestId: key,
+      resourceKey: key, resourceSnapshot: { category: "ui_evidence_approval", evidence: items } });
+    const refused = await request("captures", evidence);
+    assert.equal(refused.ok, false);
+    assert.equal(refused.status, 400);
+    assert.match(refused.error ?? "", /at most 32 evidence references; 33 given\. Submit the evidence in smaller batches/u);
+    assert.deepEqual(h.db.pendingWorkflowDecisionsForSession("worker"), []);
+    const batches = [await request("captures-1", evidence.slice(0, 32)), await request("captures-2", evidence.slice(32))];
+    for (const batch of batches) assert.ok(batch.ok, batch.error ?? "a batch within the limit is refused");
+    assert.deepEqual(h.db.pendingWorkflowDecisionsForSession("worker").map((decision) => decision.occurrenceId).sort(),
+      batches.map((batch) => batch.data!.occurrenceId).sort());
+  } finally { h.close(); }
+});
+
 test("video frames are derived from the effective UI evidence owner: the Full Control boundary, or the saved owner under Custom (#1321)", async (t) => {
   if (!await shortVideoDecoderAvailable()) {
     assert.notEqual(process.env.CI, "true", "CI must provision an executable isolated FFmpeg decoder");

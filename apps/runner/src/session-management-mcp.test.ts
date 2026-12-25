@@ -1110,6 +1110,18 @@ test("an owner rule is forwarded, and fails closed against a control plane that 
   assert.equal((calls[0]!.body as { ownerRule?: unknown }).ownerRule, undefined);
 });
 
+test("an oversized UI evidence request reaches the control plane and returns its refusal unchanged (#3359)", async () => {
+  // Stands in for the control plane's own refusal, whose text its tests pin.
+  const error = "UI evidence decisions accept at most 32 evidence references; 33 given.";
+  const { deps, calls } = makeDeps(() => ({ status: 400, body: { error } }));
+  const resourceSnapshot = { category: "ui_evidence_approval", evidence: Array.from({ length: 33 }, (_, index) =>
+    ({ evidenceId: `capture-${index + 1}`, artifactId: `artifact-${index + 1}`, mediaType: "image/png", sha256: "a".repeat(64) })) };
+  const refused = await callTool(deps, "request_workflow_decision", { requestId: "ui", resourceKey: "ui", resourceSnapshot });
+  assert.equal(refused.isError, true);
+  assert.ok(JSON.stringify(refused).includes(error), JSON.stringify(refused));
+  assert.deepEqual((calls.at(-1)?.body as { resourceSnapshot: unknown }).resourceSnapshot, resourceSnapshot, "every reference is sent");
+});
+
 test("merge review citations are refused before submission to an older or unknown control plane", async () => {
   const snapshot = { category: "pr_merge", repository: "picoduck/wollipog", pullRequest: 42,
     headSha: "a".repeat(40), reviewSessionId: "review-upvote", reviewResult: "merge",
