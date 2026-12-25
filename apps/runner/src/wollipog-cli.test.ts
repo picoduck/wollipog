@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, truncateSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
@@ -1688,8 +1688,12 @@ test("CLI --body-file refuses an unusable file or an ambiguous body before any r
       [request(publication, "--body-file", write("latin1.md", Buffer.from([0x42, 0xe9, 0x0a]))), /not valid UTF-8/u],
       [request(publication, "--body-file", write("long.md", "x".repeat(65_537))), /longer than 65536 characters/u],
       [request(publication, "--body-file", write("huge.md", Buffer.alloc(65_536 * 3 + 1, 0xff))), /longer than 65536 characters/u],
+      [request(publication, "--body-file", write("empty.md", "")), /is blank/u],
+      [request(publication, "--body-file", write("blank.md", " \n\t\n")), /is blank/u],
+      [request(publication, "--body-file", write("nul.md", "a\u0000b\n")), /contains a control character/u],
+      [["consume", "workflow_1", "--snapshot", publication, "--body-file", write("escape.md", "a\u001bb\n")], /contains a control character/u],
       [request(publication, "--body-file", join(root, "missing.md")), /could not read/u],
-      [request(publication, "--body-file", root), /could not read/u],
+      [request(publication, "--body-file", root), /not a regular file/u],
       [request(publication, "--body-file"), /requires a file path/u],
       [request(JSON.stringify({ ...PUBLICATION_FIELDS, sanitizedBody: "Inline" }), "--body-file", good), /leave sanitizedBody out/u],
       [request(JSON.stringify({ category: "pr_merge" }), "--body-file", good), /only a follow_up_issue_publication/u],
@@ -1697,6 +1701,15 @@ test("CLI --body-file refuses an unusable file or an ambiguous body before any r
       [["reconcile", "workflow_1", "--snapshot", "{}", "--body-file", good], /only decision request and decision consume/u],
       [["execute", "workflow_1", "--resource-digest", "a".repeat(64), "--body-file", good], /only decision request and decision consume/u],
     ];
+    if (process.platform !== "win32") {
+      // Neither may be read to its end: this file holds 64 GiB of zeros, and a pipe without a writer never ends.
+      const sparse = write("sparse.md", "");
+      truncateSync(sparse, 64 * 1024 ** 3);
+      cases.push([request(publication, "--body-file", sparse), /longer than 65536 characters/u]);
+      const pipe = join(root, "pipe");
+      execFileSync("mkfifo", [pipe]);
+      cases.push([request(publication, "--body-file", pipe), /not a regular file/u]);
+    }
     for (const [args, expected] of cases) {
       const { code, data } = await run(args);
       assert.equal(code, 2, `${expected}: ${JSON.stringify(data).slice(0, 300)}`);

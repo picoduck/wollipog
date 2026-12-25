@@ -203,9 +203,10 @@ can gain or lose backslashes before Wollipog receives it. The request and `get_w
 results, from the tool and the CLI, return `storedBody` with the `sha256` of the stored body: compare
 it with `sha256sum <draft>` before relying on an approval, and withdraw the decision if it differs. A
 `--body-file` request makes that comparison itself and exits 1 on a difference. After approval,
-`execute_workflow_decision` needs only the `resourceDigest`. Where you consume instead, pass the same
-`--body-file`, with any server-added `issueAdmission` echoed in `--snapshot`. Clients without
-`--body-file` or `storedBody` are older; compare the returned `sanitizedBody` with the draft yourself.
+`execute_workflow_decision` takes the `occurrenceId` and `resourceDigest` and uses the stored snapshot,
+so the body is not sent again. Where you consume instead, pass the same `--body-file`, with any
+server-added `issueAdmission` echoed in `--snapshot`. Clients without `--body-file` or `storedBody`
+are older; compare the returned `sanitizedBody` with the draft yourself.
 
 If an exact armed PR merge command already succeeded but its approved occurrence remained
 unconsumed, use `reconcile_workflow_decision` (or `wollipog decision reconcile`) with that

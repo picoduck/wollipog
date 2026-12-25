@@ -44,7 +44,7 @@ import { ANTIGRAVITY_CROSS_FAMILY_REVIEW_REQUIRED, configuredReview, resolveConf
 import { parseSessionWaitReport } from "./session-waits.js";
 import { isSessionLaunchFailureCode, parseOrchestratorReviewPolicy, sameReviewFamily } from "@wollipog/protocol";
 import { mintCampaignEvidenceAuthority, campaignEvidenceDisclosuresCurrent, type EvidenceAuthorityProposal, type EvidenceAuthorityDisclosures } from "./evidence-authority.js";
-import { campaignIssueForgeUrl, gitlabPublicationPayloadValid, ISSUE_PUBLICATION_BODY_MAX_CHARS, validGitlabPublisher, campaignRepositoryLocation, supportsPacedVideoReviewPeer } from "@wollipog/protocol";
+import { campaignIssueForgeUrl, gitlabPublicationPayloadValid, ISSUE_PUBLICATION_BODY_MAX_CHARS, boundedDecisionString, boundedDecisionStringProblem, validGitlabPublisher, campaignRepositoryLocation, supportsPacedVideoReviewPeer } from "@wollipog/protocol";
 import { forgeActionBranchName, matchingTemporaryBranchReceipt, temporaryBranchDecisionKeptByPolicy, TEMPORARY_BRANCH_CREATION_RPC_TIMEOUT_MS, type TemporaryBranchReceipt } from "@wollipog/protocol";
 import { normalizeIssueClosureEpicMembers } from "@wollipog/protocol";
 import { providerProfileSessionRefusal } from "./provider-profile-route.js";
@@ -94,7 +94,7 @@ import type { CampaignRecoveryDecisionSnapshot } from "@wollipog/protocol";
 import { CAMPAIGN_HANDOFF_QUESTION_KEY, isCampaignHandoffQuestion } from "@wollipog/protocol";
 import { CONFLICTING_LAUNCH_REPOSITORIES_SCOPE_ERROR, scopeView, scopeSnapshot, scopeParticipants, scopeCompatibility, compatibilityFields, campaignNeedsEpicScope, gitlabIssueCompatibility,
   everyOutstandingScopeDecision, outstandingDecisionsBearOnScopeRequest, campaignAwaitsInitialScope, campaignScopeIsProposed, participantScope, participantScopeRefusal, repositoryOutsideBoundary, scopeRequestOutsideBoundary } from "./campaign-issue-scope.js";
-import { boundedDecisionString, boundedDecisionStringProblem, issueClosureRequestInvalid, issueClosureRequestInvalidFields, issueClosureScopeRefusal } from "./issue-closure-request-refusal.js";
+import { issueClosureRequestInvalid, issueClosureRequestInvalidFields, issueClosureScopeRefusal } from "./issue-closure-request-refusal.js";
 import { needsCampaignIssueScopeSeed } from "./campaign-issue-scope-seed.js";
 import { priorOccurrenceEvidence, priorOccurrenceLabels, priorOccurrenceTransfer } from "./campaign-issue-transfer.js";
 import { CAMPAIGN_SCOPE_ADMISSION_REFUSALS, type CampaignScopeAdmissionFailure, campaignScopeTargetFailureMessage, heldCampaignIssues, issueBoundary, issueEvidenceDigest, closureCandidateRefs, closureCampaignPullRequests, closureCrossRepositoryDelivery, closureCrossRepositoryPullRequests, closureDeliveryPullRequests, closureDeliveryGaps, closureEvidence, closureExcludedRefs, epicSourceApplies, followUpOriginEvidence, publicationEvidence, publicationEvidenceCheck, reservedPublicationSlots, scopePublicationRecommendation, scopeSettlements } from "./campaign-issue-authority.js";

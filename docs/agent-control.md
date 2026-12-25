@@ -1922,9 +1922,10 @@ The first three require protocol v139; reconciliation requires v153. Each fails 
 its operation to an older control plane.
 
 `--body-file` on request and consume reads a `follow_up_issue_publication`'s `sanitizedBody` from a
-file as its exact text (#2380), so a body holding backslashes is not retyped as JSON. Invalid UTF-8, a
-body over the existing 65,536-character limit, a snapshot that already has `sanitizedBody`, and any other
-category are refused before a request is sent. A `pr_merge` snapshot stays inline. The request and
+file as its exact text (#2380), so a body holding backslashes is not retyped as JSON. Before a request
+is sent, the CLI refuses anything but a regular file, invalid UTF-8, a blank body, control characters,
+a body over the existing 65,536-character limit, a snapshot that already has `sanitizedBody`, and any
+other category. A `pr_merge` snapshot stays inline. The request and
 get results of both the tool and the CLI add `storedBody` (`sha256`, `sizeBytes`), which the runner
 computes from the snapshot the control plane returned, so it needs no protocol version. It only tells
 the requester what was stored; authorization still uses the server's `resourceDigest`.

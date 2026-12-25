@@ -2,7 +2,7 @@ import { REVIEW_JOBS_RETIRED_REASON } from "@wollipog/protocol";
 import { sessionCredentialRefusal } from "./session-credential-error.js";
 /** Provider-neutral Wollipog CLI plus the general stdio MCP entrypoint. */
 
-import { readFileSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import { resolve as resolvePath } from "node:path";
 import { createHash } from "node:crypto";
 import {
@@ -10,6 +10,7 @@ import {
   PROTOCOL_VERSION,
   RUNNER_CAPABILITY_MIN_PROTOCOL,
   WOLLIPOG_AGENT_ACTOR_SESSION_HEADER,
+  boundedDecisionStringProblem,
   campaignRepositoryLocation,
   canonicalGitLabIssueReference,
   canonicalIssueReference,
@@ -179,16 +180,23 @@ function decisionSnapshotOption(
     return { error: "--body-file supplies sanitizedBody; leave sanitizedBody out of --snapshot" };
   }
   let bytes: Buffer;
-  try { bytes = readFileSync(resolvePath(file)); }
-  catch (error) { return { error: `could not read --body-file: ${(error as Error).message}` }; }
-  const tooLong = { error: `--body-file is longer than ${ISSUE_PUBLICATION_BODY_MAX_CHARS} characters` };
-  // A UTF-16 character takes at most three UTF-8 bytes, so this needs no decoding.
-  if (bytes.length > ISSUE_PUBLICATION_BODY_MAX_CHARS * 3) return tooLong;
+  try {
+    // Checked before reading, so a pipe cannot hang the command and a large file is never loaded. A
+    // UTF-16 character takes at most three UTF-8 bytes, so a file past this size cannot fit.
+    const info = statSync(resolvePath(file));
+    if (!info.isFile()) return { error: "--body-file is not a regular file" };
+    if (info.size > ISSUE_PUBLICATION_BODY_MAX_CHARS * 3) {
+      return { error: `--body-file is longer than ${ISSUE_PUBLICATION_BODY_MAX_CHARS} characters` };
+    }
+    bytes = readFileSync(resolvePath(file));
+  } catch (error) { return { error: `could not read --body-file: ${(error as Error).message}` }; }
   let sanitizedBody: string;
   // `ignoreBOM` keeps a leading byte order mark in the text instead of dropping it.
   try { sanitizedBody = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes); }
   catch { return { error: "--body-file is not valid UTF-8" }; }
-  if (sanitizedBody.length > ISSUE_PUBLICATION_BODY_MAX_CHARS) return tooLong;
+  // The control plane's own rule, whose refusal there names every publication field at once.
+  const problem = boundedDecisionStringProblem(sanitizedBody, ISSUE_PUBLICATION_BODY_MAX_CHARS);
+  if (problem) return { error: `--body-file ${problem}` };
   return { value: { ...snapshot.value, sanitizedBody }, bodyFileSha256: createHash("sha256").update(bytes).digest("hex") };
 }
 

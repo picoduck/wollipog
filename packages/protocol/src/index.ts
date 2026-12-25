@@ -58,6 +58,7 @@ export * from "./issue-closure-excluded-children.js";
 import type { IssueClosureExcludedChild } from "./issue-closure-excluded-children.js";
 import type { DeliveryVerificationFailure, IssueClosureDeliveryGap, IssueClosureEpicMembers } from "./issue-closure-delivery-gap.js";
 export * from "./campaign-issue-publication.js";
+export * from "./decision-text.js";
 export * from "./campaign-evidence-authority.js";
 export * from "./delegated-image-review.js";
 export * from "./campaign-budget.js";
