@@ -1090,3 +1090,63 @@ test("terminate() returns immediately after a post-exit fresh scan proves zero l
   assert.equal(sleepCalls, 0, "no graceful-SIGTERM sleep runs when zero live processes remain");
   assert.deepEqual(signals, [], "no signals are sent after root exit with an empty process table");
 });
+
+test("a boundary without a root is released only after two empty marker scans in a row", async () => {
+  type Scan = { table: PosixProcessTable; markers: PosixMarkedProcessIds };
+  const child = { pid: 101, ppid: 1, state: "S", startedAt: "child-start" };
+  const empty: Scan = { table: processTable(), markers: new Map() };
+  const found: Scan = { table: processTable(child), markers: new Map([["owner", new Set([child.pid])]]) };
+  // The table was read before the marked process handed over to a child, and the markers after.
+  const handOff: Scan = { table: processTable(root), markers: new Map() };
+  let scans: Array<Scan | Error> = [];
+  let current: Scan;
+  const boundary = new PosixProcessBoundary(0, undefined, "owner", {
+    listProcesses: async () => {
+      const next = scans.shift()!;
+      if (next instanceof Error) throw next;
+      current = next;
+      return next.table;
+    },
+    listMarkers: async () => current.markers,
+  });
+  const release = async (...next: Array<Scan | Error>) => {
+    scans = next;
+    const released = await boundary.releaseIfEmpty();
+    assert.equal(scans.length, 0, "every scan was needed");
+    return released;
+  };
+
+  assert.equal(await release(handOff, found), false, "the child still carries the marker");
+  assert.equal(await release(empty, new Error("unreadable")), false, "a failed scan is not an empty one");
+  assert.equal(await release(empty, found), false, "an empty scan from an earlier check does not count");
+  assert.equal(await release(empty, empty), true);
+});
+
+test("a boundary without a root is not released while its termination is running", async () => {
+  const child = { pid: 101, ppid: 1, state: "S", startedAt: "child-start" };
+  const owner = {};
+  let clock = 0;
+  let alive = true;
+  let finishScan!: () => void;
+  const firstScan = new Promise<void>((resolve) => { finishScan = resolve; });
+  const boundary = new PosixProcessBoundary(0, owner, "owner", {
+    listProcesses: async () => {
+      await firstScan;
+      return alive ? processTable(child) : processTable();
+    },
+    listMarkers: async () => alive ? new Map([["owner", new Set([child.pid])]]) : new Map(),
+    signal: () => {},
+    sleep: async (milliseconds) => { clock += milliseconds; },
+    now: () => clock,
+  });
+
+  const terminated = boundary.terminate();
+  boundary.releaseFromMonitor(processTable());
+  const attempts = [terminated, boundary.releaseIfEmpty(), ...terminatePosixProcessBoundaries(owner)];
+  assert.equal(attempts.length, 3, "the boundary is still registered");
+  finishScan();
+  assert.deepEqual(await Promise.all(attempts), [false, false, false]);
+
+  alive = false;
+  assert.deepEqual(await Promise.all(terminatePosixProcessBoundaries(owner)), [true]);
+});
