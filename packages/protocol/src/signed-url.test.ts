@@ -301,6 +301,8 @@ test("every credential that authorizes an evidence link is removed from records"
     "https://storage.googleapis.com/bucket/shot.png?X-Goog-Signature=made-up-secret",
     "https://storage.googleapis.com/bucket/shot.png?access_token=made-up-secret",
     "https://proxy.example/?u=https://storage.googleapis.com/bucket/shot.png?access_token=made-up-secret",
+    "https://proxy.example/?u=https%3A%2F%2Fstorage.googleapis.com%2Fbucket%2Fshot.png%3Faccess_token%3Dmade-up-secret",
+    "https://storage.googleapis.com:8443/bucket/shot.png?access_token=made-up-secret",
     "https://bucket.storage.googleapis.com/shot.png?alt=media&access_token=made-up-secret",
     "https://account1.blob.core.windows.net/shots/shot.png?sv=2024-11-04&sig=made-up-secret",
   ];
@@ -320,7 +322,11 @@ test("every credential that authorizes an evidence link is removed from records"
   }
   // Elsewhere the name does not mark a signed link, and a look-alike host is not the storage API.
   for (const link of ["https://api.example/items?access_token=x", "https://storage.googleapis.com.evil.example/a?access_token=x",
-    "https://mystorage.googleapis.com/a?access_token=x"]) {
+    "https://mystorage.googleapis.com/a?access_token=x", "https://storage.googleapis.com@evil.example/a?access_token=x",
+    // The storage host is only a word in these, not a link's host.
+    "https://diagnostics.example/report?service=storage.googleapis.com&access_token=x",
+    "https://diagnostics.example/storage.googleapis.com/report?access_token=x",
+    "https://diagnostics.example/report?service=a%2Fstorage.googleapis.com%2Fb&access_token=x"]) {
     assert.equal(redactSignedUrl(link), null);
     assert.equal(redactSignedUrls(link), link);
   }

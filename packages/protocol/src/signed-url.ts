@@ -179,9 +179,9 @@ const SIGNATURE_PARAMETER = /[?&;](?:x-(?:amz|goog)-(?:signature|credential|secu
 /** Google Cloud Storage also accepts an OAuth token in the query. It is a credential of the evidence link
  * there; on any other host the name says nothing about a signed link, so it is left alone. */
 const ACCESS_TOKEN_PARAMETER = /[?&;]access_token=/iu;
-const ACCESS_TOKEN_HOST = /(?:^|[^\w-])storage\.googleapis\.com(?![\w-]|\.[\w-])/iu;
+const ACCESS_TOKEN_HOST = /\/\/(?:[^/?#\s@]*@)?(?:[\w-]+\.)*storage\.googleapis\.com\.?(?::\d*)?(?![\w.:@-])/iu;
 /** Whether a link's query authorizes a request. A link can carry another one, in its query or joined to
- * it by punctuation, so the host is looked for anywhere in it. */
+ * it by punctuation, so the host is looked for in every link in it, never in other text. */
 function carriesCredential(link: string): boolean {
   const text = unescaped(link);
   return SIGNATURE_PARAMETER.test(text) || (ACCESS_TOKEN_PARAMETER.test(text) && ACCESS_TOKEN_HOST.test(text));
@@ -251,6 +251,15 @@ export function redactSignedUrls(text: string): string {
     return span && carriesCredential(link.slice(0, span.end))
       ? link.slice(0, span.start) + REDACTED_QUERY + link.slice(span.end) : link;
   });
+}
+
+/** Where the text after a link starts, in `text` that may begin inside that link: its length when nothing
+ * shows that the link ended. */
+export function lostLinkEnd(text: string): number {
+  const length = `${EARLIER_LINK}${text}`.matchAll(OPEN_LINK).next().value![0].length - EARLIER_LINK.length;
+  const fragment = text.slice(0, length).indexOf("#");
+  if (fragment >= 0) return fragment;
+  return length === text.length ? length : runStart(text, length, TRAILING_PUNCTUATION);
 }
 
 /** The longest query held back while it is unknown whether its link is signed. */
@@ -338,16 +347,13 @@ export class SignedUrlStreamRedactor {
   private drop(piece: string): string {
     const text = this.dropped + piece;
     this.dropped = "";
-    const match = EARLIER_LINK + text;
-    const length = [...match.matchAll(OPEN_LINK)][0]![0].length - EARLIER_LINK.length;
-    const fragment = text.slice(0, length).indexOf("#");
-    if (length === text.length && fragment < 0) {
+    const end = lostLinkEnd(text);
+    if (end === text.length) {
       const escape = UNFINISHED_ESCAPE.exec(text.slice(-TAIL_LENGTH))?.[0].length ?? 0;
       this.dropped = text.slice(Math.max(text.length - TAIL_LENGTH, runStart(text, text.length - escape, TRAILING_PUNCTUATION)));
       return "";
     }
     this.dropping = false;
-    const rest = text.slice(fragment < 0 ? runStart(text, length, TRAILING_PUNCTUATION) : fragment);
-    return rest ? this.scan(rest) : "";
+    return this.scan(text.slice(end));
   }
 }

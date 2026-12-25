@@ -3,10 +3,11 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import type { AgentCapabilities, SessionConfig, SessionEventPayload } from "@wollipog/protocol";
 import { AcpClient, isAgentAuthRequiredError } from "./acp.js";
 import { negotiateAcpInitialize } from "./acp-contract.js";
+import { withoutSignedQueries } from "./tool-event-redaction.js";
 import { AcpDriver } from "./drivers/acp-driver.js";
 import type { DriverOptions } from "./drivers/driver.js";
 import { CLAUDE_AGENT_ACP_ORCHESTRATOR_VERSION } from "./orchestrator-preset.js";
@@ -1132,41 +1133,131 @@ test("mock ACP agent maps a referenced terminal once and suppresses agent-embedd
   }
 });
 
-test("terminal output cut anywhere is stored without a signed link's query (#1329)", () => {
-  // A signed link is a credential. This one is made up and nothing fetches it.
-  const link = "https://made-up-bucket.example/shot.png?versionId=made-up%2F1&X-Amz-Credential=made-up%2F20260102&X-Amz-Signature=made0up0secret";
-  const emitted = (output: string, cuts: number[], truncated = false) => {
-    const texts: string[] = [];
-    let cursor = 0;
-    const client = {
-      sessionId: "s", terminalEventOutput: new Map(),
-      terminals: { snapshot: () => ({ output: output.slice(0, cursor), cursor, truncated }) },
-      ev: { onEvent: (event: SessionEventPayload) => { if (event.kind === "command_output") texts.push(event.text); } },
-    };
-    for (const cut of [...cuts, output.length]) {
-      cursor = cut;
-      (AcpClient.prototype as unknown as { emitTerminalOutputs(content: object[]): void })
-        .emitTerminalOutputs.call(client, [{ type: "terminal", terminalId: "t" }]);
-    }
-    (AcpClient.prototype as unknown as { endTerminalOutput(terminalId: string): void }).endTerminalOutput.call(client, "t");
-    assert.equal(client.terminalEventOutput.size, 0);
-    return texts.join("");
+/** A client whose one terminal shows what each step sets, and everything it records about it. */
+function terminalClient(t: TestContext) {
+  const recorded: SessionEventPayload[] = [];
+  const client = new AcpClient(
+    { command: process.execPath, args: [fileURLToPath(new URL("../../mock-agent/index.mjs", import.meta.url))], cwd: process.cwd(), env: {} },
+    { onEvent: (event) => recorded.push(withoutSignedQueries(event)), onStderr: () => undefined, onExit: () => undefined },
+  );
+  t.after(() => client.dispose());
+  const inner = client as any;
+  let terminal: { output: string; cursor: number; truncated: boolean; exitStatus?: { exitCode: number } } | null = null;
+  const response = () => { if (!terminal) throw new Error("Unknown ACP terminal"); return { ...terminal }; };
+  inner.sessionId = "s";
+  inner.terminals.dispose();
+  inner.terminals = {
+    snapshot: response, output: () => { const { cursor: _cursor, ...rest } = response(); return rest; },
+    release: () => { terminal = null; }, dispose: () => undefined, reconcileBackgroundActivity: () => false,
   };
-  const output = `got ${link} and\nmore`;
+  return {
+    /** The terminal has printed `output`, of which its buffer keeps the last `keep` bytes. */
+    print(output: string, options: { keep?: number; exited?: boolean } = {}) {
+      const kept = output.slice(Math.max(0, output.length - (options.keep ?? output.length)));
+      terminal = { output: kept, cursor: output.length, truncated: kept !== output, ...(options.exited ? { exitStatus: { exitCode: 0 } } : {}) };
+    },
+    update(text?: string, status = "in_progress") {
+      inner.handleUpdate({ sessionId: "s", update: { sessionUpdate: "tool_call_update", toolCallId: "tc", status, content: [
+        ...(text === undefined ? [] : [{ type: "content", content: { type: "text", text } }]), { type: "terminal", terminalId: "t" }] } });
+    },
+    read: async (): Promise<string> => (await inner.handleTerminalOutput({ sessionId: "s", terminalId: "t" })).output,
+    release: async () => { await inner.handleTerminalRelease({ sessionId: "s", terminalId: "t" }); },
+    output: () => recorded.flatMap((event) => event.kind === "command_output" ? [event.text] : []).join(""),
+    toolText: () => recorded.flatMap((event) => event.kind === "tool_call_update" ? [(event.text ?? "").replace(/\n?\[terminal\]$/u, "")] : []).join("\n"),
+    /** Start over with a new terminal, without starting another provider. */
+    reset() { terminal = null; recorded.length = 0; inner.terminalEventOutput.clear(); inner.lostTerminalStarts = []; },
+  };
+}
+
+// A signed link is a credential. This one is made up and nothing fetches it.
+const SIGNED_LINK = "https://made-up-bucket.example/shot.png?versionId=made-up%2F1&X-Amz-Credential=made-up%2F20260102&X-Amz-Signature=made0up0secret";
+const TRUNCATED = "[terminal output truncated]\n";
+
+test("terminal output cut anywhere is stored without a signed link's query (#1329)", (t) => {
+  const terminal = terminalClient(t);
+  const output = `got ${SIGNED_LINK} and\nmore`;
   for (let cut = 1; cut < output.length; cut++) {
-    const text = emitted(output, [cut, Math.min(cut + 9, output.length - 1)]);
-    assert.doesNotMatch(text, /up0secret|made-up%2F/u, `cut at ${cut}`);
-    assert.ok(text.startsWith("got https://made-up-bucket.example/shot.png?") && text.endsWith(" and\nmore"), text);
+    terminal.reset();
+    for (const length of [cut, Math.min(cut + 9, output.length - 1), output.length]) {
+      terminal.print(output.slice(0, length));
+      terminal.update();
+    }
+    assert.equal(terminal.output(), "got https://made-up-bucket.example/shot.png?[redacted] and\nmore", `cut at ${cut}`);
   }
-  assert.equal(emitted("&X-Amz-Signature=made0up0secret end", [], true), "[terminal output truncated]\n end",
-    "output whose start was dropped inside a link");
   for (let cut = 4; cut < output.indexOf(" and"); cut++) {
-    assert.equal(emitted(output.slice(cut), [], true), "[terminal output truncated]\n and\nmore", `start lost at ${cut}`);
+    terminal.reset();
+    terminal.print(output, { keep: output.length - cut });
+    terminal.update();
+    assert.equal(terminal.output(), `${TRUNCATED} and\nmore`, `start lost at ${cut}`);
   }
-  assert.equal(emitted("\nplain ?a=1&b=2 end", [], true), "[terminal output truncated]\n\nplain ?a=1&b=2 end");
-  const plain = "got https://made-up-bucket.example/shot.png?versionId=1";
-  assert.equal(emitted(plain, [50]), plain, "an ordinary link that ends the output is told when the terminal is released");
-  assert.equal(emitted(link.slice(0, -30), []), "https://made-up-bucket.example/shot.png?[redacted]");
+});
+
+test("a buffer that holds exactly the unread output lost none of it (#1329)", (t) => {
+  const terminal = terminalClient(t);
+  terminal.print("prev\n");
+  terminal.update();
+  terminal.print("prev\ndone\n", { keep: 5 });
+  terminal.update();
+  assert.equal(terminal.output(), `prev\n${TRUNCATED}done\n`);
+  // The unread part begins inside a link that is known to be signed.
+  const cut = SIGNED_LINK.length - 6;
+  terminal.reset();
+  terminal.print(SIGNED_LINK.slice(0, cut));
+  terminal.update();
+  terminal.print(`${SIGNED_LINK} end`, { keep: 10 });
+  terminal.update();
+  assert.equal(terminal.output(), `https://made-up-bucket.example/shot.png?[redacted]${TRUNCATED} end`);
+});
+
+test("truncated terminal output an agent puts in a tool call's text is stored without the rest of a signed link (#1329)", async (t) => {
+  const output = `${SIGNED_LINK} end of the output`;
+  const terminal = terminalClient(t);
+  for (const cut of [SIGNED_LINK.length - 6, SIGNED_LINK.indexOf("made0up0secret"), 60]) {
+    terminal.reset();
+    terminal.print(output, { keep: output.length - cut });
+    const read = await terminal.read();
+    assert.equal(read, output.slice(cut), "the agent gets the exact output");
+    terminal.update(read);
+    terminal.update(`Ran it:\n\`\`\`\n${read}\n\`\`\``, "completed");
+    assert.equal(terminal.toolText(), "… end of the output\nRan it:\n```\n… end of the output\n```", `start lost at ${cut}`);
+    assert.doesNotMatch(terminal.output(), /secret|made-up%2F/u);
+    // Released, and then told once more.
+    await terminal.release();
+    terminal.update(read, "completed");
+    assert.ok(terminal.toolText().endsWith("\n… end of the output"));
+  }
+  // Nothing but the end of the signature is left, and other words with the same letters are not touched.
+  terminal.reset();
+  terminal.print(SIGNED_LINK, { keep: 6, exited: true });
+  const read = await terminal.read();
+  terminal.update(read);
+  terminal.update("secretary, topsecret");
+  assert.equal(terminal.toolText(), "…\nsecretary, topsecret");
+  // An unbroken rest is left out however long it is.
+  terminal.reset();
+  terminal.print(`${SIGNED_LINK}${"p".repeat(100_000)}made0up0secret end`, { keep: 90_000 });
+  terminal.update(await terminal.read());
+  assert.equal(terminal.toolText(), "… end");
+});
+
+test("releasing a terminal finishes the link its recorded output stopped in (#1329)", async (t) => {
+  const at = "https://made-up-bucket.example/shot.png?";
+  const terminal = terminalClient(t);
+  const released = async (before: string, after: string, options: { keep?: number; exited?: boolean } = {}) => {
+    terminal.reset();
+    terminal.print(before);
+    terminal.update();
+    terminal.print(before + after, options);
+    await terminal.release();
+    return terminal.output();
+  };
+  const exited = { exited: true };
+  assert.equal(await released(`${at}versionId=made-up`, "&sig=made0up0secret\nlater", exited), `${at}[redacted]`, "the signature came later");
+  assert.equal(await released(`${at}versionId=1`, "", exited), `${at}versionId=1`, "an ordinary link ended the output");
+  assert.equal(await released(`${at}versionId=1`, "&b=2\nlater"), `${at}versionId=1&b=2`, "the link ended before the release");
+  assert.equal(await released(`${at}versionId=made-up`, "&b=made-up"), `${at}…`, "the command was still printing the link");
+  assert.equal(await released(`${at}versionId=made-up`, "&sig=made0up0secret\nlater", { keep: 8, exited: true }), `${at}…`, "the part between was lost");
+  assert.equal(await released("done\n", "later\n", exited), "done\n", "nothing else is added at release");
 });
 
 async function fixture(name: string): Promise<{ result: unknown }> {
