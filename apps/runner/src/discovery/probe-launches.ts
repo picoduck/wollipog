@@ -6,6 +6,8 @@ import { endWindowsLaunches, type LaunchedProcess } from "../windows-launched-pr
 export type ProbeLaunchReport =
   /** Its root process exists. On Linux and macOS, `identity` has the start stamp the system gave it. */
   | ({ kind: "launched"; id: number; identity?: PosixProcessIdentity } & LaunchedProcess)
+  /** Windows only: its root has exited, so another process can have its PID from now on. */
+  | { kind: "exited"; id: number }
   /** Everything it is known to consist of now, including what left its parent or dropped the marker. */
   | { kind: "tracked"; id: number; processes: PosixProcessIdentity[] }
   /** Nothing of it is left, or nothing was launched. This can come seconds after the answer. */
@@ -26,6 +28,8 @@ interface LaunchRecord {
    * which can belong to another one later, so there is no second. */
   wslReap?: Promise<boolean>;
   root?: LaunchedProcess & { identity?: PosixProcessIdentity };
+  /** Its PID ends nothing any more. That says nothing about the rest of the launch. */
+  rootExited?: boolean;
   tracked: PosixProcessIdentity[];
 }
 
@@ -50,6 +54,7 @@ export class ProbeLaunches {
     const record = this.records.get(report.id);
     if (!record) return;
     if (report.kind === "over") this.records.delete(report.id);
+    else if (report.kind === "exited") record.rootExited = true;
     else if (report.kind === "unproven") record.wslReap ??= Promise.resolve(false);
     else if (report.kind === "tracked") record.tracked = report.processes;
     else record.root = report;
@@ -62,12 +67,12 @@ export class ProbeLaunches {
   async end({ launching, launchedOnly = false }: { launching?: number; launchedOnly?: boolean } = {}): Promise<boolean> {
     const due = [...this.records].filter(([, { root }]) => root || !launchedOnly);
     // One script for all of them, because each start of PowerShell takes a second or more.
-    const unproven = process.platform === "win32" ? endWindowsLaunches(due.flatMap(([, { root }]) => root ?? [])) : undefined;
+    const unproven = process.platform === "win32" ? endWindowsLaunches(due.flatMap(([, { root, rootExited }]) => root && !rootExited ? root : [])) : undefined;
     const endLaunch = async ([id, record]: [number, LaunchRecord]) => {
       const { root, wsl } = record;
       const unseen = !root && launching === id;
       const [processesGone, groupGone] = await Promise.all([
-        unproven ? unproven.then((pids) => !root || !pids.has(root.pid)) : endPosixLaunch(record),
+        unproven ? unproven.then((pids) => !root || record.rootExited === true || !pids.has(root.pid)) : endPosixLaunch(record),
         // Only its WSL group can show that something nobody saw is gone.
         wsl && (root || unseen) ? record.wslReap ??= reapWslGroup(wsl) : !unseen,
       ]);

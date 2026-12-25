@@ -6,7 +6,7 @@ import { PiRpcRequestTimeoutError } from "../pi-rpc-peer.js";
 import { adoptProviderHomeRunnerMarker } from "../provider-home-lease-evidence.js";
 import { readPosixProcessNow, WORKTREE_DESCENDANT_MARKER_ENV } from "../posix-process-tree.js";
 import {
-  killTree, terminateDescendantBoundariesAfterPendingKills, waitForPendingKills, type AgentProcess, type SpawnAgentOptions,
+  killTree, reapWslGroup, terminateDescendantBoundariesAfterPendingKills, waitForPendingKills, type AgentProcess, type SpawnAgentOptions,
 } from "../spawn.js";
 import { probeAcpInitialize } from "./acp-probe.js";
 import { queryClaudeModels, queryCodexAppServerModels } from "./models.js";
@@ -128,7 +128,8 @@ async function execute({ name, input, runtime }: Extract<ProbeWorkerRequest, { k
 async function launchIsOver({ child }: ProbeLaunch, provenTreeExit: boolean): Promise<boolean> {
   if (child?.pid === undefined) return true;
   if (child.posixBoundary) return provenTreeExit;
-  if (child.wslReap && await child.wslReapCompletion !== true) return false;
+  // If the relay exited by itself, nothing has tried to end the group yet.
+  if (child.wslReap && await (child.wslReapCompletion ??= reapWslGroup(child.wslReap)) !== true) return false;
   // What is left has no boundary here: a command, of which only the root is ours to end, or the
   // launcher of an interactive Windows probe, whose exit ends the Windows Job that holds the tree.
   if (child.exitCode === null && child.signalCode === null) await new Promise((resolve) => child.once("exit", resolve));
@@ -156,6 +157,7 @@ function runDiscoveryProbeWorker(): void {
       const { id } = launch;
       // This thread has not reaped the process yet, so whatever has its PID now is that process.
       if (child.pid !== undefined) send({ kind: "launched", id, pid: child.pid, from, to, identity: readPosixProcessNow(child.pid) });
+      if (process.platform === "win32") child.once("exit", () => send({ kind: "exited", id }));
       if (child.posixBoundary) child.posixBoundary.onTracked = (processes) => send({ kind: "tracked", id, processes });
     },
   });

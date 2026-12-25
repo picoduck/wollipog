@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { once } from "node:events";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
@@ -9,6 +10,9 @@ import { test, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { SHARE_ENV, Worker } from "node:worker_threads";
+import { readPosixProcessNow } from "../posix-process-tree.js";
+import { spawnAgent } from "../spawn.js";
+import { ProbeLaunches } from "./probe-launches.js";
 import { createProbeWorker, DiscoveryProbeError, DiscoveryProbeHost, type ProbeWorkerReply } from "./probe-worker-client.js";
 
 // Platform Isolation runs this against a real distribution. On POSIX, two scripts stand in for the
@@ -73,7 +77,7 @@ interface Case {
   timeoutMs?: number;
   /** What the probe itself reports. */
   outcome?: string;
-  lose(context: { host: DiscoveryProbeHost; gate: Int32Array; worker: Worker; outcome: Promise<string> }): Promise<void>;
+  lose(context: { host: DiscoveryProbeHost; gate: Int32Array; worker: Worker; relay: number; outcome: Promise<string> }): Promise<void>;
 }
 const stuckShutdown: Case["lose"] = async ({ host }) => {
   assert.equal(await host.shutdown(), false, "ending a lost probe is cleanup, not proof");
@@ -88,18 +92,25 @@ for (const { name, factory, timeoutMs = 60_000, outcome: expected = "worker_fail
   { name: "its own launch is stuck at shutdown", factory: workerStuckAfterCreation, lose: stuckShutdown },
   { name: "the worker dies after answering but before the kill", timeoutMs: windows ? 15_000 : 3_000, outcome: "timed_out",
     lose: async ({ worker, outcome }) => { await outcome; await worker.terminate(); } },
+  { name: "only its relay has exited", outcome: "protocol_failed", lose: async ({ relay }) => { process.kill(relay, "SIGKILL"); } },
+  { name: "its relay has exited and then the worker dies", outcome: "protocol_failed",
+    lose: async ({ worker, relay, outcome }) => { process.kill(relay, "SIGKILL"); await outcome; await worker.terminate(); } },
 ] satisfies Case[] as Case[]) {
   test(`a WSL probe's process group is ended when ${name}`, { skip, timeout: 90_000 }, async (t) => {
     standInForWsl(t);
     const pidFile = `/tmp/wollipog-wsl-probe-${randomUUID()}.pid`;
     let gate!: Int32Array;
     let worker!: Worker;
+    let relay!: number;
     const host = new DiscoveryProbeHost((data) => {
       gate = data.launchGate;
-      return worker = factory ? factory(gate) : createProbeWorker(data);
+      worker = factory ? factory(gate) : createProbeWorker(data);
+      worker.on("message", (message: ProbeWorkerReply) => { if (message.kind === "launched") relay = message.pid; });
+      return worker;
     }, undefined, () => {});
-    // It ignores SIGTERM, so only the SIGKILL two seconds later can end it.
-    const script = `process.on('SIGTERM', () => {}); require('fs').writeFileSync('${pidFile}', String(process.pid)); setInterval(() => {}, 1000)`;
+    // It ignores SIGTERM, so only the SIGKILL two seconds later can end it. It holds none of the relay's
+    // pipes, so on Linux too they close when the relay exits.
+    const script = `for (const fd of [0, 1, 2]) require('fs').closeSync(fd); process.on('SIGTERM', () => {}); require('fs').writeFileSync('${pidFile}', String(process.pid)); setInterval(() => {}, 1000)`;
     const outcome = host.run("pi-rpc", { launch: { command: nodeRuntime!, args: ["-e", script, "--"] },
       context: { kind: "wsl", distro }, timeoutMs }, { timeoutMs, owned: false })
       .then(({ report }) => report.outcome, (error: DiscoveryProbeError) => error.report.outcome);
@@ -107,7 +118,7 @@ for (const { name, factory, timeoutMs = 60_000, outcome: expected = "worker_fail
     const running = async () => await inDistro("kill", "-0", pid) !== undefined;
     try {
       assert.equal(await running(), true);
-      await lose({ host, gate, worker, outcome });
+      await lose({ host, gate, worker, relay, outcome });
       assert.equal(await outcome, expected);
       await eventually(async () => !await running(), "the provider outlived its lost worker");
     } finally {
@@ -116,6 +127,34 @@ for (const { name, factory, timeoutMs = 60_000, outcome: expected = "worker_fail
     }
   });
 }
+
+test("a WSL launch whose relay is known to have exited still gets its one attempt", { skip, timeout: 60_000 }, async (t) => {
+  standInForWsl(t);
+  const pidFile = `/tmp/wollipog-wsl-probe-${randomUUID()}.pid`;
+  const from = Date.now();
+  const relay = spawnAgent({ command: "sh", args: ["-c", `exec <&- >&- 2>&-; trap "" TERM; echo $$ > ${pidFile}; while :; do sleep 1; done`],
+    cwd: "/", context: { kind: "wsl", distro } });
+  const to = Date.now();
+  relay.stdin.on("error", () => {});
+  const pid = await eventually(() => inDistro("cat", pidFile), "the group never started");
+  try {
+    const launches = new ProbeLaunches();
+    launches.expect(1, randomUUID(), relay.wslReap);
+    launches.receive({ kind: "launched", id: 1, pid: relay.pid!, from, to, identity: readPosixProcessNow(relay.pid!) });
+    const exited = once(relay, "exit");
+    process.kill(relay.pid!, "SIGKILL");
+    await exited;
+    launches.receive({ kind: "exited", id: 1 });
+    assert.equal(launches.size, 1, "the exit of its root does not make a launch over");
+    assert.notEqual(await inDistro("kill", "-0", pid), undefined);
+    assert.equal(await launches.end(), true);
+    assert.equal(launches.size, 0);
+    await eventually(async () => await inDistro("kill", "-0", pid) === undefined, "its group was left running");
+  } finally {
+    await inDistro("kill", "-KILL", pid);
+    await inDistro("rm", "-f", pidFile);
+  }
+});
 
 // Its number can belong to another group by then. Only a stand-in can be made to fail. Not a skipped
 // test: Platform Isolation allows none here.

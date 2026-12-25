@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
 import { delimiter, dirname } from "node:path";
 import { test } from "node:test";
+import { promisify } from "node:util";
 import { endWindowsLaunches, endWindowsLaunchesScript, windowsPowerShellPath } from "./windows-launched-process.js";
 
 test("a launched process is ended only if its creation time matches", { skip: process.platform !== "win32", timeout: 60_000 }, async (t) => {
@@ -25,10 +26,26 @@ test("a launched process is ended only if its creation time matches", { skip: pr
   assert.deepEqual([...await endWindowsLaunches([{ pid, from, to }])], [], "one that is already gone needs nothing");
 });
 
+// The clocks behind the two times differ by up to a tick each, which a test cannot bring about. So the
+// launch is placed around the creation time that Windows itself reports.
+test("a process that seems to be created just after its launch still belongs to it", { skip: process.platform !== "win32", timeout: 60_000 }, async (t) => {
+  for (const [offset, ended] of [[50, true], [-50, true], [1_000, false], [-1_000, false]] as const) {
+    const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+    t.after(() => { child.kill(); });
+    const pid = child.pid!;
+    const { stdout } = await promisify(execFile)(windowsPowerShellPath(), ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
+      `[long][Math]::Floor(((Get-Process -Id ${pid}).StartTime.ToUniversalTime() - [DateTime]::new(1970, 1, 1)).TotalMilliseconds)`]);
+    const at = Number(stdout.trim()) - offset;
+    assert.ok(at > 0, stdout);
+    assert.deepEqual([...await endWindowsLaunches([{ pid, from: at, to: at }])], ended ? [] : [pid], `created ${offset} ms after its launch`);
+    if (!ended) assert.equal(child.exitCode ?? child.signalCode, null, "left alone");
+  }
+});
+
 test("the handle is opened before the creation time is compared, and nothing is ended by ID", () => {
   const script = endWindowsLaunchesScript([{ pid: 4_242, from: 1_700_000_000_000, to: 1_700_000_000_005 }]);
-  assert.match(script, /^End-Launch 4242 1699999999900 1700000000006$/mu);
-  const steps = ["$Process.Handle", "$Process.StartTime", "$At -lt $From -or $At -ge $To", "$Process.Kill()"].map((step) => script.indexOf(step));
+  assert.match(script, /^End-Launch 4242 1699999999900 1700000000105$/mu);
+  const steps = ["$Process.Handle", "$Process.StartTime", "$At -lt $From -or $At -gt $To", "$Process.Kill()"].map((step) => script.indexOf(step));
   assert.ok(steps.every((at, index) => at > (steps[index - 1] ?? 0)), steps.join());
   assert.doesNotMatch(script, /taskkill|Stop-Process/u);
 });

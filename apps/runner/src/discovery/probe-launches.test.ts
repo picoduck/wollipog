@@ -349,9 +349,15 @@ test("a process is ended only if its start is the one that was recorded", { time
     launches.expect(1, randomUUID());
     launches.receive({ kind: "launched", id: 1, pid, from, to });
     assert.equal(await launches.end(), false, "not proven gone");
-  } else for (const offset of [-60_000, 60_000]) {
-    report(offset);
-    assert.equal(await launches.end(), false, "not proven gone");
+  } else {
+    for (const offset of [-60_000, 60_000]) {
+      report(offset);
+      assert.equal(await launches.end(), false, "not proven gone");
+    }
+    report(0);
+    launches.receive({ kind: "exited", id: 1 });
+    assert.equal(launches.size, 1);
+    assert.equal(await launches.end(), true, "its root has exited, so whatever has the PID now is another process");
   }
   assert.equal(child.exitCode ?? child.signalCode, null, "left alone");
   report(0);

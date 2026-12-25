@@ -96,6 +96,11 @@ Nothing is ended by its process ID alone, because the ID could by then belong to
 stamp must be equal to the one that was recorded. macOS gives it in whole seconds. If the worker is lost
 before it could read the stamp, only the marker or the cgroup finds the root, and it stays unproven.
 
+On Windows, the creation time must lie within the launch, give or take 0.1 s, because the clocks behind the
+two times can differ by a tick (16 ms) each. No other process can get the ID while the worker holds the
+root's handle. When the root has exited, the worker reports that, and from then on the ID ends nothing. That
+report is no proof about the rest of the launch, so the record stays, and a WSL group still gets its attempt.
+
 This is what a record proves, and how long one attempt may take:
 
 | Launch | Linux and macOS | Native Windows | WSL From Windows |
@@ -113,10 +118,10 @@ only the number of launches, and keeps the provider-HOME lease held.
 
 **A WSL group gets one attempt per launch.** The group is signalled by its number, as in ordinary WSL
 sessions, and a later group can have the same number. So once an attempt has ended, nothing signals that
-group again. The attempt is the worker's own, at the deadline or when the runner stops. If the worker is
-lost before its attempt has ended, the main thread makes one at once, or for a stuck launch when that
-launch returns or the runner stops. If the attempt fails or runs out of time, the group stays unproven
-and the lease stays held.
+group again. The attempt is the worker's own, at the deadline, when the runner stops, or as soon as it
+cleans up after a relay that exited by itself. If the worker is lost before its attempt has ended, the
+main thread makes one at once, or for a stuck launch when that launch returns or the runner stops. If
+the attempt fails or runs out of time, the group stays unproven and the lease stays held.
 
 When the worker is lost decides what the record knows:
 
@@ -128,7 +133,8 @@ When the worker is lost decides what the record knows:
 | During the launch, while the runner stops | Nobody waits for the launch. What it has created is ended by marker, cgroup or WSL group. It stays unproven unless a WSL group proves it. | `a stuck launch does not hold up shutdown …`; `shutdown ends what a launch that the system never finishes has created` (also after its worker was given up); WSL: `… when its own launch is stuck at shutdown`, `… when another launch is stuck at shutdown` |
 | The same, but the WSL launch finishes only after that attempt | The group is not ended. It stays unproven. The relay ends with the runner. | Not reproduced. See the limits. |
 | During the launch, and the worker dies there | The process may exist, but nobody saw it. The marker, the cgroup and the WSL group are still tried. Without a WSL group to prove it, the launch stays unproven. | `a record goes away only when …` |
-| While it runs | The attempts described above. | `everything a lost worker launched is ended while the runner lives on` (every platform); `… that hides its marker …`; `a lookup in the system shell …`; `a helper that hid its marker and lost its parent …`; `a process is ended only if its start is the one that was recorded`; cgroup: `a helper without this runner's markers cannot outlive …`; WSL: `… when the worker dies`, `a WSL command's relay …` |
+| While it runs | The attempts described above. | `everything a lost worker launched is ended while the runner lives on` (every platform); `… that hides its marker …`; `a lookup in the system shell …`; `a helper that hid its marker and lost its parent …`; `a process is ended only if its start is the one that was recorded`; cgroup: `a helper without this runner's markers cannot outlive …`; Windows: `a process that seems to be created just after its launch still belongs to it`; WSL: `… when the worker dies`, `a WSL command's relay …` |
+| After its root or relay exited by itself | The ID ends nothing any more. Everything else is as described above. | `a process is ended only if its start is the one that was recorded`; WSL: `… when only its relay has exited`, `… when its relay has exited and then the worker dies`, `a WSL launch whose relay is known to have exited still gets its one attempt` |
 | During the worker's own cleanup | The same. The record stays until that cleanup has succeeded. | `a tree does not outlive a worker that died while ending it`; WSL: `… after answering but before the kill` |
 | After that cleanup failed | The same, except for a WSL group, which has had its attempt. The worker's shutdown also tries again itself. | `a helper the worker could not end is tried again when …`; WSL: `… the worker could not end is not signalled when …` |
 | After the answer, before cleanup ended | The same. An answer does not touch the record. | WSL: `… after answering but before the kill`; `a helper the worker could not end …` |
@@ -146,6 +152,7 @@ The tests are in `probe-launches.test.ts`, `probe-worker.test.ts`, `probe-worker
 | A WSL group is signalled by its number. If the number belongs to another group by then, that one is signalled. This holds for ordinary WSL sessions too. | The same. |
 | A WSL group whose members this user may not signal can be taken for gone. This holds for ordinary WSL sessions too. | The same. |
 | macOS gives start stamps in whole seconds. A process that got the same ID within the same second would be taken for the recorded one. | The same. |
+| On Windows, a worker that dies before it could report that a root exited leaves its ID in the record. If another process got that ID within 0.1 s of the launch, it would be taken for the root. The launch, the exit, the worker's death and the new process must all fall into that time. | Different. The main thread held the root's handle, so the ID could not be given to another process. |
 | An attempt to end a WSL group can fail, and is not repeated. The failure is reported, and the lease stays held. | It was repeated only at shutdown, and only if the relay had not closed yet. A failure was reported as done. |
 | While the runner stops, a WSL launch can finish only after shutdown's own wait of a second and the whole attempt to end its group, about three seconds in all. Its group then runs on. The relay ends with the runner, which closes the group's input. This was found by reading, not reproduced. | Different. The main thread itself was stuck in the launch, so the whole runner waited for it, and shutdown ended the group afterwards. |
 | A worker that dies in the middle of a launch, for example because its memory ran out, cannot report the process. On Linux and macOS it is then found only by its marker or cgroup. On native Windows it runs until the runner ends, which ends it through its Windows Job. | Different. The same failure ended the runner. |

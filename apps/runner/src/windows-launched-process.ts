@@ -5,8 +5,9 @@ import { win32 } from "node:path";
  * that did. A PID alone could by now belong to another program. */
 export interface LaunchedProcess { pid: number; from: number; to: number }
 
-/** Windows can stamp a process with the last tick of a coarser clock, never with a later time. So only
- * the start of a launch needs room. A process that was there before it no longer has the ID. */
+/** Windows stamps a process with a clock that can be a tick (16 ms) behind. `Date.now()` can be as far
+ * behind too: it reads that clock only once a minute, and counts from there. So a process can seem to
+ * have been created a little before or after its launch. */
 const CLOCK_TOLERANCE_MS = 100;
 const END_TIMEOUT_MS = 20_000;
 /** The script's last line. Without it, the script did not get through every process. */
@@ -29,12 +30,12 @@ export function endWindowsLaunchesScript(launches: readonly LaunchedProcess[]): 
     "    $Created = $Process.StartTime",
     "    if ($null -eq $Handle -or $null -eq $Created) { throw 'not readable' }",
     "    $At = ($Created.ToUniversalTime() - [DateTime]::new(1970, 1, 1)).TotalMilliseconds",
-    "    if ($At -lt $From -or $At -ge $To) { Write-Output $Id; return }",
+    "    if ($At -lt $From -or $At -gt $To) { Write-Output $Id; return }",
     "    $Process.Kill()",
     "    if (-not $Process.WaitForExit(5000)) { Write-Output $Id }",
     "  } catch { if ($Process.HasExited -ne $true) { Write-Output $Id } }",
     "}",
-    ...launches.map(({ pid, from, to }) => `End-Launch ${Math.trunc(pid)} ${from - CLOCK_TOLERANCE_MS} ${to + 1}`),
+    ...launches.map(({ pid, from, to }) => `End-Launch ${Math.trunc(pid)} ${from - CLOCK_TOLERANCE_MS} ${to + CLOCK_TOLERANCE_MS}`),
     `Write-Output ${COMPLETE}`,
   ].join("\n");
 }
