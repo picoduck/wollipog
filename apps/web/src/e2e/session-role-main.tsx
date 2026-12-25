@@ -12,18 +12,20 @@ import { SessionHeader } from "../components/SessionHeader.js";
 import { StoreProvider, useStoreSelector } from "../store.js";
 import type { ViewNavigation } from "../navigation.js";
 import { UI_SOCKET_OPEN, type UiConnectionRuntime, type UiSocket } from "../ui-transport.js";
+import { UNAVAILABLE_CHILD_BEHAVIOR, UNAVAILABLE_CHILD_CAPABILITIES } from "./unavailable-child-choices.js";
 import "../styles.css";
 
 const params = new URLSearchParams(window.location.search);
 const scenario = params.get("scenario") ?? "normal";
 document.documentElement.dataset.theme = params.get("theme") === "light" ? "light" : "dark";
 const policy = { version: 1, ...structuredClone(DEFAULT_ORCHESTRATOR_DEFAULTS), sources: {} } as OrchestratorCampaignPolicy;
-const capabilities: OrchestratorSettingsCapabilities = {
+const capabilities: OrchestratorSettingsCapabilities = scenario === "unavailable" ? UNAVAILABLE_CHILD_CAPABILITIES : {
   models: [], effortLevels: [], installations: 1, compatibleInstallations: 1, status: "available",
   harnesses: [{ agentId: "codex-app", driver: "codex-app-server", context: { kind: "native" }, name: "Codex App",
     installations: 1, models: [{ id: "gpt-6.1-sol", displayName: "GPT-6.1 Sol" }], effortLevels: ["high"],
     supportedPairs: [{ modelId: "gpt-6.1-sol", effortLevels: ["high"] }] }],
 };
+if (scenario === "unavailable") policy.behavior = structuredClone(UNAVAILABLE_CHILD_BEHAVIOR);
 if (scenario === "strict") policy.execution.strictProjectIsolation = true;
 let pendingPolicy: OrchestratorCampaignPolicy | undefined;
 let session = {
@@ -69,6 +71,7 @@ const reasons: Record<string, string> = {
   "older-runner": sessionRoleConversionRequirement(202).error,
   strict: "Strict Project Isolation requires the coupled preset. Disable it here to preserve these provider permissions.",
   viewer: "Your Viewer role is read-only.",
+  unavailable: UNAVAILABLE_CHILD_CAPABILITIES.reason!,
 };
 const client: ApiClient = {
   ...api,
@@ -78,7 +81,7 @@ const client: ApiClient = {
   sessionRolePreview: async (_id, role) => ({ currentRole: sessionRole(session), targetRole: role,
     permissionMode: session.permissionMode, available: !reasons[scenario],
     ...(reasons[scenario] ? { reason: reasons[scenario] } : {}),
-    ...(scenario === "strict" ? { policyError: reasons.strict } : {}),
+    ...(scenario === "strict" || scenario === "unavailable" ? { policyError: reasons[scenario] } : {}),
     ...(scenario === "inherited" ? { policyInherited: true } : {}),
     ...(session.roleConversion ? { canRetry: true } : {}),
     ...(role === "orchestrator" ? { orchestratorPolicy: pendingPolicy ?? policy, orchestratorCapabilities: capabilities } : {}),

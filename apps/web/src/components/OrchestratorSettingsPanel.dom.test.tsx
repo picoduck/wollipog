@@ -1286,7 +1286,7 @@ test("a saved retired exec Child Harness remains visible as unavailable while de
       .find((candidate) => candidate.textContent?.includes("Codex Non-Interactive"));
     assert.ok(option, "the saved retired harness stays listed");
     assert.match(option.textContent ?? "", /Unavailable/);
-    assert.match(option.textContent ?? "", /No current installation advertises this saved Agent Harness/);
+    assert.match(option.textContent ?? "", /No connected machine offers this saved Child Harness\. Connect one in Connections or choose Automatic\./);
     await act(async () => trigger.dispatchEvent(new domWindow.KeyboardEvent("keydown", { key: "Escape", bubbles: true }) as never));
     await act(async () => pill(view.container, "Completion", "Stop and Archive").click());
     await act(async () => button(view.container, "Save Defaults")!.click());
@@ -1301,3 +1301,51 @@ test("a saved retired exec Child Harness remains visible as unavailable while de
     await view.cleanup();
   }
 });
+
+/** One opened picker's choices, as a person reads them: label, description and reason together. */
+async function openedChoices(scope: ParentNode, select: string): Promise<string[]> {
+  const trigger = scope.querySelector<HTMLButtonElement>(`[aria-label^="${select}:"]`);
+  assert.ok(trigger, `${select} is rendered`);
+  await act(async () => trigger.click());
+  const choices = [...scope.querySelectorAll<HTMLElement>('[role="option"], [data-model-choice]')].map((node) => node.textContent ?? "");
+  await act(async () => trigger.click());
+  assert.ok(choices.length > 1, `${select} opened its list`);
+  return choices;
+}
+
+for (const { saved, fixed, expected } of [
+  { saved: "a fixed Child Harness", fixed: true, expected: [
+    ["Child Harness", "No connected machine offers this saved Child Harness. Connect one in Connections or choose Automatic."],
+    ["Child Model", "No connected machine offers this saved model through the selected Child Harness."],
+    ["Child Effort", "No connected machine offers this saved effort for the selected combination."],
+  ] },
+  { saved: "an Automatic Child Harness", fixed: false, expected: [
+    ["Child Model", "No connected machine offers this saved model. Choose a Child Harness or return Child Model to Automatic."],
+    ["Child Effort", "No connected machine offers this saved effort for the selected combination."],
+  ] },
+]) {
+  test(`unavailable saved choices under ${saved} are explained by machines, not installations (#3267)`, async () => {
+    const current = settings();
+    const retired = { agentId: "retired-codex", driver: "codex" as const, context: { kind: "native" as const } };
+    current.defaults.behavior = { ...current.defaults.behavior, childHarness: fixed ? retired : null, childModel: "retired-model", childEffort: "max" };
+    if (fixed) current.capabilities.harnesses!.push({
+      ...retired, name: "Codex Non-Interactive", models: [], effortLevels: [], supportedPairs: [], installations: 0,
+    });
+    current.capabilities.compatibleInstallations = 0;
+    current.capabilities.status = "unavailable";
+    const view = await mount(panel(server(current).transport));
+    try {
+      for (const [select, message] of expected) {
+        const choices = await openedChoices(view.container, select!);
+        const unavailable = choices.filter((choice) => choice.includes("(Unavailable)"));
+        assert.equal(unavailable.length, 1, `${select} lists the one saved choice no machine offers`);
+        assert.ok(unavailable[0]!.endsWith(message!), `${select}: ${unavailable[0]}`);
+        assert.equal(choices.filter((choice) => choice.includes("No connected machine")).length, 1, "available choices carry no such message");
+        const row = view.container.querySelector(`[aria-label^="${select}:"]`)!.closest(".setting-row");
+        for (const text of [...choices, row?.textContent ?? ""]) assert.doesNotMatch(text, /installation|runner|advertis/i, select);
+      }
+    } finally {
+      await view.cleanup();
+    }
+  });
+}

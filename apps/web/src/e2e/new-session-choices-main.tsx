@@ -22,6 +22,7 @@ import { Select } from "../components/ui/ChoiceControls.js";
 import type { ViewNavigation } from "../navigation.js";
 import { StoreProvider, useStoreSelector } from "../store.js";
 import { UI_SOCKET_OPEN, type UiConnectionRuntime, type UiSocket } from "../ui-transport.js";
+import { UNAVAILABLE_CHILD_BEHAVIOR, UNAVAILABLE_CHILD_CAPABILITIES } from "./unavailable-child-choices.js";
 import "../styles.css";
 
 /**
@@ -51,15 +52,19 @@ const orchestratorCapable = fixtureParams.get("orchestrator") !== "0";
  * to the network, as the Full Control spec intercepts it.
  */
 const policyFixture = fixtureParams.get("policy");
+/** `?policy=unavailable`: the saved child choices are ones no connected machine offers (#3267). */
+const unavailableChildren = policyFixture === "unavailable";
 const policyView: OrchestratorSettingsView = {
   defaults: {
     ...structuredClone(DEFAULT_ORCHESTRATOR_DEFAULTS),
-    behavior: { ...DEFAULT_ORCHESTRATOR_DEFAULTS.behavior, maximumConcurrentChildren: 6, followUps: "execute_approved" },
+    behavior: { ...DEFAULT_ORCHESTRATOR_DEFAULTS.behavior, maximumConcurrentChildren: 6, followUps: "execute_approved",
+      ...(unavailableChildren ? { childHarness: UNAVAILABLE_CHILD_BEHAVIOR.childHarness, childModel: UNAVAILABLE_CHILD_BEHAVIOR.childModel,
+        childEffort: UNAVAILABLE_CHILD_BEHAVIOR.childEffort } : {}) },
   },
   source: "user_default",
   controlModeSupported: true,
   ...(fixtureParams.get("reviewPolicy") === "1" ? { reviewPolicySupported: true } : {}),
-  capabilities: {
+  capabilities: unavailableChildren ? UNAVAILABLE_CHILD_CAPABILITIES : {
     reviewers: ["codex", "claude-code"].map(harness => ({ harness: harness as "codex" | "claude-code", name: harness === "codex" ? "Codex" : "Claude Code", runnerId: "fixture", agentId: harness,
       capabilities: { models: [{ id: harness === "codex" ? "gpt-sol" : "claude-opus", displayName: harness === "codex" ? "GPT Sol" : "Claude Opus", default: true, efforts: ["medium", "high"] }], effortLevels: ["medium", "high"], slashCommands: [], supportsImages: false, supportsApprovals: true } })),
     harnesses: [

@@ -328,7 +328,9 @@ export function evaluateOrchestratorPolicy(context: OrchestratorPolicyContext, d
       label: harness.installations > 0 ? agentHarnessOptionLabel(harness) : `${agentHarnessOptionLabel(harness)} (Unavailable)`,
       description: harness.installations > 0
         ? agentHarnessMachinesDescription(harness)
-        : "No current installation advertises this saved Agent Harness.",
+        // No advice to connect a machine: a campaign that keeps its original agent can't use another
+        // machine's agent of the same harness.
+        : "No connected machine offers this saved Child Harness.",
     })),
   ];
   const scopedModels = new Map<string, { displayName: string; harnessNames: Set<string> }>();
@@ -390,13 +392,13 @@ export function evaluateOrchestratorPolicy(context: OrchestratorPolicyContext, d
     ...(!fixedModelAvailable && behavior.childModel ? [{
       value: behavior.childModel,
       label: `${behavior.childModel} (Unavailable)`,
-      description: "No current child installation advertises this saved model.",
+      description: "No connected machine offers this saved model.",
       disabled: true,
-      disabledReason: "Choose Automatic or a model advertised by a connected installation.",
+      disabledReason: "Choose Automatic or a model a connected machine offers.",
     }] : []),
   ];
   const effortOptions: PolicyOption[] = [
-    { value: AUTOMATIC_ORCHESTRATOR_VALUE, label: "Automatic", description: "Use the child model's advertised default effort." },
+    { value: AUTOMATIC_ORCHESTRATOR_VALUE, label: "Automatic", description: "Use the child model's default effort." },
     ...(fixedChildHarness || !harnessPolicyAvailable ? [...scopedEfforts].sort() : []).map((effort) => ({
       value: effort,
       label: titleCaseLabel(effort),
@@ -410,9 +412,9 @@ export function evaluateOrchestratorPolicy(context: OrchestratorPolicyContext, d
     ...(!fixedEffortAvailable && behavior.childEffort ? [{
       value: behavior.childEffort,
       label: `${titleCaseLabel(behavior.childEffort)} (Unavailable)`,
-      description: "No current child installation advertises this saved effort.",
+      description: "No connected machine offers this saved effort.",
       disabled: true,
-      disabledReason: "Choose Automatic or an effort advertised by a connected installation.",
+      disabledReason: "Choose Automatic or an effort a connected machine offers.",
     }] : []),
   ];
 
