@@ -6370,8 +6370,10 @@ export class ControlPlaneDb {
 
   /** The payload to insert as the session's next event. Every event row is written through this, so
    * no path, live or replayed, stores a question's answering member on the runner's word (#2605). */
-  private verifiedEventPayload(sessionId: string, payload: SessionEventPayload, runnerSeq: number | undefined): SessionEventPayload {
-    const verified = this.questionAnswerers.verifyNext(sessionId, payload);
+  private verifiedEventPayload(
+    sessionId: string, payload: SessionEventPayload, ts: number, runnerSeq: number | undefined,
+  ): SessionEventPayload {
+    const verified = this.questionAnswerers.verifyNext(sessionId, payload, ts);
     if (verified !== payload) this.unverifiedAnswererListener?.(sessionId, runnerSeq);
     return verified;
   }
@@ -33452,7 +33454,7 @@ export class ControlPlaneDb {
     try {
       if (advanceEpoch) this.advanceEventEpochInTransaction(sessionId);
       const seq = this.sessionSeqHighWater(sessionId) + 1;
-      payload = this.verifiedEventPayload(sessionId, payload, options?.runnerSeq);
+      payload = this.verifiedEventPayload(sessionId, payload, ts, options?.runnerSeq);
 
       const info = this.stmt(
           `INSERT INTO session_events (session_id, seq, runner_seq, ts, kind, payload)
@@ -33648,7 +33650,7 @@ export class ControlPlaneDb {
          VALUES (?, ?, ?, ?, ?, ?)`,
       );
       for (const received of events) {
-        const event = { ...received, payload: this.verifiedEventPayload(sessionId, received.payload, received.seq) };
+        const event = { ...received, payload: this.verifiedEventPayload(sessionId, received.payload, received.ts, received.seq) };
         cpSeq += 1;
         const info = insertEvent.run(
           sessionId,

@@ -30,35 +30,35 @@ export function withoutAnswerer(payload: SessionEventPayload): SessionEventPaylo
   return rest;
 }
 
-/** One logged question, and which asking of its occurrence it is. */
-interface Asked { seq: number; occurrenceId: string; requestId: string; questions: unknown; asking: number }
+/** Identifies one logged event. The member is left out: it is what is being decided. */
+const fingerprint = (payload: SessionEventPayload, ts: number) => digestOf([ts, withoutAnswerer(payload)]);
 
-interface AnswerRecord {
-  id: number;
-  asking: number;
-  request_id: string;
-  question_digest: string;
-  user_id: string;
-  settled: number;
-  settled_digest: string;
-  exact: number;
-}
+/** A trail identifies everything an occurrence logged up to some point: each event extends it. */
+const extend = (trail: string, event: string) => digestOf([trail, event]);
+
+interface StoredRow { seq: number; ts: number; payload: string }
+
+/** One stored question of an occurrence. `asking` says which logging of the occurrence it is, and
+ * `trails[n]` is the occurrence's trail through this question's nth resolution. */
+interface Asked { seq: number; asking: number; requestId: string; questions: unknown; trails: string[] }
 
 /** Who answered each question, as the control plane sent it (#2605). The runner's `question_resolved`
  * repeats that member, and the transcript names them, so the control plane keeps its own record and
  * shows a member only where the two agree. The runner's value is never a fallback: a resolution names
  * nobody unless every answer that could have settled it came from that member.
  *
- * A record is placed by what the history held when its answer was sent, which a reload reproduces:
+ * A record is placed by what its occurrence had logged when the answer was sent, which a reload
+ * reproduces:
  * - `asking`: how many times the occurrence had been logged. A runner asks again after an undelivered
  *   answer, and each asking needs its own.
- * - `settled` and `settled_digest`: the resolutions that asking already had. The answer cannot have
- *   settled those, and it proves nothing in a replaced history that changes them.
- * With the question's digest, neither a reused request id, a later asking, nor other content under a
- * copied occurrence id can inherit a member, and live events and a reload get the same verdict.
+ * - `settled`: how many resolutions that asking already had. The answer cannot have settled those.
+ * - `trail`: a digest of all of it, so the record proves nothing in a history that changed any of it.
+ * Neither a reused request id, a later asking, nor other content under a copied occurrence id can
+ * inherit a member, and live events and a reload get the same verdict.
  *
- * A record that is not `exact` was sent while the stored history was incomplete. What was stored is
- * then only the earliest place it can have, so it proves nobody and contests everything after. */
+ * A record that is not `exact` was sent while the stored history was incomplete, or for a question
+ * other than the one logged. Its place is then only the earliest one it can have, so it proves nobody
+ * and contests everything after. */
 export class QuestionAnswerers {
   constructor(private readonly db: DatabaseSync) {}
 
@@ -68,27 +68,36 @@ export class QuestionAnswerers {
     if (db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='question_answerers'").get()) return;
     db.exec("BEGIN IMMEDIATE");
     try {
-      // user_id is '' for an answer no member submitted, and settled is null until the answer is sent.
-      // question_askings_pruned counts the askings that history retention removed.
+      // user_id is '' for an answer no member submitted. The last four columns are set by the send, and
+      // settled is null without one.
+      // question_answerers_inherited holds the named resolutions a fork took over, each by its trail.
+      // question_askings_pruned continues the numbering and trail of askings that retention removed.
       db.exec(`
         CREATE TABLE question_answerers (
           id INTEGER PRIMARY KEY,
           session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
           command_id TEXT NOT NULL,
           occurrence_id TEXT NOT NULL,
-          asking INTEGER NOT NULL,
           request_id TEXT NOT NULL,
           question_digest TEXT NOT NULL,
           user_id TEXT NOT NULL,
+          asking INTEGER,
           settled INTEGER,
-          settled_digest TEXT,
-          exact INTEGER NOT NULL
+          trail TEXT,
+          exact INTEGER
         );
         CREATE INDEX idx_question_answerers_occurrence ON question_answerers(session_id, occurrence_id);
+        CREATE TABLE question_answerers_inherited (
+          session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+          trail TEXT NOT NULL,
+          user_id TEXT NOT NULL,
+          PRIMARY KEY (session_id, trail)
+        ) WITHOUT ROWID;
         CREATE TABLE question_askings_pruned (
           session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
           occurrence_id TEXT NOT NULL,
           n INTEGER NOT NULL,
+          trail TEXT NOT NULL,
           PRIMARY KEY (session_id, occurrence_id)
         ) WITHOUT ROWID;
         CREATE INDEX idx_session_events_question_request ON session_events(session_id, seq) WHERE kind='question_request';
@@ -107,13 +116,10 @@ export class QuestionAnswerers {
   /** Record who an answer is from, under the command that will carry it. It proves nothing until
    * `markSent`: a queued answer can still be cancelled. */
   record(answer: SentQuestionAnswer, commandId: string): void {
-    // The question on the card is the latest asking, which only a complete history can number.
     this.db.prepare(
-      `INSERT INTO question_answerers
-         (session_id, command_id, occurrence_id, asking, request_id, question_digest, user_id, exact)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-    ).run(answer.sessionId, commandId, answer.occurrenceId, this.askings(answer.sessionId, answer.occurrenceId),
-      answer.requestId, digestOf(answer.questions), answer.userId ?? "", this.historyComplete(answer.sessionId) ? 1 : 0);
+      `INSERT INTO question_answerers (session_id, command_id, occurrence_id, request_id, question_digest, user_id)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+    ).run(answer.sessionId, commandId, answer.occurrenceId, answer.requestId, digestOf(answer.questions), answer.userId ?? "");
   }
 
   /** Place the command's answer in the history, durably before the send. Returns a function that takes
@@ -121,59 +127,57 @@ export class QuestionAnswerers {
   markSent(sessionId: string, commandId: string): () => void {
     // A command id can be used again once the outbox has pruned its first use.
     const row = this.db.prepare(
-      "SELECT id, occurrence_id, asking, settled, exact FROM question_answerers WHERE session_id=? AND command_id=? ORDER BY id DESC",
+      `SELECT id, occurrence_id, request_id, question_digest, settled
+         FROM question_answerers WHERE session_id=? AND command_id=? ORDER BY id DESC`,
     ).get(sessionId, commandId) as
-      { id: number; occurrence_id: string; asking: number; settled: number | null; exact: number } | undefined;
+      { id: number; occurrence_id: string; request_id: string; question_digest: string; settled: number | null } | undefined;
     if (!row || row.settled !== null) return () => {};
-    // The history may have been cleared, or have started to load again, since the answer was queued.
-    const answered = row.exact && this.historyComplete(sessionId) ? this.asked(sessionId, row.occurrence_id, row.asking) : undefined;
-    const latest = this.askings(sessionId, row.occurrence_id);
-    const asked = answered ?? this.asked(sessionId, row.occurrence_id, latest);
-    const settled = asked ? this.landed(sessionId, asked) : [];
-    this.db.prepare("UPDATE question_answerers SET asking=?, settled=?, settled_digest=?, exact=? WHERE id=?")
-      .run(asked?.asking ?? latest, settled.length, digestOf(settled), answered ? 1 : 0, row.id);
+    // The answer goes to the latest asking, which only a complete history can identify.
+    const { count, stored } = this.asked(sessionId, row.occurrence_id);
+    const asked = stored.at(-1);
+    const exact = asked && this.historyComplete(sessionId) &&
+      asked.requestId === row.request_id && digestOf(asked.questions) === row.question_digest;
+    this.db.prepare("UPDATE question_answerers SET asking=?, settled=?, trail=?, exact=? WHERE id=?")
+      .run(count, asked ? asked.trails.length - 1 : 0, asked?.trails.at(-1) ?? null, exact ? 1 : 0, row.id);
     return () => {
-      this.db.prepare("UPDATE question_answerers SET asking=?, settled=NULL, exact=? WHERE id=?").run(row.asking, row.exact, row.id);
+      this.db.prepare("UPDATE question_answerers SET settled=NULL WHERE id=?").run(row.id);
     };
   }
 
-  /** A fork repeats its source's history through one turn's checkpoint, so it inherits every answer
-   * that could have settled a resolution there, and none sent later. */
+  /** A fork repeats its source's history through one turn's checkpoint, so it inherits the members
+   * named there, each for that exact resolution. No answer was sent for anything it logs itself. */
   copyToFork(sourceSessionId: string, sourceTurn: number, targetSessionId: string): void {
-    const { cutoff } = this.db.prepare(
-      `SELECT MIN(seq) AS cutoff FROM session_events
-        WHERE session_id=? AND kind='conversation_checkpoint' AND json_extract(payload, '$.turn')=?`,
-    ).get(sourceSessionId, sourceTurn) as { cutoff: number | null };
-    if (cutoff === null || !this.db.prepare("SELECT 1 FROM question_answerers WHERE session_id=?").get(sourceSessionId)) return;
-    const resolved = this.db.prepare(
-      "SELECT seq, payload FROM session_events WHERE session_id=? AND seq<? AND kind='question_resolved'",
-    ).all(sourceSessionId, cutoff) as Array<{ seq: number; payload: string }>;
-    const inherited = new Set<number>();
-    for (const { seq, payload } of resolved) {
-      const asked = this.resolvedQuestion(sourceSessionId, JSON.parse(payload) as QuestionResolution, seq);
-      if (!asked) continue;
-      for (const answer of this.couldSettle(sourceSessionId, asked, this.landed(sourceSessionId, asked, seq))) inherited.add(answer.id);
+    // Stored members are checked ones, so these need no second verdict.
+    const named = this.db.prepare(
+      `SELECT seq, payload FROM session_events
+        WHERE session_id=? AND kind='question_resolved' AND json_type(payload, '$.answeredByUserId') IS NOT NULL
+          AND seq<(SELECT MIN(seq) FROM session_events
+            WHERE session_id=? AND kind='conversation_checkpoint' AND json_extract(payload, '$.turn')=?)`,
+    ).all(sourceSessionId, sourceSessionId, sourceTurn) as Array<{ seq: number; payload: string }>;
+    const inherit = this.db.prepare(
+      "INSERT OR IGNORE INTO question_answerers_inherited (session_id, trail, user_id) VALUES (?, ?, ?)");
+    for (const { seq, payload } of named) {
+      const resolution = JSON.parse(payload) as QuestionResolution;
+      const question = this.resolvedQuestion(sourceSessionId, resolution, seq);
+      const asked = question && this.asked(sourceSessionId, question.occurrenceId, seq + 1).stored.at(-1);
+      if (asked && asked.seq === question.seq) inherit.run(targetSessionId, asked.trails.at(-1)!, resolution.answeredByUserId!);
     }
-    const copy = this.db.prepare(
-      `INSERT INTO question_answerers
-         (session_id, command_id, occurrence_id, asking, request_id, question_digest, user_id, settled, settled_digest, exact)
-       SELECT ?, command_id, occurrence_id, asking, request_id, question_digest, user_id, settled, settled_digest, exact
-         FROM question_answerers WHERE id=?`,
-    );
-    for (const id of inherited) copy.run(targetSessionId, id);
   }
 
-  /** Keep the asking numbers right when retention removes these events. It removes every question it
-   * reads past, so a stored question still has all of its resolutions. */
+  /** Keep the askings' numbers and trails right when retention removes these events. It removes every
+   * question it reads past, so a stored question still has all of its resolutions. */
   countPruned(eventIds: readonly number[]): void {
-    this.db.prepare(
-      `INSERT INTO question_askings_pruned (session_id, occurrence_id, n)
-       SELECT session_id, json_extract(payload, '$.occurrenceId') AS occurrence, COUNT(*) FROM session_events
+    const last = this.db.prepare(
+      `SELECT session_id AS sessionId, json_extract(payload, '$.occurrenceId') AS occurrenceId, MAX(seq) AS seq FROM session_events
         WHERE id IN (SELECT value FROM json_each(?)) AND kind='question_request'
           AND json_type(payload, '$.occurrenceId')='text'
-        GROUP BY session_id, occurrence
-       ON CONFLICT DO UPDATE SET n=n+excluded.n`,
-    ).run(JSON.stringify(eventIds));
+        GROUP BY session_id, occurrenceId`,
+    ).all(JSON.stringify(eventIds)) as Array<{ sessionId: string; occurrenceId: string; seq: number }>;
+    for (const { sessionId, occurrenceId, seq } of last) {
+      const asked = this.asked(sessionId, occurrenceId).stored.find((question) => question.seq === seq)!;
+      this.db.prepare("INSERT OR REPLACE INTO question_askings_pruned (session_id, occurrence_id, n, trail) VALUES (?, ?, ?, ?)")
+        .run(sessionId, occurrenceId, asked.asking, asked.trails.at(-1)!);
+    }
   }
 
   /** The stored history was dropped to be read again from its start, removed events included. */
@@ -183,39 +187,34 @@ export class QuestionAnswerers {
 
   /** The payload to store for the session's next event. Unchanged unless it names a member the
    * record does not prove for the stored question it resolves. */
-  verifyNext(sessionId: string, payload: SessionEventPayload): SessionEventPayload {
+  verifyNext(sessionId: string, payload: SessionEventPayload, ts: number): SessionEventPayload {
     if (payload.kind !== "question_resolved" || payload.answeredByUserId === undefined) return payload;
-    return this.proves(sessionId, payload) ? payload : withoutAnswerer(payload);
+    return this.proves(sessionId, payload, ts) ? payload : withoutAnswerer(payload);
   }
 
-  private proves(sessionId: string, resolution: QuestionResolution): boolean {
+  private proves(sessionId: string, resolution: QuestionResolution, ts: number): boolean {
     // The runner's payload is untrusted JSON: a value of another type cannot name a member.
-    if (resolution.answered !== true || resolution.resolvedByParentSessionId !== undefined ||
-        typeof resolution.answeredByUserId !== "string" || !resolution.answeredByUserId ||
-        typeof resolution.requestId !== "string" ||
-        (resolution.occurrenceId !== undefined && typeof resolution.occurrenceId !== "string")) return false;
+    const { answered, answeredByUserId: userId, resolvedByParentSessionId } = resolution;
+    if (answered !== true || resolvedByParentSessionId !== undefined || typeof userId !== "string" || !userId) return false;
     // Without a record there is nothing to prove, so the history is searched only when one exists.
-    if (!this.db.prepare("SELECT 1 FROM question_answerers WHERE session_id=? AND request_id=? AND user_id=? AND settled IS NOT NULL")
-      .get(sessionId, resolution.requestId, resolution.answeredByUserId)) return false;
-    const asked = this.resolvedQuestion(sessionId, resolution);
-    if (!asked) return false;
-    const landed = this.landed(sessionId, asked);
-    const answers = this.couldSettle(sessionId, asked, landed);
-    const question = digestOf(asked.questions);
-    return answers.every((answer) => answer.user_id === resolution.answeredByUserId &&
-        answer.request_id === resolution.requestId && answer.question_digest === question) &&
-      answers.some((answer) => answer.exact && answer.settled_digest === digestOf(landed.slice(0, answer.settled)));
-  }
-
-  /** The sent answers that could have settled the asking's next resolution, after those landed. */
-  private couldSettle(sessionId: string, asked: Asked, landed: readonly string[]): AnswerRecord[] {
-    const sent = this.db.prepare(
-      `SELECT id, asking, request_id, question_digest, user_id, settled, settled_digest, exact
-         FROM question_answerers WHERE session_id=? AND occurrence_id=? AND settled IS NOT NULL`,
-    ).all(sessionId, asked.occurrenceId) as unknown as AnswerRecord[];
-    return sent.filter((answer) => answer.asking === asked.asking
-      ? answer.settled <= landed.length
-      : !answer.exact && answer.asking < asked.asking);
+    if (!this.db.prepare(
+      `SELECT 1 WHERE EXISTS (SELECT 1 FROM question_answerers WHERE session_id=? AND user_id=? AND settled IS NOT NULL)
+          OR EXISTS (SELECT 1 FROM question_answerers_inherited WHERE session_id=?)`,
+    ).get(sessionId, userId, sessionId)) return false;
+    const question = this.resolvedQuestion(sessionId, resolution);
+    const asked = question && this.asked(sessionId, question.occurrenceId).stored.at(-1);
+    if (!asked || asked.seq !== question.seq) return false;
+    // A fork's copy of a named resolution predates every answer sent for the fork.
+    if (this.db.prepare("SELECT 1 FROM question_answerers_inherited WHERE session_id=? AND trail=? AND user_id=?")
+      .get(sessionId, extend(asked.trails.at(-1)!, fingerprint(resolution, ts)), userId)) return true;
+    // Every sent answer that could have settled this resolution.
+    const answers = this.db.prepare(
+      `SELECT user_id, settled, trail, exact FROM question_answerers
+        WHERE session_id=? AND occurrence_id=? AND ((asking=? AND settled<=?) OR (asking<? AND settled IS NOT NULL AND exact=0))`,
+    ).all(sessionId, question.occurrenceId, asked.asking, asked.trails.length - 1, asked.asking) as
+      Array<{ user_id: string; settled: number; trail: string | null; exact: number }>;
+    return answers.every((answer) => answer.user_id === userId) &&
+      answers.some((answer) => answer.exact && answer.trail === asked.trails[answer.settled]);
   }
 
   private historyComplete(sessionId: string): boolean {
@@ -223,62 +222,57 @@ export class QuestionAnswerers {
       .get(sessionId) !== undefined;
   }
 
-  private askingsPruned(sessionId: string, occurrenceId: string): number {
-    return (this.db.prepare("SELECT n FROM question_askings_pruned WHERE session_id=? AND occurrence_id=?")
-      .get(sessionId, occurrenceId) as { n: number } | undefined)?.n ?? 0;
-  }
-
-  /** How many times the history has asked this occurrence, up to one event. */
-  private askings(sessionId: string, occurrenceId: string, throughSeq = Number.MAX_SAFE_INTEGER): number {
-    return this.askingsPruned(sessionId, occurrenceId) + (this.db.prepare(
-      `SELECT COUNT(*) AS n FROM session_events WHERE session_id=? AND seq<=? AND kind='question_request'
-          AND json_extract(payload, '$.occurrenceId')=?`,
-    ).get(sessionId, throughSeq, occurrenceId) as { n: number }).n;
-  }
-
-  /** One asking of an occurrence, if it is stored. */
-  private asked(sessionId: string, occurrenceId: string, asking: number): Asked | undefined {
-    const offset = asking - this.askingsPruned(sessionId, occurrenceId) - 1;
-    const row = offset < 0 ? undefined : this.db.prepare(
-      `SELECT seq, payload FROM session_events WHERE session_id=? AND kind='question_request'
-          AND json_extract(payload, '$.occurrenceId')=? ORDER BY seq LIMIT 1 OFFSET ?`,
-    ).get(sessionId, occurrenceId, offset) as { seq: number; payload: string } | undefined;
-    if (!row) return undefined;
-    const { requestId, questions } = JSON.parse(row.payload) as QuestionRequest;
-    return { seq: row.seq, occurrenceId, requestId, questions, asking };
+  /** Every time the history asked this occurrence, up to one event: how many, and those stored. */
+  private asked(sessionId: string, occurrenceId: string, beforeSeq = Number.MAX_SAFE_INTEGER): { count: number; stored: Asked[] } {
+    const pruned = this.db.prepare("SELECT n, trail FROM question_askings_pruned WHERE session_id=? AND occurrence_id=?")
+      .get(sessionId, occurrenceId) as { n: number; trail: string } | undefined;
+    const rows = this.db.prepare(
+      `SELECT seq, ts, payload FROM session_events WHERE session_id=? AND seq<? AND kind='question_request'
+          AND json_extract(payload, '$.occurrenceId')=? ORDER BY seq`,
+    ).all(sessionId, beforeSeq, occurrenceId) as unknown as StoredRow[];
+    const count = pruned?.n ?? 0;
+    let trail = pruned?.trail ?? "";
+    const stored = rows.map(({ seq, ts, payload }, index) => {
+      const question = JSON.parse(payload) as QuestionRequest;
+      const trails = [trail = extend(trail, fingerprint(question, ts))];
+      for (const resolution of this.landed(sessionId, seq, question.requestId, rows[index + 1]?.seq ?? beforeSeq)) {
+        trails.push(trail = extend(trail, resolution));
+      }
+      return { seq, asking: count + index + 1, requestId: question.requestId, questions: question.questions, trails };
+    });
+    return { count: count + rows.length, stored };
   }
 
   /** The stored question a resolution lands on, when it logged an occurrence. */
   private resolvedQuestion(
     sessionId: string, resolution: QuestionResolution, beforeSeq = Number.MAX_SAFE_INTEGER,
-  ): Asked | undefined {
+  ): { seq: number; occurrenceId: string } | undefined {
+    const { requestId, occurrenceId: named } = resolution;
+    if (typeof requestId !== "string" || (named !== undefined && typeof named !== "string")) return undefined;
     const rows = this.db.prepare(
       `SELECT seq, payload FROM session_events
         WHERE session_id=? AND seq<? AND kind='question_request' AND json_extract(payload, '$.requestId')=?
         ORDER BY seq DESC`,
-    ).iterate(sessionId, beforeSeq, resolution.requestId) as IterableIterator<{ seq: number; payload: string }>;
+    ).iterate(sessionId, beforeSeq, requestId) as IterableIterator<{ seq: number; payload: string }>;
     for (const row of rows) {
       const question = JSON.parse(row.payload) as QuestionRequest;
       if (!resolves(resolution, question)) continue;
-      const { occurrenceId, requestId, questions } = question;
-      if (typeof occurrenceId !== "string" || !occurrenceId) return undefined;
-      return { seq: row.seq, occurrenceId, requestId, questions, asking: this.askings(sessionId, occurrenceId, row.seq) };
+      const { occurrenceId } = question;
+      return typeof occurrenceId === "string" && occurrenceId ? { seq: row.seq, occurrenceId } : undefined;
     }
     return undefined;
   }
 
-  /** What identifies each stored resolution that landed on this question, in order. The member is left
-   * out: it is what is being decided. */
-  private landed(sessionId: string, asked: Asked, beforeSeq = Number.MAX_SAFE_INTEGER): string[] {
+  /** The fingerprints of the stored resolutions that landed on one question, in order. */
+  private landed(sessionId: string, questionSeq: number, requestId: unknown, beforeSeq: number): string[] {
+    if (typeof requestId !== "string") return [];
     const rows = this.db.prepare(
-      `SELECT seq, payload FROM session_events WHERE session_id=? AND seq>? AND seq<? AND kind='question_resolved'
+      `SELECT seq, ts, payload FROM session_events WHERE session_id=? AND seq>? AND seq<? AND kind='question_resolved'
           AND json_extract(payload, '$.requestId')=? ORDER BY seq`,
-    ).all(sessionId, asked.seq, beforeSeq, asked.requestId) as Array<{ seq: number; payload: string }>;
-    return rows.flatMap((row) => {
-      const resolution = JSON.parse(row.payload) as QuestionResolution;
-      if (this.resolvedQuestion(sessionId, resolution, row.seq)?.seq !== asked.seq) return [];
-      const { occurrenceId, answered, resolutionReason, commandId, startsTurn, resolvedByParentSessionId } = resolution;
-      return [JSON.stringify([occurrenceId, answered, resolutionReason, commandId, startsTurn, resolvedByParentSessionId])];
+    ).all(sessionId, questionSeq, beforeSeq, requestId) as unknown as StoredRow[];
+    return rows.flatMap(({ seq, ts, payload }) => {
+      const resolution = JSON.parse(payload) as QuestionResolution;
+      return this.resolvedQuestion(sessionId, resolution, seq)?.seq === questionSeq ? [fingerprint(resolution, ts)] : [];
     });
   }
 }

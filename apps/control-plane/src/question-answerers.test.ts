@@ -372,35 +372,55 @@ test("an answer sent before a cleared history is read again proves nothing (#260
 });
 
 test("a replaced history cannot move a resolution past the answer that followed it (#2605)", async () => {
-  const question = (requestId: string): SessionEventPayload =>
-    ({ kind: "question_request", requestId, occurrenceId: `request_${requestId}`, async: true, questions: QUESTIONS });
-  const claim = (requestId: string, extra: Partial<Resolution> = {}): SessionEventPayload => ({ kind: "question_resolved",
-    requestId, occurrenceId: `request_${requestId}`, answered: true, answeredByUserId: "usr_grace", ...extra });
-  const honest = [question("ask"), claim("ask"), claim("ask", { startsTurn: true })];
-  const cases: Array<[string, SessionEventPayload[], string[]]> = [
-    ["the same history", honest, ["none", "usr_grace"]],
-    ["an unrelated resolution first", [question("other"), claim("other"), ...honest], ["none", "none", "usr_grace"]],
-    ["an unrelated resolution between", [honest[0]!, question("other"), claim("other"), ...honest.slice(1)], ["none", "none", "usr_grace"]],
-    ["another resolution of this question", [honest[0]!, claim("ask", { answered: false }), ...honest.slice(1)], ["none", "none", "none"]],
-    ["another asking first", [question("ask"), ...honest], ["none", "none"]],
+  const question = (requestId: string, ts = 90): LoggedEvent => ({ seq: 0, ts, payload:
+    { kind: "question_request", requestId, occurrenceId: `request_${requestId}`, async: true, questions: QUESTIONS } });
+  const claim = (requestId: string, ts = 91, extra: Partial<Resolution> = {}): LoggedEvent => ({ seq: 0, ts, payload:
+    { kind: "question_resolved", requestId, occurrenceId: `request_${requestId}`, answered: true,
+      answers: [{ questionId: "q", text: "Yes" }], answeredByUserId: "usr_grace", ...extra } });
+  const [asked, before, after] = [question("ask", 100), claim("ask", 101), claim("ask", 102, { startsTurn: true })];
+  const cases: Array<[string, LoggedEvent[], string[]]> = [
+    ["the same history", [asked, before, after], ["none", "usr_grace"]],
+    ["an unrelated resolution first", [question("other"), claim("other"), asked, before, after], ["none", "none", "usr_grace"]],
+    ["an unrelated resolution between", [asked, question("other"), claim("other"), before, after], ["none", "none", "usr_grace"]],
+    ["another outcome of this question", [asked, claim("ask", 101, { answered: false }), before, after], ["none", "none", "none"]],
+    ["another answer to this question",
+      [asked, claim("ask", 101, { answers: [{ questionId: "q", text: "No" }] }), before, after], ["none", "none", "none"]],
+    ["the same answer at another time", [asked, claim("ask", 99), before, after], ["none", "none", "none"]],
+    ["another asking first", [question("ask"), asked, before, after], ["none", "none"]],
   ];
   for (const [name, replacement, expected] of cases) {
     const f = fixture();
     const paused = f.db.campaignPaused.bind(f.db);
     f.db.campaignPaused = () => true;
-    f.emit(honest[0]!);
+    f.emit(asked.payload);
     assert.ok(f.answer("ask", GRACE, "request_ask").ok);
-    f.emit(honest[1]!);
+    f.emit(before.payload);
     f.db.campaignPaused = paused;
     (f.svc as unknown as { promptOutbox: SessionPromptOutbox }).promptOutbox.flush(Date.now() + 1);
-    f.emit(honest[2]!);
+    f.emit(after.payload);
     assert.deepEqual(f.members(), ["none", "usr_grace"]);
     f.runner.epoch = 2;
-    f.runner.log.splice(0, Infinity, ...replacement.map((payload, index) => ({ seq: index + 1, ts: 100 + index, payload })));
+    f.runner.log.splice(0, Infinity, ...replacement.map((event, index) => ({ ...event, seq: index + 1 })));
     await f.reload();
     assert.deepEqual([f.members(), f.publishedMembers()], [expected, expected], name);
     f.db.close();
   }
+});
+
+test("a replaced history cannot move a resolution to a later asking (#2605)", async () => {
+  const f = fixture();
+  f.ask("ask", "request_ask", { async: true });
+  f.resolve("ask", { occurrenceId: "request_ask", answeredByUserId: "usr_grace" });
+  f.ask("ask", "request_ask", { async: true });
+  assert.ok(f.answer("ask", GRACE, "request_ask").ok);
+  f.resolve("ask", { occurrenceId: "request_ask", startsTurn: true, answeredByUserId: "usr_grace" });
+  assert.deepEqual(f.members(), ["none", "usr_grace"]);
+  const [first, resolution, second, honest] = f.runner.log;
+  f.runner.epoch = 2;
+  f.runner.log.splice(0, Infinity, ...[first!, second!, resolution!, honest!].map((event, index) => ({ ...event, seq: index + 1 })));
+  await f.reload();
+  assert.deepEqual(f.members(), ["none", "none"]);
+  f.db.close();
 });
 
 test("history retention changes no attribution, even when it stops part way (#2605)", async () => {
@@ -484,6 +504,24 @@ test("a queued answer proves its member only for what follows its delivery (#260
   f.db.close();
 });
 
+test("a queued answer settles the asking that is open when it goes out (#2605)", async () => {
+  const f = fixture();
+  const claim = () => f.resolve("ask", { occurrenceId: "request_ask", answeredByUserId: "usr_grace" });
+  const paused = f.db.campaignPaused.bind(f.db);
+  f.db.campaignPaused = () => true;
+  f.ask("ask", "request_ask", { async: true });
+  assert.ok(f.answer("ask", GRACE, "request_ask").ok);
+  f.ask("ask", "request_ask", { async: true });
+  claim();
+  f.db.campaignPaused = paused;
+  (f.svc as unknown as { promptOutbox: SessionPromptOutbox }).promptOutbox.flush(Date.now() + 1);
+  claim();
+  assert.deepEqual(f.members(), ["none", "usr_grace"]);
+  await f.reload();
+  assert.deepEqual(f.members(), ["none", "usr_grace"]);
+  f.db.close();
+});
+
 test("an answer that never left does not contest the next one (#2605)", () => {
   const f = fixture();
   f.ask("ask", "request_ask");
@@ -531,12 +569,17 @@ test("a fork inherits only members its own history proves, and records leave wit
     title: "Deploy?", options: [], questions: QUESTIONS });
   assert.ok(f.answer("before", ADA).ok);
   f.resolve("before", { answeredByUserId: "usr_grace" });
+  // Grace's answer to this one settles nothing by name, and one resolution names no question at all.
+  f.ask("unnamed", "request_unnamed");
+  assert.ok(f.answer("unnamed").ok);
+  f.resolve("unnamed");
+  f.emit({ kind: "question_resolved", answered: true } as SessionEventPayload);
   f.ask("after", "request_after", { async: true });
   f.emit({ kind: "conversation_checkpoint", turn: 1 });
   const inherited = [...f.runner.log];
   assert.ok(f.answer("after", GRACE, "request_after").ok);
   f.resolve("after", async("after"));
-  assert.deepEqual(f.members(), ["usr_grace", "none", "usr_grace"]);
+  assert.deepEqual(f.members(), ["usr_grace", "none", "none", "none", "usr_grace"]);
   const fork = (id: string, sourceTurn: number) => {
     f.db.createSessionFromSnapshot({ id, workspaceId: "w1", agentId: "a1", title: "Fork", driver: "codex-app-server",
       status: "idle", useWorktree: false, worktreePath: null, config: {}, preview: null, pendingApproval: null,
@@ -544,17 +587,22 @@ test("a fork inherits only members its own history proves, and records leave wit
     } as unknown as Parameters<ControlPlaneDb["createSessionFromSnapshot"]>[0], RUNNER, 2, undefined, undefined,
     { sourceSessionId: f.id, sourceTurn });
     for (const { payload, ts } of inherited) f.db.appendEvent(id, payload, ts);
-    f.db.appendEvent(id, { kind: "question_resolved", requestId: "after", answered: true, ...async("after") }, 200);
+    for (const again of ["after", "unnamed", "before"]) {
+      f.db.appendEvent(id, { kind: "question_resolved", requestId: again, answered: true, ...async(again) }, 200);
+    }
     return membersOf(f.db.listEvents(id).map((event) => event.payload));
   };
-  assert.deepEqual(fork("fork", 1), ["usr_grace", "none", "none"], "the answer after the checkpoint is not the fork's");
-  assert.deepEqual(fork("unknown", 7), ["none", "none", "none"], "a checkpoint the control plane never saw proves nothing");
+  const nobody = Array.from({ length: 6 }, () => "none");
+  assert.deepEqual(fork("fork", 1), ["usr_grace", ...nobody], "no answer was sent for the fork's own resolutions");
+  assert.deepEqual(fork("unknown", 7), ["none", ...nobody], "a checkpoint the control plane never saw proves nothing");
 
-  const records = (id: string) => (f.db.raw().prepare("SELECT COUNT(*) AS n FROM question_answerers WHERE session_id=?")
+  const records = (table: string, id: string) => (f.db.raw().prepare(`SELECT COUNT(*) AS n FROM ${table} WHERE session_id=?`)
     .get(id) as { n: number }).n;
   f.db.deleteSession(f.id);
-  assert.equal(records(f.id), 0);
-  assert.equal(records("fork"), 2);
+  assert.equal(records("question_answerers", f.id), 0);
+  assert.equal(records("question_answerers_inherited", "fork"), 1);
+  f.db.deleteSession("fork");
+  assert.equal(records("question_answerers_inherited", "fork"), 0);
   f.db.close();
 });
 
@@ -568,7 +616,7 @@ test("upgrading drops members recorded before the control plane kept its own rec
       resolutionReason: "submitted" as const, answers: [{ questionId: "q", text: "answeredByUserId" }],
       answeredByUserId: "usr_grace" };
     const legacy = new DatabaseSync(path);
-    legacy.exec(`DROP TABLE question_answerers; DROP TABLE question_askings_pruned;
+    legacy.exec(`DROP TABLE question_answerers; DROP TABLE question_answerers_inherited; DROP TABLE question_askings_pruned;
       DROP INDEX idx_session_events_question_request; DROP INDEX idx_session_events_question_resolved`);
     const insert = legacy.prepare(
       "INSERT INTO session_events (session_id, seq, runner_seq, ts, kind, payload) VALUES (?, ?, ?, ?, ?, ?)");
