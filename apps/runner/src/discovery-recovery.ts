@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { agentAvailableForImplicitLaunch, type AgentDefinition, type CodexAppServerFailure } from "@wollipog/protocol";
+import { agentAvailableForImplicitLaunch, type AgentDefinition } from "@wollipog/protocol";
 import { codexCheckFailed } from "./discovery/codex-app-server.js";
 
 /** One retry after each delay. Then the ordinary five-minute pass goes on, with a new series. */
@@ -37,12 +37,12 @@ export class DiscoveryRecovery {
         continue;
       }
       kept ||= revalidation !== undefined;
-      const failure = revalidation?.failure ?? agent.codexAppServer?.failure ?? agent.claudeCode?.failure;
+      const codex = revalidation ?? agent.codexAppServer;
+      const failure = codex?.failure ?? agent.claudeCode?.failure;
       const auth = agent.providerAccountReadiness?.defaultAuthStatus ?? agent.authStatus;
       const reason = failure?.code ?? (auth === "unauthenticated" ? "unauthenticated" : "launch_not_ready");
       // Codex also calls a host setting retryable that a person has to change first.
-      const retryable = agent.driver === "codex-app-server" ? codexCheckFailed({ failure: failure as CodexAppServerFailure | undefined })
-        : failure?.retryable === true;
+      const retryable = agent.driver === "codex-app-server" ? codexCheckFailed(codex) : failure?.retryable === true;
       failed.set(agent.id, reason);
       retry ||= retryable;
       // Keep each retry observable, but suppress unchanged definitive states between inventories.

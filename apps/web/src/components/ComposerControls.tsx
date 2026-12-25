@@ -675,7 +675,7 @@ export function ModelEffortMenuChoices({
       description: plainModelDescription(savedChoice), baseModelId: savedChoice.baseModelId });
   }
   const modelOption = modelChoices.find(option => option.value === modelVal) ?? modelChoices[0];
-  const modelGroup = modelChoices.length > 0 && (
+  const modelGroup = (modelChoices.length > 0 || checkingAgain) && (
     <SettingsRadioGroup label={checkingAgain ? "Model (Checking Again)" : modelSource === "cached" ? "Model (Cached)" : "Model"}>
       {checkingAgain && <MenuNote>This harness didn't answer the latest check, so Wollipog is checking it again. You can keep working.</MenuNote>}
       {!exactModels.length && !checkingAgain && <MenuNote>This harness reports model aliases only. Rediscover it in Connections to check for specific models.</MenuNote>}
@@ -764,7 +764,7 @@ function useModelSettings(
         pendingServiceTier?.() ?? session.serviceTier,
       )
     : null;
-  const available = config.models.length > 0 || config.modelEfforts.length > 0 || serviceTierState !== null;
+  const available = config.models.length > 0 || config.modelEfforts.length > 0 || serviceTierState !== null || config.checkingAgain;
   return { ...config, serviceTierState, available };
 }
 

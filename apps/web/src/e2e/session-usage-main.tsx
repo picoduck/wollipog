@@ -480,6 +480,14 @@ if (composerFixture) {
   session.serviceTier = serviceTiers ? "fast" : null;
   session.contextWindow = 1_000_000;
 }
+// `?codexCheck` (#5369): the harness's latest check got no answer. `no-models` has none it last listed.
+if (params.has("codexCheck")) {
+  for (const agent of runner.agents) {
+    agent.codexAppServer = { status: "supported", appServerAvailable: true, revalidation: { verifiedAt: Date.now() - 5 * 60_000,
+      failure: { code: "probe_timeout", message: "Wollipog couldn't check this Codex installation in time.", retryable: true } } };
+    if (params.get("codexCheck") === "no-models" && agent.capabilities) Object.assign(agent.capabilities, { models: [], effortLevels: [] });
+  }
+}
 if (params.get("plan") === "1") session.permissionMode = "plan";
 // A model that can't read images: the + menu's Attach Image… row refuses with its reason (#2203).
 if (params.get("images") === "none") {
