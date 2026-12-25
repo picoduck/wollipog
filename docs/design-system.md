@@ -1533,7 +1533,9 @@ open, with a `--dur-base` transition.
   Session's Options) or sits flush on a list or text, closed or open (the request dock's More
   Requests, a machine's Not Installed agents, a Wollipog message's Details).
 - A disclosure that ends a scroll container needs 4px inside it, or the container clips the band and
-  scrolls by it: `.request-card-body` takes them from the gap above its footer.
+  scrolls by it: the last item of a `.request-card-body` keeps them, and the body takes them from
+  the gap above its footer. Give them to the item, not to the container's padding: a sticky line at
+  the container's edge (§13.2) stops at that padding.
   `apps/web/e2e/disclosure-touch-targets.spec.ts` measures every inline disclosure; add a new one
   there.
 - Replaces `.access-manual-disclosure`, `.project-location-create-disclosure` (with its `+`/`−`

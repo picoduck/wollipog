@@ -20925,12 +20925,11 @@ a.tab { text-decoration: none; }
     inset: -4px 0;
   }
   /* A request card's body scrolls, so a disclosure that ends it (Request Details, evidence's Show
-     Details) would clip its borrowed 4px and scroll by them. The body takes them from the gap above
-     the footer instead, and nothing moves. */
-  .request-card-body:has(> :is(.disclosure.inline, .ev-review):last-child) {
-    margin-bottom: calc(-1 * var(--space-1));
-    padding-bottom: var(--space-1);
-  }
+     Details) would clip its borrowed 4px and scroll by them. The body reaches 4px into the gap above
+     the footer instead, and the footer stays put. The space is the last item's, not the body's own
+     padding, which would hold the sticky line at a clipped edge (#2715) 4px above that edge. */
+  .request-card-body:has(> :is(.disclosure.inline, .ev-review):last-child) { margin-bottom: calc(-1 * var(--space-1)); }
+  .request-card-body > :is(.disclosure.inline, .ev-review):last-child { padding-bottom: var(--space-1); }
   /* An inline link gets a 44px band centred on its line. */
   .link { position: relative; }
   .link::after {
