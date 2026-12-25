@@ -33,6 +33,7 @@
 #define MAX_FILE (2U * 1024U * 1024U)
 #define MAX_WORK (256U * 1024U * 1024U)
 #define MAX_READS 131072U
+#define READ_ATTEMPTS 8U
 #define GUARD "protocol-v4.json"
 #define ANCHOR "mutable-home.recovery.json"
 static uint32_t fence_wait_ms;
@@ -155,19 +156,34 @@ static int publication_temporary(unsigned dir, const char *name) {
   for (unsigned i = 21; i < 57; i++) if (!((name[i] >= '0' && name[i] <= '9') || (name[i] >= 'a' && name[i] <= 'f') || name[i] == '-')) return 0;
   return 1;
 }
-static Entry read_entry(unsigned dir, const char *name) {
+/* Publishing links an immutable record's names and unlinks its staging name, possibly while a peer
+ * without a fence reads it. That moves only the link count and ctime. Everything else must match. */
+static int same_record(const struct stat *first, const struct stat *now) {
+  struct stat linked = *first; linked.st_nlink = now->st_nlink;
+#ifdef __APPLE__
+  linked.st_ctimespec = now->st_ctimespec;
+#else
+  linked.st_ctim = now->st_ctim;
+#endif
+  return same_stamp(&linked, now) && first->st_mode == now->st_mode && first->st_uid == now->st_uid &&
+    now->st_nlink >= 1 && now->st_nlink <= 3;
+}
+/* Returns 0, holding nothing, when only the record's links moved and another attempt remains. */
+static int read_attempt(unsigned dir, const char *name, unsigned attempt, struct stat *first, Entry *result) {
   require(valid_name(name), "invalid lease entry name"); alive();
   int temporary = publication_temporary(dir, name);
   int fd = openat(directory(dir), name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
-  if (fd < 0 && temporary && errno == ENOENT) return (Entry){0};
+  if (fd < 0 && temporary && errno == ENOENT) return 1;
   require(fd >= 0, "lease record unavailable or linked"); struct stat before, after, named;
   require(fstat(fd, &before) == 0 && S_ISREG(before.st_mode) && before.st_size >= 0 && before.st_size <= MAX_FILE &&
     (before.st_nlink >= 1 || temporary) && before.st_nlink <= 3 && before.st_uid == getuid() && !(before.st_mode & 0022), "unsafe lease record");
   require(before.st_size <= 4096 || (!dir && (slot(name) || !strcmp(name, ANCHOR) || !strcmp(name, ".mutable-home.retired"))), "ordinary lease record byte limit exceeded");
-  if (temporary && before.st_nlink == 0) { close(fd); return (Entry){0}; }
+  if (temporary && before.st_nlink == 0) { close(fd); return 1; }
   int named_status = fstatat(directory(dir), name, &named, AT_SYMLINK_NOFOLLOW);
-  if (named_status != 0 && temporary && errno == ENOENT) { close(fd); return (Entry){0}; }
+  if (named_status != 0 && temporary && errno == ENOENT) { close(fd); return 1; }
   require(named_status == 0 && same_identity(&before, &named), "lease record identity changed");
+  if (attempt == 1) *first = before;
+  else require(same_record(first, &before), "lease record changed during read");
   struct stat guard;
   int immutable = !temporary || (guard_fd >= 0 && fstat(guard_fd, &guard) == 0 && same_identity(&before, &guard));
   // Staging is mutable and removed by the writer after publication. It carries no ownership
@@ -178,12 +194,22 @@ static Entry read_entry(unsigned dir, const char *name) {
   unsigned char *raw = calloc((size_t)size + 1, 1); require(raw != NULL, "lease read allocation failed");
   if (immutable) {
     uint32_t offset = 0; while (offset < size) { ssize_t n = read(fd, raw + offset, size - offset); require(n > 0, "lease record changed during read"); offset += (uint32_t)n; }
-    unsigned char extra; require(read(fd, &extra, 1) == 0 && fstat(fd, &after) == 0 && same_stamp(&before, &after), "lease record changed during read");
-    require(fstatat(directory(dir), name, &named, AT_SYMLINK_NOFOLLOW) == 0 && same_stamp(&before, &named), "lease record pathname changed");
+    int retry = !temporary && attempt < READ_ATTEMPTS;
+    unsigned char extra; require(read(fd, &extra, 1) == 0 && fstat(fd, &after) == 0 &&
+      (same_stamp(&before, &after) || (retry && same_record(first, &after))), "lease record changed during read");
+    require(fstatat(directory(dir), name, &named, AT_SYMLINK_NOFOLLOW) == 0 &&
+      (same_stamp(&before, &named) || (retry && same_record(first, &named))), "lease record pathname changed");
+    if (!same_stamp(&before, &after) || !same_stamp(&before, &named)) { free(raw); close(fd); return 0; }
   }
   close(fd); char fingerprint[160]; stamp(&before, fingerprint);
-  Entry result = {dir, strdup(name), identity_text((uint64_t)before.st_dev), identity_text((uint64_t)before.st_ino), strdup(fingerprint),
-    (unsigned)before.st_mode, (unsigned)before.st_nlink, (unsigned)before.st_uid, size, raw, 0}; return result;
+  *result = (Entry){dir, strdup(name), identity_text((uint64_t)before.st_dev), identity_text((uint64_t)before.st_ino), strdup(fingerprint),
+    (unsigned)before.st_mode, (unsigned)before.st_nlink, (unsigned)before.st_uid, size, raw, 0}; return 1;
+}
+/* Bytes are accepted only from one complete attempt whose whole stamp stayed unchanged. */
+static Entry read_entry(unsigned dir, const char *name) {
+  struct stat first; Entry result = {0};
+  for (unsigned attempt = 1; !read_attempt(dir, name, attempt, &first, &result); attempt++) {}
+  return result;
 }
 static void free_entry(Entry *entry) { free(entry->name); free(entry->dev); free(entry->ino); free(entry->stamp); free(entry->raw); }
 static int compare_entry(const void *a, const void *b) { return strcmp(((const Entry *)a)->name, ((const Entry *)b)->name); }

@@ -61,6 +61,13 @@ compare the exact verified preimage under the fence, and recheck acquired author
 selection and every retirement operation. The Linux helper receives a parent-death signal;
 Windows additionally verifies that the parent's creation time predates the helper's creation.
 
+A HOME has no fence before its first checkpoint, so a reader can overlap a peer that is linking a
+record's mirror or removing its staging name. Those steps move only the record's link count and
+change time. When nothing else differs from the first attempt (device, inode, size, modification
+time, mode, owner), the POSIX helper starts that record's read over, at most eight attempts in
+total, each charged to the verification budget. It accepts bytes only from one attempt whose whole
+stamp stayed unchanged. Any other change, or a record that never settles, is refused.
+
 During interrupted retirement, the selected checkpoint can itself be the acquired tip. The
 POSIX helper compares its exact bytes once under the exclusive fence, correlates that verified
 inode with the open selected-anchor descriptor, and then reuses the existing anchor identity and
