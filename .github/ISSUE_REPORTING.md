@@ -8,8 +8,102 @@ Use this policy for issues drafted by people or coding agents. The issue forms u
 1. Investigate enough to distinguish observed behavior from assumptions.
 2. Search open and closed issues for the same behavior, component, and error text.
 3. Use an existing issue when it already covers the problem. Add only genuinely new evidence.
-4. Use GitHub Security Advisories for suspected vulnerabilities; do not publish vulnerability
-   details in a public issue.
+4. Decide whether the finding may be a vulnerability. If it may be, stop drafting and follow
+   [Suspected Vulnerabilities](#suspected-vulnerabilities); do not publish vulnerability details in
+   a public issue.
+
+## Suspected Vulnerabilities
+
+If you are unsure at any step here, or a security finding fits neither class below, treat it as a
+suspected vulnerability. The owner can make a private finding public later, but nobody can take back
+a publication.
+
+### Classify the Finding
+
+Ask what the finding lets someone do that they could not already do.
+
+- **Suspected vulnerability:** someone could gain access or control that they were not given, or
+  disrupt someone else's Wollipog. For example, they could reach the control plane or a runner
+  without authorization, read or use the credentials of another session, device or user, act beyond
+  the permissions granted to an agent's process, tamper with an update, or take a control plane
+  offline from outside.
+- **Hardening gap:** both of these are true, and you can point to the code, documentation or test
+  that shows each one:
+  1. The finding only weakens a control that Wollipog does not claim is a complete boundary.
+     [SECURITY.md](../SECURITY.md) lists worktrees, provider and platform sandboxes, containers and
+     process job objects. A control that the documentation calls best effort also counts.
+  2. The agent or person involved could already do the same thing with the permissions they were
+     given.
+
+The first condition is not enough alone. A way out of a sandbox is a suspected vulnerability when it
+reaches something the agent was not already able to reach. Low severity, an easy fix or an unlikely
+attack does not turn a suspected vulnerability into a hardening gap.
+
+Report a hardening gap as an ordinary issue, through the same approval gate as any other. When you
+ask for that approval, say that the finding is security-related, how it meets both conditions, and
+what counts against them, so that the reviewer can still choose to keep it private.
+
+**Worked example:** [#4031](https://github.com/picoduck/wollipog/issues/4031) was handled as a
+hardening gap. A guard that checks the text of an agent's commands missed some ways of writing a
+protected path. The owner chose a public issue because `SECURITY.md` does not claim that this guard
+is a complete boundary, and because earlier gaps in it, such as
+[#3322](https://github.com/picoduck/wollipog/issues/3322), were already public. It also meets both
+conditions:
+
+1. The guard is a [best-effort text check](../docs/agent-control.md#parameter-operators-in-the-hook-state-veto),
+   not a sandbox.
+2. The gap mattered mainly in sessions without operating system isolation. An agent there could
+   already reach the same directory by running a script, which was a documented limit.
+
+One fact counted the other way: for some sessions, that directory can hold credentials. If the agent
+had not already been able to reach them, this would have been a suspected vulnerability. Keep a
+similar finding private unless you can show the second condition for that exact case.
+
+### Choose the Private Route
+
+Outside reporters use the private reporting link in [SECURITY.md](../SECURITY.md). An agent working
+for an outside reporter gives that person the report to submit.
+
+An agent can tell whose account it is using with
+`gh repo view picoduck/wollipog --json viewerPermission`. `ADMIN`, `MAINTAIN` or `WRITE` means a
+maintainer's account. If the command fails, assume a maintainer's account.
+
+**Route for an agent under a maintainer's account:** hand the finding to the owner, as described
+below. Do not use the link in `SECURITY.md`: GitHub answered a private report from a repository
+admin's account with HTTP 403 ([#4685](https://github.com/picoduck/wollipog/issues/4685)).
+
+### Hand the Finding to the Owner
+
+Do this also whenever a private route refuses you. Do not try another account, token or endpoint, or
+ask for wider access. The owner is the person whose account you are using. If they cannot decide for
+the repository, they take the finding to the repository owner.
+
+1. **Write the details down privately.** Include what `SECURITY.md` asks for and your reasons for the
+   classification, but never the value of a credential. Save them in a file that only the current
+   user can read, outside every Git checkout and every temporary directory, where it survives a
+   restart. If that is impossible, write them as a message in the session, but never in its first
+   answer, which session naming may send to another provider. The details stay there until the owner
+   acts.
+
+   Whatever you write or save also appears in the session's history. If people other than the owner
+   may read the session, or you cannot tell, never write the report in it. Ask the owner to have it
+   written from a session that only they can read.
+2. **File an open request.** Say only that a private finding needs the owner's decision and which
+   session holds it, because notifications and other models can receive the text.
+   - Standalone Wollipog session or root Orchestrator: `request_owner_decision` with
+     `kind: "question"`.
+   - Child of an Orchestrator: `request_workflow_decision` with category `implementation_question`
+     and `kind: "question"`. The Orchestrator files its own owner request before it answers.
+   - Outside Wollipog: the harness's structured question tool.
+3. **Keep a request open.** Stopping, restarting or archiving a session cancels the requests it filed.
+   If a request is cancelled or cannot be filed, use the same neutral sentence to end your turn and in
+   any handoff your workflow requires. File a new request, with a new request ID, when the session
+   next runs. For a child, its Orchestrator files it. The owner may not be notified while no request
+   is open.
+4. **Keep the finding private until the owner decides.** Leave it, and any hint of it, out of issues,
+   pull requests, commits, branch names, comments, review briefs and follow-up recommendations. Do
+   not share, export or archive the session. The owner's answer does not approve an issue; publishing
+   one still needs the [Agent Publication Gate](#agent-publication-gate).
 
 ## Public-Content Rules
 

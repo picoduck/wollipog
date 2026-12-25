@@ -12,7 +12,7 @@ Create evidence-based issues that follow the repository's shared format. Keep Gi
 1. Resolve the repository root with Git.
 2. Read `.github/ISSUE_REPORTING.md` completely before drafting.
 3. Treat that file and the matching issue form as the source of truth for content and section order.
-4. Follow `SECURITY.md` instead of opening a public issue when the report may describe a vulnerability.
+4. Classify the finding with that file's Suspected Vulnerabilities section before drafting. If it may be a vulnerability, or you are unsure, do not open a public issue. Under a maintainer's account, hand the finding to the owner as that section describes, and do the same whenever a private route refuses you. An outside reporter uses the link in `SECURITY.md`.
 
 ## Investigate Before Drafting
 

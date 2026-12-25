@@ -134,9 +134,10 @@ Use a neutral, specific tone and one actionable finding per item. Do not publish
 model transcripts or the ledger.
 
 Sanitize public feedback: no secrets, private transcripts, host/user paths, internal
-URLs, or private artifact links. Follow `SECURITY.md` for sensitive vulnerability
-evidence; retain exploit details privately and flag blocked public feedback to the
-maintainer. Attach/upload evidence only with separate task authorization.
+URLs, or private artifact links. Follow Suspected Vulnerabilities in
+`.github/ISSUE_REPORTING.md` for sensitive vulnerability evidence; retain exploit
+details privately and flag blocked public feedback to the maintainer. Attach/upload
+evidence only with separate task authorization.
 
 ## Publish Once and Verify
 
