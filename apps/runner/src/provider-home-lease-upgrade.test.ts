@@ -349,7 +349,8 @@ type HelperEdit = [from: string, to: string];
 /** The real Windows helper source, changed in memory to append one line per checkpoint call that
  * selects or retires anything: `+`/`-` alias present or absent at the start; `S` a checkpoint
  * selected; `R` a record renamed onto the alias, either followed by `n` if the renamed handle was not
- * write-through; `a`/`f` a flush of the alias or of another file. */
+ * write-through; `a`/`f` a flush of the alias or of another file; `h` the fence released while the
+ * alias was still held. */
 function tracedWindowsHelper(...defect: HelperEdit[]): string {
   const trace: HelperEdit[] = [
     ["  static void Need(bool value,", `  static string trace="";static readonly Dictionary<SafeFileHandle,bool> through=new Dictionary<SafeFileHandle,bool>();
@@ -362,7 +363,7 @@ function tracedWindowsHelper(...defect: HelperEdit[]): string {
     ["static void Flush(SafeFileHandle handle){Alive();", 'static void Flush(SafeFileHandle handle){Alive();trace+=IsAlias(handle)?"a":"f";'],
     ["int result=NtSetInformationFile(", 'trace+=(target==ALIAS?"R":"S")+(through[source]?"":"n");int result=NtSetInformationFile('],
     ["bool copiedOwner=false;Owned(", 'bool copiedOwner=false;trace="";if(operation==1)trace+=Exists(0,ALIAS)?"+":"-";Owned('],
-    ["    finally{if(anchorHandle!=null)anchorHandle.Dispose();if(guardHandle", `    finally{if(trace.IndexOf('S')>=0||trace.IndexOf('R')>=0)File.AppendAllText(Environment.GetEnvironmentVariable("WOLLIPOG_TEST_LEASE_TRACE"),trace+"\\n");if(anchorHandle!=null)anchorHandle.Dispose();if(guardHandle`],
+    ["if(guardHandle!=null)guardHandle.Dispose();", `if(retired!=null)trace+="h";if(guardHandle!=null)guardHandle.Dispose();if(trace.IndexOf('S')>=0||trace.IndexOf('R')>=0)File.AppendAllText(Environment.GetEnvironmentVariable("WOLLIPOG_TEST_LEASE_TRACE"),trace+"\\n");`],
   ];
   return [...defect, ...trace].reduce((source, [from, to]) => {
     assert.equal(source.split(from).length, 2, `the Windows helper no longer contains exactly one: ${from}`);
@@ -371,8 +372,10 @@ function tracedWindowsHelper(...defect: HelperEdit[]): string {
 }
 
 const blockedByReader = "a reader that permits replacing the alias blocks a selection";
-/** What to run after a first migration, which every source runs. */
-type RetirementScene = "growth" | "later" | "reader" | "mirror";
+/** What to run after a first migration, which every source runs; `failure` expects that migration to fail. */
+type RetirementScene = "growth" | "later" | "reader" | "mirror" | "failure";
+const failingFlush: HelperEdit = ["if(unflushed)Flush(retired);", 'if(unflushed)throw new Refusal(1,"injected failure");'];
+const heldPastFence = "a failed job holds the alias after releasing the fence";
 const retirementDefects: Array<[defect: string, edits: HelperEdit[], scene?: RetirementScene]> = [
   ["a job flushes the alias more than once", [['Barrier("retirement-moved");', 'Barrier("retirement-moved");Flush(source);']]],
   ["a job flushes the alias more than once", [["if(unflushed)Flush(retired);", "if(unflushed){Flush(retired);Flush(retired);}"]]],
@@ -381,6 +384,7 @@ const retirementDefects: Array<[defect: string, edits: HelperEdit[], scene?: Ret
   ["the last rename is not followed by a flush of the alias", [["{retired=source;return;}", "{unflushed=false;return;}"]], "mirror"],
   ["an earlier alias is not flushed first", [["    FlushLeftAlias();", "    "]], "later"],
   [blockedByReader, [["if(error==32)return;", ""]], "reader"],
+  [heldPastFence, [failingFlush, ["finally{ReleaseRetired();", "finally{"]], "failure"],
 ];
 
 /** What is wrong with one traced call. A correct one is, for example, `-ffSfRRRa` or `+aRa`. */
@@ -400,6 +404,7 @@ test("the retirement trace still matches the Windows helper source and names eac
   assert.notEqual(tracedWindowsHelper(), WINDOWS_LEASE_IO_TYPES);
   for (const [, edits] of retirementDefects) tracedWindowsHelper(...edits);
   for (const trace of ["-ffSfRRRa", "+affSfRRRa", "+aRa", "-ffSf"]) assert.deepEqual(traceDefects(trace), [], trace);
+  assert.notDeepEqual(traceDefects("-ffSfRRRah"), []);
   for (const [trace, defect] of [["-ffSfRaRaRaa", retirementDefects[0]![0]], ["-ffSfRRRaa", retirementDefects[1]![0]], ["-ffSnfRnRna", retirementDefects[2]![0]],
     ["+affSfRRR", retirementDefects[3]![0]], ["+ffSfRRRa", retirementDefects[5]![0]]] as const) assert.deepEqual(traceDefects(trace), [defect], trace);
 });
@@ -422,7 +427,7 @@ function appendTransitions(root: string, lock: string, count: number) {
   }
 }
 
-test("Windows retirement flushes once per job, keeps renames write-through and tolerates a reader", { skip: process.platform !== "win32", timeout: 240_000 }, async t => {
+test("Windows retirement flushes once per job, keeps renames write-through and tolerates a reader", { skip: process.platform !== "win32", timeout: 180_000 }, async t => {
   // The helper is compiled once per process, so every source runs in its own child.
   async function defectsOf(source: string, scenes: RetirementScene[]): Promise<string[]> {
     const small = legacyFixture(t, 8), large = legacyFixture(t, scenes.includes("growth") ? 40 : 0);
@@ -439,6 +444,12 @@ for(const home of ${JSON.stringify(homes)}){const registry=new ProviderHomeLease
       let output = ""; child.stdout.on("data", b => { output += b; }); child.stderr.on("data", b => { output += b; });
       const status = await new Promise(resolve => child.once("close", resolve));
       return { status, output, traces: readFileSync(log, "utf8").split("\n").filter(Boolean) };
+    }
+    if (scenes.includes("failure")) {
+      const failed = await cycle([small.home]);
+      assert.notEqual(failed.status, 0); assert.match(failed.output, /injected failure/u);
+      assert.match(failed.traces.join(" "), /R/u, "records were renamed before the failure");
+      return failed.traces.some(trace => trace.includes("h")) ? [heldPastFence] : [];
     }
     const migrated = await cycle(scenes.includes("growth") ? [small.home, large.home] : [small.home]);
     assert.equal(migrated.status, 0, migrated.output);
@@ -470,7 +481,11 @@ for(const home of ${JSON.stringify(homes)}){const registry=new ProviderHomeLease
         const blocked = await cycle([small.home]);
         assert.equal(reader.exitCode, null, "the reader held the alias throughout");
         if (blocked.status !== 0) { assert.match(blocked.output, /Windows code 32/u); found.add(blockedByReader); }
-        else assert.equal(blocked.traces.filter(trace => /^\+f+S/u.test(trace)).length, 1, `a selection passed the reader: ${blocked.traces.join(" ")}`);
+        else {
+          assert.equal(blocked.traces.filter(trace => /^\+f+S/u.test(trace)).length, 1, `a selection passed the reader: ${blocked.traces.join(" ")}`);
+          // Only the flush of the earlier alias may be missing; everything else must still hold.
+          for (const defect of blocked.traces.flatMap(trace => traceDefects(trace.replace(/^\+/u, "+a")))) found.add(defect);
+        }
       } finally { reader.kill("SIGKILL"); await closed; }
     }
     if (scenes.includes("mirror")) {
@@ -493,7 +508,7 @@ for(const home of ${JSON.stringify(homes)}){const registry=new ProviderHomeLease
     }
     return [...found];
   }
-  const cases: Array<[string[], HelperEdit[], RetirementScene[]]> = [[[], [], ["growth", "later", "reader", "mirror"]],
+  const cases: Array<[string[], HelperEdit[], RetirementScene[]]> = [[[], [], ["growth", "later", "reader", "mirror"]], [[], [failingFlush], ["failure"]],
     ...retirementDefects.map(([defect, edits, scene]): [string[], HelperEdit[], RetirementScene[]] => [[defect], edits, scene ? [scene] : []])];
   const found = await Promise.all(cases.map(([, edits, scenes]) => defectsOf(tracedWindowsHelper(...edits), scenes)));
   assert.deepEqual(found, cases.map(([expected]) => expected), "the shipped helper has no defect, and each deliberate defect is detected alone");

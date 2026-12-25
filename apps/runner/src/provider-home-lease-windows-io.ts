@@ -152,6 +152,7 @@ public static class WollipogProviderHomeLeaseIo {
   // NTFS also flushes the metadata change made by the rename (CreateFileW, "Caching Behavior"). One
   // explicit flush, through the last handle to the alias, therefore ends each job; one per record
   // made a 4096-record migration approach the helper timeout on slow storage (#4189).
+  // It is released before the fence, also on failure: a reader that then takes the fence denies writers.
   static SafeFileHandle retired; static bool unflushed;
   static void ReleaseRetired(){if(retired!=null){retired.Dispose();retired=null;}}
   // An earlier helper can die between its last rename and its flush. Its rename was write-through, so
@@ -234,7 +235,7 @@ public static class WollipogProviderHomeLeaseIo {
     input=new BinaryReader(Console.OpenStandardInput(),Utf8);output=new BinaryWriter(Console.OpenStandardOutput(),Utf8);ancestry=new List<SafeFileHandle>();
     try{Need(Encoding.ASCII.GetString(input.ReadBytes(5))=="WPLL4","invalid lease I/O protocol");byte operation=input.ReadByte();uint parent=input.ReadUInt32();allowedReads=input.ReadUInt32();allowedBytes=input.ReadUInt64();fenceWaitMs=input.ReadUInt32();Need((fenceWaitMs==0||fenceWaitMs==10000)&&allowedReads<=131072&&allowedBytes<=268435456,"invalid remaining lease work budget");parentId=parent;PBI info;int returned;Need(NtQueryInformationProcess(Process.GetCurrentProcess().Handle,0,out info,Marshal.SizeOf(typeof(PBI)),out returned)==0&&(ulong)info.Parent.ToInt64()==parent,"lease helper parent identity changed");parentHandle=OpenProcess(0x1000|0x100000,false,parent);Alive();FT parentCreated,selfCreated,exited,kernel,user;Need(GetProcessTimes(parentHandle,out parentCreated,out exited,out kernel,out user)&&GetProcessTimes(Process.GetCurrentProcess().Handle,out selfCreated,out exited,out kernel,out user)&&(((ulong)parentCreated.High<<32)|parentCreated.Low)<=(((ulong)selfCreated.High<<32)|selfCreated.Low),"lease helper parent PID was reused");Roots(Text(32768));if(operation==0){if(lockHandle!=null)Fence(false);OutputSnapshot(Snapshot());}else Apply(operation);
     }catch(Exception error){try{var refusal=error as Refusal;var native=error as Win32Exception;output.Write((byte)'E');output.Write(refusal==null?(byte)1:refusal.Code);Put(refusal==null?"provider-HOME native lease I/O failed"+(native==null?"":" (Windows code "+native.NativeErrorCode+")")+"; preserve all evidence":refusal.Message);output.Flush();}catch{}}
-    finally{if(anchorHandle!=null)anchorHandle.Dispose();if(guardHandle!=null)guardHandle.Dispose();for(int i=ancestry.Count-1;i>=0;i--)ancestry[i].Dispose();if(parentHandle!=IntPtr.Zero)CloseHandle(parentHandle);}
+    finally{ReleaseRetired();if(anchorHandle!=null)anchorHandle.Dispose();if(guardHandle!=null)guardHandle.Dispose();for(int i=ancestry.Count-1;i>=0;i--)ancestry[i].Dispose();if(parentHandle!=IntPtr.Zero)CloseHandle(parentHandle);}
   }
 }
 `;

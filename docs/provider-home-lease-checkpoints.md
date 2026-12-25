@@ -107,8 +107,9 @@ holds and before another job can select a checkpoint. A flush per record adds no
 write-through rename does not already request, and made a 4096-record migration approach the helper
 timeout on slow storage. A helper killed between a rename and that flush leaves an alias whose
 rename was write-through; the next checkpoint call flushes it before selecting anything, unless
-another process holds the alias open without write sharing. Such a reader never blocked
-replacement, so it does not block selection either, and the write-through rename then stands alone.
+another process holds the alias open without write sharing. The write-through rename then stands
+alone, and that reader does not block selection. Replacing the alias still needs the sharing it
+always did: a reader that also denies deletion blocks the next retirement.
 A drive that ignores write-through can still bring a retired name back after losing power. While
 the manifest that lists it is selected, the record is verified and retired again; once a later
 checkpoint has replaced that manifest, readers refuse the unlisted record. Neither case grants
