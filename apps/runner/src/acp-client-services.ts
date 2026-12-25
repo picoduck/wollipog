@@ -11,7 +11,7 @@ import type {
   WaitForTerminalExitResponse,
 } from "@agentclientprotocol/sdk";
 import {
-  SignedUrlStreamRedactor, signedLinkPieces, undecidedLink, unfinishedLink, type AgentContext, type StreamLink,
+  SignedUrlStreamRedactor, signedLinkPieces, signedQuerySpans, undecidedLink, unfinishedLink, type AgentContext, type StreamLink,
 } from "@wollipog/protocol";
 import { quote } from "shell-quote";
 import type { LinkCut } from "./cut-link-copies.js";
@@ -297,6 +297,11 @@ class OutputTail {
 
   constructor(private readonly limit: number) {}
 
+  /** Both streams printed some of `text`. */
+  get mixed(): boolean {
+    return this.runs.length > 1;
+  }
+
   /** What one stream printed of `text` and where, and the link its first run may go on from. */
   printed(stream: OutputStream): { cutLink: string; runs: string[]; starts: number[] } {
     const runs: string[] = [];
@@ -494,15 +499,26 @@ export class AcpTerminalService {
       held: OUTPUT_STREAMS.flatMap((stream) => redactors[stream].held ?? []) };
   }
 
-  /** Where the output given to the agent is cut inside a link. */
+  /** Where the output given to the agent holds a signed link that can't be recognized there. */
   linkCuts(sessionId: string, terminalId: string): LinkCut[] {
     const { output, redactors } = this.get(sessionId, terminalId);
+    // What one stream printed beside a link of the other can hide even a whole one.
+    const recognized = output.mixed ? signedQuerySpans(output.text) : null;
     return OUTPUT_STREAMS.flatMap((stream) => {
       const { cutLink, runs, starts } = output.printed(stream);
       const { link } = redactors[stream];
       const undecided = link?.signed === false ? null : link;
-      const cuts: LinkCut[] = signedLinkPieces(cutLink, runs, undecided !== null).map(({ run, start, end, open }) =>
-        ({ start: starts[run]! + start, end: starts[run]! + end, open, of: open ? undecided! : SIGNED }));
+      const cuts: LinkCut[] = [];
+      let next = 0;
+      for (const { run, ending, open, whole, ...piece } of cutLink || recognized ? signedLinkPieces(cutLink, runs, undecided !== null) : []) {
+        const start = starts[run]! + piece.start;
+        const end = starts[run]! + piece.end;
+        if (whole) {
+          while (recognized && next < recognized.length && recognized[next]!.end < end) next++;
+          if (!recognized || (recognized[next]?.start ?? Infinity) <= start) continue;
+        }
+        cuts.push({ start, end, open, of: ending ? undecided! : SIGNED });
+      }
       const last = runs.at(-1) ?? "";
       const ending = undecided && undecidedLink(last);
       if (ending) {
@@ -528,6 +544,8 @@ export class AcpTerminalService {
   release(sessionId: string, terminalId: string): void {
     const terminal = this.get(sessionId, terminalId);
     this.terminals.delete(terminalId);
+    // Nothing more is read, so a link that is still undecided stays left out of any copy.
+    for (const { link } of Object.values(terminal.redactors)) if (link?.signed === null) link.signed = true;
     this.endTree(terminal);
     this.deps.onActivity?.(sessionId);
   }

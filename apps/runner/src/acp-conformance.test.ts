@@ -1156,14 +1156,19 @@ function terminalClient(t: TestContext) {
   return {
     /** Start over with a new terminal that keeps the last `limit` bytes, without starting another provider. */
     async start(limit = 100_000) {
-      service.terminals.clear();
       recorded.length = 0;
-      inner.terminalEventOutput.clear();
       inner.cutLinks.clear();
+      await this.restart(limit);
+    },
+    /** The same, in a session that goes on. */
+    async restart(limit = 100_000) {
+      service.terminals.clear();
+      inner.terminalEventOutput.clear();
       pipes = [new PassThrough(), new PassThrough()];
       child = new EventEmitter();
       ({ terminalId } = await service.create({ sessionId: "s", command: process.execPath, cwd: process.cwd(), outputByteLimit: limit }));
     },
+    copies: (): Map<string, { links: Set<unknown> }> => inner.cutLinks.copies,
     async print(text: string, stream = 0) { pipes[stream]!.write(text); await settled(); },
     /** The command and everything it started have ended. */
     async end() { for (const pipe of pipes) pipe.end(); await settled(); child.emit("exit", 0, null); child.emit("close", 0, null); await settled(); },
@@ -1329,6 +1334,14 @@ test("a signed link that the other stream interrupts is left out of a tool call'
       assert.ok(terminal.toolTexts()[0]!.endsWith("… end"));
     }
   }
+  // A whole link that what the other stream printed before it hides.
+  await terminal.start();
+  await terminal.print("https://diagnostics.example/report/", 1);
+  await terminal.print("https://storage.googleapis.com/archive?access_token=made0up0secret end\n");
+  const joined = await terminal.read();
+  assert.equal(joined, "https://diagnostics.example/report/https://storage.googleapis.com/archive?access_token=made0up0secret end\n");
+  terminal.update(joined, { reference: false });
+  assert.deepEqual(terminal.toolTexts(), ["https://diagnostics.example/report/https://storage.googleapis.com/archive?… end\n"]);
   // Read while the other stream's line is the last thing printed, then told once the signature is there.
   await terminal.start();
   await terminal.print(`${AT}versionId=made-up`);
@@ -1385,6 +1398,34 @@ test("a link that proved to be ordinary is kept in a tool call's text (#1329)", 
       assert.deepEqual(terminal.toolTexts(), [read]);
     }
   }
+  // Also when the other stream interrupted its query.
+  await terminal.start();
+  await terminal.print("https://example.test/docs?tab=ordinary-details");
+  await terminal.print("warning\n", 1);
+  await terminal.print("&page=2");
+  const read = await terminal.read();
+  await terminal.print(" end");
+  terminal.update(read, { reference: false });
+  assert.deepEqual(terminal.toolTexts(), ["https://example.test/docs?tab=ordinary-detailswarning\n&page=2"]);
+});
+
+test("what is remembered of one piece stays bounded over many terminals (#1329)", async (t) => {
+  const terminal = terminalClient(t);
+  await terminal.start();
+  const copies = terminal.copies();
+  const early = `${AT}versionId=made-up`;
+  for (const ending of ["&sig=made0up0secret end", "", " end"]) {
+    for (let index = 0; index < 20; index++) {
+      await terminal.restart();
+      await terminal.print(early);
+      await terminal.read();
+      if (ending) await terminal.print(ending);
+      await terminal.release();
+    }
+  }
+  assert.deepEqual([...copies.values()].map(({ links }) => links.size), [1]);
+  terminal.update(early, { reference: false });
+  assert.deepEqual(terminal.toolTexts(), [`${AT}…`]);
 });
 
 test("releasing a terminal adds only the held query when the other stream printed meanwhile (#1329)", async (t) => {

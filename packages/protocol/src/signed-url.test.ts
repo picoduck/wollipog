@@ -261,7 +261,7 @@ test("the pieces of a link that stand apart from its start are known by that sta
   const plain = "https://captures.example/shot.png?versionId=1";
   assert.deepEqual(texts(plain, ["23 next"], true), [], "an ordinary link");
   assert.deepEqual(texts(plain, ["23"]), [], "an ordinary link that ended the output");
-  assert.deepEqual(signedLinkPieces(plain, ["23"], true), [{ run: 0, start: 0, end: 2, open: true }], "a link that may still prove to be signed");
+  assert.deepEqual(signedLinkPieces(plain, ["23"], true), [{ run: 0, start: 0, end: 2, ending: true, open: true, whole: false }], "a link that may still prove to be signed");
   assert.deepEqual(texts("", ["permission denied"], true), []);
   assert.deepEqual(texts(`${plain}&X-Amz-`, ["Signature"], true), [], "part of a parameter's name");
   assert.deepEqual(texts(`${plain}&X-Amz-`, ["Signature=made", "0up"], true), ["Signature=made", "0up"]);
@@ -275,7 +275,7 @@ test("the pieces of a link that stand apart from its start are known by that sta
 test("a stream says what became of the link it stopped in, to those who took it before", () => {
   const link = "https://captures.example/a?versionId=1";
   for (const [rest, signed, query] of [
-    ["23#top), then https://captures.example/b?sig=made0up", false, "versionId=123#top"],
+    ["23#top), then https://captures.example/b?sig=made0up", false, "versionId=123"],
     ["&sig=made0up", true, "[redacted]"], ["&Signat", null, ""], [" next", false, "versionId=1"],
   ] as const) {
     const redactor = new SignedUrlStreamRedactor();
@@ -291,9 +291,24 @@ test("a stream says what became of the link it stopped in, to those who took it 
   assert.deepEqual(held, { signed: false, rest: "versionId=1" });
 });
 
+test("what follows a link's fragment is judged by itself", () => {
+  const signed = `https://captures.example/shot.png?${V4}`;
+  const redacted = "https://captures.example/shot.png?[redacted]";
+  for (const [text, expected] of [
+    [`[https://docs.example/a?tab=1#top](${signed})`, `[https://docs.example/a?tab=1#top](${redacted})`],
+    [`[${signed}#top](https://docs.example/a?tab=1#x)`, `[${redacted}#top](https://docs.example/a?tab=1#x)`],
+    ["https://app.example/#/shot?sig=made0up0secret", "https://app.example/#/shot?[redacted]"],
+  ] as const) {
+    assert.equal(redactSignedUrls(text), expected);
+    const redactor = new SignedUrlStreamRedactor();
+    assert.equal([...text].map((letter) => redactor.push(letter)).join("") + redactor.flush(), expected);
+  }
+});
+
 test("an access token belongs to the host whose query it is in", () => {
   const storage = "https://storage.googleapis.com/archive?access_token=made0up0secret";
-  for (const text of [`https://diagnostics.example/report/${storage}`, `https://diagnostics.example/source=${storage}`]) {
+  for (const text of [`https://diagnostics.example/report/${storage}`, `https://diagnostics.example/source=${storage}`,
+    `https://diagnostics.example/report/redirect%3Fnext=${storage}`]) {
     assert.equal(redactSignedUrl(text), null);
     assert.equal(redactSignedUrls(text), text);
   }

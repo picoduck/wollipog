@@ -8,8 +8,8 @@ const DISTINCT_LENGTH = 16;
 const WORD_LENGTH = 4;
 const CONTEXT_LENGTH = 24;
 
-/** Where output given to the agent is cut inside a link's query, by the output's limit or by what the other
- * stream printed meanwhile: from `start` to `end`. */
+/** Where output given to the agent holds a link's query that can't be recognized there, because of the
+ * output's limit or of what the other stream printed: from `start` to `end`. */
 export interface LinkCut {
   start: number;
   end: number;
@@ -93,9 +93,10 @@ export class CutLinkCopies {
   private remember(copy: Copy, link: StreamLink): void {
     if (copy.text.length < WORD_LENGTH) return;
     const key = `${copy.start} ${copy.end} ${copy.open} ${copy.only} ${copy.text}`;
-    const links = this.copies.get(key)?.links ?? new Set<StreamLink>();
-    for (const known of links) if (known.signed === false) links.delete(known);
-    links.add(link);
+    // One link known to be signed decides, and one known to be ordinary says nothing.
+    const known = [...this.copies.get(key)?.links ?? [], link];
+    const signed = known.find((one) => one.signed);
+    const links = new Set(signed ? [signed] : known.filter((one) => one.signed === null));
     this.copies.delete(key);
     this.copies.set(key, { ...copy, links });
     if (this.copies.size > REMEMBERED) this.copies.delete(this.copies.keys().next().value!);

@@ -184,12 +184,12 @@ const ACCESS_TOKEN_HOST = /https?:\/\/(?:[^/?#\s@]*@)?(?:[\w-]+\.)*storage\.goog
  * it by punctuation such as Markdown's `](`, so the host is looked for in each. One that is part of the path
  * (`/https://…`, `source=https://…`) is only a name there: the query belongs to the link around it. */
 function carriesCredential(link: string): boolean {
-  const text = unescaped(link);
-  if (SIGNATURE_PARAMETER.test(text)) return true;
-  if (!ACCESS_TOKEN_PARAMETER.test(text)) return false;
-  const question = text.indexOf("?");
-  return [...text.matchAll(ACCESS_TOKEN_HOST)].some(({ index }) =>
-    index === 0 || (question >= 0 && index > question) || !/[\w/=]/u.test(text[index - 1]!));
+  const query = unescapedQuery(link);
+  if (SIGNATURE_PARAMETER.test(query)) return true;
+  if (!ACCESS_TOKEN_PARAMETER.test(query)) return false;
+  if (query.search(ACCESS_TOKEN_HOST) >= 0) return true;
+  const path = unescaped(link.slice(0, link.indexOf("?")));
+  return [...path.matchAll(ACCESS_TOKEN_HOST)].some(({ index }) => index === 0 || !/[\w/=]/u.test(path[index - 1]!));
 }
 /** Parameters that only signed links carry, by name or by the shape of their value. In a link cut off
  * before its signature arrived, they are the sign that one was coming. */
@@ -205,6 +205,12 @@ function unescaped(link: string): string {
   return text;
 }
 
+/** A link's query from its `?`, with its escapes undone. An escaped `?` before that is part of the path. */
+function unescapedQuery(link: string): string {
+  const question = link.indexOf("?");
+  return question < 0 ? "" : unescaped(link.slice(question));
+}
+
 /** One link with its signed query replaced, or null when it carries no signature. */
 export function redactSignedUrl(uri: string): string | null {
   const url = parseUrl(uri);
@@ -212,15 +218,16 @@ export function redactSignedUrl(uri: string): string | null {
     ? `${url.origin}${url.pathname}?${REDACTED_QUERY}` : null;
 }
 
-/** A link in text runs to whitespace, a double quote, an angle bracket or a backtick. Escapes that JSON
- * writes inside a string (`\/`, `\u0026`) and a shell writes in a word (`\&`) belong to it, except those
- * that spell one of those ends. A single quote belongs to it only in the middle, so a shell-quoted link
- * ends at its quote. */
-const LINK_CHARACTER = "[^\\s\"<>`'\\\\\\u0000-\\u001f]|'(?=[\\w&%;=.~-])" +
-  "|\\\\+(?:[/&?=%#+~,;:!$*()@]|u(?!00(?:0[0-9a-f]|1[0-9a-f]|20|22|3c|3e|60))[0-9a-f]{4})";
-const LINK = new RegExp(`https?:(?:\\\\*\\/){2}(?:${LINK_CHARACTER})*`, "giu");
+/** A link in text runs to whitespace, a double quote, an angle bracket or a backtick, and to the `#` after
+ * its query: what follows that may be another link. Escapes that JSON writes inside a string (`\/`,
+ * `\u0026`) and a shell writes in a word (`\&`) belong to it, except those that spell one of those ends. A
+ * single quote belongs to it only in the middle, so a shell-quoted link ends at its quote. */
+const linkCharacters = (end: "?" | "#") => `(?:[^\\s"<>\`'\\\\\\u0000-\\u001f${end}]|'(?=[\\w&%;=.~-])` +
+  `|\\\\+(?:[/&=%+~,;:!$*()@${end === "?" ? "#" : "?"}]|u(?!00(?:0[0-9a-f]|1[0-9a-f]|20|22|3c|3e|60))[0-9a-f]{4}))*`;
+const LINK_TEXT = `https?:(?:\\\\*\\/){2}${linkCharacters("?")}(?:\\\\*\\?${linkCharacters("#")})?`;
+const LINK = new RegExp(LINK_TEXT, "giu");
 /** The same, for text that may stop anywhere: an escape or a quote at the very end may still go on. */
-const OPEN_LINK = new RegExp(`https?:(?:\\\\*\\/){2}(?:${LINK_CHARACTER})*(?:(?:'|\\\\+(?:u[0-9a-f]{0,3})?)$)?`, "giu");
+const OPEN_LINK = new RegExp(`${LINK_TEXT}(?:(?:'|\\\\+(?:u[0-9a-f]{0,3})?)$)?`, "giu");
 /** The start of a link's scheme at the very end of the text. */
 const OPEN_SCHEME = /h(?:t(?:t(?:p(?:s?(?::(?:\\*(?:\/\\*)?)?)?)?)?)?)?$/iu;
 /** Punctuation after a link that belongs to the prose or markup around it. */
@@ -235,13 +242,12 @@ function runStart(text: string, end: number, characters: string): number {
 
 export interface QuerySpan { start: number; end: number }
 
-/** The query of `link`, without its `?`, the fragment or the punctuation that follows the link. */
+/** The query of `link`, without its `?` or the punctuation that follows the link. */
 function querySpan(link: string): QuerySpan | null {
   const question = link.indexOf("?");
   if (question < 0) return null;
-  const fragment = link.indexOf("#", question);
   const start = question + 1;
-  return { start, end: fragment < 0 ? Math.max(start, runStart(link, link.length, TRAILING_PUNCTUATION)) : fragment };
+  return { start, end: Math.max(start, runStart(link, link.length, TRAILING_PUNCTUATION)) };
 }
 
 /**
@@ -297,19 +303,26 @@ export function unfinishedLink(text: string): string {
 /** Longer than any parameter name. */
 const NAME_LENGTH = 64;
 
-/** A piece of a signed link's query, from `start` to `end` in one run. `open` when more of the link may
- * follow it. */
-export interface SignedLinkPiece { run: number; start: number; end: number; open: boolean }
+/** A piece of a signed link's query, from `start` to `end` in one run. */
+export interface SignedLinkPiece {
+  run: number;
+  start: number;
+  end: number;
+  /** Its link ends the stream so far, so that link's verdict is the stream's. */
+  ending: boolean;
+  /** More of the link may follow at `end`. */
+  open: boolean;
+  /** The run holds the whole link, so it is recognized there by itself. */
+  whole: boolean;
+}
 
 /**
- * The pieces of signed links that can't be recognized where they stand, because the start of their link is
- * elsewhere. `runs` are what one stream printed, in order, where something else stands between two runs, and
- * `before` is the unfinished link that came before them. A link that ends the last run counts as signed when
+ * The queries of the signed links one stream printed, in pieces. `runs` are what it printed, in order, where
+ * something else stands between two runs, and `before` is the unfinished link that came before them. A link that ends the last run counts as signed when
  * `ending` says so, because only the stream knows what may follow. A piece that holds nothing but part of a
  * parameter's name is left out: it says nothing, and other text may well use the word.
  */
 export function signedLinkPieces(before: string, runs: readonly string[], ending: boolean): SignedLinkPiece[] {
-  if (!before && runs.length < 2) return [];
   const whole = before + runs.join("");
   const pieces: SignedLinkPiece[] = [];
   let run = 0;
@@ -318,17 +331,18 @@ export function signedLinkPieces(before: string, runs: readonly string[], ending
     while (run < runs.length && runStart + runs[run]!.length <= index) runStart += runs[run++]!.length;
     if (run >= runs.length) break;
     const span = querySpan(link);
-    // A link that stands whole in one run is recognized there.
-    if (!span || (index >= runStart && index + link.length <= runStart + runs[run]!.length)) continue;
-    const open = ending && index + link.length === whole.length;
-    if (!open && !carriesCredential(link.slice(0, span.end))) continue;
+    if (!span) continue;
+    const inOneRun = index >= runStart && index + link.length <= runStart + runs[run]!.length;
+    const last = ending && index + link.length === whole.length;
+    // A link that stands in one run and is not known to be signed yet is an undecidedLink.
+    if ((!last || inOneRun) && !carriesCredential(link.slice(0, span.end))) continue;
     const end = index + span.end;
     for (let at = run, start = runStart; at < runs.length && start < end; start += runs[at++]!.length) {
       const from = Math.max(start, index + span.start);
       const to = Math.min(start + runs[at]!.length, end);
       const text = whole.slice(from, to);
       const inName = !/[=&;%\\]/u.test(text) && /[?&;][^=&;%\\]*$/u.test(whole.slice(Math.max(index + span.start - 1, from - NAME_LENGTH), from));
-      if (text && !inName) pieces.push({ run: at, start: from - start, end: to - start, open: open && to === end });
+      if (text && !inName) pieces.push({ run: at, start: from - start, end: to - start, ending: last, open: last && to === end, whole: inOneRun });
     }
   }
   return pieces;
@@ -353,7 +367,7 @@ function linkEnd(text: string): number {
 export interface StreamLink {
   /** Null while the link may still go on and prove to be signed. */
   signed: boolean | null;
-  /** Once decided, the query as {@link SignedUrlStreamRedactor} returned it, and the fragment. */
+  /** Once decided, the query as {@link SignedUrlStreamRedactor} returned it. */
   rest: string;
 }
 
@@ -395,7 +409,7 @@ export class SignedUrlStreamRedactor {
     this.open = this.dropped = "";
     this.returned = 0;
     this.dropping = false;
-    const signed = SIGNING_PARAMETER.test(unescaped(open));
+    const signed = SIGNING_PARAMETER.test(unescapedQuery(open));
     const rest = signed ? REDACTED_QUERY : open.slice(returned);
     if (current?.signed === null) Object.assign(current, { signed, rest });
     return open.length <= returned ? dropped : rest;
@@ -434,9 +448,7 @@ export class SignedUrlStreamRedactor {
   private drop(piece: string): string {
     const text = this.dropped + piece;
     this.dropped = "";
-    const fragment = text.indexOf("#");
-    const length = linkEnd(text);
-    const end = fragment < 0 ? length : Math.min(length, fragment);
+    const end = linkEnd(text);
     if (end === text.length) {
       const escape = UNFINISHED_ESCAPE.exec(text.slice(-TAIL_LENGTH))?.[0].length ?? 0;
       this.dropped = text.slice(Math.max(text.length - TAIL_LENGTH, runStart(text, text.length - escape, TRAILING_PUNCTUATION)));
