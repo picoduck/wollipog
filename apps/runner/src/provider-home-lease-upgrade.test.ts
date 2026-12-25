@@ -5,7 +5,6 @@ import { existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync
 import { hostname, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { fileURLToPath } from "node:url";
 import { interceptSpawnSyncForTest, spawnSync } from "@wollipog/test-support/bounded-child-process";
 import { ProviderHomeLeaseRegistry } from "./provider-home-lease.js";
 import { LeaseIoError, observeLeaseIoRunsForTest, readLeaseIoSnapshot, type LeaseIoRun } from "./provider-home-lease-io.js";
@@ -280,13 +279,4 @@ test("repeated first-migration interruptions preserve the original candidate unt
     }
   }
   assert.equal(registry.releaseHome(home), true);
-});
-
-// TEMPORARY MEASUREMENT for #4189: remove with scripts/measure-lease-retirement.ts before review.
-// It runs after every real test, always passes, and is stopped well inside the job's time limit.
-test("TEMPORARY: measure Windows lease retirement costs", { skip: process.platform !== "win32" }, async () => {
-  const child = spawn(process.execPath, ["--import", "tsx", fileURLToPath(new URL("../scripts/measure-lease-retirement.ts", import.meta.url))], { stdio: ["ignore", "inherit", "inherit"] });
-  const cap = setTimeout(() => { console.log("MEASURE stopped at its time cap"); child.kill("SIGKILL"); }, 11 * 60_000);
-  await new Promise<void>(resolve => { child.once("exit", () => resolve()); child.once("error", () => resolve()); });
-  clearTimeout(cap);
 });
