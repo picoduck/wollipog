@@ -258,17 +258,20 @@ test("a HOME that is free again does not bring a kept result back without an ans
   const coordinator = codex.coordinated(rows);
   t.after(() => coordinator.stop());
   await coordinator.run();
+  t.mock.timers.enable({ apis: ["setTimeout"] });
   codex.set({ versionProbe: "killed" });
   await coordinator.run();
   assert.deepEqual(rows.map((row) => facts(row).kept), [undefined, "probe_failed"]);
-  t.mock.timers.enable({ apis: ["setTimeout"] });
   codex.refuse(new ProviderHomeLeaseError("holder_alive"));
   await coordinator.run();
   assert.match(rows[2]!.unavailableReason!, /becomes available again by itself/u);
   const passAfter = async (ms: number) => {
     const next = rows.length + 1;
     t.mock.timers.tick(ms);
-    while (rows.length < next || !coordinator.idle) await new Promise((resolve) => setImmediate(resolve));
+    for (const until = performance.now() + 30_000; rows.length < next || !coordinator.idle;) {
+      assert.ok(performance.now() < until, "no pass was started");
+      await new Promise((resolve) => setImmediate(resolve));
+    }
     return rows.at(-1)!;
   };
   // The refused row uses up its own retries first, so that only the HOME check can start the last pass.
