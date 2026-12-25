@@ -717,6 +717,31 @@ for (const viewport of [
   });
 }
 
+for (const viewport of [{ width: 1280, height: 800 }, { width: 390, height: 844 }]) {
+  test.describe(`a long review in the Requests panel at ${viewport.width}×${viewport.height}`, () => {
+    test.use({ viewport, hasTouch: viewport.width < 600, isMobile: viewport.width < 600 });
+
+    test("why Approve is off stays right above the buttons (#1329)", async ({ page }) => {
+      await page.clock.install({ time: LINKS_NOW });
+      await page.goto("/request-surfaces-e2e.html?scenario=descendants&links=stress");
+      await page.locator(".session-status-button").click();
+      await page.getByRole("dialog", { name: "Session Status" }).getByRole("button", { name: "Open Requests" }).click();
+      await page.locator(".request-panel-row").first().click();
+      const card = page.locator('.request-card[data-presentation="panel"]');
+      await expect(card.locator(".ev-tile")).toHaveCount(12);
+      for (const end of ["first", "last"] as const) {
+        await card.locator(".ev-tile")[end]().scrollIntoViewIfNeeded();
+        const note = card.locator(".request-card-reasons");
+        await expect(note).toBeInViewport({ ratio: 1 });
+        await expect(card.getByRole("button", { name: "Deny" })).toBeInViewport({ ratio: 1 });
+        const gap = await note.evaluate((element) =>
+          element.nextElementSibling!.getBoundingClientRect().top - element.getBoundingClientRect().bottom);
+        expect(Math.abs(gap), `${end}: no gap for tiles to show through`).toBeLessThanOrEqual(1);
+      }
+    });
+  });
+}
+
 test("a four-item review with unavailable links shows every tile whole at desktop width (#1329)", async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 800 });
   await page.clock.install({ time: LINKS_NOW });

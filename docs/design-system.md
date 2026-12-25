@@ -3551,11 +3551,11 @@ follows these rules so it never crowds out the conversation it asks about:
   no link and no viewer target. A link-only item whose link can't be opened is the same tile with
   `CircleAlert` "Unavailable" and its reason once (#1329): in the panel's frame, "The link carries no
   authorization." or "The link has expired."; in the dock, whose tiles keep one height, under the
-  name as "No authorization." or "Link expired." The footnote, always in
-  view, then says how many and what to do ("2 of 4 evidence items are unavailable. Deny this request
-  and ask for a new capture."), and the progress line counts them; no notice pushes the tiles down. A
-  phone's strip holding one has three columns, so the word fits its frame. An open card judges links
-  again as each expires, and drops that item's mark. A link-only item has `a.btn.sm` **Open Link**, and its mark stays
+  name as "No authorization." or "Link expired." The foot-note, always in view (in the panel it
+  sticks above the buttons), then says how many and what to do ("2 of 4 evidence items are
+  unavailable. Deny this request and ask for a new capture."), and the progress line counts them; no
+  notice pushes the tiles down. A phone's strip holding one has three columns, so the word fits its
+  frame. An open card judges links again as each expires, and drops that item's mark. A link-only item has `a.btn.sm` **Open Link**, and its mark stays
   disabled until that link was opened in this browser (kept per occurrence, like the marks). The
   footer's foot-note always says why Approve is off: "Review 3 more to approve.", "Can't approve
   until every item can be reviewed." or "Approve needs HTTPS or localhost. Deny works from here."
