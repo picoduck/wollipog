@@ -169,6 +169,7 @@ import {
 } from "./managed-worktree-sandbox.js";
 import {
   deleteOwnedWorktreeRefs,
+  preflightOwnedWorktreeRefs,
   RefDeletionLockJournal,
   refDeletionGitRunner,
   validateWorktreeRefDeletionRequests,
@@ -6200,7 +6201,7 @@ export class SessionManager {
     expectedCommit: string,
     options: Parameters<typeof releaseUnchangedBranchDetailed>[3],
   ) {
-    return releaseUnchangedBranchDetailed(repoPath, branch, expectedCommit, options);
+    return releaseUnchangedBranchDetailed(repoPath, branch, expectedCommit, { ...options, deferForCheckout: true });
   }
 
   private reclaimRetainedRef(record: RetainedWorktreeRefRecord) {
@@ -7054,6 +7055,7 @@ export class SessionManager {
           ownedBranches,
         };
         const git = await this.worktreeRefDeletionGit(scope);
+        await preflightOwnedWorktreeRefs(scope, requests, git);
         const result = await this.refDeletionLocks.run(
           (locks) => deleteOwnedWorktreeRefs(scope, requests, git, locks),
           scope.commonGitDir,
