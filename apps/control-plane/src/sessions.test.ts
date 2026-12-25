@@ -7341,11 +7341,11 @@ test("Guardian-direct merge receipts consume once and fail closed across every c
       };
     };
     const arm = async (pullRequest = 1140, expectedStatus: 200 | 409 = 200, target: SessionView = child,
-      resourceKey = `picoduck/wollipog#${pullRequest}`) => {
+      resourceKey = `picoduck/wollipog#${pullRequest}`, repository = "picoduck/wollipog") => {
       const headSha = String(pullRequest).padStart(40, "a").slice(-40);
       const snapshot = {
         category: "pr_merge" as const,
-        repository: "picoduck/wollipog",
+        repository,
         pullRequest,
         headSha,
         reviewResult: "merge" as const,
@@ -8053,6 +8053,50 @@ test("Guardian-direct merge receipts consume once and fail closed across every c
       assert.equal(crossSession.status, 409, "another child cannot settle its grant with the same merge");
       assert.equal(db.workflowDecisionByOccurrence(foreign.decision.occurrenceId)?.status, "approved");
     } finally { db.close(); }
+  });
+
+  await t.test("a forge merge claim outlives the session that settled it (#1450)", async () => {
+    const { db, hub, svc, child, createChild, arm } = setup(AGENT_ID);
+    try {
+      const sibling = createChild(AGENT_ID);
+      const first = await arm(1450);
+      const second = await arm(1450, 200, sibling);
+      hub.requestHandler = forgeProof(child, first);
+      const settled = await svc.reconcileWorkflowDecision(child.id, first.decision.occurrenceId, { resourceSnapshot: first.snapshot });
+      assert.equal(settled.data?.status, "consumed", settled.error);
+
+      db.deleteSession(child.id);
+      assert.equal(db.getSession(child.id), null);
+      hub.requestHandler = forgeProof(sibling, second);
+      const reused = await svc.reconcileWorkflowDecision(sibling.id, second.decision.occurrenceId, { resourceSnapshot: second.snapshot });
+      assert.equal(reused.status, 409, "deleting the first session does not free its merge");
+      assert.equal(db.workflowDecisionByOccurrence(second.decision.occurrenceId)?.status, "approved");
+      assert.ok(!svc.governanceAudit(sibling.id).some((entry) =>
+        entry.requestId === second.decision.occurrenceId && entry.outcome === "consumed"));
+
+      const other = await arm(1451, 200, sibling);
+      hub.requestHandler = forgeProof(sibling, other);
+      const unrelated = await svc.reconcileWorkflowDecision(sibling.id, other.decision.occurrenceId, { resourceSnapshot: other.snapshot });
+      assert.equal(unrelated.data?.status, "consumed", "another merge still settles its own decision");
+    } finally { db.close(); }
+  });
+
+  await t.test("a repository spelled in another case names the same claimed merge (#1450)", async () => {
+    for (const target of ["same session", "sibling"] as const) {
+      const { db, hub, svc, child, createChild, arm } = setup(AGENT_ID);
+      try {
+        const first = await arm(1450);
+        const claimant = target === "sibling" ? createChild(AGENT_ID) : child;
+        const second = await arm(1450, 200, claimant, "PICODUCK/WOLLIPOG#1450", "PICODUCK/WOLLIPOG");
+        hub.requestHandler = forgeProof(child, first);
+        const settled = await svc.reconcileWorkflowDecision(child.id, first.decision.occurrenceId, { resourceSnapshot: first.snapshot });
+        assert.equal(settled.data?.status, "consumed", settled.error);
+        hub.requestHandler = forgeProof(claimant, second);
+        const reused = await svc.reconcileWorkflowDecision(claimant.id, second.decision.occurrenceId, { resourceSnapshot: second.snapshot });
+        assert.equal(reused.status, 409, `${target}: letter case does not make a second merge`);
+        assert.equal(db.workflowDecisionByOccurrence(second.decision.occurrenceId)?.status, "approved");
+      } finally { db.close(); }
+    }
   });
 
   /** #4067: the child's runner answers a Wollipog-performed forge action with `outcome`. */

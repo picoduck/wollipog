@@ -1450,6 +1450,52 @@ test("review round 4 regressions: reassigned Location ID preserves read-only mer
   }
 });
 
+test("an unarmed merge settled from the forge claims that merge for every session (#1450)", async () => {
+  for (const settledBy of ["execute", "reconcile"] as const) {
+    const h = makeHarness({ driver: "acp" });
+    try {
+      h.db.createSession({ id: "second", runnerId: "r", workspaceId: "w", agentId: "agent-acp", title: "Second Task",
+        useWorktree: false, driver: "acp", role: "normal", projectId: h.project.id, projectLocationId: h.location!.id,
+        now: 1, config: {} });
+      h.db.updateSessionStatus("second", "running", 2);
+      const snapshot = (repository: string): WorkflowDecisionResourceSnapshot => ({
+        category: "pr_merge", repository, pullRequest: 71, headSha: HEAD_SHA, reviewResult: "merge",
+        requiredChecks: { headSha: HEAD_SHA, status: "passed", checkedAt: 10, checks: [{ name: "CI", state: "passed" }] },
+        intendedClosures: ["team/repo#42"],
+      });
+      const origRequest = h.hub.requestFromRunner;
+      h.hub.requestFromRunner = (async (runnerId: string, requestId: string, message: ControlPlaneToRunner, timeoutMs?: number) => {
+        if (message.type !== "forge_decision_action") return origRequest(runnerId, requestId, message, timeoutMs);
+        return { type: "forge_decision_action_result", requestId, sessionId: message.sessionId, occurrenceId: message.occurrenceId,
+          outcome: message.action.kind === "pr_merge_enqueue" && settledBy === "reconcile" ? "uncertain" : "already_merged" };
+      }) as Hub["requestFromRunner"];
+      const settle = async (sessionId: string, repository: string) => {
+        const resourceSnapshot = snapshot(repository);
+        const created = await h.svc.createWorkflowDecisionWithVideo(sessionId, {
+          requestId: `merge-${sessionId}`, resourceKey: `${repository}#71`, resourceSnapshot });
+        assert.equal(created.status, 201, created.error);
+        const { occurrenceId, resourceDigest } = created.data!;
+        assert.ok(h.svc.approve(sessionId, occurrenceId, "approve", h.owner).ok);
+        const executed = await h.svc.executeWorkflowDecision(sessionId, occurrenceId, { resourceDigest });
+        assert.ok(executed.ok, executed.error);
+        if (settledBy === "reconcile") {
+          assert.equal(executed.data!.forgeAction?.outcome, "uncertain");
+          await h.svc.reconcileWorkflowDecision(sessionId, occurrenceId, { resourceSnapshot });
+        }
+        return occurrenceId;
+      };
+      const first = await settle("solo", "team/repo");
+      assert.equal(h.db.workflowDecisionByOccurrence(first)?.status, "consumed");
+      h.db.deleteSession("solo");
+      const second = await settle("second", "Team/Repo");
+      assert.equal(h.db.workflowDecisionByOccurrence(second)?.status, "approved", `${settledBy}: one merged head settles one decision`);
+      assert.ok(!h.svc.governanceAudit("second").some((entry) => entry.requestId === second && entry.outcome === "consumed"));
+      const withdrawn = h.svc.withdrawWorkflowDecision("second", second, { reason: "already merged" });
+      assert.ok(withdrawn.ok, withdrawn.error ?? "the leftover approval can still be retired");
+    } finally { h.db.close(); }
+  }
+});
+
 test("review round 6 regressions: overlapping prerequisite merge execute never revokes uncertain merge, and expired in_progress retry enters closure monitoring (#4894)", async () => {
   // Finding 1: two overlapping Custom root merge executes race across campaignMergeHold; the faster
   // records an uncertain enqueue, the Location ID is replaced, then the slower resumes — assert

@@ -101,6 +101,7 @@ import { CAMPAIGN_SCOPE_ADMISSION_REFUSALS, type CampaignScopeAdmissionFailure, 
 import { CODEX_EXEC_RETIRED_REASON, githubIssueClosureRefusal, isRetiredCodexExec, validIssueAdmission, campaignPublicationSafe, type CampaignPublicationAdmissionFailure,
   CAMPAIGN_PUBLICATION_ADMISSION_MESSAGES, CAMPAIGN_PUBLICATION_CORRECTABLE_FAILURES, type CampaignPullRequestRef } from "@wollipog/protocol";
 import { forgeRefKey, type ForgeReadResult } from "./campaign-forge-observations.js";
+import { forgeMergeReceiptDigest } from "./forge-merge-claim.js";
 import { campaignFirstMergeHold, type CampaignMergeHold } from "./campaign-merge-dependencies.js";
 import { PREREQUISITE_MERGE_WATCH_RUNNER } from "./pull-request-watches.js";
 import { campaignMergeHoldReason } from "@wollipog/protocol";
@@ -19084,7 +19085,7 @@ export class SessionsService {
         if (snapshot.category === "pr_merge" && outcome === "already_merged") {
           consumed = latest.actionAdmission
             ? this.consumeForgeAttestedMerge(latest, snapshot, { forgeHeadSha: snapshot.headSha })
-            : this.db.consumeWorkflowDecision(occurrenceId, now);
+            : this.db.consumeForgeMergedWorkflowDecision(occurrenceId, snapshot, now);
           if (consumed && !latest.actionAdmission) this.recordWorkflowDecisionAudit(consumed, "consumed", actor, now);
         } else if (snapshot.category === "pr_merge" && latest.actionAdmission) {
           // One enqueue per occurrence; a later re-approved enqueue of the same head is its own action.
@@ -19401,7 +19402,7 @@ export class SessionsService {
         consumed = this.consumeForgeAttestedMerge(decision, normalized.data, proven.data!);
       } else {
         const now = Date.now();
-        consumed = this.db.consumeWorkflowDecision(occurrenceId, now);
+        consumed = this.db.consumeForgeMergedWorkflowDecision(occurrenceId, normalized.data, now);
         if (consumed) {
           this.recordWorkflowDecisionAudit(consumed, "consumed", { kind: "system", id: "workflow-decision-action-reconciliation" }, now);
           this.hub.sessionChangedById(sessionId);
@@ -22082,13 +22083,8 @@ export class SessionsService {
     externalMerge = false,
   ): WorkflowDecisionView | null {
     // One merged head is one action: the same forge fact cannot settle a second occurrence in any
-    // session.
-    const receiptDigest = auditDigest({
-      transport: "forge",
-      repository: snapshot.repository,
-      pullRequest: snapshot.pullRequest,
-      headSha: proof.forgeHeadSha,
-    })!;
+    // session, however its repository is spelled and whether or not the first session still exists.
+    const forgeMerge = { repository: snapshot.repository, pullRequest: snapshot.pullRequest, headSha: proof.forgeHeadSha };
     const now = Date.now();
     const child = this.db.getSession(decision.sessionId);
     const reconciled = this.db.consumeReconciledWorkflowDecisionActionWithReceipt(
@@ -22096,9 +22092,9 @@ export class SessionsService {
       decision.occurrenceId,
       decision.actionAdmission?.commandDigest ?? auditDigest({ kind: "pr_merge_enqueue",
         command: canonicalPrMergeEnqueueCommand(snapshot) })!,
-      receiptDigest,
+      forgeMergeReceiptDigest(forgeMerge),
       now,
-      { forgeAttested: true, externalMerge, recoverSuperseded: decision.status === "superseded",
+      { forgeAttested: true, forgeMerge, externalMerge, recoverSuperseded: decision.status === "superseded",
         allowHumanLifecycleRecovery: child !== null && this.antigravityArmedMerge(child, decision) },
     );
     if (!reconciled) return null;

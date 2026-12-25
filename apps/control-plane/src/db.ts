@@ -79,6 +79,7 @@ import { lookupRate, priceUsage, resolveCostSource, sameRequestInputTier, type R
 import { collapseAgentSpawnObservations, type StructuredAgentSpawnObservation } from "./child-session-registry.js";
 import { WalCheckpointer, type WalCheckpointerOptions } from "./wal-checkpointer.js";
 import { FILE_BACKED_PAGE_CACHE_PRAGMA } from "./sqlite-page-cache.js";
+import { forgeMergeClaimDigest, forgeMergeReceiptDigest, type ForgeMerge } from "./forge-merge-claim.js";
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { open as openFile } from "node:fs/promises";
 import { uptime } from "node:os";
@@ -1242,6 +1243,13 @@ CREATE TABLE IF NOT EXISTS workflow_decision_action_receipts (
   observed_at     INTEGER NOT NULL,
   PRIMARY KEY (session_id, receipt_digest),
   FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
+);
+-- Each merged head a forge proof has already used to settle a decision (#1450). A merge is one fact
+-- for every session, so a claim deliberately references none and outlives the one that made it. It
+-- holds only a digest of the repository, pull request and head.
+CREATE TABLE IF NOT EXISTS workflow_merge_claims (
+  merge_digest TEXT PRIMARY KEY,
+  claimed_at   INTEGER NOT NULL
 );
 
 -- One row per evidence item delivered to a reviewer. Identifiers and
@@ -6260,6 +6268,7 @@ export class ControlPlaneDb {
     if (!attached) {
       this.migrateAssistantThreadLaunchDefaults();
       this.migrateAssistantThreadBudgets();
+      this.backfillForgeMergeClaims();
     }
     this.assistantOwnerConfirmations = new AssistantOwnerConfirmations(db);
     this.assistantWork = new AssistantWorkStore(db, this, this.assistantConnections);
@@ -7380,6 +7389,32 @@ export class ControlPlaneDb {
       if (applied.get(key)) return;
       this.assistantThreads.migrateLegacyBackingBudgets();
       this.db.prepare("INSERT INTO control_plane_metadata (key, value) VALUES (?, '1')").run(key);
+    });
+  }
+
+  /** Claim every merge that forge proof settled before claims were recorded apart from sessions
+   * (#1450). It runs at each open, not once, so settlements an older version records during a
+   * rollback are claimed too. A settlement whose session is already deleted left nothing to read. */
+  private backfillForgeMergeClaims(): void {
+    this.atomic(() => {
+      const claim = (snapshot: string, claimedAt: number, receiptDigest?: string) => {
+        const merge = parseJson<WorkflowDecisionView["resourceSnapshot"]>(snapshot);
+        if (merge?.category !== "pr_merge" ||
+            (receiptDigest !== undefined && forgeMergeReceiptDigest(merge) !== receiptDigest)) return;
+        this.claimForgeMerge(merge, claimedAt);
+      };
+      // Provider and enqueue receipts share this table; only a forge receipt matches its snapshot.
+      const received = this.db.prepare(`SELECT d.resource_snapshot AS snapshot, r.receipt_digest AS receipt, r.observed_at AS at
+        FROM workflow_decision_action_receipts r JOIN workflow_decisions d ON d.session_id=r.session_id
+        WHERE d.category='pr_merge' AND d.status='consumed'`).all() as Array<{ snapshot: string; receipt: string; at: number }>;
+      for (const row of received) claim(row.snapshot, row.at, row.receipt);
+      // A decision that was never armed left no receipt. Its own record shows the forge settled it.
+      const unarmed = this.db.prepare(`SELECT d.resource_snapshot AS snapshot, d.consumed_at AS at FROM workflow_decisions d
+        WHERE d.category='pr_merge' AND d.status='consumed' AND d.action_command_digest IS NULL AND d.consumed_at IS NOT NULL
+          AND (json_extract(d.forge_action,'$.outcome')='already_merged' OR EXISTS (SELECT 1 FROM governance_audit a
+            WHERE a.request_id=d.occurrence_id AND a.session_id=d.session_id AND a.outcome='consumed'
+              AND a.actor_id='workflow-decision-action-reconciliation'))`).all() as Array<{ snapshot: string; at: number }>;
+      for (const row of unarmed) claim(row.snapshot, row.at);
     });
   }
 
@@ -28319,6 +28354,19 @@ export class ControlPlaneDb {
     return Number(result.changes) === 1 ? this.workflowDecisionByOccurrence(occurrenceId) : null;
   }
 
+  /** Claim a merged head for the one decision it settles; false once any session has claimed it. Call
+   * inside the transaction that settles the decision. */
+  private claimForgeMerge(merge: ForgeMerge, now: number): boolean {
+    return Number(this.stmt(`INSERT INTO workflow_merge_claims (merge_digest, claimed_at) VALUES (?, ?)
+      ON CONFLICT(merge_digest) DO NOTHING`).run(forgeMergeClaimDigest(merge), now).changes) === 1;
+  }
+
+  /** Consume an approval that was never armed because the forge proves its approved head merged. */
+  consumeForgeMergedWorkflowDecision(occurrenceId: string, merge: ForgeMerge, now: number): WorkflowDecisionView | null {
+    return this.atomic(() => this.workflowDecisionByOccurrence(occurrenceId)?.status === "approved" &&
+      this.claimForgeMerge(merge, now) ? this.consumeWorkflowDecision(occurrenceId, now) : null);
+  }
+
   workflowForgeRefusalCandidates(sessionId: string): WorkflowDecisionView[] {
     return (this.stmt(`SELECT * FROM workflow_decisions WHERE session_id=? AND
       ((category='pr_merge' AND status='approved' AND action_kind='pr_merge_enqueue') OR
@@ -28644,7 +28692,7 @@ export class ControlPlaneDb {
     commandDigest: string,
     receiptDigest: string,
     now: number,
-    options: { forgeAttested?: boolean; externalMerge?: boolean; recoverSuperseded?: boolean; allowHumanLifecycleRecovery?: boolean } = {},
+    options: { forgeAttested?: boolean; forgeMerge?: ForgeMerge; externalMerge?: boolean; recoverSuperseded?: boolean; allowHumanLifecycleRecovery?: boolean } = {},
   ): { decision: WorkflowDecisionView; supersededOccurrenceIds: string[] } | null {
     this.db.exec("BEGIN IMMEDIATE");
     try {
@@ -28675,6 +28723,10 @@ export class ControlPlaneDb {
           claimedElsewhere || newerEnqueueRecorded ||
           !this.claimWorkflowDecisionActionReceipt(sessionId, receiptDigest, commandDigest, now)) {
         this.db.exec("COMMIT");
+        return null;
+      }
+      if (options.forgeMerge && !this.claimForgeMerge(options.forgeMerge, now)) {
+        this.db.exec("ROLLBACK");
         return null;
       }
       const result = this.stmt(
