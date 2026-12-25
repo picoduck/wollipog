@@ -464,6 +464,14 @@ test("workflow actions use immutable commit pins", () => {
   }
 });
 
+test("real WSL discovery cleanup CI requires all seven tests without skips", () => {
+  const platform = readFileSync(resolve(process.cwd(), WORKFLOWS[2]), "utf8");
+  assert.match(platform, /node --import tsx --test --test-reporter=tap apps\/runner\/src\/discovery\/probe-worker\.wsl\.test\.ts/u);
+  assert.match(platform, /if \(\$wslProbeExit -ne 0\) \{ throw "WSL discovery probe cleanup test failed" \}/u);
+  assert.match(platform, /if \(\$wslProbeOutput -notmatch '\(\?m\)\^# pass 7\\r\?\$' -or \$wslProbeOutput -notmatch '\(\?m\)\^# skipped 0\\r\?\$'\) \{\s+throw "WSL discovery probe cleanup tests did not execute exactly seven times"/u,
+    "the Windows lane must require exactly seven passes and zero skips with a fatal check");
+});
+
 test("real WSL isolation CI keeps automatic PE/binfmt interop out of the provider boundary", () => {
   const platform = readFileSync(resolve(process.cwd(), WORKFLOWS[2]), "utf8");
   const integration = readFileSync(resolve(process.cwd(), "apps/runner/src/wsl-bwrap-fail-closed.integration.test.ts"), "utf8");
