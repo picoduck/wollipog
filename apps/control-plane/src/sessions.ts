@@ -101,7 +101,7 @@ import { CAMPAIGN_SCOPE_ADMISSION_REFUSALS, type CampaignScopeAdmissionFailure, 
 import { CODEX_EXEC_RETIRED_REASON, githubIssueClosureRefusal, isRetiredCodexExec, validIssueAdmission, campaignPublicationSafe, type CampaignPublicationAdmissionFailure,
   CAMPAIGN_PUBLICATION_ADMISSION_MESSAGES, CAMPAIGN_PUBLICATION_CORRECTABLE_FAILURES, type CampaignPullRequestRef } from "@wollipog/protocol";
 import { forgeRefKey, type ForgeReadResult } from "./campaign-forge-observations.js";
-import { forgeMergeReceiptDigest } from "./forge-merge-claim.js";
+import { forgeMergeAddressUnknown, forgeMergeReceiptDigest } from "./forge-merge-claim.js";
 import { campaignFirstMergeHold, type CampaignMergeHold } from "./campaign-merge-dependencies.js";
 import { PREREQUISITE_MERGE_WATCH_RUNNER } from "./pull-request-watches.js";
 import { campaignMergeHoldReason } from "@wollipog/protocol";
@@ -19382,10 +19382,14 @@ export class SessionsService {
           observation.mergedAt <= decision.resolvedAt) {
         return fail("the forge must prove that the approved head merged after the approval", 409);
       }
+      if (observation.addressUnknown) {
+        return fail("GitLab's own address for this merge request is needed to tell which merge it is; update the campaign's runner, then reconcile again", 409);
+      }
       if (!this.mergeSettlementAuthority(decision, true, canAccess)) {
         return fail("workflow decision authority or ancestry changed during reconciliation", 409);
       }
-      const consumed = this.consumeForgeAttestedMerge(decision, normalized.data, { forgeHeadSha: observation.headSha }, true);
+      const consumed = this.consumeForgeAttestedMerge(decision, normalized.data,
+        { forgeHeadSha: observation.headSha, webUrl: observation.webUrl }, true);
       if (!consumed) return fail("workflow action proof was already used or the decision changed", 409);
       this.retireResumeConsumedByRequester(consumed, Date.now());
       return ok(this.withMergeReviewEvidence(consumed));
@@ -21900,7 +21904,11 @@ export class SessionsService {
     const campaign = this.db.campaignAncestryRoot(decision.sessionId);
     if (typeof campaign !== "object" || !campaign.hasPolicy || !this.campaignForgeReadNow) return undefined;
     const results = await this.campaignForgeReadNow(campaign.id, [ref]);
-    return results?.find((result) => forgeRefKey(result.ref) === forgeRefKey(ref))?.observation;
+    const observation = results?.find((result) => forgeRefKey(result.ref) === forgeRefKey(ref))?.observation;
+    if (!observation) return undefined;
+    const webUrl = observation.forge === "gitlab" ? observation.webUrl : undefined;
+    return { state: observation.state, headSha: observation.headSha, mergedAt: observation.mergedAt, webUrl,
+      addressUnknown: forgeMergeAddressUnknown({ ...snapshot, webUrl }) };
   }
 
   /** Retry a stopped child's read only. The next attempt and deadline survive a restart. */
@@ -21922,11 +21930,11 @@ export class SessionsService {
       }
       this.forgeMergeSettlements.add(occurrenceId);
       attempts.push(this.readMergeSettlementObservation(decision, snapshot).then((observation) => {
-        if (!observation) return;
+        if (!observation || observation.addressUnknown) return;
         if (observation.state !== "open" || observation.headSha !== snapshot.headSha) {
           if (Date.now() < expiresAt && observation.state === "merged" && observation.headSha === snapshot.headSha &&
               this.mergeSettlementAuthority(decision, false)) {
-            this.consumeForgeAttestedMerge(decision, snapshot, { forgeHeadSha: observation.headSha });
+            this.consumeForgeAttestedMerge(decision, snapshot, { forgeHeadSha: observation.headSha, webUrl: observation.webUrl });
           }
           this.db.finishLifecycleMergeCheck(occurrenceId);
         }
@@ -22079,12 +22087,13 @@ export class SessionsService {
   private consumeForgeAttestedMerge(
     decision: WorkflowDecisionView,
     snapshot: Extract<WorkflowDecisionResourceSnapshot, { category: "pr_merge" }>,
-    proof: { forgeHeadSha: string },
+    proof: { forgeHeadSha: string; webUrl?: string },
     externalMerge = false,
   ): WorkflowDecisionView | null {
     // One merged head is one action: the same forge fact cannot settle a second occurrence in any
     // session, however its repository is spelled and whether or not the first session still exists.
-    const forgeMerge = { repository: snapshot.repository, pullRequest: snapshot.pullRequest, headSha: proof.forgeHeadSha };
+    const forgeMerge = { repository: snapshot.repository, pullRequest: snapshot.pullRequest, headSha: proof.forgeHeadSha,
+      webUrl: proof.webUrl };
     const now = Date.now();
     const child = this.db.getSession(decision.sessionId);
     const reconciled = this.db.consumeReconciledWorkflowDecisionActionWithReceipt(

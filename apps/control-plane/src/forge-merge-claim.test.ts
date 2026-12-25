@@ -6,7 +6,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { PROTOCOL_VERSION, type WorkflowDecisionResourceSnapshot } from "@wollipog/protocol";
 import { ControlPlaneDb } from "./db.js";
-import { forgeMergeClaimDigest, forgeMergeReceiptDigest, type ForgeMerge } from "./forge-merge-claim.js";
+import { forgeMergeAddressUnknown, forgeMergeClaimDigest, forgeMergeReceiptDigest, type ForgeMerge } from "./forge-merge-claim.js";
 
 const HEAD = "a".repeat(40);
 const COMMAND_DIGEST = "c".repeat(64);
@@ -25,6 +25,35 @@ test("a merge claim is the same for every letter case of its repository", () => 
     merge("gitlab.example.com:8443/group/project"), merge("gitlab.example.com:443/group/project")];
   assert.equal(new Set(distinct.map(forgeMergeClaimDigest)).size, distinct.length,
     "another repository, host, port, namespace, pull request or head is another merge");
+});
+
+test("GitLab's own address decides which merge a claim names, however the host was written", () => {
+  const at = (repository: string, webUrl?: string) => forgeMergeClaimDigest({ ...merge(repository), webUrl });
+  const https = "https://gitlab.example.com/Group/Project/-/merge_requests/1450";
+  const claim = at("gitlab.example.com/group/project");
+  for (const host of ["gitlab.example.com", "gitlab.example.com:443", "gitlab.example.com:0443", "gitlab.internal"]) {
+    assert.equal(at(`${host}/group/project`, https), claim, `${host} reached the same merge request`);
+  }
+  assert.equal(at("gitlab.example.com/group/project", "https://gitlab.example.com/group/project/merge_requests/1450"), claim,
+    "an older GitLab's address");
+  const distinct = [https, "http://gitlab.example.com/group/project/-/merge_requests/1450",
+    "http://gitlab.example.com:443/group/project/-/merge_requests/1450", "https://gitlab.example.com:8443/group/project/-/merge_requests/1450",
+    "https://gitlab.example.com/gitlab/group/project/-/merge_requests/1450"].map((webUrl) => at("gitlab.example.com/group/project", webUrl));
+  assert.equal(new Set(distinct).size, distinct.length, "another scheme, port or path is another installation");
+  for (const unusable of ["not an address", "https://gitlab.example.com/group/project/-/merge_requests/9", "ssh://gitlab.example.com/a/b/-/merge_requests/1450"]) {
+    assert.equal(at("gitlab.example.com/group/project", unusable), claim, `${unusable} leaves the written name`);
+  }
+});
+
+test("only a redundantly written port needs GitLab's own address", () => {
+  const unknown = (repository: string, webUrl?: string) => forgeMergeAddressUnknown({ repository, pullRequest: 1450, webUrl });
+  for (const host of ["gitlab.example.com:443", "gitlab.example.com:0443", "gitlab.example.com:08443"]) {
+    assert.equal(unknown(`${host}/group/project`), true, host);
+    assert.equal(unknown(`${host}/group/project`, "https://gitlab.example.com/group/project/-/merge_requests/1450"), false, host);
+  }
+  for (const repository of ["picoduck/wollipog", "gitlab.com/group/project", "GitLab.example.com:8443/group/project"]) {
+    assert.equal(unknown(repository), false, repository);
+  }
 });
 
 test("the receipt digest keeps the format earlier versions stored", () => {
@@ -105,6 +134,10 @@ test("an upgrade claims the merges earlier versions settled, before their sessio
     assert.ok(legacy.db.consumeWorkflowDecision(id, 20));
     legacy.db.recordWorkflowDecisionForgeAction(id, { kind: "pr_merge_enqueue", attempts: 1, outcome, updatedAt: 25 });
   }
+  // The clock stepped back between an ordinary enqueue's result and its consumption.
+  legacy.decide("child", "clock-step", merge("picoduck/wollipog", 12), false);
+  legacy.db.recordWorkflowDecisionForgeAction("clock-step", { kind: "pr_merge_enqueue", attempts: 1, outcome: "enqueued", updatedAt: 25 });
+  assert.ok(legacy.db.consumeWorkflowDecision("clock-step", 20));
   // Consumed with no record of what settled it, so nothing shows a forge proof.
   legacy.decide("child", "unknown", merge("picoduck/wollipog", 11), false);
   assert.ok(legacy.db.consumeWorkflowDecision("unknown", 20));
@@ -114,6 +147,8 @@ test("an upgrade claims the merges earlier versions settled, before their sessio
   audit.run("audit-1", "reconciled", "workflow-decision-action-reconciliation");
   audit.run("audit-2", "enqueued", "workflow-decision-forge-action");
   audit.run("audit-3", "reconciled-enqueue", "workflow-decision-action-reconciliation");
+  audit.run("audit-4", "late-enqueue", "workflow-decision-action-reconciliation");
+  audit.run("audit-5", "clock-step", "workflow-decision-forge-action");
   legacy.db.raw().exec("DROP TABLE workflow_merge_claims");
   legacy.db.close();
 
@@ -122,7 +157,7 @@ test("an upgrade claims the merges earlier versions settled, before their sessio
     assert.deepEqual(upgraded.claims(), [1, 4, 5, 7, 8, 9, 10].map((number) => forgeMergeClaimDigest(merge("picoduck/wollipog", number))).sort());
     upgraded.db.deleteSession("child");
     for (const [number, settles] of [[1, false], [2, true], [3, true], [4, false], [5, false], [6, true],
-      [7, false], [8, false], [9, false], [10, false], [11, true]] as const) {
+      [7, false], [8, false], [9, false], [10, false], [11, true], [12, true]] as const) {
       const respelled = merge("PicoDuck/Wollipog", number);
       upgraded.decide("sibling", `again-${number}`, respelled);
       assert.equal(upgraded.settle(`again-${number}`, respelled) !== null, settles, `pull request ${number}`);

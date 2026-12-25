@@ -7902,6 +7902,38 @@ test("Guardian-direct merge receipts consume once and fail closed across every c
     } finally { db.close(); }
   });
 
+  await t.test("GitLab's own address decides which external merge is claimed, not the written host (#1450)", async () => {
+    const https = "https://gitlab.example.com/group/project/-/merge_requests/1450";
+    const cases: Array<{ name: string; addresses: Array<string | undefined>; settles: boolean[] }> = [
+      { name: "two spellings of one installation", addresses: [https, https], settles: [true, false] },
+      { name: "an HTTP and an HTTPS installation", addresses: ["http://gitlab.example.com/group/project/-/merge_requests/1450", https], settles: [true, true] },
+      { name: "a runner that does not report the address", addresses: [undefined, undefined], settles: [true, false] },
+    ];
+    for (const { name, addresses, settles } of cases) {
+      const { db, svc, parent, child, createChild } = setup(AGENT_ID);
+      try {
+        const children = [child, createChild(AGENT_ID)];
+        const headSha = "a".repeat(40);
+        for (const [index, repository] of ["gitlab.example.com/group/project", "gitlab.example.com:443/group/project"].entries()) {
+          const requester = children[index]!;
+          const resourceSnapshot = { category: "pr_merge" as const, repository, pullRequest: 1450, headSha, reviewResult: "merge" as const,
+            requiredChecks: { headSha, status: "passed" as const, checkedAt: Date.now(), checks: [{ name: "CI", state: "passed" as const }] },
+            mergeMethod: "merge" as const, squash: true, removeSourceBranch: false };
+          const decision = svc.createWorkflowDecision(requester.id, { requestId: `gitlab-${index}`, resourceKey: repository, resourceSnapshot });
+          assert.ok(decision.ok && decision.data, decision.error);
+          assert.ok(svc.resolveDescendantRequest(parent.id, requester.id, decision.data.occurrenceId,
+            { action: "resolve_workflow_decision", outcome: "approve" }, () => true).ok);
+          svc.campaignForgeReadNow = async (_campaign, [ref]) => [{ ref: ref!, observation: { forge: "gitlab", state: "merged", draft: false,
+            headSha, baseRef: "main", approvals: { approved: true, approvedBy: 1, left: 0 }, pipeline: null, mergeTrain: null,
+            mergeCommitSha: "c".repeat(40), mergedAt: Date.now() + 1_000, webUrl: addresses[index] } }];
+          const settled = await svc.reconcileWorkflowDecision(requester.id, decision.data.occurrenceId, { resourceSnapshot, externalMerge: true });
+          assert.equal(settled.data?.status === "consumed", settles[index], `${name}: ${repository}: ${settled.error}`);
+          assert.equal(db.workflowDecisionByOccurrence(decision.data.occurrenceId)?.status, settles[index] ? "consumed" : "approved");
+        }
+      } finally { db.close(); }
+    }
+  });
+
   await t.test("a superseded Codex admission cannot also claim a merge recorded on its replacement", async () => {
     const { db, hub, svc, parent, child, arm } = setup();
     try {
