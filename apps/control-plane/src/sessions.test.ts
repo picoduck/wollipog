@@ -19997,6 +19997,86 @@ test("accepted Stops get a persisted bounded completion phase instead of deliver
   assert.equal(db.getSession(id)?.archiveOperation, undefined);
 });
 
+test("a duplicate Stop acceptance after the completion timeout changes nothing until an explicit Retry Stop", (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const { db, hub, svc } = makeHarness();
+  const id = seedSession(svc, hub);
+  db.updateSessionStatus(id, "running", Date.now());
+  const operation = svc.setArchived(id, true).data!.archiveOperation!;
+  const acceptance = {
+    type: "stop_session_result" as const,
+    sessionId: id,
+    operationId: operation.operationId,
+    deliveryAttemptId: db.sessionStopIntent(id)!.deliveryAttemptId,
+    accepted: true,
+  };
+
+  t.mock.timers.tick(1_000);
+  assert.equal(svc.onStopSessionResult(RUNNER_ID, acceptance), true);
+  const acceptedAt = db.sessionStopIntent(id)!.operation.acceptedAt;
+  assert.equal(acceptedAt, Date.now());
+
+  t.mock.timers.tick(SESSION_STOP_TIMEOUT_MS);
+  assert.equal(svc.maintainSessionStopIntents(), 1);
+  const timedOutIntent = db.sessionStopIntent(id)!;
+  const timedOutSession = db.getSession(id)!;
+  assert.equal(timedOutIntent.operation.status, "stop_failed");
+  assert.equal(timedOutIntent.operation.failure?.code, "timeout");
+  assert.equal(timedOutIntent.operation.failure?.failedAt, Date.now());
+  assert.equal(timedOutIntent.operation.acceptedAt, acceptedAt);
+  assert.equal(timedOutIntent.operation.capacityReleased, false);
+  assert.equal(timedOutSession.archived, false);
+
+  // A later clock makes a replaced acceptance or failure timestamp visible.
+  t.mock.timers.tick(1_000);
+  hub.calls.length = 0;
+  hub.sentToRunner.length = 0;
+  assert.equal(svc.onStopSessionResult(RUNNER_ID, acceptance), true,
+    "the duplicate still correlates with the current delivery");
+  assert.deepEqual(db.sessionStopIntent(id), timedOutIntent);
+
+  t.mock.timers.tick(SESSION_STOP_TIMEOUT_MS);
+  assert.equal(svc.maintainSessionStopIntents(), 0, "the duplicate opened no new completion window");
+  assert.deepEqual(db.sessionStopIntent(id), timedOutIntent);
+  assert.deepEqual(db.getSession(id), timedOutSession);
+  assert.deepEqual(hub.calls, [], "unchanged durable state is neither broadcast nor sent to the runner");
+
+  assert.equal(svc.retryStop(id).status, 202);
+  const retriedIntent = db.sessionStopIntent(id)!;
+  assert.equal(retriedIntent.operation.operationId, operation.operationId);
+  assert.notEqual(retriedIntent.deliveryAttemptId, acceptance.deliveryAttemptId);
+  assert.equal(retriedIntent.operation.status, "stop_pending");
+  assert.equal(retriedIntent.operation.failure, undefined);
+  assert.equal(retriedIntent.operation.acceptedAt, undefined);
+  assert.equal(retriedIntent.operation.requestedAt, Date.now());
+  assert.equal(retriedIntent.operation.attemptCount, 1);
+  assert.deepEqual(hub.sentOfType("stop_session").map((message) => message.deliveryAttemptId),
+    [retriedIntent.deliveryAttemptId]);
+
+  // The retry has no recorded acceptance, so only the correlation fences refuse these results.
+  // The foreign runner is current, so its missing ownership alone refuses it.
+  const retryAcceptance = { ...acceptance, deliveryAttemptId: retriedIntent.deliveryAttemptId };
+  const foreignRunnerId = "foreign-runner";
+  db.registerRunner({ ...runnerMeta(), runnerId: foreignRunnerId }, Date.now(), PROTOCOL_VERSION);
+  hub.calls.length = 0;
+  for (const [fence, runnerId, result] of [
+    ["mismatched delivery", RUNNER_ID, acceptance],
+    ["stale operation", RUNNER_ID, { ...retryAcceptance, operationId: "stale-operation" }],
+    ["foreign runner", foreignRunnerId, retryAcceptance],
+  ] as const) {
+    assert.equal(svc.onStopSessionResult(runnerId, result), false, fence);
+    assert.deepEqual(db.sessionStopIntent(id), retriedIntent, fence);
+  }
+  assert.deepEqual(hub.calls, []);
+
+  t.mock.timers.tick(1_000);
+  assert.equal(svc.onStopSessionResult(RUNNER_ID, retryAcceptance), true);
+  assert.equal(db.sessionStopIntent(id)!.operation.acceptedAt, Date.now());
+  t.mock.timers.tick(SESSION_STOP_TIMEOUT_MS - 1);
+  assert.equal(svc.maintainSessionStopIntents(), 0, "the retry gets a full completion window of its own");
+  assert.equal(db.getSession(id)?.archiveStatus, "stop_pending");
+});
+
 test("attaching archive to an older non-archive Stop intent opens a fresh recovery window", () => {
   const { db, hub, svc } = makeHarness();
   const id = seedSession(svc, hub);
