@@ -14,6 +14,7 @@ import type { FastifyInstance, FastifyRequest } from "fastify";
 import { auditProtectedCredentialFile } from "./local-device-credential.js";
 import { isLoopbackBindHost, isWildcardBindHost } from "./net.js";
 import { APP_RELEASE_VERSION } from "./release-version.js";
+import { MISSING_WEB_BUNDLE_REMEDY } from "./web-dist.js";
 
 export const HOST_ADMIN_FORBIDDEN =
   "host administration requires the local control-plane credential over a direct loopback connection";
@@ -198,7 +199,7 @@ export async function hostAdminDoctor(deps: HostAdminRouteDeps, appVersion: stri
     : check("local-credential", "fail", "local bootstrap credential file is unsafe", { detail: status.localCredential.issues.join("; "), remedy: `chmod 0600 and chown to the service account: ${status.localCredential.path}` }));
   checks.push(status.dashboard.webServed
     ? check("dashboard-bundle", "pass", "web dashboard bundle is served")
-    : check("dashboard-bundle", "warn", "no web dashboard bundle is served; pairing links will not open a dashboard in a browser", { remedy: "set WOLLIPOG_WEB_DIST to a built apps/web/dist, or place a web/ directory beside the packaged executable" }));
+    : check("dashboard-bundle", "warn", "no web dashboard bundle is served; pairing links will not open a dashboard in a browser", { remedy: MISSING_WEB_BUNDLE_REMEDY }));
 
   const bindBeyondLoopback = status.bind.boundBeyondLoopback;
   const httpsOrigin = status.publicOrigin?.startsWith("https://") === true;

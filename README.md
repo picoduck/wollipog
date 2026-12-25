@@ -94,7 +94,7 @@ curl -fsSL https://raw.githubusercontent.com/picoduck/wollipog/main/scripts/inst
 ~/.local/bin/wollipog service install --user
 ```
 
-The installer places executables in `~/.local/bin`; add it to `PATH` to use `wollipog` by name. The command above installs user services. System services run under a dedicated account that must be able to access the installed executables and dashboard bundle. See [Headless Deployment](docs/headless-deployment.md) for remote access, upgrades, backups, and recovery, and [Host Administration](docs/host-administration.md) for pairing devices and managing credentials from a terminal.
+The installer places executables in `~/.local/bin`; add it to `PATH` to use `wollipog` by name. The command above installs user services. System services run under a dedicated account that must be able to access the installed executables and dashboard bundle. See [Headless Deployment](docs/headless-deployment.md) for remote access, upgrades, backups, and recovery, and [Host Administration](docs/host-administration.md) for pairing devices and managing credentials from a terminal. On Windows or macOS, or without systemd, [run the control plane directly](docs/headless-deployment.md#run-the-control-plane-directly) from the release files.
 
 ## Develop from Source
 

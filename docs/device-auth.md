@@ -133,7 +133,10 @@ Always use the complete address or QR code supplied by setup.
 The control plane serves the built dashboard from its own origin when a bundle is present. Bundle
 lookup order (`web-dist.ts`) is `$WOLLIPOG_WEB_DIST` → `<executable directory>/web` for packaged builds
 → `<cwd>/apps/web/dist` → `<cwd>/../web/dist`. A candidate must contain `index.html` and must not
-contain `package.json` or `src/`.
+contain `package.json` or `src/`. A relative `WOLLIPOG_WEB_DIST` is resolved from the working directory.
+The deprecated name `MAM_WEB_DIST` is read only when `WOLLIPOG_WEB_DIST` is unset. For a release
+install, which has no checkout to build, see
+[Run the Control Plane Directly](./headless-deployment.md#run-the-control-plane-directly).
 
 The served `index.html` receives `window.__MAM_SAME_ORIGIN__` at request time. Vite and Tauri builds
 without that marker use `http://127.0.0.1:4317`. Unknown client routes fall back to the app shell,
@@ -141,7 +144,7 @@ but missing assets and `/api`, `/ui`, or `/runner` routes fail honestly. Any she
 `token` query parameter redirects to its clean path; pairing secrets belong in `#pair=` fragments,
 which are not sent to the server.
 
-To serve the dashboard to a phone:
+To serve the dashboard to a phone from a source checkout:
 
 ```bash
 CONTROL_PLANE_HOST=0.0.0.0 pnpm --filter @wollipog/control-plane start

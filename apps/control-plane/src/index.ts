@@ -317,6 +317,7 @@ import { automationPushMessage } from "./automation-push-decision.js";
 import { validateSubscription, WebPushSender } from "./web-push.js";
 import {
   injectSameOriginMarker,
+  MISSING_WEB_BUNDLE_REMEDY,
   readWebIndexHtml,
   isSpaNavigation,
   resolveWebDist,
@@ -1017,7 +1018,7 @@ if (webDist) {
   registerWebAppManifestRoute(app, webDist, db);
   app.log.info(`serving the web app from ${webDist}`);
 } else {
-  app.log.info("no web bundle found (run `pnpm --filter @wollipog/web build`) — serving the API only");
+  app.log.info(`no usable web bundle found — serving the API only; to serve the dashboard, ${MISSING_WEB_BUNDLE_REMEDY}`);
 }
 
 /** The app shell with the same-origin marker injected. Packaged assets are cached; watched source builds reload. */
@@ -2485,7 +2486,7 @@ registerManagedDesktopRoutes(app, MANAGED_DESKTOP_IDENTITY, {
 // Explicit routes beat the static wildcard, so registering them here is sufficient.
 const serveShell = async (req: FastifyRequest, reply: FastifyReply) => {
   const html = indexHtml();
-  if (!html) return reply.code(404).send({ error: "no web bundle built — run `pnpm --filter @wollipog/web build`" });
+  if (!html) return reply.code(404).send({ error: `no web bundle is served; ${MISSING_WEB_BUNDLE_REMEDY}` });
   // The token belongs in the `#pair=` fragment (never sent to the server), not a `?token=` query.
   // If one rode the query in, redirect to the clean path so the reusable credential doesn't
   // linger in the address bar or leak via same-origin referrers. The app adopts only `#pair=`,

@@ -4,7 +4,9 @@
 systemd services on an always-on machine you administer over SSH, then keeps them inspectable and
 recoverable from that same terminal. It pairs with the [host administration CLI](./host-administration.md)
 (`wollipog admin`) for credentials and status. Linux with systemd is the first supported platform;
-macOS launchd and Windows services are reported as unsupported rather than implied to work.
+macOS launchd and Windows services are reported as unsupported rather than implied to work. There,
+or anywhere you supervise the process yourself, you can
+[run the control plane directly](#run-the-control-plane-directly) from the same release files.
 
 ## What you get
 
@@ -31,7 +33,7 @@ file, so unit definitions can be regenerated without rotating any credential or 
 Existing settings also win over flags: a reinstall checks health on the port recorded in
 `control-plane.env` and waits for the runner id recorded in `runner.config.json`, and reports any
 conflicting `--port`, `--host`, `--public-origin`, `--web-dist`, or `--runner-id` as ignored. Edit
-the files and restart to change settings.
+the files and restart to change settings. `--web-dist` is recorded there as `WOLLIPOG_WEB_DIST`.
 
 ## Layout
 
@@ -105,7 +107,9 @@ Generic upgrade admission remains strict and refuses an existing root with an un
 mode or ancestor; installation does not repair it.
 
 `service install` finds the control plane and the public bundle beside the CLI on its own;
-`--control-plane-bin`, `--runner-bin`, and `--web-dist` remain available for other layouts.
+`--control-plane-bin`, `--runner-bin`, and `--web-dist` remain available for other layouts. Install
+writes the dashboard path to `control-plane.env` as `WOLLIPOG_WEB_DIST`, the environment variable the
+control plane reads.
 For system services, the selected account must be able to traverse the executable and dashboard
 paths and read the public assets. A private home or binary ancestor still blocks that account.
 Use operator-managed executable and dashboard locations accessible to the selected account and
@@ -160,6 +164,65 @@ Removal stops new use, but it cannot undo what earlier sessions may have written
 decides which reviewer programs to trust, a stored session that ran in the removed workspace keeps
 its project directory and that workspace's directory grants as writable until the session is
 deleted (see `docs/review-writer-recovery.md`).
+
+## Run the Control Plane Directly
+
+`wollipog service` needs Linux with systemd. On Windows and macOS, or under your own supervisor, start
+the release executable yourself. It needs no repository, Node.js, or build step.
+
+1. From the [latest release](https://github.com/picoduck/wollipog/releases/latest), download these
+   files into one directory:
+   - `wollipog-control-plane-<target>`, where `<target>` is `x86_64` or `aarch64` followed by
+     `-unknown-linux-gnu`, `-apple-darwin`, or `-pc-windows-msvc.exe`;
+   - `wollipog-web.tar.gz`, the dashboard bundle;
+   - `SHA256SUMS`, to compare with the SHA-256 digest of each download.
+2. Extract the bundle in that directory. The archive contains a single top-level `web/` directory.
+3. Start the executable. It serves a `web/` directory that sits beside it without further
+   configuration. To keep the bundle anywhere else, set `WOLLIPOG_WEB_DIST` to its `web/` directory.
+
+Linux and macOS, with the Linux x86_64 file as the example:
+
+```bash
+tar -xzf wollipog-web.tar.gz
+chmod +x wollipog-control-plane-x86_64-unknown-linux-gnu
+export CONTROL_PLANE_DB="$PWD/data/control-plane.db"
+export WOLLIPOG_WEB_DIST="$PWD/web"   # optional while web/ is beside the executable
+./wollipog-control-plane-x86_64-unknown-linux-gnu
+```
+
+Windows PowerShell:
+
+```powershell
+tar -xzf wollipog-web.tar.gz
+$env:CONTROL_PLANE_DB = "$PWD\data\control-plane.db"
+$env:WOLLIPOG_WEB_DIST = "$PWD\web"   # optional while web\ is beside the executable
+.\wollipog-control-plane-x86_64-pc-windows-msvc.exe
+```
+
+The control plane listens on `http://127.0.0.1:4317` unless `CONTROL_PLANE_HOST` or
+`CONTROL_PLANE_PORT` says otherwise. In an interactive terminal it prints a link to pair your
+browser. To print the link again, run the same executable with `--print-pair-url` and the same
+`CONTROL_PLANE_*` settings. That link always uses `127.0.0.1` and `CONTROL_PLANE_PORT`, so if you let
+the system choose a port with `CONTROL_PLANE_PORT=0`, pass the port from the startup log instead. The
+exposure and backup advice on this page applies to a directly started control plane too.
+
+### Check the Dashboard Bundle
+
+The startup log says `serving the web app from <directory>` when a bundle was found, and
+`no usable web bundle found` when none was. In the second case the API and `/healthz` still work, but
+`GET /` returns 404. `wollipog admin status` and `wollipog admin doctor` report the same state.
+
+`WOLLIPOG_WEB_DIST` must name the directory that directly contains `index.html`: the extracted `web/`
+directory, not the archive or the directory you extracted it into. A directory without `index.html`, or
+one that also contains `package.json` or `src/` (source code), is skipped without stopping startup: the
+control plane goes on to a `web/` directory beside the executable and then to
+[source-checkout locations](./device-auth.md#serving-the-web-app), so check the directory named in the
+log. Only the presence of those files is checked. The account that runs the control plane must also be
+able to read the bundle; if it cannot read `index.html`, `GET /` returns 404 although the log names the
+directory.
+
+The bundle is looked up once, at startup; restart the control plane after changing it. Use the bundle
+from the same release as the executable, and replace both together when you upgrade.
 
 ## Operate
 
