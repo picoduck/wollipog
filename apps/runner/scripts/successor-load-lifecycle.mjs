@@ -69,7 +69,7 @@ export async function runFocusedValidation({
     if (status.code !== 0) throw new Error(`focused validation exit=${status.code} signal=${status.signal}`);
     const lines = output.split(/\r?\n/);
     for (const name of tests) {
-      assert.equal(lines.filter((line) => /^ok \d+ - /.test(line) && line.endsWith(` - ${name}`)).length, 1, `the exact focused test must run: ${name}`);
+      assert.equal(lines.filter((line) => /^ok \d+ - (.*)$/.exec(line)?.[1] === name).length, 1, `the exact focused test must run: ${name}`);
     }
     for (const expected of [`# tests ${tests.length}`, `# pass ${tests.length}`, "# fail 0", "# cancelled 0", "# skipped 0"]) {
       assert.ok(lines.includes(expected), `unexpected focused result: ${expected}`);

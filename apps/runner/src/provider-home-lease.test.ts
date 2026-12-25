@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFile, spawn } from "node:child_process";
+import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   chmodSync,
@@ -780,6 +780,7 @@ const SUCCESSOR_PHASE_SLACK_MS = 3_000;
 // cleanup past 23. verify-successor-election-load.mjs sizes its enclosing timeouts from these.
 const SUCCESSOR_HELPER_CALL_CEILING_MS = 1_500;
 
+const SUCCESSOR_ROOT_PREFIX = "wollipog-provider-home-process-race-";
 // Windows can refuse a removal briefly after the process that used the directory has closed.
 const SUCCESSOR_ROOT_REMOVAL = { recursive: true, force: true, maxRetries: 3, retryDelay: 50 } as const;
 
@@ -788,6 +789,17 @@ const SUCCESSOR_ROOT_REMOVAL = { recursive: true, force: true, maxRetries: 3, re
 type SuccessorCleanup =
   | "closed before the kill" | "tree terminated" | "tree termination unproved"
   | "tree kill timed out" | "tree terminated but close not observed";
+
+/** The kill's answer within forced cleanup's bound. A kill that rejects has proved nothing. */
+async function boundedTreeKill(kill: Promise<boolean>): Promise<boolean | "timeout"> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      kill.catch(() => false),
+      new Promise<"timeout">((resolve) => { timer = setTimeout(() => resolve("timeout"), 5_000); }),
+    ]);
+  } finally { clearTimeout(timer); }
+}
 
 type SuccessorBudget = {
   helperCallMs: number; reportMs: number; cleanupMs: number;
@@ -845,7 +857,7 @@ type SuccessorRaceOptions = {
 };
 
 async function runSuccessorElectionRace(t: TestContext, options: SuccessorRaceOptions = {}) {
-  const root = mkdtempSync(join(process.env.WOLLIPOG_SUCCESSOR_FIXTURE_PARENT ?? tmpdir(), "wollipog-provider-home-process-race-"));
+  const root = mkdtempSync(join(process.env.WOLLIPOG_SUCCESSOR_FIXTURE_PARENT ?? tmpdir(), SUCCESSOR_ROOT_PREFIX));
   const home = join(root, "home");
   const staging = join(root, "staging");
   const start = join(root, "start");
@@ -907,17 +919,12 @@ async function runSuccessorElectionRace(t: TestContext, options: SuccessorRaceOp
     const child = state.child;
     if (state.closed) return "closed before the kill";
     const deadline = performance.now() + 5_000;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    try {
-      const cleaned = await Promise.race([
-        options.killTreeForTest ? options.killTreeForTest(child, state.name) : killTreeAndWait(child),
-        new Promise<"timeout">((resolve) => { timer = setTimeout(() => resolve("timeout"), 5_000); }),
-      ]);
-      if (cleaned === "timeout") return "tree kill timed out";
-      if (!cleaned) return "tree termination unproved";
-      return await waitUntil(() => state.closed, Math.max(0, deadline - performance.now()))
-        ? "tree terminated" : "tree terminated but close not observed";
-    } finally { if (timer) clearTimeout(timer); }
+    const cleaned = await boundedTreeKill(options.killTreeForTest
+      ? options.killTreeForTest(child, state.name) : killTreeAndWait(child));
+    if (cleaned === "timeout") return "tree kill timed out";
+    if (!cleaned) return "tree termination unproved";
+    return await waitUntil(() => state.closed, Math.max(0, deadline - performance.now()))
+      ? "tree terminated" : "tree terminated but close not observed";
   }
   try {
     mkdirSync(home, { mode: 0o700 });
@@ -1177,7 +1184,8 @@ function assertSuccessorFailureClosed(error: unknown, expected: RegExp): boolean
   return true;
 }
 
-/** Puts one test's fixture state in a parent it owns, so the test can see what cleanup left behind. */
+/** Puts one test's fixture state in a parent it owns, so the test can see what cleanup left behind.
+ * A fixture root still there after the test is evidence of unproved cleanup, so the parent stays. */
 function ownedSuccessorParent(t: TestContext): string {
   const parent = mkdtempSync(join(tmpdir(), "wollipog-successor-parent-test-"));
   const previous = process.env.WOLLIPOG_SUCCESSOR_FIXTURE_PARENT;
@@ -1185,6 +1193,7 @@ function ownedSuccessorParent(t: TestContext): string {
   t.after(() => {
     if (previous === undefined) delete process.env.WOLLIPOG_SUCCESSOR_FIXTURE_PARENT;
     else process.env.WOLLIPOG_SUCCESSOR_FIXTURE_PARENT = previous;
+    if (readdirSync(parent).some((name) => name.startsWith(SUCCESSOR_ROOT_PREFIX))) return;
     rmSync(parent, { recursive: true, force: true });
   });
   return parent;
@@ -1241,20 +1250,20 @@ const processRuns = (pid: number) => {
   try { process.kill(pid, 0); return true; } catch (error) { return (error as NodeJS.ErrnoException).code !== "ESRCH"; }
 };
 
-/** Really terminates the contender's tree, then has taskkill report `member` as the part it could
- * not terminate, as hosted Windows does (#3391). The production check then has to decide from the
- * member's real liveness. `member` is spawned by the test, which keeps its handle, so this runs on
- * every platform and nothing is signalled by a reported PID. */
-function killReportingMember(child: AgentProcess, member: number, reason: string): Promise<boolean> {
+/** Terminates the contender's tree with the real kill and, only once that proves it gone, asks the
+ * production check again with a taskkill report naming `member` as the part it could not terminate,
+ * as hosted Windows does (#3391). The check then has to decide from the member's real liveness.
+ * `member` is spawned by the test, which keeps its handle, so this runs on every platform and
+ * nothing is signalled by a reported PID. */
+async function killReportingMember(child: AgentProcess, member: number, reason: string): Promise<boolean> {
+  if (!await killTreeAndWait(child)) return false;
   return killWindowsTreeAndWait(child, {
     taskkill(pid, done) {
-      const stderr = `ERROR: The process with PID ${member} (child process of PID ${pid}) could not be terminated.\r\nReason: ${reason}\r\n`;
-      const report = () => done(Object.assign(new Error(`Command failed: taskkill /pid ${pid} /T /F`), { code: 1 }), stderr);
-      if (process.platform === "win32") execFile("taskkill", ["/pid", String(pid), "/T", "/F"], report);
-      else { process.kill(-pid, "SIGKILL"); report(); }
+      done(Object.assign(new Error(`Command failed: taskkill /pid ${pid} /T /F`), { code: 1 }),
+        `ERROR: The process with PID ${member} (child process of PID ${pid}) could not be terminated.\r\nReason: ${reason}\r\n`);
     },
     isRunning: processRuns,
-    settleMs: 3_000,
+    settleMs: 500,
   });
 }
 
@@ -1278,41 +1287,48 @@ test("successor election proves cleanup when taskkill names a member that alread
   assert.deepEqual(readdirSync(parent), [], "proved cleanup reclaims the temporary HOME");
 });
 
-test("successor election retains its evidence and says which cleanup proof is missing", async (t) => {
-  const parent = ownedSuccessorParent(t);
-  const survivor = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
-  const survivorClosed = new Promise<void>((resolve) => survivor.once("close", () => resolve()));
-  let unkilled: AgentProcess | undefined;
-  try {
-    await assert.rejects(runSuccessorElectionRace(t, {
-      fault: "hang-before-ready", readinessMs: 1_000, cleanupGraceMs: 50,
-      killTreeForTest(child, contender) {
-        if (contender === "contender-a") return killReportingMember(child, survivor.pid!, "Access is denied.");
-        unkilled = child;
-        return new Promise(() => {});
-      },
-    }), (error: Error) => {
-      assert.ok(processRuns(survivor.pid!), "the reported member really is still running");
-      assert.match(error.message, /^contender readiness timed out; fixture-owned tree cleanup incomplete; temporary HOME retained; \[/);
-      assert.deepEqual(successorContenders(error).map(({ closed, cleanup }) => ({ closed, cleanup })), [
-        { closed: true, cleanup: "tree termination unproved" },
-        { closed: false, cleanup: "tree kill timed out" },
-      ], "a closed contender is not mistaken for a terminated tree");
-      return true;
-    });
-    const [root, ...others] = readdirSync(parent);
-    assert.ok(root, "the fixture root is retained");
-    assert.deepEqual(others, []);
-    assert.ok(existsSync(join(parent, root, "home")), "the HOME under investigation is retained");
-    assert.equal(JSON.parse(readFileSync(join(parent, root, "contenders.json"), "utf8")).contenders.length, 2);
-  } finally {
-    survivor.kill("SIGKILL");
-    await survivorClosed;
-    if (unkilled) assert.equal(await killTreeAndWait(unkilled), true, "the test reaps the contender it left running");
-    // Retention is already asserted and every process above has closed; only now remove the evidence.
-    rmSync(parent, SUCCESSOR_ROOT_REMOVAL);
-  }
-});
+for (const { peerKill, answer, cleanup } of [
+  { peerKill: "never answers", answer: () => new Promise<boolean>(() => {}), cleanup: "tree kill timed out" },
+  { peerKill: "rejects", answer: () => Promise.reject(new Error("synthetic kill failure")), cleanup: "tree termination unproved" },
+]) {
+  test(`successor election retains its evidence when a member survives and the peer's kill ${peerKill}`, async (t) => {
+    const parent = ownedSuccessorParent(t);
+    const survivor = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+    const survivorClosed = new Promise<boolean>((resolve) => survivor.once("close", () => resolve(true)));
+    let unkilled: AgentProcess | undefined;
+    try {
+      await assert.rejects(runSuccessorElectionRace(t, {
+        fault: "hang-before-ready", readinessMs: 1_000, cleanupGraceMs: 50,
+        killTreeForTest(child, contender) {
+          if (contender === "contender-a") return killReportingMember(child, survivor.pid!, "Access is denied.");
+          unkilled = child;
+          return answer();
+        },
+      }), (error: Error) => {
+        assert.ok(processRuns(survivor.pid!), "the reported member really is still running");
+        assert.match(error.message, /^contender readiness timed out; fixture-owned tree cleanup incomplete; temporary HOME retained; \[/);
+        assert.deepEqual(successorContenders(error).map(({ closed, cleanup }) => ({ closed, cleanup })), [
+          { closed: true, cleanup: "tree termination unproved" },
+          { closed: false, cleanup },
+        ], "a closed contender is not mistaken for a terminated tree");
+        return true;
+      });
+      const [root, ...others] = readdirSync(parent);
+      assert.ok(root, "the fixture root is retained");
+      assert.deepEqual(others, []);
+      assert.ok(existsSync(join(parent, root, "home")), "the HOME under investigation is retained");
+      assert.equal(JSON.parse(readFileSync(join(parent, root, "contenders.json"), "utf8")).contenders.length, 2);
+    } finally {
+      survivor.kill("SIGKILL");
+      const reaped = await Promise.all([
+        boundedTreeKill(survivorClosed), unkilled ? boundedTreeKill(killTreeAndWait(unkilled)) : true,
+      ]);
+      // Without this proof the root stays, like any other unproved cleanup.
+      assert.deepEqual(reaped, [true, true], "the test reaps the processes it left running");
+      for (const name of readdirSync(parent)) rmSync(join(parent, name), SUCCESSOR_ROOT_REMOVAL);
+    }
+  });
+}
 
 // Readiness, the measured race deadline at its ceiling, and forced cleanup.
 test("successor election keeps its result deadline and reaps a stalled publisher", { timeout: 120_000 }, async (t) => {

@@ -133,6 +133,7 @@ test("every named focused test must run and pass exactly once", async () => {
   await assert.rejects(runFocusedValidation({ tests, args: report([ELECTION_TEST], 1) }), /exact focused test must run: successor election bounds/);
   await assert.rejects(runFocusedValidation({ tests, args: report([HUNG_READINESS_TEST], 1) }), /exact focused test must run: the exclusive successor/);
   await assert.rejects(runFocusedValidation({ tests, args: report([ELECTION_TEST, `${HUNG_READINESS_TEST} # SKIP`], 2, 1) }), /exact focused test must run/);
+  await assert.rejects(runFocusedValidation({ tests, args: report([ELECTION_TEST, `wrapper - ${HUNG_READINESS_TEST}`], 2) }), /exact focused test must run/);
   await assert.rejects(runFocusedValidation({ tests, args: report([...tests, "an unrelated test"], 3) }), /unexpected focused result: # tests 2/);
   await assert.rejects(runFocusedValidation({ tests, args: report(tests, 2, 1) }), /unexpected focused result: # pass 2/);
 });

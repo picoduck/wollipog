@@ -94,7 +94,7 @@ only says that the direct child closed:
 | --- | --- | --- |
 | `closed before the kill` | The contender closed before its tree kill started | Yes |
 | `tree terminated` | The kill accounted for the tree and the contender closed | Yes |
-| `tree termination unproved` | The kill could not account for the tree, for example a member still running | No |
+| `tree termination unproved` | The kill failed or could not account for the tree, for example a member still running | No |
 | `tree kill timed out` | The kill gave no answer within the five-second bound | No |
 | `tree terminated but close not observed` | The kill accounted for the tree, but the contender's close never arrived | No |
 
@@ -108,11 +108,12 @@ members taskkill named are still running. In 278 complete Windows Platform Isola
 2026-11-09 to 2026-12-20 the hung-readiness test reached that check in 11 and passed in all 278.
 taskkill had named the contender itself in six and a descendant in five.
 
-Two tests drive forced cleanup through that production check on every platform, with a scripted
-taskkill report about a real process the test spawned. One names a process that has already exited:
-cleanup is proved and the root is removed. The other names one that is still running, and never
-answers for the second contender: the readiness failure stays first, both reasons are reported and
-the root is retained. The other fixture tests use the real tree kill.
+Three tests drive forced cleanup through that production check on every platform. Each first requires
+the real tree kill to succeed, then gives the check a scripted taskkill report about a real process
+the test spawned. One names a process that has already exited: cleanup is proved and the root is
+removed. The others name one that is still running, while the second contender's kill never answers
+or rejects: the readiness failure stays first, each reason is reported and the root is retained. The
+other fixture tests use the real tree kill alone.
 
 ## Five Runs Under Concurrent Load
 
