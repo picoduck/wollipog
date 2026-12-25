@@ -51,6 +51,7 @@ import type { OrchestratorCampaignBehavior, OrchestratorCampaignBehaviorKey } fr
 import { ReviewSessions, type NewReviewSession } from "./review-sessions.js";
 import { DelegatedImageReviews, type NewDelegatedImageReview } from "./delegated-image-reviews.js";
 import { PREREQUISITE_MERGE_WATCH_RUNNER, PullRequestWatches } from "./pull-request-watches.js";
+import { QuestionAnswerers, type SentQuestionAnswer } from "./question-answerers.js";
 import { SessionWaits } from "./session-waits.js";
 import { ReviewSettingsStore, type ReviewPolicyCapture } from "./review-settings.js";
 import { DEFAULT_ORCHESTRATOR_REVIEW_POLICY, ORCHESTRATOR_REVIEW_POLICY_KEYS, parseOrchestratorReviewPolicy } from "@wollipog/protocol";
@@ -6198,6 +6199,7 @@ export class ControlPlaneDb {
   readonly reviewSessions: ReviewSessions;
   readonly delegatedImageReviews: DelegatedImageReviews;
   readonly pullRequestWatches: PullRequestWatches;
+  readonly questionAnswerers: QuestionAnswerers;
   /** The wait_session and wait_pull_request calls in progress (#1280, #4249). In memory: only the
    * owning control plane receives their reports. */
   readonly sessionWaits = new SessionWaits((targetSessionId) => this.sessionStatusOnly(targetSessionId));
@@ -6263,6 +6265,7 @@ export class ControlPlaneDb {
       DelegatedImageReviews.install(db);
       PullRequestWatches.install(db);
       PullRequestWatches.upgrade(db);
+      QuestionAnswerers.install(db);
       ReviewSettingsStore.install(db);
     }
     this.assistantConnections = new AssistantConnections(db);
@@ -6285,6 +6288,7 @@ export class ControlPlaneDb {
     this.delegatedImageReviews = new DelegatedImageReviews(db);
     // Only the owning connection writes watches, so only it may cache their visibility.
     this.pullRequestWatches = new PullRequestWatches(db, !attached);
+    this.questionAnswerers = new QuestionAnswerers(db);
     this.reviewSettings = new ReviewSettingsStore(db);
     this.ingestRollback = hostRebooted && walPath !== null
       ? { settled: new Set(), runnerTails: new Map(), controlPlaneEvents: new Set() }
@@ -6355,6 +6359,21 @@ export class ControlPlaneDb {
   /** Called after an ingest commit advances a session's event epoch, so open dashboards learn it. */
   onEventEpochAdvanced(listener: ((sessionId: string) => void) | null): void {
     this.eventEpochAdvancedListener = listener;
+  }
+
+  private unverifiedAnswererListener: ((sessionId: string, runnerSeq: number | undefined) => void) | null = null;
+
+  /** Called when a stored resolution loses a member the control plane cannot prove (#2605). */
+  onUnverifiedAnswerer(listener: ((sessionId: string, runnerSeq: number | undefined) => void) | null): void {
+    this.unverifiedAnswererListener = listener;
+  }
+
+  /** The payload to insert as the session's next event. Every event row is written through this, so
+   * no path, live or replayed, stores a question's answering member on the runner's word (#2605). */
+  private verifiedEventPayload(sessionId: string, payload: SessionEventPayload, runnerSeq: number | undefined): SessionEventPayload {
+    const verified = this.questionAnswerers.verifyNext(sessionId, payload);
+    if (verified !== payload) this.unverifiedAnswererListener?.(sessionId, runnerSeq);
+    return verified;
   }
 
   /** Sessions whose project_id changed in SQLite and still need runner project-memory sync on
@@ -21174,6 +21193,7 @@ export class ControlPlaneDb {
           `INSERT INTO session_forks (target_session_id, source_session_id, source_turn, created_at)
            VALUES (?, ?, ?, ?)`,
         ).run(snap.id, fork.sourceSessionId, fork.sourceTurn, now);
+        this.questionAnswerers.copyToFork(fork.sourceSessionId, snap.id);
         const launcherUserId = fork.launcherUserId ?? this.sessionLauncherUserId(fork.sourceSessionId);
         if (launcherUserId) this.insertSessionLauncher(snap.id, scope.organizationId, launcherUserId, now);
       }
@@ -31339,6 +31359,8 @@ export class ControlPlaneDb {
     /** When supplied, terminalize and scrub this failed predecessor in the same transaction that
      * publishes its fresh retry identity. */
     dismissCommandId?: string;
+    /** The question answer this command delivers, recorded with it (#2605). */
+    questionAnswer?: SentQuestionAnswer;
     sessionId: string;
     runnerId: string;
     payloadJson: string;
@@ -31399,6 +31421,7 @@ export class ControlPlaneDb {
       );
       const command = this.getSessionPromptCommand(commandId)!;
       dismissPredecessor();
+      if (input.questionAnswer) this.questionAnswerers.record(input.questionAnswer);
       this.db.exec("COMMIT");
       return { command, disposition: "deliverable" };
     } catch (error) {
@@ -33426,6 +33449,7 @@ export class ControlPlaneDb {
     try {
       if (advanceEpoch) this.advanceEventEpochInTransaction(sessionId);
       const seq = this.sessionSeqHighWater(sessionId) + 1;
+      payload = this.verifiedEventPayload(sessionId, payload, options?.runnerSeq);
 
       const info = this.stmt(
           `INSERT INTO session_events (session_id, seq, runner_seq, ts, kind, payload)
@@ -33620,7 +33644,8 @@ export class ControlPlaneDb {
         `INSERT INTO session_events (session_id, seq, runner_seq, ts, kind, payload)
          VALUES (?, ?, ?, ?, ?, ?)`,
       );
-      for (const event of events) {
+      for (const received of events) {
+        const event = { ...received, payload: this.verifiedEventPayload(sessionId, received.payload, received.seq) };
         cpSeq += 1;
         const info = insertEvent.run(
           sessionId,

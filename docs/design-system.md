@@ -2683,9 +2683,13 @@ success check on the chosen ones, free text in quotes, and one faint sentence sa
 relative to the viewer (#2527): "you" only when the viewer answered, otherwise their display name
 from the organization directory, or "another member" when it has none, never a raw user id. The
 runner records the answering member's user id as `answeredByUserId` on that exact
-`question_resolved` (protocol 205). The row reads "Answered at …" until the viewer's identity is
-loaded, and in a shared organization for an answer an older runner or control plane recorded
-without a member; a single-member installation reads "you" either way. Governance decision rows
+`question_resolved` (protocol 205). The control plane keeps its own record of the member it sent for
+each question occurrence (`question_answerers`) and removes the runner's value wherever the two
+disagree or no record exists (#2605), so the row never names a member on the runner's word alone. The
+row reads "Answered at …" until the viewer's identity is loaded, and in a shared organization for an
+answer without a proven member: one from an older runner or control plane, one stored before the
+control plane kept that record, or one two members both submitted; a single-member installation reads
+"you" either way. Governance decision rows
 follow the same rule ("Approved by You", "Denied by Grace Hopper", "Approved by Another Member"),
 and their Decided By fact names the member the same way. The answer is the content-safe
 summary the control plane sends with it, which the runner records as `answers` on that request's

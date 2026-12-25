@@ -2718,6 +2718,8 @@ export class SessionsService {
     // Replayed events took new sequence numbers after a crash: the upsert's new epoch makes open
     // dashboards drop their transcript and recover it again.
     this.db.onEventEpochAdvanced((sessionId) => this.hub.sessionChangedById(sessionId));
+    this.db.onUnverifiedAnswerer((sessionId, runnerSeq) => this.log.warn(JSON.stringify({
+      event: "question_answerer_unverified", sessionId, ...(runnerSeq === undefined ? {} : { runnerSeq }) })));
     // A restart can happen after a prompt reached a runner but before the delivery marker was
     // committed. Automatic retry would risk a duplicate turn, so recovery pauses every such cycle
     // for an explicit human restart and marks the uncertain step failed.
@@ -22634,6 +22636,11 @@ export class SessionsService {
     const answeredByUserId = action === "submit" && actor.kind === "human" && actor.id && !resolvedByParentSessionId
       ? actor.id
       : undefined;
+    // The runner repeats the member on its resolution, so the control plane keeps its own record of
+    // whom it sent for this occurrence and shows nobody the record does not prove (#2605).
+    const sentAnswer = action === "submit" && pending.occurrenceId
+      ? { sessionId, occurrenceId: pending.occurrenceId, requestId, questions: pending.questions ?? [], userId: answeredByUserId ?? null }
+      : undefined;
 
     if ((pending.async || pending.recoveryReason === "provider_restart") && action === "submit") {
       if (!pending.async && pending.ownerToolUseId) {
@@ -22672,6 +22679,7 @@ export class SessionsService {
           command,
           now,
           recoveredQuestionCommandId(sessionId, requestId, pending.recoveryId),
+          sentAnswer,
         );
         if (staged.disposition === "terminal") {
           return fail(
@@ -22711,6 +22719,7 @@ export class SessionsService {
       return ok(this.db.getSession(sessionId)!);
     }
 
+    const forgetSentAnswer = sentAnswer && this.db.questionAnswerers.record(sentAnswer);
     const sent = this.hub.sendToRunner(session.runnerId, {
       type: "answer_question", sessionId, requestId, answers, action,
       ...(pending.occurrenceId ? { occurrenceId: pending.occurrenceId } : {}),
@@ -22720,6 +22729,7 @@ export class SessionsService {
       ...(automaticResponse && action === "dismiss" && actor.kind === "system" ? { automaticResponse } : {}),
     });
     if (!sent) {
+      forgetSentAnswer?.();
       this.recordGovernanceAudit(session, pending, "resolution", "delivery_failed", actor, Date.now(), {
         content: auditContent,
       });

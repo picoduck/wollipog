@@ -97,7 +97,8 @@ export class HistoryPreviewReader {
           span = Math.max(1, Math.floor(span / 2));
           continue;
         }
-        return { events: result.events, eventEpoch, logEpoch: page.logEpoch, throughSeq: page.throughSeq,
+        return { events: this.db.questionAnswerers.verifyPage(sessionId, result.events),
+          eventEpoch, logEpoch: page.logEpoch, throughSeq: page.throughSeq,
           turnStartSeq: start!, nextAfterSeq: page.nextAfterSeq, hasMore: page.hasMore };
       }
     } catch { return null; }
