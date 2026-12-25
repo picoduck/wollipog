@@ -650,7 +650,8 @@ owner/liveness proofs. Shutdown first closes acquisition admission; after provid
 trees have been reaped, it awaits complete release. Unproved release reports false and retains proof.
 
 Content-free `provider_home_worker_operation` logs correlate an epoch/request UUID with method,
-queue wait, operation duration and outcome. `provider_home_worker_unavailable` reports the poisoned
+queue wait, operation duration and outcome. Discovery's repeated admission of a refused HOME is left out
+while it is refused again (see `docs/discovery-probe-worker.md`). `provider_home_worker_unavailable` reports the poisoned
 epoch and fixed reason. Existing checkpoint/release diagnostics remain available. These logs never
 carry HOME paths, provider environment values, manifests or private completion tokens, and logging
 failure cannot change ownership.

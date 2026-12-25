@@ -6,6 +6,7 @@ import { test, type TestContext } from "node:test";
 import type { AgentDefinition } from "@wollipog/protocol";
 import { ProviderHomeLeaseError } from "../provider-home-lease-worker-protocol.js";
 import { providerReadinessObservation } from "../provider-readiness.js";
+import { DiscoveryCoordinator, HOME_RECHECK_DELAYS_MS } from "../discovery-recovery.js";
 import { withCodexVerifications } from "./codex-verifications.js";
 import { discoverAgents, endSignedOutRevalidation, enrichAgentModels, mergeAgents } from "./discover.js";
 
@@ -62,10 +63,13 @@ else if (args[0] === "app-server") {
   const cacheModels = (slug: string) => writeFileSync(join(home, ".codex", "models_cache.json"),
     JSON.stringify({ models: [{ slug, display_name: slug, visibility: "list", supported_reasoning_levels: [] }] }));
   install(); set(); signIn(true);
-  let refusal: Error | undefined;
+  let refusal: Error | undefined, checks = 0; // Of a refused HOME, between passes.
+  /** Makes each admission as part of this coordinator's pass, as the runner does. */
+  let coordinator: DiscoveryCoordinator | undefined;
   /** Runs when an agent's checks are done, and before a launch HOME is inspected. */
   let hooks: { settled?: (agent: string) => unknown; launchHome?: (agent: string) => unknown } = {};
-  const authorize = async ({ id }: AgentDefinition) => {
+  const authorize = (agent: AgentDefinition) => coordinator ? coordinator.admit(agent, {}, {}, () => prepare(agent)) : prepare(agent);
+  const prepare = async ({ id }: AgentDefinition) => {
     if (refusal && id === "codex") throw refusal;
     return { env: { HOME: home, PATH: process.env.PATH! },
       settle: async (proofs: Promise<boolean>[]) => { await Promise.all(proofs); await hooks.settled?.(id); } };
@@ -89,7 +93,9 @@ else if (args[0] === "app-server") {
     await assert.rejects(pass(), /another agent failed/u);
     rmSync(claude);
   };
-  return { command, install, set, signIn, cacheModels, pass, failedPass, refuse: (error?: Error) => { refusal = error; } };
+  const coordinated = (rows: AgentDefinition[]) => coordinator = new DiscoveryCoordinator(async () => { rows.push(await pass()); return [rows.at(-1)!]; },
+    () => {}, (error) => { throw error; }, undefined, (agent) => { checks++; return prepare(agent); });
+  return { command, checks: () => checks, install, set, signIn, cacheModels, pass, failedPass, coordinated, refuse: (error?: Error) => { refusal = error; } };
 }
 
 const facts = (agent: AgentDefinition) => ({ available: agent.available, status: agent.codexAppServer?.status,
@@ -244,4 +250,35 @@ test("a check that finishes after its pass failed proves nothing", posixOnly, as
   codex.set({ versionProbe: "killed" });
   const next = await codex.pass();
   assert.deepEqual([next.available, next.codexAppServer?.revalidation], [false, undefined]);
+});
+
+test("a HOME that is free again does not bring a kept result back without an answer", posixOnly, async (t) => {
+  const codex = fakeCodex(t);
+  const rows: AgentDefinition[] = [];
+  const coordinator = codex.coordinated(rows);
+  t.after(() => coordinator.stop());
+  await coordinator.run();
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  codex.set({ versionProbe: "killed" });
+  await coordinator.run();
+  assert.deepEqual(rows.map((row) => facts(row).kept), [undefined, "probe_failed"]);
+  codex.refuse(new ProviderHomeLeaseError("holder_alive"));
+  await coordinator.run();
+  assert.match(rows[2]!.unavailableReason!, /becomes available again by itself/u);
+  const passAfter = async (ms: number) => {
+    const next = rows.length + 1;
+    t.mock.timers.tick(ms);
+    for (const until = performance.now() + 30_000; rows.length < next || !coordinator.idle;) {
+      assert.ok(performance.now() < until, "no pass was started");
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    return rows.at(-1)!;
+  };
+  // The refused row uses up its own retries first, so that only the HOME check can start the last pass.
+  for (const ms of [2_000, 5_000, 15_000]) assert.match((await passAfter(ms)).unavailableReason!, /becomes available again by itself/u);
+  assert.equal(codex.checks(), 0);
+  codex.refuse();
+  const free = await passAfter(HOME_RECHECK_DELAYS_MS[0]);
+  assert.deepEqual([codex.checks(), rows.length], [1, 7]);
+  assert.deepEqual([free.available, free.codexAppServer?.revalidation], [false, undefined]);
 });

@@ -3,6 +3,7 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { LEASE_WORKER_ERRORS, ProviderHomeLeaseError } from "../provider-home-lease-worker-protocol.js";
 import {
   ACP_REGISTRY_URL,
   discoverRegistryAgents,
@@ -145,6 +146,10 @@ test("installed registry version probes require HOME admission and settle their 
   assert.equal(denied[0]!.available, false);
   assert.match(denied[0]!.unavailableReason!, /HOME ownership/u);
   assert.doesNotMatch(denied[0]!.unavailableReason!, /PRIVATE_REFUSAL/u);
+  const inUse = await registryEntriesToAgents(parseRegistryIndex(installedIndex), ["opencode"], {
+    ...options, authorize: async () => { throw new ProviderHomeLeaseError("holder_alive"); },
+  });
+  assert.equal(inUse[0]!.unavailableReason, `Provider HOME ownership blocked discovery. ${LEASE_WORKER_ERRORS.holder_alive}`);
   await assert.rejects(readFile(marker), { code: "ENOENT" });
   let admitted = false, settled = false;
   const allowed = await registryEntriesToAgents(parseRegistryIndex(installedIndex), ["opencode"], {

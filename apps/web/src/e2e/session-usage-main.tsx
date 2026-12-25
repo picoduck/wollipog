@@ -870,6 +870,9 @@ const client = {
   },
   restart: async () => {
     document.body.dataset.composerAction = "restart";
+    // Why the machine lists the session's agent as unavailable (#3760): the server's 409.
+    const unavailable = params.get("agent-unavailable");
+    if (unavailable) throw new ApiError(`agent '${session.agentId}' is unavailable on runner '${session.runnerId}': ${unavailable}`, 409);
     return { ...session, status: "starting" as const };
   },
   answerQuestion: async () => {

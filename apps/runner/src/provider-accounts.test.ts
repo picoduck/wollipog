@@ -22,6 +22,7 @@ import {
   sessionStoreProviderAccountCooldowns,
   skillReconciliationProviderAccountPlan,
 } from "./provider-accounts.js";
+import { LEASE_WORKER_ERRORS, ProviderHomeLeaseError } from "./provider-home-lease-worker-protocol.js";
 import { SessionStore, type SessionMeta } from "./session-store.js";
 import { unavailableClaudeCode } from "./discovery/claude-code.js";
 
@@ -694,4 +695,24 @@ test("discovery tells the probe which account it is checking, so its billing can
     probe: async (_agent, _env, probed) => { seen.push(probed.id); return "authenticated"; },
   });
   assert.deepEqual(seen, ["work"]);
+});
+
+test("a row without a ready account says which HOME refusal is in the way, without naming the account", async () => {
+  const accounts = [
+    { id: "private-a", label: "Private A", provider: "codex" as const, directory: join(tmpdir(), "fixture-refused-a") },
+    { id: "private-b", label: "Private B", provider: "codex" as const, directory: join(tmpdir(), "fixture-refused-b") },
+  ];
+  const agent = { ...codexAgent, available: true, codexAppServer: { status: "supported" as const, appServerAvailable: true } };
+  const refusals = new Map<string, string>();
+  const statuses = await probeProviderAccountsForDiscovery({ accounts, agents: [agent], usable: () => true, environment: () => ({}),
+    probe: async (_agent, _env, account) => {
+      if (account.id === "private-a") return "unauthenticated";
+      throw new ProviderHomeLeaseError("holder_alive");
+    },
+    failed: (account, error) => refusals.set(account.id, (error as Error).message) });
+  const reason = (row: typeof agent & { unavailableReason?: string }, known = refusals) =>
+    projectProviderAccountDiscoveryReadiness([row], accounts, statuses, () => true, process.platform, known)[0]!.unavailableReason;
+  assert.equal(reason(agent), `A provider account could not be inspected. ${LEASE_WORKER_ERRORS.holder_alive}`);
+  assert.equal(reason({ ...agent, unavailableReason: "The launch account could not be inspected. Why." }), "The launch account could not be inspected. Why.");
+  assert.equal(reason(agent, new Map()), "Provider accounts could not be inspected. Review their setup and ownership details.");
 });

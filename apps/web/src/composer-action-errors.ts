@@ -109,7 +109,15 @@ export function composerActionError(
   }
   const known = knownCause(action, copy, cause, machineName?.trim() || undefined);
   if (known !== null) return { title: copy.title, message: known };
-  return { title: copy.title, message: `${copy.failed} ${copy.next ?? "Try again."}`, ...(detail ? { detail } : {}) };
+  return { title: copy.title, message: `${copy.failed} ${unavailableAgentNext(cause) ?? copy.next ?? "Try again."}`, ...(detail ? { detail } : {}) };
+}
+
+/** What to do when the machine lists the session's agent as unavailable (#3760). Its reason stays behind Show Details. */
+function unavailableAgentNext(cause: unknown): string | undefined {
+  if (!(cause instanceof ApiError) || cause.status !== 409 || !/^agent '.+' is unavailable on runner '.+': /is.test(cause.message)) return undefined;
+  return /becomes available again by itself once that work finishes\.$/i.test(cause.message.trim())
+    ? "Other work is still using its account. The agent becomes available again by itself once that work finishes. Try again then."
+    : "Its agent is unavailable. Show Details says why.";
 }
 
 /** No definite refusal arrived: the request may have reached the machine and done its work. */

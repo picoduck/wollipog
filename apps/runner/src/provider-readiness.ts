@@ -1,5 +1,16 @@
 import type { AgentDefinition, ProviderReadiness } from "@wollipog/protocol";
-import { ProviderHomeLeaseError } from "./provider-home-lease-worker-protocol.js";
+import { ProviderHomeLeaseError, type LeaseWorkerError } from "./provider-home-lease-worker-protocol.js";
+
+/** Other work holds the HOME, so the refusal ends by itself once that work finishes. Every other code
+ * needs a person, a grant, a restart or another account. */
+export function providerHomeInUse(code: LeaseWorkerError): boolean {
+  return code === "holder_alive" || code === "boundary_survivor" || code === "process_survivor" || code === "busy";
+}
+
+/** Why a row is unavailable when its HOME was not admitted. Only a lease refusal has a text that may leave the runner. */
+export function blockedHomeReason(error: unknown, otherwise: string): string {
+  return error instanceof ProviderHomeLeaseError ? `Provider HOME ownership blocked discovery. ${error.message}` : otherwise;
+}
 
 export function providerInstallationState(agent: AgentDefinition): ProviderReadiness["installation"] {
   const capability = agent.codexAppServer ?? agent.claudeCode;
@@ -20,7 +31,7 @@ export function providerReadinessObservation(agent: AgentDefinition, authenticat
   let reason: ProviderReadiness["reason"] = authentication === "authenticated" ? "ready"
     : authentication === "unauthenticated" ? "sign_in_required" : "unknown";
   if (error instanceof ProviderHomeLeaseError) {
-    if (["holder_alive", "boundary_survivor", "process_survivor", "busy"].includes(error.code)) reason = "in_use";
+    if (providerHomeInUse(error.code)) reason = "in_use";
     else if (["profile_not_granted", "profile_changed", "profile_unsupported_control_plane"].includes(error.code)) reason = "restricted";
   }
   return { checkedAt, installation: providerInstallationState(agent), authentication, reason };

@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import { setImmediate } from "node:timers/promises";
 import type { AgentDefinition, CodexAppServerFailure } from "@wollipog/protocol";
 import { probeClaudeCode, applyClaudeAgentEnvironment } from "./discovery/claude-code.js";
 import { DiscoveryCoordinator, DiscoveryRecovery, DISCOVERY_RECOVERY_DELAYS_MS } from "./discovery-recovery.js";
+import { LEASE_WORKER_ERRORS, ProviderHomeLeaseError, type LeaseWorkerError } from "./provider-home-lease-worker-protocol.js";
+import { providerHomeInUse } from "./provider-readiness.js";
 
 const ATTEMPTS = DISCOVERY_RECOVERY_DELAYS_MS.length;
 const LONGEST = Math.max(...DISCOVERY_RECOVERY_DELAYS_MS);
@@ -242,4 +244,231 @@ test("a retry waits for a harness update without using up an attempt", async (t)
   updating = false;
   for (let i = 0; i < 10; i++) { t.mock.timers.tick(LONGEST); await setImmediate(); }
   assert.equal(calls, 1 + ATTEMPTS);
+});
+
+/** Discovery of fake agents, each on its own HOME. `refusal` is what the lease registry answers for a HOME now. */
+function homeFixture(t: TestContext, agents = ["mock"]) {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 0 });
+  const refusal = new Map<string, LeaseWorkerError | Error>();
+  const asked: [time: number, home: string, repeated: boolean][] = [], passes: number[] = [], logs: string[] = [];
+  const state = { rows: [] as AgentDefinition[], open: 0, updating: false,
+    hold: undefined as Promise<void> | undefined, beforePass: undefined as (() => void) | undefined, afterAdmission: undefined as (() => void) | undefined };
+  const prepare = async (agent: AgentDefinition, _env: Record<string, string>, options: { repeated?: boolean }) => {
+    asked.push([Date.now(), agent.id, options.repeated === true]);
+    const answer = refusal.get(agent.id);
+    if (options.repeated) await state.hold;
+    if (answer) throw answer instanceof Error ? answer : new ProviderHomeLeaseError(answer);
+    state.open++;
+    return { settle: async (proofs: Promise<boolean>[]) => { assert.deepEqual(proofs, []); state.open--; } };
+  };
+  const coordinator: DiscoveryCoordinator = new DiscoveryCoordinator(async () => {
+    passes.push(Date.now());
+    state.beforePass?.();
+    const rows = await Promise.all(agents.map(async (id): Promise<AgentDefinition> => {
+      const agent: AgentDefinition = { id, name: id, command: "fake", args: [], env: {}, driver: "acp" };
+      try {
+        await (await coordinator.admit(agent, { HOME: id }, {}, () => prepare(agent, { HOME: id }, {}))).settle([]);
+        return { ...agent, available: true };
+      } catch (error) { return { ...agent, available: false, unavailableReason: (error as Error).message }; }
+    }));
+    state.afterAdmission?.();
+    return state.rows = rows;
+  }, (line) => logs.push(line), () => {}, () => state.updating, prepare);
+  t.after(() => coordinator.stop());
+  return { coordinator, refusal, state, asked, passes,
+    checks: () => asked.filter(([, , repeated]) => repeated).map(([time]) => time / 1_000),
+    logged: () => logs.map((line) => JSON.parse(line) as Record<string, unknown>),
+    advance: async (seconds: number) => { for (let i = 0; i < seconds; i++) { t.mock.timers.tick(1_000); await setImmediate(); } } };
+}
+
+test("a HOME in use is asked for again every 15 seconds, and once it is free one pass brings the agent back", async (t) => {
+  const f = homeFixture(t);
+  f.refusal.set("mock", "boundary_survivor");
+  await f.coordinator.run();
+  assert.equal(f.state.rows[0]!.unavailableReason,
+    `${LEASE_WORKER_ERRORS.boundary_survivor} This agent becomes available again by itself once that work finishes.`);
+  await f.advance(3_600);
+  assert.deepEqual(f.passes, [0], "a survivor that stays for an hour causes no pass");
+  assert.deepEqual(f.checks(), Array.from({ length: 240 }, (_, i) => (i + 1) * 15));
+  assert.deepEqual(f.logged().map(({ state, code, agentId }) => [state, code, agentId]), [["started", "boundary_survivor", "mock"]],
+    "an unchanged refusal is logged once");
+  f.refusal.clear();
+  await f.advance(15);
+  assert.deepEqual(f.passes, [0, 3_615_000]);
+  assert.equal(f.state.rows[0]!.available, true);
+  assert.equal(f.state.open, 0, "every granted admission was released");
+  assert.deepEqual(f.logged().slice(1).map(({ state, refusedChecks }) => [state, refusedChecks]), [["ended", 240]]);
+  await f.advance(600);
+  assert.equal(f.checks().length, 241, "nothing is asked once nothing is in use");
+});
+
+test("a granted check makes nothing available: a survivor that appears before the pass keeps the agent blocked", async (t) => {
+  const f = homeFixture(t);
+  f.refusal.set("mock", "holder_alive");
+  await f.coordinator.run();
+  const blocked = f.state.rows;
+  f.refusal.clear();
+  f.state.beforePass = () => {
+    assert.equal(f.state.rows, blocked, "the granted check changed no row");
+    f.refusal.set("mock", "process_survivor");
+  };
+  await f.advance(15);
+  assert.equal(f.passes.length, 2);
+  assert.equal(f.state.rows[0]!.available, false);
+  assert.match(f.state.rows[0]!.unavailableReason!, /started by an earlier Wollipog runner/u);
+  assert.deepEqual(f.logged().map(({ state, code }) => [state, code]), [["started", "holder_alive"], ["changed", "process_survivor"]]);
+});
+
+for (const [label, during] of [
+  ["free for each check and refused to each pass", ["busy", "busy"]],
+  ["refused with two alternating codes", ["busy", "holder_alive"]],
+] as const) {
+  test(`a HOME ${label} costs at most one pass a minute`, async (t) => {
+    const f = homeFixture(t);
+    f.state.beforePass = () => f.refusal.set("mock", during[0]);
+    f.state.afterAdmission = () => { if (during[0] === during[1]) f.refusal.clear(); else f.refusal.set("mock", during[1]); };
+    await f.coordinator.run();
+    await f.advance(600);
+    assert.deepEqual(f.passes.slice(0, 6), [0, 15_000, 45_000, 105_000, 165_000, 225_000]);
+    f.state.beforePass = f.state.afterAdmission = undefined;
+    f.refusal.clear();
+    await f.advance(60);
+    assert.equal(f.state.rows[0]!.available, true);
+    f.refusal.set("mock", "busy");
+    const at = Date.now();
+    await f.coordinator.run();
+    await f.advance(15);
+    assert.equal(f.checks().at(-1), at / 1_000 + 15, "once the HOME was free, a new refusal starts at 15 seconds");
+  });
+}
+
+test("a newly refused HOME starts at 15 seconds, but two that take turns cannot hold the wait there", async (t) => {
+  const f = homeFixture(t, ["a", "b"]);
+  let turn = 0;
+  f.state.beforePass = () => { f.refusal.clear(); f.refusal.set(turn++ % 2 ? "b" : "a", "busy"); };
+  f.state.afterAdmission = () => f.refusal.clear();
+  await f.coordinator.run();
+  await f.advance(300);
+  assert.deepEqual(f.passes.slice(0, 6), [0, 15_000, 30_000, 60_000, 120_000, 180_000]);
+});
+
+test("a refusal that needs a person is not asked again and promises nothing", async (t) => {
+  const f = homeFixture(t);
+  const codes = (Object.keys(LEASE_WORKER_ERRORS) as LeaseWorkerError[]).filter((code) => !providerHomeInUse(code));
+  for (const code of codes) {
+    f.refusal.set("mock", code);
+    await f.coordinator.run();
+    assert.equal(f.state.rows[0]!.unavailableReason, LEASE_WORKER_ERRORS[code]);
+  }
+  f.refusal.set("mock", new Error("lease queue is full"));
+  await f.coordinator.run();
+  await f.advance(120);
+  assert.deepEqual([f.passes.length, f.checks()], [codes.length + 1, []]);
+});
+
+test("a changed refusal starts one pass, which reports it", async (t) => {
+  const f = homeFixture(t);
+  f.refusal.set("mock", "boundary_survivor");
+  await f.coordinator.run();
+  f.refusal.set("mock", "boundary_unverifiable");
+  await f.advance(120);
+  assert.deepEqual([f.passes, f.checks()], [[0, 15_000], [15]]);
+  assert.equal(f.state.rows[0]!.unavailableReason, LEASE_WORKER_ERRORS.boundary_unverifiable);
+});
+
+test("only one check waits at a time, and an answer that arrives after a new pass or a stop is ignored", async (t) => {
+  const f = homeFixture(t, ["a", "b"]);
+  f.refusal.set("a", "busy").set("b", "busy");
+  await f.coordinator.run();
+  let release!: () => void;
+  f.state.hold = new Promise((resolve) => { release = resolve; });
+  f.refusal.clear();
+  await f.advance(15);
+  assert.deepEqual(f.asked.filter(([, , repeated]) => repeated).map(([, home]) => home), ["a"], "the second HOME waits for the first answer");
+  f.refusal.set("a", "busy").set("b", "busy");
+  await f.coordinator.run();
+  await f.advance(60);
+  assert.equal(f.checks().length, 1, "no further check is queued behind the unanswered one");
+  release(); f.state.hold = undefined;
+  await setImmediate();
+  assert.equal(f.passes.length, 2, "the answer belongs to the earlier pass");
+  assert.equal(f.state.open, 0);
+  f.state.hold = new Promise((resolve) => { release = resolve; });
+  f.refusal.clear();
+  await f.advance(15);
+  assert.equal(f.checks().length, 2);
+  f.coordinator.stop();
+  release();
+  await f.advance(120);
+  assert.deepEqual([f.passes.length, f.checks().length, f.state.open], [2, 2, 0]);
+});
+
+test("checks wait for a harness update, and a failed pass keeps asking", async (t) => {
+  const f = homeFixture(t);
+  f.refusal.set("mock", "busy");
+  f.state.updating = true;
+  await f.coordinator.run();
+  await f.advance(60);
+  assert.deepEqual(f.checks(), []);
+  f.state.updating = false;
+  f.state.afterAdmission = () => { throw new Error("the last step failed"); };
+  f.refusal.clear();
+  await f.advance(15);
+  assert.equal(f.passes.length, 2);
+  assert.equal(f.state.rows[0]!.available, false, "the failed pass published nothing");
+  f.state.afterAdmission = undefined;
+  await f.advance(30);
+  assert.equal(f.passes.length, 3);
+  assert.equal(f.state.rows[0]!.available, true);
+});
+
+test("a failed pass keeps asking for the refusal that its agent still shows, even if it met another one", async (t) => {
+  const f = homeFixture(t);
+  f.refusal.set("mock", "boundary_survivor");
+  await f.coordinator.run();
+  const shown = f.state.rows;
+  f.refusal.set("mock", "boundary_unverifiable");
+  f.state.afterAdmission = () => { throw new Error("the last step failed"); };
+  await f.advance(15);
+  assert.deepEqual([f.passes.length, f.state.rows], [2, shown], "the failed pass published nothing");
+  assert.equal(f.logged().length, 1, "a refusal that no row shows is not logged");
+  f.refusal.clear();
+  f.state.afterAdmission = undefined;
+  await f.advance(30);
+  assert.deepEqual([f.passes, f.state.rows[0]!.available], [[0, 15_000, 45_000], true]);
+});
+
+test("a harness update that starts during a check holds back the next HOME", async (t) => {
+  const f = homeFixture(t, ["a", "b"]);
+  const checked = () => f.asked.filter(([, , repeated]) => repeated).map(([, home]) => home);
+  f.refusal.set("a", "busy").set("b", "busy");
+  await f.coordinator.run();
+  let release!: () => void;
+  f.state.hold = new Promise((resolve) => { release = resolve; });
+  await f.advance(15);
+  f.state.updating = true;
+  release();
+  await f.advance(60);
+  assert.deepEqual(checked(), ["a"]);
+  f.state.updating = false;
+  await f.advance(15);
+  assert.deepEqual(checked(), ["a", "a", "b"]);
+});
+
+test("a pass that a check starts does not renew the retries of a check without an answer", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let passes = 0;
+  const agent = codexRow(lostCheck);
+  const refused = async (): Promise<never> => { throw new ProviderHomeLeaseError("busy"); };
+  // Each check is granted, and each pass is refused again.
+  const coordinator: DiscoveryCoordinator = new DiscoveryCoordinator(async () => {
+    passes++;
+    await assert.rejects(coordinator.admit(agent, {}, {}, refused));
+    return [agent];
+  }, () => {}, (error) => { throw error; }, undefined, async () => ({ settle: async () => {} }));
+  t.after(() => coordinator.stop());
+  await coordinator.run();
+  for (let i = 0; i < 300; i++) { t.mock.timers.tick(1_000); await setImmediate(); }
+  // Passes after 2, 7 and 22 seconds are the retries. The checks add those after 37, 67, 127, 187 and 247.
+  assert.equal(passes, 1 + ATTEMPTS + 5);
 });

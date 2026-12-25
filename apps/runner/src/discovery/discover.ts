@@ -40,7 +40,7 @@ import { probePiRpc, unavailablePiCapabilities } from "./pi-rpc.js";
 import { installationId, launchTargetStillMatches, listWslDistros, resolveInWsl, resolveInWslCandidates, resolveNativeCandidates, resolvedLaunchIdentity, run, type ExecResult, type ResolvedBinary, type ResolvedLaunch } from "./resolve.js";
 import { invalidateStaleNativeInstallation } from "./stale-installation.js";
 import { ProviderHomeLeaseError } from "../provider-home-lease-worker-protocol.js";
-import { providerReadinessObservation } from "../provider-readiness.js";
+import { blockedHomeReason, providerReadinessObservation } from "../provider-readiness.js";
 
 const CONFIGURED_ACP_PROBE_TIMEOUT_MS = 20_000;
 const MAX_CONCURRENT_CONFIGURED_ACP_PROBES = 4;
@@ -100,10 +100,10 @@ export async function probeConfiguredAcpAgent(
       unavailableReason: undefined,
       ...(result.capabilities ? { acp: result.capabilities } : {}),
     };
-  } catch {
+  } catch (error) {
     return { ...agent, env: {}, available: false, unavailableReason: admitted
       ? "The runner could not complete an ACP initialize probe of the configured launch. Rediscover agents to try again."
-      : "Provider HOME ownership could not be established for this configured discovery probe. Preserve lease evidence and check the runner's provider-HOME recovery diagnostics." };
+      : blockedHomeReason(error, "Provider HOME ownership could not be established for this configured discovery probe. Preserve lease evidence and check the runner's provider-HOME recovery diagnostics.") };
   } finally {
     if (authorization) await authorization.settle(processes);
   }
@@ -212,9 +212,13 @@ export async function probeConfiguredPiAgents(
         }
         if (!options.authorize) throw new Error("provider-HOME admission unavailable");
         let launchHomeAdmitted = false;
+        let launchHomeReason = "Set up a managed profile or inspect its ownership details.";
         if (options.authorizeLaunchHome) {
           try { authorization = await options.authorizeLaunchHome(launchAgent, env); launchHomeAdmitted = true; }
-          catch { /* Retain installation capability without inspecting a busy launch HOME. */ }
+          catch (error) {
+            // Retain installation capability without inspecting a busy launch HOME.
+            if (error instanceof ProviderHomeLeaseError) launchHomeReason = error.message;
+          }
         }
         authorization ??= await options.authorize(launchAgent, env);
         const result = await (options.probe ?? probePiRpc)(
@@ -238,17 +242,17 @@ export async function probeConfiguredPiAgents(
           capabilities: result.capabilities,
           piAgentControl: result.piAgentControl,
           unavailableReason: options.authorizeLaunchHome && !launchHomeAdmitted
-            ? "The launch account could not be inspected. Set up a managed profile or inspect its ownership details."
+            ? `The launch account could not be inspected. ${launchHomeReason}`
             : result.unavailableReason,
         };
-      } catch {
+      } catch (error) {
         results[index] = {
           ...agent,
           env: {},
           available: false,
           authStatus: "unknown",
           capabilities: unavailablePiCapabilities(),
-          unavailableReason: "The configured Pi launch environment could not be resolved or probed on this runner.",
+          unavailableReason: blockedHomeReason(error, "The configured Pi launch environment could not be resolved or probed on this runner."),
         };
       } finally {
         await authorization?.settle(options.probe && processes.length === 0 ? [Promise.resolve(false)] : processes);
