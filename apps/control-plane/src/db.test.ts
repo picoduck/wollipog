@@ -8979,6 +8979,69 @@ test("prerelease automation tables migrate provenance and nullable delivery dead
   }
 });
 
+test("upgrading keeps stored automation delivery modes and records never sent for new skips only (#3595)", () => {
+  const root = mkdtempSync(join(tmpdir(), "wollipog-automation-skip-reason-"));
+  const path = join(root, "control-plane.db");
+  const spec: AutomationSpec = {
+    name: "Nightly", cron: "* * * * *", timezone: "UTC", enabled: true,
+    misfirePolicy: { kind: "skip" }, runnerPolicy: { kind: "wait" }, concurrencyPolicy: "skip",
+    limits: { maxCostUsd: 1, maxToolCalls: 10 }, notifications: { pushEvents: [] },
+    action: { kind: "create_session", request: { runnerId: "runner-1", workspaceId: "repo", agentId: "agent-1" } },
+  };
+  const columns = (raw: DatabaseSync) => raw.prepare("PRAGMA table_info(automation_executions)").all()
+    .map((column) => String(column.name));
+  const executions = (db: ControlPlaneDb) => db.listAutomationExecutions("auto-1")
+    .map(({ executionId, status, deliveryMode, skipReason, error }) => ({ executionId, status, deliveryMode, skipReason, error }));
+  const stored = [
+    { executionId: "old-signed-skip", status: "skipped", deliveryMode: "receipted_v53", skipReason: undefined,
+      error: "execution 'old-sent' is still active" },
+    { executionId: "old-expired", status: "expired", deliveryMode: "legacy_at_most_once", skipReason: undefined,
+      error: "The machine is offline" },
+    { executionId: "old-skipped", status: "skipped", deliveryMode: "legacy_at_most_once", skipReason: undefined,
+      error: "misfire policy skipped 3 overdue occurrence(s)" },
+    { executionId: "old-sent", status: "succeeded", deliveryMode: "legacy_at_most_once", skipReason: undefined, error: undefined },
+  ];
+  try {
+    const seeded = ControlPlaneDb.open(path);
+    seeded.createAutomation({ automationId: "auto-1", spec, nextFireAt: 5_000, actor: { kind: "human", id: "owner" }, now: 100 });
+    seeded.close();
+    // The table as the previous release left it, with the rows it wrote.
+    const raw = new DatabaseSync(path);
+    if (columns(raw).includes("skip_reason")) raw.exec("ALTER TABLE automation_executions DROP COLUMN skip_reason");
+    const insert = raw.prepare(`INSERT INTO automation_executions
+      (execution_id, automation_id, idempotency_key, scheduled_for, automation_revision, spec_json, delivery_mode,
+       action_kind, status, actor_kind, actor_id, error, created_at, completed_at)
+      VALUES (?,'auto-1',?,?,1,NULL,?,'create_session',?,'system','automation:auto-1',?,?,?)`);
+    stored.forEach((row, index) => {
+      const at = 4_000 - index * 1_000;
+      insert.run(row.executionId, `auto-1:${at}`, at, row.deliveryMode, row.status, row.error ?? null, at, at);
+    });
+    raw.close();
+
+    for (const attempt of ["the upgrade", "a later restart"]) {
+      const db = ControlPlaneDb.open(path);
+      assert.equal(columns(db.raw()).includes("skip_reason"), true, attempt);
+      assert.deepEqual(executions(db), stored, `${attempt} leaves stored rows as they were`);
+      db.close();
+    }
+
+    const db = ControlPlaneDb.open(path);
+    assert.ok(db.claimAutomationExecution({
+      executionId: "new-skipped", automationId: "auto-1", expectedNextFireAt: 5_000, scheduledFor: 5_000, nextFireAt: 6_000,
+      actionKind: "create_session", status: "skipped", skipReason: "misfire", error: "reworded",
+      actor: { kind: "system", id: "automation:auto-1" }, now: 5_000,
+    }));
+    assert.deepEqual(executions(db), [
+      { executionId: "new-skipped", status: "skipped", deliveryMode: "never_sent", skipReason: "misfire", error: "reworded" },
+      ...stored,
+    ]);
+    assert.equal(db.failInterruptedAutomationExecutions(6_000), 0, "restart recovery ignores a run that was never sent");
+    db.close();
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 /* ----------------------------- Deletion -------------------------------- */
 
 test("deleteSession removes its events (no orphans)", () => {

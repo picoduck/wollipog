@@ -25,7 +25,7 @@ import type {
   GovernanceActor,
   UpdateAutomationRequest,
 } from "@wollipog/protocol";
-import type { AutomationCommandRecord, AutomationTriggerInvocationRecord, ControlPlaneDb } from "./db.js";
+import type { AutomationCommandRecord, AutomationTerminalClaim, AutomationTriggerInvocationRecord, ControlPlaneDb } from "./db.js";
 import type { Hub } from "./hub.js";
 import {
   capabilityConfigError,
@@ -1236,8 +1236,8 @@ export class AutomationsService {
     const plan = duePlan(automation, now);
     const overdue = now - automation.nextFireAt >= MISFIRE_GRACE_MS;
     if (overdue && automation.misfirePolicy.kind === "skip") {
-      return this.claimTerminal(automation, automation.nextFireAt, plan.future, "skipped",
-        `misfire policy skipped ${plan.overflow ? "at least " : ""}${plan.occurrences.length + plan.overflow} overdue occurrence(s)`, now, "misfire_skipped") ? 1 : 0;
+      return this.claimTerminal(automation, automation.nextFireAt, plan.future, { status: "skipped", skipReason: "misfire" },
+        `misfire policy skipped ${plan.overflow ? "at least " : ""}${plan.occurrences.length + plan.overflow} overdue occurrence(s)`, now) ? 1 : 0;
     }
     if (overdue && automation.misfirePolicy.kind === "fire_once") {
       return this.dispatch(automation, automation.nextFireAt, automation.nextFireAt, plan.future, now) ? 1 : 0;
@@ -1274,8 +1274,8 @@ export class AutomationsService {
     const active = this.db.activeAutomationExecution(automation.automationId);
     if (active && automation.concurrencyPolicy === "wait") return false;
     if (active && automation.concurrencyPolicy === "skip") {
-      return this.claimTerminal(automation, expectedNextFireAt, nextFireAt, "skipped",
-        `execution '${active.executionId}' is still active`, now, "concurrency_skipped", scheduledFor);
+      return this.claimTerminal(automation, expectedNextFireAt, nextFireAt, { status: "skipped", skipReason: "concurrency" },
+        `execution '${active.executionId}' is still active`, now, scheduledFor);
     }
     let current = automation;
     if (automation.action.kind === "create_session") {
@@ -1293,8 +1293,8 @@ export class AutomationsService {
         ? current.runnerPolicy.afterMinutes
         : current.runnerPolicy.kind === "alternate" ? current.runnerPolicy.expireAfterMinutes : undefined;
       if (expiry !== undefined && now - expectedNextFireAt >= expiry * 60_000) {
-        const claimed = this.claimTerminal(current, expectedNextFireAt, nextFireAt, "expired", target.error!, now,
-          "execution_status_changed", scheduledFor);
+        const claimed = this.claimTerminal(current, expectedNextFireAt, nextFireAt, { status: "expired" }, target.error!, now,
+          scheduledFor);
         if (claimed) {
           const execution = this.db.listAutomationExecutions(current.automationId, 1)[0]!;
           this.emit(current, execution, "expired");
@@ -1370,7 +1370,7 @@ export class AutomationsService {
     if (active && automation.concurrencyPolicy === "wait") return invocation;
     if (active && automation.concurrencyPolicy === "skip") {
       this.db.claimAutomationTriggerExecution({
-        invocationId: invocation.invocationId, executionId: shortId("axe_"), status: "skipped", actor,
+        invocationId: invocation.invocationId, executionId: shortId("axe_"), status: "skipped", skipReason: "concurrency", actor,
         error: `execution '${active.executionId}' is still active`, now,
       });
       return this.db.getAutomationTriggerInvocation(invocation.invocationId) ?? invocation;
@@ -1421,18 +1421,18 @@ export class AutomationsService {
     automation: AutomationSchedule,
     expectedNextFireAt: number,
     nextFireAt: number,
-    status: "skipped" | "expired",
+    claim: AutomationTerminalClaim,
     error: string,
     now: number,
-    eventKind: "misfire_skipped" | "concurrency_skipped" | "execution_status_changed",
     scheduledFor = expectedNextFireAt,
   ): boolean {
     if (automation.action.kind === "retired") return false;
     return Boolean(this.db.claimAutomationExecution({
       executionId: shortId("axe_"), automationId: automation.automationId, expectedNextFireAt,
-      scheduledFor, nextFireAt, actionKind: automation.action.kind, status,
-      actor: { kind: "system", id: `automation:${automation.automationId}` }, error, eventKind,
-      eventDetail: { status, error, scheduledFor }, now,
+      scheduledFor, nextFireAt, actionKind: automation.action.kind, ...claim,
+      actor: { kind: "system", id: `automation:${automation.automationId}` }, error,
+      eventKind: claim.status === "skipped" ? `${claim.skipReason}_skipped` : "execution_status_changed",
+      eventDetail: { status: claim.status, error, scheduledFor }, now,
     }));
   }
 

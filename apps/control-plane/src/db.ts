@@ -139,6 +139,7 @@ import {
   type AutomationCommandView,
   type AutomationExecution,
   type AutomationExecutionStatus,
+  type AutomationSkipReason,
   type AutomationLatestExecution,
   type AutomationSchedule,
   type AutomationSpec,
@@ -2107,6 +2108,7 @@ CREATE TABLE IF NOT EXISTS automation_executions (
   automation_revision INTEGER NOT NULL DEFAULT 1,
   spec_json          TEXT,
   delivery_mode      TEXT NOT NULL DEFAULT 'legacy_at_most_once',
+  skip_reason        TEXT,
   delivery_plan_json TEXT,
   trigger_delivery_json TEXT,
   action_kind        TEXT NOT NULL CHECK (action_kind IN ('create_session','prompt_session','workflow_run')),
@@ -4621,6 +4623,7 @@ interface AutomationRow {
 interface AutomationExecutionRow {
   execution_id: string; automation_id: string; idempotency_key: string; scheduled_for: number;
   automation_revision: number; spec_json: string | null; delivery_mode: string; delivery_plan_json: string | null;
+  skip_reason: string | null;
   trigger_delivery_json: string | null;
   governance_pause_json: string | null;
   action_kind: AutomationAction["kind"] | "workflow_run"; status: AutomationExecutionStatus;
@@ -5430,6 +5433,12 @@ function backfillLegacyProjects(db: DatabaseSync, now: number): void {
     throw error;
   }
 }
+
+/** An occurrence that ends as it is claimed. No later transition reaches a skipped or expired row, and
+ * none leaves one, so its delivery mode is always `never_sent`. */
+export type AutomationTerminalClaim =
+  | { status: "skipped"; skipReason: AutomationSkipReason }
+  | { status: "expired" };
 
 export interface StageAutomationDeliveryPlanInput {
   executionId: string;
@@ -8041,6 +8050,8 @@ export class ControlPlaneDb {
       ["automation_executions", "automation_revision INTEGER NOT NULL DEFAULT 1"],
       ["automation_executions", "spec_json TEXT"],
       ["automation_executions", "delivery_mode TEXT NOT NULL DEFAULT 'legacy_at_most_once'"],
+      // Additive (#3595): stored skips keep their delivery mode and have no reason, with no backfill.
+      ["automation_executions", "skip_reason TEXT"],
       ["automation_executions", "delivery_plan_json TEXT"],
       ["automation_executions", "trigger_delivery_json TEXT"],
       ["automation_executions", "governance_pause_json TEXT"],
@@ -36372,14 +36383,14 @@ export class ControlPlaneDb {
     scheduledFor: number;
     nextFireAt: number;
     actionKind: AutomationExecution["actionKind"];
-    status: "dispatching" | "skipped" | "expired";
-    deliveryMode?: NonNullable<AutomationExecution["deliveryMode"]>;
     actor: GovernanceActor;
     error?: string;
     eventKind?: AutomationAuditEventKind;
     eventDetail?: AutomationAuditEvent["detail"];
     now: number;
-  }): AutomationExecution | null {
+  } & (AutomationTerminalClaim | {
+    status: "dispatching"; deliveryMode?: "legacy_at_most_once" | "receipted_v53";
+  })): AutomationExecution | null {
     const idempotencyKey = `${input.automationId}:${input.scheduledFor}`;
     this.db.exec("BEGIN IMMEDIATE");
     try {
@@ -36401,11 +36412,13 @@ export class ControlPlaneDb {
       this.stmt(
         `INSERT INTO automation_executions
          (execution_id, automation_id, idempotency_key, scheduled_for, automation_revision, spec_json,
-          delivery_mode, action_kind, status, actor_kind, actor_id, error, created_at, completed_at)
-         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+          delivery_mode, skip_reason, action_kind, status, actor_kind, actor_id, error, created_at, completed_at)
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
       ).run(
         input.executionId, input.automationId, idempotencyKey, input.scheduledFor,
-        schedule.revision, JSON.stringify(specSnapshot), input.deliveryMode ?? "legacy_at_most_once", input.actionKind,
+        schedule.revision, JSON.stringify(specSnapshot),
+        input.status === "dispatching" ? input.deliveryMode ?? "legacy_at_most_once" : "never_sent",
+        input.status === "skipped" ? input.skipReason : null, input.actionKind,
         input.status, input.actor.kind, input.actor.id ?? null, input.error ?? null, input.now, terminal,
       );
       this.stmt("DELETE FROM automation_resolution_waits WHERE automation_id=? AND scheduled_for=?")
@@ -36426,11 +36439,10 @@ export class ControlPlaneDb {
   claimAutomationTriggerExecution(input: {
     invocationId: string;
     executionId: string;
-    status: "dispatching" | "skipped" | "expired";
     actor: GovernanceActor;
     error?: string;
     now: number;
-  }): AutomationExecution | null {
+  } & (AutomationTerminalClaim | { status: "dispatching" })): AutomationExecution | null {
     this.db.exec("BEGIN IMMEDIATE");
     let existingExecutionId: string | null = null;
     try {
@@ -36467,11 +36479,12 @@ export class ControlPlaneDb {
         this.stmt(
           `INSERT INTO automation_executions
            (execution_id,automation_id,idempotency_key,scheduled_for,automation_revision,spec_json,
-            trigger_delivery_json,delivery_mode,action_kind,status,actor_kind,actor_id,error,created_at,completed_at)
-           VALUES (?,?,?,?,?,?,?,'receipted_v53',?,?,?,?,?,?,?)`,
+            trigger_delivery_json,delivery_mode,skip_reason,action_kind,status,actor_kind,actor_id,error,created_at,completed_at)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
         ).run(input.executionId, row.automation_id, idempotencyKey, scheduledFor, row.automation_revision,
           input.status === "dispatching" || !row.delivery_metadata_json ? row.spec_json : null,
-          row.delivery_metadata_json,
+          row.delivery_metadata_json, input.status === "dispatching" ? "receipted_v53" : "never_sent",
+          input.status === "skipped" ? input.skipReason : null,
           specSnapshot.action.kind, input.status, input.actor.kind,
           input.actor.id ?? null, input.error ?? null, input.now, terminal);
         const invocationState: AutomationTriggerInvocationState = input.status === "dispatching"
@@ -37199,6 +37212,7 @@ export class ControlPlaneDb {
         governancePause: JSON.parse(row.governance_pause_json) as AutomationExecution["governancePause"],
       } : {}),
       deliveryMode: row.delivery_mode as NonNullable<AutomationExecution["deliveryMode"]>,
+      ...(row.skip_reason ? { skipReason: row.skip_reason as AutomationSkipReason } : {}),
       actor: { kind: row.actor_kind, ...(row.actor_id ? { id: row.actor_id } : {}) },
       ...(row.runner_id ? { runnerId: row.runner_id } : {}),
       ...(row.session_id ? { sessionId: row.session_id } : {}),

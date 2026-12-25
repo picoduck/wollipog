@@ -1144,8 +1144,8 @@ function historyRuns(): AutomationExecution[] {
         step("cmd_b", { ordinal: 1, state: "completed", attemptCount: 2 }),
       ],
     }),
-    // A skip and an expiry are claimed without a delivery mode, which the control plane stores as
-    // legacy (CR-1.1), though nothing was sent.
+    // A control plane before #3595 claims a skip and an expiry without a delivery mode, which it
+    // stores as legacy (CR-1.1), though nothing was sent. Those rows keep that value after an upgrade.
     run("skipped", {
       executionId: "axe_skipped", idempotencyKey: "automation-a:skipped", sessionId: undefined, deliveryMode: "legacy_at_most_once",
       scheduledFor: chicago(-2, 2), createdAt: chicago(-2, 2), startedAt: undefined, completedAt: undefined,
@@ -1401,6 +1401,39 @@ test("Run Details says why a run was skipped or expired, names a signed delivery
   } finally {
     await legacy.unmount();
   }
+}));
+
+test("a run recorded as never sent reads the same as an older control plane's, from its skip reason and not its message (#3595)", () => withRunClock(async () => {
+  const older = historyRuns();
+  older.push(run("skipped", {
+    executionId: "axe_missed", idempotencyKey: "automation-a:missed", sessionId: undefined, deliveryMode: "legacy_at_most_once",
+    scheduledFor: chicago(-4, 2), createdAt: chicago(-4, 2), startedAt: undefined, completedAt: undefined,
+    error: "misfire policy skipped 3 overdue occurrence(s)",
+  }));
+  const reasons: Record<string, AutomationExecution["skipReason"]> = { axe_skipped: "concurrency", axe_missed: "misfire" };
+  const current = older.map((execution): AutomationExecution =>
+    execution.status === "skipped"
+      ? { ...execution, deliveryMode: "never_sent", skipReason: reasons[execution.executionId], error: "reworded by a later release" }
+      : execution.status === "expired" ? { ...execution, deliveryMode: "never_sent" } : execution);
+  const rendered = async (executions: AutomationExecution[]) => {
+    const view = await mount({ view: route("automation-a"), items: [automation("automation-a", "Nightly Sweep")], executions: { "automation-a": executions } });
+    try {
+      const table = view.body.querySelector("table.automation-runs")!.textContent;
+      const details: Array<[string, string | null]> = [];
+      for (const executionId of ["axe_skipped", "axe_missed", "axe_expired"]) {
+        const dialog = await openRunDetails(view.body, executionId);
+        details.push([executionId, dialog.textContent]);
+        await click(buttonNamed(dialog, "Done"));
+      }
+      return { table, details };
+    } finally {
+      await view.unmount();
+    }
+  };
+  const before = await rendered(older);
+  assert.match(before.table ?? "", /Skipped because the last run was still going\./);
+  assert.match(before.table ?? "", /Skipped because its scheduled time was missed\./);
+  assert.deepEqual(await rendered(current), before);
 }));
 
 test("at 390px Run Details opens from a run's ⋯ sheet, and the run keeps its reason on its second line", () => withRunClock(async () => {

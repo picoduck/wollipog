@@ -194,6 +194,29 @@ The additive `governance_pause_json` column preserves the original SQLite status
 pause rows use its legacy `failed` terminal slot and project as `ceiling_paused` on authenticated
 reads and in the status audit event. No table rebuild or historical-row backfill is needed.
 
+### Skipped and expired runs
+
+An occurrence is skipped or expires as it is claimed, before any command is prepared, so its receipt
+records that nothing was sent. `GET /api/automations/:id` returns two fields for it:
+
+- `deliveryMode` is `never_sent` for every skipped and expired run, scheduled or signed. A run that
+  was claimed for delivery is `receipted_v53`, including one that failed because its runner stayed
+  unreachable: that runner may already have accepted it. `legacy_at_most_once` marks runs sent before
+  delivery receipts existed.
+- `skipReason` is present only on a skipped run: `concurrency` when an earlier run was still active,
+  or `misfire` when its scheduled time was missed. Run History takes its sentence from this field.
+
+**Mixed versions.** Both are additive and need no protocol version: runners never receive them, and
+the scheduler acts on the delivery mode only of runs that are still active. The nullable
+`skip_reason` column needs no table rebuild, and an older control plane can open the upgraded
+database after a rollback. Runs stored before the upgrade are not rewritten: a skipped or expired
+run keeps `legacy_at_most_once` (or `receipted_v53` when a signed trigger claimed it) and has no
+`skipReason`, so a client must not infer from either value alone that such a run was sent. Read
+`status` first. Against an older control plane, or for those rows, the dashboard still reads a
+skip's cause from its message. A dashboard that predates these fields ignores `skipReason`, reads the
+message, which is unchanged, and shows no delivery notice for `never_sent`. Clients must tolerate
+delivery modes and skip reasons they don't know; the dashboard shows an unknown reason as "Skipped."
+
 ### Delivery guarantee
 
 The control plane persists the exact session command, digest, selected runner, downstream resource
