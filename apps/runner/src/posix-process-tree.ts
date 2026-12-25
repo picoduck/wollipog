@@ -801,6 +801,8 @@ export class PosixProcessBoundary {
     private readonly scanner: PosixMarkerScanner = markerScanner,
     private readonly containment?: LinuxCgroupBoundary,
   ) {
+    // No close event will come without a root, so the monitor may release it after a failed search.
+    this.rootClosed = rootPid === 0 && !containment;
     boundaries.add(this);
     if (testRuntime) return;
     if (!containment) {
@@ -1024,8 +1026,13 @@ export class PosixProcessBoundary {
       // A shared monitor read may have started before the close event. Ownership release always
       // gets a fresh post-close process table, and a superseded scan with live/marked work must
       // never certify emptiness without another marker pass.
-      const { table, supersededWithLiveWork } = await this.refreshFresh();
-      if (supersededWithLiveWork || liveOwned(this.owned, table).length > 0 || this.hasInaccessibleTrackedPid(table)) {
+      const occupied = async (): Promise<boolean> => {
+        const { table, supersededWithLiveWork } = await this.refreshFresh();
+        return supersededWithLiveWork || liveOwned(this.owned, table).length > 0 || this.hasInaccessibleTrackedPid(table);
+      };
+      // Without a root, only the marker names the processes, and one scan can miss a process that
+      // hands over to a child meanwhile. Ask twice, as terminate() does.
+      if (await occupied() || (this.rootPid === 0 && await occupied())) {
         if (!this.testRuntime) syncMonitor(resetBackoff);
         return false;
       }
@@ -1316,9 +1323,5 @@ export function releaseEmptyPosixProcessBoundaries(owner: object): Promise<boole
 export async function terminatePosixProcessesByMarker(marker: string): Promise<boolean> {
   if (process.platform === "win32") return true;
   const boundary = new PosixProcessBoundary(0, undefined, marker, undefined, worktreeMarkerScanner);
-  const gone = await boundary.terminate();
-  // Nothing else closes a boundary that has no root process. Closing it lets the monitor release it
-  // once a scan finds it empty; until then it stays registered for shutdown.
-  if (!gone) void boundary.releaseIfEmpty();
-  return gone;
+  return boundary.terminate();
 }

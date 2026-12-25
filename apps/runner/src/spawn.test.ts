@@ -15,7 +15,7 @@ import { resolveExecutionIsolation } from "./execution-isolation.js";
 import { WSL_BWRAP_LAUNCHER_PATH } from "./wsl-bwrap-launcher.js";
 import { captureLiveProcess, runFixtureCleanup, terminateOriginalProcess, waitForOriginalProcessToStop, type PosixProcessIdentity } from "../test-support/posix-process.js";
 import { encodeWindowsJobSpec, materializeWindowsJobLauncher, WINDOWS_JOB_CACHE_HELPERS, WINDOWS_JOB_LAUNCHER, windowsJobCacheRoot } from "./windows-job.js";
-import { extendOwnedProcessTree, listPosixProcesses, ownsPosixRootProcessGroup, parsePosixProcessTable, PosixMarkerScanner, posixMonitorStateForTest, terminatePosixProcessesByMarker, WORKTREE_DESCENDANT_MARKER_ENV } from "./posix-process-tree.js";
+import { extendOwnedProcessTree, listPosixProcesses, ownsPosixRootProcessGroup, parsePosixProcessTable, PosixMarkerScanner, posixMonitorStateForTest, terminatePosixProcessBoundaries, terminatePosixProcessesByMarker, WORKTREE_DESCENDANT_MARKER_ENV } from "./posix-process-tree.js";
 
 const windowsJobTestCacheRoot = mkdtempSync(path.join(os.tmpdir(), "wollipog-windows-job-suite-"));
 const windowsJobLauncherPath = materializeWindowsJobLauncher(windowsJobTestCacheRoot);
@@ -1278,15 +1278,16 @@ test("a durable worktree marker reclaims an escaped descendant after its provide
   assert.equal(await waitForOriginalProcessToStop(escapedIdentity), undefined, "startup-style marker recovery stops it");
 });
 
-test("a failed marker search is forgotten once its processes are gone, and not before", {
+const monitored = () => posixMonitorStateForTest().scheduled;
+const monitorStopped = async () => {
+  for (let attempt = 0; attempt < 150 && monitored(); attempt++) await delay(100);
+  return !monitored();
+};
+
+test("a failed marker search is released after its processes are gone", {
   skip: process.platform === "win32",
   timeout: 60_000,
 }, async (t) => {
-  const monitored = () => posixMonitorStateForTest().scheduled;
-  const monitorStopped = async () => {
-    for (let attempt = 0; attempt < 150 && monitored(); attempt++) await delay(100);
-    return !monitored();
-  };
   assert.equal(await monitorStopped(), true, "no earlier test left a boundary behind");
 
   let failing = false;
@@ -1320,6 +1321,39 @@ test("a failed marker search is forgotten once its processes are gone, and not b
     await exited;
     assert.equal(await monitorStopped(), true, `the records are released after ${ending}`);
   }
+});
+
+test("a failed marker search is released even if a shutdown sweep retried it and failed too", {
+  skip: process.platform === "win32",
+  timeout: 60_000,
+}, async (t) => {
+  assert.equal(await monitorStopped(), true, "no earlier test left a boundary behind");
+  let scans = 0;
+  let failRetry!: (error: Error) => void;
+  t.mock.method(PosixMarkerScanner.prototype, "snapshot", async () => {
+    scans += 1;
+    if (scans === 1) throw new Error("the search cannot read the process table");
+    if (scans === 2) return new Promise((_, reject) => { failRetry = reject; });
+    return { table: new Map(), markedProcessIds: new Map() };
+  });
+
+  const search = terminatePosixProcessesByMarker(randomUUID());
+  // The search registered its boundary last.
+  const sweep = () => terminatePosixProcessBoundaries().at(-1);
+  const first = sweep();
+  let retry: Promise<boolean> | undefined;
+  // Sweep again as soon as the first attempt has ended, before its caller learns the result.
+  const sweepAgain = (tries: number): void => {
+    const attempt = sweep();
+    if (attempt !== first) retry = attempt;
+    else if (tries > 0) queueMicrotask(() => sweepAgain(tries - 1));
+  };
+  queueMicrotask(() => sweepAgain(1_000));
+  assert.equal(await search, false);
+  assert.ok(retry, "the sweep retried before the search returned");
+  failRetry(new Error("the sweep cannot read the process table"));
+  assert.equal(await retry, false);
+  assert.equal(await monitorStopped(), true, "the record is released once scans succeed");
 });
 
 test("session disposal reaps a grandchild that creates a new POSIX session and its descendant", {
