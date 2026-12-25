@@ -16,6 +16,7 @@ import {
   PiRpcTransportError,
 } from "../pi-rpc-peer.js";
 import { runContextCommand } from "../context-command.js";
+import { piToolKind, piToolTitle } from "../external/parse.js";
 import {
   commandTargetsManagedWorktree,
   MANAGED_WORKTREE_UNINSPECTABLE_REFUSAL,
@@ -167,7 +168,8 @@ export class PiRpcDriver implements Driver {
   private currentThinkingStreamed = false;
   private streamedAgentResponse = false;
   private messageSeq = 0;
-  private readonly toolCalls = new Set<string>();
+  /** This turn's tool calls by id, as last stated: the Pi tool name ("" when Pi gave none) and title. */
+  private readonly toolCalls = new Map<string, { name: string; title: string }>();
   private readonly pendingQuestions = new Map<string, PendingPiQuestion>();
   private readonly pendingPermissions = new Map<string, PendingPiPermission>();
   private readonly forkedSessionFiles = new Map<string, string>();
@@ -802,15 +804,12 @@ export class PiRpcDriver implements Driver {
       this.cb.onEvent({ kind: "agent_thought", text: update.delta, messageId });
     } else if (update.type === "toolcall_start") {
       const id = string(update.id);
-      if (!id) return;
-      this.toolCalls.add(id);
-      this.cb.onEvent({
-        kind: "tool_call",
-        toolCallId: id,
-        title: string(update.toolName) ?? "Pi Tool",
-        toolKind: string(update.toolName),
-        status: "pending",
-      });
+      // A call already stated by its execution start has the fuller title.
+      if (!id || this.toolCalls.has(id)) return;
+      const name = string(update.toolName) ?? "";
+      const title = piToolTitle(name, {});
+      this.toolCalls.set(id, { name, title });
+      this.cb.onEvent({ kind: "tool_call", toolCallId: id, title, toolKind: piToolKind(name), status: "pending" });
     } else if (update.type === "toolcall_delta") {
       const id = string(update.id) ?? string(object(update.toolCall)?.id);
       if (id && typeof update.delta === "string") {
@@ -845,13 +844,18 @@ export class PiRpcDriver implements Driver {
   private onToolStart(event: Json): void {
     const id = string(event.toolCallId);
     if (!id) return;
-    const title = string(event.toolName) ?? "Pi Tool";
+    const known = this.toolCalls.get(id);
+    const name = string(event.toolName) ?? known?.name ?? "";
+    const described = piToolTitle(name, object(event.args) ?? {});
+    // Arguments that describe nothing never replace a title that already names a command or path.
+    const title = known?.name === name && described === piToolTitle(name, {}) ? known.title : described;
+    this.toolCalls.set(id, { name, title });
     const text = boundedText(event.args);
-    if (this.toolCalls.has(id)) {
+    if (known?.name === name) {
       this.cb.onEvent({ kind: "tool_call_update", toolCallId: id, title, status: "in_progress", text });
     } else {
-      this.toolCalls.add(id);
-      this.cb.onEvent({ kind: "tool_call", toolCallId: id, title, toolKind: string(event.toolName), status: "in_progress", text });
+      // Only a tool_call carries a kind, so a call announced without its name is stated again.
+      this.cb.onEvent({ kind: "tool_call", toolCallId: id, title, toolKind: piToolKind(name), status: "in_progress", text });
     }
   }
 

@@ -64,6 +64,29 @@ test("a delivered async question answer starts fresh turn progress", () => {
   assert.equal(progress.currentOperation?.title, "Patch");
 });
 
+test("the working indicator names a live Pi command, in a session whose earlier turn logged raw Pi names (#3592)", () => {
+  seq = 0;
+  const events = [
+    event({ kind: "user_message", text: "Build" }, 1_000),
+    event({ kind: "tool_call", toolCallId: "old", title: "bash", toolKind: "bash", status: "pending" }, 1_100),
+    event({ kind: "tool_call_update", toolCallId: "old", title: "bash", status: "in_progress" }, 1_200),
+  ];
+  const old = derive(events)!;
+  assert.deepEqual([old.currentOperation?.title, old.currentOperation?.toolKind], ["bash", "bash"]);
+  events.push(
+    event({ kind: "tool_call_update", toolCallId: "old", status: "completed" }, 1_300),
+    event({ kind: "user_message", text: "Test" }, 2_000),
+    event({ kind: "tool_call", toolCallId: "first", title: "bash", toolKind: "execute", status: "pending" }, 2_100),
+    event({ kind: "tool_call_update", toolCallId: "first", title: "npm test", status: "in_progress" }, 2_200),
+    event({ kind: "tool_call_update", toolCallId: "first", status: "completed" }, 2_300),
+    event({ kind: "tool_call", toolCallId: "second", title: "bash", toolKind: "execute", status: "pending" }, 2_400),
+    event({ kind: "tool_call_update", toolCallId: "second", title: "npm run lint", status: "in_progress" }, 2_500),
+  );
+  const progress = derive(events)!;
+  assert.deepEqual([progress.currentOperation?.title, progress.currentOperation?.toolKind], ["npm run lint", "execute"]);
+  assert.equal(progress.completedTools, 1, "only this turn's finished call counts");
+});
+
 test("retry churn groups only consecutive failures with identical identity and unchanged output", () => {
   seq = 0;
   const events = [

@@ -533,7 +533,9 @@ function piBlocks(content: unknown): Record<string, unknown>[] {
     : [];
 }
 
-function piToolKind(name: string): string | undefined {
+/** The standard kind of a Pi tool, for imported transcripts and live turns (drivers/pi-rpc.ts) alike.
+ * A tool Pi does not ship has none, so clients show it with the generic tool icon. */
+export function piToolKind(name: string): string | undefined {
   if (/^(read|ls)$/iu.test(name)) return "read";
   if (/^(edit|write)$/iu.test(name)) return "edit";
   if (/^(find|grep|search)$/iu.test(name)) return "search";
@@ -542,7 +544,7 @@ function piToolKind(name: string): string | undefined {
   return undefined;
 }
 
-function piToolTitle(name: string, args: Record<string, unknown>): string {
+export function piToolTitle(name: string, args: Record<string, unknown>): string {
   const command = asString(args.command);
   if (command) return clip(command, TITLE_CLIP);
   const path = asString(args.path) || asString(args.file_path) || asString(args.query) || asString(args.pattern);

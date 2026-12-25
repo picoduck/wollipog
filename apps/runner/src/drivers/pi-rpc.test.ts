@@ -15,6 +15,7 @@ import {
   PI_SECURITY_REQUEST_TITLE,
   PI_SHELL_APPROVAL_ALLOW,
 } from "../pi-agent-control-extension.js";
+import { parsePiTranscript } from "../external/parse.js";
 import { PiRpcDriver } from "./pi-rpc.js";
 import type { DriverCallbacks, DriverOptions } from "./driver.js";
 
@@ -211,7 +212,106 @@ test("Pi RPC tool-only stages do not emit empty assistant messages", async (t) =
   assert.equal(await driver.prompt("use a tool"), "end_turn");
   assert.equal(events.some((event) => event.kind === "agent_message"), false);
   assert.equal(events.some((event) => event.kind === "agent_response_completed"), false);
-  assert.equal(events.some((event) => event.kind === "tool_call"), true);
+  assert.deepEqual(statedTool(events, "tool-only"), { title: "true", toolKind: "execute", status: "completed" });
+});
+
+type ToolArgs = Record<string, unknown>;
+
+/** The call as a client shows it after replaying these events: a later title or kind replaces an
+ * earlier one, and an event without one keeps it (apps/web/src/timeline.ts). */
+function statedTool(events: SessionEventPayload[], id: string) {
+  let stated: { title?: string; toolKind?: string; status?: string } = {};
+  for (const event of events) {
+    if ((event.kind !== "tool_call" && event.kind !== "tool_call_update") || event.toolCallId !== id) continue;
+    stated = {
+      title: event.title || stated.title,
+      toolKind: (event.kind === "tool_call" ? event.toolKind : undefined) ?? stated.toolKind,
+      status: event.status,
+    };
+  }
+  return stated;
+}
+
+const callStart = (id: string, toolName?: string) =>
+  ({ type: "message_update", assistantMessageEvent: { type: "toolcall_start", contentIndex: 0, id, toolName } });
+const executionStart = (id: string, toolName?: string, args?: ToolArgs) =>
+  ({ type: "tool_execution_start", toolCallId: id, toolName, args });
+const executionEnd = (id: string) =>
+  ({ type: "tool_execution_end", toolCallId: id, result: { content: [] }, isError: false });
+
+function liveEvents(...records: object[]): SessionEventPayload[] {
+  const events: SessionEventPayload[] = [];
+  const driver = new PiRpcDriver(options(), callbacks(events));
+  for (const record of records) (driver as any).onRpcEvent(record);
+  driver.dispose();
+  return events;
+}
+
+/** The same call as Pi's own transcript records it, read by the import parser. */
+function importedTool(name: string, args: ToolArgs) {
+  const call = parsePiTranscript([
+    { type: "session", version: 1, id: "import", cwd: "/repo" },
+    { type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "call", name, arguments: args }] } },
+  ].map((entry) => JSON.stringify(entry)).join("\n")).find((event) => event.kind === "tool_call");
+  assert.ok(call);
+  return { title: call.title, toolKind: call.toolKind };
+}
+
+test("a live Pi tool call has the kind and title its import has, from both Pi event shapes (#3592)", () => {
+  const calls: Array<[name: string, args: ToolArgs, title: string, kind: string | undefined]> = [
+    ["bash", { command: "npm test" }, "npm test", "execute"],
+    ["shell", { command: "ls -la" }, "ls -la", "execute"],
+    ["read", { path: "/repo/src/a.ts" }, "read: /repo/src/a.ts", "read"],
+    ["ls", { path: "/repo/src" }, "ls: /repo/src", "read"],
+    ["edit", { path: "/repo/src/a.ts", edits: [] }, "edit: /repo/src/a.ts", "edit"],
+    ["write", { file_path: "/repo/src/b.ts", content: "b" }, "write: /repo/src/b.ts", "edit"],
+    ["grep", { pattern: "TODO" }, "grep: TODO", "search"],
+    ["find", { pattern: "*.ts" }, "find: *.ts", "search"],
+    ["fetch", { url: "https://example.com" }, "fetch", "fetch"],
+    ["deploy_preview", { target: "staging" }, "deploy_preview", undefined],
+    ["deploy_preview", {}, "deploy_preview", undefined],
+  ];
+  for (const [name, args, title, toolKind] of calls) {
+    assert.deepEqual(importedTool(name, args), { title, toolKind }, `${name}: import`);
+
+    const announced = liveEvents(callStart("call", name), executionStart("call", name, args), executionEnd("call"));
+    assert.deepEqual(announced[0], { kind: "tool_call", toolCallId: "call", title: name, toolKind, status: "pending" },
+      `${name}: the announcement has its kind before its arguments arrive`);
+    assert.equal(announced.filter((event) => event.kind === "tool_call").length, 1, `${name}: stated once`);
+    assert.deepEqual(statedTool(announced, "call"), { title, toolKind, status: "completed" }, `${name}: announced`);
+
+    assert.deepEqual(liveEvents(executionStart("call", name, args)), [{
+      kind: "tool_call", toolCallId: "call", title, toolKind, status: "in_progress", text: JSON.stringify(args),
+    }], `${name}: execution only`);
+  }
+});
+
+test("a live Pi title clips a long command exactly as its import does (#3592)", () => {
+  const command = `printf ${"x".repeat(400)}`;
+  const live = statedTool(liveEvents(callStart("call", "bash"), executionStart("call", "bash", { command })), "call");
+  assert.equal(live.title, importedTool("bash", { command }).title);
+  assert.ok(live.title!.length < command.length);
+});
+
+test("a later Pi event never puts back a barer title or loses a known kind (#3592)", () => {
+  const args = { path: "/repo/src/a.ts" };
+  const known = { title: "read: /repo/src/a.ts", toolKind: "read", status: "in_progress" };
+
+  const late = liveEvents(executionStart("call", "read", args), callStart("call", "read"));
+  assert.deepEqual(statedTool(late, "call"), known, "a late announcement restates nothing");
+  assert.equal(late.length, 1);
+
+  assert.deepEqual(statedTool(liveEvents(
+    callStart("call", "read"), executionStart("call", "read", args), executionStart("call", "read"),
+  ), "call"), known, "a repeated start without arguments keeps the path");
+  assert.deepEqual(statedTool(liveEvents(
+    callStart("call", "read"), executionStart("call", undefined, args),
+  ), "call"), known, "an execution that omits the name uses the announced one");
+  assert.deepEqual(statedTool(liveEvents(
+    callStart("call"), executionStart("call", "read", args),
+  ), "call"), known, "an announcement without a name takes its kind from the execution");
+  assert.deepEqual(statedTool(liveEvents(executionStart("call")), "call"),
+    { title: "Pi Tool", toolKind: undefined, status: "in_progress" }, "a call Pi never names");
 });
 
 test("Pi RPC correlates extension dialogs to durable Wollipog questions", async (t) => {
