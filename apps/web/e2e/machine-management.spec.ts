@@ -1,4 +1,5 @@
 import { expect, test } from "@playwright/test";
+import { expectFullyInViewport, expectNoHorizontalOverflow, expectPageNoHorizontalOverflow, expectTouchTargets } from "./layout-invariants.js";
 import { expectCenteredState } from "./page-state.js";
 
 const recoveryGeometry = (notice: HTMLElement) => {
@@ -1733,6 +1734,14 @@ test.describe("the Machines list and detail on a touch phone", () => {
   });
 });
 
+/** A host name long enough that the detail's meta line has to truncate (#2988). */
+const LONG_HOST = "design-workstation-in-the-third-floor-studio.corp.example.com";
+
+type MachineChanges = Parameters<typeof window.__WOLLIPOG_MACHINE_E2E__.updateMachine>[0];
+/** Changes the open fixture machine in place, as a runner's own report would. */
+const updateMachine = (page: import("@playwright/test").Page, changes: MachineChanges) =>
+  page.evaluate((next) => window.__WOLLIPOG_MACHINE_E2E__.updateMachine(next), changes);
+
 /** The detail's meta line and every control in its title row and the app bar (#2988). */
 const headerGeometry = (page: import("@playwright/test").Page) => page.evaluate(() => {
   const meta = document.querySelector<HTMLElement>(".machine-detail-meta")!;
@@ -1768,12 +1777,11 @@ for (const width of [320, 390]) {
     test.use({ viewport: { width, height: 800 }, hasTouch: true, isMobile: true });
 
     test("the meta line truncates on one line, keeps the OS's own casing, and every app bar control is 44px (#2988)", async ({ page }) => {
-      await page.evaluate(() => window.__WOLLIPOG_MACHINE_E2E__
-        .setRunnerHostname("design-workstation-in-the-third-floor-studio.corp.example.com"));
+      await updateMachine(page, { runner: { hostname: LONG_HOST } });
       await machineRow(page).click();
       await expect(page.locator(".detail-bar")).toContainText("Design Workstation");
       const geometry = await headerGeometry(page);
-      expect(geometry.metaText).toEqual(["Native Runner", "design-workstation-in-the-third-floor-studio.corp.example.com", "Windows"]);
+      expect(geometry.metaText).toEqual(["Native Runner", LONG_HOST, "Windows"]);
       expect(geometry.metaTransforms.every((transform) => transform === "none"), geometry.metaTransforms.join()).toBe(true);
       expect(geometry.metaLines).toBe(1);
       expect(geometry.metaRight).toBeLessThanOrEqual(width + 0.5);
@@ -1799,6 +1807,239 @@ for (const width of [320, 390]) {
       await confirmation.getByRole("button", { name: "Back to More Actions" }).click();
       await expect(page.getByRole("menu", { name: "Machine Actions" })).toBeVisible();
     });
+  });
+}
+
+/** Each operating system a runner reports, and the one name a person reads for it (#266). */
+const OPERATING_SYSTEMS = [["linux", "Linux"], ["windows", "Windows"], ["macos", "macOS"]] as const;
+const LONG_MACHINE_NAME = "Design Workstation in the Third-Floor Studio Beside the Print Room";
+
+/** The meta line's kind and OS as drawn, beside the Machine actions they once stretched to match (#266). */
+const machineLabels = (page: import("@playwright/test").Page) => page.evaluate(() => {
+  const box = (element: Element) => {
+    const { left, right, top, bottom, height } = element.getBoundingClientRect();
+    return { left, right, top, bottom, height, middle: (top + bottom) / 2 };
+  };
+  const facts = [...document.querySelectorAll<HTMLElement>(".machine-detail-meta > li")];
+  return {
+    middles: facts.map((fact) => box(fact).middle),
+    labels: facts.filter((fact) => fact.matches('[data-fact="kind"], [data-fact="os"]')).map((fact) => {
+      const text = fact.querySelector("span")!;
+      const painted = [fact, text].map((element) => getComputedStyle(element));
+      return {
+        // `innerText` is what is drawn: unlike `textContent` it has `text-transform` applied.
+        text: fact.innerText.trim(),
+        tooltip: fact.title,
+        ...box(fact),
+        lineHeight: Number.parseFloat(painted[1]!.lineHeight),
+        cut: text.scrollWidth > text.clientWidth || text.scrollHeight > text.clientHeight,
+        framed: painted.some((style) => style.borderStyle !== "none" || style.boxShadow !== "none" || style.backgroundColor !== "rgba(0, 0, 0, 0)"),
+        interactive: fact.tabIndex >= 0 || fact.closest("button, a") !== null || fact.querySelector("button, a, [tabindex]") !== null,
+      };
+    }),
+    actions: [...document.querySelectorAll<HTMLElement>(".detail-bar button, .machine-detail-title-row button, .machine-detail > .notice .notice-actions button")]
+      .filter((action) => action.getClientRects().length > 0)
+      .map((action) => ({ name: action.getAttribute("aria-label") ?? action.innerText.trim(), ...box(action) })),
+  };
+});
+
+/**
+ * What covers or clips `target` where a person sees or taps it: the points of a 2px grid over its box,
+ * or over the 44px square round its centre, that hit something else. A square's rounded corners don't count.
+ */
+const missedPoints = (target: import("@playwright/test").Locator, area: "box" | "44px target") => target.evaluate((element, square) => {
+  const box = element.getBoundingClientRect();
+  const [middleX, middleY] = [box.left + box.width / 2, box.top + box.height / 2];
+  const [left, right, top, bottom] = square
+    ? [middleX - 22, middleX + 21, middleY - 22, middleY + 21] : [box.left + 1, box.right - 1, box.top + 1, box.bottom - 1];
+  const steps = (from: number, to: number) => [...Array.from({ length: Math.ceil((to - from) / 2) }, (_, step) => from + step * 2), to];
+  return steps(left, right).flatMap((x) => steps(top, bottom)
+    .filter((y) => !(square && Math.abs(x - middleX) > 14 && Math.abs(y - middleY) > 14))
+    .filter((y) => !element.contains(document.elementFromPoint(x, y)))
+    .map((y) => `${Math.round(x - middleX)},${Math.round(y - middleY)}`));
+}, area === "44px target");
+
+/** A tap anywhere in each control's 44px target lands on it: nothing clips or covers it. */
+async function expectTapsLand(controls: import("@playwright/test").Locator) {
+  await expect(controls).not.toHaveCount(0);
+  for (const control of await controls.all()) {
+    await control.scrollIntoViewIfNeeded();
+    expect(await missedPoints(control, "44px target"), "points of the 44px target that miss, from its centre").toEqual([]);
+  }
+}
+
+/**
+ * The glyphs `text` really paints: the pixels that change when only its glyphs are left out, so no
+ * stripe, underline or backdrop passes for them, and no opacity, filter or mask hides them unnoticed.
+ * Returns their strongest contrast with what is behind them, how far they stop short of the box's left
+ * and right edges, and how much of the height the font gives these words is missing.
+ */
+async function paintedGlyphs(text: import("@playwright/test").Locator) {
+  const drawn = await text.screenshot({ animations: "disabled" });
+  const blank = await text.screenshot({
+    animations: "disabled", style: ".machine-detail-meta span { -webkit-text-fill-color: transparent !important; }",
+  });
+  return text.evaluate(async (element, shots) => {
+    const [withGlyphs, without] = await Promise.all(shots.map(async (data) => {
+      const image = new Image();
+      image.src = `data:image/png;base64,${data}`;
+      await image.decode();
+      const { width, height } = image;
+      const context = Object.assign(document.createElement("canvas"), { width, height }).getContext("2d")!;
+      context.drawImage(image, 0, 0);
+      const pixels = context.getImageData(0, 0, width, height).data;
+      const luminances = Array.from({ length: width * height }, (_, pixel) => [0.2126, 0.7152, 0.0722].reduce((sum, weight, channel) => {
+        const value = pixels[pixel * 4 + channel]! / 255;
+        return sum + weight * (value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4);
+      }, 0));
+      return { width, luminances };
+    }));
+    const { width, luminances } = withGlyphs!;
+    const contrasts = luminances.map((luminance, pixel) => {
+      const behind = without!.luminances[pixel]!;
+      return (Math.max(luminance, behind) + 0.05) / (Math.min(luminance, behind) + 0.05);
+    });
+    const inked = contrasts.flatMap((contrast, pixel) => contrast >= 2 ? [pixel] : []);
+    const [columns, rows] = [inked.map((pixel) => pixel % width), inked.map((pixel) => Math.floor(pixel / width))];
+    const ruler = document.createElement("canvas").getContext("2d")!;
+    ruler.font = getComputedStyle(element).font;
+    const words = ruler.measureText((element as HTMLElement).innerText);
+    return {
+      contrast: Math.max(...contrasts),
+      left: Math.min(...columns),
+      right: width - 1 - Math.max(...columns),
+      missingHeight: words.actualBoundingBoxAscent + words.actualBoundingBoxDescent - (Math.max(...rows) - Math.min(...rows) + 1),
+    };
+  }, [drawn, blank].map((shot) => shot.toString("base64")));
+}
+
+/** The kind and OS read exactly `names`, one text line tall, as plain facts apart from every action. */
+async function expectCompactLabels(page: import("@playwright/test").Page, names: string[]) {
+  await expect.poll(async () => (await machineLabels(page)).labels.map((label) => label.text)).toEqual(names);
+  const { labels, actions, middles } = await machineLabels(page);
+  expect(actions.length, "there are Machine actions to compare with").toBeGreaterThan(0);
+  const facts = page.getByRole("list", { name: "Machine Details" });
+  for (const label of labels) {
+    const fact = facts.getByRole("listitem", { name: label.text, exact: true });
+    await expect(fact, "assistive technology reads the visible name").toHaveCount(1);
+    // The text itself, since the line clips what its facts push past its end and a fact clips its text.
+    const text = fact.locator("span");
+    await expectFullyInViewport(text, label.text);
+    expect(await missedPoints(text, "box"), `points of ${label.text} that something covers, from its centre`).toEqual([]);
+    const glyphs = await paintedGlyphs(text);
+    expect(glyphs.contrast, `${label.text} is painted readably`).toBeGreaterThanOrEqual(4.5);
+    expect(Math.max(glyphs.left, glyphs.right), `${label.text} is painted from end to end`).toBeLessThanOrEqual(3);
+    expect(glyphs.missingHeight, `${label.text} is painted from top to bottom`).toBeLessThanOrEqual(2);
+    expect(label.tooltip).toBe(label.text);
+    expect(label.cut, `${label.text} is drawn whole`).toBe(false);
+    expect(label.height, `${label.text} takes its text's own height`).toBeCloseTo(label.lineHeight, 0);
+    expect(label.framed, `${label.text} has no control's border, fill or shadow`).toBe(false);
+    expect(label.interactive, `${label.text} is not a control`).toBe(false);
+    for (const action of actions) {
+      expect(label.height, `${label.text} is not stretched to ${action.name}`).toBeLessThan(action.height * 0.75);
+      expect(label.bottom <= action.top || label.top >= action.bottom, `${label.text} is off ${action.name}'s row`).toBe(true);
+    }
+  }
+  for (const middle of middles) expect(middle, "the facts share one centre line").toBeCloseTo(middles[0]!, 0);
+}
+
+for (const viewport of [{ width: 320, height: 640 }, { width: 390, height: 844 }]) {
+  test.describe(`operating system and SSH labels on a ${viewport.width}px touch phone (#266)`, () => {
+    test.use({ viewport, hasTouch: true, isMobile: true });
+
+    for (const kind of ["Native Runner", "SSH"]) {
+      test(`${kind} beside Linux, Windows and macOS stays one text line, in its own casing, under 44px actions`, async ({ page }) => {
+        if (kind === "SSH") await page.goto("/machine-management-e2e.html?ssh=online");
+        const row = machineRow(page);
+        const rowKind = row.locator(".machine-row-meta > span").first();
+        await expect(rowKind).toHaveText(kind, { useInnerText: true });
+        expect((await rowKind.boundingBox())!.height, "the list row's kind is one text line").toBeLessThan(24);
+        await updateMachine(page, { runner: { hostname: LONG_HOST }, box: { sshTarget: `operator@${LONG_HOST}` } });
+        await row.click();
+
+        const bar = page.locator(".detail-bar");
+        for (const [os, name] of OPERATING_SYSTEMS) {
+          await updateMachine(page, { runner: { os, displayName: LONG_MACHINE_NAME } });
+          await expect(bar).toContainText(LONG_MACHINE_NAME);
+          await expectCompactLabels(page, [kind, name]);
+          await expectPageNoHorizontalOverflow(page);
+          await expectNoHorizontalOverflow(page.locator(".master-detail-detail"), "The machine detail");
+        }
+        await expectTouchTargets(bar, "button");
+        await expectTapsLand(bar.getByRole("button"));
+        for (const action of await bar.getByRole("button").all()) await expectFullyInViewport(action, "The detail bar's action");
+
+        // Rediscover and Manage are the menu's Rediscover Agents and Settings… (#2988).
+        await bar.getByRole("button", { name: "Machine Actions" }).click();
+        const menu = page.getByRole("menu", { name: "Machine Actions" });
+        for (const name of ["Settings…", "Rediscover Agents"]) await expect(menu.getByRole("menuitem", { name, exact: true })).toBeVisible();
+        // The sheet slides in, and its rows measure a hair under 44px while it moves.
+        await page.evaluate(() => Promise.all(document.getAnimations().map((animation) => animation.finished.catch(() => undefined))));
+        await expectTouchTargets(menu, "[role=menuitem]");
+        await expectTapsLand(menu.getByRole("menuitem"));
+
+        await menu.getByRole("menuitem", { name: "Connection Details…" }).click();
+        const details = page.getByRole("dialog", { name: "Connection Details" });
+        const fact = (label: string) => details.locator("dt", { hasText: new RegExp(`^${label}$`) }).locator("+ dd");
+        await expect(fact("Connection")).toHaveText(kind, { useInnerText: true });
+        for (const [os, name] of OPERATING_SYSTEMS) {
+          await updateMachine(page, { runner: { os } });
+          await expect(fact("Operating System")).toHaveText(name, { useInnerText: true });
+        }
+      });
+    }
+
+    test("an action row that wraps under a long name leaves the labels compact and its targets apart", async ({ page }) => {
+      await page.goto("/machine-management-e2e.html?ssh=ended");
+      await updateMachine(page, {
+        runner: { os: "linux", displayName: LONG_MACHINE_NAME },
+        box: { sshTarget: `operator@${LONG_HOST}`, runnerDataLayout: "legacy", legacyDataAccountStatus: "unclaimed" },
+      });
+      await machineRow(page, LONG_MACHINE_NAME).click();
+      const actions = machineNotice(page).locator(".notice-actions");
+      await expect(actions.getByRole("button")).toHaveText(["Reconnect", "Adopt Legacy Data…", "Connection Details…"]);
+      const tops = await actions.getByRole("button").evaluateAll((buttons) => buttons.map((button) => Math.round(button.getBoundingClientRect().top)));
+      expect(new Set(tops).size, "the action row wraps").toBeGreaterThan(1);
+      await expectCompactLabels(page, ["SSH", "Linux"]);
+      await expectTouchTargets(actions, "button");
+      await expectTapsLand(actions.getByRole("button"));
+      for (const action of await actions.getByRole("button").all()) await expectFullyInViewport(action, "The notice's action");
+      await expectPageNoHorizontalOverflow(page);
+      await expectNoHorizontalOverflow(page.locator(".master-detail-detail"), "The machine detail");
+    });
+  });
+}
+
+for (const kind of ["Native Runner", "SSH"]) {
+  test(`at 1440px ${kind} and each operating system sit on one compact line under an aligned title row (#266)`, async ({ page }) => {
+    await page.setViewportSize({ width: 1440, height: 900 });
+    if (kind === "SSH") await page.goto(`/machine-management-e2e.html?ssh=online&${DESIGN_WORKSTATION}`);
+    for (const [os, name] of OPERATING_SYSTEMS) {
+      await updateMachine(page, { runner: { os, displayName: LONG_MACHINE_NAME } });
+      await expect(page.getByRole("heading", { name: LONG_MACHINE_NAME })).toBeVisible();
+      await expectCompactLabels(page, [kind, name]);
+    }
+    const head = await page.locator(".machine-detail-head").evaluate((element) => {
+      const rect = (target: Element) => target.getBoundingClientRect();
+      const middle = (target: Element) => (rect(target).top + rect(target).bottom) / 2;
+      const row = element.querySelector(".machine-detail-title-row")!;
+      const meta = element.querySelector(".machine-detail-meta")!;
+      return {
+        rowHeight: rect(row).height,
+        actionHeights: [...row.querySelectorAll("button")].map((button) => rect(button).height),
+        offCentre: [...row.children].map((child) => Math.abs(middle(child) - middle(row))),
+        metaInset: rect(meta).left - rect(row).left,
+        metaGap: rect(meta).top - rect(row).bottom,
+      };
+    });
+    expect(head.actionHeights).toHaveLength(2);
+    expect(head.rowHeight, "the title row is no taller than its actions").toBe(Math.max(...head.actionHeights));
+    for (const offset of head.offCentre) expect(offset, "the name, badge and actions share one centre line").toBeLessThanOrEqual(1);
+    expect(head.metaInset, "the facts start where the name does").toBe(0);
+    expect(head.metaGap).toBeGreaterThanOrEqual(0);
+    expect(head.metaGap).toBeLessThanOrEqual(8);
+    await expectPageNoHorizontalOverflow(page);
+    await expectNoHorizontalOverflow(page.locator(".master-detail-detail"), "The machine detail");
   });
 }
 

@@ -1148,8 +1148,8 @@ declare global {
       setRunnerStatus(status: RunnerView["status"]): void;
       /** Fails every cached usage read until called with false (#4353). */
       setUsageReadFailure(failing: boolean): void;
-      /** A host name long enough that the detail's meta line has to truncate (#2988). */
-      setRunnerHostname(hostname: string): void;
+      /** Changes Design Workstation's facts, and its SSH box's where it has one: its name, host or OS (#2988, #266). */
+      updateMachine(changes: { runner?: Partial<RunnerView>; box?: Partial<BoxView> }): void;
       restoreIdentity(): void;
       /** Drops the connection and keeps it down: the list shows its last-known rows (#2985). */
       disconnect(): void;
@@ -1463,10 +1463,15 @@ window.__WOLLIPOG_MACHINE_E2E__ = {
     if (status === "offline") runner.lastSeen = Date.now() - 4 * 60_000;
     socket?.push({ type: "runner_upsert", runner: structuredClone(runner) });
   },
-  setRunnerHostname: (hostname) => {
-    if (!runner) return;
-    runner.hostname = hostname;
-    socket?.push({ type: "runner_upsert", runner: structuredClone(runner) });
+  updateMachine: (changes) => {
+    if (runner && changes.runner) {
+      Object.assign(runner, changes.runner);
+      socket?.push({ type: "runner_upsert", runner: structuredClone(runner) });
+    }
+    if (box && changes.box) {
+      Object.assign(box, changes.box);
+      socket?.push({ type: "box_upsert", box: structuredClone(box) });
+    }
   },
   restoreIdentity: () => { identityFails = false; },
   disconnect: () => {
