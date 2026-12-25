@@ -174,6 +174,7 @@ import {
   waitForLaunchRegistration,
 } from "./launch-registration-wait.js";
 import { AgentControlFifoRelays, agentControlFifoRelayBase } from "./agent-control-fifo-relay.js";
+import { currentNetworkNamespace } from "./browser-preflight.js";
 import {
   projectOrchestratorPresetForPeer,
   stripOrchestratorLaunchArgs,
@@ -1553,6 +1554,7 @@ const sessions: SessionManager = new SessionManager(() => {}, log, store, config
           ? { onAntigravityMcp: (server) => { antigravityMcp = server; } } : {}),
         executionIsolationMode: config.executionIsolation.mode,
         ...providerRelay,
+        commandNetwork: { namespace: currentNetworkNamespace(), sessionNetwork: config.executionIsolation.network },
         orchestratorProjectPaths: config.workspaces.map((workspace) => workspace.path),
         assistantProxy: assistantProxies,
         assistantConfigDir: claudeHookHost.configDir,
@@ -4456,6 +4458,8 @@ function handleCommand(msg: ControlPlaneToRunner): void {
               allowInsecureTransport, registerCredential: registerAgentControlCredential,
               executionIsolationMode: config.executionIsolation.mode,
               ...providerRelay,
+              // Codex's own configuration governs a TUI's approvals, so its boundary stays unrecorded.
+              commandNetwork: { namespace: currentNetworkNamespace() },
               orchestratorProjectPaths: config.workspaces.map((workspace) => workspace.path),
               assistantProxy: assistantProxies,
               assistantConfigDir: claudeHookHost.configDir,

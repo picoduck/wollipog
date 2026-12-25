@@ -56,6 +56,7 @@ import {
 } from "./orchestrator-preset.js";
 import { claudeHookSettingsPath, provisionClaudeHooks, resetClaudeGuardState } from "./hook-settings.js";
 import { PI_ORCHESTRATOR_PRESET_TOOLS_ENV, PI_SECURITY_REQUEST_NONCE_ENV } from "./pi-agent-control-extension.js";
+import { RUNNER_NETWORK_NAMESPACE_ENV, SESSION_NETWORK_ENV } from "./browser-preflight.js";
 import { WSL_AGENT_CONTROL_PRIVATE_DIR } from "./wsl-agent-control.js";
 
 function spec(driver: SessionLaunchSpec["driver"] = "codex"): SessionLaunchSpec {
@@ -1249,6 +1250,34 @@ test("provider mode hands the session's FIFO channel to the CLI only (#3270)", (
     provisionAgentControl(fileMode, { ...control, executionIsolationMode: "bwrap" }, () => {}, host);
     assert.equal(fileMode.env[AGENT_CONTROL_RELAY_FIFO_ENV], undefined);
     assert.equal(fileMode.env[AGENT_CONTROL_RELAY_KEY_ENV], undefined);
+  } finally {
+    removeAgentControlFiles("s_agent", root);
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a launch tells its commands about their network, and a relaunch keeps no stale fact (#3367)", () => {
+  const root = mkdtempSync(join(tmpdir(), "wollipog-command-network-"));
+  try {
+    const host: AgentControlHost = {
+      isSea: true, execPath: "/opt/wollipog-runner", execArgv: [], configDir: root, platform: "linux",
+    };
+    const control = {
+      controlPlaneUrl: "ws://127.0.0.1:4317/runner",
+      controlPlaneProtocolVersion: PROTOCOL_VERSION,
+      executionIsolationMode: "bwrap" as const,
+    };
+    const launch = spec("codex-app-server");
+    const facts = () => [launch.env[RUNNER_NETWORK_NAMESPACE_ENV], launch.env[SESSION_NETWORK_ENV]];
+    provisionAgentControl(launch, { ...control, commandNetwork: { namespace: "net:[1]", sessionNetwork: "deny" } }, () => {}, host);
+    assert.deepEqual(facts(), ["net:[1]", "deny"]);
+    // A native Agent TUI records no session network: the session's permission mode does not govern it.
+    provisionAgentControl(launch, { ...control, commandNetwork: { namespace: "net:[2]" } }, () => {}, host);
+    assert.deepEqual(facts(), ["net:[2]", undefined]);
+    provisionAgentControl(launch, { ...control, commandNetwork: { sessionNetwork: "inherit" } }, () => {}, host);
+    assert.deepEqual(facts(), [undefined, "inherit"]);
+    provisionAgentControl(launch, control, () => {}, host);
+    assert.deepEqual(facts(), [undefined, undefined]);
   } finally {
     removeAgentControlFiles("s_agent", root);
     rmSync(root, { recursive: true, force: true });

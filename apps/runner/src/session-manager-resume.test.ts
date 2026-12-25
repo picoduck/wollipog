@@ -8056,6 +8056,7 @@ test("artifact preference refresh reaches the next provider launch and resume wi
     for (let i = 0; i < 100 && !h.prompts.length; i++) await shortDelay();
     assert.deepEqual(h.prompts, ["first task"]);
     assert.match(h.launches[0]!.options.artifactGuidance!, /Manual/);
+    assert.match(h.launches[0]!.options.artifactGuidance!, /\[Wollipog Browser Guidance\] .*browser preflight --port/, "a Codex worker learns of the preflight (#3367)");
     h.manager.setArtifactUploads("resume-session", "external_hosting");
     assert.match(h.launches[0]!.options.artifactGuidance!, /Manual/, "active driver instructions are unchanged");
     h.manager.stop("resume-session");

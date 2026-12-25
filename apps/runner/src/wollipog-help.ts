@@ -1,6 +1,7 @@
 import { hostAdminUsage } from "./host-admin-cli.js";
 import { serviceUsage } from "./service-cli.js";
 import { profileRootUsage } from "./provider-profile-root-cli.js";
+import { browserPreflightHelp } from "./browser-preflight.js";
 
 export interface HelpResponse {
   ok: boolean;
@@ -26,6 +27,7 @@ export function rootHelp(): string {
     "  worktree            Create, attach, select, and discard session worktrees",
     "  branch create-temporary --request-id <id> --branch <name> --head <sha> [--json]",
     "  artifact            Attach an image file to a session without passing its bytes through the model",
+    "  browser preflight   Check whether this command can reach a local app before a browser capture",
     "  automation          Propose, inspect, and create an automation with human approval",
     "  location-switch     Ask your person to continue a task in its repository's Project Location",
     "  decision            Request, read, consume, execute, reconcile, and withdraw typed workflow decisions",
@@ -57,7 +59,7 @@ export function rootHelp(): string {
     "  wollipog admin runner-credential rotate --runner RUNNER_ID --output ./runner.token",
     "  wollipog service uninstall  # preserves data by default",
     "",
-    "Topics: init, doctor, update, pair, service, profile-root, admin, session, worktree, artifact, automation, decision, campaign, pr, review",
+    "Topics: init, doctor, update, pair, service, profile-root, admin, session, worktree, artifact, browser, automation, decision, campaign, pr, review",
     "Run `wollipog help <topic>` for complete commands and options. Help is always text; operational commands use --json for stable machine-readable output.",
   ].join("\n");
 }
@@ -347,6 +349,8 @@ function helpForTopic(topic: string): string | null {
     case "artifact":
     case "artifacts":
       return artifactHelp();
+    case "browser":
+      return browserPreflightHelp();
     case "issue-closure":
       return issueClosureHelp();
     case "automation":
@@ -378,6 +382,7 @@ export function resolveHelp(args: string[]): HelpResponse | null {
   const helpAt = (index: number) => args[index] === "--help" || args[index] === "-h";
   const aliasHelpFlag = (["init", "update", "doctor"].includes(args[0] ?? "") && helpAt(1))
     || (args[0] === "pair" && (helpAt(1) || (["create", "list", "revoke", "url"].includes(args[1] ?? "") && helpAt(2))))
+    || (args[0] === "browser" && args.slice(1).some((arg) => arg === "--help" || arg === "-h"))
     || (args[0] === "pr" && (helpAt(1) || (["wait", "closures"].includes(args[1] ?? "") && args.slice(2).some((arg) => arg === "--help" || arg === "-h"))));
   if (!helpCommand && !rootHelpFlag && !aliasHelpFlag) return null;
 

@@ -7,7 +7,7 @@ import { writeFileSync } from "node:fs";
 import net from "node:net";
 import { join } from "node:path";
 
-const [controlPlanePort, relayPort, unixSocket, fifoDirectory, temporaryDirectory] = process.argv.slice(2);
+const [controlPlanePort, relayPort, unixSocket, fifoDirectory, temporaryDirectory, closedPort] = process.argv.slice(2);
 
 const connect = (options) => new Promise((resolve) => {
   const socket = net.connect(options);
@@ -28,9 +28,9 @@ const write = (path) => {
 // Under the seccomp filter Node cannot identify a socketpair stdout (getsockopt is refused) and
 // silently discards what it writes there, and spawnSync's pipes are socketpairs. A shell command
 // substitution reads through a real pipe, as Codex's own command runner and a shell script do.
-const cli = (env) => {
+const cli = (env, command = "session list --json") => {
   const result = spawnSync("/bin/sh", ["-c",
-    'out=$("$WOLLIPOG_CLI" session list --json 2>&1); status=$?; printf "%s\\n%s" "$status" "$out"'],
+    `out=$("$WOLLIPOG_CLI" ${command} 2>&1); status=$?; printf "%s\\n%s" "$status" "$out"`],
   { env, encoding: "utf8", timeout: 60000 });
   const newline = result.stdout.indexOf("\n");
   return { status: Number(result.stdout.slice(0, newline)), stdout: result.stdout.slice(newline + 1), stderr: result.stderr };
@@ -42,6 +42,10 @@ delete withoutFifo.WOLLIPOG_AGENT_CONTROL_RELAY_FIFO;
 process.stdout.write(JSON.stringify({
   cli: cli(process.env),
   cliOverLoopbackRelay: cli(withoutFifo),
+  // #3367: the control plane stands in for a running app, the closed port for a stopped one.
+  preflightRunningApp: cli(process.env, `browser preflight --port ${controlPlanePort} --json`),
+  preflightStoppedApp: cli(process.env, `browser preflight --port ${closedPort} --json`),
+  preflightWithoutSession: cli(withoutFifo, `browser preflight --port ${controlPlanePort} --json`),
   controlPlane: await connect({ host: "127.0.0.1", port: Number(controlPlanePort) }),
   loopbackRelay: await connect({ host: "127.0.0.1", port: Number(relayPort) }),
   unixSocket: await connect({ path: unixSocket }),

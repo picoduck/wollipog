@@ -145,6 +145,53 @@ the CLI. It names `attach_session_artifact` when the session has its `wollipog` 
 otherwise says that file attachment is unavailable. A CLI call that still meets `EPERM` names the
 sandbox as the cause and points to the MCP tools.
 
+### Browser Preflight
+
+A browser capture of a local app fails in the same sandbox with `connect EPERM`, which reads like an
+app that is not running (#3367). `wollipog browser preflight --port <port>` tells the cases apart
+before a capture starts. It opens a TCP connection to `127.0.0.1` and `::1` on each named port (at
+most eight), sends nothing, accepts no other host, and changes no permission, setting or network.
+
+It has to run inside the boundary it describes, so it is a CLI command with no MCP equivalent: the
+runner and its MCP servers run outside that boundary and would report access the command lacks. For
+the same reason its result covers only commands run the same way, not a browser that an MCP server
+provides.
+
+| Outcome | What was observed | What it means |
+| --- | --- | --- |
+| `listening` | A connection was accepted | Something listens there. It may not be the intended app, and a later command may still be refused |
+| `no_listener` | Refused, on the runner's own network | The app is not listening. No permission change is needed |
+| `socket_denied` | `EPERM` or `EACCES` | The command boundary refused the connection. The app's state is unknown |
+| `network_isolated` | Refused or unreachable, in another network namespace | An app outside that namespace is not visible, running or not |
+| `no_listener_or_isolated` | Refused, and the namespace could not be compared | Either of the two above |
+| `inconclusive` | A timeout, another error, or addresses that disagree | Nothing is claimed |
+
+Refusal alone does not prove that the app stopped: `--unshare-net` without the seccomp filter hides a
+host listener behind the same `ECONNREFUSED`. The runner therefore puts two facts in each native
+session's environment, and the command compares the first with its own `/proc/self/ns/net`:
+
+- `WOLLIPOG_RUNNER_NETWORK_NAMESPACE`: the runner's network namespace (Linux only).
+- `WOLLIPOG_SESSION_NETWORK`: `inherit` or `deny`, from the runner's `executionIsolation.network`. A
+  native Agent TUI does not get it, because Codex's own configuration governs that TUI's approvals.
+
+For `socket_denied` and `network_isolated` the report adds `approvalRoute`. It reads the session's
+current driver and permission mode from the control plane, through the FIFO channel where there is
+one. `available` means a request can be made, never that it will be granted:
+
+| Session | `approvalRoute` |
+| --- | --- |
+| `WOLLIPOG_SESSION_NETWORK` is `deny` | `unavailable`: an approved command stays inside the runner's boundary |
+| Codex in auto-review, on-request, workspace-write or read-only | `available`: an exact command may ask with `sandbox_permissions: "require_escalated"` |
+| Codex in full access with a worktree port block | `available`: the runner narrows that mode to on-request |
+| Codex with the Orchestrator preset | `unavailable`: the preset offers no command approval |
+| Codex in full access without a port block, untrusted, on-failure, or an unrecognized mode | `unknown` |
+| Any other harness, an unreadable session, or a missing environment fact | `unknown` |
+
+`unknown` is reported as unknown and never as permission. An allocated port block is reported apart
+from access to its ports. Reports contain no paths, credentials or account identifiers. Codex
+sessions other than the Orchestrator preset, and any session whose runner boundary denies the
+network, get a one-paragraph pointer to the command in their launch guidance.
+
 Under that seccomp filter, Node cannot identify a socketpair as its standard output and silently
 discards what it writes there. Node's own `child_process` pipes are socketpairs, so a Node program
 that spawns the CLI inside the sandbox must give it a real pipe or a file. A shell pipeline or

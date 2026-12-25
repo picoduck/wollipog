@@ -11,6 +11,10 @@
  * and an outbound IP connect are all refused with EPERM. A control run of the same probes outside
  * the sandbox shows each of them otherwise succeeds, so those refusals are the sandbox's doing.
  *
+ * The browser preflight (#3367) runs beside them: in the same sandbox it must blame the boundary,
+ * outside it must tell a running app from a stopped one, and in a network namespace WITHOUT the
+ * filter, where a host listener looks refused, it must not call the app stopped.
+ *
  * The Platform Isolation job requires the modeled cases on a real kernel without skips. The
  * Codex Sandbox job also requires the real-Codex variants on pinned versions. Its :workspace
  * profile permits /tmp, unlike the explicit bwrap profile, so read-only probes live elsewhere.
@@ -42,6 +46,7 @@ import { PROTOCOL_VERSION, type SessionLaunchSpec } from "@wollipog/protocol";
 import { spawnSync } from "@wollipog/test-support/bounded-child-process";
 import { AGENT_CONTROL_RELAY_FIFO_ENV, AgentControlFifoRelays, agentControlFifoRelayBase } from "./agent-control-fifo-relay.js";
 import { AGENT_CONTROL_RELAY_ENDPOINT_ENV, AgentControlRelaySockets } from "./agent-control-relay.js";
+import { currentNetworkNamespace, type BrowserPreflightReport } from "./browser-preflight.js";
 import {
   markAgentControlCredentialReady,
   provisionAgentControl,
@@ -134,6 +139,9 @@ const PROBE = fileURLToPath(new URL("./fixtures/sandboxed-cli-probe.mjs", import
 interface ProbeResult {
   cli: { status: number | null; stdout: string; stderr: string };
   cliOverLoopbackRelay: { status: number | null; stdout: string; stderr: string };
+  preflightRunningApp: { status: number | null; stdout: string; stderr: string };
+  preflightStoppedApp: { status: number | null; stdout: string; stderr: string };
+  preflightWithoutSession: { status: number | null; stdout: string; stderr: string };
   controlPlane: string;
   loopbackRelay: string;
   unixSocket: string;
@@ -157,6 +165,7 @@ let controlPlane: Server | undefined;
 let unixServer: NetServer | undefined;
 let controlPlanePort = 0;
 let relayPort = 0;
+let closedPort = 0;
 let fifoDirectory = "";
 let launch: SessionLaunchSpec;
 const registeredHashes: string[] = [];
@@ -207,11 +216,18 @@ before(async () => {
     response.setHeader("content-type", "application/json");
     response.end(request.url === "/api/compatibility"
       ? JSON.stringify({ protocolVersion: PROTOCOL_VERSION })
+      : request.url === `/api/sessions/${SESSION}`
+      ? JSON.stringify({ session: { id: SESSION, driver: "codex-app-server", permissionMode: "on-request" } })
       : JSON.stringify({ sessions: [] }));
   });
   controlPlanePort = await new Promise<number>((resolve) => {
     controlPlane!.listen(0, "127.0.0.1", () => resolve((controlPlane!.address() as { port: number }).port));
   });
+  const closed = createNetServer();
+  closedPort = await new Promise<number>((resolve) => {
+    closed.listen(0, "127.0.0.1", () => resolve((closed.address() as { port: number }).port));
+  });
+  await new Promise<void>((resolve) => closed.close(() => resolve()));
   // Keep the socket short even when the checkout path exceeds sockaddr_un's limit.
   unixSocketPath = join(temporaryDirectory, "host.sock");
   unixServer = createNetServer((socket) => socket.end());
@@ -232,6 +248,7 @@ before(async () => {
     executionIsolationMode: "provider",
     providerRelayEndpoint,
     providerRelayFifo: fifoDirectory,
+    commandNetwork: { namespace: currentNetworkNamespace(), sessionNetwork: "inherit" },
     registerCredential: (_sessionId, hash) => registeredHashes.push(hash),
   }, () => {}, {
     isSea: false, execPath: process.execPath, execArgv: ["--import", "tsx"], scriptPath: CLI_ENTRY,
@@ -283,7 +300,7 @@ function codexEnvironment(): NodeJS.ProcessEnv {
   return { PATH: process.env.PATH, HOME: fixtureHome, CODEX_HOME: fixtureHome, TMPDIR: temporaryDirectory };
 }
 
-function run(command: string, args: string[], seccomp?: Buffer): Promise<ProbeResult> {
+function run<Result = ProbeResult>(command: string, args: string[], seccomp?: Buffer): Promise<Result> {
   // Files, not pipes: Node's pipes are socketpairs, which Node inside the filter cannot write to.
   const id = process.hrtime.bigint();
   const stdoutPath = join(root, `probe-${id}.out`);
@@ -296,7 +313,7 @@ function run(command: string, args: string[], seccomp?: Buffer): Promise<ProbeRe
     writeFileSync(file, seccomp);
     seccompFd = openSync(file, "r");
   }
-  return new Promise<ProbeResult>((resolve, reject) => {
+  return new Promise<Result>((resolve, reject) => {
     const child = spawn(command, args, {
       cwd: workspace,
       env: { ...sessionEnvironment(), ...(command === CODEX ? codexEnvironment() : {}) },
@@ -309,7 +326,7 @@ function run(command: string, args: string[], seccomp?: Buffer): Promise<ProbeRe
       const stdout = readFileSync(stdoutPath, "utf8");
       const stderr = readFileSync(stderrPath, "utf8");
       try {
-        resolve(JSON.parse(stdout.slice(stdout.indexOf("{"))) as ProbeResult);
+        resolve(JSON.parse(stdout.slice(stdout.indexOf("{"))) as Result);
       } catch {
         reject(new Error(`the probe did not report (exit ${code}): ${stdout}\n${stderr}`));
       }
@@ -320,7 +337,7 @@ function run(command: string, args: string[], seccomp?: Buffer): Promise<ProbeRe
 }
 
 function probeArgs(): string[] {
-  return [PROBE, String(controlPlanePort), String(relayPort), unixSocketPath, fifoDirectory, temporaryDirectory];
+  return [PROBE, String(controlPlanePort), String(relayPort), unixSocketPath, fifoDirectory, temporaryDirectory, String(closedPort)];
 }
 
 function bubblewrap(shape: "workspace-write" | "read-only"): Promise<ProbeResult> {
@@ -332,6 +349,19 @@ function bubblewrap(shape: "workspace-write" | "read-only"): Promise<ProbeResult
     "--seccomp", "3",
     "--", process.execPath, ...probeArgs(),
   ], codexNetworkOffSeccomp(process.arch as keyof typeof ARCHES));
+}
+
+/** The preflight in its own network namespace with sockets allowed: no seccomp filter. */
+function preflightInSeparateNetwork(): Promise<BrowserPreflightReport> {
+  return run<BrowserPreflightReport>("bwrap", [
+    ...NAMESPACE_FLAGS, "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--chdir", workspace,
+    "--", launch.env.WOLLIPOG_CLI!, "browser", "preflight", "--port", String(controlPlanePort), "--json",
+  ]);
+}
+
+function preflight(result: ProbeResult["cli"], exit: number, where: string): BrowserPreflightReport {
+  assert.equal(result.status, exit, `${where}: ${result.stdout}${result.stderr}`);
+  return JSON.parse(result.stdout) as BrowserPreflightReport;
 }
 
 function cleanProbeFiles(): void {
@@ -359,6 +389,15 @@ function assertNoNetworkOrLoopback(result: ProbeResult, where: string): void {
   const { error } = JSON.parse(result.cliOverLoopbackRelay.stdout) as { error: string };
   assert.match(error, /^control plane compatibility check failed: connect EPERM 127\.0\.0\.1:\d+/u, where);
   assert.match(error, /sandbox blocks network and loopback connections.*use the wollipog MCP tools/u, where);
+  // The preflight blames the boundary whether or not the app runs, and names the session's route.
+  for (const report of [preflight(result.preflightRunningApp, 3, where), preflight(result.preflightStoppedApp, 3, where)]) {
+    assert.equal(report.outcome, "socket_denied", where);
+    assert.equal(report.approvalRoute?.status, "available", where);
+  }
+  // Without a way to read the session, the route is unknown rather than offered.
+  const unread = preflight(result.preflightWithoutSession, 3, where);
+  assert.equal(unread.outcome, "socket_denied", where);
+  assert.equal(unread.approvalRoute?.status, "unknown", where);
 }
 
 test("control: outside any sandbox every probe connects, so the refusals below are the sandbox's", { skip: process.platform !== "linux" }, async () => {
@@ -367,6 +406,9 @@ test("control: outside any sandbox every probe connects, so the refusals below a
     assertCliSucceeded(result, "unsandboxed");
     assert.equal(result.cliOverLoopbackRelay.status, 0, "the loopback relay itself works outside a sandbox");
     assert.equal(result.controlPlane, "connected");
+    // An approved command runs like this one, outside the sandbox.
+    assert.equal(preflight(result.preflightRunningApp, 0, "unsandboxed").outcome, "listening");
+    assert.equal(preflight(result.preflightStoppedApp, 3, "unsandboxed").outcome, "no_listener");
     assert.equal(result.loopbackRelay, "connected");
     assert.equal(result.unixSocket, "connected");
     assert.notEqual(result.outbound, "EPERM", "outside the sandbox nothing refuses an outbound socket");
@@ -396,6 +438,10 @@ for (const shape of ["workspace-write", "read-only"] as const) {
       chmodSync(fifoDirectory, 0o700);
       assert.deepEqual(readdirSync(fifoDirectory), ["doorbell"], `${shape}: no per-request FIFO is left behind`);
       chmodSync(fifoDirectory, 0o300);
+      const separate = await preflightInSeparateNetwork();
+      assert.equal(separate.ports[0]!.addresses[0]!.code, "ECONNREFUSED", "the running app looks refused from here");
+      assert.equal(separate.outcome, "network_isolated");
+      assert.equal(separate.approvalRoute?.status, "available");
     } finally {
       cleanProbeFiles();
     }

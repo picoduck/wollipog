@@ -25,6 +25,10 @@ import {
 } from "./session-management-mcp.js";
 import { UI_EVIDENCE_REVIEWER_PRESET } from "./orchestrator-preset.js";
 import { VERSION } from "./version.js";
+import {
+  browserPreflight, connectLoopback, currentNetworkNamespace, formatBrowserPreflight, parseBrowserPreflightArgs,
+  type PreflightSession,
+} from "./browser-preflight.js";
 import { contextGhRunner, type GhRunner } from "./campaign-forge-status.js";
 import { contextGlabRunner, type GlabRunner } from "./campaign-gitlab-status.js";
 import { inspectMergeRequestClosures } from "./gitlab-merge-closures.js";
@@ -1091,6 +1095,20 @@ function sandboxRefusalHint(error: unknown): string {
     : "";
 }
 
+/** This session as the control plane records it now, over whichever transport this command can use.
+ * Null when there is no session or it cannot be read; the cause never reaches the report. */
+async function readOwnSession(env: NodeJS.ProcessEnv, fetchImpl: McpFetch): Promise<PreflightSession | null> {
+  if (!env.WOLLIPOG_SESSION_ID) return null;
+  let output = "";
+  const status = await runWollipogCli(["node", "wollipog", "session", "get", env.WOLLIPOG_SESSION_ID, "--json"], env,
+    { stdout: (text) => { output += text; }, stderr: () => {} }, fetchImpl);
+  if (status !== 0) return null;
+  const session = (JSON.parse(output) as { session?: { driver?: unknown; permissionMode?: unknown } | null }).session;
+  if (typeof session?.driver !== "string") return null;
+  if (session.permissionMode !== null && typeof session.permissionMode !== "string") return null;
+  return { driver: session.driver, permissionMode: session.permissionMode };
+}
+
 export async function runWollipogCli(
   argv: string[],
   env: NodeJS.ProcessEnv,
@@ -1153,6 +1171,23 @@ export async function runWollipogCli(
   // Waiting on a pull request is local and read-only too: it reads GitHub through this machine's
   // `gh` login and never needs a session credential or the control plane.
   if (positional(args)[0] === "pr" && positional(args)[1] !== "park" && !flag(args, "--park")) return runPullRequestCli(args, json, io);
+  // The preflight must observe this command's own boundary, so it runs here, not behind a tool. It
+  // needs no credential: without a readable session it reports the approval route as unknown.
+  if (args[0] === "browser") {
+    const target = parseBrowserPreflightArgs(args);
+    if ("error" in target) {
+      (json ? io.stdout : io.stderr)(json ? `${JSON.stringify({ error: target.error })}\n` : `${target.error}\n`);
+      return 2;
+    }
+    const report = await browserPreflight(target.ports, env, {
+      platform: process.platform,
+      networkNamespace: currentNetworkNamespace,
+      connect: connectLoopback,
+      readSession: () => readOwnSession(env, fetchImpl),
+    });
+    io.stdout(json ? `${JSON.stringify(report)}\n` : `${formatBrowserPreflight(report)}\n`);
+    return report.outcome === "listening" ? 0 : 3;
+  }
   const parsed = command(args);
   if ("error" in parsed) {
     (json ? io.stdout : io.stderr)(json ? `${JSON.stringify({ error: parsed.error })}\n` : `${parsed.error}\n`);

@@ -6,6 +6,7 @@ import { artifactGuidance } from "./artifact-guidance.js";
 import { QUESTION_GUIDANCE_RETRACTION, questionGuidance } from "./question-guidance.js";
 import { providerCommandHomeWriteSeparationDiagnostic } from "./provider-command-home-write-separation.js";
 import { shellGuidance } from "./shell-guidance.js";
+import { browserPreflightGuidance } from "./browser-preflight.js";
 import { privateRuntimeEnvironment } from "./runtime-environment.js";
 import { restartResumeId } from "./restart-resume.js";
 import { campaignOperationEvidenceCurrent } from "./campaign-operation-evidence.js";
@@ -12361,7 +12362,7 @@ export class SessionManager {
           artifactGuidance: meta.review ? "" : [
             artifactGuidance(meta, this.controlPlaneProtocolVersion()),
             questionText,
-            shellGuidance(meta), agentControlGuidance,
+            shellGuidance(meta), browserPreflightGuidance(meta), agentControlGuidance,
           ].filter(Boolean).join(" "),
           ...(conversationHandoff ? { acpConversationHandoff: conversationHandoff } : {}),
           ...(resumeId && meta.driver === "acp" && meta.providerConversationCwd

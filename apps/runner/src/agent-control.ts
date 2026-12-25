@@ -93,6 +93,12 @@ import {
   agentControlFifoRelayBase,
   sweepAgentControlFifoRelays,
 } from "./agent-control-fifo-relay.js";
+import {
+  RUNNER_NETWORK_NAMESPACE_ENV,
+  SESSION_NETWORK_ENV,
+  commandNetworkEnvironment,
+  type CommandNetworkFacts,
+} from "./browser-preflight.js";
 
 const TOKEN_PREFIX = "wollipoga_";
 const TOKEN_PATTERN = /^wollipoga_[A-Za-z0-9_-]{43}$/u;
@@ -107,6 +113,8 @@ const AGENT_CONTROL_ENV_KEYS = [
   AGENT_CONTROL_RELAY_KEY_ENV,
   AGENT_CONTROL_RELAY_KEY_FILE_ENV,
   AGENT_CONTROL_RELAY_FIFO_ENV,
+  RUNNER_NETWORK_NAMESPACE_ENV,
+  SESSION_NETWORK_ENV,
   "WOLLIPOG_CLI",
   "WOLLIPOG_CLI_ARGS",
   ...PI_AGENT_CONTROL_ENV_KEYS,
@@ -556,6 +564,9 @@ export function provisionAgentControl(
     /** The same relay's FIFO channel directory, for a CLI inside a provider sandbox that refuses
      * every socket (#3270). Absent where the runner did not establish one. */
     providerRelayFifo?: string;
+    /** What `wollipog browser preflight` may state about this launch's network (#3367). Facts only:
+     * an absent one reads as unknown there. */
+    commandNetwork?: CommandNetworkFacts;
     /** Native Antigravity only. Supply the stdio server for this launch without persisting it in
      * the session's ACP configuration. The provider starts it outside its own terminal sandbox. */
     onAntigravityMcp?: (server: AcpMcpStdioServer) => void;
@@ -880,6 +891,7 @@ export function provisionAgentControl(
     // Only the CLI reads it: the MCP adapter runs outside any provider sandbox and keeps the
     // loopback relay, so its environment stays exactly `transportEnv`.
     ...(memory && config.providerRelayFifo ? { [AGENT_CONTROL_RELAY_FIFO_ENV]: config.providerRelayFifo } : {}),
+    ...commandNetworkEnvironment(config.commandNetwork),
     WOLLIPOG_CLI: nativeWindows ? cli.command : cliPath,
     WOLLIPOG_CLI_ARGS: nativeWindows ? JSON.stringify(cli.args) : "",
   };
