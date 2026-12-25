@@ -212,9 +212,9 @@ export class AcpClient {
   private readonly filesystem: AcpFilesystemService;
   private readonly terminals: AcpTerminalService;
   private readonly terminalEventOutput = new Map<string, { cursor: number; redactor: SignedUrlStreamRedactor }>();
-  /** How terminal output handed to the agent started when it may begin inside a signed link. The agent can
-   * put that output in a tool call's text. */
-  private lostTerminalStarts: string[] = [];
+  /** What may be the `rest` of a signed link at the start of terminal output handed to the agent, which can
+   * put that output in a tool call's text. A rest too short to tell apart is known by the word `after` it. */
+  private lostLinkRests: Array<{ rest: string; after: string }> = [];
   private readonly kill: typeof killTree;
   /** Wollipog's Full Permissions Mode for Antigravity, as T3 Code runs full access: agy stays in its
    * Default mode and this client approves each request it sends, so the mode changes between turns
@@ -502,7 +502,7 @@ export class AcpClient {
     this.antigravityWorktreeAutoSelected = false;
     if (this.sessionId) this.terminals.releaseSession(this.sessionId);
     this.terminalEventOutput.clear();
-    this.lostTerminalStarts = [];
+    this.lostLinkRests = [];
     this.filesystem.setRoot(cwd);
     this.filesystem.setAdditionalRoots(this.sessionContext?.additionalDirectories ?? []);
     this.sessionId = null;
@@ -544,7 +544,7 @@ export class AcpClient {
     // request. Agents may publish same-session state immediately around the resume/load response.
     if (this.sessionId) this.terminals.releaseSession(this.sessionId);
     this.terminalEventOutput.clear();
-    this.lostTerminalStarts = [];
+    this.lostLinkRests = [];
     this.filesystem.setRoot(cwd);
     this.filesystem.setAdditionalRoots(this.sessionContext?.additionalDirectories ?? []);
     this.sessionId = sessionId;
@@ -628,7 +628,7 @@ export class AcpClient {
     }
     this.terminals.releaseSession(this.sessionId);
     this.terminalEventOutput.clear();
-    this.lostTerminalStarts = [];
+    this.lostLinkRests = [];
     this.sessionId = null;
     return true;
   }
@@ -1445,7 +1445,7 @@ export class AcpClient {
           title: u.title ?? "tool",
           toolKind: u.kind,
           status,
-          text: this.recordedToolText(u.content),
+          text: toolText(u.content, (text) => this.recordedToolText(text)),
         });
         this.emitDiffs(u.content);
         this.emitTerminalOutputs(u.content);
@@ -1471,7 +1471,7 @@ export class AcpClient {
           toolCallId,
           status: u.status ?? "in_progress",
           title: u.title ?? undefined,
-          text: this.recordedToolText(u.content ?? undefined),
+          text: toolText(u.content ?? undefined, (text) => this.recordedToolText(text)),
         });
         this.emitDiffs(u.content ?? undefined);
         this.emitTerminalOutputs(u.content ?? undefined);
@@ -1568,29 +1568,41 @@ export class AcpClient {
     }
   }
 
-  /** Remember how truncated output given to the agent starts, for {@link recordedToolText}. */
-  private noteTerminalOutput(response: TerminalOutputResponse): void {
-    if (!response.truncated) return;
-    const end = lostLinkEnd(response.output);
-    if (end === 0) return;
-    const start = response.output.slice(0, Math.min(end + 64, 512)).trimEnd();
-    if (this.lostTerminalStarts.includes(start)) return;
-    this.lostTerminalStarts = [...this.lostTerminalStarts.slice(-31), start];
+  /** Remember what truncated output given to the agent starts with, for {@link recordedToolText}. */
+  private noteTerminalOutput({ output, truncated }: TerminalOutputResponse): void {
+    if (!truncated) return;
+    const end = lostLinkEnd(output);
+    const rest = output.slice(0, Math.min(end, 256));
+    if (!/\w/u.test(rest)) return;
+    const after = rest.length < DISTINCT_REST ? wordAfter(output, end) : "";
+    if (this.lostLinkRests.some((lost) => lost.rest === rest && lost.after === after)) return;
+    this.lostLinkRests = [...this.lostLinkRests.slice(-31), { rest, after }];
   }
 
-  /** A tool call's text as it is recorded. Truncated terminal output in it can begin inside a signed link,
+  /** Text of a tool call as it is recorded. Truncated terminal output in it can begin inside a signed link,
    * with nothing left to recognize that by, so what may be the rest of one is left out ("…"). */
-  private recordedToolText(content: ToolCallContent[] | undefined): string | undefined {
-    let text = toolText(content);
-    if (!text) return text;
-    for (const start of this.lostTerminalStarts) {
-      for (let at = text.indexOf(start); at >= 0; at = text.indexOf(start, at + 1)) {
-        // A few letters alone could be part of any word.
-        if (start.length < 16 && (/\w/u.test(text[at - 1] ?? "") || /\w/u.test(text[at + start.length] ?? ""))) continue;
-        text = `${text.slice(0, at)}…${text.slice(at + lostLinkEnd(text.slice(at)))}`;
+  private recordedToolText(text: string): string {
+    const lost: Array<{ start: number; end: number }> = [];
+    for (const { rest, after } of this.lostLinkRests) {
+      for (let at = text.indexOf(rest), next: number; at >= 0; at = text.indexOf(rest, next)) {
+        next = at + 1;
+        if (rest.length < DISTINCT_REST) {
+          const following = wordAfter(text, at + rest.length);
+          const other = after ? following && following !== after : /\w/u.test(text[at + rest.length] ?? "");
+          if (other || /\w/u.test(text[at - 1] ?? "")) continue;
+        }
+        const end = at + lostLinkEnd(text.slice(at));
+        if (end > at) lost.push({ start: at, end });
+        next = Math.max(next, end);
       }
     }
-    return text;
+    let recorded = "";
+    let read = 0;
+    for (const { start, end } of lost.sort((a, b) => a.start - b.start)) {
+      if (start >= read) recorded += `${text.slice(read, start)}…`;
+      read = Math.max(read, end);
+    }
+    return recorded + text.slice(read);
   }
 
   /** This terminal is being released. A link its recorded output stopped in is finished first, from the
@@ -1931,11 +1943,11 @@ function blockText(content: ContentBlock | undefined): string {
   return "";
 }
 
-function toolText(content: ToolCallContent[] | undefined): string {
+function toolText(content: ToolCallContent[] | undefined, recorded: (text: string) => string): string {
   if (!Array.isArray(content)) return "";
   return content
     .map((c) => {
-      if (c.type === "content") return blockText(c.content);
+      if (c.type === "content") return recorded(blockText(c.content));
       if (c.type === "diff") return `edit ${c.path}`;
       if (c.type === "terminal") return "[terminal]";
       return "";
@@ -1955,6 +1967,14 @@ function utf8Chunks(text: string, maxBytes: number): string[] {
     start = end;
   }
   return chunks;
+}
+
+/** How long the rest of a link must be to be recognized without the text after it. */
+const DISTINCT_REST = 16;
+
+/** The first word after `at`, shortened. */
+function wordAfter(text: string, at: number): string {
+  return /^\s*(\S{0,16})/u.exec(text.slice(at, at + 64))![1]!;
 }
 
 const TERMINAL_OUTPUT_TRUNCATED = "[terminal output truncated]\n";

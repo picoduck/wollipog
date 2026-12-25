@@ -1165,7 +1165,7 @@ function terminalClient(t: TestContext) {
     output: () => recorded.flatMap((event) => event.kind === "command_output" ? [event.text] : []).join(""),
     toolText: () => recorded.flatMap((event) => event.kind === "tool_call_update" ? [(event.text ?? "").replace(/\n?\[terminal\]$/u, "")] : []).join("\n"),
     /** Start over with a new terminal, without starting another provider. */
-    reset() { terminal = null; recorded.length = 0; inner.terminalEventOutput.clear(); inner.lostTerminalStarts = []; },
+    reset() { terminal = null; recorded.length = 0; inner.terminalEventOutput.clear(); inner.lostLinkRests = []; },
   };
 }
 
@@ -1232,7 +1232,36 @@ test("truncated terminal output an agent puts in a tool call's text is stored wi
   const read = await terminal.read();
   terminal.update(read);
   terminal.update("secretary, topsecret");
-  assert.equal(terminal.toolText(), "…\nsecretary, topsecret");
+  terminal.update(`\`${read}\``);
+  assert.equal(terminal.toolText(), "…\nsecretary, topsecret\n`…`");
+  // The same output read at several limits: the longest rest in the text is left out as a whole.
+  for (const keeps of [[30, 24, 9], [9, 24, 30]]) {
+    terminal.reset();
+    const reads: string[] = [];
+    for (const keep of keeps) {
+      terminal.print(`${SIGNED_LINK} end`, { keep });
+      reads.push(await terminal.read());
+    }
+    terminal.update(reads.join(" | "));
+    assert.equal(terminal.toolText(), "… end | … end | … end");
+  }
+  // The agent changed the space after the rest, or shortened what follows it.
+  for (const left of [6, 40]) {
+    terminal.reset();
+    terminal.print(`${SIGNED_LINK}  \nfirst line\nsecond line`, { keep: left + 25 });
+    const rest = (await terminal.read()).slice(0, left);
+    for (const following of ["\r\nfirst line\r\nsecond", " first", ""]) terminal.update(`$ ${rest}${following}`);
+    assert.equal(terminal.toolText(), "$ …\r\nfirst line\r\nsecond\n$ … first\n$ …");
+  }
+  // Only punctuation is left, or many copies of the rest: neither takes long nor changes other text.
+  terminal.reset();
+  terminal.print("x)", { keep: 1 });
+  terminal.update(`${await terminal.read()} x ) y`);
+  assert.equal(terminal.toolText(), ") x ) y");
+  terminal.reset();
+  terminal.print("a".repeat(400_000), { keep: 300_000 });
+  terminal.update(`${await terminal.read()} end`);
+  assert.equal(terminal.toolText(), "… end");
   // An unbroken rest is left out however long it is.
   terminal.reset();
   terminal.print(`${SIGNED_LINK}${"p".repeat(100_000)}made0up0secret end`, { keep: 90_000 });
