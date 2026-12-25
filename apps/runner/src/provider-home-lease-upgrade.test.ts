@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statfsSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statfsSync, statSync, writeFileSync } from "node:fs";
 import { hostname, tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { spawnSync } from "@wollipog/test-support/bounded-child-process";
+import { interceptSpawnSyncForTest, spawnSync } from "@wollipog/test-support/bounded-child-process";
 import { ProviderHomeLeaseRegistry } from "./provider-home-lease.js";
+import { LeaseIoError, observeLeaseIoRunsForTest, readLeaseIoSnapshot, type LeaseIoRun } from "./provider-home-lease-io.js";
 import { WSL_SKILLS_HELPER } from "./wsl-skills-helper.js";
 
 const owner = "a".repeat(64);
@@ -42,18 +43,96 @@ function legacyFixture(t: TestContext, transitions: number, holder = missingPid)
   return { home, root, lock };
 }
 
+type HelperReport = {
+  calls: Array<LeaseIoRun & { operation: string; deadlineExceeded: boolean }>;
+  helperFailure: "deadline-exceeded" | "spawn-error" | "missing-before-start" | null;
+};
+type HelperStart = (operation: string, file: string, options: { timeout?: number | undefined }) => void;
+const helperReport = (): HelperReport => ({ calls: [], helperFailure: null });
+const helperOperations = ["snapshot", "checkpoint", "successor", "mirror"];
+
+/** `run()` reports a helper killed at its deadline and a missing helper with the same public remedy,
+ * so record what each fixed-helper call did and which of the two ended `action` (#4189). The
+ * operation is the byte after the request's five-byte protocol magic. Only scalar results are
+ * printed: never commands, paths, stdout or stderr. */
+function withHelperReport(t: TestContext, action: () => void, report = helperReport(), beforeStart?: HelperStart): void {
+  let operation = "unknown", outcome = "failed";
+  const restore = interceptSpawnSyncForTest((file, _args, options) => {
+    if (Buffer.isBuffer(options.input) && options.input.subarray(0, 5).equals(Buffer.from("WPLL4"))) {
+      operation = helperOperations[options.input[5]!] ?? "unknown";
+      beforeStart?.(operation, file, options);
+    }
+    return undefined;
+  });
+  observeLeaseIoRunsForTest(run => { report.calls.push({ ...run, operation, deadlineExceeded: run.error === "ETIMEDOUT" }); });
+  try { action(); outcome = "passed"; }
+  catch (error) {
+    const failed = report.calls.filter(run => run.error).at(-1);
+    if (failed) report.helperFailure = failed.deadlineExceeded ? "deadline-exceeded" : "spawn-error";
+    else if (error instanceof LeaseIoError && error.kind === "unavailable") report.helperFailure = "missing-before-start";
+    throw error;
+  } finally {
+    observeLeaseIoRunsForTest(); restore();
+    // One line: `snapshot 81ms` for an ordinary call, and the reason beside any call that did not finish.
+    t.diagnostic(JSON.stringify({ platform: process.platform, outcome, helperFailure: report.helperFailure, helperCalls: report.calls.length,
+      helperMs: Math.round(report.calls.reduce((total, run) => total + run.durationMs, 0)), timeoutMs: report.calls[0]?.timeoutMs ?? null,
+      deadlinesExceeded: report.calls.filter(run => run.deadlineExceeded).length,
+      calls: report.calls.map(run => [`${run.operation} ${Math.round(run.durationMs)}ms`, run.deadlineExceeded && "deadline exceeded", run.error, run.signal,
+        run.status ? `status ${run.status}` : null].filter(Boolean).join(" ")) }));
+  }
+}
+
 for (const transitions of [8, 4096]) test(`an upgrade migrates an in-lock legacy journal with ${transitions} transitions before admitting HOME`, { timeout: 180_000 }, t => {
   const { home, root, lock } = legacyFixture(t, transitions);
   assert.equal(readdirSync(lock).length, transitions + 1);
-  const registry = new ProviderHomeLeaseRegistry(owner, { onCheckpointFailureForTest: error => { throw error; } });
-  assert.equal(registry.acquireHome(home), true);
-  assert.equal(JSON.parse(readFileSync(join(root, "mutable-home.recovery.json"), "utf8")).version, 4, "old journals must enter bounded checkpoint storage on the first upgrade");
-  assert.ok(readdirSync(root).length + readdirSync(lock).length < 16, "migration must retire only verified history after durable checkpoint selection");
-  assert.equal(registry.releaseHome(home), true);
-  if (process.platform === "linux") helperHandoff(home);
-  const replacement = new ProviderHomeLeaseRegistry("b".repeat(64));
-  assert.equal(replacement.acquireHome(home), true, "an orderly upgrade handoff preserves account usability");
-  assert.equal(replacement.releaseHome(home), true);
+  withHelperReport(t, () => {
+    const registry = new ProviderHomeLeaseRegistry(owner, { onCheckpointFailureForTest: error => { throw error; } });
+    assert.equal(registry.acquireHome(home), true);
+    assert.equal(JSON.parse(readFileSync(join(root, "mutable-home.recovery.json"), "utf8")).version, 4, "old journals must enter bounded checkpoint storage on the first upgrade");
+    assert.ok(readdirSync(root).length + readdirSync(lock).length < 16, "migration must retire only verified history after durable checkpoint selection");
+    assert.equal(registry.releaseHome(home), true);
+    if (process.platform === "linux") helperHandoff(home);
+    const replacement = new ProviderHomeLeaseRegistry("b".repeat(64));
+    assert.equal(replacement.acquireHome(home), true, "an orderly upgrade handoff preserves account usability");
+    assert.equal(replacement.releaseHome(home), true);
+  });
+});
+
+const nativeHelperOnly = { skip: process.platform === "win32" ? "PowerShell, not a helper file, is started on Windows" : false, timeout: 60_000 };
+
+test("a helper killed at its deadline is reported as a deadline, not a missing helper", nativeHelperOnly, t => {
+  const { home } = legacyFixture(t, 8);
+  // Hold the first checkpoint call at its first boundary, and shorten only that call's deadline.
+  const registry = new ProviderHomeLeaseRegistry(owner, { onCheckpointFailureForTest: error => { throw error; },
+    nativeCheckpointBarrierForTest: { boundary: "before-guard", marker: join(home, "held") } });
+  const report = helperReport();
+  assert.throws(() => withHelperReport(t, () => { registry.acquireHome(home); }, report,
+    (operation, _file, options) => { if (operation === "checkpoint") options.timeout = 1_000; }), /helper unavailable/);
+  assert.equal(report.helperFailure, "deadline-exceeded");
+  const killed = report.calls.at(-1)!;
+  assert.deepEqual([killed.operation, killed.error, killed.signal, killed.status], ["checkpoint", "ETIMEDOUT", "SIGKILL", null]);
+  assert.ok(killed.durationMs >= 990, `killed after ${killed.durationMs} ms`);
+  assert.deepEqual(report.calls.slice(0, -1).filter(run => run.deadlineExceeded), []);
+});
+
+for (const missing of ["before its next use is verified", "between verification and start"] as const) test(`a helper missing ${missing} is not reported as a deadline`, nativeHelperOnly, t => {
+  const { home } = legacyFixture(t, 8);
+  let staged = "";
+  const started = helperReport();
+  withHelperReport(t, () => { readLeaseIoSnapshot(join(realpathSync(home), ".agent-manager", "provider-home-leases-v1")); }, started, (_operation, file) => { staged = file; });
+  assert.equal(started.helperFailure, null);
+  // Move the exact staged file aside and back: its inode and bytes stay valid for later tests.
+  const aside = mkdtempSync(join(dirname(dirname(staged)), "wollipog-legacy-upgrade-helper-"));
+  const hide = () => renameSync(staged, join(aside, "helper"));
+  t.after(() => rmSync(aside, { recursive: true, force: true }));
+  const report = helperReport(), early = missing === "before its next use is verified";
+  if (early) hide();
+  try {
+    assert.throws(() => withHelperReport(t, () => { new ProviderHomeLeaseRegistry(owner, { onCheckpointFailureForTest: error => { throw error; } }).acquireHome(home); },
+      report, early ? undefined : hide), /helper unavailable/);
+  } finally { if (!existsSync(staged)) renameSync(join(aside, "helper"), staged); }
+  assert.equal(report.helperFailure, early ? "missing-before-start" : "spawn-error");
+  assert.deepEqual(report.calls.map(run => [run.error, run.deadlineExceeded]), early ? [] : [["ENOENT", false]]);
 });
 
 test("a maximal legacy journal held by a live owner remains untouched during upgrade", { timeout: 180_000 }, t => {
