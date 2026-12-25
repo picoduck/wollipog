@@ -1864,11 +1864,17 @@ kbd {
   background: var(--bg-elev-2);
   color: var(--text);
 }
-/* On: the toggle's fill plus an inset edge, which a square button draws inside its box. */
-.icon-btn[aria-pressed="true"] {
+/* On: the toggle's fill plus an inset edge, which a square button draws inside its box. `.is-set`
+   is the same look for a menu button while a choice in its menu is not the default (§4.7). */
+.icon-btn[aria-pressed="true"],
+.icon-btn.is-set {
   background: var(--bg-elev-3);
   box-shadow: inset 0 0 0 1px var(--control-outline);
   color: var(--text);
+}
+/* Forced colors drops the inset edge, so a border draws it: an outline would replace the focus ring. */
+@media (forced-colors: active) {
+  .icon-btn.is-set { border: 1px solid ButtonBorder; }
 }
 .icon-btn.primary {
   background: var(--primary-bg);
