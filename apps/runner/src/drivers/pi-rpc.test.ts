@@ -312,6 +312,14 @@ test("a later Pi event never puts back a barer title or loses a known kind (#359
   ), "call"), known, "an announcement without a name takes its kind from the execution");
   assert.deepEqual(statedTool(liveEvents(executionStart("call")), "call"),
     { title: "Pi Tool", toolKind: undefined, status: "in_progress" }, "a call Pi never names");
+
+  // The announcement is the first event to name the call: it adds the kind and keeps the status.
+  assert.deepEqual(statedTool(liveEvents(
+    executionStart("call", undefined, args), callStart("call", "read"),
+  ), "call"), known, "a late announcement names a running call");
+  assert.deepEqual(statedTool(liveEvents(
+    executionStart("call", undefined, { command: "npm test" }), executionEnd("call"), callStart("call", "bash"),
+  ), "call"), { title: "npm test", toolKind: "execute", status: "completed" }, "a late announcement names a finished call");
 });
 
 test("Pi RPC correlates extension dialogs to durable Wollipog questions", async (t) => {

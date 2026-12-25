@@ -168,8 +168,9 @@ export class PiRpcDriver implements Driver {
   private currentThinkingStreamed = false;
   private streamedAgentResponse = false;
   private messageSeq = 0;
-  /** This turn's tool calls by id, as last stated: the Pi tool name ("" when Pi gave none) and title. */
-  private readonly toolCalls = new Map<string, { name: string; title: string }>();
+  /** This turn's tool calls by id, as last stated. A call Pi has not named yet has an empty name and
+   * keeps its arguments, so the event that names it can still title it. */
+  private readonly toolCalls = new Map<string, { name: string; title: string; status: string; unnamedArgs?: Json }>();
   private readonly pendingQuestions = new Map<string, PendingPiQuestion>();
   private readonly pendingPermissions = new Map<string, PendingPiPermission>();
   private readonly forkedSessionFiles = new Map<string, string>();
@@ -804,12 +805,12 @@ export class PiRpcDriver implements Driver {
       this.cb.onEvent({ kind: "agent_thought", text: update.delta, messageId });
     } else if (update.type === "toolcall_start") {
       const id = string(update.id);
-      // A call already stated by its execution start has the fuller title.
-      if (!id || this.toolCalls.has(id)) return;
+      if (!id) return;
       const name = string(update.toolName) ?? "";
-      const title = piToolTitle(name, {});
-      this.toolCalls.set(id, { name, title });
-      this.cb.onEvent({ kind: "tool_call", toolCallId: id, title, toolKind: piToolKind(name), status: "pending" });
+      const known = this.toolCalls.get(id);
+      // A call its execution start already stated has the fuller title; only a missing name is news.
+      if (known && (known.name || !name)) return;
+      this.stateToolCall(id, name, known?.unnamedArgs ?? {}, known?.status ?? "pending");
     } else if (update.type === "toolcall_delta") {
       const id = string(update.id) ?? string(object(update.toolCall)?.id);
       if (id && typeof update.delta === "string") {
@@ -841,22 +842,32 @@ export class PiRpcDriver implements Driver {
     this.currentThinkingStreamed = false;
   }
 
+  /** Only a tool_call carries a kind, so a call first seen without its name is stated again once a
+   * later event names it; clients fold both statements into one row. */
+  private stateToolCall(id: string, name: string, args: Json, status: string, text?: string): void {
+    const title = piToolTitle(name || "Pi Tool", args);
+    this.toolCalls.set(id, { name, title, status, ...(name ? {} : { unnamedArgs: args }) });
+    this.cb.onEvent({
+      kind: "tool_call", toolCallId: id, title, toolKind: piToolKind(name), status, ...(text === undefined ? {} : { text }),
+    });
+  }
+
   private onToolStart(event: Json): void {
     const id = string(event.toolCallId);
     if (!id) return;
     const known = this.toolCalls.get(id);
     const name = string(event.toolName) ?? known?.name ?? "";
-    const described = piToolTitle(name, object(event.args) ?? {});
-    // Arguments that describe nothing never replace a title that already names a command or path.
-    const title = known?.name === name && described === piToolTitle(name, {}) ? known.title : described;
-    this.toolCalls.set(id, { name, title });
+    const args = object(event.args) ?? {};
     const text = boundedText(event.args);
-    if (known?.name === name) {
-      this.cb.onEvent({ kind: "tool_call_update", toolCallId: id, title, status: "in_progress", text });
-    } else {
-      // Only a tool_call carries a kind, so a call announced without its name is stated again.
-      this.cb.onEvent({ kind: "tool_call", toolCallId: id, title, toolKind: piToolKind(name), status: "in_progress", text });
+    if (!known || !known.name) {
+      this.stateToolCall(id, name, args, "in_progress", text);
+      return;
     }
+    const described = piToolTitle(name, args);
+    // Arguments that describe nothing never replace a title that already names a command or path.
+    if (described !== piToolTitle(name, {})) known.title = described;
+    known.status = "in_progress";
+    this.cb.onEvent({ kind: "tool_call_update", toolCallId: id, title: known.title, status: known.status, text });
   }
 
   private onToolUpdate(event: Json, terminal: boolean): void {
@@ -864,12 +875,10 @@ export class PiRpcDriver implements Driver {
     if (!id) return;
     const result = event.result ?? event.partialResult;
     const error = event.isError === true || object(result)?.isError === true;
-    this.cb.onEvent({
-      kind: "tool_call_update",
-      toolCallId: id,
-      status: terminal ? error ? "failed" : "completed" : "in_progress",
-      text: boundedText(result),
-    });
+    const status = terminal ? error ? "failed" : "completed" : "in_progress";
+    const known = this.toolCalls.get(id);
+    if (known) known.status = status;
+    this.cb.onEvent({ kind: "tool_call_update", toolCallId: id, status, text: boundedText(result) });
     if (terminal) this.emitUsage(object(object(result)?.usage));
   }
 
