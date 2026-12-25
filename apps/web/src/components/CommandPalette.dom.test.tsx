@@ -6,6 +6,16 @@ import { createRoot } from "react-dom/client";
 import { Window } from "happy-dom";
 import type { SessionView, UiSnapshotMessage } from "@wollipog/protocol";
 import { ApiError, type ApiClient } from "../api.js";
+import {
+  answered,
+  archivedWaitingSession,
+  ATTENTION_IDS,
+  ATTENTION_OFFLINE_RUNNER,
+  ATTENTION_TITLES,
+  attentionFixture,
+  attentionReminders,
+  urgentArrival,
+} from "../e2e/palette-attention-fixture.js";
 import { archivedSessionIdFixture, SESSION_IDS, sessionIdFixture } from "../e2e/session-id-fixture.js";
 import { DEVICE_TOKEN_CHANGED_EVENT, storeDeviceToken } from "../device-token.js";
 import { ApiProvider } from "../api-context.js";
@@ -60,7 +70,8 @@ class FakeSocket implements UiSocket {
   onmessage: ((event: { data: string }) => void) | null = null;
   onclose: ((event: { code: number }) => void) | null = null;
   onerror: (() => void) | null = null;
-  send() {}
+  readonly sent: string[] = [];
+  send(data: string) { this.sent.push(data); }
   close() {}
   push(message: UiSnapshotMessage) { this.onmessage?.({ data: JSON.stringify(message) }); }
 }
@@ -79,10 +90,10 @@ const SESSIONS = [
   session("s-other", "Other work", { updatedAt: 1 }),
 ];
 
-const snapshot = (sessions: SessionView[]) => ({
+const snapshot = (sessions: SessionView[], over: object = {}) => ({
   type: "snapshot",
   capabilities: { sessionSubscriptionsV2: false, boundedDelivery: false, paginatedSessionHistory: false, projects: true },
-  runners: [], boxes: [], projects: [], sessions,
+  runners: [], boxes: [], projects: [], sessions, ...over,
 }) as unknown as UiSnapshotMessage;
 
 interface SearchCall {
@@ -107,6 +118,8 @@ async function mount(options: {
   onOpenCommitted?: () => void;
   /** What the store's inventory holds. */
   sessions?: SessionView[];
+  /** More of the first snapshot: runners, reminders. */
+  snapshotOver?: object;
   /** False leaves the store without its first inventory. */
   snapshot?: boolean;
   /** The query the palette opens with, as Sessions' Search Transcripts passes it (#2200). */
@@ -130,7 +143,8 @@ async function mount(options: {
   const navigation: ViewNavigation = { current: () => options.view ?? { name: "inbox" }, push() {}, listen: () => () => {} };
   const searches: SearchCall[] = [];
   const lookups: LookupCall[] = [];
-  const client = {
+  const calls: string[] = [];
+  const answers: Record<string, unknown> = {
     session: (id: string) => new Promise((resolve, reject) => {
       lookups.push({ id, found: (session) => resolve({ session }), fail: reject });
     }),
@@ -138,7 +152,15 @@ async function mount(options: {
     search: (query: string) => new Promise((resolve, reject) => {
       searches.push({ query, resolve: (results) => resolve({ results }), reject });
     }),
-  } as unknown as ApiClient;
+  };
+  // Every request the shell or the palette makes, by the client method it uses.
+  const client = new Proxy(answers, {
+    get(target, name, receiver) {
+      const method = Reflect.get(target, name, receiver) as unknown;
+      if (typeof method !== "function") return method;
+      return (...args: unknown[]) => { calls.push(String(name)); return (method as (...args: unknown[]) => unknown)(...args); };
+    },
+  }) as unknown as ApiClient;
   let currentView: View | null = null;
   let dispatch!: ReturnType<typeof useStoreActions>["dispatch"];
   let storedSessions: ReadonlyMap<string, SessionView> | null = null;
@@ -194,7 +216,7 @@ async function mount(options: {
     );
   });
   if (options.snapshot !== false) await act(async () => {
-    socket.push(snapshot(options.sessions ?? SESSIONS));
+    socket.push(snapshot(options.sessions ?? SESSIONS, options.snapshotOver));
   });
   cleanup(async () => {
     await act(async () => root.unmount());
@@ -207,6 +229,8 @@ async function mount(options: {
     socket,
     dispatch: (action: Parameters<typeof dispatch>[0]) => dispatch(action),
     stored: (id: string) => storedSessions?.get(id),
+    storedAll: () => storedSessions,
+    calls,
     searches,
     lookups,
     view: () => currentView,
@@ -222,7 +246,7 @@ async function mount(options: {
       const input = doc.querySelector<HTMLInputElement>(".palette-input")!;
       await act(async () => { fireDomEvent.change(input, { target: { value } }); });
     },
-    key: async (target: Element, key: string, init: { ctrlKey?: boolean; shiftKey?: boolean } = {}) => {
+    key: async (target: Element, key: string, init: { ctrlKey?: boolean; shiftKey?: boolean; altKey?: boolean; metaKey?: boolean; code?: string } = {}) => {
       await act(async () => {
         target.dispatchEvent(new domWindow.KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, ...init }) as never);
       });
@@ -717,6 +741,30 @@ test("archived sessions leave an open palette when their catalog expires", async
   assert.doesNotMatch(text(), /Deleted since/);
 });
 
+test("an archived recent row says nothing false while its catalog is read again, and returns with it (#5362)", async (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1_000_000 });
+  let answer!: (value: { sessions: SessionView[] }) => void;
+  saveInstanceStorageValue(RECENT_SESSIONS_KEY, JSON.stringify(["s-old"]));
+  const archived = { sessions: [session("s-old", "Old archived plan", { archived: true })] };
+  let reads = 0;
+  const h = await mount({ catalog: () => (reads += 1) === 1 ? Promise.resolve(archived) : new Promise((resolve) => { answer = resolve; }) });
+  await h.key(h.doc.body, "k", { ctrlKey: true });
+  const row = () => [...h.palette()!.querySelectorAll<HTMLElement>(".palette-item")].at(-1)!;
+  assert.match(row().textContent!, /Old archived plan/);
+  const place = row().id;
+  await act(async () => { t.mock.timers.tick(PALETTE_CATALOG_MAX_AGE_MS); });
+  assert.doesNotMatch(h.palette()!.textContent!, /Old archived plan|deleted/);
+  assert.match(row().textContent!, /Session UnavailableIts details aren't loaded right now\./);
+  assert.equal(row().getAttribute("aria-disabled"), "true");
+  await act(async () => { row().click(); });
+  assert.ok(h.palette(), "nothing opens from it");
+  await act(async () => { answer(archived); });
+  assert.equal(row().id, place);
+  assert.match(row().textContent!, /Old archived plan/);
+  await act(async () => { row().click(); });
+  assert.deepEqual(h.view(), { name: "session", id: "s-old" });
+});
+
 test("a catalog that expires between a render and its effects does not stay on screen", async (t) => {
   t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1_000_000 });
   let reads = 0;
@@ -869,4 +917,190 @@ test("an ID the catalog delivers during its lookup is listed once and the lookup
   await act(async () => { ui.lookups[0]!.fail(notFound()); });
   assert.deepEqual(ui.sections(), [["Sessions", ["Fix the dispatch retry timeout for region central"]]]);
   assert.doesNotMatch(ui.palette()!.textContent!, /No session with this ID/);
+});
+
+const OFFLINE = { runners: [
+  { runnerId: "runner-1", status: "online" }, { runnerId: ATTENTION_OFFLINE_RUNNER, status: "offline" },
+], reminders: attentionReminders() };
+
+/** The palette open over a supervisor's busy instance (#5362), with a few sessions opened here before. */
+async function openOverWaitingSessions(options: Parameters<typeof mount>[0] = {}, recent: string[] = [ATTENTION_IDS.quiet, ATTENTION_IDS.east, ATTENTION_IDS.secondQuiet]) {
+  saveInstanceStorageValue(RECENT_SESSIONS_KEY, JSON.stringify(recent));
+  const ui = await mount({ sessions: attentionFixture(), catalog: async () => ({ sessions: attentionFixture() }), snapshotOver: OFFLINE, ...options });
+  await ui.key(ui.doc.body, "k", { ctrlKey: true });
+  const options_ = () => [...ui.palette()!.querySelectorAll<HTMLElement>('[role="option"]')];
+  return {
+    ...ui,
+    options: options_,
+    active: () => ui.doc.getElementById(ui.input().getAttribute("aria-activedescendant") ?? "")!,
+    titled: (title: string) => options_().find((option) => option.querySelector(".palette-label")?.textContent === title)!,
+    chord: (digit: number, target: Element = ui.input()) =>
+      ui.key(target, "!@#$%^"[digit - 1]!, { ctrlKey: true, shiftKey: true, code: `Digit${digit}` }),
+    push: (message: object) => act(async () => { ui.socket.push(message as never); }),
+    label: (option: Element) => option.querySelector(".palette-label")?.textContent,
+    detail: (option: Element) => option.querySelector(".palette-detail")?.textContent ?? "",
+  };
+}
+
+test("an empty query leads with the sessions waiting for the person, although none was opened here (#5362)", async () => {
+  const ui = await openOverWaitingSessions({}, []);
+  assert.deepEqual(ui.sections().slice(0, 3).map(([label, titles]) => [label, (titles as string[]).slice(0, 5)]), [
+    ["Needs Your Input", [ATTENTION_TITLES.east, ATTENTION_TITLES.west, ATTENTION_TITLES.manifests, "Rotate the depot label templates", "6 More in Sessions"]],
+    ["Ready for Review", ["Draft the carrier onboarding guide", "Profile the route planner's cold start", "Repaint the booking page header", "2 More in Sessions"]],
+    ["Go To", ["Sessions", "Assistants", "Automations", "Projects", "Connections"]],
+  ]);
+  assert.equal(ui.active(), ui.options()[0], "the most urgent request is highlighted");
+  await ui.key(ui.input(), "Enter");
+  assert.deepEqual(ui.view(), { name: "session", id: ATTENTION_IDS.east });
+  assertNoDomNode(ui.palette());
+});
+
+test("opening the palette acknowledges nothing, resolves nothing and changes no session (#5362)", async () => {
+  const sessions = attentionFixture();
+  const ui = await mount({ sessions, catalog: async () => ({ sessions }), snapshotOver: OFFLINE });
+  const before = ui.storedAll();
+  const contents = JSON.stringify([...before!]);
+  const sent = ui.socket.sent.length;
+  await ui.key(ui.doc.body, "k", { ctrlKey: true });
+  for (let step = 0; step < 6; step += 1) await ui.key(ui.input(), "ArrowDown");
+  await ui.key(ui.input(), "Escape");
+  await settle();
+  assert.deepEqual(ui.calls, ["listAllSessions"], "one read, and no write");
+  assert.deepEqual(ui.socket.sent.slice(sent), []);
+  assert.equal(ui.storedAll(), before);
+  assert.equal(JSON.stringify([...ui.storedAll()!]), contents);
+  assert.deepEqual(ui.view(), { name: "inbox" });
+});
+
+test("Ctrl+Shift+1 to 6 open the numbered sessions, and a bare or shifted digit is still typed (#5362)", async () => {
+  const ui = await openOverWaitingSessions();
+  const numbered = ui.options().filter((option) => option.hasAttribute("aria-keyshortcuts"));
+  assert.deepEqual(numbered.map((option) => [ui.label(option), option.getAttribute("aria-keyshortcuts"), option.querySelector("kbd")?.textContent]), [
+    [ATTENTION_TITLES.east, "Control+Shift+1", "Ctrl+Shift+1"],
+    [ATTENTION_TITLES.west, "Control+Shift+2", "Ctrl+Shift+2"],
+    [ATTENTION_TITLES.manifests, "Control+Shift+3", "Ctrl+Shift+3"],
+    ["Rotate the depot label templates", "Control+Shift+4", "Ctrl+Shift+4"],
+    ["Draft the carrier onboarding guide", "Control+Shift+5", "Ctrl+Shift+5"],
+    ["Profile the route planner's cold start", "Control+Shift+6", "Ctrl+Shift+6"],
+  ]);
+  assert.equal(ui.titled("Sessions").querySelector("kbd")?.textContent, "1", "a destination keeps its own digit");
+  for (const press of [{ key: "2", code: "Digit2" }, { key: "@", code: "Digit2", shiftKey: true }, { key: "2", code: "Digit2", ctrlKey: true },
+    { key: "™", code: "Digit2", altKey: true }]) {
+    const { key, ...init } = press;
+    let prevented = true;
+    const watch = (event: Event) => { prevented = event.defaultPrevented; };
+    domWindow.addEventListener("keydown", watch as never);
+    await ui.key(ui.input(), key, init);
+    domWindow.removeEventListener("keydown", watch as never);
+    assert.ok(ui.palette(), key);
+    assert.equal(prevented, false, `${key} is the field's or the browser's`);
+  }
+  await ui.chord(2);
+  assert.deepEqual(ui.view(), { name: "session", id: ATTENTION_IDS.west });
+  assertNoDomNode(ui.palette());
+});
+
+test("while a query is typed no row is numbered and a chord opens nothing (#5362)", async () => {
+  const ui = await openOverWaitingSessions();
+  await ui.type("region");
+  assert.deepEqual(ui.sections().map(([label]) => label), ["Sessions"], "search lists what it did");
+  assert.equal(ui.palette()!.querySelectorAll("[aria-keyshortcuts]").length, 0);
+  await ui.chord(1);
+  assert.ok(ui.palette());
+  assert.deepEqual(ui.view(), { name: "inbox" });
+});
+
+test("live updates never put another session under the highlight, the pointer or a number (#5362)", async () => {
+  const ui = await openOverWaitingSessions();
+  const places = () => ui.options().map((option) => [option.id, option.getAttribute("aria-keyshortcuts"), ui.label(option)]);
+  const before = places();
+  await ui.key(ui.input(), "ArrowDown");
+  const highlighted = ui.active();
+  const west = ui.titled(ATTENTION_TITLES.west);
+  assert.equal(highlighted, west);
+
+  // The most urgent request on the instance arrives, and the ones listed first and last are settled.
+  const sessions = new Map(attentionFixture().map((session) => [session.id, session]));
+  await ui.push({ type: "session_upsert", session: urgentArrival() });
+  await ui.push({ type: "session_upsert", session: answered(sessions.get(ATTENTION_IDS.east)!) });
+  await ui.push({ type: "session_upsert", session: { ...sessions.get(ATTENTION_IDS.carrierGuide)!, archived: true } });
+  assert.deepEqual(places(), before);
+  assert.equal(ui.active(), west, "the highlight is still on the same session");
+  assert.match(ui.detail(ui.options()[0]!), /^Running · /, "an answered session says so in its place");
+  assert.match(ui.detail(ui.titled("Draft the carrier onboarding guide")), /^Archived · /);
+
+  // The same rows, in the same places, after a query is typed and cleared.
+  await ui.type("region coast");
+  assert.deepEqual(ui.sections(), [["Sessions", ["Fix the dispatch retry timeout for region coast"]]], "a query searches what is live");
+  await ui.type("");
+  assert.deepEqual(places(), before);
+  await ui.chord(1);
+  assert.deepEqual(ui.view(), { name: "session", id: ATTENTION_IDS.east }, "a number still opens the session it stood beside");
+  await ui.key(ui.doc.body, "k", { ctrlKey: true });
+  assert.deepEqual(ui.options().slice(0, 2).map(ui.label), ["Fix the dispatch retry timeout for region coast", ATTENTION_TITLES.west],
+    "the next palette is taken afresh");
+});
+
+test("a removed session keeps its row, unavailable: neither Enter, a click nor its number opens anything (#5362)", async () => {
+  const ui = await openOverWaitingSessions();
+  const next = ui.label(ui.options()[1]!);
+  await ui.push({ type: "session_removed", sessionId: ATTENTION_IDS.east });
+  const row = ui.options()[0]!;
+  assert.equal(ui.active(), row);
+  assert.equal(ui.label(ui.options()[1]!), next);
+  assert.deepEqual([ui.label(row), ui.detail(row), row.getAttribute("aria-disabled")],
+    ["Session Unavailable", "It may have been deleted, or you may not have access.", "true"]);
+  await ui.key(ui.input(), "Enter");
+  await ui.chord(1);
+  await act(async () => { row.click(); });
+  assert.ok(ui.palette());
+  assert.deepEqual(ui.view(), { name: "inbox" });
+  await ui.type("x");
+  await ui.type("");
+  assert.equal(ui.label(ui.options()[0]!), "Session Unavailable", "also after a query");
+});
+
+test("the palette's rest of a group is one row away, in Sessions (#5362)", async () => {
+  const ui = await openOverWaitingSessions({ view: { name: "projects" } as View });
+  const more = ui.titled("6 More in Sessions");
+  assert.equal(more.closest('[role="group"]')!.getAttribute("aria-labelledby"), ui.titled(ATTENTION_TITLES.east).closest('[role="group"]')!.getAttribute("aria-labelledby"));
+  assert.equal(more.hasAttribute("aria-keyshortcuts"), false);
+  await act(async () => { more.click(); });
+  assert.deepEqual(ui.view(), { name: "inbox" });
+  assertNoDomNode(ui.palette());
+});
+
+test("sessions that arrive after the palette opened are listed after its rows, which do not move (#5362)", async () => {
+  const ui = await openOverWaitingSessions({ snapshot: false, catalog: () => new Promise(() => {}) });
+  assert.deepEqual(ui.sections().map(([label]) => label), ["Go To", "Actions"]);
+  const highlighted = ui.active();
+  const before = ui.options();
+  await ui.push(snapshot(attentionFixture(), OFFLINE));
+  assert.deepEqual(ui.sections().map(([label]) => label), ["Go To", "Actions", "Needs Your Input", "Ready for Review", "Recent"]);
+  assert.deepEqual(ui.options().slice(0, before.length), before);
+  assert.equal(ui.active(), highlighted);
+  await ui.chord(1);
+  assert.deepEqual(ui.view(), { name: "session", id: ATTENTION_IDS.east });
+});
+
+test("an archived recent session the catalog names late is listed last, and takes no other row's place (#5362)", async () => {
+  let answer = (_: { sessions: SessionView[] }) => {};
+  const ui = await openOverWaitingSessions({
+    catalog: () => new Promise((resolve) => { answer = resolve; }),
+  }, [ATTENTION_IDS.archived, ATTENTION_IDS.quiet]);
+  const before = ui.options();
+  await act(async () => { answer({ sessions: [...attentionFixture(), archivedWaitingSession()] }); });
+  assert.deepEqual(ui.options().slice(0, before.length), before);
+  assert.deepEqual(ui.sections().at(-1), ["Archived", ["Retire the paper manifest scanner"]]);
+  await ui.key(ui.input(), "Escape");
+  await ui.key(ui.doc.body, "k", { ctrlKey: true });
+  assert.deepEqual(ui.sections()[2], ["Recent", ["Retire the paper manifest scanner", "Profile the route planner's warm start"]],
+    "with the catalog at hand it keeps its place in Recent");
+});
+
+test("over several hundred sessions the palette lists only a few, the most urgent first (#5362)", async () => {
+  const many = Array.from({ length: 600 }, (_, index) => session(`s-many-${index}`, `Backfill the route history, part ${index}`, { updatedAt: index }));
+  const ui = await openOverWaitingSessions({ sessions: [...many, ...attentionFixture()], catalog: async () => ({ sessions: many }) });
+  assert.ok(ui.options().length < 40, "the list stays short");
+  assert.equal(ui.label(ui.active()), ATTENTION_TITLES.east);
 });

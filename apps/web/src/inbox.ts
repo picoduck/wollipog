@@ -224,6 +224,26 @@ export function sortInboxSessions(
   return ordered;
 }
 
+/**
+ * The sessions waiting for the person and those with a result to assess, for a flat list (#5362).
+ *
+ * Eligibility and order are `sortInboxSessions`'s own keys, compared session by session: a list
+ * without threads has no parent row to hold a family together, so an urgent request must not wait
+ * behind another family's less urgent members.
+ */
+export function inboxSessionsNeedingYou(
+  sessions: Iterable<SessionView>,
+  pinnedSessions: ReadonlySet<string>,
+  familySessions: readonly SessionView[],
+): { needsInput: SessionView[]; readyForReview: SessionView[] } {
+  const working = sessionsWithWorkingDescendants(familySessions);
+  const ordered = reviewFamilies([...sessions])
+    .map((session) => ({ session, key: sessionOrderKey(session, pinnedSessions, working.has(session.id)) }))
+    .sort((left, right) => compareInboxOrderKeys(left.key, right.key));
+  const withUrgency = (urgency: number) => ordered.filter(({ key }) => key.urgency === urgency).map(({ session }) => session);
+  return { needsInput: withUrgency(3), readyForReview: withUrgency(2) };
+}
+
 /** The dot a child contributes to its parent's family chip. */
 export type InboxThreadChildState = "blocked" | "running" | "done" | "idle";
 

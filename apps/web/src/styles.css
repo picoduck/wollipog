@@ -16415,6 +16415,11 @@ button.review-finding-location {
   width: 2px;
   background: var(--accent);
 }
+/* A session that went away while its row was listed (#5362): the row stays, and does nothing. */
+.palette-item[aria-disabled="true"] {
+  color: var(--text-dim);
+  cursor: default;
+}
 /* The 16px icon slot, centred on the first line. */
 .palette-icon {
   display: inline-flex;
@@ -16441,7 +16446,7 @@ button.review-finding-location {
   color: var(--text-dim);
   font: var(--type-small);
 }
-/* A Recent row's first line: the title, then its time at the trailing edge (§5.2). */
+/* An empty query's session row, line 1: the title, then its time at the trailing edge (§5.2). */
 .palette-line {
   display: flex;
   align-items: baseline;
@@ -16466,6 +16471,12 @@ button.review-finding-location {
 }
 .palette-item > kbd {
   align-self: center;
+}
+/* A numbered session's keycap (#5362) trails line 2, so its title and time keep line 1. It is 2px
+   taller than that line and must not grow the row. */
+.palette-line > kbd {
+  align-self: center;
+  margin-block: -1px;
 }
 /* What picking the row does (a whole session ID's Open Session), trailing line 2 so the title keeps
    the row's width. */

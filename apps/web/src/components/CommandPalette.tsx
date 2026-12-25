@@ -8,10 +8,13 @@ import { completeSessionId } from "../session-id-query.js";
 import { useSessionIdLookup } from "../use-session-id-lookup.js";
 import { useStoreActions, useStoreSelector, type View } from "../store.js";
 import {
+  capturePaletteHome,
+  extendPaletteHome,
   paletteSections,
   transcriptQueryTooShort,
   TRANSCRIPT_QUERY_MIN,
   type PaletteEntry,
+  type PaletteHome,
   type TranscriptHit,
 } from "../palette.js";
 import { destination, EXTRA_PALETTE_DESTINATIONS } from "../navigation.js";
@@ -20,7 +23,8 @@ import { loadSessionsViewMode, sessionsDestination } from "../sessions-view-mode
 import { railDigits, setRailLabels, visibleRailViews } from "../rail-preferences.js";
 import { useRailPreferences } from "../use-rail-preferences.js";
 import { loadRecentSessions } from "../recent-sessions.js";
-import { shortcutDisplay } from "../shortcuts.js";
+import { loadKeySet, SESSION_PIN_KEY } from "../pins.js";
+import { paletteSessionKeys, paletteSessionNumber, shortcutDisplay } from "../shortcuts.js";
 import { useIsMobile, useIsTouchOnly } from "./useIsMobile.js";
 import { VIEW_ICONS } from "./Rail.js";
 import { RelativeTime } from "./RelativeTime.js";
@@ -92,9 +96,9 @@ function EntryIcon({ entry }: { entry: PaletteEntry }): ReactNode {
 
 /**
  * Cmd/Ctrl+K palette (#1978; docs/design-system.md §4.1 Search): one listbox of labelled sections.
- * An empty query shows Recent, Go To and Actions; a query shows matching sessions, debounced
- * full-text TRANSCRIPT hits from the control plane's FTS index once it is 3+ chars, and the
- * destinations and actions it names. A meta-harness aggregating N machines is unusable without
+ * An empty query shows the sessions waiting for the person (#5362), Recent, Go To and Actions; a
+ * query shows matching sessions, debounced full-text TRANSCRIPT hits from the control plane's FTS
+ * index once it is 3+ chars, and the destinations and actions it names. A meta-harness aggregating N machines is unusable without
  * global search.
  */
 export function CommandPalette({ initialQuery = "", onClose, onOpenShortcuts }: {
@@ -111,10 +115,13 @@ export function CommandPalette({ initialQuery = "", onClose, onOpenShortcuts }: 
   const { navigate, loadSession } = useStoreActions();
   const sessions = useStoreSelector((s) => s.sessions);
   const view = useStoreSelector((s) => s.view);
+  const reminders = useStoreSelector((s) => s.reminders);
+  const runners = useStoreSelector((s) => s.runners);
   const railPreferences = useRailPreferences();
   const catalog = usePaletteCatalog(api);
   // While its socket is online with a whole inventory, the store alone says which sessions are live.
   const storeCurrent = useStoreSelector((s) => s.conn === "online" && s.snapshotLoaded);
+  const snapshotLoaded = useStoreSelector((s) => s.snapshotLoaded);
   // Everything listed here was read as one person, so pairing again closes the palette.
   useCredentialEpoch();
   const [credential] = useState(deviceToken);
@@ -173,6 +180,25 @@ export function CommandPalette({ initialQuery = "", onClose, onOpenShortcuts }: 
   const listed = useMemo(() => lookedUp ? new Map(known).set(lookedUp.id, lookedUp) : known, [known, lookedUp]);
 
   const query = q.trim();
+  // The empty query's session rows are decided once, from the first whole inventory, and stand until
+  // the palette closes, also across a query typed and cleared: a number or a highlighted row keeps
+  // meaning one session whatever arrives meanwhile. Set while rendering, so no frame shows others.
+  const [home, setHome] = useState<PaletteHome | null>(null);
+  // An empty query was already shown without an inventory, so its session rows come after those shown.
+  const [waited, setWaited] = useState(false);
+  const inventory = snapshotLoaded || catalog !== null;
+  if (home) {
+    const extended = extendPaletteHome(home, known);
+    if (extended !== home) setHome(extended);
+  } else if (query !== "") {
+    if (waited) setWaited(false);
+  } else if (inventory) {
+    setHome(capturePaletteHome({
+      sessions: known, recent, reminders, pins: loadKeySet(SESSION_PIN_KEY, instanceScope), trailing: waited }));
+  } else if (!waited) {
+    setWaited(true);
+  }
+
   const transcriptQuery = query.length >= TRANSCRIPT_QUERY_MIN ? query : "";
   // Debounced transcript search: each keystroke restarts the wait, and only the latest query's
   // answer is kept. A query too short to search clears the hits (the hint row says why).
@@ -262,8 +288,10 @@ export function CommandPalette({ initialQuery = "", onClose, onOpenShortcuts }: 
         keys: shortcutDisplay("shortcut-reference"),
       }]),
     ];
-    return paletteSections({ query: q, sessions: listed, recent, hits: hits.results, destinations, actions });
-  }, [listed, q, hits, railPreferences, isMobile, touchOnly, onOpenShortcuts, sessionsMode, view.name, recent]);
+    return paletteSections({ query: q, sessions: listed, home, hits: hits.results, destinations, actions,
+      context: { reminders, runnerOnline: (runnerId) => runners.get(runnerId)?.status !== "offline",
+        catalogPending: catalog === null } });
+  }, [listed, q, hits, railPreferences, isMobile, touchOnly, onOpenShortcuts, sessionsMode, view.name, home, reminders, runners, catalog]);
 
   const entries = useMemo(() => sections.flatMap((section) => section.entries), [sections]);
   const found = entries.findIndex((entry) => entry.key === activeKey);
@@ -276,7 +304,7 @@ export function CommandPalette({ initialQuery = "", onClose, onOpenShortcuts }: 
   }, [sel, listboxId]);
 
   const pick = (entry: PaletteEntry | undefined) => {
-    if (!entry) return;
+    if (!entry || entry.disabled) return;
     if (entry.kind === "action") {
       if (entry.action === "open-shortcut-reference") {
         // The reference takes the palette's place, and closing it returns to what the palette would.
@@ -286,6 +314,7 @@ export function CommandPalette({ initialQuery = "", onClose, onOpenShortcuts }: 
         return;
       }
       if (entry.action === "toggle-rail-labels") setRailLabels(!railPreferences.labels, instanceScope);
+      else if (entry.action === "open-sessions") navigate(sessionsDestination(instanceScope));
       else navigate({ name: sessionsMode === "board" ? "inbox" : "board" });
       onClose();
       return;
@@ -332,6 +361,12 @@ export function CommandPalette({ initialQuery = "", onClose, onOpenShortcuts }: 
             // close a popover sitting under the palette — violating the one-layer-per-press contract.
             event.stopPropagation();
             onClose();
+            return;
+          }
+          const number = paletteSessionNumber(event);
+          if (number !== null) {
+            event.preventDefault();
+            pick(entries.find((entry) => entry.number === number));
             return;
           }
           if (event.key !== "Tab") return;
@@ -399,6 +434,7 @@ export function CommandPalette({ initialQuery = "", onClose, onOpenShortcuts }: 
                 {section.entries.map((entry) => {
                   index += 1;
                   const i = index;
+                  const chord = entry.number === undefined ? null : paletteSessionKeys(entry.number);
                   return (
                     <button
                       key={entry.key}
@@ -406,6 +442,8 @@ export function CommandPalette({ initialQuery = "", onClose, onOpenShortcuts }: 
                       id={optionId(i)}
                       role="option"
                       aria-selected={i === sel}
+                      aria-disabled={entry.disabled || undefined}
+                      aria-keyshortcuts={chord?.ariaKeys}
                       tabIndex={-1}
                       className={`palette-item${i === sel ? " on" : ""}`}
                       onMouseEnter={() => setActiveKey(entry.key)}
@@ -421,10 +459,11 @@ export function CommandPalette({ initialQuery = "", onClose, onOpenShortcuts }: 
                             </time>
                           </span>
                         )}
-                        {entry.cue ? (
+                        {entry.cue || chord ? (
                           <span className="palette-line">
                             <span className="palette-detail">{entry.detail}</span>
-                            <span className="palette-cue">{entry.cue}</span>
+                            {entry.cue && <span className="palette-cue">{entry.cue}</span>}
+                            {chord && <kbd aria-hidden="true">{chord.keys}</kbd>}
                           </span>
                         ) : entry.detail && <span className="palette-detail">{entry.detail}</span>}
                         {entry.snippet && <span className="palette-detail palette-snippet">{renderSnippet(entry.snippet)}</span>}
