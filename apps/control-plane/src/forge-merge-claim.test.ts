@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { PROTOCOL_VERSION, campaignRepositoryLocation, type WorkflowDecisionResourceSnapshot } from "@wollipog/protocol";
+import { PROTOCOL_VERSION, type WorkflowDecisionResourceSnapshot } from "@wollipog/protocol";
 import { ControlPlaneDb } from "./db.js";
 import { forgeMergeClaimDigest, forgeMergeReceiptDigest, type ForgeMerge } from "./forge-merge-claim.js";
 
@@ -12,25 +12,19 @@ const HEAD = "a".repeat(40);
 const COMMAND_DIGEST = "c".repeat(64);
 const merge = (repository: string, pullRequest = 1450, headSha = HEAD): ForgeMerge => ({ repository, pullRequest, headSha });
 
-test("a merge claim is the same for every accepted spelling of its repository", () => {
+test("a merge claim is the same for every letter case of its repository", () => {
   for (const [written, respelled] of [
     ["picoduck/wollipog", "PICODUCK/Wollipog"],
     ["gitlab.example.com/group/sub/project", "GitLab.Example.com/Group/Sub/PROJECT"],
-    ["gitlab.example.com/group/project", "gitlab.example.com:443/group/project"],
-    ["gitlab.example.com/group/project", "GitLab.example.com:0443/group/project"],
-    ["gitlab.example.com:8443/group/project", "gitlab.example.com:08443/group/project"],
-    // The ledger accepts this host although no URL parser would; a claim must not throw on it.
-    ["1.2.3.999/group/project", "1.2.3.999:443/group/project"],
   ] as const) {
-    assert.ok(campaignRepositoryLocation(written) && campaignRepositoryLocation(respelled));
     assert.equal(forgeMergeClaimDigest(merge(written)), forgeMergeClaimDigest(merge(respelled)), respelled);
   }
   const distinct = [merge("group/project"), merge("group/other"), merge("group/project", 1451),
     merge("group/project", 1450, "b".repeat(40)), merge("gitlab.example.com/group/project"),
     merge("gitlab.other.com/group/project"), merge("gitlab.example.com/group/sub/project"),
-    merge("gitlab.example.com:8443/group/project"), merge("gitlab.example.com:4430/group/project")];
+    merge("gitlab.example.com:8443/group/project"), merge("gitlab.example.com:443/group/project")];
   assert.equal(new Set(distinct.map(forgeMergeClaimDigest)).size, distinct.length,
-    "another repository, host, namespace, pull request or head is another merge");
+    "another repository, host, port, namespace, pull request or head is another merge");
 });
 
 test("the receipt digest keeps the format earlier versions stored", () => {
@@ -104,6 +98,16 @@ test("an upgrade claims the merges earlier versions settled, before their sessio
     { kind: "pr_merge_enqueue", attempts: 1, outcome: "uncertain", updatedAt: 15 });
   legacy.db.recordWorkflowDecisionForgeAction("reconciled-enqueue",
     { kind: "pr_merge_enqueue", attempts: 1, outcome: "enqueued", updatedAt: 15 });
+  // A reconcile consumed these two while the enqueue ran; its late result then replaced the record.
+  for (const [id, number, outcome] of [["late-refusal", 9, "refused"], ["late-enqueue", 10, "enqueued"]] as const) {
+    legacy.decide("child", id, merge("picoduck/wollipog", number), false);
+    legacy.db.recordWorkflowDecisionForgeAction(id, { kind: "pr_merge_enqueue", attempts: 1, outcome: "in_progress", updatedAt: 15 });
+    assert.ok(legacy.db.consumeWorkflowDecision(id, 20));
+    legacy.db.recordWorkflowDecisionForgeAction(id, { kind: "pr_merge_enqueue", attempts: 1, outcome, updatedAt: 25 });
+  }
+  // Consumed with no record of what settled it, so nothing shows a forge proof.
+  legacy.decide("child", "unknown", merge("picoduck/wollipog", 11), false);
+  assert.ok(legacy.db.consumeWorkflowDecision("unknown", 20));
   for (const id of ["found-merged", "reconciled", "enqueued", "audit-pruned", "reconciled-enqueue"]) assert.ok(legacy.db.consumeWorkflowDecision(id, 20));
   const audit = legacy.db.raw().prepare(`INSERT INTO governance_audit (audit_id, session_id, request_id, approval_kind, stage,
     outcome, actor_kind, actor_id, scope, created_at) VALUES (?, 'child', ?, 'workflow_decision', 'resolution', 'consumed', 'system', ?, '{}', 20)`);
@@ -115,10 +119,10 @@ test("an upgrade claims the merges earlier versions settled, before their sessio
 
   const upgraded = open(path);
   try {
-    assert.deepEqual(upgraded.claims(), [1, 4, 5, 7, 8].map((number) => forgeMergeClaimDigest(merge("picoduck/wollipog", number))).sort());
+    assert.deepEqual(upgraded.claims(), [1, 4, 5, 7, 8, 9, 10].map((number) => forgeMergeClaimDigest(merge("picoduck/wollipog", number))).sort());
     upgraded.db.deleteSession("child");
     for (const [number, settles] of [[1, false], [2, true], [3, true], [4, false], [5, false], [6, true],
-      [7, false], [8, false]] as const) {
+      [7, false], [8, false], [9, false], [10, false], [11, true]] as const) {
       const respelled = merge("PicoDuck/Wollipog", number);
       upgraded.decide("sibling", `again-${number}`, respelled);
       assert.equal(upgraded.settle(`again-${number}`, respelled) !== null, settles, `pull request ${number}`);

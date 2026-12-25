@@ -7398,11 +7398,13 @@ export class ControlPlaneDb {
   private backfillForgeMergeClaims(): void {
     this.atomic(() => {
       // A decision that was never armed left no receipt. Wollipog's own enqueue consumes one only by
-      // succeeding, so an `uncertain` or `in_progress` record, like `already_merged`, means the forge
-      // settled it; the audit tells the rest apart for as long as it is retained.
+      // succeeding, and only after recording that result. So any other recorded outcome, or a result
+      // recorded after the consumption, means the forge settled it. The audit tells the rest apart
+      // for as long as it is retained.
       const consumed = this.db.prepare(`SELECT d.session_id AS sessionId, d.resource_snapshot AS snapshot,
           COALESCE(d.consumed_at, d.created_at) AS at, d.action_command_digest IS NULL AND (
-            COALESCE(json_extract(d.forge_action,'$.outcome') IN ('already_merged','uncertain','in_progress'), 0) OR
+            COALESCE(json_extract(d.forge_action,'$.outcome') NOT IN ('enqueued','already_queued'), 0) OR
+            COALESCE(json_extract(d.forge_action,'$.updatedAt') > d.consumed_at, 0) OR
             EXISTS (SELECT 1 FROM governance_audit a WHERE a.request_id=d.occurrence_id AND a.session_id=d.session_id
               AND a.outcome='consumed' AND a.actor_id='workflow-decision-action-reconciliation')) AS unarmedForge
         FROM workflow_decisions d WHERE d.category='pr_merge' AND d.status='consumed'`)
