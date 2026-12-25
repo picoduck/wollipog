@@ -165,7 +165,7 @@ export function CommandPalette({ initialQuery = "", onClose, onOpenShortcuts }: 
   }, [catalog, sessions, storeCurrent]);
 
   // A whole session ID that none of those holds is asked of the server (#4240). The answer joins the
-  // list only for this query; it is not a session the store or the catalog can hand to `pick`.
+  // list only for this query and never enters the store from here: the page that opens it adopts the read.
   const completeId = completeSessionId(q);
   const lookup = useSessionIdLookup(completeId && !known.has(completeId) ? completeId : null);
   const lookedUp = lookup.state === "found" ? lookup.session : null;
@@ -296,6 +296,7 @@ export function CommandPalette({ initialQuery = "", onClose, onOpenShortcuts }: 
       const { id } = entry.view;
       const session = !sessions.has(id) && known.has(id) ? cachedPaletteCatalog(api)?.sessions.get(id) : undefined;
       if (session) loadSession(session);
+      if (lookup.state === "found" && lookup.session.id === id) lookup.handOff();
     }
     // "Sessions" is a destination pick, so it opens the persisted list/board mode.
     navigate(entry.view.name === "inbox" ? sessionsDestination(instanceScope) : entry.view);

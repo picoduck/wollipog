@@ -467,3 +467,32 @@ test("a reviewer's ID shows its row although its requester does not match (#4240
   assert.deepEqual(rowTitles(container), ["Review: Fix the dispatch retry timeout for region west"]);
   assertNoDomNode(container.querySelector(".inbox-state"));
 });
+
+async function expectReviewFoundOnlyById({ container, type }: Awaited<ReturnType<typeof mount>>) {
+  await type("Review: Fix");
+  assert.deepEqual(rowTitles(container), [], "no other search lists a review apart from its requester");
+  await type(SESSION_IDS.reviewer);
+  assert.deepEqual(rowTitles(container), ["Review: Fix the dispatch retry timeout for region west"]);
+  assert.deepEqual(tabs(container).map(([, count]) => count), ["1", "1", "0"]);
+}
+
+test("a reviewer's ID shows and counts its row while its requester is snoozed (#4240)", async () => {
+  const view = await mount({ sessions: sessionIdFixture() });
+  await act(async () => {
+    view.socket.push({
+      type: "session_reminder_upsert",
+      userId: "user-1",
+      reminder: {
+        reminderId: "reminder-west", sessionId: SESSION_IDS.child, scheduleKind: "someday", originalExpression: "someday",
+        wakePolicy: "until_activity", state: "pending", revision: 1, createdAt: 1, updatedAt: 1,
+      },
+    });
+  });
+  await expectReviewFoundOnlyById(view);
+});
+
+test("a reviewer's ID shows and counts its row while its requester is archived (#4240)", async () => {
+  await expectReviewFoundOnlyById(await mount({
+    sessions: sessionIdFixture().map((entry) => entry.id === SESSION_IDS.child ? { ...entry, archived: true } : entry),
+  }));
+});

@@ -20,6 +20,7 @@ import { saveInstanceStorageValue } from "../instance-storage.js";
 import { shortcutDisplay } from "../shortcuts.js";
 import { CommandPalette, useSearchShortcut } from "./CommandPalette.js";
 import { PALETTE_CATALOG_MAX_AGE_MS } from "../palette-catalog.js";
+import { takePrimedSessionDetail } from "../session-open-prefetch.js";
 import { AppBarSearchProvider, DetailBar, PageHeader } from "./PageHeader.js";
 import { Rail } from "./Rail.js";
 import { useIsMobile } from "./useIsMobile.js";
@@ -112,6 +113,8 @@ async function mount(options: {
   initialQuery?: string;
   /** Given, the palette can open the Keyboard Shortcuts reference; each opening records its return target. */
   shortcutsOpened?: Array<HTMLElement | null>;
+  /** Under Strict Mode, as the development app renders. */
+  strict?: boolean;
 } = {}) {
   const container = domWindow.document.createElement("div") as unknown as HTMLDivElement;
   domWindow.document.body.append(container as never);
@@ -178,13 +181,16 @@ async function mount(options: {
       </>
     );
   }
+  const Mode = options.strict ? React.StrictMode : React.Fragment;
   await act(async () => {
     root.render(
-      <ApiProvider client={client}>
-        <StoreProvider connection={connection} navigation={navigation}>
-          <Harness />
-        </StoreProvider>
-      </ApiProvider>,
+      <Mode>
+        <ApiProvider client={client}>
+          <StoreProvider connection={connection} navigation={navigation}>
+            <Harness />
+          </StoreProvider>
+        </ApiProvider>
+      </Mode>,
     );
   });
   if (options.snapshot !== false) await act(async () => {
@@ -197,6 +203,7 @@ async function mount(options: {
   const doc = domWindow.document as unknown as Document;
   return {
     doc,
+    client,
     socket,
     dispatch: (action: Parameters<typeof dispatch>[0]) => dispatch(action),
     stored: (id: string) => storedSessions?.get(id),
@@ -786,6 +793,17 @@ test("a whole ID the client does not hold is looked up once, offered as Open Ses
   await ui.key(ui.input(), "Enter");
   assertNoDomNode(ui.palette());
   assert.deepEqual(ui.view(), { name: "session", id: SESSION_IDS.archived });
+  const handed = takePrimedSessionDetail(ui.client, SESSION_IDS.archived);
+  assert.equal((await handed!.request).session.id, SESSION_IDS.archived, "the page it opens adopts the answer instead of asking again");
+  assert.equal(handed!.load.isCurrent(), true);
+});
+
+test("a palette that opens with a whole ID asks for it once, also when Strict Mode replays its effects (#4240)", async () => {
+  const ui = await mount({ sessions: sessionIdFixture(), initialQuery: SESSION_IDS.archived, strict: true });
+  await ui.key(ui.doc.body, "k", { ctrlKey: true });
+  assert.deepEqual(ui.lookups.map((lookup) => lookup.id), [SESSION_IDS.archived]);
+  await act(async () => { ui.lookups[0]!.found(archivedSessionIdFixture()); });
+  assert.deepEqual(ui.sections(), [["Sessions", ["Fix the dispatch retry timeout for region central"]]]);
 });
 
 test("an ID the server does not answer for says No session with this ID, beside other results or alone (#4240)", async () => {

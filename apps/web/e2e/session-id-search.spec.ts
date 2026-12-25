@@ -98,7 +98,7 @@ test.describe("at 390×844 on a touch phone", () => {
   test.use({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true });
 
   test("Search mode finds a pasted ID, and the palette offers one only the server holds", async ({ page }) => {
-    await open(page);
+    const lookups = await open(page);
     const bar = page.locator(".page-header");
     await bar.getByRole("button", { name: "Search Sessions" }).tap();
     await bar.locator(".inbox-search input").fill(`'${SESSION_IDS.child}'`);
@@ -110,6 +110,7 @@ test.describe("at 390×844 on a touch phone", () => {
     const option = palette(page).getByRole("option");
     await expect(option).toHaveCount(1);
     await expect(option).toContainText(CENTRAL);
+    expect(lookups).toEqual([SESSION_IDS.archived]);
     await expectFullyInViewport(option.locator(".palette-cue"), "Open Session");
     await expectNoHorizontalOverflow(palette(page), "The palette");
     await expectTouchTargets(palette(page), ".palette-item");

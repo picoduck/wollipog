@@ -180,8 +180,9 @@ export function sortInboxSessions(
   sessions: Iterable<SessionView>,
   pinnedSessions: ReadonlySet<string> = new Set(),
   familySessions?: readonly SessionView[],
+  named?: ((sessionId: string) => boolean) | null,
 ): SessionView[] {
-  const all = reviewFamilies([...sessions]);
+  const all = reviewFamilies([...sessions], named);
   const childrenByParent = inboxChildrenByParent(all);
   const workingFamilies = sessionsWithWorkingDescendants((familySessions ?? all).filter((session) => !session.archived));
   const ownKeys = new Map(all.map((session) => [session.id, sessionOrderKey(session, pinnedSessions, workingFamilies.has(session.id))]));
@@ -513,7 +514,8 @@ export function resolveDurableInboxNewSessionPreset(
   };
 }
 
-/** All first, pinned-project-aware Project groups next, and No Project last. Archived rows stay out.
+/** All first, pinned-project-aware Project groups next, and No Project last. Archived rows stay out,
+ * and so does a review apart from its requester, unless `named` picks it (#4240).
  * Against a legacy control plane, retain the former exact runner/workspace grouping unchanged. */
 export function deriveInboxSplits(
   sessions: Iterable<SessionView>,
@@ -521,13 +523,14 @@ export function deriveInboxSplits(
   pinnedSessions: ReadonlySet<string> = new Set(),
   projects: Iterable<ProjectView> = [],
   projectsSupported = false,
+  named?: ((sessionId: string) => boolean) | null,
 ): InboxSplit[] {
   const visible = [...sessions].filter((session) => !session.archived);
   const all = inboxSplit(
     INBOX_ALL_SPLIT_KEY,
     "all",
     "All",
-    sortInboxSessions(visible, pinnedSessions),
+    sortInboxSessions(visible, pinnedSessions, undefined, named),
   );
   if (!projectsSupported) {
     const groups = groupLegacySessionsByWorkspace(visible, pinnedProjects, pinnedSessions).map((group) => {
@@ -541,7 +544,7 @@ export function deriveInboxSplits(
         group.key,
         group.id === null ? "no_project" : "project",
         group.name,
-        sortInboxSessions(group.sessions, pinnedSessions, visible),
+        sortInboxSessions(group.sessions, pinnedSessions, visible, named),
         descriptor,
       );
     });
@@ -553,7 +556,7 @@ export function deriveInboxSplits(
     durableInboxProjectKey(project.id),
     "project",
     project.name,
-    sortInboxSessions(visible.filter((session) => session.projectId === project.id), pinnedSessions, visible),
+    sortInboxSessions(visible.filter((session) => session.projectId === project.id), pinnedSessions, visible, named),
     {
       kind: "durable",
       project,
@@ -566,6 +569,7 @@ export function deriveInboxSplits(
     visible.filter((session) => session.projectId == null),
     pinnedSessions,
     visible,
+    named,
   );
   const noProject = [inboxSplit(
       INBOX_NO_PROJECT_SPLIT_KEY,

@@ -80,6 +80,12 @@ export function primeSessionOpen(sessionId: string, context: SessionOpenPrimeCon
   if (entry.detail || entry.opening) primed.set(sessionId, entry);
 }
 
+/** Leave a detail read made elsewhere, with the fence it was started under, for the surface about to open (#4240). */
+export function primeSessionDetail(api: ApiClient, sessionId: string, detail: PrimedSessionDetail, startedAt: number): void {
+  const primed = primedFor(api, Date.now());
+  if (!primed.has(sessionId)) primed.set(sessionId, { startedAt, detail });
+}
+
 /** Adopt the primed detail lookup for this session, at most once. */
 export function takePrimedSessionDetail(api: ApiClient, sessionId: string, now = Date.now()): PrimedSessionDetail | undefined {
   const entry = primedFor(api, now).get(sessionId);
