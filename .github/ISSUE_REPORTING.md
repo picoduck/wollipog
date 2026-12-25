@@ -74,58 +74,34 @@ admin's account with HTTP 403 ([#4685](https://github.com/picoduck/wollipog/issu
 
 ### Hand the Finding to the Owner
 
-Do this also whenever a private route refuses you or cannot be reached. Do not try again through
-another account, token or endpoint, and do not ask for wider access.
+Do this also whenever a private route refuses you. Do not try another account, token or endpoint, or
+ask for wider access. The owner is the person whose account you are using. If they cannot decide for
+the repository, they take the finding to the repository owner.
 
-The owner is the person whose account you are using. If they cannot decide for the repository, they
-take the finding to the repository owner.
+1. **Write the details down privately.** Include what `SECURITY.md` asks for and your reasons for the
+   classification, but never the value of a credential. Save them in a file that only the current
+   user can read, outside every Git checkout. If that is impossible, write them as a message in the
+   session, but never in its first answer, which session naming may send to another provider. The
+   details stay there until the owner acts.
 
-1. **Check who can read your session.** Everything you write goes into its history, including the
-   contents of a file you save. If people other than the owner can read the session, for example
-   because a team owns it, or if you cannot tell, never write the report from this session, even
-   after the owner answers. Go to step 3 and ask the owner to have it written from a session that
-   only they can read.
-2. **Write the details down.** Include what `SECURITY.md` asks for and your reasons for the
-   classification. Describe any credential you came across, but never include its value. Save them in
-   a file that only the current user can read, outside every Git checkout, and give its path in the
-   session. If an isolated session cannot save a lasting file there, write them as a message in the
-   session, but not in its first answer, which session naming may send to another provider. In a
-   first answer, go to step 3 and write them once the request is answered.
-3. **File an open request.** Say that a private finding needs the owner's decision and which session
-   holds it. Name the session that files the request too, and say that stopping, restarting or
-   archiving that one cancels the request but not the finding. Leave out what was found: a request's
-   text can appear in a notification, and under Full Control it is also sent to the
-   [Decision Model](../docs/decision-model.md), which may run on another provider.
-
-The file or message is where the details are kept until the owner acts. Until a report can be written,
-the only record is the work already in the session's history. Do not share or export the session.
-
-How to file the request depends on the session:
-
-- **Standalone Wollipog session, or a root Orchestrator:** use `request_owner_decision` with
-  `kind: "question"`.
-- **Child of an Orchestrator:** use `request_workflow_decision` with category
-  `implementation_question` and `kind: "question"`. If the Orchestrator receives it, the Orchestrator
-  files its own owner request before it answers the child. If a person receives it instead, it has
-  already reached the owner. Leave the finding out of follow-up recommendations, which are written to
-  be published.
-- **Outside Wollipog:** use the harness's structured question tool.
-- **When the request is refused or there is no such tool:** end your turn by saying only that a
-  private finding needs the owner's decision. A child's Orchestrator sees that and files the owner
-  request. A Full Control root Orchestrator also records a handoff to a person on a new, unfinished
-  work item, in the same neutral words plus a random reference. Campaign Status then shows it, but it
-  may not send the owner a notice. So a standalone session or a root files the request again each time
-  it runs, until one is accepted.
-
-If a request is cancelled before the owner answers, the session that filed it files a new one, with a
-new request ID, as soon as it runs again. If a child has ended, its Orchestrator files it. Do not
-archive a session that holds an undecided finding, because an organization can choose to delete
-archived history.
-
-Until the owner decides, keep the finding out of issues, pull requests, commits, branch names,
-comments and review briefs. That includes any hint that something was found. The owner's answer
-decides how to handle the finding; it does not approve an issue. Publishing one still needs the
-[Agent Publication Gate](#agent-publication-gate).
+   Whatever you write or save also appears in the session's history. If people other than the owner
+   may read the session, or you cannot tell, never write the report in it. Ask the owner to have it
+   written from a session that only they can read.
+2. **File an open request.** Say only that a private finding needs the owner's decision and which
+   session holds it, because notifications and other models can receive the text.
+   - Standalone Wollipog session or root Orchestrator: `request_owner_decision` with
+     `kind: "question"`.
+   - Child of an Orchestrator: `request_workflow_decision` with category `implementation_question`
+     and `kind: "question"`. The Orchestrator files its own owner request before it answers.
+   - Outside Wollipog: the harness's structured question tool.
+3. **Keep a request open.** Stopping, restarting or archiving a session cancels the requests it filed.
+   If a request is cancelled or cannot be filed, end your turn with the same neutral sentence and
+   file a new one, with a new request ID, when the session next runs. For a child, its Orchestrator
+   files it. The owner may not be notified while no request is open.
+4. **Keep the finding private until the owner decides.** Leave it, and any hint of it, out of issues,
+   pull requests, commits, branch names, comments, review briefs and follow-up recommendations. Do
+   not share, export or archive the session. The owner's answer does not approve an issue; publishing
+   one still needs the [Agent Publication Gate](#agent-publication-gate).
 
 ## Public-Content Rules
 
