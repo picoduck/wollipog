@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { spawn, type SpawnSyncReturns } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statfsSync, statSync, writeFileSync } from "node:fs";
 import { hostname, tmpdir } from "node:os";
@@ -46,19 +46,41 @@ function legacyFixture(t: TestContext, transitions: number, holder = missingPid)
 
 type HelperReport = {
   calls: Array<LeaseIoRun & { operation: string; deadlineExceeded: boolean }>;
-  helperFailure: "deadline-exceeded" | "spawn-error" | "missing-before-start" | null;
+  startup: Array<{ step: HelperStartup; durationMs: number; error: string | undefined; status: number | null }>;
+  helperFailure: "deadline-exceeded" | "spawn-error" | "unavailable-before-start" | null;
 };
+type HelperStartup = "compile" | "probe";
 type HelperStart = (operation: string, file: string, options: { timeout?: number | undefined }) => void;
-const helperReport = (): HelperReport => ({ calls: [], helperFailure: null });
+const helperReport = (): HelperReport => ({ calls: [], startup: [], helperFailure: null });
 const helperOperations = ["snapshot", "checkpoint", "successor", "mirror"];
+
+/** The two steps that prepare a helper once per process, before any lease request. */
+function helperStartup(args: readonly string[], input: unknown): HelperStartup | undefined {
+  if (input === WINDOWS_LEASE_IO_TYPES || args.some(arg => arg.endsWith("provider-home-lease-io.c"))) return "compile";
+  return args[0] === "--probe" || args.at(-1)?.includes("GetMethod('Probe')") ? "probe" : undefined;
+}
+const timedOut = (error: unknown): SpawnSyncReturns<string> =>
+  ({ pid: 0, output: [], stdout: "", stderr: "", status: null, signal: "SIGKILL", error: error as Error });
 
 /** `run()` reports a helper killed at its deadline and a missing helper with the same public remedy,
  * so record what each fixed-helper call did and which of the two ended `action` (#4189). The
  * operation is the byte after the request's five-byte protocol magic. Only scalar results are
  * printed: never commands, paths, stdout or stderr. */
-function withHelperReport(t: TestContext, action: () => void, report = helperReport(), beforeStart?: HelperStart): void {
-  let operation = "unknown", outcome = "failed";
-  const restore = interceptSpawnSyncForTest((file, _args, options) => {
+function withHelperReport(t: TestContext, action: () => void, report = helperReport(), beforeStart?: HelperStart, failStartup?: HelperStartup): void {
+  let operation = "unknown", outcome = "failed", preparing = false;
+  const restore = interceptSpawnSyncForTest((file, args, options) => {
+    const step = preparing ? undefined : helperStartup(args, options.input);
+    if (step) {
+      // Run the real call here to see its result; the nested call is forwarded unchanged.
+      preparing = true;
+      const started = performance.now();
+      let result: SpawnSyncReturns<string | Buffer>;
+      try { result = failStartup === step ? timedOut(Object.assign(new Error("injected deadline"), { code: "ETIMEDOUT" })) : spawnSync(file, args, options); }
+      catch (error) { result = timedOut(error); } // The bounded wrapper throws only for a deadline.
+      finally { preparing = false; }
+      report.startup.push({ step, durationMs: performance.now() - started, error: (result.error as NodeJS.ErrnoException | undefined)?.code, status: result.status });
+      return result;
+    }
     if (Buffer.isBuffer(options.input) && options.input.subarray(0, 5).equals(Buffer.from("WPLL4"))) {
       operation = helperOperations[options.input[5]!] ?? "unknown";
       beforeStart?.(operation, file, options);
@@ -70,18 +92,30 @@ function withHelperReport(t: TestContext, action: () => void, report = helperRep
   catch (error) {
     const failed = report.calls.filter(run => run.error).at(-1);
     if (failed) report.helperFailure = failed.deadlineExceeded ? "deadline-exceeded" : "spawn-error";
-    else if (error instanceof LeaseIoError && error.kind === "unavailable") report.helperFailure = "missing-before-start";
+    else if (error instanceof LeaseIoError && error.kind === "unavailable") {
+      const startup = report.startup.at(-1)?.error;
+      report.helperFailure = startup === "ETIMEDOUT" ? "deadline-exceeded" : startup ? "spawn-error" : "unavailable-before-start";
+    }
     throw error;
   } finally {
     observeLeaseIoRunsForTest(); restore();
     // One line: `snapshot 81ms` for an ordinary call, and the reason beside any call that did not finish.
     t.diagnostic(JSON.stringify({ platform: process.platform, outcome, helperFailure: report.helperFailure, helperCalls: report.calls.length,
       helperMs: Math.round(report.calls.reduce((total, run) => total + run.durationMs, 0)), timeoutMs: report.calls[0]?.timeoutMs ?? null,
-      deadlinesExceeded: report.calls.filter(run => run.deadlineExceeded).length,
+      deadlinesExceeded: report.calls.filter(run => run.deadlineExceeded).length + report.startup.filter(run => run.error === "ETIMEDOUT").length,
+      startup: report.startup.map(run => [`${run.step} ${Math.round(run.durationMs)}ms`, run.error, run.status ? `status ${run.status}` : null].filter(Boolean).join(" ")),
       calls: report.calls.map(run => [`${run.operation} ${Math.round(run.durationMs)}ms`, run.deadlineExceeded && "deadline exceeded", run.error, run.signal,
         run.status ? `status ${run.status}` : null].filter(Boolean).join(" ")) }));
   }
 }
+
+// These run first: a prepared helper is kept for the rest of the process.
+for (const step of ["compile", "probe"] as const) test(`a deadline in the helper's ${step} step is not reported as a missing helper`, { timeout: 60_000 }, t => {
+  const { home } = legacyFixture(t, 0), report = helperReport();
+  assert.throws(() => withHelperReport(t, () => { new ProviderHomeLeaseRegistry(owner).acquireHome(home); }, report, undefined, step), /helper unavailable/);
+  assert.equal(report.helperFailure, "deadline-exceeded");
+  assert.deepEqual([report.startup.at(-1)?.step, report.startup.at(-1)?.error, report.calls.length], [step, "ETIMEDOUT", 0]);
+});
 
 for (const transitions of [8, 4096]) test(`an upgrade migrates an in-lock legacy journal with ${transitions} transitions before admitting HOME`, { timeout: 180_000 }, t => {
   const { home, root, lock } = legacyFixture(t, transitions);
@@ -132,7 +166,7 @@ for (const missing of ["before its next use is verified", "between verification 
     assert.throws(() => withHelperReport(t, () => { new ProviderHomeLeaseRegistry(owner, { onCheckpointFailureForTest: error => { throw error; } }).acquireHome(home); },
       report, early ? undefined : hide), /helper unavailable/);
   } finally { if (!existsSync(staged)) renameSync(join(aside, "helper"), staged); }
-  assert.equal(report.helperFailure, early ? "missing-before-start" : "spawn-error");
+  assert.equal(report.helperFailure, early ? "unavailable-before-start" : "spawn-error");
   assert.deepEqual(report.calls.map(run => [run.error, run.deadlineExceeded]), early ? [] : [["ENOENT", false]]);
 });
 
@@ -312,20 +346,23 @@ test("a selected manifest recovers from any subset of its retired records and on
 
 type HelperEdit = [from: string, to: string];
 
-/** The real Windows helper source, changed in memory to append one line per checkpoint selection:
- * `+`/`-` alias present or absent at the start; `w`/`n` a record opened for a rename with or without
- * write-through; `S` a checkpoint selected; `R` a record renamed onto the alias; `a`/`f` a flush of
- * the alias or of another file. */
+/** The real Windows helper source, changed in memory to append one line per checkpoint call that
+ * selects or retires anything: `+`/`-` alias present or absent at the start; `S` a checkpoint
+ * selected; `R` a record renamed onto the alias, either followed by `n` if the renamed handle was not
+ * write-through; `a`/`f` a flush of the alias or of another file. */
 function tracedWindowsHelper(...defect: HelperEdit[]): string {
   const trace: HelperEdit[] = [
-    ["  static void Need(bool value,", `  static string trace="";
-  static SafeFileHandle TracedOpen(string path,uint access,uint share,IntPtr security,uint creation,uint flags,IntPtr template){if((access&WRITE)!=0&&(access&DELETE)!=0)trace+=(flags&WRITE_THROUGH)!=0?"w":"n";return CreateFileW(path,access,share,security,creation,flags,template);}
+    ["  static void Need(bool value,", `  static string trace="";static readonly Dictionary<SafeFileHandle,bool> through=new Dictionary<SafeFileHandle,bool>();
+  static SafeFileHandle TracedOpen(string path,uint access,uint share,IntPtr security,uint creation,uint flags,IntPtr template){var opened=CreateFileW(path,access,share,security,creation,flags,template);lastError=Marshal.GetLastWin32Error();if((access&DELETE)!=0)through[opened]=(flags&WRITE_THROUGH)!=0;return opened;}
+  static int lastError;
+  static bool IsAlias(SafeFileHandle handle){if(!Exists(0,ALIAS))return false;using(var alias=Open(PathFor(0,ALIAS),false,false,false,true))return SameFile(Info(alias),Info(handle));}
   static void Need(bool value,`],
     ["handle=CreateFileW(path,access,", "handle=TracedOpen(path,access,"],
-    ["static void Flush(SafeFileHandle handle){Alive();", 'static void Flush(SafeFileHandle handle){Alive();trace+=Path.GetFileName(Final(handle))==ALIAS?"a":"f";'],
-    ["int result=NtSetInformationFile(", 'trace+=target==ALIAS?"R":"S";int result=NtSetInformationFile('],
-    ["bool copiedOwner=false;Owned(", 'bool copiedOwner=false;trace+=Exists(0,ALIAS)?"+":"-";Owned('],
-    ["    finally{if(anchorHandle!=null)anchorHandle.Dispose();if(guardHandle", `    finally{if(trace.IndexOf('S')>=0)File.AppendAllText(Environment.GetEnvironmentVariable("WOLLIPOG_TEST_LEASE_TRACE"),trace+"\\n");if(anchorHandle!=null)anchorHandle.Dispose();if(guardHandle`],
+    ["if(!handle.IsInvalid)break;int error=Marshal.GetLastWin32Error();", "if(!handle.IsInvalid)break;int error=lastError;"],
+    ["static void Flush(SafeFileHandle handle){Alive();", 'static void Flush(SafeFileHandle handle){Alive();trace+=IsAlias(handle)?"a":"f";'],
+    ["int result=NtSetInformationFile(", 'trace+=(target==ALIAS?"R":"S")+(through[source]?"":"n");int result=NtSetInformationFile('],
+    ["bool copiedOwner=false;Owned(", 'bool copiedOwner=false;trace="";if(operation==1)trace+=Exists(0,ALIAS)?"+":"-";Owned('],
+    ["    finally{if(anchorHandle!=null)anchorHandle.Dispose();if(guardHandle", `    finally{if(trace.IndexOf('S')>=0||trace.IndexOf('R')>=0)File.AppendAllText(Environment.GetEnvironmentVariable("WOLLIPOG_TEST_LEASE_TRACE"),trace+"\\n");if(anchorHandle!=null)anchorHandle.Dispose();if(guardHandle`],
   ];
   return [...defect, ...trace].reduce((source, [from, to]) => {
     assert.equal(source.split(from).length, 2, `the Windows helper no longer contains exactly one: ${from}`);
@@ -333,16 +370,38 @@ function tracedWindowsHelper(...defect: HelperEdit[]): string {
   }, WINDOWS_LEASE_IO_TYPES);
 }
 
-const retirementDefects: Record<string, HelperEdit[]> = {
-  "flushes grow with the number of records": [['Barrier("retirement-moved");', 'Barrier("retirement-moved");Flush(source);']],
-  "a rename is not write-through": [["(write?WRITE_THROUGH:0)", "0"]],
-  "the last rename is not followed by a flush of the alias": [['if(FlushAlias())Barrier("retirement-flushed");', ""]],
-  "an earlier alias is not flushed before a selection": [["    FlushAlias();\n", ""]],
-};
+const blockedByReader = "a reader that permits replacing the alias blocks a selection";
+/** What to run after a first migration, which every source runs. */
+type RetirementScene = "growth" | "later" | "reader" | "mirror";
+const retirementDefects: Array<[defect: string, edits: HelperEdit[], scene?: RetirementScene]> = [
+  ["a job flushes the alias more than once", [['Barrier("retirement-moved");', 'Barrier("retirement-moved");Flush(source);']]],
+  ["a job flushes the alias more than once", [["if(unflushed)Flush(retired);", "if(unflushed){Flush(retired);Flush(retired);}"]]],
+  ["a rename is not write-through", [["(write?WRITE_THROUGH:0)", "0"]]],
+  ["the last rename is not followed by a flush of the alias", [["if(unflushed)Flush(retired);", ""]]],
+  ["the last rename is not followed by a flush of the alias", [["{retired=source;return;}", "{unflushed=false;return;}"]], "mirror"],
+  ["an earlier alias is not flushed first", [["    FlushLeftAlias();", "    "]], "later"],
+  [blockedByReader, [["if(error==32)return;", ""]], "reader"],
+];
 
-test("the retirement trace still matches the Windows helper source", () => {
+/** What is wrong with one traced call. A correct one is, for example, `-ffSfRRRa` or `+aRa`. */
+function traceDefects(trace: string): string[] {
+  const events = trace.replaceAll("n", ""), retirement = events.slice(events.search(/R/u)), retires = events.includes("R");
+  const found = [
+    trace.includes("n") && "a rename is not write-through",
+    events.startsWith("+") && events[1] !== "a" && "an earlier alias is not flushed first",
+    retires && !/a[^R]*$/u.test(retirement) && "the last rename is not followed by a flush of the alias",
+    (/^\+a{2}/u.test(events) || retires && (retirement.match(/a/gu)?.length ?? 0) > 1) && "a job flushes the alias more than once",
+  ].filter(defect => defect !== false);
+  if (found.length === 0 && !/^(?:-|\+a)(?:f{1,2}Sf)?(?:R+a)?$/u.test(events)) found.push(`an unexpected trace: ${trace}`);
+  return found;
+}
+
+test("the retirement trace still matches the Windows helper source and names each defect", () => {
   assert.notEqual(tracedWindowsHelper(), WINDOWS_LEASE_IO_TYPES);
-  for (const edits of Object.values(retirementDefects)) tracedWindowsHelper(...edits);
+  for (const [, edits] of retirementDefects) tracedWindowsHelper(...edits);
+  for (const trace of ["-ffSfRRRa", "+affSfRRRa", "+aRa", "-ffSf"]) assert.deepEqual(traceDefects(trace), [], trace);
+  for (const [trace, defect] of [["-ffSfRaRaRaa", retirementDefects[0]![0]], ["-ffSfRRRaa", retirementDefects[1]![0]], ["-ffSnfRnRna", retirementDefects[2]![0]],
+    ["+affSfRRR", retirementDefects[3]![0]], ["+ffSfRRRa", retirementDefects[5]![0]]] as const) assert.deepEqual(traceDefects(trace), [defect], trace);
 });
 
 /** Extend an anchored, released journal far enough that the next acquisition selects a checkpoint. */
@@ -363,14 +422,14 @@ function appendTransitions(root: string, lock: string, count: number) {
   }
 }
 
-test("Windows retirement flushes once per job and keeps every rename write-through", { skip: process.platform !== "win32", timeout: 180_000 }, async t => {
+test("Windows retirement flushes once per job, keeps renames write-through and tolerates a reader", { skip: process.platform !== "win32", timeout: 240_000 }, async t => {
   // The helper is compiled once per process, so every source runs in its own child.
-  async function defectsOf(source: string): Promise<string[]> {
-    const small = legacyFixture(t, 8), large = legacyFixture(t, 40);
+  async function defectsOf(source: string, scenes: RetirementScene[]): Promise<string[]> {
+    const small = legacyFixture(t, 8), large = legacyFixture(t, scenes.includes("growth") ? 40 : 0);
     const helper = join(small.home, "helper.cs"), script = join(small.home, "trace.mts"), log = join(small.home, "trace.log");
     writeFileSync(helper, source);
     const from = (name: string) => JSON.stringify(import.meta.resolve(name));
-    async function selections(homes: string[]): Promise<string[]> {
+    async function cycle(homes: string[]) {
       writeFileSync(log, "");
       writeFileSync(script, `import{readFileSync}from"node:fs";import{interceptSpawnSyncForTest}from${from("@wollipog/test-support/bounded-child-process")};import{WINDOWS_LEASE_IO_TYPES}from${from("./provider-home-lease-windows-io.ts")};import{ProviderHomeLeaseRegistry}from${from("./provider-home-lease.ts")};
 interceptSpawnSyncForTest((_file,_args,options)=>{if(options.input===WINDOWS_LEASE_IO_TYPES)options.input=readFileSync(${JSON.stringify(helper)},"utf8");return undefined;});
@@ -378,24 +437,64 @@ for(const home of ${JSON.stringify(homes)}){const registry=new ProviderHomeLease
       const child = spawn(process.execPath, ["--import", "tsx", script], { stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, WOLLIPOG_TEST_LEASE_TRACE: log } });
       t.after(() => { if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL"); });
       let output = ""; child.stdout.on("data", b => { output += b; }); child.stderr.on("data", b => { output += b; });
-      assert.equal(await new Promise(resolve => child.once("close", resolve)), 0, output);
-      return readFileSync(log, "utf8").split("\n").filter(Boolean);
+      const status = await new Promise(resolve => child.once("close", resolve));
+      return { status, output, traces: readFileSync(log, "utf8").split("\n").filter(Boolean) };
     }
-    const migrations = await selections([small.home, large.home]);
-    appendTransitions(small.root, small.lock, 16);
-    const later = await selections([small.home]), traces = [...migrations, ...later];
-    assert.deepEqual([migrations.length, later.length], [2, 1], `one selection per cycle: ${traces.join(" ")}`);
-    const [first, second] = migrations as [string, string], count = (trace: string, events: RegExp) => trace.match(events)?.length ?? 0;
-    assert.ok(count(first, /R/gu) >= 8 && count(second, /R/gu) >= count(first, /R/gu) + 32, `renames grow with the journal: ${traces.join(" ")}`);
-    assert.ok(later[0]!.startsWith("+"), `the later selection starts with an alias: ${later[0]}`);
-    return [
-      count(first, /[af]/gu) !== count(second, /[af]/gu) && "flushes grow with the number of records",
-      traces.some(trace => trace.includes("n")) && "a rename is not write-through",
-      traces.some(trace => !/a[^R]*$/u.test(trace)) && "the last rename is not followed by a flush of the alias",
-      !/^\+[^S]*a[^S]*S/u.test(later[0]!) && "an earlier alias is not flushed before a selection",
-    ].filter(defect => defect !== false);
+    const migrated = await cycle(scenes.includes("growth") ? [small.home, large.home] : [small.home]);
+    assert.equal(migrated.status, 0, migrated.output);
+    const [first, second, ...more] = migrated.traces.filter(trace => trace.includes("S")), renames = (trace = "") => trace.match(/R/gu)?.length ?? 0;
+    assert.ok(first && renames(first) >= 8 && Boolean(second) === scenes.includes("growth") && more.length === 0, `one selection per migration: ${migrated.traces.join(" ")}`);
+    if (second) assert.ok(renames(second) >= renames(first) + 32, `renames grow with the journal: ${first} ${second}`);
+    const found = new Set(migrated.traces.flatMap(traceDefects));
+    if (scenes.includes("later")) {
+      appendTransitions(small.root, small.lock, 16);
+      const later = await cycle([small.home]);
+      assert.equal(later.status, 0, later.output);
+      assert.equal(later.traces.filter(trace => /^\+.*S/u.test(trace)).length, 1, `one selection with an alias present: ${later.traces.join(" ")}`);
+      for (const defect of later.traces.flatMap(traceDefects)) found.add(defect);
+    }
+    if (scenes.includes("reader")) {
+      appendTransitions(small.root, small.lock, 16);
+      // Node always shares writing, so hold the alias the way a stricter backup or inspection tool does.
+      const alias = join(small.root, ".mutable-home.retired"), held = join(small.home, "held"), quoted = (path: string) => `'${path.replaceAll("'", "''")}'`;
+      assert.equal(statSync(alias).nlink, 1, "the alias is the held record's only name");
+      const reader = spawn("powershell.exe", ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
+        `$ErrorActionPreference='Stop';$f=[IO.File]::Open(${quoted(alias)},'Open','Read','Read,Delete');[IO.File]::WriteAllText(${quoted(held)},'held');Start-Sleep 120`], { stdio: "ignore" });
+      const closed = new Promise(resolve => reader.once("close", resolve));
+      try {
+        const deadline = performance.now() + 30_000;
+        while (!existsSync(held)) {
+          assert.equal(reader.exitCode, null, "the reader holds the alias"); assert.ok(performance.now() < deadline, "the reader starts");
+          await new Promise(resolve => setTimeout(resolve, 20));
+        }
+        const blocked = await cycle([small.home]);
+        assert.equal(reader.exitCode, null, "the reader held the alias throughout");
+        if (blocked.status !== 0) { assert.match(blocked.output, /Windows code 32/u); found.add(blockedByReader); }
+        else assert.equal(blocked.traces.filter(trace => /^\+f+S/u.test(trace)).length, 1, `a selection passed the reader: ${blocked.traces.join(" ")}`);
+      } finally { reader.kill("SIGKILL"); await closed; }
+    }
+    if (scenes.includes("mirror")) {
+      // Leave one listed record under both of its names: after the first rename, the second name is
+      // a link to the alias itself and stays, so the job ends without another rename.
+      appendTransitions(small.root, small.lock, 16);
+      await (await pauseWriter(t, small.home, "before-retire"))();
+      const listed: Array<{ directory: string; name: string }> = JSON.parse(readFileSync(join(small.root, "mutable-home.recovery.json"), "utf8")).checkpoint.retired;
+      const kept = listed.find(entry => entry.directory === "root" && entry.name.startsWith("next-") && existsSync(join(small.root, entry.name)) && existsSync(join(small.lock, entry.name)))!;
+      for (const entry of listed) if (entry.name !== kept.name && entry.name !== ".mutable-home.retired") rmSync(join(entry.directory === "root" ? small.root : small.lock, entry.name), { force: true });
+      // The killed writer's helper leaves the fence shortly after its parent.
+      for (const deadline = performance.now() + 5_000; ;) {
+        try { readLeaseIoSnapshot(realpathSync(small.root)); break; }
+        catch (error) { if (performance.now() >= deadline) throw error; await new Promise(resolve => setTimeout(resolve, 20)); }
+      }
+      const mirrored = await cycle([small.home]);
+      assert.equal(mirrored.status, 0, mirrored.output);
+      assert.deepEqual([mirrored.traces.length, renames(mirrored.traces[0]), existsSync(join(small.lock, kept.name))], [1, 1, true], `one rename, one kept mirror: ${mirrored.traces.join(" ")}`);
+      for (const defect of mirrored.traces.flatMap(traceDefects)) found.add(defect);
+    }
+    return [...found];
   }
-  const cases: Array<[string[], HelperEdit[]]> = [[[], []], ...Object.entries(retirementDefects).map(([defect, edits]): [string[], HelperEdit[]] => [[defect], edits])];
-  const found = await Promise.all(cases.map(([, edits]) => defectsOf(tracedWindowsHelper(...edits))));
+  const cases: Array<[string[], HelperEdit[], RetirementScene[]]> = [[[], [], ["growth", "later", "reader", "mirror"]],
+    ...retirementDefects.map(([defect, edits, scene]): [string[], HelperEdit[], RetirementScene[]] => [[defect], edits, scene ? [scene] : []])];
+  const found = await Promise.all(cases.map(([, edits, scenes]) => defectsOf(tracedWindowsHelper(...edits), scenes)));
   assert.deepEqual(found, cases.map(([expected]) => expected), "the shipped helper has no defect, and each deliberate defect is detected alone");
 });

@@ -102,14 +102,17 @@ the moved record's exact identity and bytes after every rename. Old target proof
 open through replacement.
 Native structure offsets, zeroed conservative buffer size, synchronous completion and bounded
 UTF-16 target lengths are checked before publication.
-After its last rename, each job flushes the alias once with GENERIC_WRITE, before another job can
-select a checkpoint. A flush per record adds nothing that the write-through rename does not
-already request, and made a 4096-record migration approach the helper timeout on slow storage. A
-helper killed between a rename and that flush leaves an alias whose rename was write-through; the
-next checkpoint call flushes it before selecting anything. A drive that ignores write-through can
-still bring a retired name back after losing power. While the manifest that lists it is selected,
-the record is verified and retired again; once a later checkpoint has replaced that manifest,
-readers refuse the unlisted record. Neither case grants ownership.
+After its last rename, each job flushes the alias once, through a GENERIC_WRITE handle it already
+holds and before another job can select a checkpoint. A flush per record adds nothing that the
+write-through rename does not already request, and made a 4096-record migration approach the helper
+timeout on slow storage. A helper killed between a rename and that flush leaves an alias whose
+rename was write-through; the next checkpoint call flushes it before selecting anything, unless
+another process holds the alias open without write sharing. Such a reader never blocked
+replacement, so it does not block selection either, and the write-through rename then stands alone.
+A drive that ignores write-through can still bring a retired name back after losing power. While
+the manifest that lists it is selected, the record is verified and retired again; once a later
+checkpoint has replaced that manifest, readers refuse the unlisted record. Neither case grants
+ownership.
 No copy, path-based rename fallback or read-only override is used. The last alias, and any surviving hard-linked
 mirror, remain selected-manifest evidence and are committed before the next anchor replaces
 their authorizing checkpoint. Windows byte-range fencing uses a range beyond the record's EOF,
