@@ -11687,6 +11687,10 @@ textarea {
 .provider-selection-status { margin: 0; padding: 0 var(--space-3); color: var(--text-dim); font: var(--type-small); }
 .provider-selection-status:not(:empty) { padding-bottom: var(--space-2); }
 .provider-account-move[aria-disabled="true"] { opacity: 0.45; cursor: default; }
+/* Forced colors (#2135) names the system's unavailable ink, which opacity would blend away. */
+@media (forced-colors: active) {
+  .provider-account-move[aria-disabled="true"] { opacity: 1; }
+}
 /* A skip reason is why the account wasn't chosen, so it wraps rather than truncates. */
 .provider-account-sub:has(.provider-account-skip) { white-space: normal; overflow: visible; flex-wrap: wrap; }
 .provider-account-skip { white-space: normal; overflow-wrap: anywhere; }

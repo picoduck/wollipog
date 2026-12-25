@@ -198,6 +198,19 @@ for (const palette of ["dark", "light"] as const) {
       }
     }
   });
+
+  // The one icon button the themes also dim: an account's Move Up or Move Down at the end of the
+  // Priority Order. Opacity would blend its GrayText into the page.
+  test(`an unavailable Priority Order arrow draws GrayText at full strength in forced colors (${palette})`, async ({ page }) => {
+    await page.emulateMedia({ forcedColors: "active", colorScheme: palette });
+    await page.goto(`/machine-management-e2e.html?priority=on&priorityLimit=1&theme=${palette}&machine=native-t14s`);
+    const arrows = page.locator(".provider-account-move");
+    const unavailable = arrows.and(page.locator('[aria-disabled="true"]'));
+    await expect(unavailable, "the first account cannot move up").toHaveCount(1);
+    expect(await ink(unavailable)).toMatchObject({ text: "GrayText", glyph: "GrayText" });
+    await expect(unavailable).toHaveCSS("opacity", "1");
+    expect((await ink(arrows.and(page.locator(":not([aria-disabled])")).first())).glyph).not.toBe("GrayText");
+  });
 }
 
 for (const theme of ["dark", "light"] as const) {
