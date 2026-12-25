@@ -12,6 +12,7 @@ import {
   UNKNOWN_PARENT_TURN,
   backgroundJobEndReasonLabel,
   backgroundJobEndedByLabel,
+  backgroundJobFacts,
   backgroundJobGroupCounts,
   backgroundJobResultSentence,
   backgroundNotificationStage,
@@ -19,7 +20,7 @@ import {
   groupBackgroundHistory,
   type BackgroundParentTurn,
 } from "../background-work.js";
-import { formatClock, formatDuration, formatRecordedRelativeTime, formatRecordedTimestamp } from "../format.js";
+import { formatClock, formatRecordedRelativeTime, formatRecordedTimestamp } from "../format.js";
 import { statusMeta } from "../status-meta.js";
 import { useTimelineClock } from "../timeline-clock.js";
 import { Notice } from "./Notice.js";
@@ -138,10 +139,7 @@ export function JobDetail({
   const state = backgroundJobCurrentState(job, session.backgroundWorkState, runnerOnline, inventorySupported);
   const label = backgroundJobLabel(job);
   const counts = backgroundJobGroupCounts(group, session.backgroundJobsTruncated === true);
-  const unfinishedSiblings = Math.max(0, counts.total - counts.finished - (job.terminalStatus ? 0 : 1));
-  const running = state === "running";
-  const end = job.terminalObservedAt ?? (running ? now : job.lastObservedAt);
-  const duration = formatDuration(Math.max(0, end - job.registeredAt));
+  const { running, duration, unfinishedSiblings } = backgroundJobFacts(job, state, counts, now);
   const notification = backgroundNotificationStage(group.deliveries);
   const turn = parentTurns.get(job.parentTurnId);
   const turnViewable = onViewTurn !== undefined && job.parentTurnId !== UNKNOWN_PARENT_TURN &&
