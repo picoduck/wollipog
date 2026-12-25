@@ -8,6 +8,7 @@ import { parseSelection as parseSelectionV11 } from "./ci-suite-selection-v1-1.m
 import { parseBrowserEvidence, BROWSER_SELECTION_MARKER } from "./ci-pr-browser-route.mjs";
 import { githubApi } from "./merge-group-cleanup.mjs";
 import { BROWSER_SHARD_COUNT } from "./browser-shard-count.mjs";
+import { NODE_SHARD_COUNT } from "./node-shard-count.mjs";
 
 // Splits merge-group CI time into waiting for a runner and executing, so a queue entry that
 // expires can be attributed to one or the other (#2674). Read-only: it lists runs, jobs and
@@ -18,9 +19,9 @@ export const ADVISORY_JOBS = new Set(["Suite Selection Shadow (Advisory)", "Regr
 const QUEUE_BRANCH = /^gh-readonly-queue\/main\/pr-([1-9][0-9]*)-[a-f0-9]{40}$/;
 const REPOSITORY = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 export const MAX_PAGES = 10;
-// One full ci.yml timing set: four Node shards, Chromium shards, WebKit,
+// One full ci.yml timing set: five Node shards, Chromium shards, WebKit,
 // Suite Selection Shadow and the optional Windows comparison job.
-export const MAX_TIMING_JOBS = 4 + BROWSER_SHARD_COUNT + 1 + 1 + 1;
+export const MAX_TIMING_JOBS = NODE_SHARD_COUNT + BROWSER_SHARD_COUNT + 1 + 1 + 1;
 const POOL = 6;
 const MINUTE = 60_000;
 // GitHub creates a job within seconds of its last dependency finishing.

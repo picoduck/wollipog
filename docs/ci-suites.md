@@ -9,6 +9,13 @@ activation requires separate assurance-policy review.
 
 ## Commands and Inventory
 
+The full Node suite is allocated across five hosted jobs using
+[measured file costs](ci-node-shards-2026-12-25.md). The planner assigns measured
+files in descending cost to the least-loaded shard and distributes unmeasured
+files evenly. Discovery and fast/remaining membership are unchanged; all files
+still run once, including newly added tests. Scheduling estimates do not certify
+hosted runtime or authorize reduced coverage.
+
 ```sh
 pnpm check:fast                         # Candidate portable fast contract
 pnpm check:full                         # Complete portable regression contract
@@ -151,11 +158,11 @@ is justified for sampling. Missing shadow output has no effect on full validatio
 
 Use the [existing attempt collector](merge-queue-wait.md) with an explicit UTC
 window and `--all-events`. Its existing `--timing-job` option also accepts the
-shadow job ID. Collect all four Node shards, ten Chromium shards, WebKit, the
-shadow job and (when it runs) Windows comparison logs: 16 selected jobs without
-Windows, or 17 with it. Pass every selected ID in one call with a repeated
-`--timing-job <id>` and `--browser-shards 10`. The bounded cap is 17 jobs, derived
-from `BROWSER_SHARD_COUNT` plus the four Node shards and three other jobs above;
+shadow job ID. Collect all five Node shards, ten Chromium shards, WebKit, the
+shadow job and (when it runs) Windows comparison logs: 17 selected jobs without
+Windows, or 18 with it. Pass every selected ID in one call with a repeated
+`--timing-job <id>` and `--browser-shards 10`. The bounded cap is 18 jobs, derived
+from `BROWSER_SHARD_COUNT`, `NODE_SHARD_COUNT` and three other jobs above;
 exceeding it fails the command rather than dropping IDs. The collector retains
 its 16 MiB/job redirect/transport boundary, ten timing-summary cap and
 32,000-character timing-marker limit. The

@@ -23,7 +23,7 @@ const run = (id, n, completed = 60) => ({
 
 test("one full current run's timing jobs reach the log reader without truncation", async () => {
   const names = [
-    ...Array.from({ length: 4 }, (_, i) => `Unit Tests (${i + 1})`),
+    ...Array.from({ length: 5 }, (_, i) => `Unit Tests (${i + 1})`),
     ...Array.from({ length: BROWSER_SHARD_COUNT }, (_, i) => `Browser End-to-End Tests (${i + 1})`),
     "WebKit", "Suite Selection Shadow (Advisory)", "Settings-Rows win32 Baselines / Compare",
   ];
