@@ -1869,31 +1869,48 @@ async function expectTapsLand(controls: import("@playwright/test").Locator) {
 }
 
 /**
- * What `text` really paints, read from its pixels, since opacity, filters and masks leave its computed
- * colour as it was: its ink's strongest contrast with the background, and how far the ink stops short of
- * the box's left and right edges.
+ * The glyphs `text` really paints: the pixels that change when only its glyphs are left out, so no
+ * stripe, underline or backdrop passes for them, and no opacity, filter or mask hides them unnoticed.
+ * Returns their strongest contrast with what is behind them, how far they stop short of the box's left
+ * and right edges, and how much of the height the font gives these words is missing.
  */
-async function paintedInk(text: import("@playwright/test").Locator) {
-  const png = (await text.screenshot()).toString("base64");
-  return text.page().evaluate(async (data) => {
-    const image = new Image();
-    image.src = `data:image/png;base64,${data}`;
-    await image.decode();
-    const { width, height } = image;
-    const context = Object.assign(document.createElement("canvas"), { width, height }).getContext("2d")!;
-    context.drawImage(image, 0, 0);
-    const pixels = context.getImageData(0, 0, width, height).data;
-    const luminances = Array.from({ length: width * height }, (_, pixel) => [0.2126, 0.7152, 0.0722].reduce((sum, weight, channel) => {
-      const value = pixels[pixel * 4 + channel]! / 255;
-      return sum + weight * (value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4);
-    }, 0));
-    const counts = new Map<number, number>();
-    for (const luminance of luminances) counts.set(luminance, (counts.get(luminance) ?? 0) + 1);
-    const background = [...counts].sort((a, b) => b[1] - a[1])[0]![0];
-    const contrasts = luminances.map((luminance) => (Math.max(luminance, background) + 0.05) / (Math.min(luminance, background) + 0.05));
-    const inked = contrasts.flatMap((contrast, pixel) => contrast >= 2 ? [pixel % width] : []);
-    return { contrast: Math.max(...contrasts), left: Math.min(...inked), right: width - 1 - Math.max(...inked) };
-  }, png);
+async function paintedGlyphs(text: import("@playwright/test").Locator) {
+  const drawn = await text.screenshot({ animations: "disabled" });
+  const blank = await text.screenshot({
+    animations: "disabled", style: ".machine-detail-meta span { -webkit-text-fill-color: transparent !important; }",
+  });
+  return text.evaluate(async (element, shots) => {
+    const [withGlyphs, without] = await Promise.all(shots.map(async (data) => {
+      const image = new Image();
+      image.src = `data:image/png;base64,${data}`;
+      await image.decode();
+      const { width, height } = image;
+      const context = Object.assign(document.createElement("canvas"), { width, height }).getContext("2d")!;
+      context.drawImage(image, 0, 0);
+      const pixels = context.getImageData(0, 0, width, height).data;
+      const luminances = Array.from({ length: width * height }, (_, pixel) => [0.2126, 0.7152, 0.0722].reduce((sum, weight, channel) => {
+        const value = pixels[pixel * 4 + channel]! / 255;
+        return sum + weight * (value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4);
+      }, 0));
+      return { width, luminances };
+    }));
+    const { width, luminances } = withGlyphs!;
+    const contrasts = luminances.map((luminance, pixel) => {
+      const behind = without!.luminances[pixel]!;
+      return (Math.max(luminance, behind) + 0.05) / (Math.min(luminance, behind) + 0.05);
+    });
+    const inked = contrasts.flatMap((contrast, pixel) => contrast >= 2 ? [pixel] : []);
+    const [columns, rows] = [inked.map((pixel) => pixel % width), inked.map((pixel) => Math.floor(pixel / width))];
+    const ruler = document.createElement("canvas").getContext("2d")!;
+    ruler.font = getComputedStyle(element).font;
+    const words = ruler.measureText((element as HTMLElement).innerText);
+    return {
+      contrast: Math.max(...contrasts),
+      left: Math.min(...columns),
+      right: width - 1 - Math.max(...columns),
+      missingHeight: words.actualBoundingBoxAscent + words.actualBoundingBoxDescent - (Math.max(...rows) - Math.min(...rows) + 1),
+    };
+  }, [drawn, blank].map((shot) => shot.toString("base64")));
 }
 
 /** The kind and OS read exactly `names`, one text line tall, as plain facts apart from every action. */
@@ -1909,9 +1926,10 @@ async function expectCompactLabels(page: import("@playwright/test").Page, names:
     const text = fact.locator("span");
     await expectFullyInViewport(text, label.text);
     expect(await missedPoints(text, "box"), `points of ${label.text} that something covers, from its centre`).toEqual([]);
-    const ink = await paintedInk(text);
-    expect(ink.contrast, `${label.text} is painted readably`).toBeGreaterThanOrEqual(4.5);
-    expect(Math.max(ink.left, ink.right), `${label.text} is painted from end to end`).toBeLessThanOrEqual(3);
+    const glyphs = await paintedGlyphs(text);
+    expect(glyphs.contrast, `${label.text} is painted readably`).toBeGreaterThanOrEqual(4.5);
+    expect(Math.max(glyphs.left, glyphs.right), `${label.text} is painted from end to end`).toBeLessThanOrEqual(3);
+    expect(glyphs.missingHeight, `${label.text} is painted from top to bottom`).toBeLessThanOrEqual(2);
     expect(label.tooltip).toBe(label.text);
     expect(label.cut, `${label.text} is drawn whole`).toBe(false);
     expect(label.height, `${label.text} takes its text's own height`).toBeCloseTo(label.lineHeight, 0);
