@@ -107,6 +107,34 @@ next rediscovery, for a kept Codex as for any other.
 Because a failed pass hands nothing on, it also drops results that were still valid. If the next check then gets
 no answer, Codex is unchecked until one does. Losing them is the safe direction.
 
+## Refused Provider HOMEs
+
+A discovery pass takes the provider-HOME lease of every HOME it inspects. If that is refused, the agent stays
+listed as unavailable with the refusal's fixed text, and Restart and a new session answer 409 with it.
+
+| Refusal | What Happens Next |
+| --- | --- |
+| `busy`, `holder_alive`, `boundary_survivor`, `process_survivor` | Other work holds the HOME, so the refusal ends with that work. `DiscoveryCoordinator` asks for the same admission again, and the text says that the agent returns by itself. |
+| Every other code | It needs a person, a grant, a machine restart or another account. Only the ordinary pass asks again, and the text promises nothing. |
+
+**Checks.** The first check comes 15 seconds after the pass. It repeats only the admission, through the same lease
+registry, and releases it at once. No provider command runs. A granted check changes what the same admission in a
+pass would change: it can succeed an abandoned lease, and it then publishes the release. Checks run one after
+another, so at most one waits in the lease worker, and within one runner a check and a launch share the HOME
+instead of refusing each other.
+
+**Passes.** The same refusal means another wait. Any other answer starts one ordinary pass, and only that pass can
+make the agent available, because it is admitted, or refused, anew. If it ends with a HOME still in use, the wait
+grows from 15 to 30 and then 60 seconds. It starts at 15 again for a HOME that was not in use before, counted since
+a pass last ended with none in use. A HOME that comes and goes therefore costs at most one pass a minute, and an
+agent returns at the latest about a minute after its HOME is free, plus the pass itself.
+
+Checks wait while a harness update runs, and end when the runner stops. An answer that arrives after a newer pass
+has begun is ignored. A pass that a check starts does not renew the retries above.
+
+**Log.** `provider_home_refusal` reports when a refusal `started`, `changed` its code or `ended`. A check that
+changes nothing logs nothing; the next line counts them as `refusedChecks`, with `longestCheckMs`.
+
 ## Ownership and Cleanup
 
 - **Containment.** The main thread gives each worker its own group inside the provider cgroup, and its

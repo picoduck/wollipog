@@ -53,6 +53,24 @@ test("cold worker acquisition and exact reference release leave the heartbeat ti
   assert.ok(Math.max(...delays) <= 500, `dispatch delay ${Math.max(...delays)} ms`);
 });
 
+test("a repeated admission next to a launch neither refuses it nor keeps the HOME", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "wollipog-async-recheck-"));
+  const registry = new AsyncProviderHomeLeaseRegistry("a".repeat(64)), next = new AsyncProviderHomeLeaseRegistry("b".repeat(64));
+  t.after(async () => { await registry.close(); await next.close(); rmSync(root, { recursive: true, force: true }); });
+  for (const checkFirst of [true, false]) {
+    const home = join(root, String(checkFirst));
+    const check = async () => (await registry.acquireHomeReference(home, "claude", { repeated: true })).release();
+    const launch = () => registry.acquireHomeReference(home, "claude");
+    const [first, second] = checkFirst ? [check(), launch()] : [launch(), check()];
+    const reference = (checkFirst ? await second : await first) as Awaited<ReturnType<typeof launch>>;
+    await Promise.all([first, second]);
+    await assert.rejects(next.acquireHome(home, "claude"), (error: unknown) => error instanceof ProviderHomeLeaseError, "the launch still owns the HOME");
+    assert.equal(await reference.release(), true);
+    assert.equal(await next.acquireHome(home, "claude"), true, "nothing is left of the check once the launch ends");
+    assert.equal(await next.releaseHome(home), true);
+  }
+});
+
 test("aborted queued acquisition creates no private reference", async (t) => {
   const root = mkdtempSync(join(tmpdir(), "wollipog-async-cancel-"));
   const registry = new AsyncProviderHomeLeaseRegistry("a".repeat(64));

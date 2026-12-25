@@ -12030,6 +12030,27 @@ test("createSession fails 404 for an unknown agent", () => {
   assert.equal(res.status, 404);
 });
 
+test("Restart says why a listed agent is unavailable, and calls only an absent one unknown (#3760)", () => {
+  const { db, svc } = makeHarness();
+  const created = svc.createSession({ runnerId: RUNNER_ID, workspaceId: WORKSPACE_ID, agentId: AGENT_ID });
+  assert.ok(created.ok);
+  db.updateSessionStatus(created.data!.id, "failed", Date.now());
+  const advertise = (change: (agents: AgentDefinition[]) => AgentDefinition[]) => {
+    const meta = runnerMeta();
+    db.registerRunner({ ...meta, agents: change(meta.agents) }, Date.now(), PROTOCOL_VERSION);
+    const { ok, status, error } = svc.restart(created.data!.id) as { ok: boolean; status?: number; error?: string };
+    return ok ? "restarted" : [status, error];
+  };
+  const without = (agents: AgentDefinition[]) => agents.filter((agent) => agent.id !== AGENT_ID);
+  const blocked = (unavailableReason?: string) => (agents: AgentDefinition[]) =>
+    agents.map((agent) => agent.id === AGENT_ID ? { ...agent, available: false, unavailableReason } : agent);
+  const reason = "Provider HOME ownership blocked discovery. A program from an earlier session is still using this account.";
+  assert.deepEqual(advertise(blocked(reason)), [409, `agent '${AGENT_ID}' is unavailable on runner '${RUNNER_ID}': ${reason}`]);
+  for (const change of [blocked(), without]) assert.deepEqual(advertise(change), [404, `unknown agent '${AGENT_ID}' on runner '${RUNNER_ID}'`]);
+  assert.equal(advertise((agents) => agents), "restarted", "the same Restart works once the agent is offered again");
+  db.close();
+});
+
 test("explicitly unavailable agents cannot create sessions", () => {
   const { db, hub, svc } = makeHarness();
   const unavailable = runnerMeta().agents.map((agent) =>

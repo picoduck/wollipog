@@ -240,6 +240,7 @@ import {
   type ProviderAccountCooldownStore,
 } from "./provider-accounts.js";
 import { providerHomeLaunchRefusal } from "./provider-home-launch-refusal.js";
+import { ProviderHomeLeaseError } from "./provider-home-lease-worker-protocol.js";
 import { providerReadinessObservation, mergeInstallationAndAccountReadiness } from "./provider-readiness.js";
 import { inheritProviderPlugins, pluginProviderForDriver } from "./provider-plugins.js";
 import { handleResolveSteeringAttemptMessage, handleSteerSessionMessage } from "./steering-handler.js";
@@ -2603,7 +2604,11 @@ async function authorizeDiscoveryLaunchHome(agent: AgentDefinition, env: Record<
   const definition = configAgents.find((candidate) => candidate.id === agent.id) ?? agent;
   const account = selectProviderAccountForDiscovery(config.providerAccounts, definition, (candidate) => providerProfileGrants.usable(candidate));
   if (account) Object.assign(launchEnv, providerAccountEnvironment(account));
-  return sessions.prepareDiscoveryProbe(agent, launchEnv, { useLaunchHome: true });
+  return authorizeDiscoveryProbe(agent, launchEnv, { useLaunchHome: true });
+}
+/** Every HOME admission of a discovery pass goes through the coordinator, which asks a refused one again. */
+function authorizeDiscoveryProbe(agent: AgentDefinition, env: Record<string, string>, options: { useLaunchHome?: boolean } = {}) {
+  return discoveryCoordinator.admit(agent, env, options, () => sessions.prepareDiscoveryProbe(agent, env, options));
 }
 /** At least one discovery pass has completed — its result is baked into metadata.agents. */
 let discoveryDone = false;
@@ -2612,7 +2617,8 @@ let discoveryTimer: ReturnType<typeof setInterval> | null = null;
 const npmRecovery = new NpmRecovery({ dataDir: config.dataDir, ownerHash: dataDirLease.ownerHash, runnerId: config.runnerId, log });
 const harnessUpdater = new HarnessUpdater(npmRecovery);
 const discoveryCoordinator = new DiscoveryCoordinator(withCodexVerifications(discoverAndPublish), log,
-  (error) => log(`discovery failed: ${(error as Error).message}`), () => harnessUpdater.running);
+  (error) => log(`discovery failed: ${(error as Error).message}`), () => harnessUpdater.running,
+  (agent, env, options) => sessions.prepareDiscoveryProbe(agent, env, options));
 
 function publishSubscriptionUsageInventory(refresh: boolean): void {
   if (!shouldPublishSubscriptionUsageInventory(discoveryDone, controlPlaneProtocolVersion)) return;
@@ -2662,21 +2668,21 @@ async function discoverAndPublish(verifications: CodexVerifications, refreshMode
         dataDir: config.dataDir,
         allowedAgentIds: config.acpRegistryAgents,
         refresh: refreshModels,
-        authorize: (agent, env) => sessions.prepareDiscoveryProbe(agent, env),
+        authorize: (agent, env) => authorizeDiscoveryProbe(agent, env),
       }).catch((error) => {
         log(`ACP Registry unavailable: ${(error as Error).message}`);
         return [];
       })
     : Promise.resolve([]);
   const [nativeAgents, registryAgents, configuredAcpAgents, editors] = await Promise.all([
-    discoverAgents({ authorize: (agent, env) => sessions.prepareDiscoveryProbe(agent, env), authorizeLaunchHome: authorizeDiscoveryLaunchHome,
+    discoverAgents({ authorize: (agent, env) => authorizeDiscoveryProbe(agent, env), authorizeLaunchHome: authorizeDiscoveryLaunchHome,
       verifications, onLost }),
     registryPromise,
     probeConfiguredAcpAgents(configAgents, (agentId) => {
       const configured = config.agents.find((agent) => agent.id === agentId);
       if (!configured) throw new Error("configured agent is unavailable");
       return resolveAgentEnvironment(configured);
-    }, { authorize: (agent, env) => sessions.prepareDiscoveryProbe(agent, env) }),
+    }, { authorize: (agent, env) => authorizeDiscoveryProbe(agent, env) }),
     discoverEditors(),
   ]);
   verifyNpm?.(nativeAgents);
@@ -2684,7 +2690,7 @@ async function discoverAndPublish(verifications: CodexVerifications, refreshMode
     const configured = config.agents.find((agent) => agent.id === agentId);
     if (!configured) throw new Error("configured agent is unavailable");
     return resolveAgentEnvironment(configured);
-  }, { discovered: nativeAgents, authorize: (agent, env) => sessions.prepareDiscoveryProbe(agent, env),
+  }, { discovered: nativeAgents, authorize: (agent, env) => authorizeDiscoveryProbe(agent, env),
     authorizeLaunchHome: authorizeDiscoveryLaunchHome });
   const discovered = [...nativeAgents, ...registryAgents];
   freshSafeWslLaunches.clear();
@@ -2699,7 +2705,7 @@ async function discoverAndPublish(verifications: CodexVerifications, refreshMode
     new Set(config.agents.filter((agent) => Object.keys(agent.env ?? {}).length > 0).map((agent) => agent.id)));
   const modelEnrichment = {
     refresh: refreshModels,
-    authorize: (agent: AgentDefinition, env: Record<string, string>) => sessions.prepareDiscoveryProbe(agent, env),
+    authorize: (agent: AgentDefinition, env: Record<string, string>) => authorizeDiscoveryProbe(agent, env),
     authorizeLaunchHome: authorizeDiscoveryLaunchHome,
     resolveEnv: (agent: AgentDefinition) => {
       const configured = config.agents.find((candidate) => candidate.id === agent.id);
@@ -2732,18 +2738,24 @@ async function discoverAndPublish(verifications: CodexVerifications, refreshMode
     await Promise.all([containerTargets.refreshInstallations(), cloudTargets.refreshInstallations()]);
     metadata.executionTargets = [...containerTargets.definitions(), ...cloudTargets.definitions()];
   }
+  const accountRefusals = new Map<string, string>();
   const accountStatus = await probeProviderAccountsForDiscovery({ accounts: config.providerAccounts, agents: metadata.agents,
     usable: (account) => providerProfileGrants.usable(account),
     environment: (agent) => runnerLocalAgentEnv(agent.id, agent.driver ?? "acp", agent.context ?? { kind: "native" }),
-    probe: (agent, env, account) => sessions.probeProviderAccountAuthentication(agent, env, ({ billing }) => {
-      if (billing) providerAccountBilling.set(account.id, billing);
-    }),
-    failed: (account) => log(`${account.provider} provider-account authentication probe failed`),
+    // This probe takes the lease of the same launch HOME itself.
+    probe: (agent, env, account) => discoveryCoordinator.admit(agent, env, { useLaunchHome: true },
+      () => sessions.probeProviderAccountAuthentication(agent, env, ({ billing }) => {
+        if (billing) providerAccountBilling.set(account.id, billing);
+      })),
+    failed: (account, error) => {
+      if (error instanceof ProviderHomeLeaseError) accountRefusals.set(account.id, error.message);
+      log(`${account.provider} provider-account authentication probe failed`);
+    },
     observed: (account, report) => providerAccountReadiness.set(account.id, report),
   });
   for (const [accountId, status] of accountStatus) providerAccountAuthStatus.set(accountId, status);
   metadata.agents = endSignedOutRevalidation(projectProviderAccountDiscoveryReadiness(metadata.agents, config.providerAccounts, accountStatus,
-    (account) => providerProfileGrants.usable(account)));
+    (account) => providerProfileGrants.usable(account), process.platform, accountRefusals));
   // A row whose native launch HOME another runner holds was unavailable during enrichment above;
   // its provider account can make it launchable here, and it must not keep the catalog models.
   metadata.agents = await enrichModelsForProjectedAvailability(mergedAgents, metadata.agents,

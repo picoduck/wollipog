@@ -56,7 +56,9 @@ export interface AsyncLeaseOptions {
   pendingLimitForTest?: number;
   engineOptionsForTest?: Pick<ProviderHomeLeaseOptions, "nativeCheckpointBarrierForTest" | "disableCompactionForTest">;
 }
-export interface LeaseCancellation { signal?: AbortSignal; isCurrent?: () => boolean }
+export interface LeaseCancellation { signal?: AbortSignal; isCurrent?: () => boolean;
+  /** A repeated admission: its caller already reported the refusal, so the operation log leaves it out. */
+  repeated?: boolean }
 interface Pending {
   id: string;
   operation: LeaseWorkerOperation;
@@ -70,6 +72,7 @@ interface Pending {
   signal?: AbortSignal;
   abort?: () => void;
   isCurrent?: () => boolean;
+  repeated?: boolean;
   cancelled: boolean;
   acceptedCancel: boolean;
   compensation: boolean;
@@ -231,7 +234,7 @@ export class AsyncProviderHomeLeaseRegistry {
 
   /** Resolves with the operation's value and the id of the request that completed it. */
   private enqueue(operation: LeaseWorkerOperation, cancellation: LeaseCancellation = {}, profile: LeaseProfileBinding = {}): Promise<{ value: boolean; id: string; profileId?: string; inspection?: LeaseWorkerInspection; homeDigest?: string }> {
-    const { signal, isCurrent } = cancellation;
+    const { signal, isCurrent, repeated } = cancellation;
     let expectedProfileId = profile.expectedProfileId;
     if (expectedProfileId === undefined && this.options.expectedProfileIdForHome && leaseWorkerOperationTakesProfile(operation.method)) {
       try { expectedProfileId = this.options.expectedProfileIdForHome((operation as { home: string }).home); } catch {
@@ -256,7 +259,7 @@ export class AsyncProviderHomeLeaseRegistry {
     return new Promise((resolve, reject) => {
       const pending: Pending = { id: randomUUID(), operation, ...(expectedProfileId === undefined ? {} : { expectedProfileId }),
         ...(credentialExpectedProfileId === undefined ? {} : { credentialExpectedProfileId }),
-        deadline: leaseWorkerDeadline(this.deadlineMs), timer: undefined!, signal, isCurrent,
+        deadline: leaseWorkerDeadline(this.deadlineMs), timer: undefined!, signal, isCurrent, repeated,
         enqueuedAt: performance.now(),
         cancelled: false, acceptedCancel: false, compensation: false, phase: "queued",
         resolve: (value, profileId, inspection, homeDigest) => resolve({ value, id: pending.id, ...(profileId === undefined ? {} : { profileId }), ...(inspection === undefined ? {} : { inspection }), ...(homeDigest === undefined ? {} : { homeDigest }) }), reject };
@@ -413,7 +416,7 @@ export class AsyncProviderHomeLeaseRegistry {
     if (pending.operation.method === "close" && reply.ok && reply.value) this.closed = true;
     this.active = undefined; this.remove(pending);
     const finishedAt = performance.now();
-    this.diagnostic({ event: "provider_home_worker_operation", epoch: this.epoch, requestId: pending.id,
+    if (reply.ok || !pending.repeated) this.diagnostic({ event: "provider_home_worker_operation", epoch: this.epoch, requestId: pending.id,
       method: pending.operation.method, queueWaitMs: Math.round(pending.startedAt! - pending.enqueuedAt),
       operationDurationMs: Math.round(finishedAt - pending.startedAt!),
       outcome: pending.cancelled ? "cancelled" : reply.ok ? "completed" : "refused" });

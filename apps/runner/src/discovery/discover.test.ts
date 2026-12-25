@@ -26,7 +26,7 @@ import {
 } from "./discover.js";
 import { resolvedLaunchIdentity } from "./resolve.js";
 import { applyCodexCommandSandboxProbe } from "./codex-app-server.js";
-import { ProviderHomeLeaseError } from "../provider-home-lease-worker-protocol.js";
+import { LEASE_WORKER_ERRORS, ProviderHomeLeaseError } from "../provider-home-lease-worker-protocol.js";
 
 const testAdmission = { authorize: async () => ({ settle: async (proofs: Promise<boolean>[]) => { await Promise.all(proofs); } }) };
 const probeConfiguredAcpAgent: typeof realProbeConfiguredAcpAgent = (agent, env, options) =>
@@ -173,6 +173,19 @@ test("configured ACP discovery refuses missing or denied HOME admission before s
     assert.doesNotMatch(result.unavailableReason!, /PRIVATE_PATH_OR_SECRET/u);
   }
   assert.throws(() => readFileSync(marker), { code: "ENOENT" });
+});
+
+test("configured ACP and Pi rows say why their HOME was refused", async () => {
+  const text = LEASE_WORKER_ERRORS.boundary_survivor;
+  const refuse = async () => { throw new ProviderHomeLeaseError("boundary_survivor"); };
+  assert.equal((await realProbeConfiguredAcpAgent(cfg({ driver: "acp" }), {}, { authorize: refuse })).unavailableReason,
+    `Provider HOME ownership blocked discovery. ${text}`);
+  const pi = async (options: Parameters<typeof probeConfiguredPiAgents>[2]) => (await probeConfiguredPiAgents(
+    [cfg({ id: "pi", driver: "pi" })], () => ({}), { ...options, probe: async () => ({ available: true, authStatus: "authenticated", capabilities: {} as never }) }))[0]!;
+  const blocked = await pi({ authorize: refuse });
+  assert.deepEqual([blocked.available, blocked.unavailableReason], [false, `Provider HOME ownership blocked discovery. ${text}`]);
+  const uninspected = await pi({ authorize: async () => ({ settle: async () => {} }), authorizeLaunchHome: refuse });
+  assert.deepEqual([uninspected.available, uninspected.unavailableReason], [false, `The launch account could not be inspected. ${text}`]);
 });
 
 test("configured ACP discovery awaits whole-tree proof before settling HOME ownership on success and timeout", async () => {

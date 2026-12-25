@@ -216,7 +216,7 @@ export async function probeProviderAccountsForDiscovery(input: {
   usable(account: RunnerProviderAccount): boolean;
   environment(agent: AgentDefinition): Record<string, string>;
   probe(agent: AgentDefinition, env: Record<string, string>, account: RunnerProviderAccount): Promise<ProviderAccountDefinition["authStatus"]>;
-  failed?(account: RunnerProviderAccount): void;
+  failed?(account: RunnerProviderAccount, error: unknown): void;
   observed?(account: RunnerProviderAccount, report: NonNullable<ProviderAccountDefinition["providerReadiness"]>): void;
 }): Promise<Map<string, ProviderAccountDefinition["authStatus"]>> {
   const statuses = new Map<string, ProviderAccountDefinition["authStatus"]>();
@@ -241,19 +241,21 @@ export async function probeProviderAccountsForDiscovery(input: {
     } catch (error) {
       statuses.set(account.id, "unknown");
       input.observed?.(account, providerReadinessObservation(agent, "unknown", error));
-      input.failed?.(account);
+      input.failed?.(account, error);
     }
   }));
   return statuses;
 }
 
 /** With configured accounts, harness selection answers whether any granted compatible account
- * is ready. Per-account observations remain authoritative and no saved default/binding changes. */
+ * is ready. Per-account observations remain authoritative and no saved default/binding changes.
+ * `refusals` says why an account's own HOME was not admitted. */
 export function projectProviderAccountDiscoveryReadiness(
   agents: AgentDefinition[], accounts: RunnerProviderAccount[],
   statuses: ReadonlyMap<string, ProviderAccountDefinition["authStatus"]>,
   usable: (account: RunnerProviderAccount) => boolean,
   platform: NodeJS.Platform = process.platform,
+  refusals: ReadonlyMap<string, string> = new Map(),
 ): AgentDefinition[] {
   return agents.map((agent) => {
     // WSL never implicitly inherits a host account, even if its path happens to be POSIX.
@@ -287,10 +289,12 @@ export function projectProviderAccountDiscoveryReadiness(
     const observations = eligible.map((account) => statuses.get(account.id) ?? "unknown");
     const authStatus = observations.includes("authenticated") ? "authenticated" as const
       : observations.length && observations.every((status) => status === "unauthenticated") ? "unauthenticated" as const : "unknown" as const;
+    const refusal = eligible.map((account) => refusals.get(account.id)).find(Boolean);
     return { ...agent, providerAccountReadiness, available: authStatus === "authenticated", authStatus,
       unavailableReason: authStatus === "authenticated" ? undefined : authStatus === "unauthenticated"
         ? "Sign in to a provider account before starting a session."
-        : "Provider accounts could not be inspected. Review their setup and ownership details.",
+        : agent.unavailableReason ?? (refusal && `A provider account could not be inspected. ${refusal}`) ??
+          "Provider accounts could not be inspected. Review their setup and ownership details.",
       ...(agent.claudeCode ? { claudeCode: { ...agent.claudeCode,
         status: authStatus === "unauthenticated" ? "unauthenticated" as const : "ready" as const,
         auth: { status: authStatus, billingSource: "unknown" as const },

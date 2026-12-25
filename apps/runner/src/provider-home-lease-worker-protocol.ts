@@ -113,7 +113,7 @@ export const LEASE_WORKER_ERRORS: Record<LeaseWorkerError, string> = {
 };
 /** A worker refusal with its typed code, so callers can choose a recovery action without parsing text. */
 export class ProviderHomeLeaseError extends Error {
-  constructor(readonly code: LeaseWorkerError) { super(LEASE_WORKER_ERRORS[code]); }
+  constructor(readonly code: LeaseWorkerError, message = LEASE_WORKER_ERRORS[code]) { super(message); }
 }
 export interface LeaseWorkerExecute {
   kind: "execute"; epoch: string; id: string; deadline: string; operation: LeaseWorkerOperation;

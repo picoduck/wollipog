@@ -12,6 +12,7 @@ import { startControlPlaneProcess, type StartedControlPlaneProcess } from "@woll
 import { defaultLocalDeviceTokenPath, loadOrCreateLocalDeviceToken } from "../../control-plane/src/local-device-credential.js";
 import { linuxLeaseProcessProbe, proveLeaseAbandoned, type LeaseProcessEvidence } from "./provider-home-lease-evidence.js";
 import { agentControlFifoRelayBase, sweepAgentControlFifoRelays } from "./agent-control-fifo-relay.js";
+import { HOME_RECHECK_DELAYS_MS } from "./discovery-recovery.js";
 import { LEASE_WORKER_ERRORS } from "./provider-home-lease-worker-protocol.js";
 import { inspectLeaseCgroup } from "./provider-home-lease-containment.js";
 
@@ -754,30 +755,37 @@ for (const stopMode of ["smoke", "SIGTERM", "SIGINT", "SIGHUP", "SIGKILL", "seco
           }> };
           return body.runners.find((entry) => entry.runnerId === RUNNER_ID)?.agents.find((agent) => agent.id === "mock");
         };
-        await until(async () => {
-          const agent = await advertisedMock();
-          return agent?.available === false && /HOME ownership/u.test(agent.unavailableReason ?? "");
-        },
-          "the configured mock catalog row is retained as unavailable while discovery is ownership-blocked");
-        assert.match((await advertisedMock())?.unavailableReason ?? "", /HOME ownership/u);
-        await reapPredecessor();
-        // Clearing the old boundary does not mutate the already advertised catalog. Discovery
-        // normally refreshes every five minutes; request the supported refresh rather than racing
-        // Restart against the still-unavailable row or restarting this replacement runner again.
         const replacementPid = runner.pid;
-        const rediscovery = await fetch(`${httpBase}/api/runners/${RUNNER_ID}/rediscover`, {
+        const blockedReason = `Provider HOME ownership blocked discovery. ${LEASE_WORKER_ERRORS.boundary_survivor} ` +
+          "This agent becomes available again by itself once that work finishes.";
+        await until(async () => (await advertisedMock())?.available === false,
+          "the configured mock catalog row is retained as unavailable while discovery is ownership-blocked");
+        const restart = () => fetch(`${httpBase}/api/sessions/${sessionId}/restart`, {
           method: "POST", headers: { authorization: `Bearer ${ownerToken}` },
         });
-        assert.equal(rediscovery.status, 200);
+        // One story keeps the survivor past the first repeated admission, which has to be refused too.
+        if (!secondSignal) await delay(HOME_RECHECK_DELAYS_MS[0] + 3_000);
+        assert.deepEqual([(await advertisedMock())?.available, (await advertisedMock())?.unavailableReason], [false, blockedReason]);
+        const refusedRestart = await restart();
+        assert.equal(refusedRestart.status, 409);
+        assert.equal((await refusedRestart.json() as { error: string }).error,
+          `agent 'mock' is unavailable on runner '${RUNNER_ID}': ${blockedReason}`);
+        assert.deepEqual(journal(runnerHome), before, "repeated admissions append nothing while the survivor lives");
+        await reapPredecessor();
+        // Nothing asks for discovery here (#3760): the same runner finds the HOME free by itself.
+        const clearedAt = performance.now();
+        const boundMs = HOME_RECHECK_DELAYS_MS.at(-1)! + 15_000;
         await until(async () => (await advertisedMock())?.available === true,
-          `the same configured mock agent becomes available after rediscovery\n${runnerOutput}`);
+          `the same configured mock agent becomes available within ${boundMs} ms\n${runnerOutput}`, boundMs);
+        t.diagnostic(`configured mock catalog: ownership-blocked -> available ${Math.round(performance.now() - clearedAt)} ms after the boundary emptied, without rediscovery`);
         assert.equal(runner.pid, replacementPid, "catalog recovery did not require another runner restart");
-        t.diagnostic("configured mock catalog: ownership-blocked -> explicit rediscovery -> available on the same replacement runner");
+        const refusals = () => runnerOutput.split("\n").filter((line) => line.includes('"provider_home_refusal"'));
+        await until(() => refusals().some((line) => line.includes('"state":"ended"')), "the runner reported the end of the refusal");
+        for (const line of refusals()) t.diagnostic(line.trim());
+        if (!secondSignal) assert.match(refusals().join("\n"), /"state":"ended".*"refusedChecks":[1-9]/u, "an admission was repeated and refused while the survivor lived");
         // A failed launch requires the real Restart operation; another prompt alone cannot
         // revive it. Keep this same replacement runner and session for the recovery story.
-        const restarted = await fetch(`${httpBase}/api/sessions/${sessionId}/restart`, {
-          method: "POST", headers: { authorization: `Bearer ${ownerToken}` },
-        });
+        const restarted = await restart();
         assert.equal(restarted.status, 200, `session restart failed: ${await restarted.text()}\n${runnerOutput}`);
         await waitForIdle();
       }
