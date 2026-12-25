@@ -9,7 +9,10 @@ const LAUNCHING = 1;
 const STOPPED = 2;
 /** Launching is synchronous and takes milliseconds. Only a stuck worker reaches this. */
 const LAUNCH_IN_PROGRESS_WAIT_MS = 1_000;
-const active = new Set<AgentProcess>();
+/** How long a lookup may take to react to SIGTERM. */
+const LOOKUP_KILL_AFTER_MS = 2_000;
+/** Every probe that runs, and whether it is a lookup. */
+const active = new Map<AgentProcess, boolean>();
 const cancelled = new WeakSet<AgentProcess>();
 let stopProbeWorker: (() => Promise<boolean>) | undefined;
 
@@ -61,7 +64,7 @@ export class DiscoveryStoppedError extends Error {
 
 /** The only way a discovery probe starts. `launch` must create the process before it returns. In the
  * worker, checking for shutdown and launching are one step to the main thread. */
-export function launchDiscoveryProbe(launch: () => AgentProcess): AgentProcess {
+export function launchDiscoveryProbe(launch: () => AgentProcess, lookup = false): AgentProcess {
   if (stopped) throw new DiscoveryStoppedError();
   if (launchGate) {
     // No other launch can be in progress: this thread is the only one that launches, one at a time.
@@ -69,7 +72,7 @@ export function launchDiscoveryProbe(launch: () => AgentProcess): AgentProcess {
   }
   try {
     const child = launch();
-    active.add(child);
+    active.set(child, lookup);
     child.once("close", () => active.delete(child));
     return child;
   } finally {
@@ -84,14 +87,30 @@ export function spawnDiscoveryProbe(options: SpawnAgentOptions): AgentProcess {
   return launchDiscoveryProbe(() => spawnAgent(options));
 }
 
+/** A lookup leads no process group, so only its own handle may end it. That does nothing once it has
+ * exited, when its ID can belong to another process. */
+function endLookup(child: AgentProcess): void {
+  // As at its deadline: a descendant that kept the pipes must not delay the result. What was read by
+  // then may be incomplete, so it is no answer.
+  cancelled.add(child);
+  child.stdout?.destroy();
+  child.stderr?.destroy();
+  if (child.exitCode !== null || child.signalCode !== null || !child.pid) return;
+  child.kill();
+  trackPendingKill(new Promise((resolve) => { child.once("exit", () => resolve(true)); }));
+  setTimeout(() => child.kill("SIGKILL"), LOOKUP_KILL_AFTER_MS).unref();
+}
+
 /** Register cleanup with the daemon's bounded pending-kill drain before it can exit.
  * Probe finalizers still own their individual process proofs and HOME references. */
 export function shutdownDiscoveryProbes(): void {
   stopped = true;
-  for (const child of active) {
+  for (const [child, lookup] of active) {
     // One that already exited by itself keeps its own result; only its descendants still need ending.
     if (child.exitCode === null && child.signalCode === null) cancelled.add(child);
-    killTree(child);
+    // One that cannot be ended leaves the cleanup incomplete, and the others are still ended.
+    try { (lookup ? endLookup : killTree)(child); }
+    catch { trackPendingKill(Promise.resolve(false)); }
   }
   if (stopProbeWorker) trackPendingKill(stopProbeWorker());
 }

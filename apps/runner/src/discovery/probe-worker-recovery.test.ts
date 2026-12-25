@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "@wollipog/test-support/bounded-child-process";
 import { once } from "node:events";
-import { closeSync, constants, existsSync, mkdtempSync, openSync, readFileSync, rmSync } from "node:fs";
+import { closeSync, constants, existsSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -47,6 +47,9 @@ const hang = (pidFile: string) => `require("node:fs").writeFileSync(${JSON.strin
 const command = (file: string, args: string[], tracked: boolean, timeoutMs: number) => [
   "exec", { command: file, args, tracked, options: { timeoutMs, maxBuffer: 1_024, env: { ...process.env } } }, { timeoutMs, owned: tracked },
 ] as const;
+
+/** The marker search of a host, which it also forgets once nothing carries the marker. */
+const leftovers = (host: DiscoveryProbeHost) => (host as unknown as { leftovers: Set<string> }).leftovers.size;
 
 const outcomeOf = (probe: ReturnType<DiscoveryProbeHost["run"]>) =>
   probe.then(({ report }) => report.outcome, (error: DiscoveryProbeError) => error.report.outcome);
@@ -122,6 +125,98 @@ test("a worker that dies without running any code leaves the lease held", { time
   assert.deepEqual(pids.map(alive), [windows, windows]);
   assert.deepEqual(lines.filter((line) => line.includes("unproven")).map((line) => JSON.parse(line) as unknown),
     [{ event: "discovery_probe_cleanup_unproven", probes: 2 }]);
+  assert.equal(await host.shutdown(), false);
+});
+
+for (const when of ["at once", "when its worker dies", "at shutdown"]) {
+  test(`a helper that its worker could not end is ended ${when}, and the proof stays false`, posixOnly, async (t) => {
+    const { directory, pidFile } = setup(t);
+    const allow = join(directory, "allow");
+    let worker!: Worker;
+    const host = new DiscoveryProbeHost((data) => worker = probeWorkerAfter(`
+      const kill = process.kill.bind(process);
+      process.kill = (pid, signal) => signal === "SIGKILL" ? true : kill(pid, signal);`, data), undefined, () => {});
+    t.after(() => host.shutdown());
+    const kill = process.kill;
+    if (when !== "at once") {
+      process.kill = (pid, signal) => signal === "SIGKILL" && !existsSync(allow) ? true : kill.call(process, pid, signal);
+      t.after(() => { process.kill = kill; });
+    }
+    const [name, input, options] = command(process.execPath, ["-e", `
+      require("node:child_process").spawn(process.execPath, ["-e", ${JSON.stringify(stubborn(pidFile))}], { detached: true, stdio: "ignore" });
+      setTimeout(() => {}, 60000);`], true, 2_000);
+    let proof!: Promise<boolean>;
+    const { value } = await host.run(name, input, { ...options, onProcess: (own) => { proof = own; } });
+    assert.deepEqual([value.timedOut, value.provenProcessTreeExit, await proof], [true, false, false]);
+    const pid = await pidIn(pidFile);
+    if (when !== "at once") {
+      await delay(5_000); // The main thread's first attempt fails as well.
+      assert.equal(alive(pid), true);
+      if (when === "at shutdown") {
+        await worker.terminate();
+        await delay(5_000); // Nor does the attempt at the worker's death succeed.
+        assert.equal(alive(pid), true);
+      }
+      writeFileSync(allow, "");
+      if (when === "at shutdown") assert.equal(await host.shutdown(), false, "an earlier failure keeps the lease");
+      else await worker.terminate();
+    }
+    await ends(pid, "it was left running");
+    await eventually(() => leftovers(host) === 0, "its marker was kept for good");
+  });
+}
+
+for (const crashes of [true, false]) test(`${crashes ? "a crash" : "shutdown"} ends a lookup only through its own handle, and not once it has exited`, { timeout: 60_000 }, async (t) => {
+  const { pidFile } = setup(t);
+  const state = new Int32Array(new SharedArrayBuffer(8));
+  // Counts every signal by number, to a process or a group, and every start of a program for that.
+  const host = new DiscoveryProbeHost((data) => probeWorkerAfter(`
+    const { ChildProcess } = require("node:child_process");
+    const { spawn } = ChildProcess.prototype;
+    const kill = process.kill.bind(process);
+    process.kill = (pid, signal) => { if (signal !== 0) Atomics.add(workerData.state, 1, 1); return kill(pid, signal); };
+    ChildProcess.prototype.spawn = function (options) {
+      if (/kill/iu.test(options.file)) Atomics.add(workerData.state, 1, 1);
+      return spawn.call(this, options);
+    };
+    setInterval(() => { if (Atomics.load(workerData.state, 0) !== 0) throw new Error(); }, 20);`, data, { state }), undefined, () => {});
+  t.after(() => host.shutdown());
+  // It exits at once, and what it started keeps its output open.
+  const exited = outcomeOf(host.run(...command(process.execPath, ["-e", `
+    require("node:child_process").spawn(process.execPath, ["-e", "setTimeout(() => {}, 15000)"], { stdio: "inherit", detached: true }).unref();
+    require("node:fs").writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));`], false, 30_000)));
+  const running = setup(t);
+  const hangs = outcomeOf(host.run(...command(process.execPath, ["-e", hang(running.pidFile)], false, 30_000)));
+  const pid = await pidIn(running.pidFile);
+  await ends(await pidIn(pidFile), "the lookup went on");
+  await delay(300); // The worker sees the exit too.
+  const outcome = crashes ? "worker_failed" : "cancelled"; // Not "completed": its output may be incomplete.
+  if (crashes) {
+    Atomics.store(state, 0, 1);
+    await exited;
+  }
+  const startedAt = performance.now();
+  assert.equal(await host.shutdown(), true);
+  assert.equal(Atomics.load(state, 1), 0, "something was signalled by number");
+  assert.ok(performance.now() - startedAt < 8_000, "the open output held up the cleanup");
+  assert.equal(alive(pid), false);
+  assert.deepEqual([await exited, await hangs], [outcome, outcome]);
+});
+
+test("a worker that was given up still answers and makes room when its cleanup fails as a whole", { timeout: 60_000 }, async (t) => {
+  const { pidFile } = setup(t);
+  let held!: ReturnType<typeof heldProbeWorker>;
+  const lines: string[] = [];
+  const host = new DiscoveryProbeHost((data) => (held = heldProbeWorker(data, "Promise.allSettled = () => { throw new Error(); };")).worker,
+    500, (line) => lines.push(line));
+  assert.equal(await outcomeOf(host.run(...command(process.execPath, ["-e", hang(pidFile)], false, 5_000))), "worker_failed");
+  const pid = await pidIn(pidFile);
+  const exited = once(held.worker, "exit");
+  held.release(); // The shutdown message is waiting.
+  await exited;
+  await ends(pid, "it was left running");
+  await eventually(() => lines.some((line) => line.includes("cleanup_unproven")), "it was not reported");
+  assert.equal((host as unknown as { lanes: Set<unknown> }).lanes.size, 0, "it still takes up room");
   assert.equal(await host.shutdown(), false);
 });
 

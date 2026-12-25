@@ -72,23 +72,32 @@ never contains a path, argument, environment value or output.
   daemon's bounded pending-kill drain. The two threads share a launch gate. Once shutdown
   has closed it, a queued probe never launches. It waits, for at most a second, only for a launch that
   has already begun. If that launch is stuck, shutdown terminates the worker, so it cannot continue,
-  and treats it as one that died.
+  and treats it as one that died. A worker that was given up before gets a second to say that it goes on
+  and cleans up. If it does not, the same happens to it.
+- **Lookups.** A lookup leads no process group, so it is ended only through its own process handle, and
+  never once it has exited, when its ID can belong to another process.
 - **Windows and WSL.** `run()` ends only the root process at a deadline, as before. For a command in
   WSL that is the `wsl.exe` relay.
 
 ## When a Worker Fails
 
-**The worker that launched a process ends it, through its own handles.** The main thread keeps no
-record of what a worker launched. It only answers the callers.
+**The worker that launched a process ends it, through its own handles.** The main thread
+answers the callers. Of the processes it knows only the random marker in each probe's environment.
 
 | What Happens | Probes | Processes |
 | --- | --- | --- |
-| **Crash.** An exception that nothing in the worker catches. | The main thread answers those that are pending `worker_failed`. | The worker takes no new work, ends everything it launched exactly as it does at shutdown, and then exits. This may take 30 seconds, plus one for the last answers. A further exception changes nothing. |
+| **Crash.** An exception that nothing in the worker catches. | The main thread answers those that are pending `worker_failed`. | The worker takes no new work, ends everything it launched exactly as it does at shutdown, and then exits. This may take 30 seconds, plus one for the last answers. A further exception changes nothing. If ending one process fails, the others are still ended and the cleanup counts as incomplete. |
 | **Stuck.** No reply within a minute after a probe's deadline, for example because the system holds up a launch. | The same. None is started a second time. | When the worker goes on, it does the same as after a crash. Until then, what it launched keeps running. |
-| **Death** without running any code, for example because its memory ran out, or because the cleanup itself threw. | The same. | On Linux and macOS the main thread looks once for the unfinished probes' environment marker and in the worker's cgroup, and ends what it finds. On Windows and in WSL it signals nothing, because it could not tell those processes from others. |
+| **Death** without running any code, for example because its memory ran out. | The same. | On Linux and macOS the main thread looks for the unfinished probes' marker and in the worker's cgroup, and ends what it finds. On Windows and in WSL it signals nothing, because it could not tell those processes from others. |
 
 In each case the next probe gets a new worker. A worker keeps its thread until it has cleaned up. Once
 four of them exist, a further probe is answered `worker_failed` at once.
+
+When a worker runs out of heap, Node usually ends only that worker. It can also end the whole runner.
+
+A provider command can be answered without a proof that its tree is gone. On Linux and macOS the main
+thread then keeps its marker and ends whatever still carries it: at once, whenever a worker ends without
+a complete cleanup, and at shutdown. It forgets the marker once nothing carries it. The proof stays false.
 
 None of this proves that one probe's tree has ended, so each affected provider-HOME reference stays held.
 If a worker's cleanup did not succeed, or it died without one, the runner logs

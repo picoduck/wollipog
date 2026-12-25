@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { once } from "node:events";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
@@ -95,6 +96,56 @@ test("a WSL probe's process group is ended by its worker when its launch returns
   release();
   await eventually(async () => !await alive(), "the group was left running");
   assert.equal(await host.shutdown(), true);
+});
+
+for (const busy of [false, true]) {
+  test(`a WSL probe's process group is ended when shutdown begins before its worker could say that it goes on${busy ? ", and the main thread is busy" : ""}`, { skip, timeout: 90_000 }, async (t) => {
+    standInForWsl(t);
+    let release!: () => void;
+    let gate!: Int32Array;
+    const host = new DiscoveryProbeHost((data) => {
+      const held = heldProbeWorker(data);
+      release = held.release;
+      gate = data.launchGate;
+      return held.worker;
+    }, 0, () => {});
+    const { outcome, alive } = await started(t, host, "group", windows ? 20_000 : 3_000);
+    assert.equal(await outcome, "worker_failed");
+    release();
+    // Nothing the worker says is read while this thread is busy.
+    for (const end = performance.now() + 10_000; (Atomics.load(gate, 0) & 1) !== 0; ) assert.ok(performance.now() < end, "the launch never returned");
+    const stopped = host.shutdown();
+    // Longer than the worker is given. What it said by then still counts.
+    for (const end = performance.now() + (busy ? 1_500 : 0); performance.now() < end;);
+    assert.equal(await stopped, true);
+    assert.equal(await alive(), false, "the group was left running");
+  });
+}
+
+test("a WSL probe whose cleanup cannot be started does not keep its worker from ending the others", { skip, timeout: 120_000 }, async (t) => {
+  standInForWsl(t);
+  let held!: ReturnType<typeof heldProbeWorker>;
+  const lines: string[] = [];
+  // The held probe is late when its launch returns, and ends its own group first. The next one to be
+  // ended is the first in the worker's list. `spawn` throws like this when there is no memory.
+  const host = new DiscoveryProbeHost((data) => (held = heldProbeWorker(data, `
+    const launch = ChildProcess.prototype.spawn;
+    let cleanups = 0;
+    ChildProcess.prototype.spawn = function (options) {
+      if (/taskkill/iu.test(options.file) && ++cleanups === 2) throw new Error("spawn ENOMEM");
+      return launch.call(this, options);
+    };`, 3)).worker, 0, (line) => lines.push(line));
+  const first = await started(t, host, "group", 90_000);
+  const second = await started(t, host, "group", 90_000);
+  const last = await started(t, host, "group", windows ? 20_000 : 3_000);
+  assert.deepEqual(await Promise.all([first.outcome, second.outcome, last.outcome]), ["worker_failed", "worker_failed", "worker_failed"]);
+  const exited = once(held.worker, "exit");
+  held.release(); // The shutdown message is waiting.
+  await exited;
+  assert.deepEqual([await second.alive(), await last.alive()], [false, false], "the other groups were left running");
+  assert.equal(await first.alive(), true, "this test did not make its cleanup fail");
+  assert.equal(await host.shutdown(), false, "that is not called complete");
+  assert.match(lines.join("\n"), /unproven/u);
 });
 
 // At its deadline a command loses its relay, and only that. A crash must not do less.

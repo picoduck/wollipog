@@ -28,17 +28,19 @@ export function crashableProbeWorker(data: ProbeWorkerData, options?: { stderr?:
   return { worker, crash: () => { Atomics.store(state, 0, 1); }, launched: () => Atomics.load(state, 1) };
 }
 
-/** A worker whose first launch is held once its process exists. Only that one: on macOS the worker also
- * starts `ps` this way. */
-export function heldProbeWorker(data: ProbeWorkerData): { worker: Worker; release(): void } {
+/** A worker whose first launch, or the one numbered `held`, is held once its process exists. Only that
+ * one: on macOS the worker also starts `ps` this way. */
+export function heldProbeWorker(data: ProbeWorkerData, code = "", held = 1): { worker: Worker; release(): void } {
   const state = new Int32Array(new SharedArrayBuffer(4));
   const worker = probeWorkerAfter(`
+    let launches = 0;
     const { ChildProcess } = require("node:child_process");
     const { spawn } = ChildProcess.prototype;
     ChildProcess.prototype.spawn = function (options) {
       const result = spawn.call(this, options);
-      if (Atomics.compareExchange(workerData.state, 0, 0, 1) === 0) Atomics.wait(workerData.state, 0, 1, 40000);
+      if (++launches === ${held}) Atomics.wait(workerData.state, 0, 0, 40000);
       return result;
-    };`, data, { state });
-  return { worker, release: () => { Atomics.store(state, 0, 2); Atomics.notify(state, 0); } };
+    };
+    ${code}`, data, { state });
+  return { worker, release: () => { Atomics.store(state, 0, 1); Atomics.notify(state, 0); } };
 }

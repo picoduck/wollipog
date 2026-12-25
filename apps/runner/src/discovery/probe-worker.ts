@@ -97,7 +97,7 @@ async function execute({ name, input, runtime }: Extract<ProbeWorkerRequest, { k
       ? await execTracked(command, args, options, runtime.descendantMarker)
       : await execUntracked(command, args, { ...options, env: { ...options.env,
         // Lets the main thread find the lookup if this worker dies.
-        [WORKTREE_DESCENDANT_MARKER_ENV]: runtime.descendantMarker } }, launchDiscoveryProbe);
+        [WORKTREE_DESCENDANT_MARKER_ENV]: runtime.descendantMarker } }, (spawn) => launchDiscoveryProbe(spawn, !tracked));
     return { value, report, proven: value.provenProcessTreeExit === true };
   }
   const probe = new InteractiveProbe(runtime);
@@ -129,24 +129,31 @@ function runDiscoveryProbeWorker(): void {
   };
   const running = new Set<Promise<void>>();
   let stopping = false;
-  /** End everything this worker launched, through its own handles, and take no new work. */
+  /** End everything this worker launched, through its own handles, and take no new work. Whatever goes
+   * wrong, it still waits for what it has begun, and answers. */
   const stop = () => {
     if (stopping) return;
     stopping = true;
     send({ kind: "stopping" });
-    shutdownDiscoveryProbes();
-    // Also try again to end trees that an earlier attempt could not.
-    terminateDescendantBoundariesAfterPendingKills();
-    void waitForPendingKills(SHUTDOWN_DRAIN_MS).then(async (complete) => {
-      await Promise.race([Promise.allSettled(running), delay(LAST_ANSWERS_MS)]);
-      send({ kind: "stopped", complete });
-    });
+    let failed = false;
+    // The second step tries again to end trees that an earlier attempt could not.
+    for (const step of [shutdownDiscoveryProbes, terminateDescendantBoundariesAfterPendingKills]) {
+      try { step(); }
+      catch (error) { failed = true; logStray("cleanup error", error); }
+    }
+    void (async () => {
+      try {
+        if (!await waitForPendingKills(SHUTDOWN_DRAIN_MS)) failed = true;
+        await Promise.race([Promise.allSettled(running), delay(LAST_ANSWERS_MS)]);
+      } catch (error) { failed = true; logStray("cleanup error", error); }
+      send({ kind: "stopped", complete: !failed });
+    })();
   };
   // As in the runner itself, a stray rejection must not take down every probe that is running. The
   // probe it came from still has its deadline.
   process.on("unhandledRejection", (reason) => logStray("unhandledRejection", reason));
   // After an exception nothing here can be trusted for new work, but only this thread has the handles
-  // of what it launched. A further exception changes nothing. One in this handler ends the worker.
+  // of what it launched. A further exception changes nothing.
   let crashed = false;
   process.on("uncaughtException", (error) => {
     if (crashed) return;
