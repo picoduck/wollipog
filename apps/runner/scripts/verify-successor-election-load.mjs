@@ -4,10 +4,11 @@ import { cpus, release, tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Worker } from "node:worker_threads";
-import { runFocusedValidation, combineFailures } from "./successor-load-lifecycle.mjs";
+import { runFocusedValidation, combineFailures, ELECTION_TEST, HUNG_READINESS_TEST } from "./successor-load-lifecycle.mjs";
 
 // Opt-in #2378 validation: two owned CPU + 16 KiB write/delete workers remain active
-// during five consecutive executions of the exact real-process election fixture.
+// during five consecutive executions of the exact real-process election fixture. Each run also
+// hangs readiness, so forced cleanup of the owned trees is exercised under the same load (#3391).
 const root = mkdtempSync(join(tmpdir(), "wollipog-successor-election-load-"));
 const repo = fileURLToPath(new URL("../../..", import.meta.url));
 const counters = new Int32Array(new SharedArrayBuffer(12));
@@ -32,18 +33,21 @@ async function bounded(promise, ms, label) {
 // The fixture's own bounds must fire first so its phase diagnostics and owned cleanup run:
 // up to thirty-second readiness on Windows, a reporting deadline of at most 58 seconds,
 // cleanup grace of at most 23 (both scaled by the measured helper call, #3859), then five
-// seconds of forced cleanup.
+// seconds of forced cleanup: 116 seconds. The hung-readiness test adds at most about 6 (one of
+// readiness, 50ms of grace, five of forced cleanup), so both fit in one invocation.
 const FIXTURE_TIMEOUT_MS = 130_000;
+const tests = [ELECTION_TEST, HUNG_READINESS_TEST];
 async function run() {
   healthy();
   await runFocusedValidation({
     cwd: repo,
     args: [
       "--import", "tsx", "--test", "--test-reporter=tap", `--test-timeout=${FIXTURE_TIMEOUT_MS}`,
-      "--test-name-pattern=^the exclusive successor elects one winner across real runner processes$",
+      ...tests.map((name) => `--test-name-pattern=^${name}$`),
       "apps/runner/src/provider-home-lease.test.ts",
     ],
     outerMs: FIXTURE_TIMEOUT_MS + 15_000,
+    tests,
     onOutput: (chunk) => process.stdout.write(chunk),
   });
 }

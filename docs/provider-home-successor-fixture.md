@@ -70,7 +70,8 @@ launcher. The same job's successful 14.5-second startup includes the slow-start 
 hung-readiness fault still uses one second. Production deadlines remain unchanged.
 
 The focused load runner allows 130 seconds for each fixture and 145 seconds overall per run,
-so the fixture's readiness, reporting, and cleanup bounds fire first. The opt-in five-run step
+so the fixture's readiness, reporting, and cleanup bounds fire first: at most 116 seconds for the
+election and about 6 for the hung-readiness test in the same run. The opt-in five-run step
 allows fifteen minutes for five outer bounds plus worker startup/cleanup and scheduling margin.
 
 These measurements establish a defect in the fixture's combined phase budget. Historical Windows
@@ -84,12 +85,42 @@ are covered with real children. Cleanup signals only the owned child trees and r
 temporary root (including helper staging outside the HOME) after observed closure; incomplete cleanup retains that HOME and fails explicitly. Cleanup errors remain visible after an
 earlier failure; tree termination must be followed by observed child closure within its existing bound.
 
+## What Forced Cleanup Proves
+
+A failure that needed forced cleanup gives each contender a `cleanup` result beside `closed`, which
+only says that the direct child closed:
+
+| `cleanup` | Meaning | Proved |
+| --- | --- | --- |
+| `closed before the kill` | The contender closed before its tree kill started | Yes |
+| `tree terminated` | The kill accounted for the tree and the contender closed | Yes |
+| `tree termination unproved` | The kill could not account for the tree, for example a member still running | No |
+| `tree kill timed out` | The kill gave no answer within the five-second bound | No |
+| `tree terminated but close not observed` | The kill accounted for the tree, but the contender's close never arrived | No |
+
+Any unproved result fails with `fixture-owned tree cleanup incomplete; temporary HOME retained`
+after the original failure, and leaves the fixture root in place.
+
+On Windows, `taskkill /T /F` exits nonzero when a tree member exits by itself while taskkill is
+working. Before #4394 that alone counted as a surviving tree, so the hung-readiness test failed
+intermittently with both contenders closed (#3391). `killWindowsTreeAndWait` now checks whether the
+members taskkill named are still running. In 278 complete Windows Platform Isolation jobs from
+2026-11-09 to 2026-12-20 the hung-readiness test reached that check in 11 and passed in all 278.
+taskkill had named the contender itself in six and a descendant in five.
+
+Two tests drive forced cleanup through that production check on every platform, with a scripted
+taskkill report about a real process the test spawned. One names a process that has already exited:
+cleanup is proved and the root is removed. The other names one that is still running, and never
+answers for the second contender: the readiness failure stays first, both reasons are reported and
+the root is retained. The other fixture tests use the real tree kill.
+
 ## Five Runs Under Concurrent Load
 
 Run `node apps/runner/scripts/verify-successor-election-load.mjs` from the repository. Two owned
 workers continuously consume CPU and write/delete 16 KiB temporary files throughout five consecutive
-executions of the exact focused election test. The harness verifies each test actually ran and
-that both load workers advanced during every run, and prints platform, Node, CPU, and phase data.
+executions of the exact focused election test and the hung-readiness test, which forces cleanup of
+both owned trees. The harness verifies that each named test actually ran and passed and that both
+load workers advanced during every run, and prints platform, Node, CPU, and phase data.
 Cancellation allows the current bounded fixture to finish cleanup before stopping the load workers.
 
 Each focused invocation creates its own fixture parent before launching Node and passes it through
@@ -114,5 +145,5 @@ evidence and an unrelated process/file, and injects termination, close-wait, and
 Its synthetic detached child exits itself after eight seconds; the tests never signal stored PIDs.
 
 For native Windows evidence, dispatch the Platform Isolation workflow on the tested branch with
-`successor_election_load=true`. The Windows job runs the five focused loaded tests alongside the
+`successor_election_load=true`. The Windows job runs the five focused loaded runs alongside the
 complete normal platform job. Linux validation does not substitute for these Windows results.
