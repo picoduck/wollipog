@@ -80,9 +80,10 @@ the repository, they take the finding to the repository owner.
 
 1. **Write the details down privately.** Include what `SECURITY.md` asks for and your reasons for the
    classification, but never the value of a credential. Save them in a file that only the current
-   user can read, outside every Git checkout. If that is impossible, write them as a message in the
-   session, but never in its first answer, which session naming may send to another provider. The
-   details stay there until the owner acts.
+   user can read, outside every Git checkout and every temporary directory, where it survives a
+   restart. If that is impossible, write them as a message in the session, but never in its first
+   answer, which session naming may send to another provider. The details stay there until the owner
+   acts.
 
    Whatever you write or save also appears in the session's history. If people other than the owner
    may read the session, or you cannot tell, never write the report in it. Ask the owner to have it
@@ -95,9 +96,10 @@ the repository, they take the finding to the repository owner.
      and `kind: "question"`. The Orchestrator files its own owner request before it answers.
    - Outside Wollipog: the harness's structured question tool.
 3. **Keep a request open.** Stopping, restarting or archiving a session cancels the requests it filed.
-   If a request is cancelled or cannot be filed, end your turn with the same neutral sentence and
-   file a new one, with a new request ID, when the session next runs. For a child, its Orchestrator
-   files it. The owner may not be notified while no request is open.
+   If a request is cancelled or cannot be filed, use the same neutral sentence to end your turn and in
+   any handoff your workflow requires. File a new request, with a new request ID, when the session
+   next runs. For a child, its Orchestrator files it. The owner may not be notified while no request
+   is open.
 4. **Keep the finding private until the owner decides.** Leave it, and any hint of it, out of issues,
    pull requests, commits, branch names, comments, review briefs and follow-up recommendations. Do
    not share, export or archive the session. The owner's answer does not approve an issue; publishing
