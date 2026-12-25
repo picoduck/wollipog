@@ -103,19 +103,24 @@ export class QuestionAnswerers {
   /** Let the command's answer prove its member for what follows, durably before the send. Returns a
    * function that takes that back when the send is refused. */
   markSent(sessionId: string, commandId: string): () => void {
-    const marked = this.db.prepare(
-      `UPDATE question_answerers SET sent_after=?, exact=(asking>0 AND ?)
-        WHERE session_id=? AND command_id=? AND sent_after IS NULL`,
-    ).run(this.resolutions(sessionId), this.historyComplete(sessionId) ? 1 : 0, sessionId, commandId);
-    return () => {
-      if (Number(marked.changes)) this.db.prepare(
-        "UPDATE question_answerers SET sent_after=NULL, exact=0 WHERE session_id=? AND command_id=?",
-      ).run(sessionId, commandId);
+    const row = this.db.prepare(
+      "SELECT occurrence_id, asking FROM question_answerers WHERE session_id=? AND command_id=? AND sent_after IS NULL",
+    ).get(sessionId, commandId) as { occurrence_id: string; asking: number } | undefined;
+    if (!row) return () => {};
+    // A cache cleared since the answer was queued reads as complete until its reload starts, so the
+    // stored history must also still hold the asking.
+    const exact = row.asking > 0 && this.historyComplete(sessionId) &&
+      this.asking(sessionId, row.occurrence_id) >= row.asking;
+    const place = (sentAfter: number | null, isExact: boolean) => {
+      this.db.prepare("UPDATE question_answerers SET sent_after=?, exact=? WHERE session_id=? AND command_id=?")
+        .run(sentAfter, isExact ? 1 : 0, sessionId, commandId);
     };
+    place(this.resolutions(sessionId), exact);
+    return () => place(null, false);
   }
 
-  /** A fork repeats its source's history through one turn's checkpoint. Only the answers whose
-   * checked resolution is part of that history are the fork's too. */
+  /** A fork repeats its source's history through one turn's checkpoint. It inherits the askings whose
+   * member that history shows, each with every answer that could have settled a resolution in it. */
   copyToFork(sourceSessionId: string, sourceTurn: number, targetSessionId: string): void {
     const { cutoff } = this.db.prepare(
       `SELECT MIN(seq) AS cutoff FROM session_events
@@ -130,11 +135,12 @@ export class QuestionAnswerers {
       `INSERT OR IGNORE INTO question_answerers
          (session_id, occurrence_id, asking, request_id, question_digest, user_id, command_id, sent_after, exact)
        SELECT ?, occurrence_id, asking, request_id, question_digest, user_id, command_id, sent_after, exact
-         FROM question_answerers WHERE session_id=? AND occurrence_id=? AND asking IN (?, 0) AND sent_after<=?`,
+         FROM question_answerers WHERE session_id=? AND occurrence_id=? AND asking IN (?, 0) AND sent_after<?`,
     );
+    const inherited = this.resolutions(sourceSessionId, cutoff);
     for (const { seq, payload } of named) {
       const asked = this.resolvedAsking(sourceSessionId, JSON.parse(payload) as QuestionResolution, seq);
-      if (asked) copy.run(targetSessionId, sourceSessionId, asked.occurrenceId, asked.asking, this.resolutions(sourceSessionId, seq));
+      if (asked) copy.run(targetSessionId, sourceSessionId, asked.occurrenceId, asked.asking, inherited);
     }
   }
 

@@ -354,6 +354,23 @@ test("an answer sent while the stored history is incomplete leaves its question 
   f.db.close();
 });
 
+test("an answer sent before a cleared history is read again proves nothing (#2605)", async () => {
+  const f = fixture();
+  const claim = () => f.resolve("ask", { occurrenceId: "request_ask", answeredByUserId: "usr_grace" });
+  const paused = f.db.campaignPaused.bind(f.db);
+  f.db.campaignPaused = () => true;
+  f.ask("ask", "request_ask", { async: true });
+  assert.ok(f.answer("ask", GRACE, "request_ask").ok);
+  claim();
+  f.db.clearSessionEvents(f.id);
+  f.db.campaignPaused = paused;
+  (f.svc as unknown as { promptOutbox: SessionPromptOutbox }).promptOutbox.flush(Date.now() + 1);
+  assert.ok(f.sent.some((message) => message.type === "durable_session_command"));
+  await f.svc.hydrateHistory(f.id);
+  assert.deepEqual(f.members(), ["none"], "the resolution came before the send");
+  f.db.close();
+});
+
 test("history retention changes no attribution, even when it stops part way (#2605)", async () => {
   const f = fixture();
   const claim = (user: string) => f.resolve("ask", { occurrenceId: "request_ask", answeredByUserId: user });
@@ -476,12 +493,17 @@ test("a fork inherits only members its own history proves, and records leave wit
   f.ask("before", "request_before");
   assert.ok(f.answer("before").ok);
   f.resolve("before", { answeredByUserId: "usr_grace" });
+  // Ada answers the same card again, so what follows names neither member, here or in a fork.
+  f.db.setPendingApproval(f.id, { kind: "question", requestId: "before", occurrenceId: "request_before",
+    title: "Deploy?", options: [], questions: QUESTIONS });
+  assert.ok(f.answer("before", ADA).ok);
+  f.resolve("before", { answeredByUserId: "usr_grace" });
   f.ask("after", "request_after", { async: true });
   f.emit({ kind: "conversation_checkpoint", turn: 1 });
   const inherited = [...f.runner.log];
   assert.ok(f.answer("after", GRACE, "request_after").ok);
   f.resolve("after", async("after"));
-  assert.deepEqual(f.members(), ["usr_grace", "usr_grace"]);
+  assert.deepEqual(f.members(), ["usr_grace", "none", "usr_grace"]);
   const fork = (id: string, sourceTurn: number) => {
     f.db.createSessionFromSnapshot({ id, workspaceId: "w1", agentId: "a1", title: "Fork", driver: "codex-app-server",
       status: "idle", useWorktree: false, worktreePath: null, config: {}, preview: null, pendingApproval: null,
@@ -492,14 +514,14 @@ test("a fork inherits only members its own history proves, and records leave wit
     f.db.appendEvent(id, { kind: "question_resolved", requestId: "after", answered: true, ...async("after") }, 200);
     return membersOf(f.db.listEvents(id).map((event) => event.payload));
   };
-  assert.deepEqual(fork("fork", 1), ["usr_grace", "none"], "the answer after the checkpoint is not the fork's");
-  assert.deepEqual(fork("unknown", 7), ["none", "none"], "a checkpoint the control plane never saw proves nothing");
+  assert.deepEqual(fork("fork", 1), ["usr_grace", "none", "none"], "the answer after the checkpoint is not the fork's");
+  assert.deepEqual(fork("unknown", 7), ["none", "none", "none"], "a checkpoint the control plane never saw proves nothing");
 
   const records = (id: string) => (f.db.raw().prepare("SELECT COUNT(*) AS n FROM question_answerers WHERE session_id=?")
     .get(id) as { n: number }).n;
   f.db.deleteSession(f.id);
   assert.equal(records(f.id), 0);
-  assert.equal(records("fork"), 1);
+  assert.equal(records("fork"), 2);
   f.db.close();
 });
 
