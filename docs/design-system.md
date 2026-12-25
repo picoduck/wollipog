@@ -3549,8 +3549,9 @@ follows these rules so it never crowds out the conversation it asks about:
   `CircleAlert` "Can't Load" (with Retry when trying again can help) or "Can't Show", in danger
   ink; `LockKeyhole` "Not Shown" in neutral ink on a plain-HTTP page. A blocked tile has no mark,
   no link and no viewer target. A link-only item whose link can't be opened is the same tile with
-  `CircleAlert` "Unavailable" and its reason under the name, where every tile size shows it: "The link
-  carries no authorization." or "The link has expired." (#1329). The footnote, always in
+  `CircleAlert` "Unavailable" and its reason once (#1329): in the panel's frame, "The link carries no
+  authorization." or "The link has expired."; in the dock, whose tiles keep one height, under the
+  name as "No authorization." or "Link expired." The footnote, always in
   view, then says how many and what to do ("2 of 4 evidence items are unavailable. Deny this request
   and ask for a new capture."), and the progress line counts them; no notice pushes the tiles down. A
   phone's strip holding one has three columns, so the word fits its frame. An open card judges links

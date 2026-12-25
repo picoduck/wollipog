@@ -242,3 +242,35 @@ test("one link's query is replaced and marked, or it is left for the caller", ()
   assert.equal(redactSignedUrl("https://captures.example/a.png?v=1"), null);
   assert.equal(redactSignedUrl("not a url"), null);
 });
+
+test("every credential that authorizes an evidence link is removed from records", () => {
+  const links = [
+    "https://bucket.s3.amazonaws.com/shot.png?X-Amz-Credential=made-up-secret",
+    "https://bucket.s3.amazonaws.com/shot.png?X-Amz-Security-Token=made-up-secret",
+    "https://bucket.s3.amazonaws.com/shot.png?AWSAccessKeyId=id&Signature=made-up-secret",
+    "https://storage.googleapis.com/bucket/shot.png?X-Goog-Signature=made-up-secret",
+    "https://storage.googleapis.com/bucket/shot.png?access_token=made-up-secret",
+    "https://bucket.storage.googleapis.com/shot.png?alt=media&access_token=made-up-secret",
+    "https://account1.blob.core.windows.net/shots/shot.png?sv=2024-11-04&sig=made-up-secret",
+  ];
+  for (const link of links) {
+    assert.equal(evidenceLinkProblem(link, NOW), null, "the parser accepts it as authorization");
+    const clean = `${link.slice(0, link.indexOf("?"))}?[redacted]`;
+    assert.equal(redactSignedUrl(link), clean);
+    assert.equal(redactSignedUrls(`see ${link} now`), `see ${clean} now`);
+    const escaped = JSON.stringify({ uri: link }).replaceAll("/", "\\/").replaceAll("&", "\\u0026");
+    assert.doesNotMatch(redactSignedUrls(escaped), /made-up-secret/u);
+    for (let cut = 1; cut < link.length; cut++) {
+      const stream = new SignedUrlStreamRedactor();
+      const output = stream.push(link.slice(0, cut)) + stream.push(`${link.slice(cut)} now`);
+      assert.doesNotMatch(output, /secret/u, `cut at ${cut}`);
+      assert.ok(output.endsWith(" now"));
+    }
+  }
+  // Elsewhere the name does not mark a signed link, and a look-alike host is not the storage API.
+  for (const link of ["https://api.example/items?access_token=x", "https://storage.googleapis.com.evil.example/a?access_token=x",
+    "https://mystorage.googleapis.com/a?access_token=x"]) {
+    assert.equal(redactSignedUrl(link), null);
+    assert.equal(redactSignedUrls(link), link);
+  }
+});

@@ -1,4 +1,4 @@
-import { redactSignedUrl, redactSignedUrls } from "@wollipog/protocol";
+import { redactSignedUrl } from "@wollipog/protocol";
 
 /**
  * What an agent receives of UI evidence another session asked for (#1329). A signed link's query is a
@@ -43,12 +43,13 @@ function narrow(value: unknown, viewer: string | null, own: boolean): unknown {
     const narrowed = narrow(child, viewer, owned);
     if (narrowed !== child) (copy ??= { ...record })[key] = narrowed;
   }
-  // A card repeats its snapshot as text.
+  // A card repeats its snapshot as text. It is written again from the redacted snapshot rather than
+  // searched for links, so one parser decides what is signed in both.
   const context = fields(record.context);
-  if (decision && !owned && context && typeof context.input === "string" &&
-      fields(decision.resourceSnapshot)?.category === "ui_evidence_approval") {
-    const input = redactSignedUrls(context.input);
-    if (input !== context.input) (copy ??= { ...record }).context = { ...context, input };
+  const snapshot = decision && !owned ? fields(decision.resourceSnapshot) : null;
+  if (context && typeof context.input === "string" && snapshot?.category === "ui_evidence_approval") {
+    const redacted = narrow(snapshot, viewer, false);
+    if (redacted !== snapshot) (copy ??= { ...record }).context = { ...context, input: JSON.stringify(redacted, null, 2) };
   }
   return copy ?? record;
 }

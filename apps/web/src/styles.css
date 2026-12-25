@@ -5130,6 +5130,9 @@ body.shell-dock-dragging * {
   }
 }
 .ev-tile[data-state="unavailable"] .ev-blocked-label { flex-wrap: wrap; justify-content: center; }
+/* Its reason shows once: in the frame where that has room, in the panel, else under the name. */
+.request-card[data-presentation="panel"] .ev-reason,
+.request-card[data-presentation="dock"] .ev-tile[data-state="unavailable"] .ev-blocked-detail { display: none; }
 .ev-cell { min-width: 0; }
 .ev-tile {
   display: grid;

@@ -54,9 +54,11 @@ export const EVIDENCE_COPY = {
   checked: "Shown screenshots were checked by this browser against the request's digest.",
 } as const;
 
-const LINK_PROBLEM_COPY: Record<EvidenceLinkProblem, string> = {
-  no_authorization: "The link carries no authorization.",
-  expired: "The link has expired.",
+/** Why a link can't be opened: `short` under the name in the dock, whose tiles must keep one height, and
+ * `full` in the frame where it has room, in the panel. */
+const LINK_PROBLEM_COPY: Record<EvidenceLinkProblem, { short: string; full: string }> = {
+  no_authorization: { short: "No authorization.", full: "The link carries no authorization." },
+  expired: { short: "Link expired.", full: "The link has expired." },
 };
 
 /** The longest delay a browser timer keeps. */
@@ -307,9 +309,9 @@ function EvidenceTile({ review, item, viewer }: { review: EvidenceReview; item: 
       onOpen={() => viewer.onOpen(item.evidenceId)} eager={viewer.eager} />
     : isArtifactBackedEvidence(item) ? <UnrenderableEvidenceArtifact item={item} />
       : problem ? (
-        // The reason is under the name, where a small frame has room for it too.
         <div className="ev-media" data-status="unavailable">
-          <EvidenceBlocked tone="danger" icon={<ErrorIcon size={14} />} label="Unavailable" />
+          <EvidenceBlocked tone="danger" icon={<ErrorIcon size={14} />} label="Unavailable"
+            detail={LINK_PROBLEM_COPY[problem].full} />
         </div>
       ) : item.uri ? (
         // No picture to carry the mark, so it sits under Open Link inside the frame.
@@ -350,7 +352,7 @@ function EvidenceTile({ review, item, viewer }: { review: EvidenceReview; item: 
           <span className="ev-facts">{evidenceFacts(dimensions)}</span>
         )}
         {linkOnly && state === "waiting" && <span className="ev-facts">Open it to review.</span>}
-        {problem && <span className="ev-facts">{LINK_PROBLEM_COPY[problem]}</span>}
+        {problem && <span className="ev-facts ev-reason">{LINK_PROBLEM_COPY[problem].short}</span>}
         <span className="ev-id" title={item.evidenceId}>{item.evidenceId}</span>
       </div>
     </article>

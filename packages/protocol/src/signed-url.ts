@@ -173,6 +173,13 @@ export const REDACTED_QUERY = "[redacted]";
 
 /** Parameters that hold a signature or the credential beside it. One of them marks a signed link. */
 const SIGNATURE_PARAMETER = /[?&;](?:x-(?:amz|goog)-(?:signature|credential|security-token)|signature|sig)=/iu;
+/** Google Cloud Storage also accepts an OAuth token in the query. It is a credential of the evidence link
+ * there; on any other host the name says nothing about a signed link, so it is left alone. */
+const ACCESS_TOKEN_PARAMETER = /[?&;]access_token=/iu;
+const ACCESS_TOKEN_LINK = /^https?:(?:\\*\/){2}(?:[^/?#\\]*[.@])?storage\.googleapis\.com(?![\w-])(?!\.[\w-])/iu;
+/** Whether `query`, unescaped, holds what authorizes a request to `link`. */
+const carriesCredential = (link: string, query: string): boolean =>
+  SIGNATURE_PARAMETER.test(query) || (ACCESS_TOKEN_PARAMETER.test(query) && ACCESS_TOKEN_LINK.test(link));
 /** Parameters that only signed links carry, by name or by the shape of their value. In a link cut off
  * before its signature arrived, they are the sign that one was coming. */
 const SIGNING_PARAMETER = /[?&;](?:x-(?:amz|goog)-(?:algorithm|date|expires|signedheaders)=|(?:awsaccesskeyid|googleaccessid|key-pair-id|skoid|sktid)=|expires=\d{9}|policy=eyJ|(?:se|st|sv|ske|skt|skv)=\d{4}-\d{2}-\d{2})/iu;
@@ -190,7 +197,7 @@ function unescapedQuery(query: string): string {
 /** One link with its signed query replaced, or null when it carries no signature. */
 export function redactSignedUrl(uri: string): string | null {
   const url = parseUrl(uri);
-  return url && SIGNATURE_PARAMETER.test(unescapedQuery(url.search))
+  return url && carriesCredential(url.href, unescapedQuery(url.search))
     ? `${url.origin}${url.pathname}?${REDACTED_QUERY}` : null;
 }
 
@@ -234,7 +241,7 @@ export function redactSignedUrls(text: string): string {
   if (!text.includes("?")) return text;
   return text.replace(LINK, (link) => {
     const span = querySpan(link);
-    return span && SIGNATURE_PARAMETER.test(unescapedQuery(link.slice(span.start - 1, span.end)))
+    return span && carriesCredential(link, unescapedQuery(link.slice(span.start - 1, span.end)))
       ? link.slice(0, span.start) + REDACTED_QUERY + link.slice(span.end) : link;
   });
 }
@@ -277,7 +284,7 @@ export class SignedUrlStreamRedactor {
       const continued = redacting && match.index === 0;
       const span = querySpan(link);
       const query = span ? unescapedQuery(link.slice(span.start - 1, span.end)) : "";
-      const signed = span !== null && (continued || SIGNATURE_PARAMETER.test(query) || (unfinished && SIGNING_PARAMETER.test(query)));
+      const signed = span !== null && (continued || carriesCredential(link, query) || (unfinished && SIGNING_PARAMETER.test(query)));
       if (signed) {
         const start = Math.max(match.index + span.start, copied);
         output += text.slice(copied, start) + (continued ? "" : REDACTED_QUERY);

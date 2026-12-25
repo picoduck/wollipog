@@ -6,9 +6,9 @@ import { withoutSignedEvidenceLinks } from "./agent-evidence-view.js";
 const SIGNED = "https://evidence.example/a.png?X-Amz-Date=20260102T110000Z&X-Amz-Expires=60&X-Amz-Signature=made-up-secret";
 const PLAIN = "https://evidence.example/b.png?v=2";
 
-function card(sessionId: string) {
+function card(sessionId: string, signed = SIGNED) {
   const resourceSnapshot = { category: "ui_evidence_approval", evidence: [
-    { evidenceId: "signed", uri: SIGNED, sha256: "a".repeat(64) },
+    { evidenceId: "signed", uri: signed, sha256: "a".repeat(64) },
     { evidenceId: "plain", uri: PLAIN, sha256: "b".repeat(64) },
     { evidenceId: "artifact", artifactId: "art_1", mediaType: "image/png", sha256: "c".repeat(64) },
   ] };
@@ -34,6 +34,16 @@ test("another session's signed evidence link reaches an agent without its query,
     }
   }
   assert.deepEqual(payload, before, "the shared view a person reads is never changed");
+});
+
+test("the card's text copy is redacted whenever its snapshot is, however the link is written (#1329)", () => {
+  for (const uri of ["https://evidence.example/a b.png?sig=made-up-secret", "https:evidence.example/a.png?sig=made-up-secret",
+    "https:\\\\evidence.example\\a.png?sig=made-up-secret", "https://evidence.example/a.png?x=\"&sig=made-up-secret",
+    "https://storage.googleapis.com/b/a.png?access_token=made-up-secret"]) {
+    const seen = withoutSignedEvidenceLinks(card("s_child", uri), "s_parent");
+    assert.doesNotMatch(JSON.stringify(seen), /made-up-secret/u, uri);
+    assert.deepEqual(JSON.parse(seen.context.input), seen.workflowDecision.resourceSnapshot);
+  }
 });
 
 test("a requester reads its own exact snapshot, whatever else is in the response (#1329)", () => {

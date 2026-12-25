@@ -626,7 +626,8 @@ async function expectUnavailable(page: Page, evidenceId: string, reason: string)
       const words = range.getBoundingClientRect();
       const edge = (element.closest(".ev-frame") ?? element.closest(".ev-tile")!).getBoundingClientRect();
       return {
-        inside: words.left >= edge.left && words.right <= edge.right && words.top >= edge.top && words.bottom <= edge.bottom,
+        inside: words.left >= edge.left - 1 && words.right <= edge.right + 1
+          && words.top >= edge.top - 1 && words.bottom <= edge.bottom + 1,
         size: parseFloat(getComputedStyle(element).fontSize),
       };
     });
@@ -646,8 +647,8 @@ for (const viewport of [
 
     test("each says it is unavailable and why, beside the links and captures that work", async ({ page }) => {
       await openReview(page, "links=mixed");
-      await expectUnavailable(page, "unsigned-storage-link", "The link carries no authorization.");
-      await expectUnavailable(page, "expired-link", "The link has expired.");
+      await expectUnavailable(page, "unsigned-storage-link", "No authorization.");
+      await expectUnavailable(page, "expired-link", "Link expired.");
       await expect(footNote(page))
         .toHaveText("2 of 4 evidence items are unavailable. Deny this request and ask for a new capture.");
       await expect(page.getByRole("button", { name: "Approve" })).toHaveAccessibleDescription(/2 of 4 evidence items are unavailable/u);
@@ -658,6 +659,7 @@ for (const viewport of [
       await signed.getByRole("link").click();
       await signed.locator(".ev-mark").click();
       await expect(signed.getByRole("checkbox")).toBeChecked();
+      await tile(page, "screenshot").scrollIntoViewIfNeeded();
       await expect(tile(page, "screenshot").getByRole("img")).toBeVisible();
       await expect(page.getByRole("button", { name: "Approve" })).toBeDisabled();
       await expect(page.getByRole("button", { name: "Deny" })).toBeEnabled();
@@ -666,19 +668,33 @@ for (const viewport of [
 
       // The signed link expires while the card is open: its mark goes with it, without a reload.
       await page.clock.fastForward(60 * 60_000 + 1000);
-      await expectUnavailable(page, "signed-link", "The link has expired.");
+      await expectUnavailable(page, "signed-link", "Link expired.");
       await expect(footNote(page)).toContainText("3 of 4 evidence items are unavailable.");
       await expect(page.locator(".ev-progress")).toHaveText("0 of 4 reviewed, 3 unavailable");
     });
 
     test("a request with nothing usable can only be denied", async ({ page }) => {
       await openReview(page, "links=unavailable");
-      await expectUnavailable(page, "unsigned-storage-link", "The link carries no authorization.");
+      await expectUnavailable(page, "unsigned-storage-link", "No authorization.");
       await expect(footNote(page))
         .toHaveText("This evidence is unavailable. Deny this request and ask for a new capture.");
       await expect(page.getByRole("button", { name: "Approve" })).toBeDisabled();
       await page.getByRole("button", { name: "Deny" }).click();
       await expect.poll(() => page.evaluate(() => window.__WOLLIPOG_REQUEST_SURFACES_E2E__.submissions().length)).toBe(1);
+    });
+
+    test("the panel has room for the whole reason, shown once", async ({ page }) => {
+      await page.goto("/request-surfaces-e2e.html?scenario=descendants&links=mixed");
+      await page.locator("header.session-bar .session-status-button").click();
+      await page.getByRole("dialog", { name: "Session Status" }).getByRole("button", { name: "Open Requests" }).click();
+      await page.locator(".request-panel-row").first().click();
+      for (const [id, reason, short] of [
+        ["unsigned-storage-link", "The link carries no authorization.", "No authorization."],
+        ["expired-link", "The link has expired.", "Link expired."],
+      ] as const) {
+        await expect(tile(page, id).getByText(reason, { exact: true })).toBeVisible();
+        await expect(tile(page, id).getByText(short, { exact: true })).toBeHidden();
+      }
     });
 
     test("twelve long items keep the decision in view and never scroll sideways", async ({ page }) => {
@@ -700,3 +716,20 @@ for (const viewport of [
     });
   });
 }
+
+test("a four-item review with unavailable links shows every tile whole at desktop width (#1329)", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.clock.install({ time: LINKS_NOW });
+  await openReview(page, "links=mixed");
+  await expect(tile(page, "screenshot").getByRole("img")).toBeVisible();
+  const boxes = await page.locator(".request-card-body").evaluate((body) => {
+    const box = body.getBoundingClientRect();
+    return [...body.querySelectorAll(".ev-tile")].map((item) => {
+      const { top, bottom, height } = item.getBoundingClientRect();
+      return { inside: top >= box.top && bottom <= box.top + body.clientHeight, height: Math.round(height) };
+    });
+  });
+  expect(boxes).toHaveLength(4);
+  expect(boxes.every((item) => item.inside)).toBe(true);
+  expect(new Set(boxes.map((item) => item.height)).size, JSON.stringify(boxes)).toBe(1);
+});

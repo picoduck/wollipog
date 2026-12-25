@@ -90,7 +90,7 @@ async function open(t: TestContext, evidence: Evidence[],
 test("an unusable evidence link is told apart in words, with its reason and no working link (#1329)", async (t) => {
   const card = await open(t, [signed("usable", NOW + MINUTE), unsigned("private"), signed("expired", NOW - MINUTE)]);
   try {
-    for (const [evidenceId, reason] of [["private", "The link carries no authorization."], ["expired", "The link has expired."]] as const) {
+    for (const [evidenceId, reason] of [["private", "No authorization."], ["expired", "Link expired."]] as const) {
       const tile = card.tile(evidenceId);
       assert.equal(tile.dataset.state, "unavailable");
       assert.equal(tile.querySelector(".ev-blocked-label")?.textContent, "Unavailable");
