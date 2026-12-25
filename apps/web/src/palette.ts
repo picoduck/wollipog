@@ -201,50 +201,86 @@ export function snippetFromWordBoundary(snippet: string): string {
  * Which session is on which row while the query is empty (#5362): ids only, captured once per
  * palette. Rows read their status live, but a request that arrives, a session that is answered and
  * one that is removed never change which session a row, a pointer over it or its number stands for.
+ * Sections are only ever added, after the rest, so numbers count on.
  */
 export interface PaletteHome {
-  groups: readonly { id: "needs-input" | "ready-for-review"; sessionIds: readonly string[]; more: number }[];
-  recent: readonly string[];
+  sections: readonly PaletteHomeSection[];
   /** Recently opened, but not yet named by any list here: an archived one, until the catalog is read. */
   unnamed: readonly string[];
-  /** Those the catalog has named since. */
-  lateArchived: readonly string[];
-  /** Captured after the palette had already shown rows, so its own follow them. */
-  trailing: boolean;
+  /** Captured without the attention facts: the two groups are still to come. */
+  attentionPending: boolean;
 }
 
-export function capturePaletteHome({ sessions, recent, reminders, pins, trailing }: {
+interface PaletteHomeSection {
+  id: "needs-input" | "ready-for-review" | "recent" | "recent-archived";
+  sessionIds: readonly string[];
+  /** Sessions of this group past the rows it shows. */
+  more: number;
+  /** Named after the palette had already shown rows, so it follows them. */
+  late: boolean;
+}
+
+/** What says who is waiting beyond the sessions themselves. Only the store's inventory brings the
+ * reminders, and a snoozed session must not be called waiting before they are known. */
+export interface PaletteAttention {
+  reminders: ReadonlyMap<string, SessionReminderView>;
+  pins: ReadonlySet<string>;
+}
+
+/** The two attention groups, without the sessions already on a row. */
+function attentionSections(sessions: ReadonlyMap<string, SessionView>, { reminders, pins }: PaletteAttention,
+  listed: ReadonlySet<string>, late: boolean): PaletteHomeSection[] {
+  const { needsInput, readyForReview } = sessionsNeedingYou(sessions.values(), reminders, pins);
+  const group = (id: PaletteHomeSection["id"], all: readonly SessionView[], limit: number): PaletteHomeSection => {
+    const ids = all.map((session) => session.id).filter((sessionId) => !listed.has(sessionId));
+    return { id, sessionIds: ids.slice(0, limit), more: Math.max(0, ids.length - limit), late };
+  };
+  return [
+    group("needs-input", needsInput, PALETTE_NEEDS_INPUT_LIMIT),
+    group("ready-for-review", readyForReview, PALETTE_READY_LIMIT),
+  ].filter((section) => section.sessionIds.length > 0);
+}
+
+const listedIds = (sections: readonly PaletteHomeSection[]) => new Set(sections.flatMap((section) => section.sessionIds));
+
+export function capturePaletteHome({ sessions, recent, attention, trailing }: {
   sessions: ReadonlyMap<string, SessionView>;
   /** Recently opened session ids, newest first. */
   recent: readonly string[];
-  reminders: ReadonlyMap<string, SessionReminderView>;
-  pins: ReadonlySet<string>;
+  /** Null before the store has an inventory. */
+  attention: PaletteAttention | null;
+  /** The palette has already shown rows. */
   trailing: boolean;
 }): PaletteHome {
-  const { needsInput, readyForReview } = sessionsNeedingYou(sessions.values(), reminders, pins);
-  const group = (id: "needs-input" | "ready-for-review", all: readonly SessionView[], limit: number) =>
-    ({ id, sessionIds: all.slice(0, limit).map((session) => session.id), more: Math.max(0, all.length - limit) });
-  const groups = [
-    group("needs-input", needsInput, PALETTE_NEEDS_INPUT_LIMIT),
-    group("ready-for-review", readyForReview, PALETTE_READY_LIMIT),
-  ].filter((entry) => entry.sessionIds.length > 0);
-  const listed = new Set(groups.flatMap((entry) => entry.sessionIds));
+  const groups = attention ? attentionSections(sessions, attention, new Set(), trailing) : [];
+  const listed = listedIds(groups);
+  const recentIds = recent.filter((id) => sessions.has(id) && !listed.has(id));
   return {
-    groups,
-    recent: recent.filter((id) => sessions.has(id) && !listed.has(id)),
+    sections: recentIds.length === 0 ? groups : [...groups, { id: "recent", sessionIds: recentIds, more: 0, late: trailing }],
     unnamed: recent.filter((id) => !sessions.has(id)),
-    lateArchived: [],
-    trailing,
+    attentionPending: attention === null,
   };
 }
 
-/** The same rows, then any archived recent session named since they were captured. */
-export function extendPaletteHome(home: PaletteHome, sessions: ReadonlyMap<string, SessionView>): PaletteHome {
+/** The same rows, then what has become known since: first the attention groups, then any archived
+ * recent session. The archived one waits for the groups, so it is always the last to be added. */
+export function extendPaletteHome(home: PaletteHome, sessions: ReadonlyMap<string, SessionView>,
+  attention: PaletteAttention | null): PaletteHome {
+  if (home.attentionPending) {
+    return attention === null ? home : {
+      ...home,
+      sections: [...home.sections, ...attentionSections(sessions, attention, listedIds(home.sections), true)],
+      attentionPending: false,
+    };
+  }
   const named = home.unnamed.filter((id) => sessions.get(id)?.archived);
-  return named.length === 0 ? home : {
+  if (named.length === 0) return home;
+  const earlier = home.sections.find((section) => section.id === "recent-archived");
+  return {
     ...home,
+    sections: [...home.sections.filter((section) => section !== earlier),
+      { id: "recent-archived", sessionIds: [...earlier?.sessionIds ?? [], ...named], more: 0, late: true }],
     unnamed: home.unnamed.filter((id) => !named.includes(id)),
-    lateArchived: [...home.lateArchived, ...named],
   };
 }
 
@@ -252,9 +288,9 @@ export function extendPaletteHome(home: PaletteHome, sessions: ReadonlyMap<strin
 export interface PaletteStatusContext {
   reminders?: ReadonlyMap<string, SessionReminderView>;
   runnerOnline?: (runnerId: string) => boolean;
-  /** The list naming archived sessions is out of date and being read again, so a session no list
-   * names is not known to be gone. */
-  catalogPending?: boolean;
+  /** A list that names sessions is still to be read, or read again, so a session no list names is
+   * not known to be gone. */
+  listsPending?: boolean;
 }
 
 /** The status an empty query's row names: what the session needs from the person, as its Sessions
@@ -269,7 +305,15 @@ function homeSessionStatus(session: SessionView, context: PaletteStatusContext, 
   return (badge ?? lifecycle).meta;
 }
 
-function homeSections(home: PaletteHome, input: PaletteModelInput): PaletteSection[] {
+/** Its status in words, and that its machine is offline when that status does not say so: a question
+ * there still waits for the person, but cannot be answered until the machine is back. */
+function homeStatusLabel(session: SessionView, status: StatusMeta, context: PaletteStatusContext): string {
+  const offline = session.archived ? undefined : sessionStatusSummary(session, { runnerOnline: context.runnerOnline?.(session.runnerId) })
+    .conditions.find((condition) => condition.kind === "disconnected")?.meta.label;
+  return offline && offline !== status.label ? `${status.label} · ${offline}` : status.label;
+}
+
+function homeSections(home: PaletteHome, input: PaletteModelInput): (PaletteSection & { late: boolean })[] {
   const working = sessionsWithWorkingDescendants([...input.sessions.values()].filter((session) => !session.archived));
   let number = 0;
   const row = (sectionId: PaletteSectionId, id: string): PaletteEntry => {
@@ -281,33 +325,32 @@ function homeSections(home: PaletteHome, input: PaletteModelInput): PaletteSecti
       return {
         kind: "session", key, ...place, disabled: true,
         label: "Session Unavailable",
-        detail: input.context?.catalogPending
+        detail: input.context?.listsPending
           ? "Its details aren't loaded right now." : "It may have been deleted, or you may not have access.",
         status: { label: "Session Unavailable", tone: "neutral", pulse: false },
         view: { name: "session", id },
       };
     }
     const at = paletteSessionTime(session);
+    const context = input.context ?? {};
+    const status = homeSessionStatus(session, context, working.has(id));
     return {
-      ...sessionEntry(session, key, homeSessionStatus(session, input.context ?? {}, working.has(id))),
+      ...sessionEntry(session, key, status),
+      detail: sessionArchiveSearchDetail(session, homeStatusLabel(session, status, context)),
       ...place,
       ...(at === undefined ? {} : { at }),
     };
   };
-  const section = (id: PaletteSectionId, sessionIds: readonly string[], more = 0): PaletteSection => ({
+  return home.sections.map(({ id, sessionIds, more, late }) => ({
     id,
+    late,
     label: PALETTE_SECTION_LABELS[id],
     entries: [
       ...sessionIds.map((sessionId) => row(id, sessionId)),
       ...(more > 0 ? [{ kind: "action" as const, key: `more:${id}`, action: "open-sessions" as const,
         label: `${more} More in Sessions`, icon: "list" as const }] : []),
     ],
-  });
-  return [
-    ...home.groups.map((group) => section(group.id, group.sessionIds, group.more)),
-    section("recent", home.recent),
-    section("recent-archived", home.lateArchived),
-  ];
+  }));
 }
 
 export interface PaletteModelInput {
@@ -339,13 +382,13 @@ export function paletteSections(input: PaletteModelInput): PaletteSection[] {
     ({ id, label: PALETTE_SECTION_LABELS[id], entries });
   if (terms.length === 0) {
     const sessions = input.home ? homeSections(input.home, input) : [];
-    // Rows named after the palette was already on screen follow the ones it showed.
-    const late = (entry: PaletteSection) => entry.id === "recent-archived" || input.home?.trailing === true;
+    const placed = (late: boolean) => sessions.filter((entry) => entry.late === late).map(({ id, entries }) => section(id, entries));
     return [
-      ...sessions.filter((entry) => !late(entry)),
+      ...placed(false),
       section("go-to", [...input.destinations]),
       section("actions", [...input.actions]),
-      ...sessions.filter(late),
+      // Rows named after the palette was already on screen follow the ones it showed.
+      ...placed(true),
     ].filter((entry) => entry.entries.length > 0);
   }
   const sessions = matchSessions([...input.sessions.values()], input.query, PALETTE_SESSION_LIMIT);

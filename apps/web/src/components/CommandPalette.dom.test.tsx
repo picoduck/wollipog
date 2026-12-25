@@ -25,6 +25,7 @@ import { UI_SOCKET_OPEN, type UiConnectionRuntime, type UiSocket } from "../ui-t
 import { installDomTestCleanup } from "../dom-test-cleanup.js";
 import { assertNoDomNode } from "../dom-test-assertions.js";
 import { getRailPreferences, resetRailPreferencesForTest, setRailViewHidden } from "../rail-preferences.js";
+import { SESSION_PIN_KEY } from "../pins.js";
 import { RECENT_SESSIONS_KEY } from "../recent-sessions.js";
 import { saveInstanceStorageValue } from "../instance-storage.js";
 import { shortcutDisplay } from "../shortcuts.js";
@@ -1084,6 +1085,49 @@ test("sessions that arrive after the palette opened are listed after its rows, w
   assert.equal(ui.active(), highlighted);
   await ui.chord(1);
   assert.deepEqual(ui.view(), { name: "session", id: ATTENTION_IDS.east });
+});
+
+test("a catalog that beats the first snapshot calls no session waiting, so a snoozed one never takes a row (#5362)", async () => {
+  saveInstanceStorageValue(SESSION_PIN_KEY, JSON.stringify([ATTENTION_IDS.snoozed]));
+  const ui = await openOverWaitingSessions({ snapshot: false });
+  const text = () => ui.palette()!.textContent!;
+  assert.deepEqual(ui.sections().map(([label]) => label), ["Go To", "Actions", "Recent"], "the catalog names Recent");
+  assert.doesNotMatch(text(), /Archive the retired depot map/);
+  const before = ui.options();
+  const active = ui.active();
+  await ui.push(snapshot(attentionFixture(), OFFLINE));
+  assert.deepEqual(ui.sections().map(([label]) => label), ["Go To", "Actions", "Recent", "Needs Your Input", "Ready for Review"]);
+  assert.deepEqual(ui.options().slice(0, before.length), before);
+  assert.equal(ui.active(), active);
+  assert.doesNotMatch(text(), /Archive the retired depot map/);
+  assert.equal(ui.titled(ATTENTION_TITLES.west).getAttribute("aria-keyshortcuts"), "Control+Shift+4", "after the three shown first");
+});
+
+test("a session archived while the palette is open stays openable across a socket reconnect (#5362)", async () => {
+  const ui = await openOverWaitingSessions();
+  const live = attentionFixture().filter((session) => session.id !== ATTENTION_IDS.west);
+  const west = attentionFixture().find((session) => session.id === ATTENTION_IDS.west)!;
+  await ui.push({ type: "session_upsert", session: { ...west, archived: true } });
+  assert.match(ui.detail(ui.options()[1]!), /^Archived · /);
+  // A replacement inventory names live sessions only.
+  await ui.push(snapshot(live, OFFLINE));
+  assert.equal(ui.stored(ATTENTION_IDS.west), undefined);
+  assert.equal(ui.label(ui.options()[1]!), ATTENTION_TITLES.west);
+  assert.match(ui.detail(ui.options()[1]!), /^Archived · /);
+  await ui.chord(2);
+  assert.deepEqual(ui.view(), { name: "session", id: ATTENTION_IDS.west });
+});
+
+test("a waiting session whose machine drops says so in place, and again when it is back (#5362)", async () => {
+  const ui = await openOverWaitingSessions();
+  const west = () => ui.detail(ui.titled(ATTENTION_TITLES.west));
+  assert.match(west(), /^Approval Required · Harborline/);
+  const before = ui.options();
+  await ui.push(snapshot(attentionFixture(), { ...OFFLINE, runners: OFFLINE.runners.map((runner) => ({ ...runner, status: "offline" })) }));
+  assert.match(west(), /^Approval Required · Disconnected · /);
+  assert.deepEqual(ui.options(), before);
+  await ui.push(snapshot(attentionFixture(), OFFLINE));
+  assert.match(west(), /^Approval Required · Harborline/);
 });
 
 test("an archived recent session the catalog names late is listed last, and takes no other row's place (#5362)", async () => {

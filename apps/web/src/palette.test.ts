@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import type { SessionView } from "@wollipog/protocol";
+import type { SessionReminderView, SessionView } from "@wollipog/protocol";
 import {
   capturePaletteHome,
   extendPaletteHome,
@@ -121,8 +121,9 @@ const actions: PaletteEntry[] = [
   { kind: "action", key: "action:toggle-rail-labels", action: "toggle-rail-labels", label: "Show Navigation Labels", icon: "labels-on" },
 ];
 const byId = (...sessions: SessionView[]) => new Map(sessions.map((session) => [session.id, session]));
-const home = (sessions: ReadonlyMap<string, SessionView>, recent: readonly string[] = [], over: Partial<Parameters<typeof capturePaletteHome>[0]> = {}) =>
-  capturePaletteHome({ sessions, recent, reminders: new Map(), pins: new Set(), trailing: false, ...over });
+const home = (sessions: ReadonlyMap<string, SessionView>, recent: readonly string[] = [], { reminders = new Map(), pins = new Set(), trailing = false }:
+  { reminders?: ReadonlyMap<string, SessionReminderView>; pins?: ReadonlySet<string>; trailing?: boolean } = {}) =>
+  capturePaletteHome({ sessions, recent, attention: { reminders, pins }, trailing });
 const shape = (sections: ReturnType<typeof paletteSections>) =>
   sections.map((section) => [section.label, section.entries.map((entry) => entry.label)]);
 
@@ -307,7 +308,11 @@ test("paletteSections: a waiting session's row names its project and what it wai
   // A result on a machine that is offline says so.
   const offline = byId(...attentionFixture().filter((session) => session.id === ATTENTION_IDS.coldStart)
     .map((session) => ({ ...session, runnerId: ATTENTION_OFFLINE_RUNNER })));
-  assert.match(show(offline, busyHome(offline))[0]!.entries[0]!.detail!, /^Disconnected · /);
+  assert.match(show(offline, busyHome(offline))[0]!.entries[0]!.detail!, /^Disconnected · Harborline/, "once");
+  // So does a question, which cannot be answered there: beside what it waits for, not instead of it.
+  assert.equal(row(ATTENTION_IDS.offline).detail, `Answer Required · Disconnected · ${project} · Claude Code`);
+  const online = paletteSections({ query: "", sessions, home: busyHome(sessions), hits: [], destinations, actions, context: { reminders, runnerOnline: () => true } });
+  assert.equal(online[0]!.entries[3]!.detail, `Answer Required · ${project} · Claude Code`, "until the machine is back");
 });
 
 test("capturePaletteHome: eligibility and order are the Sessions list's own (#5362)", () => {
@@ -325,16 +330,16 @@ test("capturePaletteHome: eligibility and order are the Sessions list's own (#53
   assert.ok(shown.includes(ATTENTION_IDS.olderPeer), "a request from a control plane without attention facts still counts");
 
   const captured = home(sessions, [], { reminders });
-  assert.deepEqual(captured.groups.map((group) => [group.sessionIds, group.more]), [[shown.slice(0, 4), 6], [shown.slice(10, 13), 2]]);
+  assert.deepEqual(captured.sections.map((section) => [section.sessionIds, section.more]), [[shown.slice(0, 4), 6], [shown.slice(10, 13), 2]]);
   const pinned = home(sessions, [], { reminders, pins: new Set([ATTENTION_IDS.north]) });
-  assert.equal(pinned.groups[0]!.sessionIds[0], ATTENTION_IDS.north, "a pinned session leads its group, as in the list");
+  assert.equal(pinned.sections[0]!.sessionIds[0], ATTENTION_IDS.north, "a pinned session leads its group, as in the list");
 });
 
 test("capturePaletteHome: urgency orders sessions of different families, not whole families (#5362)", () => {
   const waiting = (id: string, rank: number, parentSessionId?: string) => s({ id, title: id, status: "input_required", parentSessionId,
     attention: { version: 1, humanActions: [{ requestId: id, rank, requestedAt: 10 }], meaningfulAt: 10, result: null, acknowledgedRevision: null } });
   const sessions = byId(waiting("parent", 4), waiting("child", 0, "parent"), waiting("other", 2));
-  assert.deepEqual(home(sessions).groups[0]!.sessionIds, ["child", "other", "parent"]);
+  assert.deepEqual(home(sessions).sections[0]!.sessionIds, ["child", "other", "parent"]);
 });
 
 test("capturePaletteHome: a campaign's Orchestrator-owned requests and results are never the person's (#5362)", () => {
@@ -344,7 +349,7 @@ test("capturePaletteHome: a campaign's Orchestrator-owned requests and results a
   const acknowledged = s({ id: "seen", attention: { version: 1, humanActions: [], meaningfulAt: 1,
     result: { revision: "r", at: 1, owner: "human" }, acknowledgedRevision: "r" } });
   const root = s({ id: "root", status: "running", campaignRequests: { human: 0, orchestrator: 3 } });
-  assert.deepEqual(home(byId(...owned, result, acknowledged, root)).groups, []);
+  assert.deepEqual(home(byId(...owned, result, acknowledged, root)).sections, []);
 });
 
 test("capturePaletteHome: a returned reminder joins Ready for Review and says so (#5362)", () => {
@@ -398,14 +403,32 @@ test("paletteSections: live updates refresh a row's status and never its place, 
 test("extendPaletteHome: an archived recent session the catalog names late is listed after everything on screen (#5362)", () => {
   const live = byId(...attentionFixture().slice(0, 3));
   const captured = busyHome(live, [ATTENTION_IDS.archived, ATTENTION_IDS.quiet]);
-  assert.equal(extendPaletteHome(captured, live), captured, "nothing new keeps the same rows");
+  assert.equal(extendPaletteHome(captured, live, null), captured, "nothing new keeps the same rows");
   const known = new Map(live).set(ATTENTION_IDS.archived, archivedWaitingSession());
-  const extended = extendPaletteHome(captured, known);
+  const extended = extendPaletteHome(captured, known, null);
   assert.deepEqual(rowIds(show(known, extended)).map(([label, entries]) => [label, (entries as string[])[0]]), [
     ["Recent", ATTENTION_IDS.quiet], ["Go To", "Sessions"], ["Actions", "Switch to Board View"], ["Archived", ATTENTION_IDS.archived],
   ]);
   assert.equal(show(known, extended).at(-1)!.entries[0]!.number, 2, "it takes the next free number");
-  assert.equal(extendPaletteHome(extended, known), extended);
+  assert.equal(extendPaletteHome(extended, known, null), extended);
+});
+
+test("extendPaletteHome: no session is called waiting before the reminders are known, and then after what is on screen (#5362)", () => {
+  const sessions = busy();
+  const pins = new Set([ATTENTION_IDS.snoozed]);
+  const captured = capturePaletteHome({ sessions, recent: [ATTENTION_IDS.quiet, ATTENTION_IDS.east], attention: null, trailing: false });
+  assert.deepEqual(rowIds(show(sessions, captured)).map(([label]) => label), ["Recent", "Go To", "Actions"]);
+  assert.equal(extendPaletteHome(captured, sessions, null), captured);
+  const extended = extendPaletteHome(captured, sessions, { reminders, pins });
+  const sections = rowIds(show(sessions, extended));
+  assert.deepEqual(sections.map(([label]) => label), ["Recent", "Go To", "Actions", "Needs Your Input", "Ready for Review"]);
+  const waiting = sessionsNeedingYou(sessions.values(), reminders, pins).needsInput.map((session) => session.id);
+  assert.equal(waiting[0], ATTENTION_IDS.east);
+  assert.equal(waiting.includes(ATTENTION_IDS.snoozed), false);
+  assert.deepEqual(sections[3]![1], [...waiting.slice(1, 5), "5 More in Sessions"], "the one already in Recent is not repeated");
+  const numbers = show(sessions, extended).flatMap((section) => section.entries).filter((entry) => entry.number).map((entry) => entry.key);
+  assert.deepEqual(numbers.slice(0, 3), [`recent:${ATTENTION_IDS.quiet}`, `recent:${ATTENTION_IDS.east}`, `needs-input:${ATTENTION_IDS.west}`]);
+  assert.equal(extendPaletteHome(extended, sessions, { reminders, pins }), extended);
 });
 
 test("capturePaletteHome: sessions that arrive after the palette showed rows are listed after them (#5362)", () => {

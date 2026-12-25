@@ -31,6 +31,8 @@ interface CatalogEntry {
   inflight: Promise<void> | null;
   /** What the store settled during the read, whose answer may be older than that. */
   superseded: { ids: Set<string>; allLive: boolean };
+  /** Archived during the read, whose answer may be older than that too. */
+  archived: Map<string, SessionView>;
 }
 
 const catalogs = new Map<CatalogClient, CatalogEntry>();
@@ -69,13 +71,13 @@ export function refreshPaletteCatalog(client: CatalogClient, now = Date.now()): 
     if (!inflight && !(catalog && now < catalog.expiresAt)) catalogs.delete(other);
   }
   // A read still in flight for a replaced credential settles into its own detached entry.
-  const entry: CatalogEntry = { credential: deviceToken(), catalog: null, inflight: null, superseded: { ids: new Set(), allLive: false } };
+  const entry: CatalogEntry = { credential: deviceToken(), catalog: null, inflight: null, superseded: { ids: new Set(), allLive: false }, archived: new Map() };
   catalogs.set(client, entry);
   const inflight = client.listAllSessions().then(({ sessions }) => {
     const { ids, allLive } = entry.superseded;
     entry.catalog = {
       sessions: new Map(sessions.filter((session) => !ids.has(session.id) && (session.archived || !allLive))
-        .map((session) => [session.id, session])),
+        .map((session) => [session.id, session] as const).concat([...entry.archived])),
       expiresAt: now + PALETTE_CATALOG_MAX_AGE_MS,
     };
   }).finally(() => {
@@ -94,7 +96,10 @@ export function supersedePaletteSessions(ids: readonly string[], allLive = false
   let dropped = false;
   for (const entry of catalogs.values()) {
     if (entry.inflight) {
-      for (const id of ids) entry.superseded.ids.add(id);
+      for (const id of ids) {
+        entry.superseded.ids.add(id);
+        entry.archived.delete(id);
+      }
       entry.superseded.allLive ||= allLive;
     }
     const { catalog } = entry;
@@ -107,6 +112,19 @@ export function supersedePaletteSessions(ids: readonly string[], allLive = false
     dropped = true;
   }
   if (dropped) changed();
+}
+
+/** Add a session that was archived after this client's catalog was read. Only its own client may say
+ * so: catalogs of other instances never hear of it. It leaves with the rest when the catalog expires,
+ * or when the store settles it. */
+export function keepArchivedPaletteSession(client: CatalogClient, session: SessionView): void {
+  const entry = currentEntry(client);
+  if (!entry) return;
+  if (entry.inflight) entry.archived.set(session.id, session);
+  if (!entry.catalog || entry.catalog.sessions.get(session.id) === session) return;
+  entry.catalog.sessions.set(session.id, session);
+  entry.catalog = { ...entry.catalog };
+  changed();
 }
 
 /** The catalog to show, or null while there is none. Reads one when needed, and again on expiry. */

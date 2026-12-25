@@ -3,7 +3,7 @@ import { DialogReturnFocusContext } from "./dialog-return-focus.js";
 import { useApi } from "../api-context.js";
 import { deviceToken } from "../device-token.js";
 import { useCredentialEpoch } from "../use-credential-epoch.js";
-import { cachedPaletteCatalog, usePaletteCatalog } from "../palette-catalog.js";
+import { cachedPaletteCatalog, keepArchivedPaletteSession, usePaletteCatalog } from "../palette-catalog.js";
 import { completeSessionId } from "../session-id-query.js";
 import { useSessionIdLookup } from "../use-session-id-lookup.js";
 import { useStoreActions, useStoreSelector, type View } from "../store.js";
@@ -187,17 +187,26 @@ export function CommandPalette({ initialQuery = "", onClose, onOpenShortcuts }: 
   // An empty query was already shown without an inventory, so its session rows come after those shown.
   const [waited, setWaited] = useState(false);
   const inventory = snapshotLoaded || catalog !== null;
+  const attention = snapshotLoaded && (!home || home.attentionPending)
+    ? { reminders, pins: loadKeySet(SESSION_PIN_KEY, instanceScope) } : null;
   if (home) {
-    const extended = extendPaletteHome(home, known);
+    const extended = extendPaletteHome(home, known, attention);
     if (extended !== home) setHome(extended);
   } else if (query !== "") {
     if (waited) setWaited(false);
   } else if (inventory) {
-    setHome(capturePaletteHome({
-      sessions: known, recent, reminders, pins: loadKeySet(SESSION_PIN_KEY, instanceScope), trailing: waited }));
+    setHome(capturePaletteHome({ sessions: known, recent, attention, trailing: waited }));
   } else if (!waited) {
     setWaited(true);
   }
+  // The store lets go of an archived session at its next inventory, which lists live ones only, and a
+  // catalog read before it was archived does not name it. Its row still opens, so the catalog learns it.
+  useEffect(() => {
+    for (const id of home?.sections.flatMap((section) => section.sessionIds) ?? []) {
+      const session = sessions.get(id);
+      if (session?.archived) keepArchivedPaletteSession(api, session);
+    }
+  }, [api, catalog, home, sessions]);
 
   const transcriptQuery = query.length >= TRANSCRIPT_QUERY_MIN ? query : "";
   // Debounced transcript search: each keystroke restarts the wait, and only the latest query's
@@ -290,8 +299,8 @@ export function CommandPalette({ initialQuery = "", onClose, onOpenShortcuts }: 
     ];
     return paletteSections({ query: q, sessions: listed, home, hits: hits.results, destinations, actions,
       context: { reminders, runnerOnline: (runnerId) => runners.get(runnerId)?.status !== "offline",
-        catalogPending: catalog === null } });
-  }, [listed, q, hits, railPreferences, isMobile, touchOnly, onOpenShortcuts, sessionsMode, view.name, home, reminders, runners, catalog]);
+        listsPending: catalog === null || !snapshotLoaded } });
+  }, [listed, q, hits, railPreferences, isMobile, touchOnly, onOpenShortcuts, sessionsMode, view.name, home, reminders, runners, catalog, snapshotLoaded]);
 
   const entries = useMemo(() => sections.flatMap((section) => section.entries), [sections]);
   const found = entries.findIndex((entry) => entry.key === activeKey);
