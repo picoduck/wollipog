@@ -63,6 +63,7 @@ interface ProviderProcess {
  */
 function fakeProvider(options: {
   canStop?: boolean;
+  omitResult?: (text: string) => boolean;
   beforePrompt?: (text: string) => void;
   beforeDispose?: () => void;
   beforeClose?: () => Promise<void>;
@@ -128,7 +129,9 @@ function fakeProvider(options: {
         if (reason === "throw") throw new Error("provider transport failed");
         if (reason !== "end_turn") return reason;
         if (options.beforeEvent) await options.beforeEvent(text);
-        cb.onEvent({ kind: "agent_message", text: `answer to: ${text.slice(0, 40)}`, final: true });
+        if (!options.omitResult?.(text)) {
+          cb.onEvent({ kind: "agent_message", text: `answer to: ${text.slice(0, 40)}`, final: true });
+        }
         return "end_turn" as const;
       },
       cancel: () => {},
@@ -310,9 +313,10 @@ for (const stage of [
   "unblocked", "before continuation dispatch", "rebind preparation", "provider start", "prompt admission",
   "final result emission", "completed earlier continuation", "continuation failure", "retirement failure",
   "verification failure", "replacement failure", "snapshot failure", "disposal failure", "recovery held",
-  "pre-submission proof failure",
+  "pre-submission proof failure", "missing earlier result", "exhausted earlier continuation",
 ] as const) {
   test(`stopping the job that holds a worktree rebind clears the queue hold, and the queued prompts run in their original order (#1780) [${stage}]`, { skip: !haveGit() }, async () => {
+    const earlierBatch = ["completed earlier continuation", "missing earlier result", "exhausted earlier continuation"].includes(stage);
     const root = mkdtempSync(join(tmpdir(), "wollipog-job-stop-rebind-"));
     let manager: SessionManager | undefined;
     let release = () => {};
@@ -335,6 +339,10 @@ for (const stage of [
       let onPrompt: (provider: ProviderProcess, text: string) => void = () => {};
       const fake = fakeProvider({
         onPrompt: (provider, text) => onPrompt(provider, text),
+        omitResult: (text) => stage === "missing earlier result" && !armed && text.startsWith(CONTINUATION_PREFIX),
+        ...(stage === "exhausted earlier continuation" ? { beforeAccept: async (text: string) => {
+          if (!armed && text.startsWith(CONTINUATION_PREFIX)) throw new Error("overloaded_error");
+        } } : {}),
         beforePrompt: (text) => {
           assert.ok(!armed || !reached || released || text.startsWith(CONTINUATION_PREFIX),
             "user work must not run while a prerequisite barrier is held");
@@ -423,7 +431,7 @@ for (const stage of [
         });
       };
       await manager.start(spec);
-      if (stage === "completed earlier continuation") {
+      if (earlierBatch) {
         onPrompt = (provider, text) => {
           if (text === "earlier batch") {
             fake.live.set("earlier-agent", { id: "earlier-agent", launchType: "agent", startedAt: Date.now() });
@@ -431,14 +439,15 @@ for (const stage of [
           }
         };
         manager.prompt(spec.sessionId, "earlier batch");
-        await waitFor(() => store.readMeta(spec.sessionId)?.status === "idle", "earlier parent did not settle");
+        await waitFor(() => fake.live.has("earlier-agent") && store.readMeta(spec.sessionId)?.status === "idle", "earlier parent did not settle");
         const earlier = fake.live.get("earlier-agent")!;
         fake.live.delete(earlier.id);
         fake.report(fake.providers[0]!, [{ ...earlier, status: "completed", terminalAt: Date.now(), continuationRequired: true }]);
         await waitFor(() => !!store.readMeta(spec.sessionId)?.backgroundJobs?.find((job) =>
-          job.id === earlier.id && job.assistantResultPersistedAt) && store.readMeta(spec.sessionId)?.status === "idle",
+          job.id === earlier.id && (stage === "missing earlier result" ? job.continuationMissingResultAt
+            : stage === "exhausted earlier continuation" ? job.continuationRetryExhaustedAt : job.assistantResultPersistedAt)) && store.readMeta(spec.sessionId)?.status === "idle",
           () => `earlier continuation did not settle: ${diagnostics()}`);
-        assert.equal(fake.prompts.length, 2);
+        assert.equal(fake.prompts.length, stage === "exhausted earlier continuation" ? 5 : 2);
         // Reset only the fake's observation window; retain all real session history and timers.
         fake.prompts.length = 0;
         onPrompt = launches(fake);
@@ -465,7 +474,7 @@ for (const stage of [
       // Neither a concurrent scheduler attempt nor a drain may invent a delayed fallback.
       await internals.runBackgroundContinuation(spec.sessionId);
       await internals.drain(spec.sessionId);
-      if (stage !== "completed earlier continuation") {
+      if (!earlierBatch) {
         assert.equal(internals.backgroundContinuationTimers.has(spec.sessionId), false, diagnostics());
       }
       let snapshotFailed = false;
@@ -538,7 +547,7 @@ for (const stage of [
         assert.ok(store.readMeta(spec.sessionId)?.backgroundJobs?.find((job) => job.id === "agent-1")?.assistantResultPersistedAt);
         return;
       }
-      if (stage !== "unblocked" && stage !== "completed earlier continuation" && stage !== "snapshot failure" && stage !== "retirement failure") {
+      if (stage !== "unblocked" && !earlierBatch && stage !== "snapshot failure" && stage !== "retirement failure") {
         await waitFor(() => reached, () => `drain did not reach barrier: ${diagnostics()}`);
         const deliveredAtBarrier = fake.prompts.length;
         // Exercise a competing wake while the owner is suspended. It must neither deliver the
@@ -575,6 +584,11 @@ for (const stage of [
         assert.match(runnerLog.join("\n"), /turn snapshot failed/);
       }
 
+      if (stage === "missing earlier result" || stage === "exhausted earlier continuation") {
+        const audit = store.readMeta(spec.sessionId)?.backgroundJobs?.find((job) => job.id === "earlier-agent");
+        assert.equal(audit?.assistantResultPersistedAt, undefined, "settlement must not invent earlier delivery");
+        assert.ok(stage === "missing earlier result" ? audit?.continuationMissingResultAt : audit?.continuationRetryExhaustedAt);
+      }
       const monitor = store.readMeta(spec.sessionId)?.backgroundJobs?.find((job) => job.id === "monitor-1");
       assert.deepEqual(monitor?.endedBy?.actor, { kind: "orchestrator", sessionId: "s_parent_orchestrator" });
       const [notice] = stopNotices(store, spec.sessionId);
