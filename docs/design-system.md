@@ -3817,6 +3817,7 @@ so it is the Restart to Install Update confirmation (§13.1), never a banner or 
 | --- | --- |
 | Rail | Bottom tab bar, 56px + safe area, **labeled** (24px icon + 11px label). Default slots: Sessions, Assistants, Projects, Connections, More. Active: accent icon and label plus a tinted pill behind the icon (not a bar below it). `phoneBarViews()` in `rail-preferences.ts` is the one source for the slots: an optional per-instance `phoneBar` list replaces the default, and a hidden slot is filled in place by the next visible destination in rail order. From 600px the tabs keep a 480px centered measure. |
 | More | A real bottom sheet with a scrim and a 48px "More" title row over a 1px `--border` hairline; rows 48px with icons; the title and the rows' content start at the 16px gutter, as in every menu sheet; Settings last after a full-width separator. It holds every other visible destination in rail order. A tap opens it focused on the sheet itself, with no ring; closing it hands focus back to More only from the keyboard (Escape, or Enter on a row). At 420px tall and below the rows form two columns, so every row fits a 568×320 screen. While a destination in the sheet needs the user, the More tab carries one mark for them all (§11.4). |
+| Shell | Fills the screen and never moves: panes scroll, the document does not. On a phone or a touch screen the body is pinned while the shell is shown, because an installed Android app can report a document taller than its window. |
 | App bar | 48px: ‹ Back (on detail routes) or nothing, title 16/600 (truncates), trailing icons (search, primary `+`, ⋯), in that order to the eye and to Tab. The `+` is an `.icon-btn` like Search, never a filled primary: transparent at rest, `--text-dim`, named and titled by the primary's label. Icons are 36px visual with 44px hit areas, as in the settled phone session header. No page description. |
 | Page header actions | Primary as `+` icon (accessible name "New Skill"), all others in ⋯ sheet. |
 | Master-detail | Two routes (§6.2). |
@@ -3871,6 +3872,9 @@ so it is the Restart to Install Update confirmation (§13.1), never a banner or 
   Restore Panel returns to the overlay (§4.9). Phones keep their full-screen panel.
 
 ### 15.3 Touch on Any Width
+
+A touch screen wide enough for the rail but at most 700px tall (a phone in landscape) keeps the rail's
+48px items and scrolls the rail itself, so every destination and Settings stay reachable.
 
 User messages containing text keep an always-visible **Copy Message** icon button on touch
 screens. It sits in a row immediately below the bubble, with space for the shared 44px touch

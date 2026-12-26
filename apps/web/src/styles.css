@@ -552,6 +552,23 @@ body,
   height: 100%;
   margin: 0;
 }
+/* The app shell is the screen: its own panes scroll and the document never does. A browser can still
+   make the document taller than the window (Chrome can lay an installed Android app out as though its
+   hidden toolbar took up room), and a swipe on the session bar then carried the whole shell, title
+   and tab bar included, up over a blank strip. Pinning the body keeps the shell in place whatever the
+   document measures; hiding the root's overflow leaves a swipe nothing to scroll. Pages without the
+   shell (a shared transcript, the crash page) keep scrolling the document. */
+@media (max-width: 760px), (pointer: coarse) {
+  html:has(> body > #root > .app > .app-rail) {
+    overflow: hidden;
+  }
+  html:has(> body > #root > .app > .app-rail) > body {
+    position: fixed;
+    top: 0;
+    right: 0;
+    left: 0;
+  }
+}
 
 /* ------------------------------ Base layer ------------------------------ */
 /* docs/design-system.md §2.3, §2.4 and §16.1. Element rules only, kept at the lowest specificity
@@ -997,6 +1014,16 @@ kbd {
   justify-content: center;
   width: 100%;
   margin-bottom: 2px;
+}
+/* A phone in landscape is wide enough for the rail but shorter than its 48px items. The document does
+   not scroll under the shell on touch, so the rail scrolls itself. Clipping the sideways overflow
+   costs nothing here: a tap never shows a tooltip. */
+@media (min-width: 761px) and (max-height: 700px) and (pointer: coarse) {
+  .app-rail {
+    overflow: hidden auto;
+    overscroll-behavior: contain;
+    scrollbar-width: none;
+  }
 }
 /* A short desktop window with a mouse (§15.2), down to the desktop app's 940×600 minimum: 36px
    items 2px apart, 4px either side of a group hairline, so Search, every destination, the brand
