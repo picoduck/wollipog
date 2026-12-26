@@ -24,12 +24,12 @@ import { SessionStore, type SessionMeta } from "./session-store.js";
 
 const CONTINUATION_PREFIX = "Managed background jobs reached their terminal barrier.";
 
-async function waitFor(predicate: () => boolean, message: string, attempts = 800): Promise<void> {
+async function waitFor(predicate: () => boolean, message: string | (() => string), attempts = 800): Promise<void> {
   for (let attempt = 0; attempt < attempts; attempt++) {
     if (predicate()) return;
     await new Promise<void>((resolve) => setTimeout(resolve, 10));
   }
-  assert.fail(message);
+  assert.fail(typeof message === "function" ? message() : message);
 }
 
 function haveGit(): boolean {
@@ -62,6 +62,9 @@ interface ProviderProcess {
  */
 function fakeProvider(options: {
   canStop?: boolean;
+  beforeInitialize?: (provider: ProviderProcess) => Promise<void>;
+  beforeAccept?: (text: string) => Promise<void>;
+  beforeEvent?: (text: string) => Promise<void>;
   onPrompt?: (provider: ProviderProcess, text: string) => void;
   stopReason?: (text: string) => "end_turn" | "cancelled" | "refusal" | "throw";
 } = {}) {
@@ -88,7 +91,7 @@ function fakeProvider(options: {
     providers.push(provider);
     return {
       pid: providers.length,
-      initialize: async () => {},
+      initialize: async () => { if (options.beforeInitialize) await options.beforeInitialize(provider); },
       newSession: async () => {},
       close: async () => {},
       handoffWaitMaxMs: 0,
@@ -113,11 +116,13 @@ function fakeProvider(options: {
       }),
       prompt: async (text: string) => {
         prompts.push({ cwd: launch.cwd, text });
+        if (options.beforeAccept) await options.beforeAccept(text);
         cb.onPromptAccepted?.();
         options.onPrompt?.(provider, text);
         const reason = options.stopReason?.(text) ?? "end_turn";
         if (reason === "throw") throw new Error("provider transport failed");
         if (reason !== "end_turn") return reason;
+        if (options.beforeEvent) await options.beforeEvent(text);
         cb.onEvent({ kind: "agent_message", text: `answer to: ${text.slice(0, 40)}`, final: true });
         return "end_turn" as const;
       },
@@ -296,69 +301,144 @@ test("a queued Wollipog notice records its origin and sends the original text to
   }
 });
 
-test("stopping the job that holds a worktree rebind clears the queue hold, and the queued prompts run in their original order (#1780)", { skip: !haveGit() }, async () => {
-  const root = mkdtempSync(join(tmpdir(), "wollipog-job-stop-rebind-"));
-  let manager: SessionManager | undefined;
-  try {
-    const repo = initRepo(root);
-    const dataDir = join(root, "data");
-    const store = new SessionStore(join(dataDir, "sessions"));
-    const sent: RunnerToControlPlane[] = [];
-    let onPrompt: (provider: ProviderProcess, text: string) => void = () => {};
-    const fake = fakeProvider({ onPrompt: (provider, text) => onPrompt(provider, text) });
-    onPrompt = launches(fake);
-    manager = new SessionManager((message) => { sent.push(message); }, () => {}, store, "runner", undefined,
-      fake.factory as never, dataDir, 1);
-    const spec = claudeSpec("s_job_stop_rebind", repo);
-    await manager.start(spec);
+for (const stage of ["unblocked", "continuation launch", "rebind preparation", "provider start", "prompt admission", "event persistence"] as const) {
+  test(`stopping the job that holds a worktree rebind clears the queue hold, and the queued prompts run in their original order (#1780) [${stage}]`, { skip: !haveGit() }, async () => {
+    const root = mkdtempSync(join(tmpdir(), "wollipog-job-stop-rebind-"));
+    let manager: SessionManager | undefined;
+    let release = () => {};
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    let armed = false;
+    let reached = false;
+    const pause = async () => {
+      if (!armed || reached) return;
+      reached = true;
+      await gate;
+    };
+    try {
+      const repo = initRepo(root);
+      const dataDir = join(root, "data");
+      const store = new SessionStore(join(dataDir, "sessions"));
+      const sent: RunnerToControlPlane[] = [];
+      let onPrompt: (provider: ProviderProcess, text: string) => void = () => {};
+      const fake = fakeProvider({
+        onPrompt: (provider, text) => onPrompt(provider, text),
+        ...(stage === "provider start" ? { beforeInitialize: pause } : {}),
+        ...(stage === "prompt admission" ? { beforeAccept: async (text: string) => {
+          if (text.startsWith(CONTINUATION_PREFIX)) await pause();
+        } } : {}),
+        // Event persistence is synchronous. Hold immediately before the provider emits the final
+        // result, the boundary that makes that result eligible for durable settlement.
+        ...(stage === "event persistence" ? { beforeEvent: async (text: string) => {
+          if (text.startsWith(CONTINUATION_PREFIX)) await pause();
+        } } : {}),
+      });
+      onPrompt = launches(fake);
+      const runnerLog: string[] = [];
+      manager = new SessionManager((message) => { sent.push(message); }, (line) => {
+        runnerLog.push(line);
+        if (runnerLog.length > 20) runnerLog.shift();
+      }, store, "runner", undefined,
+        fake.factory as never, dataDir, 1);
+      const lifecycle: string[] = [];
+      const spec = claudeSpec("s_job_stop_rebind", repo);
+      const internals = manager as unknown as {
+        runBackgroundContinuation(sessionId: string): Promise<void>;
+        performSelectedWorktreeRebind(sessionId: string, entry: unknown): Promise<void>;
+        scheduleDrain(sessionId: string): void;
+        active: Map<string, { running: boolean; providerLaunchPending?: boolean; cwd: string;
+          pendingWorktreeRebind?: string; queue: Array<{ text: string }> }>;
+        backgroundContinuationLaunching: Set<string>;
+        backgroundContinuationTimers: Map<string, unknown>;
+        worktreeRebindings: Map<string, unknown>;
+        preLaunchQueues: Map<string, Array<{ text: string }>>;
+      };
+      if (stage === "continuation launch") {
+        const original = internals.runBackgroundContinuation.bind(manager);
+        internals.runBackgroundContinuation = async (id) => { await pause(); await original(id); };
+      }
+      if (stage === "rebind preparation") {
+        const original = internals.performSelectedWorktreeRebind.bind(manager);
+        internals.performSelectedWorktreeRebind = async (id, entry) => { await pause(); await original(id, entry); };
+      }
+      const diagnostics = () => {
+        const meta = store.readMeta(spec.sessionId);
+        const active = internals.active.get(spec.sessionId);
+        return JSON.stringify({
+          stage, reached, promptsDelivered: fake.prompts, providers: fake.providers.map(({ cwd }) => cwd),
+          status: meta?.status, backgroundWorkState: meta?.backgroundWorkState,
+          pendingBackgroundTaskIds: meta?.pendingBackgroundTaskIds, continuationJobs: meta?.backgroundJobs,
+          continuationLaunching: internals.backgroundContinuationLaunching.has(spec.sessionId),
+          continuationScheduled: internals.backgroundContinuationTimers.has(spec.sessionId),
+          rebindInFlight: internals.worktreeRebindings.has(spec.sessionId),
+          active: active && { running: active.running, providerLaunchPending: active.providerLaunchPending,
+            cwd: active.cwd, pendingWorktreeRebind: active.pendingWorktreeRebind, queue: active.queue.map(({ text }) => text) },
+          preLaunchQueue: internals.preLaunchQueues.get(spec.sessionId),
+          publishedHold: publishedHolds(sent).at(-1), lifecycle,
+          recentEvents: store.readEvents(spec.sessionId).slice(-10), recentRunnerStderr: runnerLog,
+        });
+      };
+      await manager.start(spec);
 
-    manager.prompt(spec.sessionId, "watch CI and review");
-    await waitFor(() => fake.prompts.length === 1 && store.readMeta(spec.sessionId)?.status === "idle",
-      "the launching turn did not finish");
-    finishSubagent(fake);
-    const requested = await manager.requestWorktree(spec.sessionId, { baseRef: "HEAD", branch: "fix/job-stop" });
-    const lifecycle: string[] = [];
-    manager.prompt(spec.sessionId, "first queued");
-    manager.prompt(spec.sessionId, "decision resume", [], undefined, undefined,
-      recordingLifecycle("decision-resume", lifecycle), false, undefined, false, undefined, undefined, undefined, true);
-    manager.prompt(spec.sessionId, "third queued");
-    await waitFor(() => publishedHolds(sent).some((hold) => hold?.queuedPrompts === 3),
-      "the queued prompts were not reported as held");
-    const hold = publishedHolds(sent).find((candidate) => candidate?.queuedPrompts === 3)!;
-    assert.equal(hold.kind, "worktree_rebind");
-    assert.equal(hold.canStopJobs, true, "the hold says one job can be stopped");
-    assert.equal(hold.endsAt, undefined, "no bound is configured here");
-    assert.equal(fake.prompts.length, 1, "nothing runs while the hold lasts");
+      manager.prompt(spec.sessionId, "watch CI and review");
+      await waitFor(() => fake.prompts.length === 1 && store.readMeta(spec.sessionId)?.status === "idle",
+        () => `the launching turn did not finish: ${diagnostics()}`);
+      finishSubagent(fake);
+      const requested = await manager.requestWorktree(spec.sessionId, { baseRef: "HEAD", branch: "fix/job-stop" });
+      manager.prompt(spec.sessionId, "first queued");
+      manager.prompt(spec.sessionId, "decision resume", [], undefined, undefined,
+        recordingLifecycle("decision-resume", lifecycle), false, undefined, false, undefined, undefined, undefined, true);
+      manager.prompt(spec.sessionId, "third queued");
+      await waitFor(() => publishedHolds(sent).some((hold) => hold?.queuedPrompts === 3),
+        () => `the queued prompts were not reported as held: ${diagnostics()}`);
+      const hold = publishedHolds(sent).find((candidate) => candidate?.queuedPrompts === 3)!;
+      assert.equal(hold.kind, "worktree_rebind");
+      assert.equal(hold.canStopJobs, true, "the hold says one job can be stopped");
+      assert.equal(hold.endsAt, undefined, "no bound is configured here");
+      assert.equal(fake.prompts.length, 1, "nothing runs while the hold lasts");
 
-    const outcome = await manager.stopBackgroundJob(spec.sessionId, "monitor-1",
-      { kind: "orchestrator", sessionId: "s_parent_orchestrator" });
-    assert.deepEqual(outcome, { outcome: "stopped", terminalStatus: "killed" });
-    await waitFor(() => fake.prompts.length === 5, "the handoff and the queued prompts did not proceed");
+      armed = true;
+      const outcome = await manager.stopBackgroundJob(spec.sessionId, "monitor-1",
+        { kind: "orchestrator", sessionId: "s_parent_orchestrator" });
+      assert.deepEqual(outcome, { outcome: "stopped", terminalStatus: "killed" });
+      if (stage !== "unblocked") {
+        await waitFor(() => reached, () => `drain did not reach barrier: ${diagnostics()}`);
+        const deliveredAtBarrier = fake.prompts.length;
+        // Exercise a competing wake while the owner is suspended. It must neither deliver the
+        // queued user work early nor consume the only wake needed when the owner resumes.
+        internals.scheduleDrain(spec.sessionId);
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        assert.equal(fake.prompts.length, deliveredAtBarrier, diagnostics());
+        release();
+      }
+      await waitFor(() => fake.prompts.length === 5,
+        () => `the handoff and the queued prompts did not proceed: ${diagnostics()}`);
 
-    const [, continuation, ...queued] = fake.prompts;
-    assert.equal(continuation!.cwd, repo, "the sibling's result is delivered before the move");
-    assert.ok(continuation!.text.startsWith(CONTINUATION_PREFIX));
-    assert.deepEqual(queued, [
-      { cwd: requested.worktree.path, text: "first queued" },
-      { cwd: requested.worktree.path, text: "decision resume" },
-      { cwd: requested.worktree.path, text: "third queued" },
-    ]);
-    await waitFor(() => lifecycle.includes("decision-resume:completed"), "the decision resume did not complete");
-    assert.deepEqual(lifecycle, ["decision-resume:queued", "decision-resume:started", "decision-resume:completed"]);
-    assert.equal(publishedHolds(sent).at(-1), null, "the hold is cleared explicitly");
-    assert.equal(fake.endCalls, 0);
+      const [, continuation, ...queued] = fake.prompts;
+      assert.equal(continuation!.cwd, repo, "the sibling's result is delivered before the move");
+      assert.ok(continuation!.text.startsWith(CONTINUATION_PREFIX));
+      assert.deepEqual(queued, [
+        { cwd: requested.worktree.path, text: "first queued" },
+        { cwd: requested.worktree.path, text: "decision resume" },
+        { cwd: requested.worktree.path, text: "third queued" },
+      ]);
+      await waitFor(() => lifecycle.includes("decision-resume:completed"), () => `the decision resume did not complete: ${diagnostics()}`);
+      assert.deepEqual(lifecycle, ["decision-resume:queued", "decision-resume:started", "decision-resume:completed"]);
+      assert.equal(publishedHolds(sent).at(-1), null, "the hold is cleared explicitly");
+      assert.equal(fake.endCalls, 0);
 
-    const monitor = store.readMeta(spec.sessionId)?.backgroundJobs?.find((job) => job.id === "monitor-1");
-    assert.deepEqual(monitor?.endedBy?.actor, { kind: "orchestrator", sessionId: "s_parent_orchestrator" });
-    const [notice] = stopNotices(store, spec.sessionId);
-    assert.match(notice!, /at the request of its controlling Orchestrator \(session s_parent_orchestrator\)\./);
-    assert.ok(store.readMeta(spec.sessionId)?.recoveredBackgroundTaskIds?.includes("monitor-1"),
-      "the stopped job is tombstoned so no later receipt read revives it");
-  } finally {
-    manager?.shutdownAll();
-    rmSync(root, { recursive: true, force: true });
-  }
-});
+      const monitor = store.readMeta(spec.sessionId)?.backgroundJobs?.find((job) => job.id === "monitor-1");
+      assert.deepEqual(monitor?.endedBy?.actor, { kind: "orchestrator", sessionId: "s_parent_orchestrator" });
+      const [notice] = stopNotices(store, spec.sessionId);
+      assert.match(notice!, /at the request of its controlling Orchestrator \(session s_parent_orchestrator\)\./);
+      assert.ok(store.readMeta(spec.sessionId)?.recoveredBackgroundTaskIds?.includes("monitor-1"),
+        "the stopped job is tombstoned so no later receipt read revives it");
+    } finally {
+      release();
+      manager?.shutdownAll();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+}
 
 test("an unknown job fails, a finished job is reported without change, and a refusal changes nothing (#1780)", async () => {
   const root = mkdtempSync(join(tmpdir(), "wollipog-job-stop-refusals-"));
