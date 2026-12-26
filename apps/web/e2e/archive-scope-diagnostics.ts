@@ -5,6 +5,12 @@ function observeDismissal() {
   const state = window as typeof window & { archiveScopeDismissal?: string };
   state.archiveScopeDismissal = "none";
   const root = () => document.querySelector('[role="listbox"][aria-label="Scope"]')?.closest(".archive-search-scope");
+  let previousList: Element | null = null;
+  new MutationObserver(() => {
+    const list = document.querySelector('[role="listbox"][aria-label="Scope"]');
+    if (list && list !== previousList) state.archiveScopeDismissal = "none";
+    previousList = list;
+  }).observe(document, { childList: true, subtree: true });
   for (const type of ["pointerdown", "focusin"] as const) {
     document.addEventListener(type, (event) => {
       const scope = root();

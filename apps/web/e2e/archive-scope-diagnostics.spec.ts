@@ -63,3 +63,19 @@ test("ordinary passing Scope selection emits nothing", async ({ page }) => {
   await diagnostic.report((line) => lines.push(line));
   expect(lines).toEqual([]);
 });
+
+test("a reopened Scope does not inherit an earlier dismissal event", async ({ page }) => {
+  const diagnostic = new ArchiveScopeDiagnostics(page);
+  await diagnostic.install();
+  await page.goto("/archived-sessions-e2e.html?id-lookup");
+  await page.getByRole("button", { name: /^Filters/ }).click();
+  await page.getByRole("button", { name: "Scope: All" }).click();
+  await page.keyboard.press("Escape");
+  await page.getByRole("button", { name: "Scope: All" }).click();
+  await expect(page.getByRole("listbox", { name: "Scope" })).toBeVisible();
+  await expect(diagnostic.optionClick(diagnostic.elapsed(), async () => { throw new Error("forced failure"); })).rejects.toThrow();
+  const lines: string[] = [];
+  await diagnostic.report((line) => lines.push(line));
+  const value = JSON.parse(lines[0]!.slice("archive-scope-diagnostic ".length));
+  expect(value).toMatchObject({ listboxPresent: true, lastClosingEvent: "none" });
+});

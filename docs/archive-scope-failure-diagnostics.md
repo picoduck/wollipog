@@ -5,8 +5,9 @@ delayed focus restoration, complete-path CPU throttling and three cold Vite cach
 did not reproduce that failure. A controlled Vite reload produced the same missing-option
 signature, but this does not establish that the historical failure involved a reload.
 
-Playwright forwards Vite stdout so dependency re-optimization and full-reload messages appear
-in CI logs. Previously only stderr was forwarded by default.
+Playwright forwards Vite stdout to reporters. Since GitHub's reporter hides it, the diagnostic
+reporter emits only fixed startup, dependency-optimization and page-reload markers in CI logs,
+omitting dependency names, paths and other payload. Previously stdout was discarded by default.
 
 Only `archived-session-id.spec.ts` installs the Scope observer. When its Scope option click
 fails, the original error is rethrown unchanged. During `afterEach`, with a separate teardown
@@ -16,7 +17,8 @@ Passing option clicks emit nothing. Failed attempts remain visible even if a ret
 The marker contains schema version 1, the main-frame navigation count since test setup
 (including same-document navigations), elapsed milliseconds at entry to `chooseScope` and
 failure, snapshot availability, sheet/listbox presence, the trigger's expanded state, and
-the last observed dismissal event while a Scope list was open. This event is a candidate,
+the last observed dismissal event since the current Scope list opened. It resets on every
+new Scope list mount. This event is a candidate,
 not proof of which handler closed the current list. Values are fixed enums, booleans and
 bounded numbers. An unavailable snapshot has false presence placeholders and unavailable
 expanded/event values; it must not be read as proof that controls were absent.

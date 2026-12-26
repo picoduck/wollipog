@@ -25,6 +25,26 @@ function archiveDiagnostic(line) {
 // GitHub's reporter records worker stdout but does not print it. Forward only this helper's
 // bounded structural projection, including on timed-out attempts; never forward arbitrary output.
 export default class BrowserDiagnosticReporter {
+  serverLine = "";
+  onStdOut(chunk, test) {
+    // GitHub's reporter also hides server stdout. Keep only fixed Vite lifecycle markers;
+    // never forward the line's paths, dependency names or other free-form payload.
+    if (test) return;
+    for (const character of String(chunk)) {
+      if (character !== "\n") {
+        this.serverLine = (this.serverLine + character).slice(-4096);
+        continue;
+      }
+      const line = this.serverLine;
+      this.serverLine = "";
+      if (!line.includes("[WebServer]")) continue;
+      const event = line.includes("optimized dependencies changed. reloading") ? "dependencies-reloaded"
+        : line.includes("new dependencies optimized") ? "dependencies-optimized"
+        : line.includes("page reload") ? "page-reload"
+        : line.includes("ready in") ? "ready" : null;
+      if (event) console.log("vite-dev-server-diagnostic " + JSON.stringify({ event }));
+    }
+  }
   onTestEnd(_test, result) {
     for (const line of result.stdout.map(String).join("").split("\n")) {
       if (line.startsWith(archiveMarker)) {

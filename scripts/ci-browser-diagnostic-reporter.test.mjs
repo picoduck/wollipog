@@ -113,3 +113,22 @@ test("Vite stdout is visible for reload diagnosis", async () => {
   const { default: config } = await import("../playwright.config.ts");
   assert.equal(config.webServer.stdout, "pipe");
 });
+
+test("server stdout produces only fixed Vite lifecycle markers, across chunk boundaries", () => {
+  const lines = [];
+  const log = console.log;
+  console.log = (line) => lines.push(line);
+  try {
+    const reporter = new Reporter();
+    reporter.onStdOut("[WebServer] VITE ready in 123ms\n", undefined);
+    reporter.onStdOut("[WebServer] new dependencies opt", undefined);
+    reporter.onStdOut(Buffer.from("imized: SENSITIVE_SENTINEL\n[WebServer] optimized dependencies changed. reloading\n"), undefined);
+    reporter.onStdOut("[WebServer] page reload /SENSITIVE_SENTINEL\n", undefined);
+    reporter.onStdOut("[WebServer] private payload\n[WebServer] page reload /private\n", {});
+    reporter.onStdOut("private payload\n", undefined);
+    reporter.onStdOut("[WebServer] " + "x".repeat(10000) + "\n", undefined);
+  } finally { console.log = log; }
+  assert.deepEqual(lines.map((line) => JSON.parse(line.slice("vite-dev-server-diagnostic ".length))),
+    ["ready", "dependencies-optimized", "dependencies-reloaded", "page-reload"].map((event) => ({ event })));
+  assert.doesNotMatch(lines.join(""), /SENSITIVE|private/);
+});
