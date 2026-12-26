@@ -35,3 +35,15 @@ Measured bundle cost for the bundled subset:
 Wollipog bundles this single subset locally for terminal glyph coverage. It is referenced through
 the web stylesheet, so both the production web build and the packaged desktop webview include the
 same hashed offline asset without contacting an external font service.
+
+## Voice Dictation Test Recording
+
+- Content: 11 seconds of President John F. Kennedy's inaugural address, January 20, 1961
+- Source: `samples/jfk.wav` in https://github.com/ggml-org/whisper.cpp
+- Bundled file: `apps/web/public/dictation-test.wav` (352,044 bytes, 16 kHz mono)
+- Bundled file SHA-256: `d7d4e74b8a333ed02186008bc109a1b1a19d16da668bd56e785d80d69a16a72f`
+- Modifications: the WAV header was rewritten without its metadata chunk; the samples are unchanged
+- Status: an official address by a United States president, in the public domain in the United States
+
+Settings › Behavior › Voice Dictation › Run Test sends this clip through the person's own key and
+models.

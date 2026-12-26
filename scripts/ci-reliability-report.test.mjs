@@ -4,7 +4,7 @@ import { mkdtemp, writeFile, rm, truncate } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import fc from "fast-check";
+import * as fc from "fast-check";
 import { TimingSummary, TIMING_MARKER, parseTiming, identity } from "./ci-timing.mjs";
 import { reliabilityReport, triageDecisions, main } from "./ci-reliability-report.mjs";
 
@@ -148,9 +148,9 @@ test("untrusted input is reprojected and failures never echo raw diagnostics", a
   assert.ok(!errors.join().includes("PRIVATE_SENTINEL"));
 });
 
-test("arbitrary private strings cannot change or escape the safe report projection", () => {
+test("arbitrary private strings cannot change or escape the safe report projection", async () => {
   const expected = reliabilityReport(fixture());
-  fc.assert(fc.property(fc.string({ maxLength: 300 }), (privateText) => {
+  await fc.assert(fc.property(fc.string({ maxLength: 300 }), (privateText) => {
     const input = fixture();
     input.private = privateText;
     for (const record of input.records) {

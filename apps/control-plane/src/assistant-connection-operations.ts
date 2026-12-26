@@ -79,7 +79,8 @@ export function registerAssistantConnectionOperations(operations: AssistantOpera
           if (name === "dest_list") return management.bindings(ctx.owner, connectionId);
           if (name === "sub_list") return management.subscriptions(ctx.owner, connectionId);
           if (name === "sub_get") return management.subscription(ctx.owner, connectionId, subscriptionId);
-          if (name === "delivery_list") return management.deliveries(ctx.owner, connectionId, subscriptionId, outbound)?.map(({error, ...row}) => ({...row,
+          // The failure kind stays on the owner's journal with the raw text: it tells apart what these codes don't.
+          if (name === "delivery_list") return management.deliveries(ctx.owner, connectionId, subscriptionId, outbound)?.map(({error, failureKind: _, ...row}) => ({...row,
             ...(error ? {error: row.statusCode === undefined ? "delivery_transport_or_policy_error" : "callback_http_error"} : {})}));
           throw new AssistantRefusal("Unknown connection-management read.");
         };

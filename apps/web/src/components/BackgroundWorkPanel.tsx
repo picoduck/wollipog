@@ -8,7 +8,7 @@ import {
   type ManagedBackgroundJobView,
   type SessionView,
 } from "@wollipog/protocol";
-import { formatDuration, formatRecordedRelativeTime } from "../format.js";
+import { formatRecordedRelativeTime } from "../format.js";
 import { sessionCommandRefusal } from "../session-command-permissions.js";
 import { useTimelineClock } from "../timeline-clock.js";
 import {
@@ -33,6 +33,7 @@ import {
 } from "../background-job-stop.js";
 import {
   UNKNOWN_PARENT_TURN,
+  backgroundJobFacts,
   backgroundJobGroupBadge,
   backgroundJobGroupCounts,
   backgroundJobGroupStatus,
@@ -568,9 +569,7 @@ export function BackgroundWorkPanel({
                   </li>
                 )) : group.jobs.map((job) => {
                   const state = states.get(job.id)!;
-                  const running = state === "running";
-                  const end = job.terminalObservedAt ?? (running ? now : job.lastObservedAt);
-                  const unfinishedSiblings = Math.max(0, counts.total - counts.finished - (job.terminalStatus ? 0 : 1));
+                  const { duration, unfinishedSiblings } = backgroundJobFacts(job, state, counts, now);
                   const pageKey = backgroundJobPageKey(job.id);
                   return (
                     <li key={job.id}>
@@ -585,7 +584,7 @@ export function BackgroundWorkPanel({
                           </span>
                           <span className="row-line">
                             <span className="row-sub">{backgroundJobRowSentence(job, state, unfinishedSiblings, now, group.deliveries)}</span>
-                            <span className="row-trail">{formatDuration(Math.max(0, end - job.registeredAt))}</span>
+                            <span className="row-trail">{duration}</span>
                           </span>
                         </span>
                         <ChevronRightIcon size={16} className="background-job-chevron" aria-hidden="true" />

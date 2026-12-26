@@ -8,7 +8,7 @@ import type {
   SessionLaunchSpec,
 } from "@wollipog/protocol";
 import type { RunnerConfigAgent, RunnerProviderAccount } from "./config.js";
-import type { SessionMeta } from "./session-store.js";
+import type { SessionMeta, SessionStore } from "./session-store.js";
 import { providerReadinessObservation } from "./provider-readiness.js";
 
 export { providerForDriver };
@@ -216,7 +216,7 @@ export async function probeProviderAccountsForDiscovery(input: {
   usable(account: RunnerProviderAccount): boolean;
   environment(agent: AgentDefinition): Record<string, string>;
   probe(agent: AgentDefinition, env: Record<string, string>, account: RunnerProviderAccount): Promise<ProviderAccountDefinition["authStatus"]>;
-  failed?(account: RunnerProviderAccount): void;
+  failed?(account: RunnerProviderAccount, error: unknown): void;
   observed?(account: RunnerProviderAccount, report: NonNullable<ProviderAccountDefinition["providerReadiness"]>): void;
 }): Promise<Map<string, ProviderAccountDefinition["authStatus"]>> {
   const statuses = new Map<string, ProviderAccountDefinition["authStatus"]>();
@@ -241,19 +241,21 @@ export async function probeProviderAccountsForDiscovery(input: {
     } catch (error) {
       statuses.set(account.id, "unknown");
       input.observed?.(account, providerReadinessObservation(agent, "unknown", error));
-      input.failed?.(account);
+      input.failed?.(account, error);
     }
   }));
   return statuses;
 }
 
 /** With configured accounts, harness selection answers whether any granted compatible account
- * is ready. Per-account observations remain authoritative and no saved default/binding changes. */
+ * is ready. Per-account observations remain authoritative and no saved default/binding changes.
+ * `refusals` says why an account's own HOME was not admitted. */
 export function projectProviderAccountDiscoveryReadiness(
   agents: AgentDefinition[], accounts: RunnerProviderAccount[],
   statuses: ReadonlyMap<string, ProviderAccountDefinition["authStatus"]>,
   usable: (account: RunnerProviderAccount) => boolean,
   platform: NodeJS.Platform = process.platform,
+  refusals: ReadonlyMap<string, string> = new Map(),
 ): AgentDefinition[] {
   return agents.map((agent) => {
     // WSL never implicitly inherits a host account, even if its path happens to be POSIX.
@@ -287,10 +289,12 @@ export function projectProviderAccountDiscoveryReadiness(
     const observations = eligible.map((account) => statuses.get(account.id) ?? "unknown");
     const authStatus = observations.includes("authenticated") ? "authenticated" as const
       : observations.length && observations.every((status) => status === "unauthenticated") ? "unauthenticated" as const : "unknown" as const;
+    const refusal = eligible.map((account) => refusals.get(account.id)).find(Boolean);
     return { ...agent, providerAccountReadiness, available: authStatus === "authenticated", authStatus,
       unavailableReason: authStatus === "authenticated" ? undefined : authStatus === "unauthenticated"
         ? "Sign in to a provider account before starting a session."
-        : "Provider accounts could not be inspected. Review their setup and ownership details.",
+        : agent.unavailableReason ?? (refusal && `A provider account could not be inspected. ${refusal}`) ??
+          "Provider accounts could not be inspected. Review their setup and ownership details.",
       ...(agent.claudeCode ? { claudeCode: { ...agent.claudeCode,
         status: authStatus === "unauthenticated" ? "unauthenticated" as const : "ready" as const,
         auth: { status: authStatus, billingSource: "unknown" as const },
@@ -336,6 +340,16 @@ export function mergeProviderAccountAuthStatus(
   return observed === "unknown" && markerStatus === "unauthenticated" ? markerStatus : observed;
 }
 
+function activeProviderAccountCooldown(
+  meta: Pick<SessionMeta, "automaticProviderAccountCooldowns">,
+  accountId: string,
+  now: number,
+): number | undefined {
+  const cooldowns = meta.automaticProviderAccountCooldowns;
+  const until = cooldowns && Object.hasOwn(cooldowns, accountId) ? cooldowns[accountId] : undefined;
+  return typeof until === "number" && Number.isFinite(until) && until > 0 && until > now ? until : undefined;
+}
+
 /** The latest time any session's automatic switch left this account at a usage limit, while that
  * is still ahead. A switch's cooldown keeps one session off the account; new sessions honor it too. */
 export function providerAccountCooldownUntil(
@@ -343,8 +357,44 @@ export function providerAccountCooldownUntil(
   accountId: string,
   now: number,
 ): number | undefined {
-  const latest = Math.max(0, ...sessions.map((meta) => meta.automaticProviderAccountCooldowns?.[accountId] ?? 0));
-  return latest > now ? latest : undefined;
+  let latest = 0;
+  for (const meta of sessions) {
+    const until = activeProviderAccountCooldown(meta, accountId, now);
+    if (until !== undefined && until > latest) {
+      latest = until;
+    }
+  }
+  return latest > 0 && latest > now ? latest : undefined;
+}
+
+export type ProviderAccountCooldownSession = Pick<SessionMeta, "sessionId" | "automaticProviderAccountCooldowns">;
+export type ProviderAccountCooldownStore = Pick<SessionStore, "listSessions" | "isDeleted">;
+
+/** Aggregate active selection cooldowns across stored or preloaded sessions while excluding durably
+ * tombstoned sessions (#5422). `SessionStore.listSessions()` intentionally retains tombstoned rows
+ * for deletion recovery, so selection inventories must fence them here. */
+export function sessionStoreProviderAccountCooldowns(
+  store: ProviderAccountCooldownStore | undefined,
+  accountIds: readonly string[],
+  now: number,
+  preloadedSessions?: ReadonlyArray<ProviderAccountCooldownSession>,
+): ReadonlyMap<string, number> {
+  const cooldowns = new Map<string, number>();
+  if (!store || !accountIds.length || !Number.isFinite(now)) return cooldowns;
+  const sessions = preloadedSessions ?? store.listSessions();
+  if (!sessions.length) return cooldowns;
+  for (const meta of sessions) {
+    if (!meta.automaticProviderAccountCooldowns) continue;
+    let deleted: boolean | undefined;
+    for (const accountId of accountIds) {
+      const until = activeProviderAccountCooldown(meta, accountId, now);
+      if (until === undefined || until <= (cooldowns.get(accountId) ?? 0)) continue;
+      deleted ??= store.isDeleted(meta.sessionId);
+      if (deleted) break;
+      cooldowns.set(accountId, until);
+    }
+  }
+  return cooldowns;
 }
 
 export function agentWithDefaultProviderAccount(
@@ -354,4 +404,33 @@ export function agentWithDefaultProviderAccount(
   return configured?.defaultProviderAccountId
     ? { ...agent, defaultProviderAccountId: configured.defaultProviderAccountId }
     : agent;
+}
+
+/** Read current grants and authentication on every call. Usage notifications and refreshes can
+ * arrive in bursts and never select an account, so only selection and control-plane publication
+ * attach stored cooldowns (#5371). */
+export function providerAccountInventories(
+  project: () => ProviderAccountDefinition[],
+  readCooldowns: (
+    accountIds: readonly string[],
+    now: number,
+    preloadedSessions?: ReadonlyArray<ProviderAccountCooldownSession>,
+  ) => ReadonlyMap<string, number>,
+) {
+  return {
+    forSelection(
+      preloadedSessions?: ReadonlyArray<ProviderAccountCooldownSession>,
+      now = Date.now(),
+    ): ProviderAccountDefinition[] {
+      const accounts = project();
+      if (!accounts.length) return accounts;
+      const cooldowns = readCooldowns(accounts.map((account) => account.id), now, preloadedSessions);
+      return accounts.map((account) => {
+        const until = cooldowns.get(account.id);
+        return until === undefined ? account : { ...account, selectionCooldownUntil: until };
+      });
+    },
+    forUsage: (): ProviderAccountDefinition[] =>
+      project().filter((account) => account.profile?.access !== "not_granted"),
+  };
 }

@@ -1,4 +1,4 @@
-import { campaignRepositoryLocation, campaignScopeForRepository, type CampaignScopeGrantReview, type SessionView } from "@wollipog/protocol";
+import { boundedDecisionString, campaignRepositoryLocation, campaignScopeForRepository, type CampaignScopeGrantReview, type SessionView } from "@wollipog/protocol";
 import type { ControlPlaneDb } from "./db.js";
 import { campaignOtherRepository } from "./campaign-authority.js";
 import { issueBoundary } from "./campaign-issue-authority.js";
@@ -33,24 +33,6 @@ export interface IssueClosureRequestRefusal {
 }
 
 const SCOPE_LISTED = 20;
-
-/** A non-blank string of at most `max` characters without control characters other than tab and
- * line breaks: the bound every workflow-decision text field shares. */
-export function boundedDecisionString(value: unknown, max: number): value is string {
-  return typeof value === "string" && value.trim().length > 0 && value.length <= max &&
-    !/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/u.test(value);
-}
-
-/** Why `value` fails {@link boundedDecisionString}, as a predicate for a refusal ("is longer than 256
- * characters"), or null when it passes. It never quotes the value (#4511). */
-export function boundedDecisionStringProblem(value: unknown, max: number): string | null {
-  if (value === undefined) return "is missing";
-  if (typeof value !== "string") return "must be text";
-  if (value.trim().length === 0) return "is blank";
-  if (value.length > max) return `is longer than ${max} characters`;
-  if (/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/u.test(value)) return "contains a control character";
-  return null;
-}
 
 /** The request fields that are missing or invalid, in a fixed order; empty for a well-formed request.
  * The limits are the ones the closure route has always enforced. */

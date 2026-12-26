@@ -2026,6 +2026,78 @@ test("catch-up is batch-bounded while wait and skip concurrency remain explicit"
   }
 });
 
+test("a skipped or expired occurrence records its cause and that it was never sent (#3595)", () => {
+  const actor = { kind: "human" as const, id: "device" };
+  const recorded = (db: ControlPlaneDb, automationId: string) => {
+    const { status, deliveryMode, skipReason, commands } = db.listAutomationExecutions(automationId)[0]!;
+    return { status, deliveryMode, skipReason, commands };
+  };
+  {
+    const { db, service, created } = harness();
+    const automation = service.create(baseSpec({ misfirePolicy: { kind: "skip" } }), actor, 0).data!;
+    assert.equal(service.tick(5 * 60_000), 1);
+    const misfired = { status: "skipped", deliveryMode: "never_sent", skipReason: "misfire", commands: undefined };
+    assert.deepEqual(recorded(db, automation.automationId), misfired);
+    assert.deepEqual(service.get(automation.automationId).data?.executions.map((run) => [run.deliveryMode, run.skipReason]),
+      [["never_sent", "misfire"]], "the dashboard's response carries both fields");
+    assert.equal(db.listAutomationEvents(automation.automationId).some((event) => event.kind === "misfire_skipped"), true);
+    // A terminal occurrence is outside every recovery and delivery path.
+    assert.equal(service.recover(5 * 60_000 + 1), 0);
+    assert.deepEqual(recorded(db, automation.automationId), misfired);
+    assert.equal(created.length, 0);
+  }
+  {
+    const { db, service, created } = harness();
+    const automation = service.create(baseSpec({ concurrencyPolicy: "skip" }), actor, 0).data!;
+    assert.equal(service.tick(60_000), 1);
+    assert.equal(service.tick(120_000), 1);
+    assert.deepEqual(recorded(db, automation.automationId),
+      { status: "skipped", deliveryMode: "never_sent", skipReason: "concurrency", commands: undefined });
+    assert.equal(db.listAutomationEvents(automation.automationId).some((event) => event.kind === "concurrency_skipped"), true);
+    const [, active] = db.listAutomationExecutions(automation.automationId);
+    assert.equal(active?.deliveryMode, "receipted_v53", "the run it yielded to was sent");
+    assert.equal(active?.skipReason, undefined);
+    assert.equal(created.length, 1);
+  }
+  {
+    const { db, service, online } = harness();
+    const automation = service.create(baseSpec({ runnerPolicy: { kind: "expire", afterMinutes: 1 } }), actor, 0).data!;
+    online.clear();
+    service.tick(60_000);
+    assert.equal(service.tick(120_000), 1);
+    assert.deepEqual(recorded(db, automation.automationId),
+      { status: "expired", deliveryMode: "never_sent", skipReason: undefined, commands: undefined },
+      "an expiry was never sent, and is not a skip");
+  }
+});
+
+test("a signed delivery that is skipped or expires records that it was never sent (#3595)", () => {
+  const actor = { kind: "human" as const, id: "device" };
+  const deliver = (service: AutomationsService, automationId: string, events: Array<[string, number]>) => {
+    const credential = service.createTrigger(automationId, { kind: "webhook", name: "Hook" }, actor, 1_000).data!;
+    return events.map(([eventId, now]) => receiveSignedTrigger(service, credential.trigger.triggerId, credential.secret,
+      Buffer.from(JSON.stringify({ eventId })), now).data!.invocation);
+  };
+  {
+    const { db, service } = harness();
+    const automation = service.create(baseSpec({ concurrencyPolicy: "skip" }), actor, 0).data!;
+    const [sent, skipped] = deliver(service, automation.automationId, [["first", 2_000], ["second", 3_000]]);
+    const skippedRun = db.getAutomationExecution(skipped!.executionId!)!;
+    assert.deepEqual([skippedRun.status, skippedRun.deliveryMode, skippedRun.skipReason], ["skipped", "never_sent", "concurrency"]);
+    const sentRun = db.getAutomationExecution(sent!.executionId!)!;
+    assert.deepEqual([sentRun.deliveryMode, sentRun.skipReason], ["receipted_v53", undefined]);
+  }
+  {
+    const { db, service, online } = harness();
+    online.clear();
+    const automation = service.create(baseSpec({ runnerPolicy: { kind: "expire", afterMinutes: 1 } }), actor, 0).data!;
+    deliver(service, automation.automationId, [["late", 2_000]]);
+    service.recover(62_000);
+    const expired = db.listAutomationExecutions(automation.automationId)[0]!;
+    assert.deepEqual([expired.status, expired.deliveryMode, expired.skipReason], ["expired", "never_sent", undefined]);
+  }
+});
+
 test("prompt actions remain unclaimed until their existing provider session is idle", () => {
   const { db, service, prompted } = harness();
   db.createSession({
@@ -2502,6 +2574,7 @@ test("a command that never reaches its runner settles the execution and releases
   assert.equal(settled.status, "failed", "an undeliverable execution gives up on the automation's cadence");
   assert.equal(db.listAutomationCommands(execution.executionId)[0]?.state, "uncertain",
     "a sent attempt may already be running on the unreachable runner, so it is never replayed");
+  assert.equal(settled.deliveryMode, "receipted_v53", "a run that may have been delivered never reads as never sent");
   assert.match(settled.error ?? "", new RegExp(command.commandId));
   assert.match(settled.error ?? "", /runner-1/);
 

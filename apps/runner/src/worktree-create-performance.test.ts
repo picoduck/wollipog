@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import childProcess, { type ChildProcess, type ExecFileOptions } from "node:child_process";
 import { syncBuiltinESMExports } from "node:module";
-import { constants, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { constants, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import fsPromises from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -11,9 +11,11 @@ import { captureWorktreeTree } from "./git-ops.js";
 import { SessionManager } from "./session-manager.js";
 import { SessionStore } from "./session-store.js";
 import { loadWorktreeSetupConfig } from "./worktree-setup.js";
+import { RefDeletionLockJournal } from "./worktree-ref-deletion.js";
 import {
   captureRollbackSnapshot,
   captureRollbackSnapshotDetails,
+  createRequestedWorktree,
   fetchRemoteDefaultBase,
   readRepositoryDefaultBranch,
   verifyWorktreeCheckoutPresent,
@@ -137,6 +139,72 @@ test("requestWorktree fast-paths clean trees and avoids duplicate tree capture d
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("checkout coordination rereads the common directory after replacing a repository at the same path", { skip: !HAVE_GIT }, async () => {
+  const root = mkdtempSync(join(tmpdir(), "wollipog-checkout-common-replaced-"));
+  const repo = join(root, "repo");
+  const journal = new RefDeletionLockJournal(join(root, "locks"), "runner");
+  try {
+    await initRepo(repo);
+    const originalCommon = realpathSync(join(repo, ".git"));
+    const keys: string[] = [];
+    const run = journal.runGitStep.bind(journal);
+    journal.runGitStep = (key, operation, signal) => {
+      keys.push(realpathSync(key));
+      return run(key, operation, signal);
+    };
+    await createRequestedWorktree(repo, "s_original", { baseRef: "HEAD", branch: "fix/original" },
+      { dataDir: join(root, "data"), refDeletionLocks: journal });
+    assert.deepEqual(keys, [originalCommon, originalCommon], "registration and linked checkout use the same current repository");
+
+    // A different repository now occupies this path, using a Git file and an external Git dir.
+    // A value cached by workspace path would coordinate it against the old repository.
+    renameSync(join(repo, ".git"), join(root, "original.git"));
+    const replacementCommon = join(root, "replacement.git");
+    await execGit(["init", "-q", "--initial-branch=main", `--separate-git-dir=${replacementCommon}`, repo]);
+    await initRepo(repo);
+    keys.length = 0;
+    const replacement = await createRequestedWorktree(repo, "s_replacement", { baseRef: "HEAD", branch: "fix/replacement" },
+      { dataDir: join(root, "data"), refDeletionLocks: journal });
+    assert.deepEqual(keys, [realpathSync(replacementCommon), realpathSync(replacementCommon)]);
+    assert.equal((await git(replacement.path, "symbolic-ref", "--short", "HEAD")).trim(), "fix/replacement");
+  } finally {
+    await journal.drain(1000);
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+for (const marker of ["nested", "symlink"] as const) {
+test(`checkout coordination discovers nested roots and preserves unresolved-marker fallback: ${marker}`, { skip: !HAVE_GIT }, async () => {
+  const root = mkdtempSync(join(tmpdir(), "wollipog-checkout-common-fallback-"));
+  const repo = join(root, "repo");
+  const journal = new RefDeletionLockJournal(join(root, "locks"), "runner");
+  try {
+    await initRepo(repo);
+    const nested = marker === "nested" ? join(repo, "nested") : repo;
+    if (marker === "nested") mkdirSync(nested);
+    else {
+      renameSync(join(repo, ".git"), join(root, "git-dir"));
+      symlinkSync(join(root, "git-dir"), join(repo, ".git"), "dir");
+    }
+    const keys: string[] = [];
+    const run = journal.runGitStep.bind(journal);
+    journal.runGitStep = (key, operation, signal) => {
+      keys.push(realpathSync(key));
+      return run(key, operation, signal);
+    };
+    const created = await createRequestedWorktree(nested, "s_nested", { baseRef: "HEAD", branch: "fix/nested" },
+      { dataDir: join(root, "data"), refDeletionLocks: journal });
+    assert.equal((await git(created.path, "symbolic-ref", "--short", "HEAD")).trim(), "fix/nested");
+    const common = realpathSync(join(repo, ".git"));
+    assert.deepEqual(keys, marker === "nested" ? [common, common] : [common],
+      "nested registration coordinates; unsupported markers keep Git's fallback and linked checkout still coordinates");
+  } finally {
+    await journal.drain(1000);
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+}
 
 test("requestWorktree reuses post-setup dirty tree in activation with a single add/write-tree pass", { skip: !HAVE_GIT }, async (t) => {
   const root = mkdtempSync(join(tmpdir(), "wollipog-5226-dirty-setup-"));

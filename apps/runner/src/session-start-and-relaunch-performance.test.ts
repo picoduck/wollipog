@@ -1147,3 +1147,74 @@ printf '{"loggedIn":true,"email":"%s@example.test"}\\n' "$account"
   assert.equal(store.readMeta("s_pinned_real")?.status, "input_required");
   assert.deepEqual(deliveredPrompts, [], "queued prompt must not reach the driver after account switch");
 });
+
+test("worktreeHolder prefers another session over self in a single store scan (#5371)", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "wollipog-holder-scan-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const store = new SessionStore(join(root, "sessions"));
+  // Create self first so it precedes other in createdAt order.
+  store.create(makeMeta("s_self", { createdAt: 1_000, worktreePath: "/tmp/shared-wt" }));
+  store.create(makeMeta("s_other", { createdAt: 2_000, worktreePath: "/tmp/shared-wt" }));
+  const manager = new SessionManager(() => {}, () => {}, store, "r_holder", undefined, undefined, root);
+  t.after(() => manager.shutdownAll());
+
+  const internal = manager as unknown as {
+    worktreeHolder(
+      sessionId: string,
+      context: SessionMeta["context"],
+      path: string,
+      options?: { othersOnly?: boolean },
+    ): { sessionId: string; self?: boolean } | undefined;
+  };
+  const listSpy = t.mock.method(store, "listSessions");
+  const holder = internal.worktreeHolder("s_self", { kind: "native" }, "/tmp/shared-wt");
+  assert.equal(holder?.sessionId, "s_other", "another session must take precedence over self");
+  assert.equal(holder?.self, undefined);
+  assert.equal(listSpy.mock.callCount(), 1, "worktreeHolder must scan the store once");
+
+  store.remove("s_other");
+  const selfOnly = internal.worktreeHolder("s_self", { kind: "native" }, "/tmp/shared-wt");
+  assert.equal(selfOnly?.sessionId, "s_self");
+  assert.equal(selfOnly?.self, true);
+  assert.equal(listSpy.mock.callCount(), 2);
+});
+
+test("completeProviderAuthentication targetOnly reads only the target session without scanning the store (#5371)", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "wollipog-auth-target-scan-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const store = new SessionStore(join(root, "sessions"));
+  store.create(makeMeta("s_target", { status: "idle" }));
+  store.create(makeMeta("s_other", { status: "idle" }));
+  const manager = new SessionManager(() => {}, () => {}, store, "r_auth", undefined, undefined, root);
+  t.after(() => manager.shutdownAll());
+
+  const listSpy = t.mock.method(store, "listSessions");
+  const readSpy = t.mock.method(store, "readMeta");
+  const internal = manager as unknown as {
+    completeProviderAuthentication(
+      targetSessionId: string,
+      targetBlock: NonNullable<SessionMeta["providerAuthBlock"]>,
+      observation: { state: "authenticated"; identityId?: string; identityEvidence?: string },
+      targetOnly: boolean,
+      targetResolutionOptionId: string,
+    ): Promise<void>;
+  };
+  await internal.completeProviderAuthentication(
+    "s_target",
+    {
+      version: 1,
+      credentialScopeId: "scope-1",
+      recoveryId: "rec-1",
+      detectedAt: 1_000,
+      phase: "launch",
+      delivery: "not_delivered",
+      canStartLogin: true,
+      configuredCredential: true,
+    },
+    { state: "authenticated" },
+    true,
+    "auth:continue",
+  );
+  assert.equal(listSpy.mock.callCount(), 0, "targetOnly recovery must not call listSessions()");
+  assert.ok(readSpy.mock.callCount() >= 1, "targetOnly recovery should read the target session directly");
+});

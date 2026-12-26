@@ -145,6 +145,56 @@ the CLI. It names `attach_session_artifact` when the session has its `wollipog` 
 otherwise says that file attachment is unavailable. A CLI call that still meets `EPERM` names the
 sandbox as the cause and points to the MCP tools.
 
+### Browser Preflight
+
+A browser capture of a local app fails in the same sandbox with `connect EPERM`, which reads like an
+app that is not running (#3367). `wollipog browser preflight --port <port>` tells the cases apart
+before a capture starts. It opens a TCP connection to `127.0.0.1` and `::1` on each named port (at
+most eight), sends nothing, accepts no other host, and changes no permission, setting or network.
+
+It has to run inside the boundary it describes, so it is a CLI command with no MCP equivalent: the
+runner and its MCP servers run outside that boundary and would report access the command lacks. For
+the same reason its result covers only commands run the same way, not a browser that an MCP server
+provides. The Direct WSL bridge refuses the command, because it runs CLI requests on the Windows side,
+outside the WSL command's boundary.
+
+| Outcome | What was observed | What it means |
+| --- | --- | --- |
+| `listening` | A connection was accepted | Something listens there. It may not be the intended app, and a later command may still be refused |
+| `no_listener` | Refused, on the runner's own network | The app is not listening. No permission change is needed |
+| `socket_denied` | `EPERM` or `EACCES` | The command boundary refused the connection. The app's state is unknown |
+| `network_isolated` | Refused or unreachable, in another network namespace | An app outside that namespace is not visible, running or not |
+| `no_listener_or_isolated` | Refused, and the namespace could not be compared | Either of the two above |
+| `inconclusive` | A timeout, another error, or addresses that disagree | Nothing is claimed |
+
+Refusal alone does not prove that the app stopped: `--unshare-net` without the seccomp filter hides a
+host listener behind the same `ECONNREFUSED`. The runner therefore puts two facts in each native
+session's environment, and the command compares the first with its own `/proc/self/ns/net`:
+
+- `WOLLIPOG_RUNNER_NETWORK_NAMESPACE`: the runner's network namespace (Linux only).
+- `WOLLIPOG_SESSION_NETWORK`: `inherit` or `deny`, from the runner's `executionIsolation.network`. A
+  native Agent TUI does not get it, because Codex's own configuration governs that TUI's approvals,
+  and the launch drops any value that the runner itself inherited.
+
+For `socket_denied` and `network_isolated` the report adds `approvalRoute`. The runner answers it, on
+the session's relay (the FIFO channel where there is one), from the approval policy it sent Codex
+with the running turn, once Codex has confirmed that turn. The saved permission mode is not used: a
+change to it is visible at once but applies only from the next turn. `available` means a request can be
+made, never that it will be granted:
+
+| Running turn | `approvalRoute` |
+| --- | --- |
+| `WOLLIPOG_SESSION_NETWORK` is `deny` | `unavailable`: an approved command stays inside the runner's boundary |
+| Codex with `on-request`: auto-review, on-request, workspace-write, read-only, and full access while the session owns a managed worktree | `available`: an exact command may ask with `sandbox_permissions: "require_escalated"` |
+| Codex with `never` (other full access), or the Orchestrator preset | `unavailable`: the turn accepts no command approval |
+| Codex with `untrusted` or `on-failure` | `unknown`: Codex decides when to ask |
+| Another harness, no confirmed running turn, no relay (`bwrap` and `seatbelt` isolation), a native Agent TUI, or an older runner | `unknown` |
+
+`unknown` is reported as unknown and never as permission. An allocated port block is reported apart
+from access to its ports. Reports contain no paths, credentials or account identifiers. Codex
+sessions other than the Orchestrator preset, and any session whose runner boundary denies the
+network, get a one-paragraph pointer to the command in their launch guidance.
+
 Under that seccomp filter, Node cannot identify a socketpair as its standard output and silently
 discards what it writes there. Node's own `child_process` pipes are socketpairs, so a Node program
 that spawns the CLI inside the sandbox must give it a real pipe or a file. A shell pipeline or
@@ -192,9 +242,9 @@ wollipog review session run --repo OWNER/NAME|GITLAB-HOST/GROUP/PROJECT --pr N -
 wollipog review session get REVIEW_SESSION_ID --json
 wollipog review session list [--limit N] [--cursor REVIEW_SESSION_ID] --json
 wollipog review session cancel REVIEW_SESSION_ID --json
-wollipog decision request --request-id ID --resource-key KEY --snapshot JSON --json
+wollipog decision request --request-id ID --resource-key KEY --snapshot JSON [--body-file PATH] --json
 wollipog decision get OCCURRENCE_ID --json
-wollipog decision consume OCCURRENCE_ID --snapshot JSON [--action JSON] --json
+wollipog decision consume OCCURRENCE_ID --snapshot JSON [--body-file PATH] [--action JSON] --json
 wollipog decision reconcile OCCURRENCE_ID --snapshot JSON --json
 wollipog admin <pairing-url|status|user list|device list|device create|device revoke|runner-credential ...> [--json]
 wollipog service <install|status|restart|logs|upgrade|uninstall> [options]
@@ -541,6 +591,18 @@ attempt, mode, base and the files in scope):
   retried in the same round; an attempt that timed out or failed before producing a report does
   not count. A head with an upvote, a head unchanged since the last valid round, a spent round
   budget and a spent round are refused with fixed reasons.
+- After two counted invalid attempts, stop and fix the cause. On protocol 446+ the original
+  requester can ask the human owner for one more attempt, even with zero valid rounds and no
+  campaign recovery record. Use `request_workflow_decision` with resource key
+  `review_attempt_recovery:<lastReviewSessionId>` and snapshot `category: "review_attempt_recovery"`,
+  `repository`, `pullRequest`, `headSha`, `epoch`, `round`, `lastReviewSessionId` (the second counted
+  failure) and `reason` explaining the fix. The server supplies both failures. Only after approval,
+  pass the exact occurrence as `recoveryOccurrenceId` to `request_review_session` or
+  `--recovery-occurrence-id` to `review session run`. Never use generic consumption. Creation spends
+  the approval, including if preparation fails. After a disconnect repeat the same request to
+  read the original session. If the retry fails, stop even on an uncounted failure. Report stale
+  decisions or unsupported peers and wait for compatible clients, runner and control plane.
+  All review, cost, permission, CI and merge requirements still apply.
 - Integrating the moved base branch is treated like a rebase (#4075, protocol 277 runner and
   control plane). The runner proves strictly that a head's only change since the last valid round
   is one merge of the moved base: a two-parent merge whose first parent is the last valid head,
@@ -1909,6 +1971,15 @@ not expose any resolution operation, so a child cannot target another session or
 The first three require protocol v139; reconciliation requires v153. Each fails before sending
 its operation to an older control plane.
 
+`--body-file` on request and consume reads a `follow_up_issue_publication`'s `sanitizedBody` from a
+file as its exact text (#2380), so a body holding backslashes is not retyped as JSON. Before a request
+is sent, the CLI refuses anything but a regular file, invalid UTF-8, a blank body, control characters,
+a body over the existing 65,536-character limit, a snapshot that already has `sanitizedBody`, and any
+other category. A `pr_merge` snapshot stays inline. The request and
+get results of both the tool and the CLI add `storedBody` (`sha256`, `sizeBytes`), which the runner
+computes from the snapshot the control plane returned, so it needs no protocol version. It only tells
+the requester what was stored; authorization still uses the server's `resourceDigest`.
+
 Protocol v150 adds a read-only reconciliation path for a PR merge that completed before its exact
 armed occurrence was consumed. The child must be resumed on the same App Server thread and submit
 the unchanged resource snapshot. Full provider history proves the exact successful command followed
@@ -2295,6 +2366,88 @@ the card cannot show. A decision stored before that check can still name one, an
 as blocked with its media type and no link, so it cannot be marked reviewed; Deny still works, and
 the control plane refuses a human approval of such a decision. One already approved before the check
 can still be consumed with its unchanged snapshot.
+
+**A link that cannot be opened is unavailable evidence, not a working link (#1329).** An item with no
+artifact is judged by its link's host, its query string and the clock; nothing is ever fetched. It is
+unavailable when:
+
+- its host is a private storage API and its query holds none of the parameters that authorize a
+  request there. Hosts are matched exactly: the Amazon S3 REST endpoints (virtual-hosted or path
+  style; regional, dual-stack, FIPS, acceleration, access points of every kind, directory buckets
+  and VPC endpoints; the commercial, China and GovCloud partitions), `storage.googleapis.com`, Azure `*.blob.core.*`, and the Cloudflare R2 S3
+  API; or
+- on any host, it carries a signature whose own readable expiry has passed.
+
+Every other link is presented as before, including one whose signature is partial, malformed or of an
+unknown kind, S3 website endpoints, `r2.dev` and custom domains.
+
+A new request with such an item is refused, naming the item, the field and the reason, never the link:
+attach the capture as a Session artifact, or use a signed link that has not expired. Repeating a
+request that is already stored still returns its decision. A new link that carries a signature or
+access token must also be percent-encoded: with raw whitespace, a control character, a double quote, an
+angle bracket, a backtick, a backslash, or a single quote that would end the link in text, it is refused
+the same way, because records could not find all of it to leave its query out. An ordinary link is not,
+and stored decisions stay as they are. The control plane judges every link again,
+by its own clock, when an approval arrives: it refuses the approval and leaves the decision pending.
+Deny always works. The review card marks the item Unavailable with its reason, offers no link and no
+Reviewed mark, and changes on its own when a link expires while it is open.
+
+**A public object in one of these storage services reads the same as a private one**, because the two
+cannot be told apart without a request. So a pending decision whose only copy of a capture is an
+unsigned link to a public storage object can no longer be approved: deny it, and ask for the capture
+as a Session artifact or behind a signed link. A decision that was already approved is still consumed
+with its unchanged snapshot, and no stored snapshot or digest changes.
+
+The control plane tells the web client that it judges links (`evidenceLinkValidation` among the
+capabilities it sends on every connection). The review card judges them only then. Beside an older
+control plane, which takes such an item as reviewed, the card offers every link as it did before,
+also in a tab that stayed open while the control plane was rolled back.
+
+A denial records which items were unavailable when it was made (`evidenceUnavailable`: evidence ids
+with `no_authorization` or `expired`) on the decision and in audit, whoever denied it. The requester's
+outcome message and Decision History state it as a fact at that time, never as the reason for the
+denial. The list is empty when every item could be opened, and absent on a decision that was denied
+before this was recorded or by an older control plane. An older web client shows its card as before
+and gets the refusal as its error message.
+
+**Signed links stay out of records.** A signed link's query is a credential. The runner removes it from
+the recorded text of tool calls and their results, including imported transcripts, and leaves the rest
+of the link with `?[redacted]`. In output that is still arriving, an unfinished link's query is held
+back until the link ends or proves to be signed. A link counts as signed when a parameter of its query,
+or of a link inside one of its values, holds a signature; an encoded value that only mentions one is
+ordinary text. A signature is found in every spelling the server takes for a new evidence link
+(`https:host/…`), also when JSON wrote its slashes, host or query in `\u` escapes; the letters of
+`https:` themselves have to be there. In other text, a link ends at raw whitespace, so one wrapped
+across lines is cut at the break, at a quote, and in its query at a raw backslash; a signature after
+that is not found. A single quote with `&` or `;` right after it can belong to a link, so a command that
+goes on there without a space (`'https://…?sig=…'&&echo done`) is recorded without the text from the quote
+to the next space. Only the recorded copy is affected, not the command that runs or its approval.
+
+An ACP agent can read terminal output that holds only a part of a signed link, because the output limit
+cut it off or the command's other output stream printed in the middle of it, and copy that part into a
+tool call. Nothing in the part shows what it is, so the runner does not look for it. Once a read handed
+out such a part, the text and titles of tool calls are recorded without any run of 16 or more characters
+that are not whitespace ("…"), until that ACP session ends. A link that is still being printed counts as
+signed until it is decided, and for good if its terminal is released first; so does one whose query, or
+whose host before it is complete, is longer than 16,384 characters. The limits: a part shorter than 16
+characters is kept; long paths, hashes and plain links are left out too for the rest of that session;
+and a session loaded again later starts
+without the rule, although the agent may still remember the part. Recorded terminal output, diffs and
+approval requests are not affected, nor is what the agent receives.
+
+A query that terminal output held back is recorded when it is known. If the command ended there, the
+link was ordinary, unless it shows that a signature was coming. If the terminal was released or the session
+stopped first, "…" stands for the query. New terminal output is left out of the record only when the tool
+call's stored text already has it exactly as it would be recorded. So output around a link that was
+unfinished at a read, or that is signed, can be recorded twice: in the tool call and as output.
+
+A link that an agent shortened itself before reporting it can't be recognized, and one that a tool call
+in progress cut off before anything showed a signature was coming keeps the parameters it has so far. What
+is sent to a tool, provider or forge is unchanged, and so are approval requests, the commands and
+receipts approvals are proven by, agent messages, file diffs and worktree setup output. Agents that read
+another session's UI evidence decision get such links the same way, marked `uriRedacted: true`, with the
+stored `resourceDigest`; the requester still reads its own exact snapshot, and people still get the link.
+History that is already stored is not rewritten, and an older runner records tool text as it did.
 
 **Reviewing artifact evidence requires HTTPS or localhost.** Browsers provide SubtleCrypto, which
 the digest check needs, only in a secure context: an HTTPS page, or `localhost` on the machine that

@@ -26,6 +26,7 @@ function fakeSocket(frames?: string[]) {
 
 test("campaign RPC replies and assistant credentials bypass register inventory queue", () => {
   for (const frameType of [
+    "owner_administration_result",
     "campaign_issue_scope_result",
     "campaign_launch_inspection_result",
     "campaign_command_result",

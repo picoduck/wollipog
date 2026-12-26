@@ -78,6 +78,10 @@ including idle or input-required process state. An operator must first let those
 explicitly repeat the request with `{ "force": true }`; forced replacement interrupts the existing
 runner process and relies on the ordinary snapshot/reconnect recovery boundaries above.
 
+Updating an Agent Harness on the machine needs neither. **Rediscover Agents** in the Machine's ⋯
+menu asks the connected runner to read installed versions and models again, without redeploying it or
+interrupting sessions.
+
 The same boundary applies to [durable automations](./automations.md): an always-on control plane can
 keep its dashboard-supervised tunnel alive, but does not make that runner independently durable.
 When the owning control plane or tunnel exits, schedules wait, expire, or select an explicitly

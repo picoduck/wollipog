@@ -303,6 +303,7 @@ jobs:
         run: |
           pnpm --filter @wollipog/runner build:binary
           node --import tsx apps/runner/scripts/verify-managed-worktree-guard-binary.mjs apps/runner/dist-bin/wollipog-runner-x86_64-unknown-linux-gnu
+          node apps/runner/scripts/verify-discovery-probe-worker-binary.mjs apps/runner/dist-bin/wollipog-runner-x86_64-unknown-linux-gnu
 
       # esbuild-only pass (build-sidecar.mjs --bundle-only): proves the control plane and
       # its deps still bundle into one CJS file. Skips the SEA/postject/Tauri steps, so no
@@ -317,20 +318,22 @@ jobs:
     name: Unit Tests
     runs-on: ubuntu-24.04
     # One full Node suite took 1,816-1,896 seconds of the old 35-minute checks job by 2026-10-30,
-    # and merge groups were cancelled after every test had passed (#3770). Each shard runs a quarter
+    # and merge groups were cancelled after every test had passed (#3770). Each shard runs part
     # of the same planned suite (scripts/node-test-plan.mjs deals every file to exactly one shard),
     # after #4459 measured suite growth and variable 14–18 minute steps with three shards.
-    # Four shards target about eleven minutes against each step's unchanged 18. The budget
+    # Five shards balance measured file costs (#5491). Four shards improved balance but lacked
+    # capacity for slow hosts and suite growth. New files are spread evenly.
+    # See docs/ci-node-shards-2026-12-25.md for the replay and hosted measurements. The budget
     # covers every step's own bound, both video decoder install attempts included, plus a
     # five-minute allowance for the setup actions, so an overrun fails the step that caused it
     # instead of cancelling the job. `fail-fast` is off because the aggregator reads a cancelled job
-    # as a budget hit. To add a shard, extend the list and the `/4` denominators together; the
-    # contract test requires them to agree.
+    # as a budget hit. To add a shard, update the matrix, scripts/node-shard-count.mjs and both
+    # `/5` denominators together; the contract test requires them to agree.
     timeout-minutes: 50
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4]
+        shard: [1, 2, 3, 4, 5]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -477,9 +480,9 @@ jobs:
           GROUP_FAST: ${{ github.event_name == 'merge_group' && vars.CI_MERGE_GROUP_GATE == 'enabled' && needs.merge_group_gate.result == 'success' && needs.merge_group_gate.outputs.mode == 'fast' && 'true' || 'false' }}
         run: |
           if [ "$GROUP_FAST" = true ] && [ "$GATE_SWITCH" = enabled ]; then
-            node scripts/test-suites.mjs --node-only --groups node-fast --ci --shard=${{ matrix.shard }}/4
+            node scripts/test-suites.mjs --node-only --groups node-fast --ci --shard=${{ matrix.shard }}/5
           else
-            pnpm test:ci --shard=${{ matrix.shard }}/4
+            pnpm test:ci --shard=${{ matrix.shard }}/5
           fi
 
   delegated_pipeline:

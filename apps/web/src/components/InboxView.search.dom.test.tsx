@@ -14,6 +14,7 @@ import { SearchPaletteContext } from "./search-palette-context.js";
 import type { RightPanelState } from "./RightPanel.js";
 import { assertNoDomNode } from "../dom-test-assertions.js";
 import { installDomTestCleanup } from "../dom-test-cleanup.js";
+import { SESSION_IDS, sessionIdFixture } from "../e2e/session-id-fixture.js";
 
 /**
  * The Sessions search (#2200): match counts in the tabs, the preview following the results, and
@@ -163,7 +164,7 @@ const SESSIONS = [
   session("Docs", NOW - 3_000, { title: "Write the guide", workspaceId: "workspace-docs", workspaceName: "Docs Site" }),
 ];
 
-async function mount(options: { openSearchPalette?: (query?: string) => void; viewMode?: "list" | "board"; feedback?: boolean } = {}) {
+async function mount(options: { sessions?: SessionView[]; openSearchPalette?: (query?: string) => void; viewMode?: "list" | "board"; feedback?: boolean } = {}) {
   const mountPoint = domWindow.document.createElement("div") as unknown as HTMLDivElement;
   domWindow.document.body.append(mountPoint as never);
   const container = domWindow.document.body as unknown as HTMLDivElement;
@@ -190,7 +191,7 @@ async function mount(options: { openSearchPalette?: (query?: string) => void; vi
       </StoreProvider>,
     );
   });
-  await act(async () => { socket.push(snapshot(SESSIONS)); });
+  await act(async () => { socket.push(snapshot(options.sessions ?? SESSIONS)); });
   const search = container.querySelector<HTMLInputElement>(".inbox-search input")!;
   const type = async (value: string) => {
     await act(async () => {
@@ -231,7 +232,7 @@ test("the field is a fixed input-affix field that says what it searches", async 
   assert.ok(field.closest(".tabs-bar > .tabs-tools"), "at the end of the tab row's tools");
   assert.equal(search.getAttribute("aria-label"), "Search Sessions");
   assert.equal(search.getAttribute("placeholder"), "Search sessions");
-  assert.equal(search.getAttribute("title"), "Searches titles, agents, projects and the latest message.");
+  assert.equal(search.getAttribute("title"), "Searches titles, agents, projects, session IDs and the latest message.");
   assert.equal(field.querySelector("kbd")?.textContent, "/", "the / keycap that focuses it");
   assert.equal(container.querySelectorAll(".inbox-search").length, 1);
 });
@@ -439,4 +440,132 @@ test("Search Transcripts takes focus before it opens the palette, so the palette
   // A pointer click in Safari does not focus the button it lands on; .click() does not either.
   await act(async () => { transcripts.click(); });
   assert.equal(focusedAtOpen, transcripts);
+});
+
+test("a session ID, as pasted, shows its session first and the tab counts follow (#4240)", async () => {
+  const { container, type } = await mount({ sessions: sessionIdFixture() });
+  const west = "Fix the dispatch retry timeout for region west";
+  for (const query of [SESSION_IDS.child, SESSION_IDS.child.toUpperCase(), "7be20a94c3d1"]) {
+    await type(query);
+    // The campaign root's latest message names its child, so it matches too, below it.
+    assert.deepEqual(rowTitles(container), [west, "Dispatch Reliability Campaign: Wave 2"], query);
+  }
+  for (const query of [`\`${SESSION_IDS.child}\``, ` "${SESSION_IDS.child}" `]) {
+    await type(query);
+    assert.deepEqual(rowTitles(container), [west], query);
+    assert.deepEqual(tabs(container).map(([, count]) => count), ["1", "1", "0"], query);
+  }
+  await type("s_4c1d90");
+  assert.deepEqual(rowTitles(container), ["Dispatch Reliability Campaign: Wave 2"], "a prefix tells near-identical roots apart");
+  await type("facade");
+  assert.deepEqual(rowTitles(container), ["Repaint the facade of the booking page"]);
+});
+
+const WEST = "Fix the dispatch retry timeout for region west";
+const WAVE_2 = "Dispatch Reliability Campaign: Wave 2";
+const clickRow = async (container: HTMLDivElement, title: string) => {
+  const row = [...container.querySelectorAll<HTMLElement>(".inbox-row")].find((entry) => entry.textContent?.includes(title))!;
+  await act(async () => { row.click(); });
+};
+
+test("pasting an ID selects its session, so the preview and Enter act on it (#4240)", async () => {
+  const { container, search, type } = await mount({ sessions: sessionIdFixture() });
+  // The selected campaign root names the child in its latest message, so it stays in the results.
+  for (const query of [SESSION_IDS.child, "s_7be20a"]) {
+    await clickRow(container, WAVE_2);
+    await type(query);
+    assert.deepEqual(rowTitles(container), [WEST, WAVE_2], query);
+    assert.equal(selectedRowTitle(container), WEST, query);
+    assert.equal(previewTitle(container), WEST, query);
+    await type("");
+  }
+  await type(SESSION_IDS.child);
+  await clickRow(container, WAVE_2);
+  // The same ID in another case is still a changed query.
+  await type(SESSION_IDS.child.toUpperCase());
+  assert.equal(previewTitle(container), WEST);
+  await act(async () => {
+    search.dispatchEvent(new domWindow.KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }) as never);
+  });
+  await act(async () => { await Promise.resolve(); });
+  const grid = container.querySelector<HTMLElement>(".inbox-list")!;
+  assert.equal(domWindow.document.activeElement, grid);
+  assert.equal(grid.getAttribute("aria-activedescendant"),
+    container.querySelector('.inbox-row-shell[aria-selected="true"]')!.id, "the row the next Enter opens");
+  assert.equal(selectedRowTitle(container), WEST);
+});
+
+test("an ID typed while a selected review leaves the list still selects its session (#4240)", async () => {
+  const { container, type } = await mount({
+    sessions: sessionIdFixture().map((entry) => entry.id === SESSION_IDS.reviewer ? { ...entry, parentSessionId: "s_000000000000" } : entry),
+  });
+  await type(SESSION_IDS.reviewer);
+  assert.equal(selectedRowTitle(container), `Review: ${WEST}`);
+  await type(SESSION_IDS.child);
+  assert.equal(selectedRowTitle(container), WEST);
+  assert.equal(previewTitle(container), WEST);
+});
+
+test("only a changed query selects by ID: a live update and a prefix of two IDs keep the selection (#4240)", async () => {
+  const all = sessionIdFixture();
+  const west = all.find((entry) => entry.id === SESSION_IDS.child)!;
+  const { container, type, socket } = await mount({ sessions: all.filter((entry) => entry !== west) });
+  await clickRow(container, WAVE_2);
+  await type(SESSION_IDS.child);
+  assert.equal(selectedRowTitle(container), WAVE_2);
+  await act(async () => { socket.push({ type: "session_upsert", session: west }); });
+  assert.deepEqual(rowTitles(container), [WEST, WAVE_2], "the session arrived");
+  assert.equal(selectedRowTitle(container), WAVE_2, "without taking the selection");
+  assert.equal(previewTitle(container), WAVE_2);
+
+  // Chosen away from the ID's session, the selection stays there through its next update.
+  await type("s_7be20a");
+  assert.equal(selectedRowTitle(container), WEST);
+  await clickRow(container, WAVE_2);
+  await act(async () => { socket.push({ type: "session_upsert", session: { ...west, updatedAt: west.updatedAt + 1, preview: "Pushed the fix." } }); });
+  assert.equal(selectedRowTitle(container), WAVE_2);
+
+  await act(async () => { socket.push({ type: "session_upsert", session: { ...west, id: "s_7be20affffff", title: "Another" } }); });
+  await type("s_7be20a9");
+  assert.equal(selectedRowTitle(container), WEST);
+  await clickRow(container, WAVE_2);
+  await type("s_7be20a");
+  assert.equal(rowTitles(container).length, 3);
+  assert.equal(selectedRowTitle(container), WAVE_2, "a prefix of two IDs names neither");
+});
+
+test("a reviewer's ID shows its row although its requester does not match (#4240)", async () => {
+  const { container, type } = await mount({ sessions: sessionIdFixture() });
+  await type(SESSION_IDS.reviewer);
+  assert.deepEqual(rowTitles(container), ["Review: Fix the dispatch retry timeout for region west"]);
+  assertNoDomNode(container.querySelector(".inbox-state"));
+});
+
+async function expectReviewFoundOnlyById({ container, type }: Awaited<ReturnType<typeof mount>>) {
+  await type("Review: Fix");
+  assert.deepEqual(rowTitles(container), [], "no other search lists a review apart from its requester");
+  await type(SESSION_IDS.reviewer);
+  assert.deepEqual(rowTitles(container), ["Review: Fix the dispatch retry timeout for region west"]);
+  assert.deepEqual(tabs(container).map(([, count]) => count), ["1", "1", "0"]);
+}
+
+test("a reviewer's ID shows and counts its row while its requester is snoozed (#4240)", async () => {
+  const view = await mount({ sessions: sessionIdFixture() });
+  await act(async () => {
+    view.socket.push({
+      type: "session_reminder_upsert",
+      userId: "user-1",
+      reminder: {
+        reminderId: "reminder-west", sessionId: SESSION_IDS.child, scheduleKind: "someday", originalExpression: "someday",
+        wakePolicy: "until_activity", state: "pending", revision: 1, createdAt: 1, updatedAt: 1,
+      },
+    });
+  });
+  await expectReviewFoundOnlyById(view);
+});
+
+test("a reviewer's ID shows and counts its row while its requester is archived (#4240)", async () => {
+  await expectReviewFoundOnlyById(await mount({
+    sessions: sessionIdFixture().map((entry) => entry.id === SESSION_IDS.child ? { ...entry, archived: true } : entry),
+  }));
 });

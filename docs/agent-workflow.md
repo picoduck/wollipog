@@ -202,6 +202,8 @@ permit bounded worker reservations/allocations; never expand allowances or use u
 For issue publication follow `.github/ISSUE_REPORTING.md` and the contributor reporting skill:
 retain the drafting context, exact sanitized payload, fresh duplicate checks and verified readback.
 Follow-up recommendations go to the parent for recording and deduplication before anyone acts.
+A suspected vulnerability is not a follow-up recommendation: hand it over privately as
+[Suspected Vulnerabilities](../.github/ISSUE_REPORTING.md#suspected-vulnerabilities) describes.
 One relatedness refusal is not a precedent for deferring other follow-ups; evaluate each on its
 own evidence. With runner protocol 351, a specific GitHub Actions job URL
 (`/actions/runs/RUN/job/JOB`) in the sanitized publication payload is only a lookup hint. The

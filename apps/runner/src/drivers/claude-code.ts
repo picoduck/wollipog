@@ -23,7 +23,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { claudeFailureCategory, type ProviderFailureCategory } from "./provider-failure.js";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { ASSISTANT_MCP_SERVER_NAME, BACKGROUND_HANDOFF_WAIT_MAX_MS, fullControlAutomaticResponseText, type AgentQuestion, type FullControlAutomaticResponse, type PlanEntry, type PromptImage, type SessionConfig } from "@wollipog/protocol";
+import { ASSISTANT_MCP_SERVER_NAME, BACKGROUND_HANDOFF_WAIT_MAX_MS, fullControlAutomaticResponseText, redactSignedUrls, type AgentQuestion, type FullControlAutomaticResponse, type PlanEntry, type PromptImage, type SessionConfig } from "@wollipog/protocol";
 import { assistantTranscriptReceiptKey } from "./assistant-tool-result.js";
 import { approvalScopeContext } from "../approval-scope.js";
 import { campaignOperationEvidence } from "../campaign-operation-evidence.js";
@@ -41,6 +41,7 @@ import {
   toolTargetsGuardState,
   type ManagedWorktreeProtection,
 } from "../managed-worktree-protection.js";
+import { refusedSubagentNote } from "../managed-worktree-guard.js";
 import { classifyRoutineClaudeOrchestratorPermission } from "../orchestrator-provider-permissions.js";
 import {
   killTree,
@@ -3177,17 +3178,19 @@ export class ClaudeCodeDriver implements Driver {
                 )
               : null);
           if (managedRefusal) {
+            const subagentNote = refusedSubagentNote(req);
+            const message = subagentNote ? `${managedRefusal} ${subagentNote}` : managedRefusal;
             try {
               this.child.stdin.write(JSON.stringify({
                 type: "control_response",
                 response: {
                   subtype: "success",
                   request_id: msg.request_id,
-                  response: { behavior: "deny", message: managedRefusal },
+                  response: { behavior: "deny", message },
                 },
               }) + "\n");
             } catch { /* the provider process ended before the refusal could be written */ }
-            this.reportToolRefusal(req.tool_name, managedRefusal);
+            this.reportToolRefusal(req.tool_name, message);
             return null;
           }
           // Emulation exists only for the mediated launch, and the RUNNING child's launch decides
@@ -3501,7 +3504,7 @@ export class ClaudeCodeDriver implements Driver {
             title: toolTitle(name, input),
             toolKind: toolKind(name),
             status: "in_progress",
-            text: input ? truncate(JSON.stringify(input), 400) : undefined,
+            text: input ? truncate(redactSignedUrls(JSON.stringify(input)), 400) : undefined,
             ...structuredSubagentIdentity(name, input),
             ...pp,
           });
@@ -3555,7 +3558,7 @@ export class ClaudeCodeDriver implements Driver {
             kind: "tool_call_update",
             toolCallId: b.tool_use_id ?? "tool",
             status: b.is_error ? "failed" : "completed",
-            text: truncate(text, 400),
+            text: truncate(redactSignedUrls(text), 400),
             ...(receiptKey ? { assistantReceiptKey: receiptKey } : {}),
             ...pp,
           });
@@ -3814,7 +3817,7 @@ function toolTitle(name: string, input?: Record<string, Json>): string {
   if (name === "Skill") return skillToolTitle(input?.skill, input?.args);
   if (input) {
     if (typeof input.file_path === "string") return `${name}: ${input.file_path}`;
-    if (typeof input.command === "string") return `${name}: ${String(input.command).slice(0, 60)}`;
+    if (typeof input.command === "string") return `${name}: ${redactSignedUrls(input.command).slice(0, 60)}`;
     if (typeof input.path === "string") return `${name}: ${input.path}`;
     if (typeof input.pattern === "string") return `${name}: ${input.pattern}`;
   }

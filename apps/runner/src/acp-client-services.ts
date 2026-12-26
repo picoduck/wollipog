@@ -10,7 +10,7 @@ import type {
   TerminalOutputResponse,
   WaitForTerminalExitResponse,
 } from "@agentclientprotocol/sdk";
-import type { AgentContext } from "@wollipog/protocol";
+import { SignedUrlStreamRedactor, signedQuerySpans, type AgentContext, type QueryPart, type StreamLink } from "@wollipog/protocol";
 import { quote } from "shell-quote";
 import { runContextCommand } from "./context-command.js";
 import { sensitiveEnvironmentName } from "./env-security.js";
@@ -261,11 +261,14 @@ interface LiveTerminal {
   sessionId: string;
   descendantOwner: object;
   child: AgentProcess;
-  output: string;
-  outputBytes: number;
-  outputCursor: number;
-  outputLimit: number;
-  truncated: boolean;
+  /** What the command printed, for the agent. */
+  output: OutputTail;
+  /** The same without the query of any signed link, for the transcript (#1329). */
+  recorded: OutputTail;
+  redactors: { stdout: SignedUrlStreamRedactor; stderr: SignedUrlStreamRedactor };
+  /** Where `output` holds the queries of links that are, or may prove to be, signed, counted in everything
+   * the command printed. Only places and links are kept, none of the text. */
+  signedParts: QueryPart[];
   /** Ends at process exit. `exited` exposes the final status only after output drains. */
   activity: "foreground" | "background" | "ended";
   exited: boolean;
@@ -274,6 +277,49 @@ interface LiveTerminal {
   signal: string | null;
   wait: Promise<void>;
   settle: () => void;
+}
+
+const OUTPUT_STREAMS = ["stdout", "stderr"] as const;
+type OutputStream = (typeof OUTPUT_STREAMS)[number];
+
+/** The end of some output, up to `limit` bytes. `cursor` counts every byte there was. */
+class OutputTail {
+  text = "";
+  cursor = 0;
+  truncated = false;
+  private bytes = 0;
+  private late = 0;
+  /** How much text there was, in characters. */
+  private length = 0;
+
+  constructor(private readonly limit: number) {}
+
+  /** Where `text` starts in all there was. */
+  get start(): number {
+    return this.length - this.text.length;
+  }
+
+  /** `late` bytes of `text` were printed earlier and held back until now. The longest of those, from each
+   * of the two streams, don't count toward the limit, so they push out nothing that was printed since. */
+  append(text: string, late = 0): void {
+    if (!text) return;
+    this.late = Math.max(this.late, 2 * late);
+    const limit = this.limit + this.late;
+    this.length += text.length;
+    const added = Buffer.byteLength(text, "utf8");
+    this.cursor = Math.min(Number.MAX_SAFE_INTEGER, this.cursor + added);
+    if (this.bytes + added <= limit) {
+      this.text += text;
+      this.bytes += added;
+      return;
+    }
+    const bytes = Buffer.from(this.text + text, "utf8");
+    let start = bytes.length - limit;
+    while (start < bytes.length && (bytes[start]! & 0xc0) === 0x80) start += 1;
+    this.text = bytes.subarray(start).toString("utf8");
+    this.bytes = bytes.length - start;
+    this.truncated = true;
+  }
 }
 
 /** ACP command terminals, deliberately separate from the interactive ShellManager pool. */
@@ -353,14 +399,15 @@ export class AcpTerminalService {
       let settle!: () => void;
       const wait = new Promise<void>((resolve) => { settle = resolve; });
       const live: LiveTerminal = {
-        sessionId, descendantOwner, child, output: "", outputBytes: 0, outputCursor: 0,
-        outputLimit, truncated: false, activity: "foreground", exited: false, closed: false,
+        sessionId, descendantOwner, child, output: new OutputTail(outputLimit), recorded: new OutputTail(outputLimit),
+        redactors: { stdout: new SignedUrlStreamRedactor(), stderr: new SignedUrlStreamRedactor() }, signedParts: [],
+        activity: "foreground", exited: false, closed: false,
         exitCode: null, signal: null, wait, settle,
       };
       this.terminals.set(terminalId, live);
       const outputDone = Promise.all([
-        this.consume(terminalId, live, child.stdout),
-        this.consume(terminalId, live, child.stderr),
+        this.consume(terminalId, live, child.stdout, "stdout"),
+        this.consume(terminalId, live, child.stderr, "stderr"),
       ]);
       child.stdin.on("error", () => {});
       child.stdin.end();
@@ -371,7 +418,7 @@ export class AcpTerminalService {
       };
       child.once("error", (error) => {
         ended();
-        this.append(live, `terminal failed to start: ${error.message}\n`);
+        this.append(live, `terminal failed to start: ${error.message}\n`, "stderr");
         live.closed = true;
         this.finish(live, null, null);
       });
@@ -401,11 +448,34 @@ export class AcpTerminalService {
   snapshot(sessionId: string, terminalId: string): TerminalOutputResponse & { cursor: number } {
     const terminal = this.get(sessionId, terminalId);
     return {
-      output: terminal.output,
-      truncated: terminal.truncated,
-      cursor: terminal.outputCursor,
+      output: terminal.output.text,
+      truncated: terminal.output.truncated,
+      cursor: terminal.output.cursor,
       ...(terminal.exited ? { exitStatus: { exitCode: terminal.exitCode, signal: terminal.signal } } : {}),
     };
+  }
+
+  /** The output as the transcript stores it. It stops in the query of each link `held`, which may still prove
+   * to be signed; that query follows once it can be told. */
+  recorded(sessionId: string, terminalId: string): { output: string; truncated: boolean; cursor: number; held: StreamLink[] } {
+    const { recorded, redactors } = this.get(sessionId, terminalId);
+    return { output: recorded.text, truncated: recorded.truncated, cursor: recorded.cursor,
+      held: OUTPUT_STREAMS.flatMap((stream) => redactors[stream].held ?? []) };
+  }
+
+  /** The signed links of which the output the agent gets holds a part that can't be recognized there,
+   * because of the output's limit or of what the other stream printed. One that is still being printed
+   * counts as signed until it is decided. */
+  unrecognizedLinks(sessionId: string, terminalId: string): StreamLink[] {
+    const { output, signedParts } = this.get(sessionId, terminalId);
+    const parts = signedParts.filter(({ of }) => of.signed !== false);
+    if (parts.length === 0) return [];
+    const recognized = signedQuerySpans(output.text);
+    let next = 0;
+    return parts.flatMap(({ start, end, of }) => {
+      while (next < recognized.length && recognized[next]!.end < end - output.start) next++;
+      return (recognized[next]?.start ?? Infinity) <= start - output.start ? [] : [of];
+    });
   }
 
   async wait(sessionId: string, terminalId: string): Promise<WaitForTerminalExitResponse> {
@@ -422,6 +492,8 @@ export class AcpTerminalService {
   release(sessionId: string, terminalId: string): void {
     const terminal = this.get(sessionId, terminalId);
     this.terminals.delete(terminalId);
+    // Nothing more is read, so a link that is still undecided counts as signed.
+    for (const { link } of Object.values(terminal.redactors)) if (link?.signed === null) link.signed = true;
     this.endTree(terminal);
     this.deps.onActivity?.(sessionId);
   }
@@ -494,36 +566,34 @@ export class AcpTerminalService {
     return terminal;
   }
 
-  private consume(id: string, terminal: LiveTerminal, stream: Readable): Promise<void> {
+  private consume(id: string, terminal: LiveTerminal, stream: Readable, name: OutputStream): Promise<void> {
     const decoder = new StringDecoder("utf8");
     return (async () => {
       for await (const chunk of stream) {
         if (!this.terminals.has(id)) break;
-        this.append(terminal, decoder.write(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
+        this.append(terminal, decoder.write(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)), name);
       }
       const tail = decoder.end();
-      if (tail && this.terminals.has(id)) this.append(terminal, tail);
+      if (!this.terminals.has(id)) return;
+      if (tail) this.append(terminal, tail, name);
+      const held = terminal.redactors[name].flush();
+      terminal.recorded.append(held, Buffer.byteLength(held, "utf8"));
     })().catch(() => {});
   }
 
-  private append(terminal: LiveTerminal, text: string): void {
-    const textBytes = Buffer.byteLength(text, "utf8");
-    terminal.outputCursor = Math.min(Number.MAX_SAFE_INTEGER, terminal.outputCursor + textBytes);
-    if (!text || terminal.outputLimit === 0) {
-      if (text) terminal.truncated = true;
-      return;
+  private append(terminal: LiveTerminal, text: string, stream: OutputStream): void {
+    const { output, recorded, redactors, signedParts } = terminal;
+    const before = output.start + output.text.length;
+    output.append(text);
+    const told = redactors[stream].push(text);
+    recorded.append(told, Buffer.byteLength(told, "utf8") - Buffer.byteLength(text, "utf8"));
+    for (const { start, end, of } of redactors[stream].parts) {
+      const last = signedParts.at(-1);
+      if (last?.of === of && last.end === before + start) last.end = before + end;
+      else signedParts.push({ start: before + start, end: before + end, of });
     }
-    if (terminal.outputBytes + textBytes <= terminal.outputLimit) {
-      terminal.output += text;
-      terminal.outputBytes += textBytes;
-      return;
-    }
-    const bytes = Buffer.from(terminal.output + text, "utf8");
-    let start = bytes.length - terminal.outputLimit;
-    while (start < bytes.length && (bytes[start]! & 0xc0) === 0x80) start += 1;
-    terminal.output = bytes.subarray(start).toString("utf8");
-    terminal.outputBytes = bytes.length - start;
-    terminal.truncated = true;
+    const kept = signedParts.findIndex(({ end }) => end > output.start);
+    signedParts.splice(0, kept < 0 ? signedParts.length : kept);
   }
 
   private finish(terminal: LiveTerminal, code: number | null, signal: NodeJS.Signals | null): void {

@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import test from "node:test";
-import fc from "fast-check";
+import * as fc from "fast-check";
 import {
   expandWorktreeSetupEnvironment,
   loadWorktreeSetupConfig,
@@ -111,7 +111,7 @@ test("placeholder expansion accepts only runner-owned names", () => {
   assert.throws(() => expandWorktreeSetupEnvironment({ TOKEN: "${SECRET_TOKEN}" }, variables), /unknown placeholder/u);
 });
 
-test("property: valid config round-trips with a stable canonical hash", () => {
+test("property: valid config round-trips with a stable canonical hash", async () => {
   const safeString = fc.stringMatching(/^[A-Za-z0-9._-]{1,20}$/u).filter((value) => value !== "." && value !== "..");
   const envName = fc.stringMatching(/^PROJECT_[A-Z0-9]{1,8}$/u);
   const configArb = fc.record({
@@ -134,7 +134,7 @@ test("property: valid config round-trips with a stable canonical hash", () => {
       optional: fc.boolean(),
     }), { maxLength: 5, selector: (step) => step.name }),
   });
-  fc.assert(fc.property(configArb, (value) => {
+  await fc.assert(fc.property(configArb, (value) => {
     const first = parseWorktreeSetupConfig(JSON.stringify(value));
     const second = parseWorktreeSetupConfig(JSON.stringify(first));
     assert.deepEqual(second, first);
@@ -142,8 +142,8 @@ test("property: valid config round-trips with a stable canonical hash", () => {
   }));
 });
 
-test("property: arbitrary JSON values fail safely or produce a bounded v1 config", () => {
-  fc.assert(fc.property(fc.jsonValue(), (value) => {
+test("property: arbitrary JSON values fail safely or produce a bounded v1 config", async () => {
+  await fc.assert(fc.property(fc.jsonValue(), (value) => {
     try {
       const config = parseWorktreeSetupConfig(JSON.stringify(value));
       assert.equal(config.version, 1);

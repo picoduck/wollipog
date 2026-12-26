@@ -574,6 +574,9 @@ function VirtualList<T>({
     rangeExtractor,
     scrollMargin,
     initialRect: { width: 800, height: 600 },
+    // Our anchors and follow-tail own restoration. Since virtual-core 3.22.2, omitting this
+    // adopts the host's old offset on mount, reviving cleared searches and shifting tail setup.
+    initialOffset: 0,
     // Native ResizeObserver delivery is already pre-paint. Keep TanStack's row measurements in
     // that phase; the fault-injection provider enables its animation-frame deferral so the painted-
     // frame regressions retain a library-owned negative control.
@@ -621,7 +624,9 @@ function VirtualList<T>({
     // saw, so a tail pinned here stays pinned.
     dispatchVirtualRowResize(scrollRef.current);
     const scrollOffset = instance.scrollOffset ?? 0;
-    const anchorPending = pendingAnchorRef.current != null;
+    // The width-settle anchor can outlive the generic anchor; both own the reflow, so a
+    // library resize adjustment in either window would compensate the same rows twice.
+    const anchorPending = pendingAnchorRef.current != null || widthAnchorRef.current != null;
     resizeCommitRef.current = !measuringInCommitRef.current;
     return shouldAdjustVirtualScrollForResize({
       itemStart: item.start,

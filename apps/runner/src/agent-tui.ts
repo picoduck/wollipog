@@ -18,6 +18,7 @@ import { inheritProviderPlugins, pluginProviderForDriver } from "./provider-plug
 import { providerAccountEnvironment } from "./provider-accounts.js";
 
 import { decideCodexPermissionProfile } from "./codex-permission-profile.js";
+import { COMMAND_NETWORK_ENV_KEYS } from "./browser-preflight.js";
 
 // The retired Codex exec driver (#3259) has no Native TUI either: its persisted launch may be `codex exec`.
 const TUI_DRIVERS = new Set(["claude-code", "codex-app-server"]);
@@ -28,6 +29,8 @@ interface AgentTuiProviderHomeTracking {
   /** A partial write or injected uninstrumented runner makes the launch unprovable. */
   markUnprovable(): void;
   onProcess(proof: Promise<boolean>): void;
+  /** Provisioning may write from here on, so a launch that does not open must release it (#1735). */
+  provisioning(): void;
 }
 
 /** Durable metadata intentionally omits credentials. Rebuild runner-owned launch state for
@@ -40,6 +43,13 @@ export async function prepareAgentTuiLaunch(
      * resolves it (see `agentTuiProviderEnvironment`). Absent, the persisted environment is used. */
     agentEnvironment?(meta: SessionMeta): Record<string, string>;
     provision(meta: SessionMeta): Promise<void> | void;
+    /** Remove what `provision` wrote if the session has since been deleted (#1735); state of a
+     * session that still exists, or that a later launch provisioned again, must stay. Called when
+     * the launch fails after provisioning began, and handed on as `releaseAgentControl` otherwise. */
+    releaseProvisioned?(sessionId: string): Promise<void>;
+    /** Aborted when the session is deleted, so the Codex MCP probe ends with it (#1735). The caller
+     * gives the same signal to any probe its `provision` runs. */
+    signal?: AbortSignal;
     /** Plugin reconciliation mutates the native account home before any guard or provider probe
      * runs. A returned reference is owned by the launch from then on (#3238): this preparation
      * settles it when it fails or yields no launch, and otherwise hands it on as the launch's
@@ -57,7 +67,10 @@ export async function prepareAgentTuiLaunch(
      * only AFTER the launch has been built. Provisioning in that window therefore recreates
      * live-looking credential material for a session that no longer exists, and nothing removes it
      * until the next runner startup sweep. This is the agent-control counterpart of the refusal
-     * #1337 gave the guard's protection source: refuse before the write, never clean up after it.
+     * #1337 gave the guard's protection source: refuse before the write.
+     *
+     * An Orchestrator launch keeps awaiting after that write, so it is checked again after each
+     * such await (#1735), and `releaseProvisioned` removes anything written past the deletion.
      */
     assertSessionNotDeleted(sessionId: string): void;
     /**
@@ -80,7 +93,7 @@ export async function prepareAgentTuiLaunch(
 ): Promise<ShellProcessLaunch | null> {
   // Before any provider home, provisioning, or guard work for a session that can no longer run.
   if (isRetiredCodexExec(meta)) throw new Error(CODEX_EXEC_RETIRED_REASON);
-  const held: { home: AgentTuiProviderHome | null } = { home: null };
+  const held: { home: AgentTuiProviderHome | null; releaseAgentControl?: () => Promise<void> } = { home: null };
   const tracking: AgentTuiProviderHomeTracking = {
     acquireProviderHome: async (prepared) => {
       held.home = (await dependencies.acquireProviderHome?.(prepared)) ?? null;
@@ -90,21 +103,53 @@ export async function prepareAgentTuiLaunch(
       if (held.home?.onProcess) held.home.onProcess(proof);
       else held.home?.markUnprovable();
     },
+    provisioning: () => {
+      held.releaseAgentControl = async () => {
+        // Cleanup must never replace the reason the launch stopped.
+        try { await dependencies.releaseProvisioned?.(meta.sessionId); } catch { /* Best effort. */ }
+      };
+    },
   };
   let launch: ShellProcessLaunch | null;
   try {
     launch = await prepareAgentTuiLaunchHoldingProviderHome(meta, dependencies, tracking);
   } catch (error) {
+    await held.releaseAgentControl?.();
     // No TUI process was started. Partial HOME writes and unproven probes retain the reference.
-    await held.home?.settle(null);
+    await held.home?.settle(null).catch(() => {});
     throw error;
   }
-  if (!held.home) return launch;
   if (!launch) {
-    await held.home.settle(null);
+    await held.releaseAgentControl?.();
+    await held.home?.settle(null);
     return null;
   }
-  return { ...launch, providerHome: held.home };
+  return {
+    ...launch,
+    ...(held.home ? { providerHome: held.home } : {}),
+    ...(held.releaseAgentControl ? { releaseAgentControl: held.releaseAgentControl } : {}),
+  };
+}
+
+/** Agent TUI opens still preparing their launch, so deleting a session can end their work (#1735). */
+export class AgentTuiPreparations {
+  private readonly active = new Map<string, Set<AbortController>>();
+
+  async run<T>(sessionId: string, prepare: (signal: AbortSignal) => Promise<T>): Promise<T> {
+    const controller = new AbortController();
+    const controllers = this.active.get(sessionId) ?? new Set();
+    this.active.set(sessionId, controllers.add(controller));
+    try {
+      return await prepare(controller.signal);
+    } finally {
+      controllers.delete(controller);
+      if (controllers.size === 0) this.active.delete(sessionId);
+    }
+  }
+
+  cancel(sessionId: string): void {
+    for (const controller of this.active.get(sessionId) ?? []) controller.abort();
+  }
 }
 
 type AgentTuiLaunchDependencies = Parameters<typeof prepareAgentTuiLaunch>[1];
@@ -191,10 +236,15 @@ async function prepareAgentTuiLaunchHoldingProviderHome(
   // inside that window is refused here, while provisioning still has written nothing (#1379).
   dependencies.assertSessionNotDeleted(meta.sessionId);
   const prepared = { ...meta, args: [...meta.args], env: { ...meta.env } };
+  tracking.provisioning();
   await dependencies.provision(prepared);
+  // From here on every await is followed by the same check: a deletion that lands in one stops the
+  // open, and the caller removes what was provisioned (#1735).
+  dependencies.assertSessionNotDeleted(meta.sessionId);
   await tracking.acquireProviderHome(prepared);
   dependencies.assertSessionNotDeleted(meta.sessionId);
   await dependencies.assertLaunchCurrent?.();
+  dependencies.assertSessionNotDeleted(meta.sessionId);
   if (pluginProviderForDriver(prepared.driver)) {
     prepared.args = inheritTuiPlugins(prepared, tracking);
   }
@@ -206,11 +256,17 @@ async function prepareAgentTuiLaunchHoldingProviderHome(
   }
   if (prepared.driver !== "claude-code") {
     if (dependencies.probe) tracking.markUnprovable();
-    prepared.args.push(...await (dependencies.probe ?? codexOrchestratorMcpArgs)(
-      { ...prepared, onProcess: (proof) => tracking.onProcess(proof) }, cwd,
-    ));
+    try {
+      prepared.args.push(...await (dependencies.probe ?? codexOrchestratorMcpArgs)(
+        { ...prepared, onProcess: (proof) => tracking.onProcess(proof), signal: dependencies.signal }, cwd,
+      ));
+    } finally {
+      // Deletion aborts the probe, so it is the reason to report when the probe failed after it.
+      dependencies.assertSessionNotDeleted(meta.sessionId);
+    }
   }
   const guarded = await withManagedWorktreeGuard(prepared, dependencies, tracking, cwd);
+  dependencies.assertSessionNotDeleted(meta.sessionId);
   const launch = withGuardState(
     agentTuiLaunch(guarded.meta, { platform, comspec: process.env.ComSpec }),
     guarded.guard,
@@ -325,8 +381,9 @@ function scrubInheritedEnv(driver: SessionMeta["driver"]): string[] {
         "MAM_CLAUDE_PERSISTENT",
         "MAM_CLAUDE_PERSISTENT_IDLE_MS",
         "MAM_CLAUDE_PENDING_MAX_MS",
+        ...COMMAND_NETWORK_ENV_KEYS,
       ]
-    : ["OPENAI_API_KEY"];
+    : ["OPENAI_API_KEY", ...COMMAND_NETWORK_ENV_KEYS];
 }
 
 /**

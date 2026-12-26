@@ -75,7 +75,6 @@ import {
   sortSessionsForReminders,
   type ReminderInboxMode,
 } from "../session-reminders.js";
-import { SnoozeDialog } from "./SnoozeDialog.js";
 import { SessionContextMenu, type SessionContextMenuState } from "./SessionContextMenu.js";
 import { SessionsListWidthDivider, SessionsSplitDivider } from "./SessionsSplitDivider.js";
 import { readSessionsSplitGeometry, sessionsListRowsForRatio, type SessionsSplitGeometry } from "../sessions-split.js";
@@ -104,6 +103,7 @@ import { sessionGroupFullName, sessionGroupLabels, sessionGroupRunnerId } from "
 import { LEGACY_CHATS_SPLIT_KEY, parseLegacyWorkspaceLocationKey } from "../projects.js";
 import { runnerDisplay } from "../runners.js";
 import { normalizeSessionsQuery, searchInboxSplits, sessionMatchesQuery } from "../sessions-search.js";
+import { sessionIdMatcher } from "../session-id-query.js";
 import { SessionsNoMatches, SessionsSearchField } from "./SessionsSearch.js";
 import { SessionsListSkeleton, SessionsPreviewSkeleton, SessionsSituationState } from "./SessionsStates.js";
 import { SessionsArrivalFailed, useSessionsArrivalWait } from "./SessionsStates.js";
@@ -153,6 +153,7 @@ const SessionDetail = lazy(() => {
   return loadSessionDetailModule().then((module) => ({ default: module.SessionDetail }));
 });
 // Opened only on demand, so it stays out of the Inbox entry budget (#5222).
+const SnoozeDialog = lazy(() => import("./SnoozeDialog.js").then(module => ({ default: module.SnoozeDialog })));
 const CreateProjectDialog = lazy(() => import("./CreateProjectDialog.js").then(module => ({ default: module.CreateProjectDialog })));
 const CampaignClosureReports = lazy(() => import("./CampaignClosureReports.js").then(module => ({ default: module.CampaignClosureReports })));
 const HistoricalEvidenceAccess = lazy(() => import("./HistoricalEvidenceAccess.js").then(module => ({ default: module.HistoricalEvidenceAccess })));
@@ -246,14 +247,16 @@ function deriveExpandedListContext(
     heldOrder?: readonly string[] | null;
   },
 ): { activeSplit: InboxSplit | null; liveIds: string[]; displayedIds: string[] } {
+  const named = sessionIdMatcher(options.normalizedQuery);
   const base = buildInboxSplits(
     state.sessions.values(),
     options.pinnedProjects,
     options.pinnedSessions,
     state.projects.values(),
     state.projectsSupported,
+    named,
   );
-  const filtered = filterInboxSplitsForReminderMode(base, state.reminders, options.reminderMode, options.pinnedSessions);
+  const filtered = filterInboxSplitsForReminderMode(base, state.reminders, options.reminderMode, options.pinnedSessions, named);
   const split = inboxSplitByKey(filtered, state.inbox.splitKey);
   const matching = (split?.sessions ?? [])
     .filter((session) => sessionMatchesQuery(
@@ -265,7 +268,7 @@ function deriveExpandedListContext(
   const ordered = options.heldOrder
     ? reconcileInboxItems(options.heldOrder, matching, (entry) => entry.session.id)
     : matching;
-  const threaded = threadInboxRows(ordered, options.collapsedThreads, [...state.sessions.values()]);
+  const threaded = threadInboxRows(ordered, options.collapsedThreads, [...state.sessions.values()], named);
   return {
     activeSplit: split,
     liveIds: matching.map((entry) => entry.session.id),
@@ -278,6 +281,7 @@ export function filterInboxSplitsForReminderMode(
   reminders: ReadonlyMap<string, SessionReminderView>,
   mode: ReminderInboxMode,
   pinnedSessions: ReadonlySet<string> = new Set(),
+  named?: ((sessionId: string) => boolean) | null,
 ): InboxSplit[] {
   const familySessions = baseSplits.find((split) => split.kind === "all")?.sessions;
   return baseSplits.map((split) => {
@@ -293,7 +297,7 @@ export function filterInboxSplitsForReminderMode(
       : Math.max(0, split.count - hiddenLocalCount);
     return {
       ...split,
-      sessions: sortSessionsForReminders(visibleSessions, reminders, mode, pinnedSessions, familySessions),
+      sessions: sortSessionsForReminders(visibleSessions, reminders, mode, pinnedSessions, familySessions, named),
       count,
       blockedCount: visibleSessions.reduce((total, session) => total + Number(isInboxBlocked(session)), 0),
     };
@@ -472,6 +476,24 @@ export function InboxView({
   const [creatingProject, setCreatingProject] = useState(false);
   const [reminderMode, setReminderMode] = useState<ReminderInboxMode>("ordinary");
   const [snoozeSessionId, setSnoozeSessionId] = useState<string | null>(null);
+  const [snoozeReturnFocusRef, setSnoozeReturnFocusRef] = useState<{ current: HTMLElement | null } | undefined>(undefined);
+  const [snoozeDialogLoaded, setSnoozeDialogLoaded] = useState(false);
+  useEffect(() => {
+    if (!snoozeSessionId || snoozeDialogLoaded) return;
+    let active = true;
+    // Mount the complete dialog together: a placeholder modal would move focus and expose an
+    // incomplete phone sheet before its choices and footer arrive.
+    void import("./SnoozeDialog.js").then(() => {
+      if (active) setSnoozeDialogLoaded(true);
+    }, () => {
+      if (!active) return;
+      snoozeReturnFocusRef?.current?.focus();
+      setSnoozeReturnFocusRef(undefined);
+      setSnoozeSessionId(null);
+      showToast("The reminder dialog could not load. Reload the page to try again.", { tone: "error" });
+    });
+    return () => { active = false; };
+  }, [snoozeSessionId, snoozeDialogLoaded, snoozeReturnFocusRef, showToast]);
   const snoozeSessionTitle = useStoreSelector((state) =>
     snoozeSessionId ? sessionDisplayTitle(state.sessions.get(snoozeSessionId)?.title ?? "") : "");
   const snoozeReminder = useStoreSelector((state) =>
@@ -483,7 +505,6 @@ export function InboxView({
     sessionId: string;
     returnFocusRef?: { current: HTMLElement | null };
   } | null>(null);
-  const [snoozeReturnFocusRef, setSnoozeReturnFocusRef] = useState<{ current: HTMLElement | null } | undefined>(undefined);
   const [splitGeometry, setSplitGeometry] = useState<SessionsSplitGeometry>(UNMEASURED_SPLIT);
   const [listWidth, setListWidth] = useState(() => loadSessionsListWidth(instanceScope));
   const machineProviderLogins = useMemo(() => (expanded ? EMPTY_MACHINE_LOGINS : [...runners.values()].flatMap((runner) =>
@@ -690,17 +711,20 @@ export function InboxView({
     };
   }, []);
 
+  // The sessions a query names by ID (#4240), or null for any other query, which leaves the splits alone.
+  const named = useMemo(() => sessionIdMatcher(normalizedQuery), [normalizedQuery]);
   const baseSplits = useMemo(() => (expanded ? EMPTY_SPLITS : buildInboxSplits(
     sessions.values(),
     pinnedProjects,
     pinnedSessions,
     projects.values(),
     projectsSupported,
-  )), [expanded, pinnedProjects, pinnedSessions, projects, projectsSupported, sessions]);
+    named,
+  )), [expanded, named, pinnedProjects, pinnedSessions, projects, projectsSupported, sessions]);
   const reminderSplits = useMemo(() => (expanded ? EMPTY_REMINDER_SPLITS : {
-    ordinary: filterInboxSplitsForReminderMode(baseSplits, reminders, "ordinary", pinnedSessions),
-    snoozed: filterInboxSplitsForReminderMode(baseSplits, reminders, "snoozed", pinnedSessions),
-  }), [baseSplits, expanded, reminders, pinnedSessions]);
+    ordinary: filterInboxSplitsForReminderMode(baseSplits, reminders, "ordinary", pinnedSessions, named),
+    snoozed: filterInboxSplitsForReminderMode(baseSplits, reminders, "snoozed", pinnedSessions, named),
+  }), [baseSplits, expanded, named, reminders, pinnedSessions]);
   const splits = reminderSplits[reminderMode];
   const machineName = useMemo(() => {
     const boxByRunner = new Map([...boxes.values()].map((box) => [box.runnerId, box]));
@@ -1002,8 +1026,8 @@ export function InboxView({
   // the rows the user was browsing keep their places. Threading the live list before holding it
   // would have appended a re-expanded thread's children at the END of the held order instead.
   const canonicalEntries = useMemo(() => (expanded ? EMPTY_THREADED_ENTRIES : threadInboxRows(
-    liveEntries, collapsedThreads, [...sessions.values()],
-  )), [collapsedThreads, expanded, liveEntries, sessions]);
+    liveEntries, collapsedThreads, [...sessions.values()], named,
+  )), [collapsedThreads, expanded, liveEntries, named, sessions]);
   const entries = useMemo(() => {
     if (expanded) return EMPTY_THREADED_ENTRIES;
     if (!displayedHeldOrder) return canonicalEntries;
@@ -1011,6 +1035,7 @@ export function InboxView({
       reconcileInboxItems(displayedHeldOrder, liveEntries, (entry) => entry.session.id),
       collapsedThreads,
       [...sessions.values()],
+      named,
     );
     // Starting or ending a hold usually changes no visible rows. Preserve their array identity:
     // a fabricated items change can make the virtualizer restore an old anchor between aiming
@@ -1018,7 +1043,7 @@ export function InboxView({
     return heldEntries.length === canonicalEntries.length && heldEntries.every(
       (entry, index) => entry.session.id === canonicalEntries[index]?.session.id,
     ) ? canonicalEntries : heldEntries;
-  }, [canonicalEntries, collapsedThreads, displayedHeldOrder, expanded, liveEntries, sessions]);
+  }, [canonicalEntries, collapsedThreads, displayedHeldOrder, expanded, liveEntries, named, sessions]);
   const displayedIds = useMemo(() => (expanded ? EMPTY_IDS : entries.map((entry) => entry.session.id)), [entries, expanded]);
   // Selection repair reads the last committed list, never a speculative/Strict Mode render.
   // Keep the pre-expansion order while expanded so collapsing after a deletion repairs to its slot.
@@ -1104,13 +1129,21 @@ export function InboxView({
   }, [displayedIds, expanded, repairedSelection, sessions]);
   // A search that leaves the selection out of its results selects the first result, as archiving
   // the selection does (#2200), so the preview never shows a session the list excludes. An open
-  // session owns the selection, and the board and a phone show no preview.
-  const searchSelection = normalizedQuery !== "" && projectedSelection === null &&
-    expandedSessionId === null && !boardMode && !isMobile ? displayedIds[0] ?? null : null;
-  const displayedSelection = projectedSelection ?? searchSelection;
+  // session owns the selection, and the board and a phone show no preview. A query changed to the ID
+  // of one session here selects it even over a selection still listed (#4240), so the preview and
+  // Enter act on the session named. Only the change does: a later update never moves the selection.
+  // The change is to the text as typed, so the same ID in another case is one.
+  const selectedForQueryRef = useRef(deferredQuery);
+  const queryChanged = selectedForQueryRef.current !== deferredQuery;
+  const searchSelects = normalizedQuery !== "" && expandedSessionId === null && !boardMode && !isMobile;
+  const namedIds = searchSelects && queryChanged && named ? displayedIds.filter(named) : EMPTY_IDS;
+  const searchSelection = namedIds.length === 1 ? namedIds[0]!
+    : searchSelects && projectedSelection === null ? displayedIds[0] ?? null : null;
+  const displayedSelection = searchSelection ?? projectedSelection;
   useEffect(() => {
+    selectedForQueryRef.current = deferredQuery;
     if (searchSelection !== null) selectSession(searchSelection, activeSplit?.key ?? null);
-  }, [activeSplit?.key, searchSelection, selectSession]);
+  }, [activeSplit?.key, deferredQuery, searchSelection, selectSession]);
   const displayedSelectedSession = displayedSelection ? sessions.get(displayedSelection) ?? null : null;
   // The preview surface, the seen-dwell, and the row highlight must agree on ONE session. When the
   // persisted selection was projected onto a visible ancestor above, that ancestor is the session
@@ -2545,21 +2578,23 @@ export function InboxView({
           {...(renameSession.returnFocusRef ? { returnFocusRef: renameSession.returnFocusRef } : {})}
         />
       )}
-      {snoozeSessionId && sessionRemindersSupported && (
-        <SnoozeDialog
-          key={snoozeSessionId}
-          sessionTitle={snoozeSessionTitle}
-          reminder={snoozeReminder}
-          supportsSomeday={indefiniteSessionRemindersSupported}
-          {...(snoozeReturnFocusRef ? { returnFocusRef: snoozeReturnFocusRef } : {})}
-          onClose={() => {
-            setSnoozeSessionId(null);
-            setSnoozeReturnFocusRef(undefined);
-          }}
-          onSave={(request, previous) => saveReminder(snoozeSessionId, request, previous)}
-          onRemove={(previous) => removeReminder(snoozeSessionId, previous)}
-          onReconcile={async () => (await api.sessionReminder(snoozeSessionId)).reminder}
-        />
+      {snoozeSessionId && sessionRemindersSupported && snoozeDialogLoaded && (
+        <Suspense fallback={null}>
+          <SnoozeDialog
+            key={snoozeSessionId}
+            sessionTitle={snoozeSessionTitle}
+            reminder={snoozeReminder}
+            supportsSomeday={indefiniteSessionRemindersSupported}
+            {...(snoozeReturnFocusRef ? { returnFocusRef: snoozeReturnFocusRef } : {})}
+            onClose={() => {
+              setSnoozeSessionId(null);
+              setSnoozeReturnFocusRef(undefined);
+            }}
+            onSave={(request, previous) => saveReminder(snoozeSessionId, request, previous)}
+            onRemove={(previous) => removeReminder(snoozeSessionId, previous)}
+            onReconcile={async () => (await api.sessionReminder(snoozeSessionId)).reminder}
+          />
+        </Suspense>
       )}
     </div>
     </>

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
 import { spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, statfsSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { connect } from "node:net";
 import { tmpdir } from "node:os";
@@ -100,6 +100,8 @@ test("a real WebSocket closing under queue pressure completes its handshake with
 // Keep a small, numeric-only trace separately; each stream owns its partial-line buffer.
 class ReconciliationDiagnostics {
   firstWriteCredentialReady: boolean | undefined;
+  receiptDiagnostics = "";
+  private receivePaused = false;
   private serverSamples: Record<string, number>[] = [];
   private lifecycle: Record<string, string | number>[] = [];
   private slowUpdates: Record<string, string | number>[] = [];
@@ -110,6 +112,12 @@ class ReconciliationDiagnostics {
       const lines = (partial + String(chunk)).split("\n");
       partial = (lines.pop() ?? "").slice(-16_384);
       for (const line of lines) {
+        // Whole-run failure evidence must survive eviction from either diagnostic tail.
+        this.receivePaused ||= /^BULK_PRESSURE=.*"paused":true/.test(line);
+        // Sampler output must not evict the bulk fixture's pressure/receipt evidence.
+        if (/^(BULK_PRESSURE|RECEIPT_COST|INVOCATION_RECEIPTS|FIRST_ACK_INJECTED_MS)=/.test(line)) {
+          this.receiptDiagnostics = (this.receiptDiagnostics + line + "\n").slice(-16_000);
+        }
         // Retain the first observation before the raw tail or lifecycle ring can evict it.
         // A later success must never hide an ordering violation at the first write.
         if (this.firstWriteCredentialReady === undefined && /^FIRST_WRITE_CREDENTIAL_READY=(true|false)$/.test(line)) {
@@ -142,6 +150,10 @@ class ReconciliationDiagnostics {
         } catch { /* Ignore malformed or truncated log lines; they remain in the raw tail. */ }
       }
     };
+  }
+
+  assertReceiveNotPaused(): void {
+    assert.equal(this.receivePaused, false, "compatible replay must not pause receive");
   }
 
   summary(): string { return JSON.stringify({ reconciliation: this.lifecycle, slowUpdates: this.slowUpdates, serverSamples: this.serverSamples }); }
@@ -227,7 +239,13 @@ test("server diagnostics remain available while the server main thread is blocke
       const pong = new Promise(resolve => socket.once('pong', resolve));
       const payload = Buffer.alloc(4); payload.writeUInt32BE(7); socket.ping(payload);
       await pong;
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1100);
+      const { DatabaseSync } = await import('node:sqlite');
+      const db = new DatabaseSync(':memory:');
+      db.function('stall', () => { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 800); return 1; });
+      db.prepare('SELECT stall()').get();
+      db.exec('SELECT stall()');
+      db.close();
+      await new Promise(resolve => setTimeout(resolve, 300));
       process.exit(0);
     `],
   { cwd: REPO_ROOT, stdio: ["ignore", "ignore", "pipe"], windowsHide: true, timeout: 15_000, killSignal: "SIGKILL" });
@@ -239,6 +257,9 @@ test("server diagnostics remain available while the server main thread is blocke
   assert.equal(code, 0, output);
   const samples = JSON.parse(trace.summary()).serverSamples as Record<string, number>[];
   assert.ok(samples.some((s) => s.loopTickAgeMs! >= 500), output);
+  assert.ok(samples.some((s) => s.stage === 3 && s.sqliteOperation === 4), output);
+  assert.ok(samples.some((s) => s.stage === 3 && s.sqliteOperation === 1), output);
+  assert.ok(samples.some((s) => s.stage === 0 && s.sqliteOperation === 0 && s.httpProbe === 7), output);
   assert.ok(samples.every((s) => s.intervalMs! > 0 && s.cpuUserUs! >= 0 && s.cpuSystemUs! >= 0), output);
   assert.ok(samples.some((s) => s.httpProbe === 7 && s.httpReceivedAt! > 0 && s.httpDispatchedAt! >= s.httpReceivedAt!), output);
   assert.ok(samples.some((s) => s.pingProbe === 7 && s.pingReceivedAt! > 0 && s.pongDispatchedAt! >= s.pingReceivedAt!), output);
@@ -263,6 +284,47 @@ test("server diagnostics retain only a bounded numeric sample tail across split 
   assert.equal(samples.length, 12);
   assert.deepEqual(samples[0], { at: 28 });
   assert.deepEqual(samples.at(-1), { at: 39 });
+});
+
+test("server samples cannot evict split bulk pressure and receipt markers", () => {
+  const trace = new ReconciliationDiagnostics();
+  const capture = trace.capture();
+  const markers = 'BULK_PRESSURE={"paused":true}\nFIRST_ACK_INJECTED_MS=350;\nRECEIPT_COST={"count":4000}\nINVOCATION_RECEIPTS=64\n';
+  for (let offset = 0; offset < markers.length; offset += 7) capture(markers.slice(offset, offset + 7));
+  for (let at = 0; at < 1000; at++) {
+    const sample = JSON.stringify({ event: "reconciliation_server_probe", at }) + "\n";
+    capture(sample.slice(0, 20)); capture(sample.slice(20));
+  }
+  assert.equal(trace.receiptDiagnostics, markers);
+  assert.equal(JSON.parse(trace.summary()).serverSamples.length, 12);
+});
+
+test("receive pause evidence survives raw output and pressure marker eviction", () => {
+  for (const pausedStream of ["stdout", "stderr"]) {
+    const trace = new ReconciliationDiagnostics();
+    const stdout = trace.capture();
+    const stderr = trace.capture();
+    let output = "";
+    const capture = (stream: (chunk: unknown) => void, chunk: string) => {
+      stream(chunk);
+      output = (output + chunk).slice(-128_000);
+    };
+    trace.assertReceiveNotPaused();
+    const paused = pausedStream === "stdout" ? stdout : stderr;
+    capture(paused, 'BULK_PRESSURE={"paused":');
+    capture(pausedStream === "stdout" ? stderr : stdout, "unrelated log\n");
+    capture(paused, 'true}\n');
+    assert.throws(() => trace.assertReceiveNotPaused(), /compatible replay must not pause receive/);
+    for (let i = 0; i < 6000; i++) {
+      capture(stdout, 'BULK_PRESSURE={"paused":false}\n');
+      capture(stderr, "request completed\n");
+    }
+    assert.equal(output.length, 128_000);
+    assert.equal(trace.receiptDiagnostics.length, 16_000);
+    assert.doesNotMatch(output, /"paused":true/);
+    assert.doesNotMatch(trace.receiptDiagnostics, /"paused":true/);
+    assert.throws(() => trace.assertReceiveNotPaused(), /compatible replay must not pause receive/);
+  }
 });
 
 test("missing or false first-write credential evidence fails even after a later success", () => {
@@ -505,6 +567,18 @@ ControlPlaneDb.prototype.updateSessionsFromSnapshots = function(...args) {
   }
 }
 
+// Guard the launch wiring itself: the sampler test alone cannot detect a fixture
+// that collects diagnostics but forgets to install their producer in its server.
+test("retained-children responsiveness fixtures install the server diagnostics probe", () => {
+  for (const fixture of [retainedCampaignChildren, retainedBulk]) {
+    const args = /spawn\(process\.execPath,\s*\[([\s\S]*?)\],\s*\{/.exec(fixture.toString())?.[1];
+    assert.ok(args, `${fixture.name}: real server spawn must be checked`);
+    assert.match(args, /["']--import["'],\s*["']tsx["']/);
+    assert.match(args, /["']--import["'],\s*fileURLToPath\(new URL\(["']\.\/test-support\/reconciliation-probe\.ts["']/,
+      `${fixture.name}: failure-context server samples need the test-only probe`);
+  }
+});
+
 test("2100 retained children with bidirectional bulk reconcile while real HTTP and heartbeat pongs make progress", { timeout: 180_000 }, (t) => retainedBulk(t));
 test("2444 retained children with small reconnect queue frames keep pongs and the first processing ACK responsive", { timeout: 240_000 }, (t) => retainedBulk(t, true));
 
@@ -512,8 +586,32 @@ test("4000 durable receipts and 64 invocation receipts with 2444 retained childr
 
 async function retainedBulk(t: TestContext, smallFrames = false, receiptReplay = false): Promise<void> {
   const temp = mkdtempSync(join(tmpdir(), "wollipog-reconcile-responsive-"));
-  const databasePath = join(temp, "control-plane.db");
-  const seed = ControlPlaneDb.open(databasePath);
+  let databaseDir = temp;
+  let seed: ControlPlaneDb | undefined;
+  let child: ReturnType<typeof spawn> | undefined;
+  const sockets: StrictSocket[] = [];
+  let read: DatabaseSync | undefined;
+  // Own resources before any assertion or seeding can throw; stop users before unlinking files.
+  t.after(async () => {
+    for (const socket of sockets) if (socket.readyState < 2) socket.close();
+    if (child) await stopControlPlaneProcess(child);
+    read?.close();
+    seed?.close();
+    rmSync(temp, { recursive: true, force: true });
+    if (databaseDir !== temp) rmSync(databaseDir, { recursive: true, force: true });
+  });
+  // NORMAL still syncs a restarted WAL's header. These are responsiveness tests, not storage
+  // benchmarks: Linux CI uses tmpfs while keeping real SQLite connections and durability modes.
+  // Other platforms retain their normal temp filesystem and its storage-latency limitation.
+  if (process.platform === "linux") {
+    const volume = statfsSync("/dev/shm");
+    assert.equal(volume.type, 0x01021994, "responsiveness database requires tmpfs");
+    assert.ok(volume.bavail * volume.bsize >= 128 * 1024 * 1024,
+      "responsiveness database requires at least 128 MiB free in /dev/shm; increase the container's --shm-size");
+    databaseDir = mkdtempSync("/dev/shm/wollipog-responsive-");
+  }
+  const databasePath = join(databaseDir, "control-plane.db");
+  seed = ControlPlaneDb.open(databasePath);
   // Only fixture construction skips fsync; the real server opens its own normally durable
   // connection. Thousands of setup commits should not dominate concurrent suite I/O.
   seed.raw().exec("PRAGMA synchronous=OFF");
@@ -572,6 +670,7 @@ async function retainedBulk(t: TestContext, smallFrames = false, receiptReplay =
   seed.createShell({ shellId: "burst-shell", sessionId: "child-1499", runnerId, name: "Synthetic Burst", createdAt: 1 });
   seed.raw().exec("PRAGMA synchronous=FULL");
   seed.close();
+  seed = undefined;
   const preloadPath = join(temp, "bulk-probe.mjs");
   writeFileSync(preloadPath, `
 import { createRequire } from 'node:module';
@@ -664,9 +763,9 @@ RunnerFrameQueue.prototype.enqueue = function(message,bytes) {
   return Reflect.apply(enqueue,this,[message,bytes]);
 };
 `);
+  let probeId = 0;
   let runnerOnlineAt: number | undefined;
   let output = "";
-  let receiptDiagnostics = "";
   let firstAckInjectedMs: string | undefined;
   let reconciliationCompleted = false;
   const trace = new ReconciliationDiagnostics();
@@ -675,7 +774,9 @@ RunnerFrameQueue.prototype.enqueue = function(message,bytes) {
   const clientLoopDelay = monitorEventLoopDelay({ resolution: 20 });
   clientLoopDelay.enable();
   t.after(() => clientLoopDelay.disable());
-  const child = spawn(process.execPath, ["--import", "tsx", "--import", preloadPath, "apps/control-plane/src/index.ts"], {
+  child = spawn(process.execPath, ["--import", "tsx", "--import",
+    fileURLToPath(new URL("./test-support/reconciliation-probe.ts", import.meta.url)),
+    "--import", preloadPath, "apps/control-plane/src/index.ts"], {
     cwd: REPO_ROOT, env: { ...process.env, CONTROL_PLANE_HOST: "127.0.0.1",
       CONTROL_PLANE_PORT: "0", CONTROL_PLANE_DB: databasePath },
     stdio: ["ignore", "pipe", "pipe"], windowsHide: true,
@@ -689,17 +790,7 @@ RunnerFrameQueue.prototype.enqueue = function(message,bytes) {
   child.stderr?.on("data", (chunk) => {
     captureStderr(chunk);
     output = (output + String(chunk)).slice(-128_000);
-    // Keep pressure/receipt probes apart from high-volume HTTP stdout throughout the replay.
-    receiptDiagnostics = (receiptDiagnostics + String(chunk)).slice(-16_000);
-    firstAckInjectedMs ??= /FIRST_ACK_INJECTED_MS=(\d+);/.exec(receiptDiagnostics)?.[1];
-  });
-  const sockets: StrictSocket[] = [];
-  let read: DatabaseSync | undefined;
-  t.after(async () => {
-    for (const socket of sockets) if (socket.readyState < 2) socket.close();
-    await stopControlPlaneProcess(child);
-    read?.close();
-    rmSync(temp, { recursive: true, force: true });
+    firstAckInjectedMs ??= /FIRST_ACK_INJECTED_MS=(\d+);/.exec(trace.receiptDiagnostics)?.[1];
   });
   const port = await waitForControlPlaneListeningPort(child, { getLogs: () => output });
   const url = `http://127.0.0.1:${port}`;
@@ -835,9 +926,11 @@ RunnerFrameQueue.prototype.enqueue = function(message,bytes) {
           resolvePromise();
         });
       });
-      socket.ping();
+      const id = ++probeId;
+      const payload = Buffer.alloc(4); payload.writeUInt32BE(id);
+      socket.ping(payload);
       socket.send(JSON.stringify({ type: "heartbeat" }));
-      const http = fetch(`${url}/healthz`, { signal: AbortSignal.timeout(2000) })
+      const http = fetch(`${url}/healthz?reconciliationProbe=${id}`, { signal: AbortSignal.timeout(2000) })
         .then((response) => { answered.HTTP = performance.now() - start; return response; });
       // Name each starved path with its own latency; a shared failure hides which one stalled.
       const [response] = await Promise.all([http, pong]).catch((error: unknown) => {
@@ -902,13 +995,13 @@ RunnerFrameQueue.prototype.enqueue = function(message,bytes) {
     assert.equal(downstreamScopeCount, 60);
     assert.ok(downstreamSkillBytes >= 65536);
     if (receiptReplay) {
-      assert.match(receiptDiagnostics, /RECEIPT_COST=\{"count":4000,/);
-      assert.match(receiptDiagnostics, /INVOCATION_RECEIPTS=64/);
+      assert.match(trace.receiptDiagnostics, /RECEIPT_COST=\{"count":4000,/);
+      assert.match(trace.receiptDiagnostics, /INVOCATION_RECEIPTS=64/);
       assert.equal(read.prepare("SELECT COUNT(*) AS n FROM session_prompt_commands WHERE state='completed' AND revision=3").get()?.n,
         4000, "duplicate receipt replay preserves all terminal command revisions");
-      t.diagnostic(receiptDiagnostics.match(/RECEIPT_COST=.*/)![0]);
+      t.diagnostic(trace.receiptDiagnostics.match(/RECEIPT_COST=.*/)![0]);
     }
-    assert.doesNotMatch(receiptReplay ? receiptDiagnostics : output, /BULK_PRESSURE=.*"paused":true/, "compatible replay must not pause receive");
+    trace.assertReceiveNotPaused();
     assert.ok(maxHealthMs < 2000);
     assert.ok(maxPongMs < 2000);
     assert.equal(reconciliationCompleted, true);
@@ -923,6 +1016,9 @@ RunnerFrameQueue.prototype.enqueue = function(message,bytes) {
     t.diagnostic(`${snapshots.length} children: first ACK ${Math.round(firstAckAfterOnlineMs)}ms after runner online (${injectedMs}ms injected), ${Math.round(firstAckMs!)}ms after republish start`);
     if (!receiptReplay) t.diagnostic("Initial registration includes a test-only asynchronous 16000ms wait before hydration; the trace below measures hydration separately.");
     t.diagnostic(`Registration measured separately: ${trace.summary()}`);
+    const serverSamples = JSON.parse(trace.summary()).serverSamples as Record<string, number>[];
+    assert.ok(serverSamples.some((sample) => sample.httpProbe! > 0 && sample.httpDispatchedAt! > 0), "bulk HTTP probes must reach server diagnostics");
+    assert.ok(serverSamples.some((sample) => sample.pingProbe! > 0 && sample.pongDispatchedAt! > 0), "bulk ping probes must reach server diagnostics");
     t.diagnostic(`${snapshots.length} children: HTTP ${Math.round(maxHealthMs)}ms, pong ${Math.round(maxPongMs)}ms, convergence ${Math.round(maxConvergenceMs)}ms, receive pause 0ms`);
   }
 }

@@ -1,3 +1,4 @@
+import { runAdministration } from "./remote-administration.js";
 import { projectMemoryAgentVersion } from "./project-memory.js";
 import { assertLegacyReviewsDrained, retiredReviewReceipt } from "./retired-review-jobs.js";
 import { reviewRetirementPeerRefusal, projectProviderAccountReadinessForPeer } from "@wollipog/protocol";
@@ -11,6 +12,7 @@ import { ReviewerSecurity } from "./reviewer-security.js";
 import { isUserPrivateGroup } from "./review-private-group.js";
 import { defaultReviewSessionDependencies, reviewLaunchArgs, reviewSessionDiscoveryReason, ReviewSessionLauncher } from "./review-sessions.js";
 import { HarnessUpdater } from "./discovery/managed-harness.js";
+import { NpmRecovery } from "./discovery/npm-recovery.js";
 import { DiscoveryCoordinator } from "./discovery-recovery.js";
 import { PullRequestWatcher } from "./pull-request-watches.js";
 import { removeConfiguredWorkspace, WorkspaceRemovals } from "./workspace-removals.js";
@@ -135,7 +137,8 @@ import {
   runnerSettingsArgument,
   sweepClaudeHookFiles,
 } from "./hook-settings.js";
-import { CODEX_GUARD_DRIVERS } from "./codex-managed-worktree-guard.js";
+import { CODEX_GUARD_DRIVERS, codexArgsHaveCustomHookOrContextFlags } from "./codex-managed-worktree-guard.js";
+import { CodexGuardSlotPool, type CodexPrewarmedGuardSlot } from "./codex-guard-slot-pool.js";
 import {
   ManagedWorktreeGuardSockets,
   managedWorktreeGuardSocketDirectory,
@@ -156,6 +159,7 @@ import {
   markAgentControlCredentialRejected,
   provisionAgentControl,
   relayAgentControlRequest,
+  releaseDeletedSessionAgentControl,
   removeAgentControlFiles,
   sweepAgentControlFiles,
 } from "./agent-control.js";
@@ -170,6 +174,7 @@ import {
   waitForLaunchRegistration,
 } from "./launch-registration-wait.js";
 import { AgentControlFifoRelays, agentControlFifoRelayBase } from "./agent-control-fifo-relay.js";
+import { currentNetworkNamespace } from "./browser-preflight.js";
 import {
   projectOrchestratorPresetForPeer,
   stripOrchestratorLaunchArgs,
@@ -227,13 +232,16 @@ import {
   providerAccountEnvironment,
   providerForDriver,
   probeProviderAccountsForDiscovery,
-  providerAccountCooldownUntil,
+  providerAccountInventories,
   projectProviderAccountDiscoveryReadiness,
   selectProviderAccount,
   selectProviderAccountForDiscovery,
+  sessionStoreProviderAccountCooldowns,
   skillReconciliationProviderAccountPlan,
+  type ProviderAccountCooldownStore,
 } from "./provider-accounts.js";
 import { providerHomeLaunchRefusal } from "./provider-home-launch-refusal.js";
+import { ProviderHomeLeaseError } from "./provider-home-lease-worker-protocol.js";
 import { providerReadinessObservation, mergeInstallationAndAccountReadiness } from "./provider-readiness.js";
 import { inheritProviderPlugins, pluginProviderForDriver } from "./provider-plugins.js";
 import { handleResolveSteeringAttemptMessage, handleSteerSessionMessage } from "./steering-handler.js";
@@ -281,7 +289,7 @@ import {
   searchWorkspaceReferences,
 } from "./session-files.js";
 import { ShellManager } from "./shell-manager.js";
-import { agentTuiProviderEnvironment, prepareAgentTuiLaunch } from "./agent-tui.js";
+import { AgentTuiPreparations, agentTuiProviderEnvironment, prepareAgentTuiLaunch } from "./agent-tui.js";
 import { provisionAgentTuiManagedWorktreeGuard } from "./agent-tui-guard.js";
 import { UnguardedAgentTuiRegistry } from "./agent-tui-guard-notice.js";
 import { capabilitiesFor } from "./catalog.js";
@@ -294,6 +302,7 @@ import {
 } from "./control-plane-transport.js";
 import {
   discoverAgents,
+  endSignedOutRevalidation,
   enrichAgentModels,
   enrichModelsForProjectedAvailability,
   mergeAgents,
@@ -301,6 +310,7 @@ import {
   probeConfiguredPiAgents,
 } from "./discovery/discover.js";
 import { claudeCodeCapabilitiesForControlPlane } from "./discovery/claude-code.js";
+import { withCodexVerifications, type CodexVerifications } from "./discovery/codex-verifications.js";
 import { invalidateStaleNativeInstallation, staleNativeInstallationKey } from "./discovery/stale-installation.js";
 import {
   prepareClaudeSlashCommandCatalog,
@@ -408,6 +418,8 @@ if (parsed.showVersion) {
 
 // Connection/identity precedence: flags > env > config file. Lets the control plane launch a
 // runner remotely with no JSON on the box (--runner-id/--control-plane-url/--token/--workspace).
+const administrationGrant = process.env.WOLLIPOG_ADMINISTRATION;
+delete process.env.WOLLIPOG_ADMINISTRATION;
 const credentialEnvironment = parseAndConsumeRunnerEnvironment();
 const environmentOverrides = credentialEnvironment.overrides;
 const overrides: Partial<RunnerConfig> = { ...environmentOverrides, ...parsed.overrides };
@@ -664,22 +676,26 @@ function warmUnsandboxedGuardLaunch(): Promise<void> {
   return unsandboxedGuardWarmup;
 }
 
+const codexGuardSlotPool = new CodexGuardSlotPool({ log });
+
 async function memoryGuardSocket(
   meta: Pick<SessionMeta, "sessionId" | "context" | "executionTarget" | "worktreePath" | "repoPath">,
   protections: () => readonly ManagedWorktreeProtection[],
+  preferredAbstractAddress?: string,
+  protectionsFileOverride?: string,
 ): Promise<string | undefined> {
   if (sandboxHidesGuardState || process.platform !== "linux" || meta.context.kind !== "native" ||
       (meta.executionTarget && meta.executionTarget.adapter !== "host")) return undefined;
   try {
     if (unsandboxedGuardWarmup) await unsandboxedGuardWarmup;
-    const address = await guardSockets.ensure(meta.sessionId, "abstract");
+    const address = await guardSockets.ensure(meta.sessionId, "abstract", preferredAbstractAddress);
     if (guardSockets.isProven(meta.sessionId, address)) return address;
     // The probe is refused only after the runner has loaded this session's list, so the list has
     // to exist first. It is the live one, which provisioning is about to set again anyway.
     seedManagedWorktreeGuardMemory(meta.sessionId, protections());
     const launch = runnerReentryCommand(claudeHookHost, MANAGED_WORKTREE_GUARD_MODE);
     const launchKey = unsandboxedGuardLaunchIdentity(launch, claudeHookHost);
-    const protectionsFile = claudeHookSessionProtectionsPath(claudeHookHost.configDir, meta.sessionId);
+    const protectionsFile = protectionsFileOverride ?? claudeHookSessionProtectionsPath(claudeHookHost.configDir, meta.sessionId);
     const cwd = meta.worktreePath ?? meta.repoPath;
     const verdict = launchKey !== null && provenUnsandboxedGuardLaunchKey === launchKey
       ? await verifyManagedWorktreeGuardSocketDirect(address, protectionsFile, cwd, 5_000)
@@ -854,36 +870,25 @@ const providerAccountReadiness = new Map<string, NonNullable<ProviderAccountDefi
 /** How each account's provider status check says it bills, from its latest probe (#4353). */
 const providerAccountBilling = new Map<string, import("@wollipog/protocol").ProviderAccountBilling>();
 /** Assigned once the session store opens; an inventory sent before then has no cooldowns to report. */
-let providerAccountSessionStore: Pick<SessionStore, "listSessions"> | undefined;
+let providerAccountSessionStore: ProviderAccountCooldownStore | undefined;
 
-function providerAccountsForControlPlane(preloadedSessions?: readonly SessionMeta[]) {
-  const sessions = preloadedSessions ?? (config.providerAccounts.length > 0 && providerAccountSessionStore
-    ? providerAccountSessionStore.listSessions()
-    : undefined);
-  const now = Date.now();
+function projectedProviderAccounts(): ProviderAccountDefinition[] {
   // A v225 control plane sees each account's profile and its access; an older one never sees a
   // profile-bearing account, which it could not use (#3239).
   return providerProfileGrants.project(config.providerAccounts, (account) => ({
-    ...providerAccountDefinition(account),
+    id: account.id,
+    label: account.label,
+    provider: account.provider,
     ...(providerAccountReadiness.has(account.id) ? { providerReadiness: providerAccountReadiness.get(account.id)! } : {}),
     // A credential marker is not an authentication check (keyrings and busy homes differ).
     authStatus: providerAccountAuthStatus.get(account.id) ?? "unknown",
     ...(providerAccountBilling.has(account.id) ? { billing: providerAccountBilling.get(account.id)! } : {}),
-    ...selectionCooldownField(account.id, sessions, now),
   }));
 }
 
-/** Read from the session store, which is ready before the first inventory reaches the control plane. */
-function selectionCooldownField(
-  accountId: string,
-  preloadedSessions?: readonly SessionMeta[],
-  now = Date.now(),
-): { selectionCooldownUntil?: number } {
-  const sessions = preloadedSessions ?? providerAccountSessionStore?.listSessions();
-  if (!sessions) return {};
-  const until = providerAccountCooldownUntil(sessions, accountId, now);
-  return until === undefined ? {} : { selectionCooldownUntil: until };
-}
+const { forSelection: providerAccountsForControlPlane, forUsage: providerAccountsForUsage } =
+  providerAccountInventories(projectedProviderAccounts, (accountIds, now, preloadedSessions) =>
+    sessionStoreProviderAccountCooldowns(providerAccountSessionStore, accountIds, now, preloadedSessions));
 
 /** Re-send the account inventory after a profile change; before discovery completes the next
  * discovery result carries it, and an early agents_updated would read as "discovery done". */
@@ -934,7 +939,8 @@ const subscriptionUsage = new SubscriptionUsageManager({
   selectionReady: () => harnessInstallationChoices !== null,
   installationChoices: () => harnessInstallationChoices ?? [],
   // A profile this control plane is not granted cannot be probed; skip it rather than fail.
-  providerAccounts: () => providerAccountsForControlPlane().filter((account) => account.profile?.access !== "not_granted"),
+  // Usage sources never read selection cooldowns, so keep them off SessionStore scans (#5371).
+  providerAccounts: providerAccountsForUsage,
   resolveProviderAccountAgent: (account, supportedDrivers, agents) => {
     const configured = config.providerAccounts.find((candidate) => candidate.id === account.id);
     return configured
@@ -1551,6 +1557,10 @@ const sessions: SessionManager = new SessionManager(() => {}, log, store, config
           ? { onAntigravityMcp: (server) => { antigravityMcp = server; } } : {}),
         executionIsolationMode: config.executionIsolation.mode,
         ...providerRelay,
+        commandNetwork: {
+          namespace: currentNetworkNamespace(), sessionNetwork: config.executionIsolation.network,
+          commandApproval: () => sessions.commandApproval(meta.sessionId),
+        },
         orchestratorProjectPaths: config.workspaces.map((workspace) => workspace.path),
         assistantProxy: assistantProxies,
         assistantConfigDir: claudeHookHost.configDir,
@@ -1582,6 +1592,7 @@ const sessions: SessionManager = new SessionManager(() => {}, log, store, config
       : null;
     codexPromptsPromise?.catch(() => {});
     let codexLaunchArgs: string[] | undefined;
+    let codexGuardVerification: import("./hook-settings.js").CodexDriverGuardVerification | undefined;
     if (CODEX_GUARD_DRIVERS.has(meta.driver)) {
       // Prepare the exact plugin inventory before guard enumeration, without persisting default
       // plugin flags into the session (which would freeze them across subsequent launches).
@@ -1593,8 +1604,24 @@ const sessions: SessionManager = new SessionManager(() => {}, log, store, config
       }
       log(JSON.stringify({ event: "provider_plugin_inheritance_prepared", entryPoint: "session_launch",
         sessionId: meta.sessionId, provider: "codex" }));
+      const deferToDriver = meta.driver === "codex-app-server";
+      const canClaimPrewarmedSlot = deferToDriver && !sandboxHidesGuardState &&
+        process.platform === "linux" && meta.context.kind === "native" &&
+        (!meta.executionTarget || meta.executionTarget.adapter === "host") &&
+        !guardSockets.hasActive(meta.sessionId, "abstract") &&
+        !codexArgsHaveCustomHookOrContextFlags(inheritedPluginArgs);
+      const claimedSlot: CodexPrewarmedGuardSlot | undefined = canClaimPrewarmedSlot
+        ? codexGuardSlotPool.claim(meta.command, claudeHookHost) ?? undefined
+        : undefined;
       const codexGuardSocket = await memoryGuardSocket(
-        meta, () => sessions.managedWorktreeGuardProtections(meta));
+        meta,
+        () => sessions.managedWorktreeGuardProtections(meta),
+        claimedSlot?.socketAddress,
+        claimedSlot?.protectionsFile,
+      );
+      const activeSlot = claimedSlot && codexGuardSocket === claimedSlot.socketAddress
+        ? claimedSlot
+        : undefined;
       // Read protections fresh after awaiting socket setup so any worktree created concurrently
       // while preparing this launch is included in the installed guard.
       const codexProtections = sessions.managedWorktreeGuardProtections(meta);
@@ -1602,18 +1629,28 @@ const sessions: SessionManager = new SessionManager(() => {}, log, store, config
         { ...meta, args: inheritedPluginArgs },
         {
           protections: codexProtections,
+          resolveProtections: () => sessions.managedWorktreeGuardProtections(store.readMeta(meta.sessionId) ?? meta),
           cwd: meta.worktreePath ?? meta.repoPath,
           ...(codexGuardSocket ? { guardSocket: codexGuardSocket } : {}),
           isolateForeignHooks: isOrchestratorLaunch(meta),
+          deferTrustVerificationToDriver: deferToDriver,
+          ...(activeSlot ? {
+            prewarmedSlot: activeSlot,
+            onPrewarmedSlotDrift: () => codexGuardSlotPool.invalidate(meta.command, claudeHookHost),
+          } : {}),
           onProcess: (proof) => cancellation?.providerHome?.onProcess(proof),
         },
         log,
         claudeHookHost,
       );
       codexLaunchArgs = codexGuard.args;
-      if (!codexGuard.guardActive) {
+      codexGuardVerification = codexGuard.guardVerification;
+      if (!codexGuard.guardActive && !codexGuard.guardVerification) {
         log(`Codex managed worktree guard ${meta.sessionId}: not active for this session ` +
           `(${codexGuard.reason ?? "unknown"}); escalations stay with the user`);
+      } else if (deferToDriver && !sandboxHidesGuardState && process.platform === "linux" &&
+          meta.context.kind === "native" && (!meta.executionTarget || meta.executionTarget.adapter === "host")) {
+        codexGuardSlotPool.scheduleWarm(meta.command, claudeHookHost, meta.env?.PATH ?? process.env.PATH ?? "");
       }
     }
     const commandPreparation = claudeSlashCatalogPromise
@@ -1638,6 +1675,7 @@ const sessions: SessionManager = new SessionManager(() => {}, log, store, config
         meta.driver === "claude-code" &&
         (commandPreparation.outcome === "updated" || commandPreparation.outcome === "cleared"),
       ...(codexLaunchArgs ? { codexLaunchArgs } : {}),
+      ...(codexGuardVerification ? { codexGuardVerification } : {}),
       sessionCommandCatalogProvenance: JSON.stringify(meta.sessionSlashCommandProvenance ?? null),
       ...(codexPrompts.outcome !== "not_applicable" ? { codexPrompts: launchPrompts } : {}),
       ...antigravity,
@@ -1762,6 +1800,7 @@ authorizeSubscriptionUsageProbe = (agent, env, sourceId) =>
   sessions.prepareSubscriptionUsageProbe(agent, env, sourceId);
 const sessionStarts = new SessionStartFence();
 const pendingShellOpenCancellations = new PendingShellOpenCancellations();
+const agentTuiPreparations = new AgentTuiPreparations();
 
 // Per-session shells (Shells panel). Live output bypasses the general outbox so console spam
 // cannot evict session events. ShellManager retains a bounded sequenced tail and replays an
@@ -2570,15 +2609,21 @@ async function authorizeDiscoveryLaunchHome(agent: AgentDefinition, env: Record<
   const definition = configAgents.find((candidate) => candidate.id === agent.id) ?? agent;
   const account = selectProviderAccountForDiscovery(config.providerAccounts, definition, (candidate) => providerProfileGrants.usable(candidate));
   if (account) Object.assign(launchEnv, providerAccountEnvironment(account));
-  return sessions.prepareDiscoveryProbe(agent, launchEnv, { useLaunchHome: true });
+  return authorizeDiscoveryProbe(agent, launchEnv, { useLaunchHome: true });
+}
+/** Every HOME admission of a discovery pass goes through the coordinator, which asks a refused one again. */
+function authorizeDiscoveryProbe(agent: AgentDefinition, env: Record<string, string>, options: { useLaunchHome?: boolean } = {}) {
+  return discoveryCoordinator.admit(agent, env, options, () => sessions.prepareDiscoveryProbe(agent, env, options));
 }
 /** At least one discovery pass has completed — its result is baked into metadata.agents. */
 let discoveryDone = false;
 const DISCOVERY_REFRESH_MS = 5 * 60_000;
 let discoveryTimer: ReturnType<typeof setInterval> | null = null;
-const harnessUpdater = new HarnessUpdater();
-const discoveryCoordinator = new DiscoveryCoordinator(discoverAndPublish, log,
-  (error) => log(`discovery failed: ${(error as Error).message}`));
+const npmRecovery = new NpmRecovery({ dataDir: config.dataDir, ownerHash: dataDirLease.ownerHash, runnerId: config.runnerId, log });
+const harnessUpdater = new HarnessUpdater(npmRecovery);
+const discoveryCoordinator = new DiscoveryCoordinator(withCodexVerifications(discoverAndPublish), log,
+  (error) => log(`discovery failed: ${(error as Error).message}`), () => harnessUpdater.running,
+  (agent, env, options) => sessions.prepareDiscoveryProbe(agent, env, options));
 
 function publishSubscriptionUsageInventory(refresh: boolean): void {
   if (!shouldPublishSubscriptionUsageInventory(discoveryDone, controlPlaneProtocolVersion)) return;
@@ -2607,7 +2652,15 @@ function runDiscovery(refreshModels = false, refreshSubscriptionUsage = true): P
   return discoveryCoordinator.run(refreshModels, refreshSubscriptionUsage);
 }
 
-async function discoverAndPublish(refreshModels: boolean, refreshSubscriptionUsage: boolean): Promise<readonly AgentDefinition[]> {
+async function discoverAndPublish(verifications: CodexVerifications, refreshModels: boolean, refreshSubscriptionUsage: boolean,
+  onLost: () => void): Promise<readonly AgentDefinition[]> {
+  const connection = ws;
+  const verifyNpm = registered && !harnessUpdater.running && npmRecovery.pending
+    ? await npmRecovery.beforeDiscovery(() => registered && ws === connection && ws?.readyState === WebSocket.OPEN &&
+        runnerSupportsProtocol(controlPlaneProtocolVersion, "verifiedHarnessReleases") &&
+        !harnessUpdater.running && sessions.liveSessionIds().length === 0 &&
+        antigravitySetup.current().managedInstall?.operation?.status !== "running")
+    : undefined;
   if (registered && runnerSupportsProtocol(controlPlaneProtocolVersion, "verifiedHarnessReleases")) {
     void antigravitySetup.refreshReleaseIfDue().catch(() => log("Antigravity release check failed."));
   }
@@ -2620,27 +2673,29 @@ async function discoverAndPublish(refreshModels: boolean, refreshSubscriptionUsa
         dataDir: config.dataDir,
         allowedAgentIds: config.acpRegistryAgents,
         refresh: refreshModels,
-        authorize: (agent, env) => sessions.prepareDiscoveryProbe(agent, env),
+        authorize: (agent, env) => authorizeDiscoveryProbe(agent, env),
       }).catch((error) => {
         log(`ACP Registry unavailable: ${(error as Error).message}`);
         return [];
       })
     : Promise.resolve([]);
   const [nativeAgents, registryAgents, configuredAcpAgents, editors] = await Promise.all([
-    discoverAgents({ authorize: (agent, env) => sessions.prepareDiscoveryProbe(agent, env), authorizeLaunchHome: authorizeDiscoveryLaunchHome }),
+    discoverAgents({ authorize: (agent, env) => authorizeDiscoveryProbe(agent, env), authorizeLaunchHome: authorizeDiscoveryLaunchHome,
+      verifications, onLost }),
     registryPromise,
     probeConfiguredAcpAgents(configAgents, (agentId) => {
       const configured = config.agents.find((agent) => agent.id === agentId);
       if (!configured) throw new Error("configured agent is unavailable");
       return resolveAgentEnvironment(configured);
-    }, { authorize: (agent, env) => sessions.prepareDiscoveryProbe(agent, env) }),
+    }, { authorize: (agent, env) => authorizeDiscoveryProbe(agent, env) }),
     discoverEditors(),
   ]);
+  verifyNpm?.(nativeAgents);
   const configuredPiAgents = await probeConfiguredPiAgents(configAgents, (agentId) => {
     const configured = config.agents.find((agent) => agent.id === agentId);
     if (!configured) throw new Error("configured agent is unavailable");
     return resolveAgentEnvironment(configured);
-  }, { discovered: nativeAgents, authorize: (agent, env) => sessions.prepareDiscoveryProbe(agent, env),
+  }, { discovered: nativeAgents, authorize: (agent, env) => authorizeDiscoveryProbe(agent, env),
     authorizeLaunchHome: authorizeDiscoveryLaunchHome });
   const discovered = [...nativeAgents, ...registryAgents];
   freshSafeWslLaunches.clear();
@@ -2655,7 +2710,7 @@ async function discoverAndPublish(refreshModels: boolean, refreshSubscriptionUsa
     new Set(config.agents.filter((agent) => Object.keys(agent.env ?? {}).length > 0).map((agent) => agent.id)));
   const modelEnrichment = {
     refresh: refreshModels,
-    authorize: (agent: AgentDefinition, env: Record<string, string>) => sessions.prepareDiscoveryProbe(agent, env),
+    authorize: (agent: AgentDefinition, env: Record<string, string>) => authorizeDiscoveryProbe(agent, env),
     authorizeLaunchHome: authorizeDiscoveryLaunchHome,
     resolveEnv: (agent: AgentDefinition) => {
       const configured = config.agents.find((candidate) => candidate.id === agent.id);
@@ -2688,18 +2743,24 @@ async function discoverAndPublish(refreshModels: boolean, refreshSubscriptionUsa
     await Promise.all([containerTargets.refreshInstallations(), cloudTargets.refreshInstallations()]);
     metadata.executionTargets = [...containerTargets.definitions(), ...cloudTargets.definitions()];
   }
+  const accountRefusals = new Map<string, string>();
   const accountStatus = await probeProviderAccountsForDiscovery({ accounts: config.providerAccounts, agents: metadata.agents,
     usable: (account) => providerProfileGrants.usable(account),
     environment: (agent) => runnerLocalAgentEnv(agent.id, agent.driver ?? "acp", agent.context ?? { kind: "native" }),
-    probe: (agent, env, account) => sessions.probeProviderAccountAuthentication(agent, env, ({ billing }) => {
-      if (billing) providerAccountBilling.set(account.id, billing);
-    }),
-    failed: (account) => log(`${account.provider} provider-account authentication probe failed`),
+    // This probe takes the lease of the same launch HOME itself.
+    probe: (agent, env, account) => discoveryCoordinator.admit(agent, env, { useLaunchHome: true },
+      () => sessions.probeProviderAccountAuthentication(agent, env, ({ billing }) => {
+        if (billing) providerAccountBilling.set(account.id, billing);
+      })),
+    failed: (account, error) => {
+      if (error instanceof ProviderHomeLeaseError) accountRefusals.set(account.id, error.message);
+      log(`${account.provider} provider-account authentication probe failed`);
+    },
     observed: (account, report) => providerAccountReadiness.set(account.id, report),
   });
   for (const [accountId, status] of accountStatus) providerAccountAuthStatus.set(accountId, status);
-  metadata.agents = projectProviderAccountDiscoveryReadiness(metadata.agents, config.providerAccounts, accountStatus,
-    (account) => providerProfileGrants.usable(account));
+  metadata.agents = endSignedOutRevalidation(projectProviderAccountDiscoveryReadiness(metadata.agents, config.providerAccounts, accountStatus,
+    (account) => providerProfileGrants.usable(account), process.platform, accountRefusals));
   // A row whose native launch HOME another runner holds was unavailable during enrichment above;
   // its provider account can make it launchable here, and it must not keep the catalog models.
   metadata.agents = await enrichModelsForProjectedAvailability(mergedAgents, metadata.agents,
@@ -2894,6 +2955,7 @@ function handleCommand(msg: ControlPlaneToRunner): void {
       }
       if (reviewerSecurity.register(runnerSupportsProtocol(controlPlaneProtocolVersion, "reviewerSecurityPolicy")
         ? msg.reviewerSecurity : undefined)) void runDiscovery(true);
+      else if (npmRecovery.pending) void runDiscovery(false, false);
       if (msg.automaticAccountSwitching &&
           runnerSupportsProtocol(controlPlaneProtocolVersion, "automaticProviderAccountSwitch")) {
         automaticAccountSwitchConfigurationSynchronized =
@@ -3052,6 +3114,10 @@ function handleCommand(msg: ControlPlaneToRunner): void {
     }
     case "campaign_launch_inspect_cancel": {
       campaignLaunchInspections.cancel(msg.requestId);
+      break;
+    }
+    case "owner_administration": {
+      runCommandTask("owner_administration", runAdministration(msg, config.runnerId, administrationGrant).then(sendUp));
       break;
     }
     case "campaign_issue_scope": {
@@ -3492,6 +3558,7 @@ function handleCommand(msg: ControlPlaneToRunner): void {
       void sessions.delete(msg.sessionId).catch((error) => {
         log(`session deletion failed for ${msg.sessionId}: ${errText(error)}`);
       });
+      agentTuiPreparations.cancel(msg.sessionId);
       shells.closeForSession(msg.sessionId);
       removeClaudeHookFiles(msg.sessionId, claudeHookHost.configDir);
       void guardSockets.close(msg.sessionId);
@@ -3741,7 +3808,7 @@ function handleCommand(msg: ControlPlaneToRunner): void {
             legacyControlPlane: !runnerSupportsProtocol(controlPlaneProtocolVersion, "verifiedHarnessReleases"),
             offerId: msg.offerId,
             idle: () => registered && ws === connection && ws?.readyState === WebSocket.OPEN &&
-              !harnessUpdater.running && sessions.liveSessionIds().length === 0,
+              !harnessUpdater.running && !npmRecovery.running && sessions.liveSessionIds().length === 0,
           });
         } else {
           reply({ ok: false, error: "Unknown Google Antigravity setup action." });
@@ -4387,7 +4454,8 @@ function handleCommand(msg: ControlPlaneToRunner): void {
         resolveCleanupBoundary: (sessionId, worktreePath) =>
           sessions.worktreeShellCleanupBoundary(sessionId, worktreePath),
         launchEpoch: (sessionId) => sessions.agentTuiLaunchEpoch(sessionId),
-        resolveAgentTuiLaunch: (meta, assertCurrent) => prepareAgentTuiLaunch(meta, {
+        resolveAgentTuiLaunch: (meta, assertCurrent) => agentTuiPreparations.run(meta.sessionId, (signal) => prepareAgentTuiLaunch(meta, {
+          signal,
           controlPlaneProtocolVersion,
           acquireProviderHome: (prepared) => sessions.acquireAgentTuiProviderHome(prepared),
           executionIsolationMode: config.executionIsolation.mode,
@@ -4399,16 +4467,29 @@ function handleCommand(msg: ControlPlaneToRunner): void {
           agentEnvironment: sessionAgentEnvironment,
           provision: async (prepared) => {
             prepared.env = agentTuiProviderEnvironment(prepared, sessionAgentEnvironment(prepared));
+            const providerRelay = await providerAgentControlRelay(prepared);
+            // A session deleted while its relay was prepared mints no credential (#1735).
+            agentTuiSessionMeta(prepared.sessionId);
             await provisionAgentControl(prepared, {
+              signal,
+              owner: signal, // One per open, so it identifies this launch.
               controlPlaneUrl: config.controlPlaneUrl, controlPlaneProtocolVersion,
               allowInsecureTransport, registerCredential: registerAgentControlCredential,
               executionIsolationMode: config.executionIsolation.mode,
-              ...await providerAgentControlRelay(prepared),
+              ...providerRelay,
+              // Codex's own configuration governs a TUI's approvals, so its boundary stays unrecorded.
+              commandNetwork: { namespace: currentNetworkNamespace() },
               orchestratorProjectPaths: config.workspaces.map((workspace) => workspace.path),
               assistantProxy: assistantProxies,
               assistantConfigDir: claudeHookHost.configDir,
             }, log, agentControlHost);
           },
+          releaseProvisioned: (sessionId) => releaseDeletedSessionAgentControl({ sessionId, owner: signal }, {
+            configDir: agentControlHost.configDir,
+            isDeleted: (id) => store.isDeleted(id),
+            closeRelays: (id) => Promise.all([agentControlRelays.close(id), agentControlFifoRelays?.close(id)]),
+            log,
+          }),
           // A Codex TUI denies the runner's hook state directory through its own sandbox (#1336).
           hookStateDir: claudeHookHost.configDir,
           // The TUI is a spawn like any other: it gets the same fresh settings document and the
@@ -4439,7 +4520,7 @@ function handleCommand(msg: ControlPlaneToRunner): void {
             claudeHookHost,
             cwd,
           ),
-        }),
+        })),
         open: (message, target, launch, cleanupBoundary) => {
           // Once the TUI process exists it owns the launch's provider-HOME reference (#3238): the
           // reference settles on the TUI tree's proof when the TUI ends, however it ends.
@@ -4564,13 +4645,14 @@ function agentTuiSessionMeta(sessionId: string): SessionMeta {
 /** Files/shells: resolve the session's root from box meta (worktreePath ?? repoPath) — the
  * dashboard only ever names root-relative paths, in this box's own context (native or WSL).
  * "pending" while worktree setup is still in flight: falling back to repoPath in that window
- * would put a shell/browser in the shared base checkout while the agent lands in the worktree. */
+ * would put a shell/browser in the shared base checkout while the agent lands in the worktree, and
+ * the worktree a restart is reattaching is not verified yet. */
 async function sessionFilesTarget(
   sessionId: string,
 ): Promise<{ root: string; context: AgentContext; meta: SessionMeta } | "pending" | { invalid: string } | null> {
   const meta = store.readMeta(sessionId);
   if (!meta || store.isDeleted(sessionId)) return null;
-  if (meta.worktreePending && !meta.worktreePath) return "pending";
+  if (meta.worktreePending) return "pending";
   // A selected worktree can disappear or be replaced between turns exactly as it can before a
   // provider launch, and shells, the Native TUI, and Files would otherwise open on whatever now
   // occupies the path — or report a bare ENOENT for a directory the user never chose.
@@ -4580,6 +4662,7 @@ async function sessionFilesTarget(
   // otherwise be served the coordinate that was proved instead of the one now recorded.
   const latest = store.readMeta(sessionId);
   if (!latest || store.isDeleted(sessionId)) return null;
+  if (latest.worktreePending) return "pending";
   if ((latest.worktreePath ?? null) !== (meta.worktreePath ?? null)) {
     return { invalid: "the session's worktree selection changed while it was being verified — try again" };
   }
@@ -5029,11 +5112,14 @@ function connect(): void {
   socket.on("open", () => {
     if (ws !== socket) return;
     log("connected — registering");
+    // One session-store scan per register frame, read here so every reconnect sees current metadata
+    // (#5371). The account cooldowns and the session snapshots below share it.
+    const storedSessions = store.registrationSessions();
     const register: RegisterMessage = {
       type: "register",
       token: config.token,
       runner: {
-        ...metadata, agents: agentsForControlPlane(), providerAccounts: providerAccountsForControlPlane(),
+        ...metadata, agents: agentsForControlPlane(), providerAccounts: providerAccountsForControlPlane(storedSessions),
         ...(metadata.runtime ? { runtime: withSessionReviewRuntime(metadata.runtime) } : {}),
       },
       // Lets the dashboard flag this runner as outdated when its own PROTOCOL_VERSION is newer.
@@ -5046,7 +5132,7 @@ function connect(): void {
       // sessions it didn't create (and ones from before a runner restart).
       // The peer profile is unknown until `registered`. Advertise complete metadata but no history
       // generation here; the ordered negotiated runtime updates below become authoritative.
-      sessionSnapshots: registrationSessionSnapshots(sessions),
+      sessionSnapshots: registrationSessionSnapshots(sessions, storedSessions),
     };
     socket.send(JSON.stringify(register));
   });
@@ -5138,7 +5224,7 @@ function shutdown(exitCode = 0): void {
     sessionsCleanlyShutDown = sessions.shutdownAll();
   });
   bestEffort("dispose shells", () => shells.dispose());
-  bestEffort("close guard sockets", () => { void guardSockets.closeAll(); });
+  bestEffort("close guard sockets", () => { codexGuardSlotPool.shutdown(); void guardSockets.closeAll(); });
   // The FIFO channels close synchronously: their directories are unlistable, so one left behind
   // would block an ordinary recursive delete of the data directory until the next startup sweep.
   bestEffort("close Agent Control relays", () => { void agentControlRelays.closeAll(); agentControlFifoRelays?.closeAllNow(); });

@@ -29,7 +29,7 @@
 
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { link, lstat, mkdir, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
+import { link, lstat, mkdir, readFile, readdir, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import { join, posix } from "node:path";
 import { MAX_SESSION_WORKTREE_REF_DELETIONS } from "@wollipog/protocol";
 
@@ -38,6 +38,8 @@ export const SEQUENCER_LEFTOVER_REFS = ["CHERRY_PICK_HEAD", "REVERT_HEAD", "AUTO
 export const MAX_WORKTREE_REF_DELETIONS = MAX_SESSION_WORKTREE_REF_DELETIONS;
 /** How long runner shutdown waits for running deletions before it removes their locks itself. */
 export const REF_DELETION_DRAIN_MS = 5_000;
+/** Explicit requests wait briefly for local checkouts; replayable cleanup defers immediately. */
+export const REF_DELETION_CHECKOUT_WAIT_MS = 1_000;
 
 const OBJECT_ID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u;
 const GIT_TIMEOUT_MS = 30_000;
@@ -228,24 +230,38 @@ function classify(request: WorktreeRefDeletionRequest, owned: ReadonlySet<string
   );
 }
 
-/** A worktree is busy with a branch while it has it checked out or is rebasing it. */
-async function branchInUse(commonGitDir: string, branch: string): Promise<boolean> {
-  const target = `refs/heads/${branch}`;
+async function listWorktreeAdminDirs(commonGitDir: string): Promise<string[]> {
   const adminDirs = [commonGitDir];
   try {
     for (const entry of await readdir(join(commonGitDir, "worktrees"), { withFileTypes: true })) {
       if (entry.isDirectory()) adminDirs.push(join(commonGitDir, "worktrees", entry.name));
     }
-  } catch {
-    // No linked worktrees.
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | null)?.code;
+    if (code !== "ENOENT" && code !== "ENOTDIR") throw error;
   }
+  return adminDirs;
+}
+
+/** A worktree is busy with a branch while it has it checked out or is rebasing it. */
+export async function isBranchInUseInWorktreeAdminDirs(commonGitDir: string, branch: string): Promise<boolean> {
+  return branchInUse(commonGitDir, branch);
+}
+
+/** A worktree is busy with a branch while it has it checked out or is rebasing it. */
+async function branchInUse(commonGitDir: string, branch: string): Promise<boolean> {
+  const target = `refs/heads/${branch}`;
+  const adminDirs = await listWorktreeAdminDirs(commonGitDir);
   for (const admin of adminDirs) {
     for (const file of ["HEAD", "rebase-merge/head-name", "rebase-apply/head-name", "BISECT_START"]) {
       let content: string;
       try {
         content = (await readFile(join(admin, file), "utf8")).trim();
-      } catch {
-        continue;
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException | null)?.code;
+        if (code === "ENOENT" || code === "ENOTDIR") continue;
+        // Conservatively treat unreadable HEAD/state files as busy rather than deleting a live branch.
+        return true;
       }
       if (content === `ref: ${target}` || content === target || (file === "BISECT_START" && content === branch)) return true;
     }
@@ -310,20 +326,17 @@ export function ephemeralLockKeeper(label = "ephemeral"): WorktreeLockKeeper {
  * is linked into place with its marker already written: it exists complete or not at all, and an
  * existing lock, Git's or anything planted in its place, refuses the call.
  */
-async function lockWorktrees(commonGitDir: string, keeper: WorktreeLockKeeper): Promise<void> {
-  const adminDirs = [commonGitDir];
-  try {
-    for (const entry of await readdir(join(commonGitDir, "worktrees"), { withFileTypes: true })) {
-      if (entry.isDirectory()) adminDirs.push(join(commonGitDir, "worktrees", entry.name));
-    }
-  } catch {
-    // No linked worktrees.
-  }
-  const locks = adminDirs.flatMap((admin) => [join(admin, "HEAD.lock"), join(admin, "index.lock")]);
+async function acquireLocksForAdminDirs(
+  adminDirs: readonly string[],
+  existingLocks: readonly string[],
+  keeper: WorktreeLockKeeper,
+): Promise<string[]> {
+  const newLocks = adminDirs.flatMap((admin) => [join(admin, "HEAD.lock"), join(admin, "index.lock")]);
+  const allLocks = [...existingLocks, ...newLocks];
   keeper.assertActive();
-  await keeper.record(locks);
+  await keeper.record(allLocks);
   try {
-    for (const lock of locks) {
+    for (const lock of newLocks) {
       const source = lockSource(lock, keeper.marker);
       keeper.assertActive();
       await writeFile(source, keeper.marker, { flag: "wx", mode: 0o644 });
@@ -335,12 +348,73 @@ async function lockWorktrees(commonGitDir: string, keeper: WorktreeLockKeeper): 
         await rm(source, { force: true });
       }
     }
+    return allLocks;
   } catch (error) {
     await keeper.release();
     if (error instanceof WorktreeRefDeletionRefusal) throw error;
     throw new WorktreeRefDeletionRefusal(
       "a worktree's HEAD or index is locked, so a checkout or another Git operation is in progress; try again",
     );
+  }
+}
+
+async function lockWorktrees(commonGitDir: string, keeper: WorktreeLockKeeper): Promise<{
+  lockedAdminDirs: Set<string>;
+  heldLocks: string[];
+}> {
+  const adminDirs = await listWorktreeAdminDirs(commonGitDir);
+  const heldLocks = await acquireLocksForAdminDirs(adminDirs, [], keeper);
+  return { lockedAdminDirs: new Set(adminDirs), heldLocks };
+}
+
+export interface LockedWorktreesContext {
+  keeper: WorktreeLockKeeper;
+  lockedAdminDirs: ReadonlySet<string>;
+  /** Locks any worktree admin directories created since this scope started (updating the journal
+   * before acquiring them). Returns true when one or more new admin directories were locked so the
+   * caller can re-verify branch occupancy before deleting. */
+  syncLockedAdminDirs(): Promise<boolean>;
+  /** True when any current worktree's HEAD, rebase, or bisect state names `branch`. */
+  isBranchInUse(branch: string): Promise<boolean>;
+}
+
+/**
+ * Hold every worktree's HEAD.lock and index.lock under `commonGitDir` while `operation` runs.
+ * Uses `journal` when supplied so runner crash recovery, per-repository serialization, and shutdown
+ * drain track the locks; falls back to an ephemeral lock keeper for standalone callers and tests.
+ */
+export async function withLockedWorktrees<T>(
+  commonGitDir: string,
+  operation: (context: LockedWorktreesContext) => Promise<T>,
+  journal?: RefDeletionLockJournal,
+  mode: "deletion" | "replay" = "deletion",
+): Promise<T> {
+  const execute = async (keeper: WorktreeLockKeeper): Promise<T> => {
+    const state = await lockWorktrees(commonGitDir, keeper);
+    try {
+      return await operation({
+        keeper,
+        lockedAdminDirs: state.lockedAdminDirs,
+        syncLockedAdminDirs: async () => {
+          const current = await listWorktreeAdminDirs(commonGitDir);
+          const added = current.filter((dir) => !state.lockedAdminDirs.has(dir));
+          if (!added.length) return false;
+          state.heldLocks = await acquireLocksForAdminDirs(added, state.heldLocks, keeper);
+          for (const dir of added) state.lockedAdminDirs.add(dir);
+          return true;
+        },
+        isBranchInUse: (branch) => branchInUse(commonGitDir, branch),
+      });
+    } finally {
+      await keeper.release();
+    }
+  };
+  if (journal) return journal.run(execute, commonGitDir, mode);
+  const keeper = ephemeralLockKeeper("worktree");
+  try {
+    return await execute(keeper);
+  } finally {
+    await keeper.release();
   }
 }
 
@@ -361,8 +435,58 @@ export class RefDeletionLockJournal {
   private closed = false;
   private recovery: Promise<void> | undefined;
   private readonly active = new Map<string, { controller: AbortController; done: Promise<void> }>();
+  private readonly repoQueues = new Map<string, Promise<void>>();
+  private readonly checkouts = new Map<string, number>();
+  private readonly checkoutIdle = new Map<string, { done: Promise<void>; resolve: () => void }>();
 
-  constructor(private readonly directory: string, private readonly runnerId: string) {}
+  constructor(private readonly directory: string, private readonly runnerId: string,
+    private readonly onCheckoutIdle?: (commonGitDir: string) => void) {}
+
+  /** Admit one local checkout mutation after any deletion releases its locks. Checkouts may run
+   * concurrently; replayable cleanup defers and explicit deletions wait briefly. Only admission
+   * holds the FIFO, never the checkout. waitSignal cancels admission, not a started command. */
+  runGitStep<T>(commonGitDir: string, operation: () => Promise<T>, waitSignal?: AbortSignal): Promise<T> {
+    return this.run(async (keeper) => {
+      keeper.assertActive();
+      return operation();
+    }, commonGitDir, "checkout", waitSignal);
+  }
+
+  /** Serialize concurrent in-process lock acquisitions for the same repository so two ref deletions
+   * inside one runner do not collide on each other's HEAD.lock/index.lock. Abort wakes a waiter
+   * immediately while still letting the tail wait for the active holder before admitting later ones. */
+  private async acquireRepoSlot(repoKey: string, signal: AbortSignal): Promise<{ key: string; release: () => void }> {
+    if (signal.aborted) throw shuttingDown();
+    const key = await realpath(repoKey).catch(() => repoKey);
+    if (signal.aborted) throw shuttingDown();
+    const prev = this.repoQueues.get(key) ?? Promise.resolve();
+    let releaseGate!: () => void;
+    const gate = new Promise<void>((resolve) => { releaseGate = resolve; });
+    const tail = prev.then(() => gate);
+    this.repoQueues.set(key, tail);
+    void tail.finally(() => {
+      if (this.repoQueues.get(key) === tail) this.repoQueues.delete(key);
+    });
+    try {
+      await new Promise<void>((resolve, reject) => {
+        if (signal.aborted) {
+          reject(shuttingDown());
+          return;
+        }
+        const onAbort = () => reject(shuttingDown());
+        signal.addEventListener("abort", onAbort, { once: true });
+        void prev.then(() => {
+          signal.removeEventListener("abort", onAbort);
+          resolve();
+        });
+      });
+      if (signal.aborted) throw shuttingDown();
+    } catch (error) {
+      releaseGate();
+      throw error;
+    }
+    return { key, release: releaseGate };
+  }
 
   private marker(operationId: string): string {
     return `wollipog-ref-deletion runner=${encodeURIComponent(this.runnerId)} operation=${operationId}\n`;
@@ -396,8 +520,12 @@ export class RefDeletionLockJournal {
     return this.recovery;
   }
 
-  /** Runs one deletion with a journaled keeper, or refuses once shutdown has begun. */
-  async run<T>(operation: (keeper: WorktreeLockKeeper) => Promise<T>): Promise<T> {
+  /** Runs one deletion with a journaled keeper, or refuses once shutdown has begun. Deletions
+   * queue per common Git directory. Explicit deletions wait briefly for checkouts; only callers
+   * with durable replay opt into immediate deferral.
+   * Checkout mode registers activity under that same FIFO but releases it before executing Git. */
+  async run<T>(operation: (keeper: WorktreeLockKeeper) => Promise<T>, repoKey?: string,
+    mode: "deletion" | "replay" | "checkout" = "deletion", waitSignal?: AbortSignal): Promise<T> {
     if (this.closed) throw shuttingDown();
     await this.recover();
     if (this.closed) throw shuttingDown();
@@ -405,6 +533,9 @@ export class RefDeletionLockJournal {
     const marker = this.marker(operationId);
     let finish!: () => void;
     const controller = new AbortController();
+    const cancelWait = () => controller.abort();
+    if (waitSignal?.aborted) cancelWait();
+    else waitSignal?.addEventListener("abort", cancelWait, { once: true });
     const entry = { controller, done: new Promise<void>((resolve) => { finish = resolve; }) };
     this.active.set(operationId, entry);
     let paths: readonly string[] = [];
@@ -427,10 +558,75 @@ export class RefDeletionLockJournal {
         if (controller.signal.aborted) throw shuttingDown();
       },
     };
+    let releaseRepoSlot: (() => void) | undefined;
+    let checkoutKey: string | undefined;
     try {
+      if (repoKey) {
+        const deadline = Date.now() + REF_DELETION_CHECKOUT_WAIT_MS;
+        for (;;) {
+          const slot = await this.acquireRepoSlot(repoKey, controller.signal);
+          releaseRepoSlot = slot.release;
+          if (mode === "checkout") {
+            checkoutKey = slot.key;
+            if (!this.checkouts.has(slot.key)) {
+              let resolve!: () => void;
+              const done = new Promise<void>((finish) => { resolve = finish; });
+              this.checkoutIdle.set(slot.key, { done, resolve });
+            }
+            this.checkouts.set(slot.key, (this.checkouts.get(slot.key) ?? 0) + 1);
+            slot.release();
+            releaseRepoSlot = undefined;
+            break;
+          }
+          const idle = this.checkoutIdle.get(slot.key);
+          if (!idle) break;
+          // Never hold the FIFO while awaiting a long checkout: new checkouts stay parallel.
+          slot.release();
+          releaseRepoSlot = undefined;
+          const remaining = deadline - Date.now();
+          if (mode === "replay" || remaining <= 0) {
+            throw new WorktreeRefDeletionRefusal("a checkout is in progress; try again after it finishes");
+          }
+          await new Promise<void>((resolve, reject) => {
+            const onAbort = () => settle(shuttingDown());
+            const timer = setTimeout(() => settle(new WorktreeRefDeletionRefusal(
+              "a checkout is in progress; try again after it finishes")), remaining);
+            const settle = (error?: Error) => {
+              clearTimeout(timer);
+              controller.signal.removeEventListener("abort", onAbort);
+              if (error) reject(error); else resolve();
+            };
+            controller.signal.addEventListener("abort", onAbort, { once: true });
+            if (controller.signal.aborted) onAbort();
+            else void idle.done.then(() => settle());
+          });
+          // Recheck under the lane; another checkout may have been admitted in the meantime.
+        }
+      }
+      waitSignal?.removeEventListener("abort", cancelWait);
+      keeper.assertActive();
+      if (checkoutKey) {
+        // Once admitted, the command owns only Git's ordinary locks. Preserve its previous
+        // shutdown behavior: drain tracks queued checkouts and journaled deletions, not this Git.
+        this.active.delete(operationId);
+        finish();
+      }
       return await operation(keeper);
     } finally {
+      waitSignal?.removeEventListener("abort", cancelWait);
+      if (checkoutKey) {
+        const remaining = this.checkouts.get(checkoutKey)! - 1;
+        if (remaining) this.checkouts.set(checkoutKey, remaining);
+        else {
+          this.checkouts.delete(checkoutKey);
+          this.checkoutIdle.get(checkoutKey)?.resolve();
+          this.checkoutIdle.delete(checkoutKey);
+          // Only a checkout-to-idle transition wakes durable cleanup. Deletions never emit it.
+          if (!this.closed) this.onCheckoutIdle?.(checkoutKey);
+        }
+      }
       await keeper.release().catch(() => undefined);
+      releaseRepoSlot?.();
       this.active.delete(operationId);
       finish();
     }
@@ -529,24 +725,19 @@ export async function refDeletionGitRunner(
 /** Host Git with no confinement. Only tests use it, on fixtures no session can change. */
 export const unconfinedGitRunnerForTests: GitRunner = runGit;
 
-export async function deleteOwnedWorktreeRefs(
-  scope: WorktreeRefDeletionScope,
-  requests: readonly WorktreeRefDeletionRequest[],
-  git: GitRunner,
-  locks: WorktreeLockKeeper = ephemeralLockKeeper(),
-): Promise<WorktreeRefDeletionResult> {
+/** Refuse intrinsically invalid requests before waiting for checkout activity. The deletion
+ * repeats these reads inside its coordinated scope; this preflight grants no mutation authority. */
+export async function preflightOwnedWorktreeRefs(
+  scope: WorktreeRefDeletionScope, requests: readonly WorktreeRefDeletionRequest[], git: GitRunner,
+): Promise<Classified[]> {
   if (!posix.isAbsolute(scope.worktreeGitDir) || !posix.isAbsolute(scope.commonGitDir) ||
       posix.dirname(scope.worktreeGitDir) !== posix.join(scope.commonGitDir, "worktrees")) {
     throw new WorktreeRefDeletionRefusal("the worktree's Git registration could not be verified");
   }
   const env = gitEnvironment(scope);
-  const guarded: GitRunner = (args, options) => {
-    locks.assertActive();
-    return git(args, options);
-  };
   const owned = new Set(scope.ownedBranches.filter((branch) => branch.length > 0));
   const needsRemotes = requests.some((request) => request.ref.startsWith("refs/remotes/"));
-  const remotes = needsRemotes ? await configuredRemotes(guarded, env) : new Set<string>();
+  const remotes = needsRemotes ? await configuredRemotes(git, env) : new Set<string>();
   const classified = requests.map((request) => classify(request, owned, remotes));
 
   if (classified.some((entry) => entry.kind === "sequencer")) {
@@ -573,6 +764,22 @@ export async function deleteOwnedWorktreeRefs(
       await assertPlainRefPath(join(scope.commonGitDir, "logs", "refs"), entry.ref.slice("refs/".length));
     }
   }
+
+  return classified;
+}
+
+export async function deleteOwnedWorktreeRefs(
+  scope: WorktreeRefDeletionScope,
+  requests: readonly WorktreeRefDeletionRequest[],
+  git: GitRunner,
+  locks: WorktreeLockKeeper = ephemeralLockKeeper(),
+): Promise<WorktreeRefDeletionResult> {
+  const env = gitEnvironment(scope);
+  const guarded: GitRunner = (args, options) => {
+    locks.assertActive();
+    return git(args, options);
+  };
+  const classified = await preflightOwnedWorktreeRefs(scope, requests, guarded);
 
   const branches = classified.filter((entry): entry is Extract<Classified, { kind: "branch" }> => entry.kind === "branch");
   // A worktree that checks a branch out between the scan and the deletion would be left on a branch

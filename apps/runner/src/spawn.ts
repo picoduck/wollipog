@@ -14,6 +14,7 @@ import { randomUUID } from "node:crypto";
 import { existsSync, realpathSync } from "node:fs";
 import type { Readable, Writable } from "node:stream";
 import { posix, win32 } from "node:path";
+import { threadId } from "node:worker_threads";
 import type { AgentContext } from "@wollipog/protocol";
 import { containerLabelArgs } from "./container-identity.js";
 import { dockerTargetClientConfig } from "./docker-client-config.js";
@@ -100,7 +101,8 @@ function withoutRunnerOnlyEnv(env: Record<string, string> | undefined): Record<s
   return result;
 }
 
-/** Per-launch sequence for unique pidfile names (no Math.random/Date needed). */
+/** Per-launch sequence for unique pidfile names (no Math.random/Date needed). It is per thread, so
+ * names carry the thread id too: discovery probes launch from a worker. */
 let pgidSeq = 0;
 
 /** Bookkeeping for reaping a WSL-bridged agent's in-distro process group. */
@@ -844,7 +846,7 @@ export function spawnAgent(opts: SpawnAgentOptions): AgentProcess {
     // script text. If setsid is missing we fall back to a plain exec (no pidfile) so
     // launch still works — killTree then degrades to the relay-only kill, like a native
     // shim.
-    const pidfile = `/tmp/wollipog-${process.pid}-${++pgidSeq}.pgid`;
+    const pidfile = `/tmp/wollipog-${process.pid}-${threadId}-${++pgidSeq}.pgid`;
     const innerCommand = file;
     file = "wsl.exe";
     args = buildWslArgs(distro, opts.cwd, pidfile, {

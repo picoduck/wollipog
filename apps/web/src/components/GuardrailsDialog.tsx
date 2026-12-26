@@ -6,11 +6,14 @@ import {
   GUARDRAIL_FIELDS,
   guardrailDraft,
   guardrailFieldError,
+  guardrailFields,
   guardrailPatch,
   spentSoFar,
   type GuardrailDraft,
   type GuardrailField,
 } from "../guardrail-values.js";
+import type { AllocationSession } from "../campaign-allocation.js";
+import { CampaignAllocation } from "./CampaignAllocation.js";
 import { Modal } from "./common.js";
 import { FieldError } from "./FieldError.js";
 import { FieldWarning } from "./FieldWarning.js";
@@ -23,7 +26,7 @@ import { HistoricalSettingsButton } from "./HistoricalSettings.js";
 
 export type GuardrailsDialogSession = Pick<SessionView,
   | "id" | "assistantThreadBudget" | "costBudgetUsd" | "costCheckpointsUsd" | "costCheckpointApprovedUsd" | "costUsd" | "liveUsage"
-  | "maxToolCalls" | "toolCallCount" | "maxChildSessions" | "liveChildCapacity">;
+  | "maxToolCalls" | "toolCallCount" | "maxChildSessions" | "liveChildCapacity"> & AllocationSession;
 
 const CHECKPOINT_WARNING = "This checkpoint won't pause separately, because the recurring threshold is lower.";
 
@@ -36,6 +39,10 @@ const CHECKPOINT_WARNING = "This checkpoint won't pause separately, because the 
  * open with the error in place of the field's helper; a failed request keeps the values and shows
  * a danger notice above the footer. A person refused configuration (#1857) reads the fields and
  * the refusal, and cannot save.
+ *
+ * In a campaign with an allowance, the limits the allowance sets are the session's allocation, not
+ * settings: `CampaignAllocation` shows them above the form with their own save, and the form keeps
+ * only what a session setting still decides.
  */
 export function GuardrailsDialog({
   session: rendered,
@@ -73,6 +80,8 @@ export function GuardrailsDialog({
   const savingRef = useRef(false);
   const inputs = useRef<Partial<Record<GuardrailField, HTMLInputElement | null>>>({});
   const readOnly = configRefusal !== null;
+  const offered = guardrailFields(session);
+  const allocated = session.campaignAllocation !== undefined;
 
   const close = () => {
     if (savingRef.current) return;
@@ -81,7 +90,8 @@ export function GuardrailsDialog({
 
   const save = async () => {
     if (savingRef.current || readOnly) return;
-    const result = guardrailPatch(opened, draft);
+    // Which limits are settings can change while the dialog is open, unlike the values it opened with.
+    const result = guardrailPatch({ ...opened, campaignAllocation: session.campaignAllocation }, draft);
     setEdited(new Set(GUARDRAIL_FIELDS));
     if (!result.ok) {
       setErrors(result.errors);
@@ -174,7 +184,7 @@ export function GuardrailsDialog({
       footer={(
         <>
           <p className="guardrails-reason" id={refusalId}>
-            {configRefusal ?? "Empty cost and tool-call fields mean no limit."}
+            {configRefusal ?? (allocated ? "Campaign allocations save separately." : "Empty cost and tool-call fields mean no limit.")}
           </p>
           <button className="btn" type="button" onClick={close} disabled={saving}>Cancel</button>
           <BusyButton
@@ -191,6 +201,12 @@ export function GuardrailsDialog({
         </>
       )}
     >
+      {allocated && (
+        <section className="campaign-detail-section" aria-labelledby={id("allocation")}>
+          <h3 id={id("allocation")} className="section-title">Campaign Allocation</h3>
+          <CampaignAllocation session={session} />
+        </section>
+      )}
       <form
         id={id("form")}
         className="form"
@@ -200,7 +216,7 @@ export function GuardrailsDialog({
           void save();
         }}
       >
-        {field("costBudgetUsd", threadBudget ? "Assistant Thread Cost Budget" : "Recurring Cost Threshold", <CostIcon size={14} />, "decimal",
+        {offered.includes("costBudgetUsd") && field("costBudgetUsd", threadBudget ? "Assistant Thread Cost Budget" : "Recurring Cost Threshold", <CostIcon size={14} />, "decimal",
           threadBudget ? "This budget covers the Assistant thread and the work it launches. Leave it empty for no limit."
             : `Pauses when spend reaches this amount. Continue allows another equal amount. ${spentSoFar(session)}`,
           { placeholder: threadBudget ? "No Limit" : undefined })}
@@ -208,11 +224,11 @@ export function GuardrailsDialog({
           <AssistantSettingsLink view={{ name: "assistants", threadId: threadBudget.threadId, limits: true }}>Thread Settings</AssistantSettingsLink>
           <AssistantSettingsLink view={ASSISTANT_DEFAULTS_VIEW}>Assistant Defaults</AssistantSettingsLink>
         </div>}
-        {field("costCheckpointsUsd", "Cost Checkpoints", <CostIcon size={14} />, "decimal",
+        {offered.includes("costCheckpointsUsd") && field("costCheckpointsUsd", "Cost Checkpoints", <CostIcon size={14} />, "decimal",
           "One-time pauses at these totals, separated by commas." +
             (approved != null ? ` Approved through ${formatUsd(approved)}.` : ""),
           { warning: !threadBudget && checkpointAboveThreshold(draft) ? CHECKPOINT_WARNING : null })}
-        {field("maxToolCalls", "Tool-Call Threshold", <CountIcon size={14} />, "numeric",
+        {offered.includes("maxToolCalls") && field("maxToolCalls", "Tool-Call Threshold", <CountIcon size={14} />, "numeric",
           "Pauses after this many tool calls." +
             (session.maxToolCalls != null && session.toolCallCount != null ? ` ${session.toolCallCount} used.` : ""))}
         {field("maxChildSessions", "Live Child Limit", <CountIcon size={14} />, "numeric",

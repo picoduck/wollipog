@@ -7,6 +7,7 @@ import {
   type AccessScopeChangePreview,
   type AddBoxRequest,
   type BoxView,
+  type CodexAppServerFailure,
   type ControlPlaneToUi,
   type ProviderHomeLeaseInspection,
   type ResourceOwner,
@@ -298,6 +299,34 @@ if (new URLSearchParams(window.location.search).get("providerSetup") === "instal
     codexAppServer: { status: "supported", appServerAvailable: true },
     providerReadiness: { checkedAt: Date.now(), installation: "compatible", installationAdmission: "permitted",
       authentication: "unauthenticated", reason: "sign_in_required" } });
+}
+// `?codexChecks` (#5369): one Codex installation in each state a discovery pass can leave it in.
+if (new URLSearchParams(window.location.search).has("codexChecks")) {
+  const codex = (id: string, folder: string, codexAppServer: NonNullable<RunnerView["agents"][number]["codexAppServer"]>,
+    installation: "compatible" | "incompatible" | "unknown" | "missing", version?: string): RunnerView["agents"][number] => ({
+    id, name: "Codex", command: `${folder}/codex`, args: [], env: {}, driver: "codex-app-server", context: { kind: "native" },
+    source: "discovered", available: codexAppServer.status === "supported", authStatus: "authenticated", version, codexAppServer,
+    ...(installation === "missing" ? {} : { installation: { id, path: `${folder}/codex`, via: "path" as const } }),
+    providerReadiness: { checkedAt: Date.now() - 20_000, installation, installationAdmission: "permitted", authentication: "authenticated", reason: "ready" } });
+  const failed = (code: CodexAppServerFailure["code"], message: string, retryable = false) =>
+    ({ status: "unsupported" as const, appServerAvailable: true, failure: { code, message, retryable } });
+  const timedOut = failed("probe_timeout",
+    "Wollipog couldn't check this Codex installation in time. It tries again automatically, or you can rediscover now.", true);
+  runner.os = "linux";
+  runner.agents = [
+    { id: "claude", name: "Claude Code", command: "/usr/local/bin/claude", args: [], env: {}, driver: "claude-code", context: { kind: "native" },
+      source: "discovered", available: true, authStatus: "authenticated", version: "2.1.299" },
+    codex("codex-verified", "/usr/local/bin", { status: "supported", appServerAvailable: true }, "compatible", "0.180.0"),
+    codex("codex-kept", "/home/misko/.nvm/versions/node/v24.11.1/bin", { status: "supported", appServerAvailable: true,
+      revalidation: { failure: timedOut.failure, verifiedAt: Date.now() - 5 * 60_000 } }, "compatible", "0.178.0"),
+    codex("codex-unchecked", "/opt/codex/bin", timedOut, "unknown"),
+    codex("codex-unknown", "/home/misko/src/codex/target/release", failed("version_unverified",
+      "Wollipog couldn't read this Codex version. App Server needs Codex 0.147.0 or newer."), "unknown"),
+    codex("codex-old", "/usr/bin", { ...failed("version_unverified",
+      "Codex 0.120.0 is older than the supported version 0.147.0. Update Codex, then rediscover."), installedVersion: "0.120.0" }, "incompatible", "0.120.0"),
+    codex("codex-missing", "/usr/bin", { status: "unavailable", appServerAvailable: false,
+      failure: { code: "codex_unavailable", message: "Codex is not installed in this runner context." } }, "missing"),
+  ];
 }
 // Provider profiles (#3239): one account in each access state, and Codex Solo left a legacy HOME.
 if (new URLSearchParams(window.location.search).has("profiles") && runner.providerAccounts) {
@@ -1112,15 +1141,15 @@ declare global {
       setAgentAvailabilityScenario(scenario: "legacy-unverified" | "verified-unavailable" |
         "multiple-installations" | "managed-update" | "harness-states" | "harness-states-ssh" |
         "target-installations" | "batch-wrapper" | "extensionless-batch-wrapper" | "dotted-batch-wrapper" |
-        "explicit-interpreter" | "older-interpreter-guidance" | "agent-states" | "ownership-before" | "ownership-blocked" |
+        "explicit-interpreter" | "older-interpreter-guidance" | "agent-states" | "ownership-before" | "ownership-blocked" | "home-refusals" |
         "selected-installation-unavailable" | "ssh-installations"): void;
       /** Fails every save of this Machine Settings field until called with null (#2991). */
       setSettingsSaveFailure(field: "capacity" | null): void;
       setRunnerStatus(status: RunnerView["status"]): void;
       /** Fails every cached usage read until called with false (#4353). */
       setUsageReadFailure(failing: boolean): void;
-      /** A host name long enough that the detail's meta line has to truncate (#2988). */
-      setRunnerHostname(hostname: string): void;
+      /** Changes Design Workstation's facts, and its SSH box's where it has one: its name, host or OS (#2988, #266). */
+      updateMachine(changes: { runner?: Partial<RunnerView>; box?: Partial<BoxView> }): void;
       restoreIdentity(): void;
       /** Drops the connection and keeps it down: the list shows its last-known rows (#2985). */
       disconnect(): void;
@@ -1155,6 +1184,20 @@ window.__WOLLIPOG_MACHINE_E2E__ = {
           installation: { id: "codex", path: "/opt/codex", via: "path", selection: "selected" },
           codexAppServer: { status: before ? "unavailable" : "unsupported", appServerAvailable: false,
             failure: before ? { code: "codex_unavailable", message: "Codex was not found." } : failure } },
+      ];
+    } else if (scenario === "home-refusals") {
+      // Configured agents whose HOME discovery was refused (#3760): two that return by themselves, one that needs a person.
+      const agent = (id: string, name: string, unavailableReason?: string): RunnerView["agents"][number] => ({ id, name, command: `/opt/${id}`,
+        args: [], env: {}, driver: "acp", context: { kind: "native" }, source: "config", available: !unavailableReason, unavailableReason });
+      const blocked = "Provider HOME ownership blocked discovery.", returns = "This agent becomes available again by itself once that work finishes.";
+      runner.protocolVersion = PROTOCOL_VERSION;
+      runner.harnessSelections = [];
+      runner.agents = [
+        agent("ready", "Goose"),
+        agent("in-use", "Kimi", `${blocked} Another Wollipog runner is using this account. Wait for its work to finish, then try again, or choose another account. ${returns}`),
+        agent("long-name", "Regional Platform Engineering Shared Long-Context Code Review and Refactoring Agent",
+          `${blocked} A program started by an earlier Wollipog runner is still using this account. Wait for that work to finish, then try again, or choose another account. ${returns}`),
+        agent("needs-person", "Qwen Code", `${blocked} Provider HOME has a stale lease from another runner or control plane whose recorded process has exited; Wollipog does not take over another owner's lease automatically. Use a separate provider account HOME for this runner, or quarantine the entire provider-home-leases-v1 directory only after proving no provider process or runner uses this HOME, and do not remove individual records.`),
       ];
     } else if (scenario === "legacy-unverified") {
       runner.protocolVersion = 153;
@@ -1397,7 +1440,7 @@ window.__WOLLIPOG_MACHINE_E2E__ = {
           available: true, version: "0.8.0", installation: { id: "failed", path: "C:\\Tools\\Pi\\pi.exe", via: "path" },
           update: { status: "check_failed", installedVersion: "0.8.0", checkedAt: Date.UTC(2026, 8, 22),
             channel: "stable", evidenceSource: "npm dist-tags for @earendil-works/pi-coding-agent", managedExternally: true,
-            guidance: "The release check could not complete, so no current release status was established. The Machine may be offline, behind a proxy, or rate limited. After resolving the problem, have an organization owner or admin rediscover this installation in Connections. Select Rediscover for a native Machine, or Reconnect for an SSH Machine after active sessions finish." },
+            guidance: "The release check could not complete, so no current release status was established. The Machine may be offline, behind a proxy, or rate limited. After resolving the problem, have an organization owner or admin rediscover this installation in Connections. Select Rediscover Agents in Machine Actions." },
         },
         legacyCodex,
         { ...legacyCodex, id: "legacy-codex-exec", name: "Legacy Codex (Non-Interactive)", driver: "codex", available: true },
@@ -1434,10 +1477,15 @@ window.__WOLLIPOG_MACHINE_E2E__ = {
     if (status === "offline") runner.lastSeen = Date.now() - 4 * 60_000;
     socket?.push({ type: "runner_upsert", runner: structuredClone(runner) });
   },
-  setRunnerHostname: (hostname) => {
-    if (!runner) return;
-    runner.hostname = hostname;
-    socket?.push({ type: "runner_upsert", runner: structuredClone(runner) });
+  updateMachine: (changes) => {
+    if (runner && changes.runner) {
+      Object.assign(runner, changes.runner);
+      socket?.push({ type: "runner_upsert", runner: structuredClone(runner) });
+    }
+    if (box && changes.box) {
+      Object.assign(box, changes.box);
+      socket?.push({ type: "box_upsert", box: structuredClone(box) });
+    }
   },
   restoreIdentity: () => { identityFails = false; },
   disconnect: () => {

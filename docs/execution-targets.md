@@ -18,9 +18,16 @@ advertised target id as well, and the control plane plus runner both reject iden
 drift before launch.
 
 A session's workspace strategy is not frozen at creation: an in-place session can later select a
-runner-owned session worktree. The runner derives the placement it expects from the launch's own
-`useWorktree` and refuses a launch whose target disagrees, so the control plane reconciles the two
-before every relaunch. A session with a worktree selected relaunches as a worktree session on the
+runner-owned session worktree. The runner derives the placement it expects from the strategy the launch
+will actually use (`useWorktree`, or a selected worktree it would reattach) and refuses a launch whose
+host target disagrees, so the control plane reconciles the two before every relaunch. A refusal starts
+no agent, keeps the session's worktree, and reports it so that the next Restart matches. A worktree
+selected after a launch is admitted, but before its agent starts, moves the recorded host target to its
+worktree form in the same write, and the pair is validated before the agent starts. The one exception is
+a worktree launch in a folder proven to hold no Git repository, which runs in place with a visible
+notice. A restart keeps the stored worktree selection, marked as still being prepared, until its launch
+has settled its folder, so a restart that ends early, or a runner that stops meanwhile, leaves the next
+Restart the same worktree. A session with a worktree selected relaunches as a worktree session on the
 matching host placement. Where no advertised placement can express the session's current strategy —
 a container or cloud session that reports no workspace, for instance, since those targets have no
 in-place form — the control plane refuses with guidance rather than sending a launch the runner

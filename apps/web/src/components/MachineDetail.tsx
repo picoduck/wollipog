@@ -21,6 +21,7 @@ import { CopyButton, Modal, Spinner } from "./common.js";
 import { useFeedback, type ConfirmationDetailRow, type ConfirmationOptions } from "./FeedbackProvider.js";
 import {
   ComputerIcon,
+  ConnectionsIcon,
   DeleteIcon,
   GlobeIcon,
   InfoIcon,
@@ -289,24 +290,26 @@ export function useMachineActions(entry: MachineListEntry | null, access: Machin
   const pv = runner?.protocolVersion;
   const sessionsSupported = runnerSupportsProtocol(pv, "externalSessions");
   const busyReason = operation ? { description: MACHINE_ACTION_RUNNING } : {};
-  // The first item repairs or refreshes the connection: Repair while a native runner is offline.
-  const connectionAction: PageMenuAction = nativeOffline
-    ? { label: "Repair Connection…", icon: <WrenchIcon />, onClick: () => handlers.onRepair(runnerId) }
+  // Rediscovery asks the running runner to check its agents again and leaves its sessions alone, so
+  // every reachable machine offers it. Reconnect redeploys an SSH machine's runner.
+  const rediscoverAgents: PageMenuAction[] = online && (!box || box.status === "online") ? [{
+    label: "Rediscover Agents",
+    icon: operation === "rediscover" ? <Spinner decorative /> : <RefreshIcon />,
+    disabled: operation !== undefined,
+    ...busyReason,
+    onClick: rediscover,
+  }] : [];
+  const connectionAction: PageMenuAction[] = nativeOffline
+    ? [{ label: "Repair Connection…", icon: <WrenchIcon />, onClick: () => handlers.onRepair(runnerId) }]
     : box
-    ? {
+    ? [{
       label: "Reconnect",
-      icon: operation === "reconnect" ? <Spinner decorative /> : <RefreshIcon />,
+      icon: operation === "reconnect" ? <Spinner decorative /> : <ConnectionsIcon />,
       disabled: inProgress || operation !== undefined,
       ...(inProgress ? { description: CONNECTION_IN_PROGRESS } : busyReason),
       onClick: (choice) => reconnect(choice),
-    }
-    : {
-      label: "Rediscover Agents",
-      icon: operation === "rediscover" ? <Spinner decorative /> : <RefreshIcon />,
-      disabled: operation !== undefined,
-      ...busyReason,
-      onClick: rediscover,
-    };
+    }]
+    : [];
   const findSessions: PageMenuAction[] = online && access.canFindSessions ? [{
     label: "Find Agent Sessions…",
     icon: <SearchIcon />,
@@ -317,7 +320,8 @@ export function useMachineActions(entry: MachineListEntry | null, access: Machin
   const connectionDetails: PageMenuAction = { label: "Connection Details…", icon: <InfoIcon />, onClick: showConnectionDetails };
   // Lifecycle items are for owners and admins; a viewer's ⋯ is Connection Details… alone.
   const menu: PageMenuAction[] = !access.canManage ? [...findSessions, connectionDetails] : [
-    connectionAction,
+    ...rediscoverAgents,
+    ...connectionAction,
     ...findSessions,
     connectionDetails,
     {

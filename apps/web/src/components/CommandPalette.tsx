@@ -1,12 +1,21 @@
 import { Fragment, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
+import type { SessionView } from "@wollipog/protocol";
 import { DialogReturnFocusContext } from "./dialog-return-focus.js";
 import { useApi } from "../api-context.js";
-import { useStoreActions, useStoreSelector, type View } from "../store.js";
+import { deviceToken } from "../device-token.js";
+import { useCredentialEpoch } from "../use-credential-epoch.js";
+import { cachedPaletteCatalog, onPaletteSessionRemoved, rereadPaletteCatalog, usePaletteCatalog } from "../palette-catalog.js";
+import { completeSessionId } from "../session-id-query.js";
+import { useSessionIdLookup } from "../use-session-id-lookup.js";
+import { sessionsReadWith, useStoreActions, useStoreSelector, type View } from "../store.js";
 import {
+  capturePaletteHome,
+  extendPaletteHome,
   paletteSections,
   transcriptQueryTooShort,
   TRANSCRIPT_QUERY_MIN,
   type PaletteEntry,
+  type PaletteHome,
   type TranscriptHit,
 } from "../palette.js";
 import { destination, EXTRA_PALETTE_DESTINATIONS } from "../navigation.js";
@@ -15,7 +24,8 @@ import { loadSessionsViewMode, sessionsDestination } from "../sessions-view-mode
 import { railDigits, setRailLabels, visibleRailViews } from "../rail-preferences.js";
 import { useRailPreferences } from "../use-rail-preferences.js";
 import { loadRecentSessions } from "../recent-sessions.js";
-import { shortcutDisplay } from "../shortcuts.js";
+import { loadKeySet, SESSION_PIN_KEY } from "../pins.js";
+import { paletteSessionKeys, paletteSessionNumber, shortcutDisplay } from "../shortcuts.js";
 import { useIsMobile, useIsTouchOnly } from "./useIsMobile.js";
 import { VIEW_ICONS } from "./Rail.js";
 import { RelativeTime } from "./RelativeTime.js";
@@ -85,11 +95,13 @@ function EntryIcon({ entry }: { entry: PaletteEntry }): ReactNode {
   }
 }
 
+const NO_SESSIONS: ReadonlyMap<string, SessionView> = new Map();
+
 /**
  * Cmd/Ctrl+K palette (#1978; docs/design-system.md §4.1 Search): one listbox of labelled sections.
- * An empty query shows Recent, Go To and Actions; a query shows matching sessions, debounced
- * full-text TRANSCRIPT hits from the control plane's FTS index once it is 3+ chars, and the
- * destinations and actions it names. A meta-harness aggregating N machines is unusable without
+ * An empty query shows the sessions waiting for the person (#5362), Recent, Go To and Actions; a
+ * query shows matching sessions, debounced full-text TRANSCRIPT hits from the control plane's FTS
+ * index once it is 3+ chars, and the destinations and actions it names. A meta-harness aggregating N machines is unusable without
  * global search.
  */
 export function CommandPalette({ initialQuery = "", onClose, onOpenShortcuts }: {
@@ -104,10 +116,24 @@ export function CommandPalette({ initialQuery = "", onClose, onOpenShortcuts }: 
   const isMobile = useIsMobile();
   const touchOnly = useIsTouchOnly();
   const { navigate, loadSession } = useStoreActions();
-  const sessions = useStoreSelector((s) => s.sessions);
+  // Everything listed here was read as one person, so pairing again closes the palette. Opened after
+  // that, it lists nothing the store still holds from before.
+  useCredentialEpoch();
+  const [credential] = useState(deviceToken);
+  useLayoutEffect(() => {
+    if (deviceToken() !== credential) onClose();
+  });
+  const sessions = useStoreSelector((s) => sessionsReadWith(s, credential) ? s.sessions : NO_SESSIONS);
   const view = useStoreSelector((s) => s.view);
+  const reminders = useStoreSelector((s) => s.reminders);
+  const runners = useStoreSelector((s) => s.runners);
   const railPreferences = useRailPreferences();
-  const [catalogSessions, setCatalogSessions] = useState(() => new Map(sessions));
+  const catalog = usePaletteCatalog(api);
+  const snapshotLoaded = useStoreSelector((s) => s.snapshotLoaded && sessionsReadWith(s, credential));
+  // While its socket has delivered a whole inventory, the store alone says which sessions are live.
+  const currentInventory = useStoreSelector((s) => s.inventoryCurrent && sessionsReadWith(s, credential) ? s.snapshotRevision : null);
+  const storeCurrent = currentInventory !== null;
+  const listsPending = catalog === null || !snapshotLoaded;
   const [recent] = useState(() => loadRecentSessions(instanceScope));
   const [q, setQ] = useState(initialQuery);
   // The active row by key, so a section arriving above it (late transcript hits) does not move it.
@@ -142,15 +168,68 @@ export function CommandPalette({ initialQuery = "", onClose, onOpenShortcuts }: 
     }
   });
 
-  useEffect(() => {
-    let cancelled = false;
-    api.listAllSessions().then(({ sessions: allSessions }) => {
-      if (!cancelled) setCatalogSessions(new Map(allSessions.map((session) => [session.id, session])));
-    }).catch(() => {});
-    return () => { cancelled = true; };
-  }, [api]);
+  // Every session the palette can name: the store's, then those only the catalog has.
+  const known = useMemo(() => {
+    const merged = new Map(sessions);
+    for (const session of catalog?.sessions.values() ?? []) {
+      if (!merged.has(session.id) && (session.archived || !storeCurrent)) merged.set(session.id, session);
+    }
+    return merged;
+  }, [catalog, sessions, storeCurrent]);
+
+  // A whole session ID that none of those holds is asked of the server (#4240). The answer joins the
+  // list only for this query and is never handed on: this client may not hear of the session's removal,
+  // so the page that opens it reads it again, as authorized then.
+  const completeId = completeSessionId(q);
+  const lookup = useSessionIdLookup(completeId && !known.has(completeId) ? completeId : null);
+  const lookedUp = lookup.state === "found" ? lookup.session : null;
+  const listed = useMemo(() => lookedUp ? new Map(known).set(lookedUp.id, lookedUp) : known, [known, lookedUp]);
 
   const query = q.trim();
+  // The empty query's session rows are decided once, from the first whole inventory, and stand until
+  // the palette closes, also across a query typed and cleared: a number or a highlighted row keeps
+  // meaning one session whatever arrives meanwhile. Set while rendering, so no frame shows others.
+  const [home, setHome] = useState<PaletteHome | null>(null);
+  // An empty query was already shown without an inventory, so its session rows come after those shown.
+  const [waited, setWaited] = useState(false);
+  const inventory = snapshotLoaded || catalog !== null;
+  // Reminders come with the inventory. While the socket is down, a session opened from the catalog
+  // joins the store without its own, so nothing is called waiting until the next one.
+  const attention = storeCurrent && (!home || home.attentionPending)
+    ? { reminders, pins: loadKeySet(SESSION_PIN_KEY, instanceScope) } : null;
+  if (home) {
+    const extended = extendPaletteHome(home, known, attention);
+    if (extended !== home) setHome(extended);
+  } else if (query !== "") {
+    if (waited) setWaited(false);
+  } else if (inventory) {
+    setHome(capturePaletteHome({ sessions: known, recent, attention, trailing: waited }));
+  } else if (!waited) {
+    setWaited(true);
+  }
+  // An inventory after a reconnect lists live sessions only, so a row it leaves out may be archived or
+  // gone, and the catalog may be older than either. Only a new one can say, before this is painted.
+  // Rows known to be gone: removed, or left out by both lists. A list read again does not make them
+  // doubtful.
+  const [goneIds, setGoneIds] = useState<ReadonlySet<string>>(new Set());
+  const rowIds = useMemo(() => new Set(home?.sections.flatMap((section) => section.sessionIds)), [home]);
+  const rowIdsRef = useRef(rowIds);
+  rowIdsRef.current = rowIds;
+  useLayoutEffect(() => onPaletteSessionRemoved((id) => {
+    if (rowIdsRef.current.has(id)) setGoneIds((ids) => new Set(ids).add(id));
+  }), []);
+  const doubtful = () => [...rowIds].filter((id) => !known.has(id) && !goneIds.has(id));
+  useLayoutEffect(() => {
+    if (storeCurrent && doubtful().length > 0) rereadPaletteCatalog(api);
+  }, [api, currentInventory]); // eslint-disable-line react-hooks/exhaustive-deps -- once for each inventory
+  useLayoutEffect(() => {
+    // Whatever is shown as unavailable stays so, also when the socket has dropped since the inventory.
+    // A catalog just dropped above says nothing.
+    if (listsPending || cachedPaletteCatalog(api) !== catalog) return;
+    const omitted = doubtful();
+    if (omitted.length > 0) setGoneIds((ids) => new Set([...ids, ...omitted]));
+  }); // each commit: cheap, and it settles once
+
   const transcriptQuery = query.length >= TRANSCRIPT_QUERY_MIN ? query : "";
   // Debounced transcript search: each keystroke restarts the wait, and only the latest query's
   // answer is kept. A query too short to search clears the hits (the hint row says why).
@@ -240,10 +319,10 @@ export function CommandPalette({ initialQuery = "", onClose, onOpenShortcuts }: 
         keys: shortcutDisplay("shortcut-reference"),
       }]),
     ];
-    const merged = new Map(catalogSessions);
-    for (const session of sessions.values()) merged.set(session.id, session);
-    return paletteSections({ query: q, sessions: merged, recent, hits: hits.results, destinations, actions });
-  }, [catalogSessions, sessions, q, hits, railPreferences, isMobile, touchOnly, onOpenShortcuts, sessionsMode, view.name, recent]);
+    return paletteSections({ query: q, sessions: listed, home, hits: hits.results, destinations, actions,
+      context: { reminders, runnerOnline: (runnerId) => runners.get(runnerId)?.status !== "offline",
+        isGone: (id) => goneIds.has(id), listsPending } });
+  }, [listed, q, hits, railPreferences, isMobile, touchOnly, onOpenShortcuts, sessionsMode, view.name, home, reminders, runners, listsPending, goneIds]);
 
   const entries = useMemo(() => sections.flatMap((section) => section.entries), [sections]);
   const found = entries.findIndex((entry) => entry.key === activeKey);
@@ -256,7 +335,7 @@ export function CommandPalette({ initialQuery = "", onClose, onOpenShortcuts }: 
   }, [sel, listboxId]);
 
   const pick = (entry: PaletteEntry | undefined) => {
-    if (!entry) return;
+    if (!entry || entry.disabled) return;
     if (entry.kind === "action") {
       if (entry.action === "open-shortcut-reference") {
         // The reference takes the palette's place, and closing it returns to what the palette would.
@@ -266,13 +345,18 @@ export function CommandPalette({ initialQuery = "", onClose, onOpenShortcuts }: 
         return;
       }
       if (entry.action === "toggle-rail-labels") setRailLabels(!railPreferences.labels, instanceScope);
+      else if (entry.action === "open-sessions") navigate(sessionsDestination(instanceScope));
       else navigate({ name: sessionsMode === "board" ? "inbox" : "board" });
       onClose();
       return;
     }
     if (entry.view.name === "session") {
-      const session = catalogSessions.get(entry.view.id);
-      if (session) loadSession(session);
+      // Only a session listed from the catalog is loaded into the store: the store's own copy is
+      // live, and a transcript hit can name one the store has no word of yet. Asked for again here,
+      // because a row can still be on screen when its catalog expires or loses it.
+      const { id } = entry.view;
+      const session = !sessions.has(id) && known.has(id) ? cachedPaletteCatalog(api)?.sessions.get(id) : undefined;
+      if (session) loadSession(session, credential);
     }
     // "Sessions" is a destination pick, so it opens the persisted list/board mode.
     navigate(entry.view.name === "inbox" ? sessionsDestination(instanceScope) : entry.view);
@@ -290,7 +374,7 @@ export function CommandPalette({ initialQuery = "", onClose, onOpenShortcuts }: 
     onClose();
   };
 
-  const noResults = query !== "" && entries.length === 0 && !searching;
+  const noResults = query !== "" && entries.length === 0 && !searching && lookup.state !== "pending";
   let index = -1;
 
   return (
@@ -308,6 +392,12 @@ export function CommandPalette({ initialQuery = "", onClose, onOpenShortcuts }: 
             // close a popover sitting under the palette — violating the one-layer-per-press contract.
             event.stopPropagation();
             onClose();
+            return;
+          }
+          const number = paletteSessionNumber(event);
+          if (number !== null) {
+            event.preventDefault();
+            pick(entries.find((entry) => entry.number === number));
             return;
           }
           if (event.key !== "Tab") return;
@@ -357,6 +447,15 @@ export function CommandPalette({ initialQuery = "", onClose, onOpenShortcuts }: 
           )}
         </div>
         <div className="palette-results">
+          <div role="status">
+            {lookup.state === "missing" && (
+              <div className={`palette-note${noResults ? " alone" : ""}`}>
+                <SearchIcon size={ICON_SIZE} />
+                <span>No session with this ID.</span>
+              </div>
+            )}
+            {lookedUp && <span className="sr-only">Session found: {lookedUp.title || lookedUp.id}</span>}
+          </div>
           <div role="listbox" id={listboxId} aria-label="Results">
             {sections.map((section) => (
               <div key={section.id} className="palette-section" role="group" aria-labelledby={`${listboxId}-${section.id}`}>
@@ -366,6 +465,7 @@ export function CommandPalette({ initialQuery = "", onClose, onOpenShortcuts }: 
                 {section.entries.map((entry) => {
                   index += 1;
                   const i = index;
+                  const chord = entry.number === undefined || entry.disabled ? null : paletteSessionKeys(entry.number);
                   return (
                     <button
                       key={entry.key}
@@ -373,6 +473,8 @@ export function CommandPalette({ initialQuery = "", onClose, onOpenShortcuts }: 
                       id={optionId(i)}
                       role="option"
                       aria-selected={i === sel}
+                      aria-disabled={entry.disabled || undefined}
+                      aria-keyshortcuts={chord?.ariaKeys}
                       tabIndex={-1}
                       className={`palette-item${i === sel ? " on" : ""}`}
                       onMouseEnter={() => setActiveKey(entry.key)}
@@ -388,7 +490,13 @@ export function CommandPalette({ initialQuery = "", onClose, onOpenShortcuts }: 
                             </time>
                           </span>
                         )}
-                        {entry.detail && <span className="palette-detail">{entry.detail}</span>}
+                        {entry.cue || chord ? (
+                          <span className="palette-line">
+                            <span className="palette-detail">{entry.detail}</span>
+                            {entry.cue && <span className="palette-cue">{entry.cue}</span>}
+                            {chord && <kbd aria-hidden="true">{chord.keys}</kbd>}
+                          </span>
+                        ) : entry.detail && <span className="palette-detail">{entry.detail}</span>}
                         {entry.snippet && <span className="palette-detail palette-snippet">{renderSnippet(entry.snippet)}</span>}
                       </span>
                       {entry.keys && <kbd aria-hidden="true">{entry.keys}</kbd>}
@@ -405,6 +513,12 @@ export function CommandPalette({ initialQuery = "", onClose, onOpenShortcuts }: 
                 <span>Searching transcripts…</span>
               </div>
             )}
+            {!searching && lookup.state === "pending" && (
+              <div className="palette-note">
+                <Spinner decorative />
+                <span>Looking up session ID…</span>
+              </div>
+            )}
             {transcriptQueryTooShort(q) && (
               <div className="palette-note">
                 <SearchIcon size={ICON_SIZE} />
@@ -414,10 +528,17 @@ export function CommandPalette({ initialQuery = "", onClose, onOpenShortcuts }: 
           </div>
           {noResults && (
             <div className="palette-empty">
-              <p>
-                <SearchIcon size={ICON_SIZE} />
-                <span>No sessions, transcripts or pages match “{query}”.</span>
-              </p>
+              {lookup.state !== "missing" && (
+                <p>
+                  <SearchIcon size={ICON_SIZE} />
+                  {/* An ID the server could not be asked about may still exist. */}
+                  <span>
+                    {lookup.state === "unavailable"
+                      ? "Couldn't look up this ID. Nothing else matches."
+                      : `No sessions, transcripts or pages match “${query}”.`}
+                  </span>
+                </p>
+              )}
               <div className="palette-empty-actions">
                 <button type="button" className="btn sm" onClick={clearSearch}>Clear Search</button>
                 <button type="button" className="btn sm" onClick={searchArchive}>Search Archived Sessions</button>

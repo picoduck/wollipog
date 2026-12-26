@@ -542,10 +542,10 @@ States
 | --- | --- |
 | Hover | Fill steps one surface up (ghost: → `--bg-elev-2`; secondary: `--bg-elev-2` → `--bg-elev-3`). Wrapped in `@media (hover: hover)` so taps do not stick. |
 | Pressed | `--bg-elev-3` (primary: `--primary-bg-active`; danger: `--danger-bg-hover`). The secondary button's pressed fill equals its hover fill; press feedback there is the pointer, not a third gray. |
-| Selected / on (toggle buttons) | `--bg-elev-3` fill **plus a 1px `--control-outline` edge** (icon buttons: an inset edge), `aria-pressed="true"`, and an icon or label change. The edge is what separates "on" from "hovered": with one fill for both, a toggle that is on looks hovered. |
+| Selected / on (toggle buttons) | `--bg-elev-3` fill **plus a 1px `--control-outline` edge** (icon buttons: an inset edge), `aria-pressed="true"`, and an icon or label change. The edge is what separates "on" from "hovered": with one fill for both, a toggle that is on looks hovered. A menu button with a choice set (§4.7) takes the same look as `.icon-btn.is-set`, without `aria-pressed`. |
 | Focus | 2px `--focus` ring, 2px offset (§16.1). |
-| Disabled | Text `--text-faint`, fill unchanged, no hover, `cursor: not-allowed`. No opacity. A control with no fill of its own (ghost, icon button, a composer bar ghost control) rests in `--text-dim`, which `--text-faint` is only about 1.2:1 from, so its label and glyph take `--text-disabled` instead: at least 1.8:1 below rest and 3:1 on `--bg` and `--bg-elev` in every scheme. The scheme generator derives the tier, and raises a scheme's `--text-dim` rather than adding a per-component exception if it ever stops fitting. Filled controls (secondary, primary, danger) keep `--text-faint` on their fill; a ghost toggle that is on keeps its on fill and takes `--text-disabled`. In forced colors, text and edge are `GrayText`, for `disabled` and `aria-disabled="true"` alike. A disabled control that the user would reasonably expect to work shows its reason as visible text next to it (§8.6), never only in `title`. |
-| Busy | Label stays; a 14px spinner replaces the leading icon (or is prepended); the button keeps its width (`min-width` locked on press) and its normal inline padding. A button without a leading icon reserves the spinner's room at rest (below). In forced colors it keeps the enabled button ink, not `GrayText`. |
+| Disabled | Text `--text-faint`, fill unchanged, no hover, `cursor: not-allowed`. No opacity. A control with no fill of its own (ghost, icon button, a composer bar ghost control) rests in `--text-dim`, which `--text-faint` is only about 1.2:1 from, so its label and glyph take `--text-disabled` instead: at least 1.8:1 below rest and 3:1 on `--bg` and `--bg-elev` in every scheme. The scheme generator derives the tier, and raises a scheme's `--text-dim` rather than adding a per-component exception if it ever stops fitting. Filled controls (secondary, primary, danger) keep `--text-faint` on their fill; a ghost toggle that is on keeps its on fill and takes `--text-disabled`. In forced colors, text and edge, and an icon button's glyph, are `GrayText`, for `disabled` and `aria-disabled="true"` alike. A disabled control that the user would reasonably expect to work shows its reason as visible text next to it (§8.6), never only in `title`. |
+| Busy | Label stays; a 14px spinner replaces the leading icon (or is prepended); the button keeps its width (`min-width` locked on press) and its normal inline padding. A button without a leading icon reserves the spinner's room at rest (below). In forced colors it keeps the enabled button ink, not `GrayText`, and the spinner, like every spinner, draws only its arc, in `CanvasText` on a disc of `Canvas`, so it shows on any surface. |
 
 Busy is one component, `BusyButton` (`apps/web/src/components/ui/BusyButton.tsx`). It locks the
 button to the width it had just before it became busy, so the button neither grows nor moves its
@@ -735,15 +735,22 @@ Rules
   (§4.2) and its `group`; back controls read "Back to <name>". "Inbox" is retired from all copy.
 - **Search.** A rail item "Search" (Ctrl/Cmd+K) at the top of the Work group and a search icon in the
   phone app bar open the command palette; closing it returns focus to whichever opened it. The
-  palette is one listbox of labelled sections (§9.1): Recent (the last five sessions opened on this
-  device, per instance), Sessions, In Transcripts, Go To (every visible destination with its digit,
+  palette is one listbox of labelled sections (§9.1): Needs Your Input, Ready for Review, Recent (the
+  last five sessions opened on this device, per instance), Sessions, In Transcripts, Go To (every visible destination with its digit,
   then Settings and each Settings section, named by itself over "Settings") and Actions ("Switch to
   Board View" / "Switch to List View", "Show Navigation Labels" / "Hide Navigation Labels"). An empty
-  query shows Recent, Go To and Actions. A session matched by title and by transcript is one row,
+  query shows Needs Your Input, Ready for Review, Recent, Go To and Actions, without the empty ones
+  and with no session twice (#5362, below). A session matched by title and by transcript is one row,
   with the snippet as its third line. Sessions show a status dot, transcript hits a file-text icon,
   destinations their own icon. A session's second line names the status its dot shows, so a pending
-  request reads as the Sessions list says it ("Approval Required"), not as its lifecycle. A Recent
-  row trails line 1 with its last-activity time ("4m ago", `--text-faint`, tabular, §5.2). On fine
+  request reads as the Sessions list says it ("Approval Required"), not as its lifecycle. A session
+  ID (#4240, matched as §8.4's Sessions field does) lists its session first, and a whole ID's row
+  trails line 2 with "Open Session" in `--type-small` `--text-dim`, so the title keeps its width. A
+  whole ID that no list here holds is looked up on the server: found, it is that same row; otherwise
+  "No session with this ID." heads the results, or takes the no-results sentence's place when there
+  are none, the same for one that does not exist and one the person may not see. A lookup that fails
+  says neither; the no-results sentence is then "Couldn't look up this ID. Nothing else matches."
+  An empty query's session row trails line 1 with its last-activity time ("4m ago", `--text-faint`, tabular, §5.2). On fine
   pointers the field ends with an Esc keycap (§11.5), and with an empty query the footer's trailing
   end says "Transcripts are searched from 3 characters." Transcript search starts at three
   characters (a hint row says so for a one- or two-character query), keeps earlier hits until new ones arrive and shows "Searching transcripts…" meanwhile; no results
@@ -751,6 +758,35 @@ Rules
   top, `--radius-lg`, `--elev-3`, a 48px search bar, the active row in `--surface-selected` with a
   2px accent bar, and a 36px key-hint footer on fine pointers. At 760px and below it fills the
   screen with Cancel and 48px rows.
+- **Sessions waiting for you in Search (#5362).** Needs Your Input and Ready for Review take their
+  sessions and order from the Sessions list's own attention model (`sessionsNeedingYou`): pinned
+  first, then its request and result order, session by session rather than by family. A request an
+  Orchestrator owns is not the person's; archived and snoozed sessions are in neither group; a
+  session returned from Snooze is Ready for Review. A session is listed whether or not this device
+  ever opened it, and line 2 starts with its Sessions badge ("Answer Required").
+  - *Caps.* Needs Your Input shows four rows and Ready for Review three, so Recent starts on the
+    first screen at 1440×900 and 390×844. The rest are one row, "6 More in Sessions", which opens
+    Sessions. A session past the cap can still be in Recent.
+  - *Stable rows.* The rows, their order and their numbers are taken once, from the first whole
+    inventory, and stand until the palette closes, also after a query is typed and cleared. Updates
+    change only what a row says about its own session. A session answered meanwhile keeps its row,
+    which reads "Running"; an archived one reads "Archived" and still opens. One that is gone leaves
+    "Session Unavailable" in its place: disabled, without a keycap, and in `--text-dim` because its
+    words are the message (`GrayText` in forced colors). Its Enter, click and number do nothing.
+    A row whose list is still being read, or read again after a reconnect, says "Session Details Not
+    Loaded" and opens as before, unless the session is known to be gone. Its title returns with the
+    list. A session that starts waiting
+    is listed the next time the palette opens.
+  - *Offline machines.* A session whose machine is offline says so after its status ("Answer Required ·
+    Disconnected"), because its request cannot be answered until the machine is back.
+  - *Late rows.* On a cold start, session groups that arrive after other rows were shown follow Actions,
+    and an archived recent session named late goes last, under Archived, so nothing on screen moves.
+    No session is called waiting before its reminders are known, so a snoozed one never takes a row,
+    and a palette opened while the connection is down adds these groups once it is back.
+  - *Numbers.* The first six session rows open with `Ctrl+Shift+1` to `Ctrl+Shift+6` on every
+    platform (`docs/theme-and-shortcut-contract.md`). Each trails line 2 with its keycap on
+    fine pointers, so the title and time keep line 1, and carries `aria-keyshortcuts`. The numbers apply to an empty query only.
+  - Opening the palette acknowledges nothing and changes no session.
 
 ### 4.2 Page Header (Destination Pages)
 
@@ -1025,6 +1061,10 @@ A row of tools above the content they act on: search, filters, view switches and
   the number applied.
   Desktop filter menu triggers use `.filter-btn` too: they keep their field name visible and
   take `.is-set` while applied; the accessible name and removable chip include the chosen value.
+- An icon-only menu button whose menu narrows or regroups the content (Agent Skills' View Options,
+  #2138) takes `.icon-btn.is-set` while any choice is not its default: §3.1's on fill and inset edge,
+  a 1px border in forced colors, and no `aria-pressed`, since it opens a menu. Its name stays the
+  same, and its description names each such choice ("Showing Needs Attention, Group By None").
 - Archived Sessions stacks two `.toolbar` rows in its 960px page column. Search and the Show
   segmented control share the first row. Facets start the second row and Sort sits at its trailing
   edge. When the main column is narrower than 960px, the second row moves into the Filters sheet.
@@ -1523,10 +1563,21 @@ open, with a `--dur-base` transition.
 - A region may size the trigger to its surroundings (the transcript's Worked row keeps
   `--type-small` in `--text-faint` and fills its row) but keeps the chevron and its rotation.
 - Touch (§2.8): `.disclosure.inline` opts a disclosure in to a small control's target, 36px to
-  look and borrowing 4px above and below for 44px. How to Call in the New Webhook Trigger sheet
-  uses it. It is opt-in because a trigger that fills a list row (the Outbound Events rows, a tool
-  step) or sits flush on a list (the request dock's More Requests) would take its neighbour's
-  taps. Give the modifier only to a disclosure with 4px clear above and below its trigger.
+  look and borrowing 4px above and below for 44px. Every disclosure with 4px clear above and below
+  its trigger, closed and open, takes it: the About feet of settings groups, What This Needs and the
+  others in dialogs, Request Details and its like in request cards, and a section or finding head
+  such as Findings. The class goes on the trigger's parent, which may be a layout box like
+  `.review-findings-head`.
+- It is opt-in because some triggers would take a neighbour's taps, and keep their own size: one
+  that fills a row (the Outbound Events rows, a tool step, Worked, the queue's summary, New
+  Session's Options) or sits flush on a list or text, closed or open (the request dock's More
+  Requests, a machine's Not Installed agents, a Wollipog message's Details).
+- A disclosure that ends a scroll container needs 4px inside it, or the container clips the band and
+  scrolls by it: the last item of a `.request-card-body` keeps them, and the body takes them from
+  the gap above its footer. Give them to the item, not to the container's padding: a sticky line at
+  the container's edge (§13.2) stops at that padding.
+  `apps/web/e2e/disclosure-touch-targets.spec.ts` measures every inline disclosure; add a new one
+  there.
 - Replaces `.access-manual-disclosure`, `.project-location-create-disclosure` (with its `+`/`−`
   text glyph), `.runner-disclosure-chevron` and `.tl-disclosure` (with its `▸` glyph).
   `.share-disclosure` was a risk warning, not an expand and collapse; it moved to a warning Notice
@@ -1603,9 +1654,9 @@ variant by default and offers side by side as a user preference (§6.3).
   and the machine's own manager) and ⋯ **Machine Actions**; under it one §11.3 meta line, the kind
   with its icon, the host (the hostname, or the SSH target), the OS from `osLabel()` and, when
   offline, "Last seen 4m ago". It stays on one line and truncates, the host first. ⋯ holds, in
-  order, Rediscover Agents (native) or Reconnect (SSH), Find Agent Sessions… (online), Connection
-  Details…, and after a separator Delete Machine… (disabled with "Stop the runner to delete." while
-  a native runner is online); Repair Connection… replaces the first two while a native runner is
+  order, Rediscover Agents (online, native or SSH), Reconnect (SSH), Find Agent Sessions… (online),
+  Connection Details…, and after a separator Delete Machine… (disabled with "Stop the runner to
+  delete." while a native runner is online); Repair Connection… leads while a native runner is
   offline, and a viewer's ⋯ holds Connection Details… alone. On a phone the detail bar carries the
   name and the same ⋯ led by Settings…, and the body keeps the badge and the meta line. Under the
   header is at most one lifecycle notice, the first that applies (`machineNoticeKind()`): This
@@ -2168,7 +2219,7 @@ wide as the trigger and at least 280px, never narrower, so descriptions do not w
 | Switch | 32×18 track (40×24 on touch), `--radius-pill`, `--control-outline` edge; on = `--accent` track. **For settings that apply instantly.** Label is the row title, and `aria-label` matches it. Never a button that says "On"/"Off". Built by `Switch` (`.ui-switch-control`, `SettingsRows.tsx`): `SwitchRow` renders it with the row's title and description inside, so the whole row is the target, named by its title and described by its description; standalone, beside other controls in a row, it is the bare track, named by its `label` or `aria-labelledby`, with the 44px coarse-pointer hit area. |
 | ChoiceRow | One component for radio cards, member checklists, instance pickers: leading control, title, one-line description, trailing meta; selected = `--surface-selected` + accent control; hover distinct. Markers align in one column. **Selection follows the checked input**: the row's selected look and its `aria-checked` (or `:checked`) come from one value, so the look never disagrees with what is announced. Built by `ChoiceRows` (`.choice-rows`; `multiple` for checkboxes) over `ChoiceRow` (`.choice-row`, a `<label>` around a native radio or checkbox): the marker sits on the title's first line, the description is one ellipsized line on desktop and at most two on phones (full text in the tooltip and the accessible description), and rows are `--row-h` tall at least (40px, 48px coarse). A refused choice passes `error`: a §8.5 field error (`.field-error`) in the second line's place, the input `aria-invalid` and described by it. A row with one control of its own (Choose Another Account's Sign In) passes `action`: the row becomes a `div` holding its `<label>` (`.choice-row-main`) and the control (`.choice-row-action`) beside it, because a label may hold no second control, so pressing it never checks the row. An unavailable row keeps its size, reads faint, shows its reason in place of the description, and is `aria-disabled` rather than `disabled`, so arrows still reach it and announce the reason while selection is refused. `ChoiceList` (`.choice-list`) is the compact form: radio rows with a trailing value and no description, for pickers inside sheets. A list beside a detail (Import from Git's skills beside their files) passes `show`: the marker becomes a target of its own, the rest of the row is a button that shows the row without changing its marker, the fill follows the row shown (`aria-current`), and the meta moves onto the title's line so the description has the row's width. |
 | ChoiceTiles | Equal tiles for a few short presets whose second line is the reason to pick one: Snooze's presets, each with the time it resolves to (#2181). A `radiogroup` of `radio` buttons, three across and two on a phone, each at least `--row-h` (48px on a phone); the label (`--type-body-strong`) is the tile's name and its detail (`--type-small`, `--text-dim`) its description. Selected is the choice row's `--surface-selected` with a trailing 16px accent check; arrows move and select. An unavailable tile stays reachable, reads faint and says why in its detail. `onChange` reports whether a pointer chose the tile, so a tile that reveals a field (Custom…) moves focus there only for a pointer. In a form, `onEnter` makes Enter on a tile answer as on a native radio, and `onType` takes a typed character to the free-text choice: Snooze submits a preset on Enter, and typing on any tile chooses Custom… with the character in its field. Built by `ChoiceTiles` (`.choice-tiles`, `.choice-tile`). |
-| Search field | An `.input-affix` text field with a 14px `Search` prefix, always open and one width: focusing or typing never resizes it or moves what sits beside it. Its placeholder names what it searches and its tooltip what it matches. Sessions' (#2200, `SessionsSearchField`) ends the tab row's tools: 240px, 200px in the compact tier, and on a phone the app bar's Search mode, the bar's whole width beside Cancel (#2211); placeholder "Search sessions", tooltip "Searches titles, agents, projects and the latest message.", a `/` keycap suffix on fine pointers (§11.5, §16.2). Escape clears it; Enter moves focus to the first result. While it holds a query the tab counts follow the results (§10.1), the preview follows the first result when the selected session leaves them, and a query with none shows No Matches (§12.2). Files' Go to File (#2852, `FilesPanel.tsx`) is the Files tool's toolbar (§4.9): placeholder "Go to file", the Ctrl/⌘+P keycap suffix on fine pointers and a Clear button once it has text. It is a `combobox` over a `listbox` of the runner's bounded search, files only, matched fuzzily (#1263: the query's letters in order, so "sdtsx" finds `SessionDetail.tsx`): dense rows (§5.2) with the name, its folder in `--type-small` `--text-dim` and each matched run underlined, git-changed and recently opened files first when their match is clean (each matched run starts a word or is three or more letters of the name, so a scattered coincidence never tops a stronger match), then the best match (word starts, runs and the file name count most), under a count line ("4 matches in wollipog"; when the runner truncated, "Showing the best matches only. Type more to narrow them.", or "The workspace is too large to search in full, so some files may be missing." when its traversal cap cut the walk, or an older runner's "Showing the first matches only. Type more to narrow them."). The composer's @ picker (#4129) matches the same way with folders included, ranked by the same scorer without the changed and recent lift, underlines every matched character, and names the cap that cut a truncated answer ("Showing the best matches only. Type more to narrow them." or "The workspace is too large to search in full, so some matches may be missing."); against an older runner it keeps substring results and "More matches exist. Keep typing to narrow them." Up and Down move the active row, Enter opens it, Escape clears the field and then follows the panel's ladder. Ctrl/⌘+P opens the panel on Files when needed, never closes it, and focuses the field. An open file adds one more `.toolbar` row under it that never wraps (#2853): Go to Symbol, an `.input-affix` with a 14px `Locate` prefix that takes the row's remaining width (source only, never on rendered Markdown, whose Preview and Source `.seg.sm` leads the row; in a panel narrower than its 400px default those options show only their `Eye` and `Code` icons, keeping their names, and the placeholder shortens to "Symbol", so the field still shows it whole, #2913), then Attach to Prompt, Copy Link and the ⋯ File Actions menu as `.icon-btn.sm`. Enter submits; once a target is set, Clear Target is an `.icon-btn.sm` inside the field, so nothing moves. A symbol the file lacks is the field's `FieldError` under the row ("No symbol named “calculateTax” in this file."). File Actions lists Open in each editor found (or Open in Editor…, unavailable with its reason, "No editor found on Studio Mac."), Copy Path and, for a changed file, Show Changes in Review. Under the path a §11.3 meta line gives the language, line count, size and git state, and source renders as lines through the diff's highlighter in `.codeview`, which scrolls sideways only, with sticky line numbers. |
+| Search field | An `.input-affix` text field with a 14px `Search` prefix, always open and one width: focusing or typing never resizes it or moves what sits beside it. Its placeholder names what it searches and its tooltip what it matches. Sessions' (#2200, `SessionsSearchField`) ends the tab row's tools: 240px, 200px in the compact tier, and on a phone the app bar's Search mode, the bar's whole width beside Cancel (#2211); placeholder "Search sessions", tooltip "Searches titles, agents, projects, session IDs and the latest message.", a `/` keycap suffix on fine pointers (§11.5, §16.2). A session ID, whole or from six characters after `s_`, matches as pasted (any case, with or without `s_`, inside quotes or backticks) and its row leads the list on its own, above a parent that also matches; typing or pasting one that names a single session here selects it too, so the preview and Enter act on it, while a later update never moves the selection (#4240). Escape clears it; Enter moves focus to the first result. While it holds a query the tab counts follow the results (§10.1), the preview follows the first result when the selected session leaves them, and a query with none shows No Matches (§12.2). Files' Go to File (#2852, `FilesPanel.tsx`) is the Files tool's toolbar (§4.9): placeholder "Go to file", the Ctrl/⌘+P keycap suffix on fine pointers and a Clear button once it has text. It is a `combobox` over a `listbox` of the runner's bounded search, files only, matched fuzzily (#1263: the query's letters in order, so "sdtsx" finds `SessionDetail.tsx`): dense rows (§5.2) with the name, its folder in `--type-small` `--text-dim` and each matched run underlined, git-changed and recently opened files first when their match is clean (each matched run starts a word or is three or more letters of the name, so a scattered coincidence never tops a stronger match), then the best match (word starts, runs and the file name count most), under a count line ("4 matches in wollipog"; when the runner truncated, "Showing the best matches only. Type more to narrow them.", or "The workspace is too large to search in full, so some files may be missing." when its traversal cap cut the walk, or an older runner's "Showing the first matches only. Type more to narrow them."). The composer's @ picker (#4129) matches the same way with folders included, ranked by the same scorer without the changed and recent lift, underlines every matched character, and names the cap that cut a truncated answer ("Showing the best matches only. Type more to narrow them." or "The workspace is too large to search in full, so some matches may be missing."); against an older runner it keeps substring results and "More matches exist. Keep typing to narrow them." Up and Down move the active row, Enter opens it, Escape clears the field and then follows the panel's ladder. Ctrl/⌘+P opens the panel on Files when needed, never closes it, and focuses the field. An open file adds one more `.toolbar` row under it that never wraps (#2853): Go to Symbol, an `.input-affix` with a 14px `Locate` prefix that takes the row's remaining width (source only, never on rendered Markdown, whose Preview and Source `.seg.sm` leads the row; in a panel narrower than its 400px default those options show only their `Eye` and `Code` icons, keeping their names, and the placeholder shortens to "Symbol", so the field still shows it whole, #2913), then Attach to Prompt, Copy Link and the ⋯ File Actions menu as `.icon-btn.sm`. Enter submits; once a target is set, Clear Target is an `.icon-btn.sm` inside the field, so nothing moves. A symbol the file lacks is the field's `FieldError` under the row ("No symbol named “calculateTax” in this file."). File Actions lists Open in each editor found (or Open in Editor…, unavailable with its reason, "No editor found on Studio Mac."), Copy Path and, for a changed file, Show Changes in Review. Under the path a §11.3 meta line gives the language, line count, size and git state, and source renders as lines through the diff's highlighter in `.codeview`, which scrolls sideways only, with sticky line numbers. |
 | File picker | A dropzone row: icon, "Drop files here or", `.btn.sm` "Choose Folder…". Never the native "Choose Files / No file chosen". |
 | Number with unit | `.w-xs` input with the unit as a suffix inside the field ("30 s"). The field's end padding is the 12px inset, the unit as drawn and a 4px gap: `affixSuffixRef` on the unit measures it into `--affix-suffix-w` (2em until measured, #3185), because the unit is set in the row's type and the system face, not the field's. A number input with a unit has no spin buttons, whose room would cost a digit; the arrow keys still step it. |
 
@@ -2531,7 +2582,7 @@ Examples: List / Board, Active / Snoozed, Theme, Unified / Split diff.
 | Provider account | Signed In: success (inline) · Sign-In Required: warning · Signing In: info (pulse) · Signed Out, Status Unknown: neutral · Not Added: neutral (hollow dot; a new account's sign-in ended because the account is already on the machine, #2996) |
 | Usage (provider availability) | Available: success · Approaching Limit (under 25% of a window left), On Pace to Run Out (the provider warns with 25% or more left), Usage Warning (the provider warns about a window with no percentage): warning · Temporarily Unavailable: danger |
 | Usage daily budget (`usageBudget`, Usage and Cost's By Person, #3013) | Budget Reached: warning, once a person's spend today (settled plus the estimate for their running turns, as the daily-budget gate counts it) is at or over the per-person daily budget. Below it there is no badge; the Today cell's meter shows the level. |
-| Agent on a machine (`agent`, `agentStatus()`, #2990: the machine's agent rows, Agent Details and Set Up This Machine) | Ready: success (inline) · Not Installed: neutral (hollow dot) · Sign-In Required, Update Required, Approval Required: warning · Unavailable: danger · Ready When Last Seen: neutral (hollow dot; a ready agent on a machine that is not online). One per agent, the most limiting first; the machine's Update Required, Approval Required and Sign-In Required roll up from it. |
+| Agent on a machine (`agent`, `agentStatus()`, #2990: the machine's agent rows, Agent Details and Set Up This Machine) | Ready: success (inline) · Not Installed: neutral (hollow dot) · Sign-In Required, Update Required, Approval Required: warning · Unavailable: danger · Ready When Last Seen: neutral (hollow dot; a ready agent on a machine that is not online) · Checking Again (#5369): info (pulse, inline; in place of Ready while a check that got no answer is repeated; the agent stays usable). One per agent, the most limiting first; the machine's Update Required, Approval Required and Sign-In Required roll up from it. |
 | Terminal tab (`shell`, #2864) | Exited: neutral · Reconnecting: info. Rendered as the inline badge after the tab's label; a running shell has none. |
 | Transcript share link | Active: success · Expired, Revoked: neutral. Rendered as the inline badge on Share Transcript's link rows. |
 | Pull request | Open, Draft, Merged and Closed are **facts**: row meta with the Git icon, not status badges. |
@@ -2666,9 +2717,36 @@ success check on the chosen ones, free text in quotes, and one faint sentence sa
 relative to the viewer (#2527): "you" only when the viewer answered, otherwise their display name
 from the organization directory, or "another member" when it has none, never a raw user id. The
 runner records the answering member's user id as `answeredByUserId` on that exact
-`question_resolved` (protocol 205). The row reads "Answered at …" until the viewer's identity is
-loaded, and in a shared organization for an answer an older runner or control plane recorded
-without a member; a single-member installation reads "you" either way. Governance decision rows
+`question_resolved` (protocol 205). The control plane keeps its own record of which member's answer
+it sent for each logged question (`question_answerers`). It decides each resolution once, when it
+first stores it, and removes the runner's value wherever the two disagree or no record exists
+(#2605), so the row never names a member on the runner's word alone. A named member sent an answer
+to that exact question before the resolution was stored, and no other answer the control plane
+counted for that occurrence came from anyone else. Four kinds of answer are sent without being
+counted there: one by a member or a policy to a blocking question, when a later question with the
+same request id that has not arrived yet receives it; one to a runner's async card that carries a
+blocking question's recovery id, when the runner uses it for that question; one given before the
+control plane kept that record, when it has no audit entry and its question was not stored by then;
+and one by a policy before then, when its question was no longer stored. The first two need a
+dishonest runner, and in the last two an honest one names the member only if it used their answer.
+The control plane also cannot tell which logged resolution the runner produced from that answer, or
+when it really logged it, so a dishonest runner can attach the name of a member who did answer to
+its own resolution of that same question; and when the runner has asked the same question again
+without that having arrived yet, an answer counts for the asking the control plane has, so its
+member can be named on that earlier one. Names do not survive a replaced history: Reprocess, or an
+upgrade that changes the history epoch, makes the session's earlier answers neutral for good, and a
+fork names nobody for the answers it inherits. The row reads "Answered at …" until the viewer's
+identity is loaded, and in a shared organization for an answer without a proven member: one of
+those, one from an older runner or control plane, one to a question stored, or with a request id
+answered in that session, before the control plane kept that record, one to a question that two
+members, or a member and a policy or parent session, answered, counting every time it was asked
+under the same occurrence and even when the first answer failed, one to a question recovered after a
+provider restart when its recovery id does not point at that exact stored question, or to any
+question with its request id after that when another member answers it, one sent while the session's
+history was still loading or interrupted by a crash of the control plane as it was sent, or one in a
+history preview, which is read before the history is stored and checked; a single-member
+installation reads "you" for any of these that has an answer summary, and "Answered at …" for one
+with neither a summary nor a member. Governance decision rows
 follow the same rule ("Approved by You", "Denied by Grace Hopper", "Approved by Another Member"),
 and their Decided By fact names the member the same way. The answer is the content-safe
 summary the control plane sends with it, which the runner records as `answers` on that request's
@@ -3531,7 +3609,14 @@ follows these rules so it never crowds out the conversation it asks about:
   that can't show its evidence is `.ev-blocked` in place of the picture: `ShieldX` "Doesn't Match",
   `CircleAlert` "Can't Load" (with Retry when trying again can help) or "Can't Show", in danger
   ink; `LockKeyhole` "Not Shown" in neutral ink on a plain-HTTP page. A blocked tile has no mark,
-  no link and no viewer target. A link-only item has `a.btn.sm` **Open Link**, and its mark stays
+  no link and no viewer target. A link-only item whose link can't be opened is the same tile with
+  `CircleAlert` "Unavailable" and its reason once (#1329): in the panel's frame, "The link carries no
+  authorization." or "The link has expired."; in the dock, whose tiles keep one height, under the
+  name as "No authorization." or "Link expired." The foot-note, always in view (in the panel it
+  sticks above the buttons), then says how many and what to do ("2 of 4 evidence items are
+  unavailable. Deny this request and ask for a new capture."), and the progress line counts them; no
+  notice pushes the tiles down. A phone's strip holding one has three columns, so the word fits its
+  frame. An open card judges links again as each expires, and drops that item's mark. A link-only item has `a.btn.sm` **Open Link**, and its mark stays
   disabled until that link was opened in this browser (kept per occurrence, like the marks). The
   footer's foot-note always says why Approve is off: "Review 3 more to approve.", "Can't approve
   until every item can be reviewed." or "Approve needs HTTPS or localhost. Deny works from here."
@@ -3646,12 +3731,23 @@ follows these rules so it never crowds out the conversation it asks about:
   Options. The field is labelled "Something Else" in a dim small line above it, where a phone's
   width never cuts it short. It is a `textarea` that wraps and grows to six lines, then scrolls itself. Its `enterkeyhint`
   is Next or Send, Enter moves on as on the line field, and Shift+Enter starts a line. The mic
-  (as the composer bar's, #2193) dictates into it. Dictation ends with its mic: on Next, Back or
-  sending, on choosing an offered option, and when the runner goes offline. The usage triggers step
+  (as the composer bar's, #2193) dictates into it. Next or Send while it listens ends the recording
+  and stays on the question, so the answer can be read first. Dictation also ends with its mic: on
+  Back, on choosing an offered option, and when the runner goes offline. The usage triggers step
   aside to leave the keyboard room. An answer with a format of its own (an email, a number, a date)
   keeps the card's field and its keyboard. So does every question of a request with a secret: a
   secret typed on the card lives in its memory alone, and Answer Mode takes the card off the dock.
   Fine pointers are unchanged.
+- **A touch phone types a words-only question in the composer too.** A question with no options
+  that asks for words (no secret, no format of its own) has the same `.question-handoff` button on
+  the card instead of a field, named by the question. Tapping it opens Answer Mode on the growing
+  field, which is labelled by the question alone with no "Something Else" line. The head's toggle is
+  **Show Question** / **Hide Question**: there are no options, so it opens the clamped question
+  whole with its context. Everything else (Enter and Shift+Enter, the mic, the usage triggers
+  stepping aside, and the secret and format exceptions) is as for Something Else. The handoff takes
+  the whole request to Answer Mode, whose line has no date picker or email keyboard, so a request
+  that also asks for a formatted answer (a date, an email, a number) keeps its words-only questions
+  on the card.
 
 ### 13.3 Page Banner
 
@@ -3721,6 +3817,7 @@ so it is the Restart to Install Update confirmation (§13.1), never a banner or 
 | --- | --- |
 | Rail | Bottom tab bar, 56px + safe area, **labeled** (24px icon + 11px label). Default slots: Sessions, Assistants, Projects, Connections, More. Active: accent icon and label plus a tinted pill behind the icon (not a bar below it). `phoneBarViews()` in `rail-preferences.ts` is the one source for the slots: an optional per-instance `phoneBar` list replaces the default, and a hidden slot is filled in place by the next visible destination in rail order. From 600px the tabs keep a 480px centered measure. |
 | More | A real bottom sheet with a scrim and a 48px "More" title row over a 1px `--border` hairline; rows 48px with icons; the title and the rows' content start at the 16px gutter, as in every menu sheet; Settings last after a full-width separator. It holds every other visible destination in rail order. A tap opens it focused on the sheet itself, with no ring; closing it hands focus back to More only from the keyboard (Escape, or Enter on a row). At 420px tall and below the rows form two columns, so every row fits a 568×320 screen. While a destination in the sheet needs the user, the More tab carries one mark for them all (§11.4). |
+| Shell | Fills the screen and never moves: panes scroll, the document does not. On a phone or a touch screen the body is pinned while the shell is shown, because an installed Android app can report a document taller than its window. |
 | App bar | 48px: ‹ Back (on detail routes) or nothing, title 16/600 (truncates), trailing icons (search, primary `+`, ⋯), in that order to the eye and to Tab. The `+` is an `.icon-btn` like Search, never a filled primary: transparent at rest, `--text-dim`, named and titled by the primary's label. Icons are 36px visual with 44px hit areas, as in the settled phone session header. No page description. |
 | Page header actions | Primary as `+` icon (accessible name "New Skill"), all others in ⋯ sheet. |
 | Master-detail | Two routes (§6.2). |
@@ -3735,7 +3832,9 @@ so it is the Restart to Install Update confirmation (§13.1), never a banner or 
 | Request dock | Mobile session questions start as a 44px strip. Expand Request opens full reading mode directly; Collapse Question returns to the strip (#3308). Other compact cards cap at 50% of the chat column (60% in a landscape column under 480px, #2828), 40% while the software keyboard is open; its body scrolls, and it shrinks to the 44px strip while reading back (§13.2). An explicitly expanded question or workflow decision takes the whole column instead, keyboard or not, with Collapse Question or Collapse Decision in its head line (#2786, #2874). A press on a docked card's button, row or label while a text field has focus (the card's own, or the composer) keeps that field focused until the click lands (`holdFieldFocus`, #2205, #2675), so the cap never changes between press and click and the tap lands where it was aimed. |
 | Keyboard hints | Hidden (`pointer: coarse`). |
 | Live usage | The composer bar seats the context ring and the session cost before the mic as two borderless ghost `ComposerButton` triggers (§3.1, #2174), `--composer-ctl` tall, in `--type-small` and `--text-dim`, each opening its popover. Below 760px, or in a composer column narrower than 40rem (640px at the default text size) at any width, they leave the bar so it never wraps, and Model Settings opens with a Session Usage group at the top: Context Window (ring, percentage and "72K of 200K") and Session Cost. Each is a row named by its label that opens its trigger's breakdown in Model Settings' place, as a dialog pushes onto a sheet (§7.5): the title row names the breakdown and gains Back, Escape returns to the choices with focus on the row, and the next Escape closes Model Settings (#2447). Where Model Settings cannot open (an agent with nothing to configure, or a person who may not change it), they take their own right-aligned row above the bar instead, hidden while a phone composer is collapsed. Answer Mode, which replaces the bar, carries the two triggers beside Submit, or on their own row above its buttons in a narrow column. A session with no usage yet shows neither (#2166). |
-| Dictation | The mic is a ghost square `ComposerButton`, named "Dictate", with a 44px hit area on touch like every bar control. A tap starts dictation and the next tap stops it; a press held 400ms or longer is push-to-talk and stops on release; Enter or Space on the focused mic toggles it, and Escape in the composer or Send ends it. While it listens the mic wears the pressed toggle (§3.1) and is named "Stop Dictating", and the bar's left group becomes a `role="status"` strip: an 8px `--red` dot (still under reduced motion), "Listening…", an mm:ss timer, words not yet final in `--text-faint`, and "Tap the mic to stop" ("Release to stop" while held). The hint outranks the unsettled words: in a strip narrower than 20rem (a phone) the words stay out, and below 15rem the hint does too. The mic is disabled with the composer (#2154), and a composer that becomes blocked stops listening (#2193). |
+| Dictation | The mic is a ghost square `ComposerButton`, named "Dictate", with a 44px hit area on touch like every bar control. A tap starts dictation and the next tap stops it; a press held 400ms or longer is push-to-talk and stops on release; Enter or Space on the focused mic toggles it, and Escape in the composer ends it. Send ends it too, without sending: the text arrives a moment later, to be read first. While it listens the mic wears the pressed toggle (§3.1) and is named "Stop Dictating", and the bar's left group becomes a `role="status"` strip: an 8px `--red` dot (still under reduced motion), "Listening…", an mm:ss timer, the words so far in `--text-faint`, "Tap mic to stop" ("Release to stop" while held), and Discard Dictation, a small ghost ✕. After the stop the strip shows a spinner and "Cleaning Up…" until the text is in the draft, and the draft stays editable. The hint outranks the words so far: in a strip narrower than 20rem (a phone) the words stay out, and below 15rem the hint does too. The mic is disabled with the composer (#2154), and a composer that becomes blocked stops listening (#2193). See [Voice Dictation](./voice-dictation.md). |
+| Dictation Unavailable | The mic never disappears. When it can't record it is the crossed-out `MicOffIcon` in `--red`, also under the pointer, named "Dictation Unavailable". A press never records: it opens a popover with one sentence saying why, and Open Settings (no OpenRouter key) or Try Again (a blocked or missing microphone). A key saved or removed elsewhere is noticed when the window regains focus, and a saved one also when the popover opens. A press before the settings are read shows "Starting…" and opens the microphone only once a key is known; otherwise a toast says why nothing was recorded. |
+| Dictation Notices | Text that can't simply arrive becomes a toast, never a silent loss. A failed recording is kept behind Try Again until the toast is dismissed. Text whose draft is gone shows "Dictation Ready" with Insert into Message and Copy. |
 | Fixed bottom layers | Every bottom-anchored surface (right panel sheet, shell dock, composer) follows the same `:has(textarea:focus)` rule as the rail so nothing shows through. |
 | Gutter | `--page-gutter: 16px`. Centered columns use `max(var(--space-3), (100% - max) / 2)` so content never touches the screen edge. |
 
@@ -3773,6 +3872,9 @@ so it is the Restart to Install Update confirmation (§13.1), never a banner or 
   Restore Panel returns to the overlay (§4.9). Phones keep their full-screen panel.
 
 ### 15.3 Touch on Any Width
+
+A touch screen wide enough for the rail but at most 700px tall (a phone in landscape) keeps the rail's
+48px items and scrolls the rail itself, so every destination and Settings stay reachable.
 
 User messages containing text keep an always-visible **Copy Message** icon button on touch
 screens. It sits in a row immediately below the bubble, with space for the shared 44px touch

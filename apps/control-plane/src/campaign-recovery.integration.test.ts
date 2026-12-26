@@ -910,8 +910,8 @@ test("same-millisecond replacement decisions supersede stale denied recovery", a
   } finally { h.db.close(); }
 });
 
-function completedPrFixture() {
-  const h = fixture(), now = Date.now();
+function completedPrFixture(budgetAuthority?: CampaignBudgetAuthority) {
+  const h = fixture(budgetAuthority), now = Date.now();
   const plan = h.db.campaignWorkLedger.recordPlan("root", "root", { items: [{ key: "original:2938",
     issue: { repository: "picoduck/wollipog", number: 2938 } }], planComplete: true }, now);
   assert.ok(plan.ok);
@@ -933,7 +933,7 @@ function completedPrFixture() {
 }
 
 test("owner API restores the original requester separately and retains worktree and review history", async () => {
-  const h = completedPrFixture();
+  const h = completedPrFixture({ version: 1, accounting: "managed_workers_only", unpriced: "stop", costUsd: 90, toolCalls: 300, concurrency: 3 });
   const app = Fastify();
   let principal: AuthPrincipal = { ...h.identity, kind: "human", actorId: h.identity.userId };
   registerCampaignRecoveryExtensionRoutes(app, { db: h.db, requestPrincipal: () => principal });
@@ -996,6 +996,13 @@ test("owner API restores the original requester separately and retains worktree 
       { ...worktree, pullRequest: { ...worktree.pullRequest, mergeQueue: { position: 1 } } }]));
     assert.equal(recoveryExtensionContext(h.db, "root", record, Date.now())!.binding, context.binding,
       "routine reconciliation metadata does not change authority or worktree identity");
+    const root = h.db.getSession("root")!;
+    const increased = h.svc.increaseCampaignBudget("root", { costUsd: 120, basis: { generation: root.campaignAllocation!.generation,
+      revision: root.campaignAllocation!.revision, policyRevision: root.parentControlPolicy!.revision,
+      ceilingRevision: h.db.campaignBudgets.view("root")!.ceilingRevision! } }, { ...h.identity, kind: "human", actorId: h.identity.userId });
+    assert.ok(increased.ok, increased.error ?? "refused");
+    assert.equal(recoveryExtensionContext(h.db, "root", record, Date.now())!.binding, context.binding,
+      "nor does the owner increasing the campaign's limits");
     h.db.raw().prepare("UPDATE sessions SET worktrees=? WHERE id='child'").run(JSON.stringify([worktree]));
     h.recovery.maintain(Date.now());
     assert.equal(h.db.campaignRecovery.activeRecords("root")[0]!.attempts, 5);

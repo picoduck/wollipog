@@ -20,6 +20,9 @@ async function bounded(promise, ms, label) {
   } finally { clearTimeout(timer); }
 }
 
+export const ELECTION_TEST = "the exclusive successor elects one winner across real runner processes";
+export const HUNG_READINESS_TEST = "successor election bounds a hung readiness phase and reaps owned contenders";
+
 async function killOwnedTree(current) {
   if (current.exitCode !== null || current.signalCode !== null || !current.pid) return;
   if (process.platform === "win32") {
@@ -39,7 +42,7 @@ async function killOwnedTree(current) {
 // read from disk: detached contenders can outlive it, and PIDs can be reused.
 export async function runFocusedValidation({
   cwd, args, env = process.env, outerMs = 45_000, cleanupMs = 5_000,
-  onOutput = () => {}, terminate = killOwnedTree, removeRoot = rmSync,
+  onOutput = () => {}, terminate = killOwnedTree, removeRoot = rmSync, tests = [ELECTION_TEST],
 }) {
   const fixtureParent = mkdtempSync(join(tmpdir(), "wollipog-successor-load-fixtures-"));
   let failure;
@@ -65,8 +68,10 @@ export async function runFocusedValidation({
     if (spawnFailure) throw spawnFailure;
     if (status.code !== 0) throw new Error(`focused validation exit=${status.code} signal=${status.signal}`);
     const lines = output.split(/\r?\n/);
-    assert.ok(lines.some((line) => /^ok \d+ - the exclusive successor elects one winner across real runner processes$/.test(line)), "the exact focused test must run");
-    for (const expected of ["# tests 1", "# pass 1", "# fail 0", "# cancelled 0", "# skipped 0"]) {
+    for (const name of tests) {
+      assert.equal(lines.filter((line) => /^ok \d+ - (.*)$/.exec(line)?.[1] === name).length, 1, `the exact focused test must run: ${name}`);
+    }
+    for (const expected of [`# tests ${tests.length}`, `# pass ${tests.length}`, "# fail 0", "# cancelled 0", "# skipped 0"]) {
       assert.ok(lines.includes(expected), `unexpected focused result: ${expected}`);
     }
   } catch (error) { failure = error; }

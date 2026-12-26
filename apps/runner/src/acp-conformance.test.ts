@@ -1,12 +1,15 @@
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { PassThrough } from "node:stream";
 import { fileURLToPath } from "node:url";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import type { AgentCapabilities, SessionConfig, SessionEventPayload } from "@wollipog/protocol";
-import { AcpClient, isAgentAuthRequiredError } from "./acp.js";
+import { AcpClient, isAgentAuthRequiredError, terminalOutputDelta } from "./acp.js";
 import { negotiateAcpInitialize } from "./acp-contract.js";
+import { withoutSignedQueries } from "./tool-event-redaction.js";
 import { AcpDriver } from "./drivers/acp-driver.js";
 import type { DriverOptions } from "./drivers/driver.js";
 import { CLAUDE_AGENT_ACP_ORCHESTRATOR_VERSION } from "./orchestrator-preset.js";
@@ -1129,6 +1132,473 @@ test("mock ACP agent maps a referenced terminal once and suppresses agent-embedd
       await new Promise<void>((resolve) => setTimeout(resolve, 250));
       await rm(cwd, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     }
+  }
+});
+
+/** A client with one terminal that prints what each step says, and everything recorded about it. */
+function terminalClient(t: TestContext) {
+  const recorded: SessionEventPayload[] = [];
+  const client = new AcpClient(
+    { command: process.execPath, args: [fileURLToPath(new URL("../../mock-agent/index.mjs", import.meta.url))], cwd: process.cwd(), env: {} },
+    { onEvent: (event) => recorded.push(withoutSignedQueries(event)), onStderr: () => undefined, onExit: () => undefined },
+  );
+  t.after(() => client.dispose());
+  const inner = client as any;
+  const service = inner.terminals;
+  let pipes: PassThrough[] = [];
+  let child = new EventEmitter();
+  inner.sessionId = "s";
+  service.fs = { directory: async () => process.cwd() };
+  service.endTree = () => undefined;
+  service.spawn = () => Object.assign(child, { stdin: new PassThrough(), stdout: pipes[0], stderr: pipes[1] });
+  const settled = () => new Promise((resolve) => setImmediate(resolve));
+  let terminalId = "";
+  return {
+    /** Start over with a new terminal that keeps the last `limit` bytes, without starting another provider. */
+    async start(limit = 100_000) {
+      recorded.length = 0;
+      inner.partlyReadLinks = [];
+      await this.restart(limit);
+    },
+    /** The same, in a session that goes on. */
+    async restart(limit = 100_000) {
+      service.terminals.clear();
+      inner.terminalEventOutput.clear();
+      pipes = [new PassThrough(), new PassThrough()];
+      child = new EventEmitter();
+      ({ terminalId } = await service.create({ sessionId: "s", command: process.execPath, cwd: process.cwd(), outputByteLimit: limit }));
+    },
+    inner,
+    /** Where the output holds queries that may be signed. */
+    parts: (): unknown[] => service.terminals.get(terminalId).signedParts,
+    async print(text: string, stream = 0) { pipes[stream]!.write(text); await settled(); },
+    /** The command and everything it started have ended. */
+    async end() { for (const pipe of pipes) pipe.end(); await settled(); child.emit("exit", 0, null); child.emit("close", 0, null); await settled(); },
+    /** The command ended, but something it started still holds its pipes. */
+    async exit() { child.emit("exit", 0, null); await service.wait("s", terminalId); },
+    update(text?: string, options: { status?: string; reference?: boolean } = {}) {
+      inner.handleUpdate({ sessionId: "s", update: { sessionUpdate: "tool_call_update", toolCallId: "tc", status: options.status ?? "completed", content: [
+        ...(text === undefined ? [] : [{ type: "content", content: { type: "text", text } }]),
+        ...(options.reference === false ? [] : [{ type: "terminal", terminalId }])] } });
+    },
+    /** A tool call's first event or an update of it, which names no terminal. */
+    call(sessionUpdate: "tool_call" | "tool_call_update", said: { title?: string; content?: unknown[]; status?: string }) {
+      inner.handleUpdate({ sessionId: "s", update: { sessionUpdate, toolCallId: "tc", status: "completed", ...said } });
+      const event = recorded.filter(({ kind }) => kind === sessionUpdate).at(-1) as { title?: string; text?: string };
+      return { title: event.title, text: event.text };
+    },
+    read: async (): Promise<string> => (await inner.handleTerminalOutput({ sessionId: "s", terminalId })).output,
+    release: async () => { await inner.handleTerminalRelease({ sessionId: "s", terminalId }); },
+    events: () => recorded,
+    output: () => recorded.flatMap((event) => event.kind === "command_output" ? [event.text] : []).join(""),
+    toolTexts: () => recorded.flatMap((event) => event.kind === "tool_call_update"
+      ? [(event.text ?? "").replace(/\n?\[terminal\]$/u, "")] : []),
+  };
+}
+
+// A signed link is a credential. This one is made up and nothing fetches it.
+const AT = "https://made-up-bucket.example/shot.png?";
+const SIGNED_LINK = `${AT}versionId=made-up%2F1&X-Amz-Credential=made-up%2F20260102&X-Amz-Signature=made0up0secret`;
+const TRUNCATED = "[terminal output truncated]\n";
+
+test("terminal output is stored without a signed link's query, wherever it is read or cut (#1329)", async (t) => {
+  const terminal = terminalClient(t);
+  const output = `got ${SIGNED_LINK} and\nmore`;
+  for (let cut = 1; cut < output.length; cut += 3) {
+    await terminal.start();
+    for (const piece of [output.slice(0, cut), output.slice(cut, cut + 9), output.slice(cut + 9)]) {
+      await terminal.print(piece);
+      terminal.update();
+    }
+    assert.equal(terminal.output(), `got ${AT}[redacted] and\nmore`, `read at ${cut}`);
+    await terminal.start(output.length - cut);
+    await terminal.print(output);
+    terminal.update();
+    assert.doesNotMatch(terminal.output(), /secret|made-up%2F/u, `start lost at ${cut}`);
+    assert.ok(terminal.output().endsWith(" and\nmore".slice(cut - output.length)));
+  }
+  // The other stream prints in the middle of the link.
+  await terminal.start();
+  await terminal.print(SIGNED_LINK.slice(0, -6));
+  await terminal.print("warning\n", 1);
+  await terminal.print(`${SIGNED_LINK.slice(-6)} end`);
+  terminal.update();
+  assert.equal(terminal.output(), `${AT}[redacted]warning\n end`);
+});
+
+test("what one stream prints after the other's unfinished link is not read as its query (#1329)", async (t) => {
+  const terminal = terminalClient(t);
+  for (const rest of ["", "tab=1 end\n"]) {
+    await terminal.start();
+    await terminal.print("https://docs.example/search?");
+    await terminal.print("sig=parser-flag\n", 1);
+    if (rest) await terminal.print(rest);
+    await terminal.end();
+    terminal.update();
+    assert.equal(terminal.output(), `https://docs.example/search?sig=parser-flag\n${rest}`);
+  }
+});
+
+test("a buffer that holds exactly the unread output lost none of it (#1329)", async (t) => {
+  const terminal = terminalClient(t);
+  await terminal.start(5);
+  await terminal.print("prev\n");
+  terminal.update();
+  await terminal.print("done\n");
+  terminal.update();
+  assert.equal(terminal.output(), `prev\n${TRUNCATED}done\n`);
+});
+
+const says = (text: string) => ({ type: "content", content: { type: "text", text } });
+
+test("once terminal output gave the agent a part of a signed link, tool calls are stored without long strings (#1329)", async (t) => {
+  const terminal = terminalClient(t);
+  for (const left of [6, 60, SIGNED_LINK.length - 20, SIGNED_LINK.length - 1]) {
+    await terminal.start(left + 4);
+    await terminal.print(`${SIGNED_LINK} end`);
+    const read = await terminal.read();
+    assert.equal(read, `${SIGNED_LINK.slice(-left)} end`, "the agent gets the exact output");
+    const rest = left < 16 ? read.slice(0, left) : "…";
+    terminal.update(read, { status: "in_progress" });
+    // Told again after the release, by calls that name no terminal, in text and in titles.
+    await terminal.release();
+    for (const text of [`Ran:\n\`\`\`\n${read}\n\`\`\``, `$ ${read}\r\nend`]) terminal.update(text, { reference: false });
+    assert.deepEqual(terminal.toolTexts(), [`${rest} end`, `Ran:\n\`\`\`\n${rest} end\n\`\`\``, `$ ${rest} end\r\nend`], `${left} left`);
+    for (const kind of ["tool_call", "tool_call_update"] as const) {
+      assert.deepEqual(terminal.call(kind, { title: `Ran ${read}`, content: [says(read)] }), { title: `Ran ${rest} end`, text: `${rest} end` });
+    }
+    assert.doesNotMatch(terminal.output(), /secret|made-up%2F/u);
+  }
+});
+
+test("no number of reads makes the part of a signed link that one of them held safe to store (#1329)", async (t) => {
+  const terminal = terminalClient(t);
+  await terminal.start(30);
+  const reads: string[] = [];
+  for (let index = 0; index < 1100; index++) {
+    await terminal.print(`${AT}sig=made0up0secret${index}made0up0secret\n`);
+    reads.push(await terminal.read());
+  }
+  assert.ok(terminal.parts().length < 5, "only what is still in the output is kept track of");
+  for (const read of [reads[0]!, reads.at(-1)!]) terminal.update(read, { reference: false });
+  assert.deepEqual(terminal.toolTexts(), ["…\n", "…\n"]);
+});
+
+test("output in which every signed link is recognized, or that holds none, changes nothing in tool calls (#1329)", async (t) => {
+  const terminal = terminalClient(t);
+  const long = "/a/long/path/to/some/file.ts 0123456789abcdef0123456789abcdef https://docs.example/a/long/page?tab=1";
+  for (const [output, limit] of [[`${SIGNED_LINK} end`, 1000], [`got ${SIGNED_LINK}.\n`, 1000], [`${SIGNED_LINK} ${"later ".repeat(5)}`, 30],
+    ["https://example.test/docs/page?tab=1 permission denied", 23], ["a".repeat(9000), 5000]] as const) {
+    await terminal.start(limit);
+    // In one piece and letter by letter, up to a full stop that ends the sentence.
+    for (const pieces of [[output], [output.slice(0, -1), output.slice(-1)]]) {
+      await terminal.restart(limit);
+      for (const piece of pieces) { await terminal.print(piece); }
+      assert.equal(await terminal.read(), output.slice(-limit));
+    }
+    assert.deepEqual(terminal.call("tool_call_update", { title: long, content: [says(long)] }), { title: long, text: long }, output.slice(0, 60));
+  }
+});
+
+test("a link still being printed counts as signed only until it is decided (#1329)", async (t) => {
+  const terminal = terminalClient(t);
+  const link = "https://example.test/docs?tab=ordinary-details";
+  for (const limit of [100_000, 16]) {
+    for (const [ending, kept] of [["end", true], [" more", true], ["&sig=made0up0secret end", false], ["release", false], ["exit", false]] as const) {
+      await terminal.start(limit);
+      await terminal.print(link);
+      const read = await terminal.read();
+      terminal.update(read, { reference: false });
+      if (ending === "end" || ending === "exit") await terminal[ending](); else if (ending !== "release") await terminal.print(ending);
+      await terminal.release();
+      terminal.update(read, { reference: false });
+      assert.deepEqual(terminal.toolTexts(), ["…", kept ? read : "…"], `${limit} ${ending}`);
+    }
+  }
+  // Also when the other stream interrupted its query.
+  await terminal.start();
+  await terminal.print(link);
+  await terminal.print("warning\n", 1);
+  await terminal.print("&page=2");
+  const read = await terminal.read();
+  await terminal.print(" end");
+  terminal.update(read, { reference: false });
+  assert.deepEqual(terminal.toolTexts(), [`${link}warning\n&page=2`]);
+});
+
+test("only the text and titles of tool calls lose long strings, and only in that ACP session (#1329)", async (t) => {
+  const terminal = terminalClient(t);
+  await terminal.start(18);
+  await terminal.print(`${SIGNED_LINK} end`);
+  const read = await terminal.read();
+  const path = "/a/long/path/to/some/file.ts";
+  assert.deepEqual(terminal.call("tool_call_update", { status: "in_progress", content: [says(path), { type: "diff", path, oldText: "a", newText: path }] }),
+    { title: undefined, text: `…\nedit ${path}` });
+  // A person decides on the exact request.
+  void terminal.inner.handlePermission({ sessionId: "s", toolCall: { toolCallId: "p", title: `rm ${path} ${read}` },
+    options: [{ optionId: "yes", name: "Allow", kind: "allow_once" }] });
+  const events: SessionEventPayload[] = terminal.events();
+  const request = events.find((event) => event.kind === "permission_request");
+  assert.ok(request?.kind === "permission_request" && request.title.includes(`rm ${path} ${read}`), JSON.stringify(request));
+  const diff = events.find((event) => event.kind === "file_edit");
+  assert.ok(diff && JSON.stringify(diff).includes(path));
+  // Recorded output stays whole, also when the tool call repeats it: the copy is what loses its long strings.
+  await terminal.restart();
+  await terminal.print(`${path}\n`);
+  assert.equal(await terminal.read(), `${path}\n`, "what the agent gets is unchanged");
+  terminal.update(path);
+  assert.equal(terminal.output(), `${path}\n`);
+  // The next ACP session has read nothing yet.
+  terminal.inner.negotiation = { stable: {}, authMethods: [] };
+  terminal.inner.peer.request = async () => ({ sessionId: "s" });
+  await terminal.inner.newSession(process.cwd());
+  assert.deepEqual(terminal.call("tool_call", { title: path, content: [says(path)] }), { title: path, text: path });
+});
+
+test("releasing a terminal finishes the link its recorded output stopped in, and nothing more (#1329)", async (t) => {
+  const terminal = terminalClient(t);
+  const released = async (before: string, after: string, ending: "end" | "exit" | "none" = "end", limit?: number) => {
+    await terminal.start(limit);
+    await terminal.print(before);
+    terminal.update();
+    if (after) await terminal.print(after);
+    if (ending !== "none") await terminal[ending]();
+    await terminal.release();
+    return terminal.output();
+  };
+  assert.equal(await released(`${AT}versionId=made-up`, "&sig=made0up0secret\nlater"), `${AT}[redacted]`, "the signature came later");
+  assert.equal(await released(`${AT}versionId=1`, ""), `${AT}versionId=1`, "an ordinary link ended the output");
+  assert.equal(await released(`${AT}versionId=1`, "&b=2\nlater", "none"), `${AT}versionId=1&b=2`, "the link ended before the release");
+  assert.equal(await released(`${AT}versionId=1`, '"><span>unseen\n'), `${AT}versionId=1`, "markup follows the link");
+  assert.equal(await released(`${AT}versionId=made-up`, "&b=made-up", "none"), `${AT}…`, "the command was still printing the link");
+  assert.equal(await released(`${AT}versionId=made-up`, "", "exit"), `${AT}…`, "a process it started may still print the rest");
+  assert.equal(await released(`${AT}versionId=made-up`, `&sig=made0up0secret ${"later ".repeat(30)}`, "end", 80), `${AT}[redacted]`, "the part between was lost");
+  assert.equal(await released("done\n", "later\n"), "done\n", "nothing else is added at release");
+});
+
+test("a signed link that the other stream interrupts is left out of a tool call's text (#1329)", async (t) => {
+  const terminal = terminalClient(t);
+  for (const limit of [100_000, 30]) {
+    for (const cut of [5, AT.length, AT.length + 20, SIGNED_LINK.length - 17]) {
+      await terminal.start(limit);
+      await terminal.print(SIGNED_LINK.slice(0, cut));
+      await terminal.print("warning\n", 1);
+      await terminal.print(`${SIGNED_LINK.slice(cut)} end`);
+      const read = await terminal.read();
+      assert.equal(read, `${SIGNED_LINK.slice(0, cut)}warning\n${SIGNED_LINK.slice(cut)} end`.slice(-limit));
+      terminal.update(read, { reference: false });
+      assert.doesNotMatch(terminal.toolTexts()[0]!, /secret|made-up%2F/u, `${limit} ${cut}`);
+      assert.ok(terminal.toolTexts()[0]!.endsWith("… end"));
+    }
+  }
+  // A whole link that what the other stream printed before it hides.
+  await terminal.start();
+  await terminal.print("https://diagnostics.example/report/", 1);
+  await terminal.print("https://storage.googleapis.com/archive?access_token=made0up0secret end\n");
+  const joined = await terminal.read();
+  assert.equal(joined, "https://diagnostics.example/report/https://storage.googleapis.com/archive?access_token=made0up0secret end\n");
+  terminal.update(joined, { reference: false });
+  assert.deepEqual(terminal.toolTexts(), ["… end\n"]);
+  // Read while the other stream's line is the last thing printed, then told once the signature is there.
+  await terminal.start();
+  await terminal.print(`${AT}versionId=made-up`);
+  await terminal.print("warning\n", 1);
+  const early = await terminal.read();
+  await terminal.print("&sig=made0up0secret end");
+  terminal.update(early, { reference: false });
+  assert.deepEqual(terminal.toolTexts(), ["…\n"]);
+});
+
+test("the query of a link that ends a tool call's text so far is kept unless it is being signed (#1329)", () => {
+  const stored = (text: string) => {
+    const event = withoutSignedQueries({ kind: "tool_call_update", toolCallId: "tc", status: "in_progress", text });
+    return event.kind === "tool_call_update" ? event.text : undefined;
+  };
+  const ordinary = "Docs https://docs.example/guide?tab=examples";
+  assert.equal(stored(ordinary), ordinary);
+  for (const query of ["Signature=ma", "sig=ma", "sig=", "v=1&X-Amz-Date=20260102T110000Z", "sp=r&sv=2024-11-04", "X-Amz-Signature=ma&v=1"]) {
+    assert.equal(stored(`Get ${AT}${query}`), `Get ${AT}[redacted]`, query);
+  }
+  assert.equal(stored(`Get ${AT}versionId=1&Signat`), `Get ${AT}versionId=1&Signat`, "the signature itself is not there yet");
+});
+
+test("releasing a terminal adds only the held query when the other stream printed meanwhile (#1329)", async (t) => {
+  const terminal = terminalClient(t);
+  for (const [rest, added] of [["&sig=made0up0secret end\n", "[redacted]"], ["&b=2 end\n", "versionId=1&b=2"], ["&b=2", "…"]] as const) {
+    await terminal.start();
+    await terminal.print(`${AT}versionId=1`);
+    terminal.update();
+    await terminal.print("warning\n", 1);
+    await terminal.print(rest);
+    await terminal.release();
+    assert.equal(terminal.output(), `${AT}${added}`);
+  }
+});
+
+test("what a tool call repeats is recorded with it alone, except around a link unfinished at a read (#1329)", async (t) => {
+  const terminal = terminalClient(t);
+  const at = "https://docs.example/?";
+  // What is printed before each tool call, and whether that call repeats it.
+  const recorded = async (...steps: Array<[string, boolean]>) => {
+    await terminal.start();
+    for (const [text, told] of steps) {
+      await terminal.print(text);
+      terminal.update(told ? text : undefined);
+    }
+    return terminal.output();
+  };
+  assert.equal(await recorded([`${at}tab=examples done\n`, true], ["more", false], [" and more", true]), "more");
+  assert.equal(await recorded([`${at}tab=exa`, false], ["mples done", true], [" more", true]), `${at}tab=examples done`, "the call before last repeats it too");
+  assert.equal(await recorded([`${at}tab=exa`, true], ["mples done", false]), "tab=examples done", "with the part that the first call repeated");
+  assert.equal(await recorded([`${at}tab=exa`, false], ["&sig=made0up0secret done", true]), `${at}[redacted] done`);
+});
+
+test("text printed before a read stays recorded when later output fills the buffer (#1329)", async (t) => {
+  const terminal = terminalClient(t);
+  await terminal.start(40);
+  await terminal.print("https://docs.example/?a=1");
+  terminal.update();
+  await terminal.print("&b=2");
+  await terminal.print(`${"e".repeat(39)}\n`, 1);
+  terminal.update(`${"e".repeat(39)}\n`);
+  await terminal.print(" done");
+  terminal.update();
+  assert.match(terminal.output(), /^https:\/\/docs\.example\/\?.*a=1&b=2.* done$/su);
+  await terminal.start(40);
+  await terminal.print("https://docs.example/?a=1");
+  terminal.update();
+  await terminal.print(`&b=2 ${"later ".repeat(20)}`);
+  terminal.update();
+  assert.match(terminal.output(), /^https:\/\/docs\.example\/\?a=1&b=2\[terminal output truncated\]\n.*(?:later ){6}$/su);
+});
+
+/**
+ * Output made at random, always the same: ordinary text and links in which every word is one character that is there once, and links
+ * signed with a made-up value, on both output streams, cut anywhere, with output limits, and tool calls that
+ * repeat any part of what was read. What would be recorded if no link were ever held back says what must be
+ * there. Without a signed link, text may be recorded twice only around a link that was unfinished at a read.
+ */
+test("no text is lost and no signature is recorded, however output is cut, read and repeated (seed 1329)", async (t) => {
+  let state = 1329;
+  const random = () => {
+    state = (state + 0x6d2b79f5) | 0;
+    let mixed = Math.imul(state ^ (state >>> 15), 1 | state);
+    mixed = (mixed + Math.imul(mixed ^ (mixed >>> 7), 61 | mixed)) ^ mixed;
+    return ((mixed ^ (mixed >>> 14)) >>> 0) / 2 ** 32;
+  };
+  const int = (below: number) => Math.floor(random() * below);
+  const pick = <T>(values: readonly T[]): T => values[int(values.length)]!;
+  const terminal = terminalClient(t);
+  const service = terminal.inner.terminals;
+  const secret = "ZQ7".repeat(9);
+  let words = 0;
+  const word = () => String.fromCodePoint(0x4e00 + words++);
+  const wordsIn = (texts: string[]) => new Set(texts.flatMap((text) => text.match(/[\u4e00-\u9fff]/gu) ?? []));
+  const ordinary = () => pick([word, () => `${word()}.`, () => `https://docs.example/${word()}?a=${word()}&b=${word()}`, () => `(https:docs.example?a=${word()}).`,
+    () => `https://docs.example/?to=https://docs.example/?q=${word()}?sig=${word()}`, () => `'https://docs.example/?a=${word()}'`,
+    () => JSON.stringify({ uri: `https://docs.example/?a=${word()}&b=2` }).replaceAll("&", "\\u0026")])();
+  const signed = () => pick([() => `https://b.example/p.png?v=1&sig=${secret}`, () => `https://b.example/p.png?X-Amz-Signature=${secret}&v=1.`,
+    () => `https:storage.googleapis.com/b/a?alt=media&access_token=${secret}`, () => `https:\\u002f\\u002fb.example\\u002fp?v=1\\u0026s%69g=${secret}`,
+    () => `https://proxy.example/?u=${encodeURIComponent(`https://b.example/p?v=1&sig=${secret}`)}`])();
+  const line = (share: number) => Array.from({ length: 1 + int(3) }, () => (random() < share ? signed() : ordinary()) + pick([" ", " ", "\n"])).join("").slice(0, random() < 0.5 ? -1 : undefined);
+  const cut = (text: string) => {
+    const places = [...new Set(Array.from({ length: int(4) }, () => 1 + int(text.length - 1)))].sort((a, b) => a - b);
+    return [...places, text.length].map((end, index) => text.slice(places[index - 1] ?? 0, end));
+  };
+  let once = 0;
+  for (let index = 0; index < 4_000; index++) {
+    words = 0;
+    const from = state;
+    const share = pick([0, 0.4]);
+    await terminal.start(pick([100_000, 5 + int(45), 50 + int(150)]));
+    const queues = [cut(line(share)), random() < 0.6 ? cut(line(share)) : []];
+    const steps: string[] = [];
+    const expected: string[] = [];
+    const wholeReads: number[] = [];
+    let cursor: number | undefined, unfinished = false;
+    const call = async (repeats: string) => {
+      const read = await terminal.read();
+      const snapshot = service.snapshot("s", service.terminals.keys().next().value);
+      const delta = terminalOutputDelta(cursor, snapshot);
+      if (delta !== null) cursor = snapshot.cursor;
+      const start = int(read.length), part = read.slice(start, start + 1 + int(read.length - start));
+      const said = ({ nothing: undefined, all: read, new: delta ?? read, part } as Record<string, string | undefined>)[repeats];
+      if (delta) expected.push(delta);
+      if (repeats === "all") wholeReads.push(terminal.toolTexts().length);
+      terminal.update(said);
+      unfinished ||= service.recorded("s", service.terminals.keys().next().value).held.length > 0;
+      steps.push(`call repeats ${JSON.stringify(said)}`);
+    };
+    while (queues.some((queue) => queue.length > 0)) {
+      const stream = queues[1]!.length === 0 || (queues[0]!.length > 0 && random() < 0.6) ? 0 : 1;
+      const piece = queues[stream]!.shift()!;
+      await terminal.print(piece, stream);
+      steps.push(`${stream}: ${JSON.stringify(piece)}`);
+      if (random() < 0.5) await call(pick(["nothing", "nothing", "all", "new", "part"]));
+    }
+    const ends = random() < 0.8;
+    if (ends) await terminal.end();
+    await call("nothing");
+    await terminal.release();
+    const output = terminal.output(), told = terminal.toolTexts();
+    const what = `from ${from}: ${steps.join("; ")} => ${JSON.stringify(output)} and ${JSON.stringify(told)}`;
+    assert.doesNotMatch(output, /ZQ7Z|Q7ZQ|7ZQ7/u, what);
+    // A part of a link that the agent picked out itself is a documented limit, and so is one under 16 characters.
+    for (const text of wholeReads.map((at) => told[at]!)) assert.doesNotMatch(text.split(/\s+/u).filter((run) => run.length > 15).join(" "), /ZQ7ZQ7/u, what);
+    if (!ends) continue;
+    const kept = wordsIn([output, ...told]);
+    for (const one of wordsIn([expected.join("")])) assert.ok(kept.has(one), `${one} was lost, ${what}`);
+    if (share > 0 || unfinished) continue;
+    once++;
+    const all = output.match(/[\u4e00-\u9fff]/gu) ?? [];
+    assert.equal(all.length, new Set(all).size, `recorded twice, ${what}`);
+  }
+  assert.ok(once > 300, `${once} without an unfinished link`);
+});
+
+test("a held query is settled once when the command ends, and when the session stops (#1329)", async (t) => {
+  const stops = {
+    dispose: (inner: any) => { inner.dispose(); inner.dispose(); },
+    newSession: async (inner: any) => {
+      inner.negotiation = { stable: {}, authMethods: [] };
+      inner.peer.request = async () => ({ sessionId: "s" });
+      await inner.newSession(process.cwd());
+    },
+    close: async (inner: any) => {
+      inner.negotiation = { stable: { sessionClose: true }, authMethods: [] };
+      inner.peer.request = async () => ({});
+      assert.equal(await inner.closeSession(), true);
+    },
+  };
+  for (const [printed, after, ended, settled] of [
+    ["tab=examples", "", true, "tab=examples"],
+    ["tab=examples", " done", false, "tab=examples"],
+    ["tab=examples", "", false, "…"],
+    ["tab=examples", "&sig=made0up0secret", false, "[redacted]"],
+    ["X-Amz-Date=20260102T110000Z", "", true, "[redacted]"],
+  ] as const) {
+    for (const [name, stop] of Object.entries(stops)) {
+      const terminal = terminalClient(t);
+      await terminal.start();
+      await terminal.print(`${AT}${printed}`);
+      terminal.update();
+      assert.equal(terminal.output(), AT, "nothing is said about it while it may go on");
+      if (after) await terminal.print(after);
+      if (ended) await terminal.end();
+      await stop(terminal.inner);
+      assert.equal(terminal.output(), `${AT}${settled}`, `${printed}${after} ${name}`);
+    }
+    // The tool call ends after the command, and the session after both.
+    if (!ended) continue;
+    const terminal = terminalClient(t);
+    await terminal.start();
+    await terminal.print(`${AT}${printed}`);
+    terminal.update(undefined, { status: "in_progress" });
+    await terminal.end();
+    terminal.update();
+    await terminal.release();
+    terminal.inner.dispose();
+    assert.equal(terminal.output(), `${AT}${settled}`);
   }
 });
 

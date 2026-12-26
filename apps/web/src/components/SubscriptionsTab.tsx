@@ -501,7 +501,7 @@ function SubscriptionAccount({ group, now, refreshing, onRefresh }: {
         <p className="subscription-plan-extras">{extras.map((text) => <span key={text}>{text}</span>)}</p>
       )}
       {shared && (
-        <details className="disclosure subscription-plan-machines">
+        <details className="disclosure inline subscription-plan-machines">
           <summary>
             <ChevronRightIcon size={14} className="disclosure-chevron" />
             {machines}
@@ -546,7 +546,7 @@ function UnavailableSources({ sources, refreshing, onRefresh }: {
 }) {
   const privacy = useAccountEmailPrivacy();
   return (
-    <details className="disclosure">
+    <details className="disclosure inline">
       <summary>
         <ChevronRightIcon size={14} className="disclosure-chevron" />
         {sources.length} {sources.length === 1 ? "Source" : "Sources"} Unavailable

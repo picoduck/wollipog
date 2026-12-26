@@ -110,7 +110,13 @@ not carry enough delivery correlation to identify a safe prompt retry.
 A queued-message edit is written to browser recovery storage before Wollipog submits it. A failed
 or interrupted request therefore retains the exact text, attachments, queue identity, expected
 revision, idempotency identity, and displaced ordinary draft across page reloads and installed-app
-restarts. Recovery is partitioned by organization user, control-plane instance, and Session. It is
+restarts. An edit with changes that was not submitted is stored the same way when its Session leaves
+the screen, and returns as a **Recovered Queued Message**. Nothing is submitted until you save or
+send it. Each tab stores its own changes and replaces only what it stored or restored, so two tabs
+with the same recovered edit keep both versions. The latest is offered first, and the other the next
+time the Session is opened after that one is saved, reused or dismissed. Ending an edit in one tab
+also ends copies of it in other tabs that have not changed it since.
+Recovery is partitioned by organization user, control-plane instance, and Session. It is
 removed after definitive success, explicit dismissal or reuse, an authenticated account change,
 or instance removal. A temporary pairing interruption preserves it.
 
@@ -120,9 +126,9 @@ changed or missing target disables in-place retry and offers the recovered conte
 new-message draft. Durable recovery retains at most 20 entries and 2 MiB of serialized data per
 instance. Entries expire seven days after their latest save; expiry is applied on every recovery
 read or write. If the browser cannot safely store the recovery, Wollipog keeps the current editor
-and does not submit the queued edit. Rehydrating a separately stored displaced draft refreshes the
-existing logical recovery operation without renewing its expiry or advancing it past a concurrent
-success, dismissal, account cleanup, or instance-removal tombstone.
+and does not submit the queued edit. A stored recovery is never rewritten in place. One that is
+saved, dismissed or removed elsewhere while its separately stored displaced draft loads is not
+restored.
 
 ## Stop Redelivery Policy
 

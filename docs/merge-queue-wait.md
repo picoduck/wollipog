@@ -13,7 +13,11 @@ GITHUB_TOKEN=$(gh auth token) node scripts/merge-queue-wait-report.mjs --repo pi
   [--since 2026-10-12T09:00:00Z] [--until 2026-10-14T12:46:00Z] [--timeout-minutes 120] [--json]
 ```
 
-The window defaults to the last 48 hours. `--timeout-minutes` should match the
+The window defaults to the last 48 hours and includes `--since` but not `--until`,
+so adjacent windows share an edge without sharing a run or removal. For a window
+too long for one collection, see
+[Collecting a Window Longer Than One Slice](#collecting-a-window-longer-than-one-slice).
+`--timeout-minutes` should match the
 ruleset's `check_response_timeout_minutes` for that window.
 
 For an offline before/after comparison of natural traffic, use
@@ -124,6 +128,20 @@ cause; runner contention is the observed pattern, measured separately in #2674. 
 across every workflow, with a trace-driven capacity replay, is measured by
 `scripts/ci-runner-occupancy.mjs`; see [CI Runner Contention](ci-runner-contention-2026-10-28.md).
 
+This view also returns the counted removals as `removals`, and removals of the same
+pull requests that fall outside the window as `outsideWindow.removals`. The text
+report names those pull requests. Combine this view's adjacent `--json` slices with
+`node scripts/ci-runner-occupancy.mjs --queue-wait-input <slice.json>`, once per
+slice: a recorded removal is counted once when it falls inside another combined
+window. A report collected before `outsideWindow` existed cannot be combined with a newer
+one: it keeps only counts for removals other than `checks_timed_out`, so they cannot be
+matched to the removals a newer report names, and the script refuses the mix. Collect
+the older days again. Older reports still combine with each other as before, where a
+count can repeat at a shared edge (`nonTimeoutRemovalCountsMayRepeatAtSharedEndpoints`).
+
+This view does not record entries that are still queued. Collect a slice only after its
+entries have ended; an ejection after collection is otherwise missing from every slice.
+
 ## Event, Attempt, and Test Measurements
 
 Use `--all-events --json` for version-2 records of `pull_request`, `merge_group`,
@@ -192,6 +210,39 @@ can precede its merge event and preserves the entry. Missing entries stay unmeas
 are PR episodes, not causal attribution to one merge-group run. Queue history and
 removals cover only PRs observed in the merge-group cohort.
 
+### Collecting a Window Longer Than One Slice
+
+One listing returns at most 1,000 runs, so a long window has to be collected in
+slices. Make each slice's `--until` the next slice's `--since`, collect every slice
+with `--all-events --json`, then combine them all with one `--input` per slice, as
+in the example above. The combined queue episodes and removals are the same as one
+unsliced collection of the whole window, each counted once. Do not concatenate or
+add up slice reports by hand.
+
+This works because a pull request is tracked by the slice in which its merge-group
+run was created, even when it merges or is removed in another. A slice counts only
+events inside its own window. It records the rest of its tracked pull requests' queue
+history in `outsideWindow`, from the same API responses, and combining counts a
+recorded event when it falls inside any combined window:
+
+- `outsideWindow.removals` and `outsideWindow.queueEpisodes` are the events the report
+  leaves out. The text report names their pull requests. Events outside every
+  combined window stay here, so slices can be combined in any order or in steps.
+- `outsideWindow.stillQueued` lists entries that had not ended when the slice was
+  collected. A later slice does not track such a pull request, so its outcome would be
+  missing. Collect slices after their entries have ended, or collect the named
+  slice again (with a new directory if you use the occupancy script's `--cache`) and
+  add it to the inputs. Combining drops an entry once its outcome is
+  known; one that remains may be missing from the combined counts.
+- `outsideWindow.unrecordedWindows` lists windows collected before this field existed.
+  Events crossing their edges may be missing, and only collecting them again can
+  recover those events.
+
+The outer edges remain: a merge or removal inside the whole window is not counted when
+all of that pull request's merge-group runs were created before it. Collect one earlier
+slice to see them; its report names the pull requests that cross into the window.
+Skipping a slice between two others has the same effect at that gap.
+
 All API paths are read-only (GraphQL POSTs contain queries only). Listings cap at
 10 pages of 100 per event, per job attempt and per PR history, and 10 attempts per
 run; run/job requests use at most six workers. GitHub's 1,000-run search cap is
@@ -202,8 +253,8 @@ successful measurement. The collector dispatches, reruns and cancels nothing.
 ### Content-Safe Test Timing
 
 Ordinary CI uses `pnpm test:ci` with the same complete Node inventory/timeouts as
-`pnpm test`, split across four `Unit Tests (n)` shard jobs. #3770 introduced three
-Node shards; #4460 increased the count to four. An additional reporter emits one
+`pnpm test`, split across five `Unit Tests (n)` shard jobs. #3770 introduced three
+Node shards; #4460 increased the count to four and #5491 to five. An additional reporter emits one
 `ci-timing-v1` JSON line per shard. Browser
 development, WebKit and production reporters emit the same schema. Existing
 reporters, retries, fail-on-flaky behavior and exit statuses remain intact.
@@ -240,12 +291,17 @@ Node test IDs hash `<fileId>:<line>:<column>:<title>`; browser test IDs hash
 `<fileId>:<JSON titlePath>`. Titles remain on the checked-out source side. These
 IDs change when source identity changes; compare only compatible suite revisions.
 
-To read projections from natural CI, select at most ten job IDs that the same
-version-2 window collects:
+To read projections from natural CI, select at most 18 job IDs that the same
+version-2 window collects. This covers five Node shards, ten Chromium shards,
+WebKit, Suite Selection Shadow and the optional Windows comparison job in one
+run (17 without Windows). Repeat `--timing-job <id>` for every selected job;
+the cap is derived from `BROWSER_SHARD_COUNT`, `NODE_SHARD_COUNT` and three other jobs, and
+overflow fails loudly. For current ten-shard runs, pass `--browser-shards 10`
+explicitly; the historical default remains five:
 
 ```sh
 GITHUB_TOKEN=$(gh auth token) node scripts/merge-queue-wait-report.mjs \
-  --repo picoduck/wollipog --all-events --since <start> --until <end> \
+  --repo picoduck/wollipog --all-events --browser-shards 10 --since <start> --until <end> \
   --timing-job <node-job-id> --timing-job <browser-job-id> --json
 ```
 

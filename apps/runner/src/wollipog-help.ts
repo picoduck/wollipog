@@ -1,6 +1,7 @@
 import { hostAdminUsage } from "./host-admin-cli.js";
 import { serviceUsage } from "./service-cli.js";
 import { profileRootUsage } from "./provider-profile-root-cli.js";
+import { browserPreflightHelp } from "./browser-preflight.js";
 
 export interface HelpResponse {
   ok: boolean;
@@ -26,6 +27,7 @@ export function rootHelp(): string {
     "  worktree            Create, attach, select, and discard session worktrees",
     "  branch create-temporary --request-id <id> --branch <name> --head <sha> [--json]",
     "  artifact            Attach an image file to a session without passing its bytes through the model",
+    "  browser preflight   Check whether this command can reach a local app before a browser capture",
     "  automation          Propose, inspect, and create an automation with human approval",
     "  location-switch     Ask your person to continue a task in its repository's Project Location",
     "  decision            Request, read, consume, execute, reconcile, and withdraw typed workflow decisions",
@@ -57,7 +59,7 @@ export function rootHelp(): string {
     "  wollipog admin runner-credential rotate --runner RUNNER_ID --output ./runner.token",
     "  wollipog service uninstall  # preserves data by default",
     "",
-    "Topics: init, doctor, update, pair, service, profile-root, admin, session, worktree, artifact, automation, decision, campaign, pr, review",
+    "Topics: init, doctor, update, pair, service, profile-root, admin, session, worktree, artifact, browser, automation, decision, campaign, pr, review",
     "Run `wollipog help <topic>` for complete commands and options. Help is always text; operational commands use --json for stable machine-readable output.",
   ].join("\n");
 }
@@ -193,13 +195,13 @@ A repository addition is always the campaign owner's decision; records and reaso
 export function decisionHelp(): string {
   return [
     "Usage: wollipog decision <command> [options]",
-    "  decision request --request-id <id> --resource-key <key> --snapshot <json> [--owner-rule-source <path> --owner-rule-quote <text>] [--json]",
+    "  decision request --request-id <id> --resource-key <key> --snapshot <json> [--body-file <path>] [--owner-rule-source <path> --owner-rule-quote <text>] [--json]",
     "  decision get <occurrence-id> [--session <id>] [--json]",
     "  decision list [--session <id>] [--limit <1-100>] [--cursor <occurrence-id>] [--json]",
-    "  decision consume <occurrence-id> --snapshot <json> [--action <json>] [--json]",
+    "  decision consume <occurrence-id> --snapshot <json> [--body-file <path>] [--action <json>] [--json]",
     "  decision reconcile <occurrence-id> --snapshot <json> [--external-merge] [--json]",
     "  decision execute <occurrence-id> --resource-digest <sha256> [--json]",
-    "  decision owner-operation --slot <number> --nonce <number> [--reconcile] [--json]",
+    "  decision owner-operation --slot <number> --nonce <number> [--plan <json> [--delegate <child-id>]] [--reconcile] [--json]",
     "Full Control roots on v440+ can relay an operator-configured slot to the owner. Use a fresh nonce. After approval use decision execute once. An uncertain result requires --reconcile with a fresh nonce after one minute. Reconciliation runs no command.",
     "  decision retire <occurrence-id> --reason <text> [--session <id>] [--json]",
     "  decision withdraw <occurrence-id> --reason <text> [--session <id>] [--json]",
@@ -212,6 +214,7 @@ export function decisionHelp(): string {
     "Release tag and publication decisions (v401+) bind a stable GitHub tag, exact commit and payload digest. Use release_tag or release_publish and the canonical key <category>:<owner/repo lowercase>:<tag>. Execute an approved occurrence with its resource digest. Never replay an uncertain release write.",
     "Descendant reads and lists require control plane v214. Follow nextCursor until absent. Older runners can use an updated CLI or GET /api/sessions/:id/workflow-decisions[/<occurrence-id>] against v214 where a session token is provisioned. Provider-isolated sessions have only a relay key: upgrade the runner/CLI instead of seeking a bearer token. Older control planes expose pending requests only through list_descendant_requests. A 404 or missing list entry never proves consumption.",
     "Pass the exact typed resourceSnapshot as a JSON object in --snapshot. For a pr_merge consume, pass the exact WorkflowDecisionAction JSON object in --action; other categories omit it. A pr_merge --action carries the canonical enqueue command byte-for-byte: GitHub is gh pr merge https://github.com/<owner>/<repo>/pull/<number> --squash --match-head-commit <approved-head>; a GitLab train merge is glab api --method POST projects/<percent-encoded-project-path>/merge_trains/merge_requests/<iid> --hostname <host> -f sha=<approved-head> -F squash=<bool>, and a direct merge is glab api --method PUT projects/<percent-encoded-project-path>/merge_requests/<iid>/merge --hostname <host> -f sha=<approved-head> -F squash=<bool> -F should_remove_source_branch=<bool>. A refused enqueue names the approved command in its error.",
+    "For a follow_up_issue_publication, --body-file reads sanitizedBody from a UTF-8 file as its exact text, trailing newline included; leave sanitizedBody out of --snapshot. The request and get results carry storedBody {sha256, sizeBytes} of the body the control plane stored, to compare with sha256sum of your draft. A request whose stored body differs from its file exits 1 and names the decision to withdraw. storedBody is information only; execute still takes the occurrence id and the decision's resourceDigest.",
     "Reconcile only an already-successful, exactly armed pr_merge action after the approved head has merged. Use its original snapshot; reconciliation never runs the merge command and requires control plane protocol v153.",
     "Withdraw a pending or approved decision that was never consumed or armed when it is no longer needed. It approves and consumes nothing, records you and the reason, and the decision then reads revoked with withdrawal provenance. Withdrawal requires control plane protocol v269.",
     "When an installed skill or user-authored instruction keeps the gate for a person (for example, consent to a disputed scope change), request the exact typed decision anyway and name the rule with --owner-rule-source (the file) and --owner-rule-quote (the requirement, on one line). The decision stays the owner's unless the authenticated owner confirmed this exact personal instruction through request_owner_decision with ruleDelegation (v364). That campaign-scoped approval binds the exact source/quote and delegated categories; it excludes repository, installed-skill and Human Required rules. Report each rule set aside and its approval occurrence. Custom and unknown sources retain owner_kept. Requires control plane protocol v296. Never end a turn with such a gate only in prose.",
@@ -302,7 +305,7 @@ export function reviewHelp(): string {
   return [
     "Usage: wollipog review session <command> [options]",
     "  review session run --repo <owner/name|gitlab-host/group/project> --pr <number> --head <sha> --brief-file <path>",
-    "                     [--full-reason <text>] [--json]",
+    "                     [--full-reason <text>] [--recovery-occurrence-id <id>] [--json]",
     "  review session get <review-session-id> [--json]",
     "  review session list [--limit <1-100>] [--cursor <review-session-id>] [--json]",
     "  review session cancel <review-session-id> [--json]",
@@ -346,6 +349,8 @@ function helpForTopic(topic: string): string | null {
     case "artifact":
     case "artifacts":
       return artifactHelp();
+    case "browser":
+      return browserPreflightHelp();
     case "issue-closure":
       return issueClosureHelp();
     case "automation":
@@ -377,6 +382,7 @@ export function resolveHelp(args: string[]): HelpResponse | null {
   const helpAt = (index: number) => args[index] === "--help" || args[index] === "-h";
   const aliasHelpFlag = (["init", "update", "doctor"].includes(args[0] ?? "") && helpAt(1))
     || (args[0] === "pair" && (helpAt(1) || (["create", "list", "revoke", "url"].includes(args[1] ?? "") && helpAt(2))))
+    || (args[0] === "browser" && args.slice(1).some((arg) => arg === "--help" || arg === "-h"))
     || (args[0] === "pr" && (helpAt(1) || (["wait", "closures"].includes(args[1] ?? "") && args.slice(2).some((arg) => arg === "--help" || arg === "-h"))));
   if (!helpCommand && !rootHelpFlag && !aliasHelpFlag) return null;
 

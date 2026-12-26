@@ -64,7 +64,7 @@ export type MachineAccountsIntent =
   | { kind: "add_account"; provider: "claude" | "codex"; activationId?: number }
   | { kind: "recover_profile"; accountId: string; activationId?: number };
 
-export type SettingsFocusTarget = "keyboard-shortcuts";
+export type SettingsFocusTarget = "keyboard-shortcuts" | "voice-dictation";
 export type SettingsFocus = { target: SettingsFocusTarget; activationId?: number };
 
 /** Old addresses and the view each now opens; each replaces its own history entry. */

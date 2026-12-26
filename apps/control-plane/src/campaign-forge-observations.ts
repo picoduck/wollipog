@@ -549,6 +549,7 @@ export function sanitizedGitLabObservation(mr: CampaignForgeGitLabMergeRequestOb
     mergeTrain: mr.mergeTrain ? { status: mr.mergeTrain.status, position: mr.mergeTrain.position } : null,
     mergeCommitSha: mr.mergeCommitSha,
     ...mergedAtField(mr.mergedAt),
+    ...(typeof mr.webUrl === "string" && mr.webUrl.length <= 1_000 && /^https?:\/\/[^\s?#@]+$/u.test(mr.webUrl) ? { webUrl: mr.webUrl } : {}),
   };
 }
 

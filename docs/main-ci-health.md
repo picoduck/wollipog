@@ -103,7 +103,7 @@ observer uses the worker's target/claim run-name identity and successful exact-c
 in every expected checkout job, independently verifies workflow-source and target ancestry against
 pinned live main, and retains the executed worker, CI and Windows workflow blob identities. It
 checks the workflow-to-checkout input bindings and the complete expected job and test-step
-inventory, including all ten browser shards, rendered production smoke, WebKit, engine boundaries
+inventory, including all five Node shards and their executed Unit Tests steps, all ten browser shards, rendered production smoke, WebKit, engine boundaries
 and bundles. A successful aggregator alone certifies nothing. Then:
 
 - **Red, no alert open:** it opens one issue titled **Main CI Is Failing**, labelled `main-ci-red`
@@ -375,6 +375,7 @@ public before it lands, which in practice means a security fix prepared in a tem
    `pnpm --filter @wollipog/web build`,
    `TARGET_TRIPLE=x86_64-unknown-linux-gnu pnpm --filter @wollipog/runner build:binary`,
    `node --import tsx apps/runner/scripts/verify-managed-worktree-guard-binary.mjs apps/runner/dist-bin/wollipog-runner-x86_64-unknown-linux-gnu`,
+   `node apps/runner/scripts/verify-discovery-probe-worker-binary.mjs apps/runner/dist-bin/wollipog-runner-x86_64-unknown-linux-gnu`,
    `pnpm --filter @wollipog/desktop exec node scripts/build-sidecar.mjs --bundle-only`
    and `pnpm test:e2e`. The required check also covers the Node engine boundary and WebKit, which a
    local run rarely reproduces. A local run narrows the risk; it does not replace CI.

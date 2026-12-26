@@ -229,6 +229,59 @@ test("state doctor marks an old legacy pending row for attention and retires it 
   assert.equal(after.retainedRefReclamation.records[0]?.state, "retained");
 });
 
+test("state doctor refuses to retire a retained-ref row with a pending branch restoration (CR-2.6)", async (t) => {
+  const root = fixture(t);
+  const repo = join(root, "repo");
+  const sibling = join(root, "sibling");
+  mkdirSync(repo);
+  execFileSync("git", ["-C", repo, "init", "-b", "main"]);
+  execFileSync("git", ["-C", repo, "config", "user.name", "Test User"]);
+  execFileSync("git", ["-C", repo, "config", "user.email", "test@example.invalid"]);
+  execFileSync("git", ["-C", repo, "commit", "--allow-empty", "-m", "initial"]);
+  const oid = execFileSync("git", ["-C", repo, "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
+  const branch = "fix/restore-pending-ref";
+  execFileSync("git", ["-C", repo, "worktree", "add", "--quiet", "-b", branch, sibling, oid]);
+  execFileSync("git", ["-C", repo, "update-ref", "--no-deref", "-d", `refs/heads/${branch}`, oid]);
+
+  const journal = new WorktreeCleanupJournal(root);
+  journal.addRetainedRef({
+    sessionId: "s_restore_pending",
+    worktreeId: "wt-restore",
+    cleanupId: "cleanup-restore",
+    repoPath: repo,
+    context: { kind: "native" },
+    branch,
+    expectedOid: oid,
+    reasons: ["recorded_branch"],
+    state: "pending",
+    pendingReason: "git_unavailable",
+    restorePending: true,
+    restoreNonce: "nonce-restore-pending",
+    armedAt: Date.now() - 10_000,
+    createdAt: Date.now() - 10_000,
+    updatedAt: Date.now() - 10_000,
+  });
+
+  const before = JSON.parse(await capture([
+    "runner", "--state-doctor", "inventory", "--data-dir", root,
+  ])) as {
+    retainedRefReclamation: { records: Array<Record<string, unknown>> };
+  };
+  const recordId = String(before.retainedRefReclamation.records[0]!.recordId);
+
+  await assert.rejects(
+    capture([
+      "runner", "--state-doctor", "retire-retained-ref", "--data-dir", root,
+      "--record-id", recordId, "--ack-all-legacy-runners-stopped",
+    ]),
+    /pending branch restoration/u,
+  );
+  const durable = new WorktreeCleanupJournal(root);
+  assert.equal(durable.listRetainedRefs().length, 1, "pending repair row remains intact for runner restart");
+  assert.equal(durable.listRetainedRefs()[0]?.restorePending, true);
+  assert.equal(durable.retainedRefHistory().length, 0);
+});
+
 test("state doctor refuses to retire an unarmed retained-ref row", async (t) => {
   const root = fixture(t);
   const journal = new WorktreeCleanupJournal(root);

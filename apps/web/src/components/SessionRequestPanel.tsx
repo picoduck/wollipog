@@ -108,6 +108,7 @@ export function requestTypeLabel(request: PendingApproval): string {
     if (category === "follow_up_issue_publication") return "Issue Publication";
     if (category === "implementation_question") return "Implementation Decision";
     if (category === "owner_decision") return "Owner Decision";
+    if (category === "review_attempt_recovery") return "Review Attempt Recovery";
     if (category === "review_round_extension") return "Review Round Extension";
     return "Workflow Decision";
   }

@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
-import { existsSync } from "node:fs";
+import { chmodSync, existsSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import { spawnAgent, provenProcessTreeExit, type AgentProcess } from "../spawn.js";
-import { probePiRpc } from "./pi-rpc.js";
+import { probePiRpc, probePiRpcInThread } from "./pi-rpc.js";
 
 const fixture = fileURLToPath(new URL("../drivers/fixtures/fake-pi-rpc.mjs", import.meta.url));
 
@@ -12,7 +12,7 @@ test("Pi discovery derives models, thinking levels, images, commands, and skills
   let observedPrivateProbe = false;
   let launched: AgentProcess | undefined;
   const proofs: Promise<boolean>[] = [];
-  const result = await probePiRpc(
+  const result = await probePiRpcInThread(
     { command: process.execPath, args: [fixture] },
     { kind: "native" },
     {
@@ -177,7 +177,7 @@ test("Pi discovery keeps older RPCs available when an unknown entry command neve
 
 test("Pi discovery uses a Linux working directory for WSL probes", async () => {
   let observedCwd: string | undefined;
-  const result = await probePiRpc(
+  const result = await probePiRpcInThread(
     { command: process.execPath, args: [fixture] },
     { kind: "wsl", distro: "Ubuntu" },
     {
@@ -206,4 +206,25 @@ test("Pi discovery enforces one wall-clock deadline across model enumeration", a
   );
   assert.equal(result.available, false);
   assert.ok(Date.now() - startedAt < 1_000, "the catalog size must not multiply the discovery deadline");
+});
+
+test("a private directory that cannot be removed does not replace a verified answer", {
+  skip: (process.platform === "win32" || process.getuid?.() === 0) && "needs POSIX permissions that bind this user",
+}, async (t) => {
+  let directory: string | undefined;
+  t.after(() => {
+    if (!directory) return;
+    chmodSync(directory, 0o700);
+    rmSync(directory, { recursive: true, force: true });
+  });
+  const result = await probePiRpcInThread({ command: process.execPath, args: [fixture] }, { kind: "native" }, {
+    timeoutMs: 5_000,
+    spawn: (options) => {
+      directory = options.cwd;
+      chmodSync(directory, 0o500);
+      return spawnAgent(options);
+    },
+  });
+  assert.equal(existsSync(directory!), true, "the fixture must really prevent removal");
+  assert.equal(result.available, true, result.unavailableReason);
 });

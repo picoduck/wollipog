@@ -6,7 +6,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import fc from "fast-check";
+import * as fc from "fast-check";
 import { issueReferencesInMessage } from "./campaign-launch-admission.js";
 import { digitRangeMembers, firstMessageTargetEpics, issueReferenceSpans, MAX_EXPANDED_REFERENCES, MAX_TARGET_EPICS } from "./first-message-issue-intent.js";
 
@@ -83,10 +83,10 @@ test("every reference format of the campaign's repository is read, and other rep
     "See https://gitlab.example.com/group/sub/other/-/issues/4.", gitlab), [1, 2]);
 });
 
-test("the parser reads each reference once, in text order, whatever surrounds it", () => {
+test("the parser reads each reference once, in text order, whatever surrounds it", async () => {
   const word = fc.constantFrom("Fix", "see", "not", "and", "(", ")", ":", ".", ",", "\n", "- ", "#1", "#2", "#3", "owner/repo#4",
     "https://github.com/owner/repo/issues/5", "`#6`", "don't", "#1–#3", "#2 through #5", "#5..#2", "other/repo#9");
-  fc.assert(fc.property(fc.array(word, { maxLength: 40 }), (words) => {
+  await fc.assert(fc.property(fc.array(word, { maxLength: 40 }), (words) => {
     const text = words.join(" ");
     const spans = issueReferenceSpans(text, repo);
     assert.ok(spans.every((r, i) => i === 0 || spans[i - 1]!.start <= r.start));

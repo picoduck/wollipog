@@ -4,7 +4,7 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import fc from "fast-check";
+import * as fc from "fast-check";
 import type {
   ControlPlaneToRunner,
   DelegatableWorkflowDecisionCategory,
@@ -83,6 +83,7 @@ import {
   SESSION_STOP_RETRY_INTERVAL_MS,
   SESSION_STOP_TIMEOUT_MS,
   capabilityConfigError,
+  auditDigest,
   canonicalPrMergeEnqueueCommand,
   prMergeChangeRequestUrl,
   claudeModelConfigForValidation,
@@ -7341,11 +7342,11 @@ test("Guardian-direct merge receipts consume once and fail closed across every c
       };
     };
     const arm = async (pullRequest = 1140, expectedStatus: 200 | 409 = 200, target: SessionView = child,
-      resourceKey = `picoduck/wollipog#${pullRequest}`) => {
+      resourceKey = `picoduck/wollipog#${pullRequest}`, repository = "picoduck/wollipog") => {
       const headSha = String(pullRequest).padStart(40, "a").slice(-40);
       const snapshot = {
         category: "pr_merge" as const,
-        repository: "picoduck/wollipog",
+        repository,
         pullRequest,
         headSha,
         reviewResult: "merge" as const,
@@ -7902,6 +7903,103 @@ test("Guardian-direct merge receipts consume once and fail closed across every c
     } finally { db.close(); }
   });
 
+  await t.test("GitLab's own address decides which external merge is claimed, not the written host (#1450)", async () => {
+    const https = "https://gitlab.example.com/group/project/-/merge_requests/1450";
+    const http = "http://gitlab.example.com/group/project/-/merge_requests/1450";
+    const bare = "gitlab.example.com/group/project";
+    const port = "gitlab.example.com:443/group/project";
+    type Step = [repository: string, webUrl: string | undefined, settles: boolean];
+    const cases: Array<{ name: string; steps: Step[] }> = [
+      { name: "two spellings of one installation", steps: [[bare, https, true], [port, https, false]] },
+      { name: "an HTTP then an HTTPS installation", steps: [[bare, http, true], [port, https, true]] },
+      { name: "an HTTPS then an HTTP installation", steps: [[port, https, true], [bare, http, true]] },
+      { name: "two names for one installation", steps: [["gitlab.internal/group/project", https, true], [bare, https, false]] },
+      { name: "a runner that starts reporting the address", steps: [[bare, undefined, false], [port, undefined, false], [bare, http, true]] },
+    ];
+    for (const { name, steps } of cases) {
+      const { db, svc, parent, createChild } = setup(AGENT_ID);
+      try {
+        const headSha = "a".repeat(40);
+        for (const [index, [repository, webUrl, settles]] of steps.entries()) {
+          const requester = createChild(AGENT_ID);
+          const resourceSnapshot = { category: "pr_merge" as const, repository, pullRequest: 1450, headSha, reviewResult: "merge" as const,
+            requiredChecks: { headSha, status: "passed" as const, checkedAt: Date.now(), checks: [{ name: "CI", state: "passed" as const }] },
+            mergeMethod: "merge" as const, squash: true, removeSourceBranch: false };
+          const decision = svc.createWorkflowDecision(requester.id, { requestId: `gitlab-${index}`, resourceKey: repository, resourceSnapshot });
+          assert.ok(decision.ok && decision.data, decision.error);
+          const { occurrenceId } = decision.data;
+          assert.ok(svc.resolveDescendantRequest(parent.id, requester.id, occurrenceId,
+            { action: "resolve_workflow_decision", outcome: "approve" }, () => true).ok);
+          svc.campaignForgeReadNow = async (_campaign, [ref]) => [{ ref: ref!, observation: { forge: "gitlab", state: "merged", draft: false,
+            headSha, baseRef: "main", approvals: { approved: true, approvedBy: 1, left: 0 }, pipeline: null, mergeTrain: null,
+            mergeCommitSha: "c".repeat(40), mergedAt: Date.now() + 1_000, webUrl } }];
+          const settled = await svc.reconcileWorkflowDecision(requester.id, occurrenceId, { resourceSnapshot, externalMerge: true });
+          assert.equal(settled.data?.status === "consumed", settles, `${name}: ${repository}: ${settled.error}`);
+          if (webUrl === undefined) assert.match(settled.error ?? "", /update the campaign's runner/u);
+          assert.equal(db.workflowDecisionByOccurrence(occurrenceId)?.status, settles ? "consumed" : "approved");
+        }
+      } finally { db.close(); }
+    }
+  });
+
+  const armedGitLabMerge = () => {
+    const context = setup(AGENT_ID);
+    const { db, svc, parent, child } = context;
+    const headSha = "a".repeat(40);
+    const snapshot = { category: "pr_merge" as const, repository: "gitlab.example.com/group/project", pullRequest: 1450, headSha,
+      reviewResult: "merge" as const, requiredChecks: { headSha, status: "passed" as const, checkedAt: 1, checks: [{ name: "CI", state: "passed" as const }] },
+      mergeMethod: "merge" as const, squash: true, removeSourceBranch: false };
+    const decision = svc.createWorkflowDecision(child.id, { requestId: "armed-gitlab", resourceKey: snapshot.repository, resourceSnapshot: snapshot });
+    assert.ok(decision.ok && decision.data, decision.error);
+    const { occurrenceId } = decision.data;
+    const command = canonicalPrMergeEnqueueCommand(snapshot);
+    assert.ok(svc.resolveDescendantRequest(parent.id, child.id, occurrenceId, { action: "resolve_workflow_decision", outcome: "approve" }, () => true).ok);
+    assert.ok(db.armWorkflowDecisionAction(occurrenceId, { kind: "pr_merge_enqueue", command,
+      commandDigest: createHash("sha256").update(JSON.stringify({ kind: "pr_merge_enqueue", command }), "utf8").digest("hex"), armedAt: Date.now() }));
+    return { ...context, snapshot, armed: { decision: { occurrenceId }, command, snapshot } };
+  };
+
+  await t.test("an armed GitLab merge claims the address its proof matched (#1450)", async () => {
+    const { db, hub, svc, child, snapshot, armed } = armedGitLabMerge();
+    try {
+      const seen: ReconcileWorkflowActionMessage[] = [];
+      hub.requestHandler = forgeProof(child, armed, () => true, seen);
+      const settled = await svc.reconcileWorkflowDecision(child.id, armed.decision.occurrenceId, { resourceSnapshot: snapshot });
+      assert.equal(settled.data?.status, "consumed", settled.error);
+      assert.equal(seen[0]?.pullRequestUrl, prMergeChangeRequestUrl(snapshot), "the runner accepts only this exact address");
+    } finally { db.close(); }
+  });
+
+  await t.test("a stopped child's GitLab merge check ends on a final answer and waits only for a missing address (#1450)", async () => {
+    const webUrl = "https://gitlab.example.com/group/project/-/merge_requests/1450";
+    const cases = [
+      { name: "closed", first: { state: "closed" as const }, reads: 1, status: "revoked" },
+      { name: "moved while open", first: { state: "open" as const, headSha: "f".repeat(40) }, reads: 1, status: "revoked" },
+      { name: "merged another head", first: { state: "merged" as const, headSha: "f".repeat(40) }, reads: 1, status: "revoked" },
+      { name: "still open", first: { state: "open" as const }, reads: 2, status: "consumed" },
+      { name: "merged without its address", first: { state: "merged" as const }, reads: 2, status: "consumed" },
+      { name: "merged", first: { state: "merged" as const, webUrl }, reads: 1, status: "consumed" },
+    ];
+    for (const { name, first, reads, status } of cases) {
+      const { db, hub, svc, child, snapshot, armed } = armedGitLabMerge();
+      try {
+        hub.requestHandler = forgeProof(child, armed, () => false);
+        assert.ok(svc.stop(child.id).ok);
+        await new Promise((resolve) => setImmediate(resolve));
+        let seen = 0;
+        svc.campaignForgeReadNow = async (_campaign, [ref]) => [{ ref: ref!, observation: { forge: "gitlab", draft: false, headSha: snapshot.headSha,
+          baseRef: "main", approvals: { approved: true, approvedBy: 1, left: 0 }, pipeline: null, mergeTrain: null, mergeCommitSha: null,
+          ...(seen++ === 0 ? first : { state: "merged", webUrl }) } }];
+        const due = Date.now() + 5 * 60_000;
+        await svc.retryLifecycleMergeSettlements(due);
+        await svc.retryLifecycleMergeSettlements(due + 5 * 60_000);
+        assert.equal(seen, reads, name);
+        assert.equal(db.workflowDecisionByOccurrence(armed.decision.occurrenceId)?.status, status, name);
+        assert.equal(db.raw().prepare("SELECT COUNT(*) AS count FROM workflow_merge_claims").get()?.count, status === "consumed" ? 1 : 0, name);
+      } finally { db.close(); }
+    }
+  });
+
   await t.test("a superseded Codex admission cannot also claim a merge recorded on its replacement", async () => {
     const { db, hub, svc, parent, child, arm } = setup();
     try {
@@ -8053,6 +8151,50 @@ test("Guardian-direct merge receipts consume once and fail closed across every c
       assert.equal(crossSession.status, 409, "another child cannot settle its grant with the same merge");
       assert.equal(db.workflowDecisionByOccurrence(foreign.decision.occurrenceId)?.status, "approved");
     } finally { db.close(); }
+  });
+
+  await t.test("a forge merge claim outlives the session that settled it (#1450)", async () => {
+    const { db, hub, svc, child, createChild, arm } = setup(AGENT_ID);
+    try {
+      const sibling = createChild(AGENT_ID);
+      const first = await arm(1450);
+      const second = await arm(1450, 200, sibling);
+      hub.requestHandler = forgeProof(child, first);
+      const settled = await svc.reconcileWorkflowDecision(child.id, first.decision.occurrenceId, { resourceSnapshot: first.snapshot });
+      assert.equal(settled.data?.status, "consumed", settled.error);
+
+      db.deleteSession(child.id);
+      assert.equal(db.getSession(child.id), null);
+      hub.requestHandler = forgeProof(sibling, second);
+      const reused = await svc.reconcileWorkflowDecision(sibling.id, second.decision.occurrenceId, { resourceSnapshot: second.snapshot });
+      assert.equal(reused.status, 409, "deleting the first session does not free its merge");
+      assert.equal(db.workflowDecisionByOccurrence(second.decision.occurrenceId)?.status, "approved");
+      assert.ok(!svc.governanceAudit(sibling.id).some((entry) =>
+        entry.requestId === second.decision.occurrenceId && entry.outcome === "consumed"));
+
+      const other = await arm(1451, 200, sibling);
+      hub.requestHandler = forgeProof(sibling, other);
+      const unrelated = await svc.reconcileWorkflowDecision(sibling.id, other.decision.occurrenceId, { resourceSnapshot: other.snapshot });
+      assert.equal(unrelated.data?.status, "consumed", "another merge still settles its own decision");
+    } finally { db.close(); }
+  });
+
+  await t.test("a repository spelled in another case names the same claimed merge (#1450)", async () => {
+    for (const target of ["same session", "sibling"] as const) {
+      const { db, hub, svc, child, createChild, arm } = setup(AGENT_ID);
+      try {
+        const first = await arm(1450);
+        const claimant = target === "sibling" ? createChild(AGENT_ID) : child;
+        const second = await arm(1450, 200, claimant, "PICODUCK/WOLLIPOG#1450", "PICODUCK/WOLLIPOG");
+        hub.requestHandler = forgeProof(child, first);
+        const settled = await svc.reconcileWorkflowDecision(child.id, first.decision.occurrenceId, { resourceSnapshot: first.snapshot });
+        assert.equal(settled.data?.status, "consumed", settled.error);
+        hub.requestHandler = forgeProof(claimant, second);
+        const reused = await svc.reconcileWorkflowDecision(claimant.id, second.decision.occurrenceId, { resourceSnapshot: second.snapshot });
+        assert.equal(reused.status, 409, `${target}: letter case does not make a second merge`);
+        assert.equal(db.workflowDecisionByOccurrence(second.decision.occurrenceId)?.status, "approved");
+      } finally { db.close(); }
+    }
   });
 
   /** #4067: the child's runner answers a Wollipog-performed forge action with `outcome`. */
@@ -11887,6 +12029,27 @@ test("createSession fails 404 for an unknown agent", () => {
   const res = svc.createSession({ runnerId: RUNNER_ID, workspaceId: WORKSPACE_ID, agentId: "nope" });
   assert.equal(res.ok, false);
   assert.equal(res.status, 404);
+});
+
+test("Restart says why a listed agent is unavailable, and calls only an absent one unknown (#3760)", () => {
+  const { db, svc } = makeHarness();
+  const created = svc.createSession({ runnerId: RUNNER_ID, workspaceId: WORKSPACE_ID, agentId: AGENT_ID });
+  assert.ok(created.ok);
+  db.updateSessionStatus(created.data!.id, "failed", Date.now());
+  const advertise = (change: (agents: AgentDefinition[]) => AgentDefinition[]) => {
+    const meta = runnerMeta();
+    db.registerRunner({ ...meta, agents: change(meta.agents) }, Date.now(), PROTOCOL_VERSION);
+    const { ok, status, error } = svc.restart(created.data!.id) as { ok: boolean; status?: number; error?: string };
+    return ok ? "restarted" : [status, error];
+  };
+  const without = (agents: AgentDefinition[]) => agents.filter((agent) => agent.id !== AGENT_ID);
+  const blocked = (unavailableReason?: string) => (agents: AgentDefinition[]) =>
+    agents.map((agent) => agent.id === AGENT_ID ? { ...agent, available: false, unavailableReason } : agent);
+  const reason = "Provider HOME ownership blocked discovery. A program from an earlier session is still using this account.";
+  assert.deepEqual(advertise(blocked(reason)), [409, `agent '${AGENT_ID}' is unavailable on runner '${RUNNER_ID}': ${reason}`]);
+  for (const change of [blocked(), without]) assert.deepEqual(advertise(change), [404, `unknown agent '${AGENT_ID}' on runner '${RUNNER_ID}'`]);
+  assert.equal(advertise((agents) => agents), "restarted", "the same Restart works once the agent is offered again");
+  db.close();
 });
 
 test("explicitly unavailable agents cannot create sessions", () => {
@@ -19835,6 +19998,86 @@ test("accepted Stops get a persisted bounded completion phase instead of deliver
   assert.equal(db.getSession(id)?.archiveOperation, undefined);
 });
 
+test("a duplicate Stop acceptance after the completion timeout changes nothing until an explicit Retry Stop", (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const { db, hub, svc } = makeHarness();
+  const id = seedSession(svc, hub);
+  db.updateSessionStatus(id, "running", Date.now());
+  const operation = svc.setArchived(id, true).data!.archiveOperation!;
+  const acceptance = {
+    type: "stop_session_result" as const,
+    sessionId: id,
+    operationId: operation.operationId,
+    deliveryAttemptId: db.sessionStopIntent(id)!.deliveryAttemptId,
+    accepted: true,
+  };
+
+  t.mock.timers.tick(1_000);
+  assert.equal(svc.onStopSessionResult(RUNNER_ID, acceptance), true);
+  const acceptedAt = db.sessionStopIntent(id)!.operation.acceptedAt;
+  assert.equal(acceptedAt, Date.now());
+
+  t.mock.timers.tick(SESSION_STOP_TIMEOUT_MS);
+  assert.equal(svc.maintainSessionStopIntents(), 1);
+  const timedOutIntent = db.sessionStopIntent(id)!;
+  const timedOutSession = db.getSession(id)!;
+  assert.equal(timedOutIntent.operation.status, "stop_failed");
+  assert.equal(timedOutIntent.operation.failure?.code, "timeout");
+  assert.equal(timedOutIntent.operation.failure?.failedAt, Date.now());
+  assert.equal(timedOutIntent.operation.acceptedAt, acceptedAt);
+  assert.equal(timedOutIntent.operation.capacityReleased, false);
+  assert.equal(timedOutSession.archived, false);
+
+  // A later clock makes a replaced acceptance or failure timestamp visible.
+  t.mock.timers.tick(1_000);
+  hub.calls.length = 0;
+  hub.sentToRunner.length = 0;
+  assert.equal(svc.onStopSessionResult(RUNNER_ID, acceptance), true,
+    "the duplicate still correlates with the current delivery");
+  assert.deepEqual(db.sessionStopIntent(id), timedOutIntent);
+
+  t.mock.timers.tick(SESSION_STOP_TIMEOUT_MS);
+  assert.equal(svc.maintainSessionStopIntents(), 0, "the duplicate opened no new completion window");
+  assert.deepEqual(db.sessionStopIntent(id), timedOutIntent);
+  assert.deepEqual(db.getSession(id), timedOutSession);
+  assert.deepEqual(hub.calls, [], "unchanged durable state is neither broadcast nor sent to the runner");
+
+  assert.equal(svc.retryStop(id).status, 202);
+  const retriedIntent = db.sessionStopIntent(id)!;
+  assert.equal(retriedIntent.operation.operationId, operation.operationId);
+  assert.notEqual(retriedIntent.deliveryAttemptId, acceptance.deliveryAttemptId);
+  assert.equal(retriedIntent.operation.status, "stop_pending");
+  assert.equal(retriedIntent.operation.failure, undefined);
+  assert.equal(retriedIntent.operation.acceptedAt, undefined);
+  assert.equal(retriedIntent.operation.requestedAt, Date.now());
+  assert.equal(retriedIntent.operation.attemptCount, 1);
+  assert.deepEqual(hub.sentOfType("stop_session").map((message) => message.deliveryAttemptId),
+    [retriedIntent.deliveryAttemptId]);
+
+  // The retry has no recorded acceptance, so only the correlation fences refuse these results.
+  // The foreign runner is current, so its missing ownership alone refuses it.
+  const retryAcceptance = { ...acceptance, deliveryAttemptId: retriedIntent.deliveryAttemptId };
+  const foreignRunnerId = "foreign-runner";
+  db.registerRunner({ ...runnerMeta(), runnerId: foreignRunnerId }, Date.now(), PROTOCOL_VERSION);
+  hub.calls.length = 0;
+  for (const [fence, runnerId, result] of [
+    ["mismatched delivery", RUNNER_ID, acceptance],
+    ["stale operation", RUNNER_ID, { ...retryAcceptance, operationId: "stale-operation" }],
+    ["foreign runner", foreignRunnerId, retryAcceptance],
+  ] as const) {
+    assert.equal(svc.onStopSessionResult(runnerId, result), false, fence);
+    assert.deepEqual(db.sessionStopIntent(id), retriedIntent, fence);
+  }
+  assert.deepEqual(hub.calls, []);
+
+  t.mock.timers.tick(1_000);
+  assert.equal(svc.onStopSessionResult(RUNNER_ID, retryAcceptance), true);
+  assert.equal(db.sessionStopIntent(id)!.operation.acceptedAt, Date.now());
+  t.mock.timers.tick(SESSION_STOP_TIMEOUT_MS - 1);
+  assert.equal(svc.maintainSessionStopIntents(), 0, "the retry gets a full completion window of its own");
+  assert.equal(db.getSession(id)?.archiveStatus, "stop_pending");
+});
+
 test("attaching archive to an older non-archive Stop intent opens a fresh recovery window", () => {
   const { db, hub, svc } = makeHarness();
   const id = seedSession(svc, hub);
@@ -25916,9 +26159,9 @@ test("campaign policy delivered to a child names no manager tool the child tools
   }
 });
 
-test("artifact-only UI evidence snapshots retain their identity through canonicalization", () => {
+test("artifact-only UI evidence snapshots retain their identity through canonicalization", async () => {
   const alphabet = "0123456789abcdef".split("");
-  fc.assert(fc.property(
+  await fc.assert(fc.property(
     fc.array(fc.constantFrom(..."abcdefghijklmnopqrstuvwxyz0123456789_-"), { minLength: 1, maxLength: 32 })
       .map((parts) => parts.join("")),
     fc.array(fc.constantFrom(...alphabet), { minLength: 64, maxLength: 64 })
@@ -26233,6 +26476,214 @@ test("unreviewable UI evidence falls back to the human with a specific reason an
     assert.ok(merge.ok && merge.data, merge.error);
     assert.ok(h.svc.resolveDescendantRequest(h.parent.id, other.id, merge.data.occurrenceId,
       { action: "resolve_workflow_decision", outcome: "approve" }, () => true).ok);
+  } finally {
+    h.db.close();
+  }
+});
+
+// #1329. Signed links here are made up, S3-shaped hosts name buckets that do not exist, and nothing
+// fetches any of them.
+const EVIDENCE_CLOCK = Date.UTC(2026, 0, 2, 12);
+const signedEvidence = (evidenceId: string, lifetimeSeconds = 7200) => ({
+  evidenceId, sha256: "a".repeat(64),
+  uri: `https://evidence.example/${evidenceId}.png?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Date=20260102T110000Z` +
+    `&X-Amz-Expires=${lifetimeSeconds}&X-Amz-Signature=made-up-secret`,
+});
+/** A CloudFront link with a custom policy, whose end is inside the policy. */
+const policyEvidence = (evidenceId: string, expiresAt: number) => ({
+  evidenceId, sha256: "c".repeat(64),
+  uri: `https://evidence.example/${evidenceId}.png?Policy=${Buffer.from(JSON.stringify({ Statement: [{ Resource: "https://evidence.example/*",
+    Condition: { DateLessThan: { "AWS:EpochTime": expiresAt / 1000 } } }] })).toString("base64").replaceAll("+", "-").replaceAll("=", "_").replaceAll("/", "~")}` +
+    "&Signature=made-up-secret&Key-Pair-Id=MADEUP",
+});
+const unsignedEvidence = (evidenceId: string) => ({
+  evidenceId, sha256: "b".repeat(64),
+  uri: `https://made-up-bucket.s3.us-east-1.amazonaws.com/${evidenceId}.png?versionId=made-up-secret`,
+});
+
+/** Stores a decision as one requested before unusable links were refused: its snapshot and digest are
+ * those the server computed for `evidence`, whatever creation says about it now. */
+function storeEvidenceDecision(h: ReturnType<typeof uiEvidenceReviewHarness>, childId: string, requestId: string,
+  evidence: unknown[]): string {
+  const created = h.request(childId, requestId,
+    [{ evidenceId: "placeholder", uri: "https://evidence.example/a.png", sha256: "a".repeat(64) }]);
+  assert.ok(created.ok && created.data, created.error);
+  const snapshot = normalizeWorkflowDecisionSnapshot({ category: "ui_evidence_approval", evidence });
+  assert.ok(snapshot.ok, snapshot.error ?? "stored snapshots stay valid");
+  h.db.raw().prepare("UPDATE workflow_decisions SET resource_snapshot=?, resource_digest=? WHERE occurrence_id=?")
+    .run(JSON.stringify(snapshot.data), auditDigest(snapshot.data)!, created.data.occurrenceId);
+  return created.data.occurrenceId;
+}
+
+test("a new request with an unusable evidence link is refused by item, field and reason, never the link (#1329)", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: EVIDENCE_CLOCK });
+  const h = uiEvidenceReviewHarness();
+  try {
+    const child = h.createChild("UI Child");
+    const { uri: _signed, ...shot } = h.screenshot(child.id, "shot").item;
+    const remedy = "Attach the capture as a Session artifact, or use a signed link that has not expired";
+    const cases: Array<[string, unknown[], string]> = [
+      ["unsigned", [signedEvidence("usable"), unsignedEvidence("private")],
+        `evidence item 2: uri carries no authorization. ${remedy}`],
+      ["expired", [signedEvidence("expired", 60)], `evidence item 1: uri has expired. ${remedy}`],
+      ["policy", [policyEvidence("policy", EVIDENCE_CLOCK)], `evidence item 1: uri has expired. ${remedy}`],
+      // The URL parser reads past a raw character that ends the link in text, so records could not leave its query out.
+      ...["\t", "\n", " ", '"', "<", "`", "\\"].map((raw, index): [string, unknown[], string] =>
+        [`raw ${index}`, [signedEvidence("usable"), { ...signedEvidence("raw"), uri: signedEvidence("raw").uri.replace("&X-Amz-Date", `&v=1${raw}2&X-Amz-Date`) }],
+          "evidence item 2: uri is a signed link, so it must be percent-encoded, without raw whitespace, control characters, " +
+          "quotes, angle brackets, backticks or backslashes"]),
+    ];
+    for (const [requestId, evidence, expected] of cases) {
+      const refused = h.request(child.id, requestId, evidence);
+      assert.equal(refused.status, 400, requestId);
+      assert.equal(refused.error, expected);
+      assert.equal(h.db.workflowDecisionByRequestId(child.id, requestId), null, "nothing is stored");
+    }
+    const usable = h.request(child.id, "usable", [signedEvidence("usable")]);
+    assert.ok(usable.ok && usable.data, usable.error);
+    assert.ok(h.request(child.id, "artifact", [{ ...shot, uri: unsignedEvidence("copy").uri }]).ok,
+      "an artifact is judged by its own checked bytes, so its external copy does not matter");
+
+    // An ordinary link holds nothing to leave out, and a request stored earlier is still found, approved and consumed.
+    assert.ok(h.request(child.id, "ordinary", [{ evidenceId: "ordinary", uri: "https://evidence.example/a shot.png?q=two words", sha256: "a".repeat(64) }]).ok);
+    const raw = { ...signedEvidence("raw", 172_800), uri: signedEvidence("raw", 172_800).uri.replace("X-Amz-Date", "X-Amz-\tDate") };
+    const storedId = storeEvidenceDecision(h, child.id, "stored-raw", [raw]);
+    const repeated = h.request(child.id, "stored-raw", [raw]);
+    assert.ok(repeated.ok && repeated.data?.occurrenceId === storedId, repeated.error);
+    assert.ok(h.svc.approve(child.id, storedId, "approve", { kind: "human", id: "owner" }, undefined, () => true, ["raw"]).ok);
+    assert.ok((await h.svc.consumeWorkflowDecision(child.id, storedId, { resourceSnapshot: repeated.data.resourceSnapshot })).ok);
+
+    // The same request repeated after its link expired is still the stored occurrence, not a new request.
+    t.mock.timers.setTime(EVIDENCE_CLOCK + 24 * 3_600_000);
+    const replayed = h.request(child.id, "usable", [signedEvidence("usable")]);
+    assert.ok(replayed.ok && replayed.data, replayed.error);
+    assert.equal(replayed.data.occurrenceId, usable.data.occurrenceId);
+    assert.equal(replayed.data.resourceDigest, usable.data.resourceDigest);
+  } finally {
+    h.db.close();
+  }
+});
+
+test("approving evidence whose link is unusable now is refused, stays pending and can still be denied (#1329)", (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: EVIDENCE_CLOCK });
+  const h = uiEvidenceReviewHarness();
+  try {
+    const child = h.createChild("UI Child");
+    const human = { kind: "human", id: "owner" } as const;
+    const expiring = h.request(child.id, "expiring", [signedEvidence("first"), signedEvidence("second", 172_800)]);
+    assert.ok(expiring.ok && expiring.data, expiring.error);
+    const { occurrenceId, resourceDigest } = expiring.data;
+    // Expires between the card's last render and Approve: every item is still sent as reviewed.
+    t.mock.timers.setTime(EVIDENCE_CLOCK + 3_600_000);
+    const card = h.svc.approve(child.id, occurrenceId, "approve", human, undefined, () => true, ["first", "second"]);
+    assert.equal(card.status, 409, card.error);
+    assert.equal(card.error, 'Evidence "first": its link has expired. Deny this request and ask for a new capture');
+    const direct = h.svc.resolveWorkflowDecision(h.parent.id, child.id, occurrenceId,
+      { outcome: "approve", evidenceReviewed: ["second"] }, "human", human, () => true);
+    assert.equal(direct.error, card.error, "leaving the item out of the reviewed list does not get past it");
+    const stored = h.db.workflowDecisionByOccurrence(occurrenceId)!;
+    assert.equal(stored.status, "pending");
+    assert.equal(stored.resourceDigest, resourceDigest);
+
+    const custom = h.request(child.id, "custom", [policyEvidence("custom", Date.now() + 60_000)]);
+    assert.ok(custom.ok && custom.data, custom.error);
+    t.mock.timers.setTime(Date.now() + 60_000);
+    assert.equal(h.svc.approve(child.id, custom.data.occurrenceId, "approve", human, undefined, () => true, ["custom"]).error,
+      'Evidence "custom": its link has expired. Deny this request and ask for a new capture');
+    assert.equal(h.db.workflowDecisionByOccurrence(custom.data.occurrenceId)!.status, "pending");
+
+    const unsigned = storeEvidenceDecision(h, child.id, "unsigned", [unsignedEvidence("private")]);
+    const refused = h.svc.resolveWorkflowDecision(h.parent.id, child.id, unsigned,
+      { outcome: "approve", evidenceReviewed: ["private"] }, "human", human, () => true);
+    assert.equal(refused.status, 409);
+    assert.equal(refused.error,
+      'Evidence "private": its link carries no authorization. Deny this request and ask for a new capture');
+    assert.equal(h.db.workflowDecisionByOccurrence(unsigned)!.status, "pending");
+    for (const id of [occurrenceId, custom.data.occurrenceId, unsigned]) {
+      assert.ok(h.svc.approve(child.id, id, "deny", human).ok, "Deny never waits on evidence");
+    }
+  } finally {
+    h.db.close();
+  }
+});
+
+test("a denial records which evidence was unavailable then, and an ordinary denial records none (#1329)", (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: EVIDENCE_CLOCK });
+  const h = uiEvidenceReviewHarness();
+  try {
+    const child = h.createChild("UI Child");
+    const human = { kind: "human", id: "owner" } as const;
+    const evidence = [signedEvidence("usable"), unsignedEvidence("private"), signedEvidence("expired", 60)];
+    const expected = [{ evidenceId: "private", reason: "no_authorization" }, { evidenceId: "expired", reason: "expired" }];
+    const promptOf = (occurrenceId: string) => (h.db.raw()
+      .prepare("SELECT payload_json FROM session_prompt_commands WHERE session_id=?").all(child.id) as Array<{ payload_json: string }>)
+      .map((row) => (JSON.parse(row.payload_json) as { text: string }).text)
+      .concat(h.hub.sentOfType("prompt_session").map((message) => message.text))
+      .find((text) => text.includes(occurrenceId))?.split("[Wollipog Workflow Decision").at(-1) ?? "";
+    const recorded = (occurrenceId: string) => h.db.listGovernanceAudit(child.id)
+      .find((entry) => entry.requestId === occurrenceId && entry.stage === "resolution")?.workflowDecision as
+        { evidenceUnavailable?: unknown } | undefined;
+    const line = "2 of 3 evidence items were unavailable when this was decided";
+
+    const byHuman = storeEvidenceDecision(h, child.id, "by-human", evidence);
+    const digest = h.db.workflowDecisionByOccurrence(byHuman)!.resourceDigest;
+    const denied = h.svc.resolveWorkflowDecision(h.parent.id, child.id, byHuman,
+      { outcome: "deny", childMessage: "The dialog is cut off." }, "human", human, () => true);
+    assert.ok(denied.ok && denied.data, denied.error);
+    assert.deepEqual((denied.data as { evidenceUnavailable?: unknown }).evidenceUnavailable, expected);
+    assert.equal(denied.data.resourceDigest, digest, "the snapshot's identity is unchanged");
+    assert.equal(denied.data.childMessage, "The dialog is cut off.", "the reviewer's own words stay as written");
+    assert.deepEqual(recorded(byHuman)?.evidenceUnavailable, expected);
+    assert.ok(promptOf(byHuman).includes(line) && promptOf(byHuman).includes("The dialog is cut off."), promptOf(byHuman));
+    assert.doesNotMatch(promptOf(byHuman), /because/iu, "a fact at the time, never the reason for the denial");
+
+    // As an older control plane left it: the outcome stands, and nothing claims it was judged.
+    h.db.raw().prepare("UPDATE workflow_decisions SET evidence_unavailable=NULL WHERE occurrence_id=?").run(byHuman);
+    const earlier = h.db.workflowDecisionByOccurrence(byHuman)!;
+    assert.equal(earlier.status, "denied");
+    assert.equal("evidenceUnavailable" in earlier, false);
+
+    const byPolicy = storeEvidenceDecision(h, child.id, "by-policy", [policyEvidence("policy", EVIDENCE_CLOCK)]);
+    const policyDenied = h.svc.resolveWorkflowDecision(h.parent.id, child.id, byPolicy, { outcome: "deny" }, "human", human, () => true);
+    assert.deepEqual((policyDenied.data as { evidenceUnavailable?: unknown } | undefined)?.evidenceUnavailable,
+      [{ evidenceId: "policy", reason: "expired" }], policyDenied.error);
+
+    // Every item usable is an explicit empty list; a record from before this was judged has none.
+    const ordinary = h.request(child.id, "ordinary", [signedEvidence("usable")]);
+    assert.ok(ordinary.ok && ordinary.data, ordinary.error);
+    assert.equal("evidenceUnavailable" in ordinary.data, false, "a pending decision has not been judged");
+    assert.ok(h.svc.approve(child.id, ordinary.data.occurrenceId, "deny", human).ok);
+    assert.deepEqual(recorded(ordinary.data.occurrenceId)?.evidenceUnavailable, []);
+    assert.doesNotMatch(promptOf(ordinary.data.occurrenceId), /unavailable/u);
+    const approved = h.request(child.id, "approved", [signedEvidence("usable")]);
+    assert.ok(approved.ok && approved.data, approved.error);
+    assert.ok(h.svc.approve(child.id, approved.data.occurrenceId, "approve", human, undefined, () => true, ["usable"]).ok);
+    assert.equal("evidenceUnavailable" in recorded(approved.data.occurrenceId)!, false, "only a denial is judged this way");
+
+    const audit = JSON.stringify(h.db.listGovernanceAudit(child.id));
+    const projection = JSON.stringify(h.db.campaignProjection(h.parent.id));
+    for (const text of [audit, projection, promptOf(byHuman)]) {
+      assert.doesNotMatch(text, /made-up-secret|X-Amz|amazonaws|evidence\.example/u, "no link or query reaches a record");
+    }
+  } finally {
+    h.db.close();
+  }
+});
+
+test("an approval given while its link worked is consumed unchanged after the link expires (#1329)", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: EVIDENCE_CLOCK });
+  const h = uiEvidenceReviewHarness();
+  try {
+    const child = h.createChild("UI Child");
+    const requested = h.request(child.id, "usable", [signedEvidence("usable")]);
+    assert.ok(requested.ok && requested.data, requested.error);
+    assert.ok(h.svc.approve(child.id, requested.data.occurrenceId, "approve", { kind: "human", id: "owner" }, undefined,
+      () => true, ["usable"]).ok);
+    t.mock.timers.setTime(EVIDENCE_CLOCK + 24 * 3_600_000);
+    const consumed = await h.svc.consumeWorkflowDecision(child.id, requested.data.occurrenceId,
+      { resourceSnapshot: requested.data.resourceSnapshot });
+    assert.ok(consumed.ok, consumed.error);
+    assert.equal(consumed.data?.resourceDigest, requested.data.resourceDigest);
   } finally {
     h.db.close();
   }

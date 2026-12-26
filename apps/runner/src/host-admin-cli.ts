@@ -469,7 +469,8 @@ export function formatStatus(status: HostAdminStatusView): string {
     `Bind              ${status.bind.host}:${status.bind.port} (${status.bind.mode}${status.bind.tailnetOnly ? ", tailnet only" : ""})`,
     `Public Origin     ${status.publicOrigin ?? "(not configured; set CONTROL_PLANE_PUBLIC_ORIGIN)"}`,
     `Dashboard         ${status.dashboard.webServed ? "web bundle served" : "web bundle not served"}` +
-      (status.dashboard.pairingHosts.length ? ` via ${status.dashboard.pairingHosts.join(", ")}` : ""),
+      (status.dashboard.pairingHosts.length ? ` via ${status.dashboard.pairingHosts.join(", ")}` : "") +
+      (status.dashboard.webServed ? "" : "; set WOLLIPOG_WEB_DIST to a bundle the control plane can read (see `wollipog admin doctor`)"),
     `Database          ${status.database.ready ? "ready" : "NOT READY"}  ${status.database.path}`,
     `Artifact Store    ${status.artifactStore.ready ? "ready" : "NOT READY"}  ${status.artifactStore.path}`,
     `Local Credential  ${status.localCredential.safe ? "safe" : "UNSAFE"}  ${status.localCredential.path}`,

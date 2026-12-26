@@ -2,7 +2,7 @@ import React, { useEffect, useState } from "react";
 import { useApi } from "../../api-context.js";
 import { ApiError } from "../../api.js";
 import { CampaignIssueScopeSummary } from "../CampaignIssueScopePanel.js";
-import { temporaryBranchDecisionKeptByPolicy, type CampaignAuthorityEvaluation, type PendingApproval, type PullRequestClosingReferenceCheck, type WorkflowDecisionOwnerRule, type WorkflowDecisionResourceSnapshot } from "@wollipog/protocol";
+import { oneActionApprovalOption, temporaryBranchDecisionKeptByPolicy, type CampaignAuthorityEvaluation, type PendingApproval, type PullRequestClosingReferenceCheck, type WorkflowDecisionOption, type WorkflowDecisionOwnerRule, type WorkflowDecisionResourceSnapshot } from "@wollipog/protocol";
 import { IssueClosureSummary } from "../IssueClosureSummary.js";
 import { AutomationCreationSummary } from "../AutomationCreationSummary.js";
 import { LocationSwitchSummary } from "./LocationSwitchSummary.js";
@@ -69,9 +69,19 @@ function CampaignProposal({ snapshot, occurrenceId }: {
   </>;
 }
 
+/** The one action a one-action approval (#5377) asks the owner to approve, in the agent's words.
+ * It is read here, as a fact, rather than on the Approve button, however long it is. The card's
+ * Approve takes the action (`id`) and its details (`${id}-details`) as its accessible description. */
+function ApprovalAction({ option, id }: { option: WorkflowDecisionOption; id?: string | undefined }) {
+  return <dl className="facts" aria-label="Action to Approve">
+    <div><dt>Action</dt><dd {...(id ? { id } : {})}>{option.label}</dd></div>
+    {option.description && <div><dt>Details</dt><dd {...(id ? { id: `${id}-details` } : {})}>{option.description}</dd></div>}
+  </dl>;
+}
+
 /** What a workflow decision decides, as facts (§5.4): the Request Card's body for the kinds without
  * a review of their own, and the read-only summary of a decision the Orchestrator owns. */
-export function WorkflowDecisionSummary({ snapshot, publicationRoute, occurrenceId, closingReferenceCheck, scopeMaxIssuesIncrease, authority, authorityReason, scopeDecisionDetails, nonBlocking = true }: {
+export function WorkflowDecisionSummary({ snapshot, publicationRoute, occurrenceId, closingReferenceCheck, scopeMaxIssuesIncrease, authority, authorityReason, scopeDecisionDetails, nonBlocking = true, actionId }: {
   snapshot: WorkflowDecisionResourceSnapshot;
   publicationRoute?: CampaignAuthorityEvaluation["publicationRoute"];
   occurrenceId?: string;
@@ -85,6 +95,8 @@ export function WorkflowDecisionSummary({ snapshot, publicationRoute, occurrence
   /** Whether the requesting session keeps working while waiting (Orchestrator roots) rather than
    * parking on this card (standalone Normal sessions). */
   nonBlocking?: boolean;
+  /** The id for a one-action approval's Action facts (#5377), which its Approve names as its description. */
+  actionId?: string;
 }) {
   const delegationFailure = (authorityReason && TEMPORARY_DELEGATION_FAILURE_COPY[authorityReason]) ??
     "Your approval is required for this deletion; a creation receipt does not delegate the decision.";
@@ -122,20 +134,30 @@ export function WorkflowDecisionSummary({ snapshot, publicationRoute, occurrence
         <p>Approving adds this repository to the campaign, so the Orchestrator can work in it like its other repositories.
           Declining changes nothing, and the work that needs it stays blocked on you.</p>
       </section>;
-    case "implementation_question":
+    case "implementation_question": {
+      const action = oneActionApprovalOption(snapshot);
       return <>
         <p>{snapshot.question}</p>
-        {authorityReason !== "credential_screen_review" && <ul>{snapshot.options.map((option) => <li key={option.optionId}>{option.label}</li>)}</ul>}
+        {authorityReason !== "credential_screen_review" && (action ? <ApprovalAction option={action} id={actionId} />
+          : <ul>{snapshot.options.map((option) => <li key={option.optionId}>{option.label}</li>)}</ul>)}
       </>;
-    case "owner_decision":
+    }
+    case "owner_decision": {
       // A decision the campaign's owner kept (#4064): the root's question, what it rests on, and
-      // the options, of which only the owner chooses one.
+      // the options, of which only the owner chooses one. An Owner Approval names one action
+      // (#5377), read here as a fact while its buttons say Approve and Do Not Proceed.
       // Its material is the root's Markdown, links included (#4270), never a monospace block. An
       // Owner Question (#4270) is normally answered as a question; this summary is its read-only form.
+      const action = oneActionApprovalOption(snapshot);
       return <>
         <p>{snapshot.question}</p>
-        {snapshot.material && <div><StructuredQuestionText>{snapshot.material}</StructuredQuestionText></div>}
-        {authorityReason !== "credential_screen_review" && !snapshot.ruleDelegation && snapshot.options.length > 0 && <ul>{snapshot.options.map((option) => <li key={option.optionId}>
+        {snapshot.material && <div>{snapshot.operation?.administration
+          ? snapshot.material.split("```").map((part, index) => index % 2
+            ? <div key={index} className="code-well"><pre>{part.slice(1, -1)}</pre></div>
+            : <StructuredQuestionText key={index}>{part}</StructuredQuestionText>)
+          : <StructuredQuestionText>{snapshot.material}</StructuredQuestionText>}</div>}
+        {authorityReason !== "credential_screen_review" && action && <ApprovalAction option={action} id={actionId} />}
+        {authorityReason !== "credential_screen_review" && !action && !snapshot.ruleDelegation && snapshot.options.length > 0 && <ul>{snapshot.options.map((option) => <li key={option.optionId}>
           {option.label}{option.optionId === snapshot.recommendedOptionId ? " (Recommended)" : ""}
           {option.description ? <>: {option.description}</> : null}
         </li>)}</ul>}
@@ -147,6 +169,7 @@ export function WorkflowDecisionSummary({ snapshot, publicationRoute, occurrence
             ? "You kept this decision, so only you can make it. The Orchestrator keeps working while it waits."
             : "Only you can make this decision."}</p>}
       </>;
+    }
     case "campaign_issue_scope":
       return <CampaignIssueScopeSummary snapshot={snapshot} decisionDetails={scopeDecisionDetails} {...(scopeMaxIssuesIncrease ? { derivedIncrease: scopeMaxIssuesIncrease } : {})} />;
     case "issue_closure":
@@ -238,6 +261,19 @@ export function WorkflowDecisionSummary({ snapshot, publicationRoute, occurrence
         </code></dd></div>
       </dl>;
     }
+    case "review_attempt_recovery":
+      return <section aria-label="Review Attempt Recovery">
+        <p>Both counted attempts failed. Approve one more attempt after the cause is fixed. If it fails, stop. A merge still requires a valid review and passing checks.</p>
+        <dl className="facts">
+          <div><dt>Pull Request</dt><dd>{snapshot.repository}#{snapshot.pullRequest}</dd></div>
+          <div><dt>Head</dt><dd><code>{snapshot.headSha}</code></dd></div>
+          <div><dt>Review Run</dt><dd>Epoch {snapshot.epoch}, round {snapshot.round}</dd></div>
+          {snapshot.failures?.map(failure => <div key={failure.reviewSessionId}>
+            <dt>Attempt {failure.attempt}</dt><dd>{failure.failureClass} · {failure.reviewSessionId} · <code>{failure.headSha}</code></dd>
+          </div>)}
+          <div><dt>Reason</dt><dd>{snapshot.reason}</dd></div>
+        </dl>
+      </section>;
     case "review_round_extension":
       // What the person is asked to grant: more cross-model review rounds, and why (#3369).
       return <dl className="facts">

@@ -1,5 +1,5 @@
 import type { CodexAppServerCapabilities } from "@wollipog/protocol";
-import { run, type ResolvedLaunch } from "./resolve.js";
+import { run, unanswered, type ExecResult, type ResolvedLaunch } from "./resolve.js";
 import type { CodexProbeObserver } from "../codex-probe.js";
 import { classifyCodexSandboxProbe, codexSandboxProbeCommand } from "../codex-sandbox-probe-command.js";
 
@@ -18,6 +18,7 @@ export interface ProbeResult {
   stderr: string;
   timedOut?: boolean;
   errorCode?: string;
+  probe?: ExecResult["probe"];
 }
 
 function semverParts(version: string): [number, number, number] | null {
@@ -39,34 +40,33 @@ export function supportsStructuredCodexDeviceLogin(version: string | undefined):
   return !!version && versionAtLeast(version, MIN_VERIFIED_CODEX_DEVICE_LOGIN_VERSION);
 }
 
+/** The check got no answer. Every other failure is an answer about the installation itself. */
+export function codexCheckFailed(capability: Pick<CodexAppServerCapabilities, "failure"> | undefined): boolean {
+  return capability?.failure?.code === "probe_timeout" || capability?.failure?.code === "probe_failed";
+}
+
 /** Convert the bounded `codex app-server --help` probe into a stable, secret-safe result. Each
- * failure message is shown to people as the reason Codex needs setup, so it names the fix. */
-export function interpretCodexAppServerProbe(version: string | undefined, result: ProbeResult): CodexAppServerCapabilities {
-  if (result.timedOut) {
-    return {
-      status: "unsupported",
-      installedVersion: version,
-      appServerAvailable: false,
-      failure: {
-        code: "probe_timeout",
-        message: "Wollipog couldn't check this Codex installation in time. Rediscover to try again.",
-        retryable: true,
-      },
-    };
-  }
-  if (result.errorCode) {
-    return {
-      status: "unsupported",
-      installedVersion: version,
-      appServerAvailable: false,
-      failure: {
-        code: "probe_failed",
-        message: "Wollipog couldn't check this Codex installation. Rediscover to try again.",
-        retryable: true,
-      },
-    };
-  }
-  if (result.code !== 0) {
+ * failure message is shown to people as the reason Codex needs setup, so it names the fix.
+ * `versionProbe` tells a version that got no answer from one that could not be read. An answer that
+ * proves the installation incompatible wins over a probe without one. */
+export function interpretCodexAppServerProbe(
+  version: string | undefined, result: ProbeResult, versionProbe?: ProbeResult,
+): CodexAppServerCapabilities {
+  const helpAnswered = !unanswered(result);
+  const readable = version !== undefined && semverParts(version) !== null;
+  const versionLost = !readable && (versionProbe ? unanswered(versionProbe) : !helpAnswered);
+  const unchecked = (probe: ProbeResult): CodexAppServerCapabilities => ({
+    status: "unsupported",
+    installedVersion: version,
+    appServerAvailable: helpAnswered,
+    failure: {
+      code: probe.timedOut ? "probe_timeout" : "probe_failed",
+      message: `Wollipog couldn't check this Codex installation${probe.timedOut ? " in time" : ""}. It tries again automatically, or you can rediscover now.`,
+      retryable: true,
+    },
+  });
+  if (!helpAnswered && (readable ? versionAtLeast(version) : versionLost)) return unchecked(result);
+  if (helpAnswered && result.code !== 0) {
     return {
       status: "unsupported",
       installedVersion: version,
@@ -85,7 +85,7 @@ export function interpretCodexAppServerProbe(version: string | undefined, result
     ["stdio transport", /stdio:\/\//i],
     ["schema generator", /generate-json-schema/i],
   ].filter(([, pattern]) => !(pattern as RegExp).test(help)).map(([name]) => name as string);
-  if (missing.length) {
+  if (helpAnswered && missing.length) {
     return {
       status: "unsupported",
       installedVersion: version,
@@ -97,15 +97,17 @@ export function interpretCodexAppServerProbe(version: string | undefined, result
       },
     };
   }
-  if (!version || !versionAtLeast(version)) {
+  if (versionLost) return unchecked(versionProbe!);
+  if (!readable || !versionAtLeast(version)) {
     return {
       status: "unsupported",
-      installedVersion: version,
-      appServerAvailable: true,
-      transport: "stdio",
+      // Without a readable version, compatibility is unknown rather than disproved.
+      installedVersion: readable ? version : undefined,
+      appServerAvailable: helpAnswered,
+      ...(helpAnswered ? { transport: "stdio" as const } : {}),
       failure: {
         code: "version_unverified",
-        message: version
+        message: readable
           ? `Codex ${version} is older than the supported version ${MIN_VERIFIED_CODEX_APP_SERVER_VERSION}. Update Codex, then rediscover.`
           : `Wollipog couldn't read this Codex version. App Server needs Codex ${MIN_VERIFIED_CODEX_APP_SERVER_VERSION} or newer.`,
         retryable: false,
@@ -183,10 +185,11 @@ export async function probeNativeCodexAppServer(
   version: string | undefined,
   observer: CodexProbeObserver & { env?: Record<string, string> } = {},
   platform: NodeJS.Platform = process.platform,
+  versionProbe?: ProbeResult,
 ): Promise<CodexAppServerCapabilities> {
   const probe = nativeCodexAppServerProbeArgs(launch);
   const result = await run(probe.command, probe.args, { timeoutMs: 8000, maxBuffer: 256 * 1024, trackDescendants: true, ...observer });
-  const compatibility = interpretCodexAppServerProbe(version, result);
+  const compatibility = interpretCodexAppServerProbe(version, result, versionProbe);
   if (platform !== "linux" || compatibility.status !== "supported") return compatibility;
   const sandbox = nativeCodexCommandSandboxProbeArgs(launch);
   if (!sandbox) return compatibility;
@@ -199,8 +202,9 @@ export async function probeWslCodexAppServer(
   distro: string,
   launch: ResolvedLaunch,
   version: string | undefined,
+  versionProbe?: ProbeResult,
 ): Promise<CodexAppServerCapabilities> {
   const probe = wslCodexAppServerProbeArgs(distro, launch);
-  const result = await run(probe.command, probe.args, { timeoutMs: 10000, maxBuffer: 256 * 1024 });
-  return interpretCodexAppServerProbe(version, result);
+  const result = await run(probe.command, probe.args, { timeoutMs: 10000, maxBuffer: 256 * 1024, isolated: true });
+  return interpretCodexAppServerProbe(version, result, versionProbe);
 }

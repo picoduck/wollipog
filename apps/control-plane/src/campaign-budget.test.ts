@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import fc from "fast-check";
+import * as fc from "fast-check";
 import { ANTIGRAVITY_AGENT_ID, DEFAULT_ORCHESTRATOR_DEFAULTS, HUMAN_ONLY_PARENT_CONTROL_POLICY, PROTOCOL_VERSION,
   RUNNER_CAPABILITY_MIN_PROTOCOL, projectSessionEventPayloadForProtocol,
   validCampaignBudgetAuthority, type CampaignBudgetAuthority, type RunnerMetadata, type SessionEventPayload } from "@wollipog/protocol";
@@ -1130,8 +1130,8 @@ test("durable accounting survives reconnect/reopen, transcript clearing, and rep
   finally { reopened.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 
-test("generated competing tool reservations always conserve the immutable envelope", () => {
-  fc.assert(fc.property(fc.integer({ min: 3, max: 1000 }), fc.array(fc.integer({ min: 1, max: 1000 }), { minLength: 1, maxLength: 5 }), (ceiling, requests) => {
+test("generated competing tool reservations always conserve the immutable envelope", async () => {
+  await fc.assert(fc.property(fc.integer({ min: 3, max: 1000 }), fc.array(fc.integer({ min: 1, max: 1000 }), { minLength: 1, maxLength: 5 }), (ceiling, requests) => {
     const h = harness();
     try {
       assert.ok(h.enable(allowance({ toolCalls: ceiling, concurrency: 5 })).ok);

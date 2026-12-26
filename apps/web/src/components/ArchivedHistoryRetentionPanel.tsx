@@ -188,7 +188,7 @@ function ArchivedHistoryRetentionEditor() {
       notice={source ? <Notice compact tone="neutral" role="note">{source}</Notice> : undefined}
       failure={groupFailure}
       foot={(
-        <details className="disclosure">
+        <details className="disclosure inline">
           <summary><ChevronRightIcon size={14} className="disclosure-chevron" />About Archived History Retention</summary>
           <div className="disclosure-body">
             <p>A prune removes tool calls and their output, file edits, reasoning, and intermediate messages from sessions archived longer than the threshold. Prompts, the final response, usage and cost, and attachments are kept, and the session stays in the archive.</p>

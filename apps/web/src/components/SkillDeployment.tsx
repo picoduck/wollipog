@@ -244,7 +244,7 @@ export function SkillDeployment<T extends SkillRule>(props: SkillDeploymentProps
                   {state && !state.loadError && deployment.rows.map((row) => agentRow(runner, row))}
                   {ineligible > 0 && (
                     <tr className="skill-deployment-ineligible">
-                      <td colSpan={4}>
+                      <td colSpan={4} className="disclosure inline">
                         <button
                           type="button"
                           className="disclosure-trigger"

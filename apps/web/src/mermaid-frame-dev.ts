@@ -37,7 +37,7 @@ export function mermaidFrameDevScript(entry: string): Plugin {
     apply: "serve",
     configureServer(server) {
       server.watcher.on("change", (file) => {
-        if (/[\\/]src[\\/]mermaid-(?:frame|config|svg)\.ts$/.test(file)) script = null;
+        if (/[\\/]src[\\/]mermaid-(?:frame|config|svg|layout)\.ts$/.test(file)) script = null;
       });
       server.middlewares.use(MERMAID_FRAME_DEV_PATH, (_request, response, next) => {
         script ??= bundle();

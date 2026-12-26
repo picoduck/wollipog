@@ -44,6 +44,40 @@ concurrency:
 # lane exists for WSL2 and the native Windows adapters, not to compare images; if Windows Server
 # 2022 coverage is ever wanted, add a `windows-2022` lane rather than another alias of the latest.
 jobs:
+  packaged-discovery:
+    if: github.event_name != 'pull_request' || github.event.action == 'ready_for_review' || github.event.pull_request.draft == false
+    name: Packaged Discovery (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Setup pnpm
+        uses: pnpm/action-setup@0977fd99725f1db4007ccb2928dbb4e90d06cc86 # v6.0.10
+      - name: Setup Node 24
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+      - name: Install Dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Build Native Packaged Runner
+        env:
+          TARGET_TRIPLE: ${{ matrix.target }}
+        run: pnpm --filter @wollipog/runner build:binary
+      - name: Verify Packaged Discovery Probe Worker
+        timeout-minutes: 3
+        run: node apps/runner/scripts/verify-discovery-probe-worker-binary.mjs --packaged
+
   upgrade-compatibility:
     if: github.event_name != 'pull_request' || github.event.action == 'ready_for_review' || github.event.pull_request.draft == false
     name: Upgrade Compatibility (${{ matrix.os }})
@@ -134,6 +168,9 @@ jobs:
       - name: Verify Native Isolation Adapter
         run: node --import tsx --test apps/runner/src/execution-isolation.test.ts apps/runner/src/runner-data-dir.test.ts apps/runner/src/spawn.test.ts apps/runner/src/linux-cgroup.test.ts
 
+      - name: Verify Discovery Probe Worker
+        run: node --import tsx --test apps/runner/src/discovery/probe-worker.test.ts apps/runner/src/discovery/probe-worker-recovery.test.ts apps/runner/src/discovery/probe-worker-shutdown.test.ts
+
       - name: Verify Guard Parameter Operators
         run: node --import tsx --test apps/runner/src/managed-worktree-parameter-operators.test.ts
 
@@ -173,6 +210,10 @@ jobs:
             node apps/runner/scripts/verify-account-config-windows-helper.mjs --packaged
           fi
           node apps/runner/scripts/verify-provider-home-worker-binary.mjs --packaged
+
+      - name: Verify Packaged Discovery Probe Worker
+        timeout-minutes: 3
+        run: node apps/runner/scripts/verify-discovery-probe-worker-binary.mjs --packaged
 
       - name: Verify Darwin Profile Creation Conformance
         if: matrix.os == 'macos-latest'
@@ -274,6 +315,17 @@ jobs:
           printf '%s\n' "$output"
           if printf '%s' "$output" | grep -q '^# skipped 0$'; then exit 0; fi
           echo "the Seatbelt hook-state test must run rather than skip on this job" >&2
+          exit 1
+
+      - name: Verify Native macOS npm Codex Activation and Recovery
+        if: matrix.os == 'macos-latest'
+        shell: bash
+        run: |
+          set -euo pipefail
+          output=$(node --import tsx --test --test-reporter=tap apps/runner/src/discovery/npm-recovery.test.ts apps/runner/src/discovery/ordinary-releases.test.ts < /dev/null)
+          printf '%s\n' "$output"
+          if printf '%s' "$output" | grep -q '^# skipped 0$'; then exit 0; fi
+          echo "the native npm activation and recovery fixtures must run on macOS" >&2
           exit 1
 
       - name: Verify Native macOS Skill Filesystem Adapter
@@ -419,6 +471,17 @@ jobs:
             if ($safeWslExit -ne 0) { throw "safe Direct WSL Agent Control integration test failed" }
             if ($safeWslOutput -notmatch '(?m)^# pass 1\r?$' -or $safeWslOutput -notmatch '(?m)^# skipped 0\r?$') {
               throw "safe Direct WSL Agent Control integration test did not execute exactly once"
+            }
+
+            $savedProbePreference = $ErrorActionPreference
+            $ErrorActionPreference = "Continue"
+            $wslProbeOutput = node --import tsx --test --test-reporter=tap apps/runner/src/discovery/probe-worker.wsl.test.ts 2>&1 | Out-String
+            $wslProbeExit = $LASTEXITCODE
+            $ErrorActionPreference = $savedProbePreference
+            Write-Host $wslProbeOutput
+            if ($wslProbeExit -ne 0) { throw "WSL discovery probe cleanup test failed" }
+            if ($wslProbeOutput -notmatch '(?m)^# pass 7\r?$' -or $wslProbeOutput -notmatch '(?m)^# skipped 0\r?$') {
+              throw "WSL discovery probe cleanup tests did not execute exactly seven times"
             }
           }
           finally {

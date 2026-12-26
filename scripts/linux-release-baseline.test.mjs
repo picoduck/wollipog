@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
-import fc from "fast-check";
+import * as fc from "fast-check";
 
 const release = readFileSync(new URL("../.github/workflows/release.yml", import.meta.url), "utf8");
 const validation = readFileSync(new URL("../.github/workflows/linux-release-compatibility.yml", import.meta.url), "utf8");
@@ -118,10 +118,10 @@ function fixture() {
   };
 }
 
-test("the actual ABI guard accepts exactly symbol versions supplied by glibc 2.35", { skip: process.platform !== "linux" }, () => {
+test("the actual ABI guard accepts exactly symbol versions supplied by glibc 2.35", { skip: process.platform !== "linux" }, async () => {
   const synthetic = fixture();
   try {
-    fc.assert(fc.property(fc.array(fc.integer({ min: 0, max: 100 }), { minLength: 1, maxLength: 12 }), (minors) => {
+    await fc.assert(fc.property(fc.array(fc.integer({ min: 0, max: 100 }), { minLength: 1, maxLength: 12 }), (minors) => {
       const result = synthetic.run(minors.map((minor) => "GLIBC_2." + minor));
       assert.equal(result.error, undefined);
       assert.equal(result.status === 0, minors.every((minor) => minor <= 35), result.stderr);

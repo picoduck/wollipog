@@ -142,6 +142,18 @@ test("Docker CLI version probes distinguish a Podman API engine from Docker Engi
   }
 });
 
+test("runtime resolution starts no further client once the runner stops", async () => {
+  let stopped = false;
+  const calls: string[][] = [];
+  const checked = await resolveContainerRuntime("docker", async () => runtime(), async (_file, args) => {
+    calls.push(args);
+    stopped = true;
+    return { code: 0, stdout: "Docker version 29.2.1, build a5c7197\n", stderr: "" };
+  }, () => stopped);
+  assert.deepEqual(calls, [["--version"]]);
+  assert.ok(checked?.unavailableReason, "a check that was cut short proves nothing");
+});
+
 test("an unrecognized Docker-compatible command fails closed", async () => {
   const checked = await resolveContainerRuntime("docker", async () => runtime(), async () => ({
     code: 0, stdout: "compatible container tool 1.0\n", stderr: "",
@@ -1152,6 +1164,32 @@ test("a timed-out authentication probe is removed and never becomes readiness ev
   const name = auth[auth.indexOf("--name") + 1]!;
   assert.deepEqual(calls.find((args) => args[0] === "rm"), ["rm", "-f", name]);
 });
+
+for (const [when, stopAt] of [
+  ["its identity check", (args: string[]) => args[0] === "version"],
+  ["a probe that times out", (args: string[]) => args.includes("/bin/sh")],
+] as const) {
+  test(`no container client starts once the runner stops during ${when}, except a removal`, async () => {
+    let stopped = false;
+    let discovering = false;
+    const after: string[][] = [];
+    const registry = new ContainerTargetRegistry("runner", "host", [{ ...template, setupChecks: [] }], {
+      resolveRuntime: async () => runtime(),
+      stopped: () => stopped,
+      run: async (_file, args) => {
+        if (stopped) after.push(args);
+        if (args[0] === "image") discovering = true;
+        else if (discovering && stopAt(args)) stopped = true;
+        if (args.at(-1) === "--version" && args[0] !== "run") return { code: 0, stdout: "Docker version 27.0.0\n", stderr: "" };
+        if (args[0] === "version") return { code: 0, stdout: '{"Server":{"Components":[{"Name":"Engine"}]}}', stderr: "" };
+        return args[0] === "run" ? { code: 1, stdout: "", stderr: "", timedOut: true } : { code: 0, stdout: "", stderr: "" };
+      },
+    });
+    await registry.initialize();
+    assert.equal(stopped, true);
+    assert.deepEqual(after.map((args) => args.slice(0, 2)), when === "a probe that times out" ? [["rm", "-f"]] : []);
+  });
+}
 
 test("an output-limit error removes its probe container before returning unknown", async () => {
   const calls: string[][] = [];

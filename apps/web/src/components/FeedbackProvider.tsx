@@ -178,6 +178,13 @@ export interface ToastOptions {
     failureLabel?: string;
     retryLabel?: string;
   };
+  /** A second action beside `action` that leaves the toast open, such as Copy. Its label becomes
+   * `doneLabel` once it has worked. It stays with the toast that reports a failed `action`. */
+  secondaryAction?: {
+    label: string;
+    doneLabel: string;
+    run: () => Promise<boolean>;
+  };
 }
 
 interface ToastEntry extends ToastOptions {
@@ -390,6 +397,7 @@ export function FeedbackProvider({ children }: { children: ReactNode }) {
           ...toast.action,
           label: toast.action.retryLabel ?? "Retry",
         },
+        ...(toast.secondaryAction ? { secondaryAction: toast.secondaryAction } : {}),
       });
     } finally {
       toastActionsInFlight.current.delete(toast.id);
@@ -480,6 +488,7 @@ export function FeedbackProvider({ children }: { children: ReactNode }) {
         )}
       </div>
       <div className="toast-actions">
+        {toast.secondaryAction && <ToastSecondaryAction action={toast.secondaryAction} />}
         {toast.action && (
           <BusyButton className="btn ghost sm" busy={toast.actionBusy === true} progress={toast.action.progress ?? "Working…"}
             onClick={() => void runToastAction(toast)}>
@@ -530,6 +539,15 @@ export function FeedbackProvider({ children }: { children: ReactNode }) {
         {visibleToasts.map(renderToast)}
       </div>
     </FeedbackContext.Provider>
+  );
+}
+
+function ToastSecondaryAction({ action }: { action: NonNullable<ToastOptions["secondaryAction"]> }) {
+  const [done, setDone] = useState(false);
+  return (
+    <button type="button" className="btn ghost sm" onClick={() => void action.run().then((worked) => setDone(worked))}>
+      {done ? action.doneLabel : action.label}
+    </button>
   );
 }
 

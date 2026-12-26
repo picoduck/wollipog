@@ -19,7 +19,36 @@ async function open(page: Page, path = "/skills", theme?: "dark" | "light") {
 
 const list = (page: Page) => page.locator(".master-detail-list");
 const row = (page: Page, name: string) => list(page).locator(".skill-row", { has: page.locator(".row-title", { hasText: new RegExp(`^${name}$`) }) });
+const viewOptions = (page: Page) => list(page).getByRole("button", { name: "View Options", exact: true });
 const names = (page: Page) => list(page).locator(".skill-row .row-title").allTextContents();
+
+/** Choose one View Options item, which closes the menu and hands focus back to its button. */
+async function chooseView(page: Page, label: string) {
+  await viewOptions(page).click();
+  await page.getByRole("menu", { name: "View Options" }).getByRole("menuitemradio", { name: label, exact: true }).click();
+  await expect(viewOptions(page)).toBeFocused();
+}
+
+/** What View Options draws once settled: its fill, its inset edge, its border and any focus ring. */
+async function viewOptionsLook(page: Page) {
+  await page.waitForFunction(() => !document.getAnimations().some((animation) => animation instanceof CSSTransition));
+  return viewOptions(page).evaluate((element) => {
+    const style = getComputedStyle(element);
+    const probe = document.createElement("span");
+    probe.style.color = "var(--control-outline)";
+    element.after(probe);
+    const outline = getComputedStyle(probe).color;
+    probe.remove();
+    return {
+      fill: style.backgroundColor,
+      edge: style.boxShadow === "none" ? null : style.boxShadow.replace(outline, "--control-outline"),
+      border: style.borderTopStyle === "none" ? 0 : parseFloat(style.borderTopWidth),
+      ring: style.outlineStyle === "none" ? 0 : parseFloat(style.outlineWidth),
+      size: [element.getBoundingClientRect().width, element.getBoundingClientRect().height],
+    };
+  });
+}
+const SET_EDGE = "--control-outline 0px 0px 0px 1px inset";
 
 /** Every row's height, and each description line's box: one line, and whether it overflows. */
 const rowGeometry = (page: Page) => list(page).evaluate((pane) => [...pane.querySelectorAll<HTMLElement>(".skill-row")].map((element) => {
@@ -157,6 +186,53 @@ test.describe("at 1440×900 with a fine pointer", () => {
     expect(await names(page)).toEqual(["code-review", "deploy-bot", "lint-rules", "orchestrate-issues", "qa", "release-notes", "review-checklist", "using-wollipog"]);
   });
 
+  test("View Options describes the choices in effect, by keyboard too, and says nothing at the defaults", async ({ page }) => {
+    await open(page);
+    const trigger = viewOptions(page);
+    // At rest nothing describes it but the tooltip every icon button has, which repeats its name (§3.1).
+    await expect(trigger).not.toHaveAttribute("aria-describedby");
+    await trigger.focus();
+    await page.keyboard.press("ArrowDown");
+    const menu = page.getByRole("menu", { name: "View Options" });
+    await expect(menu.getByRole("menuitemradio", { name: "All Skills" })).toBeFocused();
+    await page.keyboard.press("ArrowDown");
+    // The description is in place when focus arrives, so it is read with the button's name.
+    await trigger.evaluate((element) => element.addEventListener("focus", () => {
+      element.dataset.describedAtFocus = document.getElementById(element.getAttribute("aria-describedby") ?? "")?.textContent ?? "";
+    }, { once: true }));
+    await page.keyboard.press("Enter");
+    await expect(menu).toHaveCount(0);
+    await expect(trigger).toBeFocused();
+    await expect(trigger).toHaveAttribute("data-described-at-focus", "Showing Needs Attention");
+    await expect(trigger).toHaveAccessibleName("View Options");
+    await expect(trigger).toHaveAccessibleDescription("Showing Needs Attention");
+    expect((await viewOptionsLook(page)).ring, "the keyboard ring draws around the set button").toBe(2);
+    await chooseView(page, "None");
+    await expect(trigger).toHaveAccessibleDescription("Showing Needs Attention, Group By None");
+    await chooseView(page, "All Skills");
+    await expect(trigger).toHaveAccessibleDescription("Group By None");
+    await chooseView(page, "Group");
+    await expect(trigger).not.toHaveAttribute("aria-describedby");
+    await expect(trigger).toHaveAccessibleName("View Options");
+  });
+
+  test("in forced colors a set View Options keeps an edge, and its keyboard ring", async ({ page }) => {
+    await page.emulateMedia({ forcedColors: "active" });
+    await open(page);
+    const rest = await viewOptionsLook(page);
+    expect(rest.border).toBe(0);
+    await chooseView(page, "Needs Attention");
+    const set = await viewOptionsLook(page);
+    expect(set.border, "a border, since forced colors drops box-shadow").toBe(1);
+    expect(set.size, "the button keeps its size").toEqual(rest.size);
+    await page.keyboard.press("Shift+Tab");
+    await page.keyboard.press("Tab");
+    await expect(viewOptions(page)).toBeFocused();
+    expect(await viewOptionsLook(page)).toMatchObject({ border: 1, ring: 2 });
+    await chooseView(page, "All Skills");
+    expect((await viewOptionsLook(page)).border).toBe(0);
+  });
+
   test("the Orphaned Copies entry follows the last group with its count and opens /skills/orphans", async ({ page }) => {
     await open(page);
     const foot = list(page).locator(".master-detail-list-body > .list-foot");
@@ -172,6 +248,31 @@ test.describe("at 1440×900 with a fine pointer", () => {
   });
 
   for (const theme of ["dark", "light"] as const) {
+    test(`a set View Options draws the chosen edge, apart from hover and focus, in the ${theme} theme`, async ({ page }) => {
+      await open(page, "/skills", theme);
+      const away = () => page.mouse.move(0, 0);
+      const rest = await viewOptionsLook(page);
+      expect(rest).toMatchObject({ edge: null, border: 0, ring: 0, size: [32, 32] });
+      await viewOptions(page).hover();
+      const restHovered = await viewOptionsLook(page);
+      expect(restHovered.edge, "hover alone is a fill, with no edge").toBeNull();
+
+      for (const [choice, reset] of [["Needs Attention", "All Skills"], ["None", "Group"]] as const) {
+        await chooseView(page, choice);
+        await away();
+        const set = await viewOptionsLook(page);
+        expect(set, choice).toMatchObject({ edge: SET_EDGE, border: 0, ring: 0, size: [32, 32] });
+        expect(set.fill, "set is not hover").not.toBe(restHovered.fill);
+        await viewOptions(page).hover();
+        const hovered = await viewOptionsLook(page);
+        expect(hovered.edge, "the edge stays under the pointer").toBe(SET_EDGE);
+        expect(hovered.fill, "and hover still answers").not.toBe(set.fill);
+        await chooseView(page, reset);
+        await away();
+        expect(await viewOptionsLook(page), `${reset} returns the button to rest`).toEqual(rest);
+      }
+    });
+
     test(`hover, selection and keyboard focus are distinct in the ${theme} theme`, async ({ page }) => {
       await open(page, "/skills", theme);
       await row(page, "code-review").click();
@@ -200,6 +301,27 @@ test.describe("at 1440×900 with a fine pointer", () => {
     });
   }
 });
+
+for (const theme of ["dark", "light"] as const) {
+  test(`with a coarse pointer a set View Options draws the same edge on its 44px target in the ${theme} theme`, async ({ browser }) => {
+    const context = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true });
+    const page = await context.newPage();
+    try {
+      await open(page, "/skills", theme);
+      expect(await page.evaluate(() => matchMedia("(pointer: coarse)").matches)).toBe(true);
+      const rest = await viewOptionsLook(page);
+      expect(rest).toMatchObject({ edge: null, size: [44, 44] });
+      await chooseView(page, "Needs Attention");
+      const set = await viewOptionsLook(page);
+      expect(set).toMatchObject({ edge: SET_EDGE, size: [44, 44] });
+      expect(set.fill).not.toBe(rest.fill);
+      await chooseView(page, "All Skills");
+      expect((await viewOptionsLook(page)).edge).toBeNull();
+    } finally {
+      await context.close();
+    }
+  });
+}
 
 test("with a coarse pointer on an 834px tablet every row is exactly 64px", async ({ browser }) => {
   const context = await browser.newContext({ viewport: { width: 834, height: 1112 }, hasTouch: true, isMobile: true });

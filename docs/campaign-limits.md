@@ -4,8 +4,9 @@ A human can establish an optional `control.boundary.budgetAuthority` for Full Co
 with issue authority and evidence authority; it grants no filesystem, shell, network, integration,
 scope, publication or review permission. Custom campaigns without a grant retain their existing
 session limits. The foundation's authenticated owner, repository scope, policy revision CAS and
-revocation checks apply. Only that authenticated human can change the envelope. Agent config,
-ordinary prompts, defaults, replacements and restarts cannot mint it or erase its usage.
+revocation checks apply. Only that authenticated human can change the envelope, including on a
+stopped or used-up campaign ([Increasing a Campaign's Limits](#increasing-a-campaigns-limits)). Agent
+config, ordinary prompts, defaults, replacements and restarts cannot mint it or erase its usage.
 
 Protocol v218 supports optional cost, distinct tool-call, campaign-wide live descendant concurrency,
 and accepted follow-up ceilings. Human Required rules and tighter user/session/organization limits
@@ -119,7 +120,7 @@ repaired on its next read or startup without changing its allowance.
 `allocate_campaign_budget` (CLI `campaign allocate --input '<json>'`) changes an existing managed
 worker's absolute cumulative limits, for example `{"sessionId":"s_worker","costUsd":12,"toolCalls":300}`.
 The exact authenticated Orchestrator must resolve to the same root and be allowed to read the
-worker. This operation cannot enlarge the immutable envelope, exceed an original tighter session
+worker. This operation cannot enlarge the envelope, exceed an original tighter session
 ceiling or reduce already spent usage. It needs no additional human confirmation. Live reservations
 cannot be reduced until cancellation/completion settles; redistributing them sooner would reuse
 capacity held by a provider with asynchronous configuration delivery. Failed delivery retains its
@@ -133,6 +134,132 @@ Accepting a unique follow-up work item consumes one durable count in the same tr
 ledger disposition. Duplicate acceptance is idempotent. Rejection, deletion or later cancellation
 does not refund accepted work, and preexisting follow-ups count when the human establishes limits.
 Publishing and admitting follow-up work still require their own authority contracts and gates.
+
+### Recovering an Orchestrator That Used Up Its Allocation
+
+The Orchestrator has an allocation like its workers. Reaching it, a running turn's estimate included,
+stops the Orchestrator while the campaign can still have unallocated allowance. A stopped
+Orchestrator can't call `allocate_campaign_budget`, so the campaign's owner changes its allocation
+instead, with **Change Allocation** under **Campaign Allocation**, in the session's Guardrails or in
+Campaign Status, and then uses **Restart Session**. If the amount they enter needs more than the
+campaign has left, the same form continues to
+[Increasing a Campaign's Limits](#increasing-a-campaigns-limits).
+
+These amounts are separate:
+
+| Amount | Meaning |
+| --- | --- |
+| Assigned | The session's cumulative allocation. A restart does not reset what counts against it. |
+| Used | The session's own recorded usage, with the estimate for usage that has not settled. |
+| Reserved | The unused part of the allocation, held until the session's usage settles. |
+| Unallocated | Campaign allowance that no session has used or reserved. |
+| Campaign Limit | The ceilings a person authorized for the whole campaign. |
+| Session Limit | A limit set on the session itself before the allowance was authorized. An allocation can't exceed it. |
+
+In a campaign with an allowance, Guardrails shows the limits the allowance sets as the allocation, not
+as editable thresholds. A cost or tool-call limit the campaign does not allocate can still be changed,
+but not cleared. Live Child Limit stays an ordinary setting.
+
+The change is `POST /api/sessions/<root>/orchestrator-campaign/root-allocation` with `costUsd`,
+`toolCalls` or both, and the `basis` it was chosen from: the dispatch `generation` and allocation
+`revision` from `campaignAllocation`, and the campaign's `policyRevision`. Only the campaign's owner
+can send it. No agent can, an Orchestrator under Full Control included: the endpoint has no agent
+allowlist entry, tool, CLI command or workflow decision. In one transaction the control plane reads
+usage and reservations again and:
+
+- refuses the change if the allocation, the boundary or the run in `basis` is no longer current, so of
+  two changes chosen from the same amounts only one applies, and a delayed copy of an earlier change
+  can't undo a later one, even one that returned to the same amounts. Repeating the latest change does
+  nothing;
+- requires more than the usage already recorded, and at most that plus the session's own unspent
+  reservation and the unallocated allowance. Workers' reservations are never used;
+- keeps the original session limit, and refuses a decrease until the session's reservation settles;
+- records who changed it, when, and both amounts (`budget.rootReallocations`).
+
+This request never raises the campaign's ceilings, lowers recorded usage, resumes an exhausted or unavailable
+allowance, or starts the session. If the machine is unreachable, a stopped session's change is saved
+and its next launch carries it. A running session's change is refused while its machine is known to be
+offline; if delivery fails anyway, the allocation stays reserved and is delivered on reconnect.
+
+Restarting applies every ordinary restart check and admits the allocation again. A settled, stopped
+Orchestrator reserves nothing, so another session can take the capacity before the restart; the restart
+is then refused and the owner lowers the allocation. `POST /api/sessions/<id>/restart` accepts
+`expectedCampaignGeneration`, which refuses a restart chosen for a run that was already replaced. Every
+restart action in the web app sends it for a session in a campaign with an allowance.
+
+Limitations: an Orchestrator that reached its own Session Limit can't be recovered this way, since no
+control widens that limit. Workers' allocations are still changed only by the Orchestrator.
+
+### Increasing a Campaign's Limits
+
+The owner can authorize higher cost and tool-call ceilings for a Full Control campaign that already has
+an allowance, however it was started, a schedule included. The Orchestrator can be running, stopped or
+out of allowance. Unlike an allocation, which divides the ceilings, this is a new authorization to spend.
+
+Under **Campaign Allocation**, in Guardrails or Campaign Status, there are two ways in:
+
+- **Change Allocation**, with more than the campaign can cover. The form then asks the owner to confirm
+  the campaign totals that amount needs: the Orchestrator's new allocation plus everything other
+  sessions have used and reserved. The totals are filled in, and the owner can enter higher ones to
+  leave room for new workers and reviews.
+- **Increase Campaign Limits**, to raise either ceiling or both without changing the allocation.
+
+Both show each current and proposed total before anything is saved. For example, a campaign capped at
+$90 and 2,000 calls has an exhausted Orchestrator, and its other sessions account for $30 and 1,000
+calls. Giving the Orchestrator $200 and 10,000 calls needs campaign totals of $230 and 11,000 calls.
+Saving starts nothing; the owner then uses **Restart Session**, with every ordinary restart check.
+
+The request is `POST /api/sessions/<root>/orchestrator-campaign/budget-increase`:
+
+| Field | Meaning |
+| --- | --- |
+| `costUsd`, `toolCalls` | The new campaign totals, not amounts to add. One or both. |
+| `rootAllocation` | Optional `costUsd` and `toolCalls` for the Orchestrator, in the same step. |
+| `basis` | What the owner was shown: the `generation`, `revision` and `policyRevision` of an allocation change, and the allowance's `ceilingRevision`. |
+
+Only the person who authorized the campaign's Full Control can send it, while they still own it. Agent,
+Assistant and runner credentials are refused, and there is no agent tool, CLI command or workflow
+decision for it. In one transaction, so that all of it applies or none does, the control plane:
+
+- refuses the increase if the ceilings, the allocation, the run or the policy changed since `basis`. Of
+  two increases confirmed from the same amounts only one applies. The same request sent again, because
+  its answer was lost, does nothing;
+- requires each named total to be above the current one and to cover all recorded usage and
+  reservations, and requires a ceiling that no longer covers them to be raised too. There is no other
+  upper limit, and a campaign without one of the ceilings can't gain it here;
+- applies the Orchestrator's allocation under the same rules as an allocation change, its original
+  Session Limit included;
+- makes a used-up allowance active again. It never resumes one that was revoked or whose cost can't be
+  accounted for;
+- records who increased the limits, when, both sets of totals, and the run and revisions they were
+  confirmed from, in `campaign_ceiling_increases`. `get_campaign` and Campaign Status show the latest
+  (`budget.ceilingIncreases`).
+
+Everything else stays: recorded usage and its peaks, workers' allocations and reservations, concurrency,
+follow-up and issue limits, scope, decisions, and the schedule and its limits for later runs. The policy
+revision stays too, so no approval is revoked, and work already bound to the campaign's authority, such
+as a queued continuation, a prepared media review or an issue closure in progress, still holds. A
+nested Orchestrator's stored policy keeps the snapshot it launched with, as after any control change;
+the allowance it works under is the campaign's current one.
+
+`ceilingRevision` counts changes to the ceilings instead. Turning on Full Control again in Orchestrator
+Controls binds it into the reviewed digest, and `orchestrator-campaign/control` takes it as
+`expectedCeilingRevision`, so a Full Control change prepared
+before an increase is refused rather than lowering the ceilings again.
+
+Limitations:
+
+- An Orchestrator's own Session Limit, an organization's daily limit and an Assistant thread's cap still
+  apply. An increase can't exceed the thread's cap.
+- Custom campaigns have no allowance to increase, and an allowance can't be added to a stopped campaign.
+- Only cost and tool calls can be increased here. Limits can't be lowered this way.
+- An issue closure in progress on an older runner can still be refused if another synchronization
+  reaches that runner between the increase and the closure's last check. Update the runner, or request
+  the closure again.
+- If the campaign's boundary trails issue scope its owner approved, the increase leaves that as it is.
+  The owner's next message or restart restores the boundary, with the new limits. If it couldn't be
+  restored, for example because the scope exceeds Maximum Issues, the increase is refused.
+- The form appears only when the control plane reports `budget.ceilingRevision`.
 
 ## Follow-Up Approval Limit
 

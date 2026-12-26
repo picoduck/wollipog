@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import type { SessionMeta } from "./session-store.js";
-import { agentTuiLaunch, prepareAgentTuiLaunch } from "./agent-tui.js";
+import { AgentTuiPreparations, agentTuiLaunch, prepareAgentTuiLaunch } from "./agent-tui.js";
 import { provisionAgentControl } from "./agent-control.js";
 import { CODEX_EXEC_RETIRED_REASON, PROTOCOL_VERSION } from "@wollipog/protocol";
 import { waitForPendingKills } from "./spawn.js";
@@ -102,6 +102,24 @@ test("TUI ownership refusal and deletion during the wait write no guard", async 
   }
 });
 
+test("deleting a session cancels only that session's TUI preparations (#1735)", async () => {
+  const preparations = new AgentTuiPreparations();
+  const signals: AbortSignal[] = [];
+  let finish!: () => void;
+  const finished = new Promise<void>((resolve) => { finish = resolve; });
+  const prepare = (sessionId: string) => preparations.run(sessionId, async (signal) => {
+    signals.push(signal);
+    await finished;
+  });
+  const running = [prepare("deleted"), prepare("deleted"), prepare("other")];
+  preparations.cancel("deleted");
+  assert.deepEqual(signals.map((signal) => signal.aborted), [true, true, false]);
+  finish();
+  await Promise.all(running);
+  preparations.cancel("other");
+  assert.equal(signals[2]!.aborted, false, "a finished preparation is no longer tracked");
+});
+
 test("a retired Codex exec session never prepares or launches a Native TUI (#3259)", async () => {
   const exec = meta({ driver: "codex", command: "codex", args: ["exec"] });
   let touched = 0;
@@ -126,6 +144,8 @@ const CLAUDE_RUNNER_ENV = [
   "MAM_CLAUDE_PERSISTENT",
   "MAM_CLAUDE_PERSISTENT_IDLE_MS",
   "MAM_CLAUDE_PENDING_MAX_MS",
+  "WOLLIPOG_RUNNER_NETWORK_NAMESPACE",
+  "WOLLIPOG_SESSION_NETWORK",
 ];
 
 test("agent TUI launch is provider-gated and never attaches structured session identity", () => {
@@ -137,6 +157,9 @@ test("agent TUI launch is provider-gated and never attaches structured session i
     scrubInheritedEnv: CLAUDE_RUNNER_ENV,
   });
   assert.equal(JSON.stringify(launch).includes("structured-provider-session"), false);
+  // A runner hosted inside a session must not hand that session's network facts to a TUI (#3367).
+  assert.deepEqual(agentTuiLaunch(meta({ driver: "codex-app-server", command: "codex" }), { platform: "linux" })?.scrubInheritedEnv,
+    ["OPENAI_API_KEY", "WOLLIPOG_RUNNER_NETWORK_NAMESPACE", "WOLLIPOG_SESSION_NETWORK"]);
   assert.equal(agentTuiLaunch(meta({ driver: "acp" }), { platform: "linux" }), null);
   assert.equal(agentTuiLaunch(meta({ command: "" }), { platform: "linux" }), null);
 });

@@ -148,6 +148,18 @@ public static class WollipogProviderHomeLeaseIo {
   static void OutputSnapshot(List<Entry> entries){output.Write((byte)'S');Put(rootDev);Put(rootIno);output.Write((byte)(lockHandle==null?0:1));if(lockHandle!=null){Put(lockDev);Put(lockIno);}output.Write((uint)entries.Count);foreach(var e in entries){output.Write(e.Dir);Put(e.Name);Put(e.Dev);Put(e.Ino);Put(e.Stamp);output.Write(e.Mode);output.Write(e.Links);output.Write(e.Uid);Put(e.Raw);}output.Write(reads);output.Write(bytes);output.Flush();}
   static void Barrier(string stage){Pinned();if(stage!=barrierStage||String.IsNullOrEmpty(stage))return;using(var stream=new FileStream(barrierPath,FileMode.CreateNew,FileAccess.Write,FileShare.Read,4096,FileOptions.WriteThrough)){byte[] value=Utf8.GetBytes("ready");stream.Write(value,0,value.Length);stream.Flush(true);}for(;;){Alive();Thread.Sleep(10);}}
   static void Flush(SafeFileHandle handle){Alive();Need(FlushFileBuffers(handle),"durable lease metadata flush unavailable");}
+  // Each retired record is renamed onto the alias through a FILE_FLAG_WRITE_THROUGH handle, which on
+  // NTFS also flushes the metadata change made by the rename (CreateFileW, "Caching Behavior"). One
+  // explicit flush, through the last handle to the alias, therefore ends each job; one per record
+  // made a 4096-record migration approach the helper timeout on slow storage (#4189).
+  // It is released before the fence, also on failure: a reader that then takes the fence denies writers.
+  static SafeFileHandle retired; static bool unflushed;
+  static void ReleaseRetired(){if(retired!=null){retired.Dispose();retired=null;}}
+  // An earlier helper can die between its last rename and its flush. Its rename was write-through, so
+  // a reader that permits replacing the alias but not writing it must not block the next selection.
+  static void FlushLeftAlias(){if(!Exists(0,ALIAS))return;using(var alias=CreateFileW(PathFor(0,ALIAS),READ|WRITE,SHARE_READ|SHARE_WRITE|SHARE_DELETE,IntPtr.Zero,3,REPARSE|WRITE_THROUGH,IntPtr.Zero)){
+    if(alias.IsInvalid){int error=Marshal.GetLastWin32Error();if(error==32)return;throw new Win32Exception(error);}
+    Need((Info(alias).Attributes&(DIRECTORY|REPARSE_ATTRIBUTE))==0,"unsafe retirement alias");Flush(alias);}}
   static void WriteNew(byte dir,string name,byte[] raw,bool guard){Pinned();Need(raw.Length<=MAX_FILE,"lease publication byte limit exceeded");string path=PathFor(dir,name);
     using(var handle=CreateFileW(path,READ|WRITE,SHARE_READ|SHARE_DELETE,IntPtr.Zero,1,REPARSE|WRITE_THROUGH,IntPtr.Zero)){
       Need(!handle.IsInvalid,"lease staging slot unavailable");INFO info=Info(handle);Need((info.Attributes&(DIRECTORY|REPARSE_ATTRIBUTE))==0,"unsafe lease publication");
@@ -167,14 +179,15 @@ public static class WollipogProviderHomeLeaseIo {
     }KeepAnchor();Barrier("selection-durable");}
 
   static void Retire(Entry expected,List<Entry> manifest){if(expected.Dir==0&&expected.Name==ALIAS)return;
-    using(var source=Open(PathFor(expected.Dir,expected.Name),false,true,true,false)){
+    var source=Open(PathFor(expected.Dir,expected.Name),false,true,true,false);try{
       INFO info=Info(source);Need(Dev(info)==expected.Dev&&Ino(info)==expected.Ino&&BytesEqual(ReadBytes(source),expected.Raw),"retirement source changed");Need(info.Volume==Info(rootHandle).Volume,"cross-volume retirement refused");
-      SafeFileHandle oldAlias=null;try{if(Exists(0,ALIAS)){oldAlias=Open(PathFor(0,ALIAS),false,false,true,true);INFO prior=Info(oldAlias);byte[] raw=ReadBytes(oldAlias);bool valid=false;foreach(var entry in manifest)if(entry.Dev==Dev(prior)&&entry.Ino==Ino(prior)&&BytesEqual(entry.Raw,raw)){valid=true;break;}Need(valid,"retirement alias lacks selected-manifest authority");if(Dev(prior)==expected.Dev&&Ino(prior)==expected.Ino)return;}
-        Pinned();Move(source,ALIAS,"durable evidence retirement move failed");
+      SafeFileHandle oldAlias=null;try{if(Exists(0,ALIAS)){oldAlias=Open(PathFor(0,ALIAS),false,false,true,true);INFO prior=Info(oldAlias);byte[] raw=ReadBytes(oldAlias);bool valid=false;foreach(var entry in manifest)if(entry.Dev==Dev(prior)&&entry.Ino==Ino(prior)&&BytesEqual(entry.Raw,raw)){valid=true;break;}Need(valid,"retirement alias lacks selected-manifest authority");if(Dev(prior)==expected.Dev&&Ino(prior)==expected.Ino){retired=source;return;}}
+        Pinned();Move(source,ALIAS,"durable evidence retirement move failed");unflushed=true;
         Barrier("retirement-moved");using(var named=Open(PathFor(0,ALIAS),false,false,false,true)){INFO moved=Info(named);Need(Dev(moved)==expected.Dev&&Ino(moved)==expected.Ino,"retirement alias identity changed");}
-        Flush(source);using(var named=Open(PathFor(0,ALIAS),false,false,false,true)){INFO moved=Info(named);Need(Dev(moved)==expected.Dev&&Ino(moved)==expected.Ino&&BytesEqual(ReadBytes(named),expected.Raw),"flushed retirement alias proof changed");}Barrier("retirement-flushed");
+        using(var named=Open(PathFor(0,ALIAS),false,false,false,true)){INFO moved=Info(named);Need(Dev(moved)==expected.Dev&&Ino(moved)==expected.Ino&&BytesEqual(ReadBytes(named),expected.Raw),"retirement alias proof changed");}
+        retired=source;
       }finally{if(oldAlias!=null)oldAlias.Dispose();}
-    }
+    }finally{if(retired!=source)source.Dispose();}
   }
   static void Apply(byte operation){
     Need(lockHandle!=null,"lease lock unavailable");Need(Text(20)==rootDev&&Text(20)==rootIno&&Text(20)==lockDev&&Text(20)==lockIno,"lease directory identity changed");
@@ -210,9 +223,11 @@ public static class WollipogProviderHomeLeaseIo {
     if(operation==1&&tip.Dir==1&&!Exists(0,ANCHOR))legacyAnchorAbsent=true;else KeepAnchor();
     bool copiedOwner=false;Owned(tip,future,copiedOwner);
     if(operation==2){WriteNew(0,guardTemp,jobs[0].Raw,false);Owned(tip,future,false);Pinned();Need(CreateHardLinkW(PathFor(0,jobs[0].Name),PathFor(0,guardTemp),IntPtr.Zero),"canonical successor changed during publication");using(var successor=Open(PathFor(0,jobs[0].Name),false,true,false,true))Flush(successor);Need(DeleteFileW(PathFor(0,guardTemp)),"successor staging cleanup failed");output.Write((byte)'D');output.Write(reads);output.Write(bytes);output.Flush();return;}
+    FlushLeftAlias(); // Before a selection replaces the manifest that authorizes that alias.
     foreach(var job in jobs){if(job.Name.Length>0){if(!Exists(0,job.Name)){Barrier("before-candidate");WriteNew(0,job.Name,job.Raw,false);Barrier("candidate-durable");}Entry candidate=Read(0,job.Name);Need(BytesEqual(candidate.Raw,job.Raw),"completed checkpoint candidate changed");Entry previous; if(byName.TryGetValue(Key(candidate),out previous))Need(Equal(previous,candidate),"completed candidate identity changed");Owned(tip,future,copiedOwner);Select(candidate);if(job.Copies)copiedOwner=true;}
       var manifest=new List<Entry>();foreach(uint index in job.Retire)manifest.Add(expected[(int)index]);
-      for(int pass=0;pass<2;pass++)foreach(var e in manifest){if((e.Dir==0&&e.Name==ALIAS)||!Exists(e.Dir,e.Name))continue;Need(copiedOwner||e.Dir!=tip.Dir||e.Name!=tip.Name,"cannot retire acquired tip before selecting its checkpoint");Owned(tip,future,copiedOwner);Barrier("before-retire");Owned(tip,future,copiedOwner);Retire(e,manifest);Barrier("after-retire");}Barrier("retirement-durable");
+      for(int pass=0;pass<2;pass++)foreach(var e in manifest){if((e.Dir==0&&e.Name==ALIAS)||!Exists(e.Dir,e.Name))continue;ReleaseRetired();Need(copiedOwner||e.Dir!=tip.Dir||e.Name!=tip.Name,"cannot retire acquired tip before selecting its checkpoint");Owned(tip,future,copiedOwner);Barrier("before-retire");Owned(tip,future,copiedOwner);Retire(e,manifest);Barrier("after-retire");}
+      if(unflushed)Flush(retired);ReleaseRetired();if(unflushed){unflushed=false;Barrier("retirement-flushed");}Barrier("retirement-durable");
     }
     output.Write((byte)'D');output.Write(reads);output.Write(bytes);output.Flush();
   }
@@ -220,7 +235,7 @@ public static class WollipogProviderHomeLeaseIo {
     input=new BinaryReader(Console.OpenStandardInput(),Utf8);output=new BinaryWriter(Console.OpenStandardOutput(),Utf8);ancestry=new List<SafeFileHandle>();
     try{Need(Encoding.ASCII.GetString(input.ReadBytes(5))=="WPLL4","invalid lease I/O protocol");byte operation=input.ReadByte();uint parent=input.ReadUInt32();allowedReads=input.ReadUInt32();allowedBytes=input.ReadUInt64();fenceWaitMs=input.ReadUInt32();Need((fenceWaitMs==0||fenceWaitMs==10000)&&allowedReads<=131072&&allowedBytes<=268435456,"invalid remaining lease work budget");parentId=parent;PBI info;int returned;Need(NtQueryInformationProcess(Process.GetCurrentProcess().Handle,0,out info,Marshal.SizeOf(typeof(PBI)),out returned)==0&&(ulong)info.Parent.ToInt64()==parent,"lease helper parent identity changed");parentHandle=OpenProcess(0x1000|0x100000,false,parent);Alive();FT parentCreated,selfCreated,exited,kernel,user;Need(GetProcessTimes(parentHandle,out parentCreated,out exited,out kernel,out user)&&GetProcessTimes(Process.GetCurrentProcess().Handle,out selfCreated,out exited,out kernel,out user)&&(((ulong)parentCreated.High<<32)|parentCreated.Low)<=(((ulong)selfCreated.High<<32)|selfCreated.Low),"lease helper parent PID was reused");Roots(Text(32768));if(operation==0){if(lockHandle!=null)Fence(false);OutputSnapshot(Snapshot());}else Apply(operation);
     }catch(Exception error){try{var refusal=error as Refusal;var native=error as Win32Exception;output.Write((byte)'E');output.Write(refusal==null?(byte)1:refusal.Code);Put(refusal==null?"provider-HOME native lease I/O failed"+(native==null?"":" (Windows code "+native.NativeErrorCode+")")+"; preserve all evidence":refusal.Message);output.Flush();}catch{}}
-    finally{if(anchorHandle!=null)anchorHandle.Dispose();if(guardHandle!=null)guardHandle.Dispose();for(int i=ancestry.Count-1;i>=0;i--)ancestry[i].Dispose();if(parentHandle!=IntPtr.Zero)CloseHandle(parentHandle);}
+    finally{ReleaseRetired();if(anchorHandle!=null)anchorHandle.Dispose();if(guardHandle!=null)guardHandle.Dispose();for(int i=ancestry.Count-1;i>=0;i--)ancestry[i].Dispose();if(parentHandle!=IntPtr.Zero)CloseHandle(parentHandle);}
   }
 }
 `;

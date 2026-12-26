@@ -5,6 +5,20 @@ const card = (page: Page) => page.locator(".request-dock .request-card");
 const submissions = (page: Page) => page.evaluate(() => window.__WOLLIPOG_REQUEST_SURFACES_E2E__.submissions());
 
 for (const width of [1440, 390]) {
+  test(`review recovery shows both counted failures and the single-attempt limit at ${width}px`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 900 });
+    await page.goto("/request-surfaces-e2e.html?scenario=review-recovery");
+    const dock = card(page);
+    await dock.getByRole("button", { name: "Expand Decision" }).click();
+    const details = dock.getByRole("region", { name: "Review Attempt Recovery" });
+    for (const fact of ["example/repository#42", "ab".repeat(20), "Epoch 1, round 1", "snapshot", "tool_policy",
+      "review-first", "review-second", "one more attempt", "Fixed the reviewer configuration."]) {
+      await expect(details).toContainText(fact);
+    }
+    expect(await details.evaluate(element => element.scrollWidth - element.clientWidth)).toBeLessThanOrEqual(1);
+    await expect(dock.getByRole("button", { name: "Approve", exact: true })).toBeInViewport();
+  });
+
   test(`campaign recovery shows and submits the exact owner approval at ${width}px`, async ({ page }) => {
     await page.setViewportSize({ width, height: 900 });
     await page.goto("/request-surfaces-e2e.html?scenario=campaign-recovery");

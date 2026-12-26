@@ -154,6 +154,12 @@ import type {
   UpdateProjectRequest,
   UpdateAutomationRequest,
   ControlPlaneInstanceInfo,
+  DictationCleanupResult,
+  DictationKeySource,
+  DictationModelsView,
+  DictationSettings,
+  DictationTranscription,
+  DictationView,
 } from "@wollipog/protocol";
 import {
   isPromptImageReference,
@@ -360,6 +366,40 @@ export function createApiClient(transport: ApiTransport) {
     req<import("@wollipog/protocol").RemoteAccessView>("/api/remote-access", { method: "POST", body: JSON.stringify(input) }),
   cancelRemoteAccess: () => req<import("@wollipog/protocol").RemoteAccessView>("/api/remote-access/cancel", { method: "POST" }),
   disableRemoteAccess: () => req<import("@wollipog/protocol").RemoteAccessView>("/api/remote-access", { method: "DELETE" }),
+
+  serverName: async () => {
+    const view = await req<import("@wollipog/protocol").ServerNameView>("/api/server-name");
+    // A server that predates the setting answers with something else, so this is read as "not supported".
+    if (typeof view?.canConfigure !== "boolean" || !(view.serverName === null || typeof view.serverName === "string")) {
+      throw new ApiError("Server Name is not available on this server.", 404);
+    }
+    return view;
+  },
+  setServerName: (input: import("@wollipog/protocol").UpdateServerNameRequest) =>
+    req<import("@wollipog/protocol").ServerNameView>("/api/server-name", { method: "PUT", body: JSON.stringify(input) }),
+
+  dictation: () => req<DictationView>("/api/dictation"),
+
+  /** Changes the settings named and leaves the rest as they are saved. */
+  updateDictation: (change: Partial<DictationSettings>) =>
+    req<DictationView>("/api/dictation", { method: "PATCH", body: JSON.stringify(change) }),
+
+  dictationModels: () => req<DictationModelsView>("/api/dictation/models"),
+
+  /** Saves an OpenRouter key. It is write-only: the answer says only which keys are saved. */
+  saveDictationKey: (owner: DictationKeySource, apiKey: string) =>
+    req<DictationView>(`/api/dictation/keys/${owner}`, { method: "PUT", body: JSON.stringify({ apiKey }) }),
+
+  deleteDictationKey: (owner: DictationKeySource) =>
+    req<DictationView>(`/api/dictation/keys/${owner}`, { method: "DELETE" }),
+
+  dictationTranscribe: (wav: Uint8Array<ArrayBuffer>, signal: AbortSignal) =>
+    req<DictationTranscription>("/api/dictation/transcriptions", {
+      method: "POST", headers: { "content-type": "audio/wav" }, body: wav, signal,
+    }),
+
+  dictationCleanUp: (transcript: string, signal: AbortSignal) =>
+    req<DictationCleanupResult>("/api/dictation/cleanups", { method: "POST", body: JSON.stringify({ transcript }), signal }),
 
   artifactUploadSettings: () => req<import("@wollipog/protocol").ArtifactUploadSettingsView>("/api/artifact-upload-settings"),
 
@@ -1003,10 +1043,17 @@ export function createApiClient(transport: ApiTransport) {
     ),
 
   /** `waitForProviderHome` (#3240): wait for a busy provider account instead of failing. */
-  restart: (id: string, options?: { waitForProviderHome?: boolean }) =>
+  restart: (id: string, options?: {
+    waitForProviderHome?: boolean;
+    /** Restart only the run this was chosen for (`campaignAllocation.generation`); refused once another restart replaced it. */
+    expectedCampaignGeneration?: string;
+  }) =>
     req<SessionView>(`/api/sessions/${id}/restart`, {
       method: "POST",
-      ...(options?.waitForProviderHome ? { body: JSON.stringify({ waitForProviderHome: true }) } : {}),
+      ...(options?.waitForProviderHome || options?.expectedCampaignGeneration ? { body: JSON.stringify({
+        ...(options.waitForProviderHome ? { waitForProviderHome: true } : {}),
+        ...(options.expectedCampaignGeneration ? { expectedCampaignGeneration: options.expectedCampaignGeneration } : {}),
+      }) } : {}),
     }),
   sessionRolePreview: (id: string, role: import("@wollipog/protocol").SessionRole) =>
     req<import("@wollipog/protocol").SessionRoleConversionPreview>(`/api/sessions/${encodeURIComponent(id)}/role?role=${role}`),
@@ -1251,12 +1298,29 @@ export function createApiClient(transport: ApiTransport) {
     req<import("@wollipog/protocol").CampaignSlotRelease>(
       `/api/sessions/${encodeURIComponent(campaignId)}/orchestrator-campaign/slots/release`,
       { method: "POST", body: JSON.stringify(request) }),
-  /** Authenticated Human-only change to a Full Control campaign's follow-up approval limit (#2940);
-   * `null` clears it. Compare-and-set on the campaign's policy revision. */
+  /** The campaign owner's change to the Orchestrator's own allocation, running or stopped.
+   * Person-only, and refused once the state it was chosen from has moved. */
+  setCampaignRootAllocation: (campaignId: string, request: import("@wollipog/protocol").SetCampaignRootAllocationRequest) =>
+    req<SessionView & { allocationDelivery?: "pending" }>(
+      `/api/sessions/${encodeURIComponent(campaignId)}/orchestrator-campaign/root-allocation`,
+      { method: "POST", body: JSON.stringify(request) }),
+  /** The campaign owner's increase of the campaign's own limits, with the Orchestrator's allocation
+   * within them. Person-only, all or nothing, and refused once the state it was chosen from has moved. */
+  increaseCampaignBudget: (campaignId: string, request: import("@wollipog/protocol").IncreaseCampaignBudgetRequest) =>
+    req<SessionView & { allocationDelivery?: "pending" }>(
+      `/api/sessions/${encodeURIComponent(campaignId)}/orchestrator-campaign/budget-increase`,
+      { method: "POST", body: JSON.stringify(request) }),
+  /** Only the campaign owner can revoke an SSH approval from Campaign Status. */
+  revokeAdministration: (id: string, occurrenceId: string) =>
+    req<void>(
+      `/api/sessions/${encodeURIComponent(id)}/workflow-decisions/${encodeURIComponent(occurrenceId)}/revoke-administration`,
+      { method: "POST", body: "{}" }),
   returnOwnerResource: (id: string, occurrenceId: string) =>
     req<import("@wollipog/protocol").WorkflowDecisionView>(
       `/api/sessions/${encodeURIComponent(id)}/workflow-decisions/${encodeURIComponent(occurrenceId)}/return-to-orchestrator`,
       { method: "POST", body: "{}" }),
+  /** Authenticated Human-only change to a Full Control campaign's follow-up approval limit (#2940).
+   * `null` clears it. Compare-and-set on the campaign's policy revision. */
   setCampaignFollowUpLimit: (id: string, acceptedFollowUps: number | null, expectedRevision: number) =>
     req<SessionView>(`/api/sessions/${encodeURIComponent(id)}/orchestrator-campaign/follow-up-limit`, {
       method: "POST",

@@ -6,21 +6,18 @@
  */
 
 import { readdirSync, statSync } from "node:fs";
-import { createHash } from "node:crypto";
 import { homedir } from "node:os";
 import { withProviderCommandHomeWriteSeparation } from "../provider-command-home-write-separation.js";
 import { join } from "node:path";
 import { agentContextKey, CODEX_EXEC_RETIRED_CONFIG_REASON, isRetiredCodexExec } from "@wollipog/protocol";
 import type {
-  AcpRuntimeCapabilities,
   AgentCapabilities,
   AgentContext,
   AgentDefinition,
   AgentDriverKind,
   AgentSlashCommand,
 } from "@wollipog/protocol";
-import { AcpClient } from "../acp.js";
-import { spawnDiscoveryProbe } from "./probes.js";
+import { runIsolatedProbe } from "./probe-worker-client.js";
 import type { CodexProbeObserver } from "../codex-probe.js";
 import { capabilitiesFor } from "../catalog.js";
 import {
@@ -35,14 +32,15 @@ import {
   unavailableClaudeCode,
 } from "./claude-code.js";
 import { probeNativeCodexAppServer, probeWslCodexAppServer, unavailableCodexAppServer } from "./codex-app-server.js";
+import type { CodexVerifications } from "./codex-verifications.js";
 import { discoverAgentModels, type AgentModelDiscovery } from "./models.js";
 import { checkHarnessUpdate } from "./harness-updates.js";
 import { unavailableNativeTuiAccounting } from "./native-tui-accounting.js";
 import { probePiRpc, unavailablePiCapabilities } from "./pi-rpc.js";
-import { launchTargetStillMatches, listWslDistros, resolveInWsl, resolveInWslCandidates, resolveNativeCandidates, resolvedLaunchIdentity, run, type ResolvedBinary, type ResolvedLaunch } from "./resolve.js";
+import { installationId, launchTargetStillMatches, listWslDistros, resolveInWsl, resolveInWslCandidates, resolveNativeCandidates, resolvedLaunchIdentity, run, type ExecResult, type ResolvedBinary, type ResolvedLaunch } from "./resolve.js";
 import { invalidateStaleNativeInstallation } from "./stale-installation.js";
 import { ProviderHomeLeaseError } from "../provider-home-lease-worker-protocol.js";
-import { providerReadinessObservation } from "../provider-readiness.js";
+import { blockedHomeReason, providerReadinessObservation } from "../provider-readiness.js";
 
 const CONFIGURED_ACP_PROBE_TIMEOUT_MS = 20_000;
 const MAX_CONCURRENT_CONFIGURED_ACP_PROBES = 4;
@@ -78,64 +76,45 @@ export async function probeConfiguredAcpAgent(
     };
   }
 
-  let exited = false;
-  let spawnFailed = false;
-  let capabilities: AcpRuntimeCapabilities | undefined;
-  let client: AcpClient | undefined;
-  let timer: NodeJS.Timeout | undefined;
-  let timedOut = false;
+  const processes: Promise<boolean>[] = [];
   let authorization: Awaited<ReturnType<NonNullable<ConfiguredAcpProbeOptions["authorize"]>>> | undefined;
   let admitted = false;
   try {
     if (!options.authorize) throw new Error("provider-HOME ownership admission unavailable");
     authorization = await options.authorize(agent, env);
     admitted = true;
-    client = new AcpClient({
+    const timeoutMs = options.timeoutMs ?? CONFIGURED_ACP_PROBE_TIMEOUT_MS;
+    const { value: result } = await runIsolatedProbe("acp-initialize", {
       command: agent.command,
       args: [...(agent.args ?? [])],
       cwd: options.cwd ?? process.cwd(),
       env: authorization.env ?? env,
       context,
-      initializeOnly: true,
-    }, {
-      onEvent: () => {},
-      onStderr: (text) => { if (text.startsWith("spawn error:")) spawnFailed = true; },
-      onExit: () => { exited = true; },
-      onAcpCapabilities: (value) => { capabilities = value; },
-    }, { spawn: spawnDiscoveryProbe });
-    await Promise.race([
-      client.initialize(),
-      new Promise<never>((_, reject) => {
-        timer = setTimeout(() => {
-          timedOut = true;
-          reject(new Error("configured ACP probe timed out"));
-        }, options.timeoutMs ?? CONFIGURED_ACP_PROBE_TIMEOUT_MS);
-      }),
-    ]);
+      timeoutMs,
+    }, { timeoutMs, owned: true, onProcess: (proof) => processes.push(proof) });
+    if (!result.ok) return { ...agent, env: {}, available: false, unavailableReason: ACP_PROBE_FAILURES[result.reason] };
     return {
       ...agent,
       env: {},
       available: true,
       unavailableReason: undefined,
-      ...(capabilities ? { acp: capabilities } : {}),
+      ...(result.capabilities ? { acp: result.capabilities } : {}),
     };
-  } catch {
-    const unavailableReason = !admitted
-      ? "Provider HOME ownership could not be established for this configured discovery probe. Preserve lease evidence and check the runner's provider-HOME recovery diagnostics."
-      : spawnFailed
-      ? "The configured command was not found or could not be started in this execution context."
-      : exited
-        ? "The configured launch exited before completing an ACP initialize probe. Check its command and arguments."
-        : timedOut
-          ? "The configured launch did not complete an ACP initialize probe before the timeout."
-          : "The configured launch did not return a valid ACP initialize response.";
-    return { ...agent, env: {}, available: false, unavailableReason };
+  } catch (error) {
+    return { ...agent, env: {}, available: false, unavailableReason: admitted
+      ? "The runner could not complete an ACP initialize probe of the configured launch. Rediscover agents to try again."
+      : blockedHomeReason(error, "Provider HOME ownership could not be established for this configured discovery probe. Preserve lease evidence and check the runner's provider-HOME recovery diagnostics.") };
   } finally {
-    if (timer) clearTimeout(timer);
-    client?.dispose();
-    if (authorization) await authorization.settle(client ? [client.proveProcessTreeGone().catch(() => false)] : [Promise.resolve(false)]);
+    if (authorization) await authorization.settle(processes);
   }
 }
+
+const ACP_PROBE_FAILURES = {
+  spawn_failed: "The configured command was not found or could not be started in this execution context.",
+  exited: "The configured launch exited before completing an ACP initialize probe. Check its command and arguments.",
+  timed_out: "The configured launch did not complete an ACP initialize probe before the timeout.",
+  invalid_response: "The configured launch did not return a valid ACP initialize response.",
+} as const;
 
 /** Probe configured ACP entries independently so one missing environment reference or broken
  * adapter cannot suppress discovery for the rest of the runner. */
@@ -233,9 +212,13 @@ export async function probeConfiguredPiAgents(
         }
         if (!options.authorize) throw new Error("provider-HOME admission unavailable");
         let launchHomeAdmitted = false;
+        let launchHomeReason = "Set up a managed profile or inspect its ownership details.";
         if (options.authorizeLaunchHome) {
           try { authorization = await options.authorizeLaunchHome(launchAgent, env); launchHomeAdmitted = true; }
-          catch { /* Retain installation capability without inspecting a busy launch HOME. */ }
+          catch (error) {
+            // Retain installation capability without inspecting a busy launch HOME.
+            if (error instanceof ProviderHomeLeaseError) launchHomeReason = error.message;
+          }
         }
         authorization ??= await options.authorize(launchAgent, env);
         const result = await (options.probe ?? probePiRpc)(
@@ -259,17 +242,17 @@ export async function probeConfiguredPiAgents(
           capabilities: result.capabilities,
           piAgentControl: result.piAgentControl,
           unavailableReason: options.authorizeLaunchHome && !launchHomeAdmitted
-            ? "The launch account could not be inspected. Set up a managed profile or inspect its ownership details."
+            ? `The launch account could not be inspected. ${launchHomeReason}`
             : result.unavailableReason,
         };
-      } catch {
+      } catch (error) {
         results[index] = {
           ...agent,
           env: {},
           available: false,
           authStatus: "unknown",
           capabilities: unavailablePiCapabilities(),
-          unavailableReason: "The configured Pi launch environment could not be resolved or probed on this runner.",
+          unavailableReason: blockedHomeReason(error, "The configured Pi launch environment could not be resolved or probed on this runner."),
         };
       } finally {
         await authorization?.settle(options.probe && processes.length === 0 ? [Promise.resolve(false)] : processes);
@@ -317,7 +300,7 @@ async function wslSlashCommands(distro: string, driver: AgentDriverKind): Promis
   const out: AgentSlashCommand[] = [];
   for (const { dir, source } of commandDirectoriesForDriver(driver)) {
     const r = await run("wsl.exe", ["-d", distro, "--exec", "sh", "-c", `ls "$HOME/${dir}"/*.md 2>/dev/null`], {
-      timeoutMs: 6000,
+      timeoutMs: 6000, isolated: true,
     });
     for (const line of r.stdout.split(/\r?\n/)) {
       const m = line.trim().match(/([^/\\]+)\.md$/);
@@ -347,7 +330,7 @@ async function probeWslSafeLauncher(distro: string, nodeRuntime: string | undefi
     "done",
     "/usr/bin/bwrap --help",
   ].join("\n");
-  const result = await run("wsl.exe", ["-d", distro, "--exec", "sh", "-c", script, "wollipog-probe", nodeRuntime], { timeoutMs: 5_000 });
+  const result = await run("wsl.exe", ["-d", distro, "--exec", "sh", "-c", script, "wollipog-probe", nodeRuntime], { timeoutMs: 5_000, isolated: true });
   if (result.code !== 0) return null;
   const help = `${result.stdout}\n${result.stderr}`;
   return ["--bind-fd", "--ro-bind-fd"].every((flag) => help.includes(flag))
@@ -445,7 +428,29 @@ export async function enrichAgentModels(
       finally { await authorization?.settle(processes); }
     }),
   );
-  return agents.map((agent) => applyAgentModelDiscovery(agent, discoveries.get(modelKey(agent))));
+  return agents.map((agent) => {
+    const found = discoveries.get(modelKey(agent));
+    // The kept row is still supported, so only models that Codex itself listed may pass for verified.
+    return agent.codexAppServer?.revalidation
+      ? applyAgentModelDiscovery(withoutModels(agent), found?.source === "live" ? found : undefined)
+      : applyAgentModelDiscovery(agent, found);
+  });
+}
+
+function withoutModels(agent: AgentDefinition): AgentDefinition {
+  return agent.capabilities ? { ...agent, capabilities: { ...agent.capabilities, models: [], effortLevels: [] } } : agent;
+}
+
+/** Losing the sign-in ends a kept result. Runs once accounts and configured keys have settled
+ * `authStatus`. "unknown" is no loss: the ordinary launch checks decide. */
+export function endSignedOutRevalidation(agents: AgentDefinition[]): AgentDefinition[] {
+  return agents.map((agent) => {
+    const kept = agent.codexAppServer?.revalidation;
+    if (!kept || agent.authStatus !== "unauthenticated") return agent;
+    const codexAppServer = { status: "unsupported" as const, appServerAvailable: false, failure: kept.failure };
+    return withoutModels({ ...agent, version: undefined, available: false, codexAppServer,
+      capabilities: verifiedCodexAppServerCapabilities(agent.capabilities?.slashCommands ?? [], codexAppServer) });
+  });
 }
 
 /**
@@ -517,12 +522,6 @@ const KNOWN: KnownAgent[] = [
   { id: "codex", name: "Codex", bin: "codex", driver: "codex", authFile: ".codex/auth.json" },
   { id: "pi", name: "Pi", bin: "pi", driver: "pi" },
 ];
-
-/** The logical installation entry point survives upgrades that replace its symlink target.
- * The context keeps a WSL path distinct from the same path on the native host. */
-function installationId(context: AgentContext, bin: ResolvedBinary): string {
-  return createHash("sha256").update(JSON.stringify([agentContextKey(context), bin.path])).digest("hex").slice(0, 16);
-}
 
 /** One resolved Codex launch becomes its App Server row. The `codex exec` row discovery used to
  * pair with it is retired (#3259). */
@@ -654,6 +653,16 @@ export function unavailablePiAgentDefinition(
   };
 }
 
+const LOOKUP_LOST = { code: "probe_failed" as const, retryable: true,
+  message: "Wollipog couldn't look for this installation. It tries again automatically, or you can rediscover now." };
+
+/** A lookup got no answer, so finding nothing does not mean that the harness is missing. */
+function lookedForInVain(missing: AgentDefinition): AgentDefinition {
+  return { ...missing, unavailableReason: LOOKUP_LOST.message,
+    ...(missing.claudeCode ? { claudeCode: { ...missing.claudeCode, status: "unsupported", failure: LOOKUP_LOST } } : {}),
+    ...(missing.codexAppServer ? { codexAppServer: { ...missing.codexAppServer, status: "unsupported", failure: LOOKUP_LOST } } : {}) };
+}
+
 /** Pull a semver-ish token out of `--version` output, else the trimmed first line. */
 export function parseVersion(s: string): string | undefined {
   const m = s.match(/\d+\.\d+\.\d+[\w.-]*/);
@@ -673,29 +682,30 @@ export function supportedWslAgentControlNodeRuntime(
   return Number.isInteger(major) && major >= 22 ? launch.command : undefined;
 }
 
-async function nativeProbe(k: KnownAgent, launch: ResolvedLaunch, observer: CodexProbeObserver & { env?: Record<string, string> }): Promise<{ version?: string; authStatus: AuthStatus }> {
+async function nativeProbe(k: KnownAgent, launch: ResolvedLaunch, observer: CodexProbeObserver & { env?: Record<string, string> }): Promise<{ version?: string; versionProbe: ExecResult; authStatus: AuthStatus }> {
   const v = await run(launch.command, [...launch.args, "--version"], { timeoutMs: 5000, trackDescendants: true, ...observer });
   const version = v.code === 0 ? parseVersion(v.stdout || v.stderr) : undefined;
   const authFile = k.bin === "codex" && observer.env?.CODEX_HOME
     ? join(observer.env.CODEX_HOME, "auth.json")
     : k.authFile ? join(observer.env?.HOME ?? homedir(), k.authFile) : undefined;
   const authStatus = authFile ? localAuthFileStatus(authFile) : "unknown";
-  return { version, authStatus };
+  return { version, versionProbe: v, authStatus };
 }
 
 async function wslProbe(
   distro: string,
   k: KnownAgent,
   launch: ResolvedLaunch,
-): Promise<{ version?: string; authStatus: AuthStatus }> {
+): Promise<{ version?: string; versionProbe: ExecResult; authStatus: AuthStatus }> {
   const [v, a] = await Promise.all([
-    run("wsl.exe", ["-d", distro, "--exec", launch.command, ...launch.args, "--version"], { timeoutMs: 8000 }),
+    run("wsl.exe", ["-d", distro, "--exec", launch.command, ...launch.args, "--version"], { timeoutMs: 8000, isolated: true }),
     k.authFile
-      ? run("wsl.exe", ["-d", distro, "--exec", "sh", "-c", `test -f "$HOME/${k.authFile}"`], { timeoutMs: 6000 })
+      ? run("wsl.exe", ["-d", distro, "--exec", "sh", "-c", `test -f "$HOME/${k.authFile}"`], { timeoutMs: 6000, isolated: true })
       : Promise.resolve({ code: 2, stdout: "", stderr: "" }),
   ]);
   return {
     version: v.code === 0 ? parseVersion(v.stdout || v.stderr) : undefined,
+    versionProbe: v,
     authStatus: probedAuthFileStatus(a),
   };
 }
@@ -722,8 +732,10 @@ export function localAuthFileStatus(path: string, stat: typeof statSync = statSy
   }
 }
 
-/** Probe the native host + every WSL distro for known agent CLIs. */
-export async function discoverAgents(options: Pick<ConfiguredAcpProbeOptions, "authorize" | "authorizeLaunchHome"> = {}): Promise<AgentDefinition[]> {
+/** Probe the native host + every WSL distro for known agent CLIs. `verifications` lets a Codex row keep
+ * what it proved while a check gets no answer. `onLost` reports a lost lookup that no row can show. */
+export async function discoverAgents(options: Pick<ConfiguredAcpProbeOptions, "authorize" | "authorizeLaunchHome"> &
+  { verifications?: CodexVerifications; onLost?: () => void } = {}): Promise<AgentDefinition[]> {
   // Probe in parallel, but publish in resolver order. A bare configured command must always
   // adopt the PATH-first installation even when its version/update probe finishes last.
   const nativeSlots: AgentDefinition[][][] = KNOWN.map(() => []);
@@ -733,11 +745,13 @@ export async function discoverAgents(options: Pick<ConfiguredAcpProbeOptions, "a
   // Native host.
   await Promise.all(
     KNOWN.map(async (k, knownIndex) => {
-      const bins = await resolveNativeCandidates(k.bin, fixtureBin);
+      let lost = false;
+      const bins = await resolveNativeCandidates(k.bin, fixtureBin, () => { lost = true; });
       if (bins.length === 0) {
         if (k.bin === "codex") nativeSlots[knownIndex]![0] = [unavailableCodexAgentDefinition("codex", "Codex", { kind: "native" })];
         if (k.bin === "claude") nativeSlots[knownIndex]![0] = [unavailableClaudeAgentDefinition("claude-code", "Claude Code", { kind: "native" })];
         if (k.bin === "pi") nativeSlots[knownIndex]![0] = [unavailablePiAgentDefinition("pi", "Pi", { kind: "native" })];
+        if (lost) nativeSlots[knownIndex] = nativeSlots[knownIndex]!.map((slot) => slot.map(lookedForInVain));
         return;
       }
       await Promise.all(bins.map(async (bin, index) => {
@@ -789,14 +803,17 @@ export async function discoverAgents(options: Pick<ConfiguredAcpProbeOptions, "a
       const processes: Promise<boolean>[] = [];
       const observer = { env: authorization.env, onProcess: (proof: Promise<boolean>) => processes.push(proof) };
       try {
-      const gitBashPath = k.bin === "claude" ? await resolveNativeClaudeGitBash() : undefined;
+      let gitBashLost = false;
+      const gitBashPath = k.bin === "claude" ? await resolveNativeClaudeGitBash({ onLost: () => { gitBashLost = true; } }) : undefined;
       let claudeCode = k.bin === "claude"
         ? applyNativeClaudeGitBashReadiness(await probeNativeClaudeCode(bin.launch, bin.via, observer), gitBashPath)
         : undefined;
-      let { version, authStatus } = claudeCode
+      if (claudeCode && gitBashLost && !gitBashPath) claudeCode = { ...claudeCode, failure: LOOKUP_LOST };
+      let { version, versionProbe, authStatus }: Partial<Awaited<ReturnType<typeof nativeProbe>>> = claudeCode
         ? { version: claudeCode.installedVersion, authStatus: claudeCode.auth.status }
         : await nativeProbe(k, bin.launch, observer);
-      const codexAppServer = k.bin === "codex" ? await probeNativeCodexAppServer(bin.launch, version, observer) : undefined;
+      let codexAppServer = k.bin === "codex"
+        ? await probeNativeCodexAppServer(bin.launch, version, observer, process.platform, versionProbe) : undefined;
       let piRpc = k.bin === "pi" ? await probePiRpc(bin.launch, { kind: "native" }, { ...observer, installationOnly: true }) : undefined;
       let commandEnv = authorization.env;
       let launchHomeUnavailableReason: string | undefined;
@@ -837,6 +854,11 @@ export async function discoverAgents(options: Pick<ConfiguredAcpProbeOptions, "a
             ? `The launch account could not be inspected. ${error.message}`
             : "The launch account could not be inspected. Set up a managed profile or inspect its ownership details.";
         } finally { await launchAuthorization?.settle(launchProcesses); }
+      }
+      if (codexAppServer && options.verifications) {
+        ({ version, capability: codexAppServer } = options.verifications.settle(suffix, { version, capability: codexAppServer,
+          // A launch HOME that could not be inspected ends a kept result, and proves none.
+          identity: launchHomeError ? undefined : installation.targetIdentity, home: JSON.stringify([commandEnv?.HOME, commandEnv?.USERPROFILE, commandEnv?.CODEX_HOME]) }));
       }
       const update = launchTargetStillMatches(bin.launch, { kind: "native" }, installation.targetIdentity)
         ? await checkHarnessUpdate(k.bin as "claude" | "codex" | "pi", bin, { kind: "native" }, version,
@@ -887,12 +909,13 @@ export async function discoverAgents(options: Pick<ConfiguredAcpProbeOptions, "a
   );
 
   // Each WSL distro (Windows only; empty elsewhere).
-  const distros = fixtureBin === undefined ? await listWslDistros() : [];
+  const distros = fixtureBin === undefined ? await listWslDistros(options.onLost) : [];
   const wslSlots: AgentDefinition[][][][] = distros.map(() => KNOWN.map(() => []));
   await Promise.all(
     distros.flatMap((distro, distroIndex) =>
       KNOWN.map(async (k, knownIndex) => {
-        const [bins, node] = await Promise.all([resolveInWslCandidates(distro, k.bin), resolveInWsl(distro, "node")]);
+        let lost = false;
+        const [bins, node] = await Promise.all([resolveInWslCandidates(distro, k.bin, () => { lost = true; options.onLost?.(); }), resolveInWsl(distro, "node")]);
         if (bins.length === 0) {
           if (k.bin === "codex") {
             wslSlots[distroIndex]![knownIndex]![0] = [unavailableCodexAgentDefinition(
@@ -915,6 +938,7 @@ export async function discoverAgents(options: Pick<ConfiguredAcpProbeOptions, "a
               { kind: "wsl", distro },
             )];
           }
+          if (lost) wslSlots[distroIndex]![knownIndex] = wslSlots[distroIndex]![knownIndex]!.map((slot) => slot.map(lookedForInVain));
           return;
         }
         await Promise.all(bins.map(async (bin, index) => {
@@ -922,7 +946,7 @@ export async function discoverAgents(options: Pick<ConfiguredAcpProbeOptions, "a
         const [baseProbe, slash, nodeVersion, safeLauncher] = await Promise.all([
           k.bin === "claude" ? probeWslClaudeCode(distro, bin.launch, bin.via) : wslProbe(distro, k, bin.launch),
           wslSlashCommands(distro, k.driver),
-          node ? run("wsl.exe", ["-d", distro, "--exec", node.launch.command, ...node.launch.args, "--version"], { timeoutMs: 5_000 }) : null,
+          node ? run("wsl.exe", ["-d", distro, "--exec", node.launch.command, ...node.launch.args, "--version"], { timeoutMs: 5_000, isolated: true }) : null,
           probeWslSafeLauncher(distro, node?.launch.command),
         ]);
         const agentControlRuntime = supportedWslAgentControlNodeRuntime(
@@ -930,10 +954,15 @@ export async function discoverAgents(options: Pick<ConfiguredAcpProbeOptions, "a
           nodeVersion?.code === 0 ? nodeVersion.stdout || nodeVersion.stderr : "",
         );
         const claudeCode = k.bin === "claude" ? baseProbe as NonNullable<AgentDefinition["claudeCode"]> : undefined;
-        const { version, authStatus } = claudeCode
+        let { version, versionProbe, authStatus }: Partial<Awaited<ReturnType<typeof wslProbe>>> = claudeCode
           ? { version: claudeCode.installedVersion, authStatus: claudeCode.auth.status }
           : baseProbe as Awaited<ReturnType<typeof wslProbe>>;
-        const codexAppServer = k.bin === "codex" ? await probeWslCodexAppServer(distro, bin.launch, version) : undefined;
+        let codexAppServer = k.bin === "codex" ? await probeWslCodexAppServer(distro, bin.launch, version, versionProbe) : undefined;
+        if (codexAppServer && options.verifications) {
+          ({ version, capability: codexAppServer } = options.verifications.settle(suffix, { version, capability: codexAppServer,
+            // Its paths alone would not show a replaced file or another user. The fingerprint has the HOME.
+            identity: bin.fingerprint && JSON.stringify([bin.identity, bin.fingerprint]), home: "" }));
+        }
         const piRpc = k.bin === "pi" ? await probePiRpc(bin.launch, { kind: "wsl", distro }) : undefined;
         const update = await checkHarnessUpdate(k.bin as "claude" | "codex" | "pi", bin, { kind: "wsl", distro }, version,
           k.bin === "codex" ? codexAppServer?.status === "supported" : k.bin === "claude" ? claudeInstallationCompatible(claudeCode?.status) : piRpc?.available === true);

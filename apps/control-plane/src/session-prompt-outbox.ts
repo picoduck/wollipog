@@ -15,6 +15,7 @@ import {
 import { automationCommandDigest, canonicalAutomationCommandJson } from "./automation-command-outbox.js";
 import type { ControlPlaneDb, SessionPromptCommandRecord, WorkflowDecisionResumeState } from "./db.js";
 import type { Hub } from "./hub.js";
+import type { SentQuestionAnswer } from "./question-answerers.js";
 
 type Receipt = DurableSessionCommandResultMessage | DurableSessionCommandUpdateMessage;
 type Logger = { warn: (message: string) => void };
@@ -195,10 +196,12 @@ export class SessionPromptOutbox {
     command: Extract<DurableSessionCommand, { type: "answer_recovered_question" }>,
     now: number,
     baseCommandId: string,
+    questionAnswer?: SentQuestionAnswer,
   ) {
     const payloadJson = canonicalAutomationCommandJson(command);
     return this.db.stageRetriableSessionPromptCommand({
       baseCommandId,
+      ...(questionAnswer ? { questionAnswer } : {}),
       sessionId,
       runnerId,
       payloadJson,
@@ -320,7 +323,10 @@ export class SessionPromptOutbox {
         expiresAt: row.expiresAt,
         command,
       };
-      if (!this.hub.sendToRunner(row.runnerId, message)) return sent;
+      const settle = this.db.questionAnswerers.markSent(row.sessionId, row.commandId);
+      const accepted = this.hub.sendToRunner(row.runnerId, message);
+      settle(accepted);
+      if (!accepted) return sent;
       sent += 1;
     }
     return sent;

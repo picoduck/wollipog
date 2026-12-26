@@ -245,6 +245,8 @@ execution; metadata-only registry callers execute nothing. Native npm release ch
 their tracked trees to the owning discovery reference. Resolution utilities (`command -v`, directory
 inspection) and fixed native helpers are not providers. WSL probes retain their existing in-distro execution and do not acquire
 the unrelated native host HOME; WSL session isolation is handled separately.
+Discovery probes run on the [Discovery Probe Worker](discovery-probe-worker.md), which launches inside this
+runner's containment and returns the same proofs.
 
 Legacy detached review controllers must finish under their prior runner before the review-job
 retirement upgrade. New runners refuse unfinished legacy records and never launch those controllers.
@@ -648,7 +650,8 @@ owner/liveness proofs. Shutdown first closes acquisition admission; after provid
 trees have been reaped, it awaits complete release. Unproved release reports false and retains proof.
 
 Content-free `provider_home_worker_operation` logs correlate an epoch/request UUID with method,
-queue wait, operation duration and outcome. `provider_home_worker_unavailable` reports the poisoned
+queue wait, operation duration and outcome. Discovery's repeated admission of a refused HOME is left out
+while it is refused again (see `docs/discovery-probe-worker.md`). `provider_home_worker_unavailable` reports the poisoned
 epoch and fixed reason. Existing checkpoint/release diagnostics remain available. These logs never
 carry HOME paths, provider environment values, manifests or private completion tokens, and logging
 failure cannot change ownership.

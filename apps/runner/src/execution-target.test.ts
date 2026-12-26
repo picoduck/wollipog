@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { ExecutionTargetRef } from "@wollipog/protocol";
-import { executionTargetLaunchError, hostExecutionTargetRefusal, validateHostExecutionTarget } from "./execution-target.js";
+import { executionTargetLaunchError, hostExecutionTargetRefusal, hostTargetInWorktree, validateHostExecutionTarget } from "./execution-target.js";
 import type { ContainerTargetRegistry } from "./container-target.js";
 import type { CloudTargetRegistry } from "./cloud-target.js";
 
@@ -47,6 +47,30 @@ test("host validation returns bounded refusal reasons, including non-host identi
     assert.equal(hostExecutionTargetRefusal(target({ kind }), "r1", true, isolation), null);
   }
   assert.equal(hostExecutionTargetRefusal(undefined, "r1", true, isolation), null);
+});
+
+test("checks a host target against the effective strategy and names the conflict", () => {
+  const inPlace = target({
+    id: "runner:r1:host:in_place", workspaceStrategy: "in_place", boundaries: { ...target().boundaries, filesystem: "host" },
+  });
+  const check = (executionTarget: ExecutionTargetRef | undefined, useWorktree: boolean, effective?: boolean) =>
+    executionTargetLaunchError({ executionTarget, useWorktree, context: { kind: "native" }, agentId: "codex" },
+      "r1", isolation, undefined, undefined, effective);
+  assert.equal(check(inPlace, false), null);
+  assert.equal(check(target(), true), null);
+  assert.equal(check(target(), false, true), null, "a reattached worktree is what this target describes");
+  assert.equal(check(undefined, false, true), null, "an absent target is still served");
+  assert.match(check(inPlace, false, true)!, /conflicts with the launch: .* in place .* would run in a worktree.*Restart the session/u);
+  assert.match(check(target(), true, false)!, /conflicts with the launch: .* isolated worktree, .* would run in place/u);
+  // A target with any other defect keeps that defect's own refusal.
+  assert.match(check({ ...inPlace, runnerId: "r2" }, false, true)!, /belong/);
+  assert.match(check({ ...inPlace, boundaries: { ...inPlace.boundaries, network: "inherit" } }, false, true)!, /belong/);
+  assert.equal(validateHostExecutionTarget(hostTargetInWorktree(inPlace), "r1", true, isolation), null);
+  assert.deepEqual(hostTargetInWorktree(inPlace), target());
+  // Only a genuine in-place host placement changes form; nothing else about a target does.
+  const foreign = { ...inPlace, id: "runner:other:host:in_place" };
+  const container = target({ kind: "container", adapter: "container", workspaceStrategy: "in_place" });
+  for (const other of [target(), foreign, container]) assert.equal(hostTargetInWorktree(other), other);
 });
 
 test("routes container validation to the configured registry without host fallback", () => {

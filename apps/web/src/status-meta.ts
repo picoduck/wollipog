@@ -466,6 +466,8 @@ const VOCABULARY = {
     unavailable: danger("Unavailable"),
     /** A ready agent on a machine that is not online: its last report, not a current one. */
     ready_when_last_seen: neutral("Ready When Last Seen", { hollow: true }),
+    /** A ready agent whose latest check got no answer, while the runner tries again (#5369). */
+    checking_again: progress("Checking Again"),
   },
   /** Google Antigravity setup on a machine (#4780), by `antigravitySetupPresentation()`. */
   antigravitySetup: {

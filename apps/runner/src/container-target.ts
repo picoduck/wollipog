@@ -15,6 +15,7 @@ import {
   containerRuntimeIdentityReason, dockerVersionBanner, verifyContainerRuntimeIdentity,
 } from "./container-runtime-identity.js";
 import { dockerTargetClientConfig } from "./docker-client-config.js";
+import { discoveryStopped } from "./discovery/probes.js";
 import { resolveNative, run, type ExecResult, type ResolvedBinary } from "./discovery/resolve.js";
 import { sensitiveEnvironmentName } from "./env-security.js";
 import type { ContainerSpawnIsolation } from "./spawn.js";
@@ -27,10 +28,20 @@ interface ContainerTargetDeps {
   }): Promise<ExecResult>;
   warnLegacyContainerLabels?(message: string): void;
   podmanDefaultsSafe?(): boolean;
+  /** The runner is shutting down. */
+  stopped?(): boolean;
 }
 
 interface ResolvedContainerRuntime extends ResolvedBinary {
   unavailableReason?: string;
+}
+
+type RunClient = ContainerTargetDeps["run"];
+
+/** Every client except a removal goes through here. A discovery pass can continue after shutdown
+ * began, and must not start another container then. */
+function untilStopped(execute: RunClient, stopped: () => boolean = discoveryStopped): RunClient {
+  return async (...args) => stopped() ? { code: 1, stdout: "", stderr: "runner is stopping" } : await execute(...args);
 }
 
 /** Probe the selected command, not its basename: `docker` may exec Podman or use a
@@ -38,8 +49,10 @@ interface ResolvedContainerRuntime extends ResolvedBinary {
 export async function resolveContainerRuntime(
   configured: RunnerContainerTarget["runtime"],
   resolve: (name: string) => Promise<ResolvedBinary | null> = resolveNative,
-  execute: ContainerTargetDeps["run"] = run,
+  client: RunClient = run,
+  stopped?: () => boolean,
 ): Promise<ResolvedContainerRuntime | null> {
+  const execute = untilStopped(client, stopped);
   const runtime = await resolve(configured);
   if (!runtime) return null;
   const prefix = runtime.launch.args;
@@ -359,6 +372,7 @@ export class ContainerTargetRegistry {
   private readonly runtimeCleanup = new Map<string, Promise<string | null>>();
   private readonly runnerKey: string;
   private readonly warnLegacyContainerLabels: (message: string) => void;
+  private readonly inspect: RunClient;
   private warnedLegacyContainerLabels = false;
 
   private podmanDefaultsSafe(): boolean {
@@ -372,6 +386,7 @@ export class ContainerTargetRegistry {
     private readonly deps: ContainerTargetDeps = defaultDeps,
   ) {
     this.runnerKey = createHash("sha256").update(runnerId).digest("hex").slice(0, 20);
+    this.inspect = untilStopped((...args) => deps.run(...args), deps.stopped);
     this.warnLegacyContainerLabels = deps.warnLegacyContainerLabels ?? defaultDeps.warnLegacyContainerLabels!;
   }
 
@@ -385,7 +400,7 @@ export class ContainerTargetRegistry {
       // Config drop-ins can select remote mode even when no top-level file exists. Always
       // ask the operator's Podman client before replacing its config with our private one.
       if (!process.env.CONTAINER_HOST) {
-        const inspected = await this.deps.run(runtime.launch.command, [
+        const inspected = await this.inspect(runtime.launch.command, [
           ...runtime.launch.args, "info", "--format", "{{json .Host.ServiceIsRemote}}",
         ], { timeoutMs: 5_000, maxBuffer: 4_096, replaceEnv: true, env: {
           PATH: env.PATH!, HOME: env.HOME!, XDG_CONFIG_HOME: hostConfig,
@@ -418,7 +433,7 @@ export class ContainerTargetRegistry {
     if (context && !/^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/u.test(context)) {
       throw new Error("container context name is invalid");
     }
-    const result = await this.deps.run(runtime.launch.command, [
+    const result = await this.inspect(runtime.launch.command, [
       ...runtime.launch.args, "context", "inspect", "--format", "{{json .Endpoints.docker.Host}}",
     ], { timeoutMs: 5_000, maxBuffer: 4_096, replaceEnv: true, env: {
       PATH: env.PATH!, HOME: home, DOCKER_CONFIG: config,
@@ -452,7 +467,7 @@ export class ContainerTargetRegistry {
         const listings = await Promise.all(CONTAINER_LABEL_GENERATIONS.flatMap((labels) =>
           recoveryFilters.map(async ({ status, templateId }) => ({
             labels,
-            listed: await this.deps.run(runtime.launch.command, [
+            listed: await this.inspect(runtime.launch.command, [
               ...runtime.launch.args, "ps", "-aq", "--filter", `label=${labels.runner}=${this.runnerKey}`,
               ...(status ? ["--filter", `status=${status}`] : []),
               ...(templateId ? ["--filter", `label=${labels.template}=${templateId}`] : []),
@@ -539,7 +554,7 @@ export class ContainerTargetRegistry {
         // after startup, and a Docker-named command or pinned daemon can change meanwhile.
         const identityRun = async (identityArgs: string[], maxBuffer: number): Promise<ExecResult> => {
           try {
-            return await this.deps.run(runtime.launch.command, [...runtime.launch.args, ...identityArgs], {
+            return await this.inspect(runtime.launch.command, [...runtime.launch.args, ...identityArgs], {
               timeoutMs: 5_000, maxBuffer, env, replaceEnv: true,
             });
           } catch {
@@ -552,7 +567,7 @@ export class ContainerTargetRegistry {
         const reason = containerRuntimeIdentityReason("docker", version, details);
         if (reason) throw new DockerProbeIdentityUnavailableError(reason);
       }
-      const result = await this.deps.run(runtime.launch.command, [
+      const result = await this.inspect(runtime.launch.command, [
         ...runtime.launch.args, "run", "--rm", "--name", name,
         ...(template.runtime === "podman" ? ["--http-proxy=false"] : []),
         ...containerLabelArgs(this.runnerKey, template.id),
@@ -697,11 +712,11 @@ export class ContainerTargetRegistry {
         }
         let reason: string | null;
         try {
-          const version = await this.deps.run(runtime.launch.command, [...runtime.launch.args, "--version"], {
+          const version = await this.inspect(runtime.launch.command, [...runtime.launch.args, "--version"], {
             ...dockerStartupOpts, timeoutMs: 5_000, maxBuffer: 4_096,
           });
           const details = dockerVersionBanner(version)
-            ? await this.deps.run(runtime.launch.command, [...runtime.launch.args, "version", "--format", "{{json .}}"], {
+            ? await this.inspect(runtime.launch.command, [...runtime.launch.args, "version", "--format", "{{json .}}"], {
               ...dockerStartupOpts, timeoutMs: 5_000, maxBuffer: 64 * 1024,
             }) : undefined;
           reason = containerRuntimeIdentityReason("docker", version, details);
@@ -730,7 +745,7 @@ export class ContainerTargetRegistry {
         continue;
       }
       const prefix = runtime.launch.args;
-      const inspected = await this.deps.run(runtime.launch.command, [...prefix, "image", "inspect", template.image], {
+      const inspected = await this.inspect(runtime.launch.command, [...prefix, "image", "inspect", template.image], {
         ...dockerStartupOpts, timeoutMs: 15_000,
       });
       if (inspected.code !== 0) {
@@ -768,11 +783,11 @@ export class ContainerTargetRegistry {
           if (template.runtime === "docker") {
             // Cleanup, image inspection, and earlier checks can outlive startup resolution.
             // Probe the command and pinned engine with the exact client used by this run.
-            const version = await this.deps.run(runtime.launch.command, [...prefix, "--version"], {
+            const version = await this.inspect(runtime.launch.command, [...prefix, "--version"], {
               ...opts, timeoutMs: 5_000, maxBuffer: 4_096,
             });
             const details = dockerVersionBanner(version)
-              ? await this.deps.run(runtime.launch.command, [...prefix, "version", "--format", "{{json .}}"], {
+              ? await this.inspect(runtime.launch.command, [...prefix, "version", "--format", "{{json .}}"], {
                 ...opts, timeoutMs: 5_000, maxBuffer: 64 * 1024,
               }) : undefined;
             const reason = containerRuntimeIdentityReason("docker", version, details);
@@ -781,7 +796,7 @@ export class ContainerTargetRegistry {
               break;
             }
           }
-          const result = await this.deps.run(runtime.launch.command,
+          const result = await this.inspect(runtime.launch.command,
             [...prefix, ...setupCheckArgs(template, check, this.runnerKey)], { ...opts, timeoutMs: 30_000 });
           if (result.code !== 0 || result.timedOut || result.errorCode) {
             // A timed-out client can leave a container behind. Use the same clean environment

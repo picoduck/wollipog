@@ -576,6 +576,46 @@ test("a validated governance pause holds the campaign overlap lock while a child
   } finally { f.db.close(); }
 });
 
+test("the owner can increase a scheduled Full Control campaign's limits once it stopped; the schedule keeps its own", async () => {
+  const f = fixture();
+  try {
+    const { saved, execution, root } = await start(f);
+    createChild(f, root.id);
+    const share = f.db.campaignBudgets.allocation(root.id)!;
+    f.sessions.onSessionEvent(root.id, { kind: "token_usage", inputTokens: 1, costUsd: share.costUsd! });
+    assert.equal(f.db.getSession(root.id)!.status, "stopped");
+    f.db.settleSessionStopIntent(root.id, Date.now(), "runner_terminal");
+    const spec = JSON.stringify(f.db.getAutomation(saved.automationId)!), snapshot = JSON.stringify(f.db.getAutomationExecution(execution.executionId)!.specSnapshot);
+    const stopped = f.db.getSession(root.id)!, budget = stopped.orchestratorCampaign!.budget!;
+    assert.deepEqual([budget.authority.costUsd, budget.authority.toolCalls], [20, 200]);
+    const result = f.sessions.increaseCampaignBudget(root.id, { costUsd: 220, toolCalls: 10_200, rootAllocation: { costUsd: 200, toolCalls: 10_000 },
+      basis: { generation: stopped.campaignAllocation!.generation, revision: stopped.campaignAllocation!.revision,
+        policyRevision: stopped.orchestratorCampaign!.policyRevision, ceilingRevision: budget.ceilingRevision! } }, f.human);
+    assert.ok(result.ok, result.error ?? "refused");
+    const restarted = f.sessions.restart(root.id);
+    assert.ok(restarted.ok, restarted.error ?? "restart refused");
+    const view = f.db.campaignBudgets.view(root.id)!;
+    assert.deepEqual([view.authority.costUsd, view.rootAllocation!.costUsd, view.rootAllocation!.toolCalls], [220, 200, 10_000]);
+    assert.equal(JSON.stringify(f.db.getAutomation(saved.automationId)!), spec, "the schedule's own limits are untouched");
+    assert.equal(JSON.stringify(f.db.getAutomationExecution(execution.executionId)!.specSnapshot), snapshot);
+    assert.deepEqual([f.db.getAutomation(saved.automationId)!.limits.maxCostUsd, f.db.getAutomation(saved.automationId)!.limits.maxToolCalls], [20, 200]);
+  } finally { f.db.close(); }
+});
+
+test("a scheduled Custom campaign can't have its limits increased", async () => {
+  const f = fixture();
+  try {
+    const { root } = await start(f, f.spec("custom"));
+    const session = f.db.getSession(root.id)!;
+    const refused = f.sessions.increaseCampaignBudget(root.id, { costUsd: 40, basis: { generation: session.campaignAllocation!.generation,
+      revision: session.campaignAllocation!.revision, policyRevision: session.orchestratorCampaign!.policyRevision,
+      ceilingRevision: session.orchestratorCampaign!.budget!.ceilingRevision! } }, f.human);
+    assert.equal(refused.status, 409);
+    assert.match(refused.error!, /Only a Full Control campaign/u);
+    assert.equal(f.db.campaignBudgets.view(root.id)!.authority.costUsd, 20);
+  } finally { f.db.close(); }
+});
+
 test("terminal-first governance replay keeps its campaign active without replacing the launch", async t => {
   const f = fixture();
   try {

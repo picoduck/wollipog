@@ -6,13 +6,14 @@ import { artifactGuidance } from "./artifact-guidance.js";
 import { QUESTION_GUIDANCE_RETRACTION, questionGuidance } from "./question-guidance.js";
 import { providerCommandHomeWriteSeparationDiagnostic } from "./provider-command-home-write-separation.js";
 import { shellGuidance } from "./shell-guidance.js";
+import { browserPreflightGuidance, type CommandApproval } from "./browser-preflight.js";
 import { privateRuntimeEnvironment } from "./runtime-environment.js";
 import { restartResumeId } from "./restart-resume.js";
 import { campaignOperationEvidenceCurrent } from "./campaign-operation-evidence.js";
 import { effectiveProjectMemoryKey, prepareProjectMemory, prepareProjectMemoryArgs, projectMemoryKey, projectMemoryUnavailable } from "./project-memory.js";
 import { type BackgroundFollowUpView, type CampaignRetirementHold, CODEX_EXEC_RETIRED_REASON, isRetiredCodexExec, isTerminal } from "@wollipog/protocol";
 import { CampaignIssueScopeRefusal, PublishedIssueMismatch, inspectCampaignFailedRun, inspectCampaignIssueScope, inspectCampaignPublication } from "./campaign-issue-scope.js";
-import { launchOrchestratorMeta, nextCampaignControl, validControlRevision } from "./campaign-control-order.js";
+import { campaignControlFence, launchOrchestratorMeta, nextCampaignControl, validControlRevision } from "./campaign-control-order.js";
 import { boundedIssueNumbers, campaignBoundaryRepository, campaignRepositoryLocation, parseFullControlAutomaticResponse, titleFromPrompt, validCampaignControl } from "@wollipog/protocol";
 import { executeGithubIssueClosure, inspectGithubIssueClosure, reconcileGithubIssueClosure, issueClosureRun, IssueClosureInspectionError } from "./github-issue-closure.js";
 import type { GithubIssueClosureLocation, GithubIssueClosureMessage, GithubIssueClosureResultMessage } from "@wollipog/protocol";
@@ -29,6 +30,7 @@ import { proveWorktreePatchDelivery, type CampaignDeliveredPullRequest, type Wor
 import { gitlabIssueOrigin } from "./gitlab-issue-closure.js";
 import { gitlabIssuePublication, inspectGitlabPublisher } from "./gitlab-issue-publication.js";
 import { validGitlabPublisher } from "@wollipog/protocol";
+import { withoutSignedQueries } from "./tool-event-redaction.js";
 import type { IssuePublicationSteps } from "./forge-decision-action.js";
 import { contextGlabRunner, type GlabRunner } from "./campaign-gitlab-status.js";
 import { gitlabMergePreflight } from "./gitlab-merge-preflight.js";
@@ -168,6 +170,7 @@ import {
 } from "./managed-worktree-sandbox.js";
 import {
   deleteOwnedWorktreeRefs,
+  preflightOwnedWorktreeRefs,
   RefDeletionLockJournal,
   refDeletionGitRunner,
   validateWorktreeRefDeletionRequests,
@@ -215,7 +218,7 @@ import { discoverIncompleteClaudeTasks, discoverIncompleteClaudeTasksInContext, 
 import { DEFAULT_MAX_CONCURRENT_SESSIONS, DEFAULT_WORKTREE_PORTS } from "./config.js";
 import type { RunnerAdmissionPolicy, RunnerExecutionIsolation, RunnerWorktreePorts, RunnerConfigWorkspace } from "./config.js";
 import { projectSharedDirectories } from "./project-shared-directories.js";
-import { executionTargetLaunchError, hostExecutionTargetRefusal } from "./execution-target.js";
+import { executionTargetLaunchError, hostExecutionTargetRefusal, hostTargetInWorktree } from "./execution-target.js";
 import type { ContainerTargetRegistry } from "./container-target.js";
 import type { CloudTargetRegistry } from "./cloud-target.js";
 import {
@@ -308,6 +311,7 @@ import type {
   ProviderCredentialScope,
   ProviderProcessObserver,
 } from "./provider-auth-recovery.js";
+import { WorktreePool } from "./worktree-pool.js";
 import {
   compareProviderAuthIdentity,
   describeProviderAuthIdentityMismatch,
@@ -318,13 +322,15 @@ import {
   createRequestedWorktree,
   restoreWorktreeBranch,
   createRecoveredBranchWorktree,
+  captureLocalBranchIdentityToken,
   captureRollbackSnapshot,
   captureCleanCheckoutRollbackSnapshot,
   captureRollbackSnapshotDetails,
   verifyWorktreeCheckoutPresent,
   type ExpectedWorktreeCheckout,
   clearWorktreeRollbackProof,
-  releaseUnchangedBranch,
+  releaseUnchangedBranchDetailed,
+  retryPendingBranchRestore,
   stampWorktreeRollbackProof,
   worktreeCheckoutNeverFinished,
   worktreeRollbackProofState,
@@ -348,6 +354,7 @@ import {
   sessionWorktreeBranch,
   isAutomaticSessionWorktree,
   isGitRepo,
+  provenNotGitRepository,
   nativeRepositoryPathIsUnavailable,
   pathWithin,
   removeRequestedWorktreeBoundary,
@@ -371,6 +378,7 @@ import {
   type WorktreeHandle,
   heldWorktreeRefusal,
   heldWorktreeWayOn,
+  resolveNativeCommonGitDirFast,
   type WorktreeHolder,
   type RecoveredBranchWorktree,
   type DiscoveredMergedPullRequest,
@@ -523,6 +531,8 @@ export interface SessionLaunchPreparation {
   prepareClaudeHooks?: DriverOptions["prepareClaudeHooks"];
   /** Plugin defaults are launch-local, so subsequent launches re-read the default Codex home. */
   codexLaunchArgs?: string[];
+  /** Deferred ADR 0012 inline `hooks/list` verification contract for `codex-app-server`. */
+  codexGuardVerification?: DriverOptions["codexGuardVerification"];
   /** True only when this launch performed a fresh, authoritative provider catalog read. */
   sessionCommandCatalogFresh?: boolean;
   /** Exact runner-local discovery boundary used to decide whether a live catalog may reuse IDs. */
@@ -601,6 +611,11 @@ function sameSlashCommandCatalog(
 
 function agentContextKey(context: AgentContext): string {
   return context.kind === "native" ? "native" : `wsl:${context.distro}`;
+}
+
+/** Whether both name the same worktree. The same path in two WSL distributions is two worktrees. */
+function sameWorktree(a: { context: AgentContext; path: string }, b: { context: AgentContext; path: string }): boolean {
+  return agentContextKey(a.context) === agentContextKey(b.context) && sameWorktreePath(a.context, a.path, b.path);
 }
 
 /** Whether two cleanup records are the same record, the same object or one read again from the journal:
@@ -2028,6 +2043,7 @@ export class SessionManager {
   /** Ephemeral approval timers. Only durations leave the runner; request/session ids never do. */
   private readonly approvalStarted = new Map<string, number>();
   private readonly cleanupJournal: WorktreeCleanupJournal;
+  readonly worktreePool: WorktreePool;
   /** Startup replay, periodic maintenance, and post-cleanup scheduling share one attempt for an
    * exact cleanup generation. Independent branches and generations retain independent lanes. */
   private readonly retainedRefReclaimLanes = new Map<string, Promise<void>>();
@@ -2134,6 +2150,8 @@ export class SessionManager {
   private readonly historyMaintenanceTimer: ReturnType<typeof setInterval>;
   private readonly worktreePullRequestReconcileTimer: ReturnType<typeof setInterval>;
   private historyMaintenanceKickoff: ReturnType<typeof setTimeout> | null = null;
+  private pendingBranchRestoreTimer: ReturnType<typeof setTimeout> | null = null;
+  private refCleanupWakeSeq = 0;
   private historyMaintenanceRunning = false;
   private providerStateReconciling = false;
   private worktreePullRequestReconciling = false;
@@ -2192,6 +2210,7 @@ export class SessionManager {
   private resolveWorktreeMergeQueue = (pullRequestUrl: string, context: AgentContext, cwd: string) =>
     githubMergeQueueFacts(pullRequestUrl, contextGhRunner(context, cwd));
   private discardSessionWorktreeIfSafe: typeof discardWorktreeIfSafe = discardWorktreeIfSafe;
+  private reclaimRetainedWorktreeRefFn: typeof reclaimRetainedWorktreeRef = reclaimRetainedWorktreeRef;
   /** The runner's ref-deleting Git runs only in its own confined mount view (#3316), because the
    * session can race the runner's path checks; a runner that cannot confine it refuses. */
   private worktreeRefDeletionGit: (scope: WorktreeRefDeletionScope) => Promise<GitRunner> =
@@ -2291,6 +2310,8 @@ export class SessionManager {
 
   /** Bumped by every worktree activation; a relaunch's captured continuation needs it unchanged. */
   private readonly worktreeSelectionRevisions = new Map<string, number>();
+  /** The launch generation whose row, with the execution target it was sent, is the stored one (#1353). */
+  private readonly attestedLaunches = new Map<string, number>();
   /** Bumped immediately when any create/attach/select request arrives (before `runWorktreeOperation`
    * queues it), so a newer selection waiting behind an in-flight create still supersedes that
    * create's automatic continuation (#4904). */
@@ -2422,10 +2443,21 @@ export class SessionManager {
       expectedProfileIdForHome: (home) => this.providerProfileExpectation(home),
     }) : undefined;
     this.stateDir = dataDir ?? join(store.rootPath(), ".runner-data");
-    this.refDeletionLocks = new RefDeletionLockJournal(join(this.stateDir, "ref-deletion-locks"), runnerId);
+    this.refDeletionLocks = new RefDeletionLockJournal(join(this.stateDir, "ref-deletion-locks"), runnerId,
+      (commonGitDir) => {
+        // Advance synchronously, even if the refused attempt has not persisted its pending row yet.
+        this.refCleanupWakeSeq++;
+        if (!this.shuttingDown) void this.resumeRefCleanupAfterCheckout(commonGitDir).catch(() => {});
+      });
     // Locks a previous runner process left are removed before this one deletes anything.
     void this.refDeletionLocks.recover();
     this.cleanupJournal = new WorktreeCleanupJournal(this.stateDir);
+    this.worktreePool = new WorktreePool({
+      dataDir: this.stateDir,
+      refDeletionLocks: this.refDeletionLocks,
+      log: (msg) => this.log(msg),
+      onWarmSettled: (repoPath) => this.resumeRefCleanupForRepo(repoPath),
+    });
     this.worktreeSetupTrust = new WorktreeSetupTrustStore(this.stateDir);
     this.worktreePortAllocator = new WorktreePortAllocator(this.stateDir, this.worktreePorts);
     this.unclassifiedRejections = new UnclassifiedRejectionJournal(this.stateDir);
@@ -3258,19 +3290,47 @@ export class SessionManager {
     return settled.replaced ? settled.block : undefined;
   }
 
-  private ensureWorktreeProcessMarker(meta: SessionMeta, worktree: SessionWorktreeView): string | undefined {
-    if (worktree.source === "attached") return undefined;
+  private ensureWorktreeProcessMarker(
+    meta: SessionMeta,
+    worktree: SessionWorktreeView,
+    persistWorktreeView = false,
+  ): string | undefined {
+    if (worktree.source === "attached") {
+      if (persistWorktreeView) this.persistWorktreeView(meta.sessionId, worktree);
+      return undefined;
+    }
     const detached = this.detachedWorktreeSetups.get(worktree);
     if (detached) return detached.processMarker ??= randomUUID();
     // Setup and shell-open callers may have crossed awaits with an older SessionMeta object. Merge
     // against the latest durable map so one worktree can never erase another worktree's marker.
     const latest = this.store.readMeta(meta.sessionId) ?? meta;
     const existing = latest.worktreeProcessMarkers?.[worktree.id];
-    if (existing) return existing;
-    const marker = randomUUID();
-    const worktreeProcessMarkers = { ...(latest.worktreeProcessMarkers ?? {}), [worktree.id]: marker };
-    meta.worktreeProcessMarkers = worktreeProcessMarkers;
-    this.store.patchMeta(meta.sessionId, { worktreeProcessMarkers });
+    const marker = existing ?? randomUUID();
+    const worktreeProcessMarkers = existing
+      ? undefined
+      : { ...(latest.worktreeProcessMarkers ?? {}), [worktree.id]: marker };
+    if (worktreeProcessMarkers) meta.worktreeProcessMarkers = worktreeProcessMarkers;
+    if (persistWorktreeView) {
+      // Coalesce worktree process-marker creation and worktree view persistence into a single
+      // atomic meta write so startup avoids back-to-back fsync pairs on disk.
+      const stored = this.store.readMeta(meta.sessionId);
+      if (stored) {
+        const worktrees = this.attributedWorktrees(stored)
+          .filter((item) => !sameWorktreePath(stored.context, item.path, worktree.path));
+        worktrees.push(structuredClone(worktree));
+        const updated = this.store.patchMeta(meta.sessionId, {
+          worktrees,
+          ...(worktreeProcessMarkers ? { worktreeProcessMarkers } : {}),
+        });
+        if (updated) this.send({ type: "session_runtime_updated", snapshot: this.snapshot(updated) });
+      } else if (worktreeProcessMarkers) {
+        this.store.patchMeta(meta.sessionId, { worktreeProcessMarkers });
+      }
+      return marker;
+    }
+    if (worktreeProcessMarkers) {
+      this.store.patchMeta(meta.sessionId, { worktreeProcessMarkers });
+    }
     return marker;
   }
 
@@ -3776,9 +3836,17 @@ export class SessionManager {
     const run = { controller, done };
     this.worktreeSetupRuns.set(meta.sessionId, run);
     try {
+      const unprepared = this.worktreeUnprepared(meta.sessionId, meta.context, worktree.path);
+      if (unprepared && !worktree.baseCommit) {
+        worktree.baseRef ??= "HEAD";
+        worktree.baseCommit = await worktreeHead(worktree.path, { context: meta.context });
+      }
       const result = await this.prepareWorktreeSetupAttempt(
-        meta, worktree, onProgress, approvalSessionId, discoverConfig, controller.signal,
+        meta, worktree, onProgress, approvalSessionId, discoverConfig || unprepared, controller.signal,
       );
+      if (unprepared && result !== "cancelled" && result !== "invalid") {
+        this.setWorktreeUnprepared(meta.sessionId, meta.context, worktree.path, false);
+      }
       if (result === "cancelled" && worktree.setup &&
           (worktree.setup.status === "awaiting_trust" || worktree.setup.status === "running")) {
         const completedAt = Date.now();
@@ -3802,6 +3870,24 @@ export class SessionManager {
     }
   }
 
+  /** Whether a launch ended before it settled the setup of the automatic worktree at `path`. */
+  private worktreeUnprepared(sessionId: string, context: AgentContext, path: string): boolean {
+    return !!this.store.readMeta(sessionId)?.unpreparedWorktrees?.some((item) => sameWorktree(item, { context, path }));
+  }
+
+  /** Whether that worktree is not there either, so that the next launch is to make it, not attach it. */
+  private async worktreeStillToMake(sessionId: string, context: AgentContext, path: string): Promise<boolean> {
+    return this.worktreeUnprepared(sessionId, context, path) && await worktreePathAbsent(path, { context }).catch(() => false);
+  }
+
+  private setWorktreeUnprepared(sessionId: string, context: AgentContext, path: string, unprepared: boolean): void {
+    const listed = this.store.readMeta(sessionId)?.unpreparedWorktrees ?? [];
+    const others = listed.filter((item) => !sameWorktree(item, { context, path }));
+    if (!unprepared && others.length === listed.length) return;
+    const unpreparedWorktrees = unprepared ? [...others, { context, path }] : others;
+    this.store.patchMeta(sessionId, { unpreparedWorktrees: unpreparedWorktrees.length ? unpreparedWorktrees : undefined });
+  }
+
   /** Load from the immutable base commit, gate the exact hash, and finish before activation. */
   private async prepareWorktreeSetupAttempt(
     meta: SessionMeta,
@@ -3817,8 +3903,7 @@ export class SessionManager {
     }
     const priorPortBlock = worktree.portBlock;
     const replacedPortBlock = this.settleWorktreePortBlock(meta, worktree);
-    const processMarker = this.ensureWorktreeProcessMarker(meta, worktree);
-    if (!priorPortBlock || replacedPortBlock) this.persistWorktreeView(meta.sessionId, worktree);
+    const processMarker = this.ensureWorktreeProcessMarker(meta, worktree, !priorPortBlock || Boolean(replacedPortBlock));
     if (replacedPortBlock && priorPortBlock) {
       this.emitEvent(meta.sessionId, { kind: "error", message: `The worktree at ${worktree.path} had port block ` +
         `${priorPortBlock.start}-${priorPortBlock.end}, which is no longer its own, so its port block changed to ` +
@@ -4289,9 +4374,18 @@ export class SessionManager {
     worktrees.push(worktree);
     const recoveringWorktree = latest.worktreeRecovery !== undefined;
     const resumeAfterRecovery = recoveringWorktree && latest.status === "input_required" && !latest.pendingApproval;
+    // An admitted launch that has started no provider yet will run in this worktree without another
+    // action (#1332), so the target it came with moves here in the same write as the selection (#1353).
+    // Only the selection does this: a launch that finds the two in conflict is refused, never rewritten.
+    const movesTarget = !!latest.executionTarget && !live &&
+      this.attestedLaunches.get(meta.sessionId) !== undefined &&
+      this.attestedLaunches.get(meta.sessionId) === this.launchGenerations.get(meta.sessionId);
     const updated = this.store.patchMeta(meta.sessionId, {
+      ...(movesTarget ? { executionTarget: hostTargetInWorktree(latest.executionTarget!) } : {}),
       worktreePath: worktree.path,
       worktreeBranch: worktree.branch,
+      // A launch may still be preparing the earlier selection. This one is ready to use.
+      worktreePending: false,
       worktrees,
       checkpointWorktreeIds,
       lastTurnBaseTree: baseTree,
@@ -4490,6 +4584,9 @@ export class SessionManager {
         ownerHash: this.runnerOwnerHash,
         allowedProjectPaths: this.configuredProjectPaths,
         onProgress: report,
+        pool: this.worktreePool,
+        poolAutoWarm: false,
+        refDeletionLocks: this.refDeletionLocks,
       };
       await this.refuseWhileRollbackPending(meta, (record) => record.branch === request.branch &&
         sameWorktreePath(meta.context, record.repoPath, meta.repoPath));
@@ -4542,7 +4639,7 @@ export class SessionManager {
           this.cleanupJournal.add(record);
           materializing.record = record;
         },
-        materializedWorktree: async (path) => {
+        materializedWorktree: async (path, stampPath) => {
           // Git has made a new worktree here, which it does only where none is, so one once kept here
           // has gone. Not before: a reservation can still be refused by what is at the path.
           // So has whatever an earlier worktree on this path recorded under its id: this one's teardown
@@ -4551,7 +4648,7 @@ export class SessionManager {
           await this.forgetWorktreeRecordsAt(sessionId, path, worktreeIdForPath(path));
           this.forgetWorktreeKept(sessionId, path);
           const proof = randomUUID();
-          await stampWorktreeRollbackProof(path, proof, options);
+          await stampWorktreeRollbackProof(stampPath ?? path, proof, options);
           materializing.record!.rollbackProof = proof;
           this.cleanupJournal.add(materializing.record!);
         },
@@ -4673,6 +4770,9 @@ export class SessionManager {
           : undefined;
         const activated = await this.activateWorktreeWithNotice(meta, worktree, requester, preCapturedTree);
         await spendRequestProof();
+        if (meta.context.kind === "native" && created.baseCommit) {
+          this.worktreePool.scheduleWarm(meta.repoPath, created.baseCommit);
+        }
         return { worktree, ...activated };
       } catch (error) {
         // An activation that committed before it failed made the worktree the session's own (#4209): it
@@ -4762,6 +4862,7 @@ export class SessionManager {
       const meta = this.store.readMeta(sessionId);
       if (!meta || !this.sessionCanOpen(sessionId)) throw new Error("session is unavailable");
       if (!meta.worktreePath) throw new Error("worktree setup generation requires an active worktree");
+      if (meta.worktreePending) throw new Error("the session's worktree is still being prepared — try again in a moment");
       const worktree = (meta.worktrees ?? [])
         .find((item) => sameWorktreePath(meta.context, item.path, meta.worktreePath!));
       if (!worktree) throw new Error("active worktree identity is not verified for setup generation");
@@ -5922,16 +6023,101 @@ export class SessionManager {
     const keptMeanwhile = (): boolean => !!record.keepWorktree;
     if ((record.preserveBranch && !record.ownerConfirmation) || this.isAuxiliaryRollback(record)) {
       try {
-        await beforeRemove();
-        if (keptMeanwhile()) return { removed: true };
-        // A rollback removes what this runner just checked out, and what setup then left in it,
-        // having proved nothing else is there. A branch the attempt made goes only while it is
-        // still where the attempt made it (#4209).
-        await releaseRecoveredWorktree(record.repoPath, record.worktreePath, { context: record.context },
-          { force: record.trigger === "creation_rollback" });
+        if (!record.rollbackWorktreeCleared) {
+          if (record.rollbackBranchBase && record.branch && !record.preserveBranch && !record.rollbackBranchIdentityToken) {
+            const token = await captureLocalBranchIdentityToken(
+              record.repoPath,
+              record.branch,
+              record.rollbackBranchBase,
+              { context: record.context },
+            );
+            if (token) {
+              record.rollbackBranchIdentityToken = token;
+              this.cleanupJournal.add(record);
+            }
+          }
+          await beforeRemove();
+          if (keptMeanwhile()) return { removed: true };
+          // A rollback removes what this runner just checked out, and what setup then left in it,
+          // having proved nothing else is there. A branch the attempt made goes only while it is
+          // still where the attempt made it (#4209).
+          await releaseRecoveredWorktree(record.repoPath, record.worktreePath, { context: record.context },
+            { force: record.trigger === "creation_rollback" });
+          record.rollbackWorktreeCleared = true;
+          this.cleanupJournal.add(record);
+        }
         if (record.rollbackBranchBase && record.branch && !record.preserveBranch) {
-          const released = await releaseUnchangedBranch(record.repoPath, record.branch, record.rollbackBranchBase, { context: record.context });
-          if (!released && this.store.has(record.sessionId)) {
+          if (record.rollbackBranchRestorePending) {
+            const restored = await retryPendingBranchRestore(
+              record.repoPath,
+              record.branch,
+              record.rollbackBranchBase,
+              { context: record.context, refDeletionLocks: this.refDeletionLocks },
+            );
+            if (restored === "failed") {
+              this.schedulePendingBranchRestoreRetry();
+              return { removed: false, reason: "unavailable" };
+            }
+            delete record.rollbackBranchRestorePending;
+            this.cleanupJournal.add(record);
+            if ((restored === "restored" || restored === "exists") && this.store.has(record.sessionId)) {
+              this.emitEvent(record.sessionId, { kind: "error", message: `Branch ${record.branch} was kept because it no longer matches what the ` +
+                "failed attempt made, and it may hold commits. A later switch that needs that branch name asks you to recover or delete it." });
+            }
+            return { removed: true };
+          }
+          if (!record.rollbackBranchReleasePending && !record.rollbackBranchIdentityToken) {
+            const token = await captureLocalBranchIdentityToken(
+              record.repoPath,
+              record.branch,
+              record.rollbackBranchBase,
+              { context: record.context },
+            );
+            if (token) {
+              record.rollbackBranchIdentityToken = token;
+              this.cleanupJournal.add(record);
+            }
+          }
+          const wakeSeqBefore = this.refCleanupWakeSeq;
+          const released = await this.releaseRollbackBranch(
+            record.repoPath,
+            record.branch,
+            record.rollbackBranchBase,
+            {
+              context: record.context,
+              refDeletionLocks: this.refDeletionLocks,
+              expectedIdentityToken: record.rollbackBranchIdentityToken,
+              requireIdentityToken: record.rollbackBranchReleasePending === true,
+              onBeforeDelete: () => {
+                // Persist repair intent before Git deletes the ref so a crash after `update-ref -d`
+                // and before post-delete restore still repairs any concurrently attached worktree.
+                record.rollbackBranchRestorePending = true;
+                this.cleanupJournal.add(record);
+              },
+            },
+          );
+          if (released.state === "busy") {
+            delete record.rollbackBranchRestorePending;
+            record.rollbackBranchReleasePending = true;
+            this.cleanupJournal.add(record);
+            if (this.refCleanupWakeSeq !== wakeSeqBefore && !this.shuttingDown) {
+              setImmediate(() => { if (!this.shuttingDown) void this.reapWorktree(record).catch(() => {}); });
+            }
+            return { removed: false, reason: "unavailable" };
+          }
+          if (released.state === "restore_pending") {
+            delete record.rollbackBranchReleasePending;
+            record.rollbackBranchRestorePending = true;
+            this.cleanupJournal.add(record);
+            this.schedulePendingBranchRestoreRetry();
+            return { removed: false, reason: "unavailable" };
+          }
+          if (record.rollbackBranchReleasePending || record.rollbackBranchRestorePending) {
+            delete record.rollbackBranchReleasePending;
+            delete record.rollbackBranchRestorePending;
+            this.cleanupJournal.add(record);
+          }
+          if (released.state === "kept" && this.store.has(record.sessionId)) {
             this.emitEvent(record.sessionId, { kind: "error", message: `Branch ${record.branch} was kept because it no longer matches what the ` +
               "failed attempt made, and it may hold commits. A later switch that needs that branch name asks you to recover or delete it." });
           }
@@ -5954,6 +6140,7 @@ export class SessionManager {
           context: record.context,
           dataDir: this.dataDir,
           ownerHash: this.runnerOwnerHash,
+          refDeletionLocks: this.refDeletionLocks,
           ...(record.verifiedMergedHead ? { verifiedMergedHead: record.verifiedMergedHead } : {}),
           ...(record.containingMergedHead ? { containingMergedHead: record.containingMergedHead } : {}),
           ...(record.patchDelivery ? { patchDelivery: record.patchDelivery } : {}),
@@ -6015,8 +6202,30 @@ export class SessionManager {
     }
   }
 
+  private releaseRollbackBranch(
+    repoPath: string,
+    branch: string,
+    expectedCommit: string,
+    options: Parameters<typeof releaseUnchangedBranchDetailed>[3],
+  ) {
+    return releaseUnchangedBranchDetailed(repoPath, branch, expectedCommit, { ...options, deferForCheckout: true });
+  }
+
   private reclaimRetainedRef(record: RetainedWorktreeRefRecord) {
-    return reclaimRetainedWorktreeRef(record, { context: record.context });
+    return this.reclaimRetainedWorktreeRefFn(record, {
+      context: record.context,
+      refDeletionLocks: this.refDeletionLocks,
+      onBeforeDelete: (restoreNonce, verifiedIdentityToken) => {
+        // Persist any newly verified restored generation atomically alongside the new repair
+        // nonce before Git deletes the ref so a crash before delete never strands the branch.
+        if (verifiedIdentityToken && verifiedIdentityToken !== record.identityToken) {
+          record.identityToken = verifiedIdentityToken;
+        }
+        record.restorePending = true;
+        record.restoreNonce = restoreNonce;
+        this.cleanupJournal.updateRetainedRef(record);
+      },
+    });
   }
 
   private logRetainedRefState(record: RetainedWorktreeRefRecord): void {
@@ -6056,17 +6265,41 @@ export class SessionManager {
     // lifecycle state change and therefore still drives operator-attention age.
     record.lastAttemptAt = Date.now();
     this.cleanupJournal.updateRetainedRef(record);
+    const wakeSeqBefore = this.refCleanupWakeSeq;
     const result = await this.reclaimRetainedRef(record);
     if (result.state === "pending") {
-      if (record.pendingReason === result.reason &&
-          isDeepStrictEqual(record.identityProof, result.identityProof ?? record.identityProof)) return;
-      record.pendingReason = result.reason;
-      if (result.identityProof) record.identityProof = result.identityProof;
-      record.updatedAt = Date.now();
-      this.cleanupJournal.updateRetainedRef(record);
-      this.logRetainedRefState(record);
+      const nextRestorePending = result.restorePending === true;
+      const nextRestoreNonce = nextRestorePending ? (result.restoreNonce ?? record.restoreNonce) : undefined;
+      const tokenUpdated = Boolean(result.restoredIdentityToken && result.restoredIdentityToken !== record.identityToken);
+      const restoreChanged = Boolean(record.restorePending) !== nextRestorePending ||
+        record.restoreNonce !== nextRestoreNonce;
+      if (nextRestorePending) this.schedulePendingBranchRestoreRetry();
+      if (record.pendingReason !== result.reason ||
+          tokenUpdated ||
+          restoreChanged ||
+          !isDeepStrictEqual(record.identityProof, result.identityProof ?? record.identityProof)) {
+        record.pendingReason = result.reason;
+        if (result.identityProof) record.identityProof = result.identityProof;
+        if (tokenUpdated) record.identityToken = result.restoredIdentityToken;
+        if (nextRestorePending) {
+          record.restorePending = true;
+          if (nextRestoreNonce) record.restoreNonce = nextRestoreNonce;
+        } else {
+          delete record.restorePending;
+          delete record.restoreNonce;
+        }
+        record.updatedAt = Date.now();
+        this.cleanupJournal.updateRetainedRef(record);
+        this.logRetainedRefState(record);
+      }
+      if (result.reason === "git_unavailable" && !nextRestorePending &&
+          this.refCleanupWakeSeq !== wakeSeqBefore && !this.shuttingDown) {
+        setImmediate(() => { if (!this.shuttingDown) void this.reapRetainedRef(record).catch(() => {}); });
+      }
       return;
     }
+    delete record.restorePending;
+    delete record.restoreNonce;
     if (result.identityProof) record.identityProof = result.identityProof;
     this.cleanupJournal.finishRetainedRef(record, result.state, result.reason);
     this.logRetainedRefState({
@@ -6103,6 +6336,53 @@ export class SessionManager {
         });
       }
     });
+  }
+
+  private async resumeRefCleanupAfterCheckout(commonGitDir: string): Promise<void> {
+    const repoPaths = new Set([
+      ...this.cleanupJournal.list(), ...this.cleanupJournal.listRetainedRefs(),
+    ].filter((record) => record.context.kind === "native").map((record) => record.repoPath));
+    for (const repoPath of repoPaths) {
+      if (this.shuttingDown) return;
+      const directory = await resolveNativeCommonGitDirFast(repoPath);
+      // Match the journal's canonical lane key, including repositories opened through aliases.
+      if (directory && await realpath(directory).catch(() => directory) === commonGitDir) {
+        this.resumeRefCleanupForRepo(repoPath);
+      }
+    }
+  }
+
+  private resumeRefCleanupForRepo(repoPath: string): void {
+    this.refCleanupWakeSeq++;
+    if (this.shuttingDown) return;
+    for (const record of this.cleanupJournal.list()) {
+      if (record.context.kind !== "native" || !sameWorktreePath(record.context, record.repoPath, repoPath)) continue;
+      if (!record.rollbackBranchReleasePending && !record.rollbackBranchRestorePending) continue;
+      void this.reapWorktree(record).catch(() => {});
+    }
+    for (const record of this.cleanupJournal.listRetainedRefs()) {
+      if (record.context.kind !== "native" || !record.armedAt) continue;
+      if (!sameWorktreePath(record.context, record.repoPath, repoPath)) continue;
+      if (record.pendingReason !== "git_unavailable" && !record.restorePending) continue;
+      void this.reapRetainedRef(record).catch(() => {});
+    }
+  }
+
+  private schedulePendingBranchRestoreRetry(): void {
+    if (this.shuttingDown || this.pendingBranchRestoreTimer) return;
+    this.pendingBranchRestoreTimer = setTimeout(() => {
+      this.pendingBranchRestoreTimer = null;
+      if (this.shuttingDown) return;
+      for (const record of this.cleanupJournal.list()) {
+        if (!record.rollbackBranchRestorePending) continue;
+        void this.reapWorktree(record).catch(() => {});
+      }
+      for (const record of this.cleanupJournal.listRetainedRefs()) {
+        if (!record.armedAt || !record.restorePending) continue;
+        void this.reapRetainedRef(record).catch(() => {});
+      }
+    }, 250);
+    this.pendingBranchRestoreTimer.unref?.();
   }
 
   private replayRetainedRefReclaims(): Promise<void> {
@@ -6796,7 +7076,11 @@ export class SessionManager {
           ownedBranches,
         };
         const git = await this.worktreeRefDeletionGit(scope);
-        const result = await this.refDeletionLocks.run((locks) => deleteOwnedWorktreeRefs(scope, requests, git, locks));
+        await preflightOwnedWorktreeRefs(scope, requests, git);
+        const result = await this.refDeletionLocks.run(
+          (locks) => deleteOwnedWorktreeRefs(scope, requests, git, locks),
+          scope.commonGitDir,
+        );
         this.emitEvent(sessionId, { kind: "worktree_refs_deleted", worktreePath, outcome: "deleted", ...result });
         return { snapshot: this.snapshot(this.store.readMeta(sessionId) ?? meta), refDeletion: { worktreePath, ...result } };
       } catch (error) {
@@ -7490,7 +7774,7 @@ export class SessionManager {
 
   /** Account probes are no-turn provider launches, but the provider may still mutate its effective
    * HOME while initializing. Bind them to the same attested owner lease as sessions and TUIs. */
-  async prepareDiscoveryProbe(agent: AgentDefinition, env: Record<string, string>, options: { useLaunchHome?: boolean } = {}): Promise<{ env?: Record<string, string>; settle(proofs: Promise<boolean>[]): Promise<void> }> {
+  async prepareDiscoveryProbe(agent: AgentDefinition, env: Record<string, string>, options: { useLaunchHome?: boolean; repeated?: boolean } = {}): Promise<{ env?: Record<string, string>; settle(proofs: Promise<boolean>[]): Promise<void> }> {
     if (this.shuttingDown) throw new Error("provider-HOME ownership is unavailable");
     const context = agent.context ?? { kind: "native" as const };
     // WSL discovery already runs in its distro, outside the host credential HOME. Native lease
@@ -7507,7 +7791,7 @@ export class SessionManager {
     const probeEnv = isolate ? { ...env, ...isolatedDiscoveryEnvironment(this.stateDir, { ...this.runnerEnvironment, ...env }) } : env;
     const effectiveEnv = Object.fromEntries(Object.entries({ ...this.runnerEnvironment, ...probeEnv }).filter((entry): entry is [string, string] => entry[1] !== undefined));
     const reference = await this.providerHomeLeases.acquireReference({ driver: agent.driver ?? "acp", command: agent.command, context, env: effectiveEnv },
-      { isCurrent: () => !this.shuttingDown });
+      { isCurrent: () => !this.shuttingDown, repeated: options.repeated });
     if (this.shuttingDown) {
       if (reference) await this.releaseProviderHomeReference(reference);
       throw new Error("configured ACP probe was cancelled by shutdown");
@@ -7739,8 +8023,8 @@ export class SessionManager {
   }
 
   /** Pre-negotiation register metadata. History is published only after the peer version is known. */
-  registrationSessionSnapshots() {
-    return this.store.registrationSnapshots().map((snapshot) =>
+  registrationSessionSnapshots(preloaded?: readonly SessionMeta[]) {
+    return this.store.registrationSnapshots(preloaded).map((snapshot) =>
       this.sessionCommandAuthority.overlaySnapshot(snapshot, null));
   }
 
@@ -7783,6 +8067,11 @@ export class SessionManager {
     if (meta?.assistant && runnerSupportsProtocol(this.controlPlaneProtocolVersion(), "assistantThreadHealth")) {
       this.send({ type: "session_runtime_updated", snapshot: this.snapshot(meta) });
     }
+  }
+
+  /** What the session's live turn allows, for `wollipog browser preflight` (#3367). */
+  commandApproval(sessionId: string): CommandApproval {
+    return this.active.get(sessionId)?.client.commandApproval?.() ?? "unknown";
   }
 
   setAssistantToolsUnavailable(sessionId: string, unavailable: boolean): void {
@@ -8111,6 +8400,7 @@ export class SessionManager {
   /** On startup, no previous provider is attached to this manager. Demote sessions left mid-flight
    * and explicitly surface native Orchestrators whose loaded runtime bindings need replacement. */
   reconcileStore(): void {
+    void this.worktreePool.reconcileOrphans();
     const pendingWorktreeCleanup = this.cleanupJournal.list();
     const currentCheckpointOwnershipKeys = new Set<string>();
     const storedSessions = this.store.listSessions();
@@ -8989,6 +9279,7 @@ export class SessionManager {
           this.emitStatus(spec.sessionId, "failed", undefined, undefined, undefined, true);
         }
       }
+      if (!started && !materializationReported) await this.settleUnstartedLaunch(spec, launchGeneration);
       reportMaterialized(false);
       this.releaseResumeLock(spec.sessionId, launchGeneration);
       if (this.launchGenerations.get(spec.sessionId) === launchGeneration) {
@@ -9001,6 +9292,91 @@ export class SessionManager {
     }
   }
 
+  /** Whether this launch runs in a worktree: one was asked for, or the session has a selected one the
+   * launch reattaches whether or not it was. */
+  private launchUsesWorktree(
+    spec: Pick<SessionLaunchSpec, "useWorktree" | "executionTarget">,
+    stored: SessionMeta | null,
+    repoPath: string,
+    context: AgentContext,
+  ): boolean {
+    if (spec.useWorktree) return true;
+    const selected = stored?.repoPath === repoPath && agentContextKey(stored.context) === agentContextKey(context)
+      ? stored.worktreePath : null;
+    if (!selected) return false;
+    return !!stored?.worktrees?.some((item) => sameWorktreePath(context, item.path, selected)) ||
+      // An older row can name its worktree without listing it. A host target must not put that session in
+      // the shared checkout. Other targets have their own checkout, and launch as they always have.
+      spec.executionTarget?.adapter === "host" && !sameWorktreePath(context, selected, repoPath);
+  }
+
+  private launchTargetError(spec: SessionLaunchSpec, usesWorktree: boolean): string | null {
+    return executionTargetLaunchError(
+      spec, this.runnerId, this.executionIsolation, this.containerTargets, this.cloudTargets, usesWorktree);
+  }
+
+  /** Take over what a replaced launch left to this one, which will start no provider: a provider still
+   * starting, the place in the capacity queue, the slot and the resume lock. Returns false when the session
+   * still has a provider, which keeps them. */
+  private releaseReplacedLaunch(sessionId: string, launchGeneration: number): boolean {
+    const live = this.active.get(sessionId);
+    if (live?.providerLaunchPending) {
+      // This launch already replaced the one still starting that provider, which can no longer finish.
+      this.disposeDriver(live.client, { forceImmediate: true });
+      this.deleteActiveSession(sessionId, live);
+      this.clearLock(sessionId);
+      this.rejectQueued(live.queue.splice(0), "the provider launch ended before this message was sent");
+    } else if (live || this.closing.has(sessionId)) return false;
+    this.releaseSupersededResumeLock(sessionId, launchGeneration);
+    this.releaseResumeLock(sessionId, launchGeneration);
+    this.cancelAdmissionWait(sessionId);
+    this.releaseAdmissionIfInactive(sessionId);
+    return true;
+  }
+
+  /** Settle a launch that ended before its folder was ready. Each refusal reports its own reason; what it
+   * replaced is given back here, whatever the reason, and a session it left waiting is not left waiting. */
+  private async settleUnstartedLaunch(spec: SessionLaunchSpec, launchGeneration: number): Promise<void> {
+    const { sessionId } = spec;
+    // A provider switch this launch replaced is still retiring the old provider, which holds the slot.
+    const switching = this.worktreeRebindings.get(sessionId) ?? this.providerAccountSwitches.get(sessionId);
+    if (switching && !this.active.has(sessionId) && this.launchIsCurrent(sessionId, launchGeneration)) await switching.promise;
+    // Stop and deletion settle the launch they cancel, and a replacement takes over from one it replaces.
+    if (!this.launchIsCurrent(sessionId, launchGeneration) || !this.releaseReplacedLaunch(sessionId, launchGeneration)) return;
+    const status = this.store.readMeta(sessionId)?.status;
+    if (status !== "queued" && status !== "starting") return;
+    if (spec.controlPlaneLaunchId) this.store.patchMeta(sessionId, { controlPlaneLaunchId: spec.controlPlaneLaunchId });
+    this.emitStatus(sessionId, "failed", "The restart was refused, and the launch it replaced did not start an agent.");
+  }
+
+  /** Refuse a launch whose attested target conflicts with it. A running provider keeps running and keeps
+   * its status. The refusal names the session's worktree, and answers for this launch, so the control
+   * plane can reconcile its record and the next Restart carries a matching target. */
+  private refuseLaunchTarget(
+    spec: SessionLaunchSpec,
+    launchGeneration: number,
+    message: string,
+    durable?: DurableCommandLifecycle,
+  ): void {
+    if (!this.store.has(spec.sessionId)) {
+      // A new session has no row for an event or a stored status yet.
+      this.send({ type: "session_status", sessionId: spec.sessionId, status: "failed", detail: message,
+        controlPlaneLaunchId: spec.controlPlaneLaunchId });
+      durable?.failed(message, "INVALID_COMMAND");
+      return;
+    }
+    this.emitEvent(spec.sessionId, { kind: "error", message });
+    if (this.releaseReplacedLaunch(spec.sessionId, launchGeneration)) {
+      this.store.patchMeta(spec.sessionId, {
+        worktreePending: false,
+        ...(spec.controlPlaneLaunchId ? { controlPlaneLaunchId: spec.controlPlaneLaunchId } : {}),
+      });
+    }
+    this.emitStatus(spec.sessionId, this.active.get(spec.sessionId)?.status ?? "failed", message,
+      this.store.readMeta(spec.sessionId)?.worktreePath ?? undefined);
+    durable?.failed(message, "INVALID_COMMAND");
+  }
+
   private async startGeneration(
     spec: SessionLaunchSpec,
     initialPrompt: string | undefined,
@@ -9011,16 +9387,20 @@ export class SessionManager {
     launchAssertionError?: string,
     receivedAgentQuestions?: AgentQuestionPreference,
   ): Promise<boolean> {
-    const targetError = executionTargetLaunchError(spec, this.runnerId, this.executionIsolation, this.containerTargets, this.cloudTargets);
-    if (targetError) {
-      this.emitEvent(spec.sessionId, { kind: "error", message: targetError });
-      this.emitStatus(spec.sessionId, "failed", targetError);
-      durable?.failed(targetError, "INVALID_COMMAND");
-      return false;
-    }
     const context = spec.context ?? { kind: "native" as const };
     const isWsl = context.kind === "wsl";
     const repoPath = isWsl ? spec.workspacePath : resolve(spec.workspacePath);
+    // The attested target is checked against the strategy this launch will use, not the one the spec
+    // asked for (#1353). A new session has only its spec. An existing one can be given a worktree while
+    // the launch waits, so it is checked at each serialized step that reads the selection: before the
+    // live process is replaced, once anything already retiring it has settled, and before the launch row
+    // is written. From then on a selection moves the stored target with it, and the pair is checked
+    // wherever the launch adopts one.
+    let targetError = this.store.has(spec.sessionId) ? null : this.launchTargetError(spec, spec.useWorktree);
+    if (targetError) {
+      this.refuseLaunchTarget(spec, launchGeneration, targetError, durable);
+      return false;
+    }
     try {
       this.assertHostIsolationContextSupported({
         agentId: spec.agentId,
@@ -9052,9 +9432,17 @@ export class SessionManager {
       durable?.failed("session deletion is in progress", "COMMAND_CANCELLED");
       return false;
     }
+    // A launch replaced while it waits below leaves the session's status and log to its replacement.
+    const replacedWhileWaiting = (): boolean => {
+      if (!this.launchWasSuperseded(spec.sessionId, launchGeneration) || this.deleted.has(spec.sessionId) ||
+          this.deleting.has(spec.sessionId) || this.store.isDeleted(spec.sessionId)) return false;
+      durable?.failed("session launch was superseded by a replacement", "COMMAND_CANCELLED");
+      return true;
+    };
     const closing = this.closing.get(spec.sessionId);
     if (closing) {
       await closing.promise;
+      if (replacedWhileWaiting()) return false;
       if (this.closing.get(spec.sessionId) === closing) {
         const message = "the previous provider process could not be confirmed stopped";
         this.emitEvent(spec.sessionId, { kind: "error", message });
@@ -9070,6 +9458,7 @@ export class SessionManager {
     // a driver initialization promise that ignores disposal.
     if (rebinding && !this.active.has(spec.sessionId)) await rebinding.promise;
     if (accountSwitching && !this.active.has(spec.sessionId)) await accountSwitching.promise;
+    if (replacedWhileWaiting()) return false;
     if (!this.launchIsCurrent(spec.sessionId, launchGeneration)) {
       this.emitEvent(spec.sessionId, { kind: "error", message: "session deletion is in progress" });
       this.emitStatus(spec.sessionId, "stopped");
@@ -9088,6 +9477,7 @@ export class SessionManager {
           repoPath,
           context,
         );
+        targetError = this.launchTargetError(spec, this.launchUsesWorktree(spec, latest, repoPath, context));
       });
     }
     if (!this.launchIsCurrent(spec.sessionId, launchGeneration)) {
@@ -9108,6 +9498,10 @@ export class SessionManager {
       const message = "session workspace or execution context changed while runner-owned worktrees remain; discard those worktrees before restarting this session";
       this.emitEvent(spec.sessionId, { kind: "error", message });
       durable?.failed(message, "INVALID_COMMAND");
+      return false;
+    }
+    if (targetError) {
+      this.refuseLaunchTarget(spec, launchGeneration, targetError, durable);
       return false;
     }
     // Restart keeps the work queued for the session (#1779): prompts waiting in the live FIFO or in
@@ -9175,9 +9569,7 @@ export class SessionManager {
     const executionTarget = spec.executionTarget ?? prior?.executionTarget;
     const priorMatchesWorkspace = prior?.repoPath === repoPath &&
       agentContextKey(prior.context) === agentContextKey(context);
-    const priorWorktreePath = priorMatchesWorkspace ? prior?.worktreePath ?? null : null;
-    let shouldUseWorktree = spec.useWorktree || !!priorWorktreePath &&
-      !!prior?.worktrees?.some((item) => sameWorktreePath(context, item.path, priorWorktreePath));
+    let shouldUseWorktree = this.launchUsesWorktree(spec, prior, repoPath, context);
     const carrySlashCommandCatalog = !shouldUseWorktree && canCarrySlashCommandCatalog(prior ?? undefined, {
       driver,
       context,
@@ -9247,6 +9639,7 @@ export class SessionManager {
       locationHistory: prior?.locationHistory,
       // Kept in any Location, like that history, so a relaunch never makes deletion forget them.
       keptWorktreePaths: prior?.keptWorktreePaths,
+      unpreparedWorktrees: prior?.unpreparedWorktrees,
       // A session this runner makes records every keep from the start. One made earlier has not been.
       keptWorktreesTracked: prior ? prior.keptWorktreesTracked : true,
       pendingLocationSwitch: priorMatchesWorkspace ? prior?.pendingLocationSwitch : undefined,
@@ -9262,7 +9655,10 @@ export class SessionManager {
       claudeSlashCatalogInputs: carrySlashCommandCatalog ? prior?.claudeSlashCatalogInputs : undefined,
       workspaceId: spec.workspaceId,
       repoPath,
-      worktreePath: null,
+      // The session keeps its selection until this launch settles its folder below, however the launch
+      // ends and even if the runner does (#5452). Until then only an explicit selection or the worktree's
+      // removal changes it, and `worktreePending` says that it is not ready to use.
+      worktreePath: priorMatchesWorkspace ? prior?.worktreePath ?? null : null,
       worktreeBranch: priorMatchesWorkspace ? prior?.worktreeBranch : undefined,
       worktreeRecovery: priorMatchesWorkspace ? prior?.worktreeRecovery : undefined,
       worktrees: priorMatchesWorkspace ? prior?.worktrees : undefined,
@@ -9368,6 +9764,7 @@ export class SessionManager {
     // so a restart keeps the timeline while re-spawning a fresh agent.
     let managedPiCleanupError: string | undefined;
     let restartBackground: ReturnType<typeof carryBackgroundWorkAcrossRestart> | undefined;
+    let rowSelection: number | undefined;
     await this.runWorktreeOperation(spec.sessionId, async () => {
       if (!this.launchIsCurrent(spec.sessionId, launchGeneration)) return;
       // A worktree request may have committed after the launch captured `prior` but before this
@@ -9382,6 +9779,9 @@ export class SessionManager {
           remapBlocked = true;
           return;
         }
+        const latestUsesWorktree = this.launchUsesWorktree(spec, latest, repoPath, context);
+        targetError = this.launchTargetError(spec, latestUsesWorktree);
+        if (targetError) return;
         prior = latest;
         // #5197: an Agent Questions save that committed while this start waited is newer than the
         // command's value; a block delivered meanwhile is still in a retained conversation.
@@ -9416,8 +9816,8 @@ export class SessionManager {
           : this.fenceRunnersWithThisProcess(latest.retiringProviderRunners, meta);
         const latestMatchesWorkspace = latest.repoPath === repoPath &&
           agentContextKey(latest.context) === agentContextKey(context);
-        shouldUseWorktree = spec.useWorktree || latestMatchesWorkspace && !!latest.worktreePath &&
-          !!latest.worktrees?.some((item) => sameWorktreePath(latest.context, item.path, latest.worktreePath!));
+        shouldUseWorktree = latestUsesWorktree;
+        meta.worktreePath = latestMatchesWorkspace ? latest.worktreePath : null;
         meta.worktreeBranch = latestMatchesWorkspace ? latest.worktreeBranch : undefined;
         meta.worktreeRecovery = latestMatchesWorkspace ? latest.worktreeRecovery : undefined;
         meta.worktrees = latestMatchesWorkspace ? latest.worktrees : undefined;
@@ -9426,6 +9826,7 @@ export class SessionManager {
         // An operation that ran meanwhile may have kept a worktree, or forgotten the rows of one it kept
         // (#4209). Both belong to every Location, so they come from here whatever the workspace.
         meta.keptWorktreePaths = latest.keptWorktreePaths;
+        meta.unpreparedWorktrees = latest.unpreparedWorktrees;
         meta.keptWorktreesTracked = latest.keptWorktreesTracked;
         meta.locationHistory = latest.locationHistory;
         meta.lastTurnBaseTree = latest.lastTurnBaseTree;
@@ -9448,7 +9849,12 @@ export class SessionManager {
       // supersedes us before this callback preserves the adopted Pi row and copy; after this write,
       // later launches see cleanup-pending state rather than inheriting a directory we may remove.
       const existed = this.store.has(spec.sessionId);
+      if (!existed && meta.driver === "claude-code" && meta.claudeUsageCheckpointSeq === undefined) {
+        meta.claudeUsageCheckpointSeq = 0;
+      }
       this.store.create(meta);
+      rowSelection = this.worktreeSelectionRevisions.get(spec.sessionId);
+      if (spec.executionTarget) this.attestedLaunches.set(spec.sessionId, launchGeneration);
       if (!existed) this.noteCreatedCapacityInventorySession(spec.sessionId);
       if (restartBackground && (restartBackground.killed.length || restartBackground.delivering.length ||
           restartBackground.undeliverable.length)) {
@@ -9519,30 +9925,24 @@ export class SessionManager {
       durable?.failed(message, "INVALID_COMMAND");
       return false;
     }
+    if (targetError) {
+      // The stored row is still the previous launch's, with its worktree selected.
+      this.refuseLaunchTarget(spec, launchGeneration, targetError, durable);
+      return false;
+    }
     durable?.queued();
     // A session persisted on the retired exec driver stays readable but never starts again (#3259).
     // Nor does one whose agent a managed worktree's sandbox cannot run (#4901). Judged by the checkout
-    // this launch will use, read from the row the serialized write above refreshed (`prior`), as the
-    // materialization below reads it: a selected attached worktree is reattached unsandboxed, and only
-    // a runner-created one (or a new one) is sandboxed. Refused here, after the session record exists
-    // so the refusal is published as its status, and before any worktree is made.
-    const restartSelection = shouldUseWorktree && prior?.repoPath === repoPath &&
-        agentContextKey(prior.context) === agentContextKey(context) && prior.worktreePath
-      ? { path: prior.worktreePath, branch: prior.worktreeBranch,
-          row: prior.worktrees?.find((item) => sameWorktreePath(prior!.context, item.path, prior!.worktreePath!)) }
-      : undefined;
-    const targetsManagedWorktree = restartSelection?.row
-      ? restartSelection.row.source !== "attached" || restartSelection.row.reusedInPlace === true
+    // this launch will use, read from the row the serialized write above made, as the materialization
+    // below reads it: a selected attached worktree is reattached unsandboxed, and only a runner-created
+    // one (or a new one) is sandboxed. Refused here, after the session record exists so the refusal is
+    // published as its status, and before any worktree is made.
+    const reattached = shouldUseWorktree && meta.worktreePath
+      ? meta.worktrees?.find((item) => sameWorktreePath(context, item.path, meta.worktreePath!)) : undefined;
+    const targetsManagedWorktree = reattached
+      ? reattached.source !== "attached" || reattached.reusedInPlace === true
       : shouldUseWorktree;
     const managedWorktreeRefusal = targetsManagedWorktree ? this.managedWorktreeRefusal(meta) : null;
-    if (managedWorktreeRefusal) {
-      // The replacement record starts without a selection, which materialization would restore. The
-      // session keeps the worktree it had, so its Files and shells still open there, not the base.
-      this.store.patchMeta(spec.sessionId, {
-        worktreePending: false,
-        ...(restartSelection ? { worktreePath: restartSelection.path, worktreeBranch: restartSelection.branch } : {}),
-      });
-    }
     const launchRefusal = launchAssertionError ??
       (isRetiredCodexExec(meta) ? CODEX_EXEC_RETIRED_REASON : managedWorktreeRefusal ?? undefined);
     if (launchRefusal) {
@@ -9558,10 +9958,19 @@ export class SessionManager {
     let worktree: WorktreeHandle | null = null;
     let worktreeIdentity: SessionWorktreeView | undefined;
     let worktreeOwnedByLaunch = false;
+    /** The session already selected the worktree this launch made, which was missing. Undoing the launch
+     * removes the worktree, so the next one makes it again and prepares it from the start, but the
+     * selection was never the launch's to undo (#5452). */
+    let remadeSelection = false;
     let launchSetupEnded: { path: string; snapshot?: string } | undefined;
     const launchWorktreeCleanup = (): WorktreeCleanupRecord => {
       if (!worktree) throw new Error("worktree cleanup requested before materialization");
       const latest = this.store.readMeta(spec.sessionId) ?? meta;
+      const { path } = worktree;
+      // The rollback takes the place of a discard that waits for this launch, so it says there was one.
+      const discarded = this.cleanupJournal.list().some((record) => record.sessionId === spec.sessionId &&
+        record.removalMode === "safe" && sameWorktree({ context: record.context, path: record.worktreePath }, { context, path }));
+      const undoneSelection = remadeSelection && !discarded ? "kept" : "cleared";
       // A worktree remade on a branch that already held commits: undoing this launch removes the
       // worktree and keeps the branch (#4209). Only the rollback record carries this, so the session's
       // own row, and what deleting the session later does, stay as they were.
@@ -9575,11 +9984,13 @@ export class SessionManager {
             "force",
           ),
           ...keptBranch,
+          undoneSelection,
         };
       }
       const checkpointOwnerHash = this.checkpointOwnerHash(meta);
       return {
         ...keptBranch,
+        undoneSelection,
         sessionId: spec.sessionId,
         worktreeId: "legacy",
         repoPath,
@@ -9593,15 +10004,22 @@ export class SessionManager {
         ...(checkpointOwnerHash ? { checkpointOwnerHash } : {}),
       };
     };
+    /** Answer the launch's command when the launch is cancelled or replaced during preparation. */
+    const settleCancelled = (): false => {
+      durable?.failed(
+        this.launchWasSuperseded(spec.sessionId, launchGeneration)
+          ? "session launch was superseded by a replacement"
+          : "session launch was canceled before provider startup",
+        "COMMAND_CANCELLED",
+      );
+      return false;
+    };
     if (shouldUseWorktree) {
       const preparationAcquired = await this.acquireWorktreePreparation(
         spec.sessionId,
         launchGeneration,
       );
       if (!preparationAcquired) {
-        if (!this.launchGenerations.has(spec.sessionId) && this.store.has(spec.sessionId)) {
-          this.store.patchMeta(spec.sessionId, { worktreePending: false });
-        }
         durable?.failed("session launch was canceled before worktree preparation", "COMMAND_CANCELLED");
         return false;
       }
@@ -9610,6 +10028,10 @@ export class SessionManager {
           context,
           dataDir: this.dataDir,
           ownerHash: this.runnerOwnerHash,
+          pool: this.worktreePool,
+          poolAutoWarm: false,
+          refDeletionLocks: this.refDeletionLocks,
+          beforeCreate: (path: string) => { this.setWorktreeUnprepared(spec.sessionId, context, path, true); },
           ...(context.kind === "wsl" && prior?.context.kind === "wsl" &&
             prior.context.distro === context.distro && prior.worktreePath &&
             isLegacyWslSessionWorktreePath(prior.worktreePath, repoPath, spec.sessionId)
@@ -9617,10 +10039,14 @@ export class SessionManager {
             : {}),
         };
         const gitRepo = await isGitRepo(repoPath, worktreeOptions);
-        if (!this.launchIsCurrent(spec.sessionId, launchGeneration)) return false;
+        if (!this.launchIsCurrent(spec.sessionId, launchGeneration)) return settleCancelled();
         if (gitRepo) {
           const activePrior = prior;
-          const priorActiveWorktree = activePrior?.repoPath === repoPath &&
+          // An entry says nothing about a worktree that is still to be made: startup gives every selected
+          // path one, to hold its port block.
+          const stillToMake = !!activePrior?.worktreePath &&
+            await this.worktreeStillToMake(spec.sessionId, context, activePrior.worktreePath);
+          const priorActiveWorktree = !stillToMake && activePrior?.repoPath === repoPath &&
             agentContextKey(activePrior.context) === agentContextKey(context) && activePrior.worktreePath
             ? activePrior.worktrees?.find((item) =>
               (item.source !== "legacy" || !!item.baseCommit || !!item.setup || !!item.portBlock) &&
@@ -9639,7 +10065,7 @@ export class SessionManager {
             worktreeIdentity = priorActiveWorktree;
           } else {
             worktree = await this.createSessionWorktree(repoPath, spec.sessionId, worktreeOptions);
-            const recordedLegacy = activePrior?.worktrees?.find((item) =>
+            const recordedLegacy = stillToMake ? undefined : activePrior?.worktrees?.find((item) =>
               item.source === "legacy" && sameWorktreePath(activePrior.context, item.path, worktree!.path) &&
               item.branch === worktree!.branch);
             worktreeIdentity = recordedLegacy ?? {
@@ -9656,6 +10082,9 @@ export class SessionManager {
           // Legacy/test materializers omit the marker and historically represented a newly
           // created tree. Only an explicit false proves that this call reused durable state.
           worktreeOwnedByLaunch = worktree.created !== false;
+          const selectedPath = this.store.readMeta(spec.sessionId)?.worktreePath;
+          remadeSelection = worktreeOwnedByLaunch && !!selectedPath &&
+            sameWorktreePath(context, selectedPath, worktree.path);
           // An earlier launch's rollback of this path is over either way. A worktree that was already
           // there is taken back by this launch. One made just now is new where nothing was, so the
           // earlier one is gone, and so is anything kept there. This launch's own rollback, if it
@@ -9666,7 +10095,7 @@ export class SessionManager {
             worktreeIdentity = {
               ...worktreeIdentity,
               baseRef: worktree.baseRef ?? "HEAD",
-              baseCommit: await worktreeHead(worktree.path, worktreeOptions),
+              baseCommit: worktree.baseCommit ?? await worktreeHead(worktree.path, worktreeOptions),
               ...(worktree.baseFallbackWarning ? { baseFallback: "remote_check_failed" as const } : {}),
             };
           }
@@ -9691,7 +10120,11 @@ export class SessionManager {
             });
           }
           if (worktreeIdentity) {
-            const setup = await this.prepareWorktreeSetup(
+            // A launch stopped before setup began has nothing left to abort it, so it must not begin. One
+            // that was replaced leaves this worktree to its replacement, so it still begins setup there.
+            const stopped = !this.launchIsCurrent(spec.sessionId, launchGeneration) &&
+              !this.launchWasSuperseded(spec.sessionId, launchGeneration);
+            const setup = stopped ? "cancelled" : await this.prepareWorktreeSetup(
               meta, worktreeIdentity, undefined, meta.sessionId, worktreeOwnedByLaunch,
             );
             // What this launch left in a worktree it made, read the moment setup resolves, however it
@@ -9732,41 +10165,42 @@ export class SessionManager {
                   this.forgetTransientWorktreeSetupState(spec.sessionId, worktreeIdentity);
                 }
               }
-              return false;
+              return settleCancelled();
             }
-            if (setup === "cancelled") return false;
+            if (setup === "cancelled") return settleCancelled();
             if (setup === "failed" || setup === "invalid") {
+              // An automatic worktree has not passed durable branch-identity proof yet. Invalid
+              // config has no retryable setup record, so retaining this tree would let a later
+              // launch reconstruct a status-less legacy stand-in and skip validation. Remove it;
+              // the next launch safely re-reads the immutable invalid base and fails again. The
+              // removal is on record before the row changes, so that a runner that ends anywhere
+              // from here leaves the next one all it needs to finish.
+              const undone = setup === "invalid" && worktreeIdentity.source === "legacy" && worktreeOwnedByLaunch
+                ? launchWorktreeCleanup() : null;
+              if (undone) {
+                undone.checkpointGenerationDisposable = true;
+                await this.journalLaunchRollback(undone, launchSetupEnded);
+              }
               // A failed setup remains an attributed, retryable worktree. It is not garbage owned
               // by this launch anymore, even when this launch materialized it moments ago.
-              const createdForThisLaunch = worktreeOwnedByLaunch;
               worktreeOwnedByLaunch = false;
               meta.worktreePending = false;
-              meta.worktreePath = worktree.path;
-              meta.worktreeBranch = worktree.branch;
               const retained = this.store.readMeta(spec.sessionId);
               const retainedWorktrees = retained ? this.attributedWorktrees(retained) : [worktreeIdentity];
+              // A session that already selected the path of a worktree that is being removed still does,
+              // as it did while the worktree was missing.
+              const cleared = !!undone && !remadeSelection;
+              meta.worktreePath = cleared ? null : worktree.path;
+              meta.worktreeBranch = cleared ? undefined : worktree.branch;
               this.store.patchMeta(spec.sessionId, {
-                worktreePath: worktree.path,
-                worktreeBranch: worktree.branch,
-                worktrees: retainedWorktrees,
+                worktreePath: meta.worktreePath,
+                worktreeBranch: meta.worktreeBranch,
+                worktrees: cleared
+                  ? retainedWorktrees.filter((item) => !sameWorktreePath(context, item.path, worktreeIdentity!.path))
+                  : retainedWorktrees,
                 worktreePending: false,
               });
-              if (setup === "invalid" && worktreeIdentity.source === "legacy" && createdForThisLaunch) {
-                // An automatic worktree has not passed durable branch-identity proof yet. Invalid
-                // config has no retryable setup record, so retaining this tree would let a later
-                // launch reconstruct a status-less legacy stand-in and skip validation. Remove it;
-                // the next launch safely re-reads the immutable invalid base and fails again.
-                const cleanup = launchWorktreeCleanup();
-                await this.journalLaunchRollback(cleanup, launchSetupEnded);
-                await this.reapWorktree(cleanup, true);
-                this.store.patchMeta(spec.sessionId, {
-                  worktreePath: null,
-                  worktreeBranch: undefined,
-                  worktrees: retainedWorktrees.filter((item) =>
-                    !sameWorktreePath(meta.context, item.path, worktreeIdentity!.path)),
-                  worktreePending: false,
-                });
-              }
+              if (undone) await this.reapWorktree(undone, true);
               const invalidMessage = setup === "invalid" && worktreeIdentity.setupConfig?.status === "invalid"
                 ? `Invalid worktree setup configuration: ${worktreeIdentity.setupConfig.error}`
                 : null;
@@ -9777,7 +10211,22 @@ export class SessionManager {
             }
           }
         } else {
-          if (!this.emitEvent(spec.sessionId, {
+          // The one launch allowed to differ from its target (#1353): a folder proven to hold no Git
+          // repository cannot have a worktree, so a worktree launch there runs in place and says so.
+          // The control plane cannot tell beforehand, and always asks for one for a side chat. Anything
+          // short of that proof, or a session with a worktree to go back to, is refused instead.
+          const hadWorktree = prior?.repoPath === repoPath &&
+            agentContextKey(prior.context) === agentContextKey(context) && !!prior.worktreePath;
+          const refused = !!this.launchTargetError(spec, false) &&
+            (hadWorktree || !await provenNotGitRepository(repoPath, worktreeOptions));
+          // A launch cancelled meanwhile says nothing here: the check after this block settles its receipt.
+          const current = this.launchIsCurrent(spec.sessionId, launchGeneration);
+          if (refused && current) {
+            throw new Error("the execution target describes a session running in an isolated worktree, but the " +
+              "project folder's Git repository can't provide one. No agent was started. Repair the repository, " +
+              "or start a new session In Place");
+          }
+          if (current && !this.emitEvent(spec.sessionId, {
             kind: "stderr",
             text: "useWorktree requested but workspace is not a git repo — running in place",
           }, durable)) {
@@ -9788,7 +10237,7 @@ export class SessionManager {
           }
         }
       } catch (err) {
-        if (!this.launchIsCurrent(spec.sessionId, launchGeneration)) return false;
+        if (!this.launchIsCurrent(spec.sessionId, launchGeneration)) return settleCancelled();
         if (worktree && worktreeOwnedByLaunch) {
           // A worktree this launch made, which failed before any row or record named it (#4209): its
           // port block and process marker may be taken already, and nothing would ever give them back,
@@ -9810,19 +10259,20 @@ export class SessionManager {
         const selected = prior?.repoPath === repoPath &&
           agentContextKey(prior.context) === agentContextKey(context) && prior.worktreePath
           ? prior.worktreePath : null;
+        /** Whether the session still selects the worktree this launch was to reattach. */
+        const stillSelected = (): boolean => {
+          const latest = selected ? this.store.readMeta(spec.sessionId) : null;
+          return !!latest?.worktreePath && sameWorktreePath(context, latest.worktreePath, selected!) &&
+            latest.worktreeBranch === prior!.worktreeBranch;
+        };
         if (selected) {
           const failure = await this.persistedWorktreeFailure(prior!, selected, prior!.worktreeBranch);
-          if (!this.launchIsCurrent(spec.sessionId, launchGeneration)) return false;
+          if (!this.launchIsCurrent(spec.sessionId, launchGeneration)) return settleCancelled();
           if (failure) {
-            const latest = this.store.readMeta(spec.sessionId);
-            if (latest && !latest.worktreePath && latest.worktreeBranch === prior!.worktreeBranch) {
-              const retained = this.store.patchMeta(spec.sessionId, {
-                worktreePath: selected,
-                worktreeBranch: prior!.worktreeBranch,
-                worktreePending: false,
-              });
+            if (stillSelected()) {
+              const retained = this.store.patchMeta(spec.sessionId, { worktreePending: false });
               if (retained) {
-                // The session holds this worktree again, so no earlier launch's rollback may take it.
+                // The session keeps this worktree, so no earlier launch's rollback may take it.
                 this.endLaunchRollbacksAt(spec.sessionId, context, selected);
                 this.recordWorktreeRecovery(retained, selected, failure, "during restart preparation");
               }
@@ -9838,18 +10288,11 @@ export class SessionManager {
           message: `worktree isolation failed: ${errText(err)}`,
         });
         meta.worktreePending = false;
-        // The launch's row starts with no selection and only finalization writes one. A failure before
-        // that leaves the session selecting the worktree it had (#4209), or the next launch, finding none,
-        // would run in the Location's own checkout. It is still there: `persistedWorktreeFailure` just
-        // verified it, or the branch above would have taken the session to recovery instead.
-        const current = selected ? this.store.readMeta(spec.sessionId) : undefined;
-        const restore = !!current && !current.worktreePath && current.worktreeBranch === prior!.worktreeBranch;
-        const restored = this.store.patchMeta(spec.sessionId, { worktreePending: false, ...(restore ? { worktreePath: selected } : {}) });
-        if (restore && restored) {
-          meta.worktreePath = selected;
-          // The session holds this worktree again, so no earlier launch's rollback may take it.
-          this.endLaunchRollbacksAt(spec.sessionId, context, selected!);
-        }
+        this.store.patchMeta(spec.sessionId, { worktreePending: false });
+        // The session keeps the worktree it had (#4209), so no earlier launch's rollback may take it. It is
+        // still there: `persistedWorktreeFailure` just verified it, or the branch above would have taken
+        // the session to recovery instead.
+        if (stillSelected()) this.endLaunchRollbacksAt(spec.sessionId, context, selected!);
         if (priorResumeId) this.releaseResumeLock(spec.sessionId, launchGeneration);
         this.releaseAdmissionIfInactive(spec.sessionId);
         this.emitStatus(spec.sessionId, "failed", "Worktree isolation could not be established");
@@ -9857,12 +10300,6 @@ export class SessionManager {
         return false;
       } finally {
         this.releaseWorktreePreparation(launchGeneration);
-        // Cancel without replacement leaves the old row behind; clear its transient root fence.
-        // A newer generation owns its freshly-written row and must never be patched by this stale
-        // continuation.
-        if (!this.launchGenerations.has(spec.sessionId) && this.store.has(spec.sessionId)) {
-          this.store.patchMeta(spec.sessionId, { worktreePending: false });
-        }
       }
     }
     if (!this.launchIsCurrent(spec.sessionId, launchGeneration)) {
@@ -9897,7 +10334,9 @@ export class SessionManager {
       }
       const materializedWorktree = worktree;
       const materializedIdentity = worktreeIdentity;
-      const latestSelection = latest.worktreePath
+      // The row still names the worktree this launch started from unless someone selected one since.
+      const latestSelection = latest.worktreePath &&
+          this.worktreeSelectionRevisions.get(spec.sessionId) !== rowSelection
         ? this.attributedWorktreeForPath(latest, latest.worktreePath)
         : undefined;
       const selectionChanged = !!latestSelection && (!worktree ||
@@ -9915,6 +10354,13 @@ export class SessionManager {
         // Finalization adopted the newer selection, so this generation's captured path moves with
         // it. The path it abandons is no longer launch-owned and becomes reapable again.
         this.recordLaunchingWorktreePath(spec.sessionId, launchGeneration, worktree.path);
+        // Only a launch that prepared no worktree changes strategy here, so a refusal has nothing of its
+        // own to undo. The selection stays on the row.
+        if (!shouldUseWorktree && spec.executionTarget) {
+          meta.executionTarget = latest.executionTarget;
+          targetError = this.launchTargetError({ ...spec, executionTarget: latest.executionTarget }, true);
+        }
+        if (targetError) return;
       }
 
       let worktrees = [...(latest.worktrees ?? [])];
@@ -9944,10 +10390,14 @@ export class SessionManager {
       } else {
         meta.worktreePath = null;
         meta.worktrees = worktrees;
-        this.store.patchMeta(spec.sessionId, { worktrees, worktreePending: false });
+        this.store.patchMeta(spec.sessionId, { worktreePath: null, worktrees, worktreePending: false });
       }
       launchStateFinalized = true;
     });
+    if (targetError && this.launchIsCurrent(spec.sessionId, launchGeneration)) {
+      this.refuseLaunchTarget(spec, launchGeneration, targetError, durable);
+      return false;
+    }
     if (!launchStateFinalized) {
       const superseded = this.launchWasSuperseded(spec.sessionId, launchGeneration);
       const deleted = this.deleted.has(spec.sessionId) || this.deleting.has(spec.sessionId) ||
@@ -9967,6 +10417,9 @@ export class SessionManager {
         "COMMAND_CANCELLED",
       );
       return false;
+    }
+    if (context.kind === "native" && worktree && worktreeOwnedByLaunch && worktree.baseCommit) {
+      this.worktreePool.scheduleWarm(repoPath, worktree.baseCommit);
     }
     if (worktreeIdentity?.source === "legacy") {
       await this.runWorktreeOperation(spec.sessionId, async () => {
@@ -10031,7 +10484,8 @@ export class SessionManager {
       return false;
     }
 
-    const ok = await this.launch(meta, priorResumeId ?? undefined, launchGeneration);
+    const ok = await this.launch(meta, priorResumeId ?? undefined, launchGeneration, undefined,
+      { attestedTarget: !!spec.executionTarget });
     if (!ok) {
       // launch() can lose generation ownership while awaiting launch preparation. A replacement
       // may deliberately reuse the same durable row, admission claim, and worktree, so the stale
@@ -10078,7 +10532,7 @@ export class SessionManager {
         const cleanup = launchWorktreeCleanup();
         cleanup.checkpointGenerationDisposable = true;
         await this.journalLaunchRollback(cleanup, launchSetupEnded);
-        this.store.patchMeta(spec.sessionId, { worktreePath: null });
+        if (!remadeSelection) this.store.patchMeta(spec.sessionId, { worktreePath: null });
         await this.reapWorktree(cleanup, true);
       }
       const worktreeRecovery = unverified ? this.store.readMeta(spec.sessionId)?.worktreeRecovery : undefined;
@@ -10330,7 +10784,19 @@ export class SessionManager {
 
   private finishLaunchGeneration(sessionId: string, generation: number): void {
     this.forgetIssueGrant(sessionId, generation);
-    if (this.launchGenerations.get(sessionId) !== generation) return;
+    if (this.attestedLaunches.get(sessionId) === generation) this.attestedLaunches.delete(sessionId);
+    // Whatever ended this launch, nothing prepares the session's worktree now. A replacement owns the mark
+    // from its own launch on.
+    const last = !this.launchWasSuperseded(sessionId, generation);
+    if (last && this.store.readMeta(sessionId)?.worktreePending) this.store.patchMeta(sessionId, { worktreePending: false });
+    if (this.launchGenerations.get(sessionId) !== generation) {
+      // A discard asked for while this launch held the worktree waits for it, and after a Stop no other
+      // launch or provider exit would replay it.
+      if (last && !this.shuttingDown && !this.active.has(sessionId) && this.sessionCanOpen(sessionId)) {
+        this.scheduleDeferredSafeWorktreeReaps(sessionId, "stopped launch finished");
+      }
+      return;
+    }
     this.launchGenerations.delete(sessionId);
     this.providerHomeWaitLaunches.delete(sessionId);
     this.forgetLaunchingWorktreePath(sessionId, generation);
@@ -11091,6 +11557,7 @@ export class SessionManager {
     const path = original.worktreePath ?? (candidates.length === 1 ? candidates[0]!.path : null);
     if (!path) return;
     const branch = original.worktreeBranch ?? candidates[0]?.branch;
+    if (await this.worktreeStillToMake(sessionId, original.context, path)) return;
     const failure = await this.persistedWorktreeFailure(original, path, branch);
     if (!failure) return;
     const latest = this.store.readMeta(sessionId);
@@ -11333,8 +11800,9 @@ export class SessionManager {
     approvedAuthentication?: ApprovedProviderAuthentication,
     /** The relaunch after a worktree switch (#4902). Its conversation and history are intact, so a
      * failure leaves the session idle with the error, where the next message or Restart retries,
-     * rather than Failed. Setup failures keep their own Retry Setup state either way. */
-    options: { worktreeRebind?: boolean } = {},
+     * rather than Failed. Setup failures keep their own Retry Setup state either way.
+     * `attestedTarget`: this launch came with a target its workspace strategy has to match (#1353). */
+    options: { worktreeRebind?: boolean; attestedTarget?: boolean } = {},
   ): Promise<boolean> {
     const { sessionId } = storedMeta;
     const waitGeneration = this.providerHomeWaitLaunches.get(sessionId);
@@ -11359,8 +11827,21 @@ export class SessionManager {
         } finally {
           await preparationHome.settle();
         }
+        // A replacement can take over while the HOME settles, and its row is not this launch's to judge.
+        if (!this.launchIsCurrent(sessionId, launchGeneration)) return false;
         const latest = this.store.readMeta(sessionId);
         if (!latest) return false;
+        if (options.attestedTarget && latest.executionTarget?.adapter === "host") {
+          // The selection moved the stored target with it. The pair still has to validate before this
+          // launch prepares, and starts a provider, in the new folder.
+          const refusal = hostExecutionTargetRefusal(
+            latest.executionTarget, this.runnerId, !!latest.worktreePath, this.executionIsolation);
+          if (refusal) {
+            this.emitEvent(sessionId, { kind: "error", message: refusal.error });
+            this.emitStatus(sessionId, "failed", refusal.error, latest.worktreePath);
+            return false;
+          }
+        }
         storedMeta = latest;
       }
       return false;
@@ -11898,6 +12379,9 @@ export class SessionManager {
           command: meta.command,
           prepareClaudeHooks: launchPreparation?.prepareClaudeHooks,
           args: preparedProjectMemoryArgs ?? launchPreparation?.codexLaunchArgs ?? meta.args,
+          ...(launchPreparation?.codexGuardVerification && !preparedProjectMemoryArgs
+            ? { codexGuardVerification: launchPreparation.codexGuardVerification }
+            : {}),
           cwd,
           env: meta.env,
           codexRuntimeDirectory: meta.driver === "codex-app-server" ? runtimeDirectory : undefined,
@@ -11909,7 +12393,7 @@ export class SessionManager {
           artifactGuidance: meta.review ? "" : [
             artifactGuidance(meta, this.controlPlaneProtocolVersion()),
             questionText,
-            shellGuidance(meta), agentControlGuidance,
+            shellGuidance(meta), browserPreflightGuidance(meta), agentControlGuidance,
           ].filter(Boolean).join(" "),
           ...(conversationHandoff ? { acpConversationHandoff: conversationHandoff } : {}),
           ...(resumeId && meta.driver === "acp" && meta.providerConversationCwd
@@ -17598,8 +18082,10 @@ export class SessionManager {
   }
 
   /** Whether the periodic sweep owes this rollback an attempt: it backs off, and it stops. Giving up
-   * ends only the schedule, since a restart or a new request for the worktree still tries it. */
+   * ends only the schedule, since a restart or a new request for the worktree still tries it. A
+   * pending post-delete branch restore never gives up until the attached worktree's HEAD is repaired. */
   private rollbackRetryDue(record: WorktreeCleanupRecord): boolean {
+    if (record.rollbackBranchRestorePending) return true;
     return this.isAuxiliaryRollback(record) && !record.rollbackGaveUpAt &&
       (record.rollbackRetryAt ?? 0) <= this.worktreePullRequestDiscoveryNow();
   }
@@ -17787,7 +18273,7 @@ export class SessionManager {
       const created: RecoveredBranchWorktree = pending.recoverBranch
         ? await createRecoveredBranchWorktree(repoPath, sessionId, pending.recoverBranch,
           { ...options, reserveWorktree, materializedWorktree, holderOf: (path) =>
-            this.worktreeHolder(sessionId, meta.context, path, { othersOnly: true }) ?? this.worktreeHolder(sessionId, meta.context, path) })
+            this.worktreeHolder(sessionId, meta.context, path) })
         : await createRequestedWorktree(repoPath, sessionId,
           { baseRef: (await fetchRemoteDefaultBase(repoPath, options)).ref, branch: targetBranch },
           { ...options, reserveWorktree, materializedWorktree });
@@ -17808,8 +18294,7 @@ export class SessionManager {
       // Checked again and claimed with no await in between, so two switches never both take one
       // worktree while each is still verifying it. Another session's hold comes first, wherever this
       // session's own records are listed; this session's own refuses only a worktree reused in place.
-      const holder = this.worktreeHolder(sessionId, meta.context, created.path, { othersOnly: true }) ??
-        (reused ? this.worktreeHolder(sessionId, meta.context, created.path) : undefined);
+      const holder = this.worktreeHolder(sessionId, meta.context, created.path, { othersOnly: !reused });
       if (holder) throw new Error(heldWorktreeRefusal(created.branch, created.path, holder));
       this.reusedWorktreeClaims.set(created.path, sessionId);
       claim.path = created.path;
@@ -18074,14 +18559,19 @@ export class SessionManager {
    * answer is another holder whenever there is one, wherever this session's own records come. */
   private worktreeHolder(sessionId: string, context: AgentContext, path: string, { othersOnly = false } = {}): WorktreeHolder | undefined {
     const same = (candidate: string | null | undefined) => !!candidate && sameWorktreePath(context, candidate, path);
-    const counted = (owner: string) => !othersOnly || owner !== sessionId;
+    let selfHolder: WorktreeHolder | undefined;
     for (const [claimed, owner] of this.reusedWorktreeClaims) {
-      if (same(claimed) && counted(owner)) return { sessionId: owner, ...(owner === sessionId ? { self: true } : {}), live: true };
+      if (!same(claimed)) continue;
+      if (owner !== sessionId) return { sessionId: owner, live: true };
+      if (!othersOnly) selfHolder ??= { sessionId: owner, self: true, live: true };
     }
-    const removal = this.cleanupJournal.list().find((record) => same(record.worktreePath) && counted(record.sessionId));
-    if (removal) return { sessionId: removal.sessionId, removalPending: true };
+    for (const record of this.cleanupJournal.list()) {
+      if (!same(record.worktreePath)) continue;
+      if (record.sessionId !== sessionId) return { sessionId: record.sessionId, removalPending: true };
+      if (!othersOnly) selfHolder ??= { sessionId: record.sessionId, removalPending: true };
+    }
     for (const meta of this.store.listSessions()) {
-      if (!counted(meta.sessionId)) continue;
+      if (othersOnly && meta.sessionId === sessionId) continue;
       const current = [meta.worktreePath, ...this.attributedWorktrees(meta).map((worktree) => worktree.path)];
       const earlier = (meta.locationHistory ?? [])
         .flatMap((left) => [left.worktreePath, ...left.worktrees.map((worktree) => worktree.path)]);
@@ -18089,10 +18579,16 @@ export class SessionManager {
       if (!now && !earlier.some(same)) continue;
       const live = this.active.has(meta.sessionId) ||
         ["queued", "starting", "running", "input_required"].includes(meta.status);
-      return { sessionId: meta.sessionId, ...(meta.sessionId === sessionId ? { self: true } : {}), ...(live ? { live } : {}),
-        ...(now ? {} : { earlierLocation: true }) };
+      const holder: WorktreeHolder = {
+        sessionId: meta.sessionId,
+        ...(meta.sessionId === sessionId ? { self: true } : {}),
+        ...(live ? { live } : {}),
+        ...(now ? {} : { earlierLocation: true }),
+      };
+      if (meta.sessionId !== sessionId) return holder;
+      selfHolder ??= holder;
     }
-    return undefined;
+    return selfHolder;
   }
 
   /** Queue the automatic turn a completed move owes, once, ahead of anything else, in a provider
@@ -19765,6 +20261,7 @@ export class SessionManager {
       if (JSON.stringify(handoff.agent.context ?? { kind: "native" }) !== JSON.stringify(source.context) ||
           source.executionTarget && source.executionTarget.adapter !== "host") return { ok: false, error: "handoff requires the same host execution context" };
     }
+    if (source.worktreePending) return { ok: false, error: "the session's worktree is still being prepared — try again in a moment" };
     if (!source.worktreePath && !handoff) return { ok: false, error: "conversation fork requires a worktree session" };
     const inPlace = !source.worktreePath;
     const inPlaceEvents = inPlace ? this.store.readEvents(sourceSessionId) : undefined;
@@ -20036,6 +20533,9 @@ export class SessionManager {
             processOwnership: source.context.kind === "native" ? this.providerProcesses?.owner(source.sessionId) : undefined,
             command: source.command,
             args: launchPreparation?.codexLaunchArgs ?? source.args,
+            ...(launchPreparation?.codexGuardVerification
+              ? { codexGuardVerification: launchPreparation.codexGuardVerification }
+              : {}),
             cwd: source.worktreePath,
             env: source.env,
             ...(launchPreparation?.scrubInheritedEnv?.length ? { scrubInheritedEnv: launchPreparation.scrubInheritedEnv } : {}),
@@ -20293,6 +20793,7 @@ export class SessionManager {
         // that listed them would retire them, with the source's work, when it is deleted (#4209).
         locationHistory: undefined,
         keptWorktreePaths: undefined,
+        unpreparedWorktrees: undefined,
         keptWorktreesTracked: true,
         // A Location switch is approved for the session its person approved it for (#4138). The fork
         // starts where the source is and never carries out, resumes or shows the source's switch: a
@@ -21382,7 +21883,7 @@ export class SessionManager {
     }
     const auxiliaryRollback = this.isAuxiliaryRollback(record);
     if (auxiliaryRollback && this.rollbackAttemptIsLive(record)) return;
-    if (auxiliaryRollback && this.creationRollbackTargetInUse(record)) {
+    if (auxiliaryRollback && !record.rollbackBranchRestorePending && this.creationRollbackTargetInUse(record)) {
       this.log(`worktree rollback for ${boundedSessionIdForLog(record.sessionId)} dropped: a session now uses that worktree`);
       // The worktree is another session's to keep. A deleted session's rollback still owes what that
       // session held there, its setup's processes and its port block, since nothing else will ever
@@ -21481,6 +21982,8 @@ export class SessionManager {
         this.cleanupJournal.add(record);
       }
     }
+    // A launch that has since made the worktree again ended this record, and the row is that launch's.
+    if (worktreeRemoved && this.recordStillOnRecord(record)) this.forgetUndoneWorktree(record);
     if (checkpointRefsCleaned && worktreeRemoved) {
       this.finishWorktreeCleanup(record);
       return;
@@ -21502,6 +22005,26 @@ export class SessionManager {
     this.log(`worktree cleanup for ${boundedSessionIdForLog(record.sessionId)} needs retry after ${failedPhases}`);
   }
 
+  /** The worktree a launch made is gone again, so the session goes back to what it had (#5452): no entry
+   * for the worktree, which would have the next launch attach it, not make it, and no selection of it,
+   * unless that was there before the launch. */
+  private forgetUndoneWorktree(record: WorktreeCleanupRecord): void {
+    if (!record.undoneSelection) return;
+    const kept = record.undoneSelection === "kept";
+    if (kept) this.setWorktreeUnprepared(record.sessionId, record.context, record.worktreePath, true);
+    const latest = this.store.readMeta(record.sessionId);
+    if (!latest) return;
+    const undone = (path: string) => sameWorktree({ context: latest.context, path }, { context: record.context, path: record.worktreePath });
+    const worktrees = (latest.worktrees ?? []).filter((item) => !undone(item.path));
+    const cleared = !kept && !!latest.worktreePath && undone(latest.worktreePath);
+    if (!cleared && worktrees.length === (latest.worktrees ?? []).length) return;
+    const updated = this.store.patchMeta(record.sessionId, {
+      worktrees,
+      ...(cleared ? { worktreePath: null, worktreeBranch: undefined } : {}),
+    });
+    if (updated) this.send({ type: "session_runtime_updated", snapshot: this.snapshot(updated) });
+  }
+
   /** A switch still running owns its reservation: it is on record while its setup runs, and giving it
    * back is that attempt's job. Only a crash or a finished attempt leaves one for anyone else. */
   private rollbackAttemptIsLive(record: WorktreeCleanupRecord): boolean {
@@ -21512,7 +22035,7 @@ export class SessionManager {
    * is read again here because waiting for that lane can take a long time. */
   private async reapAuxiliaryRollbackLocked(record: WorktreeCleanupRecord): Promise<void> {
     if (!this.cleanupJournal.list().includes(record) || this.rollbackAttemptIsLive(record)) return;
-    if (this.creationRollbackTargetInUse(record)) {
+    if (!record.rollbackBranchRestorePending && this.creationRollbackTargetInUse(record)) {
       this.log(`worktree rollback for ${boundedSessionIdForLog(record.sessionId)} dropped: a session now uses that worktree`);
       this.removeWorktreeCleanupRecord(record);
       return;
@@ -21524,7 +22047,12 @@ export class SessionManager {
   }
 
   private rollbackGitOptions(record: WorktreeCleanupRecord) {
-    return { context: record.context, dataDir: this.dataDir, ownerHash: this.runnerOwnerHash };
+    return {
+      context: record.context,
+      dataDir: this.dataDir,
+      ownerHash: this.runnerOwnerHash,
+      refDeletionLocks: this.refDeletionLocks,
+    };
   }
 
   private rollbackTargetState(record: WorktreeCleanupRecord) {
@@ -21575,6 +22103,9 @@ export class SessionManager {
    * the proof says which worktree it is and not whose work is in it. */
   private async settleRollbackTarget(record: WorktreeCleanupRecord): Promise<boolean> {
     if (record.worktreeRemovedAt) return false;
+    // Once removeRecordedWorktree already cleared the worktree directory and only branch release or
+    // restore remains pending, let removeRecordedWorktree finish the branch directly.
+    if (record.rollbackWorktreeCleared) return false;
     // Keeping is decided once. The keep spends the proof, so a second look would read a mismatch and
     // keep again, telling the session again each time its processes would not stop.
     if (record.rollbackKeptAt) return this.endRollbackUnremoved(record);
@@ -21650,7 +22181,68 @@ export class SessionManager {
     }
     // A branch this attempt made and nothing has moved or checked out would refuse the next attempt.
     if (record.rollbackBranchBase && record.branch && !record.preserveBranch) {
-      await releaseUnchangedBranch(record.repoPath, record.branch, record.rollbackBranchBase, this.rollbackGitOptions(record));
+      if (record.rollbackBranchRestorePending) {
+        const restored = await retryPendingBranchRestore(
+          record.repoPath,
+          record.branch,
+          record.rollbackBranchBase,
+          this.rollbackGitOptions(record),
+        );
+        if (restored === "failed") {
+          this.noteRollbackFailure(record);
+          this.schedulePendingBranchRestoreRetry();
+          return true;
+        }
+        delete record.rollbackBranchRestorePending;
+      } else {
+        if (!record.rollbackBranchReleasePending && !record.rollbackBranchIdentityToken) {
+          const token = await captureLocalBranchIdentityToken(
+            record.repoPath,
+            record.branch,
+            record.rollbackBranchBase,
+            this.rollbackGitOptions(record),
+          );
+          if (token) {
+            record.rollbackBranchIdentityToken = token;
+            this.cleanupJournal.add(record);
+          }
+        }
+        const wakeSeqBefore = this.refCleanupWakeSeq;
+        const released = await this.releaseRollbackBranch(
+          record.repoPath,
+          record.branch,
+          record.rollbackBranchBase,
+          {
+            ...this.rollbackGitOptions(record),
+            expectedIdentityToken: record.rollbackBranchIdentityToken,
+            requireIdentityToken: record.rollbackBranchReleasePending === true,
+            onBeforeDelete: () => {
+              record.rollbackBranchRestorePending = true;
+              this.cleanupJournal.add(record);
+            },
+          },
+        );
+        if (released.state === "busy") {
+          delete record.rollbackBranchRestorePending;
+          record.rollbackBranchReleasePending = true;
+          this.cleanupJournal.add(record);
+          this.noteRollbackFailure(record);
+          if (this.refCleanupWakeSeq !== wakeSeqBefore && !this.shuttingDown) {
+            setImmediate(() => { if (!this.shuttingDown) void this.reapWorktree(record).catch(() => {}); });
+          }
+          return true;
+        }
+        if (released.state === "restore_pending") {
+          delete record.rollbackBranchReleasePending;
+          record.rollbackBranchRestorePending = true;
+          this.cleanupJournal.add(record);
+          this.noteRollbackFailure(record);
+          this.schedulePendingBranchRestoreRetry();
+          return true;
+        }
+        delete record.rollbackBranchReleasePending;
+        delete record.rollbackBranchRestorePending;
+      }
     }
     this.removeWorktreeCleanupRecord(record, true);
     return true;
@@ -21824,6 +22416,8 @@ export class SessionManager {
       }) });
       if (updated) this.send({ type: "session_runtime_updated", snapshot: this.snapshot(updated) });
     }
+    // It goes on as it stands, without setup, as whoever may have something in it is told.
+    this.setWorktreeUnprepared(record.sessionId, record.context, record.worktreePath, false);
     this.markWorktreeKept(record.sessionId, record.worktreePath);
     // Said as it happened (#4209): a keep found during a removal comes after its teardown ran there, and a
     // failed fork's row goes once this ends, so the fork's source is the one told, and no next launch is.
@@ -21863,6 +22457,9 @@ export class SessionManager {
    * own processes, hooks, directory, branch, and port without entering the session-wide orphan
    * lane, both synchronously and when replaying a crash-journaled creation rollback. */
   private async reapCreationRollback(record: WorktreeCleanupRecord, meta?: SessionMeta): Promise<void> {
+    if (record.context.kind === "native") {
+      await this.worktreePool.reconcileOrphans();
+    }
     // A record that has left the journal has been settled, by the move committing or by another
     // attempt finishing it. It speaks for nothing now.
     if (!this.cleanupJournal.list().includes(record)) return;
@@ -22331,6 +22928,7 @@ export class SessionManager {
       }
       const meta = this.store.readMeta(sessionId);
       if (!meta) return { ok: false, error: "session not found on this box" };
+      if (meta.worktreePending) return { ok: false, error: "the session's worktree is still being prepared — try again in a moment" };
       const root = meta.worktreePath;
       if (!root) return { ok: false, error: "rewind requires a worktree session (in-place sessions have no checkpoints)" };
       const activeWorktree = this.attributedWorktreeForPath(meta, root);
@@ -22478,19 +23076,25 @@ export class SessionManager {
     const entry = this.active.get(sessionId);
     // Full Control policy attribution (#4063) applies only to a dismissal, as the server sent it.
     const automatic = action === "dismiss" && !answeredByUserId ? parseFullControlAutomaticResponse(automaticResponse) : undefined;
-    const asyncQuestion = pendingRequests(this.store.readMeta(sessionId)?.pendingApproval)
-      .find((request) => request.requestId === requestId && request.kind === "question" && request.async);
-    if (asyncQuestion) {
-      if (occurrenceId && asyncQuestion.occurrenceId !== occurrenceId) return;
+    const pendingQuestion = pendingRequests(this.store.readMeta(sessionId)?.pendingApproval)
+      .find((request) => request.requestId === requestId && request.kind === "question");
+    // Check before a reused request ID reaches a new driver callback. For legacy recovered
+    // questions the control plane synthesizes an occurrence the runner never stored.
+    const legacyRecovery = pendingQuestion?.recoveryReason === "provider_restart" &&
+      !pendingQuestion.async && pendingQuestion.occurrenceId === undefined;
+    if (action === "dismiss" && occurrenceId !== undefined &&
+        occurrenceId !== pendingQuestion?.occurrenceId && !legacyRecovery) return;
+    if (pendingQuestion?.async) {
+      if (occurrenceId && pendingQuestion.occurrenceId !== occurrenceId) return;
       const submitted = action !== "dismiss" && (action === "submit" || Object.keys(answers).length > 0);
       if (submitted) {
-        const text = asyncQuestion.questions!.map((question) =>
+        const text = pendingQuestion.questions!.map((question) =>
           `Question: ${question.question}\nAnswer: ${String(answers[question.id] ?? "")}`).join("\n\n");
         if (!this.prompt(sessionId, text)) return;
       }
       this.emitEvent(sessionId, {
         kind: "question_resolved", requestId, answered: submitted,
-        ...(asyncQuestion.occurrenceId ? { occurrenceId: asyncQuestion.occurrenceId } : {}),
+        ...(pendingQuestion.occurrenceId ? { occurrenceId: pendingQuestion.occurrenceId } : {}),
         resolutionReason: submitted ? "submitted" : "dismissed",
         ...(resolvedByParentSessionId ? { resolvedByParentSessionId } : {}),
         ...(submitted && answerSummary ? { answers: answerSummary } : {}),
@@ -22531,14 +23135,19 @@ export class SessionManager {
       const statusAfterDismiss = remaining ? "input_required" : recoveredStatus === "input_required"
         ? "idle"
         : recoveredStatus;
-      this.emitEvent(sessionId, {
+      if (!this.emitEvent(sessionId, {
         kind: "question_resolved",
         requestId,
         answered: false,
         resolutionReason: "dismissed",
         ...(resolvedByParentSessionId ? { resolvedByParentSessionId } : {}),
-      });
+      })) return;
       this.emitStatus(sessionId, statusAfterDismiss);
+      // A recovered question has no provider callback left to wake the FIFO. Recheck the
+      // existing queue through normal admission, keeping all other holds and command IDs.
+      if (entry?.queue.length && !entry.running && !entry.providerInitiatedTurnActive) {
+        this.scheduleDrain(sessionId);
+      }
       return;
     }
     this.approvalStarted.delete(`${sessionId}:${requestId}`);
@@ -23138,6 +23747,7 @@ export class SessionManager {
    * lease (fail closed) — releasing it could let a replacement runner share the same HOME. */
   shutdownAll(): boolean {
     this.shuttingDown = true;
+    void this.worktreePool.shutdown();
     // No new ref deletion starts; drainWorktreeRefDeletions releases the running ones' locks.
     this.refDeletionLocks.close();
     this.providerHomeLeases?.stopAcquisitions();
@@ -23155,6 +23765,8 @@ export class SessionManager {
     clearInterval(this.worktreePullRequestReconcileTimer);
     if (this.historyMaintenanceKickoff) clearTimeout(this.historyMaintenanceKickoff);
     this.historyMaintenanceKickoff = null;
+    if (this.pendingBranchRestoreTimer) clearTimeout(this.pendingBranchRestoreTimer);
+    this.pendingBranchRestoreTimer = null;
     // Dispose EVERY driver even if one throws: aborting here would leave later drivers' provider
     // processes alive AND unregistered for reaping, so waitForPendingKills would falsely report
     // "reaped" and the caller would release the lease over a live provider. Track clean completion.
@@ -24719,7 +25331,7 @@ export class SessionManager {
               (fresh.orchestrator.issueScope && revision !== fresh.orchestrator.issueScope.revision)) return false;
           if (message.snapshot.issueAdmission && (!boundedAuthorityCurrent(fresh) ||
               fresh.controlPlaneLaunchId !== meta.controlPlaneLaunchId ||
-              JSON.stringify(fresh.orchestrator.control) !== JSON.stringify(meta.orchestrator?.control))) {
+              campaignControlFence(fresh.orchestrator.control) !== campaignControlFence(meta.orchestrator?.control))) {
             this.log(JSON.stringify({ event: "campaign_issue_closure_authority_changed", entryPoint: "closure_mutation_fence",
               requestId: message.requestId, sessionId: message.sessionId, occurrenceId: message.occurrenceId,
               boundaryRevision: message.snapshot.issueAdmission.boundaryRevision, scopeRevision: revision, outcome: "refused" }));
@@ -26428,7 +27040,8 @@ export class SessionManager {
   /** Persist/relay first, then enforce against the same normalized event stream every dashboard
    * sees. Cancellation is best-effort at the first observable threshold event; the tripped flag
    * keeps the session idle and holds its queue until an explicit v47 re-arm arrives. */
-  private onDriverEvent(sessionId: string, payload: SessionEventPayload): void {
+  private onDriverEvent(sessionId: string, event: SessionEventPayload): void {
+    const payload = withoutSignedQueries(event);
     const entry = this.active.get(sessionId);
     if (entry?.historyIntegrityFailure) return;
     if (entry?.running && payload.kind === "error") {
@@ -27760,8 +28373,9 @@ export class SessionManager {
     // automatically, which nobody chose, so their outcomes stay unnamed.
     targetResolvedBy?: PermissionResolver,
   ): Promise<void> {
+    const targetMeta = targetOnly ? this.store.readMeta(targetSessionId) : null;
     const candidates = targetOnly
-      ? this.store.listSessions().filter((meta) => meta.sessionId === targetSessionId)
+      ? (targetMeta && targetMeta.sessionId === targetSessionId ? [targetMeta] : [])
       : this.store.listSessions().filter((meta) =>
           !meta.providerAuthBlock?.resolution &&
           meta.providerAuthBlock?.credentialScopeId === targetBlock.credentialScopeId &&

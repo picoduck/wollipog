@@ -12,7 +12,8 @@ import {
   type MermaidFrameRequest,
   type MermaidFrameResult,
 } from "./mermaid-config.js";
-import { sanitizeMermaidSvg } from "./mermaid-svg.js";
+import { safeMermaidReference, sanitizeMermaidSvg } from "./mermaid-svg.js";
+import { transcriptMindmapLayout } from "./mermaid-layout.js";
 
 /**
  * The Mermaid renderer (#5305), built as its own classic script (see `mermaid-frame-url.ts`) and
@@ -28,6 +29,7 @@ import { sanitizeMermaidSvg } from "./mermaid-svg.js";
 const purify = createDOMPurify(window);
 // Only this frame's realm: the page's own dates are never counted.
 const dateSteps = limitDateSteps(Date.prototype, MERMAID_MAX_DATE_STEPS);
+mermaid.registerLayoutLoaders([transcriptMindmapLayout]);
 
 function isRequest(value: unknown): value is MermaidFrameRequest {
   if (!value || typeof value !== "object") return false;
@@ -43,6 +45,16 @@ async function render(request: MermaidFrameRequest): Promise<MermaidFrameResult>
     dateSteps.arm();
     const { svg } = await mermaid.render(request.id, request.source);
     if (dateSteps.exceeded) return { ok: false, reason: DATE_STEPS_EXCEEDED };
+    // v13 emits image shapes without loading them. Refuse the diagram rather than silently
+    // exporting an empty picture after the sanitizer removes its external reference.
+    const drawing = new DOMParser().parseFromString(svg, "image/svg+xml");
+    for (const image of drawing.querySelectorAll("image")) {
+      for (const attribute of image.attributes) {
+        if (attribute.localName === "href" && !safeMermaidReference("image", attribute.value)) {
+          return { ok: false, reason: "Diagrams can't load images from other sites." };
+        }
+      }
+    }
     return sanitizeMermaidSvg(svg, purify, new XMLSerializer(), request.palette.background);
   } catch (error) {
     return { ok: false, reason: dateSteps.exceeded ? DATE_STEPS_EXCEEDED : mermaidFailureReason(error) };

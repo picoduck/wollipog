@@ -3,7 +3,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, rmSync, copyFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import test from "node:test";
-import fc from "fast-check";
+import * as fc from "fast-check";
 import { execFileSync } from "@wollipog/test-support/bounded-child-process";
 import { GROUPS, FAST_API_FILES, FAST_PROSE_FILES, CRITICAL_BROWSER_FILES, selectGroups } from "./ci-suite-policy.mjs";
 import { narrow, selectFilesV2 } from "./ci-suite-policy-v2.mjs";
@@ -61,8 +61,8 @@ const POOL = ["apps/web/src/components/Timeline.tsx", "apps/web/src/components/O
   "apps/web/src/styles.css", ".github/workflows/ci.yml", "pnpm-lock.yaml", "scripts/ci-suite-policy-v3.mjs", "apps/web/e2e/approval-flow.spec.ts"];
 const diffs = fc.array(fc.record({ path: fc.constantFrom(...POOL), status: fc.constantFrom("A", "M", "M", "M", "D") }), { minLength: 1, maxLength: 5 });
 
-test("candidate is a subset of v2, v2 of v1, and equals v2 without a relaxed path", () => {
-  fc.assert(fc.property(diffs, (entries) => {
+test("candidate is a subset of v2, v2 of v1, and equals v2 without a relaxed path", async () => {
+  await fc.assert(fc.property(diffs, (entries) => {
     const three = v3(...entries), two = v2(...entries), one = v1Files({ entries });
     assert.ok(two.selectedFiles.every((file) => one.includes(file)), "v2 within v1");
     assert.ok(three.selectedFiles.every((file) => two.selectedFiles.includes(file)), "v3 within v2");
@@ -74,9 +74,9 @@ test("candidate is a subset of v2, v2 of v1, and equals v2 without a relaxed pat
   }), { numRuns: 1000 });
 });
 
-test("candidate keeps every graph-selected file and every always-selected group", () => {
+test("candidate keeps every graph-selected file and every always-selected group", async () => {
   const always = inventory.filter((row) => ["node-fast", "browser-critical"].includes(row.group)).map((row) => row.file);
-  fc.assert(fc.property(diffs, (entries) => {
+  await fc.assert(fc.property(diffs, (entries) => {
     const three = v3(...entries);
     assert.ok(always.every((file) => has(three, file)));
     // v1's reviewed prose allowlist (`fast`) is inherited from v2 unchanged; see the evaluation report.

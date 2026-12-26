@@ -444,8 +444,10 @@ posixTest("headless system dashboard remains readable independently of the priva
   assert.ok(readFileSync(join(layout.unitDir, CONTROL_PLANE_UNIT), "utf8").includes("User=headless_svc\n"));
   const settings = parseEnvFile(readFileSync(layout.controlPlaneEnvFile, "utf8"));
   const exists = accountExists(h.home, selectedUid, selectedGid);
-  assert.equal(resolveWebDist(settings, h.root, join(h.home, ".local", "bin", "wollipog-control-plane"), exists),
-    settings.WOLLIPOG_WEB_DIST, "selected system account must resolve the installed public dashboard");
+  const files = { exists, readFailure: (path) => exists(path) ? null : "EACCES" };
+  const resolved = () => resolveWebDist(settings, h.root, join(h.home, ".local", "bin", "wollipog-control-plane"), files);
+  assert.deepEqual(resolved(), { dir: settings.WOLLIPOG_WEB_DIST, unreadable: [] },
+    "selected system account must resolve the installed public dashboard");
   assert.ok(settings.WOLLIPOG_WEB_DIST, "fresh generated env must name its public dashboard");
   assert.equal(exists(data), false, "the selected account cannot traverse the private user data root");
   assert.deepEqual(identity(data), before);
@@ -453,7 +455,7 @@ posixTest("headless system dashboard remains readable independently of the priva
     args.some((arg) => arg === "start" || arg === "restart" || arg === "--version" && command !== "systemctl")), false);
   chmodSync(join(h.home, ".local"), 0o700);
   const unsupported = identity(join(h.home, ".local"));
-  assert.equal(resolveWebDist(settings, h.root, join(h.home, ".local", "bin", "wollipog-control-plane"), exists), null);
+  assert.deepEqual(resolved(), { dir: null, unreadable: [{ dir: settings.WOLLIPOG_WEB_DIST, code: "EACCES" }] });
   assert.deepEqual(identity(join(h.home, ".local")), unsupported, "account model does not normalize private ancestors");
 });
 

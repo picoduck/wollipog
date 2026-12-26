@@ -23,6 +23,7 @@ import type { ForgeMergeQueueFacts } from "./forge-merge-queue.js";
 export * from "./forge-merge.js";
 import type { GitMergeReadinessInfo, GitMergeResultInfo, PullRequestMergeMode } from "./forge-merge.js";
 export * from "./review-settings.js";
+export * from "./dictation.js";
 import { PACED_VIDEO_REVIEW_MIN_PROTOCOL, type DelegatedVideoEvidenceReference } from "./paced-video-review.js";
 /**
  * Shared protocol types for Wollipog.
@@ -40,6 +41,7 @@ import { PACED_VIDEO_REVIEW_MIN_PROTOCOL, type DelegatedVideoEvidenceReference }
 
 // PROTOCOL_VERSION and its version history live in ./protocol-version.ts (#975). Claim a new
 // version there, under its own slot anchor; this file only re-exports it.
+export * from "./remote-administration.js";
 export { PROTOCOL_VERSION } from "./protocol-version.js";
 
 export * from "./campaign-authority.js";
@@ -56,6 +58,8 @@ export * from "./issue-closure-excluded-children.js";
 import type { IssueClosureExcludedChild } from "./issue-closure-excluded-children.js";
 import type { DeliveryVerificationFailure, IssueClosureDeliveryGap, IssueClosureEpicMembers } from "./issue-closure-delivery-gap.js";
 export * from "./campaign-issue-publication.js";
+export * from "./decision-text.js";
+export * from "./signed-url.js";
 export * from "./campaign-evidence-authority.js";
 export * from "./delegated-image-review.js";
 export * from "./campaign-budget.js";
@@ -265,6 +269,11 @@ export const WOLLIPOG_AUTOMATION_TRIGGER_HEADERS = {
   signature: "x-wollipog-signature",
 } as const;
 
+export {
+  SERVER_NAME_CONTROL_ERROR, SERVER_NAME_MAX_LENGTH, hasServerNameControlCharacters, normalizeServerName, serverNameError,
+  type ServerNameView, type UpdateServerNameRequest,
+} from "./server-name.js";
+
 /** Capability identifiers returned by control planes that support saved remote-instance clients. */
 export type { RemoteAccessSetup, RemoteAccessView } from "./remote-access.js";
 
@@ -416,6 +425,7 @@ export const RUNNER_CAPABILITY_MIN_PROTOCOL = {
   sessionWorktreeRefDeletion: 227,
   /** v228 runner plans review rounds and validates review attempts (#3369). */
   reviewRuns: 228,
+  reviewAttemptRecovery: 446,
   /** Reviews of any owned worktree, with concurrent admission per pull request (#4329). */
   parallelWorktreeReviews: 335,
   contributorReviews: 363,
@@ -545,6 +555,7 @@ export const RUNNER_CAPABILITY_MIN_PROTOCOL = {
    * control plane refuses a one-option approval. */
   oneActionApprovals: 439,
   ownerOperations: 440,
+  runnerAdministration: 445,
   /** v412 (#4894): Standalone sessions and Custom campaign roots request human-owned structured
    * approvals (PR merge, merged-branch deletion, issue publication, UI evidence, issue closure),
    * generic Owner Approvals, and free-text Owner Questions. */
@@ -1974,6 +1985,10 @@ export interface CodexAppServerCapabilities {
     failure?: string;
   };
   failure?: CodexAppServerFailure;
+  /** The latest check got no answer, so this row still shows what the same installation proved at
+   * `verifiedAt`, for the runner's few automatic retries only. Display data that grants nothing.
+   * Additive: an older peer ignores it and sees the supported row that this still is. */
+  revalidation?: { failure: CodexAppServerFailure; verifiedAt: number };
 }
 
 export type ClaudeCodeFailureCode =
@@ -2251,7 +2266,7 @@ export type DelegatableWorkflowDecisionCategory = typeof WORKFLOW_DECISION_CATEG
  * server inspects that Location; always the campaign owner's, in Full Control and Custom alike, and
  * the Orchestrator carries out only the exact approved Location. */
 export type WorkflowDecisionCategory = DelegatableWorkflowDecisionCategory | "issue_closure" | "campaign_issue_scope" | "automation_creation" |
-  "campaign_follow_up_admission" | "owner_decision" | "location_switch" | "campaign_repository_addition" | "campaign_recovery" |
+  "campaign_follow_up_admission" | "owner_decision" | "location_switch" | "campaign_repository_addition" | "campaign_recovery" | "review_attempt_recovery" |
   import("./forge-decision-action.js").RequesterForgeDecisionCategory;
 export type WorkflowDecisionAuthority = "human" | "orchestrator";
 
@@ -2749,6 +2764,7 @@ export interface OrchestratorCampaignProjection {
   /** v281 (#4064): pending decisions the campaign's owner kept, oldest first: the root's owner
    * decisions and the occurrences it handed to the owner. Root view only; omitted when there are
    * none. Bounded by CAMPAIGN_OWNER_DECISIONS_LIMIT; `total` is the full count. */
+  activeAdministration?: Array<{ occurrenceId: string; summary: string; expiresAt: number }>;
   ownerDecisions?: { total: number; items: CampaignOwnerDecision[] };
   /** Owner-authenticated returns affect future requests only. */
   ownerReturns?: { occurrenceId: string; sessionId: string; summary: string; byUserId: string; byName: string; at: number }[];
@@ -5392,13 +5408,20 @@ export interface CampaignRuleDelegation {
 /** Only the control plane resolves a catalog entry. No caller-supplied SSH arguments. */
 export interface OwnerOperation {
   slot: number;
-  kind: "ssh_preflight" | "install_service" | "apply_policy";
+  kind: "ssh_preflight" | "install_service" | "apply_policy" | "runner_ssh";
+  administration?: {
+    delegate?: string;
+    target: import("./remote-administration.js").SshTarget;
+    plan: import("./remote-administration.js").AdministrationPlan;
+    sessionId: string;
+    repository: string;
+  };
   host: string;
   account: string;
   hostPin: string;
   identity: string;
   command: string;
-  output: "exit_status_only";
+  output: "exit_status_only" | "diagnostics";
   ownerId: string;
   boundaryRevision: number;
   expiresAt: number;
@@ -5406,7 +5429,9 @@ export interface OwnerOperation {
 }
 
 export interface OwnerOperationResult {
-  outcome: "succeeded" | "uncertain" | "reconciled";
+  outcome: "succeeded" | "uncertain" | "reconciled" | "failed" | "not_started";
+  report?: import("./remote-administration.js").AdministrationReport;
+  inspections?: { at: number; report: import("./remote-administration.js").AdministrationReport }[];
   at: number;
   reconciledBy?: string;
 }
@@ -5462,6 +5487,18 @@ export type WorkflowDecisionResourceSnapshot =
       question: string;
       options: WorkflowDecisionOption[];
       recommendedOptionId?: string;
+    }
+  | {
+      category: "review_attempt_recovery";
+      repository: string;
+      pullRequest: number;
+      headSha: string;
+      epoch: number;
+      round: number;
+      lastReviewSessionId: string;
+      reason: string;
+      /** Bound by the server before hashing, never supplied by the requester. */
+      failures?: Array<{ reviewSessionId: string; attempt: number; headSha: string; failureClass: string }>;
     }
   | OwnerDecisionSnapshot
   | import("./forge-decision-action.js").CiRerunDecisionSnapshot
@@ -5567,6 +5604,9 @@ export type WorkflowDecisionResourceSnapshot =
         evidenceId: string;
         /** HTTPS link for external evidence. An artifact-backed image or video may omit it. */
         uri?: string;
+        /** (#1329) Response-only: this copy of `uri` was read by an agent that did not request the
+         * decision, so its signed query was replaced. `resourceDigest` still names the stored snapshot. */
+        uriRedacted?: true;
         sha256: string;
         /** First-class Session artifact holding the exact bytes. Only artifact-backed evidence can
          * be delivered to an Orchestrator; a bare URI is never fetched by the control plane. */
@@ -5709,6 +5749,9 @@ export interface WorkflowDecisionView {
   closingReferenceCheck?: PullRequestClosingReferenceCheck;
   /** v166: the resolver's message to the child, present only when one was attached. */
   childMessage?: string;
+  /** (#1329) The evidence whose link could not be opened when this was denied: a server-derived fact,
+   * never the reason for the denial. Empty when every item could be; absent when never judged. */
+  evidenceUnavailable?: import("./signed-url.js").UnavailableEvidence[];
   /** Explicit withdrawal by the controlling Orchestrator (#3941) or, from v269, by the requester
    * itself (#3917). The status reads `revoked`, which is terminal and never grants authority. */
   withdrawal?: { bySessionId: string; reason: string };
@@ -6165,6 +6208,8 @@ export interface GovernanceAuditEntry {
     rationaleDigest?: string;
     /** v166: digest of the child-facing message; its text lives only on the decision. */
     childMessageDigest?: string;
+    /** (#1329) On a denial of UI evidence, what could not be opened then: ids and reasons, no links. */
+    evidenceUnavailable?: import("./signed-url.js").UnavailableEvidence[];
     /** #2940: the Full Control issue boundary a person's approval of a follow-up publication was
      * made under, written by the server from the controller's boundary, never from a request. */
     publicationAuthority?: { authorizedByUserId: string; objectiveDigest: string };
@@ -8772,6 +8817,8 @@ export type SessionCommandPermission = { allowed: true } | { allowed: false; rea
 export interface SessionCommandPermissions {
   /** Owner-only campaign suspension. Absence never proves ownership. */
   pauseCampaign?: SessionCommandPermission;
+  /** Owner-only change of an Orchestrator's own campaign allocation. Absence never proves ownership. */
+  changeCampaignAllocation?: SessionCommandPermission;
   /** Stop Session. A person meets the same gates at Retry Stop, so the dashboard reads this for
    * it too; no agent credential may call Retry Stop, whatever this says. */
   stop: SessionCommandPermission;
@@ -8896,6 +8943,9 @@ export interface SessionView {
   /** v196 membership of a campaign descendant in its root campaign's work ledger (#2417), filled by
    * the Read API slice. Omitted for non-members and by older control planes. */
   campaignMembership?: CampaignMembershipView;
+  /** How a campaign allowance governs this session's cost and tool-call limits. Omitted for a session
+   * no allowance governs, in summaries, and by older control planes. */
+  campaignAllocation?: import("./campaign-budget.js").SessionCampaignAllocation;
   /** What the principal that received this view may do to the session (#1843). Computed per
    * requester, so it is never stored. Omitted by older control planes and by responses to a
    * mutation; a client then keeps the value it last received, or offers the commands as before. */
@@ -9700,6 +9750,25 @@ export type OutboundEventDeliveryStatus =
   | "failed"
   | "dropped";
 
+/** Why a delivery's latest attempt did not arrive (#3593). `http_status` pairs with `statusCode`;
+ * `address_not_allowed` is the control plane's own refusal of a target; `tls_error` covers the
+ * certificate and the handshake; `interrupted` means the attempt ended without a receipt; `canceled`
+ * means the control plane gave the delivery up (its subscription was revoked, or it lost authority);
+ * `deferred` is a retry the control plane postponed, not a failure. Later control planes may add
+ * kinds; readers must tolerate one, and must not take it for a deferral. */
+export type OutboundEventFailureKind =
+  | "http_status"
+  | "connection_refused"
+  | "connection_reset"
+  | "timed_out"
+  | "address_not_found"
+  | "address_not_allowed"
+  | "tls_error"
+  | "interrupted"
+  | "canceled"
+  | "deferred"
+  | "other";
+
 /** Content-free operator receipt. The signed request body and secret are never projected. */
 export interface OutboundEventDeliveryView {
   deliveryId: string;
@@ -9714,6 +9783,9 @@ export interface OutboundEventDeliveryView {
   statusCode?: number;
   nextRetryAt?: number;
   error?: string;
+  /** Why the latest attempt failed. Absent when nothing failed and while an attempt is in flight, and
+   * from control planes and receipts that predate it: only `error` describes those. */
+  failureKind?: OutboundEventFailureKind;
 }
 
 export interface OutboundEventEnvelope {
@@ -9795,6 +9867,10 @@ export interface AutomationCommandView {
   completedAt?: number;
 }
 
+/** Why an occurrence was skipped: `concurrency` when an earlier run was still active, `misfire` when
+ * its scheduled time had passed. Later control planes may add reasons; readers must tolerate one. */
+export type AutomationSkipReason = "concurrency" | "misfire";
+
 export interface AutomationExecution {
   /** Live campaign projection for scheduled Orchestrators; root idleness is not completion. */
   campaignStatus?: OrchestratorCampaignProjection["status"];
@@ -9812,8 +9888,12 @@ export interface AutomationExecution {
   status: AutomationExecutionStatus;
   governancePause?: AutomationGovernancePause;
   /** Legacy rows retain the original at-most-once boundary; v53 rows use the durable command
-   * outbox and runner receipt journal. */
-  deliveryMode?: "legacy_at_most_once" | "receipted_v53";
+   * outbox and runner receipt journal. `never_sent` rows were skipped or expired when they were
+   * claimed, so nothing was ever prepared for a runner (#3595). Skipped and expired rows stored
+   * before that value existed keep `legacy_at_most_once` or `receipted_v53`: read their status. */
+  deliveryMode?: "legacy_at_most_once" | "receipted_v53" | "never_sent";
+  /** Present only on a skipped run, and absent from control planes and rows that predate it. */
+  skipReason?: AutomationSkipReason;
   actor: GovernanceActor;
   runnerId?: string;
   sessionId?: string;
@@ -10804,6 +10884,7 @@ export type RunnerToControlPlane =
   | import("./merge-closure-watch.js").MergeClosureWatchResultMessage
   | WorkflowActionReconciliationResultMessage
   | GithubIssueClosureResultMessage
+  | import("./remote-administration.js").AdministrationReply
   | CampaignIssueScopeResultMessage
   | CampaignForgeObserveResultMessage
   | AgentControlCredentialMessage
@@ -13083,6 +13164,7 @@ export type ControlPlaneToRunner =
   | import("./merge-closure-watch.js").MergeClosureWatchMessage
   | ReconcileWorkflowActionMessage
   | GithubIssueClosureMessage
+  | import("./remote-administration.js").AdministrationRequest
   | CampaignIssueScopeMessage
   | CampaignForgeObserveMessage
   | AgentControlCredentialRegisteredMessage
@@ -13219,6 +13301,9 @@ export interface UiSnapshotMessage {
     worktreeSetupConfig?: boolean;
     /** PATCH /api/projects/:id/locations/:locationId renames a Location within its Project. */
     renameProjectLocations?: boolean;
+    /** The control plane judges evidence links itself: it refuses an unusable one in a new request and at
+     * approval. A review card judges them only then (#1329). */
+    evidenceLinkValidation?: boolean;
     /** Session creation accepts `role` independently of the provider permission mode. */
     orchestratorRole?: boolean;
     sessionRoleConversion?: boolean;

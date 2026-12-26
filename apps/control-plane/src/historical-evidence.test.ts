@@ -97,6 +97,29 @@ function fixture(t: TestContext, rounds = 1, db = ControlPlaneDb.open(":memory:"
   return { db, sql, grant, read, principal, images, disclosures };
 }
 
+test("a granted read still holds after the campaign's owner increased its limits, but not after its authority changed", async t => {
+  const { db, sql, grant, read } = fixture(t);
+  const store = (costUsd: number, revision = 2) => {
+    const policy = resolveOrchestratorCampaignPolicy(DEFAULT_ORCHESTRATOR_DEFAULTS, "system_default");
+    policy.control = { mode: "full_control", boundary: { version: 1, revision, issueScopeRevision: 1, repository: "example/project",
+      objective: "Finish the work", authorizedByUserId: db.localIdentityContext().userId, authorizedAt: 1, operations: ["ui_evidence_approval"],
+      delegatablePolicyIds: [], budgetAuthority: { version: 1, accounting: "managed_workers_only", unpriced: "stop", costUsd } } };
+    sql.prepare("UPDATE sessions SET orchestrator_policy=? WHERE id='campaign'").run(JSON.stringify(policy));
+    assert.ok(db.getSession("campaign")!.orchestratorPolicy?.control, "the stored control is valid");
+  };
+  store(90);
+  grant(source);
+  assert.ok(await read(source));
+  // The increase and its record, as the ledger writes them together.
+  store(120);
+  assert.equal(await read(source), null, "a boundary that differs without a recorded increase isn't the granted one");
+  sql.exec(`INSERT INTO campaign_ceiling_increases(root_id,policy_revision,ceiling_revision,generation,revision,changed_by,changed_at,from_cost,to_cost)
+    VALUES('campaign',2,0,'generation',0,'owner',1,90,120)`);
+  assert.ok(await read(source));
+  store(120, 3);
+  assert.equal(await read(source), null);
+});
+
 test("isolated runner to control plane: a summary cannot deliver images or issue a permission", async t => {
   const directory = mkdtempSync(join(tmpdir(), "historical-evidence-"));
   const database = join(directory, "synthetic.db");

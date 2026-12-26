@@ -216,6 +216,18 @@ test("Windows update filtering is scoped to unsafe native launches and keeps adv
     { kind: "native" }, posixGuidance), "windows"), posixGuidance);
 });
 
+test("an older runner's failed release check points to Rediscover Agents instead of Reconnect", () => {
+  const lead = "The release check could not complete, so no current release status was established. After resolving the problem, have an organization owner or admin rediscover this installation in Connections. ";
+  const shown = harnessUpdateGuidance({
+    command: "pi", args: [], context: { kind: "native" },
+    update: {
+      status: "check_failed", checkedAt: 1, channel: "stable", evidenceSource: "npm dist-tags", managedExternally: true,
+      guidance: `${lead}Select Rediscover for a native Machine, or Reconnect for an SSH Machine after active sessions finish.`,
+    },
+  }, "linux");
+  assert.equal(shown, `${lead}Select Rediscover Agents in Machine Actions.`);
+});
+
 test("sshTargetHost keeps unbracketed IPv6 literals whole", () => {
   assert.equal(sshTargetHost("user@2001:db8::1"), "2001:db8::1");
   assert.equal(sshTargetHost("2001:db8::1"), "2001:db8::1");

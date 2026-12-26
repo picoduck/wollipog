@@ -158,10 +158,14 @@ function inboxChildrenByParent(sessions: readonly SessionView[]): Map<string, Se
   return children;
 }
 
-/** A review belongs only under its requester, including when filters or archival omit the parent. */
-function reviewFamilies<T extends { id: string; parentSessionId?: string | null; kind?: string }>(sessions: readonly T[]): T[] {
+/** A review belongs only under its requester, including when filters or archival omit the parent,
+ * unless `named` says the search asked for that session itself. */
+function reviewFamilies<T extends { id: string; parentSessionId?: string | null; kind?: string }>(
+  sessions: readonly T[],
+  named?: ((sessionId: string) => boolean) | null,
+): T[] {
   const present = new Set(sessions.map(session => session.id));
-  return sessions.filter(session => session.kind !== "review" || Boolean(session.parentSessionId &&
+  return sessions.filter(session => session.kind !== "review" || named?.(session.id) || Boolean(session.parentSessionId &&
     session.parentSessionId !== session.id && present.has(session.parentSessionId)));
 }
 
@@ -176,8 +180,9 @@ export function sortInboxSessions(
   sessions: Iterable<SessionView>,
   pinnedSessions: ReadonlySet<string> = new Set(),
   familySessions?: readonly SessionView[],
+  named?: ((sessionId: string) => boolean) | null,
 ): SessionView[] {
-  const all = reviewFamilies([...sessions]);
+  const all = reviewFamilies([...sessions], named);
   const childrenByParent = inboxChildrenByParent(all);
   const workingFamilies = sessionsWithWorkingDescendants((familySessions ?? all).filter((session) => !session.archived));
   const ownKeys = new Map(all.map((session) => [session.id, sessionOrderKey(session, pinnedSessions, workingFamilies.has(session.id))]));
@@ -217,6 +222,26 @@ export function sortInboxSessions(
   // rooted families in their own order rather than vanishing from every split.
   for (const session of all) emit(session, new Set());
   return ordered;
+}
+
+/**
+ * The sessions waiting for the person and those with a result to assess, for a flat list (#5362).
+ *
+ * Eligibility and order are `sortInboxSessions`'s own keys, compared session by session: a list
+ * without threads has no parent row to hold a family together, so an urgent request must not wait
+ * behind another family's less urgent members.
+ */
+export function inboxSessionsNeedingYou(
+  sessions: Iterable<SessionView>,
+  pinnedSessions: ReadonlySet<string>,
+  familySessions: readonly SessionView[],
+): { needsInput: SessionView[]; readyForReview: SessionView[] } {
+  const working = sessionsWithWorkingDescendants(familySessions);
+  const ordered = reviewFamilies([...sessions])
+    .map((session) => ({ session, key: sessionOrderKey(session, pinnedSessions, working.has(session.id)) }))
+    .sort((left, right) => compareInboxOrderKeys(left.key, right.key));
+  const withUrgency = (urgency: number) => ordered.filter(({ key }) => key.urgency === urgency).map(({ session }) => session);
+  return { needsInput: withUrgency(3), readyForReview: withUrgency(2) };
 }
 
 /** The dot a child contributes to its parent's family chip. */
@@ -329,13 +354,17 @@ export function inboxThreadChildrenLabel(
  * FIRST member in the input, whichever that is: a child that a fired reminder or a held browsing
  * order placed ahead of its parent pulls the whole thread up to that slot, so the input's own
  * ordering contract survives threading. Everything else keeps its place.
+ *
+ * The rows `named` picks are the ones a search named by session ID (#4240). They lead the list with
+ * their own descendants, so a parent that also matches, collapsed or not, never covers them.
  */
 export function threadInboxRows<T extends { session: SessionView }>(
   rows: readonly T[],
   collapsedParents: ReadonlySet<string>,
   familySessions: readonly SessionView[] = rows.map((row) => row.session),
+  named?: ((sessionId: string) => boolean) | null,
 ): Array<T & { thread: InboxThreadPosition }> {
-  const sessions = reviewFamilies(rows.map((row) => row.session));
+  const sessions = reviewFamilies(rows.map((row) => row.session), named);
   const childrenByParent = inboxChildrenByParent(sessions);
   const unarchivedFamily = familySessions.filter((session) => !session.archived);
   const familyChildrenByParent = inboxChildrenByParent(unarchivedFamily);
@@ -394,6 +423,7 @@ export function threadInboxRows<T extends { session: SessionView }>(
       current = rowById.get(parentId)!;
     }
   };
+  if (named) for (const row of rows) if (named(row.session.id)) emit(row, 0, null, new Set());
   for (const row of rows) {
     if (!present.has(row.session.id)) continue;
     if (emitted.has(row.session.id)) continue;
@@ -504,7 +534,8 @@ export function resolveDurableInboxNewSessionPreset(
   };
 }
 
-/** All first, pinned-project-aware Project groups next, and No Project last. Archived rows stay out.
+/** All first, pinned-project-aware Project groups next, and No Project last. Archived rows stay out,
+ * and so does a review apart from its requester, unless `named` picks it (#4240).
  * Against a legacy control plane, retain the former exact runner/workspace grouping unchanged. */
 export function deriveInboxSplits(
   sessions: Iterable<SessionView>,
@@ -512,13 +543,14 @@ export function deriveInboxSplits(
   pinnedSessions: ReadonlySet<string> = new Set(),
   projects: Iterable<ProjectView> = [],
   projectsSupported = false,
+  named?: ((sessionId: string) => boolean) | null,
 ): InboxSplit[] {
   const visible = [...sessions].filter((session) => !session.archived);
   const all = inboxSplit(
     INBOX_ALL_SPLIT_KEY,
     "all",
     "All",
-    sortInboxSessions(visible, pinnedSessions),
+    sortInboxSessions(visible, pinnedSessions, undefined, named),
   );
   if (!projectsSupported) {
     const groups = groupLegacySessionsByWorkspace(visible, pinnedProjects, pinnedSessions).map((group) => {
@@ -532,7 +564,7 @@ export function deriveInboxSplits(
         group.key,
         group.id === null ? "no_project" : "project",
         group.name,
-        sortInboxSessions(group.sessions, pinnedSessions, visible),
+        sortInboxSessions(group.sessions, pinnedSessions, visible, named),
         descriptor,
       );
     });
@@ -544,7 +576,7 @@ export function deriveInboxSplits(
     durableInboxProjectKey(project.id),
     "project",
     project.name,
-    sortInboxSessions(visible.filter((session) => session.projectId === project.id), pinnedSessions, visible),
+    sortInboxSessions(visible.filter((session) => session.projectId === project.id), pinnedSessions, visible, named),
     {
       kind: "durable",
       project,
@@ -557,6 +589,7 @@ export function deriveInboxSplits(
     visible.filter((session) => session.projectId == null),
     pinnedSessions,
     visible,
+    named,
   );
   const noProject = [inboxSplit(
       INBOX_NO_PROJECT_SPLIT_KEY,

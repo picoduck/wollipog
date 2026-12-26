@@ -5,9 +5,9 @@ import { test } from "node:test";
 import React, { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { Window } from "happy-dom";
-import type { EventPayloadReference } from "@wollipog/protocol";
+import type { EventPayloadReference, SessionEvent, SessionEventPayload } from "@wollipog/protocol";
 import { api } from "../api.js";
-import type { TimelineItem } from "../timeline.js";
+import { deriveTimeline, type TimelineItem } from "../timeline.js";
 import { assertNoDomNode } from "../dom-test-assertions.js";
 import { installDomTestCleanup } from "../dom-test-cleanup.js";
 import { EventTimeline } from "./EventTimeline.js";
@@ -106,6 +106,54 @@ test("the ledger line counts only shell commands, so reads and an edit are never
     { kind: "agent_message", id: 4, text: "In Header.tsx.", createdAt: t0 + 5_000 },
   ]} workspaceRoot="/repo" />));
   assert.deepEqual(meta(), [], "no Commands count, and no zero count");
+});
+
+/** One Pi tool call as the runner logs it: announced without arguments, started with them, ended.
+ * Before #3592 the runner logged Pi's raw tool name as both the kind and every title. */
+function piCall(id: string, name: string, args: Record<string, string>, stated?: { kind: string; title: string }): SessionEventPayload[] {
+  return [
+    { kind: "tool_call", toolCallId: id, title: name, toolKind: stated?.kind ?? name, status: "pending" },
+    { kind: "tool_call_update", toolCallId: id, title: stated?.title ?? name, status: "in_progress", text: JSON.stringify(args) },
+    { kind: "tool_call_update", toolCallId: id, status: "completed", text: "done" },
+  ];
+}
+
+const piTurn = (turn: string, standard: boolean): SessionEventPayload[] => [
+  { kind: "user_message", text: `Check the build (${turn})` },
+  ...piCall(`${turn}-test`, "bash", { command: "npm test" }, standard ? { kind: "execute", title: "npm test" } : undefined),
+  ...piCall(`${turn}-read`, "read", { path: "/repo/src/a.ts" }, standard ? { kind: "read", title: "read: /repo/src/a.ts" } : undefined),
+  ...piCall(`${turn}-lint`, "bash", { command: "npm run lint" }, standard ? { kind: "execute", title: "npm run lint" } : undefined),
+  { kind: "agent_message", text: `Checked (${turn}).`, final: true },
+];
+
+const replay = (payloads: SessionEventPayload[]) => deriveTimeline(payloads.map((payload, index): SessionEvent => ({
+  id: index + 1, seq: index + 1, sessionId: "pi", ts: t0 + index * 1_000, payload,
+})));
+
+test("a live Pi turn with two shell commands counts them, and logs recorded before #3592 still replay", async () => {
+  const { container, root } = await mount();
+  const show = async (payloads: SessionEventPayload[]) => {
+    await act(async () => root.render(<EventTimeline key={payloads.length} items={replay(payloads)} workspaceRoot="/repo" />));
+    await openWork(container);
+    return [...container.querySelectorAll(".tl-work")].map((work) => work.querySelector(".tl-work-meta")?.textContent ?? "");
+  };
+  const steps = () => [...container.querySelectorAll<HTMLElement>(".tl-step")].map((step) => [
+    step.querySelector(".tl-step-title")?.textContent,
+    ["terminal", "book-open", "hammer"].find((icon) => step.querySelector(`.tl-step-icon > svg.lucide-${icon}`)),
+  ]);
+  const standard = [["npm test", "terminal"], ["read src/a.ts", "book-open"], ["npm run lint", "terminal"]];
+  // Stored events are never rewritten: an old turn keeps the names it was recorded with.
+  const recorded = [["bash", "hammer"], ["read", "book-open"], ["bash", "hammer"]];
+
+  assert.deepEqual(await show(piTurn("new", true)), ["2 Commands"]);
+  assert.deepEqual(steps(), standard);
+
+  assert.deepEqual(await show(piTurn("old", false)), [""], "an old turn replays without a Commands count");
+  assert.deepEqual(steps(), recorded, "one step per call");
+
+  assert.deepEqual(await show([...piTurn("old", false), ...piTurn("new", true)]), ["", "2 Commands"],
+    "a session that spans the upgrade counts each turn by its own events");
+  assert.deepEqual(steps(), [...recorded, ...standard]);
 });
 
 test("the last run of work reads Working while the turn runs, and its time once something follows it", async () => {

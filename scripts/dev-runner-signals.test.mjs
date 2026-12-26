@@ -41,6 +41,104 @@ async function waitFor(predicate, output) {
   }
 }
 
+// These files carry content across processes. Rename only after the write completes;
+// existence-only markers (draining, release, drained) need no publication helper.
+const publishFixtureFile = `
+  function publishFile(path, content) {
+    writeFileSync(path + '.tmp', content);
+    renameSync(path + '.tmp', path);
+  }
+`;
+
+async function observeDaemon(child, ready, output) {
+  let observed;
+  await waitFor(() => {
+    assert.ok(child.exitCode === null && child.signalCode === null,
+      `fixture supervisor exited before daemon readiness (code ${child.exitCode}, signal ${child.signalCode}): ${output()}`);
+    if (!existsSync(ready)) return false;
+    const content = readFileSync(ready, "utf8");
+    assert.match(content, /^[1-9][0-9]*$/u, `invalid fixture daemon PID: ${JSON.stringify(content)}: ${output()}`);
+    const pid = Number(content);
+    assert.ok(Number.isSafeInteger(pid), `invalid fixture daemon PID: ${content}: ${output()}`);
+    const state = stat(pid);
+    assert.ok(state && state[0] !== "Z" && state[0] !== "X",
+      `fixture daemon ${pid} exited before readiness observation: ${output()}`);
+    observed = { pid, start: state[19], group: Number(state[2]) };
+    return true;
+  }, output);
+  return observed;
+}
+
+test("fixture content publication hides an empty file until its write completes", { timeout: 30_000 }, async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "wollipog-signal-publication-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  for (const [name, content, previous] of [
+    ["ready", "12345", undefined],
+    ["identities", JSON.stringify({ bootstrap: 12345, launch: 23456 }), undefined],
+    ["hangups", "2", "1"],
+  ]) {
+    const path = join(root, name);
+    if (previous !== undefined) writeFileSync(path, previous);
+    const child = spawn(process.execPath, ["--input-type=module", "-e", `
+      import * as fs from 'node:fs';
+      const { renameSync } = fs;
+      function writeFileSync(path, content) {
+        fs.writeFileSync(path, '');
+        process.stdout.write('opened');
+        // Block at the open/write boundary until the parent has inspected it.
+        fs.readSync(0, Buffer.alloc(1), 0, 1, null);
+        fs.writeFileSync(path, content);
+      }
+      ${publishFixtureFile}
+      publishFile(${JSON.stringify(path)}, ${JSON.stringify(content)});
+    `], { stdio: ["pipe", "pipe", "pipe"] });
+    t.after(() => { if (child.exitCode === null) child.kill("SIGKILL"); });
+    let output = "";
+    child.stderr.on("data", (chunk) => { output += chunk; });
+    const closed = new Promise((resolve) => child.once("close", resolve));
+    await new Promise((resolve, reject) => {
+      child.stdout.once("data", resolve);
+      child.once("error", reject);
+      child.once("exit", () => reject(new Error(`writer exited before opening: ${output}`)));
+    });
+    assert.equal(existsSync(path), previous !== undefined);
+    if (previous !== undefined) assert.equal(readFileSync(path, "utf8"), previous);
+    child.stdin.end("continue");
+    await closed;
+    assert.equal(child.exitCode, 0, output);
+    assert.equal(readFileSync(path, "utf8"), content);
+  }
+});
+
+test("fixture readiness reports an early supervisor exit with captured output", { timeout: 30_000 }, async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "wollipog-signal-early-exit-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const child = spawn(process.execPath, ["-e", "console.error('early-exit diagnostic'); process.exitCode = 7"], {
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  let output = "";
+  child.stdout.on("data", (chunk) => { output += chunk; });
+  child.stderr.on("data", (chunk) => { output += chunk; });
+  await new Promise((resolve) => child.once("close", resolve));
+  await assert.rejects(observeDaemon(child, join(root, "ready"), () => output),
+    /fixture supervisor exited before daemon readiness .*code 7.*early-exit diagnostic/su);
+});
+
+test("fixture readiness reports a departed daemon with captured output", { skip: process.platform !== "linux" }, async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "wollipog-signal-departed-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const child = spawn(process.execPath, ["-e", "console.error('departed-daemon diagnostic')"], {
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  let output = "";
+  child.stderr.on("data", (chunk) => { output += chunk; });
+  await new Promise((resolve) => child.once("close", resolve));
+  const ready = join(root, "ready");
+  writeFileSync(ready, String(child.pid));
+  await assert.rejects(observeDaemon({ exitCode: null, signalCode: null }, ready, () => output),
+    /fixture daemon [0-9]+ exited before readiness observation: .*departed-daemon diagnostic/su);
+});
+
 for (const watch of [false, true]) {
   for (const trigger of ["terminal", "SIGINT", "SIGTERM", "SIGHUP", "SIGHUP-twice", "second", "launcher-terminal", "launcher-SIGTERM", "launcher-SIGHUP", "launcher-SIGHUP-twice", "launcher-sibling", "launcher-second"]) {
     test(`runner signal supervision: ${watch ? "watch" : "no-watch"} ${trigger}`, {
@@ -58,7 +156,8 @@ for (const watch of [false, true]) {
       const second = trigger.endsWith("second");
       const throughLauncher = trigger.startsWith("launcher-");
       writeFileSync(entry, `
-        import { existsSync, writeFileSync } from 'node:fs';
+        import { existsSync, renameSync, writeFileSync } from 'node:fs';
+        ${publishFixtureFile}
         let shuttingDown = false;
         function shutdown(signal) {
           if (shuttingDown) process.exit(1);
@@ -74,17 +173,18 @@ for (const watch of [false, true]) {
         }
         process.on('SIGINT', shutdown);
         process.on('SIGTERM', shutdown);
-        writeFileSync(${JSON.stringify(ready)}, String(process.pid));
+        publishFile(${JSON.stringify(ready)}, String(process.pid));
         setInterval(() => {}, 1000);
       `);
       writeFileSync(supervisor, `
         import { runnerLaunchArgs, spawnDevelopmentRunner } from ${JSON.stringify(bootstrap)};
-        import { writeFileSync } from 'node:fs';
+        import { renameSync, writeFileSync } from 'node:fs';
+        ${publishFixtureFile}
         const args = runnerLaunchArgs(${JSON.stringify(fileURLToPath(import.meta.resolve("tsx/cli")))}, '/unused', ${watch});
         args[args.indexOf('apps/runner/src/cli.ts')] = ${JSON.stringify(entry)};
         const child = spawnDevelopmentRunner(args, { cwd: ${JSON.stringify(cwd)}, stdio: 'inherit' });
-        writeFileSync(${JSON.stringify(identities)}, JSON.stringify({ bootstrap: process.pid, launch: child.pid }));
-        ${throughLauncher ? "" : `let count = 0; process.on('SIGHUP', () => writeFileSync(${JSON.stringify(hangups)}, String(++count)));`}
+        publishFile(${JSON.stringify(identities)}, JSON.stringify({ bootstrap: process.pid, launch: child.pid }));
+        ${throughLauncher ? "" : `let count = 0; process.on('SIGHUP', () => publishFile(${JSON.stringify(hangups)}, String(++count)));`}
         child.on('exit', (code, signal) => { process.exitCode = signal ? 1 : code; });
       `);
       const launcherEntry = join(root, "launcher.mjs");
@@ -96,12 +196,13 @@ for (const watch of [false, true]) {
       `);
       writeFileSync(launcherEntry, `
         import { runDevelopmentCommands } from ${JSON.stringify(launcher)};
-        import { writeFileSync } from 'node:fs';
+        import { renameSync, writeFileSync } from 'node:fs';
+        ${publishFixtureFile}
         const run = runDevelopmentCommands([
           {name: 'runner', command: 'synthetic-runner'},
           {name: 'sibling', command: ${JSON.stringify(`${JSON.stringify(process.execPath)} ${JSON.stringify(siblingEntry)}`)}}
         ], [${JSON.stringify(supervisor)}]);
-        let count = 0; process.on('SIGHUP', () => writeFileSync(${JSON.stringify(hangups)}, String(++count)));
+        let count = 0; process.on('SIGHUP', () => publishFile(${JSON.stringify(hangups)}, String(++count)));
         run.result.then(() => {process.exitCode = 0}, () => {process.exitCode = 1});
       `);
       const child = spawn(process.execPath, [throughLauncher ? launcherEntry : supervisor], {
@@ -130,14 +231,10 @@ for (const watch of [false, true]) {
         }
         rmSync(root, { recursive: true, force: true });
       });
-      await waitFor(() => {
-        assert.equal(child.exitCode, null, output);
-        assert.equal(child.signalCode, null, output);
-        return existsSync(ready);
-      }, () => output);
-      daemon = Number(readFileSync(ready, "utf8"));
-      daemonStart = stat(daemon)[19];
-      daemonGroup = Number(stat(daemon)[2]);
+      const observed = await observeDaemon(child, ready, () => output);
+      daemon = observed.pid;
+      daemonStart = observed.start;
+      daemonGroup = observed.group;
       if (trigger === "launcher-sibling") {
         writeFileSync(siblingRelease, "exit sibling and trigger kill-others");
       } else if (trigger === "launcher-terminal" || trigger.startsWith("launcher-SIGHUP")) {
@@ -161,13 +258,14 @@ for (const watch of [false, true]) {
       if (second) child.kill("SIGINT");
       else {
         if (trigger.endsWith("-twice")) {
+          await waitFor(() => existsSync(identities), () => output);
           const pids = JSON.parse(readFileSync(identities, "utf8"));
           suspended = throughLauncher ? pids.bootstrap : pids.launch;
           suspendedStart = stat(suspended)[19];
           process.kill(suspended, "SIGSTOP");
           await waitFor(() => stat(suspended)?.[0] === "T", () => output);
           process.kill(-child.pid, "SIGHUP");
-          await waitFor(() => readFileSync(hangups, "utf8") === "2", () => output);
+          await waitFor(() => existsSync(hangups) && readFileSync(hangups, "utf8") === "2", () => output);
           const status = readFileSync(`/proc/${suspended}/status`, "utf8");
           const signalBit = 1n << BigInt(throughLauncher ? 0 : 14);
           for (const key of ["SigPnd", "ShdPnd"]) {

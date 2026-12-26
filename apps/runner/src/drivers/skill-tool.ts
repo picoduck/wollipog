@@ -1,3 +1,5 @@
+import { redactSignedUrls } from "@wollipog/protocol";
+
 /** Shared transcript identity for agent skill invocations, independent of the provider that ran
  * them. Every driver that recognizes a skill emits this kind and title shape so the timeline can
  * style skill rows consistently. */
@@ -10,7 +12,7 @@ const SKILL_ARGS_MAX = 60;
  * one inert line; returns undefined for non-strings and blank values. */
 function singleLine(value: unknown, max: number): string | undefined {
   if (typeof value !== "string") return undefined;
-  const normalized = value.replace(/[\u0000-\u001f\u007f‪-‮⁦-⁩]/gu, " ")
+  const normalized = redactSignedUrls(value).replace(/[\u0000-\u001f\u007f‪-‮⁦-⁩]/gu, " ")
     .replace(/\s+/gu, " ").trim();
   if (!normalized) return undefined;
   return normalized.length > max ? `${normalized.slice(0, max)}…` : normalized;

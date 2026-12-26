@@ -1258,6 +1258,15 @@ static void restore_recovery(int argc, char **argv) {
 
 int main(int argc, char **argv) {
   if (argc < 2) fail();
+  /* Like the Linux no-replace helper, operate only on single names in pinned parents. */
+  if (!strcmp(argv[1], "rename-exclusive")) {
+    if (argc != 4) fail();
+    for (int i = 2; i < 4; i++) {
+      if (!argv[i][0] || strlen(argv[i]) > 255 || !strcmp(argv[i], ".") ||
+          !strcmp(argv[i], "..") || strchr(argv[i], '/')) fail();
+    }
+    return renameatx_np(3, argv[2], 4, argv[3], RENAME_EXCL) == 0 ? 0 : 1;
+  }
   if (!strcmp(argv[1], "list")) list_candidates(argc, argv);
   else if (!strcmp(argv[1], "read")) read_candidate(argc, argv);
   else if (!strcmp(argv[1], "adopt")) adopt_candidate(argc, argv);

@@ -6,7 +6,7 @@ import {
   type SessionView,
 } from "@wollipog/protocol";
 import { formatReminderInstant, reminderDisplayZone } from "./reminder-schedule.js";
-import { sortInboxSessions } from "./inbox.js";
+import { inboxSessionsNeedingYou, sortInboxSessions } from "./inbox.js";
 import { FIRED_REMINDER_RESULT_REVISION, sessionFollowUp } from "./session-follow-up.js";
 import {
   BACKGROUND_DELIVERY_STATUS,
@@ -89,6 +89,32 @@ export function sessionVisibleForReminderMode(
   return !pending;
 }
 
+/** The session as the ordinary inbox ranks it: a fired reminder is the person's own follow-up, so it
+ * joins the outstanding results unless the session already asks for more. */
+function withDueFollowUp(session: SessionView, reminder: SessionReminderView | undefined): SessionView {
+  return reminder?.state === "fired" && sessionFollowUp(session).priority < 2
+    ? { ...session, attention: { version: 1 as const, humanActions: session.attention?.humanActions ?? [],
+        meaningfulAt: session.attention?.meaningfulAt ?? session.createdAt,
+        result: { revision: FIRED_REMINDER_RESULT_REVISION, at: reminder.firedAt ?? session.createdAt, owner: "human" as const },
+        acknowledgedRevision: null } } : session;
+}
+
+/** What the ordinary Sessions list shows as Needs Your Input and Ready for Review, as flat lists in
+ * its order (#5362). Archived and snoozed sessions are in neither, as they are not in that list. */
+export function sessionsNeedingYou(
+  sessions: Iterable<SessionView>,
+  reminders: ReadonlyMap<string, SessionReminderView>,
+  pins: ReadonlySet<string> = new Set(),
+): { needsInput: SessionView[]; readyForReview: SessionView[] } {
+  const live = [...sessions].filter((session) => !session.archived);
+  const original = new Map(live.map((session) => [session.id, session]));
+  const due = live.filter((session) => sessionVisibleForReminderMode(session, reminders.get(session.id), "ordinary"))
+    .map((session) => withDueFollowUp(session, reminders.get(session.id)));
+  const { needsInput, readyForReview } = inboxSessionsNeedingYou(due, pins, live);
+  const originals = (group: SessionView[]) => group.map((session) => original.get(session.id)!);
+  return { needsInput: originals(needsInput), readyForReview: originals(readyForReview) };
+}
+
 /** Pins lead both views. Fired reminders join outstanding results in the ordinary inbox;
  * pending reminders in Snoozed sort by wake time within each pin group. */
 export function sortSessionsForReminders(
@@ -97,18 +123,12 @@ export function sortSessionsForReminders(
   mode: ReminderInboxMode,
   pins: ReadonlySet<string> = new Set(),
   familySessions: readonly SessionView[] = sessions,
+  named?: ((sessionId: string) => boolean) | null,
 ): SessionView[] {
   if (mode === "ordinary") {
     const original = new Map(sessions.map((session) => [session.id, session]));
-    const withDueFollowUp = sessions.map((session) => {
-      const reminder = reminders.get(session.id);
-      return reminder?.state === "fired" && sessionFollowUp(session).priority < 2
-        ? { ...session, attention: { version: 1 as const, humanActions: session.attention?.humanActions ?? [],
-            meaningfulAt: session.attention?.meaningfulAt ?? session.createdAt,
-            result: { revision: FIRED_REMINDER_RESULT_REVISION, at: reminder.firedAt ?? session.createdAt, owner: "human" as const },
-            acknowledgedRevision: null } } : session;
-    });
-    return sortInboxSessions(withDueFollowUp, pins, familySessions).map((session) => original.get(session.id)!);
+    const due = sessions.map((session) => withDueFollowUp(session, reminders.get(session.id)));
+    return sortInboxSessions(due, pins, familySessions, named).map((session) => original.get(session.id)!);
   }
   return [...sessions].sort((left, right) => {
     const leftPinned = pins.has(left.id);

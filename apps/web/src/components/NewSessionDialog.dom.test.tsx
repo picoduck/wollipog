@@ -2275,6 +2275,60 @@ test("a session override can repair drifted defaults without rewriting the accou
   }
 });
 
+test("unavailable saved child choices are explained by machines, not installations (#3267)", async () => {
+  const enabledRunner: RunnerView = {
+    ...runner,
+    protocolVersion: PROTOCOL_VERSION,
+    agents: runner.agents.map((agent) => ({ ...agent, capabilities: {
+      models: [], effortLevels: [], slashCommands: [], supportsImages: false, supportsApprovals: true,
+      permissionModes: ["default", "orchestrator"],
+    } })),
+  };
+  const defaults = structuredClone(DEFAULT_ORCHESTRATOR_DEFAULTS);
+  const retired = { agentId: "retired-codex", driver: "codex" as const, context: { kind: "native" as const } };
+  defaults.behavior = { ...defaults.behavior, childHarness: retired, childModel: "retired-model", childEffort: "max" };
+  const models = [{ id: "sol", displayName: "Sol", efforts: ["high"] }];
+  const supportedPairs = [{ modelId: "sol", effortLevels: ["high"] }];
+  const fixture = await mountFixture({ runners: [enabledRunner] }, undefined, undefined, undefined, undefined, async () => ({
+    defaults,
+    source: "user_default",
+    capabilities: {
+      harnesses: [
+        { agentId: "pi", driver: "pi", context: { kind: "native" }, name: "Pi", models, effortLevels: ["high"], supportedPairs, installations: 1 },
+        { ...retired, name: "Codex Non-Interactive", models: [], effortLevels: [], supportedPairs: [], installations: 0 },
+      ],
+      models, effortLevels: ["high"], supportedPairs, installations: 1, compatibleInstallations: 0, status: "unavailable",
+    },
+  }));
+  try {
+    await act(async () => { await selectProject(fixture.container, project.id); });
+    await choosePermissionPreset(fixture.container, "Orchestrator");
+    const forbidden = /installation|runner|advertis/i;
+    assert.doesNotMatch(policyRow(fixture.container).textContent ?? "", forbidden, "the summary row");
+    const dialog = await openPolicy(fixture.container);
+    for (const [select, lines] of [
+      ["Child Harness", ["No connected machine offers this saved Child Harness."]],
+      // The model picker shows why a choice can't be made in place of its description.
+      ["Child Model", ["Choose Automatic or a model a connected machine offers."]],
+      ["Child Effort", ["No connected machine offers this saved effort.", "Choose Automatic or an effort a connected machine offers."]],
+    ] as const) {
+      const trigger = dialog.querySelector<HTMLButtonElement>(`[aria-label^="${select}:"]`);
+      assert.ok(trigger, `${select} is rendered`);
+      assert.match(trigger.getAttribute("aria-label") ?? "", /\(Unavailable\)/, `${select} keeps the saved choice`);
+      await act(async () => { trigger.click(); });
+      const choices = [...fixture.container.querySelectorAll<HTMLElement>('[role="option"], [data-model-choice]')]
+        .map((choice) => choice.textContent ?? "");
+      const unavailable = choices.filter((choice) => choice.includes("(Unavailable)"));
+      assert.equal(unavailable.length, 1, `${select} lists the one saved choice no machine offers`);
+      for (const line of lines) assert.ok(unavailable[0]!.includes(line), `${select}: ${unavailable[0]}`);
+      for (const text of [...choices, settingRowOf(trigger).textContent ?? ""]) assert.doesNotMatch(text, forbidden, select);
+      await act(async () => { trigger.click(); });
+    }
+  } finally {
+    await unmountFixture(fixture);
+  }
+});
+
 test("Parent Control opt-ins stay disabled on an older runner", async () => {
   const oldRunner: RunnerView = {
     ...runner, protocolVersion: 134,

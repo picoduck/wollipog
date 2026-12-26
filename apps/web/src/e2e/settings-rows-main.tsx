@@ -13,11 +13,16 @@ import {
 import {
   ANTIGRAVITY_FULL_PERMISSIONS_MODE,
   ARCHIVED_HISTORY_RETENTION_LIMITS,
+  DEFAULT_DICTATION_SETTINGS,
   DEFAULT_ORCHESTRATOR_DEFAULTS,
+  DICTATION_CLEANUP_MODELS,
+  DICTATION_TRANSCRIPTION_MODELS,
   managedModelChoices,
   type AgentHarnessDefaultConfig,
   type AgentHarnessDefaultsView,
   type ArchivedHistoryRetentionView,
+  type DictationKeySource,
+  type DictationView,
   type VideoReviewSettingsStatus,
 } from "@wollipog/protocol";
 import { AgentDefaultsPanel } from "../components/AgentDefaultsPanel.js";
@@ -51,6 +56,7 @@ import { browserInstanceManager, InstancesContextProvider, type InstanceManager 
 import type { TailnetAccessSetting } from "../tailnet-access.js";
 import { DecisionModelPanel } from "../components/DecisionModelPanel.js";
 import { DECIDED } from "./decision-model-fixtures.js";
+import { UNAVAILABLE_CHILD_BEHAVIOR, UNAVAILABLE_CHILD_CAPABILITIES } from "./unavailable-child-choices.js";
 import "../styles.css";
 
 /**
@@ -251,6 +257,28 @@ harnessDefaultsRepairedView.defaults[0]!.installations[0]!.effortLevels = ["low"
 let artifactUploadPreference = "manual";
 /** Behavior › Questions' preference, likewise kept for the page's life. */
 let agentQuestionPreference = "structured";
+/** Behavior › Voice Dictation: `dictation=key` starts with a personal key, `dictation=full` also with the longest settings. */
+let dictation: DictationView = {
+  settings: DEFAULT_DICTATION_SETTINGS,
+  keys: { personal: false, organization: false, inUse: null },
+  canManageOrganizationKey: true,
+};
+function setDictationKey(owner: DictationKeySource, saved: boolean): void {
+  const keys = { ...dictation.keys, [owner]: saved };
+  dictation = { ...dictation, keys: { ...keys, inUse: keys.personal ? "personal" : keys.organization ? "organization" : null } };
+}
+const dictationStart = new URLSearchParams(window.location.search).get("dictation");
+if (dictationStart !== null) setDictationKey("personal", true);
+if (dictationStart === "full") {
+  dictation = {
+    ...dictation,
+    settings: {
+      ...dictation.settings,
+      transcriptionModel: `provider/${"long-model-name-".repeat(12)}`.slice(0, 200),
+      vocabulary: Array.from({ length: 100 }, (_, index) => `Project Term ${index + 1}`),
+    },
+  };
+}
 /** What a save in Settings › Orchestrator stored, for as long as the page is open. */
 let reviewsSaved: import("@wollipog/protocol").ReviewSettings | null = null;
 let reviewsProjectSaved: import("@wollipog/protocol").ReviewSettings | null = null;
@@ -362,12 +390,41 @@ const harnessDefaultsTransport: ApiTransport = {
     // This row-geometry harness represents a server without guided setup; the dedicated
     // remote-access suite exercises the new group against a real control plane.
     if (path === "/api/remote-access") return new Response(null, { status: 404 });
+    // Network › Installed App (#5404). Absent by default, as on a server that predates it, so every
+    // other Network capture keeps its groups; `serverName=admin|viewer` shows it for that person.
+    if (path === "/api/server-name") {
+      const role = new URLSearchParams(window.location.search).get("serverName");
+      if (role !== "admin" && role !== "viewer") return new Response(null, { status: 404 });
+      const key = "fixture-server-name";
+      if (init?.method === "PUT") {
+        const { serverName } = JSON.parse(String(init.body)) as { serverName: string | null };
+        sessionStorage.setItem(key, JSON.stringify(serverName));
+      }
+      const stored = sessionStorage.getItem(key);
+      return Response.json({ serverName: stored === null ? "Studio" : JSON.parse(stored), canConfigure: role === "admin" });
+    }
     if (path === "/api/artifact-upload-settings") {
       if (init?.method === "PUT") {
         if (new URLSearchParams(window.location.search).get("artifact") === "save-fails") throw new TypeError("Failed to fetch");
         artifactUploadPreference = (JSON.parse(String(init.body)) as { preference: string }).preference;
       }
       return Response.json({ preference: artifactUploadPreference });
+    }
+    if (path === "/api/dictation/models") {
+      return Response.json({
+        transcription: DICTATION_TRANSCRIPTION_MODELS.map((model) => ({ ...model, available: true })),
+        cleanup: DICTATION_CLEANUP_MODELS.map((model, index) => ({ ...model, available: index !== 4 })),
+      });
+    }
+    if (path === "/api/dictation/transcriptions") return Response.json({ text: "ask not what your country can do for you" });
+    if (path === "/api/dictation/cleanups") return Response.json({ text: "Ask not what your country can do for you.".concat(dictationStart === "full" ? " Ask what you can do for your country.".repeat(8) : ""), cleaned: true });
+    if (path.startsWith("/api/dictation/keys/")) {
+      setDictationKey(path.endsWith("/organization") ? "organization" : "personal", init?.method === "PUT");
+      return Response.json(dictation);
+    }
+    if (path === "/api/dictation") {
+      if (init?.method === "PATCH") dictation = { ...dictation, settings: { ...dictation.settings, ...JSON.parse(String(init.body)) as Partial<DictationView["settings"]> } };
+      return Response.json(dictation);
     }
     // Behavior › Questions (#5197): unstubbed, the read would fail like Evidence's once did.
     if (path === "/api/agent-question-settings") {
@@ -446,6 +503,7 @@ const harnessDefaultsTransport: ApiTransport = {
       // `orchestrator=save-fails`: every save is refused, for the save bar's error state.
       // `orchestrator=machines`: two connected machines; the saved Claude Code combination runs on
       // only one, and its `opus` alias is a different model on each (#3248).
+      // `orchestrator=saved-unavailable`: the saved child choices are ones no connected machine offers.
       const mode = params.get("orchestrator");
       if (init?.method === "PUT") {
         if (mode === "save-fails") {
@@ -465,6 +523,10 @@ const harnessDefaultsTransport: ApiTransport = {
         defaults.behavior.childHarness = { agentId: "claude-code", driver: "claude-code", context: { kind: "native" } };
         defaults.behavior.childModel = "opus";
         defaults.behavior.childEffort = "max";
+      }
+      if (mode === "saved-unavailable") {
+        if (!orchestratorSaved) defaults.behavior = structuredClone(UNAVAILABLE_CHILD_BEHAVIOR);
+        return Response.json({ defaults, source: "user_default", capabilities: UNAVAILABLE_CHILD_CAPABILITIES });
       }
       if (mode === "machines") {
         const models = [
@@ -530,7 +592,7 @@ const harnessDefaultsTransport: ApiTransport = {
           installations: 1,
           compatibleInstallations: drifted ? 0 : 1,
           status: drifted ? "unavailable" : "available",
-          ...(drifted ? { reason: "The saved fixed Child Model is unavailable. Choose Automatic or update a runner." } : {}),
+          ...(drifted ? { reason: "No connected machine supports this Child Harness, Child Model and Child Effort together. Choose Automatic or another combination." } : {}),
         },
       }), { status: 200, headers: { "content-type": "application/json" } });
     }

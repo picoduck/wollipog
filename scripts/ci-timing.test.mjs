@@ -1,13 +1,13 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import fc from "fast-check";
+import * as fc from "fast-check";
 import nodeReporter from "./ci-node-timing-reporter.mjs";
 import BrowserReporter from "./ci-browser-timing-reporter.mjs";
 import { FILE_LIMITS, parseTiming, TimingSummary, TIMING_MARKER } from "./ci-timing.mjs";
 
-test("arbitrary JSON logs either reject or retain only the safe schema", () => {
-  fc.assert(fc.property(fc.jsonValue(), (value) => {
+test("arbitrary JSON logs either reject or retain only the safe schema", async () => {
+  await fc.assert(fc.property(fc.jsonValue(), (value) => {
     const result = parseTiming(TIMING_MARKER + JSON.stringify(value));
     if (result !== null) {
       assert.deepEqual(parseTiming(TIMING_MARKER + JSON.stringify(result)), result);
@@ -17,8 +17,8 @@ test("arbitrary JSON logs either reject or retain only the safe schema", () => {
   }), { numRuns: 200 });
 });
 
-test("projections preserve durations and cannot retain generated test inputs", () => {
-  fc.assert(fc.property(fc.array(fc.record({
+test("projections preserve durations and cannot retain generated test inputs", async () => {
+  await fc.assert(fc.property(fc.array(fc.record({
     name: fc.string(), durationMs: fc.integer({ min: 0, max: 1_000_000 }),
     state: fc.constantFrom("passing", "failing", "cancelled", "skipped", "unmeasured"), retry: fc.integer({ min: 0, max: 2 }),
   }), { maxLength: 60 }), (rows) => {
@@ -109,5 +109,5 @@ test("CI Node command uses full discovery and the safe timing reporter", () => {
   const { scripts } = JSON.parse(readFileSync("package.json", "utf8"));
   assert.equal(scripts["test:ci"], scripts["test:full"] + " --ci");
   assert.match(scripts["test:ci"], /--suite full --test-timeout=300000 --ci$/);
-  assert.match(readFileSync(".github/workflows/ci.yml", "utf8"), /name: Unit Tests\n[\s\S]*?else\n\s+pnpm test:ci --shard=\$\{\{ matrix\.shard \}\}\/4\n\s+fi/);
+  assert.match(readFileSync(".github/workflows/ci.yml", "utf8"), /name: Unit Tests\n[\s\S]*?else\n\s+pnpm test:ci --shard=\$\{\{ matrix\.shard \}\}\/5\n\s+fi/);
 });

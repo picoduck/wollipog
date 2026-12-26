@@ -4,7 +4,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { runFocusedValidation } from "./successor-load-lifecycle.mjs";
+import { ELECTION_TEST, HUNG_READINESS_TEST, runFocusedValidation } from "./successor-load-lifecycle.mjs";
 
 const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const messages = (error) => [error.message, ...(error.errors ?? []).map(messages), error.cause ? messages(error.cause) : ""].join("\n");
@@ -121,6 +121,21 @@ test("a successful exact focused run removes its empty owned parent", async () =
   });
   assert.ok(parent);
   assert.equal(existsSync(parent), false);
+});
+
+test("every named focused test must run and pass exactly once", async () => {
+  const report = (oks, count, skipped = 0) => args([
+    ...oks.map((name, index) => `ok ${index + 1} - ${name}`),
+    `# tests ${count}`, `# pass ${count - skipped}`, "# fail 0", "# cancelled 0", `# skipped ${skipped}`,
+  ].map((line) => `console.log(${JSON.stringify(line)});`).join("\n"));
+  const tests = [ELECTION_TEST, HUNG_READINESS_TEST];
+  await runFocusedValidation({ tests, args: report(tests, 2) });
+  await assert.rejects(runFocusedValidation({ tests, args: report([ELECTION_TEST], 1) }), /exact focused test must run: successor election bounds/);
+  await assert.rejects(runFocusedValidation({ tests, args: report([HUNG_READINESS_TEST], 1) }), /exact focused test must run: the exclusive successor/);
+  await assert.rejects(runFocusedValidation({ tests, args: report([ELECTION_TEST, `${HUNG_READINESS_TEST} # SKIP`], 2, 1) }), /exact focused test must run/);
+  await assert.rejects(runFocusedValidation({ tests, args: report([ELECTION_TEST, `wrapper - ${HUNG_READINESS_TEST}`], 2) }), /exact focused test must run/);
+  await assert.rejects(runFocusedValidation({ tests, args: report([...tests, "an unrelated test"], 3) }), /unexpected focused result: # tests 2/);
+  await assert.rejects(runFocusedValidation({ tests, args: report(tests, 2, 1) }), /unexpected focused result: # pass 2/);
 });
 
 test("a successful runner cannot hide unremoved fixture evidence", async (t) => {

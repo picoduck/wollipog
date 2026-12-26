@@ -83,6 +83,12 @@ export function isOrganizationAdministrationRoute(routePath: string): boolean {
 export function humanGlobalResourceAuthorizationError(method: string, routePath: string, principal: HumanPrincipal): string | null {
   const memberScopedRoute = routePath === "/api/remote-access" || routePath === "/api/instance" || routePath === "/api/compatibility" ||
     routePath === "/api/identity" || routePath === "/api/runners" ||
+    // Every member reads the Server Name (#5404); its handler limits changes to the personal
+    // organization's owners and admins, as this gate does for other global resources.
+    routePath === "/api/server-name" ||
+    // Voice dictation: each person's own choices and key, and the shared key they may use. Its
+    // handler limits changes to the organization's key to owners and admins.
+    routePath === "/api/dictation" || routePath.startsWith("/api/dictation/") ||
     (routePath === "/api/session-naming" || routePath.startsWith("/api/session-naming/")) ||
     routePath === "/api/projects" || routePath.startsWith("/api/projects/") ||
     routePath === "/api/sessions" || routePath.startsWith("/api/sessions/") ||

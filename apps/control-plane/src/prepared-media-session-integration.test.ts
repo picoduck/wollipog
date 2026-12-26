@@ -411,6 +411,17 @@ test("media preparation announces its actual committed record once and refuses a
   finally { h.db.raw().exec("ROLLBACK"); }
 });
 
+test("a media admission prepared before the owner increased the campaign's limits still holds", (t) => {
+  const h = harness(); t.after(() => h.db.close());
+  const root = h.db.getSession("root")!;
+  const increased = h.service.increaseCampaignBudget("root", { costUsd: 150, basis: { generation: root.campaignAllocation!.generation,
+    revision: root.campaignAllocation!.revision, policyRevision: root.parentControlPolicy!.revision,
+    ceilingRevision: h.db.campaignBudgets.view("root")!.ceilingRevision! } }, h.human);
+  assert.ok(increased.ok, increased.error ?? "refused");
+  assert.equal(h.context.boundary!.budgetAuthority!.costUsd, 120, "the context names the limits it was prepared under");
+  assert.ok(h.prepared.prepare(h.identity).sessionId);
+});
+
 function syntheticValidationFrames() {
   return Array.from({ length: 360 }, (_, i) => ({ index: i, ptsUs: Math.round(i * 1_000_000 / 30),
     durationUs: Math.round((i + 1) * 1_000_000 / 30) - Math.round(i * 1_000_000 / 30),

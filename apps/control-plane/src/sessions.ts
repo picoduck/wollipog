@@ -1,4 +1,5 @@
 import { isManagedModelChoice, resolveManagedModelChoice } from "@wollipog/protocol";
+import { EVIDENCE_LINK_PROBLEM_TEXT, parseEvidenceLink, signedLinkHasRawCharacter, unavailableEvidence, unavailableEvidenceSentence } from "@wollipog/protocol";
 import { ANTIGRAVITY_AGENT_ID, ANTIGRAVITY_AUTO_MODE, ANTIGRAVITY_FULL_PERMISSIONS_MODE, managedWorktreeUnsupportedReason } from "@wollipog/protocol";
 import type { WollipogPromptOrigin } from "@wollipog/protocol";
 import { normalizeWorkflowDecisionOwnerRule, sameWorkflowDecisionOwnerRule } from "@wollipog/protocol";
@@ -34,9 +35,9 @@ import { inspectionResource, invalidInspectionReason } from "./campaign-worktree
 import { workspacePathsEqual } from "./workspace-match.js";
 import { worktreeDirtyPaths } from "@wollipog/protocol";
 import { formatCampaignAssignment } from "./campaign-assignment.js";
-import { campaignFollowUpAdmissionKey } from "./campaign-budget.js";
+import { CampaignIncreaseRefusal, campaignFollowUpAdmissionKey } from "./campaign-budget.js";
 import { CAMPAIGN_SLOT_RELEASE_REASON_MAX } from "@wollipog/protocol";
-import type { CampaignFollowUpAdmissionSnapshot, CampaignFollowUpSubject, ReleaseCampaignSlotRequest, SetCampaignFollowUpLimitRequest, SetScopeGrantSelectionCountRequest } from "@wollipog/protocol";
+import type { CampaignAllocationBasis, CampaignFollowUpAdmissionSnapshot, CampaignFollowUpSubject, IncreaseCampaignBudgetRequest, ReleaseCampaignSlotRequest, SetCampaignFollowUpLimitRequest, SetCampaignRootAllocationRequest, SetScopeGrantSelectionCountRequest } from "@wollipog/protocol";
 import { campaignBehaviorSources, campaignBehaviorValues, changedCampaignBehavior, exactChildHarnessRow,
   parseCampaignBehaviorRequest } from "./campaign-behavior.js";
 import { agentHarnessIdentityKey } from "@wollipog/protocol";
@@ -44,7 +45,7 @@ import { ANTIGRAVITY_CROSS_FAMILY_REVIEW_REQUIRED, configuredReview, resolveConf
 import { parseSessionWaitReport } from "./session-waits.js";
 import { isSessionLaunchFailureCode, parseOrchestratorReviewPolicy, sameReviewFamily } from "@wollipog/protocol";
 import { mintCampaignEvidenceAuthority, campaignEvidenceDisclosuresCurrent, type EvidenceAuthorityProposal, type EvidenceAuthorityDisclosures } from "./evidence-authority.js";
-import { campaignIssueForgeUrl, gitlabPublicationPayloadValid, validGitlabPublisher, campaignRepositoryLocation, supportsPacedVideoReviewPeer } from "@wollipog/protocol";
+import { campaignIssueForgeUrl, gitlabPublicationPayloadValid, ISSUE_PUBLICATION_BODY_MAX_CHARS, boundedDecisionString, boundedDecisionStringProblem, UI_EVIDENCE_DECISION_MAX_ITEMS, validGitlabPublisher, campaignRepositoryLocation, supportsPacedVideoReviewPeer } from "@wollipog/protocol";
 import { forgeActionBranchName, matchingTemporaryBranchReceipt, temporaryBranchDecisionKeptByPolicy, TEMPORARY_BRANCH_CREATION_RPC_TIMEOUT_MS, type TemporaryBranchReceipt } from "@wollipog/protocol";
 import { normalizeIssueClosureEpicMembers } from "@wollipog/protocol";
 import { providerProfileSessionRefusal } from "./provider-profile-route.js";
@@ -68,7 +69,8 @@ import { CAMPAIGN_LOCATION_GATES_MIN_PROTOCOL, type CampaignBoundaryRepository, 
 import { inspectBoundaryPublication, verifyBoundaryPublishedIssue } from "./project-location-inspection.js";
 import { campaignBoundaryRepository } from "@wollipog/protocol";
 import { genericRequestScreenData, implementationQuestionScreenData, ownerDecisionScreenData, screenCredentialRequest, type CredentialScreenSurface } from "./credential-screen.js";
-import { operationCard, ownerOperationPlan, OWNER_OPERATION_TTL } from "./owner-operations.js";
+import { administrationPlan, administrationReport, type AdministrationPlan, type SshTarget, type OwnerOperation } from "@wollipog/protocol";
+import { administrationOperation, operationCard, ownerOperationPlan, OWNER_OPERATION_TTL } from "./owner-operations.js";
 import { isDeepStrictEqual } from "node:util";
 import { DECISION_TOTAL_BOUND_MS, DecisionRuntime, hubDecisionTransport, type DecisionOutcome } from "./decision-runtime.js";
 import { DecisionModelSettings } from "./decision-model-settings.js";
@@ -93,13 +95,14 @@ import type { CampaignRecoveryDecisionSnapshot } from "@wollipog/protocol";
 import { CAMPAIGN_HANDOFF_QUESTION_KEY, isCampaignHandoffQuestion } from "@wollipog/protocol";
 import { CONFLICTING_LAUNCH_REPOSITORIES_SCOPE_ERROR, scopeView, scopeSnapshot, scopeParticipants, scopeCompatibility, compatibilityFields, campaignNeedsEpicScope, gitlabIssueCompatibility,
   everyOutstandingScopeDecision, outstandingDecisionsBearOnScopeRequest, campaignAwaitsInitialScope, campaignScopeIsProposed, participantScope, participantScopeRefusal, repositoryOutsideBoundary, scopeRequestOutsideBoundary } from "./campaign-issue-scope.js";
-import { boundedDecisionString, boundedDecisionStringProblem, issueClosureRequestInvalid, issueClosureRequestInvalidFields, issueClosureScopeRefusal } from "./issue-closure-request-refusal.js";
+import { issueClosureRequestInvalid, issueClosureRequestInvalidFields, issueClosureScopeRefusal } from "./issue-closure-request-refusal.js";
 import { needsCampaignIssueScopeSeed } from "./campaign-issue-scope-seed.js";
 import { priorOccurrenceEvidence, priorOccurrenceLabels, priorOccurrenceTransfer } from "./campaign-issue-transfer.js";
 import { CAMPAIGN_SCOPE_ADMISSION_REFUSALS, type CampaignScopeAdmissionFailure, campaignScopeTargetFailureMessage, heldCampaignIssues, issueBoundary, issueEvidenceDigest, closureCandidateRefs, closureCampaignPullRequests, closureCrossRepositoryDelivery, closureCrossRepositoryPullRequests, closureDeliveryPullRequests, closureDeliveryGaps, closureEvidence, closureExcludedRefs, epicSourceApplies, followUpOriginEvidence, publicationEvidence, publicationEvidenceCheck, reservedPublicationSlots, scopePublicationRecommendation, scopeSettlements } from "./campaign-issue-authority.js";
 import { CODEX_EXEC_RETIRED_REASON, githubIssueClosureRefusal, isRetiredCodexExec, validIssueAdmission, campaignPublicationSafe, type CampaignPublicationAdmissionFailure,
   CAMPAIGN_PUBLICATION_ADMISSION_MESSAGES, CAMPAIGN_PUBLICATION_CORRECTABLE_FAILURES, type CampaignPullRequestRef } from "@wollipog/protocol";
 import { forgeRefKey, type ForgeReadResult } from "./campaign-forge-observations.js";
+import { forgeMergeAddressUnknown, forgeMergeReceiptDigest } from "./forge-merge-claim.js";
 import { campaignFirstMergeHold, type CampaignMergeHold } from "./campaign-merge-dependencies.js";
 import { PREREQUISITE_MERGE_WATCH_RUNNER } from "./pull-request-watches.js";
 import { campaignMergeHoldReason } from "@wollipog/protocol";
@@ -183,6 +186,8 @@ import { type PolicyDecision, type PolicyRule, type PolicyRuleKind, type RunnerG
   isOwnerQuestionRequest,
   isOwnerQuestionSnapshot,
   isChildQuestionSnapshot,
+  oneActionApprovalOption,
+  ONE_ACTION_APPROVE_LABEL,
   OWNER_QUESTION_ANSWER_ID,
   OWNER_QUESTION_NOTE_ID,
   WORKFLOW_QUESTION_ANSWER_MAX_CHARS,
@@ -977,11 +982,29 @@ function capabilityFail<T>(
   return { ok: false, status: 409, error, capabilityRequirement };
 }
 
+const CAMPAIGN_ALLOCATION_CONFIG_REFUSAL = "This limit is part of the session's campaign allocation, so it can't be changed as a session setting. The campaign's owner sets the Orchestrator's under Campaign Allocation, and the Orchestrator sets its workers'.";
 /** A campaign refusal: a sentence, or an older runner's shared sentence with its versions (#3803). */
 type CampaignRefusal = string | ({ error: string } & RunnerCapabilityRequirementDetails);
 
 function campaignRefusalFail<T>(refusal: CampaignRefusal): ServiceResult<T> {
   return typeof refusal === "string" ? fail(refusal, 409) : capabilityFail(refusal);
+}
+
+const ALLOCATION_AMOUNTS_ERROR = "Enter a cost above $0, a whole number of tool calls above 0, or both.";
+
+const isRecord = (value: unknown): value is Record<string, unknown> => Boolean(value) && typeof value === "object" && !Array.isArray(value);
+
+/** Whether a person's request names a cost, a number of tool calls or both, and nothing unexpected. */
+function allocationAmounts(value: unknown, others: readonly string[]): value is { costUsd?: number; toolCalls?: number } {
+  return isRecord(value) && Object.keys(value).every((key) => ["costUsd", "toolCalls", ...others].includes(key)) &&
+    (value.costUsd !== undefined || value.toolCalls !== undefined) &&
+    (value.costUsd === undefined || typeof value.costUsd === "number" && Number.isFinite(value.costUsd) && value.costUsd > 0) &&
+    (value.toolCalls === undefined || Number.isSafeInteger(value.toolCalls) && (value.toolCalls as number) > 0);
+}
+
+function allocationBasis(value: unknown, others: readonly string[] = []): value is CampaignAllocationBasis {
+  return isRecord(value) && Object.keys(value).every((key) => ["generation", "policyRevision", "revision", ...others].includes(key)) &&
+    typeof value.generation === "string" && value.generation !== "" && Number.isSafeInteger(value.policyRevision) && Number.isSafeInteger(value.revision);
 }
 
 /** Rolls back a campaign child's creation when its work-item attempt cannot be recorded (#3106). */
@@ -1010,6 +1033,16 @@ function failAs<T>(result: ServiceResult<unknown>, fallback?: string): ServiceRe
  * so they are quoted as single-line literals and can never forge an envelope's framing lines. */
 function decisionLiteral(value: string): string {
   return JSON.stringify(value).replace(/\u2028/gu, "\\u2028").replace(/\u2029/gu, "\\u2029");
+}
+
+/** What a denial's record says about evidence that could not be opened then (#1329), naming each item
+ * and reason. It is a fact about that moment: the reviewer's reasons are only in their message. */
+function unavailableEvidenceLines(decision: WorkflowDecisionView): string[] {
+  const unavailable = decision.status === "denied" ? decision.evidenceUnavailable ?? [] : [];
+  const sentence = decision.resourceSnapshot.category === "ui_evidence_approval"
+    ? unavailableEvidenceSentence(unavailable.length, decision.resourceSnapshot.evidence.length) : null;
+  return sentence ? [`${sentence} ` + unavailable.map((item) =>
+    `${decisionLiteral(item.evidenceId)}: its link ${EVIDENCE_LINK_PROBLEM_TEXT[item.reason]}.`).join(" ")] : [];
 }
 
 /** The prompt that resumes a child after its decision resolves. Typed decisions do not suspend the
@@ -1052,11 +1085,15 @@ function workflowDecisionResolutionPrompt(decision: WorkflowDecisionView): strin
       `(resource ${decisionLiteral(decision.resourceKey)})${option}` +
       (message ? " and left this message for you:" : "."),
     ...(message ? [message] : []),
+    ...unavailableEvidenceLines(decision),
     ...(approvedAction ? [
       `Approved enqueue action: ${JSON.stringify(approvedAction)}`,
       "Pass this exact action to consume_workflow_decision with the unchanged approved resourceSnapshot before executing it. " +
         "This command is informational; it is not armed until consumption succeeds.",
     ] : []),
+    ...(decision.category === "review_attempt_recovery" ? [decision.status === "approved"
+      ? "Pass this occurrenceId as recoveryOccurrenceId to request_review_session for the original PR and head. Do not consume separately. Stop if it fails."
+      : "Do not retry the review under this decision."] : []),
     ...(decision.category === "campaign_follow_up_admission" ? [decision.status === "approved"
       ? "Repeat the same request for that follow-up; the campaign applies it once and consumes this approval. Do not call consume_workflow_decision."
       : "Do not repeat that request for that follow-up: it stays refused."] : []),
@@ -1143,6 +1180,7 @@ function ownerKeptTargets(category: WorkflowDecisionCategory, resourceKey: strin
         `:-${[...snapshot.removals].sort((a, b) => a - b).join(",")}`);
       break;
     case "pr_merge":
+    case "review_attempt_recovery":
     case "review_round_extension":
       targets.push(`${snapshot.category}:${snapshot.repository.toLowerCase()}#${snapshot.pullRequest}`);
       break;
@@ -1253,7 +1291,9 @@ function reviewContinuationOutcome(review: ReviewSessionView, role: LocationSwit
     `[Wollipog Cross-Model Review — ${review.reviewSessionId}]`,
     `${reviewer} of ${head}${round} ended with ${outcome}.`,
     ...(review.snapshotFailure ? [formatReviewSnapshotFailure(review.snapshotFailure)] : []),
-    ...(atLimit ? [
+    ...(review.recoveryOccurrenceId && !verdict?.valid ? [
+      "The owner-authorized review attempt was spent without a valid review. Stop and report the blocker. Do not retry or merge.",
+    ] : atLimit ? [
       "More rounds need a review_round_extension workflow decision (request_workflow_decision) naming this epoch, " +
         "the rounds it used, the open blocking findings of its last valid round, the head to review, 1 to 4 extra " +
         "rounds and why. Once its owner approves it, request the review again.",
@@ -1534,7 +1574,7 @@ export function normalizeWorkflowDecisionSnapshot(
     }
     return ok(normalized);
   }
-  if (!WORKFLOW_DECISION_CATEGORIES.includes(category as typeof WORKFLOW_DECISION_CATEGORIES[number])) {
+  if (category !== "review_attempt_recovery" && !WORKFLOW_DECISION_CATEGORIES.includes(category as typeof WORKFLOW_DECISION_CATEGORIES[number])) {
     return fail("unknown workflow decision category");
   }
   const repository = () => boundedDecisionString(value.repository, 256) &&
@@ -1545,15 +1585,7 @@ export function normalizeWorkflowDecisionSnapshot(
   const checkedAt = (candidate: unknown) => Number.isSafeInteger(candidate) && (candidate as number) > 0
     ? candidate as number : null;
   const httpsUrlRule = "an HTTPS URL of at most 4096 characters without a username or password";
-  const safeHttpsUrl = (candidate: unknown) => {
-    if (!boundedDecisionString(candidate, 4096)) return false;
-    try {
-      const parsed = new URL(candidate);
-      return parsed.protocol === "https:" && !parsed.username && !parsed.password;
-    } catch {
-      return false;
-    }
-  };
+  const safeHttpsUrl = (candidate: unknown) => boundedDecisionString(candidate, 4096) && parseEvidenceLink(candidate) !== null;
   if (category === "implementation_question") {
     if (value.kind !== undefined && value.kind !== "question") return fail("an implementation question's kind is question or absent");
     // A new legacy approval (kind absent) names exactly one action (v439, newApprovalChoiceRefusal).
@@ -1638,7 +1670,7 @@ export function normalizeWorkflowDecisionSnapshot(
         removeSourceBranch: value.removeSourceBranch as boolean,
       } : {}) });
   }
-  if (category === "review_round_extension") {
+  if (category === "review_attempt_recovery" || category === "review_round_extension") {
     // The shape only; the requester's review run is checked against it when it is requested. A
     // GitLab merge request's run is named by host and full namespace (v244, #3539).
     const repo = repository() ?? (campaignRepositoryLocation(value.repository)?.forge === "gitlab"
@@ -1648,6 +1680,16 @@ export function normalizeWorkflowDecisionSnapshot(
       Number.isSafeInteger(candidate) && (candidate as number) >= min && (candidate as number) <= max ? candidate as number : null;
     const pullRequest = count(value.pullRequest, 1, Number.MAX_SAFE_INTEGER);
     const epoch = count(value.epoch, 1, 10_000);
+    if (category === "review_attempt_recovery") {
+      const round = count(value.round, 1, 1000);
+      if (!repo || !headSha || !pullRequest || !epoch || !round || !boundedDecisionString(value.lastReviewSessionId, 128) ||
+          !boundedDecisionString(value.reason, 1000) || Object.keys(value).some(key =>
+            !["category", "repository", "pullRequest", "epoch", "round", "headSha", "lastReviewSessionId", "reason"].includes(key))) {
+        return fail("Review attempt recovery needs the exact PR, epoch, round, head, last review session ID and what was fixed.");
+      }
+      return ok({ category, repository: repo, pullRequest, epoch, round, headSha,
+        lastReviewSessionId: value.lastReviewSessionId, reason: value.reason });
+    }
     const roundsUsed = count(value.roundsUsed, 1, 1000);
     const blockingFindings = count(value.blockingFindings, 0, 1000);
     const extraRounds = count(value.extraRounds, 1, 4);
@@ -1712,7 +1754,7 @@ export function normalizeWorkflowDecisionSnapshot(
     const gitlab = campaignRepositoryLocation(value.repository)?.forge === "gitlab";
     const repo = gitlab ? (value.repository as string).toLowerCase() : repository();
     if (!repo || !boundedDecisionString(value.sanitizedTitle, 256) ||
-        !boundedDecisionString(value.sanitizedBody, 65_536) || !Array.isArray(value.labels) ||
+        !boundedDecisionString(value.sanitizedBody, ISSUE_PUBLICATION_BODY_MAX_CHARS) || !Array.isArray(value.labels) ||
         value.labels.length > 32 || value.labels.some((label) => !boundedDecisionString(label, 128))) {
       return fail("publication decisions require the exact sanitized repository, title, body, and labels");
     }
@@ -1725,8 +1767,14 @@ export function normalizeWorkflowDecisionSnapshot(
       ...(value.recommendationId === undefined ? {} : { recommendationId: value.recommendationId as string }),
       ...(value.issueAdmission === undefined ? {} : { issueAdmission: value.issueAdmission as { boundaryRevision: number; evidenceDigest: string } }) });
   }
-  if (!Array.isArray(value.evidence) || value.evidence.length < 1 || value.evidence.length > 32) {
-    return fail("UI evidence decisions require at least one evidence reference");
+  if (!Array.isArray(value.evidence)) {
+    return fail(`UI evidence decisions require evidence as a list of 1 to ${UI_EVIDENCE_DECISION_MAX_ITEMS} references`);
+  }
+  if (value.evidence.length < 1) return fail("UI evidence decisions require at least one evidence reference");
+  if (value.evidence.length > UI_EVIDENCE_DECISION_MAX_ITEMS) {
+    // Batches sharing a resourceKey would supersede each other, so the remedy names it (#3359).
+    return fail(`UI evidence decisions accept at most ${UI_EVIDENCE_DECISION_MAX_ITEMS} evidence references; ` +
+      `${value.evidence.length} given. Submit the evidence in smaller batches, each as its own request with a different requestId and resourceKey`);
   }
   // Each refusal names the item, its field and the rule, never the submitted value (#4511).
   const evidence: { evidenceId: string; uri?: string; sha256: string; artifactId?: string; mediaType?: string }[] = [];
@@ -2680,6 +2728,8 @@ export class SessionsService {
     // Replayed events took new sequence numbers after a crash: the upsert's new epoch makes open
     // dashboards drop their transcript and recover it again.
     this.db.onEventEpochAdvanced((sessionId) => this.hub.sessionChangedById(sessionId));
+    this.db.onUnverifiedAnswerer((sessionId, runnerSeq) => this.log.warn(JSON.stringify({
+      event: "question_answerer_unverified", sessionId, ...(runnerSeq === undefined ? {} : { runnerSeq }) })));
     // A restart can happen after a prompt reached a runner but before the delivery marker was
     // committed. Automatic retry would risk a duplicate turn, so recovery pauses every such cycle
     // for an explicit human restart and marks the uncertain step failed.
@@ -4302,7 +4352,7 @@ export class SessionsService {
     const scope = root.orchestratorPolicy?.issueScope;
     const rootAudience = this.db.sessionScope(root.id), childAudience = this.db.sessionScope(child.id);
     if (context.rootSessionId !== root.id || context.childSessionId !== child.id ||
-      JSON.stringify(context.boundary) !== JSON.stringify(control.boundary) ||
+      JSON.stringify(context.boundary) !== JSON.stringify(this.db.campaignBudgets.controlAsAuthorized(root.id, control).boundary) ||
       JSON.stringify(context.evidenceAuthority) !== JSON.stringify(control.boundary.evidenceAuthority) ||
       !scope || !campaignClosureIssueHeld(root.orchestratorPolicy, { repository: context.repository, number: context.issue }) || scope.revision !== context.issueScopeRevision ||
       !rootAudience || !childAudience || !this.db.scopeAudienceContainedWithMembership(rootAudience, childAudience) ||
@@ -4505,7 +4555,7 @@ export class SessionsService {
         firstMessage?: { derivedLimits: import("@wollipog/protocol").FullControlDerivedLimits };
       });
       /** Internal only (#3368): this session is a review of the requester's pull request. */
-      review?: { policy: ReviewLaunchPolicy };
+      review?: { policy: ReviewLaunchPolicy; recoveryId?: string };
       /** Internal only (#4663): this session backs a Wollipog Assistant thread, so its role is
        * `assistant`. Only the owner's thread creation passes it; request JSON cannot. */
       assistantThread?: { threadId: string; stagedSessionId?: string };
@@ -4683,12 +4733,7 @@ export class SessionsService {
     if (isRetiredCodexExec(launch ?? {}) || (!launch && retiredCodexExecAgent(this.db, req.runnerId, req.agentId))) {
       return fail(CODEX_EXEC_RETIRED_REASON, 409);
     }
-    if (!launch) {
-      // An installed agent that cannot start sessions says why (#3843) instead of reading as absent.
-      const unavailable = this.db.unavailableAgentReason(req.runnerId, req.agentId);
-      if (unavailable) return fail(`agent '${req.agentId}' is unavailable on runner '${req.runnerId}': ${unavailable}`, 409);
-      return fail(`unknown agent '${req.agentId}' on runner '${req.runnerId}'`, 404);
-    }
+    if (!launch) return this.unlaunchableAgent(req.runnerId, req.agentId);
     const launchHarness = agentHarnessIdentityFor({
       id: req.agentId,
       driver: launch.driver,
@@ -5756,6 +5801,8 @@ export class SessionsService {
         return this.db.createDelegatedImageReviewSession(sessionInput, imageReview);
       }
       return policy ? this.db.createReviewSession(sessionInput, {
+        ...(creationContext?.review?.recoveryId && policy.history?.recovery
+          ? { recovery: { occurrenceId: creationContext.review.recoveryId, plan: policy.history.recovery } } : {}),
         requesterSessionId: policy.requesterSessionId, pullRequest: policy.pullRequest,
         headSha: policy.headSha, reviewer: policy.harness,
         roundBudget: policy.history?.roundBudget ?? policy.configuration?.roundBudget,
@@ -6115,6 +6162,10 @@ export class SessionsService {
         return null;
       }
     }
+    return this.staleCampaignAuthority(principal, repairer);
+  }
+
+  private staleCampaignAuthority(principal: HumanPrincipal, repairer: string | null): ServiceResult<never> {
     const recovery = "Revoke Full Control in Orchestrator Controls, then Enable Full Control to authorize the campaign's current issue scope.";
     const error = repairer && repairer !== principal.userId
       ? "This Full Control campaign's authority doesn't yet cover the issue scope another person approved, so it can't continue. " +
@@ -8140,7 +8191,10 @@ export class SessionsService {
     const configInputError = sessionGuardrailConfigError(config);
     if (configInputError) return fail(configInputError, 400);
     const budgetConfigError = this.campaignBudgetConfigError(session, config);
-    if (budgetConfigError) return campaignRefusalFail(budgetConfigError);
+    if (budgetConfigError) {
+      return campaignRefusalFail(budgetConfigError === CAMPAIGN_ALLOCATION_CONFIG_REFUSAL && actor.kind === "agent"
+        ? `${budgetConfigError} Use allocate_campaign_budget within the approved campaign allowance.` : budgetConfigError);
+    }
     const antigravityRefusal = this.antigravityContinuationRefusal(session, config);
     if (antigravityRefusal) return campaignRefusalFail(antigravityRefusal);
     const campaignBehaviorError = this.campaignChildBehaviorError(session, config);
@@ -9509,11 +9563,21 @@ export class SessionsService {
     return this.restart(sessionId, { unarchive: true });
   }
 
+  /** An installed agent that cannot start sessions says why (#3843, #3760) instead of reading as absent. */
+  private unlaunchableAgent<T>(runnerId: string, agentId: string): ServiceResult<T> {
+    const unavailable = this.db.unavailableAgentReason(runnerId, agentId);
+    return unavailable ? fail(`agent '${agentId}' is unavailable on runner '${runnerId}': ${unavailable}`, 409)
+      : fail(`unknown agent '${agentId}' on runner '${runnerId}'`, 404);
+  }
+
   restart(sessionId: string, options: {
     unarchive?: boolean;
     /** #3240: wait for a busy provider account instead of failing the launch. */
     waitForProviderHome?: boolean;
     campaignResume?: boolean;
+    /** The dispatch generation (`campaignAllocation.generation`) this restart was chosen for. A
+     * restart that already replaced it is refused, so two tabs can't both restart the session. */
+    expectedCampaignGeneration?: string;
   } = {}): ServiceResult<SessionView & { initialPromptWarning?: string }> {
     if (this.db.campaignPaused(sessionId) && !options.campaignResume) return fail("The campaign is paused; only its owner or scheduled resume can restart it.", 409);
     const reviewRefusal = this.reviewSessionRefusal(sessionId, "runs once and cannot be restarted");
@@ -9523,6 +9587,10 @@ export class SessionsService {
     if (!session) return fail("session not found", 404);
     if (this.mediaSessionPurposes.owns(sessionId)) return fail(MEDIA_SESSION_PURPOSE_ERROR, 409);
     if (this.db.delegatedImageReviews.isReviewer(sessionId)) return fail(DELEGATED_IMAGE_REVIEWER_ERROR, 409);
+    if (options.expectedCampaignGeneration !== undefined &&
+        this.db.campaignBudgets.dispatch(sessionId)?.generation !== options.expectedCampaignGeneration) {
+      return fail("This session was already restarted since you opened it. Review its current state before restarting it again.", 409);
+    }
     const antigravityFullControlChild = this.db.antigravityFullControlRoot(sessionId) !== null;
     const budgetError = this.db.campaignBudgets.admissionError(sessionId) ?? this.campaignBudgetConfigError(session);
     if (budgetError) return campaignRefusalFail(budgetError);
@@ -9568,7 +9636,7 @@ export class SessionsService {
     if (!session.agentId) return fail("session is missing its agent", 400);
     if (isRetiredCodexExec(session)) return fail(CODEX_EXEC_RETIRED_REASON, 409);
     const launch = launchForRestart(this.db, session);
-    if (!launch) return fail(`unknown agent '${session.agentId}' on runner '${session.runnerId}'`, 404);
+    if (!launch) return this.unlaunchableAgent(session.runnerId, session.agentId);
     const antigravityRefusal = this.antigravityContinuationRefusal({ ...session, driver: launch.driver });
     if (antigravityRefusal) return campaignRefusalFail(antigravityRefusal);
     // Resolve the launch directory: an ad-hoc browsed path (workspaceId is null) takes precedence over
@@ -9781,7 +9849,9 @@ export class SessionsService {
       catch (error) {
         const message = (error as Error).message;
         return fail(message === "allocation exceeds unreserved campaign allowance"
-          ? `${message}; adjust this stopped worker's allocation with allocate_campaign_budget before restarting: reduce an oversized allocation or increase an exhausted allocation, within the remaining allowance and above its spent usage`
+          ? budgetRoot === sessionId
+            ? "The Orchestrator's campaign allocation is larger than what no other session has reserved. The campaign's owner can lower it under Campaign Allocation, in Guardrails or Campaign Status, and then restart it."
+            : `${message}; adjust this stopped worker's allocation with allocate_campaign_budget before restarting: reduce an oversized allocation or increase an exhausted allocation, within the remaining allowance and above its spent usage`
           : message, 409);
       }
       spec.campaignBudgetDispatch = this.db.campaignBudgets.replaceDispatch(sessionId);
@@ -11300,7 +11370,11 @@ export class SessionsService {
   projectRepositories?: { repositories: import("@wollipog/protocol").CampaignBoundaryRepository[];
     excludedLocations: import("@wollipog/protocol").CampaignExcludedLocation[];
     availableLocations?: import("@wollipog/protocol").CampaignAvailableLocation[];
-    pendingLocations?: import("@wollipog/protocol").CampaignPendingLocation[] }): ServiceResult<SessionView> {
+    pendingLocations?: import("@wollipog/protocol").CampaignPendingLocation[] },
+  /** The `ceilingRevision` this proposal was made from. The owner can increase the ceilings without a
+   * new policy revision (`increaseCampaignBudget`), so after an increase a proposal must name it:
+   * otherwise one made before would silently lower them again. */
+  expectedCeilingRevision?: number): ServiceResult<SessionView> {
     const session = this.db.getSession(sessionId);
     if (!session || principal.kind !== "human" || !this.db.isSessionOwner(principal, sessionId)) return fail("campaign not found", 404);
     const root = this.orchestratorCampaignController(session);
@@ -11308,6 +11382,10 @@ export class SessionsService {
     if (!proposal || typeof proposal !== "object" || Array.isArray(proposal) || !["custom", "full_control"].includes(proposal.mode)) return fail("invalid campaign control mode", 400);
     if (proposal.mode === "custom" && Object.keys(proposal).some((key) => key !== "mode")) return fail("Custom has no authority boundary", 400);
     if (proposal.mode === "full_control" && Object.keys(proposal).some((key) => !["mode", "objective", "operations", "delegatablePolicyIds", "issueAuthority", "budgetAuthority", "evidenceAuthority"].includes(key))) return fail("invalid campaign authority fields", 400);
+    if (proposal.mode === "full_control" && (expectedCeilingRevision !== undefined || this.db.campaignBudgets.ceilingsIncreasedAt(sessionId, expectedRevision)) &&
+        this.db.campaignBudgets.view(sessionId)?.ceilingRevision !== expectedCeilingRevision) {
+      return fail("The campaign's limits were increased since; refresh and try again.", 409);
+    }
     // A reauthorization cannot race the first message it would bound (#2940).
     if (proposal.mode === "full_control" && (this.firstMessagesInFlight.has(sessionId) ||
         session.orchestratorPolicy?.firstMessageScope?.state === "delivering")) {
@@ -11477,6 +11555,129 @@ export class SessionsService {
       this.publishCampaignAttentionTransition(before);
     }
     return ok(result.release);
+  }
+
+  /** The campaign owner's change to the Orchestrator's own allocation. Unlike the Orchestrator's own
+   * `allocateCampaignBudget` it works while the root is stopped, which is when an exhausted root needs
+   * it. Person-only, like `releaseCampaignSlot`. It moves only capacity no session has reserved, never
+   * a campaign ceiling, and launches nothing: the owner restarts the session as usual. */
+  setCampaignRootAllocation(rootId: string, request: SetCampaignRootAllocationRequest, principal: HumanPrincipal):
+    ServiceResult<SessionView & { allocationDelivery?: "pending" }> {
+    const root = this.db.getSession(rootId);
+    if (!root || principal.kind !== "human" || !this.db.isSessionOwner(principal, rootId)) return fail("campaign not found", 404);
+    if (!allocationAmounts(request, ["basis"])) return fail(ALLOCATION_AMOUNTS_ERROR, 400);
+    const basis = request.basis;
+    if (!allocationBasis(basis)) return fail("Say which current allocation this change is based on.", 400);
+    // Restoring a stale boundary changes the campaign's policy revision, so it comes before the check.
+    const session = this.ownedCampaignAllowance(rootId, principal, basis.policyRevision, () => this.restoreHumanCampaignAuthority(principal, rootId));
+    if ("ok" in session) return session;
+    const refusal = this.campaignBudgetConfigError(session);
+    if (refusal) return campaignRefusalFail(refusal);
+    if (!isTerminal(session.status) && !this.hub.isRunnerOnline(session.runnerId)) {
+      return fail("The Orchestrator is running on a machine that is offline. Change its allocation when the machine reconnects.", 409);
+    }
+    const threadCap = this.db.assistantThreads.member(rootId)?.allowanceUsd ?? null;
+    if (threadCap !== null && request.costUsd !== undefined && request.costUsd > threadCap) {
+      return fail(`The cost allocation can't exceed the $${threadCap.toFixed(2)} its Assistant thread allows this session.`, 409);
+    }
+    const now = Date.now(), prior = this.db.campaignBudgets.allocation(rootId)!;
+    let result: ReturnType<ControlPlaneDb["campaignBudgets"]["reallocateRoot"]>;
+    try {
+      result = this.db.campaignBudgets.reallocateRoot(rootId,
+        { ...(request.costUsd === undefined ? {} : { costUsd: request.costUsd }), ...(request.toolCalls === undefined ? {} : { toolCalls: request.toolCalls }) },
+        { generation: basis.generation, revision: basis.revision }, principal.userId, now, (allocation) => {
+          if (allocation.costUsd !== undefined) this.db.updateSessionCostBudget(rootId, allocation.costUsd, now);
+          if (allocation.toolCalls !== undefined) this.db.updateSessionMaxToolCalls(rootId, allocation.toolCalls, now);
+        });
+    } catch (error) { return fail((error as Error).message, 409); }
+    if (!result.ok) return fail(result.error, result.status);
+    // The saved change stands whether or not it can be delivered now: a running session gets it when
+    // its machine reconnects (`recoverCampaignBudgetAllocations`), a stopped one with its next launch.
+    const delivered = this.syncCampaignAllocation(rootId);
+    if (result.changed) {
+      const next = this.db.campaignBudgets.allocation(rootId)!;
+      this.log.info(JSON.stringify({ event: "campaign_root_allocation_changed", rootId, changedByUserId: principal.userId,
+        generation: basis.generation, from: { costUsd: prior.costUsd, toolCalls: prior.toolCalls },
+        to: { costUsd: next.costUsd, toolCalls: next.toolCalls }, delivered }));
+      this.hub.sessionChangedById(rootId);
+      this.publishCampaignAttentionTransition(root);
+    }
+    return ok({ ...this.db.getSession(rootId)!, ...(delivered || isTerminal(session.status) ? {} : { allocationDelivery: "pending" as const }) });
+  }
+
+  /** The root whose allowance a person is about to change, once nothing outside the amounts stands in
+   * the way: it governs its own campaign, every member is theirs to see, its boundary passes
+   * `authority`, and the policy is the one they were shown. */
+  private ownedCampaignAllowance(rootId: string, principal: HumanPrincipal, policyRevision: number,
+    authority: () => ServiceResult<never> | null): SessionView | ServiceResult<never> {
+    if (this.db.campaignBudgets.governingRoot(rootId) !== rootId || !this.db.getSession(rootId)?.orchestratorCampaign) {
+      return fail("This session is not the Orchestrator of a campaign with an allowance.", 409);
+    }
+    if (this.db.campaignBudgets.members(rootId).some((id) => this.db.sessionScope(id) && !this.db.canAccessSession(principal, id))) {
+      return fail("This campaign includes sessions you can't access, so you can't change its allocation.", 409);
+    }
+    const refusal = authority();
+    if (refusal) return refusal;
+    const session = this.db.getSession(rootId)!;
+    return session.orchestratorCampaign?.policyRevision === policyRevision ? session
+      : fail("The campaign's settings changed since these amounts were shown. Review the current amounts and try again.", 409);
+  }
+
+  /** The campaign owner's increase of the campaign's own cost and tool-call limits: a new
+   * authorization, not a redistribution, so only the person who authorized the campaign's Full Control
+   * can give it, for exactly the totals they confirmed. It works on a stopped or used-up campaign too.
+   * The Orchestrator's allocation can be set in the same step; either both apply or neither. It starts
+   * nothing: the owner restarts the session as usual. Person-only: no agent path reaches it. */
+  increaseCampaignBudget(rootId: string, request: IncreaseCampaignBudgetRequest, principal: HumanPrincipal):
+    ServiceResult<SessionView & { allocationDelivery?: "pending" }> {
+    const root = this.db.getSession(rootId);
+    if (!root || principal.kind !== "human" || !this.db.isSessionOwner(principal, rootId)) return fail("campaign not found", 404);
+    if (!allocationAmounts(request, ["rootAllocation", "basis"]) ||
+        request.rootAllocation !== undefined && !allocationAmounts(request.rootAllocation, [])) return fail(ALLOCATION_AMOUNTS_ERROR, 400);
+    if (!allocationBasis(request.basis, ["ceilingRevision"]) || !Number.isSafeInteger(request.basis.ceilingRevision)) {
+      return fail("Say which current campaign limits this increase is based on.", 400);
+    }
+    // A boundary that trails issue scope this person approved is restored by their next restart or
+    // message, not here: that revokes decisions, which neither an increase nor its refusal may do.
+    // One they couldn't restore is refused, because the campaign couldn't use the new limits.
+    const current = campaignBoundaryCurrent(root);
+    const session = this.ownedCampaignAllowance(rootId, principal, request.basis.policyRevision, () => {
+      return current || this.db.repairedHumanScopeBoundary(rootId, principal.userId) ? null
+        : this.staleCampaignAuthority(principal, this.db.humanScopeBoundaryRepairUser(rootId));
+    });
+    if ("ok" in session) return session;
+    if (request.rootAllocation && !isTerminal(session.status) && !this.hub.isRunnerOnline(session.runnerId)) {
+      return fail("The Orchestrator is running on a machine that is offline. Change its allocation when the machine reconnects.", 409);
+    }
+    const threadCap = this.db.assistantThreads.member(rootId)?.allowanceUsd ?? null;
+    if (threadCap !== null && Math.max(request.costUsd ?? 0, request.rootAllocation?.costUsd ?? 0) > threadCap) {
+      return fail(`The campaign's cost limit can't exceed the $${threadCap.toFixed(2)} its Assistant thread allows this session.`, 409);
+    }
+    const now = Date.now(), prior = this.db.campaignBudgets.view(rootId)!;
+    let changed: boolean;
+    try {
+      changed = this.db.increaseCampaignBudget(rootId, request, principal.userId, now, () => {
+        const refusal = this.campaignBudgetConfigError(this.db.getSession(rootId)!, undefined, undefined, undefined, !current);
+        if (refusal) throw new CampaignIncreaseRefusal(typeof refusal === "string" ? refusal : campaignRefusalFail(refusal).error!);
+      });
+    } catch (error) {
+      if (error instanceof CampaignIncreaseRefusal) return fail(error.message, error.status);
+      return fail((error as Error).message, 409);
+    }
+    const delivered = !request.rootAllocation || this.syncCampaignAllocation(rootId);
+    if (changed) {
+      const next = this.db.campaignBudgets.view(rootId)!;
+      const amounts = (view: typeof next) => ({ costUsd: view.authority.costUsd, toolCalls: view.authority.toolCalls,
+        rootCostUsd: view.rootAllocation?.costUsd, rootToolCalls: view.rootAllocation?.toolCalls });
+      this.log.info(JSON.stringify({ event: "campaign_budget_increased", rootId, increasedByUserId: principal.userId,
+        policyRevision: request.basis.policyRevision, from: amounts(prior), to: amounts(next), resumedAllowance: prior.state !== "active", delivered }));
+      // Runners aren't sent the new ceilings on their own: their copy of the boundary is diagnostic, the
+      // next synchronization or launch carries them, and an older runner would refuse an issue closure
+      // it is carrying out if its copy changed meanwhile.
+      for (const id of [rootId, ...this.db.campaignDescendantIds(rootId)]) this.hub.sessionChangedById(id);
+      this.publishCampaignAttentionTransition(root);
+    }
+    return ok({ ...this.db.getSession(rootId)!, ...(delivered || isTerminal(session.status) ? {} : { allocationDelivery: "pending" as const }) });
   }
 
   setCampaignFollowUpLimit(sessionId: string, request: SetCampaignFollowUpLimitRequest, principal: HumanPrincipal): ServiceResult<SessionView> {
@@ -11794,6 +11995,16 @@ export class SessionsService {
     return this.db.reviewSessions.isReviewSession(sessionId) ? `A review session ${action}.` : null;
   }
 
+  private currentReviewRecovery(session: SessionView, decision: WorkflowDecisionView): boolean {
+    const target = decision.resourceSnapshot;
+    const controller = this.workflowDecisionController(session, decision.category);
+    if (target.category !== "review_attempt_recovery" || decision.sessionId !== session.id ||
+        !controller || controller.session.id !== decision.controllingSessionId || isTerminal(controller.session.status) ||
+        !this.workflowDecisionAuthorityCurrent(controller.session, controller.policy, decision)) return false;
+    const failures = this.db.reviewSessions.recoveryFailures(session.id, target);
+    return !!failures && JSON.stringify(failures) === JSON.stringify(target.failures);
+  }
+
   /**
    * #3368: a session requests a review session of its own pull request at its pushed head. The
    * reviewer is the other model family, launched by the session's runner outside the session's
@@ -11808,7 +12019,7 @@ export class SessionsService {
     if (this.db.reviewSessions.isReviewSession(session.id)) return fail("A review session cannot request a review.", 409);
     const pullRequest = request?.pullRequest;
     if (!request || typeof request !== "object" || Array.isArray(request) ||
-        Object.keys(request).some((key) => !["pullRequest", "headSha", "brief", "fullReason", "mode", "reviewer"].includes(key)) ||
+        Object.keys(request).some((key) => !["pullRequest", "headSha", "brief", "fullReason", "mode", "reviewer", "recoveryOccurrenceId"].includes(key)) ||
         !pullRequest || typeof pullRequest !== "object" || Object.keys(pullRequest).some((key) => !["repository", "number"].includes(key)) ||
         typeof pullRequest.repository !== "string" ||
         // A GitHub `owner/name`, or (v244, #3539) a GitLab `<host>/group[/subgroup…]/project`.
@@ -11840,6 +12051,14 @@ export class SessionsService {
     }
     if (session.archived || isTerminal(session.status)) return fail("an archived or finished session cannot request a review", 409);
     // A repository a first-message limit leaves out gets no campaign work, reviews included (#4117).
+    const recoveryId = request.recoveryOccurrenceId;
+    if (recoveryId !== undefined) {
+      if (!boundedDecisionString(recoveryId, 128)) return fail("Invalid recovery occurrence ID.", 400);
+      // Lost responses are reads, even when the runner is offline or the allowance is now spent.
+      const recorded = this.db.reviewSessions.recovered(recoveryId);
+      if (recorded && recorded.requesterSessionId === session.id && recorded.headSha === request.headSha &&
+          recorded.pullRequest.repository === pullRequest.repository && recorded.pullRequest.number === pullRequest.number) return ok(recorded);
+    }
     const reviewRoot = this.db.campaignRootForMember(session.id);
     if (reviewRoot && campaignRepositoryOutsideLimit(this.db.getSession(reviewRoot)?.orchestratorPolicy, pullRequest.repository)) {
       return fail(`The owner's first message limited this campaign to other repositories, so ${pullRequest.repository} gets no campaign review.`, 409);
@@ -11884,6 +12103,33 @@ export class SessionsService {
       return fail(`The ${label} reviewer is unavailable on this session's runner${why ? `: ${why}` : ""}.`, 409);
     }
     if (!this.hub.isRunnerOnline(session.runnerId)) return fail("this session's runner is offline; request the review again once it reconnects", 409);
+    // A downgrade to pre-run peers must never turn an exhausted round into an untracked full review.
+    if (!runnerSupportsProtocol(runner?.protocolVersion, "reviewRuns")) {
+      const run = this.db.reviewSessions.history(session.id, pullRequest);
+      if (!run.lastAttempt?.valid && run.consumedInLastRound >= run.attemptsPerRound) {
+        return capabilityFail(runnerCapabilityRequirementError(runner?.protocolVersion, "reviewAttemptRecovery", "review attempt recovery"));
+      }
+    }
+    if (recoveryId !== undefined) {
+      const unsupported = this.capabilityFailure(session.runnerId, "reviewAttemptRecovery", "owner-authorized review attempt recovery");
+      if (unsupported) return unsupported;
+      const decision = this.db.workflowDecisionByOccurrence(recoveryId);
+      const target = decision?.resourceSnapshot;
+      if (!decision || decision.sessionId !== session.id || target?.category !== "review_attempt_recovery" ||
+          target.repository !== pullRequest.repository || target.pullRequest !== pullRequest.number || target.headSha !== request.headSha) {
+        return fail("Review attempt recovery does not match this requester, PR and head.", 409);
+      }
+      if (!canAccess(decision.controllingSessionId)) return fail("review recovery controller not found", 404);
+      if (decision.status === "approved" && !this.currentReviewRecovery(session, decision)) {
+        if (!this.db.reviewSessions.activeFor(session.id, pullRequest)) {
+          this.revokeWorkflowDecision(decision, { reason: "consume_refused_stale", triggeredBy: { kind: "agent", id: session.id } });
+        }
+        return fail("The review recovery is stale or another review is active.", 409);
+      }
+      if (decision.status !== "approved") {
+        return fail("Review attempt recovery needs a current, unspent owner approval.", 409);
+      }
+    }
     const concurrentReviews = runnerSupportsProtocol(runner?.protocolVersion, "parallelWorktreeReviews");
     const active = this.db.reviewSessions.activeFor(session.id, concurrentReviews ? pullRequest : undefined);
     if (active) return fail(`This session already has an active review session (${active}); wait for it, or cancel it with cancel_review_session.`, 409);
@@ -11913,6 +12159,19 @@ export class SessionsService {
     // #3369: a runner that plans review runs gets the run's history; an older one reviews in full.
     if (runnerSupportsProtocol(runner?.protocolVersion, "reviewRuns")) {
       policy.history = this.db.reviewSessions.history(session.id, policy.pullRequest, request.headSha, true, configured?.configuration.roundBudget);
+      const history = policy.history;
+      if (recoveryId && history.lastAttempt) {
+        if (history.lastValid?.headSha === request.headSha && !request.fullReason) {
+          return fail("Recovering a full review on an unchanged head requires fullReason. The approval remains unspent.", 409);
+        }
+        history.recovery = { epoch: history.epoch, round: history.lastAttempt.round,
+          headSha: request.headSha, attempt: history.lastAttempt.attempt + 1 };
+      } else if (history.lastAttempt?.headSha === request.headSha && !history.lastAttempt.valid &&
+          history.consumedInLastRound >= history.attemptsPerRound) {
+        const unsupported = this.capabilityFailure(session.runnerId, "reviewAttemptRecovery", "owner-authorized review attempt recovery");
+        if (unsupported) return unsupported;
+        return fail("This round has used both counted attempts. After fixing the cause, request review_attempt_recovery for the last counted failure. If already retried, stop.", 409);
+      }
       // #4075: a runner that proves base merges plans them outside the budget; older ones never do.
       if (runnerSupportsProtocol(runner?.protocolVersion, "reviewBaseMergeRounds")) policy.history.baseMergeRounds = true;
       if (policy.history.postUpvoteExtension && !runnerSupportsProtocol(runner?.protocolVersion, "postUpvoteReviewExtensions")) {
@@ -11955,7 +12214,13 @@ export class SessionsService {
         ...(configured?.configuration.model ? { model: configured.configuration.model } : {}),
         ...(costBudgetUsd !== undefined ? { costBudgetUsd } : {}),
       },
-    }, undefined, this.db.sessionScope(session.id) ?? undefined, true, false, true, { review: { policy } });
+    }, undefined, this.db.sessionScope(session.id) ?? undefined, true, false, true, { review: { policy, recoveryId } });
+    // Delivery can fail after the creation transaction has already spent the approval.
+    const consumed = recoveryId && this.db.workflowDecisionByOccurrence(recoveryId);
+    if (consumed && consumed.status === "consumed") {
+      this.retireResumeConsumedByRequester(consumed, Date.now());
+      this.recordWorkflowDecisionAudit(consumed, "consumed", { kind: "agent", id: session.id }, Date.now());
+    }
     if (!created.ok || !created.data) return failAs(created, "the review session could not be created");
     this.hub.sessionChangedById(session.id);
     this.log.info(JSON.stringify({ event: "review_session_requested", sessionId: session.id, reviewSessionId: created.data.id,
@@ -12629,7 +12894,7 @@ export class SessionsService {
   }
 
   private campaignBudgetConfigError(session: SessionView, config?: SessionConfig, driver = session.driver,
-    placement?: Pick<SessionView, "runnerId" | "workspaceId">): CampaignRefusal | null {
+    placement?: Pick<SessionView, "runnerId" | "workspaceId">, trailsHumanScope = false): CampaignRefusal | null {
     const rootId = this.db.campaignBudgets.governingRoot(session.id);
     if (!rootId) return null;
     const view = this.db.campaignBudgets.view(rootId)!;
@@ -12652,7 +12917,7 @@ export class SessionsService {
         return "scheduled campaign allowance requires its approved limits";
       }
     } else {
-      if (!controller || control?.mode !== "full_control" || !campaignBoundaryCurrent(controller)) return "campaign allowance boundary is stale or revoked";
+      if (!controller || control?.mode !== "full_control" || !trailsHumanScope && !campaignBoundaryCurrent(controller)) return "campaign allowance boundary is stale or revoked";
       const preflight = campaignAuthorityPreflight(control, driver, this.db.getRunner(session.runnerId)?.protocolVersion,
         this.pacedVideoInstallationContract(session.runnerId, session.agentId),
         driver === "acp" && this.db.campaignAntigravityRequester(session.id, controller.id));
@@ -12664,9 +12929,16 @@ export class SessionsService {
       return "required native reviewer capability/profile is unavailable; protected dispatch refused";
     }
     const allocation = this.db.campaignBudgets.allocation(session.id)!;
-    if (config?.costBudgetUsd !== undefined && (config.costBudgetUsd <= 0 || allocation.costUsd !== undefined && config.costBudgetUsd !== allocation.costUsd) ||
-        config?.maxToolCalls !== undefined && (config.maxToolCalls <= 0 || allocation.toolCalls !== undefined && config.maxToolCalls !== allocation.toolCalls) ||
-        config?.costCheckpointsUsd !== undefined) return "campaign allocations cannot be changed through session configuration; use allocate_campaign_budget within the human envelope";
+    if (config?.costBudgetUsd !== undefined && allocation.costUsd !== undefined && config.costBudgetUsd !== allocation.costUsd ||
+        config?.maxToolCalls !== undefined && allocation.toolCalls !== undefined && config.maxToolCalls !== allocation.toolCalls) {
+      return CAMPAIGN_ALLOCATION_CONFIG_REFUSAL;
+    }
+    if (config?.costBudgetUsd !== undefined && config.costBudgetUsd <= 0 || config?.maxToolCalls !== undefined && config.maxToolCalls <= 0) {
+      return "A session under a campaign allocation keeps its cost and tool-call limits: they can be changed, but not cleared.";
+    }
+    if (config?.costCheckpointsUsd !== undefined) {
+      return "Cost checkpoints can't be changed while the session is under a campaign allocation.";
+    }
     const model = config?.model ?? session.model ?? undefined;
     const costProtected = view.authority.costUsd !== undefined;
     if (session.parentSessionId && !session.adopted) {
@@ -13175,7 +13447,7 @@ export class SessionsService {
     ))) {
       return fallback("This Session or Orchestrator runner cannot attest complete video-frame review.");
     }
-    if (video.length !== 1 || normalized.data.evidence.length + 15 > 32) {
+    if (video.length !== 1 || normalized.data.evidence.length + 15 > UI_EVIDENCE_DECISION_MAX_ITEMS) {
       return fallback("Only one short video with at most 16 complete frames can be delegated in one decision.");
     }
     const item = video[0]!;
@@ -13214,7 +13486,7 @@ export class SessionsService {
           retainedSource.sha256 !== source.sha256 || retainedSource.kind !== "video") {
         return fallback("The source video was removed while its frames were being derived.");
       }
-      if (normalized.data.evidence.length - 1 + decoded.frames.length > 32) {
+      if (normalized.data.evidence.length - 1 + decoded.frames.length > UI_EVIDENCE_DECISION_MAX_ITEMS) {
         return fallback("This video has too many complete frames for one UI evidence decision.");
       }
       const frames = decoded.frames.map((frame) => {
@@ -16180,6 +16452,21 @@ export class SessionsService {
     const unrenderable = normalized.data.category === "ui_evidence_approval"
       ? normalized.data.evidence.findIndex(unrenderableEvidenceArtifact) : -1;
     if (unrenderable >= 0) return fail(unrenderableEvidenceRefusal(unrenderable), 400);
+    // A link nobody can open cannot be reviewed (#1329). Judged by this server's clock and for new
+    // requests only: repeating a stored request still returns its decision after a link expired.
+    const evidence = normalized.data.category === "ui_evidence_approval" ? normalized.data.evidence : [];
+    const [unusable] = unavailableEvidence(evidence, Date.now());
+    if (unusable && !this.db.workflowDecisionByRequestId(sessionId, request.requestId)) {
+      return fail(`evidence item ${evidence.findIndex((item) => item.evidenceId === unusable.evidenceId) + 1}: uri ` +
+        `${EVIDENCE_LINK_PROBLEM_TEXT[unusable.reason]}. Attach the capture as a Session artifact, or use a signed link ` +
+        "that has not expired", 400);
+    }
+    // Records leave out a signed link's query, which they find by reading the link in text (#1329).
+    const unreadable = evidence.findIndex((item) => item.uri !== undefined && signedLinkHasRawCharacter(item.uri));
+    if (unreadable >= 0 && !this.db.workflowDecisionByRequestId(sessionId, request.requestId)) {
+      return fail(`evidence item ${unreadable + 1}: uri is a signed link, so it must be percent-encoded, without raw ` +
+        "whitespace, control characters, quotes, angle brackets, backticks or backslashes", 400);
+    }
     const child = this.db.getSession(sessionId);
     if (!child) return fail("session not found", 404);
     if (isTerminal(child.status)) {
@@ -16273,6 +16560,20 @@ export class SessionsService {
     }
     if (!canAccess(child.id) || !canAccess(controller.session.id)) {
       return fail("workflow decision controller is outside the current audience", 404);
+    }
+    if (normalized.data.category === "review_attempt_recovery") {
+      const target = normalized.data;
+      for (const peer of [child, controller.session]) {
+        const incompatible = this.capabilityFailure(peer.runnerId, "reviewAttemptRecovery", "owner-authorized review attempt recovery");
+        if (incompatible) return incompatible;
+      }
+      const key = `review_attempt_recovery:${target.lastReviewSessionId}`;
+      if (request.resourceKey !== key) return fail(`resourceKey must be ${key}`, 400);
+      // A request replay hashes the facts as originally admitted, even after the grant was spent.
+      const prior = this.db.workflowDecisionByRequestId(sessionId, request.requestId)?.resourceSnapshot;
+      const failures = prior?.category === target.category ? prior.failures : this.db.reviewSessions.recoveryFailures(child.id, target);
+      if (!failures) return fail("Recovery requires two counted invalid attempts in the current round and no prior recovery. Stop if the retry failed.", 409);
+      target.failures = failures;
     }
     if (isChildQuestionSnapshot(normalized.data)) {
       for (const session of [child, controller.session]) {
@@ -16573,6 +16874,120 @@ export class SessionsService {
     const replay = normalized.ok && normalized.data && existing.category === normalized.data.category &&
       existing.resourceKey === request!.resourceKey && existing.resourceDigest === workflowDecisionResourceDigest(normalized.data);
     return replay ? null : { message: "requestId was already used for different workflow decision content", status: 409 };
+  }
+
+  private administrationAllowed(root: SessionView, target: SshTarget, delegate?: string) {
+    const actors = [root];
+    if (delegate) {
+      const child = this.db.getSession(delegate, { includeCampaignProjection: false });
+      if (!child || child.parentSessionId !== root.id || isTerminal(child.status) ||
+          !this.workflowDecisionRelationship(root.id, delegate) ||
+          !runnerSupportsProtocol(this.db.getRunner(child.runnerId)?.protocolVersion, "runnerAdministration")) return false;
+      actors.push(child);
+    }
+    const policies = this.governancePolicies().filter(policy => policy.enabled && policy.effect === "deny");
+    if (!policies.length) return true;
+    const counts = new Map(actors.map(actor => [actor.id, this.db.countToolCalls(actor.id)]));
+    return actors.every(actor => [target, ...(target.jump ? [target.jump] : [])].every(endpoint =>
+      [endpoint.host, "ssh://" + endpoint.host + ":" + endpoint.port].every(network =>
+        ["request_owner_operation", "execute_workflow_decision", "wollipog.request_owner_operation", "wollipog.execute_workflow_decision", "ssh"].every(toolName =>
+          evaluateApprovalPolicies({
+            scope: { ...approvalScope(actor, {}), runnerId: root.runnerId, network, toolName },
+            status: actor.status, costUsd: actor.costUsd, toolCallCount: counts.get(actor.id)!,
+            escalated: true,
+          }, policies).effect !== "deny"))));
+  }
+
+  private planAdministration(root: SessionView, slot: number, expiresAt: number, plan: AdministrationPlan, delegate?: string,
+    executorId?: string) {
+    const control = root.orchestratorPolicy?.control;
+    if (control?.mode !== "full_control" || !campaignBoundaryCurrent(root) ||
+        !this.db.campaignOwnerUser(root.id, control.boundary.authorizedByUserId)) return null;
+    const { authorizedByUserId, revision, repository } = control.boundary;
+    if (this.db.getRunner(root.runnerId)?.os !== "linux") return null;
+    const result = administrationOperation({ ownerId: authorizedByUserId, boundaryRevision: revision,
+      repository, sessionId: root.id, runnerId: root.runnerId }, slot, expiresAt, plan, delegate);
+    // Bind the delegate in every snapshot. Require its live authority at proposal
+    // and when it executes, independently of the root's right to execute.
+    return result && this.administrationAllowed(root, result.operation.administration!.target,
+      executorId === root.id ? undefined : delegate) ? result : null;
+  }
+
+  async requestAdministration(sessionId: string, body: Record<string, unknown>, canAccess: (id: string) => boolean):
+    Promise<ServiceResult<WorkflowDecisionView>> {
+    const root = this.ownerDecisionRoot(this.db.getSession(sessionId));
+    if (!root.ok || !root.data) return failAs(root);
+    const unsupported = this.capabilityFailure(root.data.runnerId, "runnerAdministration", "runner SSH administration");
+    if (unsupported) return unsupported;
+    const { slot, nonce, plan, delegate, reconcile } = body;
+    if (Object.keys(body).some(k => !["slot", "nonce", "plan", "delegate", "reconcile"].includes(k)) ||
+        typeof slot !== "number" || !Number.isSafeInteger(slot) || slot < 1 ||
+        typeof nonce !== "number" || !Number.isSafeInteger(nonce) || nonce < 1 ||
+        (delegate !== undefined && (typeof delegate !== "string" || !/^[a-zA-Z0-9_-]{1,128}$/u.test(delegate))) ||
+        !administrationPlan(plan) || (reconcile !== undefined && (reconcile !== true || delegate || plan.mode !== "inspect" || plan.uses !== 1))) {
+      return fail("Supply a slot, nonce and bounded plan. For reconciliation use one inspection without a delegate.", 400);
+    }
+    const requestId = "runner-ssh:" + nonce;
+    const previous = this.db.workflowDecisionByRequestId(sessionId, requestId);
+    if (previous) {
+      const snapshot = previous.resourceSnapshot;
+      const op = snapshot.category === "owner_decision" ? snapshot.operation : undefined;
+      return op?.slot === slot && (reconcile ? !!op.reconcile : !op.reconcile &&
+        isDeepStrictEqual(op.administration?.plan, plan) && op.administration?.delegate === delegate)
+        ? ok(previous) : fail("This nonce already identifies another request.", 409);
+    }
+    const expiresAt = Date.now() + OWNER_OPERATION_TTL;
+    const proposed = this.planAdministration(root.data, slot, expiresAt, plan, delegate);
+    if (!proposed) return fail("Runner SSH administration unavailable. Check the Linux runner, target slot, access level, delegate and governance policy.", 403);
+    let screen: CredentialScreenFact | undefined;
+    if (plan.mode === "script") {
+      // Screen all session-supplied text separately from the trusted SSH identity reference.
+      const form = { question: "Review a remote administration script for use with an existing identity.",
+        material: [plan.script, plan.diff, plan.effects, plan.risks, plan.verification, plan.rollback].join("\n"), options: [] };
+      if (credentialFormFloor(form)) return fail("Credential material is not permitted.", 403);
+      const fact = await this.screenCredentialText(root.data, sessionId, "owner_decision", requestId, ownerDecisionScreenData(form));
+      if (fact?.state !== "discusses") return fail("The credential screen did not clear the script. Nothing was requested.", 403);
+      screen = fact;
+      const current = this.ownerDecisionRoot(this.db.getSession(sessionId));
+      if (!current.data || !isDeepStrictEqual(this.planAdministration(current.data, slot, expiresAt, plan, delegate), proposed) ||
+          Date.now() >= expiresAt) return fail("Campaign or administration authority changed during screening.", 409);
+    }
+    const hold = this.db.ownerOperationHold(proposed.target);
+    if (hold && (hold.operation.ownerId !== proposed.operation.ownerId ||
+        hold.operation.administration?.repository !== proposed.operation.administration?.repository)) {
+      return fail("This target is unavailable. Check with the operator.", 409);
+    }
+    if (hold && !reconcile) return fail("Outcome uncertain. Request owner reconciliation before another attempt.", 409);
+    if (reconcile && (!hold || Date.now() - hold.startedAt < 60_000)) return fail("No eligible uncertain attempt.", 409);
+    const { operation, ...card } = operationCard(hold ? { ...hold.operation, slot, reconcile: hold.id,
+      expiresAt, boundaryRevision: proposed.operation.boundaryRevision } : proposed.operation);
+    return this.createWorkflowDecision(sessionId, { requestId, resourceKey: "host-operation:" + proposed.target,
+      resourceSnapshot: card }, canAccess, { trustedOwnerDecision: true, ownerOperation: operation, credentialScreen: screen });
+  }
+
+  revokeAdministration(sessionId: string, occurrenceId: string, userId: string) {
+    const d = this.db.workflowDecisionByOccurrence(occurrenceId);
+    if (!d || d.sessionId !== sessionId || d.resourceSnapshot.category !== "owner_decision" ||
+        !d.resourceSnapshot.operation?.administration || d.resourceSnapshot.operation.ownerId !== userId ||
+        !this.db.campaignOwnerUser(sessionId, userId)) return fail("Owner operation not found.", 404);
+    if (d.status !== "approved" && d.status !== "pending") return fail("Operation already settled.", 409);
+    this.revokeWorkflowDecision(d, { reason: "authority_superseded", triggeredBy: { kind: "human", id: userId } },
+      false, "The owner revoked runner administration.");
+    return this.workflowDecision(sessionId, occurrenceId);
+  }
+
+  private async dispatchAdministration(op: OwnerOperation) {
+    const { sessionId, target, plan, repository } = op.administration!;
+    const requestId = "admin_" + randomUUID();
+    const response = await this.hub.requestFromRunner(target.runnerId, requestId, {
+      type: "owner_administration", sessionId, requestId, ownerId: op.ownerId, repository, target, plan, expiresAt: op.expiresAt,
+    }, 55_000);
+    if (response.type === "owner_administration_result" && response.requestId === requestId && response.sessionId === sessionId) {
+      if (response.notStarted !== undefined) {
+        return response.notStarted === true && response.report === undefined ? "not_started" as const : undefined;
+      }
+      return administrationReport(response.report);
+    }
   }
 
   private planOwnerOperation(root: SessionView, slot: number, expiresAt: number) {
@@ -17532,11 +17947,28 @@ export class SessionsService {
     if (resolution?.delegatedImageReview !== undefined && authority !== "orchestrator" && !internal?.assistantDelegation) {
       return fail("Delegated image approval requires the Orchestrator or a granted Assistant thread", 403);
     }
+    if (decision.resourceSnapshot.category === "review_attempt_recovery") {
+      if (internal?.assistantDelegation || authority !== "human" || actor.kind !== "human" || !actor.id ||
+          !this.db.campaignOwnerUser(parentSessionId, actor.id)) return fail("Only the owner can decide review attempt recovery.", 403);
+      if (resolution?.outcome === "approve" && !this.currentReviewRecovery(currentChild, decision)) {
+        this.revokeWorkflowDecision(decision, { reason: "approval_refused_precondition", triggeredBy: actor });
+        return fail("The review attempt recovery is stale or spent.", 409);
+      }
+    }
     if (decision.resourceSnapshot.category === "review_round_extension" && resolution?.outcome === "approve") {
       const refused = this.reviewRoundExtensionRefusal(currentChild, decision.resourceKey, decision.resourceSnapshot);
       if (refused) {
         this.revokeWorkflowDecision(decision, { reason: "approval_refused_precondition", triggeredBy: actor });
         return fail(refused, 409);
+      }
+    }
+    // Judged again at this moment (#1329): a link can expire after the request, or after the card was
+    // last drawn. The decision stays pending, and Deny never waits on evidence.
+    if (decision.resourceSnapshot.category === "ui_evidence_approval" && resolution?.outcome === "approve") {
+      const [unusable] = unavailableEvidence(decision.resourceSnapshot.evidence, Date.now());
+      if (unusable) {
+        return fail(`Evidence ${decisionLiteral(unusable.evidenceId)}: its link ${EVIDENCE_LINK_PROBLEM_TEXT[unusable.reason]}. ` +
+          "Deny this request and ask for a new capture", 409);
       }
     }
     const checked = this.validateWorkflowDecisionResolution(decision, resolution);
@@ -17787,6 +18219,8 @@ export class SessionsService {
         ...internal.assistantDelegation, resolvedAt: now,
         outcome: normalizedResolution.outcome === "deny" ? "denied" : "approved",
       },
+      decision.resourceSnapshot.category === "ui_evidence_approval" && normalizedResolution.outcome === "deny"
+        ? unavailableEvidence(decision.resourceSnapshot.evidence, now) : undefined,
     );
     let resolved: WorkflowDecisionView | null;
     try {
@@ -17840,6 +18274,7 @@ export class SessionsService {
     if (decision.category === "automation_creation") return fail("use execute_automation_creation to consume and create the approved automation atomically", 403);
     if (decision.category === "location_switch") return fail("use execute_location_switch to carry out the exact Location its owner chose", 403);
     if (decision.category === "campaign_repository_addition") return fail("use execute_campaign_repository_addition to carry out the exact Location the campaign's owner approved", 403);
+    if (decision.category === "review_attempt_recovery") return fail("Only request_review_session can spend a review attempt recovery.", 403);
     if (decision.category === "campaign_recovery") return fail("Wollipog delivers and consumes the exact recovery automatically.", 403);
     if (decision.category === "issue_closure") return fail("use close_github_issue to consume and execute the exact approved closure", 403);
     if (decision.category === "campaign_follow_up_admission") {
@@ -18234,7 +18669,11 @@ export class SessionsService {
     canAccess: (sessionId: string) => boolean = () => true,
   ): Promise<ServiceResult<WorkflowDecisionView>> {
     const decision = this.db.workflowDecisionByOccurrence(occurrenceId);
-    if (!decision || decision.sessionId !== sessionId || !canAccess(sessionId)) return fail("workflow decision not found", 404);
+    const callerId = sessionId;
+    const ownerOp = decision?.resourceSnapshot.category === "owner_decision" ? decision.resourceSnapshot.operation : undefined;
+    const delegated = ownerOp?.administration?.delegate === callerId && !ownerOp.reconcile;
+    if (delegated && decision) sessionId = decision.sessionId;
+    if (!decision || decision.sessionId !== sessionId || !canAccess(callerId)) return fail("workflow decision not found", 404);
     const snapshot = decision.resourceSnapshot;
     if (snapshot.category === "owner_decision" && snapshot.operation) {
       const root = this.ownerDecisionRoot(this.db.getSession(sessionId));
@@ -18243,8 +18682,15 @@ export class SessionsService {
       if (unsupported) return unsupported;
       const op = snapshot.operation;
       const policy = root.data.parentControlPolicy;
-      const plan = this.planOwnerOperation(root.data, op.slot, op.expiresAt);
-      if (process.platform !== "linux" || !plan || !policy || decision.controllingSessionId !== sessionId || decision.status !== "approved" ||
+      const admin = op.administration;
+      const legacy = admin ? null : this.planOwnerOperation(root.data, op.slot, op.expiresAt);
+      const plan = admin ? this.planAdministration(root.data, op.slot, op.expiresAt,
+        op.reconcile ? { mode: "inspect", uses: 1 } : admin.plan, op.reconcile ? undefined : admin.delegate, callerId) : legacy;
+      if (admin) {
+        const missing = this.capabilityFailure(root.data.runnerId, "runnerAdministration", "runner SSH administration");
+        if (missing) return missing;
+      }
+      if ((!admin && process.platform !== "linux") || !plan || !policy || decision.controllingSessionId !== sessionId || decision.status !== "approved" ||
           decision.authority !== "human" || decision.selectedOptionId !== "confirm" || decision.assistantDelegation ||
           policy.revision !== decision.policyRevision || !this.workflowDecisionAuthorityCurrent(root.data, policy, decision) ||
           request?.resourceDigest !== decision.resourceDigest || Object.keys(request).length !== 1 || Date.now() >= op.expiresAt) {
@@ -18253,16 +18699,33 @@ export class SessionsService {
       const held = this.db.ownerOperationHold(plan.target);
       const current = held ? { ...held.operation, slot: op.slot, reconcile: held.id,
         expiresAt: op.expiresAt, boundaryRevision: plan.operation.boundaryRevision } : plan.operation;
-      if (current.ownerId !== plan.operation.ownerId || !isDeepStrictEqual(operationCard(current), snapshot) ||
+      if (current.ownerId !== plan.operation.ownerId || current.administration?.repository !== plan.operation.administration?.repository || !isDeepStrictEqual(operationCard(current), snapshot) ||
           workflowDecisionResourceDigest(snapshot) !== decision.resourceDigest) {
         return fail("Operation or reconciliation state changed. Request a new decision.", 409);
       }
-      const consumed = this.db.claimOwnerOperation(occurrenceId, plan.target, op);
-      if (!consumed) return fail("Owner operation expired, changed or already consumed.", 409);
-      this.recordWorkflowDecisionAudit(consumed, "consumed", { kind: "agent", id: sessionId }, Date.now());
-      if (!op.reconcile && await plan.execute().catch(() => false)) this.db.completeOwnerOperation(occurrenceId);
+      const claimed = this.db.claimOwnerOperation(occurrenceId, plan.target, op);
+      if (!claimed) return fail("Owner operation expired, changed or already consumed.", 409);
+      if (claimed.status === "consumed") {
+        this.recordWorkflowDecisionAudit(claimed, "consumed", { kind: "agent", id: callerId }, Date.now());
+      }
+      if (!op.reconcile && admin) {
+        const result = await this.dispatchAdministration(op).catch(() => undefined);
+        if (result) {
+          const retired = this.db.completeOwnerOperation(occurrenceId, result);
+          if (retired) this.recordWorkflowDecisionAudit(retired, "consumed", { kind: "agent", id: callerId }, Date.now());
+        }
+      } else if (!op.reconcile && legacy && await legacy.execute().catch(() => false)) {
+        this.db.completeOwnerOperation(occurrenceId);
+      }
       this.hub.sessionChangedById(sessionId);
-      return this.workflowDecision(sessionId, occurrenceId);
+      const completed = this.workflowDecision(sessionId, occurrenceId);
+      if (delegated && completed.data) {
+        const child = this.db.getSession(callerId, { includeCampaignProjection: false });
+        if (!child || child.parentSessionId !== sessionId || isTerminal(child.status) || !canAccess(callerId)) {
+          return fail("Delegation ended. The Orchestrator can check the result.", 403);
+        }
+      }
+      return completed;
     }
     if (snapshot.category !== "merged_branch_deletion" && snapshot.category !== "pr_merge" &&
         snapshot.category !== "follow_up_issue_publication" && snapshot.category !== "ci_rerun" &&
@@ -18662,7 +19125,7 @@ export class SessionsService {
         if (snapshot.category === "pr_merge" && outcome === "already_merged") {
           consumed = latest.actionAdmission
             ? this.consumeForgeAttestedMerge(latest, snapshot, { forgeHeadSha: snapshot.headSha })
-            : this.db.consumeWorkflowDecision(occurrenceId, now);
+            : this.db.consumeForgeMergedWorkflowDecision(occurrenceId, snapshot, now);
           if (consumed && !latest.actionAdmission) this.recordWorkflowDecisionAudit(consumed, "consumed", actor, now);
         } else if (snapshot.category === "pr_merge" && latest.actionAdmission) {
           // One enqueue per occurrence; a later re-approved enqueue of the same head is its own action.
@@ -18959,10 +19422,14 @@ export class SessionsService {
           observation.mergedAt <= decision.resolvedAt) {
         return fail("the forge must prove that the approved head merged after the approval", 409);
       }
+      if (observation.addressUnknown) {
+        return fail("GitLab's own address for this merge request is needed to tell which merge it is; update the campaign's runner, then reconcile again", 409);
+      }
       if (!this.mergeSettlementAuthority(decision, true, canAccess)) {
         return fail("workflow decision authority or ancestry changed during reconciliation", 409);
       }
-      const consumed = this.consumeForgeAttestedMerge(decision, normalized.data, { forgeHeadSha: observation.headSha }, true);
+      const consumed = this.consumeForgeAttestedMerge(decision, normalized.data,
+        { forgeHeadSha: observation.headSha, webUrl: observation.webUrl }, true);
       if (!consumed) return fail("workflow action proof was already used or the decision changed", 409);
       this.retireResumeConsumedByRequester(consumed, Date.now());
       return ok(this.withMergeReviewEvidence(consumed));
@@ -18979,7 +19446,7 @@ export class SessionsService {
         consumed = this.consumeForgeAttestedMerge(decision, normalized.data, proven.data!);
       } else {
         const now = Date.now();
-        consumed = this.db.consumeWorkflowDecision(occurrenceId, now);
+        consumed = this.db.consumeForgeMergedWorkflowDecision(occurrenceId, normalized.data, now);
         if (consumed) {
           this.recordWorkflowDecisionAudit(consumed, "consumed", { kind: "system", id: "workflow-decision-action-reconciliation" }, now);
           this.hub.sessionChangedById(sessionId);
@@ -19359,6 +19826,8 @@ export class SessionsService {
   }
 
   private directOwnerSelfControlled(session: SessionView, category: WorkflowDecisionCategory): boolean {
+    if (category === "review_attempt_recovery") return this.decisionControllerRoot(session) === "none" &&
+      !this.db.reviewSessions.isReviewSession(session.id);
     if (this.standaloneDirectOwnerSession(session)) {
       return category === "pr_merge" || category === "merged_branch_deletion" ||
         category === "follow_up_issue_publication" || category === "ui_evidence_approval" ||
@@ -19672,6 +20141,9 @@ export class SessionsService {
       decision.actionAdmission?.kind === "pr_merge_enqueue" && superseded !== undefined;
     if (superseded && !recordingSupersededMerge &&
         this.approvedPersonalRule(controller.id, decision.category, superseded.rule) !== superseded.occurrenceId) return false;
+    if (decision.category === "review_attempt_recovery") return decision.authority === "human" &&
+      decision.policyRevision === policy.revision && [controller.runnerId, this.db.getSession(decision.sessionId)?.runnerId]
+        .every(id => id && runnerSupportsProtocol(this.db.getRunner(id)?.protocolVersion, "reviewAttemptRecovery"));
     if (decision.category === "campaign_recovery") return decision.authority === "human" &&
       decision.controllingSessionId === decision.sessionId && decision.policyRevision === policy.revision;
     if (decision.category === "automation_creation" || decision.category === "location_switch" ||
@@ -20587,24 +21059,29 @@ export class SessionsService {
       campaign_issue_scope: "Campaign Issue Scope Approval Required",
       campaign_follow_up_admission: "Follow-Up Approval Required",
       ui_evidence_approval: "UI Evidence Approval Required",
+      review_attempt_recovery: "Review Attempt Recovery Approval Required",
       review_round_extension: "Review Round Extension Approval Required",
       owner_decision: "Owner Decision Required",
       location_switch: "Location Switch Approval Required",
       campaign_repository_addition: "Add Repository to Campaign Approval Required",
       campaign_recovery: "Campaign Recovery Approval Required",
     };
+    const oneAction = oneActionApprovalOption(snapshot);
     const options = snapshot.category === "owner_decision" && snapshot.ruleDelegation
       ? snapshot.options.map((option) => ({ optionId: option.optionId, name: option.label,
           kind: option.optionId === "keep" ? "reject_once" as const : "allow_once" as const }))
       : snapshot.category === "implementation_question" || snapshot.category === "owner_decision" ||
         snapshot.category === "location_switch"
       ? [
-          ...snapshot.options.map((option) => ({
-            optionId: option.optionId,
-            name: option.label,
-            description: option.description,
-            kind: "allow_once" as const,
-          })),
+          // A one-action approval (#5377) is approved or declined, never chosen: its button says
+          // Approve and the agent's label and description are read in the card's body.
+          ...(oneAction ? [{ optionId: oneAction.optionId, name: ONE_ACTION_APPROVE_LABEL, kind: "allow_once" as const }]
+            : snapshot.options.map((option) => ({
+              optionId: option.optionId,
+              name: option.label,
+              description: option.description,
+              kind: "allow_once" as const,
+            }))),
           // Declining a Location switch keeps the session where it is (#4138).
           // An Owner Question (#4270) grants nothing to refuse: the owner may only dismiss it unanswered.
           { optionId: "__workflow_deny__", name: snapshot.category === "location_switch" ? "Stay Here"
@@ -21467,7 +21944,13 @@ export class SessionsService {
     const campaign = this.db.campaignAncestryRoot(decision.sessionId);
     if (typeof campaign !== "object" || !campaign.hasPolicy || !this.campaignForgeReadNow) return undefined;
     const results = await this.campaignForgeReadNow(campaign.id, [ref]);
-    return results?.find((result) => forgeRefKey(result.ref) === forgeRefKey(ref))?.observation;
+    const observation = results?.find((result) => forgeRefKey(result.ref) === forgeRefKey(ref))?.observation;
+    if (!observation) return undefined;
+    const webUrl = observation.forge === "gitlab" ? observation.webUrl : undefined;
+    // Only a merge has an address to claim: a closed or moved request is a final answer without one.
+    const approvedHeadMerged = observation.state === "merged" && observation.headSha === snapshot.headSha;
+    return { state: observation.state, headSha: observation.headSha, mergedAt: observation.mergedAt, webUrl,
+      addressUnknown: approvedHeadMerged && forgeMergeAddressUnknown({ ...snapshot, webUrl }) };
   }
 
   /** Retry a stopped child's read only. The next attempt and deadline survive a restart. */
@@ -21489,11 +21972,11 @@ export class SessionsService {
       }
       this.forgeMergeSettlements.add(occurrenceId);
       attempts.push(this.readMergeSettlementObservation(decision, snapshot).then((observation) => {
-        if (!observation) return;
+        if (!observation || observation.addressUnknown) return;
         if (observation.state !== "open" || observation.headSha !== snapshot.headSha) {
           if (Date.now() < expiresAt && observation.state === "merged" && observation.headSha === snapshot.headSha &&
               this.mergeSettlementAuthority(decision, false)) {
-            this.consumeForgeAttestedMerge(decision, snapshot, { forgeHeadSha: observation.headSha });
+            this.consumeForgeAttestedMerge(decision, snapshot, { forgeHeadSha: observation.headSha, webUrl: observation.webUrl });
           }
           this.db.finishLifecycleMergeCheck(occurrenceId);
         }
@@ -21520,7 +22003,7 @@ export class SessionsService {
     child: SessionView,
     decision: WorkflowDecisionView,
     snapshot: Extract<WorkflowDecisionResourceSnapshot, { category: "pr_merge" }>,
-  ): Promise<ServiceResult<{ forgeHeadSha: string }>> {
+  ): Promise<ServiceResult<{ forgeHeadSha: string; webUrl?: string }>> {
     const admission = decision.actionAdmission;
     const command = canonicalPrMergeEnqueueCommand(snapshot);
     const wollipogQueued = this.wollipogMayHaveEnqueued(decision);
@@ -21589,7 +22072,8 @@ export class SessionsService {
         proof.forgeHeadSha !== snapshot.headSha) {
       return fail(proof.error ?? "forge did not prove the exact approved head was merged", 409);
     }
-    return ok({ forgeHeadSha: proof.forgeHeadSha });
+    // The runner accepts only a forge answer that carries exactly this address.
+    return ok({ forgeHeadSha: proof.forgeHeadSha, webUrl: pullRequestUrl });
   }
 
   /** The approving authority must still stand after the forge read. A live reconcile also needs a
@@ -21646,17 +22130,13 @@ export class SessionsService {
   private consumeForgeAttestedMerge(
     decision: WorkflowDecisionView,
     snapshot: Extract<WorkflowDecisionResourceSnapshot, { category: "pr_merge" }>,
-    proof: { forgeHeadSha: string },
+    proof: { forgeHeadSha: string; webUrl?: string },
     externalMerge = false,
   ): WorkflowDecisionView | null {
     // One merged head is one action: the same forge fact cannot settle a second occurrence in any
-    // session.
-    const receiptDigest = auditDigest({
-      transport: "forge",
-      repository: snapshot.repository,
-      pullRequest: snapshot.pullRequest,
-      headSha: proof.forgeHeadSha,
-    })!;
+    // session, however its repository is spelled and whether or not the first session still exists.
+    const forgeMerge = { repository: snapshot.repository, pullRequest: snapshot.pullRequest, headSha: proof.forgeHeadSha,
+      webUrl: proof.webUrl };
     const now = Date.now();
     const child = this.db.getSession(decision.sessionId);
     const reconciled = this.db.consumeReconciledWorkflowDecisionActionWithReceipt(
@@ -21664,9 +22144,9 @@ export class SessionsService {
       decision.occurrenceId,
       decision.actionAdmission?.commandDigest ?? auditDigest({ kind: "pr_merge_enqueue",
         command: canonicalPrMergeEnqueueCommand(snapshot) })!,
-      receiptDigest,
+      forgeMergeReceiptDigest(forgeMerge),
       now,
-      { forgeAttested: true, externalMerge, recoverSuperseded: decision.status === "superseded",
+      { forgeAttested: true, forgeMerge, externalMerge, recoverSuperseded: decision.status === "superseded",
         allowHumanLifecycleRecovery: child !== null && this.antigravityArmedMerge(child, decision) },
     );
     if (!reconciled) return null;
@@ -21783,6 +22263,7 @@ export class SessionsService {
         ...(resolvingRecord && decision.childMessage
           ? { childMessageDigest: auditDigest(decision.childMessage)! }
           : {}),
+        ...(resolvingRecord && decision.evidenceUnavailable ? { evidenceUnavailable: decision.evidenceUnavailable } : {}),
         ...(publicationAuthority ? { publicationAuthority } : {}),
         ...(revocation ? { revocation } : {}),
         ...(outcome === "consumed" && decision.scopeRevokedDecisions ? { revokedDecisions: decision.scopeRevokedDecisions } : {}),
@@ -22194,6 +22675,14 @@ export class SessionsService {
     const answeredByUserId = action === "submit" && actor.kind === "human" && actor.id && !resolvedByParentSessionId
       ? actor.id
       : undefined;
+    // The runner repeats the member on its resolution, so the control plane keeps its own record of
+    // whom it sent for this occurrence and shows nobody the record does not prove (#2605).
+    // An async answer's command targets the recovery id, whatever occurrence the runner's card names.
+    const sentAnswer = action === "submit"
+      ? { sessionId, occurrenceId: pending.async ? pending.recoveryId : pending.occurrenceId, requestId, async: pending.async === true,
+          questions: pending.questions ?? [], userId: answeredByUserId ?? null,
+          ...(!pending.async && pending.recoveryReason === "provider_restart" ? { recoveryId: pending.recoveryId ?? "" } : {}) }
+      : undefined;
 
     if ((pending.async || pending.recoveryReason === "provider_restart") && action === "submit") {
       if (!pending.async && pending.ownerToolUseId) {
@@ -22232,6 +22721,7 @@ export class SessionsService {
           command,
           now,
           recoveredQuestionCommandId(sessionId, requestId, pending.recoveryId),
+          sentAnswer,
         );
         if (staged.disposition === "terminal") {
           return fail(
@@ -22271,6 +22761,7 @@ export class SessionsService {
       return ok(this.db.getSession(sessionId)!);
     }
 
+    const settle = sentAnswer && this.db.questionAnswerers.sendNow(sentAnswer);
     const sent = this.hub.sendToRunner(session.runnerId, {
       type: "answer_question", sessionId, requestId, answers, action,
       ...(pending.occurrenceId ? { occurrenceId: pending.occurrenceId } : {}),
@@ -22279,6 +22770,7 @@ export class SessionsService {
       ...(resolvedByParentSessionId ? { resolvedByParentSessionId } : {}),
       ...(automaticResponse && action === "dismiss" && actor.kind === "system" ? { automaticResponse } : {}),
     });
+    settle?.(sent);
     if (!sent) {
       this.recordGovernanceAudit(session, pending, "resolution", "delivery_failed", actor, Date.now(), {
         content: auditContent,
@@ -24970,7 +25462,9 @@ export class SessionsService {
       if (runnerSeq !== cursor + 1) {
         this.db.observeSessionAttentionEvent(sessionId, payload, now, `runner:${history?.historyEpoch ?? "legacy"}:${runnerSeq}`);
         this.hub.sessionChangedById(sessionId);
-        if (indexedHistory) this.db.reconcileRunnerHistory(sessionId, history.historyEpoch!, runnerSeq);
+        // A runner without indexed history still proves how far its log goes, so nothing sent before the
+        // gap is filled counts as sent into a complete history (#2605).
+        this.db.reconcileRunnerHistory(sessionId, indexedHistory ? history.historyEpoch! : undefined, runnerSeq);
         this.noteLiveContinuationArm(sessionId, payload);
         this.rehydrate.add(sessionId);
         void this.hydrateHistory(sessionId);
@@ -25443,11 +25937,14 @@ export class SessionsService {
       const automatic = questionPolicyAnswers(payload.questions, this.db.listGovernancePolicies(), this.db.sessionPersonalUser(sessionId), session());
       if (automatic) {
         const policySummary = this.questionAnswerSummary(sessionId, payload.questions, automatic.answers);
+        const settle = this.db.questionAnswerers.sendNow({ sessionId, occurrenceId: approval.occurrenceId,
+          requestId: approval.requestId, async: payload.async === true, questions: payload.questions, userId: null });
         const sent = this.hub.sendToRunner(head.runnerId, {
           type: "answer_question", sessionId, requestId: approval.requestId,
           answers: automatic.answers, action: "submit",
           ...(policySummary ? { answerSummary: policySummary } : {}),
         });
+        settle(sent);
         for (const policy of automatic.policies) {
           this.recordGovernanceAudit(session(), approval, "policy_decision", sent ? "answered" : "delivery_failed",
             { kind: "policy", id: policy.policyId }, now, { governancePolicyId: policy.policyId });

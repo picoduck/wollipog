@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
 import { test } from "node:test";
-import fc from "fast-check";
+import * as fc from "fast-check";
 import { JsonRpcPeer } from "../jsonrpc.js";
 import type { AgentProcess } from "../spawn.js";
 import { CodexAppServerDriver } from "./codex-app-server.js";

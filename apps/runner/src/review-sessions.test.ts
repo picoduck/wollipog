@@ -17,7 +17,7 @@ import {
 } from "./review-sessions.js";
 import { configuredSessionWritableGrants, explainSessionWritableRefusal, SessionWritableRootError } from "./review-trust.js";
 import type { SessionMeta } from "./session-store.js";
-import { DiscoveryRecovery, DISCOVERY_RECOVERY_DELAY_MS } from "./discovery-recovery.js";
+import { DiscoveryRecovery, DISCOVERY_RECOVERY_DELAYS_MS } from "./discovery-recovery.js";
 import { probeClaudeCode, applyClaudeAgentEnvironment } from "./discovery/claude-code.js";
 
 const rootUid = statSync("/").uid;
@@ -365,7 +365,7 @@ test("automatic discovery recovery restores review admission without a manual Cl
   };
   await discover();
   assert.deepEqual(f.launcher.capability(agents, "linux")?.reviewers, []);
-  t.mock.timers.tick(DISCOVERY_RECOVERY_DELAY_MS);
+  t.mock.timers.tick(DISCOVERY_RECOVERY_DELAYS_MS[0]);
   await pending;
   assert.deepEqual(f.launcher.capability(agents, "linux")?.reviewers, [{ harness: "claude-code", agentId: "claude" }]);
   t.mock.timers.reset();
@@ -585,6 +585,19 @@ test("prepare reviews an unselected owned worktree without changing selection, a
   assert.equal(await refusal(f.launcher.prepare("s_review", f.policy(), CODEX, "b")),
     "the automatic worktree is no longer registered on this session's expected branch; restore it before requesting a review");
 });
+
+for (const removed of [false, true]) {
+  test(`prepare refuses a selected worktree with a ${removed ? "removed registration" : "switched branch"} while a restart reattaches it`, async (t) => {
+    const f = fixture(t);
+    f.requester.worktreePending = true;
+    const prepared = await f.launcher.prepare("s_review", f.policy(), CODEX, "b");
+    assert.equal(git(prepared.checkout, "rev-parse", "HEAD"), f.head, "one still registered is reviewed");
+    f.launcher.release("s_review");
+    if (removed) git(f.repo, "worktree", "remove", "--force", f.worktree);
+    else git(f.worktree, "switch", "--quiet", "-c", "fix/switched");
+    assert.match(await refusal(f.launcher.prepare("s_review", f.policy(), CODEX, "b")), /no longer registered.*expected branch/);
+  });
+}
 
 test("prepare refuses attached and ambiguous branch matches even when unselected", async (t) => {
   for (const duplicate of [false, true]) {

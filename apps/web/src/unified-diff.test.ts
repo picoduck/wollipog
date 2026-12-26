@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import fc from "fast-check";
+import * as fc from "fast-check";
 import { binaryMarkerSides, diffFileIsPlain, diffLineCounts, diffMaxLineNumber, hunkLabel, parseUnifiedDiff } from "./unified-diff.js";
 
 const NEW_FILE = [
@@ -176,7 +176,7 @@ test("a bare body that opens with ---/+++ lines keeps them as changes, not a sec
   ]);
 });
 
-test("every ACP diff parses back to exactly its old and new lines (property)", () => {
+test("every ACP diff parses back to exactly its old and new lines (property)", async () => {
   // apps/runner/src/acp.ts renderDiff, verbatim in behaviour.
   const renderDiff = (path: string, oldText: string, newText: string) => {
     const minus = oldText ? oldText.split("\n").map((line) => `-${line}`).join("\n") + "\n" : "";
@@ -189,7 +189,7 @@ test("every ACP diff parses back to exactly its old and new lines (property)", (
       "new file mode 100644", "Binary files a/y and b/y differ", "GIT binary patch", "\\ No newline at end of file", " ctx"),
     fc.string({ maxLength: 12 }).filter((text) => !/[\r\n]/.test(text)),
   );
-  fc.assert(fc.property(fc.array(line, { maxLength: 6 }), fc.array(line, { minLength: 1, maxLength: 6 }), (oldLines, newLines) => {
+  await fc.assert(fc.property(fc.array(line, { maxLength: 6 }), fc.array(line, { minLength: 1, maxLength: 6 }), (oldLines, newLines) => {
     const oldText = oldLines.join("\n");
     const newText = newLines.join("\n");
     const files = parseUnifiedDiff(renderDiff("src/x.ts", oldText, newText));
@@ -204,14 +204,14 @@ test("every ACP diff parses back to exactly its old and new lines (property)", (
   }), { numRuns: 500 });
 });
 
-test("every counted git hunk, in a diff of several files, parses back to its own lines (property)", () => {
+test("every counted git hunk, in a diff of several files, parses back to its own lines (property)", async () => {
   const content = fc.oneof(
     fc.constantFrom("", "-- x", "++ x", "-- a/y", "++ b/y", "@@ -1 +1 @@", "diff --git a/y b/y", "Binary files a/y and b/y differ"),
     fc.string({ maxLength: 10 }).filter((text) => !/[\r\n]/.test(text) && !text.startsWith("\\")),
   );
   const entry = fc.tuple(fc.constantFrom("added", "removed", "context") as fc.Arbitrary<"added" | "removed" | "context">, content);
   const file = fc.array(entry, { minLength: 1, maxLength: 6 });
-  fc.assert(fc.property(fc.array(file, { minLength: 1, maxLength: 3 }), (bodies) => {
+  await fc.assert(fc.property(fc.array(file, { minLength: 1, maxLength: 3 }), (bodies) => {
     const text = bodies.map((body, index) => {
       const oldCount = body.filter(([kind]) => kind !== "added").length;
       const newCount = body.filter(([kind]) => kind !== "removed").length;

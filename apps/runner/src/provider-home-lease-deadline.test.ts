@@ -162,3 +162,19 @@ test("cancellation compensation keeps the original deadline through its own rece
   f.time.monotonic = f.deadline; f.port.reply("done", compensate); await refusal;
   assert.equal(f.port.terminated, 1); assert.equal(f.starts, 1); assert.equal(await f.registry.close(), false);
 });
+
+test("a repeated admission that is refused again leaves no operation line, and a granted one does", async t => {
+  const f = fixture(t);
+  const outcomes: string[] = [];
+  for (const [repeated, ok] of [[false, false], [true, false], [true, true]] as const) {
+    const pending = f.registry.acquireHome("/private/home", "skills", { repeated });
+    const settled = ok ? pending : assert.rejects(pending, /still using this account/u);
+    if (!outcomes.length) f.port.ready();
+    const request = f.port.execute(outcomes.length);
+    for (const kind of ["receipt", "done"] as const) f.port.emit("message", { kind, epoch: f.port.epoch, id: request.id, ok, value: ok,
+      ...(ok ? {} : { error: "boundary_survivor" }) });
+    await settled;
+    outcomes.push(f.diagnostics.map((line) => (line as { outcome: string }).outcome).join());
+  }
+  assert.deepEqual(outcomes, ["refused", "refused", "refused,completed"]);
+});

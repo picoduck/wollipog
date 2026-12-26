@@ -1,5 +1,7 @@
 /** Context-native, externally stored per-session git worktrees. */
 
+import { spawn } from "node:child_process";
+import { readWorktreeList, WORKTREE_LIST_ENV } from "./worktree-list.js";
 import { createHash, randomUUID } from "node:crypto";
 import { worktreeDirtyPaths } from "@wollipog/protocol";
 import { homedir } from "node:os";
@@ -33,9 +35,15 @@ import type {
   WorktreeTeardownState,
 } from "@wollipog/protocol";
 import type { WorktreeHookSnapshot } from "./worktree-setup.js";
-import { runContextCommand } from "./context-command.js";
+import { contextCommandSpec, runContextCommand } from "./context-command.js";
 import { patchDeliveryContains, type WorktreePatchDeliveryProof } from "./worktree-patch-delivery.js";
 import { runWorktreeHistoryGit } from "./worktree-history-git.js";
+import {
+  isBranchInUseInWorktreeAdminDirs,
+  withLockedWorktrees,
+  WorktreeRefDeletionRefusal,
+  type RefDeletionLockJournal,
+} from "./worktree-ref-deletion.js";
 import { CONTAINMENT_FETCH_GIT_CONFIG, CONTAINMENT_FETCH_GIT_ENV } from "./worktree-forge-fetch.js";
 export { CONTAINMENT_FETCH_GIT_CONFIG, CONTAINMENT_FETCH_GIT_ENV } from "./worktree-forge-fetch.js";
 import { oversizedTurnDiffSummary } from "./history-event-bound.js";
@@ -47,6 +55,7 @@ import {
   withGitExecutionContext,
 } from "./git-ops.js";
 import { canIgnoreRunnerDataDirDirectorySyncError } from "./runner-data-dir.js";
+import type { WorktreePool } from "./worktree-pool.js";
 
 const MIN_FREE_BYTES = 512 * 1024 * 1024;
 /** The most a per-turn diff read may buffer. A larger diff is summarized without being read. */
@@ -86,6 +95,9 @@ export function setStatfsForTests(runner?: (path: string) => Promise<StatfsResul
 }
 
 export interface WorktreeOptions {
+  /** Called before createWorktree makes a new worktree at `path`, and never for one that is already there,
+   * so that its caller has it on record however the call ends (#5452). */
+  beforeCreate?: (path: string) => void;
   context?: AgentContext;
   /** Runner data directory. Native worktrees live below `<dataDir>/worktrees`. */
   dataDir?: string;
@@ -98,6 +110,12 @@ export interface WorktreeOptions {
   legacyWslWorktreePath?: string;
   /** Content-free progress for independently bounded worktree preparation phases. */
   onProgress?: (phase: SessionWorktreeProgressPhase) => void;
+  /** Optional runner-owned clean worktree pool for accelerating native checkouts. */
+  pool?: WorktreePool;
+  /** When false, caller schedules background pool warming only after its own activation commits. */
+  poolAutoWarm?: boolean;
+  /** Runner-owned lock journal coordinating HEAD.lock/index.lock across native branch deletions. */
+  refDeletionLocks?: RefDeletionLockJournal;
 }
 
 export interface WorktreeHandle {
@@ -112,6 +130,8 @@ export interface WorktreeHandle {
   /** The ref a newly created worktree started from when it was not the primary checkout's HEAD:
    * the fetched remote default branch, because HEAD was strictly behind it (#4288). */
   baseRef?: string;
+  /** Resolved base commit OID when already established during worktree creation. */
+  baseCommit?: string;
   /** Safe explanation when the remote check failed and this worktree started at HEAD. */
   baseFallbackWarning?: string;
 }
@@ -135,8 +155,9 @@ export interface RequestedWorktreeOptions extends WorktreeOptions {
    * `createsBranchAt` is the commit a branch this very call proved absent is about to be made at. */
   reserveWorktree?: (path: string, branch: string, createsBranchAt?: string) => void;
   /** Awaited once Git has registered the worktree `reserveWorktree` announced, before it holds any
-   * file, so what the caller reserved is tied to what resulted before there is anything to lose. */
-  materializedWorktree?: (path: string) => Promise<void>;
+   * file, so what the caller reserved is tied to what resulted before there is anything to lose.
+   * When claiming a pre-warmed slot, `stampPath` is the slot's current path before atomic move. */
+  materializedWorktree?: (path: string, stampPath?: string) => Promise<void>;
   /** Whether the caller's own records prove the worktree registered at `path` on `branch` is its own,
    * and no one else holds it (#4209). Only then may a registration whose directory has gone be dropped
    * and the worktree made again: a slot's path alone says nothing about who made what is there. */
@@ -167,6 +188,11 @@ export interface WorktreeCleanupRecord {
   /** Durable proof that rollback owns the session's current checkpoint generation, not merely an
    * auxiliary worktree created for an otherwise-live session. */
   checkpointGenerationDisposable?: boolean;
+  /** (#5452) On a launch's own rollback: once the worktree is gone, the session's row loses the entry that
+   * launch wrote for it, and its selection of it too, unless this is "kept". That is for a worktree the
+   * launch made again where the session's selected one was missing: the selection was there first, so it
+   * stays, unless a discard was waiting for that launch. */
+  undoneSelection?: "kept" | "cleared";
   /** Durable proof that creation rollback targets only an auxiliary requested worktree while the
    * session and its checkpoint generation remain live. */
   auxiliaryWorktreeRollback?: boolean;
@@ -214,6 +240,18 @@ export interface WorktreeCleanupRecord {
   /** (#4209) The commit a branch this attempt itself made started at. Given back only while it is
    * still there. Absent for a branch that existed first, which is never this rollback's to delete. */
   rollbackBranchBase?: string;
+  /** Durable marker that `releaseRecoveredWorktree` already cleared the rollback's worktree
+   * directory and only branch release or post-delete branch restoration remains to retry. */
+  rollbackWorktreeCleared?: boolean;
+  /** Generation token captured for the rollback branch before deferring release so a same-OID
+   * branch recreated by another writer is never deleted on retry. */
+  rollbackBranchIdentityToken?: string;
+  /** Set when rollback branch release hit transient lock contention (such as a concurrent detached
+   * pool warmup) and must retry automatically instead of stranding the branch. */
+  rollbackBranchReleasePending?: boolean;
+  /** Set before compare-and-delete runs and retained when post-delete restore fails transiently
+   * or the runner crashes mid-delete; retries restore (preserving zero-OID precondition) before finishing. */
+  rollbackBranchRestorePending?: boolean;
   /** (#4209) What the runner last left in the worktree, from captureRollbackSnapshot. A forced removal
    * happens only while it still matches; with none recorded, it never does. */
   rollbackSnapshot?: string;
@@ -304,6 +342,12 @@ export interface RetainedWorktreeRefRecord {
   patchDelivery?: WorktreePatchDeliveryProof;
   state: "pending" | "completed" | "retained";
   pendingReason?: RetainedWorktreeRefPendingReason;
+  /** True before compare-and-delete runs and while a post-delete branch repair or restore-identity
+   * verification remains outstanding across retries or runner restarts. */
+  restorePending?: boolean;
+  /** Runner-generated nonce written into the reflog message of `restoreBranchRef` so retries can
+   * prove the branch generation was created by this runner's own restore rather than another writer. */
+  restoreNonce?: string;
   terminalReason?: RetainedWorktreeRefTerminalReason;
   /** Set only after the associated worktree was successfully removed. */
   armedAt?: number;
@@ -580,6 +624,9 @@ export class WorktreeCleanupJournal {
     if (!record.armedAt) {
       throw new Error("retained-ref row is not armed; finish or recover its worktree cleanup instead");
     }
+    if (record.restorePending) {
+      throw new Error("retained-ref row has a pending branch restoration; start the runner to finish repairing it before retiring");
+    }
     this.finishRetainedRef(record, "retained", "operator_retired_ref_intact");
     return {
       ...structuredClone(record),
@@ -738,7 +785,25 @@ function repoKey(repoPath: string): string {
 }
 
 async function command(context: AgentContext, cwd: string, args: string[], timeoutMs = 30_000): Promise<string> {
-  return (await runContextCommand(context, "git", args, { cwd, timeoutMs })).stdout;
+  const listing = context.kind === "native" && args[0] === "worktree" && args[1] === "list";
+  const run = async () => (await runContextCommand(context, "git", args, {
+    cwd, timeoutMs, ...(listing ? { env: WORKTREE_LIST_ENV } : {}),
+  })).stdout;
+  return listing ? readWorktreeList(cwd, run) : run();
+}
+
+/** Coordinate only the local command that mutates a checkout. In particular, fetching and
+ * materializedWorktree callbacks stay outside this scope and cannot acquire the lane recursively. */
+async function checkoutCommand(
+  context: AgentContext, cwd: string, args: string[], options: WorktreeOptions,
+): Promise<string> {
+  const run = () => command(context, cwd, args, 120_000);
+  if (context.kind !== "native" || !options.refDeletionLocks) return run();
+  const commonGitDir = await resolveNativeCommonGitDirFast(cwd);
+  // No coordination identity is not a new creation refusal. Keep Git's original behavior/error
+  // for a missing or unreadable repository, rather than inventing a different failure here.
+  if (!commonGitDir) return run();
+  return options.refDeletionLocks.runGitStep(commonGitDir, run);
 }
 
 async function dirtyWorktreeReason(context: AgentContext, cwd: string): Promise<string | null> {
@@ -977,6 +1042,11 @@ export async function createRequestedWorktree(
   options: RequestedWorktreeOptions = {},
 ): Promise<SessionWorktreeHandle> {
   const context = options.context ?? nativeContext;
+  if (context.kind === "native" && options.pool) {
+    // Reconcile any orphaned pool slots (e.g. a crash right before `git worktree move`) before
+    // inspecting `worktree list` so an abandoned pool slot never blocks a branch checkout.
+    await options.pool.reconcileOrphans();
+  }
   options.onProgress?.("validating");
   const baseRef = safeGitArgument(request.baseRef, "worktree base ref");
   const rawBranch = safeGitArgument(request.branch, "worktree branch");
@@ -1080,7 +1150,23 @@ export async function createRequestedWorktree(
   options.onProgress?.("materializing");
   options.reserveWorktree?.(path, branch, baseCommit);
   await removeExternalDirectory(context, repoPath, path, options);
-  await materializeWorktree(context, repoPath, path, ["-b", branch, path, baseCommit], options);
+  const claimed = context.kind === "native" && options.pool
+    ? await options.pool.claimForBranch({
+      repoPath,
+      targetCommit: baseCommit,
+      branch,
+      destPath: path,
+      createBranchOnly: true,
+      autoReplenish: options.poolAutoWarm !== false,
+      onBeforeMove: options.materializedWorktree
+        ? (slotPath) => options.materializedWorktree!(path, slotPath)
+        : undefined,
+    })
+    : null;
+  if (!claimed) {
+    await materializeWorktree(context, repoPath, path, ["-b", branch, path, baseCommit], options);
+    if (context.kind === "native" && options.poolAutoWarm !== false) options.pool?.scheduleWarm(repoPath, baseCommit);
+  }
   return { path, branch, baseRef, baseCommit, attached: false, created: true };
 }
 
@@ -1095,9 +1181,9 @@ async function materializeWorktree(
   addArguments: string[],
   options: RequestedWorktreeOptions,
 ): Promise<void> {
-  await command(context, repoPath, ["worktree", "add", "--no-checkout", ...addArguments], 120_000);
+  await checkoutCommand(context, repoPath, ["worktree", "add", "--no-checkout", ...addArguments], options);
   await options.materializedWorktree?.(path);
-  await command(context, path, ["-c", "checkout.workers=0", "checkout", "--force", "HEAD"], 120_000);
+  await checkoutCommand(context, path, ["-c", "checkout.workers=0", "checkout", "--force", "HEAD"], options);
 }
 
 /** Who on this runner still has a claim on a worktree path (#4138): a session that records it as
@@ -1838,6 +1924,47 @@ export async function isGitRepo(repoPath: string, options: WorktreeOptions = {})
   }
 }
 
+/** Whether Git positively found no repository for this folder. `isGitRepo` is also false inside a bare
+ * repository, and when a `.git` here or in a parent folder is damaged or points at a repository that has
+ * gone: those folders belong to a repository no worktree can be made from, so they are not proof of a
+ * plain one. Git passes over a damaged `.git` directory and stops at a filesystem boundary without
+ * saying what lies beyond, so every folder up to the root is checked for a marker of its own. */
+export async function provenNotGitRepository(repoPath: string, options: WorktreeOptions = {}): Promise<boolean> {
+  const context = options.context ?? nativeContext;
+  try {
+    await command(context, repoPath, ["rev-parse", "--git-dir"]);
+    return false;
+  } catch (error) {
+    // Discovery that reached the top names the parents it searched. A `.git` file whose target is
+    // missing reports "not a git repository: <path>" instead.
+    if (!/not a git repository \(or any /iu.test((error as { stderr?: string }).stderr ?? "")) return false;
+  }
+  try {
+    if (context.kind !== "native") {
+      return (await runContextCommand(context, "sh", ["-c", GIT_MARKER_ABOVE, "sh", repoPath],
+        { cwd: "/", timeoutMs: 8_000 })).stdout.trim() === "absent";
+    }
+    // Git searches the parents of the physical folder, not of a link to it.
+    for (let folder = realpathSync.native(repoPath); ; folder = dirname(folder)) {
+      if (lstatSync(join(folder, ".git"), { throwIfNoEntry: false })) return false;
+      if (dirname(folder) === folder) return true;
+    }
+  } catch {
+    return false;
+  }
+}
+
+// The trailing x keeps a newline that ends the folder's own name, which $(...) would drop.
+const GIT_MARKER_ABOVE = `folder=$(cd -P -- "$1" && pwd -P && printf x) || exit 1
+folder=\${folder%?x}
+while :; do
+  if [ -e "$folder/.git" ] || [ -L "$folder/.git" ]; then printf present; exit 0; fi
+  if [ "$folder" = / ]; then break; fi
+  folder=\${folder%/*}
+  folder=\${folder:-/}
+done
+printf absent`;
+
 /** Reuse a persisted pre-attestation WSL worktree only when its exact expected path remains
  * registered and healthy. Kept independent from WSL command execution so every fail-closed
  * decision is covered on all CI hosts. */
@@ -1908,6 +2035,11 @@ export function sessionWorktreeBranch(
 
 export async function createWorktree(repoPath: string, sessionId: string, options: WorktreeOptions = {}): Promise<WorktreeHandle> {
   const context = options.context ?? nativeContext;
+  if (context.kind === "native" && options.pool) {
+    // Reconcile any orphaned pool slots (e.g. a crash right before `git worktree move`) before
+    // inspecting `worktree list` so an abandoned pool slot never blocks a branch checkout.
+    await options.pool.reconcileOrphans();
+  }
   const branch = context.kind === "wsl" && options.ownerHash
     ? `agent/${options.ownerHash.slice(0, 16)}/${sessionId}`
     : `agent/${sessionId}`;
@@ -1954,9 +2086,15 @@ export async function createWorktree(repoPath: string, sessionId: string, option
     // exact session root, so clear it before `git worktree add` rather than failing every restart.
     await removeExternalDirectory(context, repoPath, path, options);
   }
+  options.beforeCreate?.(path);
   const branchRef = `refs/heads/${branch}`;
   const base = await staleHeadRemoteBase(repoPath, options);
-  const target = base?.kind === "remote" ? base.commit : "HEAD";
+  const target = base?.kind === "remote" ? base.commit : base?.kind === "head" ? base.commit : "HEAD";
+  const targetCommit = base?.kind === "remote" || base?.kind === "head"
+    ? base.commit
+    : context.kind === "native" && options.pool
+      ? (await command(context, repoPath, ["rev-parse", "--verify", "HEAD^{commit}"]).catch(() => "")).trim() || undefined
+      : undefined;
   // Check branch existence AFTER the remote check completes so a session branch restored while
   // waiting on a slow remote is never overwritten by `git worktree add -B` (#4209).
   const existingBranchRef = await command(context, repoPath, ["for-each-ref", "--format=%(refname)", branchRef]);
@@ -1967,12 +2105,28 @@ export async function createWorktree(repoPath: string, sessionId: string, option
     !await runWorktreeHistoryGit(context, ["merge-base", "--is-ancestor", branchRef, target], { cwd: repoPath })
       .then(() => true, () => false);
   if (holdsOwnCommits) {
-    await command(context, repoPath, ["worktree", "add", path, branch], 120_000);
+    await checkoutCommand(context, repoPath, ["-c", "checkout.workers=0", "worktree", "add", path, branch], options);
     return { path, branch, created: true, branchPreexisted: true };
   }
-  await command(context, repoPath, ["worktree", "add", "-B", branch, path, target], 120_000);
+  const claimed = context.kind === "native" && options.pool && targetCommit
+    ? await options.pool.claimForBranch({
+      repoPath,
+      targetCommit,
+      branch,
+      destPath: path,
+      createBranchOnly: false,
+      autoReplenish: options.poolAutoWarm !== false,
+    })
+    : null;
+  if (!claimed) {
+    await checkoutCommand(context, repoPath, ["-c", "checkout.workers=0", "worktree", "add", "-B", branch, path, target], options);
+    if (context.kind === "native" && targetCommit && options.poolAutoWarm !== false) {
+      options.pool?.scheduleWarm(repoPath, targetCommit);
+    }
+  }
   return {
     path, branch, created: true,
+    ...(claimed ? { baseCommit: claimed.commit } : targetCommit ? { baseCommit: targetCommit } : {}),
     ...(base?.kind === "remote" ? { baseRef: base.ref } : {}),
     ...(base?.kind === "fallback" ? { baseFallbackWarning: base.message } : {}),
   };
@@ -2012,7 +2166,12 @@ function safeBaseCheckGitError(error: unknown): string {
 async function staleHeadRemoteBase(
   repoPath: string,
   options: WorktreeOptions,
-): Promise<{ kind: "remote"; ref: string; commit: string } | { kind: "fallback"; message: string } | null> {
+): Promise<
+  | { kind: "remote"; ref: string; commit: string }
+  | { kind: "head"; commit: string }
+  | { kind: "fallback"; message: string }
+  | null
+> {
   const context = options.context ?? nativeContext;
   let step = "checking for the origin remote";
   try {
@@ -2033,12 +2192,12 @@ async function staleHeadRemoteBase(
     if (!/^[a-f0-9]{40,64}$/u.test(head) || !/^[a-f0-9]{40,64}$/u.test(tip)) {
       throw new Error("Git did not return a commit ID");
     }
-    if (head === tip) return null;
+    if (head === tip) return { kind: "head", commit: head };
     try {
       await runWorktreeHistoryGit(context, ["merge-base", "--is-ancestor", head, tip], { cwd: repoPath });
     } catch (error) {
       // Git uses exit 1 for a proven non-ancestor. Other failures leave the relation unknown.
-      if ((error as { code?: unknown }).code === 1) return null;
+      if ((error as { code?: unknown }).code === 1) return { kind: "head", commit: head };
       throw error;
     }
     return { kind: "remote", ref: remote.ref, commit: tip };
@@ -2743,7 +2902,17 @@ export type SafeWorktreeDiscardResult =
     };
 
 export type RetainedWorktreeRefReclaimResult =
-  | { state: "pending"; reason: RetainedWorktreeRefPendingReason; identityProof?: RetainedWorktreeRefIdentityProof }
+  | {
+      state: "pending";
+      reason: RetainedWorktreeRefPendingReason;
+      identityProof?: RetainedWorktreeRefIdentityProof;
+      /** Updated generation token proven to belong to the runner's own restored ref. */
+      restoredIdentityToken?: string;
+      /** True when post-delete restore or restore-identity verification must be retried. */
+      restorePending?: boolean;
+      /** Nonce bound to the runner's restore reflog entry while `restorePending` remains set. */
+      restoreNonce?: string;
+    }
   | { state: "completed"; reason: "deleted" | "already_missing"; identityProof?: RetainedWorktreeRefIdentityProof }
   | {
       state: "retained";
@@ -2751,6 +2920,14 @@ export type RetainedWorktreeRefReclaimResult =
         "identity_unproved" | "delivery_unproved";
       identityProof?: RetainedWorktreeRefIdentityProof;
     };
+
+export type ReleaseUnchangedBranchResult =
+  | { state: "deleted" }
+  | { state: "kept" }
+  | { state: "busy" }
+  | { state: "restore_pending" };
+
+export type PendingBranchRestoreResult = "restored" | "exists" | "unattached" | "failed";
 
 async function localBranchOid(
   context: AgentContext,
@@ -2864,27 +3041,635 @@ async function retainedRefDeliveryProven(
   }
 }
 
+async function isBranchListedInWorktrees(
+  context: AgentContext,
+  repoPath: string,
+  branch: string,
+): Promise<boolean> {
+  return parseWorktreePorcelain(
+    await command(context, repoPath, ["worktree", "list", "--porcelain", "-z"]),
+  ).some((entry) => entry.branch === branch);
+}
+
+const RESTORE_REFLOG_PREFIX = "wollipog-restore:";
+
+/** Capture a local branch's generation token when it currently points at `expectedOid`. */
+export async function captureLocalBranchIdentityToken(
+  repoPath: string,
+  branch: string,
+  expectedOid: string,
+  options: WorktreeOptions = {},
+): Promise<string | undefined> {
+  const context = options.context ?? nativeContext;
+  if (!/^[a-f0-9]{40,64}$/u.test(expectedOid)) return undefined;
+  try {
+    const validatedBranch = await validateBranch(context, repoPath, branch);
+    const identity = await localBranchIdentity(context, repoPath, `refs/heads/${validatedBranch}`);
+    if (identity?.oid === expectedOid && identity.identityToken) return identity.identityToken;
+  } catch {
+    // Callers fail closed when a deferred retry cannot prove generation identity.
+  }
+  return undefined;
+}
+
+/** Restore a deleted branch only when it is still absent, never clobbering a concurrent creation. */
+const SAFE_REF_TX_CONFIG = [
+  "-c", "core.hooksPath=/dev/null",
+  "-c", "core.fsmonitor=false",
+  "-c", "gc.auto=0",
+  "-c", "maintenance.auto=false",
+] as const;
+
+async function restoreBranchRef(
+  context: AgentContext,
+  repoPath: string,
+  ref: string,
+  expectedOid: string,
+  options: { lockTimeoutMs?: number; reflogMessage?: string } = {},
+): Promise<"restored" | "exists" | "failed"> {
+  if (!/^[a-f0-9]{40,64}$/u.test(expectedOid)) return "failed";
+  const zeroOid = "0".repeat(expectedOid.length);
+  const timeoutMs = options.lockTimeoutMs ?? 500;
+  try {
+    await command(context, repoPath, [
+      ...SAFE_REF_TX_CONFIG,
+      "-c", `core.filesRefLockTimeout=${timeoutMs}`,
+      "-c", `core.packedRefsTimeout=${timeoutMs}`,
+      "update-ref",
+      ...(options.reflogMessage ? ["-m", options.reflogMessage] : []),
+      "--no-deref", ref, expectedOid, zeroOid,
+    ]);
+    return "restored";
+  } catch {
+    const existing = await localBranchOid(context, repoPath, ref).catch(() => undefined);
+    if (existing) return "exists";
+    return "failed";
+  }
+}
+
+/** Verify that `ref` currently holds `expectedOid` with a single reflog entry written by this
+ * runner's own `restoreBranchRef` (`wollipog-restore:<nonce>`), and return its `identityToken`.
+ * Distinguishes a proven runner restore (`matched`), an external replacement (`mismatch`), and a
+ * transient read failure (`unavailable`). */
+async function verifyRestoredBranchIdentity(
+  context: AgentContext,
+  repoPath: string,
+  ref: string,
+  expectedOid: string,
+  restoreNonce: string,
+): Promise<
+  | { status: "matched"; identityToken: string }
+  | { status: "mismatch"; reason: "ref_oid_changed" | "identity_rotated" }
+  | { status: "unavailable" }
+> {
+  const expectedMessage = `${RESTORE_REFLOG_PREFIX}${restoreNonce}`;
+  const readSingleReflog = async (): Promise<
+    | { status: "ok"; oid: string; subject: string }
+    | { status: "mismatch" }
+    | { status: "unavailable" }
+  > => {
+    try {
+      const { stdout } = await runWorktreeHistoryGit(
+        context,
+        ["reflog", "show", "--max-count=2", "--format=%H%x00%gs", ref],
+        { cwd: repoPath },
+      );
+      const lines = stdout.split(/\r?\n/u).filter(Boolean);
+      if (lines.length === 0) {
+        // Git exits 0 with empty stdout when the reflog file exists but is unreadable (e.g. EACCES);
+        // distinguish an unreadable reflog (transient) from a genuinely empty/missing reflog.
+        if (context.kind === "native") {
+          const commonGitDir = await resolveNativeCommonGitDir(context, repoPath);
+          if (!commonGitDir) return { status: "unavailable" };
+          const reflogPath = join(commonGitDir, "logs", ...ref.split("/"));
+          try {
+            readFileSync(reflogPath, "utf8");
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException | null)?.code !== "ENOENT") return { status: "unavailable" };
+          }
+        }
+        return { status: "mismatch" };
+      }
+      if (lines.length !== 1) return { status: "mismatch" };
+      const [oid, subject] = lines[0]!.split("\0", 2);
+      if (!oid || subject === undefined) return { status: "mismatch" };
+      return { status: "ok", oid, subject };
+    } catch {
+      return { status: "unavailable" };
+    }
+  };
+
+  let currentOid: string | undefined;
+  try {
+    currentOid = await localBranchOid(context, repoPath, ref);
+  } catch {
+    return { status: "unavailable" };
+  }
+  if (!currentOid) return { status: "unavailable" };
+  if (currentOid !== expectedOid) return { status: "mismatch", reason: "ref_oid_changed" };
+
+  const first = await readSingleReflog();
+  if (first.status === "unavailable") return { status: "unavailable" };
+  if (first.status === "mismatch" || first.oid !== expectedOid || first.subject !== expectedMessage) {
+    return { status: "mismatch", reason: "identity_rotated" };
+  }
+
+  let identity: Awaited<ReturnType<typeof localBranchIdentity>>;
+  try {
+    identity = await localBranchIdentity(context, repoPath, ref);
+  } catch {
+    return { status: "unavailable" };
+  }
+  if (!identity) return { status: "unavailable" };
+  if (identity.oid !== expectedOid) return { status: "mismatch", reason: "ref_oid_changed" };
+  if (!identity.identityToken) return { status: "unavailable" };
+
+  // Re-verify the single reflog entry after capturing file identity so an independent writer
+  // replacing the branch at the same OID between the reflog check and stat cannot be adopted.
+  const confirmed = await readSingleReflog();
+  if (confirmed.status === "unavailable") return { status: "unavailable" };
+  if (confirmed.status === "mismatch" || confirmed.oid !== expectedOid || confirmed.subject !== expectedMessage) {
+    return { status: "mismatch", reason: "identity_rotated" };
+  }
+  return { status: "matched", identityToken: identity.identityToken };
+}
+
+async function resolveNativeCommonGitDir(context: AgentContext, repoPath: string): Promise<string | null> {
+  if (context.kind !== "native") return null;
+  const commonDir = (await command(
+    context,
+    repoPath,
+    ["rev-parse", "--path-format=absolute", "--git-common-dir"],
+  )).trim().replace(/[\\/]+$/u, "");
+  return commonDir || null;
+}
+
+/**
+ * Two-phase Git `update-ref --no-deref --stdin` deletion for native repositories:
+ * 1. Runs Git with `SAFE_REF_TX_CONFIG` (no repository hooks, fsmonitor, or auto-gc) and bounded
+ *    ref-lock timeouts, sends `start` + `delete <ref> <expectedOid>` + `prepare`, and waits for
+ *    `prepare: ok`. At that point Git holds `<ref>.lock` (and `packed-refs.lock` if packed),
+ *    blocking external writers from replacing `<ref>`. If the runner dies before `commit\n` is
+ *    written, stdin EOF causes Git to abort automatically without deleting `<ref>`.
+ * 2. Invokes `onPrepared(tx)` while `<ref>.lock` is held so generation verification and durable
+ *    repair-intent persistence happen under the ref lock. Returning `"abort"`, throwing, or
+ *    timing out aborts the transaction cleanly and waits for Git to release its locks.
+ * 3. Clears the pre-commit timer, writes `commit\n`, and waits for Git to exit so the surrounding
+ *    worktree checkout guard and durable repair intent stay active until the queued commit settles.
+ */
+async function deleteBranchRefTransaction(
+  context: AgentContext,
+  repoPath: string,
+  ref: string,
+  expectedOid: string,
+  options: {
+    timeoutMs?: number;
+    onPrepared?: (tx: { isAborted(): boolean }) => Promise<"commit" | "abort">;
+    onTransactionPid?: (pid: number) => void;
+  } = {},
+): Promise<"committed" | "aborted"> {
+  const timeoutMs = options.timeoutMs ?? 30_000;
+  const lockTimeoutMs = Math.min(timeoutMs, 1_000);
+  const spec = contextCommandSpec(
+    context,
+    "git",
+    [
+      ...SAFE_REF_TX_CONFIG,
+      "-c", `core.filesRefLockTimeout=${lockTimeoutMs}`,
+      "-c", `core.packedRefsTimeout=${lockTimeoutMs}`,
+      "update-ref",
+      "--no-deref",
+      "--stdin",
+    ],
+    { cwd: repoPath },
+  );
+  const child = spawn(spec.file, spec.args, {
+    cwd: spec.cwd,
+    env: spec.env,
+    stdio: ["pipe", "pipe", "pipe"],
+    windowsHide: true,
+    ...(spec.windowsVerbatimArguments ? { windowsVerbatimArguments: true, argv0: spec.argv0 } : {}),
+  });
+  if (child.pid !== undefined) options.onTransactionPid?.(child.pid);
+  child.stdin.on("error", () => undefined);
+  let stdout = "";
+  let stderr = "";
+  let settled = false;
+  let transactionAborted = false;
+  let phase: "prepare" | "onPrepared" | "commit" | "abort" = "prepare";
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let onPreparedLine: (() => void) | undefined;
+  let onPreparedTimedOut: (() => void) | undefined;
+  let onExitResolve!: (result: { code: number | null; signal: NodeJS.Signals | null; error?: Error }) => void;
+  const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null; error?: Error }>((resolveExit) => {
+    onExitResolve = resolveExit;
+  });
+  const finishExit = (result: { code: number | null; signal: NodeJS.Signals | null; error?: Error }) => {
+    if (settled) return;
+    settled = true;
+    if (timer) {
+      clearTimeout(timer);
+      timer = undefined;
+    }
+    onExitResolve(result);
+    onPreparedLine?.();
+  };
+  child.stdout.setEncoding("utf8");
+  child.stderr.setEncoding("utf8");
+  child.stdout.on("data", (chunk: string) => {
+    stdout += chunk;
+    if (/^prepare: ok\r?$/mu.test(stdout)) onPreparedLine?.();
+  });
+  child.stderr.on("data", (chunk: string) => { stderr += chunk; });
+  child.once("error", (error) => finishExit({ code: null, signal: null, error }));
+  child.once("exit", (code, signal) => finishExit({ code, signal }));
+
+  const detachUnsettledChild = () => {
+    if (settled) return;
+    // Never forcibly kill a live Git ref transaction (especially on Windows, where SIGTERM maps
+    // to TerminateProcess and skips Git's lock cleanup). For uncommitted phases, `abort\n` + EOF
+    // is already queued on stdin so Git cannot commit and removes `<ref>.lock` / `packed-refs.lock`
+    // itself once it finishes; unref keeps runner shutdown unblocked.
+    child.unref();
+    (child.stdin as { unref?: () => void }).unref?.();
+    (child.stdout as { unref?: () => void }).unref?.();
+    (child.stderr as { unref?: () => void }).unref?.();
+  };
+
+  let abortSent = false;
+  const sendAbort = () => {
+    transactionAborted = true;
+    if (settled || abortSent) return;
+    abortSent = true;
+    try {
+      if (!child.stdin.writableEnded && !child.stdin.destroyed) {
+        child.stdin.write("abort\n");
+        child.stdin.end();
+      }
+    } catch {
+      /* stdin already closed; EOF aborts the uncommitted transaction */
+    }
+  };
+
+  let timedOut = false;
+  const abortAndWait = async (waitMs = 5_000): Promise<void> => {
+    phase = "abort";
+    if (timer) {
+      clearTimeout(timer);
+      timer = undefined;
+    }
+    sendAbort();
+    if (!settled) {
+      let waitTimer: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([
+        exited,
+        new Promise<void>((resolveWait) => {
+          waitTimer = setTimeout(resolveWait, waitMs);
+          waitTimer.unref?.();
+        }),
+      ]);
+      if (waitTimer) clearTimeout(waitTimer);
+      if (!settled) detachUnsettledChild();
+    }
+  };
+
+  timer = setTimeout(() => {
+    timedOut = true;
+    if (phase === "prepare") {
+      sendAbort();
+      onPreparedLine?.();
+      return;
+    }
+    if (phase === "onPrepared") {
+      sendAbort();
+      onPreparedTimedOut?.();
+    }
+  }, timeoutMs);
+  timer.unref?.();
+
+  const tx = { isAborted: () => transactionAborted };
+
+  try {
+    child.stdin.write(`start\ndelete ${ref} ${expectedOid}\nprepare\n`);
+    await new Promise<void>((resolvePrepared) => {
+      if (settled || timedOut || /^prepare: ok\r?$/mu.test(stdout)) {
+        resolvePrepared();
+        return;
+      }
+      onPreparedLine = () => {
+        onPreparedLine = undefined;
+        resolvePrepared();
+      };
+    });
+    if (timedOut) {
+      await abortAndWait();
+      throw new Error("git update-ref prepare timed out");
+    }
+    if (settled || !/^prepare: ok\r?$/mu.test(stdout)) {
+      const result = await exited;
+      throw result.error ?? new Error(stderr.trim() || `git update-ref prepare failed (${result.code ?? result.signal})`);
+    }
+
+    if (options.onPrepared) {
+      phase = "onPrepared";
+      let decision: "commit" | "abort";
+      try {
+        const preparedPromise = Promise.resolve().then(() => options.onPrepared!(tx));
+        // Prevent unhandled rejection if a timed-out callback rejects after Promise.race settles.
+        preparedPromise.catch(() => undefined);
+        decision = await Promise.race([
+          preparedPromise,
+          new Promise<never>((_, reject) => {
+            if (timedOut) {
+              reject(new Error("git update-ref prepared callback timed out"));
+              return;
+            }
+            onPreparedTimedOut = () => reject(new Error("git update-ref prepared callback timed out"));
+          }),
+        ]);
+      } catch (error) {
+        await abortAndWait();
+        throw error;
+      } finally {
+        onPreparedTimedOut = undefined;
+      }
+      if (timedOut) {
+        await abortAndWait();
+        throw new Error("git update-ref prepared callback timed out");
+      }
+      if (decision === "abort") {
+        await abortAndWait();
+        return "aborted";
+      }
+    }
+
+    if (timedOut) {
+      await abortAndWait();
+      throw new Error("git update-ref prepare timed out");
+    }
+
+    // Once `commit\n` is queued, keep the surrounding worktree checkout guard and durable repair
+    // intent active until Git actually exits so a delayed commit can never delete the ref after
+    // the runner released its locks (CR-7.1). Hooks and auto-gc are disabled by SAFE_REF_TX_CONFIG.
+    if (timer) {
+      clearTimeout(timer);
+      timer = undefined;
+    }
+    phase = "commit";
+    child.stdin.write("commit\n");
+    child.stdin.end();
+    const result = await exited;
+    if (result.error) throw result.error;
+    if (result.code !== 0) {
+      throw new Error(stderr.trim() || `git update-ref commit failed (${result.code ?? result.signal})`);
+    }
+    return "committed";
+  } finally {
+    if (timer) clearTimeout(timer);
+    if (!settled) {
+      if (phase !== "commit") sendAbort();
+      detachUnsettledChild();
+    }
+  }
+}
+
+/** Return true if a ref transaction (such as a crashed runner's still-running `update-ref -d`)
+ * currently holds a lock on `ref` or `packed-refs`, without mutating refs, reflogs, or hooks. */
+async function isRefTransactionLocked(
+  context: AgentContext,
+  repoPath: string,
+  commonGitDir: string | null,
+  ref: string,
+  existingOid: string,
+): Promise<boolean> {
+  if (commonGitDir) {
+    if (existsSync(join(commonGitDir, "packed-refs.lock"))) return true;
+    if (existsSync(`${join(commonGitDir, ...ref.split("/"))}.lock`)) return true;
+  }
+  try {
+    await runContextCommand(
+      context,
+      "git",
+      [
+        "-c", "core.hooksPath=/dev/null",
+        "-c", "core.filesRefLockTimeout=0",
+        "-c", "core.packedRefsTimeout=0",
+        "update-ref", "--no-deref", "--stdin",
+      ],
+      {
+        cwd: repoPath,
+        timeoutMs: 10_000,
+        stdin: `start\nupdate ${ref} ${existingOid} ${existingOid}\nprepare\nabort\n`,
+      },
+    );
+    return false;
+  } catch {
+    return true;
+  }
+}
+
+/** Retry a failed or crash-interrupted post-delete compare-and-create restoration without ever
+ * overwriting a branch created by a third writer. Returns `unattached` when no worktree references
+ * the branch anymore, and `failed` while an earlier ref transaction still holds a ref lock. */
+export async function retryPendingBranchRestore(
+  repoPath: string,
+  branch: string,
+  expectedCommit: string,
+  options: WorktreeOptions & { restoreLockTimeoutMs?: number } = {},
+): Promise<PendingBranchRestoreResult> {
+  const context = options.context ?? nativeContext;
+  if (!/^[a-f0-9]{40,64}$/u.test(expectedCommit)) return "failed";
+  try {
+    if (options.refDeletionLocks) await options.refDeletionLocks.recover();
+    const validatedBranch = await validateBranch(context, repoPath, branch);
+    const ref = `refs/heads/${validatedBranch}`;
+    const commonGitDir = await resolveNativeCommonGitDir(context, repoPath);
+    const existing = await localBranchOid(context, repoPath, ref);
+    if (existing) {
+      if (await isRefTransactionLocked(context, repoPath, commonGitDir, ref, existing)) return "failed";
+      return "exists";
+    }
+    const attached = (commonGitDir ? await isBranchInUseInWorktreeAdminDirs(commonGitDir, validatedBranch) : false) ||
+      await isBranchListedInWorktrees(context, repoPath, validatedBranch);
+    if (!attached) return "unattached";
+    return await restoreBranchRef(context, repoPath, ref, expectedCommit, {
+      ...(options.restoreLockTimeoutMs !== undefined ? { lockTimeoutMs: options.restoreLockTimeoutMs } : {}),
+    });
+  } catch {
+    return "failed";
+  }
+}
+
 /** Reclaim one retained local branch only after re-proving every safety property. The final
  * update-ref is compare-and-delete against the captured object id after a generation check, so an
- * advance or same-OID recreation is retained. A crash after deletion is idempotent: the next pass
- * observes an already-missing ref. */
+ * advance or same-OID recreation is retained. On native repositories the final occupancy check and
+ * compare-and-delete run under journaled worktree HEAD.lock/index.lock coordination so a concurrent
+ * checkout cannot land between scan and deletion. A crash after deletion is idempotent: the next
+ * pass observes an already-missing ref. */
 export async function reclaimRetainedWorktreeRef(
   record: RetainedWorktreeRefRecord,
-  options: WorktreeOptions & { beforeDelete?: () => Promise<void> } = {},
+  options: WorktreeOptions & {
+    beforeDelete?: () => Promise<void>;
+    /** Called immediately before `update-ref -d` so callers can persist crash-recoverable repair intent
+     * and any newly verified restored identity token atomically before rotating the repair nonce. */
+    onBeforeDelete?: (restoreNonce: string, verifiedIdentityToken?: string) => Promise<void> | void;
+    /** Test-only seam running inside the native worktree-lock scope, right before `update-ref -d`. */
+    beforeLockedDelete?: () => Promise<void>;
+    /** Test-only seam running inside `onPrepared` immediately after identity read, before `onBeforeDelete`. */
+    afterPreparedRead?: () => Promise<void> | void;
+    /** Test-only seam running right before post-delete `restoreBranchRef` after a detected attachment. */
+    beforeRestore?: () => Promise<void>;
+    /** Test-only seam running immediately after `restoreBranchRef` succeeds, before identity verification. */
+    afterRestore?: () => Promise<void>;
+    /** Override Git's ref-lock wait timeout during compare-and-create restore (for deterministic tests). */
+    restoreLockTimeoutMs?: number;
+    /** Override timeout for `update-ref -d` (for deterministic tests of prepare/onPrepared timeouts). */
+    deleteTimeoutMs?: number;
+    /** Test-only seam observing the native `git update-ref --stdin` transaction child PID. */
+    onTransactionPid?: (pid: number) => void;
+  } = {},
 ): Promise<RetainedWorktreeRefReclaimResult> {
+  let deleteIntentPersisted: { restoreNonce: string } | undefined;
+  const preserveRestorePending = () => (record.restorePending || deleteIntentPersisted
+    ? {
+        restorePending: true as const,
+        ...((deleteIntentPersisted?.restoreNonce ?? record.restoreNonce)
+          ? { restoreNonce: deleteIntentPersisted?.restoreNonce ?? record.restoreNonce }
+          : {}),
+      }
+    : {});
   const context = options.context ?? record.context;
   if (JSON.stringify(context) !== JSON.stringify(record.context) ||
       !/^[a-f0-9]{40,64}$/u.test(record.expectedOid)) {
-    return { state: "pending", reason: "git_unavailable" };
+    return { state: "pending", reason: "git_unavailable", ...preserveRestorePending() };
   }
   let branch: string;
   try {
+    if (record.restorePending && options.refDeletionLocks) await options.refDeletionLocks.recover();
     branch = await validateBranch(context, record.repoPath, record.branch);
   } catch {
-    return { state: "pending", reason: "git_unavailable" };
+    return { state: "pending", reason: "git_unavailable", ...preserveRestorePending() };
   }
   const ref = `refs/heads/${branch}`;
+  let effectiveIdentityToken = record.identityToken;
+  let adoptedRestoredToken: string | undefined;
+  const attachAdoptedToken = (result: RetainedWorktreeRefReclaimResult): RetainedWorktreeRefReclaimResult => (
+    adoptedRestoredToken && result.state === "pending" && !result.restoredIdentityToken
+      ? { ...result, restoredIdentityToken: adoptedRestoredToken }
+      : result
+  );
   try {
+    if (record.restorePending) {
+      const commonGitDir = await resolveNativeCommonGitDir(context, record.repoPath);
+      const existingOid = await localBranchOid(context, record.repoPath, ref);
+      if (existingOid) {
+        if (await isRefTransactionLocked(context, record.repoPath, commonGitDir, ref, existingOid)) {
+          return { state: "pending", reason: "git_unavailable", ...preserveRestorePending() };
+        }
+        if (existingOid !== record.expectedOid) {
+          return {
+            state: "retained",
+            reason: "ref_changed_or_recreated",
+            identityProof: { stage: "reclaim", status: "changed", reason: "ref_oid_changed" },
+          };
+        }
+        const identity = await localBranchIdentity(context, record.repoPath, ref);
+        if (identity && record.identityToken && identity.identityToken === record.identityToken) {
+          // Runner crashed after persisting repair intent but before `update-ref -d` deleted the
+          // original branch generation; continue through normal reclamation.
+        } else if (record.restoreNonce) {
+          // Verify whether this ref is the runner's own unmodified restoration (e.g. after a
+          // transient identity-read failure on the previous attempt).
+          const verified = await verifyRestoredBranchIdentity(
+            context,
+            record.repoPath,
+            ref,
+            record.expectedOid,
+            record.restoreNonce,
+          );
+          if (verified.status === "unavailable") {
+            return { state: "pending", reason: "git_unavailable", restorePending: true, restoreNonce: record.restoreNonce };
+          }
+          if (verified.status === "mismatch") {
+            return {
+              state: "retained",
+              reason: "ref_changed_or_recreated",
+              identityProof: { stage: "reclaim", status: "changed", reason: verified.reason },
+            };
+          }
+          const commonGitDir = await resolveNativeCommonGitDir(context, record.repoPath);
+          const attached = (commonGitDir ? await isBranchInUseInWorktreeAdminDirs(commonGitDir, branch) : false) ||
+            await isBranchListedInWorktrees(context, record.repoPath, branch);
+          if (attached) {
+            return {
+              state: "pending",
+              reason: "checked_out",
+              restoredIdentityToken: verified.identityToken,
+            };
+          }
+          effectiveIdentityToken = verified.identityToken;
+          adoptedRestoredToken = verified.identityToken;
+        } else {
+          return {
+            state: "retained",
+            reason: "ref_changed_or_recreated",
+            identityProof: identity?.identityToken
+              ? { stage: "reclaim", status: "changed", reason: "identity_rotated" }
+              : { ...(identity?.identityProof ?? { stage: "reclaim", status: "unavailable", reason: "metadata_read_failed" }), stage: "reclaim" },
+          };
+        }
+      } else {
+        const commonGitDir = await resolveNativeCommonGitDir(context, record.repoPath);
+        const attached = (commonGitDir ? await isBranchInUseInWorktreeAdminDirs(commonGitDir, branch) : false) ||
+          await isBranchListedInWorktrees(context, record.repoPath, branch);
+        if (!attached) return { state: "completed", reason: "already_missing" };
+        const restoreNonce = record.restoreNonce ?? randomUUID();
+        await options.beforeRestore?.();
+        const outcome = await restoreBranchRef(context, record.repoPath, ref, record.expectedOid, {
+          ...(options.restoreLockTimeoutMs !== undefined ? { lockTimeoutMs: options.restoreLockTimeoutMs } : {}),
+          reflogMessage: `${RESTORE_REFLOG_PREFIX}${restoreNonce}`,
+        });
+        if (outcome === "restored") {
+          await options.afterRestore?.();
+          const verified = await verifyRestoredBranchIdentity(
+            context,
+            record.repoPath,
+            ref,
+            record.expectedOid,
+            restoreNonce,
+          );
+          if (verified.status === "matched") {
+            return {
+              state: "pending",
+              reason: "checked_out",
+              restoredIdentityToken: verified.identityToken,
+            };
+          }
+          if (verified.status === "mismatch") {
+            return {
+              state: "retained",
+              reason: "ref_changed_or_recreated",
+              identityProof: { stage: "reclaim", status: "changed", reason: verified.reason },
+            };
+          }
+          return { state: "pending", reason: "git_unavailable", restorePending: true, restoreNonce };
+        }
+        if (outcome === "exists") {
+          const after = await localBranchOid(context, record.repoPath, ref).catch(() => undefined);
+          return {
+            state: "retained",
+            reason: "ref_changed_or_recreated",
+            identityProof: {
+              stage: "reclaim",
+              status: "changed",
+              reason: after && after !== record.expectedOid ? "ref_oid_changed" : "identity_rotated",
+            },
+          };
+        }
+        return { state: "pending", reason: "git_unavailable", restorePending: true, restoreNonce };
+      }
+    }
+
     if (record.reasons.includes("default_branch")) {
       return { state: "retained", reason: "default_branch" };
     }
@@ -2895,10 +3680,9 @@ export async function reclaimRetainedWorktreeRef(
     if (!defaultBranch) return { state: "pending", reason: "default_unknown" };
     if (defaultBranch === branch) return { state: "retained", reason: "default_branch" };
 
-    const checkedOut = parseWorktreePorcelain(
-      await command(context, record.repoPath, ["worktree", "list", "--porcelain", "-z"]),
-    ).some((entry) => entry.branch === branch);
-    if (checkedOut) return { state: "pending", reason: "checked_out" };
+    if (await isBranchListedInWorktrees(context, record.repoPath, branch)) {
+      return { state: "pending", reason: "checked_out" };
+    }
 
     const currentIdentity = await localBranchIdentity(context, record.repoPath, ref);
     if (!currentIdentity) return { state: "completed", reason: "already_missing" };
@@ -2909,7 +3693,7 @@ export async function reclaimRetainedWorktreeRef(
         identityProof: { stage: "reclaim", status: "changed", reason: "ref_oid_changed" },
       };
     }
-    if (!record.identityToken) {
+    if (!effectiveIdentityToken) {
       return {
         state: "retained",
         reason: "identity_unproved",
@@ -2925,7 +3709,7 @@ export async function reclaimRetainedWorktreeRef(
         identityProof: { ...currentIdentity.identityProof, stage: "reclaim" },
       };
     }
-    if (currentIdentity.identityToken !== record.identityToken) {
+    if (currentIdentity.identityToken !== effectiveIdentityToken) {
       return {
         state: "retained",
         reason: "ref_changed_or_recreated",
@@ -2938,15 +3722,15 @@ export async function reclaimRetainedWorktreeRef(
 
     await options.beforeDelete?.();
 
-    // Re-read the mutable global facts immediately before the compare-and-delete. A default-branch
-    // change or a newly shared checkout is never treated as permission inherited from an old scan.
+    // Re-read the mutable global facts immediately before taking worktree locks so HEAD.lock /
+    // index.lock stay held only across the minimal critical section (well under Git's default
+    // 100 ms core.filesRefLockTimeout) and already-checked-out branches return without locking.
     const finalDefault = await readRepositoryDefaultBranch(record.repoPath, { ...options, context });
-    if (!finalDefault) return { state: "pending", reason: "default_unknown" };
+    if (!finalDefault) return attachAdoptedToken({ state: "pending", reason: "default_unknown" });
     if (finalDefault === branch) return { state: "retained", reason: "default_branch" };
-    const finallyCheckedOut = parseWorktreePorcelain(
-      await command(context, record.repoPath, ["worktree", "list", "--porcelain", "-z"]),
-    ).some((entry) => entry.branch === branch);
-    if (finallyCheckedOut) return { state: "pending", reason: "checked_out" };
+    if (await isBranchListedInWorktrees(context, record.repoPath, branch)) {
+      return attachAdoptedToken({ state: "pending", reason: "checked_out" });
+    }
     const finalIdentity = await localBranchIdentity(context, record.repoPath, ref);
     if (!finalIdentity) return { state: "completed", reason: "already_missing" };
     if (finalIdentity.oid !== record.expectedOid) {
@@ -2956,7 +3740,7 @@ export async function reclaimRetainedWorktreeRef(
         identityProof: { stage: "reclaim", status: "changed", reason: "ref_oid_changed" },
       };
     }
-    if (finalIdentity.identityToken !== record.identityToken) {
+    if (finalIdentity.identityToken !== effectiveIdentityToken) {
       return {
         state: "retained",
         reason: "ref_changed_or_recreated",
@@ -2965,27 +3749,178 @@ export async function reclaimRetainedWorktreeRef(
           : { ...finalIdentity.identityProof, stage: "reclaim" },
       };
     }
-    try {
-      await command(context, record.repoPath, ["update-ref", "-d", ref, record.expectedOid]);
+
+    const executeFinalDelete = async (
+      locked?: {
+        keeper: { assertActive(): void };
+        syncLockedAdminDirs(): Promise<boolean>;
+        isBranchInUse(targetBranch: string): Promise<boolean>;
+      },
+    ): Promise<RetainedWorktreeRefReclaimResult> => {
+      locked?.keeper.assertActive();
+      if (locked && await locked.isBranchInUse(branch)) {
+        return { state: "pending", reason: "checked_out" };
+      }
+      if (locked) {
+        await options.beforeLockedDelete?.();
+        if (await locked.syncLockedAdminDirs() && await locked.isBranchInUse(branch)) {
+          return { state: "pending", reason: "checked_out" };
+        }
+        locked.keeper.assertActive();
+      }
+      const restoreNonce = randomUUID();
+      let abortedResult: RetainedWorktreeRefReclaimResult | undefined;
+      let deletedByErrorPath = false;
+      try {
+        if (locked) {
+          const txOutcome = await deleteBranchRefTransaction(
+            context,
+            record.repoPath,
+            ref,
+            record.expectedOid,
+            {
+              timeoutMs: options.deleteTimeoutMs,
+              onTransactionPid: options.onTransactionPid,
+              onPrepared: async (tx) => {
+                // Verify generation WHILE Git holds `<ref>.lock` so no concurrent Git writer can
+                // delete and recreate `<ref>` at the same OID between check and commit.
+                const preparedIdentity = await localBranchIdentity(context, record.repoPath, ref);
+                await options.afterPreparedRead?.();
+                if (tx.isAborted()) return "abort";
+                if (!preparedIdentity) {
+                  abortedResult = { state: "completed", reason: "already_missing" };
+                  return "abort";
+                }
+                if (preparedIdentity.oid !== record.expectedOid) {
+                  abortedResult = {
+                    state: "retained",
+                    reason: "ref_changed_or_recreated",
+                    identityProof: { stage: "reclaim", status: "changed", reason: "ref_oid_changed" },
+                  };
+                  return "abort";
+                }
+                if (preparedIdentity.identityToken !== effectiveIdentityToken) {
+                  abortedResult = {
+                    state: "retained",
+                    reason: "ref_changed_or_recreated",
+                    identityProof: preparedIdentity.identityToken
+                      ? { stage: "reclaim", status: "changed", reason: "identity_rotated" }
+                      : { ...preparedIdentity.identityProof, stage: "reclaim" },
+                  };
+                  return "abort";
+                }
+                locked.keeper.assertActive();
+                if (tx.isAborted()) return "abort";
+                // Persist repair intent only after `prepare: ok` proves `<ref>.lock` is held: a
+                // crash before `commit\n` causes Git to abort on stdin EOF without deleting `<ref>`.
+                await options.onBeforeDelete?.(restoreNonce, adoptedRestoredToken);
+                if (tx.isAborted()) return "abort";
+                deleteIntentPersisted = { restoreNonce };
+                return "commit";
+              },
+            },
+          );
+          if (txOutcome === "aborted" && abortedResult) return abortedResult;
+        } else {
+          await command(
+            context,
+            record.repoPath,
+            ["update-ref", "--no-deref", "-d", ref, record.expectedOid],
+            options.deleteTimeoutMs,
+          );
+        }
+      } catch (error) {
+        if (error instanceof WorktreeRefDeletionRefusal) throw error;
+        const after = await localBranchOid(context, record.repoPath, ref);
+        if (after) {
+          if (after !== record.expectedOid) {
+            return {
+              state: "retained",
+              reason: "ref_changed_or_recreated",
+              identityProof: { stage: "reclaim", status: "changed", reason: "ref_oid_changed" },
+            };
+          }
+          return { state: "pending", reason: "git_unavailable" };
+        }
+        // The ref is now absent even though Git returned an error (for example a committed
+        // reference-transaction hook timed out). Continue into the native post-delete occupancy
+        // check so an attached sibling worktree still gets the branch restored.
+        deletedByErrorPath = true;
+      }
+      if (locked) {
+        // Always runs whenever the ref is absent after compare-and-delete, even if Git errored
+        // after committing or shutdown cancelled the operation. Uses direct admin-dir reads (same
+        // as deleteOwnedWorktreeRefs) to release HEAD.lock/index.lock within milliseconds.
+        let usedAfterDelete: boolean | "unavailable";
+        try {
+          usedAfterDelete = await locked.isBranchInUse(branch);
+        } catch {
+          usedAfterDelete = "unavailable";
+        }
+        if (usedAfterDelete !== false) {
+          await options.beforeRestore?.();
+          const outcome = await restoreBranchRef(context, record.repoPath, ref, record.expectedOid, {
+            ...(options.restoreLockTimeoutMs !== undefined ? { lockTimeoutMs: options.restoreLockTimeoutMs } : {}),
+            reflogMessage: `${RESTORE_REFLOG_PREFIX}${restoreNonce}`,
+          });
+          if (outcome === "restored") {
+            await options.afterRestore?.();
+            // Verify that the reflog carries this runner's exact restore nonce before adopting the
+            // new generation token; an external replacement at the same OID is never adopted.
+            const verified = await verifyRestoredBranchIdentity(
+              context,
+              record.repoPath,
+              ref,
+              record.expectedOid,
+              restoreNonce,
+            );
+            if (verified.status === "matched") {
+              return {
+                state: "pending",
+                reason: usedAfterDelete === true ? "checked_out" : "git_unavailable",
+                restoredIdentityToken: verified.identityToken,
+              };
+            }
+            if (verified.status === "mismatch") {
+              return {
+                state: "retained",
+                reason: "ref_changed_or_recreated",
+                identityProof: { stage: "reclaim", status: "changed", reason: verified.reason },
+              };
+            }
+            return { state: "pending", reason: "git_unavailable", restorePending: true, restoreNonce };
+          }
+          if (outcome === "exists") {
+            const after = await localBranchOid(context, record.repoPath, ref).catch(() => undefined);
+            return {
+              state: "retained",
+              reason: "ref_changed_or_recreated",
+              identityProof: {
+                stage: "reclaim",
+                status: "changed",
+                reason: after && after !== record.expectedOid ? "ref_oid_changed" : "identity_rotated",
+              },
+            };
+          }
+          return { state: "pending", reason: "git_unavailable", restorePending: true, restoreNonce };
+        }
+      }
+      if (deletedByErrorPath) return { state: "completed", reason: "already_missing" };
       return {
         state: "completed",
         reason: "deleted",
         identityProof: { stage: "reclaim", status: "proved", reason: "proof_recorded" },
       };
-    } catch {
-      const after = await localBranchOid(context, record.repoPath, ref);
-      if (!after) return { state: "completed", reason: "already_missing" };
-      if (after !== record.expectedOid) {
-        return {
-          state: "retained",
-          reason: "ref_changed_or_recreated",
-          identityProof: { stage: "reclaim", status: "changed", reason: "ref_oid_changed" },
-        };
-      }
-      return { state: "pending", reason: "git_unavailable" };
+    };
+
+    if (context.kind === "native") {
+      const commonGitDir = await resolveNativeCommonGitDir(context, record.repoPath);
+      if (!commonGitDir) return attachAdoptedToken({ state: "pending", reason: "git_unavailable", ...preserveRestorePending() });
+      return attachAdoptedToken(await withLockedWorktrees(commonGitDir, executeFinalDelete, options.refDeletionLocks, "replay"));
     }
+    return attachAdoptedToken(await executeFinalDelete());
   } catch {
-    return { state: "pending", reason: "git_unavailable" };
+    return attachAdoptedToken({ state: "pending", reason: "git_unavailable", ...preserveRestorePending() });
   }
 }
 
@@ -3314,7 +4249,7 @@ export async function discardWorktreeIfSafe(
         armedAt: Date.now(),
         createdAt: Date.now(),
         updatedAt: Date.now(),
-      }, { context });
+      }, { context, refDeletionLocks: options.refDeletionLocks });
     }
     await pruneOwnRegistration(context, repoPath, handle.path);
     return { removed: true };
@@ -3880,6 +4815,40 @@ async function resolveNativeGitDirFast(path: string): Promise<string | null> {
   }
 }
 
+/** Re-read the command's own checkout each time: neither a configured repository path nor a
+ * previous command's directory is an identity for a checkout whose Git marker was replaced.
+ * Use the existing native filesystem resolver so coordination adds no Git subprocesses. */
+export async function resolveNativeCommonGitDirFast(path: string): Promise<string | null> {
+  let directory = resolve(path);
+  let gitDir: string | null;
+  for (;;) {
+    gitDir = await resolveNativeGitDirFast(directory);
+    if (gitDir) break;
+    try {
+      // An unreadable/unsupported marker belongs to this repository. Do not accidentally
+      // coordinate its Git against a parent repository instead; preserve the Git fallback.
+      await lstat(join(directory, ".git"));
+      return null;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") return null;
+    }
+    // Bare repositories have no .git marker and must not inherit a parent's identity either.
+    if (await lstat(join(directory, "HEAD")).then(() => true, () => false) &&
+        await lstat(join(directory, "objects")).then(() => true, () => false)) return null;
+    const parent = resolve(directory, "..");
+    if (parent === directory) return null;
+    directory = parent;
+  }
+  if (!gitDir) return null;
+  try {
+    const common = await readRegularTextFile(join(gitDir, "commondir"));
+    if (common === null) return gitDir;
+    return common.trim() ? resolve(gitDir, common.trim()) : null;
+  } catch {
+    return null;
+  }
+}
+
 function parseStatusV2Result(stdout: string): { branchOid: string | null; clean: boolean } {
   let branchOid: string | null = null;
   let clean = true;
@@ -4062,30 +5031,240 @@ export async function worktreeRollbackWork(
   }
 }
 
+/** Detailed variant of `releaseUnchangedBranch` distinguishing terminal keep (`kept`) from
+ * transient lock contention (`busy`) and transient post-delete restore failure (`restore_pending`),
+ * so callers can retry busy releases and pending restores without stranding branches or leaving
+ * concurrently attached worktree HEADs unresolved. */
+export async function releaseUnchangedBranchDetailed(
+  repoPath: string,
+  branch: string,
+  expectedCommit: string,
+  options: WorktreeOptions & {
+    /** Generation token previously captured for this branch; when `requireIdentityToken` is set,
+     * a missing or rotated token keeps the branch so deferred rollbacks never delete a same-OID
+     * branch recreated by another writer. */
+    expectedIdentityToken?: string;
+    requireIdentityToken?: boolean;
+    /** Only cleanup-journal callers with durable replay may defer to checkout activity. */
+    deferForCheckout?: boolean;
+    /** Called immediately before `update-ref -d` so callers can persist crash-recoverable repair intent. */
+    onBeforeDelete?: () => Promise<void> | void;
+    /** Test-only seam running inside the native worktree-lock scope, right before `update-ref -d`. */
+    beforeLockedDelete?: () => Promise<void>;
+    /** Test-only seam running inside `onPrepared` immediately after reflog/generation reads, before `onBeforeDelete`. */
+    afterPreparedRead?: () => Promise<void> | void;
+    /** Test-only seam running right before post-delete `restoreBranchRef` after a detected attachment. */
+    beforeRestore?: () => Promise<void>;
+    /** Override Git's ref-lock wait timeout during compare-and-create restore (for deterministic tests). */
+    restoreLockTimeoutMs?: number;
+    /** Override timeout for `update-ref -d` (for deterministic tests of prepare/onPrepared timeouts). */
+    deleteTimeoutMs?: number;
+    /** Test-only seam observing the native `git update-ref --stdin` transaction child PID. */
+    onTransactionPid?: (pid: number) => void;
+    /** Optional command runner override for deterministic unit tests (e.g. WSL and lookup-error paths). */
+    runGitCommand?: typeof runContextCommand;
+  } = {},
+): Promise<ReleaseUnchangedBranchResult> {
+  const context = options.context ?? nativeContext;
+  if (!/^[a-f0-9]{40,64}$/u.test(expectedCommit)) return { state: "kept" };
+  const runGit = async (args: string[], timeoutMs = 30_000): Promise<string> => (
+    options.runGitCommand
+      ? (await options.runGitCommand(context, "git", args, { cwd: repoPath, timeoutMs })).stdout
+      : command(context, repoPath, args, timeoutMs)
+  );
+  const readBranchOid = async (ref: string): Promise<string | undefined> => {
+    const refs = await runGit(["for-each-ref", "--format=%(refname)%09%(objectname)", ref]);
+    const oid = refs.split(/\r?\n/u).map((line) => line.split("\t", 2))
+      .find(([candidate]) => candidate === ref)?.[1]?.trim();
+    if (!oid) return undefined;
+    if (!/^[a-f0-9]{40,64}$/u.test(oid)) throw new Error("local branch has an invalid object id");
+    return oid;
+  };
+  try {
+    const validatedBranch = options.runGitCommand
+      ? (() => {
+        safeGitArgument(branch, "worktree branch");
+        return runGit(["check-ref-format", "--branch", branch]).then((out) => {
+          if (out.trim() !== branch) throw new Error("worktree branch did not round-trip through Git validation");
+          return branch;
+        });
+      })()
+      : validateBranch(context, repoPath, branch);
+    const resolvedBranch = await validatedBranch;
+    const ref = `refs/heads/${resolvedBranch}`;
+    const isListed = async (): Promise<boolean> => (
+      parseWorktreePorcelain(await runGit(["worktree", "list", "--porcelain", "-z"]))
+        .some((entry) => entry.branch === resolvedBranch)
+    );
+    const readReflog = async (): Promise<string> => (
+      options.runGitCommand
+        ? runGit(["reflog", "show", "--format=%H", ref])
+        : (await runWorktreeHistoryGit(context, ["reflog", "show", "--format=%H", ref], { cwd: repoPath })).stdout
+    );
+    const verifyRollbackGeneration = async (): Promise<"ok" | "missing" | "mismatch"> => {
+      if (!options.requireIdentityToken && !options.expectedIdentityToken) return "ok";
+      if (!options.expectedIdentityToken) return "mismatch";
+      const currentIdentity = await localBranchIdentity(context, repoPath, ref);
+      if (!currentIdentity) return "missing";
+      if (currentIdentity.oid !== expectedCommit ||
+          !currentIdentity.identityToken ||
+          currentIdentity.identityToken !== options.expectedIdentityToken) {
+        return "mismatch";
+      }
+      return "ok";
+    };
+
+    // Pre-check occupancy, reflog, and generation BEFORE acquiring worktree locks:
+    // 1. An already-checked-out branch (including a kept partial worktree holding a crashed
+    //    index.lock) returns terminal `kept` immediately instead of contending as `busy`.
+    // 2. Keeps HEAD.lock/index.lock held only across the minimal locked critical section.
+    // No prune: that would also drop other worktrees whose directories are only away for now. A
+    // stale registration that still names this branch just keeps the branch.
+    if (await isListed()) return { state: "kept" };
+    const initialHistory = await readReflog();
+    if (initialHistory.split("\n").filter(Boolean).length > 1) return { state: "kept" };
+    const initialGeneration = await verifyRollbackGeneration();
+    if (initialGeneration === "missing") return { state: "deleted" };
+    if (initialGeneration === "mismatch") return { state: "kept" };
+
+    const executeRelease = async (
+      locked?: {
+        keeper: { assertActive(): void };
+        syncLockedAdminDirs(): Promise<boolean>;
+        isBranchInUse(targetBranch: string): Promise<boolean>;
+      },
+    ): Promise<ReleaseUnchangedBranchResult> => {
+      locked?.keeper.assertActive();
+      if (locked && await locked.isBranchInUse(resolvedBranch)) {
+        return { state: "kept" };
+      }
+      if (locked) {
+        await options.beforeLockedDelete?.();
+        if (await locked.syncLockedAdminDirs() && await locked.isBranchInUse(resolvedBranch)) {
+          return { state: "kept" };
+        }
+        locked.keeper.assertActive();
+      }
+      let abortedResult: ReleaseUnchangedBranchResult | undefined;
+      try {
+        if (locked && !options.runGitCommand) {
+          const txOutcome = await deleteBranchRefTransaction(
+            context,
+            repoPath,
+            ref,
+            expectedCommit,
+            {
+              timeoutMs: options.deleteTimeoutMs,
+              onTransactionPid: options.onTransactionPid,
+              onPrepared: async (tx) => {
+                // Re-verify reflog length and generation WHILE Git holds `<ref>.lock` so no
+                // concurrent Git writer can advance, reset, or replace `<ref>` before commit.
+                const preparedHistory = await readReflog();
+                if (tx.isAborted()) return "abort";
+                if (preparedHistory.split("\n").filter(Boolean).length > 1) {
+                  abortedResult = { state: "kept" };
+                  return "abort";
+                }
+                const preparedGeneration = await verifyRollbackGeneration();
+                await options.afterPreparedRead?.();
+                if (tx.isAborted()) return "abort";
+                if (preparedGeneration === "missing") {
+                  abortedResult = { state: "deleted" };
+                  return "abort";
+                }
+                if (preparedGeneration === "mismatch") {
+                  abortedResult = { state: "kept" };
+                  return "abort";
+                }
+                locked.keeper.assertActive();
+                if (tx.isAborted()) return "abort";
+                // Persist repair intent only after `prepare: ok` proves `<ref>.lock` is held.
+                await options.onBeforeDelete?.();
+                return "commit";
+              },
+            },
+          );
+          if (txOutcome === "aborted" && abortedResult) return abortedResult;
+        } else {
+          if (locked) await options.onBeforeDelete?.();
+          await runGit(["update-ref", "--no-deref", "-d", ref, expectedCommit], options.deleteTimeoutMs);
+        }
+      } catch (error) {
+        if (error instanceof WorktreeRefDeletionRefusal) throw error;
+        let after: string | undefined;
+        try {
+          after = await readBranchOid(ref);
+        } catch {
+          // Git failed during deletion AND could not confirm whether the ref is absent:
+          // keep repair intent pending on native; stay conservative (`kept`) on non-native.
+          return locked ? { state: "restore_pending" } : { state: "kept" };
+        }
+        if (after) {
+          return after === expectedCommit ? { state: "busy" } : { state: "kept" };
+        }
+        // Ref is confirmed absent despite Git erroring (for example a committed hook timed out):
+        // native falls through to post-delete occupancy check/restore; non-native returns `deleted`.
+      }
+      if (locked) {
+        // Always runs whenever the ref is absent after compare-and-delete, even if Git errored
+        // after committing or shutdown cancelled the operation. Uses direct admin-dir reads so
+        // HEAD.lock/index.lock release within milliseconds.
+        let usedAfterDelete: boolean;
+        try {
+          usedAfterDelete = await locked.isBranchInUse(resolvedBranch);
+        } catch {
+          usedAfterDelete = true;
+        }
+        if (usedAfterDelete) {
+          await options.beforeRestore?.();
+          const outcome = await restoreBranchRef(context, repoPath, ref, expectedCommit, {
+            ...(options.restoreLockTimeoutMs !== undefined ? { lockTimeoutMs: options.restoreLockTimeoutMs } : {}),
+          });
+          return outcome === "failed" ? { state: "restore_pending" } : { state: "kept" };
+        }
+      }
+      return { state: "deleted" };
+    };
+
+    if (context.kind === "native") {
+      const commonGitDir = await resolveNativeCommonGitDir(context, repoPath);
+      if (!commonGitDir) return { state: "busy" };
+      try {
+        return await withLockedWorktrees(commonGitDir, executeRelease, options.refDeletionLocks,
+          options.deferForCheckout ? "replay" : "deletion");
+      } catch (error) {
+        if (error instanceof WorktreeRefDeletionRefusal && await isListed().catch(() => false)) {
+          return { state: "kept" };
+        }
+        throw error;
+      }
+    }
+    return await executeRelease();
+  } catch (error) {
+    if (error instanceof WorktreeRefDeletionRefusal) return { state: "busy" };
+    return { state: "kept" };
+  }
+}
+
 /** Give back a branch an attempt made, only while it is still exactly where the attempt made it, no
  * worktree has it, and its reflog holds nothing beyond its creation, since deleting a branch deletes
- * that too. The delete itself compares the tip, so a commit landing first keeps the branch. Returns
- * whether the branch is gone. */
+ * that too. On native repositories, journaled worktree HEAD.lock/index.lock coordination guards the
+ * occupancy scan through compare-and-delete and restores the ref if a lock-bypassing checkout lands
+ * concurrently. Returns whether the branch is gone. */
 export async function releaseUnchangedBranch(
   repoPath: string,
   branch: string,
   expectedCommit: string,
-  options: WorktreeOptions = {},
+  options: WorktreeOptions & {
+    /** Test-only seam running inside the native worktree-lock scope, right before `update-ref -d`. */
+    beforeLockedDelete?: () => Promise<void>;
+    /** Test-only seam running right before post-delete `restoreBranchRef` after a detected attachment. */
+    beforeRestore?: () => Promise<void>;
+    /** Override Git's ref-lock wait timeout during compare-and-create restore (for deterministic tests). */
+    restoreLockTimeoutMs?: number;
+  } = {},
 ): Promise<boolean> {
-  const context = options.context ?? nativeContext;
-  try {
-    // No prune: that would also drop other worktrees whose directories are only away for now. A stale
-    // registration that still names this branch just keeps the branch.
-    const listed = parseWorktreePorcelain(await command(context, repoPath, ["worktree", "list", "--porcelain", "-z"]));
-    if (listed.some((entry) => entry.branch === branch)) return false;
-    const { stdout: history } = await runWorktreeHistoryGit(context,
-      ["reflog", "show", "--format=%H", `refs/heads/${branch}`], { cwd: repoPath });
-    if (history.split("\n").filter(Boolean).length > 1) return false;
-    await command(context, repoPath, ["update-ref", "-d", `refs/heads/${branch}`, expectedCommit]);
-    return true;
-  } catch {
-    return false;
-  }
+  return (await releaseUnchangedBranchDetailed(repoPath, branch, expectedCommit, options)).state === "deleted";
 }
 
 /** A linked worktree's directory outlived its Git registration: `git worktree prune` ran while a

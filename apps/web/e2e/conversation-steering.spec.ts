@@ -229,10 +229,10 @@ for (const theme of ["light", "dark"] as const) {
 
 const fixtureUrl = "/command-inbox-projects-e2e.html?scenario=conversation-steering";
 
-async function openSteeringSession(page: Page) {
-  await page.goto(fixtureUrl);
+async function openSteeringSession(page: Page, url = fixtureUrl) {
+  await page.goto(url);
   await page.evaluate(() => localStorage.clear());
-  await page.goto(fixtureUrl);
+  await page.goto(url);
   await page.getByRole("button", { name: /Alpha Session/ }).click();
   const expand = page.getByRole("button", { name: "Open Session", exact: true });
   await waitForSessionPreview(page);
@@ -1004,6 +1004,115 @@ test("editing a queued message is a 40px strip in the card, a check in the Send 
   await expect(page.locator(".composer-input")).toHaveValue("Unsent local draft");
   await expect(tray(page).locator('[aria-current="true"]')).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Send", exact: true }).locator("svg.lucide-arrow-up")).toHaveCount(1);
+});
+
+for (const { name, width, height } of [
+  { name: "desktop", width: 1440, height: 900 },
+  { name: "phone", width: 390, height: 844 },
+]) test(`an unsaved queued edit is there again after another session was opened, on a ${name} (#5423)`, async ({ page }) => {
+  await page.setViewportSize({ width, height });
+  // A phone's Back is in the app bar, which the page has only when asked.
+  if (name === "phone") await openSteeringSession(page, `${fixtureUrl}&sessionShell=1`);
+  await seedEditableQueue(page);
+  const composer = page.locator(".composer-input");
+  await composer.fill("Unsent local draft");
+  const row = page.getByTestId("queued-prompt-queue-edit");
+  if (name === "phone") {
+    await row.getByRole("button", { name: "Queued Message Actions" }).click();
+    await page.getByRole("menu", { name: "Queued Message Actions" }).getByRole("menuitem", { name: "Edit Message" }).click();
+  } else await row.getByRole("button", { name: "Edit Queued Message" }).click();
+  await expect(composer).toHaveValue("Run the integration suite after the migration lands");
+  await composer.fill("Run the integration suite twice, then post the timings");
+
+  // Back to the Inbox, to another session, and back. A phone lists both without Project tabs.
+  if (name === "phone") {
+    const back = page.getByRole("button", { name: "Back to Sessions" });
+    await back.click();
+    await page.getByRole("button", { name: /No Project Session/ }).click();
+    await expect(composer).toHaveValue("");
+    await back.click();
+    await page.getByRole("button", { name: /Alpha Session/ }).click();
+  } else await reopenSteeringSession(page);
+  await page.screenshot({ path: test.info().outputPath(`queued-edit-kept-${name}.png`) });
+  await expect(composer).toHaveValue("Run the integration suite twice, then post the timings");
+  const strip = page.locator(".composer-box > .composer-mode.is-recovered");
+  await expect(strip.locator(".composer-mode-title")).toHaveText("Recovered Queued Message");
+  await expect(strip.locator(".composer-mode-reason")).toHaveText("This edit hasn't been saved yet.");
+  await expect(page.getByRole("button", { name: "Save Queued Message", exact: true })).toBeEnabled();
+  await expect(page.locator(".session-notice-slot .notice.t-danger")).toHaveCount(0);
+  await expectFullyInViewport(strip.locator(".composer-mode-actions"), "Recovery actions");
+  await expectPageNoHorizontalOverflow(page);
+
+  await strip.getByRole("button", { name: "Dismiss Recovery" }).click();
+  await expect(composer).toHaveValue("Unsent local draft");
+  await expandTray(page);
+  await expect(page.getByTestId("queued-prompt-queue-edit")).toContainText("Run the integration suite after the migration lands");
+  expect(await page.evaluate(() => window.__WOLLIPOG_PROJECT_INBOX_E2E__.promptRequests().length)).toBe(0);
+});
+
+for (const saved of [true, false]) test(`text added to a recovered edit in one tab survives a reload when another tab's Save of it ${saved ? "succeeds" : "fails"} (#5424)`, async ({ page, context }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await seedEditableQueue(page);
+  await page.evaluate(() => window.__WOLLIPOG_PROJECT_INBOX_E2E__.seedQueuedEditRecovery("session-alpha", {
+    edit: {
+      promptId: "queue-edit", text: "Run the integration suite after the migration lands", images: [], editRevision: "r1",
+      displacedDraft: { text: "", images: [] },
+    },
+    draft: { text: "Run the integration suite twice", images: [] },
+    error: "This queued message edit was not saved.",
+  }));
+  await reopenSteeringSession(page);
+  const composer = page.locator(".composer-input");
+  await expect(composer).toHaveValue("Run the integration suite twice");
+
+  const openInTab = async (tab: Page) => {
+    await tab.goto(fixtureUrl);
+    await tab.getByRole("tab", { name: /Alpha/ }).click();
+    await tab.getByRole("button", { name: /Alpha Session/ }).click();
+    const expand = tab.getByRole("button", { name: "Open Session", exact: true });
+    await waitForSessionPreview(tab);
+    if (await expand.isVisible()) await expand.click();
+    await expect(tab.locator(".session-bar")).toBeVisible();
+  };
+  const other = await context.newPage();
+  await openInTab(other);
+  await expect(other.locator(".composer-input")).toHaveValue("Run the integration suite twice");
+
+  await composer.fill("Run the integration suite twice, then post the timings");
+  await other.getByRole("button", { name: "Save Queued Message", exact: true }).click();
+  await expect.poll(() => other.evaluate(() => window.__WOLLIPOG_PROJECT_INBOX_E2E__.queuedEditSaving())).toBe(true);
+  // This tab leaves the session while the other one is still saving.
+  await page.getByRole("button", { name: "Back to Sessions" }).click();
+  await page.getByRole("tab", { name: /No Project/ }).click();
+  await page.getByRole("button", { name: /No Project Session/ }).click();
+  await waitForSessionPreview(page);
+  await other.evaluate((ok) => window.__WOLLIPOG_PROJECT_INBOX_E2E__.settleQueuedEdit(ok), saved);
+  const otherStrip = other.locator(".composer-box > .composer-mode.is-recovered");
+  await expect(otherStrip).toHaveCount(saved ? 0 : 1);
+
+  await openInTab(page);
+  await page.screenshot({ path: test.info().outputPath(`two-tab-edit-${saved ? "saved" : "failed"}.png`) });
+  const strip = page.locator(".composer-box > .composer-mode.is-recovered");
+  await expect(strip.locator(".composer-mode-title")).toHaveText("Recovered Queued Message");
+  if (!saved) {
+    // The Save that failed is the latest, so it is offered first.
+    await expect(composer).toHaveValue("Run the integration suite twice");
+    await strip.getByRole("button", { name: "Dismiss Recovery" }).click();
+    await expect(strip).toHaveCount(0);
+    await reopenSteeringSession(page);
+  }
+  await expect(composer).toHaveValue("Run the integration suite twice, then post the timings");
+  if (saved) {
+    await expect(strip.locator(".composer-mode-reason")).toHaveText(
+      "This queued message changed elsewhere. The recovered edit cannot overwrite its newer revision.");
+  }
+  await strip.getByRole("button", { name: "Dismiss Recovery" }).click();
+  await reopenSteeringSession(page);
+  await expect(strip).toHaveCount(0);
+  await expandTray(page);
+  await expect(page.getByTestId("queued-prompt-queue-edit")).toContainText(
+    saved ? "Run the integration suite twice" : "Run the integration suite after the migration lands");
+  expect(await page.evaluate(() => window.__WOLLIPOG_PROJECT_INBOX_E2E__.promptRequests().length)).toBe(0);
 });
 
 test("a recovered edit that can't be retried says why in the strip, and Save is described by it (#2194)", async ({ page }) => {

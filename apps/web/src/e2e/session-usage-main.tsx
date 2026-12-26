@@ -9,6 +9,8 @@ import { ApiProvider } from "../api-context.js";
 import type { ViewNavigation } from "../navigation.js";
 import { StoreProvider, useStoreActions, useStoreSelector } from "../store.js";
 import { UI_SOCKET_OPEN, type UiConnectionRuntime, type UiSocket } from "../ui-transport.js";
+import { DictationNotices } from "../components/DictationNotices.js";
+import { FeedbackProvider } from "../components/FeedbackProvider.js";
 import { OfflineBanner } from "../components/OfflineBanner.js";
 import { SessionDetail } from "../components/SessionDetail.js";
 import { setQuestionResponseStyle } from "../question-response-style.js";
@@ -478,6 +480,22 @@ if (composerFixture) {
   session.serviceTier = serviceTiers ? "fast" : null;
   session.contextWindow = 1_000_000;
 }
+// `?codexCheck` (#5369): the harness's latest check got no answer. `no-models` has none it last listed,
+// and `many-models` lists more than fit, with the session's own model last.
+if (params.has("codexCheck")) {
+  for (const agent of runner.agents) {
+    agent.codexAppServer = { status: "supported", appServerAvailable: true, revalidation: { verifiedAt: Date.now() - 5 * 60_000,
+      failure: { code: "probe_timeout", message: "Wollipog couldn't check this Codex installation in time.", retryable: true } } };
+    if (params.get("codexCheck") === "no-models" && agent.capabilities) Object.assign(agent.capabilities, { models: [], effortLevels: [] });
+    if (params.get("codexCheck") === "many-models") {
+      agent.capabilities?.models.unshift(...Array.from({ length: 13 }, (_, index) => ({
+        id: `fixture-model-${index + 1}`, efforts: ["low", "medium", "high"],
+        displayName: index % 3 ? `Fixture Model ${index + 1}` : `Fixture Model ${index + 1} Extended Context Research Preview for Long Running Tasks`,
+        description: index % 2 ? "For everyday tasks." : "For long tasks that read and change many files across several repositories.",
+      })));
+    }
+  }
+}
 if (params.get("plan") === "1") session.permissionMode = "plan";
 // A model that can't read images: the + menu's Attach Image… row refuses with its reason (#2203).
 if (params.get("images") === "none") {
@@ -852,6 +870,9 @@ const client = {
   },
   restart: async () => {
     document.body.dataset.composerAction = "restart";
+    // Why the machine lists the session's agent as unavailable (#3760): the server's 409.
+    const unavailable = params.get("agent-unavailable");
+    if (unavailable) throw new ApiError(`agent '${session.agentId}' is unavailable on runner '${session.runnerId}': ${unavailable}`, 409);
     return { ...session, status: "starting" as const };
   },
   answerQuestion: async () => {
@@ -1095,6 +1116,8 @@ const frame = (
 createRoot(document.getElementById("root")!).render(
   <ApiProvider client={client}>
     <StoreProvider connection={connection} navigation={navigation}>
+      <FeedbackProvider>
+      <DictationNotices />
       <EventSeeder />
       {inShell ? (
         <div className="app">
@@ -1105,6 +1128,7 @@ createRoot(document.getElementById("root")!).render(
           </main>
         </div>
       ) : frame}
+      </FeedbackProvider>
     </StoreProvider>
   </ApiProvider>,
 );

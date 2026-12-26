@@ -18,6 +18,7 @@ import React, {
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import remarkBreaks from "remark-breaks";
+import { signedUrlExpiry } from "@wollipog/protocol";
 import {
   highlightCodeBlock,
   loadCodeHighlighter,
@@ -363,32 +364,6 @@ export function transcriptMediaLabel(
   return kind === "image" ? "Image" : "Video";
 }
 
-const SIGNED_URL_DATE = /^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z$/;
-
-/** When a signed URL stops working, read from its own query string; null when it names no expiry. */
-export function transcriptMediaExpiry(href: string): number | null {
-  let params: URLSearchParams;
-  try {
-    params = new URL(href).searchParams;
-  } catch {
-    return null;
-  }
-  // S3 and GCS V4: a signing time plus a lifetime in seconds.
-  for (const prefix of ["X-Amz", "X-Goog"]) {
-    const date = SIGNED_URL_DATE.exec(params.get(`${prefix}-Date`) ?? "");
-    const lifetime = Number(params.get(`${prefix}-Expires`) ?? Number.NaN);
-    if (date && Number.isFinite(lifetime)) {
-      const [year, month, day, hour, minute, second] = date.slice(1).map(Number) as [number, number, number, number, number, number];
-      return Date.UTC(year, month - 1, day, hour, minute, second) + lifetime * 1000;
-    }
-  }
-  // S3 V2 and CloudFront: epoch seconds. Azure SAS: an ISO 8601 end time.
-  const epoch = params.get("Expires");
-  if (epoch && /^\d+$/.test(epoch)) return Number(epoch) * 1000;
-  const sasEnd = Date.parse(params.get("se") ?? "");
-  return Number.isFinite(sasEnd) ? sasEnd : null;
-}
-
 /** A video's length as `m:ss` or `h:mm:ss`; null while unknown (a live or unindexed stream). */
 export function formatTranscriptMediaDuration(seconds: number): string | null {
   if (!Number.isFinite(seconds) || seconds < 0) return null;
@@ -421,7 +396,7 @@ function TranscriptMediaFigure({ href, kind, label, settled, imageAlt }: {
   const nameId = useId();
   const failed = state.phase === "failed";
   const meta = state.phase === "loaded" ? state.meta : null;
-  const expiry = failed ? transcriptMediaExpiry(href) : null;
+  const expiry = failed ? signedUrlExpiry(href) : null;
   const reason = expiry !== null && expiry <= Date.now() ? "Link expired" : `Couldn't load this ${kind}`;
   const showMedia = settled && !failed;
   const host = useContext(MediaHostContext);

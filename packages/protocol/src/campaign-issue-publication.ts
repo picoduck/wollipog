@@ -12,6 +12,9 @@ export function validGitlabPublisher(publisher: IssuePublisher | undefined, repo
     Number.isSafeInteger(publisher.accountId) && publisher.accountId > 0;
 }
 
+/** The longest publication `sanitizedBody`, in UTF-16 characters; GitHub's own issue body limit. */
+export const ISSUE_PUBLICATION_BODY_MAX_CHARS = 65_536;
+
 /** GitLab interprets slash commands in descriptions and splits label names on commas.
  * A publication must not authorize additional actions or a different set of labels. */
 export function gitlabPublicationPayloadValid(body: string, labels: string[]): boolean {

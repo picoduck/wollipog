@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import { collectCertification, forgeReader, fullTestStepsPassed, main } from "./release-certification.mjs";
-import { REQUIRED, WORKER } from "./main-rolling-validation.mjs";
+import { REQUIRED, UNIT_SHARDS, WORKER } from "./main-rolling-validation.mjs";
 import { BROWSER_SHARDS } from "./browser-shard-count.mjs";
 
 const repository = "example/project";
@@ -120,6 +120,20 @@ test("release certification requires delegated recovery execution even when its 
     if (conclusion === null) delegated.steps = delegated.steps.filter((step) => step.name !== "Verify Recorded-Boundary Pipeline Recovery");
     else delegated.steps.find((step) => step.name === "Verify Recorded-Boundary Pipeline Recovery").conclusion = conclusion;
     assert.equal(fullTestStepsPassed(inventory), false, `test step ${conclusion} cannot satisfy the release proof`);
+  }
+});
+
+test("every Node shard needs its job and executed step, including the fifth", () => {
+  assert.equal(UNIT_SHARDS.length, 5);
+  for (const unit of UNIT_SHARDS) {
+    const name = `Full Validation / ${unit}`;
+    assert.equal(fullTestStepsPassed(jobs().filter(job => job.name !== name)), false, `missing ${name}`);
+    for (const conclusion of [null, "skipped", "failure"]) {
+      const inventory = jobs(), unitJob = inventory.find(job => job.name === name);
+      if (conclusion === null) unitJob.steps = unitJob.steps.filter(step => step.name !== "Unit Tests");
+      else unitJob.steps.find(step => step.name === "Unit Tests").conclusion = conclusion;
+      assert.equal(fullTestStepsPassed(inventory), false, `${name}/${conclusion}`);
+    }
   }
 });
 

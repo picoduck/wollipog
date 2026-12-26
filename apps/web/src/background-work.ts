@@ -1,6 +1,6 @@
 import type { BackgroundDeliveryView, ManagedBackgroundJobEnd, ManagedBackgroundJobView } from "@wollipog/protocol";
 import type { BackgroundJobCurrentState } from "./background-job-stop.js";
-import { formatClock, formatRecordedRelativeTime } from "./format.js";
+import { formatClock, formatDuration, formatRecordedRelativeTime } from "./format.js";
 import { statusMeta, type StatusMeta } from "./status-meta.js";
 
 /**
@@ -203,6 +203,27 @@ export function backgroundJobGroupStatus(
   }
   if (partial) return { key: "unverified" };
   return { key: "returning" };
+}
+
+/**
+ * What a job's row and its Job Detail page both work out before wording it (#5151). `duration`
+ * ticks only while the job is running; otherwise it ends at the recorded finish, or when the job was
+ * last seen. It is "" where it can't be measured. `unfinishedSiblings` counts the other jobs of its
+ * turn that have not finished, from the group's `backgroundJobGroupCounts`.
+ */
+export function backgroundJobFacts(
+  job: ManagedBackgroundJobView,
+  state: BackgroundJobCurrentState,
+  counts: { total: number; finished: number },
+  now: number,
+): { running: boolean; duration: string; unfinishedSiblings: number } {
+  const running = state === "running";
+  const end = job.terminalObservedAt ?? (running ? now : job.lastObservedAt);
+  return {
+    running,
+    duration: formatDuration(Math.max(0, end - job.registeredAt)),
+    unfinishedSiblings: Math.max(0, counts.total - counts.finished - (job.terminalStatus ? 0 : 1)),
+  };
 }
 
 const finishedStates: ReadonlySet<BackgroundJobCurrentState> = new Set(["completed", "failed", "killed"]);

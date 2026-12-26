@@ -8,6 +8,8 @@ import {
   inTypingContext,
   isEditableShortcutTarget,
   matchesShortcut,
+  paletteSessionKeys,
+  paletteSessionNumber,
   shortcut,
   shortcutBindingDisplay,
   shortcutDisplay,
@@ -573,4 +575,30 @@ test("the Side Panel toggle and every tool have one chord in the reference that 
   assert.equal(matchesShortcut(key("X", { ctrlKey: true, shiftKey: true, altKey: true }), "open-browser"), false);
   assert.equal(matchesShortcut(key("'", { ctrlKey: true }), "open-requests"), true);
   assert.equal(matchesShortcut(key("'"), "open-requests"), false, "a typed apostrophe is text");
+});
+
+test("the palette's numbered sessions open with Ctrl+Shift+digit, by physical key, on every platform (#5362)", () => {
+  const press = (code: string, over: Partial<Record<"ctrlKey" | "metaKey" | "shiftKey" | "altKey", boolean>> = {}) =>
+    paletteSessionNumber({ code, ctrlKey: true, metaKey: false, shiftKey: true, altKey: false, ...over });
+  assert.deepEqual([1, 2, 3, 4, 5, 6].map((digit) => press(`Digit${digit}`)), [1, 2, 3, 4, 5, 6]);
+  for (const code of ["Digit0", "Digit7", "Digit9", "Numpad1", "KeyA", ""]) assert.equal(press(code), null, code);
+  assert.equal(press("Digit1", { ctrlKey: false, shiftKey: false }), null, "a bare digit is typed into the field");
+  assert.equal(press("Digit1", { ctrlKey: false }), null, "a shifted digit too");
+  assert.equal(press("Digit1", { shiftKey: false }), null, "Ctrl+digit is the browser's tab");
+  assert.equal(press("Digit3", { ctrlKey: false, metaKey: true }), null, "⌘⇧3 is a macOS screenshot");
+  assert.equal(press("Digit1", { metaKey: true }), null);
+  assert.equal(press("Digit1", { altKey: true }), null, "AltGr types a character");
+
+  for (const mac of [false, true]) {
+    assert.equal(shortcutDisplay("palette-open-session", mac), "Ctrl+Shift+1–6");
+    for (let digit = 1; digit <= 6; digit += 1) {
+      const { keys } = paletteSessionKeys(digit);
+      assert.equal(keys, `Ctrl+Shift+${digit}`);
+      assert.equal(BROWSER_RESERVED.has(keys) || INPUT_METHOD_RESERVED.has(keys), false, keys);
+    }
+  }
+  assert.equal(paletteSessionKeys(2).ariaKeys, "Control+Shift+2");
+  const rows = shortcutReferenceGroups({ scope: "Global", availability: AVAILABLE, keys: referenceKeys })
+    .find((group) => group.group === "Navigation")!.rows.filter((row) => row.id === "palette-open-session");
+  assert.deepEqual(rows.map((row) => [row.label, row.keys, row.reason]), [["Open Numbered Session in Search", "Ctrl+Shift+1–6", null]]);
 });

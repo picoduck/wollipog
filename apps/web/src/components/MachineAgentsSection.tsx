@@ -5,6 +5,7 @@ import {
   agentContextLabel,
   agentDisplayName,
   agentDriverLabel,
+  agentRevalidation,
   agentStatus,
   harnessUpdateLabel,
   type AgentStatus,
@@ -56,9 +57,11 @@ function AgentRow({ row, name, current, onOpen }: { row: MachineAgentRow; name: 
         <span className="row-body">
           <span className="row-line">
             <span className="row-title" title={name}>{name}</span>
-            <AgentBadge status={status} label={status === "unavailable" && agent.providerReadiness &&
-              agent.providerReadiness.reason !== "ready" && agent.providerReadiness.installationAdmission !== "blocked"
-              ? providerReadinessLabel(agent.providerReadiness) : undefined} />
+            {agentRevalidation(agent, status === "ready")
+              ? <StatusBadge meta={statusMeta("agent", "checking_again")} inline className="machine-agent-status" />
+              : <AgentBadge status={status} label={status === "unavailable" && agent.providerReadiness &&
+                agent.providerReadiness.reason !== "ready" && agent.providerReadiness.installationAdmission !== "blocked"
+                ? providerReadinessLabel(agent.providerReadiness) : undefined} />}
           </span>
           <span className="row-sub machine-agent-meta">
             <span>{agent.providerReadiness ? `${current ? "Checked" : "Last Checked"} ${relativeTime(agent.providerReadiness.checkedAt)}` : agentDriverLabel(agent)}</span>
@@ -261,7 +264,7 @@ function AgentDetailsDialog({ agent, name, machineName, runner, online, returnFo
         </div>
       )}
       {agent.update && (
-        <details className="disclosure">
+        <details className="disclosure inline">
           <summary>
             <ChevronRightIcon className="disclosure-chevron" />
             Release Details
@@ -384,7 +387,7 @@ export function MachineAgentsSection({ runner, online, machineName, canFindSessi
         </>
       )}
       {runner.executionTargets?.filter(target => target.adapter !== "host" && target.harnessInstallations?.length).map(target => (
-        <details key={target.id} className="disclosure">
+        <details key={target.id} className="disclosure inline">
           <summary><ChevronRightIcon className="disclosure-chevron" />{target.name} · Managed Externally</summary>
           <div className="disclosure-body">
             <p className="section-note">{online ? "Reported installations." : "Last reported installations."} Release channel, check time and compatible upgrades are unknown. Finish sessions, update the {target.adapter === "container" ? "container image" : "cloud environment"} with its manager, then rediscover this Machine.</p>

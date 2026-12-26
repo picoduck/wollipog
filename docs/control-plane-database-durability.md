@@ -77,9 +77,13 @@ recovers it.
   leaving session text, credentials or decision content recoverable from free pages in the main
   database file. The extra delete I/O is an intentional privacy tradeoff; reducing maintenance
   scans does not relax it. The transcript search index also has FTS5's own `secure-delete` option
-  set, so a deleted row's terms leave the index instead of remaining as delete markers (#2777). This
-  is still not complete storage erasure: WAL/journal files, backups, and external artifact blobs
-  need their own retention handling.
+  set, so a deleted row's terms leave the index instead of remaining as delete markers (#2777).
+  This is still not complete storage erasure: WAL/journal files, backups, and external artifact
+  blobs need their own retention handling.
+  A compact table beside the search index records each search row's session, and deleting a session
+  removes its entries too. After an upgrade, a paced background task fills that table for rows an
+  older build indexed, about 10 MB per million rows. Archive search is correct but slower until it
+  finishes.
   See [SQLite's secure-delete documentation](https://sqlite.org/pragma.html#pragma_secure_delete)
   and the [index/sweep measurements](./session-event-index-and-sweep-performance.md).
 - Runner-replayable event ingest is one exception. `appendEvent` called with a runner sequence
@@ -94,7 +98,11 @@ recovers it.
   missing blob.
 - A runner heartbeat's `last_seen` write is the last (`relaxedCommit` in `touch`, #3874). A
   heartbeat arrives every few seconds on the event loop, and under disk contention a flush per
-  heartbeat held HTTP requests behind it long enough to time them out. The next heartbeat rewrites
+  heartbeat held HTTP requests behind it long enough to time them out. NORMAL removes the ordinary
+  per-commit flush, but can still sync a new WAL header after a checkpoint/restart. That ordering
+  protects the whole database; it must not be disabled just because this row is replayable.
+  [The controlled stall investigation](reconciliation-sqlite-stall.md) demonstrates this boundary.
+  The next heartbeat rewrites
   the value, and the liveness sweep also reads in-memory frame activity, so a rolled-back heartbeat
   changes nothing. A runner's registration and its going offline are status changes and stay
   `FULL`.

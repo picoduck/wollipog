@@ -229,6 +229,53 @@ test("View Options holds Show and Group By, checks the current choice, and narro
   }
 });
 
+test("View Options shows and describes each choice that is not the default, until both are reset", async () => {
+  const view = await mount({ skills: skills.filter((skill) => !skill.builtIn) });
+  try {
+    const trigger = view.list.querySelector<HTMLButtonElement>('button[aria-label="View Options"]')!;
+    const described = () => {
+      const id = trigger.getAttribute("aria-describedby");
+      if (id === null) return null;
+      const description = domWindow.document.getElementById(id);
+      assert.ok(description, "aria-describedby names an element that is there");
+      return description.textContent;
+    };
+    const expectState = (set: boolean, description: string | null) => {
+      assert.equal(trigger.classList.contains("is-set"), set, `set state for ${description ?? "the defaults"}`);
+      assert.equal(described(), description);
+      assert.equal(trigger.getAttribute("aria-label"), "View Options", "the name never changes");
+      assert.equal(trigger.getAttribute("title"), "View Options", "the tooltip matches the name, so no choice is read twice");
+      assert.equal(trigger.hasAttribute("aria-pressed"), false, "a menu button is not a toggle");
+    };
+
+    expectState(false, null);
+    await view.choose("Needs Attention");
+    expectState(true, "Showing Needs Attention");
+    await view.choose("Imported from Git");
+    expectState(true, "Showing Imported from Git");
+    await view.choose("Not Assigned");
+    expectState(true, "Showing Not Assigned");
+    await view.choose("None");
+    expectState(true, "Showing Not Assigned, Group By None");
+    await view.choose("All Skills");
+    expectState(true, "Group By None");
+    await view.choose("Group");
+    expectState(false, null);
+
+    await view.type("lint");
+    expectState(false, null);
+    await view.type("");
+
+    // The no-results row's own reset clears the mark too.
+    await view.choose("Built-In");
+    expectState(true, "Showing Built-In");
+    await view.click([...view.list.querySelectorAll("button")].find((button) => button.textContent === "Show All Skills"));
+    expectState(false, null);
+  } finally {
+    await view.unmount();
+  }
+});
+
 test("a Show choice with nothing in it says so and offers every skill again", async () => {
   const view = await mount({ skills: skills.filter((skill) => !skill.builtIn) });
   try {

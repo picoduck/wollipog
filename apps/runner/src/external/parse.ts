@@ -10,7 +10,7 @@
  *   Pi      ~/.pi/agent/sessions/--<cwd>--/<timestamp>_<uuid>.jsonl  (header id = --session id)
  */
 
-import type { AgentContext, ExternalSessionDescriptor, SessionEventPayload } from "@wollipog/protocol";
+import { redactSignedUrls, type AgentContext, type ExternalSessionDescriptor, type SessionEventPayload } from "@wollipog/protocol";
 import { SKILL_TOOL_KIND, skillToolTitle } from "../drivers/skill-tool.js";
 
 const TITLE_MAX = 100;
@@ -47,6 +47,10 @@ function finiteNonNegative(v: unknown): number | undefined {
 /** Truncate a value for an event body so a single huge tool output can't bloat the store. */
 function clip(s: string, max: number): string {
   return s.length > max ? `${s.slice(0, max)}\n…(${s.length - max} more chars)` : s;
+}
+/** A tool call's title or text, clipped after any signed link lost its query (#1329). */
+function clipTool(s: string, max: number): string {
+  return clip(redactSignedUrls(s), max);
 }
 const TITLE_CLIP = 140;
 const BODY_CLIP = 8000;
@@ -149,9 +153,9 @@ function claudeToolKind(name: string): string | undefined {
 
 function claudeToolTitle(name: string, input: Record<string, unknown>): string {
   if (name === "Skill") return skillToolTitle(input.skill, input.args);
-  if (name === "Bash") return clip(asString(input.command) || name, TITLE_CLIP);
+  if (name === "Bash") return clipTool(asString(input.command) || name, TITLE_CLIP);
   const path = asString(input.file_path) || asString(input.path) || asString(input.pattern) || asString(input.notebook_path);
-  return clip(path ? `${name}: ${path}` : name, TITLE_CLIP);
+  return clipTool(path ? `${name}: ${path}` : name, TITLE_CLIP);
 }
 
 /** Edit-family tools whose target path we surface as a file_edit card (the diff isn't in the transcript). */
@@ -200,7 +204,7 @@ export function parseClaudeTranscript(content: string): SessionEventPayload[] {
         }
         case "tool_result": {
           const id = asString(b.tool_use_id);
-          const text = clip(claudeResultText(b.content).trim(), BODY_CLIP);
+          const text = clipTool(claudeResultText(b.content).trim(), BODY_CLIP);
           if (id) out.push({ kind: "tool_call_update", toolCallId: id, status: b.is_error ? "failed" : "completed", text: text || undefined, ...pp });
           break;
         }
@@ -366,9 +370,9 @@ function codexCommand(args: Record<string, unknown>): string | null {
 
 function codexToolTitle(name: string, args: Record<string, unknown>): string {
   const cmd = codexCommand(args);
-  if (cmd) return clip(cmd, TITLE_CLIP);
+  if (cmd) return clipTool(cmd, TITLE_CLIP);
   const path = asString(args.path) || asString(args.file_path) || asString(args.query);
-  return clip(path ? `${name}: ${path}` : name, TITLE_CLIP);
+  return clipTool(path ? `${name}: ${path}` : name, TITLE_CLIP);
 }
 
 /**
@@ -440,7 +444,7 @@ export function parseCodexTranscript(content: string): SessionEventPayload[] {
           const parsed = tryParse(p.arguments);
           if (parsed) args = parsed;
         }
-        const body = codexCommand(args) ? "" : clip(JSON.stringify(args), 2000);
+        const body = codexCommand(args) ? "" : clipTool(JSON.stringify(args), 2000);
         if (id)
           out.push({
             kind: "tool_call",
@@ -452,7 +456,7 @@ export function parseCodexTranscript(content: string): SessionEventPayload[] {
           });
       } else if (pt.endsWith("_output")) {
         const id = asString(p.call_id) || asString(p.id);
-        const output = clip(asString(p.output).trim(), BODY_CLIP);
+        const output = clipTool(asString(p.output).trim(), BODY_CLIP);
         if (id) out.push({ kind: "tool_call_update", toolCallId: id, status: "completed", text: output || undefined });
       }
     }
@@ -533,7 +537,9 @@ function piBlocks(content: unknown): Record<string, unknown>[] {
     : [];
 }
 
-function piToolKind(name: string): string | undefined {
+/** The standard kind of a Pi tool, for imported transcripts and live turns (drivers/pi-rpc.ts) alike.
+ * A tool Pi does not ship has none, so clients show it with the generic tool icon. */
+export function piToolKind(name: string): string | undefined {
   if (/^(read|ls)$/iu.test(name)) return "read";
   if (/^(edit|write)$/iu.test(name)) return "edit";
   if (/^(find|grep|search)$/iu.test(name)) return "search";
@@ -542,11 +548,20 @@ function piToolKind(name: string): string | undefined {
   return undefined;
 }
 
-function piToolTitle(name: string, args: Record<string, unknown>): string {
+function piToolPath(args: Record<string, unknown>): string {
+  return asString(args.path) || asString(args.file_path) || asString(args.query) || asString(args.pattern);
+}
+
+/** Whether these arguments give a Pi tool call more of a title than its name. */
+export function piArgsDescribeCall(args: Record<string, unknown>): boolean {
+  return Boolean(asString(args.command) || piToolPath(args));
+}
+
+export function piToolTitle(name: string, args: Record<string, unknown>): string {
   const command = asString(args.command);
-  if (command) return clip(command, TITLE_CLIP);
-  const path = asString(args.path) || asString(args.file_path) || asString(args.query) || asString(args.pattern);
-  return clip(path ? `${name}: ${path}` : name || "Pi Tool", TITLE_CLIP);
+  if (command) return clipTool(command, TITLE_CLIP);
+  const path = piToolPath(args);
+  return clipTool(path ? `${name}: ${path}` : name || "Pi Tool", TITLE_CLIP);
 }
 
 function piUsage(message: Record<string, unknown>): Extract<SessionEventPayload, { kind: "token_usage" }> | null {
@@ -650,7 +665,7 @@ export function parsePiTranscript(content: string): SessionEventPayload[] {
             title: piToolTitle(name, args),
             toolKind: piToolKind(name),
             status: "completed",
-            text: Object.keys(args).length ? clip(JSON.stringify(args), 2_000) : undefined,
+            text: Object.keys(args).length ? clipTool(JSON.stringify(args), 2_000) : undefined,
           });
         }
       }
@@ -667,19 +682,19 @@ export function parsePiTranscript(content: string): SessionEventPayload[] {
         kind: "tool_call_update",
         toolCallId: id,
         status: message.isError === true ? "failed" : "completed",
-        text: clip(piText(message.content), BODY_CLIP) || undefined,
+        text: clipTool(piText(message.content), BODY_CLIP) || undefined,
       });
       continue;
     }
     if (role === "bashExecution") {
       const id = `pi-bash-${asString(entry.id) || out.length + 1}`;
       const command = asString(message.command);
-      out.push({ kind: "tool_call", toolCallId: id, title: clip(command || "Shell", TITLE_CLIP), toolKind: "execute", status: "completed" });
+      out.push({ kind: "tool_call", toolCallId: id, title: clipTool(command || "Shell", TITLE_CLIP), toolKind: "execute", status: "completed" });
       out.push({
         kind: "tool_call_update",
         toolCallId: id,
         status: message.cancelled === true || (typeof message.exitCode === "number" && message.exitCode !== 0) ? "failed" : "completed",
-        text: clip(asString(message.output), BODY_CLIP) || undefined,
+        text: clipTool(asString(message.output), BODY_CLIP) || undefined,
         ...(Number.isSafeInteger(message.exitCode) ? { exitCode: message.exitCode as number } : {}),
       });
     }

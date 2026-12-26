@@ -408,6 +408,9 @@ export interface CampaignForgeGitLabMergeRequestObservation {
   mergeCommitSha: string | null;
   /** See `CampaignForgePullRequestObservation.mergedAt`. */
   mergedAt?: number;
+  /** The merged request's address as GitLab states it, which is the same however the host was
+   * written to reach it (#1450). Absent while unmerged and from older runners. */
+  webUrl?: string;
 }
 
 /** A pull request or merge request observation. A GitHub one carries no `forge`, as before #3600. */

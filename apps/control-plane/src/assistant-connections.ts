@@ -1,6 +1,7 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { DatabaseSync } from "node:sqlite";
+import { withoutSignedEvidenceLinks } from "./agent-evidence-view.js";
 import { hashToken } from "./auth.js";
 import type { HumanPrincipal } from "./identity.js";
 
@@ -327,7 +328,8 @@ export class AssistantOperations {
       const failed = response?.receipt?.status === "failed" || response?.receipt?.status === "uncertain" ||
         (typeof response?.status === "number" && response.status >= 400);
       this.connections.record(connection, name, target, failed ? "failed" : "succeeded");
-      return result;
+      // An Assistant never requests UI evidence, so every signed evidence link is another session's.
+      return withoutSignedEvidenceLinks(result, null);
     } catch (error) {
       this.connections.record(connection, name, target, error instanceof AssistantRefusal ? "refused" : "failed",
         error instanceof AssistantAuditedRefusal ? error.refusalReason : undefined);

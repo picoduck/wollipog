@@ -6,10 +6,12 @@ import { createRoot } from "react-dom/client";
 import { Window } from "happy-dom";
 import type { AgentQuestion, SessionView } from "@wollipog/protocol";
 import { api, type ApiClient } from "../api.js";
+import { dictationStore } from "../dictation-store.js";
 import { ApiProvider } from "../api-context.js";
+import { TestMicrophone } from "../dictation-test-microphone.js";
 import { clearQuestionDrafts, questionDraftIdentity, storedQuestionDrafts, storedQuestionStep, storeQuestionDrafts, storeQuestionStep } from "../question-response.js";
 import { TOUCH_PHONE_MEDIA } from "../mobile-viewport.js";
-import { focusSessionRequest } from "./SessionApproval.js";
+import { SessionQuestionBanner, focusSessionRequest } from "./SessionApproval.js";
 import { ComposerQuestionResponse, answerSelectionSummary } from "./ComposerQuestionResponse.js";
 import { assertNoDomNode } from "../dom-test-assertions.js";
 
@@ -25,6 +27,7 @@ for (const [name, value] of Object.entries({
   HTMLElement: domWindow.HTMLElement,
   HTMLButtonElement: domWindow.HTMLButtonElement,
   HTMLInputElement: domWindow.HTMLInputElement,
+  getComputedStyle: domWindow.getComputedStyle.bind(domWindow),
   Node: domWindow.Node,
   Event: domWindow.Event,
   InputEvent: domWindow.InputEvent,
@@ -73,8 +76,8 @@ function answerInput(container: HTMLElement): HTMLInputElement {
 }
 
 /** The choice row inputs of the current question, by their visible titles. */
-function row(container: HTMLElement, title: string): HTMLInputElement {
-  const found = [...container.querySelectorAll<HTMLElement>(".answer-options .choice-row")]
+function row(container: HTMLElement, title: string, within = ".answer-options"): HTMLInputElement {
+  const found = [...container.querySelectorAll<HTMLElement>(`${within} .choice-row`)]
     .find((candidate) => candidate.querySelector(".choice-row-title")?.textContent === title);
   assert.ok(found, `the ${title} row`);
   return found.querySelector<HTMLInputElement>("input")!;
@@ -942,11 +945,26 @@ test("a touch phone types Something Else in a growing field, with the options be
         runner: { kind: "other", value: "I restarted it. Check again before replacing anything." },
       });
       assert.equal(storedQuestionStep("session-1", key), 1);
-      // A question without options is not Something Else: its field is the composer's line.
-      assert.equal(answerInput(container).tagName, "INPUT");
-      assert.ok(container.querySelector(".usage-probe"), "the usage triggers are back");
+      // A question that asks only for words grows the same way, named by the question alone, with
+      // Show Question in Show Options' place.
+      const wordsField = answerInput(container) as unknown as HTMLTextAreaElement;
+      assert.equal(wordsField.tagName, "TEXTAREA");
+      assert.equal(section.querySelector(".answer-kind")?.textContent, "Answering Question 2 of 2");
+      assertNoDomNode(section.querySelector(".answer-own"), "not Something Else");
+      assert.deepEqual(wordsField.getAttribute("aria-labelledby")!.split(" ").map((id) => domWindow.document.getElementById(id)?.textContent),
+        ["Anything else to pass on?"]);
+      assertNoDomNode(container.querySelector(".usage-probe"), "the usage triggers still step aside");
+      const questionToggle = buttonNamed(container, "Show Question");
+      assert.equal(questionToggle.getAttribute("aria-expanded"), "false");
+      await act(async () => questionToggle.click());
+      assert.equal(buttonNamed(container, "Hide Question").getAttribute("aria-expanded"), "true");
 
-      await act(async () => setFieldValue(answerInput(container), "Nothing else."));
+      await act(async () => setFieldValue(wordsField, "Nothing else."));
+      // Shift+Enter is a new line here too.
+      await act(async () => {
+        wordsField.dispatchEvent(new domWindow.KeyboardEvent("keydown", { key: "Enter", shiftKey: true, bubbles: true, cancelable: true }) as never);
+      });
+      assert.equal(calls.length, 0);
       await act(async () => { buttonNamed(container, "Submit Answers").click(); await tick(); });
       assert.deepEqual(calls, [{
         requestId: "ask-own-answer",
@@ -984,53 +1002,105 @@ test("Answer Mode keeps its line field and its options for Something Else off a 
   }
 });
 
-test("a touch phone dictates Something Else into the answer, and a step change ends dictation (#4714)", async () => {
-  class FakeRecognition {
-    static last: FakeRecognition | null = null;
-    continuous = false;
-    interimResults = false;
-    lang = "";
-    started = false;
-    aborted = false;
-    onresult: ((ev: unknown) => void) | null = null;
-    onend: (() => void) | null = null;
-    onerror: ((ev: unknown) => void) | null = null;
-    constructor() { FakeRecognition.last = this; }
-    start() { this.started = true; }
-    stop() {}
-    abort() { this.aborted = true; }
-  }
-  const win = domWindow as unknown as { webkitSpeechRecognition?: unknown };
-  win.webkitSpeechRecognition = FakeRecognition;
+test("a secret question offers no mic, so nothing said for it can reach a notice", async () => {
   await asTouchPhone(async () => {
     const { container, root } = mount();
-    const key = questionDraftIdentity("ask-own-dictation", somethingElseQuestions);
-    storeQuestionDrafts("session-1", key, { runner: { kind: "other", value: "Restarted it." } });
+    const secret: AgentQuestion[] = [{ id: "token", question: "Paste the token", options: [], allowOther: true, secret: true }];
     try {
       await act(async () => root.render(<ApiProvider client={recordingClient([])}>
-        <ComposerQuestionResponse sessionId="session-1" requestId="ask-own-dictation" questions={somethingElseQuestions}
+        <ComposerQuestionResponse sessionId="session-1" requestId="ask-secret-mic" questions={secret}
           runnerOnline active inputRef={{ current: null }} onExit={() => {}} />
       </ApiProvider>));
-      const mic = buttonNamed(container, "Dictate");
-      assert.equal(mic.getAttribute("aria-pressed"), "false");
-      // Enter, Space and assistive technology click without a pointer.
-      await act(async () => { mic.dispatchEvent(new domWindow.MouseEvent("click", { bubbles: true, detail: 0 }) as never); });
-      const recognition = FakeRecognition.last!;
-      assert.ok(recognition.started);
-      assert.equal(buttonNamed(container, "Stop Dictating").getAttribute("aria-pressed"), "true");
-      await act(async () => recognition.onresult!({ resultIndex: 0, results: [{ isFinal: true, 0: { transcript: " check again " } }] }));
-      assert.equal((answerInput(container) as unknown as HTMLTextAreaElement).value, "Restarted it. check again");
-      assert.deepEqual(storedQuestionDrafts("session-1", key), { runner: { kind: "other", value: "Restarted it. check again" } });
+      assert.equal(answerInput(container).type, "password");
+      assertNoDomNode(container.querySelector(".dictation-mic"));
+    } finally {
+      await act(async () => root.unmount());
+      container.remove();
+    }
+  });
+});
 
-      await act(async () => press(answerInput(container), "Enter"));
-      assert.equal(recognition.aborted, true, "Next ends dictation, so no phrase lands in the next step");
-      assertNoDomNode(container.querySelector(".answer-mic"), "the next step is not Something Else");
+/** Answer Mode on Something Else, with a microphone the test speaks into. */
+async function withDictatedAnswer(
+  requestId: string,
+  value: string,
+  body: (rendered: {
+    voice: TestMicrophone;
+    client: ApiClient;
+    container: HTMLDivElement;
+    /** `card`: the request card shows the question, as it does outside Answer Mode. */
+    render: (props?: { runnerOnline?: boolean; active?: boolean; card?: boolean; shown?: boolean }) => Promise<void>;
+    /** Enter, Space and assistive technology click without a pointer. */
+    clickMic: (name: string) => Promise<void>;
+    /** Until the server has cleaned up `count` dictations and their words have gone somewhere. */
+    cleaned: (count?: number) => Promise<void>;
+    stored: () => ReturnType<typeof storedQuestionDrafts>;
+    field: () => HTMLTextAreaElement;
+    /** The question leaves the screen. */
+    unmount: () => Promise<void>;
+  }) => Promise<void>,
+) {
+  await asTouchPhone(async () => {
+    const voice = new TestMicrophone().install(domWindow.navigator);
+    const { container, root } = mount();
+    const key = questionDraftIdentity(requestId, somethingElseQuestions);
+    storeQuestionDrafts("session-1", key, { runner: { kind: "other", value } });
+    const wait = (ms = 0) => act(async () => { await new Promise((resolve) => setTimeout(resolve, ms)); });
+    const client = { ...recordingClient([]), ...voice.client };
+    const render = async ({ runnerOnline = true, active = true, card = false, shown = true } = {}) => {
+      await act(async () => root.render(<ApiProvider client={client}>
+        {shown && <ComposerQuestionResponse sessionId="session-1" requestId={requestId} questions={somethingElseQuestions}
+          runnerOnline={runnerOnline} active={active} inputRef={{ current: null }} onExit={() => {}} />}
+        {card && <SessionQuestionBanner sessionId="session-1" requestId={requestId} questions={somethingElseQuestions}
+          runnerOnline={runnerOnline} responseRefusal={null} />}
+      </ApiProvider>));
+      await wait();
+    };
+    try {
+      await render();
+      await body({
+        voice, client, container, render,
+        clickMic: async (name) => {
+          await act(async () => {
+            buttonNamed(container, name).dispatchEvent(new domWindow.MouseEvent("click", { bubbles: true, detail: 0 }) as never);
+          });
+          await wait();
+        },
+        cleaned: async (count = 1) => {
+          for (let turn = 0; turn < 250 && voice.log.filter((entry) => entry === "clean up").length < count; turn++) await wait(10);
+          assert.equal(voice.log.filter((entry) => entry === "clean up").length, count);
+          assert.equal(voice.live, 0, "the microphone is closed");
+          await wait(10);
+        },
+        stored: () => storedQuestionDrafts("session-1", key),
+        field: () => answerInput(container) as unknown as HTMLTextAreaElement,
+        unmount: async () => { await act(async () => root.unmount()); await wait(); },
+      });
     } finally {
       await act(async () => root.unmount());
       container.remove();
       clearQuestionDrafts("session-1", key);
-      delete win.webkitSpeechRecognition;
+      voice.remove();
     }
+  });
+}
+
+test("a touch phone dictates Something Else into the answer, and Next first adds the words (#4714)", async () => {
+  await withDictatedAnswer("ask-own-dictation", "Restarted it.", async ({ voice, container, clickMic, cleaned, stored, field }) => {
+    assert.equal(buttonNamed(container, "Dictate").getAttribute("aria-pressed"), "false");
+    await clickMic("Dictate");
+    assert.equal(buttonNamed(container, "Stop Dictating").getAttribute("aria-pressed"), "true");
+    voice.speak("check again");
+    await act(async () => press(answerInput(container), "Enter"));
+    assert.equal(container.querySelector(".answer-kind")?.textContent, "Answering Question 1 of 2", "the words come before the next step");
+    await cleaned();
+    assert.equal(field().value, "Restarted it. check again");
+    assert.deepEqual(stored(), { runner: { kind: "other", value: "Restarted it. check again" } });
+
+    await act(async () => press(answerInput(container), "Enter"));
+    // The next step asks only for words, so it has a mic of its own, idle.
+    assert.equal(buttonNamed(container, "Dictate").getAttribute("aria-pressed"), "false");
+    assert.equal(field().value, "", "nothing carried over");
   });
 });
 
@@ -1066,114 +1136,263 @@ test("Answer Mode that opens by itself on a touch phone's Something Else leaves 
   });
 });
 
-test("dictation ends whenever its mic goes: an offered option chosen, or the runner offline (#4714)", async () => {
-  class FakeRecognition {
-    static last: FakeRecognition | null = null;
-    continuous = false;
-    interimResults = false;
-    lang = "";
-    started = false;
-    aborted = false;
-    onresult: ((ev: unknown) => void) | null = null;
-    onend: (() => void) | null = null;
-    onerror: ((ev: unknown) => void) | null = null;
-    constructor() { FakeRecognition.last = this; }
-    start() { this.started = true; }
-    stop() {}
-    abort() { this.aborted = true; }
-  }
-  const win = domWindow as unknown as { webkitSpeechRecognition?: unknown };
-  win.webkitSpeechRecognition = FakeRecognition;
-  await asTouchPhone(async () => {
-    const { container, root } = mount();
-    const key = questionDraftIdentity("ask-own-mic-life", somethingElseQuestions);
-    const render = (runnerOnline: boolean) => act(async () => root.render(<ApiProvider client={recordingClient([])}>
-      <ComposerQuestionResponse sessionId="session-1" requestId="ask-own-mic-life" questions={somethingElseQuestions}
-        runnerOnline={runnerOnline} active inputRef={{ current: null }} onExit={() => {}} />
-    </ApiProvider>));
-    const startDictating = async () => {
-      await act(async () => {
-        buttonNamed(container, "Dictate").dispatchEvent(new domWindow.MouseEvent("click", { bubbles: true, detail: 0 }) as never);
-      });
-      const recognition = FakeRecognition.last!;
-      assert.ok(recognition.started && !recognition.aborted);
-      return recognition;
-    };
-    try {
-      storeQuestionDrafts("session-1", key, { runner: { kind: "other", value: "" } });
-      await render(true);
-      let recognition = await startDictating();
-      // Choosing an offered option takes Something Else, and with it the mic, away.
-      await act(async () => buttonNamed(container, "Show Options").click());
-      await act(async () => row(container, "Check the runner").click());
-      assertNoDomNode(container.querySelector(".answer-mic"), "no mic once an option is chosen");
-      assert.equal(recognition.aborted, true, "nothing listens without a control to stop it");
-      assert.equal(recognition.onresult, null, "and no late phrase lands");
+test("an option chosen while dictating ends the recording, and the words do not replace the choice (#4714)", async () => {
+  await withDictatedAnswer("ask-own-choice", "", async ({ voice, container, clickMic, cleaned, stored }) => {
+    await clickMic("Dictate");
+    voice.speak("too late");
+    await act(async () => buttonNamed(container, "Show Options").click());
+    await act(async () => row(container, "Check the runner").click());
+    assertNoDomNode(container.querySelector(".answer-mic"), "no mic once an option is chosen");
+    await cleaned();
+    assert.deepEqual(stored(), { runner: { kind: "choice", labels: ["Check the runner"] } });
+  });
+});
 
-      // Back on Something Else, the runner going offline disables the mic: dictation ends with it.
-      await act(async () => row(container, "Something Else…").click());
-      recognition = await startDictating();
-      await render(false);
-      assert.equal(recognition.aborted, true, "an offline runner ends dictation");
-      assert.equal(buttonNamed(container, "Dictate").getAttribute("aria-pressed"), "false");
+test("a runner going offline ends dictation, and the words are kept (#4714)", async () => {
+  await withDictatedAnswer("ask-own-offline", "", async ({ voice, container, render, clickMic, cleaned, stored }) => {
+    await clickMic("Dictate");
+    voice.speak("said before it went");
+    await render({ runnerOnline: false });
+    await cleaned();
+    assert.equal(buttonNamed(container, "Dictate").disabled, true);
+    assert.deepEqual(stored(), { runner: { kind: "other", value: "said before it went" } });
+  });
+});
+
+test("words for an answer nobody had begun reach it after leaving, while the question still waits", async () => {
+  const questions: AgentQuestion[] = [{ id: "next", question: "What next?", options: [], allowOther: true }];
+  for (const waiting of [true, false]) {
+    await asTouchPhone(async () => {
+      const requestId = `ask-unbegun-${waiting}`;
+      const key = questionDraftIdentity(requestId, questions);
+      const voice = new TestMicrophone().install(domWindow.navigator);
+      const { container, root } = mount();
+      const offered: string[] = [];
+      const leave = dictationStore.onNotice((notice) => { if (notice.kind === "ready") offered.push(notice.text); });
+      offered.length = 0; // What earlier tests left for the first listener.
+      const wait = (ms = 0) => act(async () => { await new Promise((resolve) => setTimeout(resolve, ms)); });
+      const session = { pendingApproval: waiting ? { requestId, title: "", options: [], kind: "question", questions } : null };
+      const client = { ...recordingClient([]), ...voice.client, session: async () => ({ session }) } as unknown as ApiClient;
+      try {
+        await act(async () => root.render(<ApiProvider client={client}>
+          <ComposerQuestionResponse sessionId="session-1" requestId={requestId} questions={questions}
+            runnerOnline active inputRef={{ current: null }} onExit={() => {}} />
+        </ApiProvider>));
+        await wait();
+        await act(async () => {
+          buttonNamed(container, "Dictate").dispatchEvent(new domWindow.MouseEvent("click", { bubbles: true, detail: 0 }) as never);
+        });
+        await wait();
+        voice.speak("restart the runner");
+        await act(async () => root.unmount());
+        for (let turn = 0; turn < 250 && !voice.log.includes("clean up"); turn++) await wait(10);
+        await wait(10);
+        assert.deepEqual([storedQuestionDrafts("session-1", key), offered], waiting
+          ? [{ next: { kind: "entry", value: "restart the runner" } }, []] : [{}, ["restart the runner"]]);
+      } finally {
+        leave();
+        container.remove();
+        clearQuestionDrafts("session-1", key);
+        voice.remove();
+      }
+    });
+  }
+});
+
+test("leaving Answer Mode, or the question leaving the screen, keeps the dictated words in its answer (#4714)", async () => {
+  await withDictatedAnswer("ask-own-leaving", "Restarted it.", async ({ voice, render, clickMic, cleaned, stored }) => {
+    await clickMic("Dictate");
+    voice.speak("twice");
+    await render({ active: false });
+    await cleaned();
+    assert.deepEqual(stored(), { runner: { kind: "other", value: "Restarted it. twice" } });
+  });
+});
+
+test("an answer changed on the request card after leaving Answer Mode keeps its choice, and the words are offered", async () => {
+  await withDictatedAnswer("ask-own-card", "Restarted it.", async ({ voice, container, render, clickMic, cleaned, stored }) => {
+    const offered: string[] = [];
+    const leave = dictationStore.onNotice((notice) => { if (notice.kind === "ready") offered.push(notice.text); });
+    let clean = () => {};
+    voice.cleanup = new Promise((resolve) => { clean = resolve; });
+    try {
+      await clickMic("Dictate");
+      voice.speak("too late");
+      await render({ active: false, card: true });
+      await act(async () => row(container, "Check the runner", ".request-card").click());
+      clean();
+      await cleaned();
+      assert.deepEqual(stored(), { runner: { kind: "choice", labels: ["Check the runner"] } });
+      assert.deepEqual(offered, ["too late"]);
+      await render();
+      assert.equal(row(container, "Check the runner").checked, true);
     } finally {
-      await act(async () => root.unmount());
-      container.remove();
-      clearQuestionDrafts("session-1", key);
-      delete win.webkitSpeechRecognition;
+      leave();
     }
   });
 });
 
-test("leaving Answer Mode while a stopped dictation still finalizes drops its last phrase (#4714)", async () => {
-  class FakeRecognition {
-    static last: FakeRecognition | null = null;
-    continuous = false;
-    interimResults = false;
-    lang = "";
-    started = false;
-    stopped = false;
-    aborted = false;
-    onresult: ((ev: unknown) => void) | null = null;
-    onend: (() => void) | null = null;
-    onerror: ((ev: unknown) => void) | null = null;
-    constructor() { FakeRecognition.last = this; }
-    start() { this.started = true; }
-    // The engine finalizes asynchronously: its last phrase and its end arrive later.
-    stop() { this.stopped = true; }
-    abort() { this.aborted = true; }
-  }
-  const win = domWindow as unknown as { webkitSpeechRecognition?: unknown };
-  win.webkitSpeechRecognition = FakeRecognition;
-  await asTouchPhone(async () => {
-    const { container, root } = mount();
-    const key = questionDraftIdentity("ask-own-finalizing", somethingElseQuestions);
-    const render = (active: boolean) => act(async () => root.render(<ApiProvider client={recordingClient([])}>
-      <ComposerQuestionResponse sessionId="session-1" requestId="ask-own-finalizing" questions={somethingElseQuestions}
-        runnerOnline active={active} inputRef={{ current: null }} onExit={() => {}} />
-    </ApiProvider>));
-    const click = (button: HTMLButtonElement) => act(async () => {
-      button.dispatchEvent(new domWindow.MouseEvent("click", { bubbles: true, detail: 0 }) as never);
-    });
+test("words for two answers that arrive while a failing Dismiss is pending join both", async () => {
+  const requestId = "ask-own-two-answers";
+  await withDictatedAnswer(requestId, "Restarted it.", async ({ voice, client, container, clickMic, cleaned, stored, field }) => {
+    const offered: string[] = [];
+    const leave = dictationStore.onNotice((notice) => { if (notice.kind === "ready") offered.push(notice.text); });
+    offered.length = 0;
+    let clean = () => {};
+    voice.cleanup = new Promise((resolve) => { clean = resolve; });
+    let fail = () => {};
+    client.answerQuestion = () => new Promise((_resolve, reject) => { fail = () => reject(new Error("offline")); });
     try {
-      storeQuestionDrafts("session-1", key, { runner: { kind: "other", value: "Restarted it." } });
-      await render(true);
-      await click(buttonNamed(container, "Dictate"));
-      const recognition = FakeRecognition.last!;
-      await click(buttonNamed(container, "Stop Dictating"));
-      assert.ok(recognition.stopped && !recognition.aborted, "Stop lets the engine finalize");
-      assert.ok(recognition.onresult, "its last phrase could still arrive");
-
-      await render(false);
-      assert.equal(recognition.aborted, true, "leaving Answer Mode ends the finalizing engine");
-      assert.equal(recognition.onresult, null, "and detaches it");
-      assert.deepEqual(storedQuestionDrafts("session-1", key), { runner: { kind: "other", value: "Restarted it." } },
-        "the hidden answer is what it showed");
+      await act(async () => press(answerInput(container), "Enter"));
+      await clickMic("Dictate");
+      voice.speak("tell the team");
+      await clickMic("Stop Dictating");
+      await act(async () => buttonNamed(container, "Back").click());
+      await clickMic("Dictate");
+      voice.speak("twice");
+      await clickMic("Stop Dictating");
+      await act(async () => buttonNamed(container, "Dismiss").click());
+      clean();
+      await cleaned(2);
+      assert.deepEqual(stored(), { runner: { kind: "other", value: "Restarted it." } }, "not while it is dismissed");
+      await act(async () => {
+        fail();
+        await new Promise((resolve) => setTimeout(resolve));
+      });
+      assert.deepEqual(stored(), {
+        runner: { kind: "other", value: "Restarted it. twice" },
+        notes: { kind: "entry", value: "tell the team" },
+      });
+      assert.equal(field().value, "Restarted it. twice");
+      await act(async () => press(answerInput(container), "Enter"));
+      assert.equal(field().value, "tell the team");
+      assert.deepEqual(offered, []);
     } finally {
-      await act(async () => root.unmount());
-      container.remove();
-      clearQuestionDrafts("session-1", key);
-      delete win.webkitSpeechRecognition;
+      leave();
     }
   });
+});
+
+test("words that arrive around a Dismiss that succeeds are offered, not added to the answer it ended", async () => {
+  for (const words of ["during", "after", "after coming back"]) {
+    const requestId = `ask-own-dismissed-${words}`;
+    await withDictatedAnswer(requestId, "Restarted it.", async ({ voice, client, container, render, clickMic, cleaned, stored, unmount }) => {
+      const offered: string[] = [];
+      const leave = dictationStore.onNotice((notice) => { if (notice.kind === "ready") offered.push(notice.text); });
+      offered.length = 0;
+      let clean = () => {};
+      voice.cleanup = new Promise((resolve) => { clean = resolve; });
+      let dismissed = () => {};
+      client.answerQuestion = () => new Promise((resolve) => { dismissed = () => resolve({ id: "session-1" } as SessionView); });
+      client.session = async () => ({ session: { id: "session-1", pendingApproval: null } }) as never;
+      try {
+        // A question with no options takes words even once its answer is cleared.
+        await act(async () => press(answerInput(container), "Enter"));
+        await clickMic("Dictate");
+        voice.speak("too late");
+        await clickMic("Stop Dictating");
+        await act(async () => buttonNamed(container, "Dismiss").click());
+        if (words === "during") { clean(); await cleaned(); }
+        if (words === "after coming back") {
+          await render({ shown: false });
+          await render();
+          clearQuestionDrafts("session-1", questionDraftIdentity(requestId, somethingElseQuestions));
+        }
+        await act(async () => {
+          dismissed();
+          await new Promise((resolve) => setTimeout(resolve));
+        });
+        clean();
+        await cleaned();
+        assert.deepEqual(stored(), {}, "nothing joins an answer already ended");
+        await unmount();
+        assert.deepEqual(offered, ["too late"]);
+      } finally {
+        leave();
+      }
+    });
+  }
+});
+
+test("words that arrive after leaving the screen while an answer is dismissed are offered, not added to it", async () => {
+  await withDictatedAnswer("ask-own-left-dismissing", "Restarted it.", async ({ voice, client, container, clickMic, cleaned, stored, unmount }) => {
+    const offered: string[] = [];
+    const leave = dictationStore.onNotice((notice) => { if (notice.kind === "ready") offered.push(notice.text); });
+    offered.length = 0;
+    let clean = () => {};
+    voice.cleanup = new Promise((resolve) => { clean = resolve; });
+    let fail = () => {};
+    client.answerQuestion = () => new Promise((_resolve, reject) => { fail = () => reject(new Error("offline")); });
+    try {
+      await clickMic("Dictate");
+      voice.speak("too late");
+      await clickMic("Stop Dictating");
+      await act(async () => buttonNamed(container, "Dismiss").click());
+      await unmount();
+      clean();
+      await cleaned();
+      assert.deepEqual(offered, ["too late"]);
+      assert.deepEqual(stored(), { runner: { kind: "other", value: "Restarted it." } });
+    } finally {
+      // Ends the hold, which outlasts the screen but not the request.
+      fail();
+      leave();
+    }
+  });
+});
+
+test("words that arrive after leaving Answer Mode show on the request card", async () => {
+  await withDictatedAnswer("ask-own-card-words", "Restarted it.", async ({ voice, container, render, clickMic, cleaned, stored }) => {
+    await clickMic("Dictate");
+    voice.speak("twice");
+    await render({ active: false, card: true });
+    await cleaned();
+    assert.deepEqual(stored(), { runner: { kind: "other", value: "Restarted it. twice" } });
+    assert.ok(container.innerHTML.includes("Restarted it. twice"), "the card shows them");
+  });
+});
+
+test("words that arrive while the request card sends join the answer if that fails, and are never lost with it if not", async () => {
+  for (const sent of [false, true]) {
+    const requestId = `ask-own-card-sending-${sent}`;
+    await withDictatedAnswer(requestId, "Restarted it.", async ({ voice, client, container, render, clickMic, cleaned, stored, unmount }) => {
+      const key = questionDraftIdentity(requestId, somethingElseQuestions);
+      const offered: string[] = [];
+      const leave = dictationStore.onNotice((notice) => { if (notice.kind === "ready") offered.push(notice.text); });
+      let clean = () => {};
+      voice.cleanup = new Promise((resolve) => { clean = resolve; });
+      let answer: (error?: Error) => void = () => {};
+      client.answerQuestion = () => new Promise((resolve, reject) => {
+        answer = (error) => { if (error) reject(error); else resolve({ id: "session-1" } as SessionView); };
+      });
+      try {
+        await clickMic("Dictate");
+        voice.speak("twice");
+        storeQuestionDrafts("session-1", key, { ...stored(), notes: { kind: "entry", value: "Nothing else" } });
+        storeQuestionStep("session-1", key, 1);
+        await render({ active: false, card: true });
+        await act(async () => container.querySelector<HTMLButtonElement>(`[data-session-request-control="submit"]`)!.click());
+        clean();
+        await cleaned();
+        assert.deepEqual(stored().runner, { kind: "other", value: "Restarted it." }, "not while it is sent");
+        await act(async () => {
+          answer(sent ? undefined : new Error("offline"));
+          await new Promise((resolve) => setTimeout(resolve));
+        });
+        if (sent) {
+          assert.deepEqual(stored(), {}, "nothing joins an answer already sent");
+          client.session = async () => ({ session: { id: "session-1", pendingApproval: null } }) as never;
+          await unmount();
+          assert.deepEqual(offered, ["twice"]);
+        } else {
+          assert.deepEqual(stored().runner, { kind: "other", value: "Restarted it. twice" });
+          await act(async () => buttonNamed(container, "Back").click());
+          assert.ok(container.innerHTML.includes("Restarted it. twice"), "the card shows them");
+        }
+      } finally {
+        leave();
+        clearQuestionDrafts("session-1", key);
+      }
+    });
+  }
 });

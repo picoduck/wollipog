@@ -6,7 +6,7 @@ import { syncBuiltinESMExports } from "node:module";
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import fc from "fast-check";
+import * as fc from "fast-check";
 import { spawnSync } from "@wollipog/test-support/bounded-child-process";
 import { ProviderHomeLeaseRegistry, observeLeaseVerificationWorkForTest, verifyLeaseCheckpointForTest, verifyLeaseRetirementForTest } from "./provider-home-lease.js";
 import { LEASE_CHECKPOINT_LIMITS as LIMITS } from "./provider-home-lease-checkpoint.js";
@@ -502,12 +502,12 @@ test("unavailable native/helper checkpoints cap growth and reserve release witho
   }
 });
 
-test("checkpoint proof rejects arbitrary traversal manifests in both readers without changing evidence", { skip: process.platform !== "linux" }, (t) => {
+test("checkpoint proof rejects arbitrary traversal manifests in both readers without changing evidence", { skip: process.platform !== "linux" }, async (t) => {
   const home = fixture(t);
   seed(home, 9);
   const anchor = fs.readFileSync(paths(home).anchor, "utf8");
   verifyLeaseCheckpointForTest(anchor);
-  fc.assert(fc.property(fc.string({ maxLength: 128 }), (segment) => {
+  await fc.assert(fc.property(fc.string({ maxLength: 128 }), (segment) => {
     const value = JSON.parse(anchor);
     const proof = value.checkpoint;
     const tip = JSON.parse(proof.previousTip);

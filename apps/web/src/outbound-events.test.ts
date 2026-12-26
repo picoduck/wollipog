@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import type { OutboundEventDeliveryView, OutboundEventSubscriptionView } from "@wollipog/protocol";
+import type { OutboundEventDeliveryView, OutboundEventFailureKind, OutboundEventSubscriptionView } from "@wollipog/protocol";
 import {
   alsoIncludesLabel,
   callbackParts,
@@ -81,11 +81,62 @@ test("a failed attempt reads in words", () => {
   assert.equal(failed({ error: "callback hostname resolves to a private, loopback, link-local, or reserved address" }), "Address Not Allowed");
   assert.equal(failed({ error: "callback hostname did not resolve to an allowed address" }), "Address Not Allowed");
   assert.equal(failed({ error: "self-signed certificate in certificate chain" }), "Certificate Error");
+  assert.equal(failed({ error: "socket hang up" }), "Connection Reset");
+  assert.equal(failed({ error: "Delivery lease expired before a receipt was recorded" }), "Interrupted");
+  assert.equal(failed({ error: "Delivery was aborted" }), "Canceled");
   assert.equal(failed({ error: "Delivery transport failed" }), "Delivery Failed");
   assert.equal(deliveryFailure(delivery({ status: "retrying", statusCode: 503 })), "HTTP 503");
   // A retry the server deferred after a rotation is not a failure.
   assert.equal(deliveryFailure(delivery({ status: "retrying", error: "Delivery deferred after subscription secret rotation" })), null);
   assert.equal(deliveryFailure(delivery()), null);
+});
+
+test("a receipt with a failure kind reads from the kind, whatever its text and status say (#3593)", () => {
+  const labels: Array<[OutboundEventFailureKind, string]> = [
+    ["connection_refused", "Connection Refused"],
+    ["timed_out", "Timed Out"],
+    ["address_not_found", "Address Not Found"],
+    ["address_not_allowed", "Address Not Allowed"],
+    ["connection_reset", "Connection Reset"],
+    ["tls_error", "Certificate Error"],
+    ["interrupted", "Interrupted"],
+    ["canceled", "Canceled"],
+    ["other", "Delivery Failed"],
+  ];
+  for (const status of ["failed", "retrying"] as const) {
+    for (const [failureKind, label] of labels) {
+      // Text the older mapping reads as something else, and an earlier attempt's HTTP status.
+      for (const error of [undefined, "reworded", "Delivery deferred during control-plane shutdown", "connect ECONNREFUSED"]) {
+        for (const statusCode of [undefined, 500]) {
+          assert.deepEqual(deliveryResult(delivery({ status, failureKind, error, statusCode })),
+            { label, tone: "danger", pulse: false }, `${status} ${failureKind} ${error} ${statusCode}`);
+        }
+      }
+    }
+    assert.equal(deliveryFailure(delivery({ status, failureKind: "http_status", statusCode: 503, error: "timed out" })), "HTTP 503");
+    assert.equal(deliveryFailure(delivery({ status, failureKind: "http_status" })), "Delivery Failed");
+  }
+  assert.equal(deliveryFailure(delivery({ failureKind: "other" })), null, "only a failed or retrying delivery has a failure");
+  assert.equal(deliveryResult(delivery({ status: "dropped", failureKind: "canceled" })).label, "Dropped");
+});
+
+test("a deferred retry is known by its kind, and no other kind reads as one (#3593)", () => {
+  const deferred = delivery({ status: "retrying", failureKind: "deferred", error: "reworded", statusCode: 500, lastAttemptAt: NOW });
+  assert.equal(deliveryFailure(deferred), null);
+  assert.equal(deliveryResult(deferred).label, "Pending");
+  assert.equal(subscriptionStatus(subscription(), [deferred]), "active");
+  const misread = delivery({ status: "retrying", failureKind: "timed_out", error: "Delivery deferred after subscription secret rotation" });
+  assert.equal(deliveryFailure(misread), "Timed Out");
+  assert.equal(deliveryFailure(delivery({ status: "failed", failureKind: "deferred" })), "Delivery Failed",
+    "a failed delivery always says so");
+});
+
+test("a failure kind this dashboard doesn't know is still a failure (#3593)", () => {
+  for (const failureKind of ["proxy_refused", "deferred_by_quota", "constructor"] as unknown as OutboundEventFailureKind[]) {
+    const unknown = delivery({ status: "retrying", failureKind, error: "Delivery deferred by something new" });
+    assert.deepEqual(deliveryResult(unknown), { label: "Delivery Failed", tone: "danger", pulse: false }, failureKind);
+    assert.equal(subscriptionStatus(subscription(), [unknown]), "delivery_failed");
+  }
 });
 
 test("a delivery's result is one badge: Delivered, the failure in words, or where it stands", () => {

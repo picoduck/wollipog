@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
   approvalChoiceRefusal,
+  oneActionApprovalOption,
   forgeActionBranchName,
   queueHoldReason,
   validProviderHomeLaunchRefusal,
@@ -2286,4 +2287,27 @@ test("an approval names exactly one action; a choice is refused toward a questio
   }
   assert.match(approvalChoiceRefusal(undefined)!, /^an approval names exactly one action, which the owner approves or declines with Do Not Proceed\. /u,
     "a missing list is refused without a count");
+});
+
+test("only a one-action approval is approved rather than chosen (#5377)", () => {
+  const action = { optionId: "rollout", label: "Roll the heartbeat change out to every runner now", description: "Restarts each runner once" };
+  const other = { optionId: "hold", label: "Hold" };
+  assert.deepEqual(oneActionApprovalOption({ category: "owner_decision", question: "Roll out?", options: [action] }), action, "an Owner Approval");
+  assert.deepEqual(oneActionApprovalOption({ category: "implementation_question", question: "Roll out?", options: [action] }), action,
+    "a child's kind-less approval");
+  assert.equal(oneActionApprovalOption({ category: "owner_decision", question: "Roll out?", options: [action, other] }), null,
+    "an approval stored with several options before v439 keeps them");
+  assert.equal(oneActionApprovalOption({ category: "owner_decision", kind: "question", question: "Which?", options: [action] }), null,
+    "an Owner Question");
+  assert.equal(oneActionApprovalOption({ category: "implementation_question", kind: "question", question: "Which?", options: [action] }), null,
+    "a child's question");
+  assert.equal(oneActionApprovalOption({ category: "owner_decision", question: "Delegate?", options: [action],
+    ruleDelegation: { rule: { source: "~/.claude/CLAUDE.md", quote: "Ask before merging." }, categories: ["pr_merge"], boundaryRevision: 1 } }), null,
+  "a personal-rule delegation keeps its server-set options");
+  assert.equal(oneActionApprovalOption({ category: "owner_decision", question: "Allow one SSH check on node-0?",
+    options: [{ optionId: "confirm", label: "Run SSH Preflight" }],
+    operation: { slot: 1, kind: "ssh_preflight", host: "node-0.example.invalid", account: "worker", hostPin: "SHA256:pin",
+      identity: "SHA256:id", command: "true", output: "exit_status_only", ownerId: "owner", boundaryRevision: 1, expiresAt: 1 } }), null,
+  "an owner operation keeps its server-written verb");
+  assert.equal(oneActionApprovalOption(null), null);
 });

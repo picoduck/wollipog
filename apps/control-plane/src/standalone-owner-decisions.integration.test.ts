@@ -1,5 +1,9 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { PassThrough } from "node:stream";
 import test from "node:test";
 import {
   DEFAULT_ORCHESTRATOR_DEFAULTS,
@@ -14,6 +18,8 @@ import {
   type RunnerMetadata,
   type WorkflowDecisionResourceSnapshot,
 } from "@wollipog/protocol";
+import { serveSessionManagementMcp, type McpFetch } from "../../runner/src/session-management-mcp.js";
+import { runWollipogCli } from "../../runner/src/wollipog-cli.js";
 import { ControlPlaneDb } from "./db.js";
 import { Hub } from "./hub.js";
 import type { HumanPrincipal } from "./identity.js";
@@ -1450,6 +1456,52 @@ test("review round 4 regressions: reassigned Location ID preserves read-only mer
   }
 });
 
+test("an unarmed merge settled from the forge claims that merge for every session (#1450)", async () => {
+  for (const settledBy of ["execute", "reconcile"] as const) {
+    const h = makeHarness({ driver: "acp" });
+    try {
+      h.db.createSession({ id: "second", runnerId: "r", workspaceId: "w", agentId: "agent-acp", title: "Second Task",
+        useWorktree: false, driver: "acp", role: "normal", projectId: h.project.id, projectLocationId: h.location!.id,
+        now: 1, config: {} });
+      h.db.updateSessionStatus("second", "running", 2);
+      const snapshot = (repository: string): WorkflowDecisionResourceSnapshot => ({
+        category: "pr_merge", repository, pullRequest: 71, headSha: HEAD_SHA, reviewResult: "merge",
+        requiredChecks: { headSha: HEAD_SHA, status: "passed", checkedAt: 10, checks: [{ name: "CI", state: "passed" }] },
+        intendedClosures: ["team/repo#42"],
+      });
+      const origRequest = h.hub.requestFromRunner;
+      h.hub.requestFromRunner = (async (runnerId: string, requestId: string, message: ControlPlaneToRunner, timeoutMs?: number) => {
+        if (message.type !== "forge_decision_action") return origRequest(runnerId, requestId, message, timeoutMs);
+        return { type: "forge_decision_action_result", requestId, sessionId: message.sessionId, occurrenceId: message.occurrenceId,
+          outcome: message.action.kind === "pr_merge_enqueue" && settledBy === "reconcile" ? "uncertain" : "already_merged" };
+      }) as Hub["requestFromRunner"];
+      const settle = async (sessionId: string, repository: string) => {
+        const resourceSnapshot = snapshot(repository);
+        const created = await h.svc.createWorkflowDecisionWithVideo(sessionId, {
+          requestId: `merge-${sessionId}`, resourceKey: `${repository}#71`, resourceSnapshot });
+        assert.equal(created.status, 201, created.error);
+        const { occurrenceId, resourceDigest } = created.data!;
+        assert.ok(h.svc.approve(sessionId, occurrenceId, "approve", h.owner).ok);
+        const executed = await h.svc.executeWorkflowDecision(sessionId, occurrenceId, { resourceDigest });
+        assert.ok(executed.ok, executed.error);
+        if (settledBy === "reconcile") {
+          assert.equal(executed.data!.forgeAction?.outcome, "uncertain");
+          await h.svc.reconcileWorkflowDecision(sessionId, occurrenceId, { resourceSnapshot });
+        }
+        return occurrenceId;
+      };
+      const first = await settle("solo", "team/repo");
+      assert.equal(h.db.workflowDecisionByOccurrence(first)?.status, "consumed");
+      h.db.deleteSession("solo");
+      const second = await settle("second", "Team/Repo");
+      assert.equal(h.db.workflowDecisionByOccurrence(second)?.status, "approved", `${settledBy}: one merged head settles one decision`);
+      assert.ok(!h.svc.governanceAudit("second").some((entry) => entry.requestId === second && entry.outcome === "consumed"));
+      const withdrawn = h.svc.withdrawWorkflowDecision("second", second, { reason: "already merged" });
+      assert.ok(withdrawn.ok, withdrawn.error ?? "the leftover approval can still be retired");
+    } finally { h.db.close(); }
+  }
+});
+
 test("review round 6 regressions: overlapping prerequisite merge execute never revokes uncertain merge, and expired in_progress retry enters closure monitoring (#4894)", async () => {
   // Finding 1: two overlapping Custom root merge executes race across campaignMergeHold; the faster
   // records an uncertain enqueue, the Location ID is replaced, then the slower resumes — assert
@@ -1772,6 +1824,78 @@ test("legacy Orchestrator root without a campaign policy keeps live checkout Loc
     assert.equal(consumedMoved.status, 409);
     assert.equal(h.db.workflowDecisionByOccurrence(pubSame.data!.occurrenceId)!.status, "revoked");
   } finally {
+    h.db.close();
+  }
+});
+
+test("a publication body with literal backslashes round-trips byte-for-byte from the runner's MCP tool and CLI (#2380)", async () => {
+  const h = makeHarness();
+  const root = mkdtempSync(join(tmpdir(), "wollipog-publication-body-"));
+  try {
+    const post = (body?: string) => JSON.parse(body!) as never;
+    // Everything but the HTTP listener is real: the runner's handlers, JSON in both directions, and the stored row.
+    const fetch: McpFetch = async (url, init) => {
+      const [, occurrenceId, verb] = /\/workflow-decisions(?:\/([^/]+))?(?:\/([^/]+))?$/u.exec(url) ?? [];
+      const result = url.endsWith("/api/compatibility") ? { ok: true, status: 200, data: { protocolVersion: PROTOCOL_VERSION } }
+        : verb === "execute" ? await h.svc.executeWorkflowDecision("solo", occurrenceId!, post(init?.body))
+        : verb === "consume" ? await h.svc.consumeWorkflowDecision("solo", occurrenceId!, post(init?.body))
+        : occurrenceId ? h.svc.workflowDecision("solo", occurrenceId)
+        : await h.svc.createWorkflowDecisionWithVideo("solo", post(init?.body));
+      const text = JSON.stringify(result.ok ? result.data : { error: (result as { error?: string }).error });
+      return { ok: result.ok, status: result.status ?? 200, text: async () => text };
+    };
+    const body = "Keep `\\u002d`, `\\\\` and `C:\\new\\table` as typed.\r\n\n";
+    const fields = { category: "follow_up_issue_publication", repository: "team/repo", sanitizedTitle: "Keep a backslash", labels: ["bug"] };
+    const storedBody = { sha256: sha256(body), sizeBytes: Buffer.byteLength(body, "utf8") };
+
+    // MCP: one raw stdio frame in, one raw frame out, as a provider exchanges them.
+    const tool = async (name: string, args: Record<string, unknown>) => {
+      const input = new PassThrough();
+      const output = new PassThrough();
+      let raw = "";
+      output.on("data", (chunk: Buffer) => { raw += chunk.toString("utf8"); });
+      const served = serveSessionManagementMcp(input, output,
+        { fetch, cpUrl: "http://cp", selfSessionId: "solo", token: "test-token", controlPlaneProtocolVersion: PROTOCOL_VERSION });
+      input.end(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } })}\n`);
+      await served;
+      const deadline = Date.now() + 5_000;
+      while (!raw.includes("\n") && Date.now() < deadline) await new Promise((resolve) => setImmediate(resolve));
+      return JSON.parse(JSON.parse(raw).result.content[0].text);
+    };
+    const requested = await tool("request_workflow_decision",
+      { requestId: "mcp", resourceKey: "mcp", resourceSnapshot: { ...fields, sanitizedBody: body } });
+    assert.deepEqual(requested.storedBody, storedBody, JSON.stringify(requested));
+    const read = await tool("get_workflow_decision", { occurrenceId: requested.decision.occurrenceId });
+    assert.equal(read.decision.resourceSnapshot.sanitizedBody, body);
+    assert.deepEqual(read.storedBody, storedBody);
+
+    // CLI: the body comes from a file, and is never typed again to finish.
+    const file = join(root, "draft.md");
+    writeFileSync(file, body);
+    const cli = async (...args: string[]) => {
+      let stdout = "";
+      const code = await runWollipogCli(["node", "cli.js", "--wollipog-cli", "decision", ...args, "--json"],
+        { WOLLIPOG_CONTROL_PLANE_URL: "http://cp", WOLLIPOG_TOKEN: "test-token", WOLLIPOG_SESSION_ID: "solo" },
+        { stdout: (text) => { stdout += text; }, stderr: () => {} }, fetch);
+      assert.equal(code, 0, stdout);
+      return JSON.parse(stdout);
+    };
+    for (const finish of ["execute", "consume"] as const) {
+      const asked = await cli("request", "--request-id", finish, "--resource-key", finish, "--snapshot", JSON.stringify(fields), "--body-file", file);
+      assert.deepEqual(asked.storedBody, storedBody);
+      const { occurrenceId, resourceDigest } = asked.decision;
+      const stored = h.db.workflowDecisionByOccurrence(occurrenceId)!.resourceSnapshot as { sanitizedBody: string };
+      assert.ok(Buffer.from(stored.sanitizedBody, "utf8").equals(readFileSync(file)));
+      assert.equal(h.svc.approve("solo", occurrenceId, "approve", h.owner).ok, true);
+      const done = finish === "execute"
+        ? await cli("execute", occurrenceId, "--resource-digest", resourceDigest)
+        : await cli("consume", occurrenceId, "--snapshot", JSON.stringify(fields), "--body-file", file);
+      assert.equal(done.decision.status, "consumed");
+    }
+    const published = h.forgeActions.find((action) => action.kind === "issue_publication");
+    assert.equal(published?.kind === "issue_publication" && published.body, body, "the forge receives the file's text");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
     h.db.close();
   }
 });

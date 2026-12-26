@@ -10,6 +10,7 @@ import type {
 } from "@wollipog/protocol";
 import { resolveNative, run, type ResolvedLaunch } from "./resolve.js";
 import { parseVersion, type ConfiguredAcpProbeOptions } from "./discover.js";
+import { blockedHomeReason } from "../provider-readiness.js";
 
 export const ACP_REGISTRY_URL = "https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json";
 const MAX_REGISTRY_BYTES = 2 * 1024 * 1024;
@@ -374,8 +375,8 @@ export async function registryEntriesToAgents(
     if (!installed || !options.authorize) return agent;
     let authorization: Awaited<ReturnType<NonNullable<RegistryDiscoveryOptions["authorize"]>>>;
     try { authorization = await options.authorize(agent, {}); }
-    catch { return { ...agent, available: false,
-      unavailableReason: "Provider HOME ownership could not be established for registry discovery. Preserve lease evidence and inspect the runner's recovery diagnostics." }; }
+    catch (error) { return { ...agent, available: false, unavailableReason: blockedHomeReason(error,
+      "Provider HOME ownership could not be established for registry discovery. Preserve lease evidence and inspect the runner's recovery diagnostics.") }; }
     const processes: Promise<boolean>[] = [];
     try {
       const result = await run(installed.launch.command, [...installed.launch.args, "--version"], {

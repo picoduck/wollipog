@@ -2,13 +2,15 @@ import { REVIEW_JOBS_RETIRED_REASON } from "@wollipog/protocol";
 import { sessionCredentialRefusal } from "./session-credential-error.js";
 /** Provider-neutral Wollipog CLI plus the general stdio MCP entrypoint. */
 
-import { readFileSync } from "node:fs";
+import { closeSync, constants, fstatSync, openSync, readFileSync, readSync } from "node:fs";
 import { resolve as resolvePath } from "node:path";
 import { createHash } from "node:crypto";
 import {
+  ISSUE_PUBLICATION_BODY_MAX_CHARS,
   PROTOCOL_VERSION,
   RUNNER_CAPABILITY_MIN_PROTOCOL,
   WOLLIPOG_AGENT_ACTOR_SESSION_HEADER,
+  boundedDecisionStringProblem,
   campaignRepositoryLocation,
   canonicalGitLabIssueReference,
   canonicalIssueReference,
@@ -23,6 +25,10 @@ import {
 } from "./session-management-mcp.js";
 import { UI_EVIDENCE_REVIEWER_PRESET } from "./orchestrator-preset.js";
 import { VERSION } from "./version.js";
+import {
+  COMMAND_APPROVAL_PATH, browserPreflight, connectLoopback, currentNetworkNamespace, formatBrowserPreflight,
+  parseBrowserPreflightArgs, type CommandApproval,
+} from "./browser-preflight.js";
 import { contextGhRunner, type GhRunner } from "./campaign-forge-status.js";
 import { contextGlabRunner, type GlabRunner } from "./campaign-gitlab-status.js";
 import { inspectMergeRequestClosures } from "./gitlab-merge-closures.js";
@@ -157,6 +163,57 @@ function jsonObjectOption(
   } catch {
     return { error: `${name} must be valid JSON` };
   }
+}
+
+/** The bytes of one regular file, or null once it holds more than `maxBytes`. The file is opened once
+ * and without blocking, so a pipe is refused instead of waited on, and what was checked is what is
+ * read. The read itself stops past the limit, whatever size the file reports or grows to. */
+function readRegularFile(path: string, maxBytes: number): Buffer | null {
+  const fd = openSync(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
+  try {
+    if (!fstatSync(fd).isFile()) throw new Error("it is not a regular file");
+    const bytes = Buffer.alloc(maxBytes + 1);
+    let length = 0;
+    while (length < bytes.length) {
+      const count = readSync(fd, bytes, length, bytes.length - length, null);
+      if (count === 0) return bytes.subarray(0, length);
+      length += count;
+    }
+    return null;
+  } finally { closeSync(fd); }
+}
+
+/**
+ * The `--snapshot` of a decision request or consume, with a publication's `sanitizedBody` read from
+ * `--body-file` (#2380): the file's exact text, never trimmed or normalized, so it is not retyped as
+ * JSON. Only the body comes from a file; every other field, and all of a pr_merge, stays inline.
+ */
+function decisionSnapshotOption(
+  args: string[],
+): { value: Record<string, unknown>; bodyFileSha256?: string } | { error: string } {
+  const snapshot = jsonObjectOption(args, "--snapshot");
+  if ("error" in snapshot || !optionPresent(args, "--body-file")) return snapshot;
+  const file = option(args, "--body-file");
+  if (!file || file.startsWith("--")) return { error: "--body-file requires a file path" };
+  if (snapshot.value.category !== "follow_up_issue_publication") {
+    return { error: "--body-file supplies sanitizedBody, which only a follow_up_issue_publication snapshot has" };
+  }
+  if (snapshot.value.sanitizedBody !== undefined) {
+    return { error: "--body-file supplies sanitizedBody; leave sanitizedBody out of --snapshot" };
+  }
+  let bytes: Buffer | null;
+  // A UTF-16 character takes at most three UTF-8 bytes, so a file past this size cannot fit.
+  try { bytes = readRegularFile(resolvePath(file), ISSUE_PUBLICATION_BODY_MAX_CHARS * 3); }
+  catch (error) { return { error: `could not read --body-file: ${(error as Error).message}` }; }
+  if (!bytes) return { error: `--body-file is longer than ${ISSUE_PUBLICATION_BODY_MAX_CHARS} characters` };
+  let sanitizedBody: string;
+  // `ignoreBOM` keeps a leading byte order mark in the text instead of dropping it.
+  try { sanitizedBody = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes); }
+  catch { return { error: "--body-file is not valid UTF-8" }; }
+  // The control plane's own rule, whose refusal there names every publication field at once.
+  const problem = boundedDecisionStringProblem(sanitizedBody, ISSUE_PUBLICATION_BODY_MAX_CHARS);
+  if (problem) return { error: `--body-file ${problem}` };
+  return { value: { ...snapshot.value, sanitizedBody }, bodyFileSha256: createHash("sha256").update(bytes).digest("hex") };
 }
 
 export async function runWollipogInit(
@@ -363,7 +420,7 @@ function invocationArgs(argv: string[]): string[] {
   return argv.slice(argv[appIndex] === "--wollipog-cli" ? appIndex + 1 : appIndex);
 }
 
-function command(args: string[]): { tool: string; input: Record<string, unknown> } | { error: string } {
+function command(args: string[]): { tool: string; input: Record<string, unknown>; bodyFileSha256?: string } | { error: string } {
   const words = positional(args, ["--repo", "--head"]);
   if (words[0] === "pr" && (words[1] === "park" || (words[1] === "wait" && flag(args, "--park")))) {
     const headSha = option(args, "--head");
@@ -519,11 +576,19 @@ function command(args: string[]): { tool: string; input: Record<string, unknown>
     if (optionPresent(args, "--session") && verb !== "get" && verb !== "list" && verb !== "withdraw" && verb !== "retire" && verb !== "hand-to-owner") {
       return { error: "decision commands act only on the injected session and do not accept --session" };
     }
+    if (optionPresent(args, "--body-file") && verb !== "request" && verb !== "consume") {
+      return { error: "only decision request and decision consume accept --body-file" };
+    }
     if (verb === "owner-operation") {
       const slot = numeric(option(args, "--slot"));
       const nonce = numeric(option(args, "--nonce"));
       if (!slot || !nonce) return { error: "decision owner-operation requires --slot and --nonce" };
-      return { tool: "request_owner_operation", input: { slot, nonce, ...(flag(args, "--reconcile") ? { reconcile: true } : {}) } };
+      const plan = optionPresent(args, "--plan") ? jsonObjectOption(args, "--plan") : undefined;
+      if (plan && "error" in plan) return plan;
+      const delegate = option(args, "--delegate");
+      if (optionPresent(args, "--delegate") && (!plan || !delegate)) return { error: "--delegate needs a child ID and --plan" };
+      return { tool: "request_owner_operation", input: { slot, nonce, ...(plan ? { plan: plan.value } : {}),
+        ...(delegate ? { delegate } : {}), ...(flag(args, "--reconcile") ? { reconcile: true } : {}) } };
     }
     if (verb === "ask-owner") {
       const input: Record<string, unknown> = {};
@@ -575,7 +640,7 @@ function command(args: string[]): { tool: string; input: Record<string, unknown>
       const resourceKey = option(args, "--resource-key");
       if (!requestId || requestId.startsWith("--")) return { error: "decision request requires --request-id" };
       if (!resourceKey || resourceKey.startsWith("--")) return { error: "decision request requires --resource-key" };
-      const snapshot = jsonObjectOption(args, "--snapshot");
+      const snapshot = decisionSnapshotOption(args);
       if ("error" in snapshot) return snapshot;
       // #4137: the rule that keeps this gate for a person, given as both its source and its quote.
       const hasSource = optionPresent(args, "--owner-rule-source");
@@ -590,6 +655,7 @@ function command(args: string[]): { tool: string; input: Record<string, unknown>
         tool: "request_workflow_decision",
         input: { requestId, resourceKey, resourceSnapshot: snapshot.value,
           ...(hasSource ? { ownerRule: { source, quote } } : {}) },
+        ...(snapshot.bodyFileSha256 ? { bodyFileSha256: snapshot.bodyFileSha256 } : {}),
       };
     }
     if (verb === "get") {
@@ -623,7 +689,7 @@ function command(args: string[]): { tool: string; input: Record<string, unknown>
       if (!occurrenceId || occurrenceId.startsWith("--")) {
         return { error: "decision consume requires an occurrence id" };
       }
-      const snapshot = jsonObjectOption(args, "--snapshot");
+      const snapshot = decisionSnapshotOption(args);
       if ("error" in snapshot) return snapshot;
       let action: Record<string, unknown> | undefined;
       if (optionPresent(args, "--action")) {
@@ -763,6 +829,10 @@ function command(args: string[]): { tool: string; input: Record<string, unknown>
       let brief: string;
       try { brief = readFileSync(resolvePath(briefFile), "utf8"); }
       catch (error) { return { error: `could not read the brief: ${(error as Error).message}` }; }
+      const recoveryOccurrenceId = option(args, "--recovery-occurrence-id");
+      if (optionPresent(args, "--recovery-occurrence-id") && (!recoveryOccurrenceId?.trim() || recoveryOccurrenceId.startsWith("--"))) {
+        return { error: "--recovery-occurrence-id needs the approved review_attempt_recovery occurrence" };
+      }
       const fullReason = option(args, "--full-reason");
       if (optionPresent(args, "--full-reason") && (!fullReason?.trim() || fullReason.startsWith("--"))) {
         return { error: "review session run --full-reason needs text" };
@@ -776,7 +846,7 @@ function command(args: string[]): { tool: string; input: Record<string, unknown>
         return { error: "explicit review selection requires --mode contributor --reviewer codex|claude-code --model <model> --effort <effort>" };
       }
       return { tool: "request_review_session", input: { repository, number: Number(number), headSha, brief,
-        ...(mode ? { mode } : {}), ...(harness ? { reviewer: { harness, model, effort } } : {}), ...(fullReason ? { fullReason } : {}) } };
+        ...(mode ? { mode } : {}), ...(harness ? { reviewer: { harness, model, effort } } : {}), ...(recoveryOccurrenceId ? { recoveryOccurrenceId } : {}), ...(fullReason ? { fullReason } : {}) } };
     }
     if ((verb === "get" || verb === "cancel") && words[3]) {
       return { tool: verb === "get" ? "get_review_session" : "cancel_review_session", input: { reviewSessionId: words[3] } };
@@ -1025,6 +1095,21 @@ function sandboxRefusalHint(error: unknown): string {
     : "";
 }
 
+/** Ask this session's runner about the turn running now, over the relay a sandboxed command can
+ * still use. Without a relay, or from a runner that does not answer, the result is unknown. */
+async function readCommandApproval(env: NodeJS.ProcessEnv): Promise<CommandApproval> {
+  const key = readRelayKey(env);
+  const endpoint = env[AGENT_CONTROL_RELAY_ENDPOINT_ENV];
+  const fifo = env[AGENT_CONTROL_RELAY_FIFO_ENV];
+  if (!key || !endpoint) return "unknown";
+  const relay = fifo ? agentControlFifoRelayFetch(fifo, key) : agentControlRelayFetch(endpoint, key);
+  // The relay carries only the path, so this host is never contacted.
+  const response = await relay(`http://runner.invalid${COMMAND_APPROVAL_PATH}`, { signal: AbortSignal.timeout(5_000) });
+  if (!response.ok) return "unknown";
+  const { commandApproval } = JSON.parse(await response.text()) as { commandApproval?: unknown };
+  return commandApproval === "available" || commandApproval === "unavailable" ? commandApproval : "unknown";
+}
+
 export async function runWollipogCli(
   argv: string[],
   env: NodeJS.ProcessEnv,
@@ -1087,6 +1172,23 @@ export async function runWollipogCli(
   // Waiting on a pull request is local and read-only too: it reads GitHub through this machine's
   // `gh` login and never needs a session credential or the control plane.
   if (positional(args)[0] === "pr" && positional(args)[1] !== "park" && !flag(args, "--park")) return runPullRequestCli(args, json, io);
+  // The preflight must observe this command's own boundary, so it runs here, not behind a tool. It
+  // needs no credential: without an answer from the runner the approval route is unknown.
+  if (args[0] === "browser") {
+    const target = parseBrowserPreflightArgs(args);
+    if ("error" in target) {
+      (json ? io.stdout : io.stderr)(json ? `${JSON.stringify({ error: target.error })}\n` : `${target.error}\n`);
+      return 2;
+    }
+    const report = await browserPreflight(target.ports, env, {
+      platform: process.platform,
+      networkNamespace: currentNetworkNamespace,
+      connect: connectLoopback,
+      readCommandApproval: () => readCommandApproval(env),
+    });
+    io.stdout(json ? `${JSON.stringify(report)}\n` : `${formatBrowserPreflight(report)}\n`);
+    return report.outcome === "listening" ? 0 : 3;
+  }
   const parsed = command(args);
   if ("error" in parsed) {
     (json ? io.stdout : io.stderr)(json ? `${JSON.stringify({ error: parsed.error })}\n` : `${parsed.error}\n`);
@@ -1160,6 +1262,7 @@ export async function runWollipogCli(
     ? RUNNER_CAPABILITY_MIN_PROTOCOL.workflowDecisionWithdrawal
     : parsed.tool === "execute_workflow_decision"
     ? RUNNER_CAPABILITY_MIN_PROTOCOL.forgeDecisionActions
+    : parsed.tool === "request_owner_operation" && parsed.input.plan ? RUNNER_CAPABILITY_MIN_PROTOCOL.runnerAdministration
     : parsed.tool === "request_owner_operation" ? RUNNER_CAPABILITY_MIN_PROTOCOL.ownerOperations
     : parsed.tool === "request_owner_decision" && env.WOLLIPOG_PERMISSION_PRESET !== "orchestrator"
     ? RUNNER_CAPABILITY_MIN_PROTOCOL.standaloneOwnerDecisions
@@ -1212,10 +1315,18 @@ export async function runWollipogCli(
     uiEvidenceReviewer: env.WOLLIPOG_PERMISSION_PRESET === UI_EVIDENCE_REVIEWER_PRESET,
     controlPlaneProtocolVersion: compatibility.protocolVersion,
   });
-  const data = payload(result);
+  let data = payload(result);
+  // #2380: a request from a file knows what it meant to store, so a difference is a failure here
+  // instead of something the requester has to notice. The decision exists, so it stays in the result.
+  const bodyDiffers = !result.isError && parsed.bodyFileSha256 !== undefined &&
+    (data as { storedBody?: { sha256?: string } }).storedBody?.sha256 !== parsed.bodyFileSha256;
+  if (bodyDiffers) {
+    data = { error: "The stored body differs from --body-file. Do not rely on an approval of this decision; withdraw it.",
+      bodyFileSha256: parsed.bodyFileSha256, ...(data as Record<string, unknown>) };
+  }
   if (json) io.stdout(`${JSON.stringify(data)}\n`);
   else io.stdout(`${JSON.stringify(data, null, 2)}\n`);
-  if (result.isError) return 1;
+  if (result.isError || bodyDiffers) return 1;
   // `session wait` exits like `pr wait`: 124 when the timeout elapsed first, so scripts can tell
   // an unreached state from success without parsing the summary (#3269).
   return parsed.tool === "wait_session" && (data as { outcome?: unknown }).outcome === "timeout" ? 124 : 0;

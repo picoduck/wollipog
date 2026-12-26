@@ -132,6 +132,7 @@ keycap's display key or a multiplication sign in a label, is exempted there by n
 | `QuestionIcon` | Lucide | `MessageCircleQuestion` | A question: an agent's question row and pending-question marker in the transcript; the Request Card's Question kind. |
 | `LocateIcon` | Lucide | `Locate` | Show Where Asked: scrolls the transcript to a docked question's marker. |
 | `MicIcon` | Lucide | `Mic` | Dictation action. |
+| `MicOffIcon` | Lucide | `MicOff` | Dictation is unavailable; a press says why. |
 | `ImageIcon` | Lucide | `Image` | Image attachment; the Request Card's UI Evidence kind; a screenshot artifact's kind tile in the Browser (#2854). |
 | `ImageOffIcon` | Lucide | `ImageOff` | Transcript media that could not load; an attached or sent image that could not be shown; the composer's refused drop target when the model can't read images. |
 | `ReportIcon` | Lucide | `ClipboardList` | A review report artifact's kind tile in the Browser (#2854). |

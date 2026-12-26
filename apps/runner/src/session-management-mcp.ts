@@ -9,6 +9,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { basename } from "node:path";
 import type { Readable, Writable } from "node:stream";
 import {
+  administrationPlan,
   CAMPAIGN_FORGE_OPERATIONS,
   campaignRepositoryLocation,
   parseHistoricalEvidenceRead,
@@ -31,6 +32,7 @@ import {
   SESSION_WORKTREE_CREATE_CLIENT_TIMEOUT_MS,
   TEMPORARY_BRANCH_CREATION_RPC_TIMEOUT_MS,
   WOLLIPOG_AGENT_ACTOR_SESSION_HEADER,
+  UI_EVIDENCE_DECISION_MAX_ITEMS,
   WORKFLOW_DECISION_CHILD_MESSAGE_MAX_CHARS,
   WORKFLOW_QUESTION_ANSWER_MAX_CHARS,
   OWNER_DECISION_LIMITS,
@@ -859,6 +861,8 @@ function forgeActionSummary(decision: unknown): string {
   const name = `Decision ${view?.occurrenceId ?? "(unknown)"}`;
   if (view?.ownerOperationResult) return `${name}: owner operation ${view.ownerOperationResult.outcome}. ` +
     (view.ownerOperationResult.outcome === "uncertain" ? "Do not retry. Request owner reconciliation after one minute."
+      : view.ownerOperationResult.outcome === "not_started" ? "SSH did not start. Check the runner grant, socket and expiry. Request fresh approval after correcting the problem."
+      : view.status === "approved" ? "Only the remaining fixed inspections are authorized until expiry or revocation."
       : "No further action is authorized.");
   if (!action) return `${name}: no forge action was recorded; read get_workflow_decision.`;
   switch (action.outcome) {
@@ -892,13 +896,21 @@ function forgeActionSummary(decision: unknown): string {
 }
 
 function workflowDecisionResponse(decision: Json): ToolResult {
-  const route = decision?.authorityEvaluation?.publicationRoute;
-  if (!route || decision.resourceSnapshot?.category !== "follow_up_issue_publication") return textResult({ decision });
+  const snapshot = decision?.resourceSnapshot;
+  if (snapshot?.category !== "follow_up_issue_publication") return textResult({ decision });
+  // #2380: a body typed as JSON can gain or lose an escaping layer before Wollipog receives it. The
+  // requester compares this with the text it meant to send; it is never the decision's resourceDigest.
+  const storedBody = typeof snapshot.sanitizedBody === "string" ? { storedBody: {
+    sha256: createHash("sha256").update(snapshot.sanitizedBody, "utf8").digest("hex"),
+    sizeBytes: Buffer.byteLength(snapshot.sanitizedBody, "utf8"),
+  } } : {};
+  const route = decision.authorityEvaluation?.publicationRoute;
+  if (!route) return textResult({ decision, ...storedBody });
   const summary = decision.forgeAction ? forgeActionSummary(decision)
     : decision.status === "approved"
       ? `Approved for @${route.login}. No issue has been published. Call execute_workflow_decision with occurrenceId and resourceDigest. Do not consume manually.`
       : `Publication ${decision.status}. No issue has been published through this decision.`;
-  return textResult({ decision, summary });
+  return textResult({ decision, ...storedBody, summary });
 }
 
 /** The operations a scope proposal may withhold (#4282): a Full Control boundary's own. */
@@ -1493,6 +1505,17 @@ const WORKFLOW_DECISION_RESOURCE_SCHEMA: Json = {
       additionalProperties: false,
     },
     {
+      type: "object",
+      properties: {
+        category: { const: "review_attempt_recovery" }, repository: { type: "string" },
+        pullRequest: { type: "integer", minimum: 1 }, epoch: { type: "integer", minimum: 1 },
+        round: { type: "integer", minimum: 1 }, headSha: { type: "string", pattern: "^[0-9a-f]{40}$" },
+        lastReviewSessionId: { type: "string" }, reason: { type: "string", minLength: 1, maxLength: 1000 },
+      },
+      required: ["category", "repository", "pullRequest", "epoch", "round", "headSha", "lastReviewSessionId", "reason"],
+      additionalProperties: false,
+    },
+    {
       // More rounds for an exhausted epoch; a changed upvoted head also binds upvotedHeadSha (#3641).
       // resourceKey must be review_round_extension:<owner/name>#<number>:epoch-<epoch>:rounds-<roundsUsed>.
       type: "object",
@@ -1563,9 +1586,9 @@ const WORKFLOW_DECISION_RESOURCE_SCHEMA: Json = {
       type: "object",
       properties: {
         category: { const: "ui_evidence_approval" },
-        evidence: { type: "array", minItems: 1, maxItems: 32, items: { type: "object", properties: {
+        evidence: { type: "array", minItems: 1, maxItems: UI_EVIDENCE_DECISION_MAX_ITEMS, items: { type: "object", properties: {
           evidenceId: { type: "string" },
-          uri: { type: "string", description: "HTTPS link for external evidence. Optional for a screenshot Session artifact with artifactId and mediaType." },
+          uri: { type: "string", description: "HTTPS link for external evidence. Optional for a screenshot Session artifact with artifactId and mediaType. Without an artifact, an expired signed link or an unsigned link to a storage API (S3, Google Cloud Storage, Azure Blob, R2) is refused." },
           sha256: { type: "string", pattern: "^[0-9a-f]{64}$" },
           artifactId: { type: "string", description: "Screenshot Session artifact of this session holding the exact bytes. Required for an Orchestrator to review the item; without it the decision goes to a human, or under Full Control the Orchestrator asks for screenshots or denies it." },
           mediaType: { type: "string", description: "Exact media type of the artifact, such as image/png. It must be one the review card shows (PNG, JPEG, GIF, WebP, MP4, or WebM); any other or missing type is refused. Video normally goes to a human (under Full Control the Orchestrator asks for screenshots or denies it); only certified or exact operator-enabled short-frame review may delegate it." },
@@ -3026,7 +3049,7 @@ export const TOOLS: McpTool[] = [
   },
   {
     name: "request_workflow_decision",
-    description: "Request a typed action approval, or a child clarification with category implementation_question and kind question (v332). Clarifications appear as normal questions with free-text answers and grant no action authority; never consume them. Action approvals remain bound to the exact resource and current owner. A pr_merge is created only when the issues the forge would close on merge are exactly its intendedClosures; reference an issue that must stay open as \"Refs #N\".",
+    description: "Request a typed action approval, or a child clarification with category implementation_question and kind question (v332). Clarifications appear as normal questions with free-text answers and grant no action authority; never consume them. Action approvals remain bound to the exact resource and current owner. A pr_merge is created only when the issues the forge would close on merge are exactly its intendedClosures; reference an issue that must stay open as \"Refs #N\". A follow_up_issue_publication result includes storedBody {sha256, sizeBytes} of the stored sanitizedBody: compare it with the sha256 of the text you meant to send before relying on an approval, and withdraw the decision if it differs. To submit a body from a file without retyping it as JSON, use the CLI: wollipog decision request ... --body-file <path>.",
     inputSchema: {
       type: "object",
       properties: {
@@ -3051,6 +3074,11 @@ export const TOOLS: McpTool[] = [
     },
     handler: async (args, deps) => {
       if (!deps.selfSessionId) return errorResult("this tool requires a session identity");
+      if (args?.resourceSnapshot?.category === "review_attempt_recovery" &&
+          !await controlPlaneSupports(deps, RUNNER_CAPABILITY_MIN_PROTOCOL.reviewAttemptRecovery)) {
+        return controlPlaneUpdateRequired("Review attempt recovery needs a newer Wollipog. No approval was requested.",
+          RUNNER_CAPABILITY_MIN_PROTOCOL.reviewAttemptRecovery, deps.controlPlaneProtocolVersion);
+      }
       if (args?.resourceSnapshot?.category === "ci_rerun" &&
           !await controlPlaneSupports(deps, RUNNER_CAPABILITY_MIN_PROTOCOL.typedCiRerun)) {
         return controlPlaneUpdateRequired("Typed CI reruns need a newer Wollipog. No approval was requested.",
@@ -3359,18 +3387,28 @@ export const TOOLS: McpTool[] = [
   },
   {
     name: "request_owner_operation",
-    description: "Full Control root only (v440). Relay a child's numeric, operator-configured slot for one pinned SSH preflight, service install or application policy. Only the authenticated owner may approve. Use a new positive nonce per request. After approval call execute_workflow_decision with the exact occurrenceId and resourceDigest. If uncertain, wait one minute and request reconcile=true with a new nonce. Reconciliation runs no command. Never provide credentials or run the command yourself.",
+    description: "Full Control root only. With v445 and a configured runner target, submit plan mode inspect (1-10 fixed reads) or script (one exact, secret-free shell plan, include diff for file changes). Optionally name one direct child as delegate to share execution. Reconcile a runner target with plan {mode: inspect, uses: 1} and reconcile=true. With v440 and no plan, relay a child's numeric, operator-configured slot for one pinned SSH preflight, service install or application policy. Only the authenticated owner may approve. Use a new positive nonce per request. After approval call execute_workflow_decision with the exact occurrenceId and resourceDigest. If uncertain, wait one minute and request reconcile=true with a new nonce. Reconciliation runs no command. Never provide credentials or run the command yourself.",
     inputSchema: {
       type: "object", additionalProperties: false, required: ["slot", "nonce"],
-      properties: { slot: { type: "integer", minimum: 1 }, nonce: { type: "integer", minimum: 1 }, reconcile: { type: "boolean", const: true } },
+      properties: {
+        slot: { type: "integer", minimum: 1 }, nonce: { type: "integer", minimum: 1 }, reconcile: { type: "boolean", const: true },
+        delegate: { type: "string" },
+        plan: { type: "object", additionalProperties: false, required: ["mode"], properties: {
+          mode: { type: "string", enum: ["inspect", "script"] }, uses: { type: "integer", minimum: 1, maximum: 10 },
+          script: { type: "string", maxLength: 3000 }, sudo: { type: "boolean" }, diff: { type: "string", maxLength: 1200 },
+          effects: { type: "string" }, risks: { type: "string" }, verification: { type: "string" }, rollback: { type: "string" },
+        } },
+      },
     },
     handler: async (args, deps) => {
-      if (!deps.selfSessionId || !deps.orchestrator || !args || Object.keys(args).some(k => !["slot", "nonce", "reconcile"].includes(k)) ||
+      if (!deps.selfSessionId || !deps.orchestrator || !args || Object.keys(args).some(k => !["slot", "nonce", "reconcile", "plan", "delegate"].includes(k)) ||
+          ((args.plan !== undefined || args.delegate !== undefined) && !administrationPlan(args.plan)) ||
           ![args.slot, args.nonce].every(v => typeof v === "number" && Number.isSafeInteger(v) && v > 0) ||
           (args.reconcile !== undefined && args.reconcile !== true)) return errorResult("A root Orchestrator, slot and nonce are required.");
-      if (!await controlPlaneSupports(deps, RUNNER_CAPABILITY_MIN_PROTOCOL.ownerOperations)) {
+      const minimum = args.plan ? RUNNER_CAPABILITY_MIN_PROTOCOL.runnerAdministration : RUNNER_CAPABILITY_MIN_PROTOCOL.ownerOperations;
+      if (!await controlPlaneSupports(deps, minimum)) {
         return controlPlaneUpdateRequired("Managed owner operations are unavailable. Nothing was requested.",
-          RUNNER_CAPABILITY_MIN_PROTOCOL.ownerOperations, deps.controlPlaneProtocolVersion);
+          minimum, deps.controlPlaneProtocolVersion);
       }
       const r = await cpFetch(deps, "POST", `/api/sessions/${encodeURIComponent(deps.selfSessionId)}/owner-decisions`, args);
       return r.ok ? textResult({ decision: r.data }) : errorResult(r.message);
@@ -3727,10 +3765,16 @@ export const TOOLS: McpTool[] = [
       number: { type: "integer", minimum: 1 },
       headSha: { type: "string", pattern: "^[0-9a-f]{40}$", description: "The pull request's current pushed head commit." },
       brief: { type: "string", minLength: 1, description: "Intent, acceptance criteria and the verification already run." },
+      recoveryOccurrenceId: { type: "string", minLength: 1, description: "After two counted failures, use only the owner's approved review_attempt_recovery occurrence for this exact round and head. Stop if it fails." },
       fullReason: { type: "string", minLength: 1, maxLength: 500, description: "Why the whole pull request needs review again instead of the changes since the last valid round." },
     }, required: ["repository", "number", "headSha", "brief"], additionalProperties: false },
     handler: async (args, deps) => {
       if (!deps.selfSessionId) return errorResult("this tool requires a session identity");
+      if (args.recoveryOccurrenceId !== undefined &&
+          !await controlPlaneSupports(deps, RUNNER_CAPABILITY_MIN_PROTOCOL.reviewAttemptRecovery)) {
+        return controlPlaneUpdateRequired("Review attempt recovery needs a newer Wollipog. No review was requested.",
+          RUNNER_CAPABILITY_MIN_PROTOCOL.reviewAttemptRecovery, deps.controlPlaneProtocolVersion);
+      }
       const incompatible = await reviewSessionCompatibilityError(deps);
       if (incompatible) return incompatible;
       const { repository, number, ...rest } = args as Record<string, unknown>;

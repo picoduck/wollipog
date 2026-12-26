@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { test } from "node:test";
-import fc from "fast-check";
+import * as fc from "fast-check";
 import { PACED_VIDEO_PREPARATION_PROFILE as profile, prepareVideoEvidence, prepareCandidateVideoEvidence,
   videoPreparationDecoderAvailable, videoPresentationTimeUs } from "./video-evidence-preparation.js";
 
@@ -40,9 +40,9 @@ test("candidate derives all 16 explicit native frames and cannot borrow the pace
   if (!candidateRefusal.ok) assert.equal(candidateRefusal.code, "recapture_resolution");
 });
 
-test("explicit PTS preserves every generated microsecond identically across FFmpeg field versions", () => {
+test("explicit PTS preserves every generated microsecond identically across FFmpeg field versions", async () => {
   const encode = (us: number) => `${Math.floor(us / 1_000_000)}.${String(us % 1_000_000).padStart(6, "0")}`;
-  fc.assert(fc.property(fc.integer({ min: 0, max: profile.durationUs }), (us) => {
+  await fc.assert(fc.property(fc.integer({ min: 0, max: profile.durationUs }), (us) => {
     const text = encode(us);
     assert.equal(videoPresentationTimeUs({ pts_time: text }), us);
     assert.equal(videoPresentationTimeUs({ pkt_pts_time: text }), us);

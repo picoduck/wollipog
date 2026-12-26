@@ -4,6 +4,8 @@ import { rm } from "node:fs/promises";
 import { posix, win32 } from "node:path";
 import {
   DEFAULT_QUESTION_FREE_TEXT_MAX_LENGTH,
+  SignedUrlStreamRedactor,
+  redactSignedUrls,
   type AgentQuestion,
   type PromptImage,
   type SessionConfig,
@@ -16,6 +18,8 @@ import {
   PiRpcTransportError,
 } from "../pi-rpc-peer.js";
 import { runContextCommand } from "../context-command.js";
+import { redactPartialToolText } from "../tool-event-redaction.js";
+import { piArgsDescribeCall, piToolKind, piToolTitle } from "../external/parse.js";
 import {
   commandTargetsManagedWorktree,
   MANAGED_WORKTREE_UNINSPECTABLE_REFUSAL,
@@ -87,7 +91,13 @@ function string(value: unknown): string | undefined {
   return typeof value === "string" && value ? value : undefined;
 }
 
-function boundedText(value: unknown, max = 16_000): string | undefined {
+/** A tool's arguments or output, bounded after any signed link lost its query (#1329). */
+function toolText(value: unknown, partial = false): string | undefined {
+  const text = boundedText(value, Number.POSITIVE_INFINITY);
+  return text === undefined ? undefined : (partial ? redactPartialToolText(text) : redactSignedUrls(text)).slice(0, 16_000);
+}
+
+function boundedText(value: unknown, max: number): string | undefined {
   if (typeof value === "string") return value.slice(0, max);
   if (value == null) return undefined;
   try {
@@ -167,7 +177,11 @@ export class PiRpcDriver implements Driver {
   private currentThinkingStreamed = false;
   private streamedAgentResponse = false;
   private messageSeq = 0;
-  private readonly toolCalls = new Set<string>();
+  /** This turn's tool calls by id, as last stated. A call Pi has not named yet has an empty name and
+   * keeps its arguments, so the event that names it can still title it. */
+  /** A signed link in streamed arguments can be cut anywhere, so each call's stream keeps its place (#1329). */
+  private readonly toolInputStreams = new Map<string, SignedUrlStreamRedactor>();
+  private readonly toolCalls = new Map<string, { name: string; title: string; status: string; unnamedArgs?: Json }>();
   private readonly pendingQuestions = new Map<string, PendingPiQuestion>();
   private readonly pendingPermissions = new Map<string, PendingPiPermission>();
   private readonly forkedSessionFiles = new Map<string, string>();
@@ -514,6 +528,7 @@ export class PiRpcDriver implements Driver {
     this.turnId = `pi-${randomUUID()}`;
     this.cb.onSteeringTurnChanged?.();
     this.toolCalls.clear();
+    this.toolInputStreams.clear();
     this.streamedAgentResponse = false;
     const message = slashCommand ? `/${slashCommand}${text ? ` ${text}` : ""}`.trim() : text;
 
@@ -803,18 +818,17 @@ export class PiRpcDriver implements Driver {
     } else if (update.type === "toolcall_start") {
       const id = string(update.id);
       if (!id) return;
-      this.toolCalls.add(id);
-      this.cb.onEvent({
-        kind: "tool_call",
-        toolCallId: id,
-        title: string(update.toolName) ?? "Pi Tool",
-        toolKind: string(update.toolName),
-        status: "pending",
-      });
+      const name = string(update.toolName) ?? "";
+      const known = this.toolCalls.get(id);
+      // A call its execution start already stated has the fuller title; only a missing name is news.
+      if (known && (known.name || !name)) return;
+      this.stateToolCall(id, name, known?.unnamedArgs ?? {}, known?.status ?? "pending");
     } else if (update.type === "toolcall_delta") {
       const id = string(update.id) ?? string(object(update.toolCall)?.id);
       if (id && typeof update.delta === "string") {
-        this.cb.onEvent({ kind: "tool_call_update", toolCallId: id, status: "pending", text: update.delta.slice(0, 16_000) });
+        const redactor = this.toolInputStreams.get(id) ?? new SignedUrlStreamRedactor();
+        this.toolInputStreams.set(id, redactor);
+        this.cb.onEvent({ kind: "tool_call_update", toolCallId: id, status: "pending", text: redactor.push(update.delta).slice(0, 16_000) });
       }
     }
   }
@@ -842,17 +856,35 @@ export class PiRpcDriver implements Driver {
     this.currentThinkingStreamed = false;
   }
 
+  /** Only a tool_call carries a kind, so a call first seen without its name is stated again once a
+   * later event names it; clients fold both statements into one row. */
+  private stateToolCall(id: string, name: string, args: Json, status: string, text?: string): void {
+    const title = piToolTitle(name || "Pi Tool", args);
+    this.toolCalls.set(id, { name, title, status, ...(name ? {} : { unnamedArgs: args }) });
+    this.cb.onEvent({
+      kind: "tool_call", toolCallId: id, title, toolKind: piToolKind(name), status, ...(text === undefined ? {} : { text }),
+    });
+  }
+
   private onToolStart(event: Json): void {
     const id = string(event.toolCallId);
     if (!id) return;
-    const title = string(event.toolName) ?? "Pi Tool";
-    const text = boundedText(event.args);
-    if (this.toolCalls.has(id)) {
-      this.cb.onEvent({ kind: "tool_call_update", toolCallId: id, title, status: "in_progress", text });
-    } else {
-      this.toolCalls.add(id);
-      this.cb.onEvent({ kind: "tool_call", toolCallId: id, title, toolKind: string(event.toolName), status: "in_progress", text });
+    const known = this.toolCalls.get(id);
+    const name = string(event.toolName) ?? known?.name ?? "";
+    const given = object(event.args) ?? {};
+    // Arguments that name no command or path never replace ones that did.
+    const describes = piArgsDescribeCall(given);
+    const args = describes ? given : known?.unnamedArgs ?? given;
+    this.toolInputStreams.delete(id);
+    const text = toolText(event.args);
+    if (!known || (name && !known.name)) {
+      this.stateToolCall(id, name, args, "in_progress", text);
+      return;
     }
+    if (describes) known.title = piToolTitle(name || "Pi Tool", args);
+    if (!name) known.unnamedArgs = args;
+    known.status = "in_progress";
+    this.cb.onEvent({ kind: "tool_call_update", toolCallId: id, title: known.title, status: known.status, text });
   }
 
   private onToolUpdate(event: Json, terminal: boolean): void {
@@ -860,12 +892,10 @@ export class PiRpcDriver implements Driver {
     if (!id) return;
     const result = event.result ?? event.partialResult;
     const error = event.isError === true || object(result)?.isError === true;
-    this.cb.onEvent({
-      kind: "tool_call_update",
-      toolCallId: id,
-      status: terminal ? error ? "failed" : "completed" : "in_progress",
-      text: boundedText(result),
-    });
+    const status = terminal ? error ? "failed" : "completed" : "in_progress";
+    const known = this.toolCalls.get(id);
+    if (known) known.status = status;
+    this.cb.onEvent({ kind: "tool_call_update", toolCallId: id, status, text: toolText(result, !terminal) });
     if (terminal) this.emitUsage(object(object(result)?.usage));
   }
 

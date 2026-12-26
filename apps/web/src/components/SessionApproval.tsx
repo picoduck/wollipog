@@ -16,8 +16,10 @@ import {
   storedQuestionStep,
   storeQuestionDrafts,
   storeQuestionStep,
+  subscribeDictatedAnswers,
   type QuestionResponseDraft,
 } from "../question-response.js";
+import { useDictatedAnswersHold } from "./useVoiceDictation.js";
 import { useQuestionResponseStyle } from "../question-response-style.js";
 import { useInstanceScope } from "../instance-scope.js";
 import { clearEvidenceReviewDraft } from "../evidence-review-drafts.js";
@@ -477,6 +479,14 @@ export function SessionQuestionBanner({
     setAttempted(new Set());
   }, [answerKey, responseStyle, sessionId]);
 
+  // Words dictated in Answer Mode can join the answer after this card has taken the question back.
+  useEffect(() => subscribeDictatedAnswers((session, key) => {
+    if (session !== sessionId || key !== answerKey) return;
+    setDrafts((current) => current.requestId === answerKey
+      ? { ...current, values: { ...current.values, ...storedQuestionDrafts(sessionId, answerKey) } } : current);
+  }), [answerKey, sessionId]);
+  const holdDictation = useDictatedAnswersHold(sessionId, answerKey, questions, recoveryEpoch);
+
   const ownDrafts = drafts.requestId === answerKey;
   const draftValues = ownDrafts ? drafts.values : {};
   const draftValue = (questionId: string) => Object.hasOwn(draftValues, questionId) ? draftValues[questionId] : undefined;
@@ -494,12 +504,17 @@ export function SessionQuestionBanner({
   // answer this question, the card is the form whatever the style.
   const compact = responseStyle === "composer" && onAnswer !== undefined;
   const interactive = !compact;
-  // On a touch phone the form's Something Else is typed in the composer, which has the room, the
-  // keyboard's place and the mic that a card's field lacks (#4714).
+  // On a touch phone the form's answers in words (Something Else, #4714, and a question with no
+  // options) are typed in the composer, which has the room, the keyboard's place and the mic that a
+  // card's field lacks.
   // A secret answered here lives in this card's memory alone (never storage), and opening Answer
   // Mode takes the card off the dock, so a request with a secret keeps every answer on the card.
   const typeInComposer = interactive && touchPhone && onAnswer !== undefined &&
     !questions.some((candidate) => candidate.secret);
+  // A question with no options hands the whole request to Answer Mode, whose line has no date picker
+  // or email keyboard, so it does so only when every answer in the request is words. A request with
+  // a formatted answer keeps it on the card, with its own input type, as it always has.
+  const typeWordsInComposer = typeInComposer && questions.every(questionTypesWords);
   const cardStyle: typeof responseStyle = compact ? "composer" : "interactive";
   const controlsDisabled = busy !== null || !responsesAvailable || unsupportedQuestionFormat || recoveryRequiresDismiss;
   // The form can be answered here: Next checks the step and the last step submits.
@@ -680,13 +695,16 @@ export function SessionQuestionBanner({
     });
   };
 
-  /** Type the step's Something Else in the composer (#4714). Answer Mode reads the draft and the step
-   * from storage, and opening it takes this card off the dock in the same commit, before a queued
-   * state update here would run, so both are stored now. */
+  /** Type the step's answer in words in the composer: Something Else (#4714), or a question with no
+   * options. Answer Mode reads the draft and the step from storage, and opening it takes this card
+   * off the dock in the same commit, before a queued state update here would run, so both are stored
+   * now. A question with no options keeps what was typed for it; Something Else starts empty unless
+   * it was already chosen. */
   const typeOtherInComposer = (target: AgentQuestion) => {
     if (!onAnswer || controlsDisabled) return;
     const draft = draftValue(target.id);
-    const values = { ...draftValues, [target.id]: questionOtherChosen(target, draft) && draft ? draft : { kind: "other", value: "" } as const };
+    const kept = draft && (target.options.length === 0 || questionOtherChosen(target, draft));
+    const values = { ...draftValues, [target.id]: kept ? draft : { kind: "other", value: "" } as const };
     storeDrafts(values);
     storeQuestionStep(sessionId, answerKey, step);
     setDrafts({ requestId: answerKey, values, step });
@@ -773,15 +791,18 @@ export function SessionQuestionBanner({
     const operation = {};
     operationPendingRef.current = operation;
     setBusy("submit");
+    const settleDictation = holdDictation();
     setFailure(null);
     try {
       const updated = await api.answerQuestion(sessionId, {
         requestId, ...(occurrenceId ? { occurrenceId } : {}), answers: resolved.answers, action: "submit",
       }).then(reportDecision);
+      settleDictation(true);
       if (liveRequestRef.current !== submittedRequest) return;
       clearQuestionDrafts(sessionId, answerKey);
       onSessionUpdate?.(updated);
     } catch (cause) {
+      settleDictation(false);
       if (liveRequestRef.current === submittedRequest) {
         setFailure({ action: "submit", detail: (cause as Error).message });
         setRetrying(true);
@@ -804,16 +825,21 @@ export function SessionQuestionBanner({
     const operation = {};
     operationPendingRef.current = operation;
     setBusy("dismiss");
+    const settleDictation = holdDictation();
     setFailure(null);
     try {
       const updated = await api.answerQuestion(sessionId, {
         requestId, ...(occurrenceId ? { occurrenceId } : {}), answers: {}, action: "dismiss",
       }).then(reportDecision);
+      settleDictation(true);
       if (liveRequestRef.current !== submittedRequest) return;
       clearQuestionDrafts(sessionId, answerKey);
       onSessionUpdate?.(updated);
     } catch (cause) {
-      if (liveRequestRef.current === submittedRequest) setFailure({ action: "dismiss", detail: (cause as Error).message });
+      settleDictation(false);
+      if (liveRequestRef.current === submittedRequest) {
+        setFailure({ action: "dismiss", detail: (cause as Error).message });
+      }
     } finally {
       releaseOperation();
       if (operationPendingRef.current === operation) operationPendingRef.current = null;
@@ -1107,7 +1133,8 @@ export function SessionQuestionBanner({
             showKeyHints={keyHints && answerable}
             onChoose={(choice) => choose(question, choice)}
             onText={(value) => updateDraft(question, { kind: "other", value })}
-            onTypeInComposer={typeInComposer ? () => typeOtherInComposer(question) : undefined}
+            onTypeInComposer={(question.options.length > 0 ? typeInComposer : typeWordsInComposer)
+              ? () => typeOtherInComposer(question) : undefined}
           />
         )}
       </div>}

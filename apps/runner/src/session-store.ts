@@ -40,7 +40,7 @@ import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { setImmediate as yieldToEventLoop } from "node:timers/promises";
-import { TextDecoder } from "node:util";
+import { isDeepStrictEqual, TextDecoder } from "node:util";
 import { restartResumeId } from "./restart-resume.js";
 import {
   PROTOCOL_VERSION,
@@ -257,6 +257,13 @@ export interface SessionMeta {
    * where they are. A path leaves the list once the runner removes the worktree there, or makes a new
    * one there. */
   keptWorktreePaths?: string[];
+  /** (#5452) Runner-private: automatic worktrees, one for each Location, that a launch still had to make or
+   * prepare when it ended. Two WSL distributions can have the same path, so each names its context. A
+   * worktree is here from before Git makes it until its setup configuration has been read and settled, or
+   * the runner kept it for what someone may have in it, and again once the launch that remade it was undone.
+   * While it is, whatever next prepares the worktree reads the configuration, and a launch that finds it
+   * missing makes it again. */
+  unpreparedWorktrees?: Array<{ context: AgentContext; path: string }>;
   /** (#4209) `keptWorktreePaths` is complete for this session: it was made by a runner that records
    * every keep, or its earlier worktrees were looked at once. Without it, deletion first counts as
    * kept any worktree from a Location it left, or not selected, that holds work found nowhere else. */
@@ -526,7 +533,9 @@ export interface SessionMeta {
   /** True while worktree isolation was REQUESTED but setup hasn't resolved yet (created, or
    * fell back to in-place). Files/shells must not resolve the session root in this window —
    * falling back to repoPath would open them in the shared base checkout while the agent ends
-   * up in the worktree. Cleared by start()'s resolution paths and by reconcileStore. */
+   * up in the worktree. A restart keeps `worktreePath` meanwhile, so a path alone does not mean that
+   * the worktree is ready (#5452). Cleared when the launch settles its folder or ends, by an explicit
+   * selection, and by reconcileStore. */
   worktreePending?: boolean;
   /** Last assigned per-session event seq (high-water). */
   seq: number;
@@ -896,8 +905,47 @@ const HISTORY_LAYOUT_FULL_REVALIDATE_MS = 30_000;
 
 /** Documented upper bounds for SessionStore's read-through in-memory caches (#5224).
  * Active/locked sessions and sessions with pending or in-flight flushes remain pinned and are
- * never evicted; cold stopped/archived entries evict LRU once a cache exceeds its cap. */
-export const SESSION_META_CACHE_MAX_ENTRIES = 512;
+ * never evicted; cold stopped/archived entries evict LRU once a cache exceeds its cap.
+ *
+ * Bytes, not the entry count, bound the metadata cache in practice. Whole-store scans
+ * (`listSessions`) run on registration, maintenance, discovery and many launch paths, and a cache
+ * that holds only part of the store makes every such scan re-read and re-parse every meta.json
+ * (#5371). Sharing the catalog fields below lets a store of several thousand sessions fit. */
+export const SESSION_META_CACHE_MAX_ENTRIES = 65_536;
+/** Approximate serialized bytes of cached metadata. A shared catalog value counts once. */
+export const SESSION_META_CACHE_MAX_BYTES = 128 * 1024 * 1024;
+/** Large catalog fields that are usually identical across sessions of the same harness, and most of
+ * a typical meta.json. Values parsed from disk are shared by content and frozen: cached metadata is
+ * already handed to every caller by reference and must never be mutated in place. */
+const SHARED_META_FIELDS = [
+  "sessionSlashCommands",
+  "claudeSlashCatalogInputs",
+  "capabilities",
+  "sessionUnsupportedSlashCommands",
+  "sessionSlashCommandProvenance",
+] as const;
+
+/** One catalog value shared by `refs` cached entries; released with the last of them. */
+interface SharedMetaValue {
+  key: string;
+  value: object;
+  bytes: number;
+  refs: number;
+}
+
+interface CachedMeta {
+  meta: SessionMeta;
+  key: string;
+  /** Serialized bytes that only this entry holds. */
+  ownBytes: number;
+  shared: SharedMetaValue[];
+}
+
+function deepFreeze<T>(value: T): T {
+  if (value === null || typeof value !== "object" || Object.isFrozen(value)) return value;
+  for (const child of Object.values(value as Record<string, unknown>)) deepFreeze(child);
+  return Object.freeze(value);
+}
 export const HISTORY_CHECKPOINT_CACHE_MAX_ENTRIES = 256;
 export const HISTORY_INDEX_INFO_CACHE_MAX_ENTRIES = 256;
 export const HISTORY_BOUNDARY_CACHE_MAX_ENTRIES = 256;
@@ -908,6 +956,7 @@ export const HISTORY_INDEX_FILES_CACHE_MAX_ENTRIES = 512;
 
 export interface SessionStoreCacheLimits {
   meta: number;
+  metaBytes: number;
   checkpoint: number;
   historyIndexInfo: number;
   historyBoundary: number;
@@ -919,6 +968,7 @@ export interface SessionStoreCacheLimits {
 
 export const DEFAULT_SESSION_STORE_CACHE_LIMITS: SessionStoreCacheLimits = {
   meta: SESSION_META_CACHE_MAX_ENTRIES,
+  metaBytes: SESSION_META_CACHE_MAX_BYTES,
   checkpoint: HISTORY_CHECKPOINT_CACHE_MAX_ENTRIES,
   historyIndexInfo: HISTORY_INDEX_INFO_CACHE_MAX_ENTRIES,
   historyBoundary: HISTORY_BOUNDARY_CACHE_MAX_ENTRIES,
@@ -930,6 +980,7 @@ export const DEFAULT_SESSION_STORE_CACHE_LIMITS: SessionStoreCacheLimits = {
 
 export interface SessionStoreCacheStats {
   meta: number;
+  metaBytes: number;
   checkpoint: number;
   historyIndexInfo: number;
   historyBoundary: number;
@@ -957,7 +1008,13 @@ export class SessionStore {
    * renamed TWICE per streamed delta (appendEvent seq bump + preview accrual) — hundreds of
    * temp-file+rename pairs per second per streaming session, on NTFS. Noisy keys now batch.
    */
-  private readonly cache = new Map<string, { meta: SessionMeta; key: string }>();
+  private readonly cache = new Map<string, CachedMeta>();
+  /** Own bytes of every entry in `cache` plus each shared value once; bounded by `cacheLimits.metaBytes`. */
+  private metaCacheBytes = 0;
+  /** Values of SHARED_META_FIELDS that cached entries hold, by content hash. */
+  private readonly sharedMetaValues = new Map<string, SharedMetaValue>();
+  /** The same records by identity, so metadata derived from a cached entry keeps its sharing. */
+  private readonly sharedMetaByIdentity = new WeakMap<object, SharedMetaValue>();
   /** Unflushed noisy-key and preference deltas + the log epoch they were recorded under (stale-epoch
    * log deltas are dropped at overlay/flush time — see SessionMeta.logEpoch — while `durableDelta`
    * preferences survive resets). `batch` identifies one run of merged deltas: it survives later
@@ -1241,15 +1298,80 @@ export class SessionStore {
     this.evictLru(map, maxEntries, isPinned, isSoftPreferred);
   }
 
-  private setMetaCache(id: string, entry: { meta: SessionMeta; key: string }): void {
-    this.lruSet(
-      this.cache,
-      id,
-      entry,
-      this.cacheLimits.meta,
-      (sessionId) => this.isPinnedSession(sessionId),
-      (_sessionId, cached) => this.isSoftPreferredMeta(cached.meta),
-    );
+  private setMetaCache(id: string, meta: SessionMeta, key: string, serializedBytes: number, parsed = false): void {
+    // Take the new entry's shared values before releasing the old one's, so an update keeps them.
+    const shared = this.acquireSharedMeta(meta, parsed);
+    const ownBytes = Math.max(0, serializedBytes - shared.reduce((sum, value) => sum + value.bytes, 0));
+    this.deleteMetaCache(id);
+    this.cache.set(id, { meta, key, ownBytes, shared });
+    this.metaCacheBytes += ownBytes;
+    this.evictMetaCache();
+  }
+
+  private deleteMetaCache(id: string): boolean {
+    const entry = this.cache.get(id);
+    if (!entry) return false;
+    this.cache.delete(id);
+    this.metaCacheBytes -= entry.ownBytes;
+    for (const value of entry.shared) {
+      if (--value.refs > 0) continue;
+      this.metaCacheBytes -= value.bytes;
+      if (this.sharedMetaValues.get(value.key) === value) this.sharedMetaValues.delete(value.key);
+    }
+    return true;
+  }
+
+  private metaCacheOverLimit(): boolean {
+    return this.cache.size > this.cacheLimits.meta || this.metaCacheBytes > this.cacheLimits.metaBytes;
+  }
+
+  /** LRU eviction against both the entry and byte bounds. Pinned sessions are never evicted;
+   * soft-preferred (live or recoverable) sessions go only after every other unpinned entry. */
+  private evictMetaCache(): void {
+    if (!this.metaCacheOverLimit()) return;
+    this.withReconcilePass(1, () => {
+      for (const preferSoft of [true, false]) {
+        for (const [sessionId, cached] of this.cache) {
+          if (!this.metaCacheOverLimit()) return;
+          if (this.isPinnedSession(sessionId)) continue;
+          if (preferSoft && this.isSoftPreferredMeta(cached.meta)) continue;
+          this.deleteMetaCache(sessionId);
+        }
+      }
+    });
+  }
+
+  /** Reference the shared copy of each SHARED_META_FIELDS value. Only freshly `parsed` metadata,
+   * which nobody else holds yet, is replaced and frozen; written metadata belongs to its caller, so
+   * it shares only the values it already carries from a cached entry. */
+  private acquireSharedMeta(meta: SessionMeta, parsed: boolean): SharedMetaValue[] {
+    const acquired: SharedMetaValue[] = [];
+    const record = meta as unknown as Record<string, unknown>;
+    for (const field of SHARED_META_FIELDS) {
+      const value = record[field];
+      if (value === null || typeof value !== "object") continue;
+      let shared = this.sharedMetaByIdentity.get(value);
+      if (!shared) {
+        if (!parsed) continue;
+        // meta.json is written with a two-space indent, so a top-level value's span in the file is
+        // its own two-space serialization plus two more spaces on every line after the first.
+        const serialized = JSON.stringify(value, null, 2);
+        const key = createHash("sha256").update(serialized).digest("base64");
+        shared = this.sharedMetaValues.get(key);
+        if (!shared) {
+          const bytes = Buffer.byteLength(serialized) + 2 * (serialized.split("\n").length - 1);
+          shared = { key, value: deepFreeze(value), bytes, refs: 0 };
+          this.sharedMetaByIdentity.set(value, shared);
+        }
+        record[field] = shared.value;
+      }
+      if (shared.refs++ === 0) {
+        this.metaCacheBytes += shared.bytes;
+        if (!this.sharedMetaValues.has(shared.key)) this.sharedMetaValues.set(shared.key, shared);
+      }
+      acquired.push(shared);
+    }
+    return acquired;
   }
 
   private setCheckpointCache(id: string, entry: { epoch: number; last: HistoryCheckpoint | null }): void {
@@ -1291,7 +1413,7 @@ export class SessionStore {
 
   private evictOverLimitCaches(): void {
     const anyOverLimit =
-      this.cache.size > this.cacheLimits.meta ||
+      this.metaCacheOverLimit() ||
       this.checkpointCache.size > this.cacheLimits.checkpoint ||
       this.historyIndexInfoCache.size > this.cacheLimits.historyIndexInfo ||
       this.historyBoundaryCache.size > this.cacheLimits.historyBoundary ||
@@ -1302,14 +1424,7 @@ export class SessionStore {
       this.seqReconciled.size > this.cacheLimits.meta;
     if (!anyOverLimit) return;
     this.withReconcilePass(1, () => {
-      if (this.cache.size > this.cacheLimits.meta) {
-        this.evictLru(
-          this.cache,
-          this.cacheLimits.meta,
-          (sessionId) => this.isPinnedSession(sessionId),
-          (_sessionId, cached) => this.isSoftPreferredMeta(cached.meta),
-        );
-      }
+      this.evictMetaCache();
       if (this.checkpointCache.size > this.cacheLimits.checkpoint) {
         this.evictLru(this.checkpointCache, this.cacheLimits.checkpoint, (sessionId) => this.isPinnedSession(sessionId));
       }
@@ -1352,7 +1467,7 @@ export class SessionStore {
     }
     if (this.withReconcilePass(1, () => this.isPinnedSession(id), false)) return false;
     let evicted = false;
-    if (this.cache.delete(id)) evicted = true;
+    if (this.deleteMetaCache(id)) evicted = true;
     if (this.checkpointCache.delete(id)) evicted = true;
     if (this.historyIndexInfoCache.delete(id)) evicted = true;
     if (this.historyBoundaryCache.delete(id)) evicted = true;
@@ -1384,6 +1499,7 @@ export class SessionStore {
     ]);
     return {
       meta: this.cache.size,
+      metaBytes: this.metaCacheBytes,
       checkpoint: this.checkpointCache.size,
       historyIndexInfo: this.historyIndexInfoCache.size,
       historyBoundary: this.historyBoundaryCache.size,
@@ -1749,15 +1865,13 @@ export class SessionStore {
     if (createdEvents) {
       writeFileSync(this.eventsPath(meta.sessionId), "");
       this.fsyncFile(this.eventsPath(meta.sessionId));
+      // Write history index before meta.json so meta.json's atomic rename + fsyncDirectory makes
+      // events.ndjson, history.idx, and meta.json durable in a single directory sync.
+      try { this.writeHistoryIndex(meta.sessionId, meta.logEpoch ?? 0, [], false); } catch { /* derived; rebuild later */ }
     }
     this.writeMeta(createdEvents ? { ...meta, historyTurnAnchor: {
       logEpoch: meta.logEpoch ?? 0, seq: 0, throughSeq: 0,
     } } : meta);
-    // Never stamp an empty index over a legacy non-empty log. Missing indexes rebuild lazily on the
-    // first paged read or append; a newly-created empty log can start with a valid header immediately.
-    if (createdEvents) {
-      try { this.writeHistoryIndex(meta.sessionId, meta.logEpoch ?? 0, []); } catch { /* derived; rebuild later */ }
-    }
     if (!directoryExisted) this.fsyncDirectory(this.root);
     // A concurrent delete may have installed its durable fence after the first check. Never leave
     // the newly written directory visible behind that fence.
@@ -1783,17 +1897,18 @@ export class SessionStore {
     const p = this.metaPath(id);
     const key = this.statKey(p);
     if (key == null) {
-      this.cache.delete(id);
+      this.deleteMetaCache(id);
       return null;
     }
     const cached = this.lruGet(this.cache, id);
     if (cached && cached.key === key) return cached.meta;
     try {
-      const meta = JSON.parse(readFileSync(p, "utf8")) as SessionMeta;
-      this.setMetaCache(id, { meta, key });
+      const raw = readFileSync(p, "utf8");
+      const meta = JSON.parse(raw) as SessionMeta;
+      this.setMetaCache(id, meta, key, Buffer.byteLength(raw), true);
       return meta;
     } catch {
-      this.cache.delete(id);
+      this.deleteMetaCache(id);
       return null;
     }
   }
@@ -1969,8 +2084,9 @@ export class SessionStore {
     // Write to a temp file then rename, so a reader never sees a half-written meta.json.
     const p = this.metaPath(meta.sessionId);
     const tmp = `${p}.${process.pid}.${randomUUID()}.tmp`;
+    const serialized = JSON.stringify(meta, null, 2);
     try {
-      writeFileSync(tmp, JSON.stringify(meta, null, 2));
+      writeFileSync(tmp, serialized);
       this.fsyncFile(tmp);
       renameSync(tmp, p);
     } finally {
@@ -1985,7 +2101,7 @@ export class SessionStore {
     this.pending.delete(meta.sessionId);
     this.backgroundFlushQueue.delete(meta.sessionId);
     this.backgroundFlushPreferences.delete(meta.sessionId);
-    this.setMetaCache(meta.sessionId, { meta, key: this.statKey(p) ?? "" });
+    this.setMetaCache(meta.sessionId, meta, this.statKey(p) ?? "", Buffer.byteLength(serialized));
     this.evictOverLimitCaches();
     return meta;
   }
@@ -2057,15 +2173,20 @@ export class SessionStore {
     }
   }
 
-  private publishHistoryIndex(id: string, tmp: string): void {
+  private publishHistoryIndex(id: string, tmp: string, syncDirectory = true): void {
     const p = this.historyIndexPath(id);
     renameSync(tmp, p);
     this.checkpointCache.delete(id);
     this.historyIndexInfoCache.delete(id);
-    this.fsyncDirectory(this.dir(id));
+    if (syncDirectory) this.fsyncDirectory(this.dir(id));
   }
 
-  private writeHistoryIndex(id: string, epoch: number, checkpoints: Iterable<HistoryCheckpoint>): void {
+  private writeHistoryIndex(
+    id: string,
+    epoch: number,
+    checkpoints: Iterable<HistoryCheckpoint>,
+    syncDirectory = true,
+  ): void {
     const p = this.historyIndexPath(id);
     const tmp = `${p}.${process.pid}.${randomUUID()}.tmp`;
     let fd: number | undefined;
@@ -2076,7 +2197,7 @@ export class SessionStore {
       fsyncSync(fd);
       closeSync(fd);
       fd = undefined;
-      this.publishHistoryIndex(id, tmp);
+      this.publishHistoryIndex(id, tmp, syncDirectory);
     } finally {
       if (fd !== undefined) closeSync(fd);
       rmSync(tmp, { force: true });
@@ -2899,8 +3020,9 @@ export class SessionStore {
       const tmp = `${p}.${process.pid}.${randomUUID()}.tmp`;
       let renamed = false;
       writerTempsInFlight.add(basename(tmp));
+      const serialized = JSON.stringify(next, null, 2);
       try {
-        await this.writeSyncedFileInBackground(tmp, JSON.stringify(next, null, 2));
+        await this.writeSyncedFileInBackground(tmp, serialized);
         if (this.pending.get(id)?.batch !== entry.batch) return; // consumed or dropped meanwhile
         if (this.metaFileIdentity(p) !== identity) continue;
         renameSync(tmp, p);
@@ -2911,7 +3033,7 @@ export class SessionStore {
       }
       // Deltas recorded during the write are a superset of this snapshot and stay pending.
       if (this.pending.get(id) === entry) this.pending.delete(id);
-      this.setMetaCache(id, { meta: next, key: this.statKey(p) ?? "" });
+      this.setMetaCache(id, next, this.statKey(p) ?? "", Buffer.byteLength(serialized));
       await this.fsyncDirectoryAsync(this.dir(id));
       return;
     }
@@ -3081,6 +3203,17 @@ export class SessionStore {
       patch = { ...patch, unlistedBackgroundTaskStarts: next.unlistedBackgroundTaskStarts };
     }
     const keys = Object.keys(patch);
+    const hasPendingDeltas =
+      this.pending.has(id) ||
+      this.backgroundFlushQueue.has(id) ||
+      this.backgroundFlushes.has(id);
+    const unchanged = keys.length > 0 && !hasPendingDeltas && keys.every((key) => {
+      const k = key as keyof SessionMeta;
+      return isDeepStrictEqual(cur[k], next[k]);
+    });
+    if (unchanged) {
+      return cur;
+    }
     if (keys.length > 0 && keys.every((k) => LAZY_META_KEYS.has(k))) {
       this.patchMetaLazy(id, { ...patch, updatedAt: next.updatedAt });
     } else if (keys.length > 0 && keys.every((k) => PREFERENCE_META_KEYS.has(k))) {
@@ -4800,10 +4933,9 @@ export class SessionStore {
     return scrubbed;
   }
 
-  /** Metadata-only snapshots for the pre-negotiation register frame. History stays neutral until
-   * the ordered `registered` acknowledgement lets the socket publish one authoritative peer-facing
-   * sequence space. This path deliberately performs no history tail or projection scan. */
-  registrationSnapshots(): SessionSnapshot[] {
+  /** The sessions one register frame reports, read in a single pass. Deleted sessions are skipped
+   * before they are read: one whose files are damaged must not stop the runner from registering. */
+  registrationSessions(): SessionMeta[] {
     const metas: SessionMeta[] = [];
     this.withReconcilePass(1, () => {
       for (const id of this.sessionDirectoryIds()) {
@@ -4813,8 +4945,15 @@ export class SessionStore {
         if (meta) metas.push(meta);
       }
     });
-    metas.sort((a, b) => a.createdAt - b.createdAt);
-    return metas.map((meta) => {
+    return metas.sort((a, b) => a.createdAt - b.createdAt);
+  }
+
+  /** Metadata-only snapshots for the pre-negotiation register frame. History stays neutral until
+   * the ordered `registered` acknowledgement lets the socket publish one authoritative peer-facing
+   * sequence space. This path deliberately performs no history tail or projection scan. A caller
+   * that already read `registrationSessions()` in the same synchronous step passes it here. */
+  registrationSnapshots(sessions: readonly SessionMeta[] = this.registrationSessions()): SessionSnapshot[] {
+    return sessions.map((meta) => {
       const snapshot = metaToSnapshot(meta, null);
       return { ...snapshot, seq: 0, historyEpoch: undefined };
     });
@@ -4871,7 +5010,7 @@ export class SessionStore {
     const timer = this.flushTimers.get(id);
     if (timer) clearTimeout(timer);
     this.flushTimers.delete(id);
-    this.cache.delete(id);
+    this.deleteMetaCache(id);
     this.pending.delete(id);
     this.backgroundFlushQueue.delete(id);
     this.backgroundFlushPreferenceOnly.delete(id);

@@ -1426,6 +1426,42 @@ test("a workflow decision shows everything it approves: the exact issue body, an
   }
 });
 
+test("a one-action approval stored before #5377 still reads Approve and sends the action's own option ID", async () => {
+  const action = "Roll the staged configuration out to every runner in the fleet, then restart each runner in turn";
+  const details = "Each runner drains its sessions before it restarts, so no running turn is interrupted.";
+  const decisions: unknown[] = [];
+  // The card as the server stored it before #5377: the action's label and description on the button.
+  const request = {
+    requestId: "owner-approval", occurrenceId: "owner-approval", kind: "workflow_decision", title: "Owner Decision Required",
+    options: [
+      { optionId: "rollout", name: action, description: details, kind: "allow_once" },
+      { optionId: "__workflow_deny__", name: "Do Not Proceed", kind: "reject_once" },
+    ],
+    workflowDecision: {
+      requestId: "owner-approval", occurrenceId: "owner-approval", sessionId: "session-dock", controllingSessionId: "session-dock",
+      category: "owner_decision", resourceKey: "owner:rollout",
+      resourceSnapshot: { category: "owner_decision", question: "Roll out the staged configuration?",
+        options: [{ optionId: "rollout", label: action, description: details }] },
+      resourceDigest: "d".repeat(64), policyRevision: 1, authority: "human", status: "pending", createdAt: 1,
+    },
+  } as unknown as PendingApproval;
+  const view = await render(<RequestCard session={sessionWith(request)} request={request} runnerOnline presentation="dock" />,
+    { approve: async (_id, body) => { decisions.push(body); return sessionWith(null); } });
+  try {
+    assert.deepEqual(footer(view.container), ["Do Not Proceed", "Approve (primary)"]);
+    const approve = view.container.querySelector<HTMLButtonElement>(".request-card-foot > button.primary")!;
+    assert.ok(!(approve.textContent ?? "").includes(details), "the description stays in the body");
+    const described = (approve.getAttribute("aria-describedby") ?? "").split(" ")
+      .map((id) => view.container.querySelector(`[id="${id}"]`)?.textContent);
+    assert.deepEqual(described, [action, details], "Approve is described by the action it approves");
+    await act(async () => { approve.click(); await tick(); });
+    assert.equal(decisions.length, 1);
+    assert.equal((decisions[0] as { optionId?: string }).optionId, "rollout");
+  } finally {
+    await view.unmount();
+  }
+});
+
 function ownerKeptMerge(ownerRule = false): PendingApproval {
   return {
     requestId: "merge", occurrenceId: "merge", kind: "workflow_decision", title: "PR Merge Approval Required",

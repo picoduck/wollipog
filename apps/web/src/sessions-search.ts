@@ -1,6 +1,7 @@
 import type { SessionView } from "@wollipog/protocol";
 import { sessionAgentLabel } from "./components/agent-options.js";
 import { isInboxBlocked, type InboxSplit } from "./inbox.js";
+import { sessionIdMatcher } from "./session-id-query.js";
 
 /**
  * The Sessions search (#2200, docs/design-system.md §8.4, §10.1, §12.2): a fast filter of the
@@ -11,14 +12,14 @@ import { isInboxBlocked, type InboxSplit } from "./inbox.js";
 
 export const SESSIONS_SEARCH_LABEL = "Search Sessions";
 /** What the field matches, as its tooltip. */
-export const SESSIONS_SEARCH_SCOPE = "Searches titles, agents, projects and the latest message.";
+export const SESSIONS_SEARCH_SCOPE = "Searches titles, agents, projects, session IDs and the latest message.";
 
 /** The form a query is matched in: trimmed and lowercased. Empty means no search. */
 export function normalizeSessionsQuery(query: string): string {
   return query.trim().toLocaleLowerCase();
 }
 
-/** Whether a session matches a normalized query: its title, latest message, agent or project. */
+/** Whether a session matches a normalized query: its title, latest message, agent, project or ID. */
 export function sessionMatchesQuery(
   session: SessionView,
   normalizedQuery: string,
@@ -31,7 +32,8 @@ export function sessionMatchesQuery(
     sessionAgentLabel(session.agentName, session.driver, session.agentId),
     session.agentName,
     projectName,
-  ].some((value) => value?.toLocaleLowerCase().includes(normalizedQuery));
+  ].some((value) => value?.toLocaleLowerCase().includes(normalizedQuery)) ||
+    Boolean(sessionIdMatcher(normalizedQuery)?.(session.id));
 }
 
 /**

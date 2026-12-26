@@ -1,6 +1,7 @@
 import { createSessionGitManagement } from "./session-git-management.js";
 import { registerQuestionAnswerRoute } from "./question-answer-route.js";
 import { withoutProviderAccountNames } from "./agent-account-view.js";
+import { withoutSignedEvidenceLinks } from "./agent-evidence-view.js";
 import { AssistantPromptImages } from "./assistant-prompt-images.js";
 import { createCampaignReviewManagement } from "./campaign-review-management.js";
 import { registerAssistantCampaignManagement } from "./assistant-campaign-management.js";
@@ -23,7 +24,7 @@ import { AutomationCreationService } from "./automation-creation.js";
  */
 
 import os from "node:os";
-import { locationSwitchRole, sessionRole, withRepositoryMismatchGuidance, type SessionConfig, type ReviewSessionRequest, type SessionReviewJobRequest, type ReleaseCampaignSlotRequest, type SetCampaignFollowUpLimitRequest, type SetScopeGrantSelectionCountRequest } from "@wollipog/protocol";
+import { locationSwitchRole, sessionRole, withRepositoryMismatchGuidance, type IncreaseCampaignBudgetRequest, type SessionConfig, type ReviewSessionRequest, type SessionReviewJobRequest, type ReleaseCampaignSlotRequest, type SetCampaignFollowUpLimitRequest, type SetCampaignRootAllocationRequest, type SetScopeGrantSelectionCountRequest } from "@wollipog/protocol";
 import { writeSync } from "node:fs";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
@@ -222,6 +223,7 @@ import { registerDecisionModelRoutes } from "./decision-model-route.js";
 import { DecisionModelSettings } from "./decision-model-settings.js";
 import { DecisionRuntime, hubDecisionTransport, sanitizeRunDecisionResult } from "./decision-runtime.js";
 import { ArchivedHistoryRetention } from "./archived-history-retention.js";
+import { startSearchRowOwnerBackfill } from "./search-row-owner-backfill.js";
 import { registerSessionArchiveRoute } from "./session-archive-route.js";
 import { MutationAuditArchiveRetention } from "./mutation-audit-archive-retention.js";
 import { IncrementalVacuum, INCREMENTAL_VACUUM_ENV, parseIncrementalVacuum } from "./incremental-vacuum.js";
@@ -230,6 +232,9 @@ import { AgentHarnessDefaultsSettings } from "./agent-harness-defaults.js";
 import { registerAgentHarnessDefaultsRoutes } from "./agent-harness-defaults-route.js";
 import { OrchestratorSettings, childHarnessAgents, childModelMachines } from "./orchestrator-settings.js";
 import { registerArtifactUploadSettingsRoutes } from "./artifact-upload-settings-route.js";
+import { DictationKeys } from "./dictation-keys.js";
+import { registerDictationRoutes } from "./dictation-route.js";
+import { OpenRouterDictation } from "./openrouter-dictation.js";
 import { registerAgentQuestionSettingsRoutes } from "./agent-question-settings-route.js";
 import { registerOrchestratorSettingsRoutes } from "./orchestrator-settings-route.js";
 import { registerReviewSettingsRoutes } from "./review-settings-route.js";
@@ -317,8 +322,12 @@ import {
   isSpaNavigation,
   resolveWebDist,
   shouldCacheWebIndex,
+  skippedWebBundleMessage,
+  webBundleNotServedError,
+  webBundleRemedy,
 } from "./web-dist.js";
 import { appShellHeaders, registerWebAppStatic } from "./web-static.js";
+import { registerServerNameRoutes, registerWebAppManifestRoute } from "./server-name-route.js";
 import { registerApiHttpOptimization } from "./api-http-optimization.js";
 import { normalizeDriverTelemetry, telemetryWindowDays } from "./driver-telemetry.js";
 import { registerUsageRoutes } from "./usage-routes.js";
@@ -1005,12 +1014,15 @@ app.addHook("onResponse", async (req, reply) => {
 // serve files under webDist or the public app shell — they can never reach a mutating handler
 // with `routeOptions.url === "/*"` and thus skip the device-auth gate above. Caching and
 // compression policy lives with the registration in web-static.ts.
-const webDist = resolveWebDist();
+const { dir: webDist, unreadable: unreadableWebBundles } = resolveWebDist();
+for (const bundle of unreadableWebBundles) app.log.warn(skippedWebBundleMessage(bundle));
 if (webDist) {
   registerWebAppStatic(app, webDist);
+  // An explicit route, so it wins over the static wildcard: the manifest carries the Server Name.
+  registerWebAppManifestRoute(app, webDist, db);
   app.log.info(`serving the web app from ${webDist}`);
 } else {
-  app.log.info("no web bundle found (run `pnpm --filter @wollipog/web build`) — serving the API only");
+  app.log.info(`no usable web bundle found — serving the API only; to serve the dashboard, ${webBundleRemedy(unreadableWebBundles)}`);
 }
 
 /** The app shell with the same-origin marker injected. Packaged assets are cached; watched source builds reload. */
@@ -1151,6 +1163,13 @@ registerCampaignLocationRoutes(app, { campaignLocations, requestPrincipal });
 registerHostingVideoEvidenceRoutes(app, { video: videoEvidence, requestPrincipal });
 registerArtifactUploadSettingsRoutes(app, db, hub, requestPrincipal);
 registerAgentQuestionSettingsRoutes(app, db, hub, requestPrincipal);
+registerDictationRoutes(app, {
+  db,
+  keys: new DictationKeys(`${DB_PATH}.dictation-keys`),
+  provider: new OpenRouterDictation(),
+  requestPrincipal,
+  log: app.log,
+});
 
 // An attempt session's observed status moves its work item without a ledger write; give such
 // changes a coalesced ledger revision so Campaign Status lists and details reload (#2417).
@@ -1329,8 +1348,13 @@ app.register(cors, { origin: isLocalOrigin, methods: [...CORS_METHODS], exposedH
 registerApiHttpOptimization(app, { requestPrincipal: (req) => requestPrincipals.get(req) ?? null });
 app.addHook("preSerialization", (req, _reply, payload, done) => {
   // Agent tools understand data rather than the UI enum; only human clients need this downgrade.
-  // An agent's credential never receives an account label or raw account id (#4508).
-  if (requestPrincipal(req)?.kind === "agent") { done(null, withoutProviderAccountNames(payload)); return; }
+  // An agent's credential never receives an account label or raw account id (#4508), nor the signed
+  // query of an evidence link another session supplied (#1329).
+  const principal = requestPrincipal(req);
+  if (principal?.kind === "agent") {
+    done(null, withoutSignedEvidenceLinks(withoutProviderAccountNames(payload), principal.credentialSessionId ?? null));
+    return;
+  }
   const protocol = parseUiProtocolVersion(req.query) ?? parseUiProtocolVersion({
     protocolVersion: req.headers["x-wollipog-ui-protocol"],
   });
@@ -1372,6 +1396,7 @@ app.register(async (instance) => {
   const runnerClient = {
     send: (d: string, onComplete?: (error?: Error) => void) => socket.send(d, onComplete),
     get bufferedAmount() { return socket.bufferedAmount; },
+    get open() { return socket.readyState === socket.OPEN; },
     asyncDelivery: true,
     close: (code?: number, reason?: string) => socket.close(code, reason),
     // Force-drop for the liveness sweep: a half-open socket never completes a graceful close.
@@ -1695,6 +1720,7 @@ app.register(async (instance) => {
           app.log.warn(`runner ${runnerId} sent an unsolicited workflow action admission receipt`);
         }
         break;
+      case "owner_administration_result":
       case "campaign_issue_scope_result":
       case "campaign_launch_inspection_result":
       case "gitlab_merge_preflight_result":
@@ -2470,7 +2496,7 @@ registerManagedDesktopRoutes(app, MANAGED_DESKTOP_IDENTITY, {
 // Explicit routes beat the static wildcard, so registering them here is sufficient.
 const serveShell = async (req: FastifyRequest, reply: FastifyReply) => {
   const html = indexHtml();
-  if (!html) return reply.code(404).send({ error: "no web bundle built — run `pnpm --filter @wollipog/web build`" });
+  if (!html) return reply.code(404).send({ error: webBundleNotServedError(webDist ? [] : unreadableWebBundles) });
   // The token belongs in the `#pair=` fragment (never sent to the server), not a `?token=` query.
   // If one rode the query in, redirect to the clean path so the reusable credential doesn't
   // linger in the address bar or leak via same-origin referrers. The app adopts only `#pair=`,
@@ -2561,6 +2587,7 @@ registerRemoteAccessRoutes(app, remoteAccess, (req) => {
   const human = requestHuman(req);
   return trustedLoopback(req) && human !== null && (human.role === "owner" || human.role === "admin");
 });
+registerServerNameRoutes(app, db, requestHuman);
 registerInstanceRoute(app, {
   instanceId: () => db.instanceId(),
   displayName: () => db.localIdentityContext().organizationName,
@@ -2572,6 +2599,7 @@ registerHostAdminRoute(app, {
   get publicOrigin() { return remoteAccess.publicOrigin(); },
   publicOriginWarning: PUBLIC_ORIGIN.warning,
   webServed: () => webDist !== null,
+  unreadableWebBundles: () => unreadableWebBundles,
   pairingHosts: () => pairingHosts(HOST, TAILNET_ONLY ? tailnetIpv4(lanIpv4()) : lanIpv4()),
   databasePath: DB_PATH,
   artifactStorePath: ARTIFACT_BLOB_DIR ?? defaultArtifactBlobRoot(DB_PATH),
@@ -4171,9 +4199,10 @@ app.post("/api/sessions/:id/orchestrator-campaign/control", async (req, reply) =
   const id = (req.params as { id: string }).id;
   const principal = requestPrincipal(req);
   if (principal?.kind !== "human") return reply.code(403).send({ error: "authenticated human authorization is required" });
-  const body = req.body as { proposal?: Parameters<SessionsService["setCampaignControl"]>[1]; expectedRevision?: number } | null;
+  const body = req.body as { proposal?: Parameters<SessionsService["setCampaignControl"]>[1]; expectedRevision?: number; expectedCeilingRevision?: number } | null;
   if (!body?.proposal || !Number.isSafeInteger(body.expectedRevision)) return reply.code(400).send({ error: "proposal and expectedRevision are required" });
-  return respond(reply, svc.setCampaignControl(id, body.proposal, body.expectedRevision!, principal));
+  return respond(reply, svc.setCampaignControl(id, body.proposal, body.expectedRevision!, principal,
+    undefined, undefined, undefined, undefined, body.expectedCeilingRevision));
 });
 
 // The follow-up approval limit (#2940): the same human-only compare-and-set, re-minting the boundary.
@@ -4193,6 +4222,25 @@ app.post("/api/sessions/:id/orchestrator-campaign/slots/release", async (req, re
   const principal = requestPrincipal(req);
   if (principal?.kind !== "human") return reply.code(403).send({ error: "authenticated human authorization is required" });
   return respond(reply, svc.releaseCampaignSlot(id, req.body as ReleaseCampaignSlotRequest, principal));
+});
+
+// The owner's change to the Orchestrator's own allocation, running or stopped. Person-only: the
+// Orchestrator's path is `budget-allocations`, and no agent allowlist entry exists for this endpoint.
+app.post("/api/sessions/:id/orchestrator-campaign/root-allocation", async (req, reply) => {
+  const id = (req.params as { id: string }).id;
+  const principal = requestPrincipal(req);
+  if (principal?.kind !== "human") return reply.code(403).send({ error: "authenticated human authorization is required" });
+  return respond(reply, svc.setCampaignRootAllocation(id, req.body as SetCampaignRootAllocationRequest, principal));
+});
+
+// The owner's increase of the campaign's own cost and tool-call limits, with the Orchestrator's
+// allocation within them. A new authorization, so person-only: no agent, an Orchestrator or Assistant
+// included, may take it, and no agent allowlist entry, tool or workflow decision exists for it.
+app.post("/api/sessions/:id/orchestrator-campaign/budget-increase", async (req, reply) => {
+  const id = (req.params as { id: string }).id;
+  const principal = requestPrincipal(req);
+  if (principal?.kind !== "human") return reply.code(403).send({ error: "authenticated human authorization is required" });
+  return respond(reply, svc.increaseCampaignBudget(id, req.body as IncreaseCampaignBudgetRequest, principal));
 });
 
 // The scope grant's selection count (#4102): the same human-only compare-and-set, re-minting the
@@ -4471,6 +4519,7 @@ app.post("/api/sessions/:id/owner-decisions", async (req, reply) => {
   }
   if (!db.canAccessSession(principal, id)) return reply.code(404).send({ error: "session not found" });
   if (req.body && typeof req.body === "object" && "slot" in req.body) {
+    if ("plan" in req.body) return respond(reply, await svc.requestAdministration(id, req.body, sessionId => db.canAccessSession(principal, sessionId)));
     return respond(reply, svc.requestOwnerOperation(id, req.body, sessionId => db.canAccessSession(principal, sessionId)));
   }
   return respond(reply, await svc.createOwnerDecision(id, req.body as CreateOwnerDecisionRequest,
@@ -4494,6 +4543,16 @@ app.post("/api/sessions/:id/workflow-decisions/:occurrenceId/hand-to-owner", asy
   return respond(reply, svc.handWorkflowDecisionToOwner(id, occurrenceId,
     { reason: body?.reason as string, ...(body?.sessionId !== undefined ? { sessionId: body.sessionId } : {}) },
     (sessionId) => db.canAccessSession(principal, sessionId)));
+});
+
+// A campaign owner can revoke SSH authority. Agent withdrawal remains a separate session protocol.
+app.post("/api/sessions/:id/workflow-decisions/:occurrenceId/revoke-administration", async (req, reply) => {
+  const { id, occurrenceId } = req.params as { id: string; occurrenceId: string };
+  const human = requestHuman(req);
+  if (!human) return reply.code(403).send({ error: "only the campaign owner can revoke SSH administration" });
+  if (!db.canAccessSession(human, id)) return reply.code(404).send({ error: "session not found" });
+  if (!validParentControlCoordinate(occurrenceId)) return reply.code(400).send({ error: "invalid occurrenceId" });
+  return respond(reply, svc.revokeAdministration(id, occurrenceId, human.userId));
 });
 
 // #4539: intentionally absent from agent route allowlists, MCP and CLI.
@@ -5226,14 +5285,18 @@ app.post("/api/sessions/:id/cancel", async (req, reply) =>
 app.post("/api/sessions/:id/restart", async (req, reply) => {
   const id = (req.params as { id: string }).id;
   // #3240: `waitForProviderHome` asks the runner to wait for a busy provider account.
-  const body = (req.body ?? {}) as { waitForProviderHome?: unknown };
+  const body = (req.body ?? {}) as { waitForProviderHome?: unknown; expectedCampaignGeneration?: unknown };
   if (body.waitForProviderHome !== undefined && typeof body.waitForProviderHome !== "boolean") {
     return reply.code(400).send({ error: "waitForProviderHome must be a boolean" });
+  }
+  if (body.expectedCampaignGeneration !== undefined && (typeof body.expectedCampaignGeneration !== "string" || !body.expectedCampaignGeneration)) {
+    return reply.code(400).send({ error: "expectedCampaignGeneration must be a non-empty string" });
   }
   // A person restarting a Full Control campaign restores or explains its stale boundary (#2940).
   const human = requestHuman(req);
   return respond(reply, (human && svc.restoreHumanCampaignAuthority(human, id)) ??
-    svc.restart(id, body.waitForProviderHome ? { waitForProviderHome: true } : {}));
+    svc.restart(id, { ...(body.waitForProviderHome ? { waitForProviderHome: true } : {}),
+      ...(body.expectedCampaignGeneration ? { expectedCampaignGeneration: body.expectedCampaignGeneration as string } : {}) }));
 });
 
 // #1780: end one managed background job without ending the session. The auth gate has already
@@ -6187,6 +6250,7 @@ artifactMaintenanceTimer.unref();
 archivedHistoryRetention.start();
 mutationAuditArchiveRetention.start();
 incrementalVacuum.start();
+const stopSearchRowOwnerBackfill = startSearchRowOwnerBackfill(db, app.log);
 // Half-open-socket liveness sweep. A runner whose socket silently died (sleep / Wi-Fi drop / NAT
 // rebind) stays readyState=OPEN with no FIN/RST, so onGone never fires: the runner reads 'online'
 // and its sessions 'running' forever, and prompts written to the dead socket are lost. The app-level
@@ -6250,6 +6314,7 @@ app.addHook("onClose", async () => {
   archivedHistoryRetention.stop();
   mutationAuditArchiveRetention.stop();
   incrementalVacuum.stop();
+  stopSearchRowOwnerBackfill();
   clearInterval(runnerLivenessTimer);
   try {
     await outboundEvents.close();

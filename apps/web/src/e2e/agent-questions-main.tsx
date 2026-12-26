@@ -1,8 +1,10 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { CAMPAIGN_HANDOFF_QUESTION_KEY, ownerQuestionAgentQuestions, presentOwnerQuestionRequest, scopeProposalAgentQuestions, summarizeQuestionAnswers, type AgentQuestion,
+import { CAMPAIGN_HANDOFF_QUESTION_KEY, ONE_ACTION_APPROVE_LABEL, oneActionApprovalOption, ownerQuestionAgentQuestions, presentOwnerQuestionRequest,
+  scopeProposalAgentQuestions, summarizeQuestionAnswers, type AgentQuestion,
   type CampaignIssueScopeSnapshot, type CampaignScopeProposal, type OwnerDecisionSnapshot,
-  type PendingApproval, type SessionView, type WorkflowDecisionView } from "@wollipog/protocol";
+  type PendingApproval, type SessionView, type WorkflowDecisionOption, type WorkflowDecisionResourceSnapshot,
+  type WorkflowDecisionView } from "@wollipog/protocol";
 import { api, type ApiClient } from "../api.js";
 import { ApiProvider } from "../api-context.js";
 import { focusSessionRequest, useQuestionDraftRetirement } from "../components/SessionApproval.js";
@@ -35,6 +37,8 @@ interface AnswerCall {
 declare global {
   interface Window {
     agentQuestionCalls: AnswerCall[];
+    /** Approve and Do Not Proceed presses on a workflow decision card, as sent. */
+    agentDecisionCalls: Array<{ sessionId: string; requestId: string; optionId: string }>;
     replaceAgentQuestion(): void;
     rerenderAgentQuestion(): void;
     clearAgentQuestion(): void;
@@ -215,6 +219,20 @@ const somethingElseQuestions: AgentQuestion[] = [{
   options: [{ label: "Yes, Merge It" }, { label: "No, Ask Me First" }],
 }];
 
+// A question with no options that asks only for words, with a long context, as an Owner Question
+// asking for evidence does: a phone types it in the composer too.
+const wordsOnlyQuestions: AgentQuestion[] = [{
+  id: "evidence",
+  header: "Owner Question",
+  question: "What evidence is available for the recovery route, role and network isolation before granting the key?",
+  context: "Please provide a short redacted summary or the location of your policy test results. The pilot checks " +
+    "call for the intended role, an independent tested owner recovery route, confirmation that the machine is idle " +
+    "and outside hosting, private-only reachability, and denied lateral traffic from workers. If you have no policy " +
+    "results, say so and I'll identify the minimum further check. Please omit credentials.",
+  options: [],
+  allowOther: true,
+}];
+
 // Complete Markdown drafts taller than the composer viewport (#3256).
 const issueDraftQuestions: AgentQuestion[] = [{
   id: "review", header: "Review",
@@ -314,16 +332,47 @@ function ownerRawCard(requestId: string, snapshot: OwnerDecisionSnapshot = owner
   return {
     kind: "workflow_decision", requestId: occurrenceId, occurrenceId, requestedAt: askedAt,
     title: question ? "Owner Question" : "Owner Decision Required", async: true,
-    options: [
-      ...snapshot.options.map((option) => ({ optionId: option.optionId, name: option.label, description: option.description, kind: "allow_once" as const })),
-      { optionId: "__workflow_deny__", name: question ? "Dismiss Question" : "Do Not Proceed", kind: "reject_once" as const },
-    ],
+    options: decisionCardOptions(snapshot),
     context: { toolName: "Typed Workflow Decision", input: JSON.stringify(snapshot, null, 2) },
     workflowDecision: { occurrenceId, requestId, sessionId: "agent-question-session", controllingSessionId: "agent-question-session",
       resourceKey: campaignHandoff ? CAMPAIGN_HANDOFF_QUESTION_KEY : "bridge-retry", category: "owner_decision", status: "pending", authority: "human", policyRevision: 1,
       resourceDigest: "digest", createdAt: askedAt, authorityEvaluation: { owner: "human", reason: "owner_kept" },
       resourceSnapshot: snapshot } as unknown as WorkflowDecisionView,
   };
+}
+
+/** A card's buttons as the control plane builds them: a one-action approval (#5377) is Approve and
+ * Do Not Proceed whatever its action says; any other card offers its options. */
+function decisionCardOptions(snapshot: WorkflowDecisionResourceSnapshot & { options: WorkflowDecisionOption[]; kind?: "question" }): PendingApproval["options"] {
+  const action = oneActionApprovalOption(snapshot);
+  return [
+    ...(action ? [{ optionId: action.optionId, name: ONE_ACTION_APPROVE_LABEL, kind: "allow_once" as const }]
+      : snapshot.options.map((option) => ({ optionId: option.optionId, name: option.label, description: option.description, kind: "allow_once" as const }))),
+    { optionId: "__workflow_deny__", name: snapshot.kind === "question" ? "Dismiss Question" : "Do Not Proceed", kind: "reject_once" as const },
+  ];
+}
+
+// An Owner Approval of one action (#5377): `set=owner-approval` presents a root's, and
+// `set=child-approval` a child's kind-less implementation_question. Its action is long on purpose.
+const ownerApproval = params.get("set") === "owner-approval";
+const childApproval = params.get("set") === "child-approval";
+const APPROVAL_ACTION: WorkflowDecisionOption = {
+  optionId: "rollout",
+  label: "Roll the heartbeat change out to every runner now, restarting each one in turn while its sessions are idle so no turn is interrupted",
+  description: "Each runner restarts once. Sessions that are mid-turn wait for their next idle moment, and a runner that fails to come back stops the rollout.",
+};
+const ownerApprovalSnapshot: OwnerDecisionSnapshot = {
+  category: "owner_decision", question: "May the campaign roll out the heartbeat change?",
+  material: "The change is merged as [#5335](https://github.com/picoduck/wollipog/pull/5335) and passed the merge group.",
+  options: [APPROVAL_ACTION],
+};
+function childApprovalCard(requestId: string): PendingApproval {
+  const card = ownerRawCard(requestId);
+  const snapshot = { category: "implementation_question" as const, question: "May I roll out the heartbeat change?", options: [APPROVAL_ACTION] };
+  return { ...card, async: undefined, title: "Implementation Decision Required", options: decisionCardOptions(snapshot),
+    context: { toolName: "Typed Workflow Decision", input: JSON.stringify(snapshot, null, 2) },
+    workflowDecision: { ...card.workflowDecision!, category: "implementation_question", controllingSessionId: "campaign-root",
+      resourceSnapshot: snapshot } };
 }
 
 // The production session shell clips page overflow. Document scrolling must not mask a missing
@@ -426,6 +475,7 @@ const formQuestions: AgentQuestion[] = [
 ];
 
 window.agentQuestionCalls = [];
+window.agentDecisionCalls = [];
 const askedAt = Date.UTC(2026, 9, 3, 7, 30, 0);
 const SESSION_ID = params.get("session") ?? "agent-question-session";
 const QUESTION_EVENT_ID = 1_000;
@@ -450,6 +500,8 @@ function Fixture() {
       ? issueDraftQuestions
       : params.get("set") === "something-else"
       ? somethingElseQuestions
+      : params.get("set") === "words-only"
+      ? wordsOnlyQuestions
       : params.get("set") === "long"
       ? longQuestions
       : params.get("set") === "long-text"
@@ -530,6 +582,11 @@ function Fixture() {
       if (shouldFail) throw new Error("The runner rejected this answer. Try again.");
       return { id: sessionId, pendingApproval: null, status: "running" } as SessionView;
     },
+    approve: async (sessionId: string, body: { requestId: string; optionId: string }) => {
+      window.agentDecisionCalls.push({ sessionId, requestId: body.requestId, optionId: body.optionId });
+      window.clearAgentQuestion();
+      return { id: sessionId, pendingApproval: null, status: "running" } as SessionView;
+    },
   }), []) as ApiClient;
 
   // The control plane stores a summary of what was submitted (#2188); a dismissal stores none.
@@ -537,7 +594,7 @@ function Fixture() {
   const dismissed = lastCall?.action === "dismiss";
   const items = useMemo<TimelineItem[]>(() => [
     ...Array.from({ length: rowsBefore }, (_, index) => transcriptRow(index + 1, index, "Earlier")),
-    ...(questionUnloaded || campaignHandoff ? [] : [{
+    ...(questionUnloaded || campaignHandoff || ownerApproval || childApproval ? [] : [{
       kind: "question" as const,
       id: QUESTION_EVENT_ID,
       requestId,
@@ -552,6 +609,7 @@ function Fixture() {
     ...Array.from({ length: rowsAfter }, (_, index) => transcriptRow(QUESTION_EVENT_ID + 1 + index, index, "Later")),
   ], [dismissed, lastCall, questions, requestId, resolved]);
   const request = useMemo<PendingApproval | null>(() => resolved ? null : ownerRaw ? ownerRawCard(requestId)
+    : ownerApproval ? ownerRawCard(requestId, ownerApprovalSnapshot) : childApproval ? childApprovalCard(requestId)
     : campaignHandoff ? presentOwnerQuestionRequest(ownerRawCard(requestId, ownerQuestionSnapshot))
     : childRaw ? childQuestionCard(requestId) : childQuestion ? presentOwnerQuestionRequest(childQuestionCard(requestId))
     : scopeProposalRaw ? scopeProposalCard(requestId) : scopeProposalSet ? presentOwnerQuestionRequest(scopeProposalCard(requestId)) : {

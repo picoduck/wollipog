@@ -103,7 +103,7 @@ export function VideoReviewStatusGroup() {
   return <SettingsGroup
     title="Video Evidence Review"
     intro={intro}
-    foot={status && <details className="disclosure orchestrator-about">
+    foot={status && <details className="disclosure inline orchestrator-about">
       <summary><ChevronRightIcon className="disclosure-chevron" />About Video Evidence Review</summary>
       <div className="disclosure-body">
         <p>

@@ -14,6 +14,7 @@ import type { FastifyInstance, FastifyRequest } from "fastify";
 import { auditProtectedCredentialFile } from "./local-device-credential.js";
 import { isLoopbackBindHost, isWildcardBindHost } from "./net.js";
 import { APP_RELEASE_VERSION } from "./release-version.js";
+import { skippedWebBundleMessage, webBundleRemedy, type UnreadableWebBundle } from "./web-dist.js";
 
 export const HOST_ADMIN_FORBIDDEN =
   "host administration requires the local control-plane credential over a direct loopback connection";
@@ -50,6 +51,8 @@ export interface HostAdminRouteDeps {
   publicOrigin: string | null;
   publicOriginWarning: string | null;
   webServed(): boolean;
+  /** Dashboard bundles the lookup passed over because the service account cannot read them. */
+  unreadableWebBundles(): readonly UnreadableWebBundle[];
   pairingHosts(): string[];
   databasePath: string;
   artifactStorePath: string;
@@ -137,6 +140,7 @@ export function hostAdminStatus(deps: HostAdminRouteDeps): HostAdminStatusView {
     warnings.push("control plane is bound beyond loopback without CONTROL_PLANE_PUBLIC_ORIGIN; pairing links will use plain-HTTP bind addresses");
   }
   if (!webServed) warnings.push("no built web dashboard bundle is served; pairing links will not open a dashboard");
+  warnings.push(...deps.unreadableWebBundles().map(skippedWebBundleMessage));
   if (!database.ready) warnings.push(`database is not readable and writable at ${databasePath}`);
   if (!artifactStore.ready) warnings.push(`artifact store is not a writable directory at ${artifactStorePath}`);
   if (!localCredential.safe) warnings.push(`local credential file is unsafe: ${localCredential.issues.join("; ")}`);
@@ -196,9 +200,15 @@ export async function hostAdminDoctor(deps: HostAdminRouteDeps, appVersion: stri
   checks.push(status.localCredential.safe
     ? check("local-credential", "pass", `local bootstrap credential file is private at ${status.localCredential.path}`)
     : check("local-credential", "fail", "local bootstrap credential file is unsafe", { detail: status.localCredential.issues.join("; "), remedy: `chmod 0600 and chown to the service account: ${status.localCredential.path}` }));
-  checks.push(status.dashboard.webServed
-    ? check("dashboard-bundle", "pass", "web dashboard bundle is served")
-    : check("dashboard-bundle", "warn", "no web dashboard bundle is served; pairing links will not open a dashboard in a browser", { remedy: "set WOLLIPOG_WEB_DIST to a built apps/web/dist, or place a web/ directory beside the packaged executable" }));
+  const unreadable = deps.unreadableWebBundles();
+  const bundleAdvice = { detail: unreadable.map(skippedWebBundleMessage).join("; "), remedy: webBundleRemedy(unreadable) };
+  if (!status.dashboard.webServed) {
+    checks.push(check("dashboard-bundle", "warn", "no web dashboard bundle is served; pairing links will not open a dashboard in a browser", bundleAdvice));
+  } else if (unreadable.length > 0) {
+    checks.push(check("dashboard-bundle", "warn", "web dashboard bundle is served, but not the preferred one", bundleAdvice));
+  } else {
+    checks.push(check("dashboard-bundle", "pass", "web dashboard bundle is served"));
+  }
 
   const bindBeyondLoopback = status.bind.boundBeyondLoopback;
   const httpsOrigin = status.publicOrigin?.startsWith("https://") === true;

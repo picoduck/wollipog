@@ -15,6 +15,7 @@
  * written to the session's worktree or its git metadata, and the session may keep working.
  */
 import { randomBytes, randomUUID, createHash } from "node:crypto";
+import { readWorktreeList, WORKTREE_LIST_ENV } from "./worktree-list.js";
 import { existsSync, lstatSync, mkdirSync, realpathSync, renameSync, rmSync, symlinkSync } from "node:fs";
 import { dirname, join } from "node:path";
 import {
@@ -278,14 +279,15 @@ export async function bindPullRequestScope(input: {
   if (!lstatSync(commonDir, { throwIfNoEntry: false })?.isDirectory() || existsSync(join(commonDir, "commondir"))) {
     throw new ReviewSnapshotPreparationError("scope_binding", "invalid_repository");
   }
-  if (automatic || reused || worktree.path !== meta!.worktreePath) {
+  if (automatic || reused || worktree.path !== meta!.worktreePath || meta!.worktreePending) {
     // Read the primary checkout's registration/HEAD records. The worktree's own pointer is only
     // compared with that trusted repository, never used to choose the snapshot's source.
-    // A durable launch proof cannot authorize a removed/replaced tree or a later branch switch.
+    // A durable launch proof cannot authorize a removed/replaced tree or a later branch switch, and
+    // neither can a selection that a restart is still reattaching.
     let registered = false;
     try {
-      const listed = await exec(tools.git, [...SAFE_GIT, "--git-dir", commonDir,
-        "worktree", "list", "--porcelain", "-z"], { env });
+      const listed = await readWorktreeList(repoPath, () => exec(tools.git, [...SAFE_GIT, "--git-dir", commonDir,
+        "worktree", "list", "--porcelain", "-z"], { env: { ...env, ...WORKTREE_LIST_ENV } }));
       registered = parseWorktreePorcelain(listed).some((entry) => !entry.primary &&
         sameWorktreePath(meta!.context, entry.path, worktree!.path) && entry.branch === worktree!.branch && !!entry.head);
       if (registered) {

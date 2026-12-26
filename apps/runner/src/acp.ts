@@ -50,7 +50,7 @@ import {
   ANTIGRAVITY_FULL_PERMISSIONS_MODE,
   validateQuestionAnswers,
   type AcpRuntimeCapabilities, type AcpSessionContextConfig, type AgentCapabilities, type AgentContext,
-  type AgentSlashCommand, type PermissionOption, type PromptImage, type SessionConfig, type SessionEventPayload,
+  type AgentSlashCommand, type PermissionOption, type PromptImage, type SessionConfig, type SessionEventPayload, type StreamLink,
 } from "@wollipog/protocol";
 import {
   acpInitializeRequest,
@@ -75,6 +75,7 @@ import {
   type SafeAcpModeState,
 } from "./acp-session-state.js";
 import { AcpFilesystemService, AcpTerminalService } from "./acp-client-services.js";
+import { redactPartialToolText, withoutLongStrings } from "./tool-event-redaction.js";
 import {
   acpCompatibilityFailure,
   acpClientFileWritesOffered,
@@ -209,7 +210,11 @@ export class AcpClient {
   private readonly providerTurnResponseSettleMs: number;
   private readonly filesystem: AcpFilesystemService;
   private readonly terminals: AcpTerminalService;
-  private readonly terminalEventOutput = new Map<string, { cursor: number }>();
+  /** How far each referenced terminal's output was recorded. It stopped in the query of each link `held`. */
+  private readonly terminalEventOutput = new Map<string, { cursor: number; held: StreamLink[] }>();
+  /** Signed links of which terminal output gave the agent a part it can't be recognized by, in this ACP
+   * session. The agent can copy that part into a tool call. See {@link recordedToolText}. */
+  private partlyReadLinks: StreamLink[] = [];
   private readonly kill: typeof killTree;
   /** Wollipog's Full Permissions Mode for Antigravity, as T3 Code runs full access: agy stays in its
    * Default mode and this client approves each request it sends, so the mode changes between turns
@@ -376,6 +381,7 @@ export class AcpClient {
     // response/notification still buffered in the child pipe.
     this.child.on("close", (code) => {
       this.transportClosed = true;
+      this.finishTerminalLinks();
       this.terminals.dispose();
       this.peer.dispose("agent process exited");
       this.settlePendingPermissions();
@@ -495,8 +501,9 @@ export class AcpClient {
     this.antigravityQuestionCalls.clear();
     this.antigravityCommandCorrelation.clear();
     this.antigravityWorktreeAutoSelected = false;
+    this.finishTerminalLinks();
     if (this.sessionId) this.terminals.releaseSession(this.sessionId);
-    this.terminalEventOutput.clear();
+    this.partlyReadLinks = [];
     this.filesystem.setRoot(cwd);
     this.filesystem.setAdditionalRoots(this.sessionContext?.additionalDirectories ?? []);
     this.sessionId = null;
@@ -536,8 +543,9 @@ export class AcpClient {
     this.antigravityWorktreeAutoSelected = false;
     // The caller supplies the durable ACP id, so establish the notification boundary before the
     // request. Agents may publish same-session state immediately around the resume/load response.
+    this.finishTerminalLinks();
     if (this.sessionId) this.terminals.releaseSession(this.sessionId);
-    this.terminalEventOutput.clear();
+    this.partlyReadLinks = [];
     this.filesystem.setRoot(cwd);
     this.filesystem.setAdditionalRoots(this.sessionContext?.additionalDirectories ?? []);
     this.sessionId = sessionId;
@@ -619,8 +627,9 @@ export class AcpClient {
     } catch {
       throw new Error("ACP session close failed");
     }
+    this.finishTerminalLinks();
     this.terminals.releaseSession(this.sessionId);
-    this.terminalEventOutput.clear();
+    this.partlyReadLinks = [];
     this.sessionId = null;
     return true;
   }
@@ -1143,6 +1152,7 @@ export class AcpClient {
     this.disposed = true;
     this.finishLaunch();
     this.transportClosed = true;
+    this.finishTerminalLinks();
     this.terminals.dispose();
     this.settlePendingPermissions();
     this.cancelElicitations();
@@ -1434,10 +1444,10 @@ export class AcpClient {
         this.ev.onEvent({
           kind: "tool_call",
           toolCallId,
-          title: u.title ?? "tool",
+          title: this.recordedToolText(u.title ?? "tool"),
           toolKind: u.kind,
           status,
-          text: toolText(u.content),
+          text: this.toolText(u.content),
         });
         this.emitDiffs(u.content);
         this.emitTerminalOutputs(u.content);
@@ -1462,8 +1472,8 @@ export class AcpClient {
           kind: "tool_call_update",
           toolCallId,
           status: u.status ?? "in_progress",
-          title: u.title ?? undefined,
-          text: toolText(u.content ?? undefined),
+          title: u.title == null ? undefined : this.recordedToolText(u.title),
+          text: this.toolText(u.content ?? undefined),
         });
         this.emitDiffs(u.content ?? undefined);
         this.emitTerminalOutputs(u.content ?? undefined);
@@ -1560,28 +1570,78 @@ export class AcpClient {
     }
   }
 
+  /** This terminal is being released. When its recorded output stopped in a link's query, that query follows
+   * if it can be told by now, and nothing else does. */
+  private finishTerminalLink(terminalId: string): void {
+    for (const { signed, rest } of this.terminalEventOutput.get(terminalId)?.held ?? []) {
+      this.ev.onEvent({ kind: "command_output", text: signed === null ? "…" : rest });
+    }
+    this.terminalEventOutput.delete(terminalId);
+  }
+
+  /** The same for every terminal, because the session ends. */
+  private finishTerminalLinks(): void {
+    for (const terminalId of [...this.terminalEventOutput.keys()]) this.finishTerminalLink(terminalId);
+  }
+
+  private notePartlyRead(links: StreamLink[]): void {
+    const known = [...new Set([...this.partlyReadLinks, ...links])].filter(({ signed }) => signed !== false);
+    const signed = known.find((link) => link.signed);
+    // One signed link decides for the rest of the session.
+    this.partlyReadLinks = signed ? [signed] : known;
+  }
+
+  /** Whether the agent may hold a part of a signed link that can't be recognized. A link that proved to be
+   * ordinary no longer counts. */
+  private mayRepeatSignedLink(): boolean {
+    this.notePartlyRead([]);
+    return this.partlyReadLinks.length > 0;
+  }
+
+  /** What a tool call says, as it is recorded. */
+  private recordedToolText(text: string): string {
+    return this.mayRepeatSignedLink() ? withoutLongStrings(text) : text;
+  }
+
+  private toolText(content: ToolCallContent[] | undefined): string {
+    if (!Array.isArray(content)) return "";
+    return content
+      .map((c) => {
+        if (c.type === "content") return this.recordedToolText(blockText(c.content));
+        if (c.type === "diff") return `edit ${c.path}`;
+        if (c.type === "terminal") return "[terminal]";
+        return "";
+      })
+      .filter(Boolean)
+      .join("\n");
+  }
+
   private emitTerminalOutputs(content: ToolCallContent[] | undefined): void {
     if (!this.sessionId || !Array.isArray(content)) return;
-    const embedded = content
+    // The tool call's text as it is stored. New output is recorded unless it is there, exactly as it would be
+    // recorded, so nothing is lost. Around a signed link, or one unfinished at a read, it can be recorded twice.
+    const told = redactPartialToolText(this.recordedToolText(content
       .filter((item): item is Extract<ToolCallContent, { type: "content" }> => item.type === "content")
       .map((item) => blockText(item.content))
       .filter(Boolean)
-      .join("\n");
+      .join("\n")));
     for (const item of content) {
       if (item.type !== "terminal") continue;
-      let snapshot: TerminalOutputResponse & { cursor: number };
+      let recorded: ReturnType<AcpTerminalService["recorded"]>;
       try {
-        snapshot = this.terminals.snapshot(this.sessionId, item.terminalId);
+        recorded = this.terminals.recorded(this.sessionId, item.terminalId);
       } catch {
         this.terminalEventOutput.delete(item.terminalId);
         continue;
       }
       const previous = this.terminalEventOutput.get(item.terminalId);
-      const delta = terminalOutputDelta(previous?.cursor, snapshot);
-      if (delta === null) continue;
-      this.terminalEventOutput.set(item.terminalId, { cursor: snapshot.cursor });
-      if (!delta || embedded.includes(delta) || embedded.includes(snapshot.output)) continue;
-      for (const chunk of utf8Chunks(delta, 64 * 1024)) {
+      this.terminalEventOutput.set(item.terminalId, { cursor: recorded.cursor, held: recorded.held });
+      // When some of the new output is gone, a query that was printed before the last read still isn't.
+      const late = previous && recorded.cursor - previous.cursor > Buffer.byteLength(recorded.output, "utf8")
+        ? previous.held.map(({ rest }) => rest).join("") : "";
+      const delta = terminalOutputDelta(previous?.cursor, recorded) ?? "";
+      const output = late + (told.includes(delta) || told.includes(recorded.output) ? "" : delta);
+      for (const chunk of utf8Chunks(output, 64 * 1024)) {
         this.ev.onEvent({ kind: "command_output", text: chunk });
       }
     }
@@ -1787,7 +1847,11 @@ export class AcpClient {
   private handleTerminalOutput(params: TerminalOutputRequest): Promise<TerminalOutputResponse> {
     this.assertActiveSession(params.sessionId);
     this.assertOrchestratorClientServiceRefused("terminal commands");
-    return this.runProviderTurnClientRequest(() => this.terminals.output(params.sessionId, params.terminalId));
+    return this.runProviderTurnClientRequest(() => {
+      const response = this.terminals.output(params.sessionId, params.terminalId);
+      this.notePartlyRead(this.terminals.unrecognizedLinks(params.sessionId, params.terminalId));
+      return response;
+    });
   }
 
   private handleTerminalWait(params: WaitForTerminalExitRequest): Promise<WaitForTerminalExitResponse> {
@@ -1809,8 +1873,8 @@ export class AcpClient {
     this.assertActiveSession(params.sessionId);
     this.assertOrchestratorClientServiceRefused("terminal commands");
     return this.runProviderTurnClientRequest(() => {
+      this.finishTerminalLink(params.terminalId);
       this.terminals.release(params.sessionId, params.terminalId);
-      this.terminalEventOutput.delete(params.terminalId);
       return {};
     });
   }
@@ -1865,19 +1929,6 @@ function blockText(content: ContentBlock | undefined): string {
   return "";
 }
 
-function toolText(content: ToolCallContent[] | undefined): string {
-  if (!Array.isArray(content)) return "";
-  return content
-    .map((c) => {
-      if (c.type === "content") return blockText(c.content);
-      if (c.type === "diff") return `edit ${c.path}`;
-      if (c.type === "terminal") return "[terminal]";
-      return "";
-    })
-    .filter(Boolean)
-    .join("\n");
-}
-
 function utf8Chunks(text: string, maxBytes: number): string[] {
   const bytes = Buffer.from(text, "utf8");
   const chunks: string[] = [];
@@ -1891,18 +1942,20 @@ function utf8Chunks(text: string, maxBytes: number): string[] {
   return chunks;
 }
 
+const TERMINAL_OUTPUT_TRUNCATED = "[terminal output truncated]\n";
+
 export function terminalOutputDelta(
   previousCursor: number | undefined,
   snapshot: Pick<TerminalOutputResponse, "output" | "truncated"> & { cursor: number },
 ): string | null {
   if (previousCursor !== undefined && snapshot.cursor <= previousCursor) return null;
   if (previousCursor === undefined) {
-    return `${snapshot.truncated ? "[terminal output truncated]\n" : ""}${snapshot.output}`;
+    return `${snapshot.truncated ? TERMINAL_OUTPUT_TRUNCATED : ""}${snapshot.output}`;
   }
   const current = Buffer.from(snapshot.output, "utf8");
   const newBytes = snapshot.cursor - previousCursor;
   if (newBytes >= current.length) {
-    return `${snapshot.truncated ? "[terminal output truncated]\n" : ""}${snapshot.output}`;
+    return `${snapshot.truncated ? TERMINAL_OUTPUT_TRUNCATED : ""}${snapshot.output}`;
   }
   let start = Math.max(0, current.length - newBytes);
   while (start < current.length && (current[start]! & 0xc0) === 0x80) start += 1;

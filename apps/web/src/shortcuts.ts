@@ -2,6 +2,7 @@ import { GLOBAL_VIEW_ITEMS, type GlobalViewName } from "./navigation.js";
 
 export type ShortcutId =
   | "search"
+  | "palette-open-session"
   | "navigate-inbox"
   | "navigate-projects"
   | "navigate-automations"
@@ -75,7 +76,7 @@ export type ShortcutId =
   | "stop-turn"
   | "exit-terminal";
 
-export type ShortcutScope = "Global" | "Sessions" | "Sessions List" | "Session" | "Session Reading" | "Run dialog" | "Follow Up dialog";
+export type ShortcutScope = "Global" | "Search" | "Sessions" | "Sessions List" | "Session" | "Session Reading" | "Run dialog" | "Follow Up dialog";
 
 export type ShortcutGroup = "Navigation" | "Sessions List" | "Session Reading" | "Session" | "Actions" | "Help" | "Assistant Thread";
 
@@ -156,6 +157,17 @@ export const SHORTCUTS: readonly ShortcutDefinition[] = [
     label: "Search Sessions",
     scope: "Global",
     binding: { key: "/", bare: true },
+  },
+  // Six chords in one entry (#5362), matched by `paletteSessionNumber`: the palette's field holds
+  // focus, so a bare digit is text. Ctrl/⌘+digit switches browser tabs, as Alt+digit does in Firefox
+  // on Linux; Option+digit types a character on macOS, and ⌘⇧3 to ⌘⇧5 are its screenshots. Literal
+  // Control with Shift is none of these, on any platform.
+  {
+    id: "palette-open-session",
+    group: "Navigation",
+    label: "Open Numbered Session in Search",
+    scope: "Search",
+    binding: { key: "1", ctrl: true, shift: true, displayKey: "1–6" },
   },
   {
     id: "new-session",
@@ -628,6 +640,25 @@ export function inTypingContext(
   return typingElement(targetDocument?.activeElement ?? null);
 }
 
+/**
+ * The numbered session row (#5362) this press opens in the palette, or null. The digit is read from
+ * the physical key: Shift changes what the key types ("!" on a US layout), and on an AZERTY layout
+ * the digit is itself the shifted character. AltGr reports Control and Alt, and is left alone.
+ */
+export function paletteSessionNumber(
+  event: Pick<KeyboardEvent, "code" | "ctrlKey" | "metaKey" | "shiftKey" | "altKey">,
+): number | null {
+  if (!event.ctrlKey || !event.shiftKey || event.metaKey || event.altKey) return null;
+  const digit = /^Digit([1-6])$/.exec(event.code)?.[1];
+  return digit ? Number(digit) : null;
+}
+
+/** The chord for one numbered row, as its keycap and as an `aria-keyshortcuts` value. */
+export function paletteSessionKeys(number: number): { keys: string; ariaKeys: string } {
+  const binding = { ...shortcut("palette-open-session").binding, key: String(number), displayKey: undefined };
+  return { keys: shortcutBindingDisplay(binding), ariaKeys: `Control+Shift+${number}` };
+}
+
 /** A bare digit press under the same gating as every other bare binding, or null. */
 export function bareDigitPressed(
   event: KeyboardLike,
@@ -675,7 +706,8 @@ export function shortcutBindingDisplay(binding: ShortcutDefinition["binding"], m
   if (binding.ctrl) parts.push("Ctrl");
   else if (binding.primary) parts.push(mac ? "⌘" : "Ctrl");
   if (binding.alt) parts.push(mac ? "⌥" : "Alt");
-  if (binding.shift && binding.key !== "?") parts.push(mac ? "⇧" : "Shift");
+  // A literal Control chord is spelled out on macOS too ("Ctrl+Enter"), so its Shift is.
+  if (binding.shift && binding.key !== "?") parts.push(mac && !binding.ctrl ? "⇧" : "Shift");
   const key = binding.sequence?.length
     ? binding.sequence.map(displayKey).join(" ")
     : displayKey(binding.displayKey ?? binding.key);

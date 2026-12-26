@@ -181,6 +181,27 @@ test("publication consumption schema preserves both server-derived relatedness b
   }
 });
 
+test("a publication request and read return the stored body's sha256 on every route (#2380)", async () => {
+  const intended = "Keep `\\u002d` as typed.\n";
+  const sha = (text: string) => createHash("sha256").update(text, "utf8").digest("hex");
+  // The two bodies the incident stored: one escaping layer too few, then one too many.
+  for (const stored of [intended, "Keep `-` as typed.\n", "Keep `\\\\u002d` as typed.\n"]) {
+    for (const authorityEvaluation of [undefined, { publicationRoute: { login: "fixture" } }]) {
+      const resourceSnapshot = { category: "follow_up_issue_publication", repository: "team/repo", sanitizedTitle: "Title", sanitizedBody: stored, labels: [] };
+      const { deps } = makeDeps(() => ({ status: 200, body: { occurrenceId: "occ", status: "pending", resourceSnapshot, authorityEvaluation } }));
+      for (const [name, args] of [["request_workflow_decision", { requestId: "r", resourceKey: "k", resourceSnapshot }],
+        ["get_workflow_decision", { occurrenceId: "occ" }]] as const) {
+        const data = resultJson(await callTool(deps, name, args));
+        assert.deepEqual(data.storedBody, { sha256: sha(stored), sizeBytes: Buffer.byteLength(stored, "utf8") });
+        assert.equal(data.storedBody.sha256 === sha(intended), stored === intended);
+      }
+    }
+  }
+  // Other categories carry no body, so their result is unchanged.
+  const { deps } = makeDeps(() => ({ status: 200, body: { occurrenceId: "occ", status: "pending", resourceSnapshot: { category: "pr_merge" } } }));
+  assert.deepEqual(Object.keys(resultJson(await callTool(deps, "get_workflow_decision", { occurrenceId: "occ" }))), ["decision"]);
+});
+
 test("decision inspection targets descendants without changing mutation identity and fails closed on old control planes", async () => {
   const { deps, calls } = makeDeps();
   deps.orchestrator = true;
@@ -1087,6 +1108,18 @@ test("an owner rule is forwarded, and fails closed against a control plane that 
   await callTool(deps, "request_workflow_decision", { requestId: "q4", resourceKey: "q", resourceSnapshot: snapshot });
   assert.equal(calls.length, 1, "a request without a rule is still sent");
   assert.equal((calls[0]!.body as { ownerRule?: unknown }).ownerRule, undefined);
+});
+
+test("an oversized UI evidence request reaches the control plane and returns its refusal unchanged (#3359)", async () => {
+  // Stands in for the control plane's own refusal, whose text its tests pin.
+  const error = "UI evidence decisions accept at most 32 evidence references; 33 given.";
+  const { deps, calls } = makeDeps(() => ({ status: 400, body: { error } }));
+  const resourceSnapshot = { category: "ui_evidence_approval", evidence: Array.from({ length: 33 }, (_, index) =>
+    ({ evidenceId: `capture-${index + 1}`, artifactId: `artifact-${index + 1}`, mediaType: "image/png", sha256: "a".repeat(64) })) };
+  const refused = await callTool(deps, "request_workflow_decision", { requestId: "ui", resourceKey: "ui", resourceSnapshot });
+  assert.equal(refused.isError, true);
+  assert.ok(JSON.stringify(refused).includes(error), JSON.stringify(refused));
+  assert.deepEqual((calls.at(-1)?.body as { resourceSnapshot: unknown }).resourceSnapshot, resourceSnapshot, "every reference is sent");
 });
 
 test("merge review citations are refused before submission to an older or unknown control plane", async () => {
@@ -4138,6 +4171,19 @@ test("a version-floor refusal whose Wollipog version is unknown omits it and kee
     error: "Campaign allocations need a newer version of Wollipog. Update Wollipog and try again.",
     requiredControlPlaneProtocolVersion: RUNNER_CAPABILITY_MIN_PROTOCOL.campaignBudgetAdmission,
   });
+});
+
+test("review attempt recovery refuses an older control plane before requesting or spending approval", async () => {
+  const { deps, calls } = makeDeps();
+  const required = RUNNER_CAPABILITY_MIN_PROTOCOL.reviewAttemptRecovery;
+  deps.controlPlaneProtocolVersion = required - 1;
+  const target = { repository: "o/r", headSha: "a".repeat(40) };
+  const ask = await callTool(deps, "request_workflow_decision", { requestId: "retry", resourceKey: "review_attempt_recovery:second",
+    resourceSnapshot: { ...target, category: "review_attempt_recovery", pullRequest: 1, epoch: 1, round: 1,
+      lastReviewSessionId: "second", reason: "Configuration corrected." } });
+  const run = await callTool(deps, "request_review_session", { ...target, number: 1, brief: "B", recoveryOccurrenceId: "wd_test" });
+  for (const result of [ask, run]) assert.match(resultText(result), /newer Wollipog/u);
+  assert.equal(calls.length, 0);
 });
 
 test("review session tools are self-scoped session tools behind their own floor (#3368)", async () => {

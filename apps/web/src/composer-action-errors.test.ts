@@ -114,3 +114,22 @@ test("a steer whose answer was lost doesn't claim the message is still queued", 
   assert.equal(composerActionError("steerQueuedMessage", new ApiError("the active turn changed before it could be steered", 409)).message,
     "Couldn't steer the turn with this queued message. It's still queued.");
 });
+
+test("a restart refused for an unavailable agent says whether waiting helps, with the reason behind Show Details (#3760)", () => {
+  const refused = (reason: string) => new ApiError(`agent 'codex' is unavailable on runner 'box': ${reason}`, 409);
+  // The runner adds the last sentence (HOME_RETURNS in apps/runner/src/discovery-recovery.ts), and only to a refusal that ends by itself.
+  const inUse = refused("Provider HOME ownership blocked discovery. A program from an earlier session is still using this account. " +
+    "Wait for that work to finish, then try again, or choose another account. This agent becomes available again by itself once that work finishes.");
+  assert.deepEqual(composerActionError("restart", inUse), {
+    title: "Session Not Restarted",
+    message: "Couldn't restart this session. Other work is still using its account. The agent becomes available again by itself once that work finishes. Try again then.",
+    detail: inUse.message,
+  });
+  const needsPerson = refused("Provider HOME ownership blocked discovery. Wollipog can't read or verify this account's recovery records.");
+  assert.deepEqual(composerActionError("restartAfterSetup", needsPerson), {
+    title: "Session Not Restarted",
+    message: "Worktree setup finished, but the session couldn't restart. Its agent is unavailable. Show Details says why.",
+    detail: needsPerson.message,
+  });
+  assert.match(composerActionError("restart", new ApiError("unknown agent 'codex' on runner 'box'", 404)).message, /Try again\.$/u);
+});

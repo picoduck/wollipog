@@ -6,7 +6,8 @@ import { tmpdir } from "node:os";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import type { AgentDefinition } from "@wollipog/protocol";
 import { fakeTarGz } from "../fixtures/antigravity/fake-release.js";
-import { resolvedLaunchIdentity } from "./resolve.js";
+import { installationId, resolvedLaunchIdentity } from "./resolve.js";
+import { NpmRecovery } from "./npm-recovery.js";
 import { applyOrdinary, ordinaryAssessment } from "./ordinary-releases.js";
 import { HarnessUpdater } from "./managed-harness.js";
 import { discoverAgents } from "./discover.js";
@@ -176,42 +177,70 @@ test("Codex uses only the selected npm prefix, locks both offline packages and n
   const launch = { command: node, args: [path] };
   const input = { path, launch, version, manager: "codex_npm" as const };
   const registry = new Map<string, () => Response>();
-  for (const data of [pkg(next), native(next)]) {
+  const offer = (release: string) => [pkg(release), native(release)].forEach(data => {
     const archive = fakeTarGz([{ name: "package/package.json", content: JSON.stringify(data) },
       { name: "package/bin/codex.js", content: "new" }, { name: "package/" + binary, content: "new binary" }]);
     const dist = { tarball: "https://registry.npmjs.org/@openai/codex/-/codex-" + data.version + ".tgz",
       integrity: "sha512-" + createHash("sha512").update(archive).digest("base64") };
-    registry.set("https://registry.npmjs.org/@openai%2fcodex/" + (data.version === next ? "latest" : data.version),
+    registry.set("https://registry.npmjs.org/@openai%2fcodex/" + (data.version === release ? "latest" : data.version),
       () => response({ ...data, dist }));
     registry.set(dist.tarball, () => new Response(new Uint8Array(archive)));
-  }
+  });
+  offer(next);
   const rt = { home, fetch: async (url: string | URL | Request) => registry.get(String(url))!() };
   const update = await ordinaryAssessment(input, true, rt);
   assert.ok(update?.offerId);
   const agent = (): AgentDefinition => ({ ...launch, version, id: "remote-codex", bin: "codex", name: "Codex", env: {},
-    source: "discovered", context: { kind: "native" }, update, installation: { id: "remote", path, via: "version-manager",
+    source: "discovered", context: { kind: "native" }, update, installation: { id: installationId({ kind: "native" }, input), path, via: "version-manager",
       targetIdentity: resolvedLaunchIdentity({ path, launch, via: "version-manager" }) } });
   const old = agent();
   const competing = join(home, ".nvm/versions/node/v22.0.0/bin/codex");
   write(competing, "competing");
   const unrelated = join(dirname(root), ".codex-backup-other");
   write(join(unrelated, "preserve"), "independent");
+  const machine = { dataDir: home, runnerId: "remote", ownerHash: "owner", log: () => {} };
+  const recovery = new NpmRecovery(machine, home);
   let idle = true;
   const busy = await applyOrdinary(old, () => idle, async () => false, () => [], {
     home, fetch: async url => {
       if (String(url).endsWith(".tgz")) idle = false;
       return rt.fetch(url);
     },
-  });
+  }, recovery);
   assert.equal(busy, "stale");
   assert.equal(readFileSync(path, "utf8"), "old");
+  const interrupted = new NpmRecovery(machine, home, point => {
+    if (point === "backed-up") throw new Error("interrupted");
+  });
+  assert.equal(await applyOrdinary(old, () => true, async () => false, () => [], rt, interrupted), "failed");
+  assert.equal(existsSync(path), false);
+  const verify = await recovery.beforeDiscovery(() => true);
+  assert.equal(readFileSync(path, "utf8"), "old");
+  verify([{ ...agent(), codexAppServer: { status: "supported" } as AgentDefinition["codexAppServer"] }]);
+  assert.equal(recovery.pending, false);
   const result = await applyOrdinary(old, () => true, async () => true, () => [
     { ...agent(), version: next, codexAppServer: { status: "supported" } as AgentDefinition["codexAppServer"] },
-  ], rt);
+  ], rt, recovery);
   assert.equal(result, "verified");
   assert.deepEqual(readdirSync(dirname(root)).filter(name => name.startsWith(".codex-backup-")), [".codex-backup-other"]);
   assert.equal(readFileSync(competing, "utf8"), "competing");
   assert.equal(readFileSync(join(root, "node_modules", alias, binary), "utf8"), "new binary");
   assert.equal(readFileSync(path, "utf8"), "new");
   assert.equal(await ordinaryAssessment(input, true, rt), undefined);
+
+  offer("0.172.0");
+  const incompatible = await ordinaryAssessment({ ...input, version: next }, true, rt);
+  assert.equal(await applyOrdinary({ ...agent(), version: next, update: incompatible }, () => true, async () => true,
+    () => [{ ...agent(), version: "0.172.0", codexAppServer: { status: "unsupported" } as AgentDefinition["codexAppServer"] }],
+    rt, recovery), "unverified");
+  assert.equal(recovery.pending, false);
+  const backups = () => readdirSync(dirname(root)).filter(name => name.startsWith(".codex-backup-"));
+  const preserved = backups();
+  assert.equal(preserved.length, 2);
+  offer("0.173.0");
+  const repair = await ordinaryAssessment({ ...input, version: "0.172.0" }, false, rt);
+  assert.equal(await applyOrdinary({ ...agent(), version: "0.172.0", update: repair }, () => true, async () => true,
+    () => [{ ...agent(), version: "0.173.0", codexAppServer: { status: "supported" } as AgentDefinition["codexAppServer"] }],
+    rt, recovery), "verified");
+  assert.deepEqual(backups(), preserved);
 });

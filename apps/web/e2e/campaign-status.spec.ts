@@ -720,6 +720,29 @@ test("decisions the owner kept wait for them in Campaign Status, and each opens 
 });
 
 for (const viewport of [{ name: "desktop", width: 1280, height: 900 }, { name: "phone", width: 390, height: 844 }]) {
+  test(`a one-action Owner Approval opens from Campaign Status with Approve, Do Not Proceed and its long action in the body, ${viewport.name} (#5377)`, async ({ page }) => {
+    await page.setViewportSize(viewport);
+    await page.goto("/campaign-status-e2e.html?scenario=campaign&owners=after&ownerApproval=1");
+    await page.getByRole("button", { name: "Expand All", exact: true }).click();
+    const waiting = page.locator(".campaign-status section", { has: page.getByRole("heading", { name: "Waiting for You" }) });
+    await expect(waiting).toContainText("May the campaign roll out the heartbeat change?");
+    // Requests opens from a child's request; the root's own card is then one of All Requests (#4064).
+    await waiting.getByRole("button", { name: "Open Request: Merge picoduck/wollipog#4141" }).click();
+    await page.getByRole("button", { name: "All Requests" }).click();
+    await page.getByText("Owner Decision Required", { exact: true }).click();
+    const detail = page.locator(".request-panel-detail");
+    await expect(detail.getByLabel("Action to Approve").getByRole("definition")).toHaveText([
+      "Roll the heartbeat change out to every runner now, restarting each one in turn while its sessions are idle so no turn is interrupted",
+      "Each runner restarts once. Sessions that are mid-turn wait for their next idle moment.",
+    ]);
+    await expect(detail.getByRole("button", { name: "Approve", exact: true })).toBeVisible();
+    await expect(detail.getByRole("button", { name: "Do Not Proceed", exact: true })).toBeVisible();
+    await expect(detail.getByRole("button", { name: /heartbeat/u })).toHaveCount(0);
+    await assertNoHorizontalOverflow(page, ".request-panel-detail");
+  });
+}
+
+for (const viewport of [{ name: "desktop", width: 1280, height: 900 }, { name: "phone", width: 390, height: 844 }]) {
   for (const route of [
     { name: "lineage requiring an increase (#4333)", scope: "1&lineageReview=1&lineageIncrease=1", request: "wd_scope_141", summary: "Add team/repo#141, team/repo#142, raising Maximum Issues from 6 to 7. The named epic is outside the authorized epics, so it needs your approval. (epic_not_authorized)", limit: "6 to 7" },
     { name: "lineage requiring a person (#4333)", scope: "1&lineageReview=1", request: "wd_scope_141", summary: "Add team/repo#141. The publication's authority differs from the current boundary, so it needs your approval. (publication_authority_changed)", limit: "6 to 7" },
@@ -828,3 +851,19 @@ for (const viewport of [{ name: "desktop", width: 1280, height: 900 }, { name: "
     if (REPOSITORIES_EVIDENCE_DIR) await page.screenshot({ path: `${REPOSITORIES_EVIDENCE_DIR}/waiting-add-repository-${viewport.name}.png` });
   });
 }
+
+for (const width of [1440, 360]) test(`revoke SSH approval at ${width}px`, async ({ page }) => {
+  await page.setViewportSize({ width, height: width === 360 ? 800 : 900 });
+  for (const theme of ["dark", "light"]) {
+    await page.goto(`/campaign-status-e2e.html?scenario=campaign&activity=active&theme=${theme}&ssh=1`);
+    await page.getByRole("button", { name: "Expand All", exact: true }).click();
+    const controls = page.getByRole("button", { name: "Revoke Approval" });
+    await expect(controls).toHaveCount(8);
+    await controls.first().evaluate(el => el.scrollIntoView({ block: "center" }));
+    await expect(controls.first()).toBeInViewport({ ratio: 1 });
+    await assertNoHorizontalOverflow(page, ".campaign-status");
+    if (process.env.SSH_EVIDENCE) await page.screenshot({ path: `${process.env.SSH_EVIDENCE}/revoke-${width}-${theme}.png` });
+    await controls.first().click();
+    await expect(page.getByText("Approval revoked.")).toBeVisible();
+  }
+});

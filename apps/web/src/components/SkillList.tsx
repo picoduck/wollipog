@@ -67,6 +67,7 @@ export function SkillList({ skills, groups, runners, machineSkills, selectedId, 
   const listId = useId().replace(/:/g, "");
   const orphansDescriptionId = `skill-orphans-${listId}`;
   const overviewDescriptionId = `skill-overview-${listId}`;
+  const viewDescriptionId = `skill-view-${listId}`;
 
   const attention = useMemo(() => {
     const byId = new Map<string, SkillAttention | null>();
@@ -85,6 +86,11 @@ export function SkillList({ skills, groups, runners, machineSkills, selectedId, 
   };
   const trimmedQuery = query.trim();
   const showLabel = SHOW_OPTIONS.find((option) => option.value === show)!.label;
+  // Each choice that is not its default: a narrowed or ungrouped list says so on the button that undoes it.
+  const viewDescription = [
+    show !== "all" && `Showing ${showLabel}`,
+    grouping !== "group" && `Group By ${GROUPING_OPTIONS.find((option) => option.value === grouping)!.label}`,
+  ].filter(Boolean).join(", ");
 
   return (
     <aside className="master-detail-list" aria-label="Skills" data-focus-zone="list" tabIndex={-1}>
@@ -102,9 +108,10 @@ export function SkillList({ skills, groups, runners, machineSkills, selectedId, 
         <button
           ref={menu.triggerRef}
           type="button"
-          className="icon-btn"
+          className={`icon-btn${viewDescription ? " is-set" : ""}`}
           aria-label="View Options"
           title="View Options"
+          aria-describedby={viewDescription ? viewDescriptionId : undefined}
           aria-haspopup="menu"
           aria-expanded={menuOpen}
           aria-controls={menuOpen ? menu.menuId : undefined}
@@ -113,6 +120,7 @@ export function SkillList({ skills, groups, runners, machineSkills, selectedId, 
         >
           <TuningIcon />
         </button>
+        {viewDescription && <span id={viewDescriptionId} hidden>{viewDescription}</span>}
         {menuOpen && (
           <MenuSurface
             surfaceRef={menu.menuRef}

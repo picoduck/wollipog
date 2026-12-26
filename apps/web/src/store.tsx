@@ -32,6 +32,7 @@ import { reconcileQuestionDrafts, warmQuestionDraftCache } from "./question-draf
 import { CONTROL_PLANE_WS } from "./config.js";
 import { expireFollowTailAnchor, hasSavedFollowTailAnchor } from "./useFollowTail.js";
 import { LruMap } from "./lru-map.js";
+import { paletteSessionRemoved, supersedePaletteSessions } from "./palette-catalog.js";
 import { DEVICE_TOKEN_CHANGED_EVENT, deviceToken } from "./device-token.js";
 import {
   createBrowserUiConnection,
@@ -356,6 +357,14 @@ export interface State {
   authRequired: boolean;
   /** True after an authoritative UI snapshot has populated the resource maps. */
   snapshotLoaded: boolean;
+  /** The device token the current /ui socket was opened with. */
+  socketCredential?: string | null;
+  /** Set while a socket opened with another device token has not delivered a complete inventory, when
+   * the sessions held may be the previous person's: the records known to be read with this token. */
+  readSincePairing?: ReadonlyMap<string, SessionView>;
+  /** The current socket has delivered a complete inventory, so what it left out, and the reminders
+   * that came with it, are known. `snapshotLoaded` stays true while a socket is replaced. */
+  inventoryCurrent?: boolean;
   sessionSummarySnapshots: boolean;
   /** Monotonic reconnect generation used to revalidate REST-only routed resources. */
   snapshotRevision: number;
@@ -392,6 +401,8 @@ export interface State {
   worktreeSetupConfigSupported: boolean;
   /** True when a Location can be renamed within its Project (#4151). */
   renameProjectLocationsSupported: boolean;
+  /** True when the control plane judges evidence links, so a review card may too (#1329). */
+  evidenceLinkValidationSupported: boolean;
   /** True when session creation accepts a Session Role independent of the provider permission mode. */
   orchestratorRoleSupported: boolean;
   sessionRoleConversionSupported: boolean;
@@ -445,8 +456,9 @@ export interface State {
 type Action =
   | { type: "event_gap_state"; fence: EventGapFence; events: SessionEvent[]; window: EventWindowState;
       settled: boolean; complete?: boolean; advanceCursor?: boolean }
-  | { type: "conn"; conn: ConnState; authRequired?: boolean }
-  | { type: "msg"; msg: ControlPlaneToUi; now?: number }
+  | { type: "conn"; conn: ConnState; authRequired?: boolean; credential?: string | null }
+  /** `credential`: the device token the message was read with, where that is known. */
+  | { type: "msg"; msg: ControlPlaneToUi; now?: number; credential?: string | null }
   | {
       type: "events_loaded";
       sessionId: string;
@@ -932,6 +944,12 @@ function reducer(state: State, action: Action): State {
       let next: State = {
         ...state,
         conn: action.conn,
+        ...(action.credential === undefined ? {} : {
+          socketCredential: action.credential,
+          ...(state.socketCredential === undefined || state.socketCredential === action.credential
+            ? {} : { readSincePairing: new Map<string, SessionView>() }),
+        }),
+        inventoryCurrent: action.conn === "online" && state.inventoryCurrent,
         ...(action.conn === "online" ? {} : {
           streamSubscriptions: EMPTY_UI_SUBSCRIPTION_DELIVERY,
           streamRecoveryCursors: new Map<string, number>(),
@@ -1248,7 +1266,8 @@ function reducer(state: State, action: Action): State {
           // detail mounted across reconnect; SessionDetail revalidates it against the exact REST
           // endpoint for this snapshot generation and removes it on an authoritative 404.
           const routedSession = state.view.name === "session" ? state.sessions.get(state.view.id) : undefined;
-          if ((routedSession?.archived || msg.sessionsComplete === false && routedSession) && !sessions.has(routedSession.id)) {
+          if ((routedSession?.archived && readWithSocketCredential(state, routedSession) ||
+              msg.sessionsComplete === false && routedSession) && !sessions.has(routedSession.id)) {
             sessions.set(routedSession.id, routedSession);
           }
           const activity = state.activity;
@@ -1318,6 +1337,8 @@ function reducer(state: State, action: Action): State {
             pendingStreamRecovery: null,
             streamCoverage: EMPTY_STREAM_COVERAGE,
             snapshotLoaded: msg.sessionsComplete !== false,
+            readSincePairing: msg.sessionsComplete !== false ? undefined : state.readSincePairing,
+            inventoryCurrent: msg.sessionsComplete !== false,
             currentTurnOpeningSupported: msg.capabilities?.currentTurnOpening === true,
             subscriptionCoverageSupported: msg.capabilities?.subscriptionCoverage === true,
             sessionSummarySnapshots: msg.sessionsComplete !== undefined,
@@ -1338,6 +1359,7 @@ function reducer(state: State, action: Action): State {
             indefiniteSessionRemindersSupported: msg.capabilities?.indefiniteSessionReminders === true,
             worktreeSetupConfigSupported: msg.capabilities?.worktreeSetupConfig === true,
             renameProjectLocationsSupported: msg.capabilities?.renameProjectLocations === true,
+            evidenceLinkValidationSupported: msg.capabilities?.evidenceLinkValidation === true,
             orchestratorRoleSupported: msg.capabilities?.orchestratorRole === true,
             sessionRoleConversionSupported: msg.capabilities?.sessionRoleConversion === true,
             runners: new Map(msg.runners.map((r) => [r.runnerId, r])),
@@ -1437,6 +1459,7 @@ function reducer(state: State, action: Action): State {
               ? { ...session,projection: undefined,pendingApproval: previous.pendingApproval,
                 parentControlPolicy: previous.parentControlPolicy,
                 orchestratorCampaign: previous.orchestratorCampaign,campaignMembership: previous.campaignMembership,
+                campaignAllocation: previous.campaignAllocation,
                 providerAccountSwitchFailure: previous.providerAccountSwitchFailure,
                 providerHomeRefusal: previous.providerHomeRefusal,
                 agentCapabilities: previous.agentCapabilities,
@@ -1457,7 +1480,8 @@ function reducer(state: State, action: Action): State {
           }
           if (msg.complete) {
             for (const [id,session] of sessions) {
-              const routedArchive = session.archived && state.view.name === "session" && state.view.id === id;
+              const routedArchive = session.archived && state.view.name === "session" && state.view.id === id
+                && readWithSocketCredential(state, session);
               if (!received.has(id) && !routedArchive) sessions.delete(id);
             }
             for (const id of new Set([...events.keys(),...eventHistory.keys(),...eventEpochs.keys(),...state.activity.keys()])) {
@@ -1470,7 +1494,9 @@ function reducer(state: State, action: Action): State {
             }
           }
           return pruneViewStreams({ ...state,sessions,events,eventEpochs,eventHistory,eventWindows,
-            snapshotLoaded: msg.complete,pendingSnapshotSessionIds: msg.complete ? undefined : received });
+            snapshotLoaded: msg.complete,pendingSnapshotSessionIds: msg.complete ? undefined : received,
+            readSincePairing: msg.complete ? undefined : state.readSincePairing,
+            inventoryCurrent: msg.complete });
         }
         case "session_upsert": {
           const sessions = new Map(state.sessions);
@@ -1495,6 +1521,9 @@ function reducer(state: State, action: Action): State {
             }
           }
           sessions.set(msg.session.id, session);
+          const readSincePairing = state.readSincePairing && action.credential !== undefined
+            && action.credential === state.socketCredential
+            ? new Map(state.readSincePairing).set(msg.session.id, session) : state.readSincePairing;
           recordSingleSessionMapDelta(state.sessions, sessions, msg.session.id, previousSession, session);
           state.activity.set(msg.session.id, reconcileSessionActivity(
             state.activity.get(msg.session.id),
@@ -1521,7 +1550,7 @@ function reducer(state: State, action: Action): State {
           const cachedEpoch = state.eventEpochs.get(msg.session.id) ?? 0;
           const historyEpoch = state.eventHistory.get(msg.session.id)?.eventEpoch ?? cachedEpoch;
           if (cachedEpoch === nextEpoch && historyEpoch === nextEpoch) {
-            return { ...state, sessions };
+            return { ...state, sessions, readSincePairing };
           }
           const events = new Map(state.events);
           events.delete(msg.session.id);
@@ -1534,6 +1563,7 @@ function reducer(state: State, action: Action): State {
           return {
             ...state,
             sessions,
+            readSincePairing,
             events,
             eventEpochs,
             eventHistory,
@@ -1763,6 +1793,18 @@ function reducer(state: State, action: Action): State {
   }
 }
 
+/** Whether every session held here was read with this device token. After pairing again some are the
+ * previous person's until the new socket's inventory is complete. */
+export function sessionsReadWith(state: State, credential: string | null): boolean {
+  return state.socketCredential === credential && !state.readSincePairing;
+}
+
+/** Whether this one was. A record of unknown origin counts as the previous person's: it may come from
+ * a page still listing what they could see, or answer a request they made. */
+function readWithSocketCredential(state: State, session: SessionView): boolean {
+  return !state.readSincePairing || state.readSincePairing.get(session.id) === session;
+}
+
 function initialState(
   view: View = { name: "inbox" },
   inbox = loadInboxState(),
@@ -1792,6 +1834,7 @@ function initialState(
     indefiniteSessionRemindersSupported: false,
     worktreeSetupConfigSupported: false,
     renameProjectLocationsSupported: false,
+    evidenceLinkValidationSupported: false,
     orchestratorRoleSupported: false,
     sessionRoleConversionSupported: false,
     runners: new Map(),
@@ -1849,7 +1892,7 @@ interface StoreValue extends State {
   beginOlderEventsLoad: (sessionId: string, requestedBase: number, eventEpoch?: number) => boolean;
   failOlderEventsLoad: (sessionId: string, error: string, requestedBase: number, eventEpoch?: number) => void;
   eventWindowBase: (sessionId: string) => number;
-  loadSession: (session: SessionView) => void;
+  loadSession: (session: SessionView, credential?: string | null) => void;
   beginSessionDetailLoad: Store["beginSessionDetailLoad"];
   getSession: (sessionId: string) => SessionView | undefined;
   beginEventHistoryLoad: (
@@ -2011,7 +2054,7 @@ export class Store {
       this.state = { ...this.state, activity: new Map(this.state.activity) };
     }
     const before = this.state;
-    this.apply({ type: "msg", msg, now });
+    this.apply({ type: "msg", msg, now, credential: this.state.socketCredential });
     if (!this.publishScheduler || !deferrableFrame(msg, before, this.state)) {
       this.publish();
       return;
@@ -2046,6 +2089,8 @@ export class Store {
     let next = reducer(this.state, action);
     if (action.type === "msg") {
       const msg = action.msg;
+      // A page the reducer refused belongs to no current snapshot and settles nothing.
+      if (msg.type !== "session_snapshot_page" || next !== this.state) supersedePaletteCatalog(msg);
       // Projected questions omit schemas. Reconciliation checks their occurrence only,
       // retaining drafts until a full detail read can validate the schema.
       if (msg.type === "session_upsert") {
@@ -2610,14 +2655,20 @@ export class Store {
     return window && window.eventEpoch === this.eventEpoch(sessionId) ? window.baseSeq : 0;
   };
   getSession = (sessionId: string): SessionView | undefined => this.state.sessions.get(sessionId);
-  loadSession = (session: SessionView): void =>
-    this.dispatch({ type: "msg", msg: { type: "session_upsert", session } });
+  /** `credential` is the device token the session was read with, where the caller knows it. One read
+   * before pairing again is not loaded: the page that opens it reads it as the person now paired. */
+  loadSession = (session: SessionView, credential?: string | null): void => {
+    if (credential !== undefined && credential !== deviceToken()) return;
+    this.dispatch({ type: "msg", msg: { type: "session_upsert", session }, credential });
+  };
   /** Fence detail hydration against live changes, removal, and newer snapshot generations. */
   beginSessionDetailLoad = (sessionId: string) => {
     const previous=this.state.sessions.get(sessionId);
     const revision=this.state.snapshotRevision;
+    const credential=deviceToken();
     let active=true;
-    const isCurrent=() => active && this.state.snapshotRevision === revision && this.state.sessions.get(sessionId) === previous;
+    const isCurrent=() => active && deviceToken() === credential && this.state.snapshotRevision === revision
+      && this.state.sessions.get(sessionId) === previous;
     return {
       isCurrent,
       cancel: () => { active=false; },
@@ -2628,7 +2679,7 @@ export class Store {
         // current server explicitly reports queueHeld (including false) or the epoch changes.
         const preserveLive=previous && sessionEventEpoch(previous) === sessionEventEpoch(detail) && detail.queueHeld === undefined;
         this.loadSession(preserveLive ? { ...detail,queued: previous.queued ?? detail.queued,
-          queueHeld: previous.queueHeld,activeTurnId: previous.activeTurnId } : detail);
+          queueHeld: previous.queueHeld,activeTurnId: previous.activeTurnId } : detail,credential);
         return true;
       },
     };
@@ -2997,6 +3048,20 @@ export class Store {
   removeShellOutput = (shellId: string): void => this.dispatch({ type: "shell_output_removed", shellId });
 }
 
+/** Tell the palette's cached list which sessions this message settles, wherever it came from: a
+ * socket frame, or a local change such as deleting an archived session. */
+function supersedePaletteCatalog(msg: ControlPlaneToUi): void {
+  if (msg.type === "session_removed") {
+    paletteSessionRemoved(msg.sessionId);
+  } else if (msg.type === "session_upsert") {
+    if (!msg.session.archived) supersedePaletteSessions([msg.session.id]);
+  } else if (msg.type === "snapshot" || msg.type === "session_snapshot_page") {
+    // A complete inventory also settles the live sessions it leaves out.
+    supersedePaletteSessions(msg.sessions.filter((session) => !session.archived).map((session) => session.id),
+      msg.type === "snapshot" ? msg.sessionsComplete !== false : msg.complete);
+  }
+}
+
 const StoreContext = createContext<Store | null>(null);
 
 const defaultUiConnection = createBrowserUiConnection({
@@ -3102,7 +3167,7 @@ export function StoreProvider({
     };
     const open = () => {
       cancelBackgroundObservations();
-      dispatch({ type: "conn", conn: "connecting" });
+      dispatch({ type: "conn", conn: "connecting", credential: deviceToken() });
       // Browsers can't set headers on WS — a paired device authenticates via query param.
       const ws = connection.createSocket();
       wsRef.current = ws;

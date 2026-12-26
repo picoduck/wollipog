@@ -42,6 +42,22 @@ Sessions List) never show the same keys on either platform, and a registry test 
 Reading's Previous and Next Session are therefore `Alt+↑` and `Alt+↓` (`⌥↑` and `⌥↓` on Apple
 platforms), which leaves `Ctrl/Cmd+K` to Search while someone is reading a session.
 
+### Numbered sessions in Search
+
+While Search is open with an empty query, `Ctrl+Shift+1` to `Ctrl+Shift+6` open its first six session
+rows (#5362). The chord is literal Control on Apple platforms too, and is one registry entry in the
+Search scope, live only inside the palette. The alternatives are taken:
+
+- A bare digit is text, because the field has focus. Go To's digit keycaps are the rail's bindings
+  and act outside the palette.
+- `Ctrl/Cmd+digit` switches browser tabs.
+- `Alt+digit` switches tabs in Firefox on Linux, and `Option+digit` types a character on macOS.
+- `Cmd+Shift+3` to `Cmd+Shift+5` are macOS screenshots.
+
+The digit is matched on the physical key (`Digit1` to `Digit6`), because Shift changes the character:
+"!" on a US layout, and "1" itself on AZERTY. A press with Alt, which is how AltGr reports, is left to
+the layout. The numeric keypad does not match.
+
 ### Side panel chords
 
 On a session page `Ctrl/Cmd+\` toggles the side panel and reopens it on its last tool, and every tool

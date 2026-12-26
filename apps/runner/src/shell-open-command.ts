@@ -99,6 +99,8 @@ export async function handleShellOpenCommand(
     // The launch's provider-HOME reference (#3238) until a TUI process owns it: any refusal between
     // a successful preparation and a successful spawn settles it as "no TUI process started".
     let unopenedProviderHome: AgentTuiProviderHome | undefined;
+    // Likewise the agent-control state its preparation provisioned (#1735).
+    let releaseAgentControl: (() => Promise<void>) | undefined;
     try {
       // Only launch-relevant fields participate: transcript ticks must not continually
       // invalidate a slow MCP probe, but a replacement launch or workspace change must.
@@ -110,38 +112,39 @@ export async function handleShellOpenCommand(
       ]);
       const identity = launchIdentity(target);
       const epoch = dependencies.launchEpoch(message.sessionId);
-      const assertCurrent = async () => {
+      const assertOpenable = () => {
         if (!dependencies.sessionCanOpen(message.sessionId)) throw new Error("session is being deleted");
         if (dependencies.consumeCancellation(message.shellId)) throw new Error("shell open was canceled");
-        const current = await dependencies.resolveTarget(message.sessionId);
+      };
+      const assertTarget = (current: ShellOpenTarget) => {
+        // A deleted session has no target. A session changing role keeps one, and has only changed.
+        if (!current) assertOpenable();
         if (!current || current === "pending" || "invalid" in current ||
             launchIdentity(current) !== identity || dependencies.launchEpoch(message.sessionId) !== epoch) {
           throw new Error("session launch or workspace changed while preparing Agent TUI; try again");
         }
         // Target verification itself awaits; cancellation/deletion may arrive in that window.
-        if (!dependencies.sessionCanOpen(message.sessionId)) throw new Error("session is being deleted");
-        if (dependencies.consumeCancellation(message.shellId)) throw new Error("shell open was canceled");
+        assertOpenable();
+      };
+      const assertCurrent = async () => {
+        assertOpenable();
+        assertTarget(await dependencies.resolveTarget(message.sessionId));
       };
       const launch = message.kind === "agent_tui"
         ? (await dependencies.resolveAgentTuiLaunch(target.meta, assertCurrent)) ?? undefined
         : undefined;
       unopenedProviderHome = launch?.providerHome;
+      releaseAgentControl = launch?.releaseAgentControl;
       if (message.kind === "agent_tui" && !launch) {
         throw new Error("this session's agent does not expose a standalone TUI");
       }
-      if (message.kind === "agent_tui" && !dependencies.sessionCanOpen(message.sessionId)) {
-        throw new Error("session is being deleted");
-      }
-      if (dependencies.consumeCancellation(message.shellId)) {
-        throw new Error("shell open was canceled");
-      }
       if (message.kind === "agent_tui") {
-        const current = await dependencies.resolveTarget(message.sessionId);
-        if (!current || current === "pending" || "invalid" in current ||
-            launchIdentity(current) !== identity ||
-            dependencies.launchEpoch(message.sessionId) !== epoch) {
-          throw new Error("session launch or workspace changed while preparing Agent TUI; try again");
-        }
+        assertOpenable();
+        // Not `await assertCurrent()`: the check must run in the same continuation as the spawn, so
+        // that no deletion or cancellation can land between them (#1735).
+        assertTarget(await dependencies.resolveTarget(message.sessionId));
+      } else if (dependencies.consumeCancellation(message.shellId)) {
+        throw new Error("shell open was canceled");
       }
       const cleanupBoundary = dependencies.resolveCleanupBoundary(
         message.sessionId,
@@ -149,11 +152,13 @@ export async function handleShellOpenCommand(
       );
       const { pty } = dependencies.open(message, target, launch, cleanupBoundary);
       unopenedProviderHome = undefined;
+      releaseAgentControl = undefined;
       dependencies.send({ type: "shell_open_result", requestId: message.requestId, ok: true, pty });
     } catch (error) {
       const unopened = unopenedProviderHome;
       unopenedProviderHome = undefined;
       // Settled before the failure is reported, so a caller that saw the refusal sees the release.
+      await releaseAgentControl?.();
       await unopened?.settle(null).catch(() => {});
       // A busy, foreign-owned or not-granted account offers the same recovery as the session (#3338).
       fail(dependencies.errorText(error), message.kind === "agent_tui"

@@ -796,6 +796,10 @@ GitLab answer, so the runner then keeps GitLab refs `forge_unsupported`, as an o
   1-based position for an open merge request; null when it is not on a train or the project has no
   trains), and the merge or squash commit. GitHub's review decision, required checks, and merge queue
   are not imitated.
+- **Address:** a merged merge request also reports `webUrl`, its address as GitLab states it. Merge
+  settlement claims that address, so one merge settles one `pr_merge` decision however the host was
+  written (#1450). An older runner omits it, and that settlement is refused until the runner is
+  updated.
 - **Calls and bounds:** per merge request, its detail and approvals, then for an open one its train
   car and, when on a train, the train's order (100 cars). At most four merge requests are read at
   once, each `glab` call has a 15-second timeout, and a host's first call runs alone: when it fails

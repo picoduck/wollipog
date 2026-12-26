@@ -1,5 +1,6 @@
 import { CAMPAIGN_SCOPE_OWNER_REVIEW_REASONS, issueClosureDeliveryGap, knownProviderCommandHomeWriteSeparation } from "@wollipog/protocol";
 import { validCampaignLaunchDisclosure, ownerResourceLabel, campaignPublicationTitle, DEFAULT_AGENT_QUESTION_PREFERENCE, isAgentQuestionPreference } from "@wollipog/protocol";
+import { DEFAULT_DICTATION_SETTINGS, parseDictationSettings, type DictationSettings } from "@wollipog/protocol";
 import { assistantDecisionCategory, ciRerunSubject, isRequesterForgeDecisionCategory,
   releaseDecisionSubject, type AssistantDecisionHistoryPage, type AssistantDecisionOutcome } from "@wollipog/protocol";
 import { withoutProviderAccountNames } from "./agent-account-view.js";
@@ -40,8 +41,8 @@ import {
   type PublicationDispatchKind, type PublicationObservation,
 } from "./provider-profile-publication-store.js";
 import { CampaignBudgetLedger, FollowUpApprovalRequired, campaignFollowUpAdmissionKey, campaignFollowUpAdmissionTitle,
-  campaignFollowUpIdentity, type CampaignFollowUpIdentityContent } from "./campaign-budget.js";
-import type { CampaignBudgetView, CampaignFollowUpSubject, CampaignIssueRef, WorkflowDecisionRevocationReason } from "@wollipog/protocol";
+  campaignFollowUpIdentity, CampaignIncreaseRefusal, type CampaignFollowUpIdentityContent } from "./campaign-budget.js";
+import type { CampaignBudgetView, CampaignFollowUpSubject, CampaignIssueRef, IncreaseCampaignBudgetRequest, WorkflowDecisionRevocationReason } from "@wollipog/protocol";
 
 import { CampaignReviewJobs } from "./campaign-review-jobs.js";
 import { SessionReviewJobs } from "./session-review-jobs.js";
@@ -50,6 +51,7 @@ import type { OrchestratorCampaignBehavior, OrchestratorCampaignBehaviorKey } fr
 import { ReviewSessions, type NewReviewSession } from "./review-sessions.js";
 import { DelegatedImageReviews, type NewDelegatedImageReview } from "./delegated-image-reviews.js";
 import { PREREQUISITE_MERGE_WATCH_RUNNER, PullRequestWatches } from "./pull-request-watches.js";
+import { QuestionAnswerers, type SentQuestionAnswer } from "./question-answerers.js";
 import { SessionWaits } from "./session-waits.js";
 import { ReviewSettingsStore, type ReviewPolicyCapture } from "./review-settings.js";
 import { DEFAULT_ORCHESTRATOR_REVIEW_POLICY, ORCHESTRATOR_REVIEW_POLICY_KEYS, parseOrchestratorReviewPolicy } from "@wollipog/protocol";
@@ -78,6 +80,7 @@ import { lookupRate, priceUsage, resolveCostSource, sameRequestInputTier, type R
 import { collapseAgentSpawnObservations, type StructuredAgentSpawnObservation } from "./child-session-registry.js";
 import { WalCheckpointer, type WalCheckpointerOptions } from "./wal-checkpointer.js";
 import { FILE_BACKED_PAGE_CACHE_PRAGMA } from "./sqlite-page-cache.js";
+import { forgeMergeAddressUnknown, forgeMergeClaimDigest, forgeMergeNameDigest, forgeMergeReceiptDigest, type ForgeMerge } from "./forge-merge-claim.js";
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { open as openFile } from "node:fs/promises";
 import { uptime } from "node:os";
@@ -138,6 +141,7 @@ import {
   type AutomationCommandView,
   type AutomationExecution,
   type AutomationExecutionStatus,
+  type AutomationSkipReason,
   type AutomationLatestExecution,
   type AutomationSchedule,
   type AutomationSpec,
@@ -149,6 +153,7 @@ import {
   type AutomationTriggerView,
   type OutboundEventDeliveryStatus,
   type OutboundEventDeliveryView,
+  type OutboundEventFailureKind,
   type OutboundEventEnvelope,
   type OutboundEventKind,
   type OutboundEventSubscriptionScope,
@@ -258,6 +263,7 @@ import {
   type OrchestratorDefaults,
   type WorkflowDecisionAuthority,
   type WorkflowDecisionStatus,
+  type UnavailableEvidence,
   type WorkflowDecisionView,
   type MergeClosureWatch,
   type WorkflowDecisionResourceSnapshot,
@@ -1242,6 +1248,15 @@ CREATE TABLE IF NOT EXISTS workflow_decision_action_receipts (
   PRIMARY KEY (session_id, receipt_digest),
   FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
 );
+-- Each merged head a forge proof has already used to settle a decision (#1450). A merge is one fact
+-- for every session, so a claim deliberately references none and outlives the one that made it. It
+-- holds only digests of the repository, pull request and head: by the forge's own address, and by the
+-- written name. Either one already present means the merge is claimed.
+CREATE TABLE IF NOT EXISTS workflow_merge_claims (
+  merge_digest TEXT PRIMARY KEY,
+  name_digest  TEXT NOT NULL UNIQUE,
+  claimed_at   INTEGER NOT NULL
+);
 
 -- One row per evidence item delivered to a reviewer. Identifiers and
 -- digests only: evidence bytes and storage credentials never reach this table. A redelivery
@@ -2106,6 +2121,7 @@ CREATE TABLE IF NOT EXISTS automation_executions (
   automation_revision INTEGER NOT NULL DEFAULT 1,
   spec_json          TEXT,
   delivery_mode      TEXT NOT NULL DEFAULT 'legacy_at_most_once',
+  skip_reason        TEXT,
   delivery_plan_json TEXT,
   trigger_delivery_json TEXT,
   action_kind        TEXT NOT NULL CHECK (action_kind IN ('create_session','prompt_session','workflow_run')),
@@ -2351,6 +2367,7 @@ CREATE TABLE IF NOT EXISTS outbound_event_deliveries (
   last_attempt_at  INTEGER,
   status_code      INTEGER,
   error            TEXT,
+  failure_kind     TEXT,
   created_at       INTEGER NOT NULL,
   updated_at       INTEGER NOT NULL,
   UNIQUE (subscription_id, event_id),
@@ -3242,6 +3259,14 @@ CREATE TABLE IF NOT EXISTS artifact_upload_settings (
   FOREIGN KEY (user_id) REFERENCES identity_users(user_id) ON DELETE CASCADE
 );
 
+-- Voice dictation choices: one JSON DictationSettings per person, and no row means the defaults.
+-- The OpenRouter keys are never here; dictation-keys.ts keeps them in files of their own.
+CREATE TABLE IF NOT EXISTS dictation_settings (
+  user_id TEXT PRIMARY KEY,
+  settings TEXT NOT NULL,
+  FOREIGN KEY (user_id) REFERENCES identity_users(user_id) ON DELETE CASCADE
+);
+
 -- Agent Questions (#5197). No row means the default, Structured Questions.
 CREATE TABLE IF NOT EXISTS agent_question_settings (
   user_id TEXT PRIMARY KEY,
@@ -3511,6 +3536,7 @@ type PrepareStatement = (sql: string) => ReturnType<DatabaseSync["prepare"]>;
  * session_id is UNINDEXED, and deleting by it scans the whole index (#2777). A row id an older build
  * already assigned falls back to a fresh one, recorded where retention looks first. */
 function insertSearchRow(prepare: PrepareStatement, eventId: number, text: string, sessionId: string, seq: number): void {
+  let ftsRowid = eventId;
   try {
     prepare("INSERT INTO session_events_fts(rowid, text, session_id, seq) VALUES (?, ?, ?, ?)")
       .run(eventId, text, sessionId, seq);
@@ -3518,8 +3544,49 @@ function insertSearchRow(prepare: PrepareStatement, eventId: number, text: strin
     if (!isSqliteConstraintError(error)) throw error;
     const inserted = prepare("INSERT INTO session_events_fts(text, session_id, seq) VALUES (?, ?, ?)")
       .run(text, sessionId, seq);
+    ftsRowid = Number(inserted.lastInsertRowid);
     prepare("INSERT OR REPLACE INTO session_events_fts_legacy_rowids (event_id, fts_rowid) VALUES (?, ?)")
-      .run(eventId, Number(inserted.lastInsertRowid));
+      .run(eventId, ftsRowid);
+  }
+  recordSearchRowOwner(prepare, ftsRowid, sessionId);
+}
+
+/**
+ * Which session each search row belongs to, in a table a search can read without touching the row
+ * itself. The search table stores session_id after the row's text, so resolving the sessions that
+ * match a common term read that text for every hit, once per archive-search statement. A row id the
+ * search table hands out again replaces any stale owner, and ords are never reused, so an owner left
+ * behind by an older build can never name a different session.
+ */
+function recordSearchRowOwner(prepare: PrepareStatement, ftsRowid: number, sessionId: string): void {
+  prepare("INSERT OR IGNORE INTO session_search_sessions (session_id) VALUES (?)").run(sessionId);
+  prepare(`INSERT OR REPLACE INTO session_events_fts_owner (fts_rowid, ord)
+    SELECT ?, ord FROM session_search_sessions WHERE session_id=?`).run(ftsRowid, sessionId);
+}
+
+const SEARCH_ROW_OWNER_SCAN_KEY = "session_events_fts_owner_scan";
+
+/** Search rows indexed before owners existed (or by an older build since: `owned_through` then
+ * trails `last_rowid`) have none. Record the row id range backfillSearchRowOwners must cover, from
+ * the first row, because an older build can reuse a lower row id. Indexing them here would hold up
+ * startup for seconds on a large database, longer than the desktop app waits for the server. */
+function prepareSearchRowOwners(db: DatabaseSync): void {
+  // An older build deletes sessions without their entry here, which nothing else would record.
+  db.exec("DELETE FROM session_search_sessions WHERE session_id NOT IN (SELECT id FROM sessions)");
+  const state = db.prepare("SELECT last_rowid, owned_through FROM fts_state WHERE id=1").get() as
+    { last_rowid: number; owned_through: number | null };
+  if (state.owned_through === state.last_rowid) return;
+  const end = (db.prepare("SELECT rowid FROM session_events_fts ORDER BY rowid DESC LIMIT 1").get() as
+    { rowid: number } | undefined)?.rowid ?? 0;
+  db.exec("BEGIN");
+  try {
+    db.prepare("INSERT OR REPLACE INTO control_plane_metadata (key, value) VALUES (?, ?)")
+      .run(SEARCH_ROW_OWNER_SCAN_KEY, JSON.stringify({ cursor: 0, end }));
+    db.exec("UPDATE fts_state SET owned_through=last_rowid WHERE id=1");
+    db.exec("COMMIT");
+  } catch (error) {
+    db.exec("ROLLBACK");
+    throw error;
   }
 }
 
@@ -3549,8 +3616,8 @@ function prepareKeyedSearchRows(db: DatabaseSync): void {
   }
 }
 
-function readLegacySearchScan(prepare: PrepareStatement): { cursor: number; end: number } | null {
-  const row = prepare("SELECT value FROM control_plane_metadata WHERE key=?").get(LEGACY_SEARCH_SCAN_KEY) as
+function readSearchScan(prepare: PrepareStatement, key: string): { cursor: number; end: number } | null {
+  const row = prepare("SELECT value FROM control_plane_metadata WHERE key=?").get(key) as
     { value: string } | undefined;
   if (!row) return null;
   const parsed = JSON.parse(row.value) as { cursor?: unknown; end?: unknown };
@@ -4570,6 +4637,7 @@ interface AutomationRow {
 interface AutomationExecutionRow {
   execution_id: string; automation_id: string; idempotency_key: string; scheduled_for: number;
   automation_revision: number; spec_json: string | null; delivery_mode: string; delivery_plan_json: string | null;
+  skip_reason: string | null;
   trigger_delivery_json: string | null;
   governance_pause_json: string | null;
   action_kind: AutomationAction["kind"] | "workflow_run"; status: AutomationExecutionStatus;
@@ -4631,6 +4699,7 @@ interface OutboundEventDeliveryRow {
   status: OutboundEventDeliveryStatus; payload_json: string | null; attempt_count: number;
   next_attempt_at: number | null; lease_id: string | null; lease_expires_at: number | null;
   last_attempt_at: number | null; status_code: number | null; error: string | null;
+  failure_kind: string | null;
   created_at: number; updated_at: number;
 }
 
@@ -5379,6 +5448,12 @@ function backfillLegacyProjects(db: DatabaseSync, now: number): void {
     throw error;
   }
 }
+
+/** An occurrence that ends as it is claimed. No later transition reaches a skipped or expired row, and
+ * none leaves one, so its delivery mode is always `never_sent`. */
+export type AutomationTerminalClaim =
+  | { status: "skipped"; skipReason: AutomationSkipReason }
+  | { status: "expired" };
 
 export interface StageAutomationDeliveryPlanInput {
   executionId: string;
@@ -6137,6 +6212,7 @@ export class ControlPlaneDb {
   readonly reviewSessions: ReviewSessions;
   readonly delegatedImageReviews: DelegatedImageReviews;
   readonly pullRequestWatches: PullRequestWatches;
+  readonly questionAnswerers: QuestionAnswerers;
   /** The wait_session and wait_pull_request calls in progress (#1280, #4249). In memory: only the
    * owning control plane receives their reports. */
   readonly sessionWaits = new SessionWaits((targetSessionId) => this.sessionStatusOnly(targetSessionId));
@@ -6202,6 +6278,7 @@ export class ControlPlaneDb {
       DelegatedImageReviews.install(db);
       PullRequestWatches.install(db);
       PullRequestWatches.upgrade(db);
+      QuestionAnswerers.install(db);
       ReviewSettingsStore.install(db);
     }
     this.assistantConnections = new AssistantConnections(db);
@@ -6209,6 +6286,7 @@ export class ControlPlaneDb {
     if (!attached) {
       this.migrateAssistantThreadLaunchDefaults();
       this.migrateAssistantThreadBudgets();
+      this.backfillForgeMergeClaims();
     }
     this.assistantOwnerConfirmations = new AssistantOwnerConfirmations(db);
     this.assistantWork = new AssistantWorkStore(db, this, this.assistantConnections);
@@ -6223,6 +6301,7 @@ export class ControlPlaneDb {
     this.delegatedImageReviews = new DelegatedImageReviews(db);
     // Only the owning connection writes watches, so only it may cache their visibility.
     this.pullRequestWatches = new PullRequestWatches(db, !attached);
+    this.questionAnswerers = new QuestionAnswerers(db);
     this.reviewSettings = new ReviewSettingsStore(db);
     this.ingestRollback = hostRebooted && walPath !== null
       ? { settled: new Set(), runnerTails: new Map(), controlPlaneEvents: new Set() }
@@ -6293,6 +6372,21 @@ export class ControlPlaneDb {
   /** Called after an ingest commit advances a session's event epoch, so open dashboards learn it. */
   onEventEpochAdvanced(listener: ((sessionId: string) => void) | null): void {
     this.eventEpochAdvancedListener = listener;
+  }
+
+  private unverifiedAnswererListener: ((sessionId: string, runnerSeq: number | undefined) => void) | null = null;
+
+  /** Called when a stored resolution loses a member the control plane cannot prove (#2605). */
+  onUnverifiedAnswerer(listener: ((sessionId: string, runnerSeq: number | undefined) => void) | null): void {
+    this.unverifiedAnswererListener = listener;
+  }
+
+  /** The payload to insert as the session's next event. Every event row is written through this, so
+   * no path, live or replayed, stores a question's answering member on the runner's word (#2605). */
+  private verifiedEventPayload(sessionId: string, payload: SessionEventPayload, runnerSeq: number | undefined): SessionEventPayload {
+    const verified = this.questionAnswerers.verifyNext(sessionId, payload);
+    if (verified !== payload) this.unverifiedAnswererListener?.(sessionId, runnerSeq);
+    return verified;
   }
 
   /** Sessions whose project_id changed in SQLite and still need runner project-memory sync on
@@ -6681,7 +6775,7 @@ export class ControlPlaneDb {
     const row = this.stmt("SELECT * FROM sessions WHERE id=?").get(campaignId) as unknown as SessionRow | undefined;
     const policy = row ? orchestratorCampaignPolicyFromJson(row.orchestrator_policy) : undefined;
     if (!row || policy?.control?.mode !== "full_control") return undefined;
-    return createHash("sha256").update(JSON.stringify([policy.control ?? { mode: "custom" }, policy.issueScope,
+    return createHash("sha256").update(JSON.stringify([this.campaignBudgets.controlAsAuthorized(campaignId, policy.control), policy.issueScope,
       row.parent_control_policy_revision, row.runner_id, row.workspace_id, row.driver, row.model, row.effort])).digest("hex");
   }
 
@@ -7329,6 +7423,32 @@ export class ControlPlaneDb {
       if (applied.get(key)) return;
       this.assistantThreads.migrateLegacyBackingBudgets();
       this.db.prepare("INSERT INTO control_plane_metadata (key, value) VALUES (?, '1')").run(key);
+    });
+  }
+
+  /** Claim every merge that forge proof settled before claims were recorded apart from sessions
+   * (#1450). It runs at each open, not once, so settlements an older version records during a
+   * rollback are claimed too. A settlement whose session is already deleted left nothing to read. */
+  private backfillForgeMergeClaims(): void {
+    this.atomic(() => {
+      // A decision that was never armed left no receipt. Wollipog's own enqueue consumes one only by
+      // succeeding, so any other recorded outcome means the forge settled it. The audit tells the
+      // rest apart for as long as it is retained; recorded times cannot, since the clock can step back.
+      const consumed = this.db.prepare(`SELECT d.session_id AS sessionId, d.resource_snapshot AS snapshot,
+          COALESCE(d.consumed_at, d.created_at) AS at, d.action_command_digest IS NULL AND (
+            COALESCE(json_extract(d.forge_action,'$.outcome') NOT IN ('enqueued','already_queued'), 0) OR
+            EXISTS (SELECT 1 FROM governance_audit a WHERE a.request_id=d.occurrence_id AND a.session_id=d.session_id
+              AND a.outcome='consumed' AND a.actor_id='workflow-decision-action-reconciliation')) AS unarmedForge
+        FROM workflow_decisions d WHERE d.category='pr_merge' AND d.status='consumed'`)
+        .all() as Array<{ sessionId: string; snapshot: string; at: number; unarmedForge: number }>;
+      // Provider and enqueue receipts share the table; only a forge receipt matches its snapshot.
+      const receipt = this.db.prepare("SELECT 1 FROM workflow_decision_action_receipts WHERE session_id=? AND receipt_digest=?");
+      for (const row of consumed) {
+        const merge = parseJson<WorkflowDecisionView["resourceSnapshot"]>(row.snapshot);
+        if (merge?.category === "pr_merge" && (row.unarmedForge === 1 || receipt.get(row.sessionId, forgeMergeReceiptDigest(merge)))) {
+          this.claimForgeMerge(merge, row.at);
+        }
+      }
     });
   }
 
@@ -7990,6 +8110,8 @@ export class ControlPlaneDb {
       ["automation_executions", "automation_revision INTEGER NOT NULL DEFAULT 1"],
       ["automation_executions", "spec_json TEXT"],
       ["automation_executions", "delivery_mode TEXT NOT NULL DEFAULT 'legacy_at_most_once'"],
+      // Additive (#3595): stored skips keep their delivery mode and have no reason, with no backfill.
+      ["automation_executions", "skip_reason TEXT"],
       ["automation_executions", "delivery_plan_json TEXT"],
       ["automation_executions", "trigger_delivery_json TEXT"],
       ["automation_executions", "governance_pause_json TEXT"],
@@ -8003,6 +8125,8 @@ export class ControlPlaneDb {
       ["automation_trigger_invocations", "trigger_generation INTEGER"],
       ["automation_trigger_invocations", "trigger_issuer_kind TEXT"],
       ["automation_trigger_invocations", "trigger_issuer_id TEXT"],
+      // Additive (#3593): stored delivery receipts have no failure kind, with no backfill.
+      ["outbound_event_deliveries", "failure_kind TEXT"],
     ] as const) {
       try {
         db.exec(`ALTER TABLE ${table} ADD COLUMN ${column}`);
@@ -8273,6 +8397,9 @@ export class ControlPlaneDb {
       // #4117: the campaign owner who approved a repository addition, then what it joined.
       "campaign_repository_addition_approved_by TEXT",
       "campaign_repository_addition_result TEXT",
+      // #1329: evidence ids and reason codes (never a link) that a denial found unavailable. '[]' when
+      // everything could be opened; NULL when it was not judged, as for every earlier decision.
+      "evidence_unavailable TEXT",
     ]) {
       try { db.exec(`ALTER TABLE workflow_decisions ADD COLUMN ${column}`); } catch { /* already present */ }
     }
@@ -9029,6 +9156,19 @@ export class ControlPlaneDb {
       // search rows without their event's row id (see prepareKeyedSearchRows).
       db.exec("ALTER TABLE fts_state ADD COLUMN keyed_through INTEGER");
     }
+    if (!(db.prepare("PRAGMA table_info(fts_state)").all() as unknown as Array<{ name: string }>)
+      .some((column) => column.name === "owned_through")) {
+      // The last_rowid this build recorded owners through (see prepareSearchRowOwners).
+      db.exec("ALTER TABLE fts_state ADD COLUMN owned_through INTEGER");
+    }
+    db.exec(`CREATE TABLE IF NOT EXISTS session_search_sessions (
+      ord        INTEGER PRIMARY KEY AUTOINCREMENT,
+      session_id TEXT NOT NULL UNIQUE
+    )`);
+    db.exec(`CREATE TABLE IF NOT EXISTS session_events_fts_owner (
+      fts_rowid INTEGER PRIMARY KEY,
+      ord       INTEGER NOT NULL
+    )`);
     {
       // First run WITH the cursor: if the FTS table already has rows (populated by a build
       // that predates fts_state), a cursor starting at 0 would re-insert every one of them as
@@ -9040,6 +9180,8 @@ export class ControlPlaneDb {
     // not only their stored text (#2777). The option is persistent; setting it again is a no-op.
     db.exec("INSERT INTO session_events_fts(session_events_fts, rank) VALUES('secure-delete', 1)");
     prepareKeyedSearchRows(db);
+    // Before the catch-up below, which records owners of the rows it indexes itself.
+    prepareSearchRowOwners(db);
     {
       const lastRowid =
         (db.prepare("SELECT last_rowid AS v FROM fts_state WHERE id=1").get() as unknown as { v: number }).v;
@@ -9065,7 +9207,7 @@ export class ControlPlaneDb {
               /* unparseable payload — skip */
             }
           }
-          db.prepare("UPDATE fts_state SET last_rowid=?, keyed_through=? WHERE id=1").run(max, max);
+          db.prepare("UPDATE fts_state SET last_rowid=?, keyed_through=?, owned_through=? WHERE id=1").run(max, max, max);
           db.exec("COMMIT");
         } catch (err) {
           db.exec("ROLLBACK");
@@ -9330,6 +9472,19 @@ export class ControlPlaneDb {
   /** Stable identity of this database-backed control-plane installation. */
   instanceId(): string {
     return this.controlPlaneInstanceId;
+  }
+
+  /** The Server Name the installed web app carries (#5404); `null` until an administrator sets one. */
+  serverName(): string | null {
+    const row = this.stmt("SELECT value FROM control_plane_metadata WHERE key='server_name'").get() as
+      { value: string } | undefined;
+    return row?.value ?? null;
+  }
+
+  /** Store an already validated, normalized Server Name, or clear it with `null`. */
+  setServerName(name: string | null): void {
+    if (name === null) this.stmt("DELETE FROM control_plane_metadata WHERE key='server_name'").run();
+    else this.stmt("INSERT OR REPLACE INTO control_plane_metadata (key, value) VALUES ('server_name', ?)").run(name);
   }
 
   /* ----------------------------- Startup -------------------------------- */
@@ -13578,6 +13733,24 @@ export class ControlPlaneDb {
       ON CONFLICT(user_id) DO UPDATE SET preference=excluded.preference`).run(userId, preference);
   }
 
+  /** A person's voice dictation choices: the defaults until they save any. */
+  dictationSettings(userId: string): DictationSettings {
+    const row = this.stmt("SELECT settings FROM dictation_settings WHERE user_id=?").get(userId) as { settings: string } | undefined;
+    if (!row) return DEFAULT_DICTATION_SETTINGS;
+    try {
+      return parseDictationSettings(JSON.parse(row.settings)) ?? DEFAULT_DICTATION_SETTINGS;
+    } catch {
+      return DEFAULT_DICTATION_SETTINGS;
+    }
+  }
+
+  setDictationSettings(userId: string, value: DictationSettings): void {
+    const settings = parseDictationSettings(value);
+    if (!settings) throw new Error("invalid dictation settings");
+    this.stmt(`INSERT INTO dictation_settings (user_id, settings) VALUES (?, ?)
+      ON CONFLICT(user_id) DO UPDATE SET settings=excluded.settings`).run(userId, JSON.stringify(settings));
+  }
+
   /** A user's Agent Questions preference (#5197): Structured Questions until they choose. */
   agentQuestionPreference(userId: string | undefined): import("@wollipog/protocol").AgentQuestionPreference {
     if (!userId) return DEFAULT_AGENT_QUESTION_PREFERENCE;
@@ -15228,7 +15401,11 @@ export class ControlPlaneDb {
     const match = transcriptSearch
       ? q.split(/\s+/).filter(Boolean).slice(0, 16).map((term) => `"${term.replace(/"/g, '""')}"`).join(" ")
       : "";
-    const transcriptSql = "session.id IN (SELECT session_id FROM session_events_fts WHERE session_events_fts MATCH ?)";
+    // Resolve the matching sessions once: every statement below reuses them. The per-row subquery
+    // this replaces read each matching row's stored text, once per statement (see recordSearchRowOwner).
+    let transcriptIds: string | undefined;
+    const transcriptMatches = () => transcriptIds ??= JSON.stringify(this.transcriptMatchSessionIds(match));
+    const transcriptSql = "session.id IN (SELECT value FROM json_each(?))";
     const missingFullId = generatedId !== undefined && !exact;
     if (missingFullId) {
       // Full-ID lookups have the same empty result for inaccessible and nonexistent sessions,
@@ -15247,12 +15424,12 @@ export class ControlPlaneDb {
         CASE WHEN session.archived=1 THEN 'Archived' ELSE 'Not Archived' END) LIKE ? ESCAPE '!'`;
       if (scope === "transcripts") {
         where.push(transcriptSql);
-        params.push(match);
+        params.push(transcriptMatches());
       } else {
         const metadataSearch = scope === "id" ? "LOWER(session.id) LIKE ? ESCAPE '!'" : localSql;
         where.push(match ? `(${metadataSearch} OR ${transcriptSql})` : metadataSearch);
         params.push(escaped);
-        if (match) params.push(match);
+        if (match) params.push(transcriptMatches());
       }
     }
     // Count every Type under the page's authorization and filters, before applying Type
@@ -15295,7 +15472,7 @@ export class ControlPlaneDb {
        WHERE ${where.join(" AND ")}
        ORDER BY ${sortSql} DESC, session.id ASC
        LIMIT ${ARCHIVE_SESSION_PAGE_SIZE + 1}`,
-    ).all(...(includeTranscript ? [match, ...params] : params)) as unknown as Array<CandidateRow & { transcript_match: number }>;
+    ).all(...(includeTranscript ? [transcriptMatches(), ...params] : params)) as unknown as Array<CandidateRow & { transcript_match: number }>;
     const toCandidate = (row: CandidateRow): ArchiveSessionCandidate => ({
       id: row.id,
       title: row.title,
@@ -16618,7 +16795,7 @@ export class ControlPlaneDb {
       this.detachRunnerProjectLocations(row.runner_id, Date.now());
       if (this.legacySearchRowsPending()) {
         // Until mapping finishes, preserve one bulk scan rather than scanning once per session.
-        this.stmt("DELETE FROM session_events_fts WHERE session_id IN (SELECT id FROM sessions WHERE runner_id=?)").run(row.runner_id);
+        this.deleteSearchRowsByScan(sessionIds);
       } else {
         for (const sessionId of sessionIds) this.deleteSessionSearchRows(sessionId);
       }
@@ -16670,7 +16847,7 @@ export class ControlPlaneDb {
       this.detachRunnerProjectLocations(runnerId, Date.now());
       if (this.legacySearchRowsPending()) {
         // Until mapping finishes, preserve one bulk scan rather than scanning once per session.
-        this.stmt("DELETE FROM session_events_fts WHERE session_id IN (SELECT id FROM sessions WHERE runner_id=?)").run(runnerId);
+        this.deleteSearchRowsByScan(sessionIds);
       } else {
         for (const sessionId of sessionIds) this.deleteSessionSearchRows(sessionId);
       }
@@ -19725,6 +19902,40 @@ export class ControlPlaneDb {
     } catch (error) { this.db.exec("ROLLBACK"); throw error; }
   }
 
+  /** The campaign owner's new authorization of higher campaign-wide ceilings, with the Orchestrator's
+   * allocation they confirmed within them: all of it, or nothing. Unlike a new boundary it keeps the
+   * policy revision, because only the ceilings change: no decision, evidence review, recovery or
+   * reservation depends on them (`controlAsAuthorized`), so none is revoked. A nested Orchestrator's
+   * stored policy keeps the snapshot it launched with, as in any control change (#3363). The increase
+   * itself is recorded with its author. `admission` runs under the new ceilings and throws for what an
+   * allocation would refuse. */
+  increaseCampaignBudget(rootId: string, request: IncreaseCampaignBudgetRequest, userId: string, now: number, admission: () => void): boolean {
+    return this.atomic(() => {
+      const policy = this.sessionOrchestratorPolicy(rootId);
+      const boundary = policy?.control?.mode === "full_control" ? policy.control.boundary : null;
+      if (!boundary?.budgetAuthority) {
+        throw new CampaignIncreaseRefusal("Only a Full Control campaign with an allowance can have its limits increased.");
+      }
+      if (boundary.authorizedByUserId !== userId || !this.campaignOwnerUser(rootId, userId)) {
+        throw new CampaignIncreaseRefusal("Only the owner who authorized this campaign's Full Control can increase its limits.", 403);
+      }
+      if (!this.campaignBudgets.raiseCeilings(rootId, request, userId, now)) return false;
+      if (request.costUsd !== undefined) boundary.budgetAuthority.costUsd = request.costUsd;
+      if (request.toolCalls !== undefined) boundary.budgetAuthority.toolCalls = request.toolCalls;
+      this.stmt("UPDATE sessions SET orchestrator_policy=?, updated_at=? WHERE id=?").run(JSON.stringify(policy), now, rootId);
+      admission();
+      if (request.rootAllocation) {
+        const allocated = this.campaignBudgets.reallocateRoot(rootId, request.rootAllocation,
+          { generation: request.basis.generation, revision: request.basis.revision }, userId, now, (allocation) => {
+            if (allocation.costUsd !== undefined) this.updateSessionCostBudget(rootId, allocation.costUsd, now);
+            if (allocation.toolCalls !== undefined) this.updateSessionMaxToolCalls(rootId, allocation.toolCalls, now);
+          });
+        if (!allocated.ok) throw new CampaignIncreaseRefusal(`Nothing was changed. With the proposed campaign limits: ${allocated.error}`);
+      }
+      return true;
+    });
+  }
+
   /** Record a Custom campaign's own Location as unread (#4319): its read at creation failed on a runner
    * that can't perform the campaign's gates, so it may hold any repository without an entry. Only while
    * the campaign is still Custom in that Project and Location with no list yet. False when nothing is
@@ -20467,6 +20678,18 @@ export class ControlPlaneDb {
       this.boundaryTrailsHumanScope(rootId, policy) ? scope.authorizedByUserId : null;
   }
 
+  /** The boundary `repairHumanScopeBoundary` would store for this Human, or null when it would refuse:
+   * the scope is not theirs, or it exceeds the campaign's issue limit. Read-only. */
+  repairedHumanScopeBoundary(rootId: string, userId: string): Extract<CampaignControl, { mode: "full_control" }> | null {
+    const policy = this.sessionOrchestratorPolicy(rootId);
+    const control = policy?.control, scope = policy?.issueScope;
+    if (control?.mode !== "full_control" || !scope || this.humanScopeBoundaryRepairUser(rootId) !== userId) return null;
+    const reminted = remintCampaignBoundary(boundaryWithScopedEpics(control.boundary, scope), scope, userId, scope.authorizedAt);
+    return reminted?.mode !== "full_control" || reminted.boundary.issueAuthority &&
+      campaignScopeIssues(scope).length + this.unsettledPublicationSlots(rootId) > this.campaignIssueLimit(rootId, reminted.boundary.issueAuthority.maxIssues)
+      ? null : reminted;
+  }
+
   /** Repairs a campaign whose Human-approved issue scope its Full Control boundary does not name,
    * as approvals made before #2940 left it. Only the Human whose approval wrote the current scope
    * can repair it, and only from those approval records: the boundary is re-minted at that approval's
@@ -20475,15 +20698,9 @@ export class ControlPlaneDb {
   repairHumanScopeBoundary(rootId: string, userId: string, now: number): WorkflowDecisionView[] | null {
     this.db.exec("BEGIN IMMEDIATE");
     try {
-      const policy = this.sessionOrchestratorPolicy(rootId);
-      const control = policy?.control, scope = policy?.issueScope;
-      const reminted = policy && control?.mode === "full_control" && scope && scope.revision !== control.boundary.issueScopeRevision &&
-        scope.authorizedByUserId === userId && this.boundaryTrailsHumanScope(rootId, policy)
-        ? remintCampaignBoundary(boundaryWithScopedEpics(control.boundary, scope), scope, userId, scope.authorizedAt) : null;
-      if (reminted?.mode !== "full_control" || reminted.boundary.issueAuthority &&
-          campaignScopeIssues(scope!).length + this.unsettledPublicationSlots(rootId) > this.campaignIssueLimit(rootId, reminted.boundary.issueAuthority.maxIssues)) {
-        this.db.exec("ROLLBACK"); return null;
-      }
+      const control = this.sessionOrchestratorPolicy(rootId)?.control;
+      const reminted = this.repairedHumanScopeBoundary(rootId, userId);
+      if (!reminted) { this.db.exec("ROLLBACK"); return null; }
       for (const id of [rootId, ...this.campaignDescendantIds(rootId)]) {
         const memberPolicy = this.sessionOrchestratorPolicy(id);
         if (memberPolicy?.control?.mode !== "full_control") continue;
@@ -20584,6 +20801,17 @@ export class ControlPlaneDb {
   /** Commit the immutable review identity and its display parent before any observer sees it. */
   createReviewSession(input: NewSessionInput, review: Omit<NewReviewSession, "reviewSessionId" | "runnerId">): SessionView {
     return this.atomic(() => {
+      if (review.recovery) {
+        const decision = this.workflowDecisionByOccurrence(review.recovery.occurrenceId);
+        const target = decision?.resourceSnapshot;
+        if (!decision || decision.sessionId !== review.requesterSessionId || decision.authority !== "human" ||
+            target?.category !== "review_attempt_recovery" || target.headSha !== review.headSha ||
+            target.repository !== review.pullRequest.repository || target.pullRequest !== review.pullRequest.number ||
+            !this.reviewSessions.recoveryFailures(review.requesterSessionId, target) ||
+            !this.consumeWorkflowDecision(decision.occurrenceId, input.now)) {
+          throw new Error("The review recovery approval is stale or spent.");
+        }
+      }
       this.reviewSessions.record({ ...review, reviewSessionId: input.id, runnerId: input.runnerId }, input.now);
       this.createSession(input);
       this.linkReviewSession(input.id);
@@ -22194,6 +22422,7 @@ export class ControlPlaneDb {
         attachments.length,
         id);
       this.stmt("DELETE FROM session_pruned_tool_calls WHERE session_id=?").run(id);
+      this.questionAnswerers.historyReset(id);
     } else if (historyEpoch !== undefined) {
       this.stmt(
         "UPDATE sessions SET runner_history_epoch=?, runner_history_tail_seq=? WHERE id=?",
@@ -22377,6 +22606,7 @@ export class ControlPlaneDb {
             event_epoch=event_epoch+1, retained_attachment_through_seq=0, ${CLEAR_HISTORY_PRUNE_SQL} WHERE id=?`,
       ).run(id);
       this.stmt("DELETE FROM session_pruned_tool_calls WHERE session_id=?").run(id);
+      this.questionAnswerers.historyReset(id);
       this.db.exec("COMMIT");
       this.settleIngestRollback(id);
       this.collectArtifactBlobs();
@@ -22552,7 +22782,7 @@ export class ControlPlaneDb {
 
   /** Whether search rows without their event's row id remain to be mapped before any prune. */
   legacySearchRowsPending(): boolean {
-    const scan = readLegacySearchScan((sql) => this.stmt(sql));
+    const scan = readSearchScan((sql) => this.stmt(sql), LEGACY_SEARCH_SCAN_KEY);
     return scan !== null && scan.cursor < scan.end;
   }
 
@@ -22560,19 +22790,18 @@ export class ControlPlaneDb {
    * gone is deleted: nothing could otherwise ever remove it. Returns whether rows remain. */
   mapLegacySearchRows(limit: number): { scanned: number; pending: boolean } {
     return this.atomic(() => {
-      const scan = readLegacySearchScan((sql) => this.stmt(sql));
+      const scan = readSearchScan((sql) => this.stmt(sql), LEGACY_SEARCH_SCAN_KEY);
       if (!scan || scan.cursor >= scan.end) return { scanned: 0, pending: false };
       const rows = this.stmt(
         `SELECT rowid, session_id, seq FROM session_events_fts
           WHERE rowid>? AND rowid<=? ORDER BY rowid LIMIT ?`,
       ).all(scan.cursor, scan.end, limit) as unknown as Array<{ rowid: number; session_id: string; seq: number }>;
-      const deleteRow = this.stmt("DELETE FROM session_events_fts WHERE rowid=?");
       for (const row of rows) {
         const event = this.stmt("SELECT id FROM session_events WHERE session_id=? AND seq=? ORDER BY id LIMIT 1")
           .get(row.session_id, row.seq) as { id: number } | undefined;
         // An orphan: its event is gone, so nothing else would ever remove it.
         if (!event) {
-          deleteRow.run(row.rowid);
+          this.deleteSearchRow(row.rowid);
           continue;
         }
         if (event.id === row.rowid) continue;
@@ -22581,7 +22810,7 @@ export class ControlPlaneDb {
         if (recorded?.fts_rowid === row.rowid) continue;
         // A second row for an event already indexed under its own id or a recorded one.
         if (recorded || this.searchRowForEvent(row.session_id, event.id, row.seq)) {
-          deleteRow.run(row.rowid);
+          this.deleteSearchRow(row.rowid);
           continue;
         }
         this.stmt("INSERT INTO session_events_fts_legacy_rowids (event_id, fts_rowid) VALUES (?, ?)")
@@ -22609,16 +22838,74 @@ export class ControlPlaneDb {
   private deleteSessionSearchRows(sessionId: string): void {
     if (this.legacySearchRowsPending()) {
       // Only the unfinished one-time mapping can leave rows whose keys we cannot yet locate.
-      this.stmt("DELETE FROM session_events_fts WHERE session_id=?").run(sessionId);
+      this.deleteSearchRowsByScan([sessionId]);
       return;
     }
     const events = this.stmt("SELECT id, seq FROM session_events WHERE session_id=?")
       .iterate(sessionId) as Iterable<{ id: number; seq: number }>;
-    const deleteRow = this.stmt("DELETE FROM session_events_fts WHERE rowid=?");
     for (const event of events) {
       const row = this.searchRowForEvent(sessionId, event.id, event.seq);
-      if (row) deleteRow.run(row.rowid);
+      if (row) this.deleteSearchRow(row.rowid);
     }
+    this.stmt("DELETE FROM session_search_sessions WHERE session_id=?").run(sessionId);
+  }
+
+  /** Delete every search row of these sessions by scanning the whole index once. */
+  private deleteSearchRowsByScan(sessionIds: readonly string[]): void {
+    const ids = JSON.stringify(sessionIds);
+    this.stmt("DELETE FROM session_events_fts WHERE session_id IN (SELECT value FROM json_each(?))").run(ids);
+    this.stmt(`DELETE FROM session_events_fts_owner WHERE ord IN (
+      SELECT ord FROM session_search_sessions WHERE session_id IN (SELECT value FROM json_each(?)))`).run(ids);
+    this.stmt("DELETE FROM session_search_sessions WHERE session_id IN (SELECT value FROM json_each(?))").run(ids);
+  }
+
+  private deleteSearchRow(rowid: number): void {
+    this.stmt("DELETE FROM session_events_fts WHERE rowid=?").run(rowid);
+    this.stmt("DELETE FROM session_events_fts_owner WHERE fts_rowid=?").run(rowid);
+  }
+
+  /** Whether some search rows still have no recorded owner, so searches must read the rows instead. */
+  searchRowOwnersPending(): boolean {
+    const scan = readSearchScan((sql) => this.stmt(sql), SEARCH_ROW_OWNER_SCAN_KEY);
+    return scan !== null && scan.cursor < scan.end;
+  }
+
+  /** Record the owners of up to `limit` search rows that lack one, in row id order. Rows indexed
+   * meanwhile record their own. Returns whether rows remain. */
+  backfillSearchRowOwners(limit: number): { pending: boolean } {
+    return this.atomic(() => {
+      const scan = readSearchScan((sql) => this.stmt(sql), SEARCH_ROW_OWNER_SCAN_KEY);
+      if (!scan || scan.cursor >= scan.end) return { pending: false };
+      // The casts matter: numbers bind as REAL, and FTS5 then scans from its first row every time.
+      const step = this.stmt(`SELECT COUNT(*) AS rows, MAX(rowid) AS last FROM (
+        SELECT rowid FROM session_events_fts
+         WHERE rowid>CAST(? AS INTEGER) AND rowid<=CAST(? AS INTEGER) ORDER BY rowid LIMIT CAST(? AS INTEGER))`)
+        .get(scan.cursor, scan.end, limit) as { rows: number; last: number | null };
+      const cursor = step.rows < limit ? scan.end : step.last!;
+      this.stmt(`INSERT OR IGNORE INTO session_search_sessions (session_id)
+        SELECT DISTINCT session_id FROM session_events_fts
+         WHERE rowid>CAST(? AS INTEGER) AND rowid<=CAST(? AS INTEGER)`).run(scan.cursor, cursor);
+      this.stmt(`INSERT OR REPLACE INTO session_events_fts_owner (fts_rowid, ord)
+        SELECT search.rowid, owner.ord FROM session_events_fts search
+          CROSS JOIN session_search_sessions owner ON owner.session_id=search.session_id
+         WHERE search.rowid>CAST(? AS INTEGER) AND search.rowid<=CAST(? AS INTEGER)`).run(scan.cursor, cursor);
+      this.stmt("INSERT OR REPLACE INTO control_plane_metadata (key, value) VALUES (?, ?)")
+        .run(SEARCH_ROW_OWNER_SCAN_KEY, JSON.stringify({ cursor, end: scan.end }));
+      return { pending: cursor < scan.end };
+    });
+  }
+
+  /** The ids of sessions with at least one search row matching an FTS5 query. */
+  transcriptMatchSessionIds(match: string): string[] {
+    const rows = this.searchRowOwnersPending()
+      ? this.stmt("SELECT DISTINCT session_id FROM session_events_fts WHERE session_events_fts MATCH ?").all(match)
+      : this.stmt(
+        `SELECT owner.session_id FROM session_search_sessions owner WHERE owner.ord IN (
+           SELECT row_owner.ord FROM session_events_fts search
+             JOIN session_events_fts_owner row_owner ON row_owner.fts_rowid=search.rowid
+            WHERE session_events_fts MATCH ?)`,
+      ).all(match);
+    return (rows as Array<{ session_id: string }>).map((row) => row.session_id);
   }
 
   /** Locate the session's final response: its last top-level agent message, grouped as the
@@ -22755,7 +23042,7 @@ export class ControlPlaneDb {
         WHERE id IN (${events.map(() => "?").join(",")}) AND kind='tool_call'
           AND json_extract(payload, '$.toolCallId') IS NOT NULL`,
     ).run(...events);
-    for (const rowid of searchRows) this.stmt("DELETE FROM session_events_fts WHERE rowid=?").run(rowid);
+    for (const rowid of searchRows) this.deleteSearchRow(rowid);
     this.stmt(`DELETE FROM session_events WHERE id IN (${events.map(() => "?").join(",")})`).run(...events);
     this.stmt(
       `UPDATE sessions SET message_count=MAX(0, COALESCE(message_count, 0)-?),
@@ -26035,8 +26322,9 @@ export class ControlPlaneDb {
       pendingDecisions: { human: pendingHuman.length, orchestrator: pendingOrchestrator.length },
       ...(() => {
         const ownerDecisions = resolvedCampaignId === campaignSessionId ? this.campaignOwnerDecisions(resolvedCampaignId) : null;
+        const activeAdministration = resolvedCampaignId === campaignSessionId ? this.activeAdministration(resolvedCampaignId) : [];
         const ownerReturns = resolvedCampaignId === campaignSessionId ? this.campaignOwnerReturns(resolvedCampaignId) : [];
-        return { ...(ownerDecisions ? { ownerDecisions } : {}), ...(ownerReturns.length ? { ownerReturns } : {}) };
+        return { ...(activeAdministration.length ? { activeAdministration } : {}), ...(ownerDecisions ? { ownerDecisions } : {}), ...(ownerReturns.length ? { ownerReturns } : {}) };
       })(),
       ...(resolvedCampaignId === campaignSessionId ? { pendingRequests: {
         human: pendingHuman.length + pendingGenericHuman,
@@ -26643,6 +26931,7 @@ export class ControlPlaneDb {
     delegatedImageReview?: WorkflowDecisionView["delegatedImageReview"],
     actor?: GovernanceActor,
     assistantDelegation?: WorkflowDecisionView["assistantDelegation"],
+    evidenceUnavailable?: WorkflowDecisionView["evidenceUnavailable"],
   ): WorkflowDecisionView | null {
     const owed = oweResume ? ", resume_state='held', resume_command_id=NULL, resume_updated_at=?" : "";
     const snapshot = this.workflowDecisionByOccurrence(occurrenceId)?.resourceSnapshot;
@@ -26658,13 +26947,14 @@ export class ControlPlaneDb {
     )` : "";
     const result = this.stmt(
       `UPDATE workflow_decisions SET status=?, consumed_at=?, selected_option_id=?, evidence_reviewed=?,
-       rationale_digest=?, child_message=?, delegated_video_evidence=?, delegated_image_review=?, assistant_delegation=?, resolved_at=?,
+       rationale_digest=?, child_message=?, delegated_video_evidence=?, delegated_image_review=?, assistant_delegation=?, evidence_unavailable=?, resolved_at=?,
        closure_approval=CASE WHEN category IN ('issue_closure','owner_decision') AND ?='approved' THEN ? ELSE closure_approval END${owed}
        WHERE occurrence_id=? AND status='pending' AND authority=? ${delegated}`,
     ).run(
       questionAnswer ? "consumed" : outcome, questionAnswer ? now : null, selectedOptionId ?? null, evidenceReviewed ? JSON.stringify(evidenceReviewed) : null,
       rationaleDigest ?? null, childMessage ?? null, delegatedVideoEvidence ? JSON.stringify(delegatedVideoEvidence) : null,
-      delegatedImageReview ? JSON.stringify(delegatedImageReview) : null, assistantDelegation ? JSON.stringify(assistantDelegation) : null, now,
+      delegatedImageReview ? JSON.stringify(delegatedImageReview) : null, assistantDelegation ? JSON.stringify(assistantDelegation) : null,
+      evidenceUnavailable ? JSON.stringify(evidenceUnavailable) : null, now,
       outcome, actor ? JSON.stringify({ actor, at: now }) : null, ...(oweResume ? [now] : []), occurrenceId, expectedAuthority,
       ...(assistantDelegation ? [assistantDelegation.threadId, assistantDelegation.ownerUserId, assistantDelegation.organizationId,
         assistantDelegation.grantRevision, now, now] : []),
@@ -28029,6 +28319,19 @@ export class ControlPlaneDb {
     return Number(result.changes) === 1 ? this.workflowDecisionByOccurrence(occurrenceId) : null;
   }
 
+  activeAdministration(sessionId: string) {
+    return this.stmt(`SELECT occurrence_id AS occurrenceId,
+        json_extract(resource_snapshot, '$.question') AS summary,
+        json_extract(resource_snapshot, '$.operation.expiresAt') AS expiresAt
+      FROM workflow_decisions WHERE session_id=? AND category='owner_decision' AND status='approved'
+        AND json_extract(resource_snapshot, '$.operation.kind')='runner_ssh'
+        AND json_extract(resource_snapshot, '$.operation.reconcile') IS NULL
+        AND json_extract(resource_snapshot, '$.operation.expiresAt')>?
+        AND json_extract(owner_operation_result, '$.outcome') IS NOT 'uncertain'
+      ORDER BY created_at, occurrence_id`).all(sessionId, Date.now()) as unknown as
+      NonNullable<OrchestratorCampaignProjection["activeAdministration"]>;
+  }
+
   ownerOperationHold(target: string) {
     const row = this.stmt("SELECT * FROM owner_operation_holds WHERE target=?").get(target) as
       { occurrence_id: string; operation: string; started_at: number } | undefined;
@@ -28042,7 +28345,12 @@ export class ControlPlaneDb {
     try {
       const now = Date.now();
       const hold = this.ownerOperationHold(target);
-      if (hold?.id !== op.reconcile || now >= op.expiresAt || !this.consumeWorkflowDecision(id, now)) {
+      const decision = this.workflowDecisionByOccurrence(id);
+      const inspections = decision?.ownerOperationResult?.inspections ?? [];
+      const plan = op.administration?.plan;
+      const reusable = !op.reconcile && plan?.mode === "inspect" && inspections.length + 1 < plan.uses;
+      if (hold?.id !== op.reconcile || now >= op.expiresAt || decision?.status !== "approved" ||
+          decision.ownerOperationResult?.outcome === "uncertain" || (!reusable && !this.consumeWorkflowDecision(id, now))) {
         this.db.exec("ROLLBACK");
         return null;
       }
@@ -28054,20 +28362,32 @@ export class ControlPlaneDb {
         this.stmt("INSERT INTO owner_operation_holds VALUES (?,?,?,?)").run(target, id, JSON.stringify(op), now);
       }
       this.stmt("UPDATE workflow_decisions SET owner_operation_result=? WHERE occurrence_id=?")
-        .run(JSON.stringify({ outcome: hold ? "reconciled" : "uncertain", at: now }), id);
+        .run(JSON.stringify({ outcome: hold ? "reconciled" : "uncertain", at: now, ...(inspections.length ? { inspections } : {}) }), id);
       this.db.exec("COMMIT");
     } catch (e) { this.db.exec("ROLLBACK"); throw e; }
     return this.workflowDecisionByOccurrence(id);
   }
 
-  completeOwnerOperation(id: string) {
+  completeOwnerOperation(id: string, result?: import("@wollipog/protocol").AdministrationReport | "not_started") {
+    let retired: WorkflowDecisionView | null = null;
     this.db.exec("BEGIN IMMEDIATE");
     try {
       if (this.stmt("DELETE FROM owner_operation_holds WHERE occurrence_id=?").run(id).changes) {
+        const d = this.workflowDecisionByOccurrence(id);
+        const inspection = d?.resourceSnapshot.category === "owner_decision" &&
+          d.resourceSnapshot.operation?.administration?.plan.mode === "inspect";
+        const at = Date.now();
+        const report = result === "not_started" ? undefined : result;
+        const inspections = d?.ownerOperationResult?.inspections ?? [];
+        if (inspection && report) inspections.push({ at, report });
+        // A pre-launch refusal ends a reusable grant without inventing an inspection.
+        if (result === "not_started" && d?.status === "approved") retired = this.consumeWorkflowDecision(id, at);
         this.stmt("UPDATE workflow_decisions SET owner_operation_result=? WHERE occurrence_id=?")
-          .run(JSON.stringify({ outcome: "succeeded", at: Date.now() }), id);
+          .run(JSON.stringify({ outcome: result === "not_started" ? result : report?.exitStatus ? "failed" : "succeeded", at, report,
+            ...(inspections.length ? { inspections } : {}) }), id);
       }
       this.db.exec("COMMIT");
+      return retired;
     } catch (e) { this.db.exec("ROLLBACK"); throw e; }
   }
 
@@ -28077,6 +28397,19 @@ export class ControlPlaneDb {
        WHERE occurrence_id=? AND status='approved'`,
     ).run(now, occurrenceId);
     return Number(result.changes) === 1 ? this.workflowDecisionByOccurrence(occurrenceId) : null;
+  }
+
+  /** Claim a merged head for the one decision it settles; false once any session has claimed it, by
+   * its address or its written name. Call inside the transaction that settles the decision. */
+  private claimForgeMerge(merge: ForgeMerge, now: number): boolean {
+    return Number(this.stmt(`INSERT INTO workflow_merge_claims (merge_digest, name_digest, claimed_at) VALUES (?, ?, ?)
+      ON CONFLICT DO NOTHING`).run(forgeMergeClaimDigest(merge), forgeMergeNameDigest(merge), now).changes) === 1;
+  }
+
+  /** Consume an approval that was never armed because the forge proves its approved head merged. */
+  consumeForgeMergedWorkflowDecision(occurrenceId: string, merge: ForgeMerge, now: number): WorkflowDecisionView | null {
+    return this.atomic(() => this.workflowDecisionByOccurrence(occurrenceId)?.status === "approved" &&
+      !forgeMergeAddressUnknown(merge) && this.claimForgeMerge(merge, now) ? this.consumeWorkflowDecision(occurrenceId, now) : null);
   }
 
   workflowForgeRefusalCandidates(sessionId: string): WorkflowDecisionView[] {
@@ -28404,7 +28737,7 @@ export class ControlPlaneDb {
     commandDigest: string,
     receiptDigest: string,
     now: number,
-    options: { forgeAttested?: boolean; externalMerge?: boolean; recoverSuperseded?: boolean; allowHumanLifecycleRecovery?: boolean } = {},
+    options: { forgeAttested?: boolean; forgeMerge?: ForgeMerge; externalMerge?: boolean; recoverSuperseded?: boolean; allowHumanLifecycleRecovery?: boolean } = {},
   ): { decision: WorkflowDecisionView; supersededOccurrenceIds: string[] } | null {
     this.db.exec("BEGIN IMMEDIATE");
     try {
@@ -28435,6 +28768,10 @@ export class ControlPlaneDb {
           claimedElsewhere || newerEnqueueRecorded ||
           !this.claimWorkflowDecisionActionReceipt(sessionId, receiptDigest, commandDigest, now)) {
         this.db.exec("COMMIT");
+        return null;
+      }
+      if (options.forgeMerge && (forgeMergeAddressUnknown(options.forgeMerge) || !this.claimForgeMerge(options.forgeMerge, now))) {
+        this.db.exec("ROLLBACK");
         return null;
       }
       const result = this.stmt(
@@ -29995,6 +30332,9 @@ export class ControlPlaneDb {
       .join(" ");
     if (!match) return [];
     if (authorizedSessionIds?.length === 0) return [];
+    if (authorizedSessionIds && !this.searchRowOwnersPending()) {
+      return this.searchEventsInSessions(match, limit, authorizedSessionIds);
+    }
     const authorization = authorizedSessionIds
       ? " AND session_id IN (SELECT value FROM json_each(?))"
       : "";
@@ -30008,6 +30348,38 @@ export class ControlPlaneDb {
       if (seen.has(r.session_id)) continue;
       seen.add(r.session_id);
       out.push({ sessionId: r.session_id, seq: r.seq, snippet: r.snip });
+      if (out.length >= limit) break;
+    }
+    return out;
+  }
+
+  /** The best-ranked hit of each listed session, as `searchEvents` orders them. Filtering through
+   * the owner table and ranking only those sessions' hits avoids ranking every hit of the whole
+   * index and reading each one's stored text to learn its session; only the rows kept get a snippet. */
+  private searchEventsInSessions(
+    match: string, limit: number, sessionIds: readonly string[],
+  ): { sessionId: string; seq: number; snippet: string }[] {
+    const ranked = this.stmt(
+      `SELECT search.rowid AS rowid, owner.session_id AS session_id
+         FROM session_events_fts search
+         JOIN session_events_fts_owner row_owner ON row_owner.fts_rowid=search.rowid
+         JOIN session_search_sessions owner ON owner.ord=row_owner.ord
+        WHERE session_events_fts MATCH ? AND owner.session_id IN (SELECT value FROM json_each(?))
+        ORDER BY bm25(session_events_fts), search.rowid LIMIT ?`,
+    ).all(match, JSON.stringify(sessionIds), limit * 10) as unknown as Array<{ rowid: number; session_id: string }>;
+    // The cast is required: numbers bind as REAL, and FTS5 ignores a non-integer rowid beside MATCH,
+    // which would return the first hit of the whole index. The session check fails closed on that.
+    const snippet = this.stmt(
+      `SELECT session_id, seq, snippet(session_events_fts, 0, '⟪', '⟫', '…', 10) AS snip
+         FROM session_events_fts WHERE session_events_fts MATCH ? AND rowid=CAST(? AS INTEGER)`,
+    );
+    const out: { sessionId: string; seq: number; snippet: string }[] = [];
+    const seen = new Set<string>();
+    for (const row of ranked) {
+      if (seen.has(row.session_id)) continue;
+      seen.add(row.session_id);
+      const hit = snippet.get(match, row.rowid) as { session_id: string; seq: number; snip: string } | undefined;
+      if (hit?.session_id === row.session_id) out.push({ sessionId: row.session_id, seq: hit.seq, snippet: hit.snip });
       if (out.length >= limit) break;
     }
     return out;
@@ -31010,6 +31382,8 @@ export class ControlPlaneDb {
     /** When supplied, terminalize and scrub this failed predecessor in the same transaction that
      * publishes its fresh retry identity. */
     dismissCommandId?: string;
+    /** The question answer this command delivers, recorded with it (#2605). */
+    questionAnswer?: SentQuestionAnswer;
     sessionId: string;
     runnerId: string;
     payloadJson: string;
@@ -31070,6 +31444,7 @@ export class ControlPlaneDb {
       );
       const command = this.getSessionPromptCommand(commandId)!;
       dismissPredecessor();
+      if (input.questionAnswer) this.questionAnswerers.record(input.questionAnswer, commandId);
       this.db.exec("COMMIT");
       return { command, disposition: "deliverable" };
     } catch (error) {
@@ -32572,6 +32947,10 @@ export class ControlPlaneDb {
         const membership = this.campaignMembership(row.id, row.parent_session_id ?? null);
         return membership ? { campaignMembership: membership } : {};
       })(),
+      ...(() => {
+        const allocation = includeCampaignProjection ? this.campaignBudgets.sessionAllocation(row.id) : undefined;
+        return allocation ? { campaignAllocation: allocation } : {};
+      })(),
       useWorktree: row.use_worktree === 1,
       worktreePath: row.worktree_path,
       worktrees: (() => {
@@ -33093,6 +33472,7 @@ export class ControlPlaneDb {
     try {
       if (advanceEpoch) this.advanceEventEpochInTransaction(sessionId);
       const seq = this.sessionSeqHighWater(sessionId) + 1;
+      payload = this.verifiedEventPayload(sessionId, payload, options?.runnerSeq);
 
       const info = this.stmt(
           `INSERT INTO session_events (session_id, seq, runner_seq, ts, kind, payload)
@@ -33132,7 +33512,8 @@ export class ControlPlaneDb {
       // or not) so the catch-up cursor never re-processes rows this build already handled.
       const ftsText = searchTextForEvent(options?.searchPayload ?? payload);
       if (ftsText) insertSearchRow((sql) => this.stmt(sql), Number(info.lastInsertRowid), ftsText, sessionId, seq);
-      this.stmt("UPDATE fts_state SET last_rowid=?, keyed_through=? WHERE id=1 AND last_rowid<?").run(
+      this.stmt("UPDATE fts_state SET last_rowid=?, keyed_through=?, owned_through=? WHERE id=1 AND last_rowid<?").run(
+        Number(info.lastInsertRowid),
         Number(info.lastInsertRowid),
         Number(info.lastInsertRowid),
         Number(info.lastInsertRowid),
@@ -33286,7 +33667,8 @@ export class ControlPlaneDb {
         `INSERT INTO session_events (session_id, seq, runner_seq, ts, kind, payload)
          VALUES (?, ?, ?, ?, ?, ?)`,
       );
-      for (const event of events) {
+      for (const received of events) {
+        const event = { ...received, payload: this.verifiedEventPayload(sessionId, received.payload, received.seq) };
         cpSeq += 1;
         const info = insertEvent.run(
           sessionId,
@@ -33338,8 +33720,8 @@ export class ControlPlaneDb {
           rowId,
         );
       }
-      this.stmt("UPDATE fts_state SET last_rowid=?, keyed_through=? WHERE id=1 AND last_rowid<?")
-        .run(maxRowId, maxRowId, maxRowId);
+      this.stmt("UPDATE fts_state SET last_rowid=?, keyed_through=?, owned_through=? WHERE id=1 AND last_rowid<?")
+        .run(maxRowId, maxRowId, maxRowId, maxRowId);
       const finalRunnerSeq = events[events.length - 1]!.seq;
       // Runner timestamps need not ascend with seq, so fold the page's latest, not its final, time.
       const latestTs = events.reduce((latest, event) => Math.max(latest, event.ts), events[0]!.ts);
@@ -35688,7 +36070,7 @@ export class ControlPlaneDb {
       this.stmt(
         `UPDATE outbound_event_deliveries
          SET status='dropped',payload_json=NULL,next_attempt_at=NULL,lease_id=NULL,lease_expires_at=NULL,
-             error='Subscription revoked before delivery',updated_at=?
+             error='Subscription revoked before delivery',failure_kind='canceled',updated_at=?
          WHERE subscription_id=? AND status IN ('pending','retrying','delivering')`,
       ).run(now, subscriptionId);
       return true;
@@ -35724,7 +36106,8 @@ export class ControlPlaneDb {
     return this.atomic(() => {
       this.stmt(
         `UPDATE outbound_event_deliveries SET status='retrying',next_attempt_at=?,lease_id=NULL,
-             lease_expires_at=NULL,error='Delivery lease expired before a receipt was recorded',updated_at=?
+             lease_expires_at=NULL,error='Delivery lease expired before a receipt was recorded',
+             failure_kind='interrupted',updated_at=?
          WHERE status='delivering' AND lease_expires_at<=?`,
       ).run(now, now, now);
       const rows = this.stmt(
@@ -35744,7 +36127,7 @@ export class ControlPlaneDb {
         const leaseId = `oel_${randomUUID().replace(/-/g, "")}`;
         const changed = this.stmt(
           `UPDATE outbound_event_deliveries SET status='delivering',attempt_count=attempt_count+1,
-             lease_id=?,lease_expires_at=?,last_attempt_at=?,next_attempt_at=NULL,updated_at=?
+             lease_id=?,lease_expires_at=?,last_attempt_at=?,next_attempt_at=NULL,failure_kind=NULL,updated_at=?
            WHERE delivery_id=? AND status IN ('pending','retrying')`,
         ).run(leaseId, now + leaseMs, now, now, row.delivery_id);
         if (Number(changed.changes) !== 1) continue;
@@ -35770,13 +36153,14 @@ export class ControlPlaneDb {
     deliveryId: string;
     subscriptionId: string;
     leaseId: string;
-    disposition: "delivered" | "retry" | "failed" | "deferred" | "dropped";
     now: number;
     statusCode?: number;
     nextAttemptAt?: number;
     error?: string;
     pauseReason?: string;
-  }): boolean {
+  } & ({ disposition: "delivered" } | {
+    disposition: "retry" | "failed" | "deferred" | "dropped"; failureKind: OutboundEventFailureKind;
+  })): boolean {
     return this.atomic(() => {
       const status = input.disposition === "retry" || input.disposition === "deferred"
         ? "retrying"
@@ -35784,10 +36168,11 @@ export class ControlPlaneDb {
       const changed = this.stmt(
         `UPDATE outbound_event_deliveries SET status=?,payload_json=CASE WHEN ?='retrying' THEN payload_json ELSE NULL END,
              attempt_count=CASE WHEN ?='deferred' AND attempt_count>0 THEN attempt_count-1 ELSE attempt_count END,
-             next_attempt_at=?,lease_id=NULL,lease_expires_at=NULL,status_code=?,error=?,updated_at=?
+             next_attempt_at=?,lease_id=NULL,lease_expires_at=NULL,status_code=?,error=?,failure_kind=?,updated_at=?
          WHERE delivery_id=? AND subscription_id=? AND status='delivering' AND lease_id=?`,
       ).run(status, status, input.disposition, input.nextAttemptAt ?? null, input.statusCode ?? null,
-        input.error?.slice(0, 500) ?? null, input.now, input.deliveryId, input.subscriptionId, input.leaseId);
+        input.error?.slice(0, 500) ?? null, input.disposition === "delivered" ? null : input.failureKind,
+        input.now, input.deliveryId, input.subscriptionId, input.leaseId);
       if (Number(changed.changes) !== 1) return false;
       if (input.disposition === "delivered") {
         this.stmt(
@@ -36092,14 +36477,14 @@ export class ControlPlaneDb {
     scheduledFor: number;
     nextFireAt: number;
     actionKind: AutomationExecution["actionKind"];
-    status: "dispatching" | "skipped" | "expired";
-    deliveryMode?: NonNullable<AutomationExecution["deliveryMode"]>;
     actor: GovernanceActor;
     error?: string;
     eventKind?: AutomationAuditEventKind;
     eventDetail?: AutomationAuditEvent["detail"];
     now: number;
-  }): AutomationExecution | null {
+  } & (AutomationTerminalClaim | {
+    status: "dispatching"; deliveryMode?: "legacy_at_most_once" | "receipted_v53";
+  })): AutomationExecution | null {
     const idempotencyKey = `${input.automationId}:${input.scheduledFor}`;
     this.db.exec("BEGIN IMMEDIATE");
     try {
@@ -36121,11 +36506,13 @@ export class ControlPlaneDb {
       this.stmt(
         `INSERT INTO automation_executions
          (execution_id, automation_id, idempotency_key, scheduled_for, automation_revision, spec_json,
-          delivery_mode, action_kind, status, actor_kind, actor_id, error, created_at, completed_at)
-         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+          delivery_mode, skip_reason, action_kind, status, actor_kind, actor_id, error, created_at, completed_at)
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
       ).run(
         input.executionId, input.automationId, idempotencyKey, input.scheduledFor,
-        schedule.revision, JSON.stringify(specSnapshot), input.deliveryMode ?? "legacy_at_most_once", input.actionKind,
+        schedule.revision, JSON.stringify(specSnapshot),
+        input.status === "dispatching" ? input.deliveryMode ?? "legacy_at_most_once" : "never_sent",
+        input.status === "skipped" ? input.skipReason : null, input.actionKind,
         input.status, input.actor.kind, input.actor.id ?? null, input.error ?? null, input.now, terminal,
       );
       this.stmt("DELETE FROM automation_resolution_waits WHERE automation_id=? AND scheduled_for=?")
@@ -36146,11 +36533,10 @@ export class ControlPlaneDb {
   claimAutomationTriggerExecution(input: {
     invocationId: string;
     executionId: string;
-    status: "dispatching" | "skipped" | "expired";
     actor: GovernanceActor;
     error?: string;
     now: number;
-  }): AutomationExecution | null {
+  } & (AutomationTerminalClaim | { status: "dispatching" })): AutomationExecution | null {
     this.db.exec("BEGIN IMMEDIATE");
     let existingExecutionId: string | null = null;
     try {
@@ -36187,11 +36573,12 @@ export class ControlPlaneDb {
         this.stmt(
           `INSERT INTO automation_executions
            (execution_id,automation_id,idempotency_key,scheduled_for,automation_revision,spec_json,
-            trigger_delivery_json,delivery_mode,action_kind,status,actor_kind,actor_id,error,created_at,completed_at)
-           VALUES (?,?,?,?,?,?,?,'receipted_v53',?,?,?,?,?,?,?)`,
+            trigger_delivery_json,delivery_mode,skip_reason,action_kind,status,actor_kind,actor_id,error,created_at,completed_at)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
         ).run(input.executionId, row.automation_id, idempotencyKey, scheduledFor, row.automation_revision,
           input.status === "dispatching" || !row.delivery_metadata_json ? row.spec_json : null,
-          row.delivery_metadata_json,
+          row.delivery_metadata_json, input.status === "dispatching" ? "receipted_v53" : "never_sent",
+          input.status === "skipped" ? input.skipReason : null,
           specSnapshot.action.kind, input.status, input.actor.kind,
           input.actor.id ?? null, input.error ?? null, input.now, terminal);
         const invocationState: AutomationTriggerInvocationState = input.status === "dispatching"
@@ -36919,6 +37306,7 @@ export class ControlPlaneDb {
         governancePause: JSON.parse(row.governance_pause_json) as AutomationExecution["governancePause"],
       } : {}),
       deliveryMode: row.delivery_mode as NonNullable<AutomationExecution["deliveryMode"]>,
+      ...(row.skip_reason ? { skipReason: row.skip_reason as AutomationSkipReason } : {}),
       actor: { kind: row.actor_kind, ...(row.actor_id ? { id: row.actor_id } : {}) },
       ...(row.runner_id ? { runnerId: row.runner_id } : {}),
       ...(row.session_id ? { sessionId: row.session_id } : {}),
@@ -37013,6 +37401,7 @@ export class ControlPlaneDb {
       ...(row.status_code === null ? {} : { statusCode: row.status_code }),
       ...(row.next_attempt_at === null ? {} : { nextRetryAt: row.next_attempt_at }),
       ...(row.error ? { error: row.error } : {}),
+      ...(row.failure_kind ? { failureKind: row.failure_kind as OutboundEventFailureKind } : {}),
     };
   }
 
@@ -37757,6 +38146,7 @@ function workflowDecisionFromRow(raw: unknown): WorkflowDecisionView | null {
     action_provider_thread_id?: string | null;
     action_runner_history_epoch?: number | null;
     child_message?: string | null;
+    evidence_unavailable?: string | null;
     withdrawal?: string | null;
     retirement?: string | null;
     superseded_by?: string | null;
@@ -37841,6 +38231,7 @@ function workflowDecisionFromRow(raw: unknown): WorkflowDecisionView | null {
         } }
       : {}),
     ...(row.child_message ? { childMessage: row.child_message } : {}),
+    ...(row.evidence_unavailable ? { evidenceUnavailable: parseJson<UnavailableEvidence[]>(row.evidence_unavailable) ?? undefined } : {}),
     ...(row.retirement ? { retirement: parseJson<NonNullable<WorkflowDecisionView["retirement"]>>(row.retirement) ?? undefined,
       ...(row.status === "revoked" ? { status: "retired" as const } : {}) } : {}),
     ...(row.withdrawal ? { withdrawal: parseJson<NonNullable<WorkflowDecisionView["withdrawal"]>>(row.withdrawal) ?? undefined } : {}),
@@ -37878,6 +38269,7 @@ function ownerDecisionSummary(snapshot: Exclude<WorkflowDecisionView["resourceSn
       case "ci_rerun": return `Rerun CI for run ${snapshot.runId} in ${snapshot.repository}`;
       case "release_tag": return `Tag release ${snapshot.tag} in ${snapshot.repository}`;
       case "release_publish": return `Publish release ${snapshot.tag} in ${snapshot.repository}`;
+      case "review_attempt_recovery": return `One more review attempt for ${snapshot.repository}#${snapshot.pullRequest}`;
       case "review_round_extension": return `More review rounds for ${snapshot.repository}#${snapshot.pullRequest}`;
       case "merged_branch_deletion": return `Delete branch ${snapshot.branch} in ${snapshot.repository}`;
       case "issue_closure": return `Close ${snapshot.repository}#${snapshot.issue}`;

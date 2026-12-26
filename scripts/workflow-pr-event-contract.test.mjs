@@ -5,6 +5,7 @@ import { resolve } from "node:path";
 import { spawnSync } from "@wollipog/test-support/bounded-child-process";
 import test from "node:test";
 import vm from "node:vm";
+import { NODE_SHARDS } from "./node-shard-count.mjs";
 
 const WORKFLOWS = [
   ".github/workflows/ci.yml",
@@ -389,7 +390,8 @@ test("the required CI check aggregates parallel jobs that each own a time budget
     "unit: every line after `steps:` must belong to a step");
   const unitShards = unitHeader[1].split(",").map((value) => Number(value.trim()));
   assert.deepEqual(unitShards, unitShards.map((_, index) => index + 1), "unit: shards must be numbered consecutively");
-  assert.deepEqual(unitShards, [1, 2, 3, 4], "unit: retain the four-shard capacity envelope (#4459)");
+  assert.deepEqual(unitShards, [1, 2, 3, 4, 5], "unit: retain the five-shard capacity envelope (#5491)");
+  assert.deepEqual(unitShards, NODE_SHARDS, "workflow, timing collector and rolling inventory must agree");
   const shardArg = `--shard=\${{ matrix.shard }}/${unitShards.length}`;
   assert.ok(unit.endsWith([
     "      - name: Unit Tests",
@@ -460,6 +462,14 @@ test("workflow actions use immutable commit pins", () => {
       );
     }
   }
+});
+
+test("real WSL discovery cleanup CI requires all seven tests without skips", () => {
+  const platform = readFileSync(resolve(process.cwd(), WORKFLOWS[2]), "utf8");
+  assert.match(platform, /node --import tsx --test --test-reporter=tap apps\/runner\/src\/discovery\/probe-worker\.wsl\.test\.ts/u);
+  assert.match(platform, /if \(\$wslProbeExit -ne 0\) \{ throw "WSL discovery probe cleanup test failed" \}/u);
+  assert.match(platform, /if \(\$wslProbeOutput -notmatch '\(\?m\)\^# pass 7\\r\?\$' -or \$wslProbeOutput -notmatch '\(\?m\)\^# skipped 0\\r\?\$'\) \{\s+throw "WSL discovery probe cleanup tests did not execute exactly seven times"/u,
+    "the Windows lane must require exactly seven passes and zero skips with a fatal check");
 });
 
 test("real WSL isolation CI keeps automatic PE/binfmt interop out of the provider boundary", () => {
@@ -562,8 +572,10 @@ test("native Linux isolation CI proves the managed-worktree read-only rule again
     "the CLI must be proven from inside a network-off sandbox on the Linux leg, and all three cases must run (#3270)");
   assert.match(platform, /bash scripts\/configure-ci-bubblewrap\.sh\r?\n          output=\$\(node --import tsx --test --test-reporter=tap --test-skip-pattern='real codex sandbox' apps\/runner\/src\/bwrap-temporary-directory\.integration\.test\.ts < \/dev\/null\)\r?\n          printf '%s\\n' "\$output"\r?\n          if printf '%s' "\$output" \| grep -q '\^# skipped 0\$' && printf '%s' "\$output" \| grep -q '\^# pass 4\$'; then exit 0; fi/u,
     "all four TMPDIR and Bun storage cases must run under real bubblewrap on Linux (#4150, #5187)");
-  assert.equal(platform.match(/grep -q '\^# skipped 0\$'/gu)?.length, 8,
-    "neither sandbox's enforcement test, the provider TMPDIR and Bun storage tests, the network-off CLI test, the native adoption tests, nor the kept-aside removal tests may pass by skipping");
+  assert.match(platform, /node --import tsx --test --test-reporter=tap apps\/runner\/src\/discovery\/npm-recovery\.test\.ts apps\/runner\/src\/discovery\/ordinary-releases\.test\.ts < \/dev\/null/u,
+    "native npm activation and recovery must exercise the macOS exclusive rename helper");
+  assert.equal(platform.match(/grep -q '\^# skipped 0\$'/gu)?.length, 9,
+    "sandbox enforcement, TMPDIR and Bun storage, network-off CLI, native adoption, npm recovery and kept-aside removal tests must run without skips");
   assert.match(platform, /grep -q '\^# skipped 0\$'/u,
     "a host that cannot create a user namespace must fail the job rather than report skipped coverage");
 });
@@ -621,8 +633,8 @@ test("CI validates production builds and caches the pinned Playwright browser", 
   );
   assert.match(
     ci,
-    /^      - name: Validate Runner Bundle\r?\n        timeout-minutes: 5\r?\n        env:\r?\n          TARGET_TRIPLE: x86_64-unknown-linux-gnu\r?\n        run: \|\r?\n          pnpm --filter @wollipog\/runner build:binary\r?\n          node --import tsx apps\/runner\/scripts\/verify-managed-worktree-guard-binary\.mjs apps\/runner\/dist-bin\/wollipog-runner-x86_64-unknown-linux-gnu$/m,
-    "required CI must build the real runner SEA and exercise its guard without ignoring failures",
+    /^      - name: Validate Runner Bundle\r?\n        timeout-minutes: 5\r?\n        env:\r?\n          TARGET_TRIPLE: x86_64-unknown-linux-gnu\r?\n        run: \|\r?\n          pnpm --filter @wollipog\/runner build:binary\r?\n          node --import tsx apps\/runner\/scripts\/verify-managed-worktree-guard-binary\.mjs apps\/runner\/dist-bin\/wollipog-runner-x86_64-unknown-linux-gnu\r?\n          node apps\/runner\/scripts\/verify-discovery-probe-worker-binary\.mjs apps\/runner\/dist-bin\/wollipog-runner-x86_64-unknown-linux-gnu$/m,
+    "required CI must build the real runner SEA and exercise its guard and probe worker without ignoring failures",
   );
   const platform = readFileSync(resolve(process.cwd(), ".github/workflows/platform-isolation.yml"), "utf8");
   assert.match(platform,

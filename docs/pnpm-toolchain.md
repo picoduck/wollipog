@@ -1,6 +1,6 @@
 # pnpm Toolchain
 
-The root `packageManager` and `devDependencies.pnpm` pin pnpm 12.29.0 together.
+The root `packageManager` and `devDependencies.pnpm` pin pnpm 12.30.1 together.
 GitHub workflows use the pinned `pnpm/action-setup`, which reads `packageManager`;
 the engine-boundary job separately provisions that same release with npm and calls
 its Corepack-compatible `bin/pnpm.mjs`. The pnpm 10 compatibility probe deliberately
@@ -8,10 +8,9 @@ keeps `bin/pnpm.cjs` and `.npmrc`.
 
 ## Version Selection
 
-The npm registry published 12.29.0 on December 10, 2026 at 00:47 UTC, clearing
-both the updater's 72-hour selection window and the install guard by December 16.
-This update includes upstream fixes from [12.28](https://pnpm.io/blog/releases/12.28.0)
-and [12.29](https://pnpm.io/blog/releases/12.29.0).
+The npm registry published 12.30.1 on December 17, 2026 at 08:34 UTC, clearing
+both the updater's 72-hour selection window and the install guard by December 23.
+This update advances the toolchain from 12.29.0 to 12.30.1.
 
 The install guard is separate from updater selection: `minimumReleaseAge: 1440`
 preserves pnpm's existing 24-hour install default. Do not relax it or add release-age
@@ -29,12 +28,15 @@ decision belongs in `allowBuilds`; do not enable all dependency builds.
 
 - `esbuild: true`: its postinstall selects and validates the native binary required
   by tsx, Vite and the sidecar bundler.
-- `pnpm@12.29.0: true`: the published `install.js` links the installed optional
+- `pnpm@12.30.1: true`: the published `install.js` links the installed optional
   `@pnpm/exe` host binary over the CLI placeholders. On Windows it also creates
   `.exe` entries and repairs npm shims during npm postinstall. It does not download
   an unpinned executable; `native-binary.mjs` resolves the versioned optional package.
-  Compared the published 12.27.0 and 12.29.0 tarballs: `install.js` changes only
-  a comment, and its sole local import, `native-binary.mjs`, is byte-identical.
+  Compared the published 12.29.0 and 12.30.1 tarballs: `install.js` and the
+  Corepack entry are byte-identical. Its sole local import, `native-binary.mjs`,
+  now caches the Linux libc probe, including a failed probe; candidate ordering
+  and fallback behavior are unchanged. All 16 optional executable packages stay
+  pinned to the wrapper version.
   The resolver searches only the wrapper's own optional dependency directories;
   setup atomically links or copies that binary. Windows npm shim repair retains
   its project-containment check and invokes `npm rebuild --ignore-scripts`.

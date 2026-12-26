@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import fc from "fast-check";
+import * as fc from "fast-check";
 import { RETURN_QUIET_MS } from "./history-position.js";
 import { registerLeaveGuard } from "./leave-guard.js";
 import { BrowserNavigation, viewFromPath, viewPath, type View } from "./navigation.js";
@@ -19,9 +19,9 @@ const step: fc.Arbitrary<Step> = fc.oneof(
   fc.constant({ kind: "wait" as const }),
 );
 
-test("however the person's moves and the app's interleave, a dirty editor never leaves unasked and the history settles (#3218)", (t) => {
+test("however the person's moves and the app's interleave, a dirty editor never leaves unasked and the history settles (#3218)", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
-  fc.assert(fc.property(
+  await fc.assert(fc.property(
     fc.integer({ min: 2, max: OTHERS.length }),
     fc.nat(),
     fc.boolean(),

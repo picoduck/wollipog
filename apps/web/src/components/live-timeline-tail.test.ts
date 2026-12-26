@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import fc from "fast-check";
+import * as fc from "fast-check";
 import type { SessionEvent } from "@wollipog/protocol";
 import { continueStreamingText, textAppendStream, TimelineBuilder, timelineItemIsStreaming, type TimelineItem } from "../timeline.js";
 import { onlyContinuesTrailingText } from "./live-timeline-tail.js";
@@ -58,8 +58,8 @@ function derive(events: readonly SessionEvent[]): TimelineItem[] {
   return builder.snapshot();
 }
 
-test("folding chunks onto the derived reply equals deriving them, for any split", () => {
-  fc.assert(fc.property(
+test("folding chunks onto the derived reply equals deriving them, for any split", async () => {
+  await fc.assert(fc.property(
     fc.array(fc.string({ maxLength: 6 }), { minLength: 2, maxLength: 12 }),
     fc.constantFrom<"agent_message" | "agent_thought">("agent_message", "agent_thought"),
     fc.option(fc.constantFrom("m1", "provider-msg"), { nil: undefined }),

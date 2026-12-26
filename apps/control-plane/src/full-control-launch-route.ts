@@ -330,8 +330,11 @@ function registerFullControlEnableRoutes(app: FastifyInstance, dependencies: Par
       videoCertification: dependencies.videoCertification?.(runner.runnerId) ?? null,
       savedBudget: settings.view(principal).defaults.campaignBudget ?? null,
     });
-    // The reviewed digest also binds this campaign and its current policy revision.
-    const preflight = { ...evaluated, digest: campaignLaunchDigest({ launch: evaluated.digest, sessionId: id, revision }) };
+    // The reviewed digest also binds this campaign, its current policy revision and, once its owner
+    // increased its limits, those limits.
+    const ceilingRevision = db.campaignBudgets.view(id)?.ceilingRevision;
+    const preflight = { ...evaluated, digest: campaignLaunchDigest({ launch: evaluated.digest, sessionId: id, revision,
+      ...(ceilingRevision ? { ceilingRevision } : {}) }) };
     reply.header("cache-control", "private, no-store");
     request.log.info({ event: "full_control_enable_preflight", requestId: request.id, sessionId: id,
       entryPoint: enable ? "human_enable" : "human_enable_preflight", ready: preflight.ready,
@@ -355,7 +358,7 @@ function registerFullControlEnableRoutes(app: FastifyInstance, dependencies: Par
       } } : {}) }, revision, principal, derived ?? undefined, derivedLaunchLimits(body.overrides),
       campaignLaunchDisclosure(preflight, "enable", Date.now()),
       proposal.repositories ? { repositories: proposal.repositories, excludedLocations: preflight.summary.excludedLocations ?? [],
-        availableLocations: preflight.summary.availableLocations ?? [], pendingLocations: preflight.summary.pendingLocations ?? [] } : undefined);
+        availableLocations: preflight.summary.availableLocations ?? [], pendingLocations: preflight.summary.pendingLocations ?? [] } : undefined, ceilingRevision);
     if (!result.ok || !result.data) return reply.code(result.status).send({ error: result.error ?? "Full Control was not enabled" });
     return result.data;
   });
