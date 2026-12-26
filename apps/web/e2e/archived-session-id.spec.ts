@@ -1,13 +1,24 @@
 import { expect, test, type Locator, type Page } from "@playwright/test";
+import { ArchiveScopeDiagnostics } from "./archive-scope-diagnostics.js";
+
+const diagnostics = new WeakMap<Page, ArchiveScopeDiagnostics>();
+test.beforeEach(async ({ page }) => {
+  const diagnostic = new ArchiveScopeDiagnostics(page);
+  diagnostics.set(page, diagnostic);
+  await diagnostic.install();
+});
+test.afterEach(async ({ page }) => { await diagnostics.get(page)?.report(); });
 
 const archivedId = "s_0123456789ab";
 const activeId = "s_0123456789ac";
 const newerMention = "s_0123456789a0";
 
 async function chooseScope(page: Page, label: string, phone: boolean) {
+  const diagnostic = diagnostics.get(page)!;
+  const entered = diagnostic.elapsed();
   if (phone) await page.getByRole("button", { name: /^Filters/ }).click();
   await page.getByRole("button", { name: /^Scope: / }).click();
-  await page.getByRole("listbox", { name: "Scope", exact: true }).getByRole("option", { name: label, exact: true }).click();
+  await diagnostic.optionClick(entered, () => page.getByRole("listbox", { name: "Scope", exact: true }).getByRole("option", { name: label, exact: true }).click());
   if (phone) await page.getByRole("dialog", { name: "Filters" }).getByRole("button", { name: "Done", exact: true }).click();
 }
 

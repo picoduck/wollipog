@@ -23,6 +23,9 @@ export default defineConfig({
     screenshot: "only-on-failure",
   },
   webServer: {
+    // Vite's dependency re-optimization/reload messages are on stdout. Playwright otherwise
+    // discards them, leaving a mid-test reload indistinguishable from a vanished control.
+    stdout: "pipe",
     command: `pnpm --dir apps/web exec vite --host 127.0.0.1 --port ${port} --strictPort`,
     url: `http://127.0.0.1:${port}/remote-instances-e2e.html`,
     // Never reused, including locally. This repo is worked in several git worktrees at once, and a
