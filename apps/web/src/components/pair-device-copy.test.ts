@@ -10,7 +10,7 @@ const REASONS: readonly PairingBlocker[] = ["loopback", "not-web-served", "remot
 function assertPlain(text: string, where: string) {
   assert.match(text, /^[A-Z0-9]/u, `${where} starts with a capital: ${text}`);
   assert.doesNotMatch(text, /control plane/iu, `${where} names no mechanism: ${text}`);
-  assert.doesNotMatch(text, /CONTROL_PLANE_|pnpm|loopback/u, `${where} keeps operator detail behind Show Details: ${text}`);
+  assert.doesNotMatch(text, /CONTROL_PLANE_|WOLLIPOG_|pnpm|loopback/u, `${where} keeps operator detail behind Show Details: ${text}`);
 }
 
 test("each reason no other device can reach this computer is a titled notice in plain words", () => {
@@ -38,6 +38,12 @@ test("the operator detail lives only behind Show Details", () => {
   assert.equal(copy.pairingBlockedCopy("not-web-served").details?.command, "pnpm --filter @wollipog/web build");
   assert.equal(copy.pairingBlockedCopy("remote-access", "tailscale serve is not running").details?.sentence, "tailscale serve is not running");
   assert.equal(copy.pairingBlockedCopy("remote-access").details, undefined);
+});
+
+test("a missing web bundle points at the release bundle first and the source build second", () => {
+  const { sentence, details } = copy.pairingBlockedCopy("not-web-served");
+  assert.doesNotMatch(sentence, /build/iu, "a release install has nothing to build");
+  assert.match(details?.sentence ?? "", /WOLLIPOG_WEB_DIST.*wollipog-web\.tar\.gz.*beside the packaged executable.*source checkout.*apps\/web\/dist.*wollipog admin doctor.*restart/u);
 });
 
 test("every fixed sentence in the dialog is in plain words", () => {
