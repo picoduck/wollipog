@@ -26271,6 +26271,14 @@ export class SessionManager {
     if (scheduled.retry) this.publishBackgroundFollowUp(sessionId);
   }
 
+  /** Terminal settlements must not leave their preparation fallback blocking a later batch.
+   * Another failed/held result still owns its backoff until it too is settled. */
+  private cancelSettledBackgroundContinuationTimer(sessionId: string, meta: SessionMeta | null): void {
+    if (meta && !meta.backgroundJobs?.some(owesBackgroundContinuation)) {
+      this.cancelBackgroundContinuationTimer(sessionId);
+    }
+  }
+
   private scheduleBackgroundContinuation(sessionId: string, delay = 0): void {
     if (this.shuttingDown || this.backgroundContinuationTimers.has(sessionId)) return;
     const timer = setTimeout(() => {
@@ -26541,6 +26549,7 @@ export class SessionManager {
     if (updated) this.send({ type: "session_runtime_updated", snapshot: this.snapshot(updated) });
     this.log(JSON.stringify({ event: "background_capacity_retry_exhausted", sessionId, entryPoint: "background_continuation",
       jobCount: selected.size, attempts: 3 }));
+    this.cancelSettledBackgroundContinuationTimer(sessionId, updated);
     if (!updated?.backgroundWorkState) this.resumeDeferredHandoff(sessionId);
   }
 
@@ -26562,6 +26571,7 @@ export class SessionManager {
       backgroundWorkState: managedBackgroundWorkState(backgroundJobs),
     });
     if (updated) this.send({ type: "session_runtime_updated", snapshot: this.snapshot(updated) });
+    this.cancelSettledBackgroundContinuationTimer(sessionId, updated);
     if (!updated?.backgroundWorkState) this.resumeDeferredHandoff(sessionId);
   }
 
@@ -26615,6 +26625,8 @@ export class SessionManager {
       // now; the retry timer armed while this one was in flight is only a fallback.
       this.cancelBackgroundContinuationTimer(sessionId);
       this.scheduleBackgroundContinuation(sessionId);
+    } else {
+      this.cancelSettledBackgroundContinuationTimer(sessionId, updated);
     }
     if (!updated?.backgroundWorkState) this.resumeDeferredHandoff(sessionId);
   }
