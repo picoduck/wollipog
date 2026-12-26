@@ -1304,6 +1304,10 @@ test("5,000-session control-plane process-level forced-GC retained-byte reductio
     const out = execFileSync(process.execPath, ["--expose-gc", "--import", "tsx", "-e", script], {
       encoding: "utf8",
       timeout: 60_000,
+      // Measure application retention without V8 coverage bookkeeping in either child. An empty
+      // value is required: Node propagates the parent's NODE_V8_COVERAGE when the key is absent.
+      // The parent and the other tests still collect coverage; this subprocess workload does not.
+      env: { ...process.env, NODE_V8_COVERAGE: "" },
     });
     return JSON.parse(out.trim().split("\n").at(-1)!) as {
       coldBytes: number;
