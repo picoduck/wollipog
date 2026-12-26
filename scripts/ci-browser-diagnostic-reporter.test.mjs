@@ -80,3 +80,36 @@ test("forwarded interceptor ancestry preserves fixed identity and rejects plante
     { tagName: "other", classes: [] },
   ]);
 });
+
+const archiveRecord = { schema: 1, navigationCount: 2, snapshotAvailable: true, sheetPresent: true,
+  listboxPresent: false, triggerExpanded: "false", lastClosingEvent: "focusin", chooseScopeEntryMs: 1200, failureMs: 30001 };
+const archiveLine = (value) => "archive-scope-diagnostic " + JSON.stringify(value);
+
+test("archive Scope failure marker survives timeout and a subsequent passing retry", () => {
+  const lines = [];
+  const log = console.log;
+  console.log = (line) => lines.push(line);
+  try {
+    const reporter = new Reporter();
+    reporter.onTestEnd({}, { status: "timedOut", retry: 0, stdout: [archiveLine(archiveRecord)] });
+    reporter.onTestEnd({}, { status: "passed", retry: 1, stdout: [] });
+  } finally { console.log = log; }
+  assert.deepEqual(lines.map((line) => JSON.parse(line.slice("archive-scope-diagnostic ".length))), [archiveRecord]);
+  assert.deepEqual(output([]), []);
+});
+
+test("archive Scope marker rejects malformed and sensitive fields rather than forwarding them", () => {
+  const bad = [null, [], {}, { ...archiveRecord, private: "SENSITIVE_SENTINEL" },
+    ...Object.keys(archiveRecord).map((key) => ({ ...archiveRecord, [key]: "SENSITIVE_SENTINEL" })),
+    { ...archiveRecord, schema: 2 }, { ...archiveRecord, navigationCount: -1 },
+    { ...archiveRecord, navigationCount: 10001 }, { ...archiveRecord, failureMs: Infinity },
+    { ...archiveRecord, chooseScopeEntryMs: 30002 }, { ...archiveRecord, failureMs: 86400001 },
+    { ...archiveRecord, failureMs: 1.5 }];
+  for (const value of bad) assert.deepEqual(output([archiveLine(value)]), []);
+  assert.deepEqual(output(["archive-scope-diagnostic invalid", "archive-scope-diagnostic " + "x".repeat(1024)]), []);
+});
+
+test("Vite stdout is visible for reload diagnosis", async () => {
+  const { default: config } = await import("../playwright.config.ts");
+  assert.equal(config.webServer.stdout, "pipe");
+});

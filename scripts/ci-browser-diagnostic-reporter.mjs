@@ -4,11 +4,34 @@ const marker = "artifact-checkbox-diagnostic ";
 const tags = new Set(["DIV", "SPAN", "INPUT", "LABEL", "BUTTON", "DIALOG", "SECTION", "MAIN", "ASIDE", "HEADER", "FOOTER", "SVG", "PATH", "other"]);
 const roles = new Set(["dialog", "button", "checkbox", "region", "complementary", "alert", "status", "redacted"]);
 
+const archiveMarker = "archive-scope-diagnostic ";
+const archiveKeys = ["schema", "navigationCount", "snapshotAvailable", "sheetPresent", "listboxPresent",
+  "triggerExpanded", "lastClosingEvent", "chooseScopeEntryMs", "failureMs"];
+function archiveDiagnostic(line) {
+  if (line.length > 1024) return;
+  let value;
+  try { value = JSON.parse(line.slice(archiveMarker.length)); } catch { return; }
+  if (!value || typeof value !== "object" || Object.keys(value).length !== archiveKeys.length ||
+      !archiveKeys.every((key) => Object.hasOwn(value, key)) || value.schema !== 1 ||
+      !Number.isSafeInteger(value.navigationCount) || value.navigationCount < 0 || value.navigationCount > 10000 ||
+      ![value.snapshotAvailable, value.sheetPresent, value.listboxPresent].every((item) => typeof item === "boolean") ||
+      !["true", "false", "unavailable"].includes(value.triggerExpanded) ||
+      !["none", "pointerdown", "focusin", "escape", "tab", "blur", "unavailable"].includes(value.lastClosingEvent) ||
+      ![value.chooseScopeEntryMs, value.failureMs].every((item) => Number.isSafeInteger(item) && item >= 0 && item <= 86400000) ||
+      value.failureMs < value.chooseScopeEntryMs) return;
+  return Object.fromEntries(archiveKeys.map((key) => [key, value[key]]));
+}
+
 // GitHub's reporter records worker stdout but does not print it. Forward only this helper's
 // bounded structural projection, including on timed-out attempts; never forward arbitrary output.
 export default class BrowserDiagnosticReporter {
   onTestEnd(_test, result) {
     for (const line of result.stdout.map(String).join("").split("\n")) {
+      if (line.startsWith(archiveMarker)) {
+        const safe = archiveDiagnostic(line);
+        if (safe) console.log(archiveMarker + JSON.stringify(safe));
+        continue;
+      }
       if (!line.startsWith(marker) || line.length > 2048) continue;
       let value;
       try { value = JSON.parse(line.slice(marker.length)); } catch { continue; }
