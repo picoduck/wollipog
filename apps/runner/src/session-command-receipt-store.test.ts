@@ -254,6 +254,38 @@ test("malformed envelopes and mismatched digests fail closed without creating a 
   }
 });
 
+test("malformed persisted command receipts refuse a claim without changing the journal", async (t) => {
+  for (const contents of ["{", "{}"]) {
+    await t.test(`persisted receipt ${contents}`, () => {
+      const root = mkdtempSync(join(tmpdir(), "wollipog-session-command-malformed-receipt-"));
+      try {
+        const envelope = message();
+        const digest = createHash("sha256").update(envelope.invocationId, "utf8").digest("hex");
+        const directory = join(root, digest.slice(0, 2));
+        mkdirSync(directory, { recursive: true });
+        const record = join(directory, `${digest}.json`);
+        writeFileSync(record, contents, "utf8");
+        const before = readFileSync(record);
+        const store = new SessionCommandReceiptStore(root, { ownerId: "runner-a", now: () => 1 });
+
+        assert.doesNotThrow(() => {
+          const claimed = store.claim(envelope);
+          assert.equal(claimed.kind, "conflict");
+          assert.equal(claimed.receipt.code, "INVALID_COMMAND");
+          assert.equal(
+            claimed.receipt.error,
+            "session command receipt is malformed; refusing to overwrite its identity",
+          );
+          assert.equal("handle" in claimed, false);
+        });
+        assert.deepEqual(readFileSync(record), before);
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    });
+  }
+});
+
 test("periodic recovery and expiry use the startup metadata index instead of rescanning bulk history", () => {
   const root = mkdtempSync(join(tmpdir(), "wollipog-session-command-index-"));
   let now = 1;
