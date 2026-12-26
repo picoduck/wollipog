@@ -1,9 +1,24 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { register } from "node:module";
 import React, { act, useRef } from "react";
 import { createRoot } from "react-dom/client";
 import { Window } from "happy-dom";
-import { MeasuredVirtualList, VirtualMeasurementCommitTestProvider } from "./MeasuredVirtualList.js";
+import type { Virtualizer } from "@tanstack/react-virtual";
+
+// Node 22-compatible module hook: retain the real hook and expose only its returned instance.
+register(`data:text/javascript,${encodeURIComponent(`
+export async function resolve(specifier, context, nextResolve) {
+  const resolved = await nextResolve(specifier, context);
+  if (specifier !== "@tanstack/react-virtual") return resolved;
+  const source = 'export * from ' + JSON.stringify(resolved.url) + '; import {useVirtualizer as real} from '
+    + JSON.stringify(resolved.url) + '; export function useVirtualizer(options) { const instance = real(options); '
+    + 'globalThis[Symbol.for("migration-virtualizer")] = instance; return instance; }';
+  return {url: 'data:text/javascript,' + encodeURIComponent(source), shortCircuit: true};
+}
+`)}`, import.meta.url);
+const { MeasuredVirtualList, VirtualMeasurementCommitTestProvider } = await import("./MeasuredVirtualList.js");
+const currentVirtualizer = () => (globalThis as unknown as Record<symbol, Virtualizer<Element, Element>>)[Symbol.for("migration-virtualizer")]!;
 
 const domWindow = new Window({ url: "http://localhost/" });
 for (const [name, value] of Object.entries({
@@ -170,6 +185,102 @@ function BreakpointFixture({ shape }: { shape: "phone" | "desktop" }) {
     </div>
   );
 }
+
+// Observe the real TanStack instance without replacing its measurements or scrolling.
+test("3.15 mount resets a reused scroll host instead of adopting its old offset", async () => {
+  function Fixture({ generation }: { generation: number }) {
+    const scrollRef = useRef<HTMLDivElement>(null);
+    return <div ref={(node) => { scrollRef.current = node; if (node) node.scrollTop = 455; }}
+      data-testid="breakpoint-reader">
+      <MeasuredVirtualList key={generation} items={BREAKPOINT_ROWS} getKey={(item) => item}
+        renderItem={(item) => item} scrollRef={scrollRef} estimateSize={() => 98} overscan={0}
+        preserveAnchor={false} />
+    </div>;
+  }
+  const container = document.createElement("div");
+  document.body.append(container);
+  const root = createRoot(container);
+  try {
+    for (const generation of [0, 1]) {
+      await act(async () => root.render(<Fixture generation={generation} />));
+      const mounted = currentVirtualizer();
+      assert.equal(mounted.options.initialOffset, 0, "mount explicitly opts out of host restoration");
+      assert.equal(mounted.getVirtualItems()[0]?.index, 0, "a reused host starts its new list at row zero");
+    }
+  } finally {
+    await act(async () => root.unmount());
+    container.remove();
+  }
+});
+
+test("3.15 resize compensation follows width ownership and releases a missing row", async (t) => {
+  const frames = new Map<number, FrameRequestCallback>();
+  let nextFrame = 0;
+  const schedule = (callback: FrameRequestCallback) => { frames.set(++nextFrame, callback); return nextFrame; };
+  const cancel = (id: number) => { frames.delete(id); };
+  t.mock.method(globalThis, "requestAnimationFrame", schedule);
+  t.mock.method(globalThis, "cancelAnimationFrame", cancel);
+  t.mock.method(domWindow, "requestAnimationFrame", schedule as never);
+  t.mock.method(domWindow, "cancelAnimationFrame", cancel as never);
+  const runFrame = async () => await act(async () => {
+    for (const [id, callback] of [...frames]) if (frames.delete(id)) callback(0);
+  });
+  let resizeViewport: (() => void) | undefined;
+  const OriginalObserver = globalThis.ResizeObserver;
+  globalThis.ResizeObserver = class extends OriginalObserver {
+    constructor(private readonly callback: ResizeObserverCallback) { super(callback); }
+    observe(target: Element) {
+      if (target.matches("[data-testid='breakpoint-reader']")) resizeViewport = () => this.callback([], this);
+    }
+  };
+  function Fixture({ items }: { items: string[] }) {
+    const scrollRef = useRef<HTMLDivElement>(null);
+    return <div ref={scrollRef} data-testid="breakpoint-reader">
+      <MeasuredVirtualList items={items} getKey={(item) => item} renderItem={(item) => item}
+        scrollRef={scrollRef} estimateSize={() => 98} overscan={6} preserveAnchor />
+    </div>;
+  }
+  const container = document.createElement("div");
+  document.body.append(container);
+  const root = createRoot(container);
+  try {
+    Object.assign(breakpointGeometry, { width: 390, rowHeight: 98, viewportHeight: 637, rowShift: 0 });
+    await act(async () => root.render(<Fixture items={BREAKPOINT_ROWS} />));
+    for (let i = 0; i < 20 && frames.size; i++) await runFrame();
+    const reader = container.querySelector<HTMLElement>("[data-testid='breakpoint-reader']")!;
+    reader.scrollTop = 300;
+    await act(async () => reader.dispatchEvent(new domWindow.Event("scroll") as never));
+    assert.ok(resizeViewport);
+    const instance = currentVirtualizer();
+    const compensates = () => instance.shouldAdjustScrollPositionOnItemSizeChange!(instance.getVirtualItems()[0]!, 20, instance);
+    assert.equal(compensates(), true, "without an anchor an above-viewport resize compensates");
+    breakpointGeometry.width = 500;
+    await act(async () => resizeViewport!());
+    // Release generic ownership through an observed offset change, without reader input (which
+    // cancels width ownership too). The width owner still corrects its mounted row.
+    reader.scrollTop += 1;
+    await act(async () => root.render(<Fixture items={BREAKPOINT_ROWS} />));
+    assert.equal(compensates(), false, "the independent width owner prevents double compensation");
+    // A stream removes the width anchor's logical row before its eight-frame window closes.
+    const remaining = BREAKPOINT_ROWS.filter((key) => key !== "row-2");
+    await act(async () => root.render(<Fixture items={remaining} />));
+    reader.scrollTop += 1;
+    await act(async () => root.render(<Fixture items={remaining} />));
+    assert.ok(!reader.querySelector("[data-virtual-key='row-2']"), "the width anchor row unmounted");
+    assert.equal(compensates(), true, "a missing width row cannot own compensation it cannot perform");
+    const offset = instance.scrollOffset!;
+    const size = instance.getVirtualItems()[0]!.size;
+    await act(async () => instance.resizeItem(0, size + 20));
+    assert.equal(reader.scrollTop, offset + 20, "TanStack applies the missing owner's 20px compensation");
+    for (let i = 0; i < 20 && frames.size; i++) await runFrame();
+    assert.equal(compensates(), true, "suppression does not stick after the settle window");
+  } finally {
+    await act(async () => root.unmount());
+    container.remove();
+    Object.assign(breakpointGeometry, { width: 390, rowHeight: 98, viewportHeight: 637, rowShift: 0 });
+    globalThis.ResizeObserver = OriginalObserver;
+  }
+});
 
 test("a nonzero initial list offset does not call flushSync from the passive setup effect", async () => {
   const container = domWindow.document.createElement("div") as unknown as HTMLDivElement;

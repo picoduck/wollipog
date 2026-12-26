@@ -626,7 +626,12 @@ function VirtualList<T>({
     const scrollOffset = instance.scrollOffset ?? 0;
     // The width-settle anchor can outlive the generic anchor; both own the reflow, so a
     // library resize adjustment in either window would compensate the same rows twice.
-    const anchorPending = pendingAnchorRef.current != null || widthAnchorRef.current != null;
+    // A removed width row cannot correct its offset. Match the layout effect's mounted-owner
+    // condition so its stale settle reference does not suppress the library's fallback.
+    const widthAnchor = preserveAnchorRef.current ? widthAnchorRef.current : null;
+    const mountedWidthAnchor = widthAnchor != null && [...(rootRef.current?.querySelectorAll<HTMLElement>("[data-virtual-row]") ?? [])]
+      .some((row) => row.dataset.virtualKey === widthAnchor.key);
+    const anchorPending = pendingAnchorRef.current != null || mountedWidthAnchor;
     resizeCommitRef.current = !measuringInCommitRef.current;
     return shouldAdjustVirtualScrollForResize({
       itemStart: item.start,
