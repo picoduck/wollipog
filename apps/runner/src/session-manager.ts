@@ -26615,6 +26615,11 @@ export class SessionManager {
       // now; the retry timer armed while this one was in flight is only a fallback.
       this.cancelBackgroundContinuationTimer(sessionId);
       this.scheduleBackgroundContinuation(sessionId);
+    } else if (!updated?.backgroundJobs?.some(owesBackgroundContinuation)) {
+      // A fallback armed while this prompt was preparing no longer owns any work. Leaving it
+      // here would suppress the immediate wake for a later batch until that old retry fires.
+      // Keep a genuine failed/held continuation's backoff when its result is still owed.
+      this.cancelBackgroundContinuationTimer(sessionId);
     }
     if (!updated?.backgroundWorkState) this.resumeDeferredHandoff(sessionId);
   }
