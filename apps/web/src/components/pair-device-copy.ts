@@ -36,12 +36,17 @@ export function pairingBlockedCopy(reason: PairingBlocker, serverDetail?: string
           sentence: "Operators can set CONTROL_PLANE_PUBLIC_ORIGIN to the address other devices reach this computer at, such as an HTTPS proxy or Tailscale Serve, or set CONTROL_PLANE_HOST=0.0.0.0 to listen on every network.",
         },
       };
+    // A release install has no checkout to build, so the release bundle leads, as in the control
+    // plane's own MISSING_WEB_BUNDLE_REMEDY (apps/control-plane/src/web-dist.ts).
     case "not-web-served":
       return {
         title: "This Computer Isn't Serving Wollipog's Pages",
-        sentence: "Build Wollipog's web app on this computer, then create a new link.",
+        sentence: "Wollipog couldn't find or read its web app files on this computer. Fix that and restart Wollipog, then create a new link.",
         networkSettings: false,
-        details: { sentence: "Run this in the Wollipog checkout:", command: "pnpm --filter @wollipog/web build" },
+        details: {
+          sentence: "Set WOLLIPOG_WEB_DIST to the web/ directory extracted from the release's wollipog-web.tar.gz, or place that directory beside the packaged executable. In a source checkout, set it to the checkout's apps/web/dist directory after running the command below. If the files are already there, wollipog admin doctor names any directory the control plane couldn't read. Then restart the control plane.",
+          command: "pnpm --filter @wollipog/web build",
+        },
       };
     case "remote-access":
       return {
