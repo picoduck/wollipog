@@ -12,6 +12,7 @@ Since [RC5](https://github.com/picoduck/wollipog/releases/tag/v0.40.0-rc.5), you
 
 - Use **Rediscover Agents** on an online SSH Machine without reconnecting. If a Codex check times out, Wollipog keeps the last verified result for that installation while retrying.
 - Owners and admins can set a **Server Name** in **Settings → Network → Installed App** to tell installations apart on a phone. If the dashboard is missing or unreadable, **Pair Device** now points to the release web bundle and `WOLLIPOG_WEB_DIST`.
+- The Linux desktop app now uses [zbus 5.19.1](https://github.com/z-galaxy/zbus/releases/tag/zbus-5.19.1), which keeps reading D-Bus messages when it encounters an unknown header field or flag.
 
 ## Campaigns and Reviews
 
