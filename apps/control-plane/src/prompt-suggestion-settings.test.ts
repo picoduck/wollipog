@@ -21,7 +21,7 @@ type Frame = { type: string; sessionId?: string; requestId?: string; submissionI
   spec?: { sessionId: string; promptSuggestions?: boolean }; command?: { type: string }; session?: SessionView };
 
 /** One session of every kind, an automation's origin included, on one connected runner. */
-function harness(protocolVersion = PROTOCOL_VERSION, path = ":memory:") {
+function harness(protocolVersion = PROTOCOL_VERSION, path = ":memory:", steeringTimeoutMs?: number) {
   const db = ControlPlaneDb.open(path);
   const local = db.localIdentityContext();
   const principal: HumanPrincipal = { kind: "human", actorId: local.userId, ...local };
@@ -48,7 +48,7 @@ function harness(protocolVersion = PROTOCOL_VERSION, path = ":memory:") {
   const sent: Frame[] = [];
   const hub = new Hub(db);
   hub.attachRunner("r", { send: (data) => sent.push(JSON.parse(data) as Frame) }, protocolVersion);
-  const svc = new SessionsService(db, hub, { info() {}, warn() {}, error() {} });
+  const svc = new SessionsService(db, hub, { info() {}, warn() {}, error() {} }, undefined, steeringTimeoutMs);
   /** The frames a dashboard signed in as `viewer` receives. */
   const dashboard = (viewer: AuthPrincipal) => {
     const frames: Array<Frame & { sessions?: SessionView[] }> = [];
@@ -268,7 +268,7 @@ test("a steer or a provider command from a person qualifies an automation's sess
     const later = steer("steered", "two");
     answer("two", "rejected");
     await later;
-    assert.deepEqual(frames(), [on, "steer_session", "steer_session"], "nothing changes after the first");
+    assert.deepEqual(frames(), [on, "steer_session", on, "steer_session"], "each steer follows the current value");
     assert.equal(h.db.sessionPromptSuggestions("steered"), true, "a later rejection does not take back an earlier message");
 
     steerable("rejected");
@@ -316,6 +316,113 @@ test("a steer or a provider command from a person qualifies an automation's sess
     assert.equal(h.db.sessionPromptSuggestions("command"), true);
     assert.equal(command("unknown-command", "missing").ok, false);
     assert.equal(h.db.sessionPromptSuggestions("unknown-command"), false);
+  } finally { h.db.close(); }
+});
+
+test("a steer whose outcome arrives late settles whether its session qualifies", async () => {
+  const h = harness(PROTOCOL_VERSION, ":memory:", 5);
+  const late = (id: string, submissionId: string, disposition: SteerDisposition) => {
+    const frame = h.sent.find((m) => m.type === "steer_session" && m.submissionId === submissionId)!;
+    h.sent.length = 0;
+    assert.ok(h.svc.onSteerSessionResult("r", { type: "steer_session_result", requestId: frame.requestId!, submissionId,
+      sessionId: id, turnId: "turn-1", disposition, reason: disposition === "accepted" ? "accepted" : "stale_turn" }));
+    return h.sent.filter((m) => m.type === "set_session_prompt_suggestions" && m.sessionId === id).map((m) => m.enabled);
+  };
+  const timedOut = async (id: string, submissionId: string) => {
+    const result = await h.svc.steerFromHuman(id, { submissionId, turnId: "turn-1", text: "Look here first" });
+    assert.equal(result.data?.state, "uncertain");
+    assert.equal(h.db.sessionPromptSuggestions(id), true, "it may have arrived");
+  };
+  const steerable = (id: string) => {
+    h.automated(id);
+    h.db.raw().prepare("UPDATE sessions SET status='running' WHERE id=?").run(id);
+    h.hub.setSessionQueue(id, [], false, "turn-1");
+  };
+  try {
+    steerable("rejected"); await timedOut("rejected", "a");
+    assert.deepEqual(late("rejected", "a", "rejected"), [false], "the runner is told");
+    assert.equal(h.db.sessionPromptSuggestions("rejected"), false);
+
+    steerable("accepted"); await timedOut("accepted", "b");
+    assert.deepEqual(late("accepted", "b", "accepted"), []);
+    assert.equal(h.db.sessionPromptSuggestions("accepted"), true);
+
+    // Another message a person sent meanwhile keeps the session qualified.
+    steerable("prompted"); await timedOut("prompted", "c");
+    const steered = h.sent.find((m) => m.submissionId === "c")!;
+    assert.ok((await h.svc.promptFromHuman(h.principal, "prompted", "And this")).ok);
+    h.sent.push(steered);
+    assert.deepEqual(late("prompted", "c", "rejected"), []);
+    assert.equal(h.db.sessionPromptSuggestions("prompted"), true);
+    steerable("two-steers"); await timedOut("two-steers", "d"); await timedOut("two-steers", "e");
+    const second = h.sent.find((m) => m.submissionId === "e")!;
+    assert.deepEqual(late("two-steers", "d", "rejected"), []);
+    assert.equal(h.db.sessionPromptSuggestions("two-steers"), true, "the other one may have arrived");
+    h.sent.push(second);
+    assert.deepEqual(late("two-steers", "e", "rejected"), [false]);
+    assert.equal(h.db.sessionPromptSuggestions("two-steers"), false);
+
+    // An agent's steer is nobody's message, whatever becomes of it.
+    steerable("agent");
+    await h.svc.steer("agent", { submissionId: "f", turnId: "turn-1", text: "From an agent" });
+    assert.deepEqual(late("agent", "f", "accepted"), []);
+    assert.equal(h.db.sessionPromptSuggestions("agent"), false);
+  } finally { h.db.close(); }
+});
+
+test("a provider command that waited for its runner arrives after the value it changed, and one never run does not count", async () => {
+  const h = harness();
+  const invocable = (id: string) => {
+    h.automated(id);
+    h.db.raw().prepare("UPDATE sessions SET agent_capabilities=? WHERE id=?").run(JSON.stringify({ slashCommands: [{ name: "compact",
+      description: "", source: "builtin", invocation: { id: "cmd", catalogRevision: "rev", executionMode: "passthrough" } }] }), id);
+  };
+  const invoke = (id: string) => {
+    const result = h.svc.invokeSessionCommandFromHuman(id, { submissionId: `${id}-1`, providerCommandId: "cmd", catalogRevision: "rev", argumentText: "" });
+    assert.ok(result.ok, result.error ?? "invoked");
+    return result.data!;
+  };
+  const receive = (id: string, state: "accepted" | "completed" | "rejected", revision: number) => {
+    const { invocationId, submissionId } = h.db.getSessionCommandInvocationBySubmission(id, `${id}-1`)!;
+    assert.ok(h.svc.onSessionCommandInvocationReceipt("r", { type: "session_command_invocation_update", invocationId, submissionId,
+      sessionId: id, state, revision }));
+  };
+  const values = (id: string) => h.sent.filter((m) => m.type === "set_session_prompt_suggestions" && m.sessionId === id).map((m) => m.enabled);
+  try {
+    for (const id of ["offline", "refused", "expired", "done"]) invocable(id);
+    const socket = { send: (data: string) => { h.sent.push(JSON.parse(data) as Frame); } };
+    h.hub.attachRunner("r", socket, PROTOCOL_VERSION);
+    h.hub.detachRunner("r", socket);
+    invoke("offline");
+    h.sent.length = 0;
+    h.hub.attachRunner("r", socket, PROTOCOL_VERSION);
+    // A reconnect replays waiting commands before it replays any setting.
+    assert.ok(h.svc.recoverPendingSessionCommands("r") > 0);
+    assert.deepEqual(h.sent.filter((m) => m.sessionId === "offline").map((m) => [m.type, m.enabled]),
+      [["set_session_prompt_suggestions", true], ["invoke_session_command", undefined]]);
+
+    invoke("refused");
+    receive("refused", "accepted", 1);
+    assert.equal(h.db.sessionPromptSuggestions("refused"), true);
+    h.sent.length = 0;
+    receive("refused", "rejected", 2);
+    assert.deepEqual(values("refused"), [false]);
+    assert.equal(h.db.sessionPromptSuggestions("refused"), false);
+
+    invoke("done");
+    receive("done", "completed", 1);
+    assert.deepEqual(h.db.raw().prepare("SELECT source FROM session_person_messages WHERE session_id='done'").all().map((row) => row.source), [""],
+      "one row is kept, however many messages follow");
+    h.db.pruneSessionCommandInvocations(Number.MAX_SAFE_INTEGER);
+    h.svc.maintainSessionCommands();
+    assert.equal(h.db.sessionPromptSuggestions("done"), true, "a finished command's own record can go");
+
+    h.hub.detachRunner("r", socket);
+    invoke("expired");
+    h.db.raw().prepare("UPDATE session_command_invocations SET expires_at=1 WHERE session_id='expired' AND state='pending'").run();
+    h.svc.maintainSessionCommands();
+    assert.equal(h.db.getSessionCommandInvocationBySubmission("expired", "expired-1")!.state, "rejected");
+    assert.equal(h.db.sessionPromptSuggestions("expired"), false, "it never left");
   } finally { h.db.close(); }
 });
 

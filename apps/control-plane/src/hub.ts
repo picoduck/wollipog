@@ -990,6 +990,12 @@ export class Hub {
         this.syncSessionProjectMemory(source);
       }
     }
+    if ((msg.type === "steer_session" || msg.type === "invoke_session_command") && typeof this.db.sessionRouting === "function") {
+      // Neither carries the Prompt Suggestions value, and a person's can be what turns it on (#5536).
+      // Sent right ahead of it, a replay after a reconnect included, it reaches the turn in time.
+      const target = this.db.sessionRouting(msg.sessionId);
+      if (target?.runnerId === runnerId) this.syncSessionPromptSuggestions({ id: msg.sessionId, runnerId });
+    }
     msg = this.withPromptSuggestionSetting(runnerId,
       this.withAgentQuestions(runnerId, this.withArtifactUploads(runnerId, this.withProjectMemory(runnerId, msg))));
     const socket = this.runnerSockets.get(runnerId);

@@ -3283,11 +3283,14 @@ CREATE TABLE IF NOT EXISTS prompt_suggestion_settings (
   FOREIGN KEY (user_id) REFERENCES identity_users(user_id) ON DELETE CASCADE
 );
 
--- When a signed-in person first wrote in a session (#5536): what makes a session an automation
--- created eligible for prompt suggestions. Recorded before their message is delivered.
+-- That a signed-in person wrote in a session (#5536): what makes a session an automation created
+-- eligible for prompt suggestions. Recorded before their message is delivered. source is empty once
+-- one was delivered; until then a steer or a provider command has a row of its own.
 CREATE TABLE IF NOT EXISTS session_person_messages (
-  session_id TEXT PRIMARY KEY,
-  first_at INTEGER NOT NULL,
+  session_id TEXT NOT NULL,
+  source TEXT NOT NULL,
+  recorded_at INTEGER NOT NULL,
+  PRIMARY KEY (session_id, source),
   FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
 );
 
@@ -3546,6 +3549,9 @@ function isSqliteConstraintError(error: unknown): boolean {
   const code = (error as { errcode?: unknown } | null)?.errcode;
   return typeof code === "number" && (code & 0xff) === 19;
 }
+
+/** A person's steer or provider command, by its submission id (#5536). */
+export type PersonMessageSource = `steer:${string}` | `command:${string}`;
 
 type PrepareStatement = (sql: string) => ReturnType<DatabaseSync["prepare"]>;
 
@@ -13805,15 +13811,38 @@ export class ControlPlaneDb {
       ON CONFLICT(user_id) DO UPDATE SET enabled=excluded.enabled`).run(userId, enabled ? 1 : 0);
   }
 
-  /** Records that a signed-in person wrote in this session; true when it is their first message. */
-  recordPersonMessage(sessionId: string, now: number): boolean {
-    return this.stmt(`INSERT OR IGNORE INTO session_person_messages (session_id, first_at)
-      SELECT id, ? FROM sessions WHERE id=?`).run(now, sessionId).changes > 0;
+  /** Records that a signed-in person is writing in this session, before their message is delivered.
+   * A steer or a provider command passes its `source`, whose outcome `settlePersonMessages` reads;
+   * it needs no row once an earlier message was delivered. False when nothing was added. */
+  recordPersonMessage(sessionId: string, now: number, source: PersonMessageSource | "" = ""): boolean {
+    return this.stmt(`INSERT OR IGNORE INTO session_person_messages (session_id, source, recorded_at)
+      SELECT id, ?, ? FROM sessions WHERE id=?
+        AND NOT EXISTS (SELECT 1 FROM session_person_messages WHERE session_id=sessions.id AND source='')`)
+      .run(source, now, sessionId).changes > 0;
   }
 
-  /** Undoes a first `recordPersonMessage` whose message was refused, so it was never written. */
-  forgetPersonMessage(sessionId: string): void {
-    this.stmt("DELETE FROM session_person_messages WHERE session_id=?").run(sessionId);
+  /** Undoes a `recordPersonMessage` whose message was refused, so it was never written. */
+  forgetPersonMessage(sessionId: string, source: PersonMessageSource | "" = ""): void {
+    this.stmt("DELETE FROM session_person_messages WHERE session_id=? AND source=?").run(sessionId, source);
+  }
+
+  /** Applies what became of a person's steers and provider commands, which can be known long after
+   * they were sent. A delivered one qualifies the session for good, a rejected one was never written,
+   * and an uncertain one keeps counting until a later receipt settles it. True when a rejection left
+   * the session without any message from a person. */
+  settlePersonMessages(sessionId: string): boolean {
+    const outcome = (steer: string, command: string) => `(
+      EXISTS (SELECT 1 FROM session_steering_attempts steer WHERE steer.session_id=person.session_id
+        AND person.source='steer:' || steer.submission_id AND steer.disposition IN (${steer}))
+      OR EXISTS (SELECT 1 FROM session_command_invocations command WHERE command.session_id=person.session_id
+        AND person.source='command:' || command.submission_id AND command.state IN (${command})))`;
+    this.stmt(`INSERT OR IGNORE INTO session_person_messages (session_id, source, recorded_at)
+      SELECT person.session_id, '', person.recorded_at FROM session_person_messages person
+        WHERE person.session_id=? AND person.source<>'' AND ${outcome("'accepted','converted_to_queue'", "'completed'")} LIMIT 1`).run(sessionId);
+    const removed = this.stmt(`DELETE FROM session_person_messages AS person WHERE person.session_id=? AND person.source<>''
+      AND (EXISTS (SELECT 1 FROM session_person_messages delivered WHERE delivered.session_id=person.session_id AND delivered.source='')
+        OR ${outcome("'rejected'", "'rejected'")})`).run(sessionId).changes > 0;
+    return removed && this.stmt("SELECT 1 FROM session_person_messages WHERE session_id=?").get(sessionId) === undefined;
   }
 
   /** Whether a session's runner may offer prompt suggestions (#5536): its governing user (the one who
