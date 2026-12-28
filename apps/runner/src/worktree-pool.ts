@@ -3,7 +3,7 @@
  *
  * Security & isolation invariants:
  * - Lives under `<dataDir>/worktree-pool/<repoKey>/<slotId>`, completely outside `<dataDir>/worktrees/`,
- *   `SessionStore`, `WorktreeCleanupJournal`, and `indexedWorktreeProtections`.
+ *   `SessionStore`, `WorktreeCleanupJournal`, and `WorktreeGuardInventory`.
  * - Strictly one-way: slots are created detached in the background, NEVER run `.wollipog.json` setup
  *   hooks, are NEVER exposed to any session or provider prior to claim, and are NEVER returned to the
  *   pool after claim.

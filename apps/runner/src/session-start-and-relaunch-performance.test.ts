@@ -100,7 +100,7 @@ test("resolveNative fast-paths PATH hits without spawning a login shell", {
   assert.equal(shellSpawns.length, 0, "resolveNative must not spawn /bin/sh -lc when PATH already matches");
 });
 
-test("SessionStore.registrationSnapshots reads each session once and listSessionIds skips meta.json reads", (t) => {
+test("SessionStore.registrationSnapshots reads each session once", (t) => {
   const root = mkdtempSync(join(tmpdir(), "wollipog-store-perf-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const store = new SessionStore(root);
@@ -109,10 +109,6 @@ test("SessionStore.registrationSnapshots reads each session once and listSession
   }
 
   const readSpy = t.mock.method(store, "readMeta");
-  const ids = store.listSessionIds();
-  assert.equal(ids.length, 15);
-  assert.equal(readSpy.mock.callCount(), 0, "listSessionIds must not read meta.json");
-
   const snaps = store.registrationSnapshots();
   assert.equal(snaps.length, 15);
   assert.equal(readSpy.mock.callCount(), 15, "registrationSnapshots must read each session once, not twice");

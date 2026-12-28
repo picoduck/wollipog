@@ -2103,6 +2103,7 @@ export class SessionStore {
     this.backgroundFlushPreferences.delete(meta.sessionId);
     this.setMetaCache(meta.sessionId, meta, this.statKey(p) ?? "", Buffer.byteLength(serialized));
     this.evictOverLimitCaches();
+    this.sessionFileObserver?.written(meta);
     return meta;
   }
 
@@ -3229,6 +3230,17 @@ export class SessionStore {
       }
     }
     return next;
+  }
+
+  private sessionFileObserver?: { written(meta: SessionMeta): void; removed(sessionId: string): void };
+
+  /**
+   * One runner-owned observer of every session row this store creates, rewrites or removes, whoever
+   * asked for it. Writes deferred by `patchMeta` (`LAZY_META_KEYS`, `PREFERENCE_META_KEYS`) may never
+   * be reported. The observer must not throw, and must not write to the store.
+   */
+  observeSessionFiles(observer: { written(meta: SessionMeta): void; removed(sessionId: string): void }): void {
+    this.sessionFileObserver = observer;
   }
 
   private metaPatchObserver?: (meta: SessionMeta, patch: Partial<SessionMeta>, previous: SessionMeta) => void;
@@ -4880,11 +4892,6 @@ export class SessionStore {
     }
   }
 
-  /** Return all non-deleted session directory ids without reading or parsing meta.json files. */
-  listSessionIds(): string[] {
-    return this.sessionDirectoryIds().filter((id) => !this.isDeleted(id));
-  }
-
   /** Stream every persisted session's metadata without holding the full dataset in one array. */
   forEachSessionMeta(visit: (meta: SessionMeta) => void): void {
     this.withReconcilePass(1, () => {
@@ -5037,6 +5044,8 @@ export class SessionStore {
     } catch {
       /* ignore */
     }
+    // A row that could not be removed is still a stored session.
+    if (!this.has(id)) this.sessionFileObserver?.removed(id);
   }
 
   /* ---- per-session writer lock: only the holder drives turns (appends events) ---- */
