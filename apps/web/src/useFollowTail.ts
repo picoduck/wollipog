@@ -65,6 +65,9 @@ export interface UseFollowTailOptions {
   openingAnchor?: VirtualScrollAnchor | null;
   /** A frozen read-local window cannot follow live activity in another coordinate space. */
   allowFollowing?: boolean;
+  /** False while newer activity is not loaded: the end of those rows is not the latest message, so
+   * scrolling there keeps the reader where they are. `follow` still returns to the latest one. */
+  resumeAtBottom?: boolean;
 }
 
 export interface FollowTailApi {
@@ -217,6 +220,7 @@ export function useFollowTail({
   rowGeneration,
   openingAnchor,
   allowFollowing = true,
+  resumeAtBottom = true,
 }: UseFollowTailOptions): FollowTailApi {
   const initialKey = snapshotKey(persistenceScope, sessionId);
   const initialSnapshotRef = useRef<FollowTailSnapshot | undefined>(undefined);
@@ -229,6 +233,8 @@ export function useFollowTail({
   const activeKeyRef = useRef(initialKey);
   const rowsRef = useRef<readonly FollowTailRow[]>([]);
   rowsRef.current = rows ?? [];
+  const resumeAtBottomRef = useRef(resumeAtBottom);
+  resumeAtBottomRef.current = resumeAtBottom;
   /** The newest row id when the reader left the tail; null while following or not yet known. */
   const detachBaselineRef = useRef<number | null>(null);
   const rowGenerationRef = useRef(rowGeneration);
@@ -398,7 +404,7 @@ export function useFollowTail({
     const direction = ownership.direction;
     cancelProgrammaticScroll();
     const element = scrollRef.current;
-    if (direction === "next" && element && stateRef.current !== "following" &&
+    if (direction === "next" && resumeAtBottomRef.current && element && stateRef.current !== "following" &&
         isAtFollowTailBottom(element, FOLLOW_TAIL_RESUME_THRESHOLD_PX)) {
       transition("resume");
     }
@@ -593,7 +599,7 @@ export function useFollowTail({
       // technology, a reading key's scrollBy — resumes exactly as a bare scroll always has,
       // including mid-stream: content growth predicts an UNCHANGED scrollTop, so a genuine
       // downward landing deviates from the prediction even when geometry moved in the same turn.
-      if (!layoutOwned && isAtFollowTailBottom(element, FOLLOW_TAIL_RESUME_THRESHOLD_PX)) {
+      if (!layoutOwned && resumeAtBottomRef.current && isAtFollowTailBottom(element, FOLLOW_TAIL_RESUME_THRESHOLD_PX)) {
         transition("resume");
       }
       return;
