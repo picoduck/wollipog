@@ -948,7 +948,10 @@ export class Hub {
     if (!session || session.runnerId !== runnerId) return msg;
     const promptSuggestions = this.db.sessionPromptSuggestions(sessionId);
     if (msg.type === "durable_session_command") return { ...msg, promptSuggestions };
-    if (msg.type === "start_session") return { ...msg, spec: { ...msg.spec, promptSuggestions } };
+    if (msg.type === "start_session") {
+      // A side chat starts before its relationship is recorded, so its launch says so itself.
+      return { ...msg, spec: { ...msg.spec, promptSuggestions: promptSuggestions && msg.spec.promptSuggestions !== false } };
+    }
     if (msg.type === "prompt_session") return { ...msg, promptSuggestions };
     return msg;
   }
@@ -2379,13 +2382,16 @@ export class Hub {
 
   /** Overlay the next message a session's runner currently suggests (#5536), for dashboards only: every
    * other reader of `withQueue` never sees one. Shown only while the session is idle with nothing
-   * waiting, so a suggestion its runner has yet to withdraw is already gone here. Which dashboards
-   * may see it is decided per viewer, by `withSessionCommandPermissions`. */
+   * waiting, so a suggestion its runner has yet to withdraw is already gone here. A prompt that failed
+   * or whose delivery is uncertain waits for nothing: its card stays until someone dismisses it. Which
+   * dashboards may see a suggestion is decided per viewer, by `withSessionCommandPermissions`. */
   withPromptSuggestion(session: SessionView): SessionView {
     const held = this.promptSuggestions.get(session.id);
     if (!held || held.runnerId !== session.runnerId || !this.isRunnerOnline(session.runnerId) ||
         session.projection === "summary" || session.archived || session.status !== "idle" || session.pendingApproval ||
-        session.queued?.length || session.pendingPrompts?.length || !this.db.sessionPromptSuggestions(session.id)) {
+        session.queued?.some((prompt) => !isTerminalDurableDeliveryState(prompt.durableDeliveryState)) ||
+        session.pendingPrompts?.some((prompt) => prompt.state !== "failed" && prompt.state !== "uncertain") ||
+        !this.db.sessionPromptSuggestions(session.id)) {
       return session;
     }
     return { ...session, promptSuggestion: held.suggestion };

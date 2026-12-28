@@ -847,7 +847,12 @@ interface SteeringOperation {
 }
 
 /** The stored preferences a start found on arrival, to tell a save made while it waited from them. */
-type ReceivedPreferences = Pick<SessionMeta, "agentQuestions" | "promptSuggestions">;
+type ReceivedPreferences = Pick<SessionMeta, "agentQuestions"> & {
+  sessionId: string;
+  /** The last Prompt Suggestions save that arrived while this start waited, even one that matched the
+   * stored value or found no stored session yet (#5536). It is newer than the command's value. */
+  savedPromptSuggestions?: boolean;
+};
 
 interface ActiveSession {
   /** A fresh ACP conversation this launch creates: the folder it is created in and, when it replaces
@@ -927,10 +932,8 @@ interface ActiveSession {
    * older turn finishes cleanup, the older turn must not be treated as live or restore
    * `lastNormallyCompletedTurnId` (#4905). */
   activeTurnSupersededByProviderWakeup?: boolean;
-  /** The settled turn a prompt suggestion may still belong to (#5536). Set as soon as the provider
-   * settles it, while its diff is still being recorded, and cleared with `lastNormallyCompletedTurnId`. */
-  suggestionTurnId?: string;
-  /** The provider's suggested next message after `suggestionTurnId`. Only ever in memory. */
+  /** The provider's suggested next message after the turn it names (#5536): the current turn, whose
+   * diff may still be being recorded, or `lastNormallyCompletedTurnId`. Only ever in memory. */
   promptSuggestion?: PromptSuggestion;
   /** Managed jobs owned by the currently dequeued runner continuation. */
   currentBackgroundJobIds?: string[];
@@ -1937,6 +1940,8 @@ export class SessionManager {
    * starting a turn (#3100). Any other outcome, an uncertain failure included, clears it. Scoped like
    * the hold, so a provider exit between two rejections does not hide the pattern. */
   private readonly lastProviderRejections = new Map<string, string>();
+  /** Starts under way, so a save that arrives while one waits is not lost to its command's older value. */
+  private readonly waitingStarts = new Set<ReceivedPreferences>();
   /** Prompts received after a session was materialized but before capacity admission. They must
    * join the original launch instead of starting a competing resume generation. Durable command
    * lifecycles make this in-memory FIFO recoverable after a runner restart. */
@@ -9132,11 +9137,13 @@ export class SessionManager {
     durable?: DurableCommandLifecycle,
     onMaterialized?: (ready: boolean) => void,
   ): Promise<boolean> {
-    // #5197, #5536: the stored Agent Questions and Prompt Suggestions values when this start arrived, read before any wait
+    // #5197: the stored Agent Questions value when this start arrived, read before any wait
     // (checkpoint cleanup, the old provider's close, a worktree operation). A save that commits
     // during those waits changes the stored value and is newer than the command's stamped value.
+    // A Prompt Suggestions save (#5536) is recorded on `received` itself instead.
     const stored = this.store.readMeta(spec.sessionId);
-    const received: ReceivedPreferences = { agentQuestions: stored?.agentQuestions, promptSuggestions: stored?.promptSuggestions };
+    const received: ReceivedPreferences = { sessionId: spec.sessionId, agentQuestions: stored?.agentQuestions };
+    this.waitingStarts.add(received);
     const recovery = pendingRequests(this.store.readMeta(spec.sessionId)?.pendingApproval)
       .find((request) => request.kind === "runner_recovery");
     const previousGeneration = this.latestLaunchGenerations.get(spec.sessionId);
@@ -9146,6 +9153,7 @@ export class SessionManager {
       return started = await this.startAttempt(spec, initialPrompt, initialImages, durable, onMaterialized,
         (generation) => { recoveryGeneration = generation; }, received);
     } finally {
+      this.waitingStarts.delete(received);
       const current = this.store.readMeta(spec.sessionId);
       if (!started && recovery && current && !this.shuttingDown && !this.active.has(spec.sessionId) &&
           this.latestLaunchGenerations.get(spec.sessionId) === (recoveryGeneration ?? previousGeneration) &&
@@ -9806,10 +9814,6 @@ export class SessionManager {
         // #5197: an Agent Questions save that committed while this start waited is newer than the
         // command's value; a block delivered meanwhile is still in a retained conversation.
         if (latest.agentQuestions && latest.agentQuestions !== received?.agentQuestions) meta.agentQuestions = latest.agentQuestions;
-        // The same holds for a Prompt Suggestions save (#5536), including one that turned them off.
-        if (latest.promptSuggestions !== undefined && latest.promptSuggestions !== received?.promptSuggestions) {
-          meta.promptSuggestions = latest.promptSuggestions;
-        }
         if (latest.questionGuidanceDelivered) meta.questionGuidanceDelivered = true;
         // Price/repair frames can commit while Restart waits for this serialized transition.
         // Bind the replacement row to the latest lifetime baseline and generation, not its preview.
@@ -9873,6 +9877,7 @@ export class SessionManager {
       // supersedes us before this callback preserves the adopted Pi row and copy; after this write,
       // later launches see cleanup-pending state rather than inheriting a directory we may remove.
       const existed = this.store.has(spec.sessionId);
+      if (received?.savedPromptSuggestions !== undefined) meta.promptSuggestions = received.savedPromptSuggestions;
       if (!existed && meta.driver === "claude-code" && meta.claudeUsageCheckpointSeq === undefined) {
         meta.claudeUsageCheckpointSeq = 0;
       }
@@ -12539,7 +12544,8 @@ export class SessionManager {
           this.onProviderInitiatedTurn(sessionId, client, state, turnId);
         },
         promptSuggestionsEnabled: () => this.promptSuggestionsEnabled(sessionId),
-        onPromptSuggestion: (text) => this.onPromptSuggestion(sessionId, client, text),
+        promptSuggestionTurn: () => this.promptSuggestionTurn(sessionId, client),
+        onPromptSuggestion: (text, turnId) => this.onPromptSuggestion(sessionId, client, text, turnId),
         onSessionEstablished: (providerSessionId) => {
           const live = this.active.get(sessionId);
           if (!live || live.client !== client || live.launchGeneration !== launchGeneration) return;
@@ -15196,16 +15202,8 @@ export class SessionManager {
    * cancel, an interrupt, and a provider-initiated turn. */
   private forgetCompletedTurn(sessionId: string, entry: ActiveSession): void {
     entry.lastNormallyCompletedTurnId = undefined;
-    entry.suggestionTurnId = undefined;
     entry.promptSuggestion = undefined;
     this.syncPromptSuggestion(sessionId);
-  }
-
-  /** The runner's own turn settled at the provider, so a suggestion that arrives while its diff is
-   * recorded belongs to it, and to nothing once the next turn starts. Whether it completed normally
-   * is decided after the recording, and nothing is offered before that. */
-  private latchSuggestionTurn(entry: ActiveSession): void {
-    if (!entry.activeTurnSupersededByProviderWakeup) entry.suggestionTurnId = entry.activeTurnId;
   }
 
   private promptSuggestionsEnabled(sessionId: string): boolean {
@@ -15213,25 +15211,22 @@ export class SessionManager {
       runnerSupportsProtocol(this.controlPlaneProtocolVersion(), "promptSuggestions");
   }
 
-  private onPromptSuggestion(sessionId: string, client: Driver, value: string): void {
+  private promptSuggestionTurn(sessionId: string, client: Driver): string | undefined {
     const entry = this.active.get(sessionId);
-    if (!entry || entry.client !== client) return; // a replaced provider's late suggestion
+    if (!entry || entry.client !== client) return undefined; // a replaced provider
+    if (entry.providerInitiatedTurnActive) return entry.providerInitiatedTurnId;
+    return entry.activeTurnId ?? entry.lastNormallyCompletedTurnId;
+  }
+
+  private onPromptSuggestion(sessionId: string, client: Driver, value: string, turnId: string): void {
+    // Held while its turn is still being recorded: whether that turn completed normally is decided
+    // after the recording, and nothing is offered before that. Once the next turn starts, a
+    // suggestion for an older one names neither the current turn nor the last completed one.
+    if (!turnId || turnId !== this.promptSuggestionTurn(sessionId, client)) return;
     const text = normalizePromptSuggestion(value);
     if (!text) return;
-    const hold = (id: string) => {
-      entry.promptSuggestion = { id, text };
-      this.syncPromptSuggestion(sessionId);
-    };
-    if (entry.suggestionTurnId) return hold(entry.suggestionTurnId);
-    // A provider can report a turn's result and its suggestion in one read, before this manager's own
-    // continuation has seen that turn settle. Look once more after it has; any other suggestion that
-    // arrives during a turn, or between a dequeue and its submission, belongs to an older turn.
-    const settling = entry.providerInitiatedTurnActive ? entry.providerInitiatedTurnId
-      : entry.turnSubmittedToProvider || entry.sessionCommandProviderStarted ? entry.activeTurnId : undefined;
-    if (!settling) return;
-    setImmediate(() => {
-      if (this.active.get(sessionId) === entry && entry.client === client && entry.suggestionTurnId === settling) hold(settling);
-    });
+    this.active.get(sessionId)!.promptSuggestion = { id: turnId, text };
+    this.syncPromptSuggestion(sessionId);
   }
 
   /** The suggestion a dashboard may show now: its turn is the one that last completed normally, and
@@ -15241,7 +15236,9 @@ export class SessionManager {
     if (!entry?.promptSuggestion || entry.promptSuggestion.id !== entry.lastNormallyCompletedTurnId ||
         entry.running || entry.providerInitiatedTurnActive || entry.queue.length || this.reservedPromotions(entry).size ||
         entry.pendingWorktreeRebind || entry.pendingProviderAccountSwitch || entry.pendingLocationSwitch ||
-        !this.promptSuggestionsEnabled(sessionId)) return undefined;
+        !this.promptSuggestionsEnabled(sessionId) || this.projectMemoryChanged(sessionId, entry) ||
+        (!entry.retiredWorktreeRebindFailed && !this.retiredBindWaitsForLiveWork(sessionId, entry) &&
+          this.boundWorktreeRetired(sessionId, entry))) return undefined;
     const meta = this.store.readMeta(sessionId)!;
     return meta.status === "idle" && !pendingRequests(meta.pendingApproval).length ? entry.promptSuggestion : undefined;
   }
@@ -16251,6 +16248,11 @@ export class SessionManager {
     },
     options?: { priority?: "high" | "medium" | "normal" },
   ): void {
+    if (typeof update.promptSuggestions === "boolean") {
+      for (const start of this.waitingStarts) {
+        if (start.sessionId === sessionId) start.savedPromptSuggestions = update.promptSuggestions;
+      }
+    }
     const meta = this.store.readMeta(sessionId);
     if (!meta) return;
     const patch: Partial<SessionMeta> = {};
@@ -19775,7 +19777,6 @@ export class SessionManager {
       }
       entry.providerPromptSubmitted = false;
       if (entry.historyIntegrityFailure) return;
-      this.latchSuggestionTurn(entry);
       const rejectionHoldBlocker = this.trackProviderRejection(sessionId, entry, queued, stop, inputMayHaveBeenDelivered);
       this.captureAgentSessionId(sessionId, entry.client); // codex threadId becomes known after turn 1
       let continuationHoldBlocker: string | undefined;
@@ -20214,7 +20215,6 @@ export class SessionManager {
     try {
       const stop = await providerPromise;
       if (entry.historyIntegrityFailure) return;
-      this.latchSuggestionTurn(entry);
       this.captureAgentSessionId(sessionId, entry.client);
       if (this.active.get(sessionId) !== entry) {
         lifecycle.uncertain("session stopped while provider command execution was in progress");
@@ -27135,7 +27135,6 @@ export class SessionManager {
             !live.governanceTripped && !live.authenticationBlocked &&
             !live.historyIntegrityFailure && !live.historyQuarantined) {
           live.lastNormallyCompletedTurnId = turnId;
-          live.suggestionTurnId = turnId;
         }
         this.emitStatus(sessionId, hasSyncPending ? "input_required" : "idle");
         if (interrupted &&

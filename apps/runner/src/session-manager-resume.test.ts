@@ -8722,8 +8722,9 @@ test("a Prompt Suggestions value is kept across launches, false included, and a 
     assert.equal(value(), false, "a launch without a value keeps the stored one");
   } finally { h.manager.shutdownAll(); h.cleanup(); }
 
-  for (const saved of [false, true]) {
-    const waiting = harness({ promptSuggestions: !saved });
+  // The stored value may already equal the save: the command's older value must still not win.
+  for (const [saved, before] of [[false, true], [true, false], [false, false], [true, true]] as const) {
+    const waiting = harness({ promptSuggestions: before });
     let release!: () => void;
     const cleanup = new Promise<void>((resolve) => { release = resolve; });
     let reached!: () => void;
@@ -8741,8 +8742,31 @@ test("a Prompt Suggestions value is kept across launches, false included, and a 
       waiting.manager.applySyncedPreferences("resume-session", { promptSuggestions: saved });
       release();
       assert.equal(await start, true);
-      assert.equal(waiting.store.readMeta("resume-session")!.promptSuggestions, saved, `the save of ${saved} is newer than the command`);
+      assert.equal(waiting.store.readMeta("resume-session")!.promptSuggestions, saved, `the save of ${saved} over ${before} is newer than the command`);
       assert.equal(waiting.callbacks().promptSuggestionsEnabled!(), saved);
+      assert.equal(await waiting.manager.start({ ...launchSpec(waiting.root), promptSuggestions: !saved }), true);
+      assert.equal(waiting.store.readMeta("resume-session")!.promptSuggestions, !saved, "a later command is newer than that save");
     } finally { waiting.manager.shutdownAll(); waiting.cleanup(); }
   }
+});
+
+test("a Prompt Suggestions save that arrives before a new session is stored wins over its start (#5536)", async () => {
+  const h = harness({ driver: "acp", agentId: "qwen-code", agentSessionId: null });
+  const internals = h.manager as unknown as { runWorktreeOperation(id: string, run: () => Promise<unknown>): Promise<unknown> };
+  const operate = internals.runWorktreeOperation.bind(h.manager);
+  let saved = false;
+  internals.runWorktreeOperation = async (id, run) => {
+    if (id === "brand-new" && !saved) {
+      saved = true;
+      assert.equal(h.store.readMeta(id), null, "nothing is stored yet");
+      h.manager.applySyncedPreferences(id, { promptSuggestions: false });
+    }
+    return operate(id, run);
+  };
+  try {
+    assert.equal(await h.manager.start({ ...launchSpec(h.root), sessionId: "brand-new", driver: "acp", agentId: "qwen-code",
+      command: "qwen", promptSuggestions: true }), true);
+    assert.equal(saved, true);
+    assert.equal(h.store.readMeta("brand-new")!.promptSuggestions, false);
+  } finally { h.manager.shutdownAll(); h.cleanup(); }
 });

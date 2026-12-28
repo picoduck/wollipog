@@ -5242,17 +5242,15 @@ ownerSessionStatus.define("POST", "/api/sessions/:id/result/acknowledge", async 
 
 app.post("/api/sessions/:id/command-invocations", async (req, reply) => {
   const id = (req.params as { id: string }).id;
-  const result = svc.invokeSessionCommand(id, req.body as InvokeSessionCommandRequest);
-  if (result.ok && requestHuman(req)) svc.notePersonMessage(id);
-  return respond(reply, result);
+  const body = req.body as InvokeSessionCommandRequest;
+  return respond(reply, requestHuman(req) ? svc.invokeSessionCommandFromHuman(id, body) : svc.invokeSessionCommand(id, body));
 });
 
 app.post("/api/sessions/:id/steer", async (req, reply) => {
   const id = (req.params as { id: string }).id;
   const body = req.body as SteerRequest;
-  const result = await svc.steer(id, body);
   const human = requestHuman(req);
-  if (human && result.ok) svc.notePersonMessage(id);
+  const result = human ? await svc.steerFromHuman(id, body) : await svc.steer(id, body);
   if (human && result.ok && typeof body.reviewedResultRevision === "string" && body.reviewedResultRevision &&
       body.reviewedResultRevision.length <= 200 &&
       db.reviewSessionResultAfterSteering(id, human.userId, body.submissionId, body.reviewedResultRevision)) hub.sessionChangedById(id);

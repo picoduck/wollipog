@@ -5,10 +5,11 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { DatabaseSync } from "node:sqlite";
 import Fastify from "fastify";
-import { DEFAULT_ORCHESTRATOR_DEFAULTS, PROTOCOL_VERSION, RUNNER_CAPABILITY_MIN_PROTOCOL, type SessionView } from "@wollipog/protocol";
+import { DEFAULT_ORCHESTRATOR_DEFAULTS, PROTOCOL_VERSION, RUNNER_CAPABILITY_MIN_PROTOCOL, type AgentCapabilities, type SessionView,
+  type SteerDisposition, type SteerRequest } from "@wollipog/protocol";
 import { ControlPlaneDb } from "./db.js";
 import { Hub } from "./hub.js";
-import type { AgentPrincipal, AuthPrincipal, HumanPrincipal } from "./identity.js";
+import { humanGlobalResourceAuthorizationError, mutationAuthorizationError, type AgentPrincipal, type AuthPrincipal, type HumanPrincipal } from "./identity.js";
 import { registerPromptSuggestionSettingsRoutes } from "./prompt-suggestion-settings-route.js";
 import { resolveOrchestratorCampaignPolicy } from "./orchestrator-settings.js";
 import { withSessionCommandPermissions } from "./session-command-permissions.js";
@@ -16,7 +17,7 @@ import { registerSessionLookupRoute } from "./session-lookup-route.js";
 import { SessionsService } from "./sessions.js";
 
 const SUPPORTED = RUNNER_CAPABILITY_MIN_PROTOCOL.promptSuggestions;
-type Frame = { type: string; sessionId?: string; enabled?: boolean; promptSuggestions?: boolean;
+type Frame = { type: string; sessionId?: string; requestId?: string; submissionId?: string; enabled?: boolean; promptSuggestions?: boolean;
   spec?: { sessionId: string; promptSuggestions?: boolean }; command?: { type: string }; session?: SessionView };
 
 /** One session of every kind, an automation's origin included, on one connected runner. */
@@ -25,7 +26,8 @@ function harness(protocolVersion = PROTOCOL_VERSION, path = ":memory:") {
   const local = db.localIdentityContext();
   const principal: HumanPrincipal = { kind: "human", actorId: local.userId, ...local };
   db.registerRunner({ runnerId: "r", hostname: "h", os: "linux", version: "1",
-    agents: [{ id: "a", name: "Claude", available: true, driver: "claude-code", command: "claude", args: [], env: {}, context: { kind: "native" } }],
+    agents: [{ id: "a", name: "Claude", available: true, driver: "claude-code", command: "claude", args: [], env: {}, context: { kind: "native" },
+      capabilities: { models: [], effortLevels: [], permissionModes: [], slashCommands: [], supportsSteering: true } as unknown as AgentCapabilities }],
     workspaces: [{ id: "ws", name: "Repo", path: "/repo" }] }, 500, protocolVersion);
   const create = (id: string, extra: Partial<Parameters<ControlPlaneDb["createSession"]>[0]> = {}) => {
     db.createSession({ id, runnerId: "r", workspaceId: "ws", agentId: "a", title: id, useWorktree: false,
@@ -80,6 +82,37 @@ test("Prompt Suggestions defaults on, including for an older database, and persi
     assert.throws(() => db.setPromptSuggestionsEnabled(user, "yes" as never), /invalid/);
     db.close();
   } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("every signed-in member reads and saves their own setting through the API's authorization gates", async () => {
+  const h = harness();
+  let principal: AuthPrincipal | null = null;
+  const app = Fastify();
+  // The two gates every request passes before its handler, in the order the server applies them.
+  app.addHook("onRequest", async (request, reply) => {
+    const route = request.routeOptions.url!;
+    const error = mutationAuthorizationError(request.method, route, principal) ??
+      (principal?.kind === "human" ? humanGlobalResourceAuthorizationError(request.method, route, principal) : null);
+    if (error) return reply.code(403).send({ error });
+  });
+  registerPromptSuggestionSettingsRoutes(app, h.db, h.hub, () => principal);
+  const url = "/api/prompt-suggestion-settings";
+  try {
+    for (const role of ["viewer", "operator", "admin", "owner"] as const) {
+      for (const organizationId of [h.local.organizationId, "org_shared"]) {
+        const userId = `usr_${role}_${organizationId}`;
+        h.db.createIdentityMember({ userId, displayName: role, organizationId: h.local.organizationId, role, now: 2 });
+        principal = { ...h.principal, actorId: userId, userId, organizationId, role, localBootstrap: false };
+        const saved = await app.inject({ method: "PUT", url, payload: { enabled: false } });
+        assert.equal(saved.statusCode, 200, `${role} in ${organizationId} saves: ${saved.body}`);
+        assert.deepEqual((await app.inject({ method: "GET", url })).json(), { enabled: false }, `${role} in ${organizationId} reads`);
+      }
+    }
+    assert.equal(h.db.promptSuggestionsEnabled(h.local.userId), true, "nobody else's choice changed");
+    principal = null;
+    assert.equal((await app.inject({ method: "PUT", url, payload: { enabled: false } })).statusCode, 403);
+    assert.equal((await app.inject({ method: "GET", url })).statusCode, 403);
+  } finally { await app.close(); h.db.close(); }
 });
 
 test("only a signed-in person reads and saves the setting, and a save reaches their sessions", async () => {
@@ -201,25 +234,106 @@ test("an automation's session starts qualifying with the first message a person 
     assert.equal(h.db.sessionPromptSuggestions("refused"), false);
     h.svc.prompt = prompt;
 
-    h.sent.length = 0;
-    h.svc.notePersonMessage("steered"); h.svc.notePersonMessage("steered");
-    assert.deepEqual(h.sent, [{ type: "set_session_prompt_suggestions", sessionId: "steered", enabled: true }]);
     h.db.setPromptSuggestionsEnabled(h.local.userId, false);
-    assert.equal(h.db.sessionPromptSuggestions("steered"), false, "the setting still governs it");
+    assert.equal(h.db.sessionPromptSuggestions("automation"), false, "the setting still governs it");
     assert.equal(h.db.recordPersonMessage("missing", 1), false);
   } finally { h.db.close(); }
 });
 
-test("a side chat's runner is corrected once its relationship is recorded", () => {
+test("a steer or a provider command from a person qualifies an automation's session before it is delivered, and a rejected steer does not", async () => {
   const h = harness();
-  h.create("parent");
-  try {
+  const frames = () => h.sent.filter((m) => m.type !== "set_session_project_memory").map((m) => m.type === "set_session_prompt_suggestions" ? `${m.type}:${m.enabled}` : m.type);
+  const steerable = (id: string) => {
+    h.automated(id);
+    h.db.raw().prepare("UPDATE sessions SET status='running' WHERE id=?").run(id);
+    h.hub.setSessionQueue(id, [], false, "turn-1");
     h.sent.length = 0;
-    const side = h.svc.createSideChat("parent");
-    assert.ok(side.ok, side.error ?? "side chat");
-    const id = side.data!.session.id;
-    assert.deepEqual(h.sent.filter((m) => m.type === "set_session_prompt_suggestions" && m.sessionId === id).at(-1)?.enabled, false);
+  };
+  const steer = (id: string, submissionId: string, extra: Partial<SteerRequest> = { text: "Look here first" }) =>
+    h.svc.steerFromHuman(id, { submissionId, turnId: "turn-1", ...extra } as SteerRequest);
+  const answer = (submissionId: string, disposition: SteerDisposition) => {
+    const frame = h.sent.find((m) => m.type === "steer_session" && m.submissionId === submissionId);
+    assert.ok(frame, `${submissionId} reached the runner`);
+    assert.ok(h.svc.onSteerSessionResult("r", { type: "steer_session_result", requestId: frame.requestId!, submissionId,
+      sessionId: frame.sessionId!, turnId: "turn-1", disposition, reason: disposition === "accepted" ? "accepted" : "stale_turn" }));
+  };
+  const on = "set_session_prompt_suggestions:true", off = "set_session_prompt_suggestions:false";
+  try {
+    steerable("steered");
+    const accepted = steer("steered", "one");
+    assert.deepEqual(frames(), [on, "steer_session"], "the runner knows before the steer arrives");
+    answer("one", "accepted");
+    assert.ok((await accepted).ok);
+    assert.equal(h.db.sessionPromptSuggestions("steered"), true);
+    const later = steer("steered", "two");
+    answer("two", "rejected");
+    await later;
+    assert.deepEqual(frames(), [on, "steer_session", "steer_session"], "nothing changes after the first");
+    assert.equal(h.db.sessionPromptSuggestions("steered"), true, "a later rejection does not take back an earlier message");
+
+    steerable("rejected");
+    const rejected = steer("rejected", "three");
+    answer("three", "rejected");
+    assert.equal((await rejected).data?.state, "rejected");
+    assert.deepEqual(frames(), [on, "steer_session", off]);
+    assert.equal(h.db.sessionPromptSuggestions("rejected"), false);
+    assert.equal((await h.svc.steerFromHuman("rejected", { submissionId: "four", turnId: "another", text: "Hi" })).ok, false);
+    assert.equal(h.db.sessionPromptSuggestions("rejected"), false, "nor does one the server refuses");
+
+    // Two first messages at once: a rejection must not undo the one that got through, in either order.
+    for (const [id, first, second] of [["both-a", "rejected", "accepted"], ["both-b", "accepted", "rejected"]] as const) {
+      steerable(id);
+      const both = [steer(id, `${id}-1`), steer(id, `${id}-2`)];
+      answer(`${id}-1`, first); answer(`${id}-2`, second);
+      await Promise.all(both);
+      assert.equal(h.db.sessionPromptSuggestions(id), true, id);
+    }
+    steerable("both-rejected");
+    const both = [steer("both-rejected", "r1"), steer("both-rejected", "r2")];
+    answer("r1", "rejected"); answer("r2", "rejected");
+    await Promise.all(both);
+    assert.equal(h.db.sessionPromptSuggestions("both-rejected"), false);
+
+    // Sending an automation's queued message early writes nothing new.
+    steerable("promoted");
+    h.hub.setSessionQueue("promoted", [{ id: "q", text: "Scheduled work" }], false, "turn-1");
+    const promoted = steer("promoted", "five", { promotePromptId: "q" });
+    answer("five", "accepted");
+    assert.ok((await promoted).ok);
+    assert.equal(h.db.sessionPromptSuggestions("promoted"), false);
+
+    h.automated("command"); h.automated("unknown-command");
+    for (const id of ["command", "unknown-command"]) {
+      h.db.raw().prepare("UPDATE sessions SET agent_capabilities=? WHERE id=?").run(JSON.stringify({ slashCommands: [{ name: "compact",
+        description: "", source: "builtin", invocation: { id: "cmd", catalogRevision: "rev", executionMode: "passthrough" } }] }), id);
+    }
+    h.sent.length = 0;
+    const command = (id: string, providerCommandId: string) =>
+      h.svc.invokeSessionCommandFromHuman(id, { submissionId: "six", providerCommandId, catalogRevision: "rev", argumentText: "" });
+    const invoked = command("command", "cmd");
+    assert.ok(invoked.ok, invoked.error ?? "invoked");
+    assert.deepEqual(frames(), [on, "invoke_session_command"]);
+    assert.equal(h.db.sessionPromptSuggestions("command"), true);
+    assert.equal(command("unknown-command", "missing").ok, false);
+    assert.equal(h.db.sessionPromptSuggestions("unknown-command"), false);
   } finally { h.db.close(); }
+});
+
+test("a side chat's own launch says it offers no suggestions, before its relationship is recorded", () => {
+  for (const protocolVersion of [PROTOCOL_VERSION, SUPPORTED - 1]) {
+    const h = harness(protocolVersion);
+    h.create("parent");
+    try {
+      h.sent.length = 0;
+      const side = h.svc.createSideChat("parent");
+      assert.ok(side.ok, side.error ?? "side chat");
+      const launches = h.sent.filter((m) => m.type === "start_session");
+      assert.deepEqual(launches.map((m) => [m.spec!.sessionId, m.spec!.promptSuggestions]),
+        [[side.data!.session.id, protocolVersion < SUPPORTED ? undefined : false]]);
+      if (protocolVersion < SUPPORTED) assert.ok(!("promptSuggestions" in launches[0]!.spec!), "an older runner is sent nothing new");
+      assert.equal(h.db.sessionPromptSuggestions(side.data!.session.id), false);
+    } finally { h.db.close(); }
+  }
 });
 
 test("a runner older than prompt suggestions receives nothing new", () => {
@@ -229,7 +343,7 @@ test("a runner older than prompt suggestions receives nothing new", () => {
     h.hub.sendToRunner("r", { type: "start_session", spec: { sessionId: "s", workspaceId: "ws", workspacePath: "/repo", agentId: "a",
       command: "claude", args: [], env: {}, useWorktree: false } });
     h.hub.sendToRunner("r", { type: "prompt_session", sessionId: "s", text: "continue" });
-    h.hub.syncPromptSuggestions(h.local.userId); h.hub.syncProjectMemory(undefined, "r"); h.svc.notePersonMessage("s");
+    h.hub.syncPromptSuggestions(h.local.userId); h.hub.syncProjectMemory(undefined, "r");
     assert.ok(!("promptSuggestions" in h.sent[0]!.spec!)); assert.ok(!("promptSuggestions" in h.sent[1]!));
     assert.equal(h.sent.filter((m) => m.type === "set_session_prompt_suggestions").length, 0);
   } finally { h.db.close(); }
@@ -260,7 +374,8 @@ test("a suggestion reaches dashboards only while its session is idle with nothin
     assert.deepEqual(ui.shown("s"), suggestion);
     const base = h.db.getSession("s")!;
     assert.deepEqual(h.hub.withPromptSuggestion(base).promptSuggestion, suggestion);
-    for (const change of [{ pendingApproval: { requestId: "p" } }, { pendingPrompts: [{}] }, { archived: true }, { projection: "summary" },
+    const waiting = ["pending", "sent", "accepted", "queued", "started"].map((state) => ({ pendingPrompts: [{ state }] }));
+    for (const change of [{ pendingApproval: { requestId: "p" } }, ...waiting, { archived: true }, { projection: "summary" },
       { runnerId: "another-runner" }]) {
       assert.equal(h.hub.withPromptSuggestion({ ...base, ...change } as unknown as SessionView).promptSuggestion, undefined, JSON.stringify(change));
     }
@@ -279,6 +394,29 @@ test("a suggestion reaches dashboards only while its session is idle with nothin
     assert.equal(h.svc.onPromptSuggestion("other", "s", suggestion), false, "only the owning runner may suggest");
     assert.equal(h.svc.onPromptSuggestion("r", "missing", suggestion), false);
     assert.equal(visible(), undefined);
+  } finally { h.db.close(); }
+});
+
+test("an earlier prompt that failed or whose delivery is uncertain keeps its card and does not hide a later suggestion", () => {
+  const h = harness();
+  h.create("s");
+  const ui = h.dashboard(h.principal);
+  const suggestion = { id: "turn-2", text: "Run the tests" };
+  try {
+    h.db.raw().prepare(`INSERT INTO session_prompt_commands (command_id,session_id,runner_id,payload_json,payload_sha256,state,
+      expires_at,created_at,updated_at) VALUES (?,'s','r',?,'d',?,9999,1,1)`)
+      .run("old", JSON.stringify({ type: "prompt_session", sessionId: "s", text: "An earlier message" }), "failed");
+    h.svc.onPromptSuggestion("r", "s", suggestion);
+    for (const state of ["failed", "uncertain"]) {
+      h.db.raw().prepare("UPDATE session_prompt_commands SET state=?").run(state);
+      h.hub.sessionChangedById("s");
+      assert.deepEqual(ui.shown("s"), suggestion, state);
+      const view = h.hub.withPromptSuggestion(h.db.getSession("s")!);
+      assert.deepEqual([view.promptSuggestion, view.pendingPrompts?.map((prompt) => prompt.state)], [suggestion, [state]]);
+    }
+    h.db.raw().prepare("UPDATE session_prompt_commands SET state='queued'").run();
+    h.hub.sessionChangedById("s");
+    assert.equal(ui.shown("s"), undefined, "one still on its way does");
   } finally { h.db.close(); }
 });
 

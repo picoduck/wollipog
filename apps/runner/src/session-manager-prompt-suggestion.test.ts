@@ -22,7 +22,7 @@ interface Launch { callbacks: DriverCallbacks; turns: Turn[]; client: Driver }
 interface Internals {
   controlPlaneProtocolVersion: () => number | null;
   captureDiff: (id: string) => Promise<unknown>;
-  active: Map<string, { running: boolean; queue: unknown[]; client: Driver; activeTurnId?: string; suggestionTurnId?: string;
+  active: Map<string, { running: boolean; queue: unknown[]; client: Driver; activeTurnId?: string; projectMemoryKey?: string;
     holdQueuedPromptsAfterInterrupt?: boolean; lastNormallyCompletedTurnId?: string }>;
 }
 
@@ -75,7 +75,9 @@ function harness(overrides: Partial<SessionMeta> = {}) {
   };
   return {
     root, store, sent, logs, launches, manager, internals, until, idle, launch, begin, holdRecording,
-    suggest: (text = TEXT) => launch().callbacks.onPromptSuggestion!(text),
+    /** The id a driver keeps when it reads a turn's result. */
+    turn: () => launch().callbacks.promptSuggestionTurn!()!,
+    suggest: (text = TEXT, turnId = launch().callbacks.promptSuggestionTurn!()!) => launch().callbacks.onPromptSuggestion!(text, turnId),
     offers: () => sent.filter((message) => message.type === "session_prompt_suggestion")
       .map((message) => (message as { suggestion: PromptSuggestion | null }).suggestion),
     /** One finished turn with its suggestion offered. */
@@ -84,7 +86,8 @@ function harness(overrides: Partial<SessionMeta> = {}) {
       const id = internals.active.get(ID)!.activeTurnId!;
       turn.settle("end_turn");
       await until(idle, "the first turn finishes");
-      launch().callbacks.onPromptSuggestion!(TEXT);
+      assert.equal(launch().callbacks.promptSuggestionTurn!(), id, "still the turn that finished last");
+      launch().callbacks.onPromptSuggestion!(TEXT, id);
       return { id, text: TEXT };
     },
     cleanup: () => { manager.shutdownAll(); rmSync(root, { recursive: true, force: true }); },
@@ -144,23 +147,32 @@ scenario("a result and its suggestion read from the provider together are matche
   assert.deepEqual(h.offers().slice(1), [null, { id: nextId, text: "Commit it" }], "the first turn no longer claims it");
 });
 
-scenario("a suggestion that arrives during a turn belongs to an older one and is dropped", async (h) => {
-  await h.offered();
+scenario("a suggestion that outlives its turn is dropped, whenever it arrives during or after the next one", async (h) => {
+  const first = await h.offered();
   const turn = await h.begin("second");
-  h.suggest("Stale");
+  h.suggest("During the second turn", first.id);
   await macrotask();
+  h.suggest("Read together with the second turn's result", first.id);
   turn.settle("end_turn");
+  h.suggest("Just after it", first.id);
   await h.until(h.idle, "the second turn finishes");
-  assert.deepEqual(h.offers().slice(1), [null], "the first turn's was withdrawn and the stale one never shown");
+  h.suggest("Once the session is idle again", first.id);
+  h.suggest("For no turn", "");
+  h.launch().callbacks.onPromptSuggestion!("For no turn", undefined as never);
+  await macrotask();
+  assert.deepEqual(h.offers().slice(1), [null], "the first turn's was withdrawn and no stale one ever shown");
+  h.suggest("Commit it");
+  assert.equal(h.offers().at(-1)?.text, "Commit it", "the second turn still gets its own");
 });
 
 scenario("a suggestion between the next message's dequeue and its submission is dropped, not attached to it", async (h) => {
   const recording = h.holdRecording();
   const first = await h.begin("first");
+  const firstId = h.turn();
   h.manager.prompt(ID, "second");
   first.settle("end_turn");
   await recording.entered();
-  h.suggest("For the first turn");
+  h.suggest("For the first turn", firstId);
   // The next message is dequeued but has not reached the provider: hold it at its own configuration.
   let dequeued = false;
   let submitted = false;
@@ -174,7 +186,7 @@ scenario("a suggestion between the next message's dequeue and its submission is 
   assert.equal(h.launch().turns.length, 1, "it has not reached the provider");
   // Even a second turn that settles as soon as it is submitted must not claim it.
   h.launch().client.prompt = async () => { submitted = true; return "end_turn"; };
-  h.suggest("Late, for the first turn");
+  h.suggest("Late, for the first turn", firstId);
   submit();
   await h.until(() => submitted && h.idle(), "the second turn finishes");
   await macrotask();
@@ -241,10 +253,11 @@ for (const [name, act] of withdrawals) {
 }
 
 scenario("a suggestion follows a turn the provider started, and only when that turn finished normally", async (h) => {
-  await h.offered();
+  const older = await h.offered();
   const provider = h.launch().callbacks.onProviderInitiatedTurn!;
   provider("started", "provider:1");
-  h.suggest("Too early");
+  assert.equal(h.turn(), "provider:1");
+  h.suggest("For the older turn", older.id);
   await macrotask();
   provider("settled", "provider:1");
   await h.until(h.idle, "the provider's turn ends");
@@ -264,10 +277,12 @@ scenario("a provider turn that starts while the older turn is recorded leaves no
   const turn = await h.begin("first");
   turn.settle("end_turn");
   await recording.entered();
+  const older = h.turn();
   h.suggest();
   h.launch().callbacks.onProviderInitiatedTurn!("started", "provider:1");
   h.launch().callbacks.onProviderInitiatedTurn!("settled", "provider:1");
-  h.suggest("From the provider's turn");
+  h.suggest("From the provider's turn", "provider:1");
+  h.suggest("From the older turn, again", older);
   await macrotask();
   recording.release();
   await h.until(h.idle, "the older turn finishes");
@@ -308,13 +323,16 @@ scenario("an older control plane is sent nothing and the provider is not asked",
 scenario("a replaced provider's late suggestion is ignored", async (h) => {
   await h.offered();
   const old = h.launch();
+  const oldTurn = h.turn();
   h.manager.stop(ID);
   const turn = await h.begin("second");
   assert.equal(h.launches.length, 2);
   turn.settle("end_turn");
   await h.until(h.idle, "the second turn finishes");
   const before = h.offers().length;
-  old.callbacks.onPromptSuggestion!("From the old provider");
+  assert.equal(old.callbacks.promptSuggestionTurn!(), undefined);
+  old.callbacks.onPromptSuggestion!("From the old provider", oldTurn);
+  old.callbacks.onPromptSuggestion!("From the old provider", h.turn());
   await macrotask();
   assert.equal(h.offers().length, before);
 });
@@ -324,6 +342,35 @@ scenario("detached background work does not hold a suggestion back", async (h) =
   h.launch().callbacks.onProviderActivity?.(true);
   turn.settle("end_turn");
   await h.until(h.idle, "the turn finishes");
+  h.suggest();
+  assert.equal(h.offers().at(-1)?.text, TEXT);
+});
+
+scenario("a turn whose end replaces the provider for a new project memory policy offers nothing", async (h) => {
+  const recording = h.holdRecording();
+  const turn = await h.begin("first");
+  turn.settle("end_turn");
+  await recording.entered();
+  h.suggest();
+  let replaced = false;
+  (h.manager as unknown as { rebindProjectMemory: () => Promise<void> }).rebindProjectMemory = async () => { replaced = true; };
+  // Only Claude Code binds project memory at launch. Read as one, this provider's binding is now stale.
+  const read = h.store.readMeta.bind(h.store);
+  h.store.readMeta = (id) => { const meta = read(id); return meta && { ...meta, driver: "claude-code" }; };
+  h.internals.active.get(ID)!.projectMemoryKey = "an older policy";
+  recording.release();
+  await h.until(() => replaced, "the provider is replaced");
+  assert.deepEqual(h.offers(), [], "nothing is offered just before the replacement");
+});
+
+scenario("a turn whose end drops a retired worktree from the provider offers nothing", async (h) => {
+  await h.begin("first").then((turn) => turn.settle("end_turn"));
+  await h.until(h.idle, "the turn finishes");
+  const internals = h.manager as unknown as { boundWorktreeRetired: () => boolean };
+  internals.boundWorktreeRetired = () => true;
+  h.suggest();
+  assert.deepEqual(h.offers(), []);
+  internals.boundWorktreeRetired = () => false;
   h.suggest();
   assert.equal(h.offers().at(-1)?.text, TEXT);
 });
