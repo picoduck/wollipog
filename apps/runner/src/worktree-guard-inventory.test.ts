@@ -193,12 +193,13 @@ test("a worktree written before its directory sync failed is protected by the ne
 });
 
 test("the oldest session naming a worktree decides its pin, and a pin wins a tie", (t) => {
-  for (const pinnedFirst of [true, false]) {
-    const pinned = meta("s_pinned", { worktreePath: "/wt/shared", worktreeBranch: "pinned" });
+  // The pinning session sorts before the other one, then after it.
+  for (const pinnedId of ["s_a", "s_z"]) {
+    const pinned = meta(pinnedId, { worktreePath: "/wt/shared", worktreeBranch: "pinned" });
     const unpinned = meta("s_unpinned", { worktrees: [created("/wt/shared")] });
     const h = harness(t, [meta("s_orch", ORCHESTRATOR)]);
     h.manager.managedWorktreeGuardProtections(h.store.readMeta("s_orch")!);
-    for (const session of pinnedFirst ? [pinned, unpinned] : [unpinned, pinned]) h.store.create(session);
+    for (const session of [pinned, unpinned]) h.store.create(session);
     const pin = () => h.manager.managedWorktreeGuardProtections(h.store.readMeta("s_orch")!)
       .map((entry) => entry.pinnedBranch);
     assert.deepEqual(pin(), ["pinned"]);
