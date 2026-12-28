@@ -367,6 +367,7 @@ import {
   type SessionStopConfirmation,
   type WorkflowDecisionResumeState,
   type DecisionOccurrenceRecord,
+  type PersonMessageSource,
   FORGE_RECOVERABLE_ACTION_REVOCATION_ACTORS,
   WorkflowDecisionRevocationRolledBack,
 } from "./db.js";
@@ -6114,22 +6115,39 @@ export class SessionsService {
 
   /** The same for a person's steer or provider command, whose outcome can arrive long after it was
    * sent. The returned function takes back one that was refused before it was stored; what becomes of
-   * a stored one, `settlePersonMessages` reads from its own record. */
+   * a stored one is read from its own record, when its receipt arrives and whenever it is asked. */
   private recordPersonSubmission(sessionId: string, kind: "steer" | "command", submissionId: unknown): () => void {
     const stored = () => kind === "steer" ? this.db.findSteeringAttemptBySubmission(sessionId, submissionId as string)
       : this.db.getSessionCommandInvocationBySubmission(sessionId, submissionId as string);
     // A repeat of one already stored was recorded the first time, if a person sent it.
-    if (typeof submissionId !== "string" || stored()) return () => this.settlePersonMessages(sessionId);
+    if (typeof submissionId !== "string" || stored()) return () => {};
     const source = `${kind}:${submissionId}` as const;
     this.db.recordPersonMessage(sessionId, Date.now(), source);
     return () => {
       if (!stored()) this.db.forgetPersonMessage(sessionId, source);
-      this.settlePersonMessages(sessionId);
     };
   }
 
+  /** Something was learned about this session's steers or commands. The runner was told a person wrote
+   * when each was sent, so it needs to hear only that none of them got through after all. */
   private settlePersonMessages(sessionId: string): void {
-    if (!this.db.settlePersonMessages(sessionId)) return;
+    if (this.db.settlePersonMessages(sessionId)) this.tellPromptSuggestions(sessionId);
+  }
+
+  /** A command that entered the transcript was written, even if its rejection was recorded first. */
+  private commandWasWritten(sessionId: string): void {
+    this.db.settlePersonMessages(sessionId);
+    this.tellPromptSuggestions(sessionId);
+  }
+
+  /** The runner rejected a submission whose record had already settled as uncertain and stays that way,
+   * so the record cannot say it was never written. */
+  private rejectUncertainSubmission(sessionId: string, source: PersonMessageSource): void {
+    this.db.rejectPersonMessage(sessionId, source);
+    this.tellPromptSuggestions(sessionId);
+  }
+
+  private tellPromptSuggestions(sessionId: string): void {
     const runnerId = this.db.sessionRouting(sessionId)?.runnerId;
     if (runnerId) this.hub.syncSessionPromptSuggestions({ id: sessionId, runnerId });
   }
@@ -8599,7 +8617,13 @@ export class SessionsService {
       return false;
     }
     if (!persisted) return false;
-    if (persisted.changed) this.settlePersonMessages(persisted.invocation.sessionId);
+    const { invocation, changed } = persisted;
+    if (changed && invocation.state === "rejected" && invocation.userEventSeq !== undefined) this.commandWasWritten(invocation.sessionId);
+    else if (changed) this.settlePersonMessages(invocation.sessionId);
+    else if (receipt.state === "rejected" && invocation.state === "uncertain" && invocation.userEventSeq === undefined &&
+        !("userEventSeq" in receipt && receipt.userEventSeq !== undefined)) {
+      this.rejectUncertainSubmission(invocation.sessionId, `command:${invocation.submissionId}`);
+    }
     if (persisted.changed) this.hub.sessionChangedById(persisted.invocation.sessionId);
     return true;
   }
@@ -8907,7 +8931,9 @@ export class SessionsService {
   onSteerSessionResult(runnerId: string, result: SteerSessionResultMessage): boolean {
     const persisted = this.db.recordSteeringResult(runnerId, result, Date.now());
     if (!persisted) return false;
-    this.settlePersonMessages(result.sessionId);
+    if (result.disposition === "rejected" && persisted.state === "uncertain") {
+      this.rejectUncertainSubmission(result.sessionId, `steer:${result.submissionId}`);
+    } else this.settlePersonMessages(result.sessionId);
     this.hub.sessionChangedById(result.sessionId);
     this.hub.resolveRunnerRequest(result, runnerId);
     return true;
@@ -25609,6 +25635,7 @@ export class SessionsService {
           now,
         )
       : false;
+    if (reconciledCommand) this.commandWasWritten(sessionId);
     if (payload.kind !== "question_request") {
       // The kinds the hub would publish the session for (user messages, final agent messages,
       // response completion) reach a publication below on every path, once applied (#2761).
