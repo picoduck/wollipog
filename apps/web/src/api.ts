@@ -884,6 +884,19 @@ export function createApiClient(transport: ApiTransport) {
     );
   },
 
+  /** The transcript minimap's data (#8): every typed prompt, then one turn's reply on demand. */
+  getSessionPromptOutline: (id: string, eventEpoch: number, signal?: AbortSignal) =>
+    req<import("@wollipog/protocol").SessionPromptOutline>(
+      `/api/sessions/${encodeURIComponent(id)}/prompt-outline?eventEpoch=${eventEpoch}`, { signal }),
+  getSessionPromptReply: (id: string, seq: number, eventEpoch: number, signal?: AbortSignal) =>
+    req<import("@wollipog/protocol").SessionPromptReply>(
+      `/api/sessions/${encodeURIComponent(id)}/prompt-outline/${seq}?eventEpoch=${eventEpoch}`, { signal }),
+  /** The bounded reading window that starts at one prompt, wherever it is in the history. */
+  getSessionTurnPage: (id: string, seq: number, eventEpoch: number, limit = 200) => {
+    const query = new URLSearchParams({ opening: "turn", turn: String(seq), eventEpoch: String(eventEpoch), limit: String(limit) });
+    return req<SessionEventsResponse>(`/api/sessions/${encodeURIComponent(id)}/events?${query}`);
+  },
+
   sideChat: (id: string) =>
     req<SideChatResponse>(`/api/sessions/${encodeURIComponent(id)}/side-chat`),
 
