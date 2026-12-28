@@ -29,7 +29,7 @@ test("the outline lists what the person typed and nothing Wollipog sent", () => 
     append({ kind: "user_message", text: `${OWNER_CONFIRMATION_NOTICE_PREFIX} typed by a person`, promptOrigin: null });
     append({ kind: "user_message", text: "steer it", deliveryIntent: "steer" });
     append({ kind: "user_message", text: "/compact", commandInvocation: { invocationId: "i", submissionId: "s",
-      providerCommandId: "p", catalogRevision: "r", commandName: "compact", executionMode: "session_operation" } } as SessionEventPayload);
+      providerCommandId: "p", catalogRevision: "r", commandName: "compact", executionMode: "structured" } });
     append({ kind: "user_message", text: "elsewhere" }, "other");
     assert.deepEqual(db.listPromptOutline("session", 2_000), { truncated: false, prompts: [
       { seq: 1, text: "First prompt" },
