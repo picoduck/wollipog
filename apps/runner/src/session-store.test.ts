@@ -3995,3 +3995,19 @@ test("equal-value critical patchMeta still establishes a synchronous directory f
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("a Prompt Suggestions save persists as a preference, false included, and is seen as overwriting an older one (#5536)", () => {
+  const root = mkdtempSync(join(tmpdir(), "wollipog-store-suggestions-"));
+  try {
+    const store = new SessionStore(root);
+    store.create(meta());
+    const id = meta().sessionId;
+    store.patchMeta(id, { promptSuggestions: true });
+    assert.equal(store.wouldOverwritePendingPreference(id, { promptSuggestions: false }), true);
+    assert.equal(store.wouldOverwritePendingPreference(id, { promptSuggestions: true }), false);
+    store.patchMeta(id, { promptSuggestions: false });
+    assert.equal(store.wouldOverwritePendingPreference(id, { promptSuggestions: true }), true);
+    store.flushAll();
+    assert.equal(new SessionStore(root).readMeta(id)?.promptSuggestions, false);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});

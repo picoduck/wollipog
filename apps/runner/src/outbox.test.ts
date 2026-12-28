@@ -141,3 +141,11 @@ test("projected flush restores the exact unsent suffix when socket send fails", 
   assert.deepEqual(sendErrors, [1]);
   assert.deepEqual(outbox.drain().map((message) => message.tag), [1, 2, 3]);
 });
+
+test("outbox keeps only the newest prompt suggestion of each session (#5536)", () => {
+  const outbox = new Outbox<TestMessage>();
+  outbox.enqueue({ type: "session_prompt_suggestion", sessionId: "a", tag: 1 });
+  outbox.enqueue({ type: "session_prompt_suggestion", sessionId: "b", tag: 2 });
+  outbox.enqueue({ type: "session_prompt_suggestion", sessionId: "a", tag: 3 });
+  assert.deepEqual(outbox.drain().map((m) => m.tag), [2, 3]);
+});

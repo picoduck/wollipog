@@ -11,6 +11,7 @@ export type SessionPreferencePriority = "high" | "medium" | "normal";
 export interface SessionPreferenceUpdate {
   artifactUploads?: ArtifactUploadPreference;
   agentQuestions?: AgentQuestionPreference;
+  promptSuggestions?: boolean;
   projectMemory?: SessionProjectMemory;
 }
 
@@ -31,8 +32,8 @@ const DEFAULT_MAX_SLICE_MS = 8;
 
 /**
  * Coalesces per-session preference replay frames (`set_session_artifact_uploads`,
- * `set_session_agent_questions`, `set_session_project_memory`) and drains them in small
- * time-bounded slices so thousands of retained sessions never starve runner heartbeats (#5219).
+ * `set_session_agent_questions`, `set_session_prompt_suggestions`, `set_session_project_memory`) and
+ * drains them in small time-bounded slices so thousands of retained sessions never starve runner heartbeats (#5219).
  *
  * Priority order: live overwrites and active/confirmed-recovery sessions ("high") drain ahead of
  * sessions with pending startup discovery ("medium"), which drain ahead of archived/stopped
@@ -85,6 +86,10 @@ export class SessionPreferenceSyncQueue {
       if (update.agentQuestions !== undefined) {
         if (existing.agentQuestions !== undefined && existing.agentQuestions !== update.agentQuestions) overwrote = true;
         existing.agentQuestions = update.agentQuestions;
+      }
+      if (update.promptSuggestions !== undefined) {
+        if (existing.promptSuggestions !== undefined && existing.promptSuggestions !== update.promptSuggestions) overwrote = true;
+        existing.promptSuggestions = update.promptSuggestions;
       }
       if (update.projectMemory !== undefined) {
         if (existing.projectMemory !== undefined && JSON.stringify(existing.projectMemory) !== JSON.stringify(update.projectMemory)) {
@@ -251,6 +256,7 @@ export function flushPreferenceSyncBarrier(
   if (
     msg.type === "set_session_artifact_uploads" ||
     msg.type === "set_session_agent_questions" ||
+    msg.type === "set_session_prompt_suggestions" ||
     msg.type === "set_session_project_memory" ||
     msg.type === "delete_session"
   ) {

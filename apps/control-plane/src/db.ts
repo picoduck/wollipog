@@ -2192,6 +2192,8 @@ CREATE INDEX IF NOT EXISTS idx_automation_commands_retry
   WHERE state IN ('pending','sent','accepted','started');
 CREATE INDEX IF NOT EXISTS idx_automation_commands_execution
   ON automation_commands(execution_id, ordinal, command_id);
+CREATE INDEX IF NOT EXISTS idx_automation_commands_session
+  ON automation_commands(session_id, kind);
 
 CREATE TABLE IF NOT EXISTS automation_command_attempts (
   request_id     TEXT PRIMARY KEY,
@@ -3272,6 +3274,21 @@ CREATE TABLE IF NOT EXISTS agent_question_settings (
   user_id TEXT PRIMARY KEY,
   preference TEXT NOT NULL CHECK (preference IN ('structured','text','none')),
   FOREIGN KEY (user_id) REFERENCES identity_users(user_id) ON DELETE CASCADE
+);
+
+-- Prompt Suggestions (#5536). No row means the default, on.
+CREATE TABLE IF NOT EXISTS prompt_suggestion_settings (
+  user_id TEXT PRIMARY KEY,
+  enabled INTEGER NOT NULL CHECK (enabled IN (0,1)),
+  FOREIGN KEY (user_id) REFERENCES identity_users(user_id) ON DELETE CASCADE
+);
+
+-- When a signed-in person first wrote in a session (#5536): what makes a session an automation
+-- created eligible for prompt suggestions. Recorded before their message is delivered.
+CREATE TABLE IF NOT EXISTS session_person_messages (
+  session_id TEXT PRIMARY KEY,
+  first_at INTEGER NOT NULL,
+  FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
 );
 
 -- Human launch identity survives Session deletion: deletion cannot authorize replay or refund.
@@ -13772,6 +13789,50 @@ export class ControlPlaneDb {
   sessionAgentQuestionPreference(sessionId: string): import("@wollipog/protocol").AgentQuestionPreference {
     if (this.reviewSessions.isReviewSession(sessionId) || this.campaignAncestryRoot(sessionId) !== "none") return "none";
     return this.agentQuestionPreference(this.artifactUploadPreferenceUser(sessionId));
+  }
+
+  /** Whether a user wants prompt suggestions (#5536): on until they turn them off. */
+  promptSuggestionsEnabled(userId: string | undefined): boolean {
+    if (!userId) return true;
+    const row = this.stmt("SELECT enabled FROM prompt_suggestion_settings WHERE user_id=?").get(userId) as
+      { enabled: number } | undefined;
+    return row?.enabled !== 0;
+  }
+
+  setPromptSuggestionsEnabled(userId: string, enabled: boolean): void {
+    if (typeof enabled !== "boolean") throw new Error("invalid prompt suggestion setting");
+    this.stmt(`INSERT INTO prompt_suggestion_settings (user_id, enabled) VALUES (?, ?)
+      ON CONFLICT(user_id) DO UPDATE SET enabled=excluded.enabled`).run(userId, enabled ? 1 : 0);
+  }
+
+  /** Records that a signed-in person wrote in this session; true when it is their first message. */
+  recordPersonMessage(sessionId: string, now: number): boolean {
+    return this.stmt(`INSERT OR IGNORE INTO session_person_messages (session_id, first_at)
+      SELECT id, ? FROM sessions WHERE id=?`).run(now, sessionId).changes > 0;
+  }
+
+  /** Undoes a first `recordPersonMessage` whose message was refused, so it was never written. */
+  forgetPersonMessage(sessionId: string): void {
+    this.stmt("DELETE FROM session_person_messages WHERE session_id=?").run(sessionId);
+  }
+
+  /** Whether a session's runner may offer prompt suggestions (#5536): its governing user (the one who
+   * governs its Artifact Uploads) wants them, and a person converses in it. A session under a parent,
+   * a review, a side chat and an Assistant never qualify; one an automation created qualifies from the
+   * first message a person writes in it. An Orchestrator qualifies like any other session, whatever
+   * its campaign's status. */
+  sessionPromptSuggestions(sessionId: string): boolean {
+    const eligible = this.stmt(
+      `SELECT 1 FROM sessions session
+        WHERE session.id=? AND session.parent_session_id IS NULL AND session.assistant_thread_id IS NULL
+          AND NOT EXISTS (SELECT 1 FROM session_side_chats side_chat WHERE side_chat.child_session_id=session.id)
+          AND (EXISTS (SELECT 1 FROM session_person_messages person WHERE person.session_id=session.id)
+            OR (NOT EXISTS (SELECT 1 FROM automation_session_origins origin WHERE origin.session_id=session.id)
+              AND NOT EXISTS (SELECT 1 FROM automation_commands command
+                WHERE command.session_id=session.id AND command.kind='start_session')))`,
+    ).get(sessionId) !== undefined;
+    return eligible && !this.reviewSessions.isReviewSession(sessionId) &&
+      this.promptSuggestionsEnabled(this.artifactUploadPreferenceUser(sessionId));
   }
 
   getOrchestratorDefaults(userId: string): OrchestratorDefaultsRecord | null {

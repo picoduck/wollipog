@@ -297,6 +297,9 @@ export interface SessionMeta {
   /** v428 (#5197): the effective Agent Questions preference the control plane last sent. Read when
    * the provider launches or resumes; absent when no supporting control plane has sent one. */
   agentQuestions?: import("@wollipog/protocol").AgentQuestionPreference;
+  /** v447 (#5536): whether the control plane last said this session may offer prompt suggestions;
+   * absent, like `false`, means it may not. The suggestions themselves are never stored. */
+  promptSuggestions?: boolean;
   /** #5197: a question guidance block reached this session's provider conversation, so a resumed or
    * handed-off conversation without a block is told the earlier one no longer applies. */
   questionGuidanceDelivered?: boolean;
@@ -889,7 +892,7 @@ const LAZY_META_KEYS = new Set<string>([
  * the bounded-concurrency background flush queue without blocking runner heartbeats. Unlike
  * log-epoch deltas (`seq`/`preview`), they survive history resets. */
 const PREFERENCE_META_KEYS = new Set<string>([
-  "artifactUploads", "agentQuestions", "projectMemory",
+  "artifactUploads", "agentQuestions", "promptSuggestions", "projectMemory",
 ]);
 const META_FLUSH_MS = 250;
 /** Cap concurrent background metadata flushes so large reconnect preference syncs never exhaust
@@ -2777,6 +2780,7 @@ export class SessionStore {
     update: {
       artifactUploads?: SessionMeta["artifactUploads"];
       agentQuestions?: SessionMeta["agentQuestions"];
+      promptSuggestions?: SessionMeta["promptSuggestions"];
       projectMemory?: SessionMeta["projectMemory"];
     },
   ): boolean {
@@ -2796,6 +2800,14 @@ export class SessionStore {
       update.agentQuestions !== undefined &&
       currentAgentQuestions !== undefined &&
       currentAgentQuestions !== update.agentQuestions
+    ) {
+      return true;
+    }
+    const currentPromptSuggestions = pending?.promptSuggestions ?? inFlight?.promptSuggestions;
+    if (
+      update.promptSuggestions !== undefined &&
+      currentPromptSuggestions !== undefined &&
+      currentPromptSuggestions !== update.promptSuggestions
     ) {
       return true;
     }

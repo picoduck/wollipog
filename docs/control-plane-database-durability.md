@@ -68,6 +68,8 @@ recovers it.
   queue changes and command receipts, shell output, skill reporting and other outbox frames keep
   their existing transport behavior. Reconnect outbox `session_queue` copies are regenerated through the paced
   inventory instead of replayed; authoritative empty queue projections also clear stale overlays.
+  A prompt suggestion is held in memory only: the paced inventory offers again each one that still
+  holds, after its session's queue projection, and a buffered copy is never replayed.
   Older control planes retain immediate queue and receipt inventories and full outbox FIFO replay.
   Unsent runtime snapshots, queue projections and receipts are read afresh when written and discarded
   on reconnect; the next registration starts new inventories without adding them to the capped live outbox.

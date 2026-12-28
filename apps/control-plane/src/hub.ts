@@ -40,6 +40,7 @@ import type {
   InspectProviderAuthenticationResultMessage,
   SelectProviderAuthenticationAccountResultMessage,
   AcpRegistryApprovalResultMessage,
+  PromptSuggestion,
   QueuedPromptView,
   ReadQueuedPromptResultMessage,
   ReadSessionFileResultMessage,
@@ -551,6 +552,8 @@ export class Hub {
     held: boolean;
     activeTurnId?: string;
   }>();
+  /** The next message each session's own runner currently suggests (#5536). Only ever in memory. */
+  private readonly promptSuggestions = new Map<string, { runnerId: string; suggestion: PromptSuggestion }>();
   /** O(1) bounded LRU projection of the Session fields that affect Project/Location counts or
    * membership (#5224). Archived sessions are never preloaded and evict before unarchived ones. */
   private readonly sessionProjectState = new Map<string, string>();
@@ -933,6 +936,45 @@ export class Hub {
     for (const session of sessions) this.syncSessionAgentQuestions(session, userId);
   }
 
+  /** Prompt Suggestions (#5536) rides the same commands, as whether this session may offer them. A
+   * `false` is always sent, so a runner never keeps offering them on an older value. */
+  private withPromptSuggestionSetting(runnerId: string, msg: ControlPlaneToRunner): ControlPlaneToRunner {
+    const command = msg.type === "durable_session_command" ? msg.command : msg;
+    const sessionId = command.type === "start_session" ? command.spec.sessionId
+      : "sessionId" in command ? command.sessionId : undefined;
+    if (!sessionId || !["start_session", "prompt_session", "answer_recovered_question"].includes(command.type)) return msg;
+    if (!runnerSupportsProtocol(this.runnerProtocolVersion(runnerId), "promptSuggestions")) return msg;
+    const session = this.db.getSession(sessionId);
+    if (!session || session.runnerId !== runnerId) return msg;
+    const promptSuggestions = this.db.sessionPromptSuggestions(sessionId);
+    if (msg.type === "durable_session_command") return { ...msg, promptSuggestions };
+    if (msg.type === "start_session") return { ...msg, spec: { ...msg.spec, promptSuggestions } };
+    if (msg.type === "prompt_session") return { ...msg, promptSuggestions };
+    return msg;
+  }
+
+  /** Sends a session's current Prompt Suggestions value to its runner. */
+  syncSessionPromptSuggestions(session: Pick<SessionView, "id" | "runnerId">, userId?: string): void {
+    if (userId && this.db.artifactUploadPreferenceUser(session.id) !== userId) return;
+    if (!runnerSupportsProtocol(this.runnerProtocolVersion(session.runnerId), "promptSuggestions")) return;
+    this.sendToRunner(session.runnerId, { type: "set_session_prompt_suggestions", sessionId: session.id,
+      enabled: this.db.sessionPromptSuggestions(session.id) });
+  }
+
+  /** After a user saves Prompt Suggestions: their sessions' runners learn it, and a suggestion a
+   * dashboard shows now is withdrawn at once rather than when its runner answers. */
+  syncPromptSuggestions(userId: string): void {
+    this.snapshotQueueRevision++;
+    const sessions = typeof this.db.listSessionRouting === "function"
+      ? this.db.listSessionRouting()
+      : this.db.listSessions({ includeArchived: true });
+    for (const session of sessions) this.syncSessionPromptSuggestions(session, userId);
+    for (const sessionId of [...this.promptSuggestions.keys()]) {
+      const session = this.db.getSession(sessionId);
+      if (session) this.publishSessionUpsert(session);
+    }
+  }
+
   sendToRunner(runnerId: string, msg: ControlPlaneToRunner): boolean {
     if (msg.type === "fork_session" && typeof this.db.getSession === "function") {
       // Ensure a fork issued while registration hydration or preference replay is still yielding
@@ -941,10 +983,12 @@ export class Hub {
       if (source && source.runnerId === runnerId) {
         this.syncSessionArtifactUploads(source);
         this.syncSessionAgentQuestions(source);
+        this.syncSessionPromptSuggestions(source);
         this.syncSessionProjectMemory(source);
       }
     }
-    msg = this.withAgentQuestions(runnerId, this.withArtifactUploads(runnerId, this.withProjectMemory(runnerId, msg)));
+    msg = this.withPromptSuggestionSetting(runnerId,
+      this.withAgentQuestions(runnerId, this.withArtifactUploads(runnerId, this.withProjectMemory(runnerId, msg))));
     const socket = this.runnerSockets.get(runnerId);
     // A closing socket is not a delivery, and its close handler is already on the way.
     if (!socket || socket.open === false) return false;
@@ -1237,7 +1281,7 @@ export class Hub {
     const worktreeSetupNoticeDismissals = reminderUserId === null
       ? [] : this.db.worktreeSetupNoticeDismissals(reminderUserId);
     const snapshotSessions = sessions.map((s) => s.projection === "summary" ? this.withQueue(s,true) :
-      withSessionCommandPermissions(this.db, info.principal, this.withQueue(s)));
+      withSessionCommandPermissions(this.db, info.principal, this.dashboardView(s)));
     const snapshot: UiSnapshotMessage = {
       type: "snapshot",
       capabilities: {
@@ -1659,7 +1703,7 @@ export class Hub {
     if (this.isHiddenIndefiniteReminderSession(info, sessionId)) return undefined;
     const session = this.db.getSession(sessionId);
     if (!session) return undefined;
-    const view = withSessionCommandPermissions(this.db, principal, this.withQueue(session));
+    const view = withSessionCommandPermissions(this.db, principal, this.dashboardView(session));
     const key = permissionsKey(view);
     if (info.sentCommandPermissions.get(sessionId) === key) return undefined;
     const upsertMsg: ControlPlaneToUi = { type: "session_upsert", session: view };
@@ -1922,7 +1966,7 @@ export class Hub {
       this.forgetSessionUpsertPacing(session.id);
       return;
     }
-    const view = this.withQueue(session);
+    const view = this.dashboardView(session);
     if (view.archived || isTerminal(view.status)) {
       this.forgetSessionUpsertPacing(view.id);
       this.broadcastSessionUpsert(view);
@@ -1961,7 +2005,7 @@ export class Hub {
         this.forgetSessionUpsertPacing(sessionId);
         return;
       }
-      const view = this.withQueue(session);
+      const view = this.dashboardView(session);
       const keys = sessionPacingKeys(view);
       if (pacing.sent.transition === keys.transition && pacing.sent.streaming === keys.streaming) {
         const now = Date.now();
@@ -2108,6 +2152,7 @@ export class Hub {
     if (runnerId) {
       this.syncSessionArtifactUploads(session, undefined, caches.artifactUploads);
       this.syncSessionAgentQuestions(session);
+      this.syncSessionPromptSuggestions(session);
     }
     if (projectId && session.projectId !== projectId) return;
     this.syncSessionProjectMemory(session, caches.projectMemory);
@@ -2332,6 +2377,35 @@ export class Hub {
     return authoritative ? { ...session,queueHeld: false,activeTurnId: undefined } : session;
   }
 
+  /** Overlay the next message a session's runner currently suggests (#5536), for dashboards only: every
+   * other reader of `withQueue` never sees one. Shown only while the session is idle with nothing
+   * waiting, so a suggestion its runner has yet to withdraw is already gone here. Which dashboards
+   * may see it is decided per viewer, by `withSessionCommandPermissions`. */
+  withPromptSuggestion(session: SessionView): SessionView {
+    const held = this.promptSuggestions.get(session.id);
+    if (!held || held.runnerId !== session.runnerId || !this.isRunnerOnline(session.runnerId) ||
+        session.projection === "summary" || session.archived || session.status !== "idle" || session.pendingApproval ||
+        session.queued?.length || session.pendingPrompts?.length || !this.db.sessionPromptSuggestions(session.id)) {
+      return session;
+    }
+    return { ...session, promptSuggestion: held.suggestion };
+  }
+
+  /** A session as a dashboard sees it, before what its viewer may not see is removed. */
+  private dashboardView(session: SessionView): SessionView {
+    return this.withPromptSuggestion(this.withQueue(session));
+  }
+
+  /** The session's own runner offered a next message, or withdrew it (null). */
+  setPromptSuggestion(runnerId: string, sessionId: string, suggestion: PromptSuggestion | null): void {
+    if (!suggestion && !this.promptSuggestions.has(sessionId)) return;
+    this.snapshotQueueRevision++;
+    if (suggestion) this.promptSuggestions.set(sessionId, { runnerId, suggestion });
+    else this.promptSuggestions.delete(sessionId);
+    const session = this.db.getSession(sessionId);
+    if (session) this.publishSessionUpsert(session);
+  }
+
   /** Runner reported a session's not-yet-started prompt queue (ephemeral); relay to dashboards. */
   setSessionQueue(sessionId: string, queue: QueuedPromptView[], held = false, activeTurnId?: string): void {
     this.snapshotQueueRevision++;
@@ -2360,6 +2434,14 @@ export class Hub {
    * affected session: dashboards hold the old queued list in their store, and a session that gets
    * no other upsert (e.g. already terminal) would otherwise show phantom cancelable prompts. */
   clearRunnerQueues(runnerId: string): void {
+    // Prompt suggestions die with the connection too (#5536): the runner offers again what still holds.
+    const suggested = [...this.promptSuggestions].filter(([, held]) => held.runnerId === runnerId).map(([id]) => id);
+    for (const id of suggested) this.promptSuggestions.delete(id);
+    if (suggested.length) this.snapshotQueueRevision++;
+    for (const id of suggested) {
+      const session = this.queuedBySession.has(id) ? null : this.db.getSession(id);
+      if (session) this.publishSessionUpsert(session);
+    }
     for (const id of [...this.queuedBySession.keys()]) {
       const s = this.db.getSession(id);
       if (!s || s.runnerId === runnerId) {
@@ -2384,6 +2466,7 @@ export class Hub {
     this.sessionProjectState.delete(sessionId);
     this.sessionParentCapacityState.delete(sessionId);
     this.queuedBySession.delete(sessionId);
+    this.promptSuggestions.delete(sessionId);
     this.forgetSessionUpsertPacing(sessionId);
     this.broadcast({ type: "session_removed", sessionId }, (_principal, info, client) => {
       // Archived rows are omitted from snapshots and enter a dashboard through exact REST lookup,
@@ -2689,26 +2772,26 @@ export class Hub {
         const wasHidden = hidden.delete(reminder.sessionId) ||
           (info.hiddenIndefiniteReminderOverflowed === true && !info.visibleSessionIds?.has(reminder.sessionId));
         const session = wasHidden ? this.db.getSession(reminder.sessionId) : null;
-        return session ? [{ type: "session_upsert", session: this.withQueue(session) }] : [];
+        return session ? [{ type: "session_upsert", session: this.dashboardView(session) }] : [];
       }
       const wasHidden = hidden.delete(reminder.sessionId) ||
         (info.hiddenIndefiniteReminderOverflowed === true && !info.visibleSessionIds?.has(reminder.sessionId));
       const session = wasHidden ? this.db.getSession(reminder.sessionId) : null;
       return session
-        ? [{ type: "session_upsert", session: this.withQueue(session) }, msg]
+        ? [{ type: "session_upsert", session: this.dashboardView(session) }, msg]
         : [msg];
     }
     if (msg.type === "session_reminder_removed") {
       if (hidden.delete(msg.sessionId)) {
         const session = this.db.getSession(msg.sessionId);
-        return session ? [{ type: "session_upsert", session: this.withQueue(session) }] : [];
+        return session ? [{ type: "session_upsert", session: this.dashboardView(session) }] : [];
       }
       if (info.hiddenIndefiniteReminderOverflowed === true && !info.visibleSessionIds?.has(msg.sessionId)) {
         const session = this.db.getSession(msg.sessionId);
         // On overflow we cannot distinguish an evicted Someday reminder from an ordinary timed
         // reminder whose session fell out of visibleSessionIds: reveal the session AND forward
         // session_reminder_removed so dismissed timed reminders are never swallowed (#5224).
-        return session ? [{ type: "session_upsert", session: this.withQueue(session) }, msg] : [msg];
+        return session ? [{ type: "session_upsert", session: this.dashboardView(session) }, msg] : [msg];
       }
       return [msg];
     }

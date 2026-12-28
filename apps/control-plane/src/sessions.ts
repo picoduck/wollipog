@@ -2,6 +2,7 @@ import { isManagedModelChoice, resolveManagedModelChoice } from "@wollipog/proto
 import { EVIDENCE_LINK_PROBLEM_TEXT, parseEvidenceLink, signedLinkHasRawCharacter, unavailableEvidence, unavailableEvidenceSentence } from "@wollipog/protocol";
 import { ANTIGRAVITY_AGENT_ID, ANTIGRAVITY_AUTO_MODE, ANTIGRAVITY_FULL_PERMISSIONS_MODE, managedWorktreeUnsupportedReason } from "@wollipog/protocol";
 import type { WollipogPromptOrigin } from "@wollipog/protocol";
+import { normalizePromptSuggestion } from "@wollipog/protocol";
 import { normalizeWorkflowDecisionOwnerRule, sameWorkflowDecisionOwnerRule } from "@wollipog/protocol";
 import { personalRuleDelegation } from "./personal-rule-delegation.js";
 import { scheduledAssistantOwner, type AssistantAutomationAuthorization } from "./assistant-automation-authority.js";
@@ -6091,6 +6092,28 @@ export class SessionsService {
     this.hub.sessionChangedById(sessionId);
   }
 
+  /** Sends a signed-in person's message, recorded before it is delivered (#5536): the first one makes
+   * a session an automation created eligible for prompt suggestions, and the turn it starts must
+   * already run with them on. A refused message was never written, so its record is undone. */
+  private asPersonMessage<T>(sessionId: string, send: () => ServiceResult<T>): ServiceResult<T> {
+    const first = this.db.recordPersonMessage(sessionId, Date.now());
+    let sent = false;
+    try {
+      const result = send();
+      sent = result.ok;
+      return result;
+    } finally {
+      if (first && !sent) this.db.forgetPersonMessage(sessionId);
+    }
+  }
+
+  /** A signed-in person's words reached this session other than as a prompt: a steer or a command. */
+  notePersonMessage(sessionId: string): void {
+    if (!this.db.recordPersonMessage(sessionId, Date.now())) return;
+    const runnerId = this.db.sessionRouting(sessionId)?.runnerId;
+    if (runnerId) this.hub.syncSessionPromptSuggestions({ id: sessionId, runnerId });
+  }
+
   /** The authenticated Human's message. To a Full Control campaign still waiting for its first
    * message, it is the task (#2940): see `deliverFirstFullControlMessage`. */
   async promptFromHuman(
@@ -6108,7 +6131,8 @@ export class SessionsService {
       // A Custom campaign launched without a message gets its epic seed from the first one (#4104),
       // decided before this message is recorded and kept only once it is admitted.
       const seed = slashCommand ? null : this.firstMessageIssueScopeSeed(sessionId, text);
-      const admitted = await this.promptFromUser(principal.userId, sessionId, text, images, slashCommand, config, reviewedResultRevision);
+      const admitted = await this.asPersonMessage(sessionId, () =>
+        this.promptFromUser(principal.userId, sessionId, text, images, slashCommand, config, reviewedResultRevision));
       if (admitted.ok && seed && this.db.beginCampaignIssueScopeSeed(sessionId, seed, Date.now())) {
         this.hub.sessionChangedById(sessionId);
         if (seed.state === "pending") this.startCampaignIssueScopeSeed(sessionId, text.trim(), this.db.isSessionOwner(principal, sessionId) ? "owner" : "other");
@@ -6241,11 +6265,12 @@ export class SessionsService {
     let result: ServiceResult<PromptAdmissionView>;
     try {
       // Admitted to the durable queue under its delivery id, where it stays held until established.
-      result = this.promptFromUser(principal.userId, sessionId, text, images, slashCommand, config, reviewedResultRevision, {
-        durable: true,
-        stage: (runnerId, command, at) => this.promptOutbox.stage(sessionId, runnerId, command, at, deliveryId),
-        claimImmediate: () => true,
-      });
+      result = this.asPersonMessage(sessionId, () =>
+        this.promptFromUser(principal.userId, sessionId, text, images, slashCommand, config, reviewedResultRevision, {
+          durable: true,
+          stage: (runnerId, command, at) => this.promptOutbox.stage(sessionId, runnerId, command, at, deliveryId),
+          claimImmediate: () => true,
+        }));
     } finally { this.firstMessageDelivery = null; }
     if (!result.ok) {
       this.db.settleFirstMessageDelivery(sessionId, messageDigest, false, Date.now());
@@ -8978,6 +9003,17 @@ export class SessionsService {
     return true;
   }
 
+
+  /** The owning runner's suggested next message, or its withdrawal (#5536). Anything malformed reads as
+   * none, silently; the hub holds it in memory for dashboards and nothing here stores it. */
+  onPromptSuggestion(runnerId: string, sessionId: string, value: unknown): boolean {
+    if (this.db.getSession(sessionId)?.runnerId !== runnerId) return false;
+    const offered = value !== null && typeof value === "object" ? value as { id?: unknown; text?: unknown } : {};
+    const text = normalizePromptSuggestion(offered.text);
+    const id = typeof offered.id === "string" && offered.id && offered.id.length <= 256 ? offered.id : null;
+    this.hub.setPromptSuggestion(runnerId, sessionId, id && text ? { id, text } : null);
+    return true;
+  }
 
   private sendStopCommand(runnerId: string, sessionId: string): boolean {
     let intent = this.db.sessionStopIntent(sessionId);
@@ -24073,6 +24109,9 @@ export class SessionsService {
       return fail("side chat relationship could not be created", 409);
     }
     const child = this.db.getSession(created.data.id)!;
+    // It started before its relationship was recorded, so its runner was told it is an ordinary
+    // session; a side chat never offers prompt suggestions (#5536).
+    this.hub.syncSessionPromptSuggestions(child);
     return ok({ parentSessionId, session: child, createdAt: now }, 201);
   }
 

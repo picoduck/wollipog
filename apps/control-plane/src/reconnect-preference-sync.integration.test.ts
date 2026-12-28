@@ -84,11 +84,13 @@ function seedRunnerSessionFiles(
 function readDiskMeta(sessionsRoot: string, sessionId: string): {
   artifactUploads?: string;
   agentQuestions?: string;
+  promptSuggestions?: boolean;
   updatedAt: number;
 } {
   return JSON.parse(readFileSync(join(sessionsRoot, sessionId, "meta.json"), "utf8")) as {
     artifactUploads?: string;
     agentQuestions?: string;
+    promptSuggestions?: boolean;
     updatedAt: number;
   };
 }
@@ -341,12 +343,16 @@ setInterval(() => {
         cpOutput.includes(`runner online: ${runnerId}`) &&
         rootMeta.artifactUploads === "wollipog_automatic" &&
         rootMeta.agentQuestions === "none" &&
+        rootMeta.promptSuggestions === true &&
         childMeta.artifactUploads === "wollipog_automatic" &&
         childMeta.agentQuestions === "none" &&
+        childMeta.promptSuggestions === false &&
         firstMeta.artifactUploads === "wollipog_automatic" &&
         firstMeta.agentQuestions === "structured" &&
+        firstMeta.promptSuggestions === true &&
         lastMeta.artifactUploads === "wollipog_automatic" &&
-        lastMeta.agentQuestions === "structured"
+        lastMeta.agentQuestions === "structured" &&
+        lastMeta.promptSuggestions === true
       ) {
         break;
       }
@@ -359,6 +365,9 @@ setInterval(() => {
     assert.equal(readDiskMeta(sessionsRoot, firstRetainedId).agentQuestions, "structured");
     assert.equal(readDiskMeta(sessionsRoot, lastRetainedId).artifactUploads, "wollipog_automatic");
     assert.equal(readDiskMeta(sessionsRoot, lastRetainedId).agentQuestions, "structured");
+    // Prompt Suggestions (#5536): a campaign's root may offer them, its child may not, and false is stored.
+    assert.deepEqual([campaignRootId, campaignChildId, firstRetainedId, lastRetainedId]
+      .map((id) => readDiskMeta(sessionsRoot, id).promptSuggestions), [true, false, true, true]);
     // Stay connected across multiple heartbeat intervals after sync finishes.
     await delay(1_200);
 

@@ -521,6 +521,11 @@ export function withSessionCommandPermissions<T extends SessionView>(
   session = withCampaignRequestsFor(source, principal, session);
   session = withCampaignWorkFor(source, principal, session);
   const commandPermissions = sessionCommandPermissions(principal, session, permissionFacts(source, principal, session.id));
+  // A suggested next message (#5536) is only for a signed-in person who could send it.
+  if (session.promptSuggestion && (principal.kind !== "human" || !commandPermissions.prompt?.allowed)) {
+    session = { ...session };
+    delete session.promptSuggestion;
+  }
   return withSessionHoldAdviceFor(source, principal, { ...session, commandPermissions },
     session.holds?.length ? holdAdviceReader(commandPermissions) : undefined);
 }

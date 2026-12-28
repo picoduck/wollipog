@@ -3296,6 +3296,9 @@ function handleCommand(msg: ControlPlaneToRunner): void {
     case "set_session_agent_questions":
       preferenceSyncQueue.enqueue(msg.sessionId, { agentQuestions: msg.preference });
       break;
+    case "set_session_prompt_suggestions":
+      preferenceSyncQueue.enqueue(msg.sessionId, { promptSuggestions: msg.enabled });
+      break;
     case "set_session_project_memory":
       preferenceSyncQueue.enqueue(msg.sessionId, { projectMemory: msg.projectMemory });
       break;
@@ -3313,10 +3316,11 @@ function handleCommand(msg: ControlPlaneToRunner): void {
         log("ignored prompt_session with malformed prompt images");
         break;
       }
-      if (msg.artifactUploads || msg.agentQuestions || msg.projectMemory) {
+      if (msg.artifactUploads || msg.agentQuestions || msg.promptSuggestions !== undefined || msg.projectMemory) {
         sessions.applySyncedPreferences(msg.sessionId, {
           ...(msg.artifactUploads ? { artifactUploads: msg.artifactUploads } : {}),
           ...(msg.agentQuestions ? { agentQuestions: msg.agentQuestions } : {}),
+          ...(msg.promptSuggestions !== undefined ? { promptSuggestions: msg.promptSuggestions } : {}),
           ...(msg.projectMemory ? { projectMemory: msg.projectMemory } : {}),
         });
       }
@@ -3406,11 +3410,13 @@ function handleCommand(msg: ControlPlaneToRunner): void {
       if (msg.command.type === "start_session") {
         if (msg.artifactUploads) msg.command.spec.artifactUploads = msg.artifactUploads;
         if (msg.agentQuestions) msg.command.spec.agentQuestions = msg.agentQuestions;
+        if (msg.promptSuggestions !== undefined) msg.command.spec.promptSuggestions = msg.promptSuggestions;
         if (msg.projectMemory) msg.command.spec.projectMemory = msg.projectMemory;
-      } else if (msg.artifactUploads || msg.agentQuestions || msg.projectMemory) {
+      } else if (msg.artifactUploads || msg.agentQuestions || msg.promptSuggestions !== undefined || msg.projectMemory) {
         sessions.applySyncedPreferences(msg.command.sessionId, {
           ...(msg.artifactUploads ? { artifactUploads: msg.artifactUploads } : {}),
           ...(msg.agentQuestions ? { agentQuestions: msg.agentQuestions } : {}),
+          ...(msg.promptSuggestions !== undefined ? { promptSuggestions: msg.promptSuggestions } : {}),
           ...(msg.projectMemory ? { projectMemory: msg.projectMemory } : {}),
         });
       }

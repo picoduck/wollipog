@@ -19,7 +19,8 @@ test("receipt replay shares credits and reads current revisions after live sends
     durable: { recentUpdateIds: () => [...durable.keys()], recentUpdate: (id: string) => durable.get(id) ?? null },
     invocations: { recentUpdateIds: () => ["inv"], recentUpdate: () => invocation },
   };
-  const source = { republishSessionIds: () => [], republishSessionSnapshot: () => null, republishSessionQueue: () => null };
+  const source = { republishSessionIds: () => [], republishSessionSnapshot: () => null, republishSessionQueue: () => null,
+    republishPromptSuggestion: () => null };
   type Frame = RunnerToControlPlane | { type: "runner_processing_barrier"; barrierId: number };
   const sent: Frame[] = [];
   const start = () => republishReconnectState(source, (message) => message,
@@ -88,6 +89,7 @@ test("pending and in-flight reconnect queue projections never overwrite newer li
     republishSessionIds: () => ids,
     republishSessionSnapshot: () => null,
     republishSessionQueue: (id) => current.get(id) ?? null,
+    republishPromptSuggestion: () => null,
   }, (message) => message, (wire) => sent.push(JSON.parse(wire)), () => assert.fail("write failed"), () => {});
   t.after(() => window.close());
   for (let n = 0; n < 10 && !sent.some((frame) => frame.type === "runner_processing_barrier"); n++) await turn();
@@ -172,4 +174,33 @@ test("queued subscription usage frames strip Antigravity snapshots when replayed
   const refresh413 = v413.find((frame) => frame.type === "subscription_usage_refresh_result");
   assert.ok(refresh413?.type === "subscription_usage_refresh_result");
   assert.deepEqual(refresh413.snapshots?.map((snapshot) => snapshot.provider), ["codex", "antigravity"]);
+});
+
+test("a reconnect offers prompt suggestions again from current state, after the queue, and replays no buffered one (#5536)", async (t) => {
+  for (const paced of [false, true]) {
+    const outbox = new Outbox<{ type: string; sessionId: string }>();
+    outbox.enqueue({ type: "session_prompt_suggestion", sessionId: "s_1" });
+    outbox.enqueue({ type: "session_event", sessionId: "s_1" });
+    const sent: string[] = [];
+    flushProjectedOutbox(outbox, (message) => projectReconnectOutboxMessage(message, paced, (value) => value),
+      (message) => sent.push(message.type), () => assert.fail(), () => assert.fail());
+    assert.deepEqual(sent, ["session_event"]);
+  }
+  const held = new Map([["s_1", { id: "turn-1", text: "Run the tests" }], ["s_3", { id: "turn-3", text: "Commit it" }]]);
+  const sent: RunnerToControlPlane[] = [];
+  const window = republishReconnectState({
+    republishSessionIds: () => ["s_1", "s_2", "s_3"],
+    republishSessionSnapshot: () => null,
+    republishSessionQueue: (id) => ({ type: "session_queue", sessionId: id, queue: [] }),
+    republishPromptSuggestion: (id) => {
+      const suggestion = held.get(id);
+      return suggestion ? { type: "session_prompt_suggestion", sessionId: id, suggestion } : null;
+    },
+  }, (message) => message, (wire) => sent.push(JSON.parse(wire)), () => assert.fail("write failed"), () => {});
+  t.after(() => window.close());
+  held.delete("s_3"); // withdrawn before its frame is written: the current state is what counts
+  await turn();
+  const frames = sent.filter((frame) => frame.type === "session_queue" || frame.type === "session_prompt_suggestion");
+  assert.deepEqual(frames.slice(0, 3).map((frame) => frame.type), ["session_queue", "session_queue", "session_queue"]);
+  assert.deepEqual(frames.slice(3), [{ type: "session_prompt_suggestion", sessionId: "s_1", suggestion: { id: "turn-1", text: "Run the tests" } }]);
 });

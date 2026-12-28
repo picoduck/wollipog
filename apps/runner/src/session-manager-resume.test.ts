@@ -8706,3 +8706,43 @@ test("a persisted Codex exec session never relaunches and says why (#3259)", asy
     h.cleanup();
   }
 });
+
+test("a Prompt Suggestions value is kept across launches, false included, and a save made while a start waits wins (#5536)", async () => {
+  const h = harness({ driver: "acp", agentId: "qwen-code", agentSessionId: null });
+  const spec = { ...launchSpec(h.root), driver: "acp" as const, agentId: "qwen-code", command: "qwen" };
+  const value = () => h.store.readMeta("resume-session")!.promptSuggestions;
+  try {
+    assert.equal(await h.manager.start(spec), true);
+    assert.equal(value(), undefined, "a control plane that never sent one leaves it absent");
+    assert.equal(await h.manager.start({ ...spec, promptSuggestions: true }), true);
+    assert.equal(value(), true);
+    assert.equal(await h.manager.start({ ...spec, promptSuggestions: false }), true);
+    assert.equal(value(), false);
+    assert.equal(await h.manager.start(spec), true);
+    assert.equal(value(), false, "a launch without a value keeps the stored one");
+  } finally { h.manager.shutdownAll(); h.cleanup(); }
+
+  for (const saved of [false, true]) {
+    const waiting = harness({ promptSuggestions: !saved });
+    let release!: () => void;
+    const cleanup = new Promise<void>((resolve) => { release = resolve; });
+    let reached!: () => void;
+    const started = new Promise<void>((resolve) => { reached = resolve; });
+    const internals = waiting.manager as unknown as {
+      hasCheckpointRefCleanupForSession(sessionId: string): boolean;
+      awaitCheckpointRefCleanupForSession(sessionId: string): Promise<void>;
+    };
+    let held = true;
+    internals.hasCheckpointRefCleanupForSession = () => held;
+    internals.awaitCheckpointRefCleanupForSession = async () => { reached(); await cleanup; held = false; };
+    try {
+      const start = waiting.manager.start({ ...launchSpec(waiting.root), promptSuggestions: !saved });
+      await started;
+      waiting.manager.applySyncedPreferences("resume-session", { promptSuggestions: saved });
+      release();
+      assert.equal(await start, true);
+      assert.equal(waiting.store.readMeta("resume-session")!.promptSuggestions, saved, `the save of ${saved} is newer than the command`);
+      assert.equal(waiting.callbacks().promptSuggestionsEnabled!(), saved);
+    } finally { waiting.manager.shutdownAll(); waiting.cleanup(); }
+  }
+});
