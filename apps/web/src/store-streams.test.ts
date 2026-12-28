@@ -168,6 +168,86 @@ test("a prompt window keeps live rows staged, and a late acknowledgement reads o
   assert.equal(store.recoveryAfter("s1"), 300);
 });
 
+/** A targeted reader at the tail (801..1000), and pages for prompts above it. */
+function promptWindowReader() {
+  const store = new Store({ name: "session", id: "s1" });
+  const connect = (revision: number) => {
+    store.dispatch({ type: "conn", conn: "online" });
+    message(store, { type: "snapshot", capabilities: { sessionSubscriptionsV2: true, boundedDelivery: true },
+      runners: [], boxes: [], sessions: [session("s1")] });
+    store.prepareSubscriptionRecovery(revision, ["s1"]);
+    message(store, { type: "session_subscriptions_applied", revision, sessionIds: ["s1"] });
+  };
+  const rows = (first: number, last: number) =>
+    Array.from({ length: last - first + 1 }, (_, i) => event("s1", first + i));
+  const page = (first: number, last: number, tailSeq: number) => ({
+    events: [userEvent("s1", first), ...rows(first + 1, last)], eventEpoch: 0, turnStartSeq: first, nextAfter: last,
+    tailSeq, hasMoreLater: tailSeq > last, hasMoreOlder: first > 1, cacheComplete: true });
+  connect(1);
+  store.beginEventHistoryLoad("s1", 0, 1);
+  store.loadEvents("s1", rows(801, 1_000), 0, 1, true, store.getState().snapshotRevision, true);
+  return { store, connect, rows, page,
+    live: (seq: number) => message(store, { type: "session_event", event: event("s1", seq) }),
+    seqs: () => store.getState().events.get("s1")!.map((row) => row.seq),
+    window: () => store.getState().eventWindows.get("s1")! };
+}
+const consecutive = (seqs: number[]) => seqs.every((seq, index) => index === 0 || seq === seqs[index - 1]! + 1);
+
+test("live rows staged beside one prompt window are kept by the next (#8)", () => {
+  const { store, live, page, window } = promptWindowReader();
+  assert.ok(store.loadPromptWindow("s1", page(101, 300, 1_000), 1));
+  live(1_001);
+  live(1_002);
+  // Read before those two rows arrived, so its own tail does not mention them.
+  assert.ok(store.loadPromptWindow("s1", page(900, 1_000, 1_000), 1));
+  assert.deepEqual([window().complete, window().laterGap?.afterSeq, window().laterGap?.tailSeq], [false, 1_000, 1_002]);
+  live(1_003);
+  const request = store.beginLaterEventsLoad("s1")!;
+  assert.ok(store.loadLaterEvents(request, { events: [event("s1", 1_001)], eventEpoch: 0, nextAfter: 1_001,
+    hasMoreCached: true, cacheComplete: true }));
+  assert.deepEqual(store.getState().events.get("s1")!.slice(-4).map((row) => row.seq), [1_000, 1_001, 1_002, 1_003]);
+  assert.deepEqual([window().complete, window().laterGap], [true, undefined]);
+});
+
+test("a live row never lands under an unfinished prompt window, whoever owns its recovery (#8)", () => {
+  const { store, connect, rows, live, page, seqs, window } = promptWindowReader();
+  assert.ok(store.loadPromptWindow("s1", page(1, 200, 5_000), 1));
+  store.dispatch({ type: "conn", conn: "offline" });
+  connect(2);
+  live(5_001);
+  assert.equal(seqs().at(-1), 200, "before the recovery begins");
+  const generation = store.getState().snapshotRevision;
+  store.beginEventHistoryLoad("s1", 0, 2, generation);
+  let fence = store.beginEventGapRecovery("s1", 0, 2, generation, () => true)!;
+  live(5_002);
+  store.finishEventGapRecovery(fence);
+  assert.equal(seqs().at(-1), 200, "a recovery that ends without the tail");
+  assert.ok(store.getState().eventHistory.get("s1")!.error, "says that newer activity is missing");
+
+  store.beginEventHistoryLoad("s1", 0, 2, generation);
+  fence = store.beginEventGapRecovery("s1", 0, 2, generation, () => true)!;
+  assert.equal(store.deferEventTail(fence, rows(4_803, 5_002), true, true), true);
+  assert.deepEqual([window().laterGap?.afterSeq, window().laterGap?.tailSeq], [200, 5_002]);
+  assert.ok(consecutive(seqs()));
+});
+
+test("replacing the subscription hands a prompt window's staged tail to the next recovery (#8)", () => {
+  const { store, live, page, window } = promptWindowReader();
+  assert.ok(store.loadPromptWindow("s1", page(101, 300, 1_000), 1));
+  const first = window().laterGap!.fence;
+  store.cancelEventGapRecovery(first);
+  assert.ok(window().laterGap, "still says that later activity is not loaded");
+  live(1_001);
+  store.prepareSubscriptionRecovery(2, ["s1"]);
+  message(store, { type: "session_subscriptions_applied", revision: 2, sessionIds: ["s1"] });
+  store.beginEventHistoryLoad("s1", 0, 2);
+  const next = window().laterGap!;
+  assert.notEqual(next.fence, first);
+  assert.equal(next.tailSeq, 1_001);
+  assert.ok(store.promoteDeferredEventTail(next.fence));
+  assert.equal(store.getState().events.get("s1")!.at(-1)!.seq, 1_001);
+});
+
 test("an overlapping jump tail completes a short turn without a stale gap", () => {
   const store = new Store({ name: "session", id: "s1" });
   message(store, { type: "snapshot", runners: [], boxes: [], sessions: [session("s1")] });

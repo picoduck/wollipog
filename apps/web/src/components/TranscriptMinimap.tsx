@@ -50,7 +50,7 @@ export const TranscriptMinimap = memo(function TranscriptMinimap({
   prompts: readonly PromptEntry[];
   /** Events of the first and last row on screen, kept by the timeline. */
   visible: RefObject<readonly [number, number] | null>;
-  /** The message whose turn is running, which has no final reply yet. */
+  /** The newest message of the running turn, which has no final reply yet; null between turns. */
   runningSeq: number | null;
   /** The transcript scroller, which a wheel over the rail moves. */
   scrollRef: RefObject<HTMLElement | null>;
@@ -156,7 +156,7 @@ export const TranscriptMinimap = memo(function TranscriptMinimap({
       <div ref={trackRef} className="transcript-minimap-track"><Marks count={marks} /></div>
       {activeIndex !== null && (
         <PromptPreview sessionId={sessionId} eventEpoch={eventEpoch} prompt={prompts[activeIndex]!}
-          running={prompts[activeIndex]!.seq === runningSeq}
+          running={prompts[activeIndex]!.seq === runningSeq} turnActive={runningSeq !== null}
           place={prompts.length > 1 ? activeIndex / (prompts.length - 1) : 0.5} trackRef={trackRef} readerRef={readerRef} />
       )}
     </div>
@@ -167,11 +167,13 @@ export const TranscriptMinimap = memo(function TranscriptMinimap({
 const replies = new Map<string, string | null>();
 const REPLY_CACHE_LIMIT = 500;
 
-function PromptPreview({ sessionId, eventEpoch, prompt, running, place, trackRef, readerRef }: {
+function PromptPreview({ sessionId, eventEpoch, prompt, running, turnActive, place, trackRef, readerRef }: {
   sessionId: string;
   eventEpoch: number;
   prompt: PromptEntry;
   running: boolean;
+  /** Some turn is running. It can hold several messages, so any reply read now may not be final. */
+  turnActive: boolean;
   /** 0 at the rail's top mark, 1 at its bottom one. */
   place: number;
   trackRef: RefObject<HTMLElement | null>;
@@ -191,7 +193,7 @@ function PromptPreview({ sessionId, eventEpoch, prompt, running, place, trackRef
         if (controller.signal.aborted) return;
         const text = result.reply === null ? null : plainPreview(result.reply);
         // A turn without a reply may still get one, from work that ends later.
-        if (text !== null) {
+        if (text !== null && !turnActive) {
           if (replies.size >= REPLY_CACHE_LIMIT) replies.delete(replies.keys().next().value!);
           replies.set(key, text);
         }
@@ -202,7 +204,7 @@ function PromptPreview({ sessionId, eventEpoch, prompt, running, place, trackRef
       window.clearTimeout(timer);
       controller.abort();
     };
-  }, [api, eventEpoch, key, prompt.seq, running, sessionId]);
+  }, [api, eventEpoch, key, prompt.seq, running, sessionId, turnActive]);
 
   // Beside its mark, and always whole inside the reader, which clips.
   useLayoutEffect(() => {

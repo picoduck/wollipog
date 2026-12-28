@@ -65,6 +65,7 @@ import { SkillsUnavailableNotice, skillsUnavailableSentence, useSessionSkillsUna
 import {
   isPartialHistory, isRebuiltEventsArray, sessionEqualIgnoringStreaming, useStoreActions,
   useStoreSelector, useStoreSelectorUnlessQuiet, useStoreValueSource,
+  type EventGapFence,
 } from "../store.js";
 import { useShowAgentLogs } from "../agent-logs.js";
 import { agentLogOnly } from "../work-steps.js";
@@ -205,6 +206,7 @@ import {
   loadOlderSessionEvents,
   recoverSessionHistory,
   recoverSessionHistoryGap,
+  recoverSessionHistoryWindow,
   recoverSessionTurnStartWindow,
   type SessionHistoryRecoveryOptions,
   type SessionHistoryWindowOptions,
@@ -223,6 +225,7 @@ import {
   checkpointHandoffUnavailableReason,
   composerPrimaryAction,
   conversationForkAvailability,
+  conversationForkAvailabilityWithoutTranscript,
   editInForkAvailability,
   forkFailureIsAmbiguous,
   isTerminalDeliveryReceipt,
@@ -1375,6 +1378,7 @@ function SessionDetailLoaded({
     failLaterEventsLoad,
     promoteDeferredEventTail,
     watchEventReader,
+    eventHighWater,
   } = useStoreActions();
   const openSourceLocation = useCallback((location: SourceLocation) => {
     navigate({ name: "session", id: sessionId, location });
@@ -1815,9 +1819,10 @@ function SessionDetailLoaded({
     setHistoryIndex(value);
   }, []);
   // Optimistic just-sent message: renders immediately so the send feels instant, then yields to the
-  // real user_message event the runner echoes back (deduped by user-message count, see below).
+  // real user_message event the runner echoes back (told apart by event, see below).
   const [pending, setPending] = useState<{ text: string; images: PromptImageInput[] } | null>(null);
-  const sendBaselineRef = useRef(0);
+  /** The newest event when the pending message was sent; its echo comes after it. */
+  const sendBaselineRef = useRef({ eventEpoch: 0, seq: 0 });
   const dragDepth = useRef(0); // enter/leave bubble from children — count depth so the overlay doesn't stick
   const scrollRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
@@ -3254,13 +3259,13 @@ function SessionDetailLoaded({
       recoveryAfter: after,
       hasSavedReadingPosition: !canReplaceWithWindow(),
     });
-    beginEventHistoryLoad(sessionId, epoch, recoveryRevision, generation);
+    const retainedFence = beginEventHistoryLoad(sessionId, epoch, recoveryRevision, generation);
     // The acknowledgement certifies that every event after `certified` reaches this socket live.
     // A contiguous cursor (a provisional opening that finished first, or rows kept from before)
     // that already reaches it has nothing left to read, so settle exactly as an empty forward page
     // would instead of issuing that read (#5222). Without a certificate the read still runs.
     const certified = streamCoverageThrough(sessionId, epoch);
-    if (!openWindow && certified !== undefined && after > 0 && after >= certified) {
+    if (!openWindow && !inPromptWindow && certified !== undefined && after > 0 && after >= certified) {
       loadEvents(sessionId, [], epoch, recoveryRevision, true, generation);
       return () => { cancelled = true; };
     }
@@ -3272,9 +3277,22 @@ function SessionDetailLoaded({
       return gapAfter === null ? true : recoverSessionHistory({ ...request, after: gapAfter }, historyOptions);
     };
     if (openWindow && turnStartOpeningAvailable) turnStartReadKeyRef.current = openingReadKey;
-    const gapFence = openWindow && turnStartOpeningAvailable ? null : beginEventGapRecovery(sessionId, epoch, recoveryRevision, generation,
-      () => hasSavedFollowTailAnchor(instanceScope, sessionId));
-    const load = openWindow
+    const gapFence = inPromptWindow
+      ? retainedFence ?? beginEventGapRecovery(sessionId, epoch, recoveryRevision, generation, () => true)
+      : openWindow && turnStartOpeningAvailable ? null : beginEventGapRecovery(sessionId, epoch, recoveryRevision, generation,
+        () => hasSavedFollowTailAnchor(instanceScope, sessionId));
+    // The rows around a message the reader jumped to (#8) stay as they are: only the latest page is
+    // read, and staged. Reading forward from them would pull in history nobody asked for, and still
+    // not reach the latest message in a long session.
+    const recoverPromptWindow = async (fence: EventGapFence) => {
+      let staged = false;
+      const result = await recoverSessionHistoryWindow(request, { ...windowOptions,
+        applyWindow: (_id, events, _epoch, _revision, complete, hasOlder, turnAligned) => {
+          staged = deferEventTail(fence, events, complete, hasOlder, turnAligned);
+        } });
+      return result.complete && staged;
+    };
+    const load = inPromptWindow && gapFence ? recoverPromptWindow(gapFence) : openWindow
       ? recoverSessionTurnStartWindow(request, { ...windowOptions,
         scope: openingReadScope.current, readKey: openingReadKey,
         fetchOpening: turnStartOpeningAvailable ? fetchOpening : undefined,
@@ -3900,11 +3918,15 @@ function SessionDetailLoaded({
     autoGrowComposerRef.current();
   }, []);
 
-  // Once the runner echoes the real user_message (count rises past the send baseline), drop the
-  // optimistic bubble so the just-sent message isn't rendered twice.
+  // Once the runner echoes the real user_message (one newer than the send baseline), drop the
+  // optimistic bubble so the just-sent message isn't rendered twice. Compared by event rather than
+  // by count, since the loaded window can change to one with fewer messages in the meantime. A
+  // replaced log starts again from 0.
+  const sendBaseline = sendBaselineRef.current.eventEpoch === recoveryEventEpoch ? sendBaselineRef.current.seq : 0;
+  const pendingEchoed = (timelineUserPrompts.at(-1)?.seq ?? 0) > sendBaseline;
   useEffect(() => {
-    if (pending && timelineUserPrompts.length > sendBaselineRef.current) setPending(null);
-  }, [timelineUserPrompts.length, pending]);
+    if (pending && pendingEchoed) setPending(null);
+  }, [pendingEchoed, pending]);
 
   const canCancelQueued = runnerSupportsProtocol(runner?.protocolVersion, "queuedPromptCancellation");
   const deliveredPromptCommandIds = useMemo(() => new Set(items.flatMap((item) =>
@@ -4671,8 +4693,18 @@ function SessionDetailLoaded({
   // a page fails to load (whose error the transcript's head shows), or when the history is rebuilt.
   // A message chosen on the minimap whose window cannot be read on its own takes the same way.
   const promptJumpRef = useRef(0);
+  /** The reader was following when they chose the message now being read. */
+  const jumpedFromLatestRef = useRef(false);
+  const streamOwner = `${recoveryGeneration}:${recoveryRevision}`;
+  const streamOwnerRef = useRef(streamOwner);
+  streamOwnerRef.current = streamOwner;
+  useEffect(() => {
+    // Returning to the latest message ends a walk to an earlier one.
+    if (followTail.state === "following") setPendingTurnView((view) => view && "seq" in view.target ? null : view);
+  }, [followTail.state]);
   const viewBackgroundTurn = useCallback((turnId: string) => {
     promptJumpRef.current += 1;
+    jumpedFromLatestRef.current = false;
     setPromptReadPending(false);
     const loaded = backgroundParentTurns.get(turnId);
     if (loaded) {
@@ -4756,12 +4788,14 @@ function SessionDetailLoaded({
     const attempt = ++promptJumpRef.current;
     setPendingTurnView(null);
     if (userMessageLoaded(seq)) {
+      jumpedFromLatestRef.current = false;
       setPromptReadPending(false);
       revealTranscriptEvent(seq, "question");
       return;
     }
     setPromptReadPending(true);
-    const wasFollowing = followTail.isFollowingNow();
+    jumpedFromLatestRef.current ||= followTail.isFollowingNow();
+    const owner = streamOwnerRef.current;
     const historyKey = timelineRenderHistoryKey;
     followTail.pause();
     // A later choice, another session, or a return to the latest message all replace this one.
@@ -4770,6 +4804,11 @@ function SessionDetailLoaded({
     const walk = () => setPendingTurnView({ target: { seq }, historyKey, requestedBase: null });
     void api.getSessionTurnPage(sessionId, seq, recoveryEventEpoch).then((page) => {
       if (!isCurrent()) return;
+      if (streamOwnerRef.current !== owner) {
+        // Read before the current subscription, so events between the two could be in neither.
+        jumpToPromptRef.current(seq);
+        return;
+      }
       promptWindowLoadsRef.current += 1;
       if (loadPromptWindow(sessionId, page, cachedEventHistoryRef.current?.recoveryRevision ?? recoveryRevision ?? -1,
         recoveryGeneration)) followTail.releaseAnchor();
@@ -4783,13 +4822,18 @@ function SessionDetailLoaded({
         walk();
         return;
       }
-      if (wasFollowing) followTail.follow();
+      if (jumpedFromLatestRef.current) followTail.follow();
       showToast("Couldn't load that message. Try again.", { tone: "error" });
-    }).finally(() => { if (promptJumpRef.current === attempt) setPromptReadPending(false); });
+    }).finally(() => {
+      if (promptJumpRef.current !== attempt) return;
+      jumpedFromLatestRef.current = false;
+      setPromptReadPending(false);
+    });
   };
   const jumpToPrompt = useCallback((seq: number) => jumpToPromptRef.current(seq), []);
   useEffect(() => () => {
     promptJumpRef.current += 1;
+    jumpedFromLatestRef.current = false;
     setPromptReadPending(false);
   }, [timelineHistoryKey]);
 
@@ -5284,8 +5328,9 @@ function SessionDetailLoaded({
   ]);
   const forkAvailabilityByTurn = useMemo(() => new Map(conversationCheckpointTurns.map((turn) => [
     turn,
-    conversationForkAvailability(turn, latestKnownTurn, forkContext),
-  ])), [conversationCheckpointTurns, forkContext, latestKnownTurn]);
+    // The latest turn is not loaded around an earlier message (#8), so none here is known to be it.
+    conversationForkAvailability(turn, inPromptWindow ? undefined : latestKnownTurn, forkContext),
+  ])), [conversationCheckpointTurns, forkContext, inPromptWindow, latestKnownTurn]);
   const handoffUnavailableReason = checkpointHandoffUnavailableReason({
     runnerOnline,
     runnerProtocolVersion: runner?.protocolVersion,
@@ -5317,8 +5362,10 @@ function SessionDetailLoaded({
       ? runnerCapabilityRequirement(runner?.protocolVersion, "checkpointRewind", "checkpoint rewind")
       : undefined);
   const latestForkAvailability = useMemo(
-    () => conversationForkAvailability(latestConversationForkTurn, latestKnownTurn, forkContext),
-    [forkContext, latestConversationForkTurn, latestKnownTurn],
+    () => inPromptWindow
+      ? conversationForkAvailabilityWithoutTranscript(forkContext, "Jump to the latest message to fork this conversation.")
+      : conversationForkAvailability(latestConversationForkTurn, latestKnownTurn, forkContext),
+    [forkContext, inPromptWindow, latestConversationForkTurn, latestKnownTurn],
   );
   const previewForkControls = useMemo<PreviewForkControls>(() => ({
     sessionId,
@@ -5901,7 +5948,7 @@ function SessionDetailLoaded({
 
   // "Agent is working" state (items 1 + 2): true the instant a send is optimistically pending
   // (before status flips) and for the whole turn while the runner reports running/starting.
-  const showOptimistic = pending != null && timelineUserPrompts.length <= sendBaselineRef.current;
+  const showOptimistic = pending != null && !pendingEchoed;
   // The working line's Review and a marker's Jump to Question bring the request blocking the turn
   // into view: on the request dock (or the notice slot holding its place), else in the Agents panel,
   // which lists every pending request (a worker's beside an async question).
@@ -6838,14 +6885,17 @@ function SessionDetailLoaded({
     setBusy(true);
     setHistIdx(-1);
     // Optimistic echo: render the message + working indicator instantly (item 1), before the
-    // status flips and the runner echoes the real user_message. Baseline the current user-message
-    // count so that echoed event supersedes this bubble (see the clear-pending effect above).
+    // status flips and the runner echoes the real user_message. Baseline the newest event
+    // so that the echo supersedes this bubble (see the clear-pending effect above).
     // NOT when a turn is already active: the prompt QUEUES (no user_message until it starts), so
     // an optimistic bubble would show it as sent — and stick around forever if the user cancels it
     // from the queued list. The queue list under the composer is the honest echo there.
     // input_required counts as active: a turn parked on a mid-turn tool approval still holds the
     // runner's turn slot, so a send there queues exactly like running/starting.
-    sendBaselineRef.current = timelineUserPrompts.length;
+    sendBaselineRef.current = { eventEpoch: recoveryEventEpoch,
+      seq: Math.max(eventHighWater(sessionId), eventWindow?.laterGap?.tailSeq ?? 0) };
+    // It belongs after the latest message, not under the earlier one being read (#8).
+    if (inPromptWindow) followTail.follow();
     const knownPendingPromptIds = new Set(
       (session.pendingPrompts ?? []).map((prompt) => prompt.commandId),
     );

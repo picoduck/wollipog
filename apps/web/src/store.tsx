@@ -328,6 +328,11 @@ export interface EventWindowState {
   error: string | null;
 }
 
+/** Rows between this window and the latest message are missing, so nothing live belongs under it. */
+function isUnfinishedPromptWindow(window: EventWindowState | undefined): window is EventWindowState {
+  return window?.promptWindow === true && !window.complete;
+}
+
 /** Whether the loaded events are known NOT to be the session's whole history. Consumers that treat
  * absence as evidence — receipts, whole-session inventories — must ask this, not `hasOlder`. */
 export function isPartialHistory(window: EventWindowState | undefined): boolean {
@@ -2309,9 +2314,15 @@ export class Store {
     const gap = window?.laterGap;
     if (!tail || !gap) {
       const fence = this.gapOperations.get(event.sessionId);
-      if (!fence || !this.currentGapFence(fence) || next.eventEpochs.get(event.sessionId) !== fence.eventEpoch ||
-          this.gapPauseChecks.get(event.sessionId)?.() !== true) return next;
       const reading = previous.events.get(event.sessionId) ?? [];
+      if (!fence || !this.currentGapFence(fence) || next.eventEpochs.get(event.sessionId) !== fence.eventEpoch ||
+          this.gapPauseChecks.get(event.sessionId)?.() !== true) {
+        // Between recoveries nobody stages live rows, and one under a prompt window would follow rows
+        // it does not continue. The recovery on its way reads the tail, and this row with it.
+        return isUnfinishedPromptWindow(window) && next.eventWindows.get(event.sessionId) === window &&
+          next.eventEpochs.get(event.sessionId) === window.eventEpoch
+          ? { ...next, events: new Map(next.events).set(event.sessionId, reading) } : next;
+      }
       const after = contiguousEventHighWater(reading, Math.max(0, (window?.baseSeq ?? fence.baseSeq) - 1));
       // Only future delivery is deferred. A row already visible before pause may itself be the
       // reader's anchor and must never be removed to manufacture a contiguous reading window.
@@ -2618,11 +2629,13 @@ export class Store {
       reading = mergeEvents(page.events, retained.filter(event => event.seq <= through));
       end = reading.at(-1)?.seq ?? end;
     }
-    const live = mergeEvents((this.state.events.get(sessionId) ?? []).filter(event => event.seq > end),
-      reuse && priorTail?.fence.eventEpoch === epoch && priorTail.fence.recoveryGeneration === recoveryGeneration
-        ? priorTail.events.filter(event => event.seq > end) : []);
+    // Rows that arrived live beside the window being replaced may be newer than this page's read.
+    const staged = [priorTail, this.pendingGapLive.get(sessionId)].filter(buffer =>
+      buffer?.fence.eventEpoch === epoch && buffer.fence.recoveryGeneration === recoveryGeneration);
+    const live = staged.reduce((rows, buffer) => mergeEvents(rows, buffer!.events.filter(event => event.seq > end)),
+      (this.state.events.get(sessionId) ?? []).filter(event => event.seq > end));
     const tailSeq = Math.max(knownTail, end, live.at(-1)?.seq ?? 0,
-      reuse ? priorWindow.laterGap?.tailSeq ?? 0 : 0);
+      ...staged.map(buffer => buffer!.observedTailSeq), reuse ? priorWindow.laterGap?.tailSeq ?? 0 : 0);
     const before = this.state;
     this.apply({ type: "events_loaded", sessionId, events: reading, eventEpoch: epoch,
       recoveryRevision, recoveryGeneration, recoveryComplete: page.cacheComplete === true && tailSeq <= end,
@@ -2741,12 +2754,13 @@ export class Store {
       cancel,
     };
   };
+  /** Returns the operation that took over the reader's staged tail, when there was one. */
   beginEventHistoryLoad = (
     sessionId: string,
     eventEpoch = sessionEventEpoch(this.state.sessions.get(sessionId)),
     recoveryRevision = -1,
     recoveryGeneration = this.state.snapshotRevision,
-  ): void => {
+  ): EventGapFence | null => {
     const priorWindow = this.state.eventWindows.get(sessionId);
     const priorTail = this.deferredTails.get(sessionId);
     const retainOpening = priorWindow?.openingStartSeq !== undefined && priorWindow.laterGap && priorTail &&
@@ -2763,10 +2777,11 @@ export class Store {
         const window = this.state.eventWindows.get(sessionId)!;
         this.dispatch({ type: "event_gap_state", fence, events: this.state.events.get(sessionId) ?? [],
           window: { ...window, laterGap: { ...priorWindow.laterGap!, fence, loading: false } }, settled: false });
-        return;
+        return fence;
       }
     }
     this.publish();
+    return null;
   };
   failEventHistoryLoad = (
     sessionId: string,
@@ -2809,6 +2824,9 @@ export class Store {
   cancelEventGapRecovery = (fence: EventGapFence): void => {
     if (this.gapOperations.get(fence.sessionId) !== fence) return;
     const window = this.state.eventWindows.get(fence.sessionId);
+    // The staged tail of a prompt window outlives the read that staged it: the next recovery takes
+    // it over, and until then the reader can still read on or return to the latest message.
+    if (isUnfinishedPromptWindow(window) && window.laterGap?.fence === fence) return;
     this.deferredTails.delete(fence.sessionId);
     this.pendingGapLive.delete(fence.sessionId);
     this.gapPauseChecks.delete(fence.sessionId);
@@ -2826,7 +2844,7 @@ export class Store {
     const window = this.state.eventWindows.get(fence.sessionId);
     if (window?.laterGap?.fence === fence) return;
     const pending = this.pendingGapLive.get(fence.sessionId);
-    if (window && pending?.fence === fence && pending.events.length) {
+    if (window && !isUnfinishedPromptWindow(window) && pending?.fence === fence && pending.events.length) {
       this.dispatch({ type: "event_gap_state", fence,
         events: mergeEvents(this.state.events.get(fence.sessionId), pending.events), window, settled: false });
     }
