@@ -3490,7 +3490,7 @@ export class SessionManager {
     // Share one list for this synchronous refresh only. Build it inside refreshGuardFor's
     // failure boundary and only if an Orchestrator needs the runner-wide list (#5335).
     let shared: ManagedWorktreeProtection[] | undefined;
-    const runnerProtections = () => shared ??= this.uniqueGuardProtections(this.guardInventory().protections());
+    const runnerProtections = () => shared ??= this.guardInventory().protections();
     this.refreshGuardFor(meta, runnerProtections);
     for (const other of this.guardInventory().orchestrators()) {
       if (other.sessionId !== meta.sessionId) this.refreshGuardFor(other, runnerProtections);
@@ -3542,8 +3542,7 @@ export class SessionManager {
    * read-only derivation keeps using the session's own set, because it is a list of mounts.
    */
   managedWorktreeGuardProtections(meta: SessionMeta): ManagedWorktreeProtection[] {
-    return this.guardProtectionsFor(meta, () =>
-      this.uniqueGuardProtections(this.guardInventory().protections(meta.sessionId)));
+    return this.guardProtectionsFor(meta, () => this.guardInventory().protections(meta.sessionId));
   }
 
   private guardProtectionsFor(

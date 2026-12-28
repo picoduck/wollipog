@@ -4,7 +4,8 @@
  */
 
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
+import fs, { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -55,7 +56,7 @@ function harness(t: TestContext, sessions: SessionMeta[]) {
     return new Map(stored.filter((session) => isOrchestratorLaunch(session)).map((session) =>
       [session.sessionId, unique([...manager.managedWorktreeProtections(session), ...all])]));
   };
-  return { root, store, manager, lists, invalidated, scanned };
+  return { root, storeRoot, store, manager, lists, invalidated, scanned };
 }
 
 const paths = (list: ManagedWorktreeProtection[] | undefined) => list?.map((entry) => entry.worktreePath);
@@ -148,15 +149,59 @@ test("a deleted session's worktrees stay protected until its files are gone, at 
   assert.deepEqual(paths(h.lists.get("s_orch")), ["/wt/b"]);
 });
 
-test("a session whose files could not be removed stays protected", (t) => {
+test("a session stays protected while any of its files could not be removed", (t) => {
   const h = harness(t, [
     meta("s_stuck", { worktrees: [created("/wt/stuck")] }), meta("s_other"), meta("s_orch", ORCHESTRATOR),
   ]);
   h.manager.managedWorktreeGuardProtections(h.store.readMeta("s_orch")!);
-  t.mock.method(h.store, "has", () => true);
-  h.store.remove("s_stuck");
+  const directory = join(h.storeRoot, "s_stuck");
+  const remove = fs.rmSync;
+  const partial = t.mock.method(fs, "rmSync", (path: fs.PathLike, options?: fs.RmOptions) => {
+    if (path !== directory) return remove(path, options);
+    remove(join(directory, "meta.json"));
+    throw new Error("directory not empty");
+  });
+  syncBuiltinESMExports();
+  try {
+    h.store.remove("s_stuck");
+  } finally {
+    partial.mock.restore();
+    syncBuiltinESMExports();
+  }
+  assert.equal(existsSync(join(directory, "meta.json")), false);
+  assert.equal(existsSync(directory), true);
   h.store.patchMeta("s_other", { worktreePath: "/wt/a" });
-  assert.ok(paths(h.lists.get("s_orch"))!.includes("/wt/stuck"));
+  assert.deepEqual(paths(h.lists.get("s_orch"))!.sort(), ["/wt/a", "/wt/stuck"]);
+  h.store.remove("s_stuck");
+  h.store.patchMeta("s_other", { worktreePath: "/wt/b" });
+  assert.deepEqual(paths(h.lists.get("s_orch")), ["/wt/b"]);
+});
+
+test("a worktree written before its directory sync failed is protected by the next refresh", (t) => {
+  const h = harness(t, [meta("s_child"), meta("s_other"), meta("s_orch", ORCHESTRATOR)]);
+  h.manager.managedWorktreeGuardProtections(h.store.readMeta("s_orch")!);
+  const sync = t.mock.method(h.store as unknown as { fsyncDirectory(path: string): void }, "fsyncDirectory",
+    () => { throw new Error("sync failed"); });
+  assert.throws(() => h.store.patchMeta("s_child", { worktrees: [created("/wt/new")] }), /sync failed/u);
+  sync.mock.restore();
+  h.store.patchMeta("s_other", { worktreePath: "/wt/a" });
+  assert.deepEqual(new Map([["s_orch", h.lists.get("s_orch")]]), h.scanned());
+  assert.deepEqual(paths(h.lists.get("s_orch"))!.sort(), ["/wt/a", "/wt/new"]);
+});
+
+test("the oldest session naming a worktree decides its pin, and a pin wins a tie", (t) => {
+  for (const pinnedFirst of [true, false]) {
+    const pinned = meta("s_pinned", { worktreePath: "/wt/shared", worktreeBranch: "pinned" });
+    const unpinned = meta("s_unpinned", { worktrees: [created("/wt/shared")] });
+    const h = harness(t, [meta("s_orch", ORCHESTRATOR)]);
+    h.manager.managedWorktreeGuardProtections(h.store.readMeta("s_orch")!);
+    for (const session of pinnedFirst ? [pinned, unpinned] : [unpinned, pinned]) h.store.create(session);
+    const pin = () => h.manager.managedWorktreeGuardProtections(h.store.readMeta("s_orch")!)
+      .map((entry) => entry.pinnedBranch);
+    assert.deepEqual(pin(), ["pinned"]);
+    h.store.patchMeta("s_unpinned", { createdAt: 999 });
+    assert.deepEqual(pin(), [undefined]);
+  }
 });
 
 test("a session whose worktrees cannot be read fails every Orchestrator's refresh until it can be", (t) => {

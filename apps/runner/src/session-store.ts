@@ -2089,6 +2089,8 @@ export class SessionStore {
       writeFileSync(tmp, serialized);
       this.fsyncFile(tmp);
       renameSync(tmp, p);
+      // The row is readable from here on, even if a later step of this write fails.
+      this.sessionFileObserver?.written(meta);
     } finally {
       rmSync(tmp, { force: true });
     }
@@ -2103,7 +2105,6 @@ export class SessionStore {
     this.backgroundFlushPreferences.delete(meta.sessionId);
     this.setMetaCache(meta.sessionId, meta, this.statKey(p) ?? "", Buffer.byteLength(serialized));
     this.evictOverLimitCaches();
-    this.sessionFileObserver?.written(meta);
     return meta;
   }
 
@@ -5044,8 +5045,8 @@ export class SessionStore {
     } catch {
       /* ignore */
     }
-    // A row that could not be removed is still a stored session.
-    if (!this.has(id)) this.sessionFileObserver?.removed(id);
+    // Anything left behind means the removal is unfinished.
+    if (!existsSync(this.dir(id))) this.sessionFileObserver?.removed(id);
   }
 
   /* ---- per-session writer lock: only the holder drives turns (appends events) ---- */

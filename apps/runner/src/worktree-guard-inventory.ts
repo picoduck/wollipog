@@ -73,11 +73,22 @@ export class WorktreeGuardInventory {
     this.entries?.delete(sessionId);
   }
 
-  /** Every session's protections, oldest session first: the first pin on a shared path wins. */
+  /** Every protected worktree once, oldest session first. The oldest session naming a worktree decides
+   * its pin; of sessions created in the same millisecond, one that pins it. */
   protections(excludeSessionId?: string): ManagedWorktreeProtection[] {
-    return this.oldestFirst()
-      .filter((entry) => entry.session.sessionId !== excludeSessionId)
-      .flatMap((entry) => entry.protections ?? this.protectionsOf(entry.session));
+    const kept = new Map<string, { createdAt: number; protection: ManagedWorktreeProtection }>();
+    for (const entry of this.oldestFirst()) {
+      const { sessionId, createdAt } = entry.session;
+      if (sessionId === excludeSessionId) continue;
+      for (const protection of entry.protections ?? this.protectionsOf(entry.session)) {
+        const key = `${protection.repoPath}\0${protection.worktreePath}`;
+        const prior = kept.get(key);
+        if (!prior || (prior.createdAt === createdAt && !prior.protection.pinnedBranch && protection.pinnedBranch)) {
+          kept.set(key, { createdAt, protection });
+        }
+      }
+    }
+    return [...kept.values()].map(({ protection }) => protection);
   }
 
   orchestrators(): GuardedSession[] {
