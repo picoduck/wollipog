@@ -571,21 +571,8 @@ function replyArtifactIds(text: string): readonly string[] {
  * leave of INLINE_ARTIFACT_LIMIT. Read from the ids in the text alone, so the layout never waits on
  * a lookup; an id that resolves to nothing previews nothing. `previous` keeps an unchanged entry's
  * identity, so a memoized row holds while another streams (#2763).
+ * Returns the layout plus a `tail` function for the final reply, whose text can grow independently.
  */
-export function layoutReplyArtifactPreviews(
-  rows: readonly TimelineRenderRow[],
-  turns: TimelineTurns,
-  previous?: ReadonlyMap<string, ReplyArtifactPreviews>,
-): Map<string, ReplyArtifactPreviews> {
-  const { layout, tail } = replyPreviewLayout(rows, turns, previous);
-  const last = rows.at(-1);
-  if (last?.kind === "item" && last.item.kind === "agent_message") {
-    const preview = tail?.(last.item.text);
-    if (preview) layout.set(last.key, preview);
-  }
-  return layout;
-}
-
 function replyPreviewLayout(
   rows: readonly TimelineRenderRow[],
   turns: TimelineTurns,
