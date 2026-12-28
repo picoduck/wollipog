@@ -2089,6 +2089,8 @@ export class SessionStore {
       writeFileSync(tmp, serialized);
       this.fsyncFile(tmp);
       renameSync(tmp, p);
+      // The row is readable from here on, even if a later step of this write fails.
+      this.sessionFileObserver?.written(meta);
     } finally {
       rmSync(tmp, { force: true });
     }
@@ -3229,6 +3231,17 @@ export class SessionStore {
       }
     }
     return next;
+  }
+
+  private sessionFileObserver?: { written(meta: SessionMeta): void; removed(sessionId: string): void };
+
+  /**
+   * One runner-owned observer of every session row this store creates, rewrites or removes, whoever
+   * asked for it. Writes deferred by `patchMeta` (`LAZY_META_KEYS`, `PREFERENCE_META_KEYS`) may never
+   * be reported. The observer must not throw, and must not write to the store.
+   */
+  observeSessionFiles(observer: { written(meta: SessionMeta): void; removed(sessionId: string): void }): void {
+    this.sessionFileObserver = observer;
   }
 
   private metaPatchObserver?: (meta: SessionMeta, patch: Partial<SessionMeta>, previous: SessionMeta) => void;
@@ -4880,11 +4893,6 @@ export class SessionStore {
     }
   }
 
-  /** Return all non-deleted session directory ids without reading or parsing meta.json files. */
-  listSessionIds(): string[] {
-    return this.sessionDirectoryIds().filter((id) => !this.isDeleted(id));
-  }
-
   /** Stream every persisted session's metadata without holding the full dataset in one array. */
   forEachSessionMeta(visit: (meta: SessionMeta) => void): void {
     this.withReconcilePass(1, () => {
@@ -5034,6 +5042,8 @@ export class SessionStore {
     }
     try {
       rmSync(this.dir(id), { recursive: true, force: true });
+      // Only a removal that finished is reported: after an error, files may remain.
+      this.sessionFileObserver?.removed(id);
     } catch {
       /* ignore */
     }

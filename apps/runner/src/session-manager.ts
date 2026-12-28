@@ -165,6 +165,7 @@ import { isDeepStrictEqual } from "node:util";
 import { makeDriver, type Driver } from "./drivers/factory.js";
 import type { ManagedWorktreeProtection } from "./managed-worktree-protection.js";
 import type { ClaudeGuardRefreshOutcome as ManagedWorktreeGuardRefreshOutcome } from "./hook-settings.js";
+import { WorktreeGuardInventory, type GuardedSession } from "./worktree-guard-inventory.js";
 import {
   managedWorktreeAdminMatches, managedWorktreeGitLayout, managedWorktreeGitWritableRoots, managedWorktreeReadOnlyPaths,
 } from "./managed-worktree-sandbox.js";
@@ -2304,7 +2305,7 @@ export class SessionManager {
   private guardStateSandbox?: GuardStateSandbox;
   /** Runner-local mirror of the live protection set consulted by the Claude guard hook. */
   private refreshManagedWorktreeGuard?: (
-    meta: SessionMeta,
+    session: Pick<SessionMeta, "sessionId">,
     protections: ManagedWorktreeProtection[],
   ) => ManagedWorktreeGuardRefreshOutcome;
 
@@ -2424,12 +2425,13 @@ export class SessionManager {
     controlPlaneInstanceId?: string,
   ) {
     this.lockOwner = `${runnerId}#${randomUUID()}`;
+    store.observeSessionFiles({
+      written: (meta) => this.worktreeGuardInventory.recordWrite(meta),
+      removed: (sessionId) => this.worktreeGuardInventory.recordRemoval(sessionId),
+    });
     // Publish changes synchronously so the guard's next invocation sees even a mid-turn
     // worktree. Forks persist their initial worktree separately in createForkTarget.
     store.observeMetaPatch((meta, patch, previous) => {
-      if (this.worktreeProtectionsIndexed) {
-        this.updateIndexedWorktreeProtections(meta);
-      }
       if (this.refreshManagedWorktreeGuard && this.patchChangesGuardProtections(meta, patch, previous)) {
         this.refreshWorktreeGuards(meta);
       }
@@ -2486,11 +2488,10 @@ export class SessionManager {
 
   private capacityRevision = 0;
   private capacityAuthority: RunnerCapacityState["authority"] = "runner_local";
-  /** Lightweight per-session index of managed worktree protections so Orchestrator launches do not
-   * scan every retained meta.json synchronously on disk when the store exceeds the 512-entry LRU cap. */
-  private worktreeProtectionsIndexed = false;
-  private readonly indexedWorktreeSessionIds = new Set<string>();
-  private readonly indexedWorktreeProtections = new Map<string, ManagedWorktreeProtection[]>();
+  /** What each stored session contributes to the worktree guards, so neither an Orchestrator launch
+   * nor a protection change scans every retained meta.json (#5371). */
+  private readonly worktreeGuardInventory = new WorktreeGuardInventory(
+    (session) => this.managedWorktreeProtections(session));
 
   /** Eagerly start the provider-HOME lease worker during runner startup so the first launch or
    * discovery probe does not block on worker cold-boot. */
@@ -2498,45 +2499,9 @@ export class SessionManager {
     this.providerHomeLeases?.warm();
   }
 
-  private updateIndexedWorktreeProtections(meta: SessionMeta): void {
-    this.indexedWorktreeSessionIds.add(meta.sessionId);
-    const own = this.managedWorktreeProtections(meta);
-    if (own.length > 0) this.indexedWorktreeProtections.set(meta.sessionId, own);
-    else this.indexedWorktreeProtections.delete(meta.sessionId);
-  }
-
-  private seedWorktreeProtectionsIndex(sessions: readonly SessionMeta[]): void {
-    this.indexedWorktreeSessionIds.clear();
-    this.indexedWorktreeProtections.clear();
-    for (const meta of sessions) this.updateIndexedWorktreeProtections(meta);
-    this.worktreeProtectionsIndexed = true;
-  }
-
-  private runnerWideIndexedProtections(excludeSessionId: string): ManagedWorktreeProtection[] {
-    if (!this.worktreeProtectionsIndexed) {
-      this.seedWorktreeProtectionsIndex(this.store.listSessions());
-    } else {
-      const currentIds = new Set(this.store.listSessionIds());
-      for (const id of this.indexedWorktreeSessionIds) {
-        if (!currentIds.has(id)) {
-          this.indexedWorktreeSessionIds.delete(id);
-          this.indexedWorktreeProtections.delete(id);
-        }
-      }
-      for (const id of currentIds) {
-        if (!this.indexedWorktreeSessionIds.has(id)) {
-          const meta = this.store.readMeta(id);
-          if (meta) this.updateIndexedWorktreeProtections(meta);
-          else this.indexedWorktreeSessionIds.add(id);
-        }
-      }
-    }
-    const collected: ManagedWorktreeProtection[] = [];
-    for (const [sid, list] of this.indexedWorktreeProtections) {
-      if (sid === excludeSessionId) continue;
-      for (const entry of list) collected.push(entry);
-    }
-    return this.uniqueGuardProtections(collected);
+  private guardInventory(): WorktreeGuardInventory {
+    if (!this.worktreeGuardInventory.seeded) this.worktreeGuardInventory.seed(this.store.listSessions());
+    return this.worktreeGuardInventory;
   }
 
   private isSessionInFlight(sessionId: string): boolean {
@@ -3426,7 +3391,7 @@ export class SessionManager {
     });
   }
 
-  private attributedWorktrees(meta: SessionMeta): SessionWorktreeView[] {
+  private attributedWorktrees(meta: GuardedSession): SessionWorktreeView[] {
     const worktrees = [...(meta.worktrees ?? [])];
     if (meta.worktreePath && !worktrees.some((worktree) => sameWorktreePath(meta.context, worktree.path, meta.worktreePath!))) {
       worktrees.push({
@@ -3475,7 +3440,7 @@ export class SessionManager {
    * managed-worktree guard hook (the runner owns the hook config dir, not SessionManager). */
   setManagedWorktreeGuardRefresh(
     refresh: (
-      meta: SessionMeta,
+      session: Pick<SessionMeta, "sessionId">,
       protections: ManagedWorktreeProtection[],
     ) => ManagedWorktreeGuardRefreshOutcome,
   ): void {
@@ -3522,23 +3487,17 @@ export class SessionManager {
 
   private refreshWorktreeGuards(meta: SessionMeta): void {
     if (!this.refreshManagedWorktreeGuard) return;
-    // Share one snapshot for this synchronous refresh only. Build it inside refreshGuardFor's
+    // Share one list for this synchronous refresh only. Build it inside refreshGuardFor's
     // failure boundary and only if an Orchestrator needs the runner-wide list (#5335).
-    let inventory: SessionMeta[] | undefined;
     let shared: ManagedWorktreeProtection[] | undefined;
-    const sessions = () => inventory ??= this.store.listSessions();
-    const runnerProtections = () => shared ??= this.uniqueGuardProtections(
-      sessions().flatMap((session) => this.managedWorktreeProtections(session)),
-    );
+    const runnerProtections = () => shared ??= this.guardInventory().protections();
     this.refreshGuardFor(meta, runnerProtections);
-    for (const other of sessions()) {
-      if (other.sessionId !== meta.sessionId && isOrchestratorLaunch(other)) {
-        this.refreshGuardFor(other, runnerProtections);
-      }
+    for (const other of this.guardInventory().orchestrators()) {
+      if (other.sessionId !== meta.sessionId) this.refreshGuardFor(other, runnerProtections);
     }
   }
 
-  private refreshGuardFor(meta: SessionMeta, runnerProtections: () => ManagedWorktreeProtection[]): void {
+  private refreshGuardFor(meta: GuardedSession, runnerProtections: () => ManagedWorktreeProtection[]): void {
     let outcome: ManagedWorktreeGuardRefreshOutcome;
     try {
       const protections = this.guardProtectionsFor(meta, runnerProtections);
@@ -3562,7 +3521,7 @@ export class SessionManager {
    * The session's own default worktree is also pinned to its branch (#1650): its identity is
    * `agent/<session-id>`, re-proved before every turn, so switching it would park the session in
    * worktree recovery. A worktree the session created or attached for another branch is not. */
-  managedWorktreeProtections(meta: SessionMeta): ManagedWorktreeProtection[] {
+  managedWorktreeProtections(meta: GuardedSession): ManagedWorktreeProtection[] {
     return this.attributedWorktrees(meta)
       .filter((worktree) => worktree.source !== "attached" || worktree.reusedInPlace === true)
       .map((worktree) => ({
@@ -3583,11 +3542,11 @@ export class SessionManager {
    * read-only derivation keeps using the session's own set, because it is a list of mounts.
    */
   managedWorktreeGuardProtections(meta: SessionMeta): ManagedWorktreeProtection[] {
-    return this.guardProtectionsFor(meta, () => this.runnerWideIndexedProtections(meta.sessionId));
+    return this.guardProtectionsFor(meta, () => this.guardInventory().protections(meta.sessionId));
   }
 
   private guardProtectionsFor(
-    meta: SessionMeta,
+    meta: GuardedSession,
     runnerProtections: () => ManagedWorktreeProtection[],
   ): ManagedWorktreeProtection[] {
     const own = this.managedWorktreeProtections(meta);
@@ -8404,6 +8363,8 @@ export class SessionManager {
     const pendingWorktreeCleanup = this.cleanupJournal.list();
     const currentCheckpointOwnershipKeys = new Set<string>();
     const storedSessions = this.store.listSessions();
+    // Before anything below patches a session: each later write updates this in step.
+    this.worktreeGuardInventory.seed(storedSessions);
     void this.reconcileProviderStateStorage(storedSessions);
     // Fences a crashed or unproven runner process left (#4256), before any relaunch can inherit one.
     try {
@@ -8690,7 +8651,6 @@ export class SessionManager {
       reconciledSessions.push(finalMeta);
       this.scheduleHistoricalClaudeJobReconciliation(finalMeta, "startup");
     }
-    this.seedWorktreeProtectionsIndex(reconciledSessions);
     this.ensureCapacityInventory(reconciledSessions);
     // Register every known-session namespace synchronization before replaying cleanup records.
     // Otherwise a reaper invoked at the top of this method could capture an empty promise slot,
