@@ -18620,6 +18620,107 @@ button.review-finding-location {
 @media (hover: hover) {
   .transcript-tail-anchor > .btn.transcript-tail-control.is-recovering:hover { background: var(--bg-elev-2); }
 }
+/* The transcript minimap (#8; docs/design-system.md §4.13): one mark per message the person typed, in
+   the gutter beside the reading column. It is placed in the reader, outside the scroller, and only
+   where that gutter is empty: 56px each side of --chat-max. Marks are 8px apart until the rail would
+   leave the reader, then closer. Only opacity and transform move. */
+.transcript-minimap { display: none; }
+@container chat-reading (min-width: 972px) and (min-height: 240px) {
+  @media (hover: hover) and (pointer: fine) {
+    .transcript-minimap {
+      position: absolute;
+      z-index: var(--z-sticky);
+      top: 0;
+      bottom: 0;
+      left: var(--space-1);
+      display: block;
+      width: 40px;
+      /* The component caps this at its marks' own 8px spacing. */
+      height: calc(100% - 2 * var(--space-12));
+      margin-block: auto;
+      padding-block: var(--space-3);
+      border-radius: var(--radius-sm);
+      cursor: pointer;
+    }
+  }
+}
+.transcript-minimap-track { position: relative; height: 100%; }
+.transcript-minimap-mark {
+  position: absolute;
+  left: var(--space-2);
+  width: 24px;
+  height: 2px;
+  margin-top: -1px;
+  border-radius: var(--radius-pill);
+  background: var(--text-dim);
+  opacity: 0.4;
+  transform: scaleX(0.5);
+  transform-origin: left;
+  transition: opacity var(--dur-fast) var(--ease-out), transform var(--dur-fast) var(--ease-out);
+}
+.transcript-minimap-mark[data-in-view] { background: var(--text); opacity: 1; }
+.transcript-minimap-mark[data-active] { background: var(--accent); opacity: 1; transform: none; }
+/* Beside the mark it describes; TranscriptMinimap keeps it whole inside the reader. It never takes the
+   pointer, so it cannot come between the person and the transcript. */
+.transcript-minimap-card {
+  position: absolute;
+  top: var(--space-3);
+  left: calc(100% + var(--space-1));
+  width: 320px;
+  padding: var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-elev);
+  box-shadow: var(--elev-2);
+  pointer-events: none;
+}
+.transcript-minimap-prompt {
+  overflow: hidden;
+  color: var(--text);
+  font: var(--type-body-strong);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.transcript-minimap-reply {
+  display: -webkit-box;
+  overflow: hidden;
+  min-height: 1lh;
+  margin-top: var(--space-1);
+  color: var(--text-dim);
+  font: var(--type-small);
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+}
+.transcript-minimap-reply[data-quiet] { color: var(--text-faint); }
+
+/* Your Messages (#8): the same messages as a list, from the session's More Actions. */
+.your-messages {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.your-messages button {
+  display: block;
+  overflow: hidden;
+  width: 100%;
+  min-height: var(--row-h-dense);
+  padding: var(--space-2) var(--space-3);
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: none;
+  color: var(--text);
+  font: var(--type-body);
+  text-align: left;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+}
+@media (pointer: coarse) { .your-messages button { min-height: var(--row-h); } }
+.your-messages button[aria-current] { background: var(--surface-selected); }
+@media (hover: hover) {
+  .your-messages button:not([aria-current]):hover { background: var(--bg-elev-3); }
+}
 /* The head of a bounded window (#2172): one row in every state, a hairline, centered content and a
    hairline. The content is Load Earlier Activity, a loading line or a compact danger notice. */
 .tl-earlier {

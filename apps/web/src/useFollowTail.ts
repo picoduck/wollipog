@@ -89,6 +89,9 @@ export interface FollowTailApi {
   getInitialAnchor: () => VirtualScrollAnchor | null;
   onVisibleAnchorChange: (anchor: VirtualScrollAnchor) => void;
   onAnchorLost: (anchor: VirtualScrollAnchor) => void;
+  /** Forgets the reading position because the caller replaces the rows it is in and places the reader
+   * itself. Losing that row would otherwise return them to the latest message. */
+  releaseAnchor: () => void;
   onScroll: () => void;
   onWheel: (event: Pick<WheelEvent, "deltaY">) => void;
   onPointerMove: (event: Pick<PointerEvent, "buttons">) => void;
@@ -757,6 +760,11 @@ export function useFollowTail({
     follow();
   }, [currentKey, follow, snapshotGeneration]);
 
+  const releaseAnchor = useCallback(() => {
+    anchorRef.current = null;
+    persist();
+  }, [persist]);
+
   const getInitialAnchor = useCallback(() =>
     stateRef.current === "following" ? null : anchorRef.current, []);
 
@@ -784,6 +792,7 @@ export function useFollowTail({
     getInitialAnchor,
     onVisibleAnchorChange,
     onAnchorLost,
+    releaseAnchor,
     onScroll,
     onWheel,
     onPointerMove,

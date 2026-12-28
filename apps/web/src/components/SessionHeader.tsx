@@ -102,6 +102,7 @@ export function SessionHeader({
   childRequests,
   onOpenBackgroundWork,
   onOpenAttention,
+  onOpenYourMessages,
   titleId,
   covered = false,
   developmentBuild = DEVELOPMENT_BUILD,
@@ -170,6 +171,8 @@ export function SessionHeader({
   /** Opens the inspectable managed-job inventory. */
   onOpenBackgroundWork?: () => void;
   onOpenAttention?: () => void;
+  /** Opens the list of the messages the person typed; absent until there are two to choose from. */
+  onOpenYourMessages?: () => void;
   /** Set when this bar owns the page heading (`page-title` focus-rescue anchor). */
   titleId?: string;
   /** A phone's side panel sheet covers the bar (#2888): it is inert, so neither focus nor a screen
@@ -404,6 +407,17 @@ export function SessionHeader({
         ),
       ] : [],
       [
+        onOpenYourMessages && (
+          <MenuItem
+            key="your-messages"
+            onClick={() => {
+              closeMenu(false);
+              onOpenYourMessages();
+            }}
+          >
+            Your Messages…
+          </MenuItem>
+        ),
         <MenuItem
           key="rename"
           disabled={renameRefusal !== null}

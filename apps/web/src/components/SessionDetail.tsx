@@ -162,6 +162,9 @@ import {
   useOffscreenReceipts,
   useRecoveryAnnouncement,
 } from "./TranscriptTailControl.js";
+import { TranscriptMinimap, type TranscriptMinimapHandle } from "./TranscriptMinimap.js";
+import { usePromptOutline } from "./usePromptOutline.js";
+import { YourMessagesDialog } from "./YourMessagesDialog.js";
 import { agentOwnsPermissionModes, nativePlanModeActive, ApprovalsControl, ComposerButton, ModelEffortControl, useModelSettingsAvailable } from "./ComposerControls.js";
 import { reportRenderProbe, SESSION_DETAIL_PROBE, SESSION_VIEW_PROBE, TRANSCRIPT_PROBE } from "./render-probe.js";
 import {
@@ -1195,6 +1198,10 @@ function sameComposerTriggers(left: ComposerTriggers, right: ComposerTriggers): 
  * shows the chunks streamed into the trailing reply since `items` was derived from
  * `itemsDerivedFrom`, which render the transcript without the session view around it (#2763).
  */
+/** How close to the end of a jumped-to window, in reader heights, later activity loads. */
+const LATER_ACTIVITY_LOOKAHEAD = 1.5;
+const LATER_ACTIVITY_PAGES_PER_SCROLL = 3;
+
 const ProfiledEventTimeline = memo(function ProfiledEventTimeline({ liveSessionId, itemsDerivedFrom, readLocal, items,
   assistantTurnErrorId, assistantHoldErrorId, ...props }:
   ComponentProps<typeof EventTimeline> & {
@@ -1343,6 +1350,7 @@ function SessionDetailLoaded({
   const {
     loadEvents,
     loadTurnStartWindow,
+    loadPromptWindow,
     loadHistoryPreviewHandoff,
     loadOlderEvents,
     beginOlderEventsLoad,
@@ -1416,9 +1424,16 @@ function SessionDetailLoaded({
     const window = s.eventWindows.get(sessionId);
     return window?.eventEpoch === (s.sessions.get(sessionId)?.eventEpoch ?? 0) ? window : undefined;
   });
+  const cachedEventHistoryRef = useRef(cachedEventHistory);
+  cachedEventHistoryRef.current = cachedEventHistory;
   const eventHistory = historyPreview.active && cachedEventHistory
     ? { ...cachedEventHistory, refreshing: false } : cachedEventHistory;
   const eventWindow = historyPreview.active ? historyPreview.window : cachedEventWindow;
+  // The reader jumped to an earlier message (#8), and rows between it and the latest are not loaded.
+  const inPromptWindow = eventWindow?.promptWindow === true && !eventWindow.complete;
+  /** Counts the windows a jump installed. A history read that began before one belongs to the rows it
+   * replaced. */
+  const promptWindowLoadsRef = useRef(0);
   const runner = useStoreSelector((s) => s.runners.get(session.runnerId));
   const showAgentLogs = useShowAgentLogs();
   // Select only the derived boolean so unrelated session changes do not re-render SessionDetailLoaded (#5192).
@@ -3205,7 +3220,9 @@ function SessionDetailLoaded({
     const epoch = recoveryEventEpoch;
     const generation = recoveryGeneration;
     const after = recoveryReadAfter(sessionId, epoch, generation);
-    const isCurrent = () => !cancelled && (gapFence === null || isEventGapRecoveryCurrent(gapFence));
+    const promptWindowLoads = promptWindowLoadsRef.current;
+    const isCurrent = () => !cancelled && promptWindowLoadsRef.current === promptWindowLoads &&
+      (gapFence === null || isEventGapRecoveryCurrent(gapFence));
     const historyOptions: SessionHistoryRecoveryOptions = {
       fetchPage: api.getSessionEventPage,
       applyPage: (id, events, pageEpoch, revision, complete) =>
@@ -3233,7 +3250,7 @@ function SessionDetailLoaded({
     // After the budget, a paused reader keeps its slice while a separately retained current tail
     // makes returning to live independent of the gap's size. Missing middle rows are reader-driven.
     const openWindow = (turnStartReadKeyRef.current === openingReadKey &&
-      eventWindow?.openingStartSeq !== undefined && !eventWindow.complete) || shouldReadOpeningWindow({
+      eventWindow?.openingStartSeq !== undefined && !eventWindow.complete && !inPromptWindow) || shouldReadOpeningWindow({
       recoveryAfter: after,
       hasSavedReadingPosition: !canReplaceWithWindow(),
     });
@@ -4367,6 +4384,14 @@ function SessionDetailLoaded({
     return () => window.removeEventListener("keydown", onStopTurnShortcut);
   }, [canStopTurn, cancelTurnRefusal, mode, stopTurn]);
 
+  const [pendingTurnView, setPendingTurnView] = useState<{
+    target: { turnId: string } | { seq: number };
+    historyKey: string;
+    requestedBase: number | null;
+  } | null>(null);
+  /** A message chosen on the minimap (#8) is being read; the reader is on their way to it. */
+  const [promptReadPending, setPromptReadPending] = useState(false);
+  const headingToPrompt = promptReadPending || (pendingTurnView !== null && "seq" in pendingTurnView.target);
   // Follow state belongs to the stable session surface, so compact/expanded mode changes preserve
   // the reader's position while a session change resets to live output.
   const followTail = useFollowTail({
@@ -4376,6 +4401,7 @@ function SessionDetailLoaded({
     persistenceScope: historyPreview.active ? `${instanceScope}:preview:${recoveryEventEpoch}:${historyPreview.viewRevision}` : instanceScope,
     rows: items,
     allowFollowing: !historyPreview.active,
+    resumeAtBottom: !inPromptWindow && !headingToPrompt,
     rowGeneration: session.eventEpoch ?? 0,
     openingAnchor: eventWindow?.openingStartSeq && evs?.[0]
       ? { key: `item:${evs[0].payload.kind}:${eventWindow.openingStartSeq}`, offset: 0 }
@@ -4640,15 +4666,14 @@ function SessionDetailLoaded({
     else restoreExpandedPanel();
     revealCurrentOperation(eventId);
   }, [isMobile, restoreExpandedPanel, revealCurrentOperation]);
-  // View Turn from Background Work (#2858). A turn outside the loaded window loads earlier activity a
+  // `pendingTurnView`: View Turn from Background Work (#2858). A turn outside the loaded window loads earlier activity a
   // page at a time until its prompt arrives, then lands there; it gives up when history runs out or
   // a page fails to load (whose error the transcript's head shows), or when the history is rebuilt.
-  const [pendingTurnView, setPendingTurnView] = useState<{
-    turnId: string;
-    historyKey: string;
-    requestedBase: number | null;
-  } | null>(null);
+  // A message chosen on the minimap whose window cannot be read on its own takes the same way.
+  const promptJumpRef = useRef(0);
   const viewBackgroundTurn = useCallback((turnId: string) => {
+    promptJumpRef.current += 1;
+    setPromptReadPending(false);
     const loaded = backgroundParentTurns.get(turnId);
     if (loaded) {
       setPendingTurnView(null);
@@ -4657,19 +4682,34 @@ function SessionDetailLoaded({
     }
     if (isMobile) rightPanelRef.current.close();
     else restoreExpandedPanel();
-    setPendingTurnView({ turnId, historyKey: timelineRenderHistoryKey, requestedBase: null });
+    setPendingTurnView({ target: { turnId }, historyKey: timelineRenderHistoryKey, requestedBase: null });
   }, [backgroundParentTurns, isMobile, restoreExpandedPanel, revealTranscriptItemFromPanel, timelineRenderHistoryKey]);
+  const userMessageLoaded = (seq: number) => items.some((item) => item.id === seq && item.kind === "user_message");
   useEffect(() => {
     if (!pendingTurnView) return;
     if (pendingTurnView.historyKey !== timelineRenderHistoryKey) {
       setPendingTurnView(null);
       return;
     }
-    const loaded = backgroundParentTurns.get(pendingTurnView.turnId);
-    if (loaded) {
-      setPendingTurnView(null);
-      revealCurrentOperation(loaded.eventId);
-      return;
+    const { target } = pendingTurnView;
+    if ("seq" in target) {
+      if (userMessageLoaded(target.seq)) {
+        setPendingTurnView(null);
+        revealTranscriptEvent(target.seq, "question");
+        return;
+      }
+      // Earlier pages lead only to an earlier message.
+      if (eventWindow && target.seq >= eventWindow.baseSeq) {
+        setPendingTurnView(null);
+        return;
+      }
+    } else {
+      const loaded = backgroundParentTurns.get(target.turnId);
+      if (loaded) {
+        setPendingTurnView(null);
+        revealCurrentOperation(loaded.eventId);
+        return;
+      }
     }
     if (historyPreview.active) {
       if (historyPreview.isLoadingOlder()) {
@@ -4689,9 +4729,90 @@ function SessionDetailLoaded({
       return;
     }
     setPendingTurnView({ ...pendingTurnView, requestedBase: base });
-  }, [pendingTurnView, backgroundParentTurns, eventWindow?.baseSeq, eventWindow?.hasOlder, olderReadReleases,
-    timelineRenderHistoryKey, loadOlder, revealCurrentOperation,
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pendingTurnView, backgroundParentTurns, items, eventWindow?.baseSeq, eventWindow?.hasOlder, olderReadReleases,
+    timelineRenderHistoryKey, loadOlder, revealCurrentOperation, revealTranscriptEvent,
     historyPreview.active, historyPreview.isLoadingOlder, historyPreview.waitForOlder]);
+
+  // The transcript minimap and Your Messages (#8). The outline is read once the opening rows are
+  // settled, so it never competes with them; a preview pane and a snapshot in the runner's own
+  // coordinates have none.
+  const minimapEnabled = mode === "expanded" && !historyPreview.active && openingHistoryFillSettled;
+  const prompts = usePromptOutline({
+    sessionId, eventEpoch: recoveryEventEpoch, enabled: minimapEnabled, events: cachedEvents,
+    refreshKey: `${recoveryGeneration}:${eventWindow?.laterGap !== undefined}`,
+  });
+  const minimapRef = useRef<TranscriptMinimapHandle>(null);
+  const readerRegionRef = useRef<HTMLDivElement>(null);
+  const visibleSeqsRef = useRef<readonly [number, number] | null>(null);
+  const onVisibleSeqChange = useCallback((firstSeq: number, lastSeq: number) => {
+    visibleSeqsRef.current = [firstSeq, lastSeq];
+    minimapRef.current?.syncVisible();
+  }, []);
+  const [yourMessagesOpen, setYourMessagesOpen] = useState(false);
+  const openYourMessages = useCallback(() => setYourMessagesOpen(true), []);
+  const jumpToPromptRef = useRef<(seq: number) => void>(() => {});
+  jumpToPromptRef.current = (seq) => {
+    const attempt = ++promptJumpRef.current;
+    setPendingTurnView(null);
+    if (userMessageLoaded(seq)) {
+      setPromptReadPending(false);
+      revealTranscriptEvent(seq, "question");
+      return;
+    }
+    setPromptReadPending(true);
+    const wasFollowing = followTail.isFollowingNow();
+    const historyKey = timelineRenderHistoryKey;
+    followTail.pause();
+    // A later choice, another session, or a return to the latest message all replace this one.
+    const isCurrent = () => detailMountedRef.current && promptJumpRef.current === attempt &&
+      timelineHistoryKeyRef.current === timelineHistoryKey && !followTail.isFollowingNow();
+    const walk = () => setPendingTurnView({ target: { seq }, historyKey, requestedBase: null });
+    void api.getSessionTurnPage(sessionId, seq, recoveryEventEpoch).then((page) => {
+      if (!isCurrent()) return;
+      promptWindowLoadsRef.current += 1;
+      if (loadPromptWindow(sessionId, page, cachedEventHistoryRef.current?.recoveryRevision ?? recoveryRevision ?? -1,
+        recoveryGeneration)) followTail.releaseAnchor();
+      else promptWindowLoadsRef.current -= 1;
+      // Revealed once its row is there. Rows with gaps cannot be a window of their own, so a refused
+      // one is reached through the earlier pages instead.
+      walk();
+    }).catch((cause: unknown) => {
+      if (!isCurrent()) return;
+      if (cause instanceof ApiError && cause.status === 404) {
+        walk();
+        return;
+      }
+      if (wasFollowing) followTail.follow();
+      showToast("Couldn't load that message. Try again.", { tone: "error" });
+    }).finally(() => { if (promptJumpRef.current === attempt) setPromptReadPending(false); });
+  };
+  const jumpToPrompt = useCallback((seq: number) => jumpToPromptRef.current(seq), []);
+  useEffect(() => () => {
+    promptJumpRef.current += 1;
+    setPromptReadPending(false);
+  }, [timelineHistoryKey]);
+
+  // Below a message the reader jumped to, later activity loads as they near its end, as earlier
+  // activity does near the head. One scroll reads a few pages at most: a long run of steps folds into
+  // one row, so the end can stay in view through many of them.
+  const laterPagesLeftRef = useRef(0);
+  const laterGap = eventWindow?.laterGap;
+  const loadLaterNearEnd = () => {
+    const scroll = scrollRef.current;
+    if (!inPromptWindow || !laterGap || laterGap.loading || laterGap.error || timelineRevealRequest || pendingTurnView ||
+        laterPagesLeftRef.current <= 0 || !scroll || scroll.clientHeight <= 0 ||
+        scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight > LATER_ACTIVITY_LOOKAHEAD * scroll.clientHeight) return;
+    if (loadLater()) laterPagesLeftRef.current -= 1;
+  };
+  const loadLaterNearEndRef = useRef(loadLaterNearEnd);
+  loadLaterNearEndRef.current = loadLaterNearEnd;
+  useEffect(() => {
+    if (!inPromptWindow || laterGap?.loading) return;
+    // After the rows of the last page have been laid out.
+    const frame = window.requestAnimationFrame(() => loadLaterNearEndRef.current());
+    return () => window.cancelAnimationFrame(frame);
+  }, [inPromptWindow, laterGap?.afterSeq, laterGap?.loading, timelineRevealRequest, pendingTurnView]);
   const previewNavigationControls = useMemo<PreviewNavigationControls>(() => ({
     beginProgrammaticScroll: followTail.beginProgrammaticScroll,
     follow: followTail.follow,
@@ -5845,6 +5966,16 @@ function SessionDetailLoaded({
   // reporting the active turn (with its waiting reason, elapsed time, and counts) through
   // input_required, which the running/starting flag alone would hide (regression coverage).
   const activeTurnVisible = working || activeTurnProgress !== null;
+  // The message the running turn answers, if the person typed it. In a window that ends before that
+  // turn the newest message is the best answer.
+  const runningPromptSeq = useMemo(() => {
+    if (!activeTurnVisible || prompts.length === 0) return null;
+    if (inPromptWindow) return prompts.at(-1)!.seq;
+    for (let index = items.length - 1; index >= 0; index -= 1) {
+      if (items[index]!.kind === "user_message") return items[index]!.id;
+    }
+    return null;
+  }, [activeTurnVisible, inPromptWindow, items, prompts]);
   // Name the current step when it's an in-flight tool call; otherwise a plain "Working…".
   const lastItem = items[items.length - 1];
   const workingLabel =
@@ -7692,6 +7823,7 @@ function SessionDetailLoaded({
             onOpen: () => rightPanel.show("subagents"),
           } : undefined}
           childRequests={{ count: humanDescendantRequests, onOpen: openChildRequests }}
+          onOpenYourMessages={prompts.length > 1 ? openYourMessages : undefined}
           onOpenBackgroundWork={() => rightPanel.show("background")}
           onOpenAttention={() => {
             restoreExpandedPanel();
@@ -7816,7 +7948,20 @@ function SessionDetailLoaded({
           >
             {/* The reader region: the scroller, and NOTHING below it. It clips, so in a pane
                 shorter than the scroller's padding floor nothing can paint over the status strip. */}
-            <div className="detail-reader">
+            <div className="detail-reader" ref={readerRegionRef}>
+            {prompts.length > 1 && !isMobile && (
+              <TranscriptMinimap
+                ref={minimapRef}
+                sessionId={sessionId}
+                eventEpoch={recoveryEventEpoch}
+                prompts={prompts}
+                visible={visibleSeqsRef}
+                runningSeq={runningPromptSeq}
+                scrollRef={scrollRef}
+                readerRef={readerRegionRef}
+                onJump={jumpToPrompt}
+              />
+            )}
             {/* The history notice heads the reading column in its own band above the scroller
                 (#2172): it takes its height, so it never covers a row, and it stays in view while
                 the reader is at the tail. */}
@@ -7854,6 +7999,8 @@ function SessionDetailLoaded({
               onScroll={(event) => {
                 followTail.onScroll();
                 maybeLoadEarlier(event.currentTarget);
+                laterPagesLeftRef.current = LATER_ACTIVITY_PAGES_PER_SCROLL;
+                loadLaterNearEnd();
               }}
               onWheel={(event) => {
                 if (!isReaderInput(event)) return;
@@ -7988,6 +8135,7 @@ function SessionDetailLoaded({
                         initialDisclosure={!historyPreview.active && handoffDisclosure.current?.key === timelineHistoryKey
                           ? handoffDisclosure.current.values : undefined}
                         onVisibleAnchorChange={followTail.onVisibleAnchorChange}
+                        onVisibleSeqChange={minimapEnabled ? onVisibleSeqChange : undefined}
                         onAnchorLost={followTail.onAnchorLost}
                         // Keep checkpoint actions discoverable when the runner or worktree cannot
                         // currently satisfy them; activation still uses the existing API contract.
@@ -8044,7 +8192,7 @@ function SessionDetailLoaded({
                 </div>
               )}
               {sentMessageReceipts}
-              {transcriptRowsShown && activeTurnVisible && (
+              {transcriptRowsShown && activeTurnVisible && !inPromptWindow && (
                 <WorkingIndicator
                   connected={runnerOnline}
                   label={workingLabel}
@@ -8120,6 +8268,10 @@ function SessionDetailLoaded({
                   : assistantLogin ? <ProviderLoginCard runnerId={session.runnerId} login={assistantLogin} embedded />
                   : <p>Starting sign-in…</p>}
               </Modal>
+            )}
+            {yourMessagesOpen && (
+              <YourMessagesDialog prompts={prompts} visible={visibleSeqsRef} onJump={jumpToPrompt}
+                onClose={() => setYourMessagesOpen(false)} />
             )}
             {switchAccountOpen && (
               <SwitchAccountDialog

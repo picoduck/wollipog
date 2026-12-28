@@ -1070,6 +1070,35 @@ test("losing the saved logical row clears the snapshot and recovers to the live 
   container.remove();
 });
 
+test("rows replaced on purpose take their anchor with them, without returning to the latest (#8)", async () => {
+  const container = domWindow.document.createElement("div") as unknown as HTMLDivElement;
+  domWindow.document.body.append(container as never);
+  const root = createRoot(container);
+  let api!: FollowTailApi;
+  await act(async () => {
+    root.render(<Harness sessionId="released-anchor" revision={0} mode="expanded" scope="released-anchor"
+      onApi={(next) => { api = next; }} />);
+  });
+  const transcript = container.firstElementChild as HTMLElement;
+  setScrollMetrics(transcript, { scrollTop: 300, scrollHeight: 1_000, clientHeight: 200 });
+  transcript.scrollTo = (() => {}) as typeof transcript.scrollTo;
+  const replaced = { key: "replaced-row", offset: -11 };
+  await act(async () => {
+    api.pause();
+    api.onVisibleAnchorChange(replaced);
+    api.releaseAnchor();
+  });
+  assert.equal(api.getInitialAnchor(), null);
+  await act(async () => { api.onAnchorLost(replaced); });
+  assert.equal(transcript.dataset.state, "paused");
+
+  const next = { key: "new-row", offset: 4 };
+  await act(async () => { api.onVisibleAnchorChange(next); });
+  assert.deepEqual(api.getInitialAnchor(), next, "the new rows anchor the reader as usual");
+  await act(async () => { root.unmount(); });
+  container.remove();
+});
+
 test("composer growth and shrink are layout, never reader intent", async () => {
   MockResizeObserver.instances.length = 0;
   const container = domWindow.document.createElement("div") as unknown as HTMLDivElement;

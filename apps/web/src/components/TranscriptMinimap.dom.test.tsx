@@ -1,0 +1,170 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import React, { act, Profiler } from "react";
+import { createRoot } from "react-dom/client";
+import { Window } from "happy-dom";
+import { api, type ApiClient } from "../api.js";
+import { ApiProvider } from "../api-context.js";
+import { installDomTestCleanup } from "../dom-test-cleanup.js";
+import type { PromptEntry } from "../prompt-outline.js";
+import { MINIMAP_REPLY_DELAY_MS, TranscriptMinimap, type TranscriptMinimapHandle } from "./TranscriptMinimap.js";
+import { YourMessagesDialog } from "./YourMessagesDialog.js";
+
+const domWindow = new Window({ url: "http://localhost/" });
+installDomTestCleanup(domWindow);
+// The rail is 400px tall from the top of the page: with five messages, one mark every 100px.
+Object.defineProperty(domWindow.HTMLElement.prototype, "clientHeight", { configurable: true, get() { return 400; } });
+Object.defineProperty(domWindow.Element.prototype, "getBoundingClientRect", {
+  configurable: true, value: () => ({ top: 0, bottom: 400, height: 400, left: 0, right: 40, width: 40 }),
+});
+domWindow.Element.prototype.scrollIntoView = () => {};
+for (const [name, value] of Object.entries({
+  window: domWindow, document: domWindow.document, navigator: domWindow.navigator, HTMLElement: domWindow.HTMLElement,
+  Element: domWindow.Element, Node: domWindow.Node, KeyboardEvent: domWindow.KeyboardEvent, React,
+  ResizeObserver: class { observe() {} unobserve() {} disconnect() {} }, IS_REACT_ACT_ENVIRONMENT: true,
+})) Object.defineProperty(globalThis, name, { configurable: true, writable: true, value });
+
+const prompts: PromptEntry[] = [10, 20, 30, 40, 50].map((seq) => ({ seq, text: seq === 30 ? "" : `Message ${seq}` }));
+const wait = (ms: number) => act(async () => { await new Promise((resolve) => setTimeout(resolve, ms)); });
+
+let mounted = 0;
+async function mount({ runningSeq = null as number | null, reply = async (seq: number): Promise<string | null> => `Reply **${seq}**` } = {}) {
+  const reads: number[] = [];
+  const signals: AbortSignal[] = [];
+  const jumps: number[] = [];
+  let commits = 0;
+  const sessionId = `session-${++mounted}`;
+  const client = { ...api, getSessionPromptReply: async (_id: string, seq: number, eventEpoch: number, signal: AbortSignal) => {
+    reads.push(seq);
+    signals.push(signal);
+    return { seq, eventEpoch, reply: await reply(seq) };
+  } } as ApiClient;
+  const visible: { current: readonly [number, number] | null } = { current: null };
+  const handle = React.createRef<TranscriptMinimapHandle>();
+  const readerRef = { current: document.createElement("div") as unknown as HTMLElement };
+  const host = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(host as unknown as HTMLElement);
+  await act(async () => root.render(
+    <ApiProvider client={client}>
+      <Profiler id="minimap" onRender={() => { commits += 1; }}>
+        <TranscriptMinimap ref={handle} sessionId={sessionId} eventEpoch={0} prompts={prompts} visible={visible}
+          runningSeq={runningSeq} scrollRef={readerRef} readerRef={readerRef} onJump={(seq) => jumps.push(seq)} />
+      </Profiler>
+    </ApiProvider>));
+  const rail = host.querySelector<HTMLElement>(".transcript-minimap")!;
+  return {
+    reads, signals, jumps, rail,
+    commits: () => commits,
+    show: (first: number, last: number) => { visible.current = [first, last]; handle.current!.syncVisible(); },
+    marks: (attribute: string) => [...rail.querySelectorAll(".transcript-minimap-mark")]
+      .flatMap((mark, index) => mark.hasAttribute(attribute) ? [index] : []),
+    point: (clientY: number) => act(async () => {
+      rail.dispatchEvent(new domWindow.PointerEvent("pointermove", { bubbles: true, clientY }) as never);
+    }),
+    click: (clientY: number) => act(async () => {
+      rail.dispatchEvent(new domWindow.MouseEvent("click", { bubbles: true, clientY }) as never);
+    }),
+    press: (key: string) => act(async () => {
+      rail.dispatchEvent(new domWindow.KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }) as never);
+    }),
+    text: (part: "prompt" | "reply") => rail.querySelector(`.transcript-minimap-${part}`)?.textContent,
+    unmount: () => act(async () => { root.unmount(); host.remove(); }),
+  };
+}
+
+test("scrolling moves the marks in view without rendering the minimap", async () => {
+  const view = await mount();
+  assert.equal(view.rail.querySelectorAll(".transcript-minimap-mark").length, 5);
+  assert.deepEqual(view.marks("data-in-view"), []);
+  const commits = view.commits();
+  view.show(12, 25);
+  assert.deepEqual(view.marks("data-in-view"), [0, 1], "a long reply keeps its message's mark");
+  view.show(41, 48);
+  assert.deepEqual(view.marks("data-in-view"), [3]);
+  assert.equal(view.commits(), commits);
+  await view.unmount();
+});
+
+test("pointing at a mark previews the message and its reply, read once and only after a pause", async () => {
+  const view = await mount();
+  await view.point(110);
+  await view.point(195);
+  assert.equal(view.text("prompt"), "Attachment Only");
+  await view.point(305);
+  assert.deepEqual([view.text("prompt"), view.text("reply")], ["Message 40", ""]);
+  assert.deepEqual(view.marks("data-active"), [3]);
+  assert.deepEqual(view.reads, [], "crossing the rail reads nothing");
+  await wait(MINIMAP_REPLY_DELAY_MS + 20);
+  assert.equal(view.text("reply"), "Reply 40", "and the reply is plain text");
+  await view.point(0);
+  await view.point(300);
+  assert.equal(view.text("reply"), "Reply 40");
+  await wait(MINIMAP_REPLY_DELAY_MS + 20);
+  assert.deepEqual(view.reads, [40]);
+  await view.click(300);
+  assert.deepEqual(view.jumps, [40]);
+  await view.unmount();
+});
+
+test("a running, unanswered or failed reply says so, and leaving cancels its read", async () => {
+  let release: ((reply: string | null) => void) | undefined;
+  const view = await mount({ runningSeq: 50, reply: (seq) => {
+    if (seq === 10) return Promise.reject(new Error("offline"));
+    if (seq === 20) return Promise.resolve(null);
+    return new Promise((resolve) => { release = resolve; });
+  } });
+  await view.point(400);
+  await wait(MINIMAP_REPLY_DELAY_MS + 20);
+  assert.equal(view.text("reply"), "Still Running");
+  assert.deepEqual(view.reads, []);
+  await view.point(100);
+  await wait(MINIMAP_REPLY_DELAY_MS + 20);
+  assert.equal(view.text("reply"), "No Reply");
+  await view.point(0);
+  await wait(MINIMAP_REPLY_DELAY_MS + 20);
+  assert.equal(view.text("reply"), "Couldn't load the reply.");
+  await view.point(300);
+  await wait(MINIMAP_REPLY_DELAY_MS + 20);
+  await act(async () => { view.rail.dispatchEvent(new domWindow.PointerEvent("pointerout", { bubbles: true }) as never); });
+  assert.equal(view.text("prompt"), undefined);
+  assert.equal(view.signals.at(-1)!.aborted, true);
+  await act(async () => release!("late"));
+  await view.unmount();
+});
+
+test("the keyboard starts at the message being read, moves, jumps and closes", async () => {
+  const view = await mount();
+  view.show(22, 25);
+  await act(async () => view.rail.focus());
+  assert.equal(view.text("prompt"), "Message 20");
+  await view.press("ArrowDown");
+  assert.equal(view.rail.getAttribute("aria-valuetext"), "3 of 5: Attachment Only");
+  await view.press("End");
+  await view.press("ArrowDown");
+  assert.equal(view.rail.getAttribute("aria-valuenow"), "5");
+  await view.press("Home");
+  await view.press("Enter");
+  assert.deepEqual(view.jumps, [10]);
+  await view.press("Escape");
+  assert.equal(view.text("prompt"), undefined);
+  await view.unmount();
+});
+
+test("Your Messages opens at the message being read and goes to the chosen one", async () => {
+  const actions: string[] = [];
+  const host = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(host as unknown as HTMLElement);
+  await act(async () => root.render(<YourMessagesDialog prompts={prompts} visible={{ current: [22, 25] }}
+    onClose={() => actions.push("close")} onJump={(seq) => actions.push(`jump ${seq}`)} />));
+  const rows = [...document.querySelectorAll<HTMLButtonElement>(".your-messages button")];
+  assert.deepEqual(rows.map((row) => row.textContent), ["Message 10", "Message 20", "Attachment Only", "Message 40", "Message 50"]);
+  assert.equal(document.activeElement, rows[1]);
+  assert.equal(rows[1]!.getAttribute("aria-current"), "location");
+  await act(async () => {
+    rows[1]!.dispatchEvent(new domWindow.KeyboardEvent("keydown", { key: "End", bubbles: true, cancelable: true }) as never);
+  });
+  assert.equal(document.activeElement, rows[4]);
+  await act(async () => rows[3]!.click());
+  assert.deepEqual(actions, ["close", "jump 40"]);
+  await act(async () => { root.unmount(); host.remove(); });
+});
