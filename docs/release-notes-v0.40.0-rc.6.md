@@ -1,10 +1,10 @@
 # Wollipog v0.40.0-rc.6
 
-Since [RC5](https://github.com/picoduck/wollipog/releases/tag/v0.40.0-rc.5), you can dictate a message, recover an unfinished edit to a queued message, and find sessions that need your attention from the command palette.
+Since [RC5](https://github.com/picoduck/wollipog/releases/tag/v0.40.0-rc.5), you can dictate a message in a browser, recover an unfinished edit to a queued message, and find sessions that need your attention from the command palette.
 
 ## Messages and Sessions
 
-- **Voice Dictation** in **Settings → Behavior** uses OpenRouter for transcription and optional text cleanup. Audio goes to the transcription model and, if cleanup is on, the transcript goes to the cleanup model. Your own key takes precedence over a shared organization key. Tap the mic or hold it while speaking. Pressing **Send** during recording stops the mic so you can review the draft before sending. [Set up dictation](https://github.com/picoduck/wollipog/blob/v0.40.0-rc.6/docs/voice-dictation.md).
+- **Voice Dictation** in **Settings → Behavior** uses OpenRouter for transcription and optional text cleanup. To record, open Wollipog in a supported browser over HTTPS or on `localhost`. The desktop app cannot record yet. Audio goes to the transcription model and, if cleanup is on, the transcript goes to the cleanup model. Your own key takes precedence over a shared organization key. Tap the mic or hold it while speaking. Pressing **Send** during recording stops the mic so you can review the draft before sending. [Set up dictation](https://github.com/picoduck/wollipog/blob/v0.40.0-rc.6/docs/voice-dictation.md).
 - **Recovered Queued Message** lets you pick up an unsaved edit when you return to a session. If two tabs changed the same recovered message, Wollipog keeps both versions and offers the newest first.
 - Open the **Command Palette** with an empty search to see **Needs Your Input** and **Ready for Review** before recent sessions. You can also paste a session ID into the palette or Sessions search.
 
