@@ -13905,6 +13905,29 @@ export interface SessionPromptHistoryPage {
   cacheComplete: boolean;
 }
 
+/** One message the person typed, as the transcript minimap lists it (#8). */
+export interface SessionPromptOutlineEntry {
+  seq: number;
+  /** One line, clipped. Empty for a message that carried only attachments. */
+  text: string;
+}
+
+export interface SessionPromptOutline {
+  /** Oldest first. Prompts Wollipog sent on its own are left out. */
+  prompts: SessionPromptOutlineEntry[];
+  /** Older prompts exist beyond the outline's bound. */
+  truncated: boolean;
+  eventEpoch: number;
+  cacheComplete: boolean;
+}
+
+export interface SessionPromptReply {
+  seq: number;
+  eventEpoch: number;
+  /** The start of the turn's last top-level reply, as Markdown; null when it has none. */
+  reply: string | null;
+}
+
 export interface SessionEventsResponse {
   events: SessionEvent[];
   /** Opt-in current-turn opening: the visible prefix starts here, never at the tail. Zero means

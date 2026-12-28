@@ -16,6 +16,7 @@ import { preserveSkillRemoval } from "./skill-removal-history.js";
 import { installSkillManagementRevisions } from "./skill-management-revisions.js";
 import { installAssistantAutomationAuthority, bindAssistantAutomation, type AssistantAutomationOperation } from "./assistant-automation-authority.js";
 import { safeProviderReadiness } from "@wollipog/protocol";
+import { OWNER_CONFIRMATION_NOTICE_PREFIX, type SessionPromptOutlineEntry } from "@wollipog/protocol";
 import {
   ARCHIVE_SESSION_TYPE_LABELS, ARCHIVE_SESSION_TYPE_PRIORITY, ORCHESTRATOR_PRESET_PERMISSION_MODE,
   type ArchiveSessionFacets, type ArchiveSessionType,
@@ -5672,6 +5673,15 @@ const CAMPAIGN_ATTEMPT_SUPERSEDES_REPORT_SQL = `(assignment.ended_at IS NULL OR 
 
 /** Rows one prune batch tests against HISTORY_PRUNE_KEEP_SQL at most: about 1 ms of JSON reads. */
 const HISTORY_PRUNE_SCAN_ROWS = 1024;
+
+const PROMPT_REPLY_PREVIEW_LENGTH = 600;
+/** At most `length` UTF-16 units, never half a surrogate pair; `mark` replaces the end it cut. */
+function clipText(text: string, length: number, mark = ""): string {
+  if (text.length <= length) return text;
+  let end = length - mark.length;
+  if (/[\uD800-\uDBFF]/.test(text[end - 1]!)) end -= 1;
+  return text.slice(0, end) + mark;
+}
 
 /** Rows a prune keeps (#2777), never NULL: a row it cannot classify is pruned, not silently kept by a
  * NULL comparison under NOT. Prompts, turn completions and final-flagged reports are exactly the
@@ -33769,6 +33779,66 @@ export class ControlPlaneDb {
     return { prompts, nextBefore: prompts[0]?.seq, hasMore: rows.length > limit };
   }
 
+  /** Every message the person typed, newest `limit`, oldest first (#8). Automatic prompts are told
+   * apart as the transcript does it: by their recorded origin, or by the legacy notice's prefix. */
+  listPromptOutline(sessionId: string, limit: number): { prompts: SessionPromptOutlineEntry[]; truncated: boolean } {
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 2_000) throw new RangeError("invalid prompt outline limit");
+    const rows = this.stmt(
+      `SELECT seq, substr(json_extract(payload,'$.text'), 1, 640) AS text
+         FROM session_events INDEXED BY idx_session_events_user_message
+        WHERE session_id=? AND kind='user_message'
+          AND COALESCE(json_extract(payload,'$.campaignContinuation'), 0)!=1
+          AND COALESCE(json_type(payload,'$.promptOrigin'), '')!='object'
+          AND NOT (json_type(payload,'$.promptOrigin') IS NULL
+            AND substr(json_extract(payload,'$.text'), 1, ?)=?)
+        ORDER BY seq DESC LIMIT ?`,
+    ).all(sessionId, OWNER_CONFIRMATION_NOTICE_PREFIX.length + 1, `${OWNER_CONFIRMATION_NOTICE_PREFIX} `, limit + 1) as
+      unknown as Array<{ seq: number; text: string | null }>;
+    return {
+      prompts: rows.slice(0, limit).reverse().map(({ seq, text }) => ({
+        seq, text: clipText((text ?? "").replace(/\s+/g, " ").trim(), 160, "…"),
+      })),
+      truncated: rows.length > limit,
+    };
+  }
+
+  /** The start of the last top-level reply in the turn `seq` belongs to: null when the turn has none,
+   * undefined when `seq` is not a user message. Reads back from the turn's end, so its cost does not
+   * grow with the turn's tool output. */
+  promptReplyPreview(sessionId: string, seq: number): string | null | undefined {
+    if (!this.stmt(`SELECT 1 FROM session_events INDEXED BY idx_session_events_user_message
+      WHERE session_id=? AND kind='user_message' AND seq=?`).get(sessionId, seq)) return undefined;
+    const next = this.stmt(`SELECT seq FROM session_events INDEXED BY idx_session_events_turn_start
+      WHERE session_id=? AND kind='user_message' AND COALESCE(json_extract(payload, '$.deliveryIntent'), '')!='steer'
+        AND json_type(payload, '$.commandInvocation') IS NULL AND seq>? ORDER BY seq LIMIT 1`)
+      .get(sessionId, seq) as { seq: number } | undefined;
+    const end = next?.seq ?? Number.MAX_SAFE_INTEGER;
+    type Part = { seq: number; text: string; final: number | null; messageId: string | null };
+    const columns = `seq, json_extract(payload,'$.text') AS text, json_extract(payload,'$.final') AS final,
+      json_extract(payload,'$.messageId') AS messageId`;
+    const last = this.stmt(`SELECT ${columns} FROM session_events
+      WHERE session_id=? AND seq>? AND seq<? AND kind='agent_message' AND json_type(payload,'$.parentToolUseId') IS NULL
+        AND trim(json_extract(payload,'$.text'), char(9,10,13,32))!='' ORDER BY seq DESC LIMIT 1`)
+      .get(sessionId, seq, end) as Part | undefined;
+    if (!last) return null;
+    if (last.final) return clipText(last.text.trim(), PROMPT_REPLY_PREVIEW_LENGTH);
+    // Streamed chunks: the provider's message id joins them, or else the run nothing visible interrupts.
+    const start = last.messageId !== null ? seq : (this.stmt(`SELECT seq FROM session_events
+      WHERE session_id=? AND seq>=? AND seq<? AND kind!='token_usage' AND NOT (kind='agent_message'
+        AND json_type(payload,'$.parentToolUseId') IS NULL AND json_type(payload,'$.messageId') IS NULL
+        AND COALESCE(json_extract(payload,'$.final'), 0)=0) ORDER BY seq DESC LIMIT 1`)
+      .get(sessionId, seq, last.seq) as { seq: number }).seq;
+    let text = "";
+    for (const part of this.stmt(`SELECT ${columns} FROM session_events
+      WHERE session_id=? AND seq>? AND seq<=? AND kind='agent_message' AND json_type(payload,'$.parentToolUseId') IS NULL
+        AND json_extract(payload,'$.messageId') IS ? ORDER BY seq`)
+      .iterate(sessionId, start, last.seq, last.messageId) as Iterable<Part>) {
+      text += part.text;
+      if (text.trimStart().length > PROMPT_REPLY_PREVIEW_LENGTH) break;
+    }
+    return clipText(text.trim(), PROMPT_REPLY_PREVIEW_LENGTH);
+  }
+
   listEvents(sessionId: string, afterSeq = 0): SessionEvent[] {
     const rows = this.stmt(
         "SELECT id, session_id, seq, ts, payload FROM session_events WHERE session_id=? AND seq>? ORDER BY seq",
@@ -34001,6 +34071,21 @@ export class ControlPlaneDb {
     const page = this.listCachedEventPage(sessionId, Math.max(0, start - 1), limit);
     return { events: page.events, turnStartSeq: start, tailSeq, nextAfter: page.nextAfterSeq,
       hasMoreLater: page.hasMore, hasMoreOlder: start > (first?.seq ?? 0), turnAligned: anchor !== undefined };
+  }
+
+  /** The bounded reading window at one user message (#8), in the current-turn opening's shape. Null
+   * when `seq` is not a user message of this session. */
+  listCachedTurnWindow(sessionId: string, seq: number, limit: number):
+    ReturnType<ControlPlaneDb["listCachedCurrentTurnOpening"]> | null {
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 200) {
+      throw new RangeError("limit must be a positive safe integer at most 200");
+    }
+    if (!this.stmt(`SELECT 1 FROM session_events INDEXED BY idx_session_events_user_message
+      WHERE session_id=? AND kind='user_message' AND seq=?`).get(sessionId, seq)) return null;
+    const page = this.listCachedEventPage(sessionId, seq - 1, limit);
+    const older = this.stmt("SELECT 1 FROM session_events WHERE session_id=? AND seq<? LIMIT 1").get(sessionId, seq);
+    return { events: page.events, turnStartSeq: seq, tailSeq: this.sessionEventTailSeq(sessionId),
+      nextAfter: page.nextAfterSeq, hasMoreLater: page.hasMore, hasMoreOlder: older !== undefined, turnAligned: true };
   }
 
   /** One bounded page from the CP cache. The extra row is observed only to compute hasMore. */
