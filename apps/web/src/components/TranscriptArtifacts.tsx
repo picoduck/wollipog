@@ -206,7 +206,7 @@ function TranscriptArtifactPreview({ artifact, group, actions }: {
   );
 }
 
-/** Which of a reply's cited artifacts preview under it (#3970), from `layoutReplyArtifactPreviews`. */
+/** Which of a reply's cited artifacts preview under it (#3970), from `replyPreviewLayout`. */
 export interface ReplyArtifactPreviews {
   /** The ids this reply is the first in its turn to cite, of artifacts its turn did not attach. */
   ids: readonly string[];
