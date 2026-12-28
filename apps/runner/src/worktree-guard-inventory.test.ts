@@ -161,11 +161,14 @@ test("a session stays protected while any of its files could not be removed", (t
     remove(join(directory, "meta.json"));
     throw new Error("directory not empty");
   });
+  // An unreadable parent directory makes an existing path look absent.
+  const lookup = t.mock.method(fs, "existsSync", () => false);
   syncBuiltinESMExports();
   try {
     h.store.remove("s_stuck");
   } finally {
     partial.mock.restore();
+    lookup.mock.restore();
     syncBuiltinESMExports();
   }
   assert.equal(existsSync(join(directory, "meta.json")), false);
@@ -202,6 +205,18 @@ test("the oldest session naming a worktree decides its pin, and a pin wins a tie
     h.store.patchMeta("s_unpinned", { createdAt: 999 });
     assert.deepEqual(pin(), [undefined]);
   }
+});
+
+test("sessions created in the same millisecond are listed the same way however they were recorded", (t) => {
+  const tied = ["s_c", "s_a", "s_b"].map((id) => meta(id, { worktrees: [created(`/wt/${id}`)] }));
+  const live = harness(t, [meta("s_orch", ORCHESTRATOR)]);
+  const launch = (h: ReturnType<typeof harness>) =>
+    paths(h.manager.managedWorktreeGuardProtections(h.store.readMeta("s_orch")!));
+  assert.deepEqual(launch(live), []);
+  for (const session of tied) live.store.create(session);
+  const restarted = harness(t, [meta("s_orch", ORCHESTRATOR), ...tied]);
+  assert.deepEqual(launch(live), ["/wt/s_a", "/wt/s_b", "/wt/s_c"]);
+  assert.deepEqual(launch(restarted), launch(live));
 });
 
 test("a session whose worktrees cannot be read fails every Orchestrator's refresh until it can be", (t) => {

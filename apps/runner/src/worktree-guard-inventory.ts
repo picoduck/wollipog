@@ -95,7 +95,9 @@ export class WorktreeGuardInventory {
     return this.oldestFirst().map((entry) => entry.session).filter((session) => isOrchestratorLaunch(session));
   }
 
+  /** Session ids break ties, so the order never depends on how the inventory was built. */
   private oldestFirst(): InventoryEntry[] {
-    return [...(this.entries?.values() ?? [])].sort((a, b) => a.session.createdAt - b.session.createdAt);
+    return [...(this.entries?.values() ?? [])].sort(({ session: a }, { session: b }) =>
+      a.createdAt - b.createdAt || (a.sessionId < b.sessionId ? -1 : 1));
   }
 }

@@ -5042,11 +5042,11 @@ export class SessionStore {
     }
     try {
       rmSync(this.dir(id), { recursive: true, force: true });
+      // Only a removal that finished is reported: after an error, files may remain.
+      this.sessionFileObserver?.removed(id);
     } catch {
       /* ignore */
     }
-    // Anything left behind means the removal is unfinished.
-    if (!existsSync(this.dir(id))) this.sessionFileObserver?.removed(id);
   }
 
   /* ---- per-session writer lock: only the holder drives turns (appends events) ---- */
