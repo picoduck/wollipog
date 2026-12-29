@@ -3,6 +3,7 @@ import { createRoot } from "react-dom/client";
 import {
   DEFAULT_ORCHESTRATOR_DEFAULTS,
   CONTROL_PLANE_SERVICE,
+  PERSONAL_ORGANIZATION_ID,
   PROTOCOL_VERSION,
   buildConversationHandoff,
   inPlaceHandoffTurns,
@@ -2682,9 +2683,10 @@ const client = {
     context: {
       userId: "fixture-user",
       userName: "Fixture User",
-      organizationId: "fixture-organization",
+      organizationId: FIXTURE_QUERY.has("updates") && FIXTURE_QUERY.get("updates") !== "team"
+        ? PERSONAL_ORGANIZATION_ID : "fixture-organization",
       organizationName: "Fixture Organization",
-      role: "owner" as const,
+      role: FIXTURE_QUERY.get("updates") === "team" ? "admin" as const : "owner" as const,
       deviceId: "fixture-device",
       localBootstrap: false,
     },

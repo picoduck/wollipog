@@ -5,7 +5,7 @@ import {
   type IdentityAdministrationView,
   type RunnerView,
 } from "@wollipog/protocol";
-import { canManageProviderProfiles } from "../provider-profile-access.js";
+import { canManageProviderProfiles, isPersonalOrganizationAdmin } from "../provider-profile-access.js";
 import { useApi } from "../api-context.js";
 import { useStore, useStoreActions } from "../store.js";
 import { activeSessionCounts } from "../rail-attention.js";
@@ -220,6 +220,7 @@ export function RunnersView() {
   const [arrivingMachineId, setArrivingMachineId] = useState<string | null>(null);
   const identityRole = identity?.context.role ?? null;
   const canManageMachines = identityRole === "owner" || identityRole === "admin";
+  const canUpdate = isPersonalOrganizationAdmin(identity?.context);
   const canManageProfiles = canManageProviderProfiles(identity?.context);
   const selectSection = (next: ConnectionSection) => navigate({ name: "runners", section: next });
   useEffect(() => {
@@ -344,6 +345,7 @@ export function RunnersView() {
   const machineOperations = useMachineOperations();
   const selectedActions = useMachineActions(selectedMachine, {
     canManage: canManageMachines,
+    canUpdate,
     canOpenSettings: canManageMachines || selectedMachine?.runner?.canManage === true,
     canFindSessions,
   }, { onSettings: (runnerId) => openSettings(runnerId), onRepair: repairRunner }, machineOperations);
@@ -404,9 +406,8 @@ export function RunnersView() {
           // An SSH machine's harness status is current only while its connection is up too.
           online={selectedMachine.runner.status === "online" && (!selectedMachine.box || selectedMachine.box.status === "online")}
           canFindSessions={canFindSessions}
-          // Only owners and admins see Agent Installations in Machine Settings; a machine's own
-          // manager does not, so the button would lead nowhere.
-          onChooseInstallation={canManageMachines
+          // Installation selection, harness updates and rediscovery require global access.
+          onChooseInstallation={canUpdate
             ? () => openSettings(selectedMachine.runnerId, "installations") : undefined}
           canManageProfiles={canManageProfiles}
           canManageMachines={canManageMachines}

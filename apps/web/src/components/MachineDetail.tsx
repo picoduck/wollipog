@@ -55,6 +55,8 @@ const BACK_TO_MORE_ACTIONS = "Back to More Actions";
 export interface MachineAccess {
   /** An organization owner or admin: every lifecycle action (the gate Manage used). */
   canManage: boolean;
+  /** Rediscovery and SSH runner updates require the personal organization's admin role. */
+  canUpdate: boolean;
   /** May open Machine Settings: an owner or admin, or this machine's own manager. */
   canOpenSettings: boolean;
   /** May look for sessions started outside Wollipog. Viewers may not. */
@@ -290,9 +292,8 @@ export function useMachineActions(entry: MachineListEntry | null, access: Machin
   const pv = runner?.protocolVersion;
   const sessionsSupported = runnerSupportsProtocol(pv, "externalSessions");
   const busyReason = operation ? { description: MACHINE_ACTION_RUNNING } : {};
-  // Rediscovery asks the running runner to check its agents again and leaves its sessions alone, so
-  // every reachable machine offers it. Reconnect redeploys an SSH machine's runner.
-  const rediscoverAgents: PageMenuAction[] = online && (!box || box.status === "online") ? [{
+  // Rediscovery preserves sessions. Reconnect redeploys an SSH machine's runner.
+  const rediscoverAgents: PageMenuAction[] = access.canUpdate && online && (!box || box.status === "online") ? [{
     label: "Rediscover Agents",
     icon: operation === "rediscover" ? <Spinner decorative /> : <RefreshIcon />,
     disabled: operation !== undefined,
@@ -448,7 +449,7 @@ function machineNotice(entry: MachineListEntry, access: MachineAccess, actions: 
     if (box) {
       return (
         <Notice tone="warning" role="status" title="Runner Update Required"
-          actions={access.canManage && (
+          actions={access.canUpdate && (
             <BusyButton className="btn sm" busy={actions.operation === "update"} progress={`Checking for a runner update on ${name}…`}
               disabled={busy && actions.operation !== "update"} onClick={actions.onUpdate}>
               Update Runner…

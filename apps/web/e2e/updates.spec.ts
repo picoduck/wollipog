@@ -88,3 +88,25 @@ test("idle sessions block a verified update only while a provider remains reside
   await inventory.getByRole("radio", { name: "Available" }).click();
   await expect(action).toBeVisible();
 });
+
+test("a team admin cannot update a harness or request global rediscovery", async ({ page }) => {
+  await page.goto(shell + "/updates&updates=team");
+  const inventory = page.locator(".updates-page");
+  await expect(inventory).toContainText("Admin Required");
+  await inventory.getByRole("button", { name: "Check for Updates" }).click();
+  await expect(inventory).toContainText("Checks requested where supported");
+  // The fixture's second Machine rejects every rediscovery request.
+  await expect(inventory.getByRole("alert")).toHaveCount(0);
+  await expect(page.locator(".rail-updates .update-count")).toHaveCount(0);
+  await expect(inventory.getByRole("button", { name: "Update…", exact: true })).toHaveCount(0);
+  await inventory.locator(".inventory-row").filter({ hasText: "Design Studio" }).getByRole("button", { name: "View Machine" }).click();
+  await page.getByRole("button", { name: "Machine Actions" }).click();
+  const menu = page.getByRole("menu", { name: "Machine Actions" });
+  await expect(menu).toBeVisible();
+  await expect(menu.getByRole("menuitem", { name: "Rediscover Agents" })).toHaveCount(0);
+  await page.keyboard.press("Escape");
+  await page.getByRole("button", { name: /^Codex App Server Ready/ }).click();
+  const details = page.getByRole("dialog");
+  await expect(details).toContainText("Release Details");
+  await expect(details.getByRole("button", { name: /^(Update…|Check Again)$/ })).toHaveCount(0);
+});

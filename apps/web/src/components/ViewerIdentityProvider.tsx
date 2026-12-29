@@ -2,6 +2,7 @@ import { createContext, useEffect, useRef, useState, type ReactNode } from "reac
 import { useApi } from "../api-context.js";
 import type { ApiClient } from "../api.js";
 import { ViewerIdentityContext, viewerIdentity, type ViewerIdentity } from "../resolver-identity.js";
+import { isPersonalOrganizationAdmin } from "../provider-profile-access.js";
 import { useStoreSelector } from "../store.js";
 import { forgetViewerIdentity, readViewerIdentity } from "../viewer-identity-read.js";
 
@@ -40,7 +41,7 @@ export function ViewerIdentityProvider({ children }: { children: ReactNode }) {
     readDirectoryRef.current = { api, revision: directoryRevision };
     let cancelled = false;
     void readViewerIdentity(api, { fresh }).then((identity) => {
-      if (!cancelled) setLoaded({ api, viewer: viewerIdentity(identity), admin: identity.context.role === "owner" || identity.context.role === "admin" });
+      if (!cancelled) setLoaded({ api, viewer: viewerIdentity(identity), admin: isPersonalOrganizationAdmin(identity.context) });
     }).catch(() => {
       // Keep what is shown: neutral wording after a connect, the last directory after a refresh.
       // The next connect or directory change retries.
