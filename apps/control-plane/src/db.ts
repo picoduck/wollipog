@@ -3283,17 +3283,12 @@ CREATE TABLE IF NOT EXISTS prompt_suggestion_settings (
   FOREIGN KEY (user_id) REFERENCES identity_users(user_id) ON DELETE CASCADE
 );
 
--- That a signed-in person wrote in a session (#5536): what makes a session an automation created
--- eligible for prompt suggestions. Recorded before their message is delivered. source is empty once
--- one was delivered; until then a steer or a provider command has a row of its own, which counts
--- unless that steer's or command's own record says it was rejected. rejected is set when the runner
--- said so after that record had already settled as uncertain.
+-- When a signed-in person first wrote in a session (#5536): what makes a session an automation
+-- created eligible for prompt suggestions. Recorded before their message is delivered, and undone only
+-- when sending it was refused there and then: a later outcome does not change that they wrote.
 CREATE TABLE IF NOT EXISTS session_person_messages (
-  session_id TEXT NOT NULL,
-  source TEXT NOT NULL,
-  recorded_at INTEGER NOT NULL,
-  rejected INTEGER NOT NULL DEFAULT 0 CHECK (rejected IN (0, 1)),
-  PRIMARY KEY (session_id, source),
+  session_id TEXT PRIMARY KEY,
+  first_at INTEGER NOT NULL,
   FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
 );
 
@@ -3552,17 +3547,6 @@ function isSqliteConstraintError(error: unknown): boolean {
   const code = (error as { errcode?: unknown } | null)?.errcode;
   return typeof code === "number" && (code & 0xff) === 19;
 }
-
-/** A person's steer or provider command, by its submission id (#5536). */
-export type PersonMessageSource = `steer:${string}` | `command:${string}`;
-
-/** Whether a `session_person_messages person` row is a message that reached its session, or may have:
- * anything but a steer its runner rejected, or a rejected command that never entered the transcript. */
-const PERSON_MESSAGE_COUNTS = `(person.rejected=0
-  AND NOT EXISTS (SELECT 1 FROM session_steering_attempts steer WHERE steer.session_id=person.session_id
-    AND person.source='steer:' || steer.submission_id AND steer.disposition='rejected')
-  AND NOT EXISTS (SELECT 1 FROM session_command_invocations command WHERE command.session_id=person.session_id
-    AND person.source='command:' || command.submission_id AND command.state='rejected' AND command.user_event_seq IS NULL))`;
 
 type PrepareStatement = (sql: string) => ReturnType<DatabaseSync["prepare"]>;
 
@@ -13822,45 +13806,15 @@ export class ControlPlaneDb {
       ON CONFLICT(user_id) DO UPDATE SET enabled=excluded.enabled`).run(userId, enabled ? 1 : 0);
   }
 
-  /** Records that a signed-in person is writing in this session, before their message is delivered.
-   * A steer or a provider command passes its `source`, whose outcome `settlePersonMessages` reads;
-   * it needs no row once an earlier message was delivered. False when nothing was added. */
-  recordPersonMessage(sessionId: string, now: number, source: PersonMessageSource | "" = ""): boolean {
-    return this.stmt(`INSERT OR IGNORE INTO session_person_messages (session_id, source, recorded_at)
-      SELECT id, ?, ? FROM sessions WHERE id=?
-        AND NOT EXISTS (SELECT 1 FROM session_person_messages WHERE session_id=sessions.id AND source='')`)
-      .run(source, now, sessionId).changes > 0;
+  /** Records that a signed-in person wrote in this session; true when it is their first message. */
+  recordPersonMessage(sessionId: string, now: number): boolean {
+    return this.stmt(`INSERT OR IGNORE INTO session_person_messages (session_id, first_at)
+      SELECT id, ? FROM sessions WHERE id=?`).run(now, sessionId).changes > 0;
   }
 
-  /** Undoes a `recordPersonMessage` whose message was refused, so it was never written. */
-  forgetPersonMessage(sessionId: string, source: PersonMessageSource | "" = ""): void {
-    this.stmt("DELETE FROM session_person_messages WHERE session_id=? AND source=?").run(sessionId, source);
-  }
-
-  /** The runner rejected a submission whose record had already settled as uncertain and stays that way. */
-  rejectPersonMessage(sessionId: string, source: PersonMessageSource): void {
-    this.stmt("UPDATE session_person_messages SET rejected=1 WHERE session_id=? AND source=?").run(sessionId, source);
-  }
-
-  /** Reads what became of a person's steers and provider commands, which can be known long after they
-   * were sent. A delivered one replaces them all with a single row. A rejected one keeps its row, which
-   * does not count while its record says so (`PERSON_MESSAGE_COUNTS`): evidence that a command did
-   * enter the conversation can follow its rejection. True when the session is left with none that counts. */
-  settlePersonMessages(sessionId: string): boolean {
-    this.stmt(`INSERT OR IGNORE INTO session_person_messages (session_id, source, recorded_at)
-      SELECT person.session_id, '', person.recorded_at FROM session_person_messages person
-        WHERE person.session_id=? AND person.source<>'' AND (
-          EXISTS (SELECT 1 FROM session_steering_attempts steer WHERE steer.session_id=person.session_id
-            AND person.source='steer:' || steer.submission_id AND steer.disposition IN ('accepted','converted_to_queue'))
-          OR EXISTS (SELECT 1 FROM session_command_invocations command WHERE command.session_id=person.session_id
-            AND person.source='command:' || command.submission_id
-            AND (command.state='completed' OR command.user_event_seq IS NOT NULL))) LIMIT 1`).run(sessionId);
-    this.stmt(`DELETE FROM session_person_messages WHERE session_id=? AND source<>'' AND EXISTS (
-      SELECT 1 FROM session_person_messages delivered WHERE delivered.session_id=session_person_messages.session_id
-        AND delivered.source='')`).run(sessionId);
-    const left = this.stmt(`SELECT COUNT(*) AS total, COALESCE(SUM(${PERSON_MESSAGE_COUNTS}),0) AS counting
-      FROM session_person_messages person WHERE person.session_id=?`).get(sessionId) as { total: number; counting: number };
-    return left.total > 0 && left.counting === 0;
+  /** Undoes a first `recordPersonMessage` whose message was refused, so it was never written. */
+  forgetPersonMessage(sessionId: string): void {
+    this.stmt("DELETE FROM session_person_messages WHERE session_id=?").run(sessionId);
   }
 
   /** Whether a session's runner may offer prompt suggestions (#5536): its governing user (the one who
@@ -13873,7 +13827,7 @@ export class ControlPlaneDb {
       `SELECT 1 FROM sessions session
         WHERE session.id=? AND session.parent_session_id IS NULL AND session.assistant_thread_id IS NULL
           AND NOT EXISTS (SELECT 1 FROM session_side_chats side_chat WHERE side_chat.child_session_id=session.id)
-          AND (EXISTS (SELECT 1 FROM session_person_messages person WHERE person.session_id=session.id AND ${PERSON_MESSAGE_COUNTS})
+          AND (EXISTS (SELECT 1 FROM session_person_messages person WHERE person.session_id=session.id)
             OR (NOT EXISTS (SELECT 1 FROM automation_session_origins origin WHERE origin.session_id=session.id)
               AND NOT EXISTS (SELECT 1 FROM automation_commands command
                 WHERE command.session_id=session.id AND command.kind='start_session')))`,
@@ -32155,13 +32109,6 @@ export class ControlPlaneDb {
     if (!row || row.invocation_id !== receipt.invocationId || row.session_id !== receipt.sessionId ||
         row.submission_id !== receipt.submissionId) return null;
     if (sessionCommandTerminal(row.state)) {
-      // The outcome is final, but a direct reply does not say whether the command had entered the
-      // transcript. The runner's update for that same outcome does.
-      if (row.user_event_seq === null && receipt.state === row.state && "userEventSeq" in receipt && receipt.userEventSeq !== undefined) {
-        this.stmt("UPDATE session_command_invocations SET user_event_seq=?,updated_at=? WHERE invocation_id=?")
-          .run(receipt.userEventSeq, now, row.invocation_id);
-        return { invocation: this.getSessionCommandInvocation(row.invocation_id)!, changed: true };
-      }
       return { invocation: this.sessionCommandInvocationView(row), changed: false };
     }
     if (receipt.revision < row.revision) {
@@ -32254,11 +32201,6 @@ export class ControlPlaneDb {
   }
 
   pruneSessionCommandInvocations(terminalBefore: number, limit = 1_000): number {
-    // A person's rejected command stops counting through its record, so its own row goes first (#5536).
-    this.stmt(`DELETE FROM session_person_messages WHERE source<>'' AND EXISTS (
-      SELECT 1 FROM session_command_invocations command WHERE command.session_id=session_person_messages.session_id
-        AND session_person_messages.source='command:' || command.submission_id AND command.state='rejected'
-        AND command.user_event_seq IS NULL AND command.terminal_at<=?)`).run(terminalBefore);
     const deleted = this.stmt(
       `DELETE FROM session_command_invocations WHERE invocation_id IN (
          SELECT invocation_id FROM session_command_invocations

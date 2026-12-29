@@ -367,7 +367,6 @@ import {
   type SessionStopConfirmation,
   type WorkflowDecisionResumeState,
   type DecisionOccurrenceRecord,
-  type PersonMessageSource,
   FORGE_RECOVERABLE_ACTION_REVOCATION_ACTORS,
   WorkflowDecisionRevocationRolledBack,
 } from "./db.js";
@@ -2673,6 +2672,8 @@ export class SessionsService {
   private readonly refusedWorktreeSweep = new Map<string, { at: number; after: string }>();
   /** Full Control campaigns whose first message is being established (#2940). */
   private readonly firstMessagesInFlight = new Set<string>();
+  /** How many messages from signed-in people are being sent to a session none has written in yet (#5536). */
+  private readonly unsettledPersonMessages = new Map<string, number>();
   /** The one session whose established first message is being admitted right now. */
   private firstMessageDelivery: string | null = null;
   /** Bounded on-demand forge read, wired by the server once its observer exists. A delivered item's
@@ -6097,72 +6098,59 @@ export class SessionsService {
     this.hub.sessionChangedById(sessionId);
   }
 
-  /** Sends a signed-in person's message, recorded before it is delivered (#5536): the first one makes
-   * a session an automation created eligible for prompt suggestions, and the turn it starts must
-   * already run with them on. A refused message was never written, so its record is undone. */
+  /** Records a signed-in person's message before it is delivered (#5536): the first one makes a
+   * session an automation created eligible for prompt suggestions, and the turn it reaches must
+   * already run with them on; the hub sends that value with, or right ahead of, every message.
+   *
+   * The returned function settles it with the answer the person gets. A message refused there and
+   * then is undone, unless another one that was sent meanwhile got through. Any other counts for
+   * good: the person wrote in the session, even if their message later expires or is rejected. */
+  private beginPersonMessage(sessionId: string): (sent: boolean) => void {
+    const first = this.db.recordPersonMessage(sessionId, Date.now());
+    const unsettled = this.unsettledPersonMessages.get(sessionId) ?? 0;
+    if (!first && !unsettled) return () => {};
+    this.unsettledPersonMessages.set(sessionId, unsettled + 1);
+    return (sent) => {
+      const left = this.unsettledPersonMessages.get(sessionId);
+      if (left === undefined) return; // another message already got through
+      if (!sent && left > 1) {
+        this.unsettledPersonMessages.set(sessionId, left - 1);
+        return;
+      }
+      this.unsettledPersonMessages.delete(sessionId);
+      if (sent) return;
+      this.db.forgetPersonMessage(sessionId);
+      const runnerId = this.db.sessionRouting(sessionId)?.runnerId;
+      if (runnerId) this.hub.syncSessionPromptSuggestions({ id: sessionId, runnerId });
+    };
+  }
+
   private asPersonMessage<T>(sessionId: string, send: () => ServiceResult<T>): ServiceResult<T> {
-    const recorded = this.db.recordPersonMessage(sessionId, Date.now());
+    const settle = this.beginPersonMessage(sessionId);
     let sent = false;
     try {
       const result = send();
       sent = result.ok;
       return result;
-    } finally {
-      if (recorded && !sent) this.db.forgetPersonMessage(sessionId);
-      this.settlePersonMessages(sessionId);
-    }
-  }
-
-  /** The same for a person's steer or provider command, whose outcome can arrive long after it was
-   * sent. The returned function takes back one that was refused before it was stored; what becomes of
-   * a stored one is read from its own record, when its receipt arrives and whenever it is asked. */
-  private recordPersonSubmission(sessionId: string, kind: "steer" | "command", submissionId: unknown): () => void {
-    const stored = () => kind === "steer" ? this.db.findSteeringAttemptBySubmission(sessionId, submissionId as string)
-      : this.db.getSessionCommandInvocationBySubmission(sessionId, submissionId as string);
-    // A repeat of one already stored was recorded the first time, if a person sent it.
-    if (typeof submissionId !== "string" || stored()) return () => {};
-    const source = `${kind}:${submissionId}` as const;
-    this.db.recordPersonMessage(sessionId, Date.now(), source);
-    return () => {
-      if (!stored()) this.db.forgetPersonMessage(sessionId, source);
-    };
-  }
-
-  /** Something was learned about this session's steers or commands. The runner was told a person wrote
-   * when each was sent, so it needs to hear only that none of them got through after all. */
-  private settlePersonMessages(sessionId: string): void {
-    if (this.db.settlePersonMessages(sessionId)) this.tellPromptSuggestions(sessionId);
-  }
-
-  /** A command that entered the transcript was written, even if its rejection was recorded first. */
-  private commandWasWritten(sessionId: string): void {
-    this.db.settlePersonMessages(sessionId);
-    this.tellPromptSuggestions(sessionId);
-  }
-
-  /** The runner rejected a submission whose record had already settled as uncertain and stays that way,
-   * so the record cannot say it was never written. */
-  private rejectUncertainSubmission(sessionId: string, source: PersonMessageSource): void {
-    this.db.rejectPersonMessage(sessionId, source);
-    this.tellPromptSuggestions(sessionId);
-  }
-
-  private tellPromptSuggestions(sessionId: string): void {
-    const runnerId = this.db.sessionRouting(sessionId)?.runnerId;
-    if (runnerId) this.hub.syncSessionPromptSuggestions({ id: sessionId, runnerId });
+    } finally { settle(sent); }
   }
 
   /** A provider command a signed-in person sends. */
   invokeSessionCommandFromHuman(sessionId: string, request: InvokeSessionCommandRequest): ServiceResult<SessionCommandInvocationView> {
-    const settle = this.recordPersonSubmission(sessionId, "command", request?.submissionId);
-    try { return this.invokeSessionCommand(sessionId, request); } finally { settle(); }
+    return this.asPersonMessage(sessionId, () => this.invokeSessionCommand(sessionId, request));
   }
 
-  /** A signed-in person steers the running turn. Promoting a queued message writes nothing new. */
+  /** A signed-in person steers the running turn. Promoting a queued message writes nothing new, and a
+   * steer answered with a rejection was never part of the conversation. */
   async steerFromHuman(sessionId: string, request: SteerRequest): Promise<ServiceResult<SteeringAttemptView>> {
     if (request?.promotePromptId !== undefined) return this.steer(sessionId, request);
-    const settle = this.recordPersonSubmission(sessionId, "steer", request?.submissionId);
-    try { return await this.steer(sessionId, request); } finally { settle(); }
+    const settle = this.beginPersonMessage(sessionId);
+    let sent = false;
+    try {
+      const result = await this.steer(sessionId, request);
+      sent = result.ok && result.data?.state !== "rejected";
+      return result;
+    } finally { settle(sent); }
   }
 
   /** The authenticated Human's message. To a Full Control campaign still waiting for its first
@@ -8617,13 +8605,6 @@ export class SessionsService {
       return false;
     }
     if (!persisted) return false;
-    const { invocation, changed } = persisted;
-    if (changed && invocation.state === "rejected" && invocation.userEventSeq !== undefined) this.commandWasWritten(invocation.sessionId);
-    else if (changed) this.settlePersonMessages(invocation.sessionId);
-    else if (receipt.state === "rejected" && invocation.state === "uncertain" && invocation.userEventSeq === undefined &&
-        !("userEventSeq" in receipt && receipt.userEventSeq !== undefined)) {
-      this.rejectUncertainSubmission(invocation.sessionId, `command:${invocation.submissionId}`);
-    }
     if (persisted.changed) this.hub.sessionChangedById(persisted.invocation.sessionId);
     return true;
   }
@@ -8635,7 +8616,6 @@ export class SessionsService {
     if (!runnerSupportsProtocol(runner?.protocolVersion, "sessionCommandInvocations")) {
       const sessionIds = this.db.unsettledSessionCommandInvocationSessionIdsForRunner(runnerId);
       const settled = this.db.settleSessionCommandCapabilityLoss(runnerId, now);
-      for (const sessionId of sessionIds) this.settlePersonMessages(sessionId);
       for (const sessionId of sessionIds) this.hub.sessionChangedById(sessionId);
       return settled;
     }
@@ -8692,7 +8672,6 @@ export class SessionsService {
       if (!runnerSupportsProtocol(runner?.protocolVersion, "sessionCommandInvocations")) {
         const sessionIds = this.db.unsettledSessionCommandInvocationSessionIdsForRunner(runnerId);
         sent += this.db.settleSessionCommandCapabilityLoss(runnerId, now);
-        for (const sessionId of sessionIds) this.settlePersonMessages(sessionId);
         for (const sessionId of sessionIds) this.hub.sessionChangedById(sessionId);
         continue;
       }
@@ -8715,7 +8694,6 @@ export class SessionsService {
   maintainSessionCommands(now = Date.now()): number {
     const sessionIds = this.db.expiringSessionCommandInvocationSessionIds(now);
     const settled = this.db.expireSessionCommandInvocations(now);
-    for (const sessionId of sessionIds) this.settlePersonMessages(sessionId);
     for (const sessionId of sessionIds) this.hub.sessionChangedById(sessionId);
     return settled;
   }
@@ -8931,9 +8909,6 @@ export class SessionsService {
   onSteerSessionResult(runnerId: string, result: SteerSessionResultMessage): boolean {
     const persisted = this.db.recordSteeringResult(runnerId, result, Date.now());
     if (!persisted) return false;
-    if (result.disposition === "rejected" && persisted.state === "uncertain") {
-      this.rejectUncertainSubmission(result.sessionId, `steer:${result.submissionId}`);
-    } else this.settlePersonMessages(result.sessionId);
     this.hub.sessionChangedById(result.sessionId);
     this.hub.resolveRunnerRequest(result, runnerId);
     return true;
@@ -25635,7 +25610,6 @@ export class SessionsService {
           now,
         )
       : false;
-    if (reconciledCommand) this.commandWasWritten(sessionId);
     if (payload.kind !== "question_request") {
       // The kinds the hub would publish the session for (user messages, final agent messages,
       // response completion) reach a publication below on every path, once applied (#2761).
