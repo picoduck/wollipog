@@ -43,15 +43,15 @@ const Marks = memo(function Marks({ count }: { count: number }) {
  * can move a row.
  */
 export const TranscriptMinimap = memo(function TranscriptMinimap({
-  sessionId, eventEpoch, prompts, visible, runningSeq, scrollRef, onJump, ref,
+  sessionId, eventEpoch, prompts, visible, turnKey, scrollRef, onJump, ref,
 }: {
   sessionId: string;
   eventEpoch: number;
   prompts: readonly PromptEntry[];
   /** Events of the first and last row on screen, kept by the timeline. */
   visible: RefObject<readonly [number, number] | null>;
-  /** The newest message of the running turn, which has no final reply yet; null between turns. */
-  runningSeq: number | null;
+  /** Changes when a turn may have started or ended; an open preview then reads its reply again. */
+  turnKey: string;
   /** The transcript scroller, which a wheel over the rail moves. */
   scrollRef: RefObject<HTMLElement | null>;
   onJump: (seq: number) => void;
@@ -60,7 +60,8 @@ export const TranscriptMinimap = memo(function TranscriptMinimap({
   const railRef = useRef<HTMLDivElement>(null);
   const trackRef = useRef<HTMLDivElement>(null);
   const statusRef = useRef<HTMLDivElement>(null);
-  const announceRef = useRef(false);
+  /** The keyboard moved here, so the reply is read out; crossing the rail with a pointer is not. */
+  const [announced, setAnnounced] = useState(false);
   const [marks, setMarks] = useState(0);
   const [active, setActive] = useState<number | null>(null);
   const activeIndex = active === null ? null : Math.min(active, prompts.length - 1);
@@ -124,7 +125,7 @@ export const TranscriptMinimap = memo(function TranscriptMinimap({
     };
     const next = steps[event.key];
     if (next !== undefined) {
-      announceRef.current = true;
+      setAnnounced(true);
       setActive(Math.max(0, Math.min(prompts.length - 1, next)));
     }
     else if (event.key === "Enter" || event.key === " ") jump(from);
@@ -149,11 +150,11 @@ export const TranscriptMinimap = memo(function TranscriptMinimap({
       aria-valuenow={current + 1}
       aria-valuetext={`${current + 1} of ${prompts.length}: ${promptLabel(prompts[current]!)}`}
       tabIndex={0}
-      onPointerMove={(event) => { announceRef.current = false; setActive(indexAt(event.clientY)); }}
+      onPointerMove={(event) => { setAnnounced(false); setActive(indexAt(event.clientY)); }}
       onPointerLeave={() => setActive(null)}
       onClick={(event) => jump(indexAt(event.clientY))}
       onFocus={() => {
-        announceRef.current = activeIndex === null;
+        setAnnounced(true);
         setActive((index) => index ?? readingIndex());
       }}
       onBlur={() => setActive(null)}
@@ -162,7 +163,7 @@ export const TranscriptMinimap = memo(function TranscriptMinimap({
       <div ref={trackRef} className="transcript-minimap-track"><Marks count={marks} /></div>
       {activeIndex !== null && (
         <PromptPreview sessionId={sessionId} eventEpoch={eventEpoch} prompt={prompts[activeIndex]!}
-          running={prompts[activeIndex]!.seq === runningSeq} announceRef={announceRef} statusRef={statusRef}
+          turnKey={turnKey} announced={announced} statusRef={statusRef}
           place={prompts.length > 1 ? activeIndex / (prompts.length - 1) : 0.5} trackRef={trackRef} railRef={railRef} />
       )}
     </div>
@@ -172,56 +173,56 @@ export const TranscriptMinimap = memo(function TranscriptMinimap({
   </>);
 });
 
-/** Replies already read, for as long as the page is open: a finished turn's reply does not change. */
+/** Final replies already read, for as long as the page is open. Null for a turn without one. */
 const replies = new Map<string, string | null>();
 const REPLY_CACHE_LIMIT = 500;
 
-function PromptPreview({ sessionId, eventEpoch, prompt, running, place, trackRef, railRef, announceRef, statusRef }: {
+function PromptPreview({ sessionId, eventEpoch, prompt, turnKey, place, trackRef, railRef, announced, statusRef }: {
   sessionId: string;
   eventEpoch: number;
   prompt: PromptEntry;
-  running: boolean;
+  turnKey: string;
   /** 0 at the rail's top mark, 1 at its bottom one. */
   place: number;
   trackRef: RefObject<HTMLElement | null>;
   railRef: RefObject<HTMLElement | null>;
-  /** The keyboard moved here, so the reply is read out; crossing the rail with a pointer is not. */
-  announceRef: RefObject<boolean>;
+  announced: boolean;
   statusRef: RefObject<HTMLElement | null>;
 }) {
   const api = useApi();
   const cardRef = useRef<HTMLDivElement>(null);
   const key = `${sessionId}:${eventEpoch}:${prompt.seq}`;
-  const [read, setRead] = useState<{ key: string; reply: string | null } | { key: string; failed: true } | null>(null);
+  const [read, setRead] = useState<{ key: string; reply: string | null; running: boolean } | { key: string; failed: true } | null>(null);
   const reply = replies.has(key) ? replies.get(key)! : read?.key === key && "reply" in read ? read.reply : undefined;
   const failed = read?.key === key && "failed" in read;
+  const running = !replies.has(key) && read?.key === key && "running" in read && read.running;
   useEffect(() => {
-    if (running || replies.has(key)) return;
+    if (replies.has(key)) return;
     const controller = new AbortController();
     const timer = window.setTimeout(() => {
       api.getSessionPromptReply(sessionId, prompt.seq, eventEpoch, controller.signal).then((result) => {
         if (controller.signal.aborted) return;
         const text = result.reply === null ? null : plainPreview(result.reply);
-        if (text !== null && result.final) {
+        if (result.final) {
           if (replies.size >= REPLY_CACHE_LIMIT) replies.delete(replies.keys().next().value!);
           replies.set(key, text);
         }
-        setRead({ key, reply: text });
+        setRead({ key, reply: text, running: result.running });
       }).catch(() => { if (!controller.signal.aborted) setRead({ key, failed: true }); });
     }, MINIMAP_REPLY_DELAY_MS);
     return () => {
       window.clearTimeout(timer);
       controller.abort();
     };
-  }, [api, eventEpoch, key, prompt.seq, running, sessionId]);
+  }, [api, eventEpoch, key, prompt.seq, sessionId, turnKey]);
 
   const shown = running ? "Still Running" : failed ? "Couldn't load the reply." : reply === undefined ? "" : reply || "No Reply";
   useEffect(() => {
     const status = statusRef.current;
     if (!status) return;
-    status.textContent = announceRef.current ? shown : "";
+    status.textContent = announced ? shown : "";
     return () => { status.textContent = ""; };
-  }, [announceRef, key, shown, statusRef]);
+  }, [announced, key, shown, statusRef]);
 
   // Beside its mark, and always whole inside the reader, which clips and which the rail is placed in.
   useLayoutEffect(() => {

@@ -109,11 +109,27 @@ test("a background continuation's answer is not the reply to the message before 
   try {
     append({ kind: "user_message", text: "Start the build" });
     append({ kind: "agent_message", text: "It is running.", final: true });
-    append({ kind: "agent_response_completed" });
     assert.deepEqual(db.promptReplyPreview("session", 1), { reply: "It is running.", ended: false });
     append({ kind: "stderr", text: "Runner continued.", backgroundPrompt: { origin: { kind: "background_result" }, text: "Job done" } });
     append({ kind: "agent_message", text: "The build passed.", final: true });
     assert.deepEqual(db.promptReplyPreview("session", 1), { reply: "It is running.", ended: true });
+  } finally { db.close(); }
+});
+
+test("a reply is the one its own turn completed with, whatever starts the next turn", () => {
+  const { db, append } = fixture();
+  try {
+    append({ kind: "user_message", text: "Plan it" });
+    append({ kind: "agent_message", text: "I asked you something.", final: true });
+    append({ kind: "question_resolved", requestId: "q", answered: true, startsTurn: true } as SessionEventPayload);
+    append({ kind: "agent_message", text: "Thanks, here is the plan.", final: true });
+    assert.deepEqual(db.promptReplyPreview("session", 1), { reply: "I asked you something.", ended: true });
+    append({ kind: "user_message", text: "Wait for the build" });
+    append({ kind: "agent_message", text: "Waiting.", final: true });
+    append({ kind: "agent_response_completed" });
+    append({ kind: "agent_message", text: "Woken: it passed.", final: true });
+    append({ kind: "agent_response_completed" });
+    assert.deepEqual(db.promptReplyPreview("session", 5), { reply: "Waiting.", ended: true }, "the agent woke by itself");
   } finally { db.close(); }
 });
 
@@ -165,13 +181,17 @@ test("prompt-outline routes authorize, validate, join hydration and fence replac
   append({ kind: "agent_message", text: "Answer", final: true });
   const reply = await request("/1?eventEpoch=0");
   assert.equal(reply.headers["cache-control"], "private, no-store");
-  assert.deepEqual(reply.json(), { seq: 1, eventEpoch: 0, reply: "Answer", final: false }, "the session has not finished the turn");
-  db.updateSessionStatus("session", "idle", 50);
-  assert.equal((await request("/1?eventEpoch=0")).json().final, true);
-  db.updateSessionStatus("session", "running", 51);
-  assert.equal((await request("/1?eventEpoch=0")).json().final, false);
-  append({ kind: "user_message", text: "next" });
-  assert.equal((await request("/1?eventEpoch=0")).json().final, true, "a later turn has begun");
+  assert.deepEqual(reply.json(), { seq: 1, eventEpoch: 0, reply: "Answer", final: false, running: false }, "nothing ran, and nothing says the turn ended");
+  const turnState = async () => {
+    const { final, running } = (await request("/1?eventEpoch=0")).json();
+    return { final, running };
+  };
+  db.updateSessionStatus("session", "running", 50);
+  assert.deepEqual(await turnState(), { final: false, running: true });
+  db.updateSessionStatus("session", "input_required", 51);
+  assert.deepEqual(await turnState(), { final: false, running: true });
+  append({ kind: "agent_response_completed" });
+  assert.deepEqual(await turnState(), { final: true, running: false }, "its turn is over, whatever runs now");
   assert.equal((await request("/2?eventEpoch=0")).statusCode, 404);
   assert.equal(hydrationCalls, 1, "a preview reads the cache only");
   hydrate = async () => { db.clearSessionEvents("session"); };

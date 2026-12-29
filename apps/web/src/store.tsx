@@ -3004,7 +3004,9 @@ export class Store {
       reading = mergeEvents(reading, tail.events.filter(event => event.seq <= connected));
       end = connected;
     }
-    const done = page.cacheComplete === true && end >= gap.tailSeq && end >= tail.httpTailSeq;
+    // More rows are stored behind this page than the gap knew of, and nothing staged reaches them.
+    const more = page.hasMoreCached === true && end === after;
+    const done = page.cacheComplete === true && !more && end >= gap.tailSeq && end >= tail.httpTailSeq;
     const { laterGap: _gap, ...baseWindow } = window!;
     if (done) this.deferredTails.delete(id);
     else {
@@ -3015,6 +3017,7 @@ export class Store {
     }
     this.dispatch({ type: "event_gap_state", fence: request.fence, events: reading,
       window: done ? { ...baseWindow, complete: page.cacheComplete === true } : { ...baseWindow, laterGap: { ...gap, afterSeq: end,
+        tailSeq: more ? Math.max(gap.tailSeq, end + 1) : gap.tailSeq,
         beforeSeq: Math.max(end + 1, tail.events[0]?.seq ?? end + 1), loading: false, error: null } },
       settled: true, complete: done, advanceCursor: done });
     if (done) this.finishEventGapRecovery(request.fence);

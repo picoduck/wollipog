@@ -6,9 +6,8 @@ import type { AuthPrincipal } from "./identity.js";
 /** The newest prompts one outline names. The longest session seen so far holds fewer than 800. */
 export const PROMPT_OUTLINE_LIMIT = 2_000;
 
-/** The states in which the newest turn may still say more. */
-const UNFINISHED: ReadonlySet<SessionStatus | undefined> =
-  new Set<SessionStatus | undefined>(["queued", "starting", "running", "input_required", undefined]);
+const WORKING: ReadonlySet<SessionStatus | undefined> =
+  new Set<SessionStatus | undefined>(["starting", "running", "input_required"]);
 
 export interface PromptOutlineDependencies {
   db: Pick<ControlPlaneDb, "canAccessSession" | "getSession" | "getRunnerHistoryState" | "getRunner" |
@@ -71,6 +70,7 @@ export function registerPromptOutlineRoutes(app: FastifyInstance, deps: PromptOu
     const preview = db.promptReplyPreview(id, seq);
     if (!preview) return reply.code(404).send({ error: "message not found" });
     return { seq, eventEpoch, reply: preview.reply,
-      final: cacheComplete(id) && (preview.ended || !UNFINISHED.has(db.getSession(id)?.status)) } satisfies SessionPromptReply;
+      final: preview.ended && cacheComplete(id),
+      running: !preview.ended && WORKING.has(db.getSession(id)?.status) } satisfies SessionPromptReply;
   });
 }

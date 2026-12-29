@@ -28,7 +28,7 @@ const prompts: PromptEntry[] = [10, 20, 30, 40, 50].map((seq) => ({ seq, text: s
 const wait = (ms: number) => act(async () => { await new Promise((resolve) => setTimeout(resolve, ms)); });
 
 let mounted = 0;
-async function mount({ runningSeq = null as number | null, final = (): boolean => true, reply = async (seq: number): Promise<string | null> => `Reply **${seq}**` } = {}) {
+async function mount({ running = (_seq: number): boolean => false, final = (): boolean => true, reply = async (seq: number): Promise<string | null> => `Reply **${seq}**` } = {}) {
   const reads: number[] = [];
   const signals: AbortSignal[] = [];
   const jumps: number[] = [];
@@ -37,23 +37,25 @@ async function mount({ runningSeq = null as number | null, final = (): boolean =
   const client = { ...api, getSessionPromptReply: async (_id: string, seq: number, eventEpoch: number, signal: AbortSignal) => {
     reads.push(seq);
     signals.push(signal);
-    return { seq, eventEpoch, reply: await reply(seq), final: final() };
+    return { seq, eventEpoch, reply: await reply(seq), final: final(), running: running(seq) };
   } } as ApiClient;
   const visible: { current: readonly [number, number] | null } = { current: null };
   const handle = React.createRef<TranscriptMinimapHandle>();
   const scrollRef = { current: document.createElement("div") as unknown as HTMLElement };
   const host = document.body.appendChild(document.createElement("div"));
   const root = createRoot(host as unknown as HTMLElement);
-  await act(async () => root.render(
+  const render = (turnKey: string) => act(async () => root.render(
     <ApiProvider client={client}>
       <Profiler id="minimap" onRender={() => { commits += 1; }}>
         <TranscriptMinimap ref={handle} sessionId={sessionId} eventEpoch={0} prompts={prompts} visible={visible}
-          runningSeq={runningSeq} scrollRef={scrollRef} onJump={(seq) => jumps.push(seq)} />
+          turnKey={turnKey} scrollRef={scrollRef} onJump={(seq) => jumps.push(seq)} />
       </Profiler>
     </ApiProvider>));
+  await render("running");
   const rail = host.querySelector<HTMLElement>(".transcript-minimap")!;
   return {
     reads, signals, jumps, rail,
+    turnChanged: () => render("idle"),
     commits: () => commits,
     show: (first: number, last: number) => { visible.current = [first, last]; handle.current!.syncVisible(); },
     marks: (attribute: string) => [...rail.querySelectorAll(".transcript-minimap-mark")]
@@ -126,6 +128,31 @@ test("a reply is kept only once its turn is final", async () => {
   await view.unmount();
 });
 
+test("an open preview is read again when the turn's state changes", async () => {
+  let running = true;
+  const view = await mount({ running: () => running, final: () => !running, reply: async () => running ? "Interim" : "The answer" });
+  await view.point(300);
+  await wait(MINIMAP_REPLY_DELAY_MS + 20);
+  assert.equal(view.text("reply"), "Still Running");
+  running = false;
+  await view.turnChanged();
+  assert.equal(view.text("reply"), "Still Running", "until the read says otherwise");
+  await wait(MINIMAP_REPLY_DELAY_MS + 20);
+  assert.equal(view.text("reply"), "The answer");
+  await view.unmount();
+});
+
+test("the keyboard announces a reply the pointer already shows", async () => {
+  const view = await mount();
+  await view.point(400);
+  await wait(MINIMAP_REPLY_DELAY_MS + 20);
+  assert.equal(view.announced(), "");
+  await act(async () => view.rail.focus());
+  await view.press("End");
+  assert.equal(view.announced(), "Reply 50");
+  await view.unmount();
+});
+
 test("the keyboard's preview is announced, and the pointer's is not", async () => {
   const view = await mount();
   assert.equal(view.announced(), "");
@@ -149,15 +176,15 @@ test("the keyboard's preview is announced, and the pointer's is not", async () =
 
 test("a running, unanswered or failed reply says so, and leaving cancels its read", async () => {
   let release: ((reply: string | null) => void) | undefined;
-  const view = await mount({ runningSeq: 50, reply: (seq) => {
+  const view = await mount({ running: (seq) => seq === 50, final: () => false, reply: (seq) => {
     if (seq === 10) return Promise.reject(new Error("offline"));
     if (seq === 20) return Promise.resolve(null);
+    if (seq === 50) return Promise.resolve("Interim");
     return new Promise((resolve) => { release = resolve; });
   } });
   await view.point(400);
   await wait(MINIMAP_REPLY_DELAY_MS + 20);
   assert.equal(view.text("reply"), "Still Running");
-  assert.deepEqual(view.reads, []);
   await view.point(100);
   await wait(MINIMAP_REPLY_DELAY_MS + 20);
   assert.equal(view.text("reply"), "No Reply");

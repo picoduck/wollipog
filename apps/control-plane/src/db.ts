@@ -33804,7 +33804,7 @@ export class ControlPlaneDb {
   }
 
   /** The start of the last top-level reply in the turn `seq` belongs to: null when the turn has none.
-   * `ended` once another turn follows it. Undefined when `seq` is not a user message. */
+   * `ended` once the turn completed or another one began. Undefined when `seq` is not a user message. */
   promptReplyPreview(sessionId: string, seq: number): { reply: string | null; ended: boolean } | undefined {
     if (!this.stmt(`SELECT 1 FROM session_events INDEXED BY idx_session_events_user_message
       WHERE session_id=? AND kind='user_message' AND seq=?`).get(sessionId, seq)) return undefined;
@@ -33812,13 +33812,14 @@ export class ControlPlaneDb {
       WHERE session_id=? AND kind='user_message' AND COALESCE(json_extract(payload, '$.deliveryIntent'), '')!='steer'
         AND json_type(payload, '$.commandInvocation') IS NULL AND seq>? ORDER BY seq LIMIT 1`)
       .get(sessionId, seq) as { seq: number } | undefined;
-    // Work that ends in the background starts a turn too, without a message in the outline.
-    const background = this.stmt(`SELECT seq FROM session_events WHERE session_id=? AND seq>? AND seq<?
-      AND kind='stderr' AND json_type(payload,'$.backgroundPrompt') IS NOT NULL ORDER BY seq LIMIT 1`)
-      .get(sessionId, seq, next?.seq ?? Number.MAX_SAFE_INTEGER) as { seq: number } | undefined;
-    const following = background ?? next;
-    const end = following?.seq ?? Number.MAX_SAFE_INTEGER;
-    const ended = following !== undefined;
+    // A finished background job, an answered question or the agent itself can start another turn
+    // before the next message. Runners before protocol 87 record no completion.
+    const boundary = this.stmt(`SELECT seq FROM session_events WHERE session_id=? AND seq>? AND seq<?
+      AND (kind='agent_response_completed' OR (kind='stderr' AND json_type(payload,'$.backgroundPrompt') IS NOT NULL)
+        OR (kind='question_resolved' AND json_extract(payload,'$.startsTurn')=1)) ORDER BY seq LIMIT 1`)
+      .get(sessionId, seq, next?.seq ?? Number.MAX_SAFE_INTEGER) as { seq: number } | undefined ?? next;
+    const end = boundary?.seq ?? Number.MAX_SAFE_INTEGER;
+    const ended = boundary !== undefined;
     type Part = { seq: number; text: string; final: number | null; messageId: string | null };
     const columns = `seq, json_extract(payload,'$.text') AS text, json_extract(payload,'$.final') AS final,
       json_extract(payload,'$.messageId') AS messageId`;

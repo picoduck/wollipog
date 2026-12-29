@@ -209,6 +209,19 @@ test("a prompt window at the end of an incomplete cache still leads to what foll
   assert.equal(seqs().at(-1), 1_002);
 });
 
+test("a later page with more behind it never ends a prompt window, even past the tail it knew of (#8)", () => {
+  const { store, rows, page, seqs, window } = promptWindowReader();
+  assert.ok(store.loadPromptWindow("s1", { ...page(901, 1_000, 1_000), cacheComplete: false }, 1));
+  let request = store.beginLaterEventsLoad("s1")!;
+  assert.ok(store.loadLaterEvents(request, { events: rows(1_001, 1_200), eventEpoch: 0, nextAfter: 1_200, hasMoreCached: true, cacheComplete: true }));
+  assert.equal(window().complete, false);
+  assert.ok(window().laterGap!.tailSeq > 1_200, "rows past this page are known to exist");
+  request = store.beginLaterEventsLoad("s1")!;
+  assert.equal(request.after, 1_200);
+  assert.ok(store.loadLaterEvents(request, { events: rows(1_201, 1_250), eventEpoch: 0, nextAfter: 1_250, hasMoreCached: false, cacheComplete: true }));
+  assert.deepEqual([seqs().at(-1), window().complete, window().laterGap], [1_250, true, undefined]);
+});
+
 test("live rows staged beside one prompt window are kept by the next (#8)", () => {
   const { store, live, page, window } = promptWindowReader();
   assert.ok(store.loadPromptWindow("s1", page(101, 300, 1_000), 1));

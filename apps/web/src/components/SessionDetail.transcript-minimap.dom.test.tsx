@@ -161,7 +161,7 @@ async function mount(sessionId: string, options: MountOptions = {}) {
       prompts: Array.from({ length: TURNS }, (_, index) => ({ seq: promptSeq(index + 1), text: `Question ${index + 1}` })),
       truncated: false, eventEpoch: 0, cacheComplete: true,
     }),
-    getSessionPromptReply: async (_id: string, seq: number) => ({ seq, eventEpoch: 0, reply: "Answer", final: true }),
+    getSessionPromptReply: async (_id: string, seq: number) => ({ seq, eventEpoch: 0, reply: "Answer", final: true, running: false }),
     getSessionTurnPage: (_id: string, seq: number) =>
       new Promise<SessionEventsResponse>((resolve, reject) => { windows.push({ seq, resolve, reject }); }),
     getSessionEventPage: async (_id: string, after: number) => {
@@ -471,7 +471,7 @@ test("a reply read while its turn is still running is read again once the turn e
   let reads = 0;
   let final = false;
   const view = await mount("minimap-steered", { targeted: true,
-    client: { getSessionPromptReply: async (_id: string, seq: number) => ({ seq, eventEpoch: 0, reply: `Read ${++reads}`, final }) } });
+    client: { getSessionPromptReply: async (_id: string, seq: number) => ({ seq, eventEpoch: 0, reply: `Read ${++reads}`, final, running: false }) } });
   const preview = async (index: number) => {
     const count = Number(view.rail()!.getAttribute("aria-valuemax"));
     await act(async () => { view.rail()!.dispatchEvent(new domWindow.MouseEvent("pointermove", {
@@ -486,13 +486,12 @@ test("a reply read while its turn is still running is read again once the turn e
     await settle(20);
     assert.equal(await preview(TURNS), "Read 1");
     await view.live({ kind: "agent_message", text: "The final answer", final: true });
-    await view.change({ status: "idle", updatedAt: 9 });
     final = true;
-    await settle(20);
+    await view.change({ status: "idle", updatedAt: 9 });
+    await settle(120);
+    assert.equal(view.container.querySelector(".transcript-minimap-reply")?.textContent, "Read 2", "without moving away");
     await preview(0);
-    assert.equal(await preview(TURNS), "Read 3");
-    await preview(0);
-    assert.equal(await preview(TURNS), "Read 3", "a finished reply is kept");
+    assert.equal(await preview(TURNS), "Read 2", "a finished reply is kept");
   } finally { await view.dispose(); }
 });
 
@@ -563,15 +562,26 @@ test("a message whose read is overtaken by Jump to Latest stays dropped after th
   } finally { await view.dispose(); }
 });
 
-test("a running turn whose own message is no longer loaded is still running", async () => {
-  const view = await mount("minimap-trimmed", { client: {
-    getSessionEventTailPage: async () => ({ events: [
-      { id: TAIL, sessionId: "minimap-trimmed", seq: TAIL, ts: 5_000, payload: { kind: "agent_message", text: "Interim", final: true } },
-    ], eventEpoch: 0, nextBefore: TAIL, hasMoreOlder: false, cacheComplete: true }),
-  } });
+test("a failed walk returns a previewing reader to previewing", async () => {
+  let broken = false;
+  const view = await mount("minimap-previewing", { targeted: true,
+    olderGate: async () => { if (broken) throw new Error("offline"); } });
   try {
-    await act(async () => { view.rail()!.dispatchEvent(new domWindow.MouseEvent("pointermove", { bubbles: true, clientY: 72 }) as never); });
-    await settle(120);
-    assert.equal(view.container.querySelector(".transcript-minimap-reply")?.textContent, "Still Running");
+    await view.live({ kind: "tool_call", toolCallId: "tool", title: "Read the plan", status: "in_progress" });
+    // Enough below it that revealing it does not reach the end, which would follow again.
+    for (let note = 0; note < 9; note += 1) {
+      await view.live({ kind: note % 2 ? "agent_message" : "stderr", text: `Note ${note}`, final: true });
+    }
+    await settle(20);
+    await act(async () => view.container.querySelector<HTMLElement>("button.tl-working-step-text")!.click());
+    await settle(20);
+    assert.equal(view.state(), "previewing");
+    await view.choose(3);
+    broken = true;
+    await view.answer(3, 5, { events: [] });
+    await settle(20);
+    await settle(20);
+    assert.equal(view.state(), "previewing");
+    assert.match(view.text(), /Couldn't load that message/);
   } finally { await view.dispose(); }
 });

@@ -13933,6 +13933,8 @@ export interface SessionPromptReply {
   reply: string | null;
   /** The turn is over and all of it is stored, so the reply will not change. */
   final: boolean;
+  /** The turn is the one the session is working on, so any reply so far is not its answer. */
+  running: boolean;
 }
 
 export interface SessionEventsResponse {
