@@ -4,6 +4,7 @@ import { setHideAccountEmails, useAccountEmailPrivacy } from "../account-email-p
 import React, { createContext, useCallback, useContext, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { ArtifactUploadSettings } from "./ArtifactUploadSettings.js";
 import { AgentQuestionSettings } from "./AgentQuestionSettings.js";
+import { PromptSuggestionSettings } from "./PromptSuggestionSettings.js";
 import { DictationSettings } from "./DictationSettings.js";
 import { Notice } from "./Notice.js";
 import { State } from "./State.js";
@@ -770,6 +771,7 @@ export function BehaviorPanel({
       <DictationSettings focus={focus} />
       <ArtifactUploadSettings />
       <AgentQuestionSettings />
+      <PromptSuggestionSettings />
     </>
   );
 }

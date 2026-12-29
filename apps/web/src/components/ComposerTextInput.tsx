@@ -149,16 +149,19 @@ export const ComposerTextarea = memo(function ComposerTextarea({
 });
 
 /**
- * The idle phone composer's one-line stand-in: the draft's first non-empty line, or the placeholder when
- * there is no draft. It shows the text, so it subscribes to it rather than its owner doing so.
+ * The idle phone composer's stand-in: the draft's first non-empty line, or the placeholder when there is
+ * no draft. A suggested next message shows whole in the placeholder's place, which keeps its name
+ * (#5537). It shows the text, so it subscribes to it rather than its owner doing so.
  */
 export const ComposerIdlePreview = memo(function ComposerIdlePreview({
   store,
   placeholder,
+  suggestion,
   onClick,
 }: {
   store: ComposerTextStore;
   placeholder: string;
+  suggestion?: string;
   onClick: MouseEventHandler<HTMLButtonElement>;
 }) {
   const draft = useComposerText(store).trim().split(/\r?\n/, 1)[0]?.trim() ?? "";
@@ -167,9 +170,19 @@ export const ComposerIdlePreview = memo(function ComposerIdlePreview({
       variant="plain"
       className={`composer-idle-preview${draft ? "" : " is-empty"}`}
       aria-label={draft ? `Edit Draft: ${draft}` : placeholder}
+      aria-description={draft ? undefined : suggestion}
       onClick={onClick}
     >
-      {draft || placeholder}
+      {draft || suggestion || placeholder}
     </ComposerButton>
   );
 });
+
+/** Puts the suggested next message in the composer (#5537), where there is no Right Arrow to press. */
+export function UseSuggestionButton({ onClick }: { onClick: () => void }) {
+  return (
+    <ComposerButton variant="secondary" className="composer-use-suggestion" aria-label="Use Suggestion" onClick={onClick}>
+      Use
+    </ComposerButton>
+  );
+}

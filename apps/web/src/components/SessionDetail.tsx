@@ -170,6 +170,7 @@ import { agentOwnsPermissionModes, nativePlanModeActive, ApprovalsControl, Compo
 import { reportRenderProbe, SESSION_DETAIL_PROBE, SESSION_VIEW_PROBE, TRANSCRIPT_PROBE } from "./render-probe.js";
 import {
   ComposerIdlePreview,
+  UseSuggestionButton,
   ComposerTextarea,
   useComposerTextSelector,
   useComposerTextStore,
@@ -301,7 +302,7 @@ import { useMarkResultReviewed } from "../useMarkResultReviewed.js";
 import { useSessionReadingKeys, type SessionReadingKeyActions } from "../useSessionReadingKeys.js";
 import { VIRTUAL_VIEWPORT_INTENT_EVENT, virtualViewportIntentDirection } from "../viewport-intent.js";
 import { inTypingContext, isMacPlatform, matchesShortcut, shortcutDisplay, shortcutLayerActive } from "../shortcuts.js";
-import { useIsCompact, useIsMobile, useIsMobileInEitherOrientation, useIsTouchOnly, useIsTouchPhone } from "./useIsMobile.js";
+import { useIsCoarsePointer, useIsCompact, useIsMobile, useIsMobileInEitherOrientation, useIsTouchOnly, useIsTouchPhone } from "./useIsMobile.js";
 import {
   usePreviewNavigationRegistration,
   type PreviewNavigationControls,
@@ -355,13 +356,21 @@ import {
 import { enterKeystrokeSends, useEnterKeyBehavior } from "../enter-key.js";
 import { useQuestionResponseStyle } from "../question-response-style.js";
 import { KEYBOARD_DISMISS_BLUR_EVENT } from "../mobile-viewport.js";
-import { composerFieldSizesToContent, resizeComposerToContent } from "../composer-autogrow.js";
+import { composerFieldSizesToContent, fitComposerSuggestion, resizeComposerToContent } from "../composer-autogrow.js";
 import {
   composerAgentName,
   composerPlaceholder as composerPlaceholderText,
   composerUnavailableReason,
   workflowDecisionPause,
 } from "../composer-placeholder.js";
+import {
+  claimPromptSuggestionAnnouncement,
+  dismissPromptSuggestion,
+  hidePromptSuggestion,
+  promptSuggestionKey,
+  usePromptSuggestionDismissed,
+  visiblePromptSuggestion,
+} from "../prompt-suggestion.js";
 import { IncrementalActiveTurnProgress } from "../turn-progress.js";
 import { IncrementalSubagentProjector } from "../subagents.js";
 import { workerRoster, isLiveWorker, subagentStatusContext } from "../worker-roster.js";
@@ -1145,6 +1154,9 @@ export function useDescendantRequestPolling({
   };
 }
 
+/** Long enough for a screen reader to take up a new live region before a suggestion is put in it. */
+const SUGGESTION_ANNOUNCEMENT_DELAY_MS = 300;
+
 // Facts the session view reads from the composer's draft in render (#2764). Module-level, so the
 // selector keeps its identity and a keystroke that leaves the fact unchanged renders nothing here.
 const composerHoldsText = ({ text }: ComposerTextSnapshot) => text !== "";
@@ -1318,6 +1330,7 @@ function SessionDetailLoaded({
   const composerCollapsibleRef = useRef(composerCollapsible);
   composerCollapsibleRef.current = composerCollapsible;
   const isTouchPhone = useIsTouchPhone();
+  const coarsePointer = useIsCoarsePointer();
   const isTouchOnly = useIsTouchOnly();
   // On touch-only / touch-phone layouts, focusing the composer after resolving a request summons
   // the software keyboard and collapses the transcript. Focus the transcript reader instead (#5083).
@@ -1965,6 +1978,12 @@ function SessionDetailLoaded({
   composerDraftLoaderRef.current = composerDraftLoader;
   const draftHydrationKeyRef = useRef<string | null>(null);
   const draftHydratedSessionRef = useRef<string | null>(null);
+  /** The same for a render: whose stored draft the composer has taken up, or found absent. */
+  const [draftHydratedSession, setDraftHydratedSession] = useState<string | null>(null);
+  const markDraftHydrated = useCallback((id: string | null) => {
+    draftHydratedSessionRef.current = id;
+    setDraftHydratedSession(id);
+  }, []);
   const suppressedDraftRef = useRef<{ sessionId: string; revision?: string } | null>(null);
   const pendingHydrationCaretRef = useRef<{
     sessionId: string;
@@ -2432,7 +2451,7 @@ function SessionDetailLoaded({
     setError(saveFailedHere ? restored.error ?? null : null);
     commandSubmissionRetryRef.current = null;
     suppressedDraftRef.current = pending ? { sessionId } : null;
-    draftHydratedSessionRef.current = sessionId;
+    markDraftHydrated(sessionId);
     pendingHydrationCaretRef.current = null;
     pendingComposerFocusRestoreRef.current = null;
   }, [mutationKey, replace, sessionId, setProgrammaticComposerText]);
@@ -2631,7 +2650,7 @@ function SessionDetailLoaded({
       recoveryEndedRef.current = false;
       draftDirty.current = false;
       composerComposingRef.current = false;
-      draftHydratedSessionRef.current = null;
+      markDraftHydrated(null);
       suppressedDraftRef.current = null;
       pendingHydrationCaretRef.current = null;
       pendingHydrationCommitRef.current = null;
@@ -2673,10 +2692,10 @@ function SessionDetailLoaded({
         consumeComposerDraftHandoff(sessionId, draft, instanceScope);
         setHydrationCommitRevision((revision) => revision + 1);
       } else {
-        draftHydratedSessionRef.current = sessionId;
+        markDraftHydrated(sessionId);
         pendingHydrationCaretRef.current = null;
         pendingComposerFocusRestoreRef.current = null;
-        // Nothing to load renders nothing.
+        // Nothing to load commits no text to wait for.
         dictationStore.targetReady(messageDraftKey(instanceScope, sessionId));
       }
     };
@@ -2709,7 +2728,7 @@ function SessionDetailLoaded({
       ));
       if (reserved) {
         suppressedDraftRef.current = { sessionId, revision: draft?.revision };
-        draftHydratedSessionRef.current = sessionId;
+        markDraftHydrated(sessionId);
         pendingHydrationCaretRef.current = null;
         pendingComposerFocusRestoreRef.current = null;
       } else {
@@ -2807,7 +2826,7 @@ function SessionDetailLoaded({
     }
 
     pendingHydrationCommitRef.current = null;
-    draftHydratedSessionRef.current = sessionId;
+    markDraftHydrated(sessionId);
     const pendingCaret = pendingHydrationCaretRef.current;
     pendingHydrationCaretRef.current = null;
     const current = inputRef.current;
@@ -2945,7 +2964,7 @@ function SessionDetailLoaded({
       const restored = draft ?? (recoveryDraft ? { ...recoveryDraft, updatedAt: Date.now() } : null);
       composerMutationRecoveries.delete(mutationKey);
       if (!restored) {
-        if (completedQueuedEdit) draftHydratedSessionRef.current = sessionId;
+        if (completedQueuedEdit) markDraftHydrated(sessionId);
         return;
       }
       revealOrdinaryComposerRef.current("answer-owned");
@@ -2954,7 +2973,7 @@ function SessionDetailLoaded({
       commandSubmissionRetryRef.current = restored.commandSubmission ?? null;
       if (draft) consumeComposerDraftHandoff(sessionId, draft, instanceScope);
       else void saveComposerDraft(sessionId, restored.text, restored.images, instanceScope);
-      draftHydratedSessionRef.current = sessionId;
+      markDraftHydrated(sessionId);
     });
     return () => {
       cancelled = true;
@@ -3853,6 +3872,11 @@ function SessionDetailLoaded({
           queueId: i.turnId, submissionId: i.submissionId })),
     [items, historyPreview.active],
   );
+  /** The person's newest message, which may be only images and so have no text to recall. */
+  const lastUserMessageSeq = useMemo(
+    () => historyPreview.active ? 0 : items.reduce((seq, item) => item.kind === "user_message" ? item.id : seq, 0),
+    [items, historyPreview.active],
+  );
   const queuedPromptHistoryRef = useRef<{ sessionId: string; prompts: Map<string, string> }>({
     sessionId,
     prompts: new Map(),
@@ -3923,7 +3947,7 @@ function SessionDetailLoaded({
   // by count, since the loaded window can change to one with fewer messages in the meantime. A
   // replaced log starts again from 0.
   const sendBaseline = sendBaselineRef.current.eventEpoch === recoveryEventEpoch ? sendBaselineRef.current.seq : 0;
-  const pendingEchoed = (timelineUserPrompts.at(-1)?.seq ?? 0) > sendBaseline;
+  const pendingEchoed = lastUserMessageSeq > sendBaseline;
   useEffect(() => {
     if (pending && pendingEchoed) setPending(null);
   }, [pendingEchoed, pending]);
@@ -6572,6 +6596,108 @@ function SessionDetailLoaded({
     if (preferTranscriptAfterRequestResolution && focusTranscriptAfterRequestResolution()) return;
     focusComposerOrTitle();
   };
+  // The agent's suggested next message (#5537) is the empty composer's placeholder. It is never the
+  // draft, so typing, pasting and input methods replace it, and nothing stores or sends it.
+  const suggestionDismissed = usePromptSuggestionDismissed(session.id, session.promptSuggestion?.id, instanceScope);
+  const promptSuggestion = visiblePromptSuggestion({
+    suggestion: session.promptSuggestion,
+    dismissed: suggestionDismissed,
+    canPrompt,
+    draftLoaded: draftHydratedSession === sessionId,
+    hasText: composerHasText,
+    attachments: images.length,
+    pickerOpen: paletteOpen || workspacePickerOpen,
+    dictating: dictation.busy,
+    editingQueued: queuedEdit !== null,
+    answering: composerAnswerActive,
+    awaitingEcho: showOptimistic,
+  });
+  const latestSuggestionIdRef = useRef<string>(undefined);
+  latestSuggestionIdRef.current = session.promptSuggestion?.id;
+  /** Every submission starts with this, so the suggestion it answered or passed over cannot show again in
+   * the emptied box while the server has yet to withdraw it. */
+  const hideCurrentSuggestion = () => {
+    if (latestSuggestionIdRef.current === undefined) return;
+    hidePromptSuggestion(session.id, latestSuggestionIdRef.current, instanceScope);
+  };
+  /** Whether Escape in the composer closes something else first, from a listener further out than the
+   * composer's: a menu or popover, the Pinned Summary's drawer, or the Requests panel. */
+  const layerTakesEscape = (event: globalThis.KeyboardEvent) =>
+    shortcutLayerActive(document, false, event) || document.querySelector(".menu-backdrop") !== null ||
+    (pinnedSummary?.presentation === "drawer" && pinnedSummary.open) ||
+    (rightPanel.open && rightPanel.mode === "requests");
+  /** The suggestion becomes an ordinary draft, caret at the end. It is not sent. */
+  const acceptPromptSuggestion = () => {
+    if (!promptSuggestion) return;
+    const { text } = promptSuggestion;
+    markDraftDirty();
+    // One commit, inside the tap or key press, so a collapsed phone composer can take focus and iOS
+    // may open its keyboard.
+    flushSync(() => {
+      setHistIdx(-1);
+      setComposerExpanded(true);
+      setProgrammaticComposerText(text);
+    });
+    focusComposerAtDraftEnd();
+    inputRef.current?.setSelectionRange(text.length, text.length);
+  };
+  // Growing the box follows the draft; a suggestion changes its content without one. How it fits also
+  // depends on the composer's width, which a docked panel narrows, and on the screen's height, which
+  // an opening keyboard shortens.
+  const suggestionHasUse = promptSuggestion !== null && (composerIdleCollapsed || coarsePointer);
+  useLayoutEffect(() => {
+    const box = inputRef.current?.closest<HTMLElement>(".composer-box");
+    const text = composerIdleCollapsed ? box?.querySelector<HTMLElement>(".composer-idle-preview") : inputRef.current;
+    // The page's root is as tall as the screen.
+    const screen = document.documentElement;
+    const size = () => [text, screen].map((element) => `${element?.clientWidth}x${element?.clientHeight}`).join();
+    let fitted = "";
+    const fit = () => {
+      if (box && text) fitComposerSuggestion(box, text, suggestionHasUse, () => autoGrowComposerRef.current());
+      fitted = size();
+    };
+    fit();
+    if (promptSuggestion === null) return;
+    // `--keyboard-inset` follows a resize in the next frame, and this follows it.
+    let frame = 0;
+    const refit = () => {
+      window.cancelAnimationFrame(frame);
+      frame = window.requestAnimationFrame(fit);
+    };
+    // A size that fitting didn't leave says the composer narrowed, or that the screen changed, which WebKit
+    // can do without a resize event. The text alone can't say the latter: the script sets its height, and
+    // a taller screen may only set it in larger type.
+    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(() => {
+      if (size() !== fitted) refit();
+    });
+    if (text) observer?.observe(text);
+    observer?.observe(screen);
+    window.addEventListener("resize", refit);
+    window.visualViewport?.addEventListener("resize", refit);
+    return () => {
+      observer?.disconnect();
+      window.cancelAnimationFrame(frame);
+      window.removeEventListener("resize", refit);
+      window.visualViewport?.removeEventListener("resize", refit);
+    };
+  }, [promptSuggestion?.text, composerIdleCollapsed, suggestionHasUse, mode, composerHiddenOnPhone]);
+  // Read out once, without moving focus. It waits a moment, because a screen reader hears a live region
+  // change only once it knows the region, which may have just mounted.
+  const [suggestionAnnouncement, setSuggestionAnnouncement] = useState("");
+  const announcedSuggestion = mode === "expanded" && !composerHiddenOnPhone ? promptSuggestion : null;
+  const suggestionKeysOffered = !coarsePointer && !composerIdleCollapsed;
+  useEffect(() => {
+    setSuggestionAnnouncement("");
+    if (!announcedSuggestion) return;
+    const { id, text } = announcedSuggestion;
+    const timer = window.setTimeout(() => {
+      if (!claimPromptSuggestionAnnouncement(session.id, id)) return;
+      setSuggestionAnnouncement(`Suggested follow-up: ${text}${suggestionKeysOffered ? " Press Right Arrow to use it." : ""}`);
+    }, SUGGESTION_ANNOUNCEMENT_DELAY_MS);
+    return () => window.clearTimeout(timer);
+    // The sentence is settled when it is announced: a pointer or layout change does not repeat it.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [session.id, announcedSuggestion?.id]);
   // The phone capsule's preview (#2154): the draft's first line to edit, or who a new message goes
   // to. A composer that cannot send says why instead.
   const composerIdlePlaceholder = canPrompt ? `Message ${composerAgent}` : composerPlaceholder;
@@ -6734,6 +6860,7 @@ function SessionDetailLoaded({
   };
 
   const clearAppCommandText = () => {
+    hideCurrentSuggestion();
     draftDirty.current = true;
     composerDraftVersionRef.current += 1;
     draftState.current = { text: "", images };
@@ -6898,6 +7025,7 @@ function SessionDetailLoaded({
       ...submittedDraft,
       draftVersion: submissionVersion,
     });
+    hideCurrentSuggestion();
     setError(null);
     setBusy(true);
     setHistIdx(-1);
@@ -7060,6 +7188,7 @@ function SessionDetailLoaded({
       ...submittedDraft,
       draftVersion: submissionVersion,
     });
+    hideCurrentSuggestion();
     setSteeringBusy(true);
     setError(null);
     setHistIdx(-1);
@@ -7322,6 +7451,7 @@ function SessionDetailLoaded({
     if (!mutation) return;
     const generation = viewGenerationRef.current;
     let editAccepted = false;
+    hideCurrentSuggestion();
     setQueuedEditBusy(true);
     setError(null);
     try {
@@ -7568,6 +7698,15 @@ function SessionDetailLoaded({
         !e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey) {
       e.preventDefault();
       cancelQueuedPromptEdit();
+      return;
+    }
+    // Everything above that owns Escape or Tab has had its turn: a suggestion acts only in an empty
+    // composer with nothing else going on (#5537).
+    const suggestionAction = promptSuggestion && promptSuggestionKey(e);
+    if (suggestionAction && !(suggestionAction === "dismiss" && layerTakesEscape(e.nativeEvent))) {
+      e.preventDefault();
+      if (suggestionAction === "accept") acceptPromptSuggestion();
+      else dismissPromptSuggestion(session.id, promptSuggestion.id, instanceScope);
       return;
     }
     // ↑/↓ recall previous prompts (palette closed, no modifiers). ↑ engages only when the box is
@@ -8361,7 +8500,7 @@ function SessionDetailLoaded({
             </span>
             <div
               ref={composerBoxRef}
-              className={`composer-box${dragActive ? imagesRefused ? " is-drop is-refused" : " is-drop" : ""}${composerAnswerActive ? " answer-mode" : ""}${composerIdleCollapsed ? " idle-collapsed" : ""}${canPrompt ? "" : " is-disabled"}`}
+              className={`composer-box${dragActive ? imagesRefused ? " is-drop is-refused" : " is-drop" : ""}${composerAnswerActive ? " answer-mode" : ""}${composerIdleCollapsed ? " idle-collapsed" : ""}${promptSuggestion ? " is-suggesting" : ""}${canPrompt ? "" : " is-disabled"}`}
               onBlur={(event) => {
                 const blurredTarget = event.target as HTMLElement;
                 if (blurredTarget === inputRef.current || blurredTarget.classList.contains("composer-idle-preview")) {
@@ -8545,12 +8684,23 @@ function SessionDetailLoaded({
                 }}
                 onImageBroken={reportBrokenImage}
               />
-              {composerReplyKeycap && (
+              <span className="sr-only" role="status" aria-live="polite" aria-atomic="true" data-suggestion-announcement>
+                {suggestionAnnouncement}
+              </span>
+              {promptSuggestion && !composerIdleCollapsed && coarsePointer && (
+                /* Beside the text. The bar has Use for the capsule and for text at full width; the
+                   stylesheet shows one of the two. */
+                <div className="composer-suggestion-action">
+                  <UseSuggestionButton onClick={acceptPromptSuggestion} />
+                </div>
+              )}
+              {(promptSuggestion ? !composerIdleCollapsed && !coarsePointer : composerReplyKeycap) && (
                 /* The Reply shortcut's hint (§11.5): a keycap at the end of the idle composer's
                    placeholder row. It takes no height, so it can come and go without moving the
-                   textarea; the global coarse-pointer rule hides the keycap itself. */
+                   textarea; the global coarse-pointer rule hides the keycap itself. A suggestion
+                   takes the row for the key that accepts it (#5537). */
                 <div className="composer-reply-hint" aria-hidden="true">
-                  <kbd>{shortcutDisplay("session-reading-reply")}</kbd>
+                  <kbd>{promptSuggestion ? "→" : shortcutDisplay("session-reading-reply")}</kbd>
                 </div>
               )}
               <ComposerTextarea
@@ -8620,7 +8770,9 @@ function SessionDetailLoaded({
                 }}
                 onKeyDown={onKeyDown}
                 onPaste={onPaste}
-                placeholder={composerPlaceholder}
+                placeholder={promptSuggestion?.text ?? composerPlaceholder}
+                // The placeholder is also the box's name, which a suggestion must not become.
+                aria-label={promptSuggestion ? composerPlaceholder : undefined}
                 rows={1}
                 disabled={!canPrompt}
                 tabIndex={composerIdleCollapsed ? -1 : undefined}
@@ -8675,8 +8827,10 @@ function SessionDetailLoaded({
                   <ComposerIdlePreview
                     store={composerText}
                     placeholder={composerIdlePlaceholder}
+                    suggestion={promptSuggestion?.text}
                     onClick={expandIdleComposer}
                   />
+                  {suggestionHasUse && <UseSuggestionButton onClick={acceptPromptSuggestion} />}
                   <ApprovalsControl session={session} apply={applyConfig} disabledReason={composerControlsDisabledReason} />
                   <ModelEffortControl
                     session={session}

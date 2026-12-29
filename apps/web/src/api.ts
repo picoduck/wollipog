@@ -417,6 +417,14 @@ export function createApiClient(transport: ApiTransport) {
       body: JSON.stringify(input),
     }),
 
+  promptSuggestionSettings: () => req<import("@wollipog/protocol").PromptSuggestionSettingsView>("/api/prompt-suggestion-settings"),
+
+  updatePromptSuggestionSettings: (input: import("@wollipog/protocol").PromptSuggestionSettingsView) =>
+    req<import("@wollipog/protocol").PromptSuggestionSettingsView>("/api/prompt-suggestion-settings", {
+      method: "PUT",
+      body: JSON.stringify(input),
+    }),
+
   sessionNamingSettings: () => req<SessionNamingSettingsView>("/api/session-naming"),
 
   /** The authenticated identity probe; `appVersion` is the control plane's release. */

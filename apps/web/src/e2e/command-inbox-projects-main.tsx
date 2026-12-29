@@ -329,6 +329,8 @@ function initialModel(): FixtureModel {
       session("session-no-project", "No Project Session", null, "loose-workspace"),
     ],
   };
+  const suggestion = FIXTURE_QUERY.get("suggestion");
+  if (suggestion) initial.sessions[0]!.promptSuggestion = { id: "turn-1", text: suggestion };
   if (SCENARIO === "former-comparison-member") {
     initial.sessions[0]!.title = "Retry Audit";
   }

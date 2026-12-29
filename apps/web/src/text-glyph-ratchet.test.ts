@@ -49,6 +49,7 @@ const RECORDED: readonly (readonly [string, string, string, string])[] = [
 const EXEMPT: readonly (readonly [string, string, string, string])[] = [
   ["shortcuts.ts", "→", "→", "a keycap's display key for ArrowRight"],
   ["shortcuts.ts", "←", "←", "a keycap's display key for ArrowLeft"],
+  ["components/SessionDetail.tsx", "→", "→", "the composer's keycap for ArrowRight, which accepts a suggested message"],
   ["shortcuts.ts", "→", "Hidden in Settings → Appearance", "a settings path written in a sentence"],
   ["components/Markdown.tsx", "×", "×", "the multiplication sign in an image's pixel size, 1280 × 720"],
   ["components/requests/EvidenceReview.tsx", "×", "×", "the multiplication sign in a UI evidence capture's pixel size, 960 × 600"],

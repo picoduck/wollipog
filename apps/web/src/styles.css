@@ -8297,6 +8297,78 @@ textarea.composer-answer-input {
   top: 2px;
   right: 0;
 }
+/* A suggested next message (#5537) is the textarea's own placeholder, whole and wrapped, so it may grow
+   the box past a draft's limit, up to half of what an open keyboard leaves, and never so far that the
+   headers and the composer's own controls (200px) don't fit. Then it scrolls. `--suggestion-row` is a
+   second row of those controls: words break rather than take its room from the reply above.
+   `--suggestion-action` is the trailing column kept clear for the → keycap, or on touch and in the
+   phone capsule for Use. `--suggestion-type` is the smaller type for one that needs the room, which a
+   larger browser font setting never takes past the input's own 16px. */
+.composer-box.is-suggesting {
+  --suggestion-action: calc(18px + var(--space-2));
+  --suggestion-use-w: calc(var(--control-h) + var(--space-2));
+  --suggestion-row: 0px;
+  --suggestion-type: min(var(--text-base), 16px);
+  --suggestion-max: calc(min(50dvh - var(--keyboard-inset, 0px) / 2, 100dvh - var(--keyboard-inset, 0px) - 200px) - var(--suggestion-row));
+}
+.composer-box.is-suggesting > .composer-input {
+  max-height: var(--suggestion-max);
+  padding-right: var(--suggestion-action);
+}
+/* WebKit sizes the box to its placeholder past the box's own limit. Inherited, because WebKit does not
+   work a viewport unit out again for a placeholder when the screen changes. */
+.composer-box.is-suggesting > .composer-input::placeholder { max-height: inherit; }
+.composer-suggestion-action {
+  position: relative;
+  height: 0;
+  margin-bottom: calc(-1 * var(--space-2));
+}
+.composer-suggestion-action > .composer-use-suggestion {
+  position: absolute;
+  top: 0;
+  right: 0;
+}
+/* A full 44px on touch rather than a borrowed hit area, since the text beside it opens the composer. */
+.composer-btn.composer-use-suggestion {
+  flex: none;
+  width: var(--suggestion-use-w);
+  max-width: none;
+  height: var(--control-h);
+  padding: 0;
+  border-color: var(--control-outline);
+}
+.composer-box .composer-btn.composer-use-suggestion::after { content: none; }
+@media (pointer: coarse) {
+  .composer-box.is-suggesting { --suggestion-action: calc(var(--suggestion-use-w) + var(--space-2)); }
+  .composer-box.is-suggesting > .composer-input { min-height: var(--control-h); }
+}
+/* A suggestion too tall to show whole beside Use has the full width, and the bar takes Use
+   (`fitComposerSuggestion`). The model chip gives it the room: its mark stays, and its name says the rest.
+   Where that isn't enough, as beside the Plan pill on a narrow phone, the bar takes a second row. */
+.composer-box[data-suggestion-wide] { --suggestion-action: 0px; }
+.composer-box[data-suggestion-wide="broken"] :is(.composer-input, .composer-idle-preview) { word-break: break-all; }
+.composer-box[data-suggestion-wide] > .composer-suggestion-action,
+.composer-box:not(.idle-collapsed, [data-suggestion-wide]) .cbar-left > .composer-use-suggestion { display: none; }
+.composer-box[data-suggestion-wide]:not(.idle-collapsed) :is(.composer-bar, .cbar-left, .cbar-right) { flex-wrap: wrap; gap: var(--space-1); }
+.composer-box[data-suggestion-wide=""]:not(.idle-collapsed):has(.plan-toggle) { --suggestion-row: calc(var(--composer-ctl) + var(--space-1)); }
+.composer-box[data-suggestion-wide]:not(.idle-collapsed) .cbar-left > * { flex: none; }
+.composer-box[data-suggestion-wide]:not(.idle-collapsed) .cbar-left > .composer-use-suggestion { order: 1; margin-left: auto; }
+.composer-box[data-suggestion-wide] .model-chip :is(.cbar-model, .cbar-context, .cbar-effort) { display: none; }
+/* One that needs the full width is set in the idle capsule's type, and on a short touch screen every one
+   is, so the longest is whole and leaves the last reply readable above it. The input's own text stays
+   16px, which iOS needs. Firefox takes a placeholder's line height from the box. */
+.composer-box[data-suggestion-wide] > .composer-input { line-height: calc(var(--suggestion-type) * 1.35); }
+.composer-box[data-suggestion-wide] > .composer-input::placeholder {
+  font-size: var(--suggestion-type);
+  line-height: inherit;
+}
+@media (pointer: coarse) and (max-height: 700px) {
+  .composer-box.is-suggesting > .composer-input { line-height: calc(var(--suggestion-type) * 1.35); }
+  .composer-box.is-suggesting > .composer-input::placeholder {
+    font-size: var(--suggestion-type);
+    line-height: inherit;
+  }
+}
 /* Files dragged over the composer (#2156): the card's own edge turns dashed, so the cue keeps the
    card's corners (§2.5), and only the bar row changes to say what a drop does. The draft and its
    attachments stay in view. A model that can't read images refuses the drop in the same row. */
@@ -8477,6 +8549,29 @@ textarea.composer-answer-input {
 }
 /* An empty capsule names the agent in the placeholder's tier (#2154). */
 .composer-box.idle-collapsed .composer-idle-preview.is-empty { color: var(--text-faint); }
+/* With a suggestion the capsule is two rows (#5537): the whole text with Use at its end, then the bar's
+   own controls. The bar wraps rather than moving elements, so focus on any of them stays. */
+.composer-box.idle-collapsed.is-suggesting {
+  height: auto;
+  padding-block: var(--space-2);
+}
+.composer-box.idle-collapsed.is-suggesting .composer-bar { flex-wrap: wrap; }
+.composer-box.idle-collapsed.is-suggesting .cbar-left { display: contents; }
+.composer-box.idle-collapsed.is-suggesting .composer-idle-preview {
+  order: -2;
+  flex: 1 1 calc(100% - var(--suggestion-use-w) - var(--space-2));
+  max-height: var(--suggestion-max);
+  overflow-y: auto;
+  overflow-wrap: break-word;
+  white-space: normal;
+}
+.composer-box.idle-collapsed.is-suggesting .composer-use-suggestion {
+  order: -1;
+  align-self: flex-start;
+}
+.composer-box.idle-collapsed[data-suggestion-wide] .composer-idle-preview { flex-basis: 100%; font-size: var(--suggestion-type); }
+.composer-box.idle-collapsed[data-suggestion-wide] .composer-use-suggestion { order: 0; margin-left: auto; }
+.composer-box.idle-collapsed[data-suggestion-wide] .cbar-right { margin-left: 0; }
 .cbar-left,
 .cbar-right {
   display: flex;
@@ -8711,7 +8806,7 @@ textarea.composer-answer-input {
      and with Plan on the mark, the effort and the chevron go too. Effort stays one tap away in
      Model Settings. */
   .model-chip .cbar-context { display: none; }
-  .composer-bar:has(.plan-toggle) .model-chip :is(.agent-icon, .cbar-effort, .cbar-caret) { display: none; }
+  .composer-box:not([data-suggestion-wide]) .composer-bar:has(.plan-toggle) .model-chip :is(.agent-icon, .cbar-effort, .cbar-caret) { display: none; }
 }
 /* A permission menu row whose mode skips approvals carries the shield's risk warning: amber on the
    icon only, never the row's words, fill or edge (§21 item 5). The glyph inherits it, so forced
