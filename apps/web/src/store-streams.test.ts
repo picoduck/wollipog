@@ -193,6 +193,22 @@ function promptWindowReader() {
 }
 const consecutive = (seqs: number[]) => seqs.every((seq, index) => index === 0 || seq === seqs[index - 1]! + 1);
 
+test("a prompt window at the end of an incomplete cache still leads to what follows (#8)", () => {
+  const { store, live, page, seqs, window } = promptWindowReader();
+  assert.ok(store.loadPromptWindow("s1", { ...page(901, 1_000, 1_000), cacheComplete: false }, 1));
+  live(1_001);
+  assert.equal(seqs().at(-1), 1_000, "a row that may not continue the cache is not shown yet");
+  let request = store.beginLaterEventsLoad("s1");
+  assert.ok(request, "later activity can be read");
+  assert.ok(store.loadLaterEvents(request, { events: [], eventEpoch: 0, nextAfter: 1_000, hasMoreCached: false, cacheComplete: false }));
+  assert.deepEqual([seqs().at(-1), window().complete], [1_001, false], "the staged row continues the cache after all");
+  request = store.beginLaterEventsLoad("s1")!;
+  assert.ok(store.loadLaterEvents(request, { events: [], eventEpoch: 0, nextAfter: 1_001, hasMoreCached: false, cacheComplete: true }));
+  assert.deepEqual([window().complete, window().laterGap], [true, undefined]);
+  live(1_002);
+  assert.equal(seqs().at(-1), 1_002);
+});
+
 test("live rows staged beside one prompt window are kept by the next (#8)", () => {
   const { store, live, page, window } = promptWindowReader();
   assert.ok(store.loadPromptWindow("s1", page(101, 300, 1_000), 1));

@@ -103,7 +103,7 @@ const client = {
   getSessionPromptReply: async (_id: string, seq: number) => {
     reads.push(`reply ${seq}`);
     const turn = (seq - 1) / EVENTS_PER_TURN + 1;
-    return { seq, eventEpoch: 0, reply: sized(ANSWERS[turn % ANSWERS.length]!, turn) };
+    return { seq, eventEpoch: 0, reply: sized(ANSWERS[turn % ANSWERS.length]!, turn), final: true };
   },
 } as unknown as ApiClient;
 

@@ -1406,10 +1406,11 @@ session, loaded or not. Messages Wollipog sent get no mark.
 - **Going there:** a click, Enter or Space pauses following and puts the message in the reader's
   upper third. One that is not loaded replaces the loaded rows with those from it on; earlier and
   later activity then load as the reader nears either end, and Jump to Latest returns.
-- **Keyboard:** the rail is a vertical slider named "Your Messages". Up and Down move one message,
+- **Keyboard:** the rail is a vertical slider named "Your Messages", and the reply of the message it
+  moves to is announced politely. Up and Down move one message,
   Page Up and Page Down ten, Home and End to the ends; Escape closes the preview.
 - **Cost:** scrolling sets attributes on marks and renders nothing; a reply is read after an 80ms
-  pause and kept.
+  pause and kept once its turn is over.
 
 ## 5. Lists, Rows and Cards
 

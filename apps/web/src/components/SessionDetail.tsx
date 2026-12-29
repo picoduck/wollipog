@@ -4698,10 +4698,26 @@ function SessionDetailLoaded({
   const streamOwner = `${recoveryGeneration}:${recoveryRevision}`;
   const streamOwnerRef = useRef(streamOwner);
   streamOwnerRef.current = streamOwner;
+  /** The reader chose a message on the minimap and has not returned to the latest one since. */
+  const readingPromptRef = useRef(false);
   useEffect(() => {
-    // Returning to the latest message ends a walk to an earlier one.
-    if (followTail.state === "following") setPendingTurnView((view) => view && "seq" in view.target ? null : view);
+    if (followTail.state !== "following") return;
+    // Returning to the latest message ends the way to an earlier one, however far it had come.
+    promptJumpRef.current += 1;
+    jumpedFromLatestRef.current = false;
+    readingPromptRef.current = false;
+    setPromptReadPending(false);
+    setPendingTurnView((view) => view && "seq" in view.target ? null : view);
   }, [followTail.state]);
+  /** The chosen message cannot be shown: a reader who left the latest message for it goes back. */
+  const failPromptJump = () => {
+    if (jumpedFromLatestRef.current) {
+      readingPromptRef.current = false;
+      followTail.follow();
+    }
+    jumpedFromLatestRef.current = false;
+    showToast("Couldn't load that message. Try again.", { tone: "error" });
+  };
   const viewBackgroundTurn = useCallback((turnId: string) => {
     promptJumpRef.current += 1;
     jumpedFromLatestRef.current = false;
@@ -4727,12 +4743,14 @@ function SessionDetailLoaded({
     if ("seq" in target) {
       if (userMessageLoaded(target.seq)) {
         setPendingTurnView(null);
+        jumpedFromLatestRef.current = false;
         revealTranscriptEvent(target.seq, "question");
         return;
       }
       // Earlier pages lead only to an earlier message.
       if (eventWindow && target.seq >= eventWindow.baseSeq) {
         setPendingTurnView(null);
+        failPromptJump();
         return;
       }
     } else {
@@ -4758,6 +4776,7 @@ function SessionDetailLoaded({
     if (base === undefined || eventWindow?.hasOlder !== true || base <= 1 || pendingTurnView.requestedBase === base ||
         !loadOlder()) {
       setPendingTurnView(null);
+      if ("seq" in target) failPromptJump();
       return;
     }
     setPendingTurnView({ ...pendingTurnView, requestedBase: base });
@@ -4785,6 +4804,7 @@ function SessionDetailLoaded({
   const jumpToPromptRef = useRef<(seq: number) => void>(() => {});
   jumpToPromptRef.current = (seq) => {
     const attempt = ++promptJumpRef.current;
+    readingPromptRef.current = true;
     setPendingTurnView(null);
     if (userMessageLoaded(seq)) {
       jumpedFromLatestRef.current = false;
@@ -4800,7 +4820,11 @@ function SessionDetailLoaded({
     // A later choice, another session, or a return to the latest message all replace this one.
     const isCurrent = () => detailMountedRef.current && promptJumpRef.current === attempt &&
       timelineHistoryKeyRef.current === timelineHistoryKey && !followTail.isFollowingNow();
-    const walk = () => setPendingTurnView({ target: { seq }, historyKey, requestedBase: null });
+    let walking = false;
+    const walk = () => {
+      walking = true;
+      setPendingTurnView({ target: { seq }, historyKey, requestedBase: null });
+    };
     void api.getSessionTurnPage(sessionId, seq, recoveryEventEpoch).then((page) => {
       if (!isCurrent()) return;
       if (streamOwnerRef.current !== owner) {
@@ -4821,11 +4845,10 @@ function SessionDetailLoaded({
         walk();
         return;
       }
-      if (jumpedFromLatestRef.current) followTail.follow();
-      showToast("Couldn't load that message. Try again.", { tone: "error" });
+      failPromptJump();
     }).finally(() => {
       if (promptJumpRef.current !== attempt) return;
-      jumpedFromLatestRef.current = false;
+      if (!walking) jumpedFromLatestRef.current = false;
       setPromptReadPending(false);
     });
   };
@@ -4833,6 +4856,7 @@ function SessionDetailLoaded({
   useEffect(() => () => {
     promptJumpRef.current += 1;
     jumpedFromLatestRef.current = false;
+    readingPromptRef.current = false;
     setPromptReadPending(false);
   }, [timelineHistoryKey]);
 
@@ -6020,7 +6044,8 @@ function SessionDetailLoaded({
     for (let index = items.length - 1; index >= 0; index -= 1) {
       if (items[index]!.kind === "user_message") return items[index]!.id;
     }
-    return null;
+    // A long turn's own message can leave the loaded rows before the turn ends.
+    return prompts.at(-1)!.seq;
   }, [activeTurnVisible, inPromptWindow, items, prompts]);
   // Name the current step when it's an in-flight tool call; otherwise a plain "Working…".
   const lastItem = items[items.length - 1];
@@ -6893,8 +6918,8 @@ function SessionDetailLoaded({
     // runner's turn slot, so a send there queues exactly like running/starting.
     sendBaselineRef.current = { eventEpoch: recoveryEventEpoch,
       seq: Math.max(eventHighWater(sessionId), eventWindow?.laterGap?.tailSeq ?? 0) };
-    // It belongs after the latest message, not under the earlier one being read (#8).
-    if (inPromptWindow) followTail.follow();
+    // It belongs after the latest message, not under the earlier one chosen on the minimap (#8).
+    if (inPromptWindow || readingPromptRef.current) followTail.follow();
     const knownPendingPromptIds = new Set(
       (session.pendingPrompts ?? []).map((prompt) => prompt.commandId),
     );

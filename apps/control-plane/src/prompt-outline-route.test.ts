@@ -28,6 +28,7 @@ test("the outline lists what the person typed and nothing Wollipog sent", () => 
     append({ kind: "user_message", text: `${OWNER_CONFIRMATION_NOTICE_PREFIX} Your owner approved "x"` });
     append({ kind: "user_message", text: `${OWNER_CONFIRMATION_NOTICE_PREFIX} typed by a person`, promptOrigin: null });
     append({ kind: "user_message", text: "steer it", deliveryIntent: "steer" });
+    append({ kind: "user_message", text: `${OWNER_CONFIRMATION_NOTICE_PREFIX} is the label I mean` });
     append({ kind: "user_message", text: "/compact", commandInvocation: { invocationId: "i", submissionId: "s",
       providerCommandId: "p", catalogRevision: "r", commandName: "compact", executionMode: "structured" } });
     append({ kind: "user_message", text: "elsewhere" }, "other");
@@ -35,7 +36,8 @@ test("the outline lists what the person typed and nothing Wollipog sent", () => 
       { seq: 1, text: "First prompt" },
       { seq: 6, text: `${OWNER_CONFIRMATION_NOTICE_PREFIX} typed by a person` },
       { seq: 7, text: "steer it" },
-      { seq: 8, text: "/compact" },
+      { seq: 8, text: `${OWNER_CONFIRMATION_NOTICE_PREFIX} is the label I mean` },
+      { seq: 9, text: "/compact" },
     ] });
   } finally { db.close(); }
 });
@@ -77,11 +79,11 @@ test("a reply preview is the turn's last top-level message", () => {
     append({ kind: "agent_message", text: "x".repeat(2_000), final: true });
     append({ kind: "user_message", text: "four" });
     append({ kind: "agent_message", text: "   " });
-    assert.equal(db.promptReplyPreview("session", 1), "All done.");
-    assert.equal(db.promptReplyPreview("session", 8), "after the nudge", "a steer belongs to its turn");
-    assert.equal(db.promptReplyPreview("session", 12), "after the nudge");
-    assert.equal(db.promptReplyPreview("session", 14)!.length, 600);
-    assert.equal(db.promptReplyPreview("session", 16), null, "an unanswered prompt has no reply");
+    assert.equal(db.promptReplyPreview("session", 1)?.reply, "All done.");
+    assert.equal(db.promptReplyPreview("session", 8)?.reply, "after the nudge", "a steer belongs to its turn");
+    assert.equal(db.promptReplyPreview("session", 12)?.reply, "after the nudge");
+    assert.equal(db.promptReplyPreview("session", 14)?.reply!.length, 600);
+    assert.equal(db.promptReplyPreview("session", 16)?.reply, null, "an unanswered prompt has no reply");
     assert.equal(db.promptReplyPreview("session", 2), undefined, "an agent row is not a prompt");
     assert.equal(db.promptReplyPreview("other", 1), undefined);
   } finally { db.close(); }
@@ -97,8 +99,21 @@ test("a streamed reply's final event replaces its chunks", () => {
     append({ kind: "agent_message", text: "part ", messageId: "n" });
     append({ kind: "token_usage", tokensIn: 1, tokensOut: 1 } as SessionEventPayload);
     append({ kind: "agent_message", text: "whole", messageId: "n" });
-    assert.equal(db.promptReplyPreview("session", 1), "Final text");
-    assert.equal(db.promptReplyPreview("session", 4), "part whole");
+    assert.equal(db.promptReplyPreview("session", 1)?.reply, "Final text");
+    assert.equal(db.promptReplyPreview("session", 4)?.reply, "part whole");
+  } finally { db.close(); }
+});
+
+test("a background continuation's answer is not the reply to the message before it", () => {
+  const { db, append } = fixture();
+  try {
+    append({ kind: "user_message", text: "Start the build" });
+    append({ kind: "agent_message", text: "It is running.", final: true });
+    append({ kind: "agent_response_completed" });
+    assert.deepEqual(db.promptReplyPreview("session", 1), { reply: "It is running.", ended: false });
+    append({ kind: "stderr", text: "Runner continued.", backgroundPrompt: { origin: { kind: "background_result" }, text: "Job done" } });
+    append({ kind: "agent_message", text: "The build passed.", final: true });
+    assert.deepEqual(db.promptReplyPreview("session", 1), { reply: "It is running.", ended: true });
   } finally { db.close(); }
 });
 
@@ -150,7 +165,13 @@ test("prompt-outline routes authorize, validate, join hydration and fence replac
   append({ kind: "agent_message", text: "Answer", final: true });
   const reply = await request("/1?eventEpoch=0");
   assert.equal(reply.headers["cache-control"], "private, no-store");
-  assert.deepEqual(reply.json(), { seq: 1, eventEpoch: 0, reply: "Answer" });
+  assert.deepEqual(reply.json(), { seq: 1, eventEpoch: 0, reply: "Answer", final: false }, "the session has not finished the turn");
+  db.updateSessionStatus("session", "idle", 50);
+  assert.equal((await request("/1?eventEpoch=0")).json().final, true);
+  db.updateSessionStatus("session", "running", 51);
+  assert.equal((await request("/1?eventEpoch=0")).json().final, false);
+  append({ kind: "user_message", text: "next" });
+  assert.equal((await request("/1?eventEpoch=0")).json().final, true, "a later turn has begun");
   assert.equal((await request("/2?eventEpoch=0")).statusCode, 404);
   assert.equal(hydrationCalls, 1, "a preview reads the cache only");
   hydrate = async () => { db.clearSessionEvents("session"); };

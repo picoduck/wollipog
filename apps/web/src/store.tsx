@@ -2649,7 +2649,9 @@ export class Store {
       complete: page.cacheComplete === true && tailSeq <= end, ...(promptWindow ? { promptWindow: true } : {}) });
     this.commit({ ...this.state, eventWindows: windows,
       ...(promptWindow ? rewindRecoveryCursor(this.state, sessionId, end) : {}) });
-    if (tailSeq > end) {
+    // The end of an incomplete cache may not be the end of the session. Under a prompt window that
+    // leaves a gap of unknown size, so that what follows can be read on to.
+    if (tailSeq > end || (promptWindow && page.cacheComplete !== true)) {
       const fence = this.beginEventGapRecovery(sessionId, epoch, recoveryRevision, recoveryGeneration, () => true);
       if (!fence) { this.publish(); return false; }
       const bounded = live.length ? this.boundedDeferredEvents(live, sessionId) : null;

@@ -161,7 +161,7 @@ async function mount(sessionId: string, options: MountOptions = {}) {
       prompts: Array.from({ length: TURNS }, (_, index) => ({ seq: promptSeq(index + 1), text: `Question ${index + 1}` })),
       truncated: false, eventEpoch: 0, cacheComplete: true,
     }),
-    getSessionPromptReply: async (_id: string, seq: number) => ({ seq, eventEpoch: 0, reply: "Answer" }),
+    getSessionPromptReply: async (_id: string, seq: number) => ({ seq, eventEpoch: 0, reply: "Answer", final: true }),
     getSessionTurnPage: (_id: string, seq: number) =>
       new Promise<SessionEventsResponse>((resolve, reject) => { windows.push({ seq, resolve, reject }); }),
     getSessionEventPage: async (_id: string, after: number) => {
@@ -469,8 +469,9 @@ test("two failed choices return a following reader to the latest message", async
 
 test("a reply read while its turn is still running is read again once the turn ends", async () => {
   let reads = 0;
+  let final = false;
   const view = await mount("minimap-steered", { targeted: true,
-    client: { getSessionPromptReply: async (_id: string, seq: number) => ({ seq, eventEpoch: 0, reply: `Read ${++reads}` }) } });
+    client: { getSessionPromptReply: async (_id: string, seq: number) => ({ seq, eventEpoch: 0, reply: `Read ${++reads}`, final }) } });
   const preview = async (index: number) => {
     const count = Number(view.rail()!.getAttribute("aria-valuemax"));
     await act(async () => { view.rail()!.dispatchEvent(new domWindow.MouseEvent("pointermove", {
@@ -486,6 +487,7 @@ test("a reply read while its turn is still running is read again once the turn e
     assert.equal(await preview(TURNS), "Read 1");
     await view.live({ kind: "agent_message", text: "The final answer", final: true });
     await view.change({ status: "idle", updatedAt: 9 });
+    final = true;
     await settle(20);
     await preview(0);
     assert.equal(await preview(TURNS), "Read 3");
@@ -508,5 +510,68 @@ test("a message chosen across a reconnect is read again instead of walking to it
     await settle(20);
     assert.equal(view.target(), `item:user_message:${promptSeq(3)}`);
     assert.equal(view.older.length, before);
+  } finally { await view.dispose(); }
+});
+
+test("a walk that fails returns a following reader to the latest message, and says so", async () => {
+  let broken = false;
+  const view = await mount("minimap-walk-failed", { targeted: true,
+    olderGate: async () => { if (broken) throw new Error("offline"); } });
+  try {
+    await view.choose(3);
+    broken = true;
+    await view.answer(3, 5, { events: [] });
+    await settle(20);
+    await settle(20);
+    assert.equal(view.state(), "following");
+    assert.match(view.text(), /Couldn't load that message/);
+  } finally { await view.dispose(); }
+});
+
+for (const [name, turn] of [["a loaded message", TURNS - 1], ["a message still being read", 3]] as const) {
+  test(`sending after choosing ${name} returns to the latest, and nothing takes the reader away`, async () => {
+    const view = await mount(`minimap-send-${turn}`, { targeted: true, session: { status: "idle", column: "review" },
+      draft: "Brand new", client: { prompt: async () => undefined } });
+    try {
+      await view.choose(turn);
+      await settle(20);
+      assert.equal(view.state(), "paused");
+      await act(async () => view.button(/^Send$/)!.click());
+      await settle(30);
+      assert.equal(view.state(), "following");
+      if (turn === 3) await view.answer(3, 12);
+      await settle(20);
+      assert.equal(view.state(), "following");
+      assert.equal(view.shows(3), false);
+      assert.match(view.transcript(), /Brand new/);
+    } finally { await view.dispose(); }
+  });
+}
+
+test("a message whose read is overtaken by Jump to Latest stays dropped after the reader scrolls up", async () => {
+  const view = await mount("minimap-overtaken", { targeted: true });
+  try {
+    await view.choose(3);
+    await act(async () => view.button(/Jump to Latest/)!.click());
+    await settle(20);
+    assert.equal(view.state(), "following");
+    await view.choose(TURNS - 1);
+    await settle(20);
+    await view.answer(3, 12);
+    await settle(20);
+    assert.equal(view.shows(3), false);
+  } finally { await view.dispose(); }
+});
+
+test("a running turn whose own message is no longer loaded is still running", async () => {
+  const view = await mount("minimap-trimmed", { client: {
+    getSessionEventTailPage: async () => ({ events: [
+      { id: TAIL, sessionId: "minimap-trimmed", seq: TAIL, ts: 5_000, payload: { kind: "agent_message", text: "Interim", final: true } },
+    ], eventEpoch: 0, nextBefore: TAIL, hasMoreOlder: false, cacheComplete: true }),
+  } });
+  try {
+    await act(async () => { view.rail()!.dispatchEvent(new domWindow.MouseEvent("pointermove", { bubbles: true, clientY: 72 }) as never); });
+    await settle(120);
+    assert.equal(view.container.querySelector(".transcript-minimap-reply")?.textContent, "Still Running");
   } finally { await view.dispose(); }
 });

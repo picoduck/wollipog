@@ -16,7 +16,7 @@ import { preserveSkillRemoval } from "./skill-removal-history.js";
 import { installSkillManagementRevisions } from "./skill-management-revisions.js";
 import { installAssistantAutomationAuthority, bindAssistantAutomation, type AssistantAutomationOperation } from "./assistant-automation-authority.js";
 import { safeProviderReadiness } from "@wollipog/protocol";
-import { OWNER_CONFIRMATION_NOTICE_PREFIX, type SessionPromptOutlineEntry } from "@wollipog/protocol";
+import { LEGACY_OWNER_CONFIRMATION_OPENINGS, type SessionPromptOutlineEntry } from "@wollipog/protocol";
 import {
   ARCHIVE_SESSION_TYPE_LABELS, ARCHIVE_SESSION_TYPE_PRIORITY, ORCHESTRATOR_PRESET_PERMISSION_MODE,
   type ArchiveSessionFacets, type ArchiveSessionType,
@@ -33780,7 +33780,7 @@ export class ControlPlaneDb {
   }
 
   /** Every message the person typed, newest `limit`, oldest first (#8). Automatic prompts are told
-   * apart as the transcript does it: by their recorded origin, or by the legacy notice's prefix. */
+   * apart as the transcript does it: by their recorded origin, or by how a legacy notice begins. */
   listPromptOutline(sessionId: string, limit: number): { prompts: SessionPromptOutlineEntry[]; truncated: boolean } {
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 2_000) throw new RangeError("invalid prompt outline limit");
     const rows = this.stmt(
@@ -33790,9 +33790,10 @@ export class ControlPlaneDb {
           AND COALESCE(json_extract(payload,'$.campaignContinuation'), 0)!=1
           AND COALESCE(json_type(payload,'$.promptOrigin'), '')!='object'
           AND NOT (json_type(payload,'$.promptOrigin') IS NULL
-            AND substr(json_extract(payload,'$.text'), 1, ?)=?)
+            AND (${LEGACY_OWNER_CONFIRMATION_OPENINGS.map(({ length }) =>
+              `substr(json_extract(payload,'$.text'), 1, ${length})=?`).join(" OR ")}))
         ORDER BY seq DESC LIMIT ?`,
-    ).all(sessionId, OWNER_CONFIRMATION_NOTICE_PREFIX.length + 1, `${OWNER_CONFIRMATION_NOTICE_PREFIX} `, limit + 1) as
+    ).all(sessionId, ...LEGACY_OWNER_CONFIRMATION_OPENINGS, limit + 1) as
       unknown as Array<{ seq: number; text: string | null }>;
     return {
       prompts: rows.slice(0, limit).reverse().map(({ seq, text }) => ({
@@ -33802,17 +33803,22 @@ export class ControlPlaneDb {
     };
   }
 
-  /** The start of the last top-level reply in the turn `seq` belongs to: null when the turn has none,
-   * undefined when `seq` is not a user message. Reads back from the turn's end, so its cost does not
-   * grow with the turn's tool output. */
-  promptReplyPreview(sessionId: string, seq: number): string | null | undefined {
+  /** The start of the last top-level reply in the turn `seq` belongs to: null when the turn has none.
+   * `ended` once another turn follows it. Undefined when `seq` is not a user message. */
+  promptReplyPreview(sessionId: string, seq: number): { reply: string | null; ended: boolean } | undefined {
     if (!this.stmt(`SELECT 1 FROM session_events INDEXED BY idx_session_events_user_message
       WHERE session_id=? AND kind='user_message' AND seq=?`).get(sessionId, seq)) return undefined;
     const next = this.stmt(`SELECT seq FROM session_events INDEXED BY idx_session_events_turn_start
       WHERE session_id=? AND kind='user_message' AND COALESCE(json_extract(payload, '$.deliveryIntent'), '')!='steer'
         AND json_type(payload, '$.commandInvocation') IS NULL AND seq>? ORDER BY seq LIMIT 1`)
       .get(sessionId, seq) as { seq: number } | undefined;
-    const end = next?.seq ?? Number.MAX_SAFE_INTEGER;
+    // Work that ends in the background starts a turn too, without a message in the outline.
+    const background = this.stmt(`SELECT seq FROM session_events WHERE session_id=? AND seq>? AND seq<?
+      AND kind='stderr' AND json_type(payload,'$.backgroundPrompt') IS NOT NULL ORDER BY seq LIMIT 1`)
+      .get(sessionId, seq, next?.seq ?? Number.MAX_SAFE_INTEGER) as { seq: number } | undefined;
+    const following = background ?? next;
+    const end = following?.seq ?? Number.MAX_SAFE_INTEGER;
+    const ended = following !== undefined;
     type Part = { seq: number; text: string; final: number | null; messageId: string | null };
     const columns = `seq, json_extract(payload,'$.text') AS text, json_extract(payload,'$.final') AS final,
       json_extract(payload,'$.messageId') AS messageId`;
@@ -33820,8 +33826,8 @@ export class ControlPlaneDb {
       WHERE session_id=? AND seq>? AND seq<? AND kind='agent_message' AND json_type(payload,'$.parentToolUseId') IS NULL
         AND trim(json_extract(payload,'$.text'), char(9,10,13,32))!='' ORDER BY seq DESC LIMIT 1`)
       .get(sessionId, seq, end) as Part | undefined;
-    if (!last) return null;
-    if (last.final) return clipText(last.text.trim(), PROMPT_REPLY_PREVIEW_LENGTH);
+    if (!last) return { reply: null, ended };
+    if (last.final) return { reply: clipText(last.text.trim(), PROMPT_REPLY_PREVIEW_LENGTH), ended };
     // Streamed chunks: the provider's message id joins them, or else the run nothing visible interrupts.
     const start = last.messageId !== null ? seq : (this.stmt(`SELECT seq FROM session_events
       WHERE session_id=? AND seq>=? AND seq<? AND kind!='token_usage' AND NOT (kind='agent_message'
@@ -33836,7 +33842,7 @@ export class ControlPlaneDb {
       text += part.text;
       if (text.trimStart().length > PROMPT_REPLY_PREVIEW_LENGTH) break;
     }
-    return clipText(text.trim(), PROMPT_REPLY_PREVIEW_LENGTH);
+    return { reply: clipText(text.trim(), PROMPT_REPLY_PREVIEW_LENGTH), ended };
   }
 
   listEvents(sessionId: string, afterSeq = 0): SessionEvent[] {

@@ -11084,6 +11084,11 @@ export interface StartSessionMessage {
 }
 
 export const OWNER_CONFIRMATION_NOTICE_PREFIX = "[Wollipog Owner Confirmation]";
+/** How a notice recorded without a prompt origin begins. Text that has only the prefix
+ * is a person's own. */
+export const LEGACY_OWNER_CONFIRMATION_OPENINGS: readonly string[] = [
+  'Your owner approved "', 'Your owner denied "', 'Your request for "',
+].map((opening) => `${OWNER_CONFIRMATION_NOTICE_PREFIX} ${opening}`);
 
 /** Display metadata for a prompt authored by Wollipog, never input to the provider. */
 export type WollipogPromptOrigin =
@@ -13926,6 +13931,8 @@ export interface SessionPromptReply {
   eventEpoch: number;
   /** The start of the turn's last top-level reply, as Markdown; null when it has none. */
   reply: string | null;
+  /** The turn is over and all of it is stored, so the reply will not change. */
+  final: boolean;
 }
 
 export interface SessionEventsResponse {

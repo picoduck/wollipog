@@ -28,7 +28,7 @@ const prompts: PromptEntry[] = [10, 20, 30, 40, 50].map((seq) => ({ seq, text: s
 const wait = (ms: number) => act(async () => { await new Promise((resolve) => setTimeout(resolve, ms)); });
 
 let mounted = 0;
-async function mount({ runningSeq = null as number | null, reply = async (seq: number): Promise<string | null> => `Reply **${seq}**` } = {}) {
+async function mount({ runningSeq = null as number | null, final = (): boolean => true, reply = async (seq: number): Promise<string | null> => `Reply **${seq}**` } = {}) {
   const reads: number[] = [];
   const signals: AbortSignal[] = [];
   const jumps: number[] = [];
@@ -37,7 +37,7 @@ async function mount({ runningSeq = null as number | null, reply = async (seq: n
   const client = { ...api, getSessionPromptReply: async (_id: string, seq: number, eventEpoch: number, signal: AbortSignal) => {
     reads.push(seq);
     signals.push(signal);
-    return { seq, eventEpoch, reply: await reply(seq) };
+    return { seq, eventEpoch, reply: await reply(seq), final: final() };
   } } as ApiClient;
   const visible: { current: readonly [number, number] | null } = { current: null };
   const handle = React.createRef<TranscriptMinimapHandle>();
@@ -68,6 +68,7 @@ async function mount({ runningSeq = null as number | null, reply = async (seq: n
       rail.dispatchEvent(new domWindow.KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }) as never);
     }),
     text: (part: "prompt" | "reply") => rail.querySelector(`.transcript-minimap-${part}`)?.textContent,
+    announced: () => host.querySelector('[role="status"]')?.textContent,
     unmount: () => act(async () => { root.unmount(); host.remove(); }),
   };
 }
@@ -103,6 +104,46 @@ test("pointing at a mark previews the message and its reply, read once and only 
   assert.deepEqual(view.reads, [40]);
   await view.click(300);
   assert.deepEqual(view.jumps, [40]);
+  await view.unmount();
+});
+
+test("a reply is kept only once its turn is final", async () => {
+  let final = false;
+  let text = "Interim";
+  const view = await mount({ final: () => final, reply: async () => text });
+  const preview = async () => {
+    await view.point(0);
+    await view.point(300);
+    await wait(MINIMAP_REPLY_DELAY_MS + 20);
+    return view.text("reply");
+  };
+  assert.equal(await preview(), "Interim");
+  text = "The answer";
+  final = true;
+  assert.equal(await preview(), "The answer");
+  text = "Never read";
+  assert.equal(await preview(), "The answer");
+  await view.unmount();
+});
+
+test("the keyboard's preview is announced, and the pointer's is not", async () => {
+  const view = await mount();
+  assert.equal(view.announced(), "");
+  await view.point(300);
+  await wait(MINIMAP_REPLY_DELAY_MS + 20);
+  assert.equal(view.text("reply"), "Reply 40");
+  assert.equal(view.announced(), "");
+  await act(async () => { view.rail.dispatchEvent(new domWindow.PointerEvent("pointerout", { bubbles: true }) as never); });
+  view.show(22, 25);
+  await act(async () => view.rail.focus());
+  await wait(MINIMAP_REPLY_DELAY_MS + 20);
+  assert.equal(view.announced(), "Reply 20");
+  await view.press("End");
+  assert.equal(view.announced(), "", "the last reply is not left standing for another message");
+  await wait(MINIMAP_REPLY_DELAY_MS + 20);
+  assert.equal(view.announced(), "Reply 50");
+  await view.press("Escape");
+  assert.equal(view.announced(), "");
   await view.unmount();
 });
 

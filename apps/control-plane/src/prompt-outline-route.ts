@@ -1,10 +1,14 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
-import { runnerSupportsProtocol, type SessionPromptOutline, type SessionPromptReply } from "@wollipog/protocol";
+import { runnerSupportsProtocol, type SessionPromptOutline, type SessionPromptReply, type SessionStatus } from "@wollipog/protocol";
 import type { ControlPlaneDb } from "./db.js";
 import type { AuthPrincipal } from "./identity.js";
 
 /** The newest prompts one outline names. The longest session seen so far holds fewer than 800. */
 export const PROMPT_OUTLINE_LIMIT = 2_000;
+
+/** The states in which the newest turn may still say more. */
+const UNFINISHED: ReadonlySet<SessionStatus | undefined> =
+  new Set<SessionStatus | undefined>(["queued", "starting", "running", "input_required", undefined]);
 
 export interface PromptOutlineDependencies {
   db: Pick<ControlPlaneDb, "canAccessSession" | "getSession" | "getRunnerHistoryState" | "getRunner" |
@@ -36,6 +40,13 @@ export function registerPromptOutlineRoutes(app: FastifyInstance, deps: PromptOu
     }
     return state.eventEpoch;
   };
+  const cacheComplete = (id: string): boolean => {
+    const state = db.getRunnerHistoryState(id)!;
+    const runnerId = db.getSession(id)?.runnerId;
+    const indexed = runnerId !== undefined &&
+      runnerSupportsProtocol(db.getRunner(runnerId)?.protocolVersion, "indexedHistory");
+    return indexed ? state.complete : state.hydratedSeq >= state.tailSeq;
+  };
   const epochOf = (req: FastifyRequest) => Number((req.query as { eventEpoch?: string }).eventEpoch);
 
   app.get("/api/sessions/:id/prompt-outline", async (req, reply) => {
@@ -46,12 +57,8 @@ export function registerPromptOutlineRoutes(app: FastifyInstance, deps: PromptOu
     await deps.hydrateHistory(id);
     const eventEpoch = currentEpoch(req, reply, id, epochOf(req));
     if (eventEpoch === null) return reply;
-    const state = db.getRunnerHistoryState(id)!;
-    const runnerId = db.getSession(id)?.runnerId;
-    const indexed = runnerId !== undefined &&
-      runnerSupportsProtocol(db.getRunner(runnerId)?.protocolVersion, "indexedHistory");
     return { ...db.listPromptOutline(id, PROMPT_OUTLINE_LIMIT), eventEpoch,
-      cacheComplete: indexed ? state.complete : state.hydratedSeq >= state.tailSeq } satisfies SessionPromptOutline;
+      cacheComplete: cacheComplete(id) } satisfies SessionPromptOutline;
   });
 
   app.get("/api/sessions/:id/prompt-outline/:seq", async (req, reply) => {
@@ -61,8 +68,9 @@ export function registerPromptOutlineRoutes(app: FastifyInstance, deps: PromptOu
     if (eventEpoch === null) return reply;
     const seq = Number(rawSeq);
     if (!Number.isSafeInteger(seq) || seq < 1) return reply.code(400).send({ error: "seq must be a positive integer" });
-    const text = db.promptReplyPreview(id, seq);
-    if (text === undefined) return reply.code(404).send({ error: "message not found" });
-    return { seq, eventEpoch, reply: text } satisfies SessionPromptReply;
+    const preview = db.promptReplyPreview(id, seq);
+    if (!preview) return reply.code(404).send({ error: "message not found" });
+    return { seq, eventEpoch, reply: preview.reply,
+      final: cacheComplete(id) && (preview.ended || !UNFINISHED.has(db.getSession(id)?.status)) } satisfies SessionPromptReply;
   });
 }
