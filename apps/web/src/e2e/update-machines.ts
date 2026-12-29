@@ -1,7 +1,7 @@
 import type { AgentDefinition, HarnessUpdateAssessment, RunnerView } from "@wollipog/protocol";
 
-/** Idle Machines apart from the Shell fixture’s active runner. */
-export function updateMachines(base: RunnerView, current: boolean): RunnerView[] {
+export function updateMachines(base: RunnerView, mode: string | null): RunnerView[] {
+  const current = mode === "current";
   const agent = (id: string, name: string, update: Partial<HarnessUpdateAssessment>): AgentDefinition => ({
     ...base.agents[0]!, id, name, driver: id === "codex" ? "codex-app-server" : id === "claude" ? "claude-code" : "acp", version: "1.0.0", source: "discovered",
     installation: { id, path: "/opt/" + id, via: "path" },
@@ -13,6 +13,19 @@ export function updateMachines(base: RunnerView, current: boolean): RunnerView[]
     : { releaseManager: "codex_npm", offerId: "a".repeat(64) });
   const studio: RunnerView = { ...base, runnerId: "studio-1", version: "0.29.0", displayName: "Design Studio",
     canManage: true, agentsRefreshed: true, agents: [codex] };
+  if (mode === "parked" || mode === "resident") {
+    const used = mode === "parked" ? 0 : 1;
+    studio.capacity = {
+      configuredUnits: 4, usedUnits: used, revision: 1, authority: "control_plane",
+      dimensions: {
+        activeTurns: { used: 0, limit: 4, available: 4 },
+        residentProcessUnits: { used, limit: 4, available: 4 - used },
+        retainedSessions: { used: 1, limit: null, available: null },
+        parkedSessions: 1 - used, idleProcessPolicy: "retain",
+      },
+    };
+    return [studio];
+  }
   if (current) return [studio];
   studio.agents.push(
     agent("claude", "Claude Code", { evidenceSource: "Anthropic" }),

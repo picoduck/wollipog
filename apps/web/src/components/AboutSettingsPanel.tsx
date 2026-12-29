@@ -342,8 +342,8 @@ function blockContent(state: UpdateBlockState, update: DesktopUpdateSetting, sta
  * (Install and Restart becomes Installing), focus moves to the block's title rather than the page.
  *
  * Installing restarts the app, so a first attempt while work is in flight is held by the shell and
- * becomes the Restart to Install Update confirmation the update toast opens too (#1975). Nothing
- * here shows the hold: Install Later leaves this block offering Install and Restart as it was.
+ * opens the same Restart to Install Update confirmation in Updates and About (#1975).
+ * Install Later leaves this block offering Install and Restart as it was.
  */
 function UpdateStatusBlock({ update, titleRef }: { update: DesktopUpdateSetting; titleRef: RefObject<HTMLParagraphElement | null> }) {
   const state = updateBlockState(update);

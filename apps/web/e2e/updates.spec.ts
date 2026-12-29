@@ -74,3 +74,17 @@ test("the bundled desktop, local server and runner have one offer and remain acc
   await page.getByRole("button", { name: "View All Updates" }).click();
   await expect(page.locator(".inventory-summary")).toContainText("Everything Is Up to Date");
 });
+
+test("idle sessions block a verified update only while a provider remains resident", async ({ page }) => {
+  const inventory = page.locator(".updates-page");
+  const badge = page.locator(".rail-updates .update-count");
+  const action = inventory.getByRole("button", { name: "Update…", exact: true });
+  await page.goto(shell + "/updates&updates=resident");
+  await expect(inventory).toContainText("Waiting for Idle Machine");
+  await expect(badge).toHaveCount(0);
+  await expect(action).toHaveCount(0);
+  await page.goto(shell + "/updates&updates=parked");
+  await expect(badge).toHaveText("1");
+  await inventory.getByRole("radio", { name: "Available" }).click();
+  await expect(action).toBeVisible();
+});

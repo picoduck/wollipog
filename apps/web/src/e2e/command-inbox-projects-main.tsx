@@ -1732,7 +1732,7 @@ function snapshot(): UiSnapshotMessage {
       ...(SHELL_PROJECTS_MODE === "locations" ? { renameProjectLocations: true } : {}),
       ...(SHELL_PROJECTS_MODE === "access" ? { accessScopeManagement: true } : {}),
     },
-    runners: FIXTURE_QUERY.has("updates") ? updateMachines(runner, FIXTURE_QUERY.get("updates") === "current")
+    runners: FIXTURE_QUERY.has("updates") ? updateMachines(runner, FIXTURE_QUERY.get("updates"))
       : SHELL_SKILLS_MODE === "detail" ? [runner, secondSkillRunner]
       : SHELL_SKILLS_MODE === "notices" ? [noticeStudio, noticeLaptop]
       : shellOfflineRunner ? [runner, shellOfflineRunner, ...(shellOldRunner ? [shellOldRunner] : [])]
@@ -1744,7 +1744,9 @@ function snapshot(): UiSnapshotMessage {
       lastError: null, createdAt: 1,
     }] : [],
     ...(LEGACY_WORKSPACES || SHELL_PROJECTS_MODE === "unsupported" ? {} : { projects: structuredClone(model.projects) }),
-    sessions: structuredClone([...model.sessions.filter((candidate) => !candidate.archived), ...formerPodMember]),
+    sessions: ["parked", "resident"].includes(FIXTURE_QUERY.get("updates") ?? "")
+      ? [{ ...structuredClone(model.sessions[0]!), runnerId: "studio-1", status: "idle" }]
+      : structuredClone([...model.sessions.filter((candidate) => !candidate.archived), ...formerPodMember]),
     ...(ROW_COLUMNS ? { reminders: [rowColumnsReminder()] } : {}),
   };
 }

@@ -38,14 +38,20 @@ export function useUpdateInventory(desktop: DesktopUpdateSetting) {
   }, [local, runners.size, inventory]);
   const machines = useMemo(() => {
     if (!inventory) return [];
-    // Harness activation requires the runner to have no live providers, including idle ones.
-    // A dashboard snapshot can only explain known blockers. The runner makes the final check.
-    const active = new Set<string>();
+    // Parked and resident conversations are both idle. Capacity reports count resident processes
+    // even when the viewer can't see their sessions. Older runners may omit that signal entirely.
+    const working = new Set<string>();
+    const idle = new Set<string>();
     for (const session of sessions.values()) {
-      if (session.status === "idle" || WORK_IN_FLIGHT[session.status]) active.add(session.runnerId);
+      if (WORK_IN_FLIGHT[session.status]) working.add(session.runnerId);
+      if (session.status === "idle") idle.add(session.runnerId);
     }
-    return inventory.machineListEntries(runners, boxes.values()).map(machine =>
-      inventory.machineUpdates(machine, connected, active.has(machine.runnerId), local && machine.runnerId === bundled, admin));
+    return inventory.machineListEntries(runners, boxes.values()).map(machine => {
+      const capacity = machine.runner?.capacity;
+      const resident = capacity?.dimensions?.residentProcessUnits.used ?? capacity?.usedUnits;
+      const active = working.has(machine.runnerId) || (resident === undefined ? idle.has(machine.runnerId) : resident > 0);
+      return inventory.machineUpdates(machine, connected, active, local && machine.runnerId === bundled, admin);
+    });
   }, [runners, boxes, sessions, connected, bundled, local, admin, inventory]);
   // The shell owns its local server and runner. Neither gets a second vote in the count.
   const desktopAvailable = desktop.desktop && desktop.status?.checksAllowed &&

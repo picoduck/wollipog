@@ -53,14 +53,14 @@ export function UpdatesView({ inventory }: { inventory: UpdateInventory }) {
     if (desktop.status?.checksAllowed) desktop.check();
     // Rediscovery requests are acknowledgements. Only the live Machine report replaces a result.
     const errors = new Set<string>();
-    for (const { machine, manageable } of machines) {
+    for (const { machine, manageable, canRediscover } of machines) {
       if (!manageable) continue;
       try {
         const runner = machine.runner;
         if (runner?.antigravitySetup?.managedInstall?.available && runnerSupportsProtocol(runner.protocolVersion, "verifiedHarnessReleases")) {
           await api.checkAntigravitySetup(machine.runnerId).catch(() => errors.add(machine.runnerId));
         }
-        await api.rediscover(machine.runnerId);
+        if (canRediscover) await api.rediscover(machine.runnerId);
       } catch {
         errors.add(machine.runnerId);
       }

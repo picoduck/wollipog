@@ -17,9 +17,9 @@ const runner: RunnerView = {
   connectedAt: 1, lastSeen: 1, workspaces: [], agentsRefreshed: true, canManage: true,
   protocolVersion: PROTOCOL_VERSION, agents: [agent],
 };
-function inventory(changes: Partial<RunnerView> = {}, busy = false, connected = true) {
+function inventory(changes: Partial<RunnerView> = {}, busy = false, connected = true, admin = true) {
   const [entry] = machineListEntries(new Map([[runner.runnerId, { ...runner, ...changes }]]), []);
-  return machineUpdates(entry!, connected, busy, false, true);
+  return machineUpdates(entry!, connected, busy, false, admin);
 }
 
 test("an exact offer counts once per installation and only with a current manageable Machine", () => {
@@ -30,6 +30,10 @@ test("an exact offer counts once per installation and only with a current manage
     { protocolVersion: 100 }, { status: "offline" as const }]) {
     assert.equal(inventory(changes).harnesses[0]?.actionable, false);
   }
+  const scoped = inventory({}, false, true, false);
+  assert.equal(scoped.canRediscover, false);
+  assert.equal(scoped.harnesses[0]?.actionable, false);
+  assert.equal(scoped.harnesses[0]?.status, "Admin Required");
   assert.equal(inventory({}, false, false).harnesses[0]?.actionable, false);
   assert.equal(inventory({}, true).harnesses[0]?.status, "Waiting for Idle Machine");
   for (const changes of [{ source: "config" as const }, { installation: undefined }, { context: undefined },
@@ -67,6 +71,8 @@ test("Antigravity counts the setup once, distinguishes publication and respects 
   assert.equal(rows()[0]?.status, "New Release Published");
   setup.managedInstall!.latest!.offerId = "b".repeat(64);
   assert.equal(rows()[0]?.actionable, true);
+  assert.equal(inventory({ antigravitySetup: setup }, false, true, false).harnesses
+    .find(item => item.id === "antigravity")?.actionable, true);
   setup.managedInstall!.releaseCheck = { status: "pinned", checkedAt: 1 };
   assert.equal(rows()[0]?.actionable, false);
   assert.equal(rows()[0]?.status, "Pinned by Machine Policy");

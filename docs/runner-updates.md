@@ -128,9 +128,9 @@ rediscover before use.
 
 ## Operator-Approved Harness Releases
 
-Connections lists new harness releases under each online Machine. Dismissal on this browser
-leaves the evidence in **Agents**. Open the installation for **Release Details** and **Check
-Again**. A check requests discovery on that runner, including an SSH-connected runner. Wait for
+**Updates** groups harness releases by Machine. Choose **View Machine** and open the
+installation under **Agents** for **Release Details** and **Check Again**. A check requests
+discovery on that runner, including an SSH-connected runner. Wait for
 **Last Checked** to change. An npm publication alone does not authorize installation.
 
 From protocol 438, an organization owner or admin with Machine management access can use

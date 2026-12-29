@@ -38,6 +38,9 @@ export function machineUpdates(machine: MachineListEntry, connected: boolean, ac
   const { runner, box } = machine;
   const online = connected && machine.online && (!box || box.status === "online");
   const manageable = online && runner?.canManage === true;
+  // Rediscovery and ordinary harness updates require an organization admin in addition to
+  // Machine access. Antigravity setup is also available to scoped Machine managers.
+  const canRediscover = manageable && admin;
   const old = runnerOutdated(runner?.protocolVersion);
   const runnerEntry: UpdateEntry = {
     id: "runner", name: machine.name, installed: runner?.version,
@@ -50,7 +53,7 @@ export function machineUpdates(machine: MachineListEntry, connected: boolean, ac
       ? old && active ? "Updating the runner may interrupt active sessions." : "Review runner compatibility in Connections."
       : "Use the original installer and restart the runner after work finishes.",
     attention: old || !online || runner?.protocolVersion == null || !!box?.lastError || machine.readinessNeedsAttention,
-    actionable: old && admin && manageable && !!box && !bundled,
+    actionable: old && canRediscover && !!box && !bundled,
   };
   const harnesses: UpdateEntry[] = [];
   if (runner) {
@@ -67,8 +70,8 @@ export function machineUpdates(machine: MachineListEntry, connected: boolean, ac
       const info = agent.update;
       const offer = harnessOffer(runner, agent);
       const published = info?.status === "update_available";
-      const actionable = !!offer && fresh && manageable && !busy;
-      const blocked = offer && (!manageable ? "Manager Required" : busy ? "Waiting for Idle Machine" : null);
+      const actionable = !!offer && fresh && canRediscover && !busy;
+      const blocked = offer && (!canRediscover ? "Admin Required" : busy ? "Waiting for Idle Machine" : null);
       harnesses.push({
         id, name: agentDisplayName(agent, runner.agents), agent,
         installed: info?.installedVersion ?? agent.version,
@@ -78,7 +81,7 @@ export function machineUpdates(machine: MachineListEntry, connected: boolean, ac
           : info ? harnessUpdateLabel(info, true) : "Check Unavailable"),
         guidance: pending ? "Showing the last report. Reconnect and rediscover to check again."
           : published && !offer ? "No verified installation offer. Review the installation in Agent Details."
-          : blocked ? manageable ? "Finish live sessions and other updates first." : "Ask the Machine manager to update this installation."
+          : blocked ? canRediscover ? "Finish live sessions and other updates first." : "Ask an organization owner or admin to update this installation."
           : status === "update_required" ? "This version requires a compatibility upgrade."
           : !actionable && info?.status !== "up_to_date" ? harnessUpdateGuidance(agent, runner.os) || "Check with the installation manager." : undefined,
         actionable, attention: status === "update_required" || (!actionable && (!!pending || info?.status !== "up_to_date")),
@@ -116,5 +119,5 @@ export function machineUpdates(machine: MachineListEntry, connected: boolean, ac
       });
     }
   }
-  return { machine, runnerEntry, harnesses, manageable };
+  return { machine, runnerEntry, harnesses, manageable, canRediscover };
 }
