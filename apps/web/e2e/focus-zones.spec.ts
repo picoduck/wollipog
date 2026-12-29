@@ -27,6 +27,7 @@ const ROUTES = [
   { name: "Agent Skills", url: shell("/skills"), current: /Skills/, list: true },
   { name: "Archived Sessions", url: shell("/archived"), current: /^Archived/, list: false },
   { name: "Usage and Cost", url: shell("/usage"), current: /^Usage/, list: false },
+  { name: "Updates", url: shell("/updates"), current: /^Updates$/, list: false },
   { name: "Settings", url: shell("/settings"), current: /^Settings$/, list: false },
 ] as const;
 
