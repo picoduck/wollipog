@@ -8302,11 +8302,13 @@ textarea.composer-answer-input {
    headers and the composer's own controls (200px) don't fit. Then it scrolls. `--suggestion-row` is a
    second row of those controls: words break rather than take its room from the reply above.
    `--suggestion-action` is the trailing column kept clear for the → keycap, or on touch and in the
-   phone capsule for Use. */
+   phone capsule for Use. `--suggestion-type` is the smaller type for one that needs the room, which a
+   larger browser font setting never takes past the input's own 16px. */
 .composer-box.is-suggesting {
   --suggestion-action: calc(18px + var(--space-2));
   --suggestion-use-w: calc(var(--control-h) + var(--space-2));
   --suggestion-row: 0px;
+  --suggestion-type: min(var(--text-base), 16px);
   --suggestion-max: calc(min(50dvh - var(--keyboard-inset, 0px) / 2, 100dvh - var(--keyboard-inset, 0px) - 200px) - var(--suggestion-row));
 }
 .composer-box.is-suggesting > .composer-input {
@@ -8355,15 +8357,15 @@ textarea.composer-answer-input {
 /* One that needs the full width is set in the idle capsule's type, and on a short touch screen every one
    is, so the longest is whole and leaves the last reply readable above it. The input's own text stays
    16px, which iOS needs. Firefox takes a placeholder's line height from the box. */
-.composer-box[data-suggestion-wide] > .composer-input { line-height: calc(var(--text-base) * 1.35); }
+.composer-box[data-suggestion-wide] > .composer-input { line-height: calc(var(--suggestion-type) * 1.35); }
 .composer-box[data-suggestion-wide] > .composer-input::placeholder {
-  font-size: var(--text-base);
+  font-size: var(--suggestion-type);
   line-height: inherit;
 }
 @media (pointer: coarse) and (max-height: 700px) {
-  .composer-box.is-suggesting > .composer-input { line-height: calc(var(--text-base) * 1.35); }
+  .composer-box.is-suggesting > .composer-input { line-height: calc(var(--suggestion-type) * 1.35); }
   .composer-box.is-suggesting > .composer-input::placeholder {
-    font-size: var(--text-base);
+    font-size: var(--suggestion-type);
     line-height: inherit;
   }
 }
@@ -8567,7 +8569,7 @@ textarea.composer-answer-input {
   order: -1;
   align-self: flex-start;
 }
-.composer-box.idle-collapsed[data-suggestion-wide] .composer-idle-preview { flex-basis: 100%; }
+.composer-box.idle-collapsed[data-suggestion-wide] .composer-idle-preview { flex-basis: 100%; font-size: var(--suggestion-type); }
 .composer-box.idle-collapsed[data-suggestion-wide] .composer-use-suggestion { order: 0; margin-left: auto; }
 .composer-box.idle-collapsed[data-suggestion-wide] .cbar-right { margin-left: 0; }
 .cbar-left,

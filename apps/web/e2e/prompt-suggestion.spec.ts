@@ -331,6 +331,23 @@ for (const [width, height] of [[320, 640], [393, 852]] as const) {
     test.describe("on a taller screen", () => {
       test.use({ viewport: { width, height: 720 } });
 
+      for (const sizing of ["the stylesheet", "the script"] as const) {
+        test(`the widest characters are whole at a larger browser font setting, when ${sizing} sizes the box`, async ({ page }) => {
+          if (sizing === "the script") await denyFieldSizing(page);
+          await page.addInitScript(() => document.addEventListener("DOMContentLoaded", () => {
+            document.documentElement.style.fontSize = "24px";
+          }));
+          await open(page, WIDE, "", 48);
+          for (const box of [".composer-idle-preview", ".composer-input"] as const) {
+            if (box === ".composer-input") {
+              await page.locator(".composer-idle-preview").tap();
+              await expect(page.locator(box)).toBeFocused();
+            }
+            expect(await page.locator(box).evaluate((element) => element.scrollHeight - element.clientHeight), box).toBeLessThanOrEqual(1);
+          }
+        });
+      }
+
       for (const [name, text] of [["the widest characters", WIDE], ["emoji", "😀".repeat(240)]] as const) {
         for (const sizing of ["the stylesheet", "the script"] as const) {
           test(`in Plan mode 240 of ${name} are whole when ${sizing} sizes the box`, async ({ page }) => {

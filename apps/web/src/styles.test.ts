@@ -112,9 +112,10 @@ test("every referenced custom property is defined in the shared root scope", () 
     ["--summary-w", ".detail-body"], // the Pinned Summary's width, read by the body grid and `.ps`
     ["--composer-ctl", ".composer-box"], // the composer bar's control height (#2174), read by `.composer-btn`
     // A suggested next message (#5537): its height limit, what the bar's second row takes from that before
-    // words break, the column kept clear beside it, and Use's width.
+    // words break, its smaller type, the column kept clear beside it, and Use's width.
     ["--suggestion-max", ".composer-box.is-suggesting"],
     ["--suggestion-row", ".composer-box.is-suggesting"],
+    ["--suggestion-type", ".composer-box.is-suggesting"],
     ["--suggestion-action", ".composer-box.is-suggesting"],
     ["--suggestion-use-w", ".composer-box.is-suggesting"],
     ["--tl-diff-digits", ".tl-diff"], // a transcript diff's widest line number, set per diff (#2187)
