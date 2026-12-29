@@ -1,0 +1,214 @@
+import { expect, test, type Page } from "@playwright/test";
+import { expectFullyInViewport, expectNoHorizontalOverflow, expectPageNoHorizontalOverflow } from "./layout-invariants";
+
+/** Suggested Follow-Ups in the composer (#5537), with real keys, a real clipboard and a touch phone. */
+
+const SHORT = "Fix the truncation so it doesn't cut words in half.";
+/** The longest suggestion there can be: 240 characters. */
+const LONG = ("Fix the truncation so it doesn't cut words in half, then add a test for a title that ends in an emoji, " +
+  "rename the helper to match what it does now, update the release notes, and open a pull request that explains why " +
+  "the old limit was wrong for phones").padEnd(239, "s") + ".";
+/** As long, in characters as wide as they are tall. */
+const WIDE = "省略で単語が途中で切れないように直してください。".repeat(10).slice(0, 240);
+
+async function open(page: Page, suggestion: string, extra = "") {
+  const { width, height } = page.viewportSize()!;
+  await page.goto(`/session-usage-e2e.html?width=${width}&height=${height}&composer=codex${extra}&suggestion=${encodeURIComponent(suggestion)}`);
+  await expect(page.locator(".composer-box")).toHaveClass(/is-suggesting/);
+}
+
+/** A browser that sizes the composer with the script instead of `field-sizing: content`. */
+async function denyFieldSizing(page: Page) {
+  await page.addInitScript(() => {
+    const supports = CSS.supports.bind(CSS);
+    CSS.supports = ((...args: [string, string]) => !args.join(":").includes("field-sizing") && supports(...args)) as typeof CSS.supports;
+    document.addEventListener("DOMContentLoaded", () => {
+      const style = document.createElement("style");
+      style.textContent = "textarea { field-sizing: fixed !important; }";
+      document.head.append(style);
+    });
+  });
+}
+
+/** The box that shows the suggestion holds all of it, and what accepts it stands clear of the text. */
+async function expectWhole(page: Page, box: ".composer-input" | ".composer-idle-preview", action: string) {
+  const shown = await page.locator(box).evaluate((element, selector) => {
+    const style = getComputedStyle(element);
+    const rect = element.getBoundingClientRect();
+    const beside = document.querySelector(selector)!.getBoundingClientRect();
+    return {
+      hidden: element.scrollHeight - element.clientHeight,
+      sideways: element.scrollWidth - element.clientWidth,
+      lines: element.clientHeight / parseFloat(style.lineHeight),
+      gap: beside.left - (rect.right - parseFloat(style.paddingRight)),
+    };
+  }, action);
+  expect(shown.hidden, "none of the suggestion is scrolled away").toBeLessThanOrEqual(1);
+  expect(shown.sideways, "none of it runs past the side").toBeLessThanOrEqual(0);
+  expect(shown.gap, `${action} is clear of the text`).toBeGreaterThanOrEqual(0);
+  await expectFullyInViewport(page.locator(box), "The suggestion");
+  await expectFullyInViewport(page.locator(action), action);
+  await expectFullyInViewport(page.getByRole("button", { name: "Send", exact: true }), "Send");
+  await expectPageNoHorizontalOverflow(page);
+  await expectNoHorizontalOverflow(page.locator(".composer"), "The composer");
+  return shown.lines;
+}
+
+test.describe("with a mouse and keyboard at 1280px", () => {
+  test.use({ viewport: { width: 1280, height: 800 } });
+
+  for (const sizing of ["the stylesheet", "the script"] as const) {
+    test(`a 240-character suggestion is whole when ${sizing} sizes the box`, async ({ page }) => {
+      if (sizing === "the script") await denyFieldSizing(page);
+      await open(page, LONG);
+      const input = page.locator(".composer-input");
+      await expect(input).toHaveAttribute("placeholder", LONG);
+      expect(await expectWhole(page, ".composer-input", ".composer-reply-hint kbd")).toBeGreaterThan(1.5);
+      // The box gives the lines back with the suggestion.
+      await input.press("Escape");
+      await expect.poll(() => input.evaluate((element) => element.clientHeight)).toBeLessThanOrEqual(23);
+    });
+  }
+
+  for (const key of ["ArrowRight", "Tab"]) {
+    test(`${key} accepts the suggestion without sending it, and typing goes on at its end`, async ({ page }) => {
+      await open(page, SHORT);
+      const input = page.locator(".composer-input");
+      await expect(input).toHaveAccessibleName(/^Message Codex/);
+      await input.focus();
+      await page.keyboard.press(key);
+      await expect(input).toHaveValue(SHORT);
+      await expect(input).toBeFocused();
+      await page.keyboard.type(" Thanks.");
+      await expect(input).toHaveValue(`${SHORT} Thanks.`);
+      await expect(page.locator("body")).not.toHaveAttribute("data-composer-action", "send");
+    });
+  }
+
+  test("typed and pasted text replace the suggestion", async ({ page }) => {
+    await open(page, SHORT);
+    const input = page.locator(".composer-input");
+    await input.focus();
+    await page.keyboard.type("My own words");
+    await expect(input).toHaveValue("My own words");
+    await expect(page.locator(".composer-box")).not.toHaveClass(/is-suggesting/);
+    await page.keyboard.press("ControlOrMeta+a");
+    await page.keyboard.press("ControlOrMeta+x");
+    await expect(input).toHaveValue("");
+    await expect(page.locator(".composer-box")).toHaveClass(/is-suggesting/);
+    await page.keyboard.press("ControlOrMeta+v");
+    await expect(input).toHaveValue("My own words");
+    await expect(page.locator(".composer-box")).not.toHaveClass(/is-suggesting/);
+  });
+
+  test("Escape dismisses it, after which Tab moves focus again", async ({ page }) => {
+    await open(page, SHORT);
+    const input = page.locator(".composer-input");
+    await input.focus();
+    await page.keyboard.press("Escape");
+    await expect(input).toHaveAttribute("placeholder", /^Message Codex/);
+    await expect(input).toBeFocused();
+    await page.keyboard.press("Tab");
+    await expect(input).not.toBeFocused();
+    await expect(input).toHaveValue("");
+  });
+
+  test("Shift+Tab moves focus with a suggestion on show", async ({ page }) => {
+    await open(page, SHORT);
+    const input = page.locator(".composer-input");
+    await input.focus();
+    await page.keyboard.press("Shift+Tab");
+    await expect(input).not.toBeFocused();
+    await expect(input).toHaveValue("");
+  });
+
+  test("an input method composes over the suggestion", async ({ page, browserName }) => {
+    test.skip(browserName !== "chromium", "only Chromium's protocol drives an input method");
+    await open(page, SHORT);
+    const input = page.locator(".composer-input");
+    await input.focus();
+    const devtools = await page.context().newCDPSession(page);
+    await devtools.send("Input.imeSetComposition", { text: "にほん", selectionStart: 3, selectionEnd: 3 });
+    await expect(input).toHaveValue("にほん");
+    await devtools.send("Input.insertText", { text: "日本" });
+    await expect(input).toHaveValue("日本");
+  });
+
+  test("the suggestion is read out once and focus stays where it was", async ({ page }) => {
+    await open(page, SHORT);
+    await expect(page.locator("[data-suggestion-announcement]")).toHaveText(`Suggested follow-up: ${SHORT} Press Right Arrow to use it.`);
+    await expect(page.locator(".composer-input")).not.toBeFocused();
+  });
+});
+
+for (const [width, height] of [[320, 640], [393, 852]] as const) {
+  test.describe(`on a ${width}px touch phone`, () => {
+    test.use({ viewport: { width, height }, hasTouch: true, isMobile: true });
+
+    for (const sizing of ["the stylesheet", "the script"] as const) {
+      test(`a 240-character suggestion is whole, idle and open, when ${sizing} sizes the box`, async ({ page }) => {
+        if (sizing === "the script") await denyFieldSizing(page);
+        await open(page, LONG);
+        await expect(page.locator(".composer-box")).toHaveClass(/idle-collapsed/);
+        await expect(page.locator(".composer-idle-preview")).toHaveText(LONG);
+        expect(await expectWhole(page, ".composer-idle-preview", ".composer-use-suggestion")).toBeGreaterThan(4.5);
+        await page.locator(".composer-idle-preview").tap();
+        await expect(page.locator(".composer-box")).not.toHaveClass(/idle-collapsed/);
+        await expect(page.locator(".composer-input")).toBeFocused();
+        expect(await expectWhole(page, ".composer-input", ".composer-use-suggestion")).toBeGreaterThan(4.5);
+      });
+    }
+
+    test("wide characters stay within half of the screen and scroll", async ({ page }) => {
+      await open(page, WIDE);
+      const heights = await page.locator(".composer-idle-preview").evaluate((element) => [element.clientHeight, element.scrollWidth - element.clientWidth]);
+      expect(heights[0]).toBeLessThanOrEqual(height / 2 + 1);
+      expect(heights[1]).toBeLessThanOrEqual(0);
+      await expectFullyInViewport(page.getByRole("button", { name: "Use Suggestion" }), "Use");
+      await expectFullyInViewport(page.getByRole("button", { name: "Send", exact: true }), "Send");
+      await expectPageNoHorizontalOverflow(page);
+    });
+
+    test("Use fills the draft from the idle composer, ready to edit", async ({ page }) => {
+      await open(page, SHORT);
+      const use = page.getByRole("button", { name: "Use Suggestion" });
+      const size = (await use.boundingBox())!;
+      expect(size.width).toBeGreaterThanOrEqual(44);
+      expect(size.height).toBeGreaterThanOrEqual(44);
+      await use.tap();
+      const input = page.locator(".composer-input");
+      await expect(input).toBeVisible();
+      await expect(input).toHaveValue(SHORT);
+      await expect(input).toBeFocused();
+      expect(await input.evaluate((element: HTMLTextAreaElement) => element.selectionStart)).toBe(SHORT.length);
+      await expect(use).toHaveCount(0);
+      await expect(page.locator("body")).not.toHaveAttribute("data-composer-action", "send");
+    });
+
+    test("Use fills the draft from the open composer too", async ({ page }) => {
+      await open(page, SHORT);
+      await page.locator(".composer-idle-preview").tap();
+      const use = page.getByRole("button", { name: "Use Suggestion" });
+      const size = (await use.boundingBox())!;
+      expect(size.width).toBeGreaterThanOrEqual(44);
+      expect(size.height).toBeGreaterThanOrEqual(44);
+      await use.tap();
+      await expect(page.locator(".composer-input")).toHaveValue(SHORT);
+      await expect(page.locator(".composer-input")).toBeFocused();
+    });
+  });
+}
+
+test.describe("in a narrow window with a mouse", () => {
+  test.use({ viewport: { width: 393, height: 852 } });
+
+  test("Use works from the keyboard and leaves the composer open", async ({ page }) => {
+    await open(page, SHORT);
+    await page.getByRole("button", { name: "Use Suggestion" }).focus();
+    await page.keyboard.press("Enter");
+    const input = page.locator(".composer-input");
+    await expect(input).toBeFocused();
+    await expect(input).toHaveValue(SHORT);
+    await expect(page.locator(".composer-box")).not.toHaveClass(/idle-collapsed/);
+  });
+});

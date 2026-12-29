@@ -166,6 +166,7 @@ import { agentOwnsPermissionModes, nativePlanModeActive, ApprovalsControl, Compo
 import { reportRenderProbe, SESSION_DETAIL_PROBE, SESSION_VIEW_PROBE, TRANSCRIPT_PROBE } from "./render-probe.js";
 import {
   ComposerIdlePreview,
+  UseSuggestionButton,
   ComposerTextarea,
   useComposerTextSelector,
   useComposerTextStore,
@@ -295,7 +296,7 @@ import { useMarkResultReviewed } from "../useMarkResultReviewed.js";
 import { useSessionReadingKeys, type SessionReadingKeyActions } from "../useSessionReadingKeys.js";
 import { VIRTUAL_VIEWPORT_INTENT_EVENT, virtualViewportIntentDirection } from "../viewport-intent.js";
 import { inTypingContext, isMacPlatform, matchesShortcut, shortcutDisplay, shortcutLayerActive } from "../shortcuts.js";
-import { useIsCompact, useIsMobile, useIsMobileInEitherOrientation, useIsTouchOnly, useIsTouchPhone } from "./useIsMobile.js";
+import { useIsCoarsePointer, useIsCompact, useIsMobile, useIsMobileInEitherOrientation, useIsTouchOnly, useIsTouchPhone } from "./useIsMobile.js";
 import {
   usePreviewNavigationRegistration,
   type PreviewNavigationControls,
@@ -356,6 +357,13 @@ import {
   composerUnavailableReason,
   workflowDecisionPause,
 } from "../composer-placeholder.js";
+import {
+  claimPromptSuggestionAnnouncement,
+  dismissPromptSuggestion,
+  promptSuggestionKey,
+  useDismissedPromptSuggestion,
+  visiblePromptSuggestion,
+} from "../prompt-suggestion.js";
 import { IncrementalActiveTurnProgress } from "../turn-progress.js";
 import { IncrementalSubagentProjector } from "../subagents.js";
 import { workerRoster, isLiveWorker, subagentStatusContext } from "../worker-roster.js";
@@ -1139,6 +1147,9 @@ export function useDescendantRequestPolling({
   };
 }
 
+/** Long enough for a stored draft to load before a suggestion is read out. */
+const SUGGESTION_ANNOUNCEMENT_DELAY_MS = 300;
+
 // Facts the session view reads from the composer's draft in render (#2764). Module-level, so the
 // selector keeps its identity and a keystroke that leaves the fact unchanged renders nothing here.
 const composerHoldsText = ({ text }: ComposerTextSnapshot) => text !== "";
@@ -1308,6 +1319,7 @@ function SessionDetailLoaded({
   const composerCollapsibleRef = useRef(composerCollapsible);
   composerCollapsibleRef.current = composerCollapsible;
   const isTouchPhone = useIsTouchPhone();
+  const coarsePointer = useIsCoarsePointer();
   const isTouchOnly = useIsTouchOnly();
   // On touch-only / touch-phone layouts, focusing the composer after resolving a request summons
   // the software keyboard and collapses the transcript. Focus the transcript reader instead (#5083).
@@ -6377,6 +6389,63 @@ function SessionDetailLoaded({
     if (preferTranscriptAfterRequestResolution && focusTranscriptAfterRequestResolution()) return;
     focusComposerOrTitle();
   };
+  // The agent's suggested next message (#5537) is the empty composer's placeholder. It is never the
+  // draft, so typing, pasting and input methods replace it, and nothing stores or sends it.
+  const dismissedSuggestionId = useDismissedPromptSuggestion(session.id);
+  const promptSuggestion = visiblePromptSuggestion({
+    suggestion: session.promptSuggestion,
+    dismissedId: dismissedSuggestionId,
+    canPrompt,
+    hasText: composerHasText,
+    attachments: images.length,
+    pickerOpen: paletteOpen || workspacePickerOpen,
+    dictating: dictation.busy,
+    editingQueued: queuedEdit !== null,
+    answering: composerAnswerActive,
+  });
+  const latestSuggestionIdRef = useRef<string>(undefined);
+  latestSuggestionIdRef.current = session.promptSuggestion?.id;
+  /** Every submission runs this before it empties the box, so the suggestion it answered or passed over
+   * cannot show again while the server has yet to withdraw it. */
+  const dismissCurrentSuggestion = () => {
+    if (latestSuggestionIdRef.current !== undefined) dismissPromptSuggestion(session.id, latestSuggestionIdRef.current);
+  };
+  /** The suggestion becomes an ordinary draft, caret at the end. It is not sent. */
+  const acceptPromptSuggestion = () => {
+    if (!promptSuggestion) return;
+    const { text } = promptSuggestion;
+    markDraftDirty();
+    // One commit, inside the tap or key press, so a collapsed phone composer can take focus and iOS
+    // may open its keyboard.
+    flushSync(() => {
+      setHistIdx(-1);
+      setComposerExpanded(true);
+      setProgrammaticComposerText(text);
+    });
+    focusComposerAtDraftEnd();
+    inputRef.current?.setSelectionRange(text.length, text.length);
+  };
+  // Growing the box follows the draft; a suggestion changes its content without one.
+  useLayoutEffect(() => {
+    autoGrowComposerRef.current();
+  }, [promptSuggestion?.text, composerIdleCollapsed]);
+  // Read out once, without moving focus. It waits a moment, because a stored draft that is still
+  // loading takes the suggestion's place.
+  const [suggestionAnnouncement, setSuggestionAnnouncement] = useState("");
+  const announcedSuggestion = mode === "expanded" && !composerHiddenOnPhone ? promptSuggestion : null;
+  const suggestionKeysOffered = !coarsePointer && !composerIdleCollapsed;
+  useEffect(() => {
+    setSuggestionAnnouncement("");
+    if (!announcedSuggestion) return;
+    const { id, text } = announcedSuggestion;
+    const timer = window.setTimeout(() => {
+      if (!claimPromptSuggestionAnnouncement(session.id, id)) return;
+      setSuggestionAnnouncement(`Suggested follow-up: ${text}${suggestionKeysOffered ? " Press Right Arrow to use it." : ""}`);
+    }, SUGGESTION_ANNOUNCEMENT_DELAY_MS);
+    return () => window.clearTimeout(timer);
+    // The sentence is settled when it is announced: a pointer or layout change does not repeat it.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [session.id, announcedSuggestion?.id]);
   // The phone capsule's preview (#2154): the draft's first line to edit, or who a new message goes
   // to. A composer that cannot send says why instead.
   const composerIdlePlaceholder = canPrompt ? `Message ${composerAgent}` : composerPlaceholder;
@@ -6539,6 +6608,7 @@ function SessionDetailLoaded({
   };
 
   const clearAppCommandText = () => {
+    dismissCurrentSuggestion();
     draftDirty.current = true;
     composerDraftVersionRef.current += 1;
     draftState.current = { text: "", images };
@@ -6703,6 +6773,7 @@ function SessionDetailLoaded({
       ...submittedDraft,
       draftVersion: submissionVersion,
     });
+    dismissCurrentSuggestion();
     setError(null);
     setBusy(true);
     setHistIdx(-1);
@@ -6759,6 +6830,8 @@ function SessionDetailLoaded({
       if (viewGenerationRef.current === generation) clearComposerErrors();
       if (viewGenerationRef.current === generation &&
           composerDraftVersionRef.current === submissionVersion) {
+        // Also one that arrived while the request was in flight: it follows the turn before this message.
+        dismissCurrentSuggestion();
         draftDirty.current = true;
         draftState.current = { text: "", images: preservedImages };
         setProgrammaticComposerText("", 0);
@@ -6862,6 +6935,7 @@ function SessionDetailLoaded({
       ...submittedDraft,
       draftVersion: submissionVersion,
     });
+    dismissCurrentSuggestion();
     setSteeringBusy(true);
     setError(null);
     setHistIdx(-1);
@@ -6893,6 +6967,7 @@ function SessionDetailLoaded({
       if (viewGenerationRef.current === generation) clearComposerErrors();
       if (viewGenerationRef.current === generation &&
           composerDraftVersionRef.current === submissionVersion) {
+        dismissCurrentSuggestion();
         draftDirty.current = true;
         draftState.current = { text: "", images: [] };
         setProgrammaticComposerText("", 0);
@@ -7187,6 +7262,7 @@ function SessionDetailLoaded({
       clearQueuedPromptEditRecovery(mutationKey);
       if (viewGenerationRef.current !== generation) return;
       const displaced = editForAttempt.displacedDraft;
+      dismissCurrentSuggestion();
       markDraftDirty();
       queuedEditRef.current = null;
       setQueuedEdit(null);
@@ -7370,6 +7446,15 @@ function SessionDetailLoaded({
         !e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey) {
       e.preventDefault();
       cancelQueuedPromptEdit();
+      return;
+    }
+    // Everything above that owns Escape or Tab has had its turn: a suggestion acts only in an empty
+    // composer with nothing else going on (#5537).
+    const suggestionAction = promptSuggestion && promptSuggestionKey(e);
+    if (suggestionAction) {
+      e.preventDefault();
+      if (suggestionAction === "accept") acceptPromptSuggestion();
+      else dismissPromptSuggestion(session.id, promptSuggestion.id);
       return;
     }
     // ↑/↓ recall previous prompts (palette closed, no modifiers). ↑ engages only when the box is
@@ -8142,9 +8227,12 @@ function SessionDetailLoaded({
                   ? "Rename failed. Couldn't rename this session."
                   : ""}
             </span>
+            <span className="sr-only" role="status" aria-live="polite" aria-atomic="true" data-suggestion-announcement>
+              {suggestionAnnouncement}
+            </span>
             <div
               ref={composerBoxRef}
-              className={`composer-box${dragActive ? imagesRefused ? " is-drop is-refused" : " is-drop" : ""}${composerAnswerActive ? " answer-mode" : ""}${composerIdleCollapsed ? " idle-collapsed" : ""}${canPrompt ? "" : " is-disabled"}`}
+              className={`composer-box${dragActive ? imagesRefused ? " is-drop is-refused" : " is-drop" : ""}${composerAnswerActive ? " answer-mode" : ""}${composerIdleCollapsed ? " idle-collapsed" : ""}${promptSuggestion ? " is-suggesting" : ""}${canPrompt ? "" : " is-disabled"}`}
               onBlur={(event) => {
                 const blurredTarget = event.target as HTMLElement;
                 if (blurredTarget === inputRef.current || blurredTarget.classList.contains("composer-idle-preview")) {
@@ -8328,12 +8416,18 @@ function SessionDetailLoaded({
                 }}
                 onImageBroken={reportBrokenImage}
               />
-              {composerReplyKeycap && (
+              {promptSuggestion && !composerIdleCollapsed && coarsePointer && (
+                <div className="composer-suggestion-action">
+                  <UseSuggestionButton onClick={acceptPromptSuggestion} />
+                </div>
+              )}
+              {(promptSuggestion ? !composerIdleCollapsed && !coarsePointer : composerReplyKeycap) && (
                 /* The Reply shortcut's hint (§11.5): a keycap at the end of the idle composer's
                    placeholder row. It takes no height, so it can come and go without moving the
-                   textarea; the global coarse-pointer rule hides the keycap itself. */
+                   textarea; the global coarse-pointer rule hides the keycap itself. A suggestion
+                   takes the row for the key that accepts it (#5537). */
                 <div className="composer-reply-hint" aria-hidden="true">
-                  <kbd>{shortcutDisplay("session-reading-reply")}</kbd>
+                  <kbd>{promptSuggestion ? "→" : shortcutDisplay("session-reading-reply")}</kbd>
                 </div>
               )}
               <ComposerTextarea
@@ -8403,7 +8497,9 @@ function SessionDetailLoaded({
                 }}
                 onKeyDown={onKeyDown}
                 onPaste={onPaste}
-                placeholder={composerPlaceholder}
+                placeholder={promptSuggestion?.text ?? composerPlaceholder}
+                // The placeholder is also the box's name, which a suggestion must not become.
+                aria-label={promptSuggestion ? composerPlaceholder : undefined}
                 rows={1}
                 disabled={!canPrompt}
                 tabIndex={composerIdleCollapsed ? -1 : undefined}
@@ -8458,8 +8554,10 @@ function SessionDetailLoaded({
                   <ComposerIdlePreview
                     store={composerText}
                     placeholder={composerIdlePlaceholder}
+                    suggestion={promptSuggestion?.text}
                     onClick={expandIdleComposer}
                   />
+                  {promptSuggestion && composerIdleCollapsed && <UseSuggestionButton onClick={acceptPromptSuggestion} />}
                   <ApprovalsControl session={session} apply={applyConfig} disabledReason={composerControlsDisabledReason} />
                   <ModelEffortControl
                     session={session}
