@@ -6646,10 +6646,13 @@ function SessionDetailLoaded({
   // an opening keyboard shortens.
   const suggestionHasUse = promptSuggestion !== null && (composerIdleCollapsed || coarsePointer);
   useLayoutEffect(() => {
+    const box = inputRef.current?.closest<HTMLElement>(".composer-box");
+    const text = composerIdleCollapsed ? box?.querySelector<HTMLElement>(".composer-idle-preview") : inputRef.current;
+    const size = () => `${text?.clientWidth}x${text?.clientHeight}`;
+    let fitted = "";
     const fit = () => {
-      const box = inputRef.current?.closest<HTMLElement>(".composer-box");
-      const text = composerIdleCollapsed ? box?.querySelector<HTMLElement>(".composer-idle-preview") : inputRef.current;
       if (box && text) fitComposerSuggestion(box, text, suggestionHasUse, () => autoGrowComposerRef.current());
+      fitted = size();
     };
     fit();
     if (promptSuggestion === null) return;
@@ -6659,14 +6662,12 @@ function SessionDetailLoaded({
       window.cancelAnimationFrame(frame);
       frame = window.requestAnimationFrame(fit);
     };
-    const box = inputRef.current?.closest<HTMLElement>(".composer-box");
-    let width = box?.clientWidth;
+    // A size that fitting didn't leave says the composer narrowed. It also says the screen changed, which
+    // WebKit can do without a resize event.
     const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(() => {
-      if (box?.clientWidth === width) return;
-      width = box?.clientWidth;
-      refit();
+      if (size() !== fitted) refit();
     });
-    if (box) observer?.observe(box);
+    if (text) observer?.observe(text);
     window.addEventListener("resize", refit);
     window.visualViewport?.addEventListener("resize", refit);
     return () => {

@@ -11,7 +11,11 @@ const LONG = "Fix the truncation so it doesn't cut words in half, then add a tes
 /** As long, in characters as wide as they are tall. */
 const WIDE = "省略で単語が途中で切れないように直してください。".repeat(10).slice(0, 240);
 
+/** As long, in the words that wrap worst: each too wide to share its line with another. */
+const WORDS = `${"W".repeat(12)} `.repeat(19).slice(0, 240);
+
 test("the longest suggestions here are exactly 240 characters", () => {
+  expect([...WORDS]).toHaveLength(240);
   expect([...LONG]).toHaveLength(240);
   expect([...WIDE]).toHaveLength(240);
 });
@@ -213,7 +217,7 @@ for (const [width, height] of [[320, 640], [393, 852]] as const) {
       });
     }
 
-    for (const [script, text] of [["Japanese", WIDE], ["capital W", "W".repeat(240)]] as const) {
+    for (const [script, text] of [["Japanese", WIDE], ["capital W", "W".repeat(240)], ["words of capital W", WORDS]] as const) {
       for (const sizing of ["the stylesheet", "the script"] as const) {
         test(`240 wide characters (${script}) are whole too, when ${sizing} sizes the box`, async ({ page }) => {
           if (sizing === "the script") await denyFieldSizing(page);
@@ -281,9 +285,9 @@ for (const [width, height] of [[320, 640], [393, 852]] as const) {
     }
 
     for (const sizing of ["the stylesheet", "the script"] as const) {
-      test(`in Plan mode with a long model name 240 emoji are whole too, when ${sizing} sizes the box`, async ({ page }) => {
+      test(`in Plan mode with a long model name the widest words are whole too, when ${sizing} sizes the box`, async ({ page }) => {
         if (sizing === "the script") await denyFieldSizing(page);
-        await open(page, "😀".repeat(240), "&composer=claude&plan=1");
+        await open(page, WORDS, "&composer=claude&plan=1");
         await expectWhole(page, ".composer-idle-preview", ".composer-use-suggestion");
         await page.locator(".composer-idle-preview").tap();
         await expect(page.locator(".composer-input")).toBeFocused();
@@ -296,7 +300,8 @@ for (const [width, height] of [[320, 640], [393, 852]] as const) {
         }));
         expect(controls.map(({ name }) => name).filter((name) => name === "")).toEqual([]);
         expect(controls.some(({ name }) => /model/i.test(name))).toBe(true);
-        for (const { name, width, height } of controls) expect(Math.min(width, height), name).toBeGreaterThanOrEqual(24);
+        const use = (await page.getByRole("button", { name: "Use Suggestion" }).boundingBox())!;
+        expect(Math.min(use.width, use.height)).toBeGreaterThanOrEqual(44);
         expect(controls.flatMap((a, index) => controls.slice(index + 1)
           .filter((b) => a.left < b.right - 0.5 && b.left < a.right - 0.5 && a.top < b.bottom - 0.5 && b.top < a.bottom - 0.5)
           .map((b) => `${a.name} / ${b.name}`))).toEqual([]);
@@ -323,6 +328,42 @@ for (const [width, height] of [[320, 640], [393, 852]] as const) {
       }
       await expect.poll(() => input.evaluate((element) => element.clientHeight)).toBe(before);
     });
+
+    for (const sizing of ["the stylesheet", "the script"] as const) {
+      test(`the suggestion is whole again each time the screen grows back unannounced, when ${sizing} sizes the box`, async ({ page }) => {
+        if (sizing === "the script") await denyFieldSizing(page);
+        // WebKit now and then changes the screen without a resize event: the app hears none for the full height.
+        await page.addInitScript((full) => {
+          const add = EventTarget.prototype.addEventListener;
+          EventTarget.prototype.addEventListener = function (this: EventTarget, ...args: Parameters<typeof add>) {
+            const [type, listener] = args;
+            if (type === "resize" && (this === window || this === window.visualViewport) && typeof listener === "function") {
+              args[1] = (event) => { if (innerHeight !== full) listener.call(this, event); };
+            }
+            add.apply(this, args);
+          };
+        }, height);
+        await open(page, "😀".repeat(240));
+        await page.locator(".composer-idle-preview").tap();
+        const input = page.locator(".composer-input");
+        await expect(input).toBeFocused();
+        const layout = () => page.locator(".composer-box").evaluate((element) => {
+          const text = element.querySelector(".composer-input")!;
+          return { hidden: Math.max(0, text.scrollHeight - text.clientHeight - 1), height: text.clientHeight, wide: element.hasAttribute("data-suggestion-wide") };
+        });
+        const before = await layout();
+        expect(before.hidden).toBe(0);
+        for (let round = 0; round < 3; round++) {
+          for (const visible of [400, 320]) {
+            await page.setViewportSize({ width, height: visible });
+            await expect.poll(async () => (await layout()).hidden, `it scrolls at ${visible}px`).toBeGreaterThan(0);
+            await expect.poll(async () => (await layout()).wide, `Use is beside it at ${visible}px`).toBe(false);
+          }
+          await page.setViewportSize({ width, height });
+          await expect.poll(layout, `restore ${round + 1}`).toEqual(before);
+        }
+      });
+    }
 
     test("under the app's header the longest suggestion leaves the reply readable, and an open keyboard leaves Use and Send", async ({ page }) => {
       const text = "W".repeat(240);

@@ -8341,6 +8341,7 @@ textarea.composer-answer-input {
    (`fitComposerSuggestion`). The model chip gives it the room: its mark stays, and its name says the rest.
    Where that isn't enough, as beside the Plan pill on a narrow phone, the bar takes a second row. */
 .composer-box[data-suggestion-wide] { --suggestion-action: 0px; }
+.composer-box[data-suggestion-wide="broken"] :is(.composer-input, .composer-idle-preview) { word-break: break-all; }
 .composer-box[data-suggestion-wide] > .composer-suggestion-action,
 .composer-box:not(.idle-collapsed, [data-suggestion-wide]) .cbar-left > .composer-use-suggestion { display: none; }
 .composer-box[data-suggestion-wide]:not(.idle-collapsed) :is(.composer-bar, .cbar-left, .cbar-right) { flex-wrap: wrap; gap: var(--space-1); }

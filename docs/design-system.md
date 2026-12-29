@@ -2908,7 +2908,8 @@ the textarea. A suggested message (#5537) takes that placeholder's place, focuse
 keycap for `→`, the key that accepts it. On coarse pointers, where the keycap is hidden, a secondary
 **Use** button (52×44) takes its corner instead, and the suggestion wraps beside it. One too tall
 to show whole there takes the full width if that shows it whole; **Use** joins the control bar, the model
-chip keeps only its mark, and a bar still too full (Plan on, 320px) wraps to a second row. The transcript's
+chip keeps only its mark, and a bar still too full (Plan on, 320px) wraps to a second row. Words
+that wrap too badly to fit even then break anywhere. The transcript's
 floating Jump to Latest control (#2153) carries the End keycap on fine pointers only; its tooltip
 names the chord.
 
