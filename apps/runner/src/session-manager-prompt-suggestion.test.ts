@@ -645,6 +645,7 @@ for (const ratePricedUsage of [[], undefined, null]) {
     await h.finish(); await h.allow();
     h.asked[0]!.answer(answered());
     await h.settled();
+    h.store.patchMeta(ID, { acknowledgedCostUsd: 0.5 });
     h.internals.controlPlaneProtocolVersion = () => null;
     await h.manager.stop(ID);
     await h.until(() => h.store.readMeta(ID)!.status === "stopped", "the session stops");
@@ -656,14 +657,14 @@ for (const ratePricedUsage of [[], undefined, null]) {
       assert.deepEqual(h.store.projectEventsForProtocol(ID, h.store.readEvents(ID), version), events, "and so does live delivery");
       return { events: events.flatMap(({ seq, payload }) => payload.kind === "token_usage" ? [{ seq, tokens: payload.inputTokens, child: payload.parentToolUseId !== undefined }] : []),
         snapshots: [h.store.sessionSnapshot(ID, version)!, h.store.projectSnapshotForProtocol(h.store.sessionSnapshot(ID)!, version)]
-          .map(({ tokensIn, tokensOut, ratePricedUsage: ordinary, promptSuggestionTotals }) =>
-            [tokensIn, tokensOut, ordinary, promptSuggestionTotals?.map((entry) => entry.inputTokens)]) };
+          .map(({ tokensIn, tokensOut, ratePricedUsage: ordinary, promptSuggestionTotals, acknowledgedCostUsd }) =>
+            [tokensIn, tokensOut, ordinary, promptSuggestionTotals?.map((entry) => entry.inputTokens), acknowledgedCostUsd]) };
     };
     const ordinary = ratePricedUsage ?? undefined;
     const now = seen(PROTOCOL_VERSION);
     const [{ seq } = { seq: 0 }] = now.events;
-    assert.deepEqual(now, { events: [{ seq, tokens: 1_000, child: false }], snapshots: Array(2).fill([1_000, 20, ordinary, [1_000]]) });
+    assert.deepEqual(now, { events: [{ seq, tokens: 1_000, child: false }], snapshots: Array(2).fill([1_000, 20, ordinary, [1_000], 0.5]) });
     assert.deepEqual(seen(RUNNER_CAPABILITY_MIN_PROTOCOL.promptSuggestionRequests - 1),
-      { events: [{ seq, tokens: 0, child: true }], snapshots: Array(2).fill([0, 0, ordinary, undefined]) });
+      { events: [{ seq, tokens: 0, child: true }], snapshots: Array(2).fill([0, 0, ordinary, undefined, ordinary && 0.5]) });
   }, { ratePricedUsage });
 }

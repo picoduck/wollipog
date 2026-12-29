@@ -357,5 +357,29 @@ test("a session keeps a bounded number of suggestion pricing keys, apart from it
     assert.deepEqual(h.tokens("s"), [36_900, 4_100], "the tokens still count");
     for (let i = 0; i < 64; i++) h.svc.onSessionEvent("s", { kind: "token_usage", model: `turn-${i}`, inputTokens: 1, outputTokens: 0 });
     assert.deepEqual([{ ...rows() }, incomplete()], [{ suggested: 32, ordinary: 64 }, 0], "ordinary keys keep their whole bound");
+    h.create("other");
+    for (let i = 0; i < 40; i++) {
+      h.db.updateSessionFromSnapshot("other", { ...SNAPSHOT, id: "other", tokensIn: 900, tokensOut: 100, seq: i + 1,
+        ratePricedUsage: [...accrueRatePricedUsage([], suggestion({ model: `misplaced-${i}` }))!],
+        promptSuggestionTotals: [...accrueRatePricedUsage([], suggestion())!] }, NOW);
+    }
+    assert.equal((h.db.raw().prepare("SELECT COUNT(*) AS n FROM usage_session_rate_priced WHERE session_id='other'").get() as { n: number }).n, 1,
+      "one in the ordinary list is malformed there");
+    assert.deepEqual(h.tokens("other"), [900, 100], "and counts nothing twice");
   } finally { h.db.close(); }
+});
+
+test("a control plane restored to before a priced suggestion charges it once", () => {
+  for (const entries of [{ ratePricedUsage: [] }, {}]) {
+    const h = harness();
+    h.create("s", { model: "rated" });
+    try {
+      h.db.updateSessionFromSnapshot("s", { ...SNAPSHOT, ...entries }, NOW);
+      for (let i = 0; i < 2; i++) {
+        h.db.updateSessionFromSnapshot("s", { ...SNAPSHOT, ...entries, config: { model: "rated" }, seq: 1, tokensIn: 900, tokensOut: 100,
+          costUsd: 1, acknowledgedCostUsd: 1, promptSuggestionTotals: [...accrueRatePricedUsage([], suggestion())!] }, NOW);
+        assert.deepEqual([h.tokens("s"), h.db.getSession("s")!.costUsd, h.db.userCostTodayUsd(h.local.organizationId, h.local.userId)], [[900, 100], 1, 1]);
+      }
+    } finally { h.db.close(); }
+  }
 });

@@ -5567,6 +5567,7 @@ export function providerHistoryQuarantineView(m: SessionMeta): ProviderHistoryQu
 function withoutUnknownSuggestionUsage(snapshot: SessionSnapshot, protocolVersion: number | null | undefined): SessionSnapshot {
   const { promptSuggestionTotals: suggested, ...known } = snapshot;
   if (!suggested || runnerSupportsProtocol(protocolVersion, "promptSuggestionRequests")) return snapshot;
+  if (!known.ratePricedUsage) delete known.acknowledgedCostUsd;
   return {
     ...known,
     tokensIn: snapshot.tokensIn - suggested.reduce((sum, entry) => sum + entry.inputTokens, 0),
@@ -5742,7 +5743,9 @@ export function metaToSnapshot(
         (controlPlaneProtocolVersion === null || runnerSupportsProtocol(controlPlaneProtocolVersion, "ratePricedSnapshotUsage"))
       ? { ratePricedUsage: m.ratePricedUsage,
           ...(m.acknowledgedCostUsd === undefined ? {} : { acknowledgedCostUsd: m.acknowledgedCostUsd }) } : {}),
-    ...(m.promptSuggestionTotals ? { promptSuggestionTotals: m.promptSuggestionTotals } : {}),
+    // Their price is in the same acknowledgement, which a restored control plane needs to charge it once.
+    ...(m.promptSuggestionTotals ? { promptSuggestionTotals: m.promptSuggestionTotals,
+      ...(m.acknowledgedCostUsd === undefined ? {} : { acknowledgedCostUsd: m.acknowledgedCostUsd }) } : {}),
     ...(m.costReconciliationRevision ? { costReconciliationRevision: m.costReconciliationRevision } : {}),
     ...(m.costReconciliationIdentity ? { costReconciliationIdentity: m.costReconciliationIdentity } : {}),
     ...(m.costReconciliationDeltaUsd !== undefined ? { costReconciliationDeltaUsd: m.costReconciliationDeltaUsd } : {}),

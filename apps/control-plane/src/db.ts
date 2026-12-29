@@ -18214,6 +18214,8 @@ export class ControlPlaneDb {
     // keys) prices every snapshot from flat totals, as before.
     const countsComplete = (row?.rate_priced_status ?? 0) === 0;
     let entries = snapshot.ratePricedUsage === undefined || !countsComplete ? null : parseRatePricedUsage(snapshot.ratePricedUsage);
+    // Suggested follow-ups have their own list and bound; here they are malformed (#5539).
+    if (entries?.some((entry) => entry.promptSuggestion)) entries = null;
     // Counted from the first one on both sides, so exact even when the entries above are not (#5539).
     let suggested = (parseRatePricedUsage(snapshot.promptSuggestionTotals) ?? []).filter((entry) => entry.promptSuggestion);
     const ingested = new Map<string, Record<RatePricedUsageBucket, number>>();
