@@ -16839,8 +16839,32 @@ export class ControlPlaneDb {
     ).get(boxId));
   }
 
+  holdDesktopRunner(boxId: string, digest: string): void {
+    this.stmt("INSERT OR REPLACE INTO control_plane_metadata(key,value) VALUES (?,?)")
+      .run("desktop_runner_hold:" + boxId, digest);
+  }
+
+  desktopRunnerHold(boxId: string): string | undefined {
+    const row = this.stmt("SELECT value FROM control_plane_metadata WHERE key=?")
+      .get("desktop_runner_hold:" + boxId) as { value: string } | undefined;
+    return row?.value;
+  }
+
+  clearDesktopRunnerHold(boxId: string): void {
+    this.stmt("DELETE FROM control_plane_metadata WHERE key=?").run("desktop_runner_hold:" + boxId);
+  }
+
   setBoxDeployedVersion(boxId: string, version: string, now: number): void {
     this.stmt("UPDATE boxes SET deployed_version=?, updated_at=? WHERE box_id=?").run(version, now, boxId);
+  }
+
+  /** Rehydrate may run between SSH promotion and registration. It must see
+   * either the old deployment and hold or the newly attested pair. */
+  setReviewedBoxDeployment(boxId: string, digest: string, now: number): void {
+    this.atomic(() => {
+      this.setBoxDeployedVersion(boxId, digest.slice(0, 16), now);
+      this.holdDesktopRunner(boxId, digest);
+    });
   }
 
   setBoxTriple(boxId: string, triple: string, now: number): void {
@@ -16864,6 +16888,7 @@ export class ControlPlaneDb {
     ).map((s) => s.id);
     this.db.exec("BEGIN");
     try {
+      this.clearDesktopRunnerHold(boxId);
       this.detachRunnerProjectLocations(row.runner_id, Date.now());
       if (this.legacySearchRowsPending()) {
         // Until mapping finishes, preserve one bulk scan rather than scanning once per session.

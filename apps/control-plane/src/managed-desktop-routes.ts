@@ -13,6 +13,9 @@ export const MANAGED_LAUNCH_ID_HEADER = "x-wollipog-launch-id";
 export const MANAGED_CHALLENGE_HEADER = "x-wollipog-challenge";
 export const MANAGED_REQUEST_MAC_HEADER = "x-wollipog-request-mac";
 export const MANAGED_RESPONSE_MAC_HEADER = "x-wollipog-response-mac";
+export const PREPARE_UPDATE_REQUEST_DOMAIN = "wollipog.desktop.prepare-update.request.v1\0";
+export const PREPARE_UPDATE_RESPONSE_DOMAIN = "wollipog.desktop.prepare-update.response.v1\0";
+export const MANAGED_PREPARE_UPDATE_PATH = "/internal/desktop/prepare-update";
 export const MANAGED_EXIT_RISK_PATH = "/internal/desktop/exit-risk";
 export const MANAGED_PROVISION_PATH = "/internal/desktop/runner-credential";
 
@@ -95,11 +98,19 @@ export function registerManagedDesktopRoutes(
   deps: {
     trustedLoopback(req: FastifyRequest): boolean;
     sessionsForRunner(runnerId: string): ManagedSessionProjection[];
+    prepareRestart?(): boolean;
     provisionRunner(runnerId: string): unknown;
   },
 ): void {
   // A dev/external control plane has no inherited secret and must expose no identity surface.
   if (!identity) return;
+
+  app.post(MANAGED_PREPARE_UPDATE_PATH, async (req, reply) => {
+    const authorized = authorize(req, identity, PREPARE_UPDATE_REQUEST_DOMAIN, deps.trustedLoopback);
+    if (!authorized) return reply.code(401).send({ error: "managed desktop launch proof required" });
+    return signedJson(reply, identity, PREPARE_UPDATE_RESPONSE_DOMAIN, authorized.challenge,
+      { ready: deps.prepareRestart?.() === true });
+  });
 
   app.post(MANAGED_EXIT_RISK_PATH, async (req, reply) => {
     const authorized = authorize(req, identity, EXIT_RISK_REQUEST_DOMAIN, deps.trustedLoopback);

@@ -3,6 +3,7 @@ import test from "node:test";
 import type { SessionView } from "@wollipog/protocol";
 import {
   boxLifecycleConflict,
+  hasHarnessWork,
   canAuthorizeLegacyDataAdoption,
   decideBoxLifecycle,
   decideScopedBoxLifecycle,
@@ -16,6 +17,14 @@ const session = (id: string, runnerId: string, status: SessionView["status"]): P
   runnerId,
   title: id,
   status,
+});
+
+test("queued and hidden work guards harness updates while a parked session can remain idle", () => {
+  const idle = { ...session("parked", "runner", "idle"), pendingApproval: null };
+  assert.equal(hasHarnessWork([idle], "runner"), false);
+  assert.equal(hasHarnessWork([{ ...idle, status: "queued" }], "runner"), true);
+  assert.equal(hasHarnessWork([{ ...idle, status: "running" }], "other"), false);
+  assert.equal(hasHarnessWork([{ ...idle, status: "input_required" }], "runner"), true);
 });
 
 test("box lifecycle protection includes every non-terminal runner session", () => {

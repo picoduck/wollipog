@@ -306,6 +306,13 @@ async function uploadPromptImage(
   return await res.json() as PromptImageReference;
 }
 
+export interface RunnerUpdateTarget {
+  sha256: string;
+  source: "staged" | "release-cache";
+  triple: string;
+  releaseTag: string;
+}
+
 export function createApiClient(transport: ApiTransport) {
   const req = <T>(path: string, init?: RequestInit) => requestJson<T>(transport, path, init);
   const client = {
@@ -1884,6 +1891,11 @@ export function createApiClient(transport: ApiTransport) {
 
   /** Resolve the dashboard's exact runner artifact. Identical content is a no-op; otherwise the
    * response identifies the deployment that has started and live box status carries progress. */
+  reviewedRunnerUpdate: (boxId: string, body: { runnerId: string; from: string | null; version: string } &
+    ({ action: "review" } | { action: "install"; target: RunnerUpdateTarget })) =>
+    req<{ status: "already_current" } | { status: "ready" | "started"; target: RunnerUpdateTarget }>(
+      `/api/boxes/${encodeURIComponent(boxId)}/reviewed-update`, { method: "POST", body: JSON.stringify(body) }),
+
   updateBoxRunner: (boxId: string, force = false) =>
     req<{
       ok: true;

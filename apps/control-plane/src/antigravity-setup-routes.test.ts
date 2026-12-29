@@ -79,6 +79,7 @@ function harness(options: {
       typeof options.canManage === "function" ? options.canManage(principal) : options.canManage ?? true,
     getRunner: (id: string) => id === "runner-1" ? { runnerId: id, protocolVersion: options.protocolVersion ?? SUPPORTED,
       antigravitySetup: { managedInstall: options.managed ?? { available: true } } } : null,
+    listSessions: () => [],
     boxIdForRunner: () => "fixture-ssh",
     getBox: () => ({ status: options.sshOffline ? "offline" : "online" }),
     updateRunnerAntigravitySetup: (_id: string, setup: unknown) => { stored.push(setup); },

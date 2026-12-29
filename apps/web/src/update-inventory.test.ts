@@ -51,12 +51,38 @@ test("SSH compatibility uses one Machine and keeps interruption and access separ
     boxId: "box", runnerId: runner.runnerId, sshTarget: "studio", status: "online", lastError: null, createdAt: 1,
   }]);
   assert.equal(entries.length, 1);
-  const review = machineUpdates(entries[0]!, true, true, false, true).runnerEntry;
+  const group = machineUpdates(entries[0]!, true, true, false, true);
+  const review = group.runnerEntry;
   assert.equal(review.status, "Update Required");
-  assert.equal(review.actionable, true);
+  assert.equal(group.reviewRunner, true, "the existing compatibility review stays accessible");
+  assert.equal(review.actionable, false, "a protocol warning alone is not a verified installation offer");
   assert.match(review.guidance!, /interrupt/);
   assert.equal(machineUpdates(entries[0]!, true, false, false, false).runnerEntry.actionable, false);
   assert.equal(inventory(ssh).runnerEntry.actionable, false);
+});
+
+test("a confirmed SSH build belongs to an idle installation and stays separate from protocol warnings", () => {
+  const [machine] = machineListEntries(new Map([[runner.runnerId, runner]]), [{
+    boxId: "box", runnerId: runner.runnerId, sshTarget: "studio", status: "online", lastError: null, createdAt: 1,
+    deployedVersion: "a".repeat(16),
+  }]);
+  const key = machineUpdates(machine!, true, false, false, true).buildKey!;
+  const target = { releaseTag: "v2", sha256: "b".repeat(64), triple: "x86_64-unknown-linux-gnu", source: "staged" as const };
+  const checks = new Map([[key, { target }]]);
+  const read = (connected = true, busy = false, admin = true) => machineUpdates(machine!, connected, busy, false, admin, checks);
+  assert.equal(read().runnerEntry.actionable, true);
+  assert.equal(read().runnerEntry.available, "v2");
+  assert.ok(!read().runnerEntry.attention);
+  assert.equal(read(false).runnerEntry.actionable, false);
+  assert.equal(read(true, true).runnerEntry.actionable, false);
+  assert.equal(read(true, false, false).runnerEntry.actionable, false);
+  machine!.runner = { ...runner, canManage: false };
+  assert.equal(read().runnerEntry.actionable, false);
+  machine!.runner = { ...runner, connectedAt: 2 };
+  assert.equal(read().runnerEntry.actionable, false);
+  machine!.runner = runner;
+  machine!.box!.deployedVersion = "b".repeat(16);
+  assert.equal(read().runnerEntry.actionable, false);
 });
 
 test("Antigravity counts the setup once, distinguishes publication and respects policy", () => {

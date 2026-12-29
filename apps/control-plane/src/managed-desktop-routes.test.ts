@@ -12,6 +12,9 @@ import {
 import {
   MANAGED_CHALLENGE_HEADER,
   MANAGED_EXIT_RISK_PATH,
+  MANAGED_PREPARE_UPDATE_PATH,
+  PREPARE_UPDATE_REQUEST_DOMAIN,
+  PREPARE_UPDATE_RESPONSE_DOMAIN,
   MANAGED_LAUNCH_ID_HEADER,
   MANAGED_PROVISION_PATH,
   MANAGED_REQUEST_MAC_HEADER,
@@ -35,7 +38,29 @@ function headers(domain = EXIT_RISK_REQUEST_DOMAIN) {
   };
 }
 
-test("no launch environment means both desktop-private routes are absent", async (t) => {
+test("desktop restart preparation needs its own launch proof and returns only signed readiness", async (t) => {
+  const app = Fastify();
+  t.after(() => app.close());
+  let preparations = 0;
+  registerManagedDesktopRoutes(app, identity, {
+    trustedLoopback: () => true,
+    sessionsForRunner: () => [],
+    provisionRunner: () => ({}),
+    prepareRestart: () => ++preparations === 2,
+  });
+  const request = (domain: string) => app.inject({ method: "POST", url: MANAGED_PREPARE_UPDATE_PATH,
+    headers: headers(domain), payload: { runnerId } });
+  assert.equal((await request(EXIT_RISK_REQUEST_DOMAIN)).statusCode, 401);
+  assert.equal(preparations, 0);
+  for (const ready of [false, true]) {
+    const result = await request(PREPARE_UPDATE_REQUEST_DOMAIN);
+    assert.deepEqual(result.json(), { ready });
+    assert.equal(result.headers[MANAGED_RESPONSE_MAC_HEADER],
+      managedDesktopMac(identity, PREPARE_UPDATE_RESPONSE_DOMAIN, challenge, result.body));
+  }
+});
+
+test("no launch environment means the desktop-private routes are absent", async (t) => {
   const app = Fastify();
   t.after(() => app.close());
   registerManagedDesktopRoutes(app, null, {
@@ -45,6 +70,7 @@ test("no launch environment means both desktop-private routes are absent", async
   });
   assert.equal((await app.inject({ method: "POST", url: MANAGED_EXIT_RISK_PATH })).statusCode, 404);
   assert.equal((await app.inject({ method: "POST", url: MANAGED_PROVISION_PATH })).statusCode, 404);
+  assert.equal((await app.inject({ method: "POST", url: MANAGED_PREPARE_UPDATE_PATH })).statusCode, 404);
 });
 
 test("the managed projection requests archived sessions and keeps an archived running side chat", () => {

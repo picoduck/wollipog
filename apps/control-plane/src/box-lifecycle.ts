@@ -3,6 +3,13 @@ import type { HumanPrincipal } from "./identity.js";
 
 const TERMINAL_SESSION_STATUSES = new Set<SessionStatus>(TERMINAL_STATUSES);
 
+/** A parked idle session need not block a harness update. The runner owns
+ * the final process check. Queued or hidden work may not have reached it yet. */
+export function hasHarnessWork(sessions: readonly Pick<SessionView, "runnerId" | "status" | "pendingApproval">[], runnerId: string) {
+  return sessions.some(session => session.runnerId === runnerId && (session.pendingApproval ||
+    (session.status !== "idle" && !TERMINAL_SESSION_STATUSES.has(session.status))));
+}
+
 export interface BoxLifecycleSession {
   id: string;
   title: string;

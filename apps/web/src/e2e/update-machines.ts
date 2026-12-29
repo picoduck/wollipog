@@ -13,8 +13,10 @@ export function updateMachines(base: RunnerView, mode: string | null): RunnerVie
     : { releaseManager: "codex_npm", offerId: "a".repeat(64) });
   const studio: RunnerView = { ...base, runnerId: "studio-1", version: "0.29.0", displayName: "Design Studio",
     canManage: true, agentsRefreshed: true, agents: [codex] };
-  if (mode === "parked" || mode === "resident") {
-    const used = mode === "parked" ? 0 : 1;
+  if (mode === "runner-only") return [{ ...studio, runnerId: "studio-2", displayName: "Build Lab", agents: [] }];
+  const ssh = mode === "ssh-idle" || mode === "ssh-stopped";
+  if (mode === "parked" || mode === "resident" || ssh) {
+    const used = mode === "resident" ? 1 : 0;
     studio.capacity = {
       configuredUnits: 4, usedUnits: used, revision: 1, authority: "control_plane",
       dimensions: {
@@ -24,9 +26,17 @@ export function updateMachines(base: RunnerView, mode: string | null): RunnerVie
         parkedSessions: 1 - used, idleProcessPolicy: "retain",
       },
     };
-    return [studio];
+    return [ssh ? { ...studio, runnerId: "studio-2", displayName: "Build Lab" } : studio];
   }
   if (current) return [studio];
+  if (mode === "bulk") {
+    return Array.from({ length: 10 }, (_, index) => ({
+      ...studio, runnerId: "studio-" + (index + 1),
+      displayName: ["Design Studio", "Build Lab", "Testing Laptop", "Remote " + "Workstation".repeat(9)][index] ?? "Studio " + (index + 1),
+      agents: [{ ...codex, version: index === 3 ? "1.0.0-" + "preview".repeat(12) : "1.0.0" }],
+      ...(index === 9 ? { status: "offline" as const } : {}),
+    }));
+  }
   studio.agents.push(
     agent("claude", "Claude Code", { evidenceSource: "Anthropic" }),
     agent("pi", "Pi", { status: "check_failed", latestPublishedVersion: undefined }),
