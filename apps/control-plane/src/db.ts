@@ -58,7 +58,7 @@ import { DEFAULT_ORCHESTRATOR_REVIEW_POLICY, ORCHESTRATOR_REVIEW_POLICY_KEYS, pa
 import type { CampaignIssueScopeSnapshot } from "@wollipog/protocol";
 import { campaignScopeChangeBefore, campaignScopeChangeGroups, campaignScopeChangeResult, campaignScopeForRepository, campaignScopeHolds, campaignScopeIssues, campaignScopeNumbers, campaignScopeWithIssues, canonicalCampaignIssues } from "@wollipog/protocol";
 import { scopePreservesHumanApproval } from "./campaign-issue-scope.js";
-import { attentionRequestRank, parseRatePricedUsage, isPromptSuggestionUsageKey, ratePricedUsageKey, ratePricedUsageRecord, RATE_PRICED_USAGE_BUCKETS, RATE_PRICED_USAGE_MAX_ENTRIES, type RatePricedUsageBucket, type RatePricedUsageTotal } from "@wollipog/protocol";
+import { attentionRequestRank, parseRatePricedUsage, ratePricedUsageKey, ratePricedUsageRecord, RATE_PRICED_USAGE_BUCKETS, RATE_PRICED_USAGE_MAX_ENTRIES, type RatePricedUsageBucket, type RatePricedUsageTotal } from "@wollipog/protocol";
 import {
   isProviderLoginFailureCode, isSessionLaunchFailureCode, type SessionLaunchFailureCode, PROJECT_CREATION_REQUEST_WINDOW_MS,
   validProviderHomeLaunchRefusal, validProviderHomeWait, validWorktreeSwitch,
@@ -2957,11 +2957,20 @@ CREATE TABLE IF NOT EXISTS usage_session_state (
   -- usage_session_rate_priced is complete (0: counted since the first usage) or not (1: it
   -- predates counting, or a runner sent malformed or too many keys); then snapshots price flat.
   rate_priced_status  INTEGER NOT NULL DEFAULT 0,
-  -- The part of the cost that the suggested follow-ups in usage_session_rate_priced make up (#5539).
-  prompt_suggestion_cost_usd REAL NOT NULL DEFAULT 0,
   updated_at          INTEGER NOT NULL,
   FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
 );
+
+-- Every suggested follow-up counted into a session's totals (#5539), by the time it was spent. Its marked
+-- event is its only record: a snapshot never includes it, and a history read again counts it once.
+CREATE TABLE IF NOT EXISTS usage_session_suggestions (
+  session_id    TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  spent_at      INTEGER NOT NULL,
+  input_tokens  INTEGER NOT NULL,
+  output_tokens INTEGER NOT NULL,
+  cost_picousd  INTEGER NOT NULL,
+  PRIMARY KEY (session_id, spent_at)
+) WITHOUT ROWID;
 
 -- Rate-priced usage ingested per snapshot pricing key (#3111). A runner snapshot's cumulative
 -- entry minus this row is usage the control plane never ingested.
@@ -8025,11 +8034,6 @@ export class ControlPlaneDb {
     // Existing sessions ingested usage before per-key counting began, so their counts can never be
     // complete and their snapshots keep pricing from flat totals (#3111).
     if (addedRatePricedStatus) db.exec("UPDATE usage_session_state SET rate_priced_status=1");
-    try {
-      db.exec("ALTER TABLE usage_session_state ADD COLUMN prompt_suggestion_cost_usd REAL NOT NULL DEFAULT 0");
-    } catch {
-      /* column already present */
-    }
     // v103 usage ledger: the five token buckets, cache savings, and cost provenance counters.
     // Additive with zero defaults so pre-existing buckets keep aggregating unchanged.
     for (const table of ["usage_session_state", "usage_hourly", "usage_daily"]) {
@@ -18003,6 +18007,9 @@ export class ControlPlaneDb {
       const dimensions = this.usageDimensions(sessionId);
       if (dimensions?.driver === "claude-code") this.flagClaudeRunningTotalInTransaction(sessionId, eventId, payload, occurredAt, dimensions);
     }
+    // Coverage says what a snapshot already counted, which is never a suggested follow-up (#5539).
+    const suggestion = payload.kind === "token_usage" ? payload.promptSuggestion : undefined;
+    const spentAt = Number.isSafeInteger(suggestion?.at) ? Math.min(occurredAt, Math.max(0, suggestion!.at)) : occurredAt;
     if (source) {
       let state = this.stmt(
         `SELECT runner_history_epoch, covered_through_seq FROM usage_session_state WHERE session_id=?`,
@@ -18037,10 +18044,10 @@ export class ControlPlaneDb {
           ).run(source.historyEpoch, source.runnerSeq, occurredAt, sessionId);
           // A replaced history may have closed a live Claude window this cache never saw (#3086).
           this.clearLiveUsageInTransaction(sessionId);
-          return;
+          if (!suggestion) return;
         }
       }
-      if (source.runnerSeq <= state.covered_through_seq) return;
+      if (source.runnerSeq <= state.covered_through_seq && !suggestion) return;
     }
     const closesLiveUsage = payload.kind === "token_usage" && payload.liveUsage === "settled";
     if (payload.kind === "token_usage" && payload.liveUsage !== undefined) {
@@ -18067,7 +18074,7 @@ export class ControlPlaneDb {
       }
     }
     if (payload.kind === "token_usage" && (!payload.parentToolUseId || payload.independentUsage === true) &&
-      payload.liveUsage !== "provisional" &&
+      payload.liveUsage !== "provisional" && !(suggestion && this.suggestionCounted(sessionId, spentAt)) &&
       !(closesLiveUsage && !payload.accountingIncomplete && payload.costUsd === undefined && !payload.inputTokens &&
         !payload.outputTokens && !payload.cachedInputTokens && !payload.cacheCreationInputTokens)) {
       const sessionDimensions = this.usageDimensions(sessionId);
@@ -18103,9 +18110,6 @@ export class ControlPlaneDb {
       const combinedRemainder = (remainderRow?.cost_remainder_picousd ?? 0) + cost.remainderPicousd;
       const carryMicrousd = Math.round(combinedRemainder / 1_000_000);
       const counted = hasTokens || reported !== null || payload.accountingIncomplete === true;
-      // A suggested follow-up is reported with the next turn but was spent in an earlier hour (#5539).
-      const spentAt = Number.isSafeInteger(payload.promptSuggestion?.at)
-        ? Math.min(occurredAt, Math.max(0, payload.promptSuggestion!.at)) : occurredAt;
       this.recordUsageDeltaInTransaction(sessionId, {
         inputTokens,
         costMicrousd: cost.microusd + carryMicrousd,
@@ -18115,10 +18119,12 @@ export class ControlPlaneDb {
         providerReportedRecords: counted && priced.costSource === "providerReported" ? 1 : 0,
         modelPricedRecords: counted && priced.costSource === "modelPriced" ? 1 : 0,
         // A suggested follow-up without a rate counts its tokens only: it never blocks a budget (#5539).
-        unpricedRecords: counted && priced.costSource === "unpriced" && !payload.promptSuggestion ? 1 : 0,
+        unpricedRecords: counted && priced.costSource === "unpriced" && !suggestion ? 1 : 0,
       }, occurredAt, true, dimensions, spentAt);
+      if (suggestion) this.stmt("INSERT INTO usage_session_suggestions VALUES (?, ?, ?, ?, ?)")
+        .run(sessionId, spentAt, inputTokens, outputTokens, cost.microusd * 1_000_000 + cost.remainderPicousd);
       const ratePriced = ratePricedUsageRecord(payload);
-      if (ratePriced) this.countRatePricedUsageInTransaction(sessionId, ratePriced, priced.costUsd, occurredAt);
+      if (ratePriced) this.countRatePricedUsageInTransaction(sessionId, ratePriced, occurredAt);
       if (eventId !== undefined && dimensions?.driver === "claude-code" && counted && priced.costSource === "providerReported") {
         const owner = dimensions.scope.owner;
         this.stmt("INSERT OR IGNORE INTO usage_cost_receipts VALUES (?, ?, ?, ?, ?)").run(
@@ -18159,23 +18165,41 @@ export class ControlPlaneDb {
     if (closesLiveUsage) this.clearLiveUsageInTransaction(sessionId);
     if (source) {
       this.stmt(
-        `UPDATE usage_session_state SET covered_through_seq=?, updated_at=? WHERE session_id=?`,
+        `UPDATE usage_session_state SET covered_through_seq=MAX(covered_through_seq, ?), updated_at=? WHERE session_id=?`,
       ).run(source.runnerSeq, occurredAt, sessionId);
     }
   }
 
+  private suggestionCounted(sessionId: string, spentAt: number): boolean {
+    return this.stmt("SELECT 1 FROM usage_session_suggestions WHERE session_id=? AND spent_at=?").get(sessionId, spentAt) !== undefined;
+  }
+
+  /** What suggested follow-ups added to a session's totals (#5539). */
+  sessionSuggestionUsage(sessionId: string): { tokensIn: number; tokensOut: number; costUsd: number } {
+    const row = this.stmt(`SELECT COALESCE(SUM(input_tokens), 0) AS tokens_in, COALESCE(SUM(output_tokens), 0) AS tokens_out,
+      CAST(COALESCE(SUM(cost_picousd), 0) AS REAL) AS cost FROM usage_session_suggestions WHERE session_id=?`)
+      .get(sessionId) as { tokens_in: number; tokens_out: number; cost: number };
+    return { tokensIn: Number(row.tokens_in), tokensOut: Number(row.tokens_out), costUsd: Number(row.cost) / 1e12 };
+  }
+
+  /** A runner's snapshot leaves suggested follow-ups out of its totals, and this ledger includes the ones
+   * it counted, so the two compare only once those are added (#5539). */
+  private withCountedSuggestions(snapshot: SessionSnapshot): SessionSnapshot {
+    const { tokensIn, tokensOut, costUsd } = this.sessionSuggestionUsage(snapshot.id);
+    if (!tokensIn && !tokensOut && !costUsd) return snapshot;
+    return { ...snapshot, tokensIn: snapshot.tokensIn + tokensIn, tokensOut: snapshot.tokensOut + tokensOut, costUsd: snapshot.costUsd + costUsd,
+      ...(snapshot.acknowledgedCostUsd === undefined ? {} : { acknowledgedCostUsd: snapshot.acknowledgedCostUsd + costUsd }) };
+  }
+
   /** Count one ingested rate-priced record under its snapshot pricing key (#3111). A session
    * with implausibly many keys abandons per-key reconciliation rather than growing without bound. */
-  private countRatePricedUsageInTransaction(sessionId: string, record: RatePricedUsageTotal, costUsd: number, now: number): void {
+  private countRatePricedUsageInTransaction(sessionId: string, record: RatePricedUsageTotal, now: number): void {
     const key = ratePricedUsageKey(record);
     const known = this.stmt("SELECT 1 FROM usage_session_rate_priced WHERE session_id=? AND entry_key=?").get(sessionId, key);
     if (!known) {
-      // Both bounds keep these rows few. Suggested follow-ups have their own, the same as the runner's, so
-      // neither kind uses up the other's; past it both sides leave the usage to the flat totals (#5539).
-      const keys = this.stmt("SELECT entry_key FROM usage_session_rate_priced WHERE session_id=?").all(sessionId) as Array<{ entry_key: string }>;
-      const suggested = keys.filter(({ entry_key }) => isPromptSuggestionUsageKey(entry_key)).length;
-      if (record.promptSuggestion && suggested >= RATE_PRICED_USAGE_MAX_ENTRIES) return;
-      if (!record.promptSuggestion && keys.length - suggested >= RATE_PRICED_USAGE_MAX_ENTRIES * 2) {
+      const count = (this.stmt("SELECT COUNT(*) AS n FROM usage_session_rate_priced WHERE session_id=?")
+        .get(sessionId) as { n: number }).n;
+      if (count >= RATE_PRICED_USAGE_MAX_ENTRIES * 2) {
         this.stmt("UPDATE usage_session_state SET rate_priced_status=1, updated_at=? WHERE session_id=?").run(now, sessionId);
         return;
       }
@@ -18186,17 +18210,6 @@ export class ControlPlaneDb {
        ON CONFLICT(session_id, entry_key) DO UPDATE SET
          ${RATE_PRICED_COLUMNS.map((column) => `${column}=${column}+excluded.${column}`).join(", ")}`,
     ).run(sessionId, key, ...RATE_PRICED_USAGE_BUCKETS.map((bucket) => record[bucket]));
-    if (record.promptSuggestion) this.addSuggestionCostInTransaction(sessionId, costUsd);
-  }
-
-  private addSuggestionCostInTransaction(sessionId: string, costUsd: number): void {
-    this.stmt("UPDATE usage_session_state SET prompt_suggestion_cost_usd=prompt_suggestion_cost_usd+? WHERE session_id=?").run(costUsd, sessionId);
-  }
-
-  /** The part of `sessionCostUsd` that suggested follow-ups without a provider cost make up (#5539). */
-  sessionSuggestionCostUsd(sessionId: string): number {
-    const row = this.stmt("SELECT prompt_suggestion_cost_usd AS cost FROM usage_session_state WHERE session_id=?").get(sessionId) as { cost: number } | undefined;
-    return Number(row?.cost ?? 0);
   }
 
   /** Reconcile a runner-authoritative cumulative snapshot. Identical, reordered, or stale lower
@@ -18232,12 +18245,8 @@ export class ControlPlaneDb {
     // keys) prices every snapshot from flat totals, as before.
     const countsComplete = (row?.rate_priced_status ?? 0) === 0;
     let entries = snapshot.ratePricedUsage === undefined || !countsComplete ? null : parseRatePricedUsage(snapshot.ratePricedUsage);
-    // Suggested follow-ups have their own list and bound; here they are malformed (#5539).
-    if (entries?.some((entry) => entry.promptSuggestion)) entries = null;
-    // Counted from the first one on both sides, so exact even when the entries above are not (#5539).
-    let suggested = (parseRatePricedUsage(snapshot.promptSuggestionTotals) ?? []).filter((entry) => entry.promptSuggestion);
     const ingested = new Map<string, Record<RatePricedUsageBucket, number>>();
-    if (entries || suggested.length) {
+    if (entries) {
       for (const counted of this.stmt(
         `SELECT entry_key, ${RATE_PRICED_COLUMNS.join(", ")} FROM usage_session_rate_priced WHERE session_id=?`,
       ).all(sessionId) as Array<Record<string, unknown>>) {
@@ -18245,13 +18254,10 @@ export class ControlPlaneDb {
           [bucket, Number(counted[RATE_PRICED_COLUMNS[index]!])])) as Record<RatePricedUsageBucket, number>);
       }
       // Keys a runner introduces are bounded like ingested ones.
-      const known = [...ingested.keys()].filter(isPromptSuggestionUsageKey).length;
-      let room = RATE_PRICED_USAGE_MAX_ENTRIES - known;
-      suggested = suggested.filter((entry) => ingested.has(ratePricedUsageKey(entry)) || room-- > 0);
-      if (entries && ingested.size - known + entries.filter((entry) => !ingested.has(ratePricedUsageKey(entry))).length >
+      if (ingested.size + entries.filter((entry) => !ingested.has(ratePricedUsageKey(entry))).length >
           RATE_PRICED_USAGE_MAX_ENTRIES * 2) entries = null;
     }
-    const ratePricedResiduals = [...entries ?? [], ...suggested].map((entry) => {
+    const ratePricedResiduals = (entries ?? []).map((entry) => {
       const seen = ingested.get(ratePricedUsageKey(entry));
       return { entry, missing: Object.fromEntries(RATE_PRICED_USAGE_BUCKETS.map((bucket) =>
         [bucket, Math.max(0, entry[bucket] - (seen?.[bucket] ?? 0))])) as Record<RatePricedUsageBucket, number> };
@@ -18326,21 +18332,14 @@ export class ControlPlaneDb {
     // that may already price a rate-priced residual. That part of the growth is not booked again:
     // the residual keeps its cost under its own model, and the flat growth shrinks by it. When
     // provider-costed tokens are missing too, the split is unknowable, so the shrunken flat part is
-    // recorded unpriced: a lower bound. Suggested follow-ups say how much of the acknowledgement was
-    // theirs, so their split is known even beside usage no entry counted (#5539).
+    // recorded unpriced: a lower bound.
     const pico = (parts: { microusd: number; remainderPicousd: number }) =>
       BigInt(parts.microusd) * 1_000_000n + BigInt(parts.remainderPicousd);
     const ledgerPico = pico({ microusd: current.cost_microusd, remainderPicousd: current.cost_remainder_picousd });
-    const residualPico = (suggestion: boolean) => pricedResiduals.reduce((sum, { entry, cost }) =>
-      (entry.promptSuggestion === true) === suggestion ? sum + pico(cost) : sum, 0n);
-    const overlap = (...limits: bigint[]) => providerCostGrew
-      ? limits.reduce((least, value) => value < least ? value : least) : 0n;
-    const positive = (value: bigint) => value > 0n ? value : 0n;
-    const acknowledgedGrowth = overlap(pico(parts) - ledgerPico, pico(ControlPlaneDb.usageCostParts(snapshot.acknowledgedCostUsd)) - ledgerPico);
-    const suggestionPico = positive(overlap(acknowledgedGrowth, residualPico(true),
-      pico(ControlPlaneDb.usageCostParts(snapshot.acknowledgedSuggestionCostUsd)) - pico(ControlPlaneDb.usageCostParts(this.sessionSuggestionCostUsd(sessionId)))));
-    const ordinaryPico = positive(overlap(acknowledgedGrowth - suggestionPico, residualPico(false)));
-    const absorbedPico = suggestionPico + ordinaryPico;
+    const residualPico = pricedResiduals.reduce((sum, { cost }) => sum + pico(cost), 0n);
+    const absorbable = [pico(parts) - ledgerPico, pico(ControlPlaneDb.usageCostParts(snapshot.acknowledgedCostUsd)) - ledgerPico, residualPico]
+      .reduce((least, value) => value < least ? value : least);
+    const absorbedPico = providerCostGrew && absorbable > 0n ? absorbable : 0n;
     let flatCostMicrousd = residualPriced?.costMicrousd ?? 0;
     if (absorbedPico > 0n) {
       const absorbedMicrousd = Number((absorbedPico + 500_000n) / 1_000_000n);
@@ -18351,7 +18350,7 @@ export class ControlPlaneDb {
     }
     // Growth wholly absorbed by the residual leaves nothing to record under the session's model.
     const flatCostSource = absorbedPico > 0n && !residualTokens && flatCostMicrousd === 0 ? undefined
-      : absorbedPico > 0n && residualTokens && (ordinaryPico > 0n || flatCostMicrousd === 0) ? "unpriced" as const : residualPriced?.costSource;
+      : absorbedPico > 0n && residualTokens ? "unpriced" as const : residualPriced?.costSource;
     const delta: UsageLedgerDelta = {
       inputTokens: residual.inputTokens,
       outputTokens: residual.outputTokens,
@@ -18391,16 +18390,15 @@ export class ControlPlaneDb {
         cacheSavingsMicrousd: ControlPlaneDb.usageMicroUsd(priced.cacheSavingsUsd),
         providerReportedRecords: 0,
         modelPricedRecords: priced.costSource === "modelPriced" ? 1 : 0,
-        unpricedRecords: priced.costSource === "unpriced" && !entry.promptSuggestion ? 1 : 0,
+        unpricedRecords: priced.costSource === "unpriced" ? 1 : 0,
       }, now, false, dimensions && entry.model ? { ...dimensions, model: entry.model } : dimensions);
-      if (entry.promptSuggestion) this.addSuggestionCostInTransaction(sessionId, priced.costUsd);
     }
     if (remainderPicousd !== null) {
       this.stmt("UPDATE usage_session_state SET cost_remainder_picousd=? WHERE session_id=?")
         .run(remainderPicousd, sessionId);
     }
     // Every entry is now accounted through this snapshot.
-    for (const entry of [...entries ?? [], ...suggested]) {
+    for (const entry of entries ?? []) {
       const seen = ingested.get(ratePricedUsageKey(entry));
       if (seen && RATE_PRICED_USAGE_BUCKETS.every((bucket) => entry[bucket] <= seen[bucket])) continue;
       this.stmt(
@@ -21607,6 +21605,7 @@ export class ControlPlaneDb {
         }
       }
     }
+    const totals = this.withCountedSuggestions(snap);
     this.stmt(
       `UPDATE sessions SET status=?, title=?, title_source=?, semantic_title=?, provider_updated_at=?, background_work_state=?, background_follow_up=?, background_work_tracking=COALESCE(?, background_work_tracking), history_quarantine=NULLIF(COALESCE(?, history_quarantine), ''), worktree_recovery=NULLIF(COALESCE(?, worktree_recovery), ''), queue_hold=NULLIF(COALESCE(?, queue_hold), ''), capacity_wait=?, preview=?, pending_approval=?, worktree_path=?, worktrees=?, workspace_path=?, use_worktree=?,
           model=?, resolved_model=?, effort=?, service_tier=?, permission_mode=?, agent_capabilities=?, input_tokens=?, output_tokens=?, context_tokens_used=?, context_window=?, cost_usd=?, adopted=?,
@@ -21653,11 +21652,11 @@ export class ControlPlaneDb {
       snap.config.serviceTier ?? null,
       snap.config.permissionMode ?? null,
       snap.agentCapabilities ? JSON.stringify(snap.agentCapabilities) : null,
-      snap.tokensIn,
-      snap.tokensOut,
+      totals.tokensIn,
+      totals.tokensOut,
       snap.contextTokensUsed ?? null,
       snap.contextWindow ?? null,
-      snap.costUsd,
+      totals.costUsd,
       snap.adopted ? 1 : 0,
       snap.acpSessionContext ? JSON.stringify(snap.acpSessionContext) : null,
       snapshotFingerprint,
@@ -21716,7 +21715,7 @@ export class ControlPlaneDb {
       previousStatus: existing?.status,
       status,
       pending: parseJson<PendingApproval>(pendingJson),
-      costUsd: snap.costUsd,
+      costUsd: totals.costUsd,
       costBudgetUsd: existing?.cost_budget_usd ?? undefined,
       now,
     });
@@ -21748,7 +21747,7 @@ export class ControlPlaneDb {
         });
       }
     }
-    this.reconcileUsageSnapshotInTransaction(id, snap, now);
+    this.reconcileUsageSnapshotInTransaction(id, totals, now);
     this.upsertManagedBackgroundJobsInTransaction(id, snap.backgroundJobs, now);
     // Session terminality is the retry fence regardless of which service path observed it;
     // snapshots (hydration and runtime updates) must fence in the same transaction so a pending

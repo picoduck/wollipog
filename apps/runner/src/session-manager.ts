@@ -9718,9 +9718,8 @@ export class SessionManager {
       tokensOut: retainAccounting ? (prior?.tokensOut ?? 0) : 0,
       ratePricedUsage: retainAccounting ? prior?.ratePricedUsage : [],
       ...(retainAccounting && prior?.promptSuggestionUsage ? { promptSuggestionUsage: prior.promptSuggestionUsage } : {}),
-      ...(retainAccounting && prior?.promptSuggestionTotals ? { promptSuggestionTotals: prior.promptSuggestionTotals } : {}),
       acknowledgedCostUsd: retainAccounting ? prior?.acknowledgedCostUsd : undefined,
-      acknowledgedSuggestionCostUsd: retainAccounting ? prior?.acknowledgedSuggestionCostUsd : undefined,
+      promptSuggestionCostUsd: retainAccounting ? prior?.promptSuggestionCostUsd : undefined,
       contextTokensUsed: priorResumeId ? prior?.contextTokensUsed : undefined,
       contextWindow: priorResumeId ? prior?.contextWindow : undefined,
       costUsd: retainAccounting ? (prior?.costUsd ?? 0) : 0,
@@ -9806,9 +9805,8 @@ export class SessionManager {
           meta.tokensOut = latest.tokensOut;
           meta.ratePricedUsage = latest.ratePricedUsage;
           meta.promptSuggestionUsage = latest.promptSuggestionUsage;
-          meta.promptSuggestionTotals = latest.promptSuggestionTotals;
           meta.acknowledgedCostUsd = latest.acknowledgedCostUsd;
-          meta.acknowledgedSuggestionCostUsd = latest.acknowledgedSuggestionCostUsd;
+          meta.promptSuggestionCostUsd = latest.promptSuggestionCostUsd;
           meta.costReconciliationRevision = latest.costReconciliationRevision;
           meta.costReconciliationDeltaUsd = latest.costReconciliationDeltaUsd;
           meta.costReconciliationIdentity = latest.costReconciliationIdentity;
@@ -15332,12 +15330,13 @@ export class SessionManager {
   }
 
   private reportSuggestionUsage(sessionId: string): void {
-    const waiting = this.store.readMeta(sessionId)?.promptSuggestionUsage;
-    if (!waiting?.length) return;
-    // Taken off first: a crash between the two loses a small record rather than counting it twice.
-    this.store.patchMeta(sessionId, { promptSuggestionUsage: undefined });
-    this.store.flush(sessionId);
-    for (const { at, ...usage } of waiting) this.emitEvent(sessionId, { kind: "token_usage", ...usage, promptSuggestion: { at } });
+    for (const { at, ...usage } of this.store.readMeta(sessionId)?.promptSuggestionUsage ?? []) {
+      // Kept until history holds it. A crash in between repeats the event, which counts once by its `at`.
+      if (!this.emitEvent(sessionId, { kind: "token_usage", ...usage, promptSuggestion: { at } })) return;
+      const rest = this.store.readMeta(sessionId)?.promptSuggestionUsage?.filter((waiting) => waiting.at !== at);
+      this.store.patchMeta(sessionId, { promptSuggestionUsage: rest?.length ? rest : undefined });
+      this.store.flush(sessionId);
+    }
   }
 
   /** Publish both edges of a prompt suggestion, each once, and ask for one when it is time. */
@@ -21025,9 +21024,8 @@ export class SessionManager {
         costUsd: 0,
         ratePricedUsage: [],
         promptSuggestionUsage: undefined,
-        promptSuggestionTotals: undefined,
         acknowledgedCostUsd: undefined,
-        acknowledgedSuggestionCostUsd: undefined,
+        promptSuggestionCostUsd: undefined,
         costReconciliationRevision: undefined,
         costReconciliationDeltaUsd: undefined,
         costReconciliationIdentity: undefined,
@@ -21335,7 +21333,9 @@ export class SessionManager {
       costUsd = Math.max(costUsd, adjusted);
     }
     const updated = this.store.patchMeta(sessionId, { costUsd, acknowledgedCostUsd,
-      acknowledgedSuggestionCostUsd: coordinate?.promptSuggestionCostUsd,
+      // An older control plane's price still includes what a newer one counted, and cannot say so (#5539).
+      promptSuggestionCostUsd: coordinate?.promptSuggestionCostUsd ??
+        (runnerSupportsProtocol(this.controlPlaneProtocolVersion(), "promptSuggestionRequests") ? undefined : current.promptSuggestionCostUsd),
       ...(revision !== undefined ? { costReconciliationRevision: revision } : {}),
       ...(correctionDeltaUsd !== undefined ? { costReconciliationDeltaUsd: correctionDeltaUsd } : {}),
       ...(identity !== undefined ? { costReconciliationIdentity: identity } : {}),
@@ -24418,10 +24418,10 @@ export class SessionManager {
   ): void {
     const latchedBeforeFlush = this.active.get(sessionId)?.historyIntegrityFailure;
     this.flushTextDeltas(sessionId);
+    if (status === "running" || isTerminal(status)) this.reportSuggestionUsage(sessionId);
     // A flush that latched a history failure has already published the failed status; a status
     // computed before it must not overwrite that.
     if (!latchedBeforeFlush && this.active.get(sessionId)?.historyIntegrityFailure && status !== "failed") return;
-    if (status === "running" || isTerminal(status)) this.reportSuggestionUsage(sessionId);
     const authMeta = this.store.readMeta(sessionId);
     // A durable block holds prompt admission even while its shared probe is silent or another
     // session owns the credential-scope card. Turn settlement must not create attention alone.
@@ -28983,22 +28983,20 @@ export class SessionManager {
             ? before?.status === "input_required" ? "idle" : before?.status ?? "idle" : "running",
       });
     } else if (payload.kind === "token_usage" && (!payload.parentToolUseId || payload.independentUsage === true) &&
-      payload.liveUsage !== "provisional") {
+      payload.liveUsage !== "provisional" && !payload.promptSuggestion) {
       // Claude's per-model root records include children; Codex child threads are independent.
       // Only explicitly independent parented records contribute to session billing. A provisional
       // live record is display-only: a later record accounts the same request (#3086).
       const m = this.store.readMeta(sessionId);
       if (!m) return;
       // Rate-priced usage keeps its cache buckets, so a snapshot covering it is priced exactly (#3111).
-      const ratePricedUsage = Array.isArray(m.ratePricedUsage) && !payload.promptSuggestion
+      const ratePricedUsage = Array.isArray(m.ratePricedUsage)
         ? accrueRatePricedUsage(m.ratePricedUsage, payload) : m.ratePricedUsage;
-      const suggested = payload.promptSuggestion && accrueRatePricedUsage(m.promptSuggestionTotals ?? [], payload);
       this.store.patchMeta(sessionId, {
         tokensIn: m.tokensIn + (payload.inputTokens ?? 0),
         tokensOut: m.tokensOut + (payload.outputTokens ?? 0),
         costUsd: m.costUsd + (payload.costUsd ?? 0),
         ...(ratePricedUsage === m.ratePricedUsage ? {} : { ratePricedUsage: ratePricedUsage && [...ratePricedUsage] }),
-        ...(suggested?.length ? { promptSuggestionTotals: [...suggested] } : {}),
         ...(payload.claudeUsageCheckpoint ? { claudeUsageCheckpoint: payload.claudeUsageCheckpoint, claudeUsageCheckpointSeq: m.seq } : {}),
       });
       // Usage counters normally flush lazily. A republished request has already left the open live

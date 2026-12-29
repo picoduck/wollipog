@@ -21,8 +21,6 @@ export interface RatePricedUsageTotal {
    * for an entry whose records named no request input size. A rate tier chosen by request size can
    * be reconstructed only when both ends fall in the same tier. */
   requestInputTokens?: { min: number; max: number };
-  /** Usage of suggested follow-ups (#5539): only in a snapshot's `promptSuggestionTotals`. */
-  promptSuggestion?: true;
   /** Provider-reported input: the uncached part for Anthropic, inclusive of cache reads for Codex. */
   inputTokens: number;
   /** Sum over records of `inputTokens - cachedInputTokens`, floored at zero per record: the uncached
@@ -63,6 +61,7 @@ export function ratePricedUsageRecord(payload: SessionEventPayload): RatePricedU
   if (payload.kind !== "token_usage") return null;
   if (payload.parentToolUseId && payload.independentUsage !== true) return null;
   if (payload.liveUsage === "provisional" || payload.accountingIncomplete) return null;
+  if (payload.promptSuggestion) return null; // No snapshot total includes it (#5539).
   if (typeof payload.costUsd === "number" && Number.isFinite(payload.costUsd) && payload.costUsd >= 0) return null;
   const inputTokens = tokenCount(payload.inputTokens);
   const outputTokens = tokenCount(payload.outputTokens);
@@ -80,7 +79,6 @@ export function ratePricedUsageRecord(payload: SessionEventPayload): RatePricedU
     ...(serviceTier === undefined ? {} : { serviceTier }),
     ...(typeof requestInput === "number" && Number.isFinite(requestInput) && requestInput >= 0
       ? { requestInputTokens: { min: requestInput, max: requestInput } } : {}),
-    ...(payload.promptSuggestion ? { promptSuggestion: true as const } : {}),
     inputTokens,
     netInputTokens: Math.max(0, inputTokens - cachedInputTokens),
     outputTokens,
@@ -91,15 +89,8 @@ export function ratePricedUsageRecord(payload: SessionEventPayload): RatePricedU
 }
 
 /** Stable identity of an entry's pricing key. */
-export function ratePricedUsageKey(entry: Pick<RatePricedUsageTotal, "model" | "serviceTier" | "requestInputTokens" | "promptSuggestion">): string {
-  return JSON.stringify([entry.model ?? null, entry.serviceTier ?? null, entry.requestInputTokens !== undefined,
-    ...(entry.promptSuggestion ? ["prompt_suggestion"] : [])]);
-}
-
-/** Whether a `ratePricedUsageKey` names suggested follow-ups' usage. Only that key ends this way: text
- * from a model or tier is quoted inside an earlier element. */
-export function isPromptSuggestionUsageKey(key: string): boolean {
-  return key.endsWith(',"prompt_suggestion"]');
+export function ratePricedUsageKey(entry: Pick<RatePricedUsageTotal, "model" | "serviceTier" | "requestInputTokens">): string {
+  return JSON.stringify([entry.model ?? null, entry.serviceTier ?? null, entry.requestInputTokens !== undefined]);
 }
 
 /**
@@ -124,7 +115,6 @@ export function accrueRatePricedUsage(
       min: Math.min(prior.requestInputTokens.min, record.requestInputTokens.min),
       max: Math.max(prior.requestInputTokens.max, record.requestInputTokens.max),
     } } : {}),
-    ...(prior.promptSuggestion ? { promptSuggestion: true as const } : {}),
     ...Object.fromEntries(RATE_PRICED_USAGE_BUCKETS.map((bucket) =>
       [bucket, Math.min(prior[bucket] + record[bucket], MAX_TOKENS)])) as Record<RatePricedUsageBucket, number>,
   };
@@ -143,7 +133,6 @@ export function parseRatePricedUsage(value: unknown): RatePricedUsageTotal[] | n
     const entry = raw as Record<string, unknown>;
     if (entry.model !== undefined && boundedText(entry.model, 128) !== entry.model) return null;
     if (entry.serviceTier !== undefined && (typeof entry.serviceTier !== "string" || entry.serviceTier.length > 64)) return null;
-    if (entry.promptSuggestion !== undefined && entry.promptSuggestion !== true) return null;
     if (!RATE_PRICED_USAGE_BUCKETS.every((bucket) => count(entry[bucket]))) return null;
     let requestInputTokens: RatePricedUsageTotal["requestInputTokens"];
     if (entry.requestInputTokens !== undefined) {
@@ -158,7 +147,6 @@ export function parseRatePricedUsage(value: unknown): RatePricedUsageTotal[] | n
       ...(entry.model === undefined ? {} : { model: entry.model as string }),
       ...(entry.serviceTier === undefined ? {} : { serviceTier: entry.serviceTier as string }),
       ...(requestInputTokens ? { requestInputTokens } : {}),
-      ...(entry.promptSuggestion ? { promptSuggestion: true as const } : {}),
       ...Object.fromEntries(RATE_PRICED_USAGE_BUCKETS.map((bucket) => [bucket, entry[bucket] as number])) as
         Record<RatePricedUsageBucket, number>,
     };

@@ -10672,10 +10672,8 @@ test("existing usage ledgers are marked incomplete on upgrade", () => {
     db.close();
     const raw = new DatabaseSync(location);
     raw.exec("ALTER TABLE usage_session_state DROP COLUMN rate_priced_status");
-    raw.exec("ALTER TABLE usage_session_state DROP COLUMN prompt_suggestion_cost_usd");
     raw.close();
     db = ControlPlaneDb.open(location);
-    assert.equal(db.sessionSuggestionCostUsd("sess-1"), 0);
     assert.equal(db.raw().prepare("SELECT rate_priced_status AS s FROM usage_session_state").get()!.s, 1);
     db.close();
   } finally {

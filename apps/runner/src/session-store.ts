@@ -304,9 +304,6 @@ export interface SessionMeta {
   /** #5539: what suggestions cost since the last turn, reported when the next one starts or the session
    * ends, so a suggestion never raises a budget card on an idle session. `at` is when it was spent. */
   promptSuggestionUsage?: Array<PromptSuggestionUsage & { at: number }>;
-  /** #5539: what this session's reported suggestions used without a provider-reported cost, per pricing
-   * key. Counted apart from `ratePricedUsage`, which some sessions do not keep. */
-  promptSuggestionTotals?: RatePricedUsageTotal[];
   /** #5197: a question guidance block reached this session's provider conversation, so a resumed or
    * handed-off conversation without a block is told the earlier one no longer applies. */
   questionGuidanceDelivered?: boolean;
@@ -359,8 +356,9 @@ export interface SessionMeta {
   ratePricedUsage?: RatePricedUsageTotal[] | null;
   /** The last control-plane priced cost applied to `costUsd` (#3111); travels with ratePricedUsage. */
   acknowledgedCostUsd?: number;
-  /** The part of `acknowledgedCostUsd` that priced `promptSuggestionTotals` (#5539). */
-  acknowledgedSuggestionCostUsd?: number;
+  /** The part of `costUsd` and `acknowledgedCostUsd` that suggested follow-ups cost, as the control plane
+   * last said (#5539). Their usage is in no total here, and snapshots leave this part out too. */
+  promptSuggestionCostUsd?: number;
   preview: string | null;
   pendingApproval: PendingApproval | null;
   /** Owner-only discriminator retained while a restart recovery card waits for peer negotiation.
@@ -894,7 +892,7 @@ function parseLockGuard(raw: string): LockGuardRecord | null {
  * immediately. A crash can lose at most META_FLUSH_MS of preview/usage churn and a lagging
  * `seq` — which appendEvent self-heals from the ndjson tail (see reconcileSeq). */
 const LAZY_META_KEYS = new Set<string>([
-  "preview", "seq", "tokensIn", "tokensOut", "contextTokensUsed", "contextWindow", "costUsd", "ratePricedUsage", "promptSuggestionTotals", "updatedAt",
+  "preview", "seq", "tokensIn", "tokensOut", "contextTokensUsed", "contextWindow", "costUsd", "ratePricedUsage", "updatedAt",
 ]);
 /** Session preferences synced from the control plane on reconnect and settings saves (#5219).
  * Patches touching only these keys become immediately visible via `readMeta()` and persist through
@@ -4469,7 +4467,7 @@ export class SessionStore {
     if (!Number.isInteger(protocolVersion) || protocolVersion! < RUNNER_CAPABILITY_MIN_PROTOCOL.sessionWorktrees) {
       delete projected.worktrees;
     }
-    return withoutUnknownSuggestionUsage(projected, protocolVersion);
+    return projected;
   }
 
   /** Project one exact local event for live delivery. An omitted event consumes no peer sequence. */
@@ -5026,7 +5024,7 @@ export class SessionStore {
       // Zero is a conservative same-generation tail; a later page attempt still fails closed.
       if (!exactEventSeq && this.eventProjectionRequired(controlPlaneProtocolVersion)) durableSeq = 0;
     }
-    const snapshot = withoutUnknownSuggestionUsage(metaToSnapshot(meta, controlPlaneProtocolVersion), controlPlaneProtocolVersion);
+    const snapshot = metaToSnapshot(meta, controlPlaneProtocolVersion);
     return {
       ...snapshot,
       seq: durableSeq,
@@ -5564,17 +5562,10 @@ export function providerHistoryQuarantineView(m: SessionMeta): ProviderHistoryQu
   };
 }
 
-/** An older control plane would bill a suggested follow-up's tokens as a turn's, and raise a card when the
- * model has no rate (#5539). One that knows the mark still gets them from the session's own record. */
-function withoutUnknownSuggestionUsage(snapshot: SessionSnapshot, protocolVersion: number | null | undefined): SessionSnapshot {
-  const { promptSuggestionTotals: suggested, acknowledgedSuggestionCostUsd: _, ...known } = snapshot;
-  if (!suggested || runnerSupportsProtocol(protocolVersion, "promptSuggestionRequests")) return snapshot;
-  if (!known.ratePricedUsage) delete known.acknowledgedCostUsd;
-  return {
-    ...known,
-    tokensIn: snapshot.tokensIn - suggested.reduce((sum, entry) => sum + entry.inputTokens, 0),
-    tokensOut: snapshot.tokensOut - suggested.reduce((sum, entry) => sum + entry.outputTokens, 0),
-  };
+/** A cost the control plane acknowledged, without what suggested follow-ups cost: it reads that from their
+ * events alone, so a snapshot can never charge it again, to any control plane (#5539). */
+function withoutSuggestions(m: SessionMeta, costUsd: number): number {
+  return m.promptSuggestionCostUsd ? Math.max(0, costUsd - m.promptSuggestionCostUsd) : costUsd;
 }
 
 /** Rewrites payloads for a peer whose history omits nothing, so every event keeps its sequence. */
@@ -5738,17 +5729,13 @@ export function metaToSnapshot(
     tokensOut: m.tokensOut,
     contextTokensUsed: m.contextTokensUsed,
     contextWindow: m.contextWindow,
-    costUsd: m.costUsd,
+    costUsd: withoutSuggestions(m, m.costUsd),
     // Registration precedes negotiation and is where a reconnect prices unseen usage, so it always
     // carries the entries; an older control plane ignores the field.
     ...(Array.isArray(m.ratePricedUsage) &&
         (controlPlaneProtocolVersion === null || runnerSupportsProtocol(controlPlaneProtocolVersion, "ratePricedSnapshotUsage"))
       ? { ratePricedUsage: m.ratePricedUsage,
-          ...(m.acknowledgedCostUsd === undefined ? {} : { acknowledgedCostUsd: m.acknowledgedCostUsd }) } : {}),
-    // Their price is in the same acknowledgement, which a restored control plane needs to charge it once.
-    ...(m.promptSuggestionTotals ? { promptSuggestionTotals: m.promptSuggestionTotals,
-      ...(m.acknowledgedCostUsd === undefined ? {} : { acknowledgedCostUsd: m.acknowledgedCostUsd }),
-      ...(m.acknowledgedSuggestionCostUsd === undefined ? {} : { acknowledgedSuggestionCostUsd: m.acknowledgedSuggestionCostUsd }) } : {}),
+          ...(m.acknowledgedCostUsd === undefined ? {} : { acknowledgedCostUsd: withoutSuggestions(m, m.acknowledgedCostUsd) }) } : {}),
     ...(m.costReconciliationRevision ? { costReconciliationRevision: m.costReconciliationRevision } : {}),
     ...(m.costReconciliationIdentity ? { costReconciliationIdentity: m.costReconciliationIdentity } : {}),
     ...(m.costReconciliationDeltaUsd !== undefined ? { costReconciliationDeltaUsd: m.costReconciliationDeltaUsd } : {}),

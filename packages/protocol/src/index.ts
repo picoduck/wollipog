@@ -7007,7 +7007,8 @@ export type SessionEventPayload =
       /** v448 (#5539): a suggested follow-up's own request, not a turn's. It counts toward totals only:
        * it changes no turn's figures or context use, and never by itself pauses a session or raises a
        * card. The runner reports it when the next turn starts or the session ends, so `at` says when it
-       * was spent. */
+       * was spent. This event is the only record of it: no snapshot total includes it, and the control
+       * plane counts each `at` of a session once, however often it reads the history. */
       promptSuggestion?: { at: number };
       /** Request-level pricing coordinates; token deltas alone cannot identify a context tier. */
       pricingContext?: { requestInputTokens?: number; serviceTier?: string };
@@ -9312,16 +9313,10 @@ export interface SessionSnapshot {
    * Absent from older runners, from negotiated snapshots to older control planes, and once a
    * session exceeds the key bound; the control plane then prices residuals from flat totals. */
   ratePricedUsage?: import("./rate-priced-usage.js").RatePricedUsageTotal[];
-  /** Protocol 448: what suggested follow-ups used without a provider-reported cost (#5539), part of the
-   * flat totals and never of `ratePricedUsage`. Runner and control plane both count it from the first
-   * one, so it is exact even where `ratePricedUsage` is absent, and none of it counts as unpriced. */
-  promptSuggestionTotals?: import("./rate-priced-usage.js").RatePricedUsageTotal[];
   /** Protocol 219: the last control-plane priced cost this runner applied to `costUsd`, sent with
-   * `ratePricedUsage` or `promptSuggestionTotals`. Cost growth beyond the control plane's ledger is provider cost unless the
+   * `ratePricedUsage`. Cost growth beyond the control plane's ledger is provider cost unless the
    * ledger fell below this acknowledgement, which already priced some rate-priced usage. */
   acknowledgedCostUsd?: number;
-  /** Protocol 448: how much of `acknowledgedCostUsd` priced `promptSuggestionTotals` (#5539). */
-  acknowledgedSuggestionCostUsd?: number;
   /** Protocol 197: SDK-computed cost retains estimate provenance during snapshot catch-up. */
   costIsEstimate?: true;
   /** Protocol 210: acknowledged cumulative adjustment, never inferred from scalar cost. */
@@ -11525,8 +11520,8 @@ export interface PricedSessionCostMessage {
   type: "priced_session_cost";
   sessionId: string;
   costUsd: number;
-  /** Protocol 448: the part of `costUsd` that suggested follow-ups without a provider cost make up
-   * (#5539). Absent means none. The runner returns it as `acknowledgedSuggestionCostUsd`. */
+  /** Protocol 448: the part of `costUsd` that suggested follow-ups cost (#5539); absent means none. The
+   * runner enforces a budget on the whole cost and leaves this part out of its snapshots. */
   promptSuggestionCostUsd?: number;
   /** Protocol 199: durable correction coordinate; older acknowledgements cannot undo it. */
   costReconciliationRevision?: number;

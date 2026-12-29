@@ -25416,7 +25416,7 @@ export class SessionsService {
           runnerId, sessionId, reason: supportsIdentity ? "correction_prefix_unavailable" : "runner_upgrade_required" }));
       }
     } else {
-      const promptSuggestionCostUsd = this.db.sessionSuggestionCostUsd(sessionId);
+      const promptSuggestionCostUsd = this.db.sessionSuggestionUsage(sessionId).costUsd;
       frame = { type: "priced_session_cost", sessionId, costUsd: this.db.sessionCostUsd(sessionId),
         ...(promptSuggestionCostUsd > 0 ? { promptSuggestionCostUsd } : {}) };
     }
@@ -26757,9 +26757,7 @@ export class SessionsService {
     const unsupportedCost = this.unsupportedCostReconciliation(runnerId, snapshot);
     const unacknowledgedRevision = snapshot.costReconciliationRevision ?? 0;
     snapshot = unsupportedCost ? { ...snapshot, costUsd: existing.costUsd } : normalizeReconciledSnapshot(this.db, snapshot);
-    const runtimeSnapshot = snapshot.costUsd < existing.costUsd
-      ? { ...snapshot, costUsd: existing.costUsd }
-      : snapshot;
+    const runtimeSnapshot = this.withoutCostDrop(existing, snapshot);
     const campaignBefore = this.runtimeCampaignBefore(existing, runtimeSnapshot, batch);
     if (this.archivedSessionRequiresStop(existing) && !isTerminal(snapshot.status) && !this.db.hasSessionStopIntent(snapshot.id)) {
       this.requestStop(existing, Date.now(), true);
@@ -26852,7 +26850,7 @@ export class SessionsService {
     // Cost reconciliation that can neither send a repair nor refuse the snapshot.
     if (reconciliationRevision(this.db, sessionId) !== 0 || latestReconciliationRepair(this.db, sessionId) ||
         !reconciliationSnapshotAvailable(this.db, snapshot)) return null;
-    const runtimeSnapshot = snapshot.costUsd < existing.costUsd ? { ...snapshot, costUsd: existing.costUsd } : snapshot;
+    const runtimeSnapshot = this.withoutCostDrop(existing, snapshot);
     const terminal = isTerminal(runtimeSnapshot.status);
     if (terminal) {
       // Ending for good already happened; nothing the end would revoke, abort or abandon remains.
@@ -26899,6 +26897,13 @@ export class SessionsService {
     if (failure) throw failure.error;
   }
 
+  /** A live snapshot never lowers a session's cost. Suggested follow-ups are in the session's and never in
+   * the snapshot's (#5539). */
+  private withoutCostDrop(existing: SessionView, snapshot: SessionSnapshot): SessionSnapshot {
+    const costUsd = existing.costUsd - this.db.sessionSuggestionUsage(existing.id).costUsd;
+    return snapshot.costUsd < costUsd ? { ...snapshot, costUsd } : snapshot;
+  }
+
   private runtimeCampaignBefore(existing: SessionView, runtimeSnapshot: SessionSnapshot, batch?: RunnerAttentionBatch): SessionView | null {
     const policyGateMayRunBeforeUpdate = runtimeSnapshot.status === "idle" || runtimeSnapshot.costUsd > existing.costUsd ||
       this.db.sessionCostUsd(existing.id) > existing.costUsd;
@@ -26906,7 +26911,7 @@ export class SessionsService {
     // A CP-owned budget can change between identical runner snapshots. Preserve the before-view
     // when this snapshot may park a new policy card, so its campaign receives the transition.
     const newPolicyAsk = repeated && existing.parentSessionId && policyGateMayRunBeforeUpdate &&
-      this.pendingPolicyAsk({ ...existing, status: runtimeSnapshot.status, costUsd: runtimeSnapshot.costUsd });
+      this.pendingPolicyAsk({ ...existing, status: runtimeSnapshot.status, costUsd: Math.max(existing.costUsd, runtimeSnapshot.costUsd) });
     return repeated && !newPolicyAsk ? null : this.campaignAttentionController(existing, batch);
   }
 
