@@ -1909,10 +1909,15 @@ export class BoxOrchestrator {
     }
     const deployIdentity = binaryDeployIdentity(local);
     const runnerPath = contentAddressedRunnerPath(local.sha256);
-    if (await this.remoteRunnerMatches(cfg, local.sha256)) {
-      if (!binaryIsCurrent(cfg.deployedVersion, deployIdentity)) {
+    const recordDeployment = () => {
+      if (!this.live(rt, epoch)) return;
+      if (reviewed) this.deps.db.setReviewedBoxDeployment(cfg.boxId, local.sha256, Date.now());
+      else if (!binaryIsCurrent(cfg.deployedVersion, deployIdentity)) {
         this.deps.db.setBoxDeployedVersion(cfg.boxId, deployIdentity, Date.now());
       }
+    };
+    if (await this.remoteRunnerMatches(cfg, local.sha256)) {
+      recordDeployment();
       return { kind: "verified", runnerPath, sha256: local.sha256 };
     }
     if (!this.live(rt, epoch)) return { kind: "verified", runnerPath, sha256: local.sha256 };
@@ -1930,7 +1935,7 @@ export class BoxOrchestrator {
     if (!await this.remoteRunnerMatches(cfg, local.sha256)) {
       throw new Error("the promoted managed runner failed remote SHA-256 attestation");
     }
-    this.deps.db.setBoxDeployedVersion(cfg.boxId, deployIdentity, Date.now());
+    recordDeployment();
     return { kind: "verified", runnerPath, sha256: local.sha256 };
   }
 

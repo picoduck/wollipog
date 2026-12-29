@@ -24,6 +24,7 @@ export function registerAntigravitySetupRoutes(
   db: ControlPlaneDb,
   hub: Hub,
   requestHuman: (req: FastifyRequest) => HumanPrincipal | null,
+  updating = new Set<string>(),
 ): void {
   const command = async (
     req: FastifyRequest,
@@ -46,6 +47,7 @@ export function registerAntigravitySetupRoutes(
       return reply.code(409).send(runnerCapabilityRequirementError(runner.protocolVersion, "antigravityManagedInstall", "Google Antigravity managed install"));
     }
     if (action === "install") {
+      if (updating.has(id)) return reply.code(409).send({ error: "A Machine update is in progress." });
       const managed = runner.antigravitySetup?.managedInstall;
       const offer = (req.body as { offerId?: unknown } | undefined)?.offerId;
       if (!managed?.available) return reply.code(409).send({ error: "Check Antigravity setup before installing." });
@@ -65,12 +67,15 @@ export function registerAntigravitySetupRoutes(
     }
     const requestId = `antigravity_setup_${randomUUID()}`;
     let result;
+    if (action === "install") updating.add(id);
     try {
       result = await hub.requestFromRunner(id, requestId, {
         type: "antigravity_setup", requestId, runnerId: id, action, ...extra,
       });
     } catch (error) {
       return reply.code(504).send({ error: (error as Error).message });
+    } finally {
+      if (action === "install") updating.delete(id);
     }
     if (result.type !== "antigravity_setup_result") return reply.code(502).send({ error: "unexpected runner reply" });
     const setup = validAntigravitySetupView(result.setup) ? result.setup : undefined;

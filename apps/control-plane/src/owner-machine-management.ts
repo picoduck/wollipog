@@ -13,7 +13,7 @@ import { failureBody } from "./capability-refusal.js";
 import { projectName, requestedAccessScope, accessScopeOwnerFromQuery, accessScopeTransitionError, accessScopePreviewForPrincipal } from "./project-management-validation.js";
 
 /** Machine/Workspace application services shared by owner HTTP and Assistant transports. */
-export function createOwnerMachineManagement(db: ControlPlaneDb, hub: Hub, svc: SessionsService) {
+export function createOwnerMachineManagement(db: ControlPlaneDb, hub: Hub, svc: SessionsService, updating = new Set<string>()) {
   const management = new OwnerManagement();
   const define = (method: string, path: string, handler: OwnerManagementHandler) => {
     management.define(method, path, (req, reply) => {
@@ -108,7 +108,6 @@ export function createOwnerMachineManagement(db: ControlPlaneDb, hub: Hub, svc: 
     if (boxId) hub.boxChanged(boxId);
     return {ok: true};
   });
-  const updating = new Set<string>();
   define("POST", "/api/runners/:id/harness-update", async (req, reply) => {
     const { id } = req.params as { id: string };
     if (req.entryPoint !== "dashboard" || !db.canManageRunner(req.principal, id)) {
@@ -130,7 +129,9 @@ export function createOwnerMachineManagement(db: ControlPlaneDb, hub: Hub, svc: 
     if (hasHarnessWork(db.listSessions({ includeArchived: true }), id)) {
       return reply.code(409).send({ error: "Wait for active work to finish, then retry." });
     }
-    if (updating.has(id)) return reply.code(409).send({ error: "A harness update is in progress." });
+    if (updating.has(id) || runner.antigravitySetup?.managedInstall?.operation?.status === "running") {
+      return reply.code(409).send({ error: "A Machine update is in progress." });
+    }
     updating.add(id);
     const requestId = randomUUID();
     try {

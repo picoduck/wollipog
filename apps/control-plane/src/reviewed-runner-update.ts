@@ -12,10 +12,11 @@ const route = "/api/boxes/:id/reviewed-update";
 
 export function registerReviewedRunnerUpdate(app: FastifyInstance, deps: {
   db: ControlPlaneDb;
+  pendingInstallations: Set<string>;
   orchestrator: Pick<BoxOrchestrator, "prepareRunnerUpdate" | "startPreparedRunnerUpdate">;
   requestHuman(req: FastifyRequest): HumanPrincipal | null;
 }) {
-  const { db, orchestrator } = deps;
+  const { db, orchestrator, pendingInstallations } = deps;
   app.post(route, async (req, reply) => {
     const id = (req.params as { id: string }).id;
     const body = (req.body ?? {}) as Record<string, unknown>;
@@ -32,7 +33,7 @@ export function registerReviewedRunnerUpdate(app: FastifyInstance, deps: {
     if (!user) return reply.code(403).send({ error: "Admin access is required." });
     const idle = () => {
       const box = db.getBox(id);
-      if (!box || box.runnerId !== body.runnerId || box.status !== "online" ||
+      if (!box || box.runnerId !== body.runnerId || box.status !== "online" || pendingInstallations.has(box.runnerId) ||
           box.deployedVersion !== body.from || db.boxHasPendingLegacyDataAdoption(id)) return false;
       const runner = db.getRunner(box.runnerId);
       return runner?.status === "online" && runner.version === body.version &&
@@ -59,8 +60,14 @@ export function registerReviewedRunnerUpdate(app: FastifyInstance, deps: {
     if (!Object.entries(target).every(([key, value]) => expected?.[key] === value)) {
       return reply.code(409).send({ error: "The runner build changed. Review updates again." });
     }
-    const status = await orchestrator.startPreparedRunnerUpdate(prepared);
-    if (status !== "started") return reply.code(409).send({ error: "Could not start this deployment. Check Connections." });
-    return { status, target };
+    const runnerId = body.runnerId as string;
+    pendingInstallations.add(runnerId);
+    try {
+      const status = await orchestrator.startPreparedRunnerUpdate(prepared);
+      if (status !== "started") return reply.code(409).send({ error: "Could not start this deployment. Check Connections." });
+      return { status, target };
+    } finally {
+      pendingInstallations.delete(runnerId);
+    }
   });
 }

@@ -949,6 +949,18 @@ test("a coordinated restart reattaches the attested SSH build and refuses a chan
   const approved = { ...runtime, reviewed: { triple, sha256: digest, source: "staged" } };
   await assert.rejects(replacement.ensureBinary(cfg, triple, approved, 1), /build changed/);
   assert.equal(lookups, 1);
+  // The process may exit after promoting a reviewed build, before registration.
+  const next = "b".repeat(64);
+  const reviewed = { ...runtime, reviewed: { triple, sha256: next, source: "staged" } };
+  let promoted = false;
+  replacement.runCmd = async command => { if (command === "scp") promoted = true; };
+  replacement.remoteRunnerMatches = async (_, sha) => promoted && sha === next;
+  assert.equal((await replacement.ensureBinary(cfg, triple, reviewed, 1)).sha256, next);
+  const restarted = adoptionOrchestrator(db) as unknown as BinaryHarness;
+  restarted.remoteRunnerMatches = async (_, sha) => sha === next;
+  const fresh = db.getBoxConfig(cfg.boxId)!;
+  assert.equal(fresh.deployedVersion, next.slice(0, 16));
+  assert.equal((await restarted.ensureBinary(fresh, triple, runtime, 1)).sha256, next);
   db.close();
 });
 

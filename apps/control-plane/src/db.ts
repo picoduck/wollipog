@@ -16858,6 +16858,15 @@ export class ControlPlaneDb {
     this.stmt("UPDATE boxes SET deployed_version=?, updated_at=? WHERE box_id=?").run(version, now, boxId);
   }
 
+  /** Rehydrate may run between SSH promotion and registration. It must see
+   * either the old deployment and hold or the newly attested pair. */
+  setReviewedBoxDeployment(boxId: string, digest: string, now: number): void {
+    this.atomic(() => {
+      this.setBoxDeployedVersion(boxId, digest.slice(0, 16), now);
+      this.holdDesktopRunner(boxId, digest);
+    });
+  }
+
   setBoxTriple(boxId: string, triple: string, now: number): void {
     this.stmt("UPDATE boxes SET triple=?, updated_at=? WHERE box_id=?").run(triple, now, boxId);
   }

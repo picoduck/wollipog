@@ -1,6 +1,7 @@
 import {
-  ANTIGRAVITY_AGENT_ID, antigravityVersionNewer, runnerSupportsProtocol, type AgentDefinition, type RunnerView,
+  ANTIGRAVITY_AGENT_ID, PROTOCOL_VERSION, antigravityVersionNewer, runnerSupportsProtocol, type AgentDefinition, type RunnerView,
 } from "@wollipog/protocol";
+import type { RunnerUpdateTarget } from "./api.js";
 import { agentDisplayName, harnessUpdateLabel } from "./agent-presentation.js";
 import { antigravitySetupPresentation, antigravitySetupVisible, antigravitySignInRunning } from "./antigravity-setup.js";
 import { machineAgentGroups } from "./machine-agents.js";
@@ -33,8 +34,18 @@ export interface UpdateEntry {
   agent?: AgentDefinition;
 }
 
+export interface BuildCheck {
+  target?: RunnerUpdateTarget;
+  error?: string;
+}
+
+export function buildSource(target: RunnerUpdateTarget) {
+  return [target.source === "staged" ? "Staged Build" : "Release Cache", target.triple, target.sha256.slice(0, 16)].join(" · ");
+}
+
 /** A runner report is a snapshot. Keep its versions on reconnect but never act on stale offers. */
-export function machineUpdates(machine: MachineListEntry, connected: boolean, active: boolean, bundled: boolean, admin: boolean) {
+export function machineUpdates(machine: MachineListEntry, connected: boolean, active: boolean, bundled: boolean, admin: boolean,
+  checks?: ReadonlyMap<string, BuildCheck>, idle = false) {
   const { runner, box } = machine;
   const online = connected && machine.online && (!box || box.status === "online");
   const manageable = online && runner?.canManage === true;
@@ -42,18 +53,33 @@ export function machineUpdates(machine: MachineListEntry, connected: boolean, ac
   // Machine access. Antigravity setup is also available to scoped Machine managers.
   const canRediscover = manageable && admin;
   const old = runnerOutdated(runner?.protocolVersion);
+  // Even parked sessions block the SSH lifecycle. They do not hold an active
+  // provider process, so harness-only updates remain available.
+  const idleSSH = !!box && idle;
+  const runnerBlock = bundled ? "Included with the desktop app." : !box ? "Managed externally. Use the original installer."
+    : !canRediscover ? online ? "Check the SSH connection and admin access." : "Machine offline."
+    : idleSSH ? "SSH restarts require all sessions to finish, including idle sessions."
+    : active || runner?.antigravitySetup?.managedInstall?.operation?.status === "running" ? "Finish active work first."
+    : !runner?.version || runner.protocolVersion == null ? "Check the installed runner version."
+    : runner.protocolVersion > PROTOCOL_VERSION ? "The runner uses a newer protocol." : "";
+  const buildKey = !runnerBlock && box && runner ? JSON.stringify([machine.runnerId, box.boxId, box.createdAt,
+    box.sshTarget, box.deployedVersion, runner.connectedAt, runner.version, runner.protocolVersion]) : undefined;
+  const check = buildKey ? checks?.get(buildKey) : undefined;
+  const target = check?.target;
   const runnerEntry: UpdateEntry = {
     id: "runner", name: machine.name, installed: runner?.version,
+    available: target?.releaseTag,
     source: bundled ? "Bundled Runner" : box ? "Managed SSH Runner" : "External Runner",
     status: !connected ? "Disconnected" : box?.status === "failed" ? "Connection Failed"
       : box?.status === "deploying" || box?.status === "bootstrapping" ? "Connecting"
       : !online ? "Offline" : old ? "Update Required" : runner?.protocolVersion == null ? "Compatibility Unknown"
-      : bundled ? "Included with Desktop" : box ? "Compatible" : "Managed Externally",
-    guidance: bundled ? "Updates with the desktop app." : box
+      : bundled ? "Included with Desktop" : target ? "Update Available" : check?.error ? "Check Failed"
+      : box ? "Compatible" : "Managed Externally",
+    guidance: target ? buildSource(target) : check?.error ?? (bundled ? "Updates with the desktop app." : box
       ? old && active ? "Updating the runner may interrupt active sessions." : "Review runner compatibility in Connections."
-      : "Use the original installer and restart the runner after work finishes.",
-    attention: old || !online || runner?.protocolVersion == null || !!box?.lastError || machine.readinessNeedsAttention,
-    actionable: old && canRediscover && !!box && !bundled,
+      : "Use the original installer and restart the runner after work finishes."),
+    attention: old || !!check?.error || !online || runner?.protocolVersion == null || !!box?.lastError || machine.readinessNeedsAttention,
+    actionable: !!target,
   };
   const harnesses: UpdateEntry[] = [];
   if (runner) {
@@ -119,5 +145,6 @@ export function machineUpdates(machine: MachineListEntry, connected: boolean, ac
       });
     }
   }
-  return { machine, runnerEntry, harnesses, manageable, canRediscover, active, bundled };
+  const reviewRunner = !!target || (old && canRediscover && !!box && !bundled);
+  return { machine, runnerEntry, harnesses, manageable, canRediscover, active, bundled, runnerBlock, buildKey, reviewRunner, idleSSH };
 }

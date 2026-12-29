@@ -13,6 +13,7 @@ export function updateMachines(base: RunnerView, mode: string | null): RunnerVie
     : { releaseManager: "codex_npm", offerId: "a".repeat(64) });
   const studio: RunnerView = { ...base, runnerId: "studio-1", version: "0.29.0", displayName: "Design Studio",
     canManage: true, agentsRefreshed: true, agents: [codex] };
+  if (mode === "runner-only") return [{ ...studio, runnerId: "studio-2", displayName: "Build Lab", agents: [] }];
   if (mode === "parked" || mode === "resident") {
     const used = mode === "parked" ? 0 : 1;
     studio.capacity = {

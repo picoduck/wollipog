@@ -3383,13 +3383,13 @@ button.status { cursor: pointer; }
   justify-content: space-between;
   gap: var(--space-2);
 }
-.batch-overview > .batch-actions { margin-block: 0; }
+.batch-overview > .batch-actions { margin: 0; }
 .batch-actions {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: var(--space-2) var(--space-3);
-  margin-block: var(--space-3);
+  margin: var(--space-3) 0;
 }
 .updates-page .checkbox { min-height: var(--control-h); min-width: var(--control-h); }
 .updates-page .checkbox-mark > input:not(:checked) { border-color: var(--text-dim); }

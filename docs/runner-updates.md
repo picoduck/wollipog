@@ -6,7 +6,9 @@ Open **Updates** and choose **Choose Updates**. Start with all eligible installa
 the selection by Machine, category or individual installation. **Review Selected** shows the
 versions, sources, restart impact and reasons for skipping other installations. **Defer Restarts**
 lets you continue with harnesses alone. **Update Selected** checks each offer again as it runs.
-Finish active work first. Bulk updates never confirm an interruption.
+Finish active work first. SSH restarts also require idle sessions to finish. Bulk updates never
+confirm an interruption. **Check for Updates** and **Choose Updates** look for SSH builds even on
+compatible Machines. Confirmed builds appear in **Available** and the navigation count.
 
 You can leave the page and return to **Updates** to see results. The same viewer on this device
 can recover progress for this instance after a disconnect or restart. **Retry Outstanding** checks

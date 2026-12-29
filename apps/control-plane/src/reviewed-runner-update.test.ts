@@ -18,7 +18,9 @@ test("SSH review cannot install, and install revalidates the exact artifact, per
   const box = { runnerId, status: "online", deployedVersion: "d".repeat(16) };
   const candidate = { status: "ready" as const, source: "staged" as const, sha256: "e".repeat(64),
     expectedVersion: "e".repeat(16), triple: "x86_64-unknown-linux-gnu", boxId: "box", startEpoch: 1 };
+  const pendingInstallations = new Set<string>();
   registerReviewedRunnerUpdate(app, {
+    pendingInstallations,
     db: {
       canManageRunner: () => canManage,
       getBox: () => box,
@@ -31,6 +33,7 @@ test("SSH review cannot install, and install revalidates the exact artifact, per
     orchestrator: {
       prepareRunnerUpdate: async () => { duringLookup(); return candidate; },
       startPreparedRunnerUpdate: async reviewed => {
+        assert.ok(pendingInstallations.has(runnerId));
         assert.deepEqual(reviewed, candidate);
         starts++;
         return "started";
@@ -58,6 +61,9 @@ test("SSH review cannot install, and install revalidates the exact artifact, per
   assert.equal(conflict.statusCode, 409);
   assert.doesNotMatch(conflict.body, /hidden/);
   busy = false;
+  duringLookup = () => { pendingInstallations.add(runnerId); };
+  assert.equal((await send("install", target)).statusCode, 409);
+  pendingInstallations.clear();
   duringLookup = () => { box.deployedVersion = "a".repeat(16); };
   assert.equal((await send("install", target)).statusCode, 409);
   assert.equal(starts, 0);
@@ -65,4 +71,5 @@ test("SSH review cannot install, and install revalidates the exact artifact, per
   duringLookup = () => {};
   assert.equal((await send("install", target)).json().status, "started");
   assert.equal(starts, 1);
+  assert.equal(pendingInstallations.size, 0);
 });

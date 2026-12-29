@@ -6,6 +6,7 @@ import { useInstances } from "../instances-context.js";
 import { useStoreActions } from "../store.js";
 import type { UpdateEntry } from "../update-inventory.js";
 import { UpdateWorkflow } from "./UpdateWorkflow.js";
+import { checkRunnerBuilds } from "../coordinated-updates.js";
 import type { ShellInventory } from "../use-update-inventory.js";
 import { DesktopUpdates, updateBlockState, useServerVersion } from "./AboutSettingsPanel.js";
 import { BusyButton } from "./ui/BusyButton.js";
@@ -53,6 +54,7 @@ export function UpdatesView({ inventory }: { inventory: ShellInventory }) {
     if (desktop.status?.checksAllowed) desktop.check();
     // Rediscovery requests are acknowledgements. Only the live Machine report replaces a result.
     const errors = new Set<string>();
+    const builds = checkRunnerBuilds(inventory, api);
     for (const { machine, manageable, canRediscover } of machines) {
       if (!manageable) continue;
       try {
@@ -65,6 +67,7 @@ export function UpdatesView({ inventory }: { inventory: ShellInventory }) {
         errors.add(machine.runnerId);
       }
     }
+    await builds;
     setFailed([...errors]);
     setChecking(false);
   };
@@ -120,9 +123,9 @@ export function UpdatesView({ inventory }: { inventory: ShellInventory }) {
       }>
         {showDesktop && <DesktopUpdates update={desktop} title="Desktop App" />}
         {visible(server) && <Entry entry={server} />}
-        {runners.map(({ machine, runnerEntry }) => (
+        {runners.map(({ machine, runnerEntry, reviewRunner }) => (
           <Entry key={machine.runnerId} entry={runnerEntry}>
-            {openMachine(machine.runnerId, runnerEntry.actionable ? "Review Update" : "View Machine")}
+            {openMachine(machine.runnerId, reviewRunner ? "Review Update" : "View Machine")}
           </Entry>
         ))}
       </SettingsGroup>}

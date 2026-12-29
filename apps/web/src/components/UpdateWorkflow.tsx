@@ -1,7 +1,7 @@
 import React, { useLayoutEffect, useState, type ReactNode } from "react";
 import { useApi } from "../api-context.js";
 import {
-  machineLabel, outstanding, prepareChoices, reconcile, runUpdates, stillOffered, updateHistory,
+  machineLabel, outstanding, prepareChoices, reconcile, runUpdates, selectUpdates, stillOffered, updateHistory,
   type UpdateChoice, type UpdateResult,
 } from "../coordinated-updates.js";
 import type { ShellInventory } from "../use-update-inventory.js";
@@ -18,7 +18,7 @@ const categories = {
 };
 
 function Versions({ item }: { item: UpdateChoice | UpdateResult }) {
-  return <span>{item.from || "Unknown version"}{item.to && item.to !== item.from && <> → {item.to}</>}</span>;
+  return <span>{item.from || "Unknown version"}{item.to && item.to !== item.from && <> to {item.to}</>}</span>;
 }
 
 function ChoiceRow({ choice, children, skipped }: { choice: UpdateChoice; children?: ReactNode; skipped?: boolean }) {
@@ -63,6 +63,7 @@ function Summary({ rows, inventory }: { rows: UpdateResult[]; inventory: ShellIn
 
 interface Plan {
   connection: ShellInventory["batch"]["connection"];
+  foundBuild: boolean;
   choices: UpdateChoice[];
   selected: Set<string>;
   previous: UpdateResult[];
@@ -105,11 +106,11 @@ export function UpdateWorkflow({ inventory, children, checking, controls, versio
     try {
       const choices = await prepareChoices(inventory, api, version);
       if (!read()) return;
-      const outstandingIds = new Set(previous.filter(outstanding).map(row => row.id));
-      const selected = choices.filter(choice => choice.install && (!previous.length || outstandingIds.has(choice.id)));
-      setPlan({ connection: inventory.batch.connection,
-        choices: choices.filter(choice => !previous.some(r => r.state === "Verified" && r.id === choice.id)),
-        selected: new Set(selected.map(item => item.id)), previous, reviewing: false });
+      const next = selectUpdates(choices, previous, checkBuilds && !!previous.length);
+      setPlan({ ...next, connection: inventory.batch.connection,
+        foundBuild: choices.some(choice => choice.install?.kind === "runner" &&
+          !inventory.machines.find(group => group.machine.runnerId === choice.runnerId)?.runnerEntry.actionable),
+        reviewing: false });
     } catch {
       setError("Couldn’t prepare updates. Check your connection and try again.");
     } finally { setPreparing(false); }
@@ -189,12 +190,14 @@ export function UpdateWorkflow({ inventory, children, checking, controls, versio
   return <section className="page wide updates-page" aria-labelledby="page-title">
     <PageHeader title="Updates" />
     <div className="inventory-summary" role="status">
-      <strong>{reviewing ? "Review Updates" : previous.length ? "Retry Updates" : "Choose Updates"}</strong>
+      <strong>{reviewing ? "Review Updates" : previous.length && checkBuilds ? "Check Runner Builds" : previous.length ? "Retry Updates" : "Choose Updates"}</strong>
       <p>{included.length} selected · {skipped.length} skipped · {restarting.length} requiring a restart</p>
+      {!reviewing && plan.foundBuild && <p>Checking the server found additional runner updates.</p>}
       {reviewing && <p>Active work blocks installation. Skipped items and manual steps are listed below.</p>}
       {reviewing && restarting.some(c => c.kind === "desktop") && restarting.length > 1 &&
         <p>After the app restarts, return here to review runner builds from the updated server.</p>}
-      {previous.length > 0 && <p>Verified installations are excluded. Review current versions and sources before retrying.</p>}
+      {previous.length > 0 && <p>{checkBuilds ? "Review the builds offered by the updated server. Already verified builds are excluded."
+        : "Verified installations are excluded. Review current versions and sources before retrying."}</p>}
       {stale && <p>Availability changed. Deselect affected updates or cancel and check again.</p>}
     </div>
     <div className="batch-actions">

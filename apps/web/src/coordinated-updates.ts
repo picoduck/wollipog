@@ -1,10 +1,11 @@
-import { PROTOCOL_VERSION } from "@wollipog/protocol";
+import type { BuildCheck } from "./update-inventory.js";
 import { ApiError, type ApiClient, type RunnerUpdateTarget } from "./api.js";
 import { installReviewedDesktopUpdate, updateCheckMatchesStatus } from "./desktop-updates.js";
 import { loadInstanceStorageValue, removeInstanceStorageValue, saveInstanceStorageValue } from "./instance-storage.js";
-import type { UpdateInventory } from "./use-update-inventory.js";
+import type { ShellInventory, UpdateInventory } from "./use-update-inventory.js";
 
 type Group = UpdateInventory["machines"][number];
+type BuildInventory = UpdateInventory & Partial<Pick<ShellInventory, "beginBuildCheck">>;
 type Requests = Pick<ApiClient, "updateHarness" | "installAntigravity" | "reviewedRunnerUpdate">;
 type Kind = "desktop" | "runner" | "harness" | "antigravity";
 type State = "Queued" | "Installing" | "Verified" | "Skipped" | "Failed" | "Unverified" | "Deferred";
@@ -25,7 +26,7 @@ export interface UpdateResult {
 
 type Install =
   | { kind: "desktop"; version: string; prereleaseUpdates: boolean; releaseUrl: string }
-  | { kind: "runner"; boxId: string; from: string | null; version: string; target: RunnerUpdateTarget }
+  | { kind: "runner"; boxId: string; buildKey: string; from: string | null; version: string; target: RunnerUpdateTarget }
   | { kind: "harness"; agentId: string; installationId: string; offerId: string }
   | { kind: "antigravity"; offerId: string };
 
@@ -57,12 +58,14 @@ function desktopChoice(inventory: UpdateInventory): UpdateChoice {
   const status = desktop.status;
   const check = status?.lastCheck;
   const to = check?.state === "available" ? check.version : "";
-  const blocked = machines.some(g => (g.bundled || !!g.machine.box) && g.active);
+  const blocked = machines.some(g => ((g.bundled || !!g.machine.box) && g.active) ||
+    g.machine.runner?.antigravitySetup?.managedInstall?.operation?.status === "running");
   const reason = !desktop.desktop ? "The deployment owner updates the web app and server."
     : !status?.checksAllowed || desktop.failure?.action === "check" ? "Check the desktop update settings."
     : !to ? check ? "Up to date." : "Check for updates first."
     : !status.reviewedInstall || status.install.mode !== "inPlace" ? "Update manually from About."
     : desktop.checking || desktop.installing || desktop.savingPrerelease ? "An update or check is in progress."
+    : local && machines.some(g => g.idleSSH) ? "SSH restarts require all sessions to finish, including idle sessions."
     : local && blocked ? "Finish work on local and SSH Machines before restarting." : "";
   const install = !reason && status && check?.state === "available" && updateCheckMatchesStatus(check, status)
     ? { kind: "desktop" as const, version: to, releaseUrl: check.releaseUrl, prereleaseUpdates: !!status.prereleaseUpdates } : undefined;
@@ -75,26 +78,17 @@ function desktopChoice(inventory: UpdateInventory): UpdateChoice {
       reason || "The release channel changed. Check again." };
 }
 
-function runnerBlock({ machine, canRediscover, active, bundled }: Group) {
-  const { box, runner } = machine;
-  return bundled ? "Included with the desktop app." : !box ? "Managed externally. Use the original installer."
-    : !canRediscover ? machine.online ? "Check the SSH connection and admin access." : "Machine offline."
-    : active || runner?.antigravitySetup?.managedInstall?.operation?.status === "running" ? "Finish active work first."
-    : !runner?.version || runner.protocolVersion == null ? "Check the installed runner version."
-    : runner.protocolVersion > PROTOCOL_VERSION ? "The runner uses a newer protocol." : "";
-}
-
 function runnerChoice(group: Group, target?: RunnerUpdateTarget): UpdateChoice {
   const { machine, runnerEntry } = group;
   const { runnerId, name, box, runner } = machine;
   const from = runner?.version ?? "";
-  const reason = runnerBlock(group);
-  const install = !reason && box && target ? { kind: "runner" as const, boxId: box.boxId,
+  const reason = group.runnerBlock;
+  const install = group.buildKey && box && target ? { kind: "runner" as const, boxId: box.boxId, buildKey: group.buildKey,
     from: box.deployedVersion ?? null, version: from, target } : undefined;
   return { kind: "runner", name: runnerEntry.source, id: JSON.stringify([runnerId, "runner"]), runnerId,
     machine: name, from, to: target?.releaseTag ?? "", digest: target?.sha256, install,
     source: target ? [target.source === "staged" ? "Staged Build" : "Release Cache", target.triple,
-      (box?.deployedVersion ?? "Unknown build") + " → " + target.sha256.slice(0, 16)].join(" · ") : "",
+      (box?.deployedVersion ?? "Unknown build") + " to " + target.sha256.slice(0, 16)].join(" · ") : "",
     detail: reason || "Restarts this runner and checks its connection and harnesses." };
 }
 
@@ -130,24 +124,35 @@ export function machineLabel(inventory: UpdateInventory, id: string) {
 
 /** Resolve the controlling instance's actual binary, including same-version rebuilds.
  * An older server cannot interpret review as an ordinary update. */
-export async function prepareChoices(inventory: UpdateInventory, api: Requests, serverVersion?: string | null): Promise<UpdateChoice[]> {
-  const groups = await Promise.all(inventory.machines.map(async group => {
-    const machine = group.machine;
-    let runner = runnerChoice(group);
-    if (machine.box && !runnerBlock(group)) {
-      try {
-        const offer = await api.reviewedRunnerUpdate(machine.box.boxId, {
-          action: "review", runnerId: machine.runnerId, from: machine.box.deployedVersion ?? null, version: runner.from,
-        });
-        if (offer.status === "ready" && /^[a-f0-9]{64}$/.test(offer.target.sha256)) runner = runnerChoice(group, offer.target);
-        else runner.detail = "This runner already has the current build.";
-      } catch (error) {
-        runner.detail = error instanceof ApiError && error.status === 409 ? "Finish active work and check the Machine."
-          : "Build unavailable. Check Connections and the server version.";
-      }
+export async function checkRunnerBuilds(inventory: BuildInventory, api: Requests) {
+  const record = inventory.beginBuildCheck?.();
+  const reports = new Map<string, BuildCheck>();
+  await Promise.all(inventory.machines.map(async ({ machine, buildKey }) => {
+    if (!buildKey || !machine.box || !machine.runner?.version) return;
+    try {
+      const offer = await api.reviewedRunnerUpdate(machine.box.boxId, {
+        action: "review", runnerId: machine.runnerId, from: machine.box.deployedVersion ?? null, version: machine.runner.version,
+      });
+      if (offer.status === "already_current") reports.set(buildKey, {});
+      else if (offer.status === "ready" && /^[a-f0-9]{64}$/.test(offer.target.sha256)) reports.set(buildKey, { target: offer.target });
+      else reports.set(buildKey, { error: "Build unavailable. Check the server version." });
+    } catch (error) {
+      reports.set(buildKey, { error: error instanceof ApiError && error.status === 409
+        ? "Check the Machine and finish all SSH sessions, including idle sessions." : "Build unavailable. Check Connections and the server version." });
     }
-    return [runner, ...harnessChoices(group)];
   }));
+  record?.(reports);
+  return reports;
+}
+
+export async function prepareChoices(inventory: BuildInventory, api: Requests, serverVersion?: string | null): Promise<UpdateChoice[]> {
+  const reports = await checkRunnerBuilds(inventory, api);
+  const groups = inventory.machines.map(group => {
+    const report = group.buildKey ? reports.get(group.buildKey) : undefined;
+    const runner = runnerChoice(group, report?.target);
+    if (report && !report.target) runner.detail = report.error ?? "This runner already has the current build.";
+    return [runner, ...harnessChoices(group)];
+  });
   const desktop = desktopChoice(inventory);
   if (!inventory.desktop.desktop) desktop.from = serverVersion ?? "";
   return [desktop, ...groups.flat()].map(choice => choice.runnerId
@@ -271,13 +276,27 @@ async function apply(choice: UpdateChoice, row: UpdateResult, api: Requests, rea
     }
   } catch (error) {
     if (install.kind !== "desktop" && (!(error instanceof ApiError) || error.status >= 500)) return unknown;
-    return { state: "Failed", detail: install.kind === "desktop" ? "Check local and SSH Machines and review the release again."
+    return { state: "Failed", detail: install.kind === "desktop" ? "Check local work, idle SSH sessions and the release before retrying."
       : "Check permissions, active work and release availability before retrying." };
   }
 }
 
 export function outstanding(row: UpdateResult) {
   return row.state !== "Verified" && row.state !== "Skipped";
+}
+
+/** A previous controller can have verified the same Machine, or found it
+ * current, without ever having offered the new controller's runner digest. */
+export function selectUpdates(choices: UpdateChoice[], receipts: UpdateResult[], checkBuilds: boolean) {
+  const newBuilds = new Set(choices.filter(choice => checkBuilds && choice.install?.kind === "runner" &&
+    !receipts.some(row => row.id === choice.id && row.state === "Verified" && row.digest === choice.digest))
+    .map(choice => choice.id));
+  const previous = receipts.filter(row => row.state !== "Verified" || !newBuilds.has(row.id));
+  const remaining = choices.filter(choice => !previous.some(row => row.id === choice.id && row.state === "Verified"));
+  const retry = new Set(previous.filter(outstanding).map(row => row.id));
+  const selected = new Set(remaining.filter(choice => choice.install &&
+    (!receipts.length || retry.has(choice.id) || newBuilds.has(choice.id))).map(choice => choice.id));
+  return { choices: remaining, selected, previous };
 }
 
 export async function runUpdates(options: {

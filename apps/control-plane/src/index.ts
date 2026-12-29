@@ -2488,9 +2488,13 @@ app.get("/api/compatibility", async () => ({
   spawnApprovalAbandonmentMs: SPAWN_APPROVAL_ABANDONMENT_MS,
 }));
 
+// During installation there may be no operation report or session yet.
+const pendingInstallations = new Set<string>();
 registerManagedDesktopRoutes(app, MANAGED_DESKTOP_IDENTITY, {
   trustedLoopback,
-  prepareRestart: () => orchestrator.prepareDesktopRestart(),
+  prepareRestart: () => !pendingInstallations.size &&
+    !db.listRunners().some(r => r.status === "online" && r.antigravitySetup?.managedInstall?.operation?.status === "running") &&
+    orchestrator.prepareDesktopRestart(),
   sessionsForRunner: (runnerId) => managedDesktopSessionsForRunner(
     (options) => db.listSessions(options),
     runnerId,
@@ -3211,7 +3215,7 @@ app.delete("/api/runners/:id/provider-logins/:operationId", async (req, reply) =
   }
 });
 
-registerAntigravitySetupRoutes(app, db, hub, requestHuman);
+registerAntigravitySetupRoutes(app, db, hub, requestHuman, pendingInstallations);
 
 app.delete("/api/runners/:id/provider-accounts/:accountId", async (req, reply) => {
   const { id, accountId } = req.params as { id: string; accountId: string };
@@ -3292,7 +3296,7 @@ app.post("/api/runners/:id/acp-registry/:agentId/approval", async (req, reply) =
 
 const ownerRunnerManagement = createOwnerRunnerManagement(db, hub);
 ownerRunnerManagement.registerHttp(app, requestHuman);
-const ownerMachineManagement = createOwnerMachineManagement(db, hub, svc);
+const ownerMachineManagement = createOwnerMachineManagement(db, hub, svc, pendingInstallations);
 // This read retains its existing human/agent HTTP principal projection below.
 ownerMachineManagement.registerHttp(app, requestHuman, 403, ["GET /api/runners/:id/provider-account-selection", "POST /api/assistant-connections/installation"]);
 
@@ -3814,7 +3818,7 @@ app.post("/api/boxes", async (req, reply) => {
 });
 
 registerBoxLegacyAdoptionRoute(app, { db, orchestrator, requestHuman });
-registerReviewedRunnerUpdate(app, { db, orchestrator, requestHuman });
+registerReviewedRunnerUpdate(app, { db, orchestrator, requestHuman, pendingInstallations });
 registerProviderProfileRoutes(app, { db, hub, requestHuman });
 
 app.post("/api/boxes/:id/reconnect", async (req, reply) => {
