@@ -4348,9 +4348,11 @@ These trade-offs are deliberate. Keep them in mind when a screen seems to argue 
     choosing one, and Enter or Space chooses, as in the menu it replaced. Every choice is a live
     configuration request and a model change resets the effort, so arrowing past a model must not
     choose it. The segmented Context Window keeps §10.2's arrows-select behavior.
-    Below 360px, the open composer's model chip drops its mark and chevron to keep at least
+    Below 390px, the open composer's bar uses 8px of each side inset to accommodate wider system
+    fonts. The input keeps its inset, and touch hit areas stay inside the card. Below 360px, the
+    model chip also drops its mark and chevron to keep at least
     four name characters and an ellipsis readable. Effort stays visible without Plan. With Plan,
-    the toggle keeps its text and drops its icon, and the model chip gives its horizontal padding
-    to the name. The accessible name keeps the full model, context size and effort; all settings
+    the toggle keeps its text and drops its icon, and the model chip reduces its horizontal padding
+    to 4px. The accessible name keeps the full model, context size and effort; all settings
     remain in Model Settings. The idle capsule and full-width suggestion recipe (§11.5) keep
     their existing layout. At 390px and wider the bar is unchanged.
