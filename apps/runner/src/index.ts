@@ -2017,6 +2017,7 @@ function sendUp(msg: RunnerToControlPlane): void {
   // Google Antigravity setup frames are connection-local too (#4780): registration republishes the
   // current setup, so a buffered copy could only reach an older peer or overwrite a newer report.
   const ephemeral = (msg.type === "agent_control_credential" && !!msg.recovery) ||
+    msg.type === "idle_harness_update_ready" ||
     msg.type === "inspect_provider_authentication_result" ||
     msg.type === "antigravity_setup_updated" || msg.type === "antigravity_setup_result";
   if (ws && ws.readyState === WebSocket.OPEN && registered) {
@@ -2625,6 +2626,21 @@ const DISCOVERY_REFRESH_MS = 5 * 60_000;
 let discoveryTimer: ReturnType<typeof setInterval> | null = null;
 const npmRecovery = new NpmRecovery({ dataDir: config.dataDir, ownerHash: dataDirLease.ownerHash, runnerId: config.runnerId, log });
 const harnessUpdater = new HarnessUpdater(npmRecovery);
+// Just one updater can be active. A late or replayed response can't authorize another attempt.
+let pendingActivation: { requestId: string; finish: (allowed: boolean) => void } | undefined;
+function authorizeActivation(requestId: string): Promise<boolean> {
+  return new Promise(resolve => {
+    const start = performance.now();
+    const finish = (allowed: boolean) => {
+      clearTimeout(timer);
+      pendingActivation = undefined;
+      resolve(allowed && performance.now() - start < 5_000);
+    };
+    const timer = setTimeout(() => finish(false), 5_000);
+    pendingActivation = { requestId, finish };
+    sendUp({ type: "idle_harness_update_ready", requestId });
+  });
+}
 const discoveryCoordinator = new DiscoveryCoordinator(withCodexVerifications(discoverAndPublish), log,
   (error) => log(`discovery failed: ${(error as Error).message}`), () => harnessUpdater.running,
   (agent, env, options) => sessions.prepareDiscoveryProbe(agent, env, options));
@@ -3772,17 +3788,27 @@ function handleCommand(msg: ControlPlaneToRunner): void {
       }));
       break;
     }
+    case "authorize_idle_harness_update":
+      if (pendingActivation && pendingActivation.requestId === msg.requestId) pendingActivation.finish(msg.allowed === true);
+      break;
+    case "prepare_idle_harness_update":
     case "update_harness": {
+      const automatic = msg.type === "prepare_idle_harness_update";
+      if (automatic && !runnerSupportsProtocol(controlPlaneProtocolVersion, "automaticHarnessUpdates")) break;
       if (!runnerSupportsProtocol(controlPlaneProtocolVersion, "harnessUpdates") || msg.runnerId !== config.runnerId) break;
       const connection = ws;
-      void harnessUpdater.apply(msg, () => metadata.agents,
+      void harnessUpdater.apply({ ...msg, type: "update_harness" }, () => metadata.agents,
         () => registered && ws === connection && ws?.readyState === WebSocket.OPEN &&
           discoveryCoordinator.idle && sessions.liveSessionIds().length === 0 &&
+          (!automatic || (!sessionStarts.busy && !agentTuiPreparations.busy && !npmRecovery.running &&
+            !shells.snapshots().some(shell => shell.status !== "exited") &&
+            !metadata.providerLogins?.some(login => ["starting", "awaiting_code", "waiting_for_provider"].includes(login.status)))) &&
           antigravitySetup.current().managedInstall?.operation?.status !== "running",
         async () => {
           await runDiscovery(false, false);
           return discoveryCoordinator.idle;
-        }, runnerSupportsProtocol(controlPlaneProtocolVersion, "verifiedHarnessReleases"))
+        }, runnerSupportsProtocol(controlPlaneProtocolVersion, "verifiedHarnessReleases"),
+        automatic ? () => authorizeActivation(msg.requestId) : undefined)
         .then(outcome => sendUp({ type: "harness_update_result", requestId: msg.requestId, outcome }));
       break;
     }

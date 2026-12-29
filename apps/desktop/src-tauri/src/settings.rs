@@ -26,6 +26,8 @@ pub(crate) struct DesktopSettings {
     pub(crate) pending_remote_deletions: Vec<String>,
     /// Check for a newer published release in the background (#1646). Manual checks ignore it.
     pub(crate) automatic_update_checks: bool,
+    /// Stable signed packages only. Never authorizes installation.
+    pub(crate) automatic_downloads: bool,
     /// Explicit opt-in, including for apps installed from a prerelease package.
     pub(crate) prerelease_updates: bool,
 }
@@ -39,6 +41,7 @@ impl Default for DesktopSettings {
             active_instance_id: crate::instances::LOCAL_INSTANCE_ID.to_string(),
             pending_remote_deletions: Vec::new(),
             automatic_update_checks: true,
+            automatic_downloads: false,
             prerelease_updates: false,
         }
     }
@@ -155,6 +158,7 @@ mod tests {
         assert!(parsed.tailnet_access);
         // Settings written before #1646 have no update preference; they keep checking.
         assert!(parsed.automatic_update_checks);
+        assert!(!parsed.automatic_downloads);
         assert!(!parsed.prerelease_updates);
         assert_eq!(
             parsed.active_instance_id,

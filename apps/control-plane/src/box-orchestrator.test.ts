@@ -152,6 +152,7 @@ test("release metadata selection uses one raw REST response for canonical-to-leg
     ghDownload: async () => { throw new Error("gh download should not be needed"); },
   });
   assert.equal(selected.assetName, legacy);
+  assert.equal(selected.sha256, sha256);
   assert.deepEqual(await selected.download("C:/tmp/runner"), { sha256 });
   assert.equal(directMetadataCalls, 1, "canonical absence and legacy selection share one metadata request");
   assert.equal(directDownloadCalls, 1);
@@ -1278,6 +1279,15 @@ test("makeBinaryResolver verifies publisher digests and records their provenance
   assert.equal(manifest.schemaVersion, 2);
   assert.equal(manifest.digestProvenance, "github-release-asset");
   assert.equal(manifest.sha256, sha256);
+  assert.equal((await resolve("aarch64-apple-darwin", { automatic: true })).sha256, sha256);
+  const unsigned = makeBinaryResolver({
+    repo: "acme/wollipog", releaseTag: "v0.8.1", token: null,
+    cacheDir: join(root, "cache"), distBinDir: join(root, "none"),
+    download: async (_request, dest) => { writeFileSync(dest, bytes); },
+  });
+  await assert.rejects(unsigned("aarch64-apple-darwin", { automatic: true }), /digest/);
+  await unsigned("aarch64-apple-darwin");
+  await assert.rejects(unsigned("aarch64-apple-darwin", { automatic: true }), /manual review/);
 
   const rejected = makeBinaryResolver({
     repo: "acme/wollipog",
@@ -1292,6 +1302,42 @@ test("makeBinaryResolver verifies publisher digests and records their provenance
   });
   await assert.rejects(() => rejected("aarch64-apple-darwin"), /did not match its GitHub release SHA-256/);
   assert.deepEqual(readdirSync(join(root, "bad-cache", "v0.9.0")), []);
+});
+
+test("review reuses a prepared runner only after a fresh digest and local verification", async t => {
+  const { makeBinaryResolver } = await import("./box-orchestrator.js");
+  const { createHash } = await import("node:crypto");
+  const { mkdtempSync, rmSync, writeFileSync } = await import("node:fs");
+  const { join } = await import("node:path");
+  const { tmpdir } = await import("node:os");
+  const root = mkdtempSync(join(tmpdir(), "wollipog-prepared-runner-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  let metadata = 0, transfers = 0, content = "build1";
+  const resolve = makeBinaryResolver({
+    repo: "acme/wollipog", releaseTag: "v0.8.1", token: null, env: {},
+    cacheDir: join(root, "cache"), distBinDir: join(root, "none"),
+    release: async ({ assetNames }) => {
+      metadata++;
+      const sha256 = createHash("sha256").update(content).digest("hex");
+      return { assetName: assetNames[0]!, sha256, download: async dest => {
+        transfers++;
+        writeFileSync(dest, content);
+        return { sha256 };
+      } };
+    },
+  });
+  const triple = "aarch64-apple-darwin";
+  const prepared = await resolve(triple, { automatic: true });
+  assert.deepEqual(await resolve(triple, { refresh: true }), prepared);
+  assert.equal(metadata, 2);
+  assert.equal(transfers, 1);
+  writeFileSync(prepared.path, "broken");
+  assert.deepEqual(await resolve(triple, { refresh: true }), prepared);
+  assert.equal(transfers, 2);
+  await resolve(triple, { automatic: true });
+  content = "build2";
+  assert.notEqual((await resolve(triple, { refresh: true })).sha256, prepared.sha256);
+  assert.equal(transfers, 3);
 });
 
 test("makeBinaryResolver reuses an exact legacy-name schema-1 rollback cache", async (t) => {

@@ -345,6 +345,7 @@ export const RUNNER_CAPABILITY_MIN_PROTOCOL = {
   targetHarnessInstallations: 176,
   harnessUpdates: 438,
   verifiedHarnessReleases: 443,
+  automaticHarnessUpdates: 449,
   harnessInstallations: 175,
   harnessSelectionBackgroundConsumers: 177,
   automaticAccountSwitchHarnessSelection: 178,
@@ -3177,7 +3178,39 @@ export interface HarnessUpdateResultMessage {
   outcome: "verified" | "busy" | "stale" | "failed" | "unverified";
 }
 
+export interface AutomaticUpdateTarget {
+  id: string;
+  name: string;
+  source: string;
+  policy: "notify" | "download" | "idle";
+  supported: "download" | "idle" | null;
+  hours: number;
+}
+
+export interface AutomaticUpdateActivity {
+  name: string;
+  from: string;
+  to: string;
+  at: number;
+  outcome: "Deferred" | "Failed" | "Unverified" | "Installed" | "Downloaded" | "Current" | "Preparing";
+  detail: string;
+}
+
+export interface MachineUpdates {
+  runnerId: string;
+  name: string;
+  revision: string;
+  excluded: boolean;
+  targets: AutomaticUpdateTarget[];
+  activity: AutomaticUpdateActivity[];
+}
+
+export type AutomaticUpdateChange = Pick<MachineUpdates, "runnerId" | "revision"> &
+  ({ excluded: boolean } | Pick<AutomaticUpdateTarget, "id" | "policy" | "hours">);
+
 export interface HarnessUpdateAssessment {
+  /** Only the private, pre-staged release manager can advertise this capability. */
+  operatorApproved?: true;
   status: "update_available" | "up_to_date" | "check_failed" | "version_unknown" | "preview_channel" | "managed_externally";
   installedVersion?: string;
   latestKnownCompatibleVersion?: string;
@@ -10930,6 +10963,7 @@ export type RunnerToControlPlane =
   | ShellInventoryCompleteMessage
   | ProcessStatusMessage
   | HarnessUpdateResultMessage
+  | { type: "idle_harness_update_ready"; requestId: string }
   | AgentsUpdatedMessage
   | ProviderLoginsUpdatedMessage
   | ProviderLoginResultMessage
@@ -13227,6 +13261,8 @@ export type ControlPlaneToRunner =
   | SessionWorktreeRequestMessage
   | WorkspaceWorktreeSetupRequestMessage
   | UpdateHarnessMessage
+  | (Omit<UpdateHarnessMessage, "type"> & { type: "prepare_idle_harness_update" })
+  | { type: "authorize_idle_harness_update"; requestId: string; allowed: boolean }
   | RediscoverMessage
   | ConfigureRunnerCapacityMessage
   | ConfigureAutomaticAccountSwitchMessage

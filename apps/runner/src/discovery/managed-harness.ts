@@ -68,7 +68,7 @@ export async function managedAssessment(path: string, version: string | undefine
     if (await digest(plan.next) !== r.nextSha256 ||
         (version === r.from && await digest(plan.current) !== r.currentSha256) ||
         inspect(path, version)?.offerId !== offerId) throw new Error("Release changed");
-    return { ...base, latestKnownCompatibleVersion: r.to,
+    return { ...base, operatorApproved: true, latestKnownCompatibleVersion: r.to,
       ...(version === r.to ? { status: "up_to_date", guidance: "Rediscovery confirmed the approved version." } :
         { status: "update_available", offerId,
           guidance: "Finish all sessions on this Machine. Update verifies both files and activates the approved release for new sessions, then checks the installation again." }) };
@@ -90,7 +90,8 @@ export class HarnessUpdater {
   get running(): boolean { return this.busy; }
 
   async apply(msg: UpdateHarnessMessage, agents: () => readonly AgentDefinition[], idle: () => boolean,
-    rediscover: () => Promise<boolean>, supportsOrdinary = false): Promise<HarnessUpdateResultMessage["outcome"]> {
+    rediscover: () => Promise<boolean>, supportsOrdinary = false,
+    authorizeIdle?: () => Promise<boolean>): Promise<HarnessUpdateResultMessage["outcome"]> {
     if (this.busy || !idle()) return "busy";
     this.busy = true;
     let activated = false;
@@ -112,7 +113,7 @@ export class HarnessUpdater {
       };
       const candidate = selected();
       if (candidate?.update?.releaseManager) {
-        if (!supportsOrdinary) return "stale";
+        if (!supportsOrdinary || authorizeIdle) return "stale";
         return await applyOrdinary(candidate,
           () => Date.now() - startedAt < 330_000 && idle() && selected() === candidate, rediscover, agents,
           undefined, this.recovery);
@@ -128,6 +129,13 @@ export class HarnessUpdater {
       if (!plan) return "stale";
       const { r, current, next } = plan;
       if (await digest(current) !== r.currentSha256 || await digest(next) !== r.nextSha256) return "stale";
+      // The control plane never grants a future installation at dispatch. Ask once,
+      // only after both hashes pass, and re-inspect everything on the same connection.
+      if (authorizeIdle) {
+        if (!idle()) return "busy";
+        if (!candidate?.update?.operatorApproved || !resolve()) return "stale";
+        if (!await authorizeIdle()) return "busy";
+      }
       // No await between final session/connection check and commit. Keep both immutable
       // versions. Only the private manager's relative entry link changes.
       if (!idle()) return "busy";

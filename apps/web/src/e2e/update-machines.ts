@@ -1,4 +1,40 @@
-import type { AgentDefinition, HarnessUpdateAssessment, RunnerView } from "@wollipog/protocol";
+import type { AgentDefinition, AutomaticUpdateChange, HarnessUpdateAssessment, MachineUpdates, RunnerView } from "@wollipog/protocol";
+
+export function fixturePolicies(runner: RunnerView) {
+  const machines: MachineUpdates[] = updateMachines(runner, "bulk").map((machine, index) => ({
+    runnerId: machine.runnerId, name: machine.displayName!, revision: "0", excluded: false,
+    targets: [{
+      id: "codex", name: "Codex", source: "Machine-approved release · /opt/approved/codex",
+      hours: 24, policy: "notify", supported: index === 9 ? null : "idle",
+    }],
+    activity: [{
+      name: "Codex · Machine-approved release · /opt/approved/codex", at: 1780000000000 - index * 60000,
+      from: index === 3 ? "1.0.0-" + "preview".repeat(12) : "1.0.0", to: "2.0.0",
+      outcome: index === 0 ? "Deferred" : index === 1 ? "Failed" : "Installed",
+      detail: index === 0 ? "Waiting for work and pending decisions to finish."
+        : index === 1 ? "Check the release source. Automatic retry in 1 hour." : "Rediscovery verified the installed version.",
+    }],
+  }));
+  machines[1]!.targets.unshift({ id: "runner", name: "Managed SSH Runner", source: "Wollipog release cache · x86_64-unknown-linux-gnu",
+    policy: "notify", hours: 24, supported: "download" });
+  return {
+    automaticUpdates: async () => structuredClone(machines),
+    changeAutomaticUpdates: async (input: AutomaticUpdateChange) => {
+      const machine = machines.find(m => m.runnerId === input.runnerId)!;
+      if (machine.revision !== input.revision) throw new Error("Stale revision");
+      machine.revision = String(Number(machine.revision) + 1);
+      if ("excluded" in input) {
+        machine.excluded = input.excluded;
+        for (const target of machine.targets) target.policy = "notify";
+      } else {
+        const target = machine.targets.find(item => item.id === input.id)!;
+        target.policy = input.policy;
+        target.hours = input.hours;
+      }
+      return structuredClone(machines);
+    },
+  };
+}
 
 export function updateMachines(base: RunnerView, mode: string | null): RunnerView[] {
   const current = mode === "current";

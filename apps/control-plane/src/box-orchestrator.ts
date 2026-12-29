@@ -322,7 +322,7 @@ export interface ResolvedRunnerBinary {
   source: "staged" | "release-cache";
 }
 
-export type BinaryResolver = (triple: string, o?: { refresh?: boolean }) => Promise<ResolvedRunnerBinary>;
+export type BinaryResolver = (triple: string, o?: { refresh?: boolean; automatic?: boolean }) => Promise<ResolvedRunnerBinary>;
 
 export function binaryDeployIdentity(binary: ResolvedRunnerBinary): string {
   if (!/^[0-9a-f]{64}$/.test(binary.sha256)) throw new Error("resolved runner binary has an invalid SHA-256 digest");
@@ -361,6 +361,7 @@ export interface ReleaseArtifactSelectionRequest {
 
 export interface ReleaseArtifactSelection {
   assetName: string;
+  sha256?: string;
   download(dest: string): Promise<ReleaseArtifactDownload>;
 }
 
@@ -570,6 +571,7 @@ export function makeBinaryResolver(opts: {
   // One in-flight download per release/triple: concurrent resolutions (two boxes on the same
   // platform, or update-spam on one box) share it instead of interleaving writes to one path.
   const inflight = new Map<string, Promise<ResolvedRunnerBinary>>();
+  const prefetched = new Map<string, string>();
   return async (triple, o = {}) => {
     const names = runnerAssetNames(triple);
     const dirs = [runnerBinDir, opts.distBinDir].filter(Boolean) as string[];
@@ -577,6 +579,7 @@ export function makeBinaryResolver(opts: {
       for (const name of names) {
         const p = join(dir, name);
         if (!existsSync(p)) continue;
+        if (o.automatic) throw new Error("Staged runners require manual review");
         opts.warn?.(
           `using explicitly staged ${name} from ${dir}; its release identity cannot be verified ` +
             "before cross-platform deployment and is operator-managed",
@@ -603,12 +606,15 @@ export function makeBinaryResolver(opts: {
     const canonicalCacheStateExists =
       cachePathExists(canonicalDest) || cachePathExists(`${canonicalDest}.manifest.json`);
     const compatibleCacheNames = canonicalCacheStateExists ? names.slice(0, 1) : names;
-    if (!o.refresh) {
+    if (!o.refresh && !(o.automatic && resolveRelease)) {
       for (const name of compatibleCacheNames) {
         const dest = join(releaseDir, name);
         const identity = { repo: opts.repo, releaseTag: opts.releaseTag, assetName: name };
         const cached = await cacheEntryIsCurrent(dest, `${dest}.manifest.json`, identity, digest);
         if (cached.current) {
+          if (o.automatic && parseCacheManifest(dest + ".manifest.json")?.schemaVersion !== CACHE_MANIFEST_SCHEMA) {
+            throw new Error("Unverified cache requires manual review");
+          }
           pruneReleaseCache(opts.cacheDir, opts.releaseTag, opts.warn);
           if (name === names[1]) warnLegacyAssetOnce("release");
           return { path: dest, sha256: cached.sha256!, source: "release-cache" };
@@ -624,13 +630,17 @@ export function makeBinaryResolver(opts: {
     }
 
     const key = `${opts.releaseTag}/${triple}`;
+    // A manual download may accept a legacy release without a publisher digest.
+    // Do not join that operation when preparing an automatic download.
     let job = inflight.get(key);
+    if (job && o.automatic) throw new Error("A runner download is already in progress");
     if (!job) {
       job = (async () => {
         ensureReleaseCacheDir(opts.cacheDir, releaseDir);
         const resolutionNames = canonicalCacheStateExists ? names.slice(0, 1) : names;
         const attempts: Array<{
           name: string;
+          sha256?: string;
           download: (dest: string) => Promise<ReleaseArtifactDownload | void>;
         }> = resolveRelease
           ? [await resolveRelease({
@@ -642,7 +652,7 @@ export function makeBinaryResolver(opts: {
               if (!resolutionNames.includes(selection.assetName)) {
                 throw new Error(`release resolver selected unexpected runner asset ${selection.assetName}`);
               }
-              return { name: selection.assetName, download: selection.download };
+              return { name: selection.assetName, sha256: selection.sha256, download: selection.download };
             })]
           : resolutionNames.map((name) => ({
               name,
@@ -658,6 +668,17 @@ export function makeBinaryResolver(opts: {
           const dest = join(releaseDir, name);
           const manifestPath = `${dest}.manifest.json`;
           const identity = { repo: opts.repo, releaseTag: opts.releaseTag, assetName: name };
+          // Even a prepared build needs fresh publisher metadata and a new hash at review.
+          // A changed release or changed bytes take the ordinary full download path.
+          if (attempt.sha256 && (o.automatic || prefetched.get(dest) === attempt.sha256)) {
+            const cached = await cacheEntryIsCurrent(dest, manifestPath, identity, digest);
+            if (cached.current && cached.sha256 === attempt.sha256 &&
+                parseCacheManifest(manifestPath)?.schemaVersion === CACHE_MANIFEST_SCHEMA) {
+              prefetched.set(dest, attempt.sha256);
+              if (name === names[1]) warnLegacyAssetOnce("release");
+              return { path: dest, sha256: attempt.sha256, source: "release-cache" as const };
+            }
+          }
           const suffix = `${process.pid}-${randomUUID()}`;
           const tmp = `${dest}.partial-${suffix}`;
           const manifestTmp = `${manifestPath}.partial-${suffix}`;
@@ -670,6 +691,7 @@ export function makeBinaryResolver(opts: {
             if (downloadedSize < 1) throw new Error(`downloaded ${name} was empty`);
             const sha256 = await digest(tmp);
             const releaseSha256 = downloaded?.sha256;
+            if (o.automatic && !releaseSha256) throw new Error("Missing release asset digest");
             if (releaseSha256 !== undefined && !/^[0-9a-f]{64}$/.test(releaseSha256)) {
               throw new Error(`release metadata for ${name} had an invalid SHA-256 digest`);
             }
@@ -690,6 +712,8 @@ export function makeBinaryResolver(opts: {
             validated.set(dest, { size: stat.size, mtimeMs: stat.mtimeMs, ctimeMs: stat.ctimeMs, sha256 });
             const persisted = parseCacheManifest(manifestPath);
             if (!persisted) throw new Error(`downloaded ${name} cache manifest could not be re-read`);
+            if (o.automatic) prefetched.set(dest, sha256);
+            else prefetched.delete(dest);
             if (name === names[0]) removeSupersededLegacyCache(releaseDir, names[1], opts.warn);
             pruneReleaseCache(opts.cacheDir, opts.releaseTag, opts.warn);
             for (const candidate of names) {
@@ -863,6 +887,7 @@ export async function resolveReleaseArtifactWithFallback(
   };
   return {
     assetName,
+    sha256,
     download: async (dest) => {
       if (source === "gh") {
         try {
@@ -1391,6 +1416,13 @@ export class BoxOrchestrator {
     rt.backoffMs = INITIAL_BACKOFF_MS;
     this.start(authorized);
     return "started";
+  }
+
+  /** Cache only. No SSH, target detection, deployment or reconnect. */
+  async downloadRunnerRelease(triple: string): Promise<string> {
+    const binary = await this.deps.resolveBinary(triple, { automatic: true });
+    if (binary.source !== "release-cache") throw new Error("Runner must be release-managed");
+    return binary.sha256;
   }
 
   /** Resolve the exact candidate before asking permission to interrupt work. An identical artifact

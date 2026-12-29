@@ -9,6 +9,7 @@ import { BusyButton } from "./ui/BusyButton.js";
 import { Checkbox } from "./ui/ChoiceControls.js";
 import { SettingsGroup } from "./ui/SettingsRows.js";
 import { PageHeader } from "./PageHeader.js";
+import { AutomaticUpdates } from "./AutomaticUpdates.js";
 
 const categories = {
   desktop: "Wollipog",
@@ -79,6 +80,7 @@ export function UpdateWorkflow({ inventory, children, checking, controls, versio
   const [preparedPlan, setPlan] = useState<Plan | null>(null);
   const plan = preparedPlan?.connection === inventory.batch.connection ? preparedPlan : null;
   const [preparing, setPreparing] = useState(false);
+  const [settings, setSettings] = useState(false);
   const [error, setError] = useState("");
   const [dismissed, setDismissed] = useState(false);
   const history = owner && updateHistory(scope, owner);
@@ -91,7 +93,7 @@ export function UpdateWorkflow({ inventory, children, checking, controls, versio
   const retry = results.some(outstanding);
   const checkBuilds = inventory.local && results.some(row => row.kind === "desktop" && row.state === "Verified") &&
     inventory.machines.some(group => group.machine.box && group.canRediscover);
-  const phase = plan ? plan.reviewing ? "review" : "selection" : showResults ? running ? "progress" : "results" : "inventory";
+  const phase = settings ? "settings" : plan ? plan.reviewing ? "review" : "selection" : showResults ? running ? "progress" : "results" : "inventory";
   useLayoutEffect(() => {
     if (phase === "inventory") return;
     const title = document.getElementById("page-title");
@@ -135,6 +137,7 @@ export function UpdateWorkflow({ inventory, children, checking, controls, versio
     {label ?? (previous.length ? "Retry Outstanding" : "Choose Updates")}
   </BusyButton>;
   const message = error && <p role="alert">{error}</p>;
+  if (settings) return <AutomaticUpdates key={scope} inventory={inventory} back={() => setSettings(false)} />;
   if (showResults) return <section className="page wide updates-page" aria-labelledby="page-title">
     <PageHeader title="Updates" />
     {checkBuilds && <p>Wollipog restarted. Check runner builds from the updated server and review any changes.</p>}
@@ -153,11 +156,11 @@ export function UpdateWorkflow({ inventory, children, checking, controls, versio
     {message}
     <div className="batch-overview">
       {summary}
-      {(inventory.count > 0 || inventory.machines.some(g => g.canRediscover && g.machine.box) || !!saved.length) &&
       <div className="batch-actions">
-        {prepareButton([])}
+        {(inventory.count > 0 || inventory.machines.some(g => g.canRediscover && g.machine.box) || !!saved.length) && prepareButton([])}
+        <button className="btn update-action" type="button" disabled={preparing} onClick={() => setSettings(true)}>Automatic Updates</button>
         {!!saved.length && <button className="btn update-action" type="button" onClick={() => setDismissed(false)}>Update Results</button>}
-      </div>}
+      </div>
     </div>
     {children}
   </section>;

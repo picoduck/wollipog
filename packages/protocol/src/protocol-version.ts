@@ -1683,6 +1683,8 @@ const PROTOCOL_VERSION_HISTORY: readonly number[] = [
   447,
   // v448 slot
   // v449 slot
+  // 449: Automatic activation of Machine-approved harness releases requires a final authorization round trip.
+  449,
   // v450 slot
   // v451 slot
   // v452 slot

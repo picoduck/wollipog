@@ -3424,6 +3424,11 @@ button.status { cursor: pointer; }
   padding-inline: var(--space-2);
 }
 .updates-page .seg-option[aria-checked="true"] { border-color: var(--text-dim); }
+.automatic-updates .seg,
+.automatic-updates .input-affix > input { border-color: var(--text-dim); }
+.automatic-updates .seg { height: auto; }
+.automatic-updates .input-affix > input { min-height: var(--control-h); }
+.automatic-updates .settings-group-surface > .inventory-row + .inventory-row { border-top: 1px solid var(--border); }
 .inventory-row > .t-warning { color: var(--tone-text); }
 
 /* -------------------------------- Board --------------------------------- */

@@ -28,6 +28,8 @@ export interface DesktopUpdateStatus {
   reviewedInstall?: boolean;
   install: DesktopUpdateInstall;
   automaticChecks: boolean;
+  automaticDownloads?: boolean;
+  lastDownload?: { version: string; failures: number; at: number } | null;
   /** Absent on older shells that do not support channel selection. */
   prereleaseUpdates?: boolean;
   /** False when the installation turned every update request off. */
@@ -92,6 +94,10 @@ export function installReviewedDesktopUpdate(
   desktop: DesktopUpdateRuntime = runtime,
 ): Promise<DesktopUpdateOutcome> {
   return desktop.invoke<DesktopUpdateOutcome>("install_desktop_update", { confirmed: false, reviewed });
+}
+
+export function writeAutomaticDownloads(enabled: boolean, desktop: DesktopUpdateRuntime = runtime) {
+  return desktop.invoke<DesktopUpdateStatus>("set_automatic_downloads", { enabled });
 }
 
 export function writeAutomaticUpdateChecks(enabled: boolean, desktop: DesktopUpdateRuntime = runtime): Promise<boolean> {
