@@ -2678,7 +2678,7 @@ export class SessionsService {
   /** The session whose person's message is being sent right now, within one synchronous call. */
   private personMessageSession: string | null = null;
   /** Offers to ask for a suggestion that have to wait: for history, or for an automatic turn's other work (#5539). */
-  private readonly suggestionOffers = new Map<string, { runnerId: string; turnId: string; automatic: boolean }>();
+  private readonly suggestionOffers = new Map<string, { runnerId: string; turnId: string; automatic: boolean; read: Set<string> }>();
   /** The one session whose established first message is being admitted right now. */
   private firstMessageDelivery: string | null = null;
   /** Bounded on-demand forge read, wired by the server once its observer exists. A delivered item's
@@ -9078,9 +9078,8 @@ export class SessionsService {
    * once or when what holds it back is over: history still to be read, or an automatic turn's other work. */
   onPromptSuggestionReady(runnerId: string, sessionId: string, turnId: unknown, automatic: unknown): void {
     if (typeof turnId !== "string" || !turnId || turnId.length > 256 || this.db.getSession(sessionId)?.runnerId !== runnerId) return;
-    this.suggestionOffers.set(sessionId, { runnerId, turnId, automatic: automatic !== false });
+    this.suggestionOffers.set(sessionId, { runnerId, turnId, automatic: automatic !== false, read: new Set() });
     this.answerSuggestionOffer(sessionId);
-    if (this.suggestionOffers.has(sessionId) && this.historyBehind(sessionId)) void this.hydrateHistory(sessionId, { priority: "background" });
   }
 
   /** Also part of the periodic sweep, so every way that work can end counts: a child, a review, a watch. A
@@ -9088,18 +9087,20 @@ export class SessionsService {
   private answerSuggestionOffer(sessionId: string): void {
     const offer = this.suggestionOffers.get(sessionId);
     if (!offer) return;
-    const { runnerId, turnId, automatic } = offer;
+    const { runnerId, turnId, automatic, read } = offer;
     const allowed = this.promptSuggestionAllowed(runnerId, sessionId);
-    if (allowed && (this.historyBehind(sessionId) || automatic && this.db.sessionDelegatesLiveWork(sessionId))) return;
+    // Only events say what a suggestion cost, so a snapshot alone can't show that a budget is reached, and a
+    // daily or campaign budget spans other sessions. Each history is asked for once for an offer.
+    const unread = allowed ? this.db.suggestionBudgetUnread(sessionId) : [];
+    if (unread.length) {
+      const wanted = unread.filter((id) => !read.has(id));
+      for (const id of wanted) read.add(id);
+      for (const id of wanted) void this.hydrateHistory(id, { priority: "background" });
+      return;
+    }
+    if (allowed && automatic && this.db.sessionDelegatesLiveWork(sessionId)) return;
     this.suggestionOffers.delete(sessionId);
     if (allowed) this.hub.sendToRunner(runnerId, { type: "request_prompt_suggestion", sessionId, turnId });
-  }
-
-  /** The runner has recorded events this control plane has not read. Only they say what the last suggestion
-   * cost, so a snapshot alone can't show that a budget is reached. */
-  private historyBehind(sessionId: string): boolean {
-    const history = this.db.getRunnerHistoryState(sessionId);
-    return !!history && history.hydratedSeq < history.tailSeq;
   }
 
   /** The session may have a suggestion, its composer could send one, and no budget over it is reached. */
@@ -27039,7 +27040,8 @@ export class SessionsService {
       this.hydrating.delete(sessionId);
       this.rehydrate.delete(sessionId);
       this.settleCampaignUsage(sessionId);
-      this.answerSuggestionOffer(sessionId);
+      // A budget over another session's offer may have waited for this one's history.
+      for (const id of this.suggestionOffers.keys()) this.answerSuggestionOffer(id);
     }
   }
 
@@ -27195,7 +27197,6 @@ export class SessionsService {
     let eventEpoch = initial.eventEpoch;
     let trailingAsk: PendingApproval | null = null;
     let hydratedUsage = false;
-    let hydratedTotals = false;
     const limit = 200;
     const maxSerializedBytes = 32 * 1024 * 1024;
     let requestId = "";
@@ -27332,8 +27333,6 @@ export class SessionsService {
           const attribution = this.restoreQuestionPolicyAttribution(event);
           if (attribution) this.hub.sessionEvent(attribution);
         }
-        // Suggested follow-ups alone change the totals and gate nothing (#5539).
-        if (applied.events.some(({ payload }) => payload.kind === "token_usage")) hydratedTotals = true;
         if (applied.events.some(({ payload }) => payload.kind === "token_usage" && !promptSuggestionUsageOnly(payload))) hydratedUsage = true;
         if (projectedBackgroundDelivery || projectedSteering) this.hub.sessionChangedById(sessionId);
         // Each page releases its staging once applied, so a long chain holds one page at a time.
@@ -27356,7 +27355,9 @@ export class SessionsService {
         // A park is an attention moment, as on the live path.
         if (this.gateOnPolicy(sessionId, Date.now()) && before) this.notifyTransition(before, sessionId);
       }
-      if (hydratedTotals) this.hub.sessionChangedById(sessionId);
+      // Suggested follow-ups alone change the totals and gate nothing (#5539).
+      const totals = this.db.getSession(sessionId);
+      if (totals && (totals.costUsd !== session.costUsd || totals.tokensIn !== session.tokensIn || totals.tokensOut !== session.tokensOut)) this.hub.sessionChangedById(sessionId);
     }
   }
 

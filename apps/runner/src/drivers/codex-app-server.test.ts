@@ -6414,6 +6414,15 @@ test("withdrawing a suggestion cancels its request by id, and the next turn does
   assert.equal(h.requests.filter(({ method }) => method === "thread/sample/cancel").length, 1);
 });
 
+test("whether background work is over is the server's answer, and never yes without a server to ask", async () => {
+  const h = sampling();
+  h.internals.cb.onProviderActivity = () => {};
+  h.internals.peer.requestWithDeadline = async () => ({ data: [] });
+  assert.equal(await h.driver.providerActivitySettled(), false);
+  h.internals.peer = null;
+  assert.equal(await h.driver.providerActivitySettled(), true);
+});
+
 test("a suggestion already withdrawn, or asked for while a turn runs, sends nothing", async () => {
   const h = sampling();
   const abort = new AbortController(); abort.abort();

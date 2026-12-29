@@ -342,8 +342,9 @@ methods:
 
 Set `supportsPromptSuggestions` in the installation's capabilities, and add the agent to
 `apps/web/src/prompt-suggestion-agents.ts`. A provider that reports background work some time after a
-turn also implements `providerActivitySettled()`, which answers only once it knows: a check that ran out of
-time is no answer.
+turn also implements `providerActivitySettled()`, which answers only once it knows: a check that timed out,
+failed or returned something unexpected is no answer, and until a later one tells, an automatic turn gets no
+suggestion.
 
 The request needs protocol 450 on both ends:
 
@@ -351,9 +352,12 @@ The request needs protocol 450 on both ends:
    waiting for the person. A turn that started by itself must also leave no provider background work.
 2. The control plane answers with `request_prompt_suggestion`, and only when the person's setting allows
    it and no budget over the session is reached. After a reconnect it first reads the history it missed,
-   which alone says what the last suggestion cost. For a turn that started by itself, it also waits
-   until no child session at any depth, no review the session asked for, and no parked pull request
-   watch is still active. The control plane's 5-second sweep notices that they have ended.
+   which alone says what the last suggestion cost: the session's own, and under a daily budget or a
+   campaign's cost ceiling also that of the person's other sessions active today or of the campaign's
+   members. A history that can't be read, for example on a machine that is offline, holds the request
+   back. For a turn that started by itself, it also waits until no child session at any depth, no review
+   the session asked for, and no parked pull request watch is still active. The control plane's 5-second
+   sweep notices that they have ended.
 3. Whatever withdraws a suggestion also aborts a request in progress. A late answer is dropped.
 
 A request's usage counts toward the session's, the person's and the campaign's totals and nothing else:

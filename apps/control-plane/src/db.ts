@@ -2975,7 +2975,23 @@ CREATE TABLE IF NOT EXISTS usage_session_suggestions (
   input_tokens  INTEGER NOT NULL,
   output_tokens INTEGER NOT NULL,
   cost_picousd  INTEGER NOT NULL,
+  model         TEXT NOT NULL,
+  spent_at      INTEGER NOT NULL,
+  -- 1 while the session's cost may already include it: see usage_session_unread.
+  cost_pending  INTEGER NOT NULL,
   PRIMARY KEY (session_id, suggestion_id)
+) WITHOUT ROWID;
+
+-- A session whose snapshot is ahead of the history read from its runner (#5539). A price that does not name
+-- the suggestions' part may include suggestions whose events are still unread. Once all are read, what the
+-- ledger booked beyond known suggestions is compared with what the turns read cost: the rest is suggestions'.
+CREATE TABLE IF NOT EXISTS usage_session_unread (
+  session_id  TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+  active_at   INTEGER NOT NULL,           -- when the session last changed, by its runner's clock
+  after_seq   INTEGER NOT NULL,           -- turn usage up to here was booked before this row began
+  turns_usd   REAL NOT NULL,              -- the session's cost then, without its known suggestions
+  read_usd    REAL NOT NULL DEFAULT 0,    -- what the turns read since cost
+  cost_unnamed INTEGER NOT NULL DEFAULT 0 -- a price may have included suggestions without naming them
 ) WITHOUT ROWID;
 
 -- Rate-priced usage ingested per snapshot pricing key (#3111). A runner snapshot's cumulative
@@ -18079,13 +18095,137 @@ export class ControlPlaneDb {
     eventId?: number,
   ): void {
     this.accrueUsageEventInTransaction(sessionId, payload, occurredAt, source, eventId);
-    if (payload.kind !== "token_usage" || !Array.isArray(payload.promptSuggestions)) return;
-    // Without `source`: coverage says what a snapshot already counted, which is never a suggestion (#5539).
-    for (const { id, at, ...usage } of payload.promptSuggestions) {
-      const suggestion = { id: String(id).slice(0, 128), at: Number.isSafeInteger(at) ? Math.max(0, at) : occurredAt };
-      if (this.stmt("SELECT 1 FROM usage_session_suggestions WHERE session_id=? AND suggestion_id=?").get(sessionId, suggestion.id)) continue;
-      this.accrueUsageEventInTransaction(sessionId, { kind: "token_usage", ...usage }, occurredAt, undefined, undefined, suggestion);
+    const unread = source && this.stmt("SELECT after_seq, cost_unnamed FROM usage_session_unread WHERE session_id=?")
+      .get(sessionId) as { after_seq: number; cost_unnamed: number } | undefined;
+    if (payload.kind === "token_usage") {
+      if (unread && source!.runnerSeq > unread.after_seq && ControlPlaneDb.accruesUsage(payload)) {
+        this.stmt("UPDATE usage_session_unread SET read_usd=read_usd+? WHERE session_id=?")
+          .run(this.priceUsageRecord(payload, this.usageRecordDimensions(sessionId, payload)).priced.costUsd, sessionId);
+      }
+      // Without `source`: coverage says what a snapshot already counted, which is never a suggestion (#5539).
+      for (const { id, at, ...usage } of Array.isArray(payload.promptSuggestions) ? payload.promptSuggestions : []) {
+        const suggestion = { id: String(id).slice(0, 128), at: Number.isSafeInteger(at) ? Math.max(0, at) : occurredAt, costPending: !!unread?.cost_unnamed };
+        if (this.stmt("SELECT 1 FROM usage_session_suggestions WHERE session_id=? AND suggestion_id=?").get(sessionId, suggestion.id)) continue;
+        this.accrueUsageEventInTransaction(sessionId, { kind: "token_usage", ...usage }, occurredAt, undefined, undefined, suggestion);
+      }
     }
+    if (unread) this.settleReadHistoryInTransaction(sessionId, source!.runnerSeq, occurredAt);
+  }
+
+  /** A snapshot is ahead of the history read so far (#5539). Called before it is booked. */
+  private noteUnreadHistoryInTransaction(sessionId: string, snapshot: SessionSnapshot, coveredThroughSeq: number): void {
+    const { hydrated_seq: hydratedSeq } = this.stmt("SELECT hydrated_seq FROM sessions WHERE id=?").get(sessionId) as { hydrated_seq: number };
+    if (snapshot.seq <= hydratedSeq) return;
+    // With nothing read yet, the unread events account for all of the cost.
+    this.stmt(`INSERT INTO usage_session_unread (session_id, active_at, after_seq, turns_usd, cost_unnamed) VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(session_id) DO UPDATE SET active_at=excluded.active_at, cost_unnamed=MAX(cost_unnamed, excluded.cost_unnamed)`)
+      .run(sessionId, snapshot.updatedAt, hydratedSeq ? coveredThroughSeq : 0, hydratedSeq ? this.turnsCostUsd(sessionId) : 0, this.snapshotCostUnnamed(snapshot) ? 1 : 0);
+  }
+
+  /** Its history is read again from the start, so it accounts for the whole cost again. */
+  private restartUnreadHistoryInTransaction(sessionId: string): void {
+    this.stmt("UPDATE usage_session_unread SET after_seq=0, turns_usd=0, read_usd=0 WHERE session_id=?").run(sessionId);
+  }
+
+  /** Once a session's history is read to its end, add what its cost still lacks: the suggestions whose cost was
+   * left open, and turn cost that a price seemed to cover only because it might have included earlier suggestions.
+   * No order of price, snapshot and history, and no lost price, counts one twice or not at all. */
+  private settleReadHistoryInTransaction(sessionId: string, readThroughSeq: number, now: number): void {
+    const row = this.stmt(`SELECT u.turns_usd, u.read_usd, s.runner_history_tail_seq AS tail_seq, u.cost_unnamed *
+        (SELECT COALESCE(SUM(cost_picousd), 0) / 1e12 FROM usage_session_suggestions WHERE session_id=u.session_id) AS most_usd
+      FROM usage_session_unread u JOIN sessions s ON s.id=u.session_id WHERE u.session_id=?`)
+      .get(sessionId) as { turns_usd: number; read_usd: number; tail_seq: number; most_usd: number };
+    if (readThroughSeq < row.tail_seq) return;
+    const pending = this.stmt(`SELECT suggestion_id, CAST(cost_picousd AS REAL) AS cost, model, spent_at FROM usage_session_suggestions
+      WHERE session_id=? AND cost_pending=1 ORDER BY spent_at DESC, suggestion_id`)
+      .all(sessionId) as Array<{ suggestion_id: string; cost: number; model: string; spent_at: number }>;
+    const pendingUsd = pending.reduce((sum, { cost }) => sum + cost / 1e12, 0);
+    // What was booked beyond the turns read is the pending suggestions'. No more can be missing than suggestions hid.
+    let missingUsd = Math.min(row.most_usd, pendingUsd - (this.turnsCostUsd(sessionId) - row.turns_usd - row.read_usd));
+    for (const suggestion of pending) {
+      const costUsd = Math.min(missingUsd, suggestion.cost / 1e12);
+      if (costUsd < 1e-9) break; // a rounding difference
+      this.addReadCostInTransaction(sessionId, suggestion.model, costUsd, now, suggestion.spent_at);
+      missingUsd -= costUsd;
+    }
+    if (missingUsd >= 1e-9) this.addReadCostInTransaction(sessionId, "", missingUsd, now, now);
+    this.stmt("UPDATE usage_session_suggestions SET cost_pending=0 WHERE session_id=? AND cost_pending=1").run(sessionId);
+    this.stmt("DELETE FROM usage_session_unread WHERE session_id=?").run(sessionId);
+  }
+
+  private addReadCostInTransaction(sessionId: string, model: string, costUsd: number, now: number, spentAt: number): void {
+    const dimensions = this.usageDimensions(sessionId);
+    const cost = ControlPlaneDb.usageCostParts(costUsd);
+    const { remainder } = this.stmt("SELECT cost_remainder_picousd AS remainder FROM usage_session_state WHERE session_id=?")
+      .get(sessionId) as { remainder: number };
+    const combinedRemainder = remainder + cost.remainderPicousd;
+    const carryMicrousd = Math.round(combinedRemainder / 1_000_000);
+    this.stmt("UPDATE usage_session_state SET cost_remainder_picousd=? WHERE session_id=?").run(combinedRemainder - carryMicrousd * 1_000_000, sessionId);
+    this.recordUsageDeltaInTransaction(sessionId, {
+      inputTokens: 0, outputTokens: 0, costMicrousd: cost.microusd + carryMicrousd, uncachedInputTokens: 0, cachedInputTokens: 0, cacheCreationTokens: 0,
+      reasoningTokens: 0, cacheSavingsMicrousd: 0, providerReportedRecords: 0, modelPricedRecords: 0, unpricedRecords: 0,
+    }, now, true, dimensions && model ? { ...dimensions, model } : dimensions, spentAt);
+  }
+
+  /** A session's cost without the suggestions known to be in it. */
+  private turnsCostUsd(sessionId: string): number {
+    const row = this.stmt(`SELECT (cost_microusd + cost_remainder_picousd / 1000000.0) / 1000000.0 - (SELECT COALESCE(SUM(cost_picousd), 0) / 1e12
+      FROM usage_session_suggestions WHERE session_id=? AND cost_pending=0) AS cost FROM usage_session_state WHERE session_id=?`)
+      .get(sessionId, sessionId) as { cost: number } | undefined;
+    return row?.cost ?? 0;
+  }
+
+  /** The sessions whose unread history may hold suggestions that count toward a budget over this one (#5539):
+   * its own, those of a campaign with a cost ceiling, and those its owner used today under a daily budget.
+   * Claude Code's own suggestions are never in a history. */
+  suggestionBudgetUnread(sessionId: string, now = Date.now()): string[] {
+    const owner = this.sessionPersonalUser(sessionId);
+    const daily = owner && (this.getUsageDailyBudget(owner.organizationId).perUserUsd ?? 0) > 0 ? owner : null;
+    return (this.stmt(`SELECT s.id FROM sessions s WHERE s.hydrated_seq < s.runner_history_tail_seq AND (s.id=?
+      OR (s.driver<>'claude-code' AND (s.id IN (SELECT session_id FROM campaign_budget_members WHERE root_id=?)
+        OR (COALESCE((SELECT active_at FROM usage_session_unread WHERE session_id=s.id), s.updated_at)>=?
+          AND EXISTS (SELECT 1 FROM session_ownership o LEFT JOIN session_launchers l ON l.session_id=o.session_id
+            WHERE o.session_id=s.id AND o.organization_id=? AND CASE o.owner_kind WHEN 'user' THEN o.owner_id ELSE l.user_id END=?)))))`)
+      .all(sessionId, this.campaignBudgets.costCeilingRoot(sessionId), Math.floor(now / 86_400_000) * 86_400_000,
+        daily?.organizationId ?? null, daily?.userId ?? null) as Array<{ id: string }>).map(({ id }) => id);
+  }
+
+  private static accruesUsage(payload: Extract<SessionEventPayload, { kind: "token_usage" }>): boolean {
+    return (!payload.parentToolUseId || payload.independentUsage === true) && payload.liveUsage !== "provisional" &&
+      !(payload.liveUsage === "settled" && !payload.accountingIncomplete && payload.costUsd === undefined && !payload.inputTokens &&
+        !payload.outputTokens && !payload.cachedInputTokens && !payload.cacheCreationInputTokens);
+  }
+
+  private usageRecordDimensions(sessionId: string, payload: Extract<SessionEventPayload, { kind: "token_usage" }>): UsageDimensions | null {
+    const sessionDimensions = this.usageDimensions(sessionId);
+    // A v104 runner names the model that produced the record; that beats the session's current
+    // model, which may already have moved on by the time a late usage event lands.
+    const eventModel = typeof payload.model === "string" ? payload.model.trim().slice(0, 128) : "";
+    return sessionDimensions && eventModel ? { ...sessionDimensions, model: eventModel } : sessionDimensions;
+  }
+
+  private priceUsageRecord(payload: Extract<SessionEventPayload, { kind: "token_usage" }>, dimensions: UsageDimensions | null) {
+    const inputTokens = ControlPlaneDb.usageToken(payload.inputTokens);
+    const outputTokens = ControlPlaneDb.usageToken(payload.outputTokens);
+    const cachedInputTokens = ControlPlaneDb.usageToken(payload.cachedInputTokens);
+    const cacheCreationTokens = ControlPlaneDb.usageToken(payload.cacheCreationInputTokens);
+    const buckets = {
+      // Codex reports input inclusive of the cached portion; Anthropic reports the uncached part.
+      uncachedInputTokens: dimensions && CODEX_DRIVERS.has(dimensions.driver)
+        ? Math.max(0, inputTokens - cachedInputTokens)
+        : inputTokens,
+      cachedInputTokens,
+      cacheCreationTokens,
+      outputTokens,
+    };
+    const reported = typeof payload.costUsd === "number" && Number.isFinite(payload.costUsd) && payload.costUsd >= 0
+      ? payload.costUsd
+      : null;
+    const priced = payload.accountingIncomplete
+      ? { costUsd: 0, costSource: "unpriced" as const, cacheSavingsUsd: 0 }
+      : priceUsage(this.usageRateTable, dimensions?.model, buckets, reported, payload.pricingContext, payload.costIsEstimate);
+    return { inputTokens, outputTokens, reasoningTokens: Math.min(outputTokens, ControlPlaneDb.usageToken(payload.reasoningOutputTokens)),
+      buckets, hasTokens: inputTokens > 0 || outputTokens > 0 || cachedInputTokens > 0 || cacheCreationTokens > 0, reported, priced };
   }
 
   private accrueUsageEventInTransaction(
@@ -18094,7 +18234,7 @@ export class ControlPlaneDb {
     occurredAt: number,
     source?: { historyEpoch: number | null; runnerSeq: number },
     eventId?: number,
-    suggestion?: { id: string; at: number },
+    suggestion?: { id: string; at: number; costPending: boolean },
   ): void {
     // Before any coverage check: a snapshot may already have accrued this record's cost, and a
     // hydrated history that arrives afterwards must still be flagged (#4069).
@@ -18165,37 +18305,10 @@ export class ControlPlaneDb {
         ).run(inputTokens, outputTokens, priced.costUsd, unpriced ? 1 : 0, occurredAt, occurredAt, sessionId);
       }
     }
-    if (payload.kind === "token_usage" && (!payload.parentToolUseId || payload.independentUsage === true) &&
-      payload.liveUsage !== "provisional" &&
-      !(closesLiveUsage && !payload.accountingIncomplete && payload.costUsd === undefined && !payload.inputTokens &&
-        !payload.outputTokens && !payload.cachedInputTokens && !payload.cacheCreationInputTokens)) {
-      const sessionDimensions = this.usageDimensions(sessionId);
-      // A v104 runner names the model that produced the record; that beats the session's current
-      // model, which may already have moved on by the time a late usage event lands.
-      const eventModel = typeof payload.model === "string" ? payload.model.trim().slice(0, 128) : "";
-      const dimensions = sessionDimensions && eventModel ? { ...sessionDimensions, model: eventModel } : sessionDimensions;
-      const inputTokens = ControlPlaneDb.usageToken(payload.inputTokens);
-      const outputTokens = ControlPlaneDb.usageToken(payload.outputTokens);
-      const cachedInputTokens = ControlPlaneDb.usageToken(payload.cachedInputTokens);
-      const cacheCreationTokens = ControlPlaneDb.usageToken(payload.cacheCreationInputTokens);
-      const reasoningTokens = Math.min(outputTokens, ControlPlaneDb.usageToken(payload.reasoningOutputTokens));
-      const buckets = {
-        // Codex reports input inclusive of the cached portion; Anthropic reports the uncached part.
-        uncachedInputTokens: dimensions && CODEX_DRIVERS.has(dimensions.driver)
-          ? Math.max(0, inputTokens - cachedInputTokens)
-          : inputTokens,
-        cachedInputTokens,
-        cacheCreationTokens,
-        outputTokens,
-      };
-      const hasTokens = inputTokens > 0 || outputTokens > 0 || cachedInputTokens > 0 || cacheCreationTokens > 0;
-      const reported = typeof payload.costUsd === "number" && Number.isFinite(payload.costUsd) && payload.costUsd >= 0
-        ? payload.costUsd
-        : null;
-      const priced = payload.accountingIncomplete
-        ? { costUsd: 0, costSource: "unpriced" as const, cacheSavingsUsd: 0 }
-        : priceUsage(this.usageRateTable, dimensions?.model, buckets, reported, payload.pricingContext, payload.costIsEstimate);
-      const cost = ControlPlaneDb.usageCostParts(priced.costUsd);
+    if (payload.kind === "token_usage" && ControlPlaneDb.accruesUsage(payload)) {
+      const dimensions = this.usageRecordDimensions(sessionId, payload);
+      const { inputTokens, outputTokens, reasoningTokens, buckets, hasTokens, reported, priced } = this.priceUsageRecord(payload, dimensions);
+      const cost = ControlPlaneDb.usageCostParts(suggestion?.costPending ? 0 : priced.costUsd);
       const remainderRow = this.stmt(
         "SELECT cost_remainder_picousd FROM usage_session_state WHERE session_id=?",
       ).get(sessionId) as { cost_remainder_picousd: number } | undefined;
@@ -18213,8 +18326,9 @@ export class ControlPlaneDb {
         // A suggested follow-up without a rate counts its tokens only: it never blocks a budget (#5539).
         unpricedRecords: counted && priced.costSource === "unpriced" && !suggestion ? 1 : 0,
       }, occurredAt, true, dimensions, suggestion?.at);
-      if (suggestion) this.stmt("INSERT INTO usage_session_suggestions VALUES (?, ?, ?, ?, ?)")
-        .run(sessionId, suggestion.id, inputTokens, outputTokens, cost.microusd * 1_000_000 + cost.remainderPicousd);
+      if (suggestion) this.stmt("INSERT INTO usage_session_suggestions VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
+        .run(sessionId, suggestion.id, inputTokens, outputTokens, Math.round(priced.costUsd * 1e12), dimensions?.model ?? "", suggestion.at,
+          suggestion.costPending ? 1 : 0);
       const ratePriced = suggestion ? null : ratePricedUsageRecord(payload);
       if (ratePriced) this.countRatePricedUsageInTransaction(sessionId, ratePriced, occurredAt);
       if (eventId !== undefined && dimensions?.driver === "claude-code" && counted && priced.costSource === "providerReported") {
@@ -18282,10 +18396,13 @@ export class ControlPlaneDb {
    * then; what was counted since only makes the snapshot look behind, which never lowers a total. */
   suggestionUsageOutside(snapshot: SessionSnapshot): { tokensIn: number; tokensOut: number; costUsd: number } {
     const usage = this.sessionSuggestionUsage(snapshot.id);
-    if (!usage.costUsd) return usage;
+    return usage.costUsd && this.snapshotCostUnnamed(snapshot) ? { ...usage, costUsd: 0 } : usage;
+  }
+
+  private snapshotCostUnnamed(snapshot: SessionSnapshot): boolean {
     const runner = this.stmt("SELECT r.protocol_version AS version FROM sessions s JOIN runners r ON r.runner_id=s.runner_id WHERE s.id=?")
       .get(snapshot.id) as { version: number | null } | undefined;
-    return snapshot.costIncludesSuggestions || !runnerSupportsProtocol(runner?.version, "promptSuggestionRequests") ? { ...usage, costUsd: 0 } : usage;
+    return snapshot.costIncludesSuggestions === true || !runnerSupportsProtocol(runner?.version, "promptSuggestionRequests");
   }
 
   /** The two compare only once what the snapshot leaves out is added. */
@@ -18338,6 +18455,7 @@ export class ControlPlaneDb {
       runner_history_epoch: number | null; covered_through_seq: number; rate_priced_status: number;
     } | undefined;
     const current = row ?? { input_tokens: 0, output_tokens: 0, cost_microusd: 0, cost_remainder_picousd: 0 };
+    this.noteUnreadHistoryInTransaction(sessionId, snapshot, row?.covered_through_seq ?? 0);
     const target = {
       inputTokens: ControlPlaneDb.usageToken(snapshot.tokensIn),
       outputTokens: ControlPlaneDb.usageToken(snapshot.tokensOut),
@@ -22647,6 +22765,7 @@ export class ControlPlaneDb {
         attachments.length ? attachments.reduce((latest, attachment) => Math.max(latest, attachment.ts), 0) : null,
         attachments.length,
         id);
+      this.restartUnreadHistoryInTransaction(id);
       this.stmt("DELETE FROM session_pruned_tool_calls WHERE session_id=?").run(id);
       this.questionAnswerers.historyReset(id);
     } else if (historyEpoch !== undefined) {
@@ -22831,6 +22950,7 @@ export class ControlPlaneDb {
             runner_registration_snapshot_fingerprint=NULL,
             event_epoch=event_epoch+1, retained_attachment_through_seq=0, ${CLEAR_HISTORY_PRUNE_SQL} WHERE id=?`,
       ).run(id);
+      this.restartUnreadHistoryInTransaction(id);
       this.stmt("DELETE FROM session_pruned_tool_calls WHERE session_id=?").run(id);
       this.questionAnswerers.historyReset(id);
       this.db.exec("COMMIT");

@@ -489,6 +489,12 @@ export class CampaignBudgetLedger {
       maxToolCalls: lowered(current.maxToolCalls, row.tool_limit, row.user_tool_limit) };
   }
 
+  /** The campaign whose cost ceiling governs a member, if one does. */
+  costCeilingRoot(sessionId: string): string | null {
+    const rootId = this.governingRoot(sessionId);
+    return rootId && this.costCeiling(rootId) ? rootId : null;
+  }
+
   /** Whether the Human authorized a cost ceiling, the only limit that needs priced usage. */
   costCeiling(rootId: string): boolean {
     const row = this.sql.prepare("SELECT authority FROM campaign_budgets WHERE root_id=?").get(rootId) as { authority: string } | undefined;

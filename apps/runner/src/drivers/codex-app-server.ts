@@ -1093,7 +1093,7 @@ export class CodexAppServerDriver implements Driver {
   }
 
   providerActivitySettled(): Promise<boolean> {
-    return this.background()?.settled() ?? Promise.resolve(false);
+    return this.background()?.settled() ?? Promise.resolve(true);
   }
 
   /** `thread/sample` (experimental) answers from a hidden copy of the thread, so the conversation, its

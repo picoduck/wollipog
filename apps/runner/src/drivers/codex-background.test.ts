@@ -156,35 +156,100 @@ test("an idle bound child can still own a terminal, but unrelated or excess rece
   activity.close();
 });
 
+type Reply = "idle" | "working" | "timeout" | "failed" | "no list" | "no process id" | "active" | "read failed" | "read another" | "read no status" | "not loaded";
+const RPC_ERROR = { code: -32600, message: "thread not found" };
+
+/** A root and one child. `slow` answers with `replies` in turn, the last one from then on; the other thread does nothing. */
+function replies(slow: string, ...answers: Reply[]) {
+  let readings = 0, terminalLists = 0;
+  const next = () => answers[Math.min(readings, answers.length) - 1]!;
+  const observed = observe(async (method, params) => {
+    const { threadId } = params as { threadId: string };
+    if (threadId === slow && (method === "thread/read" || slow === "root")) readings++;
+    if (method === "thread/read") {
+      const reply = threadId === slow ? next() : "idle";
+      if (reply === "read failed") throw RPC_ERROR;
+      return { thread: { id: reply === "read another" ? "stranger" : threadId,
+        ...(reply === "read no status" ? {} : { status: { type: reply === "active" ? "active" : reply === "not loaded" ? "notLoaded" : "idle" } }) } };
+    }
+    if (threadId !== slow) return { data: [] };
+    terminalLists++;
+    const reply = next();
+    if (reply === "timeout") throw { requestTimeout: true };
+    if (reply === "failed" || reply === "not loaded") throw RPC_ERROR;
+    return reply === "no list" ? {} : { data: reply === "working" ? [{ processId: "1" }] : reply === "no process id" ? [{}] : [] };
+  });
+  return { ...observed, lists: () => terminalLists };
+}
+/** Every answer so far to the callers that wait. */
+function waiter(activity: CodexBackgroundActivity) {
+  const answers: boolean[] = [];
+  return { answers, ask: async () => { void activity.settled().then((running) => answers.push(running)); await setImmediate(); } };
+}
+
 test("a lookup that ran out of time is no answer: the wait lasts until a later one tells (#5539)", async t => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
-  for (const slow of ["root", "child"]) for (const [later, expected, lookups] of [["idle", false, 2], ["working", true, 2], ["timeout", false, 2]] as const) {
+  for (const slow of ["root", "child"]) for (const [later, expected] of [["idle", false], ["working", true]] as const) {
     let calls = 0;
     const { activity } = observe(async (method, params) => {
       const { threadId } = params as { threadId: string };
       if (method === "thread/read") return { thread: { id: threadId, status: { type: "idle" } } };
       if (threadId !== slow) return { data: [] };
-      if (++calls === 1 || later === "timeout") throw { requestTimeout: true };
+      if (++calls === 1) throw { requestTimeout: true };
       return { data: later === "working" ? [{ processId: "1" }] : [] };
     });
     activity.bind("root", "child");
-    const answers: boolean[] = [];
-    void activity.settled().then((running) => answers.push(running));
-    await setImmediate();
-    void activity.settled().then((running) => answers.push(running));
-    await setImmediate();
+    const { answers, ask } = waiter(activity);
+    await ask(); await ask();
     assert.deepEqual(answers, [], `${slow}: neither during that reading nor after it`);
     t.mock.timers.tick(5_000);
     await setImmediate();
-    assert.deepEqual([answers, calls], [[expected, expected], lookups], `${slow}, then ${later}`);
+    assert.deepEqual([answers, calls], [[expected, expected], 2], `${slow}, then ${later}`);
     activity.close();
   }
+});
+
+test("a thread nothing is known about is never idle, however its lookups fail; a later reading that tells is (#5539)", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  for (const slow of ["root", "child"]) for (const unknown of ["timeout", "failed", "no list", "no process id",
+    ...(slow === "child" ? ["read failed", "read another", "read no status"] as const : [])] as Reply[]) for (const [last, expected] of [["idle", false], ["working", true],
+      ...(slow === "child" ? [["active", true], ["not loaded", false]] as const : [])] as Array<[Reply, boolean]>) {
+    const label = `${slow}: ${unknown}, then ${last}`;
+    const h = replies(slow, unknown, unknown, unknown, last);
+    h.activity.bind("root", "child");
+    const { answers, ask } = waiter(h.activity);
+    await ask();
+    for (let i = 0; i < 10; i++) { t.mock.timers.tick(5_000); await setImmediate(); }
+    assert.deepEqual([answers, h.changes], [[], []], `${label}: unknown for as long as nothing asks again`);
+    const lists = h.lists();
+    assert.ok(lists <= 2, `${label}: ${lists} lookups, so it is not polled`);
+    // Each later event reads again, as before; those that still can't tell change nothing.
+    for (let i = 0; i < 4 && !answers.length; i++) { h.activity.refresh(); await setImmediate(); }
+    assert.deepEqual([answers, h.changes], [[expected], expected ? [true] : []], label);
+    h.activity.close();
+  }
+});
+
+test("asking again after a lookup failed starts one reading, not a poll (#5539)", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const h = replies("root", "failed");
+  const { answers, ask } = waiter(h.activity);
+  for (let i = 1; i <= 3; i++) {
+    await ask();
+    for (let j = 0; j < 10; j++) { t.mock.timers.tick(5_000); await setImmediate(); }
+    assert.deepEqual([h.lists(), answers], [i, []]);
+  }
+  h.activity.close();
+  await setImmediate();
+  assert.deepEqual(answers, [true, true, true], "a closed reader never says idle");
 });
 
 test("the reading a finished turn starts tells whether work remains (#5539)", async () => {
   let terminal = true;
   const { activity } = observe(async () => ({ data: terminal ? [{ processId: "1" }] : [] }));
-  assert.equal(await activity.settled(), false, "nothing was ever seen");
+  const unseen = observe(async () => ({ data: [] }));
+  assert.equal(await unseen.activity.settled(), false, "nothing was read yet, so it reads once");
+  unseen.activity.close();
   activity.refresh();
   const first = activity.settled();
   activity.refresh(); // a reading overtaken by a newer event does not answer
@@ -195,6 +260,6 @@ test("the reading a finished turn starts tells whether work remains (#5539)", as
   activity.refresh();
   const closing = activity.settled();
   activity.close();
-  assert.equal(await closing, false);
-  assert.equal(await activity.settled(), false);
+  assert.equal(await closing, true, "never idle once closed");
+  assert.equal(await activity.settled(), true);
 });

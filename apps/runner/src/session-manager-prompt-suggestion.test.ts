@@ -957,6 +957,74 @@ for (const older of ["control plane", "runner"] as const) for (const prices of [
   }, { ratePricedUsage });
 }
 
+/* The control plane is restored from a copy made before a stop reported a suggestion, and gets the runner's snapshot before that history. */
+for (const runner of ["current", "rolled back"] as const) for (const price of ["received", "lost"] as const) for (const reported of ["a suggestion", "a turn"] as const)
+  for (const historyFirst of [false, true]) for (const ratePricedUsage of [[], undefined]) {
+    // A runner that keeps no usage entries and never got a turn's price loses that price, with or without a suggestion.
+    if (!ratePricedUsage && price === "lost") continue;
+    asks(`a restored control plane, the ${runner} runner's price ${price}, ${historyFirst ? "history" : "snapshot"} first: ${reported} counts once (${JSON.stringify(ratePricedUsage)})`, async (h) => {
+      const copy = join(h.root, "copy.db");
+      let after = false;
+      const old = () => after && runner === "rolled back";
+      const { db, organizationId } = connect(h, {}, (message) => void setImmediate(() => {
+        if (after && price === "lost") return;
+        if (old()) h.store.patchMeta(ID, { costUsd: message.costUsd, acknowledgedCostUsd: message.costUsd });
+        else h.manager.syncPricedSessionCost(ID, message.costUsd, undefined, undefined, message);
+      }), () => !after);
+      const speak = (one: ControlPlaneDb) => one.raw().prepare("UPDATE runners SET protocol_version=?").run(old() ? RUNNER_CAPABILITY_MIN_PROTOCOL.promptSuggestionRequests - 1 : PROTOCOL_VERSION);
+      h.internals.controlPlaneProtocolVersion = () => PROTOCOL_VERSION;
+      const turn = async (text: string, tokens: number) => {
+        const running = await h.begin(text);
+        h.spend(priced(tokens));
+        await h.settled();
+        running.settle("end_turn");
+        await h.until(h.idle, `${text} finishes`);
+        await h.settled();
+      };
+      let restored: ControlPlaneDb | undefined;
+      try {
+        await turn("first", 2_000);
+        db.raw().prepare("VACUUM INTO ?").run(copy);
+        if (reported === "a turn") await turn("ordinary", 1_000);
+        else {
+          h.store.patchMeta(ID, { promptSuggestionUsage: [{ ...priced(1_000), id: "a", at: Date.now() }] });
+          await h.manager.stop(ID);
+          await h.settled();
+        }
+        after = true;
+        speak(db);
+        h.store.patchMeta(ID, { status: "idle" });
+        await turn("second", 500);
+
+        restored = ControlPlaneDb.open(copy);
+        restored.setUsageRateTable(new Map([["rated", { inputCostPerToken: 0.001, outputCostPerToken: 0.001, cacheReadCostPerToken: 0.001, cacheCreationCostPerToken: 0.001 }]]));
+        speak(restored);
+        const hub = new Hub(restored);
+        hub.isRunnerOnline = () => true; hub.sessionChangedById = () => {}; hub.sendToRunner = () => true;
+        hub.requestFromRunner = () => new Promise(() => {}); // the test reads the history itself
+        const service = new SessionsService(restored, hub, { info() {}, warn() {}, error() {} });
+        const { userId } = restored.localIdentityContext();
+        const totals = () => [restored!.getSession(ID)!.costUsd, restored!.userCostTodayUsd(organizationId, userId, Date.now())].map((value) => Math.round(value * 1e6) / 1e6);
+        assert.deepEqual(totals(), [2, 2]);
+        const { costIncludesSuggestions: _, ...stored } = h.store.projectSnapshotForProtocol(h.store.sessionSnapshot(ID, PROTOCOL_VERSION)!, PROTOCOL_VERSION);
+        const meta = h.store.readMeta(ID)!;
+        // An older runner's snapshot names no part of its cost as suggestions'.
+        const snapshot = old() ? { ...stored, costUsd: meta.costUsd, ...(stored.acknowledgedCostUsd === undefined ? {} : { acknowledgedCostUsd: meta.acknowledgedCostUsd }) }
+          : h.store.sessionSnapshot(ID, PROTOCOL_VERSION)!;
+        const apply = () => service.applySessionRuntimeUpdate("runner", snapshot as never);
+        const read = () => {
+          const { hydratedSeq, historyEpoch } = restored!.getRunnerHistoryState(ID)!;
+          const events = h.sent.flatMap((message) => message.type === "session_event" && message.seq! > hydratedSeq ? [{ seq: message.seq!, ts: message.ts ?? Date.now(), payload: message.payload }] : []);
+          assert.equal(restored!.appendHydratedPage(ID, { afterSeq: hydratedSeq, historyEpoch: historyEpoch!, eventEpoch: restored!.getSession(ID)!.eventEpoch ?? 0 }, events).applied, true);
+        };
+        if (historyFirst) { read(); apply(); } else { apply(); read(); }
+        assert.deepEqual(totals(), [3.5, 3.5]);
+        apply(); apply();
+        assert.deepEqual(totals(), [3.5, 3.5], "the same snapshot again");
+      } finally { await h.settled(); restored?.close(); db.close(); }
+    }, { ratePricedUsage });
+  }
+
 /* A thread whose terminal lookup ran out of time, as the real Codex reader handles it. */
 for (const [label, lookups, during, expected] of [
   ["finds nothing", ["timeout", "idle"], null, ["automatic"]],
@@ -964,18 +1032,21 @@ for (const [label, lookups, during, expected] of [
   ["comes after a new turn", ["timeout", "idle"], async (h) => { await h.finish("second"); }, ["second"]],
   ["comes after a cancel", ["timeout", "idle"], async (h) => { h.manager.cancel(ID); }, []],
   ["comes after a stop", ["timeout", "idle"], async (h) => { await h.manager.stop(ID); }, []],
+  ["runs out of time too", ["timeout", "timeout", "timeout"], null, []],
+  ["fails", ["timeout", "failed", "failed"], null, []],
 ] as Array<[string, string[], ((h: ReturnType<typeof asking>) => Promise<void>) | null, Array<string | undefined>]>) {
-  asks(`an automatic turn's background lookup runs out of time and the next one ${label}`, async (h, t) => {
+  for (const slow of ["root", "child"]) asks(`an automatic turn's ${slow} background lookup runs out of time and the next one ${label}`, async (h, t) => {
     t.mock.timers.enable({ apis: ["setTimeout"] });
-    let calls = 0;
+    let calls = 0, recovered = false;
     const activity = new CodexBackgroundActivity({ requestWithDeadline: async (method: string, params: unknown) => {
       const { threadId } = params as { threadId: string };
       if (method === "thread/read") return { thread: { id: threadId, status: { type: "idle" } } };
-      if (threadId === "root") return { data: [] };
-      const answer = lookups[Math.min(calls++, lookups.length - 1)];
+      if (threadId !== slow) return { data: [] };
+      const answer = recovered ? "idle" : lookups[Math.min(calls++, lookups.length - 1)];
       if (answer === "timeout") throw { requestTimeout: true };
+      if (answer === "failed") throw { code: -32600 };
       return { data: answer === "working" ? [{ processId: "1" }] : [] };
-    } } as never, "root", (running) => h.launch().callbacks.onProviderActivity!(running), () => false);
+    } } as never, "root", (running) => { if (h.launches.length) h.launch().callbacks.onProviderActivity!(running); }, () => false);
     try {
       h.provider.working = () => activity.settled();
       activity.bind("root", "child");
@@ -986,6 +1057,11 @@ for (const [label, lookups, during, expected] of [
       if (second) turns.second = second;
       for (const _ of lookups.slice(1)) { t.mock.timers.tick(5_000); await h.settled(); }
       assert.deepEqual(h.ready().map(({ turnId }) => turnId), expected.flatMap((name) => name ? [turns[name]] : []));
+      // Whatever was unknown until now, a reading that shows everything idle lets a turn still waiting have its one request.
+      recovered = true;
+      const before = h.ready().length;
+      for (let i = 0; i < 3; i++) { activity.refresh(); await h.settled(); }
+      assert.equal(h.ready().length - before, !during && !expected.length ? 1 : 0);
     } finally { activity.close(); }
   });
 }
