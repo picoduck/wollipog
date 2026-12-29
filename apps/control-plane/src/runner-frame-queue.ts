@@ -84,6 +84,7 @@ const PRESSURE_TYPES = new Set([
   "process_status", "durable_session_command_update", "session_command_invocation_update",
   "shell_snapshot", "shell_output", "shell_inventory_complete", "governance_tripped",
   "runner_processing_barrier", "review_session_update", "agents_updated", "runner_capacity_status",
+  "session_prompt_suggestion",
 ]);
 
 interface QueuedFrame<T, P> {

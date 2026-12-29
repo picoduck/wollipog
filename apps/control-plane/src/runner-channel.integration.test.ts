@@ -894,6 +894,7 @@ RunnerFrameQueue.prototype.enqueue = function(message,bytes) {
         republishSessionIds: () => snapshots.map((snapshot) => snapshot.id),
         republishSessionSnapshot: (id) => current.get(id),
         republishSessionQueue: (id) => ({ type: "session_queue", sessionId: id, queue: [] }),
+        republishPromptSuggestion: () => null,
       }, (message) => message, writeWindow, () => socket.terminate(),
       (details) => t.diagnostic(JSON.stringify(details)), durable && invocations ? { durable, invocations } : undefined) : new ProcessingWindow(snapshots.map((snapshot) => snapshot.id), (id) => {
         const snapshot = current.get(id);

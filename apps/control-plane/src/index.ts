@@ -236,6 +236,7 @@ import { DictationKeys } from "./dictation-keys.js";
 import { registerDictationRoutes } from "./dictation-route.js";
 import { OpenRouterDictation } from "./openrouter-dictation.js";
 import { registerAgentQuestionSettingsRoutes } from "./agent-question-settings-route.js";
+import { registerPromptSuggestionSettingsRoutes } from "./prompt-suggestion-settings-route.js";
 import { registerOrchestratorSettingsRoutes } from "./orchestrator-settings-route.js";
 import { registerReviewSettingsRoutes } from "./review-settings-route.js";
 import { ReviewSettingsService } from "./review-settings.js";
@@ -1163,6 +1164,7 @@ registerCampaignLocationRoutes(app, { campaignLocations, requestPrincipal });
 registerHostingVideoEvidenceRoutes(app, { video: videoEvidence, requestPrincipal });
 registerArtifactUploadSettingsRoutes(app, db, hub, requestPrincipal);
 registerAgentQuestionSettingsRoutes(app, db, hub, requestPrincipal);
+registerPromptSuggestionSettingsRoutes(app, db, hub, requestPrincipal);
 registerDictationRoutes(app, {
   db,
   keys: new DictationKeys(`${DB_PATH}.dictation-keys`),
@@ -1827,6 +1829,10 @@ app.register(async (instance) => {
         svc.onSessionQueue(runnerId!, msg.sessionId, msg.queue, msg.held, msg.activeTurnId);
         break;
       }
+      case "session_prompt_suggestion":
+        // Ephemeral like the queue: never stored, and only from the session's owning runner.
+        svc.onPromptSuggestion(runnerId!, msg.sessionId, msg.suggestion);
+        break;
       case "process_status":
         app.log.info(
           `process[${msg.sessionId}] ${msg.processStatus}` +
@@ -3931,7 +3937,7 @@ ownerSessionStatus.define("GET", "/api/sessions/archive-page", async (req, reply
   return "error" in page ? reply.code(400).send(page) : page;
 });
 
-registerSessionLookupRoute(app, { db, requestPrincipal,withQueue: (session) => hub.withQueue(session,true) });
+registerSessionLookupRoute(app, { db, requestPrincipal,withQueue: (session) => hub.withPromptSuggestion(hub.withQueue(session,true)) });
 
 ownerSessionStatus.define("GET", "/api/sessions/:id", async (req, reply) => {
   const id = (req.params as { id: string }).id;
@@ -5236,14 +5242,15 @@ ownerSessionStatus.define("POST", "/api/sessions/:id/result/acknowledge", async 
 
 app.post("/api/sessions/:id/command-invocations", async (req, reply) => {
   const id = (req.params as { id: string }).id;
-  return respond(reply, svc.invokeSessionCommand(id, req.body as InvokeSessionCommandRequest));
+  const body = req.body as InvokeSessionCommandRequest;
+  return respond(reply, requestHuman(req) ? svc.invokeSessionCommandFromHuman(id, body) : svc.invokeSessionCommand(id, body));
 });
 
 app.post("/api/sessions/:id/steer", async (req, reply) => {
   const id = (req.params as { id: string }).id;
   const body = req.body as SteerRequest;
-  const result = await svc.steer(id, body);
   const human = requestHuman(req);
+  const result = human ? await svc.steerFromHuman(id, body) : await svc.steer(id, body);
   if (human && result.ok && typeof body.reviewedResultRevision === "string" && body.reviewedResultRevision &&
       body.reviewedResultRevision.length <= 200 &&
       db.reviewSessionResultAfterSteering(id, human.userId, body.submissionId, body.reviewedResultRevision)) hub.sessionChangedById(id);

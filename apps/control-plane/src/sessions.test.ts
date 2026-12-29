@@ -525,6 +525,8 @@ class FakeHub {
     return this.activeTurnIds.get(sessionId);
   }
 
+  syncSessionPromptSuggestions(): void {}
+
   setSessionQueue(sessionId: string, queue: QueuedPromptView[], held = false, activeTurnId?: string): void {
     this.queuedPrompts.set(sessionId, queue);
     this.calls.push({ method: "setSessionQueue", args: [sessionId, queue, held, activeTurnId] });

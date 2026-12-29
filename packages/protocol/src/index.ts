@@ -187,6 +187,7 @@ export { PROMPT_TITLE_MAX, titleFromPrompt } from "./session-title.js";
 export { plainTextPreview } from "./plain-text-preview.js";
 export * from "./campaign-work-ledger.js";
 export * from "./historical-evidence.js";
+export * from "./prompt-suggestion.js";
 export {
   SLASH_COMMAND_NAME_CHARACTERS,
   isSlashCommandName,
@@ -654,6 +655,10 @@ export const RUNNER_CAPABILITY_MIN_PROTOCOL = {
    * ways: the control plane sends it only to such a runner, and the runner adds the block only
    * when such a control plane sent it, so either older peer keeps today's prompts. */
   agentQuestionGuidance: 428,
+  /** v447 carries Suggested Follow-Ups (#5536). Checked both ways: the control plane says which
+   * sessions may have one only to such a runner, and the runner offers one only to such a control
+   * plane, so either older peer behaves as before. */
+  promptSuggestions: 447,
   sessionVideoArtifactAttach: 186,
   worktreeSetup: 141,
   worktreeTeardownPorts: 145,
@@ -1810,6 +1815,8 @@ export interface AgentCapabilities {
    * returned by a tool; see `imageToolResults`. */
   supportsImages: boolean;
   supportsApprovals: boolean;
+  /** Runner-attested (#5536): this installation can predict the person's next message. */
+  supportsPromptSuggestions?: boolean;
   /**
    * Runner-attested (protocol v179): this installation's MCP client hands `image` content from a
    * tool result to the model as image input, for every catalog model that does not advertise its
@@ -9120,6 +9127,9 @@ export interface SessionView {
   costUnpricedAcknowledged?: boolean;
   /** Prompts queued behind the running turn (ephemeral; absent/empty ⇒ nothing queued). */
   queued?: QueuedPromptView[];
+  /** The suggested follow-up to the last turn (#5536). Ephemeral: only dashboards of people who can
+   * send messages here receive it. It is never stored, exported, shared or sent to an agent. */
+  promptSuggestion?: import("./prompt-suggestion.js").PromptSuggestion;
   /** Durable user prompts rendered in the transcript while delivery remains incomplete/terminal. */
   pendingPrompts?: PendingPromptView[];
   /** The runner is temporarily holding the preserved FIFO behind a runtime or control boundary. */
@@ -10556,6 +10566,14 @@ export interface SessionQueueMessage {
   activeTurnId?: string;
 }
 
+/** v447 (#5536): a session's current suggested follow-up, or null once it no longer applies. It is
+ * ephemeral like the queue: replaced as a whole, sent again after a reconnect, never persisted. */
+export interface SessionPromptSuggestionMessage {
+  type: "session_prompt_suggestion";
+  sessionId: string;
+  suggestion: import("./prompt-suggestion.js").PromptSuggestion | null;
+}
+
 export type InterruptTurnResultReason =
   | "applied"
   | "session_not_found"
@@ -10927,6 +10945,7 @@ export type RunnerToControlPlane =
   | SubscriptionUsageInventoryMessage
   | SubscriptionUsageRefreshResultMessage
   | SessionQueueMessage
+  | SessionPromptSuggestionMessage
   | InterruptTurnResultMessage
   | StopBackgroundJobResultMessage
   | ReleaseQueueHoldResultMessage
@@ -11032,6 +11051,8 @@ export interface SessionLaunchSpec {
   antigravityFullControlChild?: true;
   artifactUploads?: ArtifactUploadPreference;
   agentQuestions?: AgentQuestionPreference;
+  /** v447 (#5536): whether this session may have suggested follow-ups. */
+  promptSuggestions?: boolean;
   projectMemory?: SessionProjectMemory;
   /** Protocol v334 (#4353): why the control plane chose `providerAccountId`. Never names an account. */
   providerAccountSelection?: import("./provider-account-selection.js").ProviderAccountSelectionRecord;
@@ -11106,6 +11127,8 @@ export interface PromptSessionMessage {
   issueClosureResume?: true;
   artifactUploads?: ArtifactUploadPreference;
   agentQuestions?: AgentQuestionPreference;
+  /** v447 (#5536): whether this session may have suggested follow-ups. */
+  promptSuggestions?: boolean;
   projectMemory?: SessionProjectMemory;
   type: "prompt_session";
   sessionId: string;
@@ -11244,6 +11267,8 @@ export interface DurableSessionCommandMessage {
   /** Current policy outside the immutable command digest; refreshed on transport retry. */
   artifactUploads?: ArtifactUploadPreference;
   agentQuestions?: AgentQuestionPreference;
+  /** v447 (#5536): whether this session may have suggested follow-ups. */
+  promptSuggestions?: boolean;
   projectMemory?: SessionProjectMemory;
   type: "durable_session_command";
   requestId: string;
@@ -13170,6 +13195,7 @@ export type ControlPlaneToRunner =
   | AgentControlCredentialRegisteredMessage
   | { type: "set_session_artifact_uploads"; sessionId: string; preference: ArtifactUploadPreference }
   | { type: "set_session_agent_questions"; sessionId: string; preference: AgentQuestionPreference }
+  | { type: "set_session_prompt_suggestions"; sessionId: string; enabled: boolean }
   | { type: "set_session_project_memory"; sessionId: string; projectMemory: SessionProjectMemory }
   | StartSessionMessage
   | PromptSessionMessage

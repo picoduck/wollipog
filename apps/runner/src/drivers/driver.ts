@@ -228,6 +228,18 @@ export interface DriverCallbacks {
   onSteeringAvailability?: (available: boolean) => void;
   /** The live provider turn coordinate changed; refresh queue admission immediately. */
   onSteeringTurnChanged?: () => void;
+  /** Whether this session may offer prompt suggestions (#5536): its user wants them, a person converses
+   * in it, and the control plane relays them. It can change while the provider runs, so read it at
+   * each launch and each turn rather than keeping a copy. */
+  promptSuggestionsEnabled?: () => boolean;
+  /** The runner's id for the turn the provider is on now, or finished last. Read it when that turn's
+   * result arrives, before reporting the result or asking for a suggestion, and keep it: by the time a
+   * suggestion arrives another turn may have started, or even finished. */
+  promptSuggestionTurn?: () => string | undefined;
+  /** The provider suggests this as the user's next message after turn `turnId`, the value
+   * `promptSuggestionTurn` gave for it. Call it as late as you like: a suggestion that outlives its
+   * turn is dropped, as is one that is not a single line of 1 to 240 characters. */
+  onPromptSuggestion?: (text: string, turnId: string) => void;
 }
 
 export interface DriverOptions {

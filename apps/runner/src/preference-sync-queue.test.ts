@@ -533,3 +533,18 @@ test("duplicate preference matching newest pending value does not inherit priori
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("a Prompt Suggestions value coalesces like the other preferences, keeps false, and is its own barrier exception (#5536)", () => {
+  const applied: Array<[string, SessionPreferenceUpdate, string | undefined]> = [];
+  const queue = new SessionPreferenceSyncQueue((sessionId, update, priority) => { applied.push([sessionId, { ...update }, priority]); });
+  queue.enqueue("s_1", { agentQuestions: "text" });
+  queue.enqueue("s_1", { promptSuggestions: true });
+  queue.enqueue("s_1", { promptSuggestions: false });
+  queue.enqueue("s_2", { promptSuggestions: false });
+  flushPreferenceSyncBarrier(queue, { type: "set_session_prompt_suggestions", sessionId: "s_1", enabled: false });
+  assert.deepEqual(applied, [], "a preference frame never flushes the queue it is about to join");
+  flushPreferenceSyncBarrier(queue, { type: "prompt_session", sessionId: "s_1", text: "continue" } as ControlPlaneToRunner);
+  flushPreferenceSyncBarrier(queue, { type: "prompt_session", sessionId: "s_2", text: "continue" } as ControlPlaneToRunner);
+  assert.deepEqual(applied, [["s_1", { agentQuestions: "text", promptSuggestions: false }, "high"], ["s_2", { promptSuggestions: false }, "normal"]]);
+  queue.stop();
+});
