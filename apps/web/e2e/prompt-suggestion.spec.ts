@@ -16,8 +16,10 @@ test("the longest suggestions here are exactly 240 characters", () => {
   expect([...WIDE]).toHaveLength(240);
 });
 
-async function open(page: Page, suggestion: string, extra = "") {
-  const { width, height } = page.viewportSize()!;
+/** `above` is what the app shows over the session: its own header, on a phone. */
+async function open(page: Page, suggestion: string, extra = "", above = 0) {
+  const { width, height: visible } = page.viewportSize()!;
+  const height = visible - above;
   await page.goto(`/session-usage-e2e.html?width=${width}&height=${height}&composer=codex${extra}&suggestion=${encodeURIComponent(suggestion)}`);
   await expect(page.locator(".composer-box")).toHaveClass(/is-suggesting/);
 }
@@ -57,6 +59,15 @@ async function expectWhole(page: Page, box: ".composer-input" | ".composer-idle-
   await expectPageNoHorizontalOverflow(page);
   await expectNoHorizontalOverflow(page.locator(".composer"), "The composer");
   return shown.lines;
+}
+
+/** However tall the suggestion, the reply it follows can still be read above it. */
+async function expectLastReplyReadable(page: Page) {
+  await expect.poll(async () => {
+    const reader = (await page.locator(".detail-reader").boundingBox())!;
+    const reply = (await page.getByText(/^Answer 4:/).boundingBox())!;
+    return Math.min(reply.y - reader.y, reader.y + reader.height - reply.y - reply.height);
+  }, "the last reply is whole inside the transcript").toBeGreaterThanOrEqual(0);
 }
 
 test.describe("with a mouse and keyboard at 1280px", () => {
@@ -174,6 +185,7 @@ for (const [width, height] of [[320, 640], [393, 852]] as const) {
         await expect(page.locator(".composer-box")).not.toHaveClass(/idle-collapsed/);
         await expect(page.locator(".composer-input")).toBeFocused();
         expect(await expectWhole(page, ".composer-input", ".composer-use-suggestion")).toBeGreaterThan(4.5);
+        await expectLastReplyReadable(page);
       });
     }
 
@@ -187,9 +199,43 @@ for (const [width, height] of [[320, 640], [393, 852]] as const) {
           await expect(page.locator(".composer-input")).toBeFocused();
           expect(await expectWhole(page, ".composer-input", ".composer-use-suggestion")).toBeGreaterThan(10);
           await expectFullyInViewport(page.locator(".composer-box"), "The composer");
+          await expectLastReplyReadable(page);
+          // Only the suggestion is smaller: iOS zooms into a box whose own text is under 16px.
+          await expect(page.locator(".composer-input")).toHaveCSS("font-size", "16px");
         });
       }
     }
+
+    test("under the app's header the longest suggestion leaves the reply readable, and an open keyboard leaves Use and Send", async ({ page }) => {
+      const text = "W".repeat(240);
+      await open(page, text, "", 48);
+      await page.locator(".composer-idle-preview").tap();
+      await expectWhole(page, ".composer-input", ".composer-use-suggestion");
+      await expectLastReplyReadable(page);
+      // The keyboard shrinks the page, as it does where `interactive-widget` is honoured.
+      for (const visible of [400, 320]) {
+        await page.setViewportSize({ width, height: visible });
+        await open(page, text, "", 48);
+        await page.locator(".composer-idle-preview").tap();
+        await expect(page.locator(".composer-input")).toBeFocused();
+        // `toBeInViewport` also counts what the session's own frame cuts off.
+        for (const name of ["Use Suggestion", "Send"]) {
+          await expect(page.getByRole("button", { name, exact: true }), `${name} at ${visible}px`).toBeInViewport({ ratio: 1 });
+        }
+        // The box keeps to its limit, and what it can't show scrolls inside it.
+        const box = await page.locator(".composer-input").evaluate((element) => {
+          element.scrollTop = element.scrollHeight;
+          return { height: element.clientHeight, limit: parseFloat(getComputedStyle(element).maxHeight), below: element.scrollHeight - element.clientHeight - element.scrollTop };
+        });
+        expect(box.height).toBeGreaterThanOrEqual(44);
+        expect(box.height).toBeLessThanOrEqual(Math.ceil(box.limit));
+        expect(box.below).toBeLessThanOrEqual(1);
+        // Nor is it cut off: at 320px tall the narrow phone can't show it all at once.
+        if (visible === 320 && width === 320) {
+          expect(await page.locator(".composer-input").evaluate((element) => element.scrollTop)).toBeGreaterThan(0);
+        }
+      }
+    });
 
     test("Use fills the draft from the idle composer, ready to edit", async ({ page }) => {
       await open(page, SHORT);

@@ -8298,18 +8298,20 @@ textarea.composer-answer-input {
   right: 0;
 }
 /* A suggested next message (#5537) is the textarea's own placeholder, whole and wrapped, so it may grow
-   the box past a draft's limit, up to what the screen and an open keyboard leave beside the header and
-   the composer's own controls (160px). Only past that does it scroll. `--suggestion-action` is the trailing column kept clear for the → keycap, or on touch
-   and in the phone capsule for Use. */
+   the box past a draft's limit, up to half of what an open keyboard leaves, and never so far that the
+   headers and the composer's own controls (200px) don't fit. Then it scrolls. `--suggestion-action` is
+   the trailing column kept clear for the → keycap, or on touch and in the phone capsule for Use. */
 .composer-box.is-suggesting {
   --suggestion-action: calc(18px + var(--space-2));
   --suggestion-use-w: calc(var(--control-h) + var(--space-2));
-  --suggestion-max: max(50dvh - var(--keyboard-inset, 0px) / 2, 100dvh - var(--keyboard-inset, 0px) - 160px);
+  --suggestion-max: min(50dvh - var(--keyboard-inset, 0px) / 2, 100dvh - var(--keyboard-inset, 0px) - 200px);
 }
 .composer-box.is-suggesting > .composer-input {
   max-height: var(--suggestion-max);
   padding-right: var(--suggestion-action);
 }
+/* WebKit sizes the box to its placeholder past the box's own limit. */
+.composer-box.is-suggesting > .composer-input::placeholder { max-height: var(--suggestion-max); }
 .composer-suggestion-action {
   position: relative;
   height: 0;
@@ -8333,6 +8335,16 @@ textarea.composer-answer-input {
 @media (pointer: coarse) {
   .composer-box.is-suggesting { --suggestion-action: calc(var(--suggestion-use-w) + var(--space-2)); }
   .composer-box.is-suggesting > .composer-input { min-height: var(--control-h); }
+}
+/* A short touch screen sets the open box's suggestion in the idle capsule's type, so the longest one
+   leaves the last reply readable above it. The input's own text stays 16px, which iOS needs. Firefox
+   takes a placeholder's line height from the box. */
+@media (pointer: coarse) and (max-height: 700px) {
+  .composer-box.is-suggesting > .composer-input { line-height: calc(var(--text-base) * 1.35); }
+  .composer-box.is-suggesting > .composer-input::placeholder {
+    font-size: var(--text-base);
+    line-height: inherit;
+  }
 }
 /* Files dragged over the composer (#2156): the card's own edge turns dashed, so the cue keeps the
    card's corners (§2.5), and only the bar row changes to say what a drop does. The draft and its

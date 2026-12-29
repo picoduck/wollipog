@@ -1,6 +1,6 @@
 import { useSyncExternalStore } from "react";
 import type { PromptSuggestion } from "@wollipog/protocol";
-import { loadInstanceStorageValue, saveInstanceStorageValue } from "./instance-storage.js";
+import { instanceResourceKey, loadInstanceStorageValue, saveInstanceStorageValue } from "./instance-storage.js";
 
 /** Suggested Follow-Ups in the composer (#5537): when a suggestion shows, which key does what, and
  * which ones are over. A suggestion's text is never stored or sent from here. */
@@ -8,7 +8,7 @@ import { loadInstanceStorageValue, saveInstanceStorageValue } from "./instance-s
 /** The suggestion the empty composer offers, or null while anything else has the composer. */
 export function visiblePromptSuggestion(input: {
   suggestion: PromptSuggestion | undefined;
-  dismissedId: string | undefined;
+  dismissed: boolean;
   canPrompt: boolean;
   hasText: boolean;
   attachments: number;
@@ -16,10 +16,13 @@ export function visiblePromptSuggestion(input: {
   dictating: boolean;
   editingQueued: boolean;
   answering: boolean;
+  /** The person's last message has yet to come back from the server, so a suggestion may precede it. */
+  awaitingEcho: boolean;
 }): PromptSuggestion | null {
   const { suggestion } = input;
-  if (!suggestion || suggestion.id === input.dismissedId || !input.canPrompt || input.hasText ||
-      input.attachments > 0 || input.pickerOpen || input.dictating || input.editingQueued || input.answering) {
+  if (!suggestion || input.dismissed || !input.canPrompt || input.hasText ||
+      input.attachments > 0 || input.pickerOpen || input.dictating || input.editingQueued ||
+      input.answering || input.awaitingEcho) {
     return null;
   }
   return suggestion;
@@ -34,59 +37,40 @@ export function promptSuggestionKey(
   return event.key === "Escape" ? "dismiss" : null;
 }
 
-/** Sessions whose dismissed suggestion this browser remembers, newest last. A session has one suggestion
- * at a time, so its newest id is all there is to keep. */
-const DISMISSED_KEY = "wollipog.composer.dismissed-suggestions";
-const DISMISSED_SESSIONS_MAX = 200;
-/** By instance, then session. Read from storage once, and kept here where storage is unavailable. */
-const dismissed = new Map<string, Map<string, string>>();
+/** Each session's last hidden suggestion, for the life of this page. A session has one suggestion at a
+ * time, so the newest id is all there is to remember. */
+const hidden = new Map<string, string>();
 const listeners = new Set<() => void>();
+const dismissedKey = (sessionId: string) => `wollipog.composer.dismissed-suggestion.${sessionId}`;
 
-function dismissedIn(instanceScope: string): Map<string, string> {
-  let ids = dismissed.get(instanceScope);
-  if (!ids) {
-    let stored: unknown;
-    try { stored = JSON.parse(loadInstanceStorageValue(DISMISSED_KEY, instanceScope) ?? "[]"); } catch { stored = []; }
-    ids = new Map(Array.isArray(stored)
-      ? stored.filter((entry): entry is [string, string] =>
-        Array.isArray(entry) && typeof entry[0] === "string" && typeof entry[1] === "string")
-      : []);
-    dismissed.set(instanceScope, ids);
-  }
-  return ids;
+/** Hides one suggestion in this page. The session's next suggestion has another id, so it shows. */
+export function hidePromptSuggestion(sessionId: string, id: string, instanceScope: string): void {
+  hidden.set(instanceResourceKey(sessionId, instanceScope), id);
+  for (const listener of [...listeners]) listener();
 }
 
-const notify = () => { for (const listener of [...listeners]) listener(); };
-
-/** Hides one suggestion on this device. The session's next suggestion has another id, so it shows. */
+/** Hides one suggestion on this device, so it stays away after a reload and in other tabs. */
 export function dismissPromptSuggestion(sessionId: string, id: string, instanceScope: string): void {
-  const ids = dismissedIn(instanceScope);
-  if (ids.get(sessionId) === id) return;
-  ids.delete(sessionId);
-  ids.set(sessionId, id);
-  if (ids.size > DISMISSED_SESSIONS_MAX) ids.delete(ids.keys().next().value!);
-  saveInstanceStorageValue(DISMISSED_KEY, JSON.stringify([...ids]), instanceScope);
-  notify();
+  saveInstanceStorageValue(dismissedKey(sessionId), id, instanceScope);
+  hidePromptSuggestion(sessionId, id, instanceScope);
 }
 
-let watchingStorage = false;
+export function isPromptSuggestionDismissed(sessionId: string, id: string, instanceScope: string): boolean {
+  return hidden.get(instanceResourceKey(sessionId, instanceScope)) === id ||
+    loadInstanceStorageValue(dismissedKey(sessionId), instanceScope) === id;
+}
 
 function subscribe(listener: () => void): () => void {
-  if (!watchingStorage) {
-    watchingStorage = true;
-    // Another tab dismissed one: read them again. A null key is storage being cleared.
-    window.addEventListener("storage", (event) => {
-      if (event.key !== null && !event.key.includes(DISMISSED_KEY)) return;
-      dismissed.clear();
-      notify();
-    });
-  }
   listeners.add(listener);
-  return () => { listeners.delete(listener); };
+  window.addEventListener("storage", listener);
+  return () => {
+    listeners.delete(listener);
+    window.removeEventListener("storage", listener);
+  };
 }
 
-export function useDismissedPromptSuggestion(sessionId: string, instanceScope: string): string | undefined {
-  const read = () => dismissedIn(instanceScope).get(sessionId);
+export function usePromptSuggestionDismissed(sessionId: string, id: string | undefined, instanceScope: string): boolean {
+  const read = () => id !== undefined && isPromptSuggestionDismissed(sessionId, id, instanceScope);
   return useSyncExternalStore(subscribe, read, read);
 }
 

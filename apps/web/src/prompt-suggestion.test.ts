@@ -1,22 +1,20 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { instanceStorageKey } from "./instance-storage.js";
-import { claimPromptSuggestionAnnouncement, dismissPromptSuggestion, promptSuggestionKey, visiblePromptSuggestion } from "./prompt-suggestion.js";
+import { claimPromptSuggestionAnnouncement, promptSuggestionKey, visiblePromptSuggestion } from "./prompt-suggestion.js";
 
 const suggestion = { id: "turn-1", text: "Fix the dash" };
 const base: Parameters<typeof visiblePromptSuggestion>[0] = {
-  suggestion, dismissedId: undefined, canPrompt: true, hasText: false, attachments: 0,
-  pickerOpen: false, dictating: false, editingQueued: false, answering: false,
+  suggestion, dismissed: false, canPrompt: true, hasText: false, attachments: 0,
+  pickerOpen: false, dictating: false, editingQueued: false, answering: false, awaitingEcho: false,
 };
 
 test("an empty composer that can send offers the suggestion", () => {
   assert.equal(visiblePromptSuggestion(base), suggestion);
-  assert.equal(visiblePromptSuggestion({ ...base, dismissedId: "turn-0" }), suggestion, "an earlier turn's dismissal");
 });
 
 for (const [name, change] of [
   ["there is no suggestion", { suggestion: undefined }],
-  ["this suggestion was dismissed", { dismissedId: "turn-1" }],
+  ["this suggestion was dismissed", { dismissed: true }],
   ["the composer cannot send", { canPrompt: false }],
   ["there is text", { hasText: true }],
   ["there is an attachment", { attachments: 1 }],
@@ -24,6 +22,7 @@ for (const [name, change] of [
   ["someone is dictating", { dictating: true }],
   ["a queued message is being edited", { editingQueued: true }],
   ["a question is being answered", { answering: true }],
+  ["a sent message has yet to come back from the server", { awaitingEcho: true }],
 ] as const) {
   test(`nothing is offered when ${name}`, () => {
     assert.equal(visiblePromptSuggestion({ ...base, ...change }), null);
@@ -53,7 +52,7 @@ test("a suggestion is announced once, and the session's next one again", () => {
   assert.equal(claimPromptSuggestionAnnouncement("announce-a", "2"), true, "the next turn");
 });
 
-test("dismissals are stored per instance, only as ids, and the oldest sessions are dropped", () => {
+test("each session's dismissal is stored alone, by turn id, so tabs never overwrite each other's", async () => {
   const values = new Map<string, string>();
   const prior = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
   Object.defineProperty(globalThis, "localStorage", { configurable: true, value: {
@@ -62,15 +61,20 @@ test("dismissals are stored per instance, only as ids, and the oldest sessions a
     removeItem: (key: string) => { values.delete(key); },
   } });
   try {
-    const stored = (scope: string) =>
-      JSON.parse(values.get(instanceStorageKey("wollipog.composer.dismissed-suggestions", scope)) ?? "[]") as [string, string][];
-    for (let index = 0; index < 201; index++) dismissPromptSuggestion(`session-${index}`, "turn-1", "one");
-    dismissPromptSuggestion("session-1", "turn-2", "one");
-    dismissPromptSuggestion("session-1", "turn-9", "two");
-    assert.equal(stored("one").length, 200);
-    assert.deepEqual(stored("one")[0], ["session-2", "turn-1"]);
-    assert.deepEqual(stored("one").at(-1), ["session-1", "turn-2"]);
-    assert.deepEqual(stored("two"), [["session-1", "turn-9"]]);
+    // Each query loads its own copy of the module, as each tab has.
+    const tab = (name: string): Promise<typeof import("./prompt-suggestion.js")> => import(`./prompt-suggestion.js?tab=${name}`);
+    const [first, second] = [await tab("first"), await tab("second")];
+    first.dismissPromptSuggestion("session-1", "turn-1", "one");
+    second.dismissPromptSuggestion("session-2", "turn-2", "one");
+    second.hidePromptSuggestion("session-3", "turn-3", "one");
+    const reloaded = await tab("reloaded");
+    assert.equal(reloaded.isPromptSuggestionDismissed("session-1", "turn-1", "one"), true);
+    assert.equal(reloaded.isPromptSuggestionDismissed("session-2", "turn-2", "one"), true);
+    assert.equal(reloaded.isPromptSuggestionDismissed("session-1", "turn-2", "one"), false, "the next turn's");
+    assert.equal(reloaded.isPromptSuggestionDismissed("session-1", "turn-1", "two"), false, "another server's");
+    assert.equal(second.isPromptSuggestionDismissed("session-3", "turn-3", "one"), true);
+    const stored = [...values].filter(([key]) => !key.startsWith("wollipog.instance-migration.")).map(([, value]) => value);
+    assert.deepEqual(stored, ["turn-1", "turn-2"], "only Escape is remembered, as a turn id");
   } finally {
     if (prior) Object.defineProperty(globalThis, "localStorage", prior);
     else Reflect.deleteProperty(globalThis, "localStorage");

@@ -360,8 +360,9 @@ import {
 import {
   claimPromptSuggestionAnnouncement,
   dismissPromptSuggestion,
+  hidePromptSuggestion,
   promptSuggestionKey,
-  useDismissedPromptSuggestion,
+  usePromptSuggestionDismissed,
   visiblePromptSuggestion,
 } from "../prompt-suggestion.js";
 import { IncrementalActiveTurnProgress } from "../turn-progress.js";
@@ -6391,10 +6392,10 @@ function SessionDetailLoaded({
   };
   // The agent's suggested next message (#5537) is the empty composer's placeholder. It is never the
   // draft, so typing, pasting and input methods replace it, and nothing stores or sends it.
-  const dismissedSuggestionId = useDismissedPromptSuggestion(session.id, instanceScope);
+  const suggestionDismissed = usePromptSuggestionDismissed(session.id, session.promptSuggestion?.id, instanceScope);
   const promptSuggestion = visiblePromptSuggestion({
     suggestion: session.promptSuggestion,
-    dismissedId: dismissedSuggestionId,
+    dismissed: suggestionDismissed,
     canPrompt,
     hasText: composerHasText,
     attachments: images.length,
@@ -6402,21 +6403,16 @@ function SessionDetailLoaded({
     dictating: dictation.busy,
     editingQueued: queuedEdit !== null,
     answering: composerAnswerActive,
+    awaitingEcho: showOptimistic,
   });
   const latestSuggestionIdRef = useRef<string>(undefined);
   latestSuggestionIdRef.current = session.promptSuggestion?.id;
   /** Every submission starts with this, so the suggestion it answered or passed over cannot show again in
    * the emptied box while the server has yet to withdraw it. */
-  const dismissCurrentSuggestion = () => {
+  const hideCurrentSuggestion = () => {
     if (latestSuggestionIdRef.current === undefined) return;
-    dismissPromptSuggestion(session.id, latestSuggestionIdRef.current, instanceScope);
+    hidePromptSuggestion(session.id, latestSuggestionIdRef.current, instanceScope);
   };
-  /** How many times the session has left Idle: which side of a new turn a suggestion belongs to. */
-  const turnsStartedRef = useRef(0);
-  const sessionIdle = session.status === "idle";
-  useLayoutEffect(() => {
-    if (!sessionIdle) turnsStartedRef.current += 1;
-  }, [sessionIdle]);
   /** The suggestion becomes an ordinary draft, caret at the end. It is not sent. */
   const acceptPromptSuggestion = () => {
     if (!promptSuggestion) return;
@@ -6615,7 +6611,7 @@ function SessionDetailLoaded({
   };
 
   const clearAppCommandText = () => {
-    dismissCurrentSuggestion();
+    hideCurrentSuggestion();
     draftDirty.current = true;
     composerDraftVersionRef.current += 1;
     draftState.current = { text: "", images };
@@ -6780,8 +6776,7 @@ function SessionDetailLoaded({
       ...submittedDraft,
       draftVersion: submissionVersion,
     });
-    dismissCurrentSuggestion();
-    const turnsStartedBefore = turnsStartedRef.current;
+    hideCurrentSuggestion();
     setError(null);
     setBusy(true);
     setHistIdx(-1);
@@ -6838,9 +6833,6 @@ function SessionDetailLoaded({
       if (viewGenerationRef.current === generation) clearComposerErrors();
       if (viewGenerationRef.current === generation &&
           composerDraftVersionRef.current === submissionVersion) {
-        // Also one that arrived while the request was in flight, unless a turn has started since: until
-        // then it can only follow the turn before this message.
-        if (turnsStartedRef.current === turnsStartedBefore) dismissCurrentSuggestion();
         draftDirty.current = true;
         draftState.current = { text: "", images: preservedImages };
         setProgrammaticComposerText("", 0);
@@ -6944,7 +6936,7 @@ function SessionDetailLoaded({
       ...submittedDraft,
       draftVersion: submissionVersion,
     });
-    dismissCurrentSuggestion();
+    hideCurrentSuggestion();
     setSteeringBusy(true);
     setError(null);
     setHistIdx(-1);
@@ -7207,7 +7199,7 @@ function SessionDetailLoaded({
     if (!mutation) return;
     const generation = viewGenerationRef.current;
     let editAccepted = false;
-    dismissCurrentSuggestion();
+    hideCurrentSuggestion();
     setQueuedEditBusy(true);
     setError(null);
     try {
@@ -8235,9 +8227,6 @@ function SessionDetailLoaded({
                   ? "Rename failed. Couldn't rename this session."
                   : ""}
             </span>
-            <span className="sr-only" role="status" aria-live="polite" aria-atomic="true" data-suggestion-announcement>
-              {suggestionAnnouncement}
-            </span>
             <div
               ref={composerBoxRef}
               className={`composer-box${dragActive ? imagesRefused ? " is-drop is-refused" : " is-drop" : ""}${composerAnswerActive ? " answer-mode" : ""}${composerIdleCollapsed ? " idle-collapsed" : ""}${promptSuggestion ? " is-suggesting" : ""}${canPrompt ? "" : " is-disabled"}`}
@@ -8424,6 +8413,9 @@ function SessionDetailLoaded({
                 }}
                 onImageBroken={reportBrokenImage}
               />
+              <span className="sr-only" role="status" aria-live="polite" aria-atomic="true" data-suggestion-announcement>
+                {suggestionAnnouncement}
+              </span>
               {promptSuggestion && !composerIdleCollapsed && coarsePointer && (
                 <div className="composer-suggestion-action">
                   <UseSuggestionButton onClick={acceptPromptSuggestion} />

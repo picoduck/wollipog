@@ -111,6 +111,10 @@ test("every referenced custom property is defined in the shared root scope", () 
   const COMPONENT_LOCAL = new Map([
     ["--summary-w", ".detail-body"], // the Pinned Summary's width, read by the body grid and `.ps`
     ["--composer-ctl", ".composer-box"], // the composer bar's control height (#2174), read by `.composer-btn`
+    // A suggested next message (#5537): its height limit, the column kept clear beside it, and Use's width.
+    ["--suggestion-max", ".composer-box.is-suggesting"],
+    ["--suggestion-action", ".composer-box.is-suggesting"],
+    ["--suggestion-use-w", ".composer-box.is-suggesting"],
     ["--tl-diff-digits", ".tl-diff"], // a transcript diff's widest line number, set per diff (#2187)
     // The stacked Sessions list track (§6.3, #2217), whole rows of the stored ratio; a drag sets it.
     ["--sessions-list-h", ".master-detail.sessions-md"],

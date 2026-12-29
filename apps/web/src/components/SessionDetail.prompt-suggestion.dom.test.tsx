@@ -182,6 +182,10 @@ async function mount({ patch = {}, client = {}, messages = NO_MESSAGES, draftIma
       Object.assign(session, next);
       return act(async () => socket.push({ type: "session_upsert", session: { ...session } }));
     },
+    /** The server records the person's message, as it does when the message's turn starts. */
+    echo: (text: string) => act(async () => socket.push({ type: "session_event", event: {
+      id: 1, sessionId: session.id, seq: 1, ts: 1, payload: { kind: "user_message", text },
+    } as SessionEvent })),
     /** Presses a key in the composer and returns the event, to read whether it was taken. */
     press: async (key: string, init: Record<string, unknown> = {}) => {
       const event = new domWindow.KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, ...init });
@@ -320,8 +324,9 @@ test("a slow send keeps the suggestion of the turn it started", async () => {
   } });
   await view.type("My own message");
   await view.press("Enter");
-  // The whole turn passes before the browser hears that the message was taken.
-  await view.push({ status: "running", promptSuggestion: undefined });
+  // The whole turn passes before the browser hears that the message was taken. A busy connection sends
+  // only a session's newest state, so Running may never be seen.
+  await view.echo("My own message");
   await view.push({ status: "idle", promptSuggestion: { id: "turn-2", text: "Add a test" } });
   await act(async () => accept());
   await wait();
