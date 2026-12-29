@@ -10,6 +10,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setImmediate as macrotask } from "node:timers/promises";
 import { PROTOCOL_VERSION, RUNNER_CAPABILITY_MIN_PROTOCOL, type PendingApproval, type PromptSuggestion, type RunnerToControlPlane } from "@wollipog/protocol";
+import { ControlPlaneDb } from "../../control-plane/src/db.js";
+import { Hub } from "../../control-plane/src/hub.js";
+import { SessionsService } from "../../control-plane/src/sessions.js";
 import type { Driver, DriverCallbacks, DriverOptions, PromptSuggestionAnswer, PromptSuggestionRequest, StopReason } from "./drivers/driver.js";
 import { PROMPT_SUGGESTION_PROMPT, PROMPT_SUGGESTION_TIMEOUT_MS } from "./prompt-suggestion-request.js";
 import { SessionManager } from "./session-manager.js";
@@ -454,7 +457,7 @@ function asking(overrides?: Partial<SessionMeta>) {
     usage: () => h.sent.flatMap((message) => message.type === "session_event" && message.payload.kind === "token_usage" && message.payload.promptSuggestion
       ? [message.payload] : []),
     /** The running turn's own usage. */
-    spend: () => h.launch().callbacks.onEvent({ kind: "token_usage", inputTokens: 5, outputTokens: 1 }),
+    spend: (extra = {}) => h.launch().callbacks.onEvent({ kind: "token_usage", inputTokens: 5, outputTokens: 1, ...extra }),
     allow: async (turnId = ready().at(-1)!.turnId) => { h.manager.requestPromptSuggestion(ID, turnId); await settled(); } };
 }
 const asks = (name: string, run: (h: ReturnType<typeof asking>, t: TestContext) => Promise<void>, overrides?: Partial<SessionMeta>) =>
@@ -675,7 +678,7 @@ asks("a failure to report usage at startup stays with its session", async (h) =>
     const next = new SessionManager(() => {}, () => {}, reopened, "runner", undefined, (() => { throw new Error("no provider"); }) as never);
     try {
       next.reconcileStore();
-      assert.equal(reopened.readMeta("s_other")!.status, "idle", "the next session is still recovered");
+      assert.deepEqual([reopened.readMeta(ID)!.status, reopened.readMeta("s_other")!.status], ["stopped", "idle"], "the next session is still recovered");
       assert.deepEqual([reported(reopened), reopened.readMeta(ID)!.promptSuggestionUsage?.length], [expected, fails ? 1 : undefined], "repeated under the same id");
     } finally { next.shutdownAll(); }
   }
@@ -782,26 +785,64 @@ for (const ratePricedUsage of [[], undefined, null]) {
   }, { ratePricedUsage });
 }
 
-asks("usage that could not be written to the history is kept and reported later, once", async (h) => {
+asks("usage that could not be written to the history is kept and reported later, once, and never fails the turn", async (h) => {
   const kept = [{ ...USAGE, id: "a", at: 7 }, { ...USAGE, id: "b", at: 7 }];
   h.store.patchMeta(ID, { promptSuggestionUsage: kept });
   const append = h.store.appendEvent.bind(h.store);
-  let written = 0;
   h.store.appendEvent = (id, payload, ts) => {
-    if (payload.kind === "token_usage" && payload.promptSuggestion && ++written === 2) throw new Error("disk full");
+    if (payload.kind === "token_usage" && payload.promptSuggestion?.id === "b") throw new Error("disk full");
     return append(id, payload, ts);
   };
-  await h.begin("second");
+  const reported = () => h.store.readEvents(ID).flatMap(({ payload }) => payload.kind === "token_usage" ? [payload.promptSuggestion?.id ?? "turn"] : []);
+  const second = await h.begin("second");
   h.spend();
-  await h.until(() => h.store.readMeta(ID)!.status === "failed", "the session fails with its history");
-  const reopened = new SessionStore(h.root);
-  assert.deepEqual(reopened.readMeta(ID)!.promptSuggestionUsage, [kept[1]], "only what history holds is taken off");
+  second.settle("end_turn");
+  await h.until(h.idle, "the turn finishes as usual");
+  assert.deepEqual([reported(), h.store.readMeta(ID)!.promptSuggestionUsage], [["turn", "a"], [kept[1]]], "only what history holds is taken off");
   h.store.appendEvent = append;
-  const next = new SessionManager(() => {}, () => {}, reopened, "runner", undefined, (() => { throw new Error("no provider"); }) as never);
-  try {
-    (next as unknown as { reportSuggestionUsage: (id: string) => void }).reportSuggestionUsage(ID);
-    assert.equal(reopened.readMeta(ID)!.promptSuggestionUsage, undefined);
-    assert.deepEqual(reopened.readEvents(ID).flatMap(({ payload }) => payload.kind === "token_usage" && payload.promptSuggestion ? [payload.promptSuggestion] : []),
-      [{ id: "a", at: 7 }, { id: "b", at: 7 }]);
-  } finally { next.shutdownAll(); }
+  await h.begin("third");
+  h.spend();
+  assert.deepEqual([reported(), h.store.readMeta(ID)!.promptSuggestionUsage], [["turn", "a", "turn", "b"], undefined]);
 });
+
+asks("a turn's only usage is checked against the whole total, before a queued message starts", async (h) => {
+  const db = ControlPlaneDb.open(":memory:");
+  try {
+    db.registerRunner({ runnerId: "runner", hostname: "h", os: "linux", version: "1", workspaces: [], agents: [] }, 1, PROTOCOL_VERSION);
+    db.createSession({ id: ID, runnerId: "runner", workspaceId: null, agentId: "codex", title: ID, useWorktree: false, driver: "codex-app-server", config: { costBudgetUsd: 1 }, now: 1 });
+    db.updateSessionCostBudget(ID, 1, 1);
+    db.updateSessionStatus(ID, "idle", 1);
+    const hub = new Hub(db);
+    hub.isRunnerOnline = () => true; hub.sessionChangedById = () => {};
+    hub.sendToRunner = (_runner, message) => {
+      setImmediate(() => {
+        if (message.type === "priced_session_cost") h.manager.syncPricedSessionCost(ID, message.costUsd, undefined, undefined, message);
+        else if (message.type === "rearm_governance") h.manager.rearmGovernance(ID, message.config, message.holdFor);
+      });
+      return true;
+    };
+    const service = new SessionsService(db, hub, { info() {}, warn() {}, error() {} });
+    const keep = h.sent.push.bind(h.sent);
+    h.sent.push = (message) => { // as the runner's socket delivers it
+      if (message.type === "session_status") service.onSessionStatus(ID, message.status, message.detail, message.worktreePath, "runner");
+      else if (message.type === "session_event") service.onSessionEvent(ID, message.payload, message.seq, message.ts, "runner");
+      else if (message.type === "session_runtime_updated") service.applySessionRuntimeUpdate("runner", message.snapshot);
+      else if (message.type === "governance_tripped") service.onGovernanceTripped("runner", message);
+      return keep(message);
+    };
+    await h.finish(); await h.allow();
+    h.asked[0]!.answer({ ...answered(), usage: { ...USAGE, costUsd: 0.6 } });
+    await h.settled();
+    const second = await h.begin("second");
+    h.manager.prompt(ID, "third");
+    await h.settled();
+    assert.deepEqual([db.getSession(ID)!.costUsd, db.getSession(ID)!.pendingApproval], [0, null], "nothing before the turn used anything");
+    h.spend({ costUsd: 0.5 });
+    await h.settled();
+    second.settle("end_turn");
+    await h.settled();
+    assert.equal(db.getSession(ID)!.costUsd, 1.1);
+    assert.equal(db.getSession(ID)!.pendingApproval?.kind, "cost_budget");
+    assert.deepEqual(h.launch().turns.map(({ text }) => text), ["first", "second"], "the queued message waits for the card");
+  } finally { db.close(); }
+}, { config: { costBudgetUsd: 1 } });

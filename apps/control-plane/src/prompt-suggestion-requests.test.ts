@@ -354,13 +354,14 @@ test("however a control plane gets a history, each suggestion counts once, on it
         const usage = payload as Extract<SessionEventPayload, { kind: "token_usage" }>;
         const cost = usage.costUsd ?? (usage.model === "rated" ? (usage.inputTokens! + usage.outputTokens!) / 1_000 : 0);
         const frame = live.sent.find((sent) => sent.type === "priced_session_cost") as unknown as typeof acknowledged | undefined;
-        assert.equal(frame === undefined, usage.promptSuggestion !== undefined, "only a turn's usage is acknowledged");
+        assert.ok(frame, "the runner learns every new total");
+        acknowledged = frame;
         if (usage.promptSuggestion) {
           if (seen.has(usage.promptSuggestion.id)) continue;
           seen.add(usage.promptSuggestion.id);
         } else {
           // What the runner's own record holds: turns' usage, and the price it was last told.
-          acknowledged = frame!; ordinary = accrueRatePricedUsage(ordinary!, payload); turnTokens += usage.inputTokens!; reported += usage.costUsd ?? 0;
+          ordinary = accrueRatePricedUsage(ordinary!, payload); turnTokens += usage.inputTokens!; reported += usage.costUsd ?? 0;
           spentToday += cost;
         }
         spent += cost; tokensIn += usage.inputTokens!; tokensOut += usage.outputTokens!;

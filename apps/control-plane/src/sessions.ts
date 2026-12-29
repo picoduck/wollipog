@@ -25715,6 +25715,9 @@ export class SessionsService {
       if (started.ok) void started.data!.completion;
     }
 
+    // The runner stops a turn at its budget on the whole cost, so it learns this total too (#5539). It
+    // follows a turn's own usage, and by itself gates nothing here.
+    if (suggestionUsage) this.acknowledgePricedSessionCost(sessionId, head.runnerId);
     // Claude's parented breakdown is already included in root totals. Codex child requests are
     // independent: acknowledge their price and apply live budget gates before the root settles.
     if (payload.kind === "token_usage" && !suggestionUsage && (!payload.parentToolUseId || payload.independentUsage === true)) {

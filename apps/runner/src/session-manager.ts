@@ -15339,16 +15339,20 @@ export class SessionManager {
   }
 
   private reportSuggestionUsage(sessionId: string): void {
+    if (this.active.get(sessionId)?.historyIntegrityFailure) return;
     try {
       for (const { id, at, ...usage } of this.store.readMeta(sessionId)?.promptSuggestionUsage ?? []) {
         // Kept until history holds it. A crash in between repeats the event, which counts once by its `id`.
-        if (!this.emitEvent(sessionId, { kind: "token_usage", ...usage, promptSuggestion: { id, at } })) return;
+        // Not `emitEvent`: that fails the session when a write fails, and this one can wait.
+        const stored = this.store.appendEvent(sessionId, { kind: "token_usage", ...usage, promptSuggestion: { id, at } });
+        if (!stored) return;
+        this.send({ type: "session_event", sessionId, payload: stored.payload, seq: stored.seq, ts: stored.ts });
         const rest = this.store.readMeta(sessionId)?.promptSuggestionUsage?.filter((waiting) => waiting.id !== id);
         this.store.patchMeta(sessionId, { promptSuggestionUsage: rest?.length ? rest : undefined });
         this.store.flush(sessionId);
       }
     } catch (error) {
-      // Neither the turn's own usage nor any other session's startup may fail with it.
+      // Neither the running turn nor any other session's startup may fail with it.
       this.log(`prompt suggestion usage could not be reported for ${sessionId}: ${errText(error)}`);
     }
   }
