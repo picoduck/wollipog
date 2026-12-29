@@ -815,6 +815,33 @@ test("configured Pi keeps the complete live RPC capability catalog", () => {
   assert.equal(merged!.available, true);
 });
 
+test("only discovery attests Claude prompt suggestions on a configured agent", () => {
+  const capabilities = { models: [], effortLevels: [], slashCommands: [], supportsImages: true, supportsApprovals: true };
+  const merged = (configured: boolean, found: boolean) => mergeAgents(
+    [cfg({ id: "my-claude", command: "/usr/bin/claude", capabilities: { ...capabilities, ...(configured ? { supportsPromptSuggestions: true } : {}) } })],
+    [cfg({ id: "claude-code", command: "/usr/bin/claude", source: "discovered",
+      capabilities: { ...capabilities, ...(found ? { supportsPromptSuggestions: true } : {}) } })],
+  )[0]!.capabilities?.supportsPromptSuggestions;
+  assert.equal(merged(false, true), true, "discovery's answer reaches a configured agent");
+  assert.equal(merged(true, false), undefined, "a stale configured claim would launch an old CLI with an unknown flag");
+});
+
+test("a configured wrapper does not inherit Claude prompt suggestions from a same-name CLI", () => {
+  const capabilities = { models: [], effortLevels: ["high"], slashCommands: [], supportsImages: true, supportsApprovals: true };
+  const discovered = cfg({ id: "claude-code", command: "/usr/bin/claude", source: "discovered", available: true,
+    capabilities: { ...capabilities, supportsPromptSuggestions: true } });
+  for (const [name, wrapper] of [
+    ["another path", { command: "/opt/wrap/claude" }],
+    ["another path, with capabilities", { command: "/opt/wrap/claude", capabilities }],
+    ["other arguments", { command: "/usr/bin/claude", args: ["--strict"] }],
+  ] as Array<[string, Partial<AgentDefinition>]>) {
+    const [merged] = mergeAgents([cfg({ id: "wrapped", ...wrapper })], [discovered]);
+    assert.equal(merged!.capabilities?.supportsPromptSuggestions, undefined, name);
+    assert.deepEqual(merged!.capabilities?.effortLevels, ["high"], name);
+    assert.equal(merged!.available, true, `${name}: still selectable`);
+  }
+});
+
 test("mergeAgents appends discovered agents not present in config", () => {
   const config = [cfg({ id: "mock", driver: "acp", command: "node" })];
   const discovered = [cfg({ id: "claude-code", command: "/usr/bin/claude", source: "discovered" })];
