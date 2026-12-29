@@ -24,6 +24,8 @@ export type DesktopUpdateCheck = (
 
 export interface DesktopUpdateStatus {
   currentVersion: string;
+  /** Older shells install the newest release, ignoring a reviewed target. */
+  reviewedInstall?: boolean;
   install: DesktopUpdateInstall;
   automaticChecks: boolean;
   /** Absent on older shells that do not support channel selection. */
@@ -83,6 +85,13 @@ export function checkForDesktopUpdate(
  */
 export function installDesktopUpdate(confirmed: boolean, desktop: DesktopUpdateRuntime = runtime): Promise<DesktopUpdateOutcome> {
   return desktop.invoke<DesktopUpdateOutcome>("install_desktop_update", { confirmed });
+}
+
+export function installReviewedDesktopUpdate(
+  reviewed: { version: string; releaseUrl: string; prereleaseUpdates: boolean },
+  desktop: DesktopUpdateRuntime = runtime,
+): Promise<DesktopUpdateOutcome> {
+  return desktop.invoke<DesktopUpdateOutcome>("install_desktop_update", { confirmed: false, reviewed });
 }
 
 export function writeAutomaticUpdateChecks(enabled: boolean, desktop: DesktopUpdateRuntime = runtime): Promise<boolean> {

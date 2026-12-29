@@ -280,6 +280,7 @@ pub(crate) enum UpdateCheck {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct DesktopUpdateStatus {
     current_version: String,
+    reviewed_install: bool,
     install: InstallMode,
     automatic_checks: bool,
     prerelease_updates: bool,
@@ -508,6 +509,7 @@ async fn hold_for_work(
 pub(crate) fn desktop_update_status(app: tauri::AppHandle) -> DesktopUpdateStatus {
     DesktopUpdateStatus {
         current_version: app.package_info().version.to_string(),
+        reviewed_install: true,
         install: current_install_mode(&app),
         automatic_checks: read_settings(&app).automatic_update_checks,
         prerelease_updates: read_settings(&app).prerelease_updates,
@@ -615,6 +617,62 @@ pub(crate) async fn set_automatic_update_checks(
     .map_err(|error| format!("Saving the update setting failed: {error}"))?
 }
 
+/// The coordinated workflow never spends a Restart Anyway answer. Pin the channel
+/// and the release the user actually saw, even when another window has a held package.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ReviewedRelease {
+    version: String,
+    prerelease_updates: bool,
+    release_url: String,
+}
+
+impl ReviewedRelease {
+    fn matches(&self, version: &str, prerelease: bool) -> bool {
+        self.version == version
+            && self.prerelease_updates == prerelease
+            && self.release_url == release_page_url(version)
+    }
+}
+
+async fn guard_reviewed_restart(app: &tauri::AppHandle) -> Result<Option<InstallOutcome>, String> {
+    let task_app = app.clone();
+    tokio::task::spawn_blocking(move || {
+        // A private latch cannot inherit an unrelated close or confirmation.
+        if let Some(work) = crate::exit_hold_for_work(&task_app, &Mutex::new(None)) {
+            return Ok(Some(InstallOutcome::HeldForWork {
+                sessions: work.count,
+                session_ids: work.session_ids,
+            }));
+        }
+        let sidecar = task_app.state::<crate::Sidecar>();
+        let (generation, identity) = crate::managed_sidecar_identity(&sidecar.0.lock().unwrap())
+            .ok_or("Cannot verify the local server. Check Connections before retrying.")?;
+        let (_, body) = crate::post_managed_local(
+            "/internal/desktop/prepare-update",
+            "desktop",
+            &identity,
+            b"wollipog.desktop.prepare-update.request.v1\0",
+            b"wollipog.desktop.prepare-update.response.v1\0",
+            crate::CLOSE_QUERY_READ_BUDGET,
+        )?;
+        if !crate::managed_sidecar_identity_is_current(
+            &sidecar.0.lock().unwrap(),
+            generation,
+            &identity.launch_id,
+        ) || serde_json::from_str::<serde_json::Value>(&body)
+            .ok()
+            .and_then(|value| value["ready"].as_bool())
+            != Some(true)
+        {
+            return Err("Finish work and check managed SSH Machines before restarting.".into());
+        }
+        Ok(None)
+    })
+    .await
+    .map_err(|error| format!("Could not check for running work: {error}"))?
+}
+
 /// Download, verify, and install the newest release, then restart.
 ///
 /// The package is downloaded and verified BEFORE asking whether work is in flight: the answer is
@@ -634,8 +692,9 @@ pub(crate) async fn set_automatic_update_checks(
 pub(crate) async fn install_desktop_update(
     app: tauri::AppHandle,
     confirmed: Option<bool>,
+    reviewed: Option<ReviewedRelease>,
 ) -> Result<InstallOutcome, String> {
-    let confirmed = confirmed.unwrap_or(false);
+    let confirmed = reviewed.is_none() && confirmed.unwrap_or(false);
     if let InstallMode::ReleasePage { reason } = current_install_mode(&app) {
         return Err(reason);
     }
@@ -651,6 +710,14 @@ pub(crate) async fn install_desktop_update(
             *pending = None;
             return Ok(InstallOutcome::Current);
         };
+        if let Some(target) = &reviewed {
+            if !target.matches(
+                &update.version,
+                read_settings_result(&app)?.prerelease_updates,
+            ) {
+                return Err("The release changed. Review updates again.".into());
+            }
+        }
         let reusable = pending
             .as_ref()
             .is_some_and(|held| held.update.version == update.version);
@@ -672,7 +739,19 @@ pub(crate) async fn install_desktop_update(
     // Spent only here, once the package is in hand: a failed check or download leaves the dialog
     // open with its question still answerable.
     let answered = take_install_confirmation(&updater, confirmed);
-    if !answered {
+    if let Some(target) = &reviewed {
+        let channel = read_settings_result(&app)?.prerelease_updates;
+        if !update_checks_allowed()
+            || !pending
+                .as_ref()
+                .is_some_and(|p| target.matches(&p.update.version, channel))
+        {
+            return Err("The release changed. Review updates again.".into());
+        }
+        if let Some(held) = guard_reviewed_restart(&app).await? {
+            return Ok(held);
+        }
+    } else if !answered {
         if let Some(held) = hold_for_work(&app, confirmed).await? {
             return Ok(held);
         }
@@ -701,7 +780,11 @@ pub(crate) async fn install_desktop_update(
         // A spent request answered this whole request. Otherwise the latch says what it was told: a
         // confirmation still covers it, and an unconfirmed request that found no work has nothing
         // in it.
-        if !answered {
+        if reviewed.is_some() {
+            if let Some(held) = guard_reviewed_restart(&app).await? {
+                return Ok(held);
+            }
+        } else if !answered {
             if let Some(held) = hold_for_work(&app, true).await? {
                 return Ok(held);
             }
@@ -740,6 +823,20 @@ fn recover_from_failed_install(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reviewed_installs_require_the_same_channel_and_release() {
+        let mut target = ReviewedRelease {
+            version: "1.0.1".into(),
+            release_url: release_page_url("1.0.1"),
+            prerelease_updates: false,
+        };
+        assert!(target.matches("1.0.1", false));
+        assert!(!target.matches("1.0.2", false));
+        assert!(!target.matches("1.0.1", true));
+        target.release_url = release_page_url("1.0.2");
+        assert!(!target.matches("1.0.1", false));
+    }
 
     fn version(value: &str) -> semver::Version {
         semver::Version::parse(value).unwrap()

@@ -5,9 +5,9 @@ import { useApi } from "../api-context.js";
 import { useInstances } from "../instances-context.js";
 import { useStoreActions } from "../store.js";
 import type { UpdateEntry } from "../update-inventory.js";
-import type { UpdateInventory } from "../use-update-inventory.js";
+import { UpdateWorkflow } from "./UpdateWorkflow.js";
+import type { ShellInventory } from "../use-update-inventory.js";
 import { DesktopUpdates, updateBlockState, useServerVersion } from "./AboutSettingsPanel.js";
-import { PageHeader } from "./PageHeader.js";
 import { BusyButton } from "./ui/BusyButton.js";
 import { SegmentedControl } from "./ui/ChoiceControls.js";
 import { SettingsGroup } from "./ui/SettingsRows.js";
@@ -35,7 +35,7 @@ function HarnessAction({ runner, machine, agent, name }: {
   return update && <button className="btn update-action" type="button" onClick={update}>Update…</button>;
 }
 
-export function UpdatesView({ inventory }: { inventory: UpdateInventory }) {
+export function UpdatesView({ inventory }: { inventory: ShellInventory }) {
   const { machines, desktop, count, local, connected } = inventory;
   const api = useApi();
   const { runtime } = useInstances();
@@ -98,19 +98,17 @@ export function UpdatesView({ inventory }: { inventory: UpdateInventory }) {
       onClick={() => navigate({ name: "runners", section: "machines", machineId: id })}>{label}</button>
   );
   return (
-    <section className="page wide updates-page" aria-labelledby="page-title">
-      <PageHeader title="Updates" controls={
+    <UpdateWorkflow key={inventory.batch.owner} inventory={inventory} version={version} checking={checking || desktop.checking} controls={
         <BusyButton className="btn update-action" busy={checking || desktop.checking} progress="Checking for updates…"
           disabled={inventory.loading || desktop.installing || desktop.savingPrerelease} onClick={() => void check()}>Check for Updates</BusyButton>
-      } />
-      <div className="inventory-summary" role="status">
+      } summary={<div className="inventory-summary" role="status">
         <strong>{summary}</strong>
         {inventory.unavailable && <p>Machine reports couldn’t load. Check again or reload the app.</p>}
         {!connected && <p>Waiting for the instance to connect. Machine versions may be out of date.</p>}
         {attention > 0 && <p>{attention} {attention === 1 ? "entry needs" : "entries need"} review.</p>}
         {refresh > 0 && !checking && <p>Checks requested where supported. Results refresh as Machines report in.</p>}
         {failed.length > 0 && <p>Couldn’t request checks on {failed.length} {failed.length === 1 ? "Machine" : "Machines"}. Check their connections and retry.</p>}
-      </div>
+      </div>}>
       <SegmentedControl label="Show Updates" value={filter} onChange={setFilter} options={[
         { value: "all", label: "All" },
         { value: "available", label: "Available" },
@@ -142,6 +140,6 @@ export function UpdatesView({ inventory }: { inventory: UpdateInventory }) {
           ))}
         </SettingsGroup>
       ))}
-    </section>
+    </UpdateWorkflow>
   );
 }

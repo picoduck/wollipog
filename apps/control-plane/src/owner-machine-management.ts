@@ -1,3 +1,4 @@
+import { hasHarnessWork } from "./box-lifecycle.js";
 import { randomUUID } from "node:crypto";
 import { automaticAccountSwitchForRunner } from "./automatic-account-switch-compatibility.js";
 import { readProviderAccountSelection } from "./owner-provider-selection.js";
@@ -125,6 +126,9 @@ export function createOwnerMachineManagement(db: ControlPlaneDb, hub: Hub, svc: 
         !runnerSupportsProtocol(runner.protocolVersion, agent?.update?.releaseManager ? "verifiedHarnessReleases" : "harnessUpdates") ||
         agent?.update?.offerId !== offerId || agent.update.managedExternally || agent.update.status !== "update_available") {
       return reply.code(409).send({ error: "This offer is unavailable. Reconnect and check again." });
+    }
+    if (hasHarnessWork(db.listSessions({ includeArchived: true }), id)) {
+      return reply.code(409).send({ error: "Wait for active work to finish, then retry." });
     }
     if (updating.has(id)) return reply.code(409).send({ error: "A harness update is in progress." });
     updating.add(id);

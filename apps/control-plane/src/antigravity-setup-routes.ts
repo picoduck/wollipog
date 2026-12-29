@@ -1,3 +1,4 @@
+import { hasHarnessWork } from "./box-lifecycle.js";
 import { randomUUID } from "node:crypto";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import {
@@ -56,6 +57,9 @@ export function registerAntigravitySetupRoutes(
         }
         const boxId = db.boxIdForRunner(id);
         if (boxId && db.getBox(boxId)?.status !== "online") return reply.code(409).send({ error: "Machine is offline." });
+        if (hasHarnessWork(db.listSessions({ includeArchived: true }), id)) {
+          return reply.code(409).send({ error: "Wait for active work to finish, then retry." });
+        }
         extra.offerId = offer;
       }
     }

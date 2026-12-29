@@ -119,5 +119,5 @@ export function machineUpdates(machine: MachineListEntry, connected: boolean, ac
       });
     }
   }
-  return { machine, runnerEntry, harnesses, manageable, canRediscover };
+  return { machine, runnerEntry, harnesses, manageable, canRediscover, active, bundled };
 }

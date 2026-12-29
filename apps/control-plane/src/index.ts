@@ -199,6 +199,7 @@ import { CampaignWorkObservations } from "./campaign-work-observation.js";
 import { CampaignForgeObserver } from "./campaign-forge-observations.js";
 import { MergeClosureWatcher } from "./merge-closure-watch.js";
 import { APP_RELEASE_VERSION, RUNNER_RELEASE_TAG } from "./release-version.js";
+import { registerReviewedRunnerUpdate } from "./reviewed-runner-update.js";
 import { ProviderPublicationUnavailable, type PublicationObservation } from "./provider-profile-publication-store.js";
 import { readSshConfigHosts } from "./ssh-config.js";
 import { ControlPlaneDb, GOVERNANCE_AUDIT_RETENTION_MS, OccupiedUnreadLocationError, TeamMemberContainmentError } from "./db.js";
@@ -2489,6 +2490,7 @@ app.get("/api/compatibility", async () => ({
 
 registerManagedDesktopRoutes(app, MANAGED_DESKTOP_IDENTITY, {
   trustedLoopback,
+  prepareRestart: () => orchestrator.prepareDesktopRestart(),
   sessionsForRunner: (runnerId) => managedDesktopSessionsForRunner(
     (options) => db.listSessions(options),
     runnerId,
@@ -3812,6 +3814,7 @@ app.post("/api/boxes", async (req, reply) => {
 });
 
 registerBoxLegacyAdoptionRoute(app, { db, orchestrator, requestHuman });
+registerReviewedRunnerUpdate(app, { db, orchestrator, requestHuman });
 registerProviderProfileRoutes(app, { db, hub, requestHuman });
 
 app.post("/api/boxes/:id/reconnect", async (req, reply) => {

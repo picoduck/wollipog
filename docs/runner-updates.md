@@ -1,5 +1,25 @@
 # Keeping box runners up to date
 
+## Update several installations
+
+Open **Updates** and choose **Choose Updates**. Start with all eligible installations or narrow
+the selection by Machine, category or individual installation. **Review Selected** shows the
+versions, sources, restart impact and reasons for skipping other installations. **Defer Restarts**
+lets you continue with harnesses alone. **Update Selected** checks each offer again as it runs.
+Finish active work first. Bulk updates never confirm an interruption.
+
+You can leave the page and return to **Updates** to see results. The same viewer on this device
+can recover progress for this instance after a disconnect or restart. **Retry Outstanding** checks
+the current inventory and excludes verified installations. Check unverified versions in Machines
+before retrying. Closing the app or losing the connection leaves undispatched updates for review.
+
+The desktop app, local server and bundled runner restart together. Managed SSH Machines reconnect
+on their previously verified builds. If those builds cannot be verified, check Connections before
+restarting. After restart, review SSH runner builds again on the updated server. An explicit
+reconnect from Connections also allows a Machine to take the server's current build.
+
+## Check individual harness installations
+
 Agent Harness updates are separate from runner updates. Protocol v175 reports each discovered
 Claude Code, Codex, or Pi installation and its update-check evidence in Machine settings. An npm
 installation whose exact Node and npm runtime can be verified checks registry dist-tags through the

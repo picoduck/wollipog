@@ -824,6 +824,7 @@ test("runner update preflight does not restart an identical artifact and identif
       triple: "aarch64-unknown-linux-gnu",
       expectedVersion: "a".repeat(16),
       source: "staged",
+      sha256: candidate.sha256,
       startEpoch: 7,
     },
   );
@@ -915,6 +916,41 @@ type BinaryHarness = {
   ): Promise<boolean>;
   runCmd(command: string, args: string[]): Promise<void>;
 };
+
+test("a coordinated restart reattaches the attested SSH build and refuses a changed or missing artifact", async () => {
+  const db = adoptionDb();
+  const digest = "a".repeat(64);
+  db.setBoxDeployedVersion("box-0123abcd", digest.slice(0, 16), 2);
+  const original = adoptionOrchestrator(db);
+  assert.equal(original.prepareDesktopRestart(), false);
+  const runtime = {
+    child: null, remotePort: 47100, reconnectTimer: null, backoffMs: 2_000, removed: false,
+    epoch: 1, activeAdoptionEpoch: null, activeCredentialId: null, activeBinaryVerified: true,
+    activeBinarySha256: digest,
+  };
+  installRuntime(original, runtime);
+  assert.equal(original.prepareDesktopRestart(), true);
+  let lookups = 0;
+  const replacement = new BoxOrchestrator({
+    db, hub: { boxChanged() {} } as unknown as Hub, cpPort: 4317,
+    issueCredential: () => { throw new Error("not used"); },
+    resolveBinary: async () => {
+      lookups++;
+      return { path: "/fixture", sha256: "b".repeat(64), source: "staged" };
+    },
+  }) as unknown as BinaryHarness;
+  const cfg = db.getBoxConfig("box-0123abcd")!;
+  const triple = "x86_64-unknown-linux-gnu";
+  replacement.remoteRunnerMatches = async (_, sha) => sha === digest;
+  assert.equal((await replacement.ensureBinary(cfg, triple, runtime, 1)).sha256, digest);
+  replacement.remoteRunnerMatches = async () => false;
+  await assert.rejects(replacement.ensureBinary(cfg, triple, runtime, 1), /previous runner/);
+  assert.equal(lookups, 0);
+  const approved = { ...runtime, reviewed: { triple, sha256: digest, source: "staged" } };
+  await assert.rejects(replacement.ensureBinary(cfg, triple, approved, 1), /build changed/);
+  assert.equal(lookups, 1);
+  db.close();
+});
 
 test("stale deployed metadata and an overwritten shared alias cannot bypass remote content attestation", async () => {
   const db = adoptionDb();

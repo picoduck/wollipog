@@ -27,6 +27,14 @@ export function updateMachines(base: RunnerView, mode: string | null): RunnerVie
     return [studio];
   }
   if (current) return [studio];
+  if (mode === "bulk") {
+    return Array.from({ length: 10 }, (_, index) => ({
+      ...studio, runnerId: "studio-" + (index + 1),
+      displayName: ["Design Studio", "Build Lab", "Testing Laptop", "Remote " + "Workstation".repeat(9)][index] ?? "Studio " + (index + 1),
+      agents: [{ ...codex, version: index === 3 ? "1.0.0-" + "preview".repeat(12) : "1.0.0" }],
+      ...(index === 9 ? { status: "offline" as const } : {}),
+    }));
+  }
   studio.agents.push(
     agent("claude", "Claude Code", { evidenceSource: "Anthropic" }),
     agent("pi", "Pi", { status: "check_failed", latestPublishedVersion: undefined }),

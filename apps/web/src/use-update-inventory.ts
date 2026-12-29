@@ -1,4 +1,7 @@
-import { useContext, useEffect, useMemo, useState } from "react";
+import { useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { ViewerIdentityContext } from "./resolver-identity.js";
+import { useInstanceScope } from "./instance-scope.js";
+import type { UpdateResult } from "./coordinated-updates.js";
 import type { DesktopUpdateSetting } from "./desktop-updates.js";
 import { useInstances } from "./instances-context.js";
 import { WORK_IN_FLIGHT } from "./desktop-close-guard.js";
@@ -7,9 +10,34 @@ import { sessionsEqualIgnoringStreaming, useStoreSelector } from "./store.js";
 // Defer Machine presentation and provider-specific compatibility rules out of the Inbox entry.
 const loadInventory = () => import("./update-inventory.js");
 
-export type UpdateInventory = ReturnType<typeof useUpdateInventory>;
+export type UpdateInventory = ReturnType<typeof useInventorySnapshot>;
 
+/** The shell outlives the Updates page. A changed viewer, lost connection or
+ * instance switch invalidates any work not yet dispatched. */
 export function useUpdateInventory(desktop: DesktopUpdateSetting) {
+  const snapshot = useInventorySnapshot(desktop);
+  const scope = useInstanceScope();
+  const viewer = useContext(ViewerIdentityContext);
+  const owner = viewer && snapshot.connected ? viewer.userId : null;
+  const live = useRef<UpdateInventory | null>(null);
+  const [running, setRunning] = useState<{ owner: string; rows: UpdateResult[] } | null>(null);
+  useLayoutEffect(() => {
+    live.current = owner ? snapshot : null;
+    return () => { live.current = null; };
+  });
+  // A reconnect, even by the same user, needs a fresh review.
+  const connection = useMemo(() => ({ current: true }), [owner, scope]);
+  useLayoutEffect(() => {
+    connection.current = true;
+    return () => { connection.current = false; };
+  }, [connection]);
+  return { ...snapshot, batch: { scope, owner, running, setRunning, connection,
+    read: () => connection.current ? live.current : null } };
+}
+
+export type ShellInventory = ReturnType<typeof useUpdateInventory>;
+
+function useInventorySnapshot(desktop: DesktopUpdateSetting) {
   const admin = useContext(MachineAdminContext);
   const { activeProfile } = useInstances();
   const local = desktop.desktop && activeProfile.kind === "local";
@@ -43,7 +71,7 @@ export function useUpdateInventory(desktop: DesktopUpdateSetting) {
     const working = new Set<string>();
     const idle = new Set<string>();
     for (const session of sessions.values()) {
-      if (WORK_IN_FLIGHT[session.status]) working.add(session.runnerId);
+      if (WORK_IN_FLIGHT[session.status] || session.pendingApproval) working.add(session.runnerId);
       if (session.status === "idle") idle.add(session.runnerId);
     }
     return inventory.machineListEntries(runners, boxes.values()).map(machine => {

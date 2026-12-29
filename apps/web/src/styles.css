@@ -3376,6 +3376,24 @@ button.status { cursor: pointer; }
 .updates-page .settings-group-action { flex: none; }
 .updates-page .settings-group-surface > .settings-group { padding: var(--space-4); }
 .inventory-summary { font: var(--type-body); }
+.batch-overview {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+.batch-overview > .batch-actions { margin-block: 0; }
+.batch-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2) var(--space-3);
+  margin-block: var(--space-3);
+}
+.updates-page .checkbox { min-height: var(--control-h); min-width: var(--control-h); }
+.updates-page .checkbox-mark > input:not(:checked) { border-color: var(--text-dim); }
+.inventory-summary progress { width: 100%; accent-color: var(--accent); }
 .inventory-summary p,
 .updates-page .settings-group-surface > p { margin: var(--space-2) 0; color: var(--text-dim); }
 .inventory-row {
