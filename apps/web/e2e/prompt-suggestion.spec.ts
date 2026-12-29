@@ -328,6 +328,22 @@ for (const [width, height] of [[320, 640], [393, 852]] as const) {
       });
     }
 
+    test.describe("on a taller screen", () => {
+      test.use({ viewport: { width, height: 720 } });
+
+      for (const [name, text] of [["the widest characters", WIDE], ["emoji", "😀".repeat(240)]] as const) {
+        for (const sizing of ["the stylesheet", "the script"] as const) {
+          test(`in Plan mode 240 of ${name} are whole when ${sizing} sizes the box`, async ({ page }) => {
+            if (sizing === "the script") await denyFieldSizing(page);
+            await open(page, text, "&composer=claude&plan=1", 48);
+            await page.locator(".composer-idle-preview").tap();
+            await expect(page.locator(".composer-input")).toBeFocused();
+            await expectWhole(page, ".composer-input", ".composer-use-suggestion");
+          });
+        }
+      }
+    });
+
     test("the box follows the screen's height by itself, before the script fits it again", async ({ page }) => {
       await page.addInitScript(() => {
         const add = EventTarget.prototype.addEventListener;
