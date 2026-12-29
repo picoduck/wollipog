@@ -2957,6 +2957,8 @@ CREATE TABLE IF NOT EXISTS usage_session_state (
   -- usage_session_rate_priced is complete (0: counted since the first usage) or not (1: it
   -- predates counting, or a runner sent malformed or too many keys); then snapshots price flat.
   rate_priced_status  INTEGER NOT NULL DEFAULT 0,
+  -- The part of the cost that the suggested follow-ups in usage_session_rate_priced make up (#5539).
+  prompt_suggestion_cost_usd REAL NOT NULL DEFAULT 0,
   updated_at          INTEGER NOT NULL,
   FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
 );
@@ -8023,6 +8025,11 @@ export class ControlPlaneDb {
     // Existing sessions ingested usage before per-key counting began, so their counts can never be
     // complete and their snapshots keep pricing from flat totals (#3111).
     if (addedRatePricedStatus) db.exec("UPDATE usage_session_state SET rate_priced_status=1");
+    try {
+      db.exec("ALTER TABLE usage_session_state ADD COLUMN prompt_suggestion_cost_usd REAL NOT NULL DEFAULT 0");
+    } catch {
+      /* column already present */
+    }
     // v103 usage ledger: the five token buckets, cache savings, and cost provenance counters.
     // Additive with zero defaults so pre-existing buckets keep aggregating unchanged.
     for (const table of ["usage_session_state", "usage_hourly", "usage_daily"]) {
@@ -18111,7 +18118,7 @@ export class ControlPlaneDb {
         unpricedRecords: counted && priced.costSource === "unpriced" && !payload.promptSuggestion ? 1 : 0,
       }, occurredAt, true, dimensions, spentAt);
       const ratePriced = ratePricedUsageRecord(payload);
-      if (ratePriced) this.countRatePricedUsageInTransaction(sessionId, ratePriced, occurredAt);
+      if (ratePriced) this.countRatePricedUsageInTransaction(sessionId, ratePriced, priced.costUsd, occurredAt);
       if (eventId !== undefined && dimensions?.driver === "claude-code" && counted && priced.costSource === "providerReported") {
         const owner = dimensions.scope.owner;
         this.stmt("INSERT OR IGNORE INTO usage_cost_receipts VALUES (?, ?, ?, ?, ?)").run(
@@ -18159,7 +18166,7 @@ export class ControlPlaneDb {
 
   /** Count one ingested rate-priced record under its snapshot pricing key (#3111). A session
    * with implausibly many keys abandons per-key reconciliation rather than growing without bound. */
-  private countRatePricedUsageInTransaction(sessionId: string, record: RatePricedUsageTotal, now: number): void {
+  private countRatePricedUsageInTransaction(sessionId: string, record: RatePricedUsageTotal, costUsd: number, now: number): void {
     const key = ratePricedUsageKey(record);
     const known = this.stmt("SELECT 1 FROM usage_session_rate_priced WHERE session_id=? AND entry_key=?").get(sessionId, key);
     if (!known) {
@@ -18179,6 +18186,17 @@ export class ControlPlaneDb {
        ON CONFLICT(session_id, entry_key) DO UPDATE SET
          ${RATE_PRICED_COLUMNS.map((column) => `${column}=${column}+excluded.${column}`).join(", ")}`,
     ).run(sessionId, key, ...RATE_PRICED_USAGE_BUCKETS.map((bucket) => record[bucket]));
+    if (record.promptSuggestion) this.addSuggestionCostInTransaction(sessionId, costUsd);
+  }
+
+  private addSuggestionCostInTransaction(sessionId: string, costUsd: number): void {
+    this.stmt("UPDATE usage_session_state SET prompt_suggestion_cost_usd=prompt_suggestion_cost_usd+? WHERE session_id=?").run(costUsd, sessionId);
+  }
+
+  /** The part of `sessionCostUsd` that suggested follow-ups without a provider cost make up (#5539). */
+  sessionSuggestionCostUsd(sessionId: string): number {
+    const row = this.stmt("SELECT prompt_suggestion_cost_usd AS cost FROM usage_session_state WHERE session_id=?").get(sessionId) as { cost: number } | undefined;
+    return Number(row?.cost ?? 0);
   }
 
   /** Reconcile a runner-authoritative cumulative snapshot. Identical, reordered, or stale lower
@@ -18308,14 +18326,21 @@ export class ControlPlaneDb {
     // that may already price a rate-priced residual. That part of the growth is not booked again:
     // the residual keeps its cost under its own model, and the flat growth shrinks by it. When
     // provider-costed tokens are missing too, the split is unknowable, so the shrunken flat part is
-    // recorded unpriced: a lower bound.
+    // recorded unpriced: a lower bound. Suggested follow-ups say how much of the acknowledgement was
+    // theirs, so their split is known even beside usage no entry counted (#5539).
     const pico = (parts: { microusd: number; remainderPicousd: number }) =>
       BigInt(parts.microusd) * 1_000_000n + BigInt(parts.remainderPicousd);
     const ledgerPico = pico({ microusd: current.cost_microusd, remainderPicousd: current.cost_remainder_picousd });
-    const residualPico = pricedResiduals.reduce((sum, { cost }) => sum + pico(cost), 0n);
-    const absorbable = [pico(parts) - ledgerPico, pico(ControlPlaneDb.usageCostParts(snapshot.acknowledgedCostUsd)) - ledgerPico, residualPico]
-      .reduce((least, value) => value < least ? value : least);
-    const absorbedPico = providerCostGrew && absorbable > 0n ? absorbable : 0n;
+    const residualPico = (suggestion: boolean) => pricedResiduals.reduce((sum, { entry, cost }) =>
+      (entry.promptSuggestion === true) === suggestion ? sum + pico(cost) : sum, 0n);
+    const overlap = (...limits: bigint[]) => providerCostGrew
+      ? limits.reduce((least, value) => value < least ? value : least) : 0n;
+    const positive = (value: bigint) => value > 0n ? value : 0n;
+    const acknowledgedGrowth = overlap(pico(parts) - ledgerPico, pico(ControlPlaneDb.usageCostParts(snapshot.acknowledgedCostUsd)) - ledgerPico);
+    const suggestionPico = positive(overlap(acknowledgedGrowth, residualPico(true),
+      pico(ControlPlaneDb.usageCostParts(snapshot.acknowledgedSuggestionCostUsd)) - pico(ControlPlaneDb.usageCostParts(this.sessionSuggestionCostUsd(sessionId)))));
+    const ordinaryPico = positive(overlap(acknowledgedGrowth - suggestionPico, residualPico(false)));
+    const absorbedPico = suggestionPico + ordinaryPico;
     let flatCostMicrousd = residualPriced?.costMicrousd ?? 0;
     if (absorbedPico > 0n) {
       const absorbedMicrousd = Number((absorbedPico + 500_000n) / 1_000_000n);
@@ -18326,7 +18351,7 @@ export class ControlPlaneDb {
     }
     // Growth wholly absorbed by the residual leaves nothing to record under the session's model.
     const flatCostSource = absorbedPico > 0n && !residualTokens && flatCostMicrousd === 0 ? undefined
-      : absorbedPico > 0n && residualTokens ? "unpriced" as const : residualPriced?.costSource;
+      : absorbedPico > 0n && residualTokens && (ordinaryPico > 0n || flatCostMicrousd === 0) ? "unpriced" as const : residualPriced?.costSource;
     const delta: UsageLedgerDelta = {
       inputTokens: residual.inputTokens,
       outputTokens: residual.outputTokens,
@@ -18368,6 +18393,7 @@ export class ControlPlaneDb {
         modelPricedRecords: priced.costSource === "modelPriced" ? 1 : 0,
         unpricedRecords: priced.costSource === "unpriced" && !entry.promptSuggestion ? 1 : 0,
       }, now, false, dimensions && entry.model ? { ...dimensions, model: entry.model } : dimensions);
+      if (entry.promptSuggestion) this.addSuggestionCostInTransaction(sessionId, priced.costUsd);
     }
     if (remainderPicousd !== null) {
       this.stmt("UPDATE usage_session_state SET cost_remainder_picousd=? WHERE session_id=?")

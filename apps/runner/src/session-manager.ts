@@ -9720,6 +9720,7 @@ export class SessionManager {
       ...(retainAccounting && prior?.promptSuggestionUsage ? { promptSuggestionUsage: prior.promptSuggestionUsage } : {}),
       ...(retainAccounting && prior?.promptSuggestionTotals ? { promptSuggestionTotals: prior.promptSuggestionTotals } : {}),
       acknowledgedCostUsd: retainAccounting ? prior?.acknowledgedCostUsd : undefined,
+      acknowledgedSuggestionCostUsd: retainAccounting ? prior?.acknowledgedSuggestionCostUsd : undefined,
       contextTokensUsed: priorResumeId ? prior?.contextTokensUsed : undefined,
       contextWindow: priorResumeId ? prior?.contextWindow : undefined,
       costUsd: retainAccounting ? (prior?.costUsd ?? 0) : 0,
@@ -9807,6 +9808,7 @@ export class SessionManager {
           meta.promptSuggestionUsage = latest.promptSuggestionUsage;
           meta.promptSuggestionTotals = latest.promptSuggestionTotals;
           meta.acknowledgedCostUsd = latest.acknowledgedCostUsd;
+          meta.acknowledgedSuggestionCostUsd = latest.acknowledgedSuggestionCostUsd;
           meta.costReconciliationRevision = latest.costReconciliationRevision;
           meta.costReconciliationDeltaUsd = latest.costReconciliationDeltaUsd;
           meta.costReconciliationIdentity = latest.costReconciliationIdentity;
@@ -21025,6 +21027,7 @@ export class SessionManager {
         promptSuggestionUsage: undefined,
         promptSuggestionTotals: undefined,
         acknowledgedCostUsd: undefined,
+        acknowledgedSuggestionCostUsd: undefined,
         costReconciliationRevision: undefined,
         costReconciliationDeltaUsd: undefined,
         costReconciliationIdentity: undefined,
@@ -21332,6 +21335,7 @@ export class SessionManager {
       costUsd = Math.max(costUsd, adjusted);
     }
     const updated = this.store.patchMeta(sessionId, { costUsd, acknowledgedCostUsd,
+      acknowledgedSuggestionCostUsd: coordinate?.promptSuggestionCostUsd,
       ...(revision !== undefined ? { costReconciliationRevision: revision } : {}),
       ...(correctionDeltaUsd !== undefined ? { costReconciliationDeltaUsd: correctionDeltaUsd } : {}),
       ...(identity !== undefined ? { costReconciliationIdentity: identity } : {}),

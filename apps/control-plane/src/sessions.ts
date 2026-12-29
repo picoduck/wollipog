@@ -25416,7 +25416,9 @@ export class SessionsService {
           runnerId, sessionId, reason: supportsIdentity ? "correction_prefix_unavailable" : "runner_upgrade_required" }));
       }
     } else {
-      frame = { type: "priced_session_cost", sessionId, costUsd: this.db.sessionCostUsd(sessionId) };
+      const promptSuggestionCostUsd = this.db.sessionSuggestionCostUsd(sessionId);
+      frame = { type: "priced_session_cost", sessionId, costUsd: this.db.sessionCostUsd(sessionId),
+        ...(promptSuggestionCostUsd > 0 ? { promptSuggestionCostUsd } : {}) };
     }
     if (frame) this.hub.sendToRunner(runnerId, frame);
   }

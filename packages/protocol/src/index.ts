@@ -9320,6 +9320,8 @@ export interface SessionSnapshot {
    * `ratePricedUsage` or `promptSuggestionTotals`. Cost growth beyond the control plane's ledger is provider cost unless the
    * ledger fell below this acknowledgement, which already priced some rate-priced usage. */
   acknowledgedCostUsd?: number;
+  /** Protocol 448: how much of `acknowledgedCostUsd` priced `promptSuggestionTotals` (#5539). */
+  acknowledgedSuggestionCostUsd?: number;
   /** Protocol 197: SDK-computed cost retains estimate provenance during snapshot catch-up. */
   costIsEstimate?: true;
   /** Protocol 210: acknowledged cumulative adjustment, never inferred from scalar cost. */
@@ -11523,6 +11525,9 @@ export interface PricedSessionCostMessage {
   type: "priced_session_cost";
   sessionId: string;
   costUsd: number;
+  /** Protocol 448: the part of `costUsd` that suggested follow-ups without a provider cost make up
+   * (#5539). Absent means none. The runner returns it as `acknowledgedSuggestionCostUsd`. */
+  promptSuggestionCostUsd?: number;
   /** Protocol 199: durable correction coordinate; older acknowledgements cannot undo it. */
   costReconciliationRevision?: number;
   /** Protocol 210: scoped correction-chain identity; absent is never an identity match. */

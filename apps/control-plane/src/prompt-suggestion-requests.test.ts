@@ -369,17 +369,53 @@ test("a session keeps a bounded number of suggestion pricing keys, apart from it
   } finally { h.db.close(); }
 });
 
-test("a control plane restored to before a priced suggestion charges it once", () => {
-  for (const entries of [{ ratePricedUsage: [] }, {}]) {
-    const h = harness();
-    h.create("s", { model: "rated" });
+test("a control plane restored to an earlier copy charges a turn and a suggestion once each", () => {
+  const turn: SessionEventPayload = { kind: "token_usage", model: "rated", inputTokens: 900, outputTokens: 100 };
+  const later: SessionEventPayload = { ...turn, inputTokens: 1_900 };
+  type Step = SessionEventPayload | "suggestion";
+  // What the first control plane saw, and how much of it the restored copy still has.
+  const histories: Array<[string, Step[], number]> = [
+    ["only a suggestion that nothing acknowledged", ["suggestion"], 0],
+    ["a turn, then a suggestion that nothing acknowledged", [turn, "suggestion"], 0],
+    ["the same, with the turn kept", [turn, "suggestion"], 1],
+    ["a suggestion the next turn acknowledged", [turn, "suggestion", later], 0],
+    ["the same, with the first turn kept", [turn, "suggestion", later], 1],
+    ["the same, with the suggestion kept too", [turn, "suggestion", later], 2],
+    ["a suggestion between two acknowledgements and one after", [turn, "suggestion", later, "suggestion"], 1],
+  ];
+  for (const [label, steps, kept] of histories) for (const mode of ["entries", "no entries", "incomplete"] as const) {
+    const before = harness(), restored = harness();
     try {
-      h.db.updateSessionFromSnapshot("s", { ...SNAPSHOT, ...entries }, NOW);
-      for (let i = 0; i < 2; i++) {
-        h.db.updateSessionFromSnapshot("s", { ...SNAPSHOT, ...entries, config: { model: "rated" }, seq: 1, tokensIn: 900, tokensOut: 100,
-          costUsd: 1, acknowledgedCostUsd: 1, promptSuggestionTotals: [...accrueRatePricedUsage([], suggestion())!] }, NOW);
-        assert.deepEqual([h.tokens("s"), h.db.getSession("s")!.costUsd, h.db.userCostTodayUsd(h.local.organizationId, h.local.userId)], [[900, 100], 1, 1]);
+      let ordinary: ReturnType<typeof accrueRatePricedUsage> = [], suggested: ReturnType<typeof accrueRatePricedUsage> = [];
+      let tokensIn = 0, tokensOut = 0, acknowledged: { costUsd?: number; promptSuggestionCostUsd?: number } = {};
+      for (const h of [before, restored]) {
+        h.create("s", { model: "rated" });
+        h.db.updateSessionFromSnapshot("s", { ...SNAPSHOT, config: { model: "rated" }, ...(mode === "no entries" ? {} : { ratePricedUsage: [] }) }, NOW);
+        if (mode === "incomplete") h.db.raw().exec("UPDATE usage_session_state SET rate_priced_status=1");
       }
-    } finally { h.db.close(); }
+      steps.forEach((step, index) => {
+        const payload = step === "suggestion" ? suggestion() : step;
+        before.sent.splice(0);
+        before.svc.onSessionEvent("s", payload);
+        if (index < kept) restored.svc.onSessionEvent("s", payload);
+        const frame = before.sent.find((sent) => sent.type === "priced_session_cost") as typeof acknowledged | undefined;
+        assert.equal(frame === undefined, step === "suggestion", "only a turn's usage is acknowledged");
+        if (frame) acknowledged = frame;
+        if (step === "suggestion") suggested = accrueRatePricedUsage(suggested!, payload); else ordinary = accrueRatePricedUsage(ordinary!, payload);
+        const usage = payload as Extract<SessionEventPayload, { kind: "token_usage" }>;
+        tokensIn += usage.inputTokens!; tokensOut += usage.outputTokens!;
+      });
+      const total = before.db.getSession("s")!.costUsd;
+      assert.equal(total, (tokensIn + tokensOut) / 1_000);
+      for (let i = 0; i < 2; i++) {
+        restored.db.updateSessionFromSnapshot("s", { ...SNAPSHOT, config: { model: "rated" }, seq: steps.length, tokensIn, tokensOut,
+          ...(mode === "no entries" ? {} : { ratePricedUsage: [...ordinary!] }), promptSuggestionTotals: [...suggested!], costUsd: acknowledged.costUsd ?? 0,
+          ...(acknowledged.costUsd === undefined ? {} : { acknowledgedCostUsd: acknowledged.costUsd }),
+          ...(acknowledged.promptSuggestionCostUsd === undefined ? {} : { acknowledgedSuggestionCostUsd: acknowledged.promptSuggestionCostUsd }) }, NOW);
+        const unpriced = (restored.db.raw().prepare("SELECT unpriced_records AS n FROM usage_session_state WHERE session_id='s'").get() as { n: number }).n;
+        assert.deepEqual([restored.tokens("s"), restored.db.getSession("s")!.costUsd, unpriced], [[tokensIn, tokensOut], total, 0], `${label}, ${mode}, pass ${i}`);
+        assert.equal(restored.db.sessionSuggestionCostUsd("s"), before.db.sessionSuggestionCostUsd("s"), `${label}, ${mode}: the suggestions' part`);
+      }
+    } finally { before.db.close(); restored.db.close(); }
   }
 });

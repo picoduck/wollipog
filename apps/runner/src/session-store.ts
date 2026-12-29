@@ -359,6 +359,8 @@ export interface SessionMeta {
   ratePricedUsage?: RatePricedUsageTotal[] | null;
   /** The last control-plane priced cost applied to `costUsd` (#3111); travels with ratePricedUsage. */
   acknowledgedCostUsd?: number;
+  /** The part of `acknowledgedCostUsd` that priced `promptSuggestionTotals` (#5539). */
+  acknowledgedSuggestionCostUsd?: number;
   preview: string | null;
   pendingApproval: PendingApproval | null;
   /** Owner-only discriminator retained while a restart recovery card waits for peer negotiation.
@@ -5565,7 +5567,7 @@ export function providerHistoryQuarantineView(m: SessionMeta): ProviderHistoryQu
 /** An older control plane would bill a suggested follow-up's tokens as a turn's, and raise a card when the
  * model has no rate (#5539). One that knows the mark still gets them from the session's own record. */
 function withoutUnknownSuggestionUsage(snapshot: SessionSnapshot, protocolVersion: number | null | undefined): SessionSnapshot {
-  const { promptSuggestionTotals: suggested, ...known } = snapshot;
+  const { promptSuggestionTotals: suggested, acknowledgedSuggestionCostUsd: _, ...known } = snapshot;
   if (!suggested || runnerSupportsProtocol(protocolVersion, "promptSuggestionRequests")) return snapshot;
   if (!known.ratePricedUsage) delete known.acknowledgedCostUsd;
   return {
@@ -5745,7 +5747,8 @@ export function metaToSnapshot(
           ...(m.acknowledgedCostUsd === undefined ? {} : { acknowledgedCostUsd: m.acknowledgedCostUsd }) } : {}),
     // Their price is in the same acknowledgement, which a restored control plane needs to charge it once.
     ...(m.promptSuggestionTotals ? { promptSuggestionTotals: m.promptSuggestionTotals,
-      ...(m.acknowledgedCostUsd === undefined ? {} : { acknowledgedCostUsd: m.acknowledgedCostUsd }) } : {}),
+      ...(m.acknowledgedCostUsd === undefined ? {} : { acknowledgedCostUsd: m.acknowledgedCostUsd }),
+      ...(m.acknowledgedSuggestionCostUsd === undefined ? {} : { acknowledgedSuggestionCostUsd: m.acknowledgedSuggestionCostUsd }) } : {}),
     ...(m.costReconciliationRevision ? { costReconciliationRevision: m.costReconciliationRevision } : {}),
     ...(m.costReconciliationIdentity ? { costReconciliationIdentity: m.costReconciliationIdentity } : {}),
     ...(m.costReconciliationDeltaUsd !== undefined ? { costReconciliationDeltaUsd: m.costReconciliationDeltaUsd } : {}),
