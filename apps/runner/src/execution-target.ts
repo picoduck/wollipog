@@ -73,6 +73,19 @@ export function hostTargetInWorktree(target: ExecutionTargetRef): ExecutionTarge
   };
 }
 
+/** The host placement recorded when a worktree launch falls back in a proven non-Git folder.
+ * As with hostTargetInWorktree, callers must validate the result before launching. */
+export function hostTargetInPlace(target: ExecutionTargetRef): ExecutionTargetRef {
+  if (target.adapter !== "host" || target.workspaceStrategy !== "worktree" ||
+      target.id !== `runner:${encodeURIComponent(target.runnerId)}:host:worktree`) return target;
+  return {
+    ...target,
+    id: `runner:${encodeURIComponent(target.runnerId)}:host:in_place`,
+    workspaceStrategy: "in_place",
+    boundaries: { ...target.boundaries, filesystem: "host" },
+  };
+}
+
 /** `effectiveUseWorktree` is the strategy the launch will actually use. It differs from
  * `spec.useWorktree` when the runner reattaches a worktree the session already has. */
 export function executionTargetLaunchError(

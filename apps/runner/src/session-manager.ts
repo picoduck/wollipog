@@ -220,7 +220,7 @@ import { discoverIncompleteClaudeTasks, discoverIncompleteClaudeTasksInContext, 
 import { DEFAULT_MAX_CONCURRENT_SESSIONS, DEFAULT_WORKTREE_PORTS } from "./config.js";
 import type { RunnerAdmissionPolicy, RunnerExecutionIsolation, RunnerWorktreePorts, RunnerConfigWorkspace } from "./config.js";
 import { projectSharedDirectories } from "./project-shared-directories.js";
-import { executionTargetLaunchError, hostExecutionTargetRefusal, hostTargetInWorktree } from "./execution-target.js";
+import { executionTargetLaunchError, hostExecutionTargetRefusal, hostTargetInPlace, hostTargetInWorktree } from "./execution-target.js";
 import type { ContainerTargetRegistry } from "./container-target.js";
 import type { CloudTargetRegistry } from "./cloud-target.js";
 import {
@@ -10380,9 +10380,18 @@ export class SessionManager {
         });
         this.endLaunchRollbacksAt(spec.sessionId, context, worktree.path);
       } else {
+        // Only the proven non-Git fallback reaches finalization without the requested worktree.
+        // Record and validate its actual placement before any provider sees the session.
+        if (shouldUseWorktree && meta.executionTarget) {
+          meta.executionTarget = hostTargetInPlace(meta.executionTarget);
+          targetError = this.launchTargetError({ ...spec, executionTarget: meta.executionTarget }, false);
+          if (targetError) return;
+        }
         meta.worktreePath = null;
         meta.worktrees = worktrees;
-        this.store.patchMeta(spec.sessionId, { worktreePath: null, worktrees, worktreePending: false });
+        this.store.patchMeta(spec.sessionId, {
+          executionTarget: meta.executionTarget, worktreePath: null, worktrees, worktreePending: false,
+        });
       }
       launchStateFinalized = true;
     });

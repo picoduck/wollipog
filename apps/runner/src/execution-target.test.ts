@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { ExecutionTargetRef } from "@wollipog/protocol";
-import { executionTargetLaunchError, hostExecutionTargetRefusal, hostTargetInWorktree, validateHostExecutionTarget } from "./execution-target.js";
+import { executionTargetLaunchError, hostExecutionTargetRefusal, hostTargetInPlace, hostTargetInWorktree, validateHostExecutionTarget } from "./execution-target.js";
 import type { ContainerTargetRegistry } from "./container-target.js";
 import type { CloudTargetRegistry } from "./cloud-target.js";
 
@@ -71,6 +71,12 @@ test("checks a host target against the effective strategy and names the conflict
   const foreign = { ...inPlace, id: "runner:other:host:in_place" };
   const container = target({ kind: "container", adapter: "container", workspaceStrategy: "in_place" });
   for (const other of [target(), foreign, container]) assert.equal(hostTargetInWorktree(other), other);
+  assert.deepEqual(hostTargetInPlace(target()), inPlace);
+  assert.equal(validateHostExecutionTarget(hostTargetInPlace(target()), "r1", false, isolation), null);
+  for (const other of [inPlace, target({ id: "runner:other:host:worktree" }),
+    target({ adapter: "container", kind: "container" }), target({ adapter: "cloud", kind: "cloud" })]) {
+    assert.equal(hostTargetInPlace(other), other);
+  }
 });
 
 test("routes container validation to the configured registry without host fallback", () => {
