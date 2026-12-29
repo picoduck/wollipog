@@ -360,8 +360,8 @@ export interface Driver {
   requestPromptSuggestion?(request: PromptSuggestionRequest): Promise<PromptSuggestionAnswer>;
   /** Whether provider work outlives the turn that just settled, once that is known. For a provider that
    * reports it through `onProviderActivity` only some time after the turn. While it can't tell, this stays
-   * unanswered: a failed check is not a finished one. */
-  providerActivitySettled?(): Promise<boolean>;
+   * unanswered: a failed check is not a finished one. When `signal` aborts, answer true and keep nothing. */
+  providerActivitySettled?(signal?: AbortSignal): Promise<boolean>;
 
   /** Provider-native id of the most recently started turn, when the driver exposes one. */
   agentTurnId?(): string | null;

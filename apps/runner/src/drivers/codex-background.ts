@@ -8,7 +8,7 @@ export class CodexBackgroundActivity {
   private dirty = false;
   private closed = false;
   private running = false;
-  private readonly waiting: Array<(running: boolean) => void> = [];
+  private readonly waiting = new Set<(running: boolean) => void>();
   private readonly children = new Set<string>();
   private readonly candidates = new Map<string, "thread" | "terminal">();
   /** A reading has finished, and the threads it could not tell about. Later readings include them; they start none. */
@@ -60,7 +60,7 @@ export class CodexBackgroundActivity {
         this.refresh();
         return;
       }
-      if (this.running || this.idle()) for (const resolve of this.waiting.splice(0)) resolve(this.running);
+      if (this.running || this.idle()) for (const answer of this.waiting) answer(this.running);
       if (this.running || (!this.foreground() && this.candidates.size > 0)) {
         this.timer = setTimeout(() => this.refresh(), 5_000);
         this.timer.unref();
@@ -69,12 +69,22 @@ export class CodexBackgroundActivity {
   }
 
   /** Whether background work is running, once a reading tells. One that ran out of time or failed for some
-   * thread doesn't, so this may wait for a later one: at most one is started here. Never idle once closed. */
-  settled(): Promise<boolean> {
-    if (this.closed) return Promise.resolve(true);
+   * thread doesn't, so this may wait for a later one: at most one is started here. Never idle once closed, or
+   * once `signal` aborts, which ends this wait alone. */
+  settled(signal?: AbortSignal): Promise<boolean> {
+    if (this.closed || signal?.aborted) return Promise.resolve(true);
     if (!this.reading && (this.running || this.idle())) return Promise.resolve(this.running);
     if (!this.reading && !this.timer && !this.foreground()) this.refresh();
-    return new Promise((resolve) => { this.waiting.push(resolve); });
+    return new Promise((resolve) => {
+      const answer = (running: boolean) => {
+        this.waiting.delete(answer);
+        signal?.removeEventListener("abort", withdraw);
+        resolve(running);
+      };
+      const withdraw = () => answer(true);
+      this.waiting.add(answer);
+      signal?.addEventListener("abort", withdraw, { once: true });
+    });
   }
 
   /** Every thread is known to do nothing, not merely that no work was found. */
@@ -167,6 +177,6 @@ export class CodexBackgroundActivity {
     this.closed = true;
     clearTimeout(this.timer);
     this.publish(false);
-    for (const resolve of this.waiting.splice(0)) resolve(true);
+    for (const answer of this.waiting) answer(true);
   }
 }

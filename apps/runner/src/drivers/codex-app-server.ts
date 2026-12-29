@@ -1092,8 +1092,8 @@ export class CodexAppServerDriver implements Driver {
       codexThreadSampleVersion(this.serverIdentity);
   }
 
-  providerActivitySettled(): Promise<boolean> {
-    return this.background()?.settled() ?? Promise.resolve(true);
+  providerActivitySettled(signal?: AbortSignal): Promise<boolean> {
+    return this.background()?.settled(signal) ?? Promise.resolve(true);
   }
 
   /** `thread/sample` (experimental) answers from a hidden copy of the thread, so the conversation, its

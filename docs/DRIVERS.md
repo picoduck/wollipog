@@ -342,9 +342,9 @@ methods:
 
 Set `supportsPromptSuggestions` in the installation's capabilities, and add the agent to
 `apps/web/src/prompt-suggestion-agents.ts`. A provider that reports background work some time after a
-turn also implements `providerActivitySettled()`, which answers only once it knows: a check that timed out,
-failed or returned something unexpected is no answer, and until a later one tells, an automatic turn gets no
-suggestion.
+turn also implements `providerActivitySettled(signal)`, which answers only once it knows: a check that timed
+out, failed or returned something unexpected is no answer, and until a later one tells, an automatic turn gets
+no suggestion. `signal` aborts when that turn's offer is withdrawn: answer true then and drop the wait.
 
 The request needs protocol 450 on both ends:
 

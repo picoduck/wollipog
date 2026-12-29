@@ -5,6 +5,7 @@
 
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
+import { getEventListeners } from "node:events";
 import fs, { mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
@@ -434,11 +435,11 @@ const answered = (text: string | null = `{"suggestion":"${TEXT}"}`): PromptSugge
 /** A provider Wollipog asks for suggestions, on a control plane that answers when told to. */
 function asking(overrides?: Partial<SessionMeta>) {
   const asked: Asked[] = [];
-  const provider: { supported: boolean; working: boolean | Promise<boolean> | (() => Promise<boolean>) } = { supported: true, working: false };
+  const provider: { supported: boolean; working: boolean | Promise<boolean> | ((signal?: AbortSignal) => Promise<boolean>) } = { supported: true, working: false };
   const h = harness(overrides, {
     canRequestPromptSuggestion: () => provider.supported,
     requestPromptSuggestion: (request) => new Promise<PromptSuggestionAnswer>((answer, fail) => { asked.push({ ...request, answer, fail }); }),
-    providerActivitySettled: async () => typeof provider.working === "function" ? provider.working() : provider.working,
+    providerActivitySettled: async (signal?: AbortSignal) => typeof provider.working === "function" ? provider.working(signal) : provider.working,
   });
   const ready = () => h.sent.filter((message) => message.type === "prompt_suggestion_ready");
   const settled = async () => { for (let i = 0; i < 10; i++) await macrotask(); };
@@ -1048,7 +1049,7 @@ for (const [label, lookups, during, expected] of [
       return { data: answer === "working" ? [{ processId: "1" }] : [] };
     } } as never, "root", (running) => { if (h.launches.length) h.launch().callbacks.onProviderActivity!(running); }, () => false);
     try {
-      h.provider.working = () => activity.settled();
+      h.provider.working = (signal) => activity.settled(signal);
       activity.bind("root", "child");
       const turns: Record<string, string> = { automatic: await h.finish("automatic", false) };
       assert.deepEqual(h.ready(), [], "not known yet");
@@ -1067,6 +1068,50 @@ for (const [label, lookups, during, expected] of [
 }
 
 /** Fails each history write that `refuses` picks, after `landed` of its line reached the file. */
+for (const slow of ["root", "child"]) for (const failure of ["timeout", "refused", "malformed"])
+  asks(`automatic turns whose ${slow} background lookup keeps failing (${failure}) leave no wait behind, and only the last one is offered once it recovers`, async (h, t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    let recovered = false, lookups = 0, open = 0;
+    const signals: AbortSignal[] = [];
+    const activity = new CodexBackgroundActivity({ requestWithDeadline: async (method: string, params: unknown) => {
+      const { threadId } = params as { threadId: string };
+      if (method === "thread/read") return { thread: { id: threadId, status: { type: "idle" } } };
+      if (threadId !== slow) return { data: [] };
+      lookups++;
+      if (recovered) return { data: [] };
+      if (failure === "malformed") return {};
+      throw failure === "timeout" ? { requestTimeout: true } : { code: -32600 };
+    } } as never, "root", () => {}, () => false);
+    try {
+      h.provider.working = (signal) => {
+        open++;
+        if (signal) signals.push(signal);
+        return activity.settled(signal).finally(() => { open--; });
+      };
+      activity.bind("root", "child");
+      let last = "";
+      for (let i = 1; i <= 12; i++) {
+        last = await h.finish(`automatic ${i}`, false);
+        for (let j = 0; j < 3; j++) { t.mock.timers.tick(5_000); await h.settled(); }
+        assert.deepEqual([open, h.ready().length], [1, 0], `after ${i} turns only the latest waits`);
+      }
+      assert.equal(signals.filter(({ aborted }) => aborted).length, 11, "each earlier wait was withdrawn");
+      assert.ok(lookups <= 24, `${lookups} lookups: a try and one retry for each turn at most`);
+      recovered = true;
+      for (let i = 0; i < 3; i++) { activity.refresh(); await h.settled(); }
+      assert.deepEqual([open, h.ready().map(({ turnId }) => turnId)], [0, [last]]);
+      recovered = false;
+      activity.hint(slow); // an event about it, as a new turn brings
+      await h.settled();
+      await h.finish("one more", false);
+      assert.deepEqual([open, h.ready().length], [1, 1]);
+      await h.manager.stop(ID);
+      await h.settled();
+      assert.deepEqual([open, h.ready().length], [0, 1], "a stopped session's wait ends too");
+      assert.deepEqual(signals.flatMap((signal) => getEventListeners(signal, "abort")), [], "and nothing listens any more");
+    } finally { activity.close(); }
+  });
+
 function failWrites(t: TestContext, refuses: (line: string) => boolean, landed: (line: string) => string) {
   const write = fs.appendFileSync;
   const mock = t.mock.method(fs, "appendFileSync", ((path: string, data: string, ...rest: []) => {

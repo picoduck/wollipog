@@ -15294,8 +15294,8 @@ export class SessionManager {
   private async offerSuggestionRequest(sessionId: string, entry: ActiveSession, request: NonNullable<ActiveSession["suggestionRequest"]>): Promise<void> {
     // Whatever settled the turn finishes first, so its status reaches the control plane before this.
     await Promise.resolve();
-    if (!entry.turnStartedByPerson && await entry.client.providerActivitySettled?.()) {
-      // `onProviderActivity` tries again once that work ends.
+    if (!entry.turnStartedByPerson && await entry.client.providerActivitySettled?.(request.abort.signal)) {
+      // `onProviderActivity` tries again once that work ends. A withdrawn offer ends here too.
       if (entry.suggestionRequest === request) entry.suggestionRequest = undefined;
       return;
     }

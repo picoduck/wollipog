@@ -6419,6 +6419,7 @@ test("whether background work is over is the server's answer, and never yes with
   h.internals.cb.onProviderActivity = () => {};
   h.internals.peer.requestWithDeadline = async () => ({ data: [] });
   assert.equal(await h.driver.providerActivitySettled(), false);
+  assert.equal(await h.driver.providerActivitySettled(AbortSignal.abort()), true, "the caller's signal reaches the check");
   h.internals.peer = null;
   assert.equal(await h.driver.providerActivitySettled(), true);
 });

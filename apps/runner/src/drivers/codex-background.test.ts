@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { getEventListeners } from "node:events";
 import { setImmediate } from "node:timers/promises";
 import test from "node:test";
 import { CodexBackgroundActivity } from "./codex-background.js";
@@ -242,6 +243,55 @@ test("asking again after a lookup failed starts one reading, not a poll (#5539)"
   h.activity.close();
   await setImmediate();
   assert.deepEqual(answers, [true, true, true], "a closed reader never says idle");
+});
+
+test("a wait ends with its signal and leaves nothing behind; the reading and other waits go on (#5539)", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const left = (activity: CodexBackgroundActivity, ...signals: AbortSignal[]) =>
+    [(activity as unknown as { waiting: { size: number } }).waiting.size, signals.flatMap((signal) => getEventListeners(signal, "abort")).length];
+  const early = replies("root", "idle");
+  assert.equal(await early.activity.settled(AbortSignal.abort()), true, "withdrawn before it began: not idle");
+  assert.deepEqual([early.lists(), left(early.activity)], [0, [0, 0]], "and it starts no reading");
+  assert.equal(await early.activity.settled(), false);
+  assert.equal(await early.activity.settled(AbortSignal.abort()), true, "even once everything is known to be idle");
+  early.activity.close();
+
+  for (const when of ["during the reading", "after it failed"]) {
+    let recovered = false;
+    const h = observe(async (method, params) => {
+      if (method === "thread/read") return { thread: { id: (params as { threadId: string }).threadId, status: { type: "idle" } } };
+      if (!recovered) throw RPC_ERROR;
+      return { data: [] };
+    });
+    const [first, second] = [new AbortController(), new AbortController()];
+    const answers: Array<[string, boolean]> = [];
+    const wait = (name: string, signal?: AbortSignal) => void h.activity.settled(signal).then((running) => answers.push([name, running]));
+    wait("first", first.signal);
+    if (when !== "during the reading") await setImmediate();
+    wait("second", second.signal);
+    first.abort();
+    await setImmediate();
+    assert.deepEqual([answers, h.changes], [[["first", true]], []], `${when}: only its own wait ends, and no activity is reported`);
+    wait("plain");
+    await setImmediate();
+    assert.equal(answers.length, 1, `${when}: still unknown`);
+    recovered = true;
+    h.activity.refresh();
+    await setImmediate();
+    assert.deepEqual(answers.slice(1).sort(), [["plain", false], ["second", false]], when);
+    assert.deepEqual(left(h.activity, first.signal, second.signal), [0, 0], when);
+    second.abort();
+    await setImmediate();
+    assert.equal(answers.length, 3, "a later abort changes nothing");
+    h.activity.close();
+  }
+
+  const closing = replies("root", "failed");
+  const { signal } = new AbortController();
+  const answer = closing.activity.settled(signal);
+  await setImmediate();
+  closing.activity.close();
+  assert.deepEqual([await answer, left(closing.activity, signal)], [true, [0, 0]]);
 });
 
 test("the reading a finished turn starts tells whether work remains (#5539)", async () => {
