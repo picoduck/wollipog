@@ -4464,7 +4464,7 @@ export class SessionStore {
     if (!Number.isInteger(protocolVersion) || protocolVersion! < RUNNER_CAPABILITY_MIN_PROTOCOL.sessionWorktrees) {
       delete projected.worktrees;
     }
-    return projected;
+    return withoutUnknownSuggestionUsage(projected, protocolVersion);
   }
 
   /** Project one exact local event for live delivery. An omitted event consumes no peer sequence. */
@@ -5020,7 +5020,7 @@ export class SessionStore {
       // Zero is a conservative same-generation tail; a later page attempt still fails closed.
       if (!exactEventSeq && this.eventProjectionRequired(controlPlaneProtocolVersion)) durableSeq = 0;
     }
-    const snapshot = metaToSnapshot(meta, controlPlaneProtocolVersion);
+    const snapshot = withoutUnknownSuggestionUsage(metaToSnapshot(meta, controlPlaneProtocolVersion), controlPlaneProtocolVersion);
     return {
       ...snapshot,
       seq: durableSeq,
@@ -5555,6 +5555,19 @@ export function providerHistoryQuarantineView(m: SessionMeta): ProviderHistoryQu
     ...(block.recoveryTurn === undefined ? {} : { recoveryTurn: block.recoveryTurn }),
     ...(block.recovery === undefined ? {} : { recovery: block.recovery }),
     ...(block.retry ? { retainedPrompt: true } : {}),
+  };
+}
+
+/** An older control plane would bill a suggested follow-up's tokens as a turn's, and raise a card when the
+ * model has no rate (#5539). One that knows the mark still gets them from the session's own record. */
+function withoutUnknownSuggestionUsage(snapshot: SessionSnapshot, protocolVersion: number | null | undefined): SessionSnapshot {
+  const suggested = snapshot.ratePricedUsage?.filter((entry) => entry.promptSuggestion) ?? [];
+  if (!suggested.length || runnerSupportsProtocol(protocolVersion, "promptSuggestionRequests")) return snapshot;
+  return {
+    ...snapshot,
+    tokensIn: snapshot.tokensIn - suggested.reduce((sum, entry) => sum + entry.inputTokens, 0),
+    tokensOut: snapshot.tokensOut - suggested.reduce((sum, entry) => sum + entry.outputTokens, 0),
+    ratePricedUsage: snapshot.ratePricedUsage!.filter((entry) => !entry.promptSuggestion),
   };
 }
 

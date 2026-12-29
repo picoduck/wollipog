@@ -2,7 +2,7 @@
  * the usage they cost counts. */
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { DEFAULT_ORCHESTRATOR_DEFAULTS, PROTOCOL_VERSION, RUNNER_CAPABILITY_MIN_PROTOCOL, type AgentCapabilities,
+import { accrueRatePricedUsage, DEFAULT_ORCHESTRATOR_DEFAULTS, PROTOCOL_VERSION, RUNNER_CAPABILITY_MIN_PROTOCOL, type AgentCapabilities,
   type SessionConfig, type SessionEventPayload } from "@wollipog/protocol";
 import { harness as campaign } from "./campaign-allocation-test-fixture.js";
 import { ControlPlaneDb } from "./db.js";
@@ -312,4 +312,22 @@ test("a suggestion made yesterday and reported today counts toward yesterday's b
     assert.deepEqual([session.costUsd, session.pendingApproval], [1.001, null]);
     assert.equal(h.db.userCostTodayUsd(h.local.organizationId, h.local.userId), 0.001);
   } finally { h.db.close(); }
+});
+
+test("a snapshot that arrives before a suggestion's usage counts its tokens once and nothing as unpriced", () => {
+  for (const [marked, unpriced] of [[true, false], [false, true]] as const) {
+    const h = harness();
+    h.create("s");
+    try {
+      const usage = { ...suggestion({ model: "no-rate" }), ...(marked ? {} : { promptSuggestion: undefined }) };
+      h.db.updateSessionFromSnapshot("s", { id: "s", workspaceId: "ws", agentId: "a", title: "s", status: "stopped", driver: "codex-app-server",
+        useWorktree: false, worktreePath: null, config: {}, preview: null, pendingApproval: null, tokensIn: 900, tokensOut: 100, costUsd: 0,
+        ratePricedUsage: [...accrueRatePricedUsage([], usage)!], seq: 1, historyEpoch: 20, createdAt: NOW, updatedAt: NOW }, NOW);
+      const totals = () => [h.tokens("s"), h.db.userUsageUnpricedToday(h.local.organizationId, h.local.userId, NOW)];
+      assert.deepEqual(totals(), [[900, 100], unpriced]);
+      const page = h.db.appendHydratedPage("s", { afterSeq: 0, historyEpoch: 20, eventEpoch: 0 }, [{ seq: 1, ts: NOW, payload: usage }]);
+      assert.equal(page.applied, true);
+      assert.deepEqual(totals(), [[900, 100], unpriced], "the event it covered changes nothing");
+    } finally { h.db.close(); }
+  }
 });

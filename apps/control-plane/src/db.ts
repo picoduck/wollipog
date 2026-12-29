@@ -18356,7 +18356,7 @@ export class ControlPlaneDb {
         cacheSavingsMicrousd: ControlPlaneDb.usageMicroUsd(priced.cacheSavingsUsd),
         providerReportedRecords: 0,
         modelPricedRecords: priced.costSource === "modelPriced" ? 1 : 0,
-        unpricedRecords: priced.costSource === "unpriced" ? 1 : 0,
+        unpricedRecords: priced.costSource === "unpriced" && !entry.promptSuggestion ? 1 : 0,
       }, now, false, dimensions && entry.model ? { ...dimensions, model: entry.model } : dimensions);
     }
     if (remainderPicousd !== null) {

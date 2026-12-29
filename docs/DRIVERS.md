@@ -358,8 +358,8 @@ A request's usage is a `token_usage` event marked `promptSuggestion: {at}`, the 
 counts toward the session's, the person's and the campaign's totals and nothing else: context use, turn
 counts and last-turn figures ignore it, and it never pauses a session or raises a card, even without a
 rate. The runner stores it with the session and reports it when the next turn starts or the session ends,
-so an idle session's totals can lag by its last suggestion. An older control plane is not sent the event,
-which it would count as a turn's; it sees the amount in the session's totals only.
+so an idle session's totals can lag by its last suggestion. An older control plane would count it as a
+turn's, so it gets an empty event and totals without the tokens that Wollipog prices.
 
 **Codex** uses the experimental `thread/sample` on the session's own app-server, from Codex 0.179.0,
 with the finished turn as `expectedTurnId`, `effort: "low"`, `disableMcp: true` and

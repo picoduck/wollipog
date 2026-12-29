@@ -1012,10 +1012,6 @@ const SESSION_EVENT_PAYLOAD_WIRE_POLICIES = [
       legacy.costUsd !== undefined || legacy.accountingIncomplete || legacy.claudeUsageCheckpoint;
     return content ? legacy : null;
   } },
-  // A suggested follow-up's usage (#5539): an older peer would count it as a turn's and let it raise a
-  // budget card, so it learns the amount from the session's totals alone.
-  { minProtocol: 448, project: (payload: SessionEventPayload): SessionEventPayload | null =>
-    payload.kind === "token_usage" && payload.promptSuggestion ? null : payload },
 ] as const;
 
 /**
@@ -1043,9 +1039,8 @@ export const SESSION_EVENT_WIRE_PROJECTION_VARIANTS =
   Object.keys(SESSION_EVENT_WIRE_POLICIES).length + SESSION_EVENT_PAYLOAD_WIRE_POLICIES.length + 1;
 
 /** Numeric fence advanced at each projection-radix change; v171 followed v148's offset 5 + radix 4,
- * v204 followed v171's offset 9 + radix 5, v216 followed v204's offset 14 + radix 6, and v448 follows
- * v216's offset 20 + radix 7. */
-export const SESSION_EVENT_WIRE_EPOCH_FORMAT_OFFSET = 27;
+ * v204 followed v171's offset 9 + radix 5, and v216 follows v204's offset 14 + radix 6. */
+export const SESSION_EVENT_WIRE_EPOCH_FORMAT_OFFSET = 20;
 
 /** Whether this peer needs any explicit additive session-event compatibility projection.
  * Keeping policy inspection beside the policy table avoids callers probing it with a fabricated
@@ -1053,7 +1048,8 @@ export const SESSION_EVENT_WIRE_EPOCH_FORMAT_OFFSET = 27;
 export function sessionEventWireProjectionRequiredForProtocol(
   protocolVersion: number | null | undefined,
 ): boolean {
-  return sessionEventWireProjectionVariant(protocolVersion) > 0;
+  return sessionEventWireProjectionVariant(protocolVersion) > 0 ||
+    !runnerSupportsProtocol(protocolVersion, "promptSuggestionRequests");
 }
 
 /** Project one exact runner-local event payload for the currently connected control plane.
@@ -1076,6 +1072,13 @@ export function projectSessionEventPayloadForProtocol(
       (!Number.isInteger(protocolVersion) || protocolVersion! < 173)) {
     const { automatic: _automatic, ...legacy } = payload;
     return legacy;
+  }
+  // An older peer would count a suggested follow-up's usage as a turn's (#5539). It gets an empty record
+  // of a child tool instead, which it neither bills nor shows. Nothing is omitted, so its history keeps
+  // the same numbering and epoch.
+  if (payload.kind === "token_usage" && payload.promptSuggestion &&
+      !runnerSupportsProtocol(protocolVersion, "promptSuggestionRequests")) {
+    return { kind: "token_usage", inputTokens: 0, outputTokens: 0, parentToolUseId: "prompt_suggestion" };
   }
   return payload;
 }

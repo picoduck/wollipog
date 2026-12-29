@@ -647,8 +647,16 @@ asks("a session that ends while disconnected records its last usage once, and an
   h.internals.controlPlaneProtocolVersion = () => null;
   await h.manager.stop(ID);
   await h.until(() => h.store.readMeta(ID)!.status === "stopped", "the session stops");
-  const stored = (version: number) => h.store.readEventsForProtocol(ID, 0, version)
-    .filter(({ payload }) => payload.kind === "token_usage").length;
-  assert.deepEqual([stored(PROTOCOL_VERSION), stored(RUNNER_CAPABILITY_MIN_PROTOCOL.promptSuggestionRequests - 1)], [1, 0]);
   assert.deepEqual([h.store.readMeta(ID)!.tokensIn, h.store.readMeta(ID)!.promptSuggestionUsage], [1_000, undefined]);
-});
+  const seen = (version: number) => {
+    const { tokensIn, tokensOut, ratePricedUsage } = h.store.sessionSnapshot(ID, version)!;
+    return { tokensIn, tokensOut, marks: ratePricedUsage!.map((entry) => entry.promptSuggestion),
+      events: h.store.readEventsForProtocol(ID, 0, version).flatMap(({ seq, payload }) =>
+        payload.kind === "token_usage" ? [{ seq, tokens: payload.inputTokens, child: payload.parentToolUseId !== undefined }] : []) };
+  };
+  const now = seen(PROTOCOL_VERSION);
+  assert.deepEqual(now, { tokensIn: 1_000, tokensOut: 20, marks: [true], events: [{ seq: now.events[0]!.seq, tokens: 1_000, child: false }] });
+  assert.deepEqual(seen(RUNNER_CAPABILITY_MIN_PROTOCOL.promptSuggestionRequests - 1),
+    { tokensIn: 0, tokensOut: 0, marks: [], events: [{ seq: now.events[0]!.seq, tokens: 0, child: true }] });
+  assert.equal(h.store.projectSnapshotForProtocol(h.store.sessionSnapshot(ID)!, 447).tokensIn, 0, "nor in a live update");
+}, { ratePricedUsage: [] });

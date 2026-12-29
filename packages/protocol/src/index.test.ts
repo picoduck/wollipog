@@ -1486,8 +1486,8 @@ test("additive session-event kinds use explicit older-peer policies without muta
   assert.equal(sessionEventWireProjectionRequiredForProtocol(undefined), true);
   assert.equal(sessionEventWireProjectionRequiredForProtocol(86), true);
   assert.equal(sessionEventWireProjectionRequiredForProtocol(87), true);
-  assert.equal(sessionEventWireProjectionVariant(86), 7);
-  assert.equal(sessionEventWireProjectionVariant(87), 6);
+  assert.equal(sessionEventWireProjectionVariant(86), 6);
+  assert.equal(sessionEventWireProjectionVariant(87), 5);
 
   const hookDecision = {
     kind: "policy_hook_decision",
@@ -1502,8 +1502,8 @@ test("additive session-event kinds use explicit older-peer policies without muta
   assert.equal(projectSessionEventPayloadForProtocol(hookDecision, 130), hookDecision);
   assert.equal(sessionEventWireProjectionRequiredForProtocol(129), true);
   assert.equal(sessionEventWireProjectionRequiredForProtocol(130), true);
-  assert.equal(sessionEventWireProjectionVariant(129), 6);
-  assert.equal(sessionEventWireProjectionVariant(130), 5);
+  assert.equal(sessionEventWireProjectionVariant(129), 5);
+  assert.equal(sessionEventWireProjectionVariant(130), 4);
 
   const actionArm = {
     kind: "workflow_action_admission_armed",
@@ -1516,8 +1516,8 @@ test("additive session-event kinds use explicit older-peer policies without muta
   assert.equal(projectSessionEventPayloadForProtocol(actionArm, 151), actionArm);
   assert.equal(sessionEventWireProjectionRequiredForProtocol(150), true);
   assert.equal(sessionEventWireProjectionRequiredForProtocol(151), true);
-  assert.equal(sessionEventWireProjectionVariant(150), 5);
-  assert.equal(sessionEventWireProjectionVariant(151), 4);
+  assert.equal(sessionEventWireProjectionVariant(150), 4);
+  assert.equal(sessionEventWireProjectionVariant(151), 3);
 
   const accountSwitch = {
     kind: "provider_account_switched",
@@ -1532,46 +1532,45 @@ test("additive session-event kinds use explicit older-peer policies without muta
   assert.equal(projectSessionEventPayloadForProtocol(automaticAccountSwitch, 173), automaticAccountSwitch);
   assert.equal(sessionEventWireProjectionRequiredForProtocol(170), true);
   assert.equal(sessionEventWireProjectionRequiredForProtocol(171), true);
-  assert.equal(sessionEventWireProjectionVariant(170), 4);
-  assert.equal(sessionEventWireProjectionVariant(171), 3);
+  assert.equal(sessionEventWireProjectionVariant(170), 3);
+  assert.equal(sessionEventWireProjectionVariant(171), 2);
 
   // A provider compaction (#1224) is omitted for peers that predate it.
   const compacted = { kind: "context_compacted", trigger: "manual", preTokens: 48_000 } as const;
   assert.equal(projectSessionEventPayloadForProtocol(compacted, 203), null);
   assert.equal(projectSessionEventPayloadForProtocol(compacted, 204), compacted);
   assert.equal(sessionEventWireProjectionRequiredForProtocol(204), true);
-  assert.equal(sessionEventWireProjectionVariant(204), 2);
+  assert.equal(sessionEventWireProjectionVariant(204), 1);
   // Live Claude usage (#3086) omits only provisional token_usage records and content-free markers.
   assert.equal(sessionEventWireProjectionRequiredForProtocol(214), true);
   assert.equal(sessionEventWireProjectionRequiredForProtocol(215), true);
-  assert.equal(sessionEventWireProjectionRequiredForProtocol(216), true);
-  assert.equal(sessionEventWireProjectionVariant(214), 2);
-  assert.equal(sessionEventWireProjectionVariant(215), 2);
-  assert.equal(sessionEventWireProjectionVariant(216), 1);
-  // A suggested follow-up's usage (#5539) is omitted for peers that would count it as a turn's.
-  const usage = { kind: "token_usage", inputTokens: 900, outputTokens: 24 } as const;
-  const suggested = { ...usage, promptSuggestion: { at: 1 } };
-  assert.equal(projectSessionEventPayloadForProtocol(suggested, 447), null);
-  assert.equal(projectSessionEventPayloadForProtocol(suggested, undefined), null);
+  // A suggested follow-up's usage (#5539) reaches an older peer as an empty record that it neither bills
+  // nor shows, so no event is omitted and the variant stays the exact one.
+  const suggested = { kind: "token_usage", inputTokens: 900, outputTokens: 24, promptSuggestion: { at: 1 } } as const;
+  for (const older of [216, 447, undefined]) {
+    assert.deepEqual(projectSessionEventPayloadForProtocol(suggested, older),
+      { kind: "token_usage", inputTokens: 0, outputTokens: 0, parentToolUseId: "prompt_suggestion" });
+  }
   assert.equal(projectSessionEventPayloadForProtocol(suggested, 448), suggested);
-  assert.equal(projectSessionEventPayloadForProtocol(usage, 447), usage);
   assert.equal(sessionEventWireProjectionRequiredForProtocol(447), true);
   assert.equal(sessionEventWireProjectionRequiredForProtocol(448), false);
-  assert.equal(sessionEventWireProjectionVariant(447), 1);
-  assert.equal(sessionEventWireProjectionVariant(448), 0);
-  assert.equal(SESSION_EVENT_WIRE_PROJECTION_VARIANTS, 8);
+  assert.equal(sessionEventWireProjectionVariant(447), 0);
+  assert.equal(sessionEventWireProjectionVariant(214), 1);
+  assert.equal(sessionEventWireProjectionVariant(215), 1);
+  assert.equal(sessionEventWireProjectionVariant(216), 0);
+  assert.equal(SESSION_EVENT_WIRE_PROJECTION_VARIANTS, 7);
 
   // The variant is the count of unmet policies, so it stays a dense index. The count is the
   // projected-epoch radix, and the explicit offset fences the retired encodings.
-  assert.equal(sessionEventWireProjectionVariant(86), 7);
-  assert.equal(sessionEventWireProjectionVariant(undefined), 7);
-  assert.equal(sessionEventWireProjectionVariant(87), 6);
-  assert.equal(sessionEventWireProjectionVariant(130), 5);
-  assert.equal(sessionEventWireProjectionVariant(151), 4);
-  assert.equal(sessionEventWireProjectionVariant(171), 3);
-  assert.equal(sessionEventWireProjectionVariant(204), 2);
-  assert.equal(sessionEventWireProjectionVariant(216), 1);
-  assert.equal(SESSION_EVENT_WIRE_EPOCH_FORMAT_OFFSET, 27);
+  assert.equal(sessionEventWireProjectionVariant(86), 6);
+  assert.equal(sessionEventWireProjectionVariant(undefined), 6);
+  assert.equal(sessionEventWireProjectionVariant(87), 5);
+  assert.equal(sessionEventWireProjectionVariant(130), 4);
+  assert.equal(sessionEventWireProjectionVariant(151), 3);
+  assert.equal(sessionEventWireProjectionVariant(171), 2);
+  assert.equal(sessionEventWireProjectionVariant(204), 1);
+  assert.equal(sessionEventWireProjectionVariant(216), 0);
+  assert.equal(SESSION_EVENT_WIRE_EPOCH_FORMAT_OFFSET, 20);
 
   const required = { kind: "error", message: "still required" } as const;
   assert.equal(projectSessionEventPayloadForProtocol(required, 1), required,
