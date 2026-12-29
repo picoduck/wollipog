@@ -10,6 +10,8 @@ import { useScrollPassThrough } from "./TranscriptTailControl.js";
 
 /** A pointer crossing the rail on its way elsewhere reads nothing. */
 export const MINIMAP_REPLY_DELAY_MS = 80;
+/** An open preview is read again this often until its reply is final. */
+export const MINIMAP_REPLY_REFRESH_MS = 2_000;
 const PAGE_STEP = 10;
 /** Between marks while the rail has room for all of them. */
 const MARK_SPACING_PX = 8;
@@ -43,15 +45,13 @@ const Marks = memo(function Marks({ count }: { count: number }) {
  * can move a row.
  */
 export const TranscriptMinimap = memo(function TranscriptMinimap({
-  sessionId, eventEpoch, prompts, visible, turnKey, scrollRef, onJump, ref,
+  sessionId, eventEpoch, prompts, visible, scrollRef, onJump, ref,
 }: {
   sessionId: string;
   eventEpoch: number;
   prompts: readonly PromptEntry[];
   /** Events of the first and last row on screen, kept by the timeline. */
   visible: RefObject<readonly [number, number] | null>;
-  /** Changes when a turn may have started or ended; an open preview then reads its reply again. */
-  turnKey: string;
   /** The transcript scroller, which a wheel over the rail moves. */
   scrollRef: RefObject<HTMLElement | null>;
   onJump: (seq: number) => void;
@@ -163,7 +163,7 @@ export const TranscriptMinimap = memo(function TranscriptMinimap({
       <div ref={trackRef} className="transcript-minimap-track"><Marks count={marks} /></div>
       {activeIndex !== null && (
         <PromptPreview sessionId={sessionId} eventEpoch={eventEpoch} prompt={prompts[activeIndex]!}
-          turnKey={turnKey} announced={announced} statusRef={statusRef}
+          announced={announced} statusRef={statusRef}
           place={prompts.length > 1 ? activeIndex / (prompts.length - 1) : 0.5} trackRef={trackRef} railRef={railRef} />
       )}
     </div>
@@ -177,11 +177,10 @@ export const TranscriptMinimap = memo(function TranscriptMinimap({
 const replies = new Map<string, string | null>();
 const REPLY_CACHE_LIMIT = 500;
 
-function PromptPreview({ sessionId, eventEpoch, prompt, turnKey, place, trackRef, railRef, announced, statusRef }: {
+function PromptPreview({ sessionId, eventEpoch, prompt, place, trackRef, railRef, announced, statusRef }: {
   sessionId: string;
   eventEpoch: number;
   prompt: PromptEntry;
-  turnKey: string;
   /** 0 at the rail's top mark, 1 at its bottom one. */
   place: number;
   trackRef: RefObject<HTMLElement | null>;
@@ -199,7 +198,7 @@ function PromptPreview({ sessionId, eventEpoch, prompt, turnKey, place, trackRef
   useEffect(() => {
     if (replies.has(key)) return;
     const controller = new AbortController();
-    const timer = window.setTimeout(() => {
+    const load = () => {
       api.getSessionPromptReply(sessionId, prompt.seq, eventEpoch, controller.signal).then((result) => {
         if (controller.signal.aborted) return;
         const text = result.reply === null ? null : plainPreview(result.reply);
@@ -208,13 +207,19 @@ function PromptPreview({ sessionId, eventEpoch, prompt, turnKey, place, trackRef
           replies.set(key, text);
         }
         setRead({ key, reply: text, running: result.running });
-      }).catch(() => { if (!controller.signal.aborted) setRead({ key, failed: true }); });
-    }, MINIMAP_REPLY_DELAY_MS);
+        if (!result.final) timer = window.setTimeout(load, MINIMAP_REPLY_REFRESH_MS);
+      }).catch(() => {
+        if (controller.signal.aborted) return;
+        setRead((previous) => previous?.key === key ? previous : { key, failed: true });
+        timer = window.setTimeout(load, MINIMAP_REPLY_REFRESH_MS);
+      });
+    };
+    let timer = window.setTimeout(load, MINIMAP_REPLY_DELAY_MS);
     return () => {
       window.clearTimeout(timer);
       controller.abort();
     };
-  }, [api, eventEpoch, key, prompt.seq, sessionId, turnKey]);
+  }, [api, eventEpoch, key, prompt.seq, sessionId]);
 
   const shown = running ? "Still Running" : failed ? "Couldn't load the reply." : reply === undefined ? "" : reply || "No Reply";
   useEffect(() => {

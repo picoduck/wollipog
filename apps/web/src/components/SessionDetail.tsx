@@ -4709,19 +4709,22 @@ function SessionDetailLoaded({
     setPromptReadPending(false);
     setPendingTurnView((view) => view && "seq" in view.target ? null : view);
   }, [followTail.state]);
-  /** The chosen message cannot be shown, so the reader goes back to how they were reading. */
-  const failPromptJump = () => {
+  const returnToJumpOrigin = () => {
     if (jumpedFromRef.current === "following") followTail.follow();
     else if (jumpedFromRef.current === "previewing") followTail.preview();
     jumpedFromRef.current = null;
+  };
+  /** The chosen message cannot be shown, so the reader goes back to how they were reading. */
+  const failPromptJump = () => {
+    returnToJumpOrigin();
     showToast("Couldn't load that message. Try again.", { tone: "error" });
   };
   const viewBackgroundTurn = useCallback((turnId: string) => {
     promptJumpRef.current += 1;
-    jumpedFromRef.current = null;
     setPromptReadPending(false);
     const loaded = backgroundParentTurns.get(turnId);
     if (loaded) {
+      jumpedFromRef.current = null;
       setPendingTurnView(null);
       revealTranscriptItemFromPanel(loaded.eventId);
       return;
@@ -4756,6 +4759,7 @@ function SessionDetailLoaded({
       const loaded = backgroundParentTurns.get(target.turnId);
       if (loaded) {
         setPendingTurnView(null);
+        jumpedFromRef.current = null;
         revealCurrentOperation(loaded.eventId);
         return;
       }
@@ -4776,6 +4780,7 @@ function SessionDetailLoaded({
         !loadOlder()) {
       setPendingTurnView(null);
       if ("seq" in target) failPromptJump();
+      else returnToJumpOrigin();
       return;
     }
     setPendingTurnView({ ...pendingTurnView, requestedBase: base });
@@ -8018,7 +8023,6 @@ function SessionDetailLoaded({
                 eventEpoch={recoveryEventEpoch}
                 prompts={prompts}
                 visible={visibleSeqsRef}
-                turnKey={`${session.status}:${session.activeTurnId ?? ""}:${prompts.at(-1)!.seq}`}
                 scrollRef={scrollRef}
                 onJump={jumpToPrompt}
               />

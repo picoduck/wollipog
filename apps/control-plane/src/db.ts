@@ -33804,20 +33804,33 @@ export class ControlPlaneDb {
   }
 
   /** The start of the last top-level reply in the turn `seq` belongs to: null when the turn has none.
-   * `ended` once the turn completed or another one began. Undefined when `seq` is not a user message. */
+   * `ended` once the turn completed, was stopped, or another one began. Undefined when `seq` is not a user message. */
   promptReplyPreview(sessionId: string, seq: number): { reply: string | null; ended: boolean } | undefined {
-    if (!this.stmt(`SELECT 1 FROM session_events INDEXED BY idx_session_events_user_message
-      WHERE session_id=? AND kind='user_message' AND seq=?`).get(sessionId, seq)) return undefined;
+    const message = this.stmt(`SELECT json_extract(payload,'$.deliveryIntent') AS intent
+      FROM session_events INDEXED BY idx_session_events_user_message
+      WHERE session_id=? AND kind='user_message' AND seq=?`).get(sessionId, seq) as { intent: string | null } | undefined;
+    if (!message) return undefined;
     const next = this.stmt(`SELECT seq FROM session_events INDEXED BY idx_session_events_turn_start
       WHERE session_id=? AND kind='user_message' AND COALESCE(json_extract(payload, '$.deliveryIntent'), '')!='steer'
         AND json_type(payload, '$.commandInvocation') IS NULL AND seq>? ORDER BY seq LIMIT 1`)
       .get(sessionId, seq) as { seq: number } | undefined;
+    // A message sent while the agent works in a turn it began itself is recorded first and answered
+    // after that turn, whose completion comes in between and is not this message's own.
+    const before = message.intent === "steer" ? undefined : this.stmt(`SELECT kind FROM session_events
+      WHERE session_id=? AND seq<? AND (kind IN ('user_message','agent_response_completed','turn_interrupted','error')
+        OR (kind IN ('agent_message','agent_thought','tool_call') AND json_type(payload,'$.parentToolUseId') IS NULL))
+      ORDER BY seq DESC LIMIT 1`).get(sessionId, seq) as { kind: string } | undefined;
+    const working = before !== undefined && ["agent_message", "agent_thought", "tool_call"].includes(before.kind);
+    const otherEnd = !working ? undefined : this.stmt(`SELECT seq FROM session_events
+      WHERE session_id=? AND seq>? AND seq<? AND kind='agent_response_completed' ORDER BY seq LIMIT 1`)
+      .get(sessionId, seq, next?.seq ?? Number.MAX_SAFE_INTEGER) as { seq: number } | undefined;
     // A finished background job, an answered question or the agent itself can start another turn
     // before the next message. Runners before protocol 87 record no completion.
     const boundary = this.stmt(`SELECT seq FROM session_events WHERE session_id=? AND seq>? AND seq<?
-      AND (kind='agent_response_completed' OR (kind='stderr' AND json_type(payload,'$.backgroundPrompt') IS NOT NULL)
+      AND ((kind='agent_response_completed' AND seq>?) OR kind='turn_interrupted'
+        OR (kind='stderr' AND json_type(payload,'$.backgroundPrompt') IS NOT NULL)
         OR (kind='question_resolved' AND json_extract(payload,'$.startsTurn')=1)) ORDER BY seq LIMIT 1`)
-      .get(sessionId, seq, next?.seq ?? Number.MAX_SAFE_INTEGER) as { seq: number } | undefined ?? next;
+      .get(sessionId, seq, next?.seq ?? Number.MAX_SAFE_INTEGER, otherEnd?.seq ?? 0) as { seq: number } | undefined ?? next;
     const end = boundary?.seq ?? Number.MAX_SAFE_INTEGER;
     const ended = boundary !== undefined;
     type Part = { seq: number; text: string; final: number | null; messageId: string | null };

@@ -20,6 +20,7 @@ import { installDomTestCleanup } from "../dom-test-cleanup.js";
 import { FeedbackProvider } from "./FeedbackProvider.js";
 import { SessionDetail } from "./SessionDetail.js";
 import { staticPinnedSummary } from "./pinned-summary-state.js";
+import { MINIMAP_REPLY_REFRESH_MS } from "./TranscriptMinimap.js";
 
 const domWindow = new Window({ url: "http://localhost/" });
 installDomTestCleanup(domWindow);
@@ -126,6 +127,8 @@ interface MountOptions {
   draft?: string;
   /** Holds each read of an earlier page. */
   olderGate?: () => Promise<void>;
+  /** Shows Background Work beside the transcript. */
+  backgroundWork?: boolean;
 }
 
 /** A running session of 21 turns that opens at its last three. */
@@ -183,7 +186,7 @@ async function mount(sessionId: string, options: MountOptions = {}) {
   };
   const navigation: ViewNavigation = { current: () => ({ name: "session", id: sessionId }), push() {}, listen: () => () => {} };
   const rightPanel = {
-    open: false, mode: "background" as const, width: 400, dragging: false, subagentTarget: null, expanded: false,
+    open: options.backgroundWork === true, mode: "background" as const, width: 400, dragging: false, subagentTarget: null, expanded: false,
     toggle() {}, openMode() {}, show() {}, setMode() {}, setWidth() {}, setExpanded() {}, setDragging() {}, close() {},
     selectSubagent() {}, showSubagent() {}, consumeSubagentFocusRequest() {},
   };
@@ -487,8 +490,9 @@ test("a reply read while its turn is still running is read again once the turn e
     assert.equal(await preview(TURNS), "Read 1");
     await view.live({ kind: "agent_message", text: "The final answer", final: true });
     final = true;
-    await view.change({ status: "idle", updatedAt: 9 });
-    await settle(120);
+    // The runner still says it is running while it closes the turn.
+    await view.live({ kind: "agent_response_completed" });
+    await settle(MINIMAP_REPLY_REFRESH_MS + 100);
     assert.equal(view.container.querySelector(".transcript-minimap-reply")?.textContent, "Read 2", "without moving away");
     await preview(0);
     assert.equal(await preview(TURNS), "Read 2", "a finished reply is kept");
@@ -583,5 +587,26 @@ test("a failed walk returns a previewing reader to previewing", async () => {
     await settle(20);
     assert.equal(view.state(), "previewing");
     assert.match(view.text(), /Couldn't load that message/);
+  } finally { await view.dispose(); }
+});
+
+test("View Turn that finds nothing gives a reader back the state a dropped choice changed", async () => {
+  let broken = false;
+  const view = await mount("minimap-view-turn", { targeted: true, backgroundWork: true,
+    olderGate: async () => { if (broken) throw new Error("offline"); },
+    session: { backgroundWorkTracking: "managed", backgroundWorkState: "running", backgroundJobsAvailable: true,
+      backgroundDeliveries: [], backgroundJobs: [{ id: "job", parentTurnId: "turn-1", launchType: "shell",
+        registeredAt: 1, lastObservedAt: Date.now(), sourcePresent: true }] } as unknown as Partial<SessionView> });
+  try {
+    await view.choose(3);
+    assert.equal(view.state(), "paused");
+    broken = true;
+    await act(async () => view.container.querySelector<HTMLElement>(".background-work-turn-head button")!.click());
+    await settle(20);
+    await settle(20);
+    assert.equal(view.state(), "following");
+    await view.answer(3, 5);
+    await settle(20);
+    assert.equal(view.shows(3), false, "the choice stays dropped");
   } finally { await view.dispose(); }
 });

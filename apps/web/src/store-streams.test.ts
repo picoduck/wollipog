@@ -222,6 +222,67 @@ test("a later page with more behind it never ends a prompt window, even past the
   assert.deepEqual([seqs().at(-1), window().complete, window().laterGap], [1_250, true, undefined]);
 });
 
+test("a staged row past a full page does not prove that nothing is stored behind it (#8)", () => {
+  const { store, rows, live, page, seqs, window } = promptWindowReader();
+  assert.ok(store.loadPromptWindow("s1", { ...page(901, 1_000, 1_000), cacheComplete: false }, 1));
+  let request = store.beginLaterEventsLoad("s1")!;
+  live(1_201);
+  assert.ok(store.loadLaterEvents(request, { events: rows(1_001, 1_200), eventEpoch: 0, nextAfter: 1_200, hasMoreCached: true, cacheComplete: true }));
+  assert.deepEqual([seqs().at(-1), window().complete], [1_201, false]);
+  live(1_251);
+  assert.equal(seqs().at(-1), 1_201, "a live row never lands past the rows still to be read");
+  request = store.beginLaterEventsLoad("s1")!;
+  assert.equal(request.after, 1_201);
+  assert.ok(store.loadLaterEvents(request, { events: rows(1_202, 1_250), eventEpoch: 0, nextAfter: 1_250, hasMoreCached: true, cacheComplete: true }));
+  assert.ok(consecutive(seqs()));
+  assert.deepEqual([seqs().at(-1), window().complete, window().laterGap?.tailSeq], [1_251, false, 1_251],
+    "the row behind the page may be the staged one, so no other is claimed");
+  request = store.beginLaterEventsLoad("s1")!;
+  assert.ok(store.loadLaterEvents(request, { events: [], eventEpoch: 0, nextAfter: 1_251, hasMoreCached: false, cacheComplete: true }));
+  assert.deepEqual([seqs().at(-1), window().complete, window().laterGap], [1_251, true, undefined]);
+});
+
+test("the staged tail of an incomplete cache ends the window where the session ends (#8)", () => {
+  const { store, rows, page, seqs, window } = promptWindowReader();
+  assert.ok(store.loadPromptWindow("s1", { ...page(501, 700, 1_000), cacheComplete: false }, 1));
+  assert.ok(store.loadLaterEvents(store.beginLaterEventsLoad("s1")!, { events: rows(701, 900), eventEpoch: 0,
+    nextAfter: 900, hasMoreCached: true, cacheComplete: true }));
+  assert.equal(seqs().at(-1), 1_000);
+  assert.ok(store.loadLaterEvents(store.beginLaterEventsLoad("s1")!, { events: [], eventEpoch: 0,
+    nextAfter: 1_000, hasMoreCached: false, cacheComplete: true }));
+  assert.deepEqual([window().complete, window().laterGap], [true, undefined]);
+});
+
+test("a tail read before the subscription is read again on the way back to the latest message (#8)", () => {
+  const { store, rows, live, page, seqs, window } = promptWindowReader();
+  assert.ok(store.loadPromptWindow("s1", page(101, 300, 1_000), 1));
+  // 1,001 to 1,050 are stored before the new subscription, and so delivered to nobody.
+  store.prepareSubscriptionRecovery(2, ["s1"]);
+  message(store, { type: "session_subscriptions_applied", revision: 2, sessionIds: ["s1"] });
+  const fence = store.beginEventHistoryLoad("s1", 0, 2)!;
+  assert.equal(store.promoteDeferredEventTail(fence), false, "the staged rows may end before the subscription began");
+  assert.ok(store.deferEventTail(fence, rows(851, 1_050), true, true));
+  assert.ok(store.promoteDeferredEventTail(fence));
+  live(1_051);
+  assert.ok(consecutive(seqs()));
+  assert.deepEqual([seqs().at(-1), window().complete], [1_051, true]);
+});
+
+test("a tail carried across a reconnect does not prove where the session ends (#8)", () => {
+  const { store, rows, page, seqs, window } = promptWindowReader();
+  assert.ok(store.loadPromptWindow("s1", page(701, 900, 1_000), 1));
+  // 300 more rows were stored before the new subscription, and its recovery has not answered yet.
+  store.prepareSubscriptionRecovery(2, ["s1"]);
+  message(store, { type: "session_subscriptions_applied", revision: 2, sessionIds: ["s1"] });
+  store.beginEventHistoryLoad("s1", 0, 2);
+  const request = store.beginLaterEventsLoad("s1")!;
+  assert.ok(store.loadLaterEvents(request, { events: rows(901, 1_100), eventEpoch: 0, nextAfter: 1_100, hasMoreCached: true, cacheComplete: true }));
+  assert.deepEqual([seqs().at(-1), window().complete], [1_100, false]);
+  assert.ok(store.deferEventTail(window().laterGap!.fence, rows(1_101, 1_300), true, true), "the recovery still applies");
+  assert.deepEqual([seqs().at(-1), window().complete], [1_300, true]);
+  assert.ok(consecutive(seqs()));
+});
+
 test("live rows staged beside one prompt window are kept by the next (#8)", () => {
   const { store, live, page, window } = promptWindowReader();
   assert.ok(store.loadPromptWindow("s1", page(101, 300, 1_000), 1));
@@ -233,7 +294,7 @@ test("live rows staged beside one prompt window are kept by the next (#8)", () =
   live(1_003);
   const request = store.beginLaterEventsLoad("s1")!;
   assert.ok(store.loadLaterEvents(request, { events: [event("s1", 1_001)], eventEpoch: 0, nextAfter: 1_001,
-    hasMoreCached: true, cacheComplete: true }));
+    hasMoreCached: false, cacheComplete: true }));
   assert.deepEqual(store.getState().events.get("s1")!.slice(-4).map((row) => row.seq), [1_000, 1_001, 1_002, 1_003]);
   assert.deepEqual([window().complete, window().laterGap], [true, undefined]);
 });
@@ -261,7 +322,7 @@ test("a live row never lands under an unfinished prompt window, whoever owns its
 });
 
 test("replacing the subscription hands a prompt window's staged tail to the next recovery (#8)", () => {
-  const { store, live, page, window } = promptWindowReader();
+  const { store, live, rows, page, window } = promptWindowReader();
   assert.ok(store.loadPromptWindow("s1", page(101, 300, 1_000), 1));
   const first = window().laterGap!.fence;
   store.cancelEventGapRecovery(first);
@@ -273,6 +334,7 @@ test("replacing the subscription hands a prompt window's staged tail to the next
   const next = window().laterGap!;
   assert.notEqual(next.fence, first);
   assert.equal(next.tailSeq, 1_001);
+  assert.ok(store.deferEventTail(next.fence, rows(802, 1_001), true, true));
   assert.ok(store.promoteDeferredEventTail(next.fence));
   assert.equal(store.getState().events.get("s1")!.at(-1)!.seq, 1_001);
 });

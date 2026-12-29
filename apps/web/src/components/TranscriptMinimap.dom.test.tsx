@@ -7,7 +7,7 @@ import { api, type ApiClient } from "../api.js";
 import { ApiProvider } from "../api-context.js";
 import { installDomTestCleanup } from "../dom-test-cleanup.js";
 import type { PromptEntry } from "../prompt-outline.js";
-import { MINIMAP_REPLY_DELAY_MS, TranscriptMinimap, type TranscriptMinimapHandle } from "./TranscriptMinimap.js";
+import { MINIMAP_REPLY_DELAY_MS, MINIMAP_REPLY_REFRESH_MS, TranscriptMinimap, type TranscriptMinimapHandle } from "./TranscriptMinimap.js";
 import { YourMessagesDialog } from "./YourMessagesDialog.js";
 
 const domWindow = new Window({ url: "http://localhost/" });
@@ -44,18 +44,16 @@ async function mount({ running = (_seq: number): boolean => false, final = (): b
   const scrollRef = { current: document.createElement("div") as unknown as HTMLElement };
   const host = document.body.appendChild(document.createElement("div"));
   const root = createRoot(host as unknown as HTMLElement);
-  const render = (turnKey: string) => act(async () => root.render(
+  await act(async () => root.render(
     <ApiProvider client={client}>
       <Profiler id="minimap" onRender={() => { commits += 1; }}>
         <TranscriptMinimap ref={handle} sessionId={sessionId} eventEpoch={0} prompts={prompts} visible={visible}
-          turnKey={turnKey} scrollRef={scrollRef} onJump={(seq) => jumps.push(seq)} />
+          scrollRef={scrollRef} onJump={(seq) => jumps.push(seq)} />
       </Profiler>
     </ApiProvider>));
-  await render("running");
   const rail = host.querySelector<HTMLElement>(".transcript-minimap")!;
   return {
     reads, signals, jumps, rail,
-    turnChanged: () => render("idle"),
     commits: () => commits,
     show: (first: number, last: number) => { visible.current = [first, last]; handle.current!.syncVisible(); },
     marks: (attribute: string) => [...rail.querySelectorAll(".transcript-minimap-mark")]
@@ -128,17 +126,26 @@ test("a reply is kept only once its turn is final", async () => {
   await view.unmount();
 });
 
-test("an open preview is read again when the turn's state changes", async () => {
+test("an open preview is read again until its reply is final, and survives a failed refresh", async () => {
   let running = true;
-  const view = await mount({ running: () => running, final: () => !running, reply: async () => running ? "Interim" : "The answer" });
+  let offline = false;
+  const view = await mount({ running: () => running, final: () => !running, reply: async () => {
+    if (offline) throw new Error("offline");
+    return running ? "Interim" : "The answer";
+  } });
   await view.point(300);
   await wait(MINIMAP_REPLY_DELAY_MS + 20);
   assert.equal(view.text("reply"), "Still Running");
+  offline = true;
+  await wait(MINIMAP_REPLY_REFRESH_MS + 20);
+  assert.equal(view.reads.length, 2);
+  assert.equal(view.text("reply"), "Still Running");
+  offline = false;
   running = false;
-  await view.turnChanged();
-  assert.equal(view.text("reply"), "Still Running", "until the read says otherwise");
-  await wait(MINIMAP_REPLY_DELAY_MS + 20);
+  await wait(MINIMAP_REPLY_REFRESH_MS + 20);
   assert.equal(view.text("reply"), "The answer");
+  await wait(MINIMAP_REPLY_REFRESH_MS + 20);
+  assert.equal(view.reads.length, 3, "a final reply is not read again");
   await view.unmount();
 });
 

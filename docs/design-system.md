@@ -1410,7 +1410,7 @@ session, loaded or not. Messages Wollipog sent get no mark.
   moves to is announced politely. Up and Down move one message,
   Page Up and Page Down ten, Home and End to the ends; Escape closes the preview.
 - **Cost:** scrolling sets attributes on marks and renders nothing; a reply is read after an 80ms
-  pause and kept once its turn is over.
+  pause, again every two seconds while its preview stays open, and kept once its turn is over.
 
 ## 5. Lists, Rows and Cards
 

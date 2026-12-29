@@ -123,13 +123,74 @@ test("a reply is the one its own turn completed with, whatever starts the next t
     append({ kind: "agent_message", text: "I asked you something.", final: true });
     append({ kind: "question_resolved", requestId: "q", answered: true, startsTurn: true } as SessionEventPayload);
     append({ kind: "agent_message", text: "Thanks, here is the plan.", final: true });
+    append({ kind: "agent_response_completed" });
     assert.deepEqual(db.promptReplyPreview("session", 1), { reply: "I asked you something.", ended: true });
     append({ kind: "user_message", text: "Wait for the build" });
     append({ kind: "agent_message", text: "Waiting.", final: true });
     append({ kind: "agent_response_completed" });
     append({ kind: "agent_message", text: "Woken: it passed.", final: true });
     append({ kind: "agent_response_completed" });
-    assert.deepEqual(db.promptReplyPreview("session", 5), { reply: "Waiting.", ended: true }, "the agent woke by itself");
+    assert.deepEqual(db.promptReplyPreview("session", 6), { reply: "Waiting.", ended: true }, "the agent woke by itself");
+  } finally { db.close(); }
+});
+
+test("a turn the agent began itself completes before the message that waited for it is answered", () => {
+  const { db, append } = fixture();
+  try {
+    append({ kind: "user_message", text: "Start the build" });
+    append({ kind: "agent_message", text: "Started.", final: true });
+    append({ kind: "agent_response_completed" });
+    append({ kind: "tool_call", toolCallId: "t", title: "Read the build output", status: "completed" });
+    append({ kind: "user_message", text: "Now deploy" });
+    append({ kind: "agent_message", text: "The build passed.", final: true });
+    append({ kind: "agent_response_completed" });
+    assert.equal(db.promptReplyPreview("session", 5)?.ended, false, "its own turn has not begun");
+    append({ kind: "agent_message", text: "Deployed.", final: true });
+    append({ kind: "agent_response_completed" });
+    assert.deepEqual(db.promptReplyPreview("session", 5), { reply: "Deployed.", ended: true });
+    append({ kind: "agent_message", text: "Woken: healthy.", final: true });
+    append({ kind: "user_message", text: "Thanks" });
+    append({ kind: "agent_response_completed" });
+    assert.deepEqual(db.promptReplyPreview("session", 11), { reply: null, ended: false });
+    append({ kind: "agent_message", text: "You're welcome.", final: true });
+    append({ kind: "agent_message", text: "child report", parentToolUseId: "t" });
+    append({ kind: "agent_response_completed" });
+    assert.deepEqual(db.promptReplyPreview("session", 11), { reply: "You're welcome.", ended: true });
+    assert.deepEqual(db.promptReplyPreview("session", 5), { reply: "Deployed.", ended: true });
+  } finally { db.close(); }
+});
+
+test("a stopped or failed turn is over, and a steered one completes once", () => {
+  for (const end of [{ kind: "turn_interrupted" }, { kind: "error", message: "offline" }] as SessionEventPayload[]) {
+    const { db, append } = fixture();
+    try {
+      append({ kind: "user_message", text: "Do it" });
+      append({ kind: "agent_message", text: "Working on it.", final: true });
+      append(end);
+      append({ kind: "user_message", text: "Again" });
+      append({ kind: "agent_message", text: "Halfway.", final: true });
+      append({ kind: "user_message", text: "Faster", deliveryIntent: "steer" });
+      append({ kind: "agent_message", text: "Done.", final: true });
+      append({ kind: "agent_response_completed" });
+      append({ kind: "agent_message", text: "Woken by a job.", final: true });
+      append({ kind: "agent_response_completed" });
+      if (end.kind === "turn_interrupted") {
+        assert.deepEqual(db.promptReplyPreview("session", 1), { reply: "Working on it.", ended: true });
+      }
+      for (const seq of [4, 6]) assert.deepEqual(db.promptReplyPreview("session", seq), { reply: "Done.", ended: true });
+    } finally { db.close(); }
+  }
+});
+
+test("what the agent does by itself after a stopped turn is not the stopped message's reply", () => {
+  const { db, append } = fixture();
+  try {
+    append({ kind: "user_message", text: "Do it" });
+    append({ kind: "agent_message", text: "Working on it.", final: true });
+    append({ kind: "turn_interrupted" });
+    append({ kind: "agent_message", text: "Woken by a job.", final: true });
+    append({ kind: "agent_response_completed" });
+    assert.deepEqual(db.promptReplyPreview("session", 1), { reply: "Working on it.", ended: true });
   } finally { db.close(); }
 });
 
