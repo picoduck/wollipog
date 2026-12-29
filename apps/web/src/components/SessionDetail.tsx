@@ -4775,7 +4775,6 @@ function SessionDetailLoaded({
     refreshKey: `${recoveryGeneration}:${eventWindow?.laterGap !== undefined}`,
   });
   const minimapRef = useRef<TranscriptMinimapHandle>(null);
-  const readerRegionRef = useRef<HTMLDivElement>(null);
   const visibleSeqsRef = useRef<readonly [number, number] | null>(null);
   const onVisibleSeqChange = useCallback((firstSeq: number, lastSeq: number) => {
     visibleSeqsRef.current = [firstSeq, lastSeq];
@@ -7998,7 +7997,7 @@ function SessionDetailLoaded({
           >
             {/* The reader region: the scroller, and NOTHING below it. It clips, so in a pane
                 shorter than the scroller's padding floor nothing can paint over the status strip. */}
-            <div className="detail-reader" ref={readerRegionRef}>
+            <div className="detail-reader">
             {prompts.length > 1 && !isMobile && (
               <TranscriptMinimap
                 ref={minimapRef}
@@ -8008,7 +8007,6 @@ function SessionDetailLoaded({
                 visible={visibleSeqsRef}
                 runningSeq={runningPromptSeq}
                 scrollRef={scrollRef}
-                readerRef={readerRegionRef}
                 onJump={jumpToPrompt}
               />
             )}

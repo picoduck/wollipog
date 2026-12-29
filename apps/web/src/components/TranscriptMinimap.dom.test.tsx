@@ -41,14 +41,14 @@ async function mount({ runningSeq = null as number | null, reply = async (seq: n
   } } as ApiClient;
   const visible: { current: readonly [number, number] | null } = { current: null };
   const handle = React.createRef<TranscriptMinimapHandle>();
-  const readerRef = { current: document.createElement("div") as unknown as HTMLElement };
+  const scrollRef = { current: document.createElement("div") as unknown as HTMLElement };
   const host = document.body.appendChild(document.createElement("div"));
   const root = createRoot(host as unknown as HTMLElement);
   await act(async () => root.render(
     <ApiProvider client={client}>
       <Profiler id="minimap" onRender={() => { commits += 1; }}>
         <TranscriptMinimap ref={handle} sessionId={sessionId} eventEpoch={0} prompts={prompts} visible={visible}
-          runningSeq={runningSeq} scrollRef={readerRef} readerRef={readerRef} onJump={(seq) => jumps.push(seq)} />
+          runningSeq={runningSeq} scrollRef={scrollRef} onJump={(seq) => jumps.push(seq)} />
       </Profiler>
     </ApiProvider>));
   const rail = host.querySelector<HTMLElement>(".transcript-minimap")!;

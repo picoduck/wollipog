@@ -18,11 +18,13 @@ import { UI_SOCKET_OPEN, type UiConnectionRuntime, type UiSocket } from "../ui-t
 import "../styles.css";
 
 /** A long session with the transcript minimap (#8), served in pages as the control plane would.
- * `?prompts=<n>` sets its length and `?theme=light|dark` the theme. `window.minimapFixture.stream(n)`
+ * `?prompts=<n>` sets its length, `?theme=light|dark` the theme, and `?text=long` makes every message
+ * and reply far longer than its line, some without a space to break at. `window.minimapFixture.stream(n)`
  * adds n live replies at the tail, and `reads` lists the pages the browser asked for. */
 const params = new URLSearchParams(window.location.search);
 document.documentElement.setAttribute("data-theme", params.get("theme") === "light" ? "light" : "dark");
 const TURNS = Number(params.get("prompts") ?? "60");
+const LONG = params.get("text") === "long";
 const EVENTS_PER_TURN = 12;
 const PAGE = 200;
 const SESSION_ID = "minimap-e2e-session";
@@ -47,18 +49,22 @@ const ANSWERS = [
   "I grouped the notes into *New*, *Fixed* and *Changed*, with one line for each item.",
 ];
 
+/** `text`, or with `?text=long` a version that fits on no line: words on odd turns, one word on even. */
+const sized = (text: string, turn: number) =>
+  !LONG ? text : turn % 2 ? `${text} and then explain what changed`.repeat(6) : `/srv/${"exports-and-archives/".repeat(18)}report.json`;
+
 const events: SessionEvent[] = [];
 for (let turn = 1; turn <= TURNS; turn += 1) {
   const push = (payload: SessionEvent["payload"]) => {
     const seq = events.length + 1;
     events.push({ id: seq, sessionId: SESSION_ID, seq, ts: START + turn * 600_000 + seq * 1_000, payload });
   };
-  push({ kind: "user_message", text: `${ASKS[turn % ASKS.length]} (${turn})`, images: [], turnId: `turn-${turn}` } as SessionEvent["payload"]);
+  push({ kind: "user_message", text: `${sized(ASKS[turn % ASKS.length]!, turn)} (${turn})`, images: [], turnId: `turn-${turn}` } as SessionEvent["payload"]);
   for (let step = 2; step < EVENTS_PER_TURN; step += 1) {
     push({ kind: "agent_message", final: true,
       text: `Step ${step - 1} of turn ${turn}. I read the files involved and noted what each one does before changing anything.` });
   }
-  push({ kind: "agent_message", text: `${ANSWERS[turn % ANSWERS.length]}`, final: true });
+  push({ kind: "agent_message", text: sized(ANSWERS[turn % ANSWERS.length]!, turn), final: true });
 }
 const prompts = events.filter((event) => event.payload.kind === "user_message")
   .map((event) => ({ seq: event.seq, text: (event.payload as { text: string }).text }));
@@ -96,7 +102,8 @@ const client = {
   getSessionPromptOutline: async () => ({ prompts, truncated: false, eventEpoch: 0, cacheComplete: true }),
   getSessionPromptReply: async (_id: string, seq: number) => {
     reads.push(`reply ${seq}`);
-    return { seq, eventEpoch: 0, reply: ANSWERS[((seq - 1) / EVENTS_PER_TURN + 1) % ANSWERS.length]! };
+    const turn = (seq - 1) / EVENTS_PER_TURN + 1;
+    return { seq, eventEpoch: 0, reply: sized(ANSWERS[turn % ANSWERS.length]!, turn) };
   },
 } as unknown as ApiClient;
 

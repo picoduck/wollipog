@@ -1,4 +1,7 @@
 import { expect, test, type Page } from "@playwright/test";
+import {
+  expectFullyInViewport, expectNoHorizontalOverflow, expectPageNoHorizontalOverflow, expectTouchTargets, expectWithinWidth,
+} from "./layout-invariants.js";
 
 const EVENTS_PER_TURN = 12;
 const promptSeq = (turn: number) => (turn - 1) * EVENTS_PER_TURN + 1;
@@ -176,4 +179,67 @@ test("a wheel over the rail scrolls the transcript, and Your Messages lists the 
   await dialog.getByRole("button", { name: /\(12\)$/ }).click();
   await expect(dialog).toHaveCount(0);
   await expect(row(page, 12)).toBeInViewport();
+});
+
+for (const [name, width, height] of [["a desktop", 1440, 900], ["a short window", 1024, 420], ["a phone", 390, 844]] as const) {
+  test(`500 long messages stay inside Your Messages on ${name}`, async ({ page }) => {
+    await open(page, "?prompts=500&text=long", { width, height });
+    await page.getByRole("button", { name: "More Actions", exact: true }).click();
+    await page.getByRole("menuitem", { name: "Your Messages…" }).click();
+    const dialog = page.getByRole("dialog", { name: "Your Messages" });
+    const items = dialog.getByRole("listitem");
+    await expect(items).toHaveCount(500);
+    await expectFullyInViewport(dialog, "The dialog");
+    await expectNoHorizontalOverflow(dialog, "The dialog");
+    await expectPageNoHorizontalOverflow(page);
+    // It opens at the message being read, and both ends can be reached.
+    await expect(dialog.locator("[aria-current]")).toBeInViewport();
+    for (const index of [0, 1, 499]) {
+      await items.nth(index).scrollIntoViewIfNeeded();
+      await expectFullyInViewport(items.nth(index), "The message");
+      await expectWithinWidth(items.nth(index).getByRole("button"), dialog, "The message");
+    }
+  });
+}
+
+test("Your Messages has full-size targets on a touch screen", async ({ browser }) => {
+  const context = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true });
+  const page = await context.newPage();
+  await open(page, "?prompts=12&text=long", { width: 390, height: 844 });
+  await page.getByRole("button", { name: "More Actions", exact: true }).tap();
+  await page.getByRole("menuitem", { name: "Your Messages…" }).tap();
+  await expectTouchTargets(page.getByRole("dialog", { name: "Your Messages" }).getByRole("list"));
+  await context.close();
+});
+
+test("a long message and reply stay inside the preview at both ends of the rail", async ({ page }) => {
+  await open(page, "?prompts=60&text=long", { width: 1024, height: 480 });
+  for (const turn of [1, 2, 59, 60]) {
+    const point = await markPoint(page, turn, 60);
+    await page.mouse.move(point.x, point.y);
+    const card = page.locator(".transcript-minimap-card");
+    const reply = card.locator(".transcript-minimap-reply");
+    await expect(reply).not.toBeEmpty();
+    await expectFullyInViewport(card, "The preview");
+    await expectWithinWidth(card, page.locator(".detail-reader"), "The preview");
+    await expectWithinWidth(reply, card, "The reply");
+    const lines = await reply.evaluate((element) => element.clientHeight / parseFloat(getComputedStyle(element).lineHeight));
+    expect(Math.round(lines)).toBeLessThanOrEqual(3);
+  }
+});
+
+test("marks are still drawn in forced colors", async ({ page }) => {
+  await page.emulateMedia({ forcedColors: "active" });
+  await open(page);
+  await expect(page.locator(".transcript-minimap-mark[data-in-view]").first()).toBeAttached();
+  const colors = await page.evaluate(() => {
+    const canvas = document.body.appendChild(document.createElement("div"));
+    canvas.style.background = "Canvas";
+    const fill = (element: Element) => getComputedStyle(element).backgroundColor;
+    const quiet = document.querySelector(".transcript-minimap-mark:not([data-in-view])")!;
+    return { canvas: fill(canvas), quiet: fill(quiet), inView: fill(document.querySelector(".transcript-minimap-mark[data-in-view]")!) };
+  });
+  expect(colors.quiet).not.toBe(colors.canvas);
+  expect(colors.inView).not.toBe(colors.canvas);
+  expect(colors.inView).not.toBe(colors.quiet);
 });

@@ -43,7 +43,7 @@ const Marks = memo(function Marks({ count }: { count: number }) {
  * can move a row.
  */
 export const TranscriptMinimap = memo(function TranscriptMinimap({
-  sessionId, eventEpoch, prompts, visible, runningSeq, scrollRef, readerRef, onJump, ref,
+  sessionId, eventEpoch, prompts, visible, runningSeq, scrollRef, onJump, ref,
 }: {
   sessionId: string;
   eventEpoch: number;
@@ -54,8 +54,6 @@ export const TranscriptMinimap = memo(function TranscriptMinimap({
   runningSeq: number | null;
   /** The transcript scroller, which a wheel over the rail moves. */
   scrollRef: RefObject<HTMLElement | null>;
-  /** The region the rail and its preview are placed in. */
-  readerRef: RefObject<HTMLElement | null>;
   onJump: (seq: number) => void;
   ref?: Ref<TranscriptMinimapHandle>;
 }) {
@@ -157,7 +155,7 @@ export const TranscriptMinimap = memo(function TranscriptMinimap({
       {activeIndex !== null && (
         <PromptPreview sessionId={sessionId} eventEpoch={eventEpoch} prompt={prompts[activeIndex]!}
           running={prompts[activeIndex]!.seq === runningSeq} turnActive={runningSeq !== null}
-          place={prompts.length > 1 ? activeIndex / (prompts.length - 1) : 0.5} trackRef={trackRef} readerRef={readerRef} />
+          place={prompts.length > 1 ? activeIndex / (prompts.length - 1) : 0.5} trackRef={trackRef} railRef={railRef} />
       )}
     </div>
   );
@@ -167,7 +165,7 @@ export const TranscriptMinimap = memo(function TranscriptMinimap({
 const replies = new Map<string, string | null>();
 const REPLY_CACHE_LIMIT = 500;
 
-function PromptPreview({ sessionId, eventEpoch, prompt, running, turnActive, place, trackRef, readerRef }: {
+function PromptPreview({ sessionId, eventEpoch, prompt, running, turnActive, place, trackRef, railRef }: {
   sessionId: string;
   eventEpoch: number;
   prompt: PromptEntry;
@@ -177,7 +175,7 @@ function PromptPreview({ sessionId, eventEpoch, prompt, running, turnActive, pla
   /** 0 at the rail's top mark, 1 at its bottom one. */
   place: number;
   trackRef: RefObject<HTMLElement | null>;
-  readerRef: RefObject<HTMLElement | null>;
+  railRef: RefObject<HTMLElement | null>;
 }) {
   const api = useApi();
   const cardRef = useRef<HTMLDivElement>(null);
@@ -206,9 +204,9 @@ function PromptPreview({ sessionId, eventEpoch, prompt, running, turnActive, pla
     };
   }, [api, eventEpoch, key, prompt.seq, running, sessionId, turnActive]);
 
-  // Beside its mark, and always whole inside the reader, which clips.
+  // Beside its mark, and always whole inside the reader, which clips and which the rail is placed in.
   useLayoutEffect(() => {
-    const card = cardRef.current, track = trackRef.current, reader = readerRef.current;
+    const card = cardRef.current, track = trackRef.current, reader = railRef.current?.parentElement;
     if (!card || !track || !reader) return;
     const trackRect = track.getBoundingClientRect(), readerRect = reader.getBoundingClientRect();
     const height = card.offsetHeight;

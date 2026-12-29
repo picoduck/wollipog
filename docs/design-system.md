@@ -1397,8 +1397,9 @@ session, loaded or not. Messages Wollipog sent get no mark.
   shows only where that gutter is empty (a reading column of 972px or more) and the pointer is fine.
   Everywhere, **Your Messages…** in More Actions lists the same messages in a dialog.
 - **Marks** are 8px apart, closer in a long session, and never closer than 5px: past that,
-  neighbouring messages share a mark and the pointer still reaches each one. Marks of the turns on
-  screen are `--text`; the mark pointed at is `--accent` and full width; the rest are quiet.
+  neighbouring messages share a mark and the pointer still reaches each one. Marks are
+  `--text-faint` and short; those of the turns on screen are `--text` and longer; the mark pointed
+  at is `--accent` and full width.
 - **Preview:** pointing at a mark, or focusing the rail, shows a 320px card with the message on one
   line and the turn's final reply on up to three, as plain text. A running turn says "Still Running"
   and one without a reply says "No Reply". The card never takes the pointer.
