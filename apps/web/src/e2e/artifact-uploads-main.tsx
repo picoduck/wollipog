@@ -46,6 +46,8 @@ const client = createApiClient({
     }
     // Behavior also shows Agent Questions (#5197); only Artifact Uploads plays an older server here.
     if (path === "/api/agent-question-settings") return Response.json({ preference: "structured" });
+    // And Suggested Follow-Ups (#5537).
+    if (path === "/api/prompt-suggestion-settings") return Response.json({ enabled: true });
     // Nor does Voice Dictation, whose own rows are in the settings fixture.
     if (path === "/api/dictation") return Response.json(NO_DICTATION_KEY);
     if (path.includes("/artifacts")) return Response.json({ artifacts: [] });

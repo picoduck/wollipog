@@ -60,6 +60,7 @@ const globals: Record<string, unknown> = {
 };
 const priorArtifactUploadSettings = api.artifactUploadSettings;
 const priorAgentQuestionSettings = api.agentQuestionSettings;
+const priorPromptSuggestionSettings = api.promptSuggestionSettings;
 const priorDictation = api.dictation;
 
 before(() => {
@@ -71,6 +72,8 @@ before(() => {
   api.artifactUploadSettings = async () => ({ preference: "manual" });
   // So does Questions (#5197), covered by its own suite.
   api.agentQuestionSettings = async () => ({ preference: "structured" });
+  // And Composer (#5537).
+  api.promptSuggestionSettings = async () => ({ enabled: true });
   // And Voice Dictation.
   api.dictation = async () => ({ ...TEST_DICTATION_VIEW, keys: { personal: false, organization: false, inUse: null } });
 });
@@ -81,6 +84,7 @@ after(() => {
   }
   api.artifactUploadSettings = priorArtifactUploadSettings;
   api.agentQuestionSettings = priorAgentQuestionSettings;
+  api.promptSuggestionSettings = priorPromptSuggestionSettings;
   api.dictation = priorDictation;
 });
 
@@ -123,7 +127,7 @@ const groupHeads = (container: HTMLElement) => [...container.querySelectorAll(".
   head.querySelector(".settings-group-scope")?.textContent,
 ]);
 
-test("Behavior is eight groups in order, each naming once where it is kept", async () => {
+test("Behavior is nine groups in order, each naming once where it is kept", async () => {
   const view = await renderPanel();
   try {
     assert.deepEqual(groupHeads(view.container), [
@@ -135,6 +139,7 @@ test("Behavior is eight groups in order, each naming once where it is kept", asy
       ["Voice Dictation", "Your Account"],
       ["Evidence", "Your Account"],
       ["Questions", "Your Account"],
+      ["Composer", "Your Account"],
     ]);
     // The slots hold what the shell supplies: Agent Defaults and Session Titles each a whole group.
     const groups = [...view.container.querySelectorAll(".settings-group")];
