@@ -6391,7 +6391,7 @@ function SessionDetailLoaded({
   };
   // The agent's suggested next message (#5537) is the empty composer's placeholder. It is never the
   // draft, so typing, pasting and input methods replace it, and nothing stores or sends it.
-  const dismissedSuggestionId = useDismissedPromptSuggestion(session.id);
+  const dismissedSuggestionId = useDismissedPromptSuggestion(session.id, instanceScope);
   const promptSuggestion = visiblePromptSuggestion({
     suggestion: session.promptSuggestion,
     dismissedId: dismissedSuggestionId,
@@ -6405,11 +6405,18 @@ function SessionDetailLoaded({
   });
   const latestSuggestionIdRef = useRef<string>(undefined);
   latestSuggestionIdRef.current = session.promptSuggestion?.id;
-  /** Every submission runs this before it empties the box, so the suggestion it answered or passed over
-   * cannot show again while the server has yet to withdraw it. */
+  /** Every submission starts with this, so the suggestion it answered or passed over cannot show again in
+   * the emptied box while the server has yet to withdraw it. */
   const dismissCurrentSuggestion = () => {
-    if (latestSuggestionIdRef.current !== undefined) dismissPromptSuggestion(session.id, latestSuggestionIdRef.current);
+    if (latestSuggestionIdRef.current === undefined) return;
+    dismissPromptSuggestion(session.id, latestSuggestionIdRef.current, instanceScope);
   };
+  /** How many times the session has left Idle: which side of a new turn a suggestion belongs to. */
+  const turnsStartedRef = useRef(0);
+  const sessionIdle = session.status === "idle";
+  useLayoutEffect(() => {
+    if (!sessionIdle) turnsStartedRef.current += 1;
+  }, [sessionIdle]);
   /** The suggestion becomes an ordinary draft, caret at the end. It is not sent. */
   const acceptPromptSuggestion = () => {
     if (!promptSuggestion) return;
@@ -6774,6 +6781,7 @@ function SessionDetailLoaded({
       draftVersion: submissionVersion,
     });
     dismissCurrentSuggestion();
+    const turnsStartedBefore = turnsStartedRef.current;
     setError(null);
     setBusy(true);
     setHistIdx(-1);
@@ -6830,8 +6838,9 @@ function SessionDetailLoaded({
       if (viewGenerationRef.current === generation) clearComposerErrors();
       if (viewGenerationRef.current === generation &&
           composerDraftVersionRef.current === submissionVersion) {
-        // Also one that arrived while the request was in flight: it follows the turn before this message.
-        dismissCurrentSuggestion();
+        // Also one that arrived while the request was in flight, unless a turn has started since: until
+        // then it can only follow the turn before this message.
+        if (turnsStartedRef.current === turnsStartedBefore) dismissCurrentSuggestion();
         draftDirty.current = true;
         draftState.current = { text: "", images: preservedImages };
         setProgrammaticComposerText("", 0);
@@ -6967,7 +6976,6 @@ function SessionDetailLoaded({
       if (viewGenerationRef.current === generation) clearComposerErrors();
       if (viewGenerationRef.current === generation &&
           composerDraftVersionRef.current === submissionVersion) {
-        dismissCurrentSuggestion();
         draftDirty.current = true;
         draftState.current = { text: "", images: [] };
         setProgrammaticComposerText("", 0);
@@ -7199,6 +7207,7 @@ function SessionDetailLoaded({
     if (!mutation) return;
     const generation = viewGenerationRef.current;
     let editAccepted = false;
+    dismissCurrentSuggestion();
     setQueuedEditBusy(true);
     setError(null);
     try {
@@ -7262,7 +7271,6 @@ function SessionDetailLoaded({
       clearQueuedPromptEditRecovery(mutationKey);
       if (viewGenerationRef.current !== generation) return;
       const displaced = editForAttempt.displacedDraft;
-      dismissCurrentSuggestion();
       markDraftDirty();
       queuedEditRef.current = null;
       setQueuedEdit(null);
@@ -7454,7 +7462,7 @@ function SessionDetailLoaded({
     if (suggestionAction) {
       e.preventDefault();
       if (suggestionAction === "accept") acceptPromptSuggestion();
-      else dismissPromptSuggestion(session.id, promptSuggestion.id);
+      else dismissPromptSuggestion(session.id, promptSuggestion.id, instanceScope);
       return;
     }
     // ↑/↓ recall previous prompts (palette closed, no modifiers). ↑ engages only when the box is

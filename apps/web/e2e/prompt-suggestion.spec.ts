@@ -5,11 +5,16 @@ import { expectFullyInViewport, expectNoHorizontalOverflow, expectPageNoHorizont
 
 const SHORT = "Fix the truncation so it doesn't cut words in half.";
 /** The longest suggestion there can be: 240 characters. */
-const LONG = ("Fix the truncation so it doesn't cut words in half, then add a test for a title that ends in an emoji, " +
+const LONG = "Fix the truncation so it doesn't cut words in half, then add a test for a title that ends in an emoji, " +
   "rename the helper to match what it does now, update the release notes, and open a pull request that explains why " +
-  "the old limit was wrong for phones").padEnd(239, "s") + ".";
+  "the old limit was wrong.";
 /** As long, in characters as wide as they are tall. */
 const WIDE = "省略で単語が途中で切れないように直してください。".repeat(10).slice(0, 240);
+
+test("the longest suggestions here are exactly 240 characters", () => {
+  expect([...LONG]).toHaveLength(240);
+  expect([...WIDE]).toHaveLength(240);
+});
 
 async function open(page: Page, suggestion: string, extra = "") {
   const { width, height } = page.viewportSize()!;
@@ -113,6 +118,19 @@ test.describe("with a mouse and keyboard at 1280px", () => {
     await expect(input).toHaveValue("");
   });
 
+  test("a dismissed suggestion stays dismissed after a reload, and another turn's shows", async ({ page }) => {
+    await open(page, SHORT);
+    const input = page.locator(".composer-input");
+    await input.press("Escape");
+    await expect(input).not.toHaveAttribute("placeholder", SHORT);
+    await page.reload();
+    await expect(input).toBeVisible();
+    await expect(input).not.toHaveAttribute("placeholder", SHORT);
+    await expect(page.locator(".composer-box")).not.toHaveClass(/is-suggesting/);
+    await open(page, SHORT, "&suggestion-turn=turn-2");
+    await expect(input).toHaveAttribute("placeholder", SHORT);
+  });
+
   test("Shift+Tab moves focus with a suggestion on show", async ({ page }) => {
     await open(page, SHORT);
     const input = page.locator(".composer-input");
@@ -159,15 +177,19 @@ for (const [width, height] of [[320, 640], [393, 852]] as const) {
       });
     }
 
-    test("wide characters stay within half of the screen and scroll", async ({ page }) => {
-      await open(page, WIDE);
-      const heights = await page.locator(".composer-idle-preview").evaluate((element) => [element.clientHeight, element.scrollWidth - element.clientWidth]);
-      expect(heights[0]).toBeLessThanOrEqual(height / 2 + 1);
-      expect(heights[1]).toBeLessThanOrEqual(0);
-      await expectFullyInViewport(page.getByRole("button", { name: "Use Suggestion" }), "Use");
-      await expectFullyInViewport(page.getByRole("button", { name: "Send", exact: true }), "Send");
-      await expectPageNoHorizontalOverflow(page);
-    });
+    for (const [script, text] of [["Japanese", WIDE], ["capital W", "W".repeat(240)]] as const) {
+      for (const sizing of ["the stylesheet", "the script"] as const) {
+        test(`240 wide characters (${script}) are whole too, when ${sizing} sizes the box`, async ({ page }) => {
+          if (sizing === "the script") await denyFieldSizing(page);
+          await open(page, text);
+          await expectWhole(page, ".composer-idle-preview", ".composer-use-suggestion");
+          await page.locator(".composer-idle-preview").tap();
+          await expect(page.locator(".composer-input")).toBeFocused();
+          expect(await expectWhole(page, ".composer-input", ".composer-use-suggestion")).toBeGreaterThan(10);
+          await expectFullyInViewport(page.locator(".composer-box"), "The composer");
+        });
+      }
+    }
 
     test("Use fills the draft from the idle composer, ready to edit", async ({ page }) => {
       await open(page, SHORT);

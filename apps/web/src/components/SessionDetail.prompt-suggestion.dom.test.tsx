@@ -313,6 +313,36 @@ test("a sent message's suggestion never returns, nor one that arrives while it i
   assert.equal(view.composer.placeholder, PLACEHOLDER, "before the server withdraws the suggestion");
 });
 
+test("a slow send keeps the suggestion of the turn it started", async () => {
+  let accept!: () => void;
+  const view = await mount({ client: {
+    prompt: () => new Promise((resolve) => { accept = () => resolve({ ...view.session } as SessionView); }),
+  } });
+  await view.type("My own message");
+  await view.press("Enter");
+  // The whole turn passes before the browser hears that the message was taken.
+  await view.push({ status: "running", promptSuggestion: undefined });
+  await view.push({ status: "idle", promptSuggestion: { id: "turn-2", text: "Add a test" } });
+  await act(async () => accept());
+  await wait();
+  assertOffered(view, "Add a test");
+});
+
+test("a slow steer keeps the suggestion of the turn it joined", async () => {
+  let accept!: () => void;
+  const view = await mount({ patch: { status: "running", activeTurnId: "active", promptSuggestion: undefined }, client: {
+    steer: (_id, input) => new Promise((resolve) => {
+      accept = () => resolve({ ...input, source: "direct", state: "accepted", reason: "accepted", createdAt: 1, updatedAt: 1 } as never);
+    }),
+  } });
+  await view.type("Look at this too");
+  await view.press("Enter", { ctrlKey: true });
+  await view.push({ status: "idle", activeTurnId: undefined, promptSuggestion: { id: "active", text: "Add a test" } });
+  await act(async () => accept());
+  await wait();
+  assertOffered(view, "Add a test");
+});
+
 test("steering and an app command also leave no suggestion behind", async () => {
   const steering = await mount({ patch: { status: "running", activeTurnId: "active" } });
   await steering.type("Look at this too");
