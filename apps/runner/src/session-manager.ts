@@ -15303,6 +15303,8 @@ export class SessionManager {
     const entry = this.active.get(sessionId);
     const request = entry?.suggestionRequest;
     if (!entry || !request?.offered || request.turnId !== turnId || request.asked) return;
+    // A canceled request answered since the offer: the control plane said yes without knowing its usage.
+    if (this.store.readMeta(sessionId)?.promptSuggestionUsage?.length) return this.cancelSuggestionRequest(entry);
     request.asked = true;
     entry.suggestionAskedTurnId = turnId;
     const { client } = entry;
@@ -15337,12 +15339,17 @@ export class SessionManager {
   }
 
   private reportSuggestionUsage(sessionId: string): void {
-    for (const { id, at, ...usage } of this.store.readMeta(sessionId)?.promptSuggestionUsage ?? []) {
-      // Kept until history holds it. A crash in between repeats the event, which counts once by its `id`.
-      if (!this.emitEvent(sessionId, { kind: "token_usage", ...usage, promptSuggestion: { id, at } })) return;
-      const rest = this.store.readMeta(sessionId)?.promptSuggestionUsage?.filter((waiting) => waiting.id !== id);
-      this.store.patchMeta(sessionId, { promptSuggestionUsage: rest?.length ? rest : undefined });
-      this.store.flush(sessionId);
+    try {
+      for (const { id, at, ...usage } of this.store.readMeta(sessionId)?.promptSuggestionUsage ?? []) {
+        // Kept until history holds it. A crash in between repeats the event, which counts once by its `id`.
+        if (!this.emitEvent(sessionId, { kind: "token_usage", ...usage, promptSuggestion: { id, at } })) return;
+        const rest = this.store.readMeta(sessionId)?.promptSuggestionUsage?.filter((waiting) => waiting.id !== id);
+        this.store.patchMeta(sessionId, { promptSuggestionUsage: rest?.length ? rest : undefined });
+        this.store.flush(sessionId);
+      }
+    } catch (error) {
+      // Neither the turn's own usage nor any other session's startup may fail with it.
+      this.log(`prompt suggestion usage could not be reported for ${sessionId}: ${errText(error)}`);
     }
   }
 
@@ -24606,10 +24613,6 @@ export class SessionManager {
     preserveAsyncQuestionOccurrence = false,
   ): ReturnType<SessionStore["appendEvent"]> | undefined {
     this.flushTextDeltas(sessionId);
-    // First, so the check this usage triggers sees both (#5539).
-    if (payload.kind === "token_usage" && !payload.promptSuggestion && (!payload.parentToolUseId || payload.independentUsage === true)) {
-      this.reportSuggestionUsage(sessionId);
-    }
     if ((payload.kind === "user_message" || payload.kind === "agent_message" ||
         payload.kind === "agent_thought" || payload.kind === "tool_call") &&
         this.store.readMeta(sessionId)?.providerUnstartedThreadId) {
@@ -24664,6 +24667,10 @@ export class SessionManager {
         // transport failure as corrupt history, and never throw it through a driver callback; the
         // next snapshot/page hydration recovers the durable event.
         this.log(`persisted event relay failed for ${sessionId}: ${errText(relayError)}`);
+      }
+      // After the turn's own, so a crash in between never leaves only a suggestion for a budget to see (#5539).
+      if (payload.kind === "token_usage" && !payload.promptSuggestion && (!payload.parentToolUseId || payload.independentUsage === true)) {
+        this.reportSuggestionUsage(sessionId);
       }
       return stored;
     } catch (error) {

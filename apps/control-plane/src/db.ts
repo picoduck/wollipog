@@ -18010,7 +18010,7 @@ export class ControlPlaneDb {
     // Coverage says what a snapshot already counted, which is never a suggested follow-up (#5539).
     const suggestion = payload.kind === "token_usage" ? payload.promptSuggestion : undefined;
     const suggestionId = String(suggestion?.id).slice(0, 128);
-    const spentAt = Number.isSafeInteger(suggestion?.at) ? Math.min(occurredAt, Math.max(0, suggestion!.at)) : occurredAt;
+    const spentAt = Number.isSafeInteger(suggestion?.at) ? Math.max(0, suggestion!.at) : occurredAt;
     if (source) {
       let state = this.stmt(
         `SELECT runner_history_epoch, covered_through_seq FROM usage_session_state WHERE session_id=?`,

@@ -301,7 +301,7 @@ export interface SessionMeta {
   /** v447 (#5536): whether the control plane last said this session may offer prompt suggestions;
    * absent, like `false`, means it may not. The suggestions themselves are never stored. */
   promptSuggestions?: boolean;
-  /** #5539: what suggestions cost since a turn last used anything, reported just before one next does or
+  /** #5539: what suggestions cost since a turn last used anything, reported just after one next does or
    * when the session ends, so a suggestion never raises a budget card by itself. `at` is when it was spent. */
   promptSuggestionUsage?: Array<PromptSuggestionUsage & { id: string; at: number }>;
   /** #5197: a question guidance block reached this session's provider conversation, so a resumed or

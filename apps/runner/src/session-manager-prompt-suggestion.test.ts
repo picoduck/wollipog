@@ -599,7 +599,8 @@ asks("usage waits for the next turn's own, marked, and changes totals only", asy
   await h.begin("third");
   h.spend(); h.spend();
   assert.deepEqual(h.store.readEvents(ID).flatMap(({ payload }) => payload.kind === "token_usage" ? [payload] : []), [
-    { kind: "token_usage", ...USAGE, promptSuggestion: { id: "a", at } }, ...Array(2).fill({ kind: "token_usage", inputTokens: 5, outputTokens: 1 })]);
+    { kind: "token_usage", inputTokens: 5, outputTokens: 1 }, { kind: "token_usage", ...USAGE, promptSuggestion: { id: "a", at } },
+    { kind: "token_usage", inputTokens: 5, outputTokens: 1 }], "after the turn's own, so no crash in between leaves it alone");
   const meta = h.store.readMeta(ID)!;
   assert.deepEqual([meta.tokensIn, meta.tokensOut, meta.promptSuggestionUsage], [10, 2, undefined], "the control plane adds it to the totals");
   assert.deepEqual([meta.contextTokensUsed, meta.contextWindow, meta.turnCount], [5, 10, 3]);
@@ -645,6 +646,39 @@ asks("no further request is made while the last one's usage is unreported", asyn
   await h.until(h.idle, "the third turn finishes");
   await h.settled();
   assert.equal(h.ready().length, 2);
+});
+
+asks("a canceled request that answers before the next one is allowed holds that one back", async (h) => {
+  await h.finish(); await h.allow();
+  await h.finish("second");
+  assert.equal(h.ready().length, 2);
+  h.asked[0]!.answer(answered());
+  await h.settled();
+  await h.allow();
+  assert.equal(h.asked.length, 1, "its usage may have reached a budget the control plane checked without it");
+});
+
+asks("a failure to report usage at startup stays with its session", async (h) => {
+  h.store.patchMeta(ID, { status: "stopped", promptSuggestionUsage: [{ ...USAGE, id: "a", at: 7 }] });
+  h.store.create({ ...h.store.readMeta(ID)!, sessionId: "s_other", status: "running", promptSuggestionUsage: undefined, seq: 0 });
+  h.store.flush(ID); h.store.flush("s_other");
+  const reported = (store: SessionStore) => store.readEvents(ID).flatMap(({ payload }) =>
+    payload.kind === "token_usage" ? [payload.promptSuggestion?.id] : []);
+  for (const [fails, expected] of [["append", []], ["clear", ["a"]], [null, ["a", "a"]]] as const) {
+    const reopened = new SessionStore(h.root);
+    const patch = reopened.patchMeta.bind(reopened);
+    if (fails) reopened.patchMeta = (id, change) => {
+      if (id === ID && (fails === "append" || "promptSuggestionUsage" in change)) throw new Error("disk full");
+      return patch(id, change);
+    };
+    if (fails === "append") reopened.appendEvent = () => { throw new Error("disk full"); };
+    const next = new SessionManager(() => {}, () => {}, reopened, "runner", undefined, (() => { throw new Error("no provider"); }) as never);
+    try {
+      next.reconcileStore();
+      assert.equal(reopened.readMeta("s_other")!.status, "idle", "the next session is still recovered");
+      assert.deepEqual([reported(reopened), reopened.readMeta(ID)!.promptSuggestionUsage?.length], [expected, fails ? 1 : undefined], "repeated under the same id");
+    } finally { next.shutdownAll(); }
+  }
 });
 
 asks("usage left by a crash while the session was ending is reported at the next start, once", async (h) => {
@@ -754,7 +788,7 @@ asks("usage that could not be written to the history is kept and reported later,
   const append = h.store.appendEvent.bind(h.store);
   let written = 0;
   h.store.appendEvent = (id, payload, ts) => {
-    if (payload.kind === "token_usage" && ++written === 2) throw new Error("disk full");
+    if (payload.kind === "token_usage" && payload.promptSuggestion && ++written === 2) throw new Error("disk full");
     return append(id, payload, ts);
   };
   await h.begin("second");
@@ -767,6 +801,7 @@ asks("usage that could not be written to the history is kept and reported later,
   try {
     (next as unknown as { reportSuggestionUsage: (id: string) => void }).reportSuggestionUsage(ID);
     assert.equal(reopened.readMeta(ID)!.promptSuggestionUsage, undefined);
-    assert.deepEqual(reopened.readEvents(ID).flatMap(({ payload }) => payload.kind === "token_usage" ? [payload.promptSuggestion] : []), [{ id: "a", at: 7 }, { id: "b", at: 7 }]);
+    assert.deepEqual(reopened.readEvents(ID).flatMap(({ payload }) => payload.kind === "token_usage" && payload.promptSuggestion ? [payload.promptSuggestion] : []),
+      [{ id: "a", at: 7 }, { id: "b", at: 7 }]);
   } finally { next.shutdownAll(); }
 });

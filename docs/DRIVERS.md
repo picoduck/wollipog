@@ -358,7 +358,7 @@ A request's usage is a `token_usage` event marked `promptSuggestion: {id, at}`: 
 it was spent. It counts toward the session's, the person's and the campaign's totals and nothing else:
 context use, turn counts and last-turn figures ignore it, and it never pauses a session or raises a card
 by itself, even without a rate. Budgets are also checked when a turn ends or an idle session reports, so
-the runner stores the usage with the session and reports it just before a turn's own next usage or when
+the runner stores the usage with the session and reports it just after a turn's own next usage or when
 the session ends. An idle session's totals can lag by its last suggestion, and until that is reported no
 further request is made. The event is the only record: the runner's own totals, snapshots and campaign
 checkpoints leave it out (`docs/usage-cost-aggregation.md`). An older control plane would count it as a

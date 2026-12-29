@@ -391,6 +391,23 @@ test("however a control plane gets a history, each suggestion counts once, on it
   }
 });
 
+test("a suggestion counts on the day it was spent, even if the clock stepped back to the day before", () => {
+  const at = (Math.floor(NOW / 86_400_000) + 1) * 86_400_000 + 300_000, ts = at - 600_000;
+  for (const live of [true, false]) {
+    const h = harness();
+    h.create("s");
+    try {
+      const payload = suggestion({ promptSuggestion: { id: "a", at } });
+      if (live) h.svc.onSessionEvent("s", payload, 1, ts, "r");
+      else {
+        h.db.updateSessionFromSnapshot("s", SNAPSHOT, NOW);
+        assert.equal(h.db.appendHydratedPage("s", { afterSeq: 0, historyEpoch: 20, eventEpoch: h.db.getSession("s")!.eventEpoch ?? 0 }, [{ seq: 1, ts, payload }]).applied, true);
+      }
+      assert.equal(h.db.userCostTodayUsd(h.local.organizationId, h.local.userId, at), 1, live ? "live" : "history");
+    } finally { h.db.close(); }
+  }
+});
+
 test("suggestions are told apart by their ids, whatever the runner's clock did", () => {
   const h = harness();
   h.create("s");
