@@ -9367,6 +9367,9 @@ export interface SessionSnapshot {
    * `ratePricedUsage`. Cost growth beyond the control plane's ledger is provider cost unless the
    * ledger fell below this acknowledgement, which already priced some rate-priced usage. */
   acknowledgedCostUsd?: number;
+  /** Protocol 450 (#5539): the last price came from a control plane that does not say what suggested
+   * follow-ups cost, so `costUsd` and `acknowledgedCostUsd` include the ones it had counted. */
+  costIncludesSuggestions?: true;
   /** Protocol 197: SDK-computed cost retains estimate provenance during snapshot catch-up. */
   costIsEstimate?: true;
   /** Protocol 210: acknowledged cumulative adjustment, never inferred from scalar cost. */

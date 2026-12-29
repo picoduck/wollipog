@@ -2677,8 +2677,8 @@ export class SessionsService {
   private readonly unsettledPersonMessages = new Map<string, number>();
   /** The session whose person's message is being sent right now, within one synchronous call. */
   private personMessageSession: string | null = null;
-  /** Turns that started by themselves and wait for delegated work before a suggestion is made (#5539). */
-  private readonly suggestionsBehindWork = new Map<string, { runnerId: string; turnId: string }>();
+  /** Offers to ask for a suggestion that have to wait: for history, or for an automatic turn's other work (#5539). */
+  private readonly suggestionOffers = new Map<string, { runnerId: string; turnId: string; automatic: boolean }>();
   /** The one session whose established first message is being admitted right now. */
   private firstMessageDelivery: string | null = null;
   /** Bounded on-demand forge read, wired by the server once its observer exists. A delivered item's
@@ -7530,7 +7530,7 @@ export class SessionsService {
     this.reconcileReviewSessionDisposal(runnerId);
     const flushed = this.promptOutbox.flush(now, runnerId);
     // Last, so a finished child's report is on its way first: its turn withdraws the suggestion (#5539).
-    this.releasePromptSuggestions();
+    for (const sessionId of this.suggestionOffers.keys()) this.answerSuggestionOffer(sessionId);
     return flushed;
   }
 
@@ -9074,28 +9074,32 @@ export class SessionsService {
     return true;
   }
 
-  /** A runner is ready to ask its provider for a suggested follow-up (#5539). Answered only with a yes,
-   * at once or when the work that holds an automatic turn's suggestion back has finished. */
+  /** A runner is ready to ask its provider for a suggested follow-up (#5539). Answered only with a yes, at
+   * once or when what holds it back is over: history still to be read, or an automatic turn's other work. */
   onPromptSuggestionReady(runnerId: string, sessionId: string, turnId: unknown, automatic: unknown): void {
     if (typeof turnId !== "string" || !turnId || turnId.length > 256 || this.db.getSession(sessionId)?.runnerId !== runnerId) return;
-    this.suggestionsBehindWork.delete(sessionId);
-    if (!this.promptSuggestionAllowed(runnerId, sessionId)) return;
-    if (automatic !== false && this.db.sessionDelegatesLiveWork(sessionId)) {
-      this.suggestionsBehindWork.set(sessionId, { runnerId, turnId });
-      return;
-    }
-    this.hub.sendToRunner(runnerId, { type: "request_prompt_suggestion", sessionId, turnId });
+    this.suggestionOffers.set(sessionId, { runnerId, turnId, automatic: automatic !== false });
+    this.answerSuggestionOffer(sessionId);
+    if (this.suggestionOffers.has(sessionId) && this.historyBehind(sessionId)) void this.hydrateHistory(sessionId, { priority: "background" });
   }
 
-  /** Part of the periodic sweep, so every way that work can end counts: a child, a review, a watch. A
+  /** Also part of the periodic sweep, so every way that work can end counts: a child, a review, a watch. A
    * runner that has moved on to another turn ignores the answer. */
-  private releasePromptSuggestions(): void {
-    for (const [sessionId, { runnerId, turnId }] of this.suggestionsBehindWork) {
-      const allowed = this.promptSuggestionAllowed(runnerId, sessionId);
-      if (allowed && this.db.sessionDelegatesLiveWork(sessionId)) continue;
-      this.suggestionsBehindWork.delete(sessionId);
-      if (allowed) this.hub.sendToRunner(runnerId, { type: "request_prompt_suggestion", sessionId, turnId });
-    }
+  private answerSuggestionOffer(sessionId: string): void {
+    const offer = this.suggestionOffers.get(sessionId);
+    if (!offer) return;
+    const { runnerId, turnId, automatic } = offer;
+    const allowed = this.promptSuggestionAllowed(runnerId, sessionId);
+    if (allowed && (this.historyBehind(sessionId) || automatic && this.db.sessionDelegatesLiveWork(sessionId))) return;
+    this.suggestionOffers.delete(sessionId);
+    if (allowed) this.hub.sendToRunner(runnerId, { type: "request_prompt_suggestion", sessionId, turnId });
+  }
+
+  /** The runner has recorded events this control plane has not read. Only they say what the last suggestion
+   * cost, so a snapshot alone can't show that a budget is reached. */
+  private historyBehind(sessionId: string): boolean {
+    const history = this.db.getRunnerHistoryState(sessionId);
+    return !!history && history.hydratedSeq < history.tailSeq;
   }
 
   /** The session may have a suggestion, its composer could send one, and no budget over it is reached. */
@@ -26896,10 +26900,10 @@ export class SessionsService {
     if (failure) throw failure.error;
   }
 
-  /** A live snapshot never lowers a session's cost. Suggested follow-ups are in the session's and never in
-   * the snapshot's (#5539). */
+  /** A live snapshot never lowers a session's cost, compared without the suggested follow-ups the snapshot
+   * leaves out (#5539). */
   private withoutCostDrop(existing: SessionView, snapshot: SessionSnapshot): SessionSnapshot {
-    const costUsd = existing.costUsd - this.db.sessionSuggestionUsage(existing.id).costUsd;
+    const costUsd = existing.costUsd - this.db.suggestionUsageOutside(snapshot).costUsd;
     return snapshot.costUsd < costUsd ? { ...snapshot, costUsd } : snapshot;
   }
 
@@ -27035,6 +27039,7 @@ export class SessionsService {
       this.hydrating.delete(sessionId);
       this.rehydrate.delete(sessionId);
       this.settleCampaignUsage(sessionId);
+      this.answerSuggestionOffer(sessionId);
     }
   }
 

@@ -18276,10 +18276,21 @@ export class ControlPlaneDb {
     return { tokensIn: Number(row.tokens_in), tokensOut: Number(row.tokens_out), costUsd: Number(row.cost) / 1e12 };
   }
 
-  /** A runner's snapshot leaves suggested follow-ups out of its totals, and this ledger includes the ones
-   * it counted, so the two compare only once those are added (#5539). */
+  /** What this ledger counted for suggested follow-ups and a snapshot leaves out (#5539). Tokens always. Cost
+   * unless the snapshot's comes from a price that did not name their part: a control plane before v450 gave
+   * it, or the runner is older. Such a price was made from this ledger, so it includes what was counted by
+   * then; what was counted since only makes the snapshot look behind, which never lowers a total. */
+  suggestionUsageOutside(snapshot: SessionSnapshot): { tokensIn: number; tokensOut: number; costUsd: number } {
+    const usage = this.sessionSuggestionUsage(snapshot.id);
+    if (!usage.costUsd) return usage;
+    const runner = this.stmt("SELECT r.protocol_version AS version FROM sessions s JOIN runners r ON r.runner_id=s.runner_id WHERE s.id=?")
+      .get(snapshot.id) as { version: number | null } | undefined;
+    return snapshot.costIncludesSuggestions || !runnerSupportsProtocol(runner?.version, "promptSuggestionRequests") ? { ...usage, costUsd: 0 } : usage;
+  }
+
+  /** The two compare only once what the snapshot leaves out is added. */
   private withCountedSuggestions(snapshot: SessionSnapshot): SessionSnapshot {
-    const { tokensIn, tokensOut, costUsd } = this.sessionSuggestionUsage(snapshot.id);
+    const { tokensIn, tokensOut, costUsd } = this.suggestionUsageOutside(snapshot);
     if (!tokensIn && !tokensOut && !costUsd) return snapshot;
     return { ...snapshot, tokensIn: snapshot.tokensIn + tokensIn, tokensOut: snapshot.tokensOut + tokensOut, costUsd: snapshot.costUsd + costUsd,
       ...(snapshot.acknowledgedCostUsd === undefined ? {} : { acknowledgedCostUsd: snapshot.acknowledgedCostUsd + costUsd }) };

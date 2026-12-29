@@ -156,6 +156,31 @@ test("an idle bound child can still own a terminal, but unrelated or excess rece
   activity.close();
 });
 
+test("a lookup that ran out of time is no answer: the wait lasts until a later one tells (#5539)", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  for (const slow of ["root", "child"]) for (const [later, expected, lookups] of [["idle", false, 2], ["working", true, 2], ["timeout", false, 2]] as const) {
+    let calls = 0;
+    const { activity } = observe(async (method, params) => {
+      const { threadId } = params as { threadId: string };
+      if (method === "thread/read") return { thread: { id: threadId, status: { type: "idle" } } };
+      if (threadId !== slow) return { data: [] };
+      if (++calls === 1 || later === "timeout") throw { requestTimeout: true };
+      return { data: later === "working" ? [{ processId: "1" }] : [] };
+    });
+    activity.bind("root", "child");
+    const answers: boolean[] = [];
+    void activity.settled().then((running) => answers.push(running));
+    await setImmediate();
+    void activity.settled().then((running) => answers.push(running));
+    await setImmediate();
+    assert.deepEqual(answers, [], `${slow}: neither during that reading nor after it`);
+    t.mock.timers.tick(5_000);
+    await setImmediate();
+    assert.deepEqual([answers, calls], [[expected, expected], lookups], `${slow}, then ${later}`);
+    activity.close();
+  }
+});
+
 test("the reading a finished turn starts tells whether work remains (#5539)", async () => {
   let terminal = true;
   const { activity } = observe(async () => ({ data: terminal ? [{ processId: "1" }] : [] }));

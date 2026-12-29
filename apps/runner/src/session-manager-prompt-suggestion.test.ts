@@ -5,14 +5,16 @@
 
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
-import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import fs, { mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setImmediate as macrotask } from "node:timers/promises";
-import { PROMPT_SUGGESTION_USAGE_PARENT, PROTOCOL_VERSION, RUNNER_CAPABILITY_MIN_PROTOCOL, type PendingApproval, type PromptSuggestion, type RunnerToControlPlane, type SessionConfig } from "@wollipog/protocol";
+import { PROMPT_SUGGESTION_USAGE_PARENT, PROTOCOL_VERSION, RUNNER_CAPABILITY_MIN_PROTOCOL, type PendingApproval, type PricedSessionCostMessage, type PromptSuggestion, type RunnerToControlPlane, type SessionConfig } from "@wollipog/protocol";
 import { ControlPlaneDb } from "../../control-plane/src/db.js";
 import { Hub } from "../../control-plane/src/hub.js";
 import { SessionsService } from "../../control-plane/src/sessions.js";
+import { CodexBackgroundActivity } from "./drivers/codex-background.js";
 import type { Driver, DriverCallbacks, DriverOptions, PromptSuggestionAnswer, PromptSuggestionRequest, StopReason } from "./drivers/driver.js";
 import { PROMPT_SUGGESTION_PROMPT, PROMPT_SUGGESTION_TIMEOUT_MS } from "./prompt-suggestion-request.js";
 import { SessionManager } from "./session-manager.js";
@@ -432,11 +434,11 @@ const answered = (text: string | null = `{"suggestion":"${TEXT}"}`): PromptSugge
 /** A provider Wollipog asks for suggestions, on a control plane that answers when told to. */
 function asking(overrides?: Partial<SessionMeta>) {
   const asked: Asked[] = [];
-  const provider: { supported: boolean; working: boolean | Promise<boolean> } = { supported: true, working: false };
+  const provider: { supported: boolean; working: boolean | Promise<boolean> | (() => Promise<boolean>) } = { supported: true, working: false };
   const h = harness(overrides, {
     canRequestPromptSuggestion: () => provider.supported,
     requestPromptSuggestion: (request) => new Promise<PromptSuggestionAnswer>((answer, fail) => { asked.push({ ...request, answer, fail }); }),
-    providerActivitySettled: async () => provider.working,
+    providerActivitySettled: async () => typeof provider.working === "function" ? provider.working() : provider.working,
   });
   const ready = () => h.sent.filter((message) => message.type === "prompt_suggestion_ready");
   const settled = async () => { for (let i = 0; i < 10; i++) await macrotask(); };
@@ -783,11 +785,12 @@ for (const ratePricedUsage of [[], undefined, null]) {
     const [{ seq } = { seq: 0 }] = now.events;
     assert.deepEqual(now, { events: [{ seq, tokens: undefined, child: true, suggestions: 1 }], snapshots }, "to a peer that knows no suggestions, a child tool that used nothing");
     assert.deepEqual(seen(RUNNER_CAPABILITY_MIN_PROTOCOL.promptSuggestionRequests - 1), now, "so nothing is rewritten for it");
-    // Rolled back, a control plane still has the cost and no longer says so; upgraded again, it does.
-    for (const [version, expected] of [[RUNNER_CAPABILITY_MIN_PROTOCOL.promptSuggestionRequests - 1, 3], [PROTOCOL_VERSION, 4]] as const) {
+    // Rolled back, a control plane still has the cost and cannot say which part it is, so the snapshot says that.
+    for (const [version, includes] of [[RUNNER_CAPABILITY_MIN_PROTOCOL.promptSuggestionRequests - 1, true], [PROTOCOL_VERSION, undefined]] as const) {
       h.internals.controlPlaneProtocolVersion = () => version;
       h.manager.syncPricedSessionCost(ID, 4, undefined, undefined, { type: "priced_session_cost", sessionId: ID, costUsd: 4 });
-      assert.equal(h.store.sessionSnapshot(ID)!.costUsd, expected);
+      const { costUsd, costIncludesSuggestions } = h.store.sessionSnapshot(ID)!;
+      assert.deepEqual([costUsd, costIncludesSuggestions], [4, includes]);
     }
   }, { ratePricedUsage });
 }
@@ -811,53 +814,59 @@ asks("usage that could not be cleared once written is reported again under the s
   assert.deepEqual([h.usage(), h.store.readMeta(ID)!.promptSuggestionUsage], [[...kept, ...kept], undefined]);
 });
 
-/** Two turns and a queued message on a real control plane, which prices tokens as it does Codex's: a dollar
- * for each thousand. The second turn uses `turn` tokens in one record, after a suggestion used `suggestion`.
+/** A real control plane behind the harness, which prices tokens as it does Codex's: a dollar for each thousand.
+ * `price` gets each price it sends; `snapshots` can hold the runner's snapshots back. */
+function connect(h: ReturnType<typeof asking>, config: SessionConfig, price: (message: PricedSessionCostMessage) => void, snapshots = () => true) {
+  const db = ControlPlaneDb.open(":memory:");
+  db.registerRunner({ runnerId: "runner", hostname: "h", os: "linux", version: "1", workspaces: [], agents: [] }, 1, PROTOCOL_VERSION);
+  db.setUsageRateTable(new Map([["rated", { inputCostPerToken: 0.001, outputCostPerToken: 0.001, cacheReadCostPerToken: 0.001, cacheCreationCostPerToken: 0.001 }]]));
+  const { organizationId, userId } = db.localIdentityContext();
+  db.createSession({ id: ID, runnerId: "runner", workspaceId: null, agentId: "codex", title: ID, useWorktree: false, driver: "codex-app-server", config, now: 1,
+    scope: { organizationId, owner: { kind: "user", userId } } });
+  if (config.costBudgetUsd) db.updateSessionCostBudget(ID, config.costBudgetUsd, 1);
+  if (config.costCheckpointsUsd) db.updateSessionCostCheckpoints(ID, config.costCheckpointsUsd, 1);
+  db.updateSessionStatus(ID, "idle", 1);
+  const hub = new Hub(db);
+  hub.isRunnerOnline = () => true; hub.sessionChangedById = () => {};
+  hub.sendToRunner = (_runner, message) => {
+    if (message.type === "priced_session_cost") price(message);
+    else if (message.type === "rearm_governance") setImmediate(() => h.manager.rearmGovernance(ID, message.config, message.holdFor));
+    return true;
+  };
+  const service = new SessionsService(db, hub, { info() {}, warn() {}, error() {} });
+  const keep = h.sent.push.bind(h.sent);
+  h.sent.push = (message) => { // as the runner's socket delivers it
+    if (message.type === "session_status") service.onSessionStatus(ID, message.status, message.detail, message.worktreePath, "runner");
+    else if (message.type === "session_event") service.onSessionEvent(ID, message.payload, message.seq, message.ts, "runner");
+    else if (message.type === "session_runtime_updated" && snapshots()) service.applySessionRuntimeUpdate("runner", h.store.projectSnapshotForProtocol(message.snapshot, PROTOCOL_VERSION));
+    else if (message.type === "governance_tripped") service.onGovernanceTripped("runner", message);
+    return keep(message);
+  };
+  return { db, service, organizationId };
+}
+const priced = (inputTokens: number) => ({ model: "rated", inputTokens, outputTokens: 0 });
+
+/** Two turns and a queued message on that control plane. The second turn uses `turn` tokens in one record, after a suggestion used `suggestion`.
  * A `late` price reaches the runner only once the queue had its chance to move on. */
 async function budgeted(h: ReturnType<typeof asking>, limit: { config?: SessionConfig; daily?: number }, used: { suggestion: number; turn: number }, late = false) {
-  const db = ControlPlaneDb.open(":memory:");
+  const prices: number[] = [];
+  const delayed: Array<() => void> = [];
+  const { db, organizationId } = connect(h, limit.config ?? {}, (message) => {
+    prices.push(Math.round(message.costUsd * 1_000) / 1_000);
+    const deliver = () => h.manager.syncPricedSessionCost(ID, message.costUsd, undefined, undefined, message);
+    if (late) delayed.push(deliver); else setImmediate(deliver);
+  });
   try {
-    db.registerRunner({ runnerId: "runner", hostname: "h", os: "linux", version: "1", workspaces: [], agents: [] }, 1, PROTOCOL_VERSION);
-    db.setUsageRateTable(new Map([["rated", { inputCostPerToken: 0.001, outputCostPerToken: 0.001, cacheReadCostPerToken: 0.001, cacheCreationCostPerToken: 0.001 }]]));
-    const { organizationId, userId } = db.localIdentityContext();
-    const config = limit.config ?? {};
-    db.createSession({ id: ID, runnerId: "runner", workspaceId: null, agentId: "codex", title: ID, useWorktree: false, driver: "codex-app-server", config, now: 1,
-      scope: { organizationId, owner: { kind: "user", userId } } });
-    if (config.costBudgetUsd) db.updateSessionCostBudget(ID, config.costBudgetUsd, 1);
-    if (config.costCheckpointsUsd) db.updateSessionCostCheckpoints(ID, config.costCheckpointsUsd, 1);
     if (limit.daily) db.setUsageDailyBudget(organizationId, limit.daily, 1);
-    db.updateSessionStatus(ID, "idle", 1);
-    const hub = new Hub(db);
-    const prices: number[] = [];
-    const delayed: Array<() => void> = [];
-    hub.isRunnerOnline = () => true; hub.sessionChangedById = () => {};
-    hub.sendToRunner = (_runner, message) => {
-      if (message.type === "priced_session_cost") {
-        prices.push(Math.round(message.costUsd * 1_000) / 1_000);
-        const deliver = () => h.manager.syncPricedSessionCost(ID, message.costUsd, undefined, undefined, message);
-        if (late) delayed.push(deliver); else setImmediate(deliver);
-      } else if (message.type === "rearm_governance") setImmediate(() => h.manager.rearmGovernance(ID, message.config, message.holdFor));
-      return true;
-    };
-    const service = new SessionsService(db, hub, { info() {}, warn() {}, error() {} });
-    const keep = h.sent.push.bind(h.sent);
-    h.sent.push = (message) => { // as the runner's socket delivers it
-      if (message.type === "session_status") service.onSessionStatus(ID, message.status, message.detail, message.worktreePath, "runner");
-      else if (message.type === "session_event") service.onSessionEvent(ID, message.payload, message.seq, message.ts, "runner");
-      else if (message.type === "session_runtime_updated") service.applySessionRuntimeUpdate("runner", message.snapshot);
-      else if (message.type === "governance_tripped") service.onGovernanceTripped("runner", message);
-      return keep(message);
-    };
-    const usage = (inputTokens: number) => ({ model: "rated", inputTokens, outputTokens: 0 });
     await h.finish(); await h.allow();
-    h.asked[0]!.answer({ ...answered(), ...(used.suggestion ? { usage: usage(used.suggestion) } : { usage: undefined }) });
+    h.asked[0]!.answer({ ...answered(), ...(used.suggestion ? { usage: priced(used.suggestion) } : { usage: undefined }) });
     await h.settled();
     const second = await h.begin("second");
     h.manager.prompt(ID, "third");
     await h.settled();
     const card = () => db.getSession(ID)!.pendingApproval?.kind ?? null;
     assert.deepEqual([db.getSession(ID)!.costUsd, card(), prices], [0, null, []], "nothing before the turn used anything");
-    h.spend(usage(used.turn));
+    h.spend(priced(used.turn));
     await h.settled();
     const during = card();
     second.settle("end_turn");
@@ -884,4 +893,178 @@ test("a price that arrives after the turn ended does the same with a suggestion 
     try { return await budgeted(h, { config: { costBudgetUsd: 1 } }, used, true); } finally { h.cleanup(); }
   };
   assert.deepEqual(await run({ suggestion: 600, turn: 500 }), await run({ suggestion: 0, turn: 1_100 }));
+});
+
+/* A suggestion reported as a session stops brings no price with it, and an older peer never names its part. */
+for (const older of ["control plane", "runner"] as const) for (const prices of ["in time", "late", "twice", "lost"] as const) for (const ratePricedUsage of [[], undefined]) {
+  asks(`${older} rolled back after a suggestion was reported at a stop, prices ${prices}: it counts once (${JSON.stringify(ratePricedUsage)})`, async (h) => {
+    let rolledBack = false;
+    const waiting: Array<() => void> = [];
+    const SUPPORTED = RUNNER_CAPABILITY_MIN_PROTOCOL.promptSuggestionRequests;
+    const { db, service } = connect(h, {}, (message) => {
+      const { promptSuggestionCostUsd: _, ...unnamed } = message;
+      const deliver = () => {
+        // What an older runner writes for a price: it leaves the part it does not know as it was.
+        if (rolledBack && older === "runner") h.store.patchMeta(ID, { costUsd: message.costUsd, acknowledgedCostUsd: message.costUsd });
+        else h.manager.syncPricedSessionCost(ID, message.costUsd, undefined, undefined, rolledBack ? unnamed : message);
+      };
+      if (!rolledBack) return void setImmediate(deliver);
+      if (prices === "late") waiting.push(deliver);
+      else if (prices !== "lost") for (let i = 0; i < (prices === "twice" ? 2 : 1); i++) setImmediate(deliver);
+    }, () => !rolledBack);
+    const version = (protocol: number) => {
+      if (older === "control plane") h.internals.controlPlaneProtocolVersion = () => protocol;
+      else db.raw().prepare("UPDATE runners SET protocol_version=?").run(protocol);
+    };
+    const turn = async (text: string, tokens: number) => {
+      const running = await h.begin(text);
+      h.spend(priced(tokens));
+      await h.settled();
+      running.settle("end_turn");
+      await h.until(h.idle, `${text} finishes`);
+      await h.settled();
+    };
+    h.internals.controlPlaneProtocolVersion = () => PROTOCOL_VERSION;
+    const total = () => { const { costUsd } = db.getSession(ID)!; return Math.round(costUsd * 1e6) / 1e6; };
+    try {
+      await turn("first", 2_000);
+      h.store.patchMeta(ID, { promptSuggestionUsage: [{ ...priced(1_000), id: "a", at: Date.now() }] });
+      await h.manager.stop(ID);
+      await h.settled();
+      assert.equal(total(), 3);
+      rolledBack = true;
+      version(SUPPORTED - 1);
+      h.store.patchMeta(ID, { status: "idle" });
+      await turn("second", 500);
+      for (const deliver of waiting) deliver();
+      if (older === "runner") {
+        const { costUsd, acknowledgedCostUsd } = h.store.readMeta(ID)!;
+        const { costIncludesSuggestions: _, ...snapshot } = h.store.sessionSnapshot(ID, PROTOCOL_VERSION)!;
+        service.applySessionRuntimeUpdate("runner", { ...snapshot, costUsd, ...(snapshot.acknowledgedCostUsd === undefined ? {} : { acknowledgedCostUsd }) });
+        assert.equal(total(), 3.5, "an older runner's own snapshot");
+      }
+      rolledBack = false;
+      version(PROTOCOL_VERSION);
+      for (let i = 0; i < 2; i++) {
+        service.applySessionRuntimeUpdate("runner", h.store.sessionSnapshot(ID, PROTOCOL_VERSION)!);
+        assert.equal(total(), 3.5, "both current again");
+      }
+      await turn("third", 250);
+      service.applySessionRuntimeUpdate("runner", h.store.sessionSnapshot(ID, PROTOCOL_VERSION)!);
+      const { costUsd, costIncludesSuggestions } = h.store.sessionSnapshot(ID)!;
+      assert.deepEqual([total(), costUsd, costIncludesSuggestions], [3.75, 2.75, undefined], "a new price names the part again");
+    } finally { await h.settled(); db.close(); }
+  }, { ratePricedUsage });
+}
+
+/* A thread whose terminal lookup ran out of time, as the real Codex reader handles it. */
+for (const [label, lookups, during, expected] of [
+  ["finds nothing", ["timeout", "idle"], null, ["automatic"]],
+  ["finds work, which then ends", ["timeout", "working", "idle"], null, [undefined, "automatic"]],
+  ["comes after a new turn", ["timeout", "idle"], async (h) => { await h.finish("second"); }, ["second"]],
+  ["comes after a cancel", ["timeout", "idle"], async (h) => { h.manager.cancel(ID); }, []],
+  ["comes after a stop", ["timeout", "idle"], async (h) => { await h.manager.stop(ID); }, []],
+] as Array<[string, string[], ((h: ReturnType<typeof asking>) => Promise<void>) | null, Array<string | undefined>]>) {
+  asks(`an automatic turn's background lookup runs out of time and the next one ${label}`, async (h, t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    let calls = 0;
+    const activity = new CodexBackgroundActivity({ requestWithDeadline: async (method: string, params: unknown) => {
+      const { threadId } = params as { threadId: string };
+      if (method === "thread/read") return { thread: { id: threadId, status: { type: "idle" } } };
+      if (threadId === "root") return { data: [] };
+      const answer = lookups[Math.min(calls++, lookups.length - 1)];
+      if (answer === "timeout") throw { requestTimeout: true };
+      return { data: answer === "working" ? [{ processId: "1" }] : [] };
+    } } as never, "root", (running) => h.launch().callbacks.onProviderActivity!(running), () => false);
+    try {
+      h.provider.working = () => activity.settled();
+      activity.bind("root", "child");
+      const turns: Record<string, string> = { automatic: await h.finish("automatic", false) };
+      assert.deepEqual(h.ready(), [], "not known yet");
+      await during?.(h);
+      const second = h.ready().at(-1)?.turnId;
+      if (second) turns.second = second;
+      for (const _ of lookups.slice(1)) { t.mock.timers.tick(5_000); await h.settled(); }
+      assert.deepEqual(h.ready().map(({ turnId }) => turnId), expected.flatMap((name) => name ? [turns[name]] : []));
+    } finally { activity.close(); }
+  });
+}
+
+/** Fails each history write that `refuses` picks, after `landed` of its line reached the file. */
+function failWrites(t: TestContext, refuses: (line: string) => boolean, landed: (line: string) => string) {
+  const write = fs.appendFileSync;
+  const mock = t.mock.method(fs, "appendFileSync", ((path: string, data: string, ...rest: []) => {
+    if (typeof data !== "string" || !refuses(data)) return write(path, data, ...rest);
+    if (landed(data)) write(path, landed(data));
+    throw Object.assign(new Error("ENOSPC: no space left on device"), { code: "ENOSPC" });
+  }) as typeof fs.appendFileSync);
+  syncBuiltinESMExports();
+  return () => { mock.mock.restore(); syncBuiltinESMExports(); };
+}
+const usageRecords = (store: SessionStore) => store.readEvents(ID).flatMap(({ payload }) => payload.kind === "token_usage"
+  ? [[payload.inputTokens, payload.promptSuggestions?.map(({ id }) => id)]] : []);
+
+for (const [part, landed] of Object.entries({
+  none: () => "", half: (line: string) => line.slice(0, line.length / 2), "all but the line's end": (line: string) => line.slice(0, -1),
+})) {
+  asks(`a record that can't be written with its suggestion (${part} of it landed) is written without, and the suggestion waits`, async (h, t) => {
+    h.store.patchMeta(ID, { promptSuggestionUsage: [{ ...USAGE, id: "a", at: 7 }] });
+    const restore = failWrites(t, (line) => line.includes('"promptSuggestions"'), landed);
+    try {
+      const second = await h.begin("second");
+      h.spend(); h.spend({ inputTokens: 6 });
+      second.settle("end_turn");
+      await h.until(h.idle, "the turn finishes as usual");
+    } finally { restore(); }
+    assert.deepEqual(usageRecords(h.store), [[5, undefined], [6, undefined]]);
+    assert.deepEqual([h.usage(), h.store.readMeta(ID)!.tokensIn, h.store.readMeta(ID)!.promptSuggestionUsage?.map(({ id }) => id)], [[], 11, ["a"]]);
+    await h.begin("third");
+    h.spend({ inputTokens: 7 });
+    assert.deepEqual([usageRecords(h.store).at(-1), usageRecords(h.store).length, h.store.readMeta(ID)!.promptSuggestionUsage], [[7, ["a"]], 3, undefined]);
+    h.store.flush(ID);
+    assert.deepEqual(usageRecords(new SessionStore(h.root)), usageRecords(h.store), "the history reads the same from disk");
+  });
+}
+
+for (const [label, refuses, landed, written] of [
+  ["all of it landed although the write failed", (line) => line.includes('"token_usage"'), (line) => line, true],
+  ["no usage can be written at all", (line) => line.includes('"token_usage"'), () => "", false],
+] as Array<[string, (line: string) => boolean, (line: string) => string, boolean]>) {
+  test(`a turn's usage with a suggestion ends like one without when ${label}, and is never written twice`, async (t) => {
+    const outcomes = [];
+    for (const suggested of [false, true]) {
+      const h = asking();
+      try {
+        if (suggested) h.store.patchMeta(ID, { promptSuggestionUsage: [{ ...USAGE, id: "a", at: 7 }] });
+        const restore = failWrites(t, refuses, landed);
+        try {
+          const second = await h.begin("second");
+          h.spend();
+          second.settle("end_turn");
+          await h.settled();
+        } finally { restore(); }
+        outcomes.push(h.store.readMeta(ID)!.status);
+        assert.deepEqual(usageRecords(new SessionStore(h.root)), written ? [[5, suggested ? ["a"] : undefined]] : []);
+        assert.deepEqual(h.store.readMeta(ID)!.promptSuggestionUsage?.map(({ id }) => id), suggested ? ["a"] : undefined, "kept under its id, so it counts once");
+      } finally { h.cleanup(); }
+    }
+    assert.deepEqual(outcomes, ["failed", "failed"]);
+  });
+}
+
+asks("a report that was written but could not be sent is made again under the same id", async (h) => {
+  h.store.patchMeta(ID, { promptSuggestionUsage: [{ ...USAGE, id: "a", at: 7 }] });
+  const keep = h.sent.push;
+  h.sent.push = (message) => {
+    if (message.type === "session_event" && message.payload.kind === "token_usage") throw new Error("socket closed");
+    return keep.call(h.sent, message);
+  };
+  const second = await h.begin("second");
+  h.spend();
+  h.sent.push = keep;
+  second.settle("end_turn");
+  await h.until(h.idle, "the turn finishes as usual");
+  await h.begin("third");
+  h.spend();
+  assert.deepEqual([usageRecords(h.store), h.store.readMeta(ID)!.promptSuggestionUsage], [[[5, ["a"]], [5, ["a"]]], undefined]);
 });

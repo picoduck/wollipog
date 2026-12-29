@@ -355,9 +355,9 @@ export interface SessionMeta {
   ratePricedUsage?: RatePricedUsageTotal[] | null;
   /** The last control-plane priced cost applied to `costUsd` (#3111); travels with ratePricedUsage. */
   acknowledgedCostUsd?: number;
-  /** The part of `costUsd` and `acknowledgedCostUsd` that suggested follow-ups cost, as the control plane
-   * last said (#5539). Their usage is in no total here, and snapshots leave this part out too. */
-  promptSuggestionCostUsd?: number;
+  /** The part of the price `acknowledgedCostUsd` that suggested follow-ups cost (#5539), kept with that price:
+   * an older control plane or runner replaces the price without naming a new part. */
+  acknowledgedSuggestionCost?: { priceUsd: number; costUsd: number };
   preview: string | null;
   pendingApproval: PendingApproval | null;
   /** Owner-only discriminator retained while a restart recovery card waits for peer negotiation.
@@ -3394,6 +3394,18 @@ export class SessionStore {
     return ev;
   }
 
+  /** `appendEvent`, and `fallback` in its place when `payload` can't be written. Never both: a write can fail
+   * after all of it landed, and then the failure stands. */
+  appendEventOr(id: string, payload: SessionEventPayload, fallback: SessionEventPayload): StoredEvent | null {
+    const last = this.seqReconciled.has(id) ? this.readMeta(id)?.seq : this.historyTail(id, true).seq;
+    try {
+      return this.appendEvent(id, payload);
+    } catch (error) {
+      if (this.historyTail(id, true).seq !== last) throw error;
+      return this.appendEvent(id, fallback);
+    }
+  }
+
   /** Offline repair under the runner data-directory lease, on a fresh store. Only insert
    * independently verified records at proven gaps. Never replay them through the driver,
    * adjust usage or rewrite surviving lines. A crash leaves the old or new active file and
@@ -5561,10 +5573,16 @@ export function providerHistoryQuarantineView(m: SessionMeta): ProviderHistoryQu
   };
 }
 
+/** What suggested follow-ups cost within the last acknowledged price, or undefined when that price did not say. */
+function acknowledgedSuggestionCostUsd(m: SessionMeta): number | undefined {
+  if (m.acknowledgedCostUsd === undefined) return 0;
+  return m.acknowledgedSuggestionCost?.priceUsd === m.acknowledgedCostUsd ? m.acknowledgedSuggestionCost.costUsd : undefined;
+}
+
 /** A cost the control plane acknowledged, without what suggested follow-ups cost: it reads that from their
  * events alone, so a snapshot can never charge it again, to any control plane (#5539). */
 export function withoutSuggestions(m: SessionMeta, costUsd: number): number {
-  return m.promptSuggestionCostUsd ? Math.max(0, costUsd - m.promptSuggestionCostUsd) : costUsd;
+  return Math.max(0, costUsd - (acknowledgedSuggestionCostUsd(m) ?? 0));
 }
 
 /** Rewrites payloads for a peer whose history omits nothing, so every event keeps its sequence. */
@@ -5729,6 +5747,7 @@ export function metaToSnapshot(
     contextTokensUsed: m.contextTokensUsed,
     contextWindow: m.contextWindow,
     costUsd: withoutSuggestions(m, m.costUsd),
+    ...(acknowledgedSuggestionCostUsd(m) === undefined ? { costIncludesSuggestions: true as const } : {}),
     // Registration precedes negotiation and is where a reconnect prices unseen usage, so it always
     // carries the entries; an older control plane ignores the field.
     ...(Array.isArray(m.ratePricedUsage) &&

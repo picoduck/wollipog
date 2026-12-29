@@ -342,14 +342,16 @@ methods:
 
 Set `supportsPromptSuggestions` in the installation's capabilities, and add the agent to
 `apps/web/src/prompt-suggestion-agents.ts`. A provider that reports background work some time after a
-turn also implements `providerActivitySettled()`.
+turn also implements `providerActivitySettled()`, which answers only once it knows: a check that ran out of
+time is no answer.
 
 The request needs protocol 450 on both ends:
 
 1. The runner sends `prompt_suggestion_ready` once a turn has succeeded and nothing is queued, held or
    waiting for the person. A turn that started by itself must also leave no provider background work.
 2. The control plane answers with `request_prompt_suggestion`, and only when the person's setting allows
-   it and no budget over the session is reached. For a turn that started by itself, it first waits
+   it and no budget over the session is reached. After a reconnect it first reads the history it missed,
+   which alone says what the last suggestion cost. For a turn that started by itself, it also waits
    until no child session at any depth, no review the session asked for, and no parked pull request
    watch is still active. The control plane's 5-second sweep notices that they have ended.
 3. Whatever withdraws a suggestion also aborts a request in progress. A late answer is dropped.
@@ -358,7 +360,8 @@ A request's usage counts toward the session's, the person's and the campaign's t
 context use, turn counts and last-turn figures ignore it, and it never pauses a session or raises a card
 by itself, even without a rate. The runner stores it with the session, and the next `token_usage` event
 of a turn's own carries it in `promptSuggestions`, beside that turn's figures: each entry has its own `id`,
-the time it was spent (`at`) and its amounts. One event means one price and one budget check for both. When
+the time it was spent (`at`) and its amounts. One event means one price and one budget check for both. If
+that record can't be written, the turn's own figures are written alone and the suggestion's wait. When
 the session ends first, an event without usage of its own carries it (`promptSuggestionUsageOnly`), which
 gates nothing. An idle session's totals can lag by its last suggestion, and until that is reported no
 further request is made. A session stopped and then restarted has its budgets checked again, with a

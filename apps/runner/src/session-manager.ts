@@ -9723,7 +9723,7 @@ export class SessionManager {
       ratePricedUsage: retainAccounting ? prior?.ratePricedUsage : [],
       ...(retainAccounting && prior?.promptSuggestionUsage ? { promptSuggestionUsage: prior.promptSuggestionUsage } : {}),
       acknowledgedCostUsd: retainAccounting ? prior?.acknowledgedCostUsd : undefined,
-      promptSuggestionCostUsd: retainAccounting ? prior?.promptSuggestionCostUsd : undefined,
+      acknowledgedSuggestionCost: retainAccounting ? prior?.acknowledgedSuggestionCost : undefined,
       contextTokensUsed: priorResumeId ? prior?.contextTokensUsed : undefined,
       contextWindow: priorResumeId ? prior?.contextWindow : undefined,
       costUsd: retainAccounting ? (prior?.costUsd ?? 0) : 0,
@@ -9810,7 +9810,7 @@ export class SessionManager {
           meta.ratePricedUsage = latest.ratePricedUsage;
           meta.promptSuggestionUsage = latest.promptSuggestionUsage;
           meta.acknowledgedCostUsd = latest.acknowledgedCostUsd;
-          meta.promptSuggestionCostUsd = latest.promptSuggestionCostUsd;
+          meta.acknowledgedSuggestionCost = latest.acknowledgedSuggestionCost;
           meta.costReconciliationRevision = latest.costReconciliationRevision;
           meta.costReconciliationDeltaUsd = latest.costReconciliationDeltaUsd;
           meta.costReconciliationIdentity = latest.costReconciliationIdentity;
@@ -21047,7 +21047,7 @@ export class SessionManager {
         ratePricedUsage: [],
         promptSuggestionUsage: undefined,
         acknowledgedCostUsd: undefined,
-        promptSuggestionCostUsd: undefined,
+        acknowledgedSuggestionCost: undefined,
         costReconciliationRevision: undefined,
         costReconciliationDeltaUsd: undefined,
         costReconciliationIdentity: undefined,
@@ -21356,8 +21356,8 @@ export class SessionManager {
     }
     const updated = this.store.patchMeta(sessionId, { costUsd, acknowledgedCostUsd,
       // An older control plane's price still includes what a newer one counted, and cannot say so (#5539).
-      promptSuggestionCostUsd: coordinate?.promptSuggestionCostUsd ??
-        (runnerSupportsProtocol(this.controlPlaneProtocolVersion(), "promptSuggestionRequests") ? undefined : current.promptSuggestionCostUsd),
+      acknowledgedSuggestionCost: runnerSupportsProtocol(this.controlPlaneProtocolVersion(), "promptSuggestionRequests")
+        ? { priceUsd: acknowledgedCostUsd, costUsd: coordinate?.promptSuggestionCostUsd ?? 0 } : undefined,
       ...(revision !== undefined ? { costReconciliationRevision: revision } : {}),
       ...(correctionDeltaUsd !== undefined ? { costReconciliationDeltaUsd: correctionDeltaUsd } : {}),
       ...(identity !== undefined ? { costReconciliationIdentity: identity } : {}),
@@ -24663,18 +24663,20 @@ export class SessionManager {
       // Persist to the box store (the source of truth) and stamp the runner-owned seq/ts onto the
       // live message so every dashboard's cache agrees. No lifecycle caller may observe a rejected
       // append: a complete-history failure is latched and contained to this session here.
-      // One record for both, so every budget is checked once, against the whole cost (#5539).
+      // One record for both, so every budget is checked once, against the whole cost (#5539). When only the
+      // turn's own part can be written, the suggestions wait for its next one.
       const promptSuggestions = identifiedPayload.kind === "token_usage" && (!identifiedPayload.parentToolUseId || identifiedPayload.independentUsage === true)
         ? this.store.readMeta(sessionId)?.promptSuggestionUsage : undefined;
-      const stored = this.store.appendEvent(sessionId, promptSuggestions?.length && identifiedPayload.kind === "token_usage"
-        ? { ...identifiedPayload, promptSuggestions } : identifiedPayload);
+      const stored = promptSuggestions?.length && identifiedPayload.kind === "token_usage"
+        ? this.store.appendEventOr(sessionId, { ...identifiedPayload, promptSuggestions }, identifiedPayload)
+        : this.store.appendEvent(sessionId, identifiedPayload);
       if (!stored) throw new Error("session metadata disappeared before history append");
       if (assistantErrorId && entry) entry.assistantTurnErrorId = assistantErrorId;
       try {
         // Relay what was stored: the store may have shortened an oversized record (#4288).
         this.accrueMeta(sessionId, stored.payload);
         this.send({ type: "session_event", sessionId, payload: stored.payload, seq: stored.seq, ts: stored.ts });
-        if (promptSuggestions?.length) this.clearReportedSuggestions(sessionId);
+        if (stored.payload.kind === "token_usage" && stored.payload.promptSuggestions) this.clearReportedSuggestions(sessionId);
       } catch (relayError) {
         // The authoritative append already committed. Do not misclassify a best-effort metadata or
         // transport failure as corrupt history, and never throw it through a driver callback; the

@@ -56,7 +56,7 @@ export class CodexBackgroundActivity {
         this.refresh();
         return;
       }
-      for (const resolve of this.waiting.splice(0)) resolve(this.remains());
+      if (!this.unresolved()) for (const resolve of this.waiting.splice(0)) resolve(this.running);
       if (this.remains()) {
         this.timer = setTimeout(() => this.refresh(), 5_000);
         this.timer.unref();
@@ -64,16 +64,21 @@ export class CodexBackgroundActivity {
     });
   }
 
-  /** Whether background work remains once the reading under way is done. A thread whose reading ran
-   * out of time counts as working until a later reading says otherwise. */
+  /** Whether background work is running, once that is known: after the reading under way, and after the next
+   * ones when it ran out of time for some thread: `report` says nothing when that thread turns out idle. */
   settled(): Promise<boolean> {
     if (this.closed) return Promise.resolve(false);
-    if (!this.reading) return Promise.resolve(this.remains());
+    if (!this.reading && !this.unresolved()) return Promise.resolve(this.running);
     return new Promise((resolve) => { this.waiting.push(resolve); });
   }
 
+  /** No work was found, but some thread's reading is still to be finished. */
+  private unresolved(): boolean {
+    return !this.running && !this.foreground() && this.candidates.size > 0;
+  }
+
   private remains(): boolean {
-    return this.running || (!this.foreground() && this.candidates.size > 0);
+    return this.running || this.unresolved();
   }
 
   private async sample(): Promise<void> {
@@ -91,6 +96,7 @@ export class CodexBackgroundActivity {
       }
     };
     const threads = [...this.candidates];
+    const rootRetried = this.candidates.get(this.root) === "terminal";
     // Bound concurrent work and the total time spent on one observation, including on
     // older providers. thread/read excludes the transcript and does not subscribe.
     const active = new Set<string>();
@@ -126,6 +132,7 @@ export class CodexBackgroundActivity {
       for (const id of active) this.candidates.set(id, "thread");
       for (const [id, stage] of threads) this.candidates.set(id, stage);
       for (const id of deferred) this.candidates.set(id, "terminal");
+      if (terminal === "timeout" && !rootRetried && !this.candidates.has(this.root)) this.candidates.set(this.root, "terminal");
     }
     this.publish(terminal === true || active.size > 0);
   }

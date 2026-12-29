@@ -501,4 +501,87 @@ test("reading a snapshot after a suggestion passed the budget raises no card; th
   } finally { h.db.close(); }
 });
 
+/** A reconnected runner whose last turn's usage, with a suggestion's, this control plane has yet to read. */
+function behind(turn: number, budget = 1) {
+  const h = harness();
+  h.create("s", { costBudgetUsd: budget });
+  const base = { ...SNAPSHOT, status: "idle" as const, config: { model: "rated", costBudgetUsd: budget } };
+  h.db.updateSessionFromSnapshot("s", { ...base, ratePricedUsage: [] }, NOW);
+  const payload: SessionEventPayload = { kind: "token_usage", model: "rated", inputTokens: turn, outputTokens: 0, promptSuggestions: [used({ inputTokens: 600, outputTokens: 0 })] };
+  let answer!: (read: boolean) => void;
+  const page = new Promise<boolean>((resolve) => { answer = resolve; });
+  h.hub.requestFromRunner = (async (_runner: string, requestId: string) => await page
+    ? { type: "session_history_page_result", requestId, sessionId: "s", ok: true, events: [{ seq: 1, ts: NOW, payload }],
+      page: { logEpoch: 20, throughSeq: 1, nextAfterSeq: 1, hasMore: false } }
+    : { type: "session_history_page_result", requestId, sessionId: "s", ok: false, error: "unavailable" }) as never;
+  h.svc.applySessionRuntimeUpdate("r", { ...base, seq: 1, tokensIn: turn, ratePricedUsage: [...accrueRatePricedUsage([], payload)!] });
+  h.sent.splice(0);
+  /** Lets the history read end, in any number of steps. */
+  const read = async (ok = true) => { answer(ok); for (let i = 0; i < 20; i++) await new Promise((resolve) => setImmediate(resolve)); };
+  return { ...h, read };
+}
+
+test("after a reconnect, nothing is asked until the events that name the last suggestion's cost are read", async () => {
+  for (const [label, turn, expected] of [["the budget is reached with it", 500, []], ["the budget still has room", 300, ["s:t1"]]] as const) {
+    const h = behind(turn);
+    try {
+      h.svc.onPromptSuggestionReady("r", "s", "t1", false);
+      h.svc.retryDuePrompts();
+      assert.deepEqual(h.asked(), [], `${label}: the snapshot alone shows $${turn / 1_000}`);
+      await h.read();
+      assert.deepEqual([near9(h.db.getSession("s")!.costUsd), h.asked()], [near9((turn + 600) / 1_000), expected], label);
+      h.svc.retryDuePrompts();
+      assert.deepEqual(h.asked(), [], "once");
+    } finally { h.db.close(); }
+  }
+});
+
+test("while history is read, a newer turn replaces the offer, other work still holds an automatic turn, and a new turn drops it", async () => {
+  const replaced = behind(300);
+  try {
+    replaced.svc.onPromptSuggestionReady("r", "s", "t1", false);
+    replaced.svc.onPromptSuggestionReady("r", "s", "t2", false);
+    await replaced.read();
+    assert.deepEqual(replaced.asked(), ["s:t2"]);
+  } finally { replaced.db.close(); }
+  for (const automatic of [true, false]) {
+    const h = behind(300);
+    h.child("worker", "s", "running");
+    try {
+      h.svc.onPromptSuggestionReady("r", "s", "t1", automatic);
+      await h.read();
+      assert.deepEqual(h.asked(), automatic ? [] : ["s:t1"]);
+      h.status("worker", "idle");
+      assert.deepEqual(h.asked(), automatic ? ["s:t1"] : []);
+    } finally { h.db.close(); }
+  }
+  const moved = behind(300);
+  try {
+    moved.svc.onPromptSuggestionReady("r", "s", "t1", false);
+    moved.db.updateSessionStatus("s", "running", NOW);
+    await moved.read();
+    moved.db.updateSessionStatus("s", "idle", NOW);
+    moved.svc.retryDuePrompts();
+    assert.deepEqual(moved.asked(), []);
+  } finally { moved.db.close(); }
+});
+
+test("a history that can't be read leaves the offer waiting until it is, without asking for it again each sweep", async () => {
+  const h = behind(300);
+  let reads = 0;
+  const request = h.hub.requestFromRunner;
+  h.hub.requestFromRunner = ((...args: Parameters<typeof request>) => { reads++; return request.apply(h.hub, args); }) as never;
+  try {
+    h.svc.onPromptSuggestionReady("r", "s", "t1", false);
+    await h.read(false);
+    const before = reads;
+    h.svc.retryDuePrompts(); h.svc.retryDuePrompts();
+    assert.deepEqual([h.asked(), reads], [[], before]);
+    assert.equal(h.db.appendHydratedPage("s", { afterSeq: 0, historyEpoch: 20, eventEpoch: h.db.getSession("s")!.eventEpoch ?? 0 },
+      [{ seq: 1, ts: NOW, payload: { kind: "token_usage", model: "rated", inputTokens: 300, outputTokens: 0 } }]).applied, true);
+    h.svc.retryDuePrompts();
+    assert.deepEqual(h.asked(), ["s:t1"]);
+  } finally { h.db.close(); }
+});
+
 function near9(value: number): number { return Math.round(value * 1e9) / 1e9; }
