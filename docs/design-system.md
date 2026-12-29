@@ -2881,7 +2881,9 @@ hint is a bare `R` keycap at the end of the idle, unfocused composer's placehold
 placeholder is its label, and the row takes no height, so the keycap comes and goes without moving
 the textarea. A suggested message (#5537) takes that placeholder's place, focused or not, and swaps the
 keycap for `→`, the key that accepts it. On coarse pointers, where the keycap is hidden, a secondary
-**Use** button (52×44) takes its corner instead, and the suggestion wraps beside it. The transcript's
+**Use** button (52×44) takes its corner instead, and the suggestion wraps beside it. One too tall
+to show whole there takes the full width if that shows it whole; **Use** joins the control bar, and the
+model chip keeps only its mark. The transcript's
 floating Jump to Latest control (#2153) carries the End keycap on fine pointers only; its tooltip
 names the chord.
 

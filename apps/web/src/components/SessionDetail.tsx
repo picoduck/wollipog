@@ -350,7 +350,7 @@ import {
 import { enterKeystrokeSends, useEnterKeyBehavior } from "../enter-key.js";
 import { useQuestionResponseStyle } from "../question-response-style.js";
 import { KEYBOARD_DISMISS_BLUR_EVENT } from "../mobile-viewport.js";
-import { composerFieldSizesToContent, resizeComposerToContent } from "../composer-autogrow.js";
+import { composerFieldSizesToContent, fitComposerSuggestion, resizeComposerToContent } from "../composer-autogrow.js";
 import {
   composerAgentName,
   composerPlaceholder as composerPlaceholderText,
@@ -3831,6 +3831,11 @@ function SessionDetailLoaded({
           queueId: i.turnId, submissionId: i.submissionId })),
     [items, historyPreview.active],
   );
+  /** Every message of the person's, including one that is only images and so has no text to recall. */
+  const timelineUserMessageCount = useMemo(
+    () => historyPreview.active ? 0 : items.reduce((count, item) => count + (item.kind === "user_message" ? 1 : 0), 0),
+    [items, historyPreview.active],
+  );
   const queuedPromptHistoryRef = useRef<{ sessionId: string; prompts: Map<string, string> }>({
     sessionId,
     prompts: new Map(),
@@ -3899,8 +3904,8 @@ function SessionDetailLoaded({
   // Once the runner echoes the real user_message (count rises past the send baseline), drop the
   // optimistic bubble so the just-sent message isn't rendered twice.
   useEffect(() => {
-    if (pending && timelineUserPrompts.length > sendBaselineRef.current) setPending(null);
-  }, [timelineUserPrompts.length, pending]);
+    if (pending && timelineUserMessageCount > sendBaselineRef.current) setPending(null);
+  }, [timelineUserMessageCount, pending]);
 
   const canCancelQueued = runnerSupportsProtocol(runner?.protocolVersion, "queuedPromptCancellation");
   const deliveredPromptCommandIds = useMemo(() => new Set(items.flatMap((item) =>
@@ -5793,7 +5798,7 @@ function SessionDetailLoaded({
 
   // "Agent is working" state (items 1 + 2): true the instant a send is optimistically pending
   // (before status flips) and for the whole turn while the runner reports running/starting.
-  const showOptimistic = pending != null && timelineUserPrompts.length <= sendBaselineRef.current;
+  const showOptimistic = pending != null && timelineUserMessageCount <= sendBaselineRef.current;
   // The working line's Review and a marker's Jump to Question bring the request blocking the turn
   // into view: on the request dock (or the notice slot holding its place), else in the Agents panel,
   // which lists every pending request (a worker's beside an async question).
@@ -6428,10 +6433,31 @@ function SessionDetailLoaded({
     focusComposerAtDraftEnd();
     inputRef.current?.setSelectionRange(text.length, text.length);
   };
-  // Growing the box follows the draft; a suggestion changes its content without one.
+  // Growing the box follows the draft; a suggestion changes its content without one. How it fits
+  // beside Use also depends on the screen, which an opening keyboard shortens.
+  const suggestionHasUse = promptSuggestion !== null && (composerIdleCollapsed || coarsePointer);
   useLayoutEffect(() => {
-    autoGrowComposerRef.current();
-  }, [promptSuggestion?.text, composerIdleCollapsed]);
+    const fit = () => {
+      const box = inputRef.current?.closest<HTMLElement>(".composer-box");
+      const text = composerIdleCollapsed ? box?.querySelector<HTMLElement>(".composer-idle-preview") : inputRef.current;
+      if (box && text) fitComposerSuggestion(box, text, suggestionHasUse, () => autoGrowComposerRef.current());
+    };
+    fit();
+    if (!suggestionHasUse) return;
+    // `--keyboard-inset` follows a resize in the next frame, and this follows it.
+    let frame = 0;
+    const refit = () => {
+      window.cancelAnimationFrame(frame);
+      frame = window.requestAnimationFrame(fit);
+    };
+    window.addEventListener("resize", refit);
+    window.visualViewport?.addEventListener("resize", refit);
+    return () => {
+      window.cancelAnimationFrame(frame);
+      window.removeEventListener("resize", refit);
+      window.visualViewport?.removeEventListener("resize", refit);
+    };
+  }, [promptSuggestion?.text, composerIdleCollapsed, suggestionHasUse, mode, composerHiddenOnPhone]);
   // Read out once, without moving focus. It waits a moment, because a stored draft that is still
   // loading takes the suggestion's place.
   const [suggestionAnnouncement, setSuggestionAnnouncement] = useState("");
@@ -6788,7 +6814,7 @@ function SessionDetailLoaded({
     // from the queued list. The queue list under the composer is the honest echo there.
     // input_required counts as active: a turn parked on a mid-turn tool approval still holds the
     // runner's turn slot, so a send there queues exactly like running/starting.
-    sendBaselineRef.current = timelineUserPrompts.length;
+    sendBaselineRef.current = timelineUserMessageCount;
     const knownPendingPromptIds = new Set(
       (session.pendingPrompts ?? []).map((prompt) => prompt.commandId),
     );
@@ -8417,6 +8443,8 @@ function SessionDetailLoaded({
                 {suggestionAnnouncement}
               </span>
               {promptSuggestion && !composerIdleCollapsed && coarsePointer && (
+                /* Beside the text. The bar has Use for the capsule and for text at full width; the
+                   stylesheet shows one of the two. */
                 <div className="composer-suggestion-action">
                   <UseSuggestionButton onClick={acceptPromptSuggestion} />
                 </div>
@@ -8557,7 +8585,7 @@ function SessionDetailLoaded({
                     suggestion={promptSuggestion?.text}
                     onClick={expandIdleComposer}
                   />
-                  {promptSuggestion && composerIdleCollapsed && <UseSuggestionButton onClick={acceptPromptSuggestion} />}
+                  {suggestionHasUse && <UseSuggestionButton onClick={acceptPromptSuggestion} />}
                   <ApprovalsControl session={session} apply={applyConfig} disabledReason={composerControlsDisabledReason} />
                   <ModelEffortControl
                     session={session}

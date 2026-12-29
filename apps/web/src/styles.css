@@ -8336,6 +8336,15 @@ textarea.composer-answer-input {
   .composer-box.is-suggesting { --suggestion-action: calc(var(--suggestion-use-w) + var(--space-2)); }
   .composer-box.is-suggesting > .composer-input { min-height: var(--control-h); }
 }
+/* A suggestion too tall to show whole beside Use has the full width, and the bar takes Use
+   (`fitComposerSuggestion`). The model chip gives it the room: its mark stays, and its name says the rest. */
+.composer-box[data-suggestion-wide] { --suggestion-action: 0px; }
+.composer-box[data-suggestion-wide] > .composer-suggestion-action,
+.composer-box:not(.idle-collapsed, [data-suggestion-wide]) .cbar-left > .composer-use-suggestion { display: none; }
+.composer-box[data-suggestion-wide]:not(.idle-collapsed) :is(.composer-bar, .cbar-left, .cbar-right) { gap: var(--space-1); }
+.composer-box[data-suggestion-wide]:not(.idle-collapsed) .cbar-left > * { flex: none; }
+.composer-box[data-suggestion-wide]:not(.idle-collapsed) .cbar-left > .composer-use-suggestion { order: 1; margin-left: auto; }
+.composer-box[data-suggestion-wide] .composer-bar:not(:has(.plan-toggle)) .model-chip :is(.cbar-model, .cbar-context, .cbar-effort) { display: none; }
 /* A short touch screen sets the open box's suggestion in the idle capsule's type, so the longest one
    leaves the last reply readable above it. The input's own text stays 16px, which iOS needs. Firefox
    takes a placeholder's line height from the box. */
@@ -8546,6 +8555,9 @@ textarea.composer-answer-input {
   order: -1;
   align-self: flex-start;
 }
+.composer-box.idle-collapsed[data-suggestion-wide] .composer-idle-preview { flex-basis: 100%; }
+.composer-box.idle-collapsed[data-suggestion-wide] .composer-use-suggestion { order: 0; margin-left: auto; }
+.composer-box.idle-collapsed[data-suggestion-wide] .cbar-right { margin-left: 0; }
 .cbar-left,
 .cbar-right {
   display: flex;

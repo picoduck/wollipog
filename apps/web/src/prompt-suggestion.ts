@@ -42,6 +42,11 @@ export function promptSuggestionKey(
 const hidden = new Map<string, string>();
 const listeners = new Set<() => void>();
 const dismissedKey = (sessionId: string) => `wollipog.composer.dismissed-suggestion.${sessionId}`;
+/** A session's dismissed turns on this device, newest first. Several are kept, because a tab that has
+ * fallen behind can dismiss an older turn's suggestion after another tab dismissed the newest. */
+const DISMISSED_TURNS_KEPT = 8;
+const dismissedTurns = (sessionId: string, instanceScope: string): string[] =>
+  loadInstanceStorageValue(dismissedKey(sessionId), instanceScope)?.split("\n") ?? [];
 
 /** Hides one suggestion in this page. The session's next suggestion has another id, so it shows. */
 export function hidePromptSuggestion(sessionId: string, id: string, instanceScope: string): void {
@@ -51,13 +56,14 @@ export function hidePromptSuggestion(sessionId: string, id: string, instanceScop
 
 /** Hides one suggestion on this device, so it stays away after a reload and in other tabs. */
 export function dismissPromptSuggestion(sessionId: string, id: string, instanceScope: string): void {
-  saveInstanceStorageValue(dismissedKey(sessionId), id, instanceScope);
+  const turns = [id, ...dismissedTurns(sessionId, instanceScope).filter((turn) => turn !== id)].slice(0, DISMISSED_TURNS_KEPT);
+  saveInstanceStorageValue(dismissedKey(sessionId), turns.join("\n"), instanceScope);
   hidePromptSuggestion(sessionId, id, instanceScope);
 }
 
 export function isPromptSuggestionDismissed(sessionId: string, id: string, instanceScope: string): boolean {
   return hidden.get(instanceResourceKey(sessionId, instanceScope)) === id ||
-    loadInstanceStorageValue(dismissedKey(sessionId), instanceScope) === id;
+    dismissedTurns(sessionId, instanceScope).includes(id);
 }
 
 function subscribe(listener: () => void): () => void {

@@ -42,7 +42,8 @@ async function expectWhole(page: Page, box: ".composer-input" | ".composer-idle-
   const shown = await page.locator(box).evaluate((element, selector) => {
     const style = getComputedStyle(element);
     const rect = element.getBoundingClientRect();
-    const beside = document.querySelector(selector)!.getBoundingClientRect();
+    // Use has a slot beside the text and one in the bar, and the stylesheet shows one of them.
+    const beside = [...document.querySelectorAll(selector)].find((candidate) => candidate.getClientRects().length > 0)!.getBoundingClientRect();
     return {
       hidden: element.scrollHeight - element.clientHeight,
       sideways: element.scrollWidth - element.clientWidth,
@@ -54,7 +55,8 @@ async function expectWhole(page: Page, box: ".composer-input" | ".composer-idle-
   expect(shown.sideways, "none of it runs past the side").toBeLessThanOrEqual(0);
   expect(shown.gap, `${action} is clear of the text`).toBeGreaterThanOrEqual(0);
   await expectFullyInViewport(page.locator(box), "The suggestion");
-  await expectFullyInViewport(page.locator(action), action);
+  await expect(page.locator(action).filter({ visible: true })).toHaveCount(1);
+  await expectFullyInViewport(page.locator(action).filter({ visible: true }), action);
   await expectFullyInViewport(page.getByRole("button", { name: "Send", exact: true }), "Send");
   await expectPageNoHorizontalOverflow(page);
   await expectNoHorizontalOverflow(page.locator(".composer"), "The composer");
@@ -204,6 +206,56 @@ for (const [width, height] of [[320, 640], [393, 852]] as const) {
           await expect(page.locator(".composer-input")).toHaveCSS("font-size", "16px");
         });
       }
+    }
+
+    for (const sizing of ["the stylesheet", "the script"] as const) {
+      test(`under the app's header 240 emoji are whole, with the reply above and Use beside, when ${sizing} sizes the box`, async ({ page }) => {
+        if (sizing === "the script") await denyFieldSizing(page);
+        await open(page, "😀".repeat(240), "", 48);
+        const use = page.getByRole("button", { name: "Use Suggestion" });
+        for (const box of [".composer-idle-preview", ".composer-input"] as const) {
+          if (box === ".composer-input") {
+            await page.locator(".composer-idle-preview").tap();
+            await expect(page.locator(box)).toBeFocused();
+          }
+          expect(await page.locator(box).evaluate((element) => element.scrollHeight - element.clientHeight)).toBeLessThanOrEqual(1);
+          await expectFullyInViewport(page.locator(box), "The suggestion");
+          await expectLastReplyReadable(page);
+          await expectPageNoHorizontalOverflow(page);
+          await expectNoHorizontalOverflow(page.locator(".composer"), "The composer");
+          const size = (await use.boundingBox())!;
+          expect(size.width).toBeGreaterThanOrEqual(44);
+          expect(size.height).toBeGreaterThanOrEqual(44);
+          // Nothing the box shows covers anything else in it.
+          expect(await page.locator(".composer-box").evaluate((element, text) => {
+            const padding = (e: Element) => parseFloat(getComputedStyle(e).paddingRight);
+            const parts = [...element.querySelectorAll(`${text}, .composer-bar button:not(.composer-idle-preview), .composer-use-suggestion`)]
+              .filter((e) => e.getClientRects().length > 0)
+              .map((e) => ({ e, r: e.getBoundingClientRect() }))
+              .map(({ e, r }) => ({ name: e.getAttribute("aria-label") ?? e.className, left: r.left, right: r.right - (e.matches(text) ? padding(e) : 0), top: r.top, bottom: r.bottom }));
+            return parts.flatMap((a, i) => parts.slice(i + 1)
+              .filter((b) => a.left < b.right - 0.5 && b.left < a.right - 0.5 && a.top < b.bottom - 0.5 && b.top < a.bottom - 0.5)
+              .map((b) => `${a.name} / ${b.name}`));
+          }, box)).toEqual([]);
+          await expect(use).toBeInViewport({ ratio: 1 });
+          await expect(page.getByRole("button", { name: "Send", exact: true })).toBeInViewport({ ratio: 1 });
+        }
+        // An opening keyboard shortens the same page, and what accepts the suggestion stays in reach.
+        for (const visible of [400, 320, height]) {
+          await page.setViewportSize({ width, height: visible });
+          await page.locator(".session-detail").evaluate((element, px) => {
+            let frame: HTMLElement | null = element as HTMLElement;
+            while (frame && !frame.style.height) frame = frame.parentElement;
+            if (frame) frame.style.height = `${px}px`;
+          }, visible - 48);
+          for (const name of ["Use Suggestion", "Send"]) {
+            await expect(page.getByRole("button", { name, exact: true }), `${name} at ${visible}px`).toBeInViewport({ ratio: 1 });
+          }
+        }
+        // And with the keyboard gone the whole suggestion is back.
+        await expect.poll(() => page.locator(".composer-input").evaluate((element) => element.scrollHeight - element.clientHeight)).toBeLessThanOrEqual(1);
+        await expectLastReplyReadable(page);
+      });
     }
 
     test("under the app's header the longest suggestion leaves the reply readable, and an open keyboard leaves Use and Send", async ({ page }) => {

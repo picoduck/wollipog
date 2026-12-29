@@ -183,8 +183,8 @@ async function mount({ patch = {}, client = {}, messages = NO_MESSAGES, draftIma
       return act(async () => socket.push({ type: "session_upsert", session: { ...session } }));
     },
     /** The server records the person's message, as it does when the message's turn starts. */
-    echo: (text: string) => act(async () => socket.push({ type: "session_event", event: {
-      id: 1, sessionId: session.id, seq: 1, ts: 1, payload: { kind: "user_message", text },
+    echo: (text: string, images?: PromptImageInput[]) => act(async () => socket.push({ type: "session_event", event: {
+      id: 1, sessionId: session.id, seq: 1, ts: 1, payload: { kind: "user_message", text, ...(images ? { images } : {}) },
     } as SessionEvent })),
     /** Presses a key in the composer and returns the event, to read whether it was taken. */
     press: async (key: string, init: Record<string, unknown> = {}) => {
@@ -333,6 +333,18 @@ test("a slow send keeps the suggestion of the turn it started", async () => {
   assertOffered(view, "Add a test");
 });
 
+test("a message of images alone also makes way for the next suggestion", async () => {
+  const images = [{ mimeType: "image/png", data: "iVBORw0KGgo=" }];
+  const view = await mount({ draftImages: images });
+  await act(async () => view.button("Send")!.click());
+  await wait();
+  assert.deepEqual(view.sent, [""]);
+  assertNotOffered(view);
+  await view.echo("", images);
+  await view.push({ status: "idle", promptSuggestion: { id: "turn-2", text: "Add a test" } });
+  assertOffered(view, "Add a test");
+});
+
 test("a slow steer keeps the suggestion of the turn it joined", async () => {
   let accept!: () => void;
   const view = await mount({ patch: { status: "running", activeTurnId: "active", promptSuggestion: undefined }, client: {
@@ -475,7 +487,10 @@ test("tapping the idle suggestion opens the composer with it still offered besid
   assert.doesNotMatch(view.find(".composer-box")!.className, /idle-collapsed/);
   assertOffered(view);
   assertNoDomNode(view.find(".composer-reply-hint"), "touch has no keycap");
-  assert.equal(view.find(".composer-box")!.querySelectorAll(".composer-use-suggestion").length, 1);
+  // The stylesheet shows one of these: beside the text, or in the bar for text at full width.
+  assert.ok(view.find(".composer-suggestion-action > .composer-use-suggestion"));
+  assert.ok(view.find(".cbar-left > .composer-use-suggestion"));
+  assert.equal(view.find(".composer-box")!.querySelectorAll(".composer-use-suggestion").length, 2);
   await act(async () => view.button("Use Suggestion")!.click());
   assert.equal(view.composer.value, SUGGESTION.text);
 });

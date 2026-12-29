@@ -66,15 +66,22 @@ test("each session's dismissal is stored alone, by turn id, so tabs never overwr
     const [first, second] = [await tab("first"), await tab("second")];
     first.dismissPromptSuggestion("session-1", "turn-1", "one");
     second.dismissPromptSuggestion("session-2", "turn-2", "one");
+    // The first tab has fallen behind: it dismisses an older turn after the second dismissed the newest.
+    second.dismissPromptSuggestion("session-4", "newer", "one");
+    first.dismissPromptSuggestion("session-4", "older", "one");
     second.hidePromptSuggestion("session-3", "turn-3", "one");
     const reloaded = await tab("reloaded");
     assert.equal(reloaded.isPromptSuggestionDismissed("session-1", "turn-1", "one"), true);
     assert.equal(reloaded.isPromptSuggestionDismissed("session-2", "turn-2", "one"), true);
+    for (const turn of ["newer", "older"]) assert.equal(reloaded.isPromptSuggestionDismissed("session-4", turn, "one"), true, turn);
     assert.equal(reloaded.isPromptSuggestionDismissed("session-1", "turn-2", "one"), false, "the next turn's");
     assert.equal(reloaded.isPromptSuggestionDismissed("session-1", "turn-1", "two"), false, "another server's");
     assert.equal(second.isPromptSuggestionDismissed("session-3", "turn-3", "one"), true);
     const stored = [...values].filter(([key]) => !key.startsWith("wollipog.instance-migration.")).map(([, value]) => value);
-    assert.deepEqual(stored, ["turn-1", "turn-2"], "only Escape is remembered, as a turn id");
+    assert.deepEqual(stored, ["turn-1", "turn-2", "older\nnewer"], "only Escape is remembered, as turn ids");
+    for (let turn = 0; turn < 20; turn++) first.dismissPromptSuggestion("session-1", `later-${turn}`, "one");
+    assert.equal(first.isPromptSuggestionDismissed("session-1", "later-12", "one"), true);
+    assert.equal(first.isPromptSuggestionDismissed("session-1", "later-11", "one"), false, "old turns are forgotten");
   } finally {
     if (prior) Object.defineProperty(globalThis, "localStorage", prior);
     else Reflect.deleteProperty(globalThis, "localStorage");

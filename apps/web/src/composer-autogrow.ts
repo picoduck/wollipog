@@ -33,3 +33,26 @@ export function resizeComposerToContent(el: ComposerAutoGrowElement): void {
   el.style.height = `${el.scrollHeight}px`;
   if (box) box.style.height = previousBoxHeight;
 }
+
+/**
+ * Lays out a suggested next message that has the Use button beside it (#5537). One too tall to show whole
+ * there takes the box's full width, marked `data-suggestion-wide` for the stylesheet, which moves Use to
+ * the control bar. It does so only when that shows it whole and the bar has the room; otherwise, as above
+ * an open keyboard, it stays beside Use and scrolls. The box's height is locked while both are tried, for
+ * the same reason as above.
+ */
+export function fitComposerSuggestion(box: HTMLElement, text: HTMLElement, hasUse: boolean, grow: () => void): void {
+  if (text.clientWidth === 0) return;
+  const height = box.style.height;
+  box.style.height = `${box.offsetHeight}px`;
+  const fits = (wide: boolean) => {
+    box.toggleAttribute("data-suggestion-wide", wide);
+    grow();
+    if (text.scrollHeight > parseFloat(getComputedStyle(text).maxHeight) + 1) return false;
+    const use = wide ? box.querySelector(".cbar-left > .composer-use-suggestion") : null;
+    const after = box.querySelector(".cbar-right");
+    return !use || !after || use.getBoundingClientRect().right <= after.getBoundingClientRect().left;
+  };
+  if (!fits(false) && hasUse && !fits(true)) fits(false);
+  box.style.height = height;
+}
