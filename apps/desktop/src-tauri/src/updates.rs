@@ -341,8 +341,10 @@ struct PendingUpdate {
 pub(crate) struct DesktopUpdater {
     last_check: Mutex<Option<UpdateCheck>>,
     last_download: Mutex<Option<DownloadResult>>,
-    /// A channel change cannot race a check, download, or held install.
-    operation: tokio::sync::Mutex<()>,
+    /// Checks share the channel. Installation and channel changes require exclusive access.
+    operation: tokio::sync::RwLock<()>,
+    /// Publish manifest results in request order without holding up a check for a package transfer.
+    manifest: tokio::sync::Mutex<()>,
     cancel_background: tokio::sync::Notify,
     /// Held for a whole install attempt so two clicks cannot download or install twice.
     pending: tokio::sync::Mutex<Option<PendingUpdate>>,
@@ -362,10 +364,14 @@ pub(crate) struct DesktopUpdater {
 }
 
 impl DesktopUpdater {
-    async fn foreground(&self) -> tokio::sync::MutexGuard<'_, ()> {
+    async fn manual_check(&self) -> tokio::sync::RwLockReadGuard<'_, ()> {
+        self.operation.read().await
+    }
+
+    async fn foreground(&self) -> tokio::sync::RwLockWriteGuard<'_, ()> {
         // Queue before signalling so another background check cannot get ahead
         // of the user while a cancelled transfer is dropping its guards.
-        let lock = self.operation.lock();
+        let lock = self.operation.write();
         tokio::pin!(lock);
         if let std::task::Poll::Ready(guard) = futures_util::poll!(lock.as_mut()) {
             return guard;
@@ -376,7 +382,7 @@ impl DesktopUpdater {
 
     async fn background<T>(&self, check: impl std::future::Future<Output = T>) -> Option<T> {
         let cancelled = self.cancel_background.notified();
-        let _operation = self.operation.try_lock().ok()?;
+        let _operation = self.operation.try_read().ok()?;
         tokio::select! {
             biased;
             _ = cancelled => None,
@@ -597,20 +603,28 @@ pub(crate) async fn check_for_desktop_update(
             .await
             .unwrap_or(Ok(None));
     }
-    let _operation = updater.foreground().await;
+    let _operation = updater.manual_check().await;
     check_update(&app, false).await.map(Some)
 }
 
 async fn check_update(app: &tauri::AppHandle, automatic: bool) -> Result<UpdateCheck, String> {
     let updater = app.state::<DesktopUpdater>();
-    let update = fetch_update(app, if automatic { "background" } else { "manual" }).await?;
-    let check = record_check(app, update.as_ref());
+    let (update, check) = {
+        let _manifest = updater.manifest.lock().await;
+        let update = fetch_update(app, if automatic { "background" } else { "manual" }).await?;
+        let check = record_check(app, update.as_ref());
+        (update, check)
+    };
     if automatic && matches!(current_install_mode(app), InstallMode::InPlace) {
         if let Some(mut update) = update {
+            // Leave another window's transfer running. An explicit install always
+            // checks the latest manifest and same_package before using cached bytes.
+            let Ok(mut pending) = updater.pending.try_lock() else {
+                return Ok(check);
+            };
             let version = update.version.clone();
             let previous = updater.last_download.lock().unwrap().clone();
             let settings = read_settings_result(app)?;
-            let mut pending = updater.pending.lock().await;
             // Never displace an installed package, a held confirmation, or a matching
             // package. A new release can supersede an earlier automatic download.
             if may_download(&settings, &version, previous.as_ref())
@@ -972,6 +986,31 @@ fn recover_from_failed_install(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn manual_check_preserves_the_in_progress_download() {
+        let updater = DesktopUpdater::default();
+        let (started, waiting) = tokio::sync::oneshot::channel();
+        let (resume, stalled) = tokio::sync::oneshot::channel();
+        let transfer = updater.background(async {
+            let _pending = updater.pending.lock().await;
+            started.send(()).unwrap();
+            stalled.await.unwrap();
+            "verified"
+        });
+        let manual = async {
+            waiting.await.unwrap();
+            let _check = updater.manual_check().await;
+            assert!(updater.pending.try_lock().is_err());
+            resume.send(()).unwrap();
+        };
+        tokio::time::timeout(Duration::from_secs(1), async {
+            let (outcome, ()) = tokio::join!(transfer, manual);
+            assert_eq!(outcome, Some("verified"));
+        })
+        .await
+        .expect("manual check waited for the background download");
+    }
 
     #[tokio::test(start_paused = true)]
     async fn manual_operations_preempt_a_stalled_background_download() {
