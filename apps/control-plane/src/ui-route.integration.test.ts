@@ -139,12 +139,13 @@ test("missing-limit event reads page 50,000 cached events with exact continuatio
   })).status, 401);
   assert.equal((await agentRead("default-events", ownerToken, "default-events", "?after=0")).status, 200,
     "a human principal's raw HTTP request stays paged even with an untrusted actor header");
-  type Page = { events: Array<{ seq: number }>; nextAfter: number; eventEpoch: number; hasMoreCached: boolean; cacheComplete: boolean };
+  type Page = { events: Array<{ seq: number }>; nextAfter: number; eventEpoch: number; tailSeq: number; hasMoreCached: boolean; cacheComplete: boolean };
   let page = await (await read()).json() as Page;
   assert.equal(page.events.length, 200, "omission returns the established 200-event page, not the entire log");
   assert.equal(page.nextAfter, 200);
   assert.equal(page.eventEpoch, 0);
   assert.equal(page.hasMoreCached, true);
+  assert.ok(page.tailSeq > page.nextAfter, "a page says where the stored events end");
   let seen = 0;
   let pages = 0;
   for (;;) {
@@ -2108,6 +2109,7 @@ test("real /ui route advertises and acknowledges targeted bounded subscriptions"
     }],
     eventEpoch: 0,
     nextAfter: 1,
+    tailSeq: 2,
     hasMoreCached: true,
     cacheComplete: true,
   });

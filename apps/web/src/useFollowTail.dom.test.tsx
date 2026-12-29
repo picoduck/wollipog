@@ -107,14 +107,15 @@ interface HarnessProps {
   scope?: string;
   rows?: readonly { id: number }[];
   generation?: number;
+  resumeAtBottom?: boolean;
   onApi?: (api: FollowTailApi) => void;
   children?: React.ReactNode;
 }
 
-function Harness({ sessionId, revision, mode, scope = "test", rows, generation, onApi, children }: HarnessProps) {
+function Harness({ sessionId, revision, mode, scope = "test", rows, generation, resumeAtBottom, onApi, children }: HarnessProps) {
   const scrollRef = React.useRef<HTMLDivElement>(null);
   const followTail = useFollowTail({
-    scrollRef, contentRevision: revision, sessionId, persistenceScope: scope, rows, rowGeneration: generation,
+    scrollRef, contentRevision: revision, sessionId, persistenceScope: scope, rows, rowGeneration: generation, resumeAtBottom,
   });
   const initialAnchor = followTail.getInitialAnchor();
   React.useLayoutEffect(() => onApi?.(followTail));
@@ -429,6 +430,46 @@ test("follow-tail pauses on upward intent and resumes only at the actual bottom 
   assert.equal(transcript.dataset.state, "paused",
     "a bare upward scroll such as a platform scrollbar drag preserves the reading position");
 
+  await act(async () => { root.unmount(); });
+  container.remove();
+});
+
+test("the end of a partial window never resumes following, however the reader gets there (#8)", async () => {
+  const container = domWindow.document.createElement("div") as unknown as HTMLDivElement;
+  domWindow.document.body.append(container as never);
+  const root = createRoot(container);
+  let api!: FollowTailApi;
+  const render = (resumeAtBottom: boolean) => act(async () => {
+    root.render(<Harness sessionId="partial" revision={0} mode="expanded" resumeAtBottom={resumeAtBottom}
+      onApi={(next) => { api = next; }} />);
+  });
+  await render(false);
+  const transcript = container.firstElementChild as HTMLElement;
+  transcript.scrollTo = (() => {}) as typeof transcript.scrollTo;
+  const scrollToRow = (scrollTop: number) => act(async () => {
+    setScrollMetrics(transcript, { scrollTop, scrollHeight: 1_000, clientHeight: 200 });
+    transcript.dispatchEvent(new domWindow.Event("scroll", { bubbles: true }) as never);
+  });
+  await act(async () => { api.pause(); });
+  await scrollToRow(400);
+  await scrollToRow(800);
+  assert.equal(transcript.dataset.state, "paused");
+
+  await act(async () => { api.beginProgrammaticScroll("next"); });
+  await scrollToRow(400);
+  await scrollToRow(800);
+  await act(async () => {
+    await new Promise<void>((resolve) => setTimeout(resolve, FOLLOW_TAIL_PROGRAMMATIC_SCROLL_SETTLE_MS + 10));
+  });
+  assert.equal(transcript.dataset.state, "previewing", "paging down to its end does not resume either");
+
+  await act(async () => { api.follow(); });
+  assert.equal(transcript.dataset.state, "following", "Jump to Latest still does");
+  await act(async () => { api.pause(); });
+  await render(true);
+  await scrollToRow(400);
+  await scrollToRow(800);
+  assert.equal(transcript.dataset.state, "following", "a window that reaches the tail resumes as before");
   await act(async () => { root.unmount(); });
   container.remove();
 });
@@ -1025,6 +1066,35 @@ test("losing the saved logical row clears the snapshot and recovers to the live 
   assert.equal(restored.dataset.state, "following", "the dead row must not survive in the persisted snapshot");
   assert.equal(restored.dataset.anchorKey, undefined);
 
+  await act(async () => { root.unmount(); });
+  container.remove();
+});
+
+test("rows replaced on purpose take their anchor with them, without returning to the latest (#8)", async () => {
+  const container = domWindow.document.createElement("div") as unknown as HTMLDivElement;
+  domWindow.document.body.append(container as never);
+  const root = createRoot(container);
+  let api!: FollowTailApi;
+  await act(async () => {
+    root.render(<Harness sessionId="released-anchor" revision={0} mode="expanded" scope="released-anchor"
+      onApi={(next) => { api = next; }} />);
+  });
+  const transcript = container.firstElementChild as HTMLElement;
+  setScrollMetrics(transcript, { scrollTop: 300, scrollHeight: 1_000, clientHeight: 200 });
+  transcript.scrollTo = (() => {}) as typeof transcript.scrollTo;
+  const replaced = { key: "replaced-row", offset: -11 };
+  await act(async () => {
+    api.pause();
+    api.onVisibleAnchorChange(replaced);
+    api.releaseAnchor();
+  });
+  assert.equal(api.getInitialAnchor(), null);
+  await act(async () => { api.onAnchorLost(replaced); });
+  assert.equal(transcript.dataset.state, "paused");
+
+  const next = { key: "new-row", offset: 4 };
+  await act(async () => { api.onVisibleAnchorChange(next); });
+  assert.deepEqual(api.getInitialAnchor(), next, "the new rows anchor the reader as usual");
   await act(async () => { root.unmount(); });
   container.remove();
 });

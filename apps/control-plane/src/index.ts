@@ -266,6 +266,7 @@ import {
 } from "./hub.js";
 import { HistoryPreviewReader } from "./history-preview.js";
 import { registerPromptHistoryRoute } from "./prompt-history-route.js";
+import { registerPromptOutlineRoutes } from "./prompt-outline-route.js";
 import {
   buildRunnerWsUrl,
   isAllowedOrigin,
@@ -4892,6 +4893,12 @@ registerPromptHistoryRoute(app, {
   requestPrincipal: (req) => requestPrincipals.get(req) ?? requestPrincipal(req),
 });
 
+registerPromptOutlineRoutes(app, {
+  db,
+  hydrateHistory: (id) => svc.hydrateHistory(id),
+  requestPrincipal: (req) => requestPrincipals.get(req) ?? requestPrincipal(req),
+});
+
 app.get("/api/sessions/:id/retained-attachment-events", async (req, reply) => sessionContentManagement.retained(
   (req.params as {id: string}).id, req.query, reply));
 
@@ -4910,14 +4917,22 @@ ownerSessionStatus.define("GET", "/api/sessions/:id/events", async (req, reply) 
     direction?: string;
     align?: string;
     opening?: string;
+    turn?: string;
     limit?: string;
     eventEpoch?: string;
   };
   const after = Number(query.after ?? 0);
   const currentTurnOpening = query.opening === "current-turn";
-  if (query.opening !== undefined && (!currentTurnOpening ||
+  // The minimap's jump (#8): the same bounded reading window, starting at a prompt the reader chose.
+  const turnOpening = query.opening === "turn";
+  if (query.opening !== undefined && ((!currentTurnOpening && !turnOpening) ||
       query.after !== undefined || query.before !== undefined || query.direction !== undefined || query.align !== undefined)) {
-    return reply.code(400).send({ error: "opening must be current-turn with no paging cursors",
+    return reply.code(400).send({ error: "opening must be current-turn or turn with no paging cursors",
+      code: "invalid_history_page" });
+  }
+  const turn = Number(query.turn);
+  if (turnOpening ? !Number.isSafeInteger(turn) || turn < 1 : query.turn !== undefined) {
+    return reply.code(400).send({ error: "turn must be a positive integer, with opening=turn",
       code: "invalid_history_page" });
   }
   // Omission is a cache-first page, just like explicit paging. Never await whole-log hydration
@@ -5016,6 +5031,11 @@ ownerSessionStatus.define("GET", "/api/sessions/:id/events", async (req, reply) 
     !session.adopted &&
     (session.status === "queued" || session.status === "starting");
   const cacheComplete = isFreshEmptySession || (indexed ? state.complete : state.hydratedSeq >= state.tailSeq);
+  if (turnOpening) {
+    const window = db.listCachedTurnWindow(id, turn, limit);
+    if (!window) return reply.code(404).send({ error: "message not found", code: "turn_not_found" });
+    return { ...window, eventEpoch: state.eventEpoch, cacheComplete };
+  }
   if (currentTurnOpening) {
     const opening = db.listCachedCurrentTurnOpening(id, limit);
     if (!isFreshEmptySession) void svc.hydrateHistory(id);
@@ -5042,11 +5062,13 @@ ownerSessionStatus.define("GET", "/api/sessions/:id/events", async (req, reply) 
     };
   }
   const page = db.listCachedEventPage(id, after, limit);
+  const tailSeq = db.sessionEventTailSeq(id);
   void svc.hydrateHistory(id);
   return {
     events: page.events,
     eventEpoch: state.eventEpoch,
     nextAfter: page.nextAfterSeq,
+    tailSeq,
     hasMoreCached: page.hasMore,
     cacheComplete,
   };

@@ -118,14 +118,14 @@ function wheelPixelsY(event: WheelEvent, reader: HTMLElement): number {
 }
 
 /**
- * The control floats over the reader without being inside its scroller, so on its own a wheel or a
- * touch drag that starts on it has nothing to scroll (#2425). Hand that input to the reader: the
+ * The control (and the minimap, #8) floats over the reader without being inside its scroller, so on
+ * its own a wheel or a touch drag that starts on it has nothing to scroll (#2425). Hand that input to the reader: the
  * reader's listeners receive the same wheel and touch pointer events they would have received
  * beside the control, so following pauses and resumes and earlier activity loads exactly as it
  * does there, and the reader then scrolls by the input's distance. Clicks, taps and keys still
  * belong to the control.
  */
-function useScrollPassThrough(
+export function useScrollPassThrough(
   anchorRef: RefObject<HTMLElement | null>,
   readerRef: RefObject<HTMLElement | null>,
 ): void {

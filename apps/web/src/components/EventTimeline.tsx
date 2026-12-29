@@ -705,6 +705,7 @@ export const EventTimeline = memo(function EventTimeline({
   preserveAnchor,
   anchorRecoveryPending,
   onVisibleAnchorChange,
+  onVisibleSeqChange,
   readingStateRef,
   initialDisclosure,
   onAnchorLost,
@@ -749,6 +750,8 @@ export const EventTimeline = memo(function EventTimeline({
   preserveAnchor?: boolean;
   anchorRecoveryPending?: boolean;
   onVisibleAnchorChange?: (anchor: VirtualScrollAnchor) => void;
+  /** The events that created the first and last row on screen; must be identity-stable. */
+  onVisibleSeqChange?: (firstSeq: number, lastSeq: number) => void;
   readingStateRef?: { current: TimelineReadingState | null };
   initialDisclosure?: ReadonlyMap<string, boolean>;
   onAnchorLost?: (anchor: VirtualScrollAnchor) => void;
@@ -818,6 +821,7 @@ export const EventTimeline = memo(function EventTimeline({
       preserveAnchor={preserveAnchor}
       anchorRecoveryPending={anchorRecoveryPending}
       onVisibleAnchorChange={onVisibleAnchorChange}
+      onVisibleSeqChange={onVisibleSeqChange}
       readingStateRef={readingStateRef}
       initialDisclosure={initialDisclosure}
       onAnchorLost={onAnchorLost}
@@ -842,6 +846,12 @@ export const EventTimeline = memo(function EventTimeline({
   );
 });
 
+/** The event that created a row. A finished group reports its first step. */
+export function timelineRowSource(row: TimelineRenderRow): number | undefined {
+  return row.kind === "item" ? (row.attempts?.[0] ?? row.item).id
+    : row.kind === "work_summary" ? row.firstItemId : row.tool.id;
+}
+
 function EventTimelineBody({
   items,
   onRewind,
@@ -859,6 +869,7 @@ function EventTimelineBody({
   preserveAnchor,
   anchorRecoveryPending,
   onVisibleAnchorChange,
+  onVisibleSeqChange,
   readingStateRef,
   initialDisclosure,
   onAnchorLost,
@@ -889,6 +900,8 @@ function EventTimelineBody({
   preserveAnchor?: boolean;
   anchorRecoveryPending?: boolean;
   onVisibleAnchorChange?: (anchor: VirtualScrollAnchor) => void;
+  /** The events that created the first and last row on screen; must be identity-stable. */
+  onVisibleSeqChange?: (firstSeq: number, lastSeq: number) => void;
   readingStateRef?: { current: TimelineReadingState | null };
   initialDisclosure?: ReadonlyMap<string, boolean>;
   onAnchorLost?: (anchor: VirtualScrollAnchor) => void;
@@ -1136,6 +1149,11 @@ function EventTimelineBody({
       </WorkRule>
     );
   };
+  const reportVisibleRows = useCallback((startIndex: number, endIndex: number) => {
+    const first = rows[startIndex], last = rows[endIndex];
+    const firstSeq = first && timelineRowSource(first), lastSeq = last && timelineRowSource(last);
+    if (firstSeq !== undefined && lastSeq !== undefined) onVisibleSeqChange?.(firstSeq, lastSeq);
+  }, [onVisibleSeqChange, rows]);
   const timeline = scrollRef ? (
     <MeasuredVirtualList
       items={rows}
@@ -1155,6 +1173,7 @@ function EventTimelineBody({
       preserveAnchor={preserveAnchor}
       anchorRecoveryPending={anchorRecoveryPending}
       onVisibleAnchorChange={onVisibleAnchorChange}
+      onVisibleRangeChange={onVisibleSeqChange ? reportVisibleRows : undefined}
       onAnchorLost={onAnchorLost}
       revealRequest={virtualRevealRequest}
       onRevealHandled={onRevealHandled}
