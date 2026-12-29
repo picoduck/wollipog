@@ -17824,13 +17824,15 @@ export class ControlPlaneDb {
     occurredAt: number,
     updateSessionTotals: boolean,
     knownDimensions?: UsageDimensions | null,
+    /** When it was spent, where that is known to be earlier than `occurredAt`. */
+    spentAt = occurredAt,
   ): void {
     if (amount.inputTokens === 0 && amount.outputTokens === 0 && amount.costMicrousd === 0 &&
         amount.providerReportedRecords === 0 && amount.modelPricedRecords === 0 && amount.unpricedRecords === 0) return;
     const dimensions = knownDimensions === undefined ? this.usageDimensions(sessionId) : knownDimensions;
     if (!dimensions) return; // Missing ownership fails closed rather than leaking into a global row.
     this.ensureUsageRetentionPolicy(dimensions.scope.organizationId, occurredAt);
-    const bucketTs = Math.floor(Math.max(0, occurredAt) / 3_600_000) * 3_600_000;
+    const bucketTs = Math.floor(Math.max(0, spentAt) / 3_600_000) * 3_600_000;
     const ownerId = dimensions.scope.owner.kind === "organization"
       ? dimensions.scope.owner.organizationId
       : dimensions.scope.owner.kind === "user" ? dimensions.scope.owner.userId : dimensions.scope.owner.teamId;
@@ -17988,10 +17990,6 @@ export class ControlPlaneDb {
     source?: { historyEpoch: number | null; runnerSeq: number },
     eventId?: number,
   ): void {
-    // A suggested follow-up is reported with the next turn but belongs to the hour it ran in (#5539).
-    if (payload.kind === "token_usage" && payload.promptSuggestion && Number.isSafeInteger(payload.promptSuggestion.at)) {
-      occurredAt = Math.min(occurredAt, Math.max(0, payload.promptSuggestion.at));
-    }
     // Before any coverage check: a snapshot may already have accrued this record's cost, and a
     // hydrated history that arrives afterwards must still be flagged (#4069).
     if (eventId !== undefined && payload.kind === "token_usage" && payload.claudeUsageCheckpoint?.accountingScope === "process") {
@@ -18098,6 +18096,9 @@ export class ControlPlaneDb {
       const combinedRemainder = (remainderRow?.cost_remainder_picousd ?? 0) + cost.remainderPicousd;
       const carryMicrousd = Math.round(combinedRemainder / 1_000_000);
       const counted = hasTokens || reported !== null || payload.accountingIncomplete === true;
+      // A suggested follow-up is reported with the next turn but was spent in an earlier hour (#5539).
+      const spentAt = Number.isSafeInteger(payload.promptSuggestion?.at)
+        ? Math.min(occurredAt, Math.max(0, payload.promptSuggestion!.at)) : occurredAt;
       this.recordUsageDeltaInTransaction(sessionId, {
         inputTokens,
         costMicrousd: cost.microusd + carryMicrousd,
@@ -18108,7 +18109,7 @@ export class ControlPlaneDb {
         modelPricedRecords: counted && priced.costSource === "modelPriced" ? 1 : 0,
         // A suggested follow-up without a rate counts its tokens only: it never blocks a budget (#5539).
         unpricedRecords: counted && priced.costSource === "unpriced" && !payload.promptSuggestion ? 1 : 0,
-      }, occurredAt, true, dimensions);
+      }, occurredAt, true, dimensions, spentAt);
       const ratePriced = ratePricedUsageRecord(payload);
       if (ratePriced) this.countRatePricedUsageInTransaction(sessionId, ratePriced, occurredAt);
       if (eventId !== undefined && dimensions?.driver === "claude-code" && counted && priced.costSource === "providerReported") {

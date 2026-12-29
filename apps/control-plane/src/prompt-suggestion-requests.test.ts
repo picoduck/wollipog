@@ -306,6 +306,7 @@ test("a suggestion made yesterday and reported today counts toward yesterday's b
   try {
     h.db.updateSessionStatus("s", "running", NOW);
     h.svc.onSessionEvent("s", suggestion({ promptSuggestion: { at: Date.now() - 86_400_000 } }));
+    assert.ok(h.db.getSession("s")!.updatedAt >= NOW, "the session itself changed now");
     h.svc.onSessionEvent("s", { kind: "token_usage", model: "rated", inputTokens: 1, outputTokens: 0 });
     const session = h.db.getSession("s")!;
     assert.deepEqual([session.costUsd, session.pendingApproval], [1.001, null]);

@@ -640,14 +640,15 @@ asks("a reconnect repeats no offer while the provider's background check is stil
   assert.deepEqual([h.manager.republishPromptSuggestion(ID), h.ready()], [null, []], "the work it found holds the turn back");
 });
 
-asks("usage waits for a control plane that knows the mark", async (h) => {
+asks("a session that ends while disconnected records its last usage once, and an older control plane never gets it", async (h) => {
   await h.finish(); await h.allow();
   h.asked[0]!.answer(answered());
   await h.settled();
-  h.internals.controlPlaneProtocolVersion = () => RUNNER_CAPABILITY_MIN_PROTOCOL.promptSuggestionRequests - 1;
-  await h.finish("second");
-  assert.deepEqual([h.usage(), h.store.readMeta(ID)!.tokensIn, h.store.readMeta(ID)!.promptSuggestionUsage!.length], [[], 0, 1]);
-  h.internals.controlPlaneProtocolVersion = () => PROTOCOL_VERSION;
-  await h.begin("third");
-  assert.equal(h.usage().length, 1);
+  h.internals.controlPlaneProtocolVersion = () => null;
+  await h.manager.stop(ID);
+  await h.until(() => h.store.readMeta(ID)!.status === "stopped", "the session stops");
+  const stored = (version: number) => h.store.readEventsForProtocol(ID, 0, version)
+    .filter(({ payload }) => payload.kind === "token_usage").length;
+  assert.deepEqual([stored(PROTOCOL_VERSION), stored(RUNNER_CAPABILITY_MIN_PROTOCOL.promptSuggestionRequests - 1)], [1, 0]);
+  assert.deepEqual([h.store.readMeta(ID)!.tokensIn, h.store.readMeta(ID)!.promptSuggestionUsage], [1_000, undefined]);
 });

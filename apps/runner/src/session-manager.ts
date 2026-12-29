@@ -15325,8 +15325,7 @@ export class SessionManager {
 
   private reportSuggestionUsage(sessionId: string): void {
     const waiting = this.store.readMeta(sessionId)?.promptSuggestionUsage;
-    // An older control plane would count it as a turn's, so it stays here until one that knows the mark.
-    if (!waiting?.length || !runnerSupportsProtocol(this.controlPlaneProtocolVersion(), "promptSuggestionRequests")) return;
+    if (!waiting?.length) return;
     // Taken off first: a crash between the two loses a small record rather than counting it twice.
     this.store.patchMeta(sessionId, { promptSuggestionUsage: undefined });
     this.store.flush(sessionId);

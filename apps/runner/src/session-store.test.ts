@@ -614,32 +614,35 @@ test("the projection-count encoding fences every prior one-policy wire generatio
     const previous = store.snapshots(170)[0]!;
     const lastFiveVariant = store.snapshots(203)[0]!;
     const lastSixVariant = store.snapshots(215)[0]!;
+    const lastSevenVariant = store.snapshots(447)[0]!;
     const current = store.snapshots(CURRENT_PEER)[0]!;
 
     // Before v130 the one-policy encoding at local epoch zero was 1 for v86 and 0 for every
     // v87+ peer. Before v148 the three-variant encoding used offset 2, before v171 the
-    // four-variant encoding used offset 5, before v204 the five-variant encoding used offset 9, and
-    // before v216 the six-variant encoding used offset 14.
+    // four-variant encoding used offset 5, before v204 the five-variant encoding used offset 9,
+    // before v216 the six-variant encoding used offset 14, and before v448 the seven-variant encoding
+    // used offset 20.
     // The advanced offset makes every current projection larger than each predecessor at the same
     // local epoch, so every control plane resyncs when the runner upgrades even if its protocol
     // changes at the same time.
     assert.notEqual(legacy.historyEpoch, 1);
     assert.notEqual(intermediate.historyEpoch, 0);
-    assert.equal(legacy.historyEpoch, 26);
-    assert.equal(intermediate.historyEpoch, 25);
-    assert.equal(recent.historyEpoch, 24);
-    assert.equal(previous.historyEpoch, 23);
-    assert.equal(lastFiveVariant.historyEpoch, 22);
-    assert.equal(lastSixVariant.historyEpoch, 21);
-
-    assert.equal(current.historyEpoch, 20);
+    assert.equal(legacy.historyEpoch, 34);
+    assert.equal(intermediate.historyEpoch, 33);
+    assert.equal(recent.historyEpoch, 32);
+    assert.equal(previous.historyEpoch, 31);
+    assert.equal(lastFiveVariant.historyEpoch, 30);
+    assert.equal(lastSixVariant.historyEpoch, 29);
+    assert.equal(lastSevenVariant.historyEpoch, 28);
+    assert.equal(current.historyEpoch, 27);
     for (let localEpoch = 0; localEpoch < 8; localEpoch++) {
       const retiredFormatMaximum = localEpoch * 2 + 1;
       const precedingFormatMaximum = 2 + localEpoch * 3 + 2;
       const previousFormatMaximum = 5 + localEpoch * 4 + 3;
       const fiveVariantFormatMaximum = 9 + localEpoch * 5 + 4;
       const sixVariantFormatMaximum = 14 + localEpoch * 6 + 5;
-      for (const peer of [86, 129, 147, 170, 203, 214, 215, CURRENT_PEER]) {
+      const sevenVariantFormatMaximum = 20 + localEpoch * 7 + 6;
+      for (const peer of [86, 129, 147, 170, 203, 214, 215, 447, CURRENT_PEER]) {
         assert.ok(store.projectedHistoryEpoch(localEpoch, peer) > retiredFormatMaximum,
           `v${peer} local epoch ${localEpoch} sorts above the retired encoding`);
         assert.ok(store.projectedHistoryEpoch(localEpoch, peer) > precedingFormatMaximum,
@@ -650,6 +653,8 @@ test("the projection-count encoding fences every prior one-policy wire generatio
           `v${peer} local epoch ${localEpoch} sorts above the preceding five-variant encoding`);
         assert.ok(store.projectedHistoryEpoch(localEpoch, peer) > sixVariantFormatMaximum,
           `v${peer} local epoch ${localEpoch} sorts above the preceding six-variant encoding`);
+        assert.ok(store.projectedHistoryEpoch(localEpoch, peer) > sevenVariantFormatMaximum,
+          `v${peer} local epoch ${localEpoch} sorts above the preceding seven-variant encoding`);
       }
     }
 
