@@ -11107,6 +11107,11 @@ export interface StartSessionMessage {
 }
 
 export const OWNER_CONFIRMATION_NOTICE_PREFIX = "[Wollipog Owner Confirmation]";
+/** How a notice recorded without a prompt origin begins. Text that has only the prefix
+ * is a person's own. */
+export const LEGACY_OWNER_CONFIRMATION_OPENINGS: readonly string[] = [
+  'Your owner approved "', 'Your owner denied "', 'Your request for "',
+].map((opening) => `${OWNER_CONFIRMATION_NOTICE_PREFIX} ${opening}`);
 
 /** Display metadata for a prompt authored by Wollipog, never input to the provider. */
 export type WollipogPromptOrigin =
@@ -13933,13 +13938,41 @@ export interface SessionPromptHistoryPage {
   cacheComplete: boolean;
 }
 
+/** One message the person typed, as the transcript minimap lists it (#8). */
+export interface SessionPromptOutlineEntry {
+  seq: number;
+  /** One line, clipped. Empty for a message that carried only attachments. */
+  text: string;
+}
+
+export interface SessionPromptOutline {
+  /** Oldest first. Prompts Wollipog sent on its own are left out. */
+  prompts: SessionPromptOutlineEntry[];
+  /** Older prompts exist beyond the outline's bound. */
+  truncated: boolean;
+  eventEpoch: number;
+  cacheComplete: boolean;
+}
+
+export interface SessionPromptReply {
+  seq: number;
+  eventEpoch: number;
+  /** The start of the turn's last top-level reply, as Markdown; null when it has none. */
+  reply: string | null;
+  /** The turn is over and all of it is stored, so the reply will not change. */
+  final: boolean;
+  /** The turn is the one the session is working on, so any reply so far is not its answer. */
+  running: boolean;
+}
+
 export interface SessionEventsResponse {
   events: SessionEvent[];
   /** Opt-in current-turn opening: the visible prefix starts here, never at the tail. Zero means
    * the cache is empty. An absent semantic anchor is reported by turnAligned=false. */
   turnStartSeq?: number;
-  /** Point-in-time cached tail. A prefix is incomplete while hasMoreLater is true, even when
-   * cacheComplete proves that the server has finished hydrating its cache. */
+  /** Point-in-time cached tail of an opening or forward read. A prefix is incomplete while
+   * hasMoreLater is true, even when cacheComplete proves that the server has finished hydrating its
+   * cache. Absent on forward reads of older control planes. */
   tailSeq?: number;
   hasMoreLater?: boolean;
   /** CP-owned replacement generation for stale-page rejection. Absent on legacy control planes. */

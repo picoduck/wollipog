@@ -862,7 +862,8 @@ extending the settled one-bar session chrome app-wide.
 - The session bar's two menus (#2161) use the shared `Menu` with no section labels. Share holds
   Share Transcript…, Copy Session Link, a separator, Export as Markdown and Export as JSON, each
   with a 16px icon and a second line, then one note about redaction. More Actions groups, each
-  after a separator: the folded project items (compact tier and phones), then Rename…, the
+  after a separator: the folded project items (compact tier and phones), then Your Messages…
+  (§4.13), Rename…, the
   reminder item (never on an archived session), Dismiss Reminder, Fork Conversation… and
   Switch Account…, then Reprocess Transcript and Sign Out of Agent…, then the archive item and
   Restart Session, and last the red Retry Stop, Stop Session… and Delete Session…. Fork lives
@@ -1386,6 +1387,30 @@ slot (§13.2, #2861), never as sentences between its filter and its list.
   keeps the count, neutral with a hollow dot.
 
 ---
+
+### 4.13 Transcript Minimap
+
+`components/TranscriptMinimap.tsx` (#8): one 2px mark per message the person typed, for the whole
+session, loaded or not. Messages Wollipog sent get no mark.
+
+- **Place:** the gutter left of the reading column, inside the reader and outside its scroller. It
+  shows only where that gutter is empty (a reading column of 972px or more) and the pointer is fine.
+  Everywhere, **Your Messages…** in More Actions lists the same messages in a dialog.
+- **Marks** are 8px apart, closer in a long session, and never closer than 5px: past that,
+  neighbouring messages share a mark and the pointer still reaches each one. Marks are
+  `--text-faint` and short; those of the turns on screen are `--text` and longer; the mark pointed
+  at is `--accent` and full width.
+- **Preview:** pointing at a mark, or focusing the rail, shows a 320px card with the message on one
+  line and the turn's final reply on up to three, as plain text. A running turn says "Still Running"
+  and one without a reply says "No Reply". The card never takes the pointer.
+- **Going there:** a click, Enter or Space pauses following and puts the message in the reader's
+  upper third. One that is not loaded replaces the loaded rows with those from it on; earlier and
+  later activity then load as the reader nears either end, and Jump to Latest returns.
+- **Keyboard:** the rail is a vertical slider named "Your Messages", and the reply of the message it
+  moves to is announced politely. Up and Down move one message,
+  Page Up and Page Down ten, Home and End to the ends; Escape closes the preview.
+- **Cost:** scrolling sets attributes on marks and renders nothing; a reply is read after an 80ms
+  pause, again every two seconds while its preview stays open, and kept once its turn is over.
 
 ## 5. Lists, Rows and Cards
 
