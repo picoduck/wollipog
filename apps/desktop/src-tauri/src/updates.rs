@@ -283,6 +283,8 @@ pub(crate) struct DesktopUpdateStatus {
     reviewed_install: bool,
     install: InstallMode,
     automatic_checks: bool,
+    automatic_downloads: bool,
+    last_download: Option<DownloadResult>,
     prerelease_updates: bool,
     checks_allowed: bool,
     releases_url: &'static str,
@@ -307,7 +309,26 @@ pub(crate) enum InstallOutcome {
     Restarting,
 }
 
-/// A verified package waiting for the user to confirm past a work-in-flight warning.
+#[derive(Clone, Serialize)]
+struct DownloadResult {
+    version: String,
+    at: i64,
+    failures: u8,
+}
+
+fn may_download(
+    settings: &DesktopSettings,
+    version: &str,
+    previous: Option<&DownloadResult>,
+) -> bool {
+    settings.automatic_update_checks
+        && settings.automatic_downloads
+        && !settings.prerelease_updates
+        && semver::Version::parse(version).is_ok_and(|v| v.pre.is_empty())
+        && !previous.is_some_and(|p| p.version == version && p.failures >= 3)
+}
+
+/// A verified package waiting for manual installation or confirmation.
 struct PendingUpdate {
     update: Update,
     bytes: Vec<u8>,
@@ -319,6 +340,7 @@ struct PendingUpdate {
 #[derive(Default)]
 pub(crate) struct DesktopUpdater {
     last_check: Mutex<Option<UpdateCheck>>,
+    last_download: Mutex<Option<DownloadResult>>,
     /// A channel change cannot race a check, download, or held install.
     operation: tokio::sync::Mutex<()>,
     /// Held for a whole install attempt so two clicks cannot download or install twice.
@@ -512,6 +534,13 @@ pub(crate) fn desktop_update_status(app: tauri::AppHandle) -> DesktopUpdateStatu
         reviewed_install: true,
         install: current_install_mode(&app),
         automatic_checks: read_settings(&app).automatic_update_checks,
+        automatic_downloads: read_settings(&app).automatic_downloads,
+        last_download: app
+            .state::<DesktopUpdater>()
+            .last_download
+            .lock()
+            .unwrap()
+            .clone(),
         prerelease_updates: read_settings(&app).prerelease_updates,
         checks_allowed: update_checks_allowed(),
         releases_url: RELEASES_URL,
@@ -547,7 +576,86 @@ pub(crate) async fn check_for_desktop_update(
         },
     )
     .await?;
-    Ok(Some(record_check(&app, update.as_ref())))
+    let check = record_check(&app, update.as_ref());
+    if automatic.unwrap_or(false) && matches!(current_install_mode(&app), InstallMode::InPlace) {
+        if let Some(mut update) = update {
+            let version = update.version.clone();
+            let previous = updater.last_download.lock().unwrap().clone();
+            let settings = read_settings_result(&app)?;
+            let mut pending = updater.pending.lock().await;
+            // Never displace an installed package, a held confirmation, or a matching
+            // package. A new release can supersede an earlier automatic download.
+            if may_download(&settings, &version, previous.as_ref())
+                && update_checks_allowed()
+                && update
+                    .download_url
+                    .as_str()
+                    .starts_with(&format!("{RELEASES_URL}/download/v{version}/"))
+                && !updater.confirmation_requested.load(Ordering::Relaxed)
+                && !pending
+                    .as_ref()
+                    .is_some_and(|held| held.installed || same_package(&held.update, &update))
+            {
+                update.timeout = Some(DOWNLOAD_TIMEOUT);
+                let failures = match update.download(|_, _| {}, || {}).await {
+                    Ok(bytes) => {
+                        if !may_download(&read_settings_result(&app)?, &version, previous.as_ref())
+                            || !update_checks_allowed()
+                        {
+                            return Ok(Some(check));
+                        }
+                        *pending = Some(PendingUpdate {
+                            update,
+                            bytes,
+                            installed: false,
+                        });
+                        0
+                    }
+                    Err(_) => previous
+                        .filter(|p| p.version == version)
+                        .map_or(1, |p| p.failures + 1),
+                };
+                *updater.last_download.lock().unwrap() = Some(DownloadResult {
+                    version,
+                    at: now_millis(),
+                    failures,
+                });
+            }
+        }
+    }
+    Ok(Some(check))
+}
+
+fn same_package(held: &Update, update: &Update) -> bool {
+    held.version == update.version
+        && held.signature == update.signature
+        && held.download_url == update.download_url
+}
+
+#[tauri::command]
+pub(crate) async fn set_automatic_downloads(
+    app: tauri::AppHandle,
+    registry: tauri::State<'_, InstanceRegistryState>,
+    enabled: bool,
+) -> Result<DesktopUpdateStatus, String> {
+    let _guard = registry.0.lock().await;
+    let previous = read_settings_result(&app)?;
+    if enabled
+        && (!update_checks_allowed()
+            || !previous.automatic_update_checks
+            || previous.prerelease_updates
+            || !matches!(current_install_mode(&app), InstallMode::InPlace))
+    {
+        return Err("Enable stable checks on an updatable desktop installation first.".into());
+    }
+    write_settings(
+        &app,
+        DesktopSettings {
+            automatic_downloads: enabled,
+            ..previous
+        },
+    )?;
+    Ok(desktop_update_status(app))
 }
 
 #[tauri::command]
@@ -572,6 +680,7 @@ pub(crate) async fn set_prerelease_updates(
             &task_app,
             DesktopSettings {
                 prerelease_updates: enabled,
+                automatic_downloads: false,
                 ..previous
             },
         )
@@ -608,6 +717,7 @@ pub(crate) async fn set_automatic_update_checks(
             &task_app,
             DesktopSettings {
                 automatic_update_checks: enabled,
+                automatic_downloads: enabled && previous.automatic_downloads,
                 ..previous
             },
         )?;
@@ -720,7 +830,7 @@ pub(crate) async fn install_desktop_update(
         }
         let reusable = pending
             .as_ref()
-            .is_some_and(|held| held.update.version == update.version);
+            .is_some_and(|held| same_package(&held.update, &update));
         if !reusable {
             // The plugin verifies the signature against the compiled-in key, and the signed version
             // against the announced one, before it returns any bytes.
@@ -823,6 +933,27 @@ fn recover_from_failed_install(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn background_download_requires_opt_in_stable_checks_and_bounded_failures() {
+        let mut settings = DesktopSettings::default();
+        assert!(!may_download(&settings, "1.2.3", None));
+        settings.automatic_downloads = true;
+        assert!(may_download(&settings, "1.2.3", None));
+        assert!(!may_download(&settings, "1.2.3-rc.1", None));
+        let failed = DownloadResult {
+            version: "1.2.3".into(),
+            at: 0,
+            failures: 3,
+        };
+        assert!(!may_download(&settings, "1.2.3", Some(&failed)));
+        assert!(may_download(&settings, "1.2.4", Some(&failed)));
+        settings.prerelease_updates = true;
+        assert!(!may_download(&settings, "1.2.4", None));
+        settings.prerelease_updates = false;
+        settings.automatic_update_checks = false;
+        assert!(!may_download(&settings, "1.2.4", None));
+    }
 
     #[test]
     fn reviewed_installs_require_the_same_channel_and_release() {

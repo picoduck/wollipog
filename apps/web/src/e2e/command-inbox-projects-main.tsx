@@ -57,7 +57,7 @@ import {
   type QueuedPromptEditRecovery,
 } from "../queued-edit-recovery.js";
 import { scopeAudienceContainedForIdentity } from "../access-scopes.js";
-import { updateMachines } from "./update-machines.js";
+import { fixturePolicies, updateMachines } from "./update-machines.js";
 import { api, ApiError, type ApiClient } from "../api.js";
 import { heldHandoff, heldQuestion } from "./question-classification-fixture.js";
 import { ApiProvider } from "../api-context.js";
@@ -2497,6 +2497,7 @@ const listNoticeSkills = ["orchestrate-issues", "using-wollipog"].map((name) => 
 const client = {
   ...api,
   ...(FIXTURE_QUERY.has("updates") ? {
+    ...fixturePolicies(runner),
     instanceInfo: async () => ({ service: CONTROL_PLANE_SERVICE, instanceId: "local", displayName: "Studio",
       apiVersion: 1 as const, appVersion: "0.29.0", capabilities: [] }),
     rediscover: async (id: string) => {

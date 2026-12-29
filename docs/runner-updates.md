@@ -20,6 +20,44 @@ on their previously verified builds. If those builds cannot be verified, check C
 restarting. After restart, review SSH runner builds again on the updated server. An explicit
 reconnect from Connections also allows a Machine to take the server's current build.
 
+## Automatic Updates
+
+Open **Updates → Automatic Updates**. Every installation starts on **Notify Only**.
+Choose **Configure** for a single Machine and installation. An owner or administrator of
+the personal organization with management access to that Machine can make this choice.
+The server remembers each choice separately, even when the dashboard is closed.
+
+| Installation | Optional policy | What happens |
+| --- | --- | --- |
+| Updatable desktop app with stable background checks enabled | **Download Automatically** | This device holds the signed package in memory until you review it or quit. Installation and restart still require approval. The bundled server and runner update with the app. |
+| Managed SSH runner with a known platform and deployed build | **Download Automatically** | The server prepares its matching runner release in the release cache and requires a publisher digest. Review the build in **Choose Updates** before deployment. Nothing connects over SSH or restarts during preparation. |
+| [Operator-approved Claude Code or Codex](#operator-approved-harness-releases) on protocol 449 or later | **Update When Idle** | The runner verifies the two staged files and switches the dedicated launcher. The previous executable stays available. |
+
+Server deployments, externally managed installations and pinned releases stay under
+manual control. Ordinary vendor and npm releases and Antigravity still need the
+checks and approvals under **Choose Updates** or **Connections**. A published release
+alone cannot establish compatibility. Stage only independently verified releases and
+reserve each dedicated launcher for Wollipog. It cannot detect independent processes.
+
+**Stabilization Period** defaults to 24 hours. Enter 0 through 720 whole hours. The
+wait starts when the server first observes the exact offer after consent and starts
+again when the offer or setting changes. The server checks about once a minute. Work,
+pending decisions and live providers defer installation. Immediately before switching,
+the server rechecks consent, access, work and the offer. The runner checks the connection,
+its local work, the pin and both files again. No automatic policy forces a restart.
+
+Choose **Notify Only** to withdraw one permission. **Exclude** clears every automatic
+policy for that Machine. **Include** leaves them off. A switch already authorized can
+finish. Loss of the approving administrator's access or removal of their paired device
+requires a new opt-in when detected.
+
+Use **Activity** to inspect the latest 50 entries per Machine and the current desktop
+launch's latest download attempt. A verified switch records the previous and installed
+versions and completion time quietly. The server retries a failed check after one hour
+and then two hours. After three failures, inspect the source and permissions and review
+manually. For **Unverified**, rediscover the installation in **Connections** and check
+the version before proceeding. The server will not automatically repeat that offer.
+
 ## Check individual harness installations
 
 Agent Harness updates are separate from runner updates. Protocol v175 reports each discovered
@@ -423,10 +461,11 @@ Every SSH-managed machine card exposes **Update runner**
 (`POST /api/boxes/:id/update-runner`). It:
 
 1. Detects the machine's current platform instead of trusting stale saved metadata.
-2. Resolves and hashes the dashboard's exact candidate for that platform, **bypassing only the
-   managed download cache**:
-   `$WOLLIPOG_RUNNER_BIN_DIR` → `apps/runner/dist-bin` (explicit development overrides) → re-download
-   from the **exact release embedded in this packaged control plane**. The release workflow injects
+2. Resolves and hashes the dashboard's exact candidate for that platform.
+   It checks `$WOLLIPOG_RUNNER_BIN_DIR` and `apps/runner/dist-bin` (explicit development overrides)
+   before downloading from the **exact release embedded in this packaged control plane**.
+   A build prepared by **Download Automatically** can skip the transfer only if fresh publisher
+   metadata and a new hash of the cached file both match the prepared digest. The release workflow injects
    that tag (normally `v<app-version>`; manual test releases inject their unique test tag).
    Each location is checked for `wollipog-runner-<triple>` first and the compatible
    `agent-manager-runner-<triple>` name second. A release falls back only when its metadata proves

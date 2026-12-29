@@ -862,6 +862,11 @@ CREATE TABLE IF NOT EXISTS runners (
   updated_at   INTEGER NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS automatic_updates (
+  runner_id TEXT PRIMARY KEY REFERENCES runners(runner_id) ON DELETE CASCADE,
+  state TEXT NOT NULL
+);
+
 -- User-owned Machine metadata must survive runner re-registration and also exist before an SSH
 -- box's runner first connects. Keep it outside the runner-authored registration row.
 CREATE TABLE IF NOT EXISTS machine_overrides (
@@ -11683,6 +11688,37 @@ export class ControlPlaneDb {
         "UPDATE runners SET status='offline', connected_at=NULL, last_seen=?, updated_at=? WHERE runner_id=?",
       )
       .run(now, now, runnerId);
+  }
+
+  automaticUpdateMachines(): string[] {
+    return this.stmt("SELECT runner_id FROM automatic_updates").all().map(row => String(row.runner_id));
+  }
+
+  automaticUpdateState(runnerId: string): string | null {
+    const row = this.stmt("SELECT state FROM automatic_updates WHERE runner_id=?").get(runnerId);
+    return row ? String(row.state) : null;
+  }
+
+  saveAutomaticUpdateState(runnerId: string, state: string): void {
+    this.stmt(`INSERT INTO automatic_updates(runner_id,state) VALUES(?,?)
+      ON CONFLICT(runner_id) DO UPDATE SET state=excluded.state`).run(runnerId, state);
+  }
+
+  /** Includes archived/hidden work. Avoid projecting all sessions on a background timer.
+   * A parked session can resume later; its provider, if still alive, blocks on the runner. */
+  hasAutomaticUpdateWork(id: string): boolean {
+    return !!this.stmt(`SELECT 1 WHERE
+      EXISTS (SELECT 1 FROM sessions WHERE runner_id=? AND
+        (status NOT IN ('idle','completed','failed','stopped') OR pending_approval IS NOT NULL OR
+         queue_hold IS NOT NULL OR background_work_state='provider_running' OR worktree_switch IS NOT NULL))
+      OR EXISTS (SELECT 1 FROM workflow_decisions d JOIN sessions s ON s.id=d.session_id
+        WHERE s.runner_id=? AND d.status='pending')
+      OR EXISTS (SELECT 1 FROM session_shells WHERE runner_id=? AND status!='exited')
+      OR EXISTS (SELECT 1 FROM managed_background_jobs WHERE runner_id=? AND source_present=1 AND terminal_observed_at IS NULL)
+      OR EXISTS (SELECT 1 FROM session_prompt_commands WHERE runner_id=? AND state IN ('pending','sent','accepted','queued','started'))
+      OR EXISTS (SELECT 1 FROM session_command_invocations WHERE runner_id=? AND state IN ('pending','sent','accepted','queued','started'))
+      OR EXISTS (SELECT 1 FROM automation_commands WHERE runner_id=? AND state IN ('staged','pending','sent','accepted','started'))`)
+      .get(id, id, id, id, id, id, id);
   }
 
   getRunner(runnerId: string, options?: { assumeOnline?: boolean }): RunnerView | null {

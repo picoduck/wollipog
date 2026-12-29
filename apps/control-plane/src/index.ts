@@ -199,6 +199,7 @@ import { CampaignWorkObservations } from "./campaign-work-observation.js";
 import { CampaignForgeObserver } from "./campaign-forge-observations.js";
 import { MergeClosureWatcher } from "./merge-closure-watch.js";
 import { APP_RELEASE_VERSION, RUNNER_RELEASE_TAG } from "./release-version.js";
+import { AutomaticUpdates, registerAutomaticUpdates } from "./automatic-updates.js";
 import { registerReviewedRunnerUpdate } from "./reviewed-runner-update.js";
 import { ProviderPublicationUnavailable, type PublicationObservation } from "./provider-profile-publication-store.js";
 import { readSshConfigHosts } from "./ssh-config.js";
@@ -2028,6 +2029,11 @@ app.register(async (instance) => {
         }
         break;
       }
+      case "idle_harness_update_ready": {
+        const allowed = automaticUpdates.authorize(runnerId!, msg.requestId);
+        hub.sendToRunner(runnerId!, { type: "authorize_idle_harness_update", requestId: msg.requestId, allowed });
+        break;
+      }
       case "provider_baseline_authorization": {
         const allowed = svc.authorizeProviderAuthenticationBaseline(runnerId!, msg);
         hub.sendToRunner(runnerId!, { type: "provider_baseline_authorization_result", requestId: msg.requestId, allowed });
@@ -3818,6 +3824,8 @@ app.post("/api/boxes", async (req, reply) => {
 });
 
 registerBoxLegacyAdoptionRoute(app, { db, orchestrator, requestHuman });
+const automaticUpdates = new AutomaticUpdates(db, hub, orchestrator, pendingInstallations);
+registerAutomaticUpdates(app, automaticUpdates, requestHuman);
 registerReviewedRunnerUpdate(app, { db, orchestrator, requestHuman, pendingInstallations });
 registerProviderProfileRoutes(app, { db, hub, requestHuman });
 

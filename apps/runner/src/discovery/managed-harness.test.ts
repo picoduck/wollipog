@@ -58,8 +58,25 @@ for (const harness of ["codex", "claude"]) test("activate only the exact approve
   process.env.WOLLIPOG_HARNESS_UPDATE_PINNED = harness;
   assert.equal(await updater.apply(msg, agents, idle, refresh), "stale");
   delete process.env.WOLLIPOG_HARNESS_UPDATE_PINNED;
+  assert.equal(await updater.apply(msg, agents, idle, refresh, true, async () => false), "busy");
+  let busy = false;
+  assert.equal(await updater.apply(msg, agents, () => !busy, refresh, true, async () => {
+    busy = true;
+    return true;
+  }), "busy");
+  assert.equal(await updater.apply(msg, agents, idle, refresh, true, async () => {
+    process.env.WOLLIPOG_HARNESS_UPDATE_PINNED = harness;
+    return true;
+  }), "stale");
+  delete process.env.WOLLIPOG_HARNESS_UPDATE_PINNED;
+  assert.equal(await updater.apply(msg, agents, idle, refresh, true, async () => {
+    process.env.WOLLIPOG_HARNESS_RELEASES = "[]";
+    return true;
+  }), "stale");
+  process.env.WOLLIPOG_HARNESS_RELEASES = JSON.stringify([policy]);
   assert.equal(readFileSync(path, "utf8"), from);
-  const first = updater.apply(msg, agents, idle, harness === "claude" ? async () => false : refresh);
+  const first = updater.apply(msg, agents, idle, harness === "claude" ? async () => false : refresh,
+    true, async () => true);
   assert.equal(await updater.apply(msg, agents, idle, refresh), "busy");
   assert.equal(await first, harness === "claude" ? "unverified" : "verified");
   const unsupported = await checkHarnessUpdate(harness as "codex" | "claude", binary, { kind: "native" }, to, false);
