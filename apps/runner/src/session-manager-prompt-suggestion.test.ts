@@ -450,7 +450,11 @@ function asking(overrides?: Partial<SessionMeta>) {
     return id;
   };
   return { ...h, asked, provider, ready, settled, finish,
-    usage: () => h.sent.flatMap((message) => message.type === "session_event" && message.payload.kind === "token_usage" ? [message.payload] : []),
+    /** Suggestions' usage, as reported. */
+    usage: () => h.sent.flatMap((message) => message.type === "session_event" && message.payload.kind === "token_usage" && message.payload.promptSuggestion
+      ? [message.payload] : []),
+    /** The running turn's own usage. */
+    spend: () => h.launch().callbacks.onEvent({ kind: "token_usage", inputTokens: 5, outputTokens: 1 }),
     allow: async (turnId = ready().at(-1)!.turnId) => { h.manager.requestPromptSuggestion(ID, turnId); await settled(); } };
 }
 const asks = (name: string, run: (h: ReturnType<typeof asking>, t: TestContext) => Promise<void>, overrides?: Partial<SessionMeta>) =>
@@ -487,6 +491,7 @@ asks("a new message cancels the request at once, starts without waiting for it, 
   assert.equal(abortedBeforeTheTurn, true);
   request.answer(answered());
   await h.settled();
+  h.spend();
   turn.settle("end_turn");
   await h.until(h.idle, "the second turn finishes");
   await h.settled();
@@ -576,7 +581,7 @@ asks("a request is cancelled after 30 seconds and is not retried", async (h, t) 
   assert.deepEqual([h.offers(), h.asked.length], [[], 1]);
 });
 
-asks("usage waits for the next turn, marked, and changes totals only", async (h) => {
+asks("usage waits for the next turn's own, marked, and changes totals only", async (h) => {
   await h.finish(); await h.allow();
   h.asked[0]!.answer(answered());
   await h.settled();
@@ -586,10 +591,17 @@ asks("usage waits for the next turn, marked, and changes totals only", async (h)
   assert.deepEqual(kept, { ...USAGE, id: kept!.id, at: kept!.at }, "kept durably until then");
   const at = Date.now() - 86_400_000; // the next turn starts a day later
   h.store.patchMeta(ID, { promptSuggestionUsage: [{ ...USAGE, id: "a", at }] });
-  await h.begin("second");
-  assert.deepEqual(h.usage(), [{ kind: "token_usage", ...USAGE, promptSuggestion: { id: "a", at } }]);
+  const second = await h.begin("second");
+  assert.equal(h.manager.interruptTurn(ID), "applied");
+  second.settle("cancelled");
+  await h.until(h.idle, "the second turn is interrupted before it used anything");
+  assert.deepEqual(h.usage(), [], "a budget is checked when a turn ends, and only the suggestion could have passed it");
+  await h.begin("third");
+  h.spend(); h.spend();
+  assert.deepEqual(h.store.readEvents(ID).flatMap(({ payload }) => payload.kind === "token_usage" ? [payload] : []), [
+    { kind: "token_usage", ...USAGE, promptSuggestion: { id: "a", at } }, ...Array(2).fill({ kind: "token_usage", inputTokens: 5, outputTokens: 1 })]);
   const meta = h.store.readMeta(ID)!;
-  assert.deepEqual([meta.tokensIn, meta.tokensOut, meta.promptSuggestionUsage], [0, 0, undefined], "the control plane adds it to the totals");
+  assert.deepEqual([meta.tokensIn, meta.tokensOut, meta.promptSuggestionUsage], [10, 2, undefined], "the control plane adds it to the totals");
   assert.deepEqual([meta.contextTokensUsed, meta.contextWindow, meta.turnCount], [5, 10, 3]);
 }, { contextTokensUsed: 5, contextWindow: 10, turnCount: 3 });
 
@@ -603,6 +615,7 @@ asks("a canceled request that answers in the same instant as the next one is cou
   await h.settled();
   assert.equal(h.offers().filter(Boolean).length, 1, "only the current one is offered");
   await h.begin("third");
+  h.spend();
   const usage = h.usage() as Array<{ inputTokens: number; promptSuggestion: { id: string; at: number } }>;
   assert.deepEqual(usage.map(({ inputTokens, promptSuggestion }) => [inputTokens, promptSuggestion.at]), [[USAGE.inputTokens, 1_000], [7, 1_000]]);
   assert.equal(new Set(usage.map(({ promptSuggestion }) => promptSuggestion.id)).size, 2);
@@ -619,6 +632,35 @@ asks("usage of the last suggestion is reported when the session ends, once", asy
   assert.ok(order.lastIndexOf("session_event") < order.lastIndexOf("stopped"), "before the final status");
 });
 
+asks("no further request is made while the last one's usage is unreported", async (h) => {
+  await h.finish(); await h.allow();
+  h.asked[0]!.answer(answered());
+  await h.settled();
+  assert.equal(h.offers().filter(Boolean).length, 1);
+  await h.finish("second"); // a turn that used nothing
+  assert.equal(h.ready().length, 1, "the control plane could not check its budgets against it");
+  const turn = await h.begin("third");
+  h.spend();
+  turn.settle("end_turn");
+  await h.until(h.idle, "the third turn finishes");
+  await h.settled();
+  assert.equal(h.ready().length, 2);
+});
+
+asks("usage left by a crash while the session was ending is reported at the next start, once", async (h) => {
+  h.store.patchMeta(ID, { status: "stopped", promptSuggestionUsage: [{ ...USAGE, id: "a", at: 7 }] });
+  h.store.flush(ID);
+  for (let start = 0; start < 2; start++) {
+    const reopened = new SessionStore(h.root);
+    const next = new SessionManager(() => {}, () => {}, reopened, "runner", undefined, (() => { throw new Error("no provider"); }) as never);
+    try {
+      next.reconcileStore();
+      assert.deepEqual([reopened.readMeta(ID)!.status, reopened.readMeta(ID)!.promptSuggestionUsage], ["stopped", undefined]);
+      assert.deepEqual(reopened.readEvents(ID).map(({ payload }) => payload), [{ kind: "token_usage", ...USAGE, promptSuggestion: { id: "a", at: 7 } }]);
+    } finally { next.shutdownAll(); }
+  }
+});
+
 asks("a provider's usage past the budget does not trip an idle session", async (h) => {
   await h.finish(); await h.allow();
   h.asked[0]!.answer({ ...answered(), usage: { ...USAGE, costUsd: 5 } });
@@ -626,6 +668,7 @@ asks("a provider's usage past the budget does not trip an idle session", async (
   assert.equal(h.store.readMeta(ID)!.status, "idle");
   await h.begin("second");
   const tripped = () => h.sent.some((message) => message.type === "governance_tripped");
+  h.spend();
   assert.equal(tripped(), false, "nor the next turn by itself");
   h.manager.syncPricedSessionCost(ID, 5.1, undefined, undefined, { type: "priced_session_cost", sessionId: ID, costUsd: 5.1, promptSuggestionCostUsd: 5 });
   assert.equal(tripped(), true, "that turn's own usage does, on the whole cost");
@@ -714,7 +757,8 @@ asks("usage that could not be written to the history is kept and reported later,
     if (payload.kind === "token_usage" && ++written === 2) throw new Error("disk full");
     return append(id, payload, ts);
   };
-  h.manager.prompt(ID, "second");
+  await h.begin("second");
+  h.spend();
   await h.until(() => h.store.readMeta(ID)!.status === "failed", "the session fails with its history");
   const reopened = new SessionStore(h.root);
   assert.deepEqual(reopened.readMeta(ID)!.promptSuggestionUsage, [kept[1]], "only what history holds is taken off");

@@ -301,8 +301,8 @@ export interface SessionMeta {
   /** v447 (#5536): whether the control plane last said this session may offer prompt suggestions;
    * absent, like `false`, means it may not. The suggestions themselves are never stored. */
   promptSuggestions?: boolean;
-  /** #5539: what suggestions cost since the last turn, reported when the next one starts or the session
-   * ends, so a suggestion never raises a budget card on an idle session. `at` is when it was spent. */
+  /** #5539: what suggestions cost since a turn last used anything, reported just before one next does or
+   * when the session ends, so a suggestion never raises a budget card by itself. `at` is when it was spent. */
   promptSuggestionUsage?: Array<PromptSuggestionUsage & { id: string; at: number }>;
   /** #5197: a question guidance block reached this session's provider conversation, so a resumed or
    * handed-off conversation without a block is told the earlier one no longer applies. */
@@ -5564,7 +5564,7 @@ export function providerHistoryQuarantineView(m: SessionMeta): ProviderHistoryQu
 
 /** A cost the control plane acknowledged, without what suggested follow-ups cost: it reads that from their
  * events alone, so a snapshot can never charge it again, to any control plane (#5539). */
-function withoutSuggestions(m: SessionMeta, costUsd: number): number {
+export function withoutSuggestions(m: SessionMeta, costUsd: number): number {
   return m.promptSuggestionCostUsd ? Math.max(0, costUsd - m.promptSuggestionCostUsd) : costUsd;
 }
 

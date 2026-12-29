@@ -49,6 +49,21 @@ test("nonresident queued and parked stops emit durable final budget checkpoints"
   }
 });
 
+test("a final budget checkpoint leaves suggested follow-ups to their own events (#5539)",()=>{
+  for(const [read,total] of [[false,2],[true,3]] as const) {
+    const h=harness();
+    try {
+      const usage=(costUsd:number,extra={})=>h.db.appendEvent("worker",{kind:"token_usage",inputTokens:1,costUsd,...extra},2,{accrueUsage:true});
+      usage(2);
+      if(read) usage(1,{promptSuggestion:{id:"a",at:2}});
+      h.store.patchMeta("worker",{status:"idle",costUsd:3,promptSuggestionCostUsd:1});
+      h.manager.stop("worker");
+      assert.equal(h.settle().costUsd,2);
+      assert.equal(h.db.campaignBudgets.view("root")!.actual.costUsd,total,read?"counted through its event":"a control plane that knows no such event");
+    } finally {h.cleanup();}
+  }
+});
+
 test("mid-turn stop waits for exact provider retirement and retains late durable usage",async()=>{
   const h=harness();
   try {

@@ -27189,6 +27189,7 @@ export class SessionsService {
     let eventEpoch = initial.eventEpoch;
     let trailingAsk: PendingApproval | null = null;
     let hydratedUsage = false;
+    let hydratedTotals = false;
     const limit = 200;
     const maxSerializedBytes = 32 * 1024 * 1024;
     let requestId = "";
@@ -27325,6 +27326,8 @@ export class SessionsService {
           const attribution = this.restoreQuestionPolicyAttribution(event);
           if (attribution) this.hub.sessionEvent(attribution);
         }
+        // A suggested follow-up changes the totals and gates nothing (#5539).
+        if (applied.events.some(({ payload }) => payload.kind === "token_usage")) hydratedTotals = true;
         if (applied.events.some(({ payload }) => payload.kind === "token_usage" && !payload.promptSuggestion)) hydratedUsage = true;
         if (projectedBackgroundDelivery || projectedSteering) this.hub.sessionChangedById(sessionId);
         // Each page releases its staging once applied, so a long chain holds one page at a time.
@@ -27346,8 +27349,8 @@ export class SessionsService {
         const before = this.db.getSession(sessionId);
         // A park is an attention moment, as on the live path.
         if (this.gateOnPolicy(sessionId, Date.now()) && before) this.notifyTransition(before, sessionId);
-        this.hub.sessionChangedById(sessionId);
       }
+      if (hydratedTotals) this.hub.sessionChangedById(sessionId);
     }
   }
 

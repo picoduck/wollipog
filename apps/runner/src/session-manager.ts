@@ -298,6 +298,7 @@ import {
   SessionStore,
   isAdoptedSession,
   metaToSnapshot,
+  withoutSuggestions,
   type BackgroundJobEnd,
   type BackgroundJobEndActor,
   type BackgroundJobEndReason,
@@ -8606,6 +8607,8 @@ export class SessionManager {
         this.store.patchMeta(m.sessionId, { status: "input_required" });
       } else if (terminal) {
         if (reconciled.pendingApproval) this.store.patchMeta(m.sessionId, { pendingApproval: null });
+        // The runner stopped between ending this session and reporting its last suggestions (#5539).
+        this.reportSuggestionUsage(m.sessionId);
       } else if (pendingRequests(reconciled.pendingApproval).some((request) => request.ownerToolUseId)) {
         // The parent conversation's resume coordinate cannot resume an exact child callback.
         // Preserve child questions for inspection/dismissal, but never offer parent continuation.
@@ -15245,8 +15248,11 @@ export class SessionManager {
     if (!entry.client.canRequestPromptSuggestion?.() || entry.suggestionAskedTurnId === entry.lastNormallyCompletedTurnId &&
         !entry.suggestionRequest || !runnerSupportsProtocol(this.controlPlaneProtocolVersion(), "promptSuggestionRequests")) return undefined;
     const turnId = this.suggestibleTurn(sessionId, entry);
-    if (!turnId || entry.turnStartedByPerson) return turnId;
+    if (!turnId) return undefined;
     const meta = this.store.readMeta(sessionId)!;
+    // The control plane can't check a budget against usage it has not been told about.
+    if (!entry.suggestionRequest && meta.promptSuggestionUsage?.length) return undefined;
+    if (entry.turnStartedByPerson) return turnId;
     // Work whose provider is gone never starts a turn by itself.
     const ownWork = !meta.orphanedWork && meta.backgroundWorkState !== "orphaned" &&
       (!!meta.backgroundWorkState || !!meta.pendingBackgroundTaskIds?.length ||
@@ -15319,14 +15325,15 @@ export class SessionManager {
       });
   }
 
-  /** Counts a request's usage without letting it stop an idle session: the control plane re-checks every
-   * budget whenever it hears from one, so the record waits for the next turn, or the session's end. */
+  /** Counts a request's usage without letting it stop a session: the control plane re-checks every budget
+   * when a turn ends or an idle session reports, so the record waits for usage of a turn's own, which
+   * budgets do apply to, or for the session's end. */
   private recordSuggestionUsage(sessionId: string, usage: PromptSuggestionUsage): void {
     const meta = this.store.readMeta(sessionId);
     if (!meta) return;
     this.store.patchMeta(sessionId, { promptSuggestionUsage: [...(meta.promptSuggestionUsage ?? []), { ...usage, id: randomUUID(), at: Date.now() }] });
     this.store.flush(sessionId);
-    if (meta.status !== "idle" && meta.status !== "input_required") this.reportSuggestionUsage(sessionId);
+    if (isTerminal(meta.status)) this.reportSuggestionUsage(sessionId);
   }
 
   private reportSuggestionUsage(sessionId: string): void {
@@ -24157,7 +24164,7 @@ export class SessionManager {
     dispatch: import("@wollipog/protocol").CampaignBudgetDispatch,
   ): import("@wollipog/protocol").CampaignBudgetUsageCheckpoint {
     return { generation: dispatch.generation, historyEpoch: this.snapshot(meta).historyEpoch ?? 0,
-      throughSeq: meta.seq, costUsd: meta.costUsd };
+      throughSeq: meta.seq, costUsd: withoutSuggestions(meta, meta.costUsd) };
   }
 
   /**
@@ -24418,7 +24425,7 @@ export class SessionManager {
   ): void {
     const latchedBeforeFlush = this.active.get(sessionId)?.historyIntegrityFailure;
     this.flushTextDeltas(sessionId);
-    if (status === "running" || isTerminal(status)) this.reportSuggestionUsage(sessionId);
+    if (isTerminal(status)) this.reportSuggestionUsage(sessionId);
     // A flush that latched a history failure has already published the failed status; a status
     // computed before it must not overwrite that.
     if (!latchedBeforeFlush && this.active.get(sessionId)?.historyIntegrityFailure && status !== "failed") return;
@@ -24599,6 +24606,10 @@ export class SessionManager {
     preserveAsyncQuestionOccurrence = false,
   ): ReturnType<SessionStore["appendEvent"]> | undefined {
     this.flushTextDeltas(sessionId);
+    // First, so the check this usage triggers sees both (#5539).
+    if (payload.kind === "token_usage" && !payload.promptSuggestion && (!payload.parentToolUseId || payload.independentUsage === true)) {
+      this.reportSuggestionUsage(sessionId);
+    }
     if ((payload.kind === "user_message" || payload.kind === "agent_message" ||
         payload.kind === "agent_thought" || payload.kind === "tool_call") &&
         this.store.readMeta(sessionId)?.providerUnstartedThreadId) {

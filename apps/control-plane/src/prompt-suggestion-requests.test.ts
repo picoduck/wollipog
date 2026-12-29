@@ -414,6 +414,21 @@ test("suggestions are told apart by their ids, whatever the runner's clock did",
   } finally { h.db.close(); }
 });
 
+test("reading a history that adds only a suggestion publishes the session's new total and no card", async () => {
+  const h = harness();
+  h.create("s", { costBudgetUsd: 1 });
+  try {
+    h.db.updateSessionFromSnapshot("s", { ...SNAPSHOT, status: "idle", seq: 1 }, NOW);
+    h.hub.requestFromRunner = (async (_runner: string, requestId: string) => ({ type: "session_history_page_result", requestId, sessionId: "s", ok: true,
+      events: [{ seq: 1, ts: NOW, payload: suggestion() }], page: { logEpoch: 20, throughSeq: 1, nextAfterSeq: 1, hasMore: false } })) as never;
+    const published: number[] = [];
+    const publish = h.hub.sessionChangedById.bind(h.hub);
+    h.hub.sessionChangedById = (id) => { published.push(h.db.getSession(id)!.costUsd); publish(id); };
+    await h.svc.hydrateHistory("s");
+    assert.deepEqual([published.at(-1), h.db.getSession("s")!.pendingApproval], [1, null]);
+  } finally { h.db.close(); }
+});
+
 test("a corrected session's acknowledged price names the suggestions' part too", () => {
   const h = harness();
   h.create("s");

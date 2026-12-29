@@ -1768,5 +1768,5 @@ test("a suggested follow-up's usage leaves every turn's figures as they were (#5
   const figures = (events: SessionEvent[]) => deriveTimeline(events).filter((item) => item.kind === "user_message")
     .map((item) => (item as Extract<TimelineItem, { kind: "user_message" }>).turnUsage);
   assert.deepEqual(figures([...turns.slice(0, 3), suggestion, ...turns.slice(3)]), figures(turns), "reported before the next message");
-  assert.deepEqual(figures([...turns.slice(0, 4), suggestion, ...turns.slice(4)]), figures(turns), "reported as the next turn starts");
+  assert.deepEqual(figures([...turns.slice(0, 4), suggestion, ...turns.slice(4)]), figures(turns), "reported just before the next turn's own usage");
 });
