@@ -2369,6 +2369,9 @@ export class SessionManager {
    * Antigravity's id launches without Antigravity's profile (#4901). */
   private configuredAgentIds: ReadonlySet<string> = new Set();
   antigravitySkillDigest?: (name: string) => string | undefined;
+  /** Whether the executable a launch starts takes a prompt suggestion flag, from the host's current
+   * discovery (#5538). */
+  launchSupportsPromptSuggestions?: (launch: SessionMeta) => boolean;
   setConfiguredAgentIds(ids: Iterable<string>): void {
     this.configuredAgentIds = new Set(ids);
   }
@@ -12504,6 +12507,7 @@ export class SessionManager {
           this.onProviderInitiatedTurn(sessionId, client, state, turnId);
         },
         promptSuggestionsEnabled: () => this.promptSuggestionsEnabled(sessionId),
+        promptSuggestionsSupported: () => this.launchSupportsPromptSuggestions?.(meta) === true,
         promptSuggestionTurn: () => this.promptSuggestionTurn(sessionId, client),
         onPromptSuggestion: (text, turnId) => this.onPromptSuggestion(sessionId, client, text, turnId),
         onSessionEstablished: (providerSessionId) => {

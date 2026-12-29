@@ -665,11 +665,13 @@ async function probePromptSuggestions(context: Context): Promise<void> {
   await measure("a prompt_suggestion frame with a string suggestion arrives after the second turn's result, never during a turn", documentation, async () => {
     const marker = `PROBE-${randomUUID().slice(0, 8)}`;
     const next = `PROBE-NEXT-${randomUUID().slice(0, 8)}`;
-    const suggestion = "run the unit tests again";
+    // Each turn has its own suggestion, so a late one for the first turn cannot pass as the second's.
+    const [first, second] = ["run the unit tests again", "commit the parser fix"];
     // The suggestion request extends the conversation, so only its last message tells it apart.
     const reply = (request: StubRequest) => {
       const last = JSON.stringify(messagesOf(request.body).at(-1) ?? "");
-      return text(last.includes(marker) || last.includes(next) ? "The parser is fixed and one unit test still fails." : suggestion);
+      if (last.includes(marker) || last.includes(next)) return text("The parser is fixed and one unit test still fails.");
+      return text(JSON.stringify(messagesOf(request.body)).includes(next) ? second : first);
     };
     const order: string[] = [];
     let results = 0;
@@ -683,8 +685,8 @@ async function probePromptSuggestions(context: Context): Promise<void> {
       stdin: () => [JSON.stringify(buildClaudeUserMessage(marker, []))],
       onEvent: (event, write, closeStdin) => {
         if (event.type === "prompt_suggestion") {
-          order.push(inTurn ? "suggestion during a turn" : "suggestion");
-          if (results === 2) { clearTimeout(timer); closeStdin(); }
+          order.push(inTurn ? "suggestion during a turn" : event.suggestion === second ? "second suggestion" : "suggestion");
+          if (results === 2 && event.suggestion === second) { clearTimeout(timer); closeStdin(); }
         }
         if (event.type !== "result") return;
         order.push("result");
@@ -703,7 +705,7 @@ async function probePromptSuggestions(context: Context): Promise<void> {
     const frames = result.run.events.filter((event) => event.type === "prompt_suggestion");
     expect(!order.includes("suggestion during a turn"), `order: ${order.join(", ")}`);
     for (const frame of frames) expect(typeof frame.suggestion === "string", `the frame has keys ${Object.keys(frame).sort().join(", ")} and no string suggestion`);
-    if (order.at(-1) !== "suggestion") throw new CouldNotRun(`no suggestion followed the second result (order: ${order.join(", ")}; ${result.requests.length} model requests)`);
+    if (order.at(-1) !== "second suggestion") throw new CouldNotRun(`no suggestion for the second turn followed its result (order: ${order.join(", ")}; ${result.requests.length} model requests)`);
     return `order: ${order.join(", ")}; frame keys ${Object.keys(frames[0]!).sort().join(", ")}`;
   });
 }

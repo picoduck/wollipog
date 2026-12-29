@@ -767,8 +767,6 @@ test("persistent mode reuses one process across correlated turns and keeps featu
   assert.equal(killed.length, 0, "a graceful exit cancels the kill-tree backstop");
 });
 
-const promptSuggestionCapabilities = { ...steeringCapabilities, supportsSteering: undefined, supportsPromptSuggestions: true };
-
 /** A driver whose processes the test drives, with every callback recorded. */
 function promptSuggestionHarness(options: Partial<DriverOptions> = {}, callbacks: Partial<DriverCallbacks> = {}) {
   const children: any[] = [];
@@ -778,12 +776,13 @@ function promptSuggestionHarness(options: Partial<DriverOptions> = {}, callbacks
   const suggestions: Array<[string, string]> = [];
   let idle: (() => void) | null = null;
   const driver = new ClaudeCodeDriver(
-    { ...baseOpts, capabilities: promptSuggestionCapabilities, config: { permissionMode: "acceptEdits" }, ...options },
+    { ...baseOpts, config: { permissionMode: "acceptEdits" }, ...options },
     {
       ...noopCb,
       onEvent: (event) => events.push(event),
       onStderr: (text) => stderr.push(text),
       promptSuggestionsEnabled: () => true,
+      promptSuggestionsSupported: () => true,
       promptSuggestionTurn: () => "turn",
       onPromptSuggestion: (text, turnId) => suggestions.push([text, turnId]),
       ...callbacks,
@@ -812,8 +811,10 @@ const suggestionFlags = (launch: any) => launch.args.filter((arg: string) => arg
 
 test("Claude is asked for prompt suggestions only on an eligible persistent launch", async () => {
   for (const [name, options, callbacks, expected] of [
-    ["capability and setting", {}, {}, ["--prompt-suggestions=true"]],
-    ["no capability", { capabilities: steeringCapabilities }, {}, []],
+    ["support and setting", {}, {}, ["--prompt-suggestions=true"]],
+    ["no support, whatever the saved capabilities say", { capabilities: { ...steeringCapabilities, supportsPromptSuggestions: true } },
+      { promptSuggestionsSupported: () => false }, []],
+    ["no evidence of support", {}, { promptSuggestionsSupported: undefined }, []],
     ["setting off", {}, { promptSuggestionsEnabled: () => false }, []],
     ["no setting", {}, { promptSuggestionsEnabled: undefined }, []],
     ["one-shot transport", { env: { [CLAUDE_PERSISTENT_FLAG]: "0" } }, {}, []],
@@ -845,6 +846,22 @@ test("changing the prompt suggestion setting waits for the next persistent proce
   await nextTask();
   assert.equal(h.launches.length, 2);
   assert.deepEqual(suggestionFlags(h.launches[1]), ["--prompt-suggestions=true"]);
+  h.driver.dispose();
+});
+
+test("a replacement Claude process gets the flag only if its executable still takes it", async () => {
+  let supported = true;
+  const h = promptSuggestionHarness({}, { promptSuggestionsSupported: () => supported });
+  const turn = h.driver.prompt("one");
+  await nextTask();
+  h.emit(succeeded);
+  await turn;
+  supported = false; // the CLI was downgraded while this process ran
+  h.evictIdle();
+  h.children[0].emit("close", 0);
+  void h.driver.prompt("after eviction");
+  await nextTask();
+  assert.deepEqual(h.launches.map(suggestionFlags), [["--prompt-suggestions=true"], []]);
   h.driver.dispose();
 });
 

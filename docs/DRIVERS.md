@@ -617,9 +617,12 @@ The lifetime policy is quiescence-aware and fail-safe:
   recovery attempt; another transport failure opens a per-session circuit breaker and later prompts
   use the proven one-process-per-turn `--resume` fallback.
 - **Prompt suggestions (#5538).** When discovery found `--prompt-suggestions` in the CLI's help and
-  the session may have suggestions, the persistent launch adds `--prompt-suggestions=true`. The
-  setting is read at each process start and is not part of the reuse fingerprint, so a change waits
-  for the next process. Claude then may send `{"type":"prompt_suggestion","suggestion":"…"}` after a
+  the session may have suggestions, the persistent launch adds `--prompt-suggestions=true`. Claude
+  does not start with a flag it does not know, so each process start checks that the executable is
+  still the file discovery inspected. A configured wrapper, a container or cloud target, and a CLI
+  replaced since discovery launch without the flag; the last one also asks for rediscovery. The
+  setting is read at each process start too and is not part of the reuse fingerprint, so a change
+  waits for the next process. Claude then may send `{"type":"prompt_suggestion","suggestion":"…"}` after a
   turn's `result`; it decides when, and Wollipog adds no timing rule. The driver keeps the turn id
   at the `result` and reports the suggestion for that turn. A frame during a turn, or one that is
   not a single line of 1 to 240 characters, is dropped without a diagnostic. The one-shot transport

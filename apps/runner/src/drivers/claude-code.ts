@@ -1709,7 +1709,7 @@ export class ClaudeCodeDriver implements Driver {
       if (this.opts.capabilities?.supportsSteering === true) args.push("--replay-user-messages");
       // Not part of the fingerprint: a changed setting waits for the next process instead of
       // restarting this one. The flag's value is optional, so `=` keeps it off the next argument.
-      if (this.opts.capabilities?.supportsPromptSuggestions === true && this.cb.promptSuggestionsEnabled?.() === true) {
+      if (this.cb.promptSuggestionsEnabled?.() === true && this.cb.promptSuggestionsSupported?.() === true) {
         args.push("--prompt-suggestions=true");
       }
       args.push(...perm.args);

@@ -115,6 +115,19 @@ scenario("a suggestion after a finished turn is offered once, for that turn, and
   assert.deepEqual(h.offers().at(-1), { id, text: "Commit it" }, "a later one for the same turn replaces it");
 });
 
+scenario("a provider asks the host about its own launch each time, and gets no without an answer", async (h) => {
+  await h.begin("first");
+  const supported = h.launch().callbacks.promptSuggestionsSupported!;
+  assert.equal(supported(), false, "no host answer");
+  const asked: string[] = [];
+  let answer = true;
+  h.manager.launchSupportsPromptSuggestions = (launch) => { asked.push(`${launch.agentId} ${launch.command}`); return answer; };
+  assert.equal(supported(), true);
+  answer = false;
+  assert.equal(supported(), false, "a later process gets the later answer");
+  assert.deepEqual(asked, ["codex-native codex", "codex-native codex"]);
+});
+
 scenario("a suggestion that arrives while its turn is still being recorded appears once the session is idle", async (h) => {
   const recording = h.holdRecording();
   const turn = await h.begin("first");
