@@ -15,6 +15,7 @@ import {
   SearchIcon,
   SettingsIcon,
   SkillsIcon,
+  UpdateIcon,
   UsageIcon,
 } from "./Icons.js";
 import { useRailTooltip } from "./RailTooltip.js";
@@ -147,6 +148,7 @@ function selectedRailView(view: View): GlobalViewName | null {
 
 export function Rail({
   view,
+  updateCount = 0,
   blockedCount,
   assistantAttentionCount = 0,
   machines = NO_MACHINE_ATTENTION,
@@ -157,6 +159,7 @@ export function Rail({
   disabled = false,
 }: {
   view: View;
+  updateCount?: number;
   blockedCount: number;
   assistantAttentionCount?: number;
   /** Machines that need the user; Connections shows a dot while any does (#1967). */
@@ -184,6 +187,8 @@ export function Rail({
   // array numbers the desktop rail AND its bare-digit shortcuts, so adding an entry would rebind
   // every later destination and render a second Settings row beside the gear (see navigation.ts).
   // It is therefore tracked on its own rather than through selectedRailView.
+  const updatesSelected = !disabled && view.name === "updates";
+  const updateNote = updateCount ? `${updateCount} update${updateCount === 1 ? "" : "s"} available` : undefined;
   const settingsSelected = !disabled && view.name === "settings";
   const isMobile = useIsMobile();
   const isShort = useIsShortViewport();
@@ -234,7 +239,7 @@ export function Rail({
     // DOCUMENT order, not the first selector that matches. `.rail-destinations` precedes both
     // `.rail-settings` and any active item, so a list silently resolved to the first destination
     // and the preference expressed by the ordering never applied.
-    const survivors = settingsSelected
+    const survivors = updatesSelected ? [".rail-updates .rail-item"] : settingsSelected
       ? [".rail-settings .rail-item", ".rail-destinations a.rail-item"]
       : [".rail-destinations .rail-item.active", ".rail-destinations a.rail-item"];
     window.requestAnimationFrame(() => {
@@ -243,7 +248,7 @@ export function Rail({
         if (target) return target.focus();
       }
     });
-  }, [isMobile, moreOpen, more, settingsSelected]);
+  }, [isMobile, moreOpen, more, settingsSelected, updatesSelected]);
 
   // The user's configured order, minus hidden destinations, IS the rail
   // (#385): digits, keycaps and the More sheet's order all derive from this one list, so hiding a
@@ -261,8 +266,8 @@ export function Rail({
   const overflowItems = isMobile ? visibleNames.filter((name) => !barNames.includes(name)).map(itemFor) : [];
   // A destination hidden behind More still has to read as current, or the bar looks like nothing
   // is selected while the user is standing on Usage — or, now, in Settings.
-  const overflowSelected = settingsSelected || overflowItems.some((item) => item.id === selected);
-  const overflowSelectedTitle = settingsSelected
+  const overflowSelected = updatesSelected || settingsSelected || overflowItems.some((item) => item.id === selected);
+  const overflowSelectedTitle = updatesSelected ? "Updates" : settingsSelected
     ? "Settings"
     : GLOBAL_VIEW_ITEMS.find((item) => item.id === selected)?.name ?? "";
   // Search opens the palette rather than a page, so it takes no digit and renumbers nothing. It
@@ -453,12 +458,14 @@ export function Rail({
                 ? `More Destinations, ${overflowSelectedTitle} selected`
                 : "More Destinations"}
               aria-describedby={moreAttention ? `${descriptionPrefix}-more` : undefined}
+              aria-description={moreAttention ? undefined : updateNote}
               title="More Destinations"
             >
               {railTab(true, "More", (
                 <span className="rail-icon">
                   <MoreHorizontalIcon size={TAB_ICON_SIZE} />
                   <OverflowMark attention={moreAttention} />
+                  {!moreAttention && <CountBadge count={updateCount} className="update-count" onIcon />}
                 </span>
               ))}
               {moreAttention && <span id={`${descriptionPrefix}-more`} className="sr-only">{moreAttention.note}</span>}
@@ -529,6 +536,16 @@ export function Rail({
                     route — the layer-nesting defect that evicted it belonged to the dialog. */}
                 <MenuSeparator />
                 <a
+                  className={`menu-item${updatesSelected ? " is-active" : ""}`}
+                  aria-label="Updates"
+                  aria-description={updateNote}
+                  {...sheetItemProps({ name: "updates" }, updatesSelected)}
+                >
+                  <span className="menu-icon" aria-hidden="true"><UpdateIcon size={SHEET_ICON_SIZE} /></span>
+                  <span className="menu-body"><span className="menu-text">Updates</span></span>
+                  <CountBadge count={updateCount} className="update-count" />
+                </a>
+                <a
                   className={`menu-item${settingsSelected ? " is-active" : ""}`}
                   {...sheetItemProps({ name: "settings" }, settingsSelected)}
                 >
@@ -559,6 +576,30 @@ export function Rail({
 
           Floating buttons were rejected: that band is occupied by the shell dock and the toast
           stack. */}
+      {!isMobile && !disabled && (
+        <div className="rail-updates">
+          <a className={`rail-item${updatesSelected ? " active" : ""}`} href={viewPath({ name: "updates" })}
+            aria-current={updatesSelected ? "page" : undefined} aria-label="Updates" aria-description={updateNote}
+            data-rail-tip={labelled ? undefined : "Updates"} data-rail-note={updateNote}
+            onClick={(event) => {
+              if (event.button || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+              event.preventDefault();
+              onNavigate({ name: "updates" });
+            }}>
+            {labelled ? (
+              <>
+                <UpdateIcon size={RAIL_ICON_SIZE} />
+                <RailItemText labelled name="Updates"><CountBadge count={updateCount} className="update-count" /></RailItemText>
+              </>
+            ) : (
+              <span className="rail-icon">
+                <UpdateIcon size={RAIL_ICON_SIZE} />
+                <CountBadge count={updateCount} className="update-count" onIcon />
+              </span>
+            )}
+          </a>
+        </div>
+      )}
       {!isMobile && <div className="rail-settings">{settingsControl}</div>}
       {!isMobile && !disabled && (
         <div className="rail-foot">

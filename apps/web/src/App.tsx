@@ -47,6 +47,7 @@ import { EditorSelect } from "./components/EditorSelect.js";
 import { DesktopCloseGuard } from "./components/DesktopCloseGuard.js";
 import { closeGuardLinks } from "./desktop-close-guard.js";
 import { DesktopUpdateNotifier } from "./components/DesktopUpdateNotifier.js";
+import { useUpdateInventory } from "./use-update-inventory.js";
 import { useDesktopUpdateSetting } from "./desktop-updates.js";
 import { DesktopExternalLinkRouter } from "./components/DesktopExternalLinkRouter.js";
 import { useWindowTitle } from "./desktop-window.js";
@@ -117,6 +118,7 @@ import { useNotifySetting } from "./use-notify-setting.js";
 import { State } from "./components/State.js";
 
 const ApprovalsPanel = lazy(() => import("./components/ApprovalsPanel.js").then((module) => ({ default: module.ApprovalsPanel })));
+const UpdatesView = lazy(() => import("./components/UpdatesView.js").then((module) => ({ default: module.UpdatesView })));
 const RunnersView = lazy(() => import("./components/RunnersView.js").then((module) => ({ default: module.RunnersView })));
 const ArchivedSessionsView = lazy(() => import("./components/ArchivedSessionsView.js").then((module) => ({ default: module.ArchivedSessionsView })));
 const NewSessionDialog = lazy(() => import("./components/NewSessionDialog.js").then((module) => ({ default: module.NewSessionDialog })));
@@ -202,7 +204,7 @@ function DesktopApp() {
           boundary tripped — so the shell held the close and warned into nothing, and the user's
           second click killed the work in silence. */}
       <DesktopCloseGuard />
-      {/* #1646. Above the instance boundary for the same reason: its toast outlives a switch. */}
+      {/* #1646. Above the instance boundary for the same reason: switching must not reset the schedule. */}
       <DesktopUpdateNotifier />
       <ErrorBoundary scope="app">
         <InstanceProvider>
@@ -259,6 +261,10 @@ function xtermOwnsKey(target: EventTarget | null): boolean {
 }
 
 export function Shell() {
+  return <ViewerIdentityProvider><ShellContent /></ViewerIdentityProvider>;
+}
+
+function ShellContent() {
   const instances = useInstances();
   const reportActiveStatus = instances.reportActiveStatus;
   const activeInstanceKind = instances.activeProfile.kind;
@@ -365,6 +371,7 @@ export function Shell() {
   const tailnet = useTailnetAccessSetting();
   // Same reason: an install started from Settings must still be reported after leaving About.
   const desktopUpdate = useDesktopUpdateSetting();
+  const inventory = useUpdateInventory(desktopUpdate);
   const notify = useNotifySetting();
   // Keep panel preferences and drafts in the shell, but Agents visibility belongs to this visit.
   // Leaving a session (including via the Sessions list) resets it before the next surface paints.
@@ -807,6 +814,7 @@ export function Shell() {
     <RemoteAccessProvider><div className={`app${rightPanel.dragging ? " panel-dragging" : ""}`}>
       <Rail
         view={view}
+        updateCount={inventory.count}
         blockedCount={blockedSessions}
         assistantAttentionCount={assistantAttention.count}
         machines={railMachines}
@@ -859,7 +867,6 @@ export function Shell() {
           data-focus-zone="main"
           tabIndex={-1}
         >
-          <ViewerIdentityProvider>
           <EntityTitleProvider report={reportEntityTitle}>
           <GovernancePolicyNamesProvider>
           <SearchPaletteContext.Provider value={openPalette}>
@@ -902,6 +909,7 @@ export function Shell() {
             />
             </div>
           )}
+          {view.name === "updates" && <UpdatesView inventory={inventory} />}
           {view.name === "runners" && <RunnersView />}
           {view.name === "not-found" && (
             <div className="page">
@@ -980,7 +988,7 @@ export function Shell() {
                 reviews: <ReviewSettingsPanel />,
                 network: <NetworkPanel tailnet={tailnet} onNavigate={navigate} />,
                 storage: <ArchivedHistoryRetentionPanel />,
-                about: <AboutPanel update={desktopUpdate} />,
+                about: <AboutPanel update={desktopUpdate} onUpdates={() => navigate({ name: "updates" })} />,
               }}
             />
           ))}
@@ -997,7 +1005,6 @@ export function Shell() {
           </SearchPaletteContext.Provider>
           </GovernancePolicyNamesProvider>
           </EntityTitleProvider>
-          </ViewerIdentityProvider>
         </div>
         {/* Bottom shell dock: session-scoped terminals in the compact desktop layout. Mounted only
             while toggled on, and only in Bottom Dock placement (#2868); keyed by session so tab

@@ -55,9 +55,12 @@ but every box keeps whatever binary was last `scp`'d to `~/.agent-manager/agent-
 
 ## Ordinary Harness Releases
 
-From protocol 443, open **Connections** and select the Machine. One dismissible notice
-summarizes newly published releases. Dismissal applies to that browser, Machine, installation
-and release. Open **Agents** or **Google Antigravity** for details and **Check Again**.
+Open **Updates** beside Settings (under **More** on phones) to see Wollipog and the
+current instance’s Machines. The count includes actionable updates. A published release
+alone does not make a harness eligible. **Check for Updates** requests discovery on
+manageable online Machines. Individual results arrive as the Machines report back.
+From protocol 443, open **Connections** and select the Machine, then open **Agents**
+or **Google Antigravity** for details and **Check Again**.
 Discovery normally runs every five minutes. Antigravity reuses a recent Google check for
 30 minutes on automatic refresh. A manual check requests fresh metadata. Only a person with
 management access can start an update. Confirm the Machine, launcher path, source and version.

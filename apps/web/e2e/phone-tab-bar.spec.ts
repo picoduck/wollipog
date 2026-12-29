@@ -206,7 +206,7 @@ for (const theme of ["dark", "light"] as const) {
 
     const rows = sheet.locator(".menu-item");
     await expect(rows.locator(".menu-text"))
-      .toHaveText(["Automations", "Agent Skills", "Archived Sessions", "Usage and Cost", "Settings"]);
+      .toHaveText(["Automations", "Agent Skills", "Archived Sessions", "Usage and Cost", "Updates", "Settings"]);
     const surfaceSelected = await tokenColor(page, "--surface-selected");
     const accent = await tokenColor(page, "--accent");
     for (let index = 0; index < await rows.count(); index += 1) {
@@ -279,8 +279,8 @@ test.describe("on a phone on its side", () => {
       .toBe(true);
     const sheetBox = await box(sheet);
     const rows = sheet.locator(".menu-item");
-    expect(await rows.count()).toBe(5);
-    for (let index = 0; index < 5; index += 1) {
+    expect(await rows.count()).toBe(6);
+    for (let index = 0; index < 6; index += 1) {
       const row = await box(rows.nth(index));
       expectGeometry(row.y - sheetBox.y, "inside the sheet's top").toBeGreaterThanOrEqual(0);
       expectGeometry(sheetBox.y + sheetBox.height - (row.y + row.height), "inside the sheet's bottom").toBeGreaterThanOrEqual(0);

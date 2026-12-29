@@ -7,7 +7,7 @@ import {
 } from "@wollipog/protocol";
 import { canManageProviderProfiles } from "../provider-profile-access.js";
 import { useApi } from "../api-context.js";
-import { useStore } from "../store.js";
+import { useStore, useStoreActions } from "../store.js";
 import { activeSessionCounts } from "../rail-attention.js";
 import { machineListEntries } from "../runners.js";
 
@@ -71,11 +71,12 @@ function MachineSections({
   /** The viewer's identity has answered (or failed), so `canManageProfiles` is final. */
   profileAccessKnown?: boolean;
 }) {
+  const { navigate } = useStoreActions();
   return (
     <div className="machine-detail-sections">
       <MachineCapacitySection runner={runner} onChangeLimit={onChangeLimit} />
       <MachineAgentsSection runner={runner} online={online} machineName={name}
-        canFindSessions={canFindSessions} onChooseInstallation={onChooseInstallation} antigravitySetup />
+        canFindSessions={canFindSessions} onChooseInstallation={onChooseInstallation} onUpdates={() => navigate({ name: "updates" })} antigravitySetup />
       <ProviderAccountsSection key={runner.runnerId} runner={runner} online={online} machineName={name} canManageProfiles={canManageProfiles}
         profileAccessKnown={profileAccessKnown} intent={accountsIntent} />
       <MachineWorkspacesSection runner={runner} machineName={name} online={online} canAdd={canManageMachines} />
