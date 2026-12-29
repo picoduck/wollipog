@@ -280,8 +280,6 @@ interface DeferredLiveBuffer {
 interface DeferredEventTail extends DeferredLiveBuffer {
   /** The HTTP response proved completeness through this seq, not any later gapped live frame. */
   httpTailSeq: number;
-  /** `httpTailSeq` was the end of an incomplete cache, or was read before a reconnect. */
-  endUnknown?: true;
   /** Staged before the current subscription. Rows stored between the two were delivered to nobody,
    * so nothing here proves that the staged rows lead up to the live ones. */
   carried?: true;
@@ -2663,7 +2661,6 @@ export class Store {
       this.deferredTails.set(sessionId, { fence, observedTailSeq: tailSeq, events: bounded?.events ?? [],
         bytes: bounded?.bytes ?? 0, byteSizes: bounded?.byteSizes ?? new Map(),
         httpTailSeq: knownTail, hasOlder: start > 0 || bounded?.truncated === true,
-        ...(page.cacheComplete === true ? {} : { endUnknown: true as const }),
         emptyOpeningComplete: page.cacheComplete === true && start === 0 && knownTail === 0 });
       this.dispatch({ type: "event_gap_state", fence, events: reading,
         window: { ...this.state.eventWindows.get(sessionId)!, laterGap: {
@@ -2781,7 +2778,7 @@ export class Store {
       const fence = this.beginEventGapRecovery(sessionId, eventEpoch, recoveryRevision, recoveryGeneration, () => true);
       if (fence) {
         const { pageRequest: _request, ...tail } = priorTail;
-        this.deferredTails.set(sessionId, { ...tail, fence, endUnknown: true, carried: true });
+        this.deferredTails.set(sessionId, { ...tail, fence, carried: true });
         const window = this.state.eventWindows.get(sessionId)!;
         this.dispatch({ type: "event_gap_state", fence, events: this.state.events.get(sessionId) ?? [],
           window: { ...window, laterGap: { ...priorWindow.laterGap!, fence, loading: false } }, settled: false });
@@ -3010,11 +3007,10 @@ export class Store {
       reading = mergeEvents(reading, tail.events.filter(event => event.seq <= connected));
       end = connected;
     }
-    // While the end is not known, neither the tail seen so far nor a staged row says that nothing is
-    // stored behind this page. Only the page itself does. What it left out may be those staged rows,
-    // so with one of them the next page decides.
-    const more = page.hasMoreCached === true && tail.endUnknown === true;
-    const done = page.cacheComplete === true && !more && end >= gap.tailSeq && end >= tail.httpTailSeq;
+    // The gap's end was read when it opened, and more can be stored since. The page says where stored
+    // rows end now. An older control plane, which has no minimap, says only whether any follow the page.
+    const storedTail = page.tailSeq ?? (page.hasMoreCached === true ? after + 1 : 0);
+    const done = page.cacheComplete === true && end >= storedTail && end >= gap.tailSeq && end >= tail.httpTailSeq;
     const { laterGap: _gap, ...baseWindow } = window!;
     if (done) this.deferredTails.delete(id);
     else {
@@ -3025,7 +3021,7 @@ export class Store {
     }
     this.dispatch({ type: "event_gap_state", fence: request.fence, events: reading,
       window: done ? { ...baseWindow, complete: page.cacheComplete === true } : { ...baseWindow, laterGap: { ...gap, afterSeq: end,
-        tailSeq: more && end === after ? Math.max(gap.tailSeq, end + 1) : gap.tailSeq,
+        tailSeq: Math.max(gap.tailSeq, storedTail),
         beforeSeq: Math.max(end + 1, tail.events[0]?.seq ?? end + 1), loading: false, error: null } },
       settled: true, complete: done, advanceCursor: done });
     if (done) this.finishEventGapRecovery(request.fence);

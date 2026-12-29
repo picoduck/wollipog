@@ -92,7 +92,7 @@ const client = {
     reads.push(`after ${after}`);
     await wait(20);
     const last = Math.min(events.length, after + PAGE);
-    return { events: slice(after + 1, last), eventEpoch: 0, nextAfter: last, hasMoreCached: last < events.length, cacheComplete: true };
+    return { events: slice(after + 1, last), eventEpoch: 0, nextAfter: last, tailSeq: events.length, hasMoreCached: last < events.length, cacheComplete: true };
   },
   getSessionTurnPage: async (_id: string, seq: number) => {
     reads.push(`turn ${seq}`);

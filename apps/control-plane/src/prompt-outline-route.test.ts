@@ -160,6 +160,38 @@ test("a turn the agent began itself completes before the message that waited for
   } finally { db.close(); }
 });
 
+test("a turn that ended without a word does not hold back the next message's reply", () => {
+  for (const silent of [{ kind: "agent_thought", text: "Hm." },
+    { kind: "tool_call", toolCallId: "t", title: "Read", status: "completed" }] as SessionEventPayload[]) {
+    const { db, append } = fixture();
+    try {
+      append({ kind: "user_message", text: "Note this" });
+      append(silent);
+      append({ kind: "user_message", text: "Now answer" });
+      append({ kind: "agent_message", text: "The answer.", final: true });
+      append({ kind: "agent_response_completed" });
+      assert.deepEqual(db.promptReplyPreview("session", 1), { reply: null, ended: true });
+      assert.deepEqual(db.promptReplyPreview("session", 3), { reply: "The answer.", ended: true });
+      append({ kind: "agent_message", text: "Woken by a job.", final: true });
+      append({ kind: "agent_response_completed" });
+      assert.deepEqual(db.promptReplyPreview("session", 3), { reply: "The answer.", ended: true });
+      // The same after a turn that a finished job or an answered question began.
+      for (const start of [
+        { kind: "stderr", text: "Runner continued.", backgroundPrompt: { origin: { kind: "background_result" }, text: "Job done" } },
+        { kind: "question_resolved", requestId: "q", answered: true, startsTurn: true },
+      ] as SessionEventPayload[]) {
+        append(start);
+        append(silent);
+        append({ kind: "user_message", text: "And now?" });
+        const asked = db.listPromptOutline("session", 1).prompts[0]!.seq;
+        append({ kind: "agent_message", text: "Also this.", final: true });
+        append({ kind: "agent_response_completed" });
+        assert.deepEqual(db.promptReplyPreview("session", asked), { reply: "Also this.", ended: true });
+      }
+    } finally { db.close(); }
+  }
+});
+
 test("a stopped or failed turn is over, and a steered one completes once", () => {
   for (const end of [{ kind: "turn_interrupted" }, { kind: "error", message: "offline" }] as SessionEventPayload[]) {
     const { db, append } = fixture();

@@ -13942,8 +13942,9 @@ export interface SessionEventsResponse {
   /** Opt-in current-turn opening: the visible prefix starts here, never at the tail. Zero means
    * the cache is empty. An absent semantic anchor is reported by turnAligned=false. */
   turnStartSeq?: number;
-  /** Point-in-time cached tail. A prefix is incomplete while hasMoreLater is true, even when
-   * cacheComplete proves that the server has finished hydrating its cache. */
+  /** Point-in-time cached tail of an opening or forward read. A prefix is incomplete while
+   * hasMoreLater is true, even when cacheComplete proves that the server has finished hydrating its
+   * cache. Absent on forward reads of older control planes. */
   tailSeq?: number;
   hasMoreLater?: boolean;
   /** CP-owned replacement generation for stale-page rejection. Absent on legacy control planes. */

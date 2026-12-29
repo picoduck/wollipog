@@ -5056,11 +5056,13 @@ ownerSessionStatus.define("GET", "/api/sessions/:id/events", async (req, reply) 
     };
   }
   const page = db.listCachedEventPage(id, after, limit);
+  const tailSeq = db.sessionEventTailSeq(id);
   void svc.hydrateHistory(id);
   return {
     events: page.events,
     eventEpoch: state.eventEpoch,
     nextAfter: page.nextAfterSeq,
+    tailSeq,
     hasMoreCached: page.hasMore,
     cacheComplete,
   };

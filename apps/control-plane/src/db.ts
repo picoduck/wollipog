@@ -33815,12 +33815,20 @@ export class ControlPlaneDb {
         AND json_type(payload, '$.commandInvocation') IS NULL AND seq>? ORDER BY seq LIMIT 1`)
       .get(sessionId, seq) as { seq: number } | undefined;
     // A message sent while the agent works in a turn it began itself is recorded first and answered
-    // after that turn, whose completion comes in between and is not this message's own.
-    const before = message.intent === "steer" ? undefined : this.stmt(`SELECT kind FROM session_events
+    // after that turn, whose completion comes in between and is not this message's own. The agent began
+    // it itself when its work follows the end of a turn. Work that follows a start needs no completion
+    // to be over: a turn without reply text records none.
+    const work = message.intent === "steer" ? undefined : this.stmt(`SELECT seq, kind FROM session_events
       WHERE session_id=? AND seq<? AND (kind IN ('user_message','agent_response_completed','turn_interrupted','error')
         OR (kind IN ('agent_message','agent_thought','tool_call') AND json_type(payload,'$.parentToolUseId') IS NULL))
-      ORDER BY seq DESC LIMIT 1`).get(sessionId, seq) as { kind: string } | undefined;
-    const working = before !== undefined && ["agent_message", "agent_thought", "tool_call"].includes(before.kind);
+      ORDER BY seq DESC LIMIT 1`).get(sessionId, seq) as { seq: number; kind: string } | undefined;
+    const turn = !work || !["agent_message", "agent_thought", "tool_call"].includes(work.kind) ? undefined
+      : this.stmt(`SELECT kind FROM session_events WHERE session_id=? AND seq<?
+        AND (kind IN ('user_message','agent_response_completed','turn_interrupted')
+          OR (kind='stderr' AND json_type(payload,'$.backgroundPrompt') IS NOT NULL)
+          OR (kind='question_resolved' AND json_extract(payload,'$.startsTurn')=1)) ORDER BY seq DESC LIMIT 1`)
+        .get(sessionId, work.seq) as { kind: string } | undefined;
+    const working = turn?.kind === "agent_response_completed" || turn?.kind === "turn_interrupted";
     const otherEnd = !working ? undefined : this.stmt(`SELECT seq FROM session_events
       WHERE session_id=? AND seq>? AND seq<? AND kind='agent_response_completed' ORDER BY seq LIMIT 1`)
       .get(sessionId, seq, next?.seq ?? Number.MAX_SAFE_INTEGER) as { seq: number } | undefined;

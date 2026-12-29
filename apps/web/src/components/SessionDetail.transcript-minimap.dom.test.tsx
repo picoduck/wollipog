@@ -170,7 +170,7 @@ async function mount(sessionId: string, options: MountOptions = {}) {
     getSessionEventPage: async (_id: string, after: number) => {
       later.push(after);
       const last = Math.min(events.length, after + 6);
-      return { events: slice(after + 1, last), eventEpoch: 0, nextAfter: last, hasMoreCached: last < events.length, cacheComplete: true };
+      return { events: slice(after + 1, last), eventEpoch: 0, nextAfter: last, tailSeq: events.length, hasMoreCached: last < events.length, cacheComplete: true };
     },
     getSessionEventTailPage: async (_id: string, before: number | undefined) => {
       older.push(before);
