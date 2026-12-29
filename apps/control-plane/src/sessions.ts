@@ -6135,15 +6135,20 @@ export class SessionsService {
     } finally { settle(sent); }
   }
 
-  /** A provider command a signed-in person sends. */
+  /** A provider command a signed-in person sends. Repeating one that is already stored writes nothing
+   * new, whoever sent it first. */
   invokeSessionCommandFromHuman(sessionId: string, request: InvokeSessionCommandRequest): ServiceResult<SessionCommandInvocationView> {
+    if (typeof request?.submissionId === "string" && this.db.getSessionCommandInvocationBySubmission(sessionId, request.submissionId)) {
+      return this.invokeSessionCommand(sessionId, request);
+    }
     return this.asPersonMessage(sessionId, () => this.invokeSessionCommand(sessionId, request));
   }
 
-  /** A signed-in person steers the running turn. Promoting a queued message writes nothing new, and a
-   * steer answered with a rejection was never part of the conversation. */
+  /** A signed-in person steers the running turn. Promoting a queued message or repeating a stored
+   * steer writes nothing new, and one answered with a rejection was never part of the conversation. */
   async steerFromHuman(sessionId: string, request: SteerRequest): Promise<ServiceResult<SteeringAttemptView>> {
-    if (request?.promotePromptId !== undefined) return this.steer(sessionId, request);
+    if (request?.promotePromptId !== undefined || (typeof request?.submissionId === "string" &&
+        this.db.findSteeringAttemptBySubmission(sessionId, request.submissionId))) return this.steer(sessionId, request);
     const settle = this.beginPersonMessage(sessionId);
     let sent = false;
     try {

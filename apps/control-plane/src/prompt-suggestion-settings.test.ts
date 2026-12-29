@@ -303,8 +303,18 @@ test("a steer or a provider command from a person qualifies an automation's sess
     assert.ok((await promoted).ok);
     assert.equal(h.db.sessionPromptSuggestions("promoted"), false);
 
-    h.automated("command"); h.automated("unknown-command");
-    for (const id of ["command", "unknown-command"]) {
+    // Nor does repeating what an agent sent: the stored answer comes back and nothing is delivered.
+    steerable("repeated");
+    const sentByAgent = { submissionId: "agent-1", turnId: "turn-1", text: "From an agent" } as SteerRequest;
+    const original = h.svc.steer("repeated", sentByAgent);
+    answer("agent-1", "accepted");
+    assert.equal((await original).data?.state, "accepted");
+    assert.equal((await h.svc.steerFromHuman("repeated", sentByAgent)).data?.state, "accepted");
+    assert.equal(h.sent.filter((m) => m.type === "steer_session").length, 1);
+    assert.equal(h.db.sessionPromptSuggestions("repeated"), false);
+
+    h.automated("command"); h.automated("unknown-command"); h.automated("repeated-command");
+    for (const id of ["command", "unknown-command", "repeated-command"]) {
       h.db.raw().prepare("UPDATE sessions SET agent_capabilities=? WHERE id=?").run(JSON.stringify({ slashCommands: [{ name: "compact",
         description: "", source: "builtin", invocation: { id: "cmd", catalogRevision: "rev", executionMode: "passthrough" } }] }), id);
     }
@@ -317,6 +327,12 @@ test("a steer or a provider command from a person qualifies an automation's sess
     assert.equal(h.db.sessionPromptSuggestions("command"), true);
     assert.equal(command("unknown-command", "missing").ok, false);
     assert.equal(h.db.sessionPromptSuggestions("unknown-command"), false);
+    h.sent.length = 0;
+    const byAgent = h.svc.invokeSessionCommand("repeated-command", { submissionId: "six", providerCommandId: "cmd", catalogRevision: "rev", argumentText: "" });
+    assert.ok(byAgent.ok, byAgent.error ?? "invoked");
+    assert.equal(command("repeated-command", "cmd").data?.invocationId, byAgent.data!.invocationId);
+    assert.equal(h.sent.filter((m) => m.type === "invoke_session_command").length, 1);
+    assert.equal(h.db.sessionPromptSuggestions("repeated-command"), false);
   } finally { h.db.close(); }
 });
 
