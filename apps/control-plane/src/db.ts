@@ -58,7 +58,7 @@ import { DEFAULT_ORCHESTRATOR_REVIEW_POLICY, ORCHESTRATOR_REVIEW_POLICY_KEYS, pa
 import type { CampaignIssueScopeSnapshot } from "@wollipog/protocol";
 import { campaignScopeChangeBefore, campaignScopeChangeGroups, campaignScopeChangeResult, campaignScopeForRepository, campaignScopeHolds, campaignScopeIssues, campaignScopeNumbers, campaignScopeWithIssues, canonicalCampaignIssues } from "@wollipog/protocol";
 import { scopePreservesHumanApproval } from "./campaign-issue-scope.js";
-import { attentionRequestRank, parseRatePricedUsage, ratePricedUsageKey, ratePricedUsageRecord, RATE_PRICED_USAGE_BUCKETS, RATE_PRICED_USAGE_MAX_ENTRIES, type RatePricedUsageBucket, type RatePricedUsageTotal } from "@wollipog/protocol";
+import { attentionRequestRank, parseRatePricedUsage, isPromptSuggestionUsageKey, ratePricedUsageKey, ratePricedUsageRecord, RATE_PRICED_USAGE_BUCKETS, RATE_PRICED_USAGE_MAX_ENTRIES, type RatePricedUsageBucket, type RatePricedUsageTotal } from "@wollipog/protocol";
 import {
   isProviderLoginFailureCode, isSessionLaunchFailureCode, type SessionLaunchFailureCode, PROJECT_CREATION_REQUEST_WINDOW_MS,
   validProviderHomeLaunchRefusal, validProviderHomeWait, validWorktreeSwitch,
@@ -18162,11 +18162,13 @@ export class ControlPlaneDb {
   private countRatePricedUsageInTransaction(sessionId: string, record: RatePricedUsageTotal, now: number): void {
     const key = ratePricedUsageKey(record);
     const known = this.stmt("SELECT 1 FROM usage_session_rate_priced WHERE session_id=? AND entry_key=?").get(sessionId, key);
-    // Suggested follow-ups are always counted: a snapshot reconciles them even without the rest (#5539).
-    if (!known && !record.promptSuggestion) {
-      const count = (this.stmt("SELECT COUNT(*) AS n FROM usage_session_rate_priced WHERE session_id=?")
-        .get(sessionId) as { n: number }).n;
-      if (count >= RATE_PRICED_USAGE_MAX_ENTRIES * 2) {
+    if (!known) {
+      // Both bounds keep these rows few. Suggested follow-ups have their own, the same as the runner's, so
+      // neither kind uses up the other's; past it both sides leave the usage to the flat totals (#5539).
+      const keys = this.stmt("SELECT entry_key FROM usage_session_rate_priced WHERE session_id=?").all(sessionId) as Array<{ entry_key: string }>;
+      const suggested = keys.filter(({ entry_key }) => isPromptSuggestionUsageKey(entry_key)).length;
+      if (record.promptSuggestion && suggested >= RATE_PRICED_USAGE_MAX_ENTRIES) return;
+      if (!record.promptSuggestion && keys.length - suggested >= RATE_PRICED_USAGE_MAX_ENTRIES * 2) {
         this.stmt("UPDATE usage_session_state SET rate_priced_status=1, updated_at=? WHERE session_id=?").run(now, sessionId);
         return;
       }
@@ -18213,7 +18215,7 @@ export class ControlPlaneDb {
     const countsComplete = (row?.rate_priced_status ?? 0) === 0;
     let entries = snapshot.ratePricedUsage === undefined || !countsComplete ? null : parseRatePricedUsage(snapshot.ratePricedUsage);
     // Counted from the first one on both sides, so exact even when the entries above are not (#5539).
-    const suggested = (parseRatePricedUsage(snapshot.promptSuggestionTotals) ?? []).filter((entry) => entry.promptSuggestion);
+    let suggested = (parseRatePricedUsage(snapshot.promptSuggestionTotals) ?? []).filter((entry) => entry.promptSuggestion);
     const ingested = new Map<string, Record<RatePricedUsageBucket, number>>();
     if (entries || suggested.length) {
       for (const counted of this.stmt(
@@ -18223,7 +18225,10 @@ export class ControlPlaneDb {
           [bucket, Number(counted[RATE_PRICED_COLUMNS[index]!])])) as Record<RatePricedUsageBucket, number>);
       }
       // Keys a runner introduces are bounded like ingested ones.
-      if (entries && ingested.size + entries.filter((entry) => !ingested.has(ratePricedUsageKey(entry))).length >
+      const known = [...ingested.keys()].filter(isPromptSuggestionUsageKey).length;
+      let room = RATE_PRICED_USAGE_MAX_ENTRIES - known;
+      suggested = suggested.filter((entry) => ingested.has(ratePricedUsageKey(entry)) || room-- > 0);
+      if (entries && ingested.size - known + entries.filter((entry) => !ingested.has(ratePricedUsageKey(entry))).length >
           RATE_PRICED_USAGE_MAX_ENTRIES * 2) entries = null;
     }
     const ratePricedResiduals = [...entries ?? [], ...suggested].map((entry) => {

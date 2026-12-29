@@ -341,3 +341,21 @@ test("a snapshot that arrives before a suggestion's usage counts its tokens once
     } finally { h.db.close(); }
   }
 });
+
+test("a session keeps a bounded number of suggestion pricing keys, apart from its ordinary ones", () => {
+  const h = harness();
+  h.create("s");
+  try {
+    const rows = () => (h.db.raw().prepare(`SELECT SUM(entry_key LIKE '%prompt_suggestion"]') AS suggested, SUM(entry_key NOT LIKE '%prompt_suggestion"]') AS ordinary
+      FROM usage_session_rate_priced WHERE session_id='s'`).get() as Record<string, number>);
+    const incomplete = () => (h.db.raw().prepare("SELECT rate_priced_status AS n FROM usage_session_state WHERE session_id='s'").get() as { n: number }).n;
+    for (let i = 0; i < 40; i++) h.svc.onSessionEvent("s", suggestion({ model: `event-${i}` }));
+    assert.deepEqual([rows().suggested, incomplete()], [32, 0], "events");
+    h.db.updateSessionFromSnapshot("s", { ...SNAPSHOT, ratePricedUsage: [], tokensIn: 36_900, tokensOut: 4_100, seq: 1,
+      promptSuggestionTotals: [...accrueRatePricedUsage([], suggestion({ model: "snapshot" }))!] }, NOW);
+    assert.equal(rows().suggested, 32, "snapshots");
+    assert.deepEqual(h.tokens("s"), [36_900, 4_100], "the tokens still count");
+    for (let i = 0; i < 64; i++) h.svc.onSessionEvent("s", { kind: "token_usage", model: `turn-${i}`, inputTokens: 1, outputTokens: 0 });
+    assert.deepEqual([{ ...rows() }, incomplete()], [{ suggested: 32, ordinary: 64 }, 0], "ordinary keys keep their whole bound");
+  } finally { h.db.close(); }
+});

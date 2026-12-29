@@ -96,6 +96,12 @@ export function ratePricedUsageKey(entry: Pick<RatePricedUsageTotal, "model" | "
     ...(entry.promptSuggestion ? ["prompt_suggestion"] : [])]);
 }
 
+/** Whether a `ratePricedUsageKey` names suggested follow-ups' usage. Only that key ends this way: text
+ * from a model or tier is quoted inside an earlier element. */
+export function isPromptSuggestionUsageKey(key: string): boolean {
+  return key.endsWith(',"prompt_suggestion"]');
+}
+
 /**
  * Adds one record to cumulative entries. Returns the same array when the record is not
  * rate-priced, a new array when it accrued, and null when a new key would exceed
