@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { accrueRatePricedUsage, DEFAULT_ORCHESTRATOR_DEFAULTS, PROTOCOL_VERSION, RUNNER_CAPABILITY_MIN_PROTOCOL, type AgentCapabilities,
-  type SessionConfig, type SessionEventPayload } from "@wollipog/protocol";
+  type SessionConfig, type SessionEventPayload, type SessionSnapshot } from "@wollipog/protocol";
 import { harness as campaign } from "./campaign-allocation-test-fixture.js";
 import { ControlPlaneDb } from "./db.js";
 import { Hub } from "./hub.js";
@@ -314,20 +314,30 @@ test("a suggestion made yesterday and reported today counts toward yesterday's b
   } finally { h.db.close(); }
 });
 
+const SNAPSHOT: SessionSnapshot = { id: "s", workspaceId: "ws", agentId: "a", title: "s", status: "stopped", driver: "codex-app-server", useWorktree: false,
+  worktreePath: null, config: { model: "no-rate" }, preview: null, pendingApproval: null, tokensIn: 0, tokensOut: 0, costUsd: 0, seq: 0, historyEpoch: 20,
+  createdAt: NOW, updatedAt: NOW };
+
 test("a snapshot that arrives before a suggestion's usage counts its tokens once and nothing as unpriced", () => {
-  for (const [marked, unpriced] of [[true, false], [false, true]] as const) {
+  // The ledger prices ordinary usage exactly, or from flat totals: by its own state or because the runner sends no entries.
+  for (const [incomplete, entries] of [[0, true], [1, true], [0, false]] as const) for (const order of ["snapshot", "event"] as const) {
     const h = harness();
-    h.create("s");
+    h.create("s", { model: "no-rate" });
     try {
-      const usage = { ...suggestion({ model: "no-rate" }), ...(marked ? {} : { promptSuggestion: undefined }) };
-      h.db.updateSessionFromSnapshot("s", { id: "s", workspaceId: "ws", agentId: "a", title: "s", status: "stopped", driver: "codex-app-server",
-        useWorktree: false, worktreePath: null, config: {}, preview: null, pendingApproval: null, tokensIn: 900, tokensOut: 100, costUsd: 0,
-        ratePricedUsage: [...accrueRatePricedUsage([], usage)!], seq: 1, historyEpoch: 20, createdAt: NOW, updatedAt: NOW }, NOW);
-      const totals = () => [h.tokens("s"), h.db.userUsageUnpricedToday(h.local.organizationId, h.local.userId, NOW)];
-      assert.deepEqual(totals(), [[900, 100], unpriced]);
-      const page = h.db.appendHydratedPage("s", { afterSeq: 0, historyEpoch: 20, eventEpoch: 0 }, [{ seq: 1, ts: NOW, payload: usage }]);
-      assert.equal(page.applied, true);
-      assert.deepEqual(totals(), [[900, 100], unpriced], "the event it covered changes nothing");
+      const usage = suggestion({ model: "no-rate" });
+      const label = `${order} first, incomplete ${incomplete}, entries ${entries}`;
+      h.db.updateSessionFromSnapshot("s", { ...SNAPSHOT, ...(entries ? { ratePricedUsage: [] } : {}) }, NOW);
+      h.db.raw().prepare("UPDATE usage_session_state SET rate_priced_status=? WHERE session_id='s'").run(incomplete);
+      const snapshot = () => h.db.updateSessionFromSnapshot("s", { ...SNAPSHOT, ...(entries ? { ratePricedUsage: [] } : {}), seq: 1, tokensIn: 900,
+        tokensOut: 100, promptSuggestionTotals: [...accrueRatePricedUsage([], usage)!] }, NOW);
+      const event = () => assert.equal(h.db.appendHydratedPage("s", { afterSeq: 0, historyEpoch: 20, eventEpoch: 0 }, [{ seq: 1, ts: NOW, payload: usage }]).applied, true);
+      const unpriced = () => h.db.userUsageUnpricedToday(h.local.organizationId, h.local.userId, NOW);
+      for (const step of order === "snapshot" ? [snapshot, event, snapshot] : [event, snapshot, snapshot]) {
+        step();
+        assert.deepEqual([h.tokens("s"), unpriced()], [[900, 100], false], label);
+      }
+      h.db.updateSessionFromSnapshot("s", { ...SNAPSHOT, seq: 2, tokensIn: 910, tokensOut: 100, promptSuggestionTotals: [...accrueRatePricedUsage([], usage)!] }, NOW);
+      assert.deepEqual([h.tokens("s"), unpriced()], [[910, 100], true], `${label}: a turn's own usage without a rate still counts as unpriced`);
     } finally { h.db.close(); }
   }
 });

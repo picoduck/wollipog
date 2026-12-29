@@ -21,8 +21,7 @@ export interface RatePricedUsageTotal {
    * for an entry whose records named no request input size. A rate tier chosen by request size can
    * be reconstructed only when both ends fall in the same tier. */
   requestInputTokens?: { min: number; max: number };
-  /** Usage of suggested follow-ups (#5539), kept apart so that none of it ever counts as unpriced. An
-   * older control plane is not sent these entries. */
+  /** Usage of suggested follow-ups (#5539): only in a snapshot's `promptSuggestionTotals`. */
   promptSuggestion?: true;
   /** Provider-reported input: the uncached part for Anthropic, inclusive of cache reads for Codex. */
   inputTokens: number;

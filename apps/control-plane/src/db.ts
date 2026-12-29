@@ -18162,7 +18162,8 @@ export class ControlPlaneDb {
   private countRatePricedUsageInTransaction(sessionId: string, record: RatePricedUsageTotal, now: number): void {
     const key = ratePricedUsageKey(record);
     const known = this.stmt("SELECT 1 FROM usage_session_rate_priced WHERE session_id=? AND entry_key=?").get(sessionId, key);
-    if (!known) {
+    // Suggested follow-ups are always counted: a snapshot reconciles them even without the rest (#5539).
+    if (!known && !record.promptSuggestion) {
       const count = (this.stmt("SELECT COUNT(*) AS n FROM usage_session_rate_priced WHERE session_id=?")
         .get(sessionId) as { n: number }).n;
       if (count >= RATE_PRICED_USAGE_MAX_ENTRIES * 2) {
@@ -18211,8 +18212,10 @@ export class ControlPlaneDb {
     // keys) prices every snapshot from flat totals, as before.
     const countsComplete = (row?.rate_priced_status ?? 0) === 0;
     let entries = snapshot.ratePricedUsage === undefined || !countsComplete ? null : parseRatePricedUsage(snapshot.ratePricedUsage);
+    // Counted from the first one on both sides, so exact even when the entries above are not (#5539).
+    const suggested = (parseRatePricedUsage(snapshot.promptSuggestionTotals) ?? []).filter((entry) => entry.promptSuggestion);
     const ingested = new Map<string, Record<RatePricedUsageBucket, number>>();
-    if (entries) {
+    if (entries || suggested.length) {
       for (const counted of this.stmt(
         `SELECT entry_key, ${RATE_PRICED_COLUMNS.join(", ")} FROM usage_session_rate_priced WHERE session_id=?`,
       ).all(sessionId) as Array<Record<string, unknown>>) {
@@ -18220,10 +18223,10 @@ export class ControlPlaneDb {
           [bucket, Number(counted[RATE_PRICED_COLUMNS[index]!])])) as Record<RatePricedUsageBucket, number>);
       }
       // Keys a runner introduces are bounded like ingested ones.
-      if (ingested.size + entries.filter((entry) => !ingested.has(ratePricedUsageKey(entry))).length >
+      if (entries && ingested.size + entries.filter((entry) => !ingested.has(ratePricedUsageKey(entry))).length >
           RATE_PRICED_USAGE_MAX_ENTRIES * 2) entries = null;
     }
-    const ratePricedResiduals = (entries ?? []).map((entry) => {
+    const ratePricedResiduals = [...entries ?? [], ...suggested].map((entry) => {
       const seen = ingested.get(ratePricedUsageKey(entry));
       return { entry, missing: Object.fromEntries(RATE_PRICED_USAGE_BUCKETS.map((bucket) =>
         [bucket, Math.max(0, entry[bucket] - (seen?.[bucket] ?? 0))])) as Record<RatePricedUsageBucket, number> };
@@ -18364,7 +18367,7 @@ export class ControlPlaneDb {
         .run(remainderPicousd, sessionId);
     }
     // Every entry is now accounted through this snapshot.
-    for (const entry of entries ?? []) {
+    for (const entry of [...entries ?? [], ...suggested]) {
       const seen = ingested.get(ratePricedUsageKey(entry));
       if (seen && RATE_PRICED_USAGE_BUCKETS.every((bucket) => entry[bucket] <= seen[bucket])) continue;
       this.stmt(

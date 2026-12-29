@@ -1544,6 +1544,7 @@ test("additive session-event kinds use explicit older-peer policies without muta
   // Live Claude usage (#3086) omits only provisional token_usage records and content-free markers.
   assert.equal(sessionEventWireProjectionRequiredForProtocol(214), true);
   assert.equal(sessionEventWireProjectionRequiredForProtocol(215), true);
+  assert.equal(sessionEventWireProjectionRequiredForProtocol(216), false);
   // A suggested follow-up's usage (#5539) reaches an older peer as an empty record that it neither bills
   // nor shows, so no event is omitted and the variant stays the exact one.
   const suggested = { kind: "token_usage", inputTokens: 900, outputTokens: 24, promptSuggestion: { at: 1 } } as const;
@@ -1552,9 +1553,7 @@ test("additive session-event kinds use explicit older-peer policies without muta
       { kind: "token_usage", inputTokens: 0, outputTokens: 0, parentToolUseId: "prompt_suggestion" });
   }
   assert.equal(projectSessionEventPayloadForProtocol(suggested, 448), suggested);
-  assert.equal(sessionEventWireProjectionRequiredForProtocol(447), true);
-  assert.equal(sessionEventWireProjectionRequiredForProtocol(448), false);
-  assert.equal(sessionEventWireProjectionVariant(447), 0);
+  assert.equal(sessionEventWireProjectionRequiredForProtocol(447), false);
   assert.equal(sessionEventWireProjectionVariant(214), 1);
   assert.equal(sessionEventWireProjectionVariant(215), 1);
   assert.equal(sessionEventWireProjectionVariant(216), 0);

@@ -640,23 +640,30 @@ asks("a reconnect repeats no offer while the provider's background check is stil
   assert.deepEqual([h.manager.republishPromptSuggestion(ID), h.ready()], [null, []], "the work it found holds the turn back");
 });
 
-asks("a session that ends while disconnected records its last usage once, and an older control plane never gets it", async (h) => {
-  await h.finish(); await h.allow();
-  h.asked[0]!.answer(answered());
-  await h.settled();
-  h.internals.controlPlaneProtocolVersion = () => null;
-  await h.manager.stop(ID);
-  await h.until(() => h.store.readMeta(ID)!.status === "stopped", "the session stops");
-  assert.deepEqual([h.store.readMeta(ID)!.tokensIn, h.store.readMeta(ID)!.promptSuggestionUsage], [1_000, undefined]);
-  const seen = (version: number) => {
-    const { tokensIn, tokensOut, ratePricedUsage } = h.store.sessionSnapshot(ID, version)!;
-    return { tokensIn, tokensOut, marks: ratePricedUsage!.map((entry) => entry.promptSuggestion),
-      events: h.store.readEventsForProtocol(ID, 0, version).flatMap(({ seq, payload }) =>
-        payload.kind === "token_usage" ? [{ seq, tokens: payload.inputTokens, child: payload.parentToolUseId !== undefined }] : []) };
-  };
-  const now = seen(PROTOCOL_VERSION);
-  assert.deepEqual(now, { tokensIn: 1_000, tokensOut: 20, marks: [true], events: [{ seq: now.events[0]!.seq, tokens: 1_000, child: false }] });
-  assert.deepEqual(seen(RUNNER_CAPABILITY_MIN_PROTOCOL.promptSuggestionRequests - 1),
-    { tokensIn: 0, tokensOut: 0, marks: [], events: [{ seq: now.events[0]!.seq, tokens: 0, child: true }] });
-  assert.equal(h.store.projectSnapshotForProtocol(h.store.sessionSnapshot(ID)!, 447).tokensIn, 0, "nor in a live update");
-}, { ratePricedUsage: [] });
+for (const ratePricedUsage of [[], undefined, null]) {
+  asks(`a session that ends while disconnected records its last usage once, and an older control plane never counts it (${JSON.stringify(ratePricedUsage)})`, async (h) => {
+    await h.finish(); await h.allow();
+    h.asked[0]!.answer(answered());
+    await h.settled();
+    h.internals.controlPlaneProtocolVersion = () => null;
+    await h.manager.stop(ID);
+    await h.until(() => h.store.readMeta(ID)!.status === "stopped", "the session stops");
+    assert.deepEqual([h.store.readMeta(ID)!.tokensIn, h.store.readMeta(ID)!.promptSuggestionUsage], [1_000, undefined]);
+    const seen = (version: number) => {
+      const events = h.store.readEventsForProtocol(ID, 0, version);
+      const page = h.store.readEventPageForProtocol(ID, { afterSeq: 0, limit: 200 }, version);
+      assert.deepEqual(page.ok && page.events, events, "paged and whole history agree");
+      assert.deepEqual(h.store.projectEventsForProtocol(ID, h.store.readEvents(ID), version), events, "and so does live delivery");
+      return { events: events.flatMap(({ seq, payload }) => payload.kind === "token_usage" ? [{ seq, tokens: payload.inputTokens, child: payload.parentToolUseId !== undefined }] : []),
+        snapshots: [h.store.sessionSnapshot(ID, version)!, h.store.projectSnapshotForProtocol(h.store.sessionSnapshot(ID)!, version)]
+          .map(({ tokensIn, tokensOut, ratePricedUsage: ordinary, promptSuggestionTotals }) =>
+            [tokensIn, tokensOut, ordinary, promptSuggestionTotals?.map((entry) => entry.inputTokens)]) };
+    };
+    const ordinary = ratePricedUsage ?? undefined;
+    const now = seen(PROTOCOL_VERSION);
+    const [{ seq } = { seq: 0 }] = now.events;
+    assert.deepEqual(now, { events: [{ seq, tokens: 1_000, child: false }], snapshots: Array(2).fill([1_000, 20, ordinary, [1_000]]) });
+    assert.deepEqual(seen(RUNNER_CAPABILITY_MIN_PROTOCOL.promptSuggestionRequests - 1),
+      { events: [{ seq, tokens: 0, child: true }], snapshots: Array(2).fill([0, 0, ordinary, undefined]) });
+  }, { ratePricedUsage });
+}

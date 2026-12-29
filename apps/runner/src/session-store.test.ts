@@ -3886,6 +3886,14 @@ test("bounded current-turn opening preserves semantic turn alignment and freezes
     const newer = store.readCurrentTurnPageForProtocol("s_abc", 200, CURRENT_PEER);
     assert.ok(newer.ok);
     assert.equal(newer.page.turnStartSeq, 854);
+    // The peer just before suggested follow-ups cost anything (#5539) keeps its bounded opening.
+    store.appendEvent("s_abc", { kind: "token_usage", model: "m", inputTokens: 900, outputTokens: 20, promptSuggestion: { at: 7 } }, 7);
+    for (let i = 0; i < 20; i++) store.appendEvent("s_abc", { kind: "stderr", text: "x".repeat(200) }, 8);
+    const older = store.readCurrentTurnPageForProtocol("s_abc", 200, 447, 2_000);
+    assert.ok(older.ok);
+    assert.deepEqual([older.page.turnStartSeq, older.page.logEpoch, older.page.throughSeq, older.page.hasMore], [854, first.page.logEpoch, 875, true]);
+    assert.ok(older.events.length < 12, "within the byte limit");
+    assert.deepEqual(older.events[1], { seq: 855, ts: 7, payload: { kind: "token_usage", inputTokens: 0, outputTokens: 0, parentToolUseId: "prompt_suggestion" } });
   } finally { store.flush("s_abc"); rmSync(root, { recursive: true, force: true }); }
 });
 

@@ -9715,6 +9715,7 @@ export class SessionManager {
       tokensOut: retainAccounting ? (prior?.tokensOut ?? 0) : 0,
       ratePricedUsage: retainAccounting ? prior?.ratePricedUsage : [],
       ...(retainAccounting && prior?.promptSuggestionUsage ? { promptSuggestionUsage: prior.promptSuggestionUsage } : {}),
+      ...(retainAccounting && prior?.promptSuggestionTotals ? { promptSuggestionTotals: prior.promptSuggestionTotals } : {}),
       acknowledgedCostUsd: retainAccounting ? prior?.acknowledgedCostUsd : undefined,
       contextTokensUsed: priorResumeId ? prior?.contextTokensUsed : undefined,
       contextWindow: priorResumeId ? prior?.contextWindow : undefined,
@@ -9801,6 +9802,7 @@ export class SessionManager {
           meta.tokensOut = latest.tokensOut;
           meta.ratePricedUsage = latest.ratePricedUsage;
           meta.promptSuggestionUsage = latest.promptSuggestionUsage;
+          meta.promptSuggestionTotals = latest.promptSuggestionTotals;
           meta.acknowledgedCostUsd = latest.acknowledgedCostUsd;
           meta.costReconciliationRevision = latest.costReconciliationRevision;
           meta.costReconciliationDeltaUsd = latest.costReconciliationDeltaUsd;
@@ -21017,6 +21019,7 @@ export class SessionManager {
         costUsd: 0,
         ratePricedUsage: [],
         promptSuggestionUsage: undefined,
+        promptSuggestionTotals: undefined,
         acknowledgedCostUsd: undefined,
         costReconciliationRevision: undefined,
         costReconciliationDeltaUsd: undefined,
@@ -28979,12 +28982,15 @@ export class SessionManager {
       const m = this.store.readMeta(sessionId);
       if (!m) return;
       // Rate-priced usage keeps its cache buckets, so a snapshot covering it is priced exactly (#3111).
-      const ratePricedUsage = Array.isArray(m.ratePricedUsage) ? accrueRatePricedUsage(m.ratePricedUsage, payload) : m.ratePricedUsage;
+      const ratePricedUsage = Array.isArray(m.ratePricedUsage) && !payload.promptSuggestion
+        ? accrueRatePricedUsage(m.ratePricedUsage, payload) : m.ratePricedUsage;
+      const suggested = payload.promptSuggestion && accrueRatePricedUsage(m.promptSuggestionTotals ?? [], payload);
       this.store.patchMeta(sessionId, {
         tokensIn: m.tokensIn + (payload.inputTokens ?? 0),
         tokensOut: m.tokensOut + (payload.outputTokens ?? 0),
         costUsd: m.costUsd + (payload.costUsd ?? 0),
         ...(ratePricedUsage === m.ratePricedUsage ? {} : { ratePricedUsage: ratePricedUsage && [...ratePricedUsage] }),
+        ...(suggested?.length ? { promptSuggestionTotals: [...suggested] } : {}),
         ...(payload.claudeUsageCheckpoint ? { claudeUsageCheckpoint: payload.claudeUsageCheckpoint, claudeUsageCheckpointSeq: m.seq } : {}),
       });
       // Usage counters normally flush lazily. A republished request has already left the open live

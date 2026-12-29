@@ -1048,8 +1048,7 @@ export const SESSION_EVENT_WIRE_EPOCH_FORMAT_OFFSET = 20;
 export function sessionEventWireProjectionRequiredForProtocol(
   protocolVersion: number | null | undefined,
 ): boolean {
-  return sessionEventWireProjectionVariant(protocolVersion) > 0 ||
-    !runnerSupportsProtocol(protocolVersion, "promptSuggestionRequests");
+  return sessionEventWireProjectionVariant(protocolVersion) > 0;
 }
 
 /** Project one exact runner-local event payload for the currently connected control plane.
@@ -1074,8 +1073,8 @@ export function projectSessionEventPayloadForProtocol(
     return legacy;
   }
   // An older peer would count a suggested follow-up's usage as a turn's (#5539). It gets an empty record
-  // of a child tool instead, which it neither bills nor shows. Nothing is omitted, so its history keeps
-  // the same numbering and epoch.
+  // of a child tool instead, which it neither bills nor shows. Nothing is omitted, so this applies even
+  // where `sessionEventWireProjectionRequiredForProtocol` is false: numbering and epoch stay the same.
   if (payload.kind === "token_usage" && payload.promptSuggestion &&
       !runnerSupportsProtocol(protocolVersion, "promptSuggestionRequests")) {
     return { kind: "token_usage", inputTokens: 0, outputTokens: 0, parentToolUseId: "prompt_suggestion" };
@@ -9311,6 +9310,10 @@ export interface SessionSnapshot {
    * Absent from older runners, from negotiated snapshots to older control planes, and once a
    * session exceeds the key bound; the control plane then prices residuals from flat totals. */
   ratePricedUsage?: import("./rate-priced-usage.js").RatePricedUsageTotal[];
+  /** Protocol 448: what suggested follow-ups used without a provider-reported cost (#5539), part of the
+   * flat totals and never of `ratePricedUsage`. Runner and control plane both count it from the first
+   * one, so it is exact even where `ratePricedUsage` is absent, and none of it counts as unpriced. */
+  promptSuggestionTotals?: import("./rate-priced-usage.js").RatePricedUsageTotal[];
   /** Protocol 219: the last control-plane priced cost this runner applied to `costUsd`, sent with
    * `ratePricedUsage`. Cost growth beyond the control plane's ledger is provider cost unless the
    * ledger fell below this acknowledgement, which already priced some rate-priced usage. */

@@ -304,6 +304,9 @@ export interface SessionMeta {
   /** #5539: what suggestions cost since the last turn, reported when the next one starts or the session
    * ends, so a suggestion never raises a budget card on an idle session. `at` is when it was spent. */
   promptSuggestionUsage?: Array<PromptSuggestionUsage & { at: number }>;
+  /** #5539: what this session's reported suggestions used without a provider-reported cost, per pricing
+   * key. Counted apart from `ratePricedUsage`, which some sessions do not keep. */
+  promptSuggestionTotals?: RatePricedUsageTotal[];
   /** #5197: a question guidance block reached this session's provider conversation, so a resumed or
    * handed-off conversation without a block is told the earlier one no longer applies. */
   questionGuidanceDelivered?: boolean;
@@ -889,7 +892,7 @@ function parseLockGuard(raw: string): LockGuardRecord | null {
  * immediately. A crash can lose at most META_FLUSH_MS of preview/usage churn and a lagging
  * `seq` — which appendEvent self-heals from the ndjson tail (see reconcileSeq). */
 const LAZY_META_KEYS = new Set<string>([
-  "preview", "seq", "tokensIn", "tokensOut", "contextTokensUsed", "contextWindow", "costUsd", "ratePricedUsage", "updatedAt",
+  "preview", "seq", "tokensIn", "tokensOut", "contextTokensUsed", "contextWindow", "costUsd", "ratePricedUsage", "promptSuggestionTotals", "updatedAt",
 ]);
 /** Session preferences synced from the control plane on reconnect and settings saves (#5219).
  * Patches touching only these keys become immediately visible via `readMeta()` and persist through
@@ -4473,7 +4476,7 @@ export class SessionStore {
     event: StoredEvent,
     protocolVersion: number | null | undefined,
   ): StoredEvent | null {
-    if (!this.eventProjectionRequired(protocolVersion)) return event;
+    if (!this.eventProjectionRequired(protocolVersion)) return rewriteEventsForProtocol([event], protocolVersion)[0]!;
     return this.projectEventsWithIndex(
       [event],
       protocolVersion,
@@ -4488,7 +4491,7 @@ export class SessionStore {
     events: StoredEvent[],
     protocolVersion: number | null | undefined,
   ): StoredEvent[] {
-    if (!this.eventProjectionRequired(protocolVersion)) return events;
+    if (!this.eventProjectionRequired(protocolVersion)) return rewriteEventsForProtocol(events, protocolVersion);
     return this.projectEventsWithIndex(
       events,
       protocolVersion,
@@ -4502,7 +4505,7 @@ export class SessionStore {
     afterSeq: number,
     protocolVersion: number | null | undefined,
   ): StoredEvent[] {
-    if (!this.eventProjectionRequired(protocolVersion)) return this.readEvents(id, afterSeq);
+    if (!this.eventProjectionRequired(protocolVersion)) return rewriteEventsForProtocol(this.readEvents(id, afterSeq), protocolVersion);
     const index = this.refreshEventProjectionIndex(id, protocolVersion);
     if (afterSeq >= this.projectedSeq(index, index.localTail)) return [];
     const localAfter = this.localSeqForProjected(index, afterSeq);
@@ -4538,6 +4541,7 @@ export class SessionStore {
         if (!result.ok) return result;
         return {
           ...result,
+          events: rewriteEventsForProtocol(result.events, protocolVersion),
           page: { ...result.page, logEpoch: this.projectedHistoryEpoch(result.page.logEpoch, protocolVersion) },
         };
       }
@@ -5561,14 +5565,21 @@ export function providerHistoryQuarantineView(m: SessionMeta): ProviderHistoryQu
 /** An older control plane would bill a suggested follow-up's tokens as a turn's, and raise a card when the
  * model has no rate (#5539). One that knows the mark still gets them from the session's own record. */
 function withoutUnknownSuggestionUsage(snapshot: SessionSnapshot, protocolVersion: number | null | undefined): SessionSnapshot {
-  const suggested = snapshot.ratePricedUsage?.filter((entry) => entry.promptSuggestion) ?? [];
-  if (!suggested.length || runnerSupportsProtocol(protocolVersion, "promptSuggestionRequests")) return snapshot;
+  const { promptSuggestionTotals: suggested, ...known } = snapshot;
+  if (!suggested || runnerSupportsProtocol(protocolVersion, "promptSuggestionRequests")) return snapshot;
   return {
-    ...snapshot,
+    ...known,
     tokensIn: snapshot.tokensIn - suggested.reduce((sum, entry) => sum + entry.inputTokens, 0),
     tokensOut: snapshot.tokensOut - suggested.reduce((sum, entry) => sum + entry.outputTokens, 0),
-    ratePricedUsage: snapshot.ratePricedUsage!.filter((entry) => !entry.promptSuggestion),
   };
+}
+
+/** Rewrites payloads for a peer whose history omits nothing, so every event keeps its sequence. */
+function rewriteEventsForProtocol(events: StoredEvent[], protocolVersion: number | null | undefined): StoredEvent[] {
+  return events.map((event) => {
+    const payload = projectSessionEventPayloadForProtocol(event.payload, protocolVersion);
+    return payload === null || payload === event.payload ? event : { ...event, payload };
+  });
 }
 
 export function metaToSnapshot(
@@ -5731,6 +5742,7 @@ export function metaToSnapshot(
         (controlPlaneProtocolVersion === null || runnerSupportsProtocol(controlPlaneProtocolVersion, "ratePricedSnapshotUsage"))
       ? { ratePricedUsage: m.ratePricedUsage,
           ...(m.acknowledgedCostUsd === undefined ? {} : { acknowledgedCostUsd: m.acknowledgedCostUsd }) } : {}),
+    ...(m.promptSuggestionTotals ? { promptSuggestionTotals: m.promptSuggestionTotals } : {}),
     ...(m.costReconciliationRevision ? { costReconciliationRevision: m.costReconciliationRevision } : {}),
     ...(m.costReconciliationIdentity ? { costReconciliationIdentity: m.costReconciliationIdentity } : {}),
     ...(m.costReconciliationDeltaUsd !== undefined ? { costReconciliationDeltaUsd: m.costReconciliationDeltaUsd } : {}),
