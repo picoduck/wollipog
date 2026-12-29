@@ -38,7 +38,7 @@ interface Harness {
   folder: string;
   store: SessionStore;
   manager: SessionManager;
-  providers: Array<{ cwd: string; disposed: boolean; prompts: string[] }>;
+  providers: Array<{ cwd: string; disposed: boolean; prompts: string[]; target?: ExecutionTargetRef }>;
   statuses: Array<Extract<RunnerToControlPlane, { type: "session_status" }>>;
   snapshots: SessionSnapshot[];
   holdPrompts: { until?: Promise<void> };
@@ -68,7 +68,7 @@ async function withFolder(body: (h: Harness) => Promise<void>, options: { reposi
   const holdStart: Harness["holdStart"] = {};
   const holdClose: Harness["holdClose"] = {};
   const factory = (_driver: unknown, launch: { cwd: string }, cb: { onPromptAccepted?: () => void }) => {
-    const provider = { cwd: launch.cwd, disposed: false, prompts: [] as string[] };
+    const provider = { cwd: launch.cwd, disposed: false, prompts: [] as string[], target: store.readMeta(SESSION)?.executionTarget };
     providers.push(provider);
     return {
       pid: providers.length, initialize: async () => { await holdStart.until; }, newSession: async () => "conversation",
@@ -452,6 +452,32 @@ test("a worktree launch runs in place only in a folder proven to hold no Git rep
       /not a git repo — running in place/u.test(event.payload.text)), "the exception is visible");
   }, { repository: false });
 });
+
+for (const becomesRepository of [false, true]) {
+  test(`a plain-folder fallback records its in-place target before startup and restarts there (repository later: ${becomesRepository})`, async () => {
+    await withFolder(async (h) => {
+      assert.equal(await h.manager.start(h.spec("worktree", true)), true, h.errors().join("; "));
+      assert.deepEqual(h.providers.at(-1)!.target, hostTarget("in_place"));
+      assert.deepEqual(h.store.readMeta(SESSION)!.executionTarget, hostTarget("in_place"));
+      const snapshot = h.manager.sessionSnapshots().find((item) => item.id === SESSION)!;
+      assert.deepEqual(snapshot.executionTarget, hostTarget("in_place"));
+      assert.equal(snapshot.useWorktree, false);
+      h.manager.stop(SESSION);
+      await waitFor(() => h.manager.liveSessionIds().length === 0, "the session did not stop");
+      if (becomesRepository) {
+        git(h.folder, "init", "--quiet", "--initial-branch=main");
+        git(h.folder, "commit", "--quiet", "--allow-empty", "-m", "base");
+      }
+      assert.equal(await h.manager.start({
+        ...h.spec("in_place", snapshot.useWorktree), executionTarget: snapshot.executionTarget,
+      }), true, h.errors().join("; "));
+      assert.equal(h.providers.at(-1)!.cwd, h.folder);
+      assert.deepEqual(h.providers.at(-1)!.target, hostTarget("in_place"));
+      assert.deepEqual(h.store.readMeta(SESSION)!.executionTarget, hostTarget("in_place"));
+      assert.equal(h.store.readMeta(SESSION)!.worktreePath, null);
+    }, { repository: false });
+  });
+}
 
 /** Run `body` with a Git that waits at the first command `when` (a shell condition) matches. */
 async function withPausedGit(
