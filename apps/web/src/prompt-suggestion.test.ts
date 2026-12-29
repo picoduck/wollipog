@@ -4,7 +4,7 @@ import { claimPromptSuggestionAnnouncement, promptSuggestionKey, visiblePromptSu
 
 const suggestion = { id: "turn-1", text: "Fix the dash" };
 const base: Parameters<typeof visiblePromptSuggestion>[0] = {
-  suggestion, dismissed: false, canPrompt: true, hasText: false, attachments: 0,
+  suggestion, dismissed: false, canPrompt: true, draftLoaded: true, hasText: false, attachments: 0,
   pickerOpen: false, dictating: false, editingQueued: false, answering: false, awaitingEcho: false,
 };
 
@@ -16,6 +16,7 @@ for (const [name, change] of [
   ["there is no suggestion", { suggestion: undefined }],
   ["this suggestion was dismissed", { dismissed: true }],
   ["the composer cannot send", { canPrompt: false }],
+  ["the stored draft is still loading", { draftLoaded: false }],
   ["there is text", { hasText: true }],
   ["there is an attachment", { attachments: 1 }],
   ["a picker is open", { pickerOpen: true }],
@@ -52,37 +53,45 @@ test("a suggestion is announced once, and the session's next one again", () => {
   assert.equal(claimPromptSuggestionAnnouncement("announce-a", "2"), true, "the next turn");
 });
 
-test("each session's dismissal is stored alone, by turn id, so tabs never overwrite each other's", async () => {
+test("every dismissal lasts on this device, even two made in the same moment", async () => {
   const values = new Map<string, string>();
+  /** Another tab's work, done at this tab's next use of the storage they share. */
+  let meanwhile: (() => void) | undefined;
+  const interleave = () => { const run = meanwhile; meanwhile = undefined; run?.(); };
   const prior = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
   Object.defineProperty(globalThis, "localStorage", { configurable: true, value: {
-    getItem: (key: string) => values.get(key) ?? null,
-    setItem: (key: string, value: string) => { values.set(key, value); },
+    get length() { return values.size; },
+    key: (index: number) => [...values.keys()][index] ?? null,
+    getItem: (key: string) => { const value = values.get(key) ?? null; interleave(); return value; },
+    setItem: (key: string, value: string) => { interleave(); values.set(key, value); },
     removeItem: (key: string) => { values.delete(key); },
   } });
+  const now = Date.now;
+  let clock = 0;
+  Date.now = () => ++clock;
   try {
     // Each query loads its own copy of the module, as each tab has.
     const tab = (name: string): Promise<typeof import("./prompt-suggestion.js")> => import(`./prompt-suggestion.js?tab=${name}`);
     const [first, second] = [await tab("first"), await tab("second")];
-    first.dismissPromptSuggestion("session-1", "turn-1", "one");
-    second.dismissPromptSuggestion("session-2", "turn-2", "one");
-    // The first tab has fallen behind: it dismisses an older turn after the second dismissed the newest.
-    second.dismissPromptSuggestion("session-4", "newer", "one");
-    first.dismissPromptSuggestion("session-4", "older", "one");
+    // The first tab has fallen behind, so the two dismiss different turns of one session.
+    meanwhile = () => second.dismissPromptSuggestion("session-1", "newer", "one");
+    first.dismissPromptSuggestion("session-1", "older", "one");
+    assert.equal(meanwhile, undefined, "both tabs dismissed");
     second.hidePromptSuggestion("session-3", "turn-3", "one");
     const reloaded = await tab("reloaded");
-    assert.equal(reloaded.isPromptSuggestionDismissed("session-1", "turn-1", "one"), true);
-    assert.equal(reloaded.isPromptSuggestionDismissed("session-2", "turn-2", "one"), true);
-    for (const turn of ["newer", "older"]) assert.equal(reloaded.isPromptSuggestionDismissed("session-4", turn, "one"), true, turn);
-    assert.equal(reloaded.isPromptSuggestionDismissed("session-1", "turn-2", "one"), false, "the next turn's");
-    assert.equal(reloaded.isPromptSuggestionDismissed("session-1", "turn-1", "two"), false, "another server's");
+    for (const turn of ["newer", "older"]) assert.equal(reloaded.isPromptSuggestionDismissed("session-1", turn, "one"), true, turn);
+    assert.equal(reloaded.isPromptSuggestionDismissed("session-1", "next", "one"), false, "the next turn's");
+    assert.equal(reloaded.isPromptSuggestionDismissed("session-2", "newer", "one"), false, "another session's");
+    assert.equal(reloaded.isPromptSuggestionDismissed("session-1", "newer", "two"), false, "another server's");
     assert.equal(second.isPromptSuggestionDismissed("session-3", "turn-3", "one"), true);
-    const stored = [...values].filter(([key]) => !key.startsWith("wollipog.instance-migration.")).map(([, value]) => value);
-    assert.deepEqual(stored, ["turn-1", "turn-2", "older\nnewer"], "only Escape is remembered, as turn ids");
-    for (let turn = 0; turn < 20; turn++) first.dismissPromptSuggestion("session-1", `later-${turn}`, "one");
-    assert.equal(first.isPromptSuggestionDismissed("session-1", "later-12", "one"), true);
-    assert.equal(first.isPromptSuggestionDismissed("session-1", "later-11", "one"), false, "old turns are forgotten");
+    assert.equal(reloaded.isPromptSuggestionDismissed("session-3", "turn-3", "one"), false, "only Escape is remembered");
+    assert.equal(values.size, 2);
+    for (let turn = 0; turn < 600; turn++) first.dismissPromptSuggestion("session-1", `later-${turn}`, "one");
+    assert.equal(values.size, 500, "the storage they take is bounded");
+    assert.equal(reloaded.isPromptSuggestionDismissed("session-1", "later-100", "one"), true);
+    assert.equal(reloaded.isPromptSuggestionDismissed("session-1", "later-99", "one"), false, "the oldest go first");
   } finally {
+    Date.now = now;
     if (prior) Object.defineProperty(globalThis, "localStorage", prior);
     else Reflect.deleteProperty(globalThis, "localStorage");
   }

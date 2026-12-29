@@ -7,7 +7,7 @@ import { Window } from "happy-dom";
 import type { ControlPlaneToUi, PendingApproval, PromptImageInput, RunnerView, SessionEvent, SessionView } from "@wollipog/protocol";
 import { api, type ApiClient } from "../api.js";
 import { ApiProvider } from "../api-context.js";
-import { loadComposerDraft } from "../composer-drafts.js";
+import { loadComposerDraft, saveComposerDraft, type ComposerDraft } from "../composer-drafts.js";
 import { TestMicrophone } from "../dictation-test-microphone.js";
 import { assertNoDomNode } from "../dom-test-assertions.js";
 import { installDomTestCleanup } from "../dom-test-cleanup.js";
@@ -16,7 +16,7 @@ import type { ViewNavigation } from "../navigation.js";
 import { StoreProvider, useStoreActions, useStoreSelector } from "../store.js";
 import { UI_SOCKET_OPEN, type UiConnectionRuntime, type UiSocket } from "../ui-transport.js";
 import { FeedbackProvider } from "./FeedbackProvider.js";
-import { staticPinnedSummary } from "./pinned-summary-state.js";
+import { staticPinnedSummary, type PinnedSummaryState } from "./pinned-summary-state.js";
 import { SessionDetail } from "./SessionDetail.js";
 
 const domWindow = new Window({ url: "http://localhost/" });
@@ -89,12 +89,17 @@ const settleAnnouncement = () => wait(350);
 let sequence = 0;
 const NO_MESSAGES: string[] = [];
 
-async function mount({ patch = {}, client = {}, messages = NO_MESSAGES, draftImages, media }: {
+async function mount({ patch = {}, client = {}, messages = NO_MESSAGES, draftImages, loadDraft, media, summary, panel }: {
   patch?: Partial<SessionView>;
   client?: Partial<ApiClient>;
   messages?: string[];
   /** Attachments the stored draft holds, with no text. */
   draftImages?: PromptImageInput[];
+  /** Reads the stored draft, in place of `draftImages`. */
+  loadDraft?: () => Promise<ComposerDraft | null>;
+  /** The Pinned Summary's state, and the side panel's. */
+  summary?: Partial<PinnedSummaryState>;
+  panel?: { open: boolean; mode: "requests" };
   /** Whether a media query matches; the default is a desktop with a mouse. */
   media?: (query: string) => boolean;
 } = {}) {
@@ -135,7 +140,7 @@ async function mount({ patch = {}, client = {}, messages = NO_MESSAGES, draftIma
   const rightPanel = {
     open: false, mode: "launcher" as const, width: 360, dragging: false, subagentTarget: null, expanded: false,
     toggle() {}, openMode() {}, show() {}, setMode() {}, setWidth() {}, setExpanded() {}, setDragging() {}, close() {},
-    selectSubagent() {}, showSubagent() {}, consumeSubagentFocusRequest() {},
+    selectSubagent() {}, showSubagent() {}, consumeSubagentFocusRequest() {}, ...panel,
   };
   const mountPoint = document.createElement("div");
   document.body.append(mountPoint);
@@ -153,11 +158,11 @@ async function mount({ patch = {}, client = {}, messages = NO_MESSAGES, draftIma
             sessionId={session.id}
             mode="expanded"
             rightPanel={rightPanel}
-            pinnedSummary={staticPinnedSummary(false)}
+            pinnedSummary={{ ...staticPinnedSummary(false), ...summary }}
             onOpenTerminal={() => {}}
             terminalOpen={false}
             onHideTerminal={() => {}}
-            composerDraftLoader={async () => draftImages ? { text: "", images: draftImages, updatedAt: 1 } : null}
+            composerDraftLoader={loadDraft ?? (async () => draftImages ? { text: "", images: draftImages, updatedAt: 1 } : null)}
           />
         </FeedbackProvider>
       </StoreProvider>
@@ -262,6 +267,39 @@ test("Escape hides one turn's suggestion, and the next turn's shows", async () =
   assertNotOffered(view);
   await view.push({ promptSuggestion: { id: "turn-2", text: "Add a test" } });
   assertOffered(view, "Add a test");
+});
+
+for (const [layer, options] of [
+  ["the Pinned Summary drawer", { summary: { presentation: "drawer", open: true } }],
+  ["the Requests panel", { panel: { open: true, mode: "requests" } }],
+] as const) {
+  test(`Escape is left to ${layer} before it dismisses a suggestion`, async () => {
+    const view = await mount(options);
+    assertOffered(view);
+    // The drawer and the panel close from listeners on the window, which pass over a handled event.
+    let handled: boolean | undefined;
+    const outer = (event: { defaultPrevented: boolean }) => { handled = event.defaultPrevented; };
+    domWindow.document.body.addEventListener("keydown", outer as never);
+    try { await view.press("Escape"); } finally { domWindow.document.body.removeEventListener("keydown", outer as never); }
+    assert.equal(handled, false);
+    assertOffered(view);
+    assert.equal((await view.press("Tab")).defaultPrevented, true, "its other keys still work");
+  });
+}
+
+test("nothing is offered until the stored draft has loaded, so accepting cannot replace the draft", async () => {
+  const stored = { text: "My saved words", images: [], updatedAt: 1 };
+  let load!: (draft: ComposerDraft | null) => void;
+  const view = await mount({ loadDraft: () => new Promise((resolve) => { load = resolve; }) });
+  await saveComposerDraft(view.session.id, stored.text, [], LOCAL_INSTANCE_SCOPE);
+  assertNotOffered(view);
+  for (const key of ["Tab", "ArrowRight", "Escape"]) assert.equal((await view.press(key)).defaultPrevented, false, key);
+  await act(async () => load(stored));
+  await wait(500);
+  assert.equal(view.composer.value, stored.text);
+  assert.equal((await view.storedDraft())?.text, stored.text);
+  await view.type("");
+  assertOffered(view);
 });
 
 test("Up Arrow recalls an earlier message past a suggestion", async () => {

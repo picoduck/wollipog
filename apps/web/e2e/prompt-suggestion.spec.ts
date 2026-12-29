@@ -20,7 +20,7 @@ test("the longest suggestions here are exactly 240 characters", () => {
 async function open(page: Page, suggestion: string, extra = "", above = 0) {
   const { width, height: visible } = page.viewportSize()!;
   const height = visible - above;
-  await page.goto(`/session-usage-e2e.html?width=${width}&height=${height}&composer=codex${extra}&suggestion=${encodeURIComponent(suggestion)}`);
+  await page.goto(`/session-usage-e2e.html?width=${width}&height=${height}${extra}&composer=codex&suggestion=${encodeURIComponent(suggestion)}`);
   await expect(page.locator(".composer-box")).toHaveClass(/is-suggesting/);
 }
 
@@ -48,7 +48,8 @@ async function expectWhole(page: Page, box: ".composer-input" | ".composer-idle-
       hidden: element.scrollHeight - element.clientHeight,
       sideways: element.scrollWidth - element.clientWidth,
       lines: element.clientHeight / parseFloat(style.lineHeight),
-      gap: beside.left - (rect.right - parseFloat(style.paddingRight)),
+      // Beside the text, or under it in the bar.
+      gap: Math.max(beside.left - (rect.right - parseFloat(style.paddingRight)), beside.top - rect.bottom),
     };
   }, action);
   expect(shown.hidden, "none of the suggestion is scrolled away").toBeLessThanOrEqual(1);
@@ -85,6 +86,27 @@ test.describe("with a mouse and keyboard at 1280px", () => {
       // The box gives the lines back with the suggestion.
       await input.press("Escape");
       await expect.poll(() => input.evaluate((element) => element.clientHeight)).toBeLessThanOrEqual(23);
+    });
+  }
+
+  for (const sizing of ["the stylesheet", "the script"] as const) {
+    test(`a suggestion stays whole as a docked panel narrows the composer, when ${sizing} sizes the box`, async ({ page }) => {
+      if (sizing === "the script") await denyFieldSizing(page);
+      await open(page, LONG);
+      const input = page.locator(".composer-input");
+      const before = await input.evaluate((element) => element.clientHeight);
+      for (const width of [560, 1280]) {
+        // Only the session gets narrower; the window keeps its size.
+        await page.locator(".session-detail").evaluate((element, px) => {
+          let frame: HTMLElement | null = element as HTMLElement;
+          while (frame && !frame.style.width) frame = frame.parentElement;
+          frame!.style.width = `${px}px`;
+        }, width);
+        await expect.poll(() => input.evaluate((element) => element.scrollHeight - element.clientHeight), `at ${width}px`).toBeLessThanOrEqual(1);
+        await expectWhole(page, ".composer-input", ".composer-reply-hint kbd");
+        if (width === 560) expect(await input.evaluate((element) => element.clientHeight)).toBeGreaterThan(before);
+        else await expect.poll(() => input.evaluate((element) => element.clientHeight)).toBe(before);
+      }
     });
   }
 
@@ -257,6 +279,50 @@ for (const [width, height] of [[320, 640], [393, 852]] as const) {
         await expectLastReplyReadable(page);
       });
     }
+
+    for (const sizing of ["the stylesheet", "the script"] as const) {
+      test(`in Plan mode with a long model name 240 emoji are whole too, when ${sizing} sizes the box`, async ({ page }) => {
+        if (sizing === "the script") await denyFieldSizing(page);
+        await open(page, "😀".repeat(240), "&composer=claude&plan=1");
+        await expectWhole(page, ".composer-idle-preview", ".composer-use-suggestion");
+        await page.locator(".composer-idle-preview").tap();
+        await expect(page.locator(".composer-input")).toBeFocused();
+        await expectWhole(page, ".composer-input", ".composer-use-suggestion");
+        await expectLastReplyReadable(page);
+        // Every control in the bar is whole, clear of the others and named, the model included.
+        const controls = await page.locator(".composer-bar button").filter({ visible: true }).evaluateAll((buttons) => buttons.map((button) => {
+          const { left, right, top, bottom, width, height } = button.getBoundingClientRect();
+          return { name: button.getAttribute("aria-label") ?? button.textContent ?? "", left, right, top, bottom, width, height };
+        }));
+        expect(controls.map(({ name }) => name).filter((name) => name === "")).toEqual([]);
+        expect(controls.some(({ name }) => /model/i.test(name))).toBe(true);
+        for (const { name, width, height } of controls) expect(Math.min(width, height), name).toBeGreaterThanOrEqual(24);
+        expect(controls.flatMap((a, index) => controls.slice(index + 1)
+          .filter((b) => a.left < b.right - 0.5 && b.left < a.right - 0.5 && a.top < b.bottom - 0.5 && b.top < a.bottom - 0.5)
+          .map((b) => `${a.name} / ${b.name}`))).toEqual([]);
+      });
+    }
+
+    test("the box follows the screen's height by itself, before the script fits it again", async ({ page }) => {
+      await page.addInitScript(() => {
+        const add = EventTarget.prototype.addEventListener;
+        EventTarget.prototype.addEventListener = function (this: EventTarget, ...args: Parameters<typeof add>) {
+          if (args[0] === "resize" && (this === window || this === window.visualViewport)) return;
+          add.apply(this, args);
+        };
+      });
+      await open(page, "W".repeat(240));
+      await page.locator(".composer-idle-preview").tap();
+      const input = page.locator(".composer-input");
+      await expect(input).toBeFocused();
+      const before = await input.evaluate((element) => element.clientHeight);
+      for (const visible of [320, height]) {
+        await page.setViewportSize({ width, height: visible });
+        await expect.poll(() => input.evaluate((element) => element.clientHeight - parseFloat(getComputedStyle(element).maxHeight)),
+          `the limit holds at ${visible}px`).toBeLessThanOrEqual(1);
+      }
+      await expect.poll(() => input.evaluate((element) => element.clientHeight)).toBe(before);
+    });
 
     test("under the app's header the longest suggestion leaves the reply readable, and an open keyboard leaves Use and Send", async ({ page }) => {
       const text = "W".repeat(240);

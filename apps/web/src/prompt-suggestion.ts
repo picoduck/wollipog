@@ -1,6 +1,6 @@
 import { useSyncExternalStore } from "react";
 import type { PromptSuggestion } from "@wollipog/protocol";
-import { instanceResourceKey, loadInstanceStorageValue, saveInstanceStorageValue } from "./instance-storage.js";
+import { instanceResourceKey, instanceStorageKey } from "./instance-storage.js";
 
 /** Suggested Follow-Ups in the composer (#5537): when a suggestion shows, which key does what, and
  * which ones are over. A suggestion's text is never stored or sent from here. */
@@ -10,6 +10,8 @@ export function visiblePromptSuggestion(input: {
   suggestion: PromptSuggestion | undefined;
   dismissed: boolean;
   canPrompt: boolean;
+  /** The stored draft is in the box, or there is none. Until then an empty box may be about to fill. */
+  draftLoaded: boolean;
   hasText: boolean;
   attachments: number;
   pickerOpen: boolean;
@@ -20,7 +22,7 @@ export function visiblePromptSuggestion(input: {
   awaitingEcho: boolean;
 }): PromptSuggestion | null {
   const { suggestion } = input;
-  if (!suggestion || input.dismissed || !input.canPrompt || input.hasText ||
+  if (!suggestion || input.dismissed || !input.canPrompt || !input.draftLoaded || input.hasText ||
       input.attachments > 0 || input.pickerOpen || input.dictating || input.editingQueued ||
       input.answering || input.awaitingEcho) {
     return null;
@@ -41,12 +43,20 @@ export function promptSuggestionKey(
  * time, so the newest id is all there is to remember. */
 const hidden = new Map<string, string>();
 const listeners = new Set<() => void>();
-const dismissedKey = (sessionId: string) => `wollipog.composer.dismissed-suggestion.${sessionId}`;
-/** A session's dismissed turns on this device, newest first. Several are kept, because a tab that has
- * fallen behind can dismiss an older turn's suggestion after another tab dismissed the newest. */
-const DISMISSED_TURNS_KEPT = 8;
-const dismissedTurns = (sessionId: string, instanceScope: string): string[] =>
-  loadInstanceStorageValue(dismissedKey(sessionId), instanceScope)?.split("\n") ?? [];
+/** Each dismissal on this device is its own entry, holding when it was made, so tabs that dismiss at the
+ * same moment never write over each other. */
+const DISMISSED = "wollipog.composer.dismissed-suggestion.";
+const DISMISSALS_KEPT = 500;
+const dismissedKey = (sessionId: string, id: string, instanceScope: string) =>
+  instanceStorageKey(`${DISMISSED}${sessionId}.${id}`, instanceScope);
+
+function forgetOldestDismissals(): void {
+  const keys = Array.from({ length: localStorage.length }, (_, index) => localStorage.key(index))
+    .filter((key): key is string => key?.includes(DISMISSED) ?? false);
+  if (keys.length <= DISMISSALS_KEPT) return;
+  const made = new Map(keys.map((key) => [key, Number(localStorage.getItem(key))]));
+  for (const key of keys.sort((a, b) => made.get(b)! - made.get(a)!).slice(DISMISSALS_KEPT)) localStorage.removeItem(key);
+}
 
 /** Hides one suggestion in this page. The session's next suggestion has another id, so it shows. */
 export function hidePromptSuggestion(sessionId: string, id: string, instanceScope: string): void {
@@ -56,14 +66,22 @@ export function hidePromptSuggestion(sessionId: string, id: string, instanceScop
 
 /** Hides one suggestion on this device, so it stays away after a reload and in other tabs. */
 export function dismissPromptSuggestion(sessionId: string, id: string, instanceScope: string): void {
-  const turns = [id, ...dismissedTurns(sessionId, instanceScope).filter((turn) => turn !== id)].slice(0, DISMISSED_TURNS_KEPT);
-  saveInstanceStorageValue(dismissedKey(sessionId), turns.join("\n"), instanceScope);
+  try {
+    localStorage.setItem(dismissedKey(sessionId, id, instanceScope), String(Date.now()));
+    forgetOldestDismissals();
+  } catch {
+    /* Storage can be full or refused; the suggestion still goes from this page. */
+  }
   hidePromptSuggestion(sessionId, id, instanceScope);
 }
 
 export function isPromptSuggestionDismissed(sessionId: string, id: string, instanceScope: string): boolean {
-  return hidden.get(instanceResourceKey(sessionId, instanceScope)) === id ||
-    dismissedTurns(sessionId, instanceScope).includes(id);
+  if (hidden.get(instanceResourceKey(sessionId, instanceScope)) === id) return true;
+  try {
+    return localStorage.getItem(dismissedKey(sessionId, id, instanceScope)) !== null;
+  } catch {
+    return false;
+  }
 }
 
 function subscribe(listener: () => void): () => void {

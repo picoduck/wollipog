@@ -8310,8 +8310,9 @@ textarea.composer-answer-input {
   max-height: var(--suggestion-max);
   padding-right: var(--suggestion-action);
 }
-/* WebKit sizes the box to its placeholder past the box's own limit. */
-.composer-box.is-suggesting > .composer-input::placeholder { max-height: var(--suggestion-max); }
+/* WebKit sizes the box to its placeholder past the box's own limit. Inherited, because WebKit does not
+   work a viewport unit out again for a placeholder when the screen changes. */
+.composer-box.is-suggesting > .composer-input::placeholder { max-height: inherit; }
 .composer-suggestion-action {
   position: relative;
   height: 0;
@@ -8337,14 +8338,15 @@ textarea.composer-answer-input {
   .composer-box.is-suggesting > .composer-input { min-height: var(--control-h); }
 }
 /* A suggestion too tall to show whole beside Use has the full width, and the bar takes Use
-   (`fitComposerSuggestion`). The model chip gives it the room: its mark stays, and its name says the rest. */
+   (`fitComposerSuggestion`). The model chip gives it the room: its mark stays, and its name says the rest.
+   Where that isn't enough, as beside the Plan pill on a narrow phone, the bar takes a second row. */
 .composer-box[data-suggestion-wide] { --suggestion-action: 0px; }
 .composer-box[data-suggestion-wide] > .composer-suggestion-action,
 .composer-box:not(.idle-collapsed, [data-suggestion-wide]) .cbar-left > .composer-use-suggestion { display: none; }
-.composer-box[data-suggestion-wide]:not(.idle-collapsed) :is(.composer-bar, .cbar-left, .cbar-right) { gap: var(--space-1); }
+.composer-box[data-suggestion-wide]:not(.idle-collapsed) :is(.composer-bar, .cbar-left, .cbar-right) { flex-wrap: wrap; gap: var(--space-1); }
 .composer-box[data-suggestion-wide]:not(.idle-collapsed) .cbar-left > * { flex: none; }
 .composer-box[data-suggestion-wide]:not(.idle-collapsed) .cbar-left > .composer-use-suggestion { order: 1; margin-left: auto; }
-.composer-box[data-suggestion-wide] .composer-bar:not(:has(.plan-toggle)) .model-chip :is(.cbar-model, .cbar-context, .cbar-effort) { display: none; }
+.composer-box[data-suggestion-wide] .model-chip :is(.cbar-model, .cbar-context, .cbar-effort) { display: none; }
 /* A short touch screen sets the open box's suggestion in the idle capsule's type, so the longest one
    leaves the last reply readable above it. The input's own text stays 16px, which iOS needs. Firefox
    takes a placeholder's line height from the box. */
@@ -8792,7 +8794,7 @@ textarea.composer-answer-input {
      and with Plan on the mark, the effort and the chevron go too. Effort stays one tap away in
      Model Settings. */
   .model-chip .cbar-context { display: none; }
-  .composer-bar:has(.plan-toggle) .model-chip :is(.agent-icon, .cbar-effort, .cbar-caret) { display: none; }
+  .composer-box:not([data-suggestion-wide]) .composer-bar:has(.plan-toggle) .model-chip :is(.agent-icon, .cbar-effort, .cbar-caret) { display: none; }
 }
 /* A permission menu row whose mode skips approvals carries the shield's risk warning: amber on the
    icon only, never the row's words, fill or edge (§21 item 5). The glyph inherits it, so forced
