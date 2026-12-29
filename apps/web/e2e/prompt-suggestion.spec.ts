@@ -41,6 +41,20 @@ async function denyFieldSizing(page: Page) {
   });
 }
 
+/** WebKit now and then changes the screen without a resize event: here the app hears none for this height. */
+async function silenceResizeAt(page: Page, silent: number) {
+  await page.addInitScript((height) => {
+    const add = EventTarget.prototype.addEventListener;
+    EventTarget.prototype.addEventListener = function (this: EventTarget, ...args: Parameters<typeof add>) {
+      const [type, listener] = args;
+      if (type === "resize" && (this === window || this === window.visualViewport) && typeof listener === "function") {
+        args[1] = (event) => { if (innerHeight !== height) listener.call(this, event); };
+      }
+      add.apply(this, args);
+    };
+  }, silent);
+}
+
 /** The box that shows the suggestion holds all of it, and what accepts it stands clear of the text. */
 async function expectWhole(page: Page, box: ".composer-input" | ".composer-idle-preview", action: string) {
   const shown = await page.locator(box).evaluate((element, selector) => {
@@ -72,8 +86,14 @@ async function expectWhole(page: Page, box: ".composer-input" | ".composer-idle-
 async function expectLastReplyReadable(page: Page) {
   await expect.poll(async () => {
     const reader = (await page.locator(".detail-reader").boundingBox())!;
-    const reply = (await page.getByText(/^Answer 4:/).boundingBox())!;
-    return Math.min(reply.y - reader.y, reader.y + reader.height - reply.y - reply.height);
+    // The lines themselves, without the space around them.
+    const reply = await page.getByText(/^Answer 4:/).evaluate((element) => {
+      const range = document.createRange();
+      range.selectNodeContents(element);
+      const { top, bottom } = range.getBoundingClientRect();
+      return { top, bottom };
+    });
+    return Math.min(reply.top - reader.y, reader.y + reader.height - reply.bottom);
   }, "the last reply is whole inside the transcript").toBeGreaterThanOrEqual(0);
 }
 
@@ -285,9 +305,9 @@ for (const [width, height] of [[320, 640], [393, 852]] as const) {
     }
 
     for (const sizing of ["the stylesheet", "the script"] as const) {
-      test(`in Plan mode with a long model name the widest words are whole too, when ${sizing} sizes the box`, async ({ page }) => {
+      test(`in Plan mode with a long model name, under the app's header, the widest words are whole too, when ${sizing} sizes the box`, async ({ page }) => {
         if (sizing === "the script") await denyFieldSizing(page);
-        await open(page, WORDS, "&composer=claude&plan=1");
+        await open(page, WORDS, "&composer=claude&plan=1", 48);
         await expectWhole(page, ".composer-idle-preview", ".composer-use-suggestion");
         await page.locator(".composer-idle-preview").tap();
         await expect(page.locator(".composer-input")).toBeFocused();
@@ -329,21 +349,33 @@ for (const [width, height] of [[320, 640], [393, 852]] as const) {
       await expect.poll(() => input.evaluate((element) => element.clientHeight)).toBe(before);
     });
 
+    test.describe("from a short screen", () => {
+      test.use({ viewport: { width, height: 640 } });
+
+      for (const sizing of ["the stylesheet", "the script"] as const) {
+        test(`the suggestion is whole when a taller screen, unannounced, sets it in larger type, when ${sizing} sizes the box`, async ({ page }) => {
+          if (sizing === "the script") await denyFieldSizing(page);
+          await silenceResizeAt(page, 852);
+          await open(page, LONG);
+          await page.locator(".composer-idle-preview").tap();
+          const input = page.locator(".composer-input");
+          await expect(input).toBeFocused();
+          const type = () => input.evaluate((element) => parseFloat(getComputedStyle(element, "::placeholder").fontSize));
+          const hidden = () => input.evaluate((element) => element.scrollHeight - element.clientHeight);
+          const before = await type();
+          expect(await hidden()).toBeLessThanOrEqual(1);
+          await page.setViewportSize({ width, height: 852 });
+          await expect.poll(type).toBeGreaterThan(before);
+          await expect.poll(hidden).toBeLessThanOrEqual(1);
+        });
+      }
+    });
+
     for (const sizing of ["the stylesheet", "the script"] as const) {
       test(`the suggestion is whole again each time the screen grows back unannounced, when ${sizing} sizes the box`, async ({ page }) => {
         if (sizing === "the script") await denyFieldSizing(page);
-        // WebKit now and then changes the screen without a resize event: the app hears none for the full height.
-        await page.addInitScript((full) => {
-          const add = EventTarget.prototype.addEventListener;
-          EventTarget.prototype.addEventListener = function (this: EventTarget, ...args: Parameters<typeof add>) {
-            const [type, listener] = args;
-            if (type === "resize" && (this === window || this === window.visualViewport) && typeof listener === "function") {
-              args[1] = (event) => { if (innerHeight !== full) listener.call(this, event); };
-            }
-            add.apply(this, args);
-          };
-        }, height);
-        await open(page, "😀".repeat(240));
+        await silenceResizeAt(page, height);
+        await open(page, WIDE);
         await page.locator(".composer-idle-preview").tap();
         const input = page.locator(".composer-input");
         await expect(input).toBeFocused();
@@ -356,9 +388,10 @@ for (const [width, height] of [[320, 640], [393, 852]] as const) {
         for (let round = 0; round < 3; round++) {
           for (const visible of [400, 320]) {
             await page.setViewportSize({ width, height: visible });
-            await expect.poll(async () => (await layout()).hidden, `it scrolls at ${visible}px`).toBeGreaterThan(0);
-            await expect.poll(async () => (await layout()).wide, `Use is beside it at ${visible}px`).toBe(false);
           }
+          // No font shows it whole here.
+          await expect.poll(async () => (await layout()).hidden, "it scrolls at 320px").toBeGreaterThan(0);
+          await expect.poll(async () => (await layout()).wide, "Use is beside it at 320px").toBe(false);
           await page.setViewportSize({ width, height });
           await expect.poll(layout, `restore ${round + 1}`).toEqual(before);
         }

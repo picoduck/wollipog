@@ -6648,7 +6648,9 @@ function SessionDetailLoaded({
   useLayoutEffect(() => {
     const box = inputRef.current?.closest<HTMLElement>(".composer-box");
     const text = composerIdleCollapsed ? box?.querySelector<HTMLElement>(".composer-idle-preview") : inputRef.current;
-    const size = () => `${text?.clientWidth}x${text?.clientHeight}`;
+    // The page's root is as tall as the screen.
+    const screen = document.documentElement;
+    const size = () => [text, screen].map((element) => `${element?.clientWidth}x${element?.clientHeight}`).join();
     let fitted = "";
     const fit = () => {
       if (box && text) fitComposerSuggestion(box, text, suggestionHasUse, () => autoGrowComposerRef.current());
@@ -6662,12 +6664,14 @@ function SessionDetailLoaded({
       window.cancelAnimationFrame(frame);
       frame = window.requestAnimationFrame(fit);
     };
-    // A size that fitting didn't leave says the composer narrowed. It also says the screen changed, which
-    // WebKit can do without a resize event.
+    // A size that fitting didn't leave says the composer narrowed, or that the screen changed, which WebKit
+    // can do without a resize event. The text alone can't say the latter: the script sets its height, and
+    // a taller screen may only set it in larger type.
     const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(() => {
       if (size() !== fitted) refit();
     });
     if (text) observer?.observe(text);
+    observer?.observe(screen);
     window.addEventListener("resize", refit);
     window.visualViewport?.addEventListener("resize", refit);
     return () => {
