@@ -1072,13 +1072,6 @@ export function projectSessionEventPayloadForProtocol(
     const { automatic: _automatic, ...legacy } = payload;
     return legacy;
   }
-  // An older peer would count a suggested follow-up's usage as a turn's (#5539). It gets an empty record
-  // of a child tool instead, which it neither bills nor shows. Nothing is omitted, so this applies even
-  // where `sessionEventWireProjectionRequiredForProtocol` is false: numbering and epoch stay the same.
-  if (payload.kind === "token_usage" && payload.promptSuggestion &&
-      !runnerSupportsProtocol(protocolVersion, "promptSuggestionRequests")) {
-    return { kind: "token_usage", inputTokens: 0, outputTokens: 0, parentToolUseId: "prompt_suggestion" };
-  }
   return payload;
 }
 
@@ -7004,13 +6997,11 @@ export type SessionEventPayload =
       liveUsage?: "provisional" | "republished" | "settled";
       /** This child thread is billed independently of its parent thread. */
       independentUsage?: true;
-      /** v448 (#5539): a suggested follow-up's own request, not a turn's. It counts toward totals only:
-       * it changes no turn's figures or context use, and never by itself pauses a session or raises a
-       * card. The runner reports it just after a turn's own next usage or when the session ends, so
-       * `at` says when it was spent. This event is the only record of it: no snapshot total includes it,
-       * and the control plane counts each `id` of a session once, however often it reads the history.
-       * `at` is a clock's time, which can repeat or step back, so it never tells two apart. */
-      promptSuggestion?: { id: string; at: number };
+      /** v448 (#5539): what suggested follow-ups used since the last record, beside and never part of this
+       * record's own figures. A turn's next own usage carries them, so budgets see both at once and a
+       * suggestion never pauses a session or raises a card by itself. When a session ends first, a record
+       * without usage of its own does (`promptSuggestionUsageOnly`). An older peer ignores them. */
+      promptSuggestions?: PromptSuggestionUsageRecord[];
       /** Request-level pricing coordinates; token deltas alone cannot identify a context tier. */
       pricingContext?: { requestInputTokens?: number; serviceTier?: string };
       /** The spawning agent/task tool when this usage belongs to a subagent (v31+). */
@@ -7018,6 +7009,31 @@ export type SessionEventPayload =
       /** Provider-reported subagent duration when available; otherwise the UI uses tool timestamps. */
       durationMs?: number;
     };
+
+/** What one suggested follow-up's request used (v448, #5539). It counts toward totals only, and this is
+ * the only record of it: no snapshot total includes it. The control plane counts each `id` of a session
+ * once, however often it reads the history. `at` is when it was spent: a clock's time, which can repeat
+ * or step back, so it never tells two apart. */
+export interface PromptSuggestionUsageRecord {
+  id: string;
+  at: number;
+  model?: string;
+  inputTokens?: number;
+  outputTokens?: number;
+  cachedInputTokens?: number;
+  cacheCreationInputTokens?: number;
+  reasoningOutputTokens?: number;
+  costUsd?: number;
+  pricingContext?: { requestInputTokens?: number; serviceTier?: string };
+}
+
+/** The `parentToolUseId` of a record that only carries `promptSuggestions`. Every peer reads the record as a
+ * child tool's, which it neither bills nor shows. */
+export const PROMPT_SUGGESTION_USAGE_PARENT = "prompt_suggestion";
+
+export function promptSuggestionUsageOnly(payload: SessionEventPayload): boolean {
+  return payload.kind === "token_usage" && payload.parentToolUseId === PROMPT_SUGGESTION_USAGE_PARENT;
+}
 
 export type SessionEventKind = SessionEventPayload["kind"];
 

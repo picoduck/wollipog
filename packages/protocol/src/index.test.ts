@@ -1545,14 +1545,9 @@ test("additive session-event kinds use explicit older-peer policies without muta
   assert.equal(sessionEventWireProjectionRequiredForProtocol(214), true);
   assert.equal(sessionEventWireProjectionRequiredForProtocol(215), true);
   assert.equal(sessionEventWireProjectionRequiredForProtocol(216), false);
-  // A suggested follow-up's usage (#5539) reaches an older peer as an empty record that it neither bills
-  // nor shows, so no event is omitted and the variant stays the exact one.
-  const suggested = { kind: "token_usage", inputTokens: 900, outputTokens: 24, promptSuggestion: { id: "a", at: 1 } } as const;
-  for (const older of [216, 447, undefined]) {
-    assert.deepEqual(projectSessionEventPayloadForProtocol(suggested, older),
-      { kind: "token_usage", inputTokens: 0, outputTokens: 0, parentToolUseId: "prompt_suggestion" });
-  }
-  assert.equal(projectSessionEventPayloadForProtocol(suggested, 448), suggested);
+  // Suggested follow-ups' usage (#5539) is beside a record's own figures, so an older peer gets the same one.
+  const suggested = { kind: "token_usage", inputTokens: 5, promptSuggestions: [{ id: "a", at: 1, inputTokens: 900 }] } as const;
+  for (const version of [216, 447, 448]) assert.equal(projectSessionEventPayloadForProtocol(suggested as never, version), suggested);
   assert.equal(sessionEventWireProjectionRequiredForProtocol(447), false);
   assert.equal(sessionEventWireProjectionVariant(214), 1);
   assert.equal(sessionEventWireProjectionVariant(215), 1);

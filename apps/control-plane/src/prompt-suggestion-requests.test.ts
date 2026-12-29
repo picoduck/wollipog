@@ -2,8 +2,8 @@
  * the usage they cost counts. */
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { accrueRatePricedUsage, DEFAULT_ORCHESTRATOR_DEFAULTS, PROTOCOL_VERSION, RUNNER_CAPABILITY_MIN_PROTOCOL, type AgentCapabilities,
-  type SessionConfig, type SessionEventPayload, type SessionSnapshot } from "@wollipog/protocol";
+import { accrueRatePricedUsage, DEFAULT_ORCHESTRATOR_DEFAULTS, PROMPT_SUGGESTION_USAGE_PARENT, PROTOCOL_VERSION, RUNNER_CAPABILITY_MIN_PROTOCOL,
+  type AgentCapabilities, type PromptSuggestionUsageRecord, type SessionConfig, type SessionEventPayload, type SessionSnapshot } from "@wollipog/protocol";
 import { correctionFrame } from "./claude-cost-reconciliation.js";
 import { harness as campaign } from "./campaign-allocation-test-fixture.js";
 import { ControlPlaneDb } from "./db.js";
@@ -226,8 +226,29 @@ test("only a message a signed-in person sends is marked as one, and only for a r
   }
 });
 
-const suggestion = (usage: Partial<Extract<SessionEventPayload, { kind: "token_usage" }>> = {}): SessionEventPayload => ({ kind: "token_usage",
-  model: "rated", inputTokens: 900, outputTokens: 100, pricingContext: { requestInputTokens: 900 }, promptSuggestion: { id: "a", at: NOW }, ...usage });
+/** What a suggestion used, as a turn's record or one of its own carries it. */
+const used = (usage: Partial<PromptSuggestionUsageRecord> = {}): PromptSuggestionUsageRecord => ({ id: "a", at: NOW,
+  model: "rated", inputTokens: 900, outputTokens: 100, pricingContext: { requestInputTokens: 900 }, ...usage });
+const suggestion = (usage?: Partial<PromptSuggestionUsageRecord>): SessionEventPayload =>
+  ({ kind: "token_usage", parentToolUseId: PROMPT_SUGGESTION_USAGE_PARENT, promptSuggestions: [used(usage)] });
+
+test("a turn's record that carries a suggestion is checked at once against both, and its own figures stay its own", () => {
+  for (const [label, config, daily, card, holds] of [["session budget", { costBudgetUsd: 1 }, null, "cost_budget", 0],
+    ["checkpoint", { costCheckpointsUsd: [1] }, null, "cost_checkpoint", 1], ["daily budget", {}, 1, "daily_budget", 1]] as const) {
+    const h = harness();
+    h.create("s", config as SessionConfig);
+    h.db.setUsageDailyBudget(h.local.organizationId, daily, NOW);
+    try {
+      h.db.updateSessionStatus("s", "running", NOW);
+      h.svc.onSessionEvent("s", { kind: "token_usage", model: "rated", inputTokens: 500, outputTokens: 0, promptSuggestions: [used({ inputTokens: 500 })] });
+      const session = h.db.getSession("s")!;
+      assert.deepEqual([session.costUsd, h.tokens("s"), session.pendingApproval?.kind], [1.1, [1_000, 100], card], label);
+      const frames = (type: string) => h.sent.filter((frame) => frame.type === type) as unknown as Array<{ costUsd: number; promptSuggestionCostUsd?: number }>;
+      assert.deepEqual(frames("priced_session_cost").map(({ costUsd, promptSuggestionCostUsd }) => [costUsd, promptSuggestionCostUsd]), [[1.1, 0.6]], `${label}: one price`);
+      assert.equal(frames("rearm_governance").length, holds, `${label}: the queue is held where the runner does not check the limit itself`);
+    } finally { h.db.close(); }
+  }
+});
 
 test("a suggestion's usage joins the session's totals and passes a budget without a card; the next real usage is gated", () => {
   for (const [label, config, daily, card] of [["session budget", { costBudgetUsd: 1 }, null, "cost_budget"],
@@ -275,7 +296,7 @@ test("a suggestion that spends a campaign's allowance stops nothing by itself; t
   const h = campaign();
   try {
     const limit = h.db.campaignBudgets.allocation("root")!.costUsd!;
-    h.svc.onSessionEvent("root", { ...suggestion({ model: "claude-opus-5-5" }), inputTokens: 1, costUsd: limit } as SessionEventPayload);
+    h.svc.onSessionEvent("root", suggestion({ model: "claude-opus-5-5", inputTokens: 1, costUsd: limit }));
     assert.equal(h.db.getSession("root")!.status, "running");
     assert.equal(h.db.getSession("root")!.costUsd, limit);
     h.svc.onSessionEvent("root", { kind: "token_usage", model: "claude-opus-5-5", inputTokens: 1, outputTokens: 0 });
@@ -306,7 +327,7 @@ test("a suggestion made yesterday and reported today counts toward yesterday's b
   h.db.setUsageDailyBudget(h.local.organizationId, 1, NOW);
   try {
     h.db.updateSessionStatus("s", "running", NOW);
-    h.svc.onSessionEvent("s", suggestion({ promptSuggestion: { id: "a", at: Date.now() - 86_400_000 } }));
+    h.svc.onSessionEvent("s", suggestion({ at: Date.now() - 86_400_000 }));
     assert.ok(h.db.getSession("s")!.updatedAt >= NOW, "the session itself changed now");
     h.svc.onSessionEvent("s", { kind: "token_usage", model: "rated", inputTokens: 1, outputTokens: 0 });
     const session = h.db.getSession("s")!;
@@ -322,7 +343,8 @@ const SNAPSHOT: SessionSnapshot = { id: "s", workspaceId: "ws", agentId: "a", ti
 test("however a control plane gets a history, each suggestion counts once, on its own day, and never through a snapshot", () => {
   const yesterday = NOW - 86_400_000;
   const turn = (inputTokens: number, extra = {}): SessionEventPayload => ({ kind: "token_usage", model: "rated", inputTokens, outputTokens: 100, ...extra });
-  const made = (at: number, extra = {}) => suggestion({ promptSuggestion: { id: `s${at}`, at }, ...extra });
+  const made = (at: number, extra = {}) => suggestion({ id: `s${at}`, at, ...extra });
+  const carrying = (...ats: number[]) => ({ promptSuggestions: ats.map((at) => used({ id: `s${at}`, at })) });
   const histories: Array<[string, SessionEventPayload[]]> = [
     ["only a suggestion", [made(yesterday)]],
     ["a turn, then a suggestion", [turn(900), made(yesterday)]],
@@ -330,11 +352,14 @@ test("however a control plane gets a history, each suggestion counts once, on it
     ["a cost the provider reports for both", [turn(900, { costUsd: 0.25 }), made(yesterday, { costUsd: 0.125 }), turn(400, { costUsd: 0.5 })]],
     ["a suggestion without a rate", [turn(900), made(yesterday, { model: "no-rate" }), turn(400)]],
     ["one the runner recorded twice around a crash", [turn(900), made(yesterday), made(yesterday), turn(400)]],
+    ["a turn that carries one", [turn(900), turn(1_900, carrying(yesterday)), turn(400)]],
+    ["a turn that carries two, whose costs its provider reports", [turn(900, { costUsd: 0.25, ...carrying(yesterday, yesterday + 1) }), made(yesterday + 2)]],
+    ["one carried again after a crash, then once more on its own", [turn(900, carrying(yesterday)), turn(400, carrying(yesterday, yesterday + 1)), made(yesterday)]],
   ];
   for (const [label, events] of histories) for (let kept = 0; kept <= events.length; kept++) for (const mode of ["entries", "no entries", "incomplete"] as const) {
     const live = harness(), restored = harness();
     try {
-      let ordinary: ReturnType<typeof accrueRatePricedUsage> = [], tokensIn = 0, tokensOut = 0, reported = 0;
+      let ordinary: ReturnType<typeof accrueRatePricedUsage> = [], tokensIn = 0, tokensOut = 0;
       let acknowledged: { costUsd: number; promptSuggestionCostUsd?: number } = { costUsd: 0 };
       const base = { ...SNAPSHOT, config: { model: "rated" }, ...(mode === "no entries" ? {} : { ratePricedUsage: [] }) };
       for (const h of [live, restored]) {
@@ -352,19 +377,20 @@ test("however a control plane gets a history, each suggestion counts once, on it
         live.sent.splice(0);
         live.svc.onSessionEvent("s", payload);
         const usage = payload as Extract<SessionEventPayload, { kind: "token_usage" }>;
-        const cost = usage.costUsd ?? (usage.model === "rated" ? (usage.inputTokens! + usage.outputTokens!) / 1_000 : 0);
-        const frame = live.sent.find((sent) => sent.type === "priced_session_cost") as unknown as typeof acknowledged | undefined;
-        assert.ok(frame, "the runner learns every new total");
-        acknowledged = frame;
-        if (usage.promptSuggestion) {
-          if (seen.has(usage.promptSuggestion.id)) continue;
-          seen.add(usage.promptSuggestion.id);
-        } else {
+        const count = (one: PromptSuggestionUsageRecord | typeof usage) => {
+          const cost = one.costUsd ?? (one.model === "rated" ? (one.inputTokens! + one.outputTokens!) / 1_000 : 0);
+          spent += cost; tokensIn += one.inputTokens!; tokensOut += one.outputTokens!;
+          return cost;
+        };
+        const frames = live.sent.filter((sent) => sent.type === "priced_session_cost") as unknown as Array<typeof acknowledged>;
+        assert.equal(frames.length, usage.parentToolUseId ? 0 : 1, "the runner learns the whole total with each turn's usage, in one price");
+        if (frames[0]) acknowledged = frames[0];
+        if (!usage.parentToolUseId) {
           // What the runner's own record holds: turns' usage, and the price it was last told.
-          ordinary = accrueRatePricedUsage(ordinary!, payload); turnTokens += usage.inputTokens!; reported += usage.costUsd ?? 0;
-          spentToday += cost;
+          ordinary = accrueRatePricedUsage(ordinary!, payload); turnTokens += usage.inputTokens!;
+          spentToday += count(usage);
         }
-        spent += cost; tokensIn += usage.inputTokens!; tokensOut += usage.outputTokens!;
+        for (const one of usage.promptSuggestions ?? []) if (!seen.has(one.id)) { seen.add(one.id); count(one); }
       }
       const costUsd = acknowledged.costUsd - (acknowledged.promptSuggestionCostUsd ?? 0);
       const snapshot = (h: typeof live, historyEpoch = 20) => h.db.updateSessionFromSnapshot("s", { ...base, seq: events.length, historyEpoch,
@@ -398,7 +424,7 @@ test("a suggestion counts on the day it was spent, even if the clock stepped bac
     const h = harness();
     h.create("s");
     try {
-      const payload = suggestion({ promptSuggestion: { id: "a", at } });
+      const payload = suggestion({ at });
       if (live) h.svc.onSessionEvent("s", payload, 1, ts, "r");
       else {
         h.db.updateSessionFromSnapshot("s", SNAPSHOT, NOW);
@@ -416,7 +442,7 @@ test("suggestions are told apart by their ids, whatever the runner's clock did",
   // Each event's own time, and the time its suggestion says it was spent.
   const events = ([["a", NOW, NOW + 9_000], ["b", NOW, NOW + 9_000], ["c", NOW - 60_000, NOW + 5], ["d", NOW - 60_000, NOW + 7],
     ["a", NOW - 120_000, NOW + 9_000], ["c", NOW + 60_000, NOW + 5]] as const)
-    .map(([id, ts, at], index) => ({ seq: index + 1, ts, payload: suggestion({ inputTokens: SIZE[id], outputTokens: 0, promptSuggestion: { id, at } }) }));
+    .map(([id, ts, at], index) => ({ seq: index + 1, ts, payload: suggestion({ id, at, inputTokens: SIZE[id], outputTokens: 0 }) }));
   const read = (historyEpoch: number) => assert.equal(h.db.appendHydratedPage("s",
     { afterSeq: 0, historyEpoch, eventEpoch: h.db.getSession("s")!.eventEpoch ?? 0 }, events).applied, true);
   const check = (step: string) => assert.deepEqual([h.tokens("s"), h.db.getSession("s")!.costUsd], [[1_500, 0], 1.5], step);

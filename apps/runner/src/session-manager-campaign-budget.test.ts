@@ -55,7 +55,7 @@ test("a final budget checkpoint leaves suggested follow-ups to their own events 
     try {
       const usage=(costUsd:number,extra={})=>h.db.appendEvent("worker",{kind:"token_usage",inputTokens:1,costUsd,...extra},2,{accrueUsage:true});
       usage(2);
-      if(read) usage(1,{promptSuggestion:{id:"a",at:2}});
+      if(read) usage(0,{promptSuggestions:[{id:"a",at:2,inputTokens:1,costUsd:1}]});
       h.store.patchMeta("worker",{status:"idle",costUsd:3,promptSuggestionCostUsd:1});
       h.manager.stop("worker");
       assert.equal(h.settle().costUsd,2);

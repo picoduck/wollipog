@@ -1185,8 +1185,6 @@ export class TimelineBuilder {
         // A live request record is display-only; the record that closes its window reports the
         // same request again, and it alone ends the turn (#3086).
         if (p.liveUsage === "provisional") break;
-        // A suggested follow-up's request belongs to no turn (#5539).
-        if (p.promptSuggestion) break;
         if (!p.parentToolUseId) {
           if (this.usageOwner == null || this.turnActivitySinceCompletion()) {
             this.usageOwner = continuationOwner(null, this.activeUserIndex);

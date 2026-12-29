@@ -142,6 +142,7 @@ import {
   isPromptImageReference,
   isWorkspaceReference,
   promptImageCount,
+  PROMPT_SUGGESTION_USAGE_PARENT,
   PROTOCOL_VERSION,
   providerSupportsConversationFork,
   queueHoldReason,
@@ -15328,8 +15329,8 @@ export class SessionManager {
   }
 
   /** Counts a request's usage without letting it stop a session: the control plane re-checks every budget
-   * when a turn ends or an idle session reports, so the record waits for usage of a turn's own, which
-   * budgets do apply to, or for the session's end. */
+   * when a turn ends or an idle session reports, so it waits for a turn's own next usage, whose record
+   * carries it (`emitEvent`), or for the session's end. */
   private recordSuggestionUsage(sessionId: string, usage: PromptSuggestionUsage): void {
     const meta = this.store.readMeta(sessionId);
     if (!meta) return;
@@ -15341,20 +15342,23 @@ export class SessionManager {
   private reportSuggestionUsage(sessionId: string): void {
     if (this.active.get(sessionId)?.historyIntegrityFailure) return;
     try {
-      for (const { id, at, ...usage } of this.store.readMeta(sessionId)?.promptSuggestionUsage ?? []) {
-        // Kept until history holds it. A crash in between repeats the event, which counts once by its `id`.
-        // Not `emitEvent`: that fails the session when a write fails, and this one can wait.
-        const stored = this.store.appendEvent(sessionId, { kind: "token_usage", ...usage, promptSuggestion: { id, at } });
-        if (!stored) return;
-        this.send({ type: "session_event", sessionId, payload: stored.payload, seq: stored.seq, ts: stored.ts });
-        const rest = this.store.readMeta(sessionId)?.promptSuggestionUsage?.filter((waiting) => waiting.id !== id);
-        this.store.patchMeta(sessionId, { promptSuggestionUsage: rest?.length ? rest : undefined });
-        this.store.flush(sessionId);
-      }
+      const promptSuggestions = this.store.readMeta(sessionId)?.promptSuggestionUsage;
+      if (!promptSuggestions?.length) return;
+      // Not `emitEvent`: that fails the session when a write fails, and this one can wait.
+      const stored = this.store.appendEvent(sessionId, { kind: "token_usage", parentToolUseId: PROMPT_SUGGESTION_USAGE_PARENT, promptSuggestions });
+      if (!stored) return;
+      this.send({ type: "session_event", sessionId, payload: stored.payload, seq: stored.seq, ts: stored.ts });
+      this.clearReportedSuggestions(sessionId);
     } catch (error) {
-      // Neither the running turn nor any other session's startup may fail with it.
+      // No other session's startup may fail with it.
       this.log(`prompt suggestion usage could not be reported for ${sessionId}: ${errText(error)}`);
     }
+  }
+
+  /** Only once history holds them. A crash before this repeats them, and each counts once by its `id`. */
+  private clearReportedSuggestions(sessionId: string): void {
+    this.store.patchMeta(sessionId, { promptSuggestionUsage: undefined });
+    this.store.flush(sessionId);
   }
 
   /** Publish both edges of a prompt suggestion, each once, and ask for one when it is time. */
@@ -24659,22 +24663,23 @@ export class SessionManager {
       // Persist to the box store (the source of truth) and stamp the runner-owned seq/ts onto the
       // live message so every dashboard's cache agrees. No lifecycle caller may observe a rejected
       // append: a complete-history failure is latched and contained to this session here.
-      const stored = this.store.appendEvent(sessionId, identifiedPayload);
+      // One record for both, so every budget is checked once, against the whole cost (#5539).
+      const promptSuggestions = identifiedPayload.kind === "token_usage" && (!identifiedPayload.parentToolUseId || identifiedPayload.independentUsage === true)
+        ? this.store.readMeta(sessionId)?.promptSuggestionUsage : undefined;
+      const stored = this.store.appendEvent(sessionId, promptSuggestions?.length && identifiedPayload.kind === "token_usage"
+        ? { ...identifiedPayload, promptSuggestions } : identifiedPayload);
       if (!stored) throw new Error("session metadata disappeared before history append");
       if (assistantErrorId && entry) entry.assistantTurnErrorId = assistantErrorId;
       try {
         // Relay what was stored: the store may have shortened an oversized record (#4288).
         this.accrueMeta(sessionId, stored.payload);
         this.send({ type: "session_event", sessionId, payload: stored.payload, seq: stored.seq, ts: stored.ts });
+        if (promptSuggestions?.length) this.clearReportedSuggestions(sessionId);
       } catch (relayError) {
         // The authoritative append already committed. Do not misclassify a best-effort metadata or
         // transport failure as corrupt history, and never throw it through a driver callback; the
         // next snapshot/page hydration recovers the durable event.
         this.log(`persisted event relay failed for ${sessionId}: ${errText(relayError)}`);
-      }
-      // After the turn's own, so a crash in between never leaves only a suggestion for a budget to see (#5539).
-      if (payload.kind === "token_usage" && !payload.promptSuggestion && (!payload.parentToolUseId || payload.independentUsage === true)) {
-        this.reportSuggestionUsage(sessionId);
       }
       return stored;
     } catch (error) {
@@ -29005,7 +29010,7 @@ export class SessionManager {
             ? before?.status === "input_required" ? "idle" : before?.status ?? "idle" : "running",
       });
     } else if (payload.kind === "token_usage" && (!payload.parentToolUseId || payload.independentUsage === true) &&
-      payload.liveUsage !== "provisional" && !payload.promptSuggestion) {
+      payload.liveUsage !== "provisional") {
       // Claude's per-model root records include children; Codex child threads are independent.
       // Only explicitly independent parented records contribute to session billing. A provisional
       // live record is display-only: a later record accounts the same request (#3086).

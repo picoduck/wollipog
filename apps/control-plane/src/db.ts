@@ -2961,7 +2961,7 @@ CREATE TABLE IF NOT EXISTS usage_session_state (
   FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
 );
 
--- Every suggested follow-up counted into a session's totals (#5539), by the id its runner gave it. Its marked
+-- Every suggested follow-up counted into a session's totals (#5539), by the id its runner gave it. A usage
 -- event is its only record: a snapshot never includes it, and a history read again counts it once.
 CREATE TABLE IF NOT EXISTS usage_session_suggestions (
   session_id    TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
@@ -18001,16 +18001,30 @@ export class ControlPlaneDb {
     source?: { historyEpoch: number | null; runnerSeq: number },
     eventId?: number,
   ): void {
+    this.accrueUsageEventInTransaction(sessionId, payload, occurredAt, source, eventId);
+    if (payload.kind !== "token_usage" || !Array.isArray(payload.promptSuggestions)) return;
+    // Without `source`: coverage says what a snapshot already counted, which is never a suggestion (#5539).
+    for (const { id, at, ...usage } of payload.promptSuggestions) {
+      const suggestion = { id: String(id).slice(0, 128), at: Number.isSafeInteger(at) ? Math.max(0, at) : occurredAt };
+      if (this.stmt("SELECT 1 FROM usage_session_suggestions WHERE session_id=? AND suggestion_id=?").get(sessionId, suggestion.id)) continue;
+      this.accrueUsageEventInTransaction(sessionId, { kind: "token_usage", ...usage }, occurredAt, undefined, undefined, suggestion);
+    }
+  }
+
+  private accrueUsageEventInTransaction(
+    sessionId: string,
+    payload: SessionEventPayload,
+    occurredAt: number,
+    source?: { historyEpoch: number | null; runnerSeq: number },
+    eventId?: number,
+    suggestion?: { id: string; at: number },
+  ): void {
     // Before any coverage check: a snapshot may already have accrued this record's cost, and a
     // hydrated history that arrives afterwards must still be flagged (#4069).
     if (eventId !== undefined && payload.kind === "token_usage" && payload.claudeUsageCheckpoint?.accountingScope === "process") {
       const dimensions = this.usageDimensions(sessionId);
       if (dimensions?.driver === "claude-code") this.flagClaudeRunningTotalInTransaction(sessionId, eventId, payload, occurredAt, dimensions);
     }
-    // Coverage says what a snapshot already counted, which is never a suggested follow-up (#5539).
-    const suggestion = payload.kind === "token_usage" ? payload.promptSuggestion : undefined;
-    const suggestionId = String(suggestion?.id).slice(0, 128);
-    const spentAt = Number.isSafeInteger(suggestion?.at) ? Math.max(0, suggestion!.at) : occurredAt;
     if (source) {
       let state = this.stmt(
         `SELECT runner_history_epoch, covered_through_seq FROM usage_session_state WHERE session_id=?`,
@@ -18045,10 +18059,10 @@ export class ControlPlaneDb {
           ).run(source.historyEpoch, source.runnerSeq, occurredAt, sessionId);
           // A replaced history may have closed a live Claude window this cache never saw (#3086).
           this.clearLiveUsageInTransaction(sessionId);
-          if (!suggestion) return;
+          return;
         }
       }
-      if (source.runnerSeq <= state.covered_through_seq && !suggestion) return;
+      if (source.runnerSeq <= state.covered_through_seq) return;
     }
     const closesLiveUsage = payload.kind === "token_usage" && payload.liveUsage === "settled";
     if (payload.kind === "token_usage" && payload.liveUsage !== undefined) {
@@ -18075,7 +18089,7 @@ export class ControlPlaneDb {
       }
     }
     if (payload.kind === "token_usage" && (!payload.parentToolUseId || payload.independentUsage === true) &&
-      payload.liveUsage !== "provisional" && !(suggestion && this.suggestionCounted(sessionId, suggestionId)) &&
+      payload.liveUsage !== "provisional" &&
       !(closesLiveUsage && !payload.accountingIncomplete && payload.costUsd === undefined && !payload.inputTokens &&
         !payload.outputTokens && !payload.cachedInputTokens && !payload.cacheCreationInputTokens)) {
       const sessionDimensions = this.usageDimensions(sessionId);
@@ -18121,10 +18135,10 @@ export class ControlPlaneDb {
         modelPricedRecords: counted && priced.costSource === "modelPriced" ? 1 : 0,
         // A suggested follow-up without a rate counts its tokens only: it never blocks a budget (#5539).
         unpricedRecords: counted && priced.costSource === "unpriced" && !suggestion ? 1 : 0,
-      }, occurredAt, true, dimensions, spentAt);
+      }, occurredAt, true, dimensions, suggestion?.at);
       if (suggestion) this.stmt("INSERT INTO usage_session_suggestions VALUES (?, ?, ?, ?, ?)")
-        .run(sessionId, suggestionId, inputTokens, outputTokens, cost.microusd * 1_000_000 + cost.remainderPicousd);
-      const ratePriced = ratePricedUsageRecord(payload);
+        .run(sessionId, suggestion.id, inputTokens, outputTokens, cost.microusd * 1_000_000 + cost.remainderPicousd);
+      const ratePriced = suggestion ? null : ratePricedUsageRecord(payload);
       if (ratePriced) this.countRatePricedUsageInTransaction(sessionId, ratePriced, occurredAt);
       if (eventId !== undefined && dimensions?.driver === "claude-code" && counted && priced.costSource === "providerReported") {
         const owner = dimensions.scope.owner;
@@ -18169,10 +18183,6 @@ export class ControlPlaneDb {
         `UPDATE usage_session_state SET covered_through_seq=MAX(covered_through_seq, ?), updated_at=? WHERE session_id=?`,
       ).run(source.runnerSeq, occurredAt, sessionId);
     }
-  }
-
-  private suggestionCounted(sessionId: string, suggestionId: string): boolean {
-    return this.stmt("SELECT 1 FROM usage_session_suggestions WHERE session_id=? AND suggestion_id=?").get(sessionId, suggestionId) !== undefined;
   }
 
   /** The price a runner is told: the whole cost, and the part suggested follow-ups make up (#5539). */

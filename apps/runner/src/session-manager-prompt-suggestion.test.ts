@@ -9,7 +9,7 @@ import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:f
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setImmediate as macrotask } from "node:timers/promises";
-import { PROTOCOL_VERSION, RUNNER_CAPABILITY_MIN_PROTOCOL, type PendingApproval, type PromptSuggestion, type RunnerToControlPlane } from "@wollipog/protocol";
+import { PROMPT_SUGGESTION_USAGE_PARENT, PROTOCOL_VERSION, RUNNER_CAPABILITY_MIN_PROTOCOL, type PendingApproval, type PromptSuggestion, type RunnerToControlPlane, type SessionConfig } from "@wollipog/protocol";
 import { ControlPlaneDb } from "../../control-plane/src/db.js";
 import { Hub } from "../../control-plane/src/hub.js";
 import { SessionsService } from "../../control-plane/src/sessions.js";
@@ -454,8 +454,7 @@ function asking(overrides?: Partial<SessionMeta>) {
   };
   return { ...h, asked, provider, ready, settled, finish,
     /** Suggestions' usage, as reported. */
-    usage: () => h.sent.flatMap((message) => message.type === "session_event" && message.payload.kind === "token_usage" && message.payload.promptSuggestion
-      ? [message.payload] : []),
+    usage: () => h.sent.flatMap((message) => message.type === "session_event" && message.payload.kind === "token_usage" ? message.payload.promptSuggestions ?? [] : []),
     /** The running turn's own usage. */
     spend: (extra = {}) => h.launch().callbacks.onEvent({ kind: "token_usage", inputTokens: 5, outputTokens: 1, ...extra }),
     allow: async (turnId = ready().at(-1)!.turnId) => { h.manager.requestPromptSuggestion(ID, turnId); await settled(); } };
@@ -584,7 +583,7 @@ asks("a request is cancelled after 30 seconds and is not retried", async (h, t) 
   assert.deepEqual([h.offers(), h.asked.length], [[], 1]);
 });
 
-asks("usage waits for the next turn's own, marked, and changes totals only", async (h) => {
+asks("usage waits for the next turn's own and shares its record, beside that turn's figures", async (h) => {
   await h.finish(); await h.allow();
   h.asked[0]!.answer(answered());
   await h.settled();
@@ -602,12 +601,21 @@ asks("usage waits for the next turn's own, marked, and changes totals only", asy
   await h.begin("third");
   h.spend(); h.spend();
   assert.deepEqual(h.store.readEvents(ID).flatMap(({ payload }) => payload.kind === "token_usage" ? [payload] : []), [
-    { kind: "token_usage", inputTokens: 5, outputTokens: 1 }, { kind: "token_usage", ...USAGE, promptSuggestion: { id: "a", at } },
-    { kind: "token_usage", inputTokens: 5, outputTokens: 1 }], "after the turn's own, so no crash in between leaves it alone");
+    { kind: "token_usage", inputTokens: 5, outputTokens: 1, promptSuggestions: [{ ...USAGE, id: "a", at }] },
+    { kind: "token_usage", inputTokens: 5, outputTokens: 1 }], "one record, so no crash or budget check comes between the two");
   const meta = h.store.readMeta(ID)!;
   assert.deepEqual([meta.tokensIn, meta.tokensOut, meta.promptSuggestionUsage], [10, 2, undefined], "the control plane adds it to the totals");
   assert.deepEqual([meta.contextTokensUsed, meta.contextWindow, meta.turnCount], [5, 10, 3]);
 }, { contextTokensUsed: 5, contextWindow: 10, turnCount: 3 });
+
+asks("only usage that budgets count carries a suggestion's: a child thread's own does, a part of the turn's does not", async (h) => {
+  h.store.patchMeta(ID, { promptSuggestionUsage: [{ ...USAGE, id: "a", at: 7 }] });
+  await h.begin("first");
+  h.spend({ parentToolUseId: "tool" });
+  assert.deepEqual(h.usage(), []);
+  h.spend({ parentToolUseId: "thread", independentUsage: true });
+  assert.deepEqual([h.usage().map(({ id }) => id), h.store.readMeta(ID)!.promptSuggestionUsage], [["a"], undefined]);
+});
 
 asks("a canceled request that answers in the same instant as the next one is counted beside it", async (h, t) => {
   await h.finish(); await h.allow();
@@ -620,9 +628,8 @@ asks("a canceled request that answers in the same instant as the next one is cou
   assert.equal(h.offers().filter(Boolean).length, 1, "only the current one is offered");
   await h.begin("third");
   h.spend();
-  const usage = h.usage() as Array<{ inputTokens: number; promptSuggestion: { id: string; at: number } }>;
-  assert.deepEqual(usage.map(({ inputTokens, promptSuggestion }) => [inputTokens, promptSuggestion.at]), [[USAGE.inputTokens, 1_000], [7, 1_000]]);
-  assert.equal(new Set(usage.map(({ promptSuggestion }) => promptSuggestion.id)).size, 2);
+  assert.deepEqual(h.usage().map(({ inputTokens, at }) => [inputTokens, at]), [[USAGE.inputTokens, 1_000], [7, 1_000]]);
+  assert.equal(new Set(h.usage().map(({ id }) => id)).size, 2);
 });
 
 asks("usage of the last suggestion is reported when the session ends, once", async (h) => {
@@ -666,7 +673,7 @@ asks("a failure to report usage at startup stays with its session", async (h) =>
   h.store.create({ ...h.store.readMeta(ID)!, sessionId: "s_other", status: "running", promptSuggestionUsage: undefined, seq: 0 });
   h.store.flush(ID); h.store.flush("s_other");
   const reported = (store: SessionStore) => store.readEvents(ID).flatMap(({ payload }) =>
-    payload.kind === "token_usage" ? [payload.promptSuggestion?.id] : []);
+    payload.kind === "token_usage" ? payload.promptSuggestions!.map(({ id }) => id) : []);
   for (const [fails, expected] of [["append", []], ["clear", ["a"]], [null, ["a", "a"]]] as const) {
     const reopened = new SessionStore(h.root);
     const patch = reopened.patchMeta.bind(reopened);
@@ -693,7 +700,7 @@ asks("usage left by a crash while the session was ending is reported at the next
     try {
       next.reconcileStore();
       assert.deepEqual([reopened.readMeta(ID)!.status, reopened.readMeta(ID)!.promptSuggestionUsage], ["stopped", undefined]);
-      assert.deepEqual(reopened.readEvents(ID).map(({ payload }) => payload), [{ kind: "token_usage", ...USAGE, promptSuggestion: { id: "a", at: 7 } }]);
+      assert.deepEqual(reopened.readEvents(ID).map(({ payload }) => payload), [{ kind: "token_usage", parentToolUseId: PROMPT_SUGGESTION_USAGE_PARENT, promptSuggestions: [{ ...USAGE, id: "a", at: 7 }] }]);
     } finally { next.shutdownAll(); }
   }
 });
@@ -751,7 +758,7 @@ asks("a reconnect repeats no offer while the provider's background check is stil
 });
 
 for (const ratePricedUsage of [[], undefined, null]) {
-  asks(`a suggestion's usage reaches a control plane through its event alone, and an older one never (${JSON.stringify(ratePricedUsage)})`, async (h) => {
+  asks(`a suggestion's usage reaches a control plane through its event alone, and an older one ignores it (${JSON.stringify(ratePricedUsage)})`, async (h) => {
     await h.finish(); await h.allow();
     h.asked[0]!.answer(answered());
     await h.settled();
@@ -766,7 +773,7 @@ for (const ratePricedUsage of [[], undefined, null]) {
       const page = h.store.readEventPageForProtocol(ID, { afterSeq: 0, limit: 200 }, version);
       assert.deepEqual(page.ok && page.events, events, "paged and whole history agree");
       assert.deepEqual(h.store.projectEventsForProtocol(ID, h.store.readEvents(ID), version), events, "and so does live delivery");
-      return { events: events.flatMap(({ seq, payload }) => payload.kind === "token_usage" ? [{ seq, tokens: payload.inputTokens, child: payload.parentToolUseId !== undefined }] : []),
+      return { events: events.flatMap(({ seq, payload }) => payload.kind === "token_usage" ? [{ seq, tokens: payload.inputTokens, child: payload.parentToolUseId !== undefined, suggestions: payload.promptSuggestions?.length }] : []),
         snapshots: [h.store.sessionSnapshot(ID, version)!, h.store.projectSnapshotForProtocol(h.store.sessionSnapshot(ID)!, version)]
           .map(({ tokensIn, tokensOut, costUsd, ratePricedUsage: ordinary, acknowledgedCostUsd }) => [tokensIn, tokensOut, costUsd, ordinary, acknowledgedCostUsd]) };
     };
@@ -774,8 +781,8 @@ for (const ratePricedUsage of [[], undefined, null]) {
     const snapshots = Array(2).fill([0, 0, 2, ordinary, ordinary && 2]);
     const now = seen(PROTOCOL_VERSION);
     const [{ seq } = { seq: 0 }] = now.events;
-    assert.deepEqual(now, { events: [{ seq, tokens: 1_000, child: false }], snapshots });
-    assert.deepEqual(seen(RUNNER_CAPABILITY_MIN_PROTOCOL.promptSuggestionRequests - 1), { events: [{ seq, tokens: 0, child: true }], snapshots });
+    assert.deepEqual(now, { events: [{ seq, tokens: undefined, child: true, suggestions: 1 }], snapshots }, "to a peer that knows no suggestions, a child tool that used nothing");
+    assert.deepEqual(seen(RUNNER_CAPABILITY_MIN_PROTOCOL.promptSuggestionRequests - 1), now, "so nothing is rewritten for it");
     // Rolled back, a control plane still has the cost and no longer says so; upgraded again, it does.
     for (const [version, expected] of [[RUNNER_CAPABILITY_MIN_PROTOCOL.promptSuggestionRequests - 1, 3], [PROTOCOL_VERSION, 4]] as const) {
       h.internals.controlPlaneProtocolVersion = () => version;
@@ -785,40 +792,51 @@ for (const ratePricedUsage of [[], undefined, null]) {
   }, { ratePricedUsage });
 }
 
-asks("usage that could not be written to the history is kept and reported later, once, and never fails the turn", async (h) => {
+asks("usage that could not be cleared once written is reported again under the same id, and never fails the turn", async (h) => {
   const kept = [{ ...USAGE, id: "a", at: 7 }, { ...USAGE, id: "b", at: 7 }];
   h.store.patchMeta(ID, { promptSuggestionUsage: kept });
-  const append = h.store.appendEvent.bind(h.store);
-  h.store.appendEvent = (id, payload, ts) => {
-    if (payload.kind === "token_usage" && payload.promptSuggestion?.id === "b") throw new Error("disk full");
-    return append(id, payload, ts);
+  const patch = h.store.patchMeta.bind(h.store);
+  h.store.patchMeta = (id, change) => {
+    if ("promptSuggestionUsage" in change) throw new Error("disk full");
+    return patch(id, change);
   };
-  const reported = () => h.store.readEvents(ID).flatMap(({ payload }) => payload.kind === "token_usage" ? [payload.promptSuggestion?.id ?? "turn"] : []);
   const second = await h.begin("second");
   h.spend();
   second.settle("end_turn");
   await h.until(h.idle, "the turn finishes as usual");
-  assert.deepEqual([reported(), h.store.readMeta(ID)!.promptSuggestionUsage], [["turn", "a"], [kept[1]]], "only what history holds is taken off");
-  h.store.appendEvent = append;
+  assert.deepEqual([h.usage(), h.store.readMeta(ID)!.promptSuggestionUsage], [kept, kept]);
+  h.store.patchMeta = patch;
   await h.begin("third");
   h.spend();
-  assert.deepEqual([reported(), h.store.readMeta(ID)!.promptSuggestionUsage], [["turn", "a", "turn", "b"], undefined]);
+  assert.deepEqual([h.usage(), h.store.readMeta(ID)!.promptSuggestionUsage], [[...kept, ...kept], undefined]);
 });
 
-asks("a turn's only usage is checked against the whole total, before a queued message starts", async (h) => {
+/** Two turns and a queued message on a real control plane, which prices tokens as it does Codex's: a dollar
+ * for each thousand. The second turn uses `turn` tokens in one record, after a suggestion used `suggestion`.
+ * A `late` price reaches the runner only once the queue had its chance to move on. */
+async function budgeted(h: ReturnType<typeof asking>, limit: { config?: SessionConfig; daily?: number }, used: { suggestion: number; turn: number }, late = false) {
   const db = ControlPlaneDb.open(":memory:");
   try {
     db.registerRunner({ runnerId: "runner", hostname: "h", os: "linux", version: "1", workspaces: [], agents: [] }, 1, PROTOCOL_VERSION);
-    db.createSession({ id: ID, runnerId: "runner", workspaceId: null, agentId: "codex", title: ID, useWorktree: false, driver: "codex-app-server", config: { costBudgetUsd: 1 }, now: 1 });
-    db.updateSessionCostBudget(ID, 1, 1);
+    db.setUsageRateTable(new Map([["rated", { inputCostPerToken: 0.001, outputCostPerToken: 0.001, cacheReadCostPerToken: 0.001, cacheCreationCostPerToken: 0.001 }]]));
+    const { organizationId, userId } = db.localIdentityContext();
+    const config = limit.config ?? {};
+    db.createSession({ id: ID, runnerId: "runner", workspaceId: null, agentId: "codex", title: ID, useWorktree: false, driver: "codex-app-server", config, now: 1,
+      scope: { organizationId, owner: { kind: "user", userId } } });
+    if (config.costBudgetUsd) db.updateSessionCostBudget(ID, config.costBudgetUsd, 1);
+    if (config.costCheckpointsUsd) db.updateSessionCostCheckpoints(ID, config.costCheckpointsUsd, 1);
+    if (limit.daily) db.setUsageDailyBudget(organizationId, limit.daily, 1);
     db.updateSessionStatus(ID, "idle", 1);
     const hub = new Hub(db);
+    const prices: number[] = [];
+    const delayed: Array<() => void> = [];
     hub.isRunnerOnline = () => true; hub.sessionChangedById = () => {};
     hub.sendToRunner = (_runner, message) => {
-      setImmediate(() => {
-        if (message.type === "priced_session_cost") h.manager.syncPricedSessionCost(ID, message.costUsd, undefined, undefined, message);
-        else if (message.type === "rearm_governance") h.manager.rearmGovernance(ID, message.config, message.holdFor);
-      });
+      if (message.type === "priced_session_cost") {
+        prices.push(Math.round(message.costUsd * 1_000) / 1_000);
+        const deliver = () => h.manager.syncPricedSessionCost(ID, message.costUsd, undefined, undefined, message);
+        if (late) delayed.push(deliver); else setImmediate(deliver);
+      } else if (message.type === "rearm_governance") setImmediate(() => h.manager.rearmGovernance(ID, message.config, message.holdFor));
       return true;
     };
     const service = new SessionsService(db, hub, { info() {}, warn() {}, error() {} });
@@ -830,19 +848,40 @@ asks("a turn's only usage is checked against the whole total, before a queued me
       else if (message.type === "governance_tripped") service.onGovernanceTripped("runner", message);
       return keep(message);
     };
+    const usage = (inputTokens: number) => ({ model: "rated", inputTokens, outputTokens: 0 });
     await h.finish(); await h.allow();
-    h.asked[0]!.answer({ ...answered(), usage: { ...USAGE, costUsd: 0.6 } });
+    h.asked[0]!.answer({ ...answered(), ...(used.suggestion ? { usage: usage(used.suggestion) } : { usage: undefined }) });
     await h.settled();
     const second = await h.begin("second");
     h.manager.prompt(ID, "third");
     await h.settled();
-    assert.deepEqual([db.getSession(ID)!.costUsd, db.getSession(ID)!.pendingApproval], [0, null], "nothing before the turn used anything");
-    h.spend({ costUsd: 0.5 });
+    const card = () => db.getSession(ID)!.pendingApproval?.kind ?? null;
+    assert.deepEqual([db.getSession(ID)!.costUsd, card(), prices], [0, null, []], "nothing before the turn used anything");
+    h.spend(usage(used.turn));
     await h.settled();
+    const during = card();
     second.settle("end_turn");
     await h.settled();
-    assert.equal(db.getSession(ID)!.costUsd, 1.1);
-    assert.equal(db.getSession(ID)!.pendingApproval?.kind, "cost_budget");
-    assert.deepEqual(h.launch().turns.map(({ text }) => text), ["first", "second"], "the queued message waits for the card");
+    const outcome = { prices, during, after: card(), started: h.launch().turns.map(({ text }) => text) };
+    for (const deliver of delayed) deliver();
+    return { ...outcome, costUsd: db.getSession(ID)!.costUsd, tripped: h.sent.some((message) => message.type === "governance_tripped") };
   } finally { db.close(); }
-}, { config: { costBudgetUsd: 1 } });
+}
+
+for (const [label, limit, card] of [["session budget", { config: { costBudgetUsd: 1 } }, "cost_budget"],
+  ["checkpoint", { config: { costCheckpointsUsd: [1] } }, "cost_checkpoint"], ["daily budget", { daily: 1 }, "daily_budget"]] as const) {
+  const config = "config" in limit ? limit.config as unknown as SessionConfig : {};
+  asks(`${label}: a turn's only usage is checked at once, against the whole total, before a queued message starts`, async (h) => {
+    const { during, after, started, prices, costUsd } = await budgeted(h, { ...limit, config }, { suggestion: 600, turn: 500 });
+    assert.deepEqual({ during, after, started, costUsd }, { during: card, after: card, started: ["first", "second"], costUsd: 1.1 });
+    assert.ok(prices.length > 0 && prices.every((price) => price === 1.1), "the runner is never told a part of it");
+  }, { config });
+}
+
+test("a price that arrives after the turn ended does the same with a suggestion in it as without one", async () => {
+  const run = async (used: { suggestion: number; turn: number }) => {
+    const h = asking({ config: { costBudgetUsd: 1 } });
+    try { return await budgeted(h, { config: { costBudgetUsd: 1 } }, used, true); } finally { h.cleanup(); }
+  };
+  assert.deepEqual(await run({ suggestion: 600, turn: 500 }), await run({ suggestion: 0, turn: 1_100 }));
+});

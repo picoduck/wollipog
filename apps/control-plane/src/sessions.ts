@@ -159,6 +159,7 @@ import { type PolicyDecision, type PolicyRule, type PolicyRuleKind, type RunnerG
   isOrchestratorOnlyCapabilities,
   mergeSessionCapabilities,
   nativeTuiHasTrackedGuardrails,
+  promptSuggestionUsageOnly,
   orchestratorChildHarnessRequirement,
   orchestratorExecutionPolicyRequirement,
   orchestratorIntegrationIsolationRequirement,
@@ -25646,8 +25647,8 @@ export class SessionsService {
         throw error;
       }
     }
-    // A suggested follow-up counts toward every total but gates nothing: the turn that reports it does (#5539).
-    const suggestionUsage = payload.kind === "token_usage" && !!payload.promptSuggestion;
+    // Suggested follow-ups a session's end left over count toward every total and gate nothing (#5539).
+    const suggestionUsage = promptSuggestionUsageOnly(payload);
     if ((payload.kind === "token_usage" && !suggestionUsage) || payload.kind === "tool_call") this.enforceCampaignBudget(sessionId, now);
     const reconciledSteering = this.reconcileSteeringFromUserMessage(sessionId, payload, now);
     const commandEvidence = payload.kind === "user_message" ? payload.commandInvocation : undefined;
@@ -25715,12 +25716,9 @@ export class SessionsService {
       if (started.ok) void started.data!.completion;
     }
 
-    // The runner stops a turn at its budget on the whole cost, so it learns this total too (#5539). It
-    // follows a turn's own usage, and by itself gates nothing here.
-    if (suggestionUsage) this.acknowledgePricedSessionCost(sessionId, head.runnerId);
     // Claude's parented breakdown is already included in root totals. Codex child requests are
     // independent: acknowledge their price and apply live budget gates before the root settles.
-    if (payload.kind === "token_usage" && !suggestionUsage && (!payload.parentToolUseId || payload.independentUsage === true)) {
+    if (payload.kind === "token_usage" && (!payload.parentToolUseId || payload.independentUsage === true)) {
       this.acknowledgePricedSessionCost(sessionId, head.runnerId);
       // Guardrail card gate: pause + ask once a policy rule trips. A v47 runner independently
       // cancels the active turn at the normalized usage threshold; v106 also applies that gate to
@@ -27329,9 +27327,9 @@ export class SessionsService {
           const attribution = this.restoreQuestionPolicyAttribution(event);
           if (attribution) this.hub.sessionEvent(attribution);
         }
-        // A suggested follow-up changes the totals and gates nothing (#5539).
+        // Suggested follow-ups alone change the totals and gate nothing (#5539).
         if (applied.events.some(({ payload }) => payload.kind === "token_usage")) hydratedTotals = true;
-        if (applied.events.some(({ payload }) => payload.kind === "token_usage" && !payload.promptSuggestion)) hydratedUsage = true;
+        if (applied.events.some(({ payload }) => payload.kind === "token_usage" && !promptSuggestionUsageOnly(payload))) hydratedUsage = true;
         if (projectedBackgroundDelivery || projectedSteering) this.hub.sessionChangedById(sessionId);
         // Each page releases its staging once applied, so a long chain holds one page at a time.
         releaseStaged();

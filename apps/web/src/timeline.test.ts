@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import * as fc from "fast-check";
-import { AGENT_SPAWN_OBSERVATION_CAP } from "@wollipog/protocol";
+import { AGENT_SPAWN_OBSERVATION_CAP, PROMPT_SUGGESTION_USAGE_PARENT } from "@wollipog/protocol";
 import type { EventPayloadReference, SessionEvent, SessionEventPayload } from "@wollipog/protocol";
 import { governanceAuditPresentation } from "./governance.js";
 import {
@@ -1757,7 +1757,8 @@ test("the re-statement count saturates at the control plane's shared spawn-obser
 
 test("a suggested follow-up's usage leaves every turn's figures as they were (#5539)", () => {
   const event = (seq: number, payload: SessionEvent["payload"]): SessionEvent => ({ id: seq, sessionId: "s", seq, ts: seq * 1_000, payload });
-  const suggestion = event(4, { kind: "token_usage", inputTokens: 900, outputTokens: 20, cachedInputTokens: 800, costUsd: 0.5, model: "gpt", promptSuggestion: { id: "a", at: 3_500 } });
+  const promptSuggestions = [{ id: "a", at: 3_500, inputTokens: 900, outputTokens: 20, cachedInputTokens: 800, costUsd: 0.5, model: "gpt" }];
+  const alone = event(4, { kind: "token_usage", parentToolUseId: PROMPT_SUGGESTION_USAGE_PARENT, promptSuggestions });
   const turns = [
     event(1, { kind: "user_message", text: "go", images: [] }),
     event(2, { kind: "token_usage", inputTokens: 100, outputTokens: 40, costUsd: 0.02, model: "gpt" }),
@@ -1767,7 +1768,7 @@ test("a suggested follow-up's usage leaves every turn's figures as they were (#5
   ];
   const figures = (events: SessionEvent[]) => deriveTimeline(events).filter((item) => item.kind === "user_message")
     .map((item) => (item as Extract<TimelineItem, { kind: "user_message" }>).turnUsage);
-  assert.deepEqual(figures([...turns.slice(0, 3), suggestion, ...turns.slice(3)]), figures(turns), "reported before the next message");
-  assert.deepEqual(figures([...turns.slice(0, 4), suggestion, ...turns.slice(4)]), figures(turns), "reported as the next turn starts");
-  assert.deepEqual(figures([...turns, suggestion]), figures(turns), "reported just after that turn's own usage");
+  for (const at of [3, 4, 5]) assert.deepEqual(figures([...turns.slice(0, at), alone, ...turns.slice(at)]), figures(turns), "in a record of its own");
+  const last = turns.at(-1)!;
+  assert.deepEqual(figures([...turns.slice(0, 4), { ...last, payload: { ...last.payload, promptSuggestions } as SessionEvent["payload"] }]), figures(turns), "in the next turn's record");
 });

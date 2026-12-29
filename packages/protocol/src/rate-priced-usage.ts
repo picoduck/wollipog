@@ -61,7 +61,6 @@ export function ratePricedUsageRecord(payload: SessionEventPayload): RatePricedU
   if (payload.kind !== "token_usage") return null;
   if (payload.parentToolUseId && payload.independentUsage !== true) return null;
   if (payload.liveUsage === "provisional" || payload.accountingIncomplete) return null;
-  if (payload.promptSuggestion) return null; // No snapshot total includes it (#5539).
   if (typeof payload.costUsd === "number" && Number.isFinite(payload.costUsd) && payload.costUsd >= 0) return null;
   const inputTokens = tokenCount(payload.inputTokens);
   const outputTokens = tokenCount(payload.outputTokens);

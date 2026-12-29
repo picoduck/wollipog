@@ -1683,7 +1683,7 @@ const PROTOCOL_VERSION_HISTORY: readonly number[] = [
   447,
   // v448 slot
   // 448: Requested Follow-Ups (#5539): prompt_suggestion_ready, request_prompt_suggestion,
-  // PromptSessionMessage.personMessage and the token_usage promptSuggestion marker.
+  // PromptSessionMessage.personMessage and token_usage promptSuggestions.
   448,
   // v449 slot
   // v450 slot

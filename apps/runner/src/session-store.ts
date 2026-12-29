@@ -1,5 +1,4 @@
 import type { WollipogPromptOrigin } from "@wollipog/protocol";
-import type { PromptSuggestionUsage } from "./drivers/driver.js";
 /**
  * Phase 2: the box's on-disk session store — the SOURCE OF TRUTH for sessions. Lives at
  * `<dataDir>/sessions/<sessionId>/` inside the runner-owned data root. Runner startup exclusively
@@ -301,9 +300,9 @@ export interface SessionMeta {
   /** v447 (#5536): whether the control plane last said this session may offer prompt suggestions;
    * absent, like `false`, means it may not. The suggestions themselves are never stored. */
   promptSuggestions?: boolean;
-  /** #5539: what suggestions cost since a turn last used anything, reported just after one next does or
-   * when the session ends, so a suggestion never raises a budget card by itself. `at` is when it was spent. */
-  promptSuggestionUsage?: Array<PromptSuggestionUsage & { id: string; at: number }>;
+  /** #5539: what suggestions used since a turn last used anything. The next record of a turn's own usage
+   * carries it, or one at the session's end, so a suggestion never raises a budget card by itself. */
+  promptSuggestionUsage?: import("@wollipog/protocol").PromptSuggestionUsageRecord[];
   /** #5197: a question guidance block reached this session's provider conversation, so a resumed or
    * handed-off conversation without a block is told the earlier one no longer applies. */
   questionGuidanceDelivered?: boolean;

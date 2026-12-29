@@ -328,7 +328,7 @@ export interface PromptSuggestionRequest {
 }
 
 /** What a request used, as its driver reports a turn's usage. */
-export type PromptSuggestionUsage = Omit<Extract<SessionEventPayload, { kind: "token_usage" }>, "kind" | "promptSuggestion">;
+export type PromptSuggestionUsage = Omit<import("@wollipog/protocol").PromptSuggestionUsageRecord, "id" | "at">;
 
 export interface PromptSuggestionAnswer {
   /** The provider's whole answer, or null when it gave none or tried to use a tool. */

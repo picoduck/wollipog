@@ -354,15 +354,17 @@ The request needs protocol 448 on both ends:
    watch is still active. The control plane's 5-second sweep notices that they have ended.
 3. Whatever withdraws a suggestion also aborts a request in progress. A late answer is dropped.
 
-A request's usage is a `token_usage` event marked `promptSuggestion: {id, at}`: its own id and the time
-it was spent. It counts toward the session's, the person's and the campaign's totals and nothing else:
+A request's usage counts toward the session's, the person's and the campaign's totals and nothing else:
 context use, turn counts and last-turn figures ignore it, and it never pauses a session or raises a card
-by itself, even without a rate. Budgets are also checked when a turn ends or an idle session reports, so
-the runner stores the usage with the session and reports it just after a turn's own next usage or when
-the session ends. An idle session's totals can lag by its last suggestion, and until that is reported no
-further request is made. The event is the only record: the runner's own totals, snapshots and campaign
-checkpoints leave it out (`docs/usage-cost-aggregation.md`). An older control plane would count it as a
-turn's, so it gets an empty event.
+by itself, even without a rate. The runner stores it with the session, and the next `token_usage` event
+of a turn's own carries it in `promptSuggestions`, beside that turn's figures: each entry has its own `id`,
+the time it was spent (`at`) and its amounts. One event means one price and one budget check for both. When
+the session ends first, an event without usage of its own carries it (`promptSuggestionUsageOnly`), which
+gates nothing. An idle session's totals can lag by its last suggestion, and until that is reported no
+further request is made. A session stopped and then restarted has its budgets checked again, with a
+suggestion reported at the stop included. The event is the only record: the runner's own totals, snapshots
+and campaign checkpoints leave it out (`docs/usage-cost-aggregation.md`), and an older control plane
+ignores it.
 
 **Codex** uses the experimental `thread/sample` on the session's own app-server, from Codex 0.179.0,
 with the finished turn as `expectedTurnId`, `effort: "low"`, `disableMcp: true` and
