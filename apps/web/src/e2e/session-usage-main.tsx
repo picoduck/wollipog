@@ -496,6 +496,10 @@ if (params.has("codexCheck")) {
     }
   }
 }
+// `?suggestion=<text>`: the agent's suggested next message (#5537), for the turn `?suggestion-turn=<id>`.
+if (params.has("suggestion")) {
+  session.promptSuggestion = { id: params.get("suggestion-turn") ?? "turn-1", text: params.get("suggestion")! };
+}
 if (params.get("plan") === "1") session.permissionMode = "plan";
 // A model that can't read images: the + menu's Attach Image… row refuses with its reason (#2203).
 if (params.get("images") === "none") {

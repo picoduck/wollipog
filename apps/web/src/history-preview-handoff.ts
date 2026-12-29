@@ -1,12 +1,9 @@
 import type { SessionHistoryHandoff } from "@wollipog/protocol";
 import { TimelineBuilder, groupTimeline, type TimelineItem } from "./timeline.js";
-import { flattenTimelineRows, IncrementalTimelineRows, type TimelineReadingState, type TimelineRenderRow } from "./components/EventTimeline.js";
+import { flattenTimelineRows, IncrementalTimelineRows, timelineRowSource, type TimelineReadingState } from "./components/EventTimeline.js";
 import type { PreviewAnchor } from "./use-history-preview.js";
 
-export function timelineRowSource(row: TimelineRenderRow): number | undefined {
-  return row.kind === "item" ? (row.attempts?.[0] ?? row.item).id
-    : row.kind === "work_summary" ? row.firstItemId : row.tool.id;
-}
+export { timelineRowSource };
 
 /** Preserve disclosures and the actual rendered row, including expanded tool/agent bodies.
  * A CP-only row may split a work block; every resulting piece retains the old open state. */

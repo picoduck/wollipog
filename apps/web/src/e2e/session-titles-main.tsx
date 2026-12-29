@@ -125,6 +125,7 @@ const client = createApiClient({
     const body = typeof init?.body === "string" ? JSON.parse(init.body) as Record<string, unknown> : {};
     if (path === "/api/artifact-upload-settings") return respond({ preference: "manual" });
     if (path === "/api/agent-question-settings") return respond({ preference: "structured" });
+    if (path === "/api/prompt-suggestion-settings") return respond({ enabled: true });
     if (path === "/api/dictation") {
       const view: DictationView = {
         settings: DEFAULT_DICTATION_SETTINGS,

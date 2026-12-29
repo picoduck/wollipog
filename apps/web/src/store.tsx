@@ -280,6 +280,9 @@ interface DeferredLiveBuffer {
 interface DeferredEventTail extends DeferredLiveBuffer {
   /** The HTTP response proved completeness through this seq, not any later gapped live frame. */
   httpTailSeq: number;
+  /** Staged before the current subscription. Rows stored between the two were delivered to nobody,
+   * so nothing here proves that the staged rows lead up to the live ones. */
+  carried?: true;
   /** A complete empty opening proves the log's origin; live recovery must still retain seq1. */
   emptyOpeningComplete?: boolean;
   hasOlder: boolean;
@@ -322,7 +325,15 @@ export interface EventWindowState {
   loadingOlder: boolean;
   /** A bounded prefix opened at this turn start; unread activity remains an explicit laterGap. */
   openingStartSeq?: number;
+  /** The reader jumped here from the minimap (#8). Until `complete`, the end of the loaded rows is
+   * not the latest message. */
+  promptWindow?: true;
   error: string | null;
+}
+
+/** Rows between this window and the latest message are missing, so nothing live belongs under it. */
+function isUnfinishedPromptWindow(window: EventWindowState | undefined): window is EventWindowState {
+  return window?.promptWindow === true && !window.complete;
 }
 
 /** Whether the loaded events are known NOT to be the session's whole history. Consumers that treat
@@ -795,6 +806,18 @@ function invalidateRecoveryCursor(
     pendingStreamRecovery = { ...pendingStreamRecovery, cursors };
   }
   return { streamRecoveryCursors, pendingStreamRecovery };
+}
+
+/** A prompt window can end below the rows a frozen cursor was taken from. Recovery must read on from
+ * the window, whether the acknowledgement it belongs to has arrived or is still on its way. */
+function rewindRecoveryCursor(state: State, sessionId: string, seq: number): Pick<State, "streamRecoveryCursors" | "pendingStreamRecovery"> {
+  const rewind = (cursors: Map<string, number>) =>
+    cursors.has(sessionId) ? new Map(cursors).set(sessionId, seq) : cursors;
+  const pending = state.pendingStreamRecovery;
+  return {
+    streamRecoveryCursors: rewind(state.streamRecoveryCursors),
+    pendingStreamRecovery: pending && { ...pending, cursors: rewind(pending.cursors) },
+  };
 }
 
 export interface StreamCoverage { eventEpoch: number; throughSeq: number }
@@ -1908,6 +1931,7 @@ interface StoreValue extends State {
   finishEventGapRecovery: Store["finishEventGapRecovery"];
   loadEventGapWindow: Store["loadEventGapWindow"];
   loadTurnStartWindow: Store["loadTurnStartWindow"];
+  loadPromptWindow: Store["loadPromptWindow"];
   loadHistoryPreviewHandoff: Store["loadHistoryPreviewHandoff"];
   deferEventTail: Store["deferEventTail"];
   beginLaterEventsLoad: Store["beginLaterEventsLoad"];
@@ -2293,9 +2317,15 @@ export class Store {
     const gap = window?.laterGap;
     if (!tail || !gap) {
       const fence = this.gapOperations.get(event.sessionId);
-      if (!fence || !this.currentGapFence(fence) || next.eventEpochs.get(event.sessionId) !== fence.eventEpoch ||
-          this.gapPauseChecks.get(event.sessionId)?.() !== true) return next;
       const reading = previous.events.get(event.sessionId) ?? [];
+      if (!fence || !this.currentGapFence(fence) || next.eventEpochs.get(event.sessionId) !== fence.eventEpoch ||
+          this.gapPauseChecks.get(event.sessionId)?.() !== true) {
+        // Between recoveries nobody stages live rows, and one under a prompt window would follow rows
+        // it does not continue. The recovery on its way reads the tail, and this row with it.
+        return isUnfinishedPromptWindow(window) && next.eventWindows.get(event.sessionId) === window &&
+          next.eventEpochs.get(event.sessionId) === window.eventEpoch
+          ? { ...next, events: new Map(next.events).set(event.sessionId, reading) } : next;
+      }
       const after = contiguousEventHighWater(reading, Math.max(0, (window?.baseSeq ?? fence.baseSeq) - 1));
       // Only future delivery is deferred. A row already visible before pause may itself be the
       // reader's anchor and must never be removed to manufacture a contiguous reading window.
@@ -2531,7 +2561,7 @@ export class Store {
    * read. Publish only after the prefix and gap exist together, including racing live frames. */
   loadTurnStartWindow = (
     sessionId: string, page: SessionEventsResponse, recoveryRevision: number,
-    recoveryGeneration = this.state.snapshotRevision,
+    recoveryGeneration = this.state.snapshotRevision, promptWindow = false,
   ): boolean => {
     const epoch = page.eventEpoch;
     const start = page.turnStartSeq;
@@ -2545,8 +2575,14 @@ export class Store {
           contiguousEventHighWater(page.events, start - 1) !== end || page.events.at(-1)!.seq !== end
           : start !== 0 || end !== 0) ||
         page.hasMoreLater !== (knownTail > end)) return false;
-    return this.installReadingWindow(sessionId, page, recoveryRevision, recoveryGeneration);
+    return this.installReadingWindow(sessionId, page, recoveryRevision, recoveryGeneration, promptWindow);
   };
+
+  /** Replace the loaded rows with the ones from one earlier prompt on (#8). Newer rows already
+   * loaded stay staged, so returning to the latest message is usually instant. */
+  loadPromptWindow = (sessionId: string, page: SessionEventsResponse, recoveryRevision: number,
+    recoveryGeneration = this.state.snapshotRevision): boolean =>
+    page.events.length > 0 && this.loadTurnStartWindow(sessionId, page, recoveryRevision, recoveryGeneration, true);
 
   /** Install only a complete chain of individually bounded, proven CP pages. This does not relax
    * the 200-row opening contract: an explicit private read can already own a larger loaded range. */
@@ -2577,13 +2613,15 @@ export class Store {
   };
 
   private installReadingWindow = (sessionId: string, page: SessionEventsResponse, recoveryRevision: number,
-    recoveryGeneration: number): boolean => {
+    recoveryGeneration: number, promptWindow = false): boolean => {
     const epoch = page.eventEpoch!, start = page.turnStartSeq!, knownTail = page.tailSeq!;
     let end = page.nextAfter!;
     const priorWindow = this.state.eventWindows.get(sessionId);
     const priorTail = this.deferredTails.get(sessionId);
+    // Returning to the latest message keeps `openingStartSeq` but moves the base past it: those rows
+    // are a different range, not more of this opening.
     const reuse = priorWindow?.openingStartSeq === start && priorWindow.eventEpoch === epoch &&
-      this.state.snapshotRevision === recoveryGeneration;
+      priorWindow.baseSeq <= start && this.state.snapshotRevision === recoveryGeneration;
     // The acknowledgement can arrive after the reader explicitly loaded another page. Reusing
     // the same opening must preserve that contiguous range and the live frames staged beside it.
     let reading = page.events;
@@ -2594,11 +2632,13 @@ export class Store {
       reading = mergeEvents(page.events, retained.filter(event => event.seq <= through));
       end = reading.at(-1)?.seq ?? end;
     }
-    const live = mergeEvents((this.state.events.get(sessionId) ?? []).filter(event => event.seq > end),
-      reuse && priorTail?.fence.eventEpoch === epoch && priorTail.fence.recoveryGeneration === recoveryGeneration
-        ? priorTail.events.filter(event => event.seq > end) : []);
+    // Rows that arrived live beside the window being replaced may be newer than this page's read.
+    const staged = [priorTail, this.pendingGapLive.get(sessionId)].filter(buffer =>
+      buffer?.fence.eventEpoch === epoch && buffer.fence.recoveryGeneration === recoveryGeneration);
+    const live = staged.reduce((rows, buffer) => mergeEvents(rows, buffer!.events.filter(event => event.seq > end)),
+      (this.state.events.get(sessionId) ?? []).filter(event => event.seq > end));
     const tailSeq = Math.max(knownTail, end, live.at(-1)?.seq ?? 0,
-      reuse ? priorWindow.laterGap?.tailSeq ?? 0 : 0);
+      ...staged.map(buffer => buffer!.observedTailSeq), reuse ? priorWindow.laterGap?.tailSeq ?? 0 : 0);
     const before = this.state;
     this.apply({ type: "events_loaded", sessionId, events: reading, eventEpoch: epoch,
       recoveryRevision, recoveryGeneration, recoveryComplete: page.cacheComplete === true && tailSeq <= end,
@@ -2609,9 +2649,12 @@ export class Store {
     const window = this.state.eventWindows.get(sessionId)!;
     const windows = new Map(this.state.eventWindows);
     windows.set(sessionId, { ...window, openingStartSeq: start,
-      complete: page.cacheComplete === true && tailSeq <= end });
-    this.commit({ ...this.state, eventWindows: windows });
-    if (tailSeq > end) {
+      complete: page.cacheComplete === true && tailSeq <= end, ...(promptWindow ? { promptWindow: true } : {}) });
+    this.commit({ ...this.state, eventWindows: windows,
+      ...(promptWindow ? rewindRecoveryCursor(this.state, sessionId, end) : {}) });
+    // The end of an incomplete cache may not be the end of the session. Under a prompt window that
+    // leaves a gap of unknown size, so that what follows can be read on to.
+    if (tailSeq > end || (promptWindow && page.cacheComplete !== true)) {
       const fence = this.beginEventGapRecovery(sessionId, epoch, recoveryRevision, recoveryGeneration, () => true);
       if (!fence) { this.publish(); return false; }
       const bounded = live.length ? this.boundedDeferredEvents(live, sessionId) : null;
@@ -2716,12 +2759,13 @@ export class Store {
       cancel,
     };
   };
+  /** Returns the operation that took over the reader's staged tail, when there was one. */
   beginEventHistoryLoad = (
     sessionId: string,
     eventEpoch = sessionEventEpoch(this.state.sessions.get(sessionId)),
     recoveryRevision = -1,
     recoveryGeneration = this.state.snapshotRevision,
-  ): void => {
+  ): EventGapFence | null => {
     const priorWindow = this.state.eventWindows.get(sessionId);
     const priorTail = this.deferredTails.get(sessionId);
     const retainOpening = priorWindow?.openingStartSeq !== undefined && priorWindow.laterGap && priorTail &&
@@ -2734,14 +2778,15 @@ export class Store {
       const fence = this.beginEventGapRecovery(sessionId, eventEpoch, recoveryRevision, recoveryGeneration, () => true);
       if (fence) {
         const { pageRequest: _request, ...tail } = priorTail;
-        this.deferredTails.set(sessionId, { ...tail, fence });
+        this.deferredTails.set(sessionId, { ...tail, fence, carried: true });
         const window = this.state.eventWindows.get(sessionId)!;
         this.dispatch({ type: "event_gap_state", fence, events: this.state.events.get(sessionId) ?? [],
           window: { ...window, laterGap: { ...priorWindow.laterGap!, fence, loading: false } }, settled: false });
-        return;
+        return fence;
       }
     }
     this.publish();
+    return null;
   };
   failEventHistoryLoad = (
     sessionId: string,
@@ -2784,6 +2829,9 @@ export class Store {
   cancelEventGapRecovery = (fence: EventGapFence): void => {
     if (this.gapOperations.get(fence.sessionId) !== fence) return;
     const window = this.state.eventWindows.get(fence.sessionId);
+    // The staged tail of a prompt window outlives the read that staged it: the next recovery takes
+    // it over, and until then the reader can still read on or return to the latest message.
+    if (isUnfinishedPromptWindow(window) && window.laterGap?.fence === fence) return;
     this.deferredTails.delete(fence.sessionId);
     this.pendingGapLive.delete(fence.sessionId);
     this.gapPauseChecks.delete(fence.sessionId);
@@ -2801,7 +2849,7 @@ export class Store {
     const window = this.state.eventWindows.get(fence.sessionId);
     if (window?.laterGap?.fence === fence) return;
     const pending = this.pendingGapLive.get(fence.sessionId);
-    if (window && pending?.fence === fence && pending.events.length) {
+    if (window && !isUnfinishedPromptWindow(window) && pending?.fence === fence && pending.events.length) {
       this.dispatch({ type: "event_gap_state", fence,
         events: mergeEvents(this.state.events.get(fence.sessionId), pending.events), window, settled: false });
     }
@@ -2959,7 +3007,10 @@ export class Store {
       reading = mergeEvents(reading, tail.events.filter(event => event.seq <= connected));
       end = connected;
     }
-    const done = page.cacheComplete === true && end >= gap.tailSeq && end >= tail.httpTailSeq;
+    // The gap's end was read when it opened, and more can be stored since. The page says where stored
+    // rows end now. An older control plane, which has no minimap, says only whether any follow the page.
+    const storedTail = page.tailSeq ?? (page.hasMoreCached === true ? after + 1 : 0);
+    const done = page.cacheComplete === true && end >= storedTail && end >= gap.tailSeq && end >= tail.httpTailSeq;
     const { laterGap: _gap, ...baseWindow } = window!;
     if (done) this.deferredTails.delete(id);
     else {
@@ -2970,6 +3021,7 @@ export class Store {
     }
     this.dispatch({ type: "event_gap_state", fence: request.fence, events: reading,
       window: done ? { ...baseWindow, complete: page.cacheComplete === true } : { ...baseWindow, laterGap: { ...gap, afterSeq: end,
+        tailSeq: Math.max(gap.tailSeq, storedTail),
         beforeSeq: Math.max(end + 1, tail.events[0]?.seq ?? end + 1), loading: false, error: null } },
       settled: true, complete: done, advanceCursor: done });
     if (done) this.finishEventGapRecovery(request.fence);
@@ -2979,7 +3031,7 @@ export class Store {
   promoteDeferredEventTail = (fence: EventGapFence): boolean => {
     const tail = this.deferredTails.get(fence.sessionId);
     const gap = this.state.eventWindows.get(fence.sessionId)?.laterGap;
-    if (!tail || !tail.events.length || tail.fence !== fence || !gap || !this.currentGapFence(fence) ||
+    if (!tail || tail.carried || !tail.events.length || tail.fence !== fence || !gap || !this.currentGapFence(fence) ||
         (tail.events[0]!.seq > tail.httpTailSeq && !(tail.emptyOpeningComplete && tail.events[0]!.seq === 1)) ||
         contiguousEventHighWater(tail.events, tail.events[0]!.seq - 1) < gap.tailSeq) return false;
     // This is an explicit change of reading window: the omitted prefix becomes ordinary older
@@ -3430,7 +3482,7 @@ export function useHasStore(): boolean {
 }
 
 /** Stable action handles (never cause re-renders). */
-export function useStoreActions(): Pick<Store, "dispatch" | "navigate" | "setInboxPersistenceEnabled" | "setInboxSelection" | "setInboxSplit" | "setInboxRatio" | "setFilters" | "loadEvents" | "loadTurnStartWindow" | "loadHistoryPreviewHandoff" | "loadOlderEvents" | "beginOlderEventsLoad" | "failOlderEventsLoad" | "eventWindowBase" | "loadSession" | "beginSessionDetailLoad" | "getSession" | "beginSessionsBackfill" | "beginEventHistoryLoad" | "failEventHistoryLoad" | "isEventGapRecoveryCurrent" | "beginEventGapRecovery" | "cancelEventGapRecovery" | "finishEventGapRecovery" | "loadEventGapWindow" | "deferEventTail" | "beginLaterEventsLoad" | "loadLaterEvents" | "failLaterEventsLoad" | "promoteDeferredEventTail" | "watchEventReader" | "eventHighWater" | "recoveryAfter" | "recoveryReadAfter" | "streamCoverageThrough" | "streamCoverageGapAfter" | "eventEpoch" | "reconcileShellOutputs" | "loadShellHistory" | "removeShellOutput" | "reconnectNow"> {
+export function useStoreActions(): Pick<Store, "dispatch" | "navigate" | "setInboxPersistenceEnabled" | "setInboxSelection" | "setInboxSplit" | "setInboxRatio" | "setFilters" | "loadEvents" | "loadTurnStartWindow" | "loadPromptWindow" | "loadHistoryPreviewHandoff" | "loadOlderEvents" | "beginOlderEventsLoad" | "failOlderEventsLoad" | "eventWindowBase" | "loadSession" | "beginSessionDetailLoad" | "getSession" | "beginSessionsBackfill" | "beginEventHistoryLoad" | "failEventHistoryLoad" | "isEventGapRecoveryCurrent" | "beginEventGapRecovery" | "cancelEventGapRecovery" | "finishEventGapRecovery" | "loadEventGapWindow" | "deferEventTail" | "beginLaterEventsLoad" | "loadLaterEvents" | "failLaterEventsLoad" | "promoteDeferredEventTail" | "watchEventReader" | "eventHighWater" | "recoveryAfter" | "recoveryReadAfter" | "streamCoverageThrough" | "streamCoverageGapAfter" | "eventEpoch" | "reconcileShellOutputs" | "loadShellHistory" | "removeShellOutput" | "reconnectNow"> {
   return useStoreHandle();
 }
 
@@ -3558,6 +3610,7 @@ export function useStore(): StoreValue {
     setFilters: store.setFilters,
     loadEvents: store.loadEvents,
     loadTurnStartWindow: store.loadTurnStartWindow,
+    loadPromptWindow: store.loadPromptWindow,
     loadHistoryPreviewHandoff: store.loadHistoryPreviewHandoff,
     loadOlderEvents: store.loadOlderEvents,
     beginOlderEventsLoad: store.beginOlderEventsLoad,

@@ -223,6 +223,8 @@ interface MeasuredVirtualListProps<T> {
   anchorRecoveryPending?: boolean;
   /** Reports the first visible logical row as the reader moves through the list. */
   onVisibleAnchorChange?: (anchor: VirtualScrollAnchor) => void;
+  /** Reports the first and last row on screen when they change. */
+  onVisibleRangeChange?: (startIndex: number, endIndex: number) => void;
   /** Reports that a requested logical anchor no longer exists in the item set. */
   onAnchorLost?: (anchor: VirtualScrollAnchor) => void;
   /** Explicit logical-row navigation. `requestId` makes same-row replay intentional. */
@@ -374,6 +376,7 @@ function VirtualList<T>({
   resultSetKey,
   anchorRecoveryPending = false,
   onVisibleAnchorChange,
+  onVisibleRangeChange,
   onAnchorLost,
   revealRequest = null,
   onRevealHandled,
@@ -1403,6 +1406,11 @@ function VirtualList<T>({
   initialTotalHeightRef.current ??= totalHeight;
   const renderedTotalHeight = initialMeasurementsReady ? totalHeight : initialTotalHeightRef.current;
   const visibleRange = virtualizer.range;
+  const firstVisibleIndex = initialMeasurementsReady && visibleRange ? visibleRange.startIndex : -1;
+  const lastVisibleIndex = initialMeasurementsReady && visibleRange ? visibleRange.endIndex : -1;
+  useEffect(() => {
+    if (firstVisibleIndex >= 0) onVisibleRangeChange?.(firstVisibleIndex, lastVisibleIndex);
+  }, [firstVisibleIndex, lastVisibleIndex, items, itemsVersion, onVisibleRangeChange]);
   return (
     <div
       ref={rootRef}

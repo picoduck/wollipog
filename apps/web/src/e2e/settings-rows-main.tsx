@@ -1,3 +1,4 @@
+import { promptSuggestionAgents } from "../prompt-suggestion-agents.js";
 import { ReviewSettingsPanel } from "../components/ReviewSettingsPanel.js";
 import React from "react";
 import { createRoot } from "react-dom/client";
@@ -257,6 +258,15 @@ harnessDefaultsRepairedView.defaults[0]!.installations[0]!.effortLevels = ["low"
 let artifactUploadPreference = "manual";
 /** Behavior › Questions' preference, likewise kept for the page's life. */
 let agentQuestionPreference = "structured";
+/** Behavior › Composer's switch (#5537), likewise. `suggestions=save-fails` refuses each change and
+ * `suggestions=unsupported` is a server without the setting. */
+let promptSuggestionsEnabled = true;
+const promptSuggestionsFixture = new URLSearchParams(window.location.search).get("suggestions");
+// `suggestion-agents=<name>,<name>` lists these agents instead of the ones that ship suggestions.
+const suggestionAgentsFixture = new URLSearchParams(window.location.search).get("suggestion-agents");
+if (suggestionAgentsFixture !== null) {
+  (promptSuggestionAgents as string[]).splice(0, promptSuggestionAgents.length, ...suggestionAgentsFixture.split(","));
+}
 /** Behavior › Voice Dictation: `dictation=key` starts with a personal key, `dictation=full` also with the longest settings. */
 let dictation: DictationView = {
   settings: DEFAULT_DICTATION_SETTINGS,
@@ -430,6 +440,14 @@ const harnessDefaultsTransport: ApiTransport = {
     if (path === "/api/agent-question-settings") {
       if (init?.method === "PUT") agentQuestionPreference = (JSON.parse(String(init.body)) as { preference: string }).preference;
       return Response.json({ preference: agentQuestionPreference });
+    }
+    if (path === "/api/prompt-suggestion-settings") {
+      if (promptSuggestionsFixture === "unsupported") return Response.json({ error: "not found" }, { status: 404 });
+      if (init?.method === "PUT") {
+        if (promptSuggestionsFixture === "save-fails") return Response.json({ error: "preference store is read-only" }, { status: 500 });
+        promptSuggestionsEnabled = (JSON.parse(String(init.body)) as { enabled: boolean }).enabled;
+      }
+      return Response.json({ enabled: promptSuggestionsEnabled });
     }
     if (path.startsWith("/api/archived-history-retention")) {
       if (init?.method === "PUT") {

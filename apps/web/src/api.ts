@@ -417,6 +417,14 @@ export function createApiClient(transport: ApiTransport) {
       body: JSON.stringify(input),
     }),
 
+  promptSuggestionSettings: () => req<import("@wollipog/protocol").PromptSuggestionSettingsView>("/api/prompt-suggestion-settings"),
+
+  updatePromptSuggestionSettings: (input: import("@wollipog/protocol").PromptSuggestionSettingsView) =>
+    req<import("@wollipog/protocol").PromptSuggestionSettingsView>("/api/prompt-suggestion-settings", {
+      method: "PUT",
+      body: JSON.stringify(input),
+    }),
+
   sessionNamingSettings: () => req<SessionNamingSettingsView>("/api/session-naming"),
 
   /** The authenticated identity probe; `appVersion` is the control plane's release. */
@@ -882,6 +890,19 @@ export function createApiClient(transport: ApiTransport) {
     return req<import("@wollipog/protocol").SessionPromptHistoryPage>(
       `/api/sessions/${encodeURIComponent(id)}/prompt-history?${query}`, { signal },
     );
+  },
+
+  /** The transcript minimap's data (#8): every typed prompt, then one turn's reply on demand. */
+  getSessionPromptOutline: (id: string, eventEpoch: number, signal?: AbortSignal) =>
+    req<import("@wollipog/protocol").SessionPromptOutline>(
+      `/api/sessions/${encodeURIComponent(id)}/prompt-outline?eventEpoch=${eventEpoch}`, { signal }),
+  getSessionPromptReply: (id: string, seq: number, eventEpoch: number, signal?: AbortSignal) =>
+    req<import("@wollipog/protocol").SessionPromptReply>(
+      `/api/sessions/${encodeURIComponent(id)}/prompt-outline/${seq}?eventEpoch=${eventEpoch}`, { signal }),
+  /** The bounded reading window that starts at one prompt, wherever it is in the history. */
+  getSessionTurnPage: (id: string, seq: number, eventEpoch: number, limit = 200) => {
+    const query = new URLSearchParams({ opening: "turn", turn: String(seq), eventEpoch: String(eventEpoch), limit: String(limit) });
+    return req<SessionEventsResponse>(`/api/sessions/${encodeURIComponent(id)}/events?${query}`);
   },
 
   sideChat: (id: string) =>
