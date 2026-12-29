@@ -688,7 +688,7 @@ async function probePromptSuggestions(context: Context): Promise<void> {
           // The driver gives a suggestion to the last finished turn, so one that names another is misplaced.
           const expected = results === 2 ? second : first;
           order.push(inTurn ? "suggestion during a turn" : event.suggestion === expected ? "suggestion" : "suggestion for another turn");
-          if (event.suggestion === second) { clearTimeout(timer); closeStdin(); }
+          if (results === 2 && event.suggestion === second) { clearTimeout(timer); closeStdin(); }
         }
         if (event.type !== "result") return;
         order.push("result");

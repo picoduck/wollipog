@@ -6,13 +6,14 @@ import type { SessionMeta } from "../session-store.js";
  * `--prompt-suggestions` (#5538). Claude refuses to start on a flag it does not know, so any doubt
  * answers no: another target's executable, another launch, or a file replaced since discovery, which
  * `onTargetChanged` reports. Ask at each process start; a session's saved capabilities can be older
- * than the installed CLI. In WSL only the path is compared, as `launchTargetStillMatches` explains. */
+ * than the installed CLI. */
 export function launchSupportsPromptSuggestions(
   launch: Pick<SessionMeta, "agentId" | "driver" | "context" | "command" | "args" | "executionTarget">,
   agents: AgentDefinition[],
   onTargetChanged?: () => void,
 ): boolean {
-  if (launch.driver !== "claude-code") return false;
+  // `launchTargetStillMatches` compares only the path in WSL, so a replaced file would go unnoticed.
+  if (launch.driver !== "claude-code" || launch.context.kind !== "native") return false;
   // A container or cloud target runs its own executable, which discovery never saw.
   if (launch.executionTarget && launch.executionTarget.adapter !== "host") return false;
   const agent = agents.find((candidate) => candidate.id === launch.agentId);

@@ -620,12 +620,11 @@ The lifetime policy is quiescence-aware and fail-safe:
   the session may have suggestions, the persistent launch adds `--prompt-suggestions=true`. Claude
   does not start with a flag it does not know, so each process start checks that the executable is
   still the file discovery inspected. A configured wrapper, a container or cloud target, and a CLI
-  replaced since discovery launch without the flag; the last one also asks for rediscovery. In WSL
-  only the path is checked, as for every other optional argument: reading the file there would
-  block the runner. A WSL CLI replaced at the same path by one without the flag can therefore fail
-  a launch until the next discovery pass, normally within five minutes. The
-  setting is read at each process start too and is not part of the reuse fingerprint, so a change
-  waits for the next process. Claude then may send `{"type":"prompt_suggestion","suggestion":"…"}` after a
+  replaced since discovery launch without the flag; the last one also asks for rediscovery. WSL
+  sessions never have it, because the runner cannot check a file there without blocking on
+  `wsl.exe`.
+  The setting is read at each process start too and is not part of the reuse fingerprint, so a
+  change waits for the next process. Claude then may send `{"type":"prompt_suggestion","suggestion":"…"}` after a
   turn's `result`; it decides when, and Wollipog adds no timing rule. The driver keeps the turn id
   at the `result` and reports the suggestion for that turn. A frame during a turn, or one that is
   not a single line of 1 to 240 characters, is dropped without a diagnostic. The one-shot transport
