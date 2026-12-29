@@ -44,6 +44,12 @@ test("only the exact Claude executable discovery inspected takes prompt suggesti
       assert.equal(launchSupportsPromptSuggestions(refused, agents), false, name);
     }
 
+    const context = { kind: "wsl" as const, distro: "Ubuntu" };
+    const wsl: AgentDefinition = { ...agent, context, command: "/usr/bin/claude", args: [],
+      installation: { ...agent.installation!, targetIdentity: JSON.stringify(["/usr/bin/claude"]) } };
+    assert.equal(launchSupportsPromptSuggestions({ ...launch, context, command: "/usr/bin/claude", args: [] }, [wsl]), true, "WSL compares the path");
+    assert.equal(launchSupportsPromptSuggestions({ ...launch, context, command: "/opt/claude", args: [] }, [wsl]), false, "another WSL path");
+
     let changed = 0;
     writeFileSync(script, "an older release, installed in place");
     assert.equal(launchSupportsPromptSuggestions(launch, [agent], () => { changed++; }), false, "before rediscovery");

@@ -6,7 +6,7 @@ import type { SessionMeta } from "../session-store.js";
  * `--prompt-suggestions` (#5538). Claude refuses to start on a flag it does not know, so any doubt
  * answers no: another target's executable, another launch, or a file replaced since discovery, which
  * `onTargetChanged` reports. Ask at each process start; a session's saved capabilities can be older
- * than the installed CLI. */
+ * than the installed CLI. In WSL only the path is compared, as `launchTargetStillMatches` explains. */
 export function launchSupportsPromptSuggestions(
   launch: Pick<SessionMeta, "agentId" | "driver" | "context" | "command" | "args" | "executionTarget">,
   agents: AgentDefinition[],
