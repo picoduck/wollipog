@@ -25,6 +25,7 @@ type Consent = Pick<HumanPrincipal, "userId" | "organizationId" | "deviceId"> &
     retryAt?: number;
     done?: boolean;
     preparing?: Activity;
+    awaitingGrant?: boolean;
   };
 interface State {
   revision: string;
@@ -43,8 +44,13 @@ interface Candidate {
 
 function record(state: State, item: Activity) {
   if (item.outcome === "Deferred") {
-    const last = state.activity.find(a => a.name === item.name);
-    if (last?.outcome === item.outcome && last.detail === item.detail && last.to === item.to && last.from === item.from) return false;
+    const index = state.activity.findIndex(a => a.name === item.name);
+    const last = state.activity[index];
+    // Reasons can alternate every tick. Keep one current delay per installation.
+    if (last?.outcome === "Deferred") {
+      if (last.detail === item.detail && last.to === item.to && last.from === item.from) return false;
+      state.activity.splice(index, 1);
+    }
   }
   state.activity.unshift(item);
   state.activity.length = Math.min(50, state.activity.length);
@@ -92,6 +98,9 @@ export class AutomaticUpdates {
         offer: hash([box.triple, box.deployedVersion, RUNNER_RELEASE_TAG]),
       });
     }
+    // The runner separately checks the age of its assessment on its own clock.
+    const received = this.db.runnerAgentsRefreshedAt(runnerId);
+    const age = received == null ? Infinity : this.now() - received;
     for (const agent of runner.agents) {
       const { installation, update, version } = agent;
       if (!installation?.targetIdentity || !version || update?.operatorApproved !== true || update.releaseManager ||
@@ -101,7 +110,6 @@ export class AutomaticUpdates {
       const available = update.status === "update_available";
       const offerId = update.offerId;
       if (available && (!offerId || !/^[a-f0-9]{64}$/.test(offerId))) continue;
-      const age = this.now() - update.checkedAt;
       const supported = ready && runner.agentsRefreshed && age >= 0 && age <= 600_000 &&
         runnerSupportsProtocol(protocolVersion, "automaticHarnessUpdates");
       result.push({
@@ -194,11 +202,10 @@ export class AutomaticUpdates {
 
   async tick() {
     for (const id of this.db.automaticUpdateMachines()) {
-      if (this.running.has(id) || this.installations.has(id)) continue;
+      if (this.running.has(id)) continue;
       this.running.add(id);
       try {
         for (const { generation } of this.read(id).consents) {
-          if (this.installations.has(id)) break;
           await this.consider(id, generation);
         }
       } finally { this.running.delete(id); }
@@ -210,11 +217,9 @@ export class AutomaticUpdates {
     const consent = state.consents.find(c => c.generation === generation);
     if (!consent || state.excluded) return;
     if (consent.preparing) {
-      // A process died between durable admission and acknowledgement. Never replay it.
-      record(state, { ...consent.preparing, at: this.now(), outcome: "Unverified", detail: uncertain });
-      delete consent.preparing;
-      consent.done = true;
-      this.save(id, state);
+      // Only a transfer or provably ungranted preparation is safe to retry after a crash.
+      const retryable = consent.policy === "download" || consent.awaitingGrant;
+      this.finish(id, state, consent, consent.preparing, retryable ? "Failed" : "Unverified");
       return;
     }
     const runner = this.db.getRunner(id);
@@ -246,10 +251,12 @@ export class AutomaticUpdates {
     if (item.install && at - consent.since < consent.hours * hour) {
       return defer("Waiting for the " + consent.hours + "-hour stabilization period.");
     }
-    if (!this.idle(runner)) return defer("Waiting for work and pending decisions to finish.");
+    if (item.install && (this.installations.has(id) || !this.idle(runner))) {
+      return defer("Waiting for work and pending decisions to finish.");
+    }
     consent.preparing = { ...entry, outcome: "Preparing", detail: "Checking the release." };
+    consent.awaitingGrant = !!item.install;
     this.save(id, state);
-    this.installations.add(id);
     let outcome: Activity["outcome"] = "Failed";
     try {
       if (item.triple) {
@@ -257,19 +264,26 @@ export class AutomaticUpdates {
         const boxId = this.db.boxIdForRunner(id);
         outcome = boxId && this.db.getBox(boxId)?.deployedVersion === digest.slice(0, 16) ? "Current" : "Downloaded";
       } else if (item.install) {
-        outcome = await this.install(runner, consent, item, item.install);
+        this.installations.add(id);
+        try {
+          outcome = await this.install(runner, consent, item, item.install);
+        } finally { this.installations.delete(id); }
       }
     } catch {
       outcome = item.install ? "Unverified" : "Failed";
-    } finally { this.installations.delete(id); }
+    }
 
     // Never restore an old policy over a concurrent edit, even for a different installation.
-    const latest = this.read(id);
-    if (!this.db.getRunner(id)) return;
-    const current = latest.consents.find(c => c.generation === generation);
+    if (this.db.getRunner(id)) this.finish(id, this.read(id), consent, entry, outcome);
+  }
+
+  private finish(id: string, latest: State, consent: Consent, entry: Pick<Activity, "name" | "from" | "to">,
+    outcome: Activity["outcome"]) {
+    const current = latest.consents.find(c => c.generation === consent.generation);
     const failures = consent.failures + 1;
     if (current) {
       delete current.preparing;
+      delete current.awaitingGrant;
       if (outcome === "Failed") {
         current.failures = failures;
         current.retryAt = this.now() + failures * hour;
@@ -297,9 +311,14 @@ export class AutomaticUpdates {
       if (!fresh || fresh.connectedAt !== runner.connectedAt || state.excluded || !active?.preparing ||
           !this.authorized(runnerId, active) || !this.idle(fresh) ||
           this.now() - active.since < active.hours * hour) return false;
-      granted = this.candidates(fresh).some(c => c.target.id === active.id && c.target.supported === "idle" &&
-        c.offer === item.offer && c.install?.offerId === install.offerId);
-      return granted;
+      if (!active.awaitingGrant || !this.candidates(fresh).some(c => c.target.id === active.id &&
+          c.target.supported === "idle" && c.offer === item.offer && c.install?.offerId === install.offerId)) return false;
+      // Persist the commitment before the grant can leave the server. If we crash
+      // after this write, a replacement scheduler must not assume the link is unchanged.
+      delete active.awaitingGrant;
+      this.save(runnerId, state);
+      granted = true;
+      return true;
     } });
     try {
       const result = await this.hub.requestFromRunner(runnerId, requestId, {
@@ -313,6 +332,8 @@ export class AutomaticUpdates {
         case "failed": return "Failed";
         default: return "Unverified";
       }
+    } catch {
+      return granted ? "Unverified" : "Failed";
     } finally { this.grants.delete(requestId); }
   }
 }

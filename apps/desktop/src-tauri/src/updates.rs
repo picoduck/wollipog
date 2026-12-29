@@ -343,6 +343,7 @@ pub(crate) struct DesktopUpdater {
     last_download: Mutex<Option<DownloadResult>>,
     /// A channel change cannot race a check, download, or held install.
     operation: tokio::sync::Mutex<()>,
+    cancel_background: tokio::sync::Notify,
     /// Held for a whole install attempt so two clicks cannot download or install twice.
     pending: tokio::sync::Mutex<Option<PendingUpdate>>,
     /// This gesture's own warning latch. Shared with the close guard's, deferring an install
@@ -358,6 +359,30 @@ pub(crate) struct DesktopUpdater {
     /// Set by the Windows exit hook once it has stopped the managed processes, so a failed installer
     /// launch knows the app it returns to has none.
     services_stopped: AtomicBool,
+}
+
+impl DesktopUpdater {
+    async fn foreground(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        // Queue before signalling so another background check cannot get ahead
+        // of the user while a cancelled transfer is dropping its guards.
+        let lock = self.operation.lock();
+        tokio::pin!(lock);
+        if let std::task::Poll::Ready(guard) = futures_util::poll!(lock.as_mut()) {
+            return guard;
+        }
+        self.cancel_background.notify_waiters();
+        lock.await
+    }
+
+    async fn background<T>(&self, check: impl std::future::Future<Output = T>) -> Option<T> {
+        let cancelled = self.cancel_background.notified();
+        let _operation = self.operation.try_lock().ok()?;
+        tokio::select! {
+            biased;
+            _ = cancelled => None,
+            result = check => Some(result),
+        }
+    }
 }
 
 fn now_millis() -> i64 {
@@ -561,27 +586,30 @@ pub(crate) async fn check_for_desktop_update(
     automatic: Option<bool>,
 ) -> Result<Option<UpdateCheck>, String> {
     let updater = app.state::<DesktopUpdater>();
-    let _operation = updater.operation.lock().await;
-    if automatic.unwrap_or(false)
-        && (!update_checks_allowed() || !read_settings(&app).automatic_update_checks)
-    {
-        return Ok(None);
+    if automatic.unwrap_or(false) {
+        return updater
+            .background(async {
+                if !update_checks_allowed() || !read_settings(&app).automatic_update_checks {
+                    return Ok(None);
+                }
+                check_update(&app, true).await.map(Some)
+            })
+            .await
+            .unwrap_or(Ok(None));
     }
-    let update = fetch_update(
-        &app,
-        if automatic.unwrap_or(false) {
-            "background"
-        } else {
-            "manual"
-        },
-    )
-    .await?;
-    let check = record_check(&app, update.as_ref());
-    if automatic.unwrap_or(false) && matches!(current_install_mode(&app), InstallMode::InPlace) {
+    let _operation = updater.foreground().await;
+    check_update(&app, false).await.map(Some)
+}
+
+async fn check_update(app: &tauri::AppHandle, automatic: bool) -> Result<UpdateCheck, String> {
+    let updater = app.state::<DesktopUpdater>();
+    let update = fetch_update(app, if automatic { "background" } else { "manual" }).await?;
+    let check = record_check(app, update.as_ref());
+    if automatic && matches!(current_install_mode(app), InstallMode::InPlace) {
         if let Some(mut update) = update {
             let version = update.version.clone();
             let previous = updater.last_download.lock().unwrap().clone();
-            let settings = read_settings_result(&app)?;
+            let settings = read_settings_result(app)?;
             let mut pending = updater.pending.lock().await;
             // Never displace an installed package, a held confirmation, or a matching
             // package. A new release can supersede an earlier automatic download.
@@ -599,10 +627,10 @@ pub(crate) async fn check_for_desktop_update(
                 update.timeout = Some(DOWNLOAD_TIMEOUT);
                 let failures = match update.download(|_, _| {}, || {}).await {
                     Ok(bytes) => {
-                        if !may_download(&read_settings_result(&app)?, &version, previous.as_ref())
+                        if !may_download(&read_settings_result(app)?, &version, previous.as_ref())
                             || !update_checks_allowed()
                         {
-                            return Ok(Some(check));
+                            return Ok(check);
                         }
                         *pending = Some(PendingUpdate {
                             update,
@@ -623,7 +651,7 @@ pub(crate) async fn check_for_desktop_update(
             }
         }
     }
-    Ok(Some(check))
+    Ok(check)
 }
 
 fn same_package(held: &Update, update: &Update) -> bool {
@@ -655,6 +683,11 @@ pub(crate) async fn set_automatic_downloads(
             ..previous
         },
     )?;
+    if !enabled {
+        app.state::<DesktopUpdater>()
+            .cancel_background
+            .notify_waiters();
+    }
     Ok(desktop_update_status(app))
 }
 
@@ -665,7 +698,7 @@ pub(crate) async fn set_prerelease_updates(
     enabled: bool,
 ) -> Result<DesktopUpdateStatus, String> {
     let updater = app.state::<DesktopUpdater>();
-    let _operation = updater.operation.lock().await;
+    let _operation = updater.foreground().await;
     let mut pending = updater.pending.lock().await;
     if pending.as_ref().is_some_and(|update| update.installed) {
         return Err(
@@ -721,6 +754,12 @@ pub(crate) async fn set_automatic_update_checks(
                 ..previous
             },
         )?;
+        if !enabled {
+            task_app
+                .state::<DesktopUpdater>()
+                .cancel_background
+                .notify_waiters();
+        }
         Ok(enabled)
     })
     .await
@@ -809,7 +848,7 @@ pub(crate) async fn install_desktop_update(
         return Err(reason);
     }
     let updater = app.state::<DesktopUpdater>();
-    let _operation = updater.operation.lock().await;
+    let _operation = updater.foreground().await;
     let mut pending = updater.pending.lock().await;
 
     let installed = pending.as_ref().is_some_and(|held| held.installed);
@@ -933,6 +972,31 @@ fn recover_from_failed_install(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn manual_operations_preempt_a_stalled_background_download() {
+        let updater = DesktopUpdater::default();
+        let (started, waiting) = tokio::sync::oneshot::channel();
+        let transfer = updater.background(async {
+            let _pending = updater.pending.lock().await;
+            started.send(()).unwrap();
+            std::future::pending::<()>().await
+        });
+        let manual = async {
+            waiting.await.unwrap();
+            let _operation = updater.foreground().await;
+            let _pending = updater.pending.lock().await;
+        };
+        tokio::time::timeout(Duration::from_secs(1), async {
+            let (outcome, ()) = tokio::join!(transfer, manual);
+            assert!(outcome.is_none());
+        })
+        .await
+        .expect("manual operation waited for the background download");
+        assert_eq!(updater.background(async { 1 }).await, Some(1));
+        let _manual = updater.foreground().await;
+        assert_eq!(updater.background(async { 2 }).await, None);
+    }
 
     #[test]
     fn background_download_requires_opt_in_stable_checks_and_bounded_failures() {

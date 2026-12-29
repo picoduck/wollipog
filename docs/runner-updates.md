@@ -53,8 +53,9 @@ requires a new opt-in when detected.
 
 Use **Activity** to inspect the latest 50 entries per Machine and the current desktop
 launch's latest download attempt. A verified switch records the previous and installed
-versions and completion time quietly. The server retries a failed check after one hour
-and then two hours. After three failures, inspect the source and permissions and review
+versions and completion time quietly. A pending offer shows its latest reason for waiting.
+The server retries failed checks, interrupted downloads and preparations interrupted before
+authorization after one hour and then two hours. After three failures, inspect the source and permissions and review
 manually. For **Unverified**, rediscover the installation in **Connections** and check
 the version before proceeding. The server will not automatically repeat that offer.
 

@@ -11694,6 +11694,12 @@ export class ControlPlaneDb {
     return this.stmt("SELECT runner_id FROM automatic_updates").all().map(row => String(row.runner_id));
   }
 
+  /** Server receipt time, reset by registration until this connection completes discovery. */
+  runnerAgentsRefreshedAt(runnerId: string): number | null {
+    const row = this.stmt("SELECT agents_refreshed_at FROM runners WHERE runner_id=?").get(runnerId);
+    return row?.agents_refreshed_at == null ? null : Number(row.agents_refreshed_at);
+  }
+
   automaticUpdateState(runnerId: string): string | null {
     const row = this.stmt("SELECT state FROM automatic_updates WHERE runner_id=?").get(runnerId);
     return row ? String(row.state) : null;

@@ -171,6 +171,40 @@ test("revoking the consenting device during preparation stops activation and ret
   assert.match(f.view().activity[0]!.detail, /Access changed/);
 });
 
+test("offline revocation survives reconnect, stale edits and a late preparation result", async t => {
+  const f = fixture(t);
+  f.choose("idle");
+  const prior = f.view();
+  const attempt = f.start();
+  f.db.markOffline(f.id, Date.now());
+  f.choose("notify");
+  f.db.registerRunner(f.metadata, Date.now() + 1, PROTOCOL_VERSION);
+  f.advance();
+  assert.equal(f.service.change(f.owner, { runnerId: f.id, revision: prior.revision,
+    id: prior.targets[0]!.id, hours: 0, policy: "idle" }), false);
+  assert.equal(attempt.authorize(), false);
+  await attempt.finish("busy");
+  await f.service.tick();
+  assert.equal(f.view().targets[0]?.policy, "notify");
+  assert.equal(f.requests.length, 1);
+});
+
+test("a committed grant can finish once but cannot restore revoked consent", async t => {
+  const f = fixture(t);
+  f.choose("idle");
+  const attempt = f.start();
+  assert.ok(attempt.authorize());
+  f.choose("notify");
+  assert.equal(attempt.authorize(), false);
+  await attempt.finish("verified");
+  f.update.offerId = "d".repeat(64);
+  f.advance(1);
+  await f.service.tick();
+  assert.equal(f.requests.length, 1);
+  assert.equal(f.view().targets[0]?.policy, "notify");
+  assert.equal(f.view().activity[0]?.outcome, "Installed");
+});
+
 test("a fresh scheduler recovers an interrupted activation as unverified and does not replay it", async t => {
   const f = fixture(t);
   f.choose("idle");
@@ -197,6 +231,82 @@ test("persistent local activity defers without exhausting attempts or flooding h
   assert.ok(idle.authorize());
   await idle.finish("verified");
   assert.equal(f.view().activity[0]?.outcome, "Installed");
+});
+
+test("alternating server work and a resident provider preserve failed checks", async t => {
+  const f = fixture(t);
+  f.choose("idle");
+  await f.start().finish("failed");
+  f.advance(1);
+  f.queue();
+  for (let cycle = 0; cycle < 30; cycle++) {
+    await f.service.tick();
+    f.db.updateSessionStatus("work", "idle", Date.now());
+    await f.start().finish("busy");
+    f.db.updateSessionStatus("work", "running", Date.now());
+  }
+  assert.deepEqual(f.view().activity.map(row => row.outcome), ["Deferred", "Failed"]);
+  assert.match(f.view().activity[0]!.detail, /idle Machine/);
+});
+
+for (const granted of [false, true]) {
+  test("losing the runner " + (granted ? "after" : "before") + " activation authorization", async t => {
+    const f = fixture(t);
+    const socket = { send() {} };
+    f.hub.attachRunner(f.id, socket);
+    f.choose("idle");
+    const pending = f.service.tick();
+    const requestId = f.requests[0]!;
+    if (granted) assert.ok(f.service.authorize(f.id, requestId));
+    assert.ok(f.hub.detachRunner(f.id, socket));
+    await pending;
+    assert.equal(f.service.authorize(f.id, requestId), false);
+    assert.equal(f.view().activity[0]?.outcome, granted ? "Unverified" : "Failed");
+    f.hub.attachRunner(f.id, socket);
+    await f.service.tick();
+    assert.equal(f.requests.length, 1);
+    f.advance(1);
+    if (granted) {
+      await f.service.tick();
+      assert.equal(f.requests.length, 1);
+    } else {
+      const next = f.start();
+      assert.ok(next.authorize());
+      await next.finish("verified");
+    }
+  });
+}
+
+test("restart during preparation before a grant or during a cache download allows bounded retries", async t => {
+  for (const download of [true, false]) {
+    const f = fixture(t, download);
+    f.choose(download ? "download" : "idle");
+    const pending = f.service.tick();
+    const interrupted = f.db.automaticUpdateState(f.id)!;
+    if (!download) f.hub.resolveRunnerRequest({ type: "harness_update_result", requestId: f.requests[0]!, outcome: "busy" }, f.id);
+    await pending;
+    f.db.saveAutomaticUpdateState(f.id, interrupted);
+    await f.service.tick();
+    assert.equal(f.view().activity[0]?.outcome, "Failed");
+    await f.service.tick();
+    f.advance(1);
+    if (download) {
+      await f.service.tick();
+      assert.equal(f.downloads.length, 2);
+    } else {
+      await f.start().finish("busy");
+    }
+  }
+});
+
+test("freshness uses the server discovery receipt even if the runner clock is ahead", t => {
+  const f = fixture(t);
+  const receipt = f.update.checkedAt;
+  f.update.checkedAt += hour;
+  f.db.updateRunnerAgents(f.id, f.metadata.agents, receipt);
+  assert.equal(f.view().targets[0]?.supported, "idle");
+  f.db.updateRunnerAgents(f.id, f.metadata.agents, receipt - hour);
+  assert.equal(f.view().targets[0]?.supported, null);
 });
 
 test("dashboard rejects stale or unsupported grants, pinning and older peers", async t => {
@@ -231,7 +341,10 @@ test("dashboard rejects stale or unsupported grants, pinning and older peers", a
 test("SSH download cannot deploy, opt in a harness or restart anything", async t => {
   const f = fixture(t, true);
   f.choose("download");
-  await f.service.tick();
+  f.queue();
+  const download = f.service.tick();
+  assert.equal(f.locks.has(f.id), false);
+  await download;
   await f.service.tick();
   assert.deepEqual(f.downloads, ["x86_64-unknown-linux-gnu"]);
   assert.equal(f.requests.length, 0);
