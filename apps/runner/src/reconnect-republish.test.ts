@@ -180,6 +180,7 @@ test("a reconnect offers prompt suggestions again from current state, after the 
   for (const paced of [false, true]) {
     const outbox = new Outbox<{ type: string; sessionId: string }>();
     outbox.enqueue({ type: "session_prompt_suggestion", sessionId: "s_1" });
+    outbox.enqueue({ type: "prompt_suggestion_ready", sessionId: "s_1" });
     outbox.enqueue({ type: "session_event", sessionId: "s_1" });
     const sent: string[] = [];
     flushProjectedOutbox(outbox, (message) => projectReconnectOutboxMessage(message, paced, (value) => value),

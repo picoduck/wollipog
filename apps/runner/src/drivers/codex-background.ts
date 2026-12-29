@@ -8,6 +8,7 @@ export class CodexBackgroundActivity {
   private dirty = false;
   private closed = false;
   private running = false;
+  private readonly waiting: Array<(running: boolean) => void> = [];
   private readonly children = new Set<string>();
   private readonly candidates = new Map<string, "thread" | "terminal">();
 
@@ -53,11 +54,26 @@ export class CodexBackgroundActivity {
       if (this.dirty) {
         this.dirty = false;
         this.refresh();
-      } else if (this.running || (!this.foreground() && this.candidates.size > 0)) {
+        return;
+      }
+      for (const resolve of this.waiting.splice(0)) resolve(this.remains());
+      if (this.remains()) {
         this.timer = setTimeout(() => this.refresh(), 5_000);
         this.timer.unref();
       }
     });
+  }
+
+  /** Whether background work remains once the reading under way is done. A thread whose reading ran
+   * out of time counts as working until a later reading says otherwise. */
+  settled(): Promise<boolean> {
+    if (this.closed) return Promise.resolve(false);
+    if (!this.reading) return Promise.resolve(this.remains());
+    return new Promise((resolve) => { this.waiting.push(resolve); });
+  }
+
+  private remains(): boolean {
+    return this.running || (!this.foreground() && this.candidates.size > 0);
   }
 
   private async sample(): Promise<void> {
@@ -124,5 +140,6 @@ export class CodexBackgroundActivity {
     this.closed = true;
     clearTimeout(this.timer);
     this.publish(false);
+    for (const resolve of this.waiting.splice(0)) resolve(false);
   }
 }

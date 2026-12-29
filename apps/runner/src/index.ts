@@ -3299,6 +3299,9 @@ function handleCommand(msg: ControlPlaneToRunner): void {
     case "set_session_prompt_suggestions":
       preferenceSyncQueue.enqueue(msg.sessionId, { promptSuggestions: msg.enabled });
       break;
+    case "request_prompt_suggestion":
+      sessions.requestPromptSuggestion(msg.sessionId, msg.turnId);
+      break;
     case "set_session_project_memory":
       preferenceSyncQueue.enqueue(msg.sessionId, { projectMemory: msg.projectMemory });
       break;

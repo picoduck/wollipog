@@ -13836,6 +13836,22 @@ export class ControlPlaneDb {
       this.promptSuggestionsEnabled(this.artifactUploadPreferenceUser(sessionId));
   }
 
+  /** Whether anything this session started elsewhere still works, and so may soon start its next turn
+   * (#5539): a child session at any depth, or a review it asked for. */
+  sessionDelegatesLiveWork(sessionId: string): boolean {
+    return this.stmt(
+      `WITH RECURSIVE descendants(id) AS (
+         SELECT id FROM sessions WHERE parent_session_id=?
+         UNION
+         SELECT child.id FROM sessions child JOIN descendants parent ON child.parent_session_id=parent.id
+       ) SELECT 1 FROM descendants JOIN sessions session ON session.id=descendants.id
+           WHERE session.status IN ('queued','starting','running') OR (session.status NOT IN ('completed','failed','stopped')
+             AND session.background_work_state IN ('running','provider_running','continuation_pending'))
+         UNION ALL SELECT 1 FROM review_sessions WHERE requester_session_id=? AND state IN ('requested','running')
+         LIMIT 1`,
+    ).get(sessionId, sessionId) !== undefined;
+  }
+
   getOrchestratorDefaults(userId: string): OrchestratorDefaultsRecord | null {
     const row = this.stmt(
       `SELECT control_mode, campaign_budget, review_policy, child_harness, child_model, child_effort, maximum_concurrent_children, follow_ups, completion,
@@ -18084,7 +18100,8 @@ export class ControlPlaneDb {
         cacheSavingsMicrousd: ControlPlaneDb.usageMicroUsd(priced.cacheSavingsUsd),
         providerReportedRecords: counted && priced.costSource === "providerReported" ? 1 : 0,
         modelPricedRecords: counted && priced.costSource === "modelPriced" ? 1 : 0,
-        unpricedRecords: counted && priced.costSource === "unpriced" ? 1 : 0,
+        // A suggested follow-up without a rate counts its tokens only: it never blocks a budget (#5539).
+        unpricedRecords: counted && priced.costSource === "unpriced" && !payload.promptSuggestion ? 1 : 0,
       }, occurredAt, true, dimensions);
       const ratePriced = ratePricedUsageRecord(payload);
       if (ratePriced) this.countRatePricedUsageInTransaction(sessionId, ratePriced, occurredAt);

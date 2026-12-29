@@ -155,3 +155,21 @@ test("an idle bound child can still own a terminal, but unrelated or excess rece
   assert.deepEqual(changes, [true, false]);
   activity.close();
 });
+
+test("the reading a finished turn starts tells whether work remains (#5539)", async () => {
+  let terminal = true;
+  const { activity } = observe(async () => ({ data: terminal ? [{ processId: "1" }] : [] }));
+  assert.equal(await activity.settled(), false, "nothing was ever seen");
+  activity.refresh();
+  const first = activity.settled();
+  activity.refresh(); // a reading overtaken by a newer event does not answer
+  assert.equal(await first, true);
+  terminal = false;
+  activity.refresh();
+  assert.equal(await activity.settled(), false);
+  activity.refresh();
+  const closing = activity.settled();
+  activity.close();
+  assert.equal(await closing, false);
+  assert.equal(await activity.settled(), false);
+});

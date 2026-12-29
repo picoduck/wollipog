@@ -2674,6 +2674,10 @@ export class SessionsService {
   private readonly firstMessagesInFlight = new Set<string>();
   /** How many messages from signed-in people are being sent to a session none has written in yet (#5536). */
   private readonly unsettledPersonMessages = new Map<string, number>();
+  /** The session whose person's message is being sent right now, within one synchronous call. */
+  private personMessageSession: string | null = null;
+  /** Turns that started by themselves and wait for child sessions before a suggestion is made (#5539). */
+  private readonly suggestionsBehindChildren = new Map<string, { runnerId: string; turnId: string }>();
   /** The one session whose established first message is being admitted right now. */
   private firstMessageDelivery: string | null = null;
   /** Bounded on-demand forge read, wired by the server once its observer exists. A delivered item's
@@ -6128,11 +6132,15 @@ export class SessionsService {
   private asPersonMessage<T>(sessionId: string, send: () => ServiceResult<T>): ServiceResult<T> {
     const settle = this.beginPersonMessage(sessionId);
     let sent = false;
+    this.personMessageSession = sessionId;
     try {
       const result = send();
       sent = result.ok;
       return result;
-    } finally { settle(sent); }
+    } finally {
+      this.personMessageSession = null;
+      settle(sent);
+    }
   }
 
   /** A provider command a signed-in person sends. Repeating one that is already stored writes nothing
@@ -7330,6 +7338,9 @@ export class SessionsService {
       sessionId,
       text: effectiveText,
       ...(origin ? { promptOrigin: origin } : {}),
+      ...(this.personMessageSession === sessionId &&
+        runnerSupportsProtocol(this.db.getRunner(session.runnerId)?.protocolVersion, "promptSuggestionRequests")
+        ? { personMessage: true as const } : {}),
       ...(binding?.reviewContinuation ? { reviewContinuation: true as const } : {}),
       images: nonEmpty(commandImages),
       slashCommand: effectiveSlashCommand,
@@ -9057,6 +9068,39 @@ export class SessionsService {
     const id = typeof offered.id === "string" && offered.id && offered.id.length <= 256 ? offered.id : null;
     this.hub.setPromptSuggestion(runnerId, sessionId, id && text ? { id, text } : null);
     return true;
+  }
+
+  /** A runner is ready to ask its provider for a suggested follow-up (#5539). Answered only with a yes,
+   * at once or when the child sessions that hold an automatic turn's suggestion back have finished. */
+  onPromptSuggestionReady(runnerId: string, sessionId: string, turnId: unknown, automatic: unknown): void {
+    if (typeof turnId !== "string" || !turnId || turnId.length > 256) return;
+    this.suggestionsBehindChildren.delete(sessionId);
+    if (!this.promptSuggestionAllowed(runnerId, sessionId)) return;
+    if (automatic !== false && this.db.sessionDelegatesLiveWork(sessionId)) {
+      this.suggestionsBehindChildren.set(sessionId, { runnerId, turnId });
+      return;
+    }
+    this.hub.sendToRunner(runnerId, { type: "request_prompt_suggestion", sessionId, turnId });
+  }
+
+  /** After any session or review changed: whose children just finished. A runner that has moved on to
+   * another turn ignores the answer. */
+  releasePromptSuggestions(): void {
+    for (const [sessionId, { runnerId, turnId }] of this.suggestionsBehindChildren) {
+      const allowed = this.promptSuggestionAllowed(runnerId, sessionId);
+      if (allowed && this.db.sessionDelegatesLiveWork(sessionId)) continue;
+      this.suggestionsBehindChildren.delete(sessionId);
+      if (allowed) this.hub.sendToRunner(runnerId, { type: "request_prompt_suggestion", sessionId, turnId });
+    }
+  }
+
+  /** The session may have a suggestion, its composer could send one, and no budget over it is reached. */
+  private promptSuggestionAllowed(runnerId: string, sessionId: string): boolean {
+    const session = this.db.getSession(sessionId);
+    return session?.runnerId === runnerId && session.status === "idle" && !session.archived && !session.pendingApproval &&
+      runnerSupportsProtocol(this.db.getRunner(runnerId)?.protocolVersion, "promptSuggestionRequests") &&
+      this.db.sessionPromptSuggestions(sessionId) && !this.db.campaignPaused(sessionId) &&
+      this.db.campaignBudgets.admissionError(sessionId) === null && !this.pendingPolicyAsk(session);
   }
 
   private sendStopCommand(runnerId: string, sessionId: string): boolean {
@@ -25599,7 +25643,9 @@ export class SessionsService {
         throw error;
       }
     }
-    if (payload.kind === "token_usage" || payload.kind === "tool_call") this.enforceCampaignBudget(sessionId, now);
+    // A suggested follow-up counts toward every total but gates nothing: the turn that reports it does (#5539).
+    const suggestionUsage = payload.kind === "token_usage" && payload.promptSuggestion === true;
+    if ((payload.kind === "token_usage" && !suggestionUsage) || payload.kind === "tool_call") this.enforceCampaignBudget(sessionId, now);
     const reconciledSteering = this.reconcileSteeringFromUserMessage(sessionId, payload, now);
     const commandEvidence = payload.kind === "user_message" ? payload.commandInvocation : undefined;
     const reconciledCommand = commandEvidence
@@ -25668,7 +25714,7 @@ export class SessionsService {
 
     // Claude's parented breakdown is already included in root totals. Codex child requests are
     // independent: acknowledge their price and apply live budget gates before the root settles.
-    if (payload.kind === "token_usage" && (!payload.parentToolUseId || payload.independentUsage === true)) {
+    if (payload.kind === "token_usage" && !suggestionUsage && (!payload.parentToolUseId || payload.independentUsage === true)) {
       this.acknowledgePricedSessionCost(sessionId, head.runnerId);
       // Guardrail card gate: pause + ask once a policy rule trips. A v47 runner independently
       // cancels the active turn at the normalized usage threshold; v106 also applies that gate to
@@ -27271,7 +27317,7 @@ export class SessionsService {
           const attribution = this.restoreQuestionPolicyAttribution(event);
           if (attribution) this.hub.sessionEvent(attribution);
         }
-        if (applied.events.some(({ payload }) => payload.kind === "token_usage")) hydratedUsage = true;
+        if (applied.events.some(({ payload }) => payload.kind === "token_usage" && !payload.promptSuggestion)) hydratedUsage = true;
         if (projectedBackgroundDelivery || projectedSteering) this.hub.sessionChangedById(sessionId);
         // Each page releases its staging once applied, so a long chain holds one page at a time.
         releaseStaged();

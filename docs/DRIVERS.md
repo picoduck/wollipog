@@ -323,6 +323,56 @@ activity. Reconnect republishes the live runner's aggregate. After driver replac
 restart there is no restored claim until new evidence arrives. No job ids, commands, output,
 working directories or credentials are included in the observation.
 
+### Suggested Follow-Ups
+
+After a turn that succeeded, a session can offer the person's likely next message. One driver reports
+it through `onPromptSuggestion`, however it was made; `SessionManager` holds it, withdraws it when
+the session moves on, and sends it to the control plane.
+
+Claude Code decides for itself when to suggest and calls `onPromptSuggestion` directly. For every other
+provider the runner asks, once per turn, with the parts in `apps/runner/src/prompt-suggestion-request.ts`:
+one prompt, one parser for its JSON answer, and a 30-second limit without a retry. A driver adds two
+methods:
+
+- `canRequestPromptSuggestion()`: whether this process can answer now. It turns false for good once the
+  provider shows it can't.
+- `requestPromptSuggestion({prompt, signal})`: ask beside the conversation, without changing it, and return
+  `{text, usage?}`. Return `text: null` for an answer that tried to use a tool. Stop at once when `signal`
+  aborts, and never make the next turn wait. Report `usage` even when the answer is not used.
+
+Set `supportsPromptSuggestions` in the installation's capabilities, and add the agent to
+`apps/web/src/prompt-suggestion-agents.ts`. A provider that reports background work some time after a
+turn also implements `providerActivitySettled()`.
+
+The request needs protocol 448 on both ends:
+
+1. The runner sends `prompt_suggestion_ready` once a turn has succeeded and nothing is queued, held or
+   waiting for the person. A turn that started by itself must also leave no provider background work.
+2. The control plane answers with `request_prompt_suggestion`, and only when the person's setting allows
+   it and no budget over the session is reached. For a turn that started by itself, it first waits
+   until no child session at any depth, and no review the session asked for, is still working.
+3. Whatever withdraws a suggestion also aborts a request in progress. A late answer is dropped.
+
+A request's usage is a `token_usage` event marked `promptSuggestion: true`. It counts toward the
+session's, the person's and the campaign's totals and nothing else: context use, turn counts and
+last-turn figures ignore it, and it never pauses a session or raises a card, even without a rate. The
+runner stores it with the session and reports it when the next turn starts or the session ends, so an
+idle session's totals can lag by its last suggestion.
+
+**Codex** uses the experimental `thread/sample` on the session's own app-server, from Codex 0.179.0,
+with the finished turn as `expectedTurnId`, `effort: "low"`, `disableMcp: true` and
+`threadSource: "wollipog_prompt_suggestion"`. Codex answers from a hidden copy of the thread, runs no
+tool, and returns no text when the model tried to use one. `thread/sample/cancel` stops a request. An
+unknown method, refused parameters or an answer in another shape turns suggestions off for that
+process; a declined turn does not. Codex does not report the tokens of a request that was canceled or
+failed, so no total includes them.
+
+Measured with codex-cli 0.179.0 and `gpt-6.3-astra` in a throwaway project, 2026-12-28: three requests
+took 2.3 to 2.9 seconds, with about 14,220 input tokens (82% cached at first, then 99.98%) and 24
+output tokens each. The saved history was identical before and after. A cancellation ended a request
+within a millisecond, and `turn/start` was acknowledged in 4 ms while one ran.
+`pnpm probe:codex-thread-sample` checks the same contract without an account.
+
 ## 2. ClaudeCodeDriver — native `claude` (subscription)
 
 Drives the `claude` binary in streaming print mode. This is the priority driver: it makes

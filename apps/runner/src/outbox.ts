@@ -38,7 +38,7 @@ export class Outbox<T extends CoalescableMessage> {
    */
   enqueue(msg: T): void {
     if (msg.type === "session_status" || msg.type === "session_queue" ||
-        msg.type === "session_prompt_suggestion" || msg.type === "runner_capacity_status") {
+        msg.type === "session_prompt_suggestion" || msg.type === "prompt_suggestion_ready" || msg.type === "runner_capacity_status") {
       const i = this.buffer.findIndex((m) => m.type === msg.type && m.sessionId === msg.sessionId);
       if (i !== -1) this.buffer.splice(i, 1);
     }

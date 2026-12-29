@@ -659,6 +659,10 @@ export const RUNNER_CAPABILITY_MIN_PROTOCOL = {
    * sessions may have one only to such a runner, and the runner offers one only to such a control
    * plane, so either older peer behaves as before. */
   promptSuggestions: 447,
+  /** v448 carries suggestions Wollipog asks a provider for (#5539). Checked both ways: a runner asks
+   * the control plane before each request and reports its usage marked, so neither happens with an
+   * older peer, which would count that usage as part of a turn. */
+  promptSuggestionRequests: 448,
   sessionVideoArtifactAttach: 186,
   worktreeSetup: 141,
   worktreeTeardownPorts: 145,
@@ -1815,7 +1819,8 @@ export interface AgentCapabilities {
    * returned by a tool; see `imageToolResults`. */
   supportsImages: boolean;
   supportsApprovals: boolean;
-  /** Runner-attested (#5536): this installation can predict the person's next message. */
+  /** Runner-attested (#5536): this installation can predict the person's next message, by itself or
+   * when Wollipog asks it to (#5539). */
   supportsPromptSuggestions?: boolean;
   /**
    * Runner-attested (protocol v179): this installation's MCP client hands `image` content from a
@@ -6990,6 +6995,10 @@ export type SessionEventPayload =
       liveUsage?: "provisional" | "republished" | "settled";
       /** This child thread is billed independently of its parent thread. */
       independentUsage?: true;
+      /** v448 (#5539): a suggested follow-up's own request, not a turn's. It counts toward totals only:
+       * it changes no turn's figures or context use, and never by itself pauses a session or raises a
+       * card. The runner reports it when the next turn starts or the session ends. */
+      promptSuggestion?: true;
       /** Request-level pricing coordinates; token deltas alone cannot identify a context tier. */
       pricingContext?: { requestInputTokens?: number; serviceTier?: string };
       /** The spawning agent/task tool when this usage belongs to a subagent (v31+). */
@@ -10574,6 +10583,25 @@ export interface SessionPromptSuggestionMessage {
   suggestion: import("./prompt-suggestion.js").PromptSuggestion | null;
 }
 
+/** v448 (#5539): the session's last turn succeeded, and its runner is ready to ask the provider for a
+ * suggested follow-up. The control plane answers with `request_prompt_suggestion` when the person's
+ * setting, every budget and the session's child sessions allow it, at once or once they do. */
+export interface PromptSuggestionReadyMessage {
+  type: "prompt_suggestion_ready";
+  sessionId: string;
+  turnId: string;
+  /** The turn started by itself, so a working child session holds the request back. */
+  automatic: boolean;
+}
+
+/** v448 (#5539): make the one suggestion request `prompt_suggestion_ready` offered for this turn. A
+ * runner that has moved on ignores it. */
+export interface RequestPromptSuggestionMessage {
+  type: "request_prompt_suggestion";
+  sessionId: string;
+  turnId: string;
+}
+
 export type InterruptTurnResultReason =
   | "applied"
   | "session_not_found"
@@ -10946,6 +10974,7 @@ export type RunnerToControlPlane =
   | SubscriptionUsageRefreshResultMessage
   | SessionQueueMessage
   | SessionPromptSuggestionMessage
+  | PromptSuggestionReadyMessage
   | InterruptTurnResultMessage
   | StopBackgroundJobResultMessage
   | ReleaseQueueHoldResultMessage
@@ -11125,6 +11154,9 @@ export interface PromptSessionMessage {
   /** v360: server-created approved root issue-closure notification. This marks only its durable
    * receipt as eligible for safe queue promotion; public prompt APIs never accept this field. */
   issueClosureResume?: true;
+  /** v448 (#5539): set only by the control plane, for a message a signed-in person sent. Any other
+   * prompt starts a turn nobody typed. */
+  personMessage?: true;
   artifactUploads?: ArtifactUploadPreference;
   agentQuestions?: AgentQuestionPreference;
   /** v447 (#5536): whether this session may have suggested follow-ups. */
@@ -13196,6 +13228,7 @@ export type ControlPlaneToRunner =
   | { type: "set_session_artifact_uploads"; sessionId: string; preference: ArtifactUploadPreference }
   | { type: "set_session_agent_questions"; sessionId: string; preference: AgentQuestionPreference }
   | { type: "set_session_prompt_suggestions"; sessionId: string; enabled: boolean }
+  | RequestPromptSuggestionMessage
   | { type: "set_session_project_memory"; sessionId: string; projectMemory: SessionProjectMemory }
   | StartSessionMessage
   | PromptSessionMessage

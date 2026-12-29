@@ -303,6 +303,31 @@ readline.createInterface({input:process.stdin}).on('line',line => {
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
+test("a Codex that stops answering thread/sample is a changed assumption; one it is not offered to is not", { skip: process.platform === "win32" }, () => {
+  const dir = mkdtempSync(join(tmpdir(), "codex-sample-test-"));
+  try {
+    const binary = join(dir, "codex.cjs");
+    for (const [version, code, status, observed] of [["0.179.0", 1, "changed", "error -32601; suggestions turn off"], ["0.178.0", 0, "unchanged", "version=0.178.0"]]) {
+      writeFileSync(binary, `#!/usr/bin/env node
+const send = m => console.log(JSON.stringify(m));
+require('node:readline').createInterface({input:process.stdin}).on('line',line => {
+ const m=JSON.parse(line); if(m.id===undefined)return;
+ if(m.method==='thread/sample') return send({id:m.id,error:{code:-32601,message:'private-provider-error'}});
+ const turn={id:'t'};
+ send({id:m.id,result:m.method==='initialize'?{userAgent:'codex/${version} (fixture)'}:m.method==='turn/start'?{turn}:{thread:{id:'fixture',turns:[]}}});
+ if(m.method==='turn/start') send({method:'turn/completed',params:{turn}});
+});
+`, { mode: 0o755 });
+      const result = spawnSync(process.execPath, ["--import", "tsx", "apps/runner/scripts/codex-thread-sample-probe.ts"], {
+        encoding: "utf8", timeout: 20000, env: { ...process.env, CODEX_BIN: binary },
+      });
+      assert.equal(result.status, code, result.stderr);
+      const events = result.stdout.split("\n").filter(Boolean).map(line => JSON.parse(line));
+      assert.deepEqual(events.map(e => [e.status, e.observed]), [[status, observed]]);
+      assert.ok(!result.stdout.includes("private-provider-error"));
+    }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
 
 test("shared report helpers preserve exit and freshness boundaries", () => {
   assert.equal(reportExit([]), 0);

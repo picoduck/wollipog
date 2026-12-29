@@ -247,3 +247,14 @@ test("incoming request handlers receive the provider correlation id", async () =
     result: { accepted: true },
   });
 });
+
+test("a request tells its id before it is written, so it can be canceled by id", async () => {
+  const { peer, stdin, stdout } = makePeer();
+  const ids: number[] = [];
+  const unwritten: boolean[] = [];
+  const answer = peer.request("thread/sample", {}, { onId: (id) => { ids.push(id); unwritten.push(stdin.readableLength === 0); } });
+  const sent = JSON.parse(String(stdin.read()).trim());
+  assert.deepEqual([ids, unwritten], [[sent.id], [true]]);
+  stdout.write(JSON.stringify({ jsonrpc: "2.0", id: sent.id, result: "ok" }) + "\n");
+  assert.equal(await answer, "ok");
+});

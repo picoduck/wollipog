@@ -21,8 +21,7 @@ export function codexInferenceConfiguration(
     // Official source at the verified App Server floor 0.147.0 and at 0.160.0 sets this built-in
     // provider's supports_websockets=true. 0.160.0 rejects redefining it as a reserved provider;
     // the removed responses_websockets feature flags are not a supported way to enable it.
-    // initialize uses the client's name (wollipog) with the server's installed CLI version.
-    const version = serverIdentity.match(/\b(?:wollipog|codex[^/\s]*)\/(\d+\.\d+\.\d+(?:-[\w.-]+)?)/i)?.[1];
+    const version = codexServerVersion(serverIdentity);
     return version && versionAtLeast(version)
       ? { provider: "openai", configuredTransport: "websocket", reason: "native_openai_default" }
       : { provider: "openai", configuredTransport: "unknown", reason: "version_unverified" };
@@ -35,6 +34,11 @@ export function codexInferenceConfiguration(
   return definition.supports_websockets === true
     ? { provider: "custom", configuredTransport: "websocket", reason: "custom_provider_opt_in" }
     : { provider: "custom", configuredTransport: "http", reason: "provider_websockets_disabled" };
+}
+
+/** `initialize` answers with the client's name (wollipog) and the running server's CLI version. */
+export function codexServerVersion(serverIdentity: string): string | undefined {
+  return serverIdentity.match(/\b(?:wollipog|codex[^/\s]*)\/(\d+\.\d+\.\d+(?:-[\w.-]+)?)/i)?.[1];
 }
 
 function record(value: unknown): Record<string, unknown> | null {

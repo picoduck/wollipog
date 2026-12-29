@@ -36,6 +36,8 @@ export interface RequestOptions {
    * discarded record cannot be attributed to an id, so use this only where nothing else large is
    * expected while the request is outstanding, such as a serial handshake. */
   failOnDiscardedRecord?: boolean;
+  /** Told the request's id just before it is written, for a protocol that cancels by id. */
+  onId?: (id: number) => void;
 }
 
 export type RequestHandler = (params: Params, requestId: number | string) => Promise<unknown> | unknown;
@@ -163,6 +165,7 @@ export class JsonRpcPeer {
         }, Math.min(remainingMs, 2_147_483_647));
       }
       this.pending.set(id, pending);
+      options.onId?.(id);
       this.write({ jsonrpc: "2.0", id, method, params });
     });
   }

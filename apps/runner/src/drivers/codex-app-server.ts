@@ -47,6 +47,8 @@ import type {
   DriverCallbacks,
   DriverCommandInput,
   DriverOptions,
+  PromptSuggestionAnswer,
+  PromptSuggestionRequest,
   DriverSteerInput,
   DriverSteerResult,
   PreparedDriverCommand,
@@ -56,7 +58,8 @@ import { classifyPoisonedProviderHistory, poisonedProviderHistoryMessage } from 
 import { providerRejectionShape } from "./provider-rejection-shape.js";
 import { isProviderAuthenticationFailure, shouldRecoverProviderAuthentication } from "./provider-auth-failure.js";
 import { codexFailureCategory, type ProviderFailureCategory } from "./provider-failure.js";
-import { codexHttpFallbackWarning, codexInferenceConfiguration, type CodexInferenceConfiguration } from "./codex-inference-transport.js";
+import { codexHttpFallbackWarning, codexInferenceConfiguration, codexServerVersion, type CodexInferenceConfiguration } from "./codex-inference-transport.js";
+import { MIN_VERIFIED_CODEX_THREAD_SAMPLE_VERSION, versionAtLeast } from "../discovery/codex-app-server.js";
 import { stagePromptImages, type StagedPromptImages } from "./prompt-images.js";
 import {
   codexCommandSkillName,
@@ -593,6 +596,23 @@ function formatDuration(ms: number): string {
 const SKILL_CATALOG_TIMEOUT_MS = 30_000;
 const PLUGIN_RECONCILE_TIMEOUT_MS = 30_000;
 
+/** Long after the caller's own limit canceled the request. */
+const THREAD_SAMPLE_ABANDON_MS = 60_000;
+
+/** The running server's own version, which a CLI update can leave behind the installed one. */
+function codexThreadSampleVersion(serverIdentity: string): boolean {
+  const version = codexServerVersion(serverIdentity);
+  return !!version && versionAtLeast(version, MIN_VERIFIED_CODEX_THREAD_SAMPLE_VERSION);
+}
+
+/** The server doesn't know the method, or no longer accepts its parameters. It uses the same code for
+ * a request it understood and declined, such as one whose turn is no longer the latest. */
+export function threadSampleRefused(error: unknown): boolean {
+  const { code, message } = (error ?? {}) as Partial<RpcError>;
+  return code === -32601 || code === -32602 || (code === -32600 &&
+    /^invalid request:|unknown variant|unknown method|method not found|experimentalApi/iu.test(String(message)));
+}
+
 export class CodexAppServerDriver implements Driver {
   private child: AgentProcess | null = null;
   private peer: JsonRpcPeer | null = null;
@@ -683,6 +703,8 @@ export class CodexAppServerDriver implements Driver {
   private skillCatalogStale = false;
   private readonly unsupportedPluginMethods = new Set<string>();
   private readonly pluginSyncWarnings = new Set<string>();
+  /** This process refused `thread/sample` or answered it in an unknown shape (#5539). */
+  private threadSampleUnsupported = false;
   private serverIdentity = "unknown";
   private inferenceLaunch = 0;
   private inferenceHttpFallback = false;
@@ -1063,6 +1085,60 @@ export class CodexAppServerDriver implements Driver {
 
   agentTurnId(): string | null {
     return this.turnId ?? this.lastTurnId;
+  }
+
+  canRequestPromptSuggestion(): boolean {
+    return !this.threadSampleUnsupported && !this.disposed && !this.opts.review && !!this.peer && !!this.threadId &&
+      codexThreadSampleVersion(this.serverIdentity);
+  }
+
+  providerActivitySettled(): Promise<boolean> {
+    return this.background()?.settled() ?? Promise.resolve(false);
+  }
+
+  /** `thread/sample` (experimental) answers from a hidden copy of the thread, so the conversation, its
+   * token counters and its turns stay as they are, and Codex runs no tool for it (#5539). */
+  async requestPromptSuggestion({ prompt, signal }: PromptSuggestionRequest): Promise<PromptSuggestionAnswer> {
+    const peer = this.peer;
+    const turnId = this.lastTurnId;
+    if (!peer || !turnId || this.promptBusy || signal.aborted || !this.canRequestPromptSuggestion()) return { text: null };
+    // Read now: by the time an answer arrives the next turn may run under another configuration.
+    const attribution = this.eventModel();
+    const serviceTier = this.usageServiceTier ?? this.config.serviceTier ?? "default";
+    let requestId: number | undefined;
+    const cancel = () => {
+      // Codex answers the canceled request itself; nothing waits for this one.
+      void peer.request("thread/sample/cancel", { requestId }, { deadlineAt: Date.now() + 5_000 }).catch(() => {});
+    };
+    let response: Json;
+    try {
+      const answered = peer.request<Json>("thread/sample", {
+        threadId: this.threadId, expectedTurnId: turnId, prompt, effort: "low", disableMcp: true,
+        threadSource: "wollipog_prompt_suggestion",
+        // The caller's limit cancels it first. This only forgets a request a broken server never answers.
+      }, { deadlineAt: Date.now() + THREAD_SAMPLE_ABANDON_MS, onId: (id) => { requestId = id; } });
+      signal.addEventListener("abort", cancel, { once: true });
+      response = await answered;
+    } catch (error) {
+      if (threadSampleRefused(error)) this.threadSampleUnsupported = true;
+      throw error;
+    } finally {
+      signal.removeEventListener("abort", cancel);
+    }
+    const counts = [response?.inputTokens, response?.cachedInputTokens, response?.outputTokens];
+    if (typeof response?.sourceTurnId !== "string" || (response.text !== null && typeof response.text !== "string") ||
+        !counts.every((count) => count === null || (Number.isSafeInteger(count) && count >= 0))) {
+      this.threadSampleUnsupported = true;
+      throw new Error("thread/sample answered in an unknown shape");
+    }
+    const [input, cached, output] = counts as Array<number | null>;
+    return {
+      text: response.sourceTurnId === turnId ? response.text : null,
+      ...(input || cached || output ? { usage: {
+        inputTokens: input ?? 0, outputTokens: output ?? 0, cachedInputTokens: cached ?? 0, ...attribution,
+        pricingContext: { ...(input ? { requestInputTokens: input } : {}), serviceTier },
+      } } : {}),
+    };
   }
 
   async forkSession(lastTurnId: string, cwd: string): Promise<string> {

@@ -316,6 +316,24 @@ export interface DriverOptions {
 
 export type { ProviderFailureCategory } from "./provider-failure.js";
 
+/** One request for a suggested follow-up (#5539). `prompt` asks for the answer's JSON. */
+export interface PromptSuggestionRequest {
+  prompt: string;
+  /** Aborted when the suggestion is no longer wanted or its time is up. Stop the provider's request
+   * at once, and never make the next turn wait for that. */
+  signal: AbortSignal;
+}
+
+/** What a request used, as its driver reports a turn's usage. */
+export type PromptSuggestionUsage = Omit<Extract<SessionEventPayload, { kind: "token_usage" }>, "kind" | "promptSuggestion">;
+
+export interface PromptSuggestionAnswer {
+  /** The provider's whole answer, or null when it gave none or tried to use a tool. */
+  text: string | null;
+  /** Reported whether or not the answer is used. */
+  usage?: PromptSuggestionUsage;
+}
+
 export interface Driver {
   /** PID of the underlying process (for process_status), if currently spawned. */
   readonly pid: number | undefined;
@@ -329,6 +347,17 @@ export interface Driver {
   /** The agent-native resumable id (claude UUID / codex threadId / acp sessionId), or null if not
    * yet established, known, or resumable. Captured into the box session store once established. */
   agentSessionId(): string | null;
+
+  /** Whether this process can answer `requestPromptSuggestion` now. False for good once the provider
+   * has shown it can't. A provider that suggests by itself (Claude Code) has neither method. */
+  canRequestPromptSuggestion?(): boolean;
+  /** Ask the provider, beside the conversation, for the person's likely next message after the turn that
+   * just finished. It must leave the conversation, its context use and its turns unchanged. A rejection
+   * means no suggestion; the runner never asks twice for a turn. */
+  requestPromptSuggestion?(request: PromptSuggestionRequest): Promise<PromptSuggestionAnswer>;
+  /** Whether provider work outlives the turn that just settled, once that is known. For a provider that
+   * reports it through `onProviderActivity` only some time after the turn. */
+  providerActivitySettled?(): Promise<boolean>;
 
   /** Provider-native id of the most recently started turn, when the driver exposes one. */
   agentTurnId?(): string | null;

@@ -148,4 +148,6 @@ test("outbox keeps only the newest prompt suggestion of each session (#5536)", (
   outbox.enqueue({ type: "session_prompt_suggestion", sessionId: "b", tag: 2 });
   outbox.enqueue({ type: "session_prompt_suggestion", sessionId: "a", tag: 3 });
   assert.deepEqual(outbox.drain().map((m) => m.tag), [2, 3]);
+  for (const [sessionId, tag] of [["a", 1], ["b", 2], ["a", 3]] as const) outbox.enqueue({ type: "prompt_suggestion_ready", sessionId, tag });
+  assert.deepEqual(outbox.drain().map((m) => m.tag), [2, 3], "the same for an offer to ask for one (#5539)");
 });

@@ -4,13 +4,14 @@
  */
 
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setImmediate as macrotask } from "node:timers/promises";
 import { PROTOCOL_VERSION, RUNNER_CAPABILITY_MIN_PROTOCOL, type PendingApproval, type PromptSuggestion, type RunnerToControlPlane } from "@wollipog/protocol";
-import type { Driver, DriverCallbacks, DriverOptions, StopReason } from "./drivers/driver.js";
+import type { Driver, DriverCallbacks, DriverOptions, PromptSuggestionAnswer, PromptSuggestionRequest, StopReason } from "./drivers/driver.js";
+import { PROMPT_SUGGESTION_PROMPT, PROMPT_SUGGESTION_TIMEOUT_MS } from "./prompt-suggestion-request.js";
 import { SessionManager } from "./session-manager.js";
 import { SessionStore, type SessionMeta } from "./session-store.js";
 
@@ -26,7 +27,7 @@ interface Internals {
     holdQueuedPromptsAfterInterrupt?: boolean; lastNormallyCompletedTurnId?: string }>;
 }
 
-function harness(overrides: Partial<SessionMeta> = {}) {
+function harness(overrides: Partial<SessionMeta> = {}, driver: Partial<Driver> = {}) {
   const root = mkdtempSync(join(tmpdir(), "wollipog-sm-suggestion-"));
   const store = new SessionStore(root);
   store.create({
@@ -45,6 +46,7 @@ function harness(overrides: Partial<SessionMeta> = {}) {
       initialize: async () => {}, newSession: async () => "thread", agentSessionId: () => "thread",
       prompt: (text: string) => new Promise<StopReason>((settle, fail) => { turns.push({ text, settle, fail }); }),
       setConfig: () => {}, cancel: () => {}, dispose: () => {}, resolvePermission: () => false,
+      ...driver,
     } as unknown as Driver;
     launches.push({ callbacks, turns, client });
     return client;
@@ -403,4 +405,222 @@ scenario("the suggestion is never written to the session store or the log", asyn
   for (const file of files) assert.equal(readFileSync(file).includes("Zebra crossing"), false, file);
   assert.doesNotMatch(h.logs.join("\n"), /Zebra crossing/);
   assert.ok(PROTOCOL_VERSION >= RUNNER_CAPABILITY_MIN_PROTOCOL.promptSuggestions);
+});
+
+/* ---------------- Suggestions Wollipog asks a provider for (#5539) ---------------- */
+
+type Asked = PromptSuggestionRequest & { answer: (answer: PromptSuggestionAnswer) => void; fail: (error: unknown) => void };
+const USAGE = { inputTokens: 1_000, cachedInputTokens: 900, outputTokens: 20, model: "gpt" };
+const answered = (text: string | null = `{"suggestion":"${TEXT}"}`): PromptSuggestionAnswer => ({ text, usage: USAGE });
+
+/** A provider Wollipog asks for suggestions, on a control plane that answers when told to. */
+function asking(overrides?: Partial<SessionMeta>) {
+  const asked: Asked[] = [];
+  const provider = { supported: true, working: false };
+  const h = harness(overrides, {
+    canRequestPromptSuggestion: () => provider.supported,
+    requestPromptSuggestion: (request) => new Promise<PromptSuggestionAnswer>((answer, fail) => { asked.push({ ...request, answer, fail }); }),
+    providerActivitySettled: async () => provider.working,
+  });
+  const ready = () => h.sent.filter((message) => message.type === "prompt_suggestion_ready");
+  const settled = async () => { for (let i = 0; i < 10; i++) await macrotask(); };
+  /** A person's message, sent and answered. */
+  const finish = async (text = "first", person = true) => {
+    const before = h.launches.reduce((count, one) => count + one.turns.length, 0);
+    if (person) h.manager.promptFromControlPlane({ type: "prompt_session", sessionId: ID, text, personMessage: true });
+    else h.manager.prompt(ID, text);
+    await h.until(() => h.launches.reduce((count, one) => count + one.turns.length, 0) > before, "the provider gets it");
+    const id = h.internals.active.get(ID)!.activeTurnId!;
+    h.launch().turns.at(-1)!.settle("end_turn");
+    await h.until(h.idle, "the turn finishes");
+    await settled();
+    return id;
+  };
+  return { ...h, asked, provider, ready, settled, finish,
+    usage: () => h.sent.flatMap((message) => message.type === "session_event" && message.payload.kind === "token_usage" ? [message.payload] : []),
+    allow: async (turnId = ready().at(-1)!.turnId) => { h.manager.requestPromptSuggestion(ID, turnId); await settled(); } };
+}
+const asks = (name: string, run: (h: ReturnType<typeof asking>, t: TestContext) => Promise<void>, overrides?: Partial<SessionMeta>) =>
+  test(name, async (t) => {
+    const h = asking(overrides);
+    try { await run(h, t); } finally { h.cleanup(); }
+  });
+
+asks("a person's finished turn offers one request, made only once the control plane allows it, and its answer is offered", async (h) => {
+  const id = await h.finish();
+  assert.deepEqual(h.ready(), [{ type: "prompt_suggestion_ready", sessionId: ID, turnId: id, automatic: false }]);
+  const order = h.sent.map((message) => message.type === "session_status" ? message.status : message.type);
+  assert.ok(order.indexOf("prompt_suggestion_ready") > order.lastIndexOf("idle"), "after the idle status it depends on");
+  assert.equal(h.asked.length, 0, "not before every budget was checked");
+  await h.allow("another turn");
+  assert.equal(h.asked.length, 0);
+  await h.allow(); await h.allow();
+  assert.equal(h.asked.length, 1, "asked once for a turn");
+  assert.equal(h.asked[0]!.prompt, PROMPT_SUGGESTION_PROMPT);
+  h.asked[0]!.answer(answered());
+  await h.settled();
+  assert.deepEqual(h.offers(), [{ id, text: TEXT }]);
+  await h.allow();
+  assert.deepEqual([h.asked.length, h.ready().length], [1, 1]);
+  assert.ok(h.logs.every((line) => !line.includes(TEXT)));
+});
+
+asks("a new message cancels the request at once, starts without waiting for it, and drops a late answer", async (h) => {
+  await h.finish(); await h.allow();
+  const request = h.asked[0]!;
+  let abortedBeforeTheTurn = false;
+  request.signal.addEventListener("abort", () => { abortedBeforeTheTurn = h.launch().turns.length === 1; });
+  const turn = await h.begin("second"); // the provider has it while the request is still unanswered
+  assert.equal(abortedBeforeTheTurn, true);
+  request.answer(answered());
+  await h.settled();
+  turn.settle("end_turn");
+  await h.until(h.idle, "the second turn finishes");
+  await h.settled();
+  assert.deepEqual(h.offers(), [], "never for the turn it did not follow");
+  assert.equal(h.ready().length, 2, "the new turn has its own");
+});
+
+for (const [name, withdraw] of Object.entries<(h: ReturnType<typeof asking>) => unknown>({
+  "the setting turned off": (h) => h.manager.applySyncedPreferences(ID, { promptSuggestions: false }),
+  "a pending question": (h) => h.store.patchMeta(ID, { pendingApproval: { requestId: "q", title: "?", options: [], kind: "question" } as PendingApproval }),
+  "a budget card's hold": (h) => h.manager.rearmGovernance(ID, {}, "control_plane"),
+  "a cancel": (h) => h.manager.cancel(ID),
+  "stopping the session": (h) => h.manager.stop(ID),
+})) {
+  asks(`${name} cancels a request in progress, and an unanswered offer`, async (h) => {
+    await h.finish(); await h.allow();
+    await withdraw(h);
+    assert.equal(h.asked[0]!.signal.aborted, true);
+    h.asked[0]!.answer(answered());
+    await h.settled();
+    assert.deepEqual(h.offers(), []);
+  });
+}
+
+asks("a turn that started by itself waits until no background work remains, then gets its one request", async (h) => {
+  h.provider.working = true;
+  await h.finish("automatic", false);
+  h.launch().callbacks.onProviderActivity!(true);
+  await h.settled();
+  assert.deepEqual(h.ready(), [], "background work remains");
+  h.provider.working = false;
+  h.launch().callbacks.onProviderActivity!(false);
+  await h.settled();
+  assert.deepEqual(h.ready().map((message) => message.automatic), [true]);
+  await h.allow();
+  assert.equal(h.asked.length, 1);
+  h.launch().callbacks.onProviderActivity!(true);
+  assert.equal(h.asked[0]!.signal.aborted, true, "work that starts later withdraws it");
+});
+
+asks("a job left running holds back an automatic turn and not a person's", async (h) => {
+  h.store.patchMeta(ID, { backgroundWorkState: "running", pendingBackgroundTaskIds: ["job"] });
+  await h.finish("automatic", false);
+  assert.deepEqual(h.ready(), []);
+  await h.finish("typed");
+  assert.deepEqual(h.ready().map((message) => message.automatic), [false]);
+});
+
+asks("a turn the provider starts is automatic, even after a person's", async (h) => {
+  await h.finish();
+  const { callbacks } = h.launch();
+  callbacks.onProviderInitiatedTurn!("started", "wake"); callbacks.onProviderInitiatedTurn!("settled", "wake");
+  await h.settled();
+  assert.deepEqual(h.ready().map((message) => [message.turnId, message.automatic]).at(-1), ["wake", true]);
+  const order = h.sent.map((message) => message.type === "session_status" ? message.status : message.type);
+  assert.ok(order.lastIndexOf("prompt_suggestion_ready") > order.lastIndexOf("idle"), "after the idle status");
+});
+
+for (const [name, end] of Object.entries<(request: Asked) => void>({
+  "an error": (request) => request.fail({ code: -32603, message: `overloaded: ${TEXT}` }),
+  "null text, as after a tool call": (request) => request.answer(answered(null)),
+  "a null suggestion": (request) => request.answer(answered('{"suggestion":null}')),
+  "text that is not the JSON": (request) => request.answer(answered(TEXT)),
+  "a suggestion of two lines": (request) => request.answer(answered('{"suggestion":"one\\ntwo"}')),
+})) {
+  asks(`${name} is no suggestion, shows nothing and is not retried`, async (h) => {
+    await h.finish(); await h.allow();
+    const before = h.sent.length;
+    end(h.asked[0]!);
+    await h.settled(); await h.allow();
+    assert.deepEqual(h.sent.slice(before), []);
+    assert.equal(h.asked.length, 1);
+    assert.ok(h.logs.every((line) => !line.includes(TEXT)), "a failure is logged without the provider's words");
+  });
+}
+
+asks("a request is cancelled after 30 seconds and is not retried", async (h, t) => {
+  await h.finish();
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  await h.allow();
+  t.mock.timers.tick(PROMPT_SUGGESTION_TIMEOUT_MS - 1);
+  assert.equal(h.asked[0]!.signal.aborted, false);
+  t.mock.timers.tick(1);
+  assert.equal(h.asked[0]!.signal.aborted, true);
+  h.asked[0]!.answer(answered());
+  await h.settled(); await h.allow();
+  assert.deepEqual([h.offers(), h.asked.length], [[], 1]);
+});
+
+asks("usage waits for the next turn, marked, and changes totals only", async (h) => {
+  await h.finish(); await h.allow();
+  h.asked[0]!.answer(answered());
+  await h.settled();
+  assert.deepEqual(h.usage(), [], "nothing reaches an idle session's budgets");
+  assert.equal(h.store.readMeta(ID)!.tokensIn, 0);
+  assert.deepEqual(h.store.readMeta(ID)!.promptSuggestionUsage, [USAGE], "kept durably until then");
+  await h.begin("second");
+  assert.deepEqual(h.usage(), [{ kind: "token_usage", ...USAGE, promptSuggestion: true }]);
+  const meta = h.store.readMeta(ID)!;
+  assert.deepEqual([meta.tokensIn, meta.tokensOut, meta.promptSuggestionUsage], [1_000, 20, undefined]);
+  assert.deepEqual([meta.contextTokensUsed, meta.contextWindow, meta.turnCount], [5, 10, 3]);
+}, { contextTokensUsed: 5, contextWindow: 10, turnCount: 3 });
+
+asks("usage of the last suggestion is reported when the session ends, once", async (h) => {
+  await h.finish(); await h.allow();
+  h.asked[0]!.answer(answered());
+  await h.settled();
+  await h.manager.stop(ID);
+  await h.until(() => h.store.readMeta(ID)!.status === "stopped", "the session stops");
+  assert.equal(h.usage().length, 1);
+  const order = h.sent.map((message) => message.type === "session_status" ? message.status : message.type);
+  assert.ok(order.lastIndexOf("session_event") < order.lastIndexOf("stopped"), "before the final status");
+});
+
+asks("a provider's usage past the budget does not trip an idle session", async (h) => {
+  await h.finish(); await h.allow();
+  h.asked[0]!.answer({ ...answered(), usage: { ...USAGE, costUsd: 5 } });
+  await h.settled();
+  assert.equal(h.store.readMeta(ID)!.status, "idle");
+  await h.begin("second");
+  assert.equal(h.store.readMeta(ID)!.costUsd, 5, "the next turn sees it");
+  assert.ok(!h.sent.some((message) => message.type === "governance_tripped"));
+}, { config: { costBudgetUsd: 1 } });
+
+asks("a provider that can't, an older control plane, and the setting off are never asked", async (h) => {
+  h.provider.supported = false;
+  await h.finish();
+  h.provider.supported = true;
+  h.internals.controlPlaneProtocolVersion = () => RUNNER_CAPABILITY_MIN_PROTOCOL.promptSuggestionRequests - 1;
+  await h.finish("second");
+  h.internals.controlPlaneProtocolVersion = () => PROTOCOL_VERSION;
+  h.manager.applySyncedPreferences(ID, { promptSuggestions: false });
+  await h.finish("third");
+  assert.deepEqual([h.ready(), h.asked], [[], []]);
+});
+
+asks("a provider that turns out not to support it is not asked after later turns", async (h) => {
+  await h.finish(); await h.allow();
+  h.provider.supported = false;
+  h.asked[0]!.fail({ code: -32600, message: "unknown variant" });
+  await h.finish("second");
+  assert.equal(h.ready().length, 1);
+});
+
+asks("a reconnect repeats an offer nobody answered, and never one already made", async (h) => {
+  const id = await h.finish();
+  assert.deepEqual(h.manager.republishPromptSuggestion(ID), { type: "prompt_suggestion_ready", sessionId: ID, turnId: id, automatic: false });
+  await h.allow();
+  assert.equal(h.manager.republishPromptSuggestion(ID), null);
 });

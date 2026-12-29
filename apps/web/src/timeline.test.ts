@@ -1754,3 +1754,19 @@ test("the re-statement count saturates at the control plane's shared spawn-obser
   assert.deepEqual([...new Set(counts.slice(AGENT_SPAWN_OBSERVATION_CAP))], [AGENT_SPAWN_OBSERVATION_CAP],
     "past the cap no statement can change the registry's classification, so the count must stop moving");
 });
+
+test("a suggested follow-up's usage leaves every turn's figures as they were (#5539)", () => {
+  const event = (seq: number, payload: SessionEvent["payload"]): SessionEvent => ({ id: seq, sessionId: "s", seq, ts: seq * 1_000, payload });
+  const suggestion = event(4, { kind: "token_usage", inputTokens: 900, outputTokens: 20, cachedInputTokens: 800, costUsd: 0.5, model: "gpt", promptSuggestion: true });
+  const turns = [
+    event(1, { kind: "user_message", text: "go", images: [] }),
+    event(2, { kind: "token_usage", inputTokens: 100, outputTokens: 40, costUsd: 0.02, model: "gpt" }),
+    event(3, { kind: "agent_message", text: "done" }),
+    event(5, { kind: "user_message", text: "again", images: [] }),
+    event(6, { kind: "token_usage", inputTokens: 7, outputTokens: 3 }),
+  ];
+  const figures = (events: SessionEvent[]) => deriveTimeline(events).filter((item) => item.kind === "user_message")
+    .map((item) => (item as Extract<TimelineItem, { kind: "user_message" }>).turnUsage);
+  assert.deepEqual(figures([...turns.slice(0, 3), suggestion, ...turns.slice(3)]), figures(turns), "reported before the next message");
+  assert.deepEqual(figures([...turns.slice(0, 4), suggestion, ...turns.slice(4)]), figures(turns), "reported as the next turn starts");
+});
