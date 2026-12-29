@@ -20,7 +20,7 @@ const DESTINATIONS = [
   { path: "/archived", title: "Archived Sessions", description: true, max: 960 },
   // API Usage and Subscriptions are header tabs (#3010).
   { path: "/usage", title: "Usage and Cost", description: true, tabs: true, max: 1200 },
-  { path: "/updates", title: "Updates", max: 1200, centered: true },
+  { path: "/updates", title: "Updates", max: 1200 },
   { path: "/settings", title: "Settings", description: true },
 ] as const;
 
@@ -57,11 +57,43 @@ for (const width of [1440, 390]) {
   });
 }
 
+for (const width of [1440, 1920]) {
+  test(`Updates keeps the common title edge while loading, loaded and failed at ${width}px`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 900 });
+    const module = "**/src/components/UpdatesView.tsx*";
+    let release!: () => void;
+    const pending = new Promise<void>((resolve) => { release = resolve; });
+    await page.route(module, async (route) => {
+      await pending;
+      await route.continue();
+    }, { times: 1 });
+    await page.goto(shell("/updates"), { waitUntil: "domcontentloaded" });
+    const title = page.locator("#page-title");
+    const checkEdge = async () => {
+      await expect(title).toHaveText("Updates");
+      const rail = (await page.locator(".app-rail").boundingBox())!;
+      expect((await title.boundingBox())!.x).toBe(rail.x + rail.width + 24);
+    };
+    try {
+      await expect(page.locator("[data-route-loading] #page-title")).toBeVisible();
+      await checkEdge();
+    } finally {
+      release();
+    }
+    await expect(page.locator(".updates-page")).toBeVisible();
+    await checkEdge();
+    await page.route(module, (route) => route.abort());
+    await page.reload();
+    await expect(page.getByRole("alert").filter({ hasText: "Updates Couldn't Be Shown" })).toBeVisible();
+    await checkEdge();
+  });
+}
+
 test.describe("at 1440×900", () => {
   test.use({ viewport: { width: 1440, height: 900 } });
 
   for (const destination of DESTINATIONS) {
-    test(`${destination.title} has one left-aligned page header and ${"centered" in destination ? "centered " : ""}container`, async ({ page }) => {
+    test(`${destination.title} has one left-aligned page header and container`, async ({ page }) => {
       await openDestination(page, destination.path, destination.title);
       const geometry = await page.evaluate(() => {
         const title = document.getElementById("page-title")!;
@@ -93,18 +125,11 @@ test.describe("at 1440×900", () => {
       expect(geometry.h1s).toBe(1);
       expect(geometry.tabIndex).toBe(-1);
       expect(geometry.topbar, "no top bar title beside the page header").toBe(0);
-      if ("centered" in destination) {
-        // Updates centers the wide inventory column and aligns its title and rows inside it.
-        const gutter = (1440 - geometry.railRight - geometry.containerWidth) / 2;
-        expect(geometry.containerX).toBe(geometry.railRight + gutter);
-        expect(geometry.titleX).toBe(geometry.containerX + 24);
-      } else {
-        expect(geometry.titleX).toBe(geometry.railRight + 24);
-        expect(geometry.marginLeft).toBe("0px");
-        expect(geometry.containerX).toBe(geometry.railRight);
-      }
+      expect(geometry.titleX).toBe(geometry.railRight + 24);
       // Sessions keeps its edge-to-edge tab row, list and preview; only its header takes the gutter.
       if (destination.path !== "/inbox") expect(geometry.contentX).toBe(geometry.titleX);
+      expect(geometry.marginLeft, "containers are never centred").toBe("0px");
+      expect(geometry.containerX).toBe(geometry.railRight);
       if ("max" in destination) expect(geometry.containerWidth).toBe(destination.max + 48);
       // §4.2: 64 title only, 88 with the description; a tab row replaces the 16px bottom padding
       // with 12px and the 40px tabs (100 with tabs, 124 with a description and tabs).

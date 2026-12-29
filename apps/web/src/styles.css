@@ -3370,7 +3370,6 @@ button.status { cursor: pointer; }
 }
 
 /* Updates shares the page scroll and the Settings group surfaces. */
-.page.updates-page { margin-left: auto; margin-right: auto; }
 .updates-page > .settings-group,
 .updates-page > .section-title { margin-top: var(--space-6); margin-bottom: var(--space-6); }
 .updates-page .settings-group-title { overflow-wrap: anywhere; min-width: 0; }
