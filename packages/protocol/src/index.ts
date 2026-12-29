@@ -2053,6 +2053,8 @@ export interface ClaudeCodeCapabilities {
   /** The naming flags plus `--json-schema`: tool-less Decision calls with an enforced schema (#4101). */
   decisionCalls?: boolean;
   mutableSystemPromptFlag?: "--system-prompt-recording" | "--system-prompt-snapshot";
+  /** The installed CLI lists `--prompt-suggestions` (#5538). */
+  promptSuggestions?: boolean;
   auth: ClaudeCodeAuth;
   failure?: ClaudeCodeFailure;
 }

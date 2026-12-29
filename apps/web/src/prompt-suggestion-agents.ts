@@ -1,2 +1,2 @@
-/** The agents that offer Suggested Follow-Ups, in the order Settings names them. */
-export const promptSuggestionAgents = ["Codex"] as const;
+/** Agents that can suggest a follow-up, by display name, for the Suggested Follow-Ups setting. */
+export const promptSuggestionAgents: readonly string[] = ['Claude Code', 'Codex'];

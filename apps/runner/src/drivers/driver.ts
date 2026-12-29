@@ -232,6 +232,9 @@ export interface DriverCallbacks {
    * in it, and the control plane relays them. It can change while the provider runs, so read it at
    * each launch and each turn rather than keeping a copy. */
   promptSuggestionsEnabled?: () => boolean;
+  /** Whether the executable this session launches next takes the provider's prompt suggestion flag
+   * (#5538). The file can change while the session is open, so read it at each launch. */
+  promptSuggestionsSupported?: () => boolean;
   /** The runner's id for the turn the provider is on now, or finished last. Read it when that turn's
    * result arrives, before reporting the result or asking for a suggestion, and keep it: by the time a
    * suggestion arrives another turn may have started, or even finished. */

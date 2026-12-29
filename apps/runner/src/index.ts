@@ -311,6 +311,7 @@ import {
 } from "./discovery/discover.js";
 import { claudeCodeCapabilitiesForControlPlane } from "./discovery/claude-code.js";
 import { withCodexVerifications, type CodexVerifications } from "./discovery/codex-verifications.js";
+import { launchSupportsPromptSuggestions } from "./discovery/prompt-suggestion-launch.js";
 import { invalidateStaleNativeInstallation, staleNativeInstallationKey } from "./discovery/stale-installation.js";
 import {
   prepareClaudeSlashCommandCatalog,
@@ -1744,6 +1745,9 @@ sessions.onTurnCompleted = ({ agentId, driver, context, providerAccountId }) => 
   if (agentId) subscriptionUsage.noteTurnCompleted(agentId, driver, context, providerAccountId);
 };
 sessions.setDetachedClaudeEnvironment(sessionAgentEnvironment);
+sessions.launchSupportsPromptSuggestions = (launch) => launchSupportsPromptSuggestions(launch, metadata.agents, () => {
+  void runDiscovery(false, false).catch((error) => log(`harness rediscovery after target change failed: ${errText(error)}`));
+});
 // The same set prepareAntigravityLaunch consults: a configured agent with Antigravity's id gets no
 // Antigravity profile, so a managed worktree refuses it as it does any other ACP agent (#4901).
 sessions.setConfiguredAgentIds(configuredAgentIds);
