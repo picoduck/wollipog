@@ -8876,7 +8876,10 @@ textarea.composer-answer-input {
 @media (max-width: 389px) {
   /* Borrow 8px of the card's side inset for the bar: its 44px hit areas still fit inside.
      The extra name room also accommodates wider system fonts, without changing the input. */
-  .composer-box:not(.idle-collapsed, [data-suggestion-wide]) .composer-bar { margin-inline: calc(-1 * var(--space-2)); }
+  .composer-box:not(.idle-collapsed, [data-suggestion-wide]) .composer-bar {
+    margin-left: calc(-1 * var(--space-2));
+    margin-right: calc(-1 * var(--space-2));
+  }
 }
 @media (max-width: 359px) {
   /* Keep four model characters and an ellipsis at 320px, retaining effort when Plan is absent.
