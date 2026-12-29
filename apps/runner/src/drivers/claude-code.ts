@@ -23,7 +23,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { claudeFailureCategory, type ProviderFailureCategory } from "./provider-failure.js";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { ASSISTANT_MCP_SERVER_NAME, BACKGROUND_HANDOFF_WAIT_MAX_MS, fullControlAutomaticResponseText, redactSignedUrls, type AgentQuestion, type FullControlAutomaticResponse, type PlanEntry, type PromptImage, type SessionConfig } from "@wollipog/protocol";
+import { ASSISTANT_MCP_SERVER_NAME, BACKGROUND_HANDOFF_WAIT_MAX_MS, fullControlAutomaticResponseText, normalizePromptSuggestion, redactSignedUrls, type AgentQuestion, type FullControlAutomaticResponse, type PlanEntry, type PromptImage, type SessionConfig } from "@wollipog/protocol";
 import { assistantTranscriptReceiptKey } from "./assistant-tool-result.js";
 import { approvalScopeContext } from "../approval-scope.js";
 import { campaignOperationEvidence } from "../campaign-operation-evidence.js";
@@ -652,6 +652,8 @@ export class ClaudeCodeDriver implements Driver {
    * turn from the transport used before a circuit fallback. */
   private providerTurnSeq = 0;
   private activePersistentTurn: PersistentTurn | null = null;
+  /** The manager's id for the turn whose result came last; a `prompt_suggestion` follows that turn. */
+  private promptSuggestionTurnId: string | undefined;
   private activeOneShotTurnId: number | null = null;
   private readonly pendingSteersByMessage = new Map<string, PendingClaudeSteer>();
   private readonly pendingSteerSubmissions = new Set<string>();
@@ -1705,6 +1707,11 @@ export class ClaudeCodeDriver implements Driver {
       if (cfg.model && cfg.model !== "default") args.push("--model", cfg.model);
       if (cfg.effort) args.push("--effort", cfg.effort);
       if (this.opts.capabilities?.supportsSteering === true) args.push("--replay-user-messages");
+      // Not part of the fingerprint: a changed setting waits for the next process instead of
+      // restarting this one. The flag's value is optional, so `=` keeps it off the next argument.
+      if (this.cb.promptSuggestionsEnabled?.() === true && this.cb.promptSuggestionsSupported?.() === true) {
+        args.push("--prompt-suggestions=true");
+      }
       args.push(...perm.args);
 
       let child: AgentProcess;
@@ -1853,6 +1860,10 @@ export class ClaudeCodeDriver implements Driver {
     if (this.acknowledgeClaudeSteer(msg)) return;
     if (this.settleControlResponse(msg)) return;
     if (this.disposed) return;
+    if (msg.type === "prompt_suggestion") {
+      this.reportPromptSuggestion(msg.suggestion);
+      return;
+    }
 
     let turn = this.activePersistentTurn;
     if (!turn && opensProviderInitiatedTurn(msg)) {
@@ -1872,8 +1883,17 @@ export class ClaudeCodeDriver implements Driver {
       }
       return;
     }
+    if (msg.type === "result") this.promptSuggestionTurnId = this.cb.promptSuggestionTurn?.();
     const reason = this.handleEvent(msg);
     if (reason) this.finishPersistentTurn(turn, reason);
+  }
+
+  /** Claude predicts the next message after a turn's result, so a frame during a turn is a late one
+   * for the turn before. Failures are silent: there is just no suggestion. */
+  private reportPromptSuggestion(suggestion: unknown): void {
+    const text = normalizePromptSuggestion(suggestion);
+    if (!text || this.activePersistentTurn || !this.promptSuggestionTurnId) return;
+    this.cb.onPromptSuggestion?.(text, this.promptSuggestionTurnId);
   }
 
   private finishPersistentTurn(turn: PersistentTurn, reason: StopReason): void {

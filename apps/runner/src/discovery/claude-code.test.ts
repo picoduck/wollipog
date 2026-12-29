@@ -100,6 +100,20 @@ test("normalized Claude capabilities expose fork and per-mode elicitation only w
   assert.equal(claudeCapabilitiesFromProbe(base, { ...probe, installedVersion: "2.1.240" }).supportsSteering, undefined);
 });
 
+test("prompt suggestions are attested only by a ready CLI whose help lists the flag", () => {
+  const base = { models: [], effortLevels: [], slashCommands: [], supportsImages: true, supportsApprovals: true };
+  const probe = {
+    status: "ready" as const, installedVersion: "2.1.354", effortLevels: [], permissionModes: ["acceptEdits"], streamJsonInput: true,
+    streamJsonImages: true, controlProtocol: true, forkSession: true, replayUserMessages: true,
+    auth: { status: "authenticated" as const, billingSource: "subscription" as const },
+  };
+  const listed = parseClaudeHelp("  --prompt-suggestions [value]  Turn on prompt suggestions.");
+  assert.equal(claudeCapabilitiesFromProbe(base, { ...probe, ...listed, status: "ready" }).supportsPromptSuggestions, true);
+  assert.equal(claudeCapabilitiesFromProbe(base, { ...probe, ...listed, status: "unsupported" }).supportsPromptSuggestions, undefined);
+  const without = claudeCapabilitiesFromProbe(base, { ...probe, ...parseClaudeHelp("  --replay-user-messages  replay") });
+  assert.equal("supportsPromptSuggestions" in without, false);
+});
+
 test("Claude attests image tool results from the verified release, not from prompt-image transport (#1492)", () => {
   const base = { models: [], effortLevels: [], slashCommands: [], supportsImages: false, supportsApprovals: false };
   const probe = {

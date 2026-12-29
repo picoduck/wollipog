@@ -1173,6 +1173,9 @@ export function mergeAgents(
               supportsImages: d.capabilities.supportsImages,
               supportsApprovals: d.capabilities.supportsApprovals,
               supportsSteering: d.capabilities.supportsSteering,
+              // Claude refuses to start on a flag it does not know, so a basename match cannot lend a
+              // wrapper this either.
+              supportsPromptSuggestions: sameInstallation ? d.capabilities.supportsPromptSuggestions : undefined,
               supportsConversationFork: d.capabilities.supportsConversationFork,
               // Like `installation`, this decides who may approve UI evidence, so a basename match
               // cannot lend it to a wrapper or custom argv that discovery never ran.
@@ -1195,7 +1198,9 @@ export function mergeAgents(
             : c.driver === "pi" && d.capabilities
               ? d.capabilities
               : { ...c.capabilities, slashCommands: d.capabilities?.slashCommands ?? c.capabilities.slashCommands }
-        : d.capabilities,
+        : c.driver === "claude-code" && d.capabilities && !sameInstallation
+          ? { ...d.capabilities, supportsPromptSuggestions: undefined }
+          : d.capabilities,
     }, c.available !== undefined), c.available !== undefined);
   });
   // A discovered agent that shares a launch target with a config agent has already
