@@ -2676,8 +2676,8 @@ export class SessionsService {
   private readonly unsettledPersonMessages = new Map<string, number>();
   /** The session whose person's message is being sent right now, within one synchronous call. */
   private personMessageSession: string | null = null;
-  /** Turns that started by themselves and wait for child sessions before a suggestion is made (#5539). */
-  private readonly suggestionsBehindChildren = new Map<string, { runnerId: string; turnId: string }>();
+  /** Turns that started by themselves and wait for delegated work before a suggestion is made (#5539). */
+  private readonly suggestionsBehindWork = new Map<string, { runnerId: string; turnId: string }>();
   /** The one session whose established first message is being admitted right now. */
   private firstMessageDelivery: string | null = null;
   /** Bounded on-demand forge read, wired by the server once its observer exists. A delivered item's
@@ -7527,7 +7527,10 @@ export class SessionsService {
       this.deliverHeldPullRequestWatchWakes(sessionId, now);
     }
     this.reconcileReviewSessionDisposal(runnerId);
-    return this.promptOutbox.flush(now, runnerId);
+    const flushed = this.promptOutbox.flush(now, runnerId);
+    // Last, so a finished child's report is on its way first: its turn withdraws the suggestion (#5539).
+    this.releasePromptSuggestions();
+    return flushed;
   }
 
   maintainPrompts(now = Date.now()): number {
@@ -9071,25 +9074,25 @@ export class SessionsService {
   }
 
   /** A runner is ready to ask its provider for a suggested follow-up (#5539). Answered only with a yes,
-   * at once or when the child sessions that hold an automatic turn's suggestion back have finished. */
+   * at once or when the work that holds an automatic turn's suggestion back has finished. */
   onPromptSuggestionReady(runnerId: string, sessionId: string, turnId: unknown, automatic: unknown): void {
-    if (typeof turnId !== "string" || !turnId || turnId.length > 256) return;
-    this.suggestionsBehindChildren.delete(sessionId);
+    if (typeof turnId !== "string" || !turnId || turnId.length > 256 || this.db.getSession(sessionId)?.runnerId !== runnerId) return;
+    this.suggestionsBehindWork.delete(sessionId);
     if (!this.promptSuggestionAllowed(runnerId, sessionId)) return;
     if (automatic !== false && this.db.sessionDelegatesLiveWork(sessionId)) {
-      this.suggestionsBehindChildren.set(sessionId, { runnerId, turnId });
+      this.suggestionsBehindWork.set(sessionId, { runnerId, turnId });
       return;
     }
     this.hub.sendToRunner(runnerId, { type: "request_prompt_suggestion", sessionId, turnId });
   }
 
-  /** After any session or review changed: whose children just finished. A runner that has moved on to
-   * another turn ignores the answer. */
-  releasePromptSuggestions(): void {
-    for (const [sessionId, { runnerId, turnId }] of this.suggestionsBehindChildren) {
+  /** Part of the periodic sweep, so every way that work can end counts: a child, a review, a watch. A
+   * runner that has moved on to another turn ignores the answer. */
+  private releasePromptSuggestions(): void {
+    for (const [sessionId, { runnerId, turnId }] of this.suggestionsBehindWork) {
       const allowed = this.promptSuggestionAllowed(runnerId, sessionId);
       if (allowed && this.db.sessionDelegatesLiveWork(sessionId)) continue;
-      this.suggestionsBehindChildren.delete(sessionId);
+      this.suggestionsBehindWork.delete(sessionId);
       if (allowed) this.hub.sendToRunner(runnerId, { type: "request_prompt_suggestion", sessionId, turnId });
     }
   }
@@ -25644,7 +25647,7 @@ export class SessionsService {
       }
     }
     // A suggested follow-up counts toward every total but gates nothing: the turn that reports it does (#5539).
-    const suggestionUsage = payload.kind === "token_usage" && payload.promptSuggestion === true;
+    const suggestionUsage = payload.kind === "token_usage" && !!payload.promptSuggestion;
     if ((payload.kind === "token_usage" && !suggestionUsage) || payload.kind === "tool_call") this.enforceCampaignBudget(sessionId, now);
     const reconciledSteering = this.reconcileSteeringFromUserMessage(sessionId, payload, now);
     const commandEvidence = payload.kind === "user_message" ? payload.commandInvocation : undefined;

@@ -350,14 +350,16 @@ The request needs protocol 448 on both ends:
    waiting for the person. A turn that started by itself must also leave no provider background work.
 2. The control plane answers with `request_prompt_suggestion`, and only when the person's setting allows
    it and no budget over the session is reached. For a turn that started by itself, it first waits
-   until no child session at any depth, and no review the session asked for, is still working.
+   until no child session at any depth, no review the session asked for, and no parked pull request
+   watch is still active. The control plane's 5-second sweep notices that they have ended.
 3. Whatever withdraws a suggestion also aborts a request in progress. A late answer is dropped.
 
-A request's usage is a `token_usage` event marked `promptSuggestion: true`. It counts toward the
+A request's usage is a `token_usage` event marked `promptSuggestion: {at}`, the time it was spent. It counts toward the
 session's, the person's and the campaign's totals and nothing else: context use, turn counts and
 last-turn figures ignore it, and it never pauses a session or raises a card, even without a rate. The
 runner stores it with the session and reports it when the next turn starts or the session ends, so an
-idle session's totals can lag by its last suggestion.
+idle session's totals can lag by its last suggestion. It is not reported to an older control plane,
+which would count it as a turn's; it waits for one that knows the mark.
 
 **Codex** uses the experimental `thread/sample` on the session's own app-server, from Codex 0.179.0,
 with the finished turn as `expectedTurnId`, `effort: "low"`, `disableMcp: true` and

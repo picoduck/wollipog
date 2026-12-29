@@ -6997,8 +6997,9 @@ export type SessionEventPayload =
       independentUsage?: true;
       /** v448 (#5539): a suggested follow-up's own request, not a turn's. It counts toward totals only:
        * it changes no turn's figures or context use, and never by itself pauses a session or raises a
-       * card. The runner reports it when the next turn starts or the session ends. */
-      promptSuggestion?: true;
+       * card. The runner reports it when the next turn starts or the session ends, so `at` says when it
+       * was spent. */
+      promptSuggestion?: { at: number };
       /** Request-level pricing coordinates; token deltas alone cannot identify a context tier. */
       pricingContext?: { requestInputTokens?: number; serviceTier?: string };
       /** The spawning agent/task tool when this usage belongs to a subagent (v31+). */

@@ -942,7 +942,7 @@ interface ActiveSession {
   /** A person's own message or answer started the current turn, or the one that finished last (#5539). */
   turnStartedByPerson?: boolean;
   /** The suggestion being asked for after `turnId`, until its answer or anything that withdraws it. */
-  suggestionRequest?: { turnId: string; abort: AbortController; asked?: true };
+  suggestionRequest?: { turnId: string; abort: AbortController; offered?: true; asked?: true };
   /** The last turn a provider was asked for a suggestion after. It is never asked twice. */
   suggestionAskedTurnId?: string;
   /** Managed jobs owned by the currently dequeued runner continuation. */
@@ -15262,7 +15262,7 @@ export class SessionManager {
     if (entry.suggestionRequest?.turnId === turnId) return;
     this.cancelSuggestionRequest(entry);
     if (!turnId) return;
-    const request = { turnId, abort: new AbortController() };
+    const request: NonNullable<ActiveSession["suggestionRequest"]> = { turnId, abort: new AbortController() };
     entry.suggestionRequest = request;
     void this.offerSuggestionRequest(sessionId, entry, request).catch((error) =>
       this.log(`prompt suggestion check failed for ${sessionId}: ${errText(error)}`));
@@ -15277,7 +15277,9 @@ export class SessionManager {
       if (entry.suggestionRequest === request) entry.suggestionRequest = undefined;
       return;
     }
-    if (entry.suggestionRequest === request) this.send(this.suggestionReady(sessionId, entry, request.turnId));
+    if (entry.suggestionRequest !== request) return;
+    request.offered = true;
+    this.send(this.suggestionReady(sessionId, entry, request.turnId));
   }
 
   private suggestionReady(sessionId: string, entry: ActiveSession, turnId: string): PromptSuggestionReadyMessage {
@@ -15288,7 +15290,7 @@ export class SessionManager {
   requestPromptSuggestion(sessionId: string, turnId: string): void {
     const entry = this.active.get(sessionId);
     const request = entry?.suggestionRequest;
-    if (!entry || !request || request.turnId !== turnId || request.asked) return;
+    if (!entry || !request?.offered || request.turnId !== turnId || request.asked) return;
     request.asked = true;
     entry.suggestionAskedTurnId = turnId;
     const { client } = entry;
@@ -15316,18 +15318,19 @@ export class SessionManager {
   private recordSuggestionUsage(sessionId: string, usage: PromptSuggestionUsage): void {
     const meta = this.store.readMeta(sessionId);
     if (!meta) return;
-    this.store.patchMeta(sessionId, { promptSuggestionUsage: [...(meta.promptSuggestionUsage ?? []), usage] });
+    this.store.patchMeta(sessionId, { promptSuggestionUsage: [...(meta.promptSuggestionUsage ?? []), { ...usage, at: Date.now() }] });
     this.store.flush(sessionId);
     if (meta.status !== "idle" && meta.status !== "input_required") this.reportSuggestionUsage(sessionId);
   }
 
   private reportSuggestionUsage(sessionId: string): void {
     const waiting = this.store.readMeta(sessionId)?.promptSuggestionUsage;
-    if (!waiting?.length) return;
+    // An older control plane would count it as a turn's, so it stays here until one that knows the mark.
+    if (!waiting?.length || !runnerSupportsProtocol(this.controlPlaneProtocolVersion(), "promptSuggestionRequests")) return;
     // Taken off first: a crash between the two loses a small record rather than counting it twice.
     this.store.patchMeta(sessionId, { promptSuggestionUsage: undefined });
     this.store.flush(sessionId);
-    for (const usage of waiting) this.emitEvent(sessionId, { kind: "token_usage", ...usage, promptSuggestion: true });
+    for (const { at, ...usage } of waiting) this.emitEvent(sessionId, { kind: "token_usage", ...usage, promptSuggestion: { at } });
   }
 
   /** Publish both edges of a prompt suggestion, each once, and ask for one when it is time. */
@@ -15350,7 +15353,7 @@ export class SessionManager {
       this.publishedPromptSuggestions.delete(sessionId);
       const entry = this.active.get(sessionId);
       const request = entry?.suggestionRequest;
-      return entry && request && !request.asked && runnerSupportsProtocol(this.controlPlaneProtocolVersion(), "promptSuggestionRequests")
+      return entry && request?.offered && !request.asked && runnerSupportsProtocol(this.controlPlaneProtocolVersion(), "promptSuggestionRequests")
         ? this.suggestionReady(sessionId, entry, request.turnId) : null;
     }
     this.publishedPromptSuggestions.set(sessionId, suggestion);

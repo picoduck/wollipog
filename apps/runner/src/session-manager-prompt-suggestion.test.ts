@@ -416,7 +416,7 @@ const answered = (text: string | null = `{"suggestion":"${TEXT}"}`): PromptSugge
 /** A provider Wollipog asks for suggestions, on a control plane that answers when told to. */
 function asking(overrides?: Partial<SessionMeta>) {
   const asked: Asked[] = [];
-  const provider = { supported: true, working: false };
+  const provider: { supported: boolean; working: boolean | Promise<boolean> } = { supported: true, working: false };
   const h = harness(overrides, {
     canRequestPromptSuggestion: () => provider.supported,
     requestPromptSuggestion: (request) => new Promise<PromptSuggestionAnswer>((answer, fail) => { asked.push({ ...request, answer, fail }); }),
@@ -569,9 +569,12 @@ asks("usage waits for the next turn, marked, and changes totals only", async (h)
   await h.settled();
   assert.deepEqual(h.usage(), [], "nothing reaches an idle session's budgets");
   assert.equal(h.store.readMeta(ID)!.tokensIn, 0);
-  assert.deepEqual(h.store.readMeta(ID)!.promptSuggestionUsage, [USAGE], "kept durably until then");
+  const [kept] = h.store.readMeta(ID)!.promptSuggestionUsage!;
+  assert.deepEqual(kept, { ...USAGE, at: kept!.at }, "kept durably until then");
+  const at = Date.now() - 86_400_000; // the next turn starts a day later
+  h.store.patchMeta(ID, { promptSuggestionUsage: [{ ...USAGE, at }] });
   await h.begin("second");
-  assert.deepEqual(h.usage(), [{ kind: "token_usage", ...USAGE, promptSuggestion: true }]);
+  assert.deepEqual(h.usage(), [{ kind: "token_usage", ...USAGE, promptSuggestion: { at } }]);
   const meta = h.store.readMeta(ID)!;
   assert.deepEqual([meta.tokensIn, meta.tokensOut, meta.promptSuggestionUsage], [1_000, 20, undefined]);
   assert.deepEqual([meta.contextTokensUsed, meta.contextWindow, meta.turnCount], [5, 10, 3]);
@@ -623,4 +626,28 @@ asks("a reconnect repeats an offer nobody answered, and never one already made",
   assert.deepEqual(h.manager.republishPromptSuggestion(ID), { type: "prompt_suggestion_ready", sessionId: ID, turnId: id, automatic: false });
   await h.allow();
   assert.equal(h.manager.republishPromptSuggestion(ID), null);
+});
+
+asks("a reconnect repeats no offer while the provider's background check is still open", async (h) => {
+  let checked!: (working: boolean) => void;
+  h.provider.working = new Promise((resolve) => { checked = resolve; });
+  const id = await h.finish("automatic", false);
+  assert.equal(h.manager.republishPromptSuggestion(ID), null);
+  await h.allow(id);
+  assert.deepEqual([h.ready(), h.asked], [[], []], "nor is an early yes acted on");
+  checked(true);
+  await h.settled();
+  assert.deepEqual([h.manager.republishPromptSuggestion(ID), h.ready()], [null, []], "the work it found holds the turn back");
+});
+
+asks("usage waits for a control plane that knows the mark", async (h) => {
+  await h.finish(); await h.allow();
+  h.asked[0]!.answer(answered());
+  await h.settled();
+  h.internals.controlPlaneProtocolVersion = () => RUNNER_CAPABILITY_MIN_PROTOCOL.promptSuggestionRequests - 1;
+  await h.finish("second");
+  assert.deepEqual([h.usage(), h.store.readMeta(ID)!.tokensIn, h.store.readMeta(ID)!.promptSuggestionUsage!.length], [[], 0, 1]);
+  h.internals.controlPlaneProtocolVersion = () => PROTOCOL_VERSION;
+  await h.begin("third");
+  assert.equal(h.usage().length, 1);
 });

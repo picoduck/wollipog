@@ -1668,11 +1668,9 @@ app.register(async (instance) => {
           msg.campaignBudgetCheckpoint,
           msg.launchFailure,
         );
-        svc.releasePromptSuggestions();
         break;
       case "stop_session_result":
         if (runnerId) svc.onStopSessionResult(runnerId, msg);
-        svc.releasePromptSuggestions();
         break;
       case "campaign_review_job_update":
         if(runnerId) svc.onCampaignReviewJobUpdate(runnerId,msg);
@@ -1694,7 +1692,6 @@ app.register(async (instance) => {
         break;
       case "review_session_update":
         if (runnerId) svc.onReviewSessionUpdate(runnerId, msg);
-        svc.releasePromptSuggestions();
         break;
       case "pull_request_watch_update":
         if (runnerId) svc.onPullRequestWatchUpdate(runnerId, msg);
@@ -1796,7 +1793,6 @@ app.register(async (instance) => {
           }
           runtimeAttentionFrames++;
           svc.applySessionRuntimeUpdate(runnerId!, msg.snapshot, runtimeAttentionBatch);
-          svc.releasePromptSuggestions();
           const durationMs = performance.now() - startedAt;
           if (durationMs >= 250) {
             app.log.warn({

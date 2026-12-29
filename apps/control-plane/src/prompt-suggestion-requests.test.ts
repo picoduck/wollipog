@@ -48,7 +48,7 @@ function harness(protocolVersion = PROTOCOL_VERSION) {
     create(id, {}, { parentSessionId });
     db.updateSessionStatus(id, status, NOW);
   };
-  const status = (id: string, next: Status) => { svc.onSessionStatus(id, next); svc.releasePromptSuggestions(); };
+  const status = (id: string, next: Status) => { svc.onSessionStatus(id, next); svc.retryDuePrompts(); };
   return { db, hub, svc, sent, local, principal, create, child, status, asked, tokens };
 }
 
@@ -70,7 +70,7 @@ test("a turn that started by itself waits for every child session, then is asked
     assert.deepEqual(h.asked(), [], "a grandchild still works");
     h.status("nested", "idle");
     assert.deepEqual(h.asked(), ["s:t1"]);
-    h.svc.releasePromptSuggestions();
+    h.svc.retryDuePrompts();
     assert.deepEqual(h.asked(), []);
     h.svc.onPromptSuggestionReady("r", "s", "t2", true);
     assert.deepEqual(h.asked(), ["s:t2"], "nothing is running now");
@@ -86,7 +86,7 @@ for (const state of ["running", "provider_running", "continuation_pending"] as c
       background.run(state);
       h.svc.onPromptSuggestionReady("r", "s", "t1", true);
       assert.deepEqual(h.asked(), []);
-      background.run(null); h.svc.releasePromptSuggestions();
+      background.run(null); h.svc.retryDuePrompts();
       assert.deepEqual(h.asked(), ["s:t1"]);
     } finally { h.db.close(); }
   });
@@ -101,7 +101,7 @@ test("a review the session asked for holds its automatic turn back until the rev
     h.svc.onPromptSuggestionReady("r", "s", "t1", true);
     assert.deepEqual(h.asked(), []);
     h.db.raw().exec("UPDATE review_sessions SET state='completed'");
-    h.svc.releasePromptSuggestions();
+    h.svc.retryDuePrompts();
     assert.deepEqual(h.asked(), ["s:t1"]);
   } finally { h.db.close(); }
 });
@@ -111,6 +111,11 @@ test("while a turn waits for child sessions, a newer turn replaces it and a new 
   h.create("s"); h.child("worker", "s", "running");
   try {
     h.svc.onPromptSuggestionReady("r", "s", "t1", true);
+    h.svc.onPromptSuggestionReady("other", "s", "t1", true);
+    h.svc.retryDuePrompts();
+    h.db.updateSessionStatus("worker", "idle", NOW); h.svc.retryDuePrompts();
+    assert.deepEqual(h.asked(), ["s:t1"], "another runner's offer changes nothing");
+    h.db.updateSessionStatus("worker", "running", NOW);
     h.svc.onPromptSuggestionReady("r", "s", "t2", true);
     h.status("s", "running"); h.status("worker", "idle"); h.status("s", "idle");
     assert.deepEqual(h.asked(), [], "the session moved on while it waited");
@@ -221,7 +226,7 @@ test("only a message a signed-in person sends is marked as one, and only for a r
 });
 
 const suggestion = (usage: Partial<Extract<SessionEventPayload, { kind: "token_usage" }>> = {}): SessionEventPayload => ({ kind: "token_usage",
-  model: "rated", inputTokens: 900, outputTokens: 100, pricingContext: { requestInputTokens: 900 }, promptSuggestion: true, ...usage });
+  model: "rated", inputTokens: 900, outputTokens: 100, pricingContext: { requestInputTokens: 900 }, promptSuggestion: { at: NOW }, ...usage });
 
 test("a suggestion's usage joins the session's totals and passes a budget without a card; the next real usage is gated", () => {
   for (const [label, config, daily, card] of [["session budget", { costBudgetUsd: 1 }, null, "cost_budget"],
@@ -274,5 +279,36 @@ test("a suggestion that spends a campaign's allowance stops nothing by itself; t
     assert.equal(h.db.getSession("root")!.costUsd, limit);
     h.svc.onSessionEvent("root", { kind: "token_usage", model: "claude-opus-5-5", inputTokens: 1, outputTokens: 0 });
     assert.equal(h.db.getSession("root")!.status, "stopped");
+  } finally { h.db.close(); }
+});
+
+test("a parked pull request watch, a child's or the session's own, holds an automatic turn back until it ends", () => {
+  for (const parked of ["worker", "s"]) {
+    const h = harness();
+    h.create("s"); h.child("worker", "s", "idle");
+    try {
+      const request = h.svc.requestPullRequestWatch(parked, { repository: "example/repo", number: 1, headSha: "a".repeat(40) });
+      assert.ok(request.ok, request.error);
+      h.svc.onPromptSuggestionReady("r", "s", "t1", true);
+      h.svc.retryDuePrompts();
+      assert.deepEqual(h.asked(), [], parked);
+      h.db.raw().exec("UPDATE pull_request_watches SET state='cancelled'");
+      h.svc.retryDuePrompts();
+      assert.deepEqual(h.asked(), ["s:t1"], parked);
+    } finally { h.db.close(); }
+  }
+});
+
+test("a suggestion made yesterday and reported today counts toward yesterday's budget", () => {
+  const h = harness();
+  h.create("s");
+  h.db.setUsageDailyBudget(h.local.organizationId, 1, NOW);
+  try {
+    h.db.updateSessionStatus("s", "running", NOW);
+    h.svc.onSessionEvent("s", suggestion({ promptSuggestion: { at: Date.now() - 86_400_000 } }));
+    h.svc.onSessionEvent("s", { kind: "token_usage", model: "rated", inputTokens: 1, outputTokens: 0 });
+    const session = h.db.getSession("s")!;
+    assert.deepEqual([session.costUsd, session.pendingApproval], [1.001, null]);
+    assert.equal(h.db.userCostTodayUsd(h.local.organizationId, h.local.userId), 0.001);
   } finally { h.db.close(); }
 });

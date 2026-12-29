@@ -13837,19 +13837,21 @@ export class ControlPlaneDb {
   }
 
   /** Whether anything this session started elsewhere still works, and so may soon start its next turn
-   * (#5539): a child session at any depth, or a review it asked for. */
+   * (#5539): a child session at any depth, a review it asked for, or a parked pull request watch. */
   sessionDelegatesLiveWork(sessionId: string): boolean {
-    return this.stmt(
+    const descendants = this.stmt(
       `WITH RECURSIVE descendants(id) AS (
          SELECT id FROM sessions WHERE parent_session_id=?
          UNION
          SELECT child.id FROM sessions child JOIN descendants parent ON child.parent_session_id=parent.id
-       ) SELECT 1 FROM descendants JOIN sessions session ON session.id=descendants.id
-           WHERE session.status IN ('queued','starting','running') OR (session.status NOT IN ('completed','failed','stopped')
-             AND session.background_work_state IN ('running','provider_running','continuation_pending'))
-         UNION ALL SELECT 1 FROM review_sessions WHERE requester_session_id=? AND state IN ('requested','running')
-         LIMIT 1`,
-    ).get(sessionId, sessionId) !== undefined;
+       ) SELECT session.id, session.status IN ('queued','starting','running') OR (session.status NOT IN ('completed','failed','stopped')
+             AND COALESCE(session.background_work_state,'') IN ('running','provider_running','continuation_pending')) AS working
+           FROM descendants JOIN sessions session ON session.id=descendants.id`,
+    ).all(sessionId) as Array<{ id: string; working: number }>;
+    return descendants.some(({ id, working }) => !!working || this.pullRequestWatches.isParked(id)) ||
+      this.pullRequestWatches.isParked(sessionId) ||
+      this.stmt("SELECT 1 FROM review_sessions WHERE requester_session_id=? AND state IN ('requested','running') LIMIT 1")
+        .get(sessionId) !== undefined;
   }
 
   getOrchestratorDefaults(userId: string): OrchestratorDefaultsRecord | null {
@@ -17986,6 +17988,10 @@ export class ControlPlaneDb {
     source?: { historyEpoch: number | null; runnerSeq: number },
     eventId?: number,
   ): void {
+    // A suggested follow-up is reported with the next turn but belongs to the hour it ran in (#5539).
+    if (payload.kind === "token_usage" && payload.promptSuggestion && Number.isSafeInteger(payload.promptSuggestion.at)) {
+      occurredAt = Math.min(occurredAt, Math.max(0, payload.promptSuggestion.at));
+    }
     // Before any coverage check: a snapshot may already have accrued this record's cost, and a
     // hydrated history that arrives afterwards must still be flagged (#4069).
     if (eventId !== undefined && payload.kind === "token_usage" && payload.claudeUsageCheckpoint?.accountingScope === "process") {
