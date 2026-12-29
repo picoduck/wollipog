@@ -345,6 +345,7 @@ export const RUNNER_CAPABILITY_MIN_PROTOCOL = {
   targetHarnessInstallations: 176,
   harnessUpdates: 438,
   verifiedHarnessReleases: 443,
+  automaticHarnessUpdates: 449,
   harnessInstallations: 175,
   harnessSelectionBackgroundConsumers: 177,
   automaticAccountSwitchHarnessSelection: 178,
@@ -659,10 +660,10 @@ export const RUNNER_CAPABILITY_MIN_PROTOCOL = {
    * sessions may have one only to such a runner, and the runner offers one only to such a control
    * plane, so either older peer behaves as before. */
   promptSuggestions: 447,
-  /** v448 carries suggestions Wollipog asks a provider for (#5539). Checked both ways: a runner asks
+  /** v450 carries suggestions Wollipog asks a provider for (#5539). Checked both ways: a runner asks
    * the control plane before each request and reports its usage marked, so neither happens with an
    * older peer, which would count that usage as part of a turn. */
-  promptSuggestionRequests: 448,
+  promptSuggestionRequests: 450,
   sessionVideoArtifactAttach: 186,
   worktreeSetup: 141,
   worktreeTeardownPorts: 145,
@@ -3182,7 +3183,39 @@ export interface HarnessUpdateResultMessage {
   outcome: "verified" | "busy" | "stale" | "failed" | "unverified";
 }
 
+export interface AutomaticUpdateTarget {
+  id: string;
+  name: string;
+  source: string;
+  policy: "notify" | "download" | "idle";
+  supported: "download" | "idle" | null;
+  hours: number;
+}
+
+export interface AutomaticUpdateActivity {
+  name: string;
+  from: string;
+  to: string;
+  at: number;
+  outcome: "Deferred" | "Failed" | "Unverified" | "Installed" | "Downloaded" | "Current" | "Preparing";
+  detail: string;
+}
+
+export interface MachineUpdates {
+  runnerId: string;
+  name: string;
+  revision: string;
+  excluded: boolean;
+  targets: AutomaticUpdateTarget[];
+  activity: AutomaticUpdateActivity[];
+}
+
+export type AutomaticUpdateChange = Pick<MachineUpdates, "runnerId" | "revision"> &
+  ({ excluded: boolean } | Pick<AutomaticUpdateTarget, "id" | "policy" | "hours">);
+
 export interface HarnessUpdateAssessment {
+  /** Only the private, pre-staged release manager can advertise this capability. */
+  operatorApproved?: true;
   status: "update_available" | "up_to_date" | "check_failed" | "version_unknown" | "preview_channel" | "managed_externally";
   installedVersion?: string;
   latestKnownCompatibleVersion?: string;
@@ -6997,7 +7030,7 @@ export type SessionEventPayload =
       liveUsage?: "provisional" | "republished" | "settled";
       /** This child thread is billed independently of its parent thread. */
       independentUsage?: true;
-      /** v448 (#5539): what suggested follow-ups used since the last record, beside and never part of this
+      /** v450 (#5539): what suggested follow-ups used since the last record, beside and never part of this
        * record's own figures. A turn's next own usage carries them, so budgets see both at once and a
        * suggestion never pauses a session or raises a card by itself. When a session ends first, a record
        * without usage of its own does (`promptSuggestionUsageOnly`). An older peer ignores them. */
@@ -7010,7 +7043,7 @@ export type SessionEventPayload =
       durationMs?: number;
     };
 
-/** What one suggested follow-up's request used (v448, #5539). It counts toward totals only, and this is
+/** What one suggested follow-up's request used (v450, #5539). It counts toward totals only, and this is
  * the only record of it: no snapshot total includes it. The control plane counts each `id` of a session
  * once, however often it reads the history. `at` is when it was spent: a clock's time, which can repeat
  * or step back, so it never tells two apart. */
@@ -10611,7 +10644,7 @@ export interface SessionPromptSuggestionMessage {
   suggestion: import("./prompt-suggestion.js").PromptSuggestion | null;
 }
 
-/** v448 (#5539): the session's last turn succeeded, and its runner is ready to ask the provider for a
+/** v450 (#5539): the session's last turn succeeded, and its runner is ready to ask the provider for a
  * suggested follow-up. The control plane answers with `request_prompt_suggestion` when the person's
  * setting, every budget and the session's child sessions allow it, at once or once they do. */
 export interface PromptSuggestionReadyMessage {
@@ -10622,7 +10655,7 @@ export interface PromptSuggestionReadyMessage {
   automatic: boolean;
 }
 
-/** v448 (#5539): make the one suggestion request `prompt_suggestion_ready` offered for this turn. A
+/** v450 (#5539): make the one suggestion request `prompt_suggestion_ready` offered for this turn. A
  * runner that has moved on ignores it. */
 export interface RequestPromptSuggestionMessage {
   type: "request_prompt_suggestion";
@@ -10984,6 +11017,7 @@ export type RunnerToControlPlane =
   | ShellInventoryCompleteMessage
   | ProcessStatusMessage
   | HarnessUpdateResultMessage
+  | { type: "idle_harness_update_ready"; requestId: string }
   | AgentsUpdatedMessage
   | ProviderLoginsUpdatedMessage
   | ProviderLoginResultMessage
@@ -11187,7 +11221,7 @@ export interface PromptSessionMessage {
   /** v360: server-created approved root issue-closure notification. This marks only its durable
    * receipt as eligible for safe queue promotion; public prompt APIs never accept this field. */
   issueClosureResume?: true;
-  /** v448 (#5539): set only by the control plane, for a message a signed-in person sent. Any other
+  /** v450 (#5539): set only by the control plane, for a message a signed-in person sent. Any other
    * prompt starts a turn nobody typed. */
   personMessage?: true;
   artifactUploads?: ArtifactUploadPreference;
@@ -11542,7 +11576,7 @@ export interface PricedSessionCostMessage {
   type: "priced_session_cost";
   sessionId: string;
   costUsd: number;
-  /** Protocol 448: the part of `costUsd` that suggested follow-ups cost (#5539); absent means none. The
+  /** Protocol 450: the part of `costUsd` that suggested follow-ups cost (#5539); absent means none. The
    * runner enforces a budget on the whole cost and leaves this part out of its snapshots. */
   promptSuggestionCostUsd?: number;
   /** Protocol 199: durable correction coordinate; older acknowledgements cannot undo it. */
@@ -13289,6 +13323,8 @@ export type ControlPlaneToRunner =
   | SessionWorktreeRequestMessage
   | WorkspaceWorktreeSetupRequestMessage
   | UpdateHarnessMessage
+  | (Omit<UpdateHarnessMessage, "type"> & { type: "prepare_idle_harness_update" })
+  | { type: "authorize_idle_harness_update"; requestId: string; allowed: boolean }
   | RediscoverMessage
   | ConfigureRunnerCapacityMessage
   | ConfigureAutomaticAccountSwitchMessage

@@ -199,6 +199,8 @@ import { CampaignWorkObservations } from "./campaign-work-observation.js";
 import { CampaignForgeObserver } from "./campaign-forge-observations.js";
 import { MergeClosureWatcher } from "./merge-closure-watch.js";
 import { APP_RELEASE_VERSION, RUNNER_RELEASE_TAG } from "./release-version.js";
+import { AutomaticUpdates, registerAutomaticUpdates } from "./automatic-updates.js";
+import { registerReviewedRunnerUpdate } from "./reviewed-runner-update.js";
 import { ProviderPublicationUnavailable, type PublicationObservation } from "./provider-profile-publication-store.js";
 import { readSshConfigHosts } from "./ssh-config.js";
 import { ControlPlaneDb, GOVERNANCE_AUDIT_RETENTION_MS, OccupiedUnreadLocationError, TeamMemberContainmentError } from "./db.js";
@@ -2030,6 +2032,11 @@ app.register(async (instance) => {
         }
         break;
       }
+      case "idle_harness_update_ready": {
+        const allowed = automaticUpdates.authorize(runnerId!, msg.requestId);
+        hub.sendToRunner(runnerId!, { type: "authorize_idle_harness_update", requestId: msg.requestId, allowed });
+        break;
+      }
       case "provider_baseline_authorization": {
         const allowed = svc.authorizeProviderAuthenticationBaseline(runnerId!, msg);
         hub.sendToRunner(runnerId!, { type: "provider_baseline_authorization_result", requestId: msg.requestId, allowed });
@@ -2490,8 +2497,13 @@ app.get("/api/compatibility", async () => ({
   spawnApprovalAbandonmentMs: SPAWN_APPROVAL_ABANDONMENT_MS,
 }));
 
+// During installation there may be no operation report or session yet.
+const pendingInstallations = new Set<string>();
 registerManagedDesktopRoutes(app, MANAGED_DESKTOP_IDENTITY, {
   trustedLoopback,
+  prepareRestart: () => !pendingInstallations.size &&
+    !db.listRunners().some(r => r.status === "online" && r.antigravitySetup?.managedInstall?.operation?.status === "running") &&
+    orchestrator.prepareDesktopRestart(),
   sessionsForRunner: (runnerId) => managedDesktopSessionsForRunner(
     (options) => db.listSessions(options),
     runnerId,
@@ -3212,7 +3224,7 @@ app.delete("/api/runners/:id/provider-logins/:operationId", async (req, reply) =
   }
 });
 
-registerAntigravitySetupRoutes(app, db, hub, requestHuman);
+registerAntigravitySetupRoutes(app, db, hub, requestHuman, pendingInstallations);
 
 app.delete("/api/runners/:id/provider-accounts/:accountId", async (req, reply) => {
   const { id, accountId } = req.params as { id: string; accountId: string };
@@ -3293,7 +3305,7 @@ app.post("/api/runners/:id/acp-registry/:agentId/approval", async (req, reply) =
 
 const ownerRunnerManagement = createOwnerRunnerManagement(db, hub);
 ownerRunnerManagement.registerHttp(app, requestHuman);
-const ownerMachineManagement = createOwnerMachineManagement(db, hub, svc);
+const ownerMachineManagement = createOwnerMachineManagement(db, hub, svc, pendingInstallations);
 // This read retains its existing human/agent HTTP principal projection below.
 ownerMachineManagement.registerHttp(app, requestHuman, 403, ["GET /api/runners/:id/provider-account-selection", "POST /api/assistant-connections/installation"]);
 
@@ -3815,6 +3827,9 @@ app.post("/api/boxes", async (req, reply) => {
 });
 
 registerBoxLegacyAdoptionRoute(app, { db, orchestrator, requestHuman });
+const automaticUpdates = new AutomaticUpdates(db, hub, orchestrator, pendingInstallations);
+registerAutomaticUpdates(app, automaticUpdates, requestHuman);
+registerReviewedRunnerUpdate(app, { db, orchestrator, requestHuman, pendingInstallations });
 registerProviderProfileRoutes(app, { db, hub, requestHuman });
 
 app.post("/api/boxes/:id/reconnect", async (req, reply) => {

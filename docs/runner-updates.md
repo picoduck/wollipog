@@ -1,5 +1,66 @@
 # Keeping box runners up to date
 
+## Update several installations
+
+Open **Updates** and choose **Choose Updates**. Start with all eligible installations or narrow
+the selection by Machine, category or individual installation. **Review Selected** shows the
+versions, sources, restart impact and reasons for skipping other installations. **Defer Restarts**
+lets you continue with harnesses alone. **Update Selected** checks each offer again as it runs.
+Finish active work first. SSH restarts also require idle sessions to finish. Bulk updates never
+confirm an interruption. **Check for Updates** and **Choose Updates** look for SSH builds even on
+compatible Machines. Confirmed builds appear in **Available** and the navigation count.
+
+You can leave the page and return to **Updates** to see results. The same viewer on this device
+can recover progress for this instance after a disconnect or restart. **Retry Outstanding** checks
+the current inventory and excludes verified installations. Check unverified versions in Machines
+before retrying. Closing the app or losing the connection leaves undispatched updates for review.
+
+The desktop app, local server and bundled runner restart together. Managed SSH Machines reconnect
+on their previously verified builds. If those builds cannot be verified, check Connections before
+restarting. After restart, review SSH runner builds again on the updated server. An explicit
+reconnect from Connections also allows a Machine to take the server's current build.
+
+## Automatic Updates
+
+Open **Updates → Automatic Updates**. Every installation starts on **Notify Only**.
+Choose **Configure** for a single Machine and installation. An owner or administrator of
+the personal organization with management access to that Machine can make this choice.
+The server remembers each choice separately, even when the dashboard is closed.
+
+| Installation | Optional policy | What happens |
+| --- | --- | --- |
+| Updatable desktop app with stable background checks enabled | **Download Automatically** | This device holds the signed package in memory until you review it or quit. Installation and restart still require approval. The bundled server and runner update with the app. |
+| Managed SSH runner with a known platform and deployed build | **Download Automatically** | The server prepares its matching runner release in the release cache and requires a publisher digest. Review the build in **Choose Updates** before deployment. Nothing connects over SSH or restarts during preparation. |
+| [Operator-approved Claude Code or Codex](#operator-approved-harness-releases) on protocol 449 or later | **Update When Idle** | The runner verifies the two staged files and switches the dedicated launcher. The previous executable stays available. |
+
+Server deployments, externally managed installations and pinned releases stay under
+manual control. Ordinary vendor and npm releases and Antigravity still need the
+checks and approvals under **Choose Updates** or **Connections**. A published release
+alone cannot establish compatibility. Stage only independently verified releases and
+reserve each dedicated launcher for Wollipog. It cannot detect independent processes.
+
+**Stabilization Period** defaults to 24 hours. Enter 0 through 720 whole hours. The
+wait starts when the server first observes the exact offer after consent and starts
+again when the offer or setting changes. The server checks about once a minute. Work,
+pending decisions and live providers defer installation. Immediately before switching,
+the server rechecks consent, access, work and the offer. The runner checks the connection,
+its local work, the pin and both files again. No automatic policy forces a restart.
+
+Choose **Notify Only** to withdraw one permission. **Exclude** clears every automatic
+policy for that Machine. **Include** leaves them off. A switch already authorized can
+finish. Loss of the approving administrator's access or removal of their paired device
+requires a new opt-in when detected.
+
+Use **Activity** to inspect the latest 50 entries per Machine and the current desktop
+launch's latest download attempt. A verified switch records the previous and installed
+versions and completion time quietly. A pending offer shows its latest reason for waiting.
+The server retries failed checks, interrupted downloads and preparations interrupted before
+authorization after one hour and then two hours. After three failures, inspect the source and permissions and review
+manually. For **Unverified**, rediscover the installation in **Connections** and check
+the version before proceeding. The server will not automatically repeat that offer.
+
+## Check individual harness installations
+
 Agent Harness updates are separate from runner updates. Protocol v175 reports each discovered
 Claude Code, Codex, or Pi installation and its update-check evidence in Machine settings. An npm
 installation whose exact Node and npm runtime can be verified checks registry dist-tags through the
@@ -17,8 +78,8 @@ of `claude`, `codex`, `agy`, and `pi`) to mark installed versions as pinned and 
 notifications for those harnesses. Wollipog never changes a running Agent Harness executable; after an external upgrade,
 restart idle sessions and rediscover.
 Machine settings labels a pinned installation and a policy-suppressed release check separately. A
-failed check establishes no current release status. After resolving the check failure, an
-organization owner or admin can rediscover the reported installation from Connections with
+failed check establishes no current release status. After resolving the check failure, an owner or
+admin of the personal organization can rediscover the installation from Connections with
 **Rediscover Agents** in the Machine's ⋯ menu. It works on native and SSH Machines, reads installed
 versions and models again, and does not restart the runner or interrupt sessions. An unavailable
 integration shows its availability reason separately from release status, since an upgrade may be the
@@ -55,9 +116,13 @@ but every box keeps whatever binary was last `scp`'d to `~/.agent-manager/agent-
 
 ## Ordinary Harness Releases
 
-From protocol 443, open **Connections** and select the Machine. One dismissible notice
-summarizes newly published releases. Dismissal applies to that browser, Machine, installation
-and release. Open **Agents** or **Google Antigravity** for details and **Check Again**.
+Open **Updates** beside Settings (under **More** on phones) to see Wollipog and the
+current instance’s Machines. The count includes actionable updates. A published release
+alone does not make a harness eligible. For owners and admins of the personal organization,
+**Check for Updates** requests discovery on manageable online Machines. Other Machine
+managers can check Google Antigravity where supported. Results arrive as Machines report back.
+From protocol 443, open **Connections** and select the Machine, then open **Agents**
+or **Google Antigravity** for details and **Check Again**.
 Discovery normally runs every five minutes. Antigravity reuses a recent Google check for
 30 minutes on automatic refresh. A manual check requests fresh metadata. Only a person with
 management access can start an update. Confirm the Machine, launcher path, source and version.
@@ -125,13 +190,13 @@ rediscover before use.
 
 ## Operator-Approved Harness Releases
 
-Connections lists new harness releases under each online Machine. Dismissal on this browser
-leaves the evidence in **Agents**. Open the installation for **Release Details** and **Check
-Again**. A check requests discovery on that runner, including an SSH-connected runner. Wait for
+**Updates** groups harness releases by Machine. Choose **View Machine** and open the
+installation under **Agents** for **Release Details** and **Check Again**. A check requests
+discovery on that runner, including an SSH-connected runner. Wait for
 **Last Checked** to change. An npm publication alone does not authorize installation.
 
-From protocol 438, an organization owner or admin with Machine management access can use
-**Update** for an explicitly managed Claude Code or Codex release. This is an offline,
+From protocol 438, an owner or admin of the personal organization with Machine management
+access can use **Update** for an explicitly managed Claude Code or Codex release. This is an offline,
 staged-release manager. It needs no registry credentials, shell, sudo or package-manager command.
 It does not take ownership of a vendor's installation. To opt in on a native POSIX runner,
 including a remote runner, the operator must first do the following.
@@ -397,10 +462,11 @@ Every SSH-managed machine card exposes **Update runner**
 (`POST /api/boxes/:id/update-runner`). It:
 
 1. Detects the machine's current platform instead of trusting stale saved metadata.
-2. Resolves and hashes the dashboard's exact candidate for that platform, **bypassing only the
-   managed download cache**:
-   `$WOLLIPOG_RUNNER_BIN_DIR` → `apps/runner/dist-bin` (explicit development overrides) → re-download
-   from the **exact release embedded in this packaged control plane**. The release workflow injects
+2. Resolves and hashes the dashboard's exact candidate for that platform.
+   It checks `$WOLLIPOG_RUNNER_BIN_DIR` and `apps/runner/dist-bin` (explicit development overrides)
+   before downloading from the **exact release embedded in this packaged control plane**.
+   A build prepared by **Download Automatically** can skip the transfer only if fresh publisher
+   metadata and a new hash of the cached file both match the prepared digest. The release workflow injects
    that tag (normally `v<app-version>`; manual test releases inject their unique test tag).
    Each location is checked for `wollipog-runner-<triple>` first and the compatible
    `agent-manager-runner-<triple>` name second. A release falls back only when its metadata proves

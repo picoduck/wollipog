@@ -152,6 +152,7 @@ test("release metadata selection uses one raw REST response for canonical-to-leg
     ghDownload: async () => { throw new Error("gh download should not be needed"); },
   });
   assert.equal(selected.assetName, legacy);
+  assert.equal(selected.sha256, sha256);
   assert.deepEqual(await selected.download("C:/tmp/runner"), { sha256 });
   assert.equal(directMetadataCalls, 1, "canonical absence and legacy selection share one metadata request");
   assert.equal(directDownloadCalls, 1);
@@ -824,6 +825,7 @@ test("runner update preflight does not restart an identical artifact and identif
       triple: "aarch64-unknown-linux-gnu",
       expectedVersion: "a".repeat(16),
       source: "staged",
+      sha256: candidate.sha256,
       startEpoch: 7,
     },
   );
@@ -915,6 +917,53 @@ type BinaryHarness = {
   ): Promise<boolean>;
   runCmd(command: string, args: string[]): Promise<void>;
 };
+
+test("a coordinated restart reattaches the attested SSH build and refuses a changed or missing artifact", async () => {
+  const db = adoptionDb();
+  const digest = "a".repeat(64);
+  db.setBoxDeployedVersion("box-0123abcd", digest.slice(0, 16), 2);
+  const original = adoptionOrchestrator(db);
+  assert.equal(original.prepareDesktopRestart(), false);
+  const runtime = {
+    child: null, remotePort: 47100, reconnectTimer: null, backoffMs: 2_000, removed: false,
+    epoch: 1, activeAdoptionEpoch: null, activeCredentialId: null, activeBinaryVerified: true,
+    activeBinarySha256: digest,
+  };
+  installRuntime(original, runtime);
+  assert.equal(original.prepareDesktopRestart(), true);
+  let lookups = 0;
+  const replacement = new BoxOrchestrator({
+    db, hub: { boxChanged() {} } as unknown as Hub, cpPort: 4317,
+    issueCredential: () => { throw new Error("not used"); },
+    resolveBinary: async () => {
+      lookups++;
+      return { path: "/fixture", sha256: "b".repeat(64), source: "staged" };
+    },
+  }) as unknown as BinaryHarness;
+  const cfg = db.getBoxConfig("box-0123abcd")!;
+  const triple = "x86_64-unknown-linux-gnu";
+  replacement.remoteRunnerMatches = async (_, sha) => sha === digest;
+  assert.equal((await replacement.ensureBinary(cfg, triple, runtime, 1)).sha256, digest);
+  replacement.remoteRunnerMatches = async () => false;
+  await assert.rejects(replacement.ensureBinary(cfg, triple, runtime, 1), /previous runner/);
+  assert.equal(lookups, 0);
+  const approved = { ...runtime, reviewed: { triple, sha256: digest, source: "staged" } };
+  await assert.rejects(replacement.ensureBinary(cfg, triple, approved, 1), /build changed/);
+  assert.equal(lookups, 1);
+  // The process may exit after promoting a reviewed build, before registration.
+  const next = "b".repeat(64);
+  const reviewed = { ...runtime, reviewed: { triple, sha256: next, source: "staged" } };
+  let promoted = false;
+  replacement.runCmd = async command => { if (command === "scp") promoted = true; };
+  replacement.remoteRunnerMatches = async (_, sha) => promoted && sha === next;
+  assert.equal((await replacement.ensureBinary(cfg, triple, reviewed, 1)).sha256, next);
+  const restarted = adoptionOrchestrator(db) as unknown as BinaryHarness;
+  restarted.remoteRunnerMatches = async (_, sha) => sha === next;
+  const fresh = db.getBoxConfig(cfg.boxId)!;
+  assert.equal(fresh.deployedVersion, next.slice(0, 16));
+  assert.equal((await restarted.ensureBinary(fresh, triple, runtime, 1)).sha256, next);
+  db.close();
+});
 
 test("stale deployed metadata and an overwritten shared alias cannot bypass remote content attestation", async () => {
   const db = adoptionDb();
@@ -1230,6 +1279,15 @@ test("makeBinaryResolver verifies publisher digests and records their provenance
   assert.equal(manifest.schemaVersion, 2);
   assert.equal(manifest.digestProvenance, "github-release-asset");
   assert.equal(manifest.sha256, sha256);
+  assert.equal((await resolve("aarch64-apple-darwin", { automatic: true })).sha256, sha256);
+  const unsigned = makeBinaryResolver({
+    repo: "acme/wollipog", releaseTag: "v0.8.1", token: null,
+    cacheDir: join(root, "cache"), distBinDir: join(root, "none"),
+    download: async (_request, dest) => { writeFileSync(dest, bytes); },
+  });
+  await assert.rejects(unsigned("aarch64-apple-darwin", { automatic: true }), /digest/);
+  await unsigned("aarch64-apple-darwin");
+  await assert.rejects(unsigned("aarch64-apple-darwin", { automatic: true }), /manual review/);
 
   const rejected = makeBinaryResolver({
     repo: "acme/wollipog",
@@ -1244,6 +1302,42 @@ test("makeBinaryResolver verifies publisher digests and records their provenance
   });
   await assert.rejects(() => rejected("aarch64-apple-darwin"), /did not match its GitHub release SHA-256/);
   assert.deepEqual(readdirSync(join(root, "bad-cache", "v0.9.0")), []);
+});
+
+test("review reuses a prepared runner only after a fresh digest and local verification", async t => {
+  const { makeBinaryResolver } = await import("./box-orchestrator.js");
+  const { createHash } = await import("node:crypto");
+  const { mkdtempSync, rmSync, writeFileSync } = await import("node:fs");
+  const { join } = await import("node:path");
+  const { tmpdir } = await import("node:os");
+  const root = mkdtempSync(join(tmpdir(), "wollipog-prepared-runner-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  let metadata = 0, transfers = 0, content = "build1";
+  const resolve = makeBinaryResolver({
+    repo: "acme/wollipog", releaseTag: "v0.8.1", token: null, env: {},
+    cacheDir: join(root, "cache"), distBinDir: join(root, "none"),
+    release: async ({ assetNames }) => {
+      metadata++;
+      const sha256 = createHash("sha256").update(content).digest("hex");
+      return { assetName: assetNames[0]!, sha256, download: async dest => {
+        transfers++;
+        writeFileSync(dest, content);
+        return { sha256 };
+      } };
+    },
+  });
+  const triple = "aarch64-apple-darwin";
+  const prepared = await resolve(triple, { automatic: true });
+  assert.deepEqual(await resolve(triple, { refresh: true }), prepared);
+  assert.equal(metadata, 2);
+  assert.equal(transfers, 1);
+  writeFileSync(prepared.path, "broken");
+  assert.deepEqual(await resolve(triple, { refresh: true }), prepared);
+  assert.equal(transfers, 2);
+  await resolve(triple, { automatic: true });
+  content = "build2";
+  assert.notEqual((await resolve(triple, { refresh: true })).sha256, prepared.sha256);
+  assert.equal(transfers, 3);
 });
 
 test("makeBinaryResolver reuses an exact legacy-name schema-1 rollback cache", async (t) => {

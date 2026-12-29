@@ -25,6 +25,7 @@ export type View =
   /** The Assistants section (#4664): the Wollipog Assistant's threads, and one open thread. */
   | { name: "assistants"; threadId?: string; limits?: true | "spending"; delegation?: true; newThread?: true }
   | { name: "skills"; id?: string; pane?: SkillsPane }
+  | { name: "updates" }
   | { name: "usage"; tab?: UsageTab }
   /** Archive visit intents are memory-only; viewPath deliberately serializes neither field. */
   | { name: "archived"; archiveSearch?: string; browseVisit?: { restore: boolean; activationId: number } }
@@ -319,6 +320,7 @@ export function viewTitle(view: View, entityTitle?: string | null): string {
       if (view.assistantConnections?.kind === "detail") return "Assistant Connection";
       if (view.assistantConnections?.kind === "new") return "New Connection";
       return view.assistantConnections ? "Assistant Connections" : "Settings";
+    case "updates": return "Updates";
     case "not-found": return "Page Not Found";
   }
   // No default branch: this line stops compiling when a view is added without a title.
@@ -351,6 +353,7 @@ export function viewDescription(view: View): string | undefined {
       return view.assistantConnections ? undefined : SETTINGS_DESCRIPTION;
     case "session":
     case "automation":
+    case "updates":
     case "not-found":
       return undefined;
   }
@@ -367,6 +370,7 @@ export function viewDescription(view: View): string | undefined {
  */
 export function viewPageWidth(view: View): "wide" | "full" | "fill" | null {
   switch (view.name) {
+    case "updates":
     case "usage":
       return "wide";
     case "inbox":
@@ -553,6 +557,7 @@ export function viewPath(view: View): string {
       ? `/assistants/~${encodeResourceId(view.threadId)}${view.delegation ? "/delegation" : view.limits === "spending" ? "/settings/spending" : view.limits ? "/settings" : ""}` : "/assistants";
     case "skills": return view.id ? `/skills/~${encodeResourceId(view.id)}` : view.pane ? `/skills/${view.pane}` : "/skills";
     case "usage": return view.tab === "api" ? "/usage/api" : "/usage";
+    case "updates": return "/updates";
     case "archived": return "/archived";
     case "projects": return view.id ? `/projects/~${encodeResourceId(view.id)}` : view.pane ? `/projects/${view.pane}` : "/projects";
     case "session": return view.location
@@ -656,6 +661,7 @@ export function viewFromPath(pathname: string, search = ""): View | null {
   }
   if (path === "/usage") return { name: "usage" };
   if (path === "/usage/api") return { name: "usage", tab: "api" };
+  if (path === "/updates") return { name: "updates" };
   if (path === "/archived") return { name: "archived" };
   // No section: a phone shows the section index, and wider layouts open the first section (§6.1, §6.2).
   if (path === "/settings") return { name: "settings" };

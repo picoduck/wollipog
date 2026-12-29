@@ -260,7 +260,7 @@ test.describe("the labelled rail at 1440×900 (#1968)", () => {
     })));
     expect(labels.map((label) => label.name)).toEqual([
       "Search", "Sessions", "Assistants", "Automations", "Projects", "Connections", "Agent Skills",
-      "Archived Sessions", "Usage and Cost", "Settings",
+      "Archived Sessions", "Usage and Cost", "Updates", "Settings",
     ]);
     expect(labels.filter((label) => label.clipped), "every shipped name fits").toEqual([]);
     const separators = await page.locator(".rail-separator").evaluateAll((lines) =>

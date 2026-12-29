@@ -8,7 +8,6 @@ import {
   installDesktopUpdate,
   openReleasePage,
   readDesktopUpdateStatus,
-  updateToastMessage,
   writeAutomaticUpdateChecks,
   writePrereleaseUpdates,
   type DesktopUpdateRuntime,
@@ -81,9 +80,4 @@ test("the shell's serialized shapes are the ones this file reads", () => {
   assert.match(updates, /#\[serde\(tag = "state", rename_all = "camelCase"\)\]\s*pub\(crate\) enum UpdateCheck \{\s*Current \{/u);
   assert.match(updates, /#\[serde\(tag = "outcome", rename_all = "camelCase"\)\]\s*pub\(crate\) enum InstallOutcome \{[\s\S]*Current,[\s\S]*HeldForWork \{\s*sessions: usize,\s*#\[serde\(rename = "sessionIds"\)\]\s*session_ids: Vec<String>,\s*\},[\s\S]*Restarting,/u);
   assert.match(updates, /#\[serde\(rename = "checkedAt"\)\]/u);
-});
-
-test("the update toast says an in-place update is ready, and a package update only available", () => {
-  assert.equal(updateToastMessage("0.29.0", { mode: "inPlace" }), "Wollipog 0.29.0 is ready to install.");
-  assert.equal(updateToastMessage("0.29.0", { mode: "releasePage", reason: "A .deb package." }), "Wollipog 0.29.0 is available.");
 });

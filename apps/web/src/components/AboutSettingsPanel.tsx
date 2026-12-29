@@ -22,7 +22,7 @@ import { SettingsGroup, SwitchRow, ValueRow, type RowFailure } from "./ui/Settin
  * `update` is the shell's state (see `useDesktopUpdateSetting`); absent, or not `desktop`, this is a
  * browser, which is updated by upgrading its server and so has no Updates group.
  */
-export function AboutPanel({ update }: { update?: DesktopUpdateSetting } = {}) {
+export function AboutPanel({ update, onUpdates }: { update?: DesktopUpdateSetting; onUpdates?: () => void } = {}) {
   const serverVersion = useServerVersion();
   const instances = useInstances();
   // The server that answers this window's requests: the open instance's API origin, else the API
@@ -62,7 +62,8 @@ export function AboutPanel({ update }: { update?: DesktopUpdateSetting } = {}) {
           mono={typeof serverVersion === "string"}
         />
       </SettingsGroup>
-      {desktop && <DesktopUpdates update={desktop} />}
+      {desktop && <DesktopUpdates update={desktop} title="Updates" />}
+      {onUpdates && <div><button className="btn update-action" type="button" onClick={onUpdates}>View All Updates</button></div>}
     </>
   );
 }
@@ -108,7 +109,7 @@ export function versionInfoText({ desktop, appVersion, serverVersion, address }:
  * a failed read. The desktop app and the server can differ: a desktop window may be connected to a
  * remote server, and updating the app never updates that server.
  */
-function useServerVersion(): Reported {
+export function useServerVersion(refresh = 0): Reported {
   const api = useApi();
   const [version, setVersion] = useState<Reported>(undefined);
   useEffect(() => {
@@ -118,7 +119,7 @@ function useServerVersion(): Reported {
       .then((info) => { if (!disposed) setVersion(typeof info?.appVersion === "string" && info.appVersion ? info.appVersion : null); })
       .catch(() => { if (!disposed) setVersion(null); });
     return () => { disposed = true; };
-  }, [api]);
+  }, [api, refresh]);
   return version;
 }
 
@@ -151,7 +152,8 @@ export function checkFailureReason(message: string): string {
 const UNREADABLE_REASON = "The desktop app didn't answer. Restart Wollipog if this keeps happening.";
 
 /** The Updates group: the status block, then the two switches, unchanged in behavior. */
-function DesktopUpdates({ update }: { update: DesktopUpdateSetting }) {
+export function DesktopUpdates({ update, title }: { update: DesktopUpdateSetting; title: "Updates" | "Desktop App" }) {
+  const inventory = title === "Desktop App";
   const { status, failure } = update;
   const blockTitle = useRef<HTMLParagraphElement>(null);
   // Retrying an install or a release page clears the failure, which removes the group's notice and
@@ -169,9 +171,12 @@ function DesktopUpdates({ update }: { update: DesktopUpdateSetting }) {
       ? { message: "Couldn't open the release page.", detail: failure.message, onRetry: retry(update.openRelease) }
       : null;
   return (
-    <SettingsGroup title="Updates" failure={groupFailure}>
+    <SettingsGroup title={title} failure={groupFailure}
+      intro={inventory && status ? `This device · ${status.currentVersion} · ${status.prereleaseUpdates ? "Pre-release" : "Stable"} channel` : undefined}
+      action={inventory && status?.lastCheck?.state === "available" && status.install.mode === "inPlace"
+        ? <button type="button" className="btn update-action" onClick={update.openRelease}>Release Notes</button> : undefined}>
       <UpdateStatusBlock update={update} titleRef={blockTitle} />
-      {status && (
+      {!inventory && status && (
         <SwitchRow
           title="Check for Updates Automatically"
           description={status.checksAllowed
@@ -186,7 +191,7 @@ function DesktopUpdates({ update }: { update: DesktopUpdateSetting }) {
           onClick={update.toggleAutomatic}
         />
       )}
-      {status?.prereleaseUpdates !== undefined && (
+      {!inventory && status?.prereleaseUpdates !== undefined && (
         <SwitchRow
           title="Pre-Release Updates"
           description="Include early versions that may be less reliable. Turning this off waits for a newer stable release; it does not downgrade Wollipog."
@@ -337,8 +342,8 @@ function blockContent(state: UpdateBlockState, update: DesktopUpdateSetting, sta
  * (Install and Restart becomes Installing), focus moves to the block's title rather than the page.
  *
  * Installing restarts the app, so a first attempt while work is in flight is held by the shell and
- * becomes the Restart to Install Update confirmation the update toast opens too (#1975). Nothing
- * here shows the hold: Install Later leaves this block offering Install and Restart as it was.
+ * opens the same Restart to Install Update confirmation in Updates and About (#1975).
+ * Install Later leaves this block offering Install and Restart as it was.
  */
 function UpdateStatusBlock({ update, titleRef }: { update: DesktopUpdateSetting; titleRef: RefObject<HTMLParagraphElement | null> }) {
   const state = updateBlockState(update);

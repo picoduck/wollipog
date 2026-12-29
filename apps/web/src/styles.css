@@ -967,7 +967,9 @@ kbd {
 }
 .app-rail.labelled .rail-brand { margin-left: var(--rail-inset); }
 .app-rail.labelled .rail-destinations { align-items: stretch; padding: 0 var(--rail-inset); }
+.app-rail.labelled .rail-updates,
 .app-rail.labelled .rail-settings { padding: 0 var(--rail-inset); }
+.app-rail.labelled .rail-updates > .rail-item,
 .app-rail.labelled .rail-settings > .rail-item { flex: 1 1 auto; }
 /* An 8px gap leaves the longest name room beside a hover keycap. */
 .app-rail.labelled .rail-item {
@@ -1006,6 +1008,7 @@ kbd {
 /* --- Phone "More" sheet (see phoneBarViews) --- */
 .rail-more { position: relative; display: none; }
 .rail-spacer { flex: 1; }
+.rail-updates,
 .rail-settings { display: flex; justify-content: center; width: 100%; }
 /* The instance tile's row, in the brand's place and with its spacing (§4.1, #1970). */
 .rail-instance {
@@ -3365,6 +3368,68 @@ button.status { cursor: pointer; }
   --text: var(--text-dim);
   color: var(--text-dim);
 }
+
+/* Updates shares the page scroll and the Settings group surfaces. */
+.updates-page > .settings-group,
+.updates-page > .section-title { margin-top: var(--space-6); margin-bottom: var(--space-6); }
+.updates-page .settings-group-title { overflow-wrap: anywhere; min-width: 0; }
+.updates-page .settings-group-action { flex: none; }
+.updates-page .settings-group-surface > .settings-group { padding: var(--space-4); }
+.inventory-summary { font: var(--type-body); }
+.batch-overview {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+.batch-overview > .batch-actions { margin: 0; }
+.batch-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2) var(--space-3);
+  margin: var(--space-3) 0;
+}
+.updates-page .checkbox { min-height: var(--control-h); min-width: var(--control-h); }
+.updates-page .checkbox-mark > input:not(:checked) { border-color: var(--text-dim); }
+.inventory-summary progress { width: 100%; accent-color: var(--accent); }
+.inventory-summary p,
+.updates-page .settings-group-surface > p { margin: var(--space-2) 0; color: var(--text-dim); }
+.inventory-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  padding: var(--space-4);
+  overflow-wrap: anywhere;
+  font: var(--type-small);
+}
+.inventory-info { display: grid; gap: var(--space-1); min-width: 0; flex: 1; color: var(--text-dim); }
+.inventory-info strong { font: var(--type-body-strong); color: var(--text); }
+.btn.update-action { min-height: var(--control-h); border-color: var(--text-dim); }
+@container (max-width: 560px) {
+  .inventory-row { flex-direction: column; align-items: flex-start; gap: var(--space-2); }
+  .inventory-info { max-width: 100%; }
+}
+
+.updates-page > .seg {
+  grid-auto-columns: auto;
+  margin-top: var(--space-3);
+  height: auto;
+  border-color: var(--text-dim);
+}
+.updates-page .seg-option {
+  min-height: var(--control-h);
+  white-space: normal;
+  padding-inline: var(--space-2);
+}
+.updates-page .seg-option[aria-checked="true"] { border-color: var(--text-dim); }
+.automatic-updates .seg,
+.automatic-updates .input-affix > input { border-color: var(--text-dim); }
+.automatic-updates .seg { height: auto; }
+.automatic-updates .input-affix > input { min-height: var(--control-h); }
+.automatic-updates .settings-group-surface > .inventory-row + .inventory-row { border-top: 1px solid var(--border); }
+.inventory-row > .t-warning { color: var(--tone-text); }
 
 /* -------------------------------- Board --------------------------------- */
 .board-wrap {
@@ -20119,6 +20184,11 @@ a.tab { text-decoration: none; }
   font-variant-numeric: tabular-nums;
   font-weight: var(--weight-semibold);
   line-height: 1;
+}
+.count-badge.update-count {
+  background: var(--text);
+  color: var(--bg);
+  font-size: var(--text-sm);
 }
 .count-badge.danger {
   background: var(--danger-bg);

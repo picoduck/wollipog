@@ -133,6 +133,8 @@ export async function prepareAgentTuiLaunch(
 
 /** Agent TUI opens still preparing their launch, so deleting a session can end their work (#1735). */
 export class AgentTuiPreparations {
+  get busy(): boolean { return this.active.size > 0; }
+
   private readonly active = new Map<string, Set<AbortController>>();
 
   async run<T>(sessionId: string, prepare: (signal: AbortSignal) => Promise<T>): Promise<T> {

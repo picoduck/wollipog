@@ -280,8 +280,11 @@ pub(crate) enum UpdateCheck {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct DesktopUpdateStatus {
     current_version: String,
+    reviewed_install: bool,
     install: InstallMode,
     automatic_checks: bool,
+    automatic_downloads: bool,
+    last_download: Option<DownloadResult>,
     prerelease_updates: bool,
     checks_allowed: bool,
     releases_url: &'static str,
@@ -306,7 +309,26 @@ pub(crate) enum InstallOutcome {
     Restarting,
 }
 
-/// A verified package waiting for the user to confirm past a work-in-flight warning.
+#[derive(Clone, Serialize)]
+struct DownloadResult {
+    version: String,
+    at: i64,
+    failures: u8,
+}
+
+fn may_download(
+    settings: &DesktopSettings,
+    version: &str,
+    previous: Option<&DownloadResult>,
+) -> bool {
+    settings.automatic_update_checks
+        && settings.automatic_downloads
+        && !settings.prerelease_updates
+        && semver::Version::parse(version).is_ok_and(|v| v.pre.is_empty())
+        && !previous.is_some_and(|p| p.version == version && p.failures >= 3)
+}
+
+/// A verified package waiting for manual installation or confirmation.
 struct PendingUpdate {
     update: Update,
     bytes: Vec<u8>,
@@ -318,8 +340,12 @@ struct PendingUpdate {
 #[derive(Default)]
 pub(crate) struct DesktopUpdater {
     last_check: Mutex<Option<UpdateCheck>>,
-    /// A channel change cannot race a check, download, or held install.
-    operation: tokio::sync::Mutex<()>,
+    last_download: Mutex<Option<DownloadResult>>,
+    /// Checks share the channel. Installation and channel changes require exclusive access.
+    operation: tokio::sync::RwLock<()>,
+    /// Publish manifest results in request order without holding up a check for a package transfer.
+    manifest: tokio::sync::Mutex<()>,
+    cancel_background: tokio::sync::Notify,
     /// Held for a whole install attempt so two clicks cannot download or install twice.
     pending: tokio::sync::Mutex<Option<PendingUpdate>>,
     /// This gesture's own warning latch. Shared with the close guard's, deferring an install
@@ -335,6 +361,34 @@ pub(crate) struct DesktopUpdater {
     /// Set by the Windows exit hook once it has stopped the managed processes, so a failed installer
     /// launch knows the app it returns to has none.
     services_stopped: AtomicBool,
+}
+
+impl DesktopUpdater {
+    async fn manual_check(&self) -> tokio::sync::RwLockReadGuard<'_, ()> {
+        self.operation.read().await
+    }
+
+    async fn foreground(&self) -> tokio::sync::RwLockWriteGuard<'_, ()> {
+        // Queue before signalling so another background check cannot get ahead
+        // of the user while a cancelled transfer is dropping its guards.
+        let lock = self.operation.write();
+        tokio::pin!(lock);
+        if let std::task::Poll::Ready(guard) = futures_util::poll!(lock.as_mut()) {
+            return guard;
+        }
+        self.cancel_background.notify_waiters();
+        lock.await
+    }
+
+    async fn background<T>(&self, check: impl std::future::Future<Output = T>) -> Option<T> {
+        let cancelled = self.cancel_background.notified();
+        let _operation = self.operation.try_read().ok()?;
+        tokio::select! {
+            biased;
+            _ = cancelled => None,
+            result = check => Some(result),
+        }
+    }
 }
 
 fn now_millis() -> i64 {
@@ -508,8 +562,16 @@ async fn hold_for_work(
 pub(crate) fn desktop_update_status(app: tauri::AppHandle) -> DesktopUpdateStatus {
     DesktopUpdateStatus {
         current_version: app.package_info().version.to_string(),
+        reviewed_install: true,
         install: current_install_mode(&app),
         automatic_checks: read_settings(&app).automatic_update_checks,
+        automatic_downloads: read_settings(&app).automatic_downloads,
+        last_download: app
+            .state::<DesktopUpdater>()
+            .last_download
+            .lock()
+            .unwrap()
+            .clone(),
         prerelease_updates: read_settings(&app).prerelease_updates,
         checks_allowed: update_checks_allowed(),
         releases_url: RELEASES_URL,
@@ -530,22 +592,117 @@ pub(crate) async fn check_for_desktop_update(
     automatic: Option<bool>,
 ) -> Result<Option<UpdateCheck>, String> {
     let updater = app.state::<DesktopUpdater>();
-    let _operation = updater.operation.lock().await;
-    if automatic.unwrap_or(false)
-        && (!update_checks_allowed() || !read_settings(&app).automatic_update_checks)
-    {
-        return Ok(None);
+    if automatic.unwrap_or(false) {
+        return updater
+            .background(async {
+                if !update_checks_allowed() || !read_settings(&app).automatic_update_checks {
+                    return Ok(None);
+                }
+                check_update(&app, true).await.map(Some)
+            })
+            .await
+            .unwrap_or(Ok(None));
     }
-    let update = fetch_update(
+    let _operation = updater.manual_check().await;
+    check_update(&app, false).await.map(Some)
+}
+
+async fn check_update(app: &tauri::AppHandle, automatic: bool) -> Result<UpdateCheck, String> {
+    let updater = app.state::<DesktopUpdater>();
+    let (update, check) = {
+        let _manifest = updater.manifest.lock().await;
+        let update = fetch_update(app, if automatic { "background" } else { "manual" }).await?;
+        let check = record_check(app, update.as_ref());
+        (update, check)
+    };
+    if automatic && matches!(current_install_mode(app), InstallMode::InPlace) {
+        if let Some(mut update) = update {
+            // Leave another window's transfer running. An explicit install always
+            // checks the latest manifest and same_package before using cached bytes.
+            let Ok(mut pending) = updater.pending.try_lock() else {
+                return Ok(check);
+            };
+            let version = update.version.clone();
+            let previous = updater.last_download.lock().unwrap().clone();
+            let settings = read_settings_result(app)?;
+            // Never displace an installed package, a held confirmation, or a matching
+            // package. A new release can supersede an earlier automatic download.
+            if may_download(&settings, &version, previous.as_ref())
+                && update_checks_allowed()
+                && update
+                    .download_url
+                    .as_str()
+                    .starts_with(&format!("{RELEASES_URL}/download/v{version}/"))
+                && !updater.confirmation_requested.load(Ordering::Relaxed)
+                && !pending
+                    .as_ref()
+                    .is_some_and(|held| held.installed || same_package(&held.update, &update))
+            {
+                update.timeout = Some(DOWNLOAD_TIMEOUT);
+                let failures = match update.download(|_, _| {}, || {}).await {
+                    Ok(bytes) => {
+                        if !may_download(&read_settings_result(app)?, &version, previous.as_ref())
+                            || !update_checks_allowed()
+                        {
+                            return Ok(check);
+                        }
+                        *pending = Some(PendingUpdate {
+                            update,
+                            bytes,
+                            installed: false,
+                        });
+                        0
+                    }
+                    Err(_) => previous
+                        .filter(|p| p.version == version)
+                        .map_or(1, |p| p.failures + 1),
+                };
+                *updater.last_download.lock().unwrap() = Some(DownloadResult {
+                    version,
+                    at: now_millis(),
+                    failures,
+                });
+            }
+        }
+    }
+    Ok(check)
+}
+
+fn same_package(held: &Update, update: &Update) -> bool {
+    held.version == update.version
+        && held.signature == update.signature
+        && held.download_url == update.download_url
+}
+
+#[tauri::command]
+pub(crate) async fn set_automatic_downloads(
+    app: tauri::AppHandle,
+    registry: tauri::State<'_, InstanceRegistryState>,
+    enabled: bool,
+) -> Result<DesktopUpdateStatus, String> {
+    let _guard = registry.0.lock().await;
+    let previous = read_settings_result(&app)?;
+    if enabled
+        && (!update_checks_allowed()
+            || !previous.automatic_update_checks
+            || previous.prerelease_updates
+            || !matches!(current_install_mode(&app), InstallMode::InPlace))
+    {
+        return Err("Enable stable checks on an updatable desktop installation first.".into());
+    }
+    write_settings(
         &app,
-        if automatic.unwrap_or(false) {
-            "background"
-        } else {
-            "manual"
+        DesktopSettings {
+            automatic_downloads: enabled,
+            ..previous
         },
-    )
-    .await?;
-    Ok(Some(record_check(&app, update.as_ref())))
+    )?;
+    if !enabled {
+        app.state::<DesktopUpdater>()
+            .cancel_background
+            .notify_waiters();
+    }
+    Ok(desktop_update_status(app))
 }
 
 #[tauri::command]
@@ -555,7 +712,7 @@ pub(crate) async fn set_prerelease_updates(
     enabled: bool,
 ) -> Result<DesktopUpdateStatus, String> {
     let updater = app.state::<DesktopUpdater>();
-    let _operation = updater.operation.lock().await;
+    let _operation = updater.foreground().await;
     let mut pending = updater.pending.lock().await;
     if pending.as_ref().is_some_and(|update| update.installed) {
         return Err(
@@ -570,6 +727,7 @@ pub(crate) async fn set_prerelease_updates(
             &task_app,
             DesktopSettings {
                 prerelease_updates: enabled,
+                automatic_downloads: false,
                 ..previous
             },
         )
@@ -606,13 +764,76 @@ pub(crate) async fn set_automatic_update_checks(
             &task_app,
             DesktopSettings {
                 automatic_update_checks: enabled,
+                automatic_downloads: enabled && previous.automatic_downloads,
                 ..previous
             },
         )?;
+        if !enabled {
+            task_app
+                .state::<DesktopUpdater>()
+                .cancel_background
+                .notify_waiters();
+        }
         Ok(enabled)
     })
     .await
     .map_err(|error| format!("Saving the update setting failed: {error}"))?
+}
+
+/// The coordinated workflow never spends a Restart Anyway answer. Pin the channel
+/// and the release the user actually saw, even when another window has a held package.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ReviewedRelease {
+    version: String,
+    prerelease_updates: bool,
+    release_url: String,
+}
+
+impl ReviewedRelease {
+    fn matches(&self, version: &str, prerelease: bool) -> bool {
+        self.version == version
+            && self.prerelease_updates == prerelease
+            && self.release_url == release_page_url(version)
+    }
+}
+
+async fn guard_reviewed_restart(app: &tauri::AppHandle) -> Result<Option<InstallOutcome>, String> {
+    let task_app = app.clone();
+    tokio::task::spawn_blocking(move || {
+        // A private latch cannot inherit an unrelated close or confirmation.
+        if let Some(work) = crate::exit_hold_for_work(&task_app, &Mutex::new(None)) {
+            return Ok(Some(InstallOutcome::HeldForWork {
+                sessions: work.count,
+                session_ids: work.session_ids,
+            }));
+        }
+        let sidecar = task_app.state::<crate::Sidecar>();
+        let (generation, identity) = crate::managed_sidecar_identity(&sidecar.0.lock().unwrap())
+            .ok_or("Cannot verify the local server. Check Connections before retrying.")?;
+        let (_, body) = crate::post_managed_local(
+            "/internal/desktop/prepare-update",
+            "desktop",
+            &identity,
+            b"wollipog.desktop.prepare-update.request.v1\0",
+            b"wollipog.desktop.prepare-update.response.v1\0",
+            crate::CLOSE_QUERY_READ_BUDGET,
+        )?;
+        if !crate::managed_sidecar_identity_is_current(
+            &sidecar.0.lock().unwrap(),
+            generation,
+            &identity.launch_id,
+        ) || serde_json::from_str::<serde_json::Value>(&body)
+            .ok()
+            .and_then(|value| value["ready"].as_bool())
+            != Some(true)
+        {
+            return Err("Finish work and check managed SSH Machines before restarting.".into());
+        }
+        Ok(None)
+    })
+    .await
+    .map_err(|error| format!("Could not check for running work: {error}"))?
 }
 
 /// Download, verify, and install the newest release, then restart.
@@ -634,13 +855,14 @@ pub(crate) async fn set_automatic_update_checks(
 pub(crate) async fn install_desktop_update(
     app: tauri::AppHandle,
     confirmed: Option<bool>,
+    reviewed: Option<ReviewedRelease>,
 ) -> Result<InstallOutcome, String> {
-    let confirmed = confirmed.unwrap_or(false);
+    let confirmed = reviewed.is_none() && confirmed.unwrap_or(false);
     if let InstallMode::ReleasePage { reason } = current_install_mode(&app) {
         return Err(reason);
     }
     let updater = app.state::<DesktopUpdater>();
-    let _operation = updater.operation.lock().await;
+    let _operation = updater.foreground().await;
     let mut pending = updater.pending.lock().await;
 
     let installed = pending.as_ref().is_some_and(|held| held.installed);
@@ -651,9 +873,17 @@ pub(crate) async fn install_desktop_update(
             *pending = None;
             return Ok(InstallOutcome::Current);
         };
+        if let Some(target) = &reviewed {
+            if !target.matches(
+                &update.version,
+                read_settings_result(&app)?.prerelease_updates,
+            ) {
+                return Err("The release changed. Review updates again.".into());
+            }
+        }
         let reusable = pending
             .as_ref()
-            .is_some_and(|held| held.update.version == update.version);
+            .is_some_and(|held| same_package(&held.update, &update));
         if !reusable {
             // The plugin verifies the signature against the compiled-in key, and the signed version
             // against the announced one, before it returns any bytes.
@@ -672,7 +902,19 @@ pub(crate) async fn install_desktop_update(
     // Spent only here, once the package is in hand: a failed check or download leaves the dialog
     // open with its question still answerable.
     let answered = take_install_confirmation(&updater, confirmed);
-    if !answered {
+    if let Some(target) = &reviewed {
+        let channel = read_settings_result(&app)?.prerelease_updates;
+        if !update_checks_allowed()
+            || !pending
+                .as_ref()
+                .is_some_and(|p| target.matches(&p.update.version, channel))
+        {
+            return Err("The release changed. Review updates again.".into());
+        }
+        if let Some(held) = guard_reviewed_restart(&app).await? {
+            return Ok(held);
+        }
+    } else if !answered {
         if let Some(held) = hold_for_work(&app, confirmed).await? {
             return Ok(held);
         }
@@ -701,7 +943,11 @@ pub(crate) async fn install_desktop_update(
         // A spent request answered this whole request. Otherwise the latch says what it was told: a
         // confirmation still covers it, and an unconfirmed request that found no work has nothing
         // in it.
-        if !answered {
+        if reviewed.is_some() {
+            if let Some(held) = guard_reviewed_restart(&app).await? {
+                return Ok(held);
+            }
+        } else if !answered {
             if let Some(held) = hold_for_work(&app, true).await? {
                 return Ok(held);
             }
@@ -740,6 +986,91 @@ fn recover_from_failed_install(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn manual_check_preserves_the_in_progress_download() {
+        let updater = DesktopUpdater::default();
+        let (started, waiting) = tokio::sync::oneshot::channel();
+        let (resume, stalled) = tokio::sync::oneshot::channel();
+        let transfer = updater.background(async {
+            let _pending = updater.pending.lock().await;
+            started.send(()).unwrap();
+            stalled.await.unwrap();
+            "verified"
+        });
+        let manual = async {
+            waiting.await.unwrap();
+            let _check = updater.manual_check().await;
+            assert!(updater.pending.try_lock().is_err());
+            resume.send(()).unwrap();
+        };
+        tokio::time::timeout(Duration::from_secs(1), async {
+            let (outcome, ()) = tokio::join!(transfer, manual);
+            assert_eq!(outcome, Some("verified"));
+        })
+        .await
+        .expect("manual check waited for the background download");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn manual_operations_preempt_a_stalled_background_download() {
+        let updater = DesktopUpdater::default();
+        let (started, waiting) = tokio::sync::oneshot::channel();
+        let transfer = updater.background(async {
+            let _pending = updater.pending.lock().await;
+            started.send(()).unwrap();
+            std::future::pending::<()>().await
+        });
+        let manual = async {
+            waiting.await.unwrap();
+            let _operation = updater.foreground().await;
+            let _pending = updater.pending.lock().await;
+        };
+        tokio::time::timeout(Duration::from_secs(1), async {
+            let (outcome, ()) = tokio::join!(transfer, manual);
+            assert!(outcome.is_none());
+        })
+        .await
+        .expect("manual operation waited for the background download");
+        assert_eq!(updater.background(async { 1 }).await, Some(1));
+        let _manual = updater.foreground().await;
+        assert_eq!(updater.background(async { 2 }).await, None);
+    }
+
+    #[test]
+    fn background_download_requires_opt_in_stable_checks_and_bounded_failures() {
+        let mut settings = DesktopSettings::default();
+        assert!(!may_download(&settings, "1.2.3", None));
+        settings.automatic_downloads = true;
+        assert!(may_download(&settings, "1.2.3", None));
+        assert!(!may_download(&settings, "1.2.3-rc.1", None));
+        let failed = DownloadResult {
+            version: "1.2.3".into(),
+            at: 0,
+            failures: 3,
+        };
+        assert!(!may_download(&settings, "1.2.3", Some(&failed)));
+        assert!(may_download(&settings, "1.2.4", Some(&failed)));
+        settings.prerelease_updates = true;
+        assert!(!may_download(&settings, "1.2.4", None));
+        settings.prerelease_updates = false;
+        settings.automatic_update_checks = false;
+        assert!(!may_download(&settings, "1.2.4", None));
+    }
+
+    #[test]
+    fn reviewed_installs_require_the_same_channel_and_release() {
+        let mut target = ReviewedRelease {
+            version: "1.0.1".into(),
+            release_url: release_page_url("1.0.1"),
+            prerelease_updates: false,
+        };
+        assert!(target.matches("1.0.1", false));
+        assert!(!target.matches("1.0.2", false));
+        assert!(!target.matches("1.0.1", true));
+        target.release_url = release_page_url("1.0.2");
+        assert!(!target.matches("1.0.1", false));
+    }
 
     fn version(value: &str) -> semver::Version {
         semver::Version::parse(value).unwrap()

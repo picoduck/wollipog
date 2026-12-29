@@ -344,7 +344,7 @@ Set `supportsPromptSuggestions` in the installation's capabilities, and add the 
 `apps/web/src/prompt-suggestion-agents.ts`. A provider that reports background work some time after a
 turn also implements `providerActivitySettled()`.
 
-The request needs protocol 448 on both ends:
+The request needs protocol 450 on both ends:
 
 1. The runner sends `prompt_suggestion_ready` once a turn has succeeded and nothing is queued, held or
    waiting for the person. A turn that started by itself must also leave no provider background work.

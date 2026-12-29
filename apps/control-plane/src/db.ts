@@ -862,6 +862,11 @@ CREATE TABLE IF NOT EXISTS runners (
   updated_at   INTEGER NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS automatic_updates (
+  runner_id TEXT PRIMARY KEY REFERENCES runners(runner_id) ON DELETE CASCADE,
+  state TEXT NOT NULL
+);
+
 -- User-owned Machine metadata must survive runner re-registration and also exist before an SSH
 -- box's runner first connects. Keep it outside the runner-authored registration row.
 CREATE TABLE IF NOT EXISTS machine_overrides (
@@ -11696,6 +11701,43 @@ export class ControlPlaneDb {
       .run(now, now, runnerId);
   }
 
+  automaticUpdateMachines(): string[] {
+    return this.stmt("SELECT runner_id FROM automatic_updates").all().map(row => String(row.runner_id));
+  }
+
+  /** Server receipt time, reset by registration until this connection completes discovery. */
+  runnerAgentsRefreshedAt(runnerId: string): number | null {
+    const row = this.stmt("SELECT agents_refreshed_at FROM runners WHERE runner_id=?").get(runnerId);
+    return row?.agents_refreshed_at == null ? null : Number(row.agents_refreshed_at);
+  }
+
+  automaticUpdateState(runnerId: string): string | null {
+    const row = this.stmt("SELECT state FROM automatic_updates WHERE runner_id=?").get(runnerId);
+    return row ? String(row.state) : null;
+  }
+
+  saveAutomaticUpdateState(runnerId: string, state: string): void {
+    this.stmt(`INSERT INTO automatic_updates(runner_id,state) VALUES(?,?)
+      ON CONFLICT(runner_id) DO UPDATE SET state=excluded.state`).run(runnerId, state);
+  }
+
+  /** Includes archived/hidden work. Avoid projecting all sessions on a background timer.
+   * A parked session can resume later; its provider, if still alive, blocks on the runner. */
+  hasAutomaticUpdateWork(id: string): boolean {
+    return !!this.stmt(`SELECT 1 WHERE
+      EXISTS (SELECT 1 FROM sessions WHERE runner_id=? AND
+        (status NOT IN ('idle','completed','failed','stopped') OR pending_approval IS NOT NULL OR
+         queue_hold IS NOT NULL OR background_work_state='provider_running' OR worktree_switch IS NOT NULL))
+      OR EXISTS (SELECT 1 FROM workflow_decisions d JOIN sessions s ON s.id=d.session_id
+        WHERE s.runner_id=? AND d.status='pending')
+      OR EXISTS (SELECT 1 FROM session_shells WHERE runner_id=? AND status!='exited')
+      OR EXISTS (SELECT 1 FROM managed_background_jobs WHERE runner_id=? AND source_present=1 AND terminal_observed_at IS NULL)
+      OR EXISTS (SELECT 1 FROM session_prompt_commands WHERE runner_id=? AND state IN ('pending','sent','accepted','queued','started'))
+      OR EXISTS (SELECT 1 FROM session_command_invocations WHERE runner_id=? AND state IN ('pending','sent','accepted','queued','started'))
+      OR EXISTS (SELECT 1 FROM automation_commands WHERE runner_id=? AND state IN ('staged','pending','sent','accepted','started'))`)
+      .get(id, id, id, id, id, id, id);
+  }
+
   getRunner(runnerId: string, options?: { assumeOnline?: boolean }): RunnerView | null {
     const row = this.stmt(
         "SELECT runner_id, hostname, os, version, status, connected_at, last_seen, protocol_version, agents_refreshed_at, editors, runtime, container_targets, capacity_status, provider_accounts, provider_logins, antigravity_setup FROM runners WHERE runner_id=?",
@@ -16868,8 +16910,32 @@ export class ControlPlaneDb {
     ).get(boxId));
   }
 
+  holdDesktopRunner(boxId: string, digest: string): void {
+    this.stmt("INSERT OR REPLACE INTO control_plane_metadata(key,value) VALUES (?,?)")
+      .run("desktop_runner_hold:" + boxId, digest);
+  }
+
+  desktopRunnerHold(boxId: string): string | undefined {
+    const row = this.stmt("SELECT value FROM control_plane_metadata WHERE key=?")
+      .get("desktop_runner_hold:" + boxId) as { value: string } | undefined;
+    return row?.value;
+  }
+
+  clearDesktopRunnerHold(boxId: string): void {
+    this.stmt("DELETE FROM control_plane_metadata WHERE key=?").run("desktop_runner_hold:" + boxId);
+  }
+
   setBoxDeployedVersion(boxId: string, version: string, now: number): void {
     this.stmt("UPDATE boxes SET deployed_version=?, updated_at=? WHERE box_id=?").run(version, now, boxId);
+  }
+
+  /** Rehydrate may run between SSH promotion and registration. It must see
+   * either the old deployment and hold or the newly attested pair. */
+  setReviewedBoxDeployment(boxId: string, digest: string, now: number): void {
+    this.atomic(() => {
+      this.setBoxDeployedVersion(boxId, digest.slice(0, 16), now);
+      this.holdDesktopRunner(boxId, digest);
+    });
   }
 
   setBoxTriple(boxId: string, triple: string, now: number): void {
@@ -16893,6 +16959,7 @@ export class ControlPlaneDb {
     ).map((s) => s.id);
     this.db.exec("BEGIN");
     try {
+      this.clearDesktopRunnerHold(boxId);
       this.detachRunnerProjectLocations(row.runner_id, Date.now());
       if (this.legacySearchRowsPending()) {
         // Until mapping finishes, preserve one bulk scan rather than scanning once per session.

@@ -113,7 +113,7 @@ const noopRunnerAction = () => {};
 /** A real machine detail (#2988), as a viewer sees it, so its header is the production one. */
 function FixtureMachine({ runner, box }: { runner: RunnerView; box?: BoxView }) {
   const entry = machineListEntries(new Map([[runner.runnerId, runner]]), box ? [box] : [])[0]!;
-  const actions = useMachineActions(entry, { canManage: false, canOpenSettings: false, canFindSessions: false },
+  const actions = useMachineActions(entry, { canManage: false, canUpdate: false, canOpenSettings: false, canFindSessions: false },
     { onSettings: noopRunnerAction, onRepair: noopRunnerAction }, useMachineOperations());
   return <MachineDetail entry={entry} actions={actions} showTitle />;
 }

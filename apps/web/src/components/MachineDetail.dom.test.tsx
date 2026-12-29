@@ -3,7 +3,7 @@ import { afterEach, test } from "node:test";
 import React, { act } from "react";
 import { createRoot } from "react-dom/client";
 import { Window } from "happy-dom";
-import { PROTOCOL_VERSION, type BoxView, type IdentityAdministrationView, type RunnerView, type UiSnapshotMessage } from "@wollipog/protocol";
+import { PERSONAL_ORGANIZATION_ID, PROTOCOL_VERSION, type BoxView, type IdentityAdministrationView, type RunnerView, type UiSnapshotMessage } from "@wollipog/protocol";
 import { api, ApiError, type ApiClient } from "../api.js";
 import { ApiProvider } from "../api-context.js";
 import { assertNoDomNode } from "../dom-test-assertions.js";
@@ -112,7 +112,7 @@ async function mount({ runners, boxes = [], machineId, role = "owner", client: o
     createSocket: () => socket,
     close() {},
   };
-  const identity = { context: { role }, organizations: [], memberships: [], teams: [] } as unknown as IdentityAdministrationView;
+  const identity = { context: { role, organizationId: PERSONAL_ORGANIZATION_ID }, organizations: [], memberships: [], teams: [] } as unknown as IdentityAdministrationView;
   const client = {
     ...api,
     getIdentity: async () => identity,
@@ -456,6 +456,24 @@ test("an SSH connection refused for its key says so, with ssh's words behind Sho
     assert.ok(buttonNamed(notice, "Try Again"));
     await act(async () => buttonNamed(notice, "Show Details")!.click());
     assert.match(notice.textContent ?? "", /Permission denied \(publickey\)\./);
+  } finally {
+    await view.unmount();
+  }
+});
+
+test("a team admin sees SSH compatibility warnings without global update actions", async () => {
+  const view = await mount({
+    runners: [{ ...buildRunner, protocolVersion: PROTOCOL_VERSION - 1 }],
+    boxes: [buildBox],
+    machineId: "build-runner",
+    client: { getIdentity: async () => ({
+      context: { role: "admin", organizationId: "org_team" }, organizations: [], memberships: [], teams: [],
+    } as unknown as IdentityAdministrationView) },
+  });
+  try {
+    assert.match(view.body.textContent ?? "", /Runner Update Required/);
+    assert.ok(!buttonNamed(view.body, "Update Runner…"));
+    assert.doesNotMatch((await openMenu(view.body)).textContent ?? "", /Rediscover Agents/);
   } finally {
     await view.unmount();
   }

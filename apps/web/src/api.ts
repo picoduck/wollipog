@@ -306,6 +306,13 @@ async function uploadPromptImage(
   return await res.json() as PromptImageReference;
 }
 
+export interface RunnerUpdateTarget {
+  sha256: string;
+  source: "staged" | "release-cache";
+  triple: string;
+  releaseTag: string;
+}
+
 export function createApiClient(transport: ApiTransport) {
   const req = <T>(path: string, init?: RequestInit) => requestJson<T>(transport, path, init);
   const client = {
@@ -1542,6 +1549,12 @@ export function createApiClient(transport: ApiTransport) {
   sessionArtifacts: (sessionId: string, cursor?: string) =>
     req<ArtifactPage>(`/api/sessions/${encodeURIComponent(sessionId)}/artifacts${cursor ? `?cursor=${encodeURIComponent(cursor)}` : ""}`),
 
+  automaticUpdates: () => req<import("@wollipog/protocol").MachineUpdates[]>("/api/automatic-updates"),
+  changeAutomaticUpdates: (change: import("@wollipog/protocol").AutomaticUpdateChange) =>
+    req<import("@wollipog/protocol").MachineUpdates[]>("/api/automatic-updates", {
+      method: "PUT", body: JSON.stringify(change),
+    }),
+
   updateHarness: (runnerId: string, body: { agentId: string; installationId: string; offerId: string }) =>
     req<{ version: string }>(`/api/runners/${encodeURIComponent(runnerId)}/harness-update`, {
       method: "POST", body: JSON.stringify(body),
@@ -1884,6 +1897,11 @@ export function createApiClient(transport: ApiTransport) {
 
   /** Resolve the dashboard's exact runner artifact. Identical content is a no-op; otherwise the
    * response identifies the deployment that has started and live box status carries progress. */
+  reviewedRunnerUpdate: (boxId: string, body: { runnerId: string; from: string | null; version: string } &
+    ({ action: "review" } | { action: "install"; target: RunnerUpdateTarget })) =>
+    req<{ status: "already_current" } | { status: "ready" | "started"; target: RunnerUpdateTarget }>(
+      `/api/boxes/${encodeURIComponent(boxId)}/reviewed-update`, { method: "POST", body: JSON.stringify(body) }),
+
   updateBoxRunner: (boxId: string, force = false) =>
     req<{
       ok: true;

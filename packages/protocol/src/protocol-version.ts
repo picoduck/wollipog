@@ -1682,11 +1682,13 @@ const PROTOCOL_VERSION_HISTORY: readonly number[] = [
   // set_session_prompt_suggestions, session_prompt_suggestion and SessionView.promptSuggestion.
   447,
   // v448 slot
-  // 448: Requested Follow-Ups (#5539): prompt_suggestion_ready, request_prompt_suggestion,
-  // PromptSessionMessage.personMessage and token_usage promptSuggestions.
-  448,
   // v449 slot
+  // 449: Automatic activation of Machine-approved harness releases requires a final authorization round trip.
+  449,
   // v450 slot
+  // 450: Requested Follow-Ups (#5539): prompt_suggestion_ready, request_prompt_suggestion,
+  // PromptSessionMessage.personMessage and token_usage promptSuggestions.
+  450,
   // v451 slot
   // v452 slot
   // v453 slot

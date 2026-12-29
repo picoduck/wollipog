@@ -11,6 +11,8 @@ export class SessionStartFence {
   }>();
   private readonly generations = new Map<string, number>();
 
+  get busy(): boolean { return [...this.starts.values()].some(start => !start.expiry); }
+
   constructor(private readonly retentionMs = 60_000) {}
 
   track(sessionId: string, start: Promise<boolean>): Promise<boolean> {
