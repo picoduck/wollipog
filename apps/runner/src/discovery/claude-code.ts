@@ -144,7 +144,7 @@ function optionBlock(help: string, option: string): string {
 /** Project only flags and enumerated values present in this installation's own help output. */
 export function parseClaudeHelp(help: string): Pick<ClaudeCodeCapabilities,
   "effortLevels" | "permissionModes" | "streamJsonInput" | "forkSession" | "replayUserMessages" | "sessionNaming" | "decisionCalls" |
-  "mutableSystemPromptFlag"
+  "mutableSystemPromptFlag" | "promptSuggestions"
 > {
   const effortBlock = optionBlock(help, "--effort");
   const permissionBlock = optionBlock(help, "--permission-mode");
@@ -170,6 +170,7 @@ export function parseClaudeHelp(help: string): Pick<ClaudeCodeCapabilities,
       /\bjson\b/.test(optionBlock(help, "--output-format")),
     mutableSystemPromptFlag: (["--system-prompt-recording", "--system-prompt-snapshot"] as const)
       .find((flag) => /\boff\b/.test(optionBlock(help, flag))),
+    promptSuggestions: /--prompt-suggestions\b/.test(help),
   };
 }
 
@@ -289,6 +290,7 @@ export function claudeCapabilitiesFromProbe(
         probe.installedVersion && claudeVersionAtLeast(probe.installedVersion, CLAUDE_STEERING_MIN_VERSION)
       ? { supportsSteering: true as const }
       : {}),
+    ...(probe.status === "ready" && probe.promptSuggestions ? { supportsPromptSuggestions: true as const } : {}),
     supportsConversationFork: probe.status === "ready" && probe.forkSession,
     claudeMutableSystemPromptFlag: probe.status === "ready" ? probe.mutableSystemPromptFlag : undefined,
     // Not `streamJsonImages`: that is the prompt-input contract. This is the MCP client handing a

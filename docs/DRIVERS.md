@@ -616,7 +616,19 @@ The lifetime policy is quiescence-aware and fail-safe:
   is never submitted automatically again. The next distinct prompt gets one persistent `--resume`
   recovery attempt; another transport failure opens a per-session circuit breaker and later prompts
   use the proven one-process-per-turn `--resume` fallback.
-- Events received without an active turn, including stray terminal results, are ignored with a
+- **Prompt suggestions (#5538).** When discovery found `--prompt-suggestions` in the CLI's help and
+  the session may have suggestions, the persistent launch adds `--prompt-suggestions=true`. The
+  setting is read at each process start and is not part of the reuse fingerprint, so a change waits
+  for the next process. Claude then may send `{"type":"prompt_suggestion","suggestion":"…"}` after a
+  turn's `result`; it decides when, and Wollipog adds no timing rule. The driver keeps the turn id
+  at the `result` and reports the suggestion for that turn. A frame during a turn, or one that is
+  not a single line of 1 to 240 characters, is dropped without a diagnostic. The one-shot transport
+  closes stdin at the `result`, so it never asks. Measured on 2.1.354 with Haiku 5.5: frames came
+  0.7 to 1.1 seconds after the result, with no other frame between turns. The suggestion's tokens
+  and cost are in the next `result`'s cumulative `modelUsage` and `total_cost_usd`, but not in its
+  per-turn `usage`; after a resume they are in the restored total. The checkpoint differences below
+  therefore account each suggestion once, and nothing else may add it.
+- Other events received without an active turn, including stray terminal results, are ignored with a
   diagnostic. Only the single active turn can consume its next terminal result, so output from turn
   N cannot settle turn N+1.
 - Claude `modelUsage` and `total_cost_usd` include the whole query tree. In CLI 2.1.277+ they

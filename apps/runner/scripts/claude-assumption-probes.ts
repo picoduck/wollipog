@@ -21,7 +21,7 @@ import { claudeProjectPathKey } from "../src/claude-background-work.js";
 import { CLAUDE_MEDIA_REVIEWER_CLI_VERSION, CLAUDE_MEDIA_REVIEWER_ENV, CLAUDE_MEDIA_REVIEWER_REQUIRED_FLAGS, CLAUDE_MEDIA_REVIEWER_TOOLS, ClaudeMediaReviewerStream,
   claudeMediaReviewerArgs, claudeMediaReviewerPreInitNotice } from "../src/claude-media-reviewer.js";
 import { CLAUDE_CONTROL_CONTRACT_MIN_VERSION, CLAUDE_IMAGE_TOOL_RESULT_MIN_VERSION, CLAUDE_STEERING_MIN_VERSION,
-  claudeCapabilitiesFromProbe, claudeVersionAtLeast, probeClaudeCode } from "../src/discovery/claude-code.js";
+  claudeCapabilitiesFromProbe, claudeVersionAtLeast, parseClaudeHelp, probeClaudeCode } from "../src/discovery/claude-code.js";
 import type { ExecResult } from "../src/discovery/resolve.js";
 import { claudeDecisionArgs } from "../src/decision-calls.js";
 import { buildClaudeUserMessage, claudePermissionArgs } from "../src/drivers/claude-code.js";
@@ -651,6 +651,63 @@ async function tracedExec(context: Context, args: string[], timeoutMs = 10_000):
   } finally { await proxy.close(); }
 }
 
+// ---------------------------------------------------------------------------------------------
+// prompt-suggestions: the predicted next message arrives on its own, after the turn's result (#5538)
+
+async function probePromptSuggestions(context: Context): Promise<void> {
+  const documentation = `${DRIVERS} section 2.3; ${DISCOVERY} (promptSuggestions)`;
+  await measure("runner discovery finds --prompt-suggestions in this release's help", documentation, async () => {
+    const help = await tracedExec(context, ["--help"]);
+    if (help.timedOut || help.code !== 0) throw new CouldNotRun("--help did not complete");
+    expect(parseClaudeHelp(help.stdout).promptSuggestions, "help does not list --prompt-suggestions, so no session gets a suggestion");
+    return "listed";
+  });
+  await measure("a prompt_suggestion frame with a string suggestion arrives after the second turn's result, never during a turn", documentation, async () => {
+    const marker = `PROBE-${randomUUID().slice(0, 8)}`;
+    const next = `PROBE-NEXT-${randomUUID().slice(0, 8)}`;
+    const suggestion = "run the unit tests again";
+    // The suggestion request extends the conversation, so only its last message tells it apart.
+    const reply = (request: StubRequest) => {
+      const last = JSON.stringify(messagesOf(request.body).at(-1) ?? "");
+      return text(last.includes(marker) || last.includes(next) ? "The parser is fixed and one unit test still fails." : suggestion);
+    };
+    const order: string[] = [];
+    let results = 0;
+    let inTurn = true;
+    let timer: NodeJS.Timeout | undefined;
+    const result = await session(context, {
+      conversations: [{ marker, steps: Array.from({ length: 6 }, () => reply) }],
+      allowUnfinished: true,
+      args: () => ["-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--session-id", randomUUID(),
+        "--model", MODEL, "--prompt-suggestions=true", ...claudePermissionArgs("bypassPermissions", false, true).args],
+      stdin: () => [JSON.stringify(buildClaudeUserMessage(marker, []))],
+      onEvent: (event, write, closeStdin) => {
+        if (event.type === "prompt_suggestion") {
+          order.push(inTurn ? "suggestion during a turn" : "suggestion");
+          if (results === 2) { clearTimeout(timer); closeStdin(); }
+        }
+        if (event.type !== "result") return;
+        order.push("result");
+        results += 1;
+        inTurn = false;
+        // Claude decides whether to suggest, so waiting for a frame is bounded.
+        timer = setTimeout(() => {
+          if (results > 1) { closeStdin(); return; }
+          inTurn = true;
+          write(JSON.stringify(buildClaudeUserMessage(next, [])));
+        }, results > 1 ? 15_000 : 3_000);
+      },
+    }).finally(() => clearTimeout(timer));
+    completed(result);
+    if (results !== 2) throw new CouldNotRun(`the session completed ${results} of 2 turns`);
+    const frames = result.run.events.filter((event) => event.type === "prompt_suggestion");
+    expect(!order.includes("suggestion during a turn"), `order: ${order.join(", ")}`);
+    for (const frame of frames) expect(typeof frame.suggestion === "string", `the frame has keys ${Object.keys(frame).sort().join(", ")} and no string suggestion`);
+    if (order.at(-1) !== "suggestion") throw new CouldNotRun(`no suggestion followed the second result (order: ${order.join(", ")}; ${result.requests.length} model requests)`);
+    return `order: ${order.join(", ")}; frame keys ${Object.keys(frames[0]!).sort().join(", ")}`;
+  });
+}
+
 async function probeDiscovery(context: Context): Promise<void> {
   const discovery = await probeClaudeCode((args, timeoutMs) => tracedExec(context, args, timeoutMs), "path");
   await measure("runner discovery reads this release's version and help", DISCOVERY, async () => {
@@ -810,10 +867,10 @@ async function probeReviewer(context: Context): Promise<void> {
 
 // ---------------------------------------------------------------------------------------------
 
-export const PROBE_IDS = ["isolation", "hooks", "settings", "control-channel", "mcp-image", "steering", "transcript", "discovery", "reviewer-pin"] as const;
+export const PROBE_IDS = ["isolation", "hooks", "settings", "control-channel", "mcp-image", "steering", "transcript", "prompt-suggestions", "discovery", "reviewer-pin"] as const;
 const PROBES: Record<(typeof PROBE_IDS)[number], (context: Context) => Promise<void>> = {
   isolation: probeIsolation, hooks: probeHooks, settings: probeSettings, "control-channel": probeControl, "mcp-image": probeMcpImage,
-  steering: probeSteering, transcript: probeTranscript, discovery: probeDiscovery, "reviewer-pin": probeReviewer,
+  steering: probeSteering, transcript: probeTranscript, "prompt-suggestions": probePromptSuggestions, discovery: probeDiscovery, "reviewer-pin": probeReviewer,
 };
 
 async function main(args: string[]): Promise<number> {

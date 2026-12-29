@@ -815,6 +815,17 @@ test("configured Pi keeps the complete live RPC capability catalog", () => {
   assert.equal(merged!.available, true);
 });
 
+test("only discovery attests Claude prompt suggestions on a configured agent", () => {
+  const capabilities = { models: [], effortLevels: [], slashCommands: [], supportsImages: true, supportsApprovals: true };
+  const merged = (configured: boolean, found: boolean) => mergeAgents(
+    [cfg({ id: "my-claude", command: "/usr/bin/claude", capabilities: { ...capabilities, ...(configured ? { supportsPromptSuggestions: true } : {}) } })],
+    [cfg({ id: "claude-code", command: "/usr/bin/claude", source: "discovered",
+      capabilities: { ...capabilities, ...(found ? { supportsPromptSuggestions: true } : {}) } })],
+  )[0]!.capabilities?.supportsPromptSuggestions;
+  assert.equal(merged(false, true), true, "discovery's answer reaches a configured agent");
+  assert.equal(merged(true, false), undefined, "a stale configured claim would launch an old CLI with an unknown flag");
+});
+
 test("mergeAgents appends discovered agents not present in config", () => {
   const config = [cfg({ id: "mock", driver: "acp", command: "node" })];
   const discovered = [cfg({ id: "claude-code", command: "/usr/bin/claude", source: "discovered" })];

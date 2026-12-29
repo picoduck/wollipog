@@ -1173,6 +1173,7 @@ export function mergeAgents(
               supportsImages: d.capabilities.supportsImages,
               supportsApprovals: d.capabilities.supportsApprovals,
               supportsSteering: d.capabilities.supportsSteering,
+              supportsPromptSuggestions: d.capabilities.supportsPromptSuggestions,
               supportsConversationFork: d.capabilities.supportsConversationFork,
               // Like `installation`, this decides who may approve UI evidence, so a basename match
               // cannot lend it to a wrapper or custom argv that discovery never ran.

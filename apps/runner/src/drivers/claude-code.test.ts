@@ -767,6 +767,156 @@ test("persistent mode reuses one process across correlated turns and keeps featu
   assert.equal(killed.length, 0, "a graceful exit cancels the kill-tree backstop");
 });
 
+const promptSuggestionCapabilities = { ...steeringCapabilities, supportsSteering: undefined, supportsPromptSuggestions: true };
+
+/** A driver whose processes the test drives, with every callback recorded. */
+function promptSuggestionHarness(options: Partial<DriverOptions> = {}, callbacks: Partial<DriverCallbacks> = {}) {
+  const children: any[] = [];
+  const launches: any[] = [];
+  const events: SessionEventPayload[] = [];
+  const stderr: string[] = [];
+  const suggestions: Array<[string, string]> = [];
+  let idle: (() => void) | null = null;
+  const driver = new ClaudeCodeDriver(
+    { ...baseOpts, capabilities: promptSuggestionCapabilities, config: { permissionMode: "acceptEdits" }, ...options },
+    {
+      ...noopCb,
+      onEvent: (event) => events.push(event),
+      onStderr: (text) => stderr.push(text),
+      promptSuggestionsEnabled: () => true,
+      promptSuggestionTurn: () => "turn",
+      onPromptSuggestion: (text, turnId) => suggestions.push([text, turnId]),
+      ...callbacks,
+    },
+    {
+      spawn: (launch: any) => {
+        launches.push(launch);
+        const child = fakeProcess();
+        children.push(child);
+        return child;
+      },
+      kill: () => {},
+      setTimer: (callback: () => void) => { idle = callback; return { unref() {} } as any; },
+      clearTimer: () => { idle = null; },
+    } as any,
+  );
+  return {
+    driver, children, launches, events, stderr, suggestions,
+    emit: (frame: unknown) => children.at(-1).stdout.write(JSON.stringify(frame) + "\n"),
+    evictIdle: () => idle!(),
+  };
+}
+const succeeded = { type: "result", subtype: "success" };
+const suggested = (suggestion: unknown) => ({ type: "prompt_suggestion", suggestion, uuid: "u", session_id: "s" });
+const suggestionFlags = (launch: any) => launch.args.filter((arg: string) => arg.startsWith("--prompt-suggestions"));
+
+test("Claude is asked for prompt suggestions only on an eligible persistent launch", async () => {
+  for (const [name, options, callbacks, expected] of [
+    ["capability and setting", {}, {}, ["--prompt-suggestions=true"]],
+    ["no capability", { capabilities: steeringCapabilities }, {}, []],
+    ["setting off", {}, { promptSuggestionsEnabled: () => false }, []],
+    ["no setting", {}, { promptSuggestionsEnabled: undefined }, []],
+    ["one-shot transport", { env: { [CLAUDE_PERSISTENT_FLAG]: "0" } }, {}, []],
+  ] as Array<[string, Partial<DriverOptions>, Partial<DriverCallbacks>, string[]]>) {
+    const h = promptSuggestionHarness(options, callbacks);
+    void h.driver.prompt("one");
+    await nextTask();
+    assert.deepEqual(suggestionFlags(h.launches[0]), expected, name);
+    h.driver.dispose();
+  }
+});
+
+test("changing the prompt suggestion setting waits for the next persistent process", async () => {
+  let enabled = false;
+  const h = promptSuggestionHarness({}, { promptSuggestionsEnabled: () => enabled });
+  for (const next of [true, false]) {
+    const turn = h.driver.prompt("again");
+    await nextTask();
+    h.emit(succeeded);
+    await turn;
+    enabled = next;
+  }
+  assert.equal(h.launches.length, 1, "the running process keeps its choice");
+  assert.deepEqual(suggestionFlags(h.launches[0]), []);
+  enabled = true;
+  h.evictIdle();
+  h.children[0].emit("close", 0);
+  void h.driver.prompt("after eviction");
+  await nextTask();
+  assert.equal(h.launches.length, 2);
+  assert.deepEqual(suggestionFlags(h.launches[1]), ["--prompt-suggestions=true"]);
+  h.driver.dispose();
+});
+
+test("a prompt suggestion after a result is reported for the turn that result ended", async () => {
+  let current: string | undefined = "turn-1";
+  const h = promptSuggestionHarness({}, { promptSuggestionTurn: () => current });
+  const turn = h.driver.prompt("one");
+  await nextTask();
+  h.emit(succeeded);
+  await turn;
+  current = undefined; // the manager's turn has moved on, but the driver kept the one it belongs to
+  h.emit(suggested(" Fix the dash "));
+  await nextTask();
+  assert.deepEqual(h.suggestions, [["Fix the dash", "turn-1"]]);
+  assert.deepEqual(h.stderr, []);
+  assert.equal(h.events.some((event) => event.kind === "error"), false);
+  h.driver.dispose();
+});
+
+test("a prompt suggestion follows a provider-initiated turn under that turn's own id", async () => {
+  let provider: string | undefined;
+  const h = promptSuggestionHarness({}, {
+    onProviderInitiatedTurn: (phase, id) => { provider = phase === "started" ? id : undefined; },
+    promptSuggestionTurn: () => provider ?? "runner",
+  });
+  const turn = h.driver.prompt("one");
+  await nextTask();
+  h.emit(succeeded);
+  await turn;
+  h.emit({ type: "assistant", message: { id: "m", content: [{ type: "text", text: "The build finished." }] } });
+  h.emit(succeeded);
+  h.emit(suggested("Ship it"));
+  await nextTask();
+  assert.equal(h.suggestions.length, 1);
+  assert.match(h.suggestions[0]![1], /^provider:/);
+  h.driver.dispose();
+});
+
+test("a prompt suggestion during a turn, a malformed one and a multi-line one are silently ignored", async () => {
+  const h = promptSuggestionHarness();
+  const first = h.driver.prompt("one");
+  await nextTask();
+  h.emit(suggested("before any result"));
+  h.emit(succeeded);
+  assert.equal(await first, "end_turn");
+  for (const value of ["a\nb", "", "x".repeat(241), 7, null, undefined, { text: "no" }]) h.emit(suggested(value));
+  let settled = false;
+  const second = h.driver.prompt("two").finally(() => { settled = true; });
+  await nextTask();
+  h.emit(suggested("Late, for the turn before"));
+  await nextTask();
+  assert.equal(settled, false, "the frame does not end the turn");
+  h.emit(succeeded);
+  assert.equal(await second, "end_turn");
+  assert.deepEqual(h.suggestions, []);
+  assert.deepEqual(h.stderr, []);
+  assert.equal(h.events.some((event) => event.kind === "error"), false);
+  h.driver.dispose();
+});
+
+test("a prompt suggestion after disposal is dropped", async () => {
+  const h = promptSuggestionHarness();
+  const turn = h.driver.prompt("one");
+  await nextTask();
+  h.emit(succeeded);
+  await turn;
+  h.driver.dispose();
+  h.emit(suggested("Too late"));
+  await nextTask();
+  assert.deepEqual(h.suggestions, []);
+});
+
 test("verified persistent Claude steering waits for the exact replay acknowledgement", async () => {
   const child = fakeProcess();
   const launches: any[] = [];
