@@ -42,6 +42,22 @@ async function desktop(page: Page, restarted = false) {
   }, restarted);
 }
 
+test("retained SSH history allows restarts while an idle SSH session blocks only restarts", async ({ page }) => {
+  await desktop(page);
+  const root = page.locator(".updates-page");
+  const choose = root.getByRole("button", { name: "Choose Updates" });
+  const url = "/command-inbox-projects-e2e.html?fullShell=1&path=/updates&updates=ssh-";
+  await page.goto(url + "idle");
+  await choose.click();
+  await expect(root.getByRole("button", { name: "Review Selected (1)" })).toBeEnabled();
+  await expect(root.getByText("SSH restarts require all sessions to finish, including idle sessions.")).toHaveCount(2);
+  await page.goto(url + "stopped");
+  await choose.click();
+  await expect(root.getByRole("checkbox", { name: "Managed SSH Runner on Build Lab" })).toBeChecked();
+  await expect(root.getByRole("checkbox", { name: "Wollipog", exact: true })).toBeChecked();
+  await expect(root.getByRole("button", { name: "Review Selected (3)" })).toBeEnabled();
+});
+
 for (const state of ["Skipped", "Verified"]) {
   test("checking builds after restart selects a changed SSH digest previously " + state, async ({ page }) => {
     await desktop(page, true);

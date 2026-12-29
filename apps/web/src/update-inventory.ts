@@ -53,8 +53,8 @@ export function machineUpdates(machine: MachineListEntry, connected: boolean, ac
   // Machine access. Antigravity setup is also available to scoped Machine managers.
   const canRediscover = manageable && admin;
   const old = runnerOutdated(runner?.protocolVersion);
-  // Even parked sessions block the SSH lifecycle. They do not hold an active
-  // provider process, so harness-only updates remain available.
+  // Idle SSH sessions block restarts even without a resident provider.
+  // In that case harness-only updates remain available.
   const idleSSH = !!box && idle;
   const runnerBlock = bundled ? "Included with the desktop app." : !box ? "Managed externally. Use the original installer."
     : !canRediscover ? online ? "Check the SSH connection and admin access." : "Machine offline."

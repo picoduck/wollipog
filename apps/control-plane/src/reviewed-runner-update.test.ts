@@ -9,7 +9,7 @@ import { registerReviewedRunnerUpdate } from "./reviewed-runner-update.js";
 test("SSH review cannot install, and install revalidates the exact artifact, permission and hidden work after lookup", async t => {
   const app = Fastify();
   t.after(() => app.close());
-  let busy = false;
+  let hiddenStatus = "stopped";
   let canManage = true;
   let principal = { userId: "owner", organizationId: PERSONAL_ORGANIZATION_ID, role: "owner" } as HumanPrincipal;
   let duringLookup = () => {};
@@ -27,7 +27,7 @@ test("SSH review cannot install, and install revalidates the exact artifact, per
       boxHasPendingLegacyDataAdoption: () => false,
       getRunner: () => ({ status: "online", version: "1.0", protocolVersion: 150 }),
       listSessions: ({ includeArchived }: { includeArchived: boolean }) =>
-        busy && includeArchived ? [{ runnerId, status: "running", title: "hidden" }] : [],
+        includeArchived ? [{ runnerId, status: hiddenStatus, title: "hidden" }] : [],
     } as unknown as ControlPlaneDb,
     requestHuman: () => principal,
     orchestrator: {
@@ -56,11 +56,14 @@ test("SSH review cannot install, and install revalidates the exact artifact, per
   canManage = true;
   duringLookup = () => { principal = { ...principal, userId: "someone-else" }; };
   assert.equal((await send("install", target)).statusCode, 403);
-  duringLookup = () => { busy = true; };
-  const conflict = await send("install", target);
-  assert.equal(conflict.statusCode, 409);
-  assert.doesNotMatch(conflict.body, /hidden/);
-  busy = false;
+  for (const status of ["idle", "running"]) {
+    duringLookup = () => { hiddenStatus = status; };
+    const conflict = await send("install", target);
+    assert.equal(conflict.statusCode, 409);
+    assert.doesNotMatch(conflict.body, /hidden/);
+    assert.equal((await send("review")).statusCode, 409);
+    hiddenStatus = "stopped";
+  }
   duringLookup = () => { pendingInstallations.add(runnerId); };
   assert.equal((await send("install", target)).statusCode, 409);
   pendingInstallations.clear();

@@ -93,8 +93,9 @@ function useInventorySnapshot(desktop: DesktopUpdateSetting, connected: boolean,
   }, [local, runners.size, inventory]);
   const machines = useMemo(() => {
     if (!inventory) return [];
-    // Parked and resident conversations are both idle. Capacity reports count resident processes
-    // even when the viewer can't see their sessions. Older runners may omit that signal entirely.
+    // parkedSessions includes stopped, resumable history. Only session status
+    // identifies idle work. The server checks hidden sessions before restarts.
+    // Resident processes also block harness installs, even for hidden sessions.
     const working = new Set<string>();
     const idle = new Set<string>();
     for (const session of sessions.values()) {
@@ -106,7 +107,7 @@ function useInventorySnapshot(desktop: DesktopUpdateSetting, connected: boolean,
       const resident = capacity?.dimensions?.residentProcessUnits.used ?? capacity?.usedUnits;
       const active = working.has(machine.runnerId) || (resident === undefined ? idle.has(machine.runnerId) : resident > 0);
       return inventory.machineUpdates(machine, connected, active, local && machine.runnerId === bundled, admin, checks,
-        idle.has(machine.runnerId) || (capacity?.dimensions?.parkedSessions ?? 0) > 0);
+        idle.has(machine.runnerId));
     });
   }, [runners, boxes, sessions, connected, bundled, local, admin, inventory, checks]);
   // The shell owns its local server and runner. Neither gets a second vote in the count.

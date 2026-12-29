@@ -1740,7 +1740,7 @@ function snapshot(): UiSnapshotMessage {
         : OFFLINE_MACHINE ? [runner, { ...structuredClone(runner), runnerId: "runner-3", hostname: "build-02",
           displayName: "Build Server 02", status: "offline" as const, providerLogins: undefined }]
           : [runner],
-    boxes: ["bulk", "runner-only"].includes(FIXTURE_QUERY.get("updates") ?? "") ? [{
+    boxes: ["bulk", "runner-only", "ssh-idle", "ssh-stopped"].includes(FIXTURE_QUERY.get("updates") ?? "") ? [{
       boxId: "box-studio", sshTarget: "test@example.test", runnerId: "studio-2", status: "online",
       lastError: null, createdAt: 1, deployedVersion: "a".repeat(16),
     }] : REMOTE_MACHINE ? [{
@@ -1750,7 +1750,10 @@ function snapshot(): UiSnapshotMessage {
     ...(LEGACY_WORKSPACES || SHELL_PROJECTS_MODE === "unsupported" ? {} : { projects: structuredClone(model.projects) }),
     sessions: ["parked", "resident"].includes(FIXTURE_QUERY.get("updates") ?? "")
       ? [{ ...structuredClone(model.sessions[0]!), runnerId: "studio-1", status: "idle" }]
-      : structuredClone([...model.sessions.filter((candidate) => !candidate.archived), ...formerPodMember]),
+      : ["ssh-idle", "ssh-stopped"].includes(FIXTURE_QUERY.get("updates") ?? "")
+        ? [{ ...structuredClone(model.sessions[0]!), runnerId: "studio-2",
+          status: FIXTURE_QUERY.get("updates") === "ssh-idle" ? "idle" : "stopped", pendingApproval: null }]
+        : structuredClone([...model.sessions.filter((candidate) => !candidate.archived), ...formerPodMember]),
     ...(ROW_COLUMNS ? { reminders: [rowColumnsReminder()] } : {}),
   };
 }

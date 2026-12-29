@@ -14,8 +14,9 @@ export function updateMachines(base: RunnerView, mode: string | null): RunnerVie
   const studio: RunnerView = { ...base, runnerId: "studio-1", version: "0.29.0", displayName: "Design Studio",
     canManage: true, agentsRefreshed: true, agents: [codex] };
   if (mode === "runner-only") return [{ ...studio, runnerId: "studio-2", displayName: "Build Lab", agents: [] }];
-  if (mode === "parked" || mode === "resident") {
-    const used = mode === "parked" ? 0 : 1;
+  const ssh = mode === "ssh-idle" || mode === "ssh-stopped";
+  if (mode === "parked" || mode === "resident" || ssh) {
+    const used = mode === "resident" ? 1 : 0;
     studio.capacity = {
       configuredUnits: 4, usedUnits: used, revision: 1, authority: "control_plane",
       dimensions: {
@@ -25,7 +26,7 @@ export function updateMachines(base: RunnerView, mode: string | null): RunnerVie
         parkedSessions: 1 - used, idleProcessPolicy: "retain",
       },
     };
-    return [studio];
+    return [ssh ? { ...studio, runnerId: "studio-2", displayName: "Build Lab" } : studio];
   }
   if (current) return [studio];
   if (mode === "bulk") {
