@@ -3243,13 +3243,12 @@ scroll to trigger it (#313).
 - A decision is never a toast. When the desktop app holds a quit because sessions are still working,
   it asks with the Quit Wollipog confirmation (§7.4): the working sessions as detail rows, Keep Open
   (the cancel, initial focus), Show Sessions and Quit Anyway. A desktop update held for the same
-  reason asks with Restart to Install Update, wherever the install started (the update toast or
+  reason asks with Restart to Install Update, wherever the install started (Updates or
   Settings › About): the working sessions as detail rows, Install Later (the cancel, initial focus)
   and Restart Anyway. Install Later leaves the update on offer in Settings › About.
-- A desktop update is an info toast: "Wollipog 0.29.0 is ready to install." (or "…is available."
-  when it installs from the release page), a detail line saying it can be installed later from
-  Settings, a What's New link, and one action, Install and Restart or Open Release Page. Dismissing it
-  is "later".
+- Routine releases appear as a neutral count beside Updates, near Settings and in the phone’s
+  More sheet. Keep Updates accessible at zero. Compatibility warnings remain independent.
+  Updates and Settings › About offer Install and Restart or Open Release Page.
 - A link the desktop app could not open says so and gives the URL instead of the shell's error: an
   error toast "Couldn't open the link in your browser." or, for a link the policy blocks, a warning
   toast "Wollipog only opens web links in your browser.", each with the URL as a mono detail line and

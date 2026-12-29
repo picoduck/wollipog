@@ -20,6 +20,7 @@ const DESTINATIONS = [
   { path: "/archived", title: "Archived Sessions", description: true, max: 960 },
   // API Usage and Subscriptions are header tabs (#3010).
   { path: "/usage", title: "Usage and Cost", description: true, tabs: true, max: 1200 },
+  { path: "/updates", title: "Updates", max: 1200 },
   { path: "/settings", title: "Settings", description: true },
 ] as const;
 
@@ -53,6 +54,38 @@ for (const width of [1440, 390]) {
       await page.getByRole("button", { name: "Back to Sessions", exact: true }).click();
       await expect(page.getByRole("navigation", { name: "Primary Navigation" }).getByRole("link", { name: "Sessions", exact: true })).toHaveAttribute("aria-current", "page");
     }
+  });
+}
+
+for (const width of [1440, 1920]) {
+  test(`Updates keeps the common title edge while loading, loaded and failed at ${width}px`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 900 });
+    const module = "**/src/components/UpdatesView.tsx*";
+    let release!: () => void;
+    const pending = new Promise<void>((resolve) => { release = resolve; });
+    await page.route(module, async (route) => {
+      await pending;
+      await route.continue();
+    }, { times: 1 });
+    await page.goto(shell("/updates"), { waitUntil: "domcontentloaded" });
+    const title = page.locator("#page-title");
+    const checkEdge = async () => {
+      await expect(title).toHaveText("Updates");
+      const rail = (await page.locator(".app-rail").boundingBox())!;
+      expect((await title.boundingBox())!.x).toBe(rail.x + rail.width + 24);
+    };
+    try {
+      await expect(page.locator("[data-route-loading] #page-title")).toBeVisible();
+      await checkEdge();
+    } finally {
+      release();
+    }
+    await expect(page.locator(".updates-page")).toBeVisible();
+    await checkEdge();
+    await page.route(module, (route) => route.abort());
+    await page.reload();
+    await expect(page.getByRole("alert").filter({ hasText: "Updates Couldn't Be Shown" })).toBeVisible();
+    await checkEdge();
   });
 }
 

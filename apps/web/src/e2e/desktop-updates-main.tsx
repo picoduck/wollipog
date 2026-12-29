@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { FeedbackProvider } from "../components/FeedbackProvider.js";
+import { DesktopUpdates } from "../components/AboutSettingsPanel.js";
 import { DesktopUpdateNotifier } from "../components/DesktopUpdateNotifier.js";
 import { DesktopExternalLinkRouter, EXTERNAL_URL_POLICY_ERROR_PREFIX, type ExternalLinkDesktop } from "../components/DesktopExternalLinkRouter.js";
 import { createCloseGuardLinks, type CloseGuardSession } from "../desktop-close-guard.js";
@@ -14,11 +15,11 @@ import { createApiClient } from "../api.js";
 import "../styles.css";
 
 /**
- * The desktop update toast, the held-update confirmation and the link-error toasts (#1975, #1682) in
+ * The desktop update inventory, the held-update confirmation and the link-error toasts (#1975, #1682) in
  * a real browser, through the real `FeedbackProvider`, with a fake desktop runtime in place of the
  * Tauri shell, which CI cannot screenshot. Nothing here reaches a real updater or browser.
  *
- * `?state=in-place` (the default) announces 0.29.0 with Install and Restart; installing it is held
+ * `?state=in-place` (the default) shows 0.29.0 with Install and Restart; installing it is held
  * for two working sessions the local instance knows, and a confirmed install is recorded and never
  * finishes, as a restart would not. `?state=release-page` is a package-manager install, pointed at
  * the release page. `?state=link-failure` clicks a link the system browser refuses, and
@@ -70,7 +71,7 @@ function AboutFrame({ update }: { update: DesktopUpdateSetting | undefined }) {
     <InstancesContextProvider value={SPLIT_ORIGIN_INSTANCES}>
       <ApiProvider client={api}>
         <main className="settings-panel" style={{ margin: "24px auto", padding: 16 }}>
-          <AboutPanel update={update} />
+          <AboutPanel update={update} onUpdates={() => location.assign("/updates")} />
         </main>
       </ApiProvider>
     </InstancesContextProvider>
@@ -94,6 +95,10 @@ function AboutStatesHarness({ record }: { record: (action: string) => void }) {
 function AboutHeldHarness({ desktop, links }: { desktop: DesktopUpdateRuntime; links: ReturnType<typeof createCloseGuardLinks> }) {
   const update = useDesktopUpdateSetting(desktop, links);
   return <AboutFrame update={update} />;
+}
+function InventoryDesktop({ desktop, links }: { desktop: DesktopUpdateRuntime; links: ReturnType<typeof createCloseGuardLinks> }) {
+  const update = useDesktopUpdateSetting(desktop, links);
+  return <main className="page wide updates-page"><DesktopUpdates update={update} title="Desktop App" /></main>;
 }
 const LINK_STATES: readonly State[] = ["link-failure", "link-policy", "link-long"];
 
@@ -135,7 +140,7 @@ function ChannelSettingsHarness() {
     request: async () => new Response(JSON.stringify({ appVersion: "0.29.1" }), { headers: { "content-type": "application/json" } }),
   }));
   const update = useDesktopUpdateSetting(desktop);
-  return <ApiProvider client={api}><main style={{ maxWidth: 800, margin: "24px auto", padding: 16 }}><AboutPanel update={update} /></main></ApiProvider>;
+  return <ApiProvider client={api}><main style={{ maxWidth: 800, margin: "24px auto", padding: 16 }}><AboutPanel update={update} onUpdates={() => location.assign("/updates")} /></main></ApiProvider>;
 }
 
 function Harness() {
@@ -222,13 +227,12 @@ function Harness() {
       {state === "about" && <AboutStatesHarness record={(action) => setActions((list) => [...list, action])} />}
       {state === "about-held" && <AboutHeldHarness desktop={updates} links={sessions} />}
       <DesktopExternalLinkRouter desktop={links} />
-      {/* About's states leave the toast out, so its buttons are the only ones on the page. */}
+      {(state === "in-place" || state === "release-page") && <InventoryDesktop desktop={updates} links={sessions} />}
       {!ABOUT_STATES.includes(state) && (
         <DesktopUpdateNotifier
           desktop={updates}
           firstCheckDelayMs={0}
           recheckIntervalMs={60 * 60 * 1000}
-          links={sessions}
         />
       )}
       {/* Clicked by the page, never shown; the records are read by the spec. */}

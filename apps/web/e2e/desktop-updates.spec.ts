@@ -3,7 +3,7 @@ import { dialogMotionSettled } from "./dialog-motion.js";
 import { expectGeometry } from "./geometry-margins.js";
 
 /**
- * #1975 (and #1682's browser coverage): the desktop update toast in both install modes, the held-update
+ * #1975 (and #1682's browser coverage): the desktop update inventory in both install modes, the held-update
  * confirmation, and the two link-error toasts, through the real FeedbackProvider with a fake desktop
  * runtime (docs/design-system.md §7.4, §7.5, §13.1).
  *
@@ -90,21 +90,11 @@ for (const { width, height, phone } of [
     test.describe(`${width}px ${theme}`, () => {
       test.use({ viewport: { width, height }, ...(phone ? { hasTouch: true, isMobile: true } : {}) });
 
-      test("the update toast offers Install and Restart, with What's New, and holds the install as a confirmation", async ({ page }) => {
+      test("discovery is quiet and an explicit install confirms interruption", async ({ page }) => {
         await page.goto(`/desktop-updates-e2e.html?state=in-place&theme=${theme}`);
-        const toast = page.locator(".toast");
-        await expect(toast).toHaveCount(1);
-        await expect(toast).toHaveClass(/t-info/);
-        await expect(toast.locator(".toast-message")).toHaveText("Wollipog 0.29.0 is ready to install.");
-        await expect(toast.locator(".toast-detail")).toHaveText("Restarting takes a few seconds. You can also install it later from Settings.");
-        await expect(toast.getByRole("link", { name: "What's New" })).toHaveAttribute("href", "https://github.com/picoduck/wollipog/releases/tag/v0.29.0");
-        await expect(toast.getByRole("button")).toHaveText(["Install and Restart", ""]);
-        await expectFullyVisible(toast, toast.locator(".toast-message"));
-        await expectFullyVisible(toast, toast.locator(".toast-detail"));
-        await expectPlacement(page, phone);
-        await expectKeyboardOrder(page, toast, ["What's New", "Install and Restart", "Dismiss Notification"]);
-
-        await toast.getByRole("button", { name: "Install and Restart" }).click();
+        await expect(page.getByRole("button", { name: "Release Notes" })).toBeVisible();
+        await expect(page.locator(".toast, [role=dialog]")).toHaveCount(0);
+        await page.getByRole("button", { name: "Install and Restart" }).click();
         const dialog = page.getByRole("dialog", { name: "Restart to Install Update" });
         await expect(dialog).toBeVisible();
         await dialogMotionSettled(page);
@@ -146,18 +136,11 @@ for (const { width, height, phone } of [
         await expect(restart).toHaveText("Restart Anyway");
       });
 
-      test("the release-page toast offers Open Release Page and nothing that restarts", async ({ page }) => {
+      test("a package update only opens a release page on request", async ({ page }) => {
         await page.goto(`/desktop-updates-e2e.html?state=release-page&theme=${theme}`);
-        const toast = page.locator(".toast");
-        await expect(toast).toHaveCount(1);
-        await expect(toast).toHaveClass(/t-info/);
-        await expect(toast.locator(".toast-message")).toHaveText("Wollipog 0.29.0 is available.");
-        await expect(toast.locator(".toast-detail")).toHaveText("You can also open it later from Settings.");
-        await expect(toast.getByRole("button")).toHaveText(["Open Release Page", ""]);
-        await expectFullyVisible(toast, toast.locator(".toast-message"));
-        await expectPlacement(page, phone);
-        await expectKeyboardOrder(page, toast, ["What's New", "Open Release Page", "Dismiss Notification"]);
-        await toast.getByRole("button", { name: "Open Release Page" }).click();
+        await expect(page.getByRole("button", { name: "Open Release Page" })).toBeVisible();
+        await expect(page.locator(".toast, [role=dialog]")).toHaveCount(0);
+        await page.getByRole("button", { name: "Open Release Page" }).click();
         await expect(page.getByTestId("opened")).toHaveText("https://github.com/picoduck/wollipog/releases/tag/v0.29.0");
         await expect(page.getByTestId("installs")).toHaveText("");
       });

@@ -17,8 +17,8 @@ of `claude`, `codex`, `agy`, and `pi`) to mark installed versions as pinned and 
 notifications for those harnesses. Wollipog never changes a running Agent Harness executable; after an external upgrade,
 restart idle sessions and rediscover.
 Machine settings labels a pinned installation and a policy-suppressed release check separately. A
-failed check establishes no current release status. After resolving the check failure, an
-organization owner or admin can rediscover the reported installation from Connections with
+failed check establishes no current release status. After resolving the check failure, an owner or
+admin of the personal organization can rediscover the installation from Connections with
 **Rediscover Agents** in the Machine's ⋯ menu. It works on native and SSH Machines, reads installed
 versions and models again, and does not restart the runner or interrupt sessions. An unavailable
 integration shows its availability reason separately from release status, since an upgrade may be the
@@ -55,9 +55,13 @@ but every box keeps whatever binary was last `scp`'d to `~/.agent-manager/agent-
 
 ## Ordinary Harness Releases
 
-From protocol 443, open **Connections** and select the Machine. One dismissible notice
-summarizes newly published releases. Dismissal applies to that browser, Machine, installation
-and release. Open **Agents** or **Google Antigravity** for details and **Check Again**.
+Open **Updates** beside Settings (under **More** on phones) to see Wollipog and the
+current instance’s Machines. The count includes actionable updates. A published release
+alone does not make a harness eligible. For owners and admins of the personal organization,
+**Check for Updates** requests discovery on manageable online Machines. Other Machine
+managers can check Google Antigravity where supported. Results arrive as Machines report back.
+From protocol 443, open **Connections** and select the Machine, then open **Agents**
+or **Google Antigravity** for details and **Check Again**.
 Discovery normally runs every five minutes. Antigravity reuses a recent Google check for
 30 minutes on automatic refresh. A manual check requests fresh metadata. Only a person with
 management access can start an update. Confirm the Machine, launcher path, source and version.
@@ -125,13 +129,13 @@ rediscover before use.
 
 ## Operator-Approved Harness Releases
 
-Connections lists new harness releases under each online Machine. Dismissal on this browser
-leaves the evidence in **Agents**. Open the installation for **Release Details** and **Check
-Again**. A check requests discovery on that runner, including an SSH-connected runner. Wait for
+**Updates** groups harness releases by Machine. Choose **View Machine** and open the
+installation under **Agents** for **Release Details** and **Check Again**. A check requests
+discovery on that runner, including an SSH-connected runner. Wait for
 **Last Checked** to change. An npm publication alone does not authorize installation.
 
-From protocol 438, an organization owner or admin with Machine management access can use
-**Update** for an explicitly managed Claude Code or Codex release. This is an offline,
+From protocol 438, an owner or admin of the personal organization with Machine management
+access can use **Update** for an explicitly managed Claude Code or Codex release. This is an offline,
 staged-release manager. It needs no registry credentials, shell, sudo or package-manager command.
 It does not take ownership of a vendor's installation. To opt in on a native POSIX runner,
 including a remote runner, the operator must first do the following.

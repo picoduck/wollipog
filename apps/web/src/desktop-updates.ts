@@ -97,15 +97,6 @@ export function openReleasePage(url: string, desktop: DesktopUpdateRuntime = run
   return desktop.invoke<void>("open_external_url", { url });
 }
 
-export function availableUpdateMessage(version: string): string {
-  return `Wollipog ${version} is available.`;
-}
-
-/** The update toast's sentence: an in-place install is ready now, a package install is only out. */
-export function updateToastMessage(version: string, install: DesktopUpdateInstall): string {
-  return install.mode === "inPlace" ? `Wollipog ${version} is ready to install.` : availableUpdateMessage(version);
-}
-
 /**
  * The held-update confirmation's body. Same rule as the close confirmation's: a count of 0 is the
  * shell saying it could not check, and never becomes an invented number.
@@ -134,7 +125,7 @@ export interface HeldUpdateRequest {
 
 /**
  * Ask whether to restart over running work (#1975, docs/design-system.md §7.4). The one confirmation
- * both the update toast and Settings › About open, so the decision has one title and one set of
+ * both Updates and Settings › About open, so the decision has one title and one set of
  * buttons wherever it starts.
  *
  * The working sessions are named the way the quit confirmation names them (#1965): the shell sends

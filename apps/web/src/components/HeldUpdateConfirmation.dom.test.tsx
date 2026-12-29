@@ -18,14 +18,14 @@ import {
   type DesktopUpdateStatus,
 } from "../desktop-updates.js";
 import { assertNoDomNode } from "../dom-test-assertions.js";
-import { DesktopUpdateNotifier } from "./DesktopUpdateNotifier.js";
+import { DesktopUpdates } from "./AboutSettingsPanel.js";
 import { FeedbackProvider } from "./FeedbackProvider.js";
 import { AboutPanel } from "./SettingsView.js";
 
 /**
  * #1975: installing a desktop update over running work is one decision, asked by one confirmation,
  * wherever the install starts. These mount the real FeedbackProvider with a fake shell, and start the
- * install from both surfaces that can: the update toast and Settings › About.
+ * install from both surfaces that can: Updates and Settings › About.
  */
 
 const domWindow = new Window({ url: "http://localhost/settings/about" });
@@ -123,8 +123,9 @@ const transport: ApiTransport = {
   },
 };
 
-function Settings({ s }: { s: Shell }) {
+function Settings({ s, inventory }: { s: Shell; inventory?: boolean }) {
   const update = useDesktopUpdateSetting(s.desktop, s.links);
+  if (inventory) return <div data-inventory><DesktopUpdates update={update} title="Desktop App" /></div>;
   return <ApiProvider client={createApiClient(transport)}><AboutPanel update={update} /></ApiProvider>;
 }
 
@@ -140,12 +141,12 @@ async function mount(children: React.ReactNode) {
 const dialog = () => document.querySelector<HTMLElement>('[role="dialog"]');
 const footButtons = () => [...document.querySelectorAll<HTMLButtonElement>(".modal-foot > button")];
 const footButton = (label: string) => footButtons().find((candidate) => candidate.textContent === label);
-const installButton = (from: "toast" | "settings") => [...document.querySelectorAll<HTMLButtonElement>("button")]
-  .find((candidate) => candidate.textContent === "Install and Restart" && (from === "toast") === Boolean(candidate.closest(".toast")));
+const installButton = (from: "updates" | "settings") => [...document.querySelectorAll<HTMLButtonElement>("button")]
+  .find((candidate) => candidate.textContent === "Install and Restart" && (from === "updates") === Boolean(candidate.closest("[data-inventory]")));
 const rowTitles = () => [...document.querySelectorAll(".confirmation-rows .row-title")].map((row) => row.textContent);
 
 /** Start the install from the named surface, and wait for what the shell answers. */
-async function startInstall(from: "toast" | "settings") {
+async function startInstall(from: "updates" | "settings") {
   await until(`the ${from}'s Install and Restart`, () => installButton(from));
   await act(async () => { installButton(from)!.click(); });
   await until("the held-update dialog", dialog);
@@ -166,11 +167,11 @@ function assertTheHeldUpdateDialog() {
   assert.equal(document.querySelectorAll(".toast.t-danger").length, 0, "a decision is never an error toast (§13.1)");
 }
 
-for (const from of ["toast", "settings"] as const) {
+for (const from of ["updates", "settings"] as const) {
   test(`a held install from the ${from} opens Restart to Install Update, on Install Later`, async () => {
     const s = shell();
-    await mount(from === "toast"
-      ? <DesktopUpdateNotifier desktop={s.desktop} links={s.links} firstCheckDelayMs={0} recheckIntervalMs={60_000} />
+    await mount(from === "updates"
+      ? <Settings s={s} inventory />
       : <Settings s={s} />);
     await startInstall(from);
     assert.deepEqual(s.installs, [false], "the first request is never a confirmation");
@@ -179,8 +180,8 @@ for (const from of ["toast", "settings"] as const) {
 
   test(`from the ${from}, Restart Anyway sends one confirmed install and stays busy on its label`, async () => {
     const s = shell();
-    await mount(from === "toast"
-      ? <DesktopUpdateNotifier desktop={s.desktop} links={s.links} firstCheckDelayMs={0} recheckIntervalMs={60_000} />
+    await mount(from === "updates"
+      ? <Settings s={s} inventory />
       : <Settings s={s} />);
     await startInstall(from);
     const restart = footButton("Restart Anyway")!;
@@ -196,7 +197,7 @@ for (const from of ["toast", "settings"] as const) {
   test(`from the ${from}, Install Later and Escape send nothing and leave the update on offer`, async () => {
     const s = shell();
     await mount(<>
-      {from === "toast" && <DesktopUpdateNotifier desktop={s.desktop} links={s.links} firstCheckDelayMs={0} recheckIntervalMs={60_000} />}
+      {from === "updates" && <Settings s={s} inventory />}
       <Settings s={s} />
     </>);
     await startInstall(from);
@@ -244,22 +245,6 @@ test("a confirmed install that fails stays in the dialog, to try again or instal
   await act(async () => { footButton("Install Later")!.click(); });
   await settle();
   assertNoDomNode(dialog());
-});
-
-test("the update toast is information with a What's New link and exactly one action", async () => {
-  const s = shell();
-  await mount(<DesktopUpdateNotifier desktop={s.desktop} links={s.links} firstCheckDelayMs={0} recheckIntervalMs={60_000} />);
-  await until("the update toast", () => document.querySelector(".toast"));
-  const toast = document.querySelector<HTMLElement>(".toast")!;
-  assert.ok(toast.classList.contains("t-info"));
-  assert.equal(toast.querySelector(".toast-message")?.textContent, "Wollipog 0.29.0 is ready to install.");
-  assert.equal(toast.querySelector(".toast-detail")?.textContent,
-    "Restarting takes a few seconds. You can also install it later from Settings.");
-  const link = toast.querySelector<HTMLAnchorElement>("a.toast-link")!;
-  assert.equal(link.textContent, "What's New");
-  assert.equal(link.getAttribute("href"), RELEASE_URL);
-  assert.deepEqual([...toast.querySelectorAll("button")].map((candidate) => candidate.textContent || candidate.getAttribute("aria-label")),
-    ["Install and Restart", "Dismiss Notification"]);
 });
 
 test("the held-update body counts one session, and never invents a count", () => {
