@@ -2961,15 +2961,15 @@ CREATE TABLE IF NOT EXISTS usage_session_state (
   FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
 );
 
--- Every suggested follow-up counted into a session's totals (#5539), by the time it was spent. Its marked
+-- Every suggested follow-up counted into a session's totals (#5539), by the id its runner gave it. Its marked
 -- event is its only record: a snapshot never includes it, and a history read again counts it once.
 CREATE TABLE IF NOT EXISTS usage_session_suggestions (
   session_id    TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
-  spent_at      INTEGER NOT NULL,
+  suggestion_id TEXT NOT NULL,
   input_tokens  INTEGER NOT NULL,
   output_tokens INTEGER NOT NULL,
   cost_picousd  INTEGER NOT NULL,
-  PRIMARY KEY (session_id, spent_at)
+  PRIMARY KEY (session_id, suggestion_id)
 ) WITHOUT ROWID;
 
 -- Rate-priced usage ingested per snapshot pricing key (#3111). A runner snapshot's cumulative
@@ -18009,6 +18009,7 @@ export class ControlPlaneDb {
     }
     // Coverage says what a snapshot already counted, which is never a suggested follow-up (#5539).
     const suggestion = payload.kind === "token_usage" ? payload.promptSuggestion : undefined;
+    const suggestionId = String(suggestion?.id).slice(0, 128);
     const spentAt = Number.isSafeInteger(suggestion?.at) ? Math.min(occurredAt, Math.max(0, suggestion!.at)) : occurredAt;
     if (source) {
       let state = this.stmt(
@@ -18074,7 +18075,7 @@ export class ControlPlaneDb {
       }
     }
     if (payload.kind === "token_usage" && (!payload.parentToolUseId || payload.independentUsage === true) &&
-      payload.liveUsage !== "provisional" && !(suggestion && this.suggestionCounted(sessionId, spentAt)) &&
+      payload.liveUsage !== "provisional" && !(suggestion && this.suggestionCounted(sessionId, suggestionId)) &&
       !(closesLiveUsage && !payload.accountingIncomplete && payload.costUsd === undefined && !payload.inputTokens &&
         !payload.outputTokens && !payload.cachedInputTokens && !payload.cacheCreationInputTokens)) {
       const sessionDimensions = this.usageDimensions(sessionId);
@@ -18122,7 +18123,7 @@ export class ControlPlaneDb {
         unpricedRecords: counted && priced.costSource === "unpriced" && !suggestion ? 1 : 0,
       }, occurredAt, true, dimensions, spentAt);
       if (suggestion) this.stmt("INSERT INTO usage_session_suggestions VALUES (?, ?, ?, ?, ?)")
-        .run(sessionId, spentAt, inputTokens, outputTokens, cost.microusd * 1_000_000 + cost.remainderPicousd);
+        .run(sessionId, suggestionId, inputTokens, outputTokens, cost.microusd * 1_000_000 + cost.remainderPicousd);
       const ratePriced = ratePricedUsageRecord(payload);
       if (ratePriced) this.countRatePricedUsageInTransaction(sessionId, ratePriced, occurredAt);
       if (eventId !== undefined && dimensions?.driver === "claude-code" && counted && priced.costSource === "providerReported") {
@@ -18170,8 +18171,14 @@ export class ControlPlaneDb {
     }
   }
 
-  private suggestionCounted(sessionId: string, spentAt: number): boolean {
-    return this.stmt("SELECT 1 FROM usage_session_suggestions WHERE session_id=? AND spent_at=?").get(sessionId, spentAt) !== undefined;
+  private suggestionCounted(sessionId: string, suggestionId: string): boolean {
+    return this.stmt("SELECT 1 FROM usage_session_suggestions WHERE session_id=? AND suggestion_id=?").get(sessionId, suggestionId) !== undefined;
+  }
+
+  /** The price a runner is told: the whole cost, and the part suggested follow-ups make up (#5539). */
+  acknowledgedSessionCost(sessionId: string): { costUsd: number; promptSuggestionCostUsd?: number } {
+    const promptSuggestionCostUsd = this.sessionSuggestionUsage(sessionId).costUsd;
+    return { costUsd: this.sessionCostUsd(sessionId), ...(promptSuggestionCostUsd > 0 ? { promptSuggestionCostUsd } : {}) };
   }
 
   /** What suggested follow-ups added to a session's totals (#5539). */

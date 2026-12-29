@@ -7008,8 +7008,9 @@ export type SessionEventPayload =
        * it changes no turn's figures or context use, and never by itself pauses a session or raises a
        * card. The runner reports it when the next turn starts or the session ends, so `at` says when it
        * was spent. This event is the only record of it: no snapshot total includes it, and the control
-       * plane counts each `at` of a session once, however often it reads the history. */
-      promptSuggestion?: { at: number };
+       * plane counts each `id` of a session once, however often it reads the history. `at` is a clock's
+       * time, which can repeat or step back, so it never tells two apart. */
+      promptSuggestion?: { id: string; at: number };
       /** Request-level pricing coordinates; token deltas alone cannot identify a context tier. */
       pricingContext?: { requestInputTokens?: number; serviceTier?: string };
       /** The spawning agent/task tool when this usage belongs to a subagent (v31+). */

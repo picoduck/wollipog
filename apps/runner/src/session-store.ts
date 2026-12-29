@@ -303,7 +303,7 @@ export interface SessionMeta {
   promptSuggestions?: boolean;
   /** #5539: what suggestions cost since the last turn, reported when the next one starts or the session
    * ends, so a suggestion never raises a budget card on an idle session. `at` is when it was spent. */
-  promptSuggestionUsage?: Array<PromptSuggestionUsage & { at: number }>;
+  promptSuggestionUsage?: Array<PromptSuggestionUsage & { id: string; at: number }>;
   /** #5197: a question guidance block reached this session's provider conversation, so a resumed or
    * handed-off conversation without a block is told the earlier one no longer applies. */
   questionGuidanceDelivered?: boolean;

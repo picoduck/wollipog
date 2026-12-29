@@ -354,7 +354,7 @@ The request needs protocol 448 on both ends:
    watch is still active. The control plane's 5-second sweep notices that they have ended.
 3. Whatever withdraws a suggestion also aborts a request in progress. A late answer is dropped.
 
-A request's usage is a `token_usage` event marked `promptSuggestion: {at}`, the time it was spent. It
+A request's usage is a `token_usage` event marked `promptSuggestion: {id, at}`: its own id and the time it was spent. It
 counts toward the session's, the person's and the campaign's totals and nothing else: context use, turn
 counts and last-turn figures ignore it, and it never pauses a session or raises a card, even without a
 rate. The runner stores it with the session and reports it when the next turn starts or the session ends,

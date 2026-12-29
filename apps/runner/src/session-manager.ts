@@ -15324,16 +15324,16 @@ export class SessionManager {
   private recordSuggestionUsage(sessionId: string, usage: PromptSuggestionUsage): void {
     const meta = this.store.readMeta(sessionId);
     if (!meta) return;
-    this.store.patchMeta(sessionId, { promptSuggestionUsage: [...(meta.promptSuggestionUsage ?? []), { ...usage, at: Date.now() }] });
+    this.store.patchMeta(sessionId, { promptSuggestionUsage: [...(meta.promptSuggestionUsage ?? []), { ...usage, id: randomUUID(), at: Date.now() }] });
     this.store.flush(sessionId);
     if (meta.status !== "idle" && meta.status !== "input_required") this.reportSuggestionUsage(sessionId);
   }
 
   private reportSuggestionUsage(sessionId: string): void {
-    for (const { at, ...usage } of this.store.readMeta(sessionId)?.promptSuggestionUsage ?? []) {
-      // Kept until history holds it. A crash in between repeats the event, which counts once by its `at`.
-      if (!this.emitEvent(sessionId, { kind: "token_usage", ...usage, promptSuggestion: { at } })) return;
-      const rest = this.store.readMeta(sessionId)?.promptSuggestionUsage?.filter((waiting) => waiting.at !== at);
+    for (const { id, at, ...usage } of this.store.readMeta(sessionId)?.promptSuggestionUsage ?? []) {
+      // Kept until history holds it. A crash in between repeats the event, which counts once by its `id`.
+      if (!this.emitEvent(sessionId, { kind: "token_usage", ...usage, promptSuggestion: { id, at } })) return;
+      const rest = this.store.readMeta(sessionId)?.promptSuggestionUsage?.filter((waiting) => waiting.id !== id);
       this.store.patchMeta(sessionId, { promptSuggestionUsage: rest?.length ? rest : undefined });
       this.store.flush(sessionId);
     }

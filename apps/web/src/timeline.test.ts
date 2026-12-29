@@ -1757,7 +1757,7 @@ test("the re-statement count saturates at the control plane's shared spawn-obser
 
 test("a suggested follow-up's usage leaves every turn's figures as they were (#5539)", () => {
   const event = (seq: number, payload: SessionEvent["payload"]): SessionEvent => ({ id: seq, sessionId: "s", seq, ts: seq * 1_000, payload });
-  const suggestion = event(4, { kind: "token_usage", inputTokens: 900, outputTokens: 20, cachedInputTokens: 800, costUsd: 0.5, model: "gpt", promptSuggestion: { at: 3_500 } });
+  const suggestion = event(4, { kind: "token_usage", inputTokens: 900, outputTokens: 20, cachedInputTokens: 800, costUsd: 0.5, model: "gpt", promptSuggestion: { id: "a", at: 3_500 } });
   const turns = [
     event(1, { kind: "user_message", text: "go", images: [] }),
     event(2, { kind: "token_usage", inputTokens: 100, outputTokens: 40, costUsd: 0.02, model: "gpt" }),

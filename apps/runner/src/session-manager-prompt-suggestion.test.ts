@@ -583,15 +583,30 @@ asks("usage waits for the next turn, marked, and changes totals only", async (h)
   assert.deepEqual(h.usage(), [], "nothing reaches an idle session's budgets");
   assert.equal(h.store.readMeta(ID)!.tokensIn, 0);
   const [kept] = h.store.readMeta(ID)!.promptSuggestionUsage!;
-  assert.deepEqual(kept, { ...USAGE, at: kept!.at }, "kept durably until then");
+  assert.deepEqual(kept, { ...USAGE, id: kept!.id, at: kept!.at }, "kept durably until then");
   const at = Date.now() - 86_400_000; // the next turn starts a day later
-  h.store.patchMeta(ID, { promptSuggestionUsage: [{ ...USAGE, at }] });
+  h.store.patchMeta(ID, { promptSuggestionUsage: [{ ...USAGE, id: "a", at }] });
   await h.begin("second");
-  assert.deepEqual(h.usage(), [{ kind: "token_usage", ...USAGE, promptSuggestion: { at } }]);
+  assert.deepEqual(h.usage(), [{ kind: "token_usage", ...USAGE, promptSuggestion: { id: "a", at } }]);
   const meta = h.store.readMeta(ID)!;
   assert.deepEqual([meta.tokensIn, meta.tokensOut, meta.promptSuggestionUsage], [0, 0, undefined], "the control plane adds it to the totals");
   assert.deepEqual([meta.contextTokensUsed, meta.contextWindow, meta.turnCount], [5, 10, 3]);
 }, { contextTokensUsed: 5, contextWindow: 10, turnCount: 3 });
+
+asks("a canceled request that answers in the same instant as the next one is counted beside it", async (h, t) => {
+  await h.finish(); await h.allow();
+  await h.finish("second"); await h.allow();
+  assert.deepEqual(h.asked.map(({ signal }) => signal.aborted), [true, false]);
+  t.mock.method(Date, "now", () => 1_000);
+  h.asked[1]!.answer(answered());
+  h.asked[0]!.answer({ ...answered(), usage: { ...USAGE, inputTokens: 7 } });
+  await h.settled();
+  assert.equal(h.offers().filter(Boolean).length, 1, "only the current one is offered");
+  await h.begin("third");
+  const usage = h.usage() as Array<{ inputTokens: number; promptSuggestion: { id: string; at: number } }>;
+  assert.deepEqual(usage.map(({ inputTokens, promptSuggestion }) => [inputTokens, promptSuggestion.at]), [[USAGE.inputTokens, 1_000], [7, 1_000]]);
+  assert.equal(new Set(usage.map(({ promptSuggestion }) => promptSuggestion.id)).size, 2);
+});
 
 asks("usage of the last suggestion is reported when the session ends, once", async (h) => {
   await h.finish(); await h.allow();
@@ -691,7 +706,7 @@ for (const ratePricedUsage of [[], undefined, null]) {
 }
 
 asks("usage that could not be written to the history is kept and reported later, once", async (h) => {
-  const kept = [{ ...USAGE, at: 7 }, { ...USAGE, at: 8 }];
+  const kept = [{ ...USAGE, id: "a", at: 7 }, { ...USAGE, id: "b", at: 7 }];
   h.store.patchMeta(ID, { promptSuggestionUsage: kept });
   const append = h.store.appendEvent.bind(h.store);
   let written = 0;
@@ -708,6 +723,6 @@ asks("usage that could not be written to the history is kept and reported later,
   try {
     (next as unknown as { reportSuggestionUsage: (id: string) => void }).reportSuggestionUsage(ID);
     assert.equal(reopened.readMeta(ID)!.promptSuggestionUsage, undefined);
-    assert.deepEqual(reopened.readEvents(ID).flatMap(({ payload }) => payload.kind === "token_usage" ? [payload.promptSuggestion] : []), [{ at: 7 }, { at: 8 }]);
+    assert.deepEqual(reopened.readEvents(ID).flatMap(({ payload }) => payload.kind === "token_usage" ? [payload.promptSuggestion] : []), [{ id: "a", at: 7 }, { id: "b", at: 7 }]);
   } finally { next.shutdownAll(); }
 });
