@@ -18845,7 +18845,7 @@ button.review-finding-location {
 }
 /* Beside the mark it describes; TranscriptMinimap keeps it whole inside the reader. Its text can be
    selected, so it takes the pointer, and stays open while the pointer is over it. A swipe over it is
-   relayed to the transcript (useScrollPassThrough), so the browser must not take it. */
+   relayed to the transcript (useScrollPassThrough), so the browser must not take it; a pinch it may. */
 .transcript-minimap-card {
   position: absolute;
   z-index: var(--z-sticky);
@@ -18858,7 +18858,7 @@ button.review-finding-location {
   border-radius: var(--radius-md);
   background: var(--bg-elev);
   box-shadow: var(--elev-2);
-  touch-action: none;
+  touch-action: pinch-zoom;
 }
 /* The gap is part of the card, so the pointer can cross it. */
 .transcript-minimap-card::before {

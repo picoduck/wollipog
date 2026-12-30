@@ -257,6 +257,24 @@ test("a finger's swipe over a preview scrolls the transcript, with text selected
   }
 });
 
+test("a pinch that starts on a preview zooms the page", async ({ page }) => {
+  await open(page);
+  const point = await markPoint(page, 30, 60);
+  await page.mouse.move(point.x, point.y);
+  const card = page.locator(".transcript-minimap-card");
+  await expect(card.locator(".transcript-minimap-reply")).not.toBeEmpty();
+  const box = (await card.boundingBox())!;
+  const client = await page.context().newCDPSession(page);
+  const [x, y] = [box.x + box.width / 2, box.y + box.height / 2];
+  const fingers = (spread: number) => [{ x: x - spread, y, id: 1 }, { x: x + spread, y, id: 2 }];
+  await client.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: fingers(20) });
+  for (let step = 1; step <= 10; step += 1) {
+    await client.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: fingers(20 + step * 10) });
+  }
+  await client.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+  await expect.poll(() => page.evaluate(() => visualViewport!.scale)).toBeGreaterThan(1.5);
+});
+
 test("marks are still drawn in forced colors", async ({ page }) => {
   await page.emulateMedia({ forcedColors: "active" });
   await open(page);
