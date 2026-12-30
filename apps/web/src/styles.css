@@ -18800,7 +18800,7 @@ button.review-finding-location {
    the gutter beside the reading column. It is placed in the reader, outside the scroller, and only
    where that gutter is empty: 56px each side of --chat-max. Marks are 8px apart until the rail would
    leave the reader, then closer. Only transform animates. */
-.transcript-minimap { display: none; }
+.transcript-minimap, .transcript-minimap-card { display: none; }
 @container chat-reading (min-width: 972px) and (min-height: 240px) {
   @media (hover: hover) and (pointer: fine) {
     .transcript-minimap {
@@ -18817,7 +18817,9 @@ button.review-finding-location {
       padding-block: var(--space-3);
       border-radius: var(--radius-sm);
       cursor: pointer;
+      user-select: none;
     }
+    .transcript-minimap-card { display: block; }
   }
 }
 .transcript-minimap-track { position: relative; height: 100%; }
@@ -18841,22 +18843,36 @@ button.review-finding-location {
   .transcript-minimap-mark[data-in-view] { background: CanvasText; }
   .transcript-minimap-mark[data-active] { background: Highlight; }
 }
-/* Beside the mark it describes; TranscriptMinimap keeps it whole inside the reader. It never takes the
-   pointer, so it cannot come between the person and the transcript. */
+/* Beside the mark it describes; TranscriptMinimap keeps it whole inside the reader. Its text can be
+   selected, so it takes the pointer, and stays open while the pointer is over it. */
 .transcript-minimap-card {
   position: absolute;
-  top: var(--space-3);
-  left: calc(100% + var(--space-1));
+  z-index: var(--z-sticky);
+  top: 0;
+  /* The rail's 40px and its own inset, then a gap the same size. */
+  left: calc(40px + 2 * var(--space-1));
   width: 320px;
   padding: var(--space-3);
   border: 1px solid var(--border);
   border-radius: var(--radius-md);
   background: var(--bg-elev);
   box-shadow: var(--elev-2);
-  pointer-events: none;
 }
+/* The gap is part of the card, so the pointer can cross it. */
+.transcript-minimap-card::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  right: 100%;
+  bottom: 0;
+  width: calc(var(--space-1) + 2px);
+}
+/* During a drag that began in the card, so that it selects nothing past the card's edge. */
+body.transcript-minimap-selecting * { user-select: none; }
+body.transcript-minimap-selecting .transcript-minimap-card * { user-select: text; }
+/* Clipped, not hidden: a selection dragged past the edge must not scroll the text along. */
 .transcript-minimap-prompt {
-  overflow: hidden;
+  overflow: clip;
   color: var(--text);
   font: var(--type-body-strong);
   text-overflow: ellipsis;
@@ -18864,7 +18880,7 @@ button.review-finding-location {
 }
 .transcript-minimap-reply {
   display: -webkit-box;
-  overflow: hidden;
+  overflow: clip;
   min-height: 1lh;
   margin-top: var(--space-1);
   color: var(--text-dim);

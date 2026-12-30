@@ -1402,7 +1402,12 @@ session, loaded or not. Messages Wollipog sent get no mark.
   at is `--accent` and full width.
 - **Preview:** pointing at a mark, or focusing the rail, shows a 320px card with the message on one
   line and the turn's final reply on up to three, as plain text. A running turn says "Still Running"
-  and one without a reply says "No Reply". The card never takes the pointer.
+  and one without a reply says "No Reply".
+- **Selecting it:** the card stays open while the pointer is over it, and its text can be selected and
+  copied; nothing in it goes anywhere. A drag past its edge selects no transcript text and does not
+  stop following. While text in it is selected the card stays, unchanged, until a press elsewhere or
+  Escape. Moving right along the rail keeps the preview shown, so the pointer can reach it. A wheel
+  over it scrolls the transcript.
 - **Going there:** a click, Enter or Space pauses following and puts the message in the reader's
   upper third. One that is not loaded replaces the loaded rows with those from it on; earlier and
   later activity then load as the reader nears either end, and Jump to Latest returns.
