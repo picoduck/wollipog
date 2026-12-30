@@ -370,8 +370,8 @@ the session ends first, an event without usage of its own carries it (`promptSug
 gates nothing. An idle session's totals can lag by its last suggestion, and until that is reported no
 further request is made. A session stopped and then restarted has its budgets checked again, with a
 suggestion reported at the stop included. The event is the only record: the runner's own totals, snapshots
-and campaign checkpoints leave it out (`docs/usage-cost-aggregation.md`), and an older control plane
-ignores it.
+and campaign checkpoints leave it out (`docs/usage-cost-aggregation.md`). An older control plane stores
+it without counting it, and the next version that knows suggestions counts it then.
 
 **Codex** uses the experimental `thread/sample` on the session's own app-server, from Codex 0.179.0,
 with the finished turn as `expectedTurnId`, `effort: "low"`, `disableMcp: true` and

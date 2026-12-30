@@ -1,6 +1,9 @@
 /** Suggestions Wollipog asks a provider for itself (#5539): when the control plane says yes, and how
  * the usage they cost counts. */
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import { accrueRatePricedUsage, DEFAULT_ORCHESTRATOR_DEFAULTS, PROMPT_SUGGESTION_USAGE_PARENT, PROTOCOL_VERSION, RUNNER_CAPABILITY_MIN_PROTOCOL,
   type AgentCapabilities, type PromptSuggestionUsageRecord, type SessionConfig, type SessionEventPayload, type SessionSnapshot } from "@wollipog/protocol";
@@ -10,6 +13,7 @@ import { ControlPlaneDb } from "./db.js";
 import { Hub } from "./hub.js";
 import type { HumanPrincipal } from "./identity.js";
 import { resolveOrchestratorCampaignPolicy } from "./orchestrator-settings.js";
+import { startPromptSuggestionRecovery } from "./prompt-suggestion-recovery.js";
 import { SessionsService } from "./sessions.js";
 
 const SUPPORTED = RUNNER_CAPABILITY_MIN_PROTOCOL.promptSuggestionRequests;
@@ -356,26 +360,29 @@ test("however a control plane gets a history, each suggestion counts once, on it
     ["a turn that carries two, whose costs its provider reports", [turn(900, { costUsd: 0.25, ...carrying(yesterday, yesterday + 1) }), made(yesterday + 2)]],
     ["one carried again after a crash, then once more on its own", [turn(900, carrying(yesterday)), turn(400, carrying(yesterday, yesterday + 1)), made(yesterday)]],
   ];
-  for (const [label, events] of histories) for (let kept = 0; kept <= events.length; kept++) for (const mode of ["entries", "no entries", "incomplete"] as const) {
-    const live = harness(), restored = harness();
-    try {
+  const live = harness(), restored = harness(); // one session for each case
+  let cases = 0;
+  try { for (const [label, events] of histories) for (let kept = 0; kept <= events.length; kept++) for (const mode of ["entries", "no entries", "incomplete"] as const) {
+      const id = `s${++cases}`;
+      const today = (h: typeof live) => h.db.userCostTodayUsd(h.local.organizationId, h.local.userId);
+      const spentBefore = new Map([live, restored].map((h) => [h, today(h)]));
       let ordinary: ReturnType<typeof accrueRatePricedUsage> = [], tokensIn = 0, tokensOut = 0;
       let acknowledged: { costUsd: number; promptSuggestionCostUsd?: number } = { costUsd: 0 };
-      const base = { ...SNAPSHOT, config: { model: "rated" }, ...(mode === "no entries" ? {} : { ratePricedUsage: [] }) };
+      const base = { ...SNAPSHOT, id, config: { model: "rated" }, ...(mode === "no entries" ? {} : { ratePricedUsage: [] }) };
       for (const h of [live, restored]) {
-        h.create("s", { model: "rated" });
-        h.db.updateSessionFromSnapshot("s", base, NOW);
-        if (mode === "incomplete") h.db.raw().exec("UPDATE usage_session_state SET rate_priced_status=1");
+        h.create(id, { model: "rated" });
+        h.db.updateSessionFromSnapshot(id, base, NOW);
+        if (mode === "incomplete") h.db.raw().prepare("UPDATE usage_session_state SET rate_priced_status=1 WHERE session_id=?").run(id);
       }
-      const page = (h: typeof live, from: number, to: number, historyEpoch = 20) => assert.equal(h.db.appendHydratedPage("s",
-        { afterSeq: from, historyEpoch, eventEpoch: h.db.getSession("s")!.eventEpoch ?? 0 },
+      const page = (h: typeof live, from: number, to: number, historyEpoch = 20) => assert.equal(h.db.appendHydratedPage(id,
+        { afterSeq: from, historyEpoch, eventEpoch: h.db.getSession(id)!.eventEpoch ?? 0 },
         events.slice(from, to).map((payload, index) => ({ seq: from + index + 1, ts: NOW, payload }))).applied, true);
       page(restored, 0, kept);
       const seen = new Set<string>();
       let turnTokens = 0, spentToday = 0, spent = 0;
       for (const payload of events) {
         live.sent.splice(0);
-        live.svc.onSessionEvent("s", payload);
+        live.svc.onSessionEvent(id, payload);
         const usage = payload as Extract<SessionEventPayload, { kind: "token_usage" }>;
         const count = (one: PromptSuggestionUsageRecord | typeof usage) => {
           const cost = one.costUsd ?? (one.model === "rated" ? (one.inputTokens! + one.outputTokens!) / 1_000 : 0);
@@ -393,19 +400,19 @@ test("however a control plane gets a history, each suggestion counts once, on it
         for (const one of usage.promptSuggestions ?? []) if (!seen.has(one.id)) { seen.add(one.id); count(one); }
       }
       const costUsd = acknowledged.costUsd - (acknowledged.promptSuggestionCostUsd ?? 0);
-      const snapshot = (h: typeof live, historyEpoch = 20) => h.db.updateSessionFromSnapshot("s", { ...base, seq: events.length, historyEpoch,
+      const snapshot = (h: typeof live, historyEpoch = 20) => h.db.updateSessionFromSnapshot(id, { ...base, seq: events.length, historyEpoch,
         tokensIn: turnTokens, tokensOut: tokensOut - seen.size * 100, costUsd, acknowledgedCostUsd: costUsd,
         ...(mode === "no entries" ? {} : { ratePricedUsage: [...ordinary!] }) }, NOW);
       const check = (h: typeof live, step: string) => {
-        const unpriced = (h.db.raw().prepare("SELECT unpriced_records AS n FROM usage_session_state WHERE session_id='s'").get() as { n: number }).n;
+        const unpriced = (h.db.raw().prepare("SELECT unpriced_records AS n FROM usage_session_state WHERE session_id=?").get(id) as { n: number }).n;
         const near = (value: number) => Math.round(value * 1e9) / 1e9;
-        assert.deepEqual([h.tokens("s"), near(h.db.getSession("s")!.costUsd), near(h.db.userCostTodayUsd(h.local.organizationId, h.local.userId)), unpriced],
+        assert.deepEqual([h.tokens(id), near(h.db.getSession(id)!.costUsd), near(today(h) - spentBefore.get(h)!), unpriced],
           [[tokensIn, tokensOut], near(spent), near(spentToday), 0], `${label}, ${kept} kept, ${mode}: ${step}`);
       };
-      assert.equal(near9(live.db.getSession("s")!.costUsd), near9(spent), `${label}: the live totals`);
+      assert.equal(near9(live.db.getSession(id)!.costUsd), near9(spent), `${label}: the live totals`);
       snapshot(restored);
-      const before = restored.db.getSession("s")!;
-      assert.equal(near9(before.costUsd - restored.db.sessionSuggestionUsage("s").costUsd), near9(spentToday), `${label}, ${kept} kept, ${mode}: the snapshot adds turns only`);
+      const before = restored.db.getSession(id)!;
+      assert.equal(near9(before.costUsd - restored.db.sessionSuggestionUsage(id).costUsd), near9(spentToday), `${label}, ${kept} kept, ${mode}: the snapshot adds turns only`);
       page(restored, kept, events.length);
       check(restored, "restored, then read the rest");
       snapshot(restored);
@@ -414,8 +421,7 @@ test("however a control plane gets a history, each suggestion counts once, on it
       page(restored, 0, events.length, 21);
       snapshot(restored, 21);
       check(restored, "a replaced history read from its start");
-    } finally { live.db.close(); restored.db.close(); }
-  }
+  } } finally { live.db.close(); restored.db.close(); }
 });
 
 /** What a runner that does not name the suggestions' part of a price can report, for each event that did or did not
@@ -491,8 +497,11 @@ test("a price that names no suggestions is reconciled with the history: each cou
           }
         }
     }
-    const left = h.db.raw().prepare("SELECT (SELECT COUNT(*) FROM usage_session_unread) + (SELECT COUNT(*) FROM usage_session_suggestions WHERE cost_pending=1) AS n").get() as { n: number };
+    const left = h.db.raw().prepare(`SELECT (SELECT COUNT(*) FROM usage_session_unread) + (SELECT COUNT(*) FROM usage_session_suggestions WHERE cost_pending=1)
+      + (SELECT COUNT(*) FROM usage_session_unread_bookings) + (SELECT COUNT(*) FROM usage_uncounted_suggestion_events) AS n`).get() as { n: number };
     assert.equal(left.n, 0, "nothing is left open");
+    const below = h.db.raw().prepare("SELECT (SELECT COUNT(*) FROM usage_hourly WHERE cost_microusd<0) + (SELECT COUNT(*) FROM usage_session_models WHERE cost_microusd<0) AS n").get() as { n: number };
+    assert.equal(below.n, 0, "no hour or model holds less than nothing");
   } finally { h.db.close(); }
   assert.deepEqual(failures.slice(0, 12), [], `${failures.length} of ${cases}`);
 });
@@ -847,6 +856,478 @@ test("a history replaced or cleared before it was read to its end still counts e
           `${change} after ${kept} kept and ${first} read, prices ${prices.toString(2)}`);
       }
   } finally { h.db.close(); }
+});
+
+const DAY = 86_400_000, HOUR = 3_600_000;
+const MIDNIGHT = Math.floor(NOW / DAY) * DAY;
+
+/** Every cost bucket, in micro-dollars: by hour (or day, once rolled up) and model, by launcher's day, and by session and model. */
+function buckets(db: ControlPlaneDb) {
+  const rows = (sql: string) => Object.fromEntries((db.raw().prepare(sql).all() as Array<{ key: string; cost: number }>)
+    .filter(({ cost }) => cost !== 0).map(({ key, cost }) => [key, cost]));
+  return {
+    hours: rows(`SELECT ((bucket_ts - ${MIDNIGHT}) / ${HOUR}) || 'h ' || model AS key, SUM(cost_microusd) AS cost FROM usage_hourly GROUP BY 1`),
+    days: rows(`SELECT ((bucket_ts - ${MIDNIGHT}) / ${DAY}) || 'd ' || model AS key, SUM(cost_microusd) AS cost
+      FROM (SELECT (bucket_ts / ${DAY}) * ${DAY} AS bucket_ts, model, cost_microusd FROM usage_hourly UNION ALL SELECT bucket_ts, model, cost_microusd FROM usage_daily) GROUP BY 1`),
+    launcher: rows(`SELECT ((bucket_ts - ${MIDNIGHT}) / ${DAY}) || 'd' AS key, SUM(cost_microusd) AS cost FROM usage_launcher_daily GROUP BY 1`),
+    models: rows("SELECT session_id || ' ' || model AS key, SUM(cost_microusd) AS cost FROM usage_session_models GROUP BY 1"),
+    session: rows("SELECT session_id AS key, cost_microusd AS cost FROM usage_session_state"),
+  };
+}
+
+const reader = (h: Pick<ReturnType<typeof harness>, "db">, id: string, events: readonly SessionEventPayload[]) =>
+  (from: number, to: number, historyEpoch = 20) => { if (to > from) assert.equal(h.db.appendHydratedPage(id, { afterSeq: from, historyEpoch, eventEpoch: h.db.getSession(id)!.eventEpoch ?? 0 },
+    events.slice(from, to).map((payload, index) => ({ seq: from + index + 1, ts: MIDNIGHT, payload }))).applied, true); };
+
+/* Whenever a runner's price came and however much was read by then, a turn stays where its price was booked and a suggestion ends in its own hour. */
+test("cost booked before its suggestion was read moves to the suggestion's own hour and model, and nothing else does", () => {
+  const turn = (costUsd: number, ...promptSuggestions: PromptSuggestionUsageRecord[]): SessionEventPayload =>
+    ({ kind: "token_usage", model: "turns", inputTokens: 10, outputTokens: 0, costUsd, promptSuggestions });
+  const made = (id: string, at: number, costUsd: number, model = "asks") => used({ id, at, costUsd, model, inputTokens: 1, outputTokens: 0 });
+  // Fractions of a micro-dollar, both sides of midnight, two in one hour, one model that also ran turns.
+  const events = [turn(2.0000004), turn(1.2345678, made("a", MIDNIGHT - 26 * HOUR, 0.1000003)),
+    turn(0.5, made("b", MIDNIGHT - HOUR, 0.2500007), made("c", MIDNIGHT - 1, 0.0312504, "turns")), turn(0.25), turn(0.125, made("d", MIDNIGHT, 0.0625))];
+  const at = (index: number) => MIDNIGHT + (index - 2) * 5 * HOUR; // when the price through each event comes: -10, -5, 0, 5 and 10 hours
+  const h = harness();
+  let cases = 0;
+  try {
+    for (const entries of [true, false]) for (let priced = 1 << 4; priced < 1 << 5; priced++) for (let kept = 0; kept < events.length; kept++) for (const between of [false, true]) {
+      const label = `prices ${priced.toString(2)}, ${kept} kept, entries ${entries}, read between ${between}`;
+      const id = `s${++cases}`;
+      h.db.raw().exec("DELETE FROM usage_hourly");
+      h.db.raw().prepare("UPDATE runners SET protocol_version=?").run(PROTOCOL_VERSION);
+      h.create("other" + id, { model: "turns" });
+      h.create(id, { model: "turns" });
+      const base = { ...SNAPSHOT, config: { model: "turns" } };
+      // Another session spends in every hour and model this one can touch.
+      for (let index = 0; index < events.length; index++) h.db.updateSessionFromSnapshot("other" + id, { ...base, id: "other" + id, costUsd: 7 * (index + 1) }, at(index));
+      h.db.updateSessionFromSnapshot(id, { ...base, id, ...(entries ? { ratePricedUsage: [] } : {}) }, at(0));
+      const read = reader(h, id, events);
+      read(0, kept);
+      h.db.raw().prepare("UPDATE runners SET protocol_version=?").run(SUPPORTED - 1);
+      const expected: Record<string, number> = {};
+      const add = (hour: number, model: string, usd: number) => { const key = `${hour}h ${model}`; expected[key] = (expected[key] ?? 0) + usd * 1e6; };
+      for (let index = 0; index < events.length; index++) add((at(index) - MIDNIGHT) / HOUR, "turns", 7);
+      let done = kept, covered = kept, costUsd = 0;
+      const usage = events as Array<Extract<SessionEventPayload, { kind: "token_usage" }>>;
+      for (const [index, event] of usage.entries()) {
+        for (const one of event.promptSuggestions!) add(Math.floor((one.at - MIDNIGHT) / HOUR), one.model!, one.costUsd!);
+        if (index < kept) add(0, "turns", event.costUsd!);
+      }
+      for (let index = 0; index < events.length; index++) {
+        costUsd += usage[index]!.costUsd! + usage[index]!.promptSuggestions!.reduce((total, one) => total + one.costUsd!, 0);
+        if (!(priced >> index & 1) || index < kept) continue;
+        h.db.updateSessionFromSnapshot(id, { ...base, id, seq: index + 1, tokensIn: 10 * (index + 1), costUsd, acknowledgedCostUsd: costUsd, ...(entries ? { ratePricedUsage: [] } : {}) }, at(index));
+        for (; covered <= index; covered++) add((at(index) - MIDNIGHT) / HOUR, "turns", usage[covered]!.costUsd!);
+        if (between && index + 1 < events.length) { read(done, index); done = Math.max(done, index); }
+      }
+      const total = h.db.raw().prepare("SELECT cost_microusd AS cost FROM usage_session_state WHERE session_id=?");
+      read(done, events.length);
+      const { hours } = buckets(h.db);
+      assert.deepEqual(Object.keys(hours).sort(), Object.keys(expected).sort(), label);
+      for (const [key, cost] of Object.entries(hours)) assert.ok(Math.abs(cost - expected[key]!) < 3, `${label}: ${key} holds ${cost}, not ${expected[key]}`);
+      assert.equal(near9(h.db.getSession(id)!.costUsd), near9(costUsd), label);
+      const own = (total.get(id) as { cost: number }).cost;
+      assert.equal(Object.values(hours).reduce((all, cost) => all + cost, 0), own + 35e6, `${label}: hours and session agree to the micro-dollar`);
+      const models = buckets(h.db).models;
+      assert.equal(models[`${id} turns`]! + models[`${id} asks`]!, own, `${label}: so do its models`);
+      assert.ok(Math.abs(models[`${id} asks`]! - 412_501) < 3, `${label}: the suggestions' model holds ${models[`${id} asks`]}`);
+      assert.equal(models[`other${id} turns`], 35e6, `${label}: the other session keeps its own`);
+    }
+    assert.equal(cases, 320);
+  } finally { h.db.close(); }
+});
+
+test("a move keeps a launcher's days, rolled-up and pruned buckets, and leaves cost no suggestion explains where it was", () => {
+  const events: SessionEventPayload[] = [{ kind: "token_usage", model: "turns", inputTokens: 10, outputTokens: 0, costUsd: 1,
+    promptSuggestions: [used({ id: "a", at: MIDNIGHT - HOUR, costUsd: 0.5, model: "asks", inputTokens: 1, outputTokens: 0 })] }];
+  for (const [label, later, costUsd, days, launcher] of [
+    ["at once", 0, 1.5, { "-1d asks": 500_000, "0d turns": 1_000_000 }, { "-1d": 500_000, "0d": 1_000_000 }],
+    ["after its hours were rolled up", 60 * DAY, 1.5, { "-1d asks": 500_000, "0d turns": 1_000_000 }, { "-1d": 500_000, "0d": 1_000_000 }],
+    ["after its days were pruned", 500 * DAY, 1.5, {}, {}],
+    ["with ordinary cost no event explains", 0, 1.75, { "-1d asks": 500_000, "0d turns": 1_250_000 }, { "-1d": 500_000, "0d": 1_250_000 }],
+    ["with only ordinary cost", 0, 1, { "-1d asks": 500_000, "0d turns": 1_000_000 }, { "-1d": 500_000, "0d": 1_000_000 }],
+  ] as Array<[string, number, number, Record<string, number>, Record<string, number>]>) {
+    const h = harness();
+    try {
+      // An organization's session: its launcher's daily spend is a row of its own.
+      h.create("s", { model: "turns" }, { scope: { organizationId: h.local.organizationId, owner: { kind: "organization", organizationId: h.local.organizationId } }, launcherUserId: h.local.userId });
+      const base = { ...SNAPSHOT, config: { model: "turns" } };
+      h.db.updateSessionFromSnapshot("s", base, MIDNIGHT);
+      h.db.raw().prepare("UPDATE runners SET protocol_version=?").run(SUPPORTED - 1);
+      h.db.updateSessionFromSnapshot("s", { ...base, seq: 1, tokensIn: 10, costUsd }, MIDNIGHT);
+      assert.deepEqual(buckets(h.db).launcher, { "0d": costUsd * 1e6 }, `${label}: a budget sees all of it meanwhile`);
+      if (later) h.db.maintainUsageAggregation(MIDNIGHT + later);
+      reader(h, "s", events)(0, 1);
+      if (later) h.db.maintainUsageAggregation(MIDNIGHT + later);
+      const after = buckets(h.db);
+      assert.deepEqual([after.days, after.launcher], [days, launcher], label);
+      assert.equal(h.db.getSession("s")!.costUsd, Math.max(1.5, costUsd), label);
+    } finally { h.db.close(); }
+  }
+});
+
+test("a suggestion its runner recorded again belongs to the price that came first", () => {
+  const turn = (costUsd: number): SessionEventPayload => ({ kind: "token_usage", model: "turns", inputTokens: 10, outputTokens: 0, costUsd,
+    promptSuggestions: [used({ id: "a", at: MIDNIGHT - HOUR, costUsd: 0.5, model: "asks", inputTokens: 1, outputTokens: 0 })] });
+  const h = harness();
+  try {
+    h.create("s", { model: "turns" });
+    const base = { ...SNAPSHOT, config: { model: "turns" } };
+    h.db.updateSessionFromSnapshot("s", base, MIDNIGHT);
+    h.db.raw().prepare("UPDATE runners SET protocol_version=?").run(SUPPORTED - 1);
+    h.db.updateSessionFromSnapshot("s", { ...base, seq: 1, tokensIn: 10, costUsd: 1.5 }, MIDNIGHT);
+    h.db.updateSessionFromSnapshot("s", { ...base, seq: 2, tokensIn: 20, costUsd: 3.5 }, MIDNIGHT + HOUR);
+    reader(h, "s", [turn(1), turn(2)])(0, 2);
+    assert.deepEqual([buckets(h.db).hours, h.db.getSession("s")!.costUsd], [{ "-1h asks": 500_000, "0h turns": 1_000_000, "1h turns": 2_000_000 }, 3.5]);
+  } finally { h.db.close(); }
+});
+
+test("a move leaves a campaign's totals as they were", () => {
+  const h = campaign();
+  try {
+    h.make("worker", "root", { costBudgetUsd: 30, maxToolCalls: 100 });
+    const base = { ...SNAPSHOT, id: "worker", workspaceId: "w", agentId: "claude", config: { model: "turns" } };
+    h.db.updateSessionFromSnapshot("worker", base, MIDNIGHT);
+    h.db.raw().prepare("UPDATE runners SET protocol_version=?").run(SUPPORTED - 1);
+    h.db.updateSessionFromSnapshot("worker", { ...base, seq: 1, tokensIn: 10, costUsd: 1.5 }, MIDNIGHT);
+    const attributed = () => (h.db.raw().prepare("SELECT SUM(cost_microusd) AS cost, MIN(cost_microusd) AS least FROM campaign_usage_attribution").get());
+    const before = [{ ...attributed() }, h.budget().actual.costUsd];
+    assert.deepEqual(before, [{ cost: 1_500_000, least: 1_500_000 }, 1.5]);
+    reader(h, "worker", [{ kind: "token_usage", model: "turns", inputTokens: 10, outputTokens: 0, costUsd: 1,
+      promptSuggestions: [used({ id: "a", at: MIDNIGHT - HOUR, costUsd: 0.5, model: "asks", inputTokens: 1, outputTokens: 0 })] }])(0, 1);
+    assert.deepEqual([{ ...attributed() }, h.budget().actual.costUsd], before);
+    assert.deepEqual(buckets(h.db).days, { "-1d asks": 500_000, "0d turns": 1_000_000 });
+  } finally { h.db.close(); }
+});
+
+test("a history replaced or cleared before it was read still tells which booked cost was a suggestion's", () => {
+  const turn = (costUsd: number, ...promptSuggestions: PromptSuggestionUsageRecord[]): SessionEventPayload =>
+    ({ kind: "token_usage", model: "turns", inputTokens: 10, outputTokens: 0, costUsd, promptSuggestions });
+  const events = [turn(1, used({ id: "a", at: MIDNIGHT - HOUR, costUsd: 0.5, model: "asks", inputTokens: 1, outputTokens: 0 })), turn(2)];
+  for (const change of ["replaced", "cleared"] as const) for (const read of [0, 1]) {
+    const h = harness();
+    try {
+      h.create("s", { model: "turns" });
+      const base = { ...SNAPSHOT, config: { model: "turns" } };
+      h.db.updateSessionFromSnapshot("s", base, MIDNIGHT);
+      h.db.raw().prepare("UPDATE runners SET protocol_version=?").run(SUPPORTED - 1);
+      const last = { ...base, seq: 2, tokensIn: 20, costUsd: 3.5 };
+      h.db.updateSessionFromSnapshot("s", last, MIDNIGHT);
+      reader(h, "s", events)(0, read);
+      if (change === "cleared") h.db.clearSessionEvents("s");
+      const epoch = change === "replaced" ? 21 : 20;
+      h.db.updateSessionFromSnapshot("s", { ...last, historyEpoch: epoch }, MIDNIGHT + HOUR);
+      reader(h, "s", events)(0, 2, epoch);
+      assert.deepEqual([buckets(h.db).hours, h.db.getSession("s")!.costUsd], [{ "-1h asks": 500_000, "0h turns": 3_000_000 }, 3.5], `${change}, ${read} read`);
+    } finally { h.db.close(); }
+  }
+});
+
+test("a replaced history that numbers its events anew neither adds a turn again nor charges a later price for an earlier suggestion", () => {
+  const message: SessionEventPayload = { kind: "agent_message", text: "x" };
+  const turn = (costUsd: number, suggestionUsd = 0): SessionEventPayload => ({ kind: "token_usage", model: "turns", inputTokens: 10, outputTokens: 0, costUsd,
+    promptSuggestions: suggestionUsd ? [used({ id: "a", at: MIDNIGHT - HOUR, costUsd: suggestionUsd, model: "asks", inputTokens: 1, outputTokens: 0 })] : [] });
+  for (const [label, events, kept, first, extra, expected] of [
+    ["same numbers", [turn(1, 0.5), turn(2)], 0, 1, 0, { "-1h asks": 500_000, "0h turns": 1_000_000, "1h turns": 2_000_000 }],
+    // Nothing shows which of the two paid for it: it stays where it was booked.
+    ["other numbers", [turn(1, 0.5), turn(2)], 0, 1, 2, { "0h turns": 1_500_000, "1h turns": 2_000_000 }],
+    ["one turn read before", [turn(1), turn(2, 0.5)], 1, 2, 2, { "-1h asks": 500_000, "0h turns": 3_000_000 }],
+  ] as Array<[string, SessionEventPayload[], number, number, number, Record<string, number>]>) {
+    const h = harness();
+    try {
+      h.create("s", { model: "turns" });
+      const base = { ...SNAPSHOT, config: { model: "turns" } };
+      h.db.updateSessionFromSnapshot("s", base, MIDNIGHT);
+      reader(h, "s", events)(0, kept);
+      if (kept) h.db.raw().prepare("UPDATE usage_hourly SET bucket_ts=?").run(MIDNIGHT);
+      h.db.raw().prepare("UPDATE runners SET protocol_version=?").run(SUPPORTED - 1);
+      h.db.updateSessionFromSnapshot("s", { ...base, seq: first, tokensIn: 10 * first, costUsd: first === 1 ? 1.5 : 3.5 }, MIDNIGHT);
+      h.db.updateSessionFromSnapshot("s", { ...base, historyEpoch: 21, seq: 2 + extra, tokensIn: 20, costUsd: 3.5 }, MIDNIGHT + HOUR);
+      reader(h, "s", [...Array<SessionEventPayload>(extra).fill(message), ...events])(0, 2 + extra, 21);
+      assert.deepEqual([buckets(h.db).hours, h.db.getSession("s")!.costUsd], [expected, 3.5], label);
+    } finally { h.db.close(); }
+  }
+});
+
+test("rates that changed before the history was read never move a turn's cost, or add more than the suggestions' own", () => {
+  const usage = (inputTokens: number, ...promptSuggestions: PromptSuggestionUsageRecord[]): SessionEventPayload => ({ kind: "token_usage", model: "rated", inputTokens, outputTokens: 0, promptSuggestions });
+  const at = MIDNIGHT - HOUR;
+  const rates = (h: Pick<ReturnType<typeof harness>, "db">, usd: number) => h.db.setUsageRateTable(new Map([["rated",
+    { inputCostPerToken: usd, outputCostPerToken: usd, cacheReadCostPerToken: usd, cacheCreationCostPerToken: usd }]]));
+  const h = harness();
+  try {
+    const start = (id: string) => {
+      h.db.raw().prepare("UPDATE runners SET protocol_version=?").run(PROTOCOL_VERSION);
+      rates(h, 0.001);
+      h.create(id, { model: "rated" });
+      h.db.updateSessionFromSnapshot(id, { ...SNAPSHOT, id, config: { model: "rated" }, ratePricedUsage: [] }, MIDNIGHT);
+      h.db.raw().exec("DELETE FROM usage_hourly");
+      h.db.raw().prepare("UPDATE runners SET protocol_version=?").run(SUPPORTED - 1);
+    };
+    start("later");
+    const later = { ...SNAPSHOT, id: "later", config: { model: "rated" } };
+    const events = [usage(2_000), usage(500, used({ id: "a", at, inputTokens: 500, outputTokens: 0 }))];
+    h.db.updateSessionFromSnapshot("later", { ...later, seq: 1, tokensIn: 2_000, costUsd: 2 }, MIDNIGHT);
+    h.db.updateSessionFromSnapshot("later", { ...later, seq: 2, tokensIn: 2_500, costUsd: 3 }, MIDNIGHT + HOUR);
+    rates(h, 0.0005);
+    reader(h, "later", events)(0, 2);
+    assert.deepEqual(buckets(h.db).hours, { "-1h rated": 250_000, "0h rated": 2_000_000, "1h rated": 750_000 }, "the first price came before the suggestion");
+    start("capped");
+    const priced = [usage(2_500, used({ id: "b", at, inputTokens: 1, outputTokens: 0, costUsd: 0.5 }))];
+    h.db.updateSessionFromSnapshot("capped", { ...SNAPSHOT, id: "capped", config: { model: "rated" }, seq: 1, tokensIn: 2_500, costUsd: 2.6, acknowledgedCostUsd: 2.6,
+      ratePricedUsage: [...accrueRatePricedUsage([], priced[0]!)!] }, MIDNIGHT);
+    rates(h, 0.0005);
+    reader(h, "capped", priced)(0, 1);
+    assert.deepEqual(buckets(h.db).hours, { "-1h rated": 100_000, "0h rated": 2_500_000 }, "that price booked only $0.10 beyond the turn");
+  } finally { h.db.close(); }
+  onDisk((open, create) => {
+    let db = open();
+    create(db, "s");
+    const events = ["known", "new"].map((id) => usage(500, used({ id, at, inputTokens: 100, outputTokens: 0 })));
+    reader({ db }, "s", events)(0, 1);
+    db = asOlder(open());
+    reader({ db }, "s", events)(1, 2);
+    db = open();
+    rates({ db }, 0.002);
+    recover(db);
+    assert.equal(near9(db.getSession("s")!.costUsd), 1.3, "$1.00 of turns, $0.10 known and the new one's $0.20");
+  });
+});
+
+test("a session last heard of yesterday counts as used today once an event of today shows unread history, whatever older news follows", async () => {
+  const yesterday = MIDNIGHT - HOUR;
+  for (const [label, eventAt, stale, holds] of [["an event of today", NOW, false, true], ["then a snapshot made before it", NOW, true, true],
+    ["control: an event of yesterday", yesterday, false, false]] as const) for (const read of [true, false]) {
+    const h = harness();
+    try {
+      h.create("s"); h.create("b");
+      h.db.setUsageDailyBudget(h.local.organizationId, 1, NOW);
+      const base = { ...SNAPSHOT, id: "b", status: "idle" as const, config: { model: "rated" }, updatedAt: yesterday, seq: 1 };
+      h.db.updateSessionFromSnapshot("b", { ...base, seq: 0 }, yesterday);
+      h.db.updateSessionFromSnapshot("b", base, yesterday);
+      const old: SessionEventPayload = { kind: "agent_message", text: "old" };
+      if (read) reader(h, "b", [old])(0, 1);
+      h.db.raw().prepare("UPDATE sessions SET updated_at=? WHERE id='b'").run(yesterday);
+      const live: SessionEventPayload = { kind: "token_usage", model: "rated", inputTokens: 500, outputTokens: 0, promptSuggestions: [used({ inputTokens: 600, outputTokens: 0, at: eventAt })] };
+      const answers: Array<() => void> = [];
+      const pageEvents = [old, { kind: "agent_message", text: "new" } as SessionEventPayload, live].map((payload, index) => ({ seq: index + 1, ts: eventAt, payload }));
+      h.hub.requestFromRunner = ((_runner: string, requestId: string, { sessionId, afterSeq }: { sessionId: string; afterSeq: number }) => new Promise((resolve) => {
+        answers.push(() => resolve({ type: "session_history_page_result", requestId, sessionId, ok: true, page: { logEpoch: 20, throughSeq: 3, nextAfterSeq: 3, hasMore: false },
+          events: pageEvents.filter(({ seq }) => seq > afterSeq) }));
+      })) as never;
+      const steps = async () => { for (let i = 0; i < 20; i++) await new Promise((resolve) => setImmediate(resolve)); };
+      h.svc.onSessionEvent("b", live, 3, eventAt, "r");
+      if (stale) { h.db.updateSessionFromSnapshot("b", base, NOW); h.db.raw().prepare("UPDATE sessions SET updated_at=? WHERE id='b'").run(yesterday); }
+      h.sent.splice(0);
+      h.svc.onPromptSuggestionReady("r", "s", "t1", false);
+      await steps();
+      assert.deepEqual(h.asked(), holds ? [] : ["s:t1"], `${label}, first event read ${read}`);
+      for (const answer of answers.splice(0)) answer();
+      await steps();
+      assert.deepEqual([h.asked(), h.db.suggestionBudgetUnread("s")], [[], []], `${label}: $1.10 of the $1 is spent`);
+    } finally { h.db.close(); }
+  }
+});
+
+test("a gap filled up to an older end keeps what is known of today until the rest is read", () => {
+  const h = harness();
+  try {
+    h.create("s"); h.create("b");
+    h.db.setUsageDailyBudget(h.local.organizationId, 5, NOW);
+    const base = { ...SNAPSHOT, id: "b", config: { model: "rated" }, updatedAt: MIDNIGHT - HOUR };
+    h.db.updateSessionFromSnapshot("b", base, NOW);
+    h.db.updateSessionFromSnapshot("b", { ...base, seq: 2 }, NOW);
+    const message: SessionEventPayload = { kind: "agent_message", text: "x" };
+    const read = (from: number, to: number) => { reader(h, "b", [message, message, message, message])(from, to); h.db.raw().prepare("UPDATE sessions SET updated_at=? WHERE id='b'").run(MIDNIGHT - HOUR); };
+    read(0, 1);
+    assert.deepEqual(h.db.suggestionBudgetUnread("s", NOW), []);
+    h.db.reconcileRunnerHistory("b", 20, 4, NOW);
+    assert.deepEqual(h.db.suggestionBudgetUnread("s", NOW), ["b"]);
+    read(1, 3); // a page asked for before the event came
+    assert.deepEqual(h.db.suggestionBudgetUnread("s", NOW), ["b"]);
+    read(3, 4);
+    assert.deepEqual(h.db.suggestionBudgetUnread("s", NOW), []);
+  } finally { h.db.close(); }
+});
+
+/** What a control plane from before suggestions does with the same database: it stores them and counts none. */
+function asOlder(db: ControlPlaneDb): ControlPlaneDb {
+  return Object.assign(db, {
+    recordUsageEventInTransaction(this: Record<string, (...args: unknown[]) => void>, ...args: unknown[]) { this.accrueUsageEventInTransaction!(...args); },
+    noteUnreadHistoryInTransaction() {}, noteUnnamedBookingInTransaction() {},
+  });
+}
+/** A database from before suggestions has none of the tables, and no trigger. */
+const BEFORE_SUGGESTIONS = `DROP TRIGGER usage_uncounted_suggestion_event; DROP TABLE usage_uncounted_suggestion_events; DROP TABLE usage_session_unread_bookings;
+  DROP TABLE usage_session_unread; DROP TABLE usage_session_suggestions; DELETE FROM control_plane_metadata WHERE key='prompt_suggestion_scan_before'`;
+const recover = (db: ControlPlaneDb, limit = 2_000) => { let steps = 0; for (; db.recoverPromptSuggestions(limit).pending; steps++) assert.ok(steps < 1_000); return steps; };
+
+function onDisk(work: (open: () => ControlPlaneDb, create: (db: ControlPlaneDb, id: string) => void) => void) {
+  const dir = mkdtempSync(join(tmpdir(), "prompt-suggestions-"));
+  const rate = { inputCostPerToken: 0.001, outputCostPerToken: 0.001, cacheReadCostPerToken: 0.001, cacheCreationCostPerToken: 0.001 };
+  let db: ControlPlaneDb | undefined;
+  try {
+    work(() => { db?.close(); db = ControlPlaneDb.open(join(dir, "cp.db")); db.setUsageRateTable(new Map([["rated", rate]])); return db; }, (one, id) => {
+      const local = one.localIdentityContext();
+      one.registerRunner({ runnerId: "r", hostname: "h", os: "linux", version: "1", agents: [], workspaces: [{ id: "ws", name: "Repo", path: "/repo" }] }, NOW, PROTOCOL_VERSION);
+      one.createSession({ id, runnerId: "r", workspaceId: "ws", agentId: "a", title: id, useWorktree: false, driver: "codex-app-server", config: { model: "rated" }, now: NOW,
+        scope: { organizationId: local.organizationId, owner: { kind: "user", userId: local.userId } } });
+      one.updateSessionFromSnapshot(id, { ...SNAPSHOT, id, config: { model: "rated" }, ratePricedUsage: [] }, NOW);
+    });
+  } finally { db?.close(); rmSync(dir, { recursive: true, force: true }); }
+}
+
+test("suggestions an older control plane stored are counted once after every upgrade, on their own day, as no activity", () => {
+  const yesterday = MIDNIGHT - HOUR;
+  const turn = (index: number): SessionEventPayload => ({ kind: "token_usage", model: "rated", inputTokens: 500, outputTokens: 0,
+    promptSuggestions: [used({ id: `a${index}`, inputTokens: 100, outputTokens: 0, at: yesterday })] });
+  const events = Array.from({ length: 6 }, (_, index) => turn(index));
+  // Each letter reads one event with that version: N counts suggestions, o does not.
+  for (const versions of ["ooNNNN", "oNoNoN", "NoooNN", "Noooooo", "NNoNoo"]) for (const change of ["none", "cleared", "replaced"] as const) onDisk((open, create) => {
+    let db = open();
+    create(db, "s");
+    const label = `${versions}, ${change}`;
+    let epoch = 20, read = 0;
+    for (const [index, version] of [...versions].entries()) {
+      if (index && versions[index - 1] !== version) {
+        db = open();
+        if (version === "N") {
+          // A crash after any step, and new events before the recovery is over, change nothing.
+          if (change !== "none") {
+            if (change === "cleared") db.clearSessionEvents("s"); else epoch++;
+            db.updateSessionFromSnapshot("s", { ...SNAPSHOT, config: { model: "rated" }, seq: read, historyEpoch: epoch, tokensIn: 500 * read, costUsd: 0.5 * read, acknowledgedCostUsd: 0.5 * read,
+              ratePricedUsage: [...events.slice(0, read).reduce((all, event) => accrueRatePricedUsage(all, event)!, [] as NonNullable<ReturnType<typeof accrueRatePricedUsage>>)] }, NOW);
+            reader({ db }, "s", events)(0, read, epoch);
+          }
+          const active = db.raw().prepare("SELECT updated_at FROM sessions WHERE id='s'").get();
+          db.recoverPromptSuggestions(1);
+          db = open();
+          assert.deepEqual(db.raw().prepare("SELECT updated_at FROM sessions WHERE id='s'").get(), active);
+        }
+      }
+      if (version === "o") asOlder(db);
+      if (index < events.length) { reader({ db }, "s", events)(index, index + 1, epoch); read = index + 1; }
+      if (version === "N") {
+        recover(db);
+        assert.deepEqual(buckets(db).hours, { "-1h rated": 100_000 * read, "0h rated": 500_000 * read }, `${label} after ${read}`);
+      }
+    }
+    db = open();
+    recover(db);
+    assert.deepEqual([buckets(db).hours, near9(db.getSession("s")!.costUsd), db.getSession("s")!.tokensIn], [{ "-1h rated": 600_000, "0h rated": 3_000_000 }, 3.6, 3_600], label);
+    db = open();
+    assert.equal(db.promptSuggestionRecoveryPending(), false, `${label}: a later start has nothing to look through`);
+  });
+});
+
+test("an older control plane that finishes a history leaves nothing open, and a price that already held a suggestion stays the only one", () => {
+  const turn: SessionEventPayload = { kind: "token_usage", model: "rated", inputTokens: 500, outputTokens: 0 };
+  const event = (id: string): SessionEventPayload => ({ ...turn, promptSuggestions: [used({ id, inputTokens: 100, outputTokens: 0, at: NOW })] } as SessionEventPayload);
+  const events = [event("a"), event("b")];
+  for (const [label, finish, rest] of [["the older one read the rest", 1, "b"], ["the rest had no suggestion", 1, ""], ["the older one read all of it", 0, "b"],
+    ["a snapshot came before it was recovered", 0, "snapshot"], ["the older one had read half when the price came", -1, "b"]] as const) onDisk((open, create) => {
+    let db = open();
+    create(db, "s");
+    if (rest === "") events[1] = turn; else events[1] = event("b");
+    const cost = rest === "" ? 1.1 : 1.2;
+    const priced = { ...SNAPSHOT, config: { model: "rated" }, seq: 2, tokensIn: 1_000, costUsd: cost, costIncludesSuggestions: true as const };
+    if (finish <= 0) asOlder(db);
+    if (finish < 0) {
+      // Its price covers the second event, which only the newer version reads.
+      events[0] = turn;
+      reader({ db }, "s", events)(0, 1);
+      db.updateSessionFromSnapshot("s", { ...priced, costUsd: 1.1 }, NOW);
+      db = open();
+      db.updateSessionFromSnapshot("s", { ...priced, seq: 3, tokensIn: 1_500, costUsd: 1.6 }, NOW);
+      reader({ db }, "s", [...events, turn])(1, 3);
+      recover(db);
+      assert.equal(near9(db.getSession("s")!.costUsd), 1.6, `${label}: its $1.10 held the suggestion`);
+      return;
+    }
+    db.updateSessionFromSnapshot("s", priced, NOW);
+    reader({ db }, "s", events)(0, finish);
+    db = asOlder(open());
+    reader({ db }, "s", events)(finish, 2);
+    db = open();
+    assert.equal(db.promptSuggestionRecoveryPending(), true, label);
+    const next = rest === "snapshot" ? 0.5 : 0;
+    if (next) db.updateSessionFromSnapshot("s", { ...priced, seq: 3, tokensIn: 1_500, costUsd: cost + next }, NOW);
+    recover(db);
+    if (next) reader({ db }, "s", [...events, turn])(2, 3);
+    const total = near9(db.getSession("s")!.costUsd);
+    db = open();
+    recover(db);
+    assert.deepEqual([total, near9(db.getSession("s")!.costUsd), db.sessionSuggestionUsage("s").tokensIn], [near9(cost + next), near9(cost + next), rest === "" ? 100 : 200], label);
+    assert.deepEqual(db.raw().prepare("SELECT * FROM usage_session_unread").all(), [], label);
+  });
+});
+
+test("a database from before suggestions is looked through once, in bounded steps, for those it already stored", () => onDisk((open, create) => {
+  let db = open();
+  create(db, "s"); create(db, "quiet");
+  asOlder(db);
+  const filler: SessionEventPayload = { kind: "agent_message", text: 'says "promptSuggestions"' };
+  const events: SessionEventPayload[] = Array.from({ length: 95 }, () => filler);
+  for (const index of [3, 50, 90]) events[index] = { kind: "token_usage", model: "rated", inputTokens: 500, outputTokens: 0, promptSuggestions: [used({ id: `a${index}`, inputTokens: 100, outputTokens: 0, at: NOW })] };
+  reader({ db }, "s", events)(0, events.length);
+  reader({ db }, "quiet", [filler])(0, 1);
+  db.raw().exec(BEFORE_SUGGESTIONS);
+  db = open();
+  assert.equal(db.promptSuggestionRecoveryPending(), true);
+  const scanned = () => Number((db.raw().prepare("SELECT value FROM control_plane_metadata WHERE key='prompt_suggestion_scan_before'").get() as { value: string }).value);
+  assert.deepEqual([db.recoverPromptSuggestions(10), scanned()], [{ pending: true }, 87], "ten events, newest first");
+  db = open(); // a restart continues
+  assert.equal(recover(db, 10), 10, "nine more looks, and one session");
+  assert.equal(near9(db.getSession("s")!.costUsd), 1.8);
+  db = open();
+  assert.equal(db.promptSuggestionRecoveryPending(), false);
+}));
+
+test("while older suggestions are recovered no offer is answered; past a budget they raise no card and stop nothing", async () => {
+  const h = harness();
+  try {
+    h.create("s", { model: "rated", costBudgetUsd: 1 });
+    h.db.updateSessionFromSnapshot("s", { ...SNAPSHOT, status: "idle", config: { model: "rated" } }, NOW);
+    const older = h.db as unknown as Record<string, unknown>;
+    asOlder(h.db);
+    reader(h, "s", [{ kind: "token_usage", model: "rated", inputTokens: 500, outputTokens: 0, promptSuggestions: [used({ inputTokens: 600, outputTokens: 0 })] }])(0, 1);
+    for (const name of ["recordUsageEventInTransaction", "noteUnreadHistoryInTransaction", "noteUnnamedBookingInTransaction"]) delete older[name];
+    (older.preparePromptSuggestionRecovery as () => void).call(h.db); // what opening the database does
+    const published: string[] = [], logged: string[] = [];
+    let ready!: () => void;
+    const stop = startPromptSuggestionRecovery(h.db, new Promise<void>((resolve) => { ready = resolve; }), (id) => published.push(id), { info: (_, line) => logged.push(line), warn: (_, line) => logged.push(line) });
+    h.svc.onPromptSuggestionReady("r", "s", "t1", false);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.deepEqual([h.asked(), published, h.db.getSession("s")!.costUsd], [[], [], 0.5], "its cost is counted only once rates are there");
+    ready();
+    for (let i = 0; i < 100 && !logged.length; i++) await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.deepEqual([published, logged], [["s"], ["suggested follow-ups stored by an older version are counted"]]);
+    h.svc.retryDuePrompts();
+    const session = h.db.getSession("s")!;
+    assert.deepEqual([h.asked(), near9(session.costUsd), session.status, session.pendingApproval ?? null], [[], 1.1, "idle", null], "$1.10 of its $1");
+    h.svc.onSessionEvent("s", { kind: "token_usage", model: "rated", inputTokens: 1, outputTokens: 0 });
+    assert.ok(h.db.getSession("s")!.pendingApproval, "the next real usage is gated");
+    stop();
+  } finally { h.db.close(); }
+});
+
+test("a live estimate and its settlement read from history are published, like any usage", async () => {
+  for (const [label, payload] of [["an estimate", { kind: "token_usage", model: "rated", inputTokens: 20, outputTokens: 20, liveUsage: "provisional" }],
+    ["its settlement", { kind: "token_usage", liveUsage: "settled" }]] as Array<[string, SessionEventPayload]>) {
+    const h = harness();
+    try {
+      h.create("s", { model: "rated" });
+      if (label === "its settlement") h.svc.onSessionEvent("s", { kind: "token_usage", model: "rated", inputTokens: 20, outputTokens: 20, liveUsage: "provisional" });
+      h.db.reconcileRunnerHistory("s", 20, 1);
+      h.hub.requestFromRunner = (async (_runner: string, requestId: string, { sessionId }: { sessionId: string }) => ({ type: "session_history_page_result", requestId, sessionId, ok: true,
+        events: [{ seq: 1, ts: NOW, payload }], page: { logEpoch: 20, throughSeq: 1, nextAfterSeq: 1, hasMore: false } })) as never;
+      const published: unknown[] = [];
+      h.hub.sessionChangedById = (id: string) => { published.push(h.db.getSession(id)!.liveUsage?.costUsd ?? null); };
+      await h.svc.hydrateHistory("s");
+      assert.deepEqual(published, [label === "an estimate" ? 0.04 : null], label);
+    } finally { h.db.close(); }
+  }
 });
 
 function near9(value: number): number { return Math.round(value * 1e9) / 1e9; }

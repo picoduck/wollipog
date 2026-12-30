@@ -9091,6 +9091,7 @@ export class SessionsService {
     const allowed = this.promptSuggestionAllowed(runnerId, sessionId);
     // Only events say what a suggestion cost, so a snapshot alone can't show that a budget is reached, and a
     // daily or campaign budget spans other sessions. Each history is asked for once for an offer.
+    if (allowed && this.db.promptSuggestionRecoveryPending()) return;
     const unread = allowed ? this.db.suggestionBudgetUnread(sessionId) : [];
     if (unread.length) {
       const wanted = unread.filter((id) => !read.has(id));
@@ -25596,7 +25597,7 @@ export class SessionsService {
         this.hub.sessionChangedById(sessionId);
         // A runner without indexed history still proves how far its log goes, so nothing sent before the
         // gap is filled counts as sent into a complete history (#2605).
-        this.db.reconcileRunnerHistory(sessionId, indexedHistory ? history.historyEpoch! : undefined, runnerSeq);
+        this.db.reconcileRunnerHistory(sessionId, indexedHistory ? history.historyEpoch! : undefined, runnerSeq, now);
         this.noteLiveContinuationArm(sessionId, payload);
         this.rehydrate.add(sessionId);
         void this.hydrateHistory(sessionId);
@@ -27357,7 +27358,7 @@ export class SessionsService {
       }
       // Suggested follow-ups alone change the totals and gate nothing (#5539).
       const totals = this.db.getSession(sessionId);
-      if (totals && (totals.costUsd !== session.costUsd || totals.tokensIn !== session.tokensIn || totals.tokensOut !== session.tokensOut)) this.hub.sessionChangedById(sessionId);
+      if (hydratedUsage || totals && (totals.costUsd !== session.costUsd || totals.tokensIn !== session.tokensIn || totals.tokensOut !== session.tokensOut)) this.hub.sessionChangedById(sessionId);
     }
   }
 
