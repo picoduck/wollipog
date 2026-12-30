@@ -3972,11 +3972,11 @@ loads after the shell, so it adds nothing to the Inbox's startup.
   the connection is lost they are "Pull to Reconnect" and "Release to Reconnect". After release the
   row rests at 48px with "Refreshing…" or "Connecting…", reports the result ("Updated just now",
   "Connected", "Couldn't refresh" or "Still can't connect"), and closes.
-- **What it does.** Offline it is Try Now. Online the control plane is asked to answer on the live
-  connection, which proves that what it pushes is current, and then the page's own reads run again
-  (`useRefreshLoader`, for every page that reads over HTTP). A connection that stays silent for 10s
-  has died and is given up; one that is delivering is kept. The row says "Updated just now" only when
-  all of that succeeded.
+- **What it does.** Offline it is Try Now. Online it replaces the connection with a new one, so
+  everything the control plane pushes arrives again, pages that read over HTTP read again as after any
+  reconnect, and a connection that died silently is found. Last-known content dims meanwhile, as it
+  does whenever the connection is away (§12.5). The row says "Updated just now" once the new
+  connection has delivered; a page's own failed read shows where that page always shows it.
 - **What it keeps.** The route, drafts, selection and unsaved fields: it is never a document reload.
 - **What is not a pull.** A short pull, one that starts away from the top of the page or of any
   scroller under the finger, a mostly horizontal drag, a second finger anywhere, and one that starts

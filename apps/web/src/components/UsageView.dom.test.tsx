@@ -1317,14 +1317,12 @@ const usageClient = (usage: UsageAggregationResponse, users: UserCostWindows[] =
 const breakdownCells = (container: HTMLElement) => [...container.querySelectorAll("#usage-breakdown-panel tbody tr")]
   .map((row) => [...row.children].map((cell) => cell.textContent ?? ""));
 
-test("a pull to refresh waits for the subscriptions on screen (#5563)", async () => {
+test("a reconnect reads the subscriptions on screen again (#5563)", async () => {
   let reads = 0;
-  let release = () => {};
   const client = {
     ...usageClient(response([bucket(Date.UTC(2026, 0, 1), 100, 1)], "day")),
     subscriptionUsage: async () => {
       reads += 1;
-      if (reads > 1) await new Promise<void>((resolve) => { release = resolve; });
       return { sources: [], staleAfterMs: 600_000, generatedAt: Date.now() };
     },
   } as unknown as ApiClient;
@@ -1332,12 +1330,15 @@ test("a pull to refresh waits for the subscriptions on screen (#5563)", async ()
   try {
     const before = reads;
     let refreshed: boolean | undefined;
-    await act(async () => { void refreshConnection().then((result) => { refreshed = result; }); });
-    await act(async () => { await settleLoad(); });
-    assert.equal(reads, before + 1);
-    assert.equal(refreshed, undefined, "not before the read has answered");
-    await act(async () => { release(); await settleLoad(); });
+    await act(async () => {
+      void refreshConnection().then((result) => { refreshed = result; });
+    });
+    await act(async () => {
+      view.socket.push({ type: "snapshot", runners: fleet, boxes: [], sessions: [] } as unknown as UiSnapshotMessage);
+      await settleLoad();
+    });
     assert.equal(refreshed, true);
+    assert.equal(reads, before + 1);
   } finally {
     await view.unmount();
   }

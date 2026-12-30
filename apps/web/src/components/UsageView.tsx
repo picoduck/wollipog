@@ -15,7 +15,7 @@ import { agentDisplayName } from "../agent-presentation.js";
 import { runnerDisplay } from "../runners.js";
 import { statusMeta } from "../status-meta.js";
 import { StatusBadge } from "./StatusBadge.js";
-import { useHasStore, useOptionalNavigate, useOptionalStoreSelector, useRefreshLoader, useStoreSelector } from "../store.js";
+import { useHasStore, useOptionalNavigate, useOptionalStoreSelector, useStoreSelector } from "../store.js";
 import {
   PERIOD_ROWS_SHOWN,
   activeDrivers,
@@ -476,7 +476,6 @@ export function UsageView({ tab: routeTab, onSelectTab, onOpenConnections }: {
       }
       setCapabilityCheckFailed(true);
       setError(cause instanceof Error ? cause.message : "Unable to load usage");
-      return false;
     } finally {
       if (generation === requestGeneration.current && !handingOffToDay) setLoading(false);
     }
@@ -499,14 +498,6 @@ export function UsageView({ tab: routeTab, onSelectTab, onOpenConnections }: {
     const timer = window.setTimeout(() => setShowSkeleton(true), USAGE_SKELETON_DELAY_MS);
     return () => window.clearTimeout(timer);
   }, [firstLoad, offline]);
-
-  // Back online, the figures kept while disconnected are reloaded: they may be out of date, and a
-  // request that failed while the plane was unreachable never said so.
-  const wasOffline = useRef(offline);
-  useEffect(() => {
-    if (wasOffline.current && !offline) void load(daysRef.current, granularityRef.current);
-    wasOffline.current = offline;
-  }, [offline, load]);
 
   // Refresh Rates loads a newer rate table so models released since the last fetch are priced from
   // now on, then reloads the window. Nothing already recorded is re-priced.
@@ -542,14 +533,22 @@ export function UsageView({ tab: routeTab, onSelectTab, onOpenConnections }: {
     setUsersError(failure
       ? failure.reason instanceof Error ? failure.reason.message : "Unable to load per-user usage"
       : null);
-    return !failure;
   }, [api]);
 
   useEffect(() => {
     void loadUsers();
   }, [loadUsers]);
-  useRefreshLoader(() => load(daysRef.current, granularityRef.current));
-  useRefreshLoader(loadUsers);
+
+  // Back online, the figures kept while disconnected are reloaded: they may be out of date, and a
+  // request that failed while the plane was unreachable never said so.
+  const wasOffline = useRef(offline);
+  useEffect(() => {
+    if (wasOffline.current && !offline) {
+      void load(daysRef.current, granularityRef.current);
+      void loadUsers();
+    }
+    wasOffline.current = offline;
+  }, [offline, load, loadUsers]);
 
   /** A saved budget shows in By Person's sentence at once, and its rows reload with the new limit. */
   const budgetSaved = (budget: UsageDailyBudgetPolicy) => {

@@ -4,7 +4,6 @@ import {
   useContext,
   useEffect,
   useInsertionEffect,
-  useLayoutEffect,
   useMemo,
   useRef,
   useSyncExternalStore,
@@ -2002,7 +2001,6 @@ export class Store {
   private inboxPersistenceEnabled = true;
   private attentionActivation = 0;
   private connectionRequester: ((refresh: boolean) => Promise<boolean> | null) | null = null;
-  private readonly refreshLoaders = new Set<RefreshLoader>();
   /** Inactive readers retain one contiguous loaded slice, without remaining subscribed. Bounds
    * apply to the entire slice: keeping a head and tail would silently lose the middle. */
   private readonly readerCache = new Map<string, {
@@ -2464,24 +2462,11 @@ export class Store {
   reconnectNow = (): boolean => (this.connectionRequester?.(false) ?? null) !== null;
 
   /**
-   * Pull to refresh (§15.4). Disconnected, this is Try Now. Online it has the control plane answer on
-   * the live connection, which proves the pushed data current and finds a connection that has died
-   * silently, then has the open page read its own data again. Resolves whether all of that succeeded.
+   * Pull to refresh (§15.4). Disconnected, this is Try Now. Online it replaces the connection, which
+   * delivers everything again, has pages read their own data as after any reconnect, and finds a
+   * connection that has died silently. Resolves whether the new inventory arrived.
    */
-  refreshConnection = async (): Promise<boolean> => {
-    const online = this.getState().conn === "online";
-    if (!await (this.connectionRequester?.(true) ?? false)) return false;
-    // After an outage every page already reads its data again by itself.
-    if (!online) return true;
-    const loads = await Promise.allSettled([...this.refreshLoaders].map(async (load) => load()));
-    return loads.every((load) => load.status === "fulfilled" && load.value !== false);
-  };
-
-  /** Registers what a page reads over HTTP, which the connection does not deliver. */
-  onRefresh = (load: RefreshLoader): (() => void) => {
-    this.refreshLoaders.add(load);
-    return () => { this.refreshLoaders.delete(load); };
-  };
+  refreshConnection = (): Promise<boolean> => this.connectionRequester?.(true) ?? Promise.resolve(false);
 
   /**
    * A view that asks for something to be focused — a session's attention target, a Settings
@@ -3138,9 +3123,6 @@ function supersedePaletteCatalog(msg: ControlPlaneToUi): void {
 
 const StoreContext = createContext<Store | null>(null);
 
-/** Reads a page's data again. It resolves false, or rejects, when it couldn't. */
-export type RefreshLoader = () => Promise<unknown> | void;
-
 /** How long an attempt a person asked for may go unanswered before it counts as failed (§12.5). */
 export const REQUESTED_ATTEMPT_MS = 10_000;
 
@@ -3216,11 +3198,8 @@ export function StoreProvider({
       ws.onopen = ws.onmessage = ws.onclose = ws.onerror = null;
       ws.close();
     };
-    // What a person asked of the current socket (Try Now, a pull) and is waiting to hear.
-    let request: {
-      socket: UiSocket; answered: () => boolean; heard: boolean; timer: number;
-      result: Promise<boolean>; settle: (ok: boolean) => void;
-    } | null = null;
+    // The connection a person asked for (Try Now, a pull) and is waiting on.
+    let request: { result: Promise<boolean>; settle: (ok: boolean) => void; timer: number } | null = null;
     const settleRequest = (ok: boolean) => {
       if (!request) return;
       const { timer, settle } = request;
@@ -3228,19 +3207,18 @@ export function StoreProvider({
       window.clearTimeout(timer);
       settle(ok);
     };
-    const ask = (socket: UiSocket, answered: () => boolean): Promise<boolean> => {
-      settleRequest(false);
+    const awaitConnection = (): Promise<boolean> => {
       let settle!: (ok: boolean) => void;
       const result = new Promise<boolean>((resolve) => { settle = resolve; });
       request = {
-        socket, answered, heard: false, result, settle,
+        result, settle,
         timer: window.setTimeout(() => {
-          // A socket that is delivering is alive, however late its answer: only the request ends.
-          if (request?.heard) return settleRequest(false);
-          // A silent one is dead. A browser can hold it open for minutes, and closing it can wait as
-          // long for the peer, so its end is reported here instead.
-          const lost = socket.onclose;
-          discardSocket(socket);
+          // It has answered and is still delivering, so only the wait ends.
+          if (store.getState().conn === "online") return settleRequest(false);
+          // A browser can leave an unanswered attempt open for minutes, and closing it can wait as long
+          // for the peer, so its end is reported here instead.
+          const lost = wsRef.current?.onclose;
+          discardSocket(wsRef.current);
           lost?.({ code: 1006 });
         }, REQUESTED_ATTEMPT_MS),
       };
@@ -3363,10 +3341,7 @@ export function StoreProvider({
             backgroundInventories.delete(msg.sessionId);
           }
           store.receiveFrame(msg, Date.now());
-          if (request?.socket === ws) {
-            request.heard = true;
-            if (request.answered()) settleRequest(true);
-          }
+          if (request && store.getState().inventoryCurrent) settleRequest(true);
           if (msg.type === "assistant_thread_upsert") announceAssistantThread(msg.thread);
           const sessions: readonly SessionView[] = msg.type === "snapshot" || msg.type === "session_snapshot_page"
             ? msg.sessions
@@ -3426,29 +3401,21 @@ export function StoreProvider({
     // automatic retries retain backoff.
     store.setConnectionRequester((refresh) => {
       if (closed) return null;
-      const { conn, streamSubscriptions } = store.getState();
+      const { conn } = store.getState();
+      if (conn === "online" && !refresh) return null;
+      if (request) return request.result;
       if (conn === "online") {
-        if (!refresh || !wsRef.current) return null;
-        // A control plane without acknowledgements can't be asked; its pushes are all there is.
-        if (streamSubscriptions.mode === "legacy") return Promise.resolve(true);
-        if (request) return request.result;
-        // Sending the stream selection again asks for an acknowledgement. It arrives in order, so by
-        // then everything the control plane pushed before it has been applied.
-        const before = streamSubscriptions.requestedRevision;
-        const result = ask(wsRef.current, () => store.getState().streamSubscriptions.appliedRevision > before);
-        subscriptionSync.resend();
-        syncSubscriptions();
-        return result;
-      }
-      if (conn !== "connecting") {
+        discardSocket(wsRef.current);
+        // Shell output sent between the two connections reaches neither.
+        dispatch({ type: "shell_stream_incomplete" });
+        open();
+      } else if (conn !== "connecting") {
         if (reconnectRef.current === null) return null;
         window.clearTimeout(reconnectRef.current);
         reconnectRef.current = null;
         open();
       }
-      const socket = wsRef.current;
-      if (!socket) return null;
-      return request?.socket === socket ? request.result : ask(socket, () => store.getState().conn === "online");
+      return awaitConnection();
     });
     open();
     return () => {
@@ -3615,14 +3582,6 @@ export function useStoreSelectorUnlessQuiet<T>(
  * a link that leads into the app only where the app is there to open it. */
 export function useOptionalNavigate(): Store["navigate"] | undefined {
   return useContext(StoreContext)?.navigate;
-}
-
-/** Has a pull to refresh (§15.4) also run `load`, for a page's own data read over HTTP. */
-export function useRefreshLoader(load: RefreshLoader): void {
-  const store = useContext(StoreContext);
-  const latest = useRef(load);
-  useLayoutEffect(() => { latest.current = load; });
-  useEffect(() => store?.onRefresh(() => latest.current()), [store]);
 }
 
 /** Store-backed enhancement for components that also have intentional standalone renderers. */

@@ -27,7 +27,7 @@ import { viewPath, type View, type ViewNavigation } from "../navigation.js";
 import { FeedbackContext } from "./FeedbackProvider.js";
 
 type FeedbackContextValue = React.ContextType<typeof FeedbackContext>;
-import { StoreProvider, useStoreActions, useStoreSelector } from "../store.js";
+import { StoreProvider, useStoreSelector } from "../store.js";
 import { UI_SOCKET_OPEN, type UiConnectionRuntime, type UiSocket } from "../ui-transport.js";
 import { AutomationsView } from "./AutomationsView.js";
 import { AutomationEditor } from "./AutomationEditor.js";
@@ -177,9 +177,7 @@ function snapshot(runnerViews = runners): UiSnapshotMessage {
 let summarySnapshot: AutomationCreationSnapshot | null = null;
 
 /** The list, an automation's page, or the editor, as App routes them. */
-let refreshConnection: ReturnType<typeof useStoreActions>["refreshConnection"];
 function AutomationsWhenReady() {
-  refreshConnection = useStoreActions().refreshConnection;
   // From the first snapshot on, as in the Shell: a reconnect keeps the page.
   const loaded = useStoreSelector((state) => state.snapshotLoaded);
   const [ready, setReady] = React.useState(loaded);
@@ -1213,25 +1211,6 @@ test("a failed list request shows Couldn't Load Automations with Retry and the r
     await act(settle);
     assert.equal(pageError(fixture), null);
     assert.ok(cardToggle(fixture.container, "Alpha"));
-  } finally {
-    await unmountFixture(fixture);
-  }
-});
-
-test("a pull to refresh reads the list before it reports, and says when it couldn't (#5563)", async () => {
-  const items = [schedule("automation-a", "Alpha")];
-  const fixture = await mountFixture(items);
-  try {
-    items[0] = schedule("automation-a", "Renamed Elsewhere");
-    assert.doesNotMatch(fixture.container.textContent ?? "", /Renamed Elsewhere/);
-    let refreshed: boolean | undefined;
-    await act(async () => { refreshed = await refreshConnection(); });
-    assert.equal(refreshed, true);
-    assert.match(fixture.container.textContent ?? "", /Renamed Elsewhere/);
-
-    await fixture.replaceClient({ automations: async () => { throw new Error("unreachable"); } });
-    await act(async () => { refreshed = await refreshConnection(); });
-    assert.equal(refreshed, false);
   } finally {
     await unmountFixture(fixture);
   }

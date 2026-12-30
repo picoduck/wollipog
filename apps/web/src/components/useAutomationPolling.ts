@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { useRefreshLoader } from "../store.js";
 import { startVisiblePolling } from "../visible-polling.js";
 
 /**
@@ -138,7 +137,7 @@ export function useAutomationPolling(load: (current: () => boolean) => Promise<v
    * confirmation's revoke). A read already running started before the write, so it commits nothing;
    * this one waits for it and then reads. Its failure is a refresh error, which the next poll clears.
    * It belongs to the lifecycle it was asked in: one that ends while it waits (an API change,
-   * unmount) skips it, so the obsolete loader never runs again. Resolves false when it failed.
+   * unmount) skips it, so the obsolete loader never runs again.
    */
   const reread = useCallback(async () => {
     refreshGeneration.current += 1;
@@ -147,14 +146,11 @@ export function useAutomationPolling(load: (current: () => boolean) => Promise<v
     const revision = errorRevision.current;
     try {
       await refresh(false, live);
-      return true;
     } catch (cause) {
       setError((previous) => live() && revision === errorRevision.current && previous?.source !== "mutation"
         ? { source: "refresh", message: (cause as Error).message } : previous);
-      return false;
     }
   }, [refresh]);
-  useRefreshLoader(reread);
 
   return { busy, error, mutate, retry, reread };
 }

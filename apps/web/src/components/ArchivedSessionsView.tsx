@@ -32,7 +32,7 @@ import { matchesShortcut, shortcutLayerActive } from "../shortcuts.js";
 import { useInstanceScope } from "../instance-scope.js";
 import { destination, viewPath } from "../navigation.js";
 import { removeFromInstanceKeySet, SESSION_PIN_KEY } from "../pins.js";
-import { useRefreshLoader, useStoreActions, useStoreSelector } from "../store.js";
+import { useStoreActions, useStoreSelector } from "../store.js";
 import { useFeedback } from "./FeedbackProvider.js";
 import { ArchiveIcon, BotIcon, ChevronLeftIcon, ChevronRightIcon, CloseIcon, HistoryIcon, SearchOffIcon, MoreHorizontalIcon,
   OrchestratorIcon, ProjectsIcon, ReviewSessionIcon, SearchIcon } from "./Icons.js";
@@ -155,7 +155,7 @@ export function ArchivedSessionsView({ restoreBrowse = false, initialSearch }: {
   const projects = useStoreSelector((state) => state.projects);
   const conn = useStoreSelector((state) => state.conn);
   const runners = useStoreSelector((state) => state.runners);
-  const refreshCatalogRef = useRef<() => Promise<unknown>>(async () => {});
+  const refreshCatalogRef = useRef<() => Promise<void>>(async () => {});
   const liveRevalidationTimerRef = useRef<number | null>(null);
   const revalidatedLiveVersionsRef = useRef(new Map<string, string>());
   const stopFailureRecoverySupported = useStoreSelector((state) => state.stopFailureRecoverySupported);
@@ -302,7 +302,6 @@ export function ArchivedSessionsView({ restoreBrowse = false, initialSearch }: {
         setNextCursor(null);
         setError((cause as Error).message);
       }
-      return false;
     } finally {
       if (requestSequence === requestSequenceRef.current) setLoading(false);
     }
@@ -444,7 +443,6 @@ export function ArchivedSessionsView({ restoreBrowse = false, initialSearch }: {
     document.addEventListener("visibilitychange", revalidate);
     return () => document.removeEventListener("visibilitychange", revalidate);
   }, [refreshCatalog]);
-  useRefreshLoader(refreshCatalog);
   useEffect(() => {
     if (conn === "offline" || conn === "unauthorized") {
       connectionLostRef.current = true;

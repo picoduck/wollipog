@@ -1,9 +1,9 @@
 import { useAccountEmailPrivacy } from "../account-email-privacy.js";
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { State } from "./State.js";
+import { State, useSnapshotState } from "./State.js";
 import { runnerSupportsProtocol, type RunnerView, type SkillDriftState, type SkillFile, type SkillInvocationPolicy } from "@wollipog/protocol";
 import { useApi } from "../api-context.js";
-import { useRefreshLoader, useStoreActions, useStoreSelector } from "../store.js";
+import { useStoreActions, useStoreSelector } from "../store.js";
 import { machineOptionLabels } from "../runners.js";
 import { useFeedback } from "./FeedbackProvider.js";
 import { DetailSkeleton } from "./common.js";
@@ -241,12 +241,9 @@ export function SkillsView({ route = { name: "skills" } }: { route?: SkillsRoute
 
   const loadList = useCallback(() => {
     setListError(null);
-    return refreshList().catch((cause) => {
-      setListError((cause as Error).message);
-      return false;
-    });
+    refreshList().catch((cause) => setListError((cause as Error).message));
   }, [refreshList]);
-  useEffect(() => { void loadList(); }, [loadList]);
+  useEffect(loadList, [loadList]);
 
   useEffect(() => {
     refreshMachines().catch((cause) => setError((cause as Error).message));
@@ -254,9 +251,8 @@ export function SkillsView({ route = { name: "skills" } }: { route?: SkillsRoute
 
   const loadDetail = useCallback((skillId: string) => {
     setDetailError(null);
-    return refreshDetail(skillId).catch((cause) => {
+    refreshDetail(skillId).catch((cause) => {
       if (selectedRef.current === skillId) setDetailError({ skillId, message: (cause as Error).message });
-      return false;
     });
   }, [refreshDetail]);
 
@@ -268,12 +264,20 @@ export function SkillsView({ route = { name: "skills" } }: { route?: SkillsRoute
       setAssignments([]);
       return;
     }
-    void loadDetail(selectedId);
+    loadDetail(selectedId);
   }, [selectedId, loadDetail]);
 
-  useRefreshLoader(loadList);
-  useRefreshLoader(() => selectedId ? loadDetail(selectedId) : undefined);
-  useRefreshLoader(refreshMachines);
+  // The library is read over HTTP, so a reconnect may have missed changes. The machines are read
+  // again with the runners it delivers.
+  const { offline } = useSnapshotState();
+  const wasOffline = useRef(offline);
+  useEffect(() => {
+    if (wasOffline.current && !offline) {
+      loadList();
+      if (selectedRef.current) loadDetail(selectedRef.current);
+    }
+    wasOffline.current = offline;
+  }, [offline, loadList, loadDetail]);
 
   // A group's rule can be the one that skips an agent; its notice then sends the person to Groups.
   // Unreadable rules leave the notice without a fix rather than blaming one of the skill's own.

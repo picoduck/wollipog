@@ -18,7 +18,7 @@ import { effortLabel, relativeTime, resolvedModelLabel } from "../format.js";
 import { backLabel, destination } from "../navigation.js";
 import { statusMeta } from "../status-meta.js";
 import { sessionDisplayTitle } from "../session-title.js";
-import { useRefreshLoader, useStoreActions, useStoreSelector, useStoreValueSource } from "../store.js";
+import { useStoreActions, useStoreSelector, useStoreValueSource } from "../store.js";
 import { useTimelineClock } from "../timeline-clock.js";
 import { isDocumentHidden, startVisiblePolling } from "../visible-polling.js";
 import { AssistantTranscriptContext } from "./AssistantTranscriptReceipts.js";
@@ -151,7 +151,6 @@ export function AssistantsView({ threadId, limits, delegation, newThread, rightP
       else setList((previous) => previous.kind === "ready"
         ? previous
         : { kind: "failed", message: cause instanceof Error ? cause.message : String(cause) });
-      return false;
     } finally {
       if (mine === generation.current) {
         reading.current = false;
@@ -193,7 +192,6 @@ export function AssistantsView({ threadId, limits, delegation, newThread, rightP
   }, [load]);
   // A reconnect may have missed changes.
   useEffect(() => { if (conn === "online") refresh(); }, [conn, refresh]);
-  useRefreshLoader(() => load());
 
   const threads = list.kind === "ready" ? list.threads : [];
   const listed = threadId === undefined ? undefined : threads.find((thread) => thread.id === threadId);

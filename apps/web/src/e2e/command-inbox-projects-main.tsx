@@ -97,8 +97,7 @@ const SCENARIO = FIXTURE_QUERY.get("scenario");
 // Reader restoration exercises the current protocol; unrelated fixtures retain legacy delivery.
 const SYNTHETIC_HISTORY_GAP = SCENARIO === "paused-history-gap";
 const READER_RECOVERY_SCENARIO = SCENARIO === "scroll-restore" || SYNTHETIC_HISTORY_GAP;
-const TARGETED_READER_STREAMS = READER_RECOVERY_SCENARIO || FIXTURE_QUERY.has("targetedStreams");
-let streamSelections = 0;
+const TARGETED_READER_STREAMS = READER_RECOVERY_SCENARIO;
 /** Scenarios that show the Pinned Summary open without the app shell's toggle. */
 const STATIC_SUMMARY_OPEN = SCENARIO === "git-visibility" || SCENARIO === "worktree-identity" ||
   SCENARIO === "unsafe-worktree-pr";
@@ -1791,7 +1790,6 @@ class FixtureSocket implements UiSocket {
     if (!TARGETED_READER_STREAMS) return;
     const message = JSON.parse(data) as UiToControlPlane;
     if (message.type !== "session_subscriptions") return;
-    streamSelections += 1;
     this.sessionIds = new Set(message.sessionIds);
     this.push({ type: "session_subscriptions_applied", revision: message.revision,
       sessionIds: message.sessionIds });
@@ -3737,8 +3735,6 @@ declare global {
       failAttempt(): void;
       restoreConnection(): void;
       connectionAttempts(): number;
-      /** How often the store has asked its socket to acknowledge a stream selection. */
-      streamSelections(): number;
       failNextProjectUpdate(message?: string): void;
       updateProject(id: string, patch: Partial<Pick<ProjectView, "name" | "hidden" | "childSessionDefaults" | "memorySharing">>): void;
       updateSession(
@@ -3892,7 +3888,6 @@ window.__WOLLIPOG_PROJECT_INBOX_E2E__ = {
     failUnansweredSocket();
   },
   connectionAttempts: () => connectionAttempts,
-  streamSelections: () => streamSelections,
   workspaceMoveCount: () => workspaceMoveCount,
   setIdentityTeams(teams) {
     identityTeams = structuredClone(teams);

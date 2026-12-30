@@ -150,7 +150,8 @@ export function PullToRefresh({ mainRef, online, enabled, onRefresh, onChange }:
       const touch = event.touches[0];
       const target = event.target;
       if (event.touches.length !== 1 || !touch) return finish(true);
-      if (running || !latest.current.enabled || !(target instanceof Element) || !canPull(target, main)) return;
+      if (running || !latest.current.enabled || !(target instanceof Element) || !main.contains(target) ||
+          !canPull(target, main)) return;
       start = { target, x: touch.clientX, y: touch.clientY };
       // On the target itself, so the end still arrives if a live update removes it mid-pull.
       target.addEventListener("touchend", onEnd);
@@ -181,13 +182,14 @@ export function PullToRefresh({ mainRef, online, enabled, onRefresh, onChange }:
       armed = nowArmed;
       setRow(pullingRow());
     };
-    main.addEventListener("touchstart", onStart, { passive: true });
+    // Everywhere, so a second finger outside the column ends the pull too.
+    document.addEventListener("touchstart", onStart, { passive: true });
     main.addEventListener("touchmove", onMove, { passive: false });
     return () => {
       disposed = true;
       finish(true);
       if (closeTimer !== null) window.clearTimeout(closeTimer);
-      main.removeEventListener("touchstart", onStart);
+      document.removeEventListener("touchstart", onStart);
       main.removeEventListener("touchmove", onMove);
     };
   }, [mainRef, draw]);

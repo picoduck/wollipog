@@ -80,11 +80,6 @@ export class UiSubscriptionSynchronizer {
     this.revision = 0;
   }
 
-  /** Has the next message send the same selection again, so the control plane acknowledges it anew. */
-  resend(): void {
-    this.sentKey = null;
-  }
-
   /** Whether `nextMessage` would send a replacement for this state, without spending a revision. */
   pending(state: UiSubscriptionSource, enabled: boolean): boolean {
     return enabled && this.desiredFor(state).key !== this.sentKey;

@@ -73,12 +73,6 @@ test("subscription synchronization is O(1) for event-only state changes and rese
     type: "session_subscriptions", revision: 2, sessionIds: ["s9"],
   });
   assert.equal(derivations, 2);
-
-  synchronizer.resend();
-  assert.deepEqual(synchronizer.nextMessage({ view: nextView, sessions }, true), {
-    type: "session_subscriptions", revision: 3, sessionIds: ["s9"],
-  }, "asking again takes a new revision, so its acknowledgement can't be mistaken for an older one");
-  assert.equal(synchronizer.nextMessage({ view: nextView, sessions }, true), null);
 });
 
 test("subscription synchronization reacts to Inbox selection without requiring a view change", () => {

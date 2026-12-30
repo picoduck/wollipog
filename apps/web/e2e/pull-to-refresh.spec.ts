@@ -10,7 +10,7 @@ test.use({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true
 async function open(page: Page, path: string) {
   // The gesture loads after the shell.
   const gesture = page.waitForResponse(/\/PullToRefresh\b/);
-  await page.goto(`/command-inbox-projects-e2e.html?fullShell=1&targetedStreams=1&path=${encodeURIComponent(path)}`);
+  await page.goto(`/command-inbox-projects-e2e.html?fullShell=1&path=${encodeURIComponent(path)}`);
   await expect(page.locator("header #page-title")).toBeAttached();
   await expect(page.locator("[data-route-loading]")).toHaveCount(0);
   await (await gesture).finished();
@@ -20,9 +20,7 @@ async function open(page: Page, path: string) {
 
 const frame = (page: Page) => page.evaluate(() => new Promise((resolve) => requestAnimationFrame(resolve)));
 const row = (page: Page) => page.locator(".pull-row");
-/** Connections opened, and questions put to the live one. */
-const asked = (page: Page) => page.evaluate(() => [
-  window.__WOLLIPOG_PROJECT_INBOX_E2E__.connectionAttempts(), window.__WOLLIPOG_PROJECT_INBOX_E2E__.streamSelections()]);
+const attempts = (page: Page) => page.evaluate(() => window.__WOLLIPOG_PROJECT_INBOX_E2E__.connectionAttempts());
 
 /** One finger, in steps, from the middle of `selector`; `end` runs before the finger lifts. */
 async function drag(page: Page, selector: string, dx: number, dy: number, end = async () => {}) {
@@ -44,17 +42,16 @@ async function capture(page: Page, name: string) {
   if (process.env.EVIDENCE_DIR) await page.screenshot({ path: `${process.env.EVIDENCE_DIR}/${name}.png` });
 }
 
-for (const [name, path, surface, result] of [
-  ["Sessions", "/sessions", ".inbox-list", "Updated just now"],
-  ["Settings", "/settings", ".main-body .page", "Updated just now"],
-  ["Machines", "/connections/machines", ".main-body .page", "Updated just now"],
-  // The fixture serves no usage, so the page can't read its data again, and the row says so.
-  ["Usage", "/usage", ".main-body .page", "Couldn't refresh"],
+for (const [name, path, surface] of [
+  ["Sessions", "/sessions", ".inbox-list"],
+  ["Settings", "/settings", ".main-body .page"],
+  ["Machines", "/connections/machines", ".main-body .page"],
+  ["Usage", "/usage", ".main-body .page"],
 ] as const) {
   test(`${name}: a pull from the top opens the row under the header, refreshes and closes`, async ({ page }) => {
     await open(page, path);
     await expect(page.locator(surface).first()).toBeVisible();
-    const before = await asked(page);
+    const before = await attempts(page);
     const url = page.url();
     // The page as it is once loaded: the same twice in a row, half a second apart.
     let pageBox = await page.locator(surface).first().boundingBox();
@@ -65,7 +62,7 @@ for (const [name, path, surface, result] of [
     }, { intervals: [500] }).toBe(true);
     await drag(page, surface, 0, 70, async () => { await expect(row(page)).toHaveText("Pull to Refresh"); });
     await expect(row(page)).toHaveCount(0);
-    expect(await asked(page), "a short pull does nothing").toEqual(before);
+    expect(await attempts(page), "a short pull does nothing").toEqual(before);
     await drag(page, surface, 0, 180, async () => {
       await expect(row(page)).toHaveText("Release to Refresh");
       const [header, pull] = [
@@ -74,9 +71,9 @@ for (const [name, path, surface, result] of [
       expect(await page.evaluate(() => window.scrollY)).toBe(0);
       await capture(page, `after-phone-pull-${name.toLowerCase()}`);
     });
-    await expect(row(page)).toHaveText(result);
+    await expect(row(page)).toHaveText("Updated just now");
     await expect(row(page)).toHaveCount(0);
-    expect(await asked(page), "one question, on the same connection").toEqual([before[0], before[1]! + 1]);
+    expect(await attempts(page), "one new connection").toBe(before + 1);
     expect(page.url()).toBe(url);
     expect(await page.locator(surface).first().boundingBox(), "everything is back where it was").toEqual(pageBox);
   });
@@ -84,21 +81,21 @@ for (const [name, path, surface, result] of [
 
 test("a sideways drag, an upward swipe, a scrolled page and an open session do not refresh", async ({ page }) => {
   await open(page, "/settings");
-  const before = await asked(page);
+  const before = await attempts(page);
   await drag(page, ".main-body .page", 200, 40);
   await drag(page, ".main-body .page", 0, -200);
   await expect.poll(() => page.locator(".main-body").evaluate((element) => element.scrollTop)).toBeGreaterThan(0);
   await drag(page, ".main-body .page > :nth-child(2)", 0, 30);
   await expect(row(page)).toHaveCount(0);
-  expect(await asked(page)).toEqual(before);
+  expect(await attempts(page)).toEqual(before);
 
   await open(page, SESSION);
   await expect(page.locator(".composer")).toBeVisible();
-  const inSession = await asked(page);
+  const inSession = await attempts(page);
   for (const surface of [".topbar", ".session-bar", ".detail-scroll"]) {
     await drag(page, surface, 0, 200, async () => { await expect(row(page)).toHaveCount(0); });
   }
-  expect(await asked(page)).toEqual(inSession);
+  expect(await attempts(page)).toEqual(inSession);
 });
 
 test("a sideways swipe on a tab strip scrolls it, even when it starts a pixel downwards", async ({ page }) => {

@@ -20,10 +20,10 @@ import {
 } from "../subscription-account-groups.js";
 import { subscriptionPlanLabel } from "../usage-view-model.js";
 import { startVisiblePolling } from "../visible-polling.js";
-import { useRefreshLoader } from "../store.js";
 import { usageLeftPercent, usageMeterClass, usageWindowAttention, usageWindowAttentionDetail } from "./AccountChoice.js";
 import { AgentIcon } from "./AgentIcon.js";
 import { Spinner } from "./common.js";
+import { useSnapshotState } from "./State.js";
 import { useFeedback } from "./FeedbackProvider.js";
 import { AccountIcon, ChevronRightIcon, ComputerIcon, RefreshIcon } from "./Icons.js";
 import { PersonalIdentifierRevealButton, PersonalIdentifierText, usePersonalIdentifierReveal } from "./PersonalIdentifier.js";
@@ -129,7 +129,6 @@ export function useSubscriptionUsage(active = true) {
     } catch (cause) {
       if (!mounted.current) return;
       setError(cause instanceof Error ? cause.message : "Unable to load subscription usage");
-      return false;
     } finally {
       loadInFlight.current = false;
       if (mounted.current) setLoading(false);
@@ -139,7 +138,6 @@ export function useSubscriptionUsage(active = true) {
   useEffect(() => {
     void load();
   }, [load]);
-  useRefreshLoader(() => activeRef.current ? load() : undefined);
 
   const refreshStale = useCallback(async () => {
     if (!activeRef.current || inFlight.current || autoInFlight.current) return;
@@ -209,6 +207,14 @@ export function useSubscriptionUsage(active = true) {
     if (!active) return;
     return startVisiblePolling(() => { void pollVisible(); }, SUBSCRIPTION_USAGE_VISIBLE_CHECK_MS);
   }, [active, pollVisible]);
+
+  // A reconnect, which is also what pull to refresh does, checks at once.
+  const { offline } = useSnapshotState();
+  const wasOffline = useRef(offline);
+  useEffect(() => {
+    if (wasOffline.current && !offline) void pollVisible();
+    wasOffline.current = offline;
+  }, [offline, pollVisible]);
 
   const refresh = useCallback(async (account?: SubscriptionRefreshAccount) => {
     if (inFlight.current) return;
