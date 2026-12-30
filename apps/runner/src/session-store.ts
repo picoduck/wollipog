@@ -4921,6 +4921,13 @@ export class SessionStore {
     return out.sort((a, b) => a.createdAt - b.createdAt);
   }
 
+  /** The ids stored here that `known` does not name, without reading any session. A session whose
+   * metadata could not be read is left out of a listing; a listing kept in memory gets it back by
+   * reading these. */
+  sessionIdsMissingFrom(known: (sessionId: string) => boolean): string[] {
+    return this.sessionDirectoryIds().filter((id) => !known(id));
+  }
+
   /** Remove legacy launch environments before any writers start, under the runner data-dir lease.
    * Launch-time resolution reconstructs the environment from current runner-local config. */
   scrubLegacyAgentEnv(reportUnreadableDirectories?: (count: number) => void): number {

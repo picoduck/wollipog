@@ -13,6 +13,7 @@ import { isOrchestratorLaunch } from "@wollipog/protocol";
 import type { ManagedWorktreeProtection } from "./managed-worktree-protection.js";
 import { SessionManager } from "./session-manager.js";
 import { SessionStore, type SessionMeta } from "./session-store.js";
+import type { WorktreeGuardInventory } from "./worktree-guard-inventory.js";
 
 type Worktree = NonNullable<SessionMeta["worktrees"]>[number];
 
@@ -56,7 +57,13 @@ function harness(t: TestContext, sessions: SessionMeta[]) {
     return new Map(stored.filter((session) => isOrchestratorLaunch(session)).map((session) =>
       [session.sessionId, unique([...manager.managedWorktreeProtections(session), ...all])]));
   };
-  return { root, storeRoot, store, manager, lists, invalidated, scanned };
+  /** The sessions pull request reconciliation looks at, and which ones a fresh scan would have named. */
+  const withWorktrees = () => (manager as unknown as { guardInventory(): WorktreeGuardInventory })
+    .guardInventory().sessionsWithWorktrees().map((session) => session.sessionId);
+  const scannedWithWorktrees = () => new SessionStore(storeRoot).listSessions()
+    .filter((session) => session.worktreePath != null || (session.worktrees?.length ?? 0) > 0)
+    .map((session) => session.sessionId);
+  return { root, storeRoot, store, manager, lists, invalidated, scanned, withWorktrees, scannedWithWorktrees };
 }
 
 const paths = (list: ManagedWorktreeProtection[] | undefined) => list?.map((entry) => entry.worktreePath);
@@ -79,7 +86,7 @@ test("a protection change refreshes every Orchestrator without reading any other
   }
 });
 
-test("refreshed lists equal a fresh scan through creates, patches, re-creates, role changes and deletions", (t) => {
+test("refreshed lists and sessions with worktrees equal a fresh scan through creates, patches, re-creates, role changes and deletions", (t) => {
   let seed = 5371;
   const random = (below: number) => {
     seed = (seed * 1_103_515_245 + 12_345) % 2_147_483_648;
@@ -128,6 +135,7 @@ test("refreshed lists equal a fresh scan through creates, patches, re-creates, r
     h.store.patchMeta("s_probe", { worktreePath: `/probe/${step}` });
     const refreshed = new Map([...h.lists].filter(([sessionId]) => sessionId !== "s_probe"));
     assert.deepEqual(refreshed, h.scanned(), `step ${step}`);
+    assert.deepEqual(h.withWorktrees(), h.scannedWithWorktrees(), `step ${step}`);
   }
   assert.equal(scans.mock.callCount(), before);
   assert.deepEqual(h.invalidated, []);
