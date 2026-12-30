@@ -7,18 +7,16 @@ import { CAMPAIGN_CEILING_INCREASES_LIMIT, CAMPAIGN_ROOT_REALLOCATIONS_LIMIT, CA
 type Member = { session_id: string; root_id: string; cost: number; tools: number; cost_limit: number | null; tool_limit: number | null;
   user_cost_limit: number | null; user_tool_limit: number | null; active: number };
 
-/** What suggested follow-ups cost the sessions in `sessions` since the last real usage of any of them (#5539).
- * The order of spending decides, not of hearing about it. An unread price that may include some counts as theirs
- * while its session rests, until another session's later usage. With `ofDay`, only what was spent since a bound time. */
-export const heldSuggestionCostSql = (sessions: string, ofDay = false) => {
-  const real = (except = "") => `COALESCE((SELECT MAX(u.placed_at) FROM usage_session_real u WHERE u.session_id IN (SELECT session_id FROM scope)${except}), 0)`;
-  return `WITH scope(session_id) AS (${sessions})${ofDay ? ", day(start) AS (SELECT ?)" : ""} SELECT
+/** What suggested follow-ups cost the sessions in `sessions` that were counted since the last real usage of any of them
+ * (#5539). The order in which this control plane first counts usage decides, not when it was spent. An unread price that
+ * may include some counts as theirs while its session rests. With `ofDay`, only that day's of either. */
+export const heldSuggestionCostSql = (sessions: string, ofDay = false) => `WITH scope(session_id) AS (${sessions})${ofDay ? ", day(start) AS (SELECT ?)" : ""},
+  real(counted_at) AS (SELECT COALESCE(MAX(${ofDay ? "CASE WHEN u.day>=(SELECT start FROM day) THEN u.day_counted_at END" : "u.counted_at"}), 0)
+    FROM usage_session_real u WHERE u.session_id IN (SELECT session_id FROM scope)) SELECT
     COALESCE((SELECT SUM(g.cost_picousd) / 1e12 FROM usage_session_suggestions g WHERE ${ofDay ? "+" : ""}g.session_id IN (SELECT session_id FROM scope)
-      AND g.cost_pending=0 AND g.placed_at>=${real()}
-      AND g.placed_at>COALESCE((SELECT o.placed_at FROM usage_session_real o WHERE o.session_id=g.session_id), 0)${ofDay ? " AND g.spent_at>=(SELECT start FROM day)" : ""}), 0)
+      AND g.cost_pending=0 AND g.counted_at>(SELECT counted_at FROM real)${ofDay ? " AND g.spent_at>=(SELECT start FROM day)" : ""}), 0)
     + COALESCE((SELECT SUM(b.cost_microusd) / 1e6 FROM usage_session_unread_bookings b WHERE b.session_id IN (SELECT session_id FROM scope)
-      AND b.held_at>0 AND b.held_at>=${real(" AND u.session_id<>b.session_id")}${ofDay ? " AND b.bucket_ts>=(SELECT start FROM day)" : ""}), 0) AS held`;
-};
+      AND b.counted_at>(SELECT counted_at FROM real)${ofDay ? " AND b.bucket_ts>=(SELECT start FROM day)" : ""}), 0) AS held`;
 const ALLOWANCE_REACHED = "Campaign allowance reached; unfinished work remains incomplete.";
 
 /** A member session's open live estimate for a running Claude turn, on the terms cost guardrails
