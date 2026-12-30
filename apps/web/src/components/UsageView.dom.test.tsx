@@ -1344,6 +1344,40 @@ test("a reconnect reads the subscriptions on screen again (#5563)", async () => 
   }
 });
 
+test("a manual Subscriptions refresh shows its own answer, whatever its clock says (#5563)", async () => {
+  const usage = (remainingPercent: number, generatedAt: number) => ({
+    sources: [{ sourceId: "work", runnerId: "laptop", runnerName: "Laptop", agentId: "codex", agentName: "Codex",
+      provider: "codex", providerAccountId: "work", state: "available", freshness: "fresh", fetchedAt: Date.now(),
+      buckets: [{ id: "weekly", label: "Weekly", remainingPercent }] }],
+    staleAfterMs: 600_000, generatedAt,
+  });
+  let reads = 0;
+  let answer!: (usage: object) => void;
+  const client = {
+    ...usageClient(response([bucket(Date.UTC(2026, 0, 1), 100, 1)], "day")),
+    subscriptionUsage: async () => { reads += 1; return usage(71, 2_000); },
+    refreshSubscriptionUsage: () => new Promise((resolve) => { answer = resolve; }),
+  } as unknown as ApiClient;
+  const view = await renderWithFleet(client, fleet, null);
+  try {
+    assert.match(view.container.textContent ?? "", /71%/);
+    const before = reads;
+    const refreshAll = [...view.container.querySelectorAll("button")]
+      .find((button) => button.textContent?.includes("Refresh All"))!;
+    await act(async () => { refreshAll.click(); });
+    await act(async () => { void refreshConnection(); });
+    await act(async () => {
+      view.socket.push({ type: "snapshot", runners: fleet, boxes: [], sessions: [] } as unknown as UiSnapshotMessage);
+      await settleLoad();
+    });
+    assert.equal(reads, before, "the refresh under way answers for the reconnect");
+    await act(async () => { answer({ ...usage(23, 1_000), refresh: { attempted: 1, failed: 0 } }); await settleLoad(); });
+    assert.match(view.container.textContent ?? "", /23%/);
+  } finally {
+    await view.unmount();
+  }
+});
+
 test("a By Person read that started before a reconnect can't replace the one after it (#5563)", async () => {
   const person = (userName: string): UserCostWindows => ({ userId: userName, userName, todayUsd: 1, last7DaysUsd: 1,
     last30DaysUsd: 1, dailyBudgetUsd: null });

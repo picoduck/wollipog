@@ -214,8 +214,9 @@ export function useSubscriptionUsage(active = true) {
     return startVisiblePolling(() => { void pollVisible(); }, SUBSCRIPTION_USAGE_VISIBLE_CHECK_MS);
   }, [active, pollVisible]);
 
-  // Reads even while an earlier read is in flight: that one may predate the reconnect.
-  useOnReconnect(() => { if (activeRef.current) void readLatest(); });
+  // Reads even while an earlier read is in flight: that one may predate the reconnect. A manual
+  // refresh shows its own answer.
+  useOnReconnect(() => { if (activeRef.current && !inFlight.current) void readLatest(); });
 
   const refresh = useCallback(async (account?: SubscriptionRefreshAccount) => {
     if (inFlight.current) return;
@@ -227,11 +228,9 @@ export function useSubscriptionUsage(active = true) {
         ? await refreshEveryMachine(account.targets, api.refreshSubscriptionUsage)
         : await api.refreshSubscriptionUsage(undefined);
       if (!mounted.current) return;
+      dataRef.current = refreshed;
       lastAutoAttempt.current = null;
-      if (!dataRef.current || refreshed.generatedAt >= dataRef.current.generatedAt) {
-        dataRef.current = refreshed;
-        setData(refreshed);
-      }
+      setData(refreshed);
       setError(null);
       const result = refreshed.refresh;
       if (result?.attempted === 0) {

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test, { afterEach } from "node:test";
-import React, { act } from "react";
+import React, { act, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { Window } from "happy-dom";
 import type { GovernancePolicy } from "@wollipog/protocol";
@@ -274,9 +274,8 @@ test("a failed load is one danger notice with Retry at the top, and Answering Qu
   assert.ok(group(container, "Tool Policies"));
 });
 
-test("a reconnect reads the policies again and keeps the ones on screen when that fails (#5563)", async () => {
-  const policies = [...TOOL_POLICIES];
-  const api = stub(policies);
+/** The panel under a store whose connection the test drives; `show` opens it later. */
+async function mountConnected(client: ApiClient, open = true) {
   let socket!: UiSocket;
   const connection: UiConnectionRuntime = {
     instanceId: "approvals", runtimeKey: "approvals:1", close() {},
@@ -288,13 +287,27 @@ test("a reconnect reads the policies again and keeps the ones on screen when tha
     await settle();
   };
   let reconnect!: () => Promise<boolean>;
-  function Reconnect() {
+  let setOpen!: (open: boolean) => void;
+  function Page() {
     reconnect = useStoreActions().refreshConnection;
-    return null;
+    const [shown, setShown] = useState(open);
+    setOpen = setShown;
+    return shown ? <ApprovalsPanel /> : null;
   }
-  const replaceConnection = () => act(async () => { void reconnect(); });
-  const { container, unmount } = await mount(
-    <StoreProvider connection={connection}><Reconnect /><ApprovalsPanel /></StoreProvider>, api.client);
+  const view = await mount(<StoreProvider connection={connection}><Page /></StoreProvider>, client);
+  return {
+    ...view, settle, snapshot,
+    replaceConnection: () => act(async () => { void reconnect(); }),
+    push: (message: object) => act(async () => { socket.onmessage?.({ data: JSON.stringify(message) }); }),
+    lose: () => act(async () => { socket.onclose?.({ code: 1006 }); }),
+    show: () => act(async () => { setOpen(true); }),
+  };
+}
+
+test("a reconnect reads the policies again and keeps the ones on screen when that fails (#5563)", async () => {
+  const policies = [...TOOL_POLICIES];
+  const api = stub(policies);
+  const { container, unmount, settle, snapshot, replaceConnection, push, lose } = await mountConnected(api.client);
   await snapshot();
   assert.doesNotMatch(container.textContent ?? "", /Added Elsewhere/);
 
@@ -309,15 +322,12 @@ test("a reconnect reads the policies again and keeps the ones on screen when tha
   assert.equal(api.loads, 3);
 
   // A first page that never completes, then a retry: the read waits for the connection.
-  const header = () => act(async () => {
-    socket.onmessage?.({ data: JSON.stringify({ type: "snapshot", runners: [], sessions: [], sessionsComplete: false }) });
-  });
   await replaceConnection();
-  await header();
+  await push({ type: "snapshot", runners: [], sessions: [], sessionsComplete: false });
   await settle();
   assert.equal(api.loads, 4);
-  await act(async () => { socket.onclose?.({ code: 1006 }); });
-  await act(async () => { void reconnect(); });
+  await lose();
+  await replaceConnection();
   await settle();
   assert.equal(api.loads, 4, "not while the retry is still opening");
   await snapshot();
@@ -325,6 +335,29 @@ test("a reconnect reads the policies again and keeps the ones on screen when tha
   assert.match(container.textContent ?? "", /Added Elsewhere/);
   assertNoDomNode(container.querySelector(".notice"));
   await unmount();
+});
+
+test("opened while a retry is still opening, it reads again once that is back; on a first connection it does not (#5563)", async () => {
+  const api = stub(TOOL_POLICIES);
+  const view = await mountConnected(api.client, false);
+  await view.snapshot();
+  await view.lose();
+  await view.replaceConnection();
+  api.failLoads = 1;
+  await view.show();
+  await view.settle();
+  assert.match(view.container.textContent ?? "", /Couldn't Load Approvals/);
+  await view.snapshot();
+  assert.equal(api.loads, 2);
+  assert.doesNotMatch(view.container.textContent ?? "", /Couldn't Load Approvals/);
+  await view.unmount();
+
+  const first = stub(TOOL_POLICIES);
+  const opening = await mountConnected(first.client);
+  await opening.settle();
+  await opening.snapshot();
+  assert.equal(first.loads, 1);
+  await opening.unmount();
 });
 
 test("a linked policy id brings its row into view and focus", async () => {

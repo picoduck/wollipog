@@ -42,8 +42,9 @@ export function useOnReconnect(read: () => void): void {
   const latest = useRef(read);
   useLayoutEffect(() => { latest.current = read; });
   const previous = useRef(conn);
-  /** The connection went away since the last read; a first connection that is still opening did not. */
-  const missed = useRef(false);
+  /** The connection went away since the last read, or was away when this mounted; a first connection
+   * that is still opening did not. */
+  const missed = useRef(useSnapshotState().offline);
   useEffect(() => {
     if (conn !== "online") missed.current ||= conn !== "connecting" || previous.current === "online";
     else if (missed.current) {
