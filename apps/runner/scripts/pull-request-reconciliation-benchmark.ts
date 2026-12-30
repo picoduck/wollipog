@@ -39,7 +39,8 @@ function buildStore(root: string): void {
   const git = (...command: string[]) => execFileSync("git", ["-C", repo, ...command], { stdio: "pipe" });
   mkdirSync(repo, { recursive: true });
   git("init", "-b", "main");
-  git("-c", "user.name=Benchmark", "-c", "user.email=benchmark@example.com", "commit", "--allow-empty", "-m", "base");
+  git("-c", "user.name=Benchmark", "-c", "user.email=benchmark@example.com", "-c", "commit.gpgsign=false",
+    "commit", "--allow-empty", "-m", "base");
   const directory = (name: string, present = true) => {
     const path = join(root, "worktrees", name);
     if (present) mkdirSync(path, { recursive: true });

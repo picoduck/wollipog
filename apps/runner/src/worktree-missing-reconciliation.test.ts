@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "@wollipog/test-support/bounded-child-process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import fs, { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -280,8 +281,10 @@ function reconciliationHarness(t: TestContext) {
   const git = (...args: string[]) => execFileSync("git", ["-C", repo, ...args], { encoding: "utf8", stdio: "pipe" }).trim();
   git("init", "-b", "main");
   isolateFromAmbientIgnores(repo);
-  git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "--allow-empty", "-m", "base");
-  const store = new SessionStore(join(root, "data", "sessions"));
+  git("-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false",
+    "commit", "--allow-empty", "-m", "base");
+  const storeRoot = join(root, "data", "sessions");
+  const store = new SessionStore(storeRoot);
   let clock = 1;
   const create = (sessionId: string, overrides: Partial<SessionMeta> = {}) => store.create({
     sessionId, agentId: "claude", workspaceId: "repo", repoPath: repo, worktreePath: null, worktrees: [],
@@ -307,7 +310,7 @@ function reconciliationHarness(t: TestContext) {
   const journal = (manager as unknown as { cleanupJournal: WorktreeCleanupJournal }).cleanupJournal;
   const reconcile = () => manager.reconcileWorktreePullRequests({ replayDeferredRetirements: false });
   const rows = (sessionId: string) => store.readMeta(sessionId)?.worktrees?.map((item) => item.id);
-  return { store, create, worktree, manager, journal, asked, reconcile, rows };
+  return { storeRoot, store, create, worktree, manager, journal, asked, reconcile, rows };
 }
 
 test("reconciliation reads only the sessions with a worktree and scans the store for none that is present", async (t) => {
@@ -340,6 +343,38 @@ test("reconciliation reads only the sessions with a worktree and scans the store
   assert.deepEqual(h.asked, ["7", "3", "4"]);
   assert.equal(scans.mock.callCount(), 0);
 });
+
+for (const seeding of ["at startup", "by the first pass"]) {
+  test(`a session that could not be read when the inventory was seeded ${seeding} is reconciled once it can be`, async (t) => {
+    const h = reconciliationHarness(t);
+    const current = h.worktree("1", { linked: true });
+    h.create("s_1", { worktreePath: current.path, worktreeBranch: current.branch, worktrees: [current] });
+    const metaPath = join(h.storeRoot, "s_1", "meta.json");
+    const stat = fs.statSync;
+    const unreadable = t.mock.method(fs, "statSync", (path: fs.PathLike, options?: fs.StatSyncOptions) => {
+      if (path === metaPath) throw Object.assign(new Error("read failed"), { code: "EIO" });
+      return stat(path, options);
+    });
+    syncBuiltinESMExports();
+    try {
+      assert.equal(h.store.readMeta("s_1"), null);
+      if (seeding === "at startup") h.manager.reconcileStore();
+      await h.reconcile();
+    } finally {
+      unreadable.mock.restore();
+      syncBuiltinESMExports();
+    }
+    assert.deepEqual(h.asked, []);
+    const scans = t.mock.method(h.store, "listSessions");
+    // A pass that startup began may still be running, and a second one does not start beside it.
+    for (let i = 0; i < 100 && h.asked.length === 0; i++) {
+      await h.reconcile();
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    assert.deepEqual(h.asked, ["1"]);
+    assert.equal(scans.mock.callCount(), 0);
+  });
+}
 
 test("a worktree that is gone keeps its row while any other stored session lists it", async (t) => {
   const h = reconciliationHarness(t);

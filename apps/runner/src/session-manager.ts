@@ -7232,8 +7232,11 @@ export class SessionManager {
     if (this.worktreePullRequestReconciling || this.shuttingDown) return;
     this.worktreePullRequestReconciling = true;
     try {
-      // This only names the sessions to look at: each is read again before anything is decided.
-      const candidates = this.guardInventory().sessionsWithWorktrees();
+      // This only names the sessions to look at: each is read again before anything is decided. One
+      // that could not be read when the inventory was seeded, and is not written since, is retried here.
+      const inventory = this.guardInventory();
+      for (const meta of this.store.readSessionsMissingFrom((id) => inventory.has(id))) inventory.recordWrite(meta);
+      const candidates = inventory.sessionsWithWorktrees();
       const unlinked = candidates.flatMap((candidate) => {
         const meta = this.store.readMeta(candidate.sessionId);
         if (!meta || !this.sessionCanOpen(candidate.sessionId)) return [];

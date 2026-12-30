@@ -50,6 +50,10 @@ export class WorktreeGuardInventory {
     return this.entries !== null;
   }
 
+  has(sessionId: string): boolean {
+    return this.entries?.has(sessionId) ?? false;
+  }
+
   /** Adopt one whole-store scan. The caller must not yield between the scan and this call. */
   seed(sessions: readonly SessionMeta[]): void {
     this.entries = new Map();
