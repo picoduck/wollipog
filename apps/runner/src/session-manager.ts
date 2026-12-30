@@ -7235,7 +7235,14 @@ export class SessionManager {
       // This only names the sessions to look at: each is read again before anything is decided. One
       // that could not be read when the inventory was seeded, and is not written since, is retried here.
       const inventory = this.guardInventory();
-      for (const meta of this.store.readSessionsMissingFrom((id) => inventory.has(id))) inventory.recordWrite(meta);
+      for (const id of this.store.sessionIdsMissingFrom((known) => inventory.has(known))) {
+        try {
+          const meta = this.store.readMeta(id);
+          if (meta) inventory.recordWrite(meta);
+        } catch (error) {
+          this.log(`pull request worktree reconciliation could not read ${boundedSessionIdForLog(id)}: ${errText(error)}`);
+        }
+      }
       const candidates = inventory.sessionsWithWorktrees();
       const unlinked = candidates.flatMap((candidate) => {
         const meta = this.store.readMeta(candidate.sessionId);

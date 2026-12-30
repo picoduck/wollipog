@@ -4921,11 +4921,11 @@ export class SessionStore {
     return out.sort((a, b) => a.createdAt - b.createdAt);
   }
 
-  /** The sessions stored here that `known` does not name, reading only those. A session whose metadata
-   * could not be read is left out of a listing; this is how a listing kept in memory gets it back. */
-  readSessionsMissingFrom(known: (sessionId: string) => boolean): SessionMeta[] {
-    return this.sessionDirectoryIds().filter((id) => !known(id))
-      .flatMap((id) => this.readMeta(id) ?? []);
+  /** The ids stored here that `known` does not name, without reading any session. A session whose
+   * metadata could not be read is left out of a listing; a listing kept in memory gets it back by
+   * reading these. */
+  sessionIdsMissingFrom(known: (sessionId: string) => boolean): string[] {
+    return this.sessionDirectoryIds().filter((id) => !known(id));
   }
 
   /** Remove legacy launch environments before any writers start, under the runner data-dir lease.

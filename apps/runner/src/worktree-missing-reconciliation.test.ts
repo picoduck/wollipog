@@ -299,7 +299,8 @@ function reconciliationHarness(t: TestContext) {
     return { id: name, path, branch: `fix/${name}`, source: "created" as const,
       ...(linked ? { pullRequest: { url: `https://github.com/example/repo/pull/${name}`, state: "open" as const } } : {}) };
   };
-  const manager = new SessionManager(() => {}, () => {}, store, "runner", undefined, undefined, join(root, "data"));
+  const logs: string[] = [];
+  const manager = new SessionManager(() => {}, (line) => logs.push(line), store, "runner", undefined, undefined, join(root, "data"));
   t.after(() => manager.shutdownAll());
   const asked: string[] = [];
   Object.assign(manager, {
@@ -308,9 +309,26 @@ function reconciliationHarness(t: TestContext) {
     resolveWorktreeMergeQueue: async () => null,
   });
   const journal = (manager as unknown as { cleanupJournal: WorktreeCleanupJournal }).cleanupJournal;
+  /** Run `work` while one session's metadata file cannot be read. */
+  const whileUnreadable = async (sessionId: string, work: () => Promise<void>) => {
+    const metaPath = join(storeRoot, sessionId, "meta.json");
+    const stat = fs.statSync;
+    const unreadable = t.mock.method(fs, "statSync", (path: fs.PathLike, options?: fs.StatSyncOptions) => {
+      if (path === metaPath) throw Object.assign(new Error("read failed"), { code: "EIO" });
+      return stat(path, options);
+    });
+    syncBuiltinESMExports();
+    try {
+      assert.equal(store.readMeta(sessionId), null);
+      await work();
+    } finally {
+      unreadable.mock.restore();
+      syncBuiltinESMExports();
+    }
+  };
   const reconcile = () => manager.reconcileWorktreePullRequests({ replayDeferredRetirements: false });
   const rows = (sessionId: string) => store.readMeta(sessionId)?.worktrees?.map((item) => item.id);
-  return { storeRoot, store, create, worktree, manager, journal, asked, reconcile, rows };
+  return { storeRoot, whileUnreadable, logs, store, create, worktree, manager, journal, asked, reconcile, rows };
 }
 
 test("reconciliation reads only the sessions with a worktree and scans the store for none that is present", async (t) => {
@@ -349,21 +367,10 @@ for (const seeding of ["at startup", "by the first pass"]) {
     const h = reconciliationHarness(t);
     const current = h.worktree("1", { linked: true });
     h.create("s_1", { worktreePath: current.path, worktreeBranch: current.branch, worktrees: [current] });
-    const metaPath = join(h.storeRoot, "s_1", "meta.json");
-    const stat = fs.statSync;
-    const unreadable = t.mock.method(fs, "statSync", (path: fs.PathLike, options?: fs.StatSyncOptions) => {
-      if (path === metaPath) throw Object.assign(new Error("read failed"), { code: "EIO" });
-      return stat(path, options);
-    });
-    syncBuiltinESMExports();
-    try {
-      assert.equal(h.store.readMeta("s_1"), null);
+    await h.whileUnreadable("s_1", async () => {
       if (seeding === "at startup") h.manager.reconcileStore();
       await h.reconcile();
-    } finally {
-      unreadable.mock.restore();
-      syncBuiltinESMExports();
-    }
+    });
     assert.deepEqual(h.asked, []);
     const scans = t.mock.method(h.store, "listSessions");
     // A pass that startup began may still be running, and a second one does not start beside it.
@@ -375,6 +382,25 @@ for (const seeding of ["at startup", "by the first pass"]) {
     assert.equal(scans.mock.callCount(), 0);
   });
 }
+
+test("a session that still cannot be read holds up no other session, and is tried again on every pass", async (t) => {
+  const h = reconciliationHarness(t);
+  for (const id of ["1", "2"]) h.create(`s_${id}`, { worktrees: [h.worktree(id, { linked: true })] });
+  await h.whileUnreadable("s_1", h.reconcile);
+  assert.deepEqual(h.asked.splice(0), ["2"]);
+  // Reading it now fails outright: a history reset of it was announced and cannot be completed.
+  const reset = join(h.storeRoot, "s_1", "events.reset.json");
+  writeFileSync(reset, "damaged");
+  for (let pass = 0; pass < 2; pass++) {
+    h.logs.length = 0;
+    await h.reconcile();
+    assert.deepEqual(h.asked.splice(0), ["2"]);
+    assert.equal(h.logs.filter((line) => line.includes("s_1") && line.includes("reset intent is malformed")).length, 1);
+  }
+  rmSync(reset);
+  await h.reconcile();
+  assert.deepEqual(h.asked, ["1", "2"]);
+});
 
 test("a worktree that is gone keeps its row while any other stored session lists it", async (t) => {
   const h = reconciliationHarness(t);
